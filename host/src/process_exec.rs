@@ -248,9 +248,9 @@ impl HttpRun {
     ) -> Result<Self, InvokeError> {
         let pinned = deployment_pin(exec, route)?;
         // `ExecutorReaders` is the ReadersResolver, so a `readers:` matcher resolves here as in the run's own gate.
-        let may_execute = pinned
-            .as_ref()
-            .is_some_and(|p| p.rec.policy().allows(Action::Execute, principal, &crate::executors::ExecutorReaders(exec)));
+        let exec_readers = crate::executors::ExecutorReaders(exec);
+        let readers = crate::request::RequestScopedReaders(&exec_readers);
+        let may_execute = pinned.as_ref().is_some_and(|p| p.rec.policy().allows(Action::Execute, principal, &readers));
         let selected = match pinned.as_ref().and_then(|p| Some((p, p.rec.http.as_ref()?))) {
             Some((p, decl)) if may_execute && required.is_none_or(|k| VerbKind::from_str(&p.rec.kind) == k) => entry.extracted(decl),
             _ => entry.extracted(&crate::http_verb::HttpDecl::default()),
@@ -2281,7 +2281,8 @@ impl ProcessExecutor {
             .map(|_| crate::telemetry::facade::policy_span());
         let _policy_entered = policy_span.as_ref().map(tracing::Span::enter);
         if let (Some(policy), Some(policy_span)) = (&policy, &policy_span) {
-            let readers_resolver = crate::executors::ExecutorReaders(&self.inner);
+            let exec_readers = crate::executors::ExecutorReaders(&self.inner);
+            let readers_resolver = crate::request::RequestScopedReaders(&exec_readers);
             if policy.allows(Action::Execute, principal, &readers_resolver) {
                 crate::telemetry::facade::record_policy_allow(policy_span);
             } else {

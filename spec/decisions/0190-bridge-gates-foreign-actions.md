@@ -9,7 +9,7 @@ summary: >-
 
 **Status.** Accepted 2026-12-01, approved by Christopher Byrd (maintainer), who ruled on all seven points in "Rulings".
 **Amends:** nothing in the host. **Feature token:** none of its own; it reads the `invocation-write-scope` discovery feature and the
-ownership marker of stackumi/restact#222 (member and token names in D3). **Driven by:** restactd#1844.
+ownership marker of restact/restact#222 (member and token names in D3). **Driven by:** restactd#1844.
 **Relates to:** ADR-0188 (delegated tokens), ADR-0118 (D9 shadowing, H5 inherited verbs),
 ADR-0031 and ADR-0037 (accessor dispatch), ADR-0175 (blocking reads), the bridge's `DESIGN.md` D22 (the gate layers; this adds D34).
 
@@ -86,7 +86,7 @@ Foreign means a false or absent marker, no matching entry (the `invoke_verb` OPT
 inherited verb or a root verb is reached, ADR-0118 H5), or a kind conflict.
 
 **The marker (ruling 2)** is a per-route boolean on the discovery verb entry with its own feature token. It is not per object, since a
-document that lists routes cannot hold that, and not on `$verbs`. Its name and token come from stackumi/restact#222: the member
+document that lists routes cannot hold that, and not on `$verbs`. Its name and token come from restact/restact#222: the member
 `ownedByCaller` and the token `verb-owned-by-caller` (merged in the draft), each defined once as a constant. The marker tells a caller one bit about
 itself and names no one. The bridge counts it only as the JSON value `true`; a string, a number or `null` is absent.
 
@@ -122,7 +122,7 @@ Christopher Byrd ruled on 2026-12-01, each as recommended:
 
 1. The variable and its default, `read-only`, which refuses on a host without `invocation-write-scope`.
 2. The marker is a per-route boolean with its own token; the race and inherited-verb cases wait for restactd#390's pin.
-3. The restactd change merges after the restactd side of stackumi/restact#222. It is built now; the marker path is tested with mocked
+3. The restactd change merges after the restactd side of restact/restact#222. It is built now; the marker path is tested with mocked
    discovery, and the black-box suite exercises the marker-absent fail-closed path until the host emits the marker.
 4. Accessor dispatch through `put_object` and `delete_object`, and registration targets, are included.
 5. No bearer, no gate.
@@ -161,7 +161,7 @@ Christopher Byrd ruled on 2026-12-01, each as recommended:
 ## Channel reach
 
 - **The `restact mcp` bridge:** the whole change, including `tools/list`, `invoke_verb`, the data tools and registration.
-- **HTTP API and host:** unchanged by this ADR. The marker is a separate standard change (stackumi/restact#222).
+- **HTTP API and host:** unchanged by this ADR. The marker is a separate standard change (restact/restact#222).
 - **The `/mcp` facet:** unaffected; its harness sets the header itself.
 - **`plugins/` skills and cheat-sheets:** `restact-client`'s README (bearer setup) and the `restact-data-plane` skill describe the variable and the effect of its default.
 
@@ -175,6 +175,6 @@ Christopher Byrd ruled on 2026-12-01, each as recommended:
 
 ## References
 
-- restactd#1844, #1845, #1851, #390; stackumi/restact#222.
+- restactd#1844, #1845, #1851, #390; restact/restact#222.
 - ADR-0031, ADR-0037, ADR-0043, ADR-0095, ADR-0118 (D9, H5), ADR-0175, ADR-0188 (D3).
 - `cli/docs/mcp/DESIGN.md` D22, new D34; `cli/src/mcp/`.

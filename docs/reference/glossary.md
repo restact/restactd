@@ -24,7 +24,7 @@
 
 **Object.** A path in the server's tree. It holds data and may have verbs bound to it.
 
-**Presentation verbs.** An optional extension of REST:ACT in which a function returns a declarative UI document (media type `application/vnd.restact.ui+json`) instead of data. Specified in a separate draft in the [Specification repository](https://github.com/stackumi/restact).
+**Presentation verbs.** An optional extension of REST:ACT in which a function returns a declarative UI document (media type `application/vnd.restact.ui+json`) instead of data. Specified in a separate draft in the [Specification repository](https://github.com/restact/restact).
 
 **Registrant.** The principal who deployed a lifecycle hook or registered a schedule or subscription. These later run with the registrant's authority and nothing more.
 

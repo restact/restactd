@@ -408,6 +408,8 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_reown_wasm_exec = restactd.host.reown -> restactd.host.wasm_exec "uses" "" "Minor"
         r_replay_floor_events = restactd.host.replay_floor -> restactd.host.events "uses" "" "Minor"
         r_replay_floor_store = restactd.host.replay_floor -> restactd.host.store "uses" "" "Minor"
+        r_request_auth = restactd.host.request -> restactd.host.auth "uses" "" "Minor"
+        r_request_policy = restactd.host.request -> restactd.host.policy "uses" "" "Minor"
         r_request_sync = restactd.host.request -> restactd.host.sync "uses" "" "Minor"
         r_response_budget_lib = restactd.host.response_budget -> restactd.host.lib "uses" "" "Minor"
         r_secrets_boot_error = restactd.host.secrets -> restactd.host.boot_error "uses" "" "Minor"

@@ -26,7 +26,7 @@ gate. Two adjacent weaknesses came from the same audit:
 
 1. `PUT :verb/policy` honored `write`, so a `write`-grantee could rewrite `write` to exclude the
    owner or take over the policy. This also diverged from
-   [`spec/registries/verb-property-names.md`](https://github.com/stackumi/restact-specs/blob/main/registries/verb-property-names.md), which lists
+   [`spec/registries/verb-property-names.md`](https://github.com/restact/restact/blob/main/registries/verb-property-names.md), which lists
    the `policy` property's governing actions as `read`, `manage`, and from the draft's
    §Authorization, which defines `manage` as "changing policy/ownership".
 2. `DELETE :verb/code` honored `write`, so a `write`-grantee could delete the verb and re-`POST`

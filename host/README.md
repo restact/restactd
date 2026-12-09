@@ -5,7 +5,7 @@ a **management plane** (upload, the `:verb/{code,policy,meta,props}` sub-resourc
 **invocation plane** (run a verb as `GET` function / `POST` action, under hard limits, with
 composition and runs-as-caller), and the bare-object **data plane** (`GET`/`PUT /v1/<obj>` — the
 noun). Verbs can read and write that object data through the gated `object` capability
-([ADR-0023]). It can also serve the static [site](https://github.com/stackumi/restactd/tree/main/site) same-origin — including the project's
+([ADR-0023]). It can also serve the static [site](https://github.com/restact/restactd/tree/main/site) same-origin — including the project's
 docs, rendered live by the `docs:renderHTML` verb — opt-in via `RESTACT_BUILTIN_SITE=1`
 ([ADR-0106]); off by default.
 
@@ -45,10 +45,10 @@ Configuration is by environment variable (all optional):
 | `executors.rs` | The `Executor` trait seam (lets a process/microVM/cloud backend replace the in-process one without touching the HTTP layer). |
 | `process_exec.rs` | The process-isolation `Executor` backend ([ADR-0019]): a worker subprocess over a small wire protocol. |
 
-The host is the stable target the [conformance suite](https://github.com/stackumi/restactd/tree/main/conformance) asserts against, and the
-design decisions behind it are recorded in [`spec/decisions/`](https://github.com/stackumi/restactd/tree/main/spec/decisions) (indexed in its README). For the full developer workflow see [`CLAUDE.md`](https://github.com/stackumi/restactd/blob/main/CLAUDE.md).
+The host is the stable target the [conformance suite](https://github.com/restact/restactd/tree/main/conformance) asserts against, and the
+design decisions behind it are recorded in [`spec/decisions/`](https://github.com/restact/restactd/tree/main/spec/decisions) (indexed in its README). For the full developer workflow see [`CLAUDE.md`](https://github.com/restact/restactd/blob/main/CLAUDE.md).
 
-[ADR-0019]: https://github.com/stackumi/restactd/blob/main/spec/decisions/0019-process-isolation-backend.md
-[ADR-0024]: https://github.com/stackumi/restactd/blob/main/spec/decisions/0024-js-scripting-embed-interpret.md
-[ADR-0026]: https://github.com/stackumi/restactd/blob/main/spec/decisions/0026-frontend-agnostic-identity-seam.md
-[ADR-0106]: https://github.com/stackumi/restactd/blob/main/spec/decisions/0106-builtin-site-off-by-default.md
+[ADR-0019]: https://github.com/restact/restactd/blob/main/spec/decisions/0019-process-isolation-backend.md
+[ADR-0024]: https://github.com/restact/restactd/blob/main/spec/decisions/0024-js-scripting-embed-interpret.md
+[ADR-0026]: https://github.com/restact/restactd/blob/main/spec/decisions/0026-frontend-agnostic-identity-seam.md
+[ADR-0106]: https://github.com/restact/restactd/blob/main/spec/decisions/0106-builtin-site-off-by-default.md

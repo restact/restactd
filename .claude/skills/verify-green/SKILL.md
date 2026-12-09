@@ -59,7 +59,7 @@ default port fails its preflight (exit 2, naming the process that holds the port
    second host, spike-smoke's delegation host) or fixed ports (m4's HTTP bridge on 18080), so
    check those are free too.
    `scripts/ci/lanes.sh` sets ports itself: warmup on 9171 and lanes A/B/C on 9181/9191/9201 (each plus the +1 neighbour), overridable with `RESTACT_LANES_PORTS="warmup=… A=… B=… C=…"` (every lane needs a numeric port, or it exits 2). Don't run it while a suite or `run-host` holds one of those ports.
-2. Mark the draft ready (`gh pr ready`) and let CI run `suites` on `arc-restact` — that is the
+2. Mark the draft ready (`gh pr ready`) and let CI run `suites` on the GitHub-hosted runner — that is the
    authoritative run.
 3. Only with a maintainer's OK: `k3d cluster stop dev` (it holds the local registry and app-run deploy
    targets, so leaving it up is the default).

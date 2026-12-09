@@ -20,7 +20,7 @@ the standing `{target, dir}` / `{target, after}` / `{target}` commit contracts.
 
 Additive amendment to the v0.7 vocabulary, no version bump (the ADR-0063/0067 amendment precedent):
 
-- The `viewEmbed` entry in [`../registries/ui-catalog-nodes.md`](https://github.com/stackumi/restact-specs/blob/main/registries/ui-catalog-nodes.md)
+- The `viewEmbed` entry in [`../registries/ui-catalog-nodes.md`](https://github.com/restact/restact/blob/main/registries/ui-catalog-nodes.md)
   gains `move` / `remove`, the **`move` and `remove` facet contracts** by reference, exactly as on
   every sibling block node. No new contract text: routes, targets, commit forms (including the
   positional form), validation gates and ignore-on-invalid degradation are ADR-0063's.

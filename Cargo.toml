@@ -14,7 +14,7 @@ exclude = ["sdk", "examples"]
 version = "0.0.0"
 edition = "2021"
 license = "Apache-2.0"
-repository = "https://github.com/stackumi/restactd"
+repository = "https://github.com/restact/restactd"
 rust-version = "1.99"
 
 # Exact requirements on the lockstep crates, so a published crate can only build against the
