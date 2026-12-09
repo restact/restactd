@@ -2,6 +2,12 @@
 "use strict";
 
 const $ = (id) => document.getElementById(id);
+
+// Show or hide an element through the .hidden class: the page's CSP allows no inline style
+// attribute, so visibility lives in the stylesheet.
+function setShown(el, on) {
+  if (el) el.classList.toggle("hidden", !on);
+}
 // The playground is a static page on its own origin; it calls a host across CORS (ADR-0194).
 const DEFAULT_BASE = "http://127.0.0.1:8080";
 
@@ -24,7 +30,7 @@ function baseFromLocation() {
   return normalizeBase(host);
 }
 
-const base = () => normalizeBase($("base").value);
+const base = () => activeBase;
 
 // Encode a path's `{id}` brace placeholders so fetch() doesn't choke on them and
 // the host receives the literal pattern segment (mirrors curl's -g requirement).
@@ -32,7 +38,7 @@ const encPath = (p) => p.replace(/\{/g, "%7B").replace(/\}/g, "%7D");
 
 // Perform a request; returns { status, headers, text }.
 async function api(method, path, { headers = {}, body = undefined } = {}) {
-  const resp = await fetch(base() + path, { method, headers, body });
+  const resp = await fetch(base() + path, { method, headers, body, redirect: "error" });
   const text = await resp.text();
   return { status: resp.status, headers: resp.headers, text };
 }
@@ -109,21 +115,21 @@ const OPTIONAL_FEATURES = [
 // Optional surfaces a default host does not advertise; the suite skips them there.
 const NOT_YET = ["atomic-invocation", "transactional"];
 
-// The verb declarations a descriptor carries, as short escaped chips.
+// The declarations a verb descriptor carries (capabilities.interfaces, callGraph, runsAs,
+// requiresFeatures, produces), as short chips. Every value comes from the host, so each is escaped.
 function declChips(d) {
   const chips = [];
   const tag = (label, value) => `<span class="tag">${esc(label)}: ${esc(value)}</span>`;
-  if (d.description) chips.push(`<span class="dim">${esc(d.description)}</span>`);
-  if (d.produces) chips.push(tag("produces", d.produces));
-  const calls = Array.isArray(d.calls) ? d.calls : d.calls ? [d.calls] : [];
-  if (calls.length) chips.push(tag("calls", calls.join(", ")));
-  if (d.grants && typeof d.grants === "object") {
-    for (const [k, v] of Object.entries(d.grants)) chips.push(tag("grant " + k, v));
-  } else if (d.grants) {
-    chips.push(tag("grants", d.grants));
+  const list = (x) => (Array.isArray(x) ? x : x == null ? [] : [x]);
+  const caps = d.capabilities || {};
+  for (const i of list(caps.interfaces)) chips.push(tag("capability", i));
+  for (const c of list(d.callGraph)) {
+    const e = c && typeof c === "object" ? c : { verb: c };
+    chips.push(tag("calls", e.verb) .replace("</span>", e.kind ? ` (${esc(e.kind)})</span>` : "</span>"));
   }
-  if (d.inputSchema !== undefined) chips.push(tag("input", typeof d.inputSchema === "string" ? d.inputSchema : "schema"));
-  if (d.outputSchema !== undefined) chips.push(tag("output", typeof d.outputSchema === "string" ? d.outputSchema : "schema"));
+  if (d.runsAs) chips.push(tag("runs as", d.runsAs));
+  for (const f of list(d.requiresFeatures)) chips.push(tag("requires", f));
+  if (d.produces) chips.push(tag("produces", d.produces));
   return chips.join(" ");
 }
 
@@ -172,16 +178,18 @@ function renderSelfCheck(features) {
   }
 }
 
-// Reflect the active base in the page and the title line.
-function showBase() {
-  const b = base();
-  $("base").value = b;
+// The base every call uses. It is the one the page shows (#base-active); editing the input
+// changes it only on Refresh or Enter (applyBase), so what is shown is what is called.
+let activeBase = DEFAULT_BASE;
+
+function applyBase() {
+  activeBase = normalizeBase($("base").value);
+  $("base").value = activeBase;
   const el = $("base-active");
-  if (el) el.textContent = b;
+  if (el) el.textContent = activeBase;
 }
 
 async function refresh() {
-  showBase();
   $("conn").textContent = "";
   try {
     const r = await api("GET", "/.well-known/restact");
@@ -200,7 +208,7 @@ async function refresh() {
       listObjects();
     } else {
       const w = $("o-browser-wrap");
-      if (w) w.style.display = "none";
+      setShown(w, false);
     }
     setDot(true);
     $("conn").innerHTML = `<span class="ok">connected</span>`;
@@ -233,7 +241,7 @@ function applyLangs(langs) {
   let firstVisible = null;
   sel.querySelectorAll("li").forEach((li) => {
     const ok = usable.has(li.dataset.value);
-    li.style.display = ok ? "" : "none";
+    setShown(li, ok);
     if (ok && !firstVisible) firstVisible = li.dataset.value;
   });
   // If the selected language is no longer offered, fall back to the first shown.
@@ -242,7 +250,7 @@ function applyLangs(langs) {
     onLangChange();
   }
   const wrap = sel.closest(".lang-wrap");
-  if (wrap) wrap.style.display = usable.size > 1 ? "" : "none";
+  setShown(wrap, usable.size > 1);
 }
 
 // Re-load the current example in the freshly-picked language and update the
@@ -272,7 +280,7 @@ let editing = null;
 function enterEditMode(info) {
   editing = info;
   $("d-deploy").textContent = info ? "Update verb" : "Deploy";
-  $("d-new").style.display = info ? "" : "none";
+  setShown($("d-new"), !!info);
 }
 
 // The verb currently loaded from discovery (source OR wasm) for management —
@@ -286,16 +294,16 @@ let loadedVerb = null;
 // loaded verb. Called from loadVerb — any deployed verb is manageable.
 function showManage(route) {
   loadedVerb = { route };
-  if ($("policy-box")) $("policy-box").style.display = "";
-  if ($("d-delete")) $("d-delete").style.display = "";
+  setShown($("policy-box"), true);
+  setShown($("d-delete"), true);
   if ($("p-route")) $("p-route").value = route;
 }
 
 // Hide the manage UI — we're authoring a fresh verb, not managing a deployed one.
 function hideManage() {
   loadedVerb = null;
-  if ($("policy-box")) $("policy-box").style.display = "none";
-  if ($("d-delete")) $("d-delete").style.display = "none";
+  setShown($("policy-box"), false);
+  setShown($("d-delete"), false);
   if ($("pol-out")) $("pol-out").textContent = "";
 }
 
@@ -494,7 +502,7 @@ function setSelect(id, value) {
 // the currently-selected language so the starter code matches the picker.
 const EXAMPLES = {
   hello: { files: { "text/javascript": "hello.js", "text/x-python": "hello.py" }, route: "hello:greet", kind: "function", invokeRoute: "hello:greet", method: "GET", body: "Ada" },
-  whoami: { files: { "text/javascript": "whoami.js", "text/x-python": "whoami.py" }, route: "whoami:me", kind: "function", invokeRoute: "whoami:me", method: "GET", body: "", note: "caller identity is ambient (no grant) — with no auth configured you'll see anonymous; send a bearer token and the subject/roles fill in" },
+  whoami: { files: { "text/javascript": "whoami.js", "text/x-python": "whoami.py" }, route: "whoami:me", kind: "function", invokeRoute: "whoami:me", method: "GET", body: "", note: "caller identity is ambient (no grant). The playground has no bearer field and calls anonymously, so you will see the anonymous caller; a host with authentication fills in the subject and roles for a bearer token sent by another client" },
   counter: { files: { "text/javascript": "counter.js", "text/x-python": "counter.py" }, route: "counters/{id}:increment", kind: "action", invokeRoute: "counters/1:increment", method: "POST", body: "" },
   global: {
     files: { "text/javascript": "counter.js", "text/x-python": "counter.py" }, route: "pages/{id}:hit", kind: "action",
@@ -521,7 +529,7 @@ async function loadExample(name) {
   const file = ex.files[lang] || ex.files["text/javascript"];
   $("code").value = "loading…";
   // The example sources ship beside this page, not on the host.
-  const r = await fetch("./examples/" + file);
+  const r = await fetch("./examples/" + file, { redirect: "error" });
   $("code").value = r.ok ? await r.text() : "// could not load ./examples/" + file + " (HTTP " + r.status + ")";
   $("d-route").value = ex.route;
   if ($("p-route")) $("p-route").value = ex.route;
@@ -824,8 +832,8 @@ async function listObjects() {
   const wrap = $("o-browser-wrap");
   let r;
   try { r = await api("GET", "/v1"); }
-  catch (_) { if (wrap) wrap.style.display = "none"; return; }
-  if (r.status !== 200) { if (wrap) wrap.style.display = "none"; return; }
+  catch (_) { setShown(wrap, false); return; }
+  if (r.status !== 200) { setShown(wrap, false); return; }
   let doc;
   try { doc = JSON.parse(r.text); } catch (_) { return; }
   const objs = doc.objects || [];
@@ -836,7 +844,7 @@ async function listObjects() {
         `<tr data-path="${esc(o.path)}" title="load this object">` +
         `<td>${esc(o.path)}</td><td class="dim">${esc(String(o.properties))}</td></tr>`).join("")
     : `<tr><td colspan="2" class="dim">no objects stored yet</td></tr>`;
-  if (wrap) wrap.style.display = "";
+  setShown(wrap, true);
 }
 
 // Load a browsed object into the path field + editor.
@@ -882,9 +890,38 @@ function initSelects() {
   document.addEventListener("click", () => allSelects.forEach((s) => s.classList.remove("open")));
 }
 
+// Button actions by name (data-act). Each is called with its data-arg only.
+const ACTIONS = {
+  refresh: () => { applyBase(); refresh(); },
+  loadExample: (n) => loadExample(n),
+  authorAndDeploy: () => authorAndDeploy(),
+  newVerb: () => newVerb(),
+  deleteVerb: () => deleteVerb(),
+  savePolicy: () => savePolicy(),
+  invoke: () => invoke(),
+  loadProps: () => loadProps(),
+  addPropRow: () => addPropRow(),
+  saveProps: () => saveProps(),
+  objectGet: () => objectGet(),
+  objectSave: () => objectSave(),
+  objectDelete: () => objectDelete(),
+  quick: (c) => quick(c),
+};
+
 window.addEventListener("DOMContentLoaded", () => {
   initSelects();
   $("base").value = baseFromLocation();
+  applyBase();
+  // The buttons carry data-act (and data-arg) read by one delegated listener; there are no
+  // inline handlers, so the page's CSP needs no 'unsafe-inline'.
+  document.addEventListener("click", (e) => {
+    const el = e.target && e.target.closest ? e.target.closest("[data-act]") : null;
+    const fn = el && ACTIONS[el.dataset.act];
+    if (fn) fn(el.dataset.arg);
+  });
+  $("base").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { applyBase(); refresh(); }
+  });
   // Delegated row clicks. The clicked row's value lives in a data- attribute and
   // is read via `dataset` (a plain string, never re-parsed as JS), so a verb
   // route or object path containing quotes cannot break out and execute. The
@@ -918,7 +955,7 @@ window.addEventListener("DOMContentLoaded", () => {
   }
   refresh();
   // Prefill the editor (only on the playground page). A `#counter` / `#hello`
-  // hash (e.g. from the demos page) selects which example to load.
+  // hash selects which example to load.
   if ($("code")) {
     const want = location.hash.replace(/^#/, "");
     loadExample(EXAMPLES[want] ? want : "hello");

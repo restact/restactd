@@ -310,9 +310,10 @@ test("every Discovery-panel value from a hostile host goes through esc()", async
 
 test("index.html carries a strict CSP, no inline handlers and no third-party assets", () => {
   const html = readFileSync(join(dir, "index.html"), "utf8");
-  const m = html.match(/<meta[^>]*http-equiv=["']Content-Security-Policy["'][^>]*content=["']([^"']*)["']/i);
+  // The value holds single quotes ('self'), so it ends at the quote that opened it.
+  const m = html.match(/<meta[^>]*http-equiv=["']Content-Security-Policy["'][^>]*content=(["'])(.*?)\1/i);
   assert.ok(m, "index.html must have a Content-Security-Policy meta tag");
-  const d = Object.fromEntries(m[1].split(";").map((x) => x.trim()).filter(Boolean).map((x) => { const [k, ...v] = x.split(/\s+/); return [k, v]; }));
+  const d = Object.fromEntries(m[2].split(";").map((x) => x.trim()).filter(Boolean).map((x) => { const [k, ...v] = x.split(/\s+/); return [k, v]; }));
   assert.deepStrictEqual(d["default-src"], ["'self'"]);
   assert.deepStrictEqual(d["script-src"], ["'self'"], "script-src must be 'self' only, no 'unsafe-inline'");
   assert.ok(d["connect-src"] && d["connect-src"].includes("http:") && d["connect-src"].includes("https:"), "connect-src must allow http: and https:");

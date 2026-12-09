@@ -17,8 +17,8 @@
   --act-dim:   #3a2c17;
   --err:       #ff6b5e;
   --brand:     var(--fn);
-  --mono: "Space Mono", ui-monospace, "SF Mono", Menlo, monospace;
-  --sans: "Hanken Grotesk", system-ui, sans-serif;
+  --mono: ui-monospace, "SF Mono", Menlo, monospace;
+  --sans: system-ui, sans-serif;
   --measure: 46rem;   /* shared prose line length, so paragraph right edges align */
 }
 
@@ -353,3 +353,12 @@ table.prop-table { table-layout: fixed; min-width: 760px; margin-top: 0; }
 .verbs-table td.decl .tag { display: inline-block; margin: 2px 4px 2px 0; }
 .subhead { font-family: var(--mono); font-size: 14px; margin: 22px 0 4px; }
 .pills + .hint, .hint + .pills { margin-top: 8px; }
+
+/* state and spacing classes: the page's CSP allows no inline style attribute */
+.hidden { display: none !important; }
+.quick-gap { margin-bottom: 14px; }
+.row-gap { margin-top: 14px; }
+.status-line { margin: 0; align-self: center; flex: 1; }
+.plain-label { text-transform: none; letter-spacing: 0; font-weight: 400; }
+.hint.tight { margin: 0 0 12px; }
+code.fn { color: var(--fn); }

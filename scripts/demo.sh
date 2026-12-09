@@ -64,7 +64,9 @@ cleanup() {
   kill "$HOST_PID" 2>/dev/null || true
   test_host_kill_port
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 say "waiting for the host to answer at $BASE"
 up=0
