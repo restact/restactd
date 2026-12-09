@@ -88,12 +88,12 @@ build-all: build build-examples build-runners ## Build host + example verbs + bo
 
 ##@ Run
 .PHONY: run
-run: ## Run the host (debug) on :8080, with the built-in site and the example content (RESTACT_EXAMPLES=1) — build-all first for the demo/docs/JS/Python tiers
-	RESTACT_EXAMPLES=1 RESTACT_BUILTIN_SITE=1 cargo run -p restactd
+run: ## Run the host (debug) on :8080, with the built-in site and the example content (RESTACT_SEED_DIRS) — build-all first for the demo/docs/JS/Python tiers
+	RESTACT_SEED_DIRS=examples:site/examples:docs RESTACT_BUILTIN_SITE=1 cargo run -p restactd
 
 .PHONY: run-release
-run-release: ## Run the host (release) on :8080, with the built-in site and the example content (RESTACT_EXAMPLES=1)
-	RESTACT_EXAMPLES=1 RESTACT_BUILTIN_SITE=1 cargo run -p restactd --release
+run-release: ## Run the host (release) on :8080, with the built-in site and the example content (RESTACT_SEED_DIRS)
+	RESTACT_SEED_DIRS=examples:site/examples:docs RESTACT_BUILTIN_SITE=1 cargo run -p restactd --release
 
 .PHONY: kill
 kill: ## Stop the restactd on RESTACT_BIND's port (default 8080); an isolating host lsof cannot see is found through RESTACT_DATA_DIR's lock. Leaves other processes alone
@@ -527,11 +527,11 @@ check-env-namespaces-selftest: ## Contract test for check-env-namespaces: each d
 	./scripts/check-env-namespaces-selftest.sh
 
 .PHONY: check-seeded-docs
-check-seeded-docs: ## Guard: every page SEEDED_DOCS lists exists under docs/, and site/docs.html and scripts/seed-docs.sh list the same pages
+check-seeded-docs: ## Guard: every page docs/restact-seed.json seeds exists under docs/ with the title its heading gives, and site/docs.html lists the same pages
 	python3 scripts/check-seeded-docs.py
 
 .PHONY: check-seeded-docs-selftest
-check-seeded-docs-selftest: ## Contract test for check-seeded-docs: a missing page, an extra row and a differing loop each fail
+check-seeded-docs-selftest: ## Contract test for check-seeded-docs: a missing page, an extra row, a missing row and a drifted title each fail
 	./scripts/check-seeded-docs-selftest.sh
 
 .PHONY: check-cli-buildinfo
@@ -751,10 +751,6 @@ plugins-e2e: ## Drive the client plugin's restact CLI commands end-to-end agains
 	./scripts/plugins-e2e.sh
 
 ##@ Docs
-.PHONY: seed-docs
-seed-docs: ## Over REST: PUT the listed docs pages (SEEDED_DOCS) as object data + deploy docs:renderHTML (needs a running host)
-	./scripts/seed-docs.sh
-
 .PHONY: adr-index-test
 adr-index-test: ## Test the ADR index/lint generator against fixtures (scripts/adr-index.py)
 	./scripts/test-adr-index.sh
@@ -794,14 +790,16 @@ image-check: ## Structure + boot smoke of a built image: make image-check IMAGE=
 # The image has no authentication, so it starts only with RESTACT_ALLOW_UNAUTHENTICATED_BIND, and
 # docker-run passes that only while PORT publishes on loopback. A wider PORT is refused at boot.
 DOCKER_RUN_UNAUTH = $(if $(filter 127.0.0.1:% [::1]:%,$(PORT)),-e RESTACT_ALLOW_UNAUTHENTICATED_BIND=1)
+# The bundles the image ships under /app (absolute, as the image's WORKDIR is /app).
+DOCKER_SEED_DIRS = /app/examples:/app/site/examples:/app/docs
 
 .PHONY: docker-run
 docker-run: ## Run the image in the foreground, $(PORT) -> 8080 (default loopback only; it has no authentication, so a PORT beyond loopback such as 0.0.0.0:8080 is refused at boot; the image answers only to Host localhost, 127.0.0.1 and [::1] by default; set RESTACT_ALLOWED_HOSTS in the container environment for other names), persisting to volume $(DATA_VOL), with the built-in site and no authentication
-	docker run --rm -p $(PORT):8080 -v $(DATA_VOL):/data -e RESTACT_EXAMPLES=1 -e RESTACT_BUILTIN_SITE=1 $(DOCKER_RUN_UNAUTH) --name $(CONTAINER) $(IMAGE):$(TAG)
+	docker run --rm -p $(PORT):8080 -v $(DATA_VOL):/data -e RESTACT_SEED_DIRS=$(DOCKER_SEED_DIRS) -e RESTACT_BUILTIN_SITE=1 $(DOCKER_RUN_UNAUTH) --name $(CONTAINER) $(IMAGE):$(TAG)
 
 .PHONY: docker-run-d
 docker-run-d: ## Run the image detached, with the built-in site and no authentication
-	docker run -d -p $(PORT):8080 -v $(DATA_VOL):/data -e RESTACT_EXAMPLES=1 -e RESTACT_BUILTIN_SITE=1 $(DOCKER_RUN_UNAUTH) --name $(CONTAINER) $(IMAGE):$(TAG)
+	docker run -d -p $(PORT):8080 -v $(DATA_VOL):/data -e RESTACT_SEED_DIRS=$(DOCKER_SEED_DIRS) -e RESTACT_BUILTIN_SITE=1 $(DOCKER_RUN_UNAUTH) --name $(CONTAINER) $(IMAGE):$(TAG)
 
 .PHONY: docker-logs
 docker-logs: ## Tail logs of the running container

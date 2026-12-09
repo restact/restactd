@@ -10,8 +10,8 @@
 #
 # Skip-list. Evidence, from an rg sweep of host/, conformance/, cli/, scripts/, plugins/tools,
 # sdk/, examples/, site/ and the Makefile for readers of each path (2026-10-17):
-#   docs/<subdir>/**    skippable, except docs/guides/rust.md, whose code blocks make check-rust-snippets compiles. Nothing opens a docs subdirectory: bootstrap.rs seeds a fixed list of
-#                       top-level pages (SEEDED_DOCS), and no test or script names docs/design, images,
+#   docs/<subdir>/**    skippable, except docs/guides/rust.md, whose code blocks make check-rust-snippets compiles. Nothing opens a docs subdirectory: docs/restact-seed.json lists a fixed set of
+#                       top-level pages, and no test or script names docs/design, images,
 #                       notes or architecture/subsystems (the only hits are comments and the rebrand excludes).
 #   spec/decisions/NNNN-*.md   skippable EXCEPT 0100-observability-tracing-otlp.md, which
 #                       host/tests/adr0100_c9_table.rs parses. No other test, script or crate opens
@@ -30,9 +30,9 @@
 #   docs/*.md          skippable. Every suite host seeds scripts/fixtures/docs (scripts/lib/test-host.sh
 #                       exports RESTACT_SEED_DIRS; the few suites that do not source it set it themselves)
 #                       and the site disclosure test serves a fixture tree, so no heavy job reads live
-#                       prose (restact#372). A rename or removal of a page the bootstrap seeds
-#                       (SEEDED_DOCS) is caught by `make check-seeded-docs` in the always-running static
-#                       job; the heavy cargo test that also checks it does not run on a docs-only change.
+#                       prose (restact#372). A rename or removal of a page the docs bundle seeds
+#                       (docs/restact-seed.json), or a heading that drifts from its manifest title, is caught by
+#                       `make check-seeded-docs` in the always-running static job.
 #                       Only .md files: any other top-level docs/
 #                       file stays heavy.
 #   spec/decisions/README.md   skippable, same reason.

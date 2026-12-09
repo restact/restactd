@@ -11,8 +11,9 @@
 #              — the image does NOT set this itself; off is the binary's own
 #              default).
 #              The example content (demo verbs, JS/Python examples, docs
-#              objects, renderers) is off as well: set `-e RESTACT_EXAMPLES=1`
-#              to seed it (ADR-0132). The scripting runners register either way.
+#              objects, renderers) is off as well: set
+#              `-e RESTACT_SEED_DIRS=/app/examples:/app/site/examples:/app/docs`
+#              to seed it (ADR-0193). The scripting runners register either way.
 #
 # The two language tiers are optional (ADR-0024 JS / ADR-0025 Python). They are
 # ON by default; `--build-arg WITH_JS=false` / `--build-arg WITH_PY=false` (exactly `true` or `false`)
@@ -92,7 +93,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cp examples/demo/target/wasm32-wasip1/release/demo.wasm \
        /out/examples/demo/target/wasm32-wasip1/release/
 
-# 2) Rust example verbs. render-html gates the docs bootstrap; the rest are
+# 2) Rust example verbs. render-html is the docs renderer; the rest are
 #    demo verbs. cargo-component emits underscore-named wasm (render-html ->
 #    render_html.wasm) which is exactly what the host's defaults expect.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
@@ -127,7 +128,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # ---- Prep: the world-readable /out tree (the runners join it here) and the empty /data directory ----
 # The runtime stage has no shell, so every chmod happens here. cargo-component emits some wasip1
 # component artifacts mode 0600, which the non-root runtime user could not read (and an
-# unreadable render_html.wasm silently skips the docs bootstrap).
+# unreadable render_html.wasm is skipped at seeding, as an optional entry).
 FROM builder AS prep
 # The tiers join through bind mounts, not `COPY --from=js /`: BuildKit reuses a COPY's cached result from an empty
 # stage across stage choices, so a WITH_JS=false build after a default one would carry the runner (docker 29.9).
@@ -135,7 +136,8 @@ RUN --mount=type=bind,from=js,target=/tiers/js --mount=type=bind,from=py,target=
     mkdir -p /out/examples/js-runner/target/wasm32-wasip2/release /out/examples/py-runner/target/wasm32-wasip2/release && \
     cp -a /tiers/js/. /out/examples/js-runner/target/wasm32-wasip2/release/ && \
     cp -a /tiers/py/. /out/examples/py-runner/target/wasm32-wasip2/release/
-RUN chmod -R a+rX /out /src/site /src/docs /src/openapi /src/wit /src/conformance && \
+RUN cp examples/restact-seed.json /out/examples/restact-seed.json && \
+    chmod -R a+rX /out /src/site /src/docs /src/openapi /src/wit /src/conformance && \
     chmod 0755 /restactd && \
     mkdir -p /prep/data /prep/doc && \
     cp LICENSE /prep/doc/LICENSE && \
@@ -156,10 +158,10 @@ COPY --from=prep /out/examples        /app/examples
 
 # The built-in static site + the read-only repo docs it links same-origin
 # (openapi, examples, conformance, wit) — both OFF by default (ADR-0106); an
-# operator turns them on with `-e RESTACT_BUILTIN_SITE=1`. docs/ is the default
-# RESTACT_DOCS_DIR the example bootstrap seeds from. spec/ is left out: the site
-# links nothing under it. Copied unconditionally: site/examples also feeds the
-# example-verb bootstrap, which runs only with RESTACT_EXAMPLES=1.
+# operator turns them on with `-e RESTACT_BUILTIN_SITE=1`. docs/ and site/examples
+# each carry a restact-seed.json bundle (examples/ gets its own copy in the prep
+# stage); they are read only when RESTACT_SEED_DIRS names them. spec/ is left out:
+# the site links nothing under it.
 COPY --from=prep /src/site            /app/site
 COPY --from=prep /src/docs            /app/docs
 COPY --from=prep /src/openapi         /app/openapi

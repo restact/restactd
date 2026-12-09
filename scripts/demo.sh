@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # demo.sh — one-command local demo tour.
 #
-# Launches the host with everything its startup bootstrap seeds — the demo verbs
+# Launches the host with everything RESTACT_SEED_DIRS seeds (ADR-0193) — the demo verbs
 # (`demo:run` etc.), the JS/Python playground examples (when the runners are
 # built), the rendered `docs:*` pages — plus the small book-library dataset from
 # scripts/seed-demo.sh (the DEMO.md corpus: library/book/<n> + derived
@@ -23,7 +23,7 @@ LOG="${TMPDIR:-/tmp}/restact-demo.log"
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 
 # ---------------------------------------------------------------------------
-# Build what's missing. The host bootstrap is best-effort (a missing artifact
+# Build what's missing. Every seeded entry is optional (a missing artifact
 # just means that demo is skipped), so only the host itself is mandatory.
 # ---------------------------------------------------------------------------
 if [ ! -x "$HOST_BIN" ]; then
@@ -49,7 +49,7 @@ for _ in $(seq 1 50); do
   sleep 0.1
 done
 
-say "starting the host (in-memory store, demo bootstrap; log: $LOG)"
+say "starting the host (in-memory store, seeded examples; log: $LOG)"
 RESTACT_SEED_DIRS="$PWD/examples:$PWD/site/examples:$PWD/docs" RESTACT_BUILTIN_SITE=1 RESTACT_DEMO_NATIVE=1 "$HOST_BIN" >"$LOG" 2>&1 &
 HOST_PID=$!
 cleanup() {

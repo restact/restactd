@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
-"""Guard: the pages the host seeds as `docs/<name>` exist, and the places that repeat the list agree.
+"""Guard: the pages the docs bundle seeds exist with the right titles, and site/docs.html lists the same pages.
 
-SEEDED_DOCS in host/src/bootstrap.rs is the source of truth. Every entry must exist as
-docs/<stem>.md, and the DOCS rows of site/docs.html and the `for ... in` list of
-scripts/seed-docs.sh must name exactly the same pages. A docs-only change skips the heavy cargo
-tests, so this runs in the always-on static job (host/tests/docs_allowlist_423.rs keeps the same
-checks for the cargo run).
+docs/restact-seed.json (ADR-0193) is the source of truth: each `docs/<stem>` object entry names a page under docs/
+and carries the title "<first '# ' heading> — REST:ACT". The DOCS rows of site/docs.html must name exactly those stems.
+A docs-only change skips the heavy cargo tests, so this runs in the always-on static job.
 
 Usage: check-seeded-docs.py [REPO_ROOT]
 Exit 0 clean, 1 on a defect (named on stderr), 2 on a layout error.
 """
+import json
 import pathlib
 import re
 import sys
 from typing import NoReturn
+
+TITLE_SUFFIX = " — REST:ACT"
 
 
 def layout(msg: str) -> NoReturn:
@@ -28,15 +29,23 @@ def read(root: pathlib.Path, rel: str) -> str:
         layout(f"cannot read {rel}: {e}")
 
 
-def the_const(root: pathlib.Path) -> set[str]:
-    src = read(root, "host/src/bootstrap.rs")
-    m = re.search(r"const SEEDED_DOCS[^=]*=\s*&?\[(.*?)\]", src, re.S)
-    if not m:
-        layout("host/src/bootstrap.rs has no `const SEEDED_DOCS` array")
-    names = set(re.findall(r'"([^"]*)"', m.group(1)))
-    if not names:
-        layout("SEEDED_DOCS is empty")
-    return names
+def manifest_pages(root: pathlib.Path) -> dict[str, dict]:
+    """The `docs/<stem>` object entries of docs/restact-seed.json, by stem."""
+    try:
+        doc = json.loads(read(root, "docs/restact-seed.json"))
+    except ValueError as e:
+        layout(f"docs/restact-seed.json is not JSON: {e}")
+    entries = doc.get("entries") if isinstance(doc, dict) else None
+    if not isinstance(entries, list):
+        layout("docs/restact-seed.json has no `entries` array")
+    pages: dict[str, dict] = {}
+    for e in entries:
+        obj = e.get("object") if isinstance(e, dict) else None
+        if isinstance(obj, str) and obj.startswith("docs/") and "/" not in obj[5:] and obj[5:]:
+            pages[obj[5:]] = e
+    if not pages:
+        layout("docs/restact-seed.json has no `docs/<stem>` object entry")
+    return pages
 
 
 def site_rows(root: pathlib.Path) -> set[str]:
@@ -48,34 +57,17 @@ def site_rows(root: pathlib.Path) -> set[str]:
     j = body.find("];")
     if j < 0:
         layout("the DOCS array in site/docs.html is not closed")
-    return set(re.findall(r'\[\s*"([^"]*)"', body[:j]))
+    rows = set(re.findall(r'\[\s*"([^"]*)"', body[:j]))
+    if not rows:
+        layout("the DOCS array in site/docs.html is empty")
+    return rows
 
 
-def seed_loop(root: pathlib.Path) -> set[str]:
-    words: list[str] = []
-    in_loop = False
-    found = False
-    for line in read(root, "scripts/seed-docs.sh").splitlines():
-        t = line.strip()
-        if not in_loop:
-            if t.startswith("for ") and " in " in t:
-                in_loop = found = True
-                t = t.split(" in ", 1)[1]
-            else:
-                continue
-        for w in t.split():
-            w = w.rstrip(";")
-            if w == "\\":
-                continue
-            if w == "do":
-                in_loop = False
-                break
-            words.append(w.rstrip("\\").strip("\"'"))
-        if found and not in_loop:
-            break
-    if not found:
-        layout("scripts/seed-docs.sh has no `for <var> in <stems>; do` loop")
-    return set(words)
+def first_heading(text: str) -> str | None:
+    for line in text.splitlines():
+        if line.startswith("# "):
+            return line[2:].strip()
+    return None
 
 
 def main() -> int:
@@ -83,16 +75,30 @@ def main() -> int:
         print("usage: check-seeded-docs.py [REPO_ROOT]", file=sys.stderr)
         return 2
     root = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path(__file__).resolve().parent.parent
-    want = the_const(root)
+    pages = manifest_pages(root)
     bad = []
-    for stem in sorted(want):
-        if not (root / "docs" / f"{stem}.md").is_file():
-            bad.append(f"SEEDED_DOCS names {stem}, but docs/{stem}.md does not exist")
-    for what, got in (("site/docs.html DOCS", site_rows(root)), ("scripts/seed-docs.sh loop", seed_loop(root))):
-        for s in sorted(want - got):
-            bad.append(f"{what} is missing {s}, which SEEDED_DOCS lists")
-        for s in sorted(got - want):
-            bad.append(f"{what} names {s}, which SEEDED_DOCS does not list")
+    for stem, entry in sorted(pages.items()):
+        text = entry.get("text")
+        fname = text.get("document") if isinstance(text, dict) else None
+        if fname != f"{stem}.md":
+            bad.append(f"docs/{stem} reads {fname!r}, not {stem}.md")
+        page = root / "docs" / f"{stem}.md"
+        if not page.is_file():
+            bad.append(f"the manifest names {stem}, but docs/{stem}.md does not exist")
+            continue
+        h1 = first_heading(page.read_text(encoding="utf-8"))
+        members = entry.get("members")
+        title = members.get("title") if isinstance(members, dict) else None
+        if h1 is None:
+            bad.append(f"docs/{stem}.md has no '# ' heading to derive the title from")
+        elif title != h1 + TITLE_SUFFIX:
+            bad.append(f"the title of {stem} is {title!r}, but docs/{stem}.md's heading gives {h1 + TITLE_SUFFIX!r}")
+    got = site_rows(root)
+    want = set(pages)
+    for s in sorted(want - got):
+        bad.append(f"site/docs.html DOCS is missing {s}, which the manifest seeds")
+    for s in sorted(got - want):
+        bad.append(f"site/docs.html DOCS names {s}, which the manifest does not seed")
     for b in bad:
         print(f"check-seeded-docs: {b}", file=sys.stderr)
     if not bad:
