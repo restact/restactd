@@ -946,5 +946,6 @@ fn a_trip_in_the_constructor_lookup_of_a_completed_generators_return_ends_the_ca
             "var trace = ''; function invoke(i) { for (;;) { (async function* () {})().return(1); trace = 'after'; } }".to_string(),
         ),
     ];
-    all_answer(&looping, MIN_SCRIPT_HEAP_BYTES, Some(TICKS), &|a| cpu_budget(a), "error:cpu-budget (no backstop)");
+    // A loop of pending promises must reach the tick cap before it reaches the heap cap.
+    all_answer(&looping, 1 << 26, Some(TICKS), &|a| cpu_budget(a), "error:cpu-budget (no backstop)");
 }

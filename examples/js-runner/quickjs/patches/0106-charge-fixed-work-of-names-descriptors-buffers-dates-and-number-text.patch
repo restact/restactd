@@ -77,10 +77,10 @@ which a later patch charges.
 Upstream: none yet
 License: MIT
 ---
- quickjs.c | 183 ++++++++++++++++++++++++++++++++++++++++++++++++-----
+ quickjs.c | 183 ++++++++++++++++++++++++++++++++++++++++++++++++++++------
  1 file changed, 166 insertions(+), 17 deletions(-)
 diff --git i/quickjs.c w/quickjs.c
-index 4debf10..29ac7ae 100644
+index 1bebf89..cc270db 100644
 --- i/quickjs.c
 +++ w/quickjs.c
 @@ -1554,6 +1554,31 @@ static inline void js_debit_fixed_work(JSContext *ctx, int64_t fuel);
@@ -115,7 +115,7 @@ index 4debf10..29ac7ae 100644
  #define JS_POLL_FUEL_COPY          1 /* bulk work: a byte moved, filled or zeroed by memmove, memset or calloc (fuel) */
  #define JS_POLL_FUEL_FLATTEN_WIDE  36 /* a character of a rope that flattens to wide text: 16 when every leaf is wide, 36 when one is 8-bit and widened */
  /* The keyed hash on the runner build, measured (fuel) on strings of 512 Ki characters and on ropes of 400 leaves: */
-@@ -9640,8 +9665,7 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
+@@ -9645,8 +9670,7 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
  #define JS_POLL_JSON_BYTES_PER_UNIT  8 /* bytes of JSON text scanned into tokens */
  #define JS_POLL_JSON_VALUE_BYTES    16 /* a JSON value, in bytes of text, when deciding to poll */
  #define JS_POLL_JSON_STRING_CHUNK 4096 /* bytes of one JSON token between polls (a string literal, a run of white space, digits or name characters, or the scan for an error's line): no value boundary falls inside one */
@@ -125,7 +125,7 @@ index 4debf10..29ac7ae 100644
  #define JS_POLL_CHEAP_CHUNK_UNITS 24 /* a chunk of 32 iterations as cheap as 47 fuel each: a gather or write-back that moves nothing */
  #define JS_POLL_POSITIONS_SHIFT    1 /* string search: a position, apart from the characters it compares, is half a unit (30 to 95 fuel) */
  #define JS_POLL_CMP_WORK_SHIFT     2 /* string search: characters compared in a position's fast part, 4 to a unit (about 24 fuel each) */
-@@ -9696,7 +9720,7 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
+@@ -9701,7 +9725,7 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
  #define JS_POLL_FUEL_RAW_SUBST   300 /* a substitution String.raw appends beside that (about 270) */
  #define JS_POLL_FUEL_JOIN_INT   1500 /* an element of an integer typed array that join reads, converts and appends (1,150 to 1,370 fuel measured) */
  #define JS_POLL_FUEL_JOIN_BIGINT 3200 /* the same for a BigInt64Array or BigUint64Array (2,770 measured) */
@@ -134,7 +134,7 @@ index 4debf10..29ac7ae 100644
  #define JS_POLL_FUEL_JOIN_LOCALE  500 /* toLocaleString, beside that (about 400) */
  #define JS_POLL_FUEL_JOIN_SEP      64 /* a separator that join appends for an element it does not read (a buffer resized under it) */
  #define JS_POLL_FUEL_NAMES_SCAN   185 /* a property of a shape, tested and counted by the name list (about 170 fuel) */
-@@ -9877,6 +9901,13 @@ static inline void js_debit_fixed_work(JSContext *ctx, int64_t fuel)
+@@ -9882,6 +9906,13 @@ static inline void js_debit_fixed_work(JSContext *ctx, int64_t fuel)
      js_interrupt_debit(ctx, (fuel + JS_POLL_FUEL_PER_FIXED_UNIT - 1) / JS_POLL_FUEL_PER_FIXED_UNIT);
  }
  
@@ -148,7 +148,7 @@ index 4debf10..29ac7ae 100644
  /* A Proxy's descriptor trap is script and costs far more than the flag read of any other exotic object, so only it is charged;
     out of line, so the name-list loops that call it keep their code. */
  static no_inline int js_poll_proxy_desc(JSContext *ctx, JSObject *p)
-@@ -11087,6 +11118,8 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
+@@ -11092,6 +11123,8 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
      assert(str_index == num_keys_count + str_keys_count);
      assert(sym_index == atom_count);
  
@@ -157,7 +157,7 @@ index 4debf10..29ac7ae 100644
      if (num_keys_count != 0 && !num_sorted) {
          NumKeysSort sort_state = { ctx, 0, false };
  
-@@ -16124,6 +16157,96 @@ static JSValue js_bigint_to_string(JSContext *ctx, JSValueConst val)
+@@ -16129,6 +16162,96 @@ static JSValue js_bigint_to_string(JSContext *ctx, JSValueConst val)
  
  /*---- floating point number to string conversions ----*/
  
@@ -254,7 +254,7 @@ index 4debf10..29ac7ae 100644
  static JSValue js_dtoa2(JSContext *ctx,
                          double d, int radix, int n_digits, int flags)
  {
-@@ -16144,6 +16267,7 @@ static JSValue js_dtoa2(JSContext *ctx,
+@@ -16149,6 +16272,7 @@ static JSValue js_dtoa2(JSContext *ctx,
          buf = static_buf;
      }
      len = js_dtoa(buf, d, radix, n_digits, flags, &dtoa_mem);
@@ -262,7 +262,7 @@ index 4debf10..29ac7ae 100644
      res = js_new_string8_len(ctx, buf, len);
      js_free(ctx, tmp_buf);
      return res;
-@@ -43759,6 +43883,7 @@ static int js_obj_to_desc(JSContext *ctx, JSPropertyDescriptor *d,
+@@ -43785,6 +43909,7 @@ static int js_obj_to_desc(JSContext *ctx, JSPropertyDescriptor *d,
          JS_ThrowTypeError(ctx, "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute");
          goto fail;
      }
@@ -270,7 +270,7 @@ index 4debf10..29ac7ae 100644
      d->flags = flags;
      d->value = val;
      d->getter = getter;
-@@ -44118,7 +44243,7 @@ static JSValue JS_GetOwnPropertyNames2(JSContext *ctx, JSValueConst obj1,
+@@ -44144,7 +44269,7 @@ static JSValue JS_GetOwnPropertyNames2(JSContext *ctx, JSValueConst obj1,
      JSValue obj, r, val, key, value;
      JSObject *p;
      JSPropertyEnum *atoms;
@@ -279,7 +279,7 @@ index 4debf10..29ac7ae 100644
      int item_units, charge_result = !(kind & JS_NAMES_RESULT_UNCHARGED);
  
      kind &= ~JS_NAMES_RESULT_UNCHARGED;
-@@ -44137,9 +44262,11 @@ static JSValue JS_GetOwnPropertyNames2(JSContext *ctx, JSValueConst obj1,
+@@ -44163,9 +44288,11 @@ static JSValue JS_GetOwnPropertyNames2(JSContext *ctx, JSValueConst obj1,
      for(j = i = 0; i < len; i++) {
          JSAtom atom = atoms[i].atom;
          /* an object, or a proxy's ownKeys, hands back as many names as it likes, made into values here */
@@ -294,7 +294,7 @@ index 4debf10..29ac7ae 100644
          if (flags & JS_GPN_ENUM_ONLY) {
              int desc_flags, res;
  
-@@ -44192,6 +44319,9 @@ static JSValue JS_GetOwnPropertyNames2(JSContext *ctx, JSValueConst obj1,
+@@ -44218,6 +44345,9 @@ static JSValue JS_GetOwnPropertyNames2(JSContext *ctx, JSValueConst obj1,
      /* an entry's pair is an array of its own, freed with the name and value in it */
      if (charge_result && kind == JS_ITERATOR_KIND_KEY_AND_VALUE)
          js_interrupt_debit_small(ctx, (int64_t)j * (JS_POLL_FUEL_NAMES_PAIR - JS_POLL_FUEL_NAMES_RESULT) / JS_POLL_FUEL_PER_UNIT);
@@ -304,7 +304,7 @@ index 4debf10..29ac7ae 100644
      goto done;
  
  exception1:
-@@ -45197,6 +45327,7 @@ static JSValue js_function_bind(JSContext *ctx, JSValueConst this_val,
+@@ -45223,6 +45353,7 @@ static JSValue js_function_bind(JSContext *ctx, JSValueConst this_val,
          bf->argv[i] = js_dup(argv[i + 1]);
      }
      p->u.bound_function = bf;
@@ -312,7 +312,7 @@ index 4debf10..29ac7ae 100644
  
      /* XXX: the spec could be simpler by only using GetOwnProperty */
      ret = JS_GetOwnProperty(ctx, NULL, this_val, JS_ATOM_length);
-@@ -45393,6 +45524,8 @@ static JSValue js_error_constructor(JSContext *ctx, JSValueConst new_target,
+@@ -45419,6 +45550,8 @@ static JSValue js_error_constructor(JSContext *ctx, JSValueConst new_target,
      JS_FreeValue(ctx, proto);
      if (JS_IsException(obj))
          return obj;
@@ -321,7 +321,7 @@ index 4debf10..29ac7ae 100644
      switch (magic) {
      case JS_AGGREGATE_ERROR:
          message = argv[1];
-@@ -47534,13 +47667,8 @@ static no_inline JSString *js_array_cmp_tostring(struct array_sort_context *psc,
+@@ -47560,13 +47693,8 @@ static no_inline JSString *js_array_cmp_tostring(struct array_sort_context *psc,
      int tag = JS_VALUE_GET_TAG(p->val);
      if (JS_IsException(str))
          return NULL;
@@ -337,7 +337,7 @@ index 4debf10..29ac7ae 100644
          js_interrupt_debit_small(psc->ctx, JS_POLL_CONVERT_UNITS);
      }
      return p->str = JS_VALUE_GET_STRING(str);
-@@ -49641,6 +49769,14 @@ static JSValue js_parseFloat(JSContext *ctx, JSValueConst this_val,
+@@ -49667,6 +49795,14 @@ static JSValue js_parseFloat(JSContext *ctx, JSValueConst this_val,
      p += skip_spaces(p);
      ret = js_atof(ctx, p, NULL, 10, 0);
      JS_FreeCString(ctx, str);
@@ -352,7 +352,7 @@ index 4debf10..29ac7ae 100644
      return ret;
  }
  
-@@ -57207,6 +57343,7 @@ static JSValue js_map_constructor(JSContext *ctx, JSValueConst new_target,
+@@ -57233,6 +57369,7 @@ static JSValue js_map_constructor(JSContext *ctx, JSValueConst new_target,
          goto fail;
      s->hash_table[0] = NULL;
      s->record_count_threshold = 2;
@@ -360,7 +360,7 @@ index 4debf10..29ac7ae 100644
  
      arr = JS_UNDEFINED;
      if (argc > 0)
-@@ -58273,6 +58410,7 @@ static int js_setlike_get_props(JSContext *ctx, JSValueConst setlike,
+@@ -58299,6 +58436,7 @@ static int js_setlike_get_props(JSContext *ctx, JSValueConst setlike,
          JS_ThrowTypeError(ctx, ".keys is not a function");
          goto fail;
      }
@@ -368,7 +368,7 @@ index 4debf10..29ac7ae 100644
      *psize = size;
      *phas = has;
      *pkeys = keys;
-@@ -60168,8 +60306,12 @@ static JSValue js_new_promise_capability(JSContext *ctx,
+@@ -60196,8 +60334,12 @@ static JSValue js_new_promise_capability(JSContext *ctx,
      JSCFunctionDataRecord *s;
      int i;
  
@@ -383,7 +383,7 @@ index 4debf10..29ac7ae 100644
      executor = js_promise_executor_new(ctx);
      if (JS_IsException(executor))
          return JS_EXCEPTION;
-@@ -61906,6 +62048,7 @@ static JSValue get_date_string(JSContext *ctx, JSValueConst this_val,
+@@ -61934,6 +62076,7 @@ static JSValue get_date_string(JSContext *ctx, JSValueConst this_val,
              break;
          }
      }
@@ -391,7 +391,7 @@ index 4debf10..29ac7ae 100644
      if (!pos) {
          // XXX: should throw exception?
          return js_empty_string(ctx->rt);
-@@ -61974,8 +62117,10 @@ static JSValue js_date_constructor(JSContext *ctx, JSValueConst new_target,
+@@ -62002,8 +62145,10 @@ static JSValue js_date_constructor(JSContext *ctx, JSValueConst new_target,
      }
  has_val:
      rv = js_create_from_ctor(ctx, new_target, JS_CLASS_DATE);
@@ -403,7 +403,7 @@ index 4debf10..29ac7ae 100644
      if (!JS_IsException(rv) && JS_IsUndefined(new_target)) {
          /* invoked as a function, return (new Date()).toString(); */
          JSValue s;
-@@ -62453,6 +62598,8 @@ static JSValue js_Date_parse(JSContext *ctx, JSValueConst this_val,
+@@ -62481,6 +62626,8 @@ static JSValue js_Date_parse(JSContext *ctx, JSValueConst this_val,
          buf[i] = c;
      }
      buf[i] = '\0';
@@ -412,7 +412,7 @@ index 4debf10..29ac7ae 100644
      if (js_date_parse_isostring(buf, fields, &is_local)
      ||  js_date_parse_otherstring(buf, fields, &is_local)) {
          static int const field_max[6] = { 0, 11, 31, 24, 59, 59 };
-@@ -63416,6 +63563,7 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
+@@ -63444,6 +63591,7 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
      abuf = js_malloc(ctx, sizeof(*abuf));
      if (!abuf)
          goto fail;
@@ -420,7 +420,7 @@ index 4debf10..29ac7ae 100644
      abuf->byte_length = len;
      abuf->max_byte_length = max_len ? *max_len : -1;
      if (alloc_flag) {
-@@ -66421,6 +66569,7 @@ static JSValue js_typed_array_constructor(JSContext *ctx,
+@@ -66449,6 +66597,7 @@ static JSValue js_typed_array_constructor(JSContext *ctx,
          JS_FreeValue(ctx, obj);
          return JS_EXCEPTION;
      }

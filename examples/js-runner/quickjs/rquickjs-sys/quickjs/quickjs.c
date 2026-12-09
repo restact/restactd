@@ -9223,10 +9223,14 @@ static int build_backtrace(JSContext *ctx, JSValueConst error_val,
         /* Error.captureStackTrace(target, ...): install an own data property
            on the (possibly non-Error) target, shadowing the accessor. A Proxy
            target runs its defineProperty trap, which may raise the trip. */
-        if (JS_DefinePropertyValue(ctx, error_obj, JS_ATOM_stack, stack,
-                                   JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE) < 0 &&
-            js_uncatchable_pending(ctx))
+        if (ret < 0) {
+            /* a trip is pending: a trap would run script, and a throw from it would replace the trip */
+            JS_FreeValue(ctx, stack);
+        } else if (JS_DefinePropertyValue(ctx, error_obj, JS_ATOM_stack, stack,
+                                          JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE) < 0 &&
+                   js_uncatchable_pending(ctx)) {
             ret = -1;
+        }
     } else if (can_store_error_stack(error_obj)) {
         /* genuine Error instance: store as the [[ErrorData]] stack value */
         p = JS_VALUE_GET_OBJ(error_obj);
@@ -9454,8 +9458,8 @@ static JSValue JS_ThrowStackOverflow(JSContext *ctx)
     /* A script that caught this error would keep running with a nearly full
        stack, and a native call from there can run off it. The error is
        uncatchable, marked before its backtrace is built so that building it
-       runs no script (see JS_ThrowInterrupted). A few builtins (the Promise
-       constructor, a thenable lookup) catch any exception whatever its mark,
+       runs no script (see JS_ThrowInterrupted). The builtins that catch an
+       error hand this one on, but a few helpers leave it pending and go on,
        so the runtime also remembers the overflow for an embedder to read, and
        stops the script from then on (js_stop_script). */
     rt->stack_overflowed = true;
@@ -9599,7 +9603,8 @@ static no_inline void js_throw_missing_exception(JSContext *ctx)
 }
 
 /* A promise path asks this before it hands a failed call's error to a handler or a rejection: true when the pending error is
-   uncatchable (an interrupt, a stack overflow, or the marker js_throw_missing_exception raises), which no handler may see. */
+   uncatchable, which no handler may see. That is an interrupt, a stack overflow, the marker js_throw_missing_exception raises,
+   the preallocated out-of-memory error, or an InternalError a script built (its constructor marks it). */
 static bool js_failure_is_uncatchable(JSContext *ctx)
 {
     js_throw_missing_exception(ctx);
@@ -21353,6 +21358,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                         JS_FreeValue(ctx, new_error);
                         JS_FreeValue(ctx, error_state);
                         if (JS_IsException(se)) {
+                            /* a trip in the stack-trace hook is no suppressed error: both inputs are freed */
+                            if (js_uncatchable_pending(ctx)) {
+                                sp[-1] = JS_UNDEFINED;
+                                goto exception;
+                            }
                             sp[-1] = JS_GetException(ctx);
                         } else {
                             sp[-1] = se;
@@ -21403,6 +21413,10 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     JS_FreeValue(ctx, new_error);
                     JS_FreeValue(ctx, error_state);
                     if (JS_IsException(se)) {
+                        if (js_uncatchable_pending(ctx)) {
+                            sp[-1] = JS_UNDEFINED;
+                            goto exception;
+                        }
                         sp[-1] = JS_GetException(ctx);
                     } else {
                         sp[-1] = se;
@@ -23840,7 +23854,10 @@ static int js_async_generator_completed_return(JSContext *ctx,
     // A poisoned .constructor property is observable and the resulting
     // exception should be delivered to the catch handler.
     if (JS_IsException(promise)) {
-        JSValue err = JS_GetException(ctx);
+        JSValue err;
+        if (js_uncatchable_pending(ctx))
+            return -1;
+        err = JS_GetException(ctx);
         promise = js_promise_resolve(ctx, ctx->promise_ctor, 1, vc(&err),
                                      /*is_reject*/1);
         JS_FreeValue(ctx, err);
@@ -23897,7 +23914,9 @@ static int js_async_generator_resume_next(JSContext *ctx,
                 js_async_generator_resolve(ctx, s, JS_UNDEFINED, true);
             } else if (next->completion_type == GEN_MAGIC_RETURN) {
                 s->state = JS_ASYNC_GENERATOR_STATE_AWAITING_RETURN;
-                js_async_generator_completed_return(ctx, s, next->result);
+                if (js_async_generator_completed_return(ctx, s, next->result) < 0 &&
+                    js_uncatchable_pending(ctx))
+                    return -1;
             } else {
                 js_async_generator_reject(ctx, s, next->result);
             }
@@ -24031,6 +24050,13 @@ static JSValue js_async_generator_next(JSContext *ctx, JSValueConst this_val,
     if (!s) {
         JSValue err, res2;
         JS_ThrowTypeError(ctx, "not an AsyncGenerator object");
+        /* building the TypeError ran Error.prepareStackTrace, which may have tripped */
+        if (js_uncatchable_pending(ctx)) {
+            JS_FreeValue(ctx, resolving_funcs[0]);
+            JS_FreeValue(ctx, resolving_funcs[1]);
+            JS_FreeValue(ctx, promise);
+            return JS_EXCEPTION;
+        }
         err = JS_GetException(ctx);
         res2 = JS_Call(ctx, resolving_funcs[1], JS_UNDEFINED,
                        1, vc(&err));
@@ -59200,6 +59226,8 @@ static int js_dispose_resources(JSContext *ctx, JSDisposableStack *ds,
                 JS_FreeValue(ctx, new_error);
                 JS_FreeValue(ctx, error);
                 if (JS_IsException(suppressed)) {
+                    if (js_uncatchable_pending(ctx))
+                        return -1;
                     error = JS_GetException(ctx);
                 } else {
                     error = suppressed;
@@ -59558,7 +59586,7 @@ static JSValue js_disposable_stack_dispose(JSContext *ctx,
 
     s = JS_GetOpaque2(ctx, this_val, class_id);
     if (!s) {
-        if (class_id == JS_CLASS_ASYNC_DISPOSABLE_STACK) {
+        if (class_id == JS_CLASS_ASYNC_DISPOSABLE_STACK && !js_uncatchable_pending(ctx)) {
             JSValue exc = JS_GetException(ctx);
             JSValue p = js_promise_resolve(ctx, ctx->promise_ctor, 1, vc(&exc),
                                            /*is_reject*/1);

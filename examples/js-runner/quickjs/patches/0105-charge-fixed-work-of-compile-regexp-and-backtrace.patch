@@ -54,10 +54,10 @@ type error 7.4M, Error.captureStackTrace 4.7M, an error 60 frames down 4.3M.
 Upstream: none yet
 License: MIT
 ---
- quickjs.c | 68 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++-------
+ quickjs.c | 68 +++++++++++++++++++++++++++++++++++++++++++++++++++++------
  1 file changed, 61 insertions(+), 7 deletions(-)
 diff --git i/quickjs.c w/quickjs.c
-index 3d7e1a4..4debf10 100644
+index 5e6e58e..1bebf89 100644
 --- i/quickjs.c
 +++ w/quickjs.c
 @@ -1535,6 +1535,25 @@ static JSValue js_promise_resolve_thenable_job(JSContext *ctx,
@@ -174,7 +174,7 @@ index 3d7e1a4..4debf10 100644
  
      if (JS_IsUndefined(ctx->error_back_trace))
          ctx->error_back_trace = js_dup(stack);
-@@ -9834,6 +9867,16 @@ static inline __exception int js_poll_work(JSContext *ctx, int64_t fuel)
+@@ -9839,6 +9872,16 @@ static inline __exception int js_poll_work(JSContext *ctx, int64_t fuel)
      return js_poll_small(ctx, (fuel + JS_POLL_FUEL_PER_UNIT - 1) / JS_POLL_FUEL_PER_UNIT);
  }
  
@@ -191,7 +191,7 @@ index 3d7e1a4..4debf10 100644
  /* A Proxy's descriptor trap is script and costs far more than the flag read of any other exotic object, so only it is charged;
     out of line, so the name-list loops that call it keep their code. */
  static no_inline int js_poll_proxy_desc(JSContext *ctx, JSObject *p)
-@@ -35494,7 +35537,7 @@ static void dump_byte_code(JSContext *ctx, int pass,
+@@ -35520,7 +35563,7 @@ static void dump_byte_code(JSContext *ctx, int pass,
          if (source) {
              if (b) {
                  int col1;
@@ -200,7 +200,7 @@ index 3d7e1a4..4debf10 100644
              } else if (op == OP_source_loc) {
                  line1 = get_u32(tab + pos + 1) - line_num + 1;
              }
-@@ -39612,6 +39655,7 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
+@@ -39638,6 +39681,7 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
      }
  
      js_free(ctx, fd);
@@ -208,7 +208,7 @@ index 3d7e1a4..4debf10 100644
      return JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, b);
   fail_oom:
      JS_ThrowOutOfMemory(ctx);
-@@ -40699,6 +40743,8 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
+@@ -40725,6 +40769,8 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
      fd->body_scope = fd->scope_level;
  
      err = js_parse_program(s);
@@ -217,7 +217,7 @@ index 3d7e1a4..4debf10 100644
      if (err) {
      fail:
          free_token(s, &s->token);
-@@ -52717,6 +52763,7 @@ static JSValue js_compile_regexp(JSContext *ctx, JSValueConst pattern,
+@@ -52743,6 +52789,7 @@ static JSValue js_compile_regexp(JSContext *ctx, JSValueConst pattern,
      uint8_t *re_bytecode_buf;
      size_t i, len;
      int re_bytecode_len;
@@ -225,7 +225,7 @@ index 3d7e1a4..4debf10 100644
      JSValue ret;
      char error_msg[64];
  
-@@ -52777,9 +52824,12 @@ static JSValue js_compile_regexp(JSContext *ctx, JSValueConst pattern,
+@@ -52803,9 +52850,12 @@ static JSValue js_compile_regexp(JSContext *ctx, JSValueConst pattern,
          return JS_EXCEPTION;
      re_bytecode_buf = lre_compile(&re_bytecode_len, error_msg,
                                    sizeof(error_msg), str, len, re_flags, ctx);
@@ -238,7 +238,7 @@ index 3d7e1a4..4debf10 100644
          return JS_EXCEPTION;
      }
  
-@@ -52792,6 +52842,7 @@ static JSValue js_compile_regexp(JSContext *ctx, JSValueConst pattern,
+@@ -52818,6 +52868,7 @@ static JSValue js_compile_regexp(JSContext *ctx, JSValueConst pattern,
          p->kind = JS_STRING_KIND_INDIRECT;
          p->len = re_bytecode_len;
      }
@@ -246,7 +246,7 @@ index 3d7e1a4..4debf10 100644
      return ret;
  }
  
-@@ -67986,9 +68037,11 @@ static JSValue js_new_callsite(JSContext *ctx, JSCallSiteData *csd) {
+@@ -68014,9 +68065,11 @@ static JSValue js_new_callsite(JSContext *ctx, JSCallSiteData *csd) {
      return obj;
  }
  
@@ -259,7 +259,7 @@ index 3d7e1a4..4debf10 100644
      JSObject *p;
  
      csd->constructor = sf->is_constructor;
-@@ -68020,7 +68073,7 @@ static void js_new_callsite_data(JSContext *ctx, JSCallSiteData *csd, JSStackFra
+@@ -68048,7 +68101,7 @@ static void js_new_callsite_data(JSContext *ctx, JSCallSiteData *csd, JSStackFra
          int line_num1, col_num1;
          line_num1 = find_line_num(ctx, b,
                                    sf->cur_pc - b->byte_code_buf - 1,
@@ -268,7 +268,7 @@ index 3d7e1a4..4debf10 100644
          csd->native = false;
          csd->line_num = line_num1;
          csd->col_num = col_num1;
-@@ -68035,6 +68088,7 @@ static void js_new_callsite_data(JSContext *ctx, JSCallSiteData *csd, JSStackFra
+@@ -68063,6 +68116,7 @@ static void js_new_callsite_data(JSContext *ctx, JSCallSiteData *csd, JSStackFra
          csd->col_num = -1;
          csd->filename = JS_NULL;
      }
