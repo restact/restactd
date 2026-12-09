@@ -11,7 +11,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// Room for the fork's 100000..300000-link chains: the cells test the stack, not the heap cap.
-const BIG_HEAP: usize = 1 << 30;
+pub(crate) const BIG_HEAP: usize = 1 << 30;
 /// A child that has not answered by now never polled the interrupt handler.
 const HANG_AFTER: Duration = Duration::from_secs(8);
 /// The runner's own backstop exit code (`BACKSTOP_EXIT`): a script that swallows the tick cap's trip ends this way.
@@ -20,7 +20,7 @@ const BACKSTOP: &str = "exit:97";
 /// A red cell dies by SIGABRT or SIGSEGV; `ulimit -c 0` stops the core file but systemd-coredump still logs the crash, so the
 /// child makes itself non-dumpable.
 #[cfg(target_os = "linux")]
-fn no_core_record() {
+pub(crate) fn no_core_record() {
     extern "C" {
         fn prctl(option: std::ffi::c_int, ...) -> std::ffi::c_int;
     }
@@ -32,7 +32,7 @@ fn no_core_record() {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn no_core_record() {}
+pub(crate) fn no_core_record() {}
 
 /// Child half: runs `SI_SCRIPT` under the heap and tick cap in the environment and prints the answer on a marked line.
 #[test]
@@ -65,18 +65,15 @@ fn run_jobs(script: &str, heap: usize, ticks: u32) -> String {
     if ctx.with(|c| c.eval::<(), _>(script.to_string()).is_err()) {
         return "eval-error".to_string();
     }
-    loop {
-        match rt.execute_pending_job() {
-            Ok(true) => {}
-            Ok(false) => return format!("jobs-done tripped={}", tripped.get()),
-            Err(_) => return format!("jobs-error tripped={}", tripped.get()),
-        }
+    match ctx.with(|c| c.drain_jobs().is_ok()) {
+        true => format!("jobs-done tripped={}", tripped.get()),
+        false => format!("jobs-error tripped={}", tripped.get()),
     }
 }
 
 /// One call in a child process. `ok:<text>`, `error:<code>:<message>`, `crash:<status>` for a fault,
 /// `exit:<code>` for a clean exit with no answer (the runner's backstop), or `hung`.
-fn answer(script: &str, heap: usize, ticks: Option<u32>) -> String {
+pub(crate) fn answer(script: &str, heap: usize, ticks: Option<u32>) -> String {
     answer_in(script, heap, ticks, false)
 }
 
@@ -119,13 +116,13 @@ fn answer_in(script: &str, heap: usize, ticks: Option<u32>, jobs: bool) -> Strin
     }
 }
 
-fn stack_limit_answer() -> String {
+pub(crate) fn stack_limit_answer() -> String {
     format!("error:memory-limit:{STACK_LIMIT_DETAIL}")
 }
 
 /// Runs every `(name, script)` and panics with all the answers that differ from `want`, so one red run names each
 /// variant that is still unguarded.
-fn all_answer(cells: &[(&str, String)], heap: usize, ticks: Option<u32>, want: &dyn Fn(&str) -> bool, expected: &str) {
+pub(crate) fn all_answer(cells: &[(&str, String)], heap: usize, ticks: Option<u32>, want: &dyn Fn(&str) -> bool, expected: &str) {
     let bad: Vec<String> = cells
         .iter()
         .filter_map(|(name, script)| {
@@ -330,7 +327,7 @@ fn c5fd1959_bounded_loops_over_the_same_branches_finish() {
 /// a kept earlier error (the sites of quickjs-ng#1776, quickjs-ng#1777 and quickjs-ng#1871). Patch 0085 takes only the
 /// async-generator resume and the thenable job; the rest still take the uncatchable interrupt and rely on patch 0002 and the
 /// runner's backstop (ADR-0182). `{B}` is the body that throws; each group's comment names the C site its entries reach.
-fn swallowing_paths() -> Vec<(&'static str, String)> {
+pub(crate) fn swallowing_paths() -> Vec<(&'static str, String)> {
     const POISONED: &str = "var p = Promise.resolve(1); Object.defineProperty(p, 'constructor', { get() { {B} } });";
     const THEN_POISONED: &str = "var p = Promise.resolve(1); Object.defineProperty(p, 'then', { get() { {B} } });";
     const AIP: &str = "var AIP = Object.getPrototypeOf(Object.getPrototypeOf((async function* () {}).prototype));";
@@ -477,25 +474,36 @@ fn an_interrupt_in_a_thenable_job_is_not_a_rejection_a_catch_handler_sees() {
 }
 
 /// 081d50c: a Unicode script class (`\p{sc=...}`, `\p{scx=...}`) whose result set cannot be allocated sent the
-/// builder's failure path back to itself, so compiling the regexp near the heap cap never returned. The script fills the heap
-/// to its cap, releases a few entries, and compiles; sweeping the entries released puts the refusal inside the builder for
-/// some count. Every call must answer, as a catchable failure, a refusal or a compiled regexp.
+/// builder's failure path back to itself, so compiling the regexp near the heap cap never returned. The script fills
+/// the heap with a fixed set of strings and compiles; the heap is swept just below the least size at which the compile completes, so the
+/// refusal falls inside the builder for some size (a refusal ends the call, so the fill itself cannot be stopped at the cap).
+/// Every call must answer: a compiled regexp, or the memory limit.
 #[test]
 fn c081d50c_a_script_class_compiled_at_the_heap_cap_never_hangs() {
+    let fill = "var keep = []; for (var k = 0; k < 5000; k++) keep.push('x'.repeat(200) + k);";
     let mut compiled = 0;
     let mut refused = 0;
     for property in ["sc=Latin", "scx=Latin", "scx=Common"] {
-        for released in 0..90 {
-            let script = format!(
-                "function invoke(i){{ var keep = []; try {{ for (;;) keep.push('x'.repeat(200) + keep.length); }} catch (e) {{}} \
-                 keep.length -= {released}; \
-                 try {{ new RegExp('\\\\p{{{property}}}', 'u'); return 'compiled'; }} catch (e) {{ return 'caught'; }} }}"
-            );
-            let got = answer(&script, MIN_SCRIPT_HEAP_BYTES, None);
-            assert_ne!(got, "hung", "\\p{{{property}}} with {released} entries released: the compile never returned");
+        let filled = format!("function invoke(i){{ {fill} return 'filled'; }}");
+        let (mut lo, mut hi) = (MIN_SCRIPT_HEAP_BYTES, 4 * MIN_SCRIPT_HEAP_BYTES);
+        while hi - lo > 64 {
+            let mid = lo + (hi - lo) / 2;
+            if answer(&filled, mid, None) == "ok:filled" { hi = mid } else { lo = mid }
+        }
+        let script = format!(
+            "function invoke(i){{ {fill} try {{ new RegExp('\\\\p{{{property}}}', 'u'); return 'compiled'; }} catch (e) {{ return 'caught'; }} }}"
+        );
+        let (mut lo2, mut hi2) = (hi, hi + 2 * MIN_SCRIPT_HEAP_BYTES);
+        while hi2 - lo2 > 64 {
+            let mid = lo2 + (hi2 - lo2) / 2;
+            if answer(&script, mid, None) == "ok:compiled" { hi2 = mid } else { lo2 = mid }
+        }
+        for heap in (hi2.saturating_sub(24 * 1024)..hi2 + 1024).step_by(256) {
+            let got = answer(&script, heap, None);
+            assert_ne!(got, "hung", "\\p{{{property}}} at a heap of {heap}: the compile never returned");
             assert!(
                 got == "ok:compiled" || got == "ok:caught" || got.starts_with("error:memory-limit:"),
-                "\\p{{{property}}} with {released} entries released: {got}"
+                "\\p{{{property}}} at a heap of {heap}: {got}"
             );
             if got == "ok:compiled" {
                 compiled += 1;

@@ -53,7 +53,13 @@ mod memlimit_fork_tests;
 #[cfg(test)]
 mod oom_shape_tests;
 #[cfg(test)]
+mod internal_error_tests;
+#[cfg(test)]
 mod qjs_fork_fix_tests;
+#[cfg(test)]
+mod rebase_regression_tests;
+#[cfg(test)]
+mod refusal_backstop_tests;
 #[cfg(test)]
 mod stack_interrupt_tests;
 #[cfg(test)]
@@ -207,10 +213,11 @@ const STACK_LIMIT_DETAIL: &str = "script stack limit exceeded";
 /// charge (a realloc's copy of a heap-sized block, compilation, hashing and the rest of `quickjs/POLL-INVENTORY.md`)
 /// still needs a host with no fuel to bring its own wall-clock bound. `max_ticks` is at most
 /// `MAX_INTERRUPT_TICKS`; an embedder lowers it through `RESTACT_JS_MAX_TICKS` (see `tick_cap`).
-/// A stack overflow is handled the same way without a trip: the engine remembers it
-/// (`stack_overflowed`) and polls at every call and backward branch from then on, the handler stops the
-/// script at each and counts those calls toward the backstop, and `run_mode` reports `memory-limit`
-/// instead of `cpu-budget`.
+/// A stack overflow or a refused allocation is handled the same way without a trip: the engine remembers it
+/// (`stack_overflowed`, `heap_refused`) and the handler stops the script at each poll. After a refusal the engine
+/// ends the call itself (at every poll, when a native call returns and at the entry of a catch or finally clause), so
+/// those calls are not counted; after an overflow the handler counts them toward the backstop, since the overflow
+/// error alone stops nothing a builtin swallows. `run_mode` reports `memory-limit` instead of `cpu-budget`.
 fn new_runtime(max_ticks: u32, heap: usize) -> Result<(Runtime, Rc<Cell<bool>>, heap::Record), InvocationError> {
     // The counting allocator owns the heap cap (< the host's 32 MiB memory limiter, so this one
     // bites) and records a refusal; `set_memory_limit` would refuse first and leave no record.
@@ -232,13 +239,16 @@ fn new_runtime(max_ticks: u32, heap: usize) -> Result<(Runtime, Rc<Cell<bool>>, 
         // Every call reads the clock, the overflow branch included, so a host with no fuel can end a runaway
         // script by trapping in the import (ADR-0182, the clock-trap contract).
         core::hint::black_box(std::time::Instant::now());
-        // After an overflow the engine polls at every call and backward branch, and this stops the script
-        // before a tick is counted: the overflow is not a trip, so a swallow on a host with a small
-        // cap still ends `memory-limit` (`run_mode`). The calls count toward the backstop, with its own allowance.
-        if stack_overflowed_in_engine() {
-            after_overflow += 1;
-            if after_overflow > OVERFLOW_BACKSTOP_CALLS {
-                backstop();
+        // After an overflow or a refusal the engine polls at every call and backward branch, and this stops the
+        // script before a tick is counted: neither is a trip, so a swallow on a host with a small cap still ends
+        // `memory-limit` (`run_mode`). Only an overflow's calls count toward the backstop: after a refusal the engine
+        // ends every call itself, however many disposers or handlers a script has queued (ADR-0179 D9).
+        if stopping_in_engine() {
+            if stack_overflowed_in_engine() {
+                after_overflow += 1;
+                if after_overflow > OVERFLOW_BACKSTOP_CALLS {
+                    backstop();
+                }
             }
             return true;
         }
@@ -270,6 +280,8 @@ extern "C" {
     /// Defined by the vendored QuickJS (ADR-0182), declared in no header: whether this runtime ever raised its
     /// stack overflow. Only the engine sets it, so a script cannot, and a swallowing builtin cannot clear it.
     fn JS_HasStackOverflowed(rt: *mut rquickjs::qjs::JSRuntime) -> bool;
+    /// The same for a refused allocation: set where the engine meets the refusal, whether or not it reports it.
+    fn JS_HasHeapRefused(rt: *mut rquickjs::qjs::JSRuntime) -> bool;
 }
 
 thread_local! {
@@ -279,9 +291,17 @@ thread_local! {
     static ENGINE: Cell<*mut rquickjs::qjs::JSRuntime> = const { Cell::new(std::ptr::null_mut()) };
 }
 
-fn stack_overflowed_in_engine() -> bool {
+/// Whether the engine is stopping the script: it raised its stack overflow or met a refused allocation.
+fn stopping_in_engine() -> bool {
     let rt = ENGINE.with(|e| e.get());
     // SAFETY: a non-null pointer is the runtime that owns the calling handler, alive until `EngineGuard` clears it.
+    !rt.is_null() && unsafe { JS_HasStackOverflowed(rt) || JS_HasHeapRefused(rt) }
+}
+
+/// Whether the engine raised its stack overflow in the registered runtime.
+fn stack_overflowed_in_engine() -> bool {
+    let rt = ENGINE.with(|e| e.get());
+    // SAFETY: as in `stopping_in_engine`.
     !rt.is_null() && unsafe { JS_HasStackOverflowed(rt) }
 }
 
@@ -312,6 +332,25 @@ impl Drop for EngineGuard {
 fn stack_overflowed(ctx: &Ctx) -> bool {
     // SAFETY: `ctx` is a live context of the runtime.
     unsafe { JS_HasStackOverflowed(rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr())) }
+}
+
+/// Whether the engine met a refused allocation in this runtime during the call. The record the counting allocator keeps
+/// says why; this is the engine's own flag, which also covers a refusal the engine ignored.
+fn heap_refused(ctx: &Ctx) -> bool {
+    // SAFETY: `ctx` is a live context of the runtime.
+    unsafe { JS_HasHeapRefused(rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr())) }
+}
+
+/// Starts the next call on a runtime that stopped: a refused allocation or an overflow ends the call and the engine runs no
+/// script after it, so a test that reuses the runtime afterwards (to read what the call left, or to release it) says so
+/// here. The runner serves one call per runtime and never needs this.
+#[cfg(test)]
+fn reset_stopping(ctx: &Ctx) {
+    extern "C" {
+        fn JS_ResetStopping(rt: *mut rquickjs::qjs::JSRuntime);
+    }
+    // SAFETY: `ctx` is a live context of the runtime.
+    unsafe { JS_ResetStopping(rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr())) }
 }
 
 /// The error an overflowed stack reports, the way an exhausted heap does (ADR-0179): the code the
@@ -1162,7 +1201,7 @@ fn run_mode(script: &[u8], input: &[u8], max_ticks: u32, heap: usize, http: bool
     let script = script.to_vec();
     let input = String::from_utf8_lossy(input).into_owned();
 
-    let (result, overflowed) = ctx.with(|ctx| {
+    let (result, overflowed, engine_refused) = ctx.with(|ctx| {
         let result = (|| -> Result<Vec<u8>, InvocationError> {
             install_globals(&ctx).map_err(|e| err("internal", e.to_string()))?;
             // Defining the entry point does not execute it; only the script's top level runs.
@@ -1199,7 +1238,7 @@ fn run_mode(script: &[u8], input: &[u8], max_ticks: u32, heap: usize, http: bool
                 },
             }
         })();
-        (result, stack_overflowed(&ctx))
+        (result, stack_overflowed(&ctx), heap_refused(&ctx))
     });
     // One check for every path above: a trip wins over whatever the aborted script produced,
     // a stack overflow included (a script that overflowed after the trip was cut off for CPU).
@@ -1212,17 +1251,18 @@ fn run_mode(script: &[u8], input: &[u8], max_ticks: u32, heap: usize, http: bool
     if overflowed {
         return Err(stack_limit());
     }
-    // A refused allocation makes the engine throw an error it words itself; once the heap refused
-    // anything, a `script-error` is exhaustion and carries a fixed text, never the script's.
-    match (refused.get(), result) {
-        (Some(cause), Err(e)) if e.code == "script-error" => Err(err(
+    // A refused allocation ends the call whatever the script returned or threw (ADR-0179): the engine stops the script
+    // at the refusal, so what follows is never the script's own, and a value or tag it produced before is not read.
+    // The text is fixed. The allocator's record names the cause; the engine's flag covers a refusal it ignored.
+    match refused.get().or(engine_refused.then_some(heap::Cause::Cap)) {
+        Some(cause) => Err(err(
             "memory-limit",
             match cause {
                 heap::Cause::Cap => "script heap limit exceeded",
                 heap::Cause::Backing => "memory limit exceeded",
             },
         )),
-        (_, result) => result,
+        None => result,
     }
 }
 
@@ -2444,6 +2484,8 @@ mod builtin_abort_tests {
     /// A dense array of 2**19 elements costs about 6 ticks to build (its list copy is charged), so the cells over one run
     /// under a cap a little above that, and their builtin must take the call past it.
     const DENSE_CAP: u32 = 8;
+    /// The cap of the 16-bit key cell: its setup is a join of 2 Mi characters, which a cap of 3 would not let finish.
+    const WIDE_KEY_CAP: u32 = 12;
     const WALL: Duration = Duration::from_secs(10);
 
     /// Child half: runs `ABORT_SCRIPT` and prints the outcome on a marked line. Returning from
@@ -2798,6 +2840,25 @@ mod builtin_abort_tests {
         // A rope hashed leaf by leaf, unflattened: 2**29 characters from 28 nodes.
         map_has_rope_key => "var r = 'ab'; for (var i = 0; i < 28; i++) r = r + r; new Map().has(r)";
         set_add_rope_key => "var r = 'ab'; for (var i = 0; i < 28; i++) r = r + r; new Set().add(r)";
+        // Flat 8-bit keys of 4 Mi characters, and a BigInt key of 15,625 limbs (the size limit) hashed 400 times.
+        map_has_flat_key => concat!("new Map().has([", big!(22), "].join(''))");
+        property_name_long_flat => concat!("var o = {}; o[[", big!(22), "].join('')] = 1");
+        symbol_for_long_flat => concat!("Symbol.for([", big!(22), "].join(''))");
+        map_has_bigint_key => "var m = new Map(), b = (1n << 1000000n) - 1n; for (var j = 0; j < 400; j++) m.has(b)";
+    }
+
+    // A 16-bit key of 2 Mi characters with its one wide character last: the pass that looks for it and the hash after it run
+    // in the loops of hash_string_poll that the 8-bit cells above do not reach. About 12 ticks, so the setup has its own cap.
+    #[test]
+    fn a_wide_key_is_cut_off_while_it_is_hashed() {
+        let build = concat!("var k = [", big!(21), ", '\\u0100'].join('');");
+        expect_ok_at("wide key setup", &format!("function invoke(i){{ {build} return 'done'; }}"), WIDE_KEY_CAP);
+        for (name, hash) in [("map", "new Map().has(k)"), ("property name", "var o = {}; o[k] = 1"), ("Symbol.for", "Symbol.for(k)")] {
+            let bare = format!("function invoke(i){{ {build} {hash}; return 'done'; }}");
+            expect_abort_at(&format!("wide key as {name} bare"), &bare, WIDE_KEY_CAP);
+            let caught = format!("function invoke(i){{ {build} try {{ {hash}; }} catch (e) {{ return 'caught'; }} return 'done'; }}");
+            expect_abort_at(&format!("wide key as {name} caught"), &caught, WIDE_KEY_CAP);
+        }
     }
 
     // The long fast arrays: the builder is charged, so these run under `DENSE_CAP` and their builtin takes the call past it.
@@ -2892,6 +2953,8 @@ mod builtin_abort_tests {
             ("a dense list", concat!("function f() {} var d = ", dense_list!(), ";")),
             ("254-capture subjects", "var re = new RegExp('(a)'.repeat(254), 'g'), s = 'a'.repeat(254 * 19);"),
             ("254 named groups", "var re = new RegExp(Array.from({ length: 254 }, function (_, i) { return '(?<n' + i + '>a)'; }).join(''), 'd'), s = 'a'.repeat(254);"),
+            ("flat key", concat!("var k = [", big!(22), "].join('');")),
+            ("bigint key", "var m = new Map(), b = (1n << 1000000n) - 1n;"),
             ("latin1 and wide space strings", "var s = '\\u00e9'; while (s.length < (1 << 21)) s = s + s; var w = '\\u3000'; while (w.length < (1 << 21)) w = w + w; var x = '\\u2125'; while (x.length < (1 << 19)) x = x + x;"),
         ] {
             expect_ok(name, &format!("function invoke(i){{ {setup} return 'done'; }}"));
@@ -3124,7 +3187,10 @@ mod builtin_abort_tests {
         // A reference leaked to an object the script still holds frees nothing until the script lets go of it, so `release`
         // drops the script's own references and the memory is compared with a run that never made the call.
         let settled = |rt: &rquickjs::Runtime, ctx: &rquickjs::Context| {
-            ctx.with(|c| c.eval::<(), _>(release).unwrap());
+            ctx.with(|c| {
+                crate::reset_stopping(&c);
+                c.eval::<(), _>(release).unwrap()
+            });
             rt.run_gc();
             rt.memory_usage().malloc_size
         };

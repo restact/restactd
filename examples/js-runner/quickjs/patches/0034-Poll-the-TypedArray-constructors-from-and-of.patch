@@ -36,14 +36,14 @@ No result changes.
 Upstream: none yet
 License: MIT
 ---
- quickjs.c | 125 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++-----
+ quickjs.c | 125 ++++++++++++++++++++++++++++++++++++++++++++++++++----
  1 file changed, 116 insertions(+), 9 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index ac388a7..13ecdc4 100644
+index 5f307f0..b466656 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -9018,10 +9018,18 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
+@@ -9425,10 +9425,18 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
  #define JS_POLL_ITERATOR_STEP_UNITS 1 /* one step of a built-in iterator taken by a native consumer (50 to 500 fuel) */
  #define JS_POLL_COLLECT_UNITS      1 /* a native consumer that stores each value of an iterator or a fast array (Array.from, spread, toArray): the define and the later free, beside the step's */
  #define JS_POLL_PAIR_UNITS         3 /* the [key, value] array an entries step builds (about 3,000 fuel) */
@@ -63,7 +63,7 @@ index ac388a7..13ecdc4 100644
  #define JS_POLL_KEYS_STEP_SHIFT    5 /* ownKeys checks: 32 steps a unit, a step being one key compared (about 22 fuel) */
  #define JS_POLL_KEYS_WINDOW     2048 /* steps, and so keys of a comparison, that build up before they are charged and polled */
  #define JS_POLL_KEYS_NEW_KEY_STEPS 32 /* a key read from the array ownKeys returned and made an atom (about 1,000 fuel) */
-@@ -62385,6 +62393,57 @@ static JSValue js_typed_array___speciesCreate(JSContext *ctx,
+@@ -63156,6 +63164,57 @@ static JSValue js_typed_array___speciesCreate(JSContext *ctx,
      return ret;
  }
  
@@ -121,7 +121,7 @@ index ac388a7..13ecdc4 100644
  static JSValue js_typed_array_from(JSContext *ctx, JSValueConst this_val,
                                     int argc, JSValueConst *argv)
  {
-@@ -62393,8 +62452,8 @@ static JSValue js_typed_array_from(JSContext *ctx, JSValueConst this_val,
+@@ -63164,8 +63223,8 @@ static JSValue js_typed_array_from(JSContext *ctx, JSValueConst this_val,
      JSValueConst args[2];
      JSValue stack[2];
      JSValue iter, arr, r, v, v2;
@@ -132,7 +132,7 @@ index ac388a7..13ecdc4 100644
  
      mapping = false;
      mapfn = JS_UNDEFINED;
-@@ -62441,6 +62500,7 @@ static JSValue js_typed_array_from(JSContext *ctx, JSValueConst this_val,
+@@ -63212,6 +63271,7 @@ static JSValue js_typed_array_from(JSContext *ctx, JSValueConst this_val,
                  goto exception_close;
              if (done)
                  break;
@@ -140,7 +140,7 @@ index ac388a7..13ecdc4 100644
              if (JS_DefinePropertyValueInt64(ctx, arr, k, v, JS_PROP_C_W_E | JS_PROP_THROW) < 0)
                  goto exception_close;
          }
-@@ -62469,9 +62529,23 @@ static JSValue js_typed_array_from(JSContext *ctx, JSValueConst this_val,
+@@ -63240,9 +63300,23 @@ static JSValue js_typed_array_from(JSContext *ctx, JSValueConst this_val,
              if (JS_IsException(v))
                  goto exception;
          }
@@ -164,7 +164,7 @@ index ac388a7..13ecdc4 100644
      goto done;
  
   exception_close:
-@@ -62481,7 +62555,7 @@ static JSValue js_typed_array_from(JSContext *ctx, JSValueConst this_val,
+@@ -63252,7 +63326,7 @@ static JSValue js_typed_array_from(JSContext *ctx, JSValueConst this_val,
      JS_FreeValue(ctx, r);
      r = JS_EXCEPTION;
   done:
@@ -173,7 +173,7 @@ index ac388a7..13ecdc4 100644
      JS_FreeValue(ctx, stack[0]);
      JS_FreeValue(ctx, stack[1]);
      return r;
-@@ -62492,6 +62566,7 @@ static JSValue js_typed_array_of(JSContext *ctx, JSValueConst this_val,
+@@ -63263,6 +63337,7 @@ static JSValue js_typed_array_of(JSContext *ctx, JSValueConst this_val,
  {
      JSValue v, obj;
      int i;
@@ -181,7 +181,7 @@ index ac388a7..13ecdc4 100644
  
      v = js_int32(argc);
      obj = js_typed_array_create(ctx, this_val, 1, vc(&v), true);
-@@ -62499,11 +62574,21 @@ static JSValue js_typed_array_of(JSContext *ctx, JSValueConst this_val,
+@@ -63270,11 +63345,21 @@ static JSValue js_typed_array_of(JSContext *ctx, JSValueConst this_val,
          return obj;
  
      for(i = 0; i < argc; i++) {
@@ -203,7 +203,7 @@ index ac388a7..13ecdc4 100644
      return obj;
  }
  
-@@ -63782,7 +63867,7 @@ static JSValue js_array_from_iterator(JSContext *ctx, uint32_t *plen,
+@@ -64553,7 +64638,7 @@ static JSValue js_array_from_iterator(JSContext *ctx, uint32_t *plen,
              goto fail;
          if (done)
              break;
@@ -212,7 +212,7 @@ index ac388a7..13ecdc4 100644
          if (JS_CreateDataPropertyUint32(ctx, arr, k, val, JS_PROP_THROW) < 0)
              goto fail;
          k++;
-@@ -63794,7 +63879,7 @@ static JSValue js_array_from_iterator(JSContext *ctx, uint32_t *plen,
+@@ -64565,7 +64650,7 @@ static JSValue js_array_from_iterator(JSContext *ctx, uint32_t *plen,
   fail:
      JS_FreeValue(ctx, next_method);
      JS_FreeValue(ctx, iter);
@@ -221,7 +221,7 @@ index ac388a7..13ecdc4 100644
      return JS_EXCEPTION;
  }
  
-@@ -63806,7 +63891,7 @@ static JSValue js_typed_array_constructor_obj(JSContext *ctx,
+@@ -64577,7 +64662,7 @@ static JSValue js_typed_array_constructor_obj(JSContext *ctx,
      JSValue iter, ret, arr = JS_UNDEFINED, val, buffer;
      uint32_t i;
      int size_log2;
@@ -230,7 +230,7 @@ index ac388a7..13ecdc4 100644
  
      size_log2 = typed_array_size_log2(classid);
      ret = js_create_from_ctor(ctx, new_target, classid);
-@@ -63841,13 +63926,27 @@ static JSValue js_typed_array_constructor_obj(JSContext *ctx,
+@@ -64612,13 +64697,27 @@ static JSValue js_typed_array_constructor_obj(JSContext *ctx,
          val = JS_GetPropertyUint32(ctx, arr, i);
          if (JS_IsException(val))
              goto fail;
@@ -260,7 +260,7 @@ index ac388a7..13ecdc4 100644
      JS_FreeValue(ctx, ret);
      return JS_EXCEPTION;
  }
-@@ -63863,6 +63962,7 @@ static JSValue js_typed_array_constructor_ta(JSContext *ctx,
+@@ -64634,6 +64733,7 @@ static JSValue js_typed_array_constructor_ta(JSContext *ctx,
      uint32_t i;
      int size_log2;
      JSArrayBuffer *src_abuf, *abuf;
@@ -268,7 +268,7 @@ index ac388a7..13ecdc4 100644
  
      obj = js_create_from_ctor(ctx, new_target, classid);
      if (JS_IsException(obj))
-@@ -63909,12 +64009,19 @@ static JSValue js_typed_array_constructor_ta(JSContext *ctx,
+@@ -64680,12 +64780,19 @@ static JSValue js_typed_array_constructor_ta(JSContext *ctx,
      } else {
          for(i = 0; i < len; i++) {
              JSValue val;
@@ -289,5 +289,4 @@ index ac388a7..13ecdc4 100644
      return obj;
   fail:
 -- 
-2.56.0
-
+2.56.1

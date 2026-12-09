@@ -78,6 +78,26 @@ fn an_unusable_handle_cap_refuses_boot_and_names_the_variable() {
     }
 }
 
+/// The runner draws a 56-byte hash key from wasi:random, so a cap under 56 would trap every JS verb. The floor is
+/// 256 (getentropy's chunk size, kept as margin), and boot refuses anything lower.
+#[test]
+fn a_random_cap_below_256_refuses_boot() {
+    for bad in ["255", "56", "1"] {
+        assert_refuses_boot("RESTACT_WASI_MAX_RANDOM_BYTES", bad);
+    }
+}
+
+#[test]
+fn a_random_cap_of_256_boots() {
+    let data = private_tempdir::private_tempdir();
+    let mut child = spawn(data.path(), &[("RESTACT_WASI_MAX_RANDOM_BYTES", "256")]);
+    let (out, _out_reader) = drained::spawn_reader(child.stdout.take().expect("stdout"));
+    let (err, _err_reader) = drained::spawn_reader(child.stderr.take().expect("stderr"));
+    let _port = wait_for_bound_port(&mut child, &out, &err, Duration::from_secs(30));
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 #[test]
 fn zero_refuses_boot_for_every_setting() {
     for var in VARS {

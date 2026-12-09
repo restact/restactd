@@ -352,6 +352,13 @@ thread_local! {
     static VALIDATION_SPEND: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The fuel the last validation run on this thread consumed, as `run_runtime` measured it from the store, so a test can
+    /// compare the ledger with each run's own charge.
+    static LAST_RUN_FUEL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Start a fresh ledger for the request about to run on this thread.
 pub(crate) fn begin_validation_ledger() {
     VALIDATION_SPEND.with(|c| c.set(None));
@@ -905,6 +912,8 @@ impl WasmtimeExecutor {
         let (r, store, _) = instantiate_and_call(&self.ctx.engine, &pre, state, deadline, self.ctx.tick_ms, limits.fuel, payload);
         // The trusted runner calls constantly, so a trap's stale gap is small and the flat deploy cost absorbs it.
         let consumed = limits.fuel.saturating_sub(store.get_fuel().unwrap_or(0));
+        #[cfg(test)]
+        LAST_RUN_FUEL.with(|c| c.set(consumed));
         (r, consumed)
     }
 
@@ -1731,12 +1740,22 @@ mod tests {
         assert_eq!(crate::management::validation_charge(big_spent), big_spent, "the debit is the consumed fuel when it exceeds the floor");
         assert_eq!(crate::management::validation_charge(spent), crate::DEPLOY_FUEL, "a small source is charged the floor");
 
-        // Two preparations in one request (a hint that is re-prepared) pay for both.
+        // Two preparations in one request (a hint that is re-prepared) pay for both. Each run's fuel differs by a few steps
+        // with the instance's random seed, so the amounts are checked against the run that produced them: the ledger holds
+        // each run's own consumption, and the second run's adds to the first's exactly.
+        begin_validation_ledger();
+        note_validation_spend(5);
+        note_validation_spend(7);
+        assert_eq!(take_validation_spend(), Some(12), "validations in one request add up");
         begin_validation_ledger();
         let _ = exec.deploy_source("ledger:bad", b"function invoke(i){ return ; ((( }", o.clone());
+        let first = LAST_RUN_FUEL.with(|c| c.get());
+        assert!(first > 0, "the first validation consumed fuel");
+        assert_eq!(VALIDATION_SPEND.with(|c| c.get()), Some(first), "the ledger holds what the first run consumed");
         let _ = exec.deploy_source("ledger:bad", b"function invoke(i){ return ; ((( }", o.clone());
-        let twice = take_validation_spend().expect("ran validation");
-        assert_eq!(twice, spent * 2, "validations in one request add up");
+        let second = LAST_RUN_FUEL.with(|c| c.get());
+        assert!(second > 0, "the second validation consumed fuel");
+        assert_eq!(take_validation_spend(), Some(first + second), "validations in one request add up");
 
         begin_validation_ledger();
         let r = exec.deploy("ledger:junk", b"not a component", opts(VerbKind::Action, false));

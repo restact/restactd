@@ -41,19 +41,21 @@ the buffer in place, backwards, in pieces of 16 Ki characters at 45 fuel
 
 The first chunk of a string is charged less what the charge of its site
 leaves unspent: a member 2,000 fuel, taken from its key, so its value is
-charged whole (its eight units, 6,400 fuel, against 3,960 apart from the
-characters); an element 4,000 (eight units against 1,840); the string a
-call is given 1,000 (the call charge against 5,850).
+charged whole (its eight units, 6,400 fuel, against 4,815 apart from the
+characters, 600 fuel a unit); an element 4,000 (eight units against 2,345);
+the string a call is given 1,000 (the call charge against 5,626).
 
 The call has a fixed charge of 7,200 fuel (nine units), taken before it
 owns anything. It is derived from what one call costs apart from the
-members, elements and characters charged elsewhere: undefined 4,920,
-null 5,482, 1 6,039, [] 7,803, {} 9,425. With the two units the
-interpreter charges for a loop iteration, that puts the cheapest call at
-about 470 fuel a unit and {} at about 880, inside ADR-0182's 50 to 1,000.
-A replacer array adds 1,600 fuel (two units): its list and the names it
-skips cost 770 fuel, and a call with an empty list over {} costs 10,300
-fuel against 9,600 without one.
+members, elements and characters charged elsewhere, measured on
+quickjs-ng d06a85c: undefined 4,793, null 5,352, 1 5,901, [] 8,666, {}
+10,678. With the two units the interpreter charges for a loop iteration,
+that puts the cheapest call at about 460 fuel a unit and {} at about 990,
+inside ADR-0182's 50 to 1,000.
+A replacer array adds 1,600 fuel (two units). Measured, an empty list over {}
+is 10,481 fuel, 197 under {} without one, and each name it holds adds 1,500 to
+2,500 (1,577 for one, 24,923 for ten over {}), charged by the key and element
+units.
 
 Upstream: none yet
 License: MIT
@@ -62,22 +64,22 @@ License: MIT
  1 file changed, 162 insertions(+), 23 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 0d41f4d..02d564a 100644
+index b20ba9a..1650d47 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -9178,6 +9178,22 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
+@@ -9588,6 +9588,22 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
  #define JS_POLL_JSON_KEY_UNITS     2 /* one key of an object's property list in JSON.stringify: the lookup of a key the object lacks (about 800 fuel) */
  #define JS_POLL_JSON_MEMBER_UNITS  6 /* a member JSON.stringify writes, beside its key's lookup: the quoted key, the separators, the value (about 4,000 fuel and more) */
  #define JS_POLL_REPLACER_ITEM_UNITS 2 /* one element of a replacer array: a generic Get and its string check */
-+#define JS_POLL_FUEL_JSON_CALL   7200 /* a JSON.stringify call, apart from the members, elements and characters charged below: its stack, wrapper, gap and buffer (4,900 fuel for undefined, 6,000 for a number, 9,400 for {}) */
++#define JS_POLL_FUEL_JSON_CALL   7200 /* a JSON.stringify call, apart from the members, elements and characters charged below: its stack, wrapper, gap and buffer (4,800 fuel for undefined, 5,900 for a number, 10,700 for {}) */
 +#define JS_POLL_FUEL_JSON_QUOTE   120 /* a character of 8-bit text quoted into the output (116 measured) */
 +#define JS_POLL_FUEL_JSON_QUOTE_WIDE 130 /* and of wide text (125) */
 +#define JS_POLL_FUEL_JSON_ESCAPE   45 /* a character written as \" or \\ or \n and the like, beside that (40 for 8-bit text, 45 for wide) */
 +#define JS_POLL_FUEL_JSON_UNICODE 2000 /* a control character or a lone surrogate written as \uXXXX through snprintf, beside that (1,790 and 1,810 in one call, 2,040 in a loop of them) */
-+#define JS_POLL_FUEL_JSON_FREE_KEY 2000 /* what a member's charge (eight units, 6,400 fuel) leaves unspent of the quoting of its key and value: the member costs 3,960 fuel apart from the characters ({a:'b'} is 4,252) */
-+#define JS_POLL_FUEL_JSON_FREE_ELEMENT 4000 /* the same for a string element: its charge is eight units, the element 1,840 fuel apart from the characters (['b'] is 1,982 above []) */
-+#define JS_POLL_FUEL_JSON_FREE_TOP 1000 /* the same for the string a call is given: the call charge less the 5,850 fuel of JSON.stringify('abc') apart from its characters */
-+#define JS_POLL_FUEL_JSON_REPLACER 1600 /* a replacer array, beside the call: its list, its length and the names it skips (760 fuel for the list; 10,300 in all for an empty list over {} against 9,600 without one) */
++#define JS_POLL_FUEL_JSON_FREE_KEY 2000 /* what a member's charge (eight units, 6,400 fuel) leaves unspent of the quoting of its key and value: the member costs 4,815 fuel apart from the characters ({a:'b'} is 5,109), which leaves about 1,600, so 2,000 charges a member about 9% under its cost */
++#define JS_POLL_FUEL_JSON_FREE_ELEMENT 4000 /* the same for a string element: its charge is eight units, the element 2,345 fuel apart from the characters (['b'] is 2,492 above []) */
++#define JS_POLL_FUEL_JSON_FREE_TOP 1000 /* the same for the string a call is given: the call charge less the 5,626 fuel of JSON.stringify('abc') apart from its characters */
++#define JS_POLL_FUEL_JSON_REPLACER 1600 /* a replacer array, beside the call: its list and its length (about 200 fuel with no names; each name it holds costs 1,500 to 2,500 more) */
 +#define JS_POLL_FUEL_JSON_WIDEN     45 /* a character of the output widened to 16 bits by a copy (43 measured) */
 +#define JS_POLL_JSON_WIDEN_MAX 16384 /* characters of the output widened per charge */
 +#define JS_POLL_FUEL_JSON_COUNT 32 /* a character of 8-bit text counted for the length of its quoted form, before it is quoted (31 measured) */
@@ -88,7 +90,7 @@ index 0d41f4d..02d564a 100644
  #define JS_POLL_APPEND_CHUNK    4096 /* characters of a replacement or a captured string copied per poll */
  #define JS_POLL_COPY_SHIFT         3 /* characters copied by a builtin that appends: 8 to the work of one scanned (about 1 fuel each) */
  #define JS_POLL_SUBST_TOKENS      32 /* tokens of a replacement pattern per poll, one unit each (150 to 1,700 fuel each) */
-@@ -15650,26 +15666,141 @@ static JSValue JS_ToStringCheckObject(JSContext *ctx, JSValueConst val)
+@@ -16069,26 +16085,141 @@ static JSValue JS_ToStringCheckObject(JSContext *ctx, JSValueConst val)
      return JS_ToString(ctx, val);
  }
  
@@ -237,7 +239,7 @@ index 0d41f4d..02d564a 100644
          c = string_getc(p, &i);
          switch(c) {
          case '\t':
-@@ -15690,6 +15821,7 @@ static JSValue JS_ToQuotedString(JSContext *ctx, JSValueConst val1)
+@@ -16109,6 +16240,7 @@ static JSValue JS_ToQuotedString(JSContext *ctx, JSValueConst val1)
          case '\"':
          case '\\':
          quote:
@@ -245,7 +247,7 @@ index 0d41f4d..02d564a 100644
              if (string_buffer_putc8(b, '\\'))
                  goto fail;
              if (string_buffer_putc8(b, c))
-@@ -15697,6 +15829,7 @@ static JSValue JS_ToQuotedString(JSContext *ctx, JSValueConst val1)
+@@ -16116,6 +16248,7 @@ static JSValue JS_ToQuotedString(JSContext *ctx, JSValueConst val1)
              break;
          default:
              if (c < 32 || is_surrogate(c)) {
@@ -253,7 +255,7 @@ index 0d41f4d..02d564a 100644
                  snprintf(buf, sizeof(buf), "\\u%04x", c);
                  if (string_buffer_write8(b, (uint8_t*)buf, 6))
                      goto fail;
-@@ -15707,14 +15840,18 @@ static JSValue JS_ToQuotedString(JSContext *ctx, JSValueConst val1)
+@@ -16126,14 +16259,18 @@ static JSValue JS_ToQuotedString(JSContext *ctx, JSValueConst val1)
              break;
          }
      }
@@ -275,7 +277,7 @@ index 0d41f4d..02d564a 100644
  }
  
  static __maybe_unused void JS_DumpObjectHeader(JSRuntime *rt)
-@@ -54285,14 +54422,9 @@ typedef struct JSONStringifyContext {
+@@ -54958,14 +55095,9 @@ typedef struct JSONStringifyContext {
      JSValue gap;
      JSValue empty;
      StringBuffer *b;
@@ -291,7 +293,7 @@ index 0d41f4d..02d564a 100644
  static JSValue js_json_check(JSContext *ctx, JSONStringifyContext *jsc,
                               JSValueConst holder, JSValue val,
                               JSValueConst key)
-@@ -54482,6 +54614,7 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
+@@ -55157,6 +55289,7 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
                      goto exception;
                  if (JS_IsUndefined(v))
                      v = JS_NULL;
@@ -299,7 +301,7 @@ index 0d41f4d..02d564a 100644
                  if (js_json_to_str(ctx, jsc, val, v, indent1))
                      goto exception;
              }
-@@ -54519,15 +54652,14 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
+@@ -55194,15 +55327,14 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
                  if (!JS_IsUndefined(v)) {
                      if (has_content)
                          string_buffer_putc8(jsc->b, ',');
@@ -318,7 +320,7 @@ index 0d41f4d..02d564a 100644
                      if (js_json_to_str(ctx, jsc, val, v, indent1))
                          goto exception;
                      has_content = true;
-@@ -54559,10 +54691,10 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
+@@ -55234,10 +55366,10 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
      switch (JS_VALUE_GET_NORM_TAG(val)) {
      case JS_TAG_STRING:
      case JS_TAG_STRING_ROPE:
@@ -332,7 +334,7 @@ index 0d41f4d..02d564a 100644
      case JS_TAG_FLOAT64:
          if (!isfinite(JS_VALUE_GET_FLOAT64(val))) {
              val = JS_NULL;
-@@ -54601,10 +54733,14 @@ JSValue JS_JSONStringify(JSContext *ctx, JSValueConst obj,
+@@ -55276,10 +55408,14 @@ JSValue JS_JSONStringify(JSContext *ctx, JSValueConst obj,
      int res;
      int64_t i, j, n;
  
@@ -347,7 +349,7 @@ index 0d41f4d..02d564a 100644
      jsc->b = &b_s;
      jsc->empty = js_empty_string(ctx->rt);
      ret = JS_UNDEFINED;
-@@ -54621,6 +54757,8 @@ JSValue JS_JSONStringify(JSContext *ctx, JSValueConst obj,
+@@ -55296,6 +55432,8 @@ JSValue JS_JSONStringify(JSContext *ctx, JSValueConst obj,
          if (res < 0)
              goto exception;
          if (res) {
@@ -356,7 +358,7 @@ index 0d41f4d..02d564a 100644
              /* XXX: enumeration is not fully correct */
              jsc->property_list = JS_NewArray(ctx);
              if (JS_IsException(jsc->property_list))
-@@ -54718,6 +54856,7 @@ JSValue JS_JSONStringify(JSContext *ctx, JSValueConst obj,
+@@ -55393,6 +55531,7 @@ JSValue JS_JSONStringify(JSContext *ctx, JSValueConst obj,
          ret = JS_UNDEFINED;
          goto done1;
      }
@@ -364,3 +366,6 @@ index 0d41f4d..02d564a 100644
      if (js_json_to_str(ctx, jsc, wrapper, val, jsc->empty))
          goto exception;
  
+-- 
+2.56.1
+

@@ -1,7 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: John Preston <johnprestonmail@gmail.com>
 Date: Thu, 12 Nov 2026 21:16:26 +0400
-Subject: [PATCH] Fix NULL dereference when the length property of an array cannot be added
+Subject: [PATCH] Fix NULL dereference when the length property of an array
+ cannot be added
 
 JS_NewObjectFromShape adds the "length" property of an array whose shape is not the
 initial array shape of the context with add_property, under a comment that said it cannot
@@ -21,14 +22,14 @@ Backported from TelegramMessenger/quickjs ed94da4 (quickjs-ng#1917).
 Upstream: https://github.com/TelegramMessenger/quickjs/commit/ed94da46e6aad9ad35e1ad88b3a6edae89e7e0f9
 License: MIT
 ---
- quickjs.c |    8 +++++++-
+ quickjs.c | 8 +++++++-
  1 file changed, 7 insertions(+), 1 deletion(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index aa3529b..a11ad97 100644
+index 014636a..951540b 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -6426,9 +6426,15 @@ static JSValue JS_NewObjectFromShape(JSContext *ctx, JSShape *sh, JSClassID clas
+@@ -6825,9 +6825,15 @@ static JSValue JS_NewObjectFromShape(JSContext *ctx, JSShape *sh, JSClassID clas
                      pr = &p->prop[0];
                  } else {
                      /* only used for the first array */
@@ -46,5 +47,4 @@ index aa3529b..a11ad97 100644
                  pr->u.value = js_int32(0);
              }
 -- 
-2.56.0
-
+2.56.1

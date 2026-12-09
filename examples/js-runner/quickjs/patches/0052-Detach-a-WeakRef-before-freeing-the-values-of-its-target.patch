@@ -22,10 +22,10 @@ License: MIT
  1 file changed, 8 insertions(+), 3 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 87cd645..b2a2532 100644
+index 458ed9d..740138b 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -66068,6 +66068,12 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
+@@ -67209,6 +67209,12 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
          case JS_WEAK_REF_KIND_WEAK_REF:
              wrd = wr->u.weak_ref_data;
              wrd->target = JS_UNDEFINED;
@@ -38,7 +38,7 @@ index 87cd645..b2a2532 100644
              break;
          case JS_WEAK_REF_KIND_FINALIZATION_REGISTRY_ENTRY:
              fre = wr->u.fin_rec_entry;
-@@ -66089,9 +66095,8 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
+@@ -67230,9 +67236,8 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
              js_free_rt(rt, mr);
              break;
          case JS_WEAK_REF_KIND_WEAK_REF:
@@ -50,3 +50,5 @@ index 87cd645..b2a2532 100644
              break;
          case JS_WEAK_REF_KIND_FINALIZATION_REGISTRY_ENTRY: {
              fre = wr->u.fin_rec_entry;
+-- 
+2.56.1

@@ -56,9 +56,10 @@ cp -R examples/js-runner/quickjs/crate-patches "$P/examples/js-runner/quickjs/"
 # The vendor script joins a patch path onto the working directory, so the tree is given relative to it.
 QUICKJS_VENDOR_DIR="$(python3 -I -c 'import os, sys; print(os.path.relpath(sys.argv[1], sys.argv[2]))' "$P/examples/js-runner/quickjs" "$ROOT")" QUICKJS_VENDOR_MANIFEST="$P/examples/js-runner" ./scripts/quickjs-vendor.sh --write \
   >"$W/pristine-vendor.log" 2>&1 || { tail -n 30 "$W/pristine-vendor.log" >&2; echo "quickjs-differential: the pristine crate could not be vendored" >&2; exit 1; }
-# The runner reads the overflow flag patch 0033 adds; the unpatched engine never overflows (no stack limit on wasm32),
-# so a stub that says so lets the same runner source link against it.
-printf '\nbool JS_HasStackOverflowed(JSRuntime *rt) { return false; }\n' >>"$P/$QC"
+# The runner reads the overflow flag patch 0033 adds and the refusal flag patch 0102 adds; the unpatched engine never
+# overflows (no stack limit on wasm32) and the runner's own allocator records refusals, so stubs that say so let the same
+# runner source link against it.
+printf '\nbool JS_HasStackOverflowed(JSRuntime *rt) { return false; }\nbool JS_HasHeapRefused(JSRuntime *rt) { return false; }\n' >>"$P/$QC"
 echo "== patched tree (the vendored crate and its series)"
 layout "$Q"
 cp -R examples/js-runner/quickjs/. "$Q/examples/js-runner/quickjs/"

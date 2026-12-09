@@ -1,7 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: John Preston <johnprestonmail@gmail.com>
 Date: Thu, 12 Nov 2026 21:39:14 +0400
-Subject: [PATCH] Fix native stack overflow when a chain of symbols with weak refs is freed
+Subject: [PATCH] Fix native stack overflow when a chain of symbols with weak
+ refs is freed
 
 Freeing a long chain of symbols held through WeakMap values, unregister tokens or held values freed each record from inside the free of
 the one before it (reset_weak_ref), so dropping a chain of 100,000 ran the native stack out in the collector, whatever the stack
@@ -12,14 +13,14 @@ Backported from TelegramMessenger/quickjs cfb7229 (quickjs-ng#1917).
 Upstream: https://github.com/TelegramMessenger/quickjs/commit/cfb72299fc2cb438866b0367c510d928ae67e690
 License: MIT
 ---
- quickjs.c |   23 ++++++++++++++++++-----
+ quickjs.c | 23 ++++++++++++++++++-----
  1 file changed, 18 insertions(+), 5 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 140cf8a3d..2a04cd15e 100644
+index aba6216..58f7174 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -418,6 +418,8 @@ struct JSRuntime {
+@@ -389,6 +389,8 @@ struct JSRuntime {
      bool in_build_stack_trace;
      /* true if inside JS_FreeRuntime */
      bool in_free;
@@ -28,7 +29,7 @@ index 140cf8a3d..2a04cd15e 100644
  
      struct JSStackFrame *current_stack_frame;
  
-@@ -64705,7 +64707,7 @@ int JS_AddIntrinsicWeakRef(JSContext *ctx)
+@@ -67413,7 +67415,7 @@ int JS_AddIntrinsicWeakRef(JSContext *ctx)
  
  static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
  {
@@ -37,7 +38,7 @@ index 140cf8a3d..2a04cd15e 100644
      JSWeakRefData *wrd;
      JSMapRecord *mr;
      JSMapState *s;
-@@ -64713,7 +64715,9 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
+@@ -67421,7 +67423,9 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
  
      /* first pass to remove the records from the WeakMap/WeakSet
         lists */
@@ -47,7 +48,7 @@ index 140cf8a3d..2a04cd15e 100644
          switch(wr->kind) {
          case JS_WEAK_REF_KIND_MAP:
              mr = wr->u.map_record;
-@@ -64743,10 +64747,20 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
+@@ -67451,10 +67455,20 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
          }
      }
  
@@ -70,7 +71,7 @@ index 140cf8a3d..2a04cd15e 100644
          switch(wr->kind) {
          case JS_WEAK_REF_KIND_MAP:
              mr = wr->u.map_record;
-@@ -64792,8 +64806,7 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
+@@ -67500,8 +67514,7 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
          }
          js_free_rt(rt, wr);
      }
@@ -80,3 +81,5 @@ index 140cf8a3d..2a04cd15e 100644
  }
  
  static bool is_valid_weakref_target(JSValueConst val)
+-- 
+2.56.1

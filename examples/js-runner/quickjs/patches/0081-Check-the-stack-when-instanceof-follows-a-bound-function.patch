@@ -14,14 +14,14 @@ Backported from TelegramMessenger/quickjs a4727f8 (quickjs-ng#1917).
 Upstream: https://github.com/TelegramMessenger/quickjs/commit/a4727f86daa7071edb72a2859049e94fc007bca4
 License: MIT
 ---
- quickjs.c |    5 +++++
+ quickjs.c | 5 +++++
  1 file changed, 5 insertions(+)
 
 diff --git a/quickjs.c b/quickjs.c
-index 9ba185e..3f1218d 100644
+index ba65297..0717a9b 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -9468,6 +9468,11 @@ static int JS_OrdinaryIsInstanceOf(JSContext *ctx, JSValueConst val,
+@@ -9960,6 +9960,11 @@ static int JS_OrdinaryIsInstanceOf(JSContext *ctx, JSValueConst val,
      p = JS_VALUE_GET_OBJ(obj);
      if (p->class_id == JS_CLASS_BOUND_FUNCTION) {
          JSBoundFunction *s = p->u.bound_function;
@@ -34,5 +34,4 @@ index 9ba185e..3f1218d 100644
      }
  
 -- 
-2.56.0
-
+2.56.1

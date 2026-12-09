@@ -19,14 +19,14 @@ Backported from TelegramMessenger/quickjs c5ae9de (quickjs-ng#1917).
 Upstream: https://github.com/TelegramMessenger/quickjs/commit/c5ae9dedb83dfa4464028059794b91cb59d4b8f6
 License: MIT
 ---
- quickjs.c |   10 ++++++++++
+ quickjs.c | 10 ++++++++++
  1 file changed, 10 insertions(+)
 
 diff --git a/quickjs.c b/quickjs.c
-index 0b8e0cfc5..64cd28aec 100644
+index cd8df0e..b20ba9a 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -29643,6 +29643,8 @@ static __exception int js_parse_var(JSParseState *s, int parse_flags, int tok,
+@@ -30671,6 +30671,8 @@ static __exception int js_parse_var(JSParseState *s, int parse_flags, int tok,
      JSContext *ctx = s->ctx;
      JSFunctionDef *fd = s->cur_func;
      JSAtom name = JS_ATOM_NULL;
@@ -35,7 +35,7 @@ index 0b8e0cfc5..64cd28aec 100644
  
      for (;;) {
          if (s->token.val == TOK_IDENT) {
-@@ -29720,6 +29722,12 @@ static __exception int js_parse_var(JSParseState *s, int parse_flags, int tok,
+@@ -30748,6 +30750,12 @@ static __exception int js_parse_var(JSParseState *s, int parse_flags, int tok,
                                 stack instead of catch_offset. */
                              emit_goto(s, OP_catch,
                                  fd->scopes[fd->scope_level].using_label_catch);
@@ -48,7 +48,7 @@ index 0b8e0cfc5..64cd28aec 100644
                          }
                          if (is_await)
                              fd->scopes[fd->scope_level].is_await_using = 1;
-@@ -29779,6 +29787,8 @@ static __exception int js_parse_var(JSParseState *s, int parse_flags, int tok,
+@@ -30807,6 +30815,8 @@ static __exception int js_parse_var(JSParseState *s, int parse_flags, int tok,
          if (next_token(s))
              return -1;
      }
@@ -57,3 +57,5 @@ index 0b8e0cfc5..64cd28aec 100644
      return 0;
  
   var_error:
+-- 
+2.56.1

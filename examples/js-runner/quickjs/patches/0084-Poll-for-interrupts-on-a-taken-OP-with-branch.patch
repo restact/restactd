@@ -13,14 +13,14 @@ Backported from TelegramMessenger/quickjs 5fd1959 (quickjs-ng#1917).
 Upstream: https://github.com/TelegramMessenger/quickjs/commit/5fd195924b460807b582383032189951fc39d063
 License: MIT
 ---
- quickjs.c |    2 ++
+ quickjs.c | 2 ++
  1 file changed, 2 insertions(+)
 
 diff --git a/quickjs.c b/quickjs.c
-index 1f7ad52a0..84d0ad246 100644
+index 58f7174..0c84f0c 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -21577,6 +21577,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+@@ -22346,6 +22346,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                          break;
                      }
                      pc += diff - 5;
@@ -29,3 +29,5 @@ index 1f7ad52a0..84d0ad246 100644
                  } else {
                  no_with:
                      /* if not jumping, drop the object argument */
+-- 
+2.56.1

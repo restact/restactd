@@ -53,8 +53,8 @@ fn unset_gives_todays_values() {
 
 #[test]
 fn each_setting_sets_only_its_own_field() {
-    let l = parse(&[(RANDOM, "11"), (HANDLES, "22"), (POLL, "33"), (STREAM, "44"), (BLOCKING, "55"), (TABLE, "66")]).unwrap();
-    assert_eq!((l.random_bytes, l.handles, l.poll_list), (11, 22, 33));
+    let l = parse(&[(RANDOM, "256"), (HANDLES, "22"), (POLL, "33"), (STREAM, "44"), (BLOCKING, "55"), (TABLE, "66")]).unwrap();
+    assert_eq!((l.random_bytes, l.handles, l.poll_list), (256, 22, 33));
     assert_eq!((l.stream_write_bytes, l.blocking_write_bytes, l.table_elements), (44, 55, 66));
     // The poll list is its own setting: lowering the handle cap leaves it at the default, and back.
     let l = parse(&[(HANDLES, "50")]).unwrap();
@@ -64,10 +64,19 @@ fn each_setting_sets_only_its_own_field() {
 }
 
 #[test]
-fn random_bytes_accepts_one_and_up() {
-    assert_eq!(parse(&[(RANDOM, "1")]).unwrap().random_bytes, 1);
+fn random_bytes_accepts_256_and_up() {
+    assert_eq!(parse(&[(RANDOM, "256")]).unwrap().random_bytes, 256);
     assert_eq!(parse(&[(RANDOM, "1048576")]).unwrap().random_bytes, 1_048_576);
     assert_refused(RANDOM, "0", None);
+}
+
+/// The JS runner draws a runtime's hash key in one request (56 bytes) and wasmtime traps a request over the cap,
+/// so a cap below 56 would trap every JS call. The floor is 256, getentropy's chunk size, kept as margin.
+#[test]
+fn random_bytes_below_256_is_refused_naming_the_floor() {
+    for v in ["255", "56", "55", "8", "1"] {
+        assert_refused(RANDOM, v, Some("256"));
+    }
 }
 
 #[test]
@@ -129,7 +138,7 @@ fn a_non_utf8_value_is_refused_naming_the_variable() {
 
 #[test]
 fn one_bad_setting_refuses_even_when_the_others_are_valid() {
-    let e = parse(&[(RANDOM, "100"), (POLL, "7"), (HANDLES, "1")]).expect_err("handles=1 is below the floor");
+    let e = parse(&[(RANDOM, "256"), (POLL, "7"), (HANDLES, "1")]).expect_err("handles=1 is below the floor");
     assert!(e.contains(HANDLES), "{e}");
 }
 

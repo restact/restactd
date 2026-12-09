@@ -5,7 +5,7 @@ Subject: [PATCH] Poll for interrupts in Array fill, join, reverse, copyWithin,
  slice, splice and sort
 
 Backport of quickjs-ng/quickjs#1756 (head 95c68fb9b28eaa73c173cdba5530dce32dee29c8)
-as it applies to 0fdea21f, so the patch can be dropped when upstream merges it.
+as it applies to d06a85c, so the patch can be dropped when upstream merges it.
 These Array builtins loop natively over a length a script chooses (an array-like
 can claim 2**53-1 elements), or over a long fast array, and never reached the
 interrupt handler. Each loop polls at the head of an iteration, where its
@@ -40,10 +40,10 @@ License: MIT
  1 file changed, 28 insertions(+), 4 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 8f6cf8a..e2658c4 100644
+index f63a7d3..36a8507 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -43060,6 +43060,8 @@ static int JS_CopySubArray(JSContext *ctx,
+@@ -43586,6 +43586,8 @@ static int JS_CopySubArray(JSContext *ctx,
      }
  
      for (i = 0; i < count; ) {
@@ -52,7 +52,7 @@ index 8f6cf8a..e2658c4 100644
          if (dir < 0) {
              from = from_pos + count - i - 1;
              to = to_pos + count - i - 1;
-@@ -43073,8 +43075,10 @@ static int JS_CopySubArray(JSContext *ctx,
+@@ -43599,8 +43601,10 @@ static int JS_CopySubArray(JSContext *ctx,
              int64_t l, j;
              /* Fast path for fast arrays. Since we don't look at the
                 prototype chain, we can optimize only the cases where
@@ -65,7 +65,7 @@ index 8f6cf8a..e2658c4 100644
              if (dir < 0) {
                  l = min_int64(l, from + 1);
                  l = min_int64(l, to + 1);
-@@ -43836,6 +43840,8 @@ static JSValue js_array_fill(JSContext *ctx, JSValueConst this_val,
+@@ -44362,6 +44366,8 @@ static JSValue js_array_fill(JSContext *ctx, JSValueConst this_val,
  
      /* XXX: should special case fast arrays */
      while (start < end) {
@@ -74,7 +74,7 @@ index 8f6cf8a..e2658c4 100644
          if (JS_SetPropertyInt64(ctx, obj, start, js_dup(argv[0])) < 0)
              goto exception;
          start++;
-@@ -44136,6 +44142,8 @@ static JSValue js_array_join(JSContext *ctx, JSValueConst this_val,
+@@ -44663,6 +44669,8 @@ static JSValue js_array_join(JSContext *ctx, JSValueConst this_val,
      string_buffer_init(ctx, b, 0);
  
      for(i = 0; i < n; i++) {
@@ -83,7 +83,7 @@ index 8f6cf8a..e2658c4 100644
          if (i > 0) {
              if (c >= 0) {
                  string_buffer_putc8(b, c);
-@@ -44301,19 +44309,25 @@ static JSValue js_array_reverse(JSContext *ctx, JSValueConst this_val,
+@@ -44828,19 +44836,25 @@ static JSValue js_array_reverse(JSContext *ctx, JSValueConst this_val,
  
      /* Special case fast arrays */
      if (js_get_fast_array(ctx, obj, &arrp, &count32) && count32 == len) {
@@ -111,7 +111,7 @@ index 8f6cf8a..e2658c4 100644
          l_present = JS_TryGetPropertyInt64(ctx, obj, l, &lval);
          if (l_present < 0)
              goto exception;
-@@ -44462,12 +44476,16 @@ static JSValue js_array_slice(JSContext *ctx, JSValueConst this_val,
+@@ -44989,12 +45003,16 @@ static JSValue js_array_slice(JSContext *ctx, JSValueConst this_val,
          js_is_fast_array(ctx, arr)) {
          /* XXX: should share code with fast array constructor */
          for (; k < final && k < count32; k++, n++) {
@@ -128,7 +128,7 @@ index 8f6cf8a..e2658c4 100644
          kPresent = JS_TryGetPropertyInt64(ctx, obj, k, &val);
          if (kPresent < 0)
              goto exception;
-@@ -44488,6 +44506,8 @@ static JSValue js_array_slice(JSContext *ctx, JSValueConst this_val,
+@@ -45015,6 +45033,8 @@ static JSValue js_array_slice(JSContext *ctx, JSValueConst this_val,
                  goto exception;
  
              for (k = len; k-- > new_len; ) {
@@ -137,7 +137,7 @@ index 8f6cf8a..e2658c4 100644
                  if (JS_DeletePropertyInt64(ctx, obj, k, JS_PROP_THROW) < 0)
                      goto exception;
              }
-@@ -44820,6 +44840,8 @@ static JSValue js_array_sort(JSContext *ctx, JSValueConst this_val,
+@@ -45347,6 +45367,8 @@ static JSValue js_array_sort(JSContext *ctx, JSValueConst this_val,
  
      /* XXX: should special case fast arrays */
      for (i = 0; i < len; i++) {
@@ -146,7 +146,7 @@ index 8f6cf8a..e2658c4 100644
          if (pos >= array_size) {
              size_t new_size;
              ValueSlot *new_array;
-@@ -44867,6 +44889,8 @@ static JSValue js_array_sort(JSContext *ctx, JSValueConst this_val,
+@@ -45394,6 +45416,8 @@ static JSValue js_array_sort(JSContext *ctx, JSValueConst this_val,
              goto fail;
      }
      for (; i < len; i++) {
@@ -156,5 +156,4 @@ index 8f6cf8a..e2658c4 100644
              goto fail;
      }
 -- 
-2.56.0
-
+2.56.1

@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdbool.h>
+#include <stdarg.h>
 #include <signal.h>
 #include <unistd.h>
 #include "quickjs.h"
@@ -14,6 +15,10 @@
 /* a failed cell exits 1: an abort would leave a core dump record for every red cell */
 #undef assert
 #define assert(c) do { if (!(c)) { fprintf(stderr, "Assertion failed: %s (%s:%d)\n", #c, __FILE__, __LINE__); exit(1); } } while (0)
+
+/* Defined by the engine, declared in no header. A refusal stops the runtime until the embedder starts its next call
+ * (ADR-0179), so a cell that makes another call on the runtime after one resets it first. */
+void JS_ResetStopping(JSRuntime *rt);
 
 static JSRuntime *new_runtime(void)
 {
@@ -29,12 +34,17 @@ static JSValue eval(JSContext *ctx, const char *code)
 }
 
 typedef struct { size_t size; size_t reserved; } AllocFailureHeader;
-/* min_size, when set, fails every request of at least that many bytes and no other */
-static struct { bool armed; long requests; long fail_at; size_t min_size; } alloc_failure;
+/* min_size, when set, fails every request of at least that many bytes and no other; min_calloc_size does the same for
+ * zeroed requests alone (the hash tables); span, when set, fails that many requests in a row from fail_at on instead of one */
+static struct { bool armed; long requests; long fail_at; long span; size_t min_size; size_t min_calloc_size; } alloc_failure;
 
 static bool alloc_failure_hits(void)
 {
-    return alloc_failure.armed && ++alloc_failure.requests == alloc_failure.fail_at;
+    long n;
+    if (!alloc_failure.armed)
+        return false;
+    n = ++alloc_failure.requests;
+    return n >= alloc_failure.fail_at && n < alloc_failure.fail_at + (alloc_failure.span ? alloc_failure.span : 1);
 }
 static bool alloc_failure_too_big(size_t size)
 {
@@ -51,7 +61,10 @@ static void *alloc_failure_malloc(void *opaque, size_t size)
 }
 static void *alloc_failure_calloc(void *opaque, size_t count, size_t size)
 {
-    void *ptr = alloc_failure_malloc(opaque, count * size);
+    void *ptr;
+    if (alloc_failure.armed && alloc_failure.min_calloc_size && count * size >= alloc_failure.min_calloc_size)
+        return NULL;
+    ptr = alloc_failure_malloc(opaque, count * size);
     if (ptr) memset(ptr, 0, count * size);
     return ptr;
 }
@@ -139,6 +152,7 @@ static void stored_exception_value(const char *setup)
         }
         JS_FreeValue(ctx, ret);
         JS_FreeValue(ctx, JS_GetException(ctx));
+        JS_ResetStopping(rt);
         ret = JS_Call(ctx, check, JS_UNDEFINED, 0, NULL);
         assert(JS_IsBool(ret) && !JS_VALUE_GET_BOOL(ret));
     }
@@ -207,6 +221,7 @@ static void c4322ed3_out_of_memory_exception_runs_no_gc(void)
     JS_FreeValue(ctx, JS_GetException(ctx));
     JS_FreeValue(ctx, ret);
     JS_FreeValue(ctx, func);
+    JS_ResetStopping(rt);
     ret = JS_Call(ctx, alive, JS_UNDEFINED, 0, NULL);
     assert(JS_ToBool(ctx, ret) == 1);
     JS_FreeValue(ctx, alive);
@@ -243,6 +258,7 @@ static void c05fb7b4_finalization_registry_job_oom(void)
     assert(JS_IsUndefined(ret));
     assert(!JS_HasException(ctx));
     assert(!JS_IsJobPending(rt));
+    JS_ResetStopping(rt);
     arg = JS_NewInt32(ctx, 1);
     ret = JS_Call(ctx, func, JS_UNDEFINED, 1, (JSValueConst *)&arg);
     assert(JS_IsUndefined(ret));
@@ -290,6 +306,7 @@ static void cc8af6d2_regexp_last_index_out_of_memory(void)
         if (JS_IsException(ret)) failed++; else constructed++;
         JS_FreeValue(ctx, JS_GetException(ctx));
         JS_FreeValue(ctx, ret);
+        JS_ResetStopping(rt);
         ret = JS_Call(ctx, check, JS_UNDEFINED, 0, NULL);
         assert(JS_IsBool(ret) && !JS_VALUE_GET_BOOL(ret));
     }
@@ -471,6 +488,7 @@ static void ced94da4_array_length_oom(void)
         JS_SetMemoryLimit(rt, 0);
         JS_FreeValue(ctx, ret);
         JS_FreeValue(ctx, JS_GetException(ctx));
+        JS_ResetStopping(rt);
     }
     JS_FreeValue(ctx, func);
     JS_FreeValue(ctx, global_object);
@@ -504,8 +522,8 @@ static void cec27050_for_in_out_of_memory(void)
         JS_SetMemoryLimit(rt, 0);
         if (JS_IsException(ret)) {
             JSValue e = JS_GetException(ctx);
-            /* an out-of-memory failure is an Error object, or null once it is uncatchable */
-            assert(JS_IsError(e) || JS_IsNull(e));
+            /* an out-of-memory failure is an Error object, never the null a catch clause would take */
+            assert(JS_IsError(e));
             JS_FreeValue(ctx, e);
             oom_seen = 1;
         }
@@ -543,8 +561,8 @@ static void c90aae9a_bind_out_of_memory(void)
         JS_SetMemoryLimit(rt, 0);
         if (JS_IsException(ret)) {
             JSValue e = JS_GetException(ctx);
-            /* an out-of-memory failure is an Error object, or null once it is uncatchable */
-            assert(JS_IsError(e) || JS_IsNull(e));
+            /* an out-of-memory failure is an Error object, never the null a catch clause would take */
+            assert(JS_IsError(e));
             JS_FreeValue(ctx, e);
             oom_seen = 1;
         } else {
@@ -552,6 +570,7 @@ static void c90aae9a_bind_out_of_memory(void)
             bound_seen = 1;
         }
         JS_FreeValue(ctx, ret);
+        JS_ResetStopping(rt);
     }
     assert(oom_seen && bound_seen);
     JS_FreeValue(ctx, run);
@@ -644,23 +663,18 @@ static void cecf8a87_normalize_out_of_memory(void)
         ctx = JS_NewContext(rt);
         ret = eval(ctx, code);
         JS_SetMemoryLimit(rt, 0);
-        /* an out-of-memory error is catchable (ADR-0171): the catch clause may run, but what it receives
-           must be the error, never the engine's no-exception marker (typeof "unknown") */
+        /* an out-of-memory error is uncatchable (ADR-0179): the catch clause never runs, so the call ends in an
+           error object, or finishes with "none"; "object", "null" or "unknown" mean a catch clause ran */
         if (JS_IsException(ret)) {
             JSValue e = JS_GetException(ctx);
-            assert(JS_IsError(e) || JS_IsNull(e));
+            assert(JS_IsError(e));
             JS_FreeValue(ctx, e);
             oom_seen = true;
         } else {
             const char *str = JS_ToCString(ctx, ret);
             assert(str != NULL);
-            assert(strcmp(str, "unknown"));
-            if (!strcmp(str, "object")) {
-                oom_seen = true;
-            } else {
-                assert(!strcmp(str, "none"));
-                done_seen = true;
-            }
+            assert(!strcmp(str, "none"));
+            done_seen = true;
             JS_FreeCString(ctx, str);
         }
         JS_FreeValue(ctx, ret);
@@ -684,26 +698,27 @@ static long eval_with_alloc_failure(const char *src, long fail_at)
     ret = JS_Eval(ctx, src, strlen(src), "<alloc>", JS_EVAL_TYPE_GLOBAL);
     alloc_failure.armed = false;
     requests = alloc_failure.requests;
-    /* an out-of-memory error is catchable (ADR-0171): the script may catch it, never see the marker */
+    /* an out-of-memory error is uncatchable (quickjs-ng 90aa2c4, ADR-0179): the call ends in an error object, or the
+       script finishes with "none". Where the error object itself cannot be allocated the engine throws its
+       preallocated uncatchable error (patch 0103), never a null a catch clause would take: a bare null, or a result
+       that a catch clause wrote, is not accepted here. */
     if (JS_IsException(ret)) {
+        JSValue msg;
+        const char *m;
         assert(fail_at);
         e = JS_GetException(ctx);
-        assert(JS_IsError(e) || JS_IsNull(e));
+        assert(JS_IsError(e));
         /* a refused atom throws a plain out-of-memory error, not the backstop's "exception without a value" */
-        if (JS_IsError(e)) {
-            JSValue msg = JS_GetPropertyStr(ctx, e, "message");
-            const char *m = JS_ToCString(ctx, msg);
-            assert(!JS_IsUncatchableError(e));
-            assert(m && strcmp(m, "exception without a value"));
-            JS_FreeCString(ctx, m);
-            JS_FreeValue(ctx, msg);
-        }
+        msg = JS_GetPropertyStr(ctx, e, "message");
+        m = JS_ToCString(ctx, msg);
+        assert(m && strcmp(m, "exception without a value"));
+        JS_FreeCString(ctx, m);
+        JS_FreeValue(ctx, msg);
         JS_FreeValue(ctx, e);
     } else {
         str = JS_ToCString(ctx, ret);
         assert(str);
-        assert(strcmp(str, "unknown"));
-        assert(!strcmp(str, "none") || !strcmp(str, "object"));
+        assert(!strcmp(str, "none"));
         JS_FreeCString(ctx, str);
     }
     JS_FreeValue(ctx, ret);
@@ -738,6 +753,13 @@ static void cae8e980_atom_allocation_failure(void)
     requests = eval_with_alloc_failure(script, 0);
     for (n = 1; n <= requests; n++)
         eval_with_alloc_failure(script, n);
+    /* The runner's heap cap keeps refusing once it is full, so the error object can be the refused allocation: the
+       engine then throws the error made at context creation, not null, which a catch clause would receive. Every
+       position, with every later request refused too. */
+    alloc_failure.span = 1000000;
+    for (n = 1; n <= requests; n++)
+        eval_with_alloc_failure(script, n);
+    alloc_failure.span = 0;
     src = malloc(count * 24 + 64);
     assert(src);
     p = src;
@@ -752,6 +774,27 @@ static void cae8e980_atom_allocation_failure(void)
     for (n = 1; n <= requests; n++)
         eval_with_alloc_failure(src, n);
     free(src);
+}
+
+/* 0039 and 0053: Iterator.zip, Iterator.zipKeyed and Array.fromAsync are bytecode loaded on first use, and the load reads
+   atoms and releases its arguments on failure. A single refusal at every allocation of the first use of each must end in
+   an error object (never the marker) and leak nothing. The sustained-refusal null case is the cae8e980 cell's. */
+static void lazy_builtin_load_allocation_failure(void)
+{
+    static const char *const scripts[] = {
+        "Iterator.zip([[1]]); 'none';",
+        "Iterator.zipKeyed({a: [1]}); 'none';",
+        "Array.fromAsync([1]); 'none';",
+    };
+    size_t k;
+
+    for (k = 0; k < countof(scripts); k++) {
+        long n, requests = eval_with_alloc_failure(scripts[k], 0);
+        assert(requests > 0);
+        for (n = 1; n <= requests; n++)
+            eval_with_alloc_failure(scripts[k], n);
+
+    }
 }
 
 static JSValue return_exception(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
@@ -920,9 +963,9 @@ static void cfad2647_uncatchable_error_runs_no_handler(void)
     }
 }
 
-/* an allocation that fails while compiling an eval'd source ends in a catchable out of memory error, never in the
- * uncatchable "exception without a value" (the compile returned nothing thrown) or the bare marker */
-static void c4d92d1a_eval_failure_is_catchable_out_of_memory(void)
+/* an allocation that fails while compiling an eval'd source ends in the out of memory error (uncatchable since
+ * quickjs-ng 90aa2c4), never in "exception without a value" (the compile returned nothing thrown) or the bare marker */
+static void c4d92d1a_eval_failure_is_out_of_memory(void)
 {
     static const char *const sources[] = {
         "function f(a) { class K { m() { return a; } } return new K().m(); } f(1);",
@@ -950,7 +993,7 @@ static void c4d92d1a_eval_failure_is_catchable_out_of_memory(void)
                 if (JS_IsError(e)) {
                     msg = JS_GetPropertyStr(ctx, e, "message");
                     str = JS_ToCString(ctx, msg);
-                    if (!str || !strcmp(str, "exception without a value") || JS_IsUncatchableError(e)) {
+                    if (!str || strcmp(str, "out of memory")) {
                         fprintf(stderr, "source %zu, failure %ld: %s\n", s, n, str ? str : "(no message)");
                         exit(1);
                     }
@@ -1240,6 +1283,565 @@ static void cng1844_weak_map_symbol_values_finalizer(void)
     }
 }
 
+/* These cells check the parts of the memory-limit and parser patches that a pristine engine does not carry (or only
+ * partly carry), so a re-vendor that drops one as "upstream" is caught by a run and not by a reading. A cell that is red
+ * on a pristine engine (QJS_SRC pointing at one) and green on the patched one proves its patch; a cell that is green on both
+ * says so in its own comment and only guards against a regression. */
+
+typedef struct { char *buf; size_t len, cap; } Src;
+
+static void src_add(Src *s, const char *fmt, ...)
+{
+    va_list ap;
+    int n;
+
+    va_start(ap, fmt);
+    n = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    assert(n >= 0);
+    if (s->len + (size_t)n + 1 > s->cap) {
+        s->cap = (s->len + (size_t)n + 1) * 2;
+        s->buf = realloc(s->buf, s->cap);
+        assert(s->buf);
+    }
+    va_start(ap, fmt);
+    vsnprintf(s->buf + s->len, s->cap - s->len, fmt, ap);
+    va_end(ap);
+    s->len += (size_t)n;
+}
+
+/* names: prefix0..prefix(n-1), comma separated */
+static void src_names(Src *s, const char *prefix, int n)
+{
+    int i;
+    for (i = 0; i < n; i++)
+        src_add(s, i ? ",%s%d" : "%s%d", prefix, i);
+}
+
+/* the source must be refused at compile time, with an exception and no memory fault */
+static void compile_is_refused(const char *what, const char *src, int eval_type)
+{
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue ret = JS_Eval(ctx, src, strlen(src), "<b1>", eval_type | JS_EVAL_FLAG_COMPILE_ONLY);
+
+    if (!JS_IsException(ret)) {
+        fprintf(stderr, "%s: the source was accepted\n", what);
+        exit(1);
+    }
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
+/* the source is run and must end in an exception whose message holds `expect`, with no memory fault; an exception from
+ * the outer script (a SyntaxError that never reached the code under test) does not hold it */
+static void run_is_refused(const char *what, const char *src, const char *expect)
+{
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue ret = eval(ctx, src), e, m;
+    const char *msg;
+
+    if (!JS_IsException(ret)) {
+        fprintf(stderr, "%s: the source ran to the end\n", what);
+        exit(1);
+    }
+    e = JS_GetException(ctx);
+    m = JS_GetPropertyStr(ctx, e, "message");
+    msg = JS_ToCString(ctx, m);
+    if (!msg || !strstr(msg, expect)) {
+        fprintf(stderr, "%s: the exception is %s, expected one naming \"%s\"\n", what, msg ? msg : "?", expect);
+        exit(1);
+    }
+    JS_FreeCString(ctx, msg);
+    JS_FreeValue(ctx, m);
+    JS_FreeValue(ctx, e);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
+/* 0046: a function inside direct-eval code assigns the enclosing functions' variables, which the eval function holds in
+ * its own closure table, and its own closure table (16-bit, 65535) runs out part-way. The lookup for the variable that
+ * did not fit gets a refusal (-1) from the table and must fail the compile; reading the table at that index is a read
+ * before the start of an array. The first 30000 names are the eval code's own locals, the next 60000 are taken from the
+ * closure of the eval function, so the refusal comes on one of those. The pristine engine refuses this one too, so it only guards. */
+static void closure_variable_limit_in_a_function_inside_eval(void)
+{
+    enum { OUTER = 30000, INNER = 30000 };
+    Src eval_src = {0}, s = {0};
+    int i;
+
+    src_add(&eval_src, "\"use strict\"; var ");
+    src_names(&eval_src, "e", INNER);
+    src_add(&eval_src, "; function inner(){ ");
+    for (i = 0; i < INNER; i++)
+        src_add(&eval_src, "e%d=1;", i);
+    for (i = 0; i < OUTER; i++)
+        src_add(&eval_src, "a%d=1;", i);
+    for (i = 0; i < OUTER; i++)
+        src_add(&eval_src, "b%d=1;", i);
+    src_add(&eval_src, " } inner;");
+
+    src_add(&s, "function A(){ var ");
+    src_names(&s, "a", OUTER);
+    src_add(&s, ";\n function B(){ var ");
+    src_names(&s, "b", OUTER);
+    src_add(&s, ";\n return eval('%s'); } return B; }\nA()();\n", eval_src.buf);
+    run_is_refused("function inside eval", s.buf, "too many closure variables");
+    free(eval_src.buf);
+    free(s.buf);
+}
+
+/* 0046: the same lookups with the closure table failing to grow instead of reaching its limit, at every allocation of the
+ * run in turn. A refused growth must fail the compile, not leave the lookup indexing the table with the refusal. */
+static void closure_table_growth_refused_in_a_function_inside_eval(void)
+{
+    Src s = {0};
+    long n, requests;
+    int i;
+
+    src_add(&s, "var r = 'none'; try { (function A(){ var ");
+    src_names(&s, "a", 24);
+    src_add(&s, "; return function B(){ var ");
+    src_names(&s, "b", 24);
+    src_add(&s, "; return eval('\"use strict\"; function inner(){ ");
+    for (i = 0; i < 24; i++)
+        src_add(&s, "a%d=1;b%d=1;", i, i);
+    src_add(&s, " } inner;'); }; })()(); } catch (e) {}\nr;\n");
+    requests = eval_with_alloc_failure(s.buf, 0);
+    assert(requests > 0);
+    for (n = 1; n <= requests; n++)
+        eval_with_alloc_failure(s.buf, n);
+    free(s.buf);
+}
+
+/* 0047: a variable table that fails to grow while a function keeps declaring. The sweep fails each allocation of the
+ * compile in turn, so one of them is the growth of the hash table of a function that has many variables; the later
+ * declarations of that function (more vars, and the on-demand arguments, this, new.target and function name) must find
+ * the table and the count agree. */
+static void variable_table_growth_refused_then_more_declarations(void)
+{
+    Src s = {0};
+    int i;
+
+    src_add(&s, "(function g(a, b) { var ");
+    src_names(&s, "v", 90);
+    src_add(&s, ";\n");
+    for (i = 0; i < 40; i++)
+        src_add(&s, "let l%d = %d; { let m%d = l%d; }\n", i, i, i, i);
+    src_add(&s, "return [g, arguments, this, new.target, a, b]; })");
+    sweep_compile(s.buf, JS_EVAL_TYPE_GLOBAL);
+    free(s.buf);
+}
+
+/* 0047: a function that already has 65535 parameters gets a destructuring parameter, which needs one more slot. The
+ * parser must fail there and return no function. A guard: the pristine engine refuses this one too. */
+static void destructured_parameter_without_a_slot(void)
+{
+    Src s = {0};
+
+    src_add(&s, "function f(");
+    src_names(&s, "p", 65535);
+    src_add(&s, ", {q}) { return q; }");
+    compile_is_refused("65536th parameter", s.buf, JS_EVAL_TYPE_GLOBAL);
+    free(s.buf);
+}
+
+/* 0045: `await using` where the function cannot await must fail to compile or end in a plain error, never reach the generator
+ * exit of a normal function. Guard only: the pristine parser refuses every source here, so the runtime check is not reachable. */
+static void suspending_opcode_in_a_normal_function(void)
+{
+    static const char *sources[] = {
+        "class C { static { for (await using x of [{ [Symbol.asyncDispose]() {} }]) { (() => x)(); } } }",
+        "class C { static { for (await using x in { a: 1 }) { (() => x)(); } } }",
+        "class C { static { await using x = { [Symbol.asyncDispose]() {} }; (() => x)(); } }",
+        "class C { static { { await using x = { [Symbol.asyncDispose]() {} }; (() => x)(); } } }",
+        "class C { static { for (await using x = null; ; ) { (() => x)(); break; } } }",
+        "class C { static { switch (1) { case 1: await using x = null; (() => x)(); } } }",
+    };
+    size_t i;
+
+    for (i = 0; i < countof(sources); i++) {
+        JSRuntime *rt = new_runtime();
+        JSContext *ctx = JS_NewContext(rt);
+        JSContext *pctx;
+        JSValue ret = eval(ctx, sources[i]);
+
+        if (JS_IsException(ret))
+            JS_FreeValue(ctx, JS_GetException(ctx));
+        JS_FreeValue(ctx, ret);
+        while (JS_ExecutePendingJob(rt, &pctx) > 0)
+            ;
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+    }
+}
+
+/* 0042: the closure that resumes an async generator's awaited return() must act only in the state that registered it; the
+ * sweep fails each allocation of the run in turn. Guard only: the pristine engine passes it, the closure is hidden from script. */
+static long async_generator_run(const char *script, long fail_at)
+{
+    JSRuntime *rt = JS_NewRuntime2(&failing_mf, NULL);
+    JSContext *ctx = JS_NewContext(rt);
+    JSContext *pctx;
+    JSValue ret;
+    long requests;
+    int guard = 0;
+
+    /* the script is compiled before the allocator is armed: this cell is about the generator, not the parser */
+    ret = JS_Eval(ctx, script, strlen(script), "<generator>", JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+    assert(!JS_IsException(ret));
+    alloc_failure.requests = 0;
+    alloc_failure.fail_at = fail_at;
+    alloc_failure.armed = true;
+    ret = JS_EvalFunction(ctx, ret);
+    if (JS_IsException(ret))
+        JS_FreeValue(ctx, JS_GetException(ctx));
+    JS_FreeValue(ctx, ret);
+    while (JS_ExecutePendingJob(rt, &pctx) != 0 && ++guard < 100000) {
+        if (JS_HasException(ctx))
+            JS_FreeValue(ctx, JS_GetException(ctx));
+    }
+    alloc_failure.armed = false;
+    requests = alloc_failure.requests;
+    assert(guard < 100000);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    return requests;
+}
+
+static void async_generator_return_state(void)
+{
+    /* the five requests of one generator, in the states of the specification: suspended at a yield, then completed,
+     * with a thenable, a resolved promise and a rejected promise awaited by return() */
+    static const char *queue =
+        "async function* g() { try { yield 1; yield 2; } finally { } }\n"
+        "var it = g();\n"
+        "it.next();\n"
+        "it.return({ then: undefined }).then(v => { }, e => { });\n"
+        "it.next();\n"
+        "it.return(Promise.resolve(9)).then(v => { }, e => { });\n"
+        "it.return(Promise.reject(new Error('x'))).then(v => { }, e => { });\n";
+    long n, requests = async_generator_run(queue, 0);
+
+    assert(requests > 0);
+    for (n = 1; n <= requests; n++)
+        async_generator_run(queue, n);
+}
+
+/* A string reaches the in-place branch of concatenation only as a temporary with one reference and room after its last
+ * character. The ASan build's malloc reports exactly the requested size, so these cells run on an allocator that rounds
+ * every block up to 64 bytes and reports the rounded size, and each script appends to the value a function returns after
+ * using it as a key. (The runner's own counting allocator reports the exact size too, so the Rust cells cannot reach it.) */
+typedef struct { size_t size; size_t reserved; } SlackHeader;
+
+static void *slack_malloc(void *opaque, size_t size)
+{
+    size_t rounded = (size + 63) & ~(size_t)63;
+    SlackHeader *h = malloc(sizeof(*h) + rounded);
+
+    if (!h) return NULL;
+    h->size = rounded;
+    return h + 1;
+}
+static void *slack_calloc(void *opaque, size_t count, size_t size)
+{
+    void *p = slack_malloc(opaque, count * size);
+    if (p) memset(p, 0, count * size);
+    return p;
+}
+static void slack_free(void *opaque, void *ptr)
+{
+    if (ptr) free((SlackHeader *)ptr - 1);
+}
+static void *slack_realloc(void *opaque, void *ptr, size_t size)
+{
+    SlackHeader *h = ptr ? (SlackHeader *)ptr - 1 : NULL;
+    void *p;
+
+    if (h && size <= h->size) return ptr;
+    p = slack_malloc(opaque, size);
+    if (p && h) {
+        memcpy(p, ptr, h->size);
+        free(h);
+    }
+    return p;
+}
+static size_t slack_usable_size(const void *ptr)
+{
+    return ptr ? ((const SlackHeader *)ptr - 1)->size : 0;
+}
+static const JSMallocFunctions slack_mf = {
+    slack_calloc, slack_malloc, slack_free, slack_realloc, slack_usable_size,
+};
+
+static void script_answers_ok(const char *what, const char *script)
+{
+    JSRuntime *rt = JS_NewRuntime2(&slack_mf, NULL);
+    JSContext *ctx;
+    JSValue ret;
+    const char *s;
+
+    assert(rt);
+    JS_SetDumpFlags(rt, JS_ABORT_ON_LEAKS);
+    ctx = JS_NewContext(rt);
+    ret = eval(ctx, script);
+    assert(!JS_IsException(ret));
+    s = JS_ToCString(ctx, ret);
+    if (!s || strcmp(s, "ok")) {
+        fprintf(stderr, "%s: %s\n", what, s ? s : "?");
+        exit(1);
+    }
+    JS_FreeCString(ctx, s);
+    JS_FreeValue(ctx, ret);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
+/* A string that became a property name (an atom) is never appended to in place: the atom table finds it by its
+ * characters, so the key and its old characters would name different properties. A guard: the engine refuses the append
+ * to an atom by its atom type, and no other form of it was found to break. */
+static void atom_string_is_not_appended_in_place(void)
+{
+    script_answers_ok("append to an atom",
+        "(function () { var bad = [];\n"
+        "  for (var L = 1; L <= 96; L++) {\n"
+        "    var o = {};\n"
+        "    var named = function () { var t = 'y'.repeat(L); o[t] = 'v'; return t; };\n"
+        "    var u = named() + 'b';\n"
+        "    if (o[u] !== undefined) bad.push('new ' + L);\n"
+        "    o[u] = 'w';\n"
+        "    var keys = Object.keys(o);\n"
+        "    if (keys.length !== 2 || keys[0] !== 'y'.repeat(L) || keys[1] !== 'y'.repeat(L) + 'b') bad.push('keys ' + L);\n"
+        "    if (o['y'.repeat(L)] !== 'v') bad.push('old ' + L);\n"
+        "    if (o['y'.repeat(L) + 'b'] !== 'w') bad.push('lookup ' + L);\n"
+        "  }\n"
+        "  return bad.length ? bad.join() : 'ok'; })()");
+}
+
+/* A key hashed while its string is the only reference, then appended to in place, is looked up by its new characters.
+ * Fails if the cached hash is not cleared before an in-place append. */
+static void hashed_key_appended_in_place_answers_for_old_and_new_contents(void)
+{
+    script_answers_ok("append to a hashed key",
+        "(function () { var bad = [];\n"
+        "  for (var L = 1; L <= 96; L++) {\n"
+        "    var m = new Map(), st = new Set();\n"
+        "    var hashed = function () { var t = 'x'.repeat(L); m.get(t); st.has(t); return t; };\n"
+        "    m.set('x'.repeat(L), 'old'); m.set('x'.repeat(L) + 'b', 'new'); st.add('x'.repeat(L) + 'b');\n"
+        "    var u = hashed() + 'b';\n"
+        "    if (m.get(u) !== 'new') bad.push('map ' + L);\n"
+        "    if (!st.has(u)) bad.push('set ' + L);\n"
+        "    if (m.get('x'.repeat(L)) !== 'old') bad.push('old ' + L);\n"
+        "  }\n"
+        "  return bad.length ? bad.join() : 'ok'; })()");
+}
+
+/* A compile that lost an allocation never returns a function while an exception is pending. Two failures in a row
+ * leave no room for the out of memory error's own object, so null is thrown and the pending value is not an
+ * uncatchable error: the check after js_create_function must fail the compile on any pending exception (patch 0065). */
+static void compile_that_lost_allocations_returns_no_function(void)
+{
+    char big[16384];
+    size_t n = 0;
+    const char *const sources[] = {
+        big,
+        "function f(a) { class K { m() { return a; } } return new K().m(); } f(1);",
+    };
+    size_t s;
+    long at, requests;
+    int line;
+
+    n += snprintf(big + n, sizeof(big) - n, "function f(){ var a = 0;\n");
+    for (line = 0; line < 300; line++)
+        n += snprintf(big + n, sizeof(big) - n, "a = a + %d;\n", line & 7);
+    snprintf(big + n, sizeof(big) - n, "return a; }\n");
+    for (s = 0; s < countof(sources); s++) {
+        requests = compile_with_alloc_failure(sources[s], JS_EVAL_TYPE_GLOBAL, 0);
+        for (at = 1; at <= requests; at++) {
+            JSRuntime *rt = JS_NewRuntime2(&failing_mf, NULL);
+            JSContext *ctx = JS_NewContext(rt);
+            JSValue ret;
+
+            alloc_failure.requests = 0;
+            alloc_failure.fail_at = at;
+            alloc_failure.span = 2;
+            alloc_failure.armed = true;
+            ret = JS_Eval(ctx, sources[s], strlen(sources[s]), "<alloc>", JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+            alloc_failure.armed = false;
+            alloc_failure.span = 0;
+            if (!JS_IsException(ret) && JS_HasException(ctx)) {
+                fprintf(stderr, "source %zu, failures at %ld and %ld: the compile returned a function with an exception pending\n",
+                        s, at, at + 1);
+                exit(1);
+            }
+            if (JS_IsException(ret))
+                JS_FreeValue(ctx, JS_GetException(ctx));
+            JS_FreeValue(ctx, ret);
+            JS_FreeContext(ctx);
+            JS_FreeRuntime(rt);
+        }
+    }
+}
+
+/* Whether the runtime met a refused allocation (ADR-0179 D9); declared in no header. */
+bool JS_HasHeapRefused(JSRuntime *rt);
+
+/* A refused growth of the atom hash table fails the atom that needed it. The growth used to be ignored, so the atom was
+ * made and the opcode that asked for it went on: straight-line bytecode ran after the refusal. The refusal is recorded
+ * and its error is uncatchable, so the call ends in the memory limit. */
+static void atom_hash_growth_refused_fails_the_atom(void)
+{
+    enum { MAX = 60000 };
+    JSRuntime *rt = JS_NewRuntime2(&failing_mf, NULL);
+    JSContext *ctx = JS_NewContext(rt);
+    JSAtom *atoms = calloc(MAX, sizeof(*atoms));
+    char name[32];
+    int n, made = 0;
+
+    assert(atoms);
+    alloc_failure.min_calloc_size = 50000; /* the 16384-entry table, 64 KiB, is the first zeroed request this large */
+    alloc_failure.armed = true;
+    for (n = 0; n < MAX; n++) {
+        snprintf(name, sizeof(name), "atomgrowth%d", n);
+        atoms[n] = JS_NewAtom(ctx, name);
+        if (atoms[n] == JS_ATOM_NULL)
+            break;
+        made++;
+    }
+    alloc_failure.armed = false;
+    alloc_failure.min_calloc_size = 0;
+    assert(n < MAX); /* an ignored refusal makes every atom */
+    assert(JS_HasHeapRefused(rt));
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    JS_ResetStopping(rt);
+    for (n = 0; n < made; n++)
+        JS_FreeAtom(ctx, atoms[n]);
+    free(atoms);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
+/* The same for the shape hash table: an object whose prototype has no shape yet needs a new one, and a refused growth of
+ * the table fails that object instead of being ignored. */
+static void shape_hash_growth_refused_fails_the_object(void)
+{
+    enum { MAX = 30000 };
+    JSRuntime *rt = JS_NewRuntime2(&failing_mf, NULL);
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue *keep = calloc(MAX, sizeof(*keep));
+    JSValue exc;
+    int n, made = 0;
+    bool failed = false;
+
+    assert(keep);
+    alloc_failure.min_calloc_size = 50000; /* the 8192-entry table, 64 KiB, is the first zeroed request this large */
+    alloc_failure.armed = true;
+    for (n = 0; n < MAX; n++) {
+        JSValue proto = JS_NewObject(ctx);
+        JSValue o = JS_NewObjectProtoClass(ctx, proto, 1 /* JS_CLASS_OBJECT, private */);
+        JS_FreeValue(ctx, proto);
+        if (JS_IsException(o)) {
+            failed = true;
+            break;
+        }
+        keep[made++] = o;
+    }
+    alloc_failure.armed = false;
+    alloc_failure.min_calloc_size = 0;
+    assert(failed); /* an ignored refusal creates every object */
+    assert(JS_HasHeapRefused(rt));
+    exc = JS_GetException(ctx);
+    assert(JS_IsUncatchableError(exc));
+    JS_FreeValue(ctx, exc);
+    JS_ResetStopping(rt);
+    for (n = 0; n < made; n++)
+        JS_FreeValue(ctx, keep[n]);
+    free(keep);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
+/* Runs `call` on a context set up by `setup`, with the allocator refusing the n-th request of the call for every n up to
+ * `requests`, and returns how many of those runs met a refusal and left the global `phase` at 5: the script's last
+ * statement, which only an opcode that ignored the refusal lets it reach. */
+static int refused_runs_that_ran_on(const char *setup, const char *call, long requests, int *refusing)
+{
+    long n;
+    int ran_on = 0;
+
+    *refusing = 0;
+    for (n = 1; n <= requests; n++) {
+        JSRuntime *rt = JS_NewRuntime2(&failing_mf, NULL);
+        JSContext *ctx = JS_NewContext(rt);
+        JSValue ret = eval(ctx, setup), global, phase;
+        int32_t value = 0;
+
+        assert(!JS_IsException(ret));
+        JS_FreeValue(ctx, ret);
+        alloc_failure.requests = 0;
+        alloc_failure.fail_at = n;
+        alloc_failure.span = 0;
+        alloc_failure.armed = true;
+        ret = eval(ctx, call);
+        alloc_failure.armed = false;
+        if (JS_IsException(ret))
+            JS_FreeValue(ctx, JS_GetException(ctx));
+        JS_FreeValue(ctx, ret);
+        if (JS_HasHeapRefused(rt)) {
+            (*refusing)++;
+            global = JS_GetGlobalObject(ctx);
+            phase = JS_GetPropertyStr(ctx, global, "phase");
+            JS_ToInt32(ctx, &value, phase);
+            JS_FreeValue(ctx, phase);
+            JS_FreeValue(ctx, global);
+            if (value == 5)
+                ran_on++;
+        }
+        JS_ResetStopping(rt);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+    }
+    return ran_on;
+}
+
+/* delete_property compacts the shape once enough properties are gone. A refused compaction fails the delete, so the
+ * statements after it do not run. */
+static void delete_compaction_refused_fails_the_delete(void)
+{
+    int refusing;
+    int ran_on = refused_runs_that_ran_on(
+        "var phase = 0, o = {}; for (var k = 0; k < 24; k++) o['p' + k] = k;",
+        "for (var k = 0; k < 24; k++) { phase = 1; delete o['p' + k]; phase = 5; }", 400, &refusing);
+    assert(refusing > 20);
+    assert(ran_on == 0);
+}
+
+/* The same through a.length = 0 on an array with sparse elements, which deletes them one by one. */
+static void array_truncation_compaction_refused_fails_the_store(void)
+{
+    int refusing;
+    int ran_on = refused_runs_that_ran_on(
+        "var phase = 0, a = []; for (var k = 0; k < 40; k++) a[k * 1000003] = k;",
+        "phase = 1; a.length = 0; phase = 5;", 600, &refusing);
+    assert(refusing > 20);
+    assert(ran_on == 0);
+}
+
+/* JS_ToObject gives a string primitive a String wrapper and defines its length. With String.prototype's initial shape shared
+ * (an object made from it), that define clones the shape, and a refused clone fails the wrapper, so the delete that asked
+ * for it does not complete. */
+static void string_wrapper_length_refused_fails_the_delete(void)
+{
+    int refusing;
+    int ran_on = refused_runs_that_ran_on(
+        "var phase = 0, keepS = Object.create(String.prototype);",
+        "'use strict'; phase = 1; delete 'abc'.foo; phase = 5;", 400, &refusing);
+    assert(refusing > 20);
+    assert(ran_on == 0);
+}
+
 /* a global regexp recompiled from its own lastIndex (quickjs-ng 3d5cb14): the match of String.prototype.replace with a global
  * regexp must read its bytecode after lastIndex, whose valueOf may recompile the regexp and free the old bytecode */
 static void cng1827_regexp_delete_recompile_in_last_index(void)
@@ -1262,7 +1864,7 @@ static void cng1827_regexp_delete_recompile_in_last_index(void)
 }
 
 /* the first call declines, so the one that stops the call comes at least one pass in */
-static int interrupt_on_second_call(JSRuntime *rt, void *opaque)
+static int interrupt_on_second_call(JSContext *ctx, void *opaque)
 {
     return ++*(int *)opaque >= 2;
 }
@@ -1355,10 +1957,11 @@ static const struct { const char *name; void (*fn)(void); } cells[] = {
     CELL(cc416edd_for_in_key_allocation_failure),
     CELL(cecf8a87_normalize_out_of_memory),
     CELL(cae8e980_atom_allocation_failure),
+    CELL(lazy_builtin_load_allocation_failure),
     CELL(cfad2647_exception_without_value),
     CELL(cfad2647_marker_never_reaches_a_handler),
     CELL(cfad2647_uncatchable_error_runs_no_handler),
-    CELL(c4d92d1a_eval_failure_is_catchable_out_of_memory),
+    CELL(c4d92d1a_eval_failure_is_out_of_memory),
     CELL(cfad2647_building_an_error_leaves_nothing_pending),
     CELL(cfad2647_script_runs_after_an_error_is_built),
     CELL(c81226e0_finalizer_allocation_runs_no_gc),
@@ -1367,6 +1970,20 @@ static const struct { const char *name; void (*fn)(void); } cells[] = {
     CELL(c397b59c_promise_combinator_out_of_memory),
     CELL(c397dc5f_set_property_lazy_prototype_out_of_memory),
     CELL(cng1844_weak_map_symbol_values_finalizer),
+    CELL(closure_variable_limit_in_a_function_inside_eval),
+    CELL(closure_table_growth_refused_in_a_function_inside_eval),
+    CELL(variable_table_growth_refused_then_more_declarations),
+    CELL(destructured_parameter_without_a_slot),
+    CELL(suspending_opcode_in_a_normal_function),
+    CELL(async_generator_return_state),
+    CELL(atom_string_is_not_appended_in_place),
+    CELL(hashed_key_appended_in_place_answers_for_old_and_new_contents),
+    CELL(compile_that_lost_allocations_returns_no_function),
+    CELL(atom_hash_growth_refused_fails_the_atom),
+    CELL(shape_hash_growth_refused_fails_the_object),
+    CELL(delete_compaction_refused_fails_the_delete),
+    CELL(array_truncation_compaction_refused_fails_the_store),
+    CELL(string_wrapper_length_refused_fails_the_delete),
     CELL(cng1827_regexp_delete_recompile_in_last_index),
     CELL(cng1826_array_find_interrupt_frees_the_element_once),
     CELL(cng081d50c_unicode_script_allocation_failure),

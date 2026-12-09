@@ -105,7 +105,7 @@ check "the environment cannot loosen the control tolerance" 1 'FAIL: an interpre
 
 # the shipped limits: each passes just under its limit and fails just over it
 n=0
-for row in proxy_own_keys_non_extensible/16=3.0:2.9:3.1 proxy_own_keys/16=2.6:2.5:2.7 map_has_rope/16=3.8:3.7:3.9 \
+for row in proxy_own_keys_non_extensible/16=3.0:2.9:3.1 proxy_own_keys/16=2.6:2.5:2.7 \
            json_parse/2047=2.4:2.3:2.5 json_parse/2049=2.4:2.3:2.5 json_parse/100000=2.7:2.6:2.8; do
   name="${row%%=*}"; IFS=: read -r lim under over <<<"${row#*=}"
   n=$((n + 1)); d="$tmp/s${n}u"; fx "$d" "$name" "$under" "$under" "$under"

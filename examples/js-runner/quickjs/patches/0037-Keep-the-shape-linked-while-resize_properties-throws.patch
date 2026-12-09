@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: restactd maintainers <noreply@stackumi.invalid>
 Date: Tue, 1 Dec 2026 07:30:00 -0600
-Subject: [PATCH] Keep the shape linked while resize_properties throws
- out of memory
+Subject: [PATCH] Keep the shape linked while resize_properties throws out of
+ memory
 
 resize_properties unlinked a shape from the GC object list, then grew it
 with js_realloc, which throws on refusal. Building the out-of-memory
@@ -23,10 +23,10 @@ License: MIT
  1 file changed, 6 insertions(+), 3 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index b81552b..028c419 100644
+index d398c46..6e4a6f9 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -6128,11 +6128,14 @@ static no_inline int resize_properties(JSContext *ctx, JSShape **psh,
+@@ -6516,11 +6516,14 @@ static no_inline int resize_properties(JSContext *ctx, JSShape **psh,
      } else {
          /* only resize the properties */
          list_del(&sh->header.link);
@@ -45,5 +45,4 @@ index b81552b..028c419 100644
          }
          sh = get_shape_from_alloc(sh_alloc, new_hash_size);
 -- 
-2.56.0
-
+2.56.1

@@ -278,8 +278,9 @@ fn repeat_char(c: char, n: usize) -> Vec<u8> {
 fn the_worst_measured_input_fits_a_quarter_under_the_maximum() {
     let len = "function invoke(i){ return String(i.length); }";
     let echo = "function invoke(i){ return i; }";
-    // Fills the heap to its cap with 64 KiB typed arrays, frees two, then echoes CJK input: the worst valid-UTF-8 HTTP case.
-    let cjk_fill = "function invoke(i){ var k = []; try { for (var n = 0; n < 1000; n++) k.push(new Uint8Array(65536)); } catch (e) {} k.pop(); k.pop(); return i; }";
+    // Fills the heap to within a few arrays of its cap with 64 KiB typed arrays (running out is uncatchable), frees two,
+    // then echoes CJK input: the worst valid-UTF-8 HTTP case.
+    let cjk_fill = "function invoke(i){ var k = []; try { for (var n = 0; n < 248; n++) k.push(new Uint8Array(65536)); } catch (e) {} k.pop(); k.pop(); return i; }";
     // 46 MiB of UTF-8 (two bytes a character) and 12 MiB of UTF-8 (three bytes a character).
     let latin = repeat_char('\u{e9}', 23 * MIB);
     let bad_utf8 = vec![0xFFu8; 12032 * 1024];
@@ -307,6 +308,18 @@ fn the_worst_measured_input_fits_a_quarter_under_the_maximum() {
     check("invalid utf-8", &r[1], b"12320768");
     check("ascii 23 MiB", &r[2], &ascii);
     check("cjk 12 MiB", &r[3], &cjk);
+}
+
+/// The fill above sits near the cap: 8 more arrays of the same size end the call in memory-limit, so a heap that gets
+/// cheaper per array, or a cap that moves, shows here rather than leaving the guard passing with room to spare.
+#[test]
+fn the_fill_the_guard_uses_is_near_the_heap_cap() {
+    let fill = "function invoke(i){ var k = []; for (var n = 0; n < 256; n++) k.push(new Uint8Array(65536)); return i; }";
+    let cjk = repeat_char('\u{4e00}', 4 * MIB);
+    let Some(r) = run_frames_in(128 * MIB, vec![frame::frame(frame::FRAME_RUN, fill.as_bytes(), &cjk)]) else {
+        return;
+    };
+    assert_out_of_memory(&r[0], "256 arrays of 64 KiB");
 }
 
 /// An input whose copies outgrow the runner's declared maximum is the verb's memory limit (507), not a

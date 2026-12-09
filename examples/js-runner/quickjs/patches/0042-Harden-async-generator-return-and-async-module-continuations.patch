@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: John Preston <johnprestonmail@gmail.com>
 Date: Thu, 12 Nov 2026 22:00:04 +0400
-Subject: [PATCH] Do not expose the continuations of an async generator through
- CallSite
+Subject: [PATCH] Harden the return of a finished async generator and an async
+ module's continuations
 
 build_backtrace() copies cur_func of every frame into the CallSite
 objects given to Error.prepareStackTrace, and the closures that resume an
@@ -12,24 +12,28 @@ Error. A script took them with callSite.getFunction() and called them
 itself: the return() closure only asserted its state, so a release build
 read a request from an empty queue or freed one still in use.
 
-CallSite now reports undefined as the function of such a frame. The
-closure of return() also acts only in the AWAITING_RETURN state, only once
-the reactions of the awaited value are registered, and only once; the two
-continuations of an async module return unless the module is in the
-EVALUATING_ASYNC state instead of asserting it.
+quickjs-ng a13b615 makes CallSite report undefined as the function of such
+a frame, which also covers every non-normal bytecode function; that hunk is
+not carried. What it leaves open is kept: the closure of return() acts only
+in the AWAITING_RETURN state, only once the reactions of the awaited value
+are registered, and only once; the two continuations of an async module
+return unless the module is in the EVALUATING_ASYNC state instead of
+asserting it. A script reaches the first through any strict async
+generator, and the module checks cost nothing, so they are kept for the
+modules a deploy validation declares.
 
 Backported from TelegramMessenger/quickjs 4a8f435 (quickjs-ng#1917).
 Upstream: https://github.com/TelegramMessenger/quickjs/commit/4a8f435aa165dee34b43bb22d19fe69ec974cf4f
 License: MIT
 ---
- quickjs.c | 25 +++++++++++++------------
- 1 file changed, 13 insertions(+), 12 deletions(-)
+ quickjs.c | 19 ++++++++-----------
+ 1 file changed, 8 insertions(+), 11 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 67fa654..d4c9ac7 100644
+index 6136655..79616d3 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -22552,6 +22552,7 @@ typedef struct JSAsyncGeneratorRequest {
+@@ -23074,6 +23074,7 @@ typedef struct JSAsyncGeneratorRequest {
  typedef struct JSAsyncGeneratorData {
      JSObject *generator; /* back pointer to the object (const) */
      JSAsyncGeneratorStateEnum state;
@@ -37,7 +41,7 @@ index 67fa654..d4c9ac7 100644
      JSAsyncFunctionState func_state;
      struct list_head queue; /* list of JSAsyncGeneratorRequest.link */
  } JSAsyncGeneratorData;
-@@ -22753,6 +22754,7 @@ static int js_async_generator_completed_return(JSContext *ctx,
+@@ -23275,6 +23276,7 @@ static int js_async_generator_completed_return(JSContext *ctx,
      JS_FreeValue(ctx, resolving_funcs1[0]);
      JS_FreeValue(ctx, resolving_funcs1[1]);
      JS_FreeValue(ctx, promise);
@@ -45,7 +49,7 @@ index 67fa654..d4c9ac7 100644
      return res;
  }
  
-@@ -22871,8 +22873,10 @@ static JSValue js_async_generator_resolve_function(JSContext *ctx,
+@@ -23393,8 +23395,10 @@ static JSValue js_async_generator_resolve_function(JSContext *ctx,
  
      if (magic >= 2) {
          /* resume next case in AWAITING_RETURN state */
@@ -58,7 +62,7 @@ index 67fa654..d4c9ac7 100644
          s->state = JS_ASYNC_GENERATOR_STATE_COMPLETED;
          if (is_reject) {
              js_async_generator_reject(ctx, s, arg);
-@@ -33027,12 +33031,8 @@ static JSValue js_async_module_execution_rejected(JSContext *ctx, JSValueConst t
+@@ -33887,12 +33891,8 @@ static JSValue js_async_module_execution_rejected(JSContext *ctx, JSValueConst t
      if (js_check_stack_overflow(ctx->rt, 0))
          return JS_ThrowStackOverflow(ctx);
  
@@ -72,7 +76,7 @@ index 67fa654..d4c9ac7 100644
      assert(!module->eval_has_exception);
      assert(module->async_evaluation);
  
-@@ -33066,11 +33066,8 @@ static JSValue js_async_module_execution_fulfilled(JSContext *ctx, JSValueConst
+@@ -33926,11 +33926,8 @@ static JSValue js_async_module_execution_fulfilled(JSContext *ctx, JSValueConst
      ExecModuleList exec_list_s, *exec_list = &exec_list_s;
      int i;
  
@@ -85,16 +89,5 @@ index 67fa654..d4c9ac7 100644
      assert(!module->eval_has_exception);
      assert(module->async_evaluation);
      module->async_evaluation = false;
-@@ -66063,7 +66060,11 @@ static void js_new_callsite_data(JSContext *ctx, JSCallSiteData *csd, JSStackFra
-     JSObject *p;
- 
-     csd->constructor = sf->is_constructor;
--    csd->func = js_dup(sf->cur_func);
-+    /* a closure of the engine (the continuation of an await) is not handed to script */
-+    if (JS_VALUE_GET_OBJ(sf->cur_func)->class_id == JS_CLASS_C_FUNCTION_DATA)
-+        csd->func = JS_UNDEFINED;
-+    else
-+        csd->func = js_dup(sf->cur_func);
-     /* func_name_str is UTF-8 encoded if needed */
-     func_name_str = get_func_name(ctx, sf->cur_func);
-     if (!func_name_str || func_name_str[0] == '\0')
+-- 
+2.56.1

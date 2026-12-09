@@ -45,7 +45,7 @@ fn run_script(script: &str) -> Result<(), String> {
             ctx.eval::<(), _>(source).catch(&ctx).map_err(|e| e.to_string())
         })
         .and_then(|()| {
-            while rt.execute_pending_job().map_err(|_| "a promise job threw".to_string())? {}
+            ctx.with(|c| c.drain_jobs().map_err(|_| "a promise job threw".to_string()))?;
             check_outcome(&ctx, script)
         });
     if outcome.is_err() {

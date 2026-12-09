@@ -1,25 +1,21 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: John Preston <johnprestonmail@gmail.com>
 Date: Tue, 10 Nov 2026 14:22:10 +0400
-Subject: [PATCH] Fail the compile when the closure variable counts reach their
- 16-bit limit
+Subject: [PATCH] Stop the compile at a closure variable that cannot be added
 
-A mapped arguments object captures every parameter, and a direct eval
-captures every binding of the enclosing functions, so the number of
-captured variables of a function can pass JS_MAX_LOCAL_VARS and truncate
-the 16-bit var_ref_count and closure_var_count. js_closure2() and
-JS_CallInternal() then allocate a smaller var_refs array than the byte
-code indexes: an out-of-bounds read. js_create_function() and
-add_closure_variables() now throw a SyntaxError past the limit.
+get_closure_var() returns -1 at the closure variable limit, or when its table
+cannot grow, and resolve_scope_var() used the result unchecked: the `with`
+and eval variable-object lookups emitted OP_get_var_ref with index 65535, the
+direct-eval path indexed closure_var[-1] at compile time, and
+add_eval_variables() ignored every failure, returning a function with the
+SyntaxError pending.
 
-get_closure_var() returns -1 at that limit, or when its table cannot grow,
-and resolve_scope_var() used the result unchecked: the `with` and eval
-variable-object lookups emitted OP_get_var_ref with index 65535, the
-direct-eval path indexed closure_var[-1], and add_eval_variables() ignored
-every failure, returning a function with the SyntaxError pending.
-resolve_scope_var() now fails on a missing index, resolve_variables()
-propagates it, and add_eval_variables() reports its failures to
-js_create_function().
+quickjs-ng c835951 and 691775b carry the limits and set has_compile_error, which
+stops the bytecode from running. They do not stop the read of closure_var[-1]
+in resolve_scope_var(), which happens before the flag is consulted, so this
+keeps the checks: resolve_scope_var() fails on a missing index,
+resolve_variables() propagates it, and add_eval_variables() reports its
+failures to js_create_function().
 
 Backported from TelegramMessenger/quickjs 8f0d3b6 and 3e236cb and e9a41e4 (quickjs-ng#1917).
 Upstream: https://github.com/TelegramMessenger/quickjs/commit/8f0d3b6193a01bda29d69b0cab4f03320bcaa027
@@ -27,14 +23,14 @@ Upstream: https://github.com/TelegramMessenger/quickjs/commit/3e236cb0ac077fbf47
 Upstream: https://github.com/TelegramMessenger/quickjs/commit/e9a41e476e462ee8e3f79c066bbdc8b82fe6f49c
 License: MIT
 ---
- quickjs.c | 183 ++++++++++++++++++++++++++++++++++++++----------------
- 1 file changed, 131 insertions(+), 52 deletions(-)
+ quickjs.c | 153 +++++++++++++++++++++++++++++++++++-------------------
+ 1 file changed, 101 insertions(+), 52 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 7ff38e0..f89e8b3 100644
+index eca3788..6db623a 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -35003,11 +35003,11 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
+@@ -35871,11 +35871,11 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
              } else if (vd->var_name == JS_ATOM__with_ && !is_pseudo_var) {
                  capture_var(fd, vd);
                  idx = get_closure_var(ctx, s, fd, JS_CLOSURE_LOCAL, idx, vd->var_name, false, false, JS_VAR_NORMAL);
@@ -51,7 +47,7 @@ index 7ff38e0..f89e8b3 100644
              }
              idx = vd->scope_next;
          }
-@@ -35042,6 +35042,8 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
+@@ -35910,6 +35910,8 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
              idx = get_closure_var(ctx, s, fd, JS_CLOSURE_LOCAL,
                                    fd->var_object_idx, vd->var_name,
                                    false, false, JS_VAR_NORMAL);
@@ -60,7 +56,7 @@ index 7ff38e0..f89e8b3 100644
              dbuf_putc(bc, OP_get_var_ref);
              dbuf_put_u16(bc, idx);
              var_object_test(ctx, s, var_name, op, bc, &label_done, 0);
-@@ -35054,6 +35056,8 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
+@@ -35922,6 +35924,8 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
              idx = get_closure_var(ctx, s, fd, JS_CLOSURE_LOCAL,
                                    fd->arg_var_object_idx, vd->var_name,
                                    false, false, JS_VAR_NORMAL);
@@ -69,7 +65,7 @@ index 7ff38e0..f89e8b3 100644
              dbuf_putc(bc, OP_get_var_ref);
              dbuf_put_u16(bc, idx);
              var_object_test(ctx, s, var_name, op, bc, &label_done, 0);
-@@ -35078,6 +35082,8 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
+@@ -35946,6 +35950,8 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
                                            idx1,
                                            cv->var_name, cv->is_const,
                                            cv->is_lexical, cv->var_kind);
@@ -78,7 +74,7 @@ index 7ff38e0..f89e8b3 100644
                  } else {
                      idx = idx1;
                  }
-@@ -35092,6 +35098,8 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
+@@ -35960,6 +35966,8 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
                                            idx1,
                                            cv->var_name, false, false,
                                            JS_VAR_NORMAL);
@@ -87,7 +83,7 @@ index 7ff38e0..f89e8b3 100644
                  } else {
                      idx = idx1;
                  }
-@@ -35118,6 +35126,8 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
+@@ -35986,6 +35994,8 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
                                    fd->vars[var_idx].is_lexical,
                                    fd->vars[var_idx].var_kind);
          }
@@ -96,7 +92,7 @@ index 7ff38e0..f89e8b3 100644
          if (idx >= 0) {
          has_idx:
              if ((op == OP_scope_put_var || op == OP_scope_make_ref) &&
-@@ -35463,7 +35473,32 @@ static bool is_var_in_arg_scope(const JSVarDef *vd)
+@@ -36331,7 +36341,32 @@ static bool is_var_in_arg_scope(const JSVarDef *vd)
              vd->var_kind == JS_VAR_FUNCTION_NAME);
  }
  
@@ -130,7 +126,7 @@ index 7ff38e0..f89e8b3 100644
  {
      JSFunctionDef *fd;
      JSVarDef *vd;
-@@ -35474,36 +35509,39 @@ static void add_eval_variables(JSContext *ctx, JSFunctionDef *s)
+@@ -36342,36 +36377,39 @@ static void add_eval_variables(JSContext *ctx, JSFunctionDef *s)
         environment object */
      if (!s->is_eval && !s->is_strict_mode) {
          s->var_object_idx = add_var(ctx, s, JS_ATOM__var_);
@@ -183,7 +179,7 @@ index 7ff38e0..f89e8b3 100644
  
      /* eval can use all the variables of the enclosing functions, so
         they must be all put in the closure. The closure variables are
-@@ -35530,32 +35568,30 @@ static void add_eval_variables(JSContext *ctx, JSFunctionDef *s)
+@@ -36398,32 +36436,30 @@ static void add_eval_variables(JSContext *ctx, JSFunctionDef *s)
              break;
          /* add 'this' if it was not previously added */
          if (!has_this_binding && fd->has_this_binding) {
@@ -227,7 +223,7 @@ index 7ff38e0..f89e8b3 100644
              scope_idx = vd->scope_next;
          }
          is_arg_scope = (scope_idx == ARG_SCOPE_END);
-@@ -35566,9 +35602,10 @@ static void add_eval_variables(JSContext *ctx, JSFunctionDef *s)
+@@ -36434,9 +36470,10 @@ static void add_eval_variables(JSContext *ctx, JSFunctionDef *s)
                  vd = &fd->args[i];
                  if (vd->var_name != JS_ATOM_NULL) {
                      capture_var(fd, vd);
@@ -241,7 +237,7 @@ index 7ff38e0..f89e8b3 100644
                  }
              }
              for(i = 0; i < fd->var_count; i++) {
-@@ -35578,9 +35615,10 @@ static void add_eval_variables(JSContext *ctx, JSFunctionDef *s)
+@@ -36446,9 +36483,10 @@ static void add_eval_variables(JSContext *ctx, JSFunctionDef *s)
                      vd->var_name != JS_ATOM__ret_ &&
                      vd->var_name != JS_ATOM_NULL) {
                      capture_var(fd, vd);
@@ -255,7 +251,7 @@ index 7ff38e0..f89e8b3 100644
                  }
              }
          } else {
-@@ -35589,9 +35627,10 @@ static void add_eval_variables(JSContext *ctx, JSFunctionDef *s)
+@@ -36457,9 +36495,10 @@ static void add_eval_variables(JSContext *ctx, JSFunctionDef *s)
                  /* do not close top level last result */
                  if (vd->scope_level == 0 && is_var_in_arg_scope(vd)) {
                      capture_var(fd, vd);
@@ -269,7 +265,7 @@ index 7ff38e0..f89e8b3 100644
                  }
              }
          }
-@@ -35601,13 +35640,15 @@ static void add_eval_variables(JSContext *ctx, JSFunctionDef *s)
+@@ -36469,13 +36508,15 @@ static void add_eval_variables(JSContext *ctx, JSFunctionDef *s)
                 top level) */
              for (idx = 0; idx < fd->closure_var_count; idx++) {
                  JSClosureVar *cv = &fd->closure_var[idx];
@@ -289,26 +285,7 @@ index 7ff38e0..f89e8b3 100644
  }
  
  static void set_closure_from_var(JSContext *ctx, JSClosureVar *cv,
-@@ -35689,6 +35730,18 @@ static __exception int add_closure_variables(JSContext *ctx, JSFunctionDef *s,
-         cv->var_idx = i;
-         cv->var_name = JS_DupAtom(ctx, cv0->var_name);
-     }
-+    /* Direct eval combines the caller's arguments, locals and inherited
-+       closure variables into one environment. Each set is individually
-+       bounded, but their sum can exceed the 16-bit closure_var_count field,
-+       truncating it so js_closure2() under-allocates the var_ref array while
-+       the eval bytecode still indexes the full environment. A count of
-+       JS_MAX_LOCAL_VARS still fits (its highest index is JS_MAX_LOCAL_VARS-1),
-+       matching what add_closure_var() permits; reject only a larger total. */
-+    if (s->closure_var_count > JS_MAX_LOCAL_VARS) {
-+        JS_ThrowSyntaxError(ctx, "too many closure variables used (only %d allowed)",
-+                            JS_MAX_LOCAL_VARS);
-+        return -1;
-+    }
-     return 0;
- }
- 
-@@ -36052,7 +36105,7 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
+@@ -36948,7 +36989,7 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
      JSAtom var_name;
      DynBuf bc_out;
      CodeContext cc;
@@ -317,7 +294,7 @@ index 7ff38e0..f89e8b3 100644
  
      cc.bc_buf = bc_buf = s->byte_code.buf;
      cc.bc_len = bc_len = s->byte_code.size;
-@@ -36142,8 +36195,11 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
+@@ -37040,8 +37081,11 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
          case OP_scope_put_var_init:
              var_name = get_u32(bc_buf + pos + 1);
              scope = get_u16(bc_buf + pos + 5);
@@ -331,7 +308,7 @@ index 7ff38e0..f89e8b3 100644
              JS_FreeAtom(ctx, var_name);
              break;
          case OP_scope_make_ref:
-@@ -36155,8 +36211,11 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
+@@ -37053,8 +37097,11 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
                  scope = get_u16(bc_buf + pos + 9);
                  ls = &s->label_slots[label];
                  ls->ref_count--;  /* always remove label reference */
@@ -345,7 +322,7 @@ index 7ff38e0..f89e8b3 100644
                  JS_FreeAtom(ctx, var_name);
              }
              break;
-@@ -37971,8 +38030,10 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
+@@ -38878,8 +38925,10 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
         so it is necessary to create the closure variables before any
         other variable lookup is done. */
  #ifndef QJS_DISABLE_PARSER
@@ -358,28 +335,5 @@ index 7ff38e0..f89e8b3 100644
  #endif // QJS_DISABLE_PARSER
  
      /* add the module global variables in the closure */
-@@ -38026,6 +38087,24 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
-     if (resolve_labels(ctx, fd))
-         goto fail;
- 
-+    /* resolve_variables() and resolve_labels() capture local variables into
-+       the per-frame var_ref array; in particular resolve_labels() captures
-+       every parameter when the function needs a mapped arguments object. The
-+       argument and local counts are each individually bounded below
-+       JS_MAX_LOCAL_VARS, but a mapped arguments object (which captures all
-+       arguments) combined with an independently captured local can push the
-+       total one past the limit, overflowing the 16-bit
-+       JSFunctionBytecode.var_ref_count field. The field then truncates so
-+       JS_CallInternal() under-allocates the sf->var_refs array while the
-+       bytecode keeps indexing the full set -- get_var_ref() then reads past
-+       the allocation. A count of JS_MAX_LOCAL_VARS still fits (its highest
-+       index is JS_MAX_LOCAL_VARS-1); reject only a larger total. */
-+    if (fd->var_ref_count > JS_MAX_LOCAL_VARS) {
-+        JS_ThrowSyntaxError(ctx, "too many captured variables (only %d allowed)",
-+                            JS_MAX_LOCAL_VARS);
-+        goto fail;
-+    }
-+
-     if (compute_stack_size(ctx, fd, &stack_size) < 0)
-         goto fail;
- 
+-- 
+2.56.1

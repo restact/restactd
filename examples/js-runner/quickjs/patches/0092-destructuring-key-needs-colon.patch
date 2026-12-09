@@ -15,14 +15,14 @@ Backported from TelegramMessenger/quickjs 2e52302 (quickjs-ng#1917).
 Upstream: https://github.com/TelegramMessenger/quickjs/commit/2e52302650900d243010c26b2e62434c370e7de5
 License: MIT
 ---
- quickjs.c |    4 ++--
+ quickjs.c | 4 ++--
  1 file changed, 2 insertions(+), 2 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index e2ab08b8b..61a668b0a 100644
+index 88288ad..cd8df0e 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -27472,7 +27472,7 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
+@@ -28513,7 +28513,7 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
              int prop_type;
              if (s->token.val == TOK_ELLIPSIS) {
                  if (!has_ellipsis) {
@@ -31,7 +31,7 @@ index e2ab08b8b..61a668b0a 100644
                      return -1;
                  }
                  if (next_token(s))
-@@ -27511,7 +27511,7 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
+@@ -28552,7 +28552,7 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
              label_lvalue = -1;
              depth_lvalue = 0;
              if (prop_type == PROP_TYPE_IDENT) {
@@ -40,3 +40,5 @@ index e2ab08b8b..61a668b0a 100644
                      goto prop_error;
                  if ((s->token.val == '[' || s->token.val == '{')
                      &&  ((tok1 = js_parse_skip_parens_token(s, &skip_bits, false)) == ',' ||
+-- 
+2.56.1

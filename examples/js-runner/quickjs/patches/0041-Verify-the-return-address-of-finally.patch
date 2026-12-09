@@ -1,45 +1,32 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: John Preston <johnprestonmail@gmail.com>
 Date: Thu, 12 Nov 2026 20:56:22 +0400
-Subject: [PATCH] Refuse `new super()` and verify the return address of a
- finally block
-
-js_parse_postfix_expr() parses the operand of `new` with calls disabled.
-For `super(` it emitted nothing, so the enclosing `new` duplicated and
-called whatever was on the stack. As a `case` expression inside a finally
-block the shortfall removed the return address OP_gosub pushed, and OP_ret
-then jumped to a byte of the function chosen by the script. `super(` is
-now a SyntaxError when the caller does not accept a call.
+Subject: [PATCH] Verify the return address of a finally block
 
 OP_ret only compared the popped value with the length of the byte code,
 and compute_stack_size() assumed that a finally block leaves the stack as
-it found it. The stack size pass now tracks which finally block each
-instruction runs in, and OP_ret must be reached inside its block at the
-depth the block was entered with; a function that fails is refused with an
-InternalError, as for the other stack inconsistencies.
+it found it, so an operand removed by a miscompiled expression could take
+the return address OP_gosub pushed, and OP_ret then jumped to a byte of
+the function chosen by the script. The stack size pass now tracks which
+finally block each instruction runs in, and OP_ret must be reached inside
+its block at the depth the block was entered with; a function that fails
+is refused with an InternalError, as for the other stack inconsistencies.
 
-Backported from TelegramMessenger/quickjs db22ea7 and 08a83c9 (quickjs-ng#1917).
-Upstream: https://github.com/TelegramMessenger/quickjs/commit/db22ea72cae67b6fdc1b3e1c8eef4442f4e8f05c
+quickjs-ng 01df546 refuses `new super()` in the parser, which was the one
+known way to take the return address; this check stays as defence in depth.
+
+Backported from TelegramMessenger/quickjs 08a83c9 (quickjs-ng#1917).
 Upstream: https://github.com/TelegramMessenger/quickjs/commit/08a83c91f3e2ce639f81582f3e497bfbace6cb56
 License: MIT
 ---
- quickjs.c | 65 ++++++++++++++++++++++++++++++++++++++++++++++---------
- 1 file changed, 55 insertions(+), 10 deletions(-)
+ quickjs.c | 63 ++++++++++++++++++++++++++++++++++++++++++++++---------
+ 1 file changed, 53 insertions(+), 10 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index f08aa03..67fa654 100644
+index d5606a7..6136655 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -28195,6 +28195,8 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
-         if (next_token(s))
-             return -1;
-         if (s->token.val == '(') {
-+            if (!accept_lparen)
-+                return js_parse_error(s, "invalid use of 'super'");
-             if (!s->cur_func->super_call_allowed)
-                 return js_parse_error(s, "super() is only valid in a derived class constructor");
-             call_type = FUNC_CALL_SUPER_CTOR;
-@@ -37571,6 +37573,9 @@ typedef struct StackSizeState {
+@@ -38502,6 +38502,9 @@ typedef struct StackSizeState {
      int stack_len_max;
      uint16_t *stack_level_tab;
      int32_t *catch_pos_tab;
@@ -49,7 +36,7 @@ index f08aa03..67fa654 100644
      int *pc_stack;
      int pc_stack_len;
      int pc_stack_size;
-@@ -37578,7 +37583,8 @@ typedef struct StackSizeState {
+@@ -38509,7 +38512,8 @@ typedef struct StackSizeState {
  
  /* 'op' is only used for error indication */
  static __exception int ss_check(JSContext *ctx, StackSizeState *s,
@@ -59,7 +46,7 @@ index f08aa03..67fa654 100644
  {
      if ((unsigned)pos >= s->bc_len) {
          JS_ThrowInternalError(ctx, "bytecode buffer overflow (op=%d, pc=%d)", op, pos);
-@@ -37601,6 +37607,10 @@ static __exception int ss_check(JSContext *ctx, StackSizeState *s,
+@@ -38532,6 +38536,10 @@ static __exception int ss_check(JSContext *ctx, StackSizeState *s,
              JS_ThrowInternalError(ctx, "inconsistent catch position: %d %d (pc=%d)",
                                    s->catch_pos_tab[pos], catch_pos, pos);
              return -1;
@@ -70,7 +57,7 @@ index f08aa03..67fa654 100644
          } else {
              return 0;
          }
-@@ -37609,6 +37619,7 @@ static __exception int ss_check(JSContext *ctx, StackSizeState *s,
+@@ -38540,6 +38548,7 @@ static __exception int ss_check(JSContext *ctx, StackSizeState *s,
      /* mark as explored and store the stack size */
      s->stack_level_tab[pos] = stack_len;
      s->catch_pos_tab[pos] = catch_pos;
@@ -78,7 +65,7 @@ index f08aa03..67fa654 100644
  
      /* queue the new PC to explore */
      if (js_resize_array(ctx, (void **)&s->pc_stack, sizeof(s->pc_stack[0]),
-@@ -37624,6 +37635,7 @@ static __exception int compute_stack_size(JSContext *ctx,
+@@ -38555,6 +38564,7 @@ static __exception int compute_stack_size(JSContext *ctx,
  {
      StackSizeState s_s, *s = &s_s;
      int i, diff, n_pop, pos_next, stack_len, pos, op, catch_pos, catch_level;
@@ -86,7 +73,7 @@ index f08aa03..67fa654 100644
      const JSOpCode *oi;
      const uint8_t *bc_buf;
  
-@@ -37637,22 +37649,31 @@ static __exception int compute_stack_size(JSContext *ctx,
+@@ -38568,22 +38578,31 @@ static __exception int compute_stack_size(JSContext *ctx,
      for(i = 0; i < s->bc_len; i++)
          s->stack_level_tab[i] = 0xffff;
      s->pc_stack = NULL;
@@ -119,7 +106,7 @@ index f08aa03..67fa654 100644
          op = bc_buf[pos];
          if (op == 0 || op >= OP_COUNT) {
              JS_ThrowInternalError(ctx, "invalid opcode (op=%d, pc=%d)", op, pos);
-@@ -37680,6 +37701,14 @@ static __exception int compute_stack_size(JSContext *ctx,
+@@ -38611,6 +38630,14 @@ static __exception int compute_stack_size(JSContext *ctx,
              JS_ThrowInternalError(ctx, "stack underflow (op=%d, pc=%d)", op, pos);
              goto fail;
          }
@@ -134,7 +121,7 @@ index f08aa03..67fa654 100644
          stack_len += oi->n_push - n_pop;
          if (stack_len > s->stack_len_max) {
              s->stack_len_max = stack_len;
-@@ -37713,41 +37742,51 @@ static __exception int compute_stack_size(JSContext *ctx,
+@@ -38644,41 +38671,51 @@ static __exception int compute_stack_size(JSContext *ctx,
          case OP_if_true8:
          case OP_if_false8:
              diff = (int8_t)bc_buf[pos + 1];
@@ -193,7 +180,7 @@ index f08aa03..67fa654 100644
                  goto fail;
              catch_pos = pos;
              break;
-@@ -37797,17 +37836,23 @@ static __exception int compute_stack_size(JSContext *ctx,
+@@ -38728,17 +38765,23 @@ static __exception int compute_stack_size(JSContext *ctx,
          default:
              break;
          }
@@ -218,3 +205,5 @@ index f08aa03..67fa654 100644
      js_free(ctx, s->catch_pos_tab);
      js_free(ctx, s->stack_level_tab);
      *pstack_size = 0;
+-- 
+2.56.1

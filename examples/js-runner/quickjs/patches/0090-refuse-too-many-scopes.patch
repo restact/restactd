@@ -14,14 +14,14 @@ Backported from TelegramMessenger/quickjs b163d1c (quickjs-ng#1917).
 Upstream: https://github.com/TelegramMessenger/quickjs/commit/b163d1c120e46da19934202c539baa581e415ecf
 License: MIT
 ---
- quickjs.c |    3 ++-
+ quickjs.c | 3 ++-
  1 file changed, 2 insertions(+), 1 deletion(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 61a668b0a..b5e303acf 100644
+index 87394c4..e17dfb2 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -25145,7 +25145,8 @@ static int push_scope(JSParseState *s) {
+@@ -26183,7 +26183,8 @@ static int push_scope(JSParseState *s) {
      if (s->cur_func) {
          JSFunctionDef *fd = s->cur_func;
          int scope = fd->scope_count;
@@ -31,3 +31,5 @@ index 61a668b0a..b5e303acf 100644
          if ((fd->scope_count + 1) > fd->scope_size) {
              int new_size;
              JSVarScope *new_buf;
+-- 
+2.56.1

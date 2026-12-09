@@ -1,7 +1,7 @@
 //! The clock-import trap contract: the JS runner reads the monotonic clock in every interrupt-handler call, so a
 //! host with no fuel ends a script by trapping there, and that trap ends the instance wherever the handler runs:
 //! inside script callbacks a builtin makes, inside `Error.prepareStackTrace` and `Error.stackTraceLimit` hooks, after a
-//! swallowed tick-cap trip, past a swallowed stack overflow and after the heap cap refuses. A script has no way to
+//! swallowed tick-cap trip, past a swallowed stack overflow and after a heap refusal the script absorbed. A script has no way to
 //! catch it, run on after it, or call back into the instance. Each cell also runs without the trap, so a script
 //! that never reaches its hook cannot pass vacuously. Skipped when the runner is not built; a panic under
 //! `RESTACT_REQUIRE_JS=1`.
@@ -178,15 +178,25 @@ fn a_stack_overflow_in_a_finally_still_ends_the_call() {
     assert!(c.fuel_used < 500_000_000, "the overflow path took {} fuel to end", c.fuel_used);
 }
 
-/// The heap cap refuses an allocation and the script catches the out-of-memory exception and runs on: a clock trap
-/// still ends it.
+/// The heap cap refuses an allocation, a Promise executor absorbs the uncatchable error, and the runner stops the script at its
+/// next poll: that poll reads the clock like every other, so a clock trap there ends the instance. The control without a refusal
+/// gives the number of reads before the script's own next statement; the first read past them is the stop poll.
 #[test]
-fn trap_after_the_heap_cap_refused_an_allocation() {
-    let src = "function invoke(i){ var a = []; try { for (;;) a.push(new Array(100000).fill(1)); } catch (e) { a = null; log('hot'); } SPIN; log('after-heap'); return 'done'; }";
-    let Some(c) = control(src, Opts { fuel: 4_000_000_000, ..Opts::default() }) else { return };
-    assert!(c.marker.is_some(), "control: the heap cap never refused ({:?}, logs {:?})", c.outcome, c.logs.iter().map(|l| &l.0).collect::<Vec<_>>());
-    assert!(matches!(c.outcome, Outcome::Returned(_)) && c.logged("after-heap"), "control: the script must run on after the refusal and return ({:?})", c.outcome);
-    trapped("heap cap", src, Opts { fuel: 4_000_000_000, ..Opts::default() }, &["after-heap"]);
+fn a_clock_trap_after_a_heap_refusal_ends_the_instance_at_once() {
+    let Some(sh) = shared() else { return };
+    let src = |refuse: &str| format!("function invoke(i){{ log('hot'); new Promise(function(){{ {refuse} }}); log('end'); log('after-heap'); SPIN; return 'done'; }}");
+    let c = control(&src("0;"), Opts { fuel: FUEL, ..Opts::default() }).unwrap();
+    assert!(c.logged("after-heap") && matches!(c.outcome, Outcome::Returned(_)), "control: the script must run on without a refusal ({:?})", c.outcome);
+    let (m, end) = (c.marker.expect("control: the hot marker never fired"), c.logs.iter().find(|l| l.0 == "end").expect("control: no end log").2);
+    let pre = end - m;
+    let r = control(&src("new ArrayBuffer(1073741824);"), Opts { fuel: FUEL, ..Opts::default() }).unwrap();
+    assert!(r.marker.is_some() && !r.logged("end") && !r.logged("after-heap"), "the script ran on after the refusal (logs {:?})", r.logs.iter().map(|l| &l.0).collect::<Vec<_>>());
+    assert!(matches!(&r.outcome, Outcome::Returned(s) if s.contains("memory-limit")), "an untrapped refusal ends memory-limit, got {:?}", r.outcome);
+    assert!(r.reads_after_marker() > pre, "the stop poll after the refusal reads the clock: {} reads after the marker, want at least {}", r.reads_after_marker(), pre + 1);
+    let t = run(sh, &script(&src("new ArrayBuffer(1073741824);")), &Opts { trap_after_marker: Some(pre as u64 + 1), fuel: FUEL, ..Opts::default() });
+    assert_eq!(t.outcome, Outcome::ClockTrap, "the first clock read after the refusal ({} after the marker) must end the instance; the call ended {:?}", pre + 1, t.outcome);
+    assert!(!t.logged("end") && !t.logged("after-heap"), "the script ran on after the refusal");
+    assert!(t.reentry_trapped, "the instance accepted a second call after the trap");
 }
 
 /// Fuel allowed between two clock reads (the bound `js_runner_clock_poll.rs` uses).

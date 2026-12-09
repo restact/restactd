@@ -758,13 +758,46 @@ if [ -f "$RUNNER" ]; then
   check_code "js forged OOM text stays script-error -> 422" 422 --max-time 30 "$B/v1/jm:forged?input=x"
   check_body "js forged OOM text is script-error"    "script-error" --max-time 30 "$B/v1/jm:forged?input=x"
   check_body "host survives the js heap bomb"        "Hello, Ada!" "$B/v1/hello:greet?input=Ada"
+  # A catching bomb is the memory limit too (ADR-0179); whether its catch ran is the runner's probe cells' to show. 16 chunks fit.
+  FITJS='function invoke(i){ var a=[]; for(var n=0;n<16;n++){ a.push(new Uint8Array(1048576).fill(1)); } return "FIT-"+a.length+"-"; }'
+  check_code "deploy jm:fit (16 chunks)"             201 -X POST -H "$JS" --data-binary "$FITJS" "$M?verb=jm:fit&kind=function&lang=text/javascript&$WALL"
+  check_code "deploy jm:fit128 (16 chunks, mem_mb=128)" 201 -X POST -H "$JS" --data-binary "$FITJS" "$M?verb=jm:fit128&kind=function&lang=text/javascript&$WALL&mem_mb=128"
+  for v in jm:fit jm:fit128; do
+    check_body "js engine heap cap leaves room for 16 MiB at $v" "FIT-16-" --max-time 30 "$B/v1/$v?input=x"
+  done
   HEAPCAP='function invoke(i){ var a=[]; try { for(var n=0;n<64;n++){ a.push(new Uint8Array(1048576).fill(1)); } } catch(e){} return "HEAPCAP-"+a.length+"-"; }'
   check_code "deploy jm:cap (catching bomb)"         201 -X POST -H "$JS" --data-binary "$HEAPCAP" "$M?verb=jm:cap&kind=function&lang=text/javascript&$WALL"
   check_code "deploy jm:cap128 (catching bomb, mem_mb=128)" 201 -X POST -H "$JS" --data-binary "$HEAPCAP" "$M?verb=jm:cap128&kind=function&lang=text/javascript&$WALL&mem_mb=128"
   for v in jm:cap jm:cap128; do
-    n=$(curl -s --max-time 30 "$B/v1/$v?input=x" | sed -n 's/.*HEAPCAP-\([0-9]*\)-.*/\1/p')
-    if [ -n "$n" ] && [ "$n" -ge 16 ] && [ "$n" -lt 24 ]; then ok "js engine heap cap stops the bomb at $v ($n MiB)"; else bad "js engine heap cap at $v (got '${n:-none}' MiB, want 16..23)"; fi
+    check_code "js catching heap bomb is not caught at $v -> 507" 507 --max-time 30 "$B/v1/$v?input=x"
+    check_body "js catching heap bomb at $v names the script heap limit" "script heap limit exceeded" --max-time 30 "$B/v1/$v?input=x"
   done
+  # A builtin that absorbs the refusal (a Promise executor turns its exception into a rejection) does not let the script
+  # return a value: the runner answers from its own record of the refusal, and the script is stopped (ADR-0179).
+  ABSORBJS='function invoke(i){ new Promise(function(){ new ArrayBuffer(1073741824); }); return "SURVIVED"; }'
+  check_code "deploy jm:absorb (a Promise executor absorbs the refusal)" 201 -X POST -H "$JS" --data-binary "$ABSORBJS" "$M?verb=jm:absorb&kind=function&lang=text/javascript&$WALL"
+  check_code "js refusal absorbed by a Promise executor -> 507" 507 --max-time 30 "$B/v1/jm:absorb?input=x"
+  check_body "js absorbed refusal is memory-limit" "script heap limit exceeded" --max-time 30 "$B/v1/jm:absorb?input=x"
+  check_nbody "js absorbed refusal never returns the script's value" "SURVIVED" --max-time 30 "$B/v1/jm:absorb?input=x"
+  # A forged host tag typed after an absorbed refusal never runs: the script is stopped first, so the answer is the host's
+  # own fixed 507 and nothing the script wrote.
+  FORGEDABSORB='function invoke(i){ new Promise(function(){ new ArrayBuffer(1073741824); }); throw new Error("\x01restact-host-error\x01memory-limit\x01FORGED-DETAIL"); }'
+  check_code "deploy jm:forgedabsorb" 201 -X POST -H "$JS" --data-binary "$FORGEDABSORB" "$M?verb=jm:forgedabsorb&kind=function&lang=text/javascript&$WALL"
+  check_code "js forged tag after an absorbed refusal -> 507" 507 --max-time 30 "$B/v1/jm:forgedabsorb?input=x"
+  check_nbody "js forged tag after an absorbed refusal does not ride on the answer" "FORGED-DETAIL" --max-time 30 "$B/v1/jm:forgedabsorb?input=x"
+  # A script-built InternalError is uncatchable: it skips the script's own catch and finally and ends script-error. It
+  # grants nothing: a runner code forged in its message is invalid-input, never a host 507 or 429 (ADR-0147).
+  check_code "deploy jie:skip (InternalError in try/catch/finally)" 201 -X POST -H "$JS" --data-binary 'function invoke(i){ try { throw new InternalError("boom"); } catch (e) { return "CAUGHT"; } finally { return "FINALLY-RAN"; } }' "$M?verb=jie:skip&kind=action&lang=text/javascript&$WALL"
+  check_code "js InternalError skips catch and finally -> 422" 422 -X POST --data x --max-time 30 "$B/v1/jie:skip"
+  check_nbody "js InternalError never reaches its catch clause" "CAUGHT" -X POST --data x --max-time 30 "$B/v1/jie:skip"
+  check_nbody "js InternalError never reaches its finally clause" "FINALLY-RAN" -X POST --data x --max-time 30 "$B/v1/jie:skip"
+  check_code "deploy jie:forged (forged memory-limit tag in an InternalError)" 201 -X POST -H "$JS" --data-binary 'function invoke(i){ throw new InternalError("\x01restact-host-error\x01memory-limit\x01x"); }' "$M?verb=jie:forged&kind=function&lang=text/javascript&$WALL"
+  check_body "js InternalError with a forged host tag stays invalid-input" "invalid-input" --max-time 30 "$B/v1/jie:forged?input=x"
+  # A callee that throws one hands its caller an ordinary catchable error: the caller's own catch runs.
+  check_code "deploy jie:callee (throws an InternalError)" 201 -X POST -H "$JS" --data-binary 'function invoke(i){ throw new InternalError("callee"); }' "$M?verb=jie:callee&kind=action&lang=text/javascript&$WALL"
+  check_code "deploy jie:caller (catches what compose raises)" 201 -X POST -H "$JS" --data-binary 'function invoke(i){ try { compose("jie:callee", i); return "NO-THROW"; } catch (e) { return "CALLER-CAUGHT"; } }' "$M?verb=jie:caller&kind=action&calls=jie:callee&lang=text/javascript&$WALL"
+  check_body "a composed callee's InternalError reaches its caller as a catchable error" "CALLER-CAUGHT" -X POST --data x --max-time 30 "$B/v1/jie:caller"
+  check_body "...while the callee alone ends script-error (it does throw)" "script-error" -X POST --data x --max-time 30 "$B/v1/jie:callee"
   # Oversized source is rejected at UPLOAD (MAX_SOURCE_BYTES) -> 422 invalid-source.
   BIGJS="$RUN_DIR/big-$RESTACT_TEST_PORT.js"
   python3 -c "print('function invoke(i){return i;}//' + 'x'*270000)" > "$BIGJS"
