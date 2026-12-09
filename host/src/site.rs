@@ -96,11 +96,8 @@ pub(crate) async fn repo_doc_in(root: Option<std::path::PathBuf>, uri: Uri) -> R
     let rel = req_path.trim_start_matches('/');
     let first = rel.split('/').next().unwrap_or("");
     let nope = || not_found_response(req_path);
-    // Must name a safelisted directory and contain no traversal segments.
-    if first.is_empty()
-        || !SAFE.contains(&first)
-        || rel.split('/').any(|s| s == ".." || s == ".")
-    {
+    // Must name a safelisted directory and contain no traversal, build-output or dot segment.
+    if first.is_empty() || !SAFE.contains(&first) || rel.split('/').any(not_served) {
         return nope();
     }
     let rel = rel.trim_end_matches('/');
@@ -116,7 +113,13 @@ pub(crate) async fn repo_doc_in(root: Option<std::path::PathBuf>, uri: Uri) -> R
     // symlink there cannot reach an unlisted directory or a file at the root, and that
     // directory must itself resolve strictly inside the root (current working dir by default).
     match (root_dir, base) {
-        (Ok(root_dir), Ok(base)) if base.starts_with(&root_dir) && base != root_dir && canon.starts_with(&base) => {}
+        (Ok(root_dir), Ok(base)) if base.starts_with(&root_dir) && base != root_dir && canon.starts_with(&base) => {
+            // A symlink must not reach build output or a dot entry under another name either.
+            let inner = canon.strip_prefix(&base).unwrap_or(&canon);
+            if inner.iter().any(|c| c.to_str().is_none_or(not_served)) {
+                return nope();
+            }
+        }
         _ => return nope(),
     }
     if canon.is_dir() {
@@ -142,6 +145,12 @@ pub(crate) async fn repo_doc_in(root: Option<std::path::PathBuf>, uri: Uri) -> R
         }
         Err(_) => nope(),
     }
+}
+
+/// A path segment the site never serves or lists: traversal, a dot entry, or Cargo build output, whose
+/// fingerprints and `.rustc_info.json` name local paths and toolchains.
+fn not_served(segment: &str) -> bool {
+    segment.starts_with('.') || segment == "target"
 }
 
 /// Content type for a repo document, by extension. Source/markup files render
@@ -177,6 +186,7 @@ fn directory_listing(dir: &std::path::Path, req_path: &str) -> Response {
         .flatten()
         .filter_map(|e| e.ok())
         .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path().is_dir()))
+        .filter(|(name, _)| !not_served(name))
         .collect();
     // Directories first, then files; each group alphabetical.
     entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
