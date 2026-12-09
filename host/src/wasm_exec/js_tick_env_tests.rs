@@ -89,6 +89,16 @@ fn a_js_verb_runs_at_the_smallest_accepted_random_cap() {
     assert_eq!(r.expect("a JS call must run at a random cap of 256"), b"true");
 }
 
+/// Two instances under the production context draw different first Math.random values: the seed is fresh per call.
+#[test]
+#[ignore = "until the 0.15 runner (restactd#2035 T2)"]
+fn production_instances_draw_different_math_random_values() {
+    let src = "function invoke(i){ return String(Math.random()); }";
+    let Some(a) = run_runner(clocks::verb_wasi_ctx(&limits()), src) else { return };
+    let b = run_runner(clocks::verb_wasi_ctx(&limits()), src).expect("second run");
+    assert_ne!(a.expect("first call"), b.expect("second call"), "two production instances must not share a Math.random seed");
+}
+
 /// A malformed value fails the frame closed under the real wasm runner, never falling back.
 #[test]
 fn the_built_runner_fails_closed_on_a_malformed_environment_cap() {

@@ -2,7 +2,7 @@
 //! script's string keys (atoms, Map and Set keys) and number keys of a Map; with a fixed hash an attacker who knows
 //! the function crafts keys that share one chain, and each insert walks the whole chain. A keyed hash makes the cost
 //! linear again. Every cell runs the real runner with a pinned WASI seed (js_runner_support::pinned_wasi), so a
-//! figure is exact. Needs a built runner (scripts/build-js-runner.sh); RESTACT_REQUIRE_JS=1 makes a missing one a panic.
+//! figure is exact. A number used as a property name is hashed as its string, so the string cells cover it. Needs a built runner (scripts/build-js-runner.sh); RESTACT_REQUIRE_JS=1 makes a missing one a panic.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![allow(clippy::disallowed_methods)] // test code compiles the runner directly (ADR-0119 D1 pins production code)
 
@@ -90,7 +90,7 @@ fn fuel(src: &str) -> Option<u64> {
     let sh = shared()?;
     let r = run(sh, src, &Opts { fuel: FUEL, ..Opts::default() });
     match &r.outcome {
-        Outcome::Returned(s) if s.contains("Ok") => Some(r.fuel_used),
+        Outcome::Returned(_) if r.returned.is_some() => Some(r.fuel_used),
         o => panic!("the script must answer ok, got {o:?} (fuel used {})", r.fuel_used),
     }
 }
@@ -169,16 +169,14 @@ fn the_crafted_numbers_share_one_old_hash_and_are_distinct() {
 fn first_random(fresh: bool) -> Option<String> {
     let sh = shared()?;
     let r = run(sh, "function invoke(i){ return String(Math.random()); }", &Opts { fresh_random: fresh, ..Opts::default() });
-    match r.outcome {
-        Outcome::Returned(s) => Some(
-            s.split("U8(").skip(1).filter_map(|p| p.split(')').next()?.parse::<u8>().ok()).map(char::from).collect::<String>(),
-        ),
-        o => panic!("Math.random script: {o:?}"),
+    match r.returned {
+        Some(b) => Some(String::from_utf8(b).expect("Math.random text")),
+        None => panic!("Math.random script: {:?}", r.outcome),
     }
 }
 
 /// The context seed comes from the WASI secure random, so a pinned seed makes Math.random equal across instances
-/// and a default one makes it differ. Today the seed is the wall clock, which pinning does not reach.
+/// and a default one makes it differ.
 #[test]
 fn math_random_is_equal_across_pinned_instances_and_differs_across_default_ones() {
     let Some(a) = first_random(false) else { return };
@@ -191,10 +189,15 @@ fn math_random_is_equal_across_pinned_instances_and_differs_across_default_ones(
     assert_ne!(a, d, "a pinned and a default instance must not share a seed");
 }
 
-/// Guard: pinned_wasi's seed holds at least 64 bytes that do not repeat, so key words of one draw differ.
+/// Guard: pinned_wasi's seed holds at least 64 bytes that are all different, so the key words of one draw differ.
 #[test]
 fn the_pinned_seed_has_no_short_cycle() {
-    assert!(js_runner_support::PINNED_SEED_BYTES >= 64);
+    let bytes = js_runner_support::pinned_seed_bytes();
+    assert!(bytes.len() >= 64);
+    let mut sorted = bytes.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(sorted.len(), bytes.len(), "the pinned seed repeats a byte: {bytes:?}");
 }
 
 /// The import set of the built runner, one entry per line of "wasm-tools component wit".

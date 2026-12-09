@@ -71,7 +71,7 @@ fn random_bytes_accepts_256_and_up() {
 }
 
 /// The JS runner draws a runtime's hash key in one request (56 bytes) and wasmtime traps a request over the cap,
-/// so a cap below getentropy's 256-byte chunk would trap every JS call. Boot refuses it and states the floor.
+/// so a cap below 56 would trap every JS call. The floor is 256, getentropy's chunk size, kept as margin.
 #[test]
 fn random_bytes_below_256_is_refused_naming_the_floor() {
     for v in ["255", "56", "55", "8", "1"] {

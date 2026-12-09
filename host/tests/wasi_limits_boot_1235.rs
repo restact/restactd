@@ -91,8 +91,8 @@ fn an_unusable_handle_cap_refuses_boot_and_names_the_variable() {
     }
 }
 
-/// A random cap under getentropy's 256-byte chunk would trap every JS verb (the runner draws its hash key from
-/// wasi:random), so boot refuses it rather than serve a JS tier that cannot run.
+/// The runner draws a 56-byte hash key from wasi:random, so a cap under 56 would trap every JS verb. The floor is
+/// 256 (getentropy's chunk size, kept as margin), and boot refuses anything lower.
 #[test]
 fn a_random_cap_below_256_refuses_boot() {
     for bad in ["255", "56", "1"] {
