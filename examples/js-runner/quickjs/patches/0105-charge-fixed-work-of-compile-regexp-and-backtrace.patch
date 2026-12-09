@@ -1,0 +1,278 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: restactd maintainers <noreply@stackumi.invalid>
+Date: Wed, 9 Dec 2026 11:00:00 -0600
+Subject: [PATCH] Charge the fixed work of compiling, of a pattern and of a backtrace
+
+A loop of one call on a tiny input is charged the interpreter's two or three units an iteration, so the work the call does
+whatever its input went uncharged, and one gap between two reads of the clock ran 38M to 177M fuel (the ceiling is 10M):
+new Function('return 1') 177M, eval('1') 121M, a throw 68M to 106M, new Error('x') 67M, new RegExp('a') 39M to 43M
+(restactd#2046, ADR-0182 D3).
+
+The fixed work is charged where it is done, by js_debit_fixed_work: a debit that polls nothing, so no function gains an exit and an
+error being built is never replaced by an interrupt. A site debits when its work is done, after the error it builds if it fails and
+after the hook it calls, so the next poll is the interpreter's own (the compiled code's entry, the loop's back edge, the next call)
+and never lands inside a hook the site ran. Work under JS_POLL_FUEL_MIN is not charged, and a charge is at most one tick. A unit of
+fixed work is 400 fuel, half the bulk rate: the call around the work (its arguments, the free of its result, the loop) is charged
+only by the poll points, so at 400 a loop stays under the ceiling when the charged work is 40% of an iteration or more, and a unit
+still stands for about 200 fuel or more over a whole iteration.
+
+Each constant is at or under the least fuel of its work on wasm32-wasip2 on a tiny input, measured as the marginal fuel of a call (the
+cost harness's method: the fuel of 60 calls minus 20 in a loop, less the same for the empty loop, per call). The helper rounds a
+debit up to a whole unit, so a fixed constant leaves one unit's worth under the measure, and the charge never exceeds the work. A
+charge follows the function's early exits.
+
+Compile (__JS_EvalInternal and js_create_function). eval('') costs 15,200 fuel through indirect eval and 19,100 direct, and eval(1),
+which compiles nothing, 570, so the compile of the empty source is 14,600 at the least. A nested function adds 17,000
+('(function(){})' over '1'), and each of three more 18,000 to 19,000: the function is the work, not its bytes (the function
+constructor's wrapper holds two functions and costs 49,000 through eval, 53,000 as new Function('return 1')). The charge is
+therefore a fixed 2,000, debited after js_parse_program whether it succeeded or not, 12,000 for each function js_create_function builds
+(the top level too: 14,000 against 14,600 for the empty source), and 27 fuel a byte of source the tokenizer read, so a source that fails
+to parse is charged the bytes it got through. The runner compiles a verb's source with one eval and no string conversion, and the least
+of the tokenizer there is 28.1 a byte (a line comment of 4-byte characters; 27.8 a block comment, 37.2 spaces; through the eval builtin,
+which converts the string first, 42). A non-string eval returns before the compiler and is charged nothing. Costs of one compile of
+a long source remain one stretch (a tick at most).
+
+Pattern compile (js_compile_regexp). RegExp.prototype.compile('') costs 4,012 fuel for the compile alone, 'a' 4,343 (the same call
+given a RegExp, which copies the bytecode, taken out), so 3,600 fixed, debited after the compile returns and after the SyntaxError of a
+failed one is built. A pattern byte costs at least 47 fuel (the digits of a repeat count 49.0, of \u{...} 47.0; 118 for ^, 148 for ., 250
+for a letter, 560 for \d), so 47 a byte of the pattern. A failed compile does not say how far it read, so it is charged the whole pattern.
+
+Backtrace (build_backtrace), after the exits for Error.stackTraceLimit = 0, which does none of the work: new Error('x') costs 13,100
+fuel, 3,600 with a limit of 0 and 7,600 for its one frame, so 1,500 fixed for the text result (the string, its store). A bytecode frame
+formatted as text costs 7,700 over 25 frames, so 7,000; a native frame (a call through Function.prototype.call, shown as "(native)")
+3,870, so 3,800, since it has no line to find. A bytecode frame made a call site for Error.prepareStackTrace costs 3,630, so 3,300, a
+native one 3,105, so 3,100, with 500 fixed. The line table find_line_num decodes costs 114 fuel for a statement that adds two bytes, so
+25 a byte of what it read (find_line_num reports it; its only other caller, dump_byte_code, passes NULL). The function covers every way
+into a backtrace: the Error constructors, every error the engine makes, a throw of any value (the exception label builds one),
+Error.captureStackTrace and the parser's syntax errors. The debit comes after the prepare call or the text build.
+
+On the cost differential, none of these sits in the body of JS_CallInternal, and an integer, a bytecode call and a fast array
+index reach no site. Measured gaps on the runner build: new Function('return 1') 7.4M, eval('1') 6.4M, (0, eval)('1') 5.2M,
+throw and catch an error 5.7M, new Error('x') 5.6M, its stack read 5.7M, new RegExp('a') 5.6M, a throw of 1 4.7M, an engine
+type error 7.4M, Error.captureStackTrace 4.7M, an error 60 frames down 4.3M.
+
+Upstream: none yet
+License: MIT
+---
+ quickjs.c | 68 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++-------
+ 1 file changed, 61 insertions(+), 7 deletions(-)
+diff --git i/quickjs.c w/quickjs.c
+index f9498b6..3ec1773 100644
+--- i/quickjs.c
++++ w/quickjs.c
+@@ -1535,6 +1535,25 @@ static JSValue js_promise_resolve_thenable_job(JSContext *ctx,
+ static inline __attribute__((always_inline)) bool js_string_eq_ctx(JSContext *ctx, JSString *p1, JSString *p2);
+ static inline void js_interrupt_debit(JSContext *ctx, int64_t units);
+ static inline __exception int js_poll_work(JSContext *ctx, int64_t fuel);
++static inline void js_debit_fixed_work(JSContext *ctx, int64_t fuel);
++/* Fixed work, the work an operation does whatever its input (ADR-0182 D3). It is charged at the function that does it,
++   by a debit that polls nothing, at half the price of bulk work: the call around it (arguments, the free of its result, the
++   loop) is charged only by the interpreter's poll points, and at 400 fuel a unit a loop stays under the ceiling when the
++   charged work is 40% of an iteration or more. Each constant is the least fuel of that work on wasm32-wasip2 on a tiny
++   input, measured as the marginal fuel of a call (host/tests/js_runner_cost.rs), and under it. */
++#define JS_POLL_FUEL_PER_FIXED_UNIT 400 /* fuel of one unit of fixed work */
++#define JS_POLL_FUEL_COMPILE     2000 /* __JS_EvalInternal apart from its functions: eval('') costs 14,600 fuel through indirect eval (19,100 direct) of which one function is the rest */
++#define JS_POLL_FUEL_FUNCTION   12000 /* a function of a compiled source, nested or not (js_create_function): '(function(){})' adds 17,000 fuel to '1', and each nested function in '(function(){function g(){}...})' 18,000 to 19,000 */
++#define JS_POLL_FUEL_COMPILE_BYTE  27 /* a byte of source the tokenizer read: the least is a line comment of 4-byte characters (28.1; a block comment 28.5, spaces 37.5) */
++#define JS_POLL_FUEL_REGEXP_COMPILE 3600 /* js_compile_regexp apart from the pattern: the compile alone is 4,012 for '' and 4,343 for 'a', less one unit for the debit's rounding up */
++#define JS_POLL_FUEL_REGEXP_BYTE   47 /* a byte of pattern: the least is the digits of a repeat count or of \u{...} (47 to 49; 'a' 250, '.' 148, '^' 118) */
++#define JS_POLL_FUEL_BACKTRACE   1500 /* build_backtrace's text result apart from its frames: new Error('x') costs 13,100 fuel, with one frame of 7,600 and 3,600 with no trace */
++#define JS_POLL_FUEL_BACKTRACE_SITE 500 /* and with Error.prepareStackTrace set, whose result is the call of that function */
++#define JS_POLL_FUEL_FRAME       7000 /* a bytecode frame it formats as text (7,600 to 8,400 measured over 60 frames) */
++#define JS_POLL_FUEL_FRAME_NATIVE 3800 /* a native frame formatted as text, which has no line to find (3,840) */
++#define JS_POLL_FUEL_FRAME_SITE  3300 /* a bytecode frame it turns into a call site for Error.prepareStackTrace (3,540) */
++#define JS_POLL_FUEL_FRAME_SITE_NATIVE 3100 /* a native one (3,183) */
++#define JS_POLL_FUEL_PC2LINE       25 /* a byte of a function's line table find_line_num reads (a call per statement, two bytes, 114 fuel) */
+ #define JS_POLL_FUEL_COPY          1 /* bulk work: a byte moved, filled or zeroed by memmove, memset or calloc (fuel) */
+ #define JS_POLL_FUEL_FLATTEN_WIDE  36 /* a character of a rope that flattens to wide text: 16 when every leaf is wide, 36 when one is 8-bit and widened */
+ /* The keyed hash on the runner build, measured (fuel) on strings of 512 Ki characters and on ropes of 400 leaves: */
+@@ -1614,7 +1633,7 @@ static JSValue JS_NewObjectProtoList(JSContext *ctx, JSValueConst proto,
+ static void js_set_uncatchable_error(JSValueConst val, bool flag);
+ 
+ static JSValue js_new_callsite(JSContext *ctx, JSCallSiteData *csd);
+-static void js_new_callsite_data(JSContext *ctx, JSCallSiteData *csd, JSStackFrame *sf);
++static size_t js_new_callsite_data(JSContext *ctx, JSCallSiteData *csd, JSStackFrame *sf);
+ static void js_new_callsite_data2(JSContext *ctx, JSCallSiteData *csd, const char *filename, int line_num, int col_num);
+ static int _JS_AddIntrinsicCallSite(JSContext *ctx);
+ 
+@@ -8830,7 +8849,7 @@ static int get_sleb128(int32_t *pval, const uint8_t *buf,
+ }
+ 
+ static int find_line_num(JSContext *ctx, JSFunctionBytecode *b,
+-                         uint32_t pc_value, int *col)
++                         uint32_t pc_value, int *col, size_t *scanned)
+ {
+     const uint8_t *p_end, *p;
+     int new_line_num, new_col_num, line_num, col_num, pc, ret;
+@@ -8838,6 +8857,8 @@ static int find_line_num(JSContext *ctx, JSFunctionBytecode *b,
+     unsigned int op;
+ 
+     *col = 1;
++    if (scanned)
++        *scanned = 0;
+     p = b->pc2line_buf;
+     if (!p)
+         goto fail;
+@@ -8874,6 +8895,8 @@ static int find_line_num(JSContext *ctx, JSFunctionBytecode *b,
+         line_num = new_line_num;
+         col_num = new_col_num;
+     }
++    if (scanned)
++        *scanned = p - b->pc2line_buf;
+     *col = col_num;
+     return line_num;
+ fail:
+@@ -8961,6 +8984,7 @@ static int build_backtrace(JSContext *ctx, JSValueConst error_val,
+     uint32_t i;
+     double d;
+     int stack_trace_limit, ret = 0;
++    int64_t fuel = 0; /* fixed work done, charged once the backtrace is built */
+ 
+     rt = ctx->rt;
+     if (rt->in_build_stack_trace)
+@@ -9041,6 +9065,8 @@ static int build_backtrace(JSContext *ctx, JSValueConst error_val,
+         }
+     }
+ 
++    /* The limit-of-zero exits above did none of the work charged below. */
++    fuel = has_prepare ? JS_POLL_FUEL_BACKTRACE_SITE : JS_POLL_FUEL_BACKTRACE;
+     if (filename && (backtrace_flags & JS_BACKTRACE_FLAG_SINGLE_LEVEL))
+         goto done;
+ 
+@@ -9073,8 +9099,10 @@ static int build_backtrace(JSContext *ctx, JSValueConst error_val,
+         }
+ 
+         if (has_prepare) {
+-            js_new_callsite_data(ctx, &csd[i], sf);
++            fuel += (b ? JS_POLL_FUEL_FRAME_SITE : JS_POLL_FUEL_FRAME_SITE_NATIVE) +
++                (int64_t)js_new_callsite_data(ctx, &csd[i], sf) * JS_POLL_FUEL_PC2LINE;
+         } else {
++            fuel += b ? JS_POLL_FUEL_FRAME : JS_POLL_FUEL_FRAME_NATIVE;
+             /* func_name_str is UTF-8 encoded if needed */
+             func_name_str = get_func_name(ctx, sf->cur_func);
+             if (!func_name_str || func_name_str[0] == '\0')
+@@ -9088,9 +9116,11 @@ static int build_backtrace(JSContext *ctx, JSValueConst error_val,
+                 const char *atom_str;
+                 int line_num1, col_num1;
+                 uint32_t pc;
++                size_t scanned;
+ 
+                 pc = sf->cur_pc - b->byte_code_buf - 1;
+-                line_num1 = find_line_num(ctx, b, pc, &col_num1);
++                line_num1 = find_line_num(ctx, b, pc, &col_num1, &scanned);
++                fuel += (int64_t)scanned * JS_POLL_FUEL_PC2LINE;
+                 atom_str = b->filename ? JS_AtomToCString(ctx, b->filename) : NULL;
+                 dbuf_printf(&dbuf, " (%s", atom_str ? atom_str : "<null>");
+                 JS_FreeCString(ctx, atom_str);
+@@ -9158,6 +9188,9 @@ static int build_backtrace(JSContext *ctx, JSValueConst error_val,
+             stack = JS_NewStringLen(ctx, (char *)dbuf.buf, dbuf.size);
+         dbuf_free(&dbuf);
+     }
++    /* Charged after the hook ran: a debit before it would put the next poll inside the hook, where the interpreter's entry
++       poll cannot tell the hook's own work from the backtrace's. */
++    js_debit_fixed_work(ctx, fuel);
+ 
+     if (JS_IsUndefined(ctx->error_back_trace))
+         ctx->error_back_trace = js_dup(stack);
+@@ -9836,6 +9869,16 @@ static inline __exception int js_poll_work(JSContext *ctx, int64_t fuel)
+     return js_poll_small(ctx, (fuel + JS_POLL_FUEL_PER_UNIT - 1) / JS_POLL_FUEL_PER_UNIT);
+ }
+ 
++/* Charge fixed work (see JS_POLL_FUEL_PER_FIXED_UNIT). Debit only: no poll and no exit, so an error being built is never
++   replaced by an interrupt and no caller gains a path to unwind; the next poll is the interpreter's own, within the rest of
++   the call. A charge is at most one tick, and work under JS_POLL_FUEL_MIN is not charged. */
++static inline void js_debit_fixed_work(JSContext *ctx, int64_t fuel)
++{
++    if (fuel < JS_POLL_FUEL_MIN)
++        return;
++    js_interrupt_debit(ctx, (fuel + JS_POLL_FUEL_PER_FIXED_UNIT - 1) / JS_POLL_FUEL_PER_FIXED_UNIT);
++}
++
+ /* A Proxy's descriptor trap is script and costs far more than the flag read of any other exotic object, so only it is charged;
+    out of line, so the name-list loops that call it keep their code. */
+ static no_inline int js_poll_proxy_desc(JSContext *ctx, JSObject *p)
+@@ -35481,7 +35524,7 @@ static void dump_byte_code(JSContext *ctx, int pass,
+         if (source) {
+             if (b) {
+                 int col1;
+-                line1 = find_line_num(ctx, b, pos, &col1) - line_num + 1;
++                line1 = find_line_num(ctx, b, pos, &col1, NULL) - line_num + 1;
+             } else if (op == OP_source_loc) {
+                 line1 = get_u32(tab + pos + 1) - line_num + 1;
+             }
+@@ -39599,6 +39642,7 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
+     }
+ 
+     js_free(ctx, fd);
++    js_debit_fixed_work(ctx, JS_POLL_FUEL_FUNCTION);
+     return JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, b);
+  fail_oom:
+     JS_ThrowOutOfMemory(ctx);
+@@ -40686,6 +40730,8 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
+     fd->body_scope = fd->scope_level;
+ 
+     err = js_parse_program(s);
++    /* Charged after the parse, which builds its own error: the bytes the tokenizer read, whether or not it got to the end. */
++    js_debit_fixed_work(ctx, JS_POLL_FUEL_COMPILE + (int64_t)(s->buf_ptr - s->buf_start) * JS_POLL_FUEL_COMPILE_BYTE);
+     if (err) {
+     fail:
+         free_token(s, &s->token);
+@@ -52698,6 +52744,7 @@ static JSValue js_compile_regexp(JSContext *ctx, JSValueConst pattern,
+     uint8_t *re_bytecode_buf;
+     size_t i, len;
+     int re_bytecode_len;
++    int64_t fuel;
+     JSValue ret;
+     char error_msg[64];
+ 
+@@ -52758,9 +52805,12 @@ static JSValue js_compile_regexp(JSContext *ctx, JSValueConst pattern,
+         return JS_EXCEPTION;
+     re_bytecode_buf = lre_compile(&re_bytecode_len, error_msg,
+                                   sizeof(error_msg), str, len, re_flags, ctx);
++    /* the bytes it read are not reported by a failure, so a failed compile is charged the whole pattern, after its error is built */
++    fuel = JS_POLL_FUEL_REGEXP_COMPILE + (int64_t)len * JS_POLL_FUEL_REGEXP_BYTE;
+     JS_FreeCString(ctx, str);
+     if (!re_bytecode_buf) {
+         JS_ThrowSyntaxError(ctx, "%s", error_msg);
++        js_debit_fixed_work(ctx, fuel);
+         return JS_EXCEPTION;
+     }
+ 
+@@ -52773,6 +52823,7 @@ static JSValue js_compile_regexp(JSContext *ctx, JSValueConst pattern,
+         p->kind = JS_STRING_KIND_INDIRECT;
+         p->len = re_bytecode_len;
+     }
++    js_debit_fixed_work(ctx, fuel);
+     return ret;
+ }
+ 
+@@ -67946,9 +67997,11 @@ static JSValue js_new_callsite(JSContext *ctx, JSCallSiteData *csd) {
+     return obj;
+ }
+ 
+-static void js_new_callsite_data(JSContext *ctx, JSCallSiteData *csd, JSStackFrame *sf)
++/* returns the bytes of the line table it read */
++static size_t js_new_callsite_data(JSContext *ctx, JSCallSiteData *csd, JSStackFrame *sf)
+ {
+     const char *func_name_str;
++    size_t scanned = 0;
+     JSObject *p;
+ 
+     csd->constructor = sf->is_constructor;
+@@ -67980,7 +68033,7 @@ static void js_new_callsite_data(JSContext *ctx, JSCallSiteData *csd, JSStackFra
+         int line_num1, col_num1;
+         line_num1 = find_line_num(ctx, b,
+                                   sf->cur_pc - b->byte_code_buf - 1,
+-                                  &col_num1);
++                                  &col_num1, &scanned);
+         csd->native = false;
+         csd->line_num = line_num1;
+         csd->col_num = col_num1;
+@@ -67995,6 +68048,7 @@ static void js_new_callsite_data(JSContext *ctx, JSCallSiteData *csd, JSStackFra
+         csd->col_num = -1;
+         csd->filename = JS_NULL;
+     }
++    return scanned;
+ }
+ 
+ static void js_new_callsite_data2(JSContext *ctx, JSCallSiteData *csd, const char *filename, int line_num, int col_num)

@@ -7,7 +7,7 @@ The rest of the builtins whose loop of one call on a tiny input read 12M to 41M 
 ceiling is 10M): new Date(0).toISOString() 41M, Object.defineProperty 33M, Promise.resolve(1) 31M, a double's toString 17M,
 Object.keys of two names 28M, new Uint8Array(4) 26M, f.bind(null) 26M, parseFloat('3.14') 15M, Date.parse of an ISO text 20M,
 new Map() 15M, s.union(t) 12M to 16M, toFixed(2) 12M (restactd#2046, ADR-0182 D3). Each is charged where its work is done by
-js_debit_fixed_work (patch 0104): a debit that polls nothing, at 400 fuel a unit, so no function gains an exit and an error
+js_debit_fixed_work (patch 0105): a debit that polls nothing, at 400 fuel a unit, so no function gains an exit and an error
 being built is never replaced by an interrupt. Work under JS_POLL_FUEL_MIN is not charged.
 
 Each constant is the least fuel of its work on wasm32-wasip2 on a tiny input, measured as the marginal fuel of a call (the
@@ -72,15 +72,15 @@ of two names 6.3M and of none 4.2M, Object.entries 6.0M, Reflect.ownKeys 5.9M, O
 Upstream: none yet
 License: MIT
 ---
- quickjs.c | 113 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++-------------
+ quickjs.c | 113 ++++++++++++++++++++++++++++++++++++++++++++++++++++++--------
  1 file changed, 100 insertions(+), 13 deletions(-)
-diff --git c/quickjs.c w/quickjs.c
-index 8f9a3d13c..d38ad62fb 100644
---- c/quickjs.c
+diff --git i/quickjs.c w/quickjs.c
+index 3ec1773..e2f157e 100644
+--- i/quickjs.c
 +++ w/quickjs.c
-@@ -1552,6 +1552,27 @@ static inline void js_debit_fixed_work(JSContext *ctx, int64_t fuel);
- #define JS_POLL_FUEL_FRAME       7000 /* a frame it formats as text (7,600 to 8,400 measured over 60 frames) */
- #define JS_POLL_FUEL_FRAME_SITE  3300 /* a frame it turns into a call site for Error.prepareStackTrace (3,540) */
+@@ -1554,6 +1554,27 @@ static inline void js_debit_fixed_work(JSContext *ctx, int64_t fuel);
+ #define JS_POLL_FUEL_FRAME_SITE  3300 /* a bytecode frame it turns into a call site for Error.prepareStackTrace (3,540) */
+ #define JS_POLL_FUEL_FRAME_SITE_NATIVE 3100 /* a native one (3,183) */
  #define JS_POLL_FUEL_PC2LINE       25 /* a byte of a function's line table find_line_num reads (a call per statement, two bytes, 114 fuel) */
 +#define JS_POLL_FUEL_NUMBER_TEXT_SPECIAL 700 /* js_dtoa2 of a zero, an Infinity or a NaN: d.toString() costs 1,753, 1,566 and 1,571 fuel, of which the call is about 820 */
 +#define JS_POLL_FUEL_NUMBER_TEXT 1200 /* of any other double: toFixed(0) of 7 costs 2,173 fuel, toFixed(2) of 1e-300 2,283 and toString(16) of 1.5 3,244 */
@@ -106,7 +106,7 @@ index 8f9a3d13c..d38ad62fb 100644
  #define JS_POLL_FUEL_COPY          1 /* bulk work: a byte moved, filled or zeroed by memmove, memset or calloc (fuel) */
  #define JS_POLL_FUEL_FLATTEN_WIDE  36 /* a character of a rope that flattens to wide text: 16 when every leaf is wide, 36 when one is 8-bit and widened */
  /* The keyed hash on the runner build, measured (fuel) on strings of 512 Ki characters and on ropes of 400 leaves: */
-@@ -9609,8 +9630,7 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
+@@ -9642,8 +9663,7 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
  #define JS_POLL_JSON_BYTES_PER_UNIT  8 /* bytes of JSON text scanned into tokens */
  #define JS_POLL_JSON_VALUE_BYTES    16 /* a JSON value, in bytes of text, when deciding to poll */
  #define JS_POLL_JSON_STRING_CHUNK 4096 /* bytes of one JSON token between polls (a string literal, a run of white space, digits or name characters, or the scan for an error's line): no value boundary falls inside one */
@@ -116,7 +116,7 @@ index 8f9a3d13c..d38ad62fb 100644
  #define JS_POLL_CHEAP_CHUNK_UNITS 24 /* a chunk of 32 iterations as cheap as 47 fuel each: a gather or write-back that moves nothing */
  #define JS_POLL_POSITIONS_SHIFT    1 /* string search: a position, apart from the characters it compares, is half a unit (30 to 95 fuel) */
  #define JS_POLL_CMP_WORK_SHIFT     2 /* string search: characters compared in a position's fast part, 4 to a unit (about 24 fuel each) */
-@@ -9665,7 +9685,7 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
+@@ -9698,7 +9718,7 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
  #define JS_POLL_FUEL_RAW_SUBST   300 /* a substitution String.raw appends beside that (about 270) */
  #define JS_POLL_FUEL_JOIN_INT   1500 /* an element of an integer typed array that join reads, converts and appends (1,150 to 1,370 fuel measured) */
  #define JS_POLL_FUEL_JOIN_BIGINT 3200 /* the same for a BigInt64Array or BigUint64Array (2,770 measured) */
@@ -125,7 +125,7 @@ index 8f9a3d13c..d38ad62fb 100644
  #define JS_POLL_FUEL_JOIN_LOCALE  500 /* toLocaleString, beside that (about 400) */
  #define JS_POLL_FUEL_JOIN_SEP      64 /* a separator that join appends for an element it does not read (a buffer resized under it) */
  #define JS_POLL_FUEL_NAMES_SCAN   185 /* a property of a shape, tested and counted by the name list (about 170 fuel) */
-@@ -11056,6 +11076,8 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
+@@ -11089,6 +11109,8 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
      assert(str_index == num_keys_count + str_keys_count);
      assert(sym_index == atom_count);
  
@@ -134,7 +134,7 @@ index 8f9a3d13c..d38ad62fb 100644
      if (num_keys_count != 0 && !num_sorted) {
          NumKeysSort sort_state = { ctx, 0, false };
  
-@@ -16092,6 +16114,51 @@ static JSValue js_bigint_to_string(JSContext *ctx, JSValueConst val)
+@@ -16125,6 +16147,51 @@ static JSValue js_bigint_to_string(JSContext *ctx, JSValueConst val)
  
  /*---- floating point number to string conversions ----*/
  
@@ -186,7 +186,7 @@ index 8f9a3d13c..d38ad62fb 100644
  static JSValue js_dtoa2(JSContext *ctx,
                          double d, int radix, int n_digits, int flags)
  {
-@@ -16112,6 +16179,7 @@ static JSValue js_dtoa2(JSContext *ctx,
+@@ -16145,6 +16212,7 @@ static JSValue js_dtoa2(JSContext *ctx,
          buf = static_buf;
      }
      len = js_dtoa(buf, d, radix, n_digits, flags, &dtoa_mem);
@@ -194,7 +194,7 @@ index 8f9a3d13c..d38ad62fb 100644
      res = js_new_string8_len(ctx, buf, len);
      js_free(ctx, tmp_buf);
      return res;
-@@ -43711,6 +43779,7 @@ static int js_obj_to_desc(JSContext *ctx, JSPropertyDescriptor *d,
+@@ -43746,6 +43814,7 @@ static int js_obj_to_desc(JSContext *ctx, JSPropertyDescriptor *d,
          JS_ThrowTypeError(ctx, "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute");
          goto fail;
      }
@@ -202,7 +202,7 @@ index 8f9a3d13c..d38ad62fb 100644
      d->flags = flags;
      d->value = val;
      d->getter = getter;
-@@ -44144,6 +44213,9 @@ static JSValue JS_GetOwnPropertyNames2(JSContext *ctx, JSValueConst obj1,
+@@ -44179,6 +44248,9 @@ static JSValue JS_GetOwnPropertyNames2(JSContext *ctx, JSValueConst obj1,
      /* an entry's pair is an array of its own, freed with the name and value in it */
      if (charge_result && kind == JS_ITERATOR_KIND_KEY_AND_VALUE)
          js_interrupt_debit_small(ctx, (int64_t)j * (JS_POLL_FUEL_NAMES_PAIR - JS_POLL_FUEL_NAMES_RESULT) / JS_POLL_FUEL_PER_UNIT);
@@ -212,7 +212,7 @@ index 8f9a3d13c..d38ad62fb 100644
      goto done;
  
  exception1:
-@@ -45149,6 +45221,7 @@ static JSValue js_function_bind(JSContext *ctx, JSValueConst this_val,
+@@ -45184,6 +45256,7 @@ static JSValue js_function_bind(JSContext *ctx, JSValueConst this_val,
          bf->argv[i] = js_dup(argv[i + 1]);
      }
      p->u.bound_function = bf;
@@ -220,7 +220,7 @@ index 8f9a3d13c..d38ad62fb 100644
  
      /* XXX: the spec could be simpler by only using GetOwnProperty */
      ret = JS_GetOwnProperty(ctx, NULL, this_val, JS_ATOM_length);
-@@ -45345,6 +45418,8 @@ static JSValue js_error_constructor(JSContext *ctx, JSValueConst new_target,
+@@ -45380,6 +45453,8 @@ static JSValue js_error_constructor(JSContext *ctx, JSValueConst new_target,
      JS_FreeValue(ctx, proto);
      if (JS_IsException(obj))
          return obj;
@@ -229,7 +229,7 @@ index 8f9a3d13c..d38ad62fb 100644
      switch (magic) {
      case JS_AGGREGATE_ERROR:
          message = argv[1];
-@@ -47484,13 +47559,8 @@ static no_inline JSString *js_array_cmp_tostring(struct array_sort_context *psc,
+@@ -47521,13 +47596,8 @@ static no_inline JSString *js_array_cmp_tostring(struct array_sort_context *psc,
      int tag = JS_VALUE_GET_TAG(p->val);
      if (JS_IsException(str))
          return NULL;
@@ -245,7 +245,7 @@ index 8f9a3d13c..d38ad62fb 100644
          js_interrupt_debit_small(psc->ctx, JS_POLL_CONVERT_UNITS);
      }
      return p->str = JS_VALUE_GET_STRING(str);
-@@ -49585,6 +49655,10 @@ static JSValue js_parseFloat(JSContext *ctx, JSValueConst this_val,
+@@ -49622,6 +49692,10 @@ static JSValue js_parseFloat(JSContext *ctx, JSValueConst this_val,
      p += skip_spaces(p);
      ret = js_atof(ctx, p, NULL, 10, 0);
      JS_FreeCString(ctx, str);
@@ -256,7 +256,7 @@ index 8f9a3d13c..d38ad62fb 100644
      return ret;
  }
  
-@@ -57147,6 +57221,7 @@ static JSValue js_map_constructor(JSContext *ctx, JSValueConst new_target,
+@@ -57188,6 +57262,7 @@ static JSValue js_map_constructor(JSContext *ctx, JSValueConst new_target,
          goto fail;
      s->hash_table[0] = NULL;
      s->record_count_threshold = 2;
@@ -264,7 +264,7 @@ index 8f9a3d13c..d38ad62fb 100644
  
      arr = JS_UNDEFINED;
      if (argc > 0)
-@@ -58213,6 +58288,7 @@ static int js_setlike_get_props(JSContext *ctx, JSValueConst setlike,
+@@ -58254,6 +58329,7 @@ static int js_setlike_get_props(JSContext *ctx, JSValueConst setlike,
          JS_ThrowTypeError(ctx, ".keys is not a function");
          goto fail;
      }
@@ -272,7 +272,7 @@ index 8f9a3d13c..d38ad62fb 100644
      *psize = size;
      *phas = has;
      *pkeys = keys;
-@@ -60091,8 +60167,12 @@ static JSValue js_new_promise_capability(JSContext *ctx,
+@@ -60135,8 +60211,12 @@ static JSValue js_new_promise_capability(JSContext *ctx,
      JSCFunctionDataRecord *s;
      int i;
  
@@ -287,7 +287,7 @@ index 8f9a3d13c..d38ad62fb 100644
      executor = js_promise_executor_new(ctx);
      if (JS_IsException(executor))
          return JS_EXCEPTION;
-@@ -61820,6 +61900,7 @@ static JSValue get_date_string(JSContext *ctx, JSValueConst this_val,
+@@ -61866,6 +61946,7 @@ static JSValue get_date_string(JSContext *ctx, JSValueConst this_val,
              break;
          }
      }
@@ -295,7 +295,7 @@ index 8f9a3d13c..d38ad62fb 100644
      if (!pos) {
          // XXX: should throw exception?
          return js_empty_string(ctx->rt);
-@@ -61888,8 +61969,10 @@ static JSValue js_date_constructor(JSContext *ctx, JSValueConst new_target,
+@@ -61934,8 +62015,10 @@ static JSValue js_date_constructor(JSContext *ctx, JSValueConst new_target,
      }
  has_val:
      rv = js_create_from_ctor(ctx, new_target, JS_CLASS_DATE);
@@ -307,7 +307,7 @@ index 8f9a3d13c..d38ad62fb 100644
      if (!JS_IsException(rv) && JS_IsUndefined(new_target)) {
          /* invoked as a function, return (new Date()).toString(); */
          JSValue s;
-@@ -62367,6 +62450,8 @@ static JSValue js_Date_parse(JSContext *ctx, JSValueConst this_val,
+@@ -62413,6 +62496,8 @@ static JSValue js_Date_parse(JSContext *ctx, JSValueConst this_val,
          buf[i] = c;
      }
      buf[i] = '\0';
@@ -316,7 +316,7 @@ index 8f9a3d13c..d38ad62fb 100644
      if (js_date_parse_isostring(buf, fields, &is_local)
      ||  js_date_parse_otherstring(buf, fields, &is_local)) {
          static int const field_max[6] = { 0, 11, 31, 24, 59, 59 };
-@@ -63330,6 +63415,7 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
+@@ -63376,6 +63461,7 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
      abuf = js_malloc(ctx, sizeof(*abuf));
      if (!abuf)
          goto fail;
@@ -324,7 +324,7 @@ index 8f9a3d13c..d38ad62fb 100644
      abuf->byte_length = len;
      abuf->max_byte_length = max_len ? *max_len : -1;
      if (alloc_flag) {
-@@ -66335,6 +66421,7 @@ static JSValue js_typed_array_constructor(JSContext *ctx,
+@@ -66381,6 +66467,7 @@ static JSValue js_typed_array_constructor(JSContext *ctx,
          JS_FreeValue(ctx, obj);
          return JS_EXCEPTION;
      }

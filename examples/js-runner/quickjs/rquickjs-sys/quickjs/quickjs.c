@@ -1544,13 +1544,15 @@ static inline void js_debit_fixed_work(JSContext *ctx, int64_t fuel);
 #define JS_POLL_FUEL_PER_FIXED_UNIT 400 /* fuel of one unit of fixed work */
 #define JS_POLL_FUEL_COMPILE     2000 /* __JS_EvalInternal apart from its functions: eval('') costs 14,600 fuel through indirect eval (19,100 direct) of which one function is the rest */
 #define JS_POLL_FUEL_FUNCTION   12000 /* a function of a compiled source, nested or not (js_create_function): '(function(){})' adds 17,000 fuel to '1', and each nested function in '(function(){function g(){}...})' 18,000 to 19,000 */
-#define JS_POLL_FUEL_COMPILE_BYTE  42 /* a byte of source: the least is a comment (42 a byte; an identifier 109, a number 114, a string 203, a template 192, an empty statement 262) */
-#define JS_POLL_FUEL_REGEXP_COMPILE 4500 /* js_compile_regexp apart from the pattern: RegExp.prototype.compile('a') costs 5,700 fuel, new RegExp('a') 7,700 */
-#define JS_POLL_FUEL_REGEXP_BYTE   60 /* a byte of pattern: the least is a run of empty groups (64 a byte; 'a' 250, '.' 148, '^' 118) */
+#define JS_POLL_FUEL_COMPILE_BYTE  27 /* a byte of source the tokenizer read: the least is a line comment of 4-byte characters (28.1; a block comment 28.5, spaces 37.5) */
+#define JS_POLL_FUEL_REGEXP_COMPILE 3600 /* js_compile_regexp apart from the pattern: the compile alone is 4,012 for '' and 4,343 for 'a', less one unit for the debit's rounding up */
+#define JS_POLL_FUEL_REGEXP_BYTE   47 /* a byte of pattern: the least is the digits of a repeat count or of \u{...} (47 to 49; 'a' 250, '.' 148, '^' 118) */
 #define JS_POLL_FUEL_BACKTRACE   1500 /* build_backtrace's text result apart from its frames: new Error('x') costs 13,100 fuel, with one frame of 7,600 and 3,600 with no trace */
 #define JS_POLL_FUEL_BACKTRACE_SITE 500 /* and with Error.prepareStackTrace set, whose result is the call of that function */
-#define JS_POLL_FUEL_FRAME       7000 /* a frame it formats as text (7,600 to 8,400 measured over 60 frames) */
-#define JS_POLL_FUEL_FRAME_SITE  3300 /* a frame it turns into a call site for Error.prepareStackTrace (3,540) */
+#define JS_POLL_FUEL_FRAME       7000 /* a bytecode frame it formats as text (7,600 to 8,400 measured over 60 frames) */
+#define JS_POLL_FUEL_FRAME_NATIVE 3800 /* a native frame formatted as text, which has no line to find (3,840) */
+#define JS_POLL_FUEL_FRAME_SITE  3300 /* a bytecode frame it turns into a call site for Error.prepareStackTrace (3,540) */
+#define JS_POLL_FUEL_FRAME_SITE_NATIVE 3100 /* a native one (3,183) */
 #define JS_POLL_FUEL_PC2LINE       25 /* a byte of a function's line table find_line_num reads (a call per statement, two bytes, 114 fuel) */
 #define JS_POLL_FUEL_NUMBER_TEXT_SPECIAL 700 /* js_dtoa2 of a zero, an Infinity or a NaN: d.toString() costs 1,753, 1,566 and 1,571 fuel, of which the call is about 820 */
 #define JS_POLL_FUEL_NUMBER_TEXT 1200 /* of any other double: toFixed(0) of 7 costs 2,173 fuel, toFixed(2) of 1e-300 2,283 and toString(16) of 1.5 3,244 */
@@ -1652,7 +1654,7 @@ static JSValue JS_NewObjectProtoList(JSContext *ctx, JSValueConst proto,
 static void js_set_uncatchable_error(JSValueConst val, bool flag);
 
 static JSValue js_new_callsite(JSContext *ctx, JSCallSiteData *csd);
-static void js_new_callsite_data(JSContext *ctx, JSCallSiteData *csd, JSStackFrame *sf);
+static size_t js_new_callsite_data(JSContext *ctx, JSCallSiteData *csd, JSStackFrame *sf);
 static void js_new_callsite_data2(JSContext *ctx, JSCallSiteData *csd, const char *filename, int line_num, int col_num);
 static int _JS_AddIntrinsicCallSite(JSContext *ctx);
 
@@ -8981,10 +8983,14 @@ static bool can_store_error_stack(JSValueConst obj)
 #define JS_BACKTRACE_FLAG_FILTER_FUNC      (1 << 2)
 
 /* if filename != NULL, an additional level is added with the filename
-   and line number information (used for parse error). */
-static void build_backtrace(JSContext *ctx, JSValueConst error_val,
-                            JSValueConst filter_func, const char *filename,
-                            int line_num, int col_num, int backtrace_flags)
+   and line number information (used for parse error).
+   -1 when script run while the backtrace was built (Error.stackTraceLimit's coercion, Error.prepareStackTrace) raised an
+   uncatchable error (an interrupt, a stack overflow, a refused allocation). That error stays pending in place of the one saved
+   before the call, which is dropped: restoring it would make the uncatchable error catchable, and the call would go on to
+   answer as if nothing stopped it. A caller that returns a value turns -1 into an exception; one that already fails may ignore it. */
+static int build_backtrace(JSContext *ctx, JSValueConst error_val,
+                           JSValueConst filter_func, const char *filename,
+                           int line_num, int col_num, int backtrace_flags)
 {
     JSStackFrame *sf, *sf_start;
     JSValue stack, prepare, saved_exception, error_obj;
@@ -8998,12 +9004,12 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
     JSCallSiteData csd[64];
     uint32_t i;
     double d;
-    int stack_trace_limit;
-    int64_t fuel = 0; /* fixed work done, charged at done */
+    int stack_trace_limit, ret = 0;
+    int64_t fuel = 0; /* fixed work done, charged once the backtrace is built */
 
     rt = ctx->rt;
     if (rt->in_build_stack_trace)
-        return;
+        return 0;
     rt->in_build_stack_trace = true;
     error_obj = js_dup(error_val);
 
@@ -9036,8 +9042,15 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
     else
         stack_trace_limit = fabs(d);
 
-    // Restore current exception.
-    JS_Throw(ctx, saved_exception);
+    // Restore current exception, unless the coercion ran script that raised an uncatchable one.
+    if (js_uncatchable_pending(ctx)) {
+        JS_FreeValue(ctx, saved_exception);
+        stack_trace_limit = 0;
+        uncatchable = true;
+        ret = -1;
+    } else {
+        JS_Throw(ctx, saved_exception);
+    }
     saved_exception = JS_UNINITIALIZED;
 
     stack_trace_limit = min_int(stack_trace_limit, countof(csd));
@@ -9107,10 +9120,10 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
         }
 
         if (has_prepare) {
-            js_new_callsite_data(ctx, &csd[i], sf);
-            fuel += JS_POLL_FUEL_FRAME_SITE;
+            fuel += (b ? JS_POLL_FUEL_FRAME_SITE : JS_POLL_FUEL_FRAME_SITE_NATIVE) +
+                (int64_t)js_new_callsite_data(ctx, &csd[i], sf) * JS_POLL_FUEL_PC2LINE;
         } else {
-            fuel += JS_POLL_FUEL_FRAME;
+            fuel += b ? JS_POLL_FUEL_FRAME : JS_POLL_FUEL_FRAME_NATIVE;
             /* func_name_str is UTF-8 encoded if needed */
             func_name_str = get_func_name(ctx, sf->cur_func);
             if (!func_name_str || func_name_str[0] == '\0')
@@ -9152,7 +9165,6 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
             break;
     }
  done:
-    js_debit_fixed_work(ctx, fuel);
     if (has_prepare) {
         int j = 0, k;
         stack = JS_NewArray(ctx);
@@ -9184,7 +9196,12 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
         else
             stack = stack2;
         JS_FreeValue(ctx, prepare);
-        JS_Throw(ctx, saved_exception);
+        if (js_uncatchable_pending(ctx)) {
+            JS_FreeValue(ctx, saved_exception);
+            ret = -1;
+        } else {
+            JS_Throw(ctx, saved_exception);
+        }
     } else {
         if (dbuf_error(&dbuf))
             stack = JS_NULL;
@@ -9192,14 +9209,20 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
             stack = JS_NewStringLen(ctx, (char *)dbuf.buf, dbuf.size);
         dbuf_free(&dbuf);
     }
+    /* Charged after the hook ran: a debit before it would put the next poll inside the hook, where the interpreter's entry
+       poll cannot tell the hook's own work from the backtrace's. */
+    js_debit_fixed_work(ctx, fuel);
 
     if (JS_IsUndefined(ctx->error_back_trace))
         ctx->error_back_trace = js_dup(stack);
     if (has_filter_func) {
         /* Error.captureStackTrace(target, ...): install an own data property
-           on the (possibly non-Error) target, shadowing the accessor */
-        JS_DefinePropertyValue(ctx, error_obj, JS_ATOM_stack, stack,
-                               JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+           on the (possibly non-Error) target, shadowing the accessor. A Proxy
+           target runs its defineProperty trap, which may raise the trip. */
+        if (JS_DefinePropertyValue(ctx, error_obj, JS_ATOM_stack, stack,
+                                   JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE) < 0 &&
+            js_uncatchable_pending(ctx))
+            ret = -1;
     } else if (can_store_error_stack(error_obj)) {
         /* genuine Error instance: store as the [[ErrorData]] stack value */
         p = JS_VALUE_GET_OBJ(error_obj);
@@ -9215,6 +9238,7 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
 
     JS_FreeValue(ctx, error_obj);
     rt->in_build_stack_trace = false;
+    return ret;
 }
 
 JSValue JS_NewError(JSContext *ctx)
@@ -9222,7 +9246,10 @@ JSValue JS_NewError(JSContext *ctx)
     JSValue obj = JS_NewObjectClass(ctx, JS_CLASS_ERROR);
     if (JS_IsException(obj))
         return JS_EXCEPTION;
-    build_backtrace(ctx, obj, JS_UNDEFINED, NULL, 0, 0, 0);
+    if (build_backtrace(ctx, obj, JS_UNDEFINED, NULL, 0, 0, 0) < 0) {
+        JS_FreeValue(ctx, obj);
+        return JS_EXCEPTION;
+    }
     return obj;
 }
 
@@ -9250,8 +9277,10 @@ static JSValue JS_MakeError2(JSContext *ctx, JSErrorEnum error_num,
        Error.stackTraceLimit coercion) runs while a native builtin is in the middle of its work. */
     if (error_num == JS_INTERNAL_ERROR)
         js_set_uncatchable_error(obj, true);
-    if (add_backtrace)
-        build_backtrace(ctx, obj, JS_UNDEFINED, NULL, 0, 0, 0);
+    if (add_backtrace && build_backtrace(ctx, obj, JS_UNDEFINED, NULL, 0, 0, 0) < 0) {
+        JS_FreeValue(ctx, obj);
+        return JS_EXCEPTION;
+    }
     return obj;
 }
 
@@ -9286,8 +9315,12 @@ JS_ThrowError2(JSContext *ctx, JSErrorEnum error_num, bool add_backtrace,
     JSValue obj;
 
     obj = JS_MakeError(ctx, error_num, add_backtrace, fmt, ap);
-    if (unlikely(JS_IsException(obj)))
+    if (unlikely(JS_IsException(obj))) {
+        /* the backtrace raised an uncatchable error: it is the one to deliver */
+        if (js_uncatchable_pending(ctx))
+            return JS_EXCEPTION;
         return js_throw_oom_fallback(ctx);
+    }
     return JS_Throw(ctx, obj);
 }
 
@@ -22799,8 +22832,9 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
     if (needs_backtrace(rt->current_exception)
     || JS_IsUndefined(ctx->error_back_trace)) {
         sf->cur_pc = pc;
-        build_backtrace(ctx, rt->current_exception, JS_UNDEFINED,
-                        NULL, 0, 0, 0);
+        /* an uncatchable error from the backtrace is now the pending one, and the test below skips the handlers */
+        (void)build_backtrace(ctx, rt->current_exception, JS_UNDEFINED,
+                              NULL, 0, 0, 0);
     }
     /* No handler runs after a refused allocation, whatever the error is: the catch or finally clause is script that would
        run after the refusal (js_alloc_refused). The flag is read at each step, because closing an enumerator on the way
@@ -24517,8 +24551,8 @@ int JS_PRINTF_FORMAT_ATTR(2, 3) js_parse_error(JSParseState *s, JS_PRINTF_FORMAT
     int err_col_num = s->token.col_num;
     if (s->token.ptr && s->token.ptr >= s->token.line_start)
         err_col_num = (int)(s->token.ptr - s->token.line_start) + 1;
-    build_backtrace(ctx, ctx->rt->current_exception, JS_UNDEFINED, s->filename,
-                    s->token.line_num, err_col_num, backtrace_flags);
+    (void)build_backtrace(ctx, ctx->rt->current_exception, JS_UNDEFINED, s->filename,
+                          s->token.line_num, err_col_num, backtrace_flags);
     return -1;
 }
 
@@ -29348,11 +29382,11 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                 backtrace_flags = 0;
                 if (s->cur_func && s->cur_func->backtrace_barrier)
                     backtrace_flags = JS_BACKTRACE_FLAG_SINGLE_LEVEL;
-                build_backtrace(s->ctx, s->ctx->rt->current_exception, JS_UNDEFINED,
-                                s->filename,
-                                s->token.line_num,
-                                s->token.col_num,
-                                backtrace_flags);
+                (void)build_backtrace(s->ctx, s->ctx->rt->current_exception, JS_UNDEFINED,
+                                      s->filename,
+                                      s->token.line_num,
+                                      s->token.col_num,
+                                      backtrace_flags);
                 return -1;
             }
             ret = emit_push_const(s, str, 0);
@@ -39474,7 +39508,6 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
     int function_size, byte_code_offset, cpool_offset;
     int closure_var_offset, vardefs_offset;
 
-    js_debit_fixed_work(ctx, JS_POLL_FUEL_FUNCTION);
     if (dbuf_error(&fd->byte_code))
         goto fail_oom;
 
@@ -39677,6 +39710,7 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
     }
 
     js_free(ctx, fd);
+    js_debit_fixed_work(ctx, JS_POLL_FUEL_FUNCTION);
     return JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, b);
  fail_oom:
     JS_ThrowOutOfMemory(ctx);
@@ -40698,7 +40732,6 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     bool is_strict_mode;
 
     js_parse_init(ctx, s, input, input_len, filename, line);
-    js_debit_fixed_work(ctx, JS_POLL_FUEL_COMPILE + (int64_t)input_len * JS_POLL_FUEL_COMPILE_BYTE);
     skip_shebang(&s->buf_ptr, s->buf_end);
 
     eval_type = flags & JS_EVAL_TYPE_MASK;
@@ -40765,6 +40798,8 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     fd->body_scope = fd->scope_level;
 
     err = js_parse_program(s);
+    /* Charged after the parse, which builds its own error: the bytes the tokenizer read, whether or not it got to the end. */
+    js_debit_fixed_work(ctx, JS_POLL_FUEL_COMPILE + (int64_t)(s->buf_ptr - s->buf_start) * JS_POLL_FUEL_COMPILE_BYTE);
     if (err) {
     fail:
         free_token(s, &s->token);
@@ -45476,7 +45511,8 @@ static JSValue js_error_constructor(JSContext *ctx, JSValueConst new_target,
     }
 
     /* skip the Error() function in the backtrace */
-    build_backtrace(ctx, obj, JS_UNDEFINED, NULL, 0, 0, JS_BACKTRACE_FLAG_SKIP_FIRST_LEVEL);
+    if (build_backtrace(ctx, obj, JS_UNDEFINED, NULL, 0, 0, JS_BACKTRACE_FLAG_SKIP_FIRST_LEVEL) < 0)
+        goto exception;
     return obj;
  exception:
     JS_FreeValue(ctx, obj);
@@ -45609,7 +45645,8 @@ static JSValue js_error_capture_stack_trace(JSContext *ctx, JSValueConst this_va
     JSValueConst v = argv[0];
     if (JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT)
         return JS_ThrowTypeErrorNotAnObject(ctx);
-    build_backtrace(ctx, v, argv[1], NULL, 0, 0, JS_BACKTRACE_FLAG_SKIP_FIRST_LEVEL|JS_BACKTRACE_FLAG_FILTER_FUNC);
+    if (build_backtrace(ctx, v, argv[1], NULL, 0, 0, JS_BACKTRACE_FLAG_SKIP_FIRST_LEVEL|JS_BACKTRACE_FLAG_FILTER_FUNC) < 0)
+        return JS_EXCEPTION;
     return JS_UNDEFINED;
 }
 
@@ -52781,6 +52818,7 @@ static JSValue js_compile_regexp(JSContext *ctx, JSValueConst pattern,
     uint8_t *re_bytecode_buf;
     size_t i, len;
     int re_bytecode_len;
+    int64_t fuel;
     JSValue ret;
     char error_msg[64];
 
@@ -52841,10 +52879,12 @@ static JSValue js_compile_regexp(JSContext *ctx, JSValueConst pattern,
         return JS_EXCEPTION;
     re_bytecode_buf = lre_compile(&re_bytecode_len, error_msg,
                                   sizeof(error_msg), str, len, re_flags, ctx);
-    js_debit_fixed_work(ctx, JS_POLL_FUEL_REGEXP_COMPILE + (int64_t)len * JS_POLL_FUEL_REGEXP_BYTE);
+    /* the bytes it read are not reported by a failure, so a failed compile is charged the whole pattern, after its error is built */
+    fuel = JS_POLL_FUEL_REGEXP_COMPILE + (int64_t)len * JS_POLL_FUEL_REGEXP_BYTE;
     JS_FreeCString(ctx, str);
     if (!re_bytecode_buf) {
         JS_ThrowSyntaxError(ctx, "%s", error_msg);
+        js_debit_fixed_work(ctx, fuel);
         return JS_EXCEPTION;
     }
 
@@ -52857,6 +52897,7 @@ static JSValue js_compile_regexp(JSContext *ctx, JSValueConst pattern,
         p->kind = JS_STRING_KIND_INDIRECT;
         p->len = re_bytecode_len;
     }
+    js_debit_fixed_work(ctx, fuel);
     return ret;
 }
 
@@ -59021,8 +59062,11 @@ static JSValue js_new_suppressed_error(JSContext *ctx, JSValueConst error,
                            JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValue(ctx, obj, JS_ATOM_suppressed, js_dup(suppressed),
                            JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
-    build_backtrace(ctx, obj, JS_UNDEFINED, NULL, 0, 0,
-                    JS_BACKTRACE_FLAG_SKIP_FIRST_LEVEL);
+    if (build_backtrace(ctx, obj, JS_UNDEFINED, NULL, 0, 0,
+                        JS_BACKTRACE_FLAG_SKIP_FIRST_LEVEL) < 0) {
+        JS_FreeValue(ctx, obj);
+        return JS_EXCEPTION;
+    }
     return obj;
 }
 
@@ -60971,6 +61015,8 @@ static JSValue js_async_from_sync_iterator_next(JSContext *ctx, JSValueConst thi
             } else {
                 err = JS_MakeError2(ctx, JS_TYPE_ERROR, /*add_backtrace*/true,
                                     "throw is not a method");
+                if (JS_IsException(err))
+                    goto reject;
                 is_reject = 1;
             }
             goto done_resolve;
@@ -68038,9 +68084,11 @@ static JSValue js_new_callsite(JSContext *ctx, JSCallSiteData *csd) {
     return obj;
 }
 
-static void js_new_callsite_data(JSContext *ctx, JSCallSiteData *csd, JSStackFrame *sf)
+/* returns the bytes of the line table it read */
+static size_t js_new_callsite_data(JSContext *ctx, JSCallSiteData *csd, JSStackFrame *sf)
 {
     const char *func_name_str;
+    size_t scanned = 0;
     JSObject *p;
 
     csd->constructor = sf->is_constructor;
@@ -68070,11 +68118,9 @@ static void js_new_callsite_data(JSContext *ctx, JSCallSiteData *csd, JSStackFra
     if (js_class_has_bytecode(p->class_id)) {
         JSFunctionBytecode *b = p->u.func.function_bytecode;
         int line_num1, col_num1;
-        size_t scanned;
         line_num1 = find_line_num(ctx, b,
                                   sf->cur_pc - b->byte_code_buf - 1,
                                   &col_num1, &scanned);
-        js_debit_fixed_work(ctx, (int64_t)scanned * JS_POLL_FUEL_PC2LINE);
         csd->native = false;
         csd->line_num = line_num1;
         csd->col_num = col_num1;
@@ -68089,6 +68135,7 @@ static void js_new_callsite_data(JSContext *ctx, JSCallSiteData *csd, JSStackFra
         csd->col_num = -1;
         csd->filename = JS_NULL;
     }
+    return scanned;
 }
 
 static void js_new_callsite_data2(JSContext *ctx, JSCallSiteData *csd, const char *filename, int line_num, int col_num)
@@ -68263,7 +68310,8 @@ static JSValue js_domexception_constructor0(JSContext *ctx, JSValueConst new_tar
     s->message = message;
     s->code = -1;
     JS_SetOpaqueInternal(obj, s);
-    build_backtrace(ctx, obj, JS_UNDEFINED, NULL, 0, 0, backtrace_flags);
+    if (build_backtrace(ctx, obj, JS_UNDEFINED, NULL, 0, 0, backtrace_flags) < 0)
+        goto fail1;
     return obj;
 fail3:
     JS_FreeValue(ctx, name);
