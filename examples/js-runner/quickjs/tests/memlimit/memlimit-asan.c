@@ -13,6 +13,10 @@
 #undef assert
 #define assert(c) do { if (!(c)) { fprintf(stderr, "Assertion failed: %s (%s:%d)\n", #c, __FILE__, __LINE__); exit(1); } } while (0)
 
+/* Defined by the engine, declared in no header. A refusal stops the runtime until the embedder starts its next call
+ * (ADR-0179), so a cell that makes another call on the runtime after one resets it first. */
+void JS_ResetStopping(JSRuntime *rt);
+
 static JSRuntime *new_runtime(void)
 {
     JSRuntime *rt = JS_NewRuntime();
@@ -142,6 +146,7 @@ static void stored_exception_value(const char *setup)
         }
         JS_FreeValue(ctx, ret);
         JS_FreeValue(ctx, JS_GetException(ctx));
+        JS_ResetStopping(rt);
         ret = JS_Call(ctx, check, JS_UNDEFINED, 0, NULL);
         assert(JS_IsBool(ret) && !JS_VALUE_GET_BOOL(ret));
     }
@@ -210,6 +215,7 @@ static void c4322ed3_out_of_memory_exception_runs_no_gc(void)
     JS_FreeValue(ctx, JS_GetException(ctx));
     JS_FreeValue(ctx, ret);
     JS_FreeValue(ctx, func);
+    JS_ResetStopping(rt);
     ret = JS_Call(ctx, alive, JS_UNDEFINED, 0, NULL);
     assert(JS_ToBool(ctx, ret) == 1);
     JS_FreeValue(ctx, alive);
@@ -246,6 +252,7 @@ static void c05fb7b4_finalization_registry_job_oom(void)
     assert(JS_IsUndefined(ret));
     assert(!JS_HasException(ctx));
     assert(!JS_IsJobPending(rt));
+    JS_ResetStopping(rt);
     arg = JS_NewInt32(ctx, 1);
     ret = JS_Call(ctx, func, JS_UNDEFINED, 1, (JSValueConst *)&arg);
     assert(JS_IsUndefined(ret));
@@ -293,6 +300,7 @@ static void cc8af6d2_regexp_last_index_out_of_memory(void)
         if (JS_IsException(ret)) failed++; else constructed++;
         JS_FreeValue(ctx, JS_GetException(ctx));
         JS_FreeValue(ctx, ret);
+        JS_ResetStopping(rt);
         ret = JS_Call(ctx, check, JS_UNDEFINED, 0, NULL);
         assert(JS_IsBool(ret) && !JS_VALUE_GET_BOOL(ret));
     }
@@ -474,6 +482,7 @@ static void ced94da4_array_length_oom(void)
         JS_SetMemoryLimit(rt, 0);
         JS_FreeValue(ctx, ret);
         JS_FreeValue(ctx, JS_GetException(ctx));
+        JS_ResetStopping(rt);
     }
     JS_FreeValue(ctx, func);
     JS_FreeValue(ctx, global_object);
@@ -507,8 +516,7 @@ static void cec27050_for_in_out_of_memory(void)
         JS_SetMemoryLimit(rt, 0);
         if (JS_IsException(ret)) {
             JSValue e = JS_GetException(ctx);
-            /* an out-of-memory failure is an Error object: a thrown null is catchable, so it is not accepted (red until the
-               engine stops throwing null when the error object cannot be allocated) */
+            /* an out-of-memory failure is an Error object, never the null a catch clause would take */
             assert(JS_IsError(e));
             JS_FreeValue(ctx, e);
             oom_seen = 1;
@@ -547,8 +555,7 @@ static void c90aae9a_bind_out_of_memory(void)
         JS_SetMemoryLimit(rt, 0);
         if (JS_IsException(ret)) {
             JSValue e = JS_GetException(ctx);
-            /* an out-of-memory failure is an Error object: a thrown null is catchable, so it is not accepted (red until the
-               engine stops throwing null when the error object cannot be allocated) */
+            /* an out-of-memory failure is an Error object, never the null a catch clause would take */
             assert(JS_IsError(e));
             JS_FreeValue(ctx, e);
             oom_seen = 1;
@@ -557,6 +564,7 @@ static void c90aae9a_bind_out_of_memory(void)
             bound_seen = 1;
         }
         JS_FreeValue(ctx, ret);
+        JS_ResetStopping(rt);
     }
     assert(oom_seen && bound_seen);
     JS_FreeValue(ctx, run);
@@ -685,8 +693,9 @@ static long eval_with_alloc_failure(const char *src, long fail_at)
     alloc_failure.armed = false;
     requests = alloc_failure.requests;
     /* an out-of-memory error is uncatchable (quickjs-ng 90aa2c4, ADR-0179): the call ends in an error object, or the
-       script finishes with "none". A thrown null (the error object itself could not be allocated) is catchable, so a
-       script's catch clause would run on it: it is not accepted here, nor is a result that a catch clause wrote. */
+       script finishes with "none". Where the error object itself cannot be allocated the engine throws its
+       preallocated uncatchable error (patch 0103), never a null a catch clause would take: a bare null, or a result
+       that a catch clause wrote, is not accepted here. */
     if (JS_IsException(ret)) {
         JSValue msg;
         const char *m;
@@ -739,7 +748,8 @@ static void cae8e980_atom_allocation_failure(void)
     for (n = 1; n <= requests; n++)
         eval_with_alloc_failure(script, n);
     /* The runner's heap cap keeps refusing once it is full, so the error object can be the refused allocation: the
-       engine then throws null, which a catch clause receives. Every position, with every later request refused too. */
+       engine then throws the error made at context creation, not null, which a catch clause would receive. Every
+       position, with every later request refused too. */
     alloc_failure.span = 1000000;
     for (n = 1; n <= requests; n++)
         eval_with_alloc_failure(script, n);

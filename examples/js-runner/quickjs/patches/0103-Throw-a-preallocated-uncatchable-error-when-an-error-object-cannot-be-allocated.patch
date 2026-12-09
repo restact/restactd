@@ -1,0 +1,155 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: restactd maintainers <noreply@stackumi.invalid>
+Date: Wed, 9 Dec 2026 06:00:00 -0600
+Subject: [PATCH] Throw a preallocated uncatchable error when an error object cannot be allocated
+
+When the allocation of an error object itself is refused, JS_ThrowError2 throws null, which is no uncatchable error:
+a catch clause receives it, and the script runs on after a refusal. JS_ThrowStackOverflow, JS_ThrowInterrupted and
+js_throw_missing_exception threw null the same way.
+
+Each context now makes one out of memory error while it is built, uncatchable and with an empty stack, and throws it
+(a new reference to the same object) in all four places. Building it allocates nothing at throw time, and throwing
+it builds no backtrace. The mark is set again at each throw, so an embedder that cleared it on a copy it caught
+(JS_ResetUncatchableError) cannot leave the next throw catchable. A context made without it throws null as before.
+The object is marked by the garbage collector and freed with the context.
+
+Upstream: none yet
+License: MIT
+---
+ quickjs.c | 57 +++++++++++++++++++++++++++++++++++++++++++--------------
+ 1 file changed, 43 insertions(+), 14 deletions(-)
+
+diff --git a/quickjs.c b/quickjs.c
+index cefa4ae..5e90c11 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -610,6 +610,7 @@ struct JSContext {
+     JSValue error_back_trace;
+     JSValue error_prepare_stack;
+     JSValue error_stack_trace_limit;
++    JSValue oom_error; /* preallocated uncatchable out of memory error, thrown when an error object cannot be allocated */
+     JSValue iterator_ctor;
+     JSValue iterator_ctor_getset;
+     JSValue iterator_proto;
+@@ -3131,6 +3132,7 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
+     ctx->error_back_trace = JS_UNDEFINED;
+     ctx->error_prepare_stack = JS_UNDEFINED;
+     ctx->error_stack_trace_limit = js_int32(10);
++    ctx->oom_error = JS_UNDEFINED;
+     init_list_head(&ctx->loaded_modules);
+     if (js_random_bytes(rt, &ctx->random_state, sizeof(ctx->random_state))) {
+         JS_FreeContext(ctx);
+@@ -3266,6 +3268,7 @@ static void JS_MarkContext(JSRuntime *rt, JSContext *ctx,
+     JS_MarkValue(rt, ctx->error_back_trace, mark_func);
+     JS_MarkValue(rt, ctx->error_prepare_stack, mark_func);
+     JS_MarkValue(rt, ctx->error_stack_trace_limit, mark_func);
++    JS_MarkValue(rt, ctx->oom_error, mark_func);
+     for(i = 0; i < rt->class_count; i++) {
+         JS_MarkValue(rt, ctx->class_proto[i], mark_func);
+     }
+@@ -3348,6 +3351,7 @@ void JS_FreeContext(JSContext *ctx)
+     JS_FreeValue(ctx, ctx->error_back_trace);
+     JS_FreeValue(ctx, ctx->error_prepare_stack);
+     JS_FreeValue(ctx, ctx->error_stack_trace_limit);
++    JS_FreeValue(ctx, ctx->oom_error);
+     for(i = 0; i < rt->class_count; i++) {
+         JS_FreeValue(ctx, ctx->class_proto[i]);
+     }
+@@ -9204,6 +9208,19 @@ JS_MakeError(JSContext *ctx, JSErrorEnum error_num, bool add_backtrace,
+     return JS_MakeError2(ctx, error_num, add_backtrace, buf);
+ }
+ 
++/* An error object could not be allocated: throw the one made at context creation, which is uncatchable, not null, which a
++   catch clause would receive. The mark is set again each time, so an embedder that cleared it on a caught copy cannot
++   leave the next throw catchable. A context made without the object throws null. */
++static JSValue js_throw_oom_fallback(JSContext *ctx)
++{
++    JSValue e = ctx->oom_error;
++
++    if (JS_IsUndefined(e))
++        return JS_Throw(ctx, JS_NULL);
++    js_set_uncatchable_error(e, true);
++    return JS_Throw(ctx, js_dup(e));
++}
++
+ /* fmt and arguments may be pure ASCII or UTF-8 encoded contents */
+ static JSValue JS_PRINTF_FORMAT_ATTR(4, 0)
+ JS_ThrowError2(JSContext *ctx, JSErrorEnum error_num, bool add_backtrace,
+@@ -9212,10 +9229,8 @@ JS_ThrowError2(JSContext *ctx, JSErrorEnum error_num, bool add_backtrace,
+     JSValue obj;
+ 
+     obj = JS_MakeError(ctx, error_num, add_backtrace, fmt, ap);
+-    if (unlikely(JS_IsException(obj))) {
+-        /* out of memory: throw JS_NULL to avoid recursing */
+-        obj = JS_NULL;
+-    }
++    if (unlikely(JS_IsException(obj)))
++        return js_throw_oom_fallback(ctx);
+     return JS_Throw(ctx, obj);
+ }
+ 
+@@ -9354,8 +9369,7 @@ static JSValue JS_ThrowStackOverflow(JSContext *ctx)
+     obj = JS_MakeError2(ctx, JS_RANGE_ERROR, false,
+                         "Maximum call stack size exceeded");
+     if (unlikely(JS_IsException(obj))) {
+-        /* out of memory: throw JS_NULL to avoid recursing */
+-        obj = JS_NULL;
++        return js_throw_oom_fallback(ctx);
+     } else {
+         JS_SetUncatchableError(ctx, obj);
+         if (!rt->in_out_of_memory &&
+@@ -9455,14 +9469,13 @@ static void JS_ThrowInterrupted(JSContext *ctx)
+        which respects the mark the same way. */
+     obj = JS_MakeError2(ctx, JS_INTERNAL_ERROR, false, "interrupted");
+     if (unlikely(JS_IsException(obj))) {
+-        /* out of memory: throw JS_NULL to avoid recursing */
+-        obj = JS_NULL;
+-    } else {
+-        JS_SetUncatchableError(ctx, obj);
+-        if (!rt->in_out_of_memory &&
+-            (!sf || JS_GetFunctionBytecode(sf->cur_func) == NULL))
+-            build_backtrace(ctx, obj, JS_UNDEFINED, NULL, 0, 0, 0);
++        js_throw_oom_fallback(ctx);
++        return;
+     }
++    JS_SetUncatchableError(ctx, obj);
++    if (!rt->in_out_of_memory &&
++        (!sf || JS_GetFunctionBytecode(sf->cur_func) == NULL))
++        build_backtrace(ctx, obj, JS_UNDEFINED, NULL, 0, 0, 0);
+     JS_Throw(ctx, obj);
+ }
+ 
+@@ -9480,7 +9493,7 @@ static no_inline void js_throw_missing_exception(JSContext *ctx)
+     if (unlikely(JS_IsException(obj))) {
+         /* out of memory: the failed allocation left its own error pending, unless it was already inside one */
+         if (!JS_HasException(ctx))
+-            JS_Throw(ctx, JS_NULL);
++            js_throw_oom_fallback(ctx);
+         return;
+     }
+     JS_SetUncatchableError(ctx, obj);
+@@ -62742,6 +62755,22 @@ static int JS_AddIntrinsicBasicObjects(JSContext *ctx)
+         return -1;
+     }
+ 
++    /* Made while there is room, for the day an error object cannot be allocated (js_throw_oom_fallback). Its stack is
++       empty and fixed, so throwing it builds nothing. */
++    {
++        JSValue stack;
++        ctx->oom_error = JS_MakeError2(ctx, JS_INTERNAL_ERROR, false, "out of memory");
++        if (JS_IsException(ctx->oom_error)) {
++            ctx->oom_error = JS_UNDEFINED;
++            return -1;
++        }
++        stack = JS_NewString(ctx, "");
++        if (JS_IsException(stack))
++            return -1;
++        JS_FreeValue(ctx, JS_VALUE_GET_OBJ(ctx->oom_error)->u.object_data);
++        JS_VALUE_GET_OBJ(ctx->oom_error)->u.object_data = stack;
++    }
++
+     return 0;
+ }
+ 
+-- 
+2.56.1

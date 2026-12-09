@@ -385,6 +385,8 @@ struct JSRuntime {
     /* true if inside an out of memory error, to avoid recursing */
     bool in_out_of_memory;
     bool stack_overflowed; /* set by JS_ThrowStackOverflow, never cleared */
+    bool heap_refused; /* set when an allocation is refused, never cleared */
+    bool stopping; /* stack_overflowed || heap_refused: no script may run (see js_stop_script) */
     /* true if inside build_backtrace, to avoid recursing */
     bool in_build_stack_trace;
     /* true if inside JS_FreeRuntime */
@@ -608,6 +610,7 @@ struct JSContext {
     JSValue error_back_trace;
     JSValue error_prepare_stack;
     JSValue error_stack_trace_limit;
+    JSValue oom_error; /* preallocated uncatchable out of memory error, thrown when an error object cannot be allocated */
     JSValue iterator_ctor;
     JSValue iterator_ctor_getset;
     JSValue iterator_proto;
@@ -2044,6 +2047,54 @@ static void js_arena_free_all(JSRuntime *rt)
     }
 }
 
+/* From now on no script may run: the runtime stops at the next poll, when a native call returns and at the entry of a
+   catch or finally handler (see js_stopped_result and the exception label of JS_CallInternal), whatever a builtin that
+   caught the error does next. A zero counter makes the very next poll of every context reach the handler. */
+static no_inline void js_stop_script(JSRuntime *rt)
+{
+    struct list_head *el;
+
+    rt->stopping = true;
+    list_for_each(el, &rt->context_list) {
+        JSContext *ctx = list_entry(el, JSContext, link);
+        ctx->interrupt_counter = 0;
+    }
+}
+
+/* An allocation was refused, by the limit or by the allocator. Every request of the engine comes through js_calloc_rt,
+   js_malloc_rt or js_realloc_rt, so this sees refusals the engine ignores as well as the ones it reports. */
+static no_inline void *js_alloc_refused(JSRuntime *rt)
+{
+    if (!rt->heap_refused) {
+        rt->heap_refused = true;
+        js_stop_script(rt);
+    }
+    return NULL;
+}
+
+/* Not declared in quickjs.h: the embedder declares it itself. Set only when an allocation is refused, so no script can
+   set it. */
+bool JS_HasHeapRefused(JSRuntime *rt)
+{
+    return rt->heap_refused;
+}
+
+/* Not declared in quickjs.h. For an embedder that serves another call on a runtime that stopped: the refusal or
+   overflow ended the previous call, and the next one starts clean. The restactd runner serves one call per runtime
+   and never calls it; its tests do. */
+void JS_ResetStopping(JSRuntime *rt)
+{
+    struct list_head *el;
+
+    rt->stack_overflowed = false;
+    rt->heap_refused = false;
+    rt->stopping = false;
+    list_for_each(el, &rt->context_list) {
+        JSContext *ctx = list_entry(el, JSContext, link);
+        ctx->interrupt_counter = JS_INTERRUPT_COUNTER_INIT;
+    }
+}
+
 void *js_calloc_rt(JSRuntime *rt, size_t count, size_t size)
 {
     void *ptr;
@@ -2054,16 +2105,16 @@ void *js_calloc_rt(JSRuntime *rt, size_t count, size_t size)
 
     if (size > 0)
         if (unlikely(count != (count * size) / size))
-            return NULL;
+            return js_alloc_refused(rt);
 
     s = &rt->malloc_state;
     /* When malloc_limit is 0 (unlimited), malloc_limit - 1 will be SIZE_MAX. */
     if (unlikely(s->malloc_size + (count * size) > s->malloc_limit - 1))
-        return NULL;
+        return js_alloc_refused(rt);
 
     ptr = js_arena_calloc(rt, count, size);
     if (!ptr)
-        return NULL;
+        return js_alloc_refused(rt);
 
     s->malloc_count++;
     s->malloc_size += js_arena_usable_size(rt, ptr) + MALLOC_OVERHEAD;
@@ -2082,11 +2133,11 @@ void *js_malloc_rt(JSRuntime *rt, size_t size)
     s = &rt->malloc_state;
     /* When malloc_limit is 0 (unlimited), malloc_limit - 1 will be SIZE_MAX. */
     if (unlikely(s->malloc_size + size > s->malloc_limit - 1))
-        return NULL;
+        return js_alloc_refused(rt);
 
     ptr = js_arena_malloc(rt, size);
     if (!ptr)
-        return NULL;
+        return js_alloc_refused(rt);
 
     s->malloc_count++;
     s->malloc_size += js_arena_usable_size(rt, ptr) + MALLOC_OVERHEAD;
@@ -2129,11 +2180,11 @@ void *js_realloc_rt(JSRuntime *rt, void *ptr, size_t size)
     s = &rt->malloc_state;
     /* When malloc_limit is 0 (unlimited), malloc_limit - 1 will be SIZE_MAX. */
     if (s->malloc_size + size - old_size > s->malloc_limit - 1)
-        return NULL;
+        return js_alloc_refused(rt);
 
     ptr = js_arena_realloc(rt, ptr, size);
     if (!ptr)
-        return NULL;
+        return js_alloc_refused(rt);
 
     s->malloc_size += js_arena_usable_size(rt, ptr) - old_size;
     return ptr;
@@ -3081,6 +3132,7 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
     ctx->error_back_trace = JS_UNDEFINED;
     ctx->error_prepare_stack = JS_UNDEFINED;
     ctx->error_stack_trace_limit = js_int32(10);
+    ctx->oom_error = JS_UNDEFINED;
     init_list_head(&ctx->loaded_modules);
     if (js_random_bytes(rt, &ctx->random_state, sizeof(ctx->random_state))) {
         JS_FreeContext(ctx);
@@ -3216,6 +3268,7 @@ static void JS_MarkContext(JSRuntime *rt, JSContext *ctx,
     JS_MarkValue(rt, ctx->error_back_trace, mark_func);
     JS_MarkValue(rt, ctx->error_prepare_stack, mark_func);
     JS_MarkValue(rt, ctx->error_stack_trace_limit, mark_func);
+    JS_MarkValue(rt, ctx->oom_error, mark_func);
     for(i = 0; i < rt->class_count; i++) {
         JS_MarkValue(rt, ctx->class_proto[i], mark_func);
     }
@@ -3298,6 +3351,7 @@ void JS_FreeContext(JSContext *ctx)
     JS_FreeValue(ctx, ctx->error_back_trace);
     JS_FreeValue(ctx, ctx->error_prepare_stack);
     JS_FreeValue(ctx, ctx->error_stack_trace_limit);
+    JS_FreeValue(ctx, ctx->oom_error);
     for(i = 0; i < rt->class_count; i++) {
         JS_FreeValue(ctx, ctx->class_proto[i]);
     }
@@ -8906,7 +8960,8 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
     // An uncatchable error (an interrupt) must not run script while it is
     // built or propagates: no Error.stackTraceLimit coercion, no
     // Error.prepareStackTrace. The backtrace is formatted natively instead.
-    uncatchable = JS_IsUncatchableError(error_val);
+    // Once the runtime is stopping that holds for every error.
+    uncatchable = JS_IsUncatchableError(error_val) || rt->stopping;
 
     // Save exception because conversion to double may fail.
     saved_exception = rt->current_exception;
@@ -9153,6 +9208,19 @@ JS_MakeError(JSContext *ctx, JSErrorEnum error_num, bool add_backtrace,
     return JS_MakeError2(ctx, error_num, add_backtrace, buf);
 }
 
+/* An error object could not be allocated: throw the one made at context creation, which is uncatchable, not null, which a
+   catch clause would receive. The mark is set again each time, so an embedder that cleared it on a caught copy cannot
+   leave the next throw catchable. A context made without the object throws null. */
+static JSValue js_throw_oom_fallback(JSContext *ctx)
+{
+    JSValue e = ctx->oom_error;
+
+    if (JS_IsUndefined(e))
+        return JS_Throw(ctx, JS_NULL);
+    js_set_uncatchable_error(e, true);
+    return JS_Throw(ctx, js_dup(e));
+}
+
 /* fmt and arguments may be pure ASCII or UTF-8 encoded contents */
 static JSValue JS_PRINTF_FORMAT_ATTR(4, 0)
 JS_ThrowError2(JSContext *ctx, JSErrorEnum error_num, bool add_backtrace,
@@ -9161,10 +9229,8 @@ JS_ThrowError2(JSContext *ctx, JSErrorEnum error_num, bool add_backtrace,
     JSValue obj;
 
     obj = JS_MakeError(ctx, error_num, add_backtrace, fmt, ap);
-    if (unlikely(JS_IsException(obj))) {
-        /* out of memory: throw JS_NULL to avoid recursing */
-        obj = JS_NULL;
-    }
+    if (unlikely(JS_IsException(obj)))
+        return js_throw_oom_fallback(ctx);
     return JS_Throw(ctx, obj);
 }
 
@@ -9296,18 +9362,14 @@ static JSValue JS_ThrowStackOverflow(JSContext *ctx)
        uncatchable, marked before its backtrace is built so that building it
        runs no script (see JS_ThrowInterrupted). A few builtins (the Promise
        constructor, a thenable lookup) catch any exception whatever its mark,
-       so the runtime also remembers the overflow for an embedder to read. The
-       counter is zeroed so that the next poll, which every call and every
-       backward branch makes, reaches the embedder's handler at once instead
-       of after a tick of work: nothing that swallowed the error gets to make
-       a call or loop before the handler stops it. */
+       so the runtime also remembers the overflow for an embedder to read, and
+       stops the script from then on (js_stop_script). */
     rt->stack_overflowed = true;
-    ctx->interrupt_counter = 0;
+    js_stop_script(rt);
     obj = JS_MakeError2(ctx, JS_RANGE_ERROR, false,
                         "Maximum call stack size exceeded");
     if (unlikely(JS_IsException(obj))) {
-        /* out of memory: throw JS_NULL to avoid recursing */
-        obj = JS_NULL;
+        return js_throw_oom_fallback(ctx);
     } else {
         JS_SetUncatchableError(ctx, obj);
         if (!rt->in_out_of_memory &&
@@ -9407,14 +9469,13 @@ static void JS_ThrowInterrupted(JSContext *ctx)
        which respects the mark the same way. */
     obj = JS_MakeError2(ctx, JS_INTERNAL_ERROR, false, "interrupted");
     if (unlikely(JS_IsException(obj))) {
-        /* out of memory: throw JS_NULL to avoid recursing */
-        obj = JS_NULL;
-    } else {
-        JS_SetUncatchableError(ctx, obj);
-        if (!rt->in_out_of_memory &&
-            (!sf || JS_GetFunctionBytecode(sf->cur_func) == NULL))
-            build_backtrace(ctx, obj, JS_UNDEFINED, NULL, 0, 0, 0);
+        js_throw_oom_fallback(ctx);
+        return;
     }
+    JS_SetUncatchableError(ctx, obj);
+    if (!rt->in_out_of_memory &&
+        (!sf || JS_GetFunctionBytecode(sf->cur_func) == NULL))
+        build_backtrace(ctx, obj, JS_UNDEFINED, NULL, 0, 0, 0);
     JS_Throw(ctx, obj);
 }
 
@@ -9432,7 +9493,7 @@ static no_inline void js_throw_missing_exception(JSContext *ctx)
     if (unlikely(JS_IsException(obj))) {
         /* out of memory: the failed allocation left its own error pending, unless it was already inside one */
         if (!JS_HasException(ctx))
-            JS_Throw(ctx, JS_NULL);
+            js_throw_oom_fallback(ctx);
         return;
     }
     JS_SetUncatchableError(ctx, obj);
@@ -9456,15 +9517,34 @@ static bool js_exception_was_missing(JSContext *ctx)
 static no_inline __exception int __js_poll_interrupts(JSContext *ctx)
 {
     JSRuntime *rt = ctx->rt;
-    /* After a stack overflow every poll reaches the handler (see JS_ThrowStackOverflow). */
-    ctx->interrupt_counter = rt->stack_overflowed ? 0 : JS_INTERRUPT_COUNTER_INIT;
+    /* Once the runtime is stopping every poll reaches the handler (see js_stop_script), which still sees each one, and
+       then ends the call whether or not it asked to: the handler is the embedder's, the stop is the engine's. */
+    ctx->interrupt_counter = rt->stopping ? 0 : JS_INTERRUPT_COUNTER_INIT;
     if (rt->interrupt_handler) {
         if (rt->interrupt_handler(ctx, rt->interrupt_opaque)) {
             JS_ThrowInterrupted(ctx);
             return -1;
         }
     }
+    if (unlikely(rt->stopping)) {
+        JS_ThrowInterrupted(ctx);
+        return -1;
+    }
     return 0;
+}
+
+/* A native call returned and the runtime is stopping: what it returned is dropped for the uncatchable error. A builtin that
+   took the exception of a script callback (the Promise constructor, Reflect.defineProperty, the prepareStackTrace hook of
+   a new Error) would otherwise hand control back to the script that made the call. Out of line, so the check at the two
+   call sites is a load and a branch. */
+static no_inline JSValue js_stopped_result(JSContext *ctx, JSValue ret)
+{
+    if (!JS_IsException(ret)) {
+        JS_FreeValue(ctx, ret);
+        JS_ThrowInterrupted(ctx);
+        return JS_EXCEPTION;
+    }
+    return ret;
 }
 
 static inline __exception int js_poll_interrupts(JSContext *ctx)
@@ -19630,8 +19710,10 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         not_a_function:
             return JS_ThrowTypeErrorNotAFunction(caller_ctx);
         }
-        return call_func(caller_ctx, func_obj, this_obj, argc,
-                         argv, flags);
+        JSValue native_ret = call_func(caller_ctx, func_obj, this_obj, argc, argv, flags);
+        if (unlikely(rt->stopping))
+            native_ret = js_stopped_result(caller_ctx, native_ret);
+        return native_ret;
     }
     b = p->u.func.function_bytecode;
 
@@ -22461,8 +22543,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         build_backtrace(ctx, rt->current_exception, JS_UNDEFINED,
                         NULL, 0, 0, 0);
     }
+    /* No handler runs once the runtime is stopping, whatever the error is: the catch or finally clause is script that
+       would run after the refusal (js_stop_script). The flag is read at each step, because closing an enumerator on the
+       way (JS_IteratorClose calls the script's return method) can be where the refusal happens. */
     if (!JS_IsUncatchableError(rt->current_exception)) {
-        while (sp > stack_buf) {
+        while (sp > stack_buf && !rt->stopping) {
             JSValue val = *--sp;
             JS_FreeValue(ctx, val);
             if (JS_VALUE_GET_TAG(val) == JS_TAG_CATCH_OFFSET) {
@@ -22619,8 +22704,10 @@ static JSValue JS_CallConstructorInternal(JSContext *ctx,
         not_a_function:
             return JS_ThrowTypeErrorNotAFunction(ctx);
         }
-        return call_func(ctx, func_obj, new_target, argc,
-                         argv, flags);
+        JSValue native_ret = call_func(ctx, func_obj, new_target, argc, argv, flags);
+        if (unlikely(ctx->rt->stopping))
+            native_ret = js_stopped_result(ctx, native_ret);
+        return native_ret;
     }
 
     b = p->u.func.function_bytecode;
@@ -52887,7 +52974,7 @@ int lre_check_timeout(void *opaque)
     JSContext *ctx = opaque;
     JSRuntime *rt = ctx->rt;
     return (rt->interrupt_handler &&
-            rt->interrupt_handler(ctx, rt->interrupt_opaque));
+            rt->interrupt_handler(ctx, rt->interrupt_opaque)) || rt->stopping;
 }
 
 /* A regexp match's steps (a loop iteration or backtrack, 100 to 400 fuel) are 2 to the unit on the context counter, so
@@ -52900,9 +52987,9 @@ static int js_regexp_charge(void *opaque, int steps)
     ctx->interrupt_counter -= steps >> 1;
     if (ctx->interrupt_counter > 0)
         return 0;
-    ctx->interrupt_counter = rt->stack_overflowed ? 0 : JS_INTERRUPT_COUNTER_INIT;
+    ctx->interrupt_counter = rt->stopping ? 0 : JS_INTERRUPT_COUNTER_INIT;
     return (rt->interrupt_handler &&
-            rt->interrupt_handler(ctx, rt->interrupt_opaque));
+            rt->interrupt_handler(ctx, rt->interrupt_opaque)) || rt->stopping;
 }
 
 void *lre_realloc(void *opaque, void *ptr, size_t size)
@@ -62666,6 +62753,22 @@ static int JS_AddIntrinsicBasicObjects(JSContext *ctx)
                           ctx->class_proto[JS_CLASS_OBJECT],
                           countof(mapped_arguments_props), mapped_arguments_props)) {
         return -1;
+    }
+
+    /* Made while there is room, for the day an error object cannot be allocated (js_throw_oom_fallback). Its stack is
+       empty and fixed, so throwing it builds nothing. */
+    {
+        JSValue stack;
+        ctx->oom_error = JS_MakeError2(ctx, JS_INTERNAL_ERROR, false, "out of memory");
+        if (JS_IsException(ctx->oom_error)) {
+            ctx->oom_error = JS_UNDEFINED;
+            return -1;
+        }
+        stack = JS_NewString(ctx, "");
+        if (JS_IsException(stack))
+            return -1;
+        JS_FreeValue(ctx, JS_VALUE_GET_OBJ(ctx->oom_error)->u.object_data);
+        JS_VALUE_GET_OBJ(ctx->oom_error)->u.object_data = stack;
     }
 
     return 0;

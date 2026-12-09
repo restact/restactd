@@ -35,7 +35,9 @@ part is reduced to what is left, and says so in its header.
 | 0002 | An uncatchable error runs no script while it is built or propagates. | Re-derived: a native-frame InternalError is marked before its backtrace is built. |
 | 0003-0005 | Backports of the unmerged upstream PRs #1791, #1756 and #1857. | Rebased; still unmerged upstream. |
 | 0007, 0008, 0024 | String search and comparison, and the hash of long strings and ropes. | Rebased onto upstream's `memchr` scan and cached string hash, with their units measured on this base (each patch body has the fuel per unit). The comparison keeps `string_common_len` where upstream calls `memcmp`, which is dearer and reports no mismatch position. |
-| 0033 | The stack limit's overflow is uncatchable and polls at once. | Hand-ported onto upstream's `update_stack_limit`. |
+| 0033 | The stack limit's overflow is uncatchable and polls at once. | Hand-ported onto upstream's `update_stack_limit`; 0102 generalises its forced poll. |
+| 0102 | After the first refused allocation or a stack overflow, no script runs: the next poll, the return of a native call and the entry of a catch or finally handler end the call (sites in the patch body). | Ours; upstream's uncatchable out of memory error is not enough, since a few builtins take any exception (ADR-0179 D9). `JS_HasHeapRefused` and `JS_ResetStopping` are declared by the embedder. |
+| 0103 | Throw an error made at context creation, marked uncatchable, where an error object cannot be allocated. | Ours; upstream throws a catchable `null` there. |
 | 0022, 0026 | Mix the high bits of a number key's hash. | Dropped: `c8b37fa` keys every Map and Set key. |
 | 0040, 0044, 0048, 0049, 0054, 0094 | Fork and upstream use-after-free and slice fixes. | Dropped: `16ae782`, `4589fdb`, `b15a5f1`, `b3f3934`, `9520aeb`, `25a005b`. |
 | 0096-0098 | Three memory fixes of restactd#2036 (`3d5cb14`, `e22ce4d`, `081d50c`). | Upstream; not in this series. |
@@ -48,7 +50,7 @@ part is reduced to what is left, and says so in its header.
 | 0039 | Throw out of memory when a bytecode atom cannot be allocated. | Ours; in neither quickjs-ng nor the fork. |
 | 0101 | Free the value `drop()` skips from a built-in iterator. | Ours; upstream leaks it. |
 
-0065 fails a compile that leaves any exception pending, not only an uncatchable one: an allocation failure that cannot build its own error object leaves null pending, which is no uncatchable error. An exception an embedder left pending on entry fails the compile too, which is the safe side; upstream's `api-test.c` leaves one once, and `tests/upstream-overrides/0003-raw-context-takes-its-pending-exception.patch` takes it first.
+0065 fails a compile that leaves any exception pending, not only an uncatchable one, so a compile that left a plain value pending (0103 now throws an uncatchable error where the engine once threw null) cannot succeed. An exception an embedder left pending on entry fails the compile too, which is the safe side; upstream's `api-test.c` leaves one once, and `tests/upstream-overrides/0003-raw-context-takes-its-pending-exception.patch` takes it first.
 Numbers are final at merge, and gaps stay. 0095 (restactd#1578) is not in the series.
 
 ## Memory-safety fixes ported from the Telegram fork
