@@ -128,6 +128,17 @@ shared or unshared. `readers:<path>` names the audience instead of copying it:
   identity); other matchers in the list are still evaluated, so the denial is never a widening.
   This covers every store read the decision makes, including each record on the governing-anchor
   walk: an unreadable anchor never falls through to the default `read=[public]`.
+- **Cost.** *Amended 2026-12-08:* a request's invocation gates (the root pre-check and the execute check at
+  each hop) and a webhook delivery's execute check ask for each distinct `readers:` path once per
+  principal, however many entries or policies name it. A walk that fails is remembered as a non-match, so a
+  faulty store writes one `warn` per (principal, path) per request in each process that evaluates it (the
+  worker is a second process): under `RESTACT_ISOLATION=process` the parent and the worker each ask once,
+  and the parent's answers do not travel to the worker. The answers
+  live only for the request and are never used for another principal (a `runs_as=owner` hop is another
+  principal). A grant that changes after the request's first evaluation, by a write in the call tree or a
+  concurrent request, applies from the next request, as "Live" above reads per request. Schedule and
+  subscription firings, lifecycle hooks fired by a data-plane write and the management write gates run with no request and ask on every
+  evaluation. The 64-entry cap per action is unchanged, and the walk is not charged to a quota.
 - **Registration firing.** A registration (a schedule or subscription) fires with its registrant's
   subject-only attenuated authority (ADR-0110), so the matcher is evaluated for that principal: a
   read that only a role, group, scope or claim grants does not carry to the firing, and the

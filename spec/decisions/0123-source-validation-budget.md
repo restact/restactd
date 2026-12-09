@@ -56,7 +56,7 @@ verdicts on the host's budget, not on the source.
 - Running a source verb re-parses the source on every invoke under the verb's own run fuel (200M by
   default), so a large source needs an explicit `fuel=` at upload to run. That cost is out of scope here.
 
-## Amendment (2026-11-10, stackumi/restact#74, restactd#1149): a server-ended deadline is 504
+## Amendment (2026-11-10, restact/restact#74, restactd#1149): a server-ended deadline is 504
 
 The core draft answers a request the server ends at its own deadline with `504` `timeout`, and `408` only for a request whose content was still arriving. The validation window is a capacity bound on unmetered work, not the request's deadline, so a window timeout stays 503 `unavailable` (Chris Byrd, 2026-11-10), the code the draft registers for a server at capacity. Read this record's "408 stays scoped to a terminated verb" as: a verb's wall clock, and any other request the server ends at its own deadline, is 504.
 

@@ -18,7 +18,7 @@ registry. The object index (`objects.json`, populated only by `put_attrs`) and t
 never reconciled, so you can deploy and invoke `zzz:yyy` on an object that `GET /v1/zzz` 404s and
 `GET /v1` never lists — a "ghost object."
 
-The protocol text ([draft §Conformance](https://github.com/stackumi/restact-specs/blob/main/draft-byrd-restact-protocol-00.md)) explicitly allows this:
+The protocol text ([draft §Conformance](https://github.com/restact/restact/blob/main/draft-byrd-restact-protocol-00.md)) explicitly allows this:
 "verb existence … is independent of whether the server stores object data." That is correct for a
 function-as-a-service deployment, where a verb is a free-standing program and the object an addressing
 handle. It is wrong for the object-oriented lineage REST:ACT draws on — a **MOO**, where you create an

@@ -643,7 +643,7 @@ is restactd's own request-path jitter, which nobody has measured.
 6. **The Skylab steward is `chris`'s everyday account** (`docs/deploy.md:826`). If an operator ever
    sets `RESTACT_ADMIN_RESET=sub:<that account>` to get D1's exemption, that account's ordinary
    browser and agent sessions would also be exempt on direct requests.
-7. **The repo was renamed.** restact's GitHub repo is now `stackumi/restactd`
+7. **The repo was renamed.** restact's GitHub repo is now `restact/restactd`
    (`stackumi/docs/host-changes.md`, 2026-10-16 row). Links the board writes should use the new
    name.
 8. **The MCP spec has moved on.** The current revision is 2026-07-28, not 2025-11-25:

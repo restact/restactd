@@ -429,7 +429,7 @@ run_etag_round() {
   stop_host
 }
 
-# stackumi/restactd#460: a host whose DISCOVERY answers an HTTP failure. The reference host
+# restact/restactd#460: a host whose DISCOVERY answers an HTTP failure. The reference host
 # never fails discovery, so a stub stands in (python3; killed by the recorded PID only).
 M7_STUB_PORT="${M7_STUB_PORT:-18197}"
 

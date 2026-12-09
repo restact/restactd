@@ -12,7 +12,7 @@
 
 # PORT is the docker publish address; PORT=0.0.0.0:8080 exposes the container on every interface.
 # ---- Overridable variables (e.g. `make docker-run PORT=127.0.0.1:9090 TAG=v0.1.0`) -----
-IMAGE      ?= ghcr.io/stackumi/restactd
+IMAGE      ?= ghcr.io/restact/restactd
 TAG        ?= dev
 PORT       ?= 127.0.0.1:8080
 DATA_VOL   ?= restact-data
@@ -165,8 +165,8 @@ openapi-validate: ## Validate the x-restact OpenAPI schema + examples (needs: pi
 	python3 openapi/scripts/validate.py
 
 .PHONY: js-test
-js-test: ## Playground JS unit tests (esc() output-encoding / XSS regression; needs node)
-	node --test site/play.test.mjs
+js-test: ## Site JS unit tests (esc() output-encoding / XSS regressions; needs node)
+	node --test site/play.test.mjs site/reference.test.mjs
 
 .PHONY: deny
 deny: ## cargo-deny over the workspace + the three runner TCBs, the wasm-runner harness + the restact-sdk (advisories/licenses/bans/sources)
@@ -858,7 +858,7 @@ C4_EXPORT ?= run
 C4_LOCAL_PORT ?= 9190
 DOCS_SITE_PORT ?= 9191
 # The deployed shape; the Pages workflow overrides both from actions/configure-pages.
-DOCS_SITE ?= https://stackumi.github.io
+DOCS_SITE ?= https://restact.github.io
 DOCS_BASE ?= /restactd
 export DOCS_SITE DOCS_BASE
 

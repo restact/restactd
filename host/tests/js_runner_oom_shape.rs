@@ -1,7 +1,7 @@
 //! A refused allocation while the heap is full is a catchable out-of-memory error and the runner stays sound
 //! afterwards: a failing shape realloc must leave the GC object list intact, and a refused atom-table growth or
 //! bytecode-atom read must leave the catch clause an error object, not the internal "no exception" marker
-//! (stackumi/restactd#1878).
+//! (restact/restactd#1878).
 //!
 //! Which allocation is refused depends on the heap in use, so each script holds a filler string of a chosen size
 //! first (or the caller's input carries the padding). Each range is a sweep that brackets a window measured on the
