@@ -20,19 +20,21 @@ use bound_port::wait_for_bound_port;
 
 type Log = Arc<Mutex<Vec<u8>>>;
 
-fn spawn(data: &std::path::Path, secret: &str) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_restactd"))
-        .env("RESTACT_JWT_SECRET", secret)
+/// `process` boots under `RESTACT_ISOLATION=process`, else in-process.
+fn spawn_on(data: &std::path::Path, secret: &str, process: bool) -> Child {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_restactd"));
+    c.env("RESTACT_JWT_SECRET", secret)
         .env("RESTACT_BIND", "127.0.0.1:0")
         .env("RESTACT_DATA_DIR", data)
         .env_remove("RESTACT_DATABASE_URL")
         .env_remove("RESTACT_TRUSTED_IDENTITY_HEADER")
-        .env_remove("RESTACT_OIDC_ISSUER")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn restactd")
+        .env_remove("RESTACT_OIDC_ISSUER");
+    if process {
+        c.env("RESTACT_ISOLATION", "process");
+    } else {
+        c.env_remove("RESTACT_ISOLATION");
+    }
+    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn restactd")
 }
 
 fn drain(mut stream: impl Read + Send + 'static) -> (Log, std::thread::JoinHandle<()>) {
@@ -54,11 +56,10 @@ fn text(log: &Log) -> String {
     String::from_utf8_lossy(&log.lock().expect("log")).into_owned()
 }
 
-/// Boot with `secret`; assert it exits non-zero by itself, names the variable and
-/// leaks neither the secret nor any slice of it on stderr or stdout.
-fn assert_refused(secret: &str) {
+/// Boot with `secret`; wait for it to exit by itself and return its status, stderr and stdout.
+fn boot_and_exit(secret: &str, process: bool) -> (std::process::ExitStatus, String, String) {
     let data = private_tempdir::private_tempdir();
-    let mut child = spawn(data.path(), secret);
+    let mut child = spawn_on(data.path(), secret, process);
     let (stdout, r1) = drain(child.stdout.take().expect("piped stdout"));
     let (stderr, r2) = drain(child.stderr.take().expect("piped stderr"));
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -78,6 +79,13 @@ fn assert_refused(secret: &str) {
     let _ = r2.join();
     let (err, out) = (text(&stderr), text(&stdout));
     let status = status.unwrap_or_else(|| panic!("a {}-byte secret must refuse boot, not serve; stderr:\n{err}", secret.len()));
+    (status, err, out)
+}
+
+/// Boot with `secret`; assert it exits non-zero by itself, names the variable and
+/// leaks neither the secret nor any slice of it on stderr or stdout.
+fn assert_refused(secret: &str) {
+    let (status, err, out) = boot_and_exit(secret, false);
     assert!(!status.success(), "must exit non-zero; stderr:\n{err}");
     assert!(err.contains("RESTACT_JWT_SECRET"), "stderr names the variable:\n{err}");
     assert!(err.contains("32"), "stderr states the 32-byte minimum:\n{err}");
@@ -86,8 +94,12 @@ fn assert_refused(secret: &str) {
 
 /// Boot with `secret`; assert it binds and serves, then stop it.
 fn assert_boots(secret: &str) {
+    assert_boots_on(secret, false);
+}
+
+fn assert_boots_on(secret: &str, process: bool) {
     let data = private_tempdir::private_tempdir();
-    let mut child = spawn(data.path(), secret);
+    let mut child = spawn_on(data.path(), secret, process);
     let (stdout, r1) = drain(child.stdout.take().expect("piped stdout"));
     let (stderr, r2) = drain(child.stderr.take().expect("piped stderr"));
     let _port = wait_for_bound_port(&mut child, &stdout, &stderr, Duration::from_secs(30));
@@ -128,4 +140,36 @@ fn the_floor_counts_bytes_not_characters() {
     let short = format!("{}a", "\u{e9}".repeat(15));
     assert_eq!(short.len(), 31);
     assert_refused(&short);
+}
+
+/// The public example value from the docs: it passes the length floor, so only an exact match refuses it.
+const PLACEHOLDER: &str = "replace-with-at-least-32-random-bytes";
+
+/// A placeholder-length secret that is not the placeholder.
+const SAME_LENGTH_REAL: &str = "rEaL-secret-0123456789-abcdefghijklmn";
+
+fn assert_placeholder_refused(secret: &str, process: bool) {
+    let (status, err, out) = boot_and_exit(secret, process);
+    assert_eq!(status.code(), Some(1), "process={process}: must exit 1; stderr:\n{err}");
+    assert!(err.contains("RESTACT_JWT_SECRET"), "process={process}: names the variable:\n{err}");
+    assert!(err.contains("openssl rand"), "process={process}: says how to generate one:\n{err}");
+    assert!(!out.contains("REST:ACT host on"), "process={process}: printed the boot line before refusing:\n{out}");
+}
+
+#[test]
+fn the_documented_placeholder_secret_refuses_boot() {
+    assert_placeholder_refused(PLACEHOLDER, false);
+    assert_placeholder_refused(PLACEHOLDER, true);
+}
+
+#[test]
+fn a_whitespace_padded_placeholder_refuses_boot() {
+    assert_placeholder_refused(&format!(" {PLACEHOLDER}\t"), false);
+}
+
+#[test]
+fn a_same_length_random_secret_still_boots() {
+    assert_eq!(SAME_LENGTH_REAL.len(), PLACEHOLDER.len(), "the control must pass the same length floor");
+    assert_boots_on(SAME_LENGTH_REAL, false);
+    assert_boots_on(SAME_LENGTH_REAL, true);
 }

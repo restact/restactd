@@ -15,7 +15,7 @@ This guide covers the first path. The demo embedder route `POST /demo/egress` ex
 
 - A restactd binary built from source (see [Install](../start/install.md)).
 - `curl`, `openssl` and `python3`.
-- A shell variable `SECRET` holding the signing secret for test tokens. Authentication is required, because a connector is owned by the person who created it. [Add authentication](authentication.md) explains the token you mint here.
+- A signing secret for test tokens in a shell variable: run `SECRET=$(openssl rand -base64 48); echo "$SECRET"` in the terminal that starts the host, and run `SECRET='<the value it printed>'` in the terminal you use for the later steps. Authentication is required, because a connector is owned by the person who created it. [Add authentication](authentication.md) explains the token you mint here.
 
 ## 1. Start a local origin
 
@@ -108,8 +108,7 @@ The third case matters in production as well as in tests. Private and loopback a
 For this guide the origin is on loopback, so the acknowledgement is set:
 
 ```sh
-export SECRET=replace-with-at-least-32-random-bytes
-RESTACT_JWT_SECRET=$SECRET \
+RESTACT_JWT_SECRET="$SECRET" \
 RESTACT_DATA_DIR=./data \
 RESTACT_DEMO_NATIVE=1 \
 RESTACT_SECRETS_URL=file:$PWD/secrets/secrets.json \
@@ -135,7 +134,7 @@ Discovery now lists `mediated-egress` and `secrets-management` under `service.fe
 Mint a token for `alice` (see [Add authentication](authentication.md#mint-a-test-token)) and write the credential to the secrets mount. The secret lists the connectors allowed to use it, and the connector lists the secrets it uses; a secret travels only where both agree. A second write binds the secret to the connector:
 
 ```sh
-export RESTACT_JWT_SECRET=replace-with-at-least-32-random-bytes     # the value the host was started with
+export RESTACT_JWT_SECRET="$SECRET"     # the value the host was started with
 TOKEN=$(cargo run -q -p restactd -- token mint --sub alice)
 curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{"value":"sk-live-EXAMPLE-0123456789abcdef"}' \
