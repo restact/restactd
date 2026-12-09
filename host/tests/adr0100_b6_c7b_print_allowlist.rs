@@ -213,7 +213,7 @@ const STDOUT_RESIDUAL_D3: &[Entry] = &[
     ("src/bootstrap.rs", r#"println!("bootstrapped Python examples: {}", done.join(", "))"#, "D3 residual: Python examples bootstrap summary"),
     ("src/bootstrap.rs", r#"println!("bootstrapped docs (docs:renderHTML): {}", loaded.join(", "))"#, "D3 residual: docs seed summary"),
     // The one summary line per seed directory: routes and counts, never a reason (ADR-0193 D12).
-    ("src/seed.rs", r#"println!("seed: {}: verbs {}; objects {}; skipped {}; failed {}""#, "D3 residual: seed summary, one per directory"),
+    ("src/seed.rs", r#"println!("seed: {}: verbs {}; objects {}; skipped {}; failed {}", field(&dir_text), verbs, summary.objects, summary.skipped, summary.failed)"#, "D3 residual: seed summary, one per directory"),
     // -- checkpoint.rs (1) --
     ("src/checkpoint.rs", r#"println!("interval checkpoints: every {secs}s")"#, "D3 residual: interval-checkpoint posture"),
     // -- egress.rs (1) --
