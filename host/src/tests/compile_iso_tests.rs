@@ -670,11 +670,12 @@ fn sixty_four_simultaneous_claims_get_sixty_four_distinct_numbers() {
     let tmp = tempfile::tempdir().unwrap();
     let d = tmp.path().join("claims");
     std::fs::create_dir(&d).unwrap();
+    // `timeout` bounds each claim, so a child left behind by a panic, or a claim spinning on a vanished directory, ends.
     let children: Vec<_> = (0..64)
         .map(|_| {
             std::process::Command::new("env")
                 .args(["-i".to_string(), format!("d={}", d.display()), "PATH=/usr/bin:/bin".to_string()])
-                .args(["/bin/sh", "-c", &format!("n=1; {CLAIM}; echo $n")])
+                .args(["timeout", "60", "/bin/sh", "-c", &format!("n=1; {CLAIM}; echo $n")])
                 .stdout(std::process::Stdio::piped())
                 .spawn()
                 .unwrap()
