@@ -30,8 +30,8 @@ charge: 2e-251 8,429 and 8,400, 9e-60 2,912 and 2,800, 0.5 1,908 and 1,600, 3e27
 and 706,400 (the least of the bin). A whole number below 2**53 takes js_dtoa's integer path (e between 1 and 53 with no fraction bits,
 not in an exponent format), 988 fuel for a digit and 33 more for each after it (1,322 for 1765300000000, 1,480 for 16 digits), and
 is charged (900 + 30 for each character) / 400 units, 2 in another radix; an Infinity or a NaN is 1 unit (770 to 781; 863 to 935 in the
-other formats), a zero 2 (957 to 1,161), toFixed 2 (1,178 at the least, at any exponent and digit count) and another radix 4
-(toString(2) of 0.5 2,171, radix 16 2,423, radix 36 5,591). The typed array join charged a float element for its text
+other formats), a zero 2 (957 to 1,161), toFixed 2 (1,178 at the least, at any exponent and digit count) and another radix 3
+(1,668 at the least, toString(32) of 0.5; radix 16 1,704, radix 2 2,208). The typed array join charged a float element for its text
 (JS_POLL_FUEL_JOIN_FLOAT, 6,000), which the conversion now does, so the constant is the read and append alone: 500 (a zero costs
 1,260 in all, a Float32 4,200, a Float64 of 17 digits 5,370).
 
@@ -80,7 +80,7 @@ License: MIT
  quickjs.c | 171 ++++++++++++++++++++++++++++++++++++++++++++++++-----
  1 file changed, 157 insertions(+), 14 deletions(-)
 diff --git i/quickjs.c w/quickjs.c
-index 4debf10..b8cd720 100644
+index 4debf10..965e230 100644
 --- i/quickjs.c
 +++ w/quickjs.c
 @@ -1554,6 +1554,31 @@ static inline void js_debit_fixed_work(JSContext *ctx, int64_t fuel);
@@ -90,7 +90,7 @@ index 4debf10..b8cd720 100644
 +#define JS_POLL_UNITS_NUMBER_NONFINITE 1 /* js_dtoa2 of an Infinity or a NaN: 770 to 781 fuel of work for toString, 863 to 935 for the other formats */
 +#define JS_POLL_UNITS_NUMBER_ZERO     2 /* of a zero: 957 for toString, 1,053 to 1,161 for the fixed formats */
 +#define JS_POLL_UNITS_NUMBER_FRAC     2 /* of toFixed: 1,178 at the least (1e-192 and 8.7e-308, whatever the digits asked for) */
-+#define JS_POLL_UNITS_NUMBER_RADIX    4 /* of another radix, the digits made one big-number pass at a time: 2,171 at the least (toString(2) of 0.5), 2,423 in radix 16, 5,591 in radix 36 */
++#define JS_POLL_UNITS_NUMBER_RADIX    3 /* of another radix, the digits made one big-number pass at a time: 1,668 at the least (toString(32) of 0.5), 1,704 in radix 16, 2,208 in radix 2 */
 +#define JS_POLL_FUEL_NUMBER_INT     900 /* of a whole number below 2**53, which js_dtoa prints as an integer: 988 for one digit and 33 more for each digit after it (1,322 for 1765300000000, 1,480 for 16 digits) */
 +#define JS_POLL_FUEL_NUMBER_INT_DIGIT 30 /* a digit of it */
 +#define JS_POLL_UNITS_PARSE_WHOLE 1 /* parseFloat of a whole number: parseFloat('0') costs 707 fuel beyond the native call (Date.now() costs 818), '1' 1,139, '-0' 757, '1e10' 1,449 */

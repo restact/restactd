@@ -1557,7 +1557,7 @@ static inline void js_debit_fixed_work(JSContext *ctx, int64_t fuel);
 #define JS_POLL_UNITS_NUMBER_NONFINITE 1 /* js_dtoa2 of an Infinity or a NaN: 770 to 781 fuel of work for toString, 863 to 935 for the other formats */
 #define JS_POLL_UNITS_NUMBER_ZERO     2 /* of a zero: 957 for toString, 1,053 to 1,161 for the fixed formats */
 #define JS_POLL_UNITS_NUMBER_FRAC     2 /* of toFixed: 1,178 at the least (1e-192 and 8.7e-308, whatever the digits asked for) */
-#define JS_POLL_UNITS_NUMBER_RADIX    4 /* of another radix, the digits made one big-number pass at a time: 2,171 at the least (toString(2) of 0.5), 2,423 in radix 16, 5,591 in radix 36 */
+#define JS_POLL_UNITS_NUMBER_RADIX    3 /* of another radix, the digits made one big-number pass at a time: 1,668 at the least (toString(32) of 0.5), 1,704 in radix 16, 2,208 in radix 2 */
 #define JS_POLL_FUEL_NUMBER_INT     900 /* of a whole number below 2**53, which js_dtoa prints as an integer: 988 for one digit and 33 more for each digit after it (1,322 for 1765300000000, 1,480 for 16 digits) */
 #define JS_POLL_FUEL_NUMBER_INT_DIGIT 30 /* a digit of it */
 #define JS_POLL_UNITS_PARSE_WHOLE 1 /* parseFloat of a whole number: parseFloat('0') costs 707 fuel beyond the native call (Date.now() costs 818), '1' 1,139, '-0' 757, '1e10' 1,449 */
