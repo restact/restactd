@@ -555,11 +555,11 @@ check-playground-bundle-selftest: ## Contract test for check-playground-bundle: 
 	./scripts/check-playground-bundle-selftest.sh
 
 .PHONY: check-seeded-docs
-check-seeded-docs: ## Guard: every page docs/restact-seed.json seeds exists under docs/ with the title its heading gives, 
+check-seeded-docs: ## Guard: every page docs/restact-seed.json seeds exists under docs/ with the title its heading gives
 	python3 scripts/check-seeded-docs.py
 
 .PHONY: check-seeded-docs-selftest
-check-seeded-docs-selftest: ## Contract test for check-seeded-docs: a missing page, an extra row, a missing row, a drifted title, an entry that reads another file, a page with no heading and a page listed twice each fail
+check-seeded-docs-selftest: ## Contract test for check-seeded-docs: a missing page, a drifted title, an entry that reads another file, a page with no heading and a page listed twice each fail
 	./scripts/check-seeded-docs-selftest.sh
 
 .PHONY: check-cli-buildinfo

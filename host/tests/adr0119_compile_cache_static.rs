@@ -468,6 +468,11 @@ struct Exempt {
 
 const LOCK_EXEMPT: &[Exempt] = &[
     Exempt {
+        file: "no_builtin_site.rs",
+        reason: "every spawn's cwd is an empty tempdir, so no checkout runner is found and none boots",
+        proof: "cwd.path().join(\"docs\")",
+    },
+    Exempt {
         file: "adr0119_compile_cache_boot.rs",
         reason: "its runner-booting spawns name a private RESTACT_COMPILE_CACHE_DIR, and it measures a cold compile a shared lock would hide",
         proof: ".env_remove(\"XDG_CACHE_HOME\")",

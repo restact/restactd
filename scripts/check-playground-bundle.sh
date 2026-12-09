@@ -17,7 +17,7 @@ while IFS= read -r f; do
   esac
 done < <(find "$dir" -type f | LC_ALL=C sort)
 # A link could point a served path outside the directory.
-while IFS= read -r f; do bad=1; echo "check-playground-bundle: ${f#"$dir"/} is a symlink" >&2; done < <(find "$dir" -type l | LC_ALL=C sort)
+while IFS= read -r f; do bad=1; echo "check-playground-bundle: examples/playground/${f#"$dir"/} is a symlink" >&2; done < <(find "$dir" -type l | LC_ALL=C sort)
 [ "$bad" = 0 ] || exit 1
 for need in index.html play.js style.css; do
   [ -f "$dir/$need" ] || { echo "check-playground-bundle: examples/playground/$need is missing" >&2; exit 2; }

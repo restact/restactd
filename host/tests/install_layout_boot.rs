@@ -724,9 +724,9 @@ explicit_withdraw_rows! {
 
 const HELLO_JS: &str = r#"function invoke(i){ return "hello from the cwd"; }"#;
 
-/// A `site/examples` bundle in the cwd: `hello:greet` from `hello.js`.
-fn plant_site_examples(cwd: &Path) {
-    let dir = cwd.join("site/examples");
+/// An `examples` bundle in the cwd: `hello:greet` from `hello.js`.
+fn plant_examples_bundle(cwd: &Path) {
+    let dir = cwd.join("examples");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("hello.js"), HELLO_JS).unwrap();
     std::fs::write(
@@ -739,11 +739,11 @@ fn plant_site_examples(cwd: &Path) {
 #[test]
 fn case13_installed_mode_does_not_deploy_example_verbs_found_in_the_cwd() {
     // Unset RESTACT_SEED_DIRS seeds nothing in every layout (ADR-0193 D1). The runner is named
-    // explicitly so the cwd's `site/examples` is the only thing that differs from the controls.
+    // explicitly so the cwd's `examples` bundle is the only thing that differs from the controls.
     let js = require_runner!(js_runner_path, "RESTACT_REQUIRE_JS", "JavaScript");
     let prefix = Prefix::new(true, Some(&js), None);
     let cwd = new_cwd();
-    plant_site_examples(cwd.path());
+    plant_examples_bundle(cwd.path());
     let runner = prefix.share().join("runners/js_runner.wasm");
     let host = Host::start(&prefix.exe(), cwd.path(), &[("RESTACT_JS_RUNNER_WASM", runner.to_str().unwrap())]);
     assert!(host.languages().iter().any(|l| l == JS), "the tier is on, so the 404 is not for want of a runner");
@@ -758,8 +758,8 @@ fn case13_an_explicit_seed_dir_does_deploy_in_installed_mode() {
     let js = require_runner!(js_runner_path, "RESTACT_REQUIRE_JS", "JavaScript");
     let prefix = Prefix::new(true, Some(&js), None);
     let cwd = new_cwd();
-    plant_site_examples(cwd.path());
-    let bundle = cwd.path().join("site/examples");
+    plant_examples_bundle(cwd.path());
+    let bundle = cwd.path().join("examples");
     let runner = prefix.share().join("runners/js_runner.wasm");
     let host = Host::start(
         &prefix.exe(),
@@ -776,7 +776,7 @@ fn case13_control_checkout_mode_seeds_nothing_unset_and_resolves_a_relative_dir_
     let js = require_runner!(js_runner_path, "RESTACT_REQUIRE_JS", "JavaScript");
     let prefix = Prefix::new(false, None, None);
     let cwd = new_cwd();
-    plant_site_examples(cwd.path());
+    plant_examples_bundle(cwd.path());
     let unset = Host::start(&prefix.exe(), cwd.path(), &[("RESTACT_JS_RUNNER_WASM", js.to_str().unwrap())]);
     let (code, _) = unset.get("/v1/hello:greet");
     assert_eq!(code, 404, "checkout mode no longer seeds from the cwd on its own; stderr:\n{}", unset.stderr_text());
@@ -784,7 +784,7 @@ fn case13_control_checkout_mode_seeds_nothing_unset_and_resolves_a_relative_dir_
     let rel = Host::start(
         &prefix.exe(),
         cwd.path(),
-        &[("RESTACT_SEED_DIRS", "site/examples"), ("RESTACT_JS_RUNNER_WASM", js.to_str().unwrap())],
+        &[("RESTACT_SEED_DIRS", "examples"), ("RESTACT_JS_RUNNER_WASM", js.to_str().unwrap())],
     );
     let (code, _) = rel.get("/v1/hello:greet");
     assert_eq!(code, 200, "a relative seed dir resolves against the working directory; stderr:\n{}", rel.stderr_text());
@@ -874,7 +874,7 @@ fn audit_installed_mode_never_takes_seeds_from_the_cwd() {
     let data = private_tempdir::private_tempdir();
     seed_counters_claim_installed(&prefix, data.path());
 
-    // A cwd that DOES hold byte-identical example sources at the checkout-default location.
+    // A cwd that DOES hold byte-identical example sources and manifest at the checkout's own bundle location (`examples/`).
     let cwd = new_cwd();
     let dst = cwd.path().join("examples");
     let scripts = dst.join("playground/examples");

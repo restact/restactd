@@ -10230,7 +10230,7 @@ fn js_state() -> Option<Arc<AppState>> {
     }
     let st = fresh_state();
     crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
-    crate::tests::test_support::seed_bundles(&st, &["examples"]);
+    crate::tests::test_support::seed_playground_scripts(&st);
     Some(st)
 }
 
@@ -12029,7 +12029,7 @@ fn py_state() -> Option<Arc<AppState>> {
     }
     let st = fresh_state();
     crate::bootstrap::bootstrap_py_runner(&st, artifact(PY_RUNNER).to_str().unwrap());
-    crate::tests::test_support::seed_bundles(&st, &["examples"]);
+    crate::tests::test_support::seed_playground_scripts(&st);
     Some(st)
 }
 

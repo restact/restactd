@@ -7,7 +7,7 @@
 // would still break out into executable JS). These tests pin both so a careless
 // edit can't silently reopen the stored-XSS sink.
 //
-// Run: node --test site/play.test.mjs   (or `make js-test`).
+// Run: node --test examples/playground/play.test.mjs   (or `make js-test`).
 
 import { test } from "node:test";
 import assert from "node:assert";
