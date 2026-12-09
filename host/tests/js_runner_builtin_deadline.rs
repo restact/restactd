@@ -220,8 +220,13 @@ fn hot_with_floor(name: &str, body: &str, floor: u64) {
 /// `hot_with_floor`, with the ceiling optional: a cell whose loop is over it before the site is called (the call's
 /// allocation, which no poll charges: #1490) asserts the floor and the run to the fuel limit only.
 fn hot_checked(name: &str, body: &str, floor: u64, ceiling: bool) {
+    hot_checked_with_fuel(name, body, floor, ceiling, FUEL);
+}
+
+/// `hot_checked` with the fuel limit given, for a loop whose tick is so dear that the default limit leaves too few reads.
+fn hot_checked_with_fuel(name: &str, body: &str, floor: u64, ceiling: bool, fuel: u64) {
     let Some(sh) = shared() else { return };
-    let r = run(sh, &format!("function invoke(i){{ {WARMUP}log('hot'); {body} }}"), None);
+    let r = run_with_fuel(sh, &format!("function invoke(i){{ {WARMUP}log('hot'); {body} }}"), None, None, fuel);
     assert!(r.marker.is_some(), "{name}: the log('hot') marker never fired ({})", r.outcome);
     assert!(
         matches!(r.outcome, Outcome::OutOfFuel),
@@ -281,6 +286,10 @@ fn hot_after_setup_under(name: &str, setup: &str, body: &str, ceiling: u64) {
     }
     let gap = gaps.iter().max().copied().unwrap_or(0);
     eprintln!("gaps {name}: min {} max {gap} over {} reads", gaps.iter().min().copied().unwrap_or(0), r.reads.len());
+    let mut top = gaps.clone();
+    top.sort_unstable_by(|a, b| b.cmp(a));
+    top.truncate(5);
+    eprintln!("gaps {name}: largest {top:?}, {} over the ceiling", gaps.iter().filter(|g| **g > ceiling).count());
     assert!(
         gap <= ceiling,
         "{name}: max gap {gap} fuel between clock reads exceeds {ceiling} ({} reads, {})",
@@ -1300,7 +1309,6 @@ floor_only_cases! {
     iterator_includes_tiny_in_a_loop => "for (;;) { [1].values().includes(2); }";
     iterator_drop_tiny_in_a_loop => "for (;;) { [1, 2, 3].values().drop(1).next(); }";
     iterator_sum_precise_tiny_in_a_loop => "for (;;) { Math.sumPrecise([1, 2]); }";
-    set_union_tiny_in_a_loop => "for (;;) { new Set([1]).union(new Set([2])); }";
     set_is_disjoint_from_setlike_tiny_in_a_loop => "var o = { size: 0, has() {}, keys: () => [1].values() }; for (;;) { new Set([1]).isDisjointFrom(o); }";
     regexp_replace_delete_tiny_in_a_loop => "for (;;) { 'ab'.replace(/a/g, ''); }";
     regexp_back_reference_tiny_in_a_loop => "for (;;) { /(a)\\1/.test('aa'); }";
@@ -1312,11 +1320,8 @@ floor_only_cases! {
     substitution_named_group_tiny_in_a_loop => "for (;;) { 'x'.replace(/(?<a>x)/, '$<a>'); }";
     substitution_unterminated_named_group_tiny_in_a_loop => "for (;;) { 'x'.replace(/(?<a>x)/, '$<'); }";
     substitution_per_match_tiny_in_a_loop => "for (;;) { 'aa'.replace(/a(b)?/g, '$1$&'); }";
-    json_stringify_replacer_array_tiny_in_a_loop => "var o = { a: 1 }, k = ['a']; for (;;) { JSON.stringify(o, k); }";
     proxy_own_keys_tiny_in_a_loop => "var p = new Proxy({}, { ownKeys: () => ['a', 'b'] }); for (;;) { Reflect.ownKeys(p); }";
     proxy_own_keys_invariant_tiny_in_a_loop => "var p = new Proxy(Object.preventExtensions({ a: 1 }), { ownKeys: () => ['a'] }); for (;;) { Reflect.ownKeys(p); }";
-    typedarray_slice_tiny_in_a_loop => "var u = new Uint8Array(4); for (;;) { u.slice(); }";
-    arraybuffer_slice_tiny_in_a_loop => "var b = new ArrayBuffer(4); for (;;) { b.slice(1); }";
     arraybuffer_transfer_tiny_in_a_loop => "var b = new ArrayBuffer(4); for (;;) { b = b.transfer(); }";
     decode_uri_tiny_in_a_loop => "for (;;) { decodeURI('%41'); }";
 }
@@ -1796,13 +1801,6 @@ floor_cases! {
     string_raw_tiny_in_a_loop => "var t = { raw: ['a', 'b', 'c'] }; for (;;) { String.raw(t, 1, 2); }";
     typedarray_join_tiny_in_a_loop => "var u = new Uint8Array(4); for (;;) { u.join(); }";
     typedarray_slice_species_tiny_in_a_loop => "var u = new Uint8Array(4); u.constructor = { [Symbol.species]: function (n) { return new Float64Array(n); } }; for (;;) { u.slice(); }";
-}
-
-// The call's own allocation (a JSON string, a typed array) is over the ceiling before the site is called: the floor is what a
-// charge at the site could break.
-floor_only_cases! {
-    json_stringify_tiny_object_in_a_loop => "var o = { a: 1, b: 2 }; for (;;) { JSON.stringify(o); }";
-    json_stringify_tiny_object_with_replacer_array_in_a_loop => "var o = { a: 1, b: 2, c: 3 }, k = ['a', 'c']; for (;;) { JSON.stringify(o, k); }";
 }
 
 /// A deadline cell whose operands are built before the marker: the build is interpreted code, and its own clock reads
@@ -2461,4 +2459,123 @@ fn json_stringify_output_with_indent_and_replacer_is_unchanged() {
     let body = r#"return 'ok:' + JSON.stringify({ a: 'x"y', b: ['z'] }, null, 2).replace(/\n/g, '|') + JSON.stringify({ a: 'p', b: 'q' }, ['b']) + JSON.stringify({ a: 'p' }, function (k, v) { return typeof v === 'string' ? v + '"' : v; });"#;
     let a = json_answer("indent and replacer", body);
     assert_one_of("indent and replacer", &a, &[r#"ok:{|  "a": "x\"y",|  "b": [|    "z"|  ]|}{"b":"q"}{"a":"p\""}"#]);
+}
+
+// Fixed work per call (restactd#2046, ADR-0182 D3): a loop of one builtin on a tiny input spends two units an iteration,
+// so the gap between two clock reads is 5,000 times the iteration's fuel unless the builtin's own fixed work is charged.
+// Each cell below must stay under MAX_GAP_FUEL and over the D3 floor.
+
+// Cells that held the floor only, on the view that the call's own allocation put them over the ceiling. Each reads under it
+// on this build, or is over it until its site charges the fixed work, so each holds both.
+floor_cases! {
+    json_stringify_replacer_array_tiny_in_a_loop => "var o = { a: 1 }, k = ['a']; for (;;) { JSON.stringify(o, k); }";
+    set_union_tiny_in_a_loop => "for (;;) { new Set([1]).union(new Set([2])); }";
+    typedarray_slice_tiny_in_a_loop => "var u = new Uint8Array(4); for (;;) { u.slice(); }";
+    arraybuffer_slice_tiny_in_a_loop => "var b = new ArrayBuffer(4); for (;;) { b.slice(1); }";
+    json_stringify_tiny_object_in_a_loop => "var o = { a: 1, b: 2 }; for (;;) { JSON.stringify(o); }";
+    json_stringify_tiny_object_with_replacer_array_in_a_loop => "var o = { a: 1, b: 2, c: 3 }, k = ['a', 'c']; for (;;) { JSON.stringify(o, k); }";
+}
+
+// One cell per family the generated sweep found over the ceiling, in its cheapest form.
+floor_cases! {
+    new_function_constructor_tiny_in_a_loop => "for (;;) { new Function('return 1'); }";
+    direct_eval_of_a_tiny_source_in_a_loop => "for (;;) { eval('1'); }";
+    throw_and_catch_an_error_in_a_loop => "for (;;) { try { throw new Error('x'); } catch (e) {} }";
+    new_error_tiny_in_a_loop => "for (;;) { new Error('x'); }";
+    error_stack_read_in_a_loop => "for (;;) { new Error('x').stack; }";
+    new_regexp_tiny_in_a_loop => "for (;;) { new RegExp('a'); }";
+    date_to_iso_string_tiny_in_a_loop => "for (;;) { new Date(0).toISOString(); }";
+    object_define_property_tiny_in_a_loop => "var o = {}; for (;;) { Object.defineProperty(o, 'x', { value: 1, configurable: true }); }";
+    promise_resolve_tiny_in_a_loop => "for (;;) { Promise.resolve(1); }";
+    number_to_string_of_a_double_in_a_loop => "var d = 1.5; for (;;) { d.toString(); }";
+    json_stringify_of_a_number_literal_in_a_loop => "for (;;) { JSON.stringify(1); }";
+    object_keys_of_two_in_a_loop => "var o = { a: 1, b: 2 }; for (;;) { Object.keys(o); }";
+    object_entries_of_two_in_a_loop => "var o = { a: 1, b: 2 }; for (;;) { Object.entries(o); }";
+    new_typed_array_tiny_in_a_loop => "for (;;) { new Uint8Array(4); }";
+    function_bind_tiny_in_a_loop => "var f = function () {}; for (;;) { f.bind(null); }";
+    object_freeze_tiny_in_a_loop => "var o = { a: 1 }; for (;;) { Object.freeze(o); }";
+    reflect_own_keys_of_two_in_a_loop => "var o = { a: 1, b: 2 }; for (;;) { Reflect.ownKeys(o); }";
+    date_parse_iso_in_a_loop => "for (;;) { Date.parse('2020-01-01T00:00:00Z'); }";
+    object_spread_of_two_in_a_loop => "var o = { a: 1, b: 2 }; for (;;) { ({ ...o }); }";
+    parse_float_tiny_in_a_loop => "for (;;) { parseFloat('3.14'); }";
+    template_literal_with_a_number_in_a_loop => "var k = 7; for (;;) { `a${k}b`; }";
+    json_stringify_of_a_one_member_object_literal_in_a_loop => "var o = { a: 1 }; for (;;) { JSON.stringify(o); }";
+    set_union_of_one_element_sets_in_a_loop => "var s = new Set([1]), t = new Set([2]); for (;;) { s.union(t); }";
+    object_assign_of_one_member_in_a_loop => "var o = { a: 1 }; for (;;) { Object.assign({}, o); }";
+    array_spread_of_three_in_a_loop => "var a = [1, 2, 3]; for (;;) { [...a]; }";
+    number_to_fixed_in_a_loop => "var d = 1.5; for (;;) { d.toFixed(2); }";
+    new_map_empty_in_a_loop => "for (;;) { new Map(); }";
+}
+
+// The ways into a cost centre that a charge at the native-call boundary would miss: no call at all (the exception label,
+// an opcode, a conversion), a call that is not made from the script, and a per-frame term.
+floor_cases! {
+    throw_a_primitive_in_a_loop => "for (;;) { try { throw 1; } catch (e) {} }";
+    engine_made_type_error_in_a_loop => "var n = null; for (;;) { try { n.x; } catch (e) {} }";
+    capture_stack_trace_in_a_loop => "var o = {}; for (;;) { Error.captureStackTrace(o); }";
+    indirect_eval_of_a_tiny_source_in_a_loop => "for (;;) { (0, eval)('1'); }";
+    template_literal_with_a_double_in_a_loop => "var d = 1.5; for (;;) { `${d}`; }";
+    error_built_in_a_deep_stack_in_a_loop => "Error.stackTraceLimit = 64; function f(n) { return n ? f(n - 1) : new Error('x'); } for (;;) { f(60); }";
+}
+
+// The cheapest form of each charged site: a charge above its least fuel takes the loop under the D3 floor, and a charge
+// taken for work not done shows the same way.
+floor_cases! {
+    eval_of_a_number_in_a_loop => "for (;;) { eval(1); }";
+    integer_to_string_in_a_loop => "var k = 7; for (;;) { k.toString(); }";
+}
+
+// The cheapest forms whose loop is over the ceiling until their site charges its fixed work: the floor is what an
+// over-charge breaks, and the family cells above hold the ceiling.
+floor_only_cases! {
+    error_with_no_stack_trace_in_a_loop => "Error.stackTraceLimit = 0; for (;;) { new Error('x'); }";
+    object_keys_of_an_empty_object_in_a_loop => "var o = {}; for (;;) { Object.keys(o); }";
+    string_add_short_in_a_loop => "var a = 'a', b = 'b'; for (;;) { a + b; }";
+}
+
+// A tick of this loop is over 100M fuel, so the default fuel limit leaves under ten reads to check the floor against.
+#[test]
+fn new_function_with_no_source_in_a_loop() {
+    hot_checked_with_fuel("new_function_with_no_source_in_a_loop", "for (;;) { new Function(); }", D3_FLOOR, false, 3 * FUEL);
+}
+
+// Shapes named in the comments of restactd#2046.
+floor_cases! {
+    json_stringify_empty_literal_in_a_loop => "for (;;) { JSON.stringify({}); }";
+    json_stringify_empty_literal_with_indent_2_in_a_loop => "for (;;) { JSON.stringify({}, null, 2); }";
+    json_stringify_empty_literal_with_indent_10_in_a_loop => "for (;;) { JSON.stringify({}, null, 10); }";
+    json_stringify_a_date_in_a_loop => "var d = new Date(0); for (;;) { JSON.stringify(d); }";
+    json_stringify_a_date_with_indent_in_a_loop => "var d = new Date(0); for (;;) { JSON.stringify(d, null, 2); }";
+    json_stringify_nested_objects_with_indent_in_a_loop => "var o = { a: { b: { c: 1 } } }; for (;;) { JSON.stringify(o, null, 2); }";
+}
+
+hot_setup_cases! {
+    equal_distinct_8m_strings_compared_in_a_loop => "var a = 'a'.repeat(8000000), b = 'a'.repeat(8000000);", "for (;;) { a === b; }";
+    fresh_27_character_property_keys_in_a_loop => "var o = { a: 1 }, p = 'abcdefghijklmnopqrstuvwxyz';", "for (var i = 0; ; i++) { o[p + (i & 7)]; }";
+    fresh_6_character_property_keys_in_a_loop => "var o = { a: 1 }, p = 'abcde';", "for (var i = 0; ; i++) { o[p + (i & 7)]; }";
+}
+
+// A loop of one stringify of an integer-keyed object stays under the ceiling at every key count, not only at 60,000: the
+// free of the key array at the end of each call is a tail that reads over it at nearby counts.
+#[test]
+fn json_stringify_integer_keys_from_50k_to_70k_in_a_loop() {
+    let Some(sh) = shared() else { return };
+    let mut over = Vec::new();
+    for n in (50_000..=70_000).step_by(1000) {
+        let script = format!(
+            "function invoke(i){{ {WARMUP}var o = {{}}; for (var k = 0; k < {n}; k++) o[k] = 1; log('hot'); for (;;) {{ JSON.stringify(o); }} }}"
+        );
+        let r = run_with_fuel(sh, &script, None, None, FUEL / 2);
+        assert!(r.marker.is_some(), "{n} keys: the log('hot') marker never fired ({})", r.outcome);
+        let mut gaps = steady_gaps(&r);
+        if let Some(last) = r.reads.last() {
+            gaps.push(*last);
+        }
+        let gap = gaps.iter().max().copied().unwrap_or(0);
+        eprintln!("gaps json_stringify_{n}_integer_keys: max {gap} over {} reads", r.reads.len());
+        if gap > MAX_GAP_FUEL {
+            over.push(format!("{n} keys: {gap}"));
+        }
+    }
+    assert!(over.is_empty(), "key counts over {MAX_GAP_FUEL} fuel between clock reads: {}", over.join(", "));
 }

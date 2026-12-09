@@ -83,7 +83,7 @@ fn builtin_cases(n: usize) -> Vec<(String, String, String, String)> {
     let two = format!("var x = 'a'.repeat({n}), a = [x, 'c'].join(''), b = [x, 'b'].join('');");
     let two_ropes = format!("var x = 'a'.repeat({n}), a = x + 'c', b = x + 'b';");
     let s = format!("var s = 'a'.repeat({n});");
-    vec![
+    let mut rows = vec![
         c("fast_indexof", &arr, "a.indexOf(2)"),
         c("fast_lastindexof", &arr, "a.lastIndexOf(2)"),
         c("fast_includes", &arr, "a.includes(2)"),
@@ -249,7 +249,18 @@ fn builtin_cases(n: usize) -> Vec<(String, String, String, String)> {
         c("apply_holey", &format!("var f = function () {{ return arguments.length; }}, a = new Array({m});", m = n.min(60000)), "Reflect.apply(f, null, a)"),
         c("apply_arraylike", &format!("var f = function () {{ return arguments.length; }}, a = {{ length: {m} }};", m = n.min(60000)), "f.apply(null, a)"),
         c("spread_call_dense", &format!("var f = function () {{ return arguments.length; }}, a = Array({m}).fill(1);", m = n.min(60000)), "f(...a)"),
-    ]
+    ];
+    // Fixed work of a call on a tiny input (restactd#2046): the size does not move these, so one row each.
+    if n == SIZES[0] {
+        rows.extend([
+            c("new_function", "", "new Function('return 1')"),
+            c("new_error", "", "new Error('x')"),
+            c("json_stringify_number", "", "JSON.stringify(1)"),
+            c("number_to_string_double", "var d = 1.5;", "d.toString()"),
+            c("object_keys_tiny", "var o = { a: 1, b: 2 };", "Object.keys(o)"),
+        ]);
+    }
+    rows
 }
 
 /// Interpreter-only scripts, with `N` the iteration count. No patched builtin runs, so the fuel of the extra
