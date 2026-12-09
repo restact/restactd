@@ -12,7 +12,7 @@ independent of which builtin swallows what.
 
 The runtime keeps two flags. heap_refused is set by the first refused allocation, and by no script. js_calloc_rt,
 js_malloc_rt and js_realloc_rt are the only doors to the allocator, so they set it where a request is refused, which
-covers a refusal the engine itself ignores (an optional table resize) as well as the ones it reports. stopping is the
+covers a refusal the engine itself ignores (a function's length property) as well as the ones it reports. stopping is the
 stack overflow's forced poll of 0033 generalised: a stack overflow or a refusal sets it, and it zeroes every
 context's poll counter so the next poll reaches the embedder's handler. The embedder reads the refusal through
 JS_HasHeapRefused, defined in quickjs.c and declared in no header, as it reads JS_HasStackOverflowed. Both last for
@@ -34,6 +34,17 @@ skips the handler:
 - build_backtrace treats every error as uncatchable, so building one runs no Error.prepareStackTrace and no
   Error.stackTraceLimit coercion.
 
+Where an opcode itself ignores a refused allocation, the straight-line bytecode up to the next poll can still run, but it
+can make no call, run no loop and enter no handler, because every one of those polls or checks the flag, and the answer
+is 507 whatever the script returns. The opcode-level sites are js_function_set_properties (the length and name of a new
+function), js_closure (its prototype), js_op_define_class (the length of a class constructor), build_for_in_iterator
+(the keys of a for-in enumerator) and js_dynamic_import (the job enqueue of import()). The other sites that ignore a
+refusal run inside a native call, which returns through js_stopped_result: the job enqueues of fulfill_or_reject_promise,
+js_promise_resolve_function_call and perform_promise_then, map_hash_resize in map_add_record, the shrink in
+string_buffer_end, add_property in convert_fast_array_to_array, and the property defines of an error object in
+JS_MakeError2, build_backtrace and js_error_constructor. The two hash tables an opcode grows, the atom table and the
+shape table, grow before the atom or shape exists, so a refused growth fails the opcode that asked for it.
+
 A stack overflow alone keeps the behaviour of 0033: its error is uncatchable and its poll reaches the handler, and
 no other site reads the overflow, so an embedder that reads the error after an overflow sees the RangeError.
 
@@ -46,11 +57,11 @@ only when the counter has run out.
 Upstream: none yet
 License: MIT
 ---
- quickjs.c | 125 ++++++++++++++++++++++++++++++++++++++++++++++++++------------
- 1 file changed, 101 insertions(+), 24 deletions(-)
+ quickjs.c | 135 +++++++++++++++++++++++++++++++++++++++++++-----------
+ 1 file changed, 108 insertions(+), 27 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index a75ca37..91c851d 100644
+index 71a6212..cc68be4 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -385,6 +385,8 @@ struct JSRuntime {
@@ -62,7 +73,7 @@ index a75ca37..91c851d 100644
      /* true if inside build_backtrace, to avoid recursing */
      bool in_build_stack_trace;
      /* true if inside JS_FreeRuntime */
-@@ -2044,6 +2046,57 @@ static void js_arena_free_all(JSRuntime *rt)
+@@ -2044,6 +2046,53 @@ static void js_arena_free_all(JSRuntime *rt)
      }
  }
  
@@ -80,11 +91,8 @@ index a75ca37..91c851d 100644
 +    }
 +}
 +
-+/* An allocation was refused, by the limit or by the allocator. Every request of the engine comes through js_calloc_rt,
-+   js_malloc_rt or js_realloc_rt, so this sees refusals the engine ignores as well as the ones it reports. From then on no
-+   script runs, whatever the embedder's handler says: the next poll, the return of a native call and the entry of a catch
-+   or finally handler end the call (js_stopped_result, __js_poll_interrupts, the exception label of JS_CallInternal). A
-+   builtin that took the error and went on would otherwise run the script in the state the failed allocation left. */
++/* An allocation was refused. Every request comes through js_calloc_rt, js_malloc_rt or js_realloc_rt, so this sees
++   refusals the engine ignores too; from here no script runs, whatever the embedder's handler says (ADR-0179 D9). */
 +static no_inline void *js_alloc_refused(JSRuntime *rt)
 +{
 +    if (!rt->heap_refused) {
@@ -101,9 +109,8 @@ index a75ca37..91c851d 100644
 +    return rt->heap_refused;
 +}
 +
-+/* Not declared in quickjs.h. For an embedder that serves another call on a runtime that stopped: the refusal or
-+   overflow ended the previous call, and the next one starts clean. The restactd runner serves one call per runtime
-+   and never calls it; its tests do. */
++/* Not declared in quickjs.h. Starts the next call on a runtime that stopped; the runner serves one call per runtime and
++   never calls it, its tests do (ADR-0179 D9). */
 +void JS_ResetStopping(JSRuntime *rt)
 +{
 +    struct list_head *el;
@@ -120,7 +127,7 @@ index a75ca37..91c851d 100644
  void *js_calloc_rt(JSRuntime *rt, size_t count, size_t size)
  {
      void *ptr;
-@@ -2054,16 +2107,16 @@ void *js_calloc_rt(JSRuntime *rt, size_t count, size_t size)
+@@ -2054,16 +2103,16 @@ void *js_calloc_rt(JSRuntime *rt, size_t count, size_t size)
  
      if (size > 0)
          if (unlikely(count != (count * size) / size))
@@ -140,7 +147,7 @@ index a75ca37..91c851d 100644
  
      s->malloc_count++;
      s->malloc_size += js_arena_usable_size(rt, ptr) + MALLOC_OVERHEAD;
-@@ -2082,11 +2135,11 @@ void *js_malloc_rt(JSRuntime *rt, size_t size)
+@@ -2082,11 +2131,11 @@ void *js_malloc_rt(JSRuntime *rt, size_t size)
      s = &rt->malloc_state;
      /* When malloc_limit is 0 (unlimited), malloc_limit - 1 will be SIZE_MAX. */
      if (unlikely(s->malloc_size + size > s->malloc_limit - 1))
@@ -154,7 +161,7 @@ index a75ca37..91c851d 100644
  
      s->malloc_count++;
      s->malloc_size += js_arena_usable_size(rt, ptr) + MALLOC_OVERHEAD;
-@@ -2129,11 +2182,11 @@ void *js_realloc_rt(JSRuntime *rt, void *ptr, size_t size)
+@@ -2129,11 +2178,11 @@ void *js_realloc_rt(JSRuntime *rt, void *ptr, size_t size)
      s = &rt->malloc_state;
      /* When malloc_limit is 0 (unlimited), malloc_limit - 1 will be SIZE_MAX. */
      if (s->malloc_size + size - old_size > s->malloc_limit - 1)
@@ -168,7 +175,44 @@ index a75ca37..91c851d 100644
  
      s->malloc_size += js_arena_usable_size(rt, ptr) - old_size;
      return ptr;
-@@ -8906,7 +8959,8 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
+@@ -4087,6 +4136,14 @@ static inline __attribute__((always_inline)) JSAtom __JS_NewAtomCore(JSRuntime *
+         }
+     }
+ 
++    /* Grow the hash table before the atom exists: a refused growth fails this atom, so the opcode that asked for it
++       stops. Ignoring it let straight-line bytecode run after the refusal (ADR-0179 D9). */
++    if (atom_type != JS_ATOM_TYPE_SYMBOL && unlikely(rt->atom_count + 1 >= rt->atom_count_resize)) {
++        if (JS_ResizeAtomHash(rt, rt->atom_hash_size * 2))
++            goto fail;
++        h1 = h & (rt->atom_hash_size - 1);
++    }
++
+     if (str) {
+         if (str->atom_type == 0 && str->kind == JS_STRING_KIND_NORMAL) {
+             p = str;
+@@ -4142,8 +4199,6 @@ static inline __attribute__((always_inline)) JSAtom __JS_NewAtomCore(JSRuntime *
+     if (atom_type != JS_ATOM_TYPE_SYMBOL) {
+         p->hash_next = rt->atom_hash[h1];
+         rt->atom_hash[h1] = i;
+-        if (unlikely(rt->atom_count >= rt->atom_count_resize))
+-            JS_ResizeAtomHash(rt, rt->atom_hash_size * 2);
+     }
+ 
+     //    JS_DumpAtoms(rt);
+@@ -6371,7 +6426,11 @@ static no_inline JSShape *js_new_shape2(JSContext *ctx, JSObject *proto,
+ 
+     /* resize the shape hash table if necessary */
+     if (2 * (rt->shape_hash_count + 1) > rt->shape_hash_size) {
+-        resize_shape_hash(rt, rt->shape_hash_bits + 1);
++        /* a refused growth fails the shape: ignoring it let the opcode run on (ADR-0179 D9) */
++        if (resize_shape_hash(rt, rt->shape_hash_bits + 1)) {
++            JS_ThrowOutOfMemory(ctx);
++            return NULL;
++        }
+     }
+ 
+     sh = js_new_shape_nohash(ctx, proto, hash_size, prop_size);
+@@ -8904,7 +8963,8 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
      // An uncatchable error (an interrupt) must not run script while it is
      // built or propagates: no Error.stackTraceLimit coercion, no
      // Error.prepareStackTrace. The backtrace is formatted natively instead.
@@ -178,7 +222,7 @@ index a75ca37..91c851d 100644
  
      // Save exception because conversion to double may fail.
      saved_exception = rt->current_exception;
-@@ -9296,13 +9350,10 @@ static JSValue JS_ThrowStackOverflow(JSContext *ctx)
+@@ -9294,13 +9354,10 @@ static JSValue JS_ThrowStackOverflow(JSContext *ctx)
         uncatchable, marked before its backtrace is built so that building it
         runs no script (see JS_ThrowInterrupted). A few builtins (the Promise
         constructor, a thenable lookup) catch any exception whatever its mark,
@@ -195,7 +239,7 @@ index a75ca37..91c851d 100644
      obj = JS_MakeError2(ctx, JS_RANGE_ERROR, false,
                          "Maximum call stack size exceeded");
      if (unlikely(JS_IsException(obj))) {
-@@ -9456,17 +9507,36 @@ static bool js_exception_was_missing(JSContext *ctx)
+@@ -9454,17 +9511,34 @@ static bool js_exception_was_missing(JSContext *ctx)
  static no_inline __exception int __js_poll_interrupts(JSContext *ctx)
  {
      JSRuntime *rt = ctx->rt;
@@ -217,10 +261,8 @@ index a75ca37..91c851d 100644
      return 0;
  }
  
-+/* A native call returned after a refused allocation: what it returned is dropped for the uncatchable error. A builtin that
-+   took the exception of a script callback (the Promise constructor, Reflect.defineProperty, the prepareStackTrace hook of
-+   a new Error) would otherwise hand control back to the script that made the call. Out of line, so the check at the two
-+   call sites is a load and a branch. */
++/* A native call returned after a refused allocation: its result is dropped for the uncatchable error, since a builtin that
++   swallowed the refusal would hand control back to the script (ADR-0179 D9). Out of line to keep the call sites small. */
 +static no_inline JSValue js_stopped_result(JSContext *ctx, JSValue ret)
 +{
 +    if (!JS_IsException(ret)) {
@@ -234,7 +276,7 @@ index a75ca37..91c851d 100644
  static inline __exception int js_poll_interrupts(JSContext *ctx)
  {
      if (unlikely(--ctx->interrupt_counter <= 0)) {
-@@ -19630,8 +19700,10 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+@@ -19628,8 +19702,10 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
          not_a_function:
              return JS_ThrowTypeErrorNotAFunction(caller_ctx);
          }
@@ -247,7 +289,7 @@ index a75ca37..91c851d 100644
      }
      b = p->u.func.function_bytecode;
  
-@@ -22461,8 +22533,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+@@ -22459,8 +22535,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
          build_backtrace(ctx, rt->current_exception, JS_UNDEFINED,
                          NULL, 0, 0, 0);
      }
@@ -260,7 +302,7 @@ index a75ca37..91c851d 100644
              JSValue val = *--sp;
              JS_FreeValue(ctx, val);
              if (JS_VALUE_GET_TAG(val) == JS_TAG_CATCH_OFFSET) {
-@@ -22619,8 +22694,10 @@ static JSValue JS_CallConstructorInternal(JSContext *ctx,
+@@ -22617,8 +22696,10 @@ static JSValue JS_CallConstructorInternal(JSContext *ctx,
          not_a_function:
              return JS_ThrowTypeErrorNotAFunction(ctx);
          }
@@ -273,7 +315,7 @@ index a75ca37..91c851d 100644
      }
  
      b = p->u.func.function_bytecode;
-@@ -52887,7 +52964,7 @@ int lre_check_timeout(void *opaque)
+@@ -52883,7 +52964,7 @@ int lre_check_timeout(void *opaque)
      JSContext *ctx = opaque;
      JSRuntime *rt = ctx->rt;
      return (rt->interrupt_handler &&
@@ -282,7 +324,7 @@ index a75ca37..91c851d 100644
  }
  
  /* A regexp match's steps (a loop iteration or backtrack, 100 to 400 fuel) are 2 to the unit on the context counter, so
-@@ -52900,9 +52977,9 @@ static int js_regexp_charge(void *opaque, int steps)
+@@ -52896,9 +52977,9 @@ static int js_regexp_charge(void *opaque, int steps)
      ctx->interrupt_counter -= steps >> 1;
      if (ctx->interrupt_counter > 0)
          return 0;
@@ -296,3 +338,4 @@ index a75ca37..91c851d 100644
  void *lre_realloc(void *opaque, void *ptr, size_t size)
 -- 
 2.56.1
+

@@ -2061,11 +2061,8 @@ static no_inline void js_stop_script(JSRuntime *rt)
     }
 }
 
-/* An allocation was refused, by the limit or by the allocator. Every request of the engine comes through js_calloc_rt,
-   js_malloc_rt or js_realloc_rt, so this sees refusals the engine ignores as well as the ones it reports. From then on no
-   script runs, whatever the embedder's handler says: the next poll, the return of a native call and the entry of a catch
-   or finally handler end the call (js_stopped_result, __js_poll_interrupts, the exception label of JS_CallInternal). A
-   builtin that took the error and went on would otherwise run the script in the state the failed allocation left. */
+/* An allocation was refused. Every request comes through js_calloc_rt, js_malloc_rt or js_realloc_rt, so this sees
+   refusals the engine ignores too; from here no script runs, whatever the embedder's handler says (ADR-0179 D9). */
 static no_inline void *js_alloc_refused(JSRuntime *rt)
 {
     if (!rt->heap_refused) {
@@ -2082,9 +2079,8 @@ bool JS_HasHeapRefused(JSRuntime *rt)
     return rt->heap_refused;
 }
 
-/* Not declared in quickjs.h. For an embedder that serves another call on a runtime that stopped: the refusal or
-   overflow ended the previous call, and the next one starts clean. The restactd runner serves one call per runtime
-   and never calls it; its tests do. */
+/* Not declared in quickjs.h. Starts the next call on a runtime that stopped; the runner serves one call per runtime and
+   never calls it, its tests do (ADR-0179 D9). */
 void JS_ResetStopping(JSRuntime *rt)
 {
     struct list_head *el;
@@ -4144,6 +4140,14 @@ static inline __attribute__((always_inline)) JSAtom __JS_NewAtomCore(JSRuntime *
         }
     }
 
+    /* Grow the hash table before the atom exists: a refused growth fails this atom, so the opcode that asked for it
+       stops. Ignoring it let straight-line bytecode run after the refusal (ADR-0179 D9). */
+    if (atom_type != JS_ATOM_TYPE_SYMBOL && unlikely(rt->atom_count + 1 >= rt->atom_count_resize)) {
+        if (JS_ResizeAtomHash(rt, rt->atom_hash_size * 2))
+            goto fail;
+        h1 = h & (rt->atom_hash_size - 1);
+    }
+
     if (str) {
         if (str->atom_type == 0 && str->kind == JS_STRING_KIND_NORMAL) {
             p = str;
@@ -4199,8 +4203,6 @@ static inline __attribute__((always_inline)) JSAtom __JS_NewAtomCore(JSRuntime *
     if (atom_type != JS_ATOM_TYPE_SYMBOL) {
         p->hash_next = rt->atom_hash[h1];
         rt->atom_hash[h1] = i;
-        if (unlikely(rt->atom_count >= rt->atom_count_resize))
-            JS_ResizeAtomHash(rt, rt->atom_hash_size * 2);
     }
 
     //    JS_DumpAtoms(rt);
@@ -6428,7 +6430,11 @@ static no_inline JSShape *js_new_shape2(JSContext *ctx, JSObject *proto,
 
     /* resize the shape hash table if necessary */
     if (2 * (rt->shape_hash_count + 1) > rt->shape_hash_size) {
-        resize_shape_hash(rt, rt->shape_hash_bits + 1);
+        /* a refused growth fails the shape: ignoring it let the opcode run on (ADR-0179 D9) */
+        if (resize_shape_hash(rt, rt->shape_hash_bits + 1)) {
+            JS_ThrowOutOfMemory(ctx);
+            return NULL;
+        }
     }
 
     sh = js_new_shape_nohash(ctx, proto, hash_size, prop_size);
@@ -9534,10 +9540,8 @@ static no_inline __exception int __js_poll_interrupts(JSContext *ctx)
     return 0;
 }
 
-/* A native call returned after a refused allocation: what it returned is dropped for the uncatchable error. A builtin that
-   took the exception of a script callback (the Promise constructor, Reflect.defineProperty, the prepareStackTrace hook of
-   a new Error) would otherwise hand control back to the script that made the call. Out of line, so the check at the two
-   call sites is a load and a branch. */
+/* A native call returned after a refused allocation: its result is dropped for the uncatchable error, since a builtin that
+   swallowed the refusal would hand control back to the script (ADR-0179 D9). Out of line to keep the call sites small. */
 static no_inline JSValue js_stopped_result(JSContext *ctx, JSValue ret)
 {
     if (!JS_IsException(ret)) {

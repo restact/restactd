@@ -214,9 +214,10 @@ const STACK_LIMIT_DETAIL: &str = "script stack limit exceeded";
 /// still needs a host with no fuel to bring its own wall-clock bound. `max_ticks` is at most
 /// `MAX_INTERRUPT_TICKS`; an embedder lowers it through `RESTACT_JS_MAX_TICKS` (see `tick_cap`).
 /// A stack overflow or a refused allocation is handled the same way without a trip: the engine remembers it
-/// (`stack_overflowed`, `heap_refused`), stops the script from then on (at every poll, when a native call
-/// returns and at the entry of a catch or finally clause), the handler stops it at each poll and counts those calls
-/// toward the backstop, and `run_mode` reports `memory-limit` instead of `cpu-budget`.
+/// (`stack_overflowed`, `heap_refused`) and the handler stops the script at each poll. After a refusal the engine
+/// ends the call itself (at every poll, when a native call returns and at the entry of a catch or finally clause), so
+/// those calls are not counted; after an overflow the handler counts them toward the backstop, since the overflow
+/// error alone stops nothing a builtin swallows. `run_mode` reports `memory-limit` instead of `cpu-budget`.
 fn new_runtime(max_ticks: u32, heap: usize) -> Result<(Runtime, Rc<Cell<bool>>, heap::Record), InvocationError> {
     // The counting allocator owns the heap cap (< the host's 32 MiB memory limiter, so this one
     // bites) and records a refusal; `set_memory_limit` would refuse first and leave no record.
@@ -240,11 +241,14 @@ fn new_runtime(max_ticks: u32, heap: usize) -> Result<(Runtime, Rc<Cell<bool>>, 
         core::hint::black_box(std::time::Instant::now());
         // After an overflow or a refusal the engine polls at every call and backward branch, and this stops the
         // script before a tick is counted: neither is a trip, so a swallow on a host with a small cap still ends
-        // `memory-limit` (`run_mode`). The calls count toward the backstop, with its own allowance.
+        // `memory-limit` (`run_mode`). Only an overflow's calls count toward the backstop: after a refusal the engine
+        // ends every call itself, however many disposers or handlers a script has queued (ADR-0179 D9).
         if stopping_in_engine() {
-            after_overflow += 1;
-            if after_overflow > OVERFLOW_BACKSTOP_CALLS {
-                backstop();
+            if stack_overflowed_in_engine() {
+                after_overflow += 1;
+                if after_overflow > OVERFLOW_BACKSTOP_CALLS {
+                    backstop();
+                }
             }
             return true;
         }
@@ -292,6 +296,13 @@ fn stopping_in_engine() -> bool {
     let rt = ENGINE.with(|e| e.get());
     // SAFETY: a non-null pointer is the runtime that owns the calling handler, alive until `EngineGuard` clears it.
     !rt.is_null() && unsafe { JS_HasStackOverflowed(rt) || JS_HasHeapRefused(rt) }
+}
+
+/// Whether the engine raised its stack overflow in the registered runtime.
+fn stack_overflowed_in_engine() -> bool {
+    let rt = ENGINE.with(|e| e.get());
+    // SAFETY: as in `stopping_in_engine`.
+    !rt.is_null() && unsafe { JS_HasStackOverflowed(rt) }
 }
 
 /// Registers `ctx`'s runtime for the handler; clears it again on drop.
