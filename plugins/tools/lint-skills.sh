@@ -194,6 +194,9 @@ fi
 # --- MCP bootstrap decision-logic fixture test (M5) ---------------------------
 "$REPO_ROOT/plugins/tools/test-restact-bootstrap.sh" || FAILURES=$((FAILURES + 1))
 
+# --- the bearer goes only to references under the base URL ---------------------
+"$REPO_ROOT/plugins/tools/test-watch-operation.sh" || FAILURES=$((FAILURES + 1))
+
 # --- .mcp.json runs the bootstrap with the `mcp` subcommand --------------------
 MCP_JSON="$REPO_ROOT/plugins/restact-client/.mcp.json"
 if command -v python3 >/dev/null 2>&1; then
