@@ -11,7 +11,7 @@ the hash of its old characters, and an equal string got a second atom.
 A script reaches it with plain string and property operations and no
 capability: two property names that compare equal then name two
 properties, so a read, a write or an in test through one is not seen
-through the other, and the same trick can create a second "length" atom.
+through the other.
 JS_ConcatString2 now copies when the left operand is an atom.
 
 Backported from quickjs-ng/quickjs 5da8258da (quickjs-ng#1929), without
@@ -23,7 +23,7 @@ License: MIT
  1 file changed, 3 insertions(+), 1 deletion(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 6b46624..428d2ea 100644
+index 9acccc3..269ee88 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -5726,7 +5726,9 @@ static JSValue JS_ConcatString2(JSContext *ctx, JSValue op1, JSValue op2)

@@ -9185,10 +9185,12 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
 #define JS_POLL_FUEL_JSON_QUOTE_WIDE 130 /* and of wide text (125) */
 #define JS_POLL_FUEL_JSON_ESCAPE   45 /* a character written as \" or \\ or \n and the like, beside that (40 for 8-bit text, 45 for wide) */
 #define JS_POLL_FUEL_JSON_UNICODE 2000 /* a control character or a lone surrogate written as \uXXXX through snprintf, beside that (1,790 and 1,810 in one call, 2,040 in a loop of them) */
-#define JS_POLL_FUEL_JSON_QUOTE_FREE 4000 /* what the call, element and member charges already cover of a string's quoting: 650 fuel for its quotes and conversion and the first 29 characters */
+#define JS_POLL_FUEL_JSON_FREE_KEY 1600 /* what a member's charge (eight units) leaves unspent of the quoting of its key and value: the member costs about 4,400 fuel and the characters 116 each */
+#define JS_POLL_FUEL_JSON_FREE_ELEMENT 4000 /* the same for a string element: its charge is eight units, the element about 2,300 fuel and the characters 116 each */
+#define JS_POLL_FUEL_JSON_FREE_TOP 1000 /* the same for the string a call is given: the call charge less the 6,100 fuel of JSON.stringify('abc') */
+#define JS_POLL_FUEL_JSON_REPLACER 1600 /* a replacer array, beside the call: its list, its length and the names it skips (760 fuel for the list; 10,300 in all for an empty list over {} against 9,600 without one) */
 #define JS_POLL_FUEL_JSON_WIDEN     45 /* a character of the output widened to 16 bits by a copy (43 measured) */
-#define JS_POLL_JSON_REALLOC_MAX 1048576 /* characters of the output a growth may copy in one stretch (JS_POLL_BULK_CHUNK, as a memmove is split), and the pieces a longer buffer is copied in */
-#define JS_POLL_JSON_WIDEN_MAX 16384 /* and a growth that widens the output, whose copy costs more a character, and the pieces it is made in */
+#define JS_POLL_JSON_WIDEN_MAX 16384 /* characters of the output widened per charge */
 #define JS_POLL_JSON_QUOTE_CHUNK (JS_INTERRUPT_POLL_INTERVAL >> 3) /* characters quoted per poll: the dearest costs 1,900 fuel, so a chunk stays near 0.5M */
 #define JS_POLL_APPEND_CHUNK    4096 /* characters of a replacement or a captured string copied per poll */
 #define JS_POLL_COPY_SHIFT         3 /* characters copied by a builtin that appends: 8 to the work of one scanned (about 1 fuel each) */
@@ -15662,55 +15664,59 @@ static JSValue JS_ToStringCheckObject(JSContext *ctx, JSValueConst val)
     return JS_ToString(ctx, val);
 }
 
-/* string_buffer_realloc, with b made wide when asked, for a buffer that may be long: a long one is copied to its new place a
-   piece at a time, charged and polled, where realloc copies it in one stretch. Returns -1 on an error or an interrupt (an
-   interrupt leaves b as it was). */
-static no_inline int js_json_buffer_reserve(JSContext *ctx, StringBuffer *b, int new_len, int wide)
+/* string_buffer_widen, with the conversion made in pieces, each charged and polled: it runs backwards in the block the realloc
+   returned, so no second block is held (ADR-0182 D9). On an interrupt b holds the half-converted block and is only freed. */
+static no_inline int js_json_widen(JSContext *ctx, StringBuffer *b, int new_len)
 {
     JSString *str;
+    int64_t copied;
     int new_size, i, k, n;
 
     if (b->error_status)
         return -1;
-    if (b->len <= ((wide && !b->is_wide_char) ? JS_POLL_JSON_WIDEN_MAX : JS_POLL_JSON_REALLOC_MAX))
-        return string_buffer_realloc(b, new_len, wide ? 0x100 : 0);
     if (new_len > JS_STRING_LEN_MAX) {
         JS_ThrowRangeError(ctx, "invalid string length");
         return string_buffer_set_error(b);
     }
     new_size = min_int(max_int(new_len, b->size * 3 / 2), JS_STRING_LEN_MAX);
-    wide |= b->is_wide_char;
-    str = js_alloc_string(ctx, new_size, wide);
+    copied = b->size;
+    str = js_realloc(ctx, b->str, sizeof(JSString) + ((size_t)new_size << 1));
     if (!str)
         return string_buffer_set_error(b);
-#ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
-    list_del(&str->link);
-#endif
-    if (b->is_wide_char == wide) {
-        if (js_memmove_chunks(ctx, str8(str), str8(b->str), (size_t)b->len << wide)) {
-            js_free(ctx, str);
-            return -1;
-        }
-    } else {
-        for (i = 0; i < b->len; i += n) {
-            n = b->len - i < JS_POLL_JSON_WIDEN_MAX ? b->len - i : JS_POLL_JSON_WIDEN_MAX;
-            for (k = 0; k < n; k++)
-                str16(str)[i + k] = str8(b->str)[i + k];
-            if (js_poll_work(ctx, (int64_t)n * JS_POLL_FUEL_JSON_WIDEN)) {
-                js_free(ctx, str);
-                return -1;
-            }
-        }
-    }
-    js_free(ctx, b->str);
     b->str = str;
+    if (copied >= JS_POLL_BULK_CHUNK && js_poll_work(ctx, copied * JS_POLL_FUEL_COPY))
+        return -1;
+    for (i = b->len; i > 0; i -= n) {
+        n = i < JS_POLL_JSON_WIDEN_MAX ? i : JS_POLL_JSON_WIDEN_MAX;
+        for (k = i; k-- > i - n; )
+            str16(str)[k] = str8(str)[k];
+        if (js_poll_work(ctx, (int64_t)n * JS_POLL_FUEL_JSON_WIDEN))
+            return -1;
+    }
+    b->is_wide_char = 1;
     b->size = new_size;
-    b->is_wide_char = wide;
     return 0;
 }
 
-/* Appends the quoted form of val to b, a chunk at a time, charged and polled. Returns -1 on an error or an interrupt. */
-static int js_json_append_quoted(JSContext *ctx, StringBuffer *b, JSValueConst val1)
+/* string_buffer_realloc, with b made wide when asked, and the copy it may make charged after it, once it is a megabyte: the debit
+   lands in the tick that holds the copy, so the gap between clock reads stays near a tick. The copy runs in one stretch, as
+   it does for every other string (ADR-0182 D9: a second block of the buffer's size held beside it would count against the
+   memory limit; restactd#1578). Returns -1 on an error or an interrupt. */
+static no_inline int js_json_buffer_reserve(JSContext *ctx, StringBuffer *b, int new_len, int wide)
+{
+    int64_t copied;
+
+    if (wide && !b->is_wide_char)
+        return js_json_widen(ctx, b, new_len);
+    copied = (int64_t)b->size << b->is_wide_char;
+    if (string_buffer_realloc(b, new_len, 0))
+        return -1;
+    return copied >= JS_POLL_BULK_CHUNK ? js_poll_work(ctx, copied * JS_POLL_FUEL_COPY) : 0;
+}
+
+/* Appends the quoted form of val to b, a chunk at a time, charged and polled, less free_fuel of the first chunk's charge (what the
+   caller's own charge leaves unspent of it). Returns -1 on an error or an interrupt. */
+static int js_json_append_quoted(JSContext *ctx, StringBuffer *b, JSValueConst val1, int64_t free_fuel)
 {
     JSValue val;
     JSString *p;
@@ -15724,7 +15730,8 @@ static int js_json_append_quoted(JSContext *ctx, StringBuffer *b, JSValueConst v
         return -1;
     p = JS_VALUE_GET_STRING(val);
 
-    /* Room for the whole string at once, so the buffer grows in one step (and past the longest string it throws). */
+    /* Room for the whole string's characters at once (past the longest string it throws); an escape makes more, and grows the
+       buffer again through the reserve, never through string_buffer_putc8's uncharged growth. */
     need = (int64_t)b->len + p->len + 2;
     if ((need > b->size || (p->is_wide_char && !b->is_wide_char)) &&
         js_json_buffer_reserve(ctx, b, need > JS_STRING_LEN_MAX ? JS_STRING_LEN_MAX + 1 : (int)need, p->is_wide_char))
@@ -15758,6 +15765,8 @@ again:
         case '\\':
         quote:
             extra += JS_POLL_FUEL_JSON_ESCAPE;
+            if (b->len + 6 + (p->len - i) > b->size && js_json_buffer_reserve(ctx, b, b->len + 6 + (p->len - i), 0))
+                goto fail;
             if (string_buffer_putc8(b, '\\'))
                 goto fail;
             if (string_buffer_putc8(b, c))
@@ -15766,6 +15775,8 @@ again:
         default:
             if (c < 32 || is_surrogate(c)) {
                 extra += JS_POLL_FUEL_JSON_UNICODE;
+                if (b->len + 6 + (p->len - i) > b->size && js_json_buffer_reserve(ctx, b, b->len + 6 + (p->len - i), 0))
+                    goto fail;
                 snprintf(buf, sizeof(buf), "\\u%04x", c);
                 if (string_buffer_write8(b, (uint8_t*)buf, 6))
                     goto fail;
@@ -15777,7 +15788,7 @@ again:
         }
     }
     if (js_poll_work(ctx, (int64_t)(i - i0) * (p->is_wide_char ? JS_POLL_FUEL_JSON_QUOTE_WIDE : JS_POLL_FUEL_JSON_QUOTE) +
-                     extra - (i0 == 0 ? JS_POLL_FUEL_JSON_QUOTE_FREE : 0)))
+                     extra - (i0 == 0 ? free_fuel : 0)))
         goto fail;
     if (i < p->len)
         goto again;
@@ -54358,6 +54369,7 @@ typedef struct JSONStringifyContext {
     JSValue gap;
     JSValue empty;
     StringBuffer *b;
+    int64_t string_free; /* fuel the charge of the site about to write a string value leaves unspent of its quoting */
 } JSONStringifyContext;
 
 static JSValue js_json_check(JSContext *ctx, JSONStringifyContext *jsc,
@@ -54549,6 +54561,7 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
                     goto exception;
                 if (JS_IsUndefined(v))
                     v = JS_NULL;
+                jsc->string_free = JS_POLL_FUEL_JSON_FREE_ELEMENT;
                 if (js_json_to_str(ctx, jsc, val, v, indent1))
                     goto exception;
             }
@@ -54587,12 +54600,13 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
                     if (has_content)
                         string_buffer_putc8(jsc->b, ',');
                     string_buffer_concat_value(jsc->b, sep);
-                    if (js_json_append_quoted(ctx, jsc->b, prop)) {
+                    if (js_json_append_quoted(ctx, jsc->b, prop, JS_POLL_FUEL_JSON_FREE_KEY)) {
                         JS_FreeValue(ctx, v);
                         goto exception;
                     }
                     string_buffer_putc8(jsc->b, ':');
                     string_buffer_concat_value(jsc->b, sep1);
+                    jsc->string_free = 0;
                     if (js_json_to_str(ctx, jsc, val, v, indent1))
                         goto exception;
                     has_content = true;
@@ -54624,7 +54638,7 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
     switch (JS_VALUE_GET_NORM_TAG(val)) {
     case JS_TAG_STRING:
     case JS_TAG_STRING_ROPE:
-        if (js_json_append_quoted(ctx, jsc->b, val))
+        if (js_json_append_quoted(ctx, jsc->b, val, jsc->string_free))
             goto exception;
         JS_FreeValue(ctx, val);
         return 0;
@@ -54673,6 +54687,7 @@ JSValue JS_JSONStringify(JSContext *ctx, JSValueConst obj,
     jsc->stack = JS_UNDEFINED;
     jsc->property_list = JS_UNDEFINED;
     jsc->gap = JS_UNDEFINED;
+    jsc->string_free = 0;
     jsc->b = &b_s;
     jsc->empty = js_empty_string(ctx->rt);
     ret = JS_UNDEFINED;
@@ -54689,6 +54704,8 @@ JSValue JS_JSONStringify(JSContext *ctx, JSValueConst obj,
         if (res < 0)
             goto exception;
         if (res) {
+            if (js_poll_work(ctx, JS_POLL_FUEL_JSON_REPLACER))
+                goto exception;
             /* XXX: enumeration is not fully correct */
             jsc->property_list = JS_NewArray(ctx);
             if (JS_IsException(jsc->property_list))
@@ -54786,6 +54803,7 @@ JSValue JS_JSONStringify(JSContext *ctx, JSValueConst obj,
         ret = JS_UNDEFINED;
         goto done1;
     }
+    jsc->string_free = JS_POLL_FUEL_JSON_FREE_TOP;
     if (js_json_to_str(ctx, jsc, wrapper, val, jsc->empty))
         goto exception;
 

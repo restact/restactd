@@ -259,6 +259,11 @@ fn hot_checked(name: &str, body: &str, floor: u64, ceiling: bool) {
 /// `hot`, for a victim whose build is interpreted code of its own: the build's gaps are the interpreter's, not the
 /// builtin's, so the ceiling and the floor are read from the reads after the `log('hot')` marker, with the build before it.
 fn hot_after_setup(name: &str, setup: &str, body: &str) {
+    hot_after_setup_under(name, setup, body, MAX_GAP_FUEL);
+}
+
+/// `hot_after_setup` with the ceiling given, for a cell that holds one stretch the engine copies in a single realloc (restactd#1578).
+fn hot_after_setup_under(name: &str, setup: &str, body: &str, ceiling: u64) {
     let Some(sh) = shared() else { return };
     let r = run(sh, &format!("function invoke(i){{ {WARMUP}{setup} log('hot'); {body} }}"), None);
     assert!(r.marker.is_some(), "{name}: the log('hot') marker never fired ({})", r.outcome);
@@ -274,14 +279,25 @@ fn hot_after_setup(name: &str, setup: &str, body: &str) {
     let gap = gaps.iter().max().copied().unwrap_or(0);
     eprintln!("gaps {name}: min {} max {gap} over {} reads", gaps.iter().min().copied().unwrap_or(0), r.reads.len());
     assert!(
-        gap <= MAX_GAP_FUEL,
-        "{name}: max gap {gap} fuel between clock reads exceeds {MAX_GAP_FUEL} ({} reads, {})",
+        gap <= ceiling,
+        "{name}: max gap {gap} fuel between clock reads exceeds {ceiling} ({} reads, {})",
         r.reads.len(),
         r.outcome
     );
     assert!(gaps.len() >= MIN_STEADY_GAPS, "{name}: only {} steady-state gaps, too few to check the floor", gaps.len());
     let low = gaps[..gaps.len() - 1].iter().min().copied().unwrap_or(0);
     assert!(low >= MIN_FUEL_PER_TICK, "{name}: a gap of {low} fuel between clock reads is under the {MIN_FUEL_PER_TICK} floor");
+}
+
+/// The ceiling of a cell that holds one realloc's copy of a buffer the size of the heap (restactd#1578): the copy is charged and
+/// polled before it, not split.
+const REALLOC_RESIDUAL_GAP_FUEL: u64 = 20_000_000;
+
+macro_rules! hot_setup_residual_cases {
+    ($($name:ident => $setup:expr, $body:expr;)*) => {$(
+        #[test]
+        fn $name() { hot_after_setup_under(stringify!($name), $setup, $body, REALLOC_RESIDUAL_GAP_FUEL); }
+    )*};
 }
 
 macro_rules! hot_setup_cases {
@@ -1268,7 +1284,6 @@ floor_only_cases! {
     substitution_unterminated_named_group_tiny_in_a_loop => "for (;;) { 'x'.replace(/(?<a>x)/, '$<'); }";
     substitution_per_match_tiny_in_a_loop => "for (;;) { 'aa'.replace(/a(b)?/g, '$1$&'); }";
     json_stringify_replacer_array_tiny_in_a_loop => "var o = { a: 1 }, k = ['a']; for (;;) { JSON.stringify(o, k); }";
-    json_stringify_empty_replacer_array_in_a_loop => "for (;;) { JSON.stringify({ a: 1 }, []); }";
     proxy_own_keys_tiny_in_a_loop => "var p = new Proxy({}, { ownKeys: () => ['a', 'b'] }); for (;;) { Reflect.ownKeys(p); }";
     proxy_own_keys_invariant_tiny_in_a_loop => "var p = new Proxy(Object.preventExtensions({ a: 1 }), { ownKeys: () => ['a'] }); for (;;) { Reflect.ownKeys(p); }";
     typedarray_slice_tiny_in_a_loop => "var u = new Uint8Array(4); for (;;) { u.slice(); }";
@@ -2232,8 +2247,6 @@ reentrancy_cases! {
 hot_setup_cases! {
     json_stringify_1mi_string_in_a_loop =>
         "var s = 'a'.repeat(1 << 20); s.charCodeAt(0);", "for (;;) { JSON.stringify(s); }";
-    json_stringify_array_of_four_1mi_strings_in_a_loop =>
-        "var s = 'a'.repeat(1 << 20), a = [s, s, s, s]; s.charCodeAt(0);", "for (;;) { JSON.stringify(a); }";
     json_stringify_256ki_quotes_needing_escapes_in_a_loop =>
         "var s = '\"'.repeat(1 << 18); s.charCodeAt(0);", "for (;;) { JSON.stringify(s); }";
     json_stringify_object_with_a_1mi_key_in_a_loop =>
@@ -2255,6 +2268,33 @@ hot_setup_cases! {
         "var s = 'a'.repeat(1 << 18) + String.fromCharCode(256); s.charCodeAt(0);", "for (;;) { JSON.stringify(s); }";
     json_stringify_array_of_four_256ki_strings_and_a_wide_one_in_a_loop =>
         "var s = 'a'.repeat(1 << 18), a = [s, s, s, s, String.fromCharCode(256)]; s.charCodeAt(0);", "for (;;) { JSON.stringify(a); }";
+    // Escapes make the output longer than the string: the buffer grows at the escape, charged and polled, not at an uncharged append.
+    json_stringify_4mi_quotes_in_a_loop =>
+        "var s = '\"'.repeat(1 << 22); s.charCodeAt(0);", "for (;;) { JSON.stringify(s); }";
+    json_stringify_3mi_text_then_1mi_quotes_in_a_loop =>
+        "var s = 'a'.repeat(3 << 20) + '\"'.repeat(1 << 20); s.charCodeAt(0);", "for (;;) { JSON.stringify(s); }";
+    json_stringify_1_5mi_control_characters_in_a_loop =>
+        "var s = String.fromCharCode(1).repeat(3 << 19); s.charCodeAt(0);", "for (;;) { JSON.stringify(s); }";
+    // A member's key and value are charged together: its fixed cost is covered once, not once for each.
+    json_stringify_5000_members_of_36_character_keys_and_37_character_values_in_a_loop =>
+        "var o = {}, v = 'v'.repeat(37); for (var k = 0; k < 5000; k++) o['k' + String(k).padStart(35, '0')] = v;", "for (;;) { JSON.stringify(o); }";
+    json_stringify_5000_members_of_36_character_keys_and_37_character_values_with_indent_in_a_loop =>
+        "var o = {}, v = 'v'.repeat(37); for (var k = 0; k < 5000; k++) o['k' + String(k).padStart(35, '0')] = v;", "for (;;) { JSON.stringify(o, null, 2); }";
+    json_stringify_5000_members_of_16_character_keys_and_37_character_values_in_a_loop =>
+        "var o = {}, v = 'v'.repeat(37); for (var k = 0; k < 5000; k++) o['k' + String(k).padStart(15, '0')] = v;", "for (;;) { JSON.stringify(o); }";
+    json_stringify_5000_members_of_20_character_keys_and_3_character_values_in_a_loop =>
+        "var o = {}; for (var k = 0; k < 5000; k++) o['k' + String(k).padStart(19, '0')] = 'abc';", "for (;;) { JSON.stringify(o); }";
+    json_stringify_array_of_5000_strings_of_37_characters_in_a_loop =>
+        "var a = []; for (var k = 0; k < 5000; k++) a.push('v'.repeat(37));", "for (;;) { JSON.stringify(a); }";
+    json_stringify_37_character_string_in_a_loop =>
+        "var s = 'v'.repeat(37);", "for (;;) { JSON.stringify(s); }";
+}
+
+// A growing buffer of a few MiB is copied by one realloc, as before the patch (a block held beside it would count against the
+// memory limit, ADR-0182 D9): the stretch of restactd#1578, so this cell holds under twice the ceiling.
+hot_setup_residual_cases! {
+    json_stringify_array_of_four_1mi_strings_in_a_loop =>
+        "var s = 'a'.repeat(1 << 20), a = [s, s, s, s]; s.charCodeAt(0);", "for (;;) { JSON.stringify(a); }";
 }
 
 // A call on a tiny input is charged for the work it does, never more (ADR-0182 D4), so a loop of them reaches the ceiling
@@ -2266,6 +2306,7 @@ floor_cases! {
     json_stringify_empty_object_in_a_loop => "var o = {}; for (;;) { JSON.stringify(o); }";
     json_stringify_empty_array_in_a_loop => "var o = []; for (;;) { JSON.stringify(o); }";
     json_stringify_undefined_in_a_loop => "for (;;) { JSON.stringify(undefined); }";
+    json_stringify_empty_replacer_array_in_a_loop => "for (;;) { JSON.stringify({ a: 1 }, []); }";
 }
 
 // The charge must not change what is written: each answer is the exact text the engine wrote before it. Answers are
@@ -2274,6 +2315,19 @@ const VIS: &str = r#"function vis(t) { return t.replace(/[^ -~]/g, function (c) 
 
 fn json_answer(name: &str, body: &str) -> String {
     script_answer(name, &format!("{VIS}{body}"))
+}
+
+// ADR-0182 D9: the output buffer is counted by its growth, so an output that fits the 24 MiB heap without the patch (16,000
+// strings of 1 KiB, 16.4M characters) still does, and no later change moves that boundary down unseen.
+#[test]
+fn json_stringify_array_of_16000_strings_of_1ki_fits_the_heap() {
+    let Some(sh) = shared() else { return };
+    let body = r#"function invoke(i){ try { var a = Array(16000).fill('x'.repeat(1024)); return 'ok:' + JSON.stringify(a).length; } catch (e) { return 'threw:' + e.name + ':' + e.message; } }"#;
+    // About 2G fuel of quoting: more than the harness's safety net.
+    let r = run_with_fuel(sh, body, None, None, 8 * FUEL);
+    assert!(matches!(&r.outcome, Outcome::Other(s) if s.starts_with("returned Result(Ok(")), "the call did not return a value: {}", r.answer);
+    let answer: String = r.answer.split("U8(").skip(1).filter_map(|s| s.split(')').next()?.parse::<u8>().ok()).map(char::from).collect();
+    assert_eq!(answer, "ok:16432001", "16000 strings of 1 KiB");
 }
 
 #[test]
