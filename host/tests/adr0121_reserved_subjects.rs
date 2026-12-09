@@ -139,10 +139,6 @@ impl Host {
         self.req("PUT", path, bearer, hs, Some(r#"{"k":"v"}"#))
     }
 
-    fn stderr(&self) -> String {
-        text(&self.err)
-    }
-
     /// Stop the host and read its stderr to EOF. EOF follows every line the host wrote, so a check that
     /// a line is absent cannot be ahead of the reader thread.
     fn stopped_stderr(&mut self) -> String {
@@ -350,16 +346,15 @@ fn rxs_mcp_facet_refuses_a_reserved_header_subject() {
 #[test]
 fn rxs_logs_name_the_rule_class_and_never_the_subject() {
     let mut h = Host::start(false, &trusted_env(&[("RESTACT_RESERVED_SUBJECT_PREFIXES", "agent:")]));
-    let boot = h.stderr();
-    assert!(
-        boot.lines().any(|l| l.contains("agent:") && l.to_lowercase().contains("reserved")),
-        "the boot output must state the reserved prefixes:\n{boot}"
-    );
     let _ = h.put("/v1/rxs/log1", None, &[(HDR, "agent:wsmarker:slugmarker")]);
     let _ = h.put("/v1/rxs/log2", None, &[(HDR, "repo:colonmarker/r")]);
     let _ = h.put("/v1/rxs/log3", None, &[(HDR, "alice whitemarker")]);
     // A refusal is logged while the request is handled, before its answer, so each line is in the pipe by now.
     let log = h.stopped_stderr();
+    assert!(
+        log.lines().any(|l| l.contains("agent:") && l.to_lowercase().contains("reserved")),
+        "the boot output must state the reserved prefixes:\n{log}"
+    );
     let lines: Vec<&str> = log.lines().collect();
     let find = |class: &str| lines.iter().find(|l| l.contains("refused") && l.contains(class)).copied();
     let rp = find("reserved-prefix").unwrap_or_else(|| panic!("no refusal line with class reserved-prefix:\n{log}"));

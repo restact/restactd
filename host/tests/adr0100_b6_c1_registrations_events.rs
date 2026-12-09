@@ -886,7 +886,7 @@ fn b6c1_json_format_durable_persist_failure_is_a_warn_event_on_restact_events() 
 #[test]
 fn b6c1_restact_log_error_hides_the_warn_level_quota_line() {
     let runner = require_js_runner!();
-    let host = HostProc::start(
+    let mut host = HostProc::start(
         &runner,
         &[
             ("RESTACT_QUOTA_CALLS", "1"),
@@ -924,8 +924,7 @@ fn b6c1_restact_log_error_hides_the_warn_level_quota_line() {
         );
         std::thread::sleep(Duration::from_millis(100));
     }
-    host.settle();
-    let stderr = host.stderr_text();
+    let stderr = host.stopped_stderr();
     assert!(
         !stderr.contains("not fired: registrant 'anonymous' over quota"),
         "RESTACT_LOG=error must hide the WARN-level quota-exceeded line via a live EnvFilter; \

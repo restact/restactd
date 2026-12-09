@@ -114,8 +114,7 @@ impl Proc {
 
     /// Serve until the output carries every line in `wants` (bounded: a missing one is left for the
     /// caller's assertion to name), then stop the host and read both pipes to EOF. EOF follows every
-    /// line the host wrote, so a check that something is absent sees all of it, not what a reader
-    /// thread had picked up by some fixed delay after the boot line.
+    /// line the host wrote, so a check that something is absent sees all of it.
     fn stopped_output(&mut self, wants: &[&str]) -> String {
         let _ = self.serving_port();
         let end = Instant::now() + Duration::from_secs(30);
