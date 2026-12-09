@@ -1552,6 +1552,9 @@ static inline void js_debit_fixed_work(JSContext *ctx, int64_t fuel);
 #define JS_POLL_FUEL_FRAME       7000 /* a frame it formats as text (7,600 to 8,400 measured over 60 frames) */
 #define JS_POLL_FUEL_FRAME_SITE  3300 /* a frame it turns into a call site for Error.prepareStackTrace (3,540) */
 #define JS_POLL_FUEL_PC2LINE       25 /* a byte of a function's line table find_line_num reads (a call per statement, two bytes, 114 fuel) */
+#define JS_POLL_FUEL_NUMBER_TEXT_SPECIAL 700 /* js_dtoa2 of a zero, an Infinity or a NaN: d.toString() costs 1,753, 1,566 and 1,571 fuel, of which the call is about 820 */
+#define JS_POLL_FUEL_NUMBER_TEXT 1200 /* of any other double: toFixed(0) of 7 costs 2,173 fuel, toFixed(2) of 1e-300 2,283 and toString(16) of 1.5 3,244 */
+#define JS_POLL_FUEL_NUMBER_TEXT_CHAR 80 /* a character of the output in the shortest and fixed-digit formats of radix 10: 0.1 + 0.2 (19 characters) costs 4,886 fuel against 2,683 for 0.5 (3), 4,994 for 123456.789 (10) and 6,758 for 123456789012345680000 (21); the table below adds the exponent's */
 #define JS_POLL_FUEL_PARSE_FLOAT  800 /* parseFloat of a finite number: parseFloat('1') costs 1,829 fuel and parseFloat('3.14') 3,019, of which the native call is about 820 (Date.now() costs 818) */
 #define JS_POLL_FUEL_DATE_PARSE   400 /* Date.parse of a non-empty string, apart from its characters: Date.parse('-') costs 1,433 fuel, Date.parse('') 1,212 */
 #define JS_POLL_FUEL_DATE_PARSE_CHAR 80 /* a character of it, to the 127 it reads: 115 fuel a character for an ISO form (3,957 for 20 against 2,110 for 4) and 177 for text that is no date (10,236 for 40 characters against 4,572 for 8) */
@@ -9627,8 +9630,7 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
 #define JS_POLL_JSON_BYTES_PER_UNIT  8 /* bytes of JSON text scanned into tokens */
 #define JS_POLL_JSON_VALUE_BYTES    16 /* a JSON value, in bytes of text, when deciding to poll */
 #define JS_POLL_JSON_STRING_CHUNK 4096 /* bytes of one JSON token between polls (a string literal, a run of white space, digits or name characters, or the scan for an error's line): no value boundary falls inside one */
-#define JS_POLL_CONVERT_UNITS      16 /* making the string of a number (about 4k fuel for a double) */
-#define JS_POLL_CONVERT_EXP_SHIFT   2 /* a double's string costs one more unit per 4 binary exponents from 0 */
+#define JS_POLL_CONVERT_UNITS      16 /* making the string of a value that is no string, int or double, for the sort's comparison */
 #define JS_POLL_CHEAP_CHUNK_UNITS 24 /* a chunk of 32 iterations as cheap as 47 fuel each: a gather or write-back that moves nothing */
 #define JS_POLL_POSITIONS_SHIFT    1 /* string search: a position, apart from the characters it compares, is half a unit (30 to 95 fuel) */
 #define JS_POLL_CMP_WORK_SHIFT     2 /* string search: characters compared in a position's fast part, 4 to a unit (about 24 fuel each) */
@@ -9683,7 +9685,7 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
 #define JS_POLL_FUEL_RAW_SUBST   300 /* a substitution String.raw appends beside that (about 270) */
 #define JS_POLL_FUEL_JOIN_INT   1500 /* an element of an integer typed array that join reads, converts and appends (1,150 to 1,370 fuel measured) */
 #define JS_POLL_FUEL_JOIN_BIGINT 3200 /* the same for a BigInt64Array or BigUint64Array (2,770 measured) */
-#define JS_POLL_FUEL_JOIN_FLOAT  1500 /* and for a float array, apart from the text of a double (js_debit_number_text): 1,260 for a zero, 4,200 for a Float32 and 5,370 for a Float64 of 17 digits in all */
+#define JS_POLL_FUEL_JOIN_FLOAT   500 /* and for a float array, apart from the text of a double (js_debit_number_text): 1,260 for a zero, 4,200 for a Float32 and 5,370 for a Float64 of 17 digits in all */
 #define JS_POLL_FUEL_JOIN_LOCALE  500 /* toLocaleString, beside that (about 400) */
 #define JS_POLL_FUEL_JOIN_SEP      64 /* a separator that join appends for an element it does not read (a buffer resized under it) */
 #define JS_POLL_FUEL_NAMES_SCAN   185 /* a property of a shape, tested and counted by the name list (about 170 fuel) */
@@ -16112,16 +16114,49 @@ static JSValue js_bigint_to_string(JSContext *ctx, JSValueConst val)
 
 /*---- floating point number to string conversions ----*/
 
-/* Making the text of a double costs about 4k fuel, and more the further its binary exponent is from 0 (a denormal, 1e290
-   and 1e-200 cost 6x or more), so the exponent adds to the charge (a debit: no function gains an exit). Integers never
-   come here, and a sort's comparison charges nothing more for a double's string. */
-static inline void js_debit_number_text(JSContext *ctx, double d)
+/* What the digits of a double cost beyond the fixed part and its output, by the biased binary exponent (entry 0 for a
+   denormal, then one per 64 exponents from the smallest normal) and by whether the mantissa has one significant digit
+   (a power of 10 times a digit, cheap to make) or more. Each entry is 80% of the least fuel measured over the mantissas
+   of its class at 80 decimal exponents (shortest format), so a charge stays under the work. The cost depends on the
+   mantissa too, so the entries are not monotonic. */
+static const int32_t js_number_text_exp_fuel[2][33] = {
+  {
+    93500, 6600, 13600, 40300, 5500, 4500, 4000, 3300,
+    5700, 2700, 2400, 3300, 1400, 6300, 1000, 600,
+    400, 0, 300, 1000, 2100, 3500, 8600, 10500,
+    7200, 9600, 10900, 13800, 30700, 16800, 45300, 53800,
+    52200
+  }, {
+    82900, 44700, 38500, 32900, 29800, 27800, 23100, 25300,
+    16400, 20000, 13100, 8400, 8000, 8300, 4000, 2300,
+    2800, 0, 800, 4300, 7700, 8700, 11500, 13600,
+    17300, 22800, 25900, 28800, 52800, 41200, 70300, 51200,
+    62500
+  }
+};
+
+/* The text of a double. A zero, an Infinity or a NaN has no digits to make. Otherwise, in the shortest and fixed-digit
+   formats of radix 10, the digits cost with the output and with the exponent; the fixed-fraction format and the other
+   radixes cost far less at an extreme exponent, so they are charged the fixed part alone. A debit: no function gains an
+   exit. Integers never come here. */
+static inline void js_debit_number_text(JSContext *ctx, double d, int radix, int flags, const char *buf, int len)
 {
-    int e = d == 0 ? 0 : (int)((float64_as_uint64(d) >> 52) & 0x7ff) - 1023; /* a zero has no exponent to read */
-    int64_t units = JS_POLL_CONVERT_UNITS;
-    if (e < 1024) /* not an Infinity or a NaN, whose text is short */
-        units += (e < 0 ? -e : e) >> JS_POLL_CONVERT_EXP_SHIFT;
-    js_interrupt_debit_small(ctx, units);
+    int64_t fuel = JS_POLL_FUEL_NUMBER_TEXT_SPECIAL;
+    if (isfinite(d) && d != 0) {
+        fuel = JS_POLL_FUEL_NUMBER_TEXT;
+        if (radix == 10 && (flags & JS_DTOA_FORMAT_MASK) != JS_DTOA_FORMAT_FRAC) {
+            int be = (int)((float64_as_uint64(d) >> 52) & 0x7ff);
+            fuel += (int64_t)len * JS_POLL_FUEL_NUMBER_TEXT_CHAR;
+            /* within 64 of the exponent 0 the table adds almost nothing, and these are the doubles of a hot loop */
+            if ((unsigned)(be - 959) >= 128) {
+                int digits = 0; /* non-zero digits of the mantissa */
+                for (int i = 0; i < len && buf[i] != 'e'; i++)
+                    digits += buf[i] >= '1' && buf[i] <= '9';
+                fuel += js_number_text_exp_fuel[digits > 1][be == 0 ? 0 : ((be + 1) >> 6) + 1];
+            }
+        }
+    }
+    js_interrupt_debit_small(ctx, (fuel + JS_POLL_FUEL_PER_FIXED_UNIT - 1) / JS_POLL_FUEL_PER_FIXED_UNIT); /* under a tick: the largest is 80 * 128 + 70,300 + 1,200 */
 }
 
 static JSValue js_dtoa2(JSContext *ctx,
@@ -16144,7 +16179,7 @@ static JSValue js_dtoa2(JSContext *ctx,
         buf = static_buf;
     }
     len = js_dtoa(buf, d, radix, n_digits, flags, &dtoa_mem);
-    js_debit_number_text(ctx, d);
+    js_debit_number_text(ctx, d, radix, flags, buf, len);
     res = js_new_string8_len(ctx, buf, len);
     js_free(ctx, tmp_buf);
     return res;
