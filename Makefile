@@ -343,7 +343,7 @@ check-lanes: ## Self-test of the suite-lane manifest scripts/ci/lanes.txt: every
 	./scripts/ci/test-lanes.sh
 
 .PHONY: cpu-probe-test
-cpu-probe-test: ## Self-test of scripts/ci/cpu-probe.sh on a VM (fake /proc, no cgroup): CPU model, steal, iowait, load, image and tool versions; the cgroup fields stay where the files exist
+cpu-probe-test: ## Self-test of scripts/ci/cpu-probe.sh on a VM (fake /proc, a cgroup root with no cpu.max): CPU model, steal, iowait, load, image and tool versions; the cgroup fields stay where the files exist
 	./scripts/ci/test-cpu-probe.sh
 
 .PHONY: check-bare-wait check-bare-wait-selftest

@@ -290,10 +290,10 @@ or, with a reason, into the exclusion list in `scripts/ci/test-lanes.sh`.
 
 No suite stops its lane at the first failure; the step fails if any suite failed or did not run. Each
 suite's log is replayed in a collapsible group, cut to its first 200 and last 2,000 lines with a marker naming the
-elided count (the whole log stays in the lane directory, and goes in the `suite-lanes` artifact when the step fails), a failure adds an error
-annotation with its last `FAIL` lines, the step summary lists wall time and CPU-throttling per suite (steal time
-from `/proc/stat` where the cgroup has no CPU quota, no `cpu.max` or `max`, as on a hosted VM), and a `FAIL` line mentioning 408 or 504
-adds a warning (a likely sign that the host was starved of CPU). A failed or timed-out suite's line also carries
+elided count. The whole log stays in the lane directory, and goes in the `suite-lanes` artifact when the step fails.
+A failure adds an error annotation with its last `FAIL` lines. The step summary lists wall time per suite, with CPU
+throttling where the cgroup sets a CPU quota in `cpu.max`, and steal time from `/proc/stat` where it doesn't, as on
+a hosted VM. A `FAIL` line mentioning 408 or 504 adds a warning, a likely sign that the host was starved of CPU. A failed or timed-out suite's line also carries
 the runner's memory counters at that moment (the cgroup's `memory.max`, `memory.peak`, `oom` and `oom_kill`, and
 the node's pressure when readable), so a host the kernel killed shows as a rise in `oom_kill`; the job's start and
 end CPU probes (`scripts/ci/cpu-probe.sh`) print the same counters, and on a VM also the CPU model, `nproc`, load,

@@ -2,7 +2,7 @@
 # Self-test of scripts/ci/cpu-probe.sh on a hosted VM (restactd#2022): the cgroup root has cpu.stat but no cpu.max,
 # so the evidence that tells a slow VM from a real bug is CPU model, steal and iowait from /proc/stat, load, memory,
 # disk and the image and tool versions. CPU_PROBE_PROC (default /proc) and CPU_PROBE_CGROUP (default /sys/fs/cgroup) point the
-# probe at fake roots; CPU_PROBE_STATE (default under RUNNER_TEMP or TMPDIR) holds the counters of the previous call
+# probe at fake roots; CPU_PROBE_STATE (default under RUNNER_TEMP, else none) holds the counters of the previous call
 # so the second call prints the delta over the bracket. Offline; needs no host.
 set -u
 cd "$(dirname "$0")/../.." || exit 2

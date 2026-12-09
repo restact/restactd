@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # cpu-counters.sh: CPU time counters from /proc/stat, for the probe and the lanes summary. Source it.
-# A hosted VM has no cgroup cpu.stat, so steal (the hypervisor ran something else) and iowait are the evidence that
-# tells a slow VM from a real bug. CPU_PROBE_PROC points at another /proc (tests).
+# A hosted VM has no cgroup CPU quota (its cgroup root has cpu.stat but no cpu.max), so steal (the hypervisor ran
+# something else) and iowait are the evidence that tells a slow VM from a real bug. CPU_PROBE_PROC points at another /proc (tests).
 
 # cg_has_quota DIR: true when DIR/cpu.max names a CPU limit. The cgroup v2 root has cpu.stat but no cpu.max, so a
 # hosted VM (steps run in the root) has no quota and a pod with `max` has none either.

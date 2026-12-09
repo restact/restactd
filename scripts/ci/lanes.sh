@@ -212,7 +212,7 @@ for ((i=0; i<N; i++)); do
     else echo "--- $lab $res; last FAIL lines:"; printf '%s\n' "$fl"; fi
     # A FAIL line naming 408 or 504 is the restact#342 CPU-starvation signature.
     if printf '%s\n' "$fl" | grep -E 'FAIL' | grep -qE '(^|[^0-9])(408|504)([^0-9]|$)'; then
-      echo "::warning title=$lab::possible CPU-starvation 408/504 (restact#342): see the FAIL lines and the throttling column"
+      echo "::warning title=$lab::possible CPU-starvation 408/504 (restact#342): see the FAIL lines and the throttling or steal column"
     fi
   fi
 done
