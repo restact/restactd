@@ -5,9 +5,9 @@
 //! inside the verb section with the anchor held), so a later change of the apply cannot silently move them.
 //!
 //! Not covered here: the audit's acceptance of a seeded `$policy` (the audit still takes the old bootstrap's Seeds), and
-//! the openat2 fallback, which seed.rs pins at the Root level in both confinement modes (apply opens its roots itself). Direct calls of `Executor::prepare_source_trusted` are
-//! absent because the method does not exist yet; its backstop and its ProcessExecutor forwarding are pinned through the
-//! seed in source_validate_budget_tests.
+//! the openat2 fallback, which seed.rs pins at the Root level in both confinement modes (apply opens its roots itself).
+//! `Executor::prepare_source_trusted`'s backstop and its ProcessExecutor forwarding are pinned in
+//! source_validate_budget_tests, directly and through the seed.
 //!
 //! Run with `cargo test -p restactd --lib seed_apply`.
 #![allow(clippy::disallowed_methods)] // test code compiles fixtures directly (ADR-0119 D1 pins production code)

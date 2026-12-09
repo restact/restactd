@@ -935,6 +935,18 @@ impl WasmtimeExecutor {
         self.commit_deploy_with(route, source, prepared, opts, EdgeKinds::Record)
     }
 
+    /// [`Self::prepare_deploy`] for source a seed directory ships: validated under the fixed
+    /// `SEED_SOURCE_VALIDATE_WALL_MS` backstop, not the operator's upload window, so a slow node cannot
+    /// leave a seeded verb undeployed. The source is a file the operator mounted, never request content.
+    pub fn prepare_source_trusted(
+        &self,
+        route: &str,
+        source: &[u8],
+        opts: &DeployOptions,
+    ) -> std::result::Result<PreparedDeploy, DeployError> {
+        self.prepare_source(route, source, opts, None, super::frame::SEED_SOURCE_VALIDATE_WALL_MS)
+    }
+
     /// `deploy_source`, optionally bound to the runner a verb's own record already names
     /// (`bound`) instead of the tier's currently registered one. A policy-only rewrite of a
     /// running verb passes it, so the verb stays manageable on a tier that has been withdrawn;

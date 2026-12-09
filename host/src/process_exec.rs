@@ -1812,6 +1812,9 @@ impl Executor for ProcessExecutor {
     ) -> Result<DeployInfo, DeployError> {
         self.inner.deploy_source_trusted(route, source, opts)
     }
+    fn prepare_source_trusted(&self, route: &str, source: &[u8], opts: &DeployOptions) -> Result<crate::wasm_exec::PreparedDeploy, DeployError> {
+        self.inner.prepare_source_trusted(route, source, opts)
+    }
     fn withdraw_script_runtime(&self, media_type: &str) {
         self.inner.withdraw_script_runtime(media_type)
     }

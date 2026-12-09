@@ -135,6 +135,13 @@ pub(crate) trait Executor: Send + Sync {
         opts: &DeployOptions,
     ) -> Result<PreparedDeploy, DeployError>;
 
+    /// [`Self::prepare_deploy`] for source a seed directory ships (ADR-0193): the source check runs under the fixed
+    /// `SEED_SOURCE_VALIDATE_WALL_MS` backstop, not the operator's upload window, which bounds untrusted uploads
+    /// (ADR-0123). Default: the ordinary source preparation.
+    fn prepare_source_trusted(&self, route: &str, source: &[u8], opts: &DeployOptions) -> Result<PreparedDeploy, DeployError> {
+        self.prepare_deploy(route, source, false, opts)
+    }
+
     /// How a deploy gets its component without a wasm permit or a lock (ADR-0164 D4): `Some` when this
     /// executor compiles uploads in a compile child. The default compiles in the closure that prepares.
     fn deploy_compiler(&self) -> Option<crate::compile_cache::DeployCompiler> {

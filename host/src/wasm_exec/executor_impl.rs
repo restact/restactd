@@ -37,6 +37,9 @@ impl Executor for WasmtimeExecutor {
     ) -> std::result::Result<DeployInfo, DeployError> {
         WasmtimeExecutor::deploy_source_trusted(self, route, source, opts)
     }
+    fn prepare_source_trusted(&self, route: &str, source: &[u8], opts: &DeployOptions) -> std::result::Result<PreparedDeploy, DeployError> {
+        WasmtimeExecutor::prepare_source_trusted(self, route, source, opts)
+    }
     fn withdraw_script_runtime(&self, media_type: &str) {
         WasmtimeExecutor::withdraw_script_runtime(self, media_type)
     }

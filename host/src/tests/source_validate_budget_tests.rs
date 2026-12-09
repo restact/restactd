@@ -373,6 +373,23 @@ async fn trusted_seed_beats_the_window(store: Arc<dyn Store>, process_dir: Optio
     std::fs::write(bundle.path().join("restact-seed.json"), manifest.to_string()).expect("write the manifest");
     let exec = w.st.exec.clone();
     let upload_route = format!("trusted-upload:{}", t.name);
+    // Straight on the trait method: the trusted preparation beats the window, the ordinary one still meets it, and
+    // preparing registers nothing.
+    let direct = format!("trusted-direct-{}:big", t.name);
+    let (e3, o3, s3, r3) = (exec.clone(), opts(), src.clone(), direct.clone());
+    let (trusted, windowed) = tokio::task::spawn_blocking(move || {
+        (e3.prepare_source_trusted(&r3, &s3, &o3).map(|_| ()), e3.prepare_deploy(&r3, &s3, false, &o3).map(|_| ()))
+    })
+    .await
+    .expect("join");
+    assert!(trusted.is_ok(), "{label}/{}: prepare_source_trusted must pass under a {SHORT_WINDOW_MS} ms window: {:?}", t.name, trusted.err().map(|e| e.to_string()));
+    assert!(
+        matches!(windowed, Err(crate::wasm_exec::DeployError::ValidationTimeout)),
+        "{label}/{}: prepare_deploy must still meet the window, got {:?}",
+        t.name,
+        windowed.err().map(|e| e.to_string())
+    );
+    assert!(exec.verb_registration_at(&direct).is_none(), "{label}/{}: preparing registers nothing", t.name);
     // The seed prepares through the executor's trusted path (ADR-0123 as amended by ADR-0193), so the upload window does not bound it.
     let plan = crate::seed::plan(&crate::write_rules::WriteRules::from_state(&w.st), &[bundle.path().to_path_buf()]).expect("the bundle plans");
     let seeded = tokio::task::spawn_blocking({

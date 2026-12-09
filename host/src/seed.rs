@@ -1,16 +1,16 @@
 //! Startup seeding from operator directories (ADR-0193, restactd#2000). `RESTACT_SEED_DIRS` lists directories,
 //! each with a `restact-seed.json` manifest naming verbs and objects to write at boot, as the anonymous owner.
 //!
-//! This file is the plan: it parses and confines every manifest and file, checks every entry through the shared
-//! write rules, and writes nothing. Reading the environment makes it server-only (`SERVER_ONLY_SOURCES`): the
-//! variable is the serving parent's, never a worker's.
+//! The plan parses and confines every manifest and file, checks every entry through the shared write rules, and
+//! writes nothing. The apply then reads each file once more, checks it against the plan's hash and writes it through
+//! the same paths an HTTP deploy and a data-plane `PUT` take. Reading the environment makes this file server-only
+//! (`SERVER_ONLY_SOURCES`): the variable is the serving parent's, never a worker's.
 
-// The apply and the audit read what the plan holds beyond what planning itself uses; their entry points are in this file.
-#![allow(dead_code)]
-
+use crate::auth::Principal;
+use crate::management::GateDecision;
 use crate::policy::{Policy, Subject};
 use crate::store::{self, Attrs};
-use crate::wasm_exec::{DeployOptions, VerbKind};
+use crate::wasm_exec::{DeployError, DeployOptions, VerbKind};
 use crate::write_rules::{
     canonical_call_entry, check_description_len, check_members, check_produces_len, check_produces_media, Refusal, WriteRules,
 };
@@ -112,6 +112,8 @@ pub(crate) fn parse_dirs(raw: &OsStr) -> Result<Vec<PathBuf>, SeedError> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Confine {
     Beneath,
+    /// What a kernel without `openat2` falls back to; tests select it directly to pin that path.
+    #[cfg_attr(not(test), allow(dead_code))]
     Canonical,
 }
 
@@ -136,7 +138,9 @@ impl fmt::Display for ReadFailure {
 /// One seed directory, opened once: every file a manifest names is read through it and may not leave it.
 pub(crate) struct Root {
     path: PathBuf,
+    #[cfg(target_os = "linux")]
     dir: std::fs::File,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     confine: Confine,
     /// Whether the weaker open has been announced for this directory.
     warned: std::sync::atomic::AtomicBool,
@@ -149,8 +153,15 @@ impl Root {
 
     pub(crate) fn open_with(path: &Path, confine: Confine) -> std::io::Result<Self> {
         let path = std::fs::canonicalize(path)?;
+        #[cfg(target_os = "linux")]
         let dir = std::fs::File::open(&path)?;
-        Ok(Root { path, dir, confine, warned: std::sync::atomic::AtomicBool::new(false) })
+        Ok(Root {
+            path,
+            #[cfg(target_os = "linux")]
+            dir,
+            confine,
+            warned: std::sync::atomic::AtomicBool::new(false),
+        })
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -198,7 +209,6 @@ impl Root {
                 Err(e) => return Err(ReadFailure::Refused(format!("cannot be opened: {}", std::io::Error::from(e)))),
             }
         }
-        let _ = &self.dir;
         let canonical = match std::fs::canonicalize(self.path.join(rel)) {
             Ok(p) => p,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(ReadFailure::Missing),
@@ -291,6 +301,7 @@ pub(crate) struct TextMember {
 }
 
 impl SeedPlan {
+    #[cfg(test)]
     pub(crate) fn entry_count(&self) -> usize {
         self.dirs.iter().map(|d| d.entries.len()).sum()
     }
@@ -534,8 +545,11 @@ fn plan_object(rules: &WriteRules, root: &Root, f: &Fields, optional: bool, seen
         return Err(format!("member '{}' is null; a seed sets members and never removes one", field(name)));
     }
     let mut text = Vec::new();
-    // The executor caps the stored object at MAX_OBJECT_BYTES; a seed that cannot fit is refused at plan.
-    let mut held = serde_json::to_vec(&members.incoming).map_or(0, |v| v.len());
+    // The executor's cap counts member names, the owner a create stamps and the key count; a seed it would refuse is
+    // refused at plan, so boot never half-applies an object.
+    let owner = crate::auth::Principal::anonymous().label().to_string();
+    let mut sized = members.incoming.clone();
+    check_size(&sized, &owner)?;
     for (name, v) in f.object("text")?.unwrap_or(&empty) {
         let file = v.as_str().ok_or_else(|| format!("text member '{}' must name a file", field(name)))?;
         if name.is_empty() || crate::wasm_exec::props::is_reserved_property(name) {
@@ -554,18 +568,25 @@ fn plan_object(rules: &WriteRules, root: &Root, f: &Fields, optional: bool, seen
         if content.contains('\0') {
             return Err(format!("text file '{}' contains NUL", field(file)));
         }
-        held += content.len();
-        if held > crate::wasm_exec::MAX_OBJECT_BYTES {
-            return Err(format!("the object would hold {held} bytes; the limit is {}", crate::wasm_exec::MAX_OBJECT_BYTES));
-        }
         text.push(TextMember { name: name.clone(), file: file.to_string(), sha256: store::sha256_hex(content.as_bytes()) });
+        sized.insert(name.clone(), Value::String(content));
+        check_size(&sized, &owner)?;
     }
     Ok((optional, Body::Object(ObjectSeed { path: path.to_string(), members: members.incoming, text })))
+}
+
+fn check_size(attrs: &Attrs, owner: &str) -> Result<(), String> {
+    crate::wasm_exec::check_object_size_stamped(attrs, None, Some(owner)).map_err(|e| match e {
+        crate::wasm_exec::InvokeError::TooLarge(m) => format!("the object would hold more than it may: {m}"),
+        other => other.to_string(),
+    })
 }
 
 // ---- the audit's view --------------------------------------------------------------------------
 
 /// What the plan would write, in the shape the ancestry audit compares a store with (ADR-0193 D9).
+// The audit reads the plan through this once it takes its expectations from it.
+#[allow(dead_code)]
 pub(crate) struct Seeds {
     /// Object path to the members it is written with, text members resolved; in a coupled binding mode also the
     /// anchors a verb's backing object is created at, with no members.
@@ -577,6 +598,7 @@ pub(crate) struct Seeds {
     pub(crate) instances: BTreeMap<String, Vec<String>>,
 }
 
+#[allow(dead_code)]
 pub(crate) struct SeedVerb {
     pub(crate) opts: DeployOptions,
     pub(crate) media: &'static str,
@@ -586,6 +608,7 @@ pub(crate) struct SeedVerb {
 impl SeedPlan {
     /// The audit's expectations. A text file that has changed or cannot be read since the plan leaves its object out, so
     /// the object stays unmatched.
+    #[allow(dead_code)]
     pub(crate) fn seeds(&self, binding: crate::ObjectBinding) -> Seeds {
         let mut seeds = Seeds { objects: BTreeMap::new(), verbs: BTreeMap::new(), instances: BTreeMap::new() };
         for dir in &self.dirs {
@@ -634,41 +657,148 @@ fn resolve_object(root: &Root, o: &ObjectSeed) -> Option<Attrs> {
 
 // ---- the apply ---------------------------------------------------------------------------------
 
-const NOT_IMPLEMENTED: &str = "applying a seed is not implemented";
+/// Why an entry did not apply. `guest` marks text derived from the guest's own content (a compile or validation
+/// error echoes its identifiers), which rides the never-exported guest boot target (ADR-0100 rule 8, ADR-0193 D12).
+struct Failure {
+    reason: String,
+    guest: bool,
+}
+
+impl Failure {
+    fn new(reason: impl Into<String>) -> Self {
+        Failure { reason: reason.into(), guest: false }
+    }
+}
+
+enum Done {
+    Verb,
+    Object,
+    Skip(String),
+}
+
+/// What one directory's pass did, for its summary line.
+#[derive(Default)]
+struct Summary {
+    verbs: Vec<String>,
+    objects: usize,
+    skipped: usize,
+    failed: usize,
+}
 
 /// Apply the plan in order. A required entry's failure refuses; an optional one warns and the rest go on.
 pub(crate) fn apply(state: &AppState, plan: &SeedPlan) -> Result<(), SeedError> {
     for dir in &plan.dirs {
+        let dir_text = dir.root.display().to_string();
+        let root = Root::open(&dir.root).map_err(|e| e.to_string());
+        let mut summary = Summary::default();
         for e in &dir.entries {
-            let applied = match &e.body {
-                Body::Skipped(_) => continue,
-                Body::Verb(v) => apply_verb(state, dir, e, v),
-                Body::Object(o) => apply_object(state, dir, e, o),
+            let applied = match (&e.body, &root) {
+                (Body::Skipped(why), _) => Ok(Done::Skip(why.clone())),
+                (_, Err(why)) => Err(Failure::new(format!("the directory cannot be opened: {why}"))),
+                (Body::Verb(v), Ok(root)) => apply_verb(state, root, e, v),
+                (Body::Object(o), Ok(root)) => apply_object(state, root, o),
             };
-            if let Err(reason) = applied {
-                if !e.optional {
-                    return Err(SeedError::entry(&dir.root, e.index, &e.label, &reason));
+            match applied {
+                Ok(Done::Verb) => summary.verbs.push(e.label.clone()),
+                Ok(Done::Object) => summary.objects += 1,
+                Ok(Done::Skip(why)) => {
+                    summary.skipped += 1;
+                    warn_entry(dir, e, &why, false);
                 }
-                tracing::warn!(
-                    target: crate::telemetry::facade::TARGET_BOOT,
-                    "warning: seed: {}: entry {} ({}): {}",
-                    field(&dir.root.display().to_string()),
-                    e.index,
-                    field(&e.label),
-                    prose(&reason)
-                );
+                Err(f) => {
+                    if f.guest {
+                        warn_entry(dir, e, &f.reason, true);
+                    }
+                    if !e.optional {
+                        let reason = if f.guest { "its module was refused; the reason is on the restact.guest.boot log" } else { &f.reason };
+                        return Err(SeedError::entry(&dir.root, e.index, &e.label, reason));
+                    }
+                    summary.failed += 1;
+                    if !f.guest {
+                        warn_entry(dir, e, &f.reason, false);
+                    }
+                }
             }
         }
+        let verbs = if summary.verbs.is_empty() { "none".to_string() } else { summary.verbs.iter().map(|r| field(r).into_owned()).collect::<Vec<_>>().join(", ") };
+        println!("seed: {}: verbs {}; objects {}; skipped {}; failed {}", field(&dir_text), verbs, summary.objects, summary.skipped, summary.failed);
     }
     Ok(())
 }
 
-fn apply_verb(_state: &AppState, _dir: &DirPlan, _entry: &EntryPlan, _verb: &VerbSeed) -> Result<(), String> {
-    Err(NOT_IMPLEMENTED.into())
+fn warn_entry(dir: &DirPlan, e: &EntryPlan, reason: &str, guest: bool) {
+    let dir_text = dir.root.display().to_string();
+    let (d, label, why) = (field(&dir_text), field(&e.label), prose(reason));
+    if guest {
+        tracing::warn!(target: crate::telemetry::facade::TARGET_GUEST_BOOT, "warning: seed: {d}: entry {} ({label}): {why}", e.index);
+    } else {
+        tracing::warn!(target: crate::telemetry::facade::TARGET_BOOT, "warning: seed: {d}: entry {} ({label}): {why}", e.index);
+    }
 }
 
-fn apply_object(_state: &AppState, _dir: &DirPlan, _entry: &EntryPlan, _object: &ObjectSeed) -> Result<(), String> {
-    Err(NOT_IMPLEMENTED.into())
+/// The file's bytes, read again and held to the hash the plan took: what is hashed is what is deployed or written.
+fn read_planned(root: &Root, file: &str, cap: usize, sha256: &str) -> Result<Vec<u8>, Failure> {
+    let bytes = root.read(file, cap).map_err(|e| Failure::new(format!("'{}' changed during seeding: {e}", field(file))))?;
+    if store::sha256_hex(&bytes) != sha256 {
+        return Err(Failure::new(format!("'{}' changed during seeding", field(file))));
+    }
+    Ok(bytes)
+}
+
+/// A route is the seed's to write only when it is absent or the anonymous owner's, and no principal has written its
+/// code (ADR-0193 D7): a verb a tenant deployed, or whose code a tenant replaced, is the tenant's.
+fn check_owner(state: &AppState, route: &str) -> Result<(), Failure> {
+    let anonymous = Principal::anonymous();
+    let Some(reg) = state.exec.verb_registration_at(route) else { return Ok(()) };
+    let written_by_other = state.exec.verb_history(route).and_then(|r| r.deployed_by).is_some_and(|by| by != anonymous.label());
+    if reg.policy.owner != anonymous.label() || written_by_other {
+        return Err(Failure::new("route held by another owner"));
+    }
+    Ok(())
+}
+
+fn apply_verb(state: &AppState, root: &Root, e: &EntryPlan, v: &VerbSeed) -> Result<Done, Failure> {
+    let cap = module_media(&v.file).map_err(Failure::new)?.1;
+    let bytes = read_planned(root, &v.file, cap, &v.sha256)?;
+    // Before any compile is paid for, and again under the section's lock.
+    check_owner(state, &v.route)?;
+    // Outside the section: it holds the anchor's lock and the create takes the same one.
+    crate::bootstrap::ensure_backing_object(state, &v.route);
+    let prepared = if v.media == "application/wasm" {
+        state.exec.prepare_deploy(&v.route, &bytes, true, &v.opts)
+    } else {
+        state.exec.prepare_source_trusted(&v.route, &bytes, &v.opts)
+    };
+    let prepared = match prepared {
+        Ok(p) => p,
+        Err(DeployError::UnsupportedLanguage(_)) if e.optional => return Ok(Done::Skip(format!("no runtime is registered for {}", v.media))),
+        Err(DeployError::UnsupportedLanguage(_)) => return Err(Failure::new(format!("no runtime is registered for {}", v.media))),
+        Err(err) => {
+            let guest = matches!(
+                err,
+                DeployError::InvalidComponent(_) | DeployError::DisallowedImport(_) | DeployError::InvalidSource(_) | DeployError::FunctionEffectfulImport(_)
+            );
+            return Err(Failure { reason: err.to_string(), guest });
+        }
+    };
+    let binding = state.object_binding;
+    let anchor = crate::registry::concrete_ancestor(&v.route).filter(|_| binding.is_coupled());
+    // The same section and gate an HTTP deploy takes (management.rs): the commit decides on the latest stored state.
+    crate::management::verb_section(&*state.coordinator, Some(&*state.exec), anchor.as_deref().as_slice(), &v.route, || {
+        check_owner(state, &v.route)?;
+        match crate::management::object_binding_gate(binding, &*state.exec, &Principal::anonymous(), &v.route, true) {
+            GateDecision::Proceed => {}
+            GateDecision::Reject { code: "unavailable", .. } => return Err(Failure::new("the object store is unavailable")),
+            GateDecision::Reject { .. } | GateDecision::Hidden { .. } => return Err(Failure::new("anchor held by another owner, or not writable")),
+        }
+        state.exec.commit_deploy(&v.route, &bytes, prepared, v.opts.clone()).map(|_| Done::Verb).map_err(|err| Failure::new(err.to_string()))
+    })
+    .map_err(|err| Failure::new(err.to_string()))?
+}
+
+fn apply_object(state: &AppState, root: &Root, o: &ObjectSeed) -> Result<Done, Failure> {
+    let attrs = resolve_object(root, o).ok_or_else(|| Failure::new("a text file changed during seeding"))?;
+    state.exec.object_put(&o.path, &Principal::anonymous(), attrs, None).map(|_| Done::Object).map_err(|err| Failure::new(err.to_string()))
 }
 
 #[cfg(test)]
