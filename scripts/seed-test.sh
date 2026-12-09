@@ -192,11 +192,12 @@ cells() {
 
   say "[$p] a verb entry is refused where an HTTP deploy would be, at a native verb"
   if [ "$HAVE_JS" = 1 ]; then
-    mkbundle "$W/$p-nat" '{"restact_seed":1,"entries":[{"verb":"ctr/{id}:bump","module":"ok.js","optional":true},{"verb":"ctr/7:bump","module":"ok.js","optional":true},{"verb":"sdnat/{id}:go","module":"ok.js","optional":true}]}'
+    mkbundle "$W/$p-nat" '{"restact_seed":1,"entries":[{"verb":"ctr/{id}:bump","module":"ok.js","optional":true},{"verb":"notes/7:get","module":"ok.js","kind":"function","optional":true},{"verb":"ctr/7:bump","module":"ok.js","optional":true},{"verb":"sdnat/{id}:go","module":"ok.js","optional":true}]}'
     start_host "$W/$p-nat" RESTACT_DEMO_NATIVE=1 "$@" || return 0
     inlog "[$p] an optional entry at a native's own key warns" 'warning.*ctr/{id}:bump.*cannot be written'
-    inlog "[$p] one below a shadow-denying native warns" 'warning.*ctr/7:bump.*covers this route'
+    inlog "[$p] one below a shadow-denying native warns" 'warning.*notes/7:get.*covers this route'
     inlog "[$p] the summary counts the two failures" 'seed: .*failed 2'
+    code "[$p] a native that allows shadowing leaves the route to the seed" 200 "$B/v1/ctr/7:bump/meta"
     code "[$p] control: another route of the bundle was seeded" 200 "$B/v1/sdnat/{id}:go/meta"
     code "[$p] no record was stored at the native's key" 404 "$B/v1/ctr/{id}:bump/history"
     mkbundle "$W/$p-nat2" '{"restact_seed":1,"entries":[{"verb":"ctr/{id}:bump","module":"ok.js"}]}'
