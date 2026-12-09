@@ -385,8 +385,8 @@ struct JSRuntime {
     /* true if inside an out of memory error, to avoid recursing */
     bool in_out_of_memory;
     bool stack_overflowed; /* set by JS_ThrowStackOverflow, never cleared */
-    bool heap_refused; /* set when an allocation is refused, never cleared */
-    bool stopping; /* stack_overflowed || heap_refused: no script may run (see js_stop_script) */
+    bool heap_refused; /* set when an allocation is refused, never cleared: no script may run (see js_alloc_refused) */
+    bool stopping; /* stack_overflowed || heap_refused: every poll reaches the handler (see js_stop_script) */
     /* true if inside build_backtrace, to avoid recursing */
     bool in_build_stack_trace;
     /* true if inside JS_FreeRuntime */
@@ -2047,9 +2047,9 @@ static void js_arena_free_all(JSRuntime *rt)
     }
 }
 
-/* From now on no script may run: the runtime stops at the next poll, when a native call returns and at the entry of a
-   catch or finally handler (see js_stopped_result and the exception label of JS_CallInternal), whatever a builtin that
-   caught the error does next. A zero counter makes the very next poll of every context reach the handler. */
+/* After a stack overflow or a refused allocation the very next poll of every context must reach the embedder's handler:
+   a builtin that caught the error would otherwise let the script run on for a tick of work. A refusal also stops the
+   script in the engine (see js_alloc_refused). */
 static no_inline void js_stop_script(JSRuntime *rt)
 {
     struct list_head *el;
@@ -2062,7 +2062,10 @@ static no_inline void js_stop_script(JSRuntime *rt)
 }
 
 /* An allocation was refused, by the limit or by the allocator. Every request of the engine comes through js_calloc_rt,
-   js_malloc_rt or js_realloc_rt, so this sees refusals the engine ignores as well as the ones it reports. */
+   js_malloc_rt or js_realloc_rt, so this sees refusals the engine ignores as well as the ones it reports. From then on no
+   script runs, whatever the embedder's handler says: the next poll, the return of a native call and the entry of a catch
+   or finally handler end the call (js_stopped_result, __js_poll_interrupts, the exception label of JS_CallInternal). A
+   builtin that took the error and went on would otherwise run the script in the state the failed allocation left. */
 static no_inline void *js_alloc_refused(JSRuntime *rt)
 {
     if (!rt->heap_refused) {
@@ -8960,8 +8963,8 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
     // An uncatchable error (an interrupt) must not run script while it is
     // built or propagates: no Error.stackTraceLimit coercion, no
     // Error.prepareStackTrace. The backtrace is formatted natively instead.
-    // Once the runtime is stopping that holds for every error.
-    uncatchable = JS_IsUncatchableError(error_val) || rt->stopping;
+    // After a refused allocation that holds for every error.
+    uncatchable = JS_IsUncatchableError(error_val) || rt->heap_refused;
 
     // Save exception because conversion to double may fail.
     saved_exception = rt->current_exception;
@@ -9517,8 +9520,8 @@ static bool js_exception_was_missing(JSContext *ctx)
 static no_inline __exception int __js_poll_interrupts(JSContext *ctx)
 {
     JSRuntime *rt = ctx->rt;
-    /* Once the runtime is stopping every poll reaches the handler (see js_stop_script), which still sees each one, and
-       then ends the call whether or not it asked to: the handler is the embedder's, the stop is the engine's. */
+    /* Once the runtime is stopping every poll reaches the handler (see js_stop_script). After a refused allocation the
+       call ends here whether or not the handler asked to: the handler is the embedder's, the stop is the engine's. */
     ctx->interrupt_counter = rt->stopping ? 0 : JS_INTERRUPT_COUNTER_INIT;
     if (rt->interrupt_handler) {
         if (rt->interrupt_handler(ctx, rt->interrupt_opaque)) {
@@ -9526,14 +9529,14 @@ static no_inline __exception int __js_poll_interrupts(JSContext *ctx)
             return -1;
         }
     }
-    if (unlikely(rt->stopping)) {
+    if (unlikely(rt->heap_refused)) {
         JS_ThrowInterrupted(ctx);
         return -1;
     }
     return 0;
 }
 
-/* A native call returned and the runtime is stopping: what it returned is dropped for the uncatchable error. A builtin that
+/* A native call returned after a refused allocation: what it returned is dropped for the uncatchable error. A builtin that
    took the exception of a script callback (the Promise constructor, Reflect.defineProperty, the prepareStackTrace hook of
    a new Error) would otherwise hand control back to the script that made the call. Out of line, so the check at the two
    call sites is a load and a branch. */
@@ -19711,7 +19714,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             return JS_ThrowTypeErrorNotAFunction(caller_ctx);
         }
         JSValue native_ret = call_func(caller_ctx, func_obj, this_obj, argc, argv, flags);
-        if (unlikely(rt->stopping))
+        if (unlikely(rt->heap_refused))
             native_ret = js_stopped_result(caller_ctx, native_ret);
         return native_ret;
     }
@@ -22543,11 +22546,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         build_backtrace(ctx, rt->current_exception, JS_UNDEFINED,
                         NULL, 0, 0, 0);
     }
-    /* No handler runs once the runtime is stopping, whatever the error is: the catch or finally clause is script that
-       would run after the refusal (js_stop_script). The flag is read at each step, because closing an enumerator on the
-       way (JS_IteratorClose calls the script's return method) can be where the refusal happens. */
+    /* No handler runs after a refused allocation, whatever the error is: the catch or finally clause is script that would
+       run after the refusal (js_alloc_refused). The flag is read at each step, because closing an enumerator on the way
+       (JS_IteratorClose calls the script's return method) can be where the refusal happens. */
     if (!JS_IsUncatchableError(rt->current_exception)) {
-        while (sp > stack_buf && !rt->stopping) {
+        while (sp > stack_buf && !rt->heap_refused) {
             JSValue val = *--sp;
             JS_FreeValue(ctx, val);
             if (JS_VALUE_GET_TAG(val) == JS_TAG_CATCH_OFFSET) {
@@ -22705,7 +22708,7 @@ static JSValue JS_CallConstructorInternal(JSContext *ctx,
             return JS_ThrowTypeErrorNotAFunction(ctx);
         }
         JSValue native_ret = call_func(ctx, func_obj, new_target, argc, argv, flags);
-        if (unlikely(ctx->rt->stopping))
+        if (unlikely(ctx->rt->heap_refused))
             native_ret = js_stopped_result(ctx, native_ret);
         return native_ret;
     }
@@ -52974,7 +52977,7 @@ int lre_check_timeout(void *opaque)
     JSContext *ctx = opaque;
     JSRuntime *rt = ctx->rt;
     return (rt->interrupt_handler &&
-            rt->interrupt_handler(ctx, rt->interrupt_opaque)) || rt->stopping;
+            rt->interrupt_handler(ctx, rt->interrupt_opaque)) || rt->heap_refused;
 }
 
 /* A regexp match's steps (a loop iteration or backtrack, 100 to 400 fuel) are 2 to the unit on the context counter, so
@@ -52989,7 +52992,7 @@ static int js_regexp_charge(void *opaque, int steps)
         return 0;
     ctx->interrupt_counter = rt->stopping ? 0 : JS_INTERRUPT_COUNTER_INIT;
     return (rt->interrupt_handler &&
-            rt->interrupt_handler(ctx, rt->interrupt_opaque)) || rt->stopping;
+            rt->interrupt_handler(ctx, rt->interrupt_opaque)) || rt->heap_refused;
 }
 
 void *lre_realloc(void *opaque, void *ptr, size_t size)

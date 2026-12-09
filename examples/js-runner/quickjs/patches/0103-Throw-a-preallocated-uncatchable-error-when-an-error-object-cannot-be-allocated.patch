@@ -20,7 +20,7 @@ License: MIT
  1 file changed, 43 insertions(+), 14 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index cefa4ae..5e90c11 100644
+index 91c851d..e935f55 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -610,6 +610,7 @@ struct JSContext {
@@ -31,7 +31,7 @@ index cefa4ae..5e90c11 100644
      JSValue iterator_ctor;
      JSValue iterator_ctor_getset;
      JSValue iterator_proto;
-@@ -3131,6 +3132,7 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
+@@ -3134,6 +3135,7 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
      ctx->error_back_trace = JS_UNDEFINED;
      ctx->error_prepare_stack = JS_UNDEFINED;
      ctx->error_stack_trace_limit = js_int32(10);
@@ -39,7 +39,7 @@ index cefa4ae..5e90c11 100644
      init_list_head(&ctx->loaded_modules);
      if (js_random_bytes(rt, &ctx->random_state, sizeof(ctx->random_state))) {
          JS_FreeContext(ctx);
-@@ -3266,6 +3268,7 @@ static void JS_MarkContext(JSRuntime *rt, JSContext *ctx,
+@@ -3269,6 +3271,7 @@ static void JS_MarkContext(JSRuntime *rt, JSContext *ctx,
      JS_MarkValue(rt, ctx->error_back_trace, mark_func);
      JS_MarkValue(rt, ctx->error_prepare_stack, mark_func);
      JS_MarkValue(rt, ctx->error_stack_trace_limit, mark_func);
@@ -47,7 +47,7 @@ index cefa4ae..5e90c11 100644
      for(i = 0; i < rt->class_count; i++) {
          JS_MarkValue(rt, ctx->class_proto[i], mark_func);
      }
-@@ -3348,6 +3351,7 @@ void JS_FreeContext(JSContext *ctx)
+@@ -3351,6 +3354,7 @@ void JS_FreeContext(JSContext *ctx)
      JS_FreeValue(ctx, ctx->error_back_trace);
      JS_FreeValue(ctx, ctx->error_prepare_stack);
      JS_FreeValue(ctx, ctx->error_stack_trace_limit);
@@ -55,7 +55,7 @@ index cefa4ae..5e90c11 100644
      for(i = 0; i < rt->class_count; i++) {
          JS_FreeValue(ctx, ctx->class_proto[i]);
      }
-@@ -9204,6 +9208,19 @@ JS_MakeError(JSContext *ctx, JSErrorEnum error_num, bool add_backtrace,
+@@ -9207,6 +9211,19 @@ JS_MakeError(JSContext *ctx, JSErrorEnum error_num, bool add_backtrace,
      return JS_MakeError2(ctx, error_num, add_backtrace, buf);
  }
  
@@ -75,7 +75,7 @@ index cefa4ae..5e90c11 100644
  /* fmt and arguments may be pure ASCII or UTF-8 encoded contents */
  static JSValue JS_PRINTF_FORMAT_ATTR(4, 0)
  JS_ThrowError2(JSContext *ctx, JSErrorEnum error_num, bool add_backtrace,
-@@ -9212,10 +9229,8 @@ JS_ThrowError2(JSContext *ctx, JSErrorEnum error_num, bool add_backtrace,
+@@ -9215,10 +9232,8 @@ JS_ThrowError2(JSContext *ctx, JSErrorEnum error_num, bool add_backtrace,
      JSValue obj;
  
      obj = JS_MakeError(ctx, error_num, add_backtrace, fmt, ap);
@@ -88,7 +88,7 @@ index cefa4ae..5e90c11 100644
      return JS_Throw(ctx, obj);
  }
  
-@@ -9354,8 +9369,7 @@ static JSValue JS_ThrowStackOverflow(JSContext *ctx)
+@@ -9357,8 +9372,7 @@ static JSValue JS_ThrowStackOverflow(JSContext *ctx)
      obj = JS_MakeError2(ctx, JS_RANGE_ERROR, false,
                          "Maximum call stack size exceeded");
      if (unlikely(JS_IsException(obj))) {
@@ -98,7 +98,7 @@ index cefa4ae..5e90c11 100644
      } else {
          JS_SetUncatchableError(ctx, obj);
          if (!rt->in_out_of_memory &&
-@@ -9455,14 +9469,13 @@ static void JS_ThrowInterrupted(JSContext *ctx)
+@@ -9458,14 +9472,13 @@ static void JS_ThrowInterrupted(JSContext *ctx)
         which respects the mark the same way. */
      obj = JS_MakeError2(ctx, JS_INTERNAL_ERROR, false, "interrupted");
      if (unlikely(JS_IsException(obj))) {
@@ -119,7 +119,7 @@ index cefa4ae..5e90c11 100644
      JS_Throw(ctx, obj);
  }
  
-@@ -9480,7 +9493,7 @@ static no_inline void js_throw_missing_exception(JSContext *ctx)
+@@ -9483,7 +9496,7 @@ static no_inline void js_throw_missing_exception(JSContext *ctx)
      if (unlikely(JS_IsException(obj))) {
          /* out of memory: the failed allocation left its own error pending, unless it was already inside one */
          if (!JS_HasException(ctx))
@@ -128,7 +128,7 @@ index cefa4ae..5e90c11 100644
          return;
      }
      JS_SetUncatchableError(ctx, obj);
-@@ -62742,6 +62755,22 @@ static int JS_AddIntrinsicBasicObjects(JSContext *ctx)
+@@ -62745,6 +62758,22 @@ static int JS_AddIntrinsicBasicObjects(JSContext *ctx)
          return -1;
      }
  
