@@ -30,7 +30,8 @@ GUEST_BUILDS = ("scripts/build-js-runner.sh", "scripts/build-examples.sh", "scri
 UNGATED = ("static", "plugins-static", "supply-chain")
 VERDICT_RUN = 'scripts/ci/ci-result.sh "$NEEDS"'
 GATE_CLIPPY = "cargo clippy --workspace --all-targets -- -D warnings"
-NEVER_FAIL = re.compile(r"\|\|\s*(?:true|exit\s+0)\b|\|\|\s*:(?!\w)|;\s*(?:true|:)\s*(?:$|;)|\bset\s+\+e\b", re.M)
+# Any || on a key step could swallow its failure (|| true, || echo ok); they need none.
+NEVER_FAIL = re.compile(r"\|\||;\s*(?:true|:)\s*(?:$|;)|\bset\s+\+e\b", re.M)
 LANES_TIMEOUT = re.compile(r"^\$\{\{\s*(.+?)\s*==\s*'1'\s*&&\s*(\d+)\s*\|\|\s*(\d+)\s*\}\}$")
 
 
@@ -203,6 +204,8 @@ def check(wf):
                     errs.append(f"suites-lanes: the {who} timeout must branch on the same expression as RESTACT_LANES")
             if stt[1] > jt[1] - 5 or stt[2] > jt[2] - 5:
                 errs.append(f"suites-lanes: the lanes step needs a timeout at least 5 below the job's in both branches ({stt[1:]} vs {jt[1:]})")
+            if jt[1] <= jt[2] or stt[1] <= stt[2]:
+                errs.append("suites-lanes: the serial ('1') branch must allow more time than the parallel one")
     if not lanes_steps:
         errs.append("suites-lanes: no step runs lanes.sh")
     if not any("upload-artifact" in str(st.get("uses", "")) and ("failure()" in str(st.get("if", "")) or "always()" in str(st.get("if", "")))
@@ -280,6 +283,7 @@ def mutations():
     def m_lanes_host(w): w["jobs"]["suites-lanes"]["steps"].append({"run": "scripts/ci/host-tests.sh"})
     def m_host_coe(w): host_step(w)["continue-on-error"] = True
     def m_host_or_true(w): host_step(w)["run"] += " || true"
+    def m_host_or_echo(w): host_step(w)["run"] += " || echo ok"
     def m_host_if(w): host_step(w)["if"] = "${{ false }}"
     def m_lanes_coe(w): lanes_step(w)["continue-on-error"] = True
     def m_lanes_semicolon_true(w): lanes_step(w)["run"] += "; true"
@@ -299,6 +303,9 @@ def mutations():
     def m_step_notimeout(w): lanes_step(w).pop("timeout-minutes")
     def m_job_timeout_fixed(w): w["jobs"]["suites-lanes"]["timeout-minutes"] = 75
     def m_serial_squeezed(w): lanes_step(w)["timeout-minutes"] = "${{ (inputs.lanes || vars.RESTACT_CI_LANES || '1') == '1' && 130 || 65 }}"
+    def m_serial_parallel_swapped(w):
+        for t in (w["jobs"]["suites-lanes"], lanes_step(w)):
+            t["timeout-minutes"] = re.sub(r"&& (\d+) \|\| (\d+)", r"&& \2 || \1", t["timeout-minutes"])
     def m_typo(w): w["jobs"]["wasm-runner"]["needs"] = ["classify", "gat"]
     return sorted((k, v) for k, v in locals().items() if k.startswith("m_") and callable(v))
 

@@ -38,7 +38,7 @@ gitleaks = "8.30.1"
 shellcheck = "0.11.0"
 cargo-deny = "0.20.2"
 # cargo-nextest (aqua backend key: the bare name is not in mise's registry) runs restactd's integration binaries in parallel (scripts/ci/host-tests.sh, #874). Pinned
-# to the version the ci.yml `suites` job installs (`tool: cargo-nextest@...`); test-bootstrap.sh fails if they differ.
+# to the version the ci.yml `suites-host` job installs (`tool: cargo-nextest@...`); test-bootstrap.sh fails if they differ.
 "aqua:nextest-rs/nextest/cargo-nextest" = "0.9.148"
 actionlint = "1.7.12"
 zizmor = "1.31.1"

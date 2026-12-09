@@ -611,9 +611,8 @@ jobs:
         continue-on-error: true
         run: scripts/ci/cpu-probe.sh start
       - uses: ./.github/actions/rust-toolchain
-      # Each suites job has its own entry (the two build different dependency sets: suites-lanes also builds the CLI and
-      # the conformance runner), saved from main only (see lint-test's rust-cache step). Each entry is about 1 GB, which
-      # keeps the repository inside the 10 GB cache cap. Extra workspaces: see lint-test's rust-cache step.
+      # Each suites job has its own entry, since suites-lanes also builds the CLI and the conformance runner. Main alone
+      # saves (see lint-test's rust-cache step); at 1.3-1.5 GB an entry, a generation still fits the 10 GB cap.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.ws.outputs.mode != 'volume'
         with:
