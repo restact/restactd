@@ -255,7 +255,7 @@ main_cells() { # main_cells <label> <iso>
   chk "[$p] none of the refused methods ran the verb" "$(count rf)" 1
 
   route sl slack "$RUN" || return 1
-  nb; local now ts; now="$(date +%s)"
+  nb; local now ts; now="$(date +%s)"  # wallclock-ok: a signed request timestamp the host checks against its own clock
   ts=$((now - 1000)); dl /v1/sl:recv "$BF" -H "x-slack-request-timestamp: $ts" -H "x-slack-signature: $(slack_sig "$KEY" "$ts" "$BF")"
   expect_status "[$p] a stale slack timestamp" 403; has "[$p] reason stale-timestamp" 'stale-timestamp' "$RB"
   ts=$((now + 1000)); dl /v1/sl:recv "$BF" -H "x-slack-request-timestamp: $ts" -H "x-slack-signature: $(slack_sig "$KEY" "$ts" "$BF")"
@@ -263,7 +263,7 @@ main_cells() { # main_cells <label> <iso>
   dl /v1/sl:recv "$BF" -H 'x-slack-request-timestamp: 12x' -H "x-slack-signature: $(slack_sig "$KEY" "$now" "$BF")"
   expect_status "[$p] a non-numeric slack timestamp" 403; has "[$p] reason malformed-header" 'malformed-header' "$RB"
   chk "[$p] none of the slack refusals ran" "$(count sl)" 0
-  ts="$(date +%s)"; dl /v1/sl:recv "$BF" -H "x-slack-request-timestamp: $ts" -H "x-slack-signature: $(slack_sig "$KEY" "$ts" "$BF")"
+  ts="$(date +%s)"; dl /v1/sl:recv "$BF" -H "x-slack-request-timestamp: $ts" -H "x-slack-signature: $(slack_sig "$KEY" "$ts" "$BF")"  # wallclock-ok: a signed request timestamp the host checks against its own clock
   expect_status "[$p] control: a current slack timestamp runs" 200; chk "[$p] one slack write" "$(count sl)" 1
 
   nb; ghdl rf/child:recv "$BF"

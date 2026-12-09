@@ -169,7 +169,7 @@ if [ "$(id -u)" != 0 ]; then
   expect_cache "unwritable volume -> mode=cache"
 else echo "skip unwritable-volume case (root)"; fi
 
-new_run "$C1"; new_vol; echo "$(( $(date +%s) - 100 ))" > "$VOL/EPOCH"; mkdir -p "$VOL/ws"
+new_run "$C1"; new_vol; echo "$(( $(date +%s) - 100 ))" > "$VOL/EPOCH"; mkdir -p "$VOL/ws"  # wallclock-ok: stamps the volume EPOCH file, a wall-clock timestamp the script under test compares
 ( exec 9>"$VOL/.lock"; flock -n 9 && exec sleep 60 ) &
 holder=$!; sleep 0.3
 attach --weekly-wipe
@@ -201,7 +201,7 @@ release_locks
 
 # ---------------------------------------------------------------- weekly wipe
 wipe_case() { # description, epoch age seconds, args, expect-wiped(0/1)
-  new_run "$C1"; new_vol; : > "$VOL/canary"; echo "$(( $(date +%s) - $2 ))" > "$VOL/EPOCH"
+  new_run "$C1"; new_vol; : > "$VOL/canary"; echo "$(( $(date +%s) - $2 ))" > "$VOL/EPOCH"  # wallclock-ok: stamps the volume EPOCH file, a wall-clock timestamp the script under test compares
   local before; before="$(cat "$VOL/EPOCH")"
   attach ${3:+"$3"}
   if [ "$4" = 1 ]; then
@@ -218,7 +218,7 @@ wipe_case "EPOCH 6 days old + --weekly-wipe does not wipe" 518400 --weekly-wipe 
 
 # ---------------------------------------------------------------- size cap
 size_case() { # description, pct, expect(0/1), args
-  new_run "$C1"; new_vol; : > "$VOL/canary"; date +%s > "$VOL/EPOCH"
+  new_run "$C1"; new_vol; : > "$VOL/canary"; date +%s > "$VOL/EPOCH"  # wallclock-ok: stamps the volume EPOCH file, a wall-clock timestamp the script under test compares
   ATTACH_ENV=(RESTACT_CI_TEST_USED_PCT="$2"); attach ${4:+"$4"}; ATTACH_ENV=()
   if [ "$3" = 1 ]; then
     [ "$RC" = 0 ] && [ ! -e "$VOL/canary" ] && [ "$(out wiped)" = size ] && ok "$1" || bad "$1 (rc=$RC wiped='$(out wiped)')"
@@ -403,7 +403,7 @@ DESC="plain modified tracked file"; poison_case sh -c 'echo POISON > Cargo.toml'
 # ---------------------------------------------------------------- wipe is restartable
 if [ "$(id -u)" != 0 ]; then
   new_run "$C1"; new_vol; attach; release_locks
-  echo "$(( $(date +%s) - 691200 ))" > "$VOL/EPOCH"; before="$(cat "$VOL/EPOCH")"
+  echo "$(( $(date +%s) - 691200 ))" > "$VOL/EPOCH"; before="$(cat "$VOL/EPOCH")"  # wallclock-ok: stamps the volume EPOCH file, a wall-clock timestamp the script under test compares
   mkdir -p "$VOL/stuck/sub"; : > "$VOL/stuck/sub/f"; chmod 000 "$VOL/stuck"   # the wipe cannot finish
   new_run "$C1"; attach --weekly-wipe
   chmod 755 "$VOL/stuck"
@@ -415,13 +415,13 @@ if [ "$(id -u)" != 0 ]; then
   release_locks
 fi
 # What a correctly ordered, cancelled wipe leaves: leftovers plus the old EPOCH. The next job wipes.
-new_run "$C1"; new_vol; : > "$VOL/leftover"; echo "$(( $(date +%s) - 691200 ))" > "$VOL/EPOCH"
+new_run "$C1"; new_vol; : > "$VOL/leftover"; echo "$(( $(date +%s) - 691200 ))" > "$VOL/EPOCH"  # wallclock-ok: stamps the volume EPOCH file, a wall-clock timestamp the script under test compares
 attach --weekly-wipe
 [ "$(out wiped)" = weekly ] && [ ! -e "$VOL/leftover" ] && ok "old EPOCH with leftovers -> the wipe runs again" || bad "old EPOCH with leftovers -> the wipe runs again"
 release_locks
 
 # ---------------------------------------------------------------- unparseable usage reading
-new_run "$C1"; new_vol; : > "$VOL/canary"; date +%s > "$VOL/EPOCH"
+new_run "$C1"; new_vol; : > "$VOL/canary"; date +%s > "$VOL/EPOCH"  # wallclock-ok: stamps the volume EPOCH file, a wall-clock timestamp the script under test compares
 ATTACH_ENV=(RESTACT_CI_TEST_USED_PCT=garbage); attach; ATTACH_ENV=()
 expect_cache "unparseable used-% -> fallback to cache, not a silent no-wipe"
 lock_free_after_fallback "unparseable used-%"
