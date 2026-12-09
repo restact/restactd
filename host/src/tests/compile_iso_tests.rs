@@ -329,15 +329,29 @@ fn only_instance(root: &Path) -> String {
 }
 
 /// Whether another open file description holds a lock on `path` (a non-blocking exclusive lock is refused).
-fn locked(path: &Path) -> bool {
+pub(crate) fn locked(path: &Path) -> bool {
     let f = File::open(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    match rustix::fs::flock(&f, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => false,
+    probe_locked(&f, path)
+}
+
+/// Takes the lock on `f` to see whether it is free, and gives it back with an explicit unlock. Closing is not
+/// enough: a child another test forks meanwhile holds a copy of the descriptor until it execs, the lock lives on the
+/// shared open file description, and it would outlive the close.
+fn probe_locked(f: &File, path: &Path) -> bool {
+    match rustix::fs::flock(f, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => {
+            unlock(f);
+            false
+        }
         Err(e) => {
             assert_eq!(e, rustix::io::Errno::WOULDBLOCK, "flock {}", path.display());
             true
         }
     }
+}
+
+fn unlock(f: &File) {
+    rustix::fs::flock(f, rustix::fs::FlockOperation::Unlock).expect("unlock");
 }
 
 fn is_instance_id(s: &str) -> bool {
@@ -523,9 +537,39 @@ fn a_slot_file_held_from_outside_blocks_the_parents_compile_and_a_compile_holds_
     rustix::fs::flock(&holder, rustix::fs::FlockOperation::NonBlockingLockExclusive).expect("the slot is free");
     let second = h.start(&rb);
     h.stays_at(1, 800, "a compile started while an outside holder had the only slot");
+    unlock(&holder);
     drop(holder);
     assert!(second.join().unwrap().is_ok(), "the invocation proceeds once the slot is freed");
     assert_eq!(h.spawned(), 2);
+}
+
+/// Kills and reaps its child on drop, so a failed assertion never leaves it running.
+struct Reaped(std::process::Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        self.0.kill().ok();
+        self.0.wait().ok();
+    }
+}
+
+#[test]
+fn a_slot_probe_leaves_the_slot_free_while_a_forked_child_holds_its_descriptor() {
+    // A child that inherited the probe's descriptor (another test forking at that moment) must not keep the probe's lock.
+    let dir = tempfile::tempdir().unwrap();
+    let slot = dir.path().join("probe.lock");
+    File::create(&slot).unwrap();
+    let probe = File::open(&slot).unwrap();
+    // The child's stdin is a duplicate of the probe's open file description, so it holds the descriptor like a fork would.
+    let _child = Reaped(
+        std::process::Command::new("sleep").arg("30").stdin(probe.try_clone().unwrap()).spawn().expect("spawn sleep"),
+    );
+
+    assert!(!probe_locked(&probe, &slot), "the slot is free when probed");
+    drop(probe);
+    let taker = File::open(&slot).unwrap();
+    rustix::fs::flock(&taker, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+        .expect("the slot is free at once although a child still holds the probe's descriptor");
 }
 
 #[test]
