@@ -1579,6 +1579,11 @@ static inline void js_debit_fixed_work(JSContext *ctx, int64_t fuel);
 #define JS_POLL_FUEL_MAP_NEW     1000 /* js_map_constructor: new Map() costs 3,050 fuel, new Set() 3,059, new WeakMap() 3,070 */
 #define JS_POLL_UNITS_SETLIKE       1 /* js_setlike_get_props, the opening of every Set method: its two property reads (a Set's own size is a field); s.isSubsetOf(t) that answers at once costs 770 to 820 fuel beyond the native call */
 #define JS_POLL_FUEL_ERROR_CTOR  1600 /* js_error_constructor apart from its backtrace: new Error('x') with Error.stackTraceLimit = 0 costs 3,615 fuel, new Error() 2,759 */
+#define JS_POLL_UNITS_APPEND         5 /* js_append_enumerate apart from its elements (the array iterator, its next and their release): [...e] of an empty array costs 2,716 fuel beyond [e], of a Set 2,698, of a string 2,792, f(...e) 4,884 */
+#define JS_POLL_UNITS_COPY_PROPS     1 /* JS_CopyDataProperties of a source with a property, beside its name list (1) and its properties (1,100 each): ({...o}) of { a: 1 } costs 2,097 fuel beyond ({}), Object.assign({}, o) 1,956 beyond Object.assign({}); an empty source does less than a unit beyond its list */
+#define JS_POLL_UNITS_CONCAT_KEPT    1 /* the string branch of js_add_slow when it hands back an operand: an empty second operand costs 409 fuel beyond the operand, an in-place append at the end of an unshared string 655 */
+#define JS_POLL_UNITS_CONCAT_BUILT   2 /* when it builds the string: a + b of two strings costs 1,108 fuel beyond a, a + null 1,110, with a wide string 1,080 */
+#define JS_POLL_UNITS_CONCAT_INT     3 /* and when an operand is an integer, which it converts first: k + s costs 1,335 fuel beyond s, s + k 1,782 */
 #define JS_POLL_FUEL_COPY          1 /* bulk work: a byte moved, filled or zeroed by memmove, memset or calloc (fuel) */
 #define JS_POLL_FUEL_FLATTEN_WIDE  36 /* a character of a rope that flattens to wide text: 16 when every leaf is wide, 36 when one is 8-bit and widened */
 /* The keyed hash on the runner build, measured (fuel) on strings of 512 Ki characters and on ropes of 400 leaves: */
@@ -9732,7 +9737,7 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
 #define JS_POLL_FUEL_NAMES_FILL   350 /* and the atom it adds to the list, or an index of a fast array made into one (about 350 fuel) */
 #define JS_POLL_FUEL_NAMES_SORT   140 /* a step of the sort of the array-index names, per name and per level of the sort (about 140 fuel) */
 #define JS_POLL_FUEL_NAMES_FREE    60 /* an atom of the name list released, which the list's owner does once it has used the names (about 55 fuel) */
-#define JS_POLL_FUEL_NAMES_STRING 240 /* a name of that array that is a string of its own, an integer index made into one, freed whole (about 230 fuel) */
+#define JS_POLL_FUEL_NAMES_STRING 252 /* a name of that array that is a string of its own, an integer index made into one, freed whole (252.7 fuel: ticks of a free of 69,000 of them, 6.74M each at 300) */
 #define JS_POLL_FUEL_NAMES_RESULT  80 /* a name of the array Object.keys and its kin return, freed when the caller drops it (about 78 fuel) */
 #define JS_POLL_FUEL_NAMES_PAIR  1000 /* a [name, value] pair of the array Object.entries returns, freed with it (array, name and value) */
 #define JS_POLL_FUEL_FOR_IN_FREE  200 /* a name of the iterator for-in builds, freed when the loop ends (about 190 fuel) */
@@ -17434,9 +17439,17 @@ static no_inline __exception int js_add_slow(JSContext *ctx, JSValue *sp)
     }
 
     if (tag_is_string(tag1) || tag_is_string(tag2)) {
+        /* the operands' addresses, to tell afterwards whether a string was built; no operand is read through them */
+        void *s1 = tag_is_string(tag1) ? JS_VALUE_GET_PTR(op1) : NULL;
+        void *s2 = tag_is_string(tag2) ? JS_VALUE_GET_PTR(op2) : NULL;
+        void *r;
         sp[-2] = JS_ConcatString(ctx, op1, op2);
         if (JS_IsException(sp[-2]))
             goto exception;
+        /* debited after the work, which none of the user code (the conversions to a primitive) is left to follow */
+        r = JS_VALUE_GET_PTR(sp[-2]);
+        js_debit_fixed_units(ctx, (r == s1 || r == s2) ? JS_POLL_UNITS_CONCAT_KEPT :
+                             (tag1 == JS_TAG_INT || tag2 == JS_TAG_INT) ? JS_POLL_UNITS_CONCAT_INT : JS_POLL_UNITS_CONCAT_BUILT);
         return 0;
     }
 
@@ -19320,6 +19333,7 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
                 goto exception;
         }
     }
+    js_debit_fixed_units(ctx, JS_POLL_UNITS_APPEND);
     /* Note: could raise an error if too many elements */
     sp[-2] = js_int32(pos);
     JS_FreeValue(ctx, enumobj);
@@ -19347,6 +19361,7 @@ static __exception int JS_CopyDataProperties(JSContext *ctx,
     int ret, gpn_flags;
     int desc_flags;
     bool is_enumerable;
+    bool copied = false;
     int64_t copy_fuel;
 
     if (JS_VALUE_GET_TAG(source) != JS_TAG_OBJECT)
@@ -19401,6 +19416,7 @@ static __exception int JS_CopyDataProperties(JSContext *ctx,
         val = JS_GetProperty(ctx, source, tab_atom[i].atom);
         if (JS_IsException(val))
             goto exception;
+        copied = true;
         if (setprop)
             ret = JS_SetProperty(ctx, target, tab_atom[i].atom, val);
         else
@@ -19410,6 +19426,8 @@ static __exception int JS_CopyDataProperties(JSContext *ctx,
             goto exception;
     }
     js_interrupt_debit_small(ctx, JS_POLL_TAIL(tab_atom_count) * copy_fuel / JS_POLL_FUEL_PER_UNIT); /* since the last poll */
+    if (copied)
+        js_debit_fixed_units(ctx, JS_POLL_UNITS_COPY_PROPS);
     js_free_prop_enum(ctx, tab_atom, tab_atom_count);
     return 0;
  exception:

@@ -1,0 +1,122 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: restactd maintainers <noreply@stackumi.invalid>
+Date: Wed, 9 Dec 2026 14:00:00 -0600
+Subject: [PATCH] Charge the fixed work of array spread, object copy and string concatenation, and the key strings JSON.stringify releases
+
+The opcode helpers whose loop of one call read 10.6M to 25.2M fuel between two reads of the clock (the ceiling is 10M), because the
+helper's own work was charged only per item: [...a] of three elements 13.6M, `a${k}b` 25.2M, ({ ...o }) of two members 12.1M,
+Object.assign({}, o) 10.6M, and o[p + (i & 7)] for a fresh key 9M to 30M (restactd#2046, ADR-0182 D3). Each is charged where its
+work is done, after it and never before a conversion or an iterator step that can run script, by js_debit_fixed_units (patch 0106):
+debit only, 400 fuel a unit, no exit gained. None sits in the body of JS_CallInternal. A charge is never over the work it stands
+for (D4); a form of the call that does less is charged less or nothing.
+
+Each constant is the least fuel of its work, measured as the marginal fuel of a call on wasm32-wasip2 (the cost harness's method:
+the fuel of 60 calls minus 20 in a loop, less the same for a control that does not do the work, per call), in whole units.
+
+Array spread (js_append_enumerate): [...e] of an empty array costs 2,716 fuel beyond [e], of an empty Set 2,698, of an empty string
+2,792, f(...e) 4,884 beyond f(e); 5 units (2,000) once the elements are appended, so a call that stops with an exception is
+charged nothing and each element keeps its own charge.
+
+Object copy (JS_CopyDataProperties, for ({ ...o }), object rest and Object.assign): the name list costs 488 and is charged one
+unit (patch 0106), each property 1,100 (about 1,290 measured). ({ ...o }) of { a: 1 } costs 2,097 fuel beyond ({}), Object.assign({}, o)
+1,956 beyond Object.assign({}), Object.assign({}, {}) 758 and ({ ...{} }) 940, so an empty source leaves under a unit beyond its
+list, and a source whose property was read and written leaves 456 at the least: one unit (400), charged after the loop. A source
+that is no object, or that holds no property to copy, is charged nothing here.
+
+String concatenation (the string branch of js_add_slow, which every `+` that makes a string and every template reaches): a + b of two
+strings costs 1,108 fuel beyond a, with a null, true or undefined 1,110 to 1,239, with a wide string 1,080, building a rope 1,166;
+k + s of an integer and a string 1,335, s + k 1,782 and 1,807 for a negative. The result being an operand again costs far less: an
+empty second operand 409, an append in place at the end of an unshared string 655. So the charge is 1 unit when no string was built,
+2 when one was, and 3 when an integer was converted into one first (a double's text is charged by js_dtoa2, patch 0106, and
+s + 1.5 at 3,789 takes the 2 of a built string beside it). Whether a string was built is read from the result's address against
+the operands', which is never dereferenced. `s += t` of a shared string does not pass here (OP_add_loc) and reads 4.4M.
+
+Key strings of a name list in JSON.stringify (js_json_free_keys_poll): each name of an object with integer keys is a string that
+the stringify releases a chunk at a time, charged 240 fuel a string. The ticks of that release, read at a charge of 300 a string
+over 69,000 keys, are 6.74M each, so a string costs 252.7 fuel and 252 is charged (11 units a chunk of 32, from 10). At 240 a loop of
+JSON.stringify of an object with 58,000 or 69,000 integer keys read 10.18M and 10.54M between two clock reads; at 252 the worst of
+the keys from 50,000 to 70,000 is 9.71M.
+
+Measured gaps on the runner build, from the loop cells: [...a] of three 6.8M, `a${k}b` 5.2M, ({ ...o }) of two 9.7M, Object.assign of one
+member 8.5M, a fresh 6-character key 7.7M and 27-character key 6.6M, a + b of two short strings 4.0M. JSON.stringify({}, null, 10)
+stays at 10.0M, which no patch here touches.
+
+Upstream: none yet
+License: MIT
+---
+ quickjs.c | 19 insertions(+), 1 deletion(-)
+diff --git a/quickjs.c b/quickjs.c
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -1579,6 +1579,11 @@ static inline void js_debit_fixed_work(JSContext *ctx, int64_t fuel);
+ #define JS_POLL_FUEL_MAP_NEW     1000 /* js_map_constructor: new Map() costs 3,050 fuel, new Set() 3,059, new WeakMap() 3,070 */
+ #define JS_POLL_UNITS_SETLIKE       1 /* js_setlike_get_props, the opening of every Set method: its two property reads (a Set's own size is a field); s.isSubsetOf(t) that answers at once costs 770 to 820 fuel beyond the native call */
+ #define JS_POLL_FUEL_ERROR_CTOR  1600 /* js_error_constructor apart from its backtrace: new Error('x') with Error.stackTraceLimit = 0 costs 3,615 fuel, new Error() 2,759 */
++#define JS_POLL_UNITS_APPEND         5 /* js_append_enumerate apart from its elements (the array iterator, its next and their release): [...e] of an empty array costs 2,716 fuel beyond [e], of a Set 2,698, of a string 2,792, f(...e) 4,884 */
++#define JS_POLL_UNITS_COPY_PROPS     1 /* JS_CopyDataProperties of a source with a property, beside its name list (1) and its properties (1,100 each): ({...o}) of { a: 1 } costs 2,097 fuel beyond ({}), Object.assign({}, o) 1,956 beyond Object.assign({}); an empty source does less than a unit beyond its list */
++#define JS_POLL_UNITS_CONCAT_KEPT    1 /* the string branch of js_add_slow when it hands back an operand: an empty second operand costs 409 fuel beyond the operand, an in-place append at the end of an unshared string 655 */
++#define JS_POLL_UNITS_CONCAT_BUILT   2 /* when it builds the string: a + b of two strings costs 1,108 fuel beyond a, a + null 1,110, with a wide string 1,080 */
++#define JS_POLL_UNITS_CONCAT_INT     3 /* and when an operand is an integer, which it converts first: k + s costs 1,335 fuel beyond s, s + k 1,782 */
+ #define JS_POLL_FUEL_COPY          1 /* bulk work: a byte moved, filled or zeroed by memmove, memset or calloc (fuel) */
+ #define JS_POLL_FUEL_FLATTEN_WIDE  36 /* a character of a rope that flattens to wide text: 16 when every leaf is wide, 36 when one is 8-bit and widened */
+ /* The keyed hash on the runner build, measured (fuel) on strings of 512 Ki characters and on ropes of 400 leaves: */
+@@ -9732,7 +9737,7 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
+ #define JS_POLL_FUEL_NAMES_FILL   350 /* and the atom it adds to the list, or an index of a fast array made into one (about 350 fuel) */
+ #define JS_POLL_FUEL_NAMES_SORT   140 /* a step of the sort of the array-index names, per name and per level of the sort (about 140 fuel) */
+ #define JS_POLL_FUEL_NAMES_FREE    60 /* an atom of the name list released, which the list's owner does once it has used the names (about 55 fuel) */
+-#define JS_POLL_FUEL_NAMES_STRING 240 /* a name of that array that is a string of its own, an integer index made into one, freed whole (about 230 fuel) */
++#define JS_POLL_FUEL_NAMES_STRING 252 /* a name of that array that is a string of its own, an integer index made into one, freed whole (252.7 fuel: ticks of a free of 69,000 of them, 6.74M each at 300) */
+ #define JS_POLL_FUEL_NAMES_RESULT  80 /* a name of the array Object.keys and its kin return, freed when the caller drops it (about 78 fuel) */
+ #define JS_POLL_FUEL_NAMES_PAIR  1000 /* a [name, value] pair of the array Object.entries returns, freed with it (array, name and value) */
+ #define JS_POLL_FUEL_FOR_IN_FREE  200 /* a name of the iterator for-in builds, freed when the loop ends (about 190 fuel) */
+@@ -17434,9 +17439,17 @@ static no_inline __exception int js_add_slow(JSContext *ctx, JSValue *sp)
+     }
+ 
+     if (tag_is_string(tag1) || tag_is_string(tag2)) {
++        /* the operands' addresses, to tell afterwards whether a string was built; no operand is read through them */
++        void *s1 = tag_is_string(tag1) ? JS_VALUE_GET_PTR(op1) : NULL;
++        void *s2 = tag_is_string(tag2) ? JS_VALUE_GET_PTR(op2) : NULL;
++        void *r;
+         sp[-2] = JS_ConcatString(ctx, op1, op2);
+         if (JS_IsException(sp[-2]))
+             goto exception;
++        /* debited after the work, which none of the user code (the conversions to a primitive) is left to follow */
++        r = JS_VALUE_GET_PTR(sp[-2]);
++        js_debit_fixed_units(ctx, (r == s1 || r == s2) ? JS_POLL_UNITS_CONCAT_KEPT :
++                             (tag1 == JS_TAG_INT || tag2 == JS_TAG_INT) ? JS_POLL_UNITS_CONCAT_INT : JS_POLL_UNITS_CONCAT_BUILT);
+         return 0;
+     }
+ 
+@@ -19320,6 +19333,7 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
+                 goto exception;
+         }
+     }
++    js_debit_fixed_units(ctx, JS_POLL_UNITS_APPEND);
+     /* Note: could raise an error if too many elements */
+     sp[-2] = js_int32(pos);
+     JS_FreeValue(ctx, enumobj);
+@@ -19347,6 +19361,7 @@ static __exception int JS_CopyDataProperties(JSContext *ctx,
+     int ret, gpn_flags;
+     int desc_flags;
+     bool is_enumerable;
++    bool copied = false;
+     int64_t copy_fuel;
+ 
+     if (JS_VALUE_GET_TAG(source) != JS_TAG_OBJECT)
+@@ -19401,6 +19416,7 @@ static __exception int JS_CopyDataProperties(JSContext *ctx,
+         val = JS_GetProperty(ctx, source, tab_atom[i].atom);
+         if (JS_IsException(val))
+             goto exception;
++        copied = true;
+         if (setprop)
+             ret = JS_SetProperty(ctx, target, tab_atom[i].atom, val);
+         else
+@@ -19410,6 +19426,8 @@ static __exception int JS_CopyDataProperties(JSContext *ctx,
+             goto exception;
+     }
+     js_interrupt_debit_small(ctx, JS_POLL_TAIL(tab_atom_count) * copy_fuel / JS_POLL_FUEL_PER_UNIT); /* since the last poll */
++    if (copied)
++        js_debit_fixed_units(ctx, JS_POLL_UNITS_COPY_PROPS);
+     js_free_prop_enum(ctx, tab_atom, tab_atom_count);
+     return 0;
+  exception:

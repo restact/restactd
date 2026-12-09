@@ -2572,9 +2572,8 @@ work_floor_cases! {
     object_entries_of_an_empty_array_in_a_loop => "var a = []; for (;;) { Object.entries(a); }";
 }
 
-// The cheapest forms whose loop is over the ceiling until their site charges its fixed work: the floor is what an
-// over-charge breaks, and the family cells above hold the ceiling.
-floor_only_cases! {
+// A string `+` that builds a string is charged by its site, so the cheapest form holds the ceiling and the floor.
+floor_cases! {
     string_add_short_in_a_loop => "var a = 'a', b = 'b'; for (;;) { a + b; }";
 }
 
