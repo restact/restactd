@@ -2971,6 +2971,8 @@ mod otlp {
     /// no CA trust store (PR #161 review B1); any `https` hop such as a redirect then
     /// fails closed. There is no skip-verify.
     fn exporter_rustls(https: bool) -> Result<rustls::ClientConfig, ()> {
+        // ring stays the provider (ADR-0133 decision 3); rustls 0.23.48 deprecates it for lacking post-quantum key exchange (restactd#1993).
+        #[allow(deprecated)]
         let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
         let builder = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
