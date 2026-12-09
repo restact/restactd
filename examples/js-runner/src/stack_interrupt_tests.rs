@@ -328,15 +328,16 @@ fn c5fd1959_bounded_loops_over_the_same_branches_finish() {
 /// Every place where QuickJS takes the pending error and turns it into a promise rejection, a `SuppressedError`, a `false` or
 /// a kept earlier error (the sites of quickjs-ng#1776, quickjs-ng#1777 and quickjs-ng#1871). Patch 0085 takes only the
 /// async-generator resume and the thenable job; the rest still take the uncatchable interrupt and rely on patch 0002 and the
-/// runner's backstop. `{B}` is the body that throws; each entry names the C site it reaches.
+/// runner's backstop (ADR-0182). `{B}` is the body that throws; each group's comment names the C site its entries reach.
 fn swallowing_paths() -> Vec<(&'static str, String)> {
     const POISONED: &str = "var p = Promise.resolve(1); Object.defineProperty(p, 'constructor', { get() { {B} } });";
     const THEN_POISONED: &str = "var p = Promise.resolve(1); Object.defineProperty(p, 'then', { get() { {B} } });";
     const AIP: &str = "var AIP = Object.getPrototypeOf(Object.getPrototypeOf((async function* () {}).prototype));";
-    let cells: Vec<(&str, String)> = vec![
+    vec![
         // js_promise_constructor, js_promise_try
         ("Promise constructor executor", "new Promise(function () { {B} });".into()),
         ("Promise.try", "Promise.try(function () { {B} });".into()),
+        // js_promise_resolve: the capability's constructor
         ("Promise.resolve with a spinning constructor", "try { Promise.resolve.call(function () { {B} }, 1); } catch (e) {}".into()),
         // js_promise_resolve_function_call: the then getter of a resolution value
         ("resolve() of a thenable, then getter", "new Promise(function (r) { r({ get then() { {B} } }); });".into()),
@@ -385,10 +386,9 @@ fn swallowing_paths() -> Vec<(&'static str, String)> {
         ("destructuring close on throw, return()", "try { var [a = (function () { throw 1; })()] = { [Symbol.iterator]() { return { next() { return { done: false }; }, return() { {B} } }; } }; } catch (e) {}".into()),
         // build_backtrace restores the original error over the one Error.prepareStackTrace raised
         ("Error.prepareStackTrace", "Error.prepareStackTrace = function () { {B} }; new Error('x').stack;".into()),
-        // js_typed_array_define_own_property: the conversion error becomes false
+        // JS_SetPropertyValue for Reflect.defineProperty on a typed array: the conversion error becomes false
         ("Reflect.defineProperty on a typed array", "Reflect.defineProperty(new Uint8Array(1), 0, { value: { valueOf() { {B} } } });".into()),
-    ];
-    cells
+    ]
 }
 
 /// Runs each swallowing path with `{B}` replaced by `body`, wrapped by `wrap`, and fails naming every path whose answer
