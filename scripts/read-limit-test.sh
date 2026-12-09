@@ -42,7 +42,17 @@ mint() { # mint <subject> -> HS256 JWT signed with $SECRET
   sig=$(printf '%s' "$h.$p" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64url)
   printf '%s.%s.%s' "$h" "$p" "$sig"
 }
-now_ms() { mono_ms; }
+# body_note [FILE] : the problem body's restact_code and detail for a failure message (default: the last get's body);
+# the first 200 bytes verbatim when it is not JSON.
+body_note() {
+  python3 -I -c 'import json,sys
+b = open(sys.argv[1], "rb").read()
+try:
+    d = json.loads(b)
+    print("restact_code=%s detail=%s" % (d["restact_code"], d["detail"])[:200])
+except Exception:
+    print(b[:200].decode("utf-8", "replace"))' "${1:-$RUN_DIR/get.body}" 2>/dev/null
+}
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
 stop_bg() { local p; for p in "${BG[@]:-}"; do [ -n "$p" ] && { kill "$p" 2>/dev/null; wait "$p" 2>/dev/null; }; done; BG=(); }
@@ -86,11 +96,11 @@ wait_code() { # wait_code NAME SECS : the request's status once it has answered,
 }
 # get PATH [TOKEN] : status, Retry-After and elapsed milliseconds, space separated.
 get() {
-  local path="$1" tok="${2:-}" auth=() t0 out
+  local path="$1" tok="${2:-}" auth=() out
   [ -n "$tok" ] && auth=(-H "Authorization: Bearer $tok")
-  t0=$(now_ms)
-  out="$(curl -s --max-time 20 -o /dev/null -D "$RUN_DIR/get.hdr" -w '%{http_code}' "${auth[@]}" "$B$path")"
-  printf '%s %s %s' "$out" "$(tr -d '\r' <"$RUN_DIR/get.hdr" | awk 'tolower($1)=="retry-after:"{print $2}')" "$(( $(now_ms) - t0 ))"
+  # curl's own time_total is monotonic; a wall-clock step must not change the measured wait.
+  out="$(curl -s --max-time 20 -o "$RUN_DIR/get.body" -D "$RUN_DIR/get.hdr" -w '%{http_code} %{time_total}' "${auth[@]}" "$B$path")"
+  printf '%s %s %s' "${out%% *}" "$(tr -d '\r' <"$RUN_DIR/get.hdr" | awk 'tolower($1)=="retry-after:"{print $2}')" "$(awk -v t="${out#* }" 'BEGIN{printf "%d", t*1000}')"
 }
 f1() { printf '%s' "$1" | awk '{print $1}'; }
 f2() { printf '%s' "$1" | awk '{print $2}'; }
@@ -120,6 +130,11 @@ refuse_boot() {
   fi
   rm -rf "${d:?}"
 }
+
+say "B0 the failure-message helper reads a problem body"
+printf '%s' '{"detail":"read slots full","restact_code":"unavailable","restact_verb":"","status":503,"title":"t","type":"about:blank"}' >"$RUN_DIR/note.body"
+n="$(body_note "$RUN_DIR/note.body")"
+case "$n" in *unavailable*"read slots full"*) ok "B0 body_note prints the code and the detail";; *) bad "B0 body_note printed: $n";; esac
 
 say "B1 boot lines"
 start_host && {
@@ -155,9 +170,9 @@ matrix() {
   bg_get parked /v1
   reached && ok "B3 the first listing parked inside its permit" || { bad "B3 the listing never reached the pause (is RESTACT_TEST_READ_PAUSE_DIR wired?)"; return; }
   g="$(get /v1)"
-  { [ "$(f1 "$g")" = 503 ] && [ "$(f2 "$g")" = 1 ] && [ "$(f3 "$g")" -ge 800 ]; } && ok "B3 a further listing waits, then 503 + Retry-After: 1 ($(f3 "$g") ms)" || bad "B3 listing wanted 503/1/>=800ms, got: $g"
-  g="$(get /.well-known/restact)"; [ "$(f1 "$g")" = 503 ] && [ "$(f2 "$g")" = 1 ] && ok "B3 discovery 503 + Retry-After: 1" || bad "B3 discovery wanted 503/1, got: $g"
-  g="$(get /openapi.json)"; [ "$(f1 "$g")" = 503 ] && [ "$(f2 "$g")" = 1 ] && ok "B3 /openapi.json 503 + Retry-After: 1" || bad "B3 openapi wanted 503/1, got: $g"
+  { [ "$(f1 "$g")" = 503 ] && [ "$(f2 "$g")" = 1 ] && [ "$(f3 "$g")" -ge 800 ]; } && ok "B3 a further listing waits, then 503 + Retry-After: 1 ($(f3 "$g") ms)" || bad "B3 listing wanted 503/1/>=800ms, got: $g $(body_note)"
+  g="$(get /.well-known/restact)"; [ "$(f1 "$g")" = 503 ] && [ "$(f2 "$g")" = 1 ] && ok "B3 discovery 503 + Retry-After: 1" || bad "B3 discovery wanted 503/1, got: $g $(body_note)"
+  g="$(get /openapi.json)"; [ "$(f1 "$g")" = 503 ] && [ "$(f2 "$g")" = 1 ] && ok "B3 /openapi.json 503 + Retry-After: 1" || bad "B3 openapi wanted 503/1, got: $g $(body_note)"
   g="$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H 'Content-Type: application/json' -d '{"a":"1"}' "$B/v1/rl-obj")"
   case "$g" in 2??) ok "B3 a data-plane PUT completes meanwhile ($g)";; *) bad "B3 PUT wanted 2xx, got $g";; esac
   g="$(curl -s -o /dev/null -w '%{http_code}' "$B/v1/rl-obj")"; [ "$g" = 200 ] && ok "B3 a data-plane GET is not held up" || bad "B3 GET /v1/rl-obj wanted 200, got $g"

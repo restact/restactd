@@ -117,7 +117,7 @@ cc_start() {
   HOME="$FAKEHOME" RESTACT_COMPILE_CACHE_DIR="$CC" RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" \
     RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
-  local t0 st ended=running gone=0; t0=$(mono_now)
+  local t0 st ended=running gone=0; t0=$(mono_s)
   for _ in $(seq 1 3000); do
     curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && return 0
     # Gone twice running (one failed ps is not proof): waiting longer tells nothing more.
@@ -131,7 +131,7 @@ cc_start() {
     else ended="exited with code $st"; fi
   fi
   # Not a verdict by itself (the cells that follow fail), but the reason they fail.
-  echo "  note: the host was not healthy $(($(mono_now) - t0))s after start ($ended); its log ends:"
+  echo "  note: the host was not healthy $(($(mono_s) - t0))s after start ($ended); its log ends:"
   # The first panic or fatal line too: under RUST_BACKTRACE the tail can be all backtrace.
   { grep -m 3 -A 1 -E 'panicked at|fatal' "$LOG"; tail -n 8 "$LOG"; } | sed 's/^/    | /'
   # Which restactd processes exist and what they wait in, and who holds the data-dir lock or the cache: a boot that
@@ -208,11 +208,11 @@ say "isolated call cost does not grow with the number of deployed verbs (restact
 # call must also return 200.
 BADF="$(mktemp "${TMPDIR:-/tmp}/isolation-test.XXXXXX")"  # call_ms runs in a subshell, so a failure is recorded in a file
 call_ms() {
-  local t c
-  # curl measures the call itself on its monotonic clock
-  read -r c t < <(curl -gs -o /dev/null -w '%{http_code} %{time_total}' -X POST --data-binary 'x' "$B/v1/cc:js")
+  local out c t
+  # curl's time_total is monotonic, so a wall-clock step cannot skew the sample.
+  out=$(curl -gs -o /dev/null -w '%{http_code} %{time_total}' -X POST --data-binary 'x' "$B/v1/cc:js"); c=${out%% *}; t=${out#* }
   [ "$c" = 200 ] || echo "$c" >> "$BADF"
-  awk -v t="$t" 'BEGIN { printf "%d\n", t * 1000 }'
+  awk -v t="$t" 'BEGIN{printf "%d\n", t*1000}'
 }
 min5() { local m="" v; for _ in 1 2 3 4 5; do v=$(call_ms); { [ -z "$m" ] || [ "$v" -lt "$m" ]; } && m=$v; done; echo "$m"; }
 call_ms >/dev/null  # one call before the baseline
@@ -303,7 +303,7 @@ for MODE in inproc process; do
     say "  $MODE: a concurrent miss storm over the thirteen variants"
     STORM_BEFORE="$(find "$BBCC/v1" -name '*.cwasm' -printf '%p %i\n' 2>/dev/null | sort)"
     : >"$RUN_DIR/storm-$MODE.codes"
-    STORM_T0=$(mono_now)
+    STORM_T0=$(mono_s)
     SPIDS=()
     for _ in 1 2 3; do
       for i in $(seq 0 12); do
@@ -318,7 +318,7 @@ for MODE in inproc process; do
       sleep 0.05
     done
     wait "${SPIDS[@]}"
-    echo "  note: $MODE: the storm took $(($(mono_now) - STORM_T0)) s"
+    echo "  note: $MODE: the storm took $(($(mono_s) - STORM_T0)) s"
     BADCODE="$(grep -vcx 200 "$RUN_DIR/storm-$MODE.codes")"
     [ "$(wc -l <"$RUN_DIR/storm-$MODE.codes" | tr -d ' ')" = 39 ] && [ "$BADCODE" = 0 ] && ok "$MODE: all 39 concurrent calls answer 200" || bad "$MODE: storm answers: $(sort "$RUN_DIR/storm-$MODE.codes" | uniq -c | tr '\n' ' ')"
     [ -z "$OVER" ] && ok "$MODE: the directory stayed under the cap during the storm" || bad "$MODE: over the $CAP-byte cap during the storm:$OVER"

@@ -263,8 +263,8 @@ mcp_wait_notification() {
       return 0
     fi
   done
-  local deadline=$(( $(mono_now) + secs )) line
-  while [ "$(mono_now)" -lt "$deadline" ]; do
+  local deadline=$(( $(mono_s) + secs )) line
+  while [ "$(mono_s)" -lt "$deadline" ]; do
     if read -r -t 1 -u "${MCP[0]}" line; then
       NOTIFS+=("$line")
       if printf '%s' "$line" | jq -e --arg m "$method" '.method == $m' >/dev/null 2>&1; then

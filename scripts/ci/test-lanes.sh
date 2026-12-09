@@ -19,7 +19,7 @@
 # of a synthetic known-good manifest (built from the same glob), independent of the real manifest.
 set -u
 cd "$(dirname "$0")/../.." || exit 2
-. scripts/lib/monotonic.sh
+. scripts/lib/mono.sh
 fail=0
 
 # Black-box scripts/*-test.sh that are NOT lane suites. Each needs a reason.
@@ -250,9 +250,9 @@ runner "an entry no lane runner serves is NOT RUN -> non-zero (warmup fine)" fai
 runner "lane entries see RESTACT_GUESTS_PREBUILT=1" pass $'warmup|w|test "$RESTACT_GUESTS_PREBUILT" = 1\nA|a|test "$RESTACT_GUESTS_PREBUILT" = 1' "a PASS" RESTACT_LANES=3
 runner "serial entries see RESTACT_GUESTS_PREBUILT=1" pass $'A|a|test "$RESTACT_GUESTS_PREBUILT" = 1' "a PASS" RESTACT_LANES=1 RESTACT_GUESTS_PREBUILT=
 # A suite that leaks a background child holding stdout must not stall serial mode past its own exit.
-t0=$(mono_now)
+t0=$(mono_s)
 runner "a leaked stdout holder does not stall serial mode" pass $'A|leak|sleep 12 & echo done' "leak PASS" RESTACT_LANES=1
-took=$(($(mono_now) - t0))
+took=$(($(mono_s) - t0))
 [ "$took" -lt 8 ] || { echo "FAIL runner: serial run took ${took}s with a leaked sleep 12 (want < 8)"; fail=1; }
 # A restactd the entry leaks (an isolating host is non-dumpable, so no port lookup finds it) is reaped by process group;
 # one outside the entry's group is left alone.

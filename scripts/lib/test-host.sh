@@ -6,7 +6,7 @@
 #
 # RESTACT_GUESTS_PREBUILT=1 (set by scripts/ci/lanes.sh): build_guest only checks that the prebuilt artifact exists (require_guest never builds).
 #
-# Sources lib/monotonic.sh (mono_ms, mono_now) for elapsed-time bounds.
+# Sources lib/mono.sh (mono_ms, mono_s) for elapsed-time bounds.
 #
 # Also exports RESTACT_DOCS_DIR (default: scripts/fixtures/docs) for the hosts the suite starts.
 #
@@ -28,9 +28,11 @@ RESTACT_TEST_PORT="${RESTACT_TEST_PORT:-8080}"
 export RESTACT_TEST_PORT
 export RESTACT_BIND="127.0.0.1:$RESTACT_TEST_PORT"
 
+# shellcheck source=scripts/lib/mono.sh
+. "$(dirname "${BASH_SOURCE[0]}")/mono.sh"
+
 # Every suite host seeds the committed fixture docs, never the live docs/ tree, so a prose edit
 # under docs/ cannot change a verdict (restact#372). An explicit RESTACT_DOCS_DIR wins.
-. "$(dirname "${BASH_SOURCE[0]}")/monotonic.sh"
 RESTACT_DOCS_DIR="${RESTACT_DOCS_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/scripts/fixtures/docs}"
 export RESTACT_DOCS_DIR
 
@@ -104,11 +106,11 @@ test_host_adopt() { TEST_HOST_ADOPTED="$TEST_HOST_ADOPTED ${2:-$RESTACT_TEST_POR
 # A short fixed poll misreads a slow boot as a start.
 # shellcheck disable=SC2034  # the TEST_HOST_* results are read by the calling suite
 test_host_wait_exit() {
-  local pid="$1" bound="$2" t0 now; t0=$(mono_now); shift 2
+  local pid="$1" bound="$2" t0 now; t0=$(mono_s); shift 2
   TEST_HOST_EXIT='' TEST_HOST_SERVED=0
   while kill -0 "$pid" 2>/dev/null; do
     { [ $# -gt 0 ] && "$@" >/dev/null 2>&1; } && TEST_HOST_SERVED=1
-    now=$(mono_now)
+    now=$(mono_s)
     if [ "$TEST_HOST_SERVED" = 1 ] || [ $((now - t0)) -ge "$bound" ]; then
       TEST_HOST_WAITED=$((now - t0))
       kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
@@ -117,7 +119,7 @@ test_host_wait_exit() {
     sleep 0.1
   done
   wait "$pid"; TEST_HOST_EXIT=$?
-  TEST_HOST_WAITED=$(($(mono_now) - t0))
+  TEST_HOST_WAITED=$(($(mono_s) - t0))
   [ "$TEST_HOST_EXIT" -le 128 ]
 }
 

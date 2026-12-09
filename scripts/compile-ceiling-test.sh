@@ -161,8 +161,8 @@ entry_of() { # entry_of <file>: the cache entry for exactly these bytes, if any
 }
 vmhwm_kib() { awk '/^VmHWM:/ {print $2}' "/proc/$HOST/status"; }
 no_child_within() { # no_child_within <seconds>
-  local end=$(( $(mono_now) + $1 ))
-  while [ "$(children)" -gt 0 ] && [ "$(mono_now)" -lt "$end" ]; do sleep 0.1; done
+  local end=$(( $(mono_s) + $1 ))
+  while [ "$(children)" -gt 0 ] && [ "$(mono_s)" -lt "$end" ]; do sleep 0.1; done
   [ "$(children)" -eq 0 ]
 }
 # sample_children <file>: background sampler of the host's child count every 50 ms; writes the peak to <file>.
@@ -720,8 +720,8 @@ probe_boot() { # probe_boot <fail-kind> <override|none> -> 0 when the host boots
 probe_rows() {
   say "probe: a failed probe refuses boot; the override covers two checks"
   local t0 end
-  t0=$(mono_now); probe_boot not-enforced none && bad "not-enforced without the override booted" || {
-    [ $(( $(mono_now) - t0 )) -le 15 ] && ok "not-enforced: the host exits within 15 s" || bad "not-enforced: took too long to exit"
+  t0=$(mono_s); probe_boot not-enforced none && bad "not-enforced without the override booted" || {
+    [ $(( $(mono_s) - t0 )) -le 15 ] && ok "not-enforced: the host exits within 15 s" || bad "not-enforced: took too long to exit"
     grep -qi 'not enforced' "$LOG" && grep -q 'RESTACT_COMPILE_ALLOW_UNENFORCED' "$LOG" && ok "its output names the check and the override" || bad "output lacks the check or the override: $(tail -3 "$LOG")"
     test_host_port_in_use "$RESTACT_TEST_PORT" && bad "something listens after a refused boot" || ok "nothing listens on the port"; }
   stop_host
@@ -984,7 +984,6 @@ iso_500_row() {
 isolation_row() {
   say "isolation: the compile cache is required"
   AUTH=0; ISO=process
-  local t0; t0=$(mono_now)
   start_host iso RESTACT_COMPILE_CACHE_DIR=off && bad "isolation with the compile cache off booted" || {
     grep -q 'RESTACT_ISOLATION' "$LOG" && grep -q 'RESTACT_COMPILE_CACHE_DIR' "$LOG" && ok "refused at boot, naming RESTACT_ISOLATION and RESTACT_COMPILE_CACHE_DIR" || bad "refusal does not name both variables: $(tail -3 "$LOG")"
     test_host_port_in_use "$RESTACT_TEST_PORT" && bad "something listens after the refusal" || ok "nothing listens on the port"; }

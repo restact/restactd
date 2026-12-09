@@ -219,12 +219,12 @@ undeploy_matrix() { # undeploy_matrix <label> [KEY=VAL env...]: a hook that fini
   code "[$p] alice creates hq/w" 201 -X PUT -H "$A" -H 'Content-Type: application/json' -d '{"c":"0"}' "$B/v1/hq/w"
   code "[$p] control: bob can invoke" 200 -X POST -H "$Bo" --data-binary x "$B/v1/bobping:ping"
 
-  local t0 t1; t0=$(mono_now)
+  local t0 t1; t0=$(mono_s)
   curl -gs -o /dev/null -X POST -H "$A" --data-binary one "$B/v1/poke:go" &
   local poke=$!
   sleep 1.5
   code "[$p] bob deletes the hook's code while it is running" 204 -X DELETE -H "$Bo" "$B/v1/hq/{id}:onChange/code"
-  wait "$poke"; t1=$(mono_now)
+  wait "$poke"; t1=$(mono_s)
   [ $((t1 - t0)) -ge 3 ] && ok "[$p] control: the run outlasted the delete ($((t1 - t0))s)" \
     || bad "[$p] the hook finished in $((t1 - t0))s, before the delete could land mid-run"
   code "[$p] the run is charged to bob although its code was deleted mid-run: his next call is 429" 429 -X POST -H "$Bo" --data-binary x "$B/v1/bobping:ping"
