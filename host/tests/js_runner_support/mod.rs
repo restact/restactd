@@ -10,6 +10,22 @@ use wasmtime::component::{Component, Linker, Val};
 use wasmtime::{Config, Engine, Store, StoreContextMut, Trap};
 use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
+/// The seed every fuel-exact harness gives the runner's WASI random sources. QuickJS keys its hashes from
+/// `wasi:random/random`, and a hash seed moves a chain's length and so the fuel; pinning it makes a figure exact for
+/// the pristine and the patched runner alike, with no hook in the C. 64 bytes that never repeat within a cycle, so
+/// no two key words of a draw are equal (a short cycle would be an unrealistically weak key).
+pub const PINNED_SEED_BYTES: usize = 64;
+
+/// A `WasiCtxBuilder` whose secure and insecure randomness are fixed. Production (`verb_wasi_ctx`) is never pinned.
+pub fn pinned_wasi() -> WasiCtxBuilder {
+    let bytes: Vec<u8> = (0..PINNED_SEED_BYTES).map(|i| (i as u8).wrapping_mul(149).wrapping_add(23)).collect();
+    let mut b = WasiCtxBuilder::new();
+    b.secure_random(wasmtime_wasi::Deterministic::new(bytes.clone()))
+        .insecure_random(wasmtime_wasi::Deterministic::new(bytes))
+        .insecure_random_seed(0x5eed_0f_c0ffee_1234_5678_9abc_def0_u128);
+    b
+}
+
 /// The host's guest stack ceiling.
 const HOST_GUEST_STACK_BYTES: usize = 1024 * 1024;
 
@@ -81,10 +97,12 @@ pub struct Opts {
     pub trap_after_marker: Option<u64>,
     /// The request input, the bytes after the script in the frame.
     pub input: Vec<u8>,
+    /// Leave WASI randomness at the host's default (fresh per instance) instead of the pinned seed.
+    pub fresh_random: bool,
 }
 impl Default for Opts {
     fn default() -> Self {
-        Opts { fuel: 1_500_000_000, ticks: None, trap_after_marker: None, input: Vec::new() }
+        Opts { fuel: 1_500_000_000, ticks: None, trap_after_marker: None, input: Vec::new(), fresh_random: false }
     }
 }
 
@@ -181,7 +199,7 @@ pub fn run(sh: &Shared, script: &str, o: &Opts) -> Run {
         .unwrap();
     linker.define_unknown_imports_as_traps(&sh.component).unwrap();
 
-    let mut wasi = WasiCtxBuilder::new();
+    let mut wasi = if o.fresh_random { WasiCtxBuilder::new() } else { pinned_wasi() };
     if let Some(t) = o.ticks {
         wasi.env("RESTACT_JS_MAX_TICKS", t.to_string());
     }

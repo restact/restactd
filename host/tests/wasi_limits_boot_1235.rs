@@ -91,6 +91,26 @@ fn an_unusable_handle_cap_refuses_boot_and_names_the_variable() {
     }
 }
 
+/// A random cap under getentropy's 256-byte chunk would trap every JS verb (the runner draws its hash key from
+/// wasi:random), so boot refuses it rather than serve a JS tier that cannot run.
+#[test]
+fn a_random_cap_below_256_refuses_boot() {
+    for bad in ["255", "56", "1"] {
+        assert_refuses_boot("RESTACT_WASI_MAX_RANDOM_BYTES", bad);
+    }
+}
+
+#[test]
+fn a_random_cap_of_256_boots() {
+    let data = private_tempdir::private_tempdir();
+    let mut child = spawn(data.path(), &[("RESTACT_WASI_MAX_RANDOM_BYTES", "256")]);
+    let out = drain(child.stdout.take().expect("stdout"));
+    let err = drain(child.stderr.take().expect("stderr"));
+    let _port = wait_for_bound_port(&mut child, &out, &err, Duration::from_secs(30));
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 #[test]
 fn zero_refuses_boot_for_every_setting() {
     for var in VARS {

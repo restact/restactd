@@ -11,7 +11,10 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use wasmtime::component::{Component, Linker, Val};
 use wasmtime::{Config, Engine, Store, StoreContextMut, Trap};
-use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
+use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxView, WasiView};
+
+mod js_runner_support;
+use js_runner_support::pinned_wasi;
 
 /// Safety-net fuel: far above any bound, so only a stalled run reaches it.
 const FUEL: u64 = 1_500_000_000;
@@ -152,7 +155,7 @@ fn run_with_fuel(sh: &Shared, script: &str, deadline_after_marker: Option<u64>, 
         .unwrap();
     linker.define_unknown_imports_as_traps(&sh.component).unwrap();
 
-    let mut wasi = WasiCtxBuilder::new();
+    let mut wasi = pinned_wasi();
     if let Some(t) = ticks {
         wasi.env("RESTACT_JS_MAX_TICKS", t.to_string());
     }
