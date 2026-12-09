@@ -258,6 +258,16 @@ fn builtin_cases(n: usize) -> Vec<(String, String, String, String)> {
             c("json_stringify_number", "", "JSON.stringify(1)"),
             c("number_to_string_double", "var d = 1.5;", "d.toString()"),
             c("object_keys_tiny", "var o = { a: 1, b: 2 };", "Object.keys(o)"),
+            // A `+` that builds a string, hands an operand back, appends in place, makes a rope or converts an integer, and the
+            // spreads of patch 0107: the cheapest forms, where a classifier would show most.
+            c("string_add_flat", "var a = 'a', b = 'b';", "a + b"),
+            c("string_add_kept", "var a = 'a';", "a + ''"),
+            c("string_add_in_place", "var a = 'a', b = 'b';", "(a + b) + b"),
+            c("string_add_rope", "var a = 'x'.repeat(10000), b = 'b';", "a + b"),
+            c("string_add_int", "var k = 7;", "k + ''"),
+            c("array_spread_own_iterator", "var it = [].values();", "[...it]"),
+            c("array_spread_of_three", "var a = [1, 2, 3];", "[...a]"),
+            c("object_spread_of_one", "var o = { a: 1 };", "({ ...o })"),
         ]);
     }
     rows

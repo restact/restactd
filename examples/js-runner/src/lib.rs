@@ -3362,7 +3362,7 @@ mod builtin_abort_tests {
             ("var t = '[' + '1,'.repeat(1499) + '1]';", "JSON.parse(t, rv)", "reviver over an array"),
             ("var t = '[' + '1,'.repeat(1499) + '1]';", "JSON.parse(t, rvdel)", "deleting reviver over an array"),
             ("var t = '[' + '[1,2],'.repeat(399) + '[1,2]]';", "JSON.parse(t, rv)", "reviver over nested arrays"),
-            ("var p = []; for (var i = 0; i < 600; i++) p.push('\"k' + i + '\":\"v' + i + '\"'); var t = '{' + p.join(',') + '}';", "JSON.parse(t, rv)", "reviver over an object of strings"),
+            ("var p = []; for (var i = 0; i < 1000; i++) p.push('\"k' + i + '\":\"v' + i + '\"'); var t = '{' + p.join(',') + '}';", "JSON.parse(t, rv)", "reviver over an object of strings"),
             ("var p = []; for (var i = 0; i < 600; i++) p.push('\"' + i + '\":{}'); var t = '{' + p.join(',') + '}';", "JSON.parse(t, rvdel)", "deleting reviver over integer keys"),
         ] {
             a_walk_cut_off_at_every_tick_leaves_nothing_behind(&format!("{RV} {setup}"), "JSON.parse(t)", script, what, 40);

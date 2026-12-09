@@ -1536,6 +1536,7 @@ static inline __attribute__((always_inline)) bool js_string_eq_ctx(JSContext *ct
 static inline void js_interrupt_debit(JSContext *ctx, int64_t units);
 static inline __exception int js_poll_work(JSContext *ctx, int64_t fuel);
 static inline void js_debit_fixed_work(JSContext *ctx, int64_t fuel);
+static inline void js_debit_fixed_units(JSContext *ctx, int64_t units);
 /* Fixed work, the work an operation does whatever its input (ADR-0182 D3). It is charged at the function that does it,
    by a debit that polls nothing, at half the price of bulk work: the call around it (arguments, the free of its result, the
    loop) is charged only by the interpreter's poll points, and at 400 fuel a unit a loop stays under the ceiling when the
@@ -1579,11 +1580,12 @@ static inline void js_debit_fixed_work(JSContext *ctx, int64_t fuel);
 #define JS_POLL_FUEL_MAP_NEW     1000 /* js_map_constructor: new Map() costs 3,050 fuel, new Set() 3,059, new WeakMap() 3,070 */
 #define JS_POLL_UNITS_SETLIKE       1 /* js_setlike_get_props, the opening of every Set method: its two property reads (a Set's own size is a field); s.isSubsetOf(t) that answers at once costs 770 to 820 fuel beyond the native call */
 #define JS_POLL_FUEL_ERROR_CTOR  1600 /* js_error_constructor apart from its backtrace: new Error('x') with Error.stackTraceLimit = 0 costs 3,615 fuel, new Error() 2,759 */
-#define JS_POLL_UNITS_APPEND         5 /* js_append_enumerate apart from its elements (the array iterator, its next and their release): [...e] of an empty array costs 2,716 fuel beyond [e], of a Set 2,698, of a string 2,792, f(...e) 4,884 */
+#define JS_POLL_UNITS_APPEND         5 /* js_append_enumerate apart from its elements (the array iterator, its next and their release): [...e] of an empty array costs 2,734 fuel beyond [e], of a Set 2,722, of a string 2,816, f(...e) 4,902 */
+#define JS_POLL_UNITS_APPEND_SELF    2 /* the same when the operand is its own iterator, which allocates none (a generator, or a string, Map, Set, array or helper iterator): [...it] costs 1,002 fuel beyond [it] at the least */
 #define JS_POLL_UNITS_COPY_PROPS     1 /* JS_CopyDataProperties of a source with a property, beside its name list (1) and its properties (1,100 each): ({...o}) of { a: 1 } costs 2,097 fuel beyond ({}), Object.assign({}, o) 1,956 beyond Object.assign({}); an empty source does less than a unit beyond its list */
-#define JS_POLL_UNITS_CONCAT_KEPT    1 /* the string branch of js_add_slow when it hands back an operand: an empty second operand costs 409 fuel beyond the operand, an in-place append at the end of an unshared string 655 */
-#define JS_POLL_UNITS_CONCAT_BUILT   2 /* when it builds the string: a + b of two strings costs 1,108 fuel beyond a, a + null 1,110, with a wide string 1,080 */
-#define JS_POLL_UNITS_CONCAT_INT     3 /* and when an operand is an integer, which it converts first: k + s costs 1,335 fuel beyond s, s + k 1,782 */
+#define JS_POLL_UNITS_CONCAT_APPEND  1 /* a string + that appends the second operand in place at the end of an unshared string: (a + b) + b costs 668 fuel beyond a + b */
+#define JS_POLL_UNITS_CONCAT_BUILD   2 /* a flat string or a rope node built: a + b of two strings costs 1,121 fuel beyond a, with a wide string 1,093, '' + a 988, a rope of a long string and a short one 854 at the least */
+#define JS_POLL_UNITS_CONCAT_INT     1 /* an integer made a string first: k + '' costs 1,009 fuel beyond k, and k + a string of 10,000 characters 1,573, of which the rope is 854 at the least. An empty operand, null, a boolean or undefined builds nothing (a + '' costs 290, null + '' 446) and is charged nothing */
 #define JS_POLL_FUEL_COPY          1 /* bulk work: a byte moved, filled or zeroed by memmove, memset or calloc (fuel) */
 #define JS_POLL_FUEL_FLATTEN_WIDE  36 /* a character of a rope that flattens to wide text: 16 when every leaf is wide, 36 when one is 8-bit and widened */
 /* The keyed hash on the runner build, measured (fuel) on strings of 512 Ki characters and on ropes of 400 leaves: */
@@ -6166,7 +6168,15 @@ static JSValue js_linearize_string_rope(JSContext *ctx, JSValueConst rope)
 }
 
 /* flat string concatenation - used by rope when concatenating short strings */
-static JSValue JS_ConcatString2(JSContext *ctx, JSValue op1, JSValue op2);
+static inline __attribute__((always_inline)) JSValue JS_ConcatString2(JSContext *ctx, JSValue op1, JSValue op2, bool charge);
+
+static inline __attribute__((always_inline)) JSValue js_concat_rope(JSContext *ctx, JSValue op1, JSValue op2, bool charge)
+{
+    JSValue ret = js_new_string_rope(ctx, op1, op2);
+    if (charge)
+        js_debit_fixed_units(ctx, JS_POLL_UNITS_CONCAT_BUILD);
+    return ret;
+}
 
 static JSValue JS_ConcatString1(JSContext *ctx, JSString *p1, JSString *p2)
 {
@@ -6193,7 +6203,10 @@ static JSValue JS_ConcatString1(JSContext *ctx, JSString *p1, JSString *p2)
 }
 
 /* flat string concatenation - op1 and op2 must be JS_TAG_STRING */
-static JSValue JS_ConcatString2(JSContext *ctx, JSValue op1, JSValue op2)
+/* `charge` is set by the string branch of js_add_slow alone: each path debits its own fixed work where it does it, so the path
+   that hands an operand back runs no code for it. It is a constant at each of the two instances of js_concat_string_impl, so
+   the other callers run the code they ran without it. */
+static inline __attribute__((always_inline)) JSValue JS_ConcatString2(JSContext *ctx, JSValue op1, JSValue op2, bool charge)
 {
     JSValue ret;
     JSString *p1, *p2;
@@ -6219,11 +6232,15 @@ static JSValue JS_ConcatString2(JSContext *ctx, JSValue op1, JSValue op2)
             p1->len += p2->len;
             str8(p1)[p1->len] = '\0';
         }
+        if (charge)
+            js_debit_fixed_units(ctx, JS_POLL_UNITS_CONCAT_APPEND);
     ret_op1:
         JS_FreeValue(ctx, op2);
         return op1;
     }
     ret = JS_ConcatString1(ctx, p1, p2);
+    if (charge)
+        js_debit_fixed_units(ctx, JS_POLL_UNITS_CONCAT_BUILD);
     JS_FreeValue(ctx, op1);
     JS_FreeValue(ctx, op2);
     return ret;
@@ -6231,19 +6248,25 @@ static JSValue JS_ConcatString2(JSContext *ctx, JSValue op1, JSValue op2)
 
 /* op1 and op2 are converted to strings. For convenience, op1 or op2 =
    JS_EXCEPTION are accepted and return JS_EXCEPTION.  */
-static JSValue JS_ConcatString(JSContext *ctx, JSValue op1, JSValue op2)
+static inline __attribute__((always_inline)) JSValue js_concat_string_impl(JSContext *ctx, JSValue op1, JSValue op2, bool charge)
 {
     JSString *p1, *p2;
 
     if (unlikely(!tag_is_string(JS_VALUE_GET_TAG(op1)))) {
+        bool is_int = JS_VALUE_GET_TAG(op1) == JS_TAG_INT;
         op1 = JS_ToStringFree(ctx, op1);
+        if (is_int && charge)
+            js_debit_fixed_units(ctx, JS_POLL_UNITS_CONCAT_INT);
         if (JS_IsException(op1)) {
             JS_FreeValue(ctx, op2);
             return JS_EXCEPTION;
         }
     }
     if (unlikely(!tag_is_string(JS_VALUE_GET_TAG(op2)))) {
+        bool is_int = JS_VALUE_GET_TAG(op2) == JS_TAG_INT;
         op2 = JS_ToStringFree(ctx, op2);
+        if (is_int && charge)
+            js_debit_fixed_units(ctx, JS_POLL_UNITS_CONCAT_INT);
         if (JS_IsException(op2)) {
             JS_FreeValue(ctx, op1);
             return JS_EXCEPTION;
@@ -6261,9 +6284,9 @@ static JSValue JS_ConcatString(JSContext *ctx, JSValue op1, JSValue op2)
             if (JS_VALUE_GET_TAG(op1) == JS_TAG_STRING) {
                 p1 = JS_VALUE_GET_STRING(op1);
                 if (p1->len <= JS_STRING_ROPE_SHORT2_LEN) {
-                    return JS_ConcatString2(ctx, op1, op2);
+                    return JS_ConcatString2(ctx, op1, op2, charge);
                 } else {
-                    return js_new_string_rope(ctx, op1, op2);
+                    return js_concat_rope(ctx, op1, op2, charge);
                 }
             } else {
                 JSStringRope *r1;
@@ -6271,12 +6294,12 @@ static JSValue JS_ConcatString(JSContext *ctx, JSValue op1, JSValue op2)
                 if (JS_VALUE_GET_TAG(r1->right) == JS_TAG_STRING &&
                     JS_VALUE_GET_STRING(r1->right)->len <= JS_STRING_ROPE_SHORT_LEN) {
                     JSValue val, ret;
-                    val = JS_ConcatString2(ctx, js_dup(r1->right), op2);
+                    val = JS_ConcatString2(ctx, js_dup(r1->right), op2, charge);
                     if (JS_IsException(val)) {
                         JS_FreeValue(ctx, op1);
                         return JS_EXCEPTION;
                     }
-                    ret = js_new_string_rope(ctx, js_dup(r1->left), val);
+                    ret = js_concat_rope(ctx, js_dup(r1->left), val, charge);
                     JS_FreeValue(ctx, op1);
                     return ret;
                 }
@@ -6293,17 +6316,27 @@ static JSValue JS_ConcatString(JSContext *ctx, JSValue op1, JSValue op2)
         if (JS_VALUE_GET_TAG(r2->left) == JS_TAG_STRING &&
             JS_VALUE_GET_STRING(r2->left)->len <= JS_STRING_ROPE_SHORT_LEN) {
             JSValue val, ret;
-            val = JS_ConcatString2(ctx, op1, js_dup(r2->left));
+            val = JS_ConcatString2(ctx, op1, js_dup(r2->left), charge);
             if (JS_IsException(val)) {
                 JS_FreeValue(ctx, op2);
                 return JS_EXCEPTION;
             }
-            ret = js_new_string_rope(ctx, val, js_dup(r2->right));
+            ret = js_concat_rope(ctx, val, js_dup(r2->right), charge);
             JS_FreeValue(ctx, op2);
             return ret;
         }
     }
-    return js_new_string_rope(ctx, op1, op2);
+    return js_concat_rope(ctx, op1, op2, charge);
+}
+
+static JSValue JS_ConcatString(JSContext *ctx, JSValue op1, JSValue op2)
+{
+    return js_concat_string_impl(ctx, op1, op2, false);
+}
+
+static JSValue js_concat_string_charged(JSContext *ctx, JSValue op1, JSValue op2)
+{
+    return js_concat_string_impl(ctx, op1, op2, true);
 }
 
 /* Shape support */
@@ -9737,7 +9770,7 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
 #define JS_POLL_FUEL_NAMES_FILL   350 /* and the atom it adds to the list, or an index of a fast array made into one (about 350 fuel) */
 #define JS_POLL_FUEL_NAMES_SORT   140 /* a step of the sort of the array-index names, per name and per level of the sort (about 140 fuel) */
 #define JS_POLL_FUEL_NAMES_FREE    60 /* an atom of the name list released, which the list's owner does once it has used the names (about 55 fuel) */
-#define JS_POLL_FUEL_NAMES_STRING 252 /* a name of that array that is a string of its own, an integer index made into one, freed whole (252.7 fuel: ticks of a free of 69,000 of them, 6.74M each at 300) */
+#define JS_POLL_FUEL_NAMES_STRING 240 /* a name of that array that is a string of its own, an integer index made into one, freed whole (252.7 fuel over the ticks of a free of 69,000 of them; a chunk of 32 is charged 10 units, 250 a name) */
 #define JS_POLL_FUEL_NAMES_RESULT  80 /* a name of the array Object.keys and its kin return, freed when the caller drops it (about 78 fuel) */
 #define JS_POLL_FUEL_NAMES_PAIR  1000 /* a [name, value] pair of the array Object.entries returns, freed with it (array, name and value) */
 #define JS_POLL_FUEL_FOR_IN_FREE  200 /* a name of the iterator for-in builds, freed when the loop ends (about 190 fuel) */
@@ -17439,17 +17472,10 @@ static no_inline __exception int js_add_slow(JSContext *ctx, JSValue *sp)
     }
 
     if (tag_is_string(tag1) || tag_is_string(tag2)) {
-        /* the operands' addresses, to tell afterwards whether a string was built; no operand is read through them */
-        void *s1 = tag_is_string(tag1) ? JS_VALUE_GET_PTR(op1) : NULL;
-        void *s2 = tag_is_string(tag2) ? JS_VALUE_GET_PTR(op2) : NULL;
-        void *r;
-        sp[-2] = JS_ConcatString(ctx, op1, op2);
+        /* each path debits the work it does, after it, and none of the user code (the conversions to a primitive) is left to follow */
+        sp[-2] = js_concat_string_charged(ctx, op1, op2);
         if (JS_IsException(sp[-2]))
             goto exception;
-        /* debited after the work, which none of the user code (the conversions to a primitive) is left to follow */
-        r = JS_VALUE_GET_PTR(sp[-2]);
-        js_debit_fixed_units(ctx, (r == s1 || r == s2) ? JS_POLL_UNITS_CONCAT_KEPT :
-                             (tag1 == JS_TAG_INT || tag2 == JS_TAG_INT) ? JS_POLL_UNITS_CONCAT_INT : JS_POLL_UNITS_CONCAT_BUILT);
         return 0;
     }
 
@@ -19260,6 +19286,7 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
 {
     JSValue iterator, enumobj, method, value;
     int is_array_iterator;
+    bool own_iterator;
     JSValue *arrp;
     uint32_t i, count32, pos;
 
@@ -19289,6 +19316,8 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
     enumobj = JS_GetIterator(ctx, sp[-1], false);
     if (JS_IsException(enumobj))
         return -1;
+    /* an operand that is its own iterator allocated none; sp[-1] is held by the stack, so no address is reused */
+    own_iterator = JS_VALUE_GET_TAG(sp[-1]) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(enumobj) == JS_VALUE_GET_OBJ(sp[-1]);
     method = JS_GetProperty(ctx, enumobj, JS_ATOM_next);
     if (JS_IsException(method)) {
         JS_FreeValue(ctx, enumobj);
@@ -19333,7 +19362,7 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
                 goto exception;
         }
     }
-    js_debit_fixed_units(ctx, JS_POLL_UNITS_APPEND);
+    js_debit_fixed_units(ctx, own_iterator ? JS_POLL_UNITS_APPEND_SELF : JS_POLL_UNITS_APPEND);
     /* Note: could raise an error if too many elements */
     sp[-2] = js_int32(pos);
     JS_FreeValue(ctx, enumobj);
