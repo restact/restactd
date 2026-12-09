@@ -201,6 +201,9 @@ pub(crate) mod native_shadow_tests;
 pub(crate) mod registry_restore_work_tests;
 #[cfg(test)]
 pub(crate) mod blocking_offload_tests;
+/// restact#1820: a failed blocking task's text never reaches a problem detail.
+#[cfg(test)]
+pub(crate) mod blocking_task_detail_1820_tests;
 #[cfg(test)]
 pub(crate) mod idem_runtime_thread_tests;
 /// Host faults answer `internal` / `unavailable`.
