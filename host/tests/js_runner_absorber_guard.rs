@@ -3,21 +3,16 @@
 //! Skipped when the runner is not built; a panic under `RESTACT_REQUIRE_JS=1`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod js_runner_support;
-use js_runner_support::{run, runner_path, shared, Opts, Outcome};
+use js_runner_support::{run, runner_path, shared, Opts};
 
 #[test]
 fn a_verb_on_the_shipped_runner_has_no_absorber_global() {
     let Some(sh) = shared() else { return };
     let r = run(sh, "function invoke(i) { return typeof __absorb + ',' + typeof log; }", &Opts::default());
-    match &r.outcome {
-        Outcome::Returned(s) => assert!(s.contains("undefined,function"), "want the absorber undefined and log defined, got {s}"),
-        other => panic!("the call must return, got {other:?}"),
-    }
+    let answer = r.returned.as_deref().map(String::from_utf8_lossy);
+    assert_eq!(answer.as_deref(), Some("undefined,function"), "want the absorber undefined and log defined ({:?})", r.outcome);
     let r = run(sh, "function invoke(i) { __absorb(function () {}); return 'ran'; }", &Opts::default());
-    match &r.outcome {
-        Outcome::Returned(s) => assert!(!s.contains("ran") && s.contains("ReferenceError"), "calling the absorber must fail as an unknown name, got {s}"),
-        other => panic!("the call must return, got {other:?}"),
-    }
+    assert!(r.returned.is_none(), "calling the absorber must fail as an unknown name ({:?})", r.outcome);
 }
 
 #[test]
