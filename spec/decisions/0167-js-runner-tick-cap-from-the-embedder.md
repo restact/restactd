@@ -13,7 +13,8 @@ summary: >-
 for a bad value or `0`, Python as a separate follow-up, and this ADR as a new record rather than an
 in-place amendment. **Amends:** ADR-0024 (sub-decision 4). **Feature token:** none (D4). **Driven by:**
 embedders that run the runner without wasm fuel, such as a jco host on Node, Cloudflare Workers, Deno or a
-browser, where the cap is the runner's only CPU bound.
+browser, where the cap is the runner's only CPU bound. D2, the facts list, the deferred alternative and the
+stale-value residual were revised on 2026-12-08 to rest on ADR-0171 D11, by Chris Byrd's ruling on restactd#1998.
 
 ## Context
 
@@ -114,7 +115,7 @@ Facts the decision rests on:
 - **restactd deriving a cap from per-verb fuel and setting it.** Rejected: fuel is exact already, a second
   coarser bound could trip first and change error paths, and restactd would become a setter.
 - **Reading `wasi:cli/environment` directly on every run, so the value is true per call under instance
-  reuse.** Deferred: it needs a new dependency in the untrusted-script trusted base or a runner-local
+  reuse.** Not needed: it needs a new dependency in the untrusted-script trusted base or a runner-local
   world, and the runner serves one call per instance (ADR-0171 D11), so no call can see another's value.
 - **A lint banning the name in the host source.** Rejected: the empty-environment test is stronger, because
   it also catches an inherited environment.

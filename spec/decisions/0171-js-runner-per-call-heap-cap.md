@@ -2,9 +2,10 @@
 status: accepted
 amends: [24]
 summary: >-
-  The JS runner's frame gains an options flag (bit 0x80 of the mode byte) that adds a u32 LE heap cap after
-  it; the cap only lowers the 24 MiB QuickJS heap, and exhaustion is memory-limit (507). restactd sends no cap. The runner declares a 160 MiB linear-memory maximum, and restactd refuses a grow
-  past a guest's own maximum before charging it (507). No wit/ or standard change.
+  The JS runner's frame gains an options flag (bit 0x80 of the mode byte) that adds a u32 LE heap cap; it only
+  lowers the 24 MiB QuickJS heap, and exhaustion is memory-limit (507). restactd sends no cap. The runner
+  declares a 160 MiB memory maximum, and restactd refuses a grow past it (507). A runner instance serves one
+  call and refuses a second (internal). No wit/ or standard change.
 ---
 # ADR-0171 — A per-call heap cap in the JS runner's frame
 
@@ -12,8 +13,8 @@ summary: >-
 D9 and D10 were added on 2026-11-17, with the sentences in D6, Alternatives considered, Consequences, Channel
 reach and Residual risk that depend on them, approved by Christopher Byrd on restactd#1238, 2026-11-17. D4 was amended by ADR-0179 on 2026-11-17, within the
 maintainers' standing approval of restactd#1239: exhaustion is `memory-limit`, and the sentences below that
-depended on it moved with it. D11 and the changes it carries (the premise, D8's second half, the alternatives
-and the residual risk) were added on 2026-12-08 by Chris Byrd's ruling on restactd#1998.
+depended on it moved with it. D11 and the changes it carries (the premise, Context, D2, D8's second half, the
+alternatives and the residual risk) were added on 2026-12-08 by Chris Byrd's ruling on restactd#1998.
 **Amends:** ADR-0024 (the runner frame). **Feature token:** none (D7). **Driven by:** an embedder with no memory
 limiter, such as a jco host, which cannot honour a deploy's memory limit below the runner's fixed 24 MiB heap. **No `wit/`, x-restact schema, registry, draft or discovery change.**
 
@@ -145,6 +146,8 @@ troubleshooting `507` row and the publish-options cheat-sheet.
 
 - The cap bounds the QuickJS heap only. The runner bounds its own linear memory at 160 MiB (D9) and an
   embedder may bound it lower with its own limiter.
+- The one-call flag lives in the instance's linear memory. A corruption that reaches it could clear it, so the
+  guard catches an embedder's reuse, and a fresh instance per call remains the defence.
 - A result that fails to convert leaks the input's size of linear memory (restactd#1563). The leak ends with the
   call, because the instance serves no other (D11).
 - The Python runner declares no maximum yet (restactd#1564). The input is copied once more than needed

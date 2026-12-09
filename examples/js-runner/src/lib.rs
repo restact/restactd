@@ -1382,7 +1382,7 @@ mod tests {
             .expect("the calls do not panic");
             let e = r.expect_err(label);
             assert_eq!(e.code, "internal", "{label}: {}", e.message);
-            assert!(!e.message.is_empty(), "{label}: the refusal names itself");
+            assert_eq!(e.message, "a runner instance serves one call", "{label}");
         }
     }
 
@@ -1400,6 +1400,7 @@ mod tests {
         })
         .join()
         .expect("the calls do not panic");
+        assert_eq!(used, "a runner instance serves one call");
         assert_ne!(used, fresh, "a used instance's refusal is not the frame parser's: {used}");
     }
 

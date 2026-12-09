@@ -402,8 +402,10 @@ fn a_second_call_on_one_runner_instance_is_refused_and_a_fresh_instance_serves()
     assert!(same[0].is_ok(), "control: the first call on the instance runs: {:?}", same[0]);
     let (code, message) = guest_code(&same[1]);
     assert_eq!(code, "internal", "the second RUN on one instance: {message}");
+    assert_eq!(message, "a runner instance serves one call");
     let (code, message) = guest_code(&same[2]);
     assert_eq!(code, "internal", "a VALIDATE after a call on one instance: {message}");
+    assert_eq!(message, "a runner instance serves one call");
 
     let Some(fresh) = run_frames(vec![uncapped_frame(frame::FRAME_RUN, TRIVIAL), uncapped_frame(frame::FRAME_RUN, TRIVIAL)]) else {
         return;
