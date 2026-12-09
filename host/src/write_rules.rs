@@ -337,8 +337,8 @@ impl WriteRules {
     }
 
     /// A seed's verb route: canonical, within the route bound, naming a verb on a concrete object path (the root
-    /// scope and a leading wildcard are operator-gated over HTTP and are never seeded), and not anchored at or below
-    /// the secrets mount.
+    /// scope and a leading wildcard are operator-gated over HTTP and are never seeded), on an anchor an object entry
+    /// could name.
     pub(crate) fn check_seed_route(&self, route: &str) -> Result<(), Refusal> {
         if route.chars().any(char::is_control) {
             return Err(Refusal::invalid("route may not contain a control character", ""));
@@ -356,10 +356,9 @@ impl WriteRules {
         if first.starts_with('{') || first == "*" {
             return Err(Refusal::invalid("a verb anchored at a leading wildcard cannot be seeded", ""));
         }
-        if self.at_or_below_secrets_mount(object_path) {
-            return Err(Refusal::invalid("route is anchored at or below the secrets mount", ""));
-        }
-        Ok(())
+        // The anchor is an object path: whatever an object entry may not be, a verb's anchor may not be (`a:b:c` is
+        // the verb `c` on `a:b`, which an object entry could not name).
+        self.check_seed_object_path(object_path)
     }
 
     /// The declared `calls`: no URI scheme (the grammar reserves that form for calls to other servers, so a scheme

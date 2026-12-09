@@ -138,6 +138,8 @@ pub(crate) struct Root {
     path: PathBuf,
     dir: std::fs::File,
     confine: Confine,
+    /// Whether the weaker open has been announced for this directory.
+    warned: std::sync::atomic::AtomicBool,
 }
 
 impl Root {
@@ -148,7 +150,7 @@ impl Root {
     pub(crate) fn open_with(path: &Path, confine: Confine) -> std::io::Result<Self> {
         let path = std::fs::canonicalize(path)?;
         let dir = std::fs::File::open(&path)?;
-        Ok(Root { path, dir, confine })
+        Ok(Root { path, dir, confine, warned: std::sync::atomic::AtomicBool::new(false) })
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -181,7 +183,16 @@ impl Root {
             match openat2(&self.dir, rel, flags, Mode::empty(), ResolveFlags::BENEATH | ResolveFlags::NO_MAGICLINKS) {
                 Ok(fd) => return Ok(std::fs::File::from(fd)),
                 // A kernel (or a seccomp profile) without openat2 gets the canonicalising read.
-                Err(Errno::NOSYS | Errno::PERM) => {}
+                Err(e @ (Errno::NOSYS | Errno::PERM)) => {
+                    if !self.warned.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        tracing::warn!(
+                            target: crate::telemetry::facade::TARGET_BOOT,
+                            "warning: seed: {}: openat2 is unavailable ({}); files are confined by canonicalising, which a swap between the check and the open can defeat",
+                            field(&self.path.display().to_string()),
+                            std::io::Error::from(e)
+                        );
+                    }
+                }
                 Err(Errno::NOENT) => return Err(ReadFailure::Missing),
                 Err(Errno::XDEV | Errno::LOOP) => return Err(ReadFailure::Refused("leaves its directory".into())),
                 Err(e) => return Err(ReadFailure::Refused(format!("cannot be opened: {}", std::io::Error::from(e)))),
@@ -446,7 +457,8 @@ fn plan_verb(rules: &WriteRules, root: &Root, f: &Fields, optional: bool, seen: 
     };
     let mut policy = Policy::default_for("anonymous");
     if let Some(token) = f.str("exec")? {
-        let subject = (token.len() <= MAX_MATCHER_BYTES).then(|| Subject::try_parse_verb(token)).flatten();
+        // `prop:` needs an instance's attributes, which a verb policy has none of; PUT :policy refuses it too.
+        let subject = (token.len() <= MAX_MATCHER_BYTES).then(|| Subject::try_parse_verb(token)).flatten().filter(|s| !matches!(s, Subject::Prop(_)));
         policy.execute = vec![subject.ok_or("'exec' must be one subject matcher (public, owner, sub:, role:, group:, scope:, claim:, readers:)")?];
     }
     let calls = f.strings("calls")?.unwrap_or_default();
@@ -522,6 +534,8 @@ fn plan_object(rules: &WriteRules, root: &Root, f: &Fields, optional: bool, seen
         return Err(format!("member '{}' is null; a seed sets members and never removes one", field(name)));
     }
     let mut text = Vec::new();
+    // The executor caps the stored object at MAX_OBJECT_BYTES; a seed that cannot fit is refused at plan.
+    let mut held = serde_json::to_vec(&members.incoming).map_or(0, |v| v.len());
     for (name, v) in f.object("text")?.unwrap_or(&empty) {
         let file = v.as_str().ok_or_else(|| format!("text member '{}' must name a file", field(name)))?;
         if name.is_empty() || crate::wasm_exec::props::is_reserved_property(name) {
@@ -539,6 +553,10 @@ fn plan_object(rules: &WriteRules, root: &Root, f: &Fields, optional: bool, seen
         let content = String::from_utf8(bytes).map_err(|_| format!("text file '{}' is not UTF-8", field(file)))?;
         if content.contains('\0') {
             return Err(format!("text file '{}' contains NUL", field(file)));
+        }
+        held += content.len();
+        if held > crate::wasm_exec::MAX_OBJECT_BYTES {
+            return Err(format!("the object would hold {held} bytes; the limit is {}", crate::wasm_exec::MAX_OBJECT_BYTES));
         }
         text.push(TextMember { name: name.clone(), file: file.to_string(), sha256: store::sha256_hex(content.as_bytes()) });
     }
@@ -792,6 +810,8 @@ mod tests {
             ("root scope", json!({ "verb": ":x", "module": "ok.js" })),
             ("wildcard root scope", json!({ "verb": "{id}:x", "module": "ok.js" })),
             ("leading wildcard", json!({ "verb": "{id}/a:go", "module": "ok.js" })),
+            ("colon in the anchor", json!({ "verb": "a:b:c", "module": "ok.js" })),
+            ("prop exec", json!({ "verb": "p:a", "module": "ok.js", "exec": "prop:owner" })),
             ("no verb name", json!({ "verb": "a/b", "module": "ok.js" })),
             ("non-canonical route", json!({ "verb": "a//b:go", "module": "ok.js" })),
             ("bad calls entry", json!({ "verb": "p:a", "module": "ok.js", "calls": ["!!"] })),
@@ -820,6 +840,16 @@ mod tests {
     fn exec_refuses_a_prop_matcher_as_a_verb_policy_write_does() {
         let e = refused_entry(json!({ "verb": "p:a", "module": "ok.js", "exec": "prop:owner" }));
         assert!(e.contains("exec"), "{e}");
+    }
+
+    #[test]
+    fn text_members_are_bounded_together_not_only_one_by_one() {
+        let half = vec![b'x'; crate::wasm_exec::MAX_OBJECT_BYTES / 2 + 1];
+        let e = refused(&manifest(vec![json!({ "object": "tot/o", "text": { "a": "a.txt", "b": "b.txt" } })]), &[("a.txt", &half), ("b.txt", &half)]);
+        assert!(e.contains("would hold"), "{e}");
+        let small = vec![b'x'; crate::wasm_exec::MAX_OBJECT_BYTES / 4];
+        let d = dir_with(&manifest(vec![json!({ "object": "tot/o", "text": { "a": "a.txt", "b": "b.txt" } })]), &[("a.txt", &small), ("b.txt", &small)]);
+        assert!(plan_of(&d).is_ok());
     }
 
     #[test]

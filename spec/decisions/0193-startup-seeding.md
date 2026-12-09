@@ -41,9 +41,9 @@ Each directory holds `restact-seed.json`: `{"restact_seed": 1, "entries": [...]}
 extension sets the media type and the cap (`MAX_MODULE_BYTES` for wasm, `MAX_SOURCE_BYTES` for scripts). Two defaults differ from
 HTTP: the policy is `default_for("anonymous")` with `exec` replacing `execute`, and every grant defaults to `deny`.
 `runs_as`, `invoker`, `input_schema`, `output_schema`, `requires`, `http` and `owner` are refused, and so are root scope and a
-route anchored under the secrets mount. An object entry carries `members` (the data-plane PUT member rules; `$policy` allowed;
+route anchored at or below any object the secrets mount names (stricter than ADR-0087; seeds only). An object entry carries `members` (the data-plane PUT member rules; `$policy` allowed;
 `$owner`, other `$` names and `null` refused) and `text` (member name to a UTF-8 file); its path passes the data plane's path
-check and is never under the secrets mount (ADR-0087). A route or path declared twice is refused.
+check and is never at or below any object the secrets mount names (stricter than ADR-0087; seeds only). A route or path declared twice is refused.
 
 ### D3 — Confinement
 Each directory is its own root. Paths are relative with normal components only. On Linux each file opens with `openat2`
