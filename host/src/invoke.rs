@@ -1755,11 +1755,12 @@ fn produced_response_with_read_set(
     // "no type" to the hardening. One that isn't a valid header value is served as octet-stream.
     let undeclared = chosen.is_none();
     let chosen = chosen.unwrap_or_else(|| "application/octet-stream".to_string());
-    let (ct, ct_str) = match HeaderValue::from_str(&chosen) {
-        Ok(hv) => (hv, chosen),
+    let (ct, ct_str, unsendable) = match HeaderValue::from_str(&chosen) {
+        Ok(hv) => (hv, chosen, false),
         Err(_) => (
             HeaderValue::from_static("application/octet-stream"),
             "application/octet-stream".to_string(),
+            true,
         ),
     };
     let is_presentation = ct_str == crate::discovery::PRESENTATION_MEDIA_TYPE;
@@ -1773,6 +1774,11 @@ fn produced_response_with_read_set(
     // A verb's output is attacker-controlled (it may render uploaded object data)
     // and is served on the host's own origin; every type is hardened in one place.
     crate::http_util::harden_verb_output_headers(h, &ct_str);
+    // The verb asked for a type the host cannot send as written (a non-ASCII parameter, say), so
+    // nothing vouches for what it meant: fail closed as for a value that is not one media type.
+    if unsendable {
+        h.insert(axum::http::header::CONTENT_DISPOSITION, HeaderValue::from_static("attachment"));
+    }
     // #1092: the headers ride the `targeted-invalidation` advertisement, never beyond it.
     if is_presentation && crate::discovery::targeted_invalidation_advertised(state) {
         if let Some((reqctx, principal)) = read_set {
