@@ -3273,34 +3273,100 @@ mod builtin_abort_tests {
         );
     }
 
-    /// JSON.stringify cut off at each of its polls (the call entry, the replacer array, the count and the quoting of a long string,
-    /// the poll after a growth of its output, the widening of the output in pieces) frees the stack, the buffer and the key list it
-    /// holds: the memory in use after each cut is what it was before.
+    /// What a sweep of caps over a JSON.stringify scenario found: the cuts the script took, those whose stack names stringify (a
+    /// poll of the call itself, not of the loop around it), and the caps after which memory stayed in use.
+    struct StringifySweep {
+        cuts: usize,
+        inside: usize,
+        leaks: Vec<(u32, usize)>,
+    }
+
+    /// The caps from the least that lets `setup` finish, `span` of them, one tick apart: the abort lands at a different point of
+    /// the call at each, and the memory in use after each is compared with what it was before.
+    fn sweep_stringify(setup: &str, script: &str, span: u32) -> StringifySweep {
+        let ready = |cap: u32| {
+            let (rt, _, _) = crate::new_runtime(cap, 24 << 20).unwrap();
+            let ctx = rquickjs::Context::full(&rt).unwrap();
+            let ok = ctx.with(|c| {
+                let ok = c.eval::<(), _>(setup).is_ok();
+                let _ = c.catch();
+                ok
+            });
+            (ok, rt, ctx)
+        };
+        let first = (1u32..).find(|cap| ready(*cap).0).unwrap();
+        let mut found = StringifySweep { cuts: 0, inside: 0, leaks: Vec::new() };
+        for cap in first..first + span {
+            let (ok, rt, ctx) = ready(cap);
+            assert!(ok, "the setup is cut off at {cap} ticks but not at {first}");
+            rt.run_gc();
+            let before = rt.memory_usage().malloc_size;
+            ctx.with(|c| {
+                if c.eval::<(), _>(script).is_err() {
+                    found.cuts += 1;
+                    let e = c.catch();
+                    let stack = rquickjs::Exception::from_value(e).map(|x| x.stack().unwrap_or_default()).unwrap_or_default();
+                    if stack.contains("stringify") {
+                        found.inside += 1;
+                    }
+                } else {
+                    let _ = c.catch();
+                }
+            });
+            rt.run_gc();
+            let after = rt.memory_usage().malloc_size;
+            if after >= before + (1 << 14) {
+                found.leaks.push((cap, (after - before) as usize));
+            }
+        }
+        found
+    }
+
+    /// JSON.stringify cut off at each tick leaves nothing behind. The loops of small calls vary the work between calls, so the
+    /// ticks do not fall at the same point of each call and cut the call entry and the replacer array (a leak planted at each
+    /// poll was found by these scenarios: the seven polls of the call entry, the replacer, the count, the quoting, the copy after
+    /// a growth, the copy of a widening and its pieces). A long string is cut in its count and its quoting; two strings of
+    /// 3.6 and 4 MiB in the copy after the growth of the output; a narrow output of 1.5 and 1.7 MiB followed by a wide string
+    /// in the copy of its widening and in the pieces. Each scenario must be cut inside JSON.stringify at least once.
     #[test]
     fn an_aborted_json_stringify_frees_what_it_holds() {
-        const WIDE: &str = "String.fromCharCode(256)";
-        for (setup, script, what, span, step) in [
-            ("var o = { a: 'x', b: [1, 'y'], c: { d: 'z' } }; o.a;", "for (var j = 0; j < 200; j++) JSON.stringify(o)", "calls of tiny objects", 40, 1),
-            (
-                "var o = {}, ks = []; for (var k = 0; k < 600; k++) { o['k' + k] = k; ks.push('k' + k); } ks.length;",
-                "for (var j = 0; j < 60; j++) JSON.stringify(o, ks)",
-                "calls with a replacer array",
-                40,
-                1,
-            ),
-            ("var s = 'a'.repeat(1 << 21); s.charCodeAt(0);", "JSON.stringify(s)", "quoting of a long string", 40, 1),
-            ("var s = '\"'.repeat(1 << 20); s.charCodeAt(0);", "JSON.stringify(s)", "quoting of a long string of escapes", 40, 1),
-            ("var s = 'a'.repeat(1 << 20), a = [s, s, s, s]; s.charCodeAt(0);", "JSON.stringify(a)", "growth of the output past a megabyte", 40, 1),
-            (
-                &format!("var s = 'a'.repeat(1 << 19), a = [s, {WIDE}]; s.charCodeAt(0);"),
-                "JSON.stringify(a)",
-                "widening of the output",
-                40,
-                1,
-            ),
-        ] {
-            a_call_cut_off_at_every_tick_leaves_nothing_behind(setup, script, what, span, step, "");
+        const SMALL: &str = "var vals = [undefined, 1, 'ab', null, true, [], {}, { a: 'x', b: [1, 'y'] }, { c: { d: 'z' } }, ['p', 'q']], ks = ['a', 'c'], n = vals.length; n;";
+        let small = |call: &str| format!("for (var j = 0; j < 60000; j++) {{ for (var q = 0; q < j % 7; q++) {{}} {call}; }}");
+        let mut scenarios: Vec<(String, String, String, u32)> = vec![
+            (SMALL.into(), small("JSON.stringify(vals[j % n])"), "calls of small values".into(), 40),
+            (SMALL.into(), small("JSON.stringify(vals[j % n], [])"), "calls with an empty replacer array".into(), 40),
+            (SMALL.into(), small("JSON.stringify(vals[j % n], ks)"), "calls with a replacer array".into(), 40),
+            ("var s = 'a'.repeat(1 << 21); s.charCodeAt(0);".into(), "JSON.stringify(s)".into(), "a long string".into(), 80),
+            ("var s = '\"'.repeat(1 << 20); s.charCodeAt(0);".into(), "JSON.stringify(s)".into(), "a long string of escapes".into(), 60),
+        ];
+        for len in [4194304, 3600000] {
+            scenarios.push((
+                format!("var s = 'a'.repeat({len}), a = [s, s]; s.charCodeAt(0);"),
+                "JSON.stringify(a)".into(),
+                format!("two strings of {len} characters"),
+                200,
+            ));
         }
+        for len in [1500000, 1700000] {
+            scenarios.push((
+                format!("var s = 'a'.repeat({len}), a = [s, String.fromCharCode(256)]; s.charCodeAt(0);"),
+                "JSON.stringify(a)".into(),
+                format!("{len} narrow characters, then a wide one"),
+                80,
+            ));
+        }
+        let mut failures = Vec::new();
+        for (setup, script, what, span) in &scenarios {
+            let found = sweep_stringify(setup, script, *span);
+            eprintln!("SWEEP {what}: {} cuts, {} inside JSON.stringify, leaks {:?}", found.cuts, found.inside, found.leaks);
+            if !found.leaks.is_empty() {
+                failures.push(format!("{what} left memory behind after {:?}", found.leaks));
+            }
+            if found.inside == 0 {
+                failures.push(format!("{what} was never cut inside JSON.stringify ({} cuts)", found.cuts));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// A number of more than 1,024 characters is read from its leading digits and a decimal exponent and must round correctly.

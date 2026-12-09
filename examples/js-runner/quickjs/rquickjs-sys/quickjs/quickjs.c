@@ -9191,8 +9191,8 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
 #define JS_POLL_FUEL_JSON_REPLACER 1600 /* a replacer array, beside the call: its list, its length and the names it skips (760 fuel for the list; 10,300 in all for an empty list over {} against 9,600 without one) */
 #define JS_POLL_FUEL_JSON_WIDEN     45 /* a character of the output widened to 16 bits by a copy (43 measured) */
 #define JS_POLL_JSON_WIDEN_MAX 16384 /* characters of the output widened per charge */
-#define JS_POLL_FUEL_JSON_COUNT 30 /* a character of 8-bit text counted for the length of its quoted form, before it is quoted (29 measured) */
-#define JS_POLL_FUEL_JSON_COUNT_WIDE 50 /* and of wide text (49) */
+#define JS_POLL_FUEL_JSON_COUNT 40 /* a character of 8-bit text counted for the length of its quoted form, before it is quoted (29 measured, up to 39 for a control character, whose count is dearer) */
+#define JS_POLL_FUEL_JSON_COUNT_WIDE 70 /* and of wide text (49, and more for a surrogate) */
 #define JS_POLL_JSON_COUNT_CHUNK 2048 /* characters counted per charge */
 #define JS_POLL_JSON_QUOTE_CHUNK (JS_INTERRUPT_POLL_INTERVAL >> 3) /* characters quoted per poll: the dearest costs 1,900 fuel, so a chunk stays near 0.5M */
 #define JS_POLL_APPEND_CHUNK    4096 /* characters of a replacement or a captured string copied per poll */
@@ -15718,14 +15718,17 @@ static no_inline int js_json_buffer_reserve(JSContext *ctx, StringBuffer *b, int
 }
 
 /* The characters of the quoted form of p between its quotes, counted a chunk at a time, charged and polled, so the output buffer
-   is made room for once, by the finished length, as it is for every other string. Returns -1 on an interrupt. */
-static int js_json_quoted_length(JSContext *ctx, JSString *p, int64_t *plen)
+   is made room for once, by the finished length, as it is for every other string. *pwide is set when a character that
+   stays unescaped is over 0xFF, as base widens its output only for one: a string wide through lone surrogates, which are
+   written as \uXXXX, quotes to ASCII. Returns -1 on an interrupt. */
+static int js_json_quoted_length(JSContext *ctx, JSString *p, int64_t *plen, bool *pwide)
 {
     int i, i0, end;
     int64_t n;
     uint32_t c;
 
     n = p->len;
+    *pwide = false;
     for (i = 0; i < p->len; ) {
         i0 = i;
         end = p->len - i > JS_POLL_JSON_COUNT_CHUNK ? i + JS_POLL_JSON_COUNT_CHUNK : p->len;
@@ -15742,12 +15745,15 @@ static int js_json_quoted_length(JSContext *ctx, JSString *p, int64_t *plen)
                 c = str16(p)[i++];
                 if (is_hi_surrogate(c) && i < p->len && is_lo_surrogate(str16(p)[i])) {
                     i++; /* a pair is one character, written whole */
+                    *pwide = true;
                 } else if (c < 32) {
                     n += (c == '\t' || c == '\n' || c == '\r' || c == '\b' || c == '\f') ? 1 : 5;
                 } else if (c == '\"' || c == '\\') {
                     n++;
                 } else if (is_surrogate(c)) {
                     n += 5;
+                } else if (c > 0xff) {
+                    *pwide = true;
                 }
             }
         }
@@ -15767,6 +15773,7 @@ static int js_json_append_quoted(JSContext *ctx, StringBuffer *b, JSValueConst v
     int i, i0, end;
     int64_t extra, need, quoted;
     uint32_t c;
+    bool wide;
     char buf[16];
 
     val = JS_ToStringCheckObject(ctx, val1);
@@ -15775,11 +15782,11 @@ static int js_json_append_quoted(JSContext *ctx, StringBuffer *b, JSValueConst v
     p = JS_VALUE_GET_STRING(val);
 
     /* Room for the whole quoted string once (past the longest string it throws), so nothing below grows the buffer. */
-    if (js_json_quoted_length(ctx, p, &quoted))
+    if (js_json_quoted_length(ctx, p, &quoted, &wide))
         goto fail;
     need = (int64_t)b->len + quoted + 2;
-    if ((need > b->size || (p->is_wide_char && !b->is_wide_char)) &&
-        js_json_buffer_reserve(ctx, b, need > JS_STRING_LEN_MAX ? JS_STRING_LEN_MAX + 1 : (int)need, p->is_wide_char))
+    if ((need > b->size || (wide && !b->is_wide_char)) &&
+        js_json_buffer_reserve(ctx, b, need > JS_STRING_LEN_MAX ? JS_STRING_LEN_MAX + 1 : (int)need, wide))
         goto fail;
     if (string_buffer_putc8(b, '\"'))
         goto fail;

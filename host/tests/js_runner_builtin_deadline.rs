@@ -289,7 +289,8 @@ fn hot_after_setup_under(name: &str, setup: &str, body: &str, ceiling: u64) {
     assert!(low >= MIN_FUEL_PER_TICK, "{name}: a gap of {low} fuel between clock reads is under the {MIN_FUEL_PER_TICK} floor");
 }
 
-/// The ceiling of a cell that holds one realloc's copy of a buffer of megabytes (restactd#1578): the copy is charged after it, not split.
+/// The ceiling of a cell that holds one realloc's copy of a buffer of megabytes (restactd#1578; ADR-0182, Approval 2026-12-09): the copy
+/// is charged after it, not split.
 const REALLOC_RESIDUAL_GAP_FUEL: u64 = 20_000_000;
 
 macro_rules! hot_setup_residual_cases {
@@ -2274,6 +2275,12 @@ hot_setup_cases! {
         "var s = 'a'.repeat(3 << 20) + '\"'.repeat(1 << 20); s.charCodeAt(0);", "for (;;) { JSON.stringify(s); }";
     json_stringify_1_5mi_control_characters_in_a_loop =>
         "var s = String.fromCharCode(1).repeat(3 << 19); s.charCodeAt(0);", "for (;;) { JSON.stringify(s); }";
+    json_stringify_1_5mi_lone_surrogates_in_a_loop =>
+        "var s = String.fromCharCode(0xd800).repeat(3 << 19); s.charCodeAt(0);", "for (;;) { JSON.stringify(s); }";
+    json_stringify_1_5mi_newlines_in_a_loop =>
+        "var s = '\\n'.repeat(3 << 19); s.charCodeAt(0);", "for (;;) { JSON.stringify(s); }";
+    json_stringify_1_5mi_wide_quotes_in_a_loop =>
+        "var s = (String.fromCharCode(256) + '\"').repeat(3 << 18); s.charCodeAt(0);", "for (;;) { JSON.stringify(s); }";
     // A member's key and value are charged together: its fixed cost is covered once, not once for each.
     json_stringify_5000_members_of_36_character_keys_and_37_character_values_in_a_loop =>
         "var o = {}, v = 'v'.repeat(37); for (var k = 0; k < 5000; k++) o['k' + String(k).padStart(35, '0')] = v;", "for (;;) { JSON.stringify(o); }";
@@ -2354,6 +2361,26 @@ fn json_stringify_of_11218_strings_of_1ki_quotes_fits_the_heap() {
         "11218 strings of 1 Ki quotes",
         "var a = Array(11218).fill('\"'.repeat(1024)); return 'ok:' + JSON.stringify(a).length;",
         "ok:23008119",
+    );
+}
+
+// A string that is wide only through a lone surrogate quotes to ASCII (the surrogate is written as \uXXXX), so its output stays 8-bit,
+// as the unpatched engine's does: widening it would double the bytes. 4,761,523 characters twice is the size the unpatched engine fits.
+#[test]
+fn json_stringify_of_a_string_wide_through_a_lone_surrogate_twice_fits_the_heap() {
+    json_stringify_fits_the_heap(
+        "array of two",
+        "var s = 'a'.repeat(4761523) + String.fromCharCode(0xd800); return 'ok:' + JSON.stringify([s, s]).length;",
+        "ok:9523065",
+    );
+}
+
+#[test]
+fn json_stringify_of_two_members_wide_through_a_lone_surrogate_fits_the_heap() {
+    json_stringify_fits_the_heap(
+        "object of two",
+        "var s = 'a'.repeat(4761523) + String.fromCharCode(0xd800); return 'ok:' + JSON.stringify({ k: s, j: s }).length;",
+        "ok:9523073",
     );
 }
 
