@@ -111,10 +111,8 @@ fn cfad2647_script_keeps_running_after_an_error_is_built() {
     assert_eq!(String::from_utf8_lossy(&out), "ok:23true");
 }
 
-/// ae8e980: an atom that cannot be allocated returned the marker with nothing thrown. Red until the atom-allocation fix,
-/// ported with the out-of-memory GC fix, is in this tree.
+/// ae8e980: an atom that cannot be allocated returned the marker with nothing thrown.
 #[test]
-#[ignore = "red until the atom-allocation fix ported with the out-of-memory GC fix is in this tree"]
 fn cae8e980_atom_out_of_memory_never_hands_script_the_marker() {
     let script = "function invoke(i){ try { var keep=[]; for (var n=0;n<4000;n++){ var o={}; o['k'+n]=n; keep.push(o); } } \
         catch(e) { return 'caught:'+typeof e; } return 'none'; }";
