@@ -1226,8 +1226,8 @@ static void cng1844_weak_map_symbol_values_finalizer(void)
     }
 }
 
-/* The b1_ cells check the parts of the memory-limit and parser patches that a pristine engine does not carry (or only
- * partly carries), so a re-vendor that drops one as "upstream" is caught by a run and not by a reading. A cell that is red
+/* These cells check the parts of the memory-limit and parser patches that a pristine engine does not carry (or only
+ * partly carry), so a re-vendor that drops one as "upstream" is caught by a run and not by a reading. A cell that is red
  * on a pristine engine (QJS_SRC pointing at one) and green on the patched one proves its patch; a cell that is green on both
  * says so in its own comment and only guards against a regression. */
 
@@ -1277,18 +1277,29 @@ static void compile_is_refused(const char *what, const char *src, int eval_type)
     JS_FreeRuntime(rt);
 }
 
-/* the source is run and must end in an exception, with no memory fault */
-static void run_is_refused(const char *what, const char *src)
+/* the source is run and must end in an exception whose message holds `expect`, with no memory fault; an exception from
+ * the outer script (a SyntaxError that never reached the code under test) does not hold it */
+static void run_is_refused(const char *what, const char *src, const char *expect)
 {
     JSRuntime *rt = new_runtime();
     JSContext *ctx = JS_NewContext(rt);
-    JSValue ret = eval(ctx, src);
+    JSValue ret = eval(ctx, src), e, m;
+    const char *msg;
 
     if (!JS_IsException(ret)) {
         fprintf(stderr, "%s: the source ran to the end\n", what);
         exit(1);
     }
-    JS_FreeValue(ctx, JS_GetException(ctx));
+    e = JS_GetException(ctx);
+    m = JS_GetPropertyStr(ctx, e, "message");
+    msg = JS_ToCString(ctx, m);
+    if (!msg || !strstr(msg, expect)) {
+        fprintf(stderr, "%s: the exception is %s, expected one naming \"%s\"\n", what, msg ? msg : "?", expect);
+        exit(1);
+    }
+    JS_FreeCString(ctx, msg);
+    JS_FreeValue(ctx, m);
+    JS_FreeValue(ctx, e);
     JS_FreeContext(ctx);
     JS_FreeRuntime(rt);
 }
@@ -1297,14 +1308,14 @@ static void run_is_refused(const char *what, const char *src)
  * its own closure table, and its own closure table (16-bit, 65535) runs out part-way. The lookup for the variable that
  * did not fit gets a refusal (-1) from the table and must fail the compile; reading the table at that index is a read
  * before the start of an array. The first 30000 names are the eval code's own locals, the next 60000 are taken from the
- * closure of the eval function, so the refusal comes on one of those. A guard: the pristine engine refuses this one too. */
-static void b1_0046_closure_variable_limit_in_a_function_inside_eval(void)
+ * closure of the eval function, so the refusal comes on one of those. The pristine engine refuses this one too, so it only guards. */
+static void closure_variable_limit_in_a_function_inside_eval(void)
 {
     enum { OUTER = 30000, INNER = 30000 };
     Src eval_src = {0}, s = {0};
     int i;
 
-    src_add(&eval_src, "'use strict'; var ");
+    src_add(&eval_src, "\"use strict\"; var ");
     src_names(&eval_src, "e", INNER);
     src_add(&eval_src, "; function inner(){ ");
     for (i = 0; i < INNER; i++)
@@ -1320,14 +1331,14 @@ static void b1_0046_closure_variable_limit_in_a_function_inside_eval(void)
     src_add(&s, ";\n function B(){ var ");
     src_names(&s, "b", OUTER);
     src_add(&s, ";\n return eval('%s'); } return B; }\nA()();\n", eval_src.buf);
-    run_is_refused("function inside eval", s.buf);
+    run_is_refused("function inside eval", s.buf, "too many closure variables");
     free(eval_src.buf);
     free(s.buf);
 }
 
 /* 0046: the same lookups with the closure table failing to grow instead of reaching its limit, at every allocation of the
  * run in turn. A refused growth must fail the compile, not leave the lookup indexing the table with the refusal. */
-static void b1_0046_closure_table_growth_refused_in_a_function_inside_eval(void)
+static void closure_table_growth_refused_in_a_function_inside_eval(void)
 {
     Src s = {0};
     long n, requests;
@@ -1352,7 +1363,7 @@ static void b1_0046_closure_table_growth_refused_in_a_function_inside_eval(void)
  * compile in turn, so one of them is the growth of the hash table of a function that has many variables; the later
  * declarations of that function (more vars, and the on-demand arguments, this, new.target and function name) must find
  * the table and the count agree. */
-static void b1_0047_variable_table_growth_refused_then_more_declarations(void)
+static void variable_table_growth_refused_then_more_declarations(void)
 {
     Src s = {0};
     int i;
@@ -1369,7 +1380,7 @@ static void b1_0047_variable_table_growth_refused_then_more_declarations(void)
 
 /* 0047: a function that already has 65535 parameters gets a destructuring parameter, which needs one more slot. The
  * parser must fail there and return no function. A guard: the pristine engine refuses this one too. */
-static void b1_0047_destructured_parameter_without_a_slot(void)
+static void destructured_parameter_without_a_slot(void)
 {
     Src s = {0};
 
@@ -1380,14 +1391,9 @@ static void b1_0047_destructured_parameter_without_a_slot(void)
     free(s.buf);
 }
 
-/* 0045: an await using declaration where the function cannot await. Whatever bytecode a parser slip lets through, a
- * suspending opcode in a normal function must end in an error and never in the generator exit, which skips
- * close_var_refs() and leaves closures pointing into a frame that returned. The loop head is the path upstream closed;
- * the statement forms are the ones that would reach the same opcode, so each source either fails to compile or runs
- * to a plain error. The cell passes when none of them faults and none of them leaks. A guard: no source here reaches the opcode
- * on the pristine engine either, because its parser refuses each one; the runtime check is defence in depth that no script
- * can reach today, so a re-vendor that keeps it keeps it on the strength of this reading, and one that drops it is not caught. */
-static void b1_0045_suspending_opcode_in_a_normal_function(void)
+/* 0045: `await using` where the function cannot await must fail to compile or end in a plain error, never reach the generator
+ * exit of a normal function. Guard only: the pristine parser refuses every source here, so the runtime check is not reachable. */
+static void suspending_opcode_in_a_normal_function(void)
 {
     static const char *sources[] = {
         "class C { static { for (await using x of [{ [Symbol.asyncDispose]() {} }]) { (() => x)(); } } }",
@@ -1415,11 +1421,8 @@ static void b1_0045_suspending_opcode_in_a_normal_function(void)
     }
 }
 
-/* 0042: an async generator's return() on a finished generator awaits the returned value, and the closure that resumes it
- * must act only in the state that registered it. The sweep fails each allocation of the run in turn, so the registration
- * of the awaited value fails at every point of it, with requests queued behind it in each state. The cell passes when
- * nothing faults, nothing leaks and no assertion of the engine fires. A guard: the pristine engine passes it as well; the
- * resume closure is hidden from script, so the sweep is the only way to put the generator in a state it did not expect. */
+/* 0042: the closure that resumes an async generator's awaited return() must act only in the state that registered it; the
+ * sweep fails each allocation of the run in turn. Guard only: the pristine engine passes it, the closure is hidden from script. */
 static long async_generator_run(const char *script, long fail_at)
 {
     JSRuntime *rt = JS_NewRuntime2(&failing_mf, NULL);
@@ -1451,7 +1454,7 @@ static long async_generator_run(const char *script, long fail_at)
     return requests;
 }
 
-static void b1_0042_async_generator_return_state(void)
+static void async_generator_return_state(void)
 {
     /* the five requests of one generator, in the states of the specification: suspended at a yield, then completed,
      * with a thenable, a resolved promise and a rejected promise awaited by return() */
@@ -1468,6 +1471,67 @@ static void b1_0042_async_generator_return_state(void)
     assert(requests > 0);
     for (n = 1; n <= requests; n++)
         async_generator_run(queue, n);
+}
+
+/* A string reaches the in-place branch of concatenation only as a temporary with one reference and room after its
+ * last character, which malloc's usable size gives it here (the runner's counting allocator reports the exact size, so
+ * the Rust cells cannot reach the branch). Each script appends to the value a function returns after using it as a key. */
+static void script_answers_ok(const char *what, const char *script)
+{
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue ret = eval(ctx, script);
+    const char *s;
+
+    assert(!JS_IsException(ret));
+    s = JS_ToCString(ctx, ret);
+    if (!s || strcmp(s, "ok")) {
+        fprintf(stderr, "%s: %s\n", what, s ? s : "?");
+        exit(1);
+    }
+    JS_FreeCString(ctx, s);
+    JS_FreeValue(ctx, ret);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
+/* A string that became a property name (an atom) is never appended to in place: the atom table finds it by its
+ * characters, so the key and its old characters would name different properties. A guard: none of seven forms of the append
+ * tried reaches an atom on the current engine, and the pristine one refuses it by its atom type. */
+static void atom_string_is_not_appended_in_place(void)
+{
+    script_answers_ok("append to an atom",
+        "(function () { var bad = [];\n"
+        "  for (var L = 1; L <= 96; L++) {\n"
+        "    var o = {};\n"
+        "    var named = function () { var t = 'y'.repeat(L); o[t] = 'v'; return t; };\n"
+        "    var u = named() + 'b';\n"
+        "    if (o[u] !== undefined) bad.push('new ' + L);\n"
+        "    o[u] = 'w';\n"
+        "    var keys = Object.keys(o);\n"
+        "    if (keys.length !== 2 || keys[0] !== 'y'.repeat(L) || keys[1] !== 'y'.repeat(L) + 'b') bad.push('keys ' + L);\n"
+        "    if (o['y'.repeat(L)] !== 'v') bad.push('old ' + L);\n"
+        "    if (o['y'.repeat(L) + 'b'] !== 'w') bad.push('lookup ' + L);\n"
+        "  }\n"
+        "  return bad.length ? bad.join() : 'ok'; })()");
+}
+
+/* A key hashed while its string is the only reference, then appended to in place, is looked up by its new characters.
+ * Green until the engine caches a string's hash; then it fails if the cache is not cleared before an in-place append. */
+static void hashed_key_appended_in_place_answers_for_old_and_new_contents(void)
+{
+    script_answers_ok("append to a hashed key",
+        "(function () { var bad = [];\n"
+        "  for (var L = 1; L <= 96; L++) {\n"
+        "    var m = new Map(), st = new Set();\n"
+        "    var hashed = function () { var t = 'x'.repeat(L); m.get(t); st.has(t); return t; };\n"
+        "    m.set('x'.repeat(L), 'old'); m.set('x'.repeat(L) + 'b', 'new'); st.add('x'.repeat(L) + 'b');\n"
+        "    var u = hashed() + 'b';\n"
+        "    if (m.get(u) !== 'new') bad.push('map ' + L);\n"
+        "    if (!st.has(u)) bad.push('set ' + L);\n"
+        "    if (m.get('x'.repeat(L)) !== 'old') bad.push('old ' + L);\n"
+        "  }\n"
+        "  return bad.length ? bad.join() : 'ok'; })()");
 }
 
 #define CELL(n) { #n, n }
@@ -1500,12 +1564,14 @@ static const struct { const char *name; void (*fn)(void); } cells[] = {
     CELL(c397b59c_promise_combinator_out_of_memory),
     CELL(c397dc5f_set_property_lazy_prototype_out_of_memory),
     CELL(cng1844_weak_map_symbol_values_finalizer),
-    CELL(b1_0046_closure_variable_limit_in_a_function_inside_eval),
-    CELL(b1_0046_closure_table_growth_refused_in_a_function_inside_eval),
-    CELL(b1_0047_variable_table_growth_refused_then_more_declarations),
-    CELL(b1_0047_destructured_parameter_without_a_slot),
-    CELL(b1_0045_suspending_opcode_in_a_normal_function),
-    CELL(b1_0042_async_generator_return_state),
+    CELL(closure_variable_limit_in_a_function_inside_eval),
+    CELL(closure_table_growth_refused_in_a_function_inside_eval),
+    CELL(variable_table_growth_refused_then_more_declarations),
+    CELL(destructured_parameter_without_a_slot),
+    CELL(suspending_opcode_in_a_normal_function),
+    CELL(async_generator_return_state),
+    CELL(atom_string_is_not_appended_in_place),
+    CELL(hashed_key_appended_in_place_answers_for_old_and_new_contents),
 };
 
 int main(int argc, char **argv)

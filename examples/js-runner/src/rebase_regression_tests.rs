@@ -1,11 +1,9 @@
 //! Cells for the engine rebase onto rquickjs 0.15 (restactd#2035) that no other suite names: a native-frame error built
 //! while it is already uncatchable runs no script, an in-place string append keeps the hash caches and the atom table
 //! honest, iterator-helper drops keep their poll and their stack bound, and the bridge never makes an error the engine
-//! treats as its own. Each cell says whether it is red on the engine it was written against or a guard that must stay green.
+//! treats as its own. Each cell says whether it is red (a defect the rebase must remove) or a guard that stays green.
 
-use super::{
-    install_globals, new_runtime, run, EngineGuard, MAX_INTERRUPT_TICKS, SCRIPT_HEAP_BYTES,
-};
+use super::{install_globals, new_runtime, run, EngineGuard, MAX_INTERRUPT_TICKS, SCRIPT_HEAP_BYTES};
 use rquickjs::{CatchResultExt, Context, Function, Value};
 
 fn ok(script: &str, what: &str) -> String {
@@ -15,20 +13,21 @@ fn ok(script: &str, what: &str) -> String {
     }
 }
 
-/// A string of 2**29 characters built by doubling (a rope, so a few kilobytes of heap): joining two of them is one
-/// character more than the engine allows, and the native builtin that tries throws an InternalError from its own frame.
+/// A string of 2**29 characters built by doubling (a rope, a few kilobytes of heap). A flat empty receiver that
+/// concatenates two of them is one character over the limit and raises "string too long" from the builtin's own frame
+/// before any flattening, and so does the interpreter's own addition.
 const BIG: &str = "var s = 'a'; for (var k = 0; k < 29; k++) { s = s + s; }";
 
 mod native_frame_error_runs_no_script {
     use super::*;
 
-    /// Runs invoke(), which provokes the error from inside a builtin and counts every call of the hook. The call may end
-    /// as an uncatchable error or return; the count is read from the context that outlives it. Red today: the engine
-    /// builds the error's backtrace, and so calls the hook, before it marks the error uncatchable.
+    /// Runs invoke(), which provokes the error and counts every call of the hook. The call may end as an uncatchable
+    /// error or return; the counters are read through the globals object, which runs no script. Returns the hook count.
+    /// Red while the engine builds the error's backtrace (and so calls the hook) before it marks the error uncatchable.
     fn hook_calls(setup: &str, trigger: &str) -> i32 {
         let script = format!(
             "{setup}\nfunction invoke(i){{ {BIG} globalThis.reached = 1; \
-             try {{ {trigger}; globalThis.nothrow = 1; }} catch (e) {{ globalThis.caught = 1; }} return 'done'; }}"
+             try {{ {trigger}; globalThis.nothrow = 1; }} catch (e) {{ globalThis.caught = String(e && e.message); }} return 'done'; }}"
         );
         let (rt, _tripped, _) = new_runtime(MAX_INTERRUPT_TICKS, SCRIPT_HEAP_BYTES).unwrap();
         let ctx = Context::full(&rt).unwrap();
@@ -37,12 +36,21 @@ mod native_frame_error_runs_no_script {
             install_globals(&ctx).unwrap();
             ctx.eval::<(), _>(script).catch(&ctx).unwrap();
             let f: Function = ctx.globals().get("invoke").unwrap();
-            let _ = f.call::<_, Value>((String::new(),)).catch(&ctx);
-            let reached: i32 = ctx.eval("globalThis.reached | 0").catch(&ctx).unwrap();
-            assert_eq!(reached, 1, "the script never reached the trigger ({trigger})");
-            let nothrow: i32 = ctx.eval("globalThis.nothrow | 0").catch(&ctx).unwrap();
-            assert_eq!(nothrow, 0, "the trigger did not raise 'string too long' ({trigger}); the cell proves nothing");
-            ctx.eval::<i32, _>("globalThis.cb | 0").catch(&ctx).unwrap()
+            let outcome = f.call::<_, Value>((String::new(),)).catch(&ctx);
+            let g = ctx.globals();
+            let int = |name: &str| g.get::<_, Option<i32>>(name).unwrap().unwrap_or(0);
+            assert_eq!(int("reached"), 1, "the script never reached the trigger ({trigger})");
+            assert_eq!(int("nothrow"), 0, "the trigger raised nothing ({trigger}); the cell proves nothing");
+            // The engine's own message, whether the script caught it or the call ended with it.
+            let message = match outcome {
+                Err(e) => e.to_string(),
+                Ok(_) => g.get::<_, Option<String>>("caught").unwrap().unwrap_or_default(),
+            };
+            assert!(
+                message.contains("string too long"),
+                "the trigger must raise 'string too long', not another error ({trigger}): {message}"
+            );
+            int("cb")
         })
     }
 
@@ -51,12 +59,12 @@ mod native_frame_error_runs_no_script {
         "Error.stackTraceLimit = { valueOf(){ globalThis.cb = (globalThis.cb | 0) + 1; return 5; } };";
 
     const TRIGGERS: [(&str, &str); 2] = [
-        ("String.prototype.concat", "s.concat(s)"),
-        ("Array.prototype.join", "[s, s].join('')"),
+        ("String.prototype.concat on a flat receiver", "''.concat(s, s)"),
+        ("the interpreter's addition", "s + s"),
     ];
 
     #[test]
-    fn a_prepare_stack_trace_hook_is_not_called_while_a_builtin_raises_string_too_long() {
+    fn a_prepare_stack_trace_hook_is_not_called_while_string_too_long_is_raised() {
         let bad: Vec<String> = TRIGGERS
             .iter()
             .filter_map(|(name, trigger)| {
@@ -68,7 +76,7 @@ mod native_frame_error_runs_no_script {
     }
 
     #[test]
-    fn a_stack_trace_limit_that_coerces_is_not_called_while_a_builtin_raises_string_too_long() {
+    fn a_stack_trace_limit_that_coerces_is_not_called_while_string_too_long_is_raised() {
         let bad: Vec<String> = TRIGGERS
             .iter()
             .filter_map(|(name, trigger)| {
@@ -79,7 +87,7 @@ mod native_frame_error_runs_no_script {
         assert!(bad.is_empty(), "script ran while an engine error was built:\n{}", bad.join("\n"));
     }
 
-    /// Control, green before and after: an error the script makes itself still builds its trace through the hook.
+    /// Control, green throughout: an error the script makes itself still builds its trace through the hook.
     #[test]
     fn a_script_made_error_still_calls_the_hook() {
         let script = format!(
@@ -92,47 +100,9 @@ mod native_frame_error_runs_no_script {
 mod in_place_append {
     use super::*;
 
-    /// A key hashed while its string is the only reference, then appended to in place, is looked up by its new
-    /// characters. Guard: green on an engine that clears the cached hash before it appends.
-    #[test]
-    fn a_hashed_key_appended_in_place_answers_for_old_and_new_contents() {
-        let script = "function invoke(i){ var bad = [];
-            for (var L = 1; L <= 96; L++) {
-              var mk = function(){ return 'x'.repeat(L); };
-              var m = new Map(), st = new Set();
-              m.set(mk(), 'old'); m.set(mk() + 'b', 'new'); st.add(mk() + 'b');
-              var s = mk();
-              if (m.get(s) !== 'old' || st.has(s)) bad.push('before ' + L);
-              s += 'b';
-              if (m.get(s) !== 'new') bad.push('map ' + L);
-              if (!st.has(s)) bad.push('set ' + L);
-              if (m.has(mk())) { if (m.get(mk()) !== 'old') bad.push('old ' + L); } else bad.push('lost old ' + L);
-            }
-            return bad.length ? bad.join() : 'ok'; }";
-        assert_eq!(ok(script, "in-place append"), "ok");
-    }
-
-    /// A string that became a property name (an atom) is never appended to in place: the atom table finds it by its
-    /// characters. Guard: green on an engine that refuses the in-place append to an atom.
-    #[test]
-    fn a_string_that_is_a_property_name_is_not_changed_by_an_append() {
-        let script = "function invoke(i){ var bad = [];
-            for (var L = 1; L <= 96; L++) {
-              var mk = function(){ return 'y'.repeat(L); };
-              var o = {};
-              var s = mk(); o[s] = 'v';
-              s += 'b';
-              var keys = Object.keys(o);
-              if (keys.length !== 1 || keys[0] !== mk()) bad.push('key ' + L + ' ' + keys[0]);
-              if (o[mk()] !== 'v') bad.push('lookup ' + L);
-              if (o[s] !== undefined) bad.push('new ' + L);
-            }
-            return bad.length ? bad.join() : 'ok'; }";
-        assert_eq!(ok(script, "append to an atom"), "ok");
-    }
-
     /// Strings built by the paths that write into a fresh block (repeat, pad, join, concat, slice) hash like the
-    /// same characters written as a literal, before and after they are appended to. Guard.
+    /// same characters written as a literal, before and after they are appended to. Guard. The in-place append itself is
+    /// not reachable here (the runner allocator leaves no room after a string); memlimit-asan.c has those cells.
     #[test]
     fn strings_built_by_the_copying_builtins_hash_like_their_characters() {
         let script = "function invoke(i){ var bad = [];
@@ -148,10 +118,9 @@ mod in_place_append {
             };
             for (var name in routes) {
               var m = new Map(); m.set(routes[name](), 1); m.set(routes[name]() + 'z', 2);
-              var s = routes[name]();
-              if (m.get(s) !== 1) bad.push(name + ' before');
-              s += 'z';
-              if (m.get(s) !== 2) bad.push(name + ' after');
+              var hashed = function(){ var t = routes[name](); m.get(t); return t; };
+              if (m.get(routes[name]()) !== 1) bad.push(name + ' before');
+              if (m.get(hashed() + 'z') !== 2) bad.push(name + ' after');
               if (new Set([routes[name]()]).has(lit) !== true) bad.push(name + ' set');
             }
             return bad.length ? bad.join() : 'ok'; }";
@@ -163,7 +132,7 @@ mod iterator_drop {
     use crate::builtin_abort_tests::expect_abort;
     use crate::stack_interrupt_tests::{all_answer, answer, stack_limit_answer, BIG_HEAP};
 
-    /// 2**53-1 steps of the drop loop over a built-in iterator, the shape whose loop now lives in the shared
+    /// 2**53-1 steps of the drop loop over a built-in iterator, the shape whose loop sits in the shared
     /// next-and-drop function, end as cpu-budget under a tick cap, bare and caught. Guard.
     #[test]
     fn dropping_the_longest_count_from_a_built_in_iterator_ends_as_cpu_budget() {
