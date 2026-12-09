@@ -41,6 +41,11 @@ pub(crate) const COMMIT_REQUEST_CAP: usize = 1024;
 /// The parent's answer to a commit request: one byte, `1` to write and `0` for too late.
 const COMMIT_GRANT: u8 = 1;
 const COMMIT_LATE: u8 = 0;
+/// A `forfeit` frame's payload: one big-endian `u64`.
+const FORFEIT_PAYLOAD: usize = 8;
+/// How long the reader keeps tallying while the kill lands, which also bounds a flood from a process that escaped the
+/// worker and holds the pipe. A 64 KiB pipe holds about 5,000 13-byte frames, which the reader clears in milliseconds.
+const FORFEIT_DRAIN: Duration = Duration::from_millis(250);
 /// How long past the grace a kill still counts as cutting a granted commit (the parent polls for the exit).
 const COMMIT_KILL_SLACK: Duration = Duration::from_secs(1);
 
@@ -53,6 +58,9 @@ pub(crate) enum FrameType {
     /// Worker to parent, empty: the worker asks leave to write its atomic write set; the parent answers with a
     /// one-byte `answer` (ADR-0185).
     Commit,
+    /// Worker to parent, one big-endian `u64`: fuel a trapped frame left unmeasured, which the parent charges if it
+    /// has to kill the worker before a reply reports it (ADR-0180).
+    Forfeit,
 }
 
 impl FrameType {
@@ -63,6 +71,7 @@ impl FrameType {
             FrameType::Answer => 2,
             FrameType::Reply => 3,
             FrameType::Commit => 4,
+            FrameType::Forfeit => 5,
         }
     }
 
@@ -73,6 +82,7 @@ impl FrameType {
             2 => Some(FrameType::Answer),
             3 => Some(FrameType::Reply),
             4 => Some(FrameType::Commit),
+            5 => Some(FrameType::Forfeit),
             _ => None,
         }
     }
@@ -420,6 +430,10 @@ struct DeadlineState {
     /// When the last grant was given, and whether any grant moved `at`.
     last_grant: Option<Instant>,
     moved: bool,
+    /// The sum of the `forfeit` frames the worker has sent, saturating.
+    forfeited: u64,
+    /// When `serve_exchange` returned; the reader stops tallying a short while after.
+    ended: Option<Instant>,
 }
 
 impl DeadlineState {
@@ -433,7 +447,29 @@ impl DeadlineState {
 impl ExchangeDeadline {
     /// A deadline a granted `commit` request moves to now plus `grace`, never past `at` plus `max_extra`.
     pub(crate) fn with_commit_grace(at: Instant, grace: Duration, max_extra: Duration) -> Self {
-        ExchangeDeadline { state: Arc::new(Mutex::new(DeadlineState { at, cap: at + max_extra, grace, last_grant: None, moved: false })) }
+        ExchangeDeadline { state: Arc::new(Mutex::new(DeadlineState { at, cap: at + max_extra, grace, last_grant: None, moved: false, forfeited: 0, ended: None })) }
+    }
+
+    /// Adds one worker-reported forfeit. The figure is untrusted, so it saturates and can only raise the bill.
+    fn add_forfeit(&self, fuel: u64) {
+        let mut st = self.state.lock_safe();
+        st.forfeited = st.forfeited.saturating_add(fuel);
+    }
+
+    /// Marks the exchange over; the caller kills the worker next.
+    fn end(&self) {
+        self.state.lock_safe().ended.get_or_insert_with(Instant::now);
+    }
+
+    /// Whether the exchange ended long enough ago for the kill to have drained the worker's pipe.
+    fn drained(&self) -> bool {
+        self.state.lock_safe().ended.is_some_and(|t| t.elapsed() >= FORFEIT_DRAIN)
+    }
+
+    /// The forfeits the worker reported, as read before the kill. A reply carries its own measure, which already
+    /// includes them, so only a kill reads this.
+    pub(crate) fn forfeited(&self) -> u64 {
+        self.state.lock_safe().forfeited
     }
 
     pub(crate) fn at(&self) -> Instant {
@@ -467,6 +503,15 @@ impl ExchangeDeadline {
         }
         st.last_grant = Some(now);
         true
+    }
+}
+
+/// Marks the exchange over when `serve_exchange` returns, whichever way.
+struct EndOnDrop(ExchangeDeadline);
+
+impl Drop for EndOnDrop {
+    fn drop(&mut self) {
+        self.0.end();
     }
 }
 
@@ -622,13 +667,16 @@ where
     W: Write + Send + 'static,
 {
     let reply_cap = limits.reply_cap;
-    // Only `query`, `commit` and `reply` may arrive from the worker; a cap of 0 refuses a payload on the others
-    // from the header (a `commit` carries none), and an empty one is rejected below.
+    // Only `query`, `commit`, `forfeit` and `reply` may arrive from the worker; a cap of 0 refuses a payload on the
+    // others from the header (a `commit` carries none), and an empty one is rejected below.
     let worker_cap = move |ty: FrameType| match ty {
         FrameType::Query => QUERY_JSON_CAP,
         FrameType::Reply => reply_cap,
+        FrameType::Forfeit => FORFEIT_PAYLOAD,
         FrameType::Request | FrameType::Answer | FrameType::Commit => 0,
     };
+    let tally = deadline.clone();
+    let _end = EndOnDrop(deadline.clone());
     let (tx, rx) = sync_channel::<Result<Frame, FrameError>>(1);
     thread::Builder::new()
         .name("frames-reader".into())
@@ -636,6 +684,24 @@ where
             let mut out = child_stdout;
             loop {
                 let res = read_frame(&mut out, worker_cap);
+                // Tallied here, never queued, so a kill still finds what the pipe delivered (ADR-0180).
+                if let Ok(f) = &res {
+                    if f.ty == FrameType::Forfeit {
+                        if tally.drained() {
+                            break;
+                        }
+                        match <[u8; FORFEIT_PAYLOAD]>::try_from(f.payload.as_slice()) {
+                            Ok(b) => {
+                                tally.add_forfeit(u64::from_be_bytes(b));
+                                continue;
+                            }
+                            Err(_) => {
+                                let _ = tx.send(Err(FrameError::Malformed("forfeit frame is not eight bytes")));
+                                break;
+                            }
+                        }
+                    }
+                }
                 let more = matches!(&res, Ok(f) if matches!(f.ty, FrameType::Query | FrameType::Commit));
                 if tx.send(res).is_err() || !more {
                     break;
@@ -660,6 +726,8 @@ where
             FrameType::Request | FrameType::Answer => {
                 return Err(ExchangeError::Violation("worker sent a parent-only frame type"));
             }
+            // The reader tallies forfeits and never queues one.
+            FrameType::Forfeit => continue,
             FrameType::Commit => {
                 commits += 1;
                 if commits > COMMIT_REQUEST_CAP {
@@ -765,6 +833,11 @@ impl<R: Read, W: Write> AskChannel<R, W> {
         }
     }
 
+    /// Writes one `forfeit` frame under the io lock. A failed write is dropped: the verb's outcome never depends on it.
+    pub(crate) fn forfeit(&self, fuel: u64) {
+        let _ = write_frame(&mut self.io.lock_safe().writer, FrameType::Forfeit, &fuel.to_be_bytes());
+    }
+
     /// Writes the one reply through the same handle the queries use.
     pub(crate) fn reply(&self, payload: &[u8]) -> Result<(), FrameError> {
         write_frame(&mut self.io.lock_safe().writer, FrameType::Reply, payload)
@@ -791,6 +864,44 @@ pub(crate) fn write_reply(payload: &[u8]) -> Result<(), FrameError> {
     match STDIO_CHANNEL.get() {
         Some(ch) => ch.reply(payload),
         None => write_frame(&mut io::stdout(), FrameType::Reply, payload),
+    }
+}
+
+/// Reports a trapped frame's forfeit to the parent (ADR-0180). A no-op outside a worker, and a send failure changes nothing.
+pub(crate) fn report_forfeit(fuel: u64) {
+    if fuel == 0 {
+        return;
+    }
+    #[cfg(test)]
+    tests_forfeits::record(fuel);
+    if let Some(ch) = STDIO_CHANNEL.get() {
+        ch.forfeit(fuel);
+    }
+}
+
+/// Lets a test read the forfeits this thread's trees reported, since no channel is open outside a worker.
+#[cfg(test)]
+pub(crate) mod tests_forfeits {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static LOG: RefCell<Option<Vec<u64>>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn start() {
+        LOG.with(|l| *l.borrow_mut() = Some(Vec::new()));
+    }
+
+    pub(crate) fn take() -> Vec<u64> {
+        LOG.with(|l| l.borrow_mut().take().unwrap_or_default())
+    }
+
+    pub(super) fn record(fuel: u64) {
+        LOG.with(|l| {
+            if let Some(v) = l.borrow_mut().as_mut() {
+                v.push(fuel);
+            }
+        });
     }
 }
 

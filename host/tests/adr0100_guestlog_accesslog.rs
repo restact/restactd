@@ -28,7 +28,7 @@
 //! UNLESS `RESTACT_REQUIRE_JS=1` is set (fix round 3, item 10 — the same
 //! convention `http_tests.rs`'s `require_js_or_skip` and `process_exec.rs`'s
 //! `require_llm_test_artifacts_or_skip` use for the ADR-0095 conformance
-//! tests, and the CI `suites` job's dedicated step for this file sets it), in
+//! tests, and CI's `suites-host` job sets it for the whole run), in
 //! which case a missing runner is a HARD FAILURE naming the artifact — a
 //! broken runner build must never look like a passing (silently-skipped)
 //! leg.

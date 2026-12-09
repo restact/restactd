@@ -686,6 +686,15 @@ static long eval_with_alloc_failure(const char *src, long fail_at)
         assert(fail_at);
         e = JS_GetException(ctx);
         assert(JS_IsError(e) || JS_IsNull(e));
+        /* a refused atom throws a plain out-of-memory error, not the backstop's "exception without a value" */
+        if (JS_IsError(e)) {
+            JSValue msg = JS_GetPropertyStr(ctx, e, "message");
+            const char *m = JS_ToCString(ctx, msg);
+            assert(!JS_IsUncatchableError(e));
+            assert(m && strcmp(m, "exception without a value"));
+            JS_FreeCString(ctx, m);
+            JS_FreeValue(ctx, msg);
+        }
         JS_FreeValue(ctx, e);
     } else {
         str = JS_ToCString(ctx, ret);
@@ -706,7 +715,7 @@ static void cae8e980_atom_allocation_failure(void)
         "var caught = 'none';\n"
         "try {\n"
         "    var keep = [];\n"
-        "    for (var i = 0; i < 4000; i++) {\n"
+        "    for (var i = 0; i < 600; i++) {\n"
         "        var o = {};\n"
         "        o['k' + i] = i;\n"
         "        keep.push(o);\n"
@@ -715,7 +724,10 @@ static void cae8e980_atom_allocation_failure(void)
         "    caught = typeof e;\n"
         "}\n"
         "caught;\n";
-    enum { count = 3000 };
+    /* A new context holds about 590 atoms. 600 keys, or 300 names and 300 strings, take the atom array through two
+       growths and the hash table through one resize, with room to spare; the cost grows with the square of the
+       allocations. */
+    enum { count = 300 };
     char *src, *p;
     long n, requests;
     int i;

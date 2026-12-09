@@ -12,6 +12,8 @@ summary: >-
 
 **Amended (2026-12-05):** item 12 records how a trapped frame is charged on the tenant quota, and item 10's one-budget bound holds only while the frames return.
 
+**Amended (2026-12-08):** item 12's forfeit also reaches a killed isolation worker's charge: the worker reports each forfeit to the parent as a frame ([ADR-0180](0180-workers-hold-no-compile-cache-key.md), amendment 2026-12-08).
+
 ## Context
 
 Several security, robustness and performance properties of the host are enforced by structure
@@ -102,6 +104,10 @@ together rather than as one ADR each.
     forfeits almost nothing, and a wall stop is charged at most R times its wall. The guarantee is on CPU
     time: a frame that ran a call-free stretch before trapping is charged R fuel for each nanosecond it ran,
     even if a body dense in operators the compiler removes counted more.
+
+    Under process isolation the worker also sends each forfeit to the parent as it happens (ADR-0180, amendment
+    2026-12-08), so a worker the parent kills before its reply is charged its root fuel limit plus the forfeits
+    it reported; a normal reply carries the sum in its own measure and is not charged twice.
 
     The shared invocation pool still takes the stale refund, so a caller receives a child's trap as an
     error and keeps the rest of the shared budget. The cost is that the shared budget no longer bounds a
