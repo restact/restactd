@@ -93,7 +93,7 @@ jobs:
       # action reads the packageManager field of docs-site/package.json.
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with: { package_json_file: docs-site/package.json }
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with: { node-version: 24, cache: pnpm, cache-dependency-path: docs-site/pnpm-lock.yaml }
       # Only on a push to main, the one branch the github-pages environment deploys from; pull
       # requests and manual runs use the Makefile's DOCS_SITE and DOCS_BASE defaults instead.
