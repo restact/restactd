@@ -3315,23 +3315,20 @@ mod builtin_abort_tests {
             });
             rt.run_gc();
             let after = rt.memory_usage().malloc_size;
-            if after >= before + (1 << 14) {
+            if after >= before + (1 << 12) {
                 found.leaks.push((cap, (after - before) as usize));
             }
         }
         found
     }
 
-    /// JSON.stringify cut off at each tick leaves nothing behind. The loops of small calls vary the work between calls, so the
-    /// ticks do not fall at the same point of each call and cut the call entry and the replacer array (a leak planted at each
-    /// poll was found by these scenarios: the seven polls of the call entry, the replacer, the count, the quoting, the copy after
-    /// a growth, the copy of a widening and its pieces). A long string is cut in its count and its quoting; two strings of
-    /// 3.6 and 4 MiB in the copy after the growth of the output; a narrow output of 1.5 and 1.7 MiB followed by a wide string
-    /// in the copy of its widening and in the pieces. Each scenario must be cut inside JSON.stringify at least once.
+    /// JSON.stringify cut off at each tick leaves nothing behind. A pad loop of varying length shifts where the tick falls in the
+    /// call, so across the scenarios every poll of it is cut (a leak planted at each was found); each scenario is cut inside it.
     #[test]
     fn an_aborted_json_stringify_frees_what_it_holds() {
         const SMALL: &str = "var vals = [undefined, 1, 'ab', null, true, [], {}, { a: 'x', b: [1, 'y'] }, { c: { d: 'z' } }, ['p', 'q']], ks = ['a', 'c'], n = vals.length; n;";
         let small = |call: &str| format!("for (var j = 0; j < 60000; j++) {{ for (var q = 0; q < j % 7; q++) {{}} {call}; }}");
+        let pad = |n: u32| format!("for (var q = 0; q < {n}; q++) {{}}");
         let mut scenarios: Vec<(String, String, String, u32)> = vec![
             (SMALL.into(), small("JSON.stringify(vals[j % n])"), "calls of small values".into(), 40),
             (SMALL.into(), small("JSON.stringify(vals[j % n], [])"), "calls with an empty replacer array".into(), 40),
@@ -3339,20 +3336,28 @@ mod builtin_abort_tests {
             ("var s = 'a'.repeat(1 << 21); s.charCodeAt(0);".into(), "JSON.stringify(s)".into(), "a long string".into(), 80),
             ("var s = '\"'.repeat(1 << 20); s.charCodeAt(0);".into(), "JSON.stringify(s)".into(), "a long string of escapes".into(), 60),
         ];
-        for len in [4194304, 3600000] {
+        for n in [100, 300] {
             scenarios.push((
-                format!("var s = 'a'.repeat({len}), a = [s, s]; s.charCodeAt(0);"),
-                "JSON.stringify(a)".into(),
-                format!("two strings of {len} characters"),
-                200,
+                format!("var r = Array.from({{ length: {n} }}, (_, i) => 'k' + i); r.length;"),
+                small("JSON.stringify(1, r)"),
+                format!("calls with a replacer array of {n}"),
+                40,
             ));
         }
-        for len in [1500000, 1700000] {
+        for (k, len) in [4194304, 3600000, 4000000, 3800000].into_iter().enumerate() {
             scenarios.push((
-                format!("var s = 'a'.repeat({len}), a = [s, String.fromCharCode(256)]; s.charCodeAt(0);"),
-                "JSON.stringify(a)".into(),
-                format!("{len} narrow characters, then a wide one"),
-                80,
+                format!("var s = 'a'.repeat({len}), a = [s, s]; s.charCodeAt(0);"),
+                format!("{} JSON.stringify(a)", pad(k as u32 * 1500)),
+                format!("two strings of {len} characters"),
+                170,
+            ));
+        }
+        for k in 0..12u32 {
+            scenarios.push((
+                "var s = 'a'.repeat(1500000), a = [s, String.fromCharCode(256)]; s.charCodeAt(0);".into(),
+                format!("{} JSON.stringify(a)", pad(k * 700)),
+                format!("1500000 narrow characters, then a wide one, padded by {}", k * 700),
+                45,
             ));
         }
         let mut failures = Vec::new();

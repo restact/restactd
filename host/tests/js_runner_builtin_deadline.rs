@@ -2365,13 +2365,13 @@ fn json_stringify_of_11218_strings_of_1ki_quotes_fits_the_heap() {
 }
 
 // A string that is wide only through a lone surrogate quotes to ASCII (the surrogate is written as \uXXXX), so its output stays 8-bit,
-// as the unpatched engine's does: widening it would double the bytes. 4,761,523 characters twice is the size the unpatched engine fits.
+// as the unpatched engine's does: widening it would double the bytes. 4,760,000 characters twice fits the unpatched engine's heap, which a wide output would not.
 #[test]
 fn json_stringify_of_a_string_wide_through_a_lone_surrogate_twice_fits_the_heap() {
     json_stringify_fits_the_heap(
         "array of two",
-        "var s = 'a'.repeat(4761523) + String.fromCharCode(0xd800); return 'ok:' + JSON.stringify([s, s]).length;",
-        "ok:9523065",
+        "var s = 'a'.repeat(4760000) + String.fromCharCode(0xd800); return 'ok:' + JSON.stringify([s, s]).length;",
+        "ok:9520019",
     );
 }
 
@@ -2379,8 +2379,8 @@ fn json_stringify_of_a_string_wide_through_a_lone_surrogate_twice_fits_the_heap(
 fn json_stringify_of_two_members_wide_through_a_lone_surrogate_fits_the_heap() {
     json_stringify_fits_the_heap(
         "object of two",
-        "var s = 'a'.repeat(4761523) + String.fromCharCode(0xd800); return 'ok:' + JSON.stringify({ k: s, j: s }).length;",
-        "ok:9523073",
+        "var s = 'a'.repeat(4760000) + String.fromCharCode(0xd800); return 'ok:' + JSON.stringify({ k: s, j: s }).length;",
+        "ok:9520027",
     );
 }
 

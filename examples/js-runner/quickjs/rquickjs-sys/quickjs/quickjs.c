@@ -9191,8 +9191,9 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
 #define JS_POLL_FUEL_JSON_REPLACER 1600 /* a replacer array, beside the call: its list, its length and the names it skips (760 fuel for the list; 10,300 in all for an empty list over {} against 9,600 without one) */
 #define JS_POLL_FUEL_JSON_WIDEN     45 /* a character of the output widened to 16 bits by a copy (43 measured) */
 #define JS_POLL_JSON_WIDEN_MAX 16384 /* characters of the output widened per charge */
-#define JS_POLL_FUEL_JSON_COUNT 40 /* a character of 8-bit text counted for the length of its quoted form, before it is quoted (29 measured, up to 39 for a control character, whose count is dearer) */
-#define JS_POLL_FUEL_JSON_COUNT_WIDE 70 /* and of wide text (49, and more for a surrogate) */
+#define JS_POLL_FUEL_JSON_COUNT 32 /* a character of 8-bit text counted for the length of its quoted form, before it is quoted (31 measured) */
+#define JS_POLL_FUEL_JSON_COUNT_WIDE 52 /* and of wide text (51) */
+#define JS_POLL_FUEL_JSON_COUNT_ESCAPE 15 /* more for a character that is escaped (46 for a named escape, 32 plain, so 47 in all) */
 #define JS_POLL_JSON_COUNT_CHUNK 2048 /* characters counted per charge */
 #define JS_POLL_JSON_QUOTE_CHUNK (JS_INTERRUPT_POLL_INTERVAL >> 3) /* characters quoted per poll: the dearest costs 1,900 fuel, so a chunk stays near 0.5M */
 #define JS_POLL_APPEND_CHUNK    4096 /* characters of a replacement or a captured string copied per poll */
@@ -15717,28 +15718,30 @@ static no_inline int js_json_buffer_reserve(JSContext *ctx, StringBuffer *b, int
     return copied >= JS_POLL_BULK_CHUNK ? js_poll_work(ctx, copied * JS_POLL_FUEL_COPY) : 0;
 }
 
-/* The characters of the quoted form of p between its quotes, counted a chunk at a time, charged and polled, so the output buffer
-   is made room for once, by the finished length, as it is for every other string. *pwide is set when a character that
-   stays unescaped is over 0xFF, as base widens its output only for one: a string wide through lone surrogates, which are
-   written as \uXXXX, quotes to ASCII. Returns -1 on an interrupt. */
+/* The length of the quoted form of p between its quotes, counted a chunk at a time, charged and polled, so the output buffer is
+   made room for once. *pwide is set when a character over 0xFF stays unescaped (lone surrogates are escaped). -1 on an interrupt. */
 static int js_json_quoted_length(JSContext *ctx, JSString *p, int64_t *plen, bool *pwide)
 {
     int i, i0, end;
-    int64_t n;
+    int64_t n, escaped;
     uint32_t c;
 
     n = p->len;
     *pwide = false;
     for (i = 0; i < p->len; ) {
         i0 = i;
+        escaped = 0;
         end = p->len - i > JS_POLL_JSON_COUNT_CHUNK ? i + JS_POLL_JSON_COUNT_CHUNK : p->len;
         if (!p->is_wide_char) {
             for (; i < end; i++) {
                 c = str8(p)[i];
-                if (c < 32)
+                if (c < 32) {
                     n += (c == '\t' || c == '\n' || c == '\r' || c == '\b' || c == '\f') ? 1 : 5;
-                else if (c == '\"' || c == '\\')
+                    escaped++;
+                } else if (c == '\"' || c == '\\') {
                     n++;
+                    escaped++;
+                }
             }
         } else {
             while (i < end) {
@@ -15748,16 +15751,20 @@ static int js_json_quoted_length(JSContext *ctx, JSString *p, int64_t *plen, boo
                     *pwide = true;
                 } else if (c < 32) {
                     n += (c == '\t' || c == '\n' || c == '\r' || c == '\b' || c == '\f') ? 1 : 5;
+                    escaped++;
                 } else if (c == '\"' || c == '\\') {
                     n++;
+                    escaped++;
                 } else if (is_surrogate(c)) {
                     n += 5;
+                    escaped++;
                 } else if (c > 0xff) {
                     *pwide = true;
                 }
             }
         }
-        if (js_poll_work(ctx, (int64_t)(i - i0) * (p->is_wide_char ? JS_POLL_FUEL_JSON_COUNT_WIDE : JS_POLL_FUEL_JSON_COUNT)))
+        if (js_poll_work(ctx, (int64_t)(i - i0) * (p->is_wide_char ? JS_POLL_FUEL_JSON_COUNT_WIDE : JS_POLL_FUEL_JSON_COUNT) +
+                         escaped * JS_POLL_FUEL_JSON_COUNT_ESCAPE))
             return -1;
     }
     *plen = n;
