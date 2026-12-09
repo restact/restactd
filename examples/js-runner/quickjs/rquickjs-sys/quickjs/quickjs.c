@@ -24082,6 +24082,13 @@ static JSValue js_async_generator_next(JSContext *ctx, JSValueConst this_val,
         res2 = JS_Call(ctx, resolving_funcs[1], JS_UNDEFINED,
                        1, vc(&err));
         JS_FreeValue(ctx, err);
+        /* the call polls the interrupt handler, so the reject call itself can trip */
+        if (JS_IsException(res2) && js_uncatchable_pending(ctx)) {
+            JS_FreeValue(ctx, resolving_funcs[0]);
+            JS_FreeValue(ctx, resolving_funcs[1]);
+            JS_FreeValue(ctx, promise);
+            return JS_EXCEPTION;
+        }
         JS_FreeValue(ctx, res2);
         JS_FreeValue(ctx, resolving_funcs[0]);
         JS_FreeValue(ctx, resolving_funcs[1]);
@@ -34482,8 +34489,13 @@ done:
     }
     err = JS_GetException(ctx);
     ret = JS_Call(ctx, resolving_funcs[1], JS_UNDEFINED, 1, vc(&err));
-    JS_FreeValue(ctx, ret);
     JS_FreeValue(ctx, err);
+    /* the call polls the interrupt handler, so the reject call itself can trip */
+    if (JS_IsException(ret) && js_uncatchable_pending(ctx)) {
+        JS_FreeValue(ctx, promise);
+        promise = JS_EXCEPTION;
+    }
+    JS_FreeValue(ctx, ret);
     goto done;
 }
 

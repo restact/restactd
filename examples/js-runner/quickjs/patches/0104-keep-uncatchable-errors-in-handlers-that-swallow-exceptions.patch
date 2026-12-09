@@ -32,14 +32,16 @@ frame, the loop returns -1, and the define is skipped once the hook or the limit
 an async generator's next and of a disposable stack's dispose is built in a native frame, so it runs the hook too; a trip there is
 passed on instead of becoming a rejection. The return of a finished async generator does the same for a promise whose constructor
 lookup trips, and ends the resume loop with the error.
+The reject call after that wrong-receiver TypeError, and the one of import() when its specifier or options fail before anything is queued,
+poll the interrupt handler like any call, so a trip there is passed on as well and not dropped with the call's result.
 
 Upstream: none yet
 License: MIT
 ---
- quickjs.c | 236 ++++++++++++++++++++++++++++++++++++++++++----------------
- 1 file changed, 171 insertions(+), 65 deletions(-)
+ quickjs.c | 299 +++++++++++++++++++++++++++++++++++++++++++-------------------
+ 1 file changed, 210 insertions(+), 89 deletions(-)
 diff --git i/quickjs.c w/quickjs.c
-index 62d6b60..2aa7f55 100644
+index 62d6b60..e4c3361 100644
 --- i/quickjs.c
 +++ w/quickjs.c
 @@ -8939,10 +8939,14 @@ static bool can_store_error_stack(JSValueConst obj)
@@ -358,7 +360,7 @@ index 62d6b60..2aa7f55 100644
              } else {
                  js_async_generator_reject(ctx, s, next->result);
              }
-@@ -23826,6 +23886,13 @@ static JSValue js_async_generator_next(JSContext *ctx, JSValueConst this_val,
+@@ -23826,10 +23886,24 @@ static JSValue js_async_generator_next(JSContext *ctx, JSValueConst this_val,
      if (!s) {
          JSValue err, res2;
          JS_ThrowTypeError(ctx, "not an AsyncGenerator object");
@@ -372,7 +374,18 @@ index 62d6b60..2aa7f55 100644
          err = JS_GetException(ctx);
          res2 = JS_Call(ctx, resolving_funcs[1], JS_UNDEFINED,
                         1, vc(&err));
-@@ -24410,8 +24477,8 @@ int JS_PRINTF_FORMAT_ATTR(2, 3) js_parse_error(JSParseState *s, JS_PRINTF_FORMAT
+         JS_FreeValue(ctx, err);
++        /* the call polls the interrupt handler, so the reject call itself can trip */
++        if (JS_IsException(res2) && js_uncatchable_pending(ctx)) {
++            JS_FreeValue(ctx, resolving_funcs[0]);
++            JS_FreeValue(ctx, resolving_funcs[1]);
++            JS_FreeValue(ctx, promise);
++            return JS_EXCEPTION;
++        }
+         JS_FreeValue(ctx, res2);
+         JS_FreeValue(ctx, resolving_funcs[0]);
+         JS_FreeValue(ctx, resolving_funcs[1]);
+@@ -24410,8 +24484,8 @@ int JS_PRINTF_FORMAT_ATTR(2, 3) js_parse_error(JSParseState *s, JS_PRINTF_FORMAT
      int err_col_num = s->token.col_num;
      if (s->token.ptr && s->token.ptr >= s->token.line_start)
          err_col_num = (int)(s->token.ptr - s->token.line_start) + 1;
@@ -383,7 +396,7 @@ index 62d6b60..2aa7f55 100644
      return -1;
  }
  
-@@ -29241,11 +29308,11 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
+@@ -29241,11 +29315,11 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                  backtrace_flags = 0;
                  if (s->cur_func && s->cur_func->backtrace_barrier)
                      backtrace_flags = JS_BACKTRACE_FLAG_SINGLE_LEVEL;
@@ -400,7 +413,7 @@ index 62d6b60..2aa7f55 100644
                  return -1;
              }
              ret = emit_push_const(s, str, 0);
-@@ -34223,6 +34290,11 @@ done:
+@@ -34223,10 +34297,20 @@ done:
      return promise;
   exception:
      JS_FreeValue(ctx, attributes_obj);
@@ -411,8 +424,18 @@ index 62d6b60..2aa7f55 100644
 +    }
      err = JS_GetException(ctx);
      ret = JS_Call(ctx, resolving_funcs[1], JS_UNDEFINED, 1, vc(&err));
-     JS_FreeValue(ctx, ret);
-@@ -45360,7 +45432,8 @@ static JSValue js_error_constructor(JSContext *ctx, JSValueConst new_target,
+-    JS_FreeValue(ctx, ret);
+     JS_FreeValue(ctx, err);
++    /* the call polls the interrupt handler, so the reject call itself can trip */
++    if (JS_IsException(ret) && js_uncatchable_pending(ctx)) {
++        JS_FreeValue(ctx, promise);
++        promise = JS_EXCEPTION;
++    }
++    JS_FreeValue(ctx, ret);
+     goto done;
+ }
+ 
+@@ -45360,7 +45444,8 @@ static JSValue js_error_constructor(JSContext *ctx, JSValueConst new_target,
      }
  
      /* skip the Error() function in the backtrace */
@@ -422,7 +445,7 @@ index 62d6b60..2aa7f55 100644
      return obj;
   exception:
      JS_FreeValue(ctx, obj);
-@@ -45493,7 +45566,8 @@ static JSValue js_error_capture_stack_trace(JSContext *ctx, JSValueConst this_va
+@@ -45493,7 +45578,8 @@ static JSValue js_error_capture_stack_trace(JSContext *ctx, JSValueConst this_va
      JSValueConst v = argv[0];
      if (JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT)
          return JS_ThrowTypeErrorNotAnObject(ctx);
@@ -432,7 +455,7 @@ index 62d6b60..2aa7f55 100644
      return JS_UNDEFINED;
  }
  
-@@ -48755,8 +48829,11 @@ static JSValue js_async_iterator_proto_dispose(JSContext *ctx,
+@@ -48755,8 +48841,11 @@ static JSValue js_async_iterator_proto_dispose(JSContext *ctx,
  
      method = JS_GetProperty(ctx, this_val, JS_ATOM_return);
      if (JS_IsException(method)) {
@@ -446,7 +469,7 @@ index 62d6b60..2aa7f55 100644
          JS_FreeValue(ctx, exc);
          return p;
      }
-@@ -48766,8 +48843,11 @@ static JSValue js_async_iterator_proto_dispose(JSContext *ctx,
+@@ -48766,8 +48855,11 @@ static JSValue js_async_iterator_proto_dispose(JSContext *ctx,
      ret = JS_Call(ctx, method, this_val, 0, NULL);
      JS_FreeValue(ctx, method);
      if (JS_IsException(ret)) {
@@ -460,7 +483,7 @@ index 62d6b60..2aa7f55 100644
          JS_FreeValue(ctx, exc);
          return p;
      }
-@@ -58903,8 +58983,11 @@ static JSValue js_new_suppressed_error(JSContext *ctx, JSValueConst error,
+@@ -58903,8 +58995,11 @@ static JSValue js_new_suppressed_error(JSContext *ctx, JSValueConst error,
                             JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
      JS_DefinePropertyValue(ctx, obj, JS_ATOM_suppressed, js_dup(suppressed),
                             JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
@@ -474,7 +497,7 @@ index 62d6b60..2aa7f55 100644
      return obj;
  }
  
-@@ -58945,12 +59028,20 @@ static int js_dispose_resources(JSContext *ctx, JSDisposableStack *ds,
+@@ -58945,12 +59040,20 @@ static int js_dispose_resources(JSContext *ctx, JSDisposableStack *ds,
          res->value = JS_UNDEFINED;
          res->method = JS_UNDEFINED;
          if (JS_IsException(ret)) {
@@ -496,7 +519,7 @@ index 62d6b60..2aa7f55 100644
                      error = JS_GetException(ctx);
                  } else {
                      error = suppressed;
-@@ -59258,7 +59349,10 @@ static JSValue js_async_dispose_step(JSContext *ctx, JSValueConst this_val,
+@@ -59258,7 +59361,10 @@ static JSValue js_async_dispose_step(JSContext *ctx, JSValueConst this_val,
      }
  
      if (JS_IsException(ret)) {
@@ -508,7 +531,7 @@ index 62d6b60..2aa7f55 100644
          if (has_prev_err) {
              JSValue se = js_new_suppressed_error(ctx, new_err, argv[0]);
              JS_FreeValue(ctx, new_err);
-@@ -59306,7 +59400,7 @@ static JSValue js_disposable_stack_dispose(JSContext *ctx,
+@@ -59306,7 +59412,7 @@ static JSValue js_disposable_stack_dispose(JSContext *ctx,
  
      s = JS_GetOpaque2(ctx, this_val, class_id);
      if (!s) {
@@ -517,7 +540,7 @@ index 62d6b60..2aa7f55 100644
              JSValue exc = JS_GetException(ctx);
              JSValue p = js_promise_resolve(ctx, ctx->promise_ctor, 1, vc(&exc),
                                             /*is_reject*/1);
-@@ -59362,10 +59456,15 @@ static JSValue js_disposable_stack_dispose(JSContext *ctx,
+@@ -59362,10 +59468,15 @@ static JSValue js_disposable_stack_dispose(JSContext *ctx,
                      break;
                  }
                  if (JS_IsException(ret)) {
@@ -537,7 +560,7 @@ index 62d6b60..2aa7f55 100644
                  } else {
                      chain = js_promise_resolve(ctx, ctx->promise_ctor, 1,
                                                 vc(&ret), /*is_reject*/0);
-@@ -59763,7 +59862,7 @@ static JSValue js_promise_resolve_thenable_job(JSContext *ctx,
+@@ -59763,7 +59874,7 @@ static JSValue js_promise_resolve_thenable_job(JSContext *ctx,
          rt->promise_hook(ctx, JS_PROMISE_HOOK_AFTER, promise, JS_UNDEFINED,
                           rt->promise_hook_opaque);
      }
@@ -546,7 +569,7 @@ index 62d6b60..2aa7f55 100644
          JSValue error = JS_GetException(ctx);
          res = JS_Call(ctx, args[1], JS_UNDEFINED, 1, vc(&error));
          JS_FreeValue(ctx, error);
-@@ -59883,7 +59982,7 @@ static JSValue js_promise_resolve_function_call(JSContext *ctx,
+@@ -59883,7 +59994,7 @@ static JSValue js_promise_resolve_function_call(JSContext *ctx,
      if (JS_IsException(then)) {
          JSValue error;
      fail_reject:
@@ -555,7 +578,7 @@ index 62d6b60..2aa7f55 100644
              return JS_EXCEPTION;
          error = JS_GetException(ctx);
          fulfill_or_reject_promise(ctx, s->promise, error, true);
-@@ -59996,7 +60095,7 @@ static JSValue js_promise_constructor(JSContext *ctx, JSValueConst new_target,
+@@ -59996,7 +60107,7 @@ static JSValue js_promise_constructor(JSContext *ctx, JSValueConst new_target,
      ret = JS_Call(ctx, executor, JS_UNDEFINED, 2, vc(args));
      if (JS_IsException(ret)) {
          JSValue ret2, error;
@@ -564,7 +587,7 @@ index 62d6b60..2aa7f55 100644
              goto fail;
          error = JS_GetException(ctx);
          ret2 = JS_Call(ctx, args[1], JS_UNDEFINED, 1, vc(&error));
-@@ -60190,7 +60289,7 @@ static JSValue js_promise_try(JSContext *ctx, JSValueConst this_val,
+@@ -60190,7 +60301,7 @@ static JSValue js_promise_try(JSContext *ctx, JSValueConst this_val,
          return result_promise;
      ret = JS_Call(ctx, argv[0], JS_UNDEFINED, argc - 1, argv + 1);
      if (JS_IsException(ret)) {
@@ -573,7 +596,7 @@ index 62d6b60..2aa7f55 100644
              JS_FreeValue(ctx, resolving_funcs[0]);
              JS_FreeValue(ctx, resolving_funcs[1]);
              JS_FreeValue(ctx, result_promise);
-@@ -60329,7 +60428,7 @@ static JSValue js_promise_all(JSContext *ctx, JSValueConst this_val,
+@@ -60329,7 +60440,7 @@ static JSValue js_promise_all(JSContext *ctx, JSValueConst this_val,
      if (JS_IsException(iter)) {
          JSValue error;
      fail_reject:
@@ -582,7 +605,7 @@ index 62d6b60..2aa7f55 100644
              goto fail;
          error = JS_GetException(ctx);
          ret = JS_Call(ctx, resolving_funcs[1], JS_UNDEFINED, 1, vc(&error));
-@@ -60367,7 +60466,7 @@ static JSValue js_promise_all(JSContext *ctx, JSValueConst this_val,
+@@ -60367,7 +60478,7 @@ static JSValue js_promise_all(JSContext *ctx, JSValueConst this_val,
              JS_FreeValue(ctx, item);
              if (JS_IsException(next_promise)) {
              fail_reject1:
@@ -591,7 +614,7 @@ index 62d6b60..2aa7f55 100644
                      goto fail;
                  JS_IteratorClose(ctx, iter, true);
                  goto fail_reject;
-@@ -60478,7 +60577,7 @@ static JSValue js_promise_race(JSContext *ctx, JSValueConst this_val,
+@@ -60478,7 +60589,7 @@ static JSValue js_promise_race(JSContext *ctx, JSValueConst this_val,
      if (JS_IsException(iter)) {
          JSValue error;
      fail_reject:
@@ -600,7 +623,7 @@ index 62d6b60..2aa7f55 100644
              goto fail;
          error = JS_GetException(ctx);
          ret = JS_Call(ctx, resolving_funcs[1], JS_UNDEFINED, 1, vc(&error));
-@@ -60504,7 +60603,7 @@ static JSValue js_promise_race(JSContext *ctx, JSValueConst this_val,
+@@ -60504,7 +60615,7 @@ static JSValue js_promise_race(JSContext *ctx, JSValueConst this_val,
              JS_FreeValue(ctx, item);
              if (JS_IsException(next_promise)) {
              fail_reject1:
@@ -609,7 +632,7 @@ index 62d6b60..2aa7f55 100644
                      goto fail;
                  JS_IteratorClose(ctx, iter, true);
                  goto fail_reject;
-@@ -60844,11 +60943,15 @@ static JSValue js_async_from_sync_iterator_next(JSContext *ctx, JSValueConst thi
+@@ -60844,11 +60955,15 @@ static JSValue js_async_from_sync_iterator_next(JSContext *ctx, JSValueConst thi
                  err = js_create_iterator_result(ctx, js_dup(argv[0]), true);
                  is_reject = 0;
              } else if (JS_IteratorClose(ctx, s->sync_iter, false)) {
@@ -625,7 +648,7 @@ index 62d6b60..2aa7f55 100644
                  is_reject = 1;
              }
              goto done_resolve;
-@@ -60870,12 +60973,16 @@ static JSValue js_async_from_sync_iterator_next(JSContext *ctx, JSValueConst thi
+@@ -60870,12 +60985,16 @@ static JSValue js_async_from_sync_iterator_next(JSContext *ctx, JSValueConst thi
      if (JS_IsException(value)) {
          JSValue res2;
      reject:
@@ -642,7 +665,7 @@ index 62d6b60..2aa7f55 100644
          JS_FreeValue(ctx, res2);
          JS_FreeValue(ctx, resolving_funcs[0]);
          JS_FreeValue(ctx, resolving_funcs[1]);
-@@ -60916,6 +61023,7 @@ static JSValue js_async_from_sync_iterator_next(JSContext *ctx, JSValueConst thi
+@@ -60916,6 +61035,7 @@ static JSValue js_async_from_sync_iterator_next(JSContext *ctx, JSValueConst thi
      return promise;
   fail:
      JS_FreeValue(ctx, value);
@@ -650,7 +673,7 @@ index 62d6b60..2aa7f55 100644
      JS_FreeValue(ctx, resolving_funcs[0]);
      JS_FreeValue(ctx, resolving_funcs[1]);
      JS_FreeValue(ctx, promise);
-@@ -68132,7 +68240,8 @@ static JSValue js_domexception_constructor0(JSContext *ctx, JSValueConst new_tar
+@@ -68132,7 +68252,8 @@ static JSValue js_domexception_constructor0(JSContext *ctx, JSValueConst new_tar
      s->message = message;
      s->code = -1;
      JS_SetOpaqueInternal(obj, s);
