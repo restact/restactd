@@ -31,9 +31,9 @@ static JSValue eval(JSContext *ctx, const char *code)
 }
 
 typedef struct { size_t size; size_t reserved; } AllocFailureHeader;
-/* min_size, when set, fails every request of at least that many bytes and no other; span, when set, fails that many
- * requests in a row from fail_at on instead of one */
-static struct { bool armed; long requests; long fail_at; long span; size_t min_size; } alloc_failure;
+/* min_size, when set, fails every request of at least that many bytes and no other; min_calloc_size does the same for
+ * zeroed requests alone (the hash tables); span, when set, fails that many requests in a row from fail_at on instead of one */
+static struct { bool armed; long requests; long fail_at; long span; size_t min_size; size_t min_calloc_size; } alloc_failure;
 
 static bool alloc_failure_hits(void)
 {
@@ -58,7 +58,10 @@ static void *alloc_failure_malloc(void *opaque, size_t size)
 }
 static void *alloc_failure_calloc(void *opaque, size_t count, size_t size)
 {
-    void *ptr = alloc_failure_malloc(opaque, count * size);
+    void *ptr;
+    if (alloc_failure.armed && alloc_failure.min_calloc_size && count * size >= alloc_failure.min_calloc_size)
+        return NULL;
+    ptr = alloc_failure_malloc(opaque, count * size);
     if (ptr) memset(ptr, 0, count * size);
     return ptr;
 }
@@ -1679,6 +1682,84 @@ static void compile_that_lost_allocations_returns_no_function(void)
     }
 }
 
+/* Whether the runtime met a refused allocation (ADR-0179 D9); declared in no header. */
+bool JS_HasHeapRefused(JSRuntime *rt);
+
+/* A refused growth of the atom hash table fails the atom that needed it. The growth used to be ignored, so the atom was
+ * made and the opcode that asked for it went on: straight-line bytecode ran after the refusal. The refusal is recorded
+ * and its error is uncatchable, so the call ends in the memory limit. */
+static void atom_hash_growth_refused_fails_the_atom(void)
+{
+    enum { MAX = 60000 };
+    JSRuntime *rt = JS_NewRuntime2(&failing_mf, NULL);
+    JSContext *ctx = JS_NewContext(rt);
+    JSAtom *atoms = calloc(MAX, sizeof(*atoms));
+    char name[32];
+    int n, made = 0;
+
+    assert(atoms);
+    alloc_failure.min_calloc_size = 50000; /* the 16384-entry table, 64 KiB, is the first zeroed request this large */
+    alloc_failure.armed = true;
+    for (n = 0; n < MAX; n++) {
+        snprintf(name, sizeof(name), "atomgrowth%d", n);
+        atoms[n] = JS_NewAtom(ctx, name);
+        if (atoms[n] == JS_ATOM_NULL)
+            break;
+        made++;
+    }
+    alloc_failure.armed = false;
+    alloc_failure.min_calloc_size = 0;
+    assert(n < MAX); /* an ignored refusal makes every atom */
+    assert(JS_HasHeapRefused(rt));
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    JS_ResetStopping(rt);
+    for (n = 0; n < made; n++)
+        JS_FreeAtom(ctx, atoms[n]);
+    free(atoms);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
+/* The same for the shape hash table: an object whose prototype has no shape yet needs a new one, and a refused growth of
+ * the table fails that object instead of being ignored. */
+static void shape_hash_growth_refused_fails_the_object(void)
+{
+    enum { MAX = 30000 };
+    JSRuntime *rt = JS_NewRuntime2(&failing_mf, NULL);
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue *keep = calloc(MAX, sizeof(*keep));
+    JSValue exc;
+    int n, made = 0;
+    bool failed = false;
+
+    assert(keep);
+    alloc_failure.min_calloc_size = 50000; /* the 8192-entry table, 64 KiB, is the first zeroed request this large */
+    alloc_failure.armed = true;
+    for (n = 0; n < MAX; n++) {
+        JSValue proto = JS_NewObject(ctx);
+        JSValue o = JS_NewObjectProtoClass(ctx, proto, 1 /* JS_CLASS_OBJECT, private */);
+        JS_FreeValue(ctx, proto);
+        if (JS_IsException(o)) {
+            failed = true;
+            break;
+        }
+        keep[made++] = o;
+    }
+    alloc_failure.armed = false;
+    alloc_failure.min_calloc_size = 0;
+    assert(failed); /* an ignored refusal creates every object */
+    assert(JS_HasHeapRefused(rt));
+    exc = JS_GetException(ctx);
+    assert(JS_IsUncatchableError(exc));
+    JS_FreeValue(ctx, exc);
+    JS_ResetStopping(rt);
+    for (n = 0; n < made; n++)
+        JS_FreeValue(ctx, keep[n]);
+    free(keep);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 #define CELL(n) { #n, n }
 static const struct { const char *name; void (*fn)(void); } cells[] = {
     CELL(c4322ed3_out_of_memory_exception_runs_no_gc),
@@ -1719,6 +1800,8 @@ static const struct { const char *name; void (*fn)(void); } cells[] = {
     CELL(atom_string_is_not_appended_in_place),
     CELL(hashed_key_appended_in_place_answers_for_old_and_new_contents),
     CELL(compile_that_lost_allocations_returns_no_function),
+    CELL(atom_hash_growth_refused_fails_the_atom),
+    CELL(shape_hash_growth_refused_fails_the_object),
 };
 
 int main(int argc, char **argv)

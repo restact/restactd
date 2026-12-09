@@ -343,3 +343,80 @@ fn a_forged_tag_thrown_after_an_absorbed_refusal_gets_the_hosts_own_answer() {
     let seen = probe(script, HEAP, None, false, false);
     assert!(seen.starts_with("refused=true"), "the refusal never happened: {seen}");
 }
+
+/// Reads what a script that met a refusal left behind without a child process: whether the engine's allocator recorded
+/// a refusal, and the last number the script stored in the global `phase` (a property read runs no script).
+fn phase_after(script: &str, heap: usize) -> Option<(bool, i32)> {
+    let (rt, _tripped, refused) = new_runtime(MAX_INTERRUPT_TICKS, heap).ok()?;
+    let ctx = Context::full(&rt).unwrap();
+    let _engine = EngineGuard::new(&ctx);
+    ctx.with(|c| {
+        let _ = c.eval::<(), _>(script).catch(&c);
+        if let Ok(f) = c.globals().get::<_, Function>("invoke") {
+            let _ = f.call::<_, Value>((String::new(),)).catch(&c);
+        }
+    });
+    let phase = ctx.with(|c| c.globals().get::<_, Option<i32>>("phase").ok().flatten().unwrap_or(0));
+    Some((refused.get().is_some(), phase))
+}
+
+/// Opcodes that ignore a refused allocation must not let the straight-line code after them run. Each script stores
+/// `phase = 5` right after the statement under test; a refusal that the statement ignored leaves `phase` at 5, while one it
+/// reports (an exception, a stop) leaves the number before it. Every heap of the sweep either finishes, or refuses with
+/// the phase short of 5.
+fn straight_line_sweep(script: &str, heaps: impl Iterator<Item = usize>) -> (Vec<String>, usize) {
+    let (mut bad, mut refusing) = (Vec::new(), 0);
+    for heap in heaps {
+        if let Some((refused, phase)) = phase_after(script, heap) {
+            refusing += usize::from(refused);
+            if refused && phase == 5 {
+                bad.push(format!("  heap {}K: a refusal, then phase {phase}", heap / 1024));
+            }
+        }
+    }
+    (bad, refusing)
+}
+
+/// A new atom grows the atom hash table first; a refused growth used to be ignored, so the property store after the
+/// refusal completed and the statements after it ran.
+#[test]
+fn a_refused_atom_hash_growth_runs_no_straight_line_code() {
+    let script = "var phase = 0, keep = []; function invoke(i) { for (var n = 0; n < 60000; n++) { phase = 1; var o = {}; phase = 2; keep[n] = o; phase = 3; var key = 'k' + n; phase = 4; o[key] = n; phase = 5; } return 'none'; }";
+    let (bad, refusing) = straight_line_sweep(script, (1280..=1500).step_by(2).map(|k| k * 1024));
+    assert!(refusing > 20, "the sweep barely refused ({refusing})");
+    assert!(bad.is_empty(), "{} caps ran on after a refused atom table growth:\n{}", bad.len(), bad[..bad.len().min(12)].join("\n"));
+}
+
+/// A refusal, then a walk that calls thousands of disposers and swallows the stop each one meets (`OP_using_dispose` and
+/// `DisposableStack.dispose` keep going past an error). The engine itself stops every call after a refusal, so the walk is
+/// finite and the answer is the memory limit; the instance backstop is for a script that overflows or trips and must not
+/// count these calls.
+const NOOP_DISPOSERS: usize = 6000;
+
+fn disposer_walk_scripts(refusing: bool) -> Vec<(&'static str, String)> {
+    let r = if refusing { REFUSE } else { "0;" };
+    let stack = format!(
+        "function invoke(i) {{ var s = new DisposableStack(); for (var k = 0; k < {NOOP_DISPOSERS}; k++) s.defer(function () {{}}); s.defer(function () {{ {r} }}); s.dispose(); return 'escaped'; }}"
+    );
+    // One shared disposable keeps the script under the 128 KiB a single environment string may hold.
+    let mut using = String::from("function invoke(i) { var o = { [Symbol.dispose]() {} }; {");
+    for k in 0..NOOP_DISPOSERS - 1000 {
+        using.push_str(&format!(" using u{k}=o;"));
+    }
+    using.push_str(&format!(" using last = {{ [Symbol.dispose]() {{ {r} }} }}; }} return 'escaped'; }}"));
+    vec![("DisposableStack with thousands of defers", stack), ("thousands of using declarations in one block", using)]
+}
+
+#[test]
+fn a_refusal_then_thousands_of_swallowed_disposers_ends_memory_limit_not_the_backstop() {
+    let cells = disposer_walk_scripts(true);
+    all_answer(&cells, HEAP, None, &|a| a == HEAP_ANSWER, HEAP_ANSWER);
+}
+
+/// Control for the cell above: without the refusal both walks finish and return their value.
+#[test]
+fn the_same_disposer_walks_without_a_refusal_return_their_value() {
+    for (name, script) in disposer_walk_scripts(false) {
+        assert_eq!(answer(&script, HEAP, None), "ok:escaped", "{name}");
+    }
+}
