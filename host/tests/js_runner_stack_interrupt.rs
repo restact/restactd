@@ -183,3 +183,24 @@ fn an_interrupt_in_an_async_generator_resume_ends_the_call_as_cpu_budget() {
     assert!(a.starts_with("error:cpu-budget:"), "the interrupt was swallowed ({:?}): {a}", r.outcome);
 }
 
+/// The tick cap's trip is raised inside `Error.prepareStackTrace` when the work charged for the backtrace used up the tick, and
+/// it must reach the embedder as `cpu-budget`; an error being built must not replace it, which would end the call in the
+/// backstop trap (restactd#1470).
+#[test]
+fn a_trip_inside_prepare_stack_trace_ends_the_call_as_cpu_budget() {
+    let cells = [
+        ("new Error", "function invoke(i){ Error.prepareStackTrace = function (e, s) { return 'x'; }; for (;;) new Error('x'); }"),
+        ("throw and catch", "function invoke(i){ Error.prepareStackTrace = function (e, s) { return 'x'; }; for (;;) { try { throw new Error('x'); } catch (e) {} } }"),
+        ("a hook that never returns", "function invoke(i){ Error.prepareStackTrace = function () { for (;;) {} }; for (;;) new Error('x'); }"),
+        ("a limit that never returns", "function invoke(i){ Error.stackTraceLimit = { valueOf() { for (;;) {} } }; for (;;) new Error('x'); }"),
+    ];
+    let bad: Vec<String> = cells
+        .iter()
+        .filter_map(|(name, script)| {
+            let r = call(script, Opts { ticks: Some(20), ..Opts::default() })?;
+            let a = answer(&r);
+            (!a.starts_with("error:cpu-budget:")).then(|| format!("  {name}: {a} (fuel used {})", r.fuel_used))
+        })
+        .collect();
+    assert!(bad.is_empty(), "want error:cpu-budget:\n{}", bad.join("\n"));
+}

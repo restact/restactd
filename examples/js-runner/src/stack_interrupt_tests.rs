@@ -514,3 +514,57 @@ fn c081d50c_a_script_class_compiled_at_the_heap_cap_never_hangs() {
     }
     assert!(compiled > 0 && refused > 0, "the sweep never crossed the heap cap inside a compile ({compiled} compiled, {refused} refused)");
 }
+
+/// Error.prepareStackTrace is script that runs while an error is built, and it is polled like any other: the tick cap's trip
+/// lands inside it when the work charged for the backtrace used up the tick. The trip is uncatchable, so the error being built
+/// is replaced by it and the call ends as `cpu-budget`, never through the backstop.
+fn prepare_loop(body: &str) -> String {
+    format!("function invoke(i){{ Error.prepareStackTrace = function (e, s) {{ return 'x'; }}; for (;;) {{ {body} }} }}")
+}
+
+#[test]
+fn a_trip_inside_prepare_stack_trace_ends_the_call_as_cpu_budget() {
+    let cells = [
+        ("new Error", prepare_loop("new Error('x');")),
+        ("throw and catch", prepare_loop("try { throw new Error('x'); } catch (e) {}")),
+        ("a failing eval", prepare_loop("try { (0, eval)('}'); } catch (e) {}")),
+        ("a trace sixty frames deep", "function f(n) { return n ? f(n - 1) : new Error('x').stack; } function invoke(i){ Error.prepareStackTrace = function (e, s) { return 'x'; }; for (;;) f(60); }".to_string()),
+        ("captureStackTrace", prepare_loop("Error.captureStackTrace({});")),
+        ("an engine error", prepare_loop("try { null.x; } catch (e) {}")),
+    ];
+    all_answer(&cells, MIN_SCRIPT_HEAP_BYTES, Some(TICKS), &|a| cpu_budget(a), "error:cpu-budget (the trip is kept)");
+}
+
+/// A hook that never returns is stopped by the trip raised inside it, in a loop so that a dropped trip shows as the backstop (a
+/// tripped call answers `cpu-budget` whatever it returns).
+#[test]
+fn a_prepare_stack_trace_that_never_returns_ends_as_cpu_budget() {
+    let cells = [
+        ("new Error", "function invoke(i){ Error.prepareStackTrace = function () { for (;;) {} }; for (;;) new Error('x'); }"),
+        ("throw", "function invoke(i){ Error.prepareStackTrace = function () { for (;;) {} }; for (;;) { try { throw new Error('x'); } catch (e) {} } }"),
+        ("captureStackTrace", "function invoke(i){ Error.prepareStackTrace = function () { for (;;) {} }; for (;;) Error.captureStackTrace({}); }"),
+        ("an engine error", "function invoke(i){ Error.prepareStackTrace = function () { for (;;) {} }; for (;;) { try { null.x; } catch (e) {} } }"),
+    ];
+    let cells: Vec<(&str, String)> = cells.into_iter().map(|(n, s)| (n, s.to_string())).collect();
+    all_answer(&cells, MIN_SCRIPT_HEAP_BYTES, Some(TICKS), &|a| cpu_budget(a), "error:cpu-budget");
+}
+
+/// The same for the limit's own coercion, which also runs script while an error is built.
+#[test]
+fn a_stack_trace_limit_that_never_returns_ends_as_cpu_budget() {
+    let cells = [
+        ("new Error", "function invoke(i){ Error.stackTraceLimit = { valueOf() { for (;;) {} } }; for (;;) new Error('x'); }"),
+        ("throw", "function invoke(i){ Error.stackTraceLimit = { valueOf() { for (;;) {} } }; for (;;) { try { throw new Error('x'); } catch (e) {} } }"),
+        ("captureStackTrace", "function invoke(i){ Error.stackTraceLimit = { valueOf() { for (;;) {} } }; for (;;) Error.captureStackTrace({}); }"),
+    ];
+    let cells: Vec<(&str, String)> = cells.into_iter().map(|(n, s)| (n, s.to_string())).collect();
+    all_answer(&cells, MIN_SCRIPT_HEAP_BYTES, Some(TICKS), &|a| cpu_budget(a), "error:cpu-budget");
+}
+
+/// Control: a hook that throws an ordinary error is still caught, and the error being built is the one the script sees.
+#[test]
+fn an_ordinary_error_from_prepare_stack_trace_stays_catchable() {
+    let script = "function invoke(i){ Error.prepareStackTrace = function () { throw new RangeError('hook'); }; \
+        try { throw new TypeError('own'); } catch (e) { return e.name + ':' + e.message; } }";
+    assert_eq!(answer(script, MIN_SCRIPT_HEAP_BYTES, Some(TICKS)), "ok:TypeError:own");
+}
