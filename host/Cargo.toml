@@ -30,6 +30,11 @@ path = "src/lib.rs"
 name = "restactd"
 path = "src/main.rs"
 
+# Its own main: the isolation worker is a re-exec of the test binary (tests/native_block_on_2059.rs).
+[[test]]
+name = "native_block_on_2059"
+harness = false
+
 [features]
 default = []
 # PostgreSQL backend for active-active scaling (ADR-0050); selected by `RESTACT_DATABASE_URL`.

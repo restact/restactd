@@ -437,7 +437,7 @@ pub(crate) fn custom_route_handler(
                 let resp = match tokio::task::spawn_blocking(move || {
                     tracing::dispatcher::with_default(&carry_dispatch, || {
                         let _entered = carry_span.enter();
-                        crate::wasm_exec::with_request_deadline(deadline, || handler(rc))
+                        crate::wasm_exec::on_blocking_pool(|| crate::wasm_exec::with_request_deadline(deadline, || handler(rc)))
                     })
                 })
                 .await
