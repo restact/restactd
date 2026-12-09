@@ -383,6 +383,7 @@ ci-result-test: ## Self-test of scripts/ci/ci-result.sh, the final suites job's 
 check-ci-jobs: ## Self-test of the ci.yml job-graph guard, then the guard: suites is the verdict over gate, suites-host and suites-lanes; nothing waits on lint-test
 	python3 -I scripts/ci/check-ci-jobs.py --selftest
 	python3 -I scripts/ci/check-ci-jobs.py
+STATIC_GATES += ci-result-test check-ci-jobs
 workflow-lint: ## Self-test of the lint wrapper, then actionlint (+ shellcheck over run: blocks), shellcheck over the composite actions and zizmor, pinned in mise.toml
 	bash scripts/ci/test-workflow-lint.sh
 	./scripts/ci/workflow-lint.sh
