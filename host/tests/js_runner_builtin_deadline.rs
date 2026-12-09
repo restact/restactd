@@ -2244,6 +2244,17 @@ hot_setup_cases! {
         "var s = String.fromCharCode(256).repeat(1 << 19); s.charCodeAt(0);", "for (;;) { JSON.stringify(s); }";
     json_stringify_object_of_64_values_of_16ki_in_a_loop =>
         "var o = {}, v = 'a'.repeat(1 << 14); for (var k = 0; k < 64; k++) o['k' + k] = v;", "for (;;) { JSON.stringify(o); }";
+    // A character written as \uXXXX goes through snprintf, about 1,900 fuel each.
+    json_stringify_64ki_control_characters_in_a_loop =>
+        "var s = String.fromCharCode(1).repeat(1 << 16); s.charCodeAt(0);", "for (;;) { JSON.stringify(s); }";
+    json_stringify_64ki_lone_surrogates_in_a_loop =>
+        "var s = String.fromCharCode(0xd800).repeat(1 << 16); s.charCodeAt(0);", "for (;;) { JSON.stringify(s); }";
+    json_stringify_256ki_wide_quotes_in_a_loop =>
+        "var s = (String.fromCharCode(256) + String.fromCharCode(34)).repeat(1 << 17); s.charCodeAt(0);", "for (;;) { JSON.stringify(s); }";
+    json_stringify_256ki_narrow_then_one_wide_character_in_a_loop =>
+        "var s = 'a'.repeat(1 << 18) + String.fromCharCode(256); s.charCodeAt(0);", "for (;;) { JSON.stringify(s); }";
+    json_stringify_array_of_four_256ki_strings_and_a_wide_one_in_a_loop =>
+        "var s = 'a'.repeat(1 << 18), a = [s, s, s, s, String.fromCharCode(256)]; s.charCodeAt(0);", "for (;;) { JSON.stringify(a); }";
 }
 
 // A call on a tiny input is charged for the work it does, never more (ADR-0182 D4), so a loop of them reaches the ceiling
@@ -2252,6 +2263,9 @@ floor_cases! {
     json_stringify_tiny_string_in_a_loop => "for (;;) { JSON.stringify('abc'); }";
     json_stringify_number_in_a_loop => "for (;;) { JSON.stringify(1); }";
     json_stringify_one_member_object_in_a_loop => "var o = { a: 1 }; for (;;) { JSON.stringify(o); }";
+    json_stringify_empty_object_in_a_loop => "var o = {}; for (;;) { JSON.stringify(o); }";
+    json_stringify_empty_array_in_a_loop => "var o = []; for (;;) { JSON.stringify(o); }";
+    json_stringify_undefined_in_a_loop => "for (;;) { JSON.stringify(undefined); }";
 }
 
 // The charge must not change what is written: each answer is the exact text the engine wrote before it. Answers are
