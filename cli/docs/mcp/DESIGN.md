@@ -1156,12 +1156,12 @@ bridge: Tool { name: "demo__greet", outputSchema: <now present>, ... }
   invoke it (ADR-0139), and its `/openapi.json` follows the same rule, so the shared per-host
   document (fetched with no bearer, kept in `docs`) is the anonymous view: safe to share, and
   missing every verb a caller alone can see. When a request has a bearer, the host has no operator
-  override, and the advertised URL has the host's own origin (scheme, host and port),
+  override, and the advertised URL resolves under the base URL (same origin, and a path equal to or under its prefix),
   `openapi::fetch_for_caller` fetches that URL with the caller's bearer for this request only.
   The result is never written to `docs`. `refresh_catalog_for` does this on every catalog build
   of the target host for `tools/list` and for a dynamic tool call, so a call sees the same
   `outputSchema` `tools/list` advertised; `invoke_verb` shapes its result without a schema and
-  skips the fetch. The fetch uses `RESTACT_MCP_REQUEST_TIMEOUT_SECS` (30 s when unset). A cross-origin advertised URL, the conventional probe and any
+  skips the fetch. The fetch uses `RESTACT_MCP_REQUEST_TIMEOUT_SECS` (30 s when unset). A cross-origin or out-of-prefix advertised URL, the conventional probe and any
   `RESTACT_MCP_OPENAPI[_<NAME>]` value stay bearer-free: the bearer goes only to the host it
   belongs to. A failed per-caller fetch logs one stderr line per host (not per call) and falls back
   to the shared document; it never fails the call. There is no per-bearer cache: the fetch costs one request
