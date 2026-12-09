@@ -2577,6 +2577,26 @@ floor_cases! {
     string_add_short_in_a_loop => "var a = 'a', b = 'b'; for (;;) { a + b; }";
 }
 
+// A `+` or a spread that does less than its general case is charged less: an operand that is itself the iterator allocates none, an
+// empty operand builds nothing, and null, a boolean or a string needs no conversion that allocates. Each loop below is the
+// cheapest form of its class, so a charge above the work of that form takes it under the D4 floor.
+work_floor_cases! {
+    spread_of_an_exhausted_array_iterator_in_a_loop => "var it = [].values(); for (;;) { [...it]; }";
+    spread_of_an_exhausted_string_iterator_in_a_loop => "var it = ''[Symbol.iterator](); for (;;) { [...it]; }";
+    spread_of_an_exhausted_map_iterator_in_a_loop => "var it = new Map().keys(); for (;;) { [...it]; }";
+    spread_of_an_exhausted_generator_in_a_loop => "var g = (function* () {})(); g.next(); for (;;) { [...g]; }";
+    spread_after_an_element_of_an_exhausted_array_iterator_in_a_loop => "var it = [].values(); for (;;) { [0, ...it]; }";
+    call_spread_of_an_exhausted_array_iterator_in_a_loop => "function f() {} var it = [].values(); for (;;) { f(...it); }";
+    null_plus_an_empty_string_in_a_loop => "var n = null; for (;;) { n + ''; }";
+    true_plus_an_empty_string_in_a_loop => "var t = true; for (;;) { t + ''; }";
+    string_plus_an_empty_string_in_a_loop => "var a = 'a'; for (;;) { a + ''; }";
+    an_empty_string_plus_a_string_in_a_loop => "var a = 'a'; for (;;) { '' + a; }";
+    integer_plus_an_empty_string_in_a_loop => "var k = 7; for (;;) { k + ''; }";
+    negative_zero_plus_an_empty_string_in_a_loop => "var z = -0; for (;;) { z + ''; }";
+    two_pow_31_plus_an_empty_string_in_a_loop => "var d = 2 ** 31; for (;;) { d + ''; }";
+    half_plus_an_empty_string_in_a_loop => "var d = 0.5; for (;;) { d + ''; }";
+}
+
 // The function constructor compiles a wrapper of two functions, which the compile's fixed charge covers, so the loop holds the ceiling.
 #[test]
 fn new_function_with_no_source_in_a_loop() {
