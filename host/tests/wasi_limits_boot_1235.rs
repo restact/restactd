@@ -91,8 +91,8 @@ fn a_random_cap_below_256_refuses_boot() {
 fn a_random_cap_of_256_boots() {
     let data = private_tempdir::private_tempdir();
     let mut child = spawn(data.path(), &[("RESTACT_WASI_MAX_RANDOM_BYTES", "256")]);
-    let out = drain(child.stdout.take().expect("stdout"));
-    let err = drain(child.stderr.take().expect("stderr"));
+    let (out, _out_reader) = drained::spawn_reader(child.stdout.take().expect("stdout"));
+    let (err, _err_reader) = drained::spawn_reader(child.stderr.take().expect("stderr"));
     let _port = wait_for_bound_port(&mut child, &out, &err, Duration::from_secs(30));
     let _ = child.kill();
     let _ = child.wait();
