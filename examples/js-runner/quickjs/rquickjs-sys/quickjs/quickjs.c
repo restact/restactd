@@ -2123,8 +2123,8 @@ static no_inline void *js_alloc_refused(JSRuntime *rt)
     return NULL;
 }
 
-/* Not declared in quickjs.h: the embedder declares it itself. Set only when an allocation is refused, so no script can
-   set it. */
+/* Not declared in quickjs.h: the embedder declares it itself. Set only when an allocation is refused or the handler stops a
+   long string comparison (js_poll_leaf), so no script can set it. */
 bool JS_HasHeapRefused(JSRuntime *rt)
 {
     return rt->heap_refused;
@@ -2143,6 +2143,21 @@ void JS_ResetStopping(JSRuntime *rt)
         JSContext *ctx = list_entry(el, JSContext, link);
         ctx->interrupt_counter = JS_INTERRUPT_COUNTER_INIT;
     }
+}
+
+/* The handler's turn for a leaf that cannot return an exception (a long string comparison), once its debits have used
+   the tick up. The handler runs as at any poll; when it asks to stop, the script is stopped the way a refused allocation
+   stops it, so the call ends at the next poll, native return or handler entry and no catch or finally runs (ADR-0179 D9).
+   Nothing is thrown: the leaf answers "different" and its caller never learns why. Returns whether the script is stopping. */
+static no_inline bool js_poll_leaf(JSContext *ctx)
+{
+    JSRuntime *rt = ctx->rt;
+
+    ctx->interrupt_counter = rt->stopping ? 0 : JS_INTERRUPT_COUNTER_INIT;
+    if (!rt->heap_refused && rt->interrupt_handler &&
+        rt->interrupt_handler(ctx, rt->interrupt_opaque))
+        js_alloc_refused(rt);
+    return rt->heap_refused;
 }
 
 void *js_calloc_rt(JSRuntime *rt, size_t count, size_t size)
@@ -5804,12 +5819,38 @@ static inline int string_order_at(JSString *p1, JSString *p2, int x1, int x2, in
     return common == len ? 0 : string_get(p1, x1 + common) - string_get(p2, x2 + common);
 }
 
+/* Characters compared between two looks at the tick: about 150K fuel at most, so a poll is never later than that. */
+#define JS_POLL_CMP_CHUNK 65536
+
+/* The length of the common prefix of p1 from x1 and p2 from x2, at most len, as string_common_len, with the characters
+   compared debited. More than a chunk looks at the tick between chunks, since one comparison of two 8M-character strings is
+   18M fuel with no poll to end it. A leaf cannot return an exception, so a stop is -1 with the script stopping
+   (js_poll_leaf), and the caller answers "different". Once the script is stopping no comparison is made. */
+static inline int string_common_len_polled(JSContext *ctx, JSString *p1, JSString *p2, int x1, int x2, int len)
+{
+    int done = 0, n, c;
+
+    if (unlikely(ctx->rt->heap_refused))
+        return -1;
+    for (;;) {
+        n = min_int(len - done, JS_POLL_CMP_CHUNK);
+        c = string_common_len(p1, p2, x1 + done, x2 + done, n);
+        js_interrupt_debit(ctx, string_compare_units(p1, p2, c));
+        done += c;
+        if (c < n || done == len)
+            return done;
+        if (ctx->interrupt_counter <= 0 && js_poll_leaf(ctx))
+            return -1;
+    }
+}
+
 /* A comparison of more than JS_POLL_CMP_FAST characters: made a word at a time, and the characters compared are
-   debited. A leaf cannot return an exception, so the loop around its caller polls. */
+   debited. When the handler stops it the answer is "different" (1). */
 static no_inline int js_string_memcmp_long(JSContext *ctx, JSString *p1, JSString *p2, int len)
 {
-    int common = string_common_len(p1, p2, 0, 0, len);
-    js_interrupt_debit(ctx, string_compare_units(p1, p2, common));
+    int common = string_common_len_polled(ctx, p1, p2, 0, 0, len);
+    if (common < 0)
+        return 1;
     return string_order_at(p1, p2, 0, 0, len, common);
 }
 
@@ -5925,8 +5966,10 @@ static int js_string_rope_compare(JSContext *ctx, JSValueConst op1,
     while (len != 0) {
         l = min_uint32(p1->len - pos1, p2->len - pos2);
         l = min_uint32(l, len);
-        common = string_common_len(p1, p2, pos1, pos2, l);
-        js_interrupt_debit(ctx, JS_POLL_ROPE_LEAF_UNITS + string_compare_units(p1, p2, common));
+        common = string_common_len_polled(ctx, p1, p2, pos1, pos2, l);
+        if (common < 0)
+            return 1;
+        js_interrupt_debit(ctx, JS_POLL_ROPE_LEAF_UNITS);
         if (common != l)
             return string_order_at(p1, p2, pos1, pos2, l, common);
         len -= l;
