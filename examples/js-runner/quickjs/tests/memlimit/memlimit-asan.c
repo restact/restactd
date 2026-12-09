@@ -1760,6 +1760,72 @@ static void shape_hash_growth_refused_fails_the_object(void)
     JS_FreeRuntime(rt);
 }
 
+/* Runs `call` on a context set up by `setup`, with the allocator refusing the n-th request of the call for every n up to
+ * `requests`, and returns how many of those runs met a refusal and left the global `phase` at 5: the script's last
+ * statement, which only an opcode that ignored the refusal lets it reach. */
+static int refused_runs_that_ran_on(const char *setup, const char *call, long requests, int *refusing)
+{
+    long n;
+    int ran_on = 0;
+
+    *refusing = 0;
+    for (n = 1; n <= requests; n++) {
+        JSRuntime *rt = JS_NewRuntime2(&failing_mf, NULL);
+        JSContext *ctx = JS_NewContext(rt);
+        JSValue ret = eval(ctx, setup), global, phase;
+        int32_t value = 0;
+
+        assert(!JS_IsException(ret));
+        JS_FreeValue(ctx, ret);
+        alloc_failure.requests = 0;
+        alloc_failure.fail_at = n;
+        alloc_failure.span = 0;
+        alloc_failure.armed = true;
+        ret = eval(ctx, call);
+        alloc_failure.armed = false;
+        if (JS_IsException(ret))
+            JS_FreeValue(ctx, JS_GetException(ctx));
+        JS_FreeValue(ctx, ret);
+        if (JS_HasHeapRefused(rt)) {
+            (*refusing)++;
+            global = JS_GetGlobalObject(ctx);
+            phase = JS_GetPropertyStr(ctx, global, "phase");
+            JS_ToInt32(ctx, &value, phase);
+            JS_FreeValue(ctx, phase);
+            JS_FreeValue(ctx, global);
+            if (value == 5)
+                ran_on++;
+        }
+        JS_ResetStopping(rt);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+    }
+    return ran_on;
+}
+
+/* delete_property compacts the shape once enough properties are gone. A refused compaction fails the delete, so the
+ * statements after it do not run. */
+static void delete_compaction_refused_fails_the_delete(void)
+{
+    int refusing;
+    int ran_on = refused_runs_that_ran_on(
+        "var phase = 0, o = {}; for (var k = 0; k < 24; k++) o['p' + k] = k;",
+        "for (var k = 0; k < 24; k++) { phase = 1; delete o['p' + k]; phase = 5; }", 400, &refusing);
+    assert(refusing > 20);
+    assert(ran_on == 0);
+}
+
+/* The same through a.length = 0 on an array with sparse elements, which deletes them one by one. */
+static void array_truncation_compaction_refused_fails_the_store(void)
+{
+    int refusing;
+    int ran_on = refused_runs_that_ran_on(
+        "var phase = 0, a = []; for (var k = 0; k < 40; k++) a[k * 1000003] = k;",
+        "phase = 1; a.length = 0; phase = 5;", 600, &refusing);
+    assert(refusing > 20);
+    assert(ran_on == 0);
+}
+
 #define CELL(n) { #n, n }
 static const struct { const char *name; void (*fn)(void); } cells[] = {
     CELL(c4322ed3_out_of_memory_exception_runs_no_gc),
@@ -1802,6 +1868,8 @@ static const struct { const char *name; void (*fn)(void); } cells[] = {
     CELL(compile_that_lost_allocations_returns_no_function),
     CELL(atom_hash_growth_refused_fails_the_atom),
     CELL(shape_hash_growth_refused_fails_the_object),
+    CELL(delete_compaction_refused_fails_the_delete),
+    CELL(array_truncation_compaction_refused_fails_the_store),
 };
 
 int main(int argc, char **argv)

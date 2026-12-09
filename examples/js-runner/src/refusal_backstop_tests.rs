@@ -434,3 +434,12 @@ fn a_finally_after_an_ignored_refusal_in_a_closure_does_not_run() {
     assert!(refusing > 100, "the sweep barely refused ({refusing})");
     assert!(bad.is_empty(), "{} caps ran a finally after a refusal:\n{}", bad.len(), bad[..bad.len().min(12)].join("\n"));
 }
+
+/// `a.length = 0` on an array with sparse elements deletes them one by one and used to ignore a refused compaction.
+#[test]
+fn a_refused_shape_compaction_in_an_array_truncation_runs_no_straight_line_code() {
+    let script = "var phase = 0, keep = []; function invoke(i) { for (var n = 0; n < 100000; n++) { phase = 0; var a = []; for (var k = 0; k < 40; k++) a[k * 1000003] = k; keep[n] = a; phase = 1; a.length = 0; phase = 5; } return 'none'; }";
+    let (bad, refusing) = straight_line_sweep(script, (1024..=1536).step_by(2).map(|k| k * 1024));
+    assert!(refusing > 100, "the sweep barely refused ({refusing})");
+    assert!(bad.is_empty(), "{} caps ran on after a refused compaction:\n{}", bad.len(), bad[..bad.len().min(12)].join("\n"));
+}
