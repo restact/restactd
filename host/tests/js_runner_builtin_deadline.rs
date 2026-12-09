@@ -908,6 +908,92 @@ fn a_cut_off_conversion_in_a_comparison_stops_the_script() {
     }
 }
 
+/// The smallest tick cap under which "setup" finishes: what building the operands costs, so a cap a few ticks above it
+/// ends the call inside the first comparisons that follow.
+fn setup_ticks(sh: &Shared, setup: &str) -> u32 {
+    let script = format!("function invoke(i){{ {setup} return 'ok'; }}");
+    let (mut lo, mut hi) = (1u32, 4096u32);
+    assert!(!run_with_ticks(sh, &script, None, Some(hi)).answer.contains("cpu-budget"), "the setup needs over {hi} ticks");
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if run_with_ticks(sh, &script, None, Some(mid)).answer.contains("cpu-budget") {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+/// A comparison the interrupt cuts off ends the call with cpu-budget: no catch, no finally and no call after the
+/// comparison runs, and no branch on its (unequal) result is taken. The operands are equal, so the comparison's true
+/// answer takes no marked branch, and a "cb" log (a call) is the branch on a false. The cap is swept over the first
+/// ticks after the setup, so the stop lands at several points of the compare.
+fn compare_trip(name: &str, setup: &str, stmt: &str) {
+    let Some(sh) = shared() else { return };
+    let base = setup_ticks(sh, setup);
+    let script = format!(
+        "var g = 0; function invoke(i){{ try {{ {setup} for (;;) {{ {stmt} }} }} catch (e) {{ log('cb'); return 'caught'; }} finally {{ log('cb'); }} }}"
+    );
+    for extra in 1..=8u32 {
+        let r = run_with_ticks(sh, &script, None, Some(base + extra));
+        assert!(r.answer.contains("cpu-budget"), "{name} (+{extra} ticks): must end with cpu-budget, got: {}", r.answer);
+        assert_eq!(r.callbacks, 0, "{name} (+{extra} ticks): script ran after the compare was cut off");
+    }
+}
+
+macro_rules! compare_trip_cases {
+    ($($name:ident => $setup:expr, $stmt:expr;)*) => {$(
+        #[test]
+        fn $name() { compare_trip(stringify!($name), $setup, $stmt); }
+    )*};
+}
+
+const EQUAL_4M: &str = "var a = 'a'.repeat(4000000), b = 'a'.repeat(4000000);";
+const EQUAL_4M_WIDE: &str = "var a = String.fromCharCode(256).repeat(2000000), b = String.fromCharCode(256).repeat(2000000);";
+const EQUAL_ROPES: &str = "var h = 'a'.repeat(2000000), a = h + h, b = h + h;";
+const EQUAL_4M_IN_AN_ARRAY: &str = "var a = 'a'.repeat(4000000), b = 'a'.repeat(4000000), v = [1, 2, 3, b];";
+const EQUAL_4M_MAP: &str = "var a = 'a'.repeat(4000000), b = 'a'.repeat(4000000), m = new Map([[b, 1]]), s = new Set([b]);";
+
+compare_trip_cases! {
+    strict_equal_cut_off_by_the_interrupt => EQUAL_4M, "if (a === b) { g = 1; } else { log('cb'); }";
+    strict_not_equal_cut_off_by_the_interrupt => EQUAL_4M, "if (a !== b) { log('cb'); }";
+    loose_equal_cut_off_by_the_interrupt => EQUAL_4M, "if (a == b) { g = 1; } else { log('cb'); }";
+    loose_not_equal_cut_off_by_the_interrupt => EQUAL_4M, "if (a != b) { log('cb'); }";
+    switch_case_cut_off_by_the_interrupt => EQUAL_4M, "switch (a) { case b: g = 1; break; default: log('cb'); }";
+    greater_than_cut_off_by_the_interrupt => EQUAL_4M, "if (a > b) { log('cb'); }";
+    less_than_cut_off_by_the_interrupt => EQUAL_4M, "if (a < b) { log('cb'); } else { g = 1; }";
+    less_or_equal_cut_off_by_the_interrupt => EQUAL_4M, "if (a <= b) { g = 1; } else { log('cb'); }";
+    greater_or_equal_cut_off_by_the_interrupt => EQUAL_4M, "if (a >= b) { g = 1; } else { log('cb'); }";
+    object_is_cut_off_by_the_interrupt => EQUAL_4M, "if (!Object.is(a, b)) { log('cb'); }";
+    array_includes_cut_off_by_the_interrupt => EQUAL_4M_IN_AN_ARRAY, "if (!v.includes(a)) { log('cb'); }";
+    array_index_of_cut_off_by_the_interrupt => EQUAL_4M_IN_AN_ARRAY, "if (v.indexOf(a) < 0) { log('cb'); }";
+    array_last_index_of_cut_off_by_the_interrupt => EQUAL_4M_IN_AN_ARRAY, "if (v.lastIndexOf(a) < 0) { log('cb'); }";
+    map_has_cut_off_by_the_interrupt => EQUAL_4M_MAP, "if (!m.has(a)) { log('cb'); }";
+    map_get_cut_off_by_the_interrupt => EQUAL_4M_MAP, "if (m.get(a) === undefined) { log('cb'); }";
+    set_has_cut_off_by_the_interrupt => EQUAL_4M_MAP, "if (!s.has(a)) { log('cb'); }";
+    array_like_includes_cut_off_by_the_interrupt => EQUAL_4M_IN_AN_ARRAY, "if (!Array.prototype.includes.call({ length: 4, 3: b }, a)) { log('cb'); }";
+    array_like_index_of_cut_off_by_the_interrupt => EQUAL_4M_IN_AN_ARRAY, "if (Array.prototype.indexOf.call({ length: 4, 3: b }, a) < 0) { log('cb'); }";
+    array_like_last_index_of_cut_off_by_the_interrupt => EQUAL_4M_IN_AN_ARRAY, "if (Array.prototype.lastIndexOf.call({ length: 4, 3: b }, a) < 0) { log('cb'); }";
+    default_sort_cut_off_by_the_interrupt => EQUAL_4M, "if ([a, b].sort()[0] !== a) { log('cb'); }";
+    wide_strict_equal_cut_off_by_the_interrupt => EQUAL_4M_WIDE, "if (a === b) { g = 1; } else { log('cb'); }";
+    rope_strict_equal_cut_off_by_the_interrupt => EQUAL_ROPES, "if (a === b) { g = 1; } else { log('cb'); }";
+    rope_greater_than_cut_off_by_the_interrupt => EQUAL_ROPES, "if (a > b) { log('cb'); }";
+}
+
+/// A comparison nobody cut off answers as it always did: equal, and different only at the last character, over every
+/// path that reaches the compare.
+#[test]
+fn long_string_comparisons_that_finish_answer_correctly() {
+    let Some(sh) = shared() else { return };
+    let setup = "var a = 'a'.repeat(2000000), b = 'a'.repeat(2000000), c = 'a'.repeat(1999999) + 'b', w = String.fromCharCode(256).repeat(1000000), x = String.fromCharCode(256).repeat(1000000), y = String.fromCharCode(256).repeat(999999) + 'b', h = 'a'.repeat(1000000), r1 = h + h, r2 = h + h;";
+    let exprs = "[a === b, a === c, a !== b, a !== c, a == b, a == c, a < b, a > b, a <= b, a >= b, a < c, c > a, Object.is(a, b), Object.is(a, c), [1, b].includes(a), [1, c].includes(a), [1, b].indexOf(a), [c].indexOf(a), [b, 1].lastIndexOf(a), new Map([[b, 1]]).has(a), new Map([[c, 1]]).has(a), new Set([b]).has(a), new Set([c]).has(a), w === x, w === y, y < w, r1 === r2, r1 === a, r1 === c, r1 < c, [a, c, b].sort().join('').length]";
+    let r = run(sh, &format!("function invoke(i){{ {setup} return {exprs}.join(); }}"), None);
+    let got: String = r.answer.split("U8(").skip(1).filter_map(|s| s.split(')').next()?.parse::<u8>().ok()).map(char::from).collect();
+    let want = "true,false,false,true,true,false,false,false,true,true,true,true,true,false,true,false,1,-1,0,true,false,true,false,true,false,true,true,true,false,true,6000000";
+    assert_eq!(got, want, "answer: {}", r.answer);
+}
+
 /// The interrupt is raised by a native frame (regexp backtracking), where the error is built inside
 /// the builtin rather than at a bytecode exception label.
 #[test]

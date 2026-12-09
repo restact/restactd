@@ -1903,6 +1903,42 @@ static void cng1826_array_find_interrupt_frees_the_element_once(void)
     }
 }
 
+/* A comparison of two long equal strings that the handler stops answers "different" and ends the call at the next poll: no catch
+ * or finally runs. The strings are over several chunks of the comparison, so the handler's second call lands inside it. After
+ * JS_ResetStopping the globals show how far the script got; the catch and the finally never ran. */
+static void long_string_comparison_stopped_by_the_handler_runs_no_handler(void)
+{
+    static const char *const stmts[] = {
+        "if (a === b) { m = 1; } else { m = 2; }", "if (a == b) { m = 1; } else { m = 2; }",
+        "if (a < b || a > b) { m = 2; }", "if (![b].includes(a)) { m = 2; }", "if (!new Map([[b, 1]]).has(a)) { m = 2; }",
+        "if (!Object.is(a, b)) { m = 2; }", "if (a + a !== b + b) { m = 2; }",
+    };
+    size_t i;
+    for (i = 0; i < countof(stmts); i++) {
+        char code[256];
+        int polls = 0;
+        JSRuntime *rt = new_runtime();
+        JSContext *ctx = JS_NewContext(rt);
+        JSValue ret = eval(ctx, "var m = 0, a = 'a'.repeat(3000000), b = 'a'.repeat(3000000);");
+        assert(!JS_IsException(ret));
+        JS_FreeValue(ctx, ret);
+        JS_SetInterruptHandler(rt, interrupt_on_second_call, &polls);
+        snprintf(code, sizeof(code), "try { for (;;) { %s } } catch (e) { m = 3; } finally { m = 4; }", stmts[i]);
+        ret = eval(ctx, code);
+        assert(JS_IsException(ret) && polls >= 2);
+        JS_FreeValue(ctx, ret);
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        JS_SetInterruptHandler(rt, NULL, NULL);
+        JS_ResetStopping(rt);
+        ret = eval(ctx, "m");
+        assert(!JS_IsException(ret));
+        assert(JS_VALUE_GET_TAG(ret) == JS_TAG_INT && (JS_VALUE_GET_INT(ret) == 0 || JS_VALUE_GET_INT(ret) == 2));
+        JS_FreeValue(ctx, ret);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+    }
+}
+
 static void spin_watchdog(int sig)
 {
     static const char msg[] = "Assertion failed: compiling a \\p{Script=...} class never returned after a failed allocation\n";
@@ -1986,6 +2022,7 @@ static const struct { const char *name; void (*fn)(void); } cells[] = {
     CELL(string_wrapper_length_refused_fails_the_delete),
     CELL(cng1827_regexp_delete_recompile_in_last_index),
     CELL(cng1826_array_find_interrupt_frees_the_element_once),
+    CELL(long_string_comparison_stopped_by_the_handler_runs_no_handler),
     CELL(cng081d50c_unicode_script_allocation_failure),
     CELL(cng081d50c_unicode_script_extensions_allocation_failure),
 };
