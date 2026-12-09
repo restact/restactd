@@ -19,7 +19,7 @@
 #![allow(clippy::disallowed_methods)] // test code compiles fixtures directly (ADR-0119 D1 pins production code)
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -49,9 +49,8 @@ fn cache_cfg(root: &Path) -> CompileCacheConfig {
     CompileCacheConfig::resolve(move |k| (k == "RESTACT_COMPILE_CACHE_DIR").then(|| r.clone())).expect("not fatal").expect("a fresh root enables the cache")
 }
 
-/// Claims the stub's spawn number. A noclobber create is O_EXCL in every POSIX shell, while `mkdir`'s exit status is
-/// no lock on every coreutils (uutils' `mkdir` exits 0 on a lost race). The subshell keeps a failed redirect on the
-/// special builtin `:` from ending a non-interactive shell.
+/// A create's exit status is not a lock with every coreutils (a uutils mkdir can exit 0 when it loses the race); the
+/// noclobber create is O_EXCL in every POSIX shell, and the subshell keeps a failed redirect on ':' from exiting the stub.
 const CLAIM: &str = r#"while ! (set -C; : > "$d/n.$n") 2>/dev/null; do n=$((n+1)); done"#;
 
 /// The stub compile child. Its spawn number is claimed with `CLAIM`, so concurrent spawns never share one.
@@ -229,7 +228,7 @@ fn request_report(dir: &Path, expected: &[String]) -> String {
         })
         .collect();
     reads.sort();
-    let mut seen: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+    let mut seen: BTreeMap<usize, usize> = BTreeMap::new();
     for (n, _) in &reads {
         *seen.entry(*n).or_default() += 1;
     }
@@ -663,6 +662,34 @@ fn the_spawn_number_claim_is_exclusive_even_when_mkdir_reports_success_on_a_lost
         String::from_utf8(out.stdout).unwrap().trim().to_string()
     };
     assert_eq!((run(), run()), ("1".to_string(), "2".to_string()), "a second claim must not reuse the first's number");
+}
+
+/// 64 shells claiming at once in one directory must each get a distinct number, 1 through 64.
+#[test]
+fn sixty_four_simultaneous_claims_get_sixty_four_distinct_numbers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path().join("claims");
+    std::fs::create_dir(&d).unwrap();
+    let children: Vec<_> = (0..64)
+        .map(|_| {
+            std::process::Command::new("env")
+                .args(["-i".to_string(), format!("d={}", d.display()), "PATH=/usr/bin:/bin".to_string()])
+                .args(["/bin/sh", "-c", &format!("n=1; {CLAIM}; echo $n")])
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    let mut got: Vec<usize> = children
+        .into_iter()
+        .map(|c| {
+            let out = c.wait_with_output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().parse().unwrap()
+        })
+        .collect();
+    got.sort();
+    assert_eq!(got, (1..=64).collect::<Vec<usize>>(), "every claim gets its own number");
 }
 
 #[test]
