@@ -285,7 +285,7 @@ async fn write_rules_char_put_refusals() {
             let (s, body) = put(&st, &format!("/v1/{t}/{name}"), body.as_bytes()).await;
             assert_eq!(s, StatusCode::CREATED, "[{}] control {what}: {body}", b.name);
         }
-        let _ = get_json(&st, &format!("/v1/{t}/okplain")).await;
+        assert_eq!(get_json(&st, &format!("/v1/{t}/okplain")).await["a"], "x", "[{}] the accepted plain object reads back", b.name);
     }
     assert!(misses.is_empty(), "{}", misses.join("\n"));
 }

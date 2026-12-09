@@ -6695,6 +6695,7 @@ mod tests {
         "RESTACT_SECRETS_MOUNT",
         "RESTACT_SECRETS_TOKEN_FILE",
         "RESTACT_SECRETS_URL",
+        "RESTACT_SEED_DIRS",
         "RESTACT_SEND_BUFFER_BYTES",
         "RESTACT_SEND_TIMEOUT_MS",
         "RESTACT_SITE_DIR",
@@ -6849,8 +6850,9 @@ mod tests {
         ("principal_inflight.rs", "the serving parent's per-principal slots"),
         ("registrations.rs", "the serving parent's schedule and subscription timers"),
         ("response_budget.rs", "the serving parent's response-byte budget"),
+        ("seed.rs", "the serving parent's startup seeding: it reads RESTACT_SEED_DIRS and writes the seeds; a worker finds them in the store"),
         ("site.rs", "the serving parent's built-in site"),
-        ("write_rules.rs", "the serving parent's shared write checks: the constructor reads the per-verb ceilings; a worker never judges a write"),
+        ("write_rules.rs", "the serving parent's shared write checks: the constructor reads the per-verb ceilings from the environment; a worker checks a verb's writes through `check_object_write`, not through these deploy and member rules"),
     ];
 
     /// Calls of `env::var`/`var_os` whose argument is not a literal, each with where the name comes from.

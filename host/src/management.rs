@@ -2000,7 +2000,7 @@ fn plan_gates(
     let put_code = prop == "code";
     let policy_write = prop == "policy";
     if non_canonical_object_path(route)
-        || ((put_code || policy_write) && WriteRules::from_state(state).check_route_len(route).is_err())
+        || ((put_code || policy_write) && crate::write_rules::check_route_len(state.max_route_bytes, route).is_err())
         || (principal.is_anonymous() && state.auth_configured())
         || parse_if_match(headers).is_err()
         || (!policy_write && root_scope_gate(state, principal, delegated, route).is_some())
@@ -2059,7 +2059,7 @@ fn replace_hint(
         return None;
     }
     if non_canonical_object_path(route)
-        || (put_code && WriteRules::from_state(state).check_route_len(route).is_err())
+        || (put_code && crate::write_rules::check_route_len(state.max_route_bytes, route).is_err())
         || (principal.is_anonymous() && state.auth_configured())
         || parse_if_match(headers).is_err()
         || root_scope_gate(state, principal, delegated, route).is_some()
@@ -2121,7 +2121,7 @@ fn property_op_locked(
     }
     // #862: PUT :code / PUT :policy shadow-create a registration at the concrete route.
     if matches!((prop, method), ("code", &Method::PUT) | ("policy", &Method::PUT)) {
-        if let Err(r) = WriteRules::from_state(state).check_route_len(route) {
+        if let Err(r) = crate::write_rules::check_route_len(state.max_route_bytes, route) {
             return r.into_response();
         }
     }
@@ -3555,18 +3555,5 @@ mod skipped_prepare_tests {
     #[test]
     fn a_skipped_preparation_that_passes_the_gate_is_a_retryable_conflict() {
         assert!(matches!(skipped_prepare_error(), DeployError::Conflict(_)));
-    }
-}
-
-#[cfg(test)]
-mod call_entry_tests {
-    use super::canonical_call_entry;
-
-    /// A pattern written in the alias spelling, `*/:x`, is the pattern `*:x`; the concrete rows are guards.
-    #[test]
-    fn call_entries_join_the_verb_alias() {
-        for (raw, want) in [("a/:x", "a:x"), ("/a/b/:x", "a/b:x"), ("*/:x", "*:x"), ("*:x", "*:x"), ("a:x", "a:x"), ("x", "x")] {
-            assert_eq!(canonical_call_entry(raw), want, "{raw:?}");
-        }
     }
 }

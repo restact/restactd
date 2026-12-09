@@ -108,6 +108,7 @@ mod runner_pin;
 mod llm;
 mod management;
 mod write_rules;
+mod seed;
 mod mcp_facet;
 mod object_list;
 mod origin_guard;

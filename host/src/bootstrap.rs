@@ -684,18 +684,27 @@ pub(crate) fn bootstrap_docs(state: &AppState, docs_dir: &str, render_wasm: &str
 /// EXACTLY the sequence a process restart would — reseed drift between startup
 /// and reset is impossible by construction. Every step stays best-effort and
 /// idempotent (content-addressed deploys + write-through records).
-pub(crate) fn bootstrap_all(state: &AppState, turn: CompileTurn) {
+pub(crate) fn bootstrap_all(state: &AppState, turn: CompileTurn) -> Result<(), crate::seed::SeedError> {
     // A reseed compiles under the lease the reset already holds, at the parallel thread count, and every
     // compile site in the sequence rides on it: none asks the scheduler (ADR-0164 D3, D4).
     let _reseed = match turn {
         CompileTurn::Boot => None,
         CompileTurn::Reseed(lease) => Some(Reseed::begin(lease)),
     };
+    // The seed directories are read and checked before anything is written, so a refused plan leaves the store as it was.
+    let seeds = match crate::seed::dirs_from_env()? {
+        dirs if dirs.is_empty() => None,
+        dirs => Some(crate::seed::plan(&crate::write_rules::WriteRules::from_state(state), &dirs)?),
+    };
     // Taken first so a hook the seeding writes fire sees the set, and again once the runners
     // have registered, since they change `source-languages`.
     crate::discovery::refresh_advertised_features(state);
     bootstrap_content(state);
     crate::discovery::refresh_advertised_features(state);
+    match seeds {
+        Some(plan) => crate::seed::apply(state, &plan),
+        None => Ok(()),
+    }
 }
 
 /// Whose turn the bootstrap's compiles take. At boot nothing is serving yet, so they run unqueued; a reseed

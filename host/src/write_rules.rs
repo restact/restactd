@@ -41,7 +41,7 @@ const MAX_DECLARED_CALLS: usize = 256;
 pub(crate) const MAX_PRODUCES_BYTES: usize = 256;
 
 /// The settings a write is judged by. Built from the running server (`from_state`), per request, so a
-/// ceiling changed in the environment applies to the next upload as it always has.
+/// ceiling changed in the environment applies to the next upload.
 pub(crate) struct WriteRules {
     /// `RESTACT_MAX_ROUTE_BYTES`.
     pub(crate) max_route_bytes: usize,
@@ -90,7 +90,7 @@ pub(crate) fn parse_kind(s: Option<&str>) -> VerbKind {
     }
 }
 
-/// restact#279 review C1: a route's object path must be canonical. The registry ignores empty segments, so
+/// A route's object path must be canonical. The registry ignores empty segments, so
 /// `/x`, `x/`, `a//b` and `/` (also after percent decoding) all alias a different spelling's registration; refuse
 /// them on the verb-defining and verb-property routes, for every caller. The empty object path (the service
 /// root, `:verb`) is canonical.
@@ -150,7 +150,7 @@ pub(crate) fn check_produces_len(produces: Option<&str>, verb: &str) -> Result<(
 }
 
 /// `produces` is a header value naming exactly one ASCII media type, so a bad value fails visibly at deploy (a 201 and a
-/// silently dropped header otherwise; review M2).
+/// silently dropped header otherwise).
 pub(crate) fn check_produces_media(produces: &str, verb: &str) -> Result<(), Refusal> {
     if HeaderValue::from_str(produces).is_err() {
         return Err(Refusal::invalid("produces is not a valid media type", verb));
@@ -189,7 +189,8 @@ pub(crate) fn parse_exec(exec: Option<&str>, verb: &str) -> Result<Option<Subjec
 
 /// The members of an object write (the data plane's per-member rules): `$policy` validated and stored canonical
 /// (ADR-0031), `$owner` a restatement (ADR-0111 D1, decided in `check_object_write`), every other `$`/`@` name refused
-/// (ADR-0023), a top-level `null` a removal, every value normalised (ADR-0136 D6).
+/// (ADR-0023), a top-level `null` a removal, every value normalised (ADR-0136 D6). A removal needs the authority that
+/// sets the member, and the authority to set `$policy` is the object's write policy, both enforced in `object_put`.
 pub(crate) fn check_members(obj: &serde_json::Map<String, serde_json::Value>, object_path: &str) -> Result<Members, Refusal> {
     let mut incoming = BTreeMap::new();
     let mut removals = BTreeSet::new();
@@ -265,6 +266,23 @@ pub(crate) fn check_object_path(object_path: &str) -> Result<(), Refusal> {
     ))
 }
 
+/// The route bound (#862). Applied where a route can be created (deploy, `PUT :code`/`:policy`), never to stored
+/// verbs, reads or deletes, so an over-long stored verb still loads and can go.
+pub(crate) fn check_route_len(max: usize, route: &str) -> Result<(), Refusal> {
+    // The object part is capped whatever the operator's route bound: a longer one could be deployed but
+    // never addressed again. Counted as the route bound is: the longer of the request spelling and the
+    // stored `{id}` form.
+    let stored = crate::registry::canonical_route(route);
+    if crate::wasm_exec::split_route(route).0.len().max(crate::wasm_exec::split_route(&stored).0.len()) > MAX_OBJECT_PATH_BYTES {
+        return Err(Refusal::invalid(path_cap_detail(), ""));
+    }
+    let n = route_len(route);
+    if n > max {
+        return Err(Refusal::invalid(format!("route exceeds {max} bytes (got {n})"), route));
+    }
+    Ok(())
+}
+
 impl WriteRules {
     pub(crate) fn from_state(state: &AppState) -> Self {
         WriteRules {
@@ -276,20 +294,70 @@ impl WriteRules {
         }
     }
 
-    /// The route bound (#862). Applied where a route can be created (deploy, `PUT :code`/`:policy`), never to stored
-    /// verbs, reads or deletes, so an over-long stored verb still loads and can go.
-    pub(crate) fn check_route_len(&self, route: &str) -> Result<(), Refusal> {
-        // The object part is capped whatever the operator's route bound: a longer one could be deployed but
-        // never addressed again. Counted as the route bound is: the longer of the request spelling and the
-        // stored `{id}` form.
-        let stored = crate::registry::canonical_route(route);
-        if crate::wasm_exec::split_route(route).0.len().max(crate::wasm_exec::split_route(&stored).0.len()) > MAX_OBJECT_PATH_BYTES {
-            return Err(Refusal::invalid(path_cap_detail(), ""));
+    /// Rules for a unit test: no connector, the default ceilings and a 512-byte route bound.
+    #[cfg(test)]
+    pub(crate) fn for_tests(binding: ObjectBinding, secrets_mount: Option<&str>) -> Self {
+        WriteRules {
+            max_route_bytes: 512,
+            ceiling: verb_limit_ceiling(),
+            llm_connector: false,
+            secrets_mount: secrets_mount.map(String::from),
+            binding,
         }
-        let max = self.max_route_bytes;
-        let n = route_len(route);
-        if n > max {
-            return Err(Refusal::invalid(format!("route exceeds {max} bytes (got {n})"), route));
+    }
+
+    /// [`check_route_len`] at this host's `RESTACT_MAX_ROUTE_BYTES`.
+    pub(crate) fn check_route_len(&self, route: &str) -> Result<(), Refusal> {
+        check_route_len(self.max_route_bytes, route)
+    }
+
+    /// Whether `path` is an object the secrets mount names (ADR-0087), or lies below one. A seed that wrote a
+    /// `value` member there would store it in plain text, public-read.
+    fn at_or_below_secrets_mount(&self, path: &str) -> bool {
+        let Some(pattern) = self.secrets_mount.as_deref() else { return false };
+        let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        (1..=segments.len()).any(|n| crate::secrets::mount_matches(pattern, &segments[..n].join("/")))
+    }
+
+    /// A seed's object path: what the data plane accepts, and no control character or `:` either (a seed is a
+    /// fixed list an operator reads, so the data plane's tolerance of them buys nothing), and never at or below the
+    /// secrets mount. The data plane keeps accepting control characters (ADR-0028).
+    pub(crate) fn check_seed_object_path(&self, path: &str) -> Result<(), Refusal> {
+        check_object_path(path)?;
+        if path.chars().any(char::is_control) {
+            return Err(Refusal::invalid("object path may not contain a control character", ""));
+        }
+        if path.contains(':') {
+            return Err(Refusal::invalid("object path may not contain ':'", ""));
+        }
+        if self.at_or_below_secrets_mount(path) {
+            return Err(Refusal::invalid("object path is at or below the secrets mount", ""));
+        }
+        Ok(())
+    }
+
+    /// A seed's verb route: canonical, within the route bound, naming a verb on a concrete object path (the root
+    /// scope and a leading wildcard are operator-gated over HTTP and are never seeded), and not anchored at or below
+    /// the secrets mount.
+    pub(crate) fn check_seed_route(&self, route: &str) -> Result<(), Refusal> {
+        if route.chars().any(char::is_control) {
+            return Err(Refusal::invalid("route may not contain a control character", ""));
+        }
+        check_canonical_route(route)?;
+        self.check_route_len(route)?;
+        let (object_path, verb) = crate::wasm_exec::split_route(route);
+        if !route.contains(':') || verb.is_empty() {
+            return Err(Refusal::invalid("a verb route is '<object path>:<verb>'", ""));
+        }
+        if object_path.is_empty() {
+            return Err(Refusal::invalid("a verb at the root scope cannot be seeded", ""));
+        }
+        let first = object_path.split('/').next().unwrap_or("");
+        if first.starts_with('{') || first == "*" {
+            return Err(Refusal::invalid("a verb anchored at a leading wildcard cannot be seeded", ""));
+        }
+        if self.at_or_below_secrets_mount(object_path) {
+            return Err(Refusal::invalid("route is anchored at or below the secrets mount", ""));
         }
         Ok(())
     }
@@ -357,5 +425,18 @@ impl WriteRules {
             event: event != Some("deny"),
             llm: llm != Some("deny") && (lang.unwrap_or("application/wasm") == "application/wasm" || self.llm_connector),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::canonical_call_entry;
+
+    /// A pattern written in the alias spelling, `*/:x`, is the pattern `*:x`; the concrete rows are guards.
+    #[test]
+    fn call_entries_join_the_verb_alias() {
+        for (raw, want) in [("a/:x", "a:x"), ("/a/b/:x", "a/b:x"), ("*/:x", "*:x"), ("*:x", "*:x"), ("a:x", "a:x"), ("x", "x")] {
+            assert_eq!(canonical_call_entry(raw), want, "{raw:?}");
+        }
     }
 }

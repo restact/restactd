@@ -191,7 +191,8 @@ pub(crate) async fn admin_reset(
                 format!("post-reset bootstrap task failed: {join}"),
                 ROUTE,
             )
-        })
+        })?
+        .map_err(|e| problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("store reset; seeding failed: {e}"), ROUTE))
     });
     match task.await {
         Ok(Ok(())) => {}

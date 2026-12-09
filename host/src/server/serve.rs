@@ -929,7 +929,10 @@ pub(crate) async fn serve(
     // Bootstrap (demo verbs, JS/Python runners + examples, rendered docs) — the
     // whole sequence lives in `bootstrap_all` so the operator clean-reset
     // (ADR-0047) re-runs exactly what startup ran.
-    bootstrap_all(&state, bootstrap::CompileTurn::Boot);
+    if let Err(e) = bootstrap_all(&state, bootstrap::CompileTurn::Boot) {
+        tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+        return Err(BootError::refused(e));
+    }
     if let Some(cfg) = &state.http_verbs {
         crate::http_verb::request::warn_lowered_ceiling(&state.exec.descriptors(), &cfg.ceiling, &cfg.deny);
     }
