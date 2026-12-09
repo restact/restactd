@@ -325,20 +325,115 @@ fn c5fd1959_bounded_loops_over_the_same_branches_finish() {
     assert_eq!(answer(&script, MIN_SCRIPT_HEAP_BYTES, Some(TICKS)), "ok:1998");
 }
 
-/// Patch 0085 takes only the async-generator resume and the thenable job; the builtins below still take the pending error
-/// and rely on patch 0002 and the runner's backstop. Each construct that could turn the uncatchable interrupt into a value
-/// must still end the call as `cpu-budget` or through the backstop, never by running on.
+/// Every place where QuickJS takes the pending error and turns it into a promise rejection, a `SuppressedError`, a `false` or
+/// a kept earlier error (the sites of quickjs-ng#1776, quickjs-ng#1777 and quickjs-ng#1871). Patch 0085 takes only the
+/// async-generator resume and the thenable job; the rest still take the uncatchable interrupt and rely on patch 0002 and the
+/// runner's backstop (ADR-0182). `{B}` is the body that throws; each group's comment names the C site its entries reach.
+fn swallowing_paths() -> Vec<(&'static str, String)> {
+    const POISONED: &str = "var p = Promise.resolve(1); Object.defineProperty(p, 'constructor', { get() { {B} } });";
+    const THEN_POISONED: &str = "var p = Promise.resolve(1); Object.defineProperty(p, 'then', { get() { {B} } });";
+    const AIP: &str = "var AIP = Object.getPrototypeOf(Object.getPrototypeOf((async function* () {}).prototype));";
+    vec![
+        // js_promise_constructor, js_promise_try
+        ("Promise constructor executor", "new Promise(function () { {B} });".into()),
+        ("Promise.try", "Promise.try(function () { {B} });".into()),
+        // js_promise_resolve: the capability's constructor
+        ("Promise.resolve with a spinning constructor", "try { Promise.resolve.call(function () { {B} }, 1); } catch (e) {}".into()),
+        // js_promise_resolve_function_call: the then getter of a resolution value
+        ("resolve() of a thenable, then getter", "new Promise(function (r) { r({ get then() { {B} } }); });".into()),
+        ("Promise.resolve of a thenable, then getter", "Promise.resolve({ get then() { {B} } });".into()),
+        ("Promise.withResolvers resolve, then getter", "Promise.withResolvers().resolve({ get then() { {B} } });".into()),
+        ("async return of a thenable, then getter", "(async function () { return { get then() { {B} } }; })();".into()),
+        ("await of a thenable, then getter", "(async function () { await { get then() { {B} } }; })();".into()),
+        ("for await over a sync value thenable", "(async function () { for await (var x of [{ get then() { {B} } }]) {} })();".into()),
+        // js_promise_all, js_promise_race: iterator setup and step, C.resolve, and the fail_reject1 branch
+        ("Promise.all iterator", "Promise.all({ [Symbol.iterator]() { {B} } });".into()),
+        ("Promise.allSettled iterator", "Promise.allSettled({ [Symbol.iterator]() { {B} } });".into()),
+        ("Promise.any iterator", "Promise.any({ [Symbol.iterator]() { {B} } });".into()),
+        ("Promise.race iterator", "Promise.race({ [Symbol.iterator]() { {B} } });".into()),
+        ("Promise.all iterator next", "Promise.all({ [Symbol.iterator]() { return { next() { {B} } }; } });".into()),
+        ("Promise.race iterator next", "Promise.race({ [Symbol.iterator]() { return { next() { {B} } }; } });".into()),
+        ("Promise.all element then getter", "Promise.all([{ get then() { {B} } }]);".into()),
+        ("Promise.allSettled element then getter", "Promise.allSettled([{ get then() { {B} } }]);".into()),
+        ("Promise.any element then getter", "Promise.any([{ get then() { {B} } }]);".into()),
+        ("Promise.race element then getter", "Promise.race([{ get then() { {B} } }]);".into()),
+        ("Promise.all resolve getter", "var C = function (ex) { return new Promise(ex); }; Object.defineProperty(C, 'resolve', { get() { {B} } }); Promise.all.call(C, [1]);".into()),
+        ("Promise.all promise element, then getter", format!("{THEN_POISONED} Promise.all([p]);")),
+        ("Promise.race promise element, then getter", format!("{THEN_POISONED} Promise.race([p]);")),
+        ("Promise.all promise element, constructor getter", format!("{POISONED} Promise.all([p]);")),
+        // js_async_generator_resume_next (patch 0085), js_async_generator_completed_return
+        ("async generator body", "(async function* () { {B} })().next();".into()),
+        ("async generator completed return, constructor getter", format!("{POISONED} (async function* () {{}})().return(p);")),
+        // js_async_from_sync_iterator_next: the sync step and the wrap of its value
+        ("for await over a sync iterator", "(async function () { for await (var x of { [Symbol.iterator]() { return { next() { {B} } }; } }) {} })();".into()),
+        ("for await over a sync promise, constructor getter", format!("{POISONED} (async function () {{ for await (var x of [p]) {{}} }})();")),
+        // js_async_iterator_proto_dispose
+        ("AsyncIterator dispose, return()", format!("{AIP} AIP[Symbol.asyncDispose].call({{ return() {{ {{B}} }} }});")),
+        ("AsyncIterator dispose, return getter", format!("{AIP} AIP[Symbol.asyncDispose].call({{ get return() {{ {{B}} }} }});")),
+        // Array.fromAsync is bytecode: an async function's own handling
+        ("Array.fromAsync sync iterator", "Array.fromAsync({ [Symbol.iterator]() { {B} } });".into()),
+        ("Array.fromAsync async iterator", "Array.fromAsync({ [Symbol.asyncIterator]() { {B} } });".into()),
+        // js_dispose_resources, js_disposable_stack_dispose, js_async_dispose_step: a SuppressedError or a rejection
+        ("using disposal", "try { using x = { [Symbol.dispose]() { {B} } }; throw 1; } catch (e) {}".into()),
+        ("DisposableStack.dispose", "try { var s = new DisposableStack(); s.defer(function () { {B} }); s.defer(function () { throw 1; }); s.dispose(); } catch (e) {}".into()),
+        ("AsyncDisposableStack.disposeAsync", "var s = new AsyncDisposableStack(); s.defer(function () { {B} }); s.disposeAsync();".into()),
+        ("await using disposal", "(async function () { await using x = { [Symbol.asyncDispose]() { {B} } }; })();".into()),
+        // js_dynamic_import: the specifier conversion (the runner registers no module loader)
+        ("import() specifier", "import({ toString() { {B} } });".into()),
+        // JS_IteratorClose on a throw completion keeps the earlier error over the one from return()
+        ("for-of close on throw, return()", "try { for (var x of { [Symbol.iterator]() { return { next() { return { done: false }; }, return() { {B} } }; } }) { throw 1; } } catch (e) {}".into()),
+        ("Array.from close on throw, return()", "try { Array.from({ [Symbol.iterator]() { return { next() { return { done: false }; }, return() { {B} } }; } }, function () { throw 1; }); } catch (e) {}".into()),
+        ("destructuring close on throw, return()", "try { var [a = (function () { throw 1; })()] = { [Symbol.iterator]() { return { next() { return { done: false }; }, return() { {B} } }; } }; } catch (e) {}".into()),
+        // build_backtrace restores the original error over the one Error.prepareStackTrace raised
+        ("Error.prepareStackTrace", "Error.prepareStackTrace = function () { {B} }; new Error('x').stack;".into()),
+        // JS_SetPropertyValue for Reflect.defineProperty on a typed array: the conversion error becomes false
+        ("Reflect.defineProperty on a typed array", "Reflect.defineProperty(new Uint8Array(1), 0, { value: { valueOf() { {B} } } });".into()),
+    ]
+}
+
+/// Runs each swallowing path with `{B}` replaced by `body`, wrapped by `wrap`, and fails naming every path whose answer
+/// `want` rejects.
+fn all_paths_answer(body: &str, wrap: &dyn Fn(&str) -> String, want: &dyn Fn(&str) -> bool, expected: &str) {
+    let cells: Vec<(&str, String)> = swallowing_paths().into_iter().map(|(n, s)| (n, wrap(&s.replace("{B}", body)))).collect();
+    all_answer(&cells, MIN_SCRIPT_HEAP_BYTES, Some(TICKS), want, expected);
+}
+
+/// A path entered again and again, each entry spinning until the interrupt: wherever the builtin swallows it the loop goes
+/// on, and the call must still end as `cpu-budget` or through the backstop.
 #[test]
 fn builtins_that_swallow_the_interrupt_still_end_the_call() {
-    let cells = [
-        ("async generator", "function invoke(i){ for(;;){ (async function*(){ for(;;){} })().next(); } }".to_string()),
-        ("Array.fromAsync", "function invoke(i){ for(;;){ Array.fromAsync({ [Symbol.asyncIterator](){ for(;;){} } }); } }".to_string()),
-        ("prepareStackTrace", "function invoke(i){ Error.prepareStackTrace = function(){ for(;;){} }; for(;;){ try { new Error('x').stack; } catch (e) {} } }".to_string()),
-        ("Promise.allSettled", "function invoke(i){ for(;;){ Promise.allSettled({ [Symbol.iterator](){ for(;;){} } }); } }".to_string()),
-        ("Promise.any", "function invoke(i){ for(;;){ Promise.any({ [Symbol.iterator](){ for(;;){} } }); } }".to_string()),
-        ("Promise.resolve with a spinning executor", "function invoke(i){ for(;;){ Promise.resolve.call(function(e){ for(;;){} }, 1); } }".to_string()),
-    ];
-    all_answer(&cells, MIN_SCRIPT_HEAP_BYTES, Some(TICKS), &|a| cpu_budget(a) || a == BACKSTOP, "cpu-budget or the backstop exit");
+    all_paths_answer("for (;;) {}", &|s| format!("function invoke(i) {{ for (;;) {{ {s} }} }}"), &|a| cpu_budget(a) || a == BACKSTOP, "cpu-budget or the backstop exit");
+}
+
+/// One swallowed trip, then the script answers: a tripped call is `cpu-budget` whatever it returns. A path whose body never
+/// ran would answer `ok:escaped`, so this also shows each cell reaches its spin.
+#[test]
+fn an_answer_after_a_swallowed_interrupt_is_cpu_budget() {
+    all_paths_answer("for (;;) {}", &|s| format!("function invoke(i) {{ {s} return 'escaped'; }}"), &cpu_budget, "cpu-budget");
+}
+
+/// A script that holds the swallowed interrupt (the `error` of a caught `SuppressedError`, the `false` of
+/// `Reflect.defineProperty`) and returns it still ends `cpu-budget`.
+#[test]
+fn a_held_swallowed_interrupt_is_cpu_budget() {
+    for script in [
+        "function invoke(i) { try { using x = { [Symbol.dispose]() { for (;;) {} } }; throw 1; } catch (e) { return String(e.error); } }",
+        "function invoke(i) { return String(Reflect.defineProperty(new Uint8Array(1), 0, { value: { valueOf() { for (;;) {} } } })); }",
+    ] {
+        let got = answer(script, MIN_SCRIPT_HEAP_BYTES, Some(TICKS));
+        assert!(cpu_budget(&got), "want cpu-budget, got {got}\n  {script}");
+    }
+}
+
+/// Control: with an ordinary error each body runs exactly once and the call answers, so every cell reaches its builtin.
+#[test]
+fn an_ordinary_error_on_each_swallowing_path_runs_its_body_once() {
+    all_paths_answer(
+        "ran++; throw new Error('x');",
+        &|s| format!("var ran = 0; function invoke(i) {{ {s} return 'answered:' + ran; }}"),
+        &|a| a == "ok:answered:1",
+        "ok:answered:1",
+    );
 }
 
 /// Patch 0085: an interrupt in an async-generator resume or a thenable job (the `finally` of an async generator's `return()`,

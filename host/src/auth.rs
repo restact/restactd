@@ -24,7 +24,7 @@ use sha2::Sha256;
 type HmacSha256 = Hmac<Sha256>;
 
 /// The authenticated caller. An anonymous principal has no subject.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Principal {
     /// The authenticated subject, or `None` for an anonymous caller.
     pub subject: Option<String>,
