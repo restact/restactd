@@ -337,7 +337,7 @@ pub(crate) fn locked(path: &Path) -> bool {
 /// Takes the lock on `f` to see whether it is free, and gives it back with an explicit unlock. Closing is not
 /// enough: a child another test forks meanwhile holds a copy of the descriptor until it execs, the lock lives on the
 /// shared open file description, and it would outlive the close.
-pub(crate) fn probe_locked(f: &File, path: &Path) -> bool {
+fn probe_locked(f: &File, path: &Path) -> bool {
     match rustix::fs::flock(f, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
         Ok(()) => {
             unlock(f);
