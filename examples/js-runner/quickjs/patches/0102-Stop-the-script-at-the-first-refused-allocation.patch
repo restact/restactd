@@ -43,7 +43,8 @@ length of a class constructor), build_for_in_iterator (the keys of a for-in enum
 enqueue of import()) and reset_weak_ref, which drops the FinalizationRegistry cleanup job when js_enqueue_job fails,
 on purpose, since freeing a registered target (tg[i] = null) must not throw. A refused growth of the atom hash or the
 shape hash fails the opcode that asked, before the atom or shape exists, and so does a refused compaction in
-delete_property, which the delete operator and the truncation of a non-fast array in set_array_length reach. Every
+delete_property, which the delete operator and the truncation of a non-fast array in set_array_length reach, and a
+refused define of a String wrapper's length in JS_ToObject, which a delete on a string primitive reaches. Every
 site inside a native call ends at the native's return: js_stopped_result drops any native's result at JS_CallInternal
 and JS_CallConstructorInternal once heap_refused is set. Examples are the job enqueues of fulfill_or_reject_promise and
 perform_promise_then, map_hash_resize in map_add_record, js_function_bind, js_create_desc, the Number, Boolean, String
@@ -62,11 +63,10 @@ only when the counter has run out.
 Upstream: none yet
 License: MIT
 ---
- quickjs.c | 149 +++++++++++++++++++++++++++++++++++++++++++-----------
- 1 file changed, 120 insertions(+), 29 deletions(-)
-
+ quickjs.c | 160 +++++++++++++++++++++++++++++++++++++++++++-----------
+ 1 file changed, 128 insertions(+), 32 deletions(-)
 diff --git a/quickjs.c b/quickjs.c
-index 71a6212..9cf750c 100644
+index f74cba4..67d3a7b 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -385,6 +385,8 @@ struct JSRuntime {
@@ -281,7 +281,7 @@ index 71a6212..9cf750c 100644
  static inline __exception int js_poll_interrupts(JSContext *ctx)
  {
      if (unlikely(--ctx->interrupt_counter <= 0)) {
-@@ -11528,7 +11602,9 @@ static int delete_property(JSContext *ctx, JSObject *p, JSAtom atom)
+@@ -11544,7 +11618,9 @@ static int delete_property(JSContext *ctx, JSObject *p, JSAtom atom)
              /* compact the properties if too many deleted properties */
              if (sh->deleted_prop_count >= 8 &&
                  sh->deleted_prop_count >= ((unsigned)sh->prop_count / 2)) {
@@ -292,7 +292,7 @@ index 71a6212..9cf750c 100644
              }
              return true;
          }
-@@ -11633,6 +11709,8 @@ static int set_array_length(JSContext *ctx, JSObject *p, JSValue val,
+@@ -11649,6 +11725,8 @@ static int set_array_length(JSContext *ctx, JSObject *p, JSValue val,
                          return -1;
                      ret = delete_property(ctx, p, atom);
                      JS_FreeAtom(ctx, atom);
@@ -301,7 +301,7 @@ index 71a6212..9cf750c 100644
                      if (unlikely(!ret)) {
                          /* unlikely case: property is not
                             configurable */
-@@ -11662,7 +11740,8 @@ static int set_array_length(JSContext *ctx, JSObject *p, JSValue val,
+@@ -11678,7 +11756,8 @@ static int set_array_length(JSContext *ctx, JSObject *p, JSValue val,
                          JS_AtomIsArrayIndex(ctx, &idx, pr->atom)) {
                          if (idx >= cur_len) {
                              /* remove the property */
@@ -311,7 +311,7 @@ index 71a6212..9cf750c 100644
                              /* WARNING: the shape may have been modified */
                              sh = p->shape;
                              pr = &get_shape_prop(sh)[i];
-@@ -19628,8 +19707,10 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+@@ -19765,8 +19844,10 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
          not_a_function:
              return JS_ThrowTypeErrorNotAFunction(caller_ctx);
          }
@@ -324,7 +324,7 @@ index 71a6212..9cf750c 100644
      }
      b = p->u.func.function_bytecode;
  
-@@ -20776,6 +20857,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+@@ -20913,6 +20994,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
          CASE(OP_gosub):
              {
                  int32_t diff;
@@ -336,7 +336,7 @@ index 71a6212..9cf750c 100644
                  diff = get_u32(pc);
                  /* XXX: should have a different tag to avoid security flaw */
                  sp[0] = js_int32(pc + 4 - b->byte_code_buf);
-@@ -22459,8 +22545,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+@@ -22596,8 +22682,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
          build_backtrace(ctx, rt->current_exception, JS_UNDEFINED,
                          NULL, 0, 0, 0);
      }
@@ -349,7 +349,7 @@ index 71a6212..9cf750c 100644
              JSValue val = *--sp;
              JS_FreeValue(ctx, val);
              if (JS_VALUE_GET_TAG(val) == JS_TAG_CATCH_OFFSET) {
-@@ -22617,8 +22706,10 @@ static JSValue JS_CallConstructorInternal(JSContext *ctx,
+@@ -22754,8 +22843,10 @@ static JSValue JS_CallConstructorInternal(JSContext *ctx,
          not_a_function:
              return JS_ThrowTypeErrorNotAFunction(ctx);
          }
@@ -362,7 +362,25 @@ index 71a6212..9cf750c 100644
      }
  
      b = p->u.func.function_bytecode;
-@@ -52883,7 +52974,7 @@ int lre_check_timeout(void *opaque)
+@@ -43444,9 +43535,14 @@ JSValue JS_ToObject(JSContext *ctx, JSValueConst val)
+                 return JS_EXCEPTION;
+             obj = JS_NewObjectClass(ctx, JS_CLASS_STRING);
+             if (!JS_IsException(obj)) {
+-                JS_DefinePropertyValue(ctx, obj, JS_ATOM_length,
+-                                       JS_NewInt32(ctx, JS_VALUE_GET_STRING(str)->len), 0);
+-                JS_SetObjectData(ctx, obj, js_dup(str));
++                /* a refused shape clone fails the define; the wrapper without its length is not handed back */
++                if (JS_DefinePropertyValue(ctx, obj, JS_ATOM_length,
++                                           JS_NewInt32(ctx, JS_VALUE_GET_STRING(str)->len), 0) < 0) {
++                    JS_FreeValue(ctx, obj);
++                    obj = JS_EXCEPTION;
++                } else {
++                    JS_SetObjectData(ctx, obj, js_dup(str));
++                }
+             }
+             JS_FreeValue(ctx, str);
+             return obj;
+@@ -53020,7 +53116,7 @@ int lre_check_timeout(void *opaque)
      JSContext *ctx = opaque;
      JSRuntime *rt = ctx->rt;
      return (rt->interrupt_handler &&
@@ -371,7 +389,7 @@ index 71a6212..9cf750c 100644
  }
  
  /* A regexp match's steps (a loop iteration or backtrack, 100 to 400 fuel) are 2 to the unit on the context counter, so
-@@ -52896,9 +52987,9 @@ static int js_regexp_charge(void *opaque, int steps)
+@@ -53033,9 +53129,9 @@ static int js_regexp_charge(void *opaque, int steps)
      ctx->interrupt_counter -= steps >> 1;
      if (ctx->interrupt_counter > 0)
          return 0;

@@ -99,7 +99,7 @@ not an option: the script writes it.
   `import()`) and `reset_weak_ref`, which drops the `FinalizationRegistry` cleanup job when `js_enqueue_job` fails,
   on purpose, since freeing a registered target (`tg[i] = null`) must not throw. The atom hash and the shape hash grow
   before the atom or shape exists, and `delete_property` fails when its compaction is refused (reached by `delete` and
-  by `set_array_length` truncating a non-fast array), so each of those fails the opcode that asked for it (cells in
+  by `set_array_length` truncating a non-fast array), and so does `JS_ToObject` when the define of a String wrapper's length is refused (a `delete` on a string primitive), so each of those fails the opcode that asked for it (cells in
   `refusal_backstop_tests.rs` and `memlimit-asan.c`). Every site inside a native call ends at the native's return,
   by one mechanism: `js_stopped_result` drops any native's result at `JS_CallInternal` and
   `JS_CallConstructorInternal` once the flag is set. Examples are the job enqueues of `fulfill_or_reject_promise` and
