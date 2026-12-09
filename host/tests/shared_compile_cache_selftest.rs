@@ -5,7 +5,7 @@
 #[path = "common/shared_compile_cache.rs"]
 mod shared_compile_cache;
 
-use shared_compile_cache::{first_compile_lock_in, resolve_dir};
+use shared_compile_cache::{env_runners, first_compile_lock, first_compile_lock_in, resolve_dir};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -155,4 +155,29 @@ fn the_cache_dir_resolves_as_the_host_does() {
     assert_eq!(dir(&[("HOME", "/h")]), Some("/h/.cache/restactd".into()));
     assert_eq!(dir(&[("XDG_CACHE_HOME", "rel/x")]), None, "no usable base: the host's cache is off");
     assert_eq!(dir(&[]), None);
+}
+
+#[test]
+fn the_runners_a_command_boots_are_the_explicit_files_else_the_checkout_default_and_never_an_off_tier() {
+    let root = scratch("env-runners");
+    let rs = runners(&root);
+    let js_default = root.join("examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+    std::fs::create_dir_all(js_default.parent().unwrap()).unwrap();
+    std::fs::write(&js_default, "js").unwrap();
+    let mut cmd = std::process::Command::new("true");
+    cmd.current_dir(&root).env("RESTACT_JS_RUNNER_WASM", &rs[0].1).env_remove("RESTACT_PY_RUNNER_WASM");
+    assert_eq!(env_runners(&cmd), vec![rs[0].clone()], "an explicit file; an unset python tier has no default file here");
+    cmd.env_remove("RESTACT_JS_RUNNER_WASM");
+    assert_eq!(env_runners(&cmd), vec![("javascript", js_default)], "an unset tier boots the checkout default under the working dir");
+    cmd.env("RESTACT_JS_RUNNER_WASM", "off").env("RESTACT_PY_RUNNER_WASM", root.join("missing.wasm"));
+    assert!(env_runners(&cmd).is_empty(), "an off tier and a missing file boot nothing");
+}
+
+#[test]
+fn a_command_that_boots_no_runner_takes_no_lock() {
+    let root = scratch("no-runner-no-lock");
+    let mut cmd = std::process::Command::new("true");
+    cmd.env("RESTACT_COMPILE_CACHE_DIR", root.join("cache"));
+    assert!(!first_compile_lock(&cmd, &[]).holds_lock());
+    assert!(!root.join("cache").exists(), "no runner, no cache dir touched");
 }

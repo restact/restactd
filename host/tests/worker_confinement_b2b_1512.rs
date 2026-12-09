@@ -39,6 +39,8 @@ mod drained;
 mod private_tempdir;
 #[path = "../src/tests/require_artifact.rs"]
 mod require_artifact;
+#[path = "common/shared_compile_cache.rs"]
+mod shared_compile_cache;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -252,6 +254,7 @@ fn boot_holding(dir: &Path, runner: &Path, env: &[(&str, &str)], clean_fds: bool
     }
     // Owned by a `Host` from the spawn on, so any panic after it (a reader thread that cannot start included)
     // kills and reaps the server instead of leaking it.
+    let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
     let mut host = Host { child: cmd.spawn().expect("spawn restactd"), base: String::new(), stderr: Arc::default() };
     let (stdout, mut out_reader) = drained::spawn_reader(host.child.stdout.take().unwrap());
     let (stderr, mut err_reader) = drained::spawn_reader(host.child.stderr.take().unwrap());
@@ -266,6 +269,7 @@ fn boot_holding(dir: &Path, runner: &Path, env: &[(&str, &str)], clean_fds: bool
                 assert!(Instant::now() < h, "booted host never became healthy");
                 std::thread::sleep(Duration::from_millis(30));
             }
+            warm.warmed(&text(&stdout));
             host.base = base;
             return host;
         }

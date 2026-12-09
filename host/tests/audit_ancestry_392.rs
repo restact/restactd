@@ -27,6 +27,8 @@ mod drained;
 mod private_tempdir;
 #[path = "../src/tests/require_artifact.rs"]
 mod require_artifact;
+#[path = "common/shared_compile_cache.rs"]
+mod shared_compile_cache;
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -290,6 +292,7 @@ fn boot(dir: &Path, env: &[(&str, &str)]) -> Host {
     for (k, v) in env {
         cmd.env(k, v);
     }
+    let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
     let mut child = cmd.spawn().expect("spawn restactd");
     let (stdout, stdout_reader) = drained::spawn_reader(child.stdout.take().unwrap());
     let (stderr, mut stderr_reader) = drained::spawn_reader(child.stderr.take().unwrap());
@@ -303,6 +306,7 @@ fn boot(dir: &Path, env: &[(&str, &str)]) -> Host {
                 assert!(Instant::now() < h, "booted host never became healthy");
                 std::thread::sleep(Duration::from_millis(30));
             }
+            warm.warmed(&text(&stdout));
             return Host { child, base, stdout, stderr, stdout_reader, stderr_reader };
         }
         if let Some(st) = child.try_wait().unwrap() {

@@ -223,6 +223,8 @@ fn free_port() -> u16 {
 
 #[path = "support/bound_port.rs"]
 mod bound_port;
+#[path = "common/shared_compile_cache.rs"]
+mod shared_compile_cache;
 use bound_port::wait_for_bound_port;
 #[cfg(feature = "openbao")]
 use bound_port::closed_port;
@@ -313,6 +315,7 @@ impl HostProc {
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
+        let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
         let mut child = cmd.spawn().expect("spawn restactd");
         let stdout = child.stdout.take().expect("piped stdout");
         let stdout_log = Arc::new(Mutex::new(Vec::new()));
@@ -357,6 +360,7 @@ impl HostProc {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+        warm.warmed(&String::from_utf8_lossy(&stdout_log.lock().expect("log mutex")));
         Self { child, base, log, _data: data }
     }
 
@@ -480,6 +484,7 @@ fn run_to_exit(extra_env: &[(&str, &str)], deadline: Duration) -> (Option<i32>, 
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
+    let _first_compile = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
     let mut child = cmd.spawn().expect("spawn restactd");
     let mut stderr_pipe = child.stderr.take().expect("piped stderr");
     let log = Arc::new(Mutex::new(Vec::new()));

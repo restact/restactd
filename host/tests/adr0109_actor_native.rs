@@ -36,6 +36,8 @@ use sha2::Sha256;
 mod private_tempdir;
 #[path = "support/bound_port.rs"]
 mod bound_port;
+#[path = "common/shared_compile_cache.rs"]
+mod shared_compile_cache;
 use bound_port::wait_for_bound_port;
 
 const SECRET: &str = "actor-native-secret-0123456789abcdef";
@@ -129,8 +131,8 @@ fn a_native_verbs_actor_is_delegated_and_only_real_actor_names_it() {
         return;
     }
     let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "host_child", "--nocapture", "--test-threads=1"])
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", "host_child", "--nocapture", "--test-threads=1"])
         .current_dir(&repo)
         .env("ACTOR_NATIVE_CHILD", "1")
         .env("RESTACT_BIND", "127.0.0.1:0")
@@ -141,12 +143,13 @@ fn a_native_verbs_actor_is_delegated_and_only_real_actor_names_it() {
         .env_remove("RESTACT_ISOLATION")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn child host");
+        .stderr(Stdio::piped());
+    let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
+    let mut child = cmd.spawn().expect("spawn child host");
     let (out, t1) = drain(child.stdout.take().unwrap());
     let (err, t2) = drain(child.stderr.take().unwrap());
     let port = wait_for_bound_port(&mut child, &out, &err, Duration::from_secs(90));
+    warm.warmed(&String::from_utf8_lossy(&out.lock().unwrap()));
 
     let u = std::process::id();
     let (alice, bob) = (format!("alice{u}"), format!("bob{u}"));

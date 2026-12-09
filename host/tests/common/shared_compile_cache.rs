@@ -58,11 +58,30 @@ pub struct FirstCompile {
     tiers: Vec<&'static str>,
 }
 
+/// The runner files the host will compile for this command, as boot-line label and path: the one each
+/// `RESTACT_*_RUNNER_WASM` names, else the checkout default under the command's working directory (`install_layout.rs`).
+pub fn env_runners(cmd: &Command) -> Vec<(&'static str, PathBuf)> {
+    let cwd = cmd.get_current_dir().map(Path::to_path_buf).or_else(|| std::env::current_dir().ok());
+    [
+        ("javascript", "RESTACT_JS_RUNNER_WASM", "examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm"),
+        ("python", "RESTACT_PY_RUNNER_WASM", "examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm"),
+    ]
+    .into_iter()
+    .filter_map(|(tier, key, default)| match effective(cmd, key) {
+        Some(v) if v.to_string_lossy().trim().eq_ignore_ascii_case("off") => None,
+        Some(v) => Some((tier, PathBuf::from(v))),
+        None => cwd.as_ref().map(|c| (tier, c.join(default))),
+    })
+    .filter(|(_, p)| p.is_file())
+    .collect()
+}
+
 /// Wait for the cross-process lock unless a host already warmed the cache for these binaries. `runners` names each
-/// runner the suite boots as its boot-line label (`javascript`, `python`) and file. Take it after the command's
-/// environment is final and keep it until the host is healthy.
+/// runner the suite boots as its boot-line label (`javascript`, `python`) and file; none means nothing to compile, so
+/// no lock. Take it after the command's environment is final and keep it until the host is healthy.
 pub fn first_compile_lock(cmd: &Command, runners: &[(&'static str, PathBuf)]) -> FirstCompile {
-    first_compile_lock_in(resolve_dir(|k| effective(cmd, k)), runners, LOCK_BOUND)
+    let dir = if runners.is_empty() { None } else { resolve_dir(|k| effective(cmd, k)) };
+    first_compile_lock_in(dir, runners, LOCK_BOUND)
 }
 
 /// [`first_compile_lock`] with the cache dir and the wait bound given.

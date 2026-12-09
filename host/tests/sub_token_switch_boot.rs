@@ -21,6 +21,8 @@ use std::time::{Duration, Instant};
 
 #[path = "support/bound_port.rs"]
 mod bound_port;
+#[path = "common/shared_compile_cache.rs"]
+mod shared_compile_cache;
 use bound_port::wait_for_bound_port;
 
 type Log = Arc<Mutex<Vec<u8>>>;
@@ -31,7 +33,7 @@ fn runner_path() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm")
 }
 
-fn spawn(data: &std::path::Path, switch: Option<&str>) -> Child {
+fn spawn(data: &std::path::Path, switch: Option<&str>) -> (Child, shared_compile_cache::FirstCompile) {
     let mut c = Command::new(env!("CARGO_BIN_EXE_restactd"));
     if runner_path().exists() {
         c.env("RESTACT_JS_RUNNER_WASM", runner_path());
@@ -44,11 +46,9 @@ fn spawn(data: &std::path::Path, switch: Option<&str>) -> Child {
     if let Some(v) = switch {
         c.env("RESTACT_SUB_TOKENS", v);
     }
-    c.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn restactd")
+    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let warm = shared_compile_cache::first_compile_lock(&c, &shared_compile_cache::env_runners(&c));
+    (c.spawn().expect("spawn restactd"), warm)
 }
 
 fn drain(mut stream: impl Read + Send + 'static) -> (Log, std::thread::JoinHandle<()>) {
@@ -78,10 +78,11 @@ struct Host {
 
 impl Host {
     fn start(data: &std::path::Path, switch: Option<&str>) -> Host {
-        let mut child = spawn(data, switch);
+        let (mut child, warm) = spawn(data, switch);
         let (stdout, r1) = drain(child.stdout.take().expect("piped stdout"));
         let (stderr, r2) = drain(child.stderr.take().expect("piped stderr"));
         let port = wait_for_bound_port(&mut child, &stdout, &stderr, Duration::from_secs(30));
+        warm.warmed(&text(&stdout));
         Host { child, port, joins: vec![r1, r2] }
     }
 }
@@ -173,7 +174,7 @@ fn on_spellings_keep_the_mint() {
 #[test]
 fn an_unparseable_value_refuses_boot() {
     let data = private_tempdir::private_tempdir();
-    let mut child = spawn(data.path(), Some("maybe"));
+    let (mut child, _first_compile) = spawn(data.path(), Some("maybe"));
     let (_o, r1) = drain(child.stdout.take().expect("piped stdout"));
     let (stderr, r2) = drain(child.stderr.take().expect("piped stderr"));
     let deadline = Instant::now() + Duration::from_secs(20);
