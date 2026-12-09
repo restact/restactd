@@ -3120,100 +3120,64 @@ async fn anonymous_open_redeploy_unchanged() {
     assert_eq!(s, StatusCode::OK);
 }
 
-/// D1 — a native (host-implemented) verb's registration counts too: shadowing a
-/// stock native (anonymous-owned, so unshadowable by a named caller on an auth
-/// host) is refused, but an embedder-opened native (`write: public`) accepts a
-/// shadow from ANY caller.
-///
-/// NOTE on the ADR's test-plan wording ("DELETE :code as alice, now the
-/// upload's owner, re-exposes the native"): that phrasing is inconsistent with
-/// D2, which the ADR's own Decision text pins as load-bearing — "a redeploy
-/// grant is a code grant, never an ownership transfer" — so a write-grantee's
-/// shadow of an anonymous-owned native stays anonymous-owned (D2's non-owner
-/// branch), and alice (not anonymous) can never manage it (D3, manage=owner-only)
-/// on an auth-configured host — where anonymous itself may not mutate at all
-/// (M3's `deny_anonymous_mutation`). This is the documented residual ("stock
-/// natives and bootstrapped verbs are user-immutable on auth hosts... until an
-/// embedder or operator opens their policies") applied to a shadowed native, not
-/// a gap: implementing the literal wording would require VIOLATING D2. This test
-/// asserts the D2-consistent behavior, then separately confirms the underlying
-/// upload/native coexistence + re-exposure mechanic (ADR-0052) still works when
-/// the deploying/removing caller genuinely matches the native's owner.
+/// A native verb's own key takes no write, whatever its write policy and whatever its `shadow` setting (ADR-0052
+/// sub-decision 2, as amended): an embedder-opened native (`write: public`) used to accept a replacement from any
+/// caller through the ADR-0060 D1 write-ACL path, and now refuses it like a stock one. The refusal is a 403 on an
+/// authenticated host and on an anonymous-open one, for `POST /v1/modules` and `DELETE :verb/code` alike.
 #[tokio::test]
-async fn native_shadow_requires_native_write_acl() {
+async fn native_key_takes_no_write_whatever_its_write_policy() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
     let noop_handler = || -> crate::wasm_exec::NativeHandler { std::sync::Arc::new(|_ctx| Ok(Vec::new())) };
+    let key_detail = "the verb at this route is provided by the server and cannot be written";
+    let open_write = |owner: &str| crate::policy::Policy {
+        owner: owner.to_string(),
+        read: vec![crate::policy::Subject::Public],
+        execute: vec![crate::policy::Subject::Public],
+        write: vec![crate::policy::Subject::Public],
+    };
+    let register = |exec: &WasmtimeExecutor| {
+        // A stock native, anonymous-owned, like `sys:objects` (`RESTACT_DEMO_NATIVE=1`, `demo.rs`).
+        exec.register_native_verb(
+            "sys:objects",
+            crate::wasm_exec::NativeVerbSpec::new(
+                crate::wasm_exec::VerbKind::Function,
+                crate::policy::Policy::default_for("anonymous"),
+            ),
+            noop_handler(),
+        );
+        // An embedder-opened native: anyone may write it by policy, and it opts in to shadowing.
+        exec.register_native_verb(
+            "pub:native",
+            crate::wasm_exec::NativeVerbSpec::new(crate::wasm_exec::VerbKind::Function, open_write("anonymous"))
+                .shadow(crate::Shadow::Allow),
+            noop_handler(),
+        );
+    };
 
-    // ---- D1 gates a native's exact key exactly like an uploaded one ---------
-    let store = Arc::new(MemStore::new());
-    let exec = WasmtimeExecutor::new(store).expect("build executor");
-    // A stock native, anonymous-owned — mirrors `sys:objects`'s real registration
-    // (`RESTACT_DEMO_NATIVE=1`, `demo.rs`) without needing a full process bootstrap.
-    exec.register_native_verb(
-        "sys:objects",
-        crate::wasm_exec::NativeVerbSpec::new(
-            crate::wasm_exec::VerbKind::Function,
-            crate::policy::Policy::default_for("anonymous"),
-        ),
-        noop_handler(),
-    );
-    // An embedder-opened native: `write` is `public`, so any caller may shadow it
-    // (D1's "an embedder that wants shadowable natives registers them with an
-    // open write" — the native itself stays anonymous-OWNED; only `write` opens).
-    exec.register_native_verb(
-        "pub:native",
-        crate::wasm_exec::NativeVerbSpec::new(
-            crate::wasm_exec::VerbKind::Function,
-            crate::policy::Policy {
-                owner: "anonymous".to_string(),
-                read: vec![crate::policy::Subject::Public],
-                execute: vec![crate::policy::Subject::Public],
-                write: vec![crate::policy::Subject::Public],
-            },
-        ),
-        noop_handler(),
-    );
+    // Authenticated host.
+    let exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("build executor");
+    register(&exec);
     let st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    for verb in ["sys:objects", "pub:native"] {
+        let (s, body) = upload_as(&st, &format!("verb={verb}"), &alice, &demo).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{verb}: {body}");
+        assert!(body.contains(key_detail), "{verb}: {body}");
+        assert_eq!(delete_as(&st, &format!("/v1/{verb}/code"), &alice).await, StatusCode::FORBIDDEN, "{verb}");
+    }
 
-    // The stock native's write is owner-only ("anonymous") — alice doesn't match.
-    let (s, body) = upload_as(&st, "verb=sys:objects", &alice, &demo).await;
+    // Anonymous-open host: the caller matches the native's owner and still may not write its key.
+    let exec2 = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("build executor");
+    register(&exec2);
+    let st2 = mk_state(Arc::new(exec2), None, Default::default());
+    let (s, body) = upload(&st2, "verb=pub:native&wall_ms=30000", Some("application/wasm"), &demo).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
-
-    // The write-open native accepts her shadow.
-    deploy_demo_as(&st, "verb=pub:native", &alice, &demo).await;
-
-    // D2: her shadow is a CODE grant only — ownership is preserved verbatim (the
-    // native's original "anonymous"), never transferred to the grantee.
-    let (_, pol) = get(&st, "/v1/pub:native/policy").await;
-    assert!(
-        pol.contains("\"owner\":\"anonymous\""),
-        "D2: a non-owner shadow must not transfer ownership: {pol}"
-    );
-    // Consequently alice — a non-owner grantee — may never manage (delete) what
-    // she shadowed (D3, manage=owner-only); this is the documented residual.
-    assert_eq!(delete_as(&st, "/v1/pub:native/code", &alice).await, StatusCode::FORBIDDEN);
-
-    // ---- The underlying upload/native coexistence + re-exposure mechanic still
-    // works (ADR-0052) when the deploying/removing caller genuinely matches the
-    // native's owner (an anonymous-open host, where D1 is transparent) --------
-    let store2 = Arc::new(MemStore::new());
-    let exec2 = WasmtimeExecutor::new(store2).expect("build executor");
-    exec2.register_native_verb(
-        "pub:native",
-        crate::wasm_exec::NativeVerbSpec::new(
-            crate::wasm_exec::VerbKind::Function,
-            crate::policy::Policy::default_for("anonymous"),
-        ),
-        noop_handler(),
-    );
-    let st2 = mk_state(Arc::new(exec2), None, Default::default()); // anonymous-open
-    deploy_demo(&st2, "verb=pub:native", &demo).await; // anonymous matches the native's owner
-    assert_eq!(delete(&st2, "/v1/pub:native/code").await, StatusCode::NO_CONTENT);
+    assert!(body.contains(key_detail), "{body}");
+    assert_eq!(delete(&st2, "/v1/pub:native/code").await, StatusCode::FORBIDDEN);
     assert_eq!(
         st2.exec.resolve_kind("pub:native"),
         Some(crate::wasm_exec::VerbKind::Function),
-        "native default re-exposed after the shadow is removed"
+        "the native still answers"
     );
 }
 
@@ -18640,36 +18604,40 @@ async fn no_exposure_window_during_owner_replacement() {
     assert_eq!(list(&pol, "execute"), ["owner"], "{pol}");
 }
 
-/// D3 — a native default counts as a registration: an owner upload that
-/// shadows it keeps the native's policy, not the born policy.
+/// D3 — a native default's own key takes no write (ADR-0052, amended), so no upload keeps a native's
+/// policy any more: the native key is refused, and an upload at a more specific route the native allows is
+/// a fresh verb, born owner-only, whatever the native's audience.
 #[tokio::test]
-async fn owner_shadow_of_native_keeps_native_policy() {
+async fn upload_at_a_native_key_is_refused_and_a_shadow_is_born_private() {
     let comp = component_with_no_imports();
     let store = Arc::new(MemStore::new());
     let exec = WasmtimeExecutor::new(store).expect("build executor");
     exec.register_native_verb(
-        "kn:native",
+        "kn/{id}:native",
         crate::wasm_exec::NativeVerbSpec::new(
             crate::wasm_exec::VerbKind::Function,
             crate::policy::Policy {
                 owner: "alice".to_string(),
-                // Deliberately NOT the born policy (all owner): a mutant that
-                // gives the shadowing upload the born policy must change this.
+                // Deliberately NOT the born policy (all owner): a shadow that
+                // inherited the native's policy would show here.
                 read: vec![crate::policy::Subject::Public],
                 execute: vec![crate::policy::Subject::Public],
                 write: vec![crate::policy::Subject::Owner],
             },
-        ),
+        )
+        .shadow(crate::Shadow::Allow),
         std::sync::Arc::new(|_ctx| Ok(Vec::new())),
     );
     let st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
     let (alice, _) = alice_bob();
-    let (s, b) = upload_as(&st, "verb=kn:native", &alice, &comp).await;
+    let (s, b) = upload_as(&st, "verb=kn/{id}:native", &alice, &comp).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "the native's own key is refused, even for its owner: {b}");
+    let (s, b) = upload_as(&st, "verb=kn/7:native", &alice, &comp).await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
-    let pol = policy_json_as(&st, "kn:native", &alice).await;
-    assert_eq!(list(&pol, "read"), ["public"], "native policy kept: {pol}");
-    assert_eq!(list(&pol, "execute"), ["public"], "native policy kept: {pol}");
-    assert_eq!(list(&pol, "write"), ["owner"], "{pol}");
+    let pol = policy_json_as(&st, "kn/7:native", &alice).await;
+    for a in ["read", "execute", "write"] {
+        assert_eq!(list(&pol, a), ["owner"], "{a} born owner-only, not the native's: {pol}");
+    }
 }
 
 /// D1, every tier — a fresh JS or Python source upload with no `exec` is born
@@ -18885,8 +18853,8 @@ async fn create_only_creates_then_refuses_existing_and_changes_nothing() {
 }
 
 /// D10 — existence is decided on the canonical key (the reference host drops
-/// empty segments and treats any `{name}` as the wildcard), and a native
-/// default counts as existing.
+/// empty segments and treats any `{name}` as the wildcard). A native default's key takes no
+/// write at all (ADR-0052, amended), so a create-only upload there is refused `403`, not `412`.
 #[tokio::test]
 async fn create_only_matches_canonical_key_and_native_defaults() {
     let comp = component_with_no_imports();
@@ -18918,7 +18886,8 @@ async fn create_only_matches_canonical_key_and_native_defaults() {
     let (s, _, b) = upload_hdr_as(&st, "verb=cs//{x}:go", &alice, &inm, &comp).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
     let (s, _, b) = upload_hdr_as(&st, "verb=cn:native", &alice, &inm, &comp).await;
-    assert_eq!(s, StatusCode::PRECONDITION_FAILED, "native default exists: {b}");
+    assert_eq!(s, StatusCode::FORBIDDEN, "a native's key is refused before the precondition: {b}");
+    assert!(b.contains("the verb at this route is provided by the server and cannot be written"), "{b}");
 }
 
 /// D11 — authorization is decided before the precondition: a caller who could

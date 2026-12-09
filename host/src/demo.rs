@@ -146,6 +146,8 @@ pub(crate) fn configure_host() -> HostBuilder {
             policy::Policy::default_for("anonymous"),
         );
         cspec.granted_data = true;
+        // Black-box suites deploy their own verbs at `ctr/1:bump` to run over this native.
+        cspec.shadow = wasm_exec::Shadow::Allow;
         b = b.register_native_verb("ctr/{id}:bump", cspec, bump);
 
         // A demo CUSTOM ROUTE `GET /.well-known/demo-webfinger` (ADR-0052 Phase 2),

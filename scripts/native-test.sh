@@ -92,6 +92,13 @@ run_matrix() {  # run_matrix <label> [extra env...]
   body "[$label] native action accumulates (shared store)" '"count":2' -X POST "$B/v1/ctr/1:bump"
   body "[$label] native write is visible to the data plane" '"count":"2"' -X GET "$B/v1/ctr/1"
   body "[$label] parent GET /v1 lists the object the worker created" '"ctr/1"' -X GET "$B/v1"
+  # No upload writes a native's own route, and none overrides a native that did not opt in (ADR-0052).
+  # The bodies are junk on purpose: the refusal comes before the body is read.
+  W='Content-Type: application/wasm'
+  body "[$label] a write at a native's own key is refused" 'provided by the server' -X POST -H "$W" --data-binary x "$B/v1/modules?verb=notes/{id}:get&kind=function"
+  code "[$label] a write at a native's own key is 403" 403 -X DELETE "$B/v1/notes/{id}:get/code"
+  body "[$label] a more specific upload over a deny native is refused" 'covers this route' -X POST -H "$W" --data-binary x "$B/v1/modules?verb=notes/1:get&kind=function"
+  code "[$label] the opted-in demo native admits a more specific upload (it reaches the body check)" 400 -X POST -H "$W" --data-binary x "$B/v1/modules?verb=ctr/1:bump&kind=action"
   # Phase 4: the native verb negotiates its Content-Type on Accept. (In-process only —
   # the request context does not cross to an isolation worker; there it falls back to
   # the default JSON, which is still a valid Content-Type, so assert negotiation only

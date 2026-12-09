@@ -8,6 +8,7 @@
 use super::*;
 
 use crate::discovery::verb_descriptor_json;
+use crate::executors::NativeConflict;
 use crate::policy::{render_subjects, Subject};
 
 #[derive(Deserialize)]
@@ -1191,6 +1192,15 @@ async fn upload_module_inner(
     if let Some(resp) = route_too_long(&state, &p.verb) {
         return resp;
     }
+    // ADR-0052 sub-decision 2: after the route is parsed and before every other parameter and the body. A
+    // root-scope route the caller may not deploy is answered by the root-scope gate instead.
+    if let Some(conflict) = state.exec.native_write_conflict(&p.verb) {
+        if root_scope_gate(&state, &principal, deleg.is_some(), &p.verb).is_none() {
+            if let Some(resp) = native_write_refusal(&state, &principal, &p.verb, Some(conflict), true) {
+                return resp;
+            }
+        }
+    }
     let Ok(call_entries) = declared_call_entries(raw_query.as_deref()) else {
         return problem(StatusCode::BAD_REQUEST, "invalid-input", "calls is not valid UTF-8".to_string(), &p.verb);
     };
@@ -1569,8 +1579,8 @@ async fn upload_module_inner(
         {
             return Err(GateOrDeploy::Gate { status, code, detail });
         }
-        // ADR-0060 D1: a route already registered at this EXACT key (uploaded or a
-        // native default) is a REPLACEMENT — the same operation `PUT :verb/code`
+        // ADR-0060 D1: a route already registered at this EXACT key (an upload; a native's key was
+        // refused above) is a REPLACEMENT — the same operation `PUT :verb/code`
         // performs through a different interface — and must satisfy that
         // registration's own `write` policy. A fresh exact key (no registration)
         // is unaffected: first-deployer-owns, exactly as today. This is an
@@ -1671,7 +1681,7 @@ async fn upload_module_inner(
                 opts.policy = reg.policy.clone();
             } else {
                 // ADR-0108 D3: an owner replacement KEEPS the registration's
-                // policy (a native default counts); `exec`, when given,
+                // policy; `exec`, when given,
                 // replaces `execute` and nothing else.
                 opts.policy = reg.policy.clone();
                 if let Some(s) = &exec_override {
@@ -1925,6 +1935,45 @@ fn resolve_verify(
     Ok(warnings)
 }
 
+const NATIVE_KEY_DETAIL: &str = "the verb at this route is provided by the server and cannot be written";
+const NATIVE_SHADOW_DETAIL: &str = "a server-provided verb covers this route";
+
+/// ADR-0052 sub-decision 2: a write at a native verb's own route is refused 403 whatever the native's `shadow`,
+/// and a definition that would win over a `Shadow::Deny` native is refused too. The fixed details name no native
+/// route. A removal is never refused as a shadow. An anonymous caller on an auth host is 401 first, as everywhere.
+fn native_write_refusal(state: &AppState, principal: &Principal, route: &str, conflict: Option<NativeConflict>, shadowing_write: bool) -> Option<Response> {
+    let detail = match conflict? {
+        NativeConflict::Key => NATIVE_KEY_DETAIL,
+        NativeConflict::Shadow if shadowing_write => NATIVE_SHADOW_DETAIL,
+        NativeConflict::Shadow => return None,
+    };
+    Some(if principal.is_anonymous() && state.auth_configured() {
+        problem(StatusCode::UNAUTHORIZED, "unauthorized", "authentication required".into(), route)
+    } else {
+        problem(StatusCode::FORBIDDEN, "forbidden", detail.into(), route)
+    })
+}
+
+/// The refusal for a verb-property write (`PUT code`, `DELETE code`, `PUT policy`) at a native route, in the
+/// place the locked half would answer it: after the gates that depend on the route and the credential alone
+/// (spelling, length, root scope), before any store read. `None` when none applies or an earlier gate will answer.
+fn native_property_refusal(state: &AppState, principal: &Principal, delegated: bool, route: &str, prop: &str, method: &Method) -> Option<Response> {
+    let shadowing_write = match (prop, method) {
+        ("code", &Method::PUT) => true,
+        ("code", &Method::DELETE) | ("policy", &Method::PUT) => false,
+        _ => return None,
+    };
+    let conflict = state.exec.native_write_conflict(route)?;
+    let put = *method == Method::PUT;
+    if non_canonical_object_path(route)
+        || (put && route_too_long(state, route).is_some())
+        || (prop == "code" && put && root_scope_gate(state, principal, delegated, route).is_some())
+    {
+        return None;
+    }
+    native_write_refusal(state, principal, route, Some(conflict), shadowing_write)
+}
+
 /// The verb-property management plane (Milestone F-1): code (GET/PUT/DELETE),
 /// policy (GET/PUT), meta (GET). Each access is governed by the verb's policy.
 #[allow(clippy::too_many_arguments)]
@@ -2015,6 +2064,9 @@ fn property_op_inner(
     );
     if !mutates {
         return property_op_locked(state, route, prop, method, principal, deleg, headers, body, None);
+    }
+    if let Some(resp) = native_property_refusal(state, principal, deleg.is_some(), route, prop, method) {
+        return resp;
     }
     // A definition never outlives the object it is anchored at. Under a coupled
     // object-binding mode the write takes that object's lock first (the one a DELETE of
@@ -2201,6 +2253,7 @@ fn plan_gates(
         || (principal.is_anonymous() && state.auth_configured())
         || parse_if_match(headers).is_err()
         || (!policy_write && root_scope_gate(state, principal, delegated, route).is_some())
+        || state.exec.native_write_conflict(route).is_some_and(|c| put_code || (policy_write && c == NativeConflict::Key))
         || state.exec.quota_exceeded(principal.label()).is_some()
     {
         return Free::Skip;
@@ -2260,6 +2313,7 @@ fn replace_hint(
         || (principal.is_anonymous() && state.auth_configured())
         || parse_if_match(headers).is_err()
         || root_scope_gate(state, principal, delegated, route).is_some()
+        || (put_code && state.exec.native_write_conflict(route).is_some())
         || state.exec.quota_exceeded(principal.label()).is_some()
     {
         return None;

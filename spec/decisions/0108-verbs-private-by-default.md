@@ -66,9 +66,11 @@ today: kind, limits, `calls`, capability grants, `produces`, `lang`, `runs_as`, 
 - **It changes ADR-0060 D2's owner branch.** ADR-0060 rebuilt the owner's policy as
   `default_for(owner)` plus `exec`; that is replaced by this rule. Its non-owner branch, which
   copies the policy verbatim and refuses `exec`, is unchanged.
-- **A native default counts.** ADR-0060 D1 already treats a native default at the exact key as a
+- **A native default counts.** ADR-0060 D1 already treated a native default at the exact key as a
   registration. An owner upload that shadows one therefore keeps the native registration's policy,
-  not the born policy. The route keeps its audience, whichever code serves it.
+  not the born policy. The route keeps its audience, whichever code serves it. Since 2026-12-08
+  (ADR-0052 sub-decision 2, amended) no upload is admitted at a native's exact key, so this rule now
+  concerns uploaded registrations only.
 - **Cost.** An owner who relied on a re-upload to reset a policy must now use `PUT …/policy`.
 
 ### D4 — Scope: the upload path only

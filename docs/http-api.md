@@ -428,6 +428,17 @@ deployed. Names are case-sensitive (`Kind` is unknown) and are matched after per
 caller that is not authenticated on a host that requires it gets `401` first. `PUT :verb/code` takes no
 query parameters, so any there is refused the same way.
 
+A route that a native verb (one the embedding program registered in Rust) provides is not writable.
+`POST /v1/modules`, `PUT …/code`, `DELETE …/code` and `PUT …/policy` at the native's own route answer `403`
+`forbidden` with the detail `the verb at this route is provided by the server and cannot be written`, before the media
+type, the body or any stored state is read, whatever the native's policy says. `POST /v1/modules` and `PUT …/code`
+at a route that would win over a native on some path (a deeper pattern, or one of the same depth with a literal
+where the native has `{id}`, for the same verb name) answer `403` `forbidden` with `a server-provided verb covers
+this route`, unless the embedder registered that native with `Shadow::Allow` (see
+[Embed restactd in a Rust app](building-applications.md)). Neither detail names a native route. A removal at a
+shadowing route is never refused as a shadow. An anonymous caller on a host that requires authentication gets `401`
+first.
+
 All of a deploy's metadata travels in the query string, so a deploy whose schemas, `description` and
 `calls` push the request target past 64 KiB once encoded is refused `414` even when each field is within
 its own limit; shorten them. A proxy in front may allow far less: nginx accepts an 8 KiB request line by

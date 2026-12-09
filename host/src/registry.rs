@@ -178,7 +178,7 @@ pub struct DeployedVerb {
     /// to this host Rust function instead of compiling/instantiating wasm — but
     /// still resolves, composes, ACL-gates, and bills like any verb. `None` for an
     /// ordinary wasm/source verb. Native verbs are registered at startup (never
-    /// uploaded) and act as DEFAULTS an uploaded verb at the same key shadows.
+    /// uploaded); an upload never takes their key, and shadows one at a more specific route only if it opted in.
     pub native: Option<crate::wasm_exec::NativeHandler>,
 }
 
@@ -275,6 +275,8 @@ struct Entry {
     /// key; the uploaded one shadows the native default at resolution time (so
     /// removing the upload re-exposes the default).
     is_native: bool,
+    /// For a native default: an upload that would win over it on some path is refused (`Shadow::Deny`).
+    shadow_deny: bool,
     /// Registry write sequence at which this entry was last written (see [`Registry::mark`]).
     stamp: u64,
 }
@@ -386,6 +388,33 @@ impl Entries {
         #[cfg(test)]
         let it = it.inspect(|_| work::ENTRY_VISIT.with(|c| c.set(c.get() + 1)));
         it
+    }
+
+    /// Whether a native default with `shadow_deny` has a pattern that a definition at `q` would beat on some
+    /// path: `q` is deeper, or of the same depth with the literal at the first segment where the two differ
+    /// (they agree segment by segment otherwise). `q` equal to the native's own pattern is not a shadow.
+    /// Walks only the verb's trie, down the segments of `q`.
+    fn shadows_deny_native(&self, q: &[Seg], verb: &str) -> bool {
+        let Some(root) = self.roots.get(verb) else { return false };
+        // `first_diff`: whether `q` holds the literal at the first segment where the paths differ.
+        fn walk(es: &Entries, node: &Node, q: &[Seg], first_diff: Option<bool>) -> bool {
+            let native_denies = node.slots[1].and_then(|s| es.by_stamp.get(&s)).is_some_and(|e| e.shadow_deny);
+            if native_denies && (!q.is_empty() || first_diff == Some(true)) {
+                return true;
+            }
+            let Some((head, rest)) = q.split_first() else { return false };
+            match head {
+                Seg::Lit(l) => {
+                    node.lits.get(l).is_some_and(|c| walk(es, c, rest, first_diff))
+                        || node.wild.as_deref().is_some_and(|c| walk(es, c, rest, first_diff.or(Some(true))))
+                }
+                Seg::Wild => {
+                    node.lits.values().any(|c| walk(es, c, rest, first_diff.or(Some(false))))
+                        || node.wild.as_deref().is_some_and(|c| walk(es, c, rest, first_diff))
+                }
+            }
+        }
+        walk(self, root, q, None)
     }
 
     /// The entry of the given kind at exactly `(path, verb)`.
@@ -584,6 +613,31 @@ impl Registry {
     /// existing identical `(path, verb)` definition. Returns the shas the replacement left
     /// without a route.
     pub fn insert(&self, object_path: &str, verb: &str, dv: DeployedVerb) -> Vec<String> {
+        self.insert_entry(object_path, verb, dv, false)
+    }
+
+    /// [`Registry::insert`] for a native default (`dv.native` set); `shadow_deny` refuses uploads that
+    /// would win over it (ADR-0052).
+    pub fn insert_native(&self, object_path: &str, verb: &str, dv: DeployedVerb, shadow_deny: bool) -> Vec<String> {
+        self.insert_entry(object_path, verb, dv, shadow_deny)
+    }
+
+    /// How a definition write at `(object_path, verb)` collides with a registered native verb: at its own key
+    /// (whatever its `shadow`), or by winning over a `Shadow::Deny` native on some path. Reads the registry only.
+    pub fn native_conflict(&self, object_path: &str, verb: &str) -> Option<crate::executors::NativeConflict> {
+        use crate::executors::NativeConflict;
+        let q = parse_pattern(object_path);
+        let r = self.inner.read_safe();
+        if r.get(&q, verb, true).is_some() {
+            Some(NativeConflict::Key)
+        } else if r.shadows_deny_native(&q, verb) {
+            Some(NativeConflict::Shadow)
+        } else {
+            None
+        }
+    }
+
+    fn insert_entry(&self, object_path: &str, verb: &str, dv: DeployedVerb, shadow_deny: bool) -> Vec<String> {
         let path = parse_pattern(object_path);
         let is_native = dv.native.is_some();
         let mut w = self.inner.write_safe();
@@ -612,7 +666,7 @@ impl Registry {
             _ => Vec::new(),
         };
         let stamp = self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-        w.put(Entry { path, verb: verb.to_string(), dv: Arc::new(dv), is_native, stamp });
+        w.put(Entry { path, verb: verb.to_string(), dv: Arc::new(dv), is_native, shadow_deny: is_native && shadow_deny, stamp });
         w.unreferenced(replaced)
     }
 
@@ -1511,6 +1565,44 @@ mod tests {
         assert!(r.resolve("docs/123", "ping").is_some());
         assert!(r.resolve_exact("docs/123", "ping").is_none());
         assert!(r.resolve_exact("docs", "nope").is_none());
+    }
+
+    #[test]
+    fn native_conflict_follows_segment_agreement_depth_and_literal_rules() {
+        use crate::executors::NativeConflict::{Key, Shadow};
+        let r = Registry::new();
+        r.insert_native("feed/{id}", "t", dv_native(VerbKind::Action), true);
+        r.insert_native("open/{id}", "t", dv_native(VerbKind::Action), false);
+        r.insert_native("mix/{id}/c", "t", dv_native(VerbKind::Action), true);
+        let c = |p: &str, v: &str| r.native_conflict(p, v);
+        // A native's own key conflicts whatever its opt-in; `{name}` is the same segment as `{id}`.
+        assert_eq!(c("feed/{id}", "t"), Some(Key));
+        assert_eq!(c("feed/{x}", "t"), Some(Key));
+        assert_eq!(c("open/{id}", "t"), Some(Key));
+        // Deeper, or the same depth with the literal where the native has `{id}`.
+        assert_eq!(c("feed/{id}/sub", "t"), Some(Shadow));
+        assert_eq!(c("feed/7/sub/{id}", "t"), Some(Shadow));
+        assert_eq!(c("feed/7", "t"), Some(Shadow));
+        assert_eq!(c("mix/x/{id}", "t"), Some(Shadow));
+        assert_eq!(c("mix/x/c", "t"), Some(Shadow));
+        // A native that allows shadowing never conflicts below its own key.
+        assert_eq!(c("open/7", "t"), None);
+        assert_eq!(c("open/{id}/sub", "t"), None);
+        // Shallower, unrelated, another name, or the native holds the literal where the upload has `{id}`.
+        assert_eq!(c("feed", "t"), None);
+        assert_eq!(c("", "t"), None);
+        assert_eq!(c("feeds/7", "t"), None);
+        assert_eq!(c("feed/7", "other"), None);
+        assert_eq!(c("mix/{id}/{id}", "t"), None);
+        assert_eq!(c("mix/{id}/d", "t"), None);
+    }
+
+    #[test]
+    fn native_root_deny_covers_every_deeper_pattern_of_its_name() {
+        let r = Registry::new();
+        r.insert_native("", "search", dv_native(VerbKind::Function), true);
+        assert_eq!(r.native_conflict("a/b", "search"), Some(crate::executors::NativeConflict::Shadow));
+        assert_eq!(r.native_conflict("", "search"), Some(crate::executors::NativeConflict::Key));
     }
 
     #[test]

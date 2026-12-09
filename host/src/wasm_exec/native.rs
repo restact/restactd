@@ -400,6 +400,18 @@ pub(crate) fn run_off_reactor<F: std::future::Future>(fut: F) -> Option<F::Outpu
         .map(|rt| rt.block_on(fut))
 }
 
+/// Whether an upload may define a route that resolution would prefer over a native verb: a deeper pattern, or
+/// one of the same depth with a literal where the native has `{id}` (ADR-0052 sub-decision 2). A write at the
+/// native's own route is refused whatever this says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Shadow {
+    /// Refuse such a definition with 403 `forbidden`. The default.
+    #[default]
+    Deny,
+    /// Admit it under every other rule; it wins where resolution says it does.
+    Allow,
+}
+
 /// Metadata for registering a native verb — everything a `DeployedVerb` carries except
 /// the route + the handler. Fields are public; [`NativeVerbSpec::new`] gives safe
 /// defaults (no grants, default limits) to tweak. `#[non_exhaustive]` — construct it via
@@ -438,6 +450,8 @@ pub struct NativeVerbSpec {
     /// The invoker grant (ADR-0084): whether this native verb may read
     /// `identity.invoker()`. Default false (deny-by-default).
     pub invoker_grant: bool,
+    /// Whether an upload may shadow this verb with a more specific definition. Default [`Shadow::Deny`].
+    pub shadow: Shadow,
 }
 
 impl NativeVerbSpec {
@@ -457,17 +471,26 @@ impl NativeVerbSpec {
             data_properties: Vec::new(),
             runs_as_owner: false,
             invoker_grant: false,
+            shadow: Shadow::Deny,
         }
+    }
+
+    /// Set whether an upload may shadow this verb (builder form of the `shadow` field).
+    #[must_use]
+    pub fn shadow(mut self, shadow: Shadow) -> Self {
+        self.shadow = shadow;
+        self
     }
 }
 
 impl WasmtimeExecutor {
-    /// Register a native (host-implemented) verb (ADR-0052) at `route` — a DEFAULT an
-    /// uploaded verb at the same key shadows. The embedding platform exposes its own
+    /// Register a native (host-implemented) verb (ADR-0052) at `route`. No write names its key, and a
+    /// more specific upload is refused unless `spec.shadow` is [`Shadow::Allow`]. The embedding platform exposes its own
     /// functionality this way; the handler runs capability-confined, ACL-gated,
     /// attenuated, and billed exactly like a wasm verb. Generalizes `bootstrap`.
     pub fn register_native_verb(&self, route: &str, spec: NativeVerbSpec, handler: NativeHandler) {
         let (object_path, verb) = split_route(route);
+        let deny_shadow = spec.shadow == Shadow::Deny;
         // A native has no record write, so its edges take its own kind: the parent and every worker agree
         // whatever their registries held at registration (ADR-0043).
         let action_calls = if spec.kind == VerbKind::Action { spec.allowed_calls.clone() } else { Default::default() };
@@ -503,7 +526,7 @@ impl WasmtimeExecutor {
             code_fault: None,
             native: Some(handler),
         };
-        self.ctx.registry.insert(object_path, verb, dv);
+        self.ctx.registry.insert_native(object_path, verb, dv, deny_shadow);
     }
 }
 

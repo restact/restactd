@@ -59,6 +59,15 @@ pub enum ObjectRepr {
     Integrity,
 }
 
+/// How a definition write collides with a native verb (ADR-0052 sub-decision 2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeConflict {
+    /// The write names a native verb's own route; refused whatever the native's `shadow` says.
+    Key,
+    /// The write would define a route that wins over a `Shadow::Deny` native on some path.
+    Shadow,
+}
+
 /// A verb registration found at an EXACT `(object-path-pattern, verb)` key — no
 /// ancestor walk (ADR-0060 D1). Backs the redeploy write-ACL gate: replacing a
 /// verb at an already-registered exact key must satisfy THAT registration's own
@@ -240,6 +249,12 @@ pub(crate) trait Executor: Send + Sync {
     /// replacement of existing ACL-protected data, gated on its own `write`, not
     /// on a route this resolves to via ancestry (that stays first-deployer-owns).
     fn verb_registration_at(&self, route: &str) -> Option<ExactRegistration>;
+
+    /// Whether a definition write at `route` collides with a native verb (ADR-0052 sub-decision 2). Reads the
+    /// route and the registry only. Hosts with no native verbs answer `None`.
+    fn native_write_conflict(&self, _route: &str) -> Option<NativeConflict> {
+        None
+    }
 
     /// The resolved verb's component bytes + content hash (`code` property).
     fn verb_code(&self, route: &str) -> Option<(Vec<u8>, String)>;

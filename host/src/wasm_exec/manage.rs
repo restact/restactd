@@ -41,6 +41,12 @@ impl WasmtimeExecutor {
         })
     }
 
+    /// Whether a definition write at `route` collides with a native verb (see [`crate::registry::Registry::native_conflict`]).
+    pub fn native_write_conflict(&self, route: &str) -> Option<crate::executors::NativeConflict> {
+        let (op, v) = split_route(route);
+        self.ctx.registry.native_conflict(op, v)
+    }
+
     /// The resolved verb's component bytes + content hash (the `code` property).
     pub fn verb_code(&self, route: &str) -> Option<(Vec<u8>, String)> {
         let (op, v) = split_route(route);

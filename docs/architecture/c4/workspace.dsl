@@ -334,6 +334,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_llm_wasm_exec = restactd.host.llm -> restactd.host.wasm_exec "uses" "" "Minor"
         r_management_compile_cache = restactd.host.management -> restactd.host.compile_cache "uses"
         r_management_discovery = restactd.host.management -> restactd.host.discovery "uses" "" "Minor"
+        r_management_executors = restactd.host.management -> restactd.host.executors "uses" "" "Minor"
         r_management_http_verb = restactd.host.management -> restactd.host.http_verb "uses" "" "Minor"
         r_management_lib = restactd.host.management -> restactd.host.lib "uses" "" "Minor"
         r_management_policy = restactd.host.management -> restactd.host.policy "uses" "" "Minor"
@@ -396,6 +397,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_registrations_sync = restactd.host.registrations -> restactd.host.sync "uses" "" "Minor"
         r_registrations_telemetry = restactd.host.registrations -> restactd.host.telemetry "uses" "" "Minor"
         r_registrations_wasm_exec = restactd.host.registrations -> restactd.host.wasm_exec "uses"
+        r_registry_executors = restactd.host.registry -> restactd.host.executors "uses" "" "Minor"
         r_registry_policy = restactd.host.registry -> restactd.host.policy "uses" "" "Minor"
         r_registry_sync = restactd.host.registry -> restactd.host.sync "uses" "" "Minor"
         r_registry_wasm_exec = restactd.host.registry -> restactd.host.wasm_exec "uses" "" "Minor"
@@ -710,6 +712,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_executors_registry
             exclude r_executors_store
             exclude r_http_verb_management
+            exclude r_management_executors
             exclude r_management_http_verb
             exclude r_management_policy
             exclude r_pg_auth
@@ -726,6 +729,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_quota_wasm_exec
             exclude r_registrations_auth
             exclude r_registrations_telemetry
+            exclude r_registry_executors
             exclude r_registry_policy
             exclude r_telemetry_auth
             exclude r_telemetry_egress
@@ -772,6 +776,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_coordinator_wasm_exec
             exclude r_executors_store
             exclude r_identity_boot
+            exclude r_management_executors
             exclude r_telemetry_wasm_exec
             exclude r_wasm_exec_compile_child
             exclude r_wasm_exec_coordinator
