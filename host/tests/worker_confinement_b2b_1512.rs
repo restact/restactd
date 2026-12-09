@@ -130,8 +130,8 @@ impl Host {
         let url = format!("{}/v1/modules?verb={verb}&kind={kind}&wall_ms=30000", self.base);
         status_body(http().post(&url).header("Content-Type", "application/wasm").config().timeout_global(Some(Duration::from_secs(120))).build().send(wasm)).0
     }
-    /// Waits (bounded at 30 s) for the server to log `marker`. Both stderr and the child's inherited stderr feed one
-    /// pipe in order, so every line logged before `marker` is in the log once it is.
+    /// Waits (bounded at 30 s) for the server to log `marker`. The server's stderr and a child's inherited stderr are
+    /// one pipe, so every line logged before `marker` is in the log once it is.
     fn wait_for_marker(&self, marker: &str) {
         let end = Instant::now() + Duration::from_secs(30);
         while !self.stderr().lines().any(|l| l.contains(marker)) {
@@ -152,6 +152,12 @@ impl Host {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+    /// The `fds=` values of every line printed under `prefix` before the first `marker` line, as logged so far.
+    fn fds_lines_before(&self, marker: &str, prefix: &str) -> Vec<String> {
+        let log = self.stderr();
+        let before = log.lines().take_while(|l| !l.contains(marker));
+        before.filter_map(|l| l.split_once(prefix).map(|(_, r)| r.trim().to_string())).collect()
     }
     /// The `fds=` values of every line a child printed under `prefix`, once at least `n` have arrived.
     fn fds_lines(&self, prefix: &str, n: usize) -> Vec<String> {
@@ -228,6 +234,8 @@ fn boot_holding(dir: &Path, runner: &Path, env: &[(&str, &str)], clean_fds: bool
         .env_remove(VAR)
         .env_remove(SEAM)
         .env_remove(PROBE)
+        // The boot marker is an info-level line, so an inherited filter that hides it must not reach the host.
+        .env_remove("RESTACT_LOG")
         .env("RESTACT_DATA_DIR", dir)
         .env("RESTACT_ISOLATION", "process")
         .env("RESTACT_JS_RUNNER_WASM", runner)
@@ -242,18 +250,19 @@ fn boot_holding(dir: &Path, runner: &Path, env: &[(&str, &str)], clean_fds: bool
             cmd.env(k, v);
         }
     }
-    let mut child = cmd.spawn().expect("spawn restactd");
-    let (stdout, mut out_reader) = drained::spawn_reader(child.stdout.take().unwrap());
-    let (stderr, mut err_reader) = drained::spawn_reader(child.stderr.take().unwrap());
-    // Owned by a `Host` from here, so every panic below kills and reaps the server instead of leaking it.
-    let mut host = Host { child, base: String::new(), stderr: stderr.clone() };
+    // Owned by a `Host` from the spawn on, so any panic after it (a reader thread that cannot start included)
+    // kills and reaps the server instead of leaking it.
+    let mut host = Host { child: cmd.spawn().expect("spawn restactd"), base: String::new(), stderr: Arc::default() };
+    let (stdout, mut out_reader) = drained::spawn_reader(host.child.stdout.take().unwrap());
+    let (stderr, mut err_reader) = drained::spawn_reader(host.child.stderr.take().unwrap());
+    host.stderr = stderr.clone();
     let end = Instant::now() + Duration::from_secs(60);
     loop {
         if let Some(line) = text(&stdout).lines().find(|l| l.starts_with("REST:ACT host on http://")) {
             let port: u16 = line.rsplit(':').next().unwrap().parse().unwrap();
             let base = format!("http://127.0.0.1:{port}");
             let h = Instant::now() + Duration::from_secs(30);
-            while !http().get(&format!("{base}/healthz")).call().is_ok_and(|r| r.status().is_success()) {
+            while !http().get(&format!("{base}/healthz")).config().timeout_global(Some(Duration::from_secs(5))).build().call().is_ok_and(|r| r.status().is_success()) {
                 assert!(Instant::now() < h, "booted host never became healthy");
                 std::thread::sleep(Duration::from_millis(30));
             }
@@ -563,6 +572,10 @@ fn compile_child_gets_only_stdio(env: &[(&str, &str)], confined: bool) {
     full.extend_from_slice(env);
     let h = boot_holding(d.path(), &runner, &full, true, Some(&held));
     h.wait_for_marker(BOOT_COMPILES_DONE);
+    // The marker sits after the boot's compile children, so those lines are already logged (the cache is empty, so
+    // the runners compiled in a child) and a line after it can only be the deploy's.
+    assert!(!h.fds_lines_before(BOOT_COMPILES_DONE, COMPILE_FDS).is_empty(), "no boot compile child printed `{COMPILE_FDS}` before the marker (did the marker move above the runner compile?): {}", h.stderr());
+    assert!(h.fds_lines_after(BOOT_COMPILES_DONE, COMPILE_FDS, 0).is_empty(), "a compile child printed after the marker before any deploy: {}", h.stderr());
     assert_eq!(h.deploy_wasm("tally:wordCount", "function", &wasm), 201, "{}", h.stderr());
     let deploy = h.fds_lines_after(BOOT_COMPILES_DONE, COMPILE_FDS, 1);
     assert!(!deploy.is_empty(), "the deploy's compile child printed no `{COMPILE_FDS}` line after boot (is the probe line wired?): {}", h.stderr());
