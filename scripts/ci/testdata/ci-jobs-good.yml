@@ -125,7 +125,7 @@ jobs:
     name: spike-smoke + conformance (JS + Python required)
     runs-on: ubuntu-26.04
     needs: [classify, gate, suites-host, suites-lanes]
-    if: ${{ always() }}
+    if: ${{ !cancelled() }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7

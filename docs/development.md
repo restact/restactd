@@ -220,8 +220,9 @@ unit tests) runs beside it. When the gate passes, restactd's own tests (`suites-
 suites (`suites-lanes`) and the gated otel, PostgreSQL and wasm-runner jobs start together; nothing waits
 on `lint-test`. The required check, "spike-smoke + conformance (JS + Python required)", is the final
 `suites` job. It passes when the gate and both suites jobs succeeded, or when the classifier skipped them
-on purpose (a docs-only change). A part that was skipped behind a red gate fails it, and so does a
-cancelled run: the job runs even then, because GitHub counts a skipped required check as passing. Each later push runs
+on purpose (a docs-only change). A part that was skipped behind a red gate or cancelled in a live run fails
+it. In a cancelled run the job ends cancelled, which still blocks a merge without showing a red failure.
+Each later push runs
 the heavy jobs again and cancels the earlier run, so a draft is a cheap place for work in progress. On
 `main` a run that has started always finishes: it is the integration check, and only `main` saves the rust
 caches that pull requests restore. During a burst of merges one more run waits, and the newest push replaces it.
