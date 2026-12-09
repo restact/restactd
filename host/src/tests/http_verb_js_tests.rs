@@ -75,10 +75,13 @@ async fn send(st: &Arc<AppState>, method: &str, uri: &str, tok: &str, ct: &str, 
     Out { status, headers, text: String::from_utf8_lossy(&bytes).into_owned() }
 }
 
-/// Deploy `src` as `<fresh ns>:run` and return the route. `query` is the rest of the deploy query.
+/// Deploy `src` as `<fresh ns>:run` and return the route. `query` is the rest of the deploy query. A call tree runs
+/// every frame under one wall, and the 2 s default 504s a composing cell on a loaded runner (restactd#2107), so a
+/// deploy that names no `wall_ms` gets a generous one; none of these cells asserts timing.
 async fn deploy(st: &Arc<AppState>, tok: &str, kind: &str, query: &str, src: &str, who: &str) -> String {
     let route = format!("{}:run", uniq(who).replace('-', ""));
-    let q = format!("verb={route}&kind={kind}&lang=text/javascript{query}");
+    let wall = if query.contains("wall_ms=") { "" } else { "&wall_ms=30000" };
+    let q = format!("verb={route}&kind={kind}&lang=text/javascript{query}{wall}");
     let r = send(st, "POST", &format!("/v1/modules?{q}"), tok, "text/javascript", src.as_bytes().to_vec(), &[]).await;
     assert_eq!(r.status, StatusCode::CREATED, "deploy {q}: {}", r.text);
     route
@@ -530,14 +533,14 @@ async fn a_caught_callee_trap_keeps_the_callers_writes() {
             ] {
                 let be = format!("{}/{}/{label}", b.name, if atomic { "atomic" } else { "default" });
                 let ns = uniq("t17w").replace('-', "");
-                let q = format!("verb={ns}/%7Bid%7D:kid&kind=action&lang=text/javascript&object=allow");
+                let q = format!("verb={ns}/%7Bid%7D:kid&kind=action&lang=text/javascript&object=allow&wall_ms=30000");
                 let r = send(&st, "POST", &format!("/v1/modules?{q}"), &tok, "text/javascript", kid_src.as_bytes().to_vec(), &[]).await;
                 assert_eq!(r.status, StatusCode::CREATED, "[{be}] deploy the child: {}", r.text);
                 // The edge is the concrete object: `{id}` in a declared edge names a literal object.
                 let caller_src = format!(
                     "function invoke(i){{ obj.set('mark', '1'); try {{ compose('{ns}/o1:kid', ''); }} catch (e) {{ return 'caught:' + String(e.message); }} return 'returned'; }}"
                 );
-                let q = format!("verb={ns}/%7Bid%7D:run&kind=action&lang=text/javascript&object=allow&calls={ns}/o1:kid");
+                let q = format!("verb={ns}/%7Bid%7D:run&kind=action&lang=text/javascript&object=allow&wall_ms=30000&calls={ns}/o1:kid");
                 let r = send(&st, "POST", &format!("/v1/modules?{q}"), &tok, "text/javascript", caller_src.into_bytes(), &[]).await;
                 assert_eq!(r.status, StatusCode::CREATED, "[{be}] deploy the caller: {}", r.text);
 
