@@ -65,7 +65,7 @@ This guide covers the HTTP side first, then the verb side: reads and writes, que
    curl -i localhost:8080/v1/notes/n1              # 404
    ```
 
-`GET` returns only the properties the caller may read. `POST` on an object path answers `405` unless a `create` accessor verb is deployed there, and `PATCH` answers `405` unless a `set` or `update` accessor is. Without accessors the data plane takes `GET`, `PUT` and `DELETE`; to invoke a verb, `POST` to a path with a `:verb` suffix. An object holds at most 1024 properties and 1 MiB of data; going past either is `413`. A string, property name or path holding U+0000 is `400 invalid-input` on every store. [HTTP API](../http-api.md#data-plane-the-noun) lists the rest of the rules.
+`GET` returns only the properties the caller may read. `POST` on an object path answers `405` unless a `create` accessor verb is deployed there, and `PATCH` answers `405` unless a `set` or `update` accessor is. Without accessors the data plane takes `GET`, `PUT` and `DELETE`; to invoke a verb, `POST` to a path with a `:verb` suffix. An object holds at most 1024 properties and 1 MiB of data; going past either is `413`. A JSON document holds at most 1,048,576 values and 65,536 non-empty objects; a body over either is `400 invalid-input`. A string, property name or path holding U+0000 is `400 invalid-input` on every store. [HTTP API](../http-api.md#data-plane-the-noun) lists the rest of the rules.
 
 ## Conditional requests
 
