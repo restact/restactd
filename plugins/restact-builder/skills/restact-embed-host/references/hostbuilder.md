@@ -145,7 +145,8 @@ collide only when `with_builtin_site()` is also called.
   canonical pattern is a read-time transform (`avatar:get` reads bytes, transforms, returns
   new bytes — no second stored copy, no write capability).
 - **Representation negotiation** — one object, many representations; inspect `accept()` and
-  `set_content_type(...)` per invocation (HTML vs `application/activity+json` vs JSON:API).
+  `set_content_type(...)` per invocation (HTML vs `application/activity+json` vs JSON:API). A type the host cannot send as written
+  (a non-ASCII parameter) is served as `application/octet-stream` and an attachment.
 - **Run-as-caller** — every capability is evaluated against the caller's principal; a
   platform verb that must act with its *owner's* authority opts in with `runs_as_owner`
   (setuid-style, ADR-0044).

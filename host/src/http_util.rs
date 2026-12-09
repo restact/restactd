@@ -519,14 +519,19 @@ pub(crate) fn is_script_capable_media_type(ct: &str) -> bool {
 /// `nosniff`, the strict CSP, and `Content-Disposition: attachment` for a script-capable type
 /// other than HTML (HTML stays inline: docs pages, render-html). A value that is not exactly one
 /// media type (a comma list, a slash-less value) fails closed: a browser may read it as a
-/// script-capable type the classifier did not see, so it is an attachment too. Callers must not
-/// insert these headers themselves.
+/// script-capable type the classifier did not see, so it is an attachment too, and so is one
+/// `HeaderValue` refuses (a non-ASCII parameter): the caller then sends a fallback type, so nothing
+/// vouches for what the verb meant. Callers pass the type the verb CHOSE and must not insert these
+/// headers themselves.
 pub(crate) fn harden_verb_output_headers(headers: &mut axum::http::HeaderMap, content_type: &str) {
     use axum::http::HeaderValue;
     headers.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
     headers.insert("content-security-policy", HeaderValue::from_static(STRICT_CSP));
     let base = media_base(content_type);
-    if !is_single_media_type(content_type) || (base != "text/html" && is_script_capable_media_type(&base)) {
+    if !is_single_media_type(content_type)
+        || axum::http::HeaderValue::from_str(content_type).is_err()
+        || (base != "text/html" && is_script_capable_media_type(&base))
+    {
         headers.insert(
             axum::http::header::CONTENT_DISPOSITION,
             HeaderValue::from_static("attachment"),
