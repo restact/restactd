@@ -320,10 +320,12 @@ fn two_parents_on_one_cache_root_get_separate_instances_and_never_contend_for_a_
     a.flag("gate.1");
     let held = a.start(&ra);
     a.child_spawned(1, "host A's first compile");
-    assert!(b.invoke(&rb).is_ok(), "host B's compile ran while host A's one slot was held: B's pool is its own");
+    let r = b.invoke(&rb);
+    assert!(r.is_ok(), "host B's compile ran while host A's one slot was held: B's pool is its own: {r:?}");
     assert_eq!(b.spawned(), 1, "host B compiled in a child of its own");
     a.flag("go.1");
-    assert!(held.join().unwrap().is_ok());
+    let r = held.join().unwrap();
+    assert!(r.is_ok(), "{r:?}");
 }
 
 // --------------------------------------------------------------------------------------- the sweep
@@ -378,8 +380,8 @@ fn two_workers_on_one_cold_sha_run_one_compile_child_and_both_succeed() {
     let second = h.start(&r);
     h.stays_at(1, 700, "the second worker's ask waits on the first's compile instead of starting another");
     h.flag("go.1");
-    assert!(first.join().unwrap().is_ok(), "the first worker's invocation succeeds");
-    assert!(second.join().unwrap().is_ok(), "the second worker's invocation succeeds");
+    { let r = first.join().unwrap(); assert!(r.is_ok(), "the first worker's invocation succeeds: {r:?}"); }
+    { let r = second.join().unwrap(); assert!(r.is_ok(), "the second worker's invocation succeeds: {r:?}"); }
     assert_eq!(h.spawned(), 1, "one child compiled the sha for both workers");
     assert!(
         std::fs::read_dir(h.cache.join("v1")).unwrap().flatten().any(|d| d.path().join(format!("{}.cwasm", crate::store::sha256_hex(&b))).is_file()),
@@ -393,7 +395,8 @@ fn a_compile_child_inherits_no_slot_or_liveness_descriptor() {
     let (r, b) = verb("a", 141);
     let seed = Seed::new(&[(&r, b)]);
     let h = boot(&seed, 1, true);
-    assert!(h.invoke(&r).is_ok());
+    let out = h.invoke(&r);
+    assert!(out.is_ok(), "{out:?}");
     assert_eq!(h.spawned(), 1, "the parent compiled in a child");
     let fds = std::fs::read_to_string(h.dir.path().join("fds.1")).unwrap();
     assert!(fds.lines().count() >= 3, "the stub listed its descriptors: {fds}");
@@ -418,7 +421,8 @@ fn a_slot_file_held_from_outside_blocks_the_parents_compile_and_a_compile_holds_
     assert!(slot.is_file(), "the pool's one slot is {}", slot.display());
     assert!(locked(&slot), "the parent holds the slot file while its child compiles");
     h.flag("go.1");
-    assert!(first.join().unwrap().is_ok());
+    let r = first.join().unwrap();
+    assert!(r.is_ok(), "{r:?}");
     let end = Instant::now() + Duration::from_secs(5);
     while locked(&slot) {
         assert!(Instant::now() < end, "the slot file is released when the compile ends");
@@ -431,7 +435,7 @@ fn a_slot_file_held_from_outside_blocks_the_parents_compile_and_a_compile_holds_
     let second = h.start(&rb);
     h.stays_at(1, 800, "a compile started while an outside holder had the only slot");
     drop(holder);
-    assert!(second.join().unwrap().is_ok(), "the invocation proceeds once the slot is freed");
+    { let r = second.join().unwrap(); assert!(r.is_ok(), "the invocation proceeds once the slot is freed: {r:?}"); }
     assert_eq!(h.spawned(), 2);
 }
 
@@ -485,7 +489,8 @@ fn the_parents_pool_of_two_runs_two_compiles_for_three_workers_and_the_third_wai
     h.flag("go.2");
     h.flag("go.3");
     for t in running {
-        assert!(t.join().unwrap().is_ok());
+        let r = t.join().unwrap();
+        assert!(r.is_ok(), "{r:?}");
     }
     assert_eq!(h.spawned(), 3, "each cold sha was compiled once");
 }
