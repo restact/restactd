@@ -226,6 +226,10 @@ the heavy jobs again and cancels the earlier run, so a draft is a cheap place fo
 `main` a run that has started always finishes: it is the integration check, and only `main` saves the rust
 caches that pull requests restore. During a burst of merges one more run waits, and the newest push replaces it.
 
+A scheduled run (06:17 UTC every day) is the clean nightly: it runs every job and every gate, restores and saves no
+rust-cache entry, and has its own concurrency group, so it never cancels or waits behind a push to `main`. The
+last-green lookup behind the docs-only skip counts push runs only, so a nightly never becomes the base.
+
 Once the repository is public, every CI job runs on GitHub-hosted runners: pushes, scheduled and manual
 runs, and pull requests, forks included. The self-hosted runners serve the repository only while it is
 private and are not registered to it once it is public. That registration is the

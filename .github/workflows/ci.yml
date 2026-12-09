@@ -4,7 +4,7 @@
 # Job graph (`make ci-static` mirrors `static`; `make ci` runs static + lint-test + the suites-host job's
 # tests + supply-chain + plugins-static, while `make suites`, `make ci-otel`, `make postgres-test` and
 # `make plugins-e2e` cover the rest; the SDK world builds are lint-test-only):
-#   classify       arc-light   decides `heavy`: manual runs and pushes to other refs are always heavy, a push to main is
+#   classify       arc-light   decides `heavy`: manual and scheduled runs and pushes to other refs are always heavy, a push to main is
 #                              heavy unless last-green..HEAD is docs-only, where last-green is the head_sha
 #                              of the newest successful main push run (scripts/ci/last-green-main.sh,
 #                              restact#675; no such run, or one that is not an ancestor of HEAD, is heavy), a DRAFT PR is never
@@ -85,6 +85,10 @@ on:
     # ready_for_review: a draft PR runs only the light jobs; the heavy ones start when it is marked
     # ready. Not `labeled`: label churn would cancel a running heavy run (cancel-in-progress).
     types: [opened, synchronize, reopened, ready_for_review]
+  # The clean nightly run: no cache restore or save (concurrency below). 06:17 UTC, off the hour and
+  # well after nightly.yml's 04:41, so the two never queue for runners together.
+  schedule:
+    - cron: '17 6 * * *'
   workflow_dispatch:
     inputs:
       lanes:
@@ -103,9 +107,10 @@ permissions:
 # restores. A burst of merges still costs one run at a time, because the group holds one running
 # and one pending run, and the newest push replaces the pending one. The docs-only skip for main
 # classifies diffs against the last SUCCESSFUL main run, so a replaced run's code is covered by
-# the next run that completes (restact#675).
+# the next run that completes (restact#675). A scheduled run (github.ref is main too) has its own group, so it
+# neither cancels nor is cancelled by a push to main.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'schedule' && 'schedule' || github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
@@ -391,7 +396,7 @@ jobs:
           persist-credentials: false
       # restact#367b: PR runs build in a persistent checkout on a host volume so cargo is incremental.
       # Rulings: main and workflow_dispatch never use the volume (they keep rust-cache exactly as
-      # before); there is no extra scheduled run; the weekly wipe (--weekly-wipe, here only) makes the
+      # before); the weekly wipe (--weekly-wipe, here only) makes the
       # next PR run fully cold; the ADR-0119 compile cache (~/.cache/restactd) never persists, and the
       # script fails the job if one exists. Dependabot PRs stay on rust-cache (a third-party writer).
       # Repository variable RESTACT_CI_WORKDIR=off is the kill switch. Any attach failure falls back
@@ -417,7 +422,7 @@ jobs:
       # cache-workspace-crates: false): each workspace's own crates, the runners included, are
       # recompiled every run, and cargo's fingerprints cover changed sources.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: steps.ws.outputs.mode != 'volume'
+        if: steps.ws.outputs.mode != 'volume' && github.event_name != 'schedule'
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: |
@@ -557,7 +562,7 @@ jobs:
         run: scripts/ci/cpu-probe.sh start
       - uses: ./.github/actions/rust-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: steps.ws.outputs.mode != 'volume'
+        if: steps.ws.outputs.mode != 'volume' && github.event_name != 'schedule'
         with:
           shared-key: lint-test
           save-if: false
@@ -617,7 +622,7 @@ jobs:
       # Each suites job has its own entry, since suites-lanes also builds the CLI and the conformance runner. Main alone
       # saves (see lint-test's rust-cache step); at 1.3-1.5 GB an entry, a generation still fits the 10 GB cap.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: steps.ws.outputs.mode != 'volume'
+        if: steps.ws.outputs.mode != 'volume' && github.event_name != 'schedule'
         with:
           shared-key: suites-host
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -729,7 +734,7 @@ jobs:
       - uses: ./.github/actions/rust-toolchain
       # Its own entry, saved from main only; see suites-host's rust-cache step.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: steps.ws.outputs.mode != 'volume'
+        if: steps.ws.outputs.mode != 'volume' && github.event_name != 'schedule'
         with:
           shared-key: suites-lanes
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -969,7 +974,7 @@ jobs:
       # main-only save: see lint-test's rust-cache step
       # extra workspaces: see lint-test's rust-cache step
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: steps.ws.outputs.mode != 'volume'
+        if: steps.ws.outputs.mode != 'volume' && github.event_name != 'schedule'
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: |
@@ -1148,7 +1153,7 @@ jobs:
       # main-only save: see lint-test's rust-cache step
       # extra workspaces: see lint-test's rust-cache step
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: steps.ws.outputs.mode != 'volume'
+        if: steps.ws.outputs.mode != 'volume' && github.event_name != 'schedule'
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: |
@@ -1210,7 +1215,7 @@ jobs:
       - uses: ./.github/actions/rust-toolchain
       # main-only save: see lint-test's rust-cache step
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: steps.ws.outputs.mode != 'volume'
+        if: steps.ws.outputs.mode != 'volume' && github.event_name != 'schedule'
         with:
           shared-key: wasm-runner
           save-if: ${{ github.ref == 'refs/heads/main' }}
