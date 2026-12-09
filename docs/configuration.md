@@ -588,7 +588,8 @@ The threat model is **untrusted, possibly malicious uploads from day one**. The 
   surface, so it stays off unless the site is explicitly enabled. It never serves `spec/`:
   `/spec/…` answers `404`. A symlink that resolves outside the directory it was requested
   under answers `404` too, as does any of those directories when it resolves outside the
-  working directory or to the working directory itself.
+  working directory or to the working directory itself. It never serves or lists `target/` build output
+  or a dot-file or dot-directory, by name or through a symlink.
 - **Resource limits.** Epoch (wall-clock → `504`), fuel (CPU → `429`), memory (`507`) on every
   invocation, on both executor backends. The wall is checked at epoch ticks (10 ms) while guest code runs, so a
   verb can run one tick plus scheduling delay past it, and past that for as long as a host call already running at
