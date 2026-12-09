@@ -572,9 +572,9 @@ fn compile_child_gets_only_stdio(env: &[(&str, &str)], confined: bool) {
     full.extend_from_slice(env);
     let h = boot_holding(d.path(), &runner, &full, true, Some(&held));
     h.wait_for_marker(BOOT_COMPILES_DONE);
-    // The marker sits after the boot's compile children, so those lines are already logged (the cache is empty, so
-    // the runners compiled in a child) and a line after it can only be the deploy's.
-    assert!(!h.fds_lines_before(BOOT_COMPILES_DONE, COMPILE_FDS).is_empty(), "no boot compile child printed `{COMPILE_FDS}` before the marker (did the marker move above the runner compile?): {}", h.stderr());
+    // The marker sits after the boot's compile children (the ceiling probes and the runner compiles), so their lines
+    // are already logged and a line after it can only be the deploy's.
+    assert!(!h.fds_lines_before(BOOT_COMPILES_DONE, COMPILE_FDS).is_empty(), "no boot compile child printed `{COMPILE_FDS}` before the marker: {}", h.stderr());
     assert!(h.fds_lines_after(BOOT_COMPILES_DONE, COMPILE_FDS, 0).is_empty(), "a compile child printed after the marker before any deploy: {}", h.stderr());
     assert_eq!(h.deploy_wasm("tally:wordCount", "function", &wasm), 201, "{}", h.stderr());
     let deploy = h.fds_lines_after(BOOT_COMPILES_DONE, COMPILE_FDS, 1);
