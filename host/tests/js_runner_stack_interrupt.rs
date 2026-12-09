@@ -192,6 +192,7 @@ fn a_trip_inside_prepare_stack_trace_ends_the_call_as_cpu_budget() {
         ("new Error", "function invoke(i){ Error.prepareStackTrace = function (e, s) { return 'x'; }; for (;;) new Error('x'); }"),
         ("throw and catch", "function invoke(i){ Error.prepareStackTrace = function (e, s) { return 'x'; }; for (;;) { try { throw new Error('x'); } catch (e) {} } }"),
         ("a hook that never returns", "function invoke(i){ Error.prepareStackTrace = function () { for (;;) {} }; for (;;) new Error('x'); }"),
+        ("a capture target's trap", "function invoke(i){ var p = new Proxy({}, { defineProperty() { for (;;) {} } }); for (;;) Error.captureStackTrace(p); }"),
         ("a limit that never returns", "function invoke(i){ Error.stackTraceLimit = { valueOf() { for (;;) {} } }; for (;;) new Error('x'); }"),
     ];
     let bad: Vec<String> = cells

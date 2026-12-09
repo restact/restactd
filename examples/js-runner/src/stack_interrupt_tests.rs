@@ -568,3 +568,12 @@ fn an_ordinary_error_from_prepare_stack_trace_stays_catchable() {
         try { throw new TypeError('own'); } catch (e) { return e.name + ':' + e.message; } }";
     assert_eq!(answer(script, MIN_SCRIPT_HEAP_BYTES, Some(TICKS)), "ok:TypeError:own");
 }
+
+/// Error.captureStackTrace installs the trace on its target with a define, and a Proxy target runs its defineProperty trap there:
+/// the trip raised in the trap is kept too.
+#[test]
+fn a_trip_inside_a_capture_target_trap_ends_the_call_as_cpu_budget() {
+    let script = "function invoke(i){ var p = new Proxy({}, { defineProperty() { for (;;) {} } }); for (;;) Error.captureStackTrace(p); }";
+    let got = answer(script, MIN_SCRIPT_HEAP_BYTES, Some(TICKS));
+    assert!(cpu_budget(&got), "want cpu-budget, got {got}");
+}
