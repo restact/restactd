@@ -814,6 +814,14 @@ mod tests {
         }
     }
 
+    /// `exec` holds what a verb policy write over HTTP accepts (`PUT :policy`), which refuses `prop:`: a verb policy has
+    /// no instance to resolve it against.
+    #[test]
+    fn exec_refuses_a_prop_matcher_as_a_verb_policy_write_does() {
+        let e = refused_entry(json!({ "verb": "p:a", "module": "ok.js", "exec": "prop:owner" }));
+        assert!(e.contains("exec"), "{e}");
+    }
+
     #[test]
     fn manifest_shape_is_strict() {
         for (what, text) in [
@@ -923,6 +931,9 @@ mod tests {
                 assert!(matches!(root.read(esc, 100), Err(ReadFailure::Refused(_)) | Err(ReadFailure::Missing)), "{confine:?} {esc}");
             }
             assert!(root.read("abs", 100).is_err(), "{confine:?}");
+            // A '..' symlink to a file that exists outside the root: refused, not merely absent.
+            let via_parent = format!("up/{}/secret", outside.path().file_name().unwrap().to_string_lossy());
+            assert!(matches!(root.read(&via_parent, 100), Err(ReadFailure::Refused(_))), "{confine:?} {via_parent}");
             assert_eq!(root.read("absent", 100), Err(ReadFailure::Missing), "{confine:?}");
             assert_eq!(root.read("real/body.txt", 3), Err(ReadFailure::TooLarge(3)), "{confine:?}");
             assert!(matches!(root.read("real", 100), Err(ReadFailure::Refused(_))), "a directory is not read, {confine:?}");
