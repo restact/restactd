@@ -348,6 +348,17 @@ otel-tests-test: ## Self-test of scripts/ci/otel-tests.sh's integration-binary s
 check-lanes: ## Self-test of the suite-lane manifest scripts/ci/lanes.txt: every black-box suite placed once, fixed-port and shared-binary suites in lane C, port blocks disjoint
 	./scripts/ci/test-lanes.sh
 
+.PHONY: cpu-probe-test
+cpu-probe-test: ## Self-test of scripts/ci/cpu-probe.sh on a VM (fake /proc, a cgroup root with no cpu.max): CPU model, steal, iowait, load, image and tool versions; the cgroup fields stay where the files exist
+	./scripts/ci/test-cpu-probe.sh
+
+.PHONY: check-bare-wait check-bare-wait-selftest
+check-bare-wait: ## Fail on a bare `wait` (no pid) or a background job in $(...) with no explicit wait on its pid, in the tracked shell scripts
+	./scripts/ci/check-bare-wait.sh
+
+check-bare-wait-selftest: ## Selftest of check-bare-wait: each bare form in testdata/bare-wait fires at its line; waits on pids, comments and look-alike names do not
+	./scripts/ci/test-check-bare-wait.sh
+
 .PHONY: ci-classify-test
 ci-classify-test: ## Self-test of scripts/ci/classify-changes.sh (docs-only skip) and classify-jobs.sh + the draft flag and pr-draft.sh
 	./scripts/ci/test-classify-changes.sh
@@ -377,7 +388,7 @@ image-release-mode-test: ## Release mode of the image scripts: scratch fixture i
 
 # The static gates, shared by ci-static and ci so the two lists cannot drift. adr-check stays out:
 # both targets run it LAST, so an ADR typo never hides clippy or test results.
-STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test check-lanes otel-tests-test ci-workdir-test bootstrap-test image-check-test quickjs-watch-selftest check-quickjs-vendor check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-image-pins-resolve-test check-playwright-image-test check-no-apt-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test workflow-lint check-runner-routing check-static-gates release-static check-host-wit check-host-wit-selftest check-seeded-docs check-seeded-docs-selftest check-internal-refs check-internal-refs-selftest check-make-help check-mktemp check-mktemp-selftest check-tmp-leaks check-loopback-publish check-loopback-publish-selftest check-release-gate check-calibration-inputs check-calibration-inputs-selftest check-suite-run-dirs check-suite-run-dirs-selftest run-dir-selftest check-wallclock-elapsed check-wallclock-elapsed-selftest check-confinement-default check-confinement-default-selftest
+STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test check-lanes otel-tests-test ci-workdir-test bootstrap-test image-check-test quickjs-watch-selftest check-quickjs-vendor check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-image-pins-resolve-test check-playwright-image-test check-no-apt-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test workflow-lint check-runner-routing check-static-gates release-static check-host-wit check-host-wit-selftest check-seeded-docs check-seeded-docs-selftest check-internal-refs check-internal-refs-selftest check-make-help check-mktemp check-mktemp-selftest check-tmp-leaks check-bare-wait check-bare-wait-selftest cpu-probe-test check-loopback-publish check-loopback-publish-selftest check-release-gate check-calibration-inputs check-calibration-inputs-selftest check-suite-run-dirs check-suite-run-dirs-selftest run-dir-selftest check-wallclock-elapsed check-wallclock-elapsed-selftest check-confinement-default check-confinement-default-selftest
 
 .PHONY: workflow-lint check-runner-routing check-static-gates
 check-runner-routing: ## Self-test of the runner-routing guard, then the guard: no PR-reachable job can land on a self-hosted runner for a fork or public-repo PR
@@ -386,7 +397,7 @@ check-runner-routing: ## Self-test of the runner-routing guard, then the guard: 
 .PHONY: ci-result-test check-ci-jobs
 ci-result-test: ## Self-test of scripts/ci/ci-result.sh, the final suites job's verdict over the needs context
 	bash scripts/ci/test-ci-result.sh
-check-ci-jobs: ## Self-test of the ci.yml job-graph guard, then the guard: suites is the verdict over gate, suites-host and suites-lanes; nothing waits on lint-test
+check-ci-jobs: ## Self-test of the ci.yml job-graph guard, then the guard: suites is the verdict over gate, suites-host and suites-lanes; nothing waits on lint-test; every workflow and composite action keeps its network retries
 	python3 -I scripts/ci/check-ci-jobs.py --selftest
 	python3 -I scripts/ci/check-ci-jobs.py
 STATIC_GATES += ci-result-test check-ci-jobs

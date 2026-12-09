@@ -429,6 +429,19 @@ deployed. Names are case-sensitive (`Kind` is unknown) and are matched after per
 caller that is not authenticated on a host that requires it gets `401` first. `PUT :verb/code` takes no
 query parameters, so any there is refused the same way.
 
+A route that a native verb (one the embedding program registered in Rust) provides is not writable.
+`POST /v1/modules`, `PUT …/code`, `DELETE …/code`, `PUT …/policy`, `PUT …/props` and `POST …/rollback` at the native's own route answer `403`
+`forbidden` with the detail `the verb at this route is provided by the server and cannot be written`, before the media
+type, the body or any stored state is read, whatever the native's policy says. `POST /v1/modules`, `PUT …/code`, `POST …/rollback` and `PUT …/policy`
+at a route that would win over a native on some path (a deeper pattern, or one of the same depth with a literal
+where the native has `{id}`, for the same verb name), where the write would create the definition, answer `403`
+`forbidden` with `a server-provided verb covers this route`, unless the embedder registered that native with
+`Shadow::Allow` (see [Embed restactd in a Rust app](building-applications.md)). Neither detail names a native route. A
+removal, or a policy or props write on a definition that already exists at a shadowing route, is never refused as a
+shadow. At a native's own route the native is the definition: a record stored there before the native was registered
+is neither resolved nor listed, and these writes cannot reach it. An anonymous caller on a host that requires
+authentication gets `401` first.
+
 All of a deploy's metadata travels in the query string, so a deploy whose schemas, `description` and
 `calls` push the request target past 64 KiB once encoded is refused `414` even when each field is within
 its own limit; shorten them. A proxy in front may allow far less: nginx accepts an 8 KiB request line by
@@ -718,8 +731,8 @@ whether or not it changed anything, and after a reown it is `false` for the new 
 the anonymous caller, even on an open host. For a delegated token it is the grant's subject's answer. It is on every
 entry, not inside `verb`, so `:verb/meta`, `/openapi.json` and `$verbs` do not carry it. It names no principal
 and grants nothing: it is advice for a client choosing whether to scope another principal's code, and the host consults it
-for no decision. A route with a native default and an upload lists once, as the upload that runs; the shadowed native
-default is not listed, so a caller the upload refuses sees no entry for the route. The `/mcp` facet's `list_verbs` returns
+for no decision. A route that holds a native and a stored upload at the same key lists once, as the native; the
+dormant upload is not listed. The `/mcp` facet's `list_verbs` returns
 the same entries.
 
 A client acts on `true` only when it resolves the request path over the listed routes and exactly one entry carries it,

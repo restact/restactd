@@ -102,14 +102,14 @@ ev() { local want="$1"; shift; local got; got="$(cd "$T" && "$here/classify-even
   if [ "$got" = "heavy=$want" ]; then echo "ok   event heavy=$want <- $*"; else echo "FAIL event want $want got '$got' <- $*"; fail=1; fi; }
 ev true  push "$base" "$docs"
 ev true  workflow_dispatch "" ""
-ev true  pull_request "" ""
-ev false pull_request "$base" "$docs"
-ev true  pull_request "$base" "$code"
-ev true  pull_request deadbeefdeadbeef "$docs"
+ev true  pull_request "" "" "" "" main
+ev false pull_request "$base" "$docs" "" "" main
+ev true  pull_request "$base" "$code" "" "" main
+ev true  pull_request deadbeefdeadbeef "$docs" "" "" main
 ( cd "$T" && git checkout -q -b rel "$base" && mkdir -p scripts/release .github/workflows \
   && echo p >scripts/release/preflight.sh && echo w >.github/workflows/release.yml && git add -A && git commit -qm release ) >/dev/null
 rel="$(git -C "$T" rev-parse HEAD)"
-ev false pull_request "$base" "$rel"   # a commit touching only release tooling skips the heavy gates
+ev false pull_request "$base" "$rel" "" "" main   # a commit touching only release tooling skips the heavy gates
 # restact#675: a push to refs/heads/main is classified over last-green..HEAD (5th argument = ref).
 M=refs/heads/main
 ev false push "$base" "$docs" "" "$M"

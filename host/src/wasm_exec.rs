@@ -79,10 +79,11 @@ mod pre_cache;
 mod native;
 
 pub use native::{NativeCtx, SubjectForm};
+pub(crate) use native::on_blocking_pool;
 // `NativeVerbSpec` is part of the embedding API (Phase 3 `HostBuilder`); the bin does
 // not construct one yet, so its re-export is allowed-unused until then.
 #[allow(unused_imports)]
-pub use native::NativeVerbSpec;
+pub use native::{NativeVerbSpec, Shadow};
 pub use types::*;
 // ADR-0095 amendment §8's budget plane (`budget.rs`) drives its two-writer
 // CAS discipline directly over `ExecCtx::write_object_props_pre` (it only ever holds

@@ -135,8 +135,8 @@ builder = builder.register_native_verb("ctr/{id}:bump", spec, handler);
 
 [`NativeVerbSpec`](../host/src/wasm_exec/native.rs) carries everything a deployed verb would:
 `kind`, `policy`, `produces`, `data_properties`, `runs_as_owner`, `limits`, `imports`, `allowed_calls`,
-and the capability grants (`granted_data` / `granted_compose` / `granted_event` / `granted_llm`, plus
-`invoker_grant` for `invoker()`). The grants are deny-by-default: a verb that
+the capability grants (`granted_data` / `granted_compose` / `granted_event` / `granted_llm`, plus
+`invoker_grant` for `invoker()`), and `shadow` (`Shadow::Deny` by default; see below). The grants are deny-by-default: a verb that
 doesn't set `granted_data` provably can't reach object data, same as an uploaded verb whose world
 doesn't import `object`.
 
@@ -161,16 +161,32 @@ identical capability cores so native and wasm behavior match:
 | `block_on(future)` | drive an `async` future to completion (e.g. an outbound HTTP call) from the synchronous handler |
 | `object_path()` | the bound object's path (for accessor verbs) |
 
-Native verbs are defaults registered by the embedder. An uploaded verb at the same `(object, verb)` key
-takes precedence over the native, and removing the upload brings the native back. Precedence compares
-the route patterns first, so an upload at a more specific pattern outranks a native at a less specific
-one, and a native at a more specific pattern outranks an upload at a less specific one. This lets a
-platform ship a built-in such as `timeline:rank` that each user can replace on their own object.
+Native verbs are defaults registered by the embedder, and an upload can never write one's own route: a
+`POST /v1/modules`, `PUT :verb/code`, `DELETE :verb/code`, `PUT :verb/policy`, `PUT :verb/props` or `POST :verb/rollback`
+at the native's exact `(object, verb)` key is `403`, whatever the native's policy. Precedence compares the route patterns first, so
+an upload at a more specific pattern (a deeper one, or one of the same depth with a literal where the native has
+`{id}`) outranks the native on the paths it matches, and a native at a more specific pattern outranks an upload
+at a less specific one. That more specific upload is refused `403` by default, so a built-in cannot be displaced
+by whoever can deploy. To let each user replace a built-in such as `timeline:rank` on their own object, register
+it with `.shadow(Shadow::Allow)`:
 
-Who may upload follows the usual deploy rules: under `strict` binding, the object's owner, who must also be allowed to write it. At the
-native's exact key the native's own write policy also applies. A native registered with
-`Policy::default_for("anonymous")`, as the examples are, admits no named user there on an authenticated
-host.
+```rust
+use restactd::Shadow;
+
+let spec = NativeVerbSpec::new(VerbKind::Function, Policy::default_for("anonymous")).shadow(Shadow::Allow);
+builder = builder.register_native_verb("timeline/{id}:rank", spec, handler);
+```
+
+With `Shadow::Allow` the more specific upload is admitted under every other deploy rule and wins where resolution
+says, and removing it brings the native back. The opt-in is per native verb. At a native's own route the native is
+always the definition: a record stored there before the native was registered is never resolved, listed or served,
+and no verb-management write reaches it. The properties it declared keep their access rules. It answers again if the
+host stops registering the native. An operator reset wipes it with the rest of the stored state and leaves the natives
+registered. A definition stored at a more specific route that already wins over a `Shadow::Deny` native keeps
+winning, and its owner can remove it but not replace it. List the verb names an application relies on before
+registering a native verb under one of them with the default.
+
+Who may upload a more specific route follows the usual deploy rules: under `strict` binding, the object's owner, who must also be allowed to write it.
 
 ### Custom routes
 

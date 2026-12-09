@@ -339,6 +339,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_management_http_verb = restactd.host.management -> restactd.host.http_verb "uses" "" "Minor"
         r_management_lib = restactd.host.management -> restactd.host.lib "uses" "" "Minor"
         r_management_policy = restactd.host.management -> restactd.host.policy "uses" "" "Minor"
+        r_management_registry = restactd.host.management -> restactd.host.registry "uses" "" "Minor"
         r_management_wasm_exec = restactd.host.management -> restactd.host.wasm_exec "uses"
         r_management_write_rules = restactd.host.management -> restactd.host.write_rules "uses" "" "Minor"
         r_mcp_facet_app_state = restactd.host.mcp_facet -> restactd.host.app_state "uses" "" "Minor"
@@ -725,6 +726,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_executors_store
             exclude r_management_http_verb
             exclude r_management_policy
+            exclude r_management_registry
             exclude r_pg_auth
             exclude r_pg_http_verb
             exclude r_pg_quota

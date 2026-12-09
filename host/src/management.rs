@@ -8,6 +8,7 @@
 use super::*;
 
 use crate::discovery::verb_descriptor_json;
+use crate::registry::{NativeConflict, NativeWrite};
 use crate::policy::{render_subjects, Subject};
 use crate::write_rules::{
     canonical_call_entry, check_canonical_route, check_description_len, check_produces_len, check_produces_media, non_canonical_object_path,
@@ -1064,6 +1065,13 @@ async fn upload_module_inner(
     if let Err(r) = rules.check_route_len(&p.verb) {
         return r.into_response();
     }
+    // ADR-0052 sub-decision 2: after the route is parsed and before every other parameter and the body. A
+    // root-scope route the caller may not deploy is answered by the root-scope gate instead.
+    if let Some(conflict) = state.exec.native_write_conflict(&p.verb, NativeWrite::Define) {
+        if root_scope_gate(&state, &principal, deleg.is_some(), &p.verb).is_none() {
+            return native_write_refusal(conflict, &p.verb);
+        }
+    }
     let Ok(call_entries) = declared_call_entries(raw_query.as_deref()) else {
         return problem(StatusCode::BAD_REQUEST, "invalid-input", "calls is not valid UTF-8".to_string(), &p.verb);
     };
@@ -1372,8 +1380,8 @@ async fn upload_module_inner(
         {
             return Err(GateOrDeploy::Gate { status, code, detail });
         }
-        // ADR-0060 D1: a route already registered at this EXACT key (uploaded or a
-        // native default) is a REPLACEMENT — the same operation `PUT :verb/code`
+        // ADR-0060 D1: a route already registered at this EXACT key (an upload; a native's key was
+        // refused above) is a REPLACEMENT — the same operation `PUT :verb/code`
         // performs through a different interface — and must satisfy that
         // registration's own `write` policy. A fresh exact key (no registration)
         // is unaffected: first-deployer-owns, exactly as today. This is an
@@ -1474,7 +1482,7 @@ async fn upload_module_inner(
                 opts.policy = reg.policy.clone();
             } else {
                 // ADR-0108 D3: an owner replacement KEEPS the registration's
-                // policy (a native default counts); `exec`, when given,
+                // policy; `exec`, when given,
                 // replaces `execute` and nothing else.
                 opts.policy = reg.policy.clone();
                 if let Some(s) = &exec_override {
@@ -1726,6 +1734,47 @@ fn resolve_verify(
         warnings.extend(checked);
     }
     Ok(warnings)
+}
+
+const NATIVE_KEY_DETAIL: &str = "the verb at this route is provided by the server and cannot be written";
+const NATIVE_SHADOW_DETAIL: &str = "a server-provided verb covers this route";
+
+/// ADR-0052 sub-decision 2: a write at a native verb's own route is refused 403 whatever the native's `shadow`,
+/// as is a definition that would win over a `Shadow::Deny` native. The fixed details name no native route. The
+/// callers have already refused an anonymous caller on an auth host.
+fn native_write_refusal(conflict: NativeConflict, route: &str) -> Response {
+    let detail = match conflict {
+        NativeConflict::Key => NATIVE_KEY_DETAIL,
+        NativeConflict::Shadow => NATIVE_SHADOW_DETAIL,
+    };
+    problem(StatusCode::FORBIDDEN, "forbidden", detail.into(), route)
+}
+
+/// The kind of native-verb conflict a verb-property write can have, or `None` for a method and property that
+/// write no definition.
+fn native_write_kind(prop: &str, method: &Method) -> Option<NativeWrite> {
+    match (prop, method) {
+        ("code", &Method::PUT) | ("rollback", &Method::POST) => Some(NativeWrite::Define),
+        ("policy", &Method::PUT) => Some(NativeWrite::Policy),
+        ("code", &Method::DELETE) | ("props", &Method::PUT) => Some(NativeWrite::Edit),
+        _ => None,
+    }
+}
+
+/// The refusal for a verb-property write at a native route. It runs in `handle_v1` before any in-flight slot,
+/// compile, permit or store read, so it spends no quota; it reads the route and the registry only. It yields
+/// to the gates that depend on the route and the credential alone (spelling, length, root scope), which answer
+/// the request themselves. `None` when no native conflicts.
+pub(crate) fn native_property_refusal(state: &AppState, principal: &Principal, delegated: bool, route: &str, prop: &str, method: &Method) -> Option<Response> {
+    let kind = native_write_kind(prop, method)?;
+    let conflict = state.exec.native_write_conflict(route, kind)?;
+    if non_canonical_object_path(route)
+        || (matches!(prop, "code" | "policy") && *method == Method::PUT && route_too_long(state, route).is_some())
+        || (kind == NativeWrite::Define && root_scope_gate(state, principal, delegated, route).is_some())
+    {
+        return None;
+    }
+    Some(native_write_refusal(conflict, route))
 }
 
 /// The verb-property management plane (Milestone F-1): code (GET/PUT/DELETE),
@@ -2004,6 +2053,7 @@ fn plan_gates(
         || (principal.is_anonymous() && state.auth_configured())
         || parse_if_match(headers).is_err()
         || (!policy_write && root_scope_gate(state, principal, delegated, route).is_some())
+        || state.exec.native_write_conflict(route, if policy_write { NativeWrite::Policy } else { NativeWrite::Define }).is_some()
         || state.exec.quota_exceeded(principal.label()).is_some()
     {
         return Free::Skip;
@@ -2063,6 +2113,7 @@ fn replace_hint(
         || (principal.is_anonymous() && state.auth_configured())
         || parse_if_match(headers).is_err()
         || root_scope_gate(state, principal, delegated, route).is_some()
+        || state.exec.native_write_conflict(route, NativeWrite::Define).is_some()
         || state.exec.quota_exceeded(principal.label()).is_some()
     {
         return None;

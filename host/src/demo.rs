@@ -151,6 +151,8 @@ pub(crate) fn configure_host() -> HostBuilder {
             policy::Policy::default_for("anonymous"),
         );
         cspec.granted_data = true;
+        // Black-box suites deploy their own verbs at `ctr/1:bump` to run over this native.
+        cspec.shadow = wasm_exec::Shadow::Allow;
         b = b.register_native_verb("ctr/{id}:bump", cspec, bump);
 
         // A native ACTION pair for the wall tests (restactd#1407): `late/{id}:act` sleeps, then performs one effect

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Guard: the job graph of .github/workflows/ci.yml. Usage: check-ci-jobs.py [WORKFLOW_FILE] | --selftest.
+"""Guard: the job graph of .github/workflows/ci.yml. Usage: check-ci-jobs.py [WORKFLOW_FILE] | --selftest (no argument: ci.yml, then every other workflow, the composite actions and the Makefile).
 Exit 1 on a finding.
 
 Rules (rules only, no exact timeouts, so a re-tune does not touch this file):
@@ -17,6 +17,10 @@ Rules (rules only, no exact timeouts, so a re-tune does not touch this file):
   * suites-lanes' job and lanes-step timeouts follow the lane count (a serial run is the slow branch) and the
     step stays at least 5 minutes under the job in both branches;
   * static, plugins-static and supply-chain do not wait on classify;
+  * static runs the bare-wait and cpu-probe guards, and the Makefile's STATIC_GATES lists them;
+  * every workflow that runs cargo sets CARGO_NET_RETRY to 10 at workflow level and nothing lowers it; every curl in a
+    run block (workflows and composite actions) retries (--retry N>0, --retry-all-errors, --retry-delay) and writes
+    with -o/-O; nothing overrides apt's Acquire::Retries (the hosted image sets it);
   * every job has a timeout, and every needs entry names a job.
 """
 import copy, pathlib, re, sys
@@ -28,10 +32,17 @@ HEAVY = ("suites-host", "suites-lanes", "postgres", "otel", "wasm-runner")
 SUITES = ("suites-host", "suites-lanes")
 GUEST_BUILDS = ("scripts/build-js-runner.sh", "scripts/build-examples.sh", "scripts/build-py-runner.sh")
 UNGATED = ("static", "plugins-static", "supply-chain")
+BASE_REF_EXPR = "${{ github.event.pull_request.base.ref }}"
 VERDICT_RUN = 'scripts/ci/ci-result.sh "$NEEDS"'
 GATE_CLIPPY = "cargo clippy --workspace --all-targets -- -D warnings"
 # Any || on a key step could swallow its failure (|| true, || echo ok); they need none.
 NEVER_FAIL = re.compile(r"\|\||;\s*(?:true|:)\s*(?:$|;)|\bset\s+\+e\b", re.M)
+RETRY_GATES = ("check-bare-wait", "check-bare-wait-selftest", "cpu-probe-test")
+# --retry needs a nonzero count; --retry-all-errors with a pipe or redirect repeats bytes, so a write flag is required too.
+CURL_FLAGS = {"--retry": r"--retry\s+[1-9]\d*(?![\w.-])", "--retry-all-errors": r"--retry-all-errors(?![\w-])",
+              "--retry-delay": r"--retry-delay\s+\d+(?![\w.-])"}
+CURL_OUT = re.compile(r"(?<![\w-])(-[A-Za-z]*[oO]|--output|--remote-name)(?![\w-])")
+CARGO_ACTIONS = re.compile(r"\./\.github/actions/(rust-toolchain|release-build)\b")
 LANES_TIMEOUT = re.compile(r"^\$\{\{\s*(.+?)\s*==\s*'1'\s*&&\s*(\d+)\s*\|\|\s*(\d+)\s*\}\}$")
 
 
@@ -75,9 +86,63 @@ def lanes_timeout(v):
     return (re.sub(r"\s+", "", m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
 
 
-def check(wf):
+def code_of(line):
+    """A shell line without its comment: a # starts one only at the start or after whitespace, so ${#x} stays."""
+    return re.split(r"(?:^|(?<=\s))#", line, maxsplit=1)[0]
+
+
+def runs_cargo(wf):
+    for j in (wf.get("jobs") or {}).values():
+        for st in steps_of(j):
+            if CARGO_ACTIONS.search(str(st.get("uses", ""))):
+                return True
+            if any(re.search(r"\bcargo\b", code_of(l)) for l in str(st.get("run", "")).splitlines()):
+                return True
+    return False
+
+
+def retry_rules(wf, composite=False):
+    """Network retries; applies to every workflow file and composite action (composite: no workflow-level env)."""
     errs = []
+    if not composite and runs_cargo(wf) and str((wf.get("env") or {}).get("CARGO_NET_RETRY")) != "10":
+        errs.append("env: CARGO_NET_RETRY must be 10 at workflow level (the workflow runs cargo)")
+    for where, env in [("workflow", wf.get("env") or {})] + [(f"{n}", j.get("env") or {}) for n, j in (wf.get("jobs") or {}).items()]:
+        if "CARGO_NET_RETRY" in env and str(env["CARGO_NET_RETRY"]) != "10":
+            errs.append(f"{where}: env CARGO_NET_RETRY must stay 10")
+    for n, j in (wf.get("jobs") or {}).items():
+        for st in steps_of(j):
+            if "CARGO_NET_RETRY" in (st.get("env") or {}) and str(st["env"]["CARGO_NET_RETRY"]) != "10":
+                errs.append(f"{n}: a step env sets CARGO_NET_RETRY to something other than 10")
+            text = str(st.get("run", "")).replace("\\\n", " ")
+            for line in text.splitlines():
+                code = code_of(line)
+                if re.search(r"CARGO_NET_RETRY\s*=\s*(?!\"?10\"?(?![\w.]))", code):
+                    errs.append(f"{n}: a run step sets CARGO_NET_RETRY to something other than 10: {code.strip()[:60]}")
+                if re.search(r"(^|[\s;&|(`])curl\s", code):
+                    missing = [f for f, rx in CURL_FLAGS.items() if not re.search(rx, code)]
+                    if missing:
+                        errs.append(f"{n}: curl lacks {' '.join(missing)}: {code.strip()[:60]}")
+                    if not CURL_OUT.search(code):
+                        errs.append(f"{n}: curl must write with -o/-O (a retry would repeat bytes already piped): {code.strip()[:60]}")
+            if re.search(r"Acquire::Retries", text, re.I):
+                errs.append(f"{n}: a run step overrides apt's Acquire::Retries (the hosted image sets it)")
+    return errs
+
+
+def makefile_rules(text):
+    gates = set()
+    for m in re.finditer(r"^STATIC_GATES\s*[:+]?=(.*)$", text, re.M):
+        gates |= set(m.group(1).split())
+    return [f"Makefile: STATIC_GATES must list {g}" for g in RETRY_GATES if g not in gates]
+
+
+def check(wf):
+    errs = retry_rules(wf)
     jobs = wf.get("jobs") or {}
+    stat = "\n".join(code_of(l) for l in run_text(jobs.get("static") or {}).splitlines())
+    for g in RETRY_GATES:
+        if not re.search(r"\bmake\b[^\n]*(?<![\w-])" + re.escape(g) + r"(?![\w-])", stat):
+            errs.append(f"static: must run make {g}")
 
     def job(name):
         if name not in jobs:
@@ -126,6 +191,19 @@ def check(wf):
             errs.append(f"suites: the verdict step's run must be exactly {VERDICT_RUN}")
     if "cargo" in run_text(s) or any("rust-cache" in str(st.get("uses", "")) for st in steps_of(s)):
         errs.append("suites: the verdict job builds nothing (no cargo, no rust-cache)")
+
+    # The base branch reaches the classifier through env, never spliced into the script, and from the base ref: a
+    # ready PR into a base other than main must classify heavy (restactd#2045).
+    cl = steps_running(job("classify"), "scripts/ci/classify-event.sh")
+    if not cl:
+        errs.append("classify: a step must run scripts/ci/classify-event.sh")
+    for st in cl:
+        if str((st.get("env") or {}).get("BASE_REF", "")).strip() != BASE_REF_EXPR:
+            errs.append(f"classify: the classify-event.sh step's env BASE_REF must be exactly {BASE_REF_EXPR}")
+        if '"$BASE_REF"' not in str(st.get("run", "")):
+            errs.append('classify: the classify-event.sh step must pass "$BASE_REF" to the script')
+        if "github.event" in str(st.get("run", "")):
+            errs.append("classify: the classify-event.sh step's run must not inline an event expression (pass it through env)")
 
     g = job("gate")
     if "classify" not in needs_of(g):
@@ -313,6 +391,35 @@ def mutations():
         for t in (w["jobs"]["suites-lanes"], lanes_step(w)):
             t["timeout-minutes"] = re.sub(r"&& (\d+) \|\| (\d+)", r"&& \2 || \1", t["timeout-minutes"])
     def m_main_cancelled(w): w["concurrency"]["cancel-in-progress"] = True
+    def m_gates_gone(w):
+        for st in steps_of(w["jobs"]["static"]):
+            st["run"] = re.sub(r"\s(check-bare-wait-selftest|check-bare-wait|cpu-probe-test)(?![\w-])", "", str(st.get("run", "")))
+    def m_one_gate_gone(w):
+        for st in steps_of(w["jobs"]["static"]):
+            st["run"] = re.sub(r"\scpu-probe-test(?![\w-])", "", str(st.get("run", "")))
+    def m_net_retry_gone(w): (w.get("env") or {}).pop("CARGO_NET_RETRY", None)
+    def m_net_retry_value(w): w.setdefault("env", {})["CARGO_NET_RETRY"] = 3
+    def m_net_retry_job(w): w["jobs"]["static"].setdefault("env", {})["CARGO_NET_RETRY"] = 0
+    def m_net_retry_step(w): w["jobs"]["static"]["steps"][0].setdefault("env", {})["CARGO_NET_RETRY"] = "1"
+    def m_net_retry_export(w): w["jobs"]["static"]["steps"].append({"run": "export CARGO_NET_RETRY=0"})
+    def m_curl_bare(w): w["jobs"]["static"]["steps"].append({"run": "curl -fsSL -o x https://example.invalid/x"})
+    def m_curl_no_delay(w): w["jobs"]["static"]["steps"].append({"run": "curl -fsSL --retry 5 --retry-all-errors -o x \\\n  https://example.invalid/x"})
+    def m_curl_no_all(w): w["jobs"]["static"]["steps"].append({"run": "curl --retry 5 --retry-delay 2 https://example.invalid/x"})
+    def m_curl_retry_zero(w): w["jobs"]["static"]["steps"].append({"run": "curl -fsSL --retry 0 --retry-all-errors --retry-delay 2 -o x https://example.invalid/x"})
+    def m_curl_backtick(w): w["jobs"]["static"]["steps"].append({"run": "v=`curl -fsSL -o x https://example.invalid/x`"})
+    def m_curl_after_hash_brace(w): w["jobs"]["static"]["steps"].append({"run": 'echo "${#x}"; curl -fsSL -o x https://example.invalid/x'})
+    def m_curl_piped(w): w["jobs"]["static"]["steps"].append({"run": "curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 https://example.invalid/x | sh"})
+    def m_apt_lowercase(w): w["jobs"]["static"]["steps"].append({"run": "sudo apt-get -o acquire::retries=3 update"})
+    def m_apt_override(w): w["jobs"]["static"]["steps"].append({"run": "sudo apt-get -o Acquire::Retries=3 update"})
+    def m_base_ref_dropped(w): step_by(w, "classify", "classify-event.sh")["env"].pop("BASE_REF")
+    def m_base_ref_head(w): step_by(w, "classify", "classify-event.sh")["env"]["BASE_REF"] = "${{ github.event.pull_request.head.ref }}"
+    def m_base_ref_inlined(w):
+        st = step_by(w, "classify", "classify-event.sh")
+        st["env"].pop("BASE_REF")
+        st["run"] = st["run"].replace('"$BASE_REF"', BASE_REF_EXPR)
+    def m_base_ref_unpassed(w):
+        st = step_by(w, "classify", "classify-event.sh")
+        st["run"] = st["run"].replace(' "$BASE_REF"', "")
     def m_typo(w): w["jobs"]["wasm-runner"]["needs"] = ["classify", "gat"]
     return sorted((k, v) for k, v in locals().items() if k.startswith("m_") and callable(v))
 
@@ -350,6 +457,51 @@ def selftest():
             print(f"skip {name[2:]} (ci.yml): findings it would add are already present")
         else:
             report(f"{name[2:]} is refused (ci.yml)", False, "no finding")
+    gates = " ".join(RETRY_GATES)
+    report("Makefile rule accepts the full list", not makefile_rules(f"STATIC_GATES := a b\nSTATIC_GATES += {gates}\n"))
+    report("Makefile rule refuses a missing gate", bool(makefile_rules("STATIC_GATES := a cpu-probe-test\n")))
+    report("Makefile rule is not satisfied by a longer name", bool(makefile_rules(f"STATIC_GATES := {gates.replace('cpu-probe-test', 'cpu-probe-test-x')}\n")))
+    return fail | tree_selftest()
+
+
+def scan_tree(root):
+    """Everything outside ci.yml's own graph: the retry rules over the other workflows, and the Makefile."""
+    errs = []
+    for sib in sorted(p for g in ("*.yml", "*.yaml") for p in (root / ".github/workflows").glob(g)):
+        if sib.name != "ci.yml":
+            errs += [f"{sib.name}: {e}" for e in retry_rules(load(sib))]
+    for act in sorted(p for g in ("action.yml", "action.yaml") for p in (root / ".github/actions").glob("*/" + g)):
+        steps = ((load(act) or {}).get("runs") or {}).get("steps")
+        errs += [f"{act.parent.name}: {e}" for e in retry_rules({"jobs": {"action": {"steps": steps}}}, composite=True)]
+    return errs + makefile_rules((root / "Makefile").read_text())
+
+
+def tree_selftest():
+    import tempfile
+    fail = 0
+    gates = "STATIC_GATES := " + " ".join(RETRY_GATES) + "\n"
+    bare = "name: x\non: push\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - run: curl -fsSL -o x https://example.invalid/x\n"
+    cargo = "name: x\non: push\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - run: cargo build\n"
+    action = "name: a\nruns:\n  using: composite\n  steps:\n    - shell: bash\n      run: curl -fsSL -o x https://example.invalid/x\n"
+    cells = (
+        ("a clean tree passes", {}, True),
+        ("a workflow with a bare curl is refused", {".github/workflows/w.yml": bare}, False),
+        ("a .yaml workflow with a bare curl is refused", {".github/workflows/w.yaml": bare}, False),
+        ("a composite action with a bare curl is refused", {".github/actions/a/action.yml": action}, False),
+        ("a workflow that runs cargo without CARGO_NET_RETRY is refused", {".github/workflows/w.yml": cargo}, False),
+        ("a workflow that runs cargo with CARGO_NET_RETRY passes", {".github/workflows/w.yml": cargo.replace("jobs:", "env:\n  CARGO_NET_RETRY: 10\njobs:")}, True),
+    )
+    for label, files, want in cells:
+        with tempfile.TemporaryDirectory(prefix="ci-jobs.", dir=None) as d:
+            root = pathlib.Path(d)
+            (root / ".github/workflows").mkdir(parents=True)
+            (root / "Makefile").write_text(gates)
+            for rel, text in files.items():
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                (root / rel).write_text(text)
+            got = not scan_tree(root)
+        print(("ok   " if got == want else "FAIL ") + label)
+        fail |= got != want
     return fail
 
 
@@ -358,6 +510,8 @@ def main(argv):
         return selftest()
     p = argv[1] if len(argv) > 1 else str(pathlib.Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml")
     errs = check(load(p))
+    if len(argv) <= 1:
+        errs += scan_tree(pathlib.Path(__file__).resolve().parents[2])
     for e in errs:
         print("check-ci-jobs: " + e, file=sys.stderr)
     if not errs:

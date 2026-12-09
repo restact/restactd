@@ -121,6 +121,9 @@ impl Executor for WasmtimeExecutor {
     fn verb_registration_at(&self, route: &str) -> Option<crate::executors::ExactRegistration> {
         WasmtimeExecutor::verb_registration_at(self, route)
     }
+    fn native_write_conflict(&self, route: &str, write: crate::registry::NativeWrite) -> Option<crate::registry::NativeConflict> {
+        WasmtimeExecutor::native_write_conflict(self, route, write)
+    }
     fn verb_code(&self, route: &str) -> Option<(Vec<u8>, String)> {
         WasmtimeExecutor::verb_code(self, route)
     }
