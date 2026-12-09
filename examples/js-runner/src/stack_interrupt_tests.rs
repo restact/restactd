@@ -6,6 +6,7 @@
 //! A stack the engine refuses ends the call as `memory-limit` (ADR-0186); a recursion the fix makes
 //! iterative returns its answer.
 
+use super::refusal_backstop_tests::probe;
 use super::{run_mode, MIN_SCRIPT_HEAP_BYTES, STACK_LIMIT_DETAIL};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -703,4 +704,247 @@ fn an_ordinary_error_in_a_define_or_a_close_keeps_its_answer() {
     for (script, want) in cases {
         assert_eq!(answer(script, MIN_SCRIPT_HEAP_BYTES, Some(TICKS)), want, "{script}");
     }
+}
+
+/// A trip in the stack-trace hook ends the call with no script after it: the cells below leave their marks in the global
+/// `trace`, and a catch clause, a trap or a store that ran after the trip shows as text. `drain` runs the job queue afterwards,
+/// an embedder's way (the runner never does).
+fn nothing_ran_after_the_trip(cells: &[(&str, String)], drain: bool) {
+    let bad: Vec<String> = cells
+        .iter()
+        .filter_map(|(name, script)| {
+            let a = probe(script, MIN_SCRIPT_HEAP_BYTES, Some(TICKS), drain, false);
+            (a != "refused=false tripped=true trace=").then(|| format!("  {name}: {a}"))
+        })
+        .collect();
+    assert!(bad.is_empty(), "want refused=false tripped=true trace= (no script ran after the trip):\n{}", bad.join("\n"));
+}
+
+/// A hook that spins the first time an error of `class` is built, so the trip lands in the hook of exactly that error.
+fn arm_once(class: &str) -> String {
+    format!("var armed = false; Error.prepareStackTrace = function (e, s) {{ if (!armed && e instanceof {class}) {{ armed = true; for (;;) {{}} }} return 'x'; }};")
+}
+
+/// A SuppressedError is built when a second disposer throws, and building it runs the hook. A trip there is not a
+/// `SuppressedError`: the call ends, and the catch clause never sees the interrupt as the `suppressed` field.
+#[test]
+fn a_trip_building_a_suppressed_error_ends_the_call_with_no_catch_run() {
+    let arm = arm_once("SuppressedError");
+    let cells = [
+        (
+            "using, two throwing disposers",
+            format!(
+                "var trace = ''; function invoke(i) {{ {arm} try {{ using a = {{ [Symbol.dispose]() {{ throw 2; }} }}; using b = {{ [Symbol.dispose]() {{ throw 1; }} }}; throw 0; }} catch (e) {{ trace += 'caught:' + (e && e.suppressed && e.suppressed.message); }} return 'r'; }}"
+            ),
+        ),
+        (
+            "using, three throwing disposers",
+            format!(
+                "var trace = ''; function invoke(i) {{ {arm} try {{ using a = {{ [Symbol.dispose]() {{ throw 3; }} }}; using b = {{ [Symbol.dispose]() {{ throw 2; }} }}; using c = {{ [Symbol.dispose]() {{ throw 1; }} }}; }} catch (e) {{ trace += 'caught'; }} return 'r'; }}"
+            ),
+        ),
+        (
+            "DisposableStack, three throwing disposers",
+            format!(
+                "var trace = ''; function invoke(i) {{ {arm} var s = new DisposableStack(); s.defer(function () {{ throw 3; }}); s.defer(function () {{ throw 2; }}); s.defer(function () {{ throw 1; }}); try {{ s.dispose(); }} catch (e) {{ trace += 'caught:' + (e && e.suppressed && e.suppressed.message); }} return 'r'; }}"
+            ),
+        ),
+    ];
+    nothing_ran_after_the_trip(&cells, false);
+}
+
+/// The asynchronous disposal builds its SuppressedError in a job; the trip comes out of the job, and no handler runs.
+#[test]
+fn a_trip_building_a_suppressed_error_in_an_async_disposal_runs_no_handler() {
+    let arm = arm_once("SuppressedError");
+    let cells = [(
+        "AsyncDisposableStack, three throwing disposers",
+        format!(
+            "var trace = ''; function invoke(i) {{ {arm} var s = new AsyncDisposableStack(); s.defer(function () {{ throw 3; }}); s.defer(function () {{ throw 2; }}); s.defer(function () {{ throw 1; }}); s.disposeAsync().catch(function (e) {{ trace += 'caught'; }}); return 'r'; }}"
+        ),
+    )];
+    nothing_ran_after_the_trip(&cells, true);
+}
+
+/// A trip in the hook while the trace is installed on a Proxy or a revoked Proxy: the define does not run (a trap would run
+/// script, and what it throws would replace the trip), and the trip is what the call ends with.
+#[test]
+fn a_trip_before_a_capture_target_define_runs_no_trap_and_no_catch() {
+    let hook = "var armed = false; Error.prepareStackTrace = function (e, s) { if (!armed) { armed = true; for (;;) {} } return 'x'; };";
+    let cells = [
+        (
+            "a revoked Proxy",
+            format!("var trace = ''; function invoke(i) {{ {hook} var r = Proxy.revocable({{}}, {{}}); r.revoke(); try {{ Error.captureStackTrace(r.proxy); }} catch (e) {{ trace += 'caught:' + e.name; }} return 'r'; }}"),
+        ),
+        (
+            "a trap that throws",
+            format!("var trace = ''; function invoke(i) {{ {hook} var p = new Proxy({{}}, {{ defineProperty() {{ trace += 'T'; throw 1; }} }}); try {{ Error.captureStackTrace(p); }} catch (e) {{ trace += 'caught:' + e; }} return 'r'; }}"),
+        ),
+        (
+            "a trap that returns",
+            format!("var trace = ''; function invoke(i) {{ {hook} var p = new Proxy({{}}, {{ defineProperty() {{ trace += 'T'; return true; }} }}); Error.captureStackTrace(p); trace += 'after'; return 'r'; }}"),
+        ),
+        (
+            "a limit coercion that trips, on a revoked Proxy",
+            "var trace = ''; function invoke(i) { var armed = false; Error.stackTraceLimit = { valueOf() { if (!armed) { armed = true; for (;;) {} } return 10; } }; var r = Proxy.revocable({}, {}); r.revoke(); try { Error.captureStackTrace(r.proxy); } catch (e) { trace += 'caught:' + e.name; } return 'r'; }".to_string(),
+        ),
+    ];
+    nothing_ran_after_the_trip(&cells, false);
+}
+
+/// The same trips in a loop end `cpu-budget`, never through the backstop.
+#[test]
+fn a_trip_in_the_hook_under_a_suppressed_error_or_a_capture_define_repeats_as_cpu_budget() {
+    let cells = [
+        (
+            "using, two throwing disposers",
+            "var trace = ''; function invoke(i) { Error.prepareStackTrace = function (e) { if (e instanceof SuppressedError) for (;;) {} return 'x'; }; for (;;) { try { using a = { [Symbol.dispose]() { throw 2; } }; using b = { [Symbol.dispose]() { throw 1; } }; throw 0; } catch (e) { trace = 'caught'; } } }".to_string(),
+        ),
+        (
+            "captureStackTrace on a revoked Proxy",
+            "var trace = ''; function invoke(i) { Error.prepareStackTrace = function () { for (;;) {} }; var r = Proxy.revocable({}, {}); r.revoke(); for (;;) { try { Error.captureStackTrace(r.proxy); } catch (e) { trace = 'caught:' + e.name; } } }".to_string(),
+        ),
+    ];
+    all_answer(&cells, MIN_SCRIPT_HEAP_BYTES, Some(TICKS), &|a| cpu_budget(a), "error:cpu-budget (no backstop)");
+}
+
+/// Controls: with no trip the SuppressedError is built and caught as before, and the define on a Proxy target runs its trap and
+/// answers as before, so the cells above reach the define.
+#[test]
+fn a_suppressed_error_and_a_capture_failure_stay_catchable_without_a_trip() {
+    let cells = [
+        (
+            "using, two throwing disposers",
+            "var trace = ''; function invoke(i) { try { using a = { [Symbol.dispose]() { throw 2; } }; using b = { [Symbol.dispose]() { throw 1; } }; throw 0; } catch (e) { trace += (e instanceof SuppressedError) + ':' + e.error + e.suppressed.error + e.suppressed.suppressed; } return 'r'; }",
+            "refused=false tripped=false trace=true:210",
+        ),
+        (
+            "DisposableStack, three throwing disposers",
+            "var trace = ''; function invoke(i) { var s = new DisposableStack(); s.defer(function () { throw 3; }); s.defer(function () { throw 2; }); s.defer(function () { throw 1; }); try { s.dispose(); } catch (e) { trace += (e instanceof SuppressedError) + ':' + e.error; } return 'r'; }",
+            "refused=false tripped=false trace=true:3",
+        ),
+        (
+            "captureStackTrace on a revoked Proxy",
+            "var trace = ''; function invoke(i) { var r = Proxy.revocable({}, {}); r.revoke(); Error.captureStackTrace(r.proxy); trace += 'ok'; return 'r'; }",
+            "refused=false tripped=false trace=ok",
+        ),
+        (
+            "captureStackTrace on a Proxy whose trap throws",
+            "var trace = ''; function invoke(i) { var p = new Proxy({}, { defineProperty() { trace += 'T'; throw 7; } }); Error.captureStackTrace(p); trace += 'ok'; return 'r'; }",
+            "refused=false tripped=false trace=Tok",
+        ),
+        (
+            "captureStackTrace on a Proxy whose trap returns",
+            "var trace = ''; function invoke(i) { var p = new Proxy({}, { defineProperty() { trace += 'T'; return true; } }); Error.captureStackTrace(p); trace += 'ok'; return 'r'; }",
+            "refused=false tripped=false trace=Tok",
+        ),
+    ];
+    let bad: Vec<String> = cells
+        .iter()
+        .filter_map(|(name, script, want)| {
+            let a = probe(script, MIN_SCRIPT_HEAP_BYTES, Some(TICKS), false, false);
+            (a != *want).then(|| format!("  {name}: {a} (want {want})"))
+        })
+        .collect();
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// A TypeError built in a native frame runs the hook, and a trip there is not a rejection or a thrown value: the call ends.
+/// Each of these takes the TypeError of a wrong receiver.
+#[test]
+fn a_trip_building_the_type_error_of_a_wrong_receiver_ends_the_call() {
+    let arm = arm_once("TypeError");
+    let agp = "var AGP = Object.getPrototypeOf((async function* () {}).prototype);";
+    let cells = [
+        (
+            "an async generator's next",
+            format!("var trace = ''; function invoke(i) {{ {arm} {agp} AGP.next.call({{}}); trace += 'after'; return 'r'; }}"),
+        ),
+        (
+            "an async generator's return",
+            format!("var trace = ''; function invoke(i) {{ {arm} {agp} AGP.return.call({{}}); trace += 'after'; return 'r'; }}"),
+        ),
+        (
+            "an async generator's throw",
+            format!("var trace = ''; function invoke(i) {{ {arm} {agp} AGP.throw.call({{}}); trace += 'after'; return 'r'; }}"),
+        ),
+        (
+            "an AsyncDisposableStack's disposeAsync",
+            format!("var trace = ''; function invoke(i) {{ {arm} AsyncDisposableStack.prototype.disposeAsync.call({{}}); trace += 'after'; return 'r'; }}"),
+        ),
+        (
+            "a DisposableStack's dispose",
+            format!("var trace = ''; function invoke(i) {{ {arm} try {{ DisposableStack.prototype.dispose.call({{}}); }} catch (e) {{ trace += 'caught'; }} trace += 'after'; return 'r'; }}"),
+        ),
+    ];
+    nothing_ran_after_the_trip(&cells, false);
+}
+
+/// The wrong receiver's loop: it ends `cpu-budget`, not at the backstop.
+#[test]
+fn a_wrong_receiver_in_a_loop_under_a_spinning_hook_ends_as_cpu_budget() {
+    let cells = [
+        (
+            "an async generator's next",
+            "var trace = ''; function invoke(i) { Error.prepareStackTrace = function (e) { if (e instanceof TypeError) for (;;) {} return 'x'; }; var AGP = Object.getPrototypeOf((async function* () {}).prototype); for (;;) { AGP.next.call({}); trace = 'after'; } }".to_string(),
+        ),
+        (
+            "an AsyncDisposableStack's disposeAsync",
+            "var trace = ''; function invoke(i) { Error.prepareStackTrace = function (e) { if (e instanceof TypeError) for (;;) {} return 'x'; }; for (;;) { AsyncDisposableStack.prototype.disposeAsync.call({}); trace = 'after'; } }".to_string(),
+        ),
+    ];
+    all_answer(&cells, MIN_SCRIPT_HEAP_BYTES, Some(TICKS), &|a| cpu_budget(a), "error:cpu-budget (no backstop)");
+}
+
+/// Controls: with no trip a wrong receiver is still a TypeError the script sees (a rejection for the async forms).
+#[test]
+fn a_wrong_receiver_is_still_a_type_error_the_script_sees() {
+    let agp = "var AGP = Object.getPrototypeOf((async function* () {}).prototype);";
+    let cells = [
+        (
+            "an async generator's next",
+            format!("var trace = ''; function invoke(i) {{ {agp} AGP.next.call({{}}).catch(function (e) {{ trace += 'r:' + e.name; }}); return 'r'; }}"),
+            true,
+        ),
+        (
+            "an AsyncDisposableStack's disposeAsync",
+            "var trace = ''; function invoke(i) { AsyncDisposableStack.prototype.disposeAsync.call({}).catch(function (e) { trace += 'r:' + e.name; }); return 'r'; }".to_string(),
+            true,
+        ),
+        (
+            "a DisposableStack's dispose",
+            "var trace = ''; function invoke(i) { try { DisposableStack.prototype.dispose.call({}); } catch (e) { trace += 'c:' + e.name; } return 'r'; }".to_string(),
+            false,
+        ),
+    ];
+    let bad: Vec<String> = cells
+        .iter()
+        .filter_map(|(name, script, drain)| {
+            let a = probe(script, MIN_SCRIPT_HEAP_BYTES, Some(TICKS), *drain, false);
+            let want = if *drain { "refused=false tripped=false trace=r:TypeError" } else { "refused=false tripped=false trace=c:TypeError" };
+            (a != want).then(|| format!("  {name}: {a} (want {want})"))
+        })
+        .collect();
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// `return()` on a finished async generator looks up the `constructor` of a promise it is given; a getter that trips there ends the call, and
+/// the error is no rejection. In a loop it ends `cpu-budget`, so the helper does not leave the error pending for the script to
+/// run on.
+#[test]
+fn a_trip_in_the_constructor_lookup_of_a_completed_generators_return_ends_the_call() {
+    let poisoned = "var p = Promise.resolve(1); Object.defineProperty(p, 'constructor', { get() { for (;;) {} } });";
+    let once = format!("var trace = ''; function invoke(i) {{ {poisoned} (async function* () {{}})().return(p); trace += 'after'; return 'r'; }}");
+    nothing_ran_after_the_trip(&[("a getter that spins", once)], false);
+    let looping = [
+        (
+            "a getter that spins",
+            format!("var trace = ''; function invoke(i) {{ {poisoned} for (;;) {{ (async function* () {{}})().return(p); trace = 'after'; }} }}"),
+        ),
+        (
+            "no getter at all",
+            "var trace = ''; function invoke(i) { for (;;) { (async function* () {})().return(1); trace = 'after'; } }".to_string(),
+        ),
+    ];
+    all_answer(&looping, MIN_SCRIPT_HEAP_BYTES, Some(TICKS), &|a| cpu_budget(a), "error:cpu-budget (no backstop)");
 }

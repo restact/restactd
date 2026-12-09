@@ -5,7 +5,8 @@
 //! `finally` could leave undone. The composed-callee cell is the `jie:caller` rows of `scripts/spike-smoke.sh`.
 
 use super::refusal_backstop_tests::{probe, HEAP};
-use super::stack_interrupt_tests::answer;
+use super::stack_interrupt_tests::{all_answer, answer, swallowing_paths};
+use super::MIN_SCRIPT_HEAP_BYTES;
 
 /// `throw new InternalError()` inside try/catch/finally skips both clauses and ends the call `script-error`.
 #[test]
@@ -51,4 +52,37 @@ fn a_forged_runner_code_in_an_internal_errors_message_stays_forged() {
         let got = answer(&script, HEAP, None);
         assert!(got.starts_with("error:invalid-input:"), "{code}: want invalid-input, got {got}");
     }
+}
+
+/// Every site where a builtin catches the error its callee raised: a value shaped like an uncatchable error is still an
+/// ordinary error there. The body runs once, the builtin takes the error as it does any other, and the call answers.
+#[test]
+fn values_shaped_like_an_internal_error_stay_catchable_at_every_swallowing_site() {
+    let forged = [
+        ("a plain object named InternalError", "throw { name: 'InternalError', message: 'interrupted' };"),
+        ("an Error with the InternalError prototype", "throw Object.setPrototypeOf(new Error('x'), InternalError.prototype);"),
+        ("an Error constructed with InternalError as new.target", "throw Reflect.construct(Error, ['x'], InternalError);"),
+        ("a Proxy around an InternalError", "throw new Proxy(new InternalError('x'), {});"),
+        ("a subclass of Error", "class E extends Error {} throw new E('x');"),
+        ("a primitive", "throw 'interrupted';"),
+    ];
+    for (name, throw_it) in forged {
+        let body = format!("ran++; {throw_it}");
+        let cells: Vec<(&str, String)> = swallowing_paths()
+            .into_iter()
+            .map(|(n, s)| (n, format!("var ran = 0; function invoke(i) {{ {} return 'answered:' + ran; }}", s.replace("{B}", &body))))
+            .collect();
+        all_answer(&cells, MIN_SCRIPT_HEAP_BYTES, Some(3), &|a| a == "ok:answered:1", &format!("ok:answered:1 for {name}"));
+    }
+}
+
+/// A real InternalError a script built is uncatchable wherever it is raised, so it ends the call as `script-error` at every
+/// swallowing site and runs no code after it.
+#[test]
+fn a_script_built_internal_error_ends_the_call_as_script_error_at_every_swallowing_site() {
+    let cells: Vec<(&str, String)> = swallowing_paths()
+        .into_iter()
+        .map(|(n, s)| (n, format!("function invoke(i) {{ {} return 'escaped'; }}", s.replace("{B}", "throw new InternalError('x');"))))
+        .collect();
+    all_answer(&cells, MIN_SCRIPT_HEAP_BYTES, Some(3), &|a| a.starts_with("error:script-error:"), "error:script-error");
 }
