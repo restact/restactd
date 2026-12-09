@@ -2,7 +2,7 @@
 //!
 //! Resolves + validates the D2 connector record (`kind:"llm"`, a registered
 //! `provider`, exactly one `secretRefs` entry with NO `splice`), builds the
-//! `anthropic-messages/v1` wire request (`https://github.com/stackumi/restact/blob/main/registries/llm-providers.md`),
+//! `anthropic-messages/v1` wire request (`https://github.com/restact/restact/blob/main/registries/llm-providers.md`),
 //! and sends it THROUGH THE SAME [`crate::egress`] machinery
 //! [`crate::RouteContext::mediated_call`] uses — the D4 credential splice, the
 //! D5 send (resolver/pinning/TLS/redirect refusal), the D6 bounds, the D7.1

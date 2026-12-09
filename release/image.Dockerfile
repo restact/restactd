@@ -47,7 +47,7 @@ ENV HOME=/home/nonroot \
 
 EXPOSE 8080
 
-LABEL org.opencontainers.image.source="https://github.com/stackumi/restactd" \
+LABEL org.opencontainers.image.source="https://github.com/restact/restactd" \
       org.opencontainers.image.version="${RESTACT_RELEASE_VERSION}" \
       org.opencontainers.image.revision="${RESTACT_BUILD_COMMIT}" \
       org.opencontainers.image.licenses="Apache-2.0" \

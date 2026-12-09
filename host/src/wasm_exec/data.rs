@@ -2424,8 +2424,8 @@ impl ExecCtx {
     /// The stateless refusals every binary write meets before any store access, shared by the
     /// data-plane PUT, the embedding API and the verbs' `set-bytes` / `set-bytes-at` (#227): an
     /// unaddressable path, a secrets-mount path, a control character in the type, a type that is
-    /// not one media type, and a value over `RESTACT_MAX_BLOB_BYTES`. Returns the type to store
-    /// (the empty type is `application/octet-stream`).
+    /// not one ASCII media type, and a value over `RESTACT_MAX_BLOB_BYTES`. Returns the type to
+    /// store (the empty type is `application/octet-stream`).
     pub(crate) fn check_blob_input(
         &self,
         path: &str,
@@ -2457,6 +2457,14 @@ impl ExecCtx {
             return Err(InvokeError::Refused {
                 code: "invalid-input".into(),
                 detail: "content type is not a single media type".into(),
+            });
+        }
+        // A type the response cannot carry (a non-ASCII parameter) would be stored, then served as
+        // octet-stream with the type lost, so the write is refused instead.
+        if !content_type.is_ascii() || axum::http::HeaderValue::from_str(content_type).is_err() {
+            return Err(InvokeError::Refused {
+                code: "invalid-input".into(),
+                detail: "content type must be exactly one ASCII media type (type/subtype with optional parameters)".into(),
             });
         }
         let cap = crate::store::max_blob_bytes();

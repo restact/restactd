@@ -208,10 +208,11 @@ say "isolated call cost does not grow with the number of deployed verbs (restact
 # call must also return 200.
 BADF="$(mktemp "${TMPDIR:-/tmp}/isolation-test.XXXXXX")"  # call_ms runs in a subshell, so a failure is recorded in a file
 call_ms() {
-  local t0 t1 c
-  t0=$(date +%s%N); c=$(curl -gs -o /dev/null -w '%{http_code}' -X POST --data-binary 'x' "$B/v1/cc:js"); t1=$(date +%s%N)
+  local out c t
+  # curl's time_total is monotonic, so a wall-clock step cannot skew the sample.
+  out=$(curl -gs -o /dev/null -w '%{http_code} %{time_total}' -X POST --data-binary 'x' "$B/v1/cc:js"); c=${out%% *}; t=${out#* }
   [ "$c" = 200 ] || echo "$c" >> "$BADF"
-  echo $(( (t1 - t0) / 1000000 ))
+  awk -v t="$t" 'BEGIN{printf "%d\n", t*1000}'
 }
 min5() { local m="" v; for _ in 1 2 3 4 5; do v=$(call_ms); { [ -z "$m" ] || [ "$v" -lt "$m" ]; } && m=$v; done; echo "$m"; }
 call_ms >/dev/null  # one call before the baseline

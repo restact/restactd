@@ -15,7 +15,7 @@ ci="${2:-.github/workflows/ci.yml}"
 # here that is no longer in STATIC_GATES is itself an error.
 raw_ok=(
   openapi-validate  # the step installs the pinned requirements and runs openapi/scripts/validate.py
-  js-test           # the step runs `node --test site/play.test.mjs` directly
+  js-test           # the step runs `node --test site/play.test.mjs site/reference.test.mjs` directly
 )
 
 gates=$(make -s --no-print-directory -f "$mk" --eval 'print-static-gates: ; @echo $(STATIC_GATES)' print-static-gates)
