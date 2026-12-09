@@ -1056,7 +1056,7 @@ vote on these.
 
 **C1. The cascade, which reverses ADR-0030's exact-path choice.**
 - **Approve:** a coupled `DELETE /v1/X` removes every definition anchored at X (sec-r1-1(a); draft text
-  ra-r1-7, B17 6–0; tracked as stackumi/restactd#373). It ships as step 1c.
+  ra-r1-7, B17 6–0; tracked as restact/restactd#373). It ships as step 1c.
 - **Decline:** B26 as corrected by A-se-r2-5 (item 7.3), which is also a draft change. B26 passed 5–1,
   and AI objects.
 - **Recommendations.** All six recommend approving.
@@ -1194,7 +1194,7 @@ F2 makes the current text false.
   `ancestor-claim` issue. The related stackumi/stackumi#631 (the plant/hijack issue the ADR cites) is
   open.
 
-**Required before acceptance: the M12 parent-authority issue** on stackumi/restactd (B18, ai-r1-8,
+**Required before acceptance: the M12 parent-authority issue** on restact/restactd (B18, ai-r1-8,
 A-ar-r2-3). It contains:
 - **Labels:** one type label, an `area:*` label and the Program field.
 - **Triggers:**

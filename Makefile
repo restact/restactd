@@ -12,7 +12,7 @@
 
 # PORT is the docker publish address; PORT=0.0.0.0:8080 exposes the container on every interface.
 # ---- Overridable variables (e.g. `make docker-run PORT=127.0.0.1:9090 TAG=v0.1.0`) -----
-IMAGE      ?= ghcr.io/stackumi/restactd
+IMAGE      ?= ghcr.io/restact/restactd
 TAG        ?= dev
 PORT       ?= 127.0.0.1:8080
 DATA_VOL   ?= restact-data
@@ -109,7 +109,7 @@ test-members: ## Unit tests for the workspace members other than restactd (CI's 
 	cargo test --workspace --exclude restactd
 
 .PHONY: host-tests
-host-tests: build-runners build-examples ## restactd's whole suite once, every artifact required (the host-tests step of CI's suites job; ~7 min warm, scripts/ci/host-tests.sh)
+host-tests: build-runners build-examples ## restactd's whole suite once, every artifact required (CI's suites-host job; ~7 min warm, scripts/ci/host-tests.sh)
 	scripts/ci/host-tests.sh
 
 .PHONY: test-runners
@@ -268,9 +268,15 @@ check-loopback-publish: ## Fail when a compose file or a container command in th
 check-loopback-publish-selftest: ## Selftest of check-loopback-publish: each open publish fires; a loopback publish or one with authentication passes
 	./scripts/check-loopback-publish-selftest.sh
 
-.PHONY: check-suite-run-dirs check-suite-run-dirs-selftest run-dir-selftest
+.PHONY: check-wallclock-elapsed check-wallclock-elapsed-selftest check-suite-run-dirs check-suite-run-dirs-selftest run-dir-selftest
 check-suite-run-dirs: ## Fail when a black-box suite names a fixed path under /tmp or ${TMPDIR:-/tmp} instead of keeping per-run files in one mktemp -d directory
 	./scripts/ci/check-suite-run-dirs.sh
+
+check-wallclock-elapsed: ## Fail when a black-box suite bounds elapsed time with the wall clock (SECONDS, date +%s, time.time()) instead of a monotonic source
+	./scripts/ci/check-wallclock-elapsed.sh
+
+check-wallclock-elapsed-selftest: ## Selftest of check-wallclock-elapsed: each wall-clock form in the bad fixture fires; the good fixture passes
+	./scripts/ci/test-wallclock-elapsed.sh
 
 check-suite-run-dirs-selftest: ## Selftest of check-suite-run-dirs: each fixed form in the bad fixture fires; the good fixture passes
 	./scripts/ci/test-suite-run-dirs.sh
@@ -371,12 +377,19 @@ image-release-mode-test: ## Release mode of the image scripts: scratch fixture i
 
 # The static gates, shared by ci-static and ci so the two lists cannot drift. adr-check stays out:
 # both targets run it LAST, so an ADR typo never hides clippy or test results.
-STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test check-lanes otel-tests-test ci-workdir-test bootstrap-test image-check-test quickjs-watch-selftest check-quickjs-vendor check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-image-pins-resolve-test check-playwright-image-test check-no-apt-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test workflow-lint check-runner-routing check-static-gates release-static check-host-wit check-host-wit-selftest check-seeded-docs check-seeded-docs-selftest check-internal-refs check-internal-refs-selftest check-make-help check-mktemp check-mktemp-selftest check-tmp-leaks check-loopback-publish check-loopback-publish-selftest check-release-gate check-calibration-inputs check-calibration-inputs-selftest check-suite-run-dirs check-suite-run-dirs-selftest run-dir-selftest check-confinement-default check-confinement-default-selftest
+STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test check-lanes otel-tests-test ci-workdir-test bootstrap-test image-check-test quickjs-watch-selftest check-quickjs-vendor check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-image-pins-resolve-test check-playwright-image-test check-no-apt-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test workflow-lint check-runner-routing check-static-gates release-static check-host-wit check-host-wit-selftest check-seeded-docs check-seeded-docs-selftest check-internal-refs check-internal-refs-selftest check-make-help check-mktemp check-mktemp-selftest check-tmp-leaks check-loopback-publish check-loopback-publish-selftest check-release-gate check-calibration-inputs check-calibration-inputs-selftest check-suite-run-dirs check-suite-run-dirs-selftest run-dir-selftest check-wallclock-elapsed check-wallclock-elapsed-selftest check-confinement-default check-confinement-default-selftest
 
 .PHONY: workflow-lint check-runner-routing check-static-gates
 check-runner-routing: ## Self-test of the runner-routing guard, then the guard: no PR-reachable job can land on a self-hosted runner for a fork or public-repo PR
 	bash scripts/ci/test-runner-routing.sh
 	python3 -I scripts/ci/check-runner-routing.py
+.PHONY: ci-result-test check-ci-jobs
+ci-result-test: ## Self-test of scripts/ci/ci-result.sh, the final suites job's verdict over the needs context
+	bash scripts/ci/test-ci-result.sh
+check-ci-jobs: ## Self-test of the ci.yml job-graph guard, then the guard: suites is the verdict over gate, suites-host and suites-lanes; nothing waits on lint-test
+	python3 -I scripts/ci/check-ci-jobs.py --selftest
+	python3 -I scripts/ci/check-ci-jobs.py
+STATIC_GATES += ci-result-test check-ci-jobs
 workflow-lint: ## Self-test of the lint wrapper, then actionlint (+ shellcheck over run: blocks), shellcheck over the composite actions and zizmor, pinned in mise.toml
 	bash scripts/ci/test-workflow-lint.sh
 	./scripts/ci/workflow-lint.sh
@@ -503,7 +516,7 @@ clippy-guests: clippy-wasm-runner
 ci: test-wasm-runner
 
 .PHONY: ci
-ci: $(STATIC_GATES) package-check-test check-unsafe clippy clippy-openbao clippy-otel clippy-postgres clippy-guests test-members sdk-doc sdk-package-check check-rust-snippets host-tests test-runners deny secrets-scan notices-fingerprint-check plugins-check adr-check ## Run most of the CI gate set (static + lint-test + suites' host-tests step + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
+ci: $(STATIC_GATES) package-check-test check-unsafe clippy clippy-openbao clippy-otel clippy-postgres clippy-guests test-members sdk-doc sdk-package-check check-rust-snippets host-tests test-runners deny secrets-scan notices-fingerprint-check plugins-check adr-check ## Run most of the CI gate set (static + lint-test + the suites-host job's tests + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
 
 ##@ Black-box suites (each starts its own host; exit non-zero on failure)
 .PHONY: smoke
@@ -706,7 +719,7 @@ bench-isolation: ## Informational isolation-startup envelope vs verb, digest and
 	./scripts/bench-isolation.sh $(or $(RESULTS),target/bench-isolation-results)
 
 .PHONY: suites
-suites: build-runners build-examples ## CI 'suites' job: host tests, then every black-box suite from scripts/ci/lanes.txt (serial; RESTACT_LANES=3 runs three concurrent lanes), the mcp bridge suites and plugins-e2e included
+suites: build-runners build-examples ## CI's suites-host and suites-lanes jobs: host tests, then every black-box suite from scripts/ci/lanes.txt (serial; RESTACT_LANES=3 runs three concurrent lanes), the mcp bridge suites and plugins-e2e included
 	scripts/ci/host-tests.sh
 	scripts/ci/lanes.sh
 
@@ -858,7 +871,7 @@ C4_EXPORT ?= run
 C4_LOCAL_PORT ?= 9190
 DOCS_SITE_PORT ?= 9191
 # The deployed shape; the Pages workflow overrides both from actions/configure-pages.
-DOCS_SITE ?= https://stackumi.github.io
+DOCS_SITE ?= https://restact.github.io
 DOCS_BASE ?= /restactd
 export DOCS_SITE DOCS_BASE
 

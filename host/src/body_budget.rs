@@ -20,7 +20,7 @@ const SHARE_VAR: &str = "RESTACT_MAX_INFLIGHT_BODY_BYTES_ANONYMOUS";
 pub(crate) const DEFAULT_BYTES: usize = 268_435_456;
 
 /// Which limit refused a take, so the layer can answer `429` for the share and `503` for the node.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Refusal {
     Share,
     Node,
@@ -143,6 +143,13 @@ impl Charge {
     pub(crate) fn held(&self) -> usize {
         self.held.load(Ordering::SeqCst)
     }
+
+    /// Could `n` more bytes fit beside the ones already held if nothing else were in flight? A take that could
+    /// not is refused for good, so its answer must not tell the caller to retry.
+    pub(crate) fn could_ever_take(&self, n: usize) -> bool {
+        let total = self.held().saturating_add(n);
+        total <= self.budget.cap && (!self.anonymous || self.budget.share_cap.is_none_or(|c| total <= c))
+    }
 }
 
 impl Drop for Charge {
@@ -161,7 +168,8 @@ pub(crate) fn parse(raw: Option<&str>) -> Result<Option<usize>, String> {
     raw.map_or(Ok(Some(DEFAULT_BYTES)), |r| parse_bytes(VAR, r))
 }
 
-/// The grammar both byte variables share; `None` is `off`.
+/// The grammar both byte variables share; `None` is `off`. An `/mcp` request whose estimated charge exceeds the budget (or the
+/// share) is refused `413`, so a small budget also limits the size of an `/mcp` request.
 fn parse_bytes(var: &str, raw: &str) -> Result<Option<usize>, String> {
     let v = raw.trim();
     if v == "off" {
@@ -232,8 +240,9 @@ impl std::fmt::Display for BudgetFull {
 
 impl std::error::Error for BudgetFull {}
 
-/// Who to name if the body ends early: the verified caller and the request it sent.
-struct Holder {
+/// Who to name if the body ends early: the verified caller and the request it sent. The layer leaves it in the
+/// request's extensions for a handler that refuses after the body is read.
+pub(crate) struct Holder {
     who: crate::edge_auth::Verified,
     method: String,
     path: String,
@@ -243,7 +252,7 @@ struct CountingBody {
     inner: axum::body::Body,
     charge: Arc<Charge>,
     refused: Arc<AtomicU8>,
-    holder: Option<Holder>,
+    holder: Option<Arc<Holder>>,
     polled: bool,
     ended: bool,
 }
@@ -299,6 +308,13 @@ impl http_body::Body for CountingBody {
     }
 }
 
+/// The `body-incomplete` access-log line for a refusal made after the body was read, as the layer logs its own.
+pub(crate) fn log_late_refusal(extensions: &axum::http::Extensions, held: usize) {
+    if let Some(h) = extensions.get::<Arc<Holder>>() {
+        crate::server::access_log::body_incomplete(&h.method, &h.path, &h.who.subject, h.who.actor.as_deref(), held);
+    }
+}
+
 /// The router-wide layer (ADR-0165 D8). A bodiless request bypasses it; a declared length that
 /// cannot fit is refused before the body is polled, so no `100 Continue` is sent.
 pub(crate) async fn layer(
@@ -308,7 +324,7 @@ pub(crate) async fn layer(
 ) -> Response {
     let Some(budget) = state.body_budget.clone() else { return next.run(req).await };
     use http_body::Body as _;
-    let (parts, body) = req.into_parts();
+    let (mut parts, body) = req.into_parts();
     if body.is_end_stream() || body.size_hint().exact() == Some(0) {
         return next.run(axum::extract::Request::from_parts(parts, body)).await;
     }
@@ -328,7 +344,10 @@ pub(crate) async fn layer(
     };
     let anonymous = matches!(verified, Some(None));
     let holder = |who: crate::edge_auth::Verified| Holder { who, method: parts.method.to_string(), path: parts.uri.path().to_string() };
-    let holder = verified.flatten().map(holder);
+    let holder = verified.flatten().map(holder).map(Arc::new);
+    if let Some(h) = &holder {
+        parts.extensions.insert(h.clone());
+    }
     let declared = parts
         .headers
         .get(axum::http::header::CONTENT_LENGTH)

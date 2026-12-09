@@ -405,13 +405,13 @@ client handling 409. They diverge on flow 6:
 
 | From | Finding | Proposed disposition |
 |---|---|---|
-| AI (ai-r1:512-521) | restact-mcp: omit `structuredContent` on `isError` results (VS Code fallback, Cursor `outputSchema` bug) | File a restactd bridge issue. Not filed: a search of stackumi/restactd for "structuredContent" returned nothing |
+| AI (ai-r1:512-521) | restact-mcp: omit `structuredContent` on `isError` results (VS Code fallback, Cursor `outputSchema` bug) | File a restactd bridge issue. Not filed: a search of restact/restactd for "structuredContent" returned nothing |
 | AI (ai-r1:523-524) | Mark `ancestor-claim`, `object-binding`, `delegation-bound` non-retryable when MCP gains the field (SEP-2643) | Note in the same bridge issue |
 | AI (ai-r1:525-526) | restact-mcp `kind_for_route` adopts the D8 order | Add to the D8 plan step, or file beside #370 |
 | AI (ai-r1:527-531) | Optional agent-behaviour eval, not a CI gate | File as an enhancement, or drop |
 | Security (security-r1:560-568) | M12: in-band consent primitive (a `create` grant from the descendants' owner) | M12 issue content. It conflicts with arch-r1-11's "only a `create` grant from the owners already above" (architect-r1:446-447); record both in the issue |
 | Security (security-r1:569-573) | Covering index `((attrs->>'$owner'), object_path text_pattern_ops)` | Engineer's bench input; needed for Form 2 (item 3) |
-| Security (security-r1:574-585) | GET /v1 scan-cap `nextPageToken` names unreadable paths | Filed: stackumi/restactd#380, OPEN, "security: GET /v1 nextPageToken can name a path the caller cannot read (scan-cap cursor)" (verified) |
+| Security (security-r1:574-585) | GET /v1 scan-cap `nextPageToken` names unreadable paths | Filed: restact/restactd#380, OPEN, "security: GET /v1 nextPageToken can name a path the caller cannot read (scan-cap cursor)" (verified) |
 | Security (security-r1:586-587) | stackumi: keep an agent's restraints out of agent-owned subtrees | Goes into the stackumi downstream issue (with sec-r1-6) |
 | Engineer (engineer-r1:642-644); Ar (architect-r1:459-460) | Same `~>=~`/`~<~` + `USING ~<~` fix for `query` | Already filed: #378, OPEN (verified) |
 | Engineer (engineer-r1:645-646) | Per-principal object-count quota | File an issue. It bears on Security's objection to dx-r1-6 ("there is no object-count quota") |

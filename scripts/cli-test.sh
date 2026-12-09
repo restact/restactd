@@ -840,16 +840,16 @@ d = json.loads(sys.stdin.read())
 e = d["error"]
 assert e["exit"] == 4 and e["status"] == 401 and isinstance(e["message"], str)'; then ok "--json failure: {error:{exit:4,status:401,message}} on stdout"; else bad "--json failure envelope wrong: $OUT"; fi
 fmode garbage; cli discover; rc_is "an unreadable (non-JSON) discovery body is exit 5" 5
-fmode stall; t0=$(date +%s); cli --timeout 2 discover; t1=$(date +%s)
+fmode stall; t0=$(mono_s); cli --timeout 2 discover; t1=$(mono_s)
 rc_is "a stalled server is exit 5 at --timeout" 5
 [ $((t1-t0)) -le 15 ] && ok "the timeout fired promptly (${t1}-${t0}s)" || bad "the timeout took $((t1-t0))s"
 fmode ok
 cli --url "http://127.0.0.1:$DEAD" discover; rc_is "connection refused is exit 5" 5
 
 say "hostile server: the response body is capped"
-fmode huge; : > "$FLOG"; t0=$(date +%s)
+fmode huge; : > "$FLOG"; t0=$(mono_s)
 cli --max-bytes 4096 discover
-t1=$(date +%s)
+t1=$(mono_s)
 rc_is "a body over --max-bytes is exit 5" 5
 [ $((t1-t0)) -le 30 ] && ok "the cap stopped the read promptly" || bad "reading took $((t1-t0))s"
 sent=; for _ in $(seq 1 50); do sent="$(grep '^SENT ' "$FLOG" | tail -1 | cut -d' ' -f2)"; [ -n "$sent" ] && break; sleep 0.1; done
@@ -858,9 +858,9 @@ elif [ "$sent" -lt $((32<<20)) ]; then ok "the server was cut off after $sent by
 else bad "the client read $sent bytes against a 4096-byte cap"; fi
 # A body with no Content-Length (chunked, or ended by the connection closing) is capped as it streams.
 for m in chunked close; do
-  fmode "$m"; : > "$FLOG"; t0=$(date +%s)
+  fmode "$m"; : > "$FLOG"; t0=$(mono_s)
   cli --max-bytes 4096 discover
-  t1=$(date +%s)
+  t1=$(mono_s)
   rc_is "[$m, no Content-Length] a body over --max-bytes is exit 5" 5
   [ $((t1-t0)) -le 30 ] && ok "[$m] the cap stopped the read promptly" || bad "[$m] reading took $((t1-t0))s"
   sent=; for _ in $(seq 1 50); do sent="$(grep '^SENT ' "$FLOG" | tail -1 | cut -d' ' -f2)"; [ -n "$sent" ] && break; sleep 0.1; done
@@ -868,9 +868,9 @@ for m in chunked close; do
   elif [ "$sent" -lt $((32<<20)) ]; then ok "[$m] the server was cut off after $sent bytes, far below the 256 MiB it offered"
   else bad "[$m] the client read $sent bytes against a 4096-byte cap"; fi
 done
-fmode trickle; : > "$FLOG"; t0=$(date +%s)
+fmode trickle; : > "$FLOG"; t0=$(mono_s)
 cli --timeout 2 discover
-t1=$(date +%s)
+t1=$(mono_s)
 [ "$(hits $P1)" = 1 ] && ok "[trickle] the fixture saw the request (the intercept fired)" || bad "[trickle] fixture saw $(hits $P1) requests"
 rc_is "[trickle] a body trickled past --timeout is exit 5" 5
 [ $((t1-t0)) -le 4 ] && ok "[trickle] the deadline covered the body (${t1}-${t0}s)" || bad "[trickle] gave up after $((t1-t0))s, wanted about 2"
@@ -1173,8 +1173,8 @@ try:
     os.write(fd, inp.encode())
 except OSError:
     pass
-out, end = b"", time.time() + 30
-while time.time() < end:
+out, end = b"", time.monotonic() + 30
+while time.monotonic() < end:
     r, _, _ = select.select([fd], [], [], 1)
     if r:
         try:
@@ -1210,8 +1210,8 @@ if sin == "pipe":
         pass
 else:
     os.write(master, inp.encode())
-out, end = b"", time.time() + 30
-while time.time() < end:
+out, end = b"", time.monotonic() + 30
+while time.monotonic() < end:
     r, _, _ = select.select([master], [], [], 1)
     if r:
         try:
@@ -1804,8 +1804,8 @@ base, marker, count, tmo, env, cli = sys.argv[1:7]
 count = int(count); tmo = float(tmo); env = json.loads(env)
 fo = open(base + ".out", "wb"); fe = open(base + ".err", "wb")
 p = subprocess.Popen([cli] + sys.argv[7:], env=env, stdin=subprocess.DEVNULL, stdout=fo, stderr=fe)
-end = time.time() + tmo; hit = False
-while time.time() < end and p.poll() is None:
+end = time.monotonic() + tmo; hit = False
+while time.monotonic() < end and p.poll() is None:
     try:
         n = open(base + ".out", "rb").read().count(marker.encode())
     except OSError:
@@ -2204,21 +2204,22 @@ eq "M1: the requests go code, history, rollback (a change after the tag read is 
 
 say "T8 round 1 (M2): a stream of comments and empty lines is not a healthy connection"
 fmode sse-storm; : > "$RLOG"
-start=$SECONDS; start_ms=$(date +%s%3N)
+start=$(mono_s); start_ms=$(mono_ms)
 CLI_TMO=25 cli events tail docs/room
-took_ms=$(( $(date +%s%3N) - start_ms ))
+took_ms=$(( $(mono_ms) - start_ms ))
 rc_is "M2: retry 0 plus a comment, closed again and again, ends in exit 5" 5
-[ $((SECONDS - start)) -le 20 ] && ok "M2: ...within seconds ($((SECONDS - start)) s)" || bad "M2: took $((SECONDS - start)) s"
+[ $(($(mono_s) - start)) -le 20 ] && ok "M2: ...within seconds ($(($(mono_s) - start)) s)" || bad "M2: took $(($(mono_s) - start)) s"
 [ "$took_ms" -ge 1500 ] && ok "M2: ...with a growing delay between connects ($took_ms ms)" || bad "M2: retry 0 gave no backoff ($took_ms ms, wanted at least 1500)"
 n="$(rcount GET /v1/docs/room)"
 [ "$n" -ge 2 ] && [ "$n" -le 12 ] && ok "M2: a bounded number of connects ($n)" || bad "M2: $n connects (wanted 2 to 12)"
 
 say "T8 round 2: a stream of bare id lines is not a healthy connection"
 fmode sse-idstorm; : > "$RLOG"
-start=$SECONDS
+start=$(mono_s)
 CLI_TMO=25 cli events tail docs/room
 rc_is "R2: retry 0 plus an id-only frame, closed again and again, ends in exit 5" 5
-[ $((SECONDS - start)) -le 20 ] && ok "R2: ...within seconds ($((SECONDS - start)) s)" || bad "R2: took $((SECONDS - start)) s"
+took=$(( $(mono_s) - start ))
+[ "$took" -le 20 ] && ok "R2: ...within seconds ($took s)" || bad "R2: took $took s"
 n="$(rcount GET /v1/docs/room)"
 [ "$n" -ge 2 ] && [ "$n" -le 12 ] && ok "R2: a bounded number of connects ($n)" || bad "R2: $n connects (wanted 2 to 12)"
 fmode ok

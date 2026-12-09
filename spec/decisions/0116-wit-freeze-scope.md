@@ -144,8 +144,8 @@ This amends ADR-0023 Sub-decision 1 ("`0.1.0` is frozen") to the scope above. Ot
   restact-specs PR merged in step.
 - Text that calls the WIT frozen today (`CLAUDE.md`, `host/CLAUDE.md`, the agent files,
   `docs/reference/wit.md`, the plugin cheat-sheets) is rewritten to this rule.
-- The freeze itself is [#627](https://github.com/stackumi/restactd/issues/627), a sub-issue of the
-  first-release checklist [#628](https://github.com/stackumi/restactd/issues/628). It records the
+- The freeze itself is [#627](https://github.com/restact/restactd/issues/627), a sub-issue of the
+  first-release checklist [#628](https://github.com/restact/restactd/issues/628). It records the
   adoption date here, adds a byte gate on `world.wit` and its `sdk/rust/wit/` copy, switches the
   docs to the post-adoption rule, and confirms that restact-specs' same-version rule binds.
 - The host's handling of a verb that no longer links (D4) needs the follow-ups below before
@@ -153,9 +153,9 @@ This amends ADR-0023 Sub-decision 1 ("`0.1.0` is frozen") to the scope above. Ot
 
 Follow-ups:
 
-1. [#625](https://github.com/stackumi/restactd/issues/625): refuse a component that does not link
+1. [#625](https://github.com/restact/restactd/issues/625): refuse a component that does not link
    against the host world at deploy and runner registration.
-2. [#626](https://github.com/stackumi/restactd/issues/626): report a stored verb that no longer
+2. [#626](https://github.com/restact/restactd/issues/626): report a stored verb that no longer
    links, and stop recompiling it on every call.
 3. `docs/reference/wit.md` describes today's behaviour. The PRs that close #625 and #626 update it.
 4. A restact-specs clarification, which needs the maintainer's approval: the draft's "MUST NOT make a

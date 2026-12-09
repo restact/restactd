@@ -184,7 +184,7 @@ shows its ancestor's value only to a caller who may read that ancestor, as today
 A host without `object-remove` refuses a component that imports `remove` or `remove-at` at upload,
 with `403` `disallowed-import`. That is the draft's §WIT contract rule for an unsupported import,
 and the rule `llm` follows ([ADR-0095](0095-typed-connectors-llm.md) D8). The reference host refuses such a component at upload (restactd
-[#625](https://github.com/stackumi/restactd/issues/625)).
+[#625](https://github.com/restact/restactd/issues/625)).
 
 A verb that declares `object-remove` in its descriptor's `requiresFeatures` is a separate case.
 Draft §Conformance and Feature Discovery has a host that cannot meet a declared requirement refuse

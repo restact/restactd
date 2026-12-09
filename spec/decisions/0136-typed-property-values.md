@@ -10,7 +10,7 @@ summary: >-
 # ADR-0136 — Typed property values (restactd #807, #814)
 
 Accepted 2026-11-01, with D1, D4 and D8 ruled on #814 and the direction approved on #807
-(stackumi/restact#36). Not yet implemented.
+(restact/restact#36). Not yet implemented.
 This ADR amends the following:
 
 - [ADR-0013](0013-consistency-and-transactions.md): the object ETag.
@@ -364,7 +364,7 @@ Tests come first and pin these cases:
 
 ## References
 
-- restactd #807, #814, #815, #816, #812, #517, #798; stackumi/restact#37, #36, #45.
+- restactd #807, #814, #815, #816, #812, #517, #798; restact/restact#37, #36, #45.
 - ADR-0013, 0023, 0033, 0038, 0052, 0054, 0055, 0061, 0071, 0112, 0116, 0127.
 - RFC 8785, RFC 6901, RFC 7493, RFC 7396.
 
@@ -375,3 +375,13 @@ D2's normalization also refuses a string or member name holding U+0000 (`400 inv
 ## Amendment 2026-12-08: the raw-value member name (restactd#1982)
 
 D2's normalization, and `strict_json`, also refuse the member name `$serde_json::private::RawValue` at any depth, and a property of that name (`400 invalid-input` / verb-tier `invalid-input`). When serde_json deserializes into a `Value`, it parses the string under that member as JSON and the result replaces the enclosing object, so a stored one would read back changed or unreadable, and a repeat or U+0000 inside the string would skip every check here. The validator that refuses repeated member names refuses the name too, so every body that rule covers (`POST /mcp` included) refuses it before authorization. The same refusal covers a verb's declared schema (now strictly parsed) and a property default, the other stored `Value`s, and a restore or checkpoint verification refuses a store holding one wherever it sits in a file.
+
+## Amendment 2026-12-08: a ceiling on the values and objects in one JSON document
+
+D6's size bounds (the 1 MiB object cap, 1024 properties, a nesting depth of 128) do not bound the number of values. Every JSON document the host parses (a request body, a verb's `json` property value, a stored object) now holds at most 1,048,576 values (every scalar, array and object counts one) and at most 65,536 non-empty objects. A document over either is refused `400 invalid-input` on the data plane and the management routes, and a verb's `set`, `set-at` and `set-at-if` get `invalid-input`; the refusal names the limit. `strict_json` counts both while it parses and while it validates, so the check costs no second pass.
+
+The numbers: the value ceiling is twice the 524,288 values a 1 MiB array of single-digit numbers holds, the most a flat array can reach under the byte cap, with a 2x margin. The object ceiling allows 16 bytes of a 1 MiB document per non-empty object, which a realistic array of records stays well under. They are constants, not configuration.
+
+Properties are checked one at a time as they arrive, so a merged object can pass each check and still hold more than the ceiling in total. The object-size check that enforces the 1 MiB and 1024-property caps therefore counts the values and non-empty objects across every property the merged object would hold, and a write that would exceed either is refused `413` like the existing caps. The object's own property map counts as one value and, when it holds any property, one non-empty object, so a stored object stays within the ceiling as a document: a read that parses it never meets one it would refuse, and a body read back and written again is admitted.
+
+The `/mcp` facet's parse charge is in ADR-0165's amendment of the same date.

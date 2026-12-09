@@ -58,8 +58,8 @@ lifecycle-hook verbs are tagged ([ADR-0031](0031-object-policy-inheritance-acces
 `application/vnd.restact.ui+json` carries a **UI document**: `{ "type": "page", ... }` at the root,
 a tree of nodes each with a `type` from a fixed catalog. String fields are plain text; there is
 **no raw-HTML or script node**, so the vocabulary is closed by construction. The normative
-catalog and node shapes live in [`spec/presentation-verbs.md`](https://github.com/stackumi/restact-specs/blob/main/presentation-verbs.md) and
-[`spec/registries/ui-catalog-nodes.md`](https://github.com/stackumi/restact-specs/blob/main/registries/ui-catalog-nodes.md) ([ADR-0114](0114-presentation-verbs-normative.md)).
+catalog and node shapes live in [`spec/presentation-verbs.md`](https://github.com/restact/restact/blob/main/presentation-verbs.md) and
+[`spec/registries/ui-catalog-nodes.md`](https://github.com/restact/restact/blob/main/registries/ui-catalog-nodes.md) ([ADR-0114](0114-presentation-verbs-normative.md)).
 
 The catalog is the **trust boundary**. The catalog is enforced by the
 **trusted client renderer**: it maps each node `type` to DOM/native widgets, **escaping every string**

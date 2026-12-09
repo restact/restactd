@@ -12,11 +12,11 @@ summary: >-
 **Status.** Accepted, approved by Christopher Byrd (maintainer), 2026-12-01, including the removal with no feature
 token (a wire change) and D2's boot refusal. **Amends:** ADR-0030,
 ADR-0113, ADR-0118 and ADR-0129 ([What no longer applies](#what-no-longer-applies)). **Feature token:** none.
-**Driven by:** restactd#1836 and stackumi/restact#210.
+**Driven by:** restactd#1836 and restact/restact#210.
 
 **Standard change.** The Objects draft, the `object-binding` and `ancestor-creation-guard` rows of the
 feature-token registry, `concepts.md` §2 and the x-restact schema's `objectBindingMode` enum change (D3). Each
-needs a maintainer's approval; the draft and registry text is the change for stackumi/restact#210.
+needs a maintainer's approval; the draft and registry text is the change for restact/restact#210.
 
 ## Context
 
@@ -140,4 +140,4 @@ deploy still needs ownership and write authority. No WIT interface changes, so a
 ## References
 
 ADR-0023, ADR-0030, ADR-0079, ADR-0089, ADR-0100, ADR-0109, ADR-0113, ADR-0118, ADR-0124, ADR-0129, ADR-0156.
-restactd#1836; stackumi/restact#210.
+restactd#1836; restact/restact#210.
