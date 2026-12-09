@@ -148,6 +148,7 @@ fn run(args: &[&str], dir: Option<&Path>, env: &[(&str, &str)]) -> Out {
 }
 
 fn audit_cmd(args: &[&str], dir: Option<&Path>, env: &[(&str, &str)]) -> Command {
+    // no-first-compile-lock: an offline command, it boots no runner
     let mut c = Command::new(env!("CARGO_BIN_EXE_restactd"));
     c.args(args)
         .env_remove("RESTACT_DATA_DIR")

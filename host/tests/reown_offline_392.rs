@@ -196,6 +196,7 @@ fn shell_quote(s: &str) -> String {
 }
 
 fn pty_cmdline(args: &[&str]) -> String {
+    // no-first-compile-lock: an offline command, it boots no runner
     let mut s = shell_quote(env!("CARGO_BIN_EXE_restactd"));
     for a in args {
         s.push(' ');

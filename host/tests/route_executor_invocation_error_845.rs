@@ -15,6 +15,8 @@ use restactd::{HostBuilder, InvocationError, Principal, RouteContext, RouteExecu
 
 #[path = "common/private_tempdir.rs"]
 mod private_tempdir;
+#[path = "common/shared_compile_cache.rs"]
+mod shared_compile_cache;
 #[path = "support/bound_port.rs"]
 mod bound_port;
 use bound_port::wait_for_bound_port;
@@ -84,8 +86,8 @@ fn route_executor_errors_are_matchable_invocation_errors() {
         return;
     }
     let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "host_child_845", "--nocapture", "--test-threads=1"])
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", "host_child_845", "--nocapture", "--test-threads=1"])
         .current_dir(&repo)
         .env("ROUTE_EMBED_845_CHILD", "1")
         .env("RESTACT_BIND", "127.0.0.1:0")
@@ -95,12 +97,13 @@ fn route_executor_errors_are_matchable_invocation_errors() {
         .env_remove("RESTACT_ISOLATION")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn child host");
+        .stderr(Stdio::piped());
+    let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
+    let mut child = cmd.spawn().expect("spawn child host");
     let (out, t1) = drain(child.stdout.take().unwrap());
     let (err, t2) = drain(child.stderr.take().unwrap());
     let port = wait_for_bound_port(&mut child, &out, &err, Duration::from_secs(90));
+    warm.warmed(&String::from_utf8_lossy(&out.lock().unwrap()));
 
     let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
     s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();

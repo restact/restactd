@@ -43,6 +43,8 @@ fn http() -> ureq::Agent {
     ureq::Agent::config_builder().http_status_as_error(false).proxy(None).build().into()
 }
 
+#[path = "common/shared_compile_cache.rs"]
+mod shared_compile_cache;
 #[path = "support/bound_port.rs"]
 mod bound_port;
 use bound_port::wait_for_bound_port;
@@ -88,6 +90,7 @@ impl HostProc {
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
+        let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
         let mut child = cmd.spawn().expect("spawn restactd");
         let out = drain(child.stdout.take().expect("piped stdout"));
         let log = drain(child.stderr.take().expect("piped stderr"));
@@ -115,6 +118,7 @@ impl HostProc {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+        warm.warmed(&String::from_utf8_lossy(&out.lock().expect("out mutex")));
         Self { child, base, log, _data: data }
     }
 

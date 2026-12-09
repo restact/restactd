@@ -9,9 +9,10 @@
 //! - the root `Cargo.toml` keeps the Cranelift compile path optimized in dev builds, and every
 //!   crate it names still exists in `Cargo.lock` (a renamed crate would otherwise leave the
 //!   override matching nothing, with only a cargo warning);
-//! - every suite that boots a runner host on the default compile cache (itself or through a `#[path]` helper)
-//!   serializes the first runner compile (`common/shared_compile_cache.rs`, restactd#1967), or sits in
-//!   `LOCK_EXEMPT` with a reason the guard re-checks.
+//! - every suite that boots a runner host on the default compile cache (itself or through a `#[path]` helper; a
+//!   spawn with `current_dir(` counts, since the working directory picks the checkout runners) takes the lock at
+//!   each of its own spawn lines (`common/shared_compile_cache.rs`, restactd#1967), or sits in `LOCK_EXEMPT` with
+//!   a reason the guard re-checks.
 //!
 //! The scan is deliberately independent of the host crate's API, so it runs rather than failing
 //! to compile.
@@ -34,9 +35,16 @@ fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
 /// `text` with comments and the contents of string/char literals blanked (newlines kept), so a
 /// needle or a brace inside either can neither match nor unbalance the module skipper.
 fn blank_comments_and_literals(text: &str) -> String {
+    blank_source(text, false)
+}
+
+/// `text` with comments blanked and, when `keep_literals`, string and char literals left as written; every
+/// character keeps its position, so line numbers still line up with `text`.
+fn blank_source(text: &str, keep_literals: bool) -> String {
     let c: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     let blank = |out: &mut String, ch: char| out.push(if ch == '\n' { '\n' } else { ' ' });
+    let lit = |out: &mut String, ch: char| if keep_literals { out.push(ch) } else { blank(out, ch) };
     let mut i = 0;
     while i < c.len() {
         let rest_is = |s: &str, at: usize| c[at..].iter().take(s.len()).collect::<String>() == s;
@@ -84,7 +92,7 @@ fn blank_comments_and_literals(text: &str) -> String {
             }
             let end = (j + close.len()).min(c.len());
             for &ch in &c[i..end] {
-                blank(&mut out, ch);
+                lit(&mut out, ch);
             }
             i = end;
         } else if c[i] == '"' {
@@ -94,7 +102,7 @@ fn blank_comments_and_literals(text: &str) -> String {
             }
             let end = (j + 1).min(c.len());
             for &ch in &c[i..end] {
-                blank(&mut out, ch);
+                lit(&mut out, ch);
             }
             i = end;
         } else if c[i] == '\'' {
@@ -112,8 +120,8 @@ fn blank_comments_and_literals(text: &str) -> String {
             };
             match end {
                 Some(e) => {
-                    for _ in i..e.min(c.len()) {
-                        out.push(' ');
+                    for &ch in &c[i..e.min(c.len())] {
+                        lit(&mut out, ch);
                     }
                     i = e.min(c.len());
                 }
@@ -441,6 +449,15 @@ fn every_dev_profile_override_names_a_crate_in_cargo_lock() {
 /// Names a runner a host boots from: the env override or the built artifact.
 const RUNNER_NEEDLES: &[&str] = &["RESTACT_JS_RUNNER_WASM", "RESTACT_PY_RUNNER_WASM", "js_runner.wasm", "py_runner.wasm"];
 
+/// A working directory picks the runners too: the checkout default is a path relative to the host's cwd
+/// (`install_layout.rs` `runner_choice`), so a host started with `current_dir(` boots both runners though no
+/// line names one. A spawn that never sets one starts in host/, where that path resolves to nothing.
+const CWD_NEEDLE: &str = "current_dir(";
+
+/// Written on a spawn line, or the line above it, that starts a restactd which boots no runner (an offline
+/// command, a `sh -c` wrapper), with the reason after the colon; the guard does not count that line as a host spawn.
+const OPT_OUT: &str = "no-first-compile-lock:";
+
 /// A suite that boots a runner host but takes no shared first-compile lock, with the one-line reason and a
 /// needle the file must still contain for the reason to hold.
 struct Exempt {
@@ -453,21 +470,40 @@ const LOCK_EXEMPT: &[Exempt] = &[
     Exempt {
         file: "adr0119_compile_cache_boot.rs",
         reason: "every spawn sets a private RESTACT_COMPILE_CACHE_DIR or clears HOME and XDG_CACHE_HOME, and it measures a cold compile a shared lock would hide",
-        proof: "RESTACT_COMPILE_CACHE_DIR",
+        proof: ".env_remove(\"XDG_CACHE_HOME\")",
     },
     Exempt {
         file: "parent_dumpable_1517.rs",
-        reason: "its one spawn sets a private RESTACT_COMPILE_CACHE_DIR, so it shares nothing with other hosts",
-        proof: ".env(\"RESTACT_COMPILE_CACHE_DIR\"",
+        reason: "its one spawn clears the whole environment and sets a private RESTACT_COMPILE_CACHE_DIR, so it shares nothing with other hosts",
+        proof: "cmd.env_clear()",
     },
 ];
 
-/// `text` without whole-line comments.
-fn code_text(text: &str) -> String {
-    text.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n")
+/// What the guard reads from one test source: its code (comments blanked, literals kept) and the counts it compares.
+struct Facts {
+    code: String,
+    /// Lines that start the restactd binary or the test binary as an embedding host. A `compile_child_exe(` line only
+    /// names the binary for the host's compile child, and a line marked `OPT_OUT` is not counted.
+    sites: usize,
+    locks: usize,
+    warmed: usize,
 }
 
-/// Directory part of a path relative to host/tests, with `..` and `.` folded.
+fn facts(raw: &str) -> Facts {
+    let code = blank_source(raw, true);
+    let raw_lines: Vec<&str> = raw.lines().collect();
+    let opted_out = |i: usize| raw_lines[i].contains(OPT_OUT) || (i > 0 && raw_lines[i - 1].contains(OPT_OUT));
+    let sites = code
+        .lines()
+        .enumerate()
+        .filter(|(i, l)| (l.contains("CARGO_BIN_EXE_restactd") || l.contains("current_exe()")) && !l.contains("compile_child_exe(") && !opted_out(*i))
+        .count();
+    Facts { sites, locks: code.matches("first_compile_lock(").count(), warmed: code.matches(".warmed(").count(), code }
+}
+
+type Files = std::collections::BTreeMap<String, Facts>;
+
+/// Directory of `from_file` joined with `rel`, relative to host/tests, with `..` and `.` folded.
 fn join_norm(from_file: &str, rel: &str) -> String {
     let mut parts: Vec<&str> = from_file.split('/').collect();
     parts.pop();
@@ -486,8 +522,10 @@ fn join_norm(from_file: &str, rel: &str) -> String {
 }
 
 /// The files `name` pulls in with `#[path = "..."]` that are themselves in the scan.
-fn path_helpers(name: &str, code: &str, files: &std::collections::BTreeMap<String, String>) -> Vec<String> {
-    code.lines()
+fn path_helpers(name: &str, files: &Files) -> Vec<String> {
+    files[name]
+        .code
+        .lines()
         .map(str::trim)
         .filter(|l| l.starts_with("#[path"))
         .filter_map(|l| l.split('"').nth(1))
@@ -496,11 +534,11 @@ fn path_helpers(name: &str, code: &str, files: &std::collections::BTreeMap<Strin
         .collect()
 }
 
-fn closure(name: &str, files: &std::collections::BTreeMap<String, String>) -> Vec<String> {
+fn closure(name: &str, files: &Files) -> Vec<String> {
     let mut seen = vec![name.to_string()];
     let mut i = 0;
     while i < seen.len() {
-        for h in path_helpers(&seen[i], &files[&seen[i]], files) {
+        for h in path_helpers(&seen[i], files) {
             if !seen.contains(&h) {
                 seen.push(h);
             }
@@ -510,48 +548,49 @@ fn closure(name: &str, files: &std::collections::BTreeMap<String, String>) -> Ve
     seen
 }
 
-fn takes_lock(code: &str) -> bool {
-    code.lines().any(|l| l.trim().starts_with("#[path") && l.contains("shared_compile_cache.rs"))
-        && code.contains("first_compile_lock(")
-        && code.contains(".warmed(")
+/// Every host spawn of the file is covered by a lock: it includes the helper, takes the lock at least as
+/// often as it has spawn lines, and marks a host warm somewhere.
+fn takes_lock(f: &Facts) -> bool {
+    f.code.lines().any(|l| l.trim().starts_with("#[path") && l.contains("shared_compile_cache.rs")) && f.locks >= f.sites && f.warmed > 0
 }
 
-/// Satisfied by its own lock, or by a #[path] helper that spawns and is itself satisfied.
-fn satisfied(name: &str, files: &std::collections::BTreeMap<String, String>, depth: u32) -> bool {
-    if takes_lock(&files[name]) {
-        return true;
+/// A file with spawns of its own is satisfied by locking each of them; one without is satisfied when every
+/// #[path] helper that spawns is.
+fn satisfied(name: &str, files: &Files, depth: u32) -> bool {
+    if files[name].sites > 0 {
+        return takes_lock(&files[name]);
     }
-    depth < 8
-        && path_helpers(name, &files[name], files)
-            .iter()
-            .any(|h| closure(h, files).iter().any(|c| files[c].contains("CARGO_BIN_EXE_restactd")) && satisfied(h, files, depth + 1))
+    let spawners: Vec<String> = path_helpers(name, files).into_iter().filter(|h| closure(h, files).iter().any(|c| files[c].sites > 0)).collect();
+    depth < 8 && !spawners.is_empty() && spawners.iter().all(|h| satisfied(h, files, depth + 1))
 }
 
 /// Problems with first-compile-lock coverage over (name relative to host/tests, text) pairs; empty when sound.
-/// A file that spawns the host (itself or through a #[path] helper) and names a runner must take the lock
-/// or sit in `exempt`; a stale exemption is a problem too.
+/// A file that spawns the host (itself or through a #[path] helper) and names a runner, or sets a working
+/// directory (the checkout default runners), must lock each of its own spawns, or sit in `exempt`; a stale
+/// exemption is a problem too. The rule counts spawn lines and lock calls rather than pairing them, so a lock
+/// taken in the wrong place still satisfies it; the placement is the reviewer's, the count is the guard's.
 fn lock_problems(sources: &[(String, String)], exempt: &[Exempt]) -> Vec<String> {
-    let files: std::collections::BTreeMap<String, String> = sources
+    let files: Files = sources
         .iter()
         .filter(|(n, _)| n != "common/shared_compile_cache.rs" && n != "adr0119_compile_cache_static.rs")
-        .map(|(n, t)| (n.clone(), code_text(t)))
+        .map(|(n, t)| (n.clone(), facts(t)))
         .collect();
     let needs_lock = |name: &str| {
         let all = closure(name, &files);
-        all.iter().any(|c| files[c].contains("CARGO_BIN_EXE_restactd")) && all.iter().any(|c| RUNNER_NEEDLES.iter().any(|n| files[c].contains(n)))
+        all.iter().any(|c| files[c].sites > 0) && all.iter().any(|c| RUNNER_NEEDLES.iter().chain([&CWD_NEEDLE]).any(|n| files[c].code.contains(n)))
     };
     let mut out = Vec::new();
     for name in files.keys() {
         let exempted = exempt.iter().any(|e| e.file == name);
         if needs_lock(name) && !satisfied(name, &files, 0) && !exempted {
-            out.push(format!("{name}: boots a runner host on the default compile cache without the first-compile lock (restactd#1967)"));
+            out.push(format!("{name}: boots a runner host on the default compile cache without the first-compile lock at every spawn (restactd#1967)"));
         }
     }
     for e in exempt {
         match files.get(e.file) {
             None => out.push(format!("{}: exemption names a file that does not exist", e.file)),
-            Some(code) => {
-                if !code.contains(e.proof) {
+            Some(f) => {
+                if !f.code.contains(e.proof) {
                     out.push(format!("{}: stale exemption, the file no longer contains {:?} ({})", e.file, e.proof, e.reason));
                 }
                 if !needs_lock(e.file) || satisfied(e.file, &files, 0) {
@@ -634,6 +673,63 @@ fn lock_rule_accepts_an_exempt_suite_and_rejects_a_stale_exemption() {
     // The file is gone.
     let p = lock_problems(&src(&[("b.rs", "fn x() {}")]), &ex);
     assert!(p.iter().any(|m| m.contains("does not exist")), "{p:?}");
+}
+
+const CWD_SPAWN: &str = "fn s() { Command::new(std::env::current_exe().unwrap()).current_dir(&repo).spawn(); }";
+const LOCKED_CWD_SPAWN: &str = "#[path = \"common/shared_compile_cache.rs\"]\nmod shared_compile_cache;\n\
+    fn s() { let mut c = Command::new(std::env::current_exe().unwrap()); c.current_dir(&repo); let w = shared_compile_cache::first_compile_lock(&c, &r); c.spawn(); w.warmed(&out); }";
+
+#[test]
+fn lock_rule_flags_a_host_started_in_a_working_directory_though_no_line_names_a_runner() {
+    let p = lock_problems(&src(&[("a.rs", CWD_SPAWN)]), &[]);
+    assert_eq!(p.len(), 1, "{p:?}");
+    let exe = "fn s() { Command::new(env!(\"CARGO_BIN_EXE_restactd\")).current_dir(&repo).spawn(); }";
+    assert_eq!(lock_problems(&src(&[("a.rs", exe)]), &[]).len(), 1);
+    assert!(lock_problems(&src(&[("a.rs", LOCKED_CWD_SPAWN)]), &[]).is_empty());
+    // No working directory, no runner named: it starts in host/, where the checkout default resolves to nothing.
+    let plain = "fn s() { Command::new(std::env::current_exe().unwrap()).spawn(); }";
+    assert!(lock_problems(&src(&[("a.rs", plain)]), &[]).is_empty());
+}
+
+#[test]
+fn lock_rule_wants_a_lock_at_every_spawn_line_of_a_file() {
+    let two = "#[path = \"common/shared_compile_cache.rs\"]\nmod shared_compile_cache;\n\
+        fn a() { let w = shared_compile_cache::first_compile_lock(&c, &r); Command::new(env!(\"CARGO_BIN_EXE_restactd\")).env(\"RESTACT_JS_RUNNER_WASM\", r); w.warmed(&o); }\n\
+        fn b() { Command::new(env!(\"CARGO_BIN_EXE_restactd\")); }";
+    let p = lock_problems(&src(&[("a.rs", two)]), &[]);
+    assert_eq!(p.len(), 1, "two spawn lines and one lock: {p:?}");
+    let both = two.replace("fn b() { Command", "fn b() { let _w = shared_compile_cache::first_compile_lock(&c, &r); Command");
+    assert!(lock_problems(&src(&[("a.rs", &both)]), &[]).is_empty());
+}
+
+#[test]
+fn lock_rule_wants_a_helper_using_suite_to_lock_its_own_spawns() {
+    let helper = "#[path = \"support/host.rs\"]\nmod host;\nconst R: &str = \"RESTACT_JS_RUNNER_WASM\";\n\
+        fn own() { Command::new(env!(\"CARGO_BIN_EXE_restactd\")).env(\"RESTACT_JS_RUNNER_WASM\", r); }";
+    let p = lock_problems(&src(&[("a.rs", helper), ("support/host.rs", SPAWN_LOCKED)]), &[]);
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert!(p[0].starts_with("a.rs:"), "{p:?}");
+}
+
+#[test]
+fn lock_rule_does_not_count_a_lock_named_in_a_trailing_comment() {
+    let fake = "#[path = \"common/shared_compile_cache.rs\"]\nmod shared_compile_cache;\n\
+        fn s() { Command::new(env!(\"CARGO_BIN_EXE_restactd\")).env(\"RESTACT_JS_RUNNER_WASM\", r); } // first_compile_lock( .warmed(";
+    assert_eq!(lock_problems(&src(&[("a.rs", fake)]), &[]).len(), 1);
+}
+
+#[test]
+fn lock_rule_skips_an_opted_out_spawn_line_and_a_compile_child_naming() {
+    let offline = "#[path = \"common/shared_compile_cache.rs\"]\nmod shared_compile_cache;\n\
+        fn run() { // no-first-compile-lock: an offline command\n Command::new(env!(\"CARGO_BIN_EXE_restactd\")); }\n\
+        fn b() { let w = shared_compile_cache::first_compile_lock(&c, &r); Command::new(env!(\"CARGO_BIN_EXE_restactd\")).env(\"RESTACT_JS_RUNNER_WASM\", r); w.warmed(&o); }";
+    assert!(lock_problems(&src(&[("a.rs", offline)]), &[]).is_empty());
+    let above = offline.replace("fn run() { // no-first-compile-lock: an offline command\n", "fn run() {\n// no-first-compile-lock: an offline command\n");
+    assert!(lock_problems(&src(&[("a.rs", &above)]), &[]).is_empty());
+    let unmarked = offline.replace("// no-first-compile-lock: an offline command", "");
+    assert_eq!(lock_problems(&src(&[("a.rs", &unmarked)]), &[]).len(), 1);
+    let child = "fn b() { HostBuilder::new().compile_child_exe(env!(\"CARGO_BIN_EXE_restactd\")); let _ = \"RESTACT_JS_RUNNER_WASM\"; }";
+    assert!(lock_problems(&src(&[("a.rs", child)]), &[]).is_empty(), "naming the compile child is not a spawn");
 }
 
 /// An unoptimized sha2 adds about 0.3 s of the compile child's CPU per 10 MiB (restactd#1967); pinned by the manifest, not a timing.

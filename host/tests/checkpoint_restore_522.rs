@@ -114,6 +114,7 @@ impl Out {
 /// Run `restactd <args>` with the given data directory and extra environment. Every variable the
 /// commands read is cleared first, so nothing leaks in from the test runner's environment.
 fn run(args: &[&str], dir: Option<&Path>, env: &[(&str, &str)], stdin: Option<&str>) -> Out {
+    // no-first-compile-lock: an offline command, it boots no runner
     let mut c = Command::new(env!("CARGO_BIN_EXE_restactd"));
     c.args(args)
         .env_remove("RESTACT_DATA_DIR")
@@ -2108,6 +2109,7 @@ fn bounded(mut c: Command, secs: u64) -> Option<(i32, String, String)> {
 }
 
 fn restactd(dir: &Path) -> Command {
+    // no-first-compile-lock: an offline command, it boots no runner
     let mut c = Command::new(env!("CARGO_BIN_EXE_restactd"));
     c.env_remove("RESTACT_DATABASE_URL")
         .env_remove("RESTACT_ISOLATION")
@@ -2184,6 +2186,7 @@ fn m5_checkpoint_out_refuses_an_existing_partial_sibling() {
     let out = work.path().join("S");
     let script = r#"mkdir "$1/.S.partial-$$" && echo precious > "$1/.S.partial-$$/keep" && exec "$2" checkpoint --out "$1/S""#;
     let mut c = Command::new("sh");
+    // no-first-compile-lock: an offline checkpoint, it boots no runner
     c.args(["-c", script, "sh", work.path().to_str().unwrap(), env!("CARGO_BIN_EXE_restactd")])
         .env_remove("RESTACT_CHECKPOINT_DIR")
         .env_remove("RESTACT_DATABASE_URL")
