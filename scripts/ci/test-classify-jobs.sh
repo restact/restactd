@@ -156,6 +156,11 @@ ev() { # "heavy otel postgres plugins_e2e mcp" then classify-event args
 HT="true true true true true"; HF="false false false false false"
 ev "$HT" push "$base" "$docs"
 ev "$HT" workflow_dispatch "" ""
+# The clean nightly (schedule) is heavy with every gate on whatever the paths, a docs-only tree and a main ref included.
+ev "$HT" schedule "" ""
+ev "$HT" schedule "$base" "$docs" "" refs/heads/main
+ev "$HT" schedule "$base" "$code" "" refs/heads/main
+ev "$HT" schedule 0000000000000000000000000000000000000000 "$docs" "" refs/heads/main
 ev "$HT" pull_request "" ""
 ev "$HT" pull_request deadbeefdeadbeef "$docs"          # failed diff
 ev "$HF" pull_request "$base" "$docs"                   # docs-only: everything false
@@ -208,6 +213,7 @@ qev false pull_request "$base" "$lock"; qev false push "$base" "$docs" "" "$M"
 ( cd "$T0" && mkdir -p examples/js-runner/quickjs/patches && echo p >examples/js-runner/quickjs/patches/0001-x.patch && git add -A && git commit -qm qjs ) >/dev/null
 qjs="$(git -C "$T0" rev-parse HEAD)"
 qev true pull_request "$lock" "$qjs"; qev true push "$lock" "$qjs" "" "$M"; qev false pull_request "$lock" "$qjs" true
+qev true schedule "$base" "$docs" "" "$M"; wev true schedule "$base" "$docs" "" "$M"
 wev true push "$base" "$code"; wev true workflow_dispatch "" ""; wev false pull_request "$base" "$docs"; wev false pull_request "$base" "$lock" true
 wev false pull_request "$base" "$lock"; wev false pull_request "$base" "$code"; wev false push "$base" "$docs" "" "$M"
 # A PR whose base is not exactly `main` keeps no skipped required job once retargeted to main, so it fails closed

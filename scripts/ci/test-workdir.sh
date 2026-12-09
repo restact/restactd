@@ -469,8 +469,8 @@ for n, j in wf["jobs"].items():
     if ("--weekly-wipe" in str(s["run"])) != (n == "lint-test"):
         errs.append(f"{n}: --weekly-wipe belongs to lint-test and only lint-test")
     c = steps[rc[0]]
-    if norm(c.get("if", "")) != "steps.ws.outputs.mode != 'volume'":
-        errs.append(f"{n}: rust-cache must carry if: steps.ws.outputs.mode != 'volume' (got {c.get('if')!r})")
+    if norm(c.get("if", "")) != "steps.ws.outputs.mode != 'volume' && github.event_name != 'schedule'":
+        errs.append(f"{n}: rust-cache must carry if: steps.ws.outputs.mode != 'volume' && github.event_name != 'schedule' (got {c.get('if')!r})")
     if "save-if" not in (c.get("with") or {}):
         errs.append(f"{n}: rust-cache must keep its save-if (main-only save)")
 if int(wf["jobs"]["lint-test"].get("timeout-minutes", 0)) < 30:
