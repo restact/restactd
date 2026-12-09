@@ -121,12 +121,13 @@ fn a_forged_tag_after_a_refusal_never_reaches_the_answer() {
 /// script at a refusal, so a loop after one is stopped, not tripped (`a_script_stopped_by_a_refusal_never_trips_the_cpu_budget`).
 #[test]
 fn a_tripped_cpu_budget_wins_over_a_recorded_refusal() {
-    let script = "function invoke(i){ new Promise(function(){ for(;;){} }); new ArrayBuffer(64 * 1048576); return 'escaped'; }";
+    let script = format!("function invoke(i){{ {} new ArrayBuffer(64 * 1048576); return 'escaped'; }}", super::refusal_backstop_tests::trip());
     let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = script.clone();
     std::thread::spawn(move || {
-        let _ = tx.send(run_with_tick_cap(script.as_bytes(), b"", 20));
+        let _ = tx.send(run_with_tick_cap(spawned.as_bytes(), b"", 20));
     });
-    assert_eq!(probe(script, SCRIPT_HEAP_BYTES, Some(20), false, false), "refused=true tripped=true trace=", "the refusal must come after the trip");
+    assert_eq!(probe(&script, SCRIPT_HEAP_BYTES, Some(20), false, false), "refused=true tripped=true trace=", "the refusal must come after the trip");
     let r = rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the loop must be cut off");
     let e = fail(r, "trip, then a refusal");
     assert_eq!(e.code, "cpu-budget", "{}", e.message);

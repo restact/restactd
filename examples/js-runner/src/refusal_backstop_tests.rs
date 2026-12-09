@@ -228,8 +228,10 @@ fn a_script_stopped_by_a_refusal_never_trips_the_cpu_budget() {
     assert_eq!(got, "refused=true tripped=false trace=", "the script ran on after the refusal");
 }
 
-fn trip() -> &'static str {
-    "new Promise(function () { for (;;) {} });"
+/// A trip the script survives: the async generator's resolve helper discards the result of its resolving function, so a trip
+/// raised in a poisoned `then` getter is swallowed there and the script runs on (the builtins that used to swallow it keep it).
+pub(crate) fn trip() -> &'static str {
+    "Object.defineProperty(Object.prototype, 'then', { get() { for (;;) {} }, configurable: true }); (async function* () {})().next(); delete Object.prototype.then;"
 }
 
 const OVERFLOW: &str = "new Promise(function () { (function f() { return 1 + f(); })(); });";

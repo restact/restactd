@@ -9594,14 +9594,12 @@ static no_inline void js_throw_missing_exception(JSContext *ctx)
     JS_Throw(ctx, obj);
 }
 
-/* A promise path asks this before it hands a failed call's error to a handler: true when the pending error is the
-   uncatchable one from js_throw_missing_exception, so no handler may run. */
-static bool js_exception_was_missing(JSContext *ctx)
+/* A promise path asks this before it hands a failed call's error to a handler or a rejection: true when the pending error is
+   uncatchable (an interrupt, a stack overflow, or the marker js_throw_missing_exception raises), which no handler may see. */
+static bool js_failure_is_uncatchable(JSContext *ctx)
 {
-    JSValueConst e;
     js_throw_missing_exception(ctx);
-    e = ctx->rt->current_exception;
-    return JS_IsUncatchableError(e) && JS_VALUE_GET_OBJ(e)->is_missing_exception_error;
+    return JS_IsUncatchableError(ctx->rt->current_exception);
 }
 
 static no_inline __exception int __js_poll_interrupts(JSContext *ctx)
@@ -12377,7 +12375,8 @@ int JS_SetPropertyValue(JSContext *ctx, JSValueConst this_obj,
         case JS_CLASS_FLOAT64_ARRAY:
             if (JS_ToFloat64Free(ctx, &d, val)) {
             ta_cvt_fail:
-                if (flags & JS_PROP_REFLECT_DEFINE_PROPERTY) {
+                /* an uncatchable error is no `false` */
+                if ((flags & JS_PROP_REFLECT_DEFINE_PROPERTY) && !js_uncatchable_pending(ctx)) {
                     JS_FreeValue(ctx, JS_GetException(ctx));
                     return false;
                 }
@@ -18963,7 +18962,11 @@ static int JS_IteratorClose(JSContext *ctx, JSValueConst enum_obj,
     JS_FreeValue(ctx, ret);
  done:
     if (is_exception_pending) {
-        JS_Throw(ctx, ex_obj);
+        /* the error being closed for must not replace an uncatchable one raised by `return` */
+        if (js_uncatchable_pending(ctx))
+            JS_FreeValue(ctx, ex_obj);
+        else
+            JS_Throw(ctx, ex_obj);
     }
     return res;
 }
@@ -21282,7 +21285,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 sf->cur_pc = pc;
                 ret = JS_Call(ctx, method, val, 0, NULL);
                 if (JS_IsException(ret)) {
-                    JSValue new_error = JS_GetException(ctx);
+                    JSValue new_error;
+                    /* an uncatchable error ends the frame; it is no suppressed error */
+                    if (js_uncatchable_pending(ctx))
+                        goto exception;
+                    new_error = JS_GetException(ctx);
                     if (!JS_IsUninitialized(error_state)) {
                         JSValue se;
                         se = js_new_suppressed_error(ctx, new_error,
@@ -22837,10 +22844,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                               NULL, 0, 0, 0);
     }
     /* No handler runs after a refused allocation, whatever the error is: the catch or finally clause is script that would
-       run after the refusal (js_alloc_refused). The flag is read at each step, because closing an enumerator on the way
-       (JS_IteratorClose calls the script's return method) can be where the refusal happens. */
+       run after the refusal (js_alloc_refused). The flag and the pending error are read at each step, because closing an
+       enumerator on the way (JS_IteratorClose calls the script's return method) can be where the refusal or an uncatchable
+       error happens. */
     if (!JS_IsUncatchableError(rt->current_exception)) {
-        while (sp > stack_buf && !rt->heap_refused) {
+        while (sp > stack_buf && !rt->heap_refused && !JS_IsUncatchableError(rt->current_exception)) {
             JSValue val = *--sp;
             JS_FreeValue(ctx, val);
             if (JS_VALUE_GET_TAG(val) == JS_TAG_CATCH_OFFSET) {
@@ -34364,6 +34372,11 @@ done:
     return promise;
  exception:
     JS_FreeValue(ctx, attributes_obj);
+    if (js_uncatchable_pending(ctx)) {
+        JS_FreeValue(ctx, promise);
+        promise = JS_EXCEPTION;
+        goto done;
+    }
     err = JS_GetException(ctx);
     ret = JS_Call(ctx, resolving_funcs[1], JS_UNDEFINED, 1, vc(&err));
     JS_FreeValue(ctx, ret);
@@ -48903,8 +48916,11 @@ static JSValue js_async_iterator_proto_dispose(JSContext *ctx,
 
     method = JS_GetProperty(ctx, this_val, JS_ATOM_return);
     if (JS_IsException(method)) {
-        JSValue exc = JS_GetException(ctx);
-        JSValue p = js_promise_resolve(ctx, ctx->promise_ctor, 1, vc(&exc), 1);
+        JSValue exc, p;
+        if (js_uncatchable_pending(ctx))
+            return JS_EXCEPTION;
+        exc = JS_GetException(ctx);
+        p = js_promise_resolve(ctx, ctx->promise_ctor, 1, vc(&exc), 1);
         JS_FreeValue(ctx, exc);
         return p;
     }
@@ -48914,8 +48930,11 @@ static JSValue js_async_iterator_proto_dispose(JSContext *ctx,
     ret = JS_Call(ctx, method, this_val, 0, NULL);
     JS_FreeValue(ctx, method);
     if (JS_IsException(ret)) {
-        JSValue exc = JS_GetException(ctx);
-        JSValue p = js_promise_resolve(ctx, ctx->promise_ctor, 1, vc(&exc), 1);
+        JSValue exc, p;
+        if (js_uncatchable_pending(ctx))
+            return JS_EXCEPTION;
+        exc = JS_GetException(ctx);
+        p = js_promise_resolve(ctx, ctx->promise_ctor, 1, vc(&exc), 1);
         JS_FreeValue(ctx, exc);
         return p;
     }
@@ -59107,7 +59126,13 @@ static int js_dispose_resources(JSContext *ctx, JSDisposableStack *ds,
         res->value = JS_UNDEFINED;
         res->method = JS_UNDEFINED;
         if (JS_IsException(ret)) {
-            JSValue new_error = JS_GetException(ctx);
+            JSValue new_error;
+            if (js_uncatchable_pending(ctx)) {
+                if (has_error)
+                    JS_FreeValue(ctx, error);
+                return -1;
+            }
+            new_error = JS_GetException(ctx);
             if (has_error) {
                 JSValue suppressed = js_new_suppressed_error(ctx, new_error, error);
                 JS_FreeValue(ctx, new_error);
@@ -59420,7 +59445,10 @@ static JSValue js_async_dispose_step(JSContext *ctx, JSValueConst this_val,
     }
 
     if (JS_IsException(ret)) {
-        JSValue new_err = JS_GetException(ctx);
+        JSValue new_err;
+        if (js_uncatchable_pending(ctx))
+            return JS_EXCEPTION;
+        new_err = JS_GetException(ctx);
         if (has_prev_err) {
             JSValue se = js_new_suppressed_error(ctx, new_err, argv[0]);
             JS_FreeValue(ctx, new_err);
@@ -59524,10 +59552,15 @@ static JSValue js_disposable_stack_dispose(JSContext *ctx,
                     break;
                 }
                 if (JS_IsException(ret)) {
-                    JSValue err = JS_GetException(ctx);
-                    chain = js_promise_resolve(ctx, ctx->promise_ctor, 1,
-                                               vc(&err), /*is_reject*/1);
-                    JS_FreeValue(ctx, err);
+                    JSValue err;
+                    if (js_uncatchable_pending(ctx)) {
+                        chain = JS_EXCEPTION;
+                    } else {
+                        err = JS_GetException(ctx);
+                        chain = js_promise_resolve(ctx, ctx->promise_ctor, 1,
+                                                   vc(&err), /*is_reject*/1);
+                        JS_FreeValue(ctx, err);
+                    }
                 } else {
                     chain = js_promise_resolve(ctx, ctx->promise_ctor, 1,
                                                vc(&ret), /*is_reject*/0);
@@ -59925,7 +59958,7 @@ static JSValue js_promise_resolve_thenable_job(JSContext *ctx,
         rt->promise_hook(ctx, JS_PROMISE_HOOK_AFTER, promise, JS_UNDEFINED,
                          rt->promise_hook_opaque);
     }
-    if (JS_IsException(res) && !js_exception_was_missing(ctx)) {
+    if (JS_IsException(res) && !js_failure_is_uncatchable(ctx)) {
         JSValue error = JS_GetException(ctx);
         res = JS_Call(ctx, args[1], JS_UNDEFINED, 1, vc(&error));
         JS_FreeValue(ctx, error);
@@ -60045,7 +60078,7 @@ static JSValue js_promise_resolve_function_call(JSContext *ctx,
     if (JS_IsException(then)) {
         JSValue error;
     fail_reject:
-        if (js_exception_was_missing(ctx))
+        if (js_failure_is_uncatchable(ctx))
             return JS_EXCEPTION;
         error = JS_GetException(ctx);
         fulfill_or_reject_promise(ctx, s->promise, error, true);
@@ -60158,7 +60191,7 @@ static JSValue js_promise_constructor(JSContext *ctx, JSValueConst new_target,
     ret = JS_Call(ctx, executor, JS_UNDEFINED, 2, vc(args));
     if (JS_IsException(ret)) {
         JSValue ret2, error;
-        if (js_exception_was_missing(ctx))
+        if (js_failure_is_uncatchable(ctx))
             goto fail;
         error = JS_GetException(ctx);
         ret2 = JS_Call(ctx, args[1], JS_UNDEFINED, 1, vc(&error));
@@ -60356,7 +60389,7 @@ static JSValue js_promise_try(JSContext *ctx, JSValueConst this_val,
         return result_promise;
     ret = JS_Call(ctx, argv[0], JS_UNDEFINED, argc - 1, argv + 1);
     if (JS_IsException(ret)) {
-        if (js_exception_was_missing(ctx)) {
+        if (js_failure_is_uncatchable(ctx)) {
             JS_FreeValue(ctx, resolving_funcs[0]);
             JS_FreeValue(ctx, resolving_funcs[1]);
             JS_FreeValue(ctx, result_promise);
@@ -60495,7 +60528,7 @@ static JSValue js_promise_all(JSContext *ctx, JSValueConst this_val,
     if (JS_IsException(iter)) {
         JSValue error;
     fail_reject:
-        if (js_exception_was_missing(ctx))
+        if (js_failure_is_uncatchable(ctx))
             goto fail;
         error = JS_GetException(ctx);
         ret = JS_Call(ctx, resolving_funcs[1], JS_UNDEFINED, 1, vc(&error));
@@ -60533,7 +60566,7 @@ static JSValue js_promise_all(JSContext *ctx, JSValueConst this_val,
             JS_FreeValue(ctx, item);
             if (JS_IsException(next_promise)) {
             fail_reject1:
-                if (js_exception_was_missing(ctx))
+                if (js_failure_is_uncatchable(ctx))
                     goto fail;
                 JS_IteratorClose(ctx, iter, true);
                 goto fail_reject;
@@ -60644,7 +60677,7 @@ static JSValue js_promise_race(JSContext *ctx, JSValueConst this_val,
     if (JS_IsException(iter)) {
         JSValue error;
     fail_reject:
-        if (js_exception_was_missing(ctx))
+        if (js_failure_is_uncatchable(ctx))
             goto fail;
         error = JS_GetException(ctx);
         ret = JS_Call(ctx, resolving_funcs[1], JS_UNDEFINED, 1, vc(&error));
@@ -60670,7 +60703,7 @@ static JSValue js_promise_race(JSContext *ctx, JSValueConst this_val,
             JS_FreeValue(ctx, item);
             if (JS_IsException(next_promise)) {
             fail_reject1:
-                if (js_exception_was_missing(ctx))
+                if (js_failure_is_uncatchable(ctx))
                     goto fail;
                 JS_IteratorClose(ctx, iter, true);
                 goto fail_reject;
@@ -61010,6 +61043,8 @@ static JSValue js_async_from_sync_iterator_next(JSContext *ctx, JSValueConst thi
                 err = js_create_iterator_result(ctx, js_dup(argv[0]), true);
                 is_reject = 0;
             } else if (JS_IteratorClose(ctx, s->sync_iter, false)) {
+                if (js_uncatchable_pending(ctx))
+                    goto uncatchable;
                 err = JS_GetException(ctx);
                 is_reject = 1;
             } else {
@@ -61038,12 +61073,16 @@ static JSValue js_async_from_sync_iterator_next(JSContext *ctx, JSValueConst thi
     if (JS_IsException(value)) {
         JSValue res2;
     reject:
+        if (js_uncatchable_pending(ctx))
+            goto uncatchable;
         err = JS_GetException(ctx);
         is_reject = 1;
     done_resolve:
         res2 = JS_Call(ctx, resolving_funcs[is_reject], JS_UNDEFINED,
                        1, vc(&err));
         JS_FreeValue(ctx, err);
+        if (JS_IsException(res2) && js_uncatchable_pending(ctx))
+            goto uncatchable;
         JS_FreeValue(ctx, res2);
         JS_FreeValue(ctx, resolving_funcs[0]);
         JS_FreeValue(ctx, resolving_funcs[1]);
@@ -61084,6 +61123,7 @@ static JSValue js_async_from_sync_iterator_next(JSContext *ctx, JSValueConst thi
     return promise;
  fail:
     JS_FreeValue(ctx, value);
+ uncatchable:
     JS_FreeValue(ctx, resolving_funcs[0]);
     JS_FreeValue(ctx, resolving_funcs[1]);
     JS_FreeValue(ctx, promise);

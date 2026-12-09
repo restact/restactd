@@ -2245,7 +2245,7 @@ mod interrupt_tests {
             // a trip in a poisoned `Object.prototype.then` is swallowed there.
             (
                 "async generator resolution, then getter",
-                "function invoke(i){ Object.defineProperty(Object.prototype, 'then', { get(){ while(true){} }, configurable: true }); while(true){ (async function*(){ yield 1; })().next(); } }",
+                "function invoke(i){ Object.defineProperty(Object.prototype, 'then', { get(){ while(true){} }, configurable: true }); while(true){ (async function*(){})().next(); } }",
                 BACKSTOP_EXIT,
             ),
         ] {

@@ -24,12 +24,13 @@ fn a_thrown_error_runs_catch_and_finally() {
     assert_eq!(probe(script, HEAP, None, false, false), "refused=false tripped=false trace=cf");
 }
 
-/// A Promise executor still absorbs it, as it absorbs the engine's own, and a call that finishes is a success: only a heap refusal
-/// changes a returned value into the memory limit.
+/// A Promise executor no longer absorbs it: an uncatchable error passes through every builtin that catches errors, so the call
+/// ends `script-error` as it does outside one.
 #[test]
-fn an_internal_error_in_a_promise_executor_is_absorbed_and_the_call_succeeds() {
+fn an_internal_error_in_a_promise_executor_ends_the_call_as_script_error() {
     let script = "function invoke(i) { new Promise(function () { throw new InternalError('boom'); }); return 'escaped'; }";
-    assert_eq!(answer(script, HEAP, None), "ok:escaped");
+    let got = answer(script, HEAP, None);
+    assert!(got.starts_with("error:script-error:"), "want script-error, got {got}");
 }
 
 /// Building one runs no `Error.prepareStackTrace` (the engine builds an uncatchable error with no script running). An ordinary
