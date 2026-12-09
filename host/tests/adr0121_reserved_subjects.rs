@@ -39,7 +39,7 @@ use bound_port::wait_for_bound_port;
 const SECRET: &str = "adr0121-reserved-subjects-secret-padding-32";
 const HDR: &str = "X-Forwarded-User";
 
-type Log = drained::Log;
+use drained::Log;
 
 /// The test client: 4xx/5xx come back as ordinary responses (ureq 3 would otherwise turn them
 /// into an `Err` that drops the body), and no proxy variable is honoured.
@@ -139,9 +139,13 @@ impl Host {
         self.req("PUT", path, bearer, hs, Some(r#"{"k":"v"}"#))
     }
 
-    /// Stop the host and read its stderr to EOF. EOF follows every line the host wrote, so a check that
-    /// a line is absent cannot be ahead of the reader thread.
-    fn stopped_stderr(&mut self) -> String {
+    fn stderr(&self) -> String {
+        text(&self.err)
+    }
+
+    /// Stop the host and return its whole stderr: the reader runs on its own thread, so a log read
+    /// while the host lives can trail what it has written.
+    fn stderr_after_stop(&mut self) -> String {
         let _ = self.child.kill();
         let _ = self.child.wait();
         drained::finish(&mut self.err_reader, &self.err, "stderr");
@@ -349,8 +353,14 @@ fn rxs_logs_name_the_rule_class_and_never_the_subject() {
     let _ = h.put("/v1/rxs/log1", None, &[(HDR, "agent:wsmarker:slugmarker")]);
     let _ = h.put("/v1/rxs/log2", None, &[(HDR, "repo:colonmarker/r")]);
     let _ = h.put("/v1/rxs/log3", None, &[(HDR, "alice whitemarker")]);
-    // A refusal is logged while the request is handled, before its answer, so each line is in the pipe by now.
-    let log = h.stopped_stderr();
+    // The refusal lines are what the assertions read: wait for all three, then stop the host so the
+    // negative check below runs on the whole log.
+    let end = Instant::now() + Duration::from_secs(30);
+    while ["reserved-prefix", "colon", "whitespace"].iter().any(|c| !h.stderr().lines().any(|l| l.contains("refused") && l.contains(c))) {
+        assert!(Instant::now() < end, "the refusal lines never reached stderr:\n{}", h.stderr());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let log = h.stderr_after_stop();
     assert!(
         log.lines().any(|l| l.contains("agent:") && l.to_lowercase().contains("reserved")),
         "the boot output must state the reserved prefixes:\n{log}"

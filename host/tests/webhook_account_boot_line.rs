@@ -11,6 +11,7 @@ mod private_tempdir;
 
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[path = "support/bound_port.rs"]
@@ -38,7 +39,7 @@ const SCRUB: &[&str] = &[
     SWITCH,
 ];
 
-type Log = drained::Log;
+type Log = Arc<Mutex<Vec<u8>>>;
 
 fn text(b: &Log) -> String {
     String::from_utf8_lossy(&b.lock().unwrap()).into_owned()
@@ -76,7 +77,6 @@ fn boot(switch: &str, extra: &[(&str, &str)]) -> String {
     let (out, _out_reader) = drained::spawn_reader(child.stdout.take().unwrap());
     let (err, mut err_reader) = drained::spawn_reader(child.stderr.take().unwrap());
     bound_port::wait_for_bound_port(&mut child, &out, &err, Duration::from_secs(60));
-    // EOF after the kill follows every line the host wrote, so "no webhook part" is checked against all of them.
     let _ = child.kill();
     let _ = child.wait();
     drained::finish(&mut err_reader, &err, "stderr");

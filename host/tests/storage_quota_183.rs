@@ -14,13 +14,14 @@ mod private_tempdir;
 
 use std::io::Write;
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[path = "support/bound_port.rs"]
 mod bound_port;
 use bound_port::wait_for_bound_port;
 
-type Log = drained::Log;
+type Log = Arc<Mutex<Vec<u8>>>;
 
 const VAR: &str = "RESTACT_QUOTA_STORAGE_BYTES";
 
@@ -52,7 +53,7 @@ fn text(log: &Log) -> String {
 fn assert_refuses_boot(env: &[(&str, &str)]) {
     let data = private_tempdir::private_tempdir();
     let mut child = spawn(data.path(), env);
-    let (_out, _out_reader) = drained::spawn_reader(child.stdout.take().expect("stdout"));
+    let (out, mut out_reader) = drained::spawn_reader(child.stdout.take().expect("stdout"));
     let (err, mut err_reader) = drained::spawn_reader(child.stderr.take().expect("stderr"));
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut status = None;
@@ -67,6 +68,7 @@ fn assert_refuses_boot(env: &[(&str, &str)]) {
         let _ = child.kill();
     }
     let _ = child.wait();
+    drained::finish(&mut out_reader, &out, "stdout");
     drained::finish(&mut err_reader, &err, "stderr");
     let e = text(&err);
     let status = status.unwrap_or_else(|| panic!("{env:?} must refuse boot, not serve; stderr:\n{e}"));
@@ -78,11 +80,12 @@ fn assert_refuses_boot(env: &[(&str, &str)]) {
 fn boot_stderr(env: &[(&str, &str)]) -> String {
     let data = private_tempdir::private_tempdir();
     let mut child = spawn(data.path(), env);
-    let (out, _out_reader) = drained::spawn_reader(child.stdout.take().expect("stdout"));
+    let (out, mut out_reader) = drained::spawn_reader(child.stdout.take().expect("stdout"));
     let (err, mut err_reader) = drained::spawn_reader(child.stderr.take().expect("stderr"));
     let _port = wait_for_bound_port(&mut child, &out, &err, Duration::from_secs(30));
     let _ = child.kill();
     let _ = child.wait();
+    drained::finish(&mut out_reader, &out, "stdout");
     drained::finish(&mut err_reader, &err, "stderr");
     text(&err)
 }

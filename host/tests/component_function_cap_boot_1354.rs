@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 mod bound_port;
 use bound_port::wait_for_bound_port;
 
-type Log = drained::Log;
+use drained::Log;
 
 const VAR: &str = "RESTACT_MAX_COMPONENT_FUNCTIONS";
 const VARS: [&str; 1] = [VAR];
@@ -41,7 +41,7 @@ fn text(log: &Log) -> String {
 fn assert_refuses_boot(var: &str, value: &str) {
     let data = private_tempdir::private_tempdir();
     let mut child = spawn(data.path(), &[(var, value)]);
-    let (_out, _out_reader) = drained::spawn_reader(child.stdout.take().expect("stdout"));
+    let (out, mut out_reader) = drained::spawn_reader(child.stdout.take().expect("stdout"));
     let (err, mut err_reader) = drained::spawn_reader(child.stderr.take().expect("stderr"));
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut status = None;
@@ -56,6 +56,7 @@ fn assert_refuses_boot(var: &str, value: &str) {
         let _ = child.kill();
     }
     let _ = child.wait();
+    drained::finish(&mut out_reader, &out, "stdout");
     drained::finish(&mut err_reader, &err, "stderr");
     let e = text(&err);
     let status = status.unwrap_or_else(|| panic!("{var}={value:?} must refuse boot, not serve; stderr:\n{e}"));

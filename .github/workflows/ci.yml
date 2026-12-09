@@ -673,7 +673,7 @@ jobs:
         run: bash scripts/build-py-runner.sh
       # restactd's whole suite, once, with every artifact above built and required (restact#366).
       # The lib/bin/doc tests run under cargo test and every integration binary under cargo-nextest (one
-      # process per test, binaries overlapping; .config/nextest.toml, whose serial/four/fixed-port groups
+      # process per test, binaries overlapping; .config/nextest.toml, whose serial/four groups
       # host-tests.sh checks against scripts/ci/thread-pins.sh). `make host-tests` runs the same script.
       - name: restactd tests (RESTACT_REQUIRE_JS/PY/DEMO/SDK=1)
         env:

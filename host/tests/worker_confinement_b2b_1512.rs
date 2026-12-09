@@ -33,12 +33,13 @@
 #![cfg(target_os = "linux")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "common/drained.rs"]
+mod drained;
 #[path = "common/private_tempdir.rs"]
 mod private_tempdir;
 #[path = "../src/tests/require_artifact.rs"]
 mod require_artifact;
 
-use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -89,21 +90,6 @@ fn artifacts() -> Option<PathBuf> {
             None
         }
     }
-}
-
-fn reader(mut s: impl Read + Send + 'static) -> Arc<Mutex<Vec<u8>>> {
-    let log = Arc::new(Mutex::new(Vec::new()));
-    let l2 = log.clone();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 8192];
-        loop {
-            match s.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => l2.lock().unwrap().extend_from_slice(&buf[..n]),
-            }
-        }
-    });
-    log
 }
 
 fn text(log: &Arc<Mutex<Vec<u8>>>) -> String {
@@ -249,8 +235,8 @@ fn boot_holding(dir: &Path, runner: &Path, env: &[(&str, &str)], clean_fds: bool
         }
     }
     let mut child = cmd.spawn().expect("spawn restactd");
-    let stdout = reader(child.stdout.take().unwrap());
-    let stderr = reader(child.stderr.take().unwrap());
+    let (stdout, mut out_reader) = drained::spawn_reader(child.stdout.take().unwrap());
+    let (stderr, mut err_reader) = drained::spawn_reader(child.stderr.take().unwrap());
     let end = Instant::now() + Duration::from_secs(60);
     loop {
         if let Some(line) = text(&stdout).lines().find(|l| l.starts_with("REST:ACT host on http://")) {
@@ -264,7 +250,8 @@ fn boot_holding(dir: &Path, runner: &Path, env: &[(&str, &str)], clean_fds: bool
             return Host { child, base, stderr };
         }
         if let Some(st) = child.try_wait().unwrap() {
-            std::thread::sleep(Duration::from_millis(100));
+            drained::finish(&mut out_reader, &stdout, "stdout");
+            drained::finish(&mut err_reader, &stderr, "stderr");
             panic!("host exited ({st}) instead of booting:\n{}", text(&stderr));
         }
         assert!(Instant::now() < end, "restactd neither booted nor exited in 60s");
