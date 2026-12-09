@@ -45,7 +45,7 @@ Key strings of a name list in JSON.stringify (js_json_free_keys_poll): each name
 the stringify releases a chunk at a time, charged 240 fuel a string, which is 10 units a chunk of 32 (250 a string) against the
 252.7 fuel a string that the ticks of that release measure: they are 6.74M each at a charge of 300 a string over 69,000 keys.
 
-Measured gaps on the runner build, from the loop cells: [...a] of three 6.8M, `a${k}b` 5.1M, ({ ...o }) of two 9.7M, Object.assign of
+Measured gaps on the runner build, from the loop cells: [...a] of three 6.8M, `a${k}b` 5.0M, ({ ...o }) of two 9.7M, Object.assign of
 one member 8.5M, a fresh 6-character key 7.7M and 27-character key 6.6M, a + b of two short strings 3.9M, [...it] of an exhausted
 iterator 5.3M to 5.5M, k + '' 5.8M. JSON.stringify({}, null, 10) stays at 10.0M, which no patch here touches.
 
