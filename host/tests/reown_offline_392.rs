@@ -33,6 +33,8 @@ mod drained;
 mod private_tempdir;
 #[path = "../src/tests/require_artifact.rs"]
 mod require_artifact;
+#[path = "common/shared_compile_cache.rs"]
+mod shared_compile_cache;
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -194,6 +196,7 @@ fn shell_quote(s: &str) -> String {
 }
 
 fn pty_cmdline(args: &[&str]) -> String {
+    // no-first-compile-lock: an offline command, it boots no runner
     let mut s = shell_quote(env!("CARGO_BIN_EXE_restactd"));
     for a in args {
         s.push(' ');
@@ -322,6 +325,7 @@ fn spawn(dir: Option<&Path>, env: &[(&str, &str)]) -> Outcome {
     for (k, v) in env {
         cmd.env(k, v);
     }
+    let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
     let mut child = cmd.spawn().expect("spawn restactd");
     let (stdout, mut out_reader) = drained::spawn_reader(child.stdout.take().unwrap());
     let (stderr, mut err_reader) = drained::spawn_reader(child.stderr.take().unwrap());
@@ -335,6 +339,7 @@ fn spawn(dir: Option<&Path>, env: &[(&str, &str)]) -> Outcome {
                 assert!(Instant::now() < h, "booted host never became healthy");
                 std::thread::sleep(Duration::from_millis(30));
             }
+            warm.warmed(&text(&stdout));
             return Outcome::Booted(Host { child, base, stderr });
         }
         if let Some(st) = child.try_wait().unwrap() {

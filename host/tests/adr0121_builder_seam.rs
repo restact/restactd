@@ -19,6 +19,8 @@ mod drained;
 mod private_tempdir;
 
 
+#[path = "common/shared_compile_cache.rs"]
+mod shared_compile_cache;
 #[path = "support/bound_port.rs"]
 mod bound_port;
 use bound_port::wait_for_bound_port;
@@ -41,10 +43,10 @@ fn text(l: &Log) -> String {
     String::from_utf8_lossy(&l.lock().unwrap()).into_owned()
 }
 
-fn spawn_child(prefix: &str) -> Child {
+fn spawn_child(prefix: &str) -> (Child, shared_compile_cache::FirstCompile) {
     let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "host_child", "--nocapture", "--test-threads=1"])
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", "host_child", "--nocapture", "--test-threads=1"])
         .current_dir(&repo)
         .env("SEAM_CHILD", "1")
         .env("SEAM_PREFIX", prefix)
@@ -58,9 +60,9 @@ fn spawn_child(prefix: &str) -> Child {
         .env_remove("RESTACT_RESERVED_SUBJECT_PREFIXES")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn child host")
+        .stderr(Stdio::piped());
+    let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
+    (cmd.spawn().expect("spawn child host"), warm)
 }
 
 fn put(port: u16, path: &str, subject: &str) -> u16 {
@@ -85,10 +87,11 @@ fn a_builder_reserved_prefix_is_enforced_by_the_booted_host() {
     if std::env::var("SEAM_CHILD").as_deref() == Ok("1") {
         return;
     }
-    let mut child = spawn_child("agent:");
+    let (mut child, warm) = spawn_child("agent:");
     let (out, _out_reader) = drained::spawn_reader(child.stdout.take().unwrap());
     let (err, mut err_reader) = drained::spawn_reader(child.stderr.take().unwrap());
     let port = wait_for_bound_port(&mut child, &out, &err, Duration::from_secs(90));
+    warm.warmed(&text(&out));
     let refused = put(port, "/v1/seam/a", "agent:ws:slug");
     let served = put(port, "/v1/seam/b", "repo:x");
     let _ = child.kill();
@@ -105,7 +108,7 @@ fn an_empty_builder_prefix_is_a_boot_error() {
     if std::env::var("SEAM_CHILD").as_deref() == Ok("1") {
         return;
     }
-    let mut child = spawn_child("");
+    let (mut child, _first_compile) = spawn_child("");
     let (out, mut out_reader) = drained::spawn_reader(child.stdout.take().unwrap());
     let (err, mut err_reader) = drained::spawn_reader(child.stderr.take().unwrap());
     let deadline = Instant::now() + Duration::from_secs(90);
@@ -141,17 +144,17 @@ fn a_non_unicode_reservation_variable_is_a_boot_error() {
         return;
     }
     for var in ["RESTACT_RESERVED_SUBJECT_PREFIXES", "RESTACT_EXTERNAL_SUBJECT_ALLOW"] {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_restactd"))
-            .env("RESTACT_BIND", "127.0.0.1:0")
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_restactd"));
+        cmd.env("RESTACT_BIND", "127.0.0.1:0")
             .env("RESTACT_JWT_SECRET", SECRET)
             .env_remove("RESTACT_DATABASE_URL")
             .env_remove("RESTACT_DATA_DIR")
             .env(var, std::ffi::OsStr::from_bytes(b"agent:\xff"))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn");
+            .stderr(Stdio::piped());
+        let _first_compile = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
+        let mut child = cmd.spawn().expect("spawn");
         let (out, mut out_reader) = drained::spawn_reader(child.stdout.take().unwrap());
         let (err, mut err_reader) = drained::spawn_reader(child.stderr.take().unwrap());
         let deadline = Instant::now() + Duration::from_secs(90);

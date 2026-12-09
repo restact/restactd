@@ -1,11 +1,11 @@
 //! Behavioural pins for the first-compile lock helper (restactd#1967, ADR-0119 D2): the lock serializes and fails
-//! open, the warm marker needs every tier, and the cache dir resolves as the host does.
+//! open, each tier has its own warm marker, and the cache dir resolves as the host does.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, dead_code)]
 
 #[path = "common/shared_compile_cache.rs"]
 mod shared_compile_cache;
 
-use shared_compile_cache::{first_compile_lock_in, resolve_dir};
+use shared_compile_cache::{env_runners, first_compile_lock, first_compile_lock_in, resolve_dir};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -86,35 +86,58 @@ fn an_unusable_cache_dir_or_lock_file_means_no_lock_and_no_marker() {
     let fc = first_compile_lock_in(Some(cache.clone()), &rs, BOUND);
     assert!(!fc.holds_lock());
     fc.warmed(&format!("{JS}{PY}"));
-    assert!(!cache.join("first-compile.warm").exists(), "no lock, no marker");
+    assert!(files(&cache) == ["first-compile.lock"], "no lock, no marker");
     // The cache is off.
     assert!(!first_compile_lock_in(None, &rs, BOUND).holds_lock());
 }
 
 #[test]
-fn the_marker_is_written_only_when_every_named_tier_printed_its_line() {
+fn a_tiers_marker_is_written_only_when_that_tier_printed_its_registered_line() {
     let root = scratch("marker");
     let rs = runners(&root);
-    for (case, out) in [
-        ("only javascript", JS.to_string()),
-        ("only python", PY.to_string()),
-        ("python off", format!("{JS}python: off (no runner)\n")),
-        ("a registered line without a digest", format!("{JS}python: /r/py.wasm\n")),
-        ("no lines", String::new()),
+    for (case, out, want) in [
+        ("only javascript", JS.to_string(), vec!["first-compile.lock", "first-compile.warm.javascript"]),
+        ("only python", PY.to_string(), vec!["first-compile.lock", "first-compile.warm.python"]),
+        ("python off", format!("{JS}python: off (no runner)\n"), vec!["first-compile.lock", "first-compile.warm.javascript"]),
+        ("a registered line without a digest", format!("{JS}python: /r/py.wasm\n"), vec!["first-compile.lock", "first-compile.warm.javascript"]),
+        ("no lines", String::new(), vec!["first-compile.lock"]),
     ] {
         let cache = root.join(format!("cache-{}", case.replace(' ', "-")));
         let fc = first_compile_lock_in(Some(cache.clone()), &rs, BOUND);
         assert!(fc.holds_lock());
         fc.warmed(&out);
-        assert!(!cache.join("first-compile.warm").exists(), "{case}: no marker");
+        assert_eq!(files(&cache), want, "{case}");
     }
     let cache = root.join("cache-all");
     let fc = first_compile_lock_in(Some(cache.clone()), &rs, BOUND);
     fc.warmed(&format!("{JS}{PY}"));
-    assert!(cache.join("first-compile.warm").is_file(), "every tier printed: marker written");
-    assert_eq!(files(&cache), ["first-compile.lock", "first-compile.warm"], "no temp file is left behind");
+    assert_eq!(
+        files(&cache),
+        ["first-compile.lock", "first-compile.warm.javascript", "first-compile.warm.python"],
+        "every tier printed: both markers, and no temp file is left behind"
+    );
     let next = first_compile_lock_in(Some(cache), &rs, BOUND);
     assert!(!next.holds_lock(), "a warm cache needs no lock");
+}
+
+#[test]
+fn a_javascript_only_boot_and_a_javascript_python_boot_leave_each_others_marker_warm() {
+    let root = scratch("tiers");
+    let rs = runners(&root);
+    let cache = root.join("cache");
+    first_compile_lock_in(Some(cache.clone()), &rs, BOUND).warmed(&format!("{JS}{PY}"));
+    assert!(!first_compile_lock_in(Some(cache.clone()), &rs[..1], BOUND).holds_lock(), "javascript alone is warm");
+    assert!(!first_compile_lock_in(Some(cache.clone()), &rs[1..], BOUND).holds_lock(), "python alone is warm");
+    let js_only = first_compile_lock_in(Some(cache.clone()), &rs[..1], BOUND);
+    js_only.warmed(JS);
+    assert!(!first_compile_lock_in(Some(cache.clone()), &rs, BOUND).holds_lock(), "a javascript-only boot did not unmark python");
+    // A cache warmed for javascript alone still owes the python compile.
+    let cold_py = scratch("tiers-cold-python").join("cache");
+    first_compile_lock_in(Some(cold_py.clone()), &rs[..1], BOUND).warmed(JS);
+    let both = first_compile_lock_in(Some(cold_py.clone()), &rs, BOUND);
+    assert!(both.holds_lock(), "a boot naming python waits for its compile");
+    both.warmed(&format!("{JS}{PY}"));
+    assert!(!first_compile_lock_in(Some(cold_py), &rs, BOUND).holds_lock());
 }
 
 #[test]
@@ -132,11 +155,11 @@ fn a_marker_that_cannot_be_published_leaves_no_temp_file_and_does_not_panic() {
     let root = scratch("publish");
     let rs = runners(&root);
     let cache = root.join("cache");
-    std::fs::create_dir_all(cache.join("first-compile.warm")).unwrap();
+    std::fs::create_dir_all(cache.join("first-compile.warm.javascript")).unwrap();
     let fc = first_compile_lock_in(Some(cache.clone()), &rs, BOUND);
     assert!(fc.holds_lock());
     fc.warmed(&format!("{JS}{PY}"));
-    assert_eq!(files(&cache), ["first-compile.lock", "first-compile.warm"]);
+    assert_eq!(files(&cache), ["first-compile.lock", "first-compile.warm.javascript", "first-compile.warm.python"]);
 }
 
 fn lookup<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
@@ -155,4 +178,29 @@ fn the_cache_dir_resolves_as_the_host_does() {
     assert_eq!(dir(&[("HOME", "/h")]), Some("/h/.cache/restactd".into()));
     assert_eq!(dir(&[("XDG_CACHE_HOME", "rel/x")]), None, "no usable base: the host's cache is off");
     assert_eq!(dir(&[]), None);
+}
+
+#[test]
+fn the_runners_a_command_boots_are_the_explicit_files_else_the_checkout_default_and_never_an_off_tier() {
+    let root = scratch("env-runners");
+    let rs = runners(&root);
+    let js_default = root.join("examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+    std::fs::create_dir_all(js_default.parent().unwrap()).unwrap();
+    std::fs::write(&js_default, "js").unwrap();
+    let mut cmd = std::process::Command::new("true");
+    cmd.current_dir(&root).env("RESTACT_JS_RUNNER_WASM", &rs[0].1).env_remove("RESTACT_PY_RUNNER_WASM");
+    assert_eq!(env_runners(&cmd), vec![rs[0].clone()], "an explicit file; an unset python tier has no default file here");
+    cmd.env_remove("RESTACT_JS_RUNNER_WASM");
+    assert_eq!(env_runners(&cmd), vec![("javascript", js_default)], "an unset tier boots the checkout default under the working dir");
+    cmd.env("RESTACT_JS_RUNNER_WASM", "off").env("RESTACT_PY_RUNNER_WASM", root.join("missing.wasm"));
+    assert!(env_runners(&cmd).is_empty(), "an off tier and a missing file boot nothing");
+}
+
+#[test]
+fn a_command_that_boots_no_runner_takes_no_lock() {
+    let root = scratch("no-runner-no-lock");
+    let mut cmd = std::process::Command::new("true");
+    cmd.env("RESTACT_COMPILE_CACHE_DIR", root.join("cache"));
+    assert!(!first_compile_lock(&cmd, &[]).holds_lock());
+    assert!(!root.join("cache").exists(), "no runner, no cache dir touched");
 }

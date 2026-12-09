@@ -150,6 +150,8 @@ const WAIT: Duration = Duration::from_secs(30);
 
 #[path = "support/bound_port.rs"]
 mod bound_port;
+#[path = "common/shared_compile_cache.rs"]
+mod shared_compile_cache;
 use bound_port::{closed_port, free_port, wait_for_bound_port};
 
 fn strip_env(cmd: &mut Command) {
@@ -269,6 +271,7 @@ impl HostProc {
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
+        let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
         let mut child = cmd.spawn().expect("spawn restactd");
         let err = spawn_reader(child.stderr.take().expect("piped stderr"));
         let out = spawn_reader(child.stdout.take().expect("piped stdout"));
@@ -293,6 +296,7 @@ impl HostProc {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+        warm.warmed(&String::from_utf8_lossy(&out.lock().expect("log mutex")));
         Self {
             child,
             base,
@@ -435,6 +439,7 @@ fn run_to_exit(extra_env: &[(&str, &str)]) -> (Option<i32>, String, String) {
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
+    let _first_compile = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
     let mut child = cmd.spawn().expect("spawn restactd");
     let mut err_pipe = child.stderr.take().expect("piped stderr");
     let mut out_pipe = child.stdout.take().expect("piped stdout");

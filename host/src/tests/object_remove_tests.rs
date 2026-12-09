@@ -231,6 +231,8 @@ impl Fx {
         let granted = |kind: VerbKind, data: bool, child: bool| {
             let mut s = NativeVerbSpec::new(kind, crate::policy::Policy::default_for("alice"));
             s.granted_data = data;
+            // The held cells park a verb inside its wall while other requests run, so the wall must outlast that hold on a loaded runner.
+            s.limits.wall_clock_ms = 60_000;
             s.data_properties = if native_props { declared(child) } else { Vec::new() };
             s
         };

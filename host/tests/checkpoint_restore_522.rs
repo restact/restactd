@@ -22,6 +22,8 @@ mod drained;
 mod private_tempdir;
 #[path = "../src/tests/require_artifact.rs"]
 mod require_artifact;
+#[path = "common/shared_compile_cache.rs"]
+mod shared_compile_cache;
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -112,6 +114,7 @@ impl Out {
 /// Run `restactd <args>` with the given data directory and extra environment. Every variable the
 /// commands read is cleared first, so nothing leaks in from the test runner's environment.
 fn run(args: &[&str], dir: Option<&Path>, env: &[(&str, &str)], stdin: Option<&str>) -> Out {
+    // no-first-compile-lock: an offline command, it boots no runner
     let mut c = Command::new(env!("CARGO_BIN_EXE_restactd"));
     c.args(args)
         .env_remove("RESTACT_DATA_DIR")
@@ -293,6 +296,7 @@ fn spawn(dir: &Path, env: &[(&str, &str)], token: Option<String>) -> Outcome {
             cmd.env(k, v);
         }
     }
+    let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
     let mut child = cmd.spawn().expect("spawn restactd");
     let (stdout, _stdout_reader) = drained::spawn_reader(child.stdout.take().unwrap());
     let (stderr, mut stderr_reader) = drained::spawn_reader(child.stderr.take().unwrap());
@@ -306,6 +310,7 @@ fn spawn(dir: &Path, env: &[(&str, &str)], token: Option<String>) -> Outcome {
                 assert!(Instant::now() < h, "booted host never became healthy");
                 std::thread::sleep(Duration::from_millis(30));
             }
+            warm.warmed(&text(&stdout));
             return Outcome::Booted(Host { child, port, base, stderr, token });
         }
         if let Some(st) = child.try_wait().unwrap() {
@@ -2104,6 +2109,7 @@ fn bounded(mut c: Command, secs: u64) -> Option<(i32, String, String)> {
 }
 
 fn restactd(dir: &Path) -> Command {
+    // no-first-compile-lock: an offline command, it boots no runner
     let mut c = Command::new(env!("CARGO_BIN_EXE_restactd"));
     c.env_remove("RESTACT_DATABASE_URL")
         .env_remove("RESTACT_ISOLATION")
@@ -2180,6 +2186,7 @@ fn m5_checkpoint_out_refuses_an_existing_partial_sibling() {
     let out = work.path().join("S");
     let script = r#"mkdir "$1/.S.partial-$$" && echo precious > "$1/.S.partial-$$/keep" && exec "$2" checkpoint --out "$1/S""#;
     let mut c = Command::new("sh");
+    // no-first-compile-lock: an offline checkpoint, it boots no runner
     c.args(["-c", script, "sh", work.path().to_str().unwrap(), env!("CARGO_BIN_EXE_restactd")])
         .env_remove("RESTACT_CHECKPOINT_DIR")
         .env_remove("RESTACT_DATABASE_URL")

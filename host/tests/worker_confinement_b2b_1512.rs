@@ -39,6 +39,8 @@ mod drained;
 mod private_tempdir;
 #[path = "../src/tests/require_artifact.rs"]
 mod require_artifact;
+#[path = "common/shared_compile_cache.rs"]
+mod shared_compile_cache;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -218,16 +220,17 @@ fn boot_with(dir: &Path, runner: &Path, env: &[(&str, &str)], clean_fds: bool) -
 /// `held` is a file the host is started holding open as descriptor 3 without close-on-exec, the way a supervisor
 /// hands a socket or a lock file to the process it starts. It implies `clean_fds`.
 fn boot_holding(dir: &Path, runner: &Path, env: &[(&str, &str)], clean_fds: bool, held: Option<&Path>) -> Host {
+    let exe = env!("CARGO_BIN_EXE_restactd");
     let mut cmd = if let Some(file) = held {
         let mut c = Command::new("bash");
-        c.args(["-c", &CLOSE_FDS.replace(r#"exec "$0""#, r#"exec 3<>"$1"; exec "$0""#), env!("CARGO_BIN_EXE_restactd")]).arg(file);
+        c.args(["-c", &CLOSE_FDS.replace(r#"exec "$0""#, r#"exec 3<>"$1"; exec "$0""#), exe]).arg(file);
         c
     } else if clean_fds {
         let mut c = Command::new("bash");
-        c.args(["-c", CLOSE_FDS, env!("CARGO_BIN_EXE_restactd")]);
+        c.args(["-c", CLOSE_FDS, exe]);
         c
     } else {
-        Command::new(env!("CARGO_BIN_EXE_restactd"))
+        Command::new(exe)
     };
     cmd.env("RESTACT_BIND", "127.0.0.1:0")
         .env_remove("RESTACT_DATABASE_URL")
@@ -250,6 +253,7 @@ fn boot_holding(dir: &Path, runner: &Path, env: &[(&str, &str)], clean_fds: bool
             cmd.env(k, v);
         }
     }
+    let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
     // Owned by a `Host` from the spawn on, so any panic after it (a reader thread that cannot start included)
     // kills and reaps the server instead of leaking it.
     let mut host = Host { child: cmd.spawn().expect("spawn restactd"), base: String::new(), stderr: Arc::default() };
@@ -266,6 +270,7 @@ fn boot_holding(dir: &Path, runner: &Path, env: &[(&str, &str)], clean_fds: bool
                 assert!(Instant::now() < h, "booted host never became healthy");
                 std::thread::sleep(Duration::from_millis(30));
             }
+            warm.warmed(&text(&stdout));
             host.base = base;
             return host;
         }
@@ -502,6 +507,7 @@ fn a_demo_verb_runs_under_isolation_over_the_artifact_query() {
 #[test]
 fn a_confined_worker_cannot_read_the_host_binary() {
     let Some(runner) = prerequisites() else { return };
+    // no-first-compile-lock: the path is read as data, nothing is spawned from it
     let exe = env!("CARGO_BIN_EXE_restactd");
     let off = probe_read(&runner, "off", None, exe);
     assert_eq!(off, format!("read {exe}: allowed"), "baseline: an unconfined worker reads the binary");
