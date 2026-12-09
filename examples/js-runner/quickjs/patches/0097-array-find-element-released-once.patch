@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Qi Deng <ikow@users.noreply.github.com>
+Date: Mon, 2 Nov 2026 11:57:09 -0800
+Subject: [PATCH] Clear Array.find value ownership after release (#1826)
+
+find, findIndex, findLast and findLastIndex freed each element at the end of a pass but left the variable pointing at
+it. When the
+interrupt handler (the runner's cpu-budget and wall-clock stop) ended the call at the poll of the next pass, the common
+exit
+path freed that variable a second time, and the array still owned the element: a heap use-after-free in the runner's
+linear
+memory. A verb's script reaches it with a large array of objects and any of the four calls, with no capability; the
+budget
+that stops a runaway script is what triggers it, and the fault ends the call as a runner fault. The patch sets the
+variable
+to undefined after the release, so the exit path frees nothing twice.
+
+Backported from quickjs-ng/quickjs e22ce4de4 (quickjs-ng#1826).
+Upstream: https://github.com/quickjs-ng/quickjs/commit/e22ce4de4362dc5fd4794cfa3c03fc7fdba5f015
+License: MIT
+---
+ quickjs.c |    1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/quickjs.c b/quickjs.c
+index db1260c6b..f847fbfa7 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -45806,6 +45806,7 @@ static JSValue js_array_find(JSContext *ctx, JSValueConst this_val,
+             }
+         }
+         JS_FreeValue(ctx, val);
++        val = JS_UNDEFINED;
+         JS_FreeValue(ctx, index_val);
+     }
+     JS_FreeValue(ctx, obj);
