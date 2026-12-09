@@ -44,6 +44,8 @@ struct Probe {
     committed: Mutex<Vec<(String, Vec<Vec<String>>)>>,
     /// (path, sections open) at each object write through the executor.
     puts: Mutex<Vec<(String, usize)>>,
+    /// A foreign deploy to run between a prepare's start and its commit: (route, bytes, deployer). Taken once.
+    race: Mutex<Option<(String, Vec<u8>, String)>>,
 }
 
 impl Probe {
@@ -109,6 +111,11 @@ impl Executor for SpyExec {
     fn register_script_runtime(&self, mt: &str, wasm: &[u8]) -> Result<String, crate::wasm_exec::RunnerRegisterError> { self.inner.register_script_runtime(mt, wasm) }
     fn prepare_deploy(&self, route: &str, bytes: &[u8], want_wasm: bool, opts: &DeployOptions) -> Result<crate::wasm_exec::PreparedDeploy, DeployError> {
         self.probe.on_prepare(route);
+        let race = self.probe.race.lock().unwrap().take();
+        if let Some((r, theirs, by)) = race.filter(|(r, _, _)| r == route) {
+            let policy = crate::policy::Policy::default_for(&by);
+            self.inner.deploy(&r, &theirs, DeployOptions { deployed_by: Some(by), policy, ..wait_opts() }).expect("the racing deploy");
+        }
         self.inner.prepare_deploy(route, bytes, want_wasm, opts)
     }
     fn commit_deploy(&self, route: &str, bytes: &[u8], prepared: crate::wasm_exec::PreparedDeploy, opts: DeployOptions) -> Result<DeployInfo, DeployError> {
@@ -404,6 +411,23 @@ fn a_route_recorded_as_deployed_by_another_principal_is_refused_even_with_an_ano
     assert_eq!(code_sha(&r, "fd/foreign:run"), Some(sha256_hex(&theirs)), "the tenant's verb is untouched");
     let boot = lines(&layer, TARGET_BOOT);
     assert!(boot.iter().any(|l| l.contains("held by another owner") && l.contains("fd/foreign:run")), "{boot:?}");
+}
+
+#[test]
+fn an_owner_who_takes_the_route_between_prepare_and_commit_is_refused_by_the_recheck_under_the_lock() {
+    let r = rig(ObjectBinding::Implicit);
+    let theirs = wat_unique(932);
+    *r.probe.race.lock().unwrap() = Some(("rc/raced:run".to_string(), theirs.clone(), "alice".to_string()));
+    let d = bundle(vec![verb("rc/raced:run", "a.wasm", true)], &[("a.wasm", &wat_unique(933))]);
+    let plan = plan_for(&r, &d);
+    let (layer, _g) = capture();
+    apply(&r, &plan).expect("an optional refusal does not refuse");
+    assert!(r.probe.race.lock().unwrap().is_none(), "the foreign deploy ran between the plan and the commit (the spy is live)");
+    assert!(r.probe.committed.lock().unwrap().is_empty(), "the seed never committed over the new owner");
+    assert_eq!(code_sha(&r, "rc/raced:run"), Some(sha256_hex(&theirs)), "alice's code is kept");
+    assert_eq!(r.st.exec.verb_policy("rc/raced:run").map(|p| p.owner).as_deref(), Some("alice"), "and alice still owns the route");
+    let boot = lines(&layer, TARGET_BOOT);
+    assert!(boot.iter().any(|l| l.contains("held by another owner") && l.contains("rc/raced:run")), "{boot:?}");
 }
 
 #[test]

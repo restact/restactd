@@ -128,7 +128,12 @@ impl Node {
     }
 
     fn owner(&self, route: &str) -> String {
-        let (c, b) = self.req("GET", &format!("/v1/{route}/history"), None, "application/json", b"");
+        self.owner_as(route, None)
+    }
+
+    /// History is a write-gated plane, so a tenant-owned route is read with the owner's token.
+    fn owner_as(&self, route: &str, token: Option<&str>) -> String {
+        let (c, b) = self.req("GET", &format!("/v1/{route}/history"), token, "application/json", b"");
         assert_eq!(c, 200, "history of {route}: {b}");
         serde_json::from_str::<Value>(&b).unwrap()["owner"].as_str().unwrap_or("").to_string()
     }
@@ -211,25 +216,32 @@ fn a_seed_racing_a_tenant_deploy_of_the_same_route_ends_with_one_owner() {
 
     let bun = bundle(vec![json!({ "verb": route, "module": "seed.js", "optional": true })]);
     let dirs = bun.path().to_str().unwrap().to_string();
-    let mut seeded = Node::spawn(&url, Some(&dirs));
-    // The tenant deploys while the other node boots and seeds.
+    // The tenant is first to the route; the design fixes the outcome: the seed refuses (optional: a warning)
+    // and the tenant keeps the route, whatever the other node does while it boots.
     let q = format!("/v1/modules?verb={route}&kind=action&lang=text/javascript&wall_ms=30000");
-    let mut last = 0;
+    let first = tenant.req("POST", &q, Some(&alice), "text/javascript", TENANT_JS.as_bytes()).0;
+    assert_eq!(first, 201, "the tenant's first deploy");
+    let mut seeded = Node::spawn(&url, Some(&dirs));
+    // The tenant keeps redeploying while the other node boots and seeds.
+    let mut last = first;
     let end = Instant::now() + Duration::from_secs(120);
     while Instant::now() < end {
         last = tenant.req("POST", &q, Some(&alice), "text/javascript", TENANT_JS.as_bytes()).0;
+        assert_eq!(last / 100, 2, "the owner's redeploy is never refused: {last}");
         if text(&seeded.stdout).contains("REST:ACT host on") {
             break;
         }
         std::thread::sleep(Duration::from_millis(5));
     }
     seeded.wait_up();
-    assert!(matches!(last, 201 | 409 | 403), "the tenant's last deploy was answered, got {last}");
-    let (a, b) = (tenant.owner(&route), seeded.owner(&route));
-    assert_eq!(a, b, "both nodes agree on the single owner of {route}");
-    assert!(a == "alice" || a == "anonymous", "the owner is the tenant or the seed, not a mixture: {a}");
-    // Whoever won, a deployed route answers with one code on both nodes.
-    let (c1, o1) = tenant.req("POST", &format!("/v1/{route}"), Some(&alice), "application/json", b"{}");
-    let (c2, o2) = seeded.req("POST", &format!("/v1/{route}"), Some(&alice), "application/json", b"{}");
-    assert_eq!((c1, &o1), (c2, &o2), "both nodes run the same code for {route}");
+    assert_eq!(last / 100, 2, "the tenant's last deploy was accepted, got {last}");
+    let out = format!("{}\n{}", text(&seeded.stdout), text(&seeded.stderr));
+    assert!(out.lines().any(|l| l.contains("warning") && l.contains(&route)), "the seed's refusal is logged and names the route:\n{out}");
+    assert_eq!(tenant.owner_as(&route, Some(&alice)), "alice", "the tenant owns {route} on its node");
+    assert_eq!(seeded.owner_as(&route, Some(&alice)), "alice", "the tenant owns {route} on the seeding node");
+    for (i, n) in [&tenant, &seeded].into_iter().enumerate() {
+        let (c, o) = n.req("POST", &format!("/v1/{route}"), Some(&alice), "application/json", b"{}");
+        assert_eq!(c, 200, "node {} runs {route}: {o}", i + 1);
+        assert!(o.contains("from-the-tenant") && !o.contains("from-the-seed"), "node {} runs the tenant's code: {o}", i + 1);
+    }
 }
