@@ -25,10 +25,10 @@ License: MIT
  1 file changed, 5 insertions(+), 1 deletion(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index d4c9ac7..1ed7843 100644
+index 0e9dbbd..98be828 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -22535,6 +22535,7 @@ typedef enum JSAsyncGeneratorStateEnum {
+@@ -23035,6 +23035,7 @@ typedef enum JSAsyncGeneratorStateEnum {
      JS_ASYNC_GENERATOR_STATE_SUSPENDED_YIELD,
      JS_ASYNC_GENERATOR_STATE_SUSPENDED_YIELD_STAR,
      JS_ASYNC_GENERATOR_STATE_EXECUTING,
@@ -36,7 +36,7 @@ index d4c9ac7..1ed7843 100644
      JS_ASYNC_GENERATOR_STATE_AWAITING_RETURN,
      JS_ASYNC_GENERATOR_STATE_COMPLETED,
  } JSAsyncGeneratorStateEnum;
-@@ -22772,6 +22773,7 @@ static void js_async_generator_resume_next(JSContext *ctx,
+@@ -23270,6 +23271,7 @@ static void js_async_generator_resume_next(JSContext *ctx,
          case JS_ASYNC_GENERATOR_STATE_EXECUTING:
              /* only happens when restarting execution after await() */
              goto resume_exec;
@@ -44,7 +44,7 @@ index d4c9ac7..1ed7843 100644
          case JS_ASYNC_GENERATOR_STATE_AWAITING_RETURN:
              goto done;
          case JS_ASYNC_GENERATOR_STATE_SUSPENDED_START:
-@@ -22839,6 +22841,7 @@ static void js_async_generator_resume_next(JSContext *ctx,
+@@ -23337,6 +23339,7 @@ static void js_async_generator_resume_next(JSContext *ctx,
                          s->func_state.throw_flag = true;
                          goto resume_exec;
                      }
@@ -52,7 +52,7 @@ index d4c9ac7..1ed7843 100644
                      goto done;
                  default:
                      abort();
-@@ -22883,8 +22886,9 @@ static JSValue js_async_generator_resolve_function(JSContext *ctx,
+@@ -23379,8 +23382,9 @@ static JSValue js_async_generator_resolve_function(JSContext *ctx,
          } else {
              js_async_generator_resolve(ctx, s, arg, true);
          }
@@ -63,3 +63,5 @@ index d4c9ac7..1ed7843 100644
          s->func_state.throw_flag = is_reject;
          if (is_reject) {
              JS_Throw(ctx, js_dup(arg));
+-- 
+2.56.1

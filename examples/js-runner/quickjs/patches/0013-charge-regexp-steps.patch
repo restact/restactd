@@ -41,7 +41,7 @@ License: MIT
  3 files changed, 210 insertions(+), 39 deletions(-)
 
 diff --git a/libregexp.c b/libregexp.c
-index 49c474c..53d350e 100644
+index 955d3fc..7788091 100644
 --- a/libregexp.c
 +++ b/libregexp.c
 @@ -74,6 +74,13 @@ typedef enum {
@@ -58,7 +58,7 @@ index 49c474c..53d350e 100644
  
  /* unicode code points */
  #define CP_LS   0x2028
-@@ -2787,7 +2794,9 @@ typedef struct {
+@@ -2789,7 +2796,9 @@ typedef struct {
      int cbuf_type;
      int capture_count;
      bool is_unicode;
@@ -69,30 +69,30 @@ index 49c474c..53d350e 100644
      void *opaque; /* used for stack overflow check */
  
      StackElem *stack_buf;
-@@ -2795,13 +2804,32 @@ typedef struct {
+@@ -2797,13 +2806,32 @@ typedef struct {
      StackElem static_stack_buf[32]; /* static stack to avoid allocation in most cases */
  } REExecContext;
  
--static int lre_poll_timeout(REExecContext *s)
 +/* The window of steps is used up: hand it to the embedder, or ask lre_check_timeout. Nonzero means stop. */
 +static no_inline int lre_expired(REExecContext *s)
- {
--    if (unlikely(--s->interrupt_counter <= 0)) {
--        s->interrupt_counter = INTERRUPT_COUNTER_INIT;
--        if (lre_check_timeout(s->opaque))
--            return LRE_RET_TIMEOUT;
++{
 +    int steps;
 +    if (!s->charge) {
 +        *s->pending = INTERRUPT_COUNTER_INIT;
 +        return lre_check_timeout(s->opaque) != 0;
-     }
++    }
 +    steps = LRE_STEPS_WINDOW - *s->pending;
 +    *s->pending = LRE_STEPS_WINDOW;
 +    return s->charge(s->opaque, steps) != 0;
 +}
 +
-+static int lre_poll_timeout(REExecContext *s)
-+{
+ static int lre_poll_timeout(REExecContext *s)
+ {
+-    if (unlikely(--s->interrupt_counter <= 0)) {
+-        s->interrupt_counter = INTERRUPT_COUNTER_INIT;
+-        if (lre_check_timeout(s->opaque))
+-            return LRE_RET_TIMEOUT;
+-    }
 +    if (unlikely(--*s->pending <= 0) && lre_expired(s))
 +        return LRE_RET_TIMEOUT;
 +    return 0;
@@ -107,7 +107,7 @@ index 49c474c..53d350e 100644
      return 0;
  }
  
-@@ -3234,10 +3262,14 @@ static intptr_t lre_exec_backtrack(REExecContext *s, uint8_t **capture,
+@@ -3236,10 +3264,14 @@ static intptr_t lre_exec_backtrack(REExecContext *s, uint8_t **capture,
          case REOP_backward_back_reference:
          case REOP_backward_back_reference_i:
              {
@@ -123,7 +123,7 @@ index 49c474c..53d350e 100644
  
                  n = *pc++;
                  pc1 = pc;
-@@ -3251,41 +3283,103 @@ static intptr_t lre_exec_backtrack(REExecContext *s, uint8_t **capture,
+@@ -3253,41 +3285,103 @@ static intptr_t lre_exec_backtrack(REExecContext *s, uint8_t **capture,
                      cptr1_end = capture[2 * val + 1];
                      /* test the first not empty capture */
                      if (cptr1_start && cptr1_end) {
@@ -245,7 +245,7 @@ index 49c474c..53d350e 100644
          case REOP_range:
          case REOP_range_i:
              {
-@@ -3383,9 +3477,9 @@ static intptr_t lre_exec_backtrack(REExecContext *s, uint8_t **capture,
+@@ -3385,9 +3479,9 @@ static intptr_t lre_exec_backtrack(REExecContext *s, uint8_t **capture,
  /* Return 1 if match, 0 if not match or < 0 if error (see LRE_RET_x). cindex is the
     starting position of the match and must be such as 0 <= cindex <=
     clen. */
@@ -258,7 +258,7 @@ index 49c474c..53d350e 100644
  {
      REExecContext s_s, *s = &s_s;
      int re_flags, i, ret;
-@@ -3399,7 +3493,13 @@ int lre_exec(uint8_t **capture,
+@@ -3401,7 +3495,13 @@ int lre_exec(uint8_t **capture,
      s->cbuf_type = cbuf_type;
      if (s->cbuf_type == 1 && s->is_unicode)
          s->cbuf_type = 2;
@@ -273,7 +273,7 @@ index 49c474c..53d350e 100644
      s->opaque = opaque;
  
      s->stack_buf = s->static_stack_buf;
-@@ -3423,6 +3523,14 @@ int lre_exec(uint8_t **capture,
+@@ -3425,6 +3525,14 @@ int lre_exec(uint8_t **capture,
      return ret;
  }
  
@@ -289,7 +289,7 @@ index 49c474c..53d350e 100644
  {
      return bc_buf[RE_HEADER_CAPTURE_COUNT] * 2 +
 diff --git a/libregexp.h b/libregexp.h
-index 44eded3..56b13a7 100644
+index 8656e98..631ec82 100644
 --- a/libregexp.h
 +++ b/libregexp.h
 @@ -61,6 +61,16 @@ const char *lre_get_groupnames(const uint8_t *bc_buf);
@@ -310,10 +310,10 @@ index 44eded3..56b13a7 100644
  int lre_parse_escape(const uint8_t **pp, int allow_utf16);
  /* lre_is_space() is provided as an inline in libunicode.h */
 diff --git a/quickjs.c b/quickjs.c
-index 6cd9c42..fb064d4 100644
+index 4467c9b..db0e7a4 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -606,6 +606,7 @@ struct JSContext {
+@@ -622,6 +622,7 @@ struct JSContext {
  
      /* when the counter reaches zero, JSRutime.interrupt_handler is called */
      int interrupt_counter;
@@ -321,7 +321,7 @@ index 6cd9c42..fb064d4 100644
  
      struct list_head loaded_modules; /* list of JSModuleDef.link */
  
-@@ -2931,6 +2932,7 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
+@@ -3004,6 +3005,7 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
          return NULL;
      }
      ctx->rt = rt;
@@ -329,7 +329,7 @@ index 6cd9c42..fb064d4 100644
      list_add_tail(&ctx->link, &rt->context_list);
      for(i = 0; i < rt->class_count; i++)
          ctx->class_proto[i] = JS_NULL;
-@@ -8818,6 +8820,8 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
+@@ -9073,6 +9075,8 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
  #define JS_POLL_ATOF_COPY_UNITS  128 /* a chunk of the copy, about 15 fuel a character */
  #define JS_POLL_ITERATOR_STEP_UNITS 1 /* one step of a built-in iterator taken by a native consumer (50 to 500 fuel) */
  #define JS_POLL_VIRTUAL_STEP_UNITS 2 /* one step of an array iterator over an array-like, beside that: a generic Get of the length and of the element (about 500 fuel) */
@@ -338,7 +338,7 @@ index 6cd9c42..fb064d4 100644
  
  /* A charge is at most one tick, so the int counter cannot overflow and a huge
     operand cannot skip the handler. */
-@@ -48360,6 +48364,36 @@ static JSValue js_string_match(JSContext *ctx, JSValueConst this_val,
+@@ -48885,6 +48889,36 @@ static JSValue js_string_match(JSContext *ctx, JSValueConst this_val,
      return result;
  }
  
@@ -375,8 +375,8 @@ index 6cd9c42..fb064d4 100644
  static JSValue js_string___GetSubstitution(JSContext *ctx, JSValueConst this_val,
                                             int argc, JSValueConst *argv)
  {
-@@ -50562,6 +50596,21 @@ int lre_check_timeout(void *opaque)
-             rt->interrupt_handler(rt, rt->interrupt_opaque));
+@@ -51095,6 +51129,21 @@ int lre_check_timeout(void *opaque)
+             rt->interrupt_handler(ctx, rt->interrupt_opaque));
  }
  
 +/* A regexp match's steps (a loop iteration or backtrack, 100 to 400 fuel) are 2 to the unit on the context counter, so
@@ -391,13 +391,13 @@ index 6cd9c42..fb064d4 100644
 +        return 0;
 +    ctx->interrupt_counter = JS_INTERRUPT_COUNTER_INIT;
 +    return (rt->interrupt_handler &&
-+            rt->interrupt_handler(rt, rt->interrupt_opaque));
++            rt->interrupt_handler(ctx, rt->interrupt_opaque));
 +}
 +
  void *lre_realloc(void *opaque, void *ptr, size_t size)
  {
      JSContext *ctx = opaque;
-@@ -50683,9 +50732,14 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
+@@ -51222,9 +51271,14 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
      if (last_index > str->len) {
          rc = 2;
      } else {
@@ -415,7 +415,7 @@ index 6cd9c42..fb064d4 100644
      }
      if (rc != 1) {
          if (rc >= 0) {
-@@ -50903,8 +50957,9 @@ static JSValue JS_RegExpDelete(JSContext *ctx, JSValueConst this_val, JSValue ar
+@@ -51441,8 +51495,9 @@ static JSValue JS_RegExpDelete(JSContext *ctx, JSValueConst this_val, JSValue ar
          if (last_index > str->len)
              break;
  
@@ -427,7 +427,7 @@ index 6cd9c42..fb064d4 100644
          if (ret != 1) {
              if (ret >= 0) {
                  if (ret == 2 || (re_flags & (LRE_FLAG_GLOBAL | LRE_FLAG_STICKY))) {
-@@ -50933,10 +50988,8 @@ static JSValue JS_RegExpDelete(JSContext *ctx, JSValueConst this_val, JSValue ar
+@@ -51471,10 +51526,8 @@ static JSValue JS_RegExpDelete(JSContext *ctx, JSValueConst this_val, JSValue ar
          start = (capture[0] - str_buf) >> shift;
          end = (capture[1] - str_buf) >> shift;
          last_index = end;
@@ -440,7 +440,7 @@ index 6cd9c42..fb064d4 100644
          next_src_pos = end;
          if (!(re_flags & LRE_FLAG_GLOBAL)) {
              if (JS_SetProperty(ctx, this_val, JS_ATOM_lastIndex,
-@@ -50953,7 +51006,7 @@ static JSValue JS_RegExpDelete(JSContext *ctx, JSValueConst this_val, JSValue ar
+@@ -51491,7 +51544,7 @@ static JSValue JS_RegExpDelete(JSContext *ctx, JSValueConst this_val, JSValue ar
          }
          last_index = end;
      }
@@ -449,3 +449,5 @@ index 6cd9c42..fb064d4 100644
          goto fail;
      JS_FreeValue(ctx, str_val);
      js_free(ctx, capture);
+-- 
+2.56.1

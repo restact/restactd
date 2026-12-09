@@ -35,10 +35,10 @@ License: MIT
  1 file changed, 21 insertions(+), 9 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index b952554..7e04aa4 100644
+index 401ec86..5caa0cb 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -8959,7 +8959,8 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
+@@ -9349,7 +9349,8 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
  #define JS_POLL_NAMED_UNITS        6 /* exec: a named capture, beside its place in the result: its atom and its property of `groups` (about 2,500 fuel) */
  #define JS_POLL_INDICES_UNITS      6 /* exec with the d flag: a capture's [start, end] array and its place in indices (3,000 to 5,300 fuel) */
  #define JS_POLL_NAMED_INDICES_UNITS 10 /* exec with the d flag: a named capture's property of indices.groups (grows with the group count) */
@@ -48,7 +48,7 @@ index b952554..7e04aa4 100644
  #define JS_POLL_SEARCH_WORK    65536 /* characters one chunk of an array search may compare, so a long needle polls after fewer elements */
  #define JS_POLL_SCAN_SHIFT         4 /* JS_POLL_CHARS_PER_UNIT as a shift, for a scan (about 8 fuel a position) */
  #define JS_POLL_SCAN_WINDOW (JS_INTERRUPT_POLL_INTERVAL << JS_POLL_SCAN_SHIFT) /* positions one scan covers before it charges and polls */
-@@ -51954,7 +51955,7 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
+@@ -52627,7 +52628,7 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
      ValueBuffer v_b, *results = &v_b;
      int nextSourcePosition, n, j, functionalReplace, is_global, fullUnicode;
      uint32_t nCaptures;
@@ -57,7 +57,7 @@ index b952554..7e04aa4 100644
  
      if (!JS_IsObject(rx))
          return JS_ThrowTypeErrorNotAnObject(ctx);
-@@ -52123,14 +52124,25 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
+@@ -52796,14 +52797,25 @@ static JSValue js_regexp_Symbol_replace(JSContext *ctx, JSValueConst this_val,
              nextSourcePosition = position + JS_VALUE_GET_STRING(matched)->len;
          }
      }
@@ -91,5 +91,4 @@ index b952554..7e04aa4 100644
      res = string_buffer_end(b);
      goto done1;
 -- 
-2.56.0
-
+2.56.1

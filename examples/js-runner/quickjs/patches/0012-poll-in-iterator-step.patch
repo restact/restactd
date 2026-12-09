@@ -19,14 +19,14 @@ object it walks is not a fast array.
 Upstream: none yet
 License: MIT
 ---
- quickjs.c | 45 ++++++++++++++++++++++++++++++++++++---------
- 1 file changed, 36 insertions(+), 9 deletions(-)
+ quickjs.c | 47 +++++++++++++++++++++++++++++++++++++----------
+ 1 file changed, 37 insertions(+), 10 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index a10202c..6cd9c42 100644
+index e1c35c5..4467c9b 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -8816,6 +8816,8 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
+@@ -9071,6 +9071,8 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
  #define JS_POLL_ATOF_CHUNK      2048 /* characters of a number's text scanned or copied per poll */
  #define JS_POLL_ATOF_SCAN_UNITS  256 /* a chunk of the scan, about 30 fuel a character */
  #define JS_POLL_ATOF_COPY_UNITS  128 /* a chunk of the copy, about 15 fuel a character */
@@ -35,7 +35,7 @@ index a10202c..6cd9c42 100644
  
  /* A charge is at most one tick, so the int counter cannot overflow and a huge
     operand cannot skip the handler. */
-@@ -17371,10 +17373,12 @@ static JSValue JS_GetIterator(JSContext *ctx, JSValueConst obj, bool is_async)
+@@ -17635,10 +17637,12 @@ static JSValue JS_GetIterator(JSContext *ctx, JSValueConst obj, bool is_async)
      return ret;
  }
  
@@ -52,7 +52,7 @@ index a10202c..6cd9c42 100644
  {
      JSValue obj;
  
-@@ -17392,6 +17396,10 @@ static JSValue JS_IteratorNext2(JSContext *ctx, JSValueConst enum_obj,
+@@ -17656,6 +17660,10 @@ static JSValue JS_IteratorNext2(JSContext *ctx, JSValueConst enum_obj,
                  args[0] = JS_UNDEFINED;
                  argv = args;
              }
@@ -63,15 +63,15 @@ index a10202c..6cd9c42 100644
              func = p->u.cfunc.c_function;
              return func.iterator_next(ctx, enum_obj, argc, argv,
                                        pdone, p->u.cfunc.magic);
-@@ -17412,14 +17420,21 @@ static JSValue JS_IteratorNext2(JSContext *ctx, JSValueConst enum_obj,
-     return JS_EXCEPTION;
- }
+@@ -17678,15 +17686,21 @@ static JSValue JS_IteratorNext2(JSContext *ctx, JSValueConst enum_obj,
  
--static JSValue JS_IteratorNext(JSContext *ctx, JSValueConst enum_obj,
--                               JSValueConst method,
--                               int argc, JSValueConst *argv, int *pdone)
+ enum { JS_ITERATOR_NEXT_DROP_VALUE = 1 };
+ 
+-static JSValue JS_IteratorNext1(JSContext *ctx, JSValueConst enum_obj,
 +static JSValue JS_IteratorNext2(JSContext *ctx, JSValueConst enum_obj,
-+                                JSValueConst method,
+                                 JSValueConst method,
+-                                int argc, JSValueConst *argv,
+-                                int *pdone, int flags)
 +                                int argc, JSValueConst *argv, int *pdone)
 +{
 +    return js_iterator_next2(ctx, enum_obj, method, argc, argv, pdone, true);
@@ -79,7 +79,7 @@ index a10202c..6cd9c42 100644
 +
 +static inline __attribute__((always_inline))
 +JSValue js_iterator_next(JSContext *ctx, JSValueConst enum_obj, JSValueConst method,
-+                         int argc, JSValueConst *argv, int *pdone, bool poll)
++                         int argc, JSValueConst *argv, int *pdone, int flags, bool poll)
  {
      JSValue obj, value, done_val;
      int done;
@@ -89,30 +89,37 @@ index a10202c..6cd9c42 100644
      if (JS_IsException(obj))
          goto fail;
      if (likely(done == 0)) {
-@@ -17447,6 +17462,13 @@ static JSValue JS_IteratorNext(JSContext *ctx, JSValueConst enum_obj,
+@@ -17714,11 +17728,19 @@ static JSValue JS_IteratorNext1(JSContext *ctx, JSValueConst enum_obj,
      return JS_EXCEPTION;
  }
  
-+static JSValue JS_IteratorNext(JSContext *ctx, JSValueConst enum_obj,
-+                               JSValueConst method,
-+                               int argc, JSValueConst *argv, int *pdone)
++static JSValue JS_IteratorNext1(JSContext *ctx, JSValueConst enum_obj,
++                                JSValueConst method,
++                                int argc, JSValueConst *argv,
++                                int *pdone, int flags)
 +{
-+    return js_iterator_next(ctx, enum_obj, method, argc, argv, pdone, true);
++    return js_iterator_next(ctx, enum_obj, method, argc, argv, pdone, flags, true);
 +}
 +
+ static JSValue JS_IteratorNext(JSContext *ctx, JSValueConst enum_obj,
+                                JSValueConst method,
+                                int argc, JSValueConst *argv, int *pdone)
+ {
+-    return JS_IteratorNext1(ctx, enum_obj, method, argc, argv, pdone, 0);
++    return js_iterator_next(ctx, enum_obj, method, argc, argv, pdone, 0, true);
+ }
+ 
  /* return < 0 in case of exception */
- static int JS_IteratorClose(JSContext *ctx, JSValueConst enum_obj,
-                             bool is_exception_pending)
-@@ -17519,7 +17541,7 @@ static __exception int js_for_of_next(JSContext *ctx, JSValue *sp, int offset)
+@@ -17793,7 +17815,7 @@ static __exception int js_for_of_next(JSContext *ctx, JSValue *sp, int offset)
      int done = 1;
  
      if (likely(!JS_IsUndefined(sp[offset]))) {
 -        value = JS_IteratorNext(ctx, sp[offset], sp[offset + 1], 0, NULL, &done);
-+        value = js_iterator_next(ctx, sp[offset], sp[offset + 1], 0, NULL, &done, false);
++        value = js_iterator_next(ctx, sp[offset], sp[offset + 1], 0, NULL, &done, 0, false);
          if (JS_IsException(value))
              done = -1;
          if (done) {
-@@ -45547,6 +45569,11 @@ static JSValue js_array_iterator_next(JSContext *ctx, JSValueConst this_val,
+@@ -46074,6 +46096,11 @@ static JSValue js_array_iterator_next(JSContext *ctx, JSValueConst this_val,
          }
          len = p->u.array.count;
      } else {
@@ -124,3 +131,5 @@ index a10202c..6cd9c42 100644
          if (js_get_length32(ctx, &len, it->obj)) {
          fail1:
              *pdone = false;
+-- 
+2.56.1

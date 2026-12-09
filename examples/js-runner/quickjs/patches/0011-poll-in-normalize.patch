@@ -30,13 +30,13 @@ normalize and localeCompare pass the context as libunicode's opaque pointer.
 Upstream: none yet
 License: MIT
 ---
- libunicode.c | 137 ++++++++++++++++++++++++++++++++++++++-------------
+ libunicode.c | 147 ++++++++++++++++++++++++++++++++++++++-------------
  libunicode.h |   7 ++-
- quickjs.c    |  73 ++++++++++++++++++++++++---
- 3 files changed, 175 insertions(+), 42 deletions(-)
+ quickjs.c    |  75 +++++++++++++++++++++++---
+ 3 files changed, 182 insertions(+), 47 deletions(-)
 
 diff --git a/libunicode.c b/libunicode.c
-index 6d53933..783671f 100644
+index 5a681bf..12e6d0b 100644
 --- a/libunicode.c
 +++ b/libunicode.c
 @@ -973,42 +973,86 @@ static int unicode_get_cc(uint32_t c)
@@ -44,6 +44,8 @@ index 6d53933..783671f 100644
  }
  
 -static void sort_cc(int *buf, int len)
+-{
+-    int i, j, k, cc, cc1, start, ch1;
 +/* Work is counted in steps, about one table lookup (150 to 1000 fuel), and
 +   handed to the embedder's unicode_check_interrupt a window of them at a
 +   time. A nonzero answer means the run must stop. */
@@ -55,11 +57,7 @@ index 6d53933..783671f 100644
 +#define UNICODE_GET_CC_STEPS 2 /* a combining-class lookup: 20 fuel past the table, up to 1,200 inside it */
 +#define UNICODE_COMPOSE_STEPS 2 /* looking a pair up in the composition table: a binary search, about 2,000 fuel */
 +#define UNICODE_SCAN_HALF_STEPS 3 /* a character outside a run of marks, in half steps: one lookup and the loop around it */
-+
-+static int unicode_no_interrupt(void *opaque, int steps)
- {
--    int i, j, k, cc, cc1, start, ch1;
--
+ 
 -    for(i = 0; i < len; i++) {
 -        cc = unicode_get_cc(buf[i]);
 -        if (cc != 0) {
@@ -73,9 +71,21 @@ index 6d53933..783671f 100644
 -                k = j - 1;
 -                while (k >= start) {
 -                    if (unicode_get_cc(buf[k]) <= cc1)
+-                        break;
+-                    buf[k + 1] = buf[k];
+-                    k--;
+-                }
+-                buf[k + 1] = ch1;
+-                j++;
+-            }
+-            i = j;
+-        }
+-    }
++static int unicode_no_interrupt(void *opaque, int steps)
++{
 +    return 0;
-+}
-+
+ }
+ 
 +/* `w` is a counter the caller keeps in a local, `t_` a local int. */
 +#define UNICODE_POLL(opaque, w, n) /* uses `interrupt` */ \
 +    (((w) += (n)) >= UNICODE_POLL_WINDOW && \
@@ -101,9 +111,7 @@ index 6d53933..783671f 100644
 +                    ch1 = buf[j];
 +                    cc1 = unicode_get_cc(ch1);
 +                    if (cc1 == 0)
-                         break;
--                    buf[k + 1] = buf[k];
--                    k--;
++                        break;
 +                    k = j - 1;
 +                    while (k >= start) {
 +                        if (unicode_get_cc(buf[k]) <= cc1)
@@ -117,24 +125,21 @@ index 6d53933..783671f 100644
 +                    j++;
 +                    if (UNICODE_POLL(opaque, w, 2 * UNICODE_GET_CC_STEPS))
 +                        goto stop;
-                 }
--                buf[k + 1] = ch1;
--                j++;
++                }
 +                runs += j - start - 1;
 +                i = j;
-             }
--            i = j;
-         }
++            }
++        }
 +        if (UNICODE_POLL(opaque, w, ((i - from - runs) * UNICODE_SCAN_HALF_STEPS) >> 1))
 +            goto stop;
-     }
++    }
 +    *work = w;
 +    return 0;
 + stop:
 +    *work = w;
 +    return -1;
- }
- 
++}
++
 +/* `work` counts the lookups; the caller polls between calls. */
  static void to_nfd_rec(DynBuf *dbuf,
 -                       const int *src, int src_len, int is_compat)
@@ -291,10 +296,10 @@ index 66c0b38..9e14bfe 100644
  /* Unicode character range functions */
  
 diff --git a/quickjs.c b/quickjs.c
-index 91d1953..a10202c 100644
+index 209cab0..e1c35c5 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -8809,6 +8809,10 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
+@@ -9064,6 +9064,10 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
  #define JS_POLL_BIGINT_GROUP       8 /* parsing or writing a group of 9 decimal digits (about 200 fuel), in limb steps */
  #define JS_POLL_BIGINT_DIGIT_CHUNK 2048 /* digits of a power-of-two radix converted per poll */
  #define JS_POLL_BIGINT_DIGITS_PER_UNIT 4 /* digits of a power-of-two radix converted (parsing: about 73 fuel each, so a unit is about 290 fuel) */
@@ -305,7 +310,7 @@ index 91d1953..a10202c 100644
  #define JS_POLL_ATOF_CHUNK      2048 /* characters of a number's text scanned or copied per poll */
  #define JS_POLL_ATOF_SCAN_UNITS  256 /* a chunk of the scan, about 30 fuel a character */
  #define JS_POLL_ATOF_COPY_UNITS  128 /* a chunk of the copy, about 15 fuel a character */
-@@ -49026,6 +49030,14 @@ static bool test_final_sigma(JSString *p, int sigma_pos)
+@@ -49559,6 +49563,14 @@ static bool test_final_sigma(JSString *p, int sigma_pos)
      return !lre_is_cased(c1);
  }
  
@@ -320,7 +325,7 @@ index 91d1953..a10202c 100644
  static int to_utf32_buf(JSContext *ctx, JSString *p, uint32_t **pbuf)
  {
      uint32_t *b;
-@@ -49034,9 +49046,24 @@ static int to_utf32_buf(JSContext *ctx, JSString *p, uint32_t **pbuf)
+@@ -49567,9 +49579,24 @@ static int to_utf32_buf(JSContext *ctx, JSString *p, uint32_t **pbuf)
      j = -1;
      n = p->len;
      b = js_malloc(ctx, max_int(1, n) * sizeof(*b));
@@ -348,12 +353,13 @@ index 91d1953..a10202c 100644
      *pbuf = b;
      return j;
  }
-@@ -49070,24 +49097,41 @@ static JSValue js_string_localeCompare(JSContext *ctx, JSValueConst this_val,
+@@ -49602,23 +49629,42 @@ static JSValue js_string_localeCompare(JSContext *ctx, JSValueConst this_val,
+         goto exception;
  
      // TODO(bnoordhuis) skip normalization when input is latin1
-     an = unicode_normalize(&ts, as, an, UNICODE_NFC, ctx,
--                           (DynBufReallocFunc *)js_realloc);
-+                           (DynBufReallocFunc *)js_realloc, js_unicode_interrupt);
+-    an = unicode_normalize(&ts, as, an, UNICODE_NFC, ctx, js_dbuf_realloc);
++    an = unicode_normalize(&ts, as, an, UNICODE_NFC, ctx,
++                           js_dbuf_realloc, js_unicode_interrupt);
      if (an == -1)
          goto exception;
 +    if (js_poll_interrupts_n(ctx, JS_POLL_NORMALIZE_UNITS)) {
@@ -364,9 +370,9 @@ index 91d1953..a10202c 100644
      as = ts;
  
      // TODO(bnoordhuis) skip normalization when input is latin1
-     bn = unicode_normalize(&ts, bs, bn, UNICODE_NFC, ctx,
--                           (DynBufReallocFunc *)js_realloc);
-+                           (DynBufReallocFunc *)js_realloc, js_unicode_interrupt);
+-    bn = unicode_normalize(&ts, bs, bn, UNICODE_NFC, ctx, js_dbuf_realloc);
++    bn = unicode_normalize(&ts, bs, bn, UNICODE_NFC, ctx,
++                           js_dbuf_realloc, js_unicode_interrupt);
      if (bn == -1)
          goto exception;
 +    if (js_poll_interrupts_n(ctx, JS_POLL_NORMALIZE_UNITS)) {
@@ -393,7 +399,7 @@ index 91d1953..a10202c 100644
      if (i < n)
          cmp = compare_u32(as[i], bs[i]);
      else
-@@ -49160,7 +49204,16 @@ static JSValue JS_NewUTF32String(JSContext *ctx, const uint32_t *buf, int len)
+@@ -49691,7 +49737,16 @@ static JSValue JS_NewUTF32String(JSContext *ctx, const uint32_t *buf, int len)
      StringBuffer b_s, *b = &b_s;
      if (string_buffer_init(ctx, b, len))
          return JS_EXCEPTION;
@@ -411,12 +417,12 @@ index 91d1953..a10202c 100644
          if (string_buffer_putc(b, buf[i]))
              goto fail;
      }
-@@ -49220,10 +49273,14 @@ static JSValue js_string_normalize(JSContext *ctx, JSValueConst this_val,
+@@ -49751,10 +49806,14 @@ static JSValue js_string_normalize(JSContext *ctx, JSValueConst this_val,
      }
  
      out_len = unicode_normalize(&out_buf, buf, buf_len, n_type,
--                                ctx->rt, (DynBufReallocFunc *)js_realloc_rt);
-+                                ctx, (DynBufReallocFunc *)lre_realloc, js_unicode_interrupt);
+-                                ctx, js_dbuf_realloc);
++                                ctx, js_dbuf_realloc, js_unicode_interrupt);
      js_free(ctx, buf);
      if (out_len < 0)
          return JS_EXCEPTION;
@@ -427,3 +433,5 @@ index 91d1953..a10202c 100644
      val = JS_NewUTF32String(ctx, out_buf, out_len);
      js_free(ctx, out_buf);
      return val;
+-- 
+2.56.1

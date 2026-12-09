@@ -1,7 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: John Preston <johnprestonmail@gmail.com>
 Date: Thu, 12 Nov 2026 22:12:51 +0400
-Subject: [PATCH] Release the element functions when Promise.allSettled() or any() fails
+Subject: [PATCH] Release the element functions when Promise.allSettled() or
+ any() fails
 
 Promise.allSettled and Promise.any create a resolve function per element (a reject function too for allSettled, a
 placeholder in the errors array for any); when one of those allocations failed the call left with the element's
@@ -14,14 +15,14 @@ Backported from TelegramMessenger/quickjs 397b59c (quickjs-ng#1917).
 Upstream: https://github.com/TelegramMessenger/quickjs/commit/397b59cbd789c8d06b71b9c04f001ebb64c54d4f
 License: MIT
 ---
- quickjs.c |    6 +++++-
+ quickjs.c | 6 +++++-
  1 file changed, 5 insertions(+), 1 deletion(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index f265080c0..a3342c10c 100644
+index b240a8d..717863c 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -57687,12 +57687,16 @@ static JSValue js_promise_all(JSContext *ctx, JSValueConst this_val,
+@@ -59938,12 +59938,16 @@ static JSValue js_promise_all(JSContext *ctx, JSValueConst this_val,
                                          magic | 4, 5, resolve_element_data);
                  if (JS_IsException(reject_element)) {
                      JS_FreeValue(ctx, next_promise);
@@ -39,3 +40,5 @@ index f265080c0..a3342c10c 100644
                  reject_element = resolve_element;
                  resolve_element = js_dup(resolving_funcs[0]);
              } else {
+-- 
+2.56.1

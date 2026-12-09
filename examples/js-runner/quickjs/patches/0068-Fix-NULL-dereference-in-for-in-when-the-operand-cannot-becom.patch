@@ -1,7 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: John Preston <johnprestonmail@gmail.com>
 Date: Thu, 12 Nov 2026 22:07:05 +0400
-Subject: [PATCH] Fix NULL dereference in for-in when the operand cannot become an object
+Subject: [PATCH] Fix NULL dereference in for-in when the operand cannot become
+ an object
 
 build_for_in_iterator converts a primitive operand with JS_ToObjectFree and did not look
 at the result. When the conversion failed it went on with JS_EXCEPTION: stored it in the
@@ -22,14 +23,14 @@ Backported from TelegramMessenger/quickjs ec27050 (quickjs-ng#1917).
 Upstream: https://github.com/TelegramMessenger/quickjs/commit/ec2705030dfef48843a7e10748320847857a26c0
 License: MIT
 ---
- quickjs.c |    2 ++
+ quickjs.c | 2 ++
  1 file changed, 2 insertions(+)
 
 diff --git a/quickjs.c b/quickjs.c
-index a11ad97..e902b44 100644
+index 54d04bb..e2f2482 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -17659,6 +17659,8 @@ static JSValue build_for_in_iterator(JSContext *ctx, JSValue obj)
+@@ -18069,6 +18069,8 @@ static JSValue build_for_in_iterator(JSContext *ctx, JSValue obj)
      tag = JS_VALUE_GET_TAG(obj);
      if (tag != JS_TAG_OBJECT && tag != JS_TAG_NULL && tag != JS_TAG_UNDEFINED) {
          obj = JS_ToObjectFree(ctx, obj);
@@ -39,5 +40,4 @@ index a11ad97..e902b44 100644
  
      it = js_malloc(ctx, sizeof(*it));
 -- 
-2.56.0
-
+2.56.1

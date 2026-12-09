@@ -34,17 +34,19 @@ charges alike.
 Every caller handles the new error return (-2) through its existing exception
 exit.
 
+RECALIBRATE IN T4: rebased onto quickjs-ng d06a85c, whose single-character scan already calls memchr and whose string_cmp calls memcmp. The scan keeps the memchr call inside the charged window and the comparison keeps the word-at-a-time string_common_len; the window size and the fuel per unit are not yet measured on the new base.
+
 Upstream: none yet
 License: MIT
 ---
- quickjs.c | 344 ++++++++++++++++++++++++++++++++++++++++++++++++------
- 1 file changed, 308 insertions(+), 36 deletions(-)
+ quickjs.c | 349 ++++++++++++++++++++++++++++++++++++++++++++++++------
+ 1 file changed, 310 insertions(+), 39 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index df5ccde..0d8ffed 100644
+index c30fe5a..7a5de3f 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -2209,6 +2209,69 @@ static inline int string_get(JSString *p, int idx) {
+@@ -2235,6 +2235,69 @@ static inline int string_get(JSString *p, int idx) {
      return p->is_wide_char ? str16(p)[idx] : str8(p)[idx];
  }
  
@@ -114,7 +116,7 @@ index df5ccde..0d8ffed 100644
  typedef struct JSClassShortDef {
      JSAtom class_name;
      JSClassFinalizer *finalizer;
-@@ -8718,6 +8781,12 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
+@@ -8973,6 +9036,12 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
  #define JS_POLL_CONVERT_EXP_SHIFT   2 /* a double's string costs one more unit per 4 binary exponents from 0 */
  #define JS_POLL_CONVERT_MIN_UNITS  64 /* a text is charged around its conversion from this many units */
  #define JS_POLL_CHEAP_CHUNK_UNITS 24 /* a chunk of 32 iterations as cheap as 47 fuel each: a gather or write-back that moves nothing */
@@ -127,7 +129,7 @@ index df5ccde..0d8ffed 100644
  
  /* A charge is at most one tick, so the int counter cannot overflow and a huge
     operand cannot skip the handler. */
-@@ -8770,6 +8839,13 @@ static inline __exception int js_poll_debited(JSContext *ctx)
+@@ -9025,6 +9094,13 @@ static inline __exception int js_poll_debited(JSContext *ctx)
      return unlikely(ctx->interrupt_counter <= 0) ? __js_poll_interrupts(ctx) : 0;
  }
  
@@ -141,7 +143,7 @@ index df5ccde..0d8ffed 100644
  /* The iterations a chunked loop ran since its last poll, which comes at the head of
     iteration CHUNK, 2*CHUNK, ...: 1..CHUNK for a loop that ran `total` iterations. */
  #define JS_POLL_TAIL(total) ((total) > 0 ? (((total) - 1) & (JS_POLL_GENERIC_CHUNK - 1)) + 1 : 0)
-@@ -47502,20 +47578,55 @@ slow_path:
+@@ -48028,22 +48104,55 @@ slow_path:
      return r;
  }
  
@@ -151,6 +153,8 @@ index df5ccde..0d8ffed 100644
 +static no_inline int string_cmp_long(JSContext *ctx, JSString *p1, JSString *p2, int x1, int x2, int len)
  {
 -    int i, c1, c2;
+-    if (!p1->is_wide_char && !p2->is_wide_char)
+-        return memcmp(str8(p1) + x1, str8(p2) + x2, len);
 -    for (i = 0; i < len; i++) {
 -        if ((c1 = string_get(p1, x1 + i)) != (c2 = string_get(p2, x2 + i)))
 -            return c1 - c2;
@@ -205,7 +209,7 @@ index df5ccde..0d8ffed 100644
      if (p->is_wide_char) {
          for (i = from; i < len; i++) {
              if (str16(p)[i] == c)
-@@ -47532,22 +47643,185 @@ static int string_indexof_char(JSString *p, int c, int from)
+@@ -48059,22 +48168,185 @@ static int string_indexof_char(JSString *p, int c, int from)
      return -1;
  }
  
@@ -400,7 +404,7 @@ index df5ccde..0d8ffed 100644
  static int64_t string_advance_index(JSString *p, int64_t index, bool unicode)
  {
      if (!unicode || index >= p->len || !p->is_wide_char) {
-@@ -47639,7 +47913,7 @@ static JSValue js_string_indexOf(JSContext *ctx, JSValueConst this_val,
+@@ -48166,7 +48438,7 @@ static JSValue js_string_indexOf(JSContext *ctx, JSValueConst this_val,
                                   int argc, JSValueConst *argv, int lastIndexOf)
  {
      JSValue str, v;
@@ -409,10 +413,14 @@ index df5ccde..0d8ffed 100644
      JSString *p;
      JSString *p1;
  
-@@ -47681,14 +47955,9 @@ static JSValue js_string_indexOf(JSContext *ctx, JSValueConst this_val,
+@@ -48207,18 +48479,10 @@ static JSValue js_string_indexOf(JSContext *ctx, JSValueConst this_val,
+         inc = 1;
      }
      ret = -1;
-     if (len >= v_len && inc * (stop - start) >= 0) {
+-    if (inc > 0) {
+-        if (len >= v_len && start <= stop)
+-            ret = string_indexof(p, p1, start);
+-    } else if (len >= v_len && inc * (stop - start) >= 0) {
 -        for (i = start;; i += inc) {
 -            if (!string_cmp(p, p1, i, 0, v_len)) {
 -                ret = i;
@@ -421,24 +429,30 @@ index df5ccde..0d8ffed 100644
 -            if (i == stop)
 -                break;
 -        }
++    if (len >= v_len && inc * (stop - start) >= 0) {
 +        ret = string_search(ctx, p, p1, start, stop, inc);
 +        if (ret < -1)
 +            goto fail;
      }
      JS_FreeValue(ctx, str);
      JS_FreeValue(ctx, v);
-@@ -47747,14 +48016,10 @@ static JSValue js_string_includes(JSContext *ctx, JSValueConst this_val,
+@@ -48237,7 +48501,7 @@ static JSValue js_string_includes(JSContext *ctx, JSValueConst this_val,
+                                   int argc, JSValueConst *argv, int magic)
+ {
+     JSValue str, v = JS_UNDEFINED;
+-    int len, v_len, pos, start, stop, ret;
++    int i, len, v_len, pos, start, stop, ret;
+     JSString *p;
+     JSString *p1;
+ 
+@@ -48277,10 +48541,10 @@ static JSValue js_string_includes(JSContext *ctx, JSValueConst this_val,
          start = stop = pos;
      }
      if (start >= 0 && start <= stop) {
--        for (i = start;; i++) {
--            if (!string_cmp(p, p1, i, 0, v_len)) {
--                ret = 1;
--                break;
--            }
--            if (i == stop)
--                break;
--        }
+-        if (magic == 0)
+-            ret = string_indexof(p, p1, start) >= 0;
+-        else
+-            ret = !string_cmp(p, p1, start, 0, v_len);
 +        i = string_search(ctx, p, p1, start, stop, 1);
 +        if (i < -1)
 +            goto fail;
@@ -446,7 +460,7 @@ index df5ccde..0d8ffed 100644
      }
   done:
      JS_FreeValue(ctx, str);
-@@ -48010,6 +48275,9 @@ static JSValue js_string_replace(JSContext *ctx, JSValueConst this_val,
+@@ -48536,6 +48800,9 @@ static JSValue js_string_replace(JSContext *ctx, JSValueConst this_val,
      is_first = true;
      for(;;) {
          if (unlikely(searchp->len == 0)) {
@@ -456,7 +470,7 @@ index df5ccde..0d8ffed 100644
              if (is_first)
                  pos = 0;
              else if (endOfLastMatch >= sp->len)
-@@ -48017,7 +48285,9 @@ static JSValue js_string_replace(JSContext *ctx, JSValueConst this_val,
+@@ -48543,7 +48810,9 @@ static JSValue js_string_replace(JSContext *ctx, JSValueConst this_val,
              else
                  pos = endOfLastMatch + 1;
          } else {
@@ -467,7 +481,7 @@ index df5ccde..0d8ffed 100644
          }
          if (pos < 0) {
              if (is_first) {
-@@ -48128,7 +48398,9 @@ static JSValue js_string_split(JSContext *ctx, JSValueConst this_val,
+@@ -48654,7 +48923,9 @@ static JSValue js_string_split(JSContext *ctx, JSValueConst this_val,
      }
      q = p;
      for (q = p; (q += !r) <= s - r - !r; q = p = e + r) {
@@ -478,3 +492,5 @@ index df5ccde..0d8ffed 100644
          if (e < 0)
              break;
          T = js_sub_string(ctx, sp, p, e);
+-- 
+2.56.1

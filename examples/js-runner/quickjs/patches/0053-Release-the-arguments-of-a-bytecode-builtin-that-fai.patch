@@ -32,10 +32,10 @@ License: MIT
  1 file changed, 6 insertions(+), 2 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 1177c94..6f50402 100644
+index d7f17a5..72f1c90 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -9582,10 +9582,10 @@ static JSValue js_bytecode_eval(JSContext *ctx, const uint8_t *bytecode,
+@@ -9995,10 +9995,10 @@ static JSValue js_bytecode_eval(JSContext *ctx, const uint8_t *bytecode,
  
      obj = JS_ReadObject(ctx, bytecode, len, JS_READ_OBJ_BYTECODE);
      if (JS_IsException(obj))
@@ -48,7 +48,7 @@ index 1177c94..6f50402 100644
      assert(JS_IsFunction(ctx, fun));
      result = JS_Call(ctx, fun, JS_UNDEFINED, argc, vc(argv));
      for (i = 0; i < argc; i++)
-@@ -9597,6 +9597,10 @@ static JSValue js_bytecode_eval(JSContext *ctx, const uint8_t *bytecode,
+@@ -10010,6 +10010,10 @@ static JSValue js_bytecode_eval(JSContext *ctx, const uint8_t *bytecode,
          return JS_EXCEPTION;
      }
      return result;
@@ -60,5 +60,4 @@ index 1177c94..6f50402 100644
  
  static JSValue js_bytecode_autoinit(JSContext *ctx, JSObject *p, JSAtom atom,
 -- 
-2.56.0
-
+2.56.1

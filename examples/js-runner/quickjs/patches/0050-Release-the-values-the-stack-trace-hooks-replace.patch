@@ -25,10 +25,10 @@ License: MIT
  1 file changed, 3 insertions(+), 1 deletion(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 8665f3b..6f72ea7 100644
+index 98be828..c58af25 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -8487,6 +8487,8 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
+@@ -8865,6 +8865,8 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
      if (!uncatchable && !JS_IsNull(ctx->error_ctor)) {
          prepare = js_dup(ctx->error_prepare_stack);
          has_prepare = JS_IsFunction(ctx, prepare);
@@ -37,7 +37,7 @@ index 8665f3b..6f72ea7 100644
      }
  
      if (has_prepare) {
-@@ -44038,7 +44040,7 @@ static JSValue js_error_set_stackTraceLimit(JSContext *ctx, JSValueConst this_va
+@@ -44878,7 +44880,7 @@ static JSValue js_error_set_stackTraceLimit(JSContext *ctx, JSValueConst this_va
  {
      if (JS_IsUndefined(this_val) || JS_IsNull(this_val))
          return JS_ThrowTypeErrorNotAnObject(ctx);
@@ -46,3 +46,5 @@ index 8665f3b..6f72ea7 100644
      return JS_UNDEFINED;
  }
  
+-- 
+2.56.1

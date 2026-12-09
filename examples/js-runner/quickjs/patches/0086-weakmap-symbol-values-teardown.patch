@@ -1,7 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: John Preston <johnprestonmail@gmail.com>
 Date: Thu, 12 Nov 2026 21:56:39 +0400
-Subject: [PATCH] Free the values of symbol-keyed WeakMap entries before the last collection
+Subject: [PATCH] Free the values of symbol-keyed WeakMap entries before the
+ last collection
 
 A WeakMap entry keyed by a symbol holds its value through a counted reference the cycle collector never sees, because
 a symbol is not a collected object. When the runtime is freed, the final collection cannot free such a value, and the
@@ -16,14 +17,14 @@ Backported from TelegramMessenger/quickjs d128cac (quickjs-ng#1917).
 Upstream: https://github.com/TelegramMessenger/quickjs/commit/d128cac12291697f72b6eb59e616ba413c1597f0
 License: MIT
 ---
- quickjs.c |   11 +++++++++++
+ quickjs.c | 11 +++++++++++
  1 file changed, 11 insertions(+)
 
 diff --git a/quickjs.c b/quickjs.c
-index a4a267944..d4e33176f 100644
+index 51ce528..ba63032 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -2928,6 +2928,17 @@ void JS_FreeRuntime(JSRuntime *rt)
+@@ -2836,6 +2836,17 @@ void JS_FreeRuntime(JSRuntime *rt)
      }
      init_list_head(&rt->job_list);
  
@@ -41,3 +42,5 @@ index a4a267944..d4e33176f 100644
      JS_RunGC(rt);
  
  #ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
+-- 
+2.56.1

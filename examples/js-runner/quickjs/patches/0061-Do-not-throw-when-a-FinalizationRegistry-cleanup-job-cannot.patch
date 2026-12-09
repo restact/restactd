@@ -1,7 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: John Preston <johnprestonmail@gmail.com>
 Date: Thu, 12 Nov 2026 21:27:18 +0400
-Subject: [PATCH] Do not throw when a FinalizationRegistry cleanup job cannot be allocated
+Subject: [PATCH] Do not throw when a FinalizationRegistry cleanup job cannot
+ be allocated
 
 reset_weak_ref runs inside the free of a dying target and queued the cleanup job of
 a FinalizationRegistry with JS_EnqueueJob, which allocates through js_malloc. When
@@ -17,14 +18,14 @@ Backported from TelegramMessenger/quickjs 05fb7b4 (quickjs-ng#1917).
 Upstream: https://github.com/TelegramMessenger/quickjs/commit/05fb7b4e0f245e0a4584b688103c7c6dc4a46f8c
 License: MIT
 ---
- quickjs.c |   20 +++++++++++++++-----
+ quickjs.c | 20 +++++++++++++++-----
  1 file changed, 15 insertions(+), 5 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index f3f1b95..537a57e 100644
+index 0b72025..077a85d 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -2576,9 +2576,8 @@ void JS_SetSharedArrayBufferFunctions(JSRuntime *rt,
+@@ -2647,9 +2647,8 @@ void JS_SetSharedArrayBufferFunctions(JSRuntime *rt,
      rt->sab_funcs = *sf;
  }
  
@@ -36,7 +37,7 @@ index f3f1b95..537a57e 100644
  {
      JSRuntime *rt = ctx->rt;
      JSJobEntry *e;
-@@ -2586,7 +2585,10 @@ int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
+@@ -2657,7 +2656,10 @@ int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
  
      assert(!rt->in_free);
  
@@ -48,7 +49,7 @@ index f3f1b95..537a57e 100644
      if (!e)
          return -1;
      e->ctx = ctx;
-@@ -2599,6 +2601,13 @@ int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
+@@ -2670,6 +2672,13 @@ int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
      return 0;
  }
  
@@ -62,7 +63,7 @@ index f3f1b95..537a57e 100644
  bool JS_IsJobPending(JSRuntime *rt)
  {
      return !list_empty(&rt->job_list);
-@@ -66332,7 +66341,8 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
+@@ -67080,7 +67089,8 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
                  JSValueConst args[2];
                  args[0] = fre->cb;
                  args[1] = fre->held_val;
@@ -73,5 +74,4 @@ index f3f1b95..537a57e 100644
              js_finrec_free(rt, fre);
              break;
 -- 
-2.56.0
-
+2.56.1

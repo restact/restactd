@@ -21,6 +21,8 @@ of elements polls after at most JS_POLL_SEARCH_WORK characters. That bounds
 JSON.stringify's replacer list (deduplicated through includes) when its keys are
 long and share a prefix.
 
+RECALIBRATE IN T4: rebased onto quickjs-ng d06a85c. string_cmp keeps the word-at-a-time string_common_len where upstream calls memcmp: memcmp reports no mismatch position and costs far more fuel a character on wasm32, so the charge would be an upper bound. The units are not yet measured against the new base.
+
 Upstream: none yet
 License: MIT
 ---
@@ -28,10 +30,10 @@ License: MIT
  1 file changed, 88 insertions(+), 51 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index b862d0a..5e18db4 100644
+index 7a5de3f..cdb3620 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -1494,7 +1494,8 @@ static JSValue js_promise_then(JSContext *ctx, JSValueConst this_val,
+@@ -1523,7 +1523,8 @@ static JSValue js_promise_then(JSContext *ctx, JSValueConst this_val,
                                 int argc, JSValueConst *argv);
  static JSValue js_promise_resolve_thenable_job(JSContext *ctx,
                                                 int argc, JSValueConst *argv);
@@ -39,9 +41,9 @@ index b862d0a..5e18db4 100644
 +static inline __attribute__((always_inline)) bool js_string_eq_ctx(JSContext *ctx, JSString *p1, JSString *p2);
 +static inline void js_interrupt_debit(JSContext *ctx, int64_t units);
  static int js_string_compare(JSString *p1, JSString *p2);
- static int JS_SetPropertyValue(JSContext *ctx, JSValueConst this_obj,
-                                JSValue prop, JSValue val, int flags);
-@@ -4050,7 +4051,7 @@ static JSValue JS_AtomIsNumericIndex1(JSContext *ctx, JSAtom atom)
+ static int JS_NumberIsInteger(JSContext *ctx, JSValueConst val);
+ static bool JS_NumberIsNegativeOrMinusZero(JSContext *ctx, JSValueConst val);
+@@ -4266,7 +4267,7 @@ static JSValue JS_AtomIsNumericIndex1(JSContext *ctx, JSAtom atom)
          JS_FreeValue(ctx, num);
          return str;
      }
@@ -50,7 +52,7 @@ index b862d0a..5e18db4 100644
      JS_FreeValue(ctx, str);
      if (ret) {
          return num;
-@@ -5122,12 +5123,6 @@ static int js_string_memcmp(JSString *p1, JSString *p2, int len)
+@@ -5338,12 +5339,6 @@ static int js_string_memcmp(JSString *p1, JSString *p2, int len)
      return res;
  }
  
@@ -63,7 +65,7 @@ index b862d0a..5e18db4 100644
  /* return < 0, 0 or > 0 */
  static int js_string_compare(JSString *p1, JSString *p2)
  {
-@@ -5139,6 +5134,45 @@ static int js_string_compare(JSString *p1, JSString *p2)
+@@ -5355,6 +5350,45 @@ static int js_string_compare(JSString *p1, JSString *p2)
      return res;
  }
  
@@ -109,7 +111,7 @@ index b862d0a..5e18db4 100644
  /* Rope string support functions */
  
  static inline bool tag_is_string(int tag)
-@@ -5202,31 +5236,11 @@ static JSString *string_rope_iter_next(JSStringRopeIter *s)
+@@ -5418,31 +5452,11 @@ static JSString *string_rope_iter_next(JSStringRopeIter *s)
      }
  }
  
@@ -143,7 +145,7 @@ index b862d0a..5e18db4 100644
      JSStringRopeIter it1, it2;
      JSString *p1, *p2;
  
-@@ -5245,9 +5259,10 @@ static int js_string_rope_compare(JSValueConst op1,
+@@ -5461,9 +5475,10 @@ static int js_string_rope_compare(JSValueConst op1,
      while (len != 0) {
          l = min_uint32(p1->len - pos1, p2->len - pos2);
          l = min_uint32(l, len);
@@ -157,7 +159,7 @@ index b862d0a..5e18db4 100644
          len -= l;
          pos1 += l;
          if (pos1 >= p1->len) {
-@@ -8785,6 +8800,7 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
+@@ -9040,6 +9055,7 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
  #define JS_POLL_CMP_WORK_SHIFT     2 /* string search: characters compared in a position's fast part, 4 to a unit (about 24 fuel each) */
  #define JS_POLL_CANDIDATE_UNITS    1 /* string search by first character: a position where it matches and the rest is compared */
  #define JS_POLL_MATCH_UNITS        8 /* split and replace: what the loop body around one search costs (a piece, a copy) */
@@ -165,7 +167,7 @@ index b862d0a..5e18db4 100644
  #define JS_POLL_SCAN_SHIFT         4 /* JS_POLL_CHARS_PER_UNIT as a shift, for a scan (about 8 fuel a position) */
  #define JS_POLL_SCAN_WINDOW (JS_INTERRUPT_POLL_INTERVAL << JS_POLL_SCAN_SHIFT) /* positions one scan covers before it charges and polls */
  
-@@ -16146,10 +16162,10 @@ static no_inline int js_relational_slow(JSContext *ctx, JSValue *sp,
+@@ -16410,10 +16426,10 @@ static no_inline int js_relational_slow(JSContext *ctx, JSValue *sp,
  
      if (tag_is_string(tag1) && tag_is_string(tag2)) {
          if (tag1 == JS_TAG_STRING && tag2 == JS_TAG_STRING) {
@@ -179,7 +181,7 @@ index b862d0a..5e18db4 100644
          }
          switch(op) {
          case OP_lt:
-@@ -16423,8 +16439,11 @@ static no_inline int js_shr_slow(JSContext *ctx, JSValue *sp)
+@@ -16687,8 +16703,11 @@ static no_inline int js_shr_slow(JSContext *ctx, JSValue *sp)
      return -1;
  }
  
@@ -193,7 +195,7 @@ index b862d0a..5e18db4 100644
  {
      bool res;
      int tag1, tag2;
-@@ -16450,10 +16469,10 @@ static bool js_strict_eq2(JSContext *ctx, JSValueConst op1, JSValueConst op2,
+@@ -16714,10 +16733,10 @@ static bool js_strict_eq2(JSContext *ctx, JSValueConst op1, JSValueConst op2,
              if (!tag_is_string(tag2)) {
                  res = false;
              } else if (tag1 == JS_TAG_STRING && tag2 == JS_TAG_STRING) {
@@ -207,7 +209,7 @@ index b862d0a..5e18db4 100644
              }
          }
          break;
-@@ -16544,6 +16563,12 @@ static bool js_strict_eq2(JSContext *ctx, JSValueConst op1, JSValueConst op2,
+@@ -16808,6 +16827,12 @@ static bool js_strict_eq2(JSContext *ctx, JSValueConst op1, JSValueConst op2,
      return res;
  }
  
@@ -220,7 +222,7 @@ index b862d0a..5e18db4 100644
  static bool js_strict_eq(JSContext *ctx, JSValueConst op1, JSValueConst op2)
  {
      return js_strict_eq2(ctx, op1, op2, JS_EQ_STRICT);
-@@ -31355,8 +31380,8 @@ static int exported_names_cmp(const void *p1, const void *p2, void *opaque)
+@@ -31685,8 +31710,8 @@ static int exported_names_cmp(const void *p1, const void *p2, void *opaque)
          /* XXX: raise an error ? */
          ret = 0;
      } else {
@@ -231,7 +233,7 @@ index b862d0a..5e18db4 100644
      }
      JS_FreeValue(ctx, str1);
      JS_FreeValue(ctx, str2);
-@@ -43972,6 +43997,15 @@ static JSValue js_array_fill(JSContext *ctx, JSValueConst this_val,
+@@ -44498,6 +44523,15 @@ static JSValue js_array_fill(JSContext *ctx, JSValueConst this_val,
      return JS_EXCEPTION;
  }
  
@@ -247,7 +249,7 @@ index b862d0a..5e18db4 100644
  static JSValue js_array_includes(JSContext *ctx, JSValueConst this_val,
                                   int argc, JSValueConst *argv)
  {
-@@ -43993,13 +44027,14 @@ static JSValue js_array_includes(JSContext *ctx, JSValueConst this_val,
+@@ -44519,13 +44553,14 @@ static JSValue js_array_includes(JSContext *ctx, JSValueConst this_val,
                  goto exception;
          }
          if (js_get_fast_array(ctx, obj, &arrp, &count)) {
@@ -265,7 +267,7 @@ index b862d0a..5e18db4 100644
                                        JS_EQ_SAME_VALUE_ZERO)) {
                          js_interrupt_debit_small(ctx, (n - from) >> JS_POLL_VALUES_SHIFT);
                          if (js_poll_debited(ctx))
-@@ -44059,11 +44094,12 @@ static JSValue js_array_indexOf(JSContext *ctx, JSValueConst this_val,
+@@ -44585,11 +44620,12 @@ static JSValue js_array_indexOf(JSContext *ctx, JSValueConst this_val,
                  goto exception;
          }
          if (js_get_fast_array(ctx, obj, &arrp, &count)) {
@@ -280,7 +282,7 @@ index b862d0a..5e18db4 100644
                          js_interrupt_debit_small(ctx, (n - from) >> JS_POLL_VALUES_SHIFT);
                          if (js_poll_debited(ctx))
                              goto exception;
-@@ -44125,10 +44161,11 @@ static JSValue js_array_lastIndexOf(JSContext *ctx, JSValueConst this_val,
+@@ -44651,10 +44687,11 @@ static JSValue js_array_lastIndexOf(JSContext *ctx, JSValueConst this_val,
                  goto exception;
          }
          if (js_get_fast_array(ctx, obj, &arrp, &count) && count == len) {
@@ -294,7 +296,7 @@ index b862d0a..5e18db4 100644
                                        JS_EQ_STRICT)) {
                          js_interrupt_debit_small(ctx, (from - n) >> JS_POLL_VALUES_SHIFT);
                          if (js_poll_debited(ctx))
-@@ -45028,7 +45065,7 @@ static int js_array_cmp_default(const void *a, const void *b, void *opaque) {
+@@ -45555,7 +45592,7 @@ static int js_array_cmp_default(const void *a, const void *b, void *opaque) {
      bs = bp->str;
      if (unlikely(!bs) && !(bs = js_array_cmp_tostring(psc, bp)))
          goto exception;
@@ -304,5 +306,4 @@ index b862d0a..5e18db4 100644
          return cmp;
      /* make sort stable: compare array offsets */
 -- 
-2.56.0
-
+2.56.1

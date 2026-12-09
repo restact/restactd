@@ -1,7 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: John Preston <johnprestonmail@gmail.com>
 Date: Thu, 12 Nov 2026 21:15:15 +0400
-Subject: [PATCH] Do not run a GC cycle while the out of memory exception is created
+Subject: [PATCH] Do not run a GC cycle while the out of memory exception is
+ created
 
 JS_RunGC is not reentrant. free_zero_refcount and gc_free_cycles run the finalizers with
 the object being finalized still on rt->gc_zero_ref_count_list or rt->tmp_obj_list. A
@@ -38,14 +39,14 @@ Backported from TelegramMessenger/quickjs 81226e0 (quickjs-ng#1917).
 Upstream: https://github.com/TelegramMessenger/quickjs/commit/81226e0350f37c1318257c4ecee5ff4e8eeecc69
 License: MIT
 ---
- quickjs.c |    3 +++
+ quickjs.c | 3 +++
  1 file changed, 3 insertions(+)
 
 diff --git a/quickjs.c b/quickjs.c
-index a236048..cfeca62 100644
+index 96072d1..2a609e4 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -1700,6 +1700,9 @@ static void js_trigger_gc(JSRuntime *rt, size_t size)
+@@ -1725,6 +1725,9 @@ static void js_trigger_gc(JSRuntime *rt, size_t size)
                  rt->malloc_gc_threshold);
  #endif
      if (force_gc) {
@@ -56,5 +57,4 @@ index a236048..cfeca62 100644
          if (check_dump_flag(rt, JS_DUMP_GC)) {
              printf("GC: size=%zd\n", rt->malloc_state.malloc_size);
 -- 
-2.56.0
-
+2.56.1

@@ -28,10 +28,10 @@ License: MIT
  1 file changed, 6 insertions(+)
 
 diff --git a/quickjs.c b/quickjs.c
-index 386d6e5..8f6cf8a 100644
+index b16e88d..f63a7d3 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -43869,6 +43869,8 @@ static JSValue js_array_includes(JSContext *ctx, JSValueConst this_val,
+@@ -44395,6 +44395,8 @@ static JSValue js_array_includes(JSContext *ctx, JSValueConst this_val,
          }
          if (js_get_fast_array(ctx, obj, &arrp, &count)) {
              for (; n < count; n++) {
@@ -40,7 +40,7 @@ index 386d6e5..8f6cf8a 100644
                  if (js_strict_eq2(ctx, argv[0], arrp[n],
                                    JS_EQ_SAME_VALUE_ZERO)) {
                      goto done;
-@@ -43918,6 +43920,8 @@ static JSValue js_array_indexOf(JSContext *ctx, JSValueConst this_val,
+@@ -44444,6 +44446,8 @@ static JSValue js_array_indexOf(JSContext *ctx, JSValueConst this_val,
          }
          if (js_get_fast_array(ctx, obj, &arrp, &count)) {
              for (; n < count; n++) {
@@ -49,7 +49,7 @@ index 386d6e5..8f6cf8a 100644
                  if (js_strict_eq2(ctx, argv[0], arrp[n], JS_EQ_STRICT)) {
                      goto done;
                  }
-@@ -43969,6 +43973,8 @@ static JSValue js_array_lastIndexOf(JSContext *ctx, JSValueConst this_val,
+@@ -44495,6 +44499,8 @@ static JSValue js_array_lastIndexOf(JSContext *ctx, JSValueConst this_val,
          }
          if (js_get_fast_array(ctx, obj, &arrp, &count) && count == len) {
              for (; n >= 0; n--) {
@@ -59,5 +59,4 @@ index 386d6e5..8f6cf8a 100644
                                    JS_EQ_STRICT)) {
                      goto done;
 -- 
-2.56.0
-
+2.56.1

@@ -19,16 +19,16 @@ Backported from TelegramMessenger/quickjs ecf8a87 (quickjs-ng#1917).
 Upstream: https://github.com/TelegramMessenger/quickjs/commit/ecf8a87e7c098a480dcaaa7dfc9796972cd4679a
 License: MIT
 ---
- quickjs.c |    6 +++++-
+ quickjs.c | 6 +++++-
  1 file changed, 5 insertions(+), 1 deletion(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 4c57728..f3f1b95 100644
+index 72f1c90..0b72025 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -50499,8 +50499,12 @@ static JSValue js_string_normalize(JSContext *ctx, JSValueConst this_val,
+@@ -51230,8 +51230,12 @@ static JSValue js_string_normalize(JSContext *ctx, JSValueConst this_val,
      out_len = unicode_normalize(&out_buf, buf, buf_len, n_type,
-                                 ctx, (DynBufReallocFunc *)lre_realloc, js_unicode_interrupt);
+                                 ctx, js_dbuf_realloc, js_unicode_interrupt);
      js_free(ctx, buf);
 -    if (out_len < 0)
 +    if (out_len < 0) {
@@ -41,5 +41,4 @@ index 4c57728..f3f1b95 100644
          js_free(ctx, out_buf);
          return JS_EXCEPTION;
 -- 
-2.56.0
-
+2.56.1

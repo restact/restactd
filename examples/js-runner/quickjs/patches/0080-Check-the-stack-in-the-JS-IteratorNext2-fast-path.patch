@@ -17,17 +17,20 @@ about 600 helpers. The check is taken only for a native consumer (`poll`): the b
 check and whose frame is the one the 192 KiB limit is sized for, and a larger one leaves the stack-overflow cells of the runner short of the limit.
 
 Backported from TelegramMessenger/quickjs 57f61a1 (quickjs-ng#1917).
+
+On quickjs-ng d06a85c the drop helper calls JS_IteratorNext1, a native consumer like JS_IteratorNext, so it takes the same slot and charges the same unit per step.
+
 Upstream: https://github.com/TelegramMessenger/quickjs/commit/57f61a1dd2ee20dd630957fa0c601873c550c71f
 License: MIT
 ---
- quickjs.c |    11 +++++++++++
- 1 file changed, 11 insertions(+)
+ quickjs.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
 
 diff --git a/quickjs.c b/quickjs.c
-index 4c57728..9ba185e 100644
+index 3b62c6d..afb4dff 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -2397,6 +2397,11 @@ static inline bool js_check_stack_overflow(JSRuntime *rt, size_t alloca_size)
+@@ -2427,6 +2427,11 @@ static inline bool js_check_stack_overflow(JSRuntime *rt, size_t alloca_size)
      return unlikely(sp < rt->stack_limit);
  }
  
@@ -36,10 +39,10 @@ index 4c57728..9ba185e 100644
 +   frame, which charges the level to the shadow stack at about a third of its native cost (ADR-0186 D5). */
 +#define JS_STACK_CHARGE(slot) char slot[256]; __asm__ volatile("" : : "r"(slot) : "memory")
 +
- JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
+ static int js_random_bytes(JSRuntime *rt, void *buf, size_t len)
  {
-     JSRuntime *rt;
-@@ -17916,6 +17921,10 @@ JSValue js_iterator_next2(JSContext *ctx, JSValueConst enum_obj, JSValueConst me
+     if (!rt->random_bytes)
+@@ -18412,6 +18417,10 @@ JSValue js_iterator_next2(JSContext *ctx, JSValueConst enum_obj, JSValueConst me
              JSCFunctionType func;
              JSValueConst args[1];
  
@@ -50,7 +53,7 @@ index 4c57728..9ba185e 100644
              /* in case the function expects one argument */
              if (argc == 0) {
                  args[0] = JS_UNDEFINED;
-@@ -17949,6 +17958,7 @@ static JSValue JS_IteratorNext2(JSContext *ctx, JSValueConst enum_obj,
+@@ -18447,6 +18456,7 @@ static JSValue JS_IteratorNext2(JSContext *ctx, JSValueConst enum_obj,
                                  JSValueConst method,
                                  int argc, JSValueConst *argv, int *pdone)
  {
@@ -58,14 +61,21 @@ index 4c57728..9ba185e 100644
      return js_iterator_next2(ctx, enum_obj, method, argc, argv, pdone, true);
  }
  
-@@ -17991,6 +18001,7 @@ static JSValue JS_IteratorNext(JSContext *ctx, JSValueConst enum_obj,
+@@ -18490,6 +18500,7 @@ static JSValue JS_IteratorNext1(JSContext *ctx, JSValueConst enum_obj,
+                                 int argc, JSValueConst *argv,
+                                 int *pdone, int flags)
+ {
++    JS_STACK_CHARGE(slot);
+     return js_iterator_next(ctx, enum_obj, method, argc, argv, pdone, flags, true);
+ }
+ 
+@@ -18497,6 +18508,7 @@ static JSValue JS_IteratorNext(JSContext *ctx, JSValueConst enum_obj,
                                 JSValueConst method,
                                 int argc, JSValueConst *argv, int *pdone)
  {
 +    JS_STACK_CHARGE(slot);
-     return js_iterator_next(ctx, enum_obj, method, argc, argv, pdone, true);
+     return js_iterator_next(ctx, enum_obj, method, argc, argv, pdone, 0, true);
  }
  
 -- 
-2.56.0
-
+2.56.1
