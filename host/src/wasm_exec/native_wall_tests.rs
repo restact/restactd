@@ -14,6 +14,8 @@ use serde_json::{json, Value};
 use std::time::Duration;
 
 const WALL_MS: u64 = 500;
+static POLLED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static POLLED_IN_FUTURE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const LATE_MS: u64 = 1200;
 
 fn alice() -> Principal {
@@ -33,6 +35,17 @@ fn handler() -> NativeHandler {
                 "remove_at" => ctx.remove_at("latef/1", "gone"),
                 "publish" => ctx.publish("latef/1", "ping", ""),
                 "compose" => ctx.compose("late/m:mark", Vec::new()).map(|_| ()),
+                // A future the handler starts: polled only when the wall is still ahead, and cut at the wall.
+                "block_on" => {
+                    POLLED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    ctx.block_on(async {
+                        POLLED_IN_FUTURE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    })
+                    .ok_or_else(|| InvocationError { code: "unavailable".to_string(), message: "block_on refused".to_string() })
+                }
+                "block_on_slow" => ctx
+                    .block_on(async { tokio::time::sleep(Duration::from_secs(5)).await })
+                    .ok_or_else(|| InvocationError { code: "unavailable".to_string(), message: "block_on cut".to_string() }),
                 _ => Ok(()),
             }
         };
@@ -138,11 +151,7 @@ fn in_time(op: &str) -> Value {
 }
 
 fn timed_out(r: &Result<Vec<u8>, InvokeError>) -> bool {
-    match r {
-        Err(InvokeError::Timeout) => true,
-        Err(InvokeError::Guest { code, .. }) | Err(InvokeError::Remote { code, .. }) => code == "timeout",
-        _ => false,
-    }
+    matches!(r, Err(InvokeError::Timeout))
 }
 
 const LEVELS: [bool; 2] = [false, true];
@@ -255,13 +264,16 @@ fn an_in_time_foreign_write_before_a_late_return_follows_the_consistency_level()
 
 /// A wasm root (deployed under the 500 ms wall) composes the native child `wl/{id}:d`, which sleeps `child_ms`, then writes
 /// `wf/title` and returns Ok. Returns the root's result and `wf/title` afterwards.
-fn wasm_root_native_child(atomic: bool, child_ms: u64) -> (Result<Vec<u8>, InvokeError>, Option<String>) {
+fn wasm_root_native_child(atomic: bool, child_ms: u64) -> (Result<Vec<u8>, InvokeError>, Option<String>, Option<String>) {
     let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
     let mut e = WasmtimeExecutor::new(store).expect("executor");
     e.set_atomic_invocation(atomic);
     let seed: crate::store::Attrs = [("title".to_string(), Value::from("old"))].into_iter().collect();
-    e.object_put("wf", &alice(), seed, None).unwrap();
+    e.object_put("wf", &alice(), seed.clone(), None).unwrap();
+    e.object_put("wl/1", &alice(), seed, None).unwrap();
     let child: NativeHandler = Arc::new(move |ctx: &mut NativeCtx| {
+        // The bound write is buffered before the sleep, so only the verdict can drop it.
+        ctx.set("title", "bound")?;
         std::thread::sleep(Duration::from_millis(child_ms));
         ctx.set_at("wf", "title", "v")?;
         Ok(b"{}".to_vec())
@@ -280,19 +292,60 @@ fn wasm_root_native_child(atomic: bool, child_ms: u64) -> (Result<Vec<u8>, Invok
     let root = crate::tests::tree_deadline_tests::chain_component(5, 1, Some("wl/1:d"), true);
     e.deploy("wl:r", &root, o).expect("deploy root");
     let r = e.invoke("wl:r", Some(VerbKind::Action), &alice(), Vec::new());
-    (r, text(&e, "wf", "title"))
+    (r, text(&e, "wf", "title"), text(&e, "wl/1", "title"))
 }
 
 /// 10: a wasm root composes a native child that writes and returns past the tree deadline: the root is a timeout
-/// and the child's write is absent.
+/// and neither its foreign write nor the bound write it buffered before sleeping is present.
 #[test]
 fn a_native_child_returning_past_the_tree_deadline_commits_nothing() {
     for atomic in LEVELS {
-        let (r, title) = wasm_root_native_child(atomic, 0);
+        let (r, title, bound) = wasm_root_native_child(atomic, 0);
         assert!(r.is_ok(), "control (atomic={atomic}): an in-time native child must answer Ok, got {r:?}");
         assert_eq!(title.as_deref(), Some("v"), "control (atomic={atomic}): the in-time child write must land");
-        let (r, title) = wasm_root_native_child(atomic, LATE_MS);
+        assert_eq!(bound.as_deref(), Some("bound"), "control (atomic={atomic}): the in-time bound write must land");
+        let (r, title, bound) = wasm_root_native_child(atomic, LATE_MS);
         assert!(timed_out(&r), "atomic={atomic}: want a timeout, got {r:?}");
         assert_eq!(title.as_deref(), Some("old"), "atomic={atomic}: a native child past the tree deadline committed its write");
+        assert_eq!(bound.as_deref(), Some("old"), "atomic={atomic}: a native child past the tree deadline committed its bound write");
+    }
+}
+
+/// 11: a future a handler starts after the wall is never polled and ends the frame as a timeout; one started in
+/// time runs, and one still running at the wall is cut there.
+#[test]
+fn block_on_is_bounded_by_the_wall() {
+    use std::sync::atomic::Ordering::SeqCst;
+    for atomic in LEVELS {
+        let ctl = run(atomic, in_time("block_on"));
+        assert!(ctl.result.is_ok(), "control (atomic={atomic}): {:?}", ctl.result);
+        assert_eq!(POLLED_IN_FUTURE.load(SeqCst), 1, "control (atomic={atomic}): an in-time future must run");
+        POLLED_IN_FUTURE.store(0, SeqCst);
+
+        let mut input = late("block_on");
+        input["swallow"] = json!(true);
+        let l = run(atomic, input);
+        assert!(timed_out(&l.result), "atomic={atomic}: want a timeout, got {:?}", l.result);
+        assert_eq!(POLLED_IN_FUTURE.load(SeqCst), 0, "atomic={atomic}: a future started after the wall was polled");
+        assert!(POLLED.load(SeqCst) >= 2, "the handler must have reached block_on");
+        POLLED.store(0, SeqCst);
+
+        let t = std::time::Instant::now();
+        let l = run(atomic, in_time("block_on_slow"));
+        assert!(timed_out(&l.result), "atomic={atomic}: a future cut at the wall must end as a timeout, got {:?}", l.result);
+        assert!(t.elapsed() < Duration::from_secs(3), "atomic={atomic}: the future ran past its wall ({:?})", t.elapsed());
+    }
+}
+
+/// 12: a handler that swallows a refusal and then returns its own error still answers a timeout, never its own code.
+#[test]
+fn a_handler_error_after_a_swallowed_refusal_is_a_timeout() {
+    for atomic in LEVELS {
+        let mut input = late("set_at");
+        input["swallow"] = json!(true);
+        input["err"] = json!(true);
+        let l = run(atomic, input);
+        assert!(timed_out(&l.result), "atomic={atomic}: want a timeout, got {:?}", l.result);
+        assert_eq!(l.foreign_title.as_deref(), Some("old"), "atomic={atomic}: a write started after the wall landed");
     }
 }

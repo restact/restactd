@@ -397,3 +397,27 @@ fn a_native_refusal_leaves_no_probe_flag_on_the_thread() {
     assert!(!PROBE_TIMED_OUT.with(|c| c.get()), "the refusal left the probe flag set for the next call on this thread");
     assert!(ctx.wall().refused(), "the refusal must latch so a handler error after it still ends as a timeout");
 }
+
+/// `block_on` is a host call too: a future the handler starts after the wall is dropped unpolled and the refusal
+/// latches (so the frame ends as a timeout); the control with the wall ahead runs its future.
+#[test]
+fn a_native_block_on_after_the_wall_polls_nothing() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let exec = Arc::new(WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("executor"));
+    let polled = AtomicBool::new(false);
+
+    let mut st = bound_frame(&exec);
+    ahead_wall(&mut st);
+    let ctx = NativeCtx::new(st, Vec::new());
+    assert_eq!(ctx.block_on(async { polled.store(true, SeqCst); 7 }), Some(7), "the control future with the wall ahead must run");
+    assert!(polled.load(SeqCst));
+    assert!(!ctx.wall().refused());
+
+    polled.store(false, SeqCst);
+    let mut st = bound_frame(&exec);
+    past_wall(&mut st);
+    let ctx = NativeCtx::new(st, Vec::new());
+    assert_eq!(ctx.block_on(async { polled.store(true, SeqCst); 7 }), None, "a future started after the wall must not run");
+    assert!(!polled.load(SeqCst), "a future started after the wall was polled");
+    assert!(ctx.wall().refused(), "the refusal must latch so the frame ends as a timeout");
+}

@@ -390,10 +390,12 @@ impl NativeCtx {
     /// works both in-process (on the blocking pool) and inside an isolation worker
     /// (a plain thread with no ambient runtime). `None` if a runtime cannot be created
     /// (resource exhaustion), if the thread already has an entered runtime (see the
-    /// invariant below), or once the frame has met a keyless fault. The call BLOCKS the
-    /// thread for the future's duration — bounded by the request/wall-clock budget; for large fan-outs use the
-    /// schedule/async-operation path rather than blocking one request. (Untrusted
-    /// *uploaded* verbs reach the outside through ADR-0051's broker, not this.)
+    /// invariant below), once the frame has met a keyless fault, or once the frame's wall has passed (the future is
+    /// then dropped unpolled and the refusal latches, so the frame ends as a timeout). The call BLOCKS the
+    /// thread for the future's duration and is cut at the frame's wall: a future still running then is dropped,
+    /// `None` is returned and the frame ends as a timeout. For large fan-outs use the schedule/async-operation
+    /// path rather than blocking one request. (Untrusted *uploaded* verbs reach the outside through ADR-0051's
+    /// broker, not this.)
     ///
     /// INVARIANT: must run on a thread with **no entered tokio runtime** — building a
     /// runtime from inside one panics. Native verbs satisfy this because invocation is
@@ -405,7 +407,19 @@ impl NativeCtx {
         if self.keyless_fault() {
             return None;
         }
-        run_off_reactor(fut)
+        // A call started after the wall takes no effect, as for the writers; one still running at the wall is cut.
+        let wall = &self.inner.wall;
+        if wall.expired() {
+            wall.refused.store(true, Ordering::Release);
+            return None;
+        }
+        let Some(deadline) = wall.deadline else { return run_off_reactor(fut) };
+        // The timer needs the runtime `run_off_reactor` builds, so the bound goes inside the future.
+        let out = run_off_reactor(async move { tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), fut).await.ok() })?;
+        if out.is_none() {
+            wall.refused.store(true, Ordering::Release);
+        }
+        out
     }
 }
 

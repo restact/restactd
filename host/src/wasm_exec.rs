@@ -6171,8 +6171,7 @@ fn invoke_core_resolved(
 }
 
 /// One wall-clock deadline for a composition tree: the root's wall, counted from when the root
-/// frame is armed (so a wasm root's compile and snapshot load don't spend it; a native root starts
-/// it at entry) and shared by every frame. A tree started inside another (a lifecycle hook fired by
+/// frame is armed (so a wasm root's compile and snapshot load don't spend it) and shared by every frame. A tree started inside another (a lifecycle hook fired by
 /// a write inside it) also ends by that tree's deadline, so a hook cannot outrun the request's wall.
 struct TreeDeadline {
     wall: std::time::Duration,
@@ -6547,10 +6546,10 @@ fn invoke_native(
             store_fault = Some(InvokeError::Internal(KEYLESS_MESSAGE.into()));
             return Err(ie("internal", KEYLESS_MESSAGE.into()));
         }
-        // A success returned past the wall, or an error after a call was refused for starting past it, is a
-        // timeout and commits nothing, as for a guest frame. The answer goes out when the handler returns:
-        // native code cannot be stopped.
-        if nctx.wall().expired() && (result.is_ok() || nctx.wall().refused()) {
+        // A success returned past the wall, or a return after a call was refused (for starting past the wall, or
+        // by a timed-out ancestor probe), is a timeout and commits nothing, as for a guest frame. The answer goes
+        // out when the handler returns: native code cannot be stopped.
+        if nctx.wall().refused() || (nctx.wall().expired() && result.is_ok()) {
             store_fault = Some(InvokeError::Timeout);
             return Err(ie("timeout", "wall-clock deadline exceeded".into()));
         }

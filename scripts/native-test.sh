@@ -101,6 +101,7 @@ run_matrix() {  # run_matrix <label> [extra env...]
   code "[$label] native action past its wall answers 504" 504 -X POST -H "$JA" -d '{"op":"set","sleep_ms":1200}' "$B/v1/late/3:act"
   body "[$label] the late native answer is restact_code timeout" '"restact_code":"timeout"' -X POST -H "$JA" -d '{"op":"set","sleep_ms":1200}' "$B/v1/late/3:act"
   body "[$label] the late native write did not land" '"title":"old"' -X GET "$B/v1/late/3"
+  code "[$label] a native's own error after a swallowed late refusal answers 504" 504 -X POST -H "$JA" -d '{"op":"set_at","sleep_ms":1200,"swallow":true,"err":true}' "$B/v1/late/3:act"
   # Phase 4: the native verb negotiates its Content-Type on Accept. (In-process only —
   # the request context does not cross to an isolation worker; there it falls back to
   # the default JSON, which is still a valid Content-Type, so assert negotiation only

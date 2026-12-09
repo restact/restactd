@@ -260,3 +260,14 @@ fn in_time_foreign_write_then_late_return(isolation: bool, atomic: bool) {
     assert_eq!(prop(&h, "latef/1", "title").as_deref(), Some(want), "{t}: the foreign write's fate is the consistency level's");
 }
 matrix!(in_time_foreign_write_before_a_late_return, in_time_foreign_write_then_late_return);
+
+fn error_after_swallowed_refusal(isolation: bool, atomic: bool) {
+    let t = tag(isolation, atomic);
+    let h = start(isolation, atomic);
+    let mut input = late("set_at");
+    input["swallow"] = json!(true);
+    input["err"] = json!(true);
+    assert_timeout(act(&h, input), &t);
+    assert_eq!(prop(&h, "latef/1", "title").as_deref(), Some("old"), "{t}: a write started after the wall landed");
+}
+matrix!(own_error_after_a_swallowed_refusal_is_504, error_after_swallowed_refusal);

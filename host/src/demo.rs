@@ -6,17 +6,22 @@ use crate::*;
 /// byte-identical to a host without ADR-0052). Independently, setting
 /// `RESTACT_BUILTIN_SITE=1` mounts the built-in static site + the `repo_doc`
 /// in-repo-docs fallback (ADR-0106; off by default, see below). Setting
-/// `RESTACT_DEMO_NATIVE=1` adds THREE demo surfaces, none of which exist on a
-/// default host (I8, fix round 2 — this comment used to name only the first):
+/// `RESTACT_DEMO_NATIVE=1` adds these demo surfaces, none of which exist on a
+/// default host:
 /// - the native verb `sys:objects` — a function that lists the caller's readable
 ///   object paths via the native `query` capability (run-as-caller ACL) — so the
 ///   native-verb path can be exercised end-to-end (and under process isolation, since
 ///   the worker re-runs this and `RESTACT_DEMO_NATIVE` is on its environment allowlist).
+/// - `sys:query`, a function over the ordered `query` primitive (order, predicate, limit, cursor).
+/// - `notes/{id}:get`, a native accessor (a bare `GET /v1/notes/<id>` dispatches to it).
+/// - `ctr/{id}:bump`, an action that increments a counter on its bound object.
+/// - `late/{id}:act` and `late/{id}:mark`, actions that sleep and then perform one effect under a
+///   500 ms wall, so a black-box test can drive a native handler past its limit.
 /// - `GET /.well-known/demo-webfinger`, a custom route (ADR-0052 Phase 2).
 /// - `POST /demo/egress` (ADR-0094), a custom route that performs a CREDENTIALED
 ///   outbound call through [`crate::RouteContext::mediated_call`] on the caller's own
 ///   principal — this one is new surface with real consequences if exposed
-///   off-box, not an inert read like the other two.
+///   off-box, not an inert read like the others.
 pub(crate) fn configure_host() -> HostBuilder {
     let mut b = HostBuilder::new();
     // ADR-0106 D2: independent of RESTACT_DEMO_NATIVE — an operator sets either,
