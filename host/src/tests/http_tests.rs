@@ -32715,3 +32715,113 @@ async fn issue_206_the_memo_is_per_request() {
     assert_eq!(s, StatusCode::FORBIDDEN, "revoked grant, next request");
     assert!(reads_of(&log, "rdm3/ws") >= 1, "re-walked: {log:?}");
 }
+
+// ═════════════════════════════════════════════════════════════════════════
+// ADR-0194 — the host serves no website: every unmatched path is the one
+// 404 body, and an embedder may own `GET /`.
+// ═════════════════════════════════════════════════════════════════════════
+
+/// ADR-0106 D4's body (members in the host's serialised, sorted order) for `path`, spelled out so a change to the shape breaks loudly.
+fn adr0194_not_found_body(path: &str) -> String {
+    format!(
+        "{{\"detail\":\"no resource at {path}\",\"restact_code\":\"not-found\",\"restact_verb\":\"\",\"status\":404,\"title\":\"Not Found\",\"type\":\"about:blank\"}}"
+    )
+}
+
+async fn adr0194_send(app: axum::Router, method: &str, path: &str) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let req = Request::builder().method(method).uri(path).body(Body::empty()).unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap().to_vec();
+    (status, headers, body)
+}
+
+/// Paths the old site and the old working-directory doc server answered.
+const ADR0194_FORMER_PATHS: &[&str] = &[
+    "/",
+    "/index.html",
+    "/playground.html",
+    "/why.html",
+    "/concepts.html",
+    "/demos.html",
+    "/docs.html",
+    "/use-cases.html",
+    "/history.html",
+    "/reference.html",
+    "/uses/mud.html",
+    "/style.css",
+    "/play.js",
+    "/reference.js",
+    "/examples/hello.js",
+    "/examples/whoami.js",
+    "/examples/counter.js",
+    "/examples/hello.py",
+    "/examples/whoami.py",
+    "/examples/counter.py",
+    "/openapi",
+    "/openapi/x-restact-extension.schema.json",
+    "/wit/world.wit",
+    "/conformance/README.md",
+    "/docs/configuration.md",
+    "/examples",
+    "/examples/js-runner/target/release/.cargo-lock",
+    "/examples/obj-probe/target/debug/deps/obj_probe.d",
+    "/src/main.rs",
+    "/spec/decisions/README.md",
+];
+
+#[tokio::test]
+async fn adr0194_every_former_site_and_doc_path_is_the_one_404_byte_for_byte() {
+    for path in ADR0194_FORMER_PATHS {
+        let app = crate::build_router(fresh_state(), Vec::new());
+        let (status, headers, body) = adr0194_send(app, "GET", path).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "GET {path}");
+        assert_eq!(String::from_utf8(body).unwrap(), adr0194_not_found_body(path), "GET {path}: body bytes");
+        let ctype = headers.get(header::CONTENT_TYPE).map(|v| v.to_str().unwrap().to_string());
+        assert!(
+            ctype.as_deref().is_some_and(|c| c.starts_with("application/problem+json")),
+            "GET {path}: content-type {ctype:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn adr0194_unsafe_and_head_requests_on_a_former_path_are_404_too() {
+    for (method, path) in [("POST", "/index.html"), ("POST", "/"), ("PUT", "/style.css"), ("DELETE", "/playground.html"), ("HEAD", "/")] {
+        let app = crate::build_router(fresh_state(), Vec::new());
+        let (status, _h, body) = adr0194_send(app, method, path).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path} must be 404, not 405");
+        if method != "HEAD" {
+            assert_eq!(String::from_utf8(body).unwrap(), adr0194_not_found_body(path), "{method} {path}: body bytes");
+        }
+    }
+}
+
+/// An embedder owns `/` and any path outside the protocol's prefixes; the build must not collide.
+#[tokio::test]
+async fn adr0194_an_embedder_registers_get_slash_and_other_paths_without_a_panic() {
+    let mut builder = crate::HostBuilder::new()
+        .register_route(
+            "GET",
+            "/",
+            std::sync::Arc::new(|_rc: crate::RouteContext| Ok(crate::RouteResponse::json(b"{\"embedder\":\"root\"}".to_vec()))),
+        )
+        .register_route(
+            "GET",
+            "/index.html",
+            std::sync::Arc::new(|_rc: crate::RouteContext| Ok(crate::RouteResponse::json(b"{\"embedder\":\"index\"}".to_vec()))),
+        );
+    let routes = builder.take_routes();
+    let app = crate::build_router(fresh_state(), routes);
+    let (status, _h, body) = adr0194_send(app.clone(), "GET", "/").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&body).contains("\"embedder\":\"root\""));
+    let (status, _h, body) = adr0194_send(app.clone(), "GET", "/index.html").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&body).contains("\"embedder\":\"index\""));
+    // A path the embedder did not register is still the host's 404.
+    let (status, _h, body) = adr0194_send(app, "GET", "/playground.html").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(String::from_utf8(body).unwrap(), adr0194_not_found_body("/playground.html"));
+}
