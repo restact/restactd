@@ -230,8 +230,12 @@ impl Host {
     fn reset(&self) -> (u16, String) {
         self.req("POST", "/admin/reset", None, "application/json", b"")
     }
-    fn owner(&self, route: &str) -> String {
-        self.json(&format!("/v1/{route}/history"))["owner"].as_str().unwrap_or("").to_string()
+    /// The route's owner, read with the owner's token (history is a write-gated plane) or, for an anonymous owner, without one.
+    fn owner(&self, route: &str, token: Option<&str>) -> String {
+        let path = format!("/v1/{route}/history");
+        let (c, b) = self.req("GET", &path, token, "application/json", b"");
+        assert_eq!(c, 200, "GET {path}: {b}");
+        serde_json::from_str::<Value>(&b).unwrap_or_default()["owner"].as_str().unwrap_or("").to_string()
     }
     fn seed_lines(&self) -> Vec<String> {
         self.output().lines().filter(|l| l.starts_with("seed:")).map(String::from).collect()
@@ -453,9 +457,12 @@ fn object_entries_are_written_as_anonymous_with_members_text_and_policy_as_writt
         assert_eq!(a["nested"], json!({ "x": [1, 2] }), "[{name}] nested members as written");
         assert_eq!(a["body"], body, "[{name}] a text member is the file's text");
         assert_eq!(h.get_as("/v1/sdobj/empty", &alice).0, 200, "[{name}] an entry with no members creates an empty object");
-        let (c, p) = h.get_as("/v1/sdobj/pol?meta=policy", &alice);
-        assert_eq!(c, 200, "[{name}] {p}");
-        assert!(p.contains("public") && p.contains("owner"), "[{name}] the seeded $policy is stored as written: {p}");
+        // ?meta=policy is a manage gate (404 to anyone but the anonymous owner's operator), so the stored
+        // policy is observed through what it decides: read is public, write is owner-only.
+        let (c, p) = h.get("/v1/sdobj/pol");
+        assert_eq!(c, 200, "[{name}] the seeded read matcher admits an anonymous caller: {p}");
+        assert_eq!(h.put_obj("sdobj/pol", Some(&alice), r#"{"k":"alice"}"#) / 100, 4, "[{name}] the seeded write matcher is owner-only");
+        assert_eq!(h.json("/v1/sdobj/pol")["k"], "p", "[{name}] and the member is unchanged");
         // The owner is anonymous, never the tenant: alice cannot write the seeded object (and nothing is taken from her).
         let w = h.put_obj("sdobj/a", Some(&alice), r#"{"k":"alice"}"#);
         assert!(w == 401 || w == 403, "[{name}] a tenant may not write an anonymous-owned seed, got {w}");
@@ -478,7 +485,7 @@ fn script_entries_get_the_documented_defaults_and_options() {
         let d = scratch();
         let h = boot(d.path(), &Opts { dirs: Some(&one(&b)), env: backend, ..Default::default() });
         for r in ["sdjs:plain", "sdjs:fn", "sdjs:ev", "sdjs:calls"] {
-            assert_eq!(h.owner(r), "anonymous", "[{name}] {r} is owned by anonymous");
+            assert_eq!(h.owner(r, None), "anonymous", "[{name}] {r} is owned by anonymous");
             let hist = h.json(&format!("/v1/{r}/history"));
             assert!(hist.get("deployedBy").is_none(), "[{name}] {r} has no deployer: {hist}");
         }
@@ -515,7 +522,7 @@ fn wasm_entries_deploy_with_their_grants_and_calls() {
     for (name, backend) in BACKENDS {
         let d = scratch();
         let h = boot(d.path(), &Opts { dirs: Some(&one(&b)), env: backend, ..Default::default() });
-        assert_eq!(h.owner("sd:run"), "anonymous", "[{name}]");
+        assert_eq!(h.owner("sd:run", None), "anonymous", "[{name}]");
         assert!(h.json("/v1/sd:run/meta")["verb"]["callGraph"].to_string().contains("sd:other"), "[{name}] calls recorded");
         assert_eq!(list(&h.json("/v1/sd:run/policy")["execute"]), vec!["public"], "[{name}] default execute");
         let (c, out) = h.req("POST", "/v1/sd:run", None, "text/plain", b"count w x y z");
@@ -546,7 +553,7 @@ fn a_restart_over_the_same_data_dir_reapplies_without_duplicating() {
         let second = snapshot(&h, &["sdrt:go"], &["sdrt/o"]);
         assert_eq!(first, second, "[{name}] the records and objects are the same after a restart");
         assert!(h.json("/v1/sdrt:go/history")["history"].as_array().unwrap().is_empty(), "[{name}] a restart adds no history entry");
-        let (_, listing) = h.get("/v1?prefix=sdrt");
+        let (_, listing) = h.get("/v1?prefix=sdrt/");
         assert_eq!(listing.matches("sdrt/o").count(), 1, "[{name}] the object is listed once: {listing}");
     }
 }
@@ -576,7 +583,7 @@ fn a_route_a_tenant_deployed_first_is_refused_and_keeps_its_owner() {
         let h = boot(d.path(), &Opts { dirs: Some(&one(&opt)), env: &env, ..Default::default() });
         assert!(h.output().lines().any(|l| l.contains("warning") && l.contains("sdten:mine")), "[{name}] an optional entry warns and names the route:\n{}", h.output());
         let alice = mint("alice", d.path());
-        assert_eq!(h.owner("sdten:mine"), "alice", "[{name}] the tenant keeps the route");
+        assert_eq!(h.owner("sdten:mine", Some(&alice)), "alice", "[{name}] the tenant keeps the route");
         let (c, out) = h.req("POST", "/v1/sdten:mine", Some(&alice), "application/json", b"{}");
         assert_eq!(c, 200, "[{name}] {out}");
         assert!(out.contains("from-the-tenant") && !out.contains("from-the-seed"), "[{name}] the tenant's code still runs: {out}");
@@ -614,7 +621,7 @@ fn strict_binding_refuses_a_seed_on_a_tenant_anchor_and_creates_an_absent_one() 
         assert!(n.1.contains("alice's note"), "[{name}] the tenant's object is unchanged: {}", n.1);
         // Control: an absent anchor is created as anonymous and the verb deploys.
         assert_eq!(h.get_as("/v1/ctrl:hello/meta", &alice).0, 200, "[{name}] the seed on an absent anchor deploys");
-        assert_eq!(h.owner("ctrl:hello"), "anonymous", "[{name}] ... as anonymous");
+        assert_eq!(h.owner("ctrl:hello", None), "anonymous", "[{name}] ... as anonymous");
         assert_eq!(h.get_as("/v1/ctrl", &alice).0, 200, "[{name}] ... and its anchor object exists");
     }
 }

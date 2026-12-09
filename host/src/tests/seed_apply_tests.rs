@@ -231,9 +231,17 @@ fn apply(r: &Rig, plan: &SeedPlan) -> Result<(), String> {
     seed::apply(&r.st, plan).map_err(|e| e.to_string())
 }
 
-/// Deploy a wasm verb outside the seed, as `by` (None: anonymous), then forget what the spy saw.
+/// Deploy a wasm verb outside the seed, as `by` (None: anonymous), then forget what the spy saw. A real
+/// foreign deploy records the deployer and makes it the policy owner.
 fn deploy_as(r: &Rig, route: &str, wasm: &[u8], by: Option<&str>) {
-    r.st.exec.deploy(route, wasm, DeployOptions { deployed_by: by.map(String::from), ..wait_opts() }).expect("setup deploy");
+    let policy = crate::policy::Policy::default_for(by.unwrap_or("anonymous"));
+    r.st.exec.deploy(route, wasm, DeployOptions { deployed_by: by.map(String::from), policy, ..wait_opts() }).expect("setup deploy");
+    r.probe.clear();
+}
+
+/// The deployer-only form: the record names `by` as its deployer while the policy still says anonymous.
+fn deploy_recorded_as(r: &Rig, route: &str, wasm: &[u8], by: &str) {
+    r.st.exec.deploy(route, wasm, DeployOptions { deployed_by: Some(by.to_string()), ..wait_opts() }).expect("setup deploy");
     r.probe.clear();
 }
 
@@ -381,6 +389,21 @@ fn a_route_another_principal_owns_is_refused_before_anything_is_compiled() {
     assert!(registered(&r, "fr/sibling:run"));
     let boot = lines(&layer, TARGET_BOOT);
     assert!(boot.iter().any(|l| l.contains("held by another owner") && l.contains("fr/foreign:run")), "{boot:?}");
+}
+
+#[test]
+fn a_route_recorded_as_deployed_by_another_principal_is_refused_even_with_an_anonymous_policy_owner() {
+    let r = rig(ObjectBinding::Implicit);
+    let theirs = wat_unique(930);
+    deploy_recorded_as(&r, "fd/foreign:run", &theirs, "alice");
+    let d = bundle(vec![verb("fd/foreign:run", "a.wasm", true)], &[("a.wasm", &wat_unique(931))]);
+    let plan = plan_for(&r, &d);
+    let (layer, _g) = capture();
+    apply(&r, &plan).expect("an optional refusal does not refuse");
+    assert!(r.probe.prepared_routes().is_empty(), "nothing compiled for the foreign route: {:?}", r.probe.prepared_routes());
+    assert_eq!(code_sha(&r, "fd/foreign:run"), Some(sha256_hex(&theirs)), "the tenant's verb is untouched");
+    let boot = lines(&layer, TARGET_BOOT);
+    assert!(boot.iter().any(|l| l.contains("held by another owner") && l.contains("fd/foreign:run")), "{boot:?}");
 }
 
 #[test]

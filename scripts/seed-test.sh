@@ -39,7 +39,7 @@ cleanup()   { local rc=$?; stop_host; test_host_kill_port; [ -n "$DATA" ] && rm 
 trap cleanup EXIT
 
 # The legacy example variables never reach these hosts: only RESTACT_SEED_DIRS may seed.
-run_host() { env -u RESTACT_EXAMPLES -u RESTACT_DOCS_DIR -u RESTACT_DEMO_WASM -u RESTACT_SITE_DIR "$@" ./target/debug/restactd >"$LOG" 2>&1 & HOST=$!; test_host_adopt "$HOST"; }
+run_host() { env -u RESTACT_SEED_DIRS -u RESTACT_EXAMPLES -u RESTACT_DOCS_DIR -u RESTACT_DEMO_WASM -u RESTACT_SITE_DIR "$@" ./target/debug/restactd >"$LOG" 2>&1 & HOST=$!; test_host_adopt "$HOST"; }
 wait_up() { for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && return 0; kill -0 "$HOST" 2>/dev/null || return 1; sleep 0.1; done; return 1; }
 
 # start_host DIRS [KEY=VAL...] - a fresh data dir. DIRS may be empty (the variable is then set empty); "-" leaves it unset.
@@ -187,7 +187,7 @@ cells() {
     body "[$p] ... and its code still runs" 'tenant' "${AH[@]}" -X POST -d '{}' "$B/v1/sdten:mine"
     code "[$p] no accessor on the tenant's anchor" 404 "${AH[@]}" "$B/v1/notes:get/meta"
     body "[$p] the tenant's object is unchanged" 'alice note' "${AH[@]}" "$B/v1/notes"
-    body "[$p] control: a seed on an absent anchor deploys as anonymous" '"owner":"anonymous"' "${AH[@]}" "$B/v1/ctrl:hello/history"
+    body "[$p] control: a seed on an absent anchor deploys as anonymous" '"owner":"anonymous"' "$B/v1/ctrl:hello/history"
   fi
 }
 
@@ -225,7 +225,14 @@ for d in dirs:
             if v["kind"] != e.get("kind", "action"):
                 bad.append("%s: kind %s" % (route, v["kind"]))
             for opt, iface in (("compose", "plugin/compose"), ("object", "plugin/object"), ("event", "plugin/event")):
-                if (e.get(opt) == "allow") != (iface in caps) and not (e["module"].endswith(".wasm") and e.get(opt) != "allow"):
+                # A grant only withholds: a component receives an interface it imports, so an allow on a .wasm
+                # entry is unobservable when the component never imports it; a deny must never appear.
+                wasm = e["module"].endswith(".wasm")
+                if e.get(opt) == "allow":
+                    mismatch = (iface not in caps) and not wasm
+                else:
+                    mismatch = iface in caps
+                if mismatch:
                     bad.append("%s: %s=%s but capabilities are %s" % (route, opt, e.get(opt, "deny"), caps))
             if e.get("produces") and v.get("produces") != e["produces"]:
                 bad.append("%s: produces %s" % (route, v.get("produces")))
