@@ -742,6 +742,10 @@ plugins-check: ## Lint the agent skills (frontmatter/paths/budgets; needs python
 	@git diff --exit-code -- plugins/ || { echo "ERROR: vendored plugin copies drifted — commit the result of 'make plugins-sync'"; exit 1; }
 	./plugins/tools/lint-skills.sh
 
+.PHONY: plugins-sources-check-test
+plugins-sources-check-test: ## Test plugins/tools/check-sources-reviewed.sh (the distilled-sources review gate) against throwaway git repos
+	./plugins/tools/test-check-sources-reviewed.sh
+
 .PHONY: plugins-e2e
 plugins-e2e: ## Drive the client plugin's restact CLI commands end-to-end against a locally built host (needs the JS runner: make build-js-runner)
 	./scripts/plugins-e2e.sh
