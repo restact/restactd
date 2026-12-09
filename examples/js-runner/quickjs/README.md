@@ -44,6 +44,10 @@ first `using` declaration). Patch 0094 is quickjs-ng's own fix for freeing a `We
 quickjs-ng's master has none of the fixes in 0086 to 0093, so a rebase onto it keeps them; 0093 does not apply there as written and
 is ported by hand at that rebase.
 
+Patch 0099 charges what `JSON.stringify` spends: the call itself (7,200 fuel), and the quoting of every string and key it writes,
+which it now writes straight into the output buffer in chunks of 256 characters, with the buffer's growth for a long output made in
+pieces that are charged. Patch 0100 is quickjs-ng's fix (#1929) for appending in place to a string that is still an atom.
+
 ## The check
 
 `make check-quickjs-vendor` (in CI's static job) runs `scripts/quickjs-vendor.sh --check`: it fetches the pristine
