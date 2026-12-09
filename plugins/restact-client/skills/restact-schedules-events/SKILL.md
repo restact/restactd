@@ -41,7 +41,7 @@ description: Automate a REST:ACT (restact) server — async operations, timers, 
 
 The `Location` header is your handle. It is a reference: on a server with a path prefix it
 reads `/restact/operations/<id>`, and the script resolves it against the base URL (a bare
-id works too). The token goes only to the base URL's own origin.
+id works too). The token goes only to a URL under the base URL (its origin and path prefix).
 
 ```sh
 scripts/watch-operation.sh <base-url> <Location-as-received> --token "$TOKEN"

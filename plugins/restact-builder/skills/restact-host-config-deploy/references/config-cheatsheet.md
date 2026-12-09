@@ -26,7 +26,7 @@ when discovery advertises `verb-http-handler` (on by default); the request-heade
 
 | Variable | Default | Effect |
 |---|---|---|
-| `RESTACT_JWT_SECRET` | *(unset)* | Enable HS256 bearer auth; a token must carry `exp`. **Absent → anonymous-only (open); set but empty, non-Unicode or shorter than 32 bytes refuses boot.** The subject `anonymous` is reserved: a credential carrying it is 401 on every path. |
+| `RESTACT_JWT_SECRET` | *(unset)* | Enable HS256 bearer auth; a token must carry `exp`. **Absent → anonymous-only (open); set but empty, non-Unicode, shorter than 32 bytes or the well-known example value `replace-with-at-least-32-random-bytes` refuses boot.** The subject `anonymous` is reserved: a credential carrying it is 401 on every path. |
 | `RESTACT_JWT_MAX_TTL_SECS` | `604800` | Longest HS256 token lifetime (`exp` minus now, plus 60 s leeway). `off`/`0` removes the cap; a number under `3600` or a malformed value refuses boot. Same value on every node; `restactd token mint` refuses a `--ttl` over it. |
 | `RESTACT_TRUSTED_IDENTITY_HEADER` | *(unset)* | Enable trusted forwarded-identity (no signature). Header → `Principal.subject`. **Only safe when restact is reachable solely via a proxy that removes the client's copies of every trusted header (identity, roles, groups, scopes) and sets its own; appending is not enough.** |
 | `RESTACT_TRUSTED_ROLES_HEADER` / `_SCOPES_HEADER` / `_GROUPS_HEADER` | *(unset)* | Optional: forwarded roles / scopes / groups. Need `RESTACT_TRUSTED_IDENTITY_HEADER`; set without it, boot is refused. |

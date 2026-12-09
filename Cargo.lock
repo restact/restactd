@@ -2573,6 +2573,7 @@ dependencies = [
 name = "restact-conformance"
 version = "0.0.0"
 dependencies = [
+ "getrandom 0.4.3",
  "hmac",
  "serde_json",
  "sha2 0.11.3",
