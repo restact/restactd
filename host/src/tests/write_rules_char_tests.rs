@@ -127,7 +127,7 @@ async fn write_rules_char_deploy_refusals() {
         (row("object part over 1024 bytes", 400, "invalid-input", "1024"), format!("verb={long_object}")),
         (row("calls over 256 entries", 400, "invalid-input", "calls exceeds 256 entries"), format!("verb=ok:v&calls={}", calls_param(&many_calls))),
         (row("calls entry over the cap", 400, "invalid-input", "calls entry exceeds 64 bytes"), format!("verb=ok:v&calls={}", long_entry)),
-        (row("produces invalid header value", 400, "invalid-input", "not a valid media type"), "verb=ok:v&produces=a%0Ab".into()),
+        (row("produces invalid header value", 400, "invalid-input", "not a valid media type"), "verb=ok:v&produces=text%2Fplain%3Bx%3D%01".into()),
         (row("produces a list", 400, "invalid-input", "exactly one"), format!("verb=ok:v&produces={}", enc("text/html,image/svg+xml"))),
         (row("produces non-ASCII", 400, "invalid-input", "exactly one"), format!("verb=ok:v&produces={}", enc("text/é"))),
         (row("produces over 256 bytes", 400, "invalid-input", "produces exceeds 256 bytes"), format!("verb=ok:v&produces={}", enc(&long_produces))),
@@ -430,7 +430,7 @@ async fn write_rules_char_deploy_exact_and_precedence() {
         ("compose before object", "verb=ok:v&object=yes&compose=maybe".into(), component(), (400, "invalid-input", "compose must be 'allow' or 'deny' (got 'maybe')".into(), ":v")),
         ("event before llm", "verb=ok:v&llm=on&event=1".into(), component(), (400, "invalid-input", "event must be 'allow' or 'deny' (got '1')".into(), ":v")),
         ("the grants before the produces media type", format!("verb=ok:v&llm=on&produces={}", enc("a,b")), component(), (400, "invalid-input", "llm must be 'allow' or 'deny' (got 'on')".into(), ":v")),
-        ("produces not a header value", "verb=ok:v&produces=a%0Ab".into(), component(), (400, "invalid-input", "produces is not a valid media type".into(), ":v")),
+        ("produces not a header value", "verb=ok:v&produces=text%2Fplain%3Bx%3D%01".into(), component(), (400, "invalid-input", "produces is not a valid media type".into(), ":v")),
         (
             "the produces media type before the description",
             format!("verb=ok:v&produces={}&description={}", enc("text/html,image/svg+xml"), "d".repeat(1025)),

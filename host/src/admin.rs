@@ -159,7 +159,7 @@ pub(crate) async fn admin_reset(
                 return Err(problem(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "internal",
-                    format!("the reset changed nothing; the seed plan task failed: {join}"),
+                    format!("the reset changed nothing; {}", crate::http_util::task_failed!(crate::telemetry::facade::TARGET_MGMT, "seed plan", ROUTE, join)),
                     ROUTE,
                 ))
             }
@@ -207,7 +207,7 @@ pub(crate) async fn admin_reset(
         // outside the scheduler's queue, so the lease is what keeps a request's compile from sharing the
         // box with them, and the permits keep a verb from running against a half-seeded registry.
         let st3 = st.clone();
-        tokio::task::spawn_blocking(move || {
+        let seeded = tokio::task::spawn_blocking(move || {
             let turn = match lease {
                 Some(l) => crate::bootstrap::CompileTurn::Reseed(l),
                 None => crate::bootstrap::CompileTurn::Boot,
@@ -222,8 +222,8 @@ pub(crate) async fn admin_reset(
                 crate::http_util::task_failed!(crate::telemetry::facade::TARGET_MGMT, "post-reset bootstrap", ROUTE, join).to_string(),
                 ROUTE,
             )
-        })?
-        .map_err(|e| problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("store reset; seeding failed: {e}"), ROUTE))
+        })?;
+        seeded.map_err(|e| problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("store reset; seeding failed: {e}"), ROUTE))
     });
     match task.await {
         Ok(Ok(())) => {}
