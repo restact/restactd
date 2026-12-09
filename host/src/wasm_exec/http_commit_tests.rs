@@ -69,7 +69,7 @@ fn decl() -> HttpDecl {
     HttpDecl { request_headers: Vec::new(), produces: Vec::new(), redirects: Redirects::None, verify: None }
 }
 
-// A cell parks a frame at the gate while it runs other requests; a wall the hold can pass ends the frame as Timeout
+// A cell parks a frame at the gate while it does other work; a wall the hold can pass ends the frame as Timeout
 // on a loaded runner, so the cells' own wall is far above any hold.
 const WALL_MS: u64 = 60_000;
 

@@ -30,6 +30,9 @@ use crate::tests::grants_tests::{backends, token, uniq, SECRET};
 
 const SHA: &str = "http-edge-test:probe";
 const DEADLINE: Duration = Duration::from_secs(10);
+// A cell parks a frame at the gate while it does other work; a wall the hold can pass ends the frame as Timeout
+// on a loaded runner, so the cells' own wall is far above any hold.
+const WALL_MS: u64 = 60_000;
 
 struct Edge {
     st: Arc<AppState>,
@@ -192,10 +195,6 @@ fn seed(e: &Edge, path: &str) {
     let who = Principal { subject: Some("alice".into()), ..Default::default() };
     e.exec.object_put(path, &who, Attrs::new(), None).unwrap_or_else(|er| panic!("seed {path}: {er:?}"));
 }
-
-// A cell parks a frame at the gate while it runs other requests; a wall the hold can pass ends the frame as Timeout
-// on a loaded runner, so the cells' own wall is far above any hold.
-const WALL_MS: u64 = 60_000;
 
 /// A native function that reports it was reached and waits to be released.
 struct Gate {
