@@ -115,6 +115,16 @@ The docs job's output is two release assets, `restactd-docs-vVERSION.tar.gz` and
 
 Verify a downloaded asset with `gh attestation verify <file> -R restact/restactd --deny-self-hosted-runners`. Image tags are listed in [Run with Docker](../operate/docker.md#released-images). `.github/workflows/docker.yml` is a manual build check and publishes nothing.
 
+## Published releases are immutable
+
+The repository has GitHub's immutable releases turned on. Until a release is published it is a draft, and its notes and assets can change. Once it is published, nothing can add, replace or delete an asset, and its tag cannot be moved or deleted while the release exists. A deleted release's tag name can never be used again.
+
+The `publish` job is built around this. It creates the release as a draft, uploads and attests the assets, and publishes with `gh release edit --draft=false` as its last write. A re-run after a partial failure finds the draft and refreshes it; a re-run after publishing stops before writing anything. Never publish the draft by hand while `publish` is running: anything it has not uploaded yet would be missing from the release for good.
+
+A published release with a mistake in it stays as it is. Fix it with a new version: bump, merge and tag `vX.Y.Z+1` (or the next `-rc.N` for a candidate), and say in the new release's notes what it replaces. Don't delete the bad release to reuse its tag, because the name cannot come back.
+
+Two tag rulesets cover `refs/tags/v*`: only the maintainers can create a `v*` tag, and no one but an organization admin can move or delete one.
+
 ## Release steps
 
 1. Run the bump script on a branch and review `git diff`.
@@ -124,7 +134,7 @@ Verify a downloaded asset with `gh attestation verify <file> -R restact/restactd
 5. Tag the merge commit and push the tag: `git tag vX.Y.Z <merge-commit> && git push origin vX.Y.Z`.
 6. Approve the `release` environment when `publish` reaches it.
 7. After the first release, make the `restactd` package on GHCR public so the images pull without a login. That change cannot be undone.
-8. Once the release exists, refresh the bridge pins: `plugins/tools/update-restact-pins.sh vX.Y.Z`, then commit the result (see `plugins/README.md`). Do it before the next `v*` tag, whose preflight refuses empty or inconsistent pins. A `v*` tag whose release never published still counts as an earlier tag: delete that dead tag, or re-tag the same name, before cutting the next one.
+8. Once the release exists, refresh the bridge pins: `plugins/tools/update-restact-pins.sh vX.Y.Z`, then commit the result (see `plugins/README.md`). Do it before the next `v*` tag, whose preflight refuses empty or inconsistent pins. A `v*` tag whose release never published still counts as an earlier tag: delete that dead tag, or re-tag the same name, before cutting the next one. Either needs an organization admin, since the tag ruleset blocks moving and deleting `v*` tags. Only a tag whose release stayed a draft can be handled this way; see [Published releases are immutable](#published-releases-are-immutable).
 
 ## The wasm-runner calibration
 
