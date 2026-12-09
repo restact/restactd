@@ -213,6 +213,96 @@ mkdir "$TMP/notgit"
 OUT="$(cd "$TMP/notgit" && GIT_CEILING_DIRECTORIES="$TMP" "$CHECK" "a..b" 2>&1)" && RC=0 || RC=$?
 expect "not a repo" 2 && echo ok
 
+echo "== a large diff cannot hide an unreviewed source (pipe-buffer size)"
+new_repo
+echo "edit $n" >>"$R/docs/a.md"
+mkdir -p "$R/zzz"
+for i in $(seq 1 3000); do
+  : >"$R/zzz/$(printf 'padding-name-%05d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' "$i")"
+done
+git -C "$R" add -A; git -C "$R" commit --quiet -m big
+run "$BASE..HEAD"; expect "large diff" 1 && echo ok
+
+echo "== fail closed: a RANGE with an empty or unresolvable side"
+new_repo; touch_commit edit docs/a.md
+H="$(git -C "$R" rev-parse HEAD)"
+NOPE=0123456789abcdef0123456789abcdef01234567
+for r in "..$H" "...$H" "$BASE.." "$BASE..." ".." "..." "$BASE..$NOPE" "$NOPE..$H" "$BASE...$NOPE" "$NOPE...$H"; do
+  run "$r"; expect "range '$r'" 2 && echo "ok ($r)"
+done
+
+echo "== fail closed: a map path that is not canonical, or a sheet that is also a source"
+bad_map() { # NAME MAPTEXT
+  new_repo
+  printf '%b' "$2" >"$R/plugins/tools/distilled-sources.map"
+  git -C "$R" add -A; git -C "$R" commit --quiet -m map
+  touch_commit edit docs/a.md
+  run "$BASE..HEAD"; expect "$1" 2 && echo "ok ($1)" || true
+}
+bad_map "dot-slash source" './docs/a.md -> plugins/x/a1.md\n'
+bad_map "double slash source" 'docs//a.md -> plugins/x/a1.md\n'
+bad_map "dotdot source" 'docs/../docs/a.md -> plugins/x/a1.md\n'
+bad_map "dot-slash sheet" 'docs/a.md -> ./plugins/x/a1.md\n'
+bad_map "source as its own sheet" 'docs/a.md -> docs/a.md\n'
+bad_map "source among its sheets" 'docs/a.md -> plugins/x/a1.md docs/a.md\n'
+bad_map "sheet that is another source" 'docs/a.md -> plugins/x/a1.md\ndocs/b.md -> docs/a.md\n'
+bad_map "duplicate source" 'docs/a.md -> plugins/x/a1.md\ndocs/a.md -> plugins/x/a2.md\n'
+
+echo "== a pull request that merged main does not inherit main's trailer (merge-commit parent form)"
+new_repo; MAINB="$(git -C "$R" symbolic-ref --short HEAD)"
+git -C "$R" checkout -q -b pr "$BASE"
+touch_commit "pr edit" docs/a.md
+git -C "$R" checkout -q "$MAINB"
+touch_commit "other pr
+
+Plugins-Reviewed: reviewed elsewhere" plugins/x/other.md
+MAINTIP="$(git -C "$R" rev-parse HEAD)"
+git -C "$R" checkout -q pr
+git -C "$R" merge --quiet --no-edit "$MAINB" >/dev/null
+PRHEAD="$(git -C "$R" rev-parse HEAD)"
+run "$MAINTIP...$PRHEAD"; expect "merged main, three-dot" 1 && echo ok
+run "$MAINTIP..$PRHEAD"; expect "merged main, two-dot" 1 && echo ok
+
+echo "== a trailer only on the base side of a three-dot range does not count"
+new_repo; MAINB="$(git -C "$R" symbolic-ref --short HEAD)"
+git -C "$R" checkout -q -b pr "$BASE"
+touch_commit "pr edit" docs/a.md
+PRHEAD="$(git -C "$R" rev-parse HEAD)"
+git -C "$R" checkout -q "$MAINB"
+touch_commit "main only
+
+Plugins-Reviewed: reviewed elsewhere" plugins/x/other.md
+MAINTIP="$(git -C "$R" rev-parse HEAD)"
+run "$MAINTIP...$PRHEAD"; expect "base-only trailer" 1 && echo ok
+
+echo "== a change to the map itself needs the trailer, a sheet edit is not enough"
+new_repo
+echo "# note" >>"$R/plugins/tools/distilled-sources.map"
+git -C "$R" add -A; git -C "$R" commit --quiet -m map
+run "$BASE..HEAD"
+if expect "map edit" 1; then
+  case "$OUT" in *distilled-sources.map*) ;; *) fail "output does not name the map: $OUT" ;; esac
+  echo ok
+fi
+new_repo
+echo "# note" >>"$R/plugins/tools/distilled-sources.map"
+touch_commit "map and sheets" plugins/x/a1.md plugins/x/a2.md plugins/x/b1.md
+run "$BASE..HEAD"; expect "map edit with every sheet edited" 1 && echo ok
+new_repo
+echo "# note" >>"$R/plugins/tools/distilled-sources.map"
+git -C "$R" add -A
+git -C "$R" commit --quiet -m "map
+
+Plugins-Reviewed: the new line lists the right sheets"
+run "$BASE..HEAD"; expect "map edit with trailer" 0 && echo ok
+
+echo "== the exit-1 message says where the trailer goes"
+new_repo; touch_commit edit docs/a.md
+run "$BASE..HEAD"
+if expect "hint" 1; then
+  case "$OUT" in *"last paragraph"*) echo ok ;; *) fail "hint does not say the trailer goes in the last paragraph: $OUT" ;; esac
+fi
+
 echo "== the repo's real map parses and every path in it exists"
 MAP="$REPO_ROOT/plugins/tools/distilled-sources.map"
 if [ ! -f "$MAP" ]; then
