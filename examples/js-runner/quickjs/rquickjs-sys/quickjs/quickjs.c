@@ -40414,9 +40414,10 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     fun_obj = js_create_function(ctx, fd);
     if (JS_IsException(fun_obj))
         goto fail1;
-    /* an allocation failed during the compilation and was not reported by its return value: the out of memory error is
-       uncatchable, so an exception an earlier call left pending does not fail this one */
-    if (unlikely(js_uncatchable_pending(ctx))) {
+    /* an allocation failed during the compilation and was not reported by its return value: any pending exception
+       fails it, since a failure that cannot allocate its error object leaves null pending, and an exception the
+       embedder left pending on entry fails the compile too */
+    if (unlikely(JS_HasException(ctx))) {
         JS_FreeValue(ctx, fun_obj);
         goto fail1;
     }
@@ -51553,7 +51554,7 @@ static JSValue js_string_normalize(JSContext *ctx, JSValueConst this_val,
                                 ctx, js_dbuf_realloc, js_unicode_interrupt);
     js_free(ctx, buf);
     if (out_len < 0) {
-        /* the allocator refuses without throwing; the interrupt handler has thrown */
+        /* the allocator and the interrupt handler throw their own errors; a size that overflows does not */
         if (!JS_HasException(ctx))
             JS_ThrowOutOfMemory(ctx);
         return JS_EXCEPTION;

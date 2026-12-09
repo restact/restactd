@@ -26,7 +26,7 @@ License: MIT
  1 file changed, 7 insertions(+), 1 deletion(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index c1610ba..b452807 100644
+index 5d9a4a5..c8096ed 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -6810,9 +6810,15 @@ static JSValue JS_NewObjectFromShape(JSContext *ctx, JSShape *sh, JSClassID clas

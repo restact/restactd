@@ -18,7 +18,7 @@ License: MIT
  1 file changed, 2 insertions(+), 1 deletion(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 1f0266f..197cef3 100644
+index d4835f8..2742858 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -26168,7 +26168,8 @@ static int push_scope(JSParseState *s) {

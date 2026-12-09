@@ -3,12 +3,11 @@ From: John Preston <johnprestonmail@gmail.com>
 Date: Thu, 12 Nov 2026 21:21:46 +0400
 Subject: [PATCH] Throw out of memory from String.prototype.normalize()
 
-js_string_normalize ran unicode_normalize with the runtime allocator, which refuses
-without throwing, and returned JS_EXCEPTION as it was. Under a heap cap a script
-reaches that at will (a long string and a heap filled so that the UTF-32 copy fits
-and the work buffer does not): the failure was an exception with nothing pending, so
-a catch clause received the engine's internal no-exception marker, a value of type
-"unknown" that a for-in loop then dereferences as a NULL object.
+js_string_normalize ran unicode_normalize with the runtime allocator and returned
+JS_EXCEPTION as it was. The allocator throws its own out of memory error, but a buffer
+size that overflows fails without throwing, so the function could return an exception
+with nothing pending: a catch clause then received the engine's internal no-exception
+marker, a value of type "unknown" that a for-in loop dereferences as a NULL object.
 
 The function now throws the regular out of memory error. In this tree
 unicode_normalize also fails when the interrupt handler stops it (patch 0011), and
@@ -23,7 +22,7 @@ License: MIT
  1 file changed, 5 insertions(+), 1 deletion(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index ae45205..0e5eeba 100644
+index ae45205..ae8b543 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -51318,8 +51318,12 @@ static JSValue js_string_normalize(JSContext *ctx, JSValueConst this_val,
@@ -32,7 +31,7 @@ index ae45205..0e5eeba 100644
      js_free(ctx, buf);
 -    if (out_len < 0)
 +    if (out_len < 0) {
-+        /* the allocator refuses without throwing; the interrupt handler has thrown */
++        /* the allocator and the interrupt handler throw their own errors; a size that overflows does not */
 +        if (!JS_HasException(ctx))
 +            JS_ThrowOutOfMemory(ctx);
          return JS_EXCEPTION;

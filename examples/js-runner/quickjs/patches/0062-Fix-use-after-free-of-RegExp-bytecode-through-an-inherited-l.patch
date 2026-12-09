@@ -31,7 +31,7 @@ License: MIT
  1 file changed, 7 insertions(+), 2 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index b56f122..5a1bc88 100644
+index b8d6721..534e035 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -52128,6 +52128,8 @@ static void js_regexp_finalizer(JSRuntime *rt, JSValueConst val)

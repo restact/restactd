@@ -21,7 +21,7 @@ License: MIT
  1 file changed, 11 insertions(+)
 
 diff --git a/quickjs.c b/quickjs.c
-index 8b404ff..9dc77d8 100644
+index 8f36e51..7f51d95 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -2836,6 +2836,17 @@ void JS_FreeRuntime(JSRuntime *rt)

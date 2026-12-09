@@ -32,7 +32,7 @@ License: MIT
  1 file changed, 26 insertions(+), 5 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 10b2d58..8b404ff 100644
+index ee278c5..8f36e51 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -23391,8 +23391,10 @@ static int js_async_generator_completed_return(JSContext *ctx,
@@ -91,7 +91,7 @@ index 10b2d58..8b404ff 100644
      }
      return promise;
   fail:
-@@ -59360,6 +59371,16 @@ static JSValue js_promise_resolve_thenable_job(JSContext *ctx,
+@@ -59361,6 +59372,16 @@ static JSValue js_promise_resolve_thenable_job(JSContext *ctx,
                           rt->promise_hook_opaque);
      }
      res = JS_Call(ctx, then, thenable, 2, vc(args));

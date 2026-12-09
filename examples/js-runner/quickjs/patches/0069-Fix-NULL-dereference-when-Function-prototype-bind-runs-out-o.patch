@@ -25,7 +25,7 @@ License: MIT
  1 file changed, 4 insertions(+)
 
 diff --git a/quickjs.c b/quickjs.c
-index 41bd1a9..7b77fc2 100644
+index f855681..22e5324 100644
 --- a/quickjs.c
 +++ b/quickjs.c
 @@ -7637,6 +7637,8 @@ static void js_bound_function_finalizer(JSRuntime *rt, JSValueConst val)

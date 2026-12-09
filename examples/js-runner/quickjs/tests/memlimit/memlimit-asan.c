@@ -27,12 +27,17 @@ static JSValue eval(JSContext *ctx, const char *code)
 }
 
 typedef struct { size_t size; size_t reserved; } AllocFailureHeader;
-/* min_size, when set, fails every request of at least that many bytes and no other */
-static struct { bool armed; long requests; long fail_at; size_t min_size; } alloc_failure;
+/* min_size, when set, fails every request of at least that many bytes and no other; span, when set, fails that many
+ * requests in a row from fail_at on instead of one */
+static struct { bool armed; long requests; long fail_at; long span; size_t min_size; } alloc_failure;
 
 static bool alloc_failure_hits(void)
 {
-    return alloc_failure.armed && ++alloc_failure.requests == alloc_failure.fail_at;
+    long n;
+    if (!alloc_failure.armed)
+        return false;
+    n = ++alloc_failure.requests;
+    return n >= alloc_failure.fail_at && n < alloc_failure.fail_at + (alloc_failure.span ? alloc_failure.span : 1);
 }
 static bool alloc_failure_too_big(size_t size)
 {
@@ -1581,6 +1586,53 @@ static void hashed_key_appended_in_place_answers_for_old_and_new_contents(void)
         "  return bad.length ? bad.join() : 'ok'; })()");
 }
 
+/* A compile that lost an allocation never returns a function while an exception is pending. Two failures in a row
+ * leave no room for the out of memory error's own object, so null is thrown and the pending value is not an
+ * uncatchable error: the check after js_create_function must fail the compile on any pending exception (patch 0065). */
+static void compile_that_lost_allocations_returns_no_function(void)
+{
+    char big[16384];
+    size_t n = 0;
+    const char *const sources[] = {
+        big,
+        "function f(a) { class K { m() { return a; } } return new K().m(); } f(1);",
+    };
+    size_t s;
+    long at, requests;
+    int line;
+
+    n += snprintf(big + n, sizeof(big) - n, "function f(){ var a = 0;\n");
+    for (line = 0; line < 300; line++)
+        n += snprintf(big + n, sizeof(big) - n, "a = a + %d;\n", line & 7);
+    snprintf(big + n, sizeof(big) - n, "return a; }\n");
+    for (s = 0; s < countof(sources); s++) {
+        requests = compile_with_alloc_failure(sources[s], JS_EVAL_TYPE_GLOBAL, 0);
+        for (at = 1; at <= requests; at++) {
+            JSRuntime *rt = JS_NewRuntime2(&failing_mf, NULL);
+            JSContext *ctx = JS_NewContext(rt);
+            JSValue ret;
+
+            alloc_failure.requests = 0;
+            alloc_failure.fail_at = at;
+            alloc_failure.span = 2;
+            alloc_failure.armed = true;
+            ret = JS_Eval(ctx, sources[s], strlen(sources[s]), "<alloc>", JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+            alloc_failure.armed = false;
+            alloc_failure.span = 0;
+            if (!JS_IsException(ret) && JS_HasException(ctx)) {
+                fprintf(stderr, "source %zu, failures at %ld and %ld: the compile returned a function with an exception pending\n",
+                        s, at, at + 1);
+                exit(1);
+            }
+            if (JS_IsException(ret))
+                JS_FreeValue(ctx, JS_GetException(ctx));
+            JS_FreeValue(ctx, ret);
+            JS_FreeContext(ctx);
+            JS_FreeRuntime(rt);
+        }
+    }
+}
+
 #define CELL(n) { #n, n }
 static const struct { const char *name; void (*fn)(void); } cells[] = {
     CELL(c4322ed3_out_of_memory_exception_runs_no_gc),
@@ -1619,6 +1671,7 @@ static const struct { const char *name; void (*fn)(void); } cells[] = {
     CELL(async_generator_return_state),
     CELL(atom_string_is_not_appended_in_place),
     CELL(hashed_key_appended_in_place_answers_for_old_and_new_contents),
+    CELL(compile_that_lost_allocations_returns_no_function),
 };
 
 int main(int argc, char **argv)
