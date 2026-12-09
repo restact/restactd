@@ -50,7 +50,7 @@ pub(crate) async fn off_gate(
 }
 
 fn not_configured() -> Response {
-    crate::site::not_found_response(ROUTE)
+    crate::http_util::not_found_response(ROUTE)
 }
 
 pub(crate) async fn admin_reset(

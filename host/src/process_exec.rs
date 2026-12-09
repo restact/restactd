@@ -6723,7 +6723,6 @@ mod tests {
         "RESTACT_ALLOWED_HOSTS",
         "RESTACT_ALLOW_UNAUTHENTICATED_BIND",
         "RESTACT_BIND",
-        "RESTACT_BUILTIN_SITE",
         "RESTACT_CHECKPOINT_DIR",
         "RESTACT_CHECKPOINT_INTERVAL_SECS",
         "RESTACT_CHECKPOINT_KEEP",
@@ -6796,7 +6795,6 @@ mod tests {
         "RESTACT_SEED_DIRS",
         "RESTACT_SEND_BUFFER_BYTES",
         "RESTACT_SEND_TIMEOUT_MS",
-        "RESTACT_SITE_DIR",
         "RESTACT_SOURCE_VALIDATE_WALL_MS",
         "RESTACT_SSE_MAX_SECS",
         "RESTACT_SUB_MIN_GAP_MS",
@@ -6949,7 +6947,6 @@ mod tests {
         ("registrations.rs", "the serving parent's schedule and subscription timers"),
         ("response_budget.rs", "the serving parent's response-byte budget"),
         ("seed.rs", "the serving parent's startup seeding: it reads RESTACT_SEED_DIRS and writes the seeds; a worker finds them in the store"),
-        ("site.rs", "the serving parent's built-in site"),
         ("write_rules.rs", "the serving parent's shared write checks: the constructor reads the per-verb ceilings from the environment; a worker checks a verb's writes through `check_object_write`, not through these deploy and member rules"),
     ];
 
@@ -7031,7 +7028,6 @@ mod tests {
         ("RESTACT_BAKED_JS_RUNNER_SHA", "a build-time constant of the binary, not read at run time"),
         ("RESTACT_BAKED_PY_RUNNER_SHA", "a build-time constant of the binary, not read at run time"),
         ("RESTACT_BIND", "only the serving parent binds; a worker serves no HTTP"),
-        ("RESTACT_BUILTIN_SITE", "only the server's router mounts the site; a worker serves no HTTP"),
         ("RESTACT_CHECKPOINT_DIR", "only the serving parent checkpoints"),
         ("RESTACT_COMPILE_ALLOW_UNENFORCED", "only the parent compiles; a worker asks it for components (ADR-0180 D5)"),
         ("RESTACT_COMPILE_CACHE_DIR", "only the parent holds a cache root; a worker holds none (ADR-0180 D3)"),

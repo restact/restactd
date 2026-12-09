@@ -90,6 +90,7 @@ case "$dline" in
 esac
 
 if [ "$REL" = 1 ]; then
+  # Negative checks: the host serves no website (ADR-0194) and no image ships `site` or the other trees, so a release image must not carry one.
   for t in app site docs spec examples openapi wit conformance; do
     if has "$t" || has "usr/local/share/restactd/$t"; then bad "release: /$t is present in the image"; else ok "release: no /$t"; fi
   done

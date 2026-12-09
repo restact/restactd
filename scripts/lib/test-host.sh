@@ -8,7 +8,7 @@
 #
 # Sources lib/mono.sh (mono_ms, mono_s) for elapsed-time bounds.
 #
-# Also exports RESTACT_SEED_DIRS (default: the examples, site/examples and scripts/fixtures/docs bundles, absolute) for the hosts the suite starts.
+# Also exports RESTACT_SEED_DIRS (default: the examples and scripts/fixtures/docs bundles, absolute) for the hosts the suite starts.
 #
 # RESTACT_TEST_PORT   the loopback port the suite's primary host binds (default 8080, so CI is
 #                     unchanged). Set it to a free port where something else (e.g. a k3d load
@@ -36,7 +36,7 @@ export RESTACT_BIND="127.0.0.1:$RESTACT_TEST_PORT"
 # A host seeds nothing unless a directory is named (ADR-0193). The `-` without a colon lets a suite set it empty
 # (`RESTACT_SEED_DIRS=`) or unset it AFTER sourcing this file; an explicit value wins.
 _th_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-RESTACT_SEED_DIRS="${RESTACT_SEED_DIRS-$_th_root/examples:$_th_root/site/examples:$_th_root/scripts/fixtures/docs}"
+RESTACT_SEED_DIRS="${RESTACT_SEED_DIRS-$_th_root/examples:$_th_root/scripts/fixtures/docs}"
 export RESTACT_SEED_DIRS
 unset _th_root
 

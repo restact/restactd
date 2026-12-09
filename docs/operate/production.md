@@ -19,7 +19,6 @@ A host with no authentication configured is intentionally open: every caller is 
 - [ ] Use a trusted identity header only behind its proxy. `RESTACT_TRUSTED_IDENTITY_HEADER` takes the header's value at face value with no signature check. Enable it only when restactd is reachable exclusively through the proxy that sets the header and strips any client-supplied copy of it and of every roles, groups or scopes header restactd trusts. Prefer OIDC where you can. See [Trusted-header mode](../configuration.md#authentication--authorization).
 - [ ] OIDC egress. With OIDC, the host fetches the issuer's JWKS over HTTPS. Allow outbound 443 to the issuer, or every token gets `401`.
 - [ ] One identity source per subject namespace. If you enable both HS256 and OIDC, make sure their subjects cannot collide: they share one flat namespace.
-- [ ] Keep the built-in site off. `RESTACT_BUILTIN_SITE` is unset by default; leave it unset. Turning it on also serves repository documentation from the working directory.
 - [ ] CORS only if browsers call the API. `RESTACT_CORS_ALLOW_ORIGIN` is unset by default (same-origin only). Name exact origins; avoid `*`.
 
 ## Who can define and reach what

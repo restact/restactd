@@ -228,22 +228,35 @@ fn the_pinned_seed_has_no_short_cycle() {
     assert_eq!(sorted.len(), bytes.len(), "the pinned seed repeats a byte: {bytes:?}");
 }
 
-/// The import set of the built runner, one entry per line of "wasm-tools component wit".
+/// The top-level interface imports of the built runner, read from its component bytes (no external tool), sorted.
 fn runner_imports() -> Option<Vec<String>> {
-    let out = std::process::Command::new("wasm-tools").args(["component", "wit"]).arg(runner_path()).output();
-    match out {
-        Ok(o) if o.status.success() => {
-            let wit = String::from_utf8_lossy(&o.stdout).into_owned();
-            let mut v: Vec<String> = wit.lines().filter_map(|l| l.trim().strip_prefix("import ")).map(|l| l.trim_end_matches(';').to_string()).collect();
-            v.sort();
-            Some(v)
+    use wasmparser::{Parser, Payload};
+    let Ok(bytes) = std::fs::read(runner_path()) else {
+        if std::env::var("RESTACT_REQUIRE_JS").as_deref() == Ok("1") {
+            panic!("RESTACT_REQUIRE_JS=1 but the runner is unavailable");
         }
-        _ if std::env::var("RESTACT_REQUIRE_JS").as_deref() == Ok("1") => panic!("RESTACT_REQUIRE_JS=1 but wasm-tools or the runner is unavailable"),
-        _ => {
-            eprintln!("skipping: wasm-tools or the built runner is unavailable");
-            None
+        eprintln!("skipping: the built runner is unavailable");
+        return None;
+    };
+    let (mut depth, mut v) = (0usize, Vec::new());
+    for payload in Parser::new(0).parse_all(&bytes) {
+        match payload.expect("the runner parses as a component") {
+            Payload::ModuleSection { .. } | Payload::ComponentSection { .. } => depth += 1,
+            Payload::End(_) => depth = depth.saturating_sub(1),
+            Payload::ComponentImportSection(r) if depth == 0 => {
+                for i in r {
+                    let i = i.expect("an import");
+                    // Instance imports are the interfaces; the runner's imported types are not part of the set.
+                    if matches!(i.ty, wasmparser::ComponentTypeRef::Instance(_)) {
+                        v.push(i.name.full_name().into_owned());
+                    }
+                }
+            }
+            _ => {}
         }
     }
+    v.sort();
+    Some(v)
 }
 
 /// Sizes of every secure-random request one fresh instance makes while it runs a trivial call, recorded at the
@@ -309,7 +322,7 @@ fn the_runner_import_set_is_the_old_one_plus_secure_random() {
     assert_eq!(got, want);
 }
 
-/// The set the 0.14 runner imports (wasm-tools component wit), sorted.
+/// The set the 0.14 runner imports, sorted.
 const OLD_IMPORTS: &[&str] = &[
     "rest-act:plugin/compose@0.1.0",
     "rest-act:plugin/event@0.1.0",

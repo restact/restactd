@@ -360,7 +360,7 @@ xs_stop() { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; HOST=; }
 # A raised limit, so a loaded node cannot fail the seeding boot the way the next boot is made to fail.
 xs_start "$XSBASE/cc-seed" 120
 [ "$XS_UP" = 1 ] && ok "seeding boot is healthy at a raised compile limit" || bad "seeding boot is not healthy (log: $XSLOG)"
-grep -q '^seed: .*site/examples: verbs .*hello-py:greet' "$XSLOG" && ok "seeding boot: the Python examples are deployed" || bad "seeding boot: no seed summary line naming the Python examples"
+grep -q '^seed: .*/examples: verbs .*hello-py:greet' "$XSLOG" && ok "seeding boot: the Python examples are deployed" || bad "seeding boot: no seed summary line naming the Python examples"
 xs_stop
 cp "$XSLOG" "$RUN_DIR/boot-lazy-seed.log"
 
@@ -373,8 +373,8 @@ xs_start "$XSBASE/cc-empty" 1
 grep -qE 'hit the compile CPU limit|stopped at the compile wall-clock limit' "$XSLOG" && ok "fixture: a runner's registration hit the 1 s compile limit" || bad "fixture: no runner hit a compile limit, so the lazy path was not reached"
 grep -q 'origin=lazy' "$XSLOG" && ok "fixture: a lazy compile was attempted and refused" || bad "fixture: no 'origin=lazy' refusal, so the lazy path was not reached"
 grep -q 'stored runner kept' "$XSLOG" && ok "fixture: a stored runner was kept" || bad "fixture: no 'stored runner kept' line"
-xs_seeded() { # ROUTE: deployed (the site/examples summary line) or named in a seed warning
-  grep '^seed: .*site/examples: verbs ' "$XSLOG" | grep -qF "$1" || grep '^warning: seed: ' "$XSLOG" | grep -qF "($1)"
+xs_seeded() { # ROUTE: deployed (the examples summary line) or named in a seed warning
+  grep '^seed: .*/examples: verbs ' "$XSLOG" | grep -qF "$1" || grep '^warning: seed: ' "$XSLOG" | grep -qF "($1)"
 }
 for ROUTE in 'hello-py:greet' 'whoami-py:me' 'counters-py/{id}:increment'; do
   xs_seeded "$ROUTE" && ok "Python example $ROUTE deployed or is named in a warning" || bad "Python example $ROUTE is neither deployed nor named in a warning"

@@ -332,7 +332,7 @@ async fn built_in_examples_seed_under_a_tight_window_but_uploads_still_time_out(
     if !have_runners() {
         return;
     }
-    let examples = runner("site/examples").canonicalize().expect("site/examples exists");
+    let examples = runner("examples").canonicalize().expect("examples exists");
     for (t, route) in [(TIERS[0], "hello:greet"), (TIERS[1], "hello-py:greet")] {
         let w = World::new(Arc::new(crate::store::MemStore::new()), Some(SHORT_WINDOW_MS), None, t);
         let plan = crate::seed::plan(&crate::write_rules::WriteRules::from_state(&w.st), std::slice::from_ref(&examples)).expect("the bundle plans");

@@ -27,6 +27,8 @@ mod drained;
 mod private_tempdir;
 #[path = "../src/tests/require_artifact.rs"]
 mod require_artifact;
+#[path = "common/shared_compile_cache.rs"]
+mod shared_compile_cache;
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -146,6 +148,7 @@ fn run(args: &[&str], dir: Option<&Path>, env: &[(&str, &str)]) -> Out {
 }
 
 fn audit_cmd(args: &[&str], dir: Option<&Path>, env: &[(&str, &str)]) -> Command {
+    // no-first-compile-lock: an offline command, it boots no runner
     let mut c = Command::new(env!("CARGO_BIN_EXE_restactd"));
     c.args(args)
         .env_remove("RESTACT_DATA_DIR")
@@ -290,6 +293,7 @@ fn boot(dir: &Path, env: &[(&str, &str)]) -> Host {
     for (k, v) in env {
         cmd.env(k, v);
     }
+    let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
     let mut child = cmd.spawn().expect("spawn restactd");
     let (stdout, stdout_reader) = drained::spawn_reader(child.stdout.take().unwrap());
     let (stderr, mut stderr_reader) = drained::spawn_reader(child.stderr.take().unwrap());
@@ -303,6 +307,7 @@ fn boot(dir: &Path, env: &[(&str, &str)]) -> Host {
                 assert!(Instant::now() < h, "booted host never became healthy");
                 std::thread::sleep(Duration::from_millis(30));
             }
+            warm.warmed(&text(&stdout));
             return Host { child, base, stdout, stderr, stdout_reader, stderr_reader };
         }
         if let Some(st) = child.try_wait().unwrap() {
@@ -1078,7 +1083,7 @@ fn host_authored_text_is_not_escaped_and_stored_route_values_are() {
 /// The env a stock host's startup seeding reads: the repository bundles, with `docs` as the docs bundle. The audit is
 /// given the SAME value so it can recompute what the seed writes (ADR-0193 D9).
 fn bootstrap_env(docs: &Path) -> Vec<(String, String)> {
-    let dirs = std::env::join_paths([manifest().join("../examples"), manifest().join("../site/examples"), docs.to_path_buf()]).unwrap();
+    let dirs = std::env::join_paths([manifest().join("../examples"), docs.to_path_buf()]).unwrap();
     vec![("RESTACT_SEED_DIRS".to_string(), dirs.to_string_lossy().into_owned())]
 }
 
@@ -1276,7 +1281,7 @@ fn real_bootstrap_verb_records_match_and_a_tampered_one_is_counted() {
 
     let be = bootstrap_env(&fixture_docs());
     let h = boot(d.path(), &refs(&be));
-    let src = std::fs::read(manifest().join("../site/examples/counter.js")).unwrap();
+    let src = std::fs::read(manifest().join("../examples/playground/examples/counter.js")).unwrap();
     let q = "/v1/modules?verb=counters/%7Bid%7D:increment&kind=action&lang=text/javascript&calls=demo:run&runs_as=owner";
     assert_eq!(h.call(None, "POST", q, "text/javascript", &src), 201);
     h.stop();

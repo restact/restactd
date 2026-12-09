@@ -52,7 +52,7 @@
 //! `adr0100_b6_c7a_secrets_bootstrap.rs:434` and
 //! `adr0100_b6_sec_log_hygiene.rs:428`).
 //!
-//! `adr0106_builtin_site_env.rs`'s `HostProc::start`,
+//! `no_builtin_site.rs`'s `HostProc::start`,
 //! `worker_confinement_1512.rs`, `parent_dumpable_1517.rs` and
 //! `worker_phase_timing_1798.rs` bind `127.0.0.1:0` too and read the port
 //! off the boot line through THIS file (restact#465). `free_port()` stays for

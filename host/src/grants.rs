@@ -132,9 +132,9 @@ pub(crate) fn is_reserved_object_path(p: &str) -> bool {
 /// answers `404`, `OPTIONS` and `HEAD` included, with no auth work done.
 pub(crate) fn dark_routes() -> axum::Router<Arc<AppState>> {
     axum::Router::new()
-        .route("/v1/tokens/grants", any(crate::site::not_found))
-        .route("/v1/tokens/grants/{id}", any(crate::site::not_found))
-        .route("/v1/tokens/exchange", any(crate::site::not_found))
+        .route("/v1/tokens/grants", any(crate::http_util::not_found))
+        .route("/v1/tokens/grants/{id}", any(crate::http_util::not_found))
+        .route("/v1/tokens/exchange", any(crate::http_util::not_found))
 }
 
 /// How long a client actor's one-time `code` lives (D8 step 3).
@@ -216,7 +216,7 @@ pub(crate) fn delegation_live(state: &AppState) -> bool {
 /// PR 1's state is that no ordinary router serves them.
 #[cfg(test)]
 pub(crate) fn test_router(state: &Arc<AppState>) -> axum::Router {
-    crate::build_router_assembled(state.clone(), Vec::new(), false, true)
+    crate::build_router_assembled(state.clone(), Vec::new(), true)
 }
 
 // ---- response helpers -----------------------------------------------------

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Guard: the pages the docs bundle seeds exist with the right titles, and site/docs.html lists the same pages.
+"""Guard: the pages the docs bundle seeds exist with the right titles.
 
 docs/restact-seed.json (ADR-0193) is the source of truth: each `docs/<stem>` object entry names a page under docs/
-and carries the title "<first '# ' heading> — REST:ACT". The DOCS rows of site/docs.html must name exactly those stems.
+and carries the title "<first '# ' heading> — REST:ACT".
 A docs-only change skips the heavy cargo tests, so this runs in the always-on static job.
 
 Usage: check-seeded-docs.py [REPO_ROOT]
@@ -10,7 +10,6 @@ Exit 0 clean, 1 on a defect (named on stderr), 2 on a layout error (including a 
 """
 import json
 import pathlib
-import re
 import sys
 from typing import NoReturn
 
@@ -51,21 +50,6 @@ def manifest_pages(root: pathlib.Path) -> tuple[dict[str, dict], list[str]]:
     return pages, dupes
 
 
-def site_rows(root: pathlib.Path) -> set[str]:
-    html = read(root, "site/docs.html")
-    i = html.find("const DOCS = [")
-    if i < 0:
-        layout("site/docs.html has no `const DOCS = [`")
-    body = html[i + len("const DOCS = ["):]
-    j = body.find("];")
-    if j < 0:
-        layout("the DOCS array in site/docs.html is not closed")
-    rows = set(re.findall(r'\[\s*"([^"]*)"', body[:j]))
-    if not rows:
-        layout("the DOCS array in site/docs.html is empty")
-    return rows
-
-
 def first_heading(text: str) -> str | None:
     for line in text.splitlines():
         if line.startswith("# "):
@@ -96,16 +80,10 @@ def main() -> int:
             bad.append(f"docs/{stem}.md has no '# ' heading to derive the title from")
         elif title != h1 + TITLE_SUFFIX:
             bad.append(f"the title of {stem} is {title!r}, but docs/{stem}.md's heading gives {h1 + TITLE_SUFFIX!r}")
-    got = site_rows(root)
-    want = set(pages)
-    for s in sorted(want - got):
-        bad.append(f"site/docs.html DOCS is missing {s}, which the manifest seeds")
-    for s in sorted(got - want):
-        bad.append(f"site/docs.html DOCS names {s}, which the manifest does not seed")
     for b in bad:
         print(f"check-seeded-docs: {b}", file=sys.stderr)
     if not bad:
-        print(f"check-seeded-docs: ok ({len(want)} pages)")
+        print(f"check-seeded-docs: ok ({len(pages)} pages)")
     return 1 if bad else 0
 
 

@@ -68,4 +68,4 @@ A verb has no network access. The one outbound path an uploaded verb has is the 
 
 ## Telemetry
 
-restactd sends no telemetry. The server makes outbound connections only to places the operator configures: an OIDC issuer's key set, an OpenBao secrets server, an OTLP collector, a PostgreSQL database, an `llm` connector's endpoint and the egress allowlist. If none is configured, it makes none. The optional built-in website, off by default, loads its fonts from Google Fonts in the visitor's browser.
+restactd sends no telemetry. The server makes outbound connections only to places the operator configures: an OIDC issuer's key set, an OpenBao secrets server, an OTLP collector, a PostgreSQL database, an `llm` connector's endpoint and the egress allowlist. If none is configured, it makes none.

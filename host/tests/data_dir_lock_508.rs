@@ -15,6 +15,8 @@ mod drained;
 mod private_tempdir;
 #[path = "support/bound_port.rs"]
 mod bound_port;
+#[path = "common/shared_compile_cache.rs"]
+mod shared_compile_cache;
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -218,6 +220,7 @@ fn spawn(dir: Option<&Path>, cwd: Option<&Path>, env: &[(&str, &str)]) -> Outcom
     for (k, v) in env {
         cmd.env(k, v);
     }
+    let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
     let mut child = cmd.spawn().expect("spawn restactd");
     let (stdout, _stdout_reader) = drained::spawn_reader(child.stdout.take().unwrap());
     let (stderr, mut stderr_reader) = drained::spawn_reader(child.stderr.take().unwrap());
@@ -234,6 +237,7 @@ fn spawn(dir: Option<&Path>, cwd: Option<&Path>, env: &[(&str, &str)]) -> Outcom
                 assert!(Instant::now() < h, "booted host never became healthy");
                 std::thread::sleep(Duration::from_millis(30));
             }
+            warm.warmed(&text(&stdout));
             return Outcome::Booted(Host {
                 child,
                 base,
@@ -840,8 +844,8 @@ fn c1_lock_is_held_through_a_panic_unwind_while_a_timed_out_verb_still_runs() {
     use std::io::BufRead;
     let runner = require_js_runner!();
     let d = private_tempdir::private_tempdir();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_restactd"))
-        .env("RESTACT_BIND", "127.0.0.1:0")
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_restactd"));
+    cmd.env("RESTACT_BIND", "127.0.0.1:0")
         .env("RESTACT_DATA_DIR", d.path())
         .env("RESTACT_REQUEST_TIMEOUT_MS", "1500")
         .env("RESTACT_JS_RUNNER_WASM", &runner)
@@ -849,9 +853,9 @@ fn c1_lock_is_held_through_a_panic_unwind_while_a_timed_out_verb_still_runs() {
         .env_remove("RESTACT_ISOLATION")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn restactd");
+        .stderr(Stdio::piped());
+    let first_compile = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
+    let mut child = cmd.spawn().expect("spawn restactd");
     let (stderr, _stderr_reader) = drained::spawn_reader(child.stderr.take().unwrap());
     let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
     let mut base = String::new();
@@ -869,6 +873,8 @@ fn c1_lock_is_held_through_a_panic_unwind_while_a_timed_out_verb_still_runs() {
         assert!(Instant::now() < h, "booted host never became healthy");
         std::thread::sleep(Duration::from_millis(30));
     }
+    // This host's stdout is a line reader, not the boot text the marker needs; later boots record it.
+    drop(first_compile);
     assert_eq!(
         deploy_js_retry(&a, "spin/1:burn", 8000, 100_000_000_000, "function invoke(i){ while(true){} }"),
         201

@@ -61,7 +61,7 @@ mk_img() {
   case "$mut" in
     good) ;;
     has-app) extra='COPY app/ /app/' ;;
-    site-dir) extra='COPY site/ /site/' ;;
+    site-dir) extra='COPY site/ /site/' ;;   # negative check: the host ships no site tree (ADR-0194), and a release image must not carry one
     extra-runner) printf 'z\n' > "$c/runners/extra.wasm"; chmod 0644 "$c/runners/extra.wasm" ;;
     no-sums) rm "$c/runners/SHA256SUMS" ;;
     no-py) rm "$c/runners/py_runner.wasm" ;;

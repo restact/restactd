@@ -2,7 +2,35 @@
 "use strict";
 
 const $ = (id) => document.getElementById(id);
-const base = () => $("base").value.trim().replace(/\/$/, "");
+
+// Show or hide an element through the .hidden class: the page's CSP allows no inline style
+// attribute, so visibility lives in the stylesheet.
+function setShown(el, on) {
+  if (el) el.classList.toggle("hidden", !on);
+}
+// The playground is a static page on its own origin; it calls a host across CORS (ADR-0194).
+const DEFAULT_BASE = "http://127.0.0.1:8080";
+
+// Validate a host base: http: or https: only, reduced to origin plus any path prefix, so a
+// `?host=` link cannot point a fetch at another scheme or carry credentials. Anything else
+// falls back to the default.
+function normalizeBase(value) {
+  const v = String(value == null ? "" : value).trim();
+  if (!v) return DEFAULT_BASE;
+  let u;
+  try { u = new URL(v); } catch (_) { return DEFAULT_BASE; }
+  if (u.protocol !== "http:" && u.protocol !== "https:") return DEFAULT_BASE;
+  return u.origin + u.pathname.replace(/\/+$/, "");
+}
+
+// The base from the page's `?host=` parameter.
+function baseFromLocation() {
+  let host = null;
+  try { host = new URLSearchParams(location.search).get("host"); } catch (_) { /* no query */ }
+  return normalizeBase(host);
+}
+
+const base = () => activeBase;
 
 // Encode a path's `{id}` brace placeholders so fetch() doesn't choke on them and
 // the host receives the literal pattern segment (mirrors curl's -g requirement).
@@ -10,7 +38,7 @@ const encPath = (p) => p.replace(/\{/g, "%7B").replace(/\}/g, "%7D");
 
 // Perform a request; returns { status, headers, text }.
 async function api(method, path, { headers = {}, body = undefined } = {}) {
-  const resp = await fetch(base() + path, { method, headers, body });
+  const resp = await fetch(base() + path, { method, headers, body, redirect: "error" });
   const text = await resp.text();
   return { status: resp.status, headers: resp.headers, text };
 }
@@ -21,10 +49,8 @@ function fmtResponse(r) {
   let lines = [`<span class="${cls}">HTTP ${r.status}</span>`];
   const etag = r.headers.get("etag");
   const loc = r.headers.get("location");
-  const allow = r.headers.get("allow");
   if (etag) lines.push(`ETag: ${esc(etag)}`);
   if (loc) lines.push(`Location: ${esc(loc)}`);
-  if (allow) lines.push(`Allow: ${esc(allow)}`);
   // Pretty-print a Problem Details or JSON body; otherwise raw text.
   let bodyShown = r.text;
   try {
@@ -60,42 +86,136 @@ function setDot(live) {
   if (d) d.className = "dot " + (live ? "live" : "dead");
 }
 
+// Optional features the conformance suite gates on, with a human label. Keys match the
+// discovery document's `service.features` vocabulary.
+const OPTIONAL_FEATURES = [
+  ["composition", "composition"],
+  ["code-management", "code management"],
+  ["conditional-requests", "conditional requests"],
+  ["async-operations", "async operations"],
+  ["data-properties", "data properties"],
+  ["object-data-access", "object data access"],
+  ["data-plane", "data plane"],
+  ["query-input", "query input"],
+  ["object-listing", "object listing"],
+  ["object-query", "object query (filter/read_mask)"],
+  ["binary-values", "binary values"],
+  ["object-binary", "binary verb capability"],
+  ["object-binding", "object binding"],
+  ["object-policy", "object policy"],
+  ["active-properties", "accessor dispatch"],
+  ["caller-identity", "caller identity"],
+  ["runs-as-owner", "runs-as-owner"],
+  ["source-languages", "source languages (JS/Python)"],
+  ["event-subscriptions", "event subscriptions"],
+  ["lifecycle-hooks", "lifecycle hooks"],
+  ["schedules", "schedules"],
+];
+
+// Optional surfaces a default host does not advertise; the suite skips them there.
+const NOT_YET = ["atomic-invocation", "transactional"];
+
+// The declarations a verb descriptor carries (capabilities.interfaces, callGraph, runsAs,
+// requiresFeatures, produces), as short chips. Every value comes from the host, so each is escaped.
+function declChips(d) {
+  const chips = [];
+  const tag = (label, value) => `<span class="tag">${esc(label)}: ${esc(value)}</span>`;
+  const list = (x) => (Array.isArray(x) ? x : x == null ? [] : [x]);
+  const caps = d.capabilities || {};
+  for (const i of list(caps.interfaces)) chips.push(tag("capability", i));
+  for (const c of list(d.callGraph)) {
+    const e = c && typeof c === "object" ? c : { verb: c };
+    chips.push(tag("calls", e.verb) .replace("</span>", e.kind ? ` (${esc(e.kind)})</span>` : "</span>"));
+  }
+  if (d.runsAs) chips.push(tag("runs as", d.runsAs));
+  for (const f of list(d.requiresFeatures)) chips.push(tag("requires", f));
+  if (d.produces) chips.push(tag("produces", d.produces));
+  return chips.join(" ");
+}
+
+// Render the service descriptor and the verb table from a discovery document.
+// Every value comes from the host, so each goes through esc().
+function renderDiscovery(doc) {
+  doc = doc || {};
+  const s = doc.service || {};
+  const features = Array.isArray(s.features) ? s.features : [];
+  $("service").innerHTML =
+    `version <b>${esc(s.version || "?")}</b> · consistency <b>${esc(s.consistency || "?")}</b>` +
+    (s.openapi ? ` · openapi <code>${esc(s.openapi)}</code>` : "") +
+    ` · features: ${features.map((f) => `<span class="tag">${esc(f)}</span>`).join(" ")}`;
+  const rows = (doc.verbs || []).map((e) => {
+    const d = e.verb || {};
+    const route = e.route || d.name || "";
+    // The route rides a data- attribute read by a delegated listener, never an inline
+    // onclick, so a route containing quotes cannot break out into executable JS.
+    return `<tr data-route="${esc(route)}" title="load into the editor">` +
+      `<td>${esc(route)}</td>` +
+      `<td><span class="chip ${esc(d.kind)}">${esc(d.kind || "")}</span></td>` +
+      `<td>${esc(d.binding || "")}</td>` +
+      `<td class="dim">${esc(srcLabel(d.sourceMediaType))}</td>` +
+      `<td class="decl">${declChips(d)}</td></tr>`;
+  }).join("");
+  $("verbs").innerHTML = rows || `<tr><td colspan="5" class="dim">no verbs deployed yet</td></tr>`;
+  return features;
+}
+
+// Render the conformance self-check: which optional checks the suite would run against
+// this host. `features` is the advertised list, or null when discovery was unreachable.
+function renderSelfCheck(features) {
+  const advertised = new Set(features || []);
+  const pills = OPTIONAL_FEATURES.map(([key, label]) =>
+    `<span class="pill${advertised.has(key) ? " done" : ""}">${esc(label)}</span>`);
+  // Advertised features with no label here are shown under their own name.
+  for (const f of advertised) {
+    if (!OPTIONAL_FEATURES.some(([k]) => k === f)) pills.push(`<span class="pill done">${esc(f)}</span>`);
+  }
+  const opt = $("conf-optional");
+  if (opt) opt.innerHTML = pills.join("");
+  const skipped = $("conf-skipped");
+  if (skipped) {
+    skipped.innerHTML = NOT_YET.filter((f) => !advertised.has(f))
+      .map((f) => `<span class="pill">${esc(f)}</span>`).join("");
+  }
+}
+
+// The base every call uses. It is the one the page shows (#base-active); editing the input
+// changes it only on Refresh or Enter (applyBase), so what is shown is what is called.
+let activeBase = DEFAULT_BASE;
+
+function applyBase() {
+  activeBase = normalizeBase($("base").value);
+  $("base").value = activeBase;
+  const el = $("base-active");
+  if (el) el.textContent = activeBase;
+}
+
 async function refresh() {
   $("conn").textContent = "";
   try {
     const r = await api("GET", "/.well-known/restact");
-    if (r.status !== 200) { setDot(false); $("conn").innerHTML = `<span class="bad">discovery ${r.status}</span>`; return; }
+    if (r.status !== 200) {
+      setDot(false); $("conn").innerHTML = `<span class="bad">discovery ${r.status}</span>`;
+      renderSelfCheck(null);
+      return;
+    }
     const doc = JSON.parse(r.text);
     const s = doc.service || {};
-    $("service").innerHTML =
-      `version <b>${esc(s.version || "?")}</b> · consistency <b>${esc(s.consistency || "?")}</b>` +
-      ` · features: ${(s.features || []).map((f) => `<span class="tag">${esc(f)}</span>`).join(" ")}`;
-    const rows = (doc.verbs || []).map((e) => {
-      const d = e.verb || {};
-      const route = e.route || d.name || "";
-      // Click a row to load that verb into the editor below. The route rides a
-      // data- attribute read by a delegated listener (NOT an inline onclick), so
-      // a route containing quotes can't break out into executable JS (SEC-F1).
-      return `<tr data-route="${esc(route)}" title="load into the editor">` +
-        `<td>${esc(route)}</td>` +
-        `<td><span class="chip ${esc(d.kind)}">${esc(d.kind || "")}</span></td>` +
-        `<td>${esc(d.binding || "")}</td>` +
-        `<td class="dim">${esc(srcLabel(d.sourceMediaType))}</td></tr>`;
-    }).join("");
-    $("verbs").innerHTML = rows || `<tr><td colspan="4" class="dim">no verbs deployed yet</td></tr>`;
+    const features = renderDiscovery(doc);
+    renderSelfCheck(features);
     applyLangs(s.acceptedSourceLanguages);
-    // The object browser (panel 05) is gated on the host advertising object-listing.
-    if ((s.features || []).includes("object-listing")) {
+    // The object browser (panel 06) is gated on the host advertising object-listing.
+    if (features.includes("object-listing")) {
       listObjects();
     } else {
       const w = $("o-browser-wrap");
-      if (w) w.style.display = "none";
+      setShown(w, false);
     }
     setDot(true);
     $("conn").innerHTML = `<span class="ok">connected</span>`;
   } catch (e) {
     setDot(false);
-    $("conn").innerHTML = `<span class="bad">unreachable — is the host running?</span>`;
+    renderSelfCheck(null);
+    $("conn").innerHTML = `<span class="bad">unreachable — is the host running, and does its RESTACT_CORS_ALLOW_ORIGIN list this page's origin?</span>`;
   }
 }
 
@@ -113,7 +233,7 @@ function srcLabel(mt) {
 // host built without the Python runner won't offer Python), and hide the whole
 // control if there's nothing to choose. Driven by discovery's
 // `acceptedSourceLanguages`; a brand-new language needs an <li> in
-// playground.html.
+// index.html.
 function applyLangs(langs) {
   const sel = $("d-lang");
   if (!sel) return;
@@ -121,7 +241,7 @@ function applyLangs(langs) {
   let firstVisible = null;
   sel.querySelectorAll("li").forEach((li) => {
     const ok = usable.has(li.dataset.value);
-    li.style.display = ok ? "" : "none";
+    setShown(li, ok);
     if (ok && !firstVisible) firstVisible = li.dataset.value;
   });
   // If the selected language is no longer offered, fall back to the first shown.
@@ -130,13 +250,13 @@ function applyLangs(langs) {
     onLangChange();
   }
   const wrap = sel.closest(".lang-wrap");
-  if (wrap) wrap.style.display = usable.size > 1 ? "" : "none";
+  setShown(wrap, usable.size > 1);
 }
 
 // Re-load the current example in the freshly-picked language and update the
 // source label, so switching JavaScript ⇄ Python swaps the starter code too.
 // Switching language reloads an EXAMPLE, so leave edit mode first — otherwise the
-// editor would show example code while Deploy still targeted the loaded verb (L4).
+// editor would show example code while Deploy still targeted the loaded verb.
 function onLangChange() {
   if (editing) {
     enterEditMode(null);
@@ -160,7 +280,7 @@ let editing = null;
 function enterEditMode(info) {
   editing = info;
   $("d-deploy").textContent = info ? "Update verb" : "Deploy";
-  $("d-new").style.display = info ? "" : "none";
+  setShown($("d-new"), !!info);
 }
 
 // The verb currently loaded from discovery (source OR wasm) for management —
@@ -174,16 +294,16 @@ let loadedVerb = null;
 // loaded verb. Called from loadVerb — any deployed verb is manageable.
 function showManage(route) {
   loadedVerb = { route };
-  if ($("policy-box")) $("policy-box").style.display = "";
-  if ($("d-delete")) $("d-delete").style.display = "";
+  setShown($("policy-box"), true);
+  setShown($("d-delete"), true);
   if ($("p-route")) $("p-route").value = route;
 }
 
 // Hide the manage UI — we're authoring a fresh verb, not managing a deployed one.
 function hideManage() {
   loadedVerb = null;
-  if ($("policy-box")) $("policy-box").style.display = "none";
-  if ($("d-delete")) $("d-delete").style.display = "none";
+  setShown($("policy-box"), false);
+  setShown($("d-delete"), false);
   if ($("pol-out")) $("pol-out").textContent = "";
 }
 
@@ -382,7 +502,7 @@ function setSelect(id, value) {
 // the currently-selected language so the starter code matches the picker.
 const EXAMPLES = {
   hello: { files: { "text/javascript": "hello.js", "text/x-python": "hello.py" }, route: "hello:greet", kind: "function", invokeRoute: "hello:greet", method: "GET", body: "Ada" },
-  whoami: { files: { "text/javascript": "whoami.js", "text/x-python": "whoami.py" }, route: "whoami:me", kind: "function", invokeRoute: "whoami:me", method: "GET", body: "", note: "caller identity is ambient (no grant) — with no auth configured you'll see anonymous; send a bearer token and the subject/roles fill in" },
+  whoami: { files: { "text/javascript": "whoami.js", "text/x-python": "whoami.py" }, route: "whoami:me", kind: "function", invokeRoute: "whoami:me", method: "GET", body: "", note: "caller identity is ambient (no grant). The playground has no bearer field and calls anonymously, so you will see the anonymous caller; a host with authentication fills in the subject and roles for a bearer token sent by another client" },
   counter: { files: { "text/javascript": "counter.js", "text/x-python": "counter.py" }, route: "counters/{id}:increment", kind: "action", invokeRoute: "counters/1:increment", method: "POST", body: "" },
   global: {
     files: { "text/javascript": "counter.js", "text/x-python": "counter.py" }, route: "pages/{id}:hit", kind: "action",
@@ -408,8 +528,9 @@ async function loadExample(name) {
   const lang = ($("d-lang") && $("d-lang").dataset.value) || "text/javascript";
   const file = ex.files[lang] || ex.files["text/javascript"];
   $("code").value = "loading…";
-  const r = await fetch(base() + "/examples/" + file);
-  $("code").value = await r.text();
+  // The example sources ship beside this page, not on the host.
+  const r = await fetch("./examples/" + file, { redirect: "error" });
+  $("code").value = r.ok ? await r.text() : "// could not load ./examples/" + file + " (HTTP " + r.status + ")";
   $("d-route").value = ex.route;
   if ($("p-route")) $("p-route").value = ex.route;
   setSelect("d-kind", ex.kind);
@@ -458,9 +579,9 @@ async function quick(cmd) {
 // Build one editable property-definition row. `def` is a record from
 // GET …/props ({ name, scope, final, type, default, inherit, acl:{read,write} }),
 // or undefined for a blank row. Every server-supplied value is esc()'d into its
-// value="" attribute — the same break-out defense the discovery/object rows use
-// (SEC-F1) — and the remove control carries a data-action read by a delegated
-// listener, never an inline onclick interpolating a value.
+// value="" attribute, the same break-out defense the discovery and object rows use,
+// and the remove control carries a data-action read by a delegated listener, never
+// an inline onclick interpolating a value.
 function propRowHtml(def) {
   const d = def || {};
   const acl = d.acl || {};
@@ -711,19 +832,19 @@ async function listObjects() {
   const wrap = $("o-browser-wrap");
   let r;
   try { r = await api("GET", "/v1"); }
-  catch (_) { if (wrap) wrap.style.display = "none"; return; }
-  if (r.status !== 200) { if (wrap) wrap.style.display = "none"; return; }
+  catch (_) { setShown(wrap, false); return; }
+  if (r.status !== 200) { setShown(wrap, false); return; }
   let doc;
   try { doc = JSON.parse(r.text); } catch (_) { return; }
   const objs = doc.objects || [];
   $("o-list").innerHTML = objs.length
     ? objs.map((o) =>
         // data- attribute + delegated listener, never an inline onclick, so a
-        // path containing quotes can't break out into executable JS (SEC-F1).
+        // path containing quotes can't break out into executable JS.
         `<tr data-path="${esc(o.path)}" title="load this object">` +
         `<td>${esc(o.path)}</td><td class="dim">${esc(String(o.properties))}</td></tr>`).join("")
     : `<tr><td colspan="2" class="dim">no objects stored yet</td></tr>`;
-  if (wrap) wrap.style.display = "";
+  setShown(wrap, true);
 }
 
 // Load a browsed object into the path field + editor.
@@ -769,12 +890,42 @@ function initSelects() {
   document.addEventListener("click", () => allSelects.forEach((s) => s.classList.remove("open")));
 }
 
+// Button actions by name (data-act). Each is called with its data-arg only.
+const ACTIONS = {
+  refresh: () => { applyBase(); refresh(); },
+  loadExample: (n) => loadExample(n),
+  authorAndDeploy: () => authorAndDeploy(),
+  newVerb: () => newVerb(),
+  deleteVerb: () => deleteVerb(),
+  savePolicy: () => savePolicy(),
+  invoke: () => invoke(),
+  loadProps: () => loadProps(),
+  addPropRow: () => addPropRow(),
+  saveProps: () => saveProps(),
+  objectGet: () => objectGet(),
+  objectSave: () => objectSave(),
+  objectDelete: () => objectDelete(),
+  quick: (c) => quick(c),
+};
+
 window.addEventListener("DOMContentLoaded", () => {
   initSelects();
+  $("base").value = baseFromLocation();
+  applyBase();
+  // The buttons carry data-act (and data-arg) read by one delegated listener; there are no
+  // inline handlers, so the page's CSP needs no 'unsafe-inline'.
+  document.addEventListener("click", (e) => {
+    const el = e.target && e.target.closest ? e.target.closest("[data-act]") : null;
+    const fn = el && ACTIONS[el.dataset.act];
+    if (fn) fn(el.dataset.arg);
+  });
+  $("base").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { applyBase(); refresh(); }
+  });
   // Delegated row clicks. The clicked row's value lives in a data- attribute and
   // is read via `dataset` (a plain string, never re-parsed as JS), so a verb
   // route or object path containing quotes cannot break out and execute. The
-  // tbodies are stable across re-renders, so one listener each suffices (SEC-F1).
+  // tbodies are stable across re-renders, so one listener each suffices.
   const verbsBody = $("verbs");
   if (verbsBody) {
     verbsBody.addEventListener("click", (e) => {
@@ -804,7 +955,7 @@ window.addEventListener("DOMContentLoaded", () => {
   }
   refresh();
   // Prefill the editor (only on the playground page). A `#counter` / `#hello`
-  // hash (e.g. from the demos page) selects which example to load.
+  // hash selects which example to load.
   if ($("code")) {
     const want = location.hash.replace(/^#/, "");
     loadExample(EXAMPLES[want] ? want : "hello");

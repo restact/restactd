@@ -54,11 +54,14 @@ pub(crate) fn alice() -> Principal {
     Principal { subject: Some("alice".into()), ..Default::default() }
 }
 
-/// Deploy `src` as a Python verb; `extra` is the rest of the query (kind, http, ...).
+/// Deploy `src` as a Python verb; `extra` is the rest of the query (kind, http, ...). A call tree runs every frame
+/// under one wall, and the 2 s default 504s a composing cell on a loaded runner (restactd#2107), so a deploy that
+/// names no `wall_ms` gets a generous one; none of these cells asserts timing.
 pub(crate) async fn deploy(st: &Arc<AppState>, route: &str, extra: &str, src: &str) {
+    let wall = if extra.contains("wall_ms=") { "" } else { "&wall_ms=30000" };
     let req = Request::builder()
         .method("POST")
-        .uri(format!("/v1/modules?verb={route}&lang=text/x-python&{extra}"))
+        .uri(format!("/v1/modules?verb={route}&lang=text/x-python&{extra}{wall}"))
         .header(header::HOST, "localhost")
         .header(header::CONTENT_TYPE, "text/x-python")
         .header(header::AUTHORIZATION, format!("Bearer {}", token("alice")))
@@ -612,13 +615,11 @@ async fn a_lifecycle_hook_fired_by_a_python_http_verb_reads_none() {
         let root = uniq("t15f").replace('-', "");
         let log = format!("{root}log");
         let q = format!("{HTTP_ACTION}&request_headers=x-a&object=allow&exec=public");
-        // A hook fired by a write inside a verb runs within what is left of that root verb's wall, so the root gets the long limit too.
-        let wq = format!("{q}&wall_ms=30000");
         let hook = format!("def invoke(i):\n    try:\n        v = str(request.header('x-a'))\n    except Exception:\n        v = 'ERR'\n    obj.set_at('{log}', 'seen', v)\n    return 'ok'\n");
-        deploy(&st, &format!("{root}/%7Bid%7D:onCreate"), &wq, &hook).await;
+        deploy(&st, &format!("{root}/%7Bid%7D:onCreate"), &q, &hook).await;
         let src = format!("def handle(i):\n    obj.set_at('{root}/w1', 'k', 'v')\n    return {{'body': 'self=' + str(request.header('x-a'))}}\n");
         let route = format!("{root}x:run");
-        deploy(&st, &route, &wq, &src).await;
+        deploy(&st, &route, &q, &src).await;
         let o = post_headers(&st, &route, &[("x-a", "alpha")]).await;
         assert_eq!(o.text, "self=alpha", "[{be}] control: {}", o.text);
         let req = Request::builder()

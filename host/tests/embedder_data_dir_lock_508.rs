@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 use restactd::HostBuilder;
 
+#[path = "common/shared_compile_cache.rs"]
+mod shared_compile_cache;
 #[path = "common/drained.rs"]
 mod drained;
 #[path = "common/private_tempdir.rs"]
@@ -34,6 +36,7 @@ struct Embedded {
     err: Log,
     out_reader: Option<std::thread::JoinHandle<()>>,
     err_reader: Option<std::thread::JoinHandle<()>>,
+    first_compile: Option<shared_compile_cache::FirstCompile>,
 }
 impl Drop for Embedded {
     fn drop(&mut self) {
@@ -47,8 +50,8 @@ fn txt(l: &Log) -> String {
 
 fn spawn_child(dir: &std::path::Path) -> Embedded {
     let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "host_child", "--nocapture", "--test-threads=1"])
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", "host_child", "--nocapture", "--test-threads=1"])
         .current_dir(&repo)
         .env("EMBED_LOCK_CHILD", "1")
         .env("RESTACT_BIND", "127.0.0.1:0")
@@ -58,12 +61,12 @@ fn spawn_child(dir: &std::path::Path) -> Embedded {
         .env_remove("RESTACT_ISOLATION")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn embedded host");
+        .stderr(Stdio::piped());
+    let first_compile = Some(shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd)));
+    let mut child = cmd.spawn().expect("spawn embedded host");
     let (out, out_reader) = drained::spawn_reader(child.stdout.take().unwrap());
     let (err, err_reader) = drained::spawn_reader(child.stderr.take().unwrap());
-    Embedded { child, out, err, out_reader, err_reader }
+    Embedded { child, out, err, out_reader, err_reader, first_compile }
 }
 
 #[test]
@@ -83,6 +86,7 @@ fn embedder_with_a_data_dir_takes_the_lock_and_a_second_instance_is_refused() {
         assert!(Instant::now() < deadline, "first embedder never booted");
         std::thread::sleep(Duration::from_millis(50));
     }
+    a.first_compile.take().expect("lock").warmed(&txt(&a.out));
     let mut b = spawn_child(d.path());
     let deadline = Instant::now() + Duration::from_secs(60);
     let status = loop {
@@ -99,6 +103,7 @@ fn embedder_with_a_data_dir_takes_the_lock_and_a_second_instance_is_refused() {
         );
         std::thread::sleep(Duration::from_millis(50));
     };
+    drop(b.first_compile.take());
     drained::finish(&mut b.out_reader, &b.out, "stdout");
     drained::finish(&mut b.err_reader, &b.err, "stderr");
     let err = txt(&b.err);

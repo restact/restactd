@@ -1061,7 +1061,7 @@ async fn m8_mcp_facet_follows_its_routers_recognition() {
             .header(header::AUTHORIZATION, format!("Bearer {dt}"))
             .body(Body::from(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_verbs", "arguments": {}}}).to_string()))
             .unwrap();
-        let r = raw(crate::build_router_assembled(st.clone(), Vec::new(), false, false), req).await;
+        let r = raw(crate::build_router_assembled(st.clone(), Vec::new(), false), req).await;
         assert_eq!(r.json["result"]["isError"], json!(true), "[{n}] {}", r.text);
         assert_ne!(
             r.json["result"]["structuredContent"]["restact_code"],
@@ -1092,7 +1092,7 @@ async fn d7_embedder_custom_routes_are_refused() {
             }),
         );
         let routes = hb.take_routes();
-        let router = || crate::build_router_assembled(st.clone(), routes.clone(), false, true);
+        let router = || crate::build_router_assembled(st.clone(), routes.clone(), true);
         let get = |tok: String| {
             let router = router();
             async move {

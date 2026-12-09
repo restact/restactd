@@ -9,7 +9,7 @@
 # must cost minutes, never a silently skipped gate.
 #
 # Skip-list. Evidence, from an rg sweep of host/, conformance/, cli/, scripts/, plugins/tools,
-# sdk/, examples/, site/ and the Makefile for readers of each path (2026-10-17):
+# sdk/, examples/ and the Makefile for readers of each path (2026-10-17):
 #   docs/<subdir>/**    skippable, except docs/guides/rust.md, whose code blocks make check-rust-snippets compiles. Nothing opens a docs subdirectory: docs/restact-seed.json lists a fixed set of
 #                       top-level pages, and no test or script names docs/design, images,
 #                       notes or architecture/subsystems (the only hits are comments and the rebrand excludes).
@@ -21,7 +21,7 @@
 #                       `.claude-plugin/` is a different directory and stays heavy.
 #   docs-site/**        skippable (2026-10-18). The public docs site (Astro, pnpm, its own workflow
 #                       .github/workflows/docs-site.yml) is outside the Cargo workspace; an rg sweep of
-#                       host/, conformance/, cli/, scripts/, plugins/, sdk/, examples/, site/ and
+#                       host/, conformance/, cli/, scripts/, plugins/, sdk/, examples/ and
 #                       .github/ finds no heavy job that names docs-site/ (the Makefile's own `##@ Docs
 #                       site` block and the docs-site workflow are its only readers). A bare `docs-site`
 #                       path and `docs-sitex/` stay heavy.
@@ -40,7 +40,7 @@
 #   .github/workflows/release.yml   skippable (restact#485). The release path builds and boots no heavy-job
 #                       input: these files are read only by the release workflow and by the scripts/release
 #                       *-test.sh fixture tests (`make release-static`, in the always-running `static` job).
-#                       An rg sweep of host/, conformance/, cli/, sdk/, examples/, site/, plugins/ and the
+#                       An rg sweep of host/, conformance/, cli/, sdk/, examples/, plugins/ and the
 #                       other scripts/ finds no reader (2026-10-29); the Makefile and ci.yml name them, and
 #                       both stay heavy. A release-only fix therefore runs light. The root Dockerfile's runners
 #                       stage also reads release/versions.env and scripts/release/runners-inner.sh (restact#795), but
@@ -52,7 +52,7 @@
 #                                                            `make package-check-test` (a warm CARGO_HOME), which `make release-static` skips
 #   spec/decisions/0100-observability-tracing-otlp.md   the adr0100_c9_table test reads it
 #   cli/**/*.md         cli/src/mcp/guide.rs include_str!s its guide
-# and plugins/**, openapi/**, site/**, wit/**, .github/**, scripts/**, Makefile, Cargo.*, sources.
+# and plugins/**, openapi/**, wit/**, .github/**, scripts/**, Makefile, Cargo.*, sources.
 # The wasm-runner job is gated by classify-jobs.sh's `wasm_runner`; a path it names that is not nested (Makefile,
 # Cargo.lock, rust-toolchain.toml) is not skippable either, so it stays heavy here.
 set -eu
