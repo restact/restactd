@@ -441,6 +441,11 @@ fn reset_whose_client_left_still_reseeds(backend: &[(&str, &str)]) {
     std::fs::write(rpause.path().join("release"), b"").unwrap();
     let after = checkpoint_until_not_busy(&h.base);
     assert_eq!(after, 200);
+    // The post-reset marker is written by the host, but the stderr reader is a separate thread: wait for it.
+    let end = Instant::now() + Duration::from_secs(30);
+    while bootstrap_runs(&h) <= boot_runs && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     assert_eq!(
         bootstrap_runs(&h),
         boot_runs + 1,

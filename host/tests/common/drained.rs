@@ -46,5 +46,7 @@ pub fn finish(reader: &mut Option<JoinHandle<()>>, log: &Log, what: &str) {
         );
         std::thread::sleep(Duration::from_millis(5));
     }
-    let _ = reader.take().map(JoinHandle::join);
+    if let Some(h) = reader.take() {
+        h.join().unwrap_or_else(|_| panic!("{what} reader panicked; log so far:\n{}", String::from_utf8_lossy(&log.lock().unwrap_or_else(|e| e.into_inner()))));
+    }
 }
