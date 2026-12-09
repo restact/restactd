@@ -71,6 +71,8 @@ pub(super) fn run() -> Result<Done, Failure> {
     crate::configure_host().apply(&exec);
     // What this host's startup seeding would write: the plan the server makes from the same variable, never applied
     // (ADR-0193 D7). A plan error is the one the server would refuse to boot on.
+    // A malformed rule variable is a configuration error (2), unlike a plan the server would refuse (1).
+    crate::management::parse_max_route_bytes(std::env::var_os("RESTACT_MAX_ROUTE_BYTES").as_deref()).map_err(|e| fail(2, e))?;
     let seeds = crate::seed::seeds_from_env(binding).map_err(|e| fail(1, e))?;
     let stdout = std::io::stdout();
     let mut out = std::io::BufWriter::new(stdout.lock());
