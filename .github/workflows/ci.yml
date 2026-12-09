@@ -839,9 +839,9 @@ jobs:
 
   # The required check. It reads classify and the parts of a heavy run and passes only when they all succeeded, or
   # when classify said the run needs none of them. GitHub counts a skipped job as passing, so a part skipped behind
-  # a red gate would let the check through. It runs on `!cancelled()`: in a cancelled run it ends cancelled, never
-  # skipped, so the check neither passes nor shows a red failure from a dead run; in a live run the script fails a
-  # part that was cancelled (a timeout). It builds nothing, so it takes the light runner.
+  # a red gate would let the check through. It runs on `!cancelled()`: in a cancelled run it ends cancelled, which
+  # blocks a merge without a red failure from a dead run; in a live run the script fails a part that was cancelled
+  # (a timeout). It builds nothing, so it takes the light runner.
   suites:
     name: spike-smoke + conformance (JS + Python required)
     runs-on: ${{ github.event.repository.private == true && 'arc-light' || 'ubuntu-latest' }}
