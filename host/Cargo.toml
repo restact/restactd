@@ -84,7 +84,8 @@ futures-util = { version = "0.3", default-features = false }
 serde = { version = "1", features = ["derive"] }
 # RFC 8785 number formatting; already in the tree, adds no crate.
 ryu = "1"
-serde_json = "1"
+# float_roundtrip: a schema number is reflected as the binary64 its text names, not one ULP off.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 # YAML `RESTACT_OPENAPI_SPEC` (ADR-0055); pure Rust, unlike serde_yaml (`unsafe-libyaml`, RUSTSEC-2024-0449).
 serde-saphyr = { version = "~2.2", default-features = false, features = ["deserialize"] }
 

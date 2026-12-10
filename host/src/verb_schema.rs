@@ -136,9 +136,16 @@ fn ref_of(v: &Value) -> Option<&Value> {
 fn resolve_ref<'a>(r: &Value, root: &'a Value) -> Result<&'a Value, &'static str> {
     let s = r.as_str().ok_or("$ref must be a string")?;
     let frag = s.strip_prefix('#').filter(|f| f.is_empty() || f.starts_with('/')).ok_or("$ref must be \"#\" or start with \"#/\"")?;
+    // Only what RFC 3986's `fragment` rule allows may appear raw, so every consumer reads the same bytes.
+    if !frag.bytes().all(|c| c.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@/?%".contains(&c)) {
+        return Err("$ref has a character the URI fragment rule does not allow; percent-encode it");
+    }
     let b = frag.as_bytes();
     if b.iter().enumerate().any(|(i, &c)| c == b'%' && !b.get(i + 1..i + 3).is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit))) {
         return Err("$ref has a malformed percent-escape");
+    }
+    if b.windows(3).any(|w| w[0] == b'%' && w[1] == b'2' && (w[2] == b'F' || w[2] == b'f')) {
+        return Err("$ref may not contain %2F; write ~1 for a / inside a name");
     }
     let dec = percent_encoding::percent_decode_str(frag).decode_utf8().map_err(|_| "$ref is not valid percent-encoded UTF-8")?;
     let mut toks = Vec::new();
@@ -166,6 +173,22 @@ fn resolve_ref<'a>(r: &Value, root: &'a Value) -> Result<&'a Value, &'static str
     Ok(cur)
 }
 
+/// The identifier rule: no object inside the value of a non-schema, non-data keyword, at any depth,
+/// has a member named `$id`, `$anchor` or `$dynamicAnchor` (names and keywords are not told apart there).
+fn identifiers(v: &Value, ptr: &str) -> Result<(), String> {
+    match v {
+        Value::Object(o) => o.iter().try_for_each(|(k, x)| {
+            let p = format!("{ptr}/{}", esc(k));
+            if matches!(k.as_str(), "$id" | "$anchor" | "$dynamicAnchor") {
+                return Err(format!("{p}: an identifier is not allowed in a self-contained schema, inside an extension value too"));
+            }
+            identifiers(x, &p)
+        }),
+        Value::Array(a) => a.iter().enumerate().try_for_each(|(i, x)| identifiers(x, &format!("{ptr}/{i}"))),
+        _ => Ok(()),
+    }
+}
+
 fn walk(v: &Value, root: &Value, ptr: &str) -> Result<(), String> {
     let Value::Object(o) = v else {
         return if v.is_boolean() { Ok(()) } else { Err(format!("{}: a schema must be an object or a boolean", loc(ptr))) };
@@ -175,6 +198,14 @@ fn walk(v: &Value, root: &Value, ptr: &str) -> Result<(), String> {
         let bad = |m: &str| Err(format!("{p}: {m}"));
         match k.as_str() {
             "$id" | "$anchor" | "$dynamicAnchor" | "$dynamicRef" | "$vocabulary" => return bad("keyword is not allowed in a self-contained schema"),
+            // Keywords of earlier drafts that a validator may read as a schema or an identifier (restact#265).
+            "definitions" => return bad("keyword is from an earlier draft; write $defs"),
+            "dependencies" => return bad("keyword is from an earlier draft; write dependentSchemas or dependentRequired"),
+            "additionalItems" => return bad("keyword is from an earlier draft; write items after prefixItems"),
+            "id" => return bad("keyword is an earlier draft's identifier and is not allowed in a self-contained schema"),
+            "$recursiveAnchor" | "$recursiveRef" => {
+                return bad("keyword is an earlier draft's identifier and is not allowed in a self-contained schema")
+            }
             "$schema" if !ptr.is_empty() => return bad("$schema is allowed only at the root"),
             "$schema" if x.as_str() != Some("https://json-schema.org/draft/2020-12/schema") => {
                 return bad("$schema must be https://json-schema.org/draft/2020-12/schema")
@@ -190,7 +221,12 @@ fn walk(v: &Value, root: &Value, ptr: &str) -> Result<(), String> {
                     Some(a) if !a.is_empty() => a.iter().enumerate().try_for_each(|(i, e)| walk(e, root, &format!("{p}/{i}")))?,
                     _ => return bad("must be a non-empty array of schemas"),
                 },
-                Kind::Other => shape(k, x).or_else(bad)?,
+                Kind::Other => {
+                    shape(k, x).or_else(bad)?;
+                    if !matches!(k.as_str(), "const" | "default" | "enum" | "examples") {
+                        identifiers(x, &p)?;
+                    }
+                }
             },
         }
     }

@@ -454,6 +454,8 @@ declaration of behavior; no effect on invocation, authorization, or any other pr
 re-declares it (an omitted value clears a previously-declared one); `PUT :verb/code` and a rollback
 preserve the currently-registered one. The KEY is percent-decoded before it is
 matched, so `%64escription=…` is `description`; decoding the key is lossy, so a key that is not valid UTF-8 matches nothing and is refused `400`.
+A value of any deploy parameter that is not valid UTF-8 is `400 invalid-input` naming the parameter, never read lossily
+(`kind=%FF` is not an action, `lang=%FF` is not a language). A `+` in a name or value is a space, so send a literal `+` as `%2B`.
 
 `requires` declares the feature tokens the verb needs, as a comma-separated list of lowercase
 kebab-case names (`requires=data-plane,event-subscriptions`); an empty value declares none. A value
@@ -486,13 +488,22 @@ input and output as JSON Schema 2020-12, each the percent-encoded JSON text of o
 8192 bytes after decoding. They are documentation for clients and models: the host never validates
 an invocation against them. A schema must be self-contained: a JSON object or a boolean, `$schema`
 only at the root and only the 2020-12 URI, no `$id`, `$anchor`, `$dynamicAnchor`, `$dynamicRef` or
-`$vocabulary`, every `$ref` a `#/...` JSON Pointer that resolves to a subschema inside the document
-(use `$defs`; legacy `definitions` is refused), at most 64 levels deep, no U+0000, no repeated member name, no member named `$serde_json::private::RawValue`, and every
-standard keyword of the right shape. A violation is `400 invalid-input` naming the parameter and
+`$vocabulary`, and none of the earlier-draft keywords `definitions`, `dependencies`, `additionalItems`,
+`id`, `$recursiveAnchor` and `$recursiveRef` (the message names the 2020-12 spelling: `$defs`,
+`dependentSchemas` or `dependentRequired`, `items` after `prefixItems`). Inside the value of a keyword that is
+neither a schema keyword nor one of `const`, `default`, `enum` and `examples` (an `x-` extension, say), no object
+at any depth may have a member named `$id`, `$anchor` or `$dynamicAnchor`; a property named `$id` under
+`properties` is fine. Every `$ref` is `#` or a `#/...` JSON Pointer that resolves to a subschema inside the
+document, written with only the characters a URI fragment allows (percent-encode a space, a quote or a
+non-ASCII character) and with no `%2F` (write `~1` for a `/` in a name). The schema is at most 64
+levels deep, with no U+0000, no repeated member name, no member named `$serde_json::private::RawValue`, and every
+standard keyword of the right shape. A number is read as the binary64 its text names. A violation is `400 invalid-input` naming the parameter and
 the pointer of the node, and nothing is deployed. They are emitted unredacted as `inputSchema` and
 `outputSchema` in discovery, `:verb/meta` and `x-restact-verb`, and re-declared by every POST
-(omitting one clears it); `PUT :verb/code` and a rollback preserve the registered ones. A host
-without the token ignores the parameters, so clients check `service.features` first.
+(omitting one clears it); `PUT :verb/code` and a rollback preserve the registered ones. Giving
+either parameter more than once is `400 invalid-input` (names compare after decoding, so `input%5Fschema`
+counts). A host that does not advertise the token refuses the parameters as unknown deploy parameters, so
+clients check `service.features` first.
 
 `fuel` is the verb's per-invocation compute, clamped to the operator ceiling. A JavaScript or Python
 verb is parsed on every call out of that fuel, so a large source (roughly 73 KB of Python or 185 KB
