@@ -120,7 +120,7 @@ tq false docs/x/a.md examples/js-runner/src/lib.rs
 # js_sweep: the runner's sources and build, the harness, the toolchain locks and the job itself trigger it; unrelated paths and the rest of the common set do not.
 for p in examples/js-runner/quickjs/patches/0074-x.patch examples/js-runner/src/lib.rs examples/js-runner/Cargo.toml examples/js-runner/Cargo.lock examples/js-runner/build.rs \
          scripts/build-js-runner.sh host/tests/js_runner_builtin_sweep.rs host/tests/js_runner_builtin_sweep.allow host/tests/js_runner_builtin_sweep.inventory \
-         host/tests/js_runner_builtin_sweep/prelude.js host/tests/js_runner_support/mod.rs Cargo.lock rust-toolchain.toml Makefile .github/workflows/ci.yml; do ts true "$p"; done
+         host/tests/js_runner_builtin_sweep/prelude.js host/tests/js_runner_support/mod.rs Cargo.lock rust-toolchain.toml wit/world.wit Makefile .github/workflows/ci.yml; do ts true "$p"; done
 for p in docs/x/a.md README.md host/src/http_util.rs host/src/store.rs cli/src/main.rs Cargo.toml host/Cargo.toml mise.toml scripts/ci/classify-jobs.sh scripts/lib/test-host.sh \
          .github/workflows/nightly.yml examples/py-runner/src/lib.rs scripts/build-py-runner.sh host/tests/js_runner_gap_figures.rs examples/js-runnerx/x; do ts false "$p"; done
 ts true docs/x/a.md examples/js-runner/src/lib.rs   # one trigger among skippable paths

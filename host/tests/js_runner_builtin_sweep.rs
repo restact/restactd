@@ -1,23 +1,12 @@
 //! The generated builtin sweep: every native function reachable from script is called in a loop on a table of argument
-//! shapes, and the largest fuel between two clock reads is reported per function. A function over the 10M bound that the
-//! allow-list (js_runner_builtin_sweep.allow) does not name fails the run, and so does an entry whose function is now
-//! under it, so the list cannot go stale (ADR-0182; restactd#2046).
+//! shapes, and the largest fuel between two clock reads is reported per function (ADR-0182, D3). A function over the bound
+//! that js_runner_builtin_sweep.allow does not name fails the run; so does an entry whose function reads under it.
 //!
-//! #[ignore]d: it runs thousands of instances. Run it with `make js-builtin-sweep`; it is required at every change to
-//! the QuickJS patch series and at every QuickJS bump, beside the cost differential and the ASan run.
+//! #[ignore]d: it runs thousands of instances. `make js-builtin-sweep` runs it, required at every series change and bump.
+//! The walked functions are pinned in js_runner_builtin_sweep.inventory (`RESTACT_SWEEP_WRITE_INVENTORY=1` rewrites it).
 //!
-//! One instance a cell: the JS prelude (js_runner_builtin_sweep/prelude.js) rebuilds the same function list in each, the
-//! cell picks one by index, calls it inside `try` in a loop (so a throwing call measures the error path), and the clock
-//! import of the harness ends the instance after 20 reads. Fuel is only the safety net: a function that never lets the
-//! runner read the clock ends out of fuel, and the stretch from the last read to the end is counted for every outcome.
-//! A receiver a call empties (clear, shift, dispose) is cycled from a pool built before the marker, so each of the first
-//! calls runs on a full one.
-//!
-//! The walked functions are pinned in js_runner_builtin_sweep.inventory: one that disappears or appears fails the run, so a
-//! QuickJS bump updates the list deliberately (`RESTACT_SWEEP_WRITE_INVENTORY=1` rewrites it).
-//!
-//! Knobs: `RESTACT_SWEEP_JOBS` (threads, default min(cpus, 8)), `RESTACT_SWEEP_ONLY` (a substring of the function id;
-//! skips the stale-entry check), `RESTACT_SWEEP_REPORT` (a file for the full table), `RESTACT_SWEEP_WRITE_INVENTORY`.
+//! Knobs: `RESTACT_SWEEP_JOBS` (threads), `RESTACT_SWEEP_ONLY` (a substring of the function id; skips the stale check),
+//! `RESTACT_SWEEP_REPORT` (a file for the full table).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -41,10 +30,10 @@ const MAX_SETUP_FUEL: u64 = FUEL - READS * MAX_GAP_FUEL - 100_000_000;
 /// An allow-list entry is stale only below this, so a function near the bound does not flip between "not listed" and "stale"
 /// when an unrelated input moves its reading by a few percent.
 const STALE_BELOW: u64 = 9_000_000;
-/// Argument shapes every function is called on, then the long-input shapes (`Ln`: a count near the runner's memory cap).
-const SHAPES: &[&str] = &["none", "n1", "d1", "s", "o", "a", "f", "f2", "ss", "nn", "od", "ta", "Ls", "La", "Lo", "Li", "Ln"];
+/// Argument shapes: plain values, native callbacks (`cb*`), then the long inputs (`Ln`: a count near the memory cap).
+const SHAPES: &[&str] = &["none", "n1", "d1", "s", "o", "a", "f", "f2", "ss", "nn", "od", "ta", "cb", "cbA", "cbM", "cbr", "Ls", "La", "Lo", "Li", "Ln", "Lcb"];
 /// The shapes a function is called on with a receiver that grows with the input.
-const LONG_RECEIVER_SHAPES: &[&str] = &["none", "n1", "d1", "s", "f", "ss", "nn", "Ls"];
+const LONG_RECEIVER_SHAPES: &[&str] = &["none", "n1", "d1", "s", "f", "ss", "nn", "cb", "cbA", "cbM", "cbr", "Ls"];
 
 #[derive(Clone)]
 struct Fun {
@@ -131,10 +120,7 @@ fn measure(sh: &Shared, c: &Cell) -> Reading {
         return Reading { gap: 0, reads: 0, outcome: format!("no marker ({outcome})"), short: true, setup_fuel: r.fuel_used };
     };
     let marker_fuel = r.logs.iter().find(|(msg, _, _)| msg == "hot").map(|(_, f, _)| *f).unwrap_or(0);
-    // Fuel at the marker, at each read after it and at the end: the widest step between neighbours is the gap. The first
-    // stretch is only the work after the marker (the setup ran before it), so it never reads more than a call costs, and it is
-    // where a receiver the first call empties is measured. The last stretch is the tail of whatever ended the instance: the
-    // clock trap (none), the fuel net, or an error the loop cannot catch.
+    // Gap = widest step over the marker, each read and the end: the first stretch measures a receiver the first call empties.
     let at = &r.reads[m..];
     let end = FUEL.saturating_sub(r.fuel_used);
     let seq: Vec<u64> = std::iter::once(marker_fuel).chain(at.iter().copied()).chain(std::iter::once(end)).collect();
@@ -145,7 +131,7 @@ fn measure(sh: &Shared, c: &Cell) -> Reading {
 }
 
 struct Allow {
-    family: String,
+    id: String,
     issue: u64,
     reason: String,
 }
@@ -156,8 +142,8 @@ fn parse_allow(text: &str) -> Vec<Allow> {
         .filter(|l| !l.is_empty() && !l.starts_with("//"))
         .map(|l| {
             let mut it = l.splitn(3, char::is_whitespace);
-            let family = it.next().unwrap().to_string();
-            assert!(!family.contains('*'), "allow-list entry {l:?}: name one function id; a `*` would hide a new function that goes over");
+            let id = it.next().unwrap().to_string();
+            assert!(!id.contains('*'), "allow-list entry {l:?}: name one function id; a `*` would hide a new function that goes over");
             // A real, filed issue number only: a placeholder (ISSUE-5) is refused until it is replaced.
             let issue = it
                 .next()
@@ -166,19 +152,19 @@ fn parse_allow(text: &str) -> Vec<Allow> {
                 .unwrap_or_else(|| panic!("allow-list entry {l:?}: the second field must be an open issue number like #1489"));
             let reason = it.next().unwrap_or("").trim().to_string();
             assert!(!reason.is_empty(), "allow-list entry {l:?}: a one-line reason is required");
-            Allow { family, issue, reason }
+            Allow { id, issue, reason }
         })
         .collect()
-}
-
-/// A reading is per function, so an entry names one function id exactly: a wildcard would hide a new function that goes over.
-fn names(entry: &str, id: &str) -> bool {
-    entry == id
 }
 
 #[test]
 #[ignore = "a sweep of every builtin: make js-builtin-sweep"]
 fn every_builtin_stays_under_the_gap_bound_or_is_allow_listed() {
+    let allow = parse_allow(ALLOW);
+    let mut seen_entry = std::collections::BTreeSet::new();
+    for a in &allow {
+        assert!(seen_entry.insert(a.id.as_str()), "allow-list entry {} appears twice", a.id);
+    }
     let Some(sh) = shared() else { return };
     let (funs, missing) = enumerate(sh);
     let only = std::env::var("RESTACT_SWEEP_ONLY").ok().filter(|s| !s.is_empty());
@@ -267,7 +253,8 @@ fn every_builtin_stays_under_the_gap_bound_or_is_allow_listed() {
         }
         let e = worst.entry(id).or_insert((0, String::new()));
         if rd.gap > e.0 {
-            *e = (rd.gap, label(c));
+            let bound = if rd.outcome == "out-of-fuel" { ", lower bound: out of fuel" } else { "" };
+            *e = (rd.gap, format!("{}{bound}", label(c)));
         }
     }
     if let Ok(p) = std::env::var("RESTACT_SWEEP_REPORT") {
@@ -311,25 +298,20 @@ fn every_builtin_stays_under_the_gap_bound_or_is_allow_listed() {
         readings.len()
     );
 
-    let allow = parse_allow(ALLOW);
     let mut problems = Vec::new();
     for (id, (gap, cell)) in &over {
-        match allow.iter().find(|a| names(&a.family, id)) {
-            Some(a) => eprintln!("  allowed {id} ({gap}) by the entry {} #{}: {}", a.family, a.issue, a.reason),
+        match allow.iter().find(|a| a.id == *id) {
+            Some(a) => eprintln!("  allowed {id} ({gap}) by the entry {} #{}: {}", a.id, a.issue, a.reason),
             None => problems.push(format!("{id} reads {gap} fuel between clock reads [{cell}] and no allow-list entry names it")),
         }
     }
-    let mut seen_entry = std::collections::BTreeSet::new();
-    for a in &allow {
-        assert!(seen_entry.insert(a.family.as_str()), "allow-list entry {} appears twice", a.family);
-    }
     if only.is_none() {
         for a in &allow {
-            let reading = worst.get(a.family.as_str()).map(|(g, _)| *g);
+            let reading = worst.get(a.id.as_str()).map(|(g, _)| *g);
             if !reading.is_some_and(|g| g > STALE_BELOW) {
                 problems.push(format!(
                     "allow-list entry {} (#{}: {}) names a function that reads {} now (at or under {STALE_BELOW}, or not walked): delete it",
-                    a.family,
+                    a.id,
                     a.issue,
                     a.reason,
                     reading.map_or("nothing".to_string(), |g| g.to_string())

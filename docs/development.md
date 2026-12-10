@@ -275,7 +275,7 @@ and, for otel and PostgreSQL, from whether a changed file contains `feature = "o
 The generated builtin sweep (the `js-builtin-sweep` job, `make js-builtin-sweep`) has its own gate, `js_sweep`, because its
 readings move with more than the vendored engine: it runs when a changed path is under `examples/js-runner/`, is
 `scripts/build-js-runner.sh`, the sweep's harness files (`host/tests/js_runner_builtin_sweep*`, `host/tests/js_runner_support/`), `Cargo.lock`,
-`rust-toolchain.toml`, the `Makefile` or `.github/workflows/ci.yml`, on a push to `main`, on a manual run, and in the scheduled run of `ci.yml`.
+`rust-toolchain.toml`, `wit/`, the `Makefile` or `.github/workflows/ci.yml`, on a push to `main`, on a manual run, and in the scheduled run of `ci.yml`.
 It is a part of the `suites` verdict: red or cancelled fails the required check, and only a skip by its own gate passes. It loops every
 native QuickJS builtin on the built JS runner and fails on one that reads over 10M fuel between clock reads without an exact entry (a function id, a
 filed issue number, a reason) in `host/tests/js_runner_builtin_sweep.allow`, on an entry whose function reads 9M or less, and on any difference

@@ -74,7 +74,8 @@ var __S = (function () {
     '%AsyncGeneratorFunction.prototype%.prototype': foreverAsync,
     '%AsyncFunction.prototype%': function () { return async function () {}; }
   };
-  function bigStack(S) { var s = new S(); for (var i = 0; i < 50000; i++) s.defer(Math.abs); return s; }
+  // The callbacks are natives that allocate (Array), the dearest a verb can name, not Math.abs.
+  function bigStack(S) { var s = new S(); for (var i = 0; i < 50000; i++) s.defer(Array); return s; }
   // The receivers that grow with the input: a long string, an array, a typed array, a collection, a stack of native callbacks.
   var longRecv = {
     'Iterator.prototype': function () { return bigArr().values(); },
@@ -108,6 +109,12 @@ var __S = (function () {
     La: function () { return [bigArr()]; },
     Lo: function () { return [bigObj()]; },
     // 50k integer keys: the name list sorts them (Object.keys, JSON.stringify, for-in).
+    // Native callbacks: they never poll the clock themselves, unlike an interpreted one, so a map over 100k elements runs unpolled.
+    cb: function () { return [Object]; },
+    cbA: function () { return [Array]; },
+    cbM: function () { return [Math.abs]; },
+    cbr: function () { return [Object, 0]; },
+    Lcb: function () { return [bigArr(), Object]; },
     Li: function () { var o = {}; for (var i = 0; i < 50000; i++) o[i] = 1; return [o]; },
     // A size near the runner's memory cap: allocation and fill of a count the script chose.
     Ln: function () { return [1 << 24]; }

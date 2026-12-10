@@ -41,12 +41,12 @@
 #            host/src/wasm_exec/component_count.rs, host/src/wasi_limits.rs); and its four fixture verbs (examples/demo, word-count, netizen, http-probe). Unlike the otel,
 #            postgres, plugins_e2e and mcp jobs above, the rest of the common set does not trigger it. The host's Wasmtime pin is not a trigger: the
 #            lockstep in scripts/release/wasm-runner-test.sh (the `static` job's release-static) holds it.
-#   quickjs_asan  the ASan and UBSan leg of lint-test (`make quickjs-memlimit-asan`) and the js-builtin-sweep job (`make js-builtin-sweep`): examples/js-runner/quickjs/** only (the vendored engine, its patches
+#   quickjs_asan  the ASan and UBSan leg of lint-test (`make quickjs-memlimit-asan`): examples/js-runner/quickjs/** only (the vendored engine, its patches
 #            and the harness). The runner's own sources are not compiled by the harness, so examples/js-runner/src does not trigger it, and neither
 #            does the common set; a heavy main push and a manual run run every gate, and nightly.yml runs the leg every night.
 #   js_sweep the js-builtin-sweep job: its figures move with everything the runner is built from or the harness runs on, so examples/js-runner/** (the
 #            vendored engine, the interrupt handler in src, Cargo.toml, Cargo.lock, build.rs), scripts/build-js-runner.sh, the harness files
-#            (host/tests/js_runner_builtin_sweep*, host/tests/js_runner_support/**), the workspace Cargo.lock (Wasmtime), rust-toolchain.toml, the Makefile
+#            (host/tests/js_runner_builtin_sweep*, host/tests/js_runner_support/**), the workspace Cargo.lock (Wasmtime), rust-toolchain.toml, wit/** (the runner builds against it), the Makefile
 #            (the target) and .github/workflows/ci.yml (the job). The rest of the common set does not trigger it. A heavy main push, a manual run and the
 #            ci.yml nightly run it.
 # Accepted gaps, covered by the main-push run (no content match on `telemetry::`, no `invoke.rs`:
@@ -63,7 +63,7 @@ seen=0
 while IFS= read -r p || [ -n "$p" ]; do
   seen=1
   case "$p" in examples/js-runner/quickjs/*) qjs=true ;; esac
-  case "$p" in examples/js-runner/*|scripts/build-js-runner.sh|host/tests/js_runner_builtin_sweep*|host/tests/js_runner_support/*|Cargo.lock|rust-toolchain.toml|Makefile|.github/workflows/ci.yml) sweep=true ;; esac
+  case "$p" in examples/js-runner/*|scripts/build-js-runner.sh|host/tests/js_runner_builtin_sweep*|host/tests/js_runner_support/*|Cargo.lock|rust-toolchain.toml|wit/*|Makefile|.github/workflows/ci.yml) sweep=true ;; esac
   case "$p" in
     ''|\"*) all; continue ;;                               # blank or git-quoted: conservative
     .github/workflows/*|scripts/ci/*|scripts/lib/*|Makefile|Cargo.toml|Cargo.lock|host/Cargo.toml|rust-toolchain.toml|mise.toml|.config/*|wit/*)

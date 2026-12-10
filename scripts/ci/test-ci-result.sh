@@ -63,6 +63,9 @@ case_ "sweep skipped though its gate is open" 1 "{$(clq true true),$(parts succe
 case_ "sweep skipped with no js_sweep output" 1 "{$(cl success true),$(parts success success success),$(sw skipped)}"
 case_ "sweep failed though its gate is closed" 1 "{$(clq true false),$(parts success success success),$(sw failure)}"
 case_ "another part skipped does not borrow the sweep's gate" 1 "{$(clq true false),$(parts success skipped success),$(sw success)}"
+clqf() { printf '"classify":{"result":"%s","outputs":{"heavy":"true","js_sweep":"false"}}' "$1"; }
+case_ "classify failed with js_sweep false, sweep skipped" 1 "{$(clqf failure),$(parts success success success),$(sw skipped)}"
+case_ "classify cancelled with js_sweep false, sweep skipped" 1 "{$(clqf cancelled),$(parts success success success),$(sw skipped)}"
 case_ "sweep skipped under heavy=false" 0 "{$(cl success false),$(parts skipped skipped skipped),$(sw skipped)}"
 
 # A classify that succeeded without a heavy output counts as heavy, so skipped parts fail.
