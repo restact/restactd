@@ -1,0 +1,321 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: restactd maintainers <noreply@stackumi.invalid>
+Date: Wed, 9 Dec 2026 19:00:00 -0600
+Subject: [PATCH] Charge and poll the default sort of a long typed array
+
+%TypedArray%.prototype.sort and toSorted without a comparator sorted with rqsort and typed comparators that never poll: the sort
+of a 1 MiB Uint8Array read 781.7M fuel between two reads of the clock in the builtin sweep, and toSorted 226.5M (the ceiling is
+10M; restactd#2046, ADR-0182 D3). A sort of up to 2,048 elements is left as it was. Over that:
+
+ - An 8-bit or 16-bit integer array is sorted by counting: a count per value, then each value written back as many times, in
+   windows of 2,048 elements, each charged after it and polled. Equal elements are the same bits, so the array is the one the
+   comparison sort leaves. It is also cheaper: a Uint8Array of 40,960 elements costs 25.5 fuel an element (247 before), an
+   Int16Array 117 (525). Counting is charged 4 fuel an element (the whole sort of a Uint8Array costs 25.5) and writing back a two-byte element 1;
+   a one-byte value is written by memset, which costs next to nothing, and is not charged. An
+   Int16Array of 4,096 elements pays for the 64K counters (1.66M fuel, 1.71M before).
+ - A wider array (32-bit and 64-bit integers, Float16, Float32 and Float64) is sorted by a copy of rqsort that charges each part
+   it partitions, 32 fuel an element, once 4,096 have built up, and polls. A part of over 65,536 elements also stops its two
+   scans every 4,096 elements, by bounding them at a limit in place of the other scan's position, which they compare against
+   anyway; a smaller part runs rqsort's own loops and is charged when it is done (at most about 2.3M fuel). rqsort's heapsort
+   fallback for a part that recursed 50 deep is polled every 1,024 steps. The array is only ever permuted, so a script stopped in
+   the middle leaves its elements unsorted.
+   The least fuel per element of a part partitioned, measured on Int32Array and Float64Array of 40,960 elements: 36 for values
+   0 to 3, 37.8 for ascending values, 41 for two values, 49 for a scramble, 58 for one value: 32 fuel. The cost over the old
+   sort is 0 to 2.0% for 4,096 to 40,960 elements of every type (the accounting per part), and 4.5% to 5.9% for 200,000 (the
+   bounded scans of the top parts).
+
+A stopped counting sort leaves its array part written, as a stopped fill does.
+
+diff --git a/quickjs.c b/quickjs.c
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -66174,6 +66174,273 @@
+     return cmp;
+ }
+ 
++/* The default sort of a long typed array is charged and polled as it runs (restactd#2046): an 8-bit or 16-bit integer array is
++   sorted by counting, which leaves the same array as the comparison sort since equal elements are the same bits, and a wider one
++   by a polled copy of rqsort. A sort of up to JS_POLL_TA_SORT_MIN elements is left as it was. */
++#define JS_POLL_TA_SORT_MIN     2048 /* elements */
++#define JS_POLL_TA_SORT_CMPS    4096 /* elements partitioned between two polls */
++#define JS_POLL_TA_SORT_STEPS   1024 /* heapsort steps between two polls, each charged as an element */
++#define JS_POLL_TA_SORT_PLAIN  65536 /* elements of a part partitioned by rqsort's own loops, polled only when it is done */
++#define JS_POLL_FUEL_TA_CMP       32 /* an element of a part partitioned: 36 to 49 measured (see the patch) */
++#define JS_POLL_FUEL_TA_COUNT      4 /* an element counted: the whole counting sort of a Uint8Array costs 25.5 an element */
++#define JS_POLL_FUEL_TA_WRITE      1 /* a two-byte element written back */
++
++/* rqsort (cutils.h) and its heapsort fallback for a long typed array, charged and polled as they go: the elements partitioned
++   are charged once JS_POLL_TA_SORT_CMPS have built up (the insertion sort of a part of up to 6 is not), and a partition of a part over JS_POLL_TA_SORT_PLAIN
++   elements also stops its two scans every JS_POLL_TA_SORT_CMPS elements to charge and poll, in place of the bound they test. The array is
++   only ever permuted, so a script stopped in the middle leaves its elements, unsorted. -1 if the handler stops the script. */
++/* Charge the elements counted in work and poll: 0, or SIZE_MAX if the handler stops the script. */
++static size_t js_TA_sort_charge(JSContext *ctx, size_t work)
++{
++    return js_poll_interrupts_n(ctx, (int64_t)work * JS_POLL_FUEL_TA_CMP / JS_POLL_FUEL_PER_FIXED_UNIT) ? SIZE_MAX : 0;
++}
++
++/* Count n elements of sort work, and charge and poll once JS_POLL_TA_SORT_CMPS have built up; the counter stays a local. */
++#define JS_TA_SORT_WORK(n)                                                            \
++    do {                                                                              \
++        work += (n);                                                                  \
++        if (unlikely(work >= JS_POLL_TA_SORT_CMPS) &&                                 \
++            (work = js_TA_sort_charge(ctx, work)) == SIZE_MAX)                        \
++            return -1;                                                                \
++    } while (0)
++
++static __exception int js_TA_heapsort(JSContext *ctx, size_t *p_work, uint8_t *basep, size_t nmemb, size_t size,
++                                      cmp_f cmp, void *opaque)
++{
++    size_t i, n, c, r, k = 0, work = *p_work;
++    exchange_f swap = exchange_func(basep, size);
++
++    if (nmemb > 1) {
++        i = (nmemb / 2) * size;
++        n = nmemb * size;
++
++        while (i > 0) {
++            i -= size;
++            for (r = i; (c = r * 2 + size) < n; r = c) {
++                if (c < n - size && cmp(basep + c, basep + c + size, opaque) <= 0)
++                    c += size;
++                if (cmp(basep + r, basep + c, opaque) > 0)
++                    break;
++                swap(basep + r, basep + c, size);
++            }
++            if (unlikely(++k == JS_POLL_TA_SORT_STEPS)) {
++                k = 0;
++                JS_TA_SORT_WORK(JS_POLL_TA_SORT_STEPS);
++            }
++        }
++        for (i = n - size; i > 0; i -= size) {
++            swap(basep, basep + i, size);
++
++            for (r = 0; (c = r * 2 + size) < i; r = c) {
++                if (c < i - size && cmp(basep + c, basep + c + size, opaque) <= 0)
++                    c += size;
++                if (cmp(basep + r, basep + c, opaque) > 0)
++                    break;
++                swap(basep + r, basep + c, size);
++            }
++            if (unlikely(++k == JS_POLL_TA_SORT_STEPS)) {
++                k = 0;
++                JS_TA_SORT_WORK(JS_POLL_TA_SORT_STEPS);
++            }
++        }
++    }
++    JS_TA_SORT_WORK(k);
++    *p_work = work;
++    return 0;
++}
++
++static __exception int js_TA_rqsort(JSContext *ctx, void *base, size_t nmemb, size_t size, cmp_f cmp, void *opaque)
++{
++    struct { uint8_t *base; size_t count; int depth; } stack[50], *sp = stack;
++    uint8_t *ptr, *pi, *pj, *plt, *pgt, *top, *m, *lim;
++    size_t m4, i, lt, gt, span, span2, scanned, work = 0;
++    const size_t chunk = (size_t)JS_POLL_TA_SORT_CMPS * size;
++    int c, depth;
++    exchange_f swap = exchange_func(base, size);
++    exchange_f swap_block = exchange_func(base, size | 128);
++
++    sp->base = (uint8_t *)base;
++    sp->count = nmemb;
++    sp->depth = 0;
++    sp++;
++
++    while (sp > stack) {
++        sp--;
++        ptr = sp->base;
++        nmemb = sp->count;
++        depth = sp->depth;
++
++        while (nmemb > 6) {
++            if (++depth > 50) {
++                if (js_TA_heapsort(ctx, &work, ptr, nmemb, size, cmp, opaque))
++                    return -1;
++                nmemb = 0;
++                break;
++            }
++            m4 = (nmemb >> 2) * size;
++            m = med3(ptr + m4, ptr + 2 * m4, ptr + 3 * m4, cmp, opaque);
++            swap(ptr, m, size);
++            i = lt = 1;
++            pi = plt = ptr + size;
++            gt = nmemb;
++            pj = pgt = top = ptr + nmemb * size;
++            scanned = 0;
++            if (nmemb <= JS_POLL_TA_SORT_PLAIN) {
++                /* rqsort's own loops: a part this short is charged when it is done */
++                for (;;) {
++                    while (pi < pj && (c = cmp(ptr, pi, opaque)) >= 0) {
++                        if (c == 0) {
++                            swap(plt, pi, size);
++                            lt++;
++                            plt += size;
++                        }
++                        i++;
++                        pi += size;
++                    }
++                    while (pi < (pj -= size) && (c = cmp(ptr, pj, opaque)) <= 0) {
++                        if (c == 0) {
++                            gt--;
++                            pgt -= size;
++                            swap(pgt, pj, size);
++                        }
++                    }
++                    if (pi >= pj)
++                        break;
++                    swap(pi, pj, size);
++                    i++;
++                    pi += size;
++                }
++            } else for (;;) {
++                for (;;) {
++                    lim = (size_t)(pj - pi) > chunk ? pi + chunk : pj;
++                    while (pi < lim && (c = cmp(ptr, pi, opaque)) >= 0) {
++                        if (c == 0) {
++                            swap(plt, pi, size);
++                            lt++;
++                            plt += size;
++                        }
++                        i++;
++                        pi += size;
++                    }
++                    if (pi < pj && pi == lim) {
++                        scanned += JS_POLL_TA_SORT_CMPS;
++                        JS_TA_SORT_WORK(JS_POLL_TA_SORT_CMPS);
++                        continue;
++                    }
++                    break;
++                }
++                for (;;) {
++                    lim = (size_t)(pj - pi) > chunk ? pj - chunk : pi;
++                    while (lim < (pj -= size) && (c = cmp(ptr, pj, opaque)) <= 0) {
++                        if (c == 0) {
++                            gt--;
++                            pgt -= size;
++                            swap(pgt, pj, size);
++                        }
++                    }
++                    if (lim > pi && pj == lim) {
++                        /* lim itself is not compared yet */
++                        pj += size;
++                        scanned += JS_POLL_TA_SORT_CMPS;
++                        JS_TA_SORT_WORK(JS_POLL_TA_SORT_CMPS);
++                        continue;
++                    }
++                    break;
++                }
++                if (pi >= pj)
++                    break;
++                swap(pi, pj, size);
++                i++;
++                pi += size;
++            }
++            span = plt - ptr;
++            span2 = pi - plt;
++            lt = i - lt;
++            if (span > span2)
++                span = span2;
++            swap_block(ptr, pi - span, span);
++            span = top - pgt;
++            span2 = pgt - pi;
++            pgt = top - span2;
++            gt = nmemb - (gt - i);
++            if (span > span2)
++                span = span2;
++            swap_block(pi, top - span, span);
++            JS_TA_SORT_WORK(nmemb - scanned);
++            if (lt > nmemb - gt) {
++                sp->base = ptr;
++                sp->count = lt;
++                sp->depth = depth;
++                sp++;
++                ptr = pgt;
++                nmemb -= gt;
++            } else {
++                sp->base = pgt;
++                sp->count = nmemb - gt;
++                sp->depth = depth;
++                sp++;
++                nmemb = lt;
++            }
++        }
++        for (pi = ptr + size, top = ptr + nmemb * size; pi < top; pi += size) {
++            for (pj = pi; pj > ptr && cmp(pj - size, pj, opaque) > 0; pj -= size)
++                swap(pj, pj - size, size);
++        }
++    }
++    js_interrupt_debit(ctx, (int64_t)work * JS_POLL_FUEL_TA_CMP / JS_POLL_FUEL_PER_FIXED_UNIT);
++    return 0;
++}
++
++/* Counting sort of an 8-bit or 16-bit integer typed array of len elements; -1 with an exception pending if allocation fails or
++   the handler stops the script, which may leave the array part written, as a stopped fill does. A key is the element's bits with
++   the sign bit flipped for a signed type, so keys ascend as the values do. */
++static __exception int js_TA_sort_count(JSContext *ctx, JSObject *p, int len)
++{
++    bool is16 = typed_array_size_log2(p->class_id) == 1;
++    bool is_signed = p->class_id == JS_CLASS_INT8_ARRAY || p->class_id == JS_CLASS_INT16_ARRAY;
++    uint32_t nb = is16 ? 65536 : 256, flip = is_signed ? nb >> 1 : 0, k, n, m;
++    uint32_t *cnt;
++    int i, end;
++
++    cnt = js_mallocz(ctx, nb * sizeof(cnt[0]));
++    if (!cnt)
++        return -1;
++    for (i = 0; i < len; i = end) {
++        end = min_int(len, i + JS_INTERRUPT_POLL_INTERVAL);
++        if (is16) {
++            for (int j = i; j < end; j++)
++                cnt[p->u.array.u.uint16_ptr[j] ^ flip]++;
++        } else {
++            for (int j = i; j < end; j++)
++                cnt[p->u.array.u.uint8_ptr[j] ^ flip]++;
++        }
++        if (js_poll_interrupts_n(ctx, (int64_t)(end - i) * JS_POLL_FUEL_TA_COUNT / JS_POLL_FUEL_PER_FIXED_UNIT))
++            goto fail;
++    }
++    i = 0;
++    for (k = 0; k < nb; k++) {
++        for (n = cnt[k]; n != 0; n -= m) {
++            m = min_uint32(n, JS_INTERRUPT_POLL_INTERVAL);
++            if (is16) {
++                uint16_t v = k ^ flip;
++                for (uint32_t j = 0; j < m; j++)
++                    p->u.array.u.uint16_ptr[i + j] = v;
++            } else {
++                memset(p->u.array.u.uint8_ptr + i, k ^ flip, m);
++            }
++            i += m;
++            /* a one-byte value is written by memset, which costs next to nothing a byte: only a two-byte one is charged */
++            if (js_poll_interrupts_n(ctx, is16 ? (int64_t)m * JS_POLL_FUEL_TA_WRITE / JS_POLL_FUEL_PER_FIXED_UNIT : 0))
++                goto fail;
++        }
++    }
++    js_free(ctx, cnt);
++    return 0;
++ fail:
++    js_free(ctx, cnt);
++    return -1;
++}
++
+ static JSValue js_typed_array_sort(JSContext *ctx, JSValueConst this_val,
+                                    int argc, JSValueConst *argv)
+ {
+@@ -66315,9 +66582,13 @@
+             js_free(ctx, array_tmp);
+         done:
+             js_free(ctx, array_idx);
+-        } else {
++        } else if (len <= JS_POLL_TA_SORT_MIN) {
+             rqsort(p->u.array.u.ptr, len, elt_size, cmpfun, &tsc);
+-            if (tsc.exception)
++        } else if (elt_size <= 2 && p->class_id != JS_CLASS_FLOAT16_ARRAY) {
++            if (js_TA_sort_count(ctx, p, len))
++                return JS_EXCEPTION;
++        } else {
++            if (js_TA_rqsort(ctx, p->u.array.u.ptr, len, elt_size, cmpfun, &tsc))
+                 return JS_EXCEPTION;
+         }
+     }
