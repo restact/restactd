@@ -2683,6 +2683,36 @@ work_floor_cases! {
     half_plus_an_empty_string_in_a_loop => "var d = 0.5; for (;;) { d + ''; }";
 }
 
+// The cheapest forms of a string `+` and of a spread, with literal and local operands (a global-variable operand costs more, so
+// the cost corpus overstates them): a rope node, a flat build of two long strings, and a spread whose iterator already existed.
+work_floor_cases! {
+    empty_literal_plus_a_long_string_in_a_loop => "var a = 'x'.repeat(100000); for (;;) { '' + a; }";
+    long_string_plus_itself_in_a_loop => "var a = 'x'.repeat(1000); for (;;) { a + a; }";
+    wide_long_string_plus_itself_in_a_loop => "var a = String.fromCharCode(4660).repeat(1000); for (;;) { a + a; }";
+    rope_plus_a_rope_in_a_loop => "var r = 'x'.repeat(10000) + 'y', q = 'z' + 'x'.repeat(10000); for (;;) { r + q; }";
+    short_literal_plus_a_long_string_in_a_loop => "var a = 'x'.repeat(1000); for (;;) { 'a' + a; }";
+    template_of_a_long_string_in_a_loop => "var a = 'x'.repeat(100000); for (;;) { `${a}`; }";
+    long_string_plus_a_literal_in_a_loop => "var a = 'x'.repeat(10000); for (;;) { a + 'b'; }";
+    spread_of_an_iterable_returning_an_existing_iterator_in_a_loop => "var it = [].values(); var o = { [Symbol.iterator]() { return it; } }; for (;;) { [...o]; }";
+    spread_of_an_iterable_arrow_returning_an_existing_iterator_in_a_loop => "var it = [].values(); var o = { [Symbol.iterator]: () => it }; for (;;) { [...o]; }";
+    spread_of_an_iterable_returning_an_existing_set_iterator_in_a_loop => "var it = new Set().values(); var o = { [Symbol.iterator]() { return it; } }; for (;;) { [...o]; }";
+}
+
+// A flat concatenation copies the first operand, up to JS_STRING_ROPE_SHORT2_LEN characters, so its charge grows with the length.
+macro_rules! work_ceiling_cases {
+    ($($name:ident => $body:expr;)*) => {$(
+        #[test]
+        fn $name() { hot_checked(stringify!($name), $body, D4_FLOOR, true); }
+    )*};
+}
+
+work_ceiling_cases! {
+    string_of_500_plus_a_literal_in_a_loop => "var a = 'x'.repeat(500); for (;;) { a + 'b'; }";
+    string_of_2000_plus_a_literal_in_a_loop => "var a = 'x'.repeat(2000); for (;;) { a + 'b'; }";
+    string_of_8000_plus_a_literal_in_a_loop => "var a = 'x'.repeat(8000); for (;;) { a + 'b'; }";
+    wide_string_of_4000_plus_a_literal_in_a_loop => "var a = String.fromCharCode(4660).repeat(4000); for (;;) { a + 'b'; }";
+}
+
 // The function constructor compiles a wrapper of two functions, which the compile's fixed charge covers, so the loop holds the ceiling.
 #[test]
 fn new_function_with_no_source_in_a_loop() {
