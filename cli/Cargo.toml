@@ -90,7 +90,8 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls-no-p
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-platform-verifier = "0.7"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# float_roundtrip: numbers parse to the binary64 their text names, as the host does.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 # The mock host in `restact::testing` and the binary's runtime use tokio directly.
 tokio = { version = "1", features = ["io-util", "net", "rt", "time"], optional = true }
 # Argument parsing, trimmed the way restactd's is (no colour, no env feature, no cargo feature).

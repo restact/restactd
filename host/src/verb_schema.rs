@@ -136,9 +136,16 @@ fn ref_of(v: &Value) -> Option<&Value> {
 fn resolve_ref<'a>(r: &Value, root: &'a Value) -> Result<&'a Value, &'static str> {
     let s = r.as_str().ok_or("$ref must be a string")?;
     let frag = s.strip_prefix('#').filter(|f| f.is_empty() || f.starts_with('/')).ok_or("$ref must be \"#\" or start with \"#/\"")?;
+    // Only what RFC 3986's `fragment` rule allows may appear raw, so every consumer reads the same bytes.
+    if !frag.bytes().all(|c| c.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@/?%".contains(&c)) {
+        return Err("$ref has a character the URI fragment rule does not allow; percent-encode it");
+    }
     let b = frag.as_bytes();
     if b.iter().enumerate().any(|(i, &c)| c == b'%' && !b.get(i + 1..i + 3).is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit))) {
         return Err("$ref has a malformed percent-escape");
+    }
+    if b.windows(3).any(|w| w[0] == b'%' && w[1] == b'2' && (w[2] == b'F' || w[2] == b'f')) {
+        return Err("$ref may not contain %2F; write ~1 for a / inside a name");
     }
     let dec = percent_encoding::percent_decode_str(frag).decode_utf8().map_err(|_| "$ref is not valid percent-encoded UTF-8")?;
     let mut toks = Vec::new();
@@ -166,6 +173,22 @@ fn resolve_ref<'a>(r: &Value, root: &'a Value) -> Result<&'a Value, &'static str
     Ok(cur)
 }
 
+/// The identifier rule: no object inside the value of a non-schema, non-data keyword, at any depth,
+/// has a member named `$id`, `$anchor` or `$dynamicAnchor` (names and keywords are not told apart there).
+fn identifiers(v: &Value, ptr: &str) -> Result<(), String> {
+    match v {
+        Value::Object(o) => o.iter().try_for_each(|(k, x)| {
+            let p = format!("{ptr}/{}", esc(k));
+            if matches!(k.as_str(), "$id" | "$anchor" | "$dynamicAnchor") {
+                return Err(format!("{p}: an identifier is not allowed in a self-contained schema, inside an extension value too"));
+            }
+            identifiers(x, &p)
+        }),
+        Value::Array(a) => a.iter().enumerate().try_for_each(|(i, x)| identifiers(x, &format!("{ptr}/{i}"))),
+        _ => Ok(()),
+    }
+}
+
 fn walk(v: &Value, root: &Value, ptr: &str) -> Result<(), String> {
     let Value::Object(o) = v else {
         return if v.is_boolean() { Ok(()) } else { Err(format!("{}: a schema must be an object or a boolean", loc(ptr))) };
@@ -175,6 +198,12 @@ fn walk(v: &Value, root: &Value, ptr: &str) -> Result<(), String> {
         let bad = |m: &str| Err(format!("{p}: {m}"));
         match k.as_str() {
             "$id" | "$anchor" | "$dynamicAnchor" | "$dynamicRef" | "$vocabulary" => return bad("keyword is not allowed in a self-contained schema"),
+            // Keywords of earlier drafts that a validator may read as a schema or an identifier (restact#265).
+            "definitions" => return bad("keyword is from an earlier draft; write $defs"),
+            "dependencies" => return bad("keyword is from an earlier draft; write dependentSchemas or dependentRequired"),
+            "additionalItems" => return bad("keyword is from an earlier draft; write items after prefixItems"),
+            "id" | "$recursiveAnchor" => return bad("keyword is an earlier draft's identifier and is not allowed in a self-contained schema"),
+            "$recursiveRef" => return bad("keyword is an earlier draft's dynamic reference and is not allowed in a self-contained schema"),
             "$schema" if !ptr.is_empty() => return bad("$schema is allowed only at the root"),
             "$schema" if x.as_str() != Some("https://json-schema.org/draft/2020-12/schema") => {
                 return bad("$schema must be https://json-schema.org/draft/2020-12/schema")
@@ -190,7 +219,12 @@ fn walk(v: &Value, root: &Value, ptr: &str) -> Result<(), String> {
                     Some(a) if !a.is_empty() => a.iter().enumerate().try_for_each(|(i, e)| walk(e, root, &format!("{p}/{i}")))?,
                     _ => return bad("must be a non-empty array of schemas"),
                 },
-                Kind::Other => shape(k, x).or_else(bad)?,
+                Kind::Other => {
+                    shape(k, x).or_else(bad)?;
+                    if !matches!(k.as_str(), "const" | "default" | "enum" | "examples") {
+                        identifiers(x, &p)?;
+                    }
+                }
             },
         }
     }
@@ -300,7 +334,7 @@ mod tests {
     fn accepts_integral_float_type_array_and_unknown_keywords() {
         ok(json!({"minLength": 1.0}));
         ok(json!({"type": ["string", "null"]}));
-        ok(json!({"example": {"$ref": "https://x"}, "x-foo": [1, {"$id": "z"}], "discriminator": {"propertyName": "k"}}));
+        ok(json!({"example": {"$ref": "https://x"}, "x-foo": [1, {"$ref": "z"}], "discriminator": {"propertyName": "k"}}));
     }
 
     #[test]
@@ -485,8 +519,8 @@ mod tests {
 
     #[test]
     fn ref_must_resolve_to_a_subschema() {
-        for r in ["#/x-foo", "#/enum/0", "#/default", "#/definitions/X", "#/properties", "#/examples/0", "#/allOf/00", "#/allOf/+0", "#/allOf/0/x"] {
-            refused(json!({"x-foo": {}, "enum": [{}], "default": {}, "definitions": {"X": {}}, "examples": [{}],
+        for r in ["#/x-foo", "#/enum/0", "#/default", "#/properties", "#/examples/0", "#/allOf/00", "#/allOf/+0", "#/allOf/0/x"] {
+            refused(json!({"x-foo": {}, "enum": [{}], "default": {}, "examples": [{}],
                            "allOf": [{}], "properties": {}, "items": {"$ref": r}}), "/items/$ref");
         }
         for r in ["#/allOf/0", "#/prefixItems/0", "#/dependentSchemas/a", "#/$defs/T", "#/properties/a/items", "#/not"] {
@@ -554,5 +588,124 @@ mod tests {
         assert!(validate_schema(&json!({"x-foo": "a\u{0}"})).unwrap_err().contains("/x-foo"));
         assert!(validate_schema(&json!(5)).unwrap_err().contains("(root)"));
         assert!(validate_schema(&json!({"a\u{0}": 1})).unwrap_err().contains("(root)"));
+    }
+
+    // ---- identifiers inside the values of other keywords (restact#265) ----
+
+    #[test]
+    fn refuses_an_identifier_inside_an_unknown_keyword_at_any_depth() {
+        for (v, at) in [
+            (json!({"x-k": {"$id": "urn:x"}}), "/x-k"),
+            (json!({"x-k": [{"a": {"$anchor": "a"}}]}), "/x-k"),
+            (json!({"title": "t", "x-k": {"b": {"$dynamicAnchor": "d"}}}), "/x-k"),
+            (json!({"properties": {"p": {"x-k": {"$id": "urn:x"}}}}), "/properties/p/x-k"),
+            (json!({"discriminator": {"mapping": [[{"$anchor": "a"}]]}}), "/discriminator"),
+        ] {
+            refused(v, at);
+        }
+        // Inside an extension value names and keywords are not told apart, so a property named
+        // like an identifier is refused too.
+        refused_any(json!({"x-foo": {"properties": {"$id": {}}}}));
+    }
+
+    #[test]
+    fn data_keywords_and_member_names_keep_identifier_spellings_as_data() {
+        ok(json!({"default": {"$id": "urn:x"}, "const": {"$anchor": "a"}, "enum": [{"$dynamicAnchor": "d"}], "examples": [{"$id": "urn:y"}]}));
+        ok(json!({"properties": {"$id": {"type": "string"}, "$anchor": {"type": "string"}}}));
+        ok(json!({"default": {"$id": "urn:x"}, "x-k": {"$ref": "https://example.com/y", "$schema": "q"}}));
+        ok(json!({"contentSchema": {"type": "string"}, "properties": {"a": {"$ref": "#/contentSchema"}}}));
+        refused(json!({"contentSchema": {"$id": "urn:x"}}), "/contentSchema/$id");
+    }
+
+    // ---- non-schema values at every schema position (restact#265) ----
+
+    #[test]
+    fn refuses_a_non_schema_value_a_ref_could_otherwise_reach() {
+        refused_any(json!({"items": 5, "not": {"$ref": "#/items"}}));
+        refused(json!({"properties": 5}), "/properties");
+        refused(json!({"allOf": []}), "/allOf");
+    }
+
+    // ---- $ref fragments (restact#265) ----
+
+    #[test]
+    fn decodes_percent_escapes_before_unescaping_the_pointer() {
+        // %7E1 is the escape ~1, which names the member "a/b"; unescaping first would look for "a~1b".
+        ok(json!({"$defs": {"a/b": {}}, "items": {"$ref": "#/$defs/a%7E1b"}}));
+    }
+
+    #[test]
+    fn refuses_a_raw_character_the_fragment_grammar_does_not_allow() {
+        for (name, r) in [
+            ("a b", "#/$defs/a b"),
+            ("a\"b", "#/$defs/a\"b"),
+            ("a#b", "#/$defs/a#b"),
+            ("a{b", "#/$defs/a{b"),
+            ("a}b", "#/$defs/a}b"),
+            ("a^b", "#/$defs/a^b"),
+            ("a|b", "#/$defs/a|b"),
+            ("a<b", "#/$defs/a<b"),
+            ("a\\b", "#/$defs/a\\b"),
+            ("a\u{e9}b", "#/$defs/a\u{e9}b"),
+            ("a\tb", "#/$defs/a\tb"),
+        ] {
+            refused(json!({"$defs": {(name): {}}, "items": {"$ref": r}}), "/items/$ref");
+        }
+    }
+
+    #[test]
+    fn accepts_every_character_the_fragment_grammar_allows() {
+        let name = "a-._~!$&'()*+,;=:@?";
+        // The member name keeps ~ as itself, so the pointer escapes it.
+        let escaped = "a-._~0!$&'()*+,;=:@?";
+        ok(json!({"$defs": {(name): {}}, "items": {"$ref": format!("#/$defs/{escaped}")}}));
+        ok(json!({"$defs": {"a b": {}, "\u{e9}": {}}, "properties": {"x": {"$ref": "#/$defs/a%20b"}, "y": {"$ref": "#/$defs/%C3%A9"}}}));
+    }
+
+    #[test]
+    fn refuses_an_encoded_slash_anywhere_in_a_ref() {
+        for r in ["#%2F%24defs%2Fa", "#/$defs/a%2Fnot", "#/$defs/a%2fnot", "#%2f%24defs%2fa", "#/%2F"] {
+            refused(json!({"$defs": {"a": {"not": {}}, "a/not": {}}, "items": {"$ref": r}}), "/items/$ref");
+        }
+        // The same member is named with ~1.
+        ok(json!({"$defs": {"a/not": {}}, "items": {"$ref": "#/$defs/a~1not"}}));
+    }
+
+    // ---- keywords of older drafts (restact#265) ----
+
+    #[test]
+    fn refuses_each_keyword_older_drafts_read_as_a_schema_or_an_identifier() {
+        for (k, v) in [
+            ("definitions", json!({"X": {}})),
+            ("dependencies", json!({"a": ["b"]})),
+            ("additionalItems", json!({})),
+            ("id", json!("urn:x")),
+            ("$recursiveAnchor", json!(true)),
+            ("$recursiveRef", json!("#")),
+        ] {
+            refused(json!({ k: v.clone() }), &format!("/{k}"));
+            refused(json!({"properties": {"a": { k: v }}}), &format!("/properties/a/{k}"));
+        }
+    }
+
+    #[test]
+    fn the_refusal_of_an_older_keyword_names_its_replacement() {
+        let e = validate_schema(&json!({"definitions": {"X": {}}})).unwrap_err();
+        assert!(e.contains("$defs"), "{e}");
+        let e = validate_schema(&json!({"dependencies": {"a": ["b"]}})).unwrap_err();
+        assert!(e.contains("dependentSchemas") && e.contains("dependentRequired"), "{e}");
+    }
+
+    #[test]
+    fn a_ref_into_definitions_stays_refused() {
+        refused_any(json!({"definitions": {"X": {}}, "items": {"$ref": "#/definitions/X"}}));
+    }
+
+    #[test]
+    fn older_keyword_spellings_are_data_as_member_names_and_in_data_keywords() {
+        ok(json!({"properties": {"definitions": {"type": "object"}, "id": {"type": "string"}, "dependencies": {}}, "required": ["id"]}));
+        ok(json!({"default": {"id": "x", "definitions": 1, "$recursiveRef": "#"}, "enum": [{"additionalItems": 1}]}));
+        // A draft-04 reader that records ids inside an extension value is the residual the draft names.
+        ok(json!({"x-codegen": {"id": "User"}}));
     }
 }

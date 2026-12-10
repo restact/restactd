@@ -3944,6 +3944,41 @@ fn checks(r: &mut Runner, disc: &Resp) {
         }
         let root = r##"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"c":{"$ref":"#"}}}"##;
         ok2xx(&decl("confschema:r", root)?, "a 2020-12 root $schema with $ref #")?;
+        // Accept-and-reflect: spellings the rules leave alone are deployed and reflected value-equal.
+        let accepted = [
+            r#"{"properties":{"$id":{"type":"string"}}}"#,
+            r#"{"default":{"$ref":"https://example.com/x","$id":"urn:x"},"x-k":{"$ref":"https://example.com/y"}}"#,
+            r#"{"default":{"$id":"urn:x"},"x-k":{"$ref":"https://example.com/y","$schema":"q"}}"#,
+            r##"{"contentSchema":{"type":"string"},"properties":{"a":{"$ref":"#/contentSchema"}}}"##,
+            // %7E1 decodes to ~1, which names "a/b"; unescaping first would look for "a~1b".
+            r##"{"$defs":{"a/b":{}},"items":{"$ref":"#/$defs/a%7E1b"}}"##,
+            r#"{"properties":{"definitions":{"type":"object"}}}"#,
+            r#"{"properties":{"id":{"type":"string"}},"required":["id"]}"#,
+        ];
+        for (i, v) in accepted.iter().enumerate() {
+            let route = format!("confschemaok:v{i}");
+            ok2xx(&decl(&route, v)?, &format!("accepted schema {v}"))?;
+            let want_v: serde_json::Value = serde_json::from_str(v).map_err(|e| e.to_string())?;
+            let got = schema_decl(c, &route)?;
+            if got.0.as_ref() != Some(&want_v) {
+                return Err(format!("{v}: discovery must reflect the schema unchanged, got {got:?}"));
+            }
+        }
+        // A "+" the client leaves unencoded is a space, and a "%" that starts no escape stands for itself.
+        let plus = format!("{}+{}", form_enc(r#"{"description":"a"#), form_enc(r#"b"}"#));
+        let resp = c.send("POST", &format!("/v1/modules?verb=confschemaok:plus&kind=function&input_schema={plus}"), &ct, Some(&wc))?;
+        ok2xx(&resp, "an unencoded + in input_schema")?;
+        let got = schema_decl(c, "confschemaok:plus")?;
+        if got.0 != Some(serde_json::json!({"description": "a b"})) {
+            return Err(format!("an unencoded + must be read as a space, got {got:?}"));
+        }
+        let pct = format!("{}%zz{}", form_enc(r#"{"description":"a"#), form_enc(r#"b"}"#));
+        let resp = c.send("POST", &format!("/v1/modules?verb=confschemaok:pct&kind=function&input_schema={pct}"), &ct, Some(&wc))?;
+        ok2xx(&resp, "a malformed % escape in input_schema")?;
+        let got = schema_decl(c, "confschemaok:pct")?;
+        if got.0 != Some(serde_json::json!({"description": "a%zzb"})) {
+            return Err(format!("a % that starts no escape must stand for itself, got {got:?}"));
+        }
         // Re-declaring with nothing clears both: absent, not null and not {}.
         let resp = c.send("POST", "/v1/modules?verb=confschema:v&kind=function", &ct, Some(&wc))?;
         ok2xx(&resp, "the clearing replacement")?;
@@ -3955,7 +3990,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     });
 
     // The MUST refusals: a declaration that is not a JSON Schema object/boolean document, that
-    // carries `$id` anywhere, `$schema` below the root, an anchor/dynamic/vocabulary keyword, or
+    // carries `$id` in a schema position, `$schema` below the root, an anchor/dynamic/vocabulary keyword, or
     // whose `$ref` is remote, a plain-name fragment, or does not resolve to a subschema is `400
     // invalid-input` and nothing is deployed.
     r.run("OPT/VERB-SCHEMAS-02", Optional("verb-schemas"), |c| {
@@ -3979,19 +4014,143 @@ fn checks(r: &mut Runner, disc: &Resp) {
             ("input_schema", r##"{"$dynamicRef":"#a"}"##),
             ("input_schema", r#"{"$vocabulary":{}}"#),
             ("output_schema", "5"),
+            // I-JSON: a repeated member name, an unpaired surrogate, a number outside binary64.
+            ("input_schema", r#"{"type":"string","type":"number"}"#),
+            ("input_schema", r#"{"description":"\ud800"}"#),
+            ("input_schema", r#"{"maximum":1e400}"#),
+            // An identifier inside the value of a member that is neither a schema keyword nor a
+            // data keyword, at any depth, through objects and arrays.
+            ("input_schema", r#"{"x-k":{"$id":"urn:x"}}"#),
+            ("input_schema", r##"{"x-k":[{"a":{"$anchor":"a"}}]}"##),
+            ("input_schema", r#"{"title":"t","x-k":{"b":{"$dynamicAnchor":"d"}}}"#),
+            ("output_schema", r#"{"x-k":{"$id":"urn:x"}}"#),
+            // contentSchema is a schema position; a non-schema value is refused wherever a $ref could reach it.
+            ("input_schema", r#"{"contentSchema":{"$id":"urn:x"}}"#),
+            ("input_schema", r##"{"items":5,"not":{"$ref":"#/items"}}"##),
+            ("input_schema", r#"{"properties":5}"#),
+            ("input_schema", r#"{"allOf":[]}"#),
+            // A raw character the URI fragment grammar does not allow (written %20 or %C3%A9 instead).
+            ("input_schema", r##"{"$defs":{"a b":{}},"items":{"$ref":"#/$defs/a b"}}"##),
+            ("input_schema", r##"{"$defs":{"aé":{}},"items":{"$ref":"#/$defs/aé"}}"##),
+            ("input_schema", r##"{"$defs":{"a\"b":{}},"items":{"$ref":"#/$defs/a\"b"}}"##),
+            // An encoded slash is never a separator: refused anywhere in a $ref, in either case.
+            ("input_schema", r##"{"$defs":{"a":{}},"$ref":"#%2F%24defs%2Fa"}"##),
+            ("input_schema", r##"{"$defs":{"a":{"not":{}}},"items":{"$ref":"#/$defs/a%2Fnot"}}"##),
+            ("input_schema", r##"{"$defs":{"a":{"not":{}}},"items":{"$ref":"#/$defs/a%2fnot"}}"##),
+            // Keywords older drafts read as schemas or identifiers, and legacy definitions.
+            ("input_schema", r##"{"definitions":{"X":{}},"items":{"$ref":"#/definitions/X"}}"##),
+            ("input_schema", r#"{"definitions":{"X":{}}}"#),
+            ("input_schema", r#"{"dependencies":{"a":["b"]}}"#),
+            ("input_schema", r##"{"$recursiveRef":"#"}"##),
+            ("input_schema", r#"{"$recursiveAnchor":true}"#),
+            ("input_schema", r#"{"additionalItems":{}}"#),
+            ("input_schema", r#"{"id":"urn:x"}"#),
+            ("input_schema", r#"{"properties":{"a":{"definitions":{"X":{}}}}}"#),
         ];
+        // Every cell runs, so one red cell does not hide the others.
+        let mut failures: Vec<String> = Vec::new();
         for (i, (k, v)) in cases.iter().enumerate() {
             let case = format!("{k}={v}");
             let route = format!("confschemabad:v{i}");
             let path = format!("/v1/modules?verb={route}&kind=function&{k}={}", form_enc(v));
             let resp = c.send("POST", &path, &ct, Some(&wc))?;
-            status(&resp, 400).map_err(|e| format!("{case}: {e}"))?;
+            if let Err(e) = status(&resp, 400) {
+                failures.push(format!("{case}: {}", e.split("; body=").next().unwrap_or(&e)));
+                continue;
+            }
             if problem_code(&resp) != "invalid-input" {
-                return Err(format!("{case}: expected restact_code invalid-input, got '{}'", truncate(&resp.body)));
+                failures.push(format!("{case}: expected restact_code invalid-input, got '{}'", truncate(&resp.body)));
             }
             if route_listed(c, &route)? {
-                return Err(format!("{case}: the refused route {route} must not be deployed"));
+                failures.push(format!("{case}: the refused route {route} must not be deployed"));
             }
+        }
+        // A repeated parameter is refused, names compared after decoding, so one hidden behind an
+        // escape is the same parameter. No intermediary may read a different schema from the one deployed.
+        let a = form_enc(r#"{"type":"string"}"#);
+        let b = form_enc(r#"{"type":"number"}"#);
+        let repeats = [
+            format!("input_schema={a}&input_schema={b}"),
+            format!("input_schema={a}&input_schema={a}"),
+            format!("input_schema={a}&input%5Fschema={a}"),
+            format!("input%5Fschema={a}&input_schema="),
+            format!("output_schema={a}&output_schema={b}"),
+            format!("output_schema={a}&%6Futput_schema={b}"),
+        ];
+        for (i, q) in repeats.iter().enumerate() {
+            let route = format!("confschemarep:v{i}");
+            let resp = c.send("POST", &format!("/v1/modules?verb={route}&kind=function&{q}"), &ct, Some(&wc))?;
+            if let Err(e) = status(&resp, 400) {
+                failures.push(format!("repeat '{q}': {}", e.split("; body=").next().unwrap_or(&e)));
+                continue;
+            }
+            if problem_code(&resp) != "invalid-input" {
+                failures.push(format!("repeat '{q}': expected invalid-input, got '{}'", truncate(&resp.body)));
+            }
+            if route_listed(c, &route)? {
+                failures.push(format!("repeat '{q}': the refused route {route} must not be deployed"));
+            }
+        }
+        if failures.is_empty() { Ok(()) } else { Err(format!("{} cell(s) failed:\n  {}", failures.len(), failures.join("\n  "))) }
+    });
+
+    // The portable floor: a request target of 8000 bytes, a schema value of 4096 bytes as sent,
+    // 32 levels, and numbers read as binary64 (reflected rounded, never refused).
+    r.run("OPT/VERB-SCHEMAS-03", Optional("verb-schemas"), |c| {
+        let wc = fixture("RESTACT_FIX_WC")?;
+        let ct = [("content-type", "application/wasm")];
+        // 31 nested objects plus the array in the innermost one make 32 levels.
+        let nums = "[9007199254740993,-9223372036854775808,3.4028234663852886e38,1e300]";
+        let build = |pad: usize| -> String {
+            let mut s = format!(r#"{{"enum":{nums}}}"#);
+            for _ in 1..31 {
+                s = format!(r#"{{"not":{s}}}"#);
+            }
+            s.insert_str(1, &format!(r#""title":"{}","#, "a".repeat(pad)));
+            s
+        };
+        let base_len = form_enc(&build(0)).len();
+        if base_len > 4096 {
+            return Err(format!("fixture error: the base schema encodes to {base_len} bytes"));
+        }
+        let input = build(4096 - base_len);
+        if form_enc(&input).len() != 4096 {
+            return Err(format!("fixture error: input_schema encodes to {} bytes, not 4096", form_enc(&input).len()));
+        }
+        let head = format!("/v1/modules?verb=confschemafloor:v&kind=function&input_schema={}&output_schema=", form_enc(&input));
+        let wrap = |pad: usize| format!(r#"{{"type":"string","title":"{}"}}"#, "a".repeat(pad));
+        let fixed = head.len() + form_enc(&wrap(0)).len();
+        if fixed > 8000 {
+            return Err(format!("fixture error: the target is already {fixed} bytes"));
+        }
+        let output = wrap(8000 - fixed);
+        let path = format!("{head}{}", form_enc(&output));
+        if path.len() != 8000 {
+            return Err(format!("fixture error: the request target is {} bytes, not 8000", path.len()));
+        }
+        let resp = c.send("POST", &path, &ct, Some(&wc))?;
+        status(&resp, 201).map_err(|e| format!("a deployment inside the floor must be accepted: {e}"))?;
+        let got = schema_decl(c, "confschemafloor:v")?;
+        let want_in: serde_json::Value = serde_json::from_str(&input).map_err(|e| e.to_string())?;
+        let want_out: serde_json::Value = serde_json::from_str(&output).map_err(|e| e.to_string())?;
+        // Equal when both are read as I-JSON does, every number a binary64.
+        fn same(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+            use serde_json::Value::*;
+            match (a, b) {
+                (Number(x), Number(y)) => x.as_f64() == y.as_f64(),
+                (Array(x), Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(p, q)| same(p, q)),
+                (Object(x), Object(y)) => x.len() == y.len() && x.iter().all(|(k, p)| y.get(k).is_some_and(|q| same(p, q))),
+                _ => a == b,
+            }
+        }
+        let (Some(i), Some(o)) = (&got.0, &got.1) else {
+            return Err(format!("discovery must reflect both schemas, got input {} and output {}", got.0.is_some(), got.1.is_some()));
+        };
+        if !same(i, &want_in) {
+            return Err(format!("input_schema must be reflected equal as binary64; reflected tail '{}'", truncate(&i.to_string().chars().rev().take(300).collect::<String>().chars().rev().collect::<String>())));
+        }
+        if !same(o, &want_out) {
+            return Err(format!("output_schema must be reflected equal as binary64, got '{}'", truncate(&o.to_string())));
         }
         Ok(())
     });

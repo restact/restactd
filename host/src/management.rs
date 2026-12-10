@@ -124,6 +124,43 @@ pub(crate) fn unknown_param_problem(keys: &[&str], known: &[&str], verb: &str) -
     problem(StatusCode::BAD_REQUEST, "invalid-input", detail, verb)
 }
 
+/// The parameter names of a raw query, decoded as the typed extractor decodes them (`%6Bind` is `kind`).
+fn query_keys(raw_query: Option<&str>) -> Vec<String> {
+    raw_query
+        .unwrap_or("")
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| {
+            let k = pair.split('=').next().unwrap_or("").replace('+', " ");
+            percent_encoding::percent_decode_str(&k).decode_utf8_lossy().into_owned()
+        })
+        .collect()
+}
+
+/// A `400 invalid-input` naming the first parameter in `known` whose value is not UTF-8.
+fn invalid_utf8_param(raw_query: Option<&str>, known: &[&str], verb: &str) -> Option<Response> {
+    known
+        .iter()
+        .find(|name| strict_decode_all(raw_query, name).is_err())
+        .map(|name| problem(StatusCode::BAD_REQUEST, "invalid-input", format!("{name} is not valid UTF-8"), verb))
+}
+
+/// The answer when the typed extractor refused the query: a parameter that is not UTF-8 is named
+/// as such, anything else (a number that is not one, no `verb`) carries the extractor's reason.
+fn unreadable_param_problem(raw_query: Option<&str>, rej: &axum::extract::rejection::QueryRejection, state: &AppState) -> Response {
+    let known = deploy_params(state);
+    // An unrecognized parameter is named before any value problem, as on the path that reads the query.
+    let keys = query_keys(raw_query);
+    let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+    if keys.iter().any(|k| !known.contains(k)) {
+        return unknown_param_problem(&keys, &known, "");
+    }
+    if let Some(r) = invalid_utf8_param(raw_query, &known, "") {
+        return r;
+    }
+    problem(StatusCode::BAD_REQUEST, "invalid-input", rej.body_text(), "")
+}
+
 /// Parse `RESTACT_MAX_ROUTE_BYTES` (#862): unset = 1024; else a plain positive decimal integer.
 pub(crate) fn parse_max_route_bytes(v: Option<&std::ffi::OsStr>) -> Result<usize, String> {
     let Some(v) = v else { return Ok(1024) };
@@ -166,7 +203,11 @@ const MAX_VERB_SCHEMA_BYTES: usize = 8192;
 /// Decode, bound, parse and profile-check one schema upload param (ADR-0137 D1/D2):
 /// UTF-8, then size, then JSON, then `verb_schema::validate_schema`. Empty = none.
 fn decode_schema_param(raw_query: Option<&str>, name: &str) -> Result<Option<serde_json::Value>, String> {
-    let Some(text) = strict_decode_param(raw_query, name).map_err(|()| format!("{name} is not valid UTF-8"))? else {
+    let mut all = strict_decode_all(raw_query, name).map_err(|()| format!("{name} is not valid UTF-8"))?;
+    if all.len() > 1 {
+        return Err(format!("{name} is given more than once"));
+    }
+    let Some(text) = all.pop().filter(|t| !t.is_empty()) else {
         return Ok(None);
     };
     if text.len() > MAX_VERB_SCHEMA_BYTES {
@@ -196,10 +237,7 @@ fn route_is_lifecycle_hook(route: &str) -> bool {
 /// U+FFFD. No query string, `description` absent from it, or present with an
 /// empty value, all decode to `Ok(None)` — the ADR draws no distinction
 /// between "omitted" and "empty" ("Absent/empty = none declared"). The first
-/// `<name>=` pair wins if the param repeats (undefined by the ADR; this
-/// host's own tie-break, matching `serde_urlencoded`'s use-the-last behavior
-/// for every OTHER param would need a second field on `UploadParams`, so
-/// "first wins" here is a narrower, simpler rule, not an attempt to mirror it).
+/// `<name>=` pair wins if the param repeats; `decode_schema_param` refuses a repeated schema parameter first.
 /// The KEY is percent-decoded before it is compared with `name`, as `Query<UploadParams>` decodes
 /// the other parameters' keys, so `%64escription=…` is `description`.
 fn strict_decode_param(raw_query: Option<&str>, name: &str) -> Result<Option<String>, ()> {
@@ -938,7 +976,7 @@ fn delegated_write(
 /// request; D4).
 pub(crate) async fn upload_module(
     state: State<Arc<AppState>>,
-    mut p: Query<UploadParams>,
+    query: Result<Query<UploadParams>, axum::extract::rejection::QueryRejection>,
     // ADR-0102 D1/S1: the raw query string, so `description` can be decoded
     // strictly (see `strict_decode_param`) instead of through
     // `Query<UploadParams>`'s lossy-UTF-8 `serde_urlencoded` path.
@@ -948,8 +986,6 @@ pub(crate) async fn upload_module(
     body: Bytes,
 ) -> Response {
     use tracing::Instrument as _;
-    // `a/:x` names the route `a:x`; the canonical spelling is what every check and the store see.
-    p.0.verb = crate::registry::join_verb_alias(&p.0.verb).into_owned();
     let auth_span = crate::telemetry::facade::auth_span();
     // ADR-0100 D4: `restact.verb.deploy` wraps the rest of the handler
     // and is a CHILD of `restact.auth` — but `authenticate_request` (which
@@ -967,6 +1003,18 @@ pub(crate) async fn upload_module(
             Ok(p) => p,
             Err(resp) => return resp,
         };
+        // A parameter the typed extractor cannot read (a number that is not one, invalid UTF-8, no `verb`)
+        // is a Problem Details `invalid-input` naming it, after authentication. An anonymous caller on an
+        // authenticated host gets the M3 401 first, so no parameter name is echoed to it.
+        let mut p = match query {
+            Ok(p) => p,
+            Err(_) if principal.is_anonymous() && state.auth_configured() => {
+                return problem(StatusCode::UNAUTHORIZED, "unauthorized", "authentication required to deploy on this server".into(), "");
+            }
+            Err(rej) => return unreadable_param_problem(raw_query.0.as_deref(), &rej, &state),
+        };
+        // `a/:x` names the route `a:x`; the canonical spelling is what every check and the store see.
+        p.0.verb = crate::registry::join_verb_alias(&p.0.verb).into_owned();
         let deploy_span = crate::telemetry::facade::verb_deploy_span();
         // `restact.verb.lifecycle` (D5, §6-5): `p.verb` is the caller's own
         // REQUESTED destination — captured before the move into `_inner`,
@@ -1031,21 +1079,15 @@ async fn upload_module_inner(
             &p.verb,
         );
     }
-    // Keys are decoded as the typed extractor decodes them, so `%6Bind` is `kind`.
-    let keys: Vec<String> = raw_query
-        .as_deref()
-        .unwrap_or("")
-        .split('&')
-        .filter(|pair| !pair.is_empty())
-        .map(|pair| {
-            let k = pair.split('=').next().unwrap_or("").replace('+', " ");
-            percent_encoding::percent_decode_str(&k).decode_utf8_lossy().into_owned()
-        })
-        .collect();
+    let keys = query_keys(raw_query.as_deref());
     let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
     let known = deploy_params(&state);
     if keys.iter().any(|k| !known.contains(k)) {
         return unknown_param_problem(&keys, &known, &p.verb);
+    }
+    // The typed extractor decodes lossily, so every parameter's value is checked strictly here.
+    if let Some(r) = invalid_utf8_param(raw_query.as_deref(), &known, &p.verb) {
+        return r;
     }
     // #863: PostgreSQL cannot store U+0000. `%00` is the only spelling of a decoded U+0000 in a query,
     // so one check covers `verb`, `description`, `calls` and any later persisted parameter.
@@ -1053,10 +1095,6 @@ async fn upload_module_inner(
         // Name the parameter, so a deployer sees which one (every key here is already a known one).
         let which = q.split('&').find(|pair| pair.contains("%00")).and_then(|pair| pair.split('=').next()).unwrap_or("");
         return problem(StatusCode::BAD_REQUEST, "invalid-input", format!("upload parameter '{which}' may not contain U+0000"), "");
-    }
-    // `Query<UploadParams>` decodes `verb` lossily; the route is refused, not mangled, when it is not UTF-8.
-    if strict_decode_all(raw_query.as_deref(), "verb").is_err() {
-        return problem(StatusCode::BAD_REQUEST, "invalid-input", "verb is not valid UTF-8".to_string(), "");
     }
     // restact#279 review C1: refuse non-canonical object paths for everyone.
     if let Err(r) = check_canonical_route(&p.verb) {
@@ -3351,6 +3389,23 @@ mod parse_props_tests {
             let ok = r#"{"type":"object","properties":{"a":{"type":"string"}}}"#;
             let enc: String = ok.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
             assert!(decode_schema_param(Some(&format!("{name}={enc}")), name).expect("control").is_some(), "{name}");
+        }
+    }
+
+    /// A schema number is reflected as the binary64 an I-JSON reader gets (restact#265): the host
+    /// parses a long significand without a one-ULP drift.
+    #[test]
+    fn a_schema_number_is_parsed_exactly_to_binary64() {
+        for (text, want) in [
+            ("3.4028234663852886e38", 3.4028234663852886e38_f64),
+            ("1e300", 1e300_f64),
+            ("0.1", 0.1_f64),
+            ("2.2250738585072011e-308", 2.225_073_858_507_201e-308_f64),
+            ("9007199254740993", 9007199254740992.0_f64),
+        ] {
+            let raw: String = format!(r#"{{"maximum":{text}}}"#).bytes().map(|b| format!("%{b:02X}")).collect();
+            let v = decode_schema_param(Some(&format!("input_schema={raw}")), "input_schema").expect("accepted").expect("declared");
+            assert_eq!(v["maximum"].as_f64(), Some(want), "{text}");
         }
     }
 
