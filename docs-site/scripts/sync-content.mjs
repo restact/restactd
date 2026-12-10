@@ -326,9 +326,8 @@ export function readManifest(file) {
   return m;
 }
 
-/* `editUrl` points the page's "Edit page" link at the source file it was copied from (under docs/,
-   or CHANGELOG.md at the root), not the generated copy; a generated page has no source to edit, so it
-   gets `false`. repoUrl arrives without a trailing slash (sync). */
+/* `editUrl` points the "Edit page" link at the source file, not the generated copy;
+   generated pages and stubs get `false`. */
 function frontmatter({ title, description }, entry, repoUrl, editable = true) {
   const editUrl = editable ? JSON.stringify(`${repoUrl}/edit/${REPO_BRANCH}/${entry.src}`) : 'false';
   return `---\ntitle: ${JSON.stringify(title)}\ndescription: ${JSON.stringify(description)}\neditUrl: ${editUrl}\nsidebar:\n  label: ${JSON.stringify(entry.label)}\n  order: ${Number(entry.order ?? 0)}\n---\n`;

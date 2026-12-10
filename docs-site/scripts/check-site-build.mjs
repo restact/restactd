@@ -47,6 +47,8 @@ const ERROR_LINE_RE = /\[ERROR\]/;
 const EDIT_LINK_RE = /<a href="([^"]*)"[^>]*class="[^"]*sl-flex print:hidden/g;
 const CONTENT_TREE_EDIT = `${REPO_URL}/edit/${REPO_BRANCH}/docs-site/src/content/docs/`;
 
+const HOME_SRC = "docs-site/src/content/docs/index.mdx";
+
 const pageIndexPath = (dist, slug) => path.join(dist, ...slugPath("", slug).split("/").filter(Boolean), "index.html");
 const editLinksOf = (html) => [...html.matchAll(EDIT_LINK_RE)].map((m) => m[1]);
 
@@ -73,8 +75,7 @@ function parseArgs(argv) {
 }
 
 function distHasPage(dist, slug) {
-  const p = path.join(dist, ...slugPath("", slug).split("/").filter(Boolean), "index.html");
-  return existsSync(p);
+  return existsSync(pageIndexPath(dist, slug));
 }
 
 /** Strip a leading YAML frontmatter block, mirroring sync-content.mjs's own stripLeadingFrontmatter. */
@@ -125,7 +126,7 @@ export function checkSiteBuild(opts) {
     }
 
     // Every diagram fits the column: a canvas with an inline min-width would scroll sideways.
-    const pageHtml = readFileSync(path.join(opts.dist, ...slugPath("", slug).split("/").filter(Boolean), "index.html"), "utf8");
+    const pageHtml = readFileSync(pageIndexPath(opts.dist, slug), "utf8");
     if (/class="ta-diagram-canvas"[^>]*min-width/.test(pageHtml)) {
       violations.push(`${slug}: a diagram canvas carries an inline min-width; diagrams fit the column`);
     }
@@ -151,7 +152,7 @@ export function checkSiteBuild(opts) {
     const sourceText = stripLeadingFrontmatter(readFileSync(srcPath, "utf8"));
     const sourceLen = sourceText.trim().length;
     if (sourceLen === 0) continue;
-    const distIndexPath = path.join(opts.dist, ...slugPath("", slug).split("/").filter(Boolean), "index.html");
+    const distIndexPath = pageIndexPath(opts.dist, slug);
     const renderedLen = renderedBodyLength(distIndexPath);
     const ratio = renderedLen / sourceLen;
     if (ratio < MIN_BODY_RATIO) {
@@ -160,6 +161,16 @@ export function checkSiteBuild(opts) {
           `${sourceLen} chars, ratio ${ratio.toFixed(3)} < floor ${MIN_BODY_RATIO})`,
       );
     }
+  }
+
+  // The hand-written home page edits its own source in the content tree.
+  if (opts.repoRoot) {
+    const homeFile = path.join(opts.dist, "index.html");
+    const links = existsSync(homeFile) ? editLinksOf(readFileSync(homeFile, "utf8")) : [];
+    const expected = `${REPO_URL}/edit/${REPO_BRANCH}/${HOME_SRC}`;
+    if (links.length === 0) violations.push("home page: no Edit link");
+    else if (links[0] !== expected) violations.push(`home page: Edit link ${links[0]} expected ${expected}`);
+    else if (!existsSync(path.join(opts.repoRoot, HOME_SRC))) violations.push(`home page: Edit link source ${HOME_SRC} does not exist under the repo root`);
   }
 
   // Hardcoded pages, independent of the manifest.
@@ -172,7 +183,7 @@ export function checkSiteBuild(opts) {
   // A copied page edits its source, never the generated copy; only the hand-written home page links into the content tree.
   for (const f of htmlFilesUnder(opts.dist)) {
     for (const href of editLinksOf(readFileSync(f, "utf8"))) {
-      if (href.startsWith(CONTENT_TREE_EDIT) && href !== `${CONTENT_TREE_EDIT}index.mdx`) {
+      if (href.startsWith(CONTENT_TREE_EDIT) && href !== `${REPO_URL}/edit/${REPO_BRANCH}/${HOME_SRC}`) {
         violations.push(`${path.relative(opts.dist, f)}: Edit link points into the generated content tree: ${href}`);
       }
     }
