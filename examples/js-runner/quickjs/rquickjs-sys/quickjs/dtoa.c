@@ -1350,6 +1350,15 @@ static void mpb_mul1_base(mpb_t *r, limb_t radix_base, limb_t a)
 }
 
 /* XXX: add fast path for small integers */
+static int js_atod_stop(JSATODTempMem *tmp_mem)
+{
+    if (tmp_mem->poll && tmp_mem->poll(tmp_mem->opaque)) {
+        tmp_mem->stopped = 1;
+        return 1;
+    }
+    return 0;
+}
+
 double js_atod(const char *str, const char **pnext, int radix, int flags,
                JSATODTempMem *tmp_mem)
 {
@@ -1363,6 +1372,7 @@ double js_atod(const char *str, const char **pnext, int radix, int flags,
     bool is_bin_exp, is_zero, expn_overflow;
     uint64_t m, a;
 
+    tmp_mem->stopped = 0;
     tmp0 = dtoa_malloc(&mptr, sizeof(mpb_t) + sizeof(limb_t) * DBIGNUM_LEN_MAX);
     assert((mptr - tmp_mem->mem) <= sizeof(JSATODTempMem) / sizeof(mptr[0]));
     /* optional separator between digits */
@@ -1455,6 +1465,8 @@ double js_atod(const char *str, const char **pnext, int radix, int flags,
             break;
         p++;
         pos++;
+        if (unlikely((pos & (JS_ATOD_POLL_DIGITS - 1)) == 0) && js_atod_stop(tmp_mem))
+            goto fail;
     }
     
     sig_pos = pos;
@@ -1488,6 +1500,8 @@ double js_atod(const char *str, const char **pnext, int radix, int flags,
             digit_count++;
         } else {
             extra_digits |= c;
+            if (unlikely((pos & (JS_ATOD_POLL_DIGITS - 1)) == 0) && js_atod_stop(tmp_mem))
+                goto fail;
         }
     }
     if (limb_digit_count != 0) {
@@ -1519,7 +1533,7 @@ double js_atod(const char *str, const char **pnext, int radix, int flags,
                           (radix_bits >= 1 && radix_bits <= 4 && (*p == 'p' || *p == 'P'))))) &&
         p > p_start) {
         bool exp_is_neg;
-        int c;
+        int c, exp_digits = 0;
         is_bin_exp = (*p == 'p' || *p == 'P');
         p++;
         exp_is_neg = false;
@@ -1548,6 +1562,8 @@ double js_atod(const char *str, const char **pnext, int radix, int flags,
                 }
             }
             p++;
+            if (unlikely((++exp_digits & (JS_ATOD_POLL_DIGITS - 1)) == 0) && js_atod_stop(tmp_mem))
+                goto fail;
         }
         if (exp_is_neg)
             expn = -expn;

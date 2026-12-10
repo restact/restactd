@@ -367,6 +367,26 @@ hot_setup_cases! {
     typedarray_to_locale_string_wide_results_in_a_loop => "var u = new Uint8Array(2000), r = String.fromCharCode(256).repeat(2000); Number.prototype.toLocaleString = function () { return r; };", "for (;;) { u.toLocaleString(); }";
 }
 
+// The default sort of a long typed array of wide elements, of each width the sort treats on its own, and a short sort run many
+// times: the comparison sort neither charged nor polled.
+hot_setup_cases! {
+    typedarray_default_sort_float64_in_a_loop => "var u = new Float64Array(1 << 17); for (var i = 0; i < u.length; i++) u[i] = Math.sin(i);", "for (;;) { u.sort(); }";
+    typedarray_default_sort_uint32_in_a_loop => "var u = new Uint32Array(1 << 17); for (var i = 0; i < u.length; i++) u[i] = Math.imul(i, 0x9e3779b1);", "for (;;) { u.sort(); }";
+    typedarray_default_sort_bigint64_in_a_loop => "var u = new BigInt64Array(1 << 17); for (var i = 0; i < u.length; i++) u[i] = BigInt(Math.imul(i, 0x9e3779b1)) << 20n;", "for (;;) { u.sort(); }";
+    typedarray_default_sort_float16_in_a_loop => "var u = new Float16Array(1 << 17); for (var i = 0; i < u.length; i++) u[i] = Math.sin(i) * 1000;", "for (;;) { u.sort(); }";
+    typedarray_to_sorted_float64_10k_in_a_loop => "var u = new Float64Array(10000); for (var i = 0; i < u.length; i++) u[i] = Math.sin(i);", "for (;;) { u.toSorted(); }";
+}
+
+// A long run of digits read as a number: past the digits that make the value, js_atod only counts them, about 56 fuel a
+// digit with nothing charged or polled, so a 1M-digit text was one 56M-fuel read.
+hot_setup_cases! {
+    number_of_a_long_digit_run_in_a_loop => "var s = '1'.repeat(1000000);", "for (;;) { Number(s); }";
+    number_of_a_long_fraction_in_a_loop => "var s = '1.' + '1'.repeat(1000000);", "for (;;) { Number(s); }";
+    number_of_long_leading_zeros_in_a_loop => "var s = '0'.repeat(1000000) + '1';", "for (;;) { Number(s); }";
+    number_of_a_long_exponent_in_a_loop => "var s = '1e' + '0'.repeat(1000000) + '1';", "for (;;) { Number(s); }";
+    parse_float_of_a_long_digit_run_in_a_loop => "var s = '1'.repeat(1000000) + 'x';", "for (;;) { parseFloat(s); }";
+}
+
 fn deadline(name: &str, body: &str) {
     let Some(sh) = shared() else { return };
     let r = run(sh, &format!("function invoke(i){{ {WARMUP}log('hot'); {body} }}"), Some(DEADLINE_READS));

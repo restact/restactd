@@ -1,0 +1,148 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: restactd maintainers <noreply@stackumi.invalid>
+Date: Wed, 9 Dec 2026 21:30:00 -0600
+Subject: [PATCH] Poll js_atod over a long run of digits
+
+js_atod (dtoa.c) reads every digit of a number's text, though past the significant ones (17 for radix 10) it only counts them,
+and it reads leading zeros and exponent digits the same way, with nothing charged or polled. Number('1'.repeat(1e6)) read 54.3M
+fuel between two reads of the clock, a fraction of 1M digits 54.3M, 1M leading zeros 36.3M and an exponent of 1M zeros 41.3M
+(restactd#2046, ADR-0182 D3). dtoa.c and dtoa.h are outside the files a patch could change until now: the vendor script allows
+them as a maintainer exception (Chris, 2026-12-09).
+
+JSATODTempMem carries a poll callback, its opaque argument and a stopped flag. js_atod calls the callback, when it is set, every
+4,096 digits it reads past the significant ones, every 4,096 leading zeros, and every 4,096 exponent digits, none of which a number
+of ordinary length reaches. A non-zero return stops the parse, with stopped set. js_atof sets the callback, which charges the
+4,096 digits 32 fuel each and polls, and returns the exception when the parse stopped. A digit past the significant ones costs 56
+fuel in js_atod, a leading zero 36 and an exponent digit about 40.
+
+Its cost: Number of 4,096 to 40,960 digits, zeros, fractions, spaces or letters is unchanged; of an exponent of 4,096 zeros 1.0%
+more (the counter on each exponent digit).
+
+diff --git a/quickjs.c b/quickjs.c
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -9814,6 +9814,7 @@
+ #define JS_POLL_UTF32_COMPARE_UNITS 256 /* a chunk of the comparison, about 30 fuel a character */
+ #define JS_POLL_UTF32_UNITS      512 /* a chunk of the conversion, about 50 fuel a character */
+ #define JS_POLL_ATOF_CHUNK      2048 /* characters of a number's text scanned or copied per poll */
++#define JS_POLL_FUEL_ATOD_DIGIT   32 /* js_atod, a digit it only counts: 36 a leading zero measured, 56 a digit past the value */
+ #define JS_POLL_FUEL_SPACE        20 /* a byte of white space skipped before or after a number's text: 23.8 measured for ' ' */
+ #define JS_POLL_ATOF_SCAN_UNITS  256 /* a chunk of the scan, about 30 fuel a character */
+ #define JS_POLL_ATOF_COPY_UNITS  128 /* a chunk of the copy, about 15 fuel a character */
+@@ -15461,6 +15462,13 @@
+ /* return an exception in case of memory error. Return JS_NAN if
+    invalid syntax */
+ /* XXX: directly use js_atod() */
++/* js_atod's poll, called every JS_ATOD_POLL_DIGITS digits it reads past those that make the value, leading zeros or exponent
++   digits, which no number of ordinary length reaches; each charges what that many digits cost at the least */
++static int js_atod_poll(void *opaque)
++{
++    return js_poll_interrupts_n(opaque, JS_ATOD_POLL_DIGITS * JS_POLL_FUEL_ATOD_DIGIT / JS_POLL_FUEL_PER_FIXED_UNIT);
++}
++
+ static JSValue js_atof(JSContext *ctx, const char *str, const char **pp,
+                        int radix, int flags)
+ {
+@@ -15474,6 +15482,9 @@
+     JSValue val;
+     JSATODTempMem atod_mem;
+ 
++    atod_mem.poll = js_atod_poll;
++    atod_mem.opaque = ctx;
++
+     /* optional separator between digits */
+     sep = (flags & ATOD_ACCEPT_UNDERSCORES) ? '_' : 256;
+     has_legacy_octal = false;
+@@ -15660,6 +15671,10 @@
+             double d;
+             d = js_atod(buf, NULL, radix, is_float ? 0 : JS_ATOD_INT_ONLY,
+                         &atod_mem);
++            if (atod_mem.stopped) {
++                val = JS_EXCEPTION;
++                goto done;
++            }
+             /* return int or float64 */
+             val = js_number(d);
+         }
+diff --git a/dtoa.c b/dtoa.c
+--- a/dtoa.c
++++ b/dtoa.c
+@@ -1350,6 +1350,15 @@
+ }
+ 
+ /* XXX: add fast path for small integers */
++static int js_atod_stop(JSATODTempMem *tmp_mem)
++{
++    if (tmp_mem->poll && tmp_mem->poll(tmp_mem->opaque)) {
++        tmp_mem->stopped = 1;
++        return 1;
++    }
++    return 0;
++}
++
+ double js_atod(const char *str, const char **pnext, int radix, int flags,
+                JSATODTempMem *tmp_mem)
+ {
+@@ -1363,6 +1372,7 @@
+     bool is_bin_exp, is_zero, expn_overflow;
+     uint64_t m, a;
+ 
++    tmp_mem->stopped = 0;
+     tmp0 = dtoa_malloc(&mptr, sizeof(mpb_t) + sizeof(limb_t) * DBIGNUM_LEN_MAX);
+     assert((mptr - tmp_mem->mem) <= sizeof(JSATODTempMem) / sizeof(mptr[0]));
+     /* optional separator between digits */
+@@ -1455,6 +1465,8 @@
+             break;
+         p++;
+         pos++;
++        if (unlikely((pos & (JS_ATOD_POLL_DIGITS - 1)) == 0) && js_atod_stop(tmp_mem))
++            goto fail;
+     }
+     
+     sig_pos = pos;
+@@ -1488,6 +1500,8 @@
+             digit_count++;
+         } else {
+             extra_digits |= c;
++            if (unlikely((pos & (JS_ATOD_POLL_DIGITS - 1)) == 0) && js_atod_stop(tmp_mem))
++                goto fail;
+         }
+     }
+     if (limb_digit_count != 0) {
+@@ -1519,7 +1533,7 @@
+                           (radix_bits >= 1 && radix_bits <= 4 && (*p == 'p' || *p == 'P'))))) &&
+         p > p_start) {
+         bool exp_is_neg;
+-        int c;
++        int c, exp_digits = 0;
+         is_bin_exp = (*p == 'p' || *p == 'P');
+         p++;
+         exp_is_neg = false;
+@@ -1548,6 +1562,8 @@
+                 }
+             }
+             p++;
++            if (unlikely((++exp_digits & (JS_ATOD_POLL_DIGITS - 1)) == 0) && js_atod_stop(tmp_mem))
++                goto fail;
+         }
+         if (exp_is_neg)
+             expn = -expn;
+diff --git a/dtoa.h b/dtoa.h
+--- a/dtoa.h
++++ b/dtoa.h
+@@ -60,8 +60,15 @@
+     uint64_t mem[37];
+ } JSDTOATempMem;
+ 
++/* js_atod calls poll, when it is set, every JS_ATOD_POLL_DIGITS digits it reads past those that make the value, leading zeros or
++   exponent digits; a non-zero return stops the parse, with stopped set */
++#define JS_ATOD_POLL_DIGITS 4096
++
+ typedef struct {
+     uint64_t mem[27];
++    int (*poll)(void *opaque);
++    void *opaque;
++    int stopped;
+ } JSATODTempMem;
+ 
+ /* return a maximum bound of the string length */

@@ -9814,6 +9814,7 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
 #define JS_POLL_UTF32_COMPARE_UNITS 256 /* a chunk of the comparison, about 30 fuel a character */
 #define JS_POLL_UTF32_UNITS      512 /* a chunk of the conversion, about 50 fuel a character */
 #define JS_POLL_ATOF_CHUNK      2048 /* characters of a number's text scanned or copied per poll */
+#define JS_POLL_FUEL_ATOD_DIGIT   32 /* js_atod, a digit it only counts: 36 a leading zero measured, 56 a digit past the value */
 #define JS_POLL_FUEL_SPACE        20 /* a byte of white space skipped before or after a number's text: 23.8 measured for ' ' */
 #define JS_POLL_ATOF_SCAN_UNITS  256 /* a chunk of the scan, about 30 fuel a character */
 #define JS_POLL_ATOF_COPY_UNITS  128 /* a chunk of the copy, about 15 fuel a character */
@@ -15461,6 +15462,13 @@ static JSValue JS_CompactBigInt(JSContext *ctx, JSBigInt *p)
 /* return an exception in case of memory error. Return JS_NAN if
    invalid syntax */
 /* XXX: directly use js_atod() */
+/* js_atod's poll, called every JS_ATOD_POLL_DIGITS digits it reads past those that make the value, leading zeros or exponent
+   digits, which no number of ordinary length reaches; each charges what that many digits cost at the least */
+static int js_atod_poll(void *opaque)
+{
+    return js_poll_interrupts_n(opaque, JS_ATOD_POLL_DIGITS * JS_POLL_FUEL_ATOD_DIGIT / JS_POLL_FUEL_PER_FIXED_UNIT);
+}
+
 static JSValue js_atof(JSContext *ctx, const char *str, const char **pp,
                        int radix, int flags)
 {
@@ -15473,6 +15481,9 @@ static JSValue js_atof(JSContext *ctx, const char *str, const char **pp,
     bool buf_allocated = false;
     JSValue val;
     JSATODTempMem atod_mem;
+
+    atod_mem.poll = js_atod_poll;
+    atod_mem.opaque = ctx;
 
     /* optional separator between digits */
     sep = (flags & ATOD_ACCEPT_UNDERSCORES) ? '_' : 256;
@@ -15660,6 +15671,10 @@ static JSValue js_atof(JSContext *ctx, const char *str, const char **pp,
             double d;
             d = js_atod(buf, NULL, radix, is_float ? 0 : JS_ATOD_INT_ONLY,
                         &atod_mem);
+            if (atod_mem.stopped) {
+                val = JS_EXCEPTION;
+                goto done;
+            }
             /* return int or float64 */
             val = js_number(d);
         }

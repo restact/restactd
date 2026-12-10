@@ -79,7 +79,9 @@ set +f
 # A patch may only touch files the crate compiles; the public header and the rquickjs Rust code stay pristine.
 # The allowlist is checked on the applied result, not on the patch headers, so no patch format (rename, copy,
 # binary, quoted names) can reach another file; adding or removing any file is refused outright.
-ALLOWED="quickjs/quickjs.c quickjs/libunicode.c quickjs/libunicode.h quickjs/libregexp.c quickjs/libregexp.h quickjs/cutils.h"
+# dtoa.c and dtoa.h are a maintainer exception (Chris, 2026-12-09): js_atod read a long run of digits, 56M fuel for 1M of them, in
+# one block with no poll, and its poll hook lives in those two files (restactd#2046).
+ALLOWED="quickjs/quickjs.c quickjs/libunicode.c quickjs/libunicode.h quickjs/libregexp.c quickjs/libregexp.h quickjs/cutils.h quickjs/dtoa.c quickjs/dtoa.h"
 cp -R "$EXP" "$W/pristine" || die2 "cannot copy the pristine crate"
 nseries=0
 for p in "$VDIR"/patches/*.patch; do

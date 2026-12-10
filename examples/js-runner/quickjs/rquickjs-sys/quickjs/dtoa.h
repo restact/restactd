@@ -60,8 +60,15 @@ typedef struct {
     uint64_t mem[37];
 } JSDTOATempMem;
 
+/* js_atod calls poll, when it is set, every JS_ATOD_POLL_DIGITS digits it reads past those that make the value, leading zeros or
+   exponent digits; a non-zero return stops the parse, with stopped set */
+#define JS_ATOD_POLL_DIGITS 4096
+
 typedef struct {
     uint64_t mem[27];
+    int (*poll)(void *opaque);
+    void *opaque;
+    int stopped;
 } JSATODTempMem;
 
 /* return a maximum bound of the string length */
