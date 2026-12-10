@@ -470,3 +470,50 @@ refusal_inside_cases! {
     http_content_type_getter_after_an_ignored_refusal_inside_it => "return { headers: { get 'content-type'() { BODY return ['text/plain', 'REFUSED/x'][R]; } } };", &["REFUSED"];
     http_proxy_trap_after_an_ignored_refusal_inside_it => "return new Proxy({ status: 1 }, { get() { BODY return 200 + 218 * R; } });", &["U16(418)"];
 }
+
+/// A rope rebalance the handler stops. A rope that doubles itself sixteen times has 65,536 leaves behind sixteen nodes; fifty
+/// more appends, written out one after another with no loop or branch to poll between them, take it past the depth limit, and
+/// the pass that rebalances it polls and stops. The concatenation answers the uncatchable error, so the statements after it never
+/// run and toJSON never returns the marker "REBAL" to setAt. The smallest cap under which the call finishes bounds the sweep:
+/// every smaller cap ends inside the toJSON, and almost all of them inside the rebalance, which is most of its ticks.
+const REBAL_SETUP: &str = "var t = 'y'.repeat(600), u = t; for (var k = 0; k < K; k++) u = u + u;";
+
+fn rebalance_script(doublings: u32, tail: &str) -> String {
+    let appends = "u = u + t; ".repeat(50);
+    let setup = REBAL_SETUP.replace("K", &doublings.to_string());
+    format!("{setup} function invoke(i){{ obj.setAt('p/q', 'k', {{ toJSON() {{ {appends} return 'REBAL'; }} }}); {tail} }}")
+}
+
+#[test]
+fn set_at_to_json_of_a_rope_rebalance_the_handler_stops() {
+    let Some(sh) = shared() else { return };
+    let bad = ["REBAL"];
+    let whole = rebalance_script(16, "return 'done';");
+    let c = run(sh, &whole, None, INVOKE);
+    assert!(!seen(&c.calls, &bad).is_empty(), "control: no stub call carried REBAL ({:?}, calls {:?})", c.answer, c.calls);
+    let finishes = |t: u32| !run(sh, &whole, Some(t), INVOKE).answer.contains("cpu-budget");
+    let (mut lo, mut hi) = (1u32, 4096u32);
+    assert!(finishes(hi), "the rebalance needs over {hi} ticks");
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if finishes(mid) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    // The same appends on a rope with sixteen leaves never rebalance, so the cap that ends the call above is the rebalance's.
+    let small = rebalance_script(4, "return 'done';");
+    let s = run(sh, &small, Some(2), INVOKE);
+    assert!(!s.answer.contains("cpu-budget") && !seen(&s.calls, &bad).is_empty(), "no rebalance, no stop: {:?} {:?}", s.answer, s.calls);
+    assert!(lo > 8, "the call finishes at {lo} ticks, too few for the rebalance to hold most of them");
+    let mut bad_runs = Vec::new();
+    for cap in 1..lo {
+        let r = run(sh, &whole, Some(cap), INVOKE);
+        let hit = seen(&r.calls, &bad);
+        if !r.answer.contains("cpu-budget") || !hit.is_empty() {
+            bad_runs.push(format!("cap {cap}: {} / {}", r.answer.chars().take(120).collect::<String>(), hit.first().map_or("no bad call", String::as_str)));
+        }
+    }
+    assert!(bad_runs.is_empty(), "want cpu-budget and no call with REBAL:\n{}", bad_runs.join("\n"));
+}

@@ -1538,7 +1538,7 @@ static inline __exception int js_poll_work(JSContext *ctx, int64_t fuel);
 static inline void js_debit_fixed_work(JSContext *ctx, int64_t fuel);
 static inline void js_debit_fixed_units(JSContext *ctx, int64_t units);
 static void js_debit_realloc_copy(JSRuntime *rt, size_t copied);
-static bool js_poll_before_copy(JSRuntime *rt, size_t copied);
+static int js_poll_before_copy(JSRuntime *rt, size_t copied);
 /* Fixed work, the work an operation does whatever its input (ADR-0182 D3). It is charged at the function that does it,
    by a debit that polls nothing, at half the price of bulk work: the call around it (arguments, the free of its result, the
    loop) is charged only by the interpreter's poll points, and at 400 fuel a unit a loop stays under the ceiling when the
@@ -1590,10 +1590,11 @@ static bool js_poll_before_copy(JSRuntime *rt, size_t copied);
 #define JS_POLL_UNITS_CONCAT_BUILD   2 /* a flat string built, beside the characters it copies: a + b of two one-character strings costs 950 fuel beyond a, with a wide one 927, 'a' + b 1,025, a + null 1,106 */
 #define JS_POLL_FUEL_CONCAT_COPY     1 /* and a byte of the flat string, charged after the copy in whole fixed units, so under it: 1.0 fuel a byte over 1,000 to 8,000 characters, wide or not */
 #define JS_POLL_FUEL_CONCAT_WIDEN   15 /* and a character of an 8-bit operand that copy_str16 widens into a wide result, beside its two bytes: 17.0 fuel a character in all (1,000 to 8,000 characters + one wide, 8,192 + 512 wide, a wide string + 10 to 512 characters, 100,000 + a rope's wide leaf) */
+#define JS_POLL_UNITS_REBALANCE_LEAF 2 /* a leaf the rope rebalance visits, with the nodes it builds for it: 923 fuel measured over 4,096 to 131,072 leaves (972 at 1,024, 1,128 at 256) */
 #define JS_POLL_UNITS_CONCAT_INT     1 /* an integer made a string first: k + '' costs 1,009 fuel beyond k, and k + a string of 10,000 characters 1,573, of which the rope is 854 at the least. An empty operand, null, a boolean or undefined builds nothing (a + '' costs 290, null + '' 446) and is charged nothing */
 #define JS_POLL_FUEL_COPY          1 /* bulk work: a byte moved, filled or zeroed by memmove, memset or calloc (fuel) */
-#define JS_REALLOC_POLL_MIN (256 * 1024) /* bytes: a realloc of a block this large reads the clock first, when its copy would use up the tick */
 #define JS_POLL_FUEL_FLATTEN_WIDE  36 /* a character of a rope that flattens to wide text: 16 when every leaf is wide, 36 when one is 8-bit and widened */
+#define JS_REALLOC_POLL_MIN (256 * 1024) /* bytes: a realloc of a block this large reads the clock first, when its copy would use up the tick */
 /* The keyed hash on the runner build, measured (fuel) on strings of 512 Ki characters and on ropes of 400 leaves: */
 #define JS_POLL_FUEL_HASH          17 /* a byte through wyhash: an 8-bit character, half a 16-bit one, a quarter of a BigInt limb (16.6 to 16.2) */
 #define JS_POLL_FUEL_HASH_SCAN     24 /* a 16-bit character the pass reads that tells a wide string from a narrow one (22) */
@@ -2036,18 +2037,25 @@ static void *js_arena_realloc(JSRuntime *rt, void *ptr, size_t size, size_t old_
             uintptr_t old_addr = (uintptr_t)b; /* an address as a number: the freed pointer is not comparable */
             size_t copied = old_size < size ? old_size : size;
 
-            /* A block that moves is copied, and no poll sees the copy: a block this large reads the clock first when
-               the debit of its copy would use up the tick, and a block that moved is charged after (js_debit_realloc_copy).
-               A stop is a refused allocation, as for a long string comparison (ADR-0179 D9). */
-            if (unlikely(copied >= JS_REALLOC_POLL_MIN) && js_poll_before_copy(rt, copied))
-                return NULL;
+            /* A block that moves is copied, and no poll sees the copy. A block this large that grows reads the clock first
+               when the debit of its copy would use up the tick, so the gap that holds the copy starts there, and is charged
+               after if it moved (js_debit_realloc_copy). A block that does not grow is trimmed where it stands, and a
+               copy that fits the tick is covered by it. A stop is a refused allocation, as for a long string comparison
+               (ADR-0179 D9). */
+            int read_first = 0;
+
+            if (unlikely(copied >= JS_REALLOC_POLL_MIN && size > old_size)) {
+                read_first = js_poll_before_copy(rt, copied);
+                if (read_first < 0)
+                    return NULL;
+            }
             nb = rt->mf.js_realloc(rt->malloc_state.opaque, b,
                                    sizeof(JSMallocBlockHeader) + size);
             if (!nb)
                 return NULL;
             nb->u.block_idx = JS_ARENA_FREE_NIL;
             nb->block_size_idx = 0xff;
-            if (unlikely((uintptr_t)nb != old_addr))
+            if (unlikely(read_first && (uintptr_t)nb != old_addr))
                 js_debit_realloc_copy(rt, copied);
             return nb->user_data;
         }
@@ -6013,6 +6021,7 @@ static int js_string_rope_compare(JSContext *ctx, JSValueConst op1,
 /* forward declaration */
 static int string_buffer_concat_value(StringBuffer *s, JSValueConst v);
 static JSValue js_rebalance_string_rope(JSContext *ctx, JSValueConst rope);
+static void JS_ThrowInterrupted(JSContext *ctx);
 
 /* op1 and op2 must be strings or string ropes */
 static JSValue js_new_string_rope(JSContext *ctx, JSValue op1, JSValue op2)
@@ -6141,6 +6150,14 @@ static int js_rebalance_string_rope_rec(JSContext *ctx, JSValue *buckets,
             i++;
         }
         buckets[i] = a;
+        /* A rope that shares nodes (u + u) has far more leaves than nodes, and each visit builds nodes, so the pass is charged
+           per leaf and polls. A stop fails it as a refused allocation does: the caller frees the buckets, and the uncatchable
+           error passes out of the concatenation. */
+        js_debit_fixed_units(ctx, JS_POLL_UNITS_REBALANCE_LEAF);
+        if (unlikely(ctx->interrupt_counter <= 0) && js_poll_leaf(ctx)) {
+            JS_ThrowInterrupted(ctx);
+            return -1;
+        }
     } else {
         JSStringRope *r = JS_VALUE_GET_STRING_ROPE(val);
         if (js_rebalance_string_rope_rec(ctx, buckets, r->left))
@@ -6262,8 +6279,9 @@ static JSValue JS_ConcatString1(JSContext *ctx, JSString *p1, JSString *p2)
 }
 
 /* flat string concatenation - op1 and op2 must be JS_TAG_STRING */
-/* `charge` is set by js_add_slow alone, a constant at each instance of js_concat_string_impl, so the other callers run the
-   code they ran. Each path debits its own work after doing it, and the path that hands an operand back debits none. */
+/* `charge` is a constant at each instance of js_concat_string_impl: it is set where script reaches a concatenation (js_add_slow,
+   OP_add_loc, the slow path of String.prototype.concat), and the builtins' own callers of JS_ConcatString run the code they ran.
+   Each path debits its own work after doing it, and the path that hands an operand back debits none. */
 static inline __attribute__((always_inline)) JSValue JS_ConcatString2(JSContext *ctx, JSValue op1, JSValue op2, bool charge)
 {
     JSValue ret;
@@ -6297,7 +6315,8 @@ static inline __attribute__((always_inline)) JSValue JS_ConcatString2(JSContext 
         return op1;
     }
     /* A first operand over the short limit reaches here beside a rope's short leaf. Its copy is one stretch of work a debit
-       cannot cut (17 fuel a character when it widens), so it is a rope node: the copy is then at most 8,704 characters. */
+       cannot cut (17 fuel a character when it widens), so it is a rope node: the copy is then at most 8,704 characters.
+       The branch is not gated on `charge`: an uncharged caller gets the same string as a rope node, not a flat copy. */
     if (p1->len > JS_STRING_ROPE_SHORT2_LEN)
         return js_concat_rope(ctx, op1, op2, charge);
     ret = JS_ConcatString1(ctx, p1, p2);
@@ -10022,10 +10041,10 @@ static inline void js_debit_fixed_units(JSContext *ctx, int64_t units)
 }
 
 /* The copy a moved realloc made (ADR-0182 D3): wasi-libc's realloc copies a block it cannot grow in place with one memory.copy, one
-   fuel a byte, and the arena's with memcpy, and no builtin sees either: an array grown by push, a name list, a Map table, a
-   JSON output buffer. Charged where the allocator moves a large block, as bulk work, rounded down so a charge never
-   exceeds the work. Debit only, as nothing here can unwind: the next poll is the interpreter's own. The funnel has no
-   context, so every context of the runtime is debited (the runner has one). */
+   fuel a byte, and no builtin sees it: an array grown by push, a name list, a Map table, a JSON output buffer. Charged
+   after a large block was read for and moved, as bulk work, rounded down so a charge never exceeds the work. Debit only,
+   as nothing here can unwind: the next poll is the interpreter's own. The funnel has no context, so every context of the
+   runtime is debited (the runner has one). */
 static no_inline void js_debit_realloc_copy(JSRuntime *rt, size_t copied)
 {
     struct list_head *el;
@@ -10040,18 +10059,19 @@ static no_inline void js_debit_realloc_copy(JSRuntime *rt, size_t copied)
 
 /* The clock read before a realloc that may copy a large block (js_arena_realloc), made when the debit of that copy would use up
    the tick, which is when the debit made after it cannot keep the gap that holds the copy under the ceiling: the read the
-   debit would force then lands before the copy. The funnel has no context, so the runtime's first one is used (the runner has
-   one). A script that is already stopping is not refused again: its unwinding still reallocates. */
-static no_inline bool js_poll_before_copy(JSRuntime *rt, size_t copied)
+   debit would force then lands before the copy. 1 when it read, -1 when the handler stopped the script, 0 when it did not
+   read. The funnel has no context, so the runtime's first one is used (the runner has one). A script that is already
+   stopping is not refused again: its unwinding still reallocates. */
+static no_inline int js_poll_before_copy(JSRuntime *rt, size_t copied)
 {
     JSContext *ctx;
 
     if (rt->heap_refused || list_empty(&rt->context_list))
-        return false;
+        return 0;
     ctx = list_entry(rt->context_list.next, JSContext, link);
     if ((int64_t)copied * JS_POLL_FUEL_COPY / JS_POLL_FUEL_PER_UNIT < ctx->interrupt_counter)
-        return false;
-    return js_poll_leaf(ctx);
+        return 0;
+    return js_poll_leaf(ctx) ? -1 : 1;
 }
 
 /* A Proxy's descriptor trap is script and costs far more than the flag read of any other exotic object, so only it is charged;
@@ -22306,7 +22326,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     op1 = JS_ToPrimitiveFree(ctx, op1, HINT_NONE);
                     if (JS_IsException(op1))
                         goto exception;
-                    op1 = JS_ConcatString(ctx, js_dup(*pv), op1);
+                    /* *pv is held twice here, so this always builds a copy, which the charged entry debits (an out-of-line call, like js_add_slow's) */
+                    op1 = js_concat_string_charged(ctx, js_dup(*pv), op1);
                     if (JS_IsException(op1))
                         goto exception;
                     set_value(ctx, pv, op1);
@@ -50522,7 +50543,7 @@ slow_path:
     for (i = 0; i < argc; i++) {
         if (JS_IsException(r))
             break;
-        r = JS_ConcatString(ctx, r, js_dup(argv[i]));
+        r = js_concat_string_charged(ctx, r, js_dup(argv[i]));
     }
     return r;
 }

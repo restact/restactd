@@ -42,7 +42,7 @@ The URL a client is given is a base URL: a scheme, an authority and, for a serve
 | `acceptedSourceLanguages` | The source media types an upload may name, in `?lang=` on `POST /v1/modules`: always `application/wasm`, plus `text/javascript` and `text/x-python` when their runner is loaded. |
 | `defaultCapabilities` | The baseline world and limits for a verb. |
 
-Each entry in `verbs` has the `route`, and a `verb` descriptor with its `name`, `kind` (function or action), `binding`, `sourceMediaType`, `callGraph` and `capabilities`. The `capabilities` object holds the world, the imported interfaces, the declared limits (`maxComputeUnits`, `maxDurationSeconds`, `maxMemoryBytes`) and `networkAccess`. `produces` and `runsAs` appear when the verb sets them. Owner-sensitive fields are left out of the descriptor.
+Each entry in `verbs` has the `route`, and a `verb` descriptor with its `name`, `kind` (function or action), `binding`, `sourceMediaType`, `callGraph` and `capabilities`. The `capabilities` object holds the world, the imported interfaces, the declared limits (`maxComputeUnits`, `maxDurationSeconds`, `maxMemoryBytes`) and `networkAccess`. A verb the server provides itself, such as one an embedding application registers, is exempt from the memory and compute limits, so its `capabilities` carry `maxDurationSeconds` and omit the other two. `defaultCapabilities` describes the verbs deployed to the server and keeps all three. `produces` and `runsAs` appear when the verb sets them. Owner-sensitive fields are left out of the descriptor.
 
 ## Optional features
 

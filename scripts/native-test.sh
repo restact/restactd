@@ -112,6 +112,14 @@ run_matrix() {  # run_matrix <label> [extra env...]
   body "[$label] the late native answer is restact_code timeout" '"restact_code":"timeout"' -X POST -H "$JA" -d '{"op":"set","sleep_ms":1200}' "$B/v1/late/3:act"
   body "[$label] the late native write did not land" '"title":"old"' -X GET "$B/v1/late/3"
   code "[$label] a native's own error after a swallowed late refusal answers 504" 504 -X POST -H "$JA" -d '{"op":"set_at","sleep_ms":1200,"swallow":true,"err":true}' "$B/v1/late/3:act"
+  # A late result is discarded whatever it is: an error with no refusal behind it is a timeout too, and the same error in time keeps its code.
+  code "[$label] a native's own late error with no refusal answers 504" 504 -X POST -H "$JA" -d '{"op":"set","sleep_ms":1200,"err":true}' "$B/v1/late/3:act"
+  body "[$label] the late error's write did not land" '"title":"old"' -X GET "$B/v1/late/3"
+  code "[$label] the same native error inside its wall keeps its own status" 422 -X POST -H "$JA" -d '{"op":"none","sleep_ms":0,"err":true}' "$B/v1/late/3:act"
+  # A native is exempt from the memory and compute limits, so its descriptor carries the wall alone; an uploaded verb keeps all three.
+  miss "[$label] a native descriptor omits maxComputeUnits" '"maxComputeUnits"' -X GET "$B/v1/sys:objects/meta"
+  miss "[$label] a native descriptor omits maxMemoryBytes" '"maxMemoryBytes"' -X GET "$B/v1/sys:objects/meta"
+  body "[$label] a native descriptor keeps maxDurationSeconds" '"maxDurationSeconds"' -X GET "$B/v1/sys:objects/meta"
   # Phase 4: the native verb negotiates its Content-Type on Accept. (In-process only —
   # the request context does not cross to an isolation worker; there it falls back to
   # the default JSON, which is still a valid Content-Type, so assert negotiation only

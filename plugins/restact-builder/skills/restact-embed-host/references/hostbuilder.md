@@ -60,7 +60,7 @@ HostBuilder::new() -> Self                        // Default; cheap to Clone (ha
 ## Native verbs
 
 ```rust
-NativeVerbSpec::new(kind: VerbKind, policy: Policy) -> NativeVerbSpec  // no grants, default limits; limits.wall_clock_ms (default 2 s) is the verb's wall, enforced: after it, set_at/set_value_at/set_subject_at, remove_at, publish, compose and block_on are refused with timeout (bound set/set_value/set_subject/remove still return Ok and are dropped with the buffer at the verdict), and a handler returning after it answers 504 and commits nothing
+NativeVerbSpec::new(kind: VerbKind, policy: Policy) -> NativeVerbSpec  // no grants, default limits; limits.wall_clock_ms (default 2 s) is the verb's wall, enforced: after it, set_at/set_value_at/set_subject_at, remove_at, publish, compose and block_on are refused with timeout (bound set/set_value/set_subject/remove still return Ok and are dropped with the buffer at the verdict), and a handler returning after it, with a success or an error, answers 504 and commits nothing; a native is exempt from the memory and compute limits, so its descriptor carries maxDurationSeconds and omits maxComputeUnits and maxMemoryBytes
 // then set any of the public fields:
 //   kind, limits, imports, allowed_calls, policy,
 //   granted_compose, granted_data, granted_event,

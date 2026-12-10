@@ -50,6 +50,11 @@ part is reduced to what is left, and says so in its header.
 | 0037, 0038, 0043, 0050-0053, 0060-0074, 0086-0093 | Fork fixes for memory-limit and parser failures. | Carried (0038 and 0060 rebased by hand). |
 | 0039 | Throw out of memory when a bytecode atom cannot be allocated. | Ours; in neither quickjs-ng nor the fork. |
 | 0101 | Free the value `drop()` skips from a built-in iterator. | Ours; upstream leaks it. |
+| 0104 | An uncatchable error passes through every builtin that catches an error and goes on: the Promise constructor, `Promise.try` and the combinators, the thenable job, the async-from-sync iterator, a typed-array define, an iterator close, `using` and disposable-stack disposal, `import()` and `Error.prepareStackTrace`. | Ours; upstream's handlers turn the error into a rejection, a `false` or a value (ADR-0179 D9). |
+| 0105 | Fixed work charged where it is done, part 1: the compiler's entry and each function it builds, the pattern compiler and the backtrace. | Ours (ADR-0182, "Charging fixed work" below). |
+| 0106 | Fixed work, part 2: a double's text, text to number, the own-property name list, property descriptors, the promise capability, `bind`, dates, typed-array and buffer construction, the Map and Set constructors, the Set methods and the error constructor. | Ours. |
+| 0107 | Fixed work, part 3: array spread, object copy, string concatenation (a rope node, an append in place, a flat build and its widening copy) and the key strings `JSON.stringify` releases. | Ours. |
+| 0108 | A comparison of two strings over 32 characters runs in chunks of 65,536 characters, looks at the tick between them and, when the handler asks to stop, stops the script the way a refused allocation does. | Ours (ADR-0179 D9). |
 
 0065 fails a compile that leaves any exception pending, not only an uncatchable one, so a compile that left a plain value pending cannot succeed. An exception an embedder left pending on entry fails the compile too, which is the safe side; upstream's `api-test.c` leaves one once, and `tests/upstream-overrides/0003-raw-context-takes-its-pending-exception.patch` takes it first.
 Numbers are final at merge, and gaps stay. 0095 (restactd#1578) is not in the series.
@@ -83,6 +88,43 @@ None of the fixes in 0086 to 0093 is in the base.
 Patch 0099 charges what `JSON.stringify` spends: the call itself (7,200 fuel), and the quoting of every string and key it writes,
 which it now writes straight into the output buffer in chunks of 256 characters; the buffer's growth for a long output is a realloc
 whose copy is charged after it, and a growth that widens it converts it in place in charged pieces.
+
+## Charging fixed work
+
+Some work is done whatever the size of the input: compiling, building a backtrace, formatting a number, making a name list. A loop of one
+such call on a tiny input is charged only the interpreter's two or three units an iteration, so the fixed work is charged where it is done
+(ADR-0182, Amendment of 2026-12-09). Two helpers do it, and both only debit the counter and poll nothing, so no function gains an exit
+path and an error being built is never replaced by an interrupt:
+
+- `js_debit_fixed_work(ctx, fuel)` takes fuel, charges nothing under `JS_POLL_FUEL_MIN` (450) and rounds the rest up to a whole unit.
+- `js_debit_fixed_units(ctx, units)` takes units, for work of 400 to 800 fuel that the first would skip or round up.
+
+A unit of fixed work is 400 fuel (`JS_POLL_FUEL_PER_FIXED_UNIT`), half the bulk rate: the call around the work (its arguments, the free of
+its result, the loop) is charged only by the interpreter's polls, and at 400 a loop stays under the 10M ceiling when the charged work is
+40% of an iteration or more. A charge is at most one tick and follows the function's early exits, so it never exceeds the work done. It
+is made at the end of its site, after the work and after the error the site builds, never at entry: a debit at entry makes the next poll
+land inside the site's own error path. No charge sits in the body of `JS_CallInternal`.
+
+Each constant is at or under the least fuel its work costs on the runner build, measured as the marginal fuel of a call (the fuel of 60
+calls less 20 in a loop, less the same for a control that does not do the work). Because the helper rounds up, a fixed constant is the
+largest multiple of 400 that leaves a unit below the measure. Every constant has a cell that holds the loop over the floor of 3.5M fuel
+between reads (`work_floor_cases` in `host/tests/js_runner_builtin_deadline.rs`), so a charge above its work shows as a gap under the
+floor. The sites and their cells are rows of [POLL-INVENTORY.md](POLL-INVENTORY.md).
+
+## The cost differential
+
+`make quickjs-differential` (`scripts/quickjs-differential.sh`, `scripts/quickjs-differential-gate.sh`) runs the pristine and the patched
+runner on the cost corpus and gates each row. Interpreter-only code must cost the same fuel to within 0.001% (the controls), a `for-of`
+over a builtin iterator at most 0% (budget 1%), and a patched builtin at most 2% more: 2.5% on a 16-element input, where fixed per-call
+work dominates, and 3% for string comparison, short-needle search and a global regexp replace with an empty replacement. The rows the
+gate script names carry their own limit (each approved in ADR-0182's Approval). A row is gated on the overhead of the per-side medians over
+eight heap offsets, not on one layout: QuickJS hashes heap addresses (the shape hash mixes in the prototype pointer, a Map or Set key
+hashes its object pointer), so one layout moves a row's fuel, and the overhead, by 1 to 1.5 points with no change to the code. The script
+builds both runners at each offset (0 to 112 bytes in steps of 16, a zero-initialised array appended to the same `quickjs.c` in both, so
+the pad moves the `.bss` after it and the heap start), takes each side's median fuel over the offsets and gates patched minus pristine over
+pristine. The two sides at one offset are uncorrelated, so they are not paired, and the offsets stay contiguous because pristine costs more
+at odd multiples of 16 than at even ones. `QUICKJS_DIFF_OFFSETS` sets the list, a control must match at every offset, and the correctness
+corpus runs once per runner.
 
 ## The check
 

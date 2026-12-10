@@ -12,7 +12,8 @@ use crate::policy::{Policy, Subject};
 use crate::store::{self, Attrs};
 use crate::wasm_exec::{DeployError, DeployOptions, VerbKind};
 use crate::write_rules::{
-    canonical_call_entry, check_description_len, check_members, check_produces_len, check_produces_media, Refusal, WriteRules,
+    canonical_call_entry, check_description_len, check_members, check_presentation_kind, check_produces_len, check_produces_media, Refusal,
+    WriteRules,
 };
 use crate::AppState;
 use serde_json::{Map, Value};
@@ -500,6 +501,7 @@ fn plan_verb(rules: &WriteRules, root: &Root, f: &Fields, optional: bool, seen: 
         check_produces_len(Some(p), route).map_err(refusal)?;
         check_produces_media(p, route).map_err(refusal)?;
     }
+    check_presentation_kind(kind, produces, &[], route).map_err(refusal)?;
     let description = f.str("description")?;
     if let Some(d) = description {
         check_description_len(d, route).map_err(refusal)?;
@@ -1151,6 +1153,22 @@ mod tests {
     fn a_refused_entry_names_its_directory_index_and_route() {
         let e = refused_entry(json!({ "verb": "named:x", "module": "absent.js" }));
         assert!(e.contains("entry 0") && e.contains("named:x") && e.contains("absent.js"), "{e}");
+    }
+
+    /// restact#279: only a function may answer with the presentation media type, and a verb entry with no `kind`
+    /// is an action.
+    #[test]
+    fn a_ui_producing_action_is_refused_naming_produces() {
+        for ui in ["application/vnd.restact.ui+json", "Application/Vnd.Restact.UI+JSON; charset=utf-8"] {
+            for e in [
+                json!({ "verb": "p:v", "module": "ok.js", "produces": ui }),
+                json!({ "verb": "p:v", "module": "ok.js", "kind": "action", "produces": ui }),
+            ] {
+                let got = refused_entry(e.clone());
+                assert!(got.contains("produces") && got.contains("kind=function"), "{e}: {got}");
+            }
+            assert!(entry_plans(json!({ "verb": "p:v", "module": "ok.js", "kind": "function", "produces": ui })), "{ui}");
+        }
     }
 
     #[test]
