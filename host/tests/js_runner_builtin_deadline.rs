@@ -377,6 +377,19 @@ hot_setup_cases! {
     typedarray_to_sorted_float64_10k_in_a_loop => "var u = new Float64Array(10000); for (var i = 0; i < u.length; i++) u[i] = Math.sin(i);", "for (;;) { u.toSorted(); }";
 }
 
+// String copies: String.prototype.concat (a same-width copy, a widening copy and a copy of long operands), the HTML methods'
+// attribute and receiver copies, Error.prototype.toString's copy of a long name, and a join of many short strings.
+hot_setup_cases! {
+    string_concat_method_2000_characters_in_a_loop => "var a = 'a'.repeat(2000);", "for (;;) { a.concat('b'); }";
+    string_concat_method_widening_in_a_loop => "var a = 'a'.repeat(8192), w = String.fromCharCode(256);", "for (;;) { a.concat(w); }";
+    string_concat_method_long_operands_in_a_loop => "var a = 'a'.repeat(1 << 22), b = 'b'.repeat(1 << 22);", "for (;;) { a.concat(b, b); }";
+    string_html_method_long_attribute_in_a_loop => "var v = 'a\"'.repeat(1 << 18);", "for (;;) { 'x'.anchor(v); }";
+    string_html_method_long_receiver_in_a_loop => "var s = 'a'.repeat(1 << 23);", "for (;;) { s.bold(); }";
+    array_of_500k_strings_built_by_push_then_joined => "var a = []; for (var i = 0; i < 500000; i++) a.push('abcd');", "for (;;) { a.join(); }";
+    error_to_string_long_name_and_message_in_a_loop => "var e = new Error('m'.repeat(1 << 17)); e.name = 'n'.repeat(1 << 17);", "for (;;) { e.toString(); }";
+    error_to_string_huge_name_in_a_loop => "var e = new Error('m'); e.name = 'n'.repeat(1 << 23);", "for (;;) { e.toString(); }";
+}
+
 // A long run of digits read as a number: past the digits that make the value, js_atod only counts them, about 56 fuel a
 // digit with nothing charged or polled, so a 1M-digit text was one 56M-fuel read.
 hot_setup_cases! {

@@ -5534,6 +5534,8 @@ JSValue JS_NewStringUTF16(JSContext *ctx, const uint16_t *buf, size_t len)
     return JS_MKPTR(JS_TAG_STRING, str);
 }
 
+static inline int string_buffer_concat_poll(JSContext *ctx, StringBuffer *b, JSString *p, int len);
+
 static JSValue JS_ConcatString3(JSContext *ctx, const char *str1,
                                 JSValue str2, const char *str3)
 {
@@ -5554,7 +5556,11 @@ static JSValue JS_ConcatString3(JSContext *ctx, const char *str1,
         goto fail;
 
     string_buffer_write8(b, (const uint8_t *)str1, len1);
-    string_buffer_concat(b, p, 0, p->len);
+    /* a long name (Error.prototype.toString's) is copied a piece at a time, charged and polled */
+    if (string_buffer_concat_poll(ctx, b, p, p->len)) {
+        string_buffer_free(b);
+        goto fail;
+    }
     string_buffer_write8(b, (const uint8_t *)str3, len3);
 
     JS_FreeValue(ctx, str2);
@@ -9814,6 +9820,8 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
 #define JS_POLL_UTF32_COMPARE_UNITS 256 /* a chunk of the comparison, about 30 fuel a character */
 #define JS_POLL_UTF32_UNITS      512 /* a chunk of the conversion, about 50 fuel a character */
 #define JS_POLL_ATOF_CHUNK      2048 /* characters of a number's text scanned or copied per poll */
+#define JS_POLL_HTML_ATTR_CHUNK 4096 /* characters of an HTML method's attribute value per poll */
+#define JS_POLL_FUEL_HTML_ATTR    80 /* a character of the attribute value copied: 83 measured wide, 84 narrow */
 #define JS_POLL_FUEL_ATOD_DIGIT   32 /* js_atod, a digit it only counts: 36 a leading zero measured, 56 a digit past the value */
 #define JS_POLL_FUEL_SPACE        20 /* a byte of white space skipped before or after a number's text: 23.8 measured for ' ' */
 #define JS_POLL_ATOF_SCAN_UNITS  256 /* a chunk of the scan, about 30 fuel a character */
@@ -50485,6 +50493,7 @@ static JSValue js_string_concat(JSContext *ctx, JSValueConst this_val,
     uint32_t n;
     JSValue r;
     char *d;
+    StringBuffer b_s, *b = &b_s;
 
     if (JS_TAG_STRING != JS_VALUE_GET_TAG(this_val))
         goto slow_path;
@@ -50504,6 +50513,19 @@ static JSValue js_string_concat(JSContext *ctx, JSValueConst this_val,
     p = JS_VALUE_GET_STRING(this_val);
     if (p->len == len)
         return js_dup(this_val);
+    if (unlikely(len > (JS_INTERRUPT_POLL_INTERVAL << JS_POLL_WIDE_CHARS_SHIFT))) {
+        /* a long result is copied a piece at a time, each charged and polled (JS_POLL_COPY_CHUNK's length) */
+        if (string_buffer_init2(ctx, b, len, is_wide_char))
+            return JS_EXCEPTION;
+        if (string_buffer_concat_poll(ctx, b, p, p->len))
+            goto fail;
+        for (i = 0; i < argc; i++) {
+            p = JS_VALUE_GET_STRING(argv[i]);
+            if (string_buffer_concat_poll(ctx, b, p, p->len))
+                goto fail;
+        }
+        return string_buffer_end(b);
+    }
     q = js_alloc_string(ctx, len, is_wide_char);
     if (!q)
         return JS_EXCEPTION;
@@ -50519,7 +50541,16 @@ static JSValue js_string_concat(JSContext *ctx, JSValueConst this_val,
     }
     if (!is_wide_char)
         *d = '\0';
+    /* the bytes copied, as the + operator charges them; under a unit's worth is left to the call's own charge */
+    if ((len << is_wide_char) >= JS_POLL_FUEL_PER_FIXED_UNIT &&
+        js_poll_interrupts_n(ctx, (len << is_wide_char) * JS_POLL_FUEL_CONCAT_COPY / JS_POLL_FUEL_PER_FIXED_UNIT)) {
+        js_free_string(ctx->rt, q);
+        return JS_EXCEPTION;
+    }
     return JS_MKPTR(JS_TAG_STRING, q);
+fail:
+    string_buffer_free(b);
+    return JS_EXCEPTION;
 slow_path:
     r = JS_ToStringCheckObject(ctx, this_val);
     for (i = 0; i < argc; i++) {
@@ -52428,12 +52459,22 @@ static JSValue js_string_CreateHTML(JSContext *ctx, JSValueConst this_val,
             return JS_EXCEPTION;
         }
         p = JS_VALUE_GET_STRING(value);
-        for (i = 0; i < p->len; i++) {
-            int c = string_get(p, i);
-            if (c == '"') {
-                string_buffer_puts8(b, "&quot;");
-            } else {
-                string_buffer_putc16(b, c);
+        /* a window of characters at a time, each charged after it and polled */
+        for (i = 0; i < p->len; ) {
+            int start = i, end = min_int(p->len, i + JS_POLL_HTML_ATTR_CHUNK);
+            for (; i < end; i++) {
+                int c = string_get(p, i);
+                if (c == '"') {
+                    string_buffer_puts8(b, "&quot;");
+                } else {
+                    string_buffer_putc16(b, c);
+                }
+            }
+            if (js_poll_interrupts_n(ctx, (int64_t)(end - start) * JS_POLL_FUEL_HTML_ATTR / JS_POLL_FUEL_PER_FIXED_UNIT)) {
+                JS_FreeValue(ctx, value);
+                JS_FreeValue(ctx, str);
+                string_buffer_free(b);
+                return JS_EXCEPTION;
             }
         }
         JS_FreeValue(ctx, value);
@@ -52441,7 +52482,18 @@ static JSValue js_string_CreateHTML(JSContext *ctx, JSValueConst this_val,
     }
     // return r + ">" + str + "</" + tag + ">";
     string_buffer_putc8(b, '>');
-    string_buffer_concat_value_free(b, str);
+    if (JS_VALUE_GET_TAG(str) == JS_TAG_STRING) {
+        /* a long receiver is copied a piece at a time, charged and polled */
+        p = JS_VALUE_GET_STRING(str);
+        if (string_buffer_concat_poll(ctx, b, p, p->len)) {
+            JS_FreeValue(ctx, str);
+            string_buffer_free(b);
+            return JS_EXCEPTION;
+        }
+        JS_FreeValue(ctx, str);
+    } else {
+        string_buffer_concat_value_free(b, str);
+    }
     string_buffer_puts8(b, "</");
     string_buffer_puts8(b, defs[magic].tag);
     string_buffer_putc8(b, '>');
