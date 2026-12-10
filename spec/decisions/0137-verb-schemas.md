@@ -288,7 +288,7 @@ headers and a body, so its result is not the body alone.
 
 - **The token.** `verb-schemas` is unconditional, like `typed-values` and `verb-history`.
 - **No off-switch.** With no schemas declared, every document is byte-identical to today.
-- **An absent host may refuse or ignore the parameters** (the 2026-12-09 amendment, D1, says the draft has a host refuse a parameter it does not recognize). So the clients gate before sending:
+- **A host without the token refuses the parameters as unrecognized** (the draft's rule; the 2026-12-09 amendment, D1). So the clients gate before sending:
   `restact deploy` exits 3, and the bridge refuses.
 - **No `501` case.** There is no capability to answer `501` for.
 - **Conformance.** `OPT/VERB-SCHEMAS-01` covers the round trip, the code-only preservation and the

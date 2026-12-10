@@ -1003,9 +1003,13 @@ pub(crate) async fn upload_module(
             Err(resp) => return resp,
         };
         // A parameter the typed extractor cannot read (a number that is not one, invalid UTF-8, no `verb`)
-        // is a Problem Details `invalid-input` naming it, after authentication.
+        // is a Problem Details `invalid-input` naming it, after authentication. An anonymous caller on an
+        // authenticated host gets the M3 401 first, so no parameter name is echoed to it.
         let mut p = match query {
             Ok(p) => p,
+            Err(_) if principal.is_anonymous() && state.auth_configured() => {
+                return problem(StatusCode::UNAUTHORIZED, "unauthorized", "authentication required to deploy on this server".into(), "");
+            }
             Err(rej) => return unreadable_param_problem(raw_query.0.as_deref(), &rej, &state),
         };
         // `a/:x` names the route `a:x`; the canonical spelling is what every check and the store see.
