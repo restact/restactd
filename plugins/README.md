@@ -210,7 +210,7 @@ gh release download nightly-20261112 -R restact/restactd \
 sha256sum -c --ignore-missing checksums.txt
 ```
 
-Nothing prunes them: the 90-day pruning ran only as part of publishing a new nightly.
+Nothing prunes them: the 90-day pruning is part of publishing a new nightly.
 
 ## Repo development
 
