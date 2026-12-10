@@ -97,6 +97,8 @@ fn http() -> ureq::Agent {
     ureq::Agent::config_builder().http_status_as_error(false).proxy(None).build().into()
 }
 
+#[path = "common/drained.rs"]
+mod drained;
 #[path = "common/site_pin.rs"]
 mod site_pin;
 
@@ -186,6 +188,8 @@ macro_rules! require_js_runner {
 
 #[path = "support/bound_port.rs"]
 mod bound_port;
+#[path = "common/shared_compile_cache.rs"]
+mod shared_compile_cache;
 use bound_port::wait_for_bound_port;
 
 fn strip_telemetry_env(cmd: &mut Command) {
@@ -214,6 +218,7 @@ struct HostProc {
     child: Child,
     base: String,
     log: Arc<Mutex<Vec<u8>>>,
+    stderr_reader: Option<std::thread::JoinHandle<()>>,
     data: tempfile::TempDir,
 }
 
@@ -232,6 +237,7 @@ impl HostProc {
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
+        let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
         let mut child = cmd.spawn().expect("spawn restactd");
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
@@ -247,18 +253,7 @@ impl HostProc {
                 }
             }
         });
-        let log = Arc::new(Mutex::new(Vec::new()));
-        let log2 = log.clone();
-        std::thread::spawn(move || {
-            let mut stderr = stderr;
-            let mut buf = [0u8; 8192];
-            loop {
-                match stderr.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => log2.lock().expect("log mutex").extend_from_slice(&buf[..n]),
-                }
-            }
-        });
+        let (log, stderr_reader) = drained::spawn_reader(stderr);
         // I-4: read the OS-chosen port off the boot line instead of
         // reserve-and-dropping one before spawn.
         let port = wait_for_bound_port(&mut child, &stdout_log, &log, Duration::from_secs(30));
@@ -278,12 +273,23 @@ impl HostProc {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+        warm.warmed(&String::from_utf8_lossy(&stdout_log.lock().expect("log mutex")));
         Self {
             child,
             base,
             log,
+            stderr_reader,
             data,
         }
+    }
+
+    /// Stop the host and read its stderr to EOF. EOF follows every line the host wrote, which is
+    /// the marker a check that a line is absent needs: the reader thread cannot be behind it.
+    fn stopped_stderr(&mut self) -> String {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        drained::finish(&mut self.stderr_reader, &self.log, "stderr");
+        self.stderr_text()
     }
 
     fn stderr_text(&self) -> String {
@@ -664,7 +670,7 @@ fn assert_json_line(
 ) {
     let mut found = None;
     for line in stderr.lines() {
-        if line.starts_with("telemetry:") || line.starts_with("warning: could not bootstrap demo") {
+        if line.starts_with("telemetry:") {
             continue;
         }
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
@@ -844,7 +850,7 @@ fn b6c1_json_format_durable_persist_failure_is_a_warn_event_on_restact_events() 
     // fixed prefix + target/level, not the OS-supplied suffix.
     let mut found = None;
     for line in stderr.lines() {
-        if line.starts_with("telemetry:") || line.starts_with("warning: could not bootstrap demo") {
+        if line.starts_with("telemetry:") {
             continue;
         }
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
@@ -876,18 +882,15 @@ fn b6c1_json_format_durable_persist_failure_is_a_warn_event_on_restact_events() 
 /// line (WARN, per the 2026-09-22 refinement above) once it is a real
 /// `tracing` event.
 ///
-/// m-4: the absence pin alone can pass VACUOUSLY under load
-/// if no tick ever actually reaches the quota check inside `fire` in the
-/// 2500ms window. `fire_due_schedules` advances and PERSISTS
-/// `last_fired_unix` to `now` (via `claim_schedule`) BEFORE calling `fire`,
-/// which is where the quota check runs — so a `GET` showing `lastFiredAt`
-/// advanced past its creation-time value is positive proof a tick reached
-/// (and, since the quota line stays absent, was swallowed by) that check,
-/// pairing the absence with a same-run presence observation.
+/// The absence alone could pass vacuously if no firing reached the quota
+/// check, so the test first waits, with a deadline rather than a fixed sleep,
+/// until the schedule records a `quota` skip. `fire` logs the line before
+/// that outcome is stored, so by then the line would already be on stderr if
+/// the filter let it through.
 #[test]
 fn b6c1_restact_log_error_hides_the_warn_level_quota_line() {
     let runner = require_js_runner!();
-    let host = HostProc::start(
+    let mut host = HostProc::start(
         &runner,
         &[
             ("RESTACT_QUOTA_CALLS", "1"),
@@ -909,32 +912,29 @@ fn b6c1_restact_log_error_hides_the_warn_level_quota_line() {
     );
     assert_eq!(status, 201);
     let id = id.expect("Location header must carry the schedule id");
-    let before = host.get_json(&format!("/v1/schedules/{id}"));
-    let before_last_fired = before["lastFiredAt"].as_u64();
 
-    // Wait past two ~1s ticks (the window the byte-identical sibling test
-    // proved is enough to observe the line under the default filter), then
-    // assert it is ABSENT.
-    std::thread::sleep(Duration::from_millis(2500));
-    let stderr = host.stderr_text();
+    // The first firing lands up to ~2 s after the create (due at the next whole
+    // second, swept once a second), later on a loaded runner.
+    let path = format!("/v1/schedules/{id}");
+    let end = Instant::now() + Duration::from_secs(15);
+    loop {
+        let v = host.get_json(&path);
+        if v["lastOutcome"] == "skipped" && v["lastError"]["code"] == "quota" {
+            break;
+        }
+        assert!(
+            Instant::now() < end,
+            "no firing recorded a quota skip within 15 s, so the absence below would prove nothing: {v}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let stderr = host.stopped_stderr();
     assert!(
         !stderr.contains("not fired: registrant 'anonymous' over quota"),
         "RESTACT_LOG=error must hide the WARN-level quota-exceeded line via a live EnvFilter; \
          full stderr:\n{stderr}"
     );
 
-    // Positive proof (m-4): a tick actually claimed and ran `fire` (reaching
-    // the quota check the absence above relies on), not merely that the
-    // schedule timer never ticked at all in this run.
-    let after = host.get_json(&format!("/v1/schedules/{id}"));
-    let after_last_fired = after["lastFiredAt"].as_u64();
-    assert!(
-        after_last_fired.is_some() && after_last_fired > before_last_fired,
-        "lastFiredAt must ADVANCE across the wait (before={before_last_fired:?}, \
-         after={after_last_fired:?}) — proof that a schedule tick claimed and called `fire`, \
-         which is where the quota check that must be skipping (and logging) actually runs; \
-         otherwise the absence assertion above could pass vacuously because no tick ran at all"
-    );
 }
 
 /// The positive control: `RESTACT_LOG=error` must NOT hide the firing-failed
@@ -994,7 +994,7 @@ fn b6c1_restact_log_error_hides_the_warn_level_durable_persist_line() {
         return;
     }
     let runner = require_js_runner!();
-    let host = HostProc::start(
+    let mut host = HostProc::start(
         &runner,
         &[("RESTACT_DURABLE_EVENTS", "1"), ("RESTACT_LOG", "error")],
     );
@@ -1010,10 +1010,10 @@ fn b6c1_restact_log_error_hides_the_warn_level_durable_persist_line() {
     host.settle();
     let state_dir = host.data.path().join("store").join("state");
     let _guard = ChmodRestoreGuard::lock_down(&state_dir);
+    // The persist runs inside the publish, before the response, so a line it logged is in the pipe by now.
     assert_eq!(host.post_route("b6c1de:pub", ""), 200);
-    std::thread::sleep(Duration::from_millis(500));
     drop(_guard);
-    let stderr = host.stderr_text();
+    let stderr = host.stopped_stderr();
     assert!(
         !stderr.contains("durable event log persist failed"),
         "RESTACT_LOG=error must hide the WARN-level durable-persist line too; full stderr:\n{stderr}"

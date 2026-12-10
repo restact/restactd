@@ -252,6 +252,16 @@ async fn c1153_anonymous_gets_401_before_the_parameter_check_pin() {
     assert!(!r.text.contains("frobnicate"), "the 401 does not echo the unknown name: {}", r.text);
 }
 
+/// The same order when the typed extractor refuses the query (a number that is not one): still 401, no echo.
+#[tokio::test(flavor = "multi_thread")]
+async fn c1153_anonymous_gets_401_before_an_unreadable_parameter_is_read_pin() {
+    let st = auth_state(backends().remove(0).store.clone());
+    let route = format!("{}:probe", uniq("s1153"));
+    let r = deploy(&st, None, &format!("verb={route}&frobnicate=1&fuel=x")).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.text);
+    assert!(!r.text.contains("frobnicate"), "the 401 does not echo the unknown name: {}", r.text);
+}
+
 /// On an open host (no auth configured) the rule is the same.
 #[tokio::test(flavor = "multi_thread")]
 async fn c1153_open_host_refuses_too() {
@@ -354,7 +364,7 @@ async fn the_grant_parameters_take_allow_or_deny_and_nothing_else() {
         for (param, field) in [("object", "granted_data"), ("compose", "granted_compose"), ("event", "granted_event"), ("llm", "granted_llm")] {
             for (ok, want) in [("allow", true), ("deny", false)] {
                 let route = format!("{}:strictok", uniq("s1351"));
-                // A grant is recorded only for a capability the component declares.
+                // The component declares the capability, so the declared grant is also the effective one.
                 let component = crate::tests::link_at_deploy_tests::verb_component(&format!(r#"(import "rest-act:plugin/{param}@0.1.0" (instance))"#));
                 // `llm` is deployable only on a host configured for mediated egress.
                 let llm_host = (param == "llm").then(|| egress_state(be.store.clone()));

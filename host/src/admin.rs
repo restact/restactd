@@ -4,8 +4,8 @@
 //! the process" — without restarting. The handler wipes everything tenants have
 //! accumulated (deployments + blobs, object state, registrations, event rings +
 //! durable log, quota tallies, idempotency cache, operations table, script
-//! runtimes/caches) and then re-runs the SAME idempotent startup bootstrap, so
-//! the host lands exactly on its post-bootstrap baseline. Deliberate survivors
+//! runtimes/caches) and then re-runs the SAME idempotent startup wiring (runners, then the seeds), so
+//! the host lands exactly on its post-boot baseline. Deliberate survivors
 //! (the event `seq` counter, op counter, content-addressed compile caches,
 //! per-key lock map) are documented on [`EventBus::reset`] and
 //! [`WasmtimeExecutor::reset`] — and in the ADR.
@@ -27,10 +27,15 @@ use crate::{authenticate_in_span, deny_anonymous_mutation};
 
 const ROUTE: &str = "/admin/reset";
 
-/// How long the quiesce waits for in-flight wasm to drain before wiping anyway.
-/// Best-effort: reset is a demo/operator tool, not crash-consistent (ADR-0047
-/// records the residual races).
+/// How long the quiesce waits for in-flight wasm to drain before the reset refuses (ADR-0047).
 const QUIESCE_TIMEOUT_SECS: u64 = 10;
+
+/// A refusal that precedes every wipe: `503 unavailable`, safe to retry.
+fn unavailable(detail: &str) -> Response {
+    let mut resp = problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", detail.into(), ROUTE);
+    resp.headers_mut().insert(axum::http::header::RETRY_AFTER, axum::http::HeaderValue::from_static("1"));
+    resp
+}
 
 /// Route-level off-gate: off -> 404 for every method, so a stray verb never reveals the route.
 pub(crate) async fn off_gate(
@@ -45,7 +50,7 @@ pub(crate) async fn off_gate(
 }
 
 fn not_configured() -> Response {
-    crate::site::not_found_response(ROUTE)
+    crate::http_util::not_found_response(ROUTE)
 }
 
 pub(crate) async fn admin_reset(
@@ -102,19 +107,30 @@ pub(crate) async fn admin_reset(
     let st = state.clone();
     let task = tokio::spawn(async move {
         let _guard = guard;
-        // Best-effort quiesce: hold the entire wasm in-flight budget so running
-        // invocations drain before the wipe (new ones 404 the moment the registry
-        // clears). Skipped when the cap is unbounded; a timeout proceeds anyway.
-        let _permits = if st.wasm_permits > 0 {
-            tokio::time::timeout(
-                std::time::Duration::from_secs(QUIESCE_TIMEOUT_SECS),
-                st.wasm_limiter.clone().acquire_many_owned(st.wasm_permits as u32),
-            )
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-        } else {
-            None
+        // Hold the whole wasm in-flight budget before the wipe, or a deploy could claim a built-in's
+        // route before the reseed registers it; a reset that cannot quiesce changes nothing (ADR-0047).
+        if st.wasm_permits == 0 {
+            return Err(unavailable(
+                "the wasm in-flight cap is unbounded (RESTACT_MAX_WASM_INFLIGHT=0), so the reset cannot quiesce running invocations; the reset changed nothing",
+            ));
+        }
+        let Ok(budget) = u32::try_from(st.wasm_permits) else {
+            return Err(unavailable(
+                "the wasm in-flight cap (RESTACT_MAX_WASM_INFLIGHT) is above 4294967295, more than the reset can hold to quiesce running invocations; the reset changed nothing",
+            ));
+        };
+        let _permits = match tokio::time::timeout(
+            std::time::Duration::from_secs(QUIESCE_TIMEOUT_SECS),
+            st.wasm_limiter.clone().acquire_many_owned(budget),
+        )
+        .await
+        {
+            Ok(Ok(p)) => p,
+            _ => {
+                return Err(unavailable(
+                    "running invocations did not finish in time; the reset changed nothing; run it again",
+                ))
+            }
         };
         // ADR-0164 D4: a priority lease on the compile scheduler, taken after the quiesce and before the
         // first wipe, so a refusal changes nothing. It waits for a running compile, at most one backstop;
@@ -122,18 +138,31 @@ pub(crate) async fn admin_reset(
         let lease = match st.exec.compile_scheduler() {
             Some(sched) => match sched.acquire_priority().await {
                 Some(l) => Some(l),
-                None => {
-                    let mut resp = problem(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "unavailable",
-                        "the host is busy compiling; the reset changed nothing; run it again".into(),
-                        ROUTE,
-                    );
-                    resp.headers_mut().insert(axum::http::header::RETRY_AFTER, axum::http::HeaderValue::from_static("1"));
-                    return Err(resp);
-                }
+                None => return Err(unavailable("the host is busy compiling; the reset changed nothing; run it again")),
             },
             None => None,
+        };
+        // The seed plan is made before anything is wiped (ADR-0193 D6): a manifest that no longer plans refuses the
+        // reset with the store untouched. The reads are synchronous, so off the reactor too.
+        let st_plan = st.clone();
+        let plan = match tokio::task::spawn_blocking(move || crate::seed::plan_from_env(&st_plan)).await {
+            Ok(Ok(plan)) => plan,
+            Ok(Err(e)) => {
+                return Err(problem(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal",
+                    format!("the reset changed nothing; the seed plan was refused: {e}"),
+                    ROUTE,
+                ))
+            }
+            Err(join) => {
+                return Err(problem(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal",
+                    format!("the reset changed nothing; {}", crate::http_util::task_failed!(crate::telemetry::facade::TARGET_MGMT, "seed plan", ROUTE, join)),
+                    ROUTE,
+                ))
+            }
         };
         // The wipe + reseed do synchronous store I/O — run them off the reactor.
         let st2 = st.clone();
@@ -150,10 +179,11 @@ pub(crate) async fn admin_reset(
         match wiped {
             // A partial wipe is possible here; the operator retries or restarts.
             Ok(Err(e)) => {
+                tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "reset failed: {e:?}");
                 return Err(problem(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "internal",
-                    format!("reset failed: {e:?}"),
+                    "the reset could not be completed".to_string(),
                     ROUTE,
                 ))
             }
@@ -161,7 +191,7 @@ pub(crate) async fn admin_reset(
                 return Err(problem(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "internal",
-                    format!("reset task failed: {join}"),
+                    crate::http_util::task_failed!(crate::telemetry::facade::TARGET_MGMT, "reset", ROUTE, join).to_string(),
                     ROUTE,
                 ))
             }
@@ -171,27 +201,29 @@ pub(crate) async fn admin_reset(
         // attacker-influenced; entries vanishing mid-flight is already tolerated by
         // their consumers). The op COUNTER survives so async op ids stay unique.
         st.shared.reset();
-        // Reseed: the exact startup sequence (idempotent, best-effort).
+        // Reseed: the startup sequence on the plan made above. The runners register before the seeds apply, so a
+        // required seed that fails answers 500 with the host serving its tiers (ADR-0193 D6).
         // The lease and the quiesce permits stay held until the reseed returns: the builtins compile
         // outside the scheduler's queue, so the lease is what keeps a request's compile from sharing the
         // box with them, and the permits keep a verb from running against a half-seeded registry.
         let st3 = st.clone();
-        tokio::task::spawn_blocking(move || {
+        let seeded = tokio::task::spawn_blocking(move || {
             let turn = match lease {
                 Some(l) => crate::bootstrap::CompileTurn::Reseed(l),
                 None => crate::bootstrap::CompileTurn::Boot,
             };
-            crate::bootstrap::bootstrap_all(&st3, turn)
+            crate::bootstrap::bootstrap_with(&st3, turn, plan)
         })
         .await
         .map_err(|join| {
             problem(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal",
-                format!("post-reset bootstrap task failed: {join}"),
+                crate::http_util::task_failed!(crate::telemetry::facade::TARGET_MGMT, "post-reset bootstrap", ROUTE, join).to_string(),
                 ROUTE,
             )
-        })
+        })?;
+        seeded.map_err(|e| problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("store reset; seeding failed: {e}"), ROUTE))
     });
     match task.await {
         Ok(Ok(())) => {}
@@ -200,7 +232,7 @@ pub(crate) async fn admin_reset(
             return problem(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal",
-                format!("reset task failed: {join}"),
+                crate::http_util::task_failed!(crate::telemetry::facade::TARGET_MGMT, "reset", ROUTE, join).to_string(),
                 ROUTE,
             )
         }

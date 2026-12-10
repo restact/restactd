@@ -1,0 +1,106 @@
+{
+  "restact_seed": 1,
+  "entries": [
+    {
+      "verb": "demo:run",
+      "module": "demo/target/wasm32-wasip1/release/demo.wasm",
+      "calls": [
+        "demo:other"
+      ],
+      "compose": "allow",
+      "object": "allow",
+      "event": "allow",
+      "llm": "allow",
+      "optional": true
+    },
+    {
+      "verb": "demo:other",
+      "module": "demo/target/wasm32-wasip1/release/demo.wasm",
+      "compose": "allow",
+      "object": "allow",
+      "event": "allow",
+      "llm": "allow",
+      "optional": true
+    },
+    {
+      "verb": "hello:greet",
+      "kind": "function",
+      "module": "playground/examples/hello.js",
+      "compose": "deny",
+      "object": "allow",
+      "event": "allow",
+      "llm": "allow",
+      "optional": true
+    },
+    {
+      "verb": "whoami:me",
+      "kind": "function",
+      "module": "playground/examples/whoami.js",
+      "compose": "deny",
+      "object": "allow",
+      "event": "allow",
+      "llm": "allow",
+      "optional": true
+    },
+    {
+      "verb": "counters/{id}:increment",
+      "module": "playground/examples/counter.js",
+      "compose": "deny",
+      "object": "allow",
+      "event": "allow",
+      "llm": "allow",
+      "optional": true
+    },
+    {
+      "verb": "hello-py:greet",
+      "kind": "function",
+      "module": "playground/examples/hello.py",
+      "compose": "deny",
+      "object": "allow",
+      "event": "allow",
+      "llm": "allow",
+      "optional": true
+    },
+    {
+      "verb": "whoami-py:me",
+      "kind": "function",
+      "module": "playground/examples/whoami.py",
+      "compose": "deny",
+      "object": "allow",
+      "event": "allow",
+      "llm": "allow",
+      "optional": true
+    },
+    {
+      "verb": "counters-py/{id}:increment",
+      "module": "playground/examples/counter.py",
+      "compose": "deny",
+      "object": "allow",
+      "event": "allow",
+      "llm": "allow",
+      "optional": true
+    },
+    {
+      "verb": "docs:renderHTML",
+      "kind": "function",
+      "module": "render-html/target/wasm32-wasip1/release/render_html.wasm",
+      "compose": "deny",
+      "object": "allow",
+      "event": "allow",
+      "llm": "allow",
+      "produces": "text/html",
+      "optional": true
+    },
+    {
+      "verb": "docs:renderPDF",
+      "kind": "function",
+      "module": "render-pdf/target/wasm32-wasip1/release/render_pdf.wasm",
+      "compose": "deny",
+      "object": "allow",
+      "event": "allow",
+      "llm": "allow",
+      "produces": "application/pdf",
+      "optional": true
+    }
+  ]
+}

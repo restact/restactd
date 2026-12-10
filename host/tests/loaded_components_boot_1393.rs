@@ -4,15 +4,13 @@
 //! Run with `cargo test -p restactd --test loaded_components_boot_1393`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "common/drained.rs"]
+mod drained;
 #[path = "common/private_tempdir.rs"]
 mod private_tempdir;
 
-use std::io::Read;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-
-type Log = Arc<Mutex<Vec<u8>>>;
 
 const VAR: &str = "RESTACT_LOADED_COMPONENTS_MAX_BYTES";
 /// The floor: twice the artifact cap.
@@ -27,21 +25,6 @@ fn spawn(data: &std::path::Path, value: &std::ffi::OsStr) -> Child {
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn restactd")
 }
 
-fn drain(mut stream: impl Read + Send + 'static) -> Log {
-    let log: Log = Arc::new(Mutex::new(Vec::new()));
-    let log2 = log.clone();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 8192];
-        while let Ok(n) = stream.read(&mut buf) {
-            if n == 0 {
-                break;
-            }
-            log2.lock().expect("log").extend_from_slice(&buf[..n]);
-        }
-    });
-    log
-}
-
 /// Boot with the variable set to `value`; it must exit 1 by itself with a `fatal:` line naming the variable.
 fn assert_refuses_boot(value: &str) -> String {
     assert_refuses_boot_os(std::ffi::OsStr::new(value))
@@ -50,8 +33,8 @@ fn assert_refuses_boot(value: &str) -> String {
 fn assert_refuses_boot_os(value: &std::ffi::OsStr) -> String {
     let data = private_tempdir::private_tempdir();
     let mut child = spawn(data.path(), value);
-    let _out = drain(child.stdout.take().expect("stdout"));
-    let err = drain(child.stderr.take().expect("stderr"));
+    let (out, mut out_reader) = drained::spawn_reader(child.stdout.take().expect("stdout"));
+    let (err, mut err_reader) = drained::spawn_reader(child.stderr.take().expect("stderr"));
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut status = None;
     while Instant::now() < deadline {
@@ -65,7 +48,8 @@ fn assert_refuses_boot_os(value: &std::ffi::OsStr) -> String {
         let _ = child.kill();
     }
     let _ = child.wait();
-    std::thread::sleep(Duration::from_millis(100));
+    drained::finish(&mut out_reader, &out, "stdout");
+    drained::finish(&mut err_reader, &err, "stderr");
     let e = String::from_utf8_lossy(&err.lock().expect("log")).into_owned();
     let status = status.unwrap_or_else(|| panic!("{VAR}={value:?} must refuse boot, not serve; stderr:\n{e}"));
     assert_eq!(status.code(), Some(1), "{VAR}={value:?} must exit 1; stderr:\n{e}");
@@ -112,8 +96,8 @@ fn boot_output(value: Option<&str>, isolation: bool) -> String {
         c.env("RESTACT_ISOLATION", "process");
     }
     let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn restactd");
-    let out = drain(child.stdout.take().expect("stdout"));
-    let err = drain(child.stderr.take().expect("stderr"));
+    let (out, mut out_reader) = drained::spawn_reader(child.stdout.take().expect("stdout"));
+    let (err, mut err_reader) = drained::spawn_reader(child.stderr.take().expect("stderr"));
     let text = || {
         let mut t = String::from_utf8_lossy(&out.lock().expect("log")).into_owned();
         t.push_str(&String::from_utf8_lossy(&err.lock().expect("log")));
@@ -125,7 +109,8 @@ fn boot_output(value: Option<&str>, isolation: bool) -> String {
     }
     let _ = child.kill();
     let _ = child.wait();
-    std::thread::sleep(Duration::from_millis(100));
+    drained::finish(&mut out_reader, &out, "stdout");
+    drained::finish(&mut err_reader, &err, "stderr");
     text()
 }
 

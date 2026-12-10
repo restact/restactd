@@ -5,14 +5,12 @@
 #   runtime  — gcr.io/distroless/cc-debian13:nonroot: same glibc (Debian 13) as the builder, no
 #              shell and no package manager, uid/gid 65532, with
 #              the repo layout reproduced under /app so the host's relative
-#              default paths (RESTACT_*_WASM, site/, docs/) resolve, and the
-#              built-in static site + same-origin repo_doc routes resolve when
-#              an operator opts in with `-e RESTACT_BUILTIN_SITE=1` (ADR-0106
-#              — the image does NOT set this itself; off is the binary's own
-#              default).
+#              default paths (RESTACT_*_WASM, docs/) resolve. The host serves
+#              no website (ADR-0194).
 #              The example content (demo verbs, JS/Python examples, docs
-#              objects, renderers) is off as well: set `-e RESTACT_EXAMPLES=1`
-#              to seed it (ADR-0132). The scripting runners register either way.
+#              objects, renderers) is off by default: set
+#              `-e RESTACT_SEED_DIRS=/app/examples:/app/docs`
+#              to seed it (ADR-0193). The scripting runners register either way.
 #
 # The two language tiers are optional (ADR-0024 JS / ADR-0025 Python). They are
 # ON by default; `--build-arg WITH_JS=false` / `--build-arg WITH_PY=false` (exactly `true` or `false`)
@@ -26,15 +24,15 @@ ARG WITH_PY=true
 # The runtime bases are literal FROM lines so Dependabot sees and refreshes their digests.
 # runtime-debug-base (busybox) is used only when `make docker-build-debug` passes
 # RUNTIME_BASE=runtime-debug-base; BuildKit skips it in every other build.
-FROM gcr.io/distroless/cc-debian13:nonroot@sha256:08476c244888bfb425bae1ae4dd7c17f093e972aab8426883d97f3c6f280f7c1 AS runtime-base
-FROM gcr.io/distroless/cc-debian13:debug-nonroot@sha256:8b33d821344902366f6ac0fd2cabf4c39d5b98abe37ebc9eb8c35943f8ede923 AS runtime-debug-base
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:46bae1955087b0be4992274c775bbc94896c664fad4a45c0ab0cbbb6d4cf47ea AS runtime-base
+FROM gcr.io/distroless/cc-debian13:debug-nonroot@sha256:05f88e288b11f6194f6f962387816daf3e8f7f2436c7a3a405695585fa8d948b AS runtime-debug-base
 
 # ---- Runners: the JS (ADR-0024) and Python (ADR-0025) runner components -------
 # Built exactly as the release builds them (restact#795): scripts/release/runners-inner.sh, the script
 # release/build.Dockerfile's `runners` stage runs, with release/versions.env's pins (cargo-component, and a WASI
 # SDK checked against its sha256), the same Rust image and the same /src path, so these are the release bytes.
 # linux/amd64 as in the release: the pinned WASI SDK is the x86_64 build, and the output is wasm either way.
-FROM --platform=linux/amd64 rust:1.99.1-trixie@sha256:09027f873d45b8ecd1dc86f1fa13b7a62b875c961f017a0e331267b350430137 AS runners
+FROM --platform=linux/amd64 rust:1.99.1-trixie@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07 AS runners
 COPY release/versions.env scripts/release/runners-inner.sh /opt/runners/
 RUN bash /opt/runners/runners-inner.sh toolchain
 ENV WASI_SDK=/opt/wasi-sdk
@@ -57,7 +55,7 @@ FROM js-${WITH_JS} AS js
 FROM py-${WITH_PY} AS py
 
 # ---- Builder: native host (glibc) + the Rust wasm guests via cargo-component ----
-FROM rust:1.99.1-trixie@sha256:09027f873d45b8ecd1dc86f1fa13b7a62b875c961f017a0e331267b350430137 AS builder
+FROM rust:1.99.1-trixie@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07 AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         pkg-config \
@@ -92,7 +90,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cp examples/demo/target/wasm32-wasip1/release/demo.wasm \
        /out/examples/demo/target/wasm32-wasip1/release/
 
-# 2) Rust example verbs. render-html gates the docs bootstrap; the rest are
+# 2) Rust example verbs. render-html is the docs renderer; the rest are
 #    demo verbs. cargo-component emits underscore-named wasm (render-html ->
 #    render_html.wasm) which is exactly what the host's defaults expect.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
@@ -126,8 +124,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 # ---- Prep: the world-readable /out tree (the runners join it here) and the empty /data directory ----
 # The runtime stage has no shell, so every chmod happens here. cargo-component emits some wasip1
-# component artifacts mode 0600, which the non-root runtime user could not read (and an
-# unreadable render_html.wasm silently skips the docs bootstrap).
+# component artifacts mode 0600, which the non-root runtime user could not read. Seeding skips
+# only a missing file; an unreadable one refuses boot, even in an optional entry.
 FROM builder AS prep
 # The tiers join through bind mounts, not `COPY --from=js /`: BuildKit reuses a COPY's cached result from an empty
 # stage across stage choices, so a WITH_JS=false build after a default one would carry the runner (docker 29.9).
@@ -135,7 +133,9 @@ RUN --mount=type=bind,from=js,target=/tiers/js --mount=type=bind,from=py,target=
     mkdir -p /out/examples/js-runner/target/wasm32-wasip2/release /out/examples/py-runner/target/wasm32-wasip2/release && \
     cp -a /tiers/js/. /out/examples/js-runner/target/wasm32-wasip2/release/ && \
     cp -a /tiers/py/. /out/examples/py-runner/target/wasm32-wasip2/release/
-RUN chmod -R a+rX /out /src/site /src/docs /src/openapi /src/wit /src/conformance && \
+RUN cp examples/restact-seed.json /out/examples/restact-seed.json && \
+    mkdir -p /out/examples/playground && cp -R examples/playground/examples /out/examples/playground/examples && \
+    chmod -R a+rX /out /src/docs && \
     chmod 0755 /restactd && \
     mkdir -p /prep/data /prep/doc && \
     cp LICENSE /prep/doc/LICENSE && \
@@ -154,17 +154,10 @@ COPY --from=prep /restactd        /usr/local/bin/restactd
 # RESTACT_*_WASM paths resolve with cwd=/app.
 COPY --from=prep /out/examples        /app/examples
 
-# The built-in static site + the read-only repo docs it links same-origin
-# (openapi, examples, conformance, wit) — both OFF by default (ADR-0106); an
-# operator turns them on with `-e RESTACT_BUILTIN_SITE=1`. docs/ is the default
-# RESTACT_DOCS_DIR the example bootstrap seeds from. spec/ is left out: the site
-# links nothing under it. Copied unconditionally: site/examples also feeds the
-# example-verb bootstrap, which runs only with RESTACT_EXAMPLES=1.
-COPY --from=prep /src/site            /app/site
+# The seed bundles: docs/ carries its own restact-seed.json, and examples/ (copied in the prep
+# stage above) names the playground's example scripts. Both are read only when
+# RESTACT_SEED_DIRS names them (ADR-0193); nothing else of the repo ships.
 COPY --from=prep /src/docs            /app/docs
-COPY --from=prep /src/openapi         /app/openapi
-COPY --from=prep /src/wit             /app/wit
-COPY --from=prep /src/conformance     /app/conformance
 
 # The durable store, owned by the runtime user; the process-isolation worker re-exec inherits
 # the same uid.
@@ -195,6 +188,5 @@ EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=3s --start-period=40s --retries=3 \
     CMD ["restactd", "healthcheck"]
 
-# cwd stays /app (WORKDIR) so relative default paths resolve, and repo_doc
-# resolves when RESTACT_BUILTIN_SITE=1 is set (ADR-0106).
+# cwd stays /app (WORKDIR) so relative default paths resolve.
 ENTRYPOINT ["restactd"]

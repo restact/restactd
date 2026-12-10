@@ -17,7 +17,7 @@ Chris Byrd: the frame reserves `S0` rather than capturing it. ADR-0165 amended D
 until its response head, so a full share answers it `429`. D20 was amended on 2026-11-12 to match
 ADR-0152: a delivery's blob bytes are held against the object's `$owner`, so the webhook account
 pays no storage. D8, D12, D15 and D24 were amended on 2026-11-12 to state what the code does (the entry
-kinds, the order of extraction, the facet's result, the OpenAPI operation); no behaviour changed. D2 was amended on 2026-11-13: both switches default on, and the readiness constants and their release checks are removed, as D2 planned. D1 was amended on 2026-11-13 by Chris Byrd: only an explicit `RESTACT_WEBHOOK_VERIFICATION=on` refuses a host with no durable store. D21 was amended the same day by Chris Byrd: no metric reports an owner's fill. D6 was amended on 2026-11-17 by Nathan Byrd's ruling and the merged draft (restact#145): a script verb deployed without `http=true` traps on any `request` or `response` call. D6 was amended again on 2026-11-17 to state the reach of that trap and the refusal on code replacement and rollback (stackumi/restact#147); no behaviour changed. D11 was amended on 2026-11-17 to state what the code does with an empty file name (stackumi/restact#149); no behaviour changed. **Feature tokens:** `verb-http-handler`, `webhook-verification`. **Driven by:** the
+kinds, the order of extraction, the facet's result, the OpenAPI operation); no behaviour changed. D2 was amended on 2026-11-13: both switches default on, and the readiness constants and their release checks are removed, as D2 planned. D1 was amended on 2026-11-13 by Chris Byrd: only an explicit `RESTACT_WEBHOOK_VERIFICATION=on` refuses a host with no durable store. D21 was amended the same day by Chris Byrd: no metric reports an owner's fill. D6 was amended on 2026-11-17 by Nathan Byrd's ruling and the merged draft (restact#145): a script verb deployed without `http=true` traps on any `request` or `response` call. D6 was amended again on 2026-11-17 to state the reach of that trap and the refusal on code replacement and rollback (restact/restact#147); no behaviour changed. D11 was amended on 2026-11-17 to state what the code does with an empty file name (restact/restact#149); no behaviour changed. **Feature tokens:** `verb-http-handler`, `webhook-verification`. **Driven by:** the
 HTTP Verbs draft, `draft-byrd-restact-http-verbs-00`;
 the maintainers' decisions of 2026-11-05 on its security review; Nathan Byrd's ruling of 2026-11-10
 that the feature ships before the public release; Chris Byrd's rulings of 2026-11-10 on clearing
@@ -38,7 +38,7 @@ HTTP frame's deferred events).
 **Approvals.** The draft fixes the wire; this ADR decides how this host meets it, and does not
 edit the draft. A maintainer approved on 2026-11-10 the `wit/` change set under ADR-0116 (the
 `request` and `response` interfaces and the four worlds of D24, which the draft's WIT text,
-stackumi/restact PR #90, names in place of its ten), the names below, replay identities that
+restact/restact PR #90, names in place of its ten), the names below, replay identities that
 survive a restart (D21), webhook verification only over a durable store (D1, D21), and the
 sentences the board recommends for PR #90, except its S-2 B rewrite, which D20 replaces. The
 x-restact schema members (`httpVerb`, `service.httpVerbs`, two tokens and the four world names, D24) were approved by a maintainer on 2026-11-10, and PR #90, carrying both tokens' sentences, merged on 2026-11-11 before either switch defaulted on (D2).
@@ -184,7 +184,7 @@ Several of the draft's rules meet the engine as it stands:
     buffered writes. The message names the call and the declaration it needs, for example
     "request.method is available only to a verb deployed with http=true". While the
     `verb-http-handler` token is off, every script verb is in that state.
-  - **The reach of the trap (stackumi/restact#147).** The trap ends the trapping verb's invocation only. A
+  - **The reach of the trap (restact/restact#147).** The trap ends the trapping verb's invocation only. A
     caller that composed it receives `trap` from `compose` and may catch it, and keeps its own writes. A
     replacement of a verb's code, or a rollback, that would leave a component importing `request` or
     `response` under a record without `http=true` is refused `400`, as the deploy is.
@@ -269,7 +269,7 @@ Several of the draft's rules meet the engine as it stands:
     fields, their value characters and the 8192-byte total; `Content-Disposition`, parsed and
     rebuilt; the two `Cache-Control` directives; `Content-Language` tags; the `Location` grammar;
     the declared content types.
-  - **An empty file name is no name (stackumi/restact#149).** An empty `filename` or `filename*` is no name and is never
+  - **An empty file name is no name (restact/restact#149).** An empty `filename` or `filename*` is no name and is never
     refused; a non-empty `filename*` wins over `filename`, and a name the server does not send is still checked.
   - **Checks on the whole response:** `204` has no body; `Location` comes only with `201`, `302` or
     `303`; `302` and `303` need a `Location`; `202` never has one.
@@ -972,7 +972,7 @@ Several of the draft's rules meet the engine as it stands:
 
 ## References
 
-- `draft-byrd-restact-http-verbs-00` (stackumi/restact), with the core extension points E12 and E13
+- `draft-byrd-restact-http-verbs-00` (restact/restact), with the core extension points E12 and E13
   and the webhook-scheme registry.
 - ADR-0024, ADR-0025, ADR-0036, ADR-0039, ADR-0044, ADR-0045, ADR-0046, ADR-0047, ADR-0048,
   ADR-0050, ADR-0052, ADR-0053, ADR-0057, ADR-0061, ADR-0087, ADR-0094, ADR-0095, ADR-0116,

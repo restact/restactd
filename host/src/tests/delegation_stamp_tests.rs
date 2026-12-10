@@ -3458,8 +3458,7 @@ async fn b1_an_off_node_does_not_fire_a_peers_stamped_hook() {
 }
 
 // =========================================================================
-// Fix round 1: M1 (the actor restore guard), M3 (auto-create), M4 (invoke-level
-// `restact.caller.kind`).
+// M1 (the actor restore guard) and M4 (invoke-level `restact.caller.kind`).
 // =========================================================================
 
 /// M1: a FAILED delegated write must not leave its actor on the blocking thread
@@ -3508,37 +3507,6 @@ async fn m1_verb_frame_writes_never_inherit_a_failed_delegated_writes_actor() {
             );
         }
     }
-}
-
-/// M3: the `onCreate` of an object a delegated deploy auto-creates carries the
-/// request's actor like any other write the delegated request makes (D9).
-#[tokio::test(flavor = "multi_thread")]
-async fn m3_an_auto_created_object_of_a_delegated_deploy_publishes_the_actor() {
-    let store: Arc<dyn Store> = Arc::new(crate::store::MemStore::new());
-    if !have_runner() {
-        return;
-    }
-    let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
-    let bus = exec.event_bus();
-    let st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
-    let st = finish(st, &store);
-    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("shared"));
-    st.object_binding = crate::policy::ObjectBinding::AutoCreate;
-    let w = W::from(Arc::new(st), store.clone(), None);
-    let (alice, at, bob, _bt) = pair();
-    let (_g, dt) = w.grant(&at, &bob, false).await;
-    let ac = uniq("ac");
-    let r = w.deploy(&dt, &format!("{ac}:act"), "kind=action", PLAIN).await;
-    assert!(r.status.is_success(), "{} {}", r.status, r.text);
-    let (replay, _rx) = bus.subscribe(&ac, 0);
-    let creates: Vec<Value> = replay
-        .iter()
-        .filter_map(|e| serde_json::from_str::<Value>(&e.data).ok())
-        .filter(|p| p["event"] == "onCreate")
-        .collect();
-    assert_eq!(creates.len(), 1, "one onCreate for the auto-created object: {creates:?}");
-    assert_eq!(creates[0]["subject"], alice.as_str(), "{creates:?}");
-    assert_eq!(creates[0]["actor"], bob.as_str(), "D9: the actor rides the create: {creates:?}");
 }
 
 /// M4: `restact.caller.kind` is `delegated` on the INVOKE span of a delegated
@@ -3727,6 +3695,10 @@ mod rdt;
 // restact#266: a guest-returned `delegation-bound` needs a host-recorded refusal.
 #[path = "delegation_bound_gate_tests.rs"]
 mod d266;
+
+// ADR-0188: the MCP facet admits a delegated token (child module).
+#[path = "delegation_mcp_tests.rs"]
+mod mcpd;
 
 // restactd#737: a route that resolves to no verb answers `verb-not-deployed`; a verb that ran never passes it up.
 #[path = "verb_not_deployed_tests.rs"]

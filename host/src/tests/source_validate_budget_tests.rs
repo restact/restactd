@@ -324,3 +324,114 @@ async fn source_validation_timeout_is_503_and_changes_nothing_under_process_isol
         run_paths(store, Some(dir.path()), t, "process/fs").await;
     }
 }
+
+/// The built-in examples are trusted operator files, so the upload window does not gate their seed
+/// (a slow node otherwise left `hello-py:greet` undeployed), while an upload still meets the window.
+#[tokio::test]
+async fn built_in_examples_seed_under_a_tight_window_but_uploads_still_time_out() {
+    if !have_runners() {
+        return;
+    }
+    let examples = runner("examples").canonicalize().expect("examples exists");
+    for (t, route) in [(TIERS[0], "hello:greet"), (TIERS[1], "hello-py:greet")] {
+        let w = World::new(Arc::new(crate::store::MemStore::new()), Some(SHORT_WINDOW_MS), None, t);
+        let plan = crate::seed::plan(&crate::write_rules::WriteRules::from_state(&w.st), std::slice::from_ref(&examples)).expect("the bundle plans");
+        crate::seed::apply(&w.st, &plan).expect("the bundle applies");
+        let r = w.get(&format!("/v1/{route}?input=Ada")).await;
+        assert_eq!(
+            r.status,
+            StatusCode::OK,
+            "{}: the seeded example {route} must answer under a {SHORT_WINDOW_MS} ms validation window: {}",
+            t.name,
+            r.text()
+        );
+        // The window keeps guarding uploads: the same executor still refuses a big source.
+        let up = w.deploy(&format!("seedguard:{}", t.name), t, &t.big("x")).await;
+        assert_timeout(&up, &format!("{} upload under the same window", t.name));
+    }
+}
+
+/// A deploy of the ~250 KiB source under the 1 ms window, straight on the executor: the trusted
+/// seed path deploys it (no timing race, unlike the ~400-byte examples), the upload path still
+/// answers the validation timeout. `process_dir` wraps the executor in a `ProcessExecutor`, whose
+/// forward must reach the trusted path or the windowed default brings the seed flake back.
+async fn trusted_seed_beats_the_window(store: Arc<dyn Store>, process_dir: Option<&std::path::Path>, t: Tier, label: &str) {
+    let w = World::new(store, Some(SHORT_WINDOW_MS), process_dir, t);
+    let opts = || crate::wasm_exec::DeployOptions {
+        kind: crate::wasm_exec::VerbKind::Function,
+        limits: crate::wasm_exec::Limits { wall_clock_ms: 30_000, ..Default::default() },
+        source_media_type: t.media.to_string(),
+        ..crate::tests::wasi_wall_tests::wait_opts()
+    };
+    let src = t.big("trusted").into_bytes();
+    let ext = if t.media == JS { "js" } else { "py" };
+    let bundle = tempfile::tempdir().expect("tempdir");
+    std::fs::write(bundle.path().join(format!("big.{ext}")), &src).expect("write the script");
+    let manifest = json!({"restact_seed": 1, "entries": [
+        {"verb": format!("trusted-seed-{}:big", t.name), "kind": "function", "module": format!("big.{ext}"), "wall_ms": 30_000}
+    ]});
+    std::fs::write(bundle.path().join("restact-seed.json"), manifest.to_string()).expect("write the manifest");
+    let exec = w.st.exec.clone();
+    let upload_route = format!("trusted-upload:{}", t.name);
+    // Straight on the trait method: the trusted preparation beats the window, the ordinary one still meets it, and
+    // preparing registers nothing.
+    let direct = format!("trusted-direct-{}:big", t.name);
+    let (e3, o3, s3, r3) = (exec.clone(), opts(), src.clone(), direct.clone());
+    let (trusted, windowed) = tokio::task::spawn_blocking(move || {
+        (e3.prepare_source_trusted(&r3, &s3, &o3).map(|_| ()), e3.prepare_deploy(&r3, &s3, false, &o3).map(|_| ()))
+    })
+    .await
+    .expect("join");
+    assert!(trusted.is_ok(), "{label}/{}: prepare_source_trusted must pass under a {SHORT_WINDOW_MS} ms window: {:?}", t.name, trusted.err().map(|e| e.to_string()));
+    assert!(
+        matches!(windowed, Err(crate::wasm_exec::DeployError::ValidationTimeout)),
+        "{label}/{}: prepare_deploy must still meet the window, got {:?}",
+        t.name,
+        windowed.err().map(|e| e.to_string())
+    );
+    assert!(exec.verb_registration_at(&direct).is_none(), "{label}/{}: preparing registers nothing", t.name);
+    // The seed prepares through the executor's trusted path (ADR-0123 as amended by ADR-0193), so the upload window does not bound it.
+    let plan = crate::seed::plan(&crate::write_rules::WriteRules::from_state(&w.st), &[bundle.path().to_path_buf()]).expect("the bundle plans");
+    let seeded = tokio::task::spawn_blocking({
+        let st = w.st.clone();
+        move || crate::seed::apply(&st, &plan)
+    })
+    .await
+    .expect("join");
+    assert!(seeded.is_ok(), "{label}/{}: the seed must deploy under a {SHORT_WINDOW_MS} ms window: {:?}", t.name, seeded.err().map(|e| e.to_string()));
+    assert!(
+        w.st.exec.verb_registration_at(&format!("trusted-seed-{}:big", t.name)).is_some(),
+        "{label}/{}: the seeded verb is registered",
+        t.name
+    );
+    let (e2, o2) = (exec, opts());
+    let upload = tokio::task::spawn_blocking(move || e2.deploy_source(&upload_route, &src, o2)).await.expect("join");
+    assert!(
+        matches!(upload, Err(crate::wasm_exec::DeployError::ValidationTimeout)),
+        "{label}/{}: the upload path must still hit the window, got {:?}",
+        t.name,
+        upload.map(|_| ()).err().map(|e| e.to_string())
+    );
+}
+
+#[tokio::test]
+async fn trusted_seed_path_ignores_the_upload_window_in_process() {
+    if !have_runners() {
+        return;
+    }
+    for t in TIERS {
+        trusted_seed_beats_the_window(Arc::new(crate::store::MemStore::new()), None, t, "in-process").await;
+    }
+}
+
+#[tokio::test]
+async fn trusted_seed_path_ignores_the_upload_window_under_process_isolation() {
+    if !have_runners() {
+        return;
+    }
+    for t in TIERS {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn Store> = Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("FsStore"));
+        trusted_seed_beats_the_window(store, Some(dir.path()), t, "process/fs").await;
+    }
+}

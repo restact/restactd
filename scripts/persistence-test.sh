@@ -32,7 +32,7 @@ cleanup() { local rc=$?; [ -n "$HOST" ] && kill "$HOST" 2>/dev/null; wait "$HOST
 trap cleanup EXIT
 
 start_host() {
-  RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd >"$LOG" 2>&1 &
+  RESTACT_DATA_DIR="$DATA" ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && return 0; sleep 0.1; done
   return 1

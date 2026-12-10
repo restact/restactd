@@ -21,16 +21,20 @@
 //! cell here.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, dead_code)]
 
+#[path = "common/drained.rs"]
+mod drained;
 #[path = "common/private_tempdir.rs"]
 mod private_tempdir;
 #[path = "../src/tests/require_artifact.rs"]
 mod require_artifact;
+#[path = "common/shared_compile_cache.rs"]
+mod shared_compile_cache;
 
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const SECRET: &str = "audit-392-test-secret-0123456789abcdef-xyz";
@@ -144,6 +148,7 @@ fn run(args: &[&str], dir: Option<&Path>, env: &[(&str, &str)]) -> Out {
 }
 
 fn audit_cmd(args: &[&str], dir: Option<&Path>, env: &[(&str, &str)]) -> Command {
+    // no-first-compile-lock: an offline command, it boots no runner
     let mut c = Command::new(env!("CARGO_BIN_EXE_restactd"));
     c.args(args)
         .env_remove("RESTACT_DATA_DIR")
@@ -153,7 +158,7 @@ fn audit_cmd(args: &[&str], dir: Option<&Path>, env: &[(&str, &str)]) -> Command
         .env_remove("RESTACT_OBJECT_BINDING")
         .env_remove("RESTACT_POLICY_INHERITANCE")
         .env_remove("RESTACT_ADMIN_REOWN")
-        .env_remove("RESTACT_EXAMPLES")
+        .env_remove("RESTACT_SEED_DIRS")
         .env_remove("RESTACT_BIND")
         .env_remove("RESTACT_PG_ALLOW_PLAINTEXT")
         .stdin(Stdio::null())
@@ -197,22 +202,7 @@ fn mint(sub: &str) -> String {
 
 // ---- running a host ----------------------------------------------------------------------------
 
-type Log = Arc<Mutex<Vec<u8>>>;
-
-fn reader(mut s: impl Read + Send + 'static) -> Log {
-    let log: Log = Arc::new(Mutex::new(Vec::new()));
-    let l2 = log.clone();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 8192];
-        loop {
-            match s.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => l2.lock().unwrap().extend_from_slice(&buf[..n]),
-            }
-        }
-    });
-    log
-}
+use drained::Log;
 
 fn text(log: &Log) -> String {
     String::from_utf8_lossy(&log.lock().unwrap()).into_owned()
@@ -223,6 +213,8 @@ struct Host {
     base: String,
     stdout: Log,
     stderr: Log,
+    stdout_reader: Option<std::thread::JoinHandle<()>>,
+    stderr_reader: Option<std::thread::JoinHandle<()>>,
 }
 
 fn agent() -> ureq::Agent {
@@ -230,6 +222,11 @@ fn agent() -> ureq::Agent {
 }
 
 impl Host {
+    /// After the host has exited, wait for both readers to reach EOF so `output` is the whole log.
+    fn drain_exited(&mut self) {
+        drained::finish(&mut self.stdout_reader, &self.stdout, "stdout");
+        drained::finish(&mut self.stderr_reader, &self.stderr, "stderr");
+    }
     /// Everything the host has printed so far.
     fn output(&self) -> String {
         format!("{}\n{}", text(&self.stdout), text(&self.stderr))
@@ -285,7 +282,7 @@ fn boot(dir: &Path, env: &[(&str, &str)]) -> Host {
         .env_remove("RESTACT_OBJECT_BINDING")
         .env_remove("RESTACT_POLICY_INHERITANCE")
         .env_remove("RESTACT_ADMIN_REOWN")
-        .env_remove("RESTACT_EXAMPLES")
+        .env_remove("RESTACT_SEED_DIRS")
         .env("RESTACT_DATA_DIR", dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -296,9 +293,10 @@ fn boot(dir: &Path, env: &[(&str, &str)]) -> Host {
     for (k, v) in env {
         cmd.env(k, v);
     }
+    let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
     let mut child = cmd.spawn().expect("spawn restactd");
-    let stdout = reader(child.stdout.take().unwrap());
-    let stderr = reader(child.stderr.take().unwrap());
+    let (stdout, stdout_reader) = drained::spawn_reader(child.stdout.take().unwrap());
+    let (stderr, mut stderr_reader) = drained::spawn_reader(child.stderr.take().unwrap());
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
         if let Some(line) = text(&stdout).lines().find(|l| l.starts_with("REST:ACT host on http://")) {
@@ -309,10 +307,11 @@ fn boot(dir: &Path, env: &[(&str, &str)]) -> Host {
                 assert!(Instant::now() < h, "booted host never became healthy");
                 std::thread::sleep(Duration::from_millis(30));
             }
-            return Host { child, base, stdout, stderr };
+            warm.warmed(&text(&stdout));
+            return Host { child, base, stdout, stderr, stdout_reader, stderr_reader };
         }
         if let Some(st) = child.try_wait().unwrap() {
-            std::thread::sleep(Duration::from_millis(100));
+            drained::finish(&mut stderr_reader, &stderr, "stderr");
             panic!("host exited ({:?}) instead of booting:\n{}", st.code(), text(&stderr));
         }
         assert!(Instant::now() < deadline, "restactd neither booted nor exited in 90s; stderr:\n{}", text(&stderr));
@@ -866,20 +865,33 @@ fn guard_on_by_inheritance_under_implicit_binding_counts_claims_but_not_orphans(
 }
 
 #[test]
-fn guard_on_by_a_coupled_binding_mode_prints_no_note() {
+fn guard_on_by_strict_binding_prints_no_note() {
     require_js!();
     let d = private_tempdir::private_tempdir();
     seed_claim_and_orphan(d.path());
-    for mode in ["strict", "auto-create"] {
-        let o = audit_with(d.path(), &guard_on(&[("RESTACT_OBJECT_BINDING", mode)]));
-        assert_eq!(o.code, 3, "[{mode}] {}", o.dump());
-        assert_eq!(
-            o.last(),
-            "ancestry-audit: done (1 claimed ancestors, 0 precedence changes, 1 orphan definitions)",
-            "[{mode}] {}",
-            o.dump()
-        );
-        assert_eq!(audit_lines(&o).len(), 3, "[{mode}] claim, orphan, done; no note: {:?}", audit_lines(&o));
+    let o = audit_with(d.path(), &guard_on(&[("RESTACT_OBJECT_BINDING", "strict")]));
+    assert_eq!(o.code, 3, "{}", o.dump());
+    assert_eq!(
+        o.last(),
+        "ancestry-audit: done (1 claimed ancestors, 0 precedence changes, 1 orphan definitions)",
+        "{}",
+        o.dump()
+    );
+    assert_eq!(audit_lines(&o).len(), 3, "claim, orphan, done; no note: {:?}", audit_lines(&o));
+}
+
+/// The audit reads the variables as the server does, so it refuses the removed `auto-create` mode
+/// the way the server's boot does, with or without authentication, and audits nothing.
+#[test]
+fn the_removed_auto_create_binding_is_refused_as_the_server_refuses_it() {
+    let d = private_tempdir::private_tempdir();
+    seed_claim_after(d.path(), INPROC, false);
+    for env in [vec![("RESTACT_OBJECT_BINDING", "auto-create".to_string())], guard_on(&[("RESTACT_OBJECT_BINDING", "auto-create")])] {
+        let o = audit_with(d.path(), &env);
+        assert_eq!(o.code, 2, "{}", o.dump());
+        assert!(o.stderr.contains("would refuse this environment"), "{}", o.dump());
+        assert!(o.stderr.contains("RESTACT_OBJECT_BINDING=auto-create was removed"), "{}", o.dump());
+        assert!(!o.stdout.contains("ancestry-audit:"), "nothing is audited: {}", o.dump());
     }
 }
 
@@ -1068,25 +1080,11 @@ fn host_authored_text_is_not_escaped_and_stored_route_values_are() {
 
 // ==== R9: exact-match bootstrap classification (Chris, 2026-10-27) ====================================
 
-/// The env a stock host's startup bootstrap reads, pointed at the checkout's built artifacts and the
-/// fixture docs tree. The audit is given the SAME values so it can recompute what bootstrap writes.
+/// The env a stock host's startup seeding reads: the repository bundles, with `docs` as the docs bundle. The audit is
+/// given the SAME value so it can recompute what the seed writes (ADR-0193 D9).
 fn bootstrap_env(docs: &Path) -> Vec<(String, String)> {
-    // Example content is off by default (restact#677, R1); a stock host with bootstrap opts in.
-    let mut v = vec![
-        ("RESTACT_EXAMPLES".to_string(), "1".to_string()),
-        ("RESTACT_DOCS_DIR".to_string(), docs.to_string_lossy().into_owned()),
-        ("RESTACT_SITE_DIR".to_string(), manifest().join("../site").to_string_lossy().into_owned()),
-    ];
-    for (k, rel) in [
-        ("RESTACT_DEMO_WASM", "examples/demo/target/wasm32-wasip1/release/demo.wasm"),
-        ("RESTACT_RENDER_WASM", "examples/render-html/target/wasm32-wasip1/release/render_html.wasm"),
-        ("RESTACT_RENDER_PDF_WASM", "examples/render-pdf/target/wasm32-wasip1/release/render_pdf.wasm"),
-    ] {
-        if let Some(p) = example(rel) {
-            v.push((k.to_string(), p.to_string_lossy().into_owned()));
-        }
-    }
-    v
+    let dirs = std::env::join_paths([manifest().join("../examples"), docs.to_path_buf()]).unwrap();
+    vec![("RESTACT_SEED_DIRS".to_string(), dirs.to_string_lossy().into_owned())]
 }
 
 fn fixture_docs() -> PathBuf {
@@ -1104,7 +1102,7 @@ fn seed_stock(dir: &Path, extra: &[(&str, &str)]) {
     env.extend_from_slice(extra);
     let h = boot(dir, &env);
     assert!(h.healthy());
-    assert!(h.output().contains("bootstrapped docs"), "control: the docs bootstrap ran:\n{}", h.output());
+    assert!(h.output().lines().any(|l| l.starts_with("seed: ")), "control: the seed ran:\n{}", h.output());
     h.stop();
 }
 
@@ -1181,10 +1179,12 @@ fn an_unreadable_docs_dir_is_the_fail_safe_case() {
     seed_stock(d.path(), HS);
     // Control: with the real docs dir the same store audits clean.
     assert_eq!(audit_stock(d.path(), &fixture_docs(), HS).code, 0, "control");
+    // A docs bundle that lists nothing: the store's docs objects match no seed.
     let empty = private_tempdir::private_tempdir();
+    std::fs::write(empty.path().join("restact-seed.json"), r#"{"restact_seed":1,"entries":[]}"#).unwrap();
     let o = audit_stock(d.path(), empty.path(), HS);
     assert_eq!(o.code, 3, "nothing to match against, so the bootstrap objects are reported: {}", o.dump());
-    assert!(!o.stdout.contains("host-bootstrap"), "nothing is classed host-bootstrap without the files:\n{}", o.dump());
+    assert!(!o.stdout.contains("host-bootstrap"), "no docs object is classed host-bootstrap without a seed for it:\n{}", o.dump());
 }
 
 // ==== round 2 ===========================================================================================
@@ -1221,6 +1221,7 @@ fn a_stop_does_not_wait_for_the_boot_precedence_count() {
         std::thread::sleep(Duration::from_millis(50));
     }
     let took = t.elapsed().as_secs_f64();
+    h.drain_exited();
     eprintln!("stop took {took:.2}s, the count {count:.2}s");
     assert!(took < count / 2.0, "a stop took {took:.1}s; the whole count takes {count:.1}s");
     assert!(!h.output().contains("same-level pattern pairs"), "a cancelled count prints no line:\n{}", h.output());
@@ -1280,7 +1281,7 @@ fn real_bootstrap_verb_records_match_and_a_tampered_one_is_counted() {
 
     let be = bootstrap_env(&fixture_docs());
     let h = boot(d.path(), &refs(&be));
-    let src = std::fs::read(manifest().join("../site/examples/counter.js")).unwrap();
+    let src = std::fs::read(manifest().join("../examples/playground/examples/counter.js")).unwrap();
     let q = "/v1/modules?verb=counters/%7Bid%7D:increment&kind=action&lang=text/javascript&calls=demo:run&runs_as=owner";
     assert_eq!(h.call(None, "POST", q, "text/javascript", &src), 201);
     h.stop();
@@ -1290,7 +1291,7 @@ fn real_bootstrap_verb_records_match_and_a_tampered_one_is_counted() {
     assert!(o.stdout.lines().any(|l| l.contains("hello:greet") && l.contains("class host-bootstrap")), "{}", o.dump());
 }
 
-// ==== restact#677 R1/R2: the examples switch and the `counters` claim =====================================
+// ==== restact#677 R1/R2: the seed variable and the `counters` claim =====================================
 
 /// A stock HS256 store (examples on) in which alice has written `counters/alice1` beneath the
 /// anonymous `counters` backing object that bootstrap created. With `tamper`, an open host restarted
@@ -1322,9 +1323,9 @@ fn seed_counters_claim_with(dir: &Path, deeper: &[&str], open: impl Fn(&Host)) {
     h.stop();
 }
 
-/// The audit with the stock bootstrap env but the switch removed (the host would seed nothing).
+/// The audit with the stock seed env but `RESTACT_SEED_DIRS` removed (the audit then recognises no seed, ADR-0193 D9).
 fn audit_switch_off(dir: &Path) -> Out {
-    let be: Vec<(String, String)> = bootstrap_env(&fixture_docs()).into_iter().filter(|(k, _)| k != "RESTACT_EXAMPLES").collect();
+    let be: Vec<(String, String)> = bootstrap_env(&fixture_docs()).into_iter().filter(|(k, _)| k != "RESTACT_SEED_DIRS").collect();
     let mut env = refs(&be);
     env.extend_from_slice(HS);
     audit(dir, &env)
@@ -1339,24 +1340,24 @@ fn counters_claim_lines(o: &Out) -> Vec<&str> {
 }
 
 #[test]
-fn with_examples_off_an_anonymous_counters_with_a_descendant_is_a_counted_claim() {
+fn with_no_seed_dirs_an_anonymous_counters_with_a_descendant_is_a_counted_claim() {
     require_js!();
     require_stock!();
     let d = private_tempdir::private_tempdir();
     seed_counters_claim(d.path(), false);
-    // Control: with the switch on, the same store is clean (R2), so the exit below is the switch.
-    assert_eq!(audit_stock(d.path(), &fixture_docs(), HS).code, 0, "control: switch on, the claim is bootstrap's");
+    // Control: with the seed dirs set, the same store is clean (R2), so the exit below is the variable.
+    assert_eq!(audit_stock(d.path(), &fixture_docs(), HS).code, 0, "control: seed dirs set, the claim is bootstrap's");
     let o = audit_switch_off(d.path());
-    assert_eq!(o.code, 3, "bootstrap would not have written counters: {}", o.dump());
+    assert_eq!(o.code, 3, "the seed would not have written counters: {}", o.dump());
     assert_ne!(o.last(), DONE_CLEAN, "{}", o.dump());
     let claim = counters_claim_lines(&o);
     assert!(!claim.is_empty(), "a finding names counters\n{}", o.dump());
-    assert!(claim.iter().all(|l| !l.contains("host-bootstrap")), "no class host-bootstrap with the switch off\n{}", o.dump());
-    assert!(!o.stdout.contains("host-bootstrap"), "nothing is classed host-bootstrap with the switch off\n{}", o.dump());
+    assert!(claim.iter().all(|l| !l.contains("host-bootstrap")), "no class host-bootstrap with the no seed dirs\n{}", o.dump());
+    assert!(!o.stdout.contains("host-bootstrap"), "nothing is classed host-bootstrap with the no seed dirs\n{}", o.dump());
 }
 
 #[test]
-fn with_examples_on_an_exact_counters_claim_is_listed_host_bootstrap_not_counted() {
+fn with_seed_dirs_an_exact_counters_claim_is_listed_host_bootstrap_not_counted() {
     require_js!();
     require_stock!();
     let d = private_tempdir::private_tempdir();
@@ -1378,7 +1379,7 @@ fn with_examples_on_an_exact_counters_claim_is_listed_host_bootstrap_not_counted
 }
 
 #[test]
-fn with_examples_on_a_tampered_counters_claim_is_counted() {
+fn with_seed_dirs_a_tampered_counters_claim_is_counted() {
     require_js!();
     require_stock!();
     let d = private_tempdir::private_tempdir();
@@ -1392,7 +1393,7 @@ fn with_examples_on_a_tampered_counters_claim_is_counted() {
 }
 
 #[test]
-fn with_examples_on_a_deeper_descendant_under_counters_is_counted_and_named() {
+fn with_seed_dirs_a_deeper_descendant_under_counters_is_counted_and_named() {
     require_js!();
     require_stock!();
     let d = private_tempdir::private_tempdir();
@@ -1405,7 +1406,7 @@ fn with_examples_on_a_deeper_descendant_under_counters_is_counted_and_named() {
 }
 
 #[test]
-fn with_examples_on_a_policy_on_counters_makes_the_claim_counted() {
+fn with_seed_dirs_a_policy_on_counters_makes_the_claim_counted() {
     require_js!();
     require_stock!();
     let d = private_tempdir::private_tempdir();
@@ -1418,7 +1419,7 @@ fn with_examples_on_a_policy_on_counters_makes_the_claim_counted() {
 }
 
 #[test]
-fn with_examples_on_a_redeployed_counters_verb_makes_the_claim_counted() {
+fn with_seed_dirs_a_redeployed_counters_verb_makes_the_claim_counted() {
     require_js!();
     require_stock!();
     let d = private_tempdir::private_tempdir();

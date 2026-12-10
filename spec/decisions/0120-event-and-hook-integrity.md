@@ -341,7 +341,7 @@ updated to describe the new contract, and this ADR records the departure (Ruling
 ## Rulings
 
 The acceptance on 2026-10-18 settled the five points the draft left open (recorded on PR #410 and
-stackumi/restact-specs#13):
+restact/restact#13):
 
 1. `gap` is reserved along with the three lifecycle names (D1).
 2. `invalidate` is the anchor idiom's name, and the catalog registry's `page.subscribe` row is
@@ -450,7 +450,7 @@ the `plugins/` skills. Edits:
 
 ## Draft and registry text
 
-stackumi/restact-specs#13 carries the exact text. In summary:
+restact/restact#13 carries the exact text. In summary:
 
 - §Events, the lifecycle-hooks bullet: "invoke that object's matching hook if one resolves" gains
   "and its registrant may read the object", and new sentences in the same bullet state D8's gate,
@@ -586,7 +586,7 @@ The byte bounds on published events (restact#645) settled these points in D3's l
   among them, each within the data cap plus its topic, and all together within the across-topic budget.
   The worker's error detail is cut to a fixed size, and its stdout is read up to a limit derived from the
   verb memory ceiling and these caps. A reply over the limit is a failed worker, and the root verb is
-  charged its whole fuel limit, as for a kill.
+  charged its whole fuel limit; a kill is charged that limit plus the forfeits the worker reported (ADR-0180, amendment 2026-12-08).
 
 ## References
 

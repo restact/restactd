@@ -10,10 +10,10 @@ summary: >-
 ---
 # ADR-0141 — The core admits query input and a wall-clock bound; upload stays optional (amends ADR-0015)
 
-**Status.** Proposed 2026-11-03; accepted 2026-11-05. **Origin.** stackumi/restact#45 (the spec
-decisions of the split, stackumi/restact#40) and stackumi/restact#39 (the npm second implementation).
-The core draft applies parts 1, 3 and 4 (stackumi/restact#64). Part 2 is not adopted (Chris,
-2026-11-05, ruling D13(b) on stackumi/restact#81, with Nathan's agreement).
+**Status.** Proposed 2026-11-03; accepted 2026-11-05. **Origin.** restact/restact#45 (the spec
+decisions of the split, restact/restact#40) and restact/restact#39 (the npm second implementation).
+The core draft applies parts 1, 3 and 4 (restact/restact#64). Part 2 is not adopted (Chris,
+2026-11-05, ruling D13(b) on restact/restact#81, with Nathan's agreement).
 
 **What this ADR amends**
 
@@ -32,7 +32,7 @@ have moved since. Every server we know of reads a function's input from `?input=
 browser cannot send a `GET` with a body, yet the core treated that form as optional. Verb upload
 through `POST /v1/modules` is how every client deploys, and restactd advertises `code-management`
 and `verb-reference-deployment` unconditionally, yet both were optional. And the core required a
-compute limit that only a fuel-metering engine can meet exactly: a Node host (stackumi/restact#39, restactd#818)
+compute limit that only a fuel-metering engine can meet exactly: a Node host (restact/restact#39, restactd#818)
 can bound a request by wall clock, adding interpreter steps once its runner counts them, but has
 no fuel.
 
@@ -66,7 +66,7 @@ The mandatory core of ADR-0015 changes in four ways.
    (fuel, instructions or interpreter steps). One request tree shares one deadline and, where
    compute is metered, one compute budget; it ends with `408` or `429`.
 
-`data-plane` and `composition` stay optional. stackumi/restact#45 suggests promoting them as well; that needs its
+`data-plane` and `composition` stay optional. restact/restact#45 suggests promoting them as well; that needs its
 own ruling.
 
 ## Rationale
@@ -98,7 +98,7 @@ own ruling.
 - A client that checks for `query-input` keeps working, because every server advertises it. A
   client that deploys checks for `code-management` and `verb-reference-deployment` first.
 
-## Amendment (2026-11-10, stackumi/restact#74, restactd#1149): a server-ended deadline is 504
+## Amendment (2026-11-10, restact/restact#74, restactd#1149): a server-ended deadline is 504
 
 The core draft answers a request the server ends at its own deadline with `504` `timeout`, and `408` only for a request whose content was still arriving. Read this record's `408` for the wall-clock bound as `504`.
 

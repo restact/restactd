@@ -20,6 +20,7 @@ sources:
   - path: scripts/spike-smoke.sh
   - path: scripts/auth-test.sh
   - path: host/src/identity.rs
+  - path: host/src/write_scope.rs
   - path: spec/decisions/0173-pairwise-caller-identity.md
 ---
 
@@ -40,6 +41,7 @@ property's ACL registry-wide against the object's `$owner` — identical to the 
 `check_object_write` / `check_object_size` (data.rs), shared verbatim by the data plane, the
 buffered capability checks, and the ADR-0046 atomic commit (`persist_atomic` in wasm_exec.rs).
 A change to authorization belongs in that shared core, never in one caller of it.
+One rule is deliberately applied at every call site instead, through one helper: the invocation write scope (ADR-0187). It is not authorization of the caller, it is a deny-only bound the caller sets on one request, and it must also cover writes the shared core never sees (`event.publish`, the `runs_as` switch, a typed connector call). `write_scope_refusal`, beside `write_stateless_refusal` in `data.rs`, is the single predicate for a write by path: every write import and `publish` ask it. The `runs_as` switch in `invoke_core` and the connector call ask `TreeWriteScope::admits_owner` instead, since they decide on the owner of the verb or connector, not a path. The commit re-asks `write_scope_refusal` for each written object as a backstop. A new write function added without the call is unscoped, so the per-function cells in `scripts/write-scope-test.sh` are its guard.
 Property values are typed JSON (ADR-0136): every writer (data plane, verb `set`/`set-at`/`set-at-if`, native `set_value`, lifecycle) passes `canonical_json::normalize_value` in `host/src/canonical_json.rs`, the single admission point for the I-JSON number rule and the `MAX_VALUE_DEPTH` bound (64 levels, a constant, not an environment variable); typed values grant no authority.
 
 **C2 — function purity.** Each frame carries its verb kind; a `function` may not mutate observable

@@ -113,7 +113,8 @@ crate is on crates.io, depend on it by path from a checkout, as shown above.
 
 Worked examples: [`examples/word-count-sdk`](../examples/word-count-sdk) (function, `plugin`) and
 [`examples/summarize-sdk`](../examples/summarize-sdk) (composing action, `compose` feature), plus
-[`examples/obj-probe-sdk`](../examples/obj-probe-sdk) (the `object` and `event` features).
+[`examples/obj-probe-sdk`](../examples/obj-probe-sdk) (the `object` and `event` features) and
+[`examples/obj-probe-wscope-sdk`](../examples/obj-probe-wscope-sdk) (the `object` feature alone).
 
 ## Editor types for JavaScript and Python verbs
 
@@ -179,4 +180,4 @@ arguments by keyword as well as by position; every other call is positional only
   [docs/authoring-verbs.md](../docs/authoring-verbs.md#python-server-side-no-toolchain)).
 - **Tier 2 (to document):** TinyGo, C/C++ (WASI-SDK), and Rust-as-source — any source the host can
   compile to a `rest-act:plugin@0.1.0` component via a sandboxed build step (deferred;
-  [source-languages registry](https://github.com/stackumi/restact/blob/main/registries/source-languages.md)).
+  [source-languages registry](https://github.com/restact/restact/blob/main/registries/source-languages.md)).

@@ -9,7 +9,10 @@
 use std::path::{Path, PathBuf};
 use wasmtime::component::{Component, Linker, Val};
 use wasmtime::{Config, Engine, Store, StoreContextMut};
-use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
+use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxView, WasiView};
+
+mod js_runner_support;
+use js_runner_support::pinned_wasi;
 
 /// Safety-net fuel, far above what the corpus needs.
 const FUEL: u64 = 100_000_000_000;
@@ -40,7 +43,7 @@ fn run_case(engine: &Engine, component: &Component, script: &str) -> String {
         .unwrap();
     linker.allow_shadowing(false);
     linker.define_unknown_imports_as_traps(component).unwrap();
-    let st = St { wasi: WasiCtxBuilder::new().build(), table: ResourceTable::new() };
+    let st = St { wasi: pinned_wasi().build(), table: ResourceTable::new() };
     let mut store = Store::new(engine, st);
     store.set_fuel(FUEL).unwrap();
     let instance = linker.instantiate(&mut store, component).expect("instantiate runner");
@@ -80,6 +83,8 @@ fn builtin_results_match_the_recorded_goldens() {
         Err(e) => panic!("RESTACT_REQUIRE_JS=1 but js_runner.wasm unavailable: {e}"),
     };
     let mut cfg = Config::new();
+    // nextest runs each test in its own process, so a parallel compile per process oversubscribes the CPUs (#1967).
+    cfg.parallel_compilation(false);
     cfg.consume_fuel(true);
     let engine = Engine::new(&cfg).unwrap();
     let component = Component::new(&engine, &wasm).unwrap();

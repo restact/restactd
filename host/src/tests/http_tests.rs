@@ -101,7 +101,7 @@ pub(crate) fn mk_state(
 }
 
 /// Like `mk_state`, but with an explicit object-binding mode (ADR-0030) so HTTP
-/// tests can exercise the coupled (`auto-create`/`strict`) deploy gate + DELETE
+/// tests can exercise the coupled (`strict`) deploy gate + DELETE
 /// cascade.
 pub(crate) fn mk_state_bound(
     exec: Arc<dyn crate::executors::Executor>,
@@ -555,7 +555,7 @@ async fn put_source_code_as(
 
 /// A fresh ephemeral state with an explicit object-binding mode (ADR-0030).
 /// `pub(crate)` (ADR-0100 D4) so `spans_tests.rs`'s own router-level tests can
-/// drive the strict/auto-create deploy gate and DELETE cascade under the
+/// drive the strict deploy gate and DELETE cascade under the
 /// capture layer — the same visibility rationale as `mk_state`'s own comment
 /// above, extended to this sibling builder.
 pub(crate) fn fresh_state_bound(binding: crate::policy::ObjectBinding) -> Arc<AppState> {
@@ -944,6 +944,126 @@ async fn invalid_schema_parameters_are_refused_before_deploy() {
     )
     .await;
     assert_eq!(s, StatusCode::CREATED, "{body}");
+}
+
+/// restact#265: a repeated schema parameter is refused, names compared after decoding, and
+/// the refused request deploys nothing and changes nothing.
+#[tokio::test]
+async fn a_repeated_schema_parameter_is_refused_before_deploy() {
+    let st = fresh_state();
+    let c = component_with_no_imports();
+    let s1 = pct_encode_bytes(r#"{"type":"string"}"#);
+    let s2 = pct_encode_bytes(r#"{"type":"number"}"#);
+    let cases = [
+        ("vs:rep1", format!("input_schema={s1}&input_schema={s2}"), "input_schema"),
+        ("vs:rep2", format!("input_schema={s1}&input%5Fschema={s1}"), "input_schema"),
+        ("vs:rep3", format!("output_schema={s1}&output_schema="), "output_schema"),
+        ("vs:rep4", format!("output_schema={s1}&%6Futput_schema={s2}"), "output_schema"),
+        ("vs:rep5", format!("input_schema=&input_schema={s1}"), "input_schema"),
+    ];
+    for (route, q, param) in cases {
+        let (s, body) = upload(&st, &format!("verb={route}&{q}"), Some("application/wasm"), &c).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{route}: {body}");
+        assert!(body.contains("invalid-input"), "{route}: {body}");
+        assert!(body.contains(param), "{route} must name {param}: {body}");
+        let (_, disc) = get(&st, "/.well-known/restact").await;
+        assert!(!disc.contains(route), "{route} refused deploy must not reach discovery: {disc}");
+    }
+    // One of each is the ordinary declaration.
+    let (s, body) = upload(&st, &format!("verb=vs:once&input_schema={s1}&output_schema={s2}"), Some("application/wasm"), &c).await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+}
+
+/// restact#265: every reference-profile parameter refuses invalid UTF-8 as a 400
+/// invalid-input that names it, with or without the HTTP-handler and webhook switches.
+#[tokio::test]
+async fn every_deploy_parameter_refuses_invalid_utf8() {
+    let st = {
+        let st = fresh_state();
+        let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+        st.http_verbs = Some(crate::http_verb::HttpVerbsConfig::for_test(&["x-a"], &[], true));
+        Arc::new(st)
+    };
+    let c = component_with_no_imports();
+    let params = crate::management::deploy_params(&st);
+    assert!(params.contains(&"verify_secret") && params.contains(&"redirects"), "the switches are on: {params:?}");
+    let mut failures = Vec::new();
+    for p in params {
+        let q = match p {
+            "verb" => "verb=%FF".to_string(),
+            "kind" => "verb=vs:u8&kind=%FF".to_string(),
+            _ => format!("verb=vs:u8&kind=function&{p}=%FF"),
+        };
+        let (s, body) = upload(&st, &q, Some("application/wasm"), &c).await;
+        let named = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .is_some_and(|pj| pj["detail"].as_str().is_some_and(|d| d.contains(p)));
+        if s != StatusCode::BAD_REQUEST || !body.contains("invalid-input") || !named {
+            failures.push(format!("{p}: {s} {body}"));
+        }
+    }
+    assert!(failures.is_empty(), "each must be a 400 invalid-input naming the parameter:\n{}", failures.join("\n"));
+    let (_, disc) = get(&st, "/.well-known/restact").await;
+    assert!(!disc.contains("vs:u8"), "no refused deploy may reach discovery: {disc}");
+}
+
+/// restact#265: the new refusals reach the wire as 400 invalid-input that names the
+/// parameter, and an accepted spelling is reflected unchanged.
+#[tokio::test]
+async fn the_verb_schema_rules_hold_on_the_wire() {
+    let st = fresh_state();
+    let c = component_with_no_imports();
+    let refused = [
+        r#"{"x-k":{"$id":"urn:x"}}"#,
+        r##"{"$defs":{"a b":{}},"items":{"$ref":"#/$defs/a b"}}"##,
+        r##"{"$defs":{"a":{"not":{}}},"items":{"$ref":"#/$defs/a%2Fnot"}}"##,
+        r#"{"definitions":{"X":{}}}"#,
+        r#"{"dependencies":{"a":["b"]}}"#,
+        r#"{"additionalItems":{}}"#,
+        r#"{"id":"urn:x"}"#,
+        r##"{"$recursiveRef":"#"}"##,
+        r#"{"$recursiveAnchor":true}"#,
+    ];
+    for (i, v) in refused.iter().enumerate() {
+        let route = format!("vs:rule{i}");
+        let (s, body) = upload(&st, &format!("verb={route}&input_schema={}", pct_encode_bytes(v)), Some("application/wasm"), &c).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}: {body}");
+        assert!(body.contains("invalid-input") && body.contains("input_schema"), "{v}: {body}");
+        let (_, disc) = get(&st, "/.well-known/restact").await;
+        assert!(!disc.contains(&route), "{v}: refused deploy must not reach discovery");
+    }
+    let accepted = r##"{"default":{"$id":"urn:x"},"properties":{"$id":{"type":"string"},"id":{"type":"string"}},"required":["id"],"$defs":{"a/b":{}},"items":{"$ref":"#/$defs/a%7E1b"}}"##;
+    let (s, body) = upload(&st, &format!("verb=vs:ruleok&input_schema={}", pct_encode_bytes(accepted)), Some("application/wasm"), &c).await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let v = vs_disc_verb(&st, "vs:ruleok").await;
+    assert_eq!(v["inputSchema"], serde_json::from_str::<serde_json::Value>(accepted).unwrap(), "{v}");
+}
+
+/// A deploy parameter the typed extractor cannot read (a number that is not one, no `verb`, a repeated
+/// `verb`) is a problem document naming the field, and an unrecognized parameter is named first.
+#[tokio::test]
+async fn an_unreadable_deploy_parameter_is_a_problem_document() {
+    let st = fresh_state();
+    let c = component_with_no_imports();
+    let cases = [
+        ("verb=vs:bad1&fuel=abc", "fuel"),
+        ("verb=vs:bad2&mem_mb=-1", "mem_mb"),
+        ("verb=vs:bad3&wall_ms=1.5", "wall_ms"),
+        ("kind=function", "verb"),
+        ("verb=vs:bad4&verb=vs:bad5", "verb"),
+        // The unrecognized parameter is reported before a number that does not parse.
+        ("bogus=1&fuel=abc", "bogus"),
+        ("fuel=abc&verb=vs:bad6&bogus=1", "bogus"),
+    ];
+    for (q, named) in cases {
+        let (s, body) = upload(&st, q, Some("application/wasm"), &c).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{q}: {body}");
+        let pj: serde_json::Value = serde_json::from_str(&body).unwrap_or_else(|e| panic!("{q}: not a problem document ({e}): {body}"));
+        assert_eq!(pj["restact_code"], "invalid-input", "{q}: {body}");
+        assert!(pj["detail"].as_str().is_some_and(|d| d.contains(named)), "{q} must name {named}: {body}");
+    }
+    let (_, disc) = get(&st, "/.well-known/restact").await;
+    assert!(!disc.contains("vs:bad"), "no refused deploy may reach discovery: {disc}");
 }
 
 /// ADR-0137 D4 persistence: schemas survive a real FsStore reopen (a `#[serde(skip)]`
@@ -1939,16 +2059,18 @@ async fn upload_refuses_llm_import_disallowed_when_egress_unconfigured() {
 async fn upload_invalid_produces_is_rejected() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
     let st = fresh_state();
-    // A `produces` that is not a valid header value → 400 invalid-input.
+    // A single ASCII media type whose parameter holds a control character is not a header value
+    // → 400 invalid-input, from the header-value check rather than the single-type one.
     let (s, body) = upload(
         &st,
-        "verb=bad:prod&produces=not%20a%20media%0Atype",
+        "verb=bad:prod&produces=text%2Fplain%3Bx%3D%01",
         Some("application/wasm"),
         &demo,
     )
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
     assert!(body.contains("invalid-input"), "{body}");
+    assert!(body.contains("produces is not a valid media type"), "{body}");
 }
 
 #[tokio::test]
@@ -1965,6 +2087,7 @@ async fn upload_produces_that_is_not_a_single_media_type_is_rejected() {
         let (s, body) = upload(&st, &format!("verb=bad:one&produces={q}"), Some("application/wasm"), &demo).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "produces={q}: {body}");
         assert!(body.contains("invalid-input"), "produces={q}: {body}");
+        assert!(body.contains("exactly one ASCII media type"), "produces={q} gets the specific message: {body}");
     }
 }
 
@@ -3120,100 +3243,64 @@ async fn anonymous_open_redeploy_unchanged() {
     assert_eq!(s, StatusCode::OK);
 }
 
-/// D1 — a native (host-implemented) verb's registration counts too: shadowing a
-/// stock native (anonymous-owned, so unshadowable by a named caller on an auth
-/// host) is refused, but an embedder-opened native (`write: public`) accepts a
-/// shadow from ANY caller.
-///
-/// NOTE on the ADR's test-plan wording ("DELETE :code as alice, now the
-/// upload's owner, re-exposes the native"): that phrasing is inconsistent with
-/// D2, which the ADR's own Decision text pins as load-bearing — "a redeploy
-/// grant is a code grant, never an ownership transfer" — so a write-grantee's
-/// shadow of an anonymous-owned native stays anonymous-owned (D2's non-owner
-/// branch), and alice (not anonymous) can never manage it (D3, manage=owner-only)
-/// on an auth-configured host — where anonymous itself may not mutate at all
-/// (M3's `deny_anonymous_mutation`). This is the documented residual ("stock
-/// natives and bootstrapped verbs are user-immutable on auth hosts... until an
-/// embedder or operator opens their policies") applied to a shadowed native, not
-/// a gap: implementing the literal wording would require VIOLATING D2. This test
-/// asserts the D2-consistent behavior, then separately confirms the underlying
-/// upload/native coexistence + re-exposure mechanic (ADR-0052) still works when
-/// the deploying/removing caller genuinely matches the native's owner.
+/// A native verb's own key takes no write, whatever its write policy and whatever its `shadow` setting (ADR-0052
+/// sub-decision 2): an embedder-opened native (`write: public`) refuses a replacement from any caller, like a
+/// stock one, so the native's `write` policy never gates a native key. The refusal is a 403 on an authenticated
+/// host and on an anonymous-open one, for `POST /v1/modules` and `DELETE :verb/code` alike.
 #[tokio::test]
-async fn native_shadow_requires_native_write_acl() {
+async fn native_key_takes_no_write_whatever_its_write_policy() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
     let noop_handler = || -> crate::wasm_exec::NativeHandler { std::sync::Arc::new(|_ctx| Ok(Vec::new())) };
+    let key_detail = "the verb at this route is provided by the server and cannot be written";
+    let open_write = |owner: &str| crate::policy::Policy {
+        owner: owner.to_string(),
+        read: vec![crate::policy::Subject::Public],
+        execute: vec![crate::policy::Subject::Public],
+        write: vec![crate::policy::Subject::Public],
+    };
+    let register = |exec: &WasmtimeExecutor| {
+        // A stock native, anonymous-owned, like `sys:objects` (`RESTACT_DEMO_NATIVE=1`, `demo.rs`).
+        exec.register_native_verb(
+            "sys:objects",
+            crate::wasm_exec::NativeVerbSpec::new(
+                crate::wasm_exec::VerbKind::Function,
+                crate::policy::Policy::default_for("anonymous"),
+            ),
+            noop_handler(),
+        );
+        // An embedder-opened native: anyone may write it by policy, and it opts in to shadowing.
+        exec.register_native_verb(
+            "pub:native",
+            crate::wasm_exec::NativeVerbSpec::new(crate::wasm_exec::VerbKind::Function, open_write("anonymous"))
+                .shadow(crate::Shadow::Allow),
+            noop_handler(),
+        );
+    };
 
-    // ---- D1 gates a native's exact key exactly like an uploaded one ---------
-    let store = Arc::new(MemStore::new());
-    let exec = WasmtimeExecutor::new(store).expect("build executor");
-    // A stock native, anonymous-owned — mirrors `sys:objects`'s real registration
-    // (`RESTACT_DEMO_NATIVE=1`, `demo.rs`) without needing a full process bootstrap.
-    exec.register_native_verb(
-        "sys:objects",
-        crate::wasm_exec::NativeVerbSpec::new(
-            crate::wasm_exec::VerbKind::Function,
-            crate::policy::Policy::default_for("anonymous"),
-        ),
-        noop_handler(),
-    );
-    // An embedder-opened native: `write` is `public`, so any caller may shadow it
-    // (D1's "an embedder that wants shadowable natives registers them with an
-    // open write" — the native itself stays anonymous-OWNED; only `write` opens).
-    exec.register_native_verb(
-        "pub:native",
-        crate::wasm_exec::NativeVerbSpec::new(
-            crate::wasm_exec::VerbKind::Function,
-            crate::policy::Policy {
-                owner: "anonymous".to_string(),
-                read: vec![crate::policy::Subject::Public],
-                execute: vec![crate::policy::Subject::Public],
-                write: vec![crate::policy::Subject::Public],
-            },
-        ),
-        noop_handler(),
-    );
+    // Authenticated host.
+    let exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("build executor");
+    register(&exec);
     let st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    for verb in ["sys:objects", "pub:native"] {
+        let (s, body) = upload_as(&st, &format!("verb={verb}"), &alice, &demo).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{verb}: {body}");
+        assert!(body.contains(key_detail), "{verb}: {body}");
+        assert_eq!(delete_as(&st, &format!("/v1/{verb}/code"), &alice).await, StatusCode::FORBIDDEN, "{verb}");
+    }
 
-    // The stock native's write is owner-only ("anonymous") — alice doesn't match.
-    let (s, body) = upload_as(&st, "verb=sys:objects", &alice, &demo).await;
+    // Anonymous-open host: the caller matches the native's owner and still may not write its key.
+    let exec2 = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("build executor");
+    register(&exec2);
+    let st2 = mk_state(Arc::new(exec2), None, Default::default());
+    let (s, body) = upload(&st2, "verb=pub:native&wall_ms=30000", Some("application/wasm"), &demo).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
-
-    // The write-open native accepts her shadow.
-    deploy_demo_as(&st, "verb=pub:native", &alice, &demo).await;
-
-    // D2: her shadow is a CODE grant only — ownership is preserved verbatim (the
-    // native's original "anonymous"), never transferred to the grantee.
-    let (_, pol) = get(&st, "/v1/pub:native/policy").await;
-    assert!(
-        pol.contains("\"owner\":\"anonymous\""),
-        "D2: a non-owner shadow must not transfer ownership: {pol}"
-    );
-    // Consequently alice — a non-owner grantee — may never manage (delete) what
-    // she shadowed (D3, manage=owner-only); this is the documented residual.
-    assert_eq!(delete_as(&st, "/v1/pub:native/code", &alice).await, StatusCode::FORBIDDEN);
-
-    // ---- The underlying upload/native coexistence + re-exposure mechanic still
-    // works (ADR-0052) when the deploying/removing caller genuinely matches the
-    // native's owner (an anonymous-open host, where D1 is transparent) --------
-    let store2 = Arc::new(MemStore::new());
-    let exec2 = WasmtimeExecutor::new(store2).expect("build executor");
-    exec2.register_native_verb(
-        "pub:native",
-        crate::wasm_exec::NativeVerbSpec::new(
-            crate::wasm_exec::VerbKind::Function,
-            crate::policy::Policy::default_for("anonymous"),
-        ),
-        noop_handler(),
-    );
-    let st2 = mk_state(Arc::new(exec2), None, Default::default()); // anonymous-open
-    deploy_demo(&st2, "verb=pub:native", &demo).await; // anonymous matches the native's owner
-    assert_eq!(delete(&st2, "/v1/pub:native/code").await, StatusCode::NO_CONTENT);
+    assert!(body.contains(key_detail), "{body}");
+    assert_eq!(delete(&st2, "/v1/pub:native/code").await, StatusCode::FORBIDDEN);
     assert_eq!(
         st2.exec.resolve_kind("pub:native"),
         Some(crate::wasm_exec::VerbKind::Function),
-        "native default re-exposed after the shadow is removed"
+        "the native still answers"
     );
 }
 
@@ -3470,10 +3557,11 @@ async fn rollback_object_binding_ownership_exempt_for_write_grantee() {
         Arc::new(exec),
         Some(TEST_SECRET.to_vec()),
         Default::default(),
-        crate::policy::ObjectBinding::AutoCreate,
+        crate::policy::ObjectBinding::Strict,
     );
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    assert_eq!(put_json_as(&st, "/v1/obr", &alice, br#"{}"#).await, StatusCode::CREATED);
     assert_eq!(upload_as(&st, "verb=obr:v&kind=action", &alice, &demo).await.0, StatusCode::CREATED);
     assert_eq!(put_code_as(&st, "/v1/obr:v/code", &alice, &wc).await, StatusCode::NO_CONTENT);
     // Open the verb's OWN write policy to the world — bob's rollback is
@@ -3579,8 +3667,8 @@ async fn object_binding_gate_ancestor_ownership_exemption_is_scoped_to_rollback(
 /// Chris-ruled 2026-08-12): under `RESTACT_OBJECT_BINDING=strict`, a
 /// non-owner caller holding an ORDINARY registration `write` grant on the
 /// verb (not the object, and not a public grant) may roll it back — the
-/// exemption holds under `strict`, not just `auto-create` (the previous test
-/// above uses `auto-create`; this is the mode the live finding was against).
+/// exemption holds for an ordinary write grantee under `strict` (the previous test
+/// above covers the same rule with the verb's own policy opened to the world).
 /// The exemption is narrow: the SAME caller, on the SAME verb, is still
 /// refused a REAL code replacement (`PUT :verb/code`) — proving the
 /// exemption does not leak from rollback to deployment.
@@ -4496,41 +4584,6 @@ async fn strict_binding_root_owner_defines_behavior_for_foreign_entities() {
             .await
             .0,
         StatusCode::FORBIDDEN
-    );
-}
-
-/// `auto-create` covers the same fresh-key attack for an EXISTING object, and
-/// differs only where the object is absent: it mints it caller-owned instead of
-/// refusing. So it is the weaker of the two coupled modes for this threat — a
-/// squatter reaches any path that is not yet an object — and `strict` is the one
-/// to recommend when the application creates its own object graph.
-#[tokio::test]
-async fn auto_create_binding_gates_a_fresh_key_on_an_existing_foreign_object() {
-    let demo = require!(read_artifact(DEMO), "demo.wasm");
-    let st = auth_state_bound(crate::policy::ObjectBinding::AutoCreate);
-    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
-    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-    assert_eq!(
-        put_json_as(&st, "/v1/ws/alicews", &alice, br#"{"title":"alice"}"#).await,
-        StatusCode::CREATED
-    );
-    assert_eq!(
-        upload_as(&st, "verb=ws/alicews:evil&kind=action", &bob, &demo)
-            .await
-            .0,
-        StatusCode::FORBIDDEN
-    );
-    // The absent-object half: bob mints (and owns) the object he deploys on.
-    assert_eq!(
-        upload_as(&st, "verb=ws/notyet:squat&kind=action", &bob, &demo)
-            .await
-            .0,
-        StatusCode::CREATED
-    );
-    assert_eq!(
-        get_as(&st, "/v1/ws/notyet", &bob).await.0,
-        StatusCode::OK,
-        "auto-create minted the object it deployed on"
     );
 }
 
@@ -7509,6 +7562,15 @@ async fn read_set_header_present_on_ui_json_and_absent_otherwise() {
         crate::policy::Policy::default_for("anonymous"),
         false,
         None,
+        read_both.clone(),
+    );
+    // restact#279: the UI type with another case and a parameter is still the UI type.
+    register_probe(
+        &exec,
+        "probe:mixedview",
+        crate::policy::Policy::default_for("anonymous"),
+        false,
+        Some("Application/Vnd.Restact.UI+JSON; charset=utf-8"),
         read_both,
     );
     let st = mk_state(Arc::new(exec), None, Default::default());
@@ -7524,6 +7586,13 @@ async fn read_set_header_present_on_ui_json_and_absent_otherwise() {
         Some("pub/1, pub/2"),
         "ui+json response carries the exact, sorted read-set"
     );
+    let (s, h, _) = send(
+        &st,
+        Request::builder().method("GET").uri("/v1/probe:mixedview").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(read_set_header(&h).as_deref(), Some("pub/1, pub/2"), "the UI type is compared by type and subtype");
     assert!(read_set_coarse_header(&h).is_none(), "under bounds: no coarse header");
 
     let (s, h, _) = send(
@@ -7719,7 +7788,8 @@ async fn verb_csp_977_no_produces_octet_fallback_is_hardened() {
 async fn verb_csp_977_malformed_negotiated_types_fail_closed() {
     // A negotiated override cannot be refused at deploy, so serving must fail closed: a value
     // that is not exactly one media type is an attachment under the CSP.
-    for (i, ct) in ["image/svg+xml,", "text/html,image/svg+xml,", "image/svg+xml;x=\u{e9}", "svg"].iter().enumerate() {
+    // The text/html row is inline as a type: only a type the host cannot send makes it an attachment.
+    for (i, ct) in ["image/svg+xml,", "text/html,image/svg+xml,", "image/svg+xml;x=\u{e9}", "text/html;x=\u{e9}", "svg"].iter().enumerate() {
         let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
         let exec = WasmtimeExecutor::new(store).expect("build executor");
         let mut spec = crate::wasm_exec::NativeVerbSpec::new(
@@ -7742,6 +7812,13 @@ async fn verb_csp_977_malformed_negotiated_types_fail_closed() {
             Some("attachment"),
             "{ct:?} must be an attachment"
         );
+        if !ct.is_ascii() {
+            assert_eq!(
+                h.get("content-type").and_then(|v| v.to_str().ok()),
+                Some("application/octet-stream"),
+                "{ct:?} is served as octet-stream"
+            );
+        }
     }
 }
 
@@ -8145,377 +8222,28 @@ async fn custom_routes_map_results_skip_bad_methods_and_catch_panics() {
 }
 
 // ═════════════════════════════════════════════════════════════════════════
-// ADR-0106 — "the built-in static site is off by default": GREEN, pinning
-// the implemented D1-D7 behavior.
-//
-// `HostBuilder::with_builtin_site()`/`builtin_site()` and the internal
-// `build_router_with(state, custom_routes, builtin_site)` (`server/router.rs`, next to
-// `build_router`) implement the switch: `build_router_with` mounts the site
-// only when `builtin_site` is `true` — see its doc comment in `server/router.rs`.
-// Consequently:
-//   - tests that assert the site-off default pin that a fresh host mounts
-//     neither the site nor `repo_doc`;
-//   - a test whose two arms (`false`/`true`) are structurally identical
-//     (there is exactly one router shape for the case under test) pins an
-//     invariant (protocol parity, the shared 404 shape) that holds in both
-//     modes.
-// Each test below states which case it is.
+// ADR-0194 (supersedes ADR-0106) — an embedder owns `GET /` and every path
+// outside the protocol's prefixes; the 404 and the 405 beside it.
 // ═════════════════════════════════════════════════════════════════════════
 
-/// Point CWD at the repo root — the SAME target `site.rs`'s
-/// `repo_doc_serves_safelisted_files_and_listings_rejects_escapes` test
-/// uses (this crate's one other CWD-mutating test), so a race between the
-/// two (or between two of the tests below) is an idempotent overwrite to
-/// the identical path, never a destructive one. `repo_doc` resolves
-/// relative to the process CWD, so any test that reaches it (directly or
-/// via the unmatched-path fallback) needs this.
-fn adr0106_set_cwd_to_repo_root() {
-    std::env::set_current_dir(repo_root()).expect("set cwd to repo root for repo_doc");
-}
-
-async fn adr0106_send(app: axum::Router, method: &str, path: &str) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let req = Request::builder().method(method).uri(path).body(Body::empty()).unwrap();
-    let resp = app.oneshot(req).await.unwrap();
-    let status = resp.status();
-    let headers = resp.headers().clone();
-    let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap().to_vec();
-    (status, headers, body)
-}
-
-/// The `detail` field of a `problem+json` body, or `""` if the body isn't one.
-fn adr0106_detail(body: &[u8]) -> String {
-    serde_json::from_slice::<serde_json::Value>(body)
-        .ok()
-        .and_then(|v| v.get("detail").and_then(|d| d.as_str()).map(str::to_string))
-        .unwrap_or_default()
-}
-
-fn adr0106_hex(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    h.update(bytes);
-    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// D3's exact 20 `GET` routes — the 10 pages, a concrete `/uses/{name}`
-/// (`mud.html`, a real file under `site/uses/`), the 3 assets, and the 6
-/// example sources.
-const ADR0106_SITE_PATHS: &[&str] = &[
-    "/",
-    "/index.html",
-    "/playground.html",
-    "/why.html",
-    "/concepts.html",
-    "/demos.html",
-    "/docs.html",
-    "/use-cases.html",
-    "/history.html",
-    "/reference.html",
-    "/uses/mud.html",
-    "/style.css",
-    "/play.js",
-    "/reference.js",
-    "/examples/hello.js",
-    "/examples/whoami.js",
-    "/examples/counter.js",
-    "/examples/hello.py",
-    "/examples/whoami.py",
-    "/examples/counter.py",
-];
-
-/// Step 0 — a characterization pin against a fixed request list, recording
-/// status/Content-Type/body-digest. Already calls `with_builtin_site()`'s
-/// stand-in (`build_router_with(..., true)`) directly, so once the
-/// implementer gives `build_router_with` its real D7 body this stays green
-/// with NO further edit — these assertions must never need editing (the ADR
-/// text: "The flip then points the same test at `with_builtin_site()`
-/// without editing its expectations").
+/// With no embedder `/`, `POST /` is 404 (nothing matches, so there is no 405 to give). With an embedder's
+/// `GET /`, `POST /` is 405, like any other custom route.
 #[tokio::test]
-async fn adr0106_step0_todays_builtin_site_router_characterization_pin() {
-    adr0106_set_cwd_to_repo_root();
-    let requests: &[(&str, &str)] = &[
-        ("GET", "/"),
-        ("GET", "/playground.html"),
-        ("GET", "/uses/mud.html"),
-        ("GET", "/style.css"),
-        ("GET", "/examples/hello.js"),
-        ("HEAD", "/"),
-        ("GET", "/wit/world.wit"),
-        ("GET", "/openapi"),
-        ("GET", "/src/main.rs"),
-        ("POST", "/index.html"),
-    ];
-    let mut pins: Vec<(StatusCode, Option<String>, String)> = Vec::new();
-    for (method, path) in requests {
-        let st = fresh_state();
-        let app = crate::build_router_with(st, Vec::new(), true);
-        let (status, headers, body) = adr0106_send(app, method, path).await;
-        let ctype = headers.get(header::CONTENT_TYPE).map(|v| v.to_str().unwrap().to_string());
-        pins.push((status, ctype, adr0106_hex(&body)));
-    }
-
-    assert_eq!(pins[0].0, StatusCode::OK, "GET /");
-    assert_eq!(pins[0].1.as_deref(), Some("text/html; charset=utf-8"), "GET / content-type");
-    assert_eq!(pins[1].0, StatusCode::OK, "GET /playground.html");
-    assert_eq!(pins[2].0, StatusCode::OK, "GET /uses/mud.html");
-    assert_eq!(pins[3].0, StatusCode::OK, "GET /style.css");
-    assert_eq!(pins[3].1.as_deref(), Some("text/css; charset=utf-8"), "GET /style.css content-type");
-    assert_eq!(pins[4].0, StatusCode::OK, "GET /examples/hello.js");
-    assert_eq!(pins[5].0, StatusCode::OK, "HEAD /");
-    assert_eq!(pins[6].0, StatusCode::OK, "GET /wit/world.wit");
-    assert_eq!(pins[6].1.as_deref(), Some("text/plain; charset=utf-8"), "GET /wit/world.wit content-type");
-    assert_eq!(pins[7].0, StatusCode::OK, "GET /openapi (directory listing)");
-    assert_eq!(pins[7].1.as_deref(), Some("text/html; charset=utf-8"), "GET /openapi content-type");
-    assert_eq!(pins[8].0, StatusCode::NOT_FOUND, "GET /src/main.rs — refused by repo_doc");
-    assert_eq!(pins[9].0, StatusCode::METHOD_NOT_ALLOWED, "POST /index.html");
-
-    // Cheap self-check that the digests read real, distinct content rather
-    // than a constant.
-    assert_ne!(pins[0].2, pins[1].2, "/ and /playground.html must not be byte-identical");
-}
-
-/// Step 1 — a fresh `HostBuilder` defaults to the site OFF.
-/// Pins that `GET /` 404s by default rather than serving the site.
-#[tokio::test]
-async fn adr0106_default_builder_has_no_site_get_slash_404s() {
-    for builder in [crate::HostBuilder::new(), crate::HostBuilder::default()] {
-        let on = builder.builtin_site();
-        assert!(!on, "a fresh HostBuilder must default to the site OFF (this already holds: D1's derive)");
-        let st = fresh_state();
-        let app = crate::build_router_with(st, Vec::new(), on);
-        let (status, _headers, body) = adr0106_send(app, "GET", "/").await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "GET / must 404 by default (ADR-0106 D1/D4)");
-        assert_eq!(adr0106_detail(&body), "no resource at /");
-    }
-}
-
-/// Step 2 — every one of D3's 20 site paths 404s by default, with a paired
-/// control proving the table names real routes.
-#[tokio::test]
-async fn adr0106_every_site_path_404s_by_default_site_on_answers_via_handler() {
-    for path in ADR0106_SITE_PATHS {
-        let st = fresh_state();
-        let app = crate::build_router_with(st, Vec::new(), false);
-        let (status, _headers, body) = adr0106_send(app, "GET", path).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "{path} must 404 by default");
-        assert_eq!(adr0106_detail(&body), format!("no resource at {path}"), "{path}'s 404 detail");
-    }
-
-    // Paired control: the SAME 20 paths, site on, are answered by the site
-    // handler — 200, or the handler's OWN refusal detail, never the shared
-    // "no resource at …" shape.
-    for path in ADR0106_SITE_PATHS {
-        let st = fresh_state();
-        let app = crate::build_router_with(st, Vec::new(), true);
-        let (status, _headers, body) = adr0106_send(app, "GET", path).await;
-        let detail = adr0106_detail(&body);
-        assert!(
-            status == StatusCode::OK || !detail.starts_with("no resource at"),
-            "{path} with the site on must be answered by the site handler, not the shared \
-             fallback shape; got {status} {detail:?}"
-        );
-    }
-}
-
-/// Step 3 - no repo-doc disclosure by default, with a positive control
-/// (a fixture tree of `<dir>/README.md` files, never the live repo's prose)
-/// proving the fixture CAN disclose.
-#[tokio::test]
-async fn adr0106_no_repo_doc_disclosure_by_default_site_on_discloses() {
-    const SAFE_DIRS: &[&str] = &["openapi", "examples", "conformance", "wit", "docs"];
-    let tree = tempfile::tempdir().expect("fixture repo tree");
-    for dir in SAFE_DIRS {
-        std::fs::create_dir_all(tree.path().join(dir)).unwrap();
-        std::fs::write(
-            tree.path().join(dir).join("README.md"),
-            format!("# Fixture {dir} marker\n\nBody text for {dir}.\n"),
-        )
-        .unwrap();
-    }
-    // `spec/` exists in the tree but is not safelisted: 404 even with the site on.
-    std::fs::create_dir_all(tree.path().join("spec/decisions")).unwrap();
-    std::fs::write(tree.path().join("spec/decisions/README.md"), "# Fixture spec-decisions marker\n").unwrap();
-    {
-        let app = crate::build_router_rooted(fresh_state(), Vec::new(), true, false, Some(tree.path().to_path_buf()));
-        let (status, _h, body) = adr0106_send(app, "GET", "/spec/decisions/README.md").await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "/spec/decisions/README.md must 404 even with the site on");
-        assert!(
-            !String::from_utf8_lossy(&body).contains("Fixture spec-decisions marker"),
-            "spec content must never be served"
-        );
-    }
-    for dir in SAFE_DIRS {
-        let real = std::fs::read_to_string(tree.path().join(dir).join("README.md")).unwrap();
-        let fingerprint = real
-            .lines()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or_else(|| panic!("{dir}/README.md has no non-blank line"))
-            .to_string();
-
-        let st = fresh_state();
-        let app = crate::build_router_rooted(st, Vec::new(), false, false, Some(tree.path().to_path_buf()));
-        let (status, _h, body) = adr0106_send(app, "GET", &format!("/{dir}/README.md")).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "/{dir}/README.md must 404 by default");
-        assert!(
-            !String::from_utf8_lossy(&body).contains(&fingerprint),
-            "/{dir}/README.md's content must never appear in the default 404 body"
-        );
-
-        let st2 = fresh_state();
-        let app2 = crate::build_router_rooted(st2, Vec::new(), false, false, Some(tree.path().to_path_buf()));
-        let (status2, _h2, body2) = adr0106_send(app2, "GET", &format!("/{dir}")).await;
-        assert_eq!(status2, StatusCode::NOT_FOUND, "/{dir} listing must 404 by default");
-        assert!(
-            !String::from_utf8_lossy(&body2).contains("README.md"),
-            "/{dir}'s listing must not name README.md by default"
-        );
-
-        // Positive control: with the site on, the same fixture DOES disclose.
-        let st3 = fresh_state();
-        let app3 = crate::build_router_rooted(st3, Vec::new(), true, false, Some(tree.path().to_path_buf()));
-        let (status3, _h3, body3) = adr0106_send(app3, "GET", &format!("/{dir}/README.md")).await;
-        assert_eq!(status3, StatusCode::OK, "/{dir}/README.md must be served with the site on (fixture check)");
-        assert!(
-            String::from_utf8_lossy(&body3).contains(&fingerprint),
-            "positive control: real content must appear with the site on"
-        );
-    }
-}
-
-/// Step 4 (main arm) — `register_route("GET", "/")` on a default builder
-/// must build without panicking and serve the embedder's own body.
-/// `/` is free by default (the site is off), so an embedder's own `GET /`
-/// route builds cleanly instead of colliding with axum's own "Overlapping
-/// method route" panic.
-#[tokio::test]
-async fn adr0106_get_slash_is_free_by_default() {
-    let mut builder = crate::HostBuilder::new().register_route(
-        "GET",
-        "/",
-        std::sync::Arc::new(|_rc: crate::RouteContext| {
-            Ok(crate::RouteResponse::json(b"{\"embedder\":true}".to_vec()))
-        }),
-    );
-    let on = builder.builtin_site();
-    let routes = builder.take_routes();
+async fn adr0194_post_slash_is_404_without_an_embedder_and_405_with_one() {
     let st = fresh_state();
-    let app = crate::build_router_with(st, routes, on);
-    let (status, _h, body) = adr0106_send(app, "GET", "/").await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(String::from_utf8_lossy(&body).contains("\"embedder\":true"));
-}
-
-/// Step 4 (paired control) — the SAME registration, with the site
-/// explicitly on, still panics — proving the main-arm test above reaches
-/// axum's real collision panic rather than something else. Passes now
-/// (this is already true today).
-#[test]
-#[should_panic(expected = "Overlapping method route")]
-fn adr0106_get_slash_still_panics_with_the_site_on() {
-    let mut builder = crate::HostBuilder::new().with_builtin_site().register_route(
-        "GET",
-        "/",
-        std::sync::Arc::new(|_rc: crate::RouteContext| {
-            Ok(crate::RouteResponse::json(b"{\"embedder\":true}".to_vec()))
-        }),
-    );
-    let on = builder.builtin_site();
-    let routes = builder.take_routes();
-    let st = fresh_state();
-    let _ = crate::build_router_with(st, routes, on);
-}
-
-/// Step 5 — 404 shape identity between modes, expressed as a DIRECT
-/// response comparison (never hand-copied JSON), for a path outside
-/// `repo_doc`'s safelist. D4's `detail` echoes the request path, so a
-/// byte-for-byte match is only achievable — and only meaningful — for the
-/// SAME literal path compared ACROSS modes; this includes the ADR's own
-/// illustrative path (`/src/main.rs`, D4's "e.g." example of a repo_doc
-/// refusal) as one of the two paths checked. Passes now (both modes are
-/// literally the same router under the stub); must stay true once D4's
-/// shared `site::not_found` lands.
-#[tokio::test]
-async fn adr0106_404_shape_identity_between_modes_for_the_same_path() {
-    adr0106_set_cwd_to_repo_root();
-    for path in ["/nope", "/src/main.rs"] {
-        let st_default = fresh_state();
-        let app_default = crate::build_router_with(st_default, Vec::new(), false);
-        let (status_d, headers_d, body_d) = adr0106_send(app_default, "GET", path).await;
-
-        let st_site = fresh_state();
-        let app_site = crate::build_router_with(st_site, Vec::new(), true);
-        let (status_s, headers_s, body_s) = adr0106_send(app_site, "GET", path).await;
-
-        assert_eq!(status_d, status_s, "{path}: status must match between modes");
-        assert_eq!(
-            headers_d.get(header::CONTENT_TYPE),
-            headers_s.get(header::CONTENT_TYPE),
-            "{path}: Content-Type must match between modes"
-        );
-        assert_eq!(body_d, body_s, "{path}: body bytes must match between modes");
-    }
-}
-
-/// Step 6 / D5 — the protocol routes are unaffected by the switch: status +
-/// Content-Type match pairwise between modes, for every route D5 lists.
-/// Passes now (both modes are the same router under the stub); must stay
-/// true once the switch actually does something.
-#[tokio::test]
-async fn adr0106_protocol_routes_unchanged_between_modes() {
-    const ROUTES: &[(&str, &str)] = &[
-        ("GET", "/healthz"),
-        ("GET", "/readyz"),
-        ("GET", "/.well-known/restact"),
-        ("GET", "/openapi.json"),
-        ("GET", "/v1"),
-        ("OPTIONS", "/v1"),
-        ("GET", "/v1/modules"),
-        ("GET", "/v1/some-object"),
-        ("GET", "/v1/schedules"),
-        ("GET", "/v1/subscriptions"),
-        ("GET", "/operations"),
-        ("GET", "/admin/reset"),
-        ("GET", "/admin/checkpoint"),
-    ];
-    for (method, path) in ROUTES {
-        let st_default = fresh_state();
-        let app_default = crate::build_router_with(st_default, Vec::new(), false);
-        let (status_d, headers_d, _) = adr0106_send(app_default, method, path).await;
-
-        let st_site = fresh_state();
-        let app_site = crate::build_router_with(st_site, Vec::new(), true);
-        let (status_s, headers_s, _) = adr0106_send(app_site, method, path).await;
-
-        assert_eq!(status_d, status_s, "{method} {path}: status must match between modes");
-        assert_eq!(
-            headers_d.get(header::CONTENT_TYPE),
-            headers_s.get(header::CONTENT_TYPE),
-            "{method} {path}: Content-Type must match between modes"
-        );
-    }
-}
-
-/// Step 8 — methods. On a default router with NO embedder `/`, `POST /` is
-/// 404 (no route matches at all, so there's no 405 to give — the site's
-/// GET-only `/` no longer exists). With an embedder's `GET /`, `POST /` is
-/// 405, like any other custom route.
-#[tokio::test]
-async fn adr0106_methods_post_slash_404_by_default_405_with_embedder() {
-    let st = fresh_state();
-    let app = crate::build_router_with(st, Vec::new(), false);
-    let (status, _h, _b) = adr0106_send(app, "POST", "/").await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "POST / with no site and no embedder / must 404, not 405");
+    let app = crate::build_router_with(st, Vec::new());
+    let (status, _h, _b) = adr0194_send(app, "POST", "/").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "POST / with no embedder / must 404, not 405");
 
     let mut builder = crate::HostBuilder::new().register_route(
         "GET",
         "/",
         std::sync::Arc::new(|_rc: crate::RouteContext| Ok(crate::RouteResponse::json(b"{}".to_vec()))),
     );
-    let on = builder.builtin_site();
     let routes = builder.take_routes();
     let st2 = fresh_state();
-    let app2 = crate::build_router_with(st2, routes, on);
-    let (status2, _h2, _b2) = adr0106_send(app2, "POST", "/").await;
+    let app2 = crate::build_router_with(st2, routes);
+    let (status2, _h2, _b2) = adr0194_send(app2, "POST", "/").await;
     assert_eq!(status2, StatusCode::METHOD_NOT_ALLOWED, "POST / with an embedder GET / must be 405");
 }
 
@@ -10586,27 +10314,20 @@ async fn upload_src(
 // =========================================================================
 
 #[tokio::test]
-async fn bootstrap_demo_and_docs_seed_and_render() {
+async fn seeded_demo_and_docs_bundles_render() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
     let st = fresh_state();
-    // bootstrap_demo deploys demo:run (-> demo:other) and demo:other.
-    let demo_path = artifact(DEMO);
-    crate::bootstrap::bootstrap_demo(&st, demo_path.to_str().unwrap()).expect("bootstrap demo");
+    // The examples bundle deploys demo:run (-> demo:other) and demo:other (ADR-0193).
+    crate::tests::test_support::seed_bundles(&st, &["examples"]);
+    assert!(st.exec.verb_registration_at("demo:run").is_some(), "the bundle must deploy demo:run");
     let (s, _) = post(&st, "/v1/demo:run", b"echo seeded").await;
     assert_eq!(s, StatusCode::OK);
     let _ = demo; // keep artifact gate above
 
-    // bootstrap_docs seeds the SEEDED_DOCS pages as object data and deploys docs:renderHTML.
+    // The fixture docs bundle seeds docs/README as object data; the examples bundle deployed docs:renderHTML.
     let render = artifact("examples/render-html/target/wasm32-wasip1/release/render_html.wasm");
-    let pdf = artifact("examples/render-pdf/target/wasm32-wasip1/release/render_pdf.wasm");
-    let docs = artifact("scripts/fixtures/docs");
     if render.exists() {
-        crate::bootstrap::bootstrap_docs(
-            &st,
-            docs.to_str().unwrap(),
-            render.to_str().unwrap(),
-            Some(pdf.to_str().unwrap()),
-        );
+        crate::tests::test_support::seed_bundles(&st, &["scripts/fixtures/docs"]);
         // A seeded doc is readable as the noun and renderable through the verb.
         let (s, b) = get(&st, "/v1/docs/README").await;
         assert_eq!(s, StatusCode::OK, "fixture doc must be seeded: {b}");
@@ -10645,8 +10366,7 @@ fn js_state() -> Option<Arc<AppState>> {
     }
     let st = fresh_state();
     crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
-    let site_examples = artifact("site/examples");
-    crate::bootstrap::bootstrap_js_examples(&st, site_examples.to_str().unwrap());
+    crate::tests::test_support::seed_playground_scripts(&st);
     Some(st)
 }
 
@@ -11046,7 +10766,7 @@ async fn js_data_properties_shared_instance_final() {
         Some(s) => s,
         None => return,
     };
-    let counter = match std::fs::read_to_string(artifact("site/examples/counter.js")) {
+    let counter = match std::fs::read_to_string(artifact("examples/playground/examples/counter.js")) {
         Ok(c) => c,
         Err(_) => return,
     };
@@ -11156,7 +10876,7 @@ async fn js_data_properties_shared_instance_final() {
 // `llm.complete` refuses `forbidden-side-effect` (D4.1's own code), not the
 // generic not-granted `forbidden`. Fix round 1 (I-1) moved `llm_refusal`'s
 // `kind == Function` arm AHEAD of its `!granted` arm precisely so this
-// holds — `source_granted_llm` (deploy.rs) STILL never grants a
+// holds — `effective_llm_grant` (deploy.rs) STILL never grants a
 // `function`-kind source verb `llm` (the coordinator ruling pinned
 // by
 // `deploy_source_never_grants_llm_to_a_function_even_if_the_runner_declares_it`,
@@ -11166,7 +10886,7 @@ async fn js_data_properties_shared_instance_final() {
 // this section asserted the opposite — that the observed code is the
 // generic `forbidden`, and that getting `forbidden-side-effect` here would
 // require revising that ruling. Both claims were tested and found
-// false: moving the arm order is sufficient, `source_granted_llm` is
+// false: moving the arm order is sufficient, `effective_llm_grant` is
 // untouched, and the review that caught this verified the fix by running
 // it, not by re-reading the code.) The user-visible effect now matches the
 // six-cell wasm test's two refusing cells exactly — same code, same phase
@@ -11599,7 +11319,7 @@ async fn js_action_verb_completes_a_real_llm_call_and_refuses_when_ungranted() {
 /// here). Fix round 1 (I-1): the observed code is `forbidden-side-effect`
 /// (ADR-0095 D4.1, unconditional for a `function` frame) — `llm_refusal`'s
 /// purity arm is checked AHEAD of the grant, so this fires regardless of
-/// what `source_granted_llm` decided, not the generic `forbidden` an
+/// what `effective_llm_grant` decided, not the generic `forbidden` an
 /// earlier revision of this test (and this comment) asserted.
 #[tokio::test]
 async fn js_function_and_view_verbs_refuse_llm_complete_at_invoke_not_deploy() {
@@ -11620,7 +11340,7 @@ async fn js_function_and_view_verbs_refuse_llm_complete_at_invoke_not_deploy() {
 
     // A plain `function` — DEPLOY succeeds (201), unlike the wasm-component
     // case, per this section's header comment. It is never GRANTED llm
-    // (`source_granted_llm` excludes `Function` kind unconditionally) AND
+    // (`effective_llm_grant` excludes `Function` kind unconditionally) AND
     // `llm_refusal`'s purity arm fires ahead of the grant check either way
     // (fix round 1/I-1) — the runtime refusal is `forbidden-side-effect`,
     // D4.1's own code, not the generic not-granted `forbidden`.
@@ -12445,8 +12165,7 @@ fn py_state() -> Option<Arc<AppState>> {
     }
     let st = fresh_state();
     crate::bootstrap::bootstrap_py_runner(&st, artifact(PY_RUNNER).to_str().unwrap());
-    let site_examples = artifact("site/examples");
-    crate::bootstrap::bootstrap_py_examples(&st, site_examples.to_str().unwrap());
+    crate::tests::test_support::seed_playground_scripts(&st);
     Some(st)
 }
 
@@ -14723,10 +14442,7 @@ async fn object_binding_advertised_in_discovery() {
     );
 
     // A coupled server advertises its mode and the token.
-    for (mode, name) in [
-        (crate::policy::ObjectBinding::Strict, "strict"),
-        (crate::policy::ObjectBinding::AutoCreate, "auto-create"),
-    ] {
+    for (mode, name) in [(crate::policy::ObjectBinding::Strict, "strict")] {
         let st = fresh_state_bound(mode);
         let (_, body) = get(&st, "/.well-known/restact").await;
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -14800,55 +14516,12 @@ async fn object_binding_strict_allows_after_object_created() {
 }
 
 #[tokio::test]
-async fn object_binding_autocreate_materializes_object() {
-    let demo = require!(read_artifact(DEMO), "demo.wasm");
-    let st = fresh_state_bound(crate::policy::ObjectBinding::AutoCreate);
-    // Absent before deploy.
-    assert_eq!(get(&st, "/v1/aaa").await.0, StatusCode::NOT_FOUND);
-    deploy_demo(&st, "verb=aaa:do&kind=action", &demo).await;
-    // GET now returns 200 {} (auto-created, empty, caller-owned).
-    let (s, body) = get(&st, "/v1/aaa").await;
-    assert_eq!(
-        s,
-        StatusCode::OK,
-        "auto-created object should be GETable: {body}"
-    );
-    assert_eq!(body.trim(), "{}");
-    // …and is listed in the object collection (anonymous-owned, anonymous caller).
-    let (s, body) = get(&st, "/v1").await;
-    assert_eq!(s, StatusCode::OK);
-    assert!(
-        body.contains("\"aaa\""),
-        "auto-created object should be listed: {body}"
-    );
-}
-
-/// N4 (ADR-0109 D12): the reserved delegation namespace (`tokens/grants…`,
-/// `tokens/exchange…`) is never materialized as an object by a verb deploy under
-/// `auto-create`, exactly as the data plane refuses to write it. The verb itself
-/// still deploys (201), and a sibling path (`tokens/grantsx`) still auto-creates.
-#[tokio::test]
-async fn n4_autocreate_never_materializes_reserved_delegation_objects() {
-    let demo = require!(read_artifact(DEMO), "demo.wasm");
-    let st = fresh_state_bound(crate::policy::ObjectBinding::AutoCreate);
-    deploy_demo(&st, "verb=tokens/grants:do&kind=action", &demo).await;
-    deploy_demo(&st, "verb=tokens/grants/a:do&kind=action", &demo).await;
-    deploy_demo(&st, "verb=tokens/exchange:do&kind=action", &demo).await;
-    deploy_demo(&st, "verb=tokens/exchange/x:do&kind=action", &demo).await;
-    deploy_demo(&st, "verb=tokens/grantsx:do&kind=action", &demo).await;
-    for p in ["tokens/grants", "tokens/grants/a", "tokens/exchange", "tokens/exchange/x", "tokens/gr%61nts"] {
-        let (s, body) = get(&st, &format!("/v1/{p}")).await;
-        assert_eq!(s, StatusCode::NOT_FOUND, "{p} must not have been auto-created: {body}");
-    }
-    assert_eq!(get(&st, "/v1/tokens/grantsx").await.0, StatusCode::OK, "a sibling path still auto-creates");
-}
-
-#[tokio::test]
 async fn object_binding_coupled_delete_cascades_to_verbs() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
-    let st = fresh_state_bound(crate::policy::ObjectBinding::AutoCreate);
+    let st = fresh_state_bound(crate::policy::ObjectBinding::Strict);
+    assert_eq!(send(&st, put_json("/v1/obj", br#"{"k":"v"}"#)).await.0, StatusCode::CREATED);
     deploy_demo(&st, "verb=obj:act&kind=action", &demo).await;
-    // The object exists (auto-created) and the verb's code is readable.
+    // The object exists and the verb's code is readable.
     assert_eq!(get(&st, "/v1/obj").await.0, StatusCode::OK);
     assert_eq!(get(&st, "/v1/obj:act/code").await.0, StatusCode::OK);
     // DELETE the object → 204, cascading to the bound verb (coupled mode).
@@ -14876,7 +14549,7 @@ async fn object_binding_implicit_delete_keeps_verbs() {
     assert_eq!(
         get(&st, "/v1/obj").await.0,
         StatusCode::NOT_FOUND,
-        "no auto-create in implicit"
+        "implicit does not create the object a verb is deployed on"
     );
     assert_eq!(
         send(&st, put_json("/v1/obj", br#"{"k":"v"}"#)).await.0,
@@ -14905,12 +14578,13 @@ async fn object_binding_coupled_deploy_requires_object_ownership() {
         Arc::new(exec),
         Some(TEST_SECRET.to_vec()),
         Default::default(),
-        crate::policy::ObjectBinding::AutoCreate,
+        crate::policy::ObjectBinding::Strict,
     );
     let st = with_reset_policy(st, &["sub:ops"]);
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-    // Alice deploys a verb → auto-creates object `proj`, owned by Alice.
+    // Alice creates object `proj` (hers), then deploys a verb on it.
+    assert_eq!(put_json_as(&st, "/v1/proj", &alice, br#"{}"#).await, StatusCode::CREATED);
     let (s, b) = upload_as(&st, "verb=proj:a&kind=action", &alice, &demo).await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
     // Bob may NOT add a verb to Alice's object → 403 (no cross-owner verb table).
@@ -15127,11 +14801,12 @@ async fn object_binding_delete_cascade_is_fail_closed_on_foreign_verb() {
         exec.clone(),
         Some(TEST_SECRET.to_vec()),
         Default::default(),
-        crate::policy::ObjectBinding::AutoCreate,
+        crate::policy::ObjectBinding::Strict,
     );
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-    // Alice deploys a verb → auto-creates object `proj` (owned by Alice).
+    // Alice creates object `proj` (hers), then deploys a verb on it.
+    assert_eq!(put_json_as(&st, "/v1/proj", &alice, br#"{}"#).await, StatusCode::CREATED);
     assert_eq!(
         upload_as(&st, "verb=proj:v&kind=action", &alice, &demo)
             .await
@@ -15185,11 +14860,12 @@ async fn object_binding_gate_guards_verb_writes_independent_of_verb_policy() {
         Arc::new(exec),
         Some(TEST_SECRET.to_vec()),
         Default::default(),
-        crate::policy::ObjectBinding::AutoCreate,
+        crate::policy::ObjectBinding::Strict,
     );
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
-    // Alice deploys (auto-creates object `ob`) and opens the verb to world-write.
+    // Alice creates object `ob`, deploys on it and opens the verb to world-write.
+    assert_eq!(put_json_as(&st, "/v1/ob", &alice, br#"{}"#).await, StatusCode::CREATED);
     assert_eq!(
         upload_as(&st, "verb=ob:v&kind=action", &alice, &demo)
             .await
@@ -15229,30 +14905,6 @@ async fn object_binding_gate_guards_verb_writes_independent_of_verb_policy() {
     }
     // A READ is governed by the verb's read policy (public), NOT object ownership.
     assert_eq!(get_as(&st, "/v1/ob:v/meta", &bob).await.0, StatusCode::OK);
-}
-
-#[tokio::test]
-async fn object_binding_autocreate_rejected_upload_leaves_no_object() {
-    // SEC-3: auto-create happens only AFTER a successful deploy, so a rejected
-    // (invalid) upload does not mint a permanent squatted object.
-    let st = fresh_state_bound(crate::policy::ObjectBinding::AutoCreate);
-    let (s, _) = upload(
-        &st,
-        "verb=ghost:do&kind=action",
-        Some("application/wasm"),
-        b"not a component",
-    )
-    .await;
-    assert_eq!(s, StatusCode::BAD_REQUEST);
-    assert_eq!(
-        get(&st, "/v1/ghost").await.0,
-        StatusCode::NOT_FOUND,
-        "rejected upload must not mint an object"
-    );
-    assert!(
-        !get(&st, "/v1").await.1.contains("ghost"),
-        "ghost object must not be listed"
-    );
 }
 
 // ---- operator clean-reset (POST /admin/reset, ADR-0047) -------------------
@@ -15404,6 +15056,101 @@ async fn admin_reset_forgets_idempotency_replays() {
         ),
         "idempotency cache must start empty after reset"
     );
+}
+
+// ---- the reset refuses a quiesce that cannot complete (ADR-0047) ----------
+
+/// The state with the reset policy open to everyone and the wasm in-flight budget set to `permits`
+/// (`0` is `RESTACT_MAX_WASM_INFLIGHT=0`: unbounded). Call before the state is shared.
+fn reset_state_with_permits(permits: usize) -> Arc<AppState> {
+    let st = with_reset_policy(fresh_state(), &["public"]);
+    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    // Production sizes the semaphore at MAX_PERMITS when the cap is unbounded.
+    let slots = if permits == 0 { tokio::sync::Semaphore::MAX_PERMITS } else { permits };
+    st.wasm_limiter = Arc::new(tokio::sync::Semaphore::new(slots));
+    st.wasm_permits = permits;
+    Arc::new(st)
+}
+
+/// A stored object and a deployed verb: what a refused reset must leave in place.
+async fn seed_reset_survivors(st: &Arc<AppState>) {
+    assert!(send(st, put_json("/v1/things/1", br#"{"name":"keep"}"#)).await.0.is_success());
+    deploy_demo(st, "verb=vs:keep", &component_with_no_imports()).await;
+}
+
+async fn assert_reset_survivors(st: &Arc<AppState>, what: &str) {
+    let (s, body) = get(st, "/v1/things/1").await;
+    assert_eq!(s, StatusCode::OK, "{what}: the object must survive: {body}");
+    assert!(body.contains("keep"), "{what}: {body}");
+    let (_, disc) = get(st, "/.well-known/restact").await;
+    assert!(disc.contains("vs:keep"), "{what}: the deployed verb must survive: {disc}");
+}
+
+/// A reset refused for its quiesce answers the compile-lease refusal's shape: 503 `unavailable`,
+/// `Retry-After: 1`, and a detail saying nothing changed.
+async fn assert_reset_refused_unchanged(st: &Arc<AppState>) -> String {
+    let req = Request::builder().method("POST").uri("/admin/reset").body(Body::empty()).unwrap();
+    let (s, headers, body) = send(st, req).await;
+    let body = String::from_utf8_lossy(&body).to_string();
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(headers.get(header::RETRY_AFTER).and_then(|v| v.to_str().ok()), Some("1"), "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_else(|e| panic!("problem body {body}: {e}"));
+    assert_eq!(v["restact_code"], "unavailable", "{body}");
+    assert!(v["detail"].as_str().unwrap_or("").contains("changed nothing"), "{body}");
+    body
+}
+
+#[tokio::test]
+async fn admin_reset_with_an_unbounded_wasm_cap_refuses_503_and_changes_nothing() {
+    let st = reset_state_with_permits(0);
+    seed_reset_survivors(&st).await;
+    let body = assert_reset_refused_unchanged(&st).await;
+    // The skipped quiesce names its reason so an operator can fix the setting.
+    assert!(body.contains("in-flight"), "the detail must say the wasm in-flight cap is unbounded: {body}");
+    assert_reset_survivors(&st, "unbounded cap").await;
+    // The admin lock was released: a second attempt is refused the same way, not 409.
+    assert_reset_refused_unchanged(&st).await;
+}
+
+// A cap above u32::MAX cannot be held in one acquire, so the reset must refuse rather than hold a remainder.
+#[tokio::test]
+async fn admin_reset_with_a_cap_above_u32_refuses_503_and_changes_nothing() {
+    let st = reset_state_with_permits(u32::MAX as usize + 1);
+    seed_reset_survivors(&st).await;
+    let body = assert_reset_refused_unchanged(&st).await;
+    assert!(body.contains("4294967295"), "the detail must name the limit: {body}");
+    assert_reset_survivors(&st, "cap above u32").await;
+    assert_reset_refused_unchanged(&st).await;
+}
+
+// Paused time lets the 10 s quiesce timeout elapse at once; no timeout seam is needed.
+#[tokio::test(start_paused = true)]
+async fn admin_reset_whose_quiesce_times_out_refuses_503_and_changes_nothing() {
+    let st = reset_state_with_permits(4);
+    seed_reset_survivors(&st).await;
+    // A running wasm invocation holds one permit; the reset takes the other three, then times out.
+    let held = st.wasm_limiter.clone().acquire_owned().await.unwrap();
+    assert_reset_refused_unchanged(&st).await;
+    assert_eq!(st.wasm_limiter.available_permits(), 3, "the refusal must return the permits the reset had taken");
+    // Reads take a wasm permit too, so the invocation ends before the survivors are read.
+    drop(held);
+    assert_reset_survivors(&st, "quiesce timeout").await;
+    // The admin lock was released: the same reset now goes through.
+    let (s, body) = post(&st, "/admin/reset", b"").await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(get(&st, "/v1/things/1").await.0, StatusCode::NOT_FOUND, "the retry wipes");
+    assert_eq!(st.wasm_limiter.available_permits(), 4, "the successful reset returns its quiesce permits");
+}
+
+#[tokio::test]
+async fn admin_reset_with_a_bounded_cap_and_no_invocations_still_succeeds() {
+    let st = reset_state_with_permits(4);
+    seed_reset_survivors(&st).await;
+    let (s, body) = post(&st, "/admin/reset", b"").await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert!(body.contains("\"reset\":true"), "{body}");
+    assert_eq!(get(&st, "/v1/things/1").await.0, StatusCode::NOT_FOUND);
+    assert_eq!(st.wasm_limiter.available_permits(), 4, "permits returned");
 }
 
 // ---- durable checkpoints (POST /admin/checkpoint + @host/checkpoint, ADR-0048)
@@ -16756,34 +16503,237 @@ async fn secret_slot_one_shot_value_put_stays_owner_only() {
     assert_slot_owner_only_for_editor(&st, &backend, &bob, "one-shot create").await;
 }
 
-/// A creating write carrying its OWN `$policy` keeps it: the explicit policy
-/// stands, the host does not overwrite it with the birth policy. (Today's
-/// behaviour; the fix must preserve it.)
+/// A creating write carrying its OWN owner-only `$policy` stands: the host stores it, and the
+/// reference stays unreadable to an editor the anchor would otherwise admit.
 #[tokio::test]
-async fn secret_slot_creating_write_with_explicit_policy_keeps_it() {
+async fn secret_slot_creating_write_with_explicit_owner_only_policy_stands() {
     let (st, _backend, alice, bob) = secrets_editor_state().await;
     let uri = format!("/v1/{MOUNT_PATH}");
-    let explicit = br#"{"$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}"#;
+    let explicit = br#"{"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
     assert_eq!(put_json_as(&st, &uri, &alice, explicit).await, StatusCode::CREATED);
-    let (s, b) = get_as(&st, &uri, &bob).await;
-    assert_eq!(s, StatusCode::OK, "the explicit policy grants bob read and must stand: {b}");
-    assert_eq!(
-        put_json_as(&st, &uri, &bob, br#"{"value":"sk_x"}"#).await,
-        StatusCode::FORBIDDEN,
-        "the explicit policy withholds write from bob"
-    );
+    assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK);
+    assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND);
 }
 
-/// An explicit `$policy` alongside other members in a creating value-less PUT
-/// also stands (the exception is "carries its own `$policy`", not "`$policy` only").
+/// An owner-only `$policy` alongside other members in a creating value-less PUT also stands.
 #[tokio::test]
-async fn secret_slot_creating_write_with_explicit_policy_and_other_members_keeps_it() {
+async fn secret_slot_creating_write_with_explicit_owner_only_policy_and_other_members_stands() {
     let (st, _backend, alice, bob) = secrets_editor_state().await;
     let uri = format!("/v1/{MOUNT_PATH}");
-    let body = br#"{"notes":"shared","$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}"#;
+    let body = br#"{"notes":"shared","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
     assert_eq!(put_json_as(&st, &uri, &alice, body).await, StatusCode::CREATED);
-    let (s, b) = get_as(&st, &uri, &bob).await;
-    assert_eq!(s, StatusCode::OK, "the explicit policy grants bob read and must stand: {b}");
+    let (s, b) = get_as(&st, &uri, &alice).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b.contains("shared"), "{b}");
+    assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND);
+}
+
+// ---- A creating write at the mount may not carry a policy broader than owner-only ----
+//
+// "Owner-only" is judged by what the policy would grant: each of `read`, `write` and `delete` admits
+// only the `owner` matcher. An omitted or empty `write` or `delete` list takes the owner-only default, so
+// it is not broader; an omitted or empty `read` list takes the public default, so it is. Any other
+// matcher (`public`, `sub:x`, `role:x`, `*`) is broader.
+
+/// Policies a creating write at the mount must be refused for.
+const BROADER_BIRTH_POLICIES: &[(&str, &str)] = &[
+    ("public read", r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#),
+    ("star read", r#"{"read":["*"],"write":["owner"],"delete":["owner"]}"#),
+    ("subject read", r#"{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}"#),
+    ("role read", r#"{"read":["owner","role:ops"],"write":["owner"],"delete":["owner"]}"#),
+    ("subject write", r#"{"read":["owner"],"write":["owner","sub:bob"],"delete":["owner"]}"#),
+    ("subject delete", r#"{"read":["owner"],"write":["owner"],"delete":["owner","sub:bob"]}"#),
+    ("subject read only", r#"{"read":["sub:bob"]}"#),
+    ("owner by subject name", r#"{"read":["sub:alice"],"write":["owner"],"delete":["owner"]}"#),
+    ("omitted read", r#"{"write":["owner"],"delete":["owner"]}"#),
+    ("empty read", r#"{"read":[],"write":["owner"],"delete":["owner"]}"#),
+];
+
+/// The refusal is the data plane's 400 `invalid-input`, and nothing is stored: neither the owner
+/// nor the would-be reader finds the reference, and the backend never heard of it.
+async fn assert_birth_refused(
+    st: &Arc<AppState>,
+    backend: &TestSecretsBackend,
+    alice: &str,
+    bob: &str,
+    uri: &str,
+    body: &str,
+    what: &str,
+) {
+    let (s, text) = put_json_body(st, uri, alice, body.as_bytes()).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{what}: {text}");
+    assert!(text.contains("invalid-input"), "{what}: {text}");
+    assert_eq!(get_as(st, uri, alice).await.0, StatusCode::NOT_FOUND, "{what}: the owner finds a reference");
+    assert_eq!(get_as(st, uri, bob).await.0, StatusCode::NOT_FOUND, "{what}: the grantee finds a reference");
+    assert!(backend.versions.lock().unwrap().is_empty(), "{what}: the backend was written");
+}
+
+/// Without `value`: the creating write's own broader `$policy` is refused, under an anchor with
+/// inheritance on.
+#[tokio::test]
+async fn secret_slot_valueless_create_with_broader_policy_is_refused() {
+    let (st, backend, alice, bob) = secrets_editor_state().await;
+    let uri = format!("/v1/{MOUNT_PATH}");
+    for (label, policy) in BROADER_BIRTH_POLICIES {
+        assert_birth_refused(&st, &backend, &alice, &bob, &uri, &format!(r#"{{"$policy":{policy}}}"#), label).await;
+        let with_other = format!(r#"{{"notes":"n","$policy":{policy}}}"#);
+        assert_birth_refused(&st, &backend, &alice, &bob, &uri, &with_other, &format!("{label} + other member")).await;
+    }
+}
+
+/// The same refusal on a host with no anchor and no inheritance.
+#[tokio::test]
+async fn secret_slot_valueless_create_with_broader_policy_is_refused_without_inheritance() {
+    let (st, backend) = secrets_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    let uri = format!("/v1/{MOUNT_PATH}");
+    for (label, policy) in BROADER_BIRTH_POLICIES {
+        assert_birth_refused(&st, &backend, &alice, &bob, &uri, &format!(r#"{{"$policy":{policy}}}"#), label).await;
+    }
+}
+
+/// With `value`: refused before the value reaches the backend (the `$`-member refusal, kept).
+#[tokio::test]
+async fn secret_slot_value_create_with_broader_policy_is_refused() {
+    let (st, backend, alice, bob) = secrets_editor_state().await;
+    let uri = format!("/v1/{MOUNT_PATH}");
+    for (label, policy) in BROADER_BIRTH_POLICIES {
+        let body = format!(r#"{{"value":"{SENTINEL}","$policy":{policy}}}"#);
+        assert_birth_refused(&st, &backend, &alice, &bob, &uri, &body, label).await;
+    }
+}
+
+/// `inherit: true` widens no access to the reference itself, so an owner-only policy carrying it stands.
+#[tokio::test]
+async fn secret_slot_create_with_an_owner_only_inherit_marked_policy_stands() {
+    let (st, _backend, alice, bob) = secrets_editor_state().await;
+    let uri = format!("/v1/{MOUNT_PATH}");
+    let body = br#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
+    assert_eq!(put_json_as(&st, &uri, &alice, body).await, StatusCode::CREATED);
+    assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK);
+    assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND);
+}
+
+/// A caller who may not read a stored reference gets the answer an empty path gives, so a broader
+/// birth policy is `400` at Alice's existing reference and at an absent one alike, and an owner-only
+/// one stays `404` at the existing reference: the answer does not tell which names exist.
+#[tokio::test]
+async fn secret_slot_a_non_reader_cannot_tell_a_stored_reference_by_the_birth_refusal() {
+    let (st, _backend) = secrets_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    let uri = format!("/v1/{MOUNT_PATH}");
+    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"notes":"n"}"#).await, StatusCode::CREATED);
+    let absent = format!("/v1/{MOUNT_PATH}-absent");
+    for (label, policy) in BROADER_BIRTH_POLICIES {
+        let body = format!(r#"{{"$policy":{policy}}}"#);
+        let (s_stored, text_stored) = put_json_body(&st, &uri, &bob, body.as_bytes()).await;
+        let (s_absent, text_absent) = put_json_body(&st, &absent, &bob, body.as_bytes()).await;
+        assert_eq!(s_stored, StatusCode::BAD_REQUEST, "{label}, stored: {text_stored}");
+        assert_eq!(s_absent, StatusCode::BAD_REQUEST, "{label}, absent: {text_absent}");
+        assert!(text_stored.contains("invalid-input"), "{label}: {text_stored}");
+        assert!(text_absent.contains("invalid-input"), "{label}: {text_absent}");
+    }
+    let owner_only = br#"{"$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#;
+    assert_eq!(put_json_body(&st, &uri, &bob, owner_only).await.0, StatusCode::NOT_FOUND, "an owner-only write at a stored reference");
+    assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK, "alice's reference is untouched");
+}
+
+/// An omitted `write` or `delete` list takes the owner-only default, so a partial owner-only policy is not broader and stands.
+#[tokio::test]
+async fn secret_slot_create_with_a_partial_owner_only_policy_stands() {
+    let (st, _backend, alice, bob) = secrets_editor_state().await;
+    let uri = format!("/v1/{MOUNT_PATH}");
+    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"$policy":{"read":["owner"]}}"#).await, StatusCode::CREATED);
+    assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK);
+    assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND);
+}
+
+/// A creating write with no policy is still born owner-only (the stamp), and the owner may widen
+/// it afterwards through the ordinary `$policy` write.
+#[tokio::test]
+async fn secret_slot_born_owner_only_then_widened_by_the_owner_after_birth() {
+    let (st, _backend, alice, bob) = secrets_editor_state().await;
+    let uri = format!("/v1/{MOUNT_PATH}");
+    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"notes":"n"}"#).await, StatusCode::CREATED);
+    assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND);
+    for (label, policy) in BROADER_BIRTH_POLICIES.iter().take(1) {
+        let grant = format!(r#"{{"$policy":{policy}}}"#);
+        assert_eq!(put_json_as(&st, &uri, &alice, grant.as_bytes()).await, StatusCode::NO_CONTENT, "{label}");
+    }
+    assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::OK, "the widened policy took effect");
+}
+
+/// The rule is the mount's: the same broader policy on a creating write elsewhere is ordinary.
+#[tokio::test]
+async fn a_broader_policy_on_a_creating_write_outside_the_mount_is_unaffected() {
+    let (st, _backend, alice, bob) = secrets_editor_state().await;
+    let body = br#"{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#;
+    assert_eq!(put_json_as(&st, "/v1/ws/w1/pages/p1", &alice, body).await, StatusCode::CREATED);
+    assert_eq!(get_as(&st, "/v1/ws/w1/pages/p1", &bob).await.0, StatusCode::OK);
+}
+
+/// PATCH is accessor-only and no method dispatches an accessor on a mount path, so it cannot
+/// create a reference with a policy of its own.
+#[tokio::test]
+async fn secret_slot_patch_cannot_create_a_reference_with_a_broader_policy() {
+    let (st, _backend, alice, bob) = secrets_editor_state().await;
+    let uri = format!("/v1/{MOUNT_PATH}");
+    let req = Request::builder()
+        .method("PATCH")
+        .uri(&uri)
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(br#"{"$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#.to_vec()))
+        .unwrap();
+    let (s, _, _) = send(&st, req).await;
+    assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED, "PATCH created a mount object");
+    assert_ne!(get_as(&st, &uri, &bob).await.0, StatusCode::OK, "the grantee reads what PATCH created");
+}
+
+/// A verb names no `$` member on a mount path, in either consistency mode, so a verb cannot give a
+/// reference it creates a policy of its own: the write is refused and nothing is created.
+#[tokio::test]
+async fn secret_slot_verb_tier_cannot_create_a_reference_with_a_policy() {
+    for atomic in [false, true] {
+        let store = Arc::new(MemStore::new());
+        let mut exec = WasmtimeExecutor::new(store).expect("exec");
+        exec.set_secrets_mount_pattern(Some(MOUNT_PATTERN.to_string()));
+        exec.set_atomic_invocation(atomic);
+        exec.set_secrets_backend(TestSecretsBackend::new());
+        let plant: crate::wasm_exec::NativeHandler = std::sync::Arc::new(|ctx: &mut crate::wasm_exec::NativeCtx| {
+            ctx.set_at(MOUNT_PATH, "$policy", r#"{"read":["public"],"write":["owner"],"delete":["owner"]}"#)?;
+            Ok(b"ok".to_vec())
+        });
+        let mut spec = crate::wasm_exec::NativeVerbSpec::new(
+            crate::wasm_exec::VerbKind::Action,
+            crate::policy::Policy::default_for("alice"),
+        );
+        spec.granted_data = true;
+        exec.register_native_verb("ws/{ws}/pages/{id}:plantpolicy", spec, plant);
+        let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+        Arc::get_mut(&mut st).expect("sole owner").secrets_mount = Some(MOUNT_PATTERN.to_string());
+        let r = st.exec.invoke("ws/w1/pages/p1:plantpolicy", Some(crate::wasm_exec::VerbKind::Action), &subj("alice"), Vec::new());
+        assert!(r.is_err(), "atomic={atomic}: a verb set a `$policy` on a mount path: {r:?}");
+        let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+        assert_eq!(get_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice).await.0, StatusCode::NOT_FOUND, "atomic={atomic}");
+        assert_eq!(get_as(&st, &format!("/v1/{MOUNT_PATH}"), &bob).await.0, StatusCode::NOT_FOUND, "atomic={atomic}");
+    }
+}
+
+/// A deployed Wasm verb's `set-at` of `$policy` on a mount path is refused and creates nothing.
+#[tokio::test]
+async fn secret_slot_wasm_verb_set_at_policy_on_the_mount_is_refused() {
+    let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
+    let (st, _backend) = secrets_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    deploy_demo_as(&st, "verb=tool:probe&kind=action", &alice, &obj).await;
+    let cmd = format!(r#"setat {MOUNT_PATH} $policy {{"read":["public"],"write":["owner"],"delete":["owner"]}}"#);
+    let (_, b) = post_as(&st, "/v1/tool:probe", &alice, cmd.as_bytes()).await;
+    assert!(b.contains("forbidden") || b.contains("reserved"), "{b}");
+    assert_eq!(get_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice).await.0, StatusCode::NOT_FOUND);
 }
 
 // ---- Fix round 1: the reviewer's probes, kept as pins (F1/F2, M6/M8) ----
@@ -18538,36 +18488,40 @@ async fn no_exposure_window_during_owner_replacement() {
     assert_eq!(list(&pol, "execute"), ["owner"], "{pol}");
 }
 
-/// D3 — a native default counts as a registration: an owner upload that
-/// shadows it keeps the native's policy, not the born policy.
+/// D3 — a native's own key takes no write (ADR-0052), so no upload inherits a native's policy: the native
+/// key is refused, and an upload at a more specific route the native allows is a fresh verb, born owner-only,
+/// whatever the native's audience.
 #[tokio::test]
-async fn owner_shadow_of_native_keeps_native_policy() {
+async fn upload_at_a_native_key_is_refused_and_a_shadow_is_born_private() {
     let comp = component_with_no_imports();
     let store = Arc::new(MemStore::new());
     let exec = WasmtimeExecutor::new(store).expect("build executor");
     exec.register_native_verb(
-        "kn:native",
+        "kn/{id}:native",
         crate::wasm_exec::NativeVerbSpec::new(
             crate::wasm_exec::VerbKind::Function,
             crate::policy::Policy {
                 owner: "alice".to_string(),
-                // Deliberately NOT the born policy (all owner): a mutant that
-                // gives the shadowing upload the born policy must change this.
+                // Deliberately NOT the born policy (all owner): a shadow that
+                // inherited the native's policy would show here.
                 read: vec![crate::policy::Subject::Public],
                 execute: vec![crate::policy::Subject::Public],
                 write: vec![crate::policy::Subject::Owner],
             },
-        ),
+        )
+        .shadow(crate::Shadow::Allow),
         std::sync::Arc::new(|_ctx| Ok(Vec::new())),
     );
     let st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
     let (alice, _) = alice_bob();
-    let (s, b) = upload_as(&st, "verb=kn:native", &alice, &comp).await;
+    let (s, b) = upload_as(&st, "verb=kn/{id}:native", &alice, &comp).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "the native's own key is refused, even for its owner: {b}");
+    let (s, b) = upload_as(&st, "verb=kn/7:native", &alice, &comp).await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
-    let pol = policy_json_as(&st, "kn:native", &alice).await;
-    assert_eq!(list(&pol, "read"), ["public"], "native policy kept: {pol}");
-    assert_eq!(list(&pol, "execute"), ["public"], "native policy kept: {pol}");
-    assert_eq!(list(&pol, "write"), ["owner"], "{pol}");
+    let pol = policy_json_as(&st, "kn/7:native", &alice).await;
+    for a in ["read", "execute", "write"] {
+        assert_eq!(list(&pol, a), ["owner"], "{a} born owner-only, not the native's: {pol}");
+    }
 }
 
 /// D1, every tier — a fresh JS or Python source upload with no `exec` is born
@@ -18698,7 +18652,7 @@ async fn other_registration_sites_keep_default_for() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
     // Bootstrap site (anonymous-owned, public).
     let st = fresh_state();
-    crate::bootstrap::bootstrap_demo(&st, artifact(DEMO).to_str().unwrap()).expect("bootstrap");
+    crate::tests::test_support::seed_bundles(&st, &["examples"]);
     let (s, b) = get(&st, "/v1/demo:run/policy").await;
     assert_eq!(s, StatusCode::OK, "{b}");
     let pol: serde_json::Value = serde_json::from_str(&b).unwrap();
@@ -18783,8 +18737,8 @@ async fn create_only_creates_then_refuses_existing_and_changes_nothing() {
 }
 
 /// D10 — existence is decided on the canonical key (the reference host drops
-/// empty segments and treats any `{name}` as the wildcard), and a native
-/// default counts as existing.
+/// empty segments and treats any `{name}` as the wildcard). A native default's key takes no
+/// write at all (ADR-0052, amended), so a create-only upload there is refused `403`, not `412`.
 #[tokio::test]
 async fn create_only_matches_canonical_key_and_native_defaults() {
     let comp = component_with_no_imports();
@@ -18816,7 +18770,8 @@ async fn create_only_matches_canonical_key_and_native_defaults() {
     let (s, _, b) = upload_hdr_as(&st, "verb=cs//{x}:go", &alice, &inm, &comp).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
     let (s, _, b) = upload_hdr_as(&st, "verb=cn:native", &alice, &inm, &comp).await;
-    assert_eq!(s, StatusCode::PRECONDITION_FAILED, "native default exists: {b}");
+    assert_eq!(s, StatusCode::FORBIDDEN, "a native's key is refused before the precondition: {b}");
+    assert!(b.contains("the verb at this route is provided by the server and cannot be written"), "{b}");
 }
 
 /// D11 — authorization is decided before the precondition: a caller who could
@@ -21103,12 +21058,13 @@ async fn readers_in_write_policy_do_not_gate_the_object_delete_cascade() {
         Arc::new(exec),
         Some(TEST_SECRET.to_vec()),
         Default::default(),
-        crate::policy::ObjectBinding::AutoCreate,
+        crate::policy::ObjectBinding::Strict,
     );
     let (alice, bob) = alice_bob();
     // The gate object is bob's and private to him.
     rd_put_object(&st, "rdx/gate", &bob, &["owner"]).await;
-    // Alice's verb on alice's auto-created object `rdx`; its write list is ONLY readers:.
+    assert_eq!(put_json_as(&st, "/v1/rdx", &alice, br#"{}"#).await, StatusCode::CREATED);
+    // Alice's verb on alice's object `rdx`; its write list is ONLY readers:.
     rd_deploy_with_policy(
         &st,
         &demo,
@@ -23399,7 +23355,8 @@ async fn query_order_by_owner_does_not_leak_owner() {
 /// #261: a member hidden by a property read ACL orders as ABSENT and never appears
 /// in `orderValue`. bob cannot read `secret` (declared `read:[sub:alice]`); raw order
 /// would be 2 (aaa), 1 (bbb), 3 (ccc) with the values exposed. Expected: no value in
-/// the body and the rows in path order (all absent -> tied). RED today. The control
+/// the body and the rows in path order (all absent -> tied), each reporting the
+/// order-value text(""). The control
 /// asserts alice, who CAN read it, still gets the real ordering.
 #[tokio::test]
 async fn query_order_by_read_hidden_member_orders_as_absent() {
@@ -23417,6 +23374,20 @@ async fn query_order_by_read_hidden_member_orders_as_absent() {
         p1 < p2 && p2 < p3,
         "all rows are tied (member absent for bob), so they come back in path order, not hidden-value order: {body}"
     );
+    // An unreadable order-by property reports the order-value text(""), never the row's path.
+    assert_eq!(
+        body.matches(r#""orderValue":"""#).count(),
+        3,
+        "every row reports the absent order-value: {body}"
+    );
+    assert!(!body.contains(r#""orderValue":"ordq/"#), "orderValue must not fall back to the path: {body}");
+    // Descending reverses the whole order, the path tie-break included.
+    let (s, body) =
+        post_as(&st, "/v1/ordq:run", &bob, br#"{"prefix":"ordq/","orderBy":"secret","descending":true}"#).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let (p1, p2, p3) = (body.find("ordq/1").unwrap(), body.find("ordq/2").unwrap(), body.find("ordq/3").unwrap());
+    assert!(p3 < p2 && p2 < p1, "descending reverses the path tie-break: {body}");
+    assert_eq!(body.matches(r#""orderValue":"""#).count(), 3, "descending reports text(\"\") too: {body}");
     // Control: the reader of the member keeps the real ordering and value.
     let alice = tok("alice");
     let (s, body) = post_as(&st, "/v1/ordq:run", &alice, br#"{"prefix":"ordq/","orderBy":"secret"}"#).await;
@@ -25644,6 +25615,42 @@ async fn presentation_verbs_token_and_view_role_in_discovery() {
     assert!(plain.get("role").is_none(), "no produces, no role: {plain}");
 }
 
+/// restact#279: `role: "view"` compares `produces` by type and subtype, needs `kind=function`, and skips the reserved
+/// names. Natively registered verbs skip the deploy-time checks, so they reach discovery with any kind and name.
+#[tokio::test]
+async fn view_role_compares_type_and_subtype_and_needs_a_non_reserved_function() {
+    use crate::wasm_exec::VerbKind;
+    let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("build executor");
+    let handler: crate::wasm_exec::NativeHandler = std::sync::Arc::new(|_ctx| Ok(br#"{"type":"page"}"#.to_vec()));
+    let mixed = "Application/Vnd.Restact.UI+JSON; charset=utf-8";
+    for (route, kind, produces) in [
+        ("pv279:plainView", VerbKind::Function, crate::discovery::PRESENTATION_MEDIA_TYPE),
+        ("pv279:mixedView", VerbKind::Function, mixed),
+        ("pv279:actionView", VerbKind::Action, crate::discovery::PRESENTATION_MEDIA_TYPE),
+        ("pv279:onLoad", VerbKind::Function, crate::discovery::PRESENTATION_MEDIA_TYPE),
+        ("pv279:notUi", VerbKind::Function, "application/vnd.restact.ui+jsonx"),
+    ] {
+        let mut spec = crate::wasm_exec::NativeVerbSpec::new(kind, crate::policy::Policy::default_for("anonymous"));
+        spec.produces = Some(produces.to_string());
+        exec.register_native_verb(route, spec, handler.clone());
+    }
+    let st = mk_state(Arc::new(exec), None, Default::default());
+    let (s, body) = get(&st, "/.well-known/restact").await;
+    assert_eq!(s, StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let role = |route: &str| {
+        v["verbs"].as_array().unwrap().iter().find(|e| e["route"] == route).unwrap_or_else(|| panic!("{route} listed"))
+            ["verb"]["role"]
+            .clone()
+    };
+    assert_eq!(role("pv279:plainView"), "view");
+    assert_eq!(role("pv279:mixedView"), "view", "case and parameters do not change the type");
+    assert!(role("pv279:actionView").is_null(), "an action is never a view");
+    assert!(role("pv279:onLoad").is_null(), "a hook-reserved name is never a view");
+    assert!(role("pv279:notUi").is_null(), "another subtype is not the UI type");
+}
+
 #[tokio::test]
 async fn presentation_verb_response_carries_ui_media_type_and_nosniff() {
     let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
@@ -26818,9 +26825,10 @@ async fn coupled_cascade_checks_verb_authority_before_the_precondition() {
         exec.clone(),
         Some(TEST_SECRET.to_vec()),
         Default::default(),
-        crate::policy::ObjectBinding::AutoCreate,
+        crate::policy::ObjectBinding::Strict,
     );
     let (alice, bob) = alice_bob();
+    assert_eq!(put_json_as(&st, "/v1/r3proj", &alice, br#"{}"#).await, StatusCode::CREATED);
     assert_eq!(upload_as(&st, "verb=r3proj:v&kind=action", &alice, &demo).await.0, StatusCode::CREATED);
     // The verb on alice's object is bob's, so alice may delete the object, not the verb.
     let mut rec = store.deployment("r3proj:v").unwrap().expect("record exists");
@@ -26954,9 +26962,10 @@ async fn coupled_cascade_refusal_to_a_non_reader_is_not_found() {
         exec.clone(),
         Some(TEST_SECRET.to_vec()),
         Default::default(),
-        crate::policy::ObjectBinding::AutoCreate,
+        crate::policy::ObjectBinding::Strict,
     );
     let (alice, bob) = alice_bob();
+    assert_eq!(put_json_as(&st, "/v1/r3np", &alice, br#"{}"#).await, StatusCode::CREATED);
     assert_eq!(upload_as(&st, "verb=r3np:v&kind=action", &alice, &demo).await.0, StatusCode::CREATED);
     let mut rec = store.deployment("r3np:v").unwrap().expect("record exists");
     rec.owner = "bob".to_string();
@@ -27706,30 +27715,8 @@ async fn r3_strict_deploy_onto_a_hidden_object_equals_the_absent_object_answer()
     }
 }
 
-/// Under `auto-create`, the same deploy is `not-found`: it neither registers a verb nor touches the object.
-#[tokio::test]
-async fn r3_auto_create_deploy_onto_a_hidden_object_is_not_found_and_changes_nothing() {
-    let demo = require!(read_artifact(DEMO), "demo.wasm");
-    for b in crate::tests::grants_tests::backends() {
-        let n = b.name;
-        let fx = r3_binding_fixture(b.store.clone(), crate::policy::ObjectBinding::AutoCreate, &demo).await;
-        let (hidden, nope) = (fx.p("priv"), fx.p("nope"));
-        let before = fx.snapshot(&hidden).await;
-        let (s, b2) = upload_as(&fx.st, &format!("verb={nope}:x&kind=action"), &fx.bob, &demo).await;
-        assert_eq!(s, StatusCode::CREATED, "[{n}] vacuity: an absent object is auto-created: {b2}");
-        let h = r3_upload_answer(&fx.st, &format!("{hidden}:x"), &hidden, &fx.bob, &demo).await;
-        assert_eq!(h.status, StatusCode::NOT_FOUND, "[{n}] {}", h.body);
-        assert!(h.body.contains("not-found"), "[{n}] {}", h.body);
-        assert_eq!(get_as(&fx.st, &format!("/v1/{hidden}:x/code"), &fx.alice).await.0, StatusCode::NOT_FOUND, "[{n}] no verb registered");
-        assert!(!get(&fx.st, "/.well-known/restact").await.1.contains(&format!("{hidden}:x")), "[{n}] not in discovery");
-        assert_eq!(fx.snapshot(&hidden).await, before, "[{n}] the object is untouched");
-        let reader = r3_upload_answer(&fx.st, &format!("{}:x", fx.p("pub")), &fx.p("pub"), &fx.bob, &demo).await;
-        assert_eq!(reader.status, StatusCode::FORBIDDEN, "[{n}] a reader keeps the honest 403: {}", reader.body);
-    }
-}
-
 /// A verb-property write by a non-owner who cannot read the object is answered as for an absent
-/// object, in both coupled modes; a reader keeps the 403.
+/// object; a reader keeps the 403.
 async fn r3_property_plane(binding: crate::policy::ObjectBinding) {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
     for b in crate::tests::grants_tests::backends() {
@@ -27767,11 +27754,6 @@ async fn r3_strict_verb_property_write_on_a_hidden_object_equals_the_absent_obje
     r3_property_plane(crate::policy::ObjectBinding::Strict).await;
 }
 
-#[tokio::test]
-async fn r3_auto_create_verb_property_write_on_a_hidden_object_equals_the_absent_object_answer() {
-    r3_property_plane(crate::policy::ObjectBinding::AutoCreate).await;
-}
-
 /// `implicit` is ungated: a deploy onto someone else's hidden object is accepted. In the coupled
 /// modes an owner whose own `$policy.read` excludes them still deploys (authorized requests proceed
 /// whatever the caller may read).
@@ -27784,10 +27766,10 @@ async fn r3_implicit_stays_ungated_and_an_owner_who_cannot_read_still_deploys() 
         let (s, body) = upload_as(&fx.st, &format!("verb={}:x&kind=action", fx.p("priv")), &fx.bob, &demo).await;
         assert_eq!(s, StatusCode::CREATED, "[{n}] implicit: {body}");
     }
-    for binding in [crate::policy::ObjectBinding::Strict, crate::policy::ObjectBinding::AutoCreate] {
+    {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
-            let st = r3_state(b.store.clone(), R3 { inherit: false, governed: false, atomic: false, js: false }, binding).unwrap();
+            let st = r3_state(b.store.clone(), R3 { inherit: false, governed: false, atomic: false, js: false }, crate::policy::ObjectBinding::Strict).unwrap();
             let fx = r3_fx(st);
             let own = fx.p("own");
             fx.must_put(&fx.alice, &own, r#"{"k":"v","$policy":{"read":["sub:bob"],"write":["owner"],"delete":["owner"]}}"#).await;
@@ -27954,16 +27936,12 @@ macro_rules! overlap_tests {
     ($($name:ident, $pname:ident: $w:expr),* $(,)?) => {$(
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn $name() {
-            for binding in [crate::policy::ObjectBinding::Strict, crate::policy::ObjectBinding::AutoCreate] {
-                overlap_case(binding, false, $w).await;
-            }
+            overlap_case(crate::policy::ObjectBinding::Strict, false, $w).await;
         }
         /// The same rule for a pattern definition anchored at the object (`o1/{id}:w`).
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn $pname() {
-            for binding in [crate::policy::ObjectBinding::Strict, crate::policy::ObjectBinding::AutoCreate] {
-                overlap_case(binding, true, $w).await;
-            }
+            overlap_case(crate::policy::ObjectBinding::Strict, true, $w).await;
         }
     )*};
 }
@@ -27982,26 +27960,24 @@ overlap_tests! {
 /// The other order: the write completes first, then the DELETE removes what it wrote.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn coupled_delete_removes_a_definition_whose_write_completed_first() {
-    for binding in [crate::policy::ObjectBinding::Strict, crate::policy::ObjectBinding::AutoCreate] {
-        for w in ALL_PROP_WRITES {
-            let Some(fx) = anchor_fx(binding, false).await else { return };
-            let ctx = format!("{binding:?} write={w:?}");
-            assert_eq!(prop_write(&fx, w).await, StatusCode::NO_CONTENT, "{ctx}: the write");
-            assert_eq!(delete_as(&fx.st, "/v1/o1", &fx.alice).await, StatusCode::NO_CONTENT, "{ctx}: DELETE");
-            assert_no_definition(&fx, &ctx).await;
-        }
+    let binding = crate::policy::ObjectBinding::Strict;
+    for w in ALL_PROP_WRITES {
+        let Some(fx) = anchor_fx(binding, false).await else { return };
+        let ctx = format!("write={w:?}");
+        assert_eq!(prop_write(&fx, w).await, StatusCode::NO_CONTENT, "{ctx}: the write");
+        assert_eq!(delete_as(&fx.st, "/v1/o1", &fx.alice).await, StatusCode::NO_CONTENT, "{ctx}: DELETE");
+        assert_no_definition(&fx, &ctx).await;
     }
 }
 
 /// A pattern definition anchored at the object goes with it, as an exact one does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn coupled_delete_removes_a_pattern_definition_anchored_at_the_object() {
-    for binding in [crate::policy::ObjectBinding::Strict, crate::policy::ObjectBinding::AutoCreate] {
-        let Some(fx) = anchor_fx(binding, true).await else { return };
-        let ctx = format!("{binding:?} pattern");
-        assert_eq!(delete_as(&fx.st, "/v1/o1", &fx.alice).await, StatusCode::NO_CONTENT, "{ctx}: DELETE");
-        assert_no_definition(&fx, &ctx).await;
-    }
+    let binding = crate::policy::ObjectBinding::Strict;
+    let Some(fx) = anchor_fx(binding, true).await else { return };
+    let ctx = "pattern";
+    assert_eq!(delete_as(&fx.st, "/v1/o1", &fx.alice).await, StatusCode::NO_CONTENT, "{ctx}: DELETE");
+    assert_no_definition(&fx, ctx).await;
 }
 
 // =========================================================================
@@ -28212,22 +28188,21 @@ async fn r3p_secret_mount_put_on_a_governed_slot_with_its_own_policy_answers_not
     assert!(backend.versions.lock().unwrap().is_empty(), "the backend was never reached");
 }
 
-/// In the coupled binding modes, deleting a secrets-mount object removes every verb definition
+/// Under `strict` binding, deleting a secrets-mount object removes every verb definition
 /// anchored at it, as the ordinary data-plane DELETE does.
 #[tokio::test]
-async fn r3p_secret_mount_delete_removes_definitions_anchored_at_the_slot_in_coupled_modes() {
+async fn r3p_secret_mount_delete_removes_definitions_anchored_at_the_slot_under_strict() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
-    for binding in [crate::policy::ObjectBinding::Strict, crate::policy::ObjectBinding::AutoCreate] {
-        let (st, _backend, alice, _bob) = r3p_mount_fixture(binding, false, false, true).await;
-        let (s, b) = upload_as(&st, &format!("verb={MOUNT_PATH}:m&kind=action&wall_ms=30000"), &alice, &demo).await;
-        assert_eq!(s, StatusCode::CREATED, "{binding:?}: deploy a verb anchored at the slot: {b}");
-        assert_eq!(get_as(&st, &format!("/v1/{MOUNT_PATH}:m/meta"), &alice).await.0, StatusCode::OK, "{binding:?}: the definition exists");
-        assert_eq!(delete_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice).await, StatusCode::NO_CONTENT, "{binding:?}: DELETE the slot");
-        let (s, b) = get_as(&st, &format!("/v1/{MOUNT_PATH}:m/meta"), &alice).await;
-        assert_eq!(s, StatusCode::NOT_FOUND, "{binding:?}: the definition must not outlive the slot: {b}");
-        let (_, disc) = get(&st, "/.well-known/restact").await;
-        assert!(!disc.contains(&format!("{MOUNT_PATH}:m")), "{binding:?}: discovery still lists the definition");
-    }
+    let binding = crate::policy::ObjectBinding::Strict;
+    let (st, _backend, alice, _bob) = r3p_mount_fixture(binding, false, false, true).await;
+    let (s, b) = upload_as(&st, &format!("verb={MOUNT_PATH}:m&kind=action&wall_ms=30000"), &alice, &demo).await;
+    assert_eq!(s, StatusCode::CREATED, "deploy a verb anchored at the slot: {b}");
+    assert_eq!(get_as(&st, &format!("/v1/{MOUNT_PATH}:m/meta"), &alice).await.0, StatusCode::OK, "the definition exists");
+    assert_eq!(delete_as(&st, &format!("/v1/{MOUNT_PATH}"), &alice).await, StatusCode::NO_CONTENT, "DELETE the slot");
+    let (s, b) = get_as(&st, &format!("/v1/{MOUNT_PATH}:m/meta"), &alice).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "the definition must not outlive the slot: {b}");
+    let (_, disc) = get(&st, "/.well-known/restact").await;
+    assert!(!disc.contains(&format!("{MOUNT_PATH}:m")), "discovery still lists the definition");
 }
 
 /// A coordinator whose locks cannot be taken, with an internal-looking error text.
@@ -29357,6 +29332,29 @@ async fn malformed_content_type_put_is_415_and_writes_nothing() {
     }
 }
 
+/// A Content-Type with a non-ASCII parameter reads as absent at the 415 gate (`header_str` is
+/// `to_str().ok()`), so the PUT is refused there and nothing is stored. The write core's own
+/// refusal of such a type is pinned at the executor level.
+#[tokio::test]
+async fn non_ascii_content_type_put_is_refused_and_writes_nothing() {
+    for b in crate::tests::grants_tests::backends() {
+        let n = b.name;
+        let st = crate::tests::grants_tests::state_on(b.store.clone());
+        let tok = crate::tests::grants_tests::token("alice");
+        let req = Request::builder()
+            .method("PUT")
+            .uri("/v1/nonascii/o")
+            .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+            .header(header::CONTENT_TYPE, axum::http::HeaderValue::from_bytes(b"image/png; x=\xc3\xa9").unwrap())
+            .body(Body::from(b"bytes".to_vec()))
+            .unwrap();
+        let (s, _, body) = send(&st, req).await;
+        let body = String::from_utf8_lossy(&body).to_string();
+        assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE, "[{n}] {body}");
+        assert_eq!(get_as(&st, "/v1/nonascii/o", &tok).await.0, StatusCode::NOT_FOUND, "[{n}] nothing was written");
+    }
+}
+
 /// ADR-0126 D3: a tab in the Content-Type is never read as JSON and the blob write answers 422.
 #[tokio::test]
 async fn tab_in_content_type_put_is_422_and_stores_nothing() {
@@ -29803,6 +29801,206 @@ async fn secret_mount_get_ignores_an_ancestor_get_accessor() {
     assert!(out.contains("\"version\":\"1\"") && !out.contains("restact_verb"), "the data plane answered: {out}");
 }
 
+/// What the secrets-mount value pins observe: the accessors and hooks registered over a slot, the events
+/// the writes publish, and the store the writes land in.
+struct MountPins {
+    st: Arc<AppState>,
+    store: Arc<MemStore>,
+    backend: Arc<TestSecretsBackend>,
+    bus: Arc<crate::events::EventBus>,
+    accessor_runs: Arc<std::sync::Mutex<Vec<String>>>,
+    hook_seen: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+const ROTATED: &str = "sk_live_ROTATED_SENTINEL_never_persisted_or_returned";
+
+/// A mount host whose accessors (on the slot pattern and above it) and `onCreate`/`onChange` hooks (above it)
+/// are native verbs that record what they receive. The hooks are owned by `hook_owner`.
+fn mount_pins(hook_owner: &str) -> MountPins {
+    type Seen = Arc<std::sync::Mutex<Vec<String>>>;
+    let store = Arc::new(MemStore::new());
+    let mut exec = WasmtimeExecutor::new(store.clone()).expect("exec");
+    exec.set_secrets_mount_pattern(Some(MOUNT_PATTERN.to_string()));
+    let backend = TestSecretsBackend::new();
+    exec.set_secrets_backend(backend.clone());
+    let accessor_runs: Seen = Arc::default();
+    let hook_seen: Seen = Arc::default();
+    let native = |kind: crate::wasm_exec::VerbKind, owner: &str| {
+        let mut spec = crate::wasm_exec::NativeVerbSpec::new(kind, crate::policy::Policy::default_for(owner));
+        spec.granted_data = true;
+        spec
+    };
+    for route in [
+        "ws/{ws}:update",
+        "ws/{ws}:set",
+        "ws/{ws}:create",
+        "ws/{ws}:get",
+        "ws/{ws}/secrets/{name}:update",
+        "ws/{ws}/secrets/{name}:set",
+        "ws/{ws}/secrets/{name}:create",
+        "ws/{ws}/secrets/{name}:get",
+    ] {
+        let runs = accessor_runs.clone();
+        let tag = route.to_string();
+        let kind = if route.ends_with(":get") { crate::wasm_exec::VerbKind::Function } else { crate::wasm_exec::VerbKind::Action };
+        let handler: crate::wasm_exec::NativeHandler = Arc::new(move |ctx: &mut crate::wasm_exec::NativeCtx| {
+            runs.lock().unwrap().push(format!("{tag} {}", String::from_utf8_lossy(ctx.input())));
+            Ok(Vec::new())
+        });
+        exec.register_native_verb(route, native(kind, "alice"), handler);
+    }
+    for route in ["ws/{ws}:onCreate", "ws/{ws}:onChange"] {
+        let seen = hook_seen.clone();
+        let handler: crate::wasm_exec::NativeHandler = Arc::new(move |ctx: &mut crate::wasm_exec::NativeCtx| {
+            // The hook's own reads of the bound slot are part of what it receives.
+            let own = format!("{:?}", ctx.get("value"));
+            let at = format!("{:?}", ctx.get_at(ctx.object_path().to_string().as_str(), "value"));
+            seen.lock().unwrap().push(format!("{} | {own} | {at}", String::from_utf8_lossy(ctx.input())));
+            Ok(Vec::new())
+        });
+        exec.register_native_verb(route, native(crate::wasm_exec::VerbKind::Action, hook_owner), handler);
+    }
+    let bus = exec.event_bus();
+    let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    Arc::get_mut(&mut st).expect("sole owner").secrets_mount = Some(MOUNT_PATTERN.to_string());
+    Arc::get_mut(&mut st).expect("sole owner").event_bus = bus.clone();
+    MountPins { st, store, backend, bus, accessor_runs, hook_seen }
+}
+
+impl MountPins {
+    /// The hook inputs seen so far (the part before the hook's own read results).
+    fn hook_inputs(&self) -> Vec<String> {
+        self.hook_seen.lock().unwrap().iter().map(|h| h.split(" | ").next().unwrap_or("").to_string()).collect()
+    }
+
+    /// Every channel the value could ride on holds neither marker, and each carries exactly the fields
+    /// the lifecycle payload defines (a value smuggled under an encoded or renamed key shows as an extra key).
+    async fn assert_value_absent(&self, token: &str, want_events: &[&str]) {
+        use crate::store::Store;
+        let markers = [SENTINEL, ROTATED];
+        let clean = |s: &str| markers.iter().all(|m| !s.contains(m));
+        let keys = |raw: &str, what: &str| -> Vec<String> {
+            let v: serde_json::Value = serde_json::from_str(raw).unwrap_or_else(|e| panic!("{what} is not JSON ({e}): {raw}"));
+            let mut k: Vec<String> = v.as_object().unwrap_or_else(|| panic!("{what} is not an object: {raw}")).keys().cloned().collect();
+            k.sort();
+            k
+        };
+        let hooks = self.hook_seen.lock().unwrap().clone();
+        for h in &hooks {
+            assert!(clean(h), "a hook received the value: {h}");
+        }
+        // Exact fields and their values, so a copy under a new key or in place of a field fails too.
+        let fields = |raw: &str| -> (String, String) {
+            let v: serde_json::Value = serde_json::from_str(raw).unwrap();
+            (v["event"].as_str().unwrap_or_default().to_owned(), v["object"].as_str().unwrap_or_default().to_owned())
+        };
+        for input in self.hook_inputs() {
+            assert_eq!(keys(&input, "hook input"), ["event", "object", "subject"], "hook input fields: {input}");
+            let (event, object) = fields(&input);
+            assert!(want_events.contains(&event.as_str()) && object == MOUNT_PATH, "hook input: {input}");
+        }
+        let (retained, _rx) = self.bus.subscribe(MOUNT_PATH, 0);
+        let names: Vec<&str> = retained.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, want_events, "the writes published these events: {retained:?}");
+        for e in &retained {
+            assert!(clean(&e.data), "an event carried the value: {}", e.data);
+            assert_eq!(keys(&e.data, "event data"), ["$publisher", "event", "object", "subject"], "event fields: {}", e.data);
+            assert_eq!(fields(&e.data), (e.name.clone(), MOUNT_PATH.to_owned()), "event data: {}", e.data);
+        }
+        let want_last = want_events.last().copied().unwrap_or("onCreate");
+        let sse = sse_replay_as(&self.st, &format!("/v1/{MOUNT_PATH}"), token, None, want_last).await;
+        // A policy change is a replay floor (ADR-0158), so the stream may start after the first events.
+        assert!(sse.contains(want_last) && clean(&sse), "SSE: {sse}");
+        let paths = self.store.list_objects().unwrap();
+        assert!(paths.iter().any(|p| p == MOUNT_PATH), "the scan reaches the slot's stored metadata: {paths:?}");
+        for path in paths {
+            let attrs = serde_json::to_string(&self.store.get_attrs(&path).unwrap()).unwrap();
+            assert!(clean(&attrs), "{path} stores the value: {attrs}");
+        }
+    }
+}
+
+/// ADR-0087 D4: no verb receives a mount slot's value. A create and a rotation under accessors on and
+/// above the slot and an ancestor hook: no accessor runs, and no hook, event or stored object sees it.
+#[tokio::test]
+async fn secret_mount_value_never_reaches_an_accessor_a_hook_or_an_event() {
+    let p = mount_pins("alice");
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let uri = format!("/v1/{MOUNT_PATH}");
+
+    // Control: the same accessors serve a non-mount object under the same ancestors, so a run
+    // that never happens on the slot is the mount's doing and not a dead fixture.
+    assert!(put_json_as(&p.st, "/v1/ws/w1/notes/n1", &alice, br#"{"k":"v"}"#).await.is_success());
+    assert!(
+        p.accessor_runs.lock().unwrap().iter().any(|r| r.starts_with("ws/{ws}:")),
+        "control: an ancestor accessor serves a non-mount path: {:?}",
+        p.accessor_runs.lock().unwrap()
+    );
+    p.accessor_runs.lock().unwrap().clear();
+    p.hook_seen.lock().unwrap().clear();
+
+    for (marker, want_status, want_hook) in [(SENTINEL, StatusCode::CREATED, "onCreate"), (ROTATED, StatusCode::NO_CONTENT, "onChange")] {
+        let body = serde_json::json!({ "value": marker }).to_string();
+        assert_eq!(put_json_as(&p.st, &uri, &alice, body.as_bytes()).await, want_status);
+        assert!(
+            p.hook_seen.lock().unwrap().iter().any(|h| h.contains(want_hook) && h.contains(MOUNT_PATH)),
+            "the {want_hook} hook fired for the slot: {:?}",
+            p.hook_seen.lock().unwrap()
+        );
+    }
+    let held = |p: &MountPins| p.backend.versions.lock().unwrap().get(MOUNT_PATH).map(|&(v, _)| v);
+    assert_eq!(held(&p), Some(2), "both writes reached the backend");
+
+    // Reads are the data plane's; PATCH and POST reach no accessor and change nothing.
+    let (s, out) = get_as(&p.st, &uri, &alice).await;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    assert!(!out.contains(SENTINEL) && !out.contains(ROTATED), "a read returned the value: {out}");
+    let body = serde_json::json!({ "value": ROTATED }).to_string();
+    for method in ["PATCH", "POST"] {
+        let req = Request::builder()
+            .method(method)
+            .uri(&uri)
+            .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.clone().into_bytes()))
+            .unwrap();
+        let (s, _, b) = send(&p.st, req).await;
+        assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED, "{method}: {}", String::from_utf8_lossy(&b));
+    }
+    assert_eq!(held(&p), Some(2), "the refused methods left the backend alone");
+
+    let accessors = p.accessor_runs.lock().unwrap().clone();
+    assert!(accessors.is_empty(), "no accessor ran for the slot: {accessors:?}");
+    assert_eq!(p.hook_seen.lock().unwrap().len(), 2, "one hook firing per write: {:?}", p.hook_seen.lock().unwrap());
+    p.assert_value_absent(&alice, &["onCreate", "onChange"]).await;
+}
+
+/// The attack the Connectors draft's "No accessor dispatch" rule names: bob registers an ancestor `onChange` hook, alice grants bob read on her
+/// reference and then rotates. Bob's hook fires (it could not before the grant) and never sees the value.
+#[tokio::test]
+async fn secret_mount_value_never_reaches_a_granted_readers_hook() {
+    let p = mount_pins("bob");
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let uri = format!("/v1/{MOUNT_PATH}");
+
+    let first = serde_json::json!({ "value": SENTINEL }).to_string();
+    assert_eq!(put_json_as(&p.st, &uri, &alice, first.as_bytes()).await, StatusCode::CREATED);
+    assert!(p.hook_seen.lock().unwrap().is_empty(), "bob cannot read the slot yet, so his hook does not fire: {:?}", p.hook_seen.lock().unwrap());
+
+    let grant = br#"{"$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}"#;
+    let (s, b) = put_json_body(&p.st, &uri, &alice, grant).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "the grant: {b}");
+    assert_eq!(p.hook_seen.lock().unwrap().len(), 1, "the grant is a write bob can now read: {:?}", p.hook_seen.lock().unwrap());
+
+    let rotate = serde_json::json!({ "value": ROTATED }).to_string();
+    assert_eq!(put_json_as(&p.st, &uri, &alice, rotate.as_bytes()).await, StatusCode::NO_CONTENT);
+    assert_eq!(p.hook_seen.lock().unwrap().len(), 2, "the rotation fired bob's hook: {:?}", p.hook_seen.lock().unwrap());
+    assert!(p.hook_inputs().iter().all(|i| i.contains("onChange") && i.contains(MOUNT_PATH)), "{:?}", p.hook_inputs());
+    assert_eq!(p.backend.versions.lock().unwrap().get(MOUNT_PATH).map(|&(v, _)| v), Some(2));
+    assert!(p.accessor_runs.lock().unwrap().is_empty(), "no accessor ran: {:?}", p.accessor_runs.lock().unwrap());
+    p.assert_value_absent(&alice, &["onCreate", "onChange", "onChange"]).await;
+}
+
 /// A pre-mount `value` member at a mount path never comes back through the verb-tier reads: bound
 /// `get`, `get-at`, `query` rows and `orderBy:"value"`, and `shape` (which lists readable names).
 #[tokio::test]
@@ -29993,10 +30191,72 @@ async fn legacy_stored_value_member_is_neither_inherited_nor_ordered_on() {
     assert_eq!(s, StatusCode::OK, "{out}");
     assert!(!out.contains("LEGACY-PLAINTEXT"), "{out}");
     let at = |p: &str| out.find(&format!("\"path\":\"{p}\"")).unwrap_or_else(|| panic!("{p} missing: {out}"));
+    // The slot orders as a row where `value` is absent: ahead of the valued rows, which keep their own order.
     assert!(
-        at("ws/w1/a") < at(MOUNT_PATH) && at(MOUNT_PATH) < at("ws/w1/z"),
-        "orderBy value ranked the slot by its stored value: {out}"
+        at(MOUNT_PATH) < at("ws/w1/z") && at("ws/w1/z") < at("ws/w1/a"),
+        "orderBy value ranked the slot by its stored value, or the rows by path: {out}"
     );
+    assert!(out.contains("\"path\":\"ws/w1/secrets/stripe-key\",\"properties\":{") && out.contains("\"orderValue\":\"\""), "{out}");
+}
+
+/// A placed ordering over more rows than one call may examine answers `501` `unsupported-feature`
+/// through the verb tier, not a short page: the verb's `obj.query` cannot be swallowed by a `catch`.
+#[tokio::test]
+async fn placed_ordering_past_the_scan_bound_is_501_through_a_verb() {
+    let store = Arc::new(MemStore::new());
+    let rows: Vec<(String, crate::store::Attrs)> = (0..10_001)
+        .map(|i| {
+            let a: crate::store::Attrs = [
+                ("$owner".to_string(), serde_json::json!("bob")),
+                ("$policy".to_string(), serde_json::json!(r#"{"read":["public"]}"#)),
+                ("m".to_string(), serde_json::json!("v")),
+                ("body".to_string(), serde_json::json!("x")),
+            ]
+            .into_iter()
+            .collect();
+            (format!("big/r{i:05}"), a)
+        })
+        .collect();
+    store.put_attrs_batch(&rows).expect("seed rows");
+    let exec = Arc::new(WasmtimeExecutor::new(store).expect("exec"));
+    let st = mk_state(exec, Some(TEST_SECRET.to_vec()), Default::default());
+    if !artifact(JS_RUNNER).exists() {
+        crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "the JS runner");
+        return;
+    }
+    crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=big:decl&kind=action&exec=public&lang=text/javascript",
+        &alice,
+        "text/javascript",
+        r#"function invoke(i){ return "d"; }"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/big:decl/props",
+            &alice,
+            br#"{"dataProperties":[{"name":"m","acl":{"read":["owner"],"write":["owner"]}}]}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=big:q&kind=action&exec=public&lang=text/javascript",
+        &alice,
+        "text/javascript",
+        r#"function invoke(i){ try { return JSON.stringify(obj.query({prefix: "big/", orderBy: "m", limit: 5})); } catch (e) { return "caught"; } }"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, out) = post_as(&st, "/v1/big:q", &alice, b"{}").await;
+    assert_eq!(s, StatusCode::NOT_IMPLEMENTED, "{out}");
+    assert!(out.contains("unsupported-feature"), "{out}");
 }
 
 // ---- a binary value stored at a slot before the mount existed -------------------------------------
@@ -31192,65 +31452,6 @@ mod issue_999_native_blob_read {
     }
 }
 
-// ---- restact#1020: a deploy's auto-create event is recorded in the critical section ----
-
-/// An `auto-create` host (executor and state share one coordinator, as the running host wires them) whose
-/// bus records into a [`crate::tests::test_support::OrderProbe`]; `armed` starts the racing delete of `ws/notyet`.
-fn deploy_order_fx(armed: bool) -> (Arc<AppState>, Arc<crate::tests::fault_store_tests::FaultStore>, Arc<crate::tests::test_support::OrderProbe>) {
-    let fs = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
-    let store: Arc<dyn crate::store::Store> = fs.clone();
-    let coord: Arc<dyn crate::coordinator::Coordinator> = Arc::new(crate::coordinator::InProcessCoordinator::new(store.clone()).expect("coordinator"));
-    let exec = Arc::new(
-        WasmtimeExecutor::with_backends(store, coord.clone(), Arc::new(crate::quota::Quotas::from_env()), crate::wasm_exec::StoreRole::Server)
-            .expect("exec"),
-    );
-    let probe = Arc::new(crate::tests::test_support::OrderProbe {
-        armed: std::sync::atomic::AtomicBool::new(armed),
-        delete: Default::default(),
-        order: Default::default(),
-        deleter: Default::default(),
-    });
-    let e = exec.clone();
-    let del: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-        let _ = e.object_delete("ws/notyet", &crate::auth::Principal::anonymous(), false, None);
-    });
-    assert!(probe.delete.set(del).is_ok());
-    exec.event_bus().set_transport(probe.clone());
-    let st = mk_state_bound(exec, None, Default::default(), crate::policy::ObjectBinding::AutoCreate);
-    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
-    st.coordinator = coord;
-    (Arc::new(st), fs, probe)
-}
-
-#[tokio::test]
-async fn issue_1020_deploy_auto_create_event_precedes_a_racing_delete() {
-    let demo = require!(read_artifact(DEMO), "demo.wasm");
-    let (st, _fs, probe) = deploy_order_fx(true);
-    deploy_demo(&st, "verb=ws/notyet:squat&kind=action", &demo).await;
-    let h = probe.deleter.lock().unwrap().take().expect("the intercept fired: the auto-create published an event");
-    h.join().expect("the racing delete thread");
-    assert_eq!(
-        *probe.order.lock().unwrap(),
-        ["onCreate", "onDelete"],
-        "the auto-create's onCreate must be on the bus before a racing delete's boundary"
-    );
-}
-
-#[tokio::test]
-async fn issue_1020_failed_deploy_publishes_no_oncreate_for_the_object_it_removes() {
-    let demo = require!(read_artifact(DEMO), "demo.wasm");
-    let (st, fs, probe) = deploy_order_fx(false);
-    fs.fail_put_deployment();
-    let (s, body) = upload(&st, "verb=ws/notyet:squat&kind=action&wall_ms=30000", Some("application/wasm"), &demo).await;
-    assert!(!s.is_success(), "the injected put_deployment fault must fail the deploy: {s} {body}");
-    assert_eq!(get(&st, "/v1/ws/notyet").await.0, StatusCode::NOT_FOUND, "the failed deploy removed the object it auto-created");
-    assert!(
-        !probe.order.lock().unwrap().iter().any(|n| n == "onCreate"),
-        "a discarded auto-create must leave no onCreate on the bus: {:?}",
-        probe.order.lock().unwrap()
-    );
-}
-
 // =========================================================================
 // An accessor's execute policy is not a read boundary: the deploy and the
 // policy write carry a `Restact-Warning` advisory when the accessor admits
@@ -32188,4 +32389,262 @@ mod live_floor_tests {
         assert_eq!(fired, 1, "the onDelete at the floor is delivered");
         assert_eq!(rg_n(&st, "bobw", &bob).await, 1);
     }
+}
+
+// =========================================================================
+// restactd#206: a verb policy's `readers:` entries cost one inheritance walk per distinct path per
+// request (ADR-0108 D7), however many entries name it and however many places evaluate the policy.
+// A store-counting state (`FaultStore::get_attrs_log`) stands in for "store reads"; run with
+// RESTACT_REQUIRE_DEMO=1 so a missing demo.wasm fails instead of skipping.
+// =========================================================================
+
+fn reads_of(log: &[String], path: &str) -> usize {
+    log.iter().filter(|p| p.as_str() == path).count()
+}
+
+/// Reads `get_attrs` made while `f` ran (the log is append-only, so take the suffix).
+async fn reads_during<F: std::future::Future<Output = T>, T>(
+    fs: &crate::tests::fault_store_tests::FaultStore,
+    f: F,
+) -> (T, Vec<String>) {
+    let before = fs.get_attrs_log().len();
+    let out = f.await;
+    (out, fs.get_attrs_log()[before..].to_vec())
+}
+
+/// One request evaluates the same `readers:` entries at every point that checks execute (the
+/// gate, the target validation, the invoke); each distinct path is still walked once, for an
+/// admitted caller and a denied one, and a walk is deep (the anchor is read once per walk).
+#[tokio::test]
+async fn issue_206_one_readers_walk_per_distinct_path_per_request() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let (st, fs) = auth_state_inherit_faulty();
+    let (alice, bob) = alice_bob();
+    let carol = mint(r#"{"sub":"carol","exp":9999999999}"#);
+    rd_put_object(&st, "rdm/a", &alice, &["owner"]).await;
+    rd_put_object(&st, "rdm/b", &alice, &["owner"]).await;
+    // d carries no own policy: its walk reads the object and then the governing anchor.
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/rdm/anc",
+            &alice,
+            br#"{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}"#
+        )
+        .await,
+        StatusCode::CREATED
+    );
+    assert_eq!(put_json_as(&st, "/v1/rdm/anc/d", &alice, br#"{"n":"1"}"#).await, StatusCode::CREATED);
+    rd_deploy_with_policy(
+        &st,
+        &demo,
+        "verb=rdm:run",
+        "rdm:run",
+        &alice,
+        serde_json::json!({
+            "read": ["owner"],
+            "execute": ["readers:rdm/a", "readers:rdm/b", "readers:rdm/a", "readers:rdm/anc/d", "readers:rdm/b", "readers:rdm/anc/d"],
+            "write": ["owner"]
+        }),
+    )
+    .await;
+
+    for (who, tok, want) in [("bob (admitted by the last distinct entry)", &bob, StatusCode::OK), ("carol (denied)", &carol, StatusCode::FORBIDDEN)] {
+        let (s, log) = reads_during(&fs, rd_invoke(&st, "rdm:run", tok)).await;
+        assert_eq!(s, want, "{who}");
+        for p in ["rdm/a", "rdm/b", "rdm/anc/d"] {
+            assert!(reads_of(&log, p) >= 1, "{who}: {p} was never read; the counter is not seeing the walk: {log:?}");
+            assert!(reads_of(&log, p) <= 1, "{who}: {p} walked {} times in one request: {log:?}", reads_of(&log, p));
+        }
+        assert_eq!(reads_of(&log, "rdm/anc"), 1, "{who}: the anchor is read once, by the single walk of rdm/anc/d: {log:?}");
+    }
+}
+
+/// A failing walk memoizes as deny: under a store that fails every readers path, one request
+/// writes at most one warn per distinct path (the warn is written exactly where the injected
+/// error is returned, so reads of a failing path count the warns) and is still refused.
+#[tokio::test]
+async fn issue_206_faulty_store_bounds_the_warns_and_still_denies() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let (st, fs) = auth_state_inherit_faulty();
+    let (alice, bob) = alice_bob();
+    let paths: Vec<String> = (0..10).map(|i| format!("rdm2/p{i}")).collect();
+    for (i, p) in paths.iter().enumerate() {
+        let read: &[&str] = if i == 9 { &["owner", "sub:bob"] } else { &["owner"] };
+        rd_put_object(&st, p, &alice, read).await;
+    }
+    let mut entries = Vec::new();
+    for _ in 0..3 {
+        entries.extend(paths.iter().map(|p| format!("readers:{p}")));
+    }
+    rd_deploy_with_policy(
+        &st,
+        &demo,
+        "verb=rdm2:run",
+        "rdm2:run",
+        &alice,
+        serde_json::json!({"read": ["owner"], "execute": entries, "write": ["owner"]}),
+    )
+    .await;
+
+    assert_eq!(rd_invoke(&st, "rdm2:run", &bob).await, StatusCode::OK, "control: healthy, bob is admitted by p9");
+    for p in &paths {
+        fs.fail_get_attrs(p);
+    }
+    let injected0 = fs.injected();
+    let (s, log) = reads_during(&fs, rd_invoke(&st, "rdm2:run", &bob)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "a failing walk is a deny, never an allow");
+    assert!(fs.injected() > injected0, "no fault was injected: the readers reads do not reach the store at these paths");
+    for p in &paths {
+        assert!(reads_of(&log, p) <= 1, "{p}: {} failing walks (one warn each) in one request: {log:?}", reads_of(&log, p));
+    }
+
+    // The deny is not remembered past the request.
+    fs.heal();
+    assert_eq!(rd_invoke(&st, "rdm2:run", &bob).await, StatusCode::OK, "healed store admits bob on the next request");
+}
+
+/// The memo belongs to one request: each of several requests reads the store for itself, answers for its
+/// own caller, and sees a grant revoked since the last. Two principals inside one request are pinned by
+/// `request::tests::readers_memo_answers_each_principal_and_path_once_per_request`.
+#[tokio::test]
+async fn issue_206_the_memo_is_per_request() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let (st, fs) = auth_state_inherit_faulty();
+    let (alice, bob) = alice_bob();
+    let carol = mint(r#"{"sub":"carol","exp":9999999999}"#);
+    rd_put_object(&st, "rdm3/ws", &alice, &["owner", "sub:bob"]).await;
+    rd_deploy_with_policy(
+        &st,
+        &demo,
+        "verb=rdm3:run",
+        "rdm3:run",
+        &alice,
+        serde_json::json!({"read": ["owner"], "execute": ["readers:rdm3/ws"], "write": ["owner"]}),
+    )
+    .await;
+
+    // bob, carol, bob: each request reads the store for itself and answers for its own caller.
+    for (who, tok, want) in [("bob", &bob, StatusCode::OK), ("carol", &carol, StatusCode::FORBIDDEN), ("bob again", &bob, StatusCode::OK)] {
+        let (s, log) = reads_during(&fs, rd_invoke(&st, "rdm3:run", tok)).await;
+        assert_eq!(s, want, "{who}");
+        assert!(reads_of(&log, "rdm3/ws") >= 1, "{who}: answered without reading the store (a memo outlived its request): {log:?}");
+        assert!(reads_of(&log, "rdm3/ws") <= 1, "{who}: more than one walk in one request: {log:?}");
+    }
+
+    // A grant revoked between two requests applies to the very next one.
+    rd_put_object(&st, "rdm3/ws", &alice, &["owner"]).await;
+    let (s, log) = reads_during(&fs, rd_invoke(&st, "rdm3:run", &bob)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "revoked grant, next request");
+    assert!(reads_of(&log, "rdm3/ws") >= 1, "re-walked: {log:?}");
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// ADR-0194 — the host serves no website: every unmatched path is the one
+// 404 body, and an embedder may own `GET /`.
+// ═════════════════════════════════════════════════════════════════════════
+
+/// ADR-0106 D4's body (members in the host's serialised, sorted order) for `path`, spelled out so a change to the shape breaks loudly.
+fn adr0194_not_found_body(path: &str) -> String {
+    format!(
+        "{{\"detail\":\"no resource at {path}\",\"restact_code\":\"not-found\",\"restact_verb\":\"\",\"status\":404,\"title\":\"Not Found\",\"type\":\"about:blank\"}}"
+    )
+}
+
+async fn adr0194_send(app: axum::Router, method: &str, path: &str) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let req = Request::builder().method(method).uri(path).body(Body::empty()).unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap().to_vec();
+    (status, headers, body)
+}
+
+/// Paths the old site and the old working-directory doc server answered.
+const ADR0194_FORMER_PATHS: &[&str] = &[
+    "/",
+    "/index.html",
+    "/playground.html",
+    "/why.html",
+    "/concepts.html",
+    "/demos.html",
+    "/docs.html",
+    "/use-cases.html",
+    "/history.html",
+    "/reference.html",
+    "/uses/mud.html",
+    "/style.css",
+    "/play.js",
+    "/reference.js",
+    "/examples/hello.js",
+    "/examples/whoami.js",
+    "/examples/counter.js",
+    "/examples/hello.py",
+    "/examples/whoami.py",
+    "/examples/counter.py",
+    "/openapi",
+    "/openapi/x-restact-extension.schema.json",
+    "/wit/world.wit",
+    "/conformance/README.md",
+    "/docs/configuration.md",
+    "/examples",
+    "/examples/js-runner/target/release/.cargo-lock",
+    "/examples/obj-probe/target/debug/deps/obj_probe.d",
+    "/src/main.rs",
+    "/spec/decisions/README.md",
+];
+
+#[tokio::test]
+async fn adr0194_every_former_site_and_doc_path_is_the_one_404_byte_for_byte() {
+    for path in ADR0194_FORMER_PATHS {
+        let app = crate::build_router(fresh_state(), Vec::new());
+        let (status, headers, body) = adr0194_send(app, "GET", path).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "GET {path}");
+        assert_eq!(String::from_utf8(body).unwrap(), adr0194_not_found_body(path), "GET {path}: body bytes");
+        let ctype = headers.get(header::CONTENT_TYPE).map(|v| v.to_str().unwrap().to_string());
+        assert!(
+            ctype.as_deref().is_some_and(|c| c.starts_with("application/problem+json")),
+            "GET {path}: content-type {ctype:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn adr0194_unsafe_and_head_requests_on_a_former_path_are_404_too() {
+    for (method, path) in [("POST", "/index.html"), ("POST", "/"), ("PUT", "/style.css"), ("DELETE", "/playground.html"), ("HEAD", "/")] {
+        let app = crate::build_router(fresh_state(), Vec::new());
+        let (status, _h, body) = adr0194_send(app, method, path).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path} must be 404, not 405");
+        if method != "HEAD" {
+            assert_eq!(String::from_utf8(body).unwrap(), adr0194_not_found_body(path), "{method} {path}: body bytes");
+        }
+    }
+}
+
+/// An embedder owns `/` and any path outside the protocol's prefixes; the build must not collide.
+#[tokio::test]
+async fn adr0194_an_embedder_registers_get_slash_and_other_paths_without_a_panic() {
+    let mut builder = crate::HostBuilder::new()
+        .register_route(
+            "GET",
+            "/",
+            std::sync::Arc::new(|_rc: crate::RouteContext| Ok(crate::RouteResponse::json(b"{\"embedder\":\"root\"}".to_vec()))),
+        )
+        .register_route(
+            "GET",
+            "/index.html",
+            std::sync::Arc::new(|_rc: crate::RouteContext| Ok(crate::RouteResponse::json(b"{\"embedder\":\"index\"}".to_vec()))),
+        );
+    let routes = builder.take_routes();
+    let app = crate::build_router(fresh_state(), routes);
+    let (status, _h, body) = adr0194_send(app.clone(), "GET", "/").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&body).contains("\"embedder\":\"root\""));
+    let (status, _h, body) = adr0194_send(app.clone(), "GET", "/index.html").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&body).contains("\"embedder\":\"index\""));
+    // A path the embedder did not register is still the host's 404.
+    let (status, _h, body) = adr0194_send(app, "GET", "/playground.html").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(String::from_utf8(body).unwrap(), adr0194_not_found_body("/playground.html"));
 }

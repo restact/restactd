@@ -108,7 +108,9 @@ early after too many ancestor reads) does not limit how many reads run at once.
      needs no store read (a host topic, or an `onDelete`, decided from its carried read set) takes no permit;
 
    It is taken after authentication and after the refusals that need no store read (a sub-token on the unscoped
-   listing, delegation and sub-tokens at the facet), immediately before the hop. The data-plane `GET` of one object
+   listing, sub-tokens at the facet), immediately before the hop. *Amended 2026-12-01 ([ADR-0188](0188-mcp-facet-admits-delegated-tokens.md)): the
+   facet no longer refuses a delegated token, so an admitted delegated call takes its permit as the subject's own
+   call does.* The data-plane `GET` of one object
    and the facet's `get_object` keep their wasm permit. An open event stream holds no permit between its events.
    Invocations keep theirs. The management writes keep what they
    have: a wasm permit for the three that validate a source (ADR-0123), none for the rest, and all of them are refused

@@ -20,7 +20,6 @@
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -28,6 +27,8 @@ use base64::Engine;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
+#[path = "common/drained.rs"]
+mod drained;
 #[path = "common/private_tempdir.rs"]
 mod private_tempdir;
 
@@ -38,27 +39,12 @@ use bound_port::wait_for_bound_port;
 const SECRET: &str = "adr0121-reserved-subjects-secret-padding-32";
 const HDR: &str = "X-Forwarded-User";
 
-type Log = Arc<Mutex<Vec<u8>>>;
+use drained::Log;
 
 /// The test client: 4xx/5xx come back as ordinary responses (ureq 3 would otherwise turn them
 /// into an `Err` that drops the body), and no proxy variable is honoured.
 fn http() -> ureq::Agent {
     ureq::Agent::config_builder().http_status_as_error(false).proxy(None).build().into()
-}
-
-fn drain(mut stream: impl Read + Send + 'static) -> Log {
-    let log: Log = Arc::new(Mutex::new(Vec::new()));
-    let log2 = log.clone();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 8192];
-        loop {
-            match stream.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => log2.lock().expect("log").extend_from_slice(&buf[..n]),
-            }
-        }
-    });
-    log
 }
 
 fn text(log: &Log) -> String {
@@ -110,6 +96,7 @@ struct Host {
     child: Child,
     base: String,
     err: Log,
+    err_reader: Option<std::thread::JoinHandle<()>>,
     _data: tempfile::TempDir,
 }
 
@@ -117,8 +104,8 @@ impl Host {
     fn start(isolation: bool, env: &[(&str, &str)]) -> Self {
         let data = private_tempdir::private_tempdir();
         let mut child = base_cmd(data.path(), isolation, env).spawn().expect("spawn restactd");
-        let out = drain(child.stdout.take().expect("stdout"));
-        let err = drain(child.stderr.take().expect("stderr"));
+        let (out, _out_reader) = drained::spawn_reader(child.stdout.take().expect("stdout"));
+        let (err, err_reader) = drained::spawn_reader(child.stderr.take().expect("stderr"));
         let port = wait_for_bound_port(&mut child, &out, &err, Duration::from_secs(60));
         let base = format!("http://127.0.0.1:{port}");
         let deadline = Instant::now() + Duration::from_secs(45);
@@ -126,7 +113,7 @@ impl Host {
             assert!(Instant::now() < deadline, "host not healthy; stderr:\n{}", text(&err));
             std::thread::sleep(Duration::from_millis(50));
         }
-        Host { child, base, err, _data: data }
+        Host { child, base, err, err_reader, _data: data }
     }
 
     /// `(status, body)` of a request with an optional bearer and extra headers.
@@ -153,6 +140,15 @@ impl Host {
     }
 
     fn stderr(&self) -> String {
+        text(&self.err)
+    }
+
+    /// Stop the host and return its whole stderr: the reader runs on its own thread, so a log read
+    /// while the host lives can trail what it has written.
+    fn stderr_after_stop(&mut self) -> String {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        drained::finish(&mut self.err_reader, &self.err, "stderr");
         text(&self.err)
     }
 }
@@ -353,17 +349,22 @@ fn rxs_mcp_facet_refuses_a_reserved_header_subject() {
 /// format classes do not.
 #[test]
 fn rxs_logs_name_the_rule_class_and_never_the_subject() {
-    let h = Host::start(false, &trusted_env(&[("RESTACT_RESERVED_SUBJECT_PREFIXES", "agent:")]));
-    let boot = h.stderr();
-    assert!(
-        boot.lines().any(|l| l.contains("agent:") && l.to_lowercase().contains("reserved")),
-        "the boot output must state the reserved prefixes:\n{boot}"
-    );
+    let mut h = Host::start(false, &trusted_env(&[("RESTACT_RESERVED_SUBJECT_PREFIXES", "agent:")]));
     let _ = h.put("/v1/rxs/log1", None, &[(HDR, "agent:wsmarker:slugmarker")]);
     let _ = h.put("/v1/rxs/log2", None, &[(HDR, "repo:colonmarker/r")]);
     let _ = h.put("/v1/rxs/log3", None, &[(HDR, "alice whitemarker")]);
-    std::thread::sleep(Duration::from_millis(300));
-    let log = h.stderr();
+    // The refusal lines are what the assertions read: wait for all three, then stop the host so the
+    // negative check below runs on the whole log.
+    let end = Instant::now() + Duration::from_secs(30);
+    while ["reserved-prefix", "colon", "whitespace"].iter().any(|c| !h.stderr().lines().any(|l| l.contains("refused") && l.contains(c))) {
+        assert!(Instant::now() < end, "the refusal lines never reached stderr:\n{}", h.stderr());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let log = h.stderr_after_stop();
+    assert!(
+        log.lines().any(|l| l.contains("agent:") && l.to_lowercase().contains("reserved")),
+        "the boot output must state the reserved prefixes:\n{log}"
+    );
     let lines: Vec<&str> = log.lines().collect();
     let find = |class: &str| lines.iter().find(|l| l.contains("refused") && l.contains(class)).copied();
     let rp = find("reserved-prefix").unwrap_or_else(|| panic!("no refusal line with class reserved-prefix:\n{log}"));
@@ -385,8 +386,8 @@ fn rxs_logs_name_the_rule_class_and_never_the_subject() {
 fn assert_boot_refused(env: &[(&str, &str)], needle: &str) {
     let data = private_tempdir::private_tempdir();
     let mut child = base_cmd(data.path(), false, env).spawn().expect("spawn");
-    let out = drain(child.stdout.take().expect("stdout"));
-    let err = drain(child.stderr.take().expect("stderr"));
+    let (out, mut out_reader) = drained::spawn_reader(child.stdout.take().expect("stdout"));
+    let (err, mut err_reader) = drained::spawn_reader(child.stderr.take().expect("stderr"));
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut status = None;
     while Instant::now() < deadline {
@@ -401,7 +402,8 @@ fn assert_boot_refused(env: &[(&str, &str)], needle: &str) {
     }
     // Reap on every path (also satisfies clippy::zombie_processes).
     let _ = child.wait();
-    std::thread::sleep(Duration::from_millis(100));
+    drained::finish(&mut out_reader, &out, "stdout");
+    drained::finish(&mut err_reader, &err, "stderr");
     let (e, o) = (text(&err), text(&out));
     let st = status.unwrap_or_else(|| panic!("{env:?}: the host booted instead of refusing; stdout:\n{o}\nstderr:\n{e}"));
     assert!(!st.success(), "{env:?}: exit status {st}; stderr:\n{e}");

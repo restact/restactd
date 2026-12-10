@@ -1,5 +1,5 @@
 # Black-box suite manifest (restact#872, #881). One run per line: lane|label[?gate]|command
-# Run by scripts/ci/lanes.sh (CI's `suites` job and `make suites`); checked by scripts/ci/test-lanes.sh.
+# Run by scripts/ci/lanes.sh (CI's `suites-lanes` job and `make suites`); checked by scripts/ci/test-lanes.sh.
 # Lanes: warmup runs serially first (a failure there stops the run); A, B, C run concurrently when
 # RESTACT_LANES=3, and everything runs serially in THIS order when RESTACT_LANES=1 (the default).
 # The step lasts as long as its slowest lane, so lanes are balanced by measured wall time (the job log's
@@ -30,11 +30,15 @@ A|source-validate|./scripts/source-validate-test.sh
 A|replay-floor|RESTACT_REQUIRE_JS=1 ./scripts/replay-floor-test.sh
 A|remove|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/remove-test.sh
 A|path-cap|./scripts/path-cap-test.sh
+A|seed|RESTACT_REQUIRE_JS=1 ./scripts/seed-test.sh
+A|js-pending-jobs|RESTACT_REQUIRE_JS=1 ./scripts/js-pending-jobs-test.sh
 A|attested-codes|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/attested-codes-test.sh
+A|write-scope|RESTACT_REQUIRE_JS=1 ./scripts/write-scope-test.sh
 A|reset|./scripts/reset-test.sh
 A|checkpoint|./scripts/checkpoint-test.sh
 A|pairwise-identity|RESTACT_REQUIRE_JS=1 ./scripts/pairwise-identity-test.sh
 A|transport|./scripts/transport-test.sh
+A|playground-cors|RESTACT_REQUIRE_JS=1 ./scripts/playground-cors-test.sh
 A|lifecycle|./scripts/lifecycle-test.sh
 A|native|./scripts/native-test.sh
 A|self-path|./scripts/self-path-test.sh
@@ -45,16 +49,16 @@ A|http-verb-off-switch|./scripts/http-verb-off-switch-test.sh
 A|sdk-http-world|./scripts/sdk-http-world-test.sh
 A|http-verb-edge|./scripts/http-verb-edge-test.sh
 A|identity-scrub|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/identity-scrub-test.sh
+A|body-budget|./scripts/body-budget-test.sh
 C|parent-dumpable|./scripts/parent-dumpable-test.sh
 
 # --- lane B: spinners and host boots ------------------------------------------------------------
 # compile-ceiling runs as one entry per backend, so each stays well inside lanes.sh's per-entry timeout.
 B|compile-ceiling-inproc|RESTACT_COMPILE_CEILING_BACKENDS=inproc ./scripts/compile-ceiling-test.sh
 B|compile-ceiling-process|RESTACT_COMPILE_CEILING_BACKENDS=process ./scripts/compile-ceiling-test.sh
-B|body-budget|./scripts/body-budget-test.sh
 B|read-limit|./scripts/read-limit-test.sh
 B|response-budget|./scripts/response-budget-test.sh
-B|conformance-inproc|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 RESTACT_CONFORMANCE_LEGS=inproc,webhook ./scripts/conformance-test.sh
+B|conformance-inproc|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 RESTACT_CONFORMANCE_LEGS=inproc,webhook,strict ./scripts/conformance-test.sh
 B|isolation|./scripts/isolation-test.sh
 B|worker-env|./scripts/worker-env-test.sh
 B|cas|./scripts/cas-test.sh

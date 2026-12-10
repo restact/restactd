@@ -231,7 +231,7 @@ feature list rather than assuming either capability exists.
 
 - `object-listing` absent → `resources/list` degrades to an empty list, not an error. A host that
   only implements the small core (function-as-a-service, no object data plane at all — the draft
-  explicitly allows a server to omit it, see [the draft](https://github.com/stackumi/restact/blob/main/draft-byrd-restact-protocol-00.md)
+  explicitly allows a server to omit it, see [the draft](https://github.com/restact/restact/blob/main/draft-byrd-restact-protocol-00.md)
   around the object-collection-listing section) is still a valid bridge target; it just exposes no
   resources.
 - `data-plane` absent → `resources/read` fails with a clear error naming the missing feature,
@@ -616,7 +616,8 @@ seen caller's token. The real operational risk is the *opposite* direction: a no
 any network caller that simply omits the header acts with that env identity. Operators binding
 non-loopback should treat an env bearer as "default identity for anyone who can reach this port,"
 not as a private secret the bridge protects on their behalf — the bridge forwards headers
-verbatim and never mints, validates, or exchanges tokens itself.
+verbatim and never mints, validates, or exchanges tokens itself. The one exception is a stdio bridge on a
+`restact` grant context, which exchanges the grant for its own short-lived token; a listening bridge never does.
 
 Loopback is no boundary either: every local user and process can connect to a listener. So
 `RESTACT_MCP_LISTEN` together with `RESTACT_MCP_FILE_ROOT` or a fallback bearer (`RESTACT_MCP_BEARER`
@@ -1155,12 +1156,12 @@ bridge: Tool { name: "demo__greet", outputSchema: <now present>, ... }
   invoke it (ADR-0139), and its `/openapi.json` follows the same rule, so the shared per-host
   document (fetched with no bearer, kept in `docs`) is the anonymous view: safe to share, and
   missing every verb a caller alone can see. When a request has a bearer, the host has no operator
-  override, and the advertised URL has the host's own origin (scheme, host and port),
+  override, and the advertised URL resolves under the base URL (same origin, and a path equal to or under its prefix),
   `openapi::fetch_for_caller` fetches that URL with the caller's bearer for this request only.
   The result is never written to `docs`. `refresh_catalog_for` does this on every catalog build
   of the target host for `tools/list` and for a dynamic tool call, so a call sees the same
   `outputSchema` `tools/list` advertised; `invoke_verb` shapes its result without a schema and
-  skips the fetch. The fetch uses `RESTACT_MCP_REQUEST_TIMEOUT_SECS` (30 s when unset). A cross-origin advertised URL, the conventional probe and any
+  skips the fetch. The fetch uses `RESTACT_MCP_REQUEST_TIMEOUT_SECS` (30 s when unset). A cross-origin or out-of-prefix advertised URL, the conventional probe and any
   `RESTACT_MCP_OPENAPI[_<NAME>]` value stay bearer-free: the bearer goes only to the host it
   belongs to. A failed per-caller fetch logs one stderr line per host (not per call) and falls back
   to the shared document; it never fails the call. There is no per-bearer cache: the fetch costs one request
@@ -1450,7 +1451,8 @@ default open with their M2/M7 meaning:
 | `get_verb`, `verb_history`, `get_policy`, `host_features`, `list_registrations`, `get_operation` | none (reads) |
 | `deploy_verb` (base args, limits, description, withholds, `if_match`), `delete_verb`, `rollback_verb` | `ALLOW_DEPLOY` |
 | `deploy_verb` `runs_as`/`invoker`/`exec` and `verify: "none"`, `set_verb_policy`, `set_verb_props` | `ALLOW_VERB_ADMIN` |
-| `create_schedule`, `create_subscription`, `delete_registration` | `ALLOW_REGISTRATIONS` + the host's feature |
+| `create_schedule`, `create_subscription`, `delete_registration` | `ALLOW_REGISTRATIONS` + the host's feature; a foreign stateful target is also refused under `refuse` and `read-only` (D34) |
+| a stateful action another principal owns (or not provably the caller's) | `FOREIGN_ACTIONS` (default `read-only`, D34) |
 | `put_blob` | `ALLOW_DATA_WRITES` + `FILE_ROOT` |
 | `get_blob` | `FILE_ROOT` |
 | `get_blob` `overwrite: true` | `ALLOW_DATA_WRITES` + `FILE_ROOT` |
@@ -1990,3 +1992,23 @@ fresh server, so the state is one `Arc` shared by every server of the process: a
 reaches the stream another POST holds open. The notification carries no data, so sharing it across
 callers discloses only the timing of a tool-list change, which discovery already exposes; each
 client re-lists under its own bearer.
+
+### D34 — another principal's stateful actions: `RESTACT_MCP_FOREIGN_ACTIONS` (ADR-0190, restactd#1844)
+
+**Decision.** The bridge runs a caller's own actions as they are and gates every other stateful action. `RESTACT_MCP_FOREIGN_ACTIONS`
+is `refuse`, `read-only` (the default) or `allow`, parsed strictly; an error names the variable, never the value. It lives in
+`cli/src/mcp/foreign.rs`, and the two layers are D22's: `tools/list` hides or marks (advisory), and the call-time check decides
+from the discovery fetched for that call with the call's own bearer.
+
+- **Gated** are actions with a bearer that are stateful (an interface outside `host`, `identity`, `request`, `response`, or no
+  `capabilities`) and not provably the caller's. Functions, inert actions and anonymous calls are never gated.
+- **Provably the caller's** is the discovery entry's `ownedByCaller` being JSON `true` (feature `verb-owned-by-caller`) and the
+  action not composing. No marker (or an unadvertised token), a percent-encoded route, a route with an empty object segment, a duplicate or tied entry, or no entry at all is foreign.
+- **`refuse`** refuses the call and hides the tool. **`read-only`** sends the call with `Restact-Write-Scope: none` when the host
+  advertises `invocation-write-scope`, listing the tool with a note; without the token it refuses and hides. A foreign
+  `runs_as=owner` action is refused locally. On a host with the token `put_object` and `delete_object` are always scoped to their own
+  target path and the paths under it (a data request names no verb); without it they are refused only when a listed foreign
+  accessor resolves, and under `refuse` a listed foreign accessor is refused even then. Registrations of a foreign target are refused.
+- The write-scope echo is checked: a missing echo adds a warning, a 403 under a scope adds a note.
+- The marker names are the draft's (restact/restact#241) and are two constants. The shadow race and an inherited
+  verb's false positive wait for the host's pin (#390); an inherited accessor with no token is not refused.

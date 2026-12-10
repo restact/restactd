@@ -220,23 +220,35 @@ Superseded in part by ADR-0135 D4: new tokens carry version `0x02`, whose plaint
 
 **A3. What a token is bound to.** The AEAD's associated data is
 `"restact-page-token" ‖ version ‖ plane ‖ lp(prefix) ‖ opt(order_by) ‖ u8(descending) ‖
-opt(lp(key) ‖ lp(value)) ‖ opt(subject)`, where `lp` is a u32be length prefix and `opt` is `0x00`
-for none or `0x01` then the `lp` value.
+opt(lp(key) ‖ lp(value)) ‖ opt(subject) ‖ [0x01 when the ordering places rows per caller]`, where `lp` is a
+u32be length prefix and `opt` is `0x00` for none or `0x01` then the `lp` value.
 
 - `plane` is `0x01` for the listing (`GET /v1`, the MCP facet, `Executor::query_objects`) and
   `0x02` for the verb query (`object.query`, `NativeCtx::query`).
-- `order_by` is the *effective* ordering, after restact#261's fallback to path order, so a cursor
-  minted under property order is never resumed under path order. The listing's is always none.
-  A column orders a page only if the row filter could show it to this caller on every declaration
-  of that name: instance scope and a read ACL that statically admits the caller. Otherwise (a
-  `shared`-scope declaration, or a read ACL that needs the row or does not admit the caller) the
-  column is ignored: path order, and each row's order value is its path.
+- `order_by` is the *effective* ordering. A column orders a page by its stored values only if the row
+  filter could show it to this caller on every declaration of that name: instance scope and a read ACL
+  that statically admits the caller. The listing's is always none.
+  Otherwise (a `shared`-scope declaration, or a read ACL that needs the row or does not admit the
+  caller, or a secrets-mount `value`) each row is placed by what this caller may read on it, on Mem and
+  Fs: a row whose value the caller may read orders on its stored value (not an inherited one); any other
+  row orders as one where the column is absent, with the order value `text("")`. Rows with equal keys
+  order by path, and `descending` reverses the whole order, the path tie-break included. A hidden
+  row's place and order value depend on its path alone. Such an ordering is bound by the trailing
+  `0x01`, so a token minted under a static order, under path order, or under another caller's
+  placement is refused, and its sealed position is the effective key, never a stored value the caller
+  may not read. The first row of the order can be any row, so the prefix is examined in path order and
+  past the scan or ancestor-read bound the call fails `unsupported-feature` (`501`) rather than ending
+  a page whose cursor would point into an order not yet seen. PostgreSQL places rows the same way,
+  reading the prefix in path order in batches and keeping only the page's window.
 - The predicate is the listing's `filter=` or the query's `predicate`.
 - `subject` is the `Principal.subject` the query runs as (anonymous: none). Under `runs_as=owner`
   (ADR-0044) that is the owner, so such a verb's cursor works only when threaded back into a frame
   running as the same owner.
-- Not bound: page size (`pageSize`/`limit` may change between pages, AIP-158), `read_mask`, scopes,
-  roles, groups, and time. There is no expiry. A token grants nothing: it positions a scan whose
+- Not bound: page size (`pageSize`/`limit` may change between pages, AIP-158), `read_mask`, and time.
+  Scopes, roles, groups and claims are bound only on a placed ordering, by a digest of them beside
+  the subject, because two credentials of one subject can read different rows there. A `claim:` matcher
+  can name any claim, so every claim counts except the registered ones a renewal changes (`exp`, `iat`,
+  `nbf`, `jti`, `auth_time`, `nonce`); a renewed token of the same user resumes the cursor. There is no expiry. A token grants nothing: it positions a scan whose
   rows are each re-checked against the presenting caller's current authority. The draft permits
   expiry without requiring it, and a resumable job may keep a cursor in object data between runs.
 

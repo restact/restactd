@@ -49,6 +49,10 @@ pub fn http() -> ureq::Agent {
 
 #[path = "bound_port.rs"]
 mod bound_port;
+#[path = "../common/drained.rs"]
+mod drained;
+#[path = "../common/shared_compile_cache.rs"]
+mod shared_compile_cache;
 #[path = "worker_parent.rs"]
 pub mod worker_parent;
 #[allow(unused_imports)]
@@ -241,6 +245,7 @@ impl HostProc {
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
+        let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
         let mut child = cmd.spawn().expect("spawn restactd");
         let (log, reader) = capture(&mut child);
         let (stdout_log, stdout_reader) = capture_stdout(&mut child);
@@ -265,6 +270,7 @@ impl HostProc {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+        warm.warmed(&String::from_utf8_lossy(&stdout_log.lock().expect("log mutex")));
         h
     }
 
@@ -292,9 +298,7 @@ impl HostProc {
         let deadline = Instant::now() + timeout;
         loop {
             if let Some(st) = self.child.try_wait().expect("try_wait") {
-                if let Some(r) = self.reader.take() {
-                    let _ = r.join();
-                }
+                drained::finish(&mut self.reader, &self.log, "stderr");
                 return Some(st);
             }
             if Instant::now() > deadline {
@@ -380,6 +384,8 @@ pub fn spawn_expect_exit(extra_env: &[(&str, &str)], timeout: Duration) -> (Stri
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
+    // A refusal never warms the cache, so the lock is only held for the boot attempt.
+    let _first_compile = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
     let mut child = cmd.spawn().expect("spawn restactd");
     let (log, reader) = capture(&mut child);
     // Drained for the whole spawn even though this function never reads it

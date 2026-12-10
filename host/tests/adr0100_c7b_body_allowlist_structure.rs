@@ -92,11 +92,18 @@ const INVENTORY: &[(&str, &[SitePin])] = &[
             args: "",
         }],
     ),
-    // Host-computed numbers, hyper's own error text and the OS error from a socket option; no peer address, path
-    // or caller value.
+    // Variable names, host-computed numbers, hyper's own error text and the OS error from a socket option; no peer
+    // address, path or caller value.
     (
         "TARGET_CONNECTIONS",
         &[
+            SitePin {
+                file: "src/server/listen.rs",
+                fragment: "warning: per-source connection share reached ({MAX_PER_SOURCE_VAR}={max}): refused {n} connection(s) since the last report",
+                level: "warn",
+                target: "TARGET_CONNECTIONS",
+                args: "",
+            },
             SitePin {
                 file: "src/server/listen.rs",
                 fragment: "warning: connection cap reached ({MAX_CONNECTIONS_VAR}={cap}): refused {n} connection(s) since the last report, {open} open",

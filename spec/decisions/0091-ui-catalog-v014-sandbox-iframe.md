@@ -190,7 +190,7 @@ stored bytes read the same wherever the server is mounted and a payload cannot e
 written before v0.21 ignores `baseUrl` and keeps working on a server with the empty prefix. A v0.14 to v0.20
 client posts `{token}` alone, so a payload that needs `baseUrl` works there only on a server with the empty
 prefix. The optional Content Security Policy for the frame names the origin or base URL that `baseUrl`
-carries. The standard text is `registries/ui-catalog-nodes.md` (the `sandboxIframe` entry) in stackumi/restact.
+carries. The standard text is `registries/ui-catalog-nodes.md` (the `sandboxIframe` entry) in restact/restact.
 The node's sandbox token set, the opaque origin and the facetless posture are unchanged.
 
 [ADR-0090]: 0090-ui-catalog-v013-chart-view.md

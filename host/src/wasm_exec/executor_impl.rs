@@ -13,6 +13,7 @@ impl Executor for WasmtimeExecutor {
     fn identity_disclosed(&self) -> bool {
         self.ctx.identity.disclose_real
     }
+    #[cfg(test)]
     fn deploy(
         &self,
         route: &str,
@@ -21,6 +22,7 @@ impl Executor for WasmtimeExecutor {
     ) -> std::result::Result<DeployInfo, DeployError> {
         WasmtimeExecutor::deploy(self, route, wasm, opts)
     }
+    #[cfg(test)]
     fn deploy_source(
         &self,
         route: &str,
@@ -28,6 +30,9 @@ impl Executor for WasmtimeExecutor {
         opts: DeployOptions,
     ) -> std::result::Result<DeployInfo, DeployError> {
         WasmtimeExecutor::deploy_source(self, route, source, opts)
+    }
+    fn prepare_source_trusted(&self, route: &str, source: &[u8], opts: &DeployOptions) -> std::result::Result<PreparedDeploy, DeployError> {
+        WasmtimeExecutor::prepare_source_trusted(self, route, source, opts)
     }
     fn withdraw_script_runtime(&self, media_type: &str) {
         WasmtimeExecutor::withdraw_script_runtime(self, media_type)
@@ -68,21 +73,6 @@ impl Executor for WasmtimeExecutor {
         opts: DeployOptions,
     ) -> std::result::Result<DeployInfo, DeployError> {
         WasmtimeExecutor::commit_deploy(self, route, bytes, prepared, opts)
-    }
-    fn object_create_held(&self, object_path: &str, principal: &Principal) -> std::result::Result<bool, InvokeError> {
-        WasmtimeExecutor::object_create_held(self, object_path, principal)
-    }
-    fn object_create_held_origin(&self, object_path: &str, principal: &Principal, origin: crate::ancestry_guard::CreateOrigin) -> std::result::Result<bool, InvokeError> {
-        WasmtimeExecutor::object_create_held_origin(self, object_path, principal, origin)
-    }
-    fn object_fire_created(&self, object_path: &str, principal: &Principal) {
-        WasmtimeExecutor::object_fire_created(self, object_path, principal)
-    }
-    fn object_publish_created(&self, object_path: &str, principal: &Principal) {
-        WasmtimeExecutor::object_publish_created(self, object_path, principal)
-    }
-    fn object_discard_created(&self, object_path: &str) {
-        WasmtimeExecutor::object_discard_created(self, object_path)
     }
     fn register_script_runtime(
         &self,
@@ -130,6 +120,9 @@ impl Executor for WasmtimeExecutor {
     }
     fn verb_registration_at(&self, route: &str) -> Option<crate::executors::ExactRegistration> {
         WasmtimeExecutor::verb_registration_at(self, route)
+    }
+    fn native_write_conflict(&self, route: &str, write: crate::registry::NativeWrite) -> Option<crate::registry::NativeConflict> {
+        WasmtimeExecutor::native_write_conflict(self, route, write)
     }
     fn verb_code(&self, route: &str) -> Option<(Vec<u8>, String)> {
         WasmtimeExecutor::verb_code(self, route)
@@ -363,6 +356,9 @@ impl Executor for WasmtimeExecutor {
     }
     fn object_directly_readable_checked(&self, object_path: &str, principal: &Principal) -> std::result::Result<bool, InvokeError> {
         WasmtimeExecutor::object_directly_readable_checked(self, object_path, principal)
+    }
+    fn object_write_allowed_checked(&self, object_path: &str, principal: &Principal) -> std::result::Result<bool, InvokeError> {
+        WasmtimeExecutor::object_write_allowed_checked(self, object_path, principal)
     }
     fn object_governance_fault(&self, object_path: &str) -> bool {
         WasmtimeExecutor::object_governance_fault(self, object_path)

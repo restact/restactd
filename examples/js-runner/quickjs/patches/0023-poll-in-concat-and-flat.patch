@@ -12,7 +12,7 @@ present or not.
 
 Backport of the concat and flat hunks of quickjs-ng/quickjs#1756 (head
 95c68fb9b28eaa73c173cdba5530dce32dee29c8), which patch 0004 left out, as they
-apply to 0fdea21f: the poll in js_array_concat's spreadable-object loop and in
+apply to d06a85c: the poll in js_array_concat's spreadable-object loop and in
 JS_FlattenIntoArray's element loop, taken at the head of an iteration where
 the loops' invariants hold, an exception taking the function's existing exit.
 Deviation: like the generic loops 0006 weighted, each polls once per
@@ -27,10 +27,10 @@ License: MIT
  1 file changed, 54 insertions(+), 42 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index a650cad..70bf606 100644
+index ed9373c..01db81a 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -44012,16 +44012,22 @@ static JSValue js_array_concat(JSContext *ctx, JSValueConst this_val,
+@@ -44545,16 +44545,22 @@ static JSValue js_array_concat(JSContext *ctx, JSValueConst this_val,
                  JS_ThrowTypeError(ctx, "Array loo long");
                  goto exception;
              }
@@ -59,7 +59,7 @@ index a650cad..70bf606 100644
          } else {
              if (n >= MAX_SAFE_INTEGER) {
                  JS_ThrowTypeError(ctx, "Array loo long");
-@@ -45262,48 +45268,54 @@ static int64_t JS_FlattenIntoArray(JSContext *ctx, JSValueConst target,
+@@ -45796,48 +45802,54 @@ static int64_t JS_FlattenIntoArray(JSContext *ctx, JSValueConst target,
          return -1;
      }
  
@@ -151,5 +151,4 @@ index a650cad..70bf606 100644
  
  fail:
 -- 
-2.56.0
-
+2.56.1

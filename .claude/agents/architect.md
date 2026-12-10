@@ -74,7 +74,7 @@ orchestrator does Fable-grade design judgment itself rather than by model overri
   `docs/http-api.md`) by heading, never whole: `grep -n '^##' FILE` (or `rg -n 'TITLE' FILE`) to
   find the section, then Read with `offset`/`limit` around it.
 - **Deferred work is a GitHub issue, never a markdown row.** A deferred item, residual or follow-up
-  is a `gh issue create -R stackumi/restactd` with labels (exactly one type: `bug enhancement
+  is a `gh issue create -R restact/restactd` with labels (exactly one type: `bug enhancement
   documentation flake debt security`; at least one `area:*`), the Project's Program field, and
   native links (sub-issue, blocked-by). A follow-up that belongs to the stackumi app goes in
   `stackumi/stackumi`. Never mint a `D-` id; a fix closes its issue with `Closes #n`.

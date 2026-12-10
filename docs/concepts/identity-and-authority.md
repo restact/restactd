@@ -65,4 +65,4 @@ With no authentication configured, the deployment is open on purpose: every call
 
 ## Who may define a verb
 
-Replacing the code of an existing verb is governed by that verb's write policy. Defining a verb at a new route depends on the binding mode (see [Verbs, objects and routes](verbs-and-objects.md#binding-modes)): under the coupled modes you must own the object you deploy onto. On a host with auth configured, every verb at the service root or on a leading-wildcard route is limited to an operator subject, a `sub:` entry of `RESTACT_ADMIN_RESET`. The full rules are in [Configuration](../configuration.md#who-may-define-a-verb-where).
+Replacing the code of an existing verb is governed by that verb's write policy. Defining a verb at a new route depends on the binding mode (see [Verbs, objects and routes](verbs-and-objects.md#binding-modes)): under `strict` you must own the object you deploy onto. On a host with auth configured, every verb at the service root or on a leading-wildcard route is limited to an operator subject, a `sub:` entry of `RESTACT_ADMIN_RESET`. The full rules are in [Configuration](../configuration.md#who-may-define-a-verb-where).

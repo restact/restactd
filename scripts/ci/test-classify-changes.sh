@@ -11,7 +11,7 @@ check() { # expected, then the paths (printf'd one per line; none = empty stdin)
   if [ "$got" = "heavy=$want" ]; then echo "ok   heavy=$want  <- $*"; else echo "FAIL want heavy=$want got '$got' <- $*"; fail=1; fi
 }
 check false docs/design/canvas/Main.dc.html docs/images/restact-mark.svg
-check false README.md CLAUDE.md DEFERRED.md
+check false README.md CLAUDE.md
 check false .claude/HANDOFF.md .claude/skills/verify-green/SKILL.md LICENSE LICENSE-MIT
 check true  docs/guides/rust.md
 check false docs/x/a.md README.md spec/decisions/0001-x.md
@@ -49,7 +49,7 @@ check true  README.md Makefile
 check true  cli/src/mcp/guide/authoring-core.md
 check true  plugins/restact-client/skills/x/SKILL.md
 check true  openapi/x-restact-extension.schema.json
-check true  site/play.js
+check true  examples/playground/play.js
 check true  wit/world.wit
 check true  .github/workflows/ci.yml
 # restact#485: the release tooling is exercised by its own static tests (make release-static) and the
@@ -102,14 +102,14 @@ ev() { local want="$1"; shift; local got; got="$(cd "$T" && "$here/classify-even
   if [ "$got" = "heavy=$want" ]; then echo "ok   event heavy=$want <- $*"; else echo "FAIL event want $want got '$got' <- $*"; fail=1; fi; }
 ev true  push "$base" "$docs"
 ev true  workflow_dispatch "" ""
-ev true  pull_request "" ""
-ev false pull_request "$base" "$docs"
-ev true  pull_request "$base" "$code"
-ev true  pull_request deadbeefdeadbeef "$docs"
+ev true  pull_request "" "" "" "" main
+ev false pull_request "$base" "$docs" "" "" main
+ev true  pull_request "$base" "$code" "" "" main
+ev true  pull_request deadbeefdeadbeef "$docs" "" "" main
 ( cd "$T" && git checkout -q -b rel "$base" && mkdir -p scripts/release .github/workflows \
   && echo p >scripts/release/preflight.sh && echo w >.github/workflows/release.yml && git add -A && git commit -qm release ) >/dev/null
 rel="$(git -C "$T" rev-parse HEAD)"
-ev false pull_request "$base" "$rel"   # a commit touching only release tooling skips the heavy gates
+ev false pull_request "$base" "$rel" "" "" main   # a commit touching only release tooling skips the heavy gates
 # restact#675: a push to refs/heads/main is classified over last-green..HEAD (5th argument = ref).
 M=refs/heads/main
 ev false push "$base" "$docs" "" "$M"

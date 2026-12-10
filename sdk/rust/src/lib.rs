@@ -407,10 +407,13 @@ pub mod object {
         raw::set_at_if(path, name, &value, expected.as_ref())
     }
     /// The shape of the bound object `this` (readable properties + children + verbs).
+    /// A call examines at most the first 10,000 direct children in path order, readable
+    /// or not, so the bound counts children the caller cannot read; use [`query`] to see
+    /// them all.
     pub fn shape() -> ObjectShape {
         raw::shape()
     }
-    /// The shape of ANOTHER object by path.
+    /// The shape of ANOTHER object by path, with the same 10,000-child bound as [`shape`].
     pub fn shape_at(path: &str) -> ObjectShape {
         raw::shape_at(path)
     }
@@ -439,16 +442,18 @@ pub mod object {
     }
 
     /// One page of [`query`] results, its rows, and the keyset cursor that continues
-    /// it. A cursor is OPAQUE: it is a host-sealed token carried in `order_value`, with `path`
-    /// empty. Thread the one you were handed back in unchanged; a cursor the host did not
-    /// issue for this exact query and caller is refused, and the invocation fails with
-    /// `invalid-input`.
+    /// it. A cursor is OPAQUE: the server chooses what both members hold. Thread the one you were
+    /// handed back in unchanged and never build or read one; a server may refuse, with
+    /// `invalid-input`, a cursor it did not issue for the same query and caller.
     pub use raw::{QueryCursor, QueryObject, QueryPage};
 
     /// An ordered, prefix-scoped, ACL-filtered, cursor-paginated object query
     /// (feature `verb-object-query`) — a whole page of objects' readable
     /// property maps in ONE host crossing, instead of the O(rows × properties)
     /// `get_at` loop a collection view otherwise costs.
+    ///
+    /// `prefix` is empty or ends in `/`, as the object-listing prefix; any other prefix returns an
+    /// empty page with no cursor.
     ///
     /// `order_by` orders LEXICOGRAPHICALLY over the string value (`None` = path
     /// order), so push down only orderings whose stored encoding is lexicographically

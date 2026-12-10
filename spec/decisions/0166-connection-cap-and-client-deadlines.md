@@ -19,6 +19,8 @@ restactd#1388, a pre-release finding that nothing bounded open connections, slow
 keep-alive time or clients that stop reading. **Depends on:** ADR-0165 (its boot parsers are reused).
 **No draft, `wit/`, x-restact schema, registry or discovery change.**
 
+**Amended 2026-12-08 (restactd#1415):** a per-source share of the cap is now available, off by default (decision 12).
+
 **Amended 2026-11-12 by [ADR-0169](0169-response-byte-budget.md):** the slow-reader residual below is now bounded in bytes by
 the response budget, and the accept loop sets `SO_SNDBUF` on every accepted socket.
 
@@ -170,6 +172,19 @@ hook to take a permit per connection.
     backends behave the same, and no store is touched. This is host capacity like
     `RESTACT_MAX_INFLIGHT`, so there is no feature token and no conformance check.
 
+12. **A per-source share, `RESTACT_MAX_CONNECTIONS_PER_SOURCE` (amended 2026-12-08).** Off by default;
+    unset, `off` or `0` is off, a whole number from 1 turns it on, and any other value, or one above
+    `RESTACT_MAX_CONNECTIONS` when that cap is on, refuses to start naming the variable. A source is the
+    peer's IPv4 address, an IPv4-mapped IPv6 address counted as that IPv4 address, or any other IPv6
+    address by its /64. The count is checked at accept before the global permit, so a source over its
+    share never holds a global slot; the connection is reset and counted exactly like one over the cap.
+    The count is released with the connection's task on every exit path, and an entry at 0 is removed,
+    so the map never holds more entries than there are open connections. The first refusal logs a WARN
+    on `restact.connections` naming the variable and its value, then at most one line per 10 s, kept
+    apart from the global cap's line; it never names the address. Boot logs the share when on. The probe
+    listener is unaffected. It is for a host that clients reach directly: behind a proxy every connection
+    has the proxy's address, so the operator leaves it off and limits per client at the proxy.
+
 ## Alternatives considered
 
 - **Keep `axum::serve` and wrap the listener** so each stream holds a permit. It bounds the count but
@@ -212,8 +227,9 @@ hook to take a permit per connection.
 - **A probe listener on all interfaces** (for Kubernetes `httpGet` probes). The attackers who reach the
   main port reach it too. `exec` probes reach a loopback listener.
 - **A detached probe loop.** It would keep answering after the main loop died.
-- **A per-source-address cap at accept.** Behind a proxy every connection has the proxy's address.
-  Per-client connection limits belong at the proxy; a host-side share for direct exposure may follow.
+- **A per-source-address cap on by default.** Behind a proxy every connection has the proxy's address, so
+  a default share would cut every client at once. Decision 12 offers it as an operator choice for direct
+  exposure; per-client limits behind a proxy belong at the proxy.
 - **A total write timeout** (Go's `WriteTimeout`). It cuts long SSE streams and large downloads to
   clients that are reading.
 - **A minimum send rate.** It would close the slow-reader gap but misjudges clients on poor links. The
@@ -275,7 +291,11 @@ Consumer ADR-0052.
 ## Residual risk
 
 - A client can fill the cap and deny new connections to one node's main port while it keeps it full.
-  The cap contains a flood; it does not stop one. Per-client fairness is the proxy's job.
+  The cap contains a flood; it does not stop one. Per-client fairness is the proxy's job, or, for a host
+  reached directly, the per-source share of decision 12.
+- **The per-source share is coarse.** Clients behind one NAT, carrier-grade NAT included, share one
+  source and so one share. A holder of many IPv6 /64s, and a botnet of many addresses, each hold up to
+  the share and together can still fill the global cap.
 - **Slow readers.** A client that stops reading is cut after 60 s. A client that reads about a third of
   its socket's send buffer per minute holds its connection and its response indefinitely: up to about
   1024 × the largest response (an 8 MiB blob) in user space, plus each socket's send queue (up to

@@ -16,6 +16,12 @@ Amended by [ADR-0171](0171-js-runner-per-call-heap-cap.md): the runner frame gai
 
 Amended by [ADR-0179](0179-js-heap-exhaustion-is-memory-limit.md): a script that exhausts the heap answers `memory-limit` (`507`) instead of `script-error`.
 
+Amended 2026-12-09 ([restactd#2111](https://github.com/restact/restactd/issues/2111), Chris), as an interim rule: `invoke` and `handle` are synchronous entry points, and the runner never runs the job queue. A call whose entry returns a promise, or that leaves promise work queued (a `.then` or `await` continuation, `queueMicrotask`), ends `script-error` (`422`) with a fixed message and runs no job, instead of answering success with the work's writes silently dropped. `FinalizationRegistry` cleanup callbacks never run, which the language allows: the runner keeps each registered target alive until the call ends, so the engine queues no cleanup. Counting cleanups as queued work would make a call's answer depend on when the cycle collector runs, which depends on how much the script allocated. Draining the queue under the same budget, once the engine stop checks land, is the approved follow-up tracked in the same issue; it will run these callbacks and replace this rule.
+
+Deviation, until that drain lands: the [source-languages registry](https://github.com/restact/restact/blob/main/registries/source-languages.md) describes the tier as ordinary language semantics, which promise jobs do not meet while the runner drops them. This is an interim rule by the maintainer's ruling, with no registry change.
+
+Amended by [ADR-0193](0193-startup-seeding.md) (D1): the example JavaScript verbs are seed content from `examples/playground/examples/` ([ADR-0194](0194-no-builtin-site.md)), applied through `RESTACT_SEED_DIRS`; the host builds none of them.
+
 ## Context
 
 [ADR-0010](0010-language-agnostic-via-mime.md) reserved the language-agnostic story: the upload
@@ -162,7 +168,7 @@ script** — never compiling user source on the host.
   `text/javascript` upload returns 415). The runner is built by `scripts/build-js-runner.sh`
   (separate from `build-examples.sh` because the `rquickjs` build fetches a WASI SDK and compiles
   QuickJS from C).
-- Registry: the [source-languages registry](https://github.com/stackumi/restact-specs/blob/main/registries/source-languages.md) `text/javascript`
+- Registry: the [source-languages registry](https://github.com/restact/restact/blob/main/registries/source-languages.md) `text/javascript`
   row now describes host-interpretation by the embedded runner; the registry intro is broadened to
   permit a language that is *interpreted by a host-provided runtime targeting a frozen
   `rest-act:plugin@0.1.0` world*, in addition to one compiled/transpiled to a component.

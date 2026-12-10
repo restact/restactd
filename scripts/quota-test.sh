@@ -38,7 +38,7 @@ WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU content
 say "Build + start host (RESTACT_QUOTA_CALLS=3)"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 build_guest component demo || { echo "demo build failed"; exit 2; }
-RESTACT_QUOTA_CALLS=3 RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd >"$LOG" 2>&1 &
+RESTACT_QUOTA_CALLS=3 ./target/debug/restactd >"$LOG" 2>&1 &
 HOST=$!
 for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && break; sleep 0.1; done
 # MIN-15: fail loudly if the host never came up, rather than running every assertion
@@ -65,7 +65,7 @@ code "wasm deploy over quota -> 429" 429 -X POST --data-binary @"$DEMO" "$B/v1/m
 # and the cap re-enforces inside the new window.
 say "Windowed quota: RESTACT_QUOTA_CALLS=2 RESTACT_QUOTA_WINDOW_SECS=2"
 kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
-RESTACT_QUOTA_CALLS=2 RESTACT_QUOTA_WINDOW_SECS=2 RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd >"$LOG" 2>&1 &
+RESTACT_QUOTA_CALLS=2 RESTACT_QUOTA_WINDOW_SECS=2 ./target/debug/restactd >"$LOG" 2>&1 &
 HOST=$!
 for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && break; sleep 0.1; done
 curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 || { echo "windowed host did not start (see $LOG)"; cat "$LOG" 2>/dev/null; exit 2; }
@@ -178,10 +178,10 @@ timeout_matrix() { # timeout_matrix <label> [KEY=VAL env...]: a run cut off at i
   local A="Authorization: Bearer $(mint alice)" Bo="Authorization: Bearer $(mint bob)" Ca="Authorization: Bearer $(mint carol)"
   # The fuel ceiling is lifted far above anything 8s of wall clock can burn (the default 100G is
   # ~11s of QuickJS on a fast CPU), so the wall clock, not the instruction budget, ends the spin.
-  # Measured (restact#877): 8s of the spin burns over 16x the 2G quota cap at half a CPU and over
-  # 4x at a quarter, so the debit trips the cap with a wide margin on a shared runner. The floor
-  # is 7s, not 8s: process isolation stops the wasm 5% (400ms) before the worker timeout.
-  hq_start "$p" 2000000000 RESTACT_MAX_VERB_WALL_MS=8000 RESTACT_WORKER_TIMEOUT_MS=8000 RESTACT_MAX_VERB_FUEL=100000000000000 "$@" || return 1
+  # A wall stop forfeits up to 120 fuel/ns of its own run time (ADR-0022 item 12): the 8s spinners
+  # about 900G, alice's writer frame (hook time left out) a few G at most. The 100G cap sits between.
+  # The floor is 7s, not 8s: process isolation stops the wasm 5% (400ms) before the worker timeout.
+  hq_start "$p" 100000000000 RESTACT_MAX_VERB_WALL_MS=8000 RESTACT_WORKER_TIMEOUT_MS=8000 RESTACT_MAX_VERB_FUEL=100000000000000 "$@" || return 1
   local TW='wall_ms=8000&fuel=100000000000000'
   local SPIN='function invoke(i){ while(true){} }' PING='function invoke(i){ return "pong"; }'
   local POKE='function invoke(i){ obj.setAt("hq/w","c",String(i)); return "ok"; }'
@@ -219,12 +219,12 @@ undeploy_matrix() { # undeploy_matrix <label> [KEY=VAL env...]: a hook that fini
   code "[$p] alice creates hq/w" 201 -X PUT -H "$A" -H 'Content-Type: application/json' -d '{"c":"0"}' "$B/v1/hq/w"
   code "[$p] control: bob can invoke" 200 -X POST -H "$Bo" --data-binary x "$B/v1/bobping:ping"
 
-  local t0 t1; t0=$(date +%s)
+  local t0 t1; t0=$(mono_s)
   curl -gs -o /dev/null -X POST -H "$A" --data-binary one "$B/v1/poke:go" &
   local poke=$!
   sleep 1.5
   code "[$p] bob deletes the hook's code while it is running" 204 -X DELETE -H "$Bo" "$B/v1/hq/{id}:onChange/code"
-  wait "$poke"; t1=$(date +%s)
+  wait "$poke"; t1=$(mono_s)
   [ $((t1 - t0)) -ge 3 ] && ok "[$p] control: the run outlasted the delete ($((t1 - t0))s)" \
     || bad "[$p] the hook finished in $((t1 - t0))s, before the delete could land mid-run"
   code "[$p] the run is charged to bob although its code was deleted mid-run: his next call is 429" 429 -X POST -H "$Bo" --data-binary x "$B/v1/bobping:ping"
@@ -713,7 +713,8 @@ idem_matrix() { # idem_matrix <label> [KEY=VAL env...]
   n="$(printf '%s' "$g2" | grep -oE '"name": ?"operations/' | wc -l)"
   [ "$n" -eq 3 ] && ok "[$p] alice has exactly three operations (control, ak-1 on two routes)" || bad "[$p] expected three operations, got $n: '$g2'"
   # Concurrent repeats: one operation (a loser replays the 202 or is refused 409 while the claim is pending).
-  lr="$(for i in 1 2 3 4 5 6; do curl -gsi -m 5 -X POST -H "Authorization: Bearer $A" -H 'Prefer: respond-async' -H 'Idempotency-Key: ak-race' --data-binary 'sleep:300' "$B/v1/ik:sleep" | tr -d '\r' & done; wait)"
+  # The subshell waits on its own pids: a bare wait there also waits on the parent's $HOST under bash 5.3 (#1992).
+  lr="$(pids=(); for i in 1 2 3 4 5 6; do curl -gsi -m 5 -X POST -H "Authorization: Bearer $A" -H 'Prefer: respond-async' -H 'Idempotency-Key: ak-race' --data-binary 'sleep:300' "$B/v1/ik:sleep" | tr -d '\r' & pids+=($!); done; wait "${pids[@]}")"
   n="$(printf '%s' "$lr" | sed -n 's/^[Ll]ocation: *//p' | sort -u | wc -l)"
   [ "$n" -eq 1 ] && ok "[$p] six concurrent keyed async POSTs name one operation" || bad "[$p] concurrent repeats named $n operations: '$lr'"
   sleep 0.5

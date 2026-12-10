@@ -260,14 +260,18 @@ pub mod rest_act {
                         .finish()
                 }
             }
-            /// A keyset continuation cursor for `query`. OPAQUE to the guest: a verb
-            /// threads the `cursor` it received back into the next `query` unmodified and never
-            /// constructs or interprets one. The host seals the scan position with authenticated
-            /// encryption: `order-value` carries the sealed
-            /// token and `path` is always empty. The token is bound to the query (`prefix`,
-            /// ordering, `descending`, `predicate`) and to the subject the query runs as; a cursor
-            /// the host did not issue for that query and subject, or one whose `path` is not
-            /// empty, fails the invocation with `invalid-input`. The first page is `none`.
+            /// A keyset continuation cursor for `query`. OPAQUE to the guest: the server
+            /// chooses what both members hold, and a verb threads the `cursor` it received
+            /// back into the next `query` unchanged and never constructs or interprets one.
+            /// A server may refuse, with `invalid-input`, a cursor it did not issue for the
+            /// same query and caller. The first page is `none`.
+            ///
+            /// The reference host seals the scan position with authenticated encryption,
+            /// puts the token in `order-value` and leaves `path` empty. That encoding is its
+            /// own choice, not the contract: the token is bound to the query (`prefix`,
+            /// ordering, `descending`, `predicate`) and to the subject the query runs as, so
+            /// it also refuses its own cursor presented for another query or caller, with
+            /// `invalid-input`.
             #[derive(Clone)]
             pub struct QueryCursor {
                 pub order_value: _rt::String,
@@ -2049,6 +2053,8 @@ pub mod rest_act {
             ///
             /// - `prefix` scopes the scan to a path prefix (e.g. `"tables/t1/rows/"`); `""`
             ///   is the whole store (rarely what a verb wants).
+            ///   A non-empty prefix must end in `/`, as the object-listing prefix; any other
+            ///   prefix returns a page with no objects and no cursor.
             /// - `order-by` names a property to order on; `none` orders by object path.
             ///   Rows order by the stored value's type first — strings and absent, then
             ///   numbers, booleans, arrays, objects — then within a type: strings
@@ -2436,8 +2442,10 @@ pub mod rest_act {
             use super::super::super::_rt;
             /// The form of every subject this interface returns on this host: `real`
             /// (the authenticated identifier) or `pairwise` (an opaque identifier per
-            /// verb owner and caller). Anonymous callers have no subject and the form
-            /// does not change. Added additively after `actor`; advertised as the
+            /// verb owner and caller). `real` is the subject that policy matchers compare,
+            /// whatever its form, a global identifier included; a verb that needs to tell
+            /// forms apart gets a new function, never a new case. Anonymous callers have no
+            /// subject and the form does not change. Added additively after `actor`; advertised as the
             /// `identity-subject-kind` feature.
             #[repr(u8)]
             #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]

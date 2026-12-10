@@ -10,7 +10,7 @@ summary: >-
 # ADR-0136 — Typed property values (restactd #807, #814)
 
 Accepted 2026-11-01, with D1, D4 and D8 ruled on #814 and the direction approved on #807
-(stackumi/restact#36). Not yet implemented.
+(restact/restact#36). Not yet implemented.
 This ADR amends the following:
 
 - [ADR-0013](0013-consistency-and-transactions.md): the object ETag.
@@ -123,7 +123,7 @@ How each guest maps values:
   stored script verb keeps its deploy-time runner blob. With unchanged signatures, the old runner
   still links, so stackumi's stored verbs would silently misbehave. They would read `"\"abc\""` for
   `abc`, a legacy `obj.set(k,"123")` would store a number, and `obj.set(k,"abc")` would fail. The
-  variant makes that runner fail loudly (`500 verb-unlinkable`). This option also escapes every
+  variant makes that runner fail loudly (`500` trap). This option also escapes every
   string crossing, and strings are nearly all of today's values.
 - *A string raw and anything else as JSON text, in `string`* (#815's shim). `"123"` and `123` cross
   identically, so the value is lossy on a read-modify-write.
@@ -303,7 +303,7 @@ No deployed verb's source has to change. The observable changes:
 | 3 | Python `obj.set(k, 5)`: silently stores `""` (`as_str` default) → stores `5`. `obj.set(k, None)`: `""` → `invalid-input` | Acceptable: fixes silent data loss; stackumi has no Python verbs |
 | 4 | A reader that `JSON.parse`s a property another writer typed now gets an object and throws | Acceptable only under the rule that a property goes typed when all its readers are typed-aware |
 | 5 | An edge-case object's ETag changes once (D2) | Acceptable |
-| 6 | Stored script verbs: `500 verb-unlinkable` until rebound | Acceptable only with D8's mitigation |
+| 6 | Stored script verbs: `500` trap until rebound | Acceptable only with D8's mitigation |
 | 7 | Compiled object components and the SDK API break | Acceptable: pre-adoption (ADR-0116 D3); stackumi has none |
 | 8 | `NativeCtx` (ADR-0052) | Signatures kept, since stackumi's `src/wake.rs` calls `get_at`/`set_at`. A non-string reads as canonical text. Typed siblings are added |
 | 9 | Non-string `dataProperty.default`: refused → admitted (the schema already allows one) | Acceptable |
@@ -364,10 +364,24 @@ Tests come first and pin these cases:
 
 ## References
 
-- restactd #807, #814, #815, #816, #812, #517, #798; stackumi/restact#37, #36, #45.
+- restactd #807, #814, #815, #816, #812, #517, #798; restact/restact#37, #36, #45.
 - ADR-0013, 0023, 0033, 0038, 0052, 0054, 0055, 0061, 0071, 0112, 0116, 0127.
 - RFC 8785, RFC 6901, RFC 7493, RFC 7396.
 
 ## Amendment 2026-11-03: U+0000 (restactd#863, ADR-0140)
 
 D2's normalization also refuses a string or member name holding U+0000 (`400 invalid-input` / verb-tier `invalid-input`), because PostgreSQL cannot store it.
+
+## Amendment 2026-12-08: the raw-value member name (restactd#1982)
+
+D2's normalization, and `strict_json`, also refuse the member name `$serde_json::private::RawValue` at any depth, and a property of that name (`400 invalid-input` / verb-tier `invalid-input`). When serde_json deserializes into a `Value`, it parses the string under that member as JSON and the result replaces the enclosing object, so a stored one would read back changed or unreadable, and a repeat or U+0000 inside the string would skip every check here. The validator that refuses repeated member names refuses the name too, so every body that rule covers (`POST /mcp` included) refuses it before authorization. The same refusal covers a verb's declared schema (now strictly parsed) and a property default, the other stored `Value`s, and a restore or checkpoint verification refuses a store holding one wherever it sits in a file.
+
+## Amendment 2026-12-08: a ceiling on the values and objects in one JSON document
+
+D6's size bounds (the 1 MiB object cap, 1024 properties, a nesting depth of 128) do not bound the number of values. Every JSON document the host parses (a request body, a verb's `json` property value, a stored object) now holds at most 1,048,576 values (every scalar, array and object counts one) and at most 65,536 non-empty objects. A document over either is refused `400 invalid-input` on the data plane and the management routes, and a verb's `set`, `set-at` and `set-at-if` get `invalid-input`; the refusal names the limit. `strict_json` counts both while it parses and while it validates, so the check costs no second pass.
+
+The numbers: the value ceiling is twice the 524,288 values a 1 MiB array of single-digit numbers holds, the most a flat array can reach under the byte cap, with a 2x margin. The object ceiling allows 16 bytes of a 1 MiB document per non-empty object, which a realistic array of records stays well under. They are constants, not configuration.
+
+Properties are checked one at a time as they arrive, so a merged object can pass each check and still hold more than the ceiling in total. The object-size check that enforces the 1 MiB and 1024-property caps therefore counts the values and non-empty objects across every property the merged object would hold, and a write that would exceed either is refused `413` like the existing caps. The object's own property map counts as one value and, when it holds any property, one non-empty object, so a stored object stays within the ceiling as a document: a read that parses it never meets one it would refuse, and a body read back and written again is admitted.
+
+The `/mcp` facet's parse charge is in ADR-0165's amendment of the same date.

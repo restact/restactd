@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Preston <johnprestonmail@gmail.com>
+Date: Thu, 12 Nov 2026 21:19:31 +0400
+Subject: [PATCH] Check the stack when instanceof follows a bound function
+
+instanceof on a long chain of bound functions (f.bind() 200,000 deep) followed the chain through JS_OrdinaryIsInstanceOf, which
+recurses once per link with no stack check, so the native stack ran out the same way. The bound branch now calls
+js_check_stack_overflow before it follows a link and throws the stack-limit error. The fork's test file is not taken.
+
+The bound branch also takes a JS_STACK_CHARGE slot (patch 0080) for the same reason: the walk keeps almost nothing on the shadow stack,
+so on wasm32 the call stack ended the chain at about 2,300 links before the limit would.
+
+Backported from TelegramMessenger/quickjs a4727f8 (quickjs-ng#1917).
+Upstream: https://github.com/TelegramMessenger/quickjs/commit/a4727f86daa7071edb72a2859049e94fc007bca4
+License: MIT
+---
+ quickjs.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/quickjs.c b/quickjs.c
+index ba65297..0717a9b 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -9960,6 +9960,11 @@ static int JS_OrdinaryIsInstanceOf(JSContext *ctx, JSValueConst val,
+     p = JS_VALUE_GET_OBJ(obj);
+     if (p->class_id == JS_CLASS_BOUND_FUNCTION) {
+         JSBoundFunction *s = p->u.bound_function;
++        JS_STACK_CHARGE(slot);
++        if (js_check_stack_overflow(ctx->rt, 0)) {
++            JS_ThrowStackOverflow(ctx);
++            return -1;
++        }
+         return JS_IsInstanceOf(ctx, val, s->func_obj);
+     }
+ 
+-- 
+2.56.1

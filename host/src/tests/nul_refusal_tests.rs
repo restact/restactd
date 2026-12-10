@@ -427,7 +427,7 @@ async fn nul_863_grant_create_refuses_u0000_in_label_actor_and_snapshot() {
 
 // ---- 10. verb tier through native verbs (C1, C4, C6) --------------------------------------------------------------
 
-fn principal(sub: &str) -> Principal {
+pub(super) fn principal(sub: &str) -> Principal {
     Principal {
         subject: Some(sub.to_string()),
         scopes: vec![],
@@ -445,7 +445,12 @@ fn line_of(r: Result<(), InvocationError>) -> String {
     }
 }
 
-/// One command per line, one result line per command: `set n v`, `setat p n v`, `rm n`, `rmat p n`,
+/// `setbig n count` / `setatbig p n count`: a value that is an array of `count` objects `{"a":0}`.
+fn objects_value(count: &str) -> Value {
+    Value::Array((0..count.parse::<usize>().unwrap_or(0)).map(|_| json!({"a": 0})).collect())
+}
+
+/// One command per line, one result line per command: `set n v`, `setat p n v`, `setnest n k` (the value `{"q":{k:"x"}}`), `setatnest p n k`, `setbig n count`, `setatbig p n count`, `rm n`, `rmat p n`,
 /// `pub topic name data`, `fail message` (the invocation returns `probe-failed`).
 fn interpreter() -> NativeHandler {
     Arc::new(|ctx: &mut NativeCtx| {
@@ -457,6 +462,10 @@ fn interpreter() -> NativeHandler {
             let res = match w[0] {
                 "set" => line_of(ctx.set(a(1), a(2))),
                 "setat" => line_of(ctx.set_at(a(1), a(2), a(3))),
+                "setnest" => line_of(ctx.set_value(a(1), &json!({"q": {a(2): "x"}}))),
+                "setatnest" => line_of(ctx.set_value_at(a(1), a(2), &json!({"q": {a(3): "x"}}))),
+                "setbig" => line_of(ctx.set_value(a(1), &objects_value(a(2)))),
+                "setatbig" => line_of(ctx.set_value_at(a(1), a(2), &objects_value(a(3)))),
                 "rm" => line_of(ctx.remove(a(1))),
                 "rmat" => line_of(ctx.remove_at(a(1), a(2))),
                 "pub" => line_of(ctx.publish(a(1), a(2), a(3))),
@@ -469,16 +478,16 @@ fn interpreter() -> NativeHandler {
     })
 }
 
-struct Fx {
+pub(super) struct Fx {
     st: Arc<AppState>,
-    exec: Arc<WasmtimeExecutor>,
-    store: Arc<dyn Store>,
+    pub(super) exec: Arc<WasmtimeExecutor>,
+    pub(super) store: Arc<dyn Store>,
     root: String,
     alice: String,
 }
 
 impl Fx {
-    fn new(store: Arc<dyn Store>, atomic: bool) -> Fx {
+    pub(super) fn new(store: Arc<dyn Store>, atomic: bool) -> Fx {
         let mut exec = WasmtimeExecutor::new(store.clone()).expect("executor");
         exec.set_atomic_invocation(atomic);
         let root = format!("n{}", tag());
@@ -486,6 +495,8 @@ impl Fx {
             let mut s = NativeVerbSpec::new(kind, crate::policy::Policy::default_for("alice"));
             s.granted_data = true;
             s.granted_event = true;
+            // Some cells write values near the object ceiling; the wall is not what they test, and a loaded run must not end as a timeout.
+            s.limits.wall_clock_ms = 60_000;
             exec.register_native_verb(&format!("{root}/{{id}}:{verb}"), s, interpreter());
         }
         let exec = Arc::new(exec);
@@ -495,11 +506,11 @@ impl Fx {
         Fx { st: Arc::new(st), exec, store, root, alice: token("alice") }
     }
 
-    fn path(&self, leaf: &str) -> String {
+    pub(super) fn path(&self, leaf: &str) -> String {
         format!("{}/{leaf}", self.root)
     }
 
-    async fn seed(&self, leaf: &str) {
+    pub(super) async fn seed(&self, leaf: &str) {
         let r = rq(
             &self.st,
             "PUT",
@@ -514,7 +525,7 @@ impl Fx {
     }
 
     /// Run `script` on `leaf`; the invocation itself must succeed (a refused call is a result line).
-    fn run(&self, leaf: &str, script: &str) -> Vec<String> {
+    pub(super) fn run(&self, leaf: &str, script: &str) -> Vec<String> {
         let out = self
             .exec
             .invoke(&format!("{}:run", self.path(leaf)), Some(VerbKind::Action), &principal("alice"), script.as_bytes().to_vec())
@@ -522,7 +533,7 @@ impl Fx {
         String::from_utf8_lossy(&out).lines().map(String::from).collect()
     }
 
-    fn attrs(&self, path: &str) -> Value {
+    pub(super) fn attrs(&self, path: &str) -> Value {
         let m = self.store.get_attrs(path).unwrap_or_default();
         Value::Object(m.into_iter().collect())
     }

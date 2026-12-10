@@ -2,7 +2,7 @@
 //! `serve()` (`host/src/lib.rs`) must call before the first request. The unit
 //! tests call `grants::boot_delegation_switch` directly, so deleting the call
 //! site would survive them; these spawn the REAL `restactd` binary
-//! (`env!("CARGO_BIN_EXE_restactd")`), like `adr0106_builtin_site_env.rs`.
+//! (`env!("CARGO_BIN_EXE_restactd")`), like `no_builtin_site.rs`.
 //!
 //! - an unrecognised value (`maybe`) refuses boot: non-zero exit, stderr names
 //!   the variable;

@@ -12,7 +12,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use wasmtime::component::{Component, Linker, Val};
 use wasmtime::{Config, Engine, Store, Trap};
-use wasmtime_wasi::{HostMonotonicClock, ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
+use wasmtime_wasi::{HostMonotonicClock, ResourceTable, WasiCtx, WasiCtxView, WasiView};
+
+mod js_runner_support;
+use js_runner_support::pinned_wasi;
 
 const LOOPS: [(&str, &str); 2] = [
     ("empty for(;;)", "function invoke(i){ for(;;){} }"),
@@ -84,6 +87,8 @@ fn runner() -> Option<Vec<u8>> {
 
 fn run(wasm: &[u8], script: &str, trap_at: Option<u64>) -> Run {
     let mut cfg = Config::new();
+    // nextest runs each test in its own process, so a parallel compile per process oversubscribes the CPUs (#1967).
+    cfg.parallel_compilation(false);
     cfg.consume_fuel(true).epoch_interruption(true);
     let engine = Engine::new(&cfg).unwrap();
     let component = Component::new(&engine, wasm).unwrap();
@@ -93,7 +98,7 @@ fn run(wasm: &[u8], script: &str, trap_at: Option<u64>) -> Run {
     linker.define_unknown_imports_as_traps(&component).unwrap();
 
     let reads = Arc::new(AtomicU64::new(0));
-    let wasi = WasiCtxBuilder::new()
+    let wasi = pinned_wasi()
         .monotonic_clock(CountingClock { reads: reads.clone(), trap_at, engine: engine.clone() })
         .build();
     let mut store = Store::new(&engine, St { wasi, table: ResourceTable::new() });

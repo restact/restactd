@@ -52,7 +52,7 @@ start_host() {
   stop_host
   [ -n "$DATA" ] && rm -rf "$DATA"
   DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-lifecycle.XXXXXX")"
-  env RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" "$@" \
+  env RESTACT_DATA_DIR="$DATA" "$@" \
       ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && return 0; sleep 0.1; done
@@ -165,10 +165,12 @@ say "onDelete after a coupled-mode cascade: an {id} hook survives + fires (ADR-0
 # In a coupled binding mode, DELETE cascades the object's EXACT-path verbs + state.
 # A hook bound to the {id} pattern (not the exact path) survives the cascade and
 # still fires onDelete; an exactly-bound hook would have been removed first.
-start_host RESTACT_OBJECT_BINDING=auto-create || exit 1
-code "[cascade] deploy gear/{id}:onDelete (auto-creates gear)" 201 -X POST --data-binary @"$HOOK" "$B/v1/modules?verb=gear/%7Bid%7D:onDelete&kind=action&object=allow&$WALL"
-code "[cascade] deploy gear/5:probe exact (auto-creates gear/5)" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=gear/5:probe&kind=action&$WALL"
-code "[cascade] GET gear/5 -> 200 (materialized)" 200 -X GET "$B/v1/gear/5"
+start_host RESTACT_OBJECT_BINDING=strict || exit 1
+code "[cascade] create gear"                      201 -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/gear"
+code "[cascade] create gear/5"                    201 -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/gear/5"
+code "[cascade] deploy gear/{id}:onDelete" 201 -X POST --data-binary @"$HOOK" "$B/v1/modules?verb=gear/%7Bid%7D:onDelete&kind=action&object=allow&$WALL"
+code "[cascade] deploy gear/5:probe exact" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=gear/5:probe&kind=action&$WALL"
+code "[cascade] GET gear/5 -> 200"              200 -X GET "$B/v1/gear/5"
 code "[cascade] DELETE gear/5 -> 204"             204 -X DELETE "$B/v1/gear/5"
 code "[cascade] gear/5:probe cascade-deleted"     404 -X GET "$B/v1/gear/5:probe/code"
 body "[cascade] {id} onDelete still fired"        "onDelete" -X GET "$B/v1/hooklog"
@@ -288,7 +290,7 @@ gate_checks "gate-iso-verb" verb
 # restart_keep [KEY=VAL...]: a host over the SAME data dir (start_host wipes it), so the persisted event log survives.
 restart_keep() {
   stop_host
-  env RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" "$@" ./target/debug/restactd >"$LOG" 2>&1 &
+  env RESTACT_DATA_DIR="$DATA" "$@" ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && return 0; sleep 0.1; done
   bad "host failed to restart (see $LOG)"; return 1

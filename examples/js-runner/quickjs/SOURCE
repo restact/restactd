@@ -1,5 +1,6 @@
+# rquickjs-sys 0.15.0 vendors quickjs-ng d06a85c, 48 commits past v0.18.0 (quickjs.h says 0.18.0).
 CRATE=rquickjs-sys
-VERSION=0.14.0
-SHA256=cee271d0eeba64f0915b846cb7ae02e16faf3dfdffdca91731101d9d30fe3423
-QUICKJS_NG_COMMIT=0fdea21ff1090084e91dad812b343d92e79ba9d9
-EXCLUDE=vendor/ quickjs/docs/ quickjs/.github/ Cargo.lock .gitignore quickjs/.gitignore quickjs/.gitattributes quickjs/.gitmodules
+VERSION=0.15.0
+SHA256=a0204d8d85764c3e52c58764a91cfcd962d4f3eeb7cba6f37f570e86d4c3a940
+QUICKJS_NG_COMMIT=d06a85c11f3cb8827be25414bcfe14eca40faf4e
+EXCLUDE=vendor/ quickjs/docs/ quickjs/.github/ Cargo.lock .gitignore quickjs/.gitignore quickjs/.gitattributes quickjs/.gitmodules wasm-shim/

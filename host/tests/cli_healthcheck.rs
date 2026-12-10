@@ -515,7 +515,7 @@ fn an_overflowing_timeout_is_a_usage_error_not_a_panic() {
 fn proxy_variables_are_ignored() {
     let d = private_tempdir::private_tempdir();
     let proxy = stub(|_| Some(200));
-    let closed = free_port();
+    let closed = closed_port();
     let purl = format!("http://127.0.0.1:{}", proxy.port);
     let o = Command::new(env!("CARGO_BIN_EXE_restactd"))
         .arg("healthcheck")

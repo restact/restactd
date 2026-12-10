@@ -448,11 +448,13 @@ fn an_instance_exported_under_several_names_two_levels_deep_counts_every_copy() 
 }
 
 #[test]
-fn an_export_ascribed_the_empty_instance_type_is_counted_the_same() {
+fn an_export_ascribed_the_empty_instance_type_is_counted_as_wasmtime_records_it() {
+    // The inliner records only what the ascribed type exports, so the census, which reads its output,
+    // counts the root alone.
     let plain = census(&fan_out(3, ""));
     let ascribed = census(&fan_out(3, "(instance)"));
-    assert_eq!((ascribed.export_items, ascribed.export_names), (40, 40), "the ascription hides no leaf");
-    assert_eq!((plain.export_items, plain.export_names), (ascribed.export_items, ascribed.export_names));
+    assert_eq!((plain.export_items, plain.export_names), (40, 40));
+    assert_eq!((ascribed.export_items, ascribed.export_names), (1, 1), "the ascribed type exports nothing below the root");
 }
 
 #[test]

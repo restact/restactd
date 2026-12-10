@@ -6,7 +6,7 @@ A release is a version bump merged to `main`, then a tag on the merge commit. Th
 
 The lockstep crates (`restactd`, `restact-cwasm`, `restact-conformance` and `restact`) share one number: `[workspace.package] version` in the root `Cargo.toml`. Each says `version.workspace = true`. The same file carries the exact `=` requirements in `[workspace.dependencies]`, and `Cargo.lock` carries the members' `version` lines. `CHANGELOG.md` has an `## [Unreleased]` heading that becomes the release heading.
 
-`restact-sdk` has its own version in `sdk/rust/Cargo.toml`, with its own changelog at `sdk/rust/CHANGELOG.md`. Its entry in `sdk/rust/Cargo.lock` and in the lockfiles of the six SDK examples (`word-count-sdk`, `summarize-sdk`, `clock-probe-sdk`, `obj-probe-sdk`, `bytes-sdk`, `http-sdk`) must match it.
+`restact-sdk` has its own version in `sdk/rust/Cargo.toml`, with its own changelog at `sdk/rust/CHANGELOG.md`. Its entry in `sdk/rust/Cargo.lock` and in the lockfiles of the seven SDK examples (`word-count-sdk`, `summarize-sdk`, `clock-probe-sdk`, `obj-probe-wscope-sdk`, `obj-probe-sdk`, `bytes-sdk`, `http-sdk`) must match it.
 
 A tag `vX.Y.Z` must equal the workspace version. A binary built with `RESTACT_RELEASE_VERSION=X.Y.Z` fails to build if the crate version differs, and a build without the variable prints `dev` as its version.
 
@@ -62,14 +62,14 @@ Every release names what it implements, in a `## Compatibility baseline` section
 ```
 ## Compatibility baseline
 
-- Protocol revision: stackumi/restact@<40-hex commit>
+- Protocol revision: restact/restact@<40-hex commit>
 - WIT package: rest-act:plugin@0.1.0
 - WIT digest: sha256:<64-hex>
 - Conformance: restact-conformance X.Y.Z
 - WIT status: <see below>
 ```
 
-- The protocol revision is the commit of the [specification repository](https://github.com/stackumi/restact) whose drafts and registries the release was built and checked against. It is the single line in `release/protocol-revision`, which the bump pull request sets. Set it to the specification's current `main` commit, after checking that restactd implements the drafts at that commit. Before merging the bump pull request, compare the file with `git -C ../restact fetch -q origin && git -C ../restact rev-parse origin/main`, where `../restact` is the specification checkout beside this one. If they differ, update the file in the bump pull request or say in it why not.
+- The protocol revision is the commit of the [specification repository](https://github.com/restact/restact) whose drafts and registries the release was built and checked against. It is the single line in `release/protocol-revision`, which the bump pull request sets. Set it to the specification's current `main` commit, after checking that restactd implements the drafts at that commit. Before merging the bump pull request, compare the file with `git -C ../restact fetch -q origin && git -C ../restact rev-parse origin/main`, where `../restact` is the specification checkout beside this one. If they differ, update the file in the bump pull request or say in it why not.
 - The WIT package is the `package` line of `wit/world.wit`.
 - The WIT digest is the SHA-256 of this listing: one line `<sha256 of the file>  <file name>` for each `wit/*.wit` file, sorted by file name in the C locale, exactly as `sha256sum` prints it. It covers the files byte for byte, comments included, so two releases with the same digest ship the same package. Compute it by hand with `(cd wit && export LC_ALL=C && sha256sum *.wit) | sha256sum`.
 - The conformance version is the workspace version, the same as the tag. The runner is the `restact-conformance-vX.Y.Z-<target>.tar.gz` archive in the release, and its fixtures travel with it under `share/restact-conformance/fixtures/`. What the suite covers, and what it does not, is on the [Conformance suite](../reference/conformance.md#what-the-suite-covers) page.
@@ -103,17 +103,27 @@ The smoke boots one host under process isolation, which refuses to start without
 
 ## The release workflow
 
-Pushing a `v*` tag runs `.github/workflows/release.yml`; a manual run with a `version` input (the workspace version or an `X.Y.Z-dev` label) is a dry run that stops before `publish`. A manual run also takes a `channel` input, `dry-run` by default or `nightly`, and a weekly schedule builds nightlies in the private repository; see [Nightly prereleases](../../plugins/README.md#nightly-prereleases). The jobs:
+Pushing a `v*` tag runs `.github/workflows/release.yml`; a manual run with a `version` input (the workspace version or an `X.Y.Z-dev` label) is a dry run that stops before `publish`. A manual run also takes a `channel` input, `dry-run` by default or `nightly`, and a weekly schedule builds nightlies while the repository is private; see [Nightly prereleases](../../plugins/README.md#nightly-prereleases). The jobs:
 
 1. `preflight` checks that the tag equals the workspace version, that the changelog section is not empty, that the commit is on `main` and, once another `v*` tag exists, that the bridge pins in `plugins/restact-client/mcp/restact-pins.env` are filled and consistent (the first `v*` tag must carry empty pins).
 2. The runner components and the binaries are built (each build leg runs `make notices-graph-check`, and the `runners` job runs `make notices-verify`): Linux x86_64 and aarch64, macOS, and a tarball of the runners. In parallel the `docs` job builds this documentation with the full `make docs-site-check` gate, under `DOCS_SITE=https://restact.org` and `DOCS_BASE=/docs`, and packs it with `scripts/release/docs-tarball.sh`. The private dry run skips that job.
 3. The slim and `-full` images are built from the tarball binaries, each twice with a pinned BuildKit. The two builds must produce the same digests. The image is smoked, then kept for `publish`.
 4. `verify` checks the asset set, writes `checksums.txt` and renders the release notes as a check; `publish` writes them.
-5. `publish` runs only for a tag in the public repository and waits for approval of the `release` environment. It creates the GitHub release, attests the assets and image digests, and pushes the images (`skopeo copy --all --preserve-digests`) to `ghcr.io/stackumi/restactd`.
+5. `publish` runs only for a tag once the repository is public and waits for approval of the `release` environment. It creates the GitHub release, attests the assets and image digests, and pushes the images (`skopeo copy --all --preserve-digests`) to `ghcr.io/restact/restactd`.
 
 The docs job's output is two release assets, `restactd-docs-vVERSION.tar.gz` and `restactd-docs-vVERSION.tar.gz.sha256`. The tarball unpacks to one directory, `restactd-docs-vVERSION/`, holding the built site. The restact.org site repository vendors it: `pnpm sync:docs vVERSION` downloads both files from the release, checks the hash and unpacks the site under `/docs`.
 
-Verify a downloaded asset with `gh attestation verify <file> -R stackumi/restactd --deny-self-hosted-runners`. Image tags are listed in [Run with Docker](../operate/docker.md#released-images). `.github/workflows/docker.yml` is a manual build check and publishes nothing.
+Verify a downloaded asset with `gh attestation verify <file> -R restact/restactd --deny-self-hosted-runners`. Image tags are listed in [Run with Docker](../operate/docker.md#released-images). `.github/workflows/docker.yml` is a manual build check and publishes nothing.
+
+## Published releases are immutable
+
+The repository has GitHub's immutable releases turned on. Until a release is published it is a draft, and everything about it can change. Once it is published, its assets and its tag are locked: nothing can add, replace or delete an asset, and the tag cannot be moved or deleted while the release exists. The title, the notes and the pre-release and latest flags stay editable. If a published release is deleted, its tag name can never be used again; a deleted draft's tag name can.
+
+The `publish` job is built around this. It creates the release as a draft, uploads and attests the assets, pushes the images, and publishes with `gh release edit --draft=false --prerelease=…` as its last write. A re-run after a partial failure finds the draft and refreshes it; a re-run after publishing stops before writing anything. Never publish the draft by hand, even one that a failed run left behind; re-run `publish` instead. A hand publish locks whatever assets the draft holds at that moment, and the image push refuses a release that is no longer a draft, so the notes would list image digests that were never pushed. The last step, which sets the pre-release flag, never runs either, so a release candidate would go out as a full release.
+
+A mistake in the notes or the title is fixed by editing them. A wrong asset, or a release cut from the wrong commit, stays as it is: fix it with a new version, the next patch version (or the next `-rc.N` for a candidate), and say in the new release's notes what it replaces. Don't delete the bad release to reuse its tag, because the name cannot come back.
+
+Two tag rulesets cover `refs/tags/v*`: only the maintainers can create a `v*` tag, and no one but an organization admin can move or delete one.
 
 ## Release steps
 
@@ -124,7 +134,7 @@ Verify a downloaded asset with `gh attestation verify <file> -R stackumi/restact
 5. Tag the merge commit and push the tag: `git tag vX.Y.Z <merge-commit> && git push origin vX.Y.Z`.
 6. Approve the `release` environment when `publish` reaches it.
 7. After the first release, make the `restactd` package on GHCR public so the images pull without a login. That change cannot be undone.
-8. Once the release exists, refresh the bridge pins: `plugins/tools/update-restact-pins.sh vX.Y.Z`, then commit the result (see `plugins/README.md`). Do it before the next `v*` tag, whose preflight refuses empty or inconsistent pins. A `v*` tag whose release never published still counts as an earlier tag: delete that dead tag, or re-tag the same name, before cutting the next one.
+8. Once the release exists, refresh the bridge pins: `plugins/tools/update-restact-pins.sh vX.Y.Z`, then commit the result (see `plugins/README.md`). Do it before the next `v*` tag, whose preflight refuses empty or inconsistent pins. A `v*` tag whose release never published still counts as an earlier tag: delete that dead tag, or re-tag the same name, before cutting the next one. Either needs an organization admin, since the tag ruleset blocks moving and deleting `v*` tags. Only a tag whose release was never published can be handled this way, since a published release's tag name cannot be reused; see [Published releases are immutable](#published-releases-are-immutable).
 
 ## The wasm-runner calibration
 

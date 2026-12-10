@@ -173,8 +173,7 @@ pub(crate) struct AppState {
     /// `RESTACT_MAX_SSE_STREAMS`.
     pub(crate) sse_limiter: Arc<tokio::sync::Semaphore>,
     /// Server-wide object-binding policy (ADR-0030): whether deploying a verb on a
-    /// not-yet-existing object is a no-op (`Implicit`), creates the object
-    /// (`AutoCreate`), or is refused (`Strict`). Set by `RESTACT_OBJECT_BINDING`;
+    /// not-yet-existing object is a no-op (`Implicit`) or is refused (`Strict`). Set by `RESTACT_OBJECT_BINDING`;
     /// advertised in discovery. Drives the deploy-time gate (`management`) and the
     /// object-DELETE cascade (`data_plane`).
     pub(crate) object_binding: crate::policy::ObjectBinding,
@@ -241,8 +240,8 @@ pub(crate) struct AppState {
     /// `POST /admin/reown`; `None` (default) -> 404 and no `admin-reown` token.
     pub(crate) reown_policy: Option<Vec<crate::policy::Subject>>,
     /// The configured wasm in-flight cap (`RESTACT_MAX_WASM_INFLIGHT`; 0 =
-    /// unbounded). The admin reset's best-effort quiesce acquires this many
-    /// permits so running invocations drain before the wipe.
+    /// unbounded). The admin reset's quiesce acquires this many permits so
+    /// running invocations drain before the wipe, and refuses when it cannot.
     pub(crate) wasm_permits: usize,
     /// Durable checkpoints (ADR-0048): `Some(matchers)` when
     /// `RESTACT_ADMIN_CHECKPOINT` enables `POST /admin/checkpoint` for matching

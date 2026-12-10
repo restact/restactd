@@ -4,8 +4,8 @@
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
 # Connection bounds, black-box: a cap on open connections (reset at accept), a header-read deadline
 # that also closes idle keep-alive connections, a send-stall deadline, the request-head limit, the
-# open-file raise, the loopback probe listener and the boot refusals of every new variable. Boots A
-# and B run on both executor backends; the refusal, open-file and Boot C cells run once.
+# open-file raise, the loopback probe listener, a per-source share of the cap (Boot S) and the boot
+# refusals of every new variable. Boots A, B and S run on both executor backends; the refusal, open-file and Boot C cells run once.
 # Guards that hold before and after the change: B9 (the head limit must not fall below the largest
 # servable deploy) and B10 (graceful shutdown already delivers an in-flight request).
 set -u
@@ -163,10 +163,40 @@ def tcp_wmem_max():
     try: return int(open("/proc/sys/net/ipv4/tcp_wmem").read().split()[2])
     except Exception: return 0
 
+class FillTimeout(Exception): pass
+
+def peek_alive(s):
+    """True when the connection is open with nothing to read; a reset or EOF means the server turned it away."""
+    try: return s.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) != b""
+    except BlockingIOError: return True
+    except OSError: return False
+
+def fill(port, n, bound=20):
+    """Open n silent connections and prove the server counted every one. A closed connection frees
+    its slot asynchronously, so one opened right after may be reset at accept unnoticed, and a later
+    'the next one is refused' check would then see it served. Close, wait, and reopen until all n
+    survive; a listener that refuses the connect is not retried."""
+    t0 = time.monotonic()
+    while True:
+        socks = []
+        try:
+            for _ in range(n): socks.append(conn(port))
+        except ConnectionRefusedError:
+            for s in socks: s.close()
+            raise
+        except OSError: pass
+        time.sleep(0.3)
+        if len(socks) == n and all(peek_alive(s) for s in socks): return socks
+        for s in socks: s.close()
+        if time.monotonic() - t0 >= bound:
+            raise FillTimeout(f"could not hold {n} counted connections on :{port} within {bound}s")
+        time.sleep(0.3)
+
 def cell_hold(port, n):
     """Open n idle connections, report whether a further connection is refused, then wait to be killed."""
-    hold = [conn(port) for _ in range(n)]
-    time.sleep(1.0)
+    try: hold = fill(port, n)
+    except (FillTimeout, OSError) as e:
+        print(f"FILLFAIL {e}", flush=True); return
     print("FULL" if refused(port) else "NOTFULL", flush=True)
     print("READY", flush=True)
     time.sleep(120)
@@ -181,9 +211,7 @@ def ninth(port, ports):
 
 def cell_A(port, pport, srcports):
     hold = []
-    def open_n(n):
-        for _ in range(n): hold.append(conn(port)); time.sleep(0.05)
-        time.sleep(0.5)
+    def open_n(n): hold.extend(fill(port, n))
     def close_all():
         for s in hold:
             try: s.close()
@@ -205,14 +233,18 @@ def cell_A(port, pport, srcports):
     leaked = None
     for rnd in range(20):
         if not wait_healthy(port, 20): leaked = f"round {rnd}: no probe 200 after closing all"; break
-        open_n(8); close_all()
+        try: open_n(8)
+        except FillTimeout as e: leaked = f"round {rnd}: {e}"; break
+        close_all()
     if leaked is None and not wait_healthy(port, 20): leaked = "no probe 200 after the last round"
     if leaked is None:
         for i in range(50):
             if not (healthz(port) or "").startswith("HTTP/1.1 200"): leaked = f"sequential request {i} failed"; break
     if leaked is None:
-        open_n(8); seen, closed = ninth(port, ports)
-        if not (closed and b"HTTP/" not in seen): leaked = "after the rounds the ninth connection was served"
+        try:
+            open_n(8); seen, closed = ninth(port, ports)
+            if not (closed and b"HTTP/" not in seen): leaked = "after the rounds the ninth connection was served"
+        except FillTimeout as e: leaked = f"after the rounds: {e}"
         close_all()
     ok("A4 no permit leaks over 20 open/close rounds") if leaked is None else bad(f"A4 {leaked}")
     # A5: a keep-alive connection that completed a request is counted too.
@@ -235,7 +267,9 @@ def cell_A(port, pport, srcports):
     close_all()
 
 def cell_probe(port, pport):
-    hold = [conn(port) for _ in range(8)]; time.sleep(1.0)
+    try: hold = fill(port, 8)
+    except (FillTimeout, OSError) as e:
+        bad(f"P1 could not fill the main listener: {e}"); return
     full = refused(port)
     ok("P1 the main listener's cap is full") if full else bad("P1 the main listener's cap was not full")
     for path, want in (("/healthz", "200"), ("/readyz", "200"), ("/v1/anything", "404")):
@@ -244,15 +278,39 @@ def cell_probe(port, pport):
         except OSError as e:
             st = f"error {e}"
         ok(f"P2 probe listener {path} -> {want}") if st and f" {want}" in st else bad(f"P2 probe listener {path}: wanted {want}, got {st}")
-    probes = []
+    # P2's closed connections release their slots asynchronously; fill() retries until all eight count.
     try:
-        probes = [conn(pport) for _ in range(8)]; time.sleep(0.5)
+        probes = fill(pport, 8)
         r9 = refused(pport)
         ok("P3 the probe listener's own cap of 8 holds") if r9 else bad("P3 a ninth probe connection was served")
+    except FillTimeout as e:
+        bad(f"P3 eight probe connections were never all held: {e}")
     except OSError as e:
         bad(f"P3 probe listener not reachable: {e}")
     st = healthz(port, 3)
     ok("P4 the main cap is independent of the probe's") if not st else bad(f"P4 the full main listener answered: {st}")
+
+def cell_S(port):
+    """A share of 4 per source: the fifth connection from 127.0.0.1 is reset with no bytes, while another source is served."""
+    try: hold = fill(port, 4)
+    except (FillTimeout, OSError) as e:
+        bad(f"S1 could not hold four connections from one source: {e}"); return
+    hold[0].sendall(head("/healthz", port=port)); st, _ = read_response(hold[0])
+    ok("S1 a source's connections within its share are served") if (st or "").startswith("HTTP/1.1 200") else bad(f"S1 a holder got {st}")
+    seen, closed = ninth(port, [])
+    ok("S2 the fifth connection from one source is reset with no HTTP bytes") if closed and b"HTTP/" not in seen else bad(f"S2 the fifth connection was not refused (closed={closed}, saw {seen[:40]!r})")
+    s = socket.socket()
+    try: s.bind(("127.0.0.2", 0))
+    except OSError:
+        print("SKIP S3 127.0.0.2 cannot be bound here"); return
+    s.connect((H, port)); s.sendall(head("/healthz", "Connection: close\r\n", port=port))
+    st, _ = read_response(s, 10); s.close()
+    ok("S3 a second source is served while the first is at its share") if (st or "").startswith("HTTP/1.1 200") else bad(f"S3 the second source got {st}")
+    hold.pop().close()
+    t0 = time.monotonic(); st = None
+    while time.monotonic() - t0 < 20 and not (st or "").startswith("HTTP/1.1 200"):
+        st = healthz(port); time.sleep(0.2)
+    ok("S4 closing a connection frees the source a slot") if (st or "").startswith("HTTP/1.1 200") else bad("S4 no slot after a holder closed")
 
 def cell_B1(port):
     t0 = time.monotonic(); s = conn(port)
@@ -474,6 +532,16 @@ boot_a() {
   cell probe "$PORT" "$PPORT"
 }
 
+boot_s() {
+  local label="$1"; shift
+  say "[$label] Boot S: share of 4 connections per source"
+  start_host RESTACT_MAX_CONNECTIONS_PER_SOURCE=4 "$@" || return
+  grep -E 'RESTACT_MAX_CONNECTIONS_PER_SOURCE' "$LOG" | grep -qw 4 && ok "S0 the boot line states the share" || bad "S0 no boot line states RESTACT_MAX_CONNECTIONS_PER_SOURCE=4"
+  cell S "$PORT"
+  grep -E 'warning:.*RESTACT_MAX_CONNECTIONS_PER_SOURCE' "$LOG" | grep -qw 4 && ok "S5 the refusal is logged naming the variable" || bad "S5 no warning names RESTACT_MAX_CONNECTIONS_PER_SOURCE"
+  grep -E 'warning:.*RESTACT_MAX_CONNECTIONS_PER_SOURCE' "$LOG" | grep -qE '127\.0\.0\.[12]' && bad "S5 a log line names a source address" || ok "S5 no per-source log line names a source address"
+}
+
 boot_b() {
   local label="$1"; shift
   say "[$label] Boot B: cap 64, deadlines 2000 ms, blob limit 40 MiB"
@@ -495,6 +563,7 @@ for backend in inproc isolation; do
   [ "$backend" = isolation ] && extra=(RESTACT_ISOLATION=process)
   boot_a "$backend" "${extra[@]}"
   boot_b "$backend" "${extra[@]}"
+  boot_s "$backend" "${extra[@]}"
 done
 
 # Each bad value must refuse to start, naming the variable, ending "refusing to start", with the
@@ -505,10 +574,10 @@ refusal() {  # refusal VAR VALUE [ALSO_NAMED_VAR]
   [ -z "$DATA" ] || rm -rf "$DATA"; DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-conn.XXXXXX")"
   env RESTACT_DATA_DIR="$DATA" "$var=$val" "$BIN" >"$LOG" 2>&1 &
   HOST=$!
-  t0=$SECONDS
+  t0=$(mono_s)
   while kill -0 "$HOST" 2>/dev/null; do
     if curl -sf "http://$B/healthz" >/dev/null 2>&1; then bad "$var=$(printf %q "$val") — the host started instead of refusing"; stop_host; return; fi
-    [ $((SECONDS - t0)) -ge 30 ] && { bad "$var=$(printf %q "$val") — still running after 30 s"; stop_host; return; }
+    [ $(($(mono_s) - t0)) -ge 30 ] && { bad "$var=$(printf %q "$val") — still running after 30 s"; stop_host; return; }
     sleep 0.1
   done
   wait "$HOST"; rc=$?; HOST=
@@ -523,6 +592,8 @@ refusal() {  # refusal VAR VALUE [ALSO_NAMED_VAR]
 
 say "boot refusals"
 for v in '' '-1' '1k' 'OFF' '99999999999999999999' $'\x1b[31m'; do refusal RESTACT_MAX_CONNECTIONS "$v"; done
+for v in '' '-1' '1k' 'OFF' '99999999999999999999' $'\x1b[31m'; do refusal RESTACT_MAX_CONNECTIONS_PER_SOURCE "$v"; done
+refusal RESTACT_MAX_CONNECTIONS_PER_SOURCE 1025 RESTACT_MAX_CONNECTIONS
 for var in RESTACT_HEADER_READ_TIMEOUT_MS RESTACT_SEND_TIMEOUT_MS; do
   for v in 999 86400001 75s; do refusal "$var" "$v"; done
 done

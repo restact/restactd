@@ -90,6 +90,7 @@ case "$dline" in
 esac
 
 if [ "$REL" = 1 ]; then
+  # Negative checks: the host serves no website (ADR-0194) and no image ships `site` or the other trees, so a release image must not carry one.
   for t in app site docs spec examples openapi wit conformance; do
     if has "$t" || has "usr/local/share/restactd/$t"; then bad "release: /$t is present in the image"; else ok "release: no /$t"; fi
   done
@@ -124,8 +125,8 @@ if [ "$REL" = 1 ]; then
     v="$(docker image inspect --format "{{index .Config.Labels \"org.opencontainers.image.$k\"}}" "$IMAGE")"
     case "$k:$v" in
       *:""|*:"<no value>") bad "release: label org.opencontainers.image.$k is missing" ;;
-      source:https://github.com/stackumi/restactd*) ok "release: source label is the public repository" ;;
-      source:*) bad "release: source label is '$v', want https://github.com/stackumi/restactd" ;;
+      source:https://github.com/restact/restactd*) ok "release: source label is the public repository" ;;
+      source:*) bad "release: source label is '$v', want https://github.com/restact/restactd" ;;
       revision:*) if [[ "$v" =~ ^[0-9a-f]{40}$ ]]; then ok "release: revision label is a full commit hash"; else bad "release: revision label '$v' is not a 40-hex commit hash"; fi ;;
       *) ok "release: label $k is $v" ;;
     esac

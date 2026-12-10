@@ -4,7 +4,7 @@
 . "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
 # Object-binding modes (ADR-0030) — server-configurable verb↔object coupling.
 #
-# For each mode (implicit / auto-create / strict) this starts its own host over a
+# For each mode (implicit / strict) this starts its own host over a
 # durable store and asserts two things:
 #   (1) the deploy-time gate + object DELETE behave per mode, and
 #   (2) core functionality (deploy+invoke, data-plane CRUD incl. DELETE, and the
@@ -23,7 +23,6 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
 OP=examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm
 WC=examples/word-count/target/wasm32-wasip1/release/word_count.wasm
-RENDER=examples/render-html/target/wasm32-wasip1/release/render_html.wasm
 B=localhost:$RESTACT_TEST_PORT
 WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 504 a deploy-and-call (restact#342)
 JA='Content-Type: application/json'
@@ -91,8 +90,7 @@ start_host() {
   fi
   local bind_env="RESTACT_OBJECT_BINDING=$mode"
   [ "$mode" = "-" ] && bind_env="RESTACT_OBJECT_BINDING_UNSET=1"   # "-" = leave the binding unset (restact#282)
-  env -u RESTACT_OBJECT_BINDING "$bind_env" RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" \
-      RESTACT_RENDER_WASM="$RENDER" RESTACT_DOCS_DIR=scripts/fixtures/docs "$@" \
+  env -u RESTACT_OBJECT_BINDING "$bind_env" RESTACT_DATA_DIR="$DATA" "$@" \
       ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && return 0; sleep 0.1; done
@@ -103,7 +101,7 @@ start_host() {
 gate_checks() {
   local m="$1"
   body "[$m] discovery advertises objectBinding=$m" "\"objectBinding\":\"$m\"" -X GET "$B/.well-known/restact"
-  # restact#388: the token names a COUPLED mode, so only auto-create/strict advertise it.
+  # restact#388: the token names a COUPLED mode, so only strict advertises it.
   if [ "$m" = implicit ]; then
     nbody "[$m] discovery omits the object-binding feature" '"object-binding"' -X GET "$B/.well-known/restact"
   else
@@ -112,21 +110,12 @@ gate_checks() {
   case "$m" in
     implicit)
       code "[$m] deploy on missing object -> 201" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=zzz:yyy&kind=action&$WALL"
-      code "[$m] GET zzz -> 404 (no auto-create)" 404 -X GET "$B/v1/zzz"
+      code "[$m] GET zzz -> 404 (nothing materializes it)" 404 -X GET "$B/v1/zzz"
       # Implicit DELETE removes data only — a verb on the object survives.
       code "[$m] PUT zzz data -> 201"             201 -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/zzz"
       code "[$m] DELETE zzz -> 204"               204 -X DELETE "$B/v1/zzz"
       code "[$m] GET zzz -> 404 after delete"     404 -X GET "$B/v1/zzz"
       code "[$m] verb zzz:yyy survives delete"    200 -X GET "$B/v1/zzz:yyy/code"
-      ;;
-    auto-create)
-      code "[$m] deploy on missing object -> 201" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=aaa:do&kind=action&$WALL"
-      code "[$m] GET aaa -> 200 (materialized)"   200 -X GET "$B/v1/aaa"
-      body "[$m] aaa is listed in GET /v1"        '"aaa"' -X GET "$B/v1"
-      # Coupled DELETE cascades to the bound verb.
-      code "[$m] DELETE aaa -> 204"               204 -X DELETE "$B/v1/aaa"
-      code "[$m] GET aaa -> 404 after delete"     404 -X GET "$B/v1/aaa"
-      code "[$m] verb aaa:do cascade-deleted"     404 -X GET "$B/v1/aaa:do/code"
       ;;
     strict)
       code "[$m] deploy on missing object -> 409" 409 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=sss:do&kind=action&$WALL"
@@ -244,39 +233,9 @@ cascade_manage_gate() {
   stop_host
 }
 
-# auto_create_hidden_gate <label> [extra KEY=VAL env...] — under `auto-create` with auth, a deploy or
-# verb-property write onto an existing object the caller does not own and may not read is
-# `not-found` (the free-path answer would be a success), registers nothing and touches nothing.
-auto_create_hidden_gate() {
-  local L="$1"; shift
-  command -v openssl >/dev/null 2>&1 || { echo "  (skip) [$L] needs openssl to mint JWTs"; return 0; }
-  start_host auto-create RESTACT_JWT_SECRET="$SECRET" "$@" || return 0
-  local AH BH OWN PUBP UP="wall_ms=30000"
-  AH="Authorization: Bearer $(mint alice)"; BH="Authorization: Bearer $(mint bob)"
-  OWN='{"t":"a","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}'
-  PUBP='{"t":"a","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}'
-  code "[$L] alice creates ac/priv (owner-only)"  201 -H "$AH" -X PUT -H "$JA" -d "$OWN" "$B/v1/ac/priv"
-  code "[$L] alice deploys ac/priv:a"             201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ac/priv:a&kind=action&$UP"
-  code "[$L] alice creates ac/pub (public read)"  201 -H "$AH" -X PUT -H "$JA" -d "$PUBP" "$B/v1/ac/pub"
-  code "[$L] alice deploys ac/pub:a"              201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ac/pub:a&kind=action&$UP"
-  code "[$L] bob cannot read ac/priv -> 404"      404 -H "$BH" -X GET "$B/v1/ac/priv"
-  code "[$L] bob's upload onto hidden ac/priv -> 404" 404 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ac/priv:x&kind=action&$UP"
-  body "[$L] ... carries the not-found code"      '"restact_code":"not-found"' -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ac/priv:x&kind=action&$UP"
-  code "[$L] no verb was registered -> 404"       404 -X GET "$B/v1/ac/priv:x/code"
-  local DISC; DISC="$(curl -gs "$B/.well-known/restact")"
-  case "$DISC" in *"ac/priv:x"*) bad "[$L] ac/priv:x must not be in discovery";; *) ok "[$L] ac/priv:x is not in discovery";; esac
-  code "[$L] alice still owns ac/priv, data intact" 200 -H "$AH" -X GET "$B/v1/ac/priv"
-  code "[$L] a reader keeps the 403 (ac/pub:x)"   403 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ac/pub:x&kind=action&$UP"
-  same "[$L] hidden PUT :code equals the absent-object answer" ac/priv "$B/v1/ac/priv:a/code" ac/pub/zz "$B/v1/ac/pub/zz:a/code" -H "$BH" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO"
-  same "[$L] hidden PUT :policy equals the absent-object answer" ac/priv "$B/v1/ac/priv:a/policy" ac/pub/zz "$B/v1/ac/pub/zz:a/policy" -H "$BH" -X PUT -H "$JA" -d '{"execute":["public"]}'
-  code "[$L] hidden PUT :code is 409" 409 -H "$BH" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/v1/ac/priv:a/code"
-  code "[$L] a reader's PUT :code keeps the 403" 403 -H "$BH" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/v1/ac/pub:a/code"
-  stop_host
-}
-
 # store_fault_gate <mode> <label> [extra KEY=VAL env...] — restact#1082. A store READ error on the
 # object a verb binds to is neither "absent" nor "owned by someone else": the deploy is refused 503
-# for the owner and a stranger alike, in both coupled modes, and registers and creates nothing.
+# for the owner and a stranger alike, under strict, and registers and creates nothing.
 # The suite cannot inject a fault into a live host's code, so it makes a real one: the object's
 # state file on the durable store is damaged (it no longer parses), which is exactly the read
 # error a failing PostgreSQL connection would give. The file is put back afterwards to prove the
@@ -299,8 +258,8 @@ store_fault_gate() {
   code "[$L] the damaged object reads 503"         503 -H "$AH" -X GET "$B/v1/sf/one"
   code "[$L] bob's deploy on the faulted object -> 503"   503 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=sf/one:evil&kind=action&$WALL"
   code "[$L] alice's (owner) deploy on it -> 503"          503 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=sf/one:ok&kind=action&$WALL"
-  body "[$L] bob's 503 is the gate's own (ownership cannot be checked)"   'ownership cannot be checked' -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=sf/one:evil&kind=action&$WALL"
-  body "[$L] alice's 503 is the gate's own (ownership cannot be checked)" 'ownership cannot be checked' -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=sf/one:ok&kind=action&$WALL"
+  body "[$L] bob's 503 is the gate's own (authority cannot be checked)"   'authority over the object cannot be checked' -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=sf/one:evil&kind=action&$WALL"
+  body "[$L] alice's 503 is the gate's own (authority cannot be checked)" 'authority over the object cannot be checked' -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=sf/one:ok&kind=action&$WALL"
   nbody "[$L] the 503 does not quote the stored bytes"     'this is not json' -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=sf/one:evil&kind=action&$WALL"
   cp "$f.keep" "$f"
   code "[$L] nothing was registered (evil) -> 404" 404 -X GET "$B/v1/sf/one:evil/code"
@@ -338,6 +297,55 @@ empty_write_authority() {
   nbody "[$L] ew/priv provenance never names bob"        '"bob"' -H "$AH" -X GET "$B/v1/ew/priv?meta=provenance"
   nbody "[$L] ew/pub provenance never names bob"         '"bob"' -H "$AH" -X GET "$B/v1/ew/pub?meta=provenance"
   code "[$L] the owner's empty write still proceeds"     204 -H "$AH" -X PUT -H "$JA" -d '{}' "$B/v1/ew/pub"
+  stop_host
+}
+
+# write_authority_gate <mode> <label> [extra KEY=VAL env...] — a verb definition on an existing
+# object needs WRITE authority over the object, not only ownership of it. alice owns wa/obj and
+# narrows its $policy.write to a role she does not hold: the data plane then refuses her own data
+# write, and every way of defining, replacing or removing a verb on it must refuse her too, with a
+# 403 that names no principal, leaving the verb as it was. A control object whose policy admits her
+# proves the refusals are not blanket, and a path-scoped sub-token for her subject defines nothing.
+write_authority_gate() {
+  local m="$1" L="$2"; shift 2
+  command -v openssl >/dev/null 2>&1 || { echo "  (skip) [$L] needs openssl to mint JWTs"; return 0; }
+  start_host "$m" RESTACT_JWT_SECRET="$SECRET" "$@" || return 0
+  local AH SUB SH before after
+  AH="Authorization: Bearer $(mint alice)"
+  local CLOSED='{"t":"a","$policy":{"write":["role:editor"]}}'
+  local ADMIT='{"t":"a","$policy":{"write":["owner","role:editor"]}}'
+  local U="$B/v1/modules?verb=wa/obj:v&kind=action&$WALL"
+  # alice deploys first (default policy), then closes the object to herself.
+  code "[$L] alice creates wa/obj"                       201 -H "$AH" -X PUT -H "$JA" -d '{"t":"a"}' "$B/v1/wa/obj"
+  code "[$L] alice deploys wa/obj:v"                     201 -H "$AH" -X POST --data-binary @"$DEMO" "$U"
+  code "[$L] alice narrows \$policy.write to role:editor" 204 -H "$AH" -X PUT -H "$JA" -d "$CLOSED" "$B/v1/wa/obj"
+  # Intercept: the data plane itself refuses the owner now, so a 403 below is the write rule.
+  code "[$L] premise: the owner may not PUT the object"   403 -H "$AH" -X PUT -H "$JA" -d '{"t":"b"}' "$B/v1/wa/obj"
+  before="$(curl -gs -H "$AH" "$B/v1/wa/obj:v/meta")"
+  code "[$L] POST /v1/modules (replace) -> 403"          403 -H "$AH" -X POST --data-binary @"$DEMO" "$U"
+  body "[$L] ... with the forbidden code"                '"restact_code":"forbidden"' -H "$AH" -X POST --data-binary @"$DEMO" "$U"
+  nbody "[$L] ... naming no principal"                   'alice' -H "$AH" -X POST --data-binary @"$DEMO" "$U"
+  code "[$L] PUT :v/code -> 403"                         403 -H "$AH" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/v1/wa/obj:v/code"
+  code "[$L] PUT :v/policy -> 403"                       403 -H "$AH" -X PUT -H "$JA" -d '{"execute":["public"]}' "$B/v1/wa/obj:v/policy"
+  code "[$L] PUT :v/props -> 403"                        403 -H "$AH" -X PUT -H "$JA" -d '{"dataProperties":[{"name":"p"}]}' "$B/v1/wa/obj:v/props"
+  code "[$L] DELETE :v/code -> 403"                      403 -H "$AH" -X DELETE "$B/v1/wa/obj:v/code"
+  code "[$L] a fresh verb on the closed object -> 403"   403 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=wa/obj:w&kind=action&$WALL"
+  code "[$L] ... and nothing was registered"             404 -H "$AH" -X GET "$B/v1/wa/obj:w/meta"
+  after="$(curl -gs -H "$AH" "$B/v1/wa/obj:v/meta")"
+  [ -n "$before" ] && [ "$before" = "$after" ] && ok "[$L] the verb is unchanged after every refusal" || bad "[$L] the verb changed: '$before' vs '$after'"
+
+  # Controls: an owner the object policy admits manages the verb; a sub-token never does.
+  code "[$L] control: alice creates wa/open (she may write)" 201 -H "$AH" -X PUT -H "$JA" -d "$ADMIT" "$B/v1/wa/open"
+  code "[$L] control: deploy on wa/open -> 201"          201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=wa/open:v&kind=action&$WALL"
+  code "[$L] control: PUT :v/code on wa/open -> 204"     204 -H "$AH" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/v1/wa/open:v/code"
+  SUB="$(curl -gs -H "$AH" -X POST -H "$JA" -d '{"prefix":"wa/open"}' "$B/v1/tokens/sub" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')"
+  if [ -z "$SUB" ]; then bad "[$L] could not mint a sub-token"; else
+    SH="Authorization: Bearer $SUB"
+    code "[$L] control: the sub-token reads in its prefix" 200 -H "$SH" -X GET "$B/v1/wa/open"
+    code "[$L] sub-token PUT :v/code -> 403"             403 -H "$SH" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/v1/wa/open:v/code"
+    code "[$L] sub-token POST /v1/modules -> 403"        403 -H "$SH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=wa/open:v&kind=action&$WALL"
+    code "[$L] sub-token DELETE :v/code -> 403"          403 -H "$SH" -X DELETE "$B/v1/wa/open:v/code"
+  fi
   stop_host
 }
 
@@ -605,15 +613,6 @@ ancestry_guard_switch() {
   # on without an operator
   start_host strict RESTACT_JWT_SECRET="$SECRET" "$@" || return 0
   log_has "[$L] no operator: the boot line says none" "operator exemption: none (RESTACT_ADMIN_REOWN unset)"
-  # auto-create: the guard is checked before the deploy, and nothing is registered or created
-  start_host auto-create RESTACT_JWT_SECRET="$SECRET" "$@" || return 0
-  body "[$L] auto-create: the token is advertised"             '"ancestor-creation-guard"' -X GET "$B/.well-known/restact"
-  code "[$L] bob creates ac1/b"                                201 -H "$BH" -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/ac1/b"
-  CH="Authorization: Bearer $(mint carol)"
-  code "[$L] carol's deploy whose object would sit above it -> 409" 409 -H "$CH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ac1:act&kind=action&$WALL"
-  body "[$L] ... with the ancestor-claim code"                 '"restact_code":"ancestor-claim"' -H "$CH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ac1:act&kind=action&$WALL"
-  code "[$L] no verb was registered"                           404 -H "$CH" -X GET "$B/v1/ac1:act/code"
-  code "[$L] and no object was created"                        404 -H "$BH" -X GET "$B/v1/ac1"
   stop_host
 }
 
@@ -638,7 +637,7 @@ ancestry_audit() {
   # never creates, so only a coupled-mode audit would call them orphans. The audit env is the upgrade
   # one: auth, implicit binding (orphans out of scope, D3) and inheritance on (the guard is on, D2).
   # BOOTENV is what start_host gives a host: the audit recomputes the bootstrap from the same files.
-  local BOOTENV="RESTACT_DEMO_WASM=$DEMO RESTACT_RENDER_WASM=$RENDER RESTACT_DOCS_DIR=scripts/fixtures/docs"
+  local BOOTENV="RESTACT_SEED_DIRS=$RESTACT_SEED_DIRS"
   local AENV="RESTACT_JWT_SECRET=$SECRET RESTACT_OBJECT_BINDING=implicit RESTACT_POLICY_INHERITANCE=1 $BOOTENV"
   AH="Authorization: Bearer $(mint alice)"; BH="Authorization: Bearer $(mint bob)"
   # a clean store: two principals, no ancestor above a foreign object
@@ -689,7 +688,7 @@ ancestry_audit() {
   printf '%s\n' "$AUDIT_OUT" | grep '^ancestry-audit:' | grep 'host-bootstrap' | grep -q docs \
     && ok "[$L] ... and the docs tree is listed as host-bootstrap" || bad "[$L] no host-bootstrap line for docs: '$AUDIT_OUT'"
   # the same store audited without the docs files to match against: the fail-safe case reports them
-  audit_run RESTACT_DEMO_WASM="$DEMO" RESTACT_RENDER_WASM="$RENDER" RESTACT_DOCS_DIR=/nonexistent-docs RESTACT_JWT_SECRET="$SECRET" "$@"
+  audit_run RESTACT_SEED_DIRS="$(pwd)/examples" RESTACT_JWT_SECRET="$SECRET" "$@"
   [ "$AUDIT_RC" = 3 ] && ok "[$L] with no docs files to match, the bootstrap objects are reported (exit 3)" || bad "[$L] docs dir absent: wanted exit 3, got $AUDIT_RC ($AUDIT_OUT)"
   # usage and store-root refusals never reach stdout
   local empty; empty="$(mktemp -d "${TMPDIR:-/tmp}/restact-objbind-empty.XXXXXX")"
@@ -704,7 +703,7 @@ cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 build_guest component demo || { echo "demo build failed"; exit 2; }
 build_guest component render-html || { guests_prebuilt && exit 2; echo "  (warn) render-html build failed — renderHTML checks will skip"; }
 
-for mode in implicit auto-create strict; do
+for mode in implicit strict; do
   say "Mode: $mode (in-process backend)"
   start_host "$mode" || continue
   gate_checks "$mode"
@@ -715,10 +714,9 @@ say "Fresh exact key under a foreign object path, two principals (ADR-0079)"
 fresh_key_gate "strict/auth"
 say "A store read error on the bound object refuses the deploy 503 (restact#1082)"
 store_fault_gate strict "strict/store-fault"
-store_fault_gate auto-create "auto-create/store-fault"
-say "Hidden objects under auto-create, two principals"
-auto_create_hidden_gate "auto-create/auth"
 
+say "A verb definition needs write authority over the object, not only ownership"
+write_authority_gate strict "strict/write-authority"
 say "Definitions never outlive their anchor, three principals (restact#373)"
 anchored_definitions "strict/auth"
 say "An empty-body write needs write authority (restact#612)"
@@ -773,25 +771,11 @@ else
   echo "  (skip) [default/auth] needs openssl to mint JWTs"
 fi
 
-say "auto-create object minting is quota-bounded (SEC-3 / R-1)"
-# Every deploy is metered against the per-tenant call quota (MOD-D1); a deploy that
-# also MINTS a new object (auto-create) is no exception — it costs exactly one call
-# (no double-charge for the mint), so objects can't be squatted unbounded even via
-# valid components. QUOTA_CALLS=2 → 2 deploys, then 429.
-start_host auto-create RESTACT_QUOTA_CALLS=2 || true
-code "[quota] mint o1 (1st) -> 201" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=o1:v&kind=action&$WALL"
-code "[quota] mint o2 (2nd) -> 201" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=o2:v&kind=action&$WALL"
-code "[quota] mint o3 over quota -> 429" 429 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=o3:v&kind=action&$WALL"
-code "[quota] o3 object NOT minted -> 404" 404 -X GET "$B/v1/o3"
-# Over quota, even a re-deploy onto an existing object is refused — MOD-D1 meters every
-# deploy, not just object mints.
-code "[quota] re-deploy over quota -> 429" 429 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=o1:v2&kind=action&$WALL"
-
 say "Object-delete cascade needs manage on each bound verb"
 cascade_manage_gate "cascade-manage"
 
 say "Parity: the same matrix under process isolation (ADR-0019)"
-for mode in implicit auto-create strict; do
+for mode in implicit strict; do
   say "Mode: $mode (process isolation)"
   start_host "$mode" RESTACT_ISOLATION=process || continue
   grep -q 'per-request worker process' "$LOG" && ok "[$mode/iso] worker isolation enabled" || bad "[$mode/iso] isolation not enabled (see $LOG)"
@@ -802,10 +786,11 @@ done
 # the engine verb it authorizes still resolves + executes in a worker.
 say "Fresh-key gate parity under process isolation"
 fresh_key_gate "strict/auth/iso" RESTACT_ISOLATION=process
-auto_create_hidden_gate "auto-create/auth/iso" RESTACT_ISOLATION=process
 cascade_manage_gate "cascade-manage/iso" RESTACT_ISOLATION=process
 say "Store-fault gate under process isolation"
 store_fault_gate strict "strict/store-fault/iso" RESTACT_ISOLATION=process
+say "Write authority for verb definitions under process isolation"
+write_authority_gate strict "strict/write-authority/iso" RESTACT_ISOLATION=process
 say "Anchored definitions under process isolation"
 anchored_definitions "strict/auth/iso" RESTACT_ISOLATION=process
 say "Empty-body write authority under process isolation"

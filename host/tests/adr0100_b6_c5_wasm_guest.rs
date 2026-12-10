@@ -165,6 +165,8 @@ macro_rules! require_js_runner {
 
 #[path = "support/bound_port.rs"]
 mod bound_port;
+#[path = "common/shared_compile_cache.rs"]
+mod shared_compile_cache;
 use bound_port::wait_for_bound_port;
 
 /// Every ADR-0100/guest-log knob this file exercises, explicitly unset on
@@ -226,6 +228,7 @@ impl HostProc {
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
+        let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
         let mut child = cmd.spawn().expect("spawn restactd");
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
@@ -272,6 +275,7 @@ impl HostProc {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+        warm.warmed(&String::from_utf8_lossy(&stdout_log.lock().expect("log mutex")));
         Self { child, base, log, _data: data }
     }
 
@@ -464,7 +468,7 @@ fn assert_json_line(
 ) {
     let mut found = None;
     for line in stderr.lines() {
-        if line.starts_with("telemetry: off") || line.starts_with("warning: could not bootstrap demo") {
+        if line.starts_with("telemetry: off") {
             continue;
         }
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
@@ -1049,6 +1053,7 @@ impl PipedHostProc {
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
+        let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
         let mut child = cmd.spawn().expect("spawn restactd");
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
@@ -1087,6 +1092,7 @@ impl PipedHostProc {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+        warm.warmed(&String::from_utf8_lossy(&stdout_buf.lock().expect("log mutex")));
         Self { child, base, stdout_buf, stderr_buf, _data: data }
     }
 

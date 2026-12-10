@@ -360,20 +360,8 @@ async fn http_server_span_omits_http_route_on_an_unmatched_path() {
 }
 
 // ═════════════════════════════════════════════════════════════════════════
-// ADR-0106 test plan step 7 — the unmatched-path span pin above, and an
-// embedder route's `http.route`, parameterized/checked over BOTH the
-// site-off and site-on modes (D7: the fallback changes which closure
-// answers but stays outside the span layer either way, so the span shape
-// must be identical). Uses `crate::build_router_with` (`server/router.rs`, next to
-// `build_router`; see its doc comment and the block comment above
-// `adr0106_send` in `http_tests.rs`): it mounts the site only when
-// `builtin_site` is `true`, so `/` is free by default and the
-// embedder-route test below builds cleanly and records `http.route="/"`.
+// An embedder route's `http.route` (ADR-0194).
 // ═════════════════════════════════════════════════════════════════════════
-
-fn router_with(state: &Arc<AppState>, builtin_site: bool) -> axum::Router {
-    crate::build_router_with(state.clone(), Vec::new(), builtin_site)
-}
 
 async fn send_on(app: axum::Router, req: Request<Body>) -> (StatusCode, String) {
     let resp = app.oneshot(req).await.unwrap();
@@ -382,36 +370,9 @@ async fn send_on(app: axum::Router, req: Request<Body>) -> (StatusCode, String) 
     (status, String::from_utf8_lossy(&bytes).to_string())
 }
 
-/// Pins that the unmatched-path shape holds identically in both arms even
-/// though `builtin_site` genuinely changes what the router mounts.
+/// An embedder's `GET /` records `http.route="/"`.
 #[tokio::test]
-async fn adr0106_http_server_span_omits_http_route_on_unmatched_path_in_both_modes() {
-    for builtin_site in [false, true] {
-        let (layer, _guard) = install_capture();
-        let st = js_state();
-        let req = Request::builder()
-            .method("GET")
-            .uri("/totally-bogus-unregistered-path-xyz")
-            .header("host", "example.test")
-            .body(Body::empty())
-            .unwrap();
-        let (s, _) = send_on(router_with(&st, builtin_site), req).await;
-        assert_eq!(s, StatusCode::NOT_FOUND, "builtin_site={builtin_site}");
-
-        let servers = layer.spans_named("http.server");
-        assert_eq!(servers.len(), 1, "builtin_site={builtin_site}; captured: {:?}", layer.spans());
-        assert!(
-            !servers[0].fields.contains_key("http.route"),
-            "builtin_site={builtin_site}: an unmatched route must record NO http.route field"
-        );
-    }
-}
-
-/// `/` is free by default (the site is off), so building the router with
-/// an embedder `GET /` succeeds and records `http.route="/"` — see this
-/// section's header comment.
-#[tokio::test]
-async fn adr0106_embedder_get_slash_records_http_route() {
+async fn adr0194_embedder_get_slash_records_http_route() {
     let (layer, _guard) = install_capture();
     let st = js_state();
     let mut builder = crate::HostBuilder::new().register_route(
@@ -419,9 +380,8 @@ async fn adr0106_embedder_get_slash_records_http_route() {
         "/",
         std::sync::Arc::new(|_rc: crate::RouteContext| Ok(crate::RouteResponse::json(b"{}".to_vec()))),
     );
-    let on = builder.builtin_site();
     let routes = builder.take_routes();
-    let app = crate::build_router_with(st.clone(), routes, on);
+    let app = crate::build_router_with(st.clone(), routes);
     let req = Request::builder()
         .method("GET")
         .uri("/")
@@ -442,8 +402,8 @@ async fn adr0106_embedder_get_slash_records_http_route() {
 
 // ═════════════════════════════════════════════════════════════════════════
 // 1b. ADR-0100 D4 "one trace per inbound HTTP request":
-//     `http.server` is ROUTER-WIDE, not scoped to `/v1/{*path}` + the
-//     doc-site fallback only — `server/router.rs`'s router applies
+//     `http.server` is ROUTER-WIDE, not scoped to `/v1/{*path}`:
+//     `server/router.rs`'s router applies
 //     `http_server_span_middleware` at the outermost router layer, so
 //     `GET /v1`, `GET /operations/{id}`, and every static management route
 //     (`/v1/modules`, `/v1/schedules`, …) get exactly one http.server span.
@@ -1760,16 +1720,13 @@ fn no_restact_dotted_literal_exists_outside_the_facade_file() {
 /// appear in TODAY — the helper's own body, the six named ad-hoc wrappers
 /// that predate the helper and mint their own `restact.auth` span by hand
 /// (`list_objects_handler_inner`, `handle_v1_inner`, `upload_module`,
-/// `list_operations_inner`, `get_operation_inner`, `cancel_operation_inner`),
-/// and MCP's `call_tool_core` BY NAME (not by file — a second, unrelated
-/// direct call anywhere else in `mcp_facet.rs` is not exempt merely for
-/// living in that file), which cannot use the helper at all — its call
-/// runs already-current under `restact.mcp.call_tool`, not `restact.auth`.
-/// A FUTURE authenticating call site belongs in `authenticate_in_span`;
+/// `list_operations_inner`, `get_operation_inner`, `cancel_operation_inner`).
+/// The MCP facet authenticates through the helper like every other surface
+/// (ADR-0188 D8), so it has no entry. A FUTURE authenticating call site belongs in `authenticate_in_span`;
 /// widening this allowlist instead of using it is the signal that it did
 /// not.
 #[test]
-fn no_authenticate_request_call_outside_the_helper_the_ad_hoc_wrappers_and_mcp() {
+fn no_authenticate_request_call_outside_the_helper_and_the_ad_hoc_wrappers() {
     let host_src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
     const ALLOWED_FNS: &[&str] = &[
         "authenticate_in_span", // the helper's own body
@@ -1779,7 +1736,6 @@ fn no_authenticate_request_call_outside_the_helper_the_ad_hoc_wrappers_and_mcp()
         "list_operations_inner",
         "get_operation_inner",
         "cancel_operation_inner",
-        "call_tool_core", // MCP — exempt by NAME, not by file (see doc comment above); `call_tool_impl` is its rmcp adapter
     ];
 
     let mut offenders = Vec::new();
@@ -1811,7 +1767,7 @@ fn no_authenticate_request_call_outside_the_helper_the_ad_hoc_wrappers_and_mcp()
     assert!(
         offenders.is_empty(),
         "a call to authenticate_request() was found outside authenticate_in_span, the \
-         named ad-hoc wrappers, and MCP's call_tool_core — a new authenticating call site \
+         named ad-hoc wrappers — a new authenticating call site \
          belongs in authenticate_in_span instead:\n{}",
         offenders.join("\n")
     );
@@ -2592,11 +2548,6 @@ async fn policy_span_records_deny_reason_policy_for_a_strict_deploy_onto_a_hidde
     hidden_object_deploy_span_reason(crate::policy::ObjectBinding::Strict).await;
 }
 
-#[tokio::test]
-async fn policy_span_records_deny_reason_policy_for_an_auto_create_deploy_onto_a_hidden_object() {
-    hidden_object_deploy_span_reason(crate::policy::ObjectBinding::AutoCreate).await;
-}
-
 /// The object-level WRITE gate (`data.rs:1241`,
 /// "may not write '{path}'") mints a restact.policy span too —
 /// every deny-reason pin above only ever drove a READ gate (or the
@@ -3093,8 +3044,9 @@ async fn verb_rollback_span_wraps_the_rollback_post_arm() {
 #[tokio::test]
 async fn object_delete_span_recorded_when_the_deleted_object_binds_a_verb() {
     require_js_runner!();
-    let st = crate::tests::http_tests::fresh_state_bound(crate::policy::ObjectBinding::AutoCreate);
+    let st = crate::tests::http_tests::fresh_state_bound(crate::policy::ObjectBinding::Strict);
     crate::bootstrap::bootstrap_js_runner(&st, js_runner_path().to_str().unwrap());
+    assert_eq!(put_plain(&st, "/v1/spansObjDel", r#"{"k":"v"}"#).await.0, StatusCode::CREATED);
     deploy_js(&st, "verb=spansObjDel:act&kind=action", "function invoke(i){ return i; }").await;
     assert_eq!(get(&st, "/v1/spansObjDel:act/code").await.0, StatusCode::OK);
 
@@ -3112,7 +3064,7 @@ async fn object_delete_span_recorded_when_the_deleted_object_binds_a_verb() {
 
 #[tokio::test]
 async fn object_delete_span_not_recorded_when_the_deleted_object_is_plain() {
-    let st = crate::tests::http_tests::fresh_state_bound(crate::policy::ObjectBinding::AutoCreate);
+    let st = crate::tests::http_tests::fresh_state_bound(crate::policy::ObjectBinding::Strict);
     assert_eq!(put_plain(&st, "/v1/spansObjDelPlain", r#"{"k":"v"}"#).await.0, StatusCode::CREATED);
 
     let (layer, _guard) = install_capture();
@@ -3300,11 +3252,8 @@ async fn mcp_call_tool_span_wraps_a_tool_call_and_never_leaks_arguments_or_resul
     assert_sentinel_absent_every_form(&haystack, RESULT_SENTINEL, "mcp tool result");
 }
 
-/// The MCP pin above never checks the PARENT
-/// of `restact.mcp.call_tool`, so D4's claim that it is a "child of
-/// http.server ONLY" (no intervening restact.auth span — auth records onto
-/// the mcp_call_tool span itself, per the M9 comment on
-/// `record_auth_success`) is unpinned.
+/// `restact.mcp.call_tool` is a child of `http.server`, and the facet's one
+/// `restact.auth` span (ADR-0188 D8) is a child of `restact.mcp.call_tool`.
 #[tokio::test]
 async fn mcp_call_tool_span_is_a_child_of_http_server_only() {
     require_js_runner!();
@@ -3340,15 +3289,16 @@ async fn mcp_call_tool_span_is_a_child_of_http_server_only() {
     assert_eq!(
         calls[0].parent,
         Some(servers[0].id),
-        "Minor 10: restact.mcp.call_tool must be a child of http.server ONLY — no intervening \
-         restact.auth span; http.server.id={}, call_tool.parent={:?}",
+        "restact.mcp.call_tool must be a child of http.server; http.server.id={}, call_tool.parent={:?}",
         servers[0].id,
         calls[0].parent
     );
-    assert!(
-        layer.spans_named("restact.auth").is_empty(),
-        "no separate restact.auth span should exist on the MCP path (auth records onto \
-         restact.mcp.call_tool itself); captured: {:?}",
+    let auths = layer.spans_named("restact.auth");
+    assert_eq!(auths.len(), 1, "one restact.auth span on the MCP path; captured: {:?}", layer.spans());
+    assert_eq!(
+        auths[0].parent,
+        Some(calls[0].id),
+        "restact.auth must be a child of restact.mcp.call_tool; captured: {:?}",
         layer.spans()
     );
 }
@@ -3930,8 +3880,8 @@ fn export_filter_admits_the_cluster_6_boot_lifecycle_and_auth_targets_via_consta
 /// general D6/D4 prefix exclusion for a `restact.guest.auth` target this
 /// cluster's own `auth: OIDC rejected token: {e}` site could have needed
 /// had rule 8 applied to it (the pin file's header table traces why it does
-/// not — `OidcError`'s `Display` never echoes claims/iss/aud/kid/token
-/// bytes), paired with the real `TARGET_AUTH` host sibling as a live
+/// not — `OidcError`'s `Display` never echoes claims/iss/aud/kid, and of
+/// the token at most one base64url signature character), paired with the real `TARGET_AUTH` host sibling as a live
 /// control (same shape as cluster 5's own
 /// `export_filter_rejects_the_guest_wasm_and_guest_targets_but_admits_their_
 /// host_sibling`).
@@ -3973,8 +3923,8 @@ fn export_filter_rejects_a_restact_guest_auth_target_but_admits_its_cluster_6_ho
 // precedent puts exactly this shape of caller-bytes-carrying audit line on
 // a `restact.guest.audit.*` target; this SUPERSEDES the pin file's own
 // original `TARGET_SECRETS_AUDIT` host-target judgment call), and
-// `TARGET_GUEST_BOOT` ("restact.guest.boot", rule 8: `bootstrap.rs`'s two
-// example-verb bootstrap-failure sites, whose `{e}` can carry
+// `TARGET_GUEST_BOOT` ("restact.guest.boot", rule 8: the seed apply's
+// prepare-phase failures, whose `{e}` can carry
 // `InvokeError::Guest`'s own interpreter-produced text). `TARGET_BOOT` is
 // REUSED (cluster 6 already probes it above; this cluster adds no new
 // admit-only probe for it beyond the paired-control uses below).
@@ -4082,8 +4032,8 @@ fn export_filter_rejects_the_cluster_7a_guest_audit_secrets_target_via_constant(
     );
 }
 
-/// Rule 8: `bootstrap.rs`'s two example-verb bootstrap-failure sites carry
-/// `InvokeError::Guest`'s own interpreter-produced text (the pin file's
+/// Rule 8: the seed apply's prepare-phase failure site (ADR-0193 D12) carries
+/// a guest's own interpreter- or validator-produced text (the pin file's
 /// header table traces and live-drives this for the JS example) and so
 /// must ride `restact.guest.boot`, excluded wholesale by the `restact.guest.`
 /// prefix -- re-confirmed here with the real `TARGET_BOOT` host sibling as

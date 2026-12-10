@@ -19,6 +19,7 @@
 # of a synthetic known-good manifest (built from the same glob), independent of the real manifest.
 set -u
 cd "$(dirname "$0")/../.." || exit 2
+. scripts/lib/mono.sh
 fail=0
 
 # Black-box scripts/*-test.sh that are NOT lane suites. Each needs a reason.
@@ -115,7 +116,7 @@ check_lanes() {
     lg="${line#*RESTACT_CONFORMANCE_LEGS=}"; lg="${lg%%[[:space:]]*}"; l="${line%%|*}"
     for s in $(tr ',' ' ' <<<"$lg"); do legs="$legs $s"; lanes_in="$lanes_in $s=$l"; done
   done <<<"$conf"
-  for s in inproc iso objbind; do case " $legs " in *" $s "*) ;; *) err "conformance leg '$s' is not covered" ;; esac; done
+  for s in inproc iso objbind strict; do case " $legs " in *" $s "*) ;; *) err "conformance leg '$s' is not covered" ;; esac; done
   li="$(tr ' ' '\n' <<<"$lanes_in" | sed -n 's/^inproc=//p' | sort -u)"
   lo="$(tr ' ' '\n' <<<"$lanes_in" | sed -n 's/^iso=//p' | sort -u)"
   { [ -n "$li" ] && [ -n "$lo" ] && [ "$li" != "$lo" ]; } || err "conformance inproc (lane '$li') and iso (lane '$lo') must be in DIFFERENT lanes"
@@ -161,7 +162,7 @@ good="$T/good.txt"
   echo "warmup|cli-variants|RESTACT_CLI_TEST_ONLY=build-variants ./scripts/cli-test.sh"
   echo "warmup|settle|cargo build -p restactd"
   echo "A|conformance-iso|RESTACT_CONFORMANCE_LEGS=iso,objbind ./scripts/conformance-test.sh"
-  echo "B|conformance-inproc|RESTACT_CONFORMANCE_LEGS=inproc ./scripts/conformance-test.sh"
+  echo "B|conformance-inproc|RESTACT_CONFORMANCE_LEGS=inproc,strict ./scripts/conformance-test.sh"
   echo "C|cli-test|RESTACT_CLI_TEST_NO_BUILD=1 ./scripts/cli-test.sh"
   echo "C|mcp?mcp|make mcp-black-box"
   for s in $(suites); do
@@ -249,19 +250,21 @@ runner "an entry no lane runner serves is NOT RUN -> non-zero (warmup fine)" fai
 runner "lane entries see RESTACT_GUESTS_PREBUILT=1" pass $'warmup|w|test "$RESTACT_GUESTS_PREBUILT" = 1\nA|a|test "$RESTACT_GUESTS_PREBUILT" = 1' "a PASS" RESTACT_LANES=3
 runner "serial entries see RESTACT_GUESTS_PREBUILT=1" pass $'A|a|test "$RESTACT_GUESTS_PREBUILT" = 1' "a PASS" RESTACT_LANES=1 RESTACT_GUESTS_PREBUILT=
 # A suite that leaks a background child holding stdout must not stall serial mode past its own exit.
-t0=$SECONDS
+t0=$(mono_s)
 runner "a leaked stdout holder does not stall serial mode" pass $'A|leak|sleep 12 & echo done' "leak PASS" RESTACT_LANES=1
-[ $((SECONDS - t0)) -lt 8 ] || { echo "FAIL runner: serial run took $((SECONDS - t0))s with a leaked sleep 12 (want < 8)"; fail=1; }
+took=$(($(mono_s) - t0))
+[ "$took" -lt 8 ] || { echo "FAIL runner: serial run took ${took}s with a leaked sleep 12 (want < 8)"; fail=1; }
 # A restactd the entry leaks (an isolating host is non-dumpable, so no port lookup finds it) is reaped by process group;
 # one outside the entry's group is left alone.
 if command -v setsid >/dev/null 2>&1 && setsid --wait true >/dev/null 2>&1; then
   . scripts/lib/test-host.sh
-  mkdir -p "$T/bin"; cp "$(command -v sleep)" "$T/bin/restactd"
+  # A copy of bash blocked on a FIFO, not of sleep: a multi-call coreutils refuses to run under another name.
+  mkdir -p "$T/bin"; cp "$(command -v bash)" "$T/bin/restactd"; mkfifo "$T/hold"
   rm -f "$T/leak.pid"
-  "$T/bin/restactd" 60 & outside=$!
+  "$T/bin/restactd" -c 'read -t 60 <>"$0"' "$T/hold" & outside=$!
   # The entry returns only once its child has exec'd: until then the child's name is the shell's, which the reap,
   # matching on the name, rightly passes over.
-  runner "a leaked restactd in the entry's group is reaped" pass "A|leak|\"$T/bin/restactd\" 60 & c=\$!; echo \$c >\"$T/leak.pid\"; for i in \$(seq 200); do [ \"\$(ps -o comm= -p \$c)\" = restactd ] && break; sleep 0.05; done" "leak PASS" RESTACT_LANES=1
+  runner "a leaked restactd in the entry's group is reaped" pass "A|leak|\"$T/bin/restactd\" -c 'read -t 60 <>\"\$0\"' \"$T/hold\" & c=\$!; echo \$c >\"$T/leak.pid\"; for i in \$(seq 200); do [ \"\$(ps -o comm= -p \$c)\" = restactd ] && break; sleep 0.05; done" "leak PASS" RESTACT_LANES=1
   # the reap line is in the entry's own log, not the console tail (which stops 0.6 s after the entry)
   if grep -q 'reaping leaked restactd' "$T/rt/lanes/A/leak.log" 2>/dev/null; then echo "ok   runner: the reap is logged in the entry's log"; else echo "FAIL runner: no reap line in the entry's log"; fail=1; fi
   leaked="$(cat "$T/leak.pid" 2>/dev/null)"
@@ -274,6 +277,62 @@ if command -v timeout >/dev/null 2>&1 || command -v gtimeout >/dev/null 2>&1; th
   if grep -q '^\[A\] slow FAIL(rc=124) .*(memory: memory.max=' "$T/out.txt"; then echo "ok   runner: a cut entry's line carries the memory counters"
   else echo "FAIL runner: a cut entry's line lacks the memory counters"; fail=1; fi
 else echo "skip runner: timeout case (no timeout or gtimeout binary here)"; fi
+
+# --- the replay of a failed suite is capped (restactd#2022): first 200 and last 2000 lines, a marker, the log on disk whole ---
+# Not grep -c on the console text: the lines are exact so "line-1" never matches "line-1000".
+runner "a failed suite with a huge log still exits non-zero" fail 'A|bad|seq -f line-%g 1 10000; exit 1' 'FAIL\(rc=1\)' RESTACT_LANES=3
+total="$(wc -l <"$T/rt/lanes/A/bad.log")"
+elided=$((total - 2200))
+has_line() { grep -qx -- "$1" "$T/out.txt"; }
+cap_ok=1
+for n in 1 200; do has_line "line-$n" || { echo "FAIL replay: line-$n (inside the first 200) is missing"; cap_ok=0; }; done
+for n in 201 5000 7990; do has_line "line-$n" && { echo "FAIL replay: line-$n (the elided middle) was printed"; cap_ok=0; }; done
+for n in 8500 10000; do has_line "line-$n" || { echo "FAIL replay: line-$n (inside the last 2000) is missing"; cap_ok=0; }; done
+# the tail starts exactly 2000 lines from the end of the log (its last line is the memory line, so line-N is log line N)
+first_tail=$((total - 1999))
+has_line "line-$first_tail" || { echo "FAIL replay: line-$first_tail (the first line of the tail) is missing"; cap_ok=0; }
+has_line "line-$((first_tail - 1))" && { echo "FAIL replay: line-$((first_tail - 1)) (one before the tail) was printed"; cap_ok=0; }
+[ "$cap_ok" = 1 ] && echo "ok   replay: first 200 and last 2000 lines, not the middle" || fail=1
+marker() { echo "lanes.sh: $1 line(s) elided from the replay of $2; the full log is in the lane directory, and in the suite-lanes artifact when the step fails"; }
+if grep -qxF "$(marker "$elided" bad)" "$T/out.txt"; then echo "ok   replay: the marker names the elided count, the lane directory and the suite-lanes artifact"
+else echo "FAIL replay: no marker '$(marker "$elided" bad)'"; grep -n 'elided' "$T/out.txt" | head -3; fail=1; fi
+if [ "$(grep -cx 'line-[0-9]*' "$T/rt/lanes/A/bad.log")" = 10000 ] && grep -qx 'line-5000' "$T/rt/lanes/A/bad.log"; then echo "ok   replay: the log on disk is complete"
+else echo "FAIL replay: the log on disk lost lines"; fail=1; fi
+runner "a failed suite under the cap replays whole" fail 'A|small|seq -f line-%g 1 150; exit 1' 'FAIL\(rc=1\)' RESTACT_LANES=3
+cap_ok=1
+for n in 1 75 150; do has_line "line-$n" || { echo "FAIL small replay: line-$n is missing"; cap_ok=0; }; done
+grep -q 'lines elided' "$T/out.txt" && { echo "FAIL small replay: a marker on a log under the cap"; cap_ok=0; }
+[ "$cap_ok" = 1 ] && echo "ok   replay: a log under the cap has no marker" || fail=1
+# exactly head + tail lines (a green entry: no memory line) replays whole; one more line elides exactly one
+runner "a suite log of exactly 2200 lines replays whole" pass 'A|edge|seq -f line-%g 1 2200' 'edge PASS' RESTACT_LANES=3
+cap_ok=1
+[ "$(wc -l <"$T/rt/lanes/A/edge.log")" = 2200 ] || { echo "FAIL edge: the log is not 2200 lines"; cap_ok=0; }
+for n in 1 200 201 1100 2200; do has_line "line-$n" || { echo "FAIL edge: line-$n is missing from a log at the cap"; cap_ok=0; }; done
+grep -q 'elided' "$T/out.txt" && { echo "FAIL edge: a marker on a log of exactly 2200 lines"; cap_ok=0; }
+[ "$cap_ok" = 1 ] && echo "ok   replay: a log of exactly 2200 lines has no marker" || fail=1
+runner "a suite log of 2201 lines elides exactly one" pass 'A|over|seq -f line-%g 1 2201' 'over PASS' RESTACT_LANES=3
+cap_ok=1
+for n in 1 200 202 2201; do has_line "line-$n" || { echo "FAIL over: line-$n is missing"; cap_ok=0; }; done
+has_line "line-201" && { echo "FAIL over: line-201 (the elided line) was printed"; cap_ok=0; }
+grep -qxF "$(marker 1 over)" "$T/out.txt" || { echo "FAIL over: no marker '$(marker 1 over)'"; cap_ok=0; }
+[ "$cap_ok" = 1 ] && echo "ok   replay: one line over the cap elides exactly one" || fail=1
+
+# --- the summary shows steal, never cgroup throttling: a hosted VM has no quota ---
+# The entry rewrites the fake counters, so the delta over its run is known: steal 100 of 1000 jiffies.
+mkdir -p "$T/vm/proc" "$T/vm/nocg" "$T/vm/cg"
+printf 'usage_usec 168246236482\nuser_usec 138661846486\nsystem_usec 29584389996\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\n' >"$T/vm/nocg/cpu.stat"
+echo 'cpu  500 0 100 300 50 0 50 0' >"$T/vm/proc/stat"
+runner "the summary column shows steal" pass "A|vm|echo 'cpu  900 0 200 600 100 0 100 100' >\"$T/vm/proc/stat\"" 'vm PASS' \
+  RESTACT_LANES=3 CPU_PROBE_PROC="$T/vm/proc" CPU_PROBE_CGROUP="$T/vm/nocg" GITHUB_STEP_SUMMARY="$T/vm/summary.md"
+if grep -qE '^\| lane \| suite \| result \| wall \| .*steal' "$T/vm/summary.md" && grep -qE '^\| A \| vm \| PASS \| [0-9.]+m \| .*steal 10\.0%' "$T/vm/summary.md"; then echo "ok   summary: steal column with the entry's delta"
+else echo "FAIL summary: no steal column or value (want 'steal 10.0%' in the vm row)"; cat "$T/vm/summary.md" 2>/dev/null | head -12; fail=1; fi
+if grep -qiE 'throttl|periods' "$T/vm/summary.md" || grep -qE 'throttled' "$T/out.txt"; then echo "FAIL summary: a VM row reports cgroup throttling"; fail=1; else echo "ok   summary: no cgroup throttling claimed on a VM"; fi
+# Even a cgroup that carries a quota and moves its counters is not read: the row shows steal.
+echo 'cpu  500 0 100 300 50 0 50 0' >"$T/vm/proc/stat"
+printf 'nr_periods 10\nnr_throttled 0\nthrottled_usec 0\n' >"$T/vm/cg/cpu.stat"; echo '50000 100000' >"$T/vm/cg/cpu.max"
+runner "a cgroup quota is ignored: steal, not throttling" pass "A|thr|echo 'cpu  900 0 200 600 100 0 100 100' >\"$T/vm/proc/stat\"; printf 'nr_periods 20\\nnr_throttled 4\\nthrottled_usec 2000000\\n' >\"$T/vm/cg/cpu.stat\"" 'thr PASS .*cpu steal 10\.0%' \
+  RESTACT_LANES=3 CPU_PROBE_PROC="$T/vm/proc" CPU_PROBE_CGROUP="$T/vm/cg" GITHUB_STEP_SUMMARY="$T/vm/summary2.md"
+grep -qE '^\| A \| thr \| PASS \| [0-9.]+m \| steal 10\.0%' "$T/vm/summary2.md" && ! grep -qiE 'throttl|periods' "$T/vm/summary2.md" "$T/out.txt" && echo "ok   summary: a cgroup quota row shows steal only" || { echo "FAIL summary: a cgroup quota row"; cat "$T/vm/summary2.md" 2>/dev/null | head; fail=1; }
 
 # --- no lane suite builds a guest outside the guests_prebuilt guard (restact#1234) ---
 scripts/ci/check-guests-prebuilt.sh || { echo "FAIL guests-prebuilt static check"; fail=1; }

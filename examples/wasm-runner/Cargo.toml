@@ -9,13 +9,13 @@ description = "Trusted wasm runner pair: compiles a verb to a Pulley artifact an
 
 [dependencies]
 # Cargo features are part of an artifact's compatibility; wasm-runner.json lists both sets and a unit test holds them to this table.
-wasmtime = { version = "=50.0.3", default-features = false, features = ["runtime", "component-model", "pulley", "std", "custom-virtual-memory"] }
+wasmtime = { version = "=51.0.1", default-features = false, features = ["runtime", "component-model", "pulley", "std", "custom-virtual-memory"] }
 # The names validator needs `Validator` and `WasmFeatures`, which must not arrive only through unification with wasmtime's copy.
-wasmparser = { version = "=0.261.0", default-features = false, features = ["std", "component-model", "validate", "features"] }
+wasmparser = { version = "=0.263.0", default-features = false, features = ["std", "component-model", "validate", "features"] }
 sha2 = { version = "0.11", default-features = false }
 wit-bindgen = "0.63"
 # Wasmtime's own translation and instance layout, so the pool-parity check cannot drift from it.
-wasmtime-environ = { version = "=50.0.3", default-features = false, features = ["std", "component-model", "compile"], optional = true }
+wasmtime-environ = { version = "=51.0.1", default-features = false, features = ["std", "component-model", "compile"], optional = true }
 
 [dev-dependencies]
 serde_json = "1"

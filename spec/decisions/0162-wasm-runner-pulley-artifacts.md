@@ -11,7 +11,7 @@ summary: >-
 **Status.** Accepted 2026-11-11; proposed 2026-11-10. Nathan Byrd's answers for restact-js on
 restactd#1262, posted 2026-11-11, decided M1 and Q1 to Q5 (see Questions decided). **Feature
 token:** none; restactd serves nothing new. **Driven by:** restactd#1262 and the spike in
-restactd#1257; stackumi/restact-js#27, which runs uploaded components through the pinned runner;
+restactd#1257; restact/restact-js#27, which runs uploaded components through the pinned runner;
 Chris Byrd's ruling of 2026-11-10 that this ships before the public release and that the `unsafe`
 deserialize gets a security review. **Amends:** none. It applies the order of ADR-0119 (verify, then
 deserialize) and its counted-allow guard, ADR-0024's runner frame and ADR-0147's runner-code rule,
@@ -23,6 +23,8 @@ Byrd in restactd#1502). **Amended** on 2026-11-17: D1, D2, D3, D6, D7 and the ho
 for frame mode `0x03`, in which the runtime build runs an HTTP verb (ADR-0161), with the Alternatives,
 Consequences and Residual risk that depend on them (requested by Nathan Byrd in restactd#1494 and
 restactd#1498; approved by Christopher Byrd, 2026-11-17).
+
+**Amended** on 2026-12-01: Consequences, and the host contract's H6 in the reference page, state what the runner reads during a run. It reads no clock, so on a host that cannot preempt it fuel is the only bound. Fuel is charged after a bulk memory or table operation, `memory.grow` is charged one fuel per page while it zeroes its new region, and instantiating a memory is charged nothing, so a frame runs zeroing the inner memory cap and then one operation between fuel checks. The Consequences give its measured time on each host. No decision changes.
 
 **Amended** on 2026-11-17: D1, D2, D6, D7 and the host contract's H5 and H11, with H18 and H19 new,
 so a host keeps one fuel budget for a composition tree. H19: a host may advertise `maxComputeUnits` only
@@ -457,6 +459,13 @@ says so.
   world (for example a webhook interface) is not picked up on its own: it needs a line in that world,
   a forwarder in `forward.rs`, a link in `run.rs`, and a vector verdict, or a verb using it passes
   VALIDATE and traps at RUN.
+- The wasm-runner reads no clock during a run, and fuel exhaustion is a trap. A host that cannot preempt
+  it stops a run only by the fuel cap. Wasmtime charges a bulk memory or table operation after it runs,
+  and `memory.grow` one fuel per 64 KiB page while it zeroes its new region, and it charges instantiating a
+  memory nothing, so a frame runs beyond its fuel by zeroing the inner memory cap (512 MiB) once and then one
+  bulk operation. That host sizes its platform CPU limit for it (H6). On the release pair zeroing 512 MiB takes
+  66 ms natively, 76 ms on Node and 69 ms on workerd, and zeroing it then copying it takes 104, 119 and 111 ms;
+  a fill or copy of the cap is charged about 5.4e8 fuel (`calibration/results.json` `bulk_ops`).
 
 ## Channel reach
 
@@ -505,8 +514,8 @@ Host-side and channel-neutral for restactd:
 ## References
 
 - restactd#1262, restactd#1257, restactd#1238, restactd#1494, restactd#1498, restactd#1484, restactd#1503,
-  stackumi/restact-js#27, stackumi/restact-js#2 (its ADR 0002), restact-js ADR 0003 and ADR 0011 section 4,
-  stackumi/restact#142 and #145
+  restact/restact-js#27, restact/restact-js#2 (its ADR 0002), restact-js ADR 0003 and ADR 0011 section 4,
+  restact/restact#142 and #145
 - ADR-0024, ADR-0082, ADR-0119, ADR-0147, ADR-0154, ADR-0161 (D3, D6, D8, D9, D11, D16, D23, D24)
 - The draft's §languages and Security Considerations
 - Wasmtime stability tiers and security policy (docs.wasmtime.dev)

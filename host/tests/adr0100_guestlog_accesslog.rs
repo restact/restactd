@@ -28,7 +28,7 @@
 //! UNLESS `RESTACT_REQUIRE_JS=1` is set (fix round 3, item 10 — the same
 //! convention `http_tests.rs`'s `require_js_or_skip` and `process_exec.rs`'s
 //! `require_llm_test_artifacts_or_skip` use for the ADR-0095 conformance
-//! tests, and the CI `suites` job's dedicated step for this file sets it), in
+//! tests, and CI's `suites-host` job sets it for the whole run), in
 //! which case a missing runner is a HARD FAILURE naming the artifact — a
 //! broken runner build must never look like a passing (silently-skipped)
 //! leg.
@@ -153,6 +153,8 @@ macro_rules! require_js_runner {
 
 #[path = "support/bound_port.rs"]
 mod bound_port;
+#[path = "common/shared_compile_cache.rs"]
+mod shared_compile_cache;
 use bound_port::wait_for_bound_port;
 
 struct HostProc {
@@ -188,6 +190,7 @@ impl HostProc {
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
+        let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
         let mut child = cmd.spawn().expect("spawn restactd");
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
@@ -234,6 +237,7 @@ impl HostProc {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+        warm.warmed(&String::from_utf8_lossy(&stdout_log.lock().expect("log mutex")));
         Self { child, base, log, _data: data }
     }
 

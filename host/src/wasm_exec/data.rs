@@ -206,6 +206,15 @@ impl WasmtimeExecutor {
         self.ctx.object_directly_readable_checked(path, principal)
     }
 
+    /// See [`ExecCtx::object_write_allowed_checked`].
+    pub(crate) fn object_write_allowed_checked(
+        &self,
+        path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<bool, InvokeError> {
+        self.ctx.object_write_allowed_checked(path, principal)
+    }
+
     /// The `readers:<path>` resolver entry (ADR-0108 D7); see `ExecCtx::readers_can_read`.
     pub fn readers_can_read(&self, path: &str, principal: &Principal) -> bool {
         self.ctx.readers_can_read(path, principal)
@@ -269,71 +278,14 @@ impl WasmtimeExecutor {
         }
         // NOTE: per-tenant quota metering for client data-plane writes is applied
         // at the HTTP layer (`data_plane_op`), NOT here — host-initiated seeding
-        // (`bootstrap_docs`) calls this method directly and must not consume a
-        // tenant's quota (review H-sec3 + the bootstrap-quota regression).
+        // (`seed.rs`) calls this method directly and must not consume a
+        // tenant's quota.
         // ADR-0100 D4: `restact.store.op` is minted inside the SHARED core
         // `write_object_props_pre` (below), not here — that core also backs the
         // verb-tier `object.set-at`/`object.set-at-if`, so wiring it there covers
         // both callers with one site instead of two.
         self.ctx
             .write_object_props_as(object_path, principal, incoming, &removals, false, pre.map(WritePrecondition::Http), origin, 0)
-    }
-
-    /// Create bare object `object_path` for `principal` while the CALLER holds the
-    /// object's write lock (the lock is not reentrant, so [`Self::object_put`] cannot
-    /// be used there). The same write core as `object_put`, with the gates, ownership
-    /// and provenance it applies; no lifecycle hook fires. Returns whether the object
-    /// was newly created. The caller fires [`Self::object_fire_created`] after it
-    /// releases the lock, and may undo a creation with [`Self::object_discard_created`].
-    pub fn object_create_held(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-    ) -> std::result::Result<bool, InvokeError> {
-        self.object_create_held_origin(object_path, principal, CreateOrigin::REQUEST)
-    }
-
-    /// [`Self::object_create_held`] with the request's operator-exemption status.
-    pub fn object_create_held_origin(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-        origin: CreateOrigin,
-    ) -> std::result::Result<bool, InvokeError> {
-        refuse_over_cap(object_path)?;
-        if !is_addressable_object_path(object_path) {
-            return Err(InvokeError::Forbidden(
-                "object path is empty or uses the reserved '@' namespace".into(),
-            ));
-        }
-        let actor = crate::delegation::request_actor();
-        self.ctx
-            .write_object_props_held(object_path, principal, &BTreeMap::new(), &BTreeSet::new(), false, None, actor.as_deref(), origin, 0, false)
-            .map(|(created, _)| created)
-    }
-
-    /// The lifecycle reaction of a creation made by [`Self::object_create_held`], fired
-    /// once the object's lock is released.
-    pub fn object_fire_created(&self, object_path: &str, principal: &Principal) {
-        fire_write_hook(&self.ctx, object_path, true, principal);
-    }
-
-    /// The bus event of a creation made by [`Self::object_create_held`], recorded by the caller inside its
-    /// critical section once the work the object was created for committed (ADR-0156): a failed deploy
-    /// discards the object without an `onDelete`, so a publish at creation would leave a phantom `onCreate`.
-    pub fn object_publish_created(&self, object_path: &str, principal: &Principal) {
-        publish_write_event(&self.ctx, object_path, true, principal.subject.as_deref());
-    }
-
-    /// Remove an object that [`Self::object_create_held`] just created, when the work
-    /// it was created for failed. The caller still holds the object's lock.
-    pub fn object_discard_created(&self, object_path: &str) {
-        if let Err(e) = self.ctx.store.delete_attrs(object_path) {
-            tracing::error!(
-                target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                "could not remove the object created for a failed deploy: {e}"
-            );
-        }
     }
 
     /// `object.set-at-if` (ADR-0061, feature `object-cas`) reached from OUTSIDE
@@ -603,8 +555,7 @@ impl WasmtimeExecutor {
     /// object, under a coupled object-binding mode, takes the same object lock
     /// (`management.rs`, before its verb key), so a deploy and this delete serialize: the
     /// definition is either listed here, or the deploy sees the object gone and is
-    /// refused (strict) or creates the object afresh in the same critical section
-    /// (auto-create). Under `implicit` binding a deploy takes no object lock, since it
+    /// refused (strict). Under `implicit` binding a deploy takes no object lock, since it
     /// needs no object.
     pub fn object_delete(
         &self,
@@ -1389,6 +1340,13 @@ impl ExecCtx {
         max_ancestor_reads: usize,
         deadline: Option<std::time::Instant>,
     ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenError> {
+        // A verb's query prefix follows the listing grammar; any other prefix is an empty page, before the
+        // token is opened or any store read. Only the query plane is checked: the listing handler refuses a bad
+        // prefix itself, and other callers (`RouteContext::query_objects`, egress, the demo) reach this on the
+        // listing plane without that check.
+        if plane == TokenPlane::Query && crate::object_list::prefix_refusal(prefix).is_some() {
+            return Ok((Vec::new(), None));
+        }
         // One memo for the whole scan: rows under a shared prefix share an ancestor read while it is still
         // fresh for the record they judge (see `AncestorMemo`).
         let _memo = AncestorMemoScope::open();
@@ -1407,20 +1365,41 @@ impl ExecCtx {
         // is ordered as ABSENT unless EVERY declaration of it is instance-scoped and has a
         // read ACL that STATICALLY admits this caller (`shared` state is never part of an
         // instance representation; a hidden, or row-dependent `owner`/`prop:` ACL needs the
-        // row). Absent means the scan falls back to path order, and `orderValue` is the path, never the value.
+        // row). Otherwise each row is placed by what this caller may read on it (`query_objects_placed`),
+        // on every store: a row the filter hid the column from orders as absent, with order-value `text("")`.
         if order_by.is_some_and(is_reserved_property) {
             return Ok((Vec::new(), None));
         }
+        // One registry read feeds both decisions, so a redeploy cannot split them.
+        // Only declarations that can cover a row under the prefix decide the ordering: another subtree's
+        // declaration must not move this query onto the scan that examines the whole prefix.
+        let decls = order_by.map(|col| self.registry.declarations_named_under(col, prefix)).unwrap_or_default();
         // ADR-0087 D4: while a mount is configured, `value` never orders a page (a slot's
         // pre-mount value would rank its row).
-        let order_by = order_by.filter(|col| {
-            !(*col == "value" && self.secrets_mount_pattern.is_some())
-                && self
-                    .registry
-                    .declarations_named(col)
-                    .iter()
-                    .all(|d| d.statically_admits_member_read(principal))
+        let mount_value = order_by == Some("value") && self.secrets_mount_pattern.is_some();
+        // A row is judged by the declaration that covers its own path, so a denying declaration elsewhere
+        // hides nothing from an uncovered row: `text("")` is reported per row, where the filter hid the column.
+        if let Some(col) = order_by {
+            let admitted = !mount_value && decls.iter().all(|d| d.statically_admits_member_read(principal));
+            if !admitted {
+                let identity = QueryIdentity {
+                    prefix,
+                    order_by: Some(col),
+                    descending,
+                    predicate,
+                    subject: principal.subject.as_deref(),
+                    placed: Some(crate::page_token::caller_digest(principal)),
+                };
+                return self.query_objects_placed(
+                    plane, &identity, col, limit, token, principal, max_scan, max_ancestor_reads, deadline, reads_at_start,
+                );
+            }
+        }
+        let hidden_col = order_by.filter(|_| {
+            !mount_value && !decls.is_empty() && decls.iter().all(|d| d.statically_denies_member_read(principal))
         });
+        let order_by =
+            order_by.filter(|_| !mount_value && decls.iter().all(|d| d.statically_admits_member_read(principal)));
         // ADR-0071 A3/A5: the token is bound to the EFFECTIVE ordering and this caller. A token
         // not issued for exactly this query is refused before any store read.
         let identity = QueryIdentity {
@@ -1429,6 +1408,7 @@ impl ExecCtx {
             descending,
             predicate,
             subject: principal.subject.as_deref(),
+            placed: None,
         };
         let cursor = match token {
             Some(t) => Some(self.page_token_key.open(plane, &identity, t)?),
@@ -1566,6 +1546,8 @@ impl ExecCtx {
                 if order_by.is_some_and(|col| row.attrs.contains_key(col) && !readable.contains_key(col)) {
                     return Err(PageTokenError::StoreUnavailable);
                 }
+                // Under path order the cursor carries no order value, so the reported one is free to be absent.
+                let order_value = if hidden_col.is_some_and(|col| !readable.contains_key(col)) { String::new() } else { order_value };
                 out.push(crate::store::QueryObject {
                     path: row.path.clone(),
                     readable,
@@ -1618,6 +1600,160 @@ impl ExecCtx {
         } else {
             Ok((out, None))
         }
+    }
+
+    /// A query ordered by `col` where this caller's read of `col` depends on the row (an owner or `prop:`
+    /// ACL, declarations that differ, a mount slot). A row the caller may read orders on its stored value;
+    /// any other orders as absent, with order-value `text("")`, so a hidden row's place is its path's alone.
+    /// Descending reverses the whole order, the path tie-break included.
+    ///
+    /// The first row of the order can be any row, so the prefix is examined in path order and only the
+    /// page's window is kept. Past the scan or ancestor-read bound there is no honest short page (a
+    /// cursor into an order not yet seen), so the call fails `ScanBound` instead of ending a page early.
+    /// The token carries the effective key only, never a stored value the caller may not read.
+    #[allow(clippy::too_many_arguments)]
+    fn query_objects_placed(
+        &self,
+        plane: TokenPlane,
+        identity: &QueryIdentity<'_>,
+        col: &str,
+        limit: usize,
+        token: Option<&str>,
+        principal: &Principal,
+        max_scan: usize,
+        max_ancestor_reads: usize,
+        deadline: Option<std::time::Instant>,
+        reads_at_start: usize,
+    ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenError> {
+        type Key = (u8, String, String);
+        let after: Option<Key> = match token {
+            Some(t) => {
+                let c = self.page_token_key.open(plane, identity, t)?;
+                Some((c.rank, c.order_value, c.path))
+            }
+            None => None,
+        };
+        let descending = identity.descending;
+        let cmp = |a: &Key, b: &Key| {
+            let o = crate::store::cmp_keys(a, b);
+            if descending {
+                o.reverse()
+            } else {
+                o
+            }
+        };
+        let want = if limit == 0 { usize::MAX } else { limit + 1 };
+        let pred = identity.predicate.map(|(k, v)| crate::store::PredMatcher::new(k, v));
+        let mut window: Vec<(Key, crate::store::QueryObject)> = Vec::new();
+        let mut cur: Option<crate::store::Cursor> = None;
+        let mut scanned = 0usize;
+        loop {
+            wall_check(deadline).map_err(|_| PageTokenError::DeadlinePassed)?;
+            let q = crate::store::Query {
+                prefix: identity.prefix.to_string(),
+                order_by: None,
+                descending: false,
+                predicate: None,
+                limit: 256,
+                cursor: cur.clone(),
+                deadline,
+            };
+            let (rows, next) = {
+                let span = crate::telemetry::facade::store_op_span(self.store.backend_tag(), "list");
+                let _entered = span.enter();
+                let op_start = std::time::Instant::now();
+                let result = self.store.query(&q);
+                crate::telemetry::facade::record_store_op_duration(
+                    self.store.backend_tag(),
+                    "list",
+                    result.is_ok(),
+                    op_start.elapsed().as_secs_f64(),
+                );
+                match result {
+                    Ok(r) => r,
+                    Err(e) => {
+                        wall_check(deadline).map_err(|_| PageTokenError::DeadlinePassed)?;
+                        tracing::error!(
+                            target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                            "{} store_error plane=placed err={e}",
+                            crate::telemetry::facade::LOG_QUERY,
+                        );
+                        return Err(PageTokenError::StoreUnavailable);
+                    }
+                }
+            };
+            ancestor_memo_clear();
+            if rows.is_empty() {
+                break;
+            }
+            for row in &rows {
+                wall_check(deadline).map_err(|_| PageTokenError::DeadlinePassed)?;
+                if scanned >= max_scan
+                    || (scanned > 0 && ancestor_memo_misses().saturating_sub(reads_at_start) >= max_ancestor_reads)
+                {
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                        "{} scan_bound_hit plane={} scanned={scanned}",
+                        crate::telemetry::facade::LOG_QUERY,
+                        match plane {
+                            TokenPlane::Listing => "listing",
+                            TokenPlane::Query => "query",
+                        }
+                    );
+                    return Err(PageTokenError::ScanBound);
+                }
+                scanned += 1;
+                if !is_addressable_object_path(&row.path) {
+                    continue;
+                }
+                let Ok(Some((readable, holders))) = self.read_object_from_attrs_held(&row.path, &row.attrs, principal)
+                else {
+                    continue;
+                };
+                if readable.is_empty() && row.attrs.str_of("$owner") != Some(principal.label()) {
+                    continue;
+                }
+                if pred.as_ref().is_some_and(|p| !p.matches(&readable)) {
+                    continue;
+                }
+                observe_read(&row.path);
+                holders.iter().for_each(|h| observe_read(h));
+                // The stored value, not an inherited or shown one; a row whose column the caller may not
+                // read is absent.
+                let (order_rank, order_value) = if readable.contains_key(col) {
+                    crate::store::order_key(row.attrs.get(col))
+                } else {
+                    (1, String::new())
+                };
+                let key: Key = (order_rank, order_value.clone(), row.path.clone());
+                if after.as_ref().is_some_and(|a| cmp(&key, a) != std::cmp::Ordering::Greater) {
+                    continue;
+                }
+                window.push((key, crate::store::QueryObject { path: row.path.clone(), readable, order_value, order_rank }));
+                if want != usize::MAX && window.len() >= want.saturating_mul(2) {
+                    window.sort_by(|a, b| cmp(&a.0, &b.0));
+                    window.truncate(want);
+                }
+            }
+            if next.is_none() {
+                break;
+            }
+            cur = next;
+        }
+        window.sort_by(|a, b| cmp(&a.0, &b.0));
+        let mut out: Vec<crate::store::QueryObject> = window.into_iter().map(|(_, o)| o).collect();
+        if limit > 0 && out.len() > limit {
+            out.truncate(limit);
+            let next_cur = out
+                .last()
+                .map(|last| {
+                    let pos = crate::store::Cursor::with_rank(last.order_value.clone(), last.path.clone(), last.order_rank);
+                    self.page_token_key.seal(plane, identity, &pos)
+                })
+                .transpose()?;
+            return Ok((out, next_cur));
+        }
+        Ok((out, None))
     }
 
     /// Read a bare object's instance-scoped representation as a name→value map,
@@ -1950,19 +2086,18 @@ impl ExecCtx {
         // value-less `PUT {}` included, which would otherwise leave an
         // `$owner`-only slot inheriting the workspace grant (editors could
         // read its metadata and substitute its value). A creating write
-        // carrying its OWN `$policy` stands. Stamped here, UNDER the lock and
-        // BEFORE the gates below, so creation-admission (self-anchoring) and
-        // the manage-tightening gate see exactly what the mediated
-        // value-bearing create (`secret_mount_put`) presents.
+        // carrying its OWN `$policy` stands only when owner-only (refused below). Stamped
+        // here, UNDER the lock and BEFORE the gates below, so creation-admission
+        // (self-anchoring) and the manage-tightening gate see exactly what the
+        // mediated value-bearing create (`secret_mount_put`) presents.
         let mut incoming = incoming.clone();
         let mut removals = removals.clone();
         // "Creation" here is `$owner` absent — the SAME test as
         // `check_creation_gate` and `secret_mount_put` — NOT `fresh.is_empty()`
         // (`was_created`, kept for the lifecycle hook): an ownerless object
         // holding other attributes would otherwise be claimed unstamped.
-        let birth_stamped = !fresh.contains_key("$owner")
-            && !incoming.contains_key("$policy")
-            && self.is_secret_mount_path(object_path);
+        let mount_birth = !fresh.contains_key("$owner") && self.is_secret_mount_path(object_path);
+        let birth_stamped = mount_birth && !incoming.contains_key("$policy");
         if birth_stamped {
             incoming.insert("$policy".to_string(), serde_json::Value::from(crate::secrets::birth_policy_json()));
         }
@@ -2072,6 +2207,13 @@ impl ExecCtx {
                 code: e.code.to_string(),
                 detail: e.detail,
             });
+        }
+        // ADR-0087 R1 (2026-11-29 amendment): a reference is born owner-only. `mount_birth` was read
+        // under this lock; `free_path_answer` gives a non-reader the same answer.
+        if mount_birth {
+            if let Some(detail) = crate::secrets::birth_policy_refusal(incoming.str_of("$policy")) {
+                return Err(InvokeError::BadRequest(detail));
+            }
         }
         // ADR-0127 D4: removing `$policy` leaves the object without a policy of its own, which
         // some paths never allow. Decided after the authority decision, on the path.
@@ -2215,6 +2357,9 @@ impl ExecCtx {
         if incoming.keys().chain(removals.iter()).any(|k| k.contains('\0')) {
             return Err(InvokeError::Refused { code: "invalid-input".into(), detail: "a property name contains U+0000, which is not allowed".into() });
         }
+        if incoming.keys().chain(removals.iter()).any(|k| k == crate::canonical_json::RAW_VALUE_KEY) {
+            return Err(InvokeError::Refused { code: "invalid-input".into(), detail: format!("the property name \"{}\" is reserved", crate::canonical_json::RAW_VALUE_KEY) });
+        }
         // ADR-0136 D2/D6: every writer's values pass the number rule here, and a `$` member stays a string.
         let incoming = incoming
             .into_iter()
@@ -2279,8 +2424,8 @@ impl ExecCtx {
     /// The stateless refusals every binary write meets before any store access, shared by the
     /// data-plane PUT, the embedding API and the verbs' `set-bytes` / `set-bytes-at` (#227): an
     /// unaddressable path, a secrets-mount path, a control character in the type, a type that is
-    /// not one media type, and a value over `RESTACT_MAX_BLOB_BYTES`. Returns the type to store
-    /// (the empty type is `application/octet-stream`).
+    /// not one ASCII media type, and a value over `RESTACT_MAX_BLOB_BYTES`. Returns the type to
+    /// store (the empty type is `application/octet-stream`).
     pub(crate) fn check_blob_input(
         &self,
         path: &str,
@@ -2312,6 +2457,14 @@ impl ExecCtx {
             return Err(InvokeError::Refused {
                 code: "invalid-input".into(),
                 detail: "content type is not a single media type".into(),
+            });
+        }
+        // A type the response cannot carry (a non-ASCII parameter) would be stored, then served as
+        // octet-stream with the type lost, so the write is refused instead.
+        if !content_type.is_ascii() || axum::http::HeaderValue::from_str(content_type).is_err() {
+            return Err(InvokeError::Refused {
+                code: "invalid-input".into(),
+                detail: "content type must be exactly one ASCII media type (type/subtype with optional parameters)".into(),
             });
         }
         let cap = crate::store::max_blob_bytes();
@@ -3994,7 +4147,7 @@ impl ExecCtx {
             Ok(Some(mark)) => crate::replay_floor::stamp(fresh, &mark),
             Ok(None) => {}
             Err(e) => {
-                emit_fault_record((format!("replay floor unreadable for '{}': {e}", crate::egress::escape_field(object_path)), e));
+                emit_fault_record(format!("replay floor unreadable for '{}': {e}", crate::egress::escape_field(object_path)));
                 return Err(InvokeError::Unavailable("the event sequence could not be read".to_string()));
             }
         }
@@ -4060,10 +4213,7 @@ impl ExecCtx {
     /// errs: a `503`-class store fault with fixed text (no path or record content),
     /// plus one content-free `warn` carrying the escaped path.
     fn anchor_walk_refusal(&self, object_path: &str, e: &AnchorWalkError) -> InvokeError {
-        emit_fault_record((
-            format!("policy anchor walk failed closed for '{}': {e}", crate::egress::escape_field(object_path)),
-            e.to_string(),
-        ));
+        emit_fault_record(format!("policy anchor walk failed closed for '{}': {e}", crate::egress::escape_field(object_path)));
         InvokeError::Unavailable("the governing policy could not be resolved".to_string())
     }
 
@@ -4112,10 +4262,7 @@ impl ExecCtx {
             Err(e) => {
                 // A malformed ancestor record denies and a store fault errs; neither ever
                 // resolves to the public default (restact#205).
-                emit_fault_record((
-                    format!("policy anchor walk failed closed for '{}': {e}", crate::egress::escape_field(object_path)),
-                    e.to_string(),
-                ));
+                emit_fault_record(format!("policy anchor walk failed closed for '{}': {e}", crate::egress::escape_field(object_path)));
                 match e {
                     AnchorWalkError::Store(_) => Err(e),
                     AnchorWalkError::Malformed(_) => Ok(EffectivePolicy::unresolvable(own_attrs)),
@@ -4267,6 +4414,33 @@ impl ExecCtx {
         Ok(allowed)
     }
 
+    /// May `principal` write the existing object at `path` as a data-plane write would: the
+    /// effective `$policy.write` (own, inherited or default) on an owned object, and never a
+    /// path-confined credential, which is read-only. `Ok(false)` for an absent object (nothing to
+    /// write to; creation has its own gate). `Err` is a store fault or a governance walk that
+    /// failed closed (`Unavailable`), never a denial. The deploy gate asks this of an owner.
+    pub(crate) fn object_write_allowed_checked(
+        &self,
+        path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<bool, InvokeError> {
+        if !is_addressable_object_path(path) {
+            return Ok(false);
+        }
+        let attrs = self.store.get_attrs(path).map_err(|e| store_fault(path, "read", &e))?;
+        if attrs.is_empty() {
+            return Ok(false);
+        }
+        if principal.sub_scope.is_some() {
+            return Ok(false);
+        }
+        let eff = self
+            .effective_object_policy_checked(path, &attrs)
+            .map_err(|_| InvokeError::Unavailable("the governing policy could not be resolved".to_string()))?;
+        eff.require_resolved()?;
+        Ok(data_member_object_grant(&attrs, Some(&eff), principal, &mut None))
+    }
+
     /// The `readers:<path>` resolver (ADR-0108 D7): may exactly `principal` read
     /// the object at `path` right now? Store reads are fresh per call, shared
     /// only within one listing batch, shape chunk or read, and every
@@ -4404,21 +4578,28 @@ impl ExecCtx {
             if let Some(check) = pre {
                 check(&empty)?;
             }
-            match crate::egress::connector_birth_refusal(
+            if let Some(e) = crate::egress::connector_birth_refusal(
                 self.egress_connector_prefix.as_deref(),
                 object_path,
                 true,
                 incoming.str_of("$policy"),
             ) {
-                Some(e) => Err(InvokeError::Refused { code: e.code.to_string(), detail: e.detail }),
-                // The creation rules end with the owner's count: at the cap, this write would be
-                // refused at an empty path, so a hidden object answers the same.
-                None => self.check_object_count(object_path, principal, pending).and_then(|()| match blob {
-                    // A binary write at a hidden object is charged to the caller, as at an empty path.
-                    Some((n, inflight)) => self.storage_over_cap(object_path, principal.label(), 0, n, inflight(principal.label()).net),
-                    None => Ok(()),
-                }),
+                return Err(InvokeError::Refused { code: e.code.to_string(), detail: e.detail });
             }
+            // A broader birth policy at the mount is refused at an empty path, so a hidden object
+            // answers the same; otherwise the answer would tell a non-reader which names exist.
+            if self.is_secret_mount_path(object_path) {
+                if let Some(detail) = crate::secrets::birth_policy_refusal(incoming.str_of("$policy")) {
+                    return Err(InvokeError::BadRequest(detail));
+                }
+            }
+            // The creation rules end with the owner's count: at the cap, this write would be
+            // refused at an empty path, so a hidden object answers the same.
+            self.check_object_count(object_path, principal, pending).and_then(|()| match blob {
+                // A binary write at a hidden object is charged to the caller, as at an empty path.
+                Some((n, inflight)) => self.storage_over_cap(object_path, principal.label(), 0, n, inflight(principal.label()).net),
+                None => Ok(()),
+            })
         })();
         match decided {
             Ok(()) => InvokeError::NotFound,
@@ -4817,91 +4998,21 @@ fn ancestor_memo_misses() -> usize {
     ANCESTOR_MEMO.with(|m| m.borrow().as_ref().map_or(0, |m| m.misses))
 }
 
-/// One captured `store_fault`: the fully rendered (escaped) stderr record, the bare io cause, and
-/// the log target it rides.
-type FaultRecord = (String, String, &'static str);
-
-thread_local! {
-    /// `Some` while a caller runs under [`capture_store_fault`]: every fault seen, in order.
-    static STORE_FAULT_CAPTURE: std::cell::RefCell<Option<Vec<FaultRecord>>> = const { std::cell::RefCell::new(None) };
-}
-
-/// Log a rendered record, or hand it to the enclosing capture when one is active.
-fn emit_fault_record(rec: (String, String)) {
-    emit_fault_record_on(crate::telemetry::facade::TARGET_GUEST_WASM, rec);
+/// Log a rendered fault record on the guest-path target.
+fn emit_fault_record(line: String) {
+    emit_fault_record_on(crate::telemetry::facade::TARGET_GUEST_WASM, line);
 }
 
 /// [`emit_fault_record`] on an explicit target. A record that can carry a caller- or guest-chosen
 /// path stays on `TARGET_GUEST_WASM` (never exported); only a key built from the deployed def path
 /// may ride `TARGET_WASM`.
-fn emit_fault_record_on(target: &'static str, rec: (String, String)) {
-    let rec = (rec.0, rec.1, target);
-    let rec = STORE_FAULT_CAPTURE.with(|c| match c.borrow_mut().as_mut() {
-        Some(v) => {
-            v.push(rec);
-            None
-        }
-        None => Some(rec),
-    });
-    if let Some((line, _, target)) = rec {
-        // `tracing` wants a literal target, so route the two known ones.
-        if target == crate::telemetry::facade::TARGET_WASM {
-            tracing::warn!(target: crate::telemetry::facade::TARGET_WASM, "{line}");
-        } else {
-            tracing::warn!(target: crate::telemetry::facade::TARGET_GUEST_WASM, "{line}");
-        }
+fn emit_fault_record_on(target: &'static str, line: String) {
+    // `tracing` wants a literal target, so route the two known ones.
+    if target == crate::telemetry::facade::TARGET_WASM {
+        tracing::warn!(target: crate::telemetry::facade::TARGET_WASM, "{line}");
+    } else {
+        tracing::warn!(target: crate::telemetry::facade::TARGET_GUEST_WASM, "{line}");
     }
-}
-
-/// What a captured closure's value says about failure (`Err` = the caller will log one record).
-pub(crate) trait FaultOutcome {
-    fn failed(&self) -> bool;
-}
-impl<T, E> FaultOutcome for Result<T, E> {
-    fn failed(&self) -> bool {
-        self.is_err()
-    }
-}
-// Only the panic unit test captures a closure that returns nothing.
-#[cfg(test)]
-impl FaultOutcome for () {
-    fn failed(&self) -> bool {
-        false
-    }
-}
-
-/// Restores the previous capture state on every exit (a panic included, cf. `HookDepthGuard`)
-/// and re-emits whatever the capture still holds, so no fault is ever silenced.
-struct CaptureGuard {
-    prev: Option<Vec<FaultRecord>>,
-    taken: Vec<FaultRecord>,
-    done: bool,
-}
-impl Drop for CaptureGuard {
-    fn drop(&mut self) {
-        let mine = STORE_FAULT_CAPTURE.with(|c| std::mem::replace(&mut *c.borrow_mut(), self.prev.take()));
-        let leftover = if self.done { std::mem::take(&mut self.taken) } else { mine.unwrap_or_default() };
-        for (line, cause, target) in leftover {
-            emit_fault_record_on(target, (line, cause));
-        }
-    }
-}
-
-/// Run `f` (synchronous, same thread) with [`store_fault`]'s stderr lines held back. If `f`
-/// FAILED (`Err`), the caller will log one record for it: the last fault is that failure's own
-/// cause and is returned for the caller to fold in, and every earlier fault is still logged.
-/// If `f` succeeded (or panicked), every fault is logged as `store_fault` would have, so a
-/// fault the caller does not own (a lifecycle hook's) is never swallowed (restact#205).
-pub(crate) fn capture_store_fault<T: FaultOutcome>(f: impl FnOnce() -> T) -> (T, Option<String>) {
-    let prev = STORE_FAULT_CAPTURE.with(|c| c.borrow_mut().replace(Vec::new()));
-    let mut guard = CaptureGuard { prev, taken: Vec::new(), done: false };
-    let out = f();
-    let mut mine = STORE_FAULT_CAPTURE.with(|c| c.borrow_mut().take()).unwrap_or_default();
-    let cause = if out.failed() { mine.pop().map(|(_, cause, _)| cause) } else { None };
-    guard.taken = mine;
-    guard.done = true;
-    drop(guard);
-    (out, cause)
 }
 
 /// restact#205: an object-store I/O failure on a path the caller or guest may have chosen. The client gets a
@@ -4922,10 +5033,7 @@ fn store_fault_on(target: &'static str, path: &str, op: &str, e: &std::io::Error
     if let Some(r) = crate::store::object_quota_refusal(e) {
         return InvokeError::Quota(crate::quota::QuotaHit::from_refusal(r));
     }
-    emit_fault_record_on(
-        target,
-        (format!("object store {op} failed for '{}': {e}", crate::egress::escape_field(path)), e.to_string()),
-    );
+    emit_fault_record_on(target, format!("object store {op} failed for '{}': {e}", crate::egress::escape_field(path)));
     store_fault_answer(op, e)
 }
 
@@ -4971,13 +5079,10 @@ pub(crate) fn blob_integrity_fault(path: &str, sha: &str, cause: Option<&std::io
         Some(e) => e.to_string(),
         None => "the store holds no such blob".to_string(),
     };
-    emit_fault_record((
-        format!(
-            "binary object '{}' references blob {} that cannot be served: {why}",
-            crate::egress::escape_field(path),
-            crate::egress::escape_field(sha)
-        ),
-        why,
+    emit_fault_record(format!(
+        "binary object '{}' references blob {} that cannot be served: {why}",
+        crate::egress::escape_field(path),
+        crate::egress::escape_field(sha)
     ));
     InvokeError::Internal(crate::executors::DAMAGED_VALUE.to_string())
 }
@@ -5055,6 +5160,20 @@ pub(crate) fn write_stateless_refusal(
         }
     }
     Ok(())
+}
+
+/// The invocation write scope's refusal (ADR-0187): a write by a frame the scope binds, whose `target` the scope does
+/// not hold, is `forbidden` with one fixed sentence. Pure and decided from the target's path alone, so every write site
+/// calls it BEFORE it reads anything stored there and an existing, an absent and an unreadable object answer alike.
+pub(crate) fn write_scope_refusal(
+    scope: Option<&crate::write_scope::TreeWriteScope>,
+    frame: &Principal,
+    target: &str,
+) -> std::result::Result<(), InvokeError> {
+    match scope {
+        Some(s) if s.binds(frame) && !s.contains(target) => Err(InvokeError::Forbidden(crate::write_scope::REFUSAL.to_string())),
+        _ => Ok(()),
+    }
 }
 
 /// The write-authorization core of `write_object_props` (ADR-0034/ADR-0031,
@@ -5288,7 +5407,9 @@ pub(crate) fn check_object_size_stamped(
             "object data is {bytes} bytes; limit is {MAX_OBJECT_BYTES}"
         )));
     }
-    Ok(())
+    // The bytes cap does not bound the value count, so bound it here too (ADR-0136).
+    let held = base.iter().filter(|(k, _)| !host_owned(k) && !replaced(k)).map(|(_, v)| v).chain(extra.map(|(_, v)| v));
+    crate::strict_json::check_held(held).map_err(InvokeError::TooLarge)
 }
 
 // The whole-object read gate now lives on `ExecCtx` as
@@ -5353,6 +5474,8 @@ mod tests {
 
     fn verb_with_prop(prop: PropertyDef) -> DeployedVerb {
         DeployedVerb {
+            declared: Default::default(),
+            owner_authored: false,
             http: None,
             sha256: "deadbeef".into(),
             kind: VerbKind::Function,
@@ -8035,6 +8158,7 @@ mod tests {
                         descending,
                         predicate: None,
                         subject: Some("bob"),
+                        placed: None,
                     };
                     let plane = if plane_is_query { TokenPlane::Query } else { TokenPlane::Listing };
                     let at = exec
@@ -8094,41 +8218,42 @@ mod tests {
         assert!(exec.ctx.verb_query("", None, false, None, 2, Some(&query_tok), &anon, None).is_ok());
     }
 
-    /// restact#261 x #291: the token binds the EFFECTIVE ordering. Minted while `m` is
-    /// statically readable (order by `m`); presented after `m` gains an owner-only ACL,
-    /// so the effective order falls back to path: refused, not silently re-ordered.
+    /// The token binds the EFFECTIVE ordering. Minted while `m` is readable on every row (order by `m`);
+    /// presented after `m` gains an owner-only ACL, so bob's rows are placed by what he reads on them
+    /// and the ordering the token was issued for is gone: refused, not silently re-ordered. A token
+    /// minted under the new placement resumes it, and is refused once the ACL is dropped again.
     #[test]
     fn token_is_bound_to_the_effective_ordering() {
         let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
         let exec = WasmtimeExecutor::new(store).expect("executor");
-        for (p, m) in [("ord/1", "c"), ("ord/2", "b"), ("ord/3", "a")] {
-            put_protected(&exec, p, "alice", r#"{"read":["public"]}"#, &[("m", m)]);
+        for (p, owner, m) in [("ord/1", "alice", "c"), ("ord/2", "bob", "b"), ("ord/3", "alice", "a")] {
+            put_protected(&exec, p, owner, r#"{"read":["public"]}"#, &[("m", m), ("body", "x")]);
         }
         let bob = bob();
-        let (_, tok) = exec
-            .ctx
-            .verb_query("ord/", Some("m"), false, None, 1, None, &bob, None)
-            .expect("first page");
+        let page = |token: Option<&str>| exec.ctx.verb_query("ord/", Some("m"), false, None, 1, token, &bob, None);
+        let (_, tok) = page(None).expect("first page");
         let tok = tok.expect("a token");
-        assert!(
-            exec.ctx.verb_query("ord/", Some("m"), false, None, 1, Some(&tok), &bob, None).is_ok(),
-            "control: the token resumes while `m` is statically readable"
-        );
+        assert!(page(Some(&tok)).is_ok(), "control: the token resumes while `m` is readable on every row");
 
         exec.ctx.registry.insert(
             "ord",
             "decl",
-            verb_owned_by(
-                "alice",
-                acl_pdef("m", PropScope::Instance, Subject::Owner, Subject::Owner),
-            ),
+            verb_owned_by("alice", acl_pdef("m", PropScope::Instance, Subject::Owner, Subject::Owner)),
         );
         assert!(
-            matches!(
-                exec.ctx.verb_query("ord/", Some("m"), false, None, 1, Some(&tok), &bob, None),
-                Err(crate::PageTokenError::Refused)
-            ),
-            "after `m` became owner-only the effective order is path: the m-order token is stale"
+            matches!(page(Some(&tok)), Err(crate::PageTokenError::Refused)),
+            "after `m` became owner-only the effective ordering changed: the earlier token is stale"
+        );
+        let (rows, tok) = page(None).expect("first page under the new placement");
+        assert_eq!(rows[0].path, "ord/1", "bob reads m on ord/2 only: ord/1 and ord/3 sort as absent, path order first");
+        let tok = tok.expect("a token under the new placement");
+        let (rows, _) = page(Some(&tok)).expect("a token minted under the new placement resumes it");
+        assert_eq!(rows[0].path, "ord/3");
+
+        exec.ctx.registry.remove_exact("ord", "decl");
+        assert!(
+            matches!(page(Some(&tok)), Err(crate::PageTokenError::Refused)),
+            "dropping the ACL changes the effective ordering again: the placed token is stale"
         );
     }
 
@@ -8185,6 +8310,7 @@ mod tests {
                         r.order_value
                     );
                     assert!(!r.readable.contains_key("m"), "{what}: precondition, {} shows no m", r.path);
+                    assert_eq!(r.order_value, "", "{what}: {} reports the absent order-value", r.path);
                 }
                 let paths: Vec<&str> = rows.iter().map(|r| r.path.as_str()).collect();
                 assert_eq!(paths, want, "{what}: rows follow path order, not the hidden m");
@@ -8231,6 +8357,709 @@ mod tests {
                 "query={plane_is_query}: ordered by the readable m"
             );
         }
+    }
+
+    /// Rows `ord/1` (m=b), `ord/2` (m=SECRET), `ord/3` (m=z) on the given store, all public-read.
+    fn order_rows_on(store: Arc<dyn VerbStore>) -> WasmtimeExecutor {
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        for (p, m) in [("ord/1", "b"), ("ord/2", STALE_SECRET), ("ord/3", "z")] {
+            put_protected(&exec, p, "alice", r#"{"read":["public"]}"#, &[("m", m), ("body", "x")]);
+        }
+        exec
+    }
+
+    /// A column the caller can read on no row (every declaration statically denies it, or it is
+    /// shared-scope) orders every row as absent: each reports the order-value text(""), the rows
+    /// stay in path order, and `descending` reverses the whole order, the path tie-break included.
+    #[test]
+    fn column_unreadable_on_every_row_reports_empty_order_value() {
+        let (_keep, stores) = all_stores();
+        let denials = [
+            ("static-deny", PropScope::Instance, Subject::Sub("alice".into())),
+            ("shared", PropScope::Shared, Subject::Public),
+        ];
+        for (backend, store) in stores {
+            let exec = order_rows_on(store);
+            for (denial, scope, read) in &denials {
+                exec.ctx.registry.insert(
+                    "ord",
+                    "decl",
+                    verb_owned_by("alice", acl_pdef("m", *scope, read.clone(), Subject::Owner)),
+                );
+                let bob = bob();
+                for plane_is_query in [false, true] {
+                    for descending in [false, true] {
+                        let what = format!("{backend} {denial} query={plane_is_query} desc={descending}");
+                        let run = |limit: u32, token: Option<&str>| {
+                            if plane_is_query {
+                                exec.ctx.verb_query("ord/", Some("m"), descending, None, limit, token, &bob, None)
+                            } else {
+                                exec.query_objects("ord/", Some("m"), descending, None, limit as usize, token, &bob)
+                            }
+                            .unwrap_or_else(|e| panic!("{what}: {e:?}"))
+                        };
+                        let want: Vec<&str> =
+                            if descending { vec!["ord/3", "ord/2", "ord/1"] } else { vec!["ord/1", "ord/2", "ord/3"] };
+                        let (rows, _) = run(10, None);
+                        let got: Vec<(&str, &str)> =
+                            rows.iter().map(|r| (r.path.as_str(), r.order_value.as_str())).collect();
+                        let expect: Vec<(&str, &str)> = want.iter().map(|p| (*p, "")).collect();
+                        assert_eq!(got, expect, "{what}: path order, every order-value text(\"\")");
+
+                        // A keyset walk in pages of one visits the same rows in the same order.
+                        let mut walked = Vec::new();
+                        let mut token: Option<String> = None;
+                        for _ in 0..5 {
+                            let (page, next) = run(1, token.as_deref());
+                            walked.extend(page.iter().map(|r| (r.path.clone(), r.order_value.clone())));
+                            token = next;
+                            if token.is_none() {
+                                break;
+                            }
+                        }
+                        let expect_walk: Vec<(String, String)> =
+                            want.iter().map(|p| (p.to_string(), String::new())).collect();
+                        assert_eq!(walked, expect_walk, "{what}: the walk matches the page");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A denying declaration that covers other paths hides nothing from an uncovered row: that row is
+    /// readable, so it orders on its stored value and reports it, whatever a declaration elsewhere says.
+    #[test]
+    fn a_denying_declaration_elsewhere_leaves_uncovered_rows_ordered_by_their_value() {
+        on_each_store(|backend, store| {
+            let exec = order_rows_on(store);
+            exec.ctx.registry.insert(
+                "secretz",
+                "decl",
+                verb_owned_by("alice", acl_pdef("m", PropScope::Instance, Subject::Sub("alice".into()), Subject::Owner)),
+            );
+            assert_placement(
+                &exec,
+                backend,
+                "m",
+                "ord/",
+                &bob(),
+                &[("ord/2", STALE_SECRET), ("ord/1", "b"), ("ord/3", "z")],
+                &[],
+            );
+        });
+    }
+
+    /// Guard: a mixed page. A readable column still ranks on its stored value, and a row that
+    /// lacks the property reports text("") and sorts before the valued rows.
+    #[test]
+    fn readable_column_reports_values_and_absent_rows_report_empty() {
+        let (_keep, stores) = all_stores();
+        for (backend, store) in stores {
+            let exec = WasmtimeExecutor::new(store).expect("executor");
+            put_protected(&exec, "mix/1", "alice", r#"{"read":["public"]}"#, &[("m", "b"), ("body", "x")]);
+            put_protected(&exec, "mix/2", "alice", r#"{"read":["public"]}"#, &[("body", "x")]);
+            put_protected(&exec, "mix/3", "alice", r#"{"read":["public"]}"#, &[("m", "a"), ("body", "x")]);
+            exec.ctx.registry.insert(
+                "mix",
+                "decl",
+                verb_owned_by("alice", acl_pdef("m", PropScope::Instance, Subject::Public, Subject::Owner)),
+            );
+            let bob = bob();
+            for plane_is_query in [false, true] {
+                let (rows, _) = if plane_is_query {
+                    exec.ctx.verb_query("mix/", Some("m"), false, None, 10, None, &bob, None)
+                } else {
+                    exec.query_objects("mix/", Some("m"), false, None, 10, None, &bob)
+                }
+                .expect("page");
+                let got: Vec<(&str, &str)> =
+                    rows.iter().map(|r| (r.path.as_str(), r.order_value.as_str())).collect();
+                assert_eq!(
+                    got,
+                    vec![("mix/2", ""), ("mix/3", "a"), ("mix/1", "b")],
+                    "{backend} query={plane_is_query}"
+                );
+            }
+        }
+    }
+
+    /// Keeps what the stores of [`all_stores`] stand on alive: the data directory and, when
+    /// PostgreSQL is in the set, its scratch database.
+    struct StoreSet {
+        _dir: tempfile::TempDir,
+        #[cfg(feature = "postgres")]
+        _pg: Option<PgLeg>,
+    }
+
+    /// A scratch database on the server `RESTACT_DATABASE_URL` names, so a placement case sees only its
+    /// own rows whatever else runs against the shared database. Dropped with the leg.
+    #[cfg(feature = "postgres")]
+    struct PgLeg {
+        rt: tokio::runtime::Runtime,
+        admin: Option<sqlx::PgConnection>,
+        name: String,
+        pg: Option<crate::pg::PgBackends>,
+        _scope: crate::pg::test_support::Scope,
+    }
+
+    #[cfg(feature = "postgres")]
+    impl PgLeg {
+        fn open() -> Option<PgLeg> {
+            let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) else {
+                assert!(
+                    std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+                    "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+                );
+                eprintln!("SKIP the PostgreSQL leg: RESTACT_DATABASE_URL unset");
+                return None;
+            };
+            let scope = crate::pg::test_support::scope_for(1, crate::pg::test_support::MAX_EXTRA_LOCKERS);
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+            let mut admin = rt.block_on(crate::pg::test_support::raw_connect(&url)).expect("admin connection");
+            let name = rt
+                .block_on(crate::pg::test_support::create_scratch_database(&mut admin, "plc"))
+                .expect("create scratch database");
+            let (base, query) = url.split_once('?').map(|(a, b)| (a.to_string(), format!("?{b}"))).unwrap_or((url.clone(), String::new()));
+            let slash = base.rfind('/').expect("database url has a database name");
+            let scratch_url = format!("{}/{name}{query}", &base[..slash]);
+            let pg = crate::pg::test_support::connect(&scratch_url).expect("connect scratch database");
+            Some(PgLeg { rt, admin: Some(admin), name, pg: Some(pg), _scope: scope })
+        }
+
+        fn store(&self) -> Arc<dyn VerbStore> {
+            self.pg.as_ref().expect("connected").store.clone()
+        }
+    }
+
+    #[cfg(feature = "postgres")]
+    impl Drop for PgLeg {
+        fn drop(&mut self) {
+            drop(self.pg.take());
+            if let Some(mut admin) = self.admin.take() {
+                let name = self.name.clone();
+                let dropped = self.rt.block_on(async {
+                    sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))).execute(&mut admin).await
+                });
+                // A panic here during unwinding would abort the run, so a failed drop only fails a passing test.
+                if let Err(e) = dropped {
+                    assert!(std::thread::panicking(), "could not drop scratch database {name}: {e}");
+                }
+            }
+        }
+    }
+
+    type NamedStores = Vec<(&'static str, Arc<dyn VerbStore>)>;
+
+    /// Mem, Fs and, when `RESTACT_DATABASE_URL` is set, PostgreSQL: a placement rule must hold on every
+    /// store, not drift on one.
+    fn all_stores() -> (StoreSet, NamedStores) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        #[allow(unused_mut)]
+        let mut stores: Vec<(&'static str, Arc<dyn VerbStore>)> = vec![
+            ("mem", Arc::new(MemStore::new())),
+            ("fs", Arc::new(crate::store::FsStore::open(dir.path()).expect("FsStore"))),
+        ];
+        #[cfg(feature = "postgres")]
+        let pg = PgLeg::open();
+        #[cfg(feature = "postgres")]
+        if let Some(leg) = &pg {
+            stores.push(("pg", leg.store()));
+        }
+        (
+            StoreSet {
+                _dir: dir,
+                #[cfg(feature = "postgres")]
+                _pg: pg,
+            },
+            stores,
+        )
+    }
+
+    /// Runs `f` on each store of [`all_stores`].
+    fn on_each_store(mut f: impl FnMut(&str, Arc<dyn VerbStore>)) {
+        let (_keep, stores) = all_stores();
+        for (backend, store) in stores {
+            f(backend, store);
+        }
+    }
+
+    type Placed = Vec<(String, String)>;
+
+    /// One page ordered by `col` as `(path, order_value)` rows, and the continuation token.
+    #[allow(clippy::too_many_arguments)]
+    fn placed_page(
+        exec: &WasmtimeExecutor,
+        plane_is_query: bool,
+        col: &str,
+        prefix: &str,
+        descending: bool,
+        who: &Principal,
+        limit: u32,
+        token: Option<&str>,
+    ) -> (Placed, Option<String>) {
+        let (rows, next) = if plane_is_query {
+            exec.ctx.verb_query(prefix, Some(col), descending, None, limit, token, who, None)
+        } else {
+            exec.query_objects(prefix, Some(col), descending, None, limit as usize, token, who)
+        }
+        .unwrap_or_else(|e| panic!("page: {e:?}"));
+        (rows.iter().map(|r| (r.path.clone(), r.order_value.clone())).collect(), next)
+    }
+
+    /// The rows `who` gets ordering `prefix` by `col` are `asc` ascending and its reverse descending, on
+    /// both planes, as one page and as a keyset walk of one row per page. No token on the walk carries
+    /// a value in `hidden` (the stored values `who` may not read), in its text or its decoded bytes.
+    fn assert_placement(
+        exec: &WasmtimeExecutor,
+        backend: &str,
+        col: &str,
+        prefix: &str,
+        who: &Principal,
+        asc: &[(&str, &str)],
+        hidden: &[&str],
+    ) {
+        for plane_is_query in [false, true] {
+            for descending in [false, true] {
+                let what = format!(
+                    "{backend} {} query={plane_is_query} desc={descending}",
+                    who.subject.as_deref().unwrap_or("anonymous")
+                );
+                let mut want: Placed = asc.iter().map(|(p, v)| (p.to_string(), v.to_string())).collect();
+                if descending {
+                    want.reverse();
+                }
+                let (got, _) = placed_page(exec, plane_is_query, col, prefix, descending, who, 50, None);
+                assert_eq!(got, want, "{what}: one page");
+
+                let mut walked: Placed = Vec::new();
+                let mut token: Option<String> = None;
+                for _ in 0..=want.len() + 1 {
+                    let (page, next) =
+                        placed_page(exec, plane_is_query, col, prefix, descending, who, 1, token.as_deref());
+                    walked.extend(page);
+                    token = next;
+                    let Some(t) = token.as_deref() else { break };
+                    for h in hidden {
+                        assert!(!t.contains(h), "{what}: token text carries a hidden value {h}");
+                        assert!(!has_sub(&token_bytes(t), h), "{what}: token bytes carry a hidden value {h}");
+                    }
+                    // The seal hides the bytes, so open it: the position is the last row's effective key.
+                    let id = QueryIdentity {
+                        prefix,
+                        order_by: Some(col),
+                        descending,
+                        predicate: None,
+                        subject: who.subject.as_deref(),
+                        placed: Some(crate::page_token::caller_digest(who)),
+                    };
+                    let plane = if plane_is_query { TokenPlane::Query } else { TokenPlane::Listing };
+                    // A caller who may read every row (a static admit) gets a stored-value cursor, which
+                    // names nothing hidden; one with hidden rows must hold the placed binding.
+                    let key = exec.ctx.page_token_key();
+                    let at = match key.open(plane, &id, t) {
+                        Ok(at) => at,
+                        Err(e) if hidden.is_empty() => key
+                            .open(plane, &QueryIdentity { placed: None, ..id }, t)
+                            .unwrap_or_else(|e2| panic!("{what}: the token opens under neither binding: {e:?} {e2:?}")),
+                        Err(e) => panic!("{what}: the token opens under its own binding: {e:?}"),
+                    };
+                    let (last_path, last_ov) = walked.last().cloned().expect("a page precedes its token");
+                    assert_eq!((at.path.as_str(), at.order_value.as_str()), (last_path.as_str(), last_ov.as_str()), "{what}: the position is the last row's effective key");
+                    for h in hidden {
+                        assert!(!at.order_value.contains(h) && !at.path.contains(h), "{what}: the opened position carries a hidden value {h}");
+                    }
+                }
+                assert!(token.is_none(), "{what}: the walk ends");
+                assert_eq!(walked, want, "{what}: a walk of one row per page");
+            }
+        }
+    }
+
+    const A_C: &str = "m-c-alice-row-7d41";
+    const A_A: &str = "m-a-alice-row-9e02";
+    const B_B: &str = "m-b-bob-row-2c5f";
+    const B_D: &str = "m-d-bob-row-8a13";
+
+    /// An owner-only column: the owner reads and orders on the value, everyone else sees the row's column
+    /// as absent (order-value text("")), and a caller who owns nothing sees them all so.
+    #[test]
+    fn owner_only_column_places_each_row_by_what_the_caller_reads() {
+        on_each_store(|backend, store| {
+            let exec = WasmtimeExecutor::new(store).expect("executor");
+            for (p, owner, m) in [("own/1", "alice", A_C), ("own/2", "bob", B_B), ("own/3", "alice", A_A), ("own/4", "bob", B_D)] {
+                put_protected(&exec, p, owner, r#"{"read":["public"]}"#, &[("m", m), ("body", "x")]);
+            }
+            exec.ctx.registry.insert(
+                "own",
+                "decl",
+                verb_owned_by("alice", acl_pdef("m", PropScope::Instance, Subject::Owner, Subject::Owner)),
+            );
+            let carol = Principal { subject: Some("carol".into()), ..Default::default() };
+            // Path order would be 1,2,3,4: every expectation differs from it.
+            assert_placement(
+                &exec, backend, "m", "own/", &bob(),
+                &[("own/1", ""), ("own/3", ""), ("own/2", B_B), ("own/4", B_D)],
+                &[A_C, A_A],
+            );
+            assert_placement(
+                &exec, backend, "m", "own/", &alice(),
+                &[("own/2", ""), ("own/4", ""), ("own/3", A_A), ("own/1", A_C)],
+                &[B_B, B_D],
+            );
+            assert_placement(
+                &exec, backend, "m", "own/", &carol,
+                &[("own/1", ""), ("own/2", ""), ("own/3", ""), ("own/4", "")],
+                &[A_C, A_A, B_B, B_D],
+            );
+        });
+    }
+
+    /// A `prop:` column: the subject each row names reads it; the rest of the rows are absent to that caller.
+    #[test]
+    fn prop_matcher_column_places_each_row_by_what_the_caller_reads() {
+        on_each_store(|backend, store| {
+            let exec = WasmtimeExecutor::new(store).expect("executor");
+            for (p, reader, m) in [("pr/1", Some("bob"), A_C), ("pr/2", Some("alice"), A_A), ("pr/3", Some("bob"), B_B), ("pr/4", None, B_D)] {
+                let mut body = vec![("m", m), ("body", "x")];
+                if let Some(r) = reader {
+                    body.push(("reader", r));
+                }
+                put_protected(&exec, p, "alice", r#"{"read":["public"]}"#, &body);
+            }
+            exec.ctx.registry.insert(
+                "pr",
+                "decl",
+                verb_owned_by("alice", acl_pdef("m", PropScope::Instance, Subject::Prop("reader".into()), Subject::Owner)),
+            );
+            assert_placement(
+                &exec, backend, "m", "pr/", &bob(),
+                &[("pr/2", ""), ("pr/4", ""), ("pr/3", B_B), ("pr/1", A_C)],
+                &[A_A, B_D],
+            );
+            assert_placement(
+                &exec, backend, "m", "pr/", &alice(),
+                &[("pr/1", ""), ("pr/3", ""), ("pr/4", ""), ("pr/2", A_A)],
+                &[A_C, B_B, B_D],
+            );
+        });
+    }
+
+    /// A declaration that denies the caller covers some rows and none covers the others: the covered row
+    /// sorts as absent, the uncovered rows on their stored value, in one order.
+    #[test]
+    fn a_covered_denying_row_sorts_among_uncovered_readable_rows() {
+        on_each_store(|backend, store| {
+            let exec = WasmtimeExecutor::new(store).expect("executor");
+            const Z: &str = "m-z-covered-row-3f9a";
+            for (p, m) in [("mixd/a/1", Z), ("mixd/b/1", "m-m-uncovered"), ("mixd/b/2", "m-a-uncovered")] {
+                put_protected(&exec, p, "alice", r#"{"read":["public"]}"#, &[("m", m), ("body", "x")]);
+            }
+            exec.ctx.registry.insert(
+                "mixd/a",
+                "decl",
+                verb_owned_by("alice", acl_pdef("m", PropScope::Instance, Subject::Sub("alice".into()), Subject::Owner)),
+            );
+            assert_placement(
+                &exec, backend, "m", "mixd/", &bob(),
+                &[("mixd/a/1", ""), ("mixd/b/2", "m-a-uncovered"), ("mixd/b/1", "m-m-uncovered")],
+                &[Z],
+            );
+            assert_placement(
+                &exec, backend, "m", "mixd/", &alice(),
+                &[("mixd/b/2", "m-a-uncovered"), ("mixd/b/1", "m-m-uncovered"), ("mixd/a/1", Z)],
+                &[],
+            );
+        });
+    }
+
+    /// With a secrets mount configured, `value` is hidden only on mount-slot paths: those rows sort as
+    /// absent and every other row orders on its `value`.
+    #[test]
+    fn mount_value_column_places_slot_rows_as_absent_and_the_rest_by_value() {
+        const SLOT: &str = "v-z-slot-secret-3f9a";
+        on_each_store(|backend, store| {
+            let mut exec = WasmtimeExecutor::new(store).expect("executor");
+            exec.set_secrets_mount_pattern(Some("ws/{ws}/secrets/{name}".to_string()));
+            for (p, v) in [("ws/w1/notes/n1", "v-m-open"), ("ws/w1/notes/n2", "v-a-open"), ("ws/w1/secrets/s1", SLOT)] {
+                put_protected(&exec, p, "alice", r#"{"read":["public"]}"#, &[("value", v), ("body", "x")]);
+            }
+            for who in [alice(), bob()] {
+                assert_placement(
+                    &exec, backend, "value", "ws/w1/", &who,
+                    &[("ws/w1/secrets/s1", ""), ("ws/w1/notes/n2", "v-a-open"), ("ws/w1/notes/n1", "v-m-open")],
+                    &[SLOT],
+                );
+            }
+        });
+    }
+
+    /// Two hidden rows with different stored values are indistinguishable: both sort as "", in path order
+    /// whatever their values, ahead of every readable row. Were a hidden value used, `nd/1` ("zzz")
+    /// would trail `nd/2` and sort after the readable "0-..." row, which bisection could read off.
+    #[test]
+    fn hidden_rows_tie_at_empty_by_path_and_never_rank_on_the_hidden_value() {
+        const H1: &str = "zzz-hidden-1-5b7c";
+        const H2: &str = "aaa-hidden-2-1d9e";
+        on_each_store(|backend, store| {
+            let exec = WasmtimeExecutor::new(store).expect("executor");
+            for (p, owner, m) in [("nd/1", "bob", H1), ("nd/2", "bob", H2), ("nd/3", "alice", "m-readable-mid"), ("nd/4", "alice", "0-readable-low")] {
+                put_protected(&exec, p, owner, r#"{"read":["public"]}"#, &[("m", m), ("body", "x")]);
+            }
+            exec.ctx.registry.insert(
+                "nd",
+                "decl",
+                verb_owned_by("alice", acl_pdef("m", PropScope::Instance, Subject::Owner, Subject::Owner)),
+            );
+            assert_placement(
+                &exec, backend, "m", "nd/", &alice(),
+                &[("nd/1", ""), ("nd/2", ""), ("nd/4", "0-readable-low"), ("nd/3", "m-readable-mid")],
+                &[H1, H2],
+            );
+            for plane_is_query in [false, true] {
+                let (rows, _) = if plane_is_query {
+                    exec.ctx.verb_query("nd/", Some("m"), false, None, 10, None, &alice(), None)
+                } else {
+                    exec.query_objects("nd/", Some("m"), false, None, 10, None, &alice())
+                }
+                .expect("page");
+                for r in rows.iter().filter(|r| r.path == "nd/1" || r.path == "nd/2") {
+                    assert!(!r.readable.contains_key("m"), "{backend}: {} shows no m", r.path);
+                }
+            }
+        });
+    }
+
+    /// A capped scan in `m` order over a row the caller may not read resumes without the row's value
+    /// in any token, and the walk still returns the readable rows in order. Both planes, both directions,
+    /// a cap of one and of two rows examined per call.
+    #[test]
+    fn capped_walk_in_m_order_never_discloses_the_read_denied_row() {
+        for plane_is_query in [false, true] {
+            for descending in [false, true] {
+                for cap in [1usize, 2] {
+                    let what = format!("query={plane_is_query} desc={descending} cap={cap}");
+                    let exec = disclosure_fixture();
+                    let bob = bob();
+                    let run = |token: Option<&str>| -> Result<_, crate::PageTokenError> {
+                        if plane_is_query {
+                            exec.ctx.query_objects_capped(TokenPlane::Query, "q/", Some("m"), descending, None, 10, token, &bob, cap)
+                        } else {
+                            exec.query_objects_capped("q/", Some("m"), descending, None, 10, token, &bob, cap)
+                        }
+                    };
+                    let mut paths: Vec<String> = Vec::new();
+                    let mut token: Option<String> = None;
+                    for _ in 0..12 {
+                        let (rows, next) = run(token.as_deref()).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                        paths.extend(rows.iter().map(|r| r.path.clone()));
+                        token = next;
+                        let Some(t) = token.as_deref() else { break };
+                        assert!(token_chars_ok(t), "{what}: base64url token");
+                        for needle in [DENIED_PATH, DENIED_ORDER] {
+                            assert!(!t.contains(needle), "{what}: token text contains {needle}");
+                            assert!(!has_sub(&token_bytes(t), needle), "{what}: token bytes contain {needle}");
+                        }
+                    }
+                    assert!(token.is_none(), "{what}: the capped walk ends");
+                    let want: Vec<&str> = if descending { vec!["q/3", "q/1"] } else { vec!["q/1", "q/3"] };
+                    assert_eq!(paths, want, "{what}: the readable rows, never the denied one");
+                }
+            }
+        }
+    }
+
+    /// Two credentials of one subject can read different rows, so a placed cursor is bound to the roles,
+    /// scopes, groups and claims too: one minted under a bare credential is refused under a scoped one.
+    #[test]
+    fn placed_token_is_bound_to_the_callers_roles_scopes_groups_and_claims() {
+        on_each_store(|_backend, store| {
+            let exec = WasmtimeExecutor::new(store).expect("executor");
+            for (p, owner, m) in [("bnd/1", "alice", "a"), ("bnd/2", "bob", "b"), ("bnd/3", "alice", "c")] {
+                put_protected(&exec, p, owner, r#"{"read":["public"]}"#, &[("m", m), ("body", "x")]);
+            }
+            exec.ctx.registry.insert(
+                "bnd",
+                "decl",
+                verb_owned_by("alice", acl_pdef("m", PropScope::Instance, Subject::Owner, Subject::Owner)),
+            );
+            let plain = bob();
+            let variants = [
+                Principal { scopes: vec!["s".into()], ..bob() },
+                Principal { roles: vec!["r".into()], ..bob() },
+                Principal { groups: vec!["g".into()], ..bob() },
+                Principal { claims: [("k".to_string(), "v".to_string())].into(), ..bob() },
+            ];
+            let page = |who: &Principal, token: Option<&str>| exec.ctx.verb_query("bnd/", Some("m"), false, None, 1, token, who, None);
+            let (_, tok) = page(&plain, None).expect("first page");
+            let tok = tok.expect("a token");
+            assert!(page(&plain, Some(&tok)).is_ok(), "control: the same credential resumes it");
+            for v in &variants {
+                assert!(matches!(page(v, Some(&tok)), Err(crate::PageTokenError::Refused)), "{v:?} must not resume a bare credential's cursor");
+            }
+        });
+    }
+
+    /// A refreshed token of the same user differs in exp, iat, nbf, jti, auth_time and nonce, none of which
+    /// a read ACL can usefully match, so it resumes the cursor; a changed role or a changed matchable claim
+    /// does not.
+    #[test]
+    fn a_placed_cursor_survives_a_token_refresh_but_not_a_change_in_what_the_caller_may_match() {
+        on_each_store(|_backend, store| {
+            let exec = WasmtimeExecutor::new(store).expect("executor");
+            for (p, owner, m) in [("rf/1", "alice", "a"), ("rf/2", "bob", "b"), ("rf/3", "alice", "c")] {
+                put_protected(&exec, p, owner, r#"{"read":["public"]}"#, &[("m", m), ("body", "x")]);
+            }
+            exec.ctx.registry.insert(
+                "rf",
+                "decl",
+                verb_owned_by("alice", acl_pdef("m", PropScope::Instance, Subject::Owner, Subject::Owner)),
+            );
+            let minted = |role: &str, dept: &str, n: u64| Principal {
+                roles: vec![role.into()],
+                claims: crate::auth::scalar_claims_from_value(&serde_json::json!({
+                    "sub": "bob", "dept": dept, "exp": 9_000_000_000u64 + n, "iat": 1_000 + n, "nbf": 1_000 + n,
+                    "jti": format!("id-{n}"), "auth_time": 900 + n, "nonce": format!("n-{n}"),
+                })),
+                ..bob()
+            };
+            let page = |who: &Principal, token: Option<&str>| exec.ctx.verb_query("rf/", Some("m"), false, None, 1, token, who, None);
+            let first = minted("editor", "eng", 1);
+            let (_, tok) = page(&first, None).expect("first page");
+            let tok = tok.expect("a token");
+            assert!(page(&minted("editor", "eng", 2), Some(&tok)).is_ok(), "a refreshed token resumes the cursor");
+            assert!(matches!(page(&minted("viewer", "eng", 1), Some(&tok)), Err(crate::PageTokenError::Refused)), "a role change is refused");
+            assert!(matches!(page(&minted("editor", "ops", 1), Some(&tok)), Err(crate::PageTokenError::Refused)), "a changed claim is refused");
+        });
+    }
+
+    /// A declaration whose pattern can cover rows under the prefix puts the query on the placed scan, which
+    /// examines every row and so fails past the bound where the static scan would end a short page.
+    #[test]
+    fn a_declaration_that_can_cover_rows_under_the_prefix_places_the_query() {
+        for (pattern, prefix) in [
+            ("mine/{id}", "mine/"),
+            ("mine/{id}/x", "mine/"),
+            ("mine", "mine/"),
+            ("{t}/{id}", "mine/"),
+            ("mine/{id}", ""),
+        ] {
+            on_each_store(|backend, store| {
+                let exec = WasmtimeExecutor::new(store).expect("executor");
+                for (p, m) in [("mine/1", "d"), ("mine/2", "c"), ("mine/3", "b"), ("mine/4", "a")] {
+                    put_protected(&exec, p, "alice", r#"{"read":["public"]}"#, &[("m", m), ("body", "x")]);
+                }
+                exec.ctx.registry.insert(
+                    pattern,
+                    "decl",
+                    verb_owned_by("alice", acl_pdef("m", PropScope::Instance, Subject::Owner, Subject::Owner)),
+                );
+                let got = exec.ctx.query_objects_capped(TokenPlane::Query, prefix, Some("m"), false, None, 10, None, &bob(), 2);
+                assert!(matches!(got, Err(crate::PageTokenError::ScanBound)), "{backend}: {pattern} under {prefix:?}: {got:?}");
+            });
+        }
+    }
+
+    /// A row the caller may not read at all never appears in a placed walk, and its stored value stays out
+    /// of every cursor; the other rows place by what the caller may read on each.
+    #[test]
+    fn placed_walk_skips_an_object_level_denied_row() {
+        const SECRET: &str = "m-z-denied-row-5b3e";
+        on_each_store(|backend, store| {
+            let exec = WasmtimeExecutor::new(store).expect("executor");
+            put_protected(&exec, "od/1", "alice", r#"{"read":["public"]}"#, &[("m", "a"), ("body", "x")]);
+            put_protected(&exec, "od/2", "alice", r#"{"read":["owner"]}"#, &[("m", SECRET), ("body", "x")]);
+            put_protected(&exec, "od/3", "bob", r#"{"read":["public"]}"#, &[("m", "b"), ("body", "x")]);
+            put_protected(&exec, "od/4", "alice", r#"{"read":["public"]}"#, &[("m", "c"), ("body", "x")]);
+            exec.ctx.registry.insert(
+                "od",
+                "decl",
+                verb_owned_by("alice", acl_pdef("m", PropScope::Instance, Subject::Owner, Subject::Owner)),
+            );
+            assert_placement(&exec, backend, "m", "od/", &bob(), &[("od/1", ""), ("od/4", ""), ("od/3", "b")], &[SECRET]);
+            assert_placement(&exec, backend, "m", "od/", &alice(), &[("od/3", ""), ("od/1", "a"), ("od/4", "c"), ("od/2", SECRET)], &[]);
+        });
+    }
+
+    /// A row-dependent declaration of the column outside the queried prefix covers none of its rows, so it
+    /// leaves a readable column on the stored-value order: a scan bound smaller than the prefix ends a short
+    /// page with a cursor (the static scan), never `ScanBound` (the placed one). Another tenant's
+    /// declaration must not move this caller's query onto the scan that examines the whole prefix.
+    #[test]
+    fn a_row_dependent_declaration_outside_the_prefix_leaves_a_readable_column_on_static_order() {
+        on_each_store(|backend, store| {
+            let exec = WasmtimeExecutor::new(store).expect("executor");
+            for (p, m) in [("mine/1", "d"), ("mine/2", "c"), ("mine/3", "b"), ("mine/4", "a")] {
+                put_protected(&exec, p, "alice", r#"{"read":["public"]}"#, &[("m", m), ("body", "x")]);
+            }
+            exec.ctx.registry.insert(
+                "theirs/{id}",
+                "decl",
+                verb_owned_by("alice", acl_pdef("m", PropScope::Instance, Subject::Owner, Subject::Owner)),
+            );
+            let bob = bob();
+            for plane in [TokenPlane::Listing, TokenPlane::Query] {
+                let (rows, tok) = exec
+                    .ctx
+                    .query_objects_capped(plane, "mine/", Some("m"), false, None, 10, None, &bob, 2)
+                    .unwrap_or_else(|e| panic!("{backend}: {plane:?}: {e:?}"));
+                let got: Vec<(&str, &str)> = rows.iter().map(|r| (r.path.as_str(), r.order_value.as_str())).collect();
+                assert_eq!(got, vec![("mine/4", "a"), ("mine/3", "b")], "{backend}: {plane:?}: value order, capped");
+                assert!(tok.is_some(), "{backend}: {plane:?}: a short page carries a cursor");
+            }
+        });
+    }
+
+    /// A column the caller may read on every row stays an ordered store query on every backend: a page of
+    /// two from thirty rows answers under a scan bound of eight, where a scan of the whole prefix would fail
+    /// `ScanBound`. Guards the placement from taking over the static case.
+    #[test]
+    fn a_statically_readable_column_is_ordered_by_the_store_not_by_scanning_the_prefix() {
+        on_each_store(|backend, store| {
+            let exec = WasmtimeExecutor::new(store).expect("executor");
+            for i in 0..30 {
+                put_protected(&exec, &format!("st/{i:02}"), "alice", r#"{"read":["public"]}"#, &[("m", &format!("v{:02}", 29 - i)), ("body", "x")]);
+            }
+            exec.ctx.registry.insert(
+                "st",
+                "decl",
+                verb_owned_by("alice", acl_pdef("m", PropScope::Instance, Subject::Public, Subject::Owner)),
+            );
+            for plane in [TokenPlane::Listing, TokenPlane::Query] {
+                let (rows, tok) = exec
+                    .ctx
+                    .query_objects_capped(plane, "st/", Some("m"), false, None, 2, None, &bob(), 8)
+                    .unwrap_or_else(|e| panic!("{backend}: {plane:?}: {e:?}"));
+                let got: Vec<(&str, &str)> = rows.iter().map(|r| (r.path.as_str(), r.order_value.as_str())).collect();
+                assert_eq!(got, vec![("st/29", "v00"), ("st/28", "v01")], "{backend}: {plane:?}: ordered by the stored value");
+                assert!(tok.is_some(), "{backend}: {plane:?}: more rows follow");
+            }
+        });
+    }
+
+    /// A placed ordering needs every row before it can name the first, so a scan bound smaller than the
+    /// prefix fails `ScanBound` on both planes, never a short page that looks like the end; a bound that
+    /// fits the prefix answers.
+    #[test]
+    fn placed_ordering_past_the_scan_bound_fails_instead_of_ending_early() {
+        on_each_store(|backend, store| {
+            let exec = WasmtimeExecutor::new(store).expect("executor");
+            for (p, owner) in [("cap/1", "alice"), ("cap/2", "bob"), ("cap/3", "alice"), ("cap/4", "bob")] {
+                put_protected(&exec, p, owner, r#"{"read":["public"]}"#, &[("m", "v"), ("body", "x")]);
+            }
+            exec.ctx.registry.insert(
+                "cap",
+                "decl",
+                verb_owned_by("alice", acl_pdef("m", PropScope::Instance, Subject::Owner, Subject::Owner)),
+            );
+            let bob = bob();
+            for plane in [TokenPlane::Listing, TokenPlane::Query] {
+                let run = |cap: usize| exec.ctx.query_objects_capped(plane, "cap/", Some("m"), false, None, 10, None, &bob, cap);
+                assert!(matches!(run(3), Err(crate::PageTokenError::ScanBound)), "{backend}: {plane:?} cap below the prefix");
+                let (rows, tok) = run(4).unwrap_or_else(|e| panic!("{backend}: {plane:?} cap at the prefix: {e:?}"));
+                assert_eq!(rows.len(), 4, "{backend}: {plane:?}");
+                assert!(tok.is_none(), "{backend}: {plane:?}");
+            }
+        });
     }
 
     /// A reserved `$` ordering column is an empty page BEFORE the token is looked at
@@ -9481,7 +10310,7 @@ mod tests {
             d.instance_attrs.insert("ip".into(), "i".into());
             d.wrote_instance.insert("ip".into());
             arm(&probe);
-            super::persist_object_data_checked(&exec.ctx, &d, &bob(), exec.ctx.atomic_invocation).unwrap_or_else(|e| panic!("[atomic={atomic}] commit: {e:?}"));
+            super::persist_object_data_checked(&exec.ctx, &d, &bob(), exec.ctx.atomic_invocation, None).unwrap_or_else(|e| panic!("[atomic={atomic}] commit: {e:?}"));
             assert_write_event_precedes_delete(&probe, "onChange");
         }
     }
@@ -10366,20 +11195,19 @@ mod tests {
         let store: Arc<dyn VerbStore> =
             Arc::new(crate::store::FsStore::open(dir.path()).expect("open FsStore"));
         let exec = WasmtimeExecutor::new(store).expect("executor");
-        // A verb bound exactly to "thing" (coupled/auto-create shape), owned by
+        // A verb bound exactly to "thing" (coupled shape), owned by
         // the same principal that will own and delete the object.
         exec.deploy("thing:poke", &r2i1_tiny_component(), r2i1_opts())
             .expect("deploy the bound verb");
-        // Auto-create's own object materialization step, done directly here (this
-        // level bypasses the HTTP object-binding gate, same as
-        // `manage::remove_tests`): a first PUT by thing_owner auto-assigns
+        // The object is created directly here (this level bypasses the HTTP
+        // object-binding gate, same as `manage::remove_tests`): a first PUT by thing_owner auto-assigns
         // `$owner` to her (no `$owner` supplied — an explicit one on a CREATE
         // is refused, because ownership is fixed, ADR-0111), so the
         // delete-gate and the cascade's write-authority check both admit her.
         let mut attrs = BTreeMap::new();
         attrs.insert("body".to_string(), serde_json::Value::from("hi".to_string()));
         exec.object_put("thing", &thing_owner(), attrs, None)
-            .expect("materialize the auto-created object");
+            .expect("create the object");
         assert!(
             exec.resolve_kind("thing:poke").is_some(),
             "sanity: the bound verb is served pre-refusal"
@@ -11391,7 +12219,7 @@ mod tests {
         }
     }
 
-    // ---- restact#205: `capture_store_fault` hands over ONLY the failure the caller logs ----
+    // ---- restact#205: store-fault records ----
 
     /// Run `f` under a subscriber that writes every event's formatted message to a buffer
     /// (the llm.rs `with_default` pattern) and return that text.
@@ -11485,7 +12313,7 @@ mod tests {
         let layer = crate::telemetry::test_capture::CaptureLayer::new();
         let sub = tracing_subscriber::registry().with(layer.clone());
         tracing::subscriber::with_default(sub, || {
-            let _ = super::persist_object_data_checked(&exec.ctx, &d, &alice(), exec.ctx.atomic_invocation);
+            let _ = super::persist_object_data_checked(&exec.ctx, &d, &alice(), exec.ctx.atomic_invocation, None);
         });
         assert_eq!(store.injected(), 1, "the commit reload fault must fire");
         layer
@@ -11513,118 +12341,15 @@ mod tests {
         }
     }
 
-    /// A def-key record held by `capture_store_fault` keeps `restact.wasm` when re-emitted.
-    #[test]
-    fn captured_def_key_fault_keeps_its_target_on_re_emit() {
-        use tracing_subscriber::layer::SubscriberExt as _;
-        let layer = crate::telemetry::test_capture::CaptureLayer::new();
-        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer.clone()), || {
-            let (_out, cause): (Result<(), ()>, _) = capture_store_fault(|| {
-                let _ = super::store_fault_def_key("@shared/d/{id}", "read", &io_err("boom"));
-                Ok(())
-            });
-            assert!(cause.is_none(), "an Ok result owns no cause");
-        });
-        let ev = layer.events();
-        assert_eq!(ev.len(), 1, "{ev:?}");
-        assert_eq!(ev[0].target, crate::telemetry::facade::TARGET_WASM);
-    }
-
-    fn io_err(msg: &str) -> std::io::Error {
-        std::io::Error::other(msg.to_string())
-    }
-
-    fn records_for(text: &str, path: &str) -> usize {
-        text.lines()
-            .filter(|l| l.contains(&format!("object store write failed for '{path}'")))
-            .count()
-    }
-
-    /// Finding 1: a fault inside a capture whose closure still returns Ok (e.g. a lifecycle
-    /// hook's `setAt` under the auto-create `put`) is nobody's to absorb: it must still log.
-    #[test]
-    fn capture_store_fault_ok_result_still_logs_the_fault_once() {
-        let text = logged(|| {
-            let (out, _cause) = capture_store_fault(|| {
-                let _ = store_fault("hook/faulted", "write", &io_err("disk gone"));
-                Ok::<(), ()>(())
-            });
-            assert!(out.is_ok());
-        });
-        assert_eq!(records_for(&text, "hook/faulted"), 1, "log was:\n{text}");
-        assert!(text.contains("disk gone"), "the io cause must be in the record:\n{text}");
-    }
-
-    /// Finding 1: the stash keeps only the first cause, so a second fault used to vanish.
-    #[test]
-    fn capture_store_fault_ok_result_logs_every_fault_not_just_the_first() {
-        let text = logged(|| {
-            let (_out, _cause) = capture_store_fault(|| {
-                let _ = store_fault("hook/one", "write", &io_err("first cause"));
-                let _ = store_fault("hook/two", "write", &io_err("second cause"));
-                Ok::<(), ()>(())
-            });
-        });
-        assert_eq!(records_for(&text, "hook/one"), 1, "log was:\n{text}");
-        assert_eq!(records_for(&text, "hook/two"), 1, "log was:\n{text}");
-    }
-
-    /// The property commit e55667b established, kept: a FAILED capture (the closure returns Err)
-    /// logs nothing here and returns its fault's cause for the caller's one record.
-    #[test]
-    fn capture_store_fault_err_result_is_absorbed_into_the_returned_cause() {
-        let text = logged(|| {
-            let (out, cause) = capture_store_fault(|| {
-                let _ = store_fault("auto/failed", "write", &io_err("no space"));
-                Err::<(), ()>(())
-            });
-            assert!(out.is_err());
-            assert!(cause.as_deref().is_some_and(|c| c.contains("no space")), "cause: {cause:?}");
-        });
-        assert_eq!(records_for(&text, "auto/failed"), 0, "log was:\n{text}");
-    }
-
-    /// Finding 2: a panicking closure must not leave the capture installed on a reused
-    /// blocking-pool thread (cf. HookDepthGuard, with_request_actor).
-    #[test]
-    fn capture_store_fault_is_cleared_when_the_closure_panics() {
-        let text = logged(|| {
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                capture_store_fault(|| -> () { panic!("native hook boom") })
-            }));
-            assert!(r.is_err());
-            let _ = store_fault("after/panic", "write", &io_err("later fault"));
-        });
-        assert_eq!(records_for(&text, "after/panic"), 1, "log was:\n{text}");
-    }
-
-    /// restact#395: a fault recorded INSIDE the capture before the closure panics is still
-    /// logged (once) when the guard drops, not only cleared. The test above pins the clearing.
-    #[test]
-    fn capture_store_fault_logs_a_fault_recorded_before_the_closure_panics() {
-        let text = logged(|| {
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                capture_store_fault(|| -> () {
-                    let _ = store_fault("before/panic", "write", &io_err("fault before the boom"));
-                    panic!("native hook boom")
-                })
-            }));
-            assert!(r.is_err());
-        });
-        assert_eq!(records_for(&text, "before/panic"), 1, "log was:\n{text}");
-        assert!(text.contains("fault before the boom"), "the io cause must be in the record:\n{text}");
-    }
-
     fn anchor_walk_records(text: &str, path: &str) -> usize {
         text.lines()
             .filter(|l| l.contains(&format!("policy anchor walk failed closed for '{path}'")))
             .count()
     }
 
-    /// restact#395: a gate that refuses on an unreadable ancestor, outside any capture, writes
-    /// ONE record carrying the object path.
+    /// restact#395: a gate that refuses on an unreadable ancestor writes ONE record carrying the object path.
     #[test]
-    fn anchor_walk_refusal_outside_a_capture_logs_its_path_record_once() {
+    fn anchor_walk_refusal_logs_its_path_record_once() {
         let (exec, fs) = exec_inherit_faulty();
         fs.fail_get_attrs("ws");
         let text = logged(|| {
@@ -11633,31 +12358,6 @@ mod tests {
         });
         assert!(fs.injected() > 0, "the injected ancestor fault was never exercised");
         assert_eq!(anchor_walk_records(&text, "ws/new1"), 1, "log was:\n{text}");
-    }
-
-    /// restact#395: a FAILED auto-create (the deploy path wraps `object_put` in
-    /// `capture_store_fault` and writes its own one record carrying the path) must not also
-    /// leave the anchor-walk record behind: the cause rides the caller's record instead. RED
-    /// today: `anchor_walk_refusal` logs straight through `tracing::warn!`, so the capture
-    /// neither absorbs it nor hands back a cause, and the path is logged twice.
-    #[test]
-    fn a_failed_auto_create_over_an_unreadable_ancestor_leaves_one_path_record() {
-        let (exec, fs) = exec_inherit_faulty();
-        fs.fail_get_attrs("ws");
-        let text = logged(|| {
-            let (put, cause) = capture_store_fault(|| exec.object_put("ws/new1", &alice(), BTreeMap::new(), None));
-            assert!(put.is_err(), "the create under an unreadable anchor must be refused, got {put:?}");
-            assert!(
-                cause.is_some(),
-                "the anchor-walk fault must come back as the cause for the caller's one record"
-            );
-        });
-        assert!(fs.injected() > 0, "the injected ancestor fault was never exercised");
-        assert_eq!(
-            anchor_walk_records(&text, "ws/new1"),
-            0,
-            "the capture must absorb the anchor-walk record (the caller logs the one record); log was:\n{text}"
-        );
     }
 
     // ---- restact#407 (= #295 M10) + #295 M1/M3/M7/M8/M9: ADR-0112 amendment, inherited
@@ -12213,7 +12913,7 @@ mod tests {
                 d.instance_attrs.remove(name);
                 d.wrote_instance.insert(name.into());
                 let before = exec.ctx.store.get_attrs("m1/1").expect("attrs");
-                let r = super::persist_object_data_checked(&exec.ctx, &d, &bob(), exec.ctx.atomic_invocation);
+                let r = super::persist_object_data_checked(&exec.ctx, &d, &bob(), exec.ctx.atomic_invocation, None);
                 assert!(
                     matches!(&r, Err(InvokeError::Forbidden(m)) if *m == format!("'{name}' is in a reserved namespace")),
                     "[atomic={atomic}] {name}: {r:?}"
@@ -12249,7 +12949,7 @@ mod tests {
             },
         );
         let before = exec.ctx.store.get_attrs("m1/1").expect("attrs");
-        let r = super::persist_object_data_checked(&exec.ctx, &d, &bob(), exec.ctx.atomic_invocation);
+        let r = super::persist_object_data_checked(&exec.ctx, &d, &bob(), exec.ctx.atomic_invocation, None);
         assert!(
             matches!(&r, Err(InvokeError::Forbidden(m)) if m == "'$policy' is in a reserved namespace"),
             "{r:?}"
@@ -12279,7 +12979,7 @@ mod tests {
         d.wrote_instance.insert("ip".into());
         d.shared_attrs.insert("sp".into(), "s".into());
         d.wrote_shared.insert("sp".into());
-        let r = super::persist_object_data_checked(&exec.ctx, &d, &bob(), exec.ctx.atomic_invocation);
+        let r = super::persist_object_data_checked(&exec.ctx, &d, &bob(), exec.ctx.atomic_invocation, None);
         assert!(
             matches!(&r, Err(InvokeError::Refused { code, .. }) if code == "ancestor-claim"),
             "the commit's creation is refused: {r:?}"
@@ -12628,7 +13328,7 @@ mod tests {
         cur.insert("$policy".to_string(), serde_json::Value::from(UNPARSEABLE_POLICY.to_string()));
         exec.ctx.store.put_attrs("m1/1", &cur).expect("corrupt");
         let before = exec.ctx.store.get_attrs("m1/1").expect("attrs");
-        let r = super::persist_object_data_checked(&exec.ctx, &d, &bob(), exec.ctx.atomic_invocation);
+        let r = super::persist_object_data_checked(&exec.ctx, &d, &bob(), exec.ctx.atomic_invocation, None);
         assert!(matches!(r, Err(InvokeError::Unavailable(_))), "{r:?}");
         assert_eq!(exec.ctx.store.get_attrs("m1/1").expect("attrs"), before, "nothing committed");
     }
@@ -12701,7 +13401,7 @@ mod tests {
         cur.insert("$policy".to_string(), serde_json::Value::from(UNPARSEABLE_POLICY.to_string()));
         exec.ctx.store.put_attrs("m2/1", &cur).expect("corrupt");
         let before = exec.ctx.store.get_attrs("m2/1").expect("attrs");
-        let r = super::persist_object_data_checked(&exec.ctx, &d, &bob(), exec.ctx.atomic_invocation);
+        let r = super::persist_object_data_checked(&exec.ctx, &d, &bob(), exec.ctx.atomic_invocation, None);
         assert!(matches!(r, Err(InvokeError::Unavailable(_))), "{r:?}");
         assert_eq!(exec.ctx.store.get_attrs("m2/1").expect("attrs"), before, "nothing committed");
     }
@@ -12870,7 +13570,7 @@ mod tests {
             }
             exec.ctx.store.put_attrs("m3/1", &cur).expect("corrupt");
             let before = exec.ctx.store.get_attrs("m3/1").expect("attrs");
-            let r = super::persist_object_data_checked(&exec.ctx, &d, &bob(), exec.ctx.atomic_invocation);
+            let r = super::persist_object_data_checked(&exec.ctx, &d, &bob(), exec.ctx.atomic_invocation, None);
             assert!(matches!(r, Err(InvokeError::Unavailable(_))), "[{shape}] {r:?}");
             assert_eq!(exec.ctx.store.get_attrs("m3/1").expect("attrs"), before, "[{shape}] nothing committed");
         }

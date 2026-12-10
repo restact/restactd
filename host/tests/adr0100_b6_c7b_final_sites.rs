@@ -173,7 +173,7 @@
 //!
 //! Every test here that needs the JS runner SKIPs (and passes) when the
 //! artifact is absent and `RESTACT_REQUIRE_JS` is unset -- the state of
-//! a `cargo test` run before any runner build. CI's `suites` job runs
+//! a `cargo test` run before any runner build. CI's `suites-host` job runs
 //! `scripts/ci/host-tests.sh` (RESTACT_REQUIRE_JS=1, this binary pinned to
 //! `--test-threads=4`) after its required js-runner build, so the rule-8
 //! sentinel twins and the worker pin run for real in hosted CI.
@@ -207,6 +207,8 @@ use std::time::{Duration, Instant};
 
 #[path = "support/bound_port.rs"]
 mod bound_port;
+#[path = "common/shared_compile_cache.rs"]
+mod shared_compile_cache;
 use bound_port::wait_for_bound_port;
 
 /// Every knob this file (or an inherited shell) could set, explicitly unset
@@ -234,10 +236,7 @@ fn strip_env(cmd: &mut Command) {
         "RESTACT_JS_RUNNER_WASM",
         "RESTACT_JS_RUNNER_SHA",
         "RESTACT_PY_RUNNER_WASM",
-        "RESTACT_SITE_DIR",
-        "RESTACT_DEMO_WASM",
-        "RESTACT_RENDER_WASM",
-        "RESTACT_DOCS_DIR",
+        "RESTACT_SEED_DIRS",
         "RESTACT_DEMO_NATIVE",
     ] {
         cmd.env_remove(k);
@@ -305,6 +304,7 @@ impl HostProc {
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
+        let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
         let mut child = cmd.spawn().expect("spawn restactd");
         let err = spawn_reader(child.stderr.take().expect("piped stderr"));
         let out = spawn_reader(child.stdout.take().expect("piped stdout"));
@@ -327,6 +327,7 @@ impl HostProc {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+        warm.warmed(&String::from_utf8_lossy(&out.lock().expect("log mutex")));
         Self { child, base, err, out, _owned: None }
     }
 

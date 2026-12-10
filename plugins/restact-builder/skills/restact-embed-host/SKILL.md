@@ -48,12 +48,11 @@ route) and `references/hostbuilder.md` for the full distilled API.
 ## The workflow
 
 1. **Build a `HostBuilder`** with `HostBuilder::new()`, chaining `.register_native_verb(...)`,
-   `.register_route(...)`, `.reserve_subject_prefix(...)`, and (opt-in) `.with_builtin_site()`. All
-   four are chainable and return `Self`.
+   `.register_route(...)`, and `.reserve_subject_prefix(...)`. All
+   three are chainable and return `Self`.
 2. **Serve** with `restactd::run(builder)` — it opens the configured backends (the same
    `RESTACT_*` env vars as the stock host), applies your builder, bootstraps, and serves.
-   Every operational knob stays in the host config; embedding only *adds* verbs, routes, and
-   (opt-in) the reference host's own demo site.
+   Every operational knob stays in the host config; embedding only *adds* verbs and routes.
 
 ```rust
 use std::sync::Arc;
@@ -90,9 +89,11 @@ per-tenant quota.
   `subject()`/`invoker()` (`Result`; the caller as an uploaded verb of the same owner reads it: pairwise by default)/`claim`/`actor`/`subject_kind`/`is_anonymous`/`roles`/`scopes`/`groups`, `set_subject`/`set_subject_at`, and the `real_*` accessors (`real_subject`, `real_invoker`, `real_claim`, `real_actor`, `real_principal`) for server-side use only: a real value must never reach a verb an untrusted party wrote, since whatever a native verb returns reaches every verb that composes it (ADR-0173 D9),
   `accept`/`header`/`method`/`set_content_type` (representation negotiation),
   `get_bytes(path)` (binary values), `block_on(future)` (drive outbound HTTP), `object_path()`.
-- **Default-vs-override.** A native verb is a *default* that an uploaded verb at the same
-  `(object, verb)` key **shadows** — deploy an upload and it wins; un-deploy and the native
-  re-appears. This is how you ship a sensible built-in a user may replace. At the native's exact key a replacement must also pass the native's own `write` policy; an anonymous-owned native (`Policy::default_for("anonymous")`) admits no signed-in user on an authenticated host, so users override it at a more specific route on an object they own.
+- **Default-vs-override.** No upload can write a native verb's own `(object, verb)` key (`403`). An
+  upload at a more specific route **shadows** it on the paths it matches only if you register the
+  native with `.shadow(Shadow::Allow)`; by default that upload is refused `403`. With the opt-in, deploy
+  an upload and it wins there; un-deploy and the native re-appears. This is how you ship a sensible
+  built-in a user may replace on their own object.
 
 ## Custom routes — URLs the protocol doesn't define
 
@@ -114,9 +115,8 @@ The host rejects a presented-but-invalid credential with `401` before the handle
   `RESTACT_COMPILE_CHILD` set. A binary that cannot enter `run` first names one that can with
   `HostBuilder::compile_child_exe(path)`; otherwise boot refuses with a probe failure.
 - **A colliding custom-route `(path, method)` panics at startup** (an operator error, surfaced
-  loudly). Custom routes are mounted only in the parent's router; native verbs, in both. A
-  default `HostBuilder` mounts NO built-in site, so `GET /` and the other 19 site paths are
-  free — they collide only if `.with_builtin_site()` is on.
+  loudly). Custom routes are mounted only in the parent's router; native verbs, in both. The host
+  serves no website (ADR-0194), so `GET /` and every path outside the protocol's prefixes are free.
 - **Verify the live path.** `RESTACT_DEMO_NATIVE=1` against the *stock* binary registers a
   demo native verbs (`sys:objects`, `sys:query`, the accessor `notes/{id}:get` and the action
   `ctr/{id}:bump`) and a demo route

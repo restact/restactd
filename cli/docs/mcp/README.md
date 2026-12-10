@@ -136,7 +136,9 @@ Unset keeps the default; an empty value is an error.
 
 - `RESTACT_MCP_HOST_URL`: the server to bridge; a base URL, which may carry a path prefix. When neither this nor `RESTACT_MCP_HOSTS` is set,
   the URL comes from the selected `restact` context (`--context`, `--url`), and so does the token
-  unless `RESTACT_MCP_BEARER` is set. The context's token goes only to that context's own URL. With
+  unless `RESTACT_MCP_BEARER` is set. The context's token goes only to that context's own URL. A
+  grant context is the exception (see Authentication): over stdio it supplies a token the bridge
+  exchanges for itself. With
   no server chosen at all, the bridge uses `http://127.0.0.1:8080` and sends it no token.
 - `RESTACT_MCP_HOSTS`: several servers at once, as `alpha=http://a:8080,beta=http://b:8080`. It
   replaces `RESTACT_MCP_HOST_URL`. Each name matches `^[a-zA-Z0-9_-]{1,32}$`, may not contain `--` or end in `-` (tool names are
@@ -156,7 +158,7 @@ Unset keeps the default; an empty value is an error.
 ### Authentication
 
 - `RESTACT_MCP_BEARER`: the token sent to the server. Unset means anonymous, and the server's own
-  settings decide what an anonymous caller may do. Under `RESTACT_MCP_LISTEN` it is the identity of
+  settings decide what an anonymous caller may do. Set on a grant context (below), it exits 2. Under `RESTACT_MCP_LISTEN` it is the identity of
   every local client that sends no token of its own, so it needs `RESTACT_MCP_ALLOW_SHARED_LISTENER`.
 - `RESTACT_MCP_BEARER_<NAME>`: the token for one `RESTACT_MCP_HOSTS` entry, with the name
   uppercased (`RESTACT_MCP_BEARER_ALPHA` for `alpha`).
@@ -174,9 +176,21 @@ Unset keeps the default; an empty value is an error.
   A listed tool can therefore be unknown to the client's own token at call time; such a client calls
   the route through `invoke_verb` instead.
 
+A grant context (`restact grant create AGENT`, then `restact --context AGENT mcp`) is a stdio-only
+credential. The bridge exchanges the grant for its own 15-minute token the first time a call needs
+one and again shortly before it ends. Concurrent calls share one exchange, and the token stays in
+memory. `RESTACT_MCP_BEARER` or `RESTACT_TOKEN` set beside a grant context exits 2, so a leftover
+variable cannot replace the grant. Once the grant has expired or been revoked, every tool call is a
+tool error that names `restact grant create AGENT`, and the bridge stays up. On macOS, where the grant
+secret is in the login Keychain, a locked or unavailable Keychain is a tool error on a tool call and an
+internal error on `tools/list` and `resources/*`; the bridge stays up there too. Under
+`RESTACT_MCP_LISTEN` the context supplies the URL only and a stderr line says the grant is not
+used. `RESTACT_MCP_HOSTS` and `RESTACT_MCP_HOST_URL` read no contexts, so no grant applies. See
+[Tokens](../../../docs/cli.md#tokens).
+
 The bridge picks the first that applies: the request's header (HTTP only), then
 `RESTACT_MCP_BEARER_<NAME>`, then `RESTACT_MCP_BEARER` (with several hosts, only under `RESTACT_MCP_SHARED_BEARER=1`), then (over stdio, with one server taken
-from the context) `RESTACT_TOKEN` or the context's stored token, then anonymous. A session id is never a
+from the context) `RESTACT_TOKEN`, the context's stored token or the grant's own exchanged token, then anonymous. A session id is never a
 credential: a request that arrives without its own header gets the configured token, not the token
 of an earlier request in the same session.
 
@@ -204,7 +218,7 @@ variable it held back; set `RESTACT_URL` or `RESTACT_MCP_HOST_URL` to send it.
     values as the other switches, and any other value, an empty one included, exits 2. It is
     separate from `RESTACT_MCP_ALLOW_NONLOOPBACK`, which a non-loopback address still needs. A
     listener with neither part needs nothing: each client sends its own token. Stdio is unchanged.
-  - A `restact` context supplies the URL only. Neither its stored token nor `RESTACT_TOKEN` becomes
+  - A `restact` context supplies the URL only. Neither its stored token, its grant nor `RESTACT_TOKEN` becomes
     the default identity; only `RESTACT_MCP_BEARER` does.
   - The bridge needs a chosen server here (`RESTACT_URL`, `RESTACT_MCP_HOST_URL`, `--url` or a
     context), since otherwise each client's header would go to the unchosen default.
@@ -224,6 +238,12 @@ variable it held back; set `RESTACT_URL` or `RESTACT_MCP_HOST_URL` to send it.
   while off). Off by default.
 - `RESTACT_MCP_ALLOW_REGISTRATIONS`: on lists `create_schedule`, `create_subscription` and
   `delete_registration` when the server advertises the feature. Off by default.
+- `RESTACT_MCP_FOREIGN_ACTIONS`: `refuse`, `read-only` or `allow` (default `read-only`; any other value exits 2). It decides what the
+  bridge does with a stateful action that is not provably the caller's own: another principal's, or one that composes (ADR-0190).
+  `allow` runs it as the caller. `read-only` runs it with `Restact-Write-Scope: none`, so it can read but not write, and refuses it
+  where the host does not advertise `invocation-write-scope`. `refuse` refuses it. Ownership comes from the host's
+  `ownedByCaller` marker (`verb-owned-by-caller`); a host that sends none makes every stateful action foreign, so set `allow` for
+  such a host. Functions, inert actions and anonymous calls are never gated.
 - A tool that a setting hides is refused if a client calls it anyway.
 - `RESTACT_MCP_FILE_ROOT`: a directory. Together with `RESTACT_MCP_LISTEN` it needs
   `RESTACT_MCP_ALLOW_SHARED_LISTENER`, because every local process that reaches the listener can use
@@ -247,7 +267,10 @@ The bridge looks for an OpenAPI document to give verb tools real schemas. In ord
 `<base>/openapi.json` or `<base>/openapi.yaml`. If none is found, the tools take any object. A
 server that is down when the bridge starts is tried again on the next `tools/list`. When a request
 carries a token, the document the server advertises at its own address is fetched again with that
-token, so the schemas cover the verbs this caller can see; the token is never sent anywhere else.
+token, so the schemas cover the verbs this caller can see; the token is never sent anywhere else. On a
+grant context the bridge makes no request without the grant's token, so it skips the shared lookup and the
+`<base>/openapi.json` probe: only `RESTACT_MCP_OPENAPI` or the advertised document, fetched with the token,
+applies, and the `restact-mcp:spec/openapi` resource is absent.
 
 - `RESTACT_MCP_OPENAPI`: a file path or `http(s)://` URL to use instead. It only adds schemas to
   tools discovery already lists; it never adds tools. When it is set, it is the only source: a local
@@ -303,6 +326,8 @@ The bridge writes its log and warnings to stderr, each line starting with `resta
   Either this session's delegated grant does not allow the action, or the call reached a verb
   installed under a delegation that is now paused. The host's detail says which, and what ends it
   (for a paused stamp, its owner re-saving it).
+  The host's own `/mcp` facet admits the same delegated token where the host advertises
+  `mcp-delegated-tokens`.
 - **A tool call returns a tool error naming an HTTP status from discovery.** The host answered the
   discovery fetch with a failure (a `401` or `503`, say). A problem body comes back as the problem; a
   non-problem body as an `HTTP <status>` problem line. This covers every tool, including
@@ -319,7 +344,7 @@ cargo clippy -p restact --all-targets -- -D warnings
 make mcp-black-box                                     # end-to-end suites, from the repo root
 ```
 
-The end-to-end suites in `cli/scripts/mcp/` (`m0-bridge.sh` to `m15-bearer-per-host.sh`) start a real
+The end-to-end suites in `cli/scripts/mcp/` (`m0-bridge.sh` to `m17-delegated.sh`) start a real
 restactd and drive the bridge over MCP. They need `jq`, `curl` and `openssl` on `PATH`, a built
 restactd, and the JavaScript runner:
 

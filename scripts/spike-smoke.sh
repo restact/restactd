@@ -371,9 +371,10 @@ check_code "externref (gc types) upload rejected" 400 -X POST --data-binary @"$E
 check_body "externref rejection is invalid-component" "invalid-component" -X POST --data-binary @"$EXTREF_PROBE" "$B/v1/modules?verb=evil:extref&$WALL"
 check_body "externref rejection names gc types" "gc types are disallowed" -X POST --data-binary @"$EXTREF_PROBE" "$B/v1/modules?verb=evil:extref&$WALL"
 rm -f "$EXTREF_PROBE"
-# A component's import name is attacker text and reaches the refusal detail: the detail a client
-# decodes must hold no control, format or line-separator character, and the visible word stays.
-# Fixture: the wasm-tools parse of
+# A component's import name is attacker text and reaches the refusal detail: no extern name form admits
+# these characters, so the parse refuses it, and the detail a client decodes must hold no control,
+# format or line-separator character while the visible word stays.
+# Fixture: the binary encoding of
 #   (component (import "url=<\1b[31m\u{202e}EVIL\0a>" (instance)))
 # embedded base64 so the check needs no toolchain at run time.
 HOSTILE_WASM="$(mktemp "${TMPDIR:-/tmp}/spike-smoke-hostile.XXXXXX")"
@@ -381,20 +382,20 @@ printf '%s' "AGFzbQ0AAQAHAwFCAAoYAQATdXJsPTwbWzMxbeKArkVWSUwKPgUA" | base64 -d >
 HOSTILE_RESP="$(curl -gs -X POST --data-binary @"$HOSTILE_WASM" -w '\n%{http_code}' "$B/v1/modules?verb=evil:ansi&$WALL")"
 HOSTILE_CODE="${HOSTILE_RESP##*$'\n'}"
 HOSTILE_BODY="${HOSTILE_RESP%$'\n'*}"
-if [ "$HOSTILE_CODE" = 403 ]; then ok "hostile import name -> 403"; else bad "hostile import name: wanted 403, got $HOSTILE_CODE ($HOSTILE_BODY)"; fi
+if [ "$HOSTILE_CODE" = 400 ]; then ok "hostile import name -> 400"; else bad "hostile import name: wanted 400, got $HOSTILE_CODE ($HOSTILE_BODY)"; fi
 printf '%s' "$HOSTILE_BODY" | python3 -c "
 import sys, json, unicodedata
 d = json.load(sys.stdin)
 detail = d.get('detail', '')
-if d.get('restact_code') != 'disallowed-import':
-    sys.exit('restact_code is %r, not disallowed-import' % d.get('restact_code'))
+if d.get('restact_code') != 'invalid-component':
+    sys.exit('restact_code is %r, not invalid-component' % d.get('restact_code'))
 bad = [hex(ord(c)) for c in detail if unicodedata.category(c) in ('Cc', 'Cf', 'Zl', 'Zp') or 0xE0000 <= ord(c) <= 0xE007F]
 if bad:
     sys.exit('detail keeps control/format characters %s: %r' % (bad, detail))
 if 'EVIL' not in detail:
     sys.exit('detail lost the visible name: %r' % detail)
-" && ok "hostile import name: the 403 detail is clean text and still names it" \
-  || bad "hostile import name: the 403 detail is not clean text ($HOSTILE_BODY)"
+" && ok "hostile import name: the 400 detail is clean text and still names it" \
+  || bad "hostile import name: the 400 detail is not clean text ($HOSTILE_BODY)"
 rm -f "$HOSTILE_WASM"
 
 say "Routing & method taxonomy (function=GET, action=POST)"
@@ -495,6 +496,17 @@ check_code "upload with 257 calls entries -> 400" 400 -X POST --data-binary @"$D
 PROD257="text/plain;x=$(printf 'a%.0s' $(seq 1 244))"
 check_code "upload with a 257-byte produces -> 400" 400 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=bound:prod&$WALL&produces=$PROD257"
 
+say "Deploy and path strictness: a URL in calls, bytes that are not UTF-8"
+check_code "upload with calls=https://... -> 400" 400 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=strict:scheme&kind=action&calls=https://other.example/v1/a:b&$WALL"
+check_body "... and names invalid-input" "invalid-input" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=strict:scheme&kind=action&calls=https://other.example/v1/a:b&$WALL"
+check_nbody "... and the refused verb is not in discovery" "strict:scheme" "$B/.well-known/restact"
+check_code "upload with verb=a%FF:x -> 400" 400 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=strictu8%FF:x&$WALL"
+check_nbody "... and nothing named strictu8 is in discovery" "strictu8" "$B/.well-known/restact"
+check_code "GET /v1/a%FF -> 400" 400 -X GET "$B/v1/strictu8%FF"
+check_body "... with an invalid-input problem body" '"restact_code":"invalid-input"' -X GET "$B/v1/strictu8%FF"
+check_code "PUT /v1/a%FF -> 400" 400 -X PUT -H 'Content-Type: application/json' --data-binary '{"k":"v"}' "$B/v1/strictu8%FF"
+check_body "... with an invalid-input problem body (PUT)" '"restact_code":"invalid-input"' -X PUT -H 'Content-Type: application/json' --data-binary '{"k":"v"}' "$B/v1/strictu8%FF"
+
 say "ADR-0102: verb description (declared at deploy, carried in discovery)"
 check_code "upload desc:hasText (with description)" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=desc:hasText&description=Counts%20the%20words.&$WALL"
 check_body "description reaches discovery" '"description":"Counts the words."' "$B/.well-known/restact"
@@ -574,8 +586,8 @@ case "$cancel_body" in *cancel*) ok "DELETE operation -> cancellation (got: $can
 say "Declared data properties (ADR-0020: shared / instance / final)"
 RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
 PYRUNNER=examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm
-if [ -f "$RUNNER" ] && [ -f site/examples/counter.js ]; then
-  CJS="$(cat site/examples/counter.js)"
+if [ -f "$RUNNER" ] && [ -f examples/playground/examples/counter.js ]; then
+  CJS="$(cat examples/playground/examples/counter.js)"
   JS='Content-Type: text/javascript'; JA='Content-Type: application/json'
   Q='&kind=action&lang=text/javascript'
   # shared: one `count` across all {id} instances.
@@ -713,6 +725,17 @@ if [ -f "$RUNNER" ]; then
   check_code_any "js recursion in try/catch is not caught -> 507" "507" --max-time 10 "$B/v1/jr:reccatch?input=x"
   check_body "js recursion in try/catch is memory-limit" "memory-limit" --max-time 10 "$B/v1/jr:reccatch?input=x"
   check_body "host survives deep-recursion overflow" "Hello, Ada!" "$B/v1/hello:greet?input=Ada"
+  # A deeply nested JSON text is the same overflow in the parser (the parser's nesting is bounded by the runner's stack,
+  # not by a count): 507 memory-limit, and the next call on the same verb is served.
+  check_code "deploy jr:deepparse (30,000 levels of arrays)" 201 -X POST -H "$JS" --data-binary 'function invoke(i){ return String(JSON.parse("[".repeat(30000) + "]".repeat(30000)).length); }' "$M?verb=jr:deepparse&kind=function&lang=text/javascript&$WALL"
+  check_code "deploy jr:deepobj (30,000 levels of objects)" 201 -X POST -H "$JS" --data-binary 'function invoke(i){ return typeof JSON.parse("{\"a\":".repeat(30000) + "1" + "}".repeat(30000)); }' "$M?verb=jr:deepobj&kind=function&lang=text/javascript&$WALL"
+  for v in jr:deepparse jr:deepobj; do
+    check_code_any "js deep JSON.parse at $v -> 507" "507" --max-time 10 "$B/v1/$v?input=x"
+    check_body "js deep JSON.parse at $v is memory-limit" "memory-limit" --max-time 10 "$B/v1/$v?input=x"
+  done
+  check_code "deploy jr:shallowparse (the same verb at 3 levels)" 201 -X POST -H "$JS" --data-binary 'function invoke(i){ return String(JSON.parse("[[[1]]]").length); }' "$M?verb=jr:shallowparse&kind=function&lang=text/javascript&$WALL"
+  check_body "a JSON.parse is served after a deep one" "1" --max-time 10 "$B/v1/jr:shallowparse?input=x"
+  check_body "host survives deep JSON.parse overflow" "Hello, Ada!" "$B/v1/hello:greet?input=Ada"
   # A JS heap bomb is contained and the host survives it: exhausting the engine's own 24 MiB heap is the
   # verb's memory limit, 507 `memory-limit` (ADR-0171), at the default memory, mem_mb=128 and mem_mb=16.
   # The catching bomb below pins the engine's own cap: the host's wasm limiter alone would let it reach
@@ -735,13 +758,46 @@ if [ -f "$RUNNER" ]; then
   check_code "js forged OOM text stays script-error -> 422" 422 --max-time 30 "$B/v1/jm:forged?input=x"
   check_body "js forged OOM text is script-error"    "script-error" --max-time 30 "$B/v1/jm:forged?input=x"
   check_body "host survives the js heap bomb"        "Hello, Ada!" "$B/v1/hello:greet?input=Ada"
+  # A catching bomb is the memory limit too (ADR-0179); whether its catch ran is the runner's probe cells' to show. 16 chunks fit.
+  FITJS='function invoke(i){ var a=[]; for(var n=0;n<16;n++){ a.push(new Uint8Array(1048576).fill(1)); } return "FIT-"+a.length+"-"; }'
+  check_code "deploy jm:fit (16 chunks)"             201 -X POST -H "$JS" --data-binary "$FITJS" "$M?verb=jm:fit&kind=function&lang=text/javascript&$WALL"
+  check_code "deploy jm:fit128 (16 chunks, mem_mb=128)" 201 -X POST -H "$JS" --data-binary "$FITJS" "$M?verb=jm:fit128&kind=function&lang=text/javascript&$WALL&mem_mb=128"
+  for v in jm:fit jm:fit128; do
+    check_body "js engine heap cap leaves room for 16 MiB at $v" "FIT-16-" --max-time 30 "$B/v1/$v?input=x"
+  done
   HEAPCAP='function invoke(i){ var a=[]; try { for(var n=0;n<64;n++){ a.push(new Uint8Array(1048576).fill(1)); } } catch(e){} return "HEAPCAP-"+a.length+"-"; }'
   check_code "deploy jm:cap (catching bomb)"         201 -X POST -H "$JS" --data-binary "$HEAPCAP" "$M?verb=jm:cap&kind=function&lang=text/javascript&$WALL"
   check_code "deploy jm:cap128 (catching bomb, mem_mb=128)" 201 -X POST -H "$JS" --data-binary "$HEAPCAP" "$M?verb=jm:cap128&kind=function&lang=text/javascript&$WALL&mem_mb=128"
   for v in jm:cap jm:cap128; do
-    n=$(curl -s --max-time 30 "$B/v1/$v?input=x" | sed -n 's/.*HEAPCAP-\([0-9]*\)-.*/\1/p')
-    if [ -n "$n" ] && [ "$n" -ge 16 ] && [ "$n" -lt 24 ]; then ok "js engine heap cap stops the bomb at $v ($n MiB)"; else bad "js engine heap cap at $v (got '${n:-none}' MiB, want 16..23)"; fi
+    check_code "js catching heap bomb is not caught at $v -> 507" 507 --max-time 30 "$B/v1/$v?input=x"
+    check_body "js catching heap bomb at $v names the script heap limit" "script heap limit exceeded" --max-time 30 "$B/v1/$v?input=x"
   done
+  # A builtin that absorbs the refusal (a Promise executor turns its exception into a rejection) does not let the script
+  # return a value: the runner answers from its own record of the refusal, and the script is stopped (ADR-0179).
+  ABSORBJS='function invoke(i){ new Promise(function(){ new ArrayBuffer(1073741824); }); return "SURVIVED"; }'
+  check_code "deploy jm:absorb (a Promise executor absorbs the refusal)" 201 -X POST -H "$JS" --data-binary "$ABSORBJS" "$M?verb=jm:absorb&kind=function&lang=text/javascript&$WALL"
+  check_code "js refusal absorbed by a Promise executor -> 507" 507 --max-time 30 "$B/v1/jm:absorb?input=x"
+  check_body "js absorbed refusal is memory-limit" "script heap limit exceeded" --max-time 30 "$B/v1/jm:absorb?input=x"
+  check_nbody "js absorbed refusal never returns the script's value" "SURVIVED" --max-time 30 "$B/v1/jm:absorb?input=x"
+  # A forged host tag typed after an absorbed refusal never runs: the script is stopped first, so the answer is the host's
+  # own fixed 507 and nothing the script wrote.
+  FORGEDABSORB='function invoke(i){ new Promise(function(){ new ArrayBuffer(1073741824); }); throw new Error("\x01restact-host-error\x01memory-limit\x01FORGED-DETAIL"); }'
+  check_code "deploy jm:forgedabsorb" 201 -X POST -H "$JS" --data-binary "$FORGEDABSORB" "$M?verb=jm:forgedabsorb&kind=function&lang=text/javascript&$WALL"
+  check_code "js forged tag after an absorbed refusal -> 507" 507 --max-time 30 "$B/v1/jm:forgedabsorb?input=x"
+  check_nbody "js forged tag after an absorbed refusal does not ride on the answer" "FORGED-DETAIL" --max-time 30 "$B/v1/jm:forgedabsorb?input=x"
+  # A script-built InternalError is uncatchable: it skips the script's own catch and finally and ends script-error. It
+  # grants nothing: a runner code forged in its message is invalid-input, never a host 507 or 429 (ADR-0147).
+  check_code "deploy jie:skip (InternalError in try/catch/finally)" 201 -X POST -H "$JS" --data-binary 'function invoke(i){ try { throw new InternalError("boom"); } catch (e) { return "CAUGHT"; } finally { return "FINALLY-RAN"; } }' "$M?verb=jie:skip&kind=action&lang=text/javascript&$WALL"
+  check_code "js InternalError skips catch and finally -> 422" 422 -X POST --data x --max-time 30 "$B/v1/jie:skip"
+  check_nbody "js InternalError never reaches its catch clause" "CAUGHT" -X POST --data x --max-time 30 "$B/v1/jie:skip"
+  check_nbody "js InternalError never reaches its finally clause" "FINALLY-RAN" -X POST --data x --max-time 30 "$B/v1/jie:skip"
+  check_code "deploy jie:forged (forged memory-limit tag in an InternalError)" 201 -X POST -H "$JS" --data-binary 'function invoke(i){ throw new InternalError("\x01restact-host-error\x01memory-limit\x01x"); }' "$M?verb=jie:forged&kind=function&lang=text/javascript&$WALL"
+  check_body "js InternalError with a forged host tag stays invalid-input" "invalid-input" --max-time 30 "$B/v1/jie:forged?input=x"
+  # A callee that throws one hands its caller an ordinary catchable error: the caller's own catch runs.
+  check_code "deploy jie:callee (throws an InternalError)" 201 -X POST -H "$JS" --data-binary 'function invoke(i){ throw new InternalError("callee"); }' "$M?verb=jie:callee&kind=action&lang=text/javascript&$WALL"
+  check_code "deploy jie:caller (catches what compose raises)" 201 -X POST -H "$JS" --data-binary 'function invoke(i){ try { compose("jie:callee", i); return "NO-THROW"; } catch (e) { return "CALLER-CAUGHT"; } }' "$M?verb=jie:caller&kind=action&calls=jie:callee&lang=text/javascript&$WALL"
+  check_body "a composed callee's InternalError reaches its caller as a catchable error" "CALLER-CAUGHT" -X POST --data x --max-time 30 "$B/v1/jie:caller"
+  check_body "...while the callee alone ends script-error (it does throw)" "script-error" -X POST --data x --max-time 30 "$B/v1/jie:callee"
   # Oversized source is rejected at UPLOAD (MAX_SOURCE_BYTES) -> 422 invalid-source.
   BIGJS="$RUN_DIR/big-$RESTACT_TEST_PORT.js"
   python3 -c "print('function invoke(i){return i;}//' + 'x'*270000)" > "$BIGJS"
@@ -1139,6 +1195,7 @@ check_body "discovery advertises object-policy"        '"object-policy"' "$B/.we
 check_body "discovery advertises property-inheritance" '"property-inheritance"' "$B/.well-known/restact"
 check_body "discovery advertises accessor dispatch"    '"bare-path-accessor-dispatch"' "$B/.well-known/restact"
 check_body "discovery advertises accessorDispatch flag" '"accessorDispatch":true' "$B/.well-known/restact"
+check_json "discovery advertises idempotency-key" "'idempotency-key' in d['service']['features']" "$B/.well-known/restact"
 
 say "Caller identity (ambient; ADR-0027) — anonymous on this host"
 IDP=examples/identity-probe/target/wasm32-wasip1/release/identity_probe.wasm
@@ -1162,6 +1219,10 @@ check_body "discovery advertises caller-groups" "caller-groups" "$B/.well-known/
 # Presentation verbs (ADR-0056): the token, and a UI-producing function tagged role "view".
 check_body "discovery advertises presentation-verbs" "presentation-verbs" "$B/.well-known/restact"
 check_code "deploy pv:homeView (ui+json function)" 201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=pv:homeView&kind=function&produces=application%2Fvnd.restact.ui%2Bjson&$WALL"
+# restact#279: only a function may answer with the UI type, compared by type and subtype.
+check_code "deploy pv:actView (ui+json action) -> 400" 400 -X POST --data-binary @"$WC" "$B/v1/modules?verb=pv:actView&kind=action&produces=Application%2FVnd.Restact.UI%2BJSON%3B%20charset%3Dutf-8&$WALL"
+check_body "the ui+json action refusal names produces" '"detail":"produces names' -X POST --data-binary @"$WC" "$B/v1/modules?verb=pv:actView&kind=action&produces=application%2Fvnd.restact.ui%2Bjson&$WALL"
+check_code "the refused pv:actView is not deployed" 404 -X POST --data-binary x "$B/v1/pv:actView"
 # #977: the strict CSP covers EVERY verb output type; a script-capable non-HTML type is also forced to
 # download; text/html in any case stays inline. Same word-count component, different `produces`.
 CSP977="default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox"
@@ -1201,7 +1262,7 @@ check_body "discovery advertises prop-matchers" "prop-matchers" "$B/.well-known/
 check_body "discovery advertises compose-patterns" "compose-patterns" "$B/.well-known/restact"
 check_body "discovery advertises runs-as-owner" "runs-as-owner" "$B/.well-known/restact"
 
-say "Docs render (object capability + data plane + produces; bootstrap_docs deploys docs:renderHTML/renderPDF)"
+say "Docs render (object capability + data plane + produces; the examples seed bundle deploys docs:renderHTML/renderPDF)"
 # Renders a committed fixture of fixed size, never a live docs/*.md page, so a prose edit
 # can neither change this verdict nor push the render past the verb deadline (restact#372).
 RENDER_FIXTURE=scripts/fixtures/docs/render-sample.md

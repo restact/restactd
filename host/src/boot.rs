@@ -649,6 +649,10 @@ pub(crate) fn env_switch(key: &str) -> Result<bool, String> {
 /// restact#433: the minimum HS256 secret length in bytes (RFC 7518 section 3.2).
 const HS256_MIN_SECRET_BYTES: usize = 32;
 
+/// A well-known example value. It is public and passes the length floor, so a host or
+/// `token mint` using it would sign with a secret anyone can read.
+const DOCUMENTED_PLACEHOLDER_SECRET: &str = "replace-with-at-least-32-random-bytes";
+
 /// restact#415: the shared-secret and trusted-header auth variables, checked as
 /// one unit before any is used. A value that is set but unusable (non-Unicode, or
 /// an empty/blank secret or identity header name) refuses boot, and so does a
@@ -667,9 +671,12 @@ pub(crate) fn check_auth_env() -> Result<Option<Vec<u8>>, String> {
     if let Some(s) = secret.as_deref() {
         if s.len() < HS256_MIN_SECRET_BYTES {
             return Err(format!(
-                "RESTACT_JWT_SECRET is too short: an HS256 secret must be at least {HS256_MIN_SECRET_BYTES} bytes (the hash output size); generate one with `openssl rand -base64 32`"
+                "RESTACT_JWT_SECRET is too short: an HS256 secret must be at least {HS256_MIN_SECRET_BYTES} bytes (the hash output size); generate one with `openssl rand -base64 48`"
             ));
         }
+    }
+    if secret.as_deref().is_some_and(|s| s.trim() == DOCUMENTED_PLACEHOLDER_SECRET) {
+        return Err("RESTACT_JWT_SECRET is a published example value, so anyone could sign tokens with it; generate one with `openssl rand -base64 48`".into());
     }
     let identity = env_set("RESTACT_TRUSTED_IDENTITY_HEADER")?;
     if identity.as_deref().is_some_and(|s| s.trim().is_empty()) {
@@ -1207,14 +1214,18 @@ pub(crate) fn build_audit_executor() -> anyhow::Result<WasmtimeExecutor> {
 /// The auth switches the audit computes from its own environment, through the server's own
 /// parsing (ADR-0124 D1: a command may read the variables the server reads). `Err` is what the
 /// server would refuse to boot on.
-pub(crate) fn audit_guard_env() -> Result<(bool, ancestry_guard::AncestryGuard), String> {
+pub(crate) fn audit_guard_env() -> Result<(bool, ancestry_guard::AncestryGuard, policy::ObjectBinding), String> {
     let secret = check_auth_env()?;
     let oidc = build_oidc_config()?;
     let trusted = env_opt("RESTACT_TRUSTED_IDENTITY_HEADER").is_some();
     let auth = policy::auth_configured(secret.is_some(), oidc.is_some(), trusted);
-    let (binding, _) = policy::resolve_object_binding(env_opt("RESTACT_OBJECT_BINDING").as_deref(), auth);
+    let raw_binding = env_opt("RESTACT_OBJECT_BINDING");
+    if let Some(msg) = policy::removed_binding_value(raw_binding.as_deref()) {
+        return Err(msg.to_string());
+    }
+    let (binding, _) = policy::resolve_object_binding(raw_binding.as_deref(), auth);
     let guard = ancestry_guard::AncestryGuard::from_config(auth, binding.is_coupled(), wasm_exec::policy_inheritance_from_env());
-    Ok((auth, guard))
+    Ok((auth, guard, binding))
 }
 
 /// `RESTACT_BIND`, or its loopback default. The server binds it and `restactd healthcheck` probes

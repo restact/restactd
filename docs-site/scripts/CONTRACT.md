@@ -98,7 +98,7 @@ CLI: `node sync-content.mjs [--root DIR] [--manifest FILE] [--out DIR] [--c4-dir
 fail|placeholder] [--allow-missing] [--repo-url URL] [--base PATH]`. Added flag `--base` (default env
 `DOCS_BASE`, else ''): URL prefix for rewritten page links, no trailing slash. Defaults: manifest
 `<root>/docs-site/content.manifest.json`, out `<root>/docs-site/src/content/docs`, c4-dir
-`<root>/docs-site/build/c4`, c4-missing `fail`, repo-url `https://github.com/stackumi/restactd`.
+`<root>/docs-site/build/c4`, c4-missing `fail`, repo-url `https://github.com/restact/restactd`.
 Errors print to stderr and exit 1 (never 0): missing src (unless `--allow-missing`), duplicate slug (message
 names it), a link to a nonexistent file (names the target), a missing C4 view in fail mode (names the key).
 

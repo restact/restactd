@@ -123,11 +123,7 @@
 //! | `bootstrap.rs:163` `"warning: could not register Python runtime from {path}: {e}"` | WARN | `TARGET_BOOT` | NO | Same trace as `:133` (identical call shape, same `register_script_runtime`) -- including the `DisallowedImport` correction above. |
 //! | `bootstrap.rs` `"warning: the {kind} runner at {path} hit the compile CPU limit of {seconds} s (RESTACT_COMPILE_CPU_SECONDS); {tier_state}, raise the limit and restart to register it"` | WARN | `TARGET_BOOT` | NO | The trusted runner's boot compile hit the child's CPU limit. `{path}` is the operator's runner path; `{seconds}` is the host's own configured limit; no guest text. |
 //! | `bootstrap.rs` `"warning: the {kind} runner at {path} was stopped at the compile wall-clock limit of {seconds} s, which RESTACT_COMPILE_CPU_SECONDS sets; {tier_state}, raise the variable and restart to register it"` | WARN | `TARGET_BOOT` | NO | Same shape for the wall-clock stop; `{seconds}` is computed from the CPU limit. |
-//! | `bootstrap.rs:209` `"warning: could not bootstrap JS example '{route}': {e}"` | WARN | **`TARGET_GUEST_BOOT`** (new; rule 8) | NO | `{route}` is one of this file's OWN hardcoded example routes (`hello:greet`/`whoami:me`/`counters/{id}:increment`), never guest-chosen. **But `{e}` comes from `state.exec.deploy_source(...)`, whose compile-time syntax-check arm is `Err(InvokeError::Guest { message, .. }) => return Err(DeployError::InvalidSource(message))` (`deploy.rs:462`) -- the SAME `Guest`-tagged variant a genuine untrusted verb-deploy failure produces.** `RESTACT_SITE_DIR` is operator-configurable, so the FILE this reads is not guaranteed to be the shipped repo's own `site/examples/hello.js` at runtime; more importantly, the MECHANISM is identical to what a hostile verb upload would produce, and it carries MORE than a source-derived line/column (corrected per the review m-5, live-confirmed below): the JS interpreter echoes the source's own guest-chosen identifiers and string literals VERBATIM, raw newlines included -- `"Error: expecting ';'\n    at verb:1:9\n"` for a broken-syntax fixture, and, for a source whose string literal itself contains a raw `\n`, that byte reaches stderr unescaped too (`"Error: could not load module 'x\nfatal: forged'\n"`). Per rule 8 this is guest-authored text and must ride `restact.guest.boot`, not `restact.boot`. |
-//! | `bootstrap.rs:260` `"warning: could not bootstrap Python example '{route}': {e}"` | WARN | `TARGET_GUEST_BOOT` | NO | Identical trace to `:209` (the SAME `deploy_source` path, language-independent) -- `{e}` can carry `InvokeError::Guest`'s message, verbatim identifiers/literals and all (the same m-5 correction). **Now driven live (m-1)**: `register_script_runtime`/`deploy_source` never inspect the wasm's own declared language, only the caller-supplied media-type parameter, so `RESTACT_PY_RUNNER_WASM` accepts the already-mandated JS runner artifact -- a `hello.py` source then runs through the JS parser (confirmed live below: `"invalid source: Error: expecting ';'\n    at verb:1:1\n"`). |
-//! | `bootstrap.rs:319` `"warning: could not deploy {route}: {e}"` | WARN | `TARGET_BOOT` | NO | `{route}` is `"docs:renderHTML"`/`"docs:renderPDF"`, hardcoded call-site literals, never guest-chosen; `{e}` is `state.exec.deploy(...)`'s `DeployError` -- `deploy()` (unlike `deploy_source`) validates via `compile_code` (wasmtime COMPONENT validation) ONLY -- it never calls `run_runtime`, so `InvokeError::Guest` cannot reach it either (confirmed live below, same `"invalid component: …"` text as `:133`), but the SAME `DisallowedImport` correction as `:133` applies here too (confirmed live below: `disallowed import: c7ar:sentinel/evil@0.1.0`, both for the docs renderer and, separately, `RESTACT_JS_RUNNER_WASM`/`RESTACT_PY_RUNNER_WASM`/`RESTACT_RENDER_WASM` itself). |
-//! | `bootstrap.rs:351` `"warning: could not seed docs/{stem}: {e:?}"` | WARN | `TARGET_BOOT` | NO | `{stem}` is a name from the fixed `SEEDED_DOCS` list (the operator's `RESTACT_DOCS_DIR` supplies content only, never names); `{e:?}` (Debug) is `state.exec.object_put(...)`'s `InvokeError` -- `write_object_props_pre`'s own gate/store errors, never routed through the interpreter (`object_put` calls no `run_runtime`-shaped path at all). **Driven live via the per-owner object cap**: reaching this loop needs `deploy_renderer("docs:renderHTML", …)` to succeed first (the `if !deploy_renderer(...) { return; }` gate), which needs a valid wasm COMPONENT at `RESTACT_RENDER_WASM` (`VERB_COMPONENT`: the `invoke` export, no imports, passes the deploy-time checks). The seed loop no longer reaches a reserved-`@` name (only listed pages are seeded), so the refusal is driven by `RESTACT_QUOTA_OBJECTS=1` with `README.md` and `architecture.md` present: the anonymous bootstrap seeds `README` (sorts first) and `architecture` is refused (confirmed live: `"could not seed docs/architecture: Quota(QuotaHit { dimension: \"objects\", retry_after_secs: None })"`). |
-//! | `bootstrap.rs:370` `"warning: could not bootstrap demo from {demo_path}: {e}"` | WARN | `TARGET_BOOT` | NO | `{demo_path}` is the operator's `RESTACT_DEMO_WASM` env value (or its hardcoded default); `{e}` is `bootstrap_demo`'s `anyhow::Error`. **On the DEFAULT boot (no `demo.wasm` built in any of this task's environments) it is always a plain `std::fs::read` `io::Error`** (host text) -- this is the DEFAULT-boot warning T4 (`adr0100_telemetry_boot.rs`) previously exempted. **But `bootstrap_demo` calls the SAME `state.exec.deploy(...)` path as `:319` (`compile_code`-only, never `run_runtime`)** -- the FOURTH `compile_code`-only call site m-6's correction named a count for but did not list (the review round 2, R2-m3(b)): with a genuine component present, `{e}` can equally carry `DisallowedImport` (confirmed live below: `disallowed import: c7ar:sentinel/evil@0.1.0`). |
+//! | `seed.rs` `"warning: seed: {dir}: entry {i} ({route|path}): {reason}"` | WARN | **`TARGET_GUEST_BOOT`** for a prepare-phase failure (a script's interpreter text or a component's validation text, both guest-authored: ADR-0100 rule 8), else `TARGET_BOOT` (owner, anchor, ACL, gate, store, commit, hash, absent file or tier) | NO | `{dir}` and `{route}` go through `escape_field`, `{reason}` through `escape_for_audit`, so a guest's newline becomes `\x0a`; member values are never logged (ADR-0193 D12). Driven live below: a broken script, a component that fails validation, a disallowed import, the object cap and an absent optional file. |
 //!
 //! ## Ruling -- `TARGET_GUEST_AUDIT_SECRETS` (orchestrator)
 //!
@@ -163,31 +159,11 @@
 //!
 //! ## Drive-ability
 //!
-//! **All 18 sites are driven live against the real binary below** (13
-//! against the default build, 3 against an `openbao`-featured build, plus
-//! the D8 audit line's 4 outcome variants against the default build) --
-//! corrected per the review m-1, which found the two sites this pin
-//! file's first draft called undrivable (`bootstrap.rs:260`/`:351`, "need a
-//! build artifact this worktree does not have") were in fact cheap to
-//! drive:
-//! - `bootstrap.rs:260` (the Python example): `RESTACT_PY_RUNNER_WASM`
-//!   accepts the ALREADY-mandated JS runner artifact just as well as a real
-//!   Python runtime -- `register_script_runtime`/`deploy_source` never
-//!   inspect the wasm's own declared language, only the caller-supplied
-//!   media-type parameter. A `hello.py` source then runs through the JS
-//!   parser, producing the same `InvokeError::Guest` shape `:209` does.
-//! - `bootstrap.rs:351` (the docs seed): a hand-built component with
-//!   only the `invoke` export (`VERB_COMPONENT`, built with the `wat`
-//!   dev-dependency already in `host/Cargo.toml`) passes `deploy()`'s link
-//!   and export checks with no imports to reject, which is enough to reach the docs-seeding
-//!   loop and drive its per-owner object-cap refusal (`RESTACT_QUOTA_OBJECTS=1`, two listed pages).
-//!
-//! Every driven site now also has a JSON twin (three were previously
-//! missing one: the Python SHA-mismatch and registration-failure pins, and
-//! `:209`, the one LIVE guest-target site -- `restact.guest.boot` had no
-//! runtime assertion before this round), plus a rule-8 sentinel twin for
-//! `:209` proving every JSON line carrying a guest-chosen identifier rides
-//! a `restact.guest.`-prefixed target.
+//! Every site is driven live against the real binary below. The seeding warnings are driven through a temporary
+//! bundle (`RESTACT_SEED_DIRS`): a broken script and a Python entry run through the JS runner (the runner never
+//! inspects its declared language), a component that fails validation, a disallowed import, the per-owner object cap
+//! (`RESTACT_QUOTA_OBJECTS=1`) and an absent optional file. A rule-8 sentinel twin proves every JSON line carrying a
+//! guest-chosen identifier rides a `restact.guest.`-prefixed target.
 //!
 //! Run with `cd host && RESTACT_REQUIRE_JS=1 cargo test --test
 //! adr0100_b6_c7a_secrets_bootstrap -- --test-threads=4` (default features);
@@ -223,6 +199,8 @@ fn free_port() -> u16 {
 
 #[path = "support/bound_port.rs"]
 mod bound_port;
+#[path = "common/shared_compile_cache.rs"]
+mod shared_compile_cache;
 use bound_port::wait_for_bound_port;
 #[cfg(feature = "openbao")]
 use bound_port::closed_port;
@@ -247,13 +225,8 @@ fn strip_telemetry_env(cmd: &mut Command) {
         .env_remove("RESTACT_JS_RUNNER_SHA")
         .env_remove("RESTACT_PY_RUNNER_WASM")
         .env_remove("RESTACT_PY_RUNNER_SHA")
-        .env_remove("RESTACT_SITE_DIR")
-        .env_remove("RESTACT_DEMO_WASM")
-        .env_remove("RESTACT_RENDER_WASM")
-        .env_remove("RESTACT_RENDER_PDF_WASM")
-        .env_remove("RESTACT_DOCS_DIR")
-        // Example content is opt-in (ADR-0132); these tests pin the bootstrap's own output.
-        .env("RESTACT_EXAMPLES", "1");
+        // Nothing is seeded unless a test names a bundle (ADR-0193).
+        .env_remove("RESTACT_SEED_DIRS");
 }
 
 // ── Harness: spawn the real restactd binary, capture its stderr ───────
@@ -313,6 +286,7 @@ impl HostProc {
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
+        let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
         let mut child = cmd.spawn().expect("spawn restactd");
         let stdout = child.stdout.take().expect("piped stdout");
         let stdout_log = Arc::new(Mutex::new(Vec::new()));
@@ -357,6 +331,7 @@ impl HostProc {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+        warm.warmed(&String::from_utf8_lossy(&stdout_log.lock().expect("log mutex")));
         Self { child, base, log, _data: data }
     }
 
@@ -480,6 +455,7 @@ fn run_to_exit(extra_env: &[(&str, &str)], deadline: Duration) -> (Option<i32>, 
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
+    let _first_compile = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
     let mut child = cmd.spawn().expect("spawn restactd");
     let mut stderr_pipe = child.stderr.take().expect("piped stderr");
     let log = Arc::new(Mutex::new(Vec::new()));
@@ -603,7 +579,7 @@ fn assert_json_line_masked(stderr: &str, expected_message: &str, expected_target
     );
     let mut found = None;
     for line in stderr.lines() {
-        if line.starts_with("telemetry: off") || line.starts_with("warning: could not bootstrap demo") {
+        if line.starts_with("telemetry: off") {
             continue;
         }
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
@@ -627,7 +603,7 @@ fn assert_json_line_masked(stderr: &str, expected_message: &str, expected_target
 fn assert_json_line(stderr: &str, expected_message: &str, expected_target: &str, expected_level: &str) {
     let mut found = None;
     for line in stderr.lines() {
-        if line.starts_with("telemetry: off") || line.starts_with("warning: could not bootstrap demo") {
+        if line.starts_with("telemetry: off") {
             continue;
         }
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
@@ -1913,16 +1889,51 @@ fn b6c7a_json_format_py_runner_registration_failure_is_a_warn_event_on_restact_b
     assert_json_line(&stderr, &expected, "restact.boot", "WARN");
 }
 
-/// Pin brief item 2, site 4: "a demo or example bootstrap failure, if an env
-/// points at a missing file" -- the JS EXAMPLE variant, DRIVEN LIVE (rule 8):
-/// the REAL js-runner artifact (`RESTACT_REQUIRE_JS=1` mandates it present)
-/// registers successfully, then `deploy_source` rejects a deliberately
-/// invalid `hello.js`, producing `InvokeError::Guest`'s own interpreter
-/// error text -- more than a source-derived line/column (m-1/m-5,
-/// the review): the interpreter echoes the source's own guest-chosen
-/// identifiers/literals VERBATIM, raw newlines included. The message is
-/// MULTI-LINE, so this pin checks the exact three-line block via a
-/// substring match on the joined text rather than a single `.lines()` hit.
+// ── Seeding (ADR-0193 D12): the warnings a bundle's entries produce ───────
+
+/// A seed directory (`restact-seed.json` plus `files`) and its canonical path as the host prints it.
+fn seed_dir(entries: serde_json::Value, files: &[(&str, &[u8])]) -> (tempfile::TempDir, String) {
+    let d = private_tempdir::private_tempdir();
+    let manifest = serde_json::json!({"restact_seed": 1, "entries": entries});
+    std::fs::write(d.path().join("restact-seed.json"), manifest.to_string()).expect("write the manifest");
+    for (name, bytes) in files {
+        std::fs::write(d.path().join(name), bytes).expect("write a bundle file");
+    }
+    let canon = d.path().canonicalize().expect("canonical dir").to_string_lossy().into_owned();
+    (d, canon)
+}
+
+/// The start of every per-entry seed warning.
+fn seed_warning_prefix(dir: &str, index: usize, label: &str) -> String {
+    format!("warning: seed: {dir}: entry {index} ({label}): ")
+}
+
+/// The first JSON event whose message starts with `prefix`.
+fn json_event_starting_with(stderr: &str, prefix: &str) -> Option<serde_json::Value> {
+    stderr
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|v| v.get("message").and_then(|m| m.as_str()).is_some_and(|m| m.starts_with(prefix)))
+}
+
+fn js_runner_or_skip() -> Option<PathBuf> {
+    let runner = js_example_guest_fixture();
+    if runner.exists() {
+        return Some(runner);
+    }
+    let msg = "examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm is missing -- \
+                set RESTACT_JS_RUNNER_WASM or run `scripts/build-js-runner.sh` before this test.";
+    if std::env::var("RESTACT_REQUIRE_JS").as_deref() == Ok("1") {
+        panic!("RESTACT_REQUIRE_JS=1 but {msg}");
+    }
+    eprintln!("SKIP: {msg}");
+    None
+}
+
+fn js_entry(route: &str, module: &str) -> serde_json::Value {
+    serde_json::json!({"verb": route, "kind": "function", "module": module, "optional": true})
+}
+
 fn js_example_guest_fixture() -> PathBuf {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let default = manifest.join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
@@ -1935,120 +1946,64 @@ fn js_example_guest_fixture() -> PathBuf {
     default
 }
 
+const BROKEN_JS: &[u8] = b"function invoke(i) { this is not valid javascript syntax @@@ ";
+
+/// A script that fails to prepare carries the interpreter's own error text, which echoes the source's guest-chosen
+/// identifiers and string literals. The text is escaped onto one line and rides `restact.guest.boot`, never
+/// `restact.boot` (ADR-0100 rule 8, ADR-0193 D12). Line and column are masked: they move with the build.
 #[test]
-fn b6c7a_js_example_bootstrap_failure_carries_the_js_interpreters_own_error_text() {
-    let runner = js_example_guest_fixture();
-    if !runner.exists() {
-        let msg = "examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm is missing -- \
-                    set RESTACT_JS_RUNNER_WASM or run `scripts/build-js-runner.sh` before this \
-                    test.";
-        if std::env::var("RESTACT_REQUIRE_JS").as_deref() == Ok("1") {
-            panic!("RESTACT_REQUIRE_JS=1 but {msg}");
-        }
-        eprintln!("SKIP: {msg}");
-        return;
-    }
-    let site_dir = private_tempdir::private_tempdir();
-    std::fs::create_dir_all(site_dir.path().join("examples")).expect("mkdir examples");
-    std::fs::write(
-        site_dir.path().join("examples/hello.js"),
-        b"function invoke(i) { this is not valid javascript syntax @@@ ",
-    )
-    .expect("write broken hello.js fixture");
-    let host = HostProc::start(&[
-        ("RESTACT_SITE_DIR", site_dir.path().to_str().expect("utf8 path")),
-        ("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8 path")),
-    ]);
-    let expected_block = "warning: could not bootstrap JS example 'hello:greet': invalid source: \
-                           Error: expecting ';'\n    at verb:#:#\n";
-    let stderr = host.stderr_when(|s| mask_verb_line_col(s).contains(expected_block));
-    let masked_stderr = mask_verb_line_col(&stderr);
-    assert!(
-        masked_stderr.contains(expected_block),
-        "expected the byte-identical (guest-interpreter-produced, line/column masked) block \
-         {expected_block:?}; masked stderr:\n{masked_stderr}\nraw stderr:\n{stderr}"
+fn b6c7a_js_seed_failure_carries_the_js_interpreters_own_error_text_on_one_line() {
+    let Some(runner) = js_runner_or_skip() else { return };
+    let (_d, dir) = seed_dir(serde_json::json!([js_entry("hello:greet", "hello.js")]), &[("hello.js", BROKEN_JS)]);
+    let host = HostProc::start(&[("RESTACT_SEED_DIRS", &dir), ("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8 path"))]);
+    let expected = format!(
+        "{}invalid source: Error: expecting ';'\\x0a    at verb:#:#\\x0a",
+        seed_warning_prefix(&dir, 0, "hello:greet")
     );
+    let stderr = host.stderr_when(|s| s.lines().any(|l| mask_verb_line_col(l) == expected));
+    let masked: Vec<String> = stderr.lines().map(mask_verb_line_col).collect();
+    assert!(masked.contains(&expected), "expected the line {expected:?}; masked stderr:\n{masked:#?}\nraw stderr:\n{stderr}");
 }
 
-/// JSON twin of the JS-example pin above (m-1: the one LIVE guest-target
-/// site had no JSON twin, so nothing at runtime asserted `restact.guest.boot`
-/// until now).
+/// JSON twin of the JS pin above: `WARN` on `restact.guest.boot`.
 #[test]
-fn b6c7a_json_format_js_example_bootstrap_failure_is_a_warn_event_on_restact_guest_boot() {
-    let runner = js_example_guest_fixture();
-    if !runner.exists() {
-        let msg = "examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm is missing -- \
-                    set RESTACT_JS_RUNNER_WASM or run `scripts/build-js-runner.sh` before this \
-                    test.";
-        if std::env::var("RESTACT_REQUIRE_JS").as_deref() == Ok("1") {
-            panic!("RESTACT_REQUIRE_JS=1 but {msg}");
-        }
-        eprintln!("SKIP: {msg}");
-        return;
-    }
-    let site_dir = private_tempdir::private_tempdir();
-    std::fs::create_dir_all(site_dir.path().join("examples")).expect("mkdir examples");
-    std::fs::write(
-        site_dir.path().join("examples/hello.js"),
-        b"function invoke(i) { this is not valid javascript syntax @@@ ",
-    )
-    .expect("write broken hello.js fixture");
+fn b6c7a_json_format_js_seed_failure_is_a_warn_event_on_restact_guest_boot() {
+    let Some(runner) = js_runner_or_skip() else { return };
+    let (_d, dir) = seed_dir(serde_json::json!([js_entry("hello:greet", "hello.js")]), &[("hello.js", BROKEN_JS)]);
     let host = HostProc::start(&[
-        ("RESTACT_SITE_DIR", site_dir.path().to_str().expect("utf8 path")),
+        ("RESTACT_SEED_DIRS", &dir),
         ("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8 path")),
         ("RESTACT_LOG_FORMAT", "json"),
     ]);
-    let expected = "warning: could not bootstrap JS example 'hello:greet': invalid source: Error: \
-                     expecting ';'\n    at verb:#:#\n";
-    let stderr = host.stderr_when(|s| has_json_message_masked(s, expected));
-    assert_json_line_masked(&stderr, expected, "restact.guest.boot", "WARN");
+    let expected = format!(
+        "{}invalid source: Error: expecting ';'\\x0a    at verb:#:#\\x0a",
+        seed_warning_prefix(&dir, 0, "hello:greet")
+    );
+    let stderr = host.stderr_when(|s| has_json_message_masked(s, &expected));
+    assert_json_line_masked(&stderr, &expected, "restact.guest.boot", "WARN");
 }
 
-/// m-1 item 3's rule-8 sentinel twin: a `hello.js` whose SOURCE itself
-/// contains a guest-chosen private-field identifier must have that
-/// identifier echoed verbatim by the interpreter (presence control), and
-/// EVERY JSON line carrying it must ride a `restact.guest.`-prefixed
-/// target -- proving live, not just structurally, that this site's
-/// guest-authored text can never land on a plain host target (MI, the
-/// mutation that moves this site onto `TARGET_BOOT`, now goes RED at
-/// runtime too, not only via `SITE_TABLE`).
+/// A guest-chosen identifier in a script that fails to prepare must be echoed (presence control), and EVERY JSON
+/// line carrying it must ride a `restact.guest.`-prefixed target, so moving a prepare failure onto a host target
+/// goes red at runtime.
 #[test]
-fn b6c7a_json_format_js_example_bootstrap_failure_sentinel_always_rides_a_guest_prefixed_target() {
-    let runner = js_example_guest_fixture();
-    if !runner.exists() {
-        let msg = "examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm is missing -- \
-                    set RESTACT_JS_RUNNER_WASM or run `scripts/build-js-runner.sh` before this \
-                    test.";
-        if std::env::var("RESTACT_REQUIRE_JS").as_deref() == Ok("1") {
-            panic!("RESTACT_REQUIRE_JS=1 but {msg}");
-        }
-        eprintln!("SKIP: {msg}");
-        return;
-    }
-    let site_dir = private_tempdir::private_tempdir();
-    std::fs::create_dir_all(site_dir.path().join("examples")).expect("mkdir examples");
-    std::fs::write(
-        site_dir.path().join("examples/hello.js"),
-        b"class A { m() { return this.#C7A_SENTINEL; } }",
-    )
-    .expect("write sentinel hello.js fixture");
+fn b6c7a_json_format_js_seed_failure_sentinel_always_rides_a_guest_prefixed_target() {
+    let Some(runner) = js_runner_or_skip() else { return };
+    let (_d, dir) = seed_dir(
+        serde_json::json!([js_entry("hello:greet", "hello.js")]),
+        &[("hello.js", b"class A { m() { return this.#C7A_SENTINEL; } }")],
+    );
     let host = HostProc::start(&[
-        ("RESTACT_SITE_DIR", site_dir.path().to_str().expect("utf8 path")),
+        ("RESTACT_SEED_DIRS", &dir),
         ("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8 path")),
         ("RESTACT_LOG_FORMAT", "json"),
     ]);
-    // Wait for what both assertions below read: a complete JSON event whose
-    // message carries the sentinel.
     let stderr = host.stderr_when(|s| {
         s.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).any(|v| {
             v.get("message").and_then(|m| m.as_str()).is_some_and(|m| m.contains("C7A_SENTINEL"))
         })
     });
-    assert!(
-        stderr.contains("C7A_SENTINEL"),
-        "presence control: the guest-chosen identifier must appear somewhere on stderr; full \
-         stderr:\n{stderr}"
-    );
+    assert!(stderr.contains("C7A_SENTINEL"), "presence control: the guest-chosen identifier must appear on stderr; full stderr:\n{stderr}");
     let mut saw_sentinel_line = false;
     for line in stderr.lines() {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
@@ -2058,115 +2013,63 @@ fn b6c7a_json_format_js_example_bootstrap_failure_sentinel_always_rides_a_guest_
         }
         saw_sentinel_line = true;
         let target = v.get("target").and_then(|t| t.as_str()).unwrap_or_default();
-        assert!(
-            target.starts_with("restact.guest."),
-            "a JSON line carrying the guest-chosen sentinel identifier must ride a \
-             restact.guest.*-prefixed target; got {target:?}: {v}"
-        );
+        assert!(target.starts_with("restact.guest."), "a line carrying the guest-chosen sentinel must ride a restact.guest.* target; got {target:?}: {v}");
     }
     assert!(saw_sentinel_line, "no JSON line's message carried the sentinel; full stderr:\n{stderr}");
 }
 
-/// m-1: the header called this site undrivable ("needs a build artifact this
-/// worktree does not have"), but the JS runner registers just as well as the
-/// PYTHON runtime -- `register_script_runtime`/`deploy_source` never inspect
-/// the wasm's own declared language, only its media-type PARAMETER
-/// (`MEDIA_PY` here). `deploy_source` then runs the JS PARSER over the
-/// Python source, producing the SAME `InvokeError::Guest` shape as the JS
-/// example pin above, on `bootstrap.rs`'s Python-example call site.
+/// The Python entry of a bundle, run through the JS runner (the runner never inspects its declared language), so the
+/// JS parser's error text reaches the Python entry's failure line.
 #[test]
-fn b6c7a_python_example_bootstrap_failure_carries_the_js_interpreters_own_error_text_via_the_js_runner()
-{
-    let runner = js_example_guest_fixture();
-    if !runner.exists() {
-        let msg = "examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm is missing -- \
-                    set RESTACT_JS_RUNNER_WASM or run `scripts/build-js-runner.sh` before this \
-                    test.";
-        if std::env::var("RESTACT_REQUIRE_JS").as_deref() == Ok("1") {
-            panic!("RESTACT_REQUIRE_JS=1 but {msg}");
-        }
-        eprintln!("SKIP: {msg}");
-        return;
-    }
-    let site_dir = private_tempdir::private_tempdir();
-    std::fs::create_dir_all(site_dir.path().join("examples")).expect("mkdir examples");
-    std::fs::write(site_dir.path().join("examples/hello.py"), b"def invoke(i):\n    return {\"x\": 1}\n")
-        .expect("write hello.py fixture");
+fn b6c7a_py_seed_failure_carries_the_interpreters_own_error_text_via_the_js_runner() {
+    let Some(runner) = js_runner_or_skip() else { return };
+    let entry = serde_json::json!({"verb": "hello-py:greet", "kind": "function", "module": "hello.py", "optional": true});
+    let (_d, dir) = seed_dir(serde_json::json!([entry]), &[("hello.py", b"def invoke(i):\n    return {\"x\": 1}\n")]);
     let host = HostProc::start(&[
-        ("RESTACT_SITE_DIR", site_dir.path().to_str().expect("utf8 path")),
-        ("RESTACT_PY_RUNNER_WASM", runner.to_str().expect("utf8 path")),
-    ]);
-    let expected_block = "warning: could not bootstrap Python example 'hello-py:greet': invalid \
-                           source: Error: expecting ';'\n    at verb:#:#\n";
-    let stderr = host.stderr_when(|s| mask_verb_line_col(s).contains(expected_block));
-    let masked_stderr = mask_verb_line_col(&stderr);
-    assert!(
-        masked_stderr.contains(expected_block),
-        "expected the byte-identical (guest-interpreter-produced, line/column masked) block \
-         {expected_block:?}; masked stderr:\n{masked_stderr}\nraw stderr:\n{stderr}"
-    );
-}
-
-/// JSON twin of the Python-via-JS-runner pin above.
-#[test]
-fn b6c7a_json_format_python_example_bootstrap_failure_is_a_warn_event_on_restact_guest_boot() {
-    let runner = js_example_guest_fixture();
-    if !runner.exists() {
-        let msg = "examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm is missing -- \
-                    set RESTACT_JS_RUNNER_WASM or run `scripts/build-js-runner.sh` before this \
-                    test.";
-        if std::env::var("RESTACT_REQUIRE_JS").as_deref() == Ok("1") {
-            panic!("RESTACT_REQUIRE_JS=1 but {msg}");
-        }
-        eprintln!("SKIP: {msg}");
-        return;
-    }
-    let site_dir = private_tempdir::private_tempdir();
-    std::fs::create_dir_all(site_dir.path().join("examples")).expect("mkdir examples");
-    std::fs::write(site_dir.path().join("examples/hello.py"), b"def invoke(i):\n    return {\"x\": 1}\n")
-        .expect("write hello.py fixture");
-    let host = HostProc::start(&[
-        ("RESTACT_SITE_DIR", site_dir.path().to_str().expect("utf8 path")),
+        ("RESTACT_SEED_DIRS", &dir),
         ("RESTACT_PY_RUNNER_WASM", runner.to_str().expect("utf8 path")),
         ("RESTACT_LOG_FORMAT", "json"),
     ]);
-    let expected = "warning: could not bootstrap Python example 'hello-py:greet': invalid source: \
-                     Error: expecting ';'\n    at verb:#:#\n";
-    let stderr = host.stderr_when(|s| has_json_message_masked(s, expected));
-    assert_json_line_masked(&stderr, expected, "restact.guest.boot", "WARN");
-}
-
-/// The docs:renderHTML sibling of the registration-failure pin above --
-/// `deploy()` (not `deploy_source`) validates via wasmtime COMPONENT
-/// parsing only, so a garbage-bytes file is enough (no `InvokeError::Guest`
-/// path exists here -- rule 8 does not apply, confirmed by the header
-/// table's trace).
-#[test]
-fn b6c7a_deploy_renderer_failure_warning_byte_identical() {
-    let dir = private_tempdir::private_tempdir();
-    let path = dir.path().join("not-a-wasm-component.bin");
-    write_fixed_bytes(&path, b"this is definitely not a wasm component c7a-render-pin");
-    let host = HostProc::start(&[("RESTACT_RENDER_WASM", path.to_str().expect("utf8 path"))]);
-    let expected = "warning: could not deploy docs:renderHTML: invalid component: failed to parse WebAssembly module: magic header not detected: bad magic number - expected=[ 0x0, 0x61, 0x73, 0x6d, ] actual=[ 0x74, 0x68, 0x69, 0x73, ] (at offset 0x0)";
-    let stderr = host.stderr_when(|s| has_line(s, expected));
-    assert!(
-        stderr.lines().any(|l| l == expected),
-        "expected the byte-identical line {expected:?}; full stderr:\n{stderr}"
+    let expected = format!(
+        "{}invalid source: Error: expecting ';'\\x0a    at verb:#:#\\x0a",
+        seed_warning_prefix(&dir, 0, "hello-py:greet")
     );
+    let stderr = host.stderr_when(|s| has_json_message_masked(s, &expected));
+    assert_json_line_masked(&stderr, &expected, "restact.guest.boot", "WARN");
 }
 
+/// A wasm module that fails validation is a prepare failure too: a third-party component's errors can echo its own
+/// import and export names, so it rides `restact.guest.boot` like a script's (ADR-0193 D12).
 #[test]
-fn b6c7a_json_format_deploy_renderer_failure_is_a_warn_event_on_restact_boot() {
-    let dir = private_tempdir::private_tempdir();
-    let path = dir.path().join("not-a-wasm-component.bin");
-    write_fixed_bytes(&path, b"this is definitely not a wasm component c7a-render-pin-json");
-    let host = HostProc::start(&[
-        ("RESTACT_RENDER_WASM", path.to_str().expect("utf8 path")),
-        ("RESTACT_LOG_FORMAT", "json"),
-    ]);
-    let expected = "warning: could not deploy docs:renderHTML: invalid component: failed to parse WebAssembly module: magic header not detected: bad magic number - expected=[ 0x0, 0x61, 0x73, 0x6d, ] actual=[ 0x74, 0x68, 0x69, 0x73, ] (at offset 0x0)";
-    let stderr = host.stderr_when(|s| has_json_message(s, expected));
-    assert_json_line(&stderr, expected, "restact.boot", "WARN");
+fn b6c7a_json_format_wasm_seed_validation_failure_is_a_warn_event_on_restact_guest_boot() {
+    let (_d, dir) = seed_dir(
+        serde_json::json!([{"verb": "docs:renderHTML", "kind": "function", "module": "render.wasm", "optional": true}]),
+        &[("render.wasm", b"this is definitely not a wasm component c7a-render-pin-json")],
+    );
+    let host = HostProc::start(&[("RESTACT_SEED_DIRS", &dir), ("RESTACT_LOG_FORMAT", "json")]);
+    let prefix = seed_warning_prefix(&dir, 0, "docs:renderHTML");
+    let stderr = host.stderr_when(|s| json_event_starting_with(s, &prefix).is_some());
+    let v = json_event_starting_with(&stderr, &prefix).unwrap_or_else(|| panic!("no JSON line started with {prefix:?}; full stderr:\n{stderr}"));
+    let msg = v["message"].as_str().unwrap_or_default();
+    assert!(msg.contains("invalid component: failed to parse WebAssembly module"), "{msg}");
+    assert_eq!(v["target"], "restact.guest.boot", "wrong target: {v}");
+    assert_eq!(v["level"], "WARN", "wrong level: {v}");
+}
+
+/// A component with an import the host does not offer: the refusal names the component's own import
+/// (`disallowed import: …`), control and format characters dropped, so it is guest text and rides the guest target.
+#[test]
+fn b6c7a_json_format_wasm_seed_disallowed_import_is_a_warn_event_on_restact_guest_boot() {
+    let component_bytes = wat::parse_str(r#"(component (import "c7ar:sentinel/evil@0.1.0" (func)))"#)
+        .expect("parse a component with one disallowed import");
+    let (_d, dir) = seed_dir(
+        serde_json::json!([{"verb": "demo:run", "module": "demo.wasm", "optional": true}]),
+        &[("demo.wasm", &component_bytes)],
+    );
+    let host = HostProc::start(&[("RESTACT_SEED_DIRS", &dir), ("RESTACT_LOG_FORMAT", "json")]);
+    let expected = format!("{}disallowed import: c7ar:sentinel/evil@0.1.0", seed_warning_prefix(&dir, 0, "demo:run"));
+    let stderr = host.stderr_when(|s| has_json_message(s, &expected));
+    assert_json_line(&stderr, &expected, "restact.guest.boot", "WARN");
 }
 
 /// A valid verb component: the world's `invoke` export on a trivial core module.
@@ -2182,130 +2085,66 @@ const VERB_COMPONENT: &str = r#"(component
   (func (export "invoke") (type $f)
     (canon lift (core func $i "invoke") (memory (core memory $i "memory")) (realloc (core func $i "realloc")))))"#;
 
-/// m-1: the header called the "could not seed docs/{stem}" site undrivable
-/// ("needs a genuinely valid wasm COMPONENT at RESTACT_RENDER_WASM this
-/// worktree does not have"), but a trivial hand-built component
-/// (`VERB_COMPONENT`: the world's `invoke` export and no imports) passes
-/// `deploy()`'s link and export checks (the JS runner itself would be REFUSED
-/// as a Function here, since it imports `rest-act:plugin/llm@0.1.0`; this
-/// component has no such import to reject; a component without the `invoke`
-/// export is refused outright). That's enough to reach `bootstrap_docs`'s
-/// docs-seeding loop. The loop seeds only the fixed `SEEDED_DOCS` list, so a
-/// reserved-`@` file in `RESTACT_DOCS_DIR` is never reached; the refusal is
-/// driven instead through the per-owner object cap: with
-/// `RESTACT_QUOTA_OBJECTS=1` the anonymous bootstrap's first seed (`README`,
-/// which sorts first) takes the one slot and the second (`architecture`) is
-/// refused with `InvokeError::Quota`, Debug-printed. Host text throughout.
+/// An object entry the store refuses is a host failure, not guest text, so it rides `restact.boot`: with
+/// `RESTACT_QUOTA_OBJECTS=1` the anonymous seed's first object takes the one slot and the second is refused. The
+/// summary line carries counts only, never the reason.
 #[test]
-fn b6c7a_docs_seed_object_cap_refusal_warning_byte_identical() {
-    let component_bytes = wat::parse_str(VERB_COMPONENT).expect("parse the verb component");
-    let render_dir = private_tempdir::private_tempdir();
-    let render_path = render_dir.path().join("render.wasm");
-    std::fs::write(&render_path, &component_bytes).expect("write empty component");
-    let docs_dir = private_tempdir::private_tempdir();
-    std::fs::write(docs_dir.path().join("README.md"), "# One\n").expect("write README.md");
-    std::fs::write(docs_dir.path().join("architecture.md"), "# Two\n").expect("write architecture.md");
-    let host = HostProc::start(&[
-        ("RESTACT_RENDER_WASM", render_path.to_str().expect("utf8 path")),
-        ("RESTACT_DOCS_DIR", docs_dir.path().to_str().expect("utf8 path")),
-        ("RESTACT_QUOTA_OBJECTS", "1"),
+fn b6c7a_json_format_object_seed_cap_refusal_is_a_warn_event_on_restact_boot() {
+    let entries = serde_json::json!([
+        {"object": "docs/README", "members": {"title": "One"}, "optional": true},
+        {"object": "docs/architecture", "members": {"title": "Two"}, "optional": true},
     ]);
-    let expected = "warning: could not seed docs/architecture: Quota(QuotaHit { dimension: \"objects\", retry_after_secs: None })";
-    let stderr = host.stderr_when(|s| has_line(s, expected));
-    assert!(
-        stderr.lines().any(|l| l == expected),
-        "expected the byte-identical line {expected:?}; full stderr:\n{stderr}"
-    );
-}
-
-/// JSON twin of the docs-seed refusal pin above.
-#[test]
-fn b6c7a_json_format_docs_seed_object_cap_refusal_is_a_warn_event_on_restact_boot() {
-    let component_bytes = wat::parse_str(VERB_COMPONENT).expect("parse the verb component");
-    let render_dir = private_tempdir::private_tempdir();
-    let render_path = render_dir.path().join("render.wasm");
-    std::fs::write(&render_path, &component_bytes).expect("write empty component");
-    let docs_dir = private_tempdir::private_tempdir();
-    std::fs::write(docs_dir.path().join("README.md"), "# One\n").expect("write README.md");
-    std::fs::write(docs_dir.path().join("architecture.md"), "# Two\n").expect("write architecture.md");
-    let host = HostProc::start(&[
-        ("RESTACT_RENDER_WASM", render_path.to_str().expect("utf8 path")),
-        ("RESTACT_DOCS_DIR", docs_dir.path().to_str().expect("utf8 path")),
-        ("RESTACT_QUOTA_OBJECTS", "1"),
-        ("RESTACT_LOG_FORMAT", "json"),
-    ]);
-    let expected = "warning: could not seed docs/architecture: Quota(QuotaHit { dimension: \"objects\", retry_after_secs: None })";
-    let stderr = host.stderr_when(|s| has_json_message(s, expected));
-    assert_json_line(&stderr, expected, "restact.boot", "WARN");
-}
-
-/// Pin brief item 4: "a demo or example bootstrap failure, if an env points
-/// at a missing file" -- the DEMO variant, driven by DEFAULT ABSENCE
-/// (`examples/demo/target/.../demo.wasm` is not built in any of this task's
-/// environments; this is the exact line T4's now-removed exemption named).
-fn demo_bootstrap_failure_prefix(demo_path: &str) -> String {
-    format!("warning: could not bootstrap demo from {demo_path}: ")
-}
-
-#[test]
-fn b6c7a_demo_bootstrap_default_missing_wasm_warning_byte_pinned() {
-    let host = HostProc::start(&[]);
-    let default_path = "examples/demo/target/wasm32-wasip1/release/demo.wasm";
-    let expected = format!("{}No such file or directory (os error #)", demo_bootstrap_failure_prefix(default_path));
-    let stderr = host.stderr_when(|s| s.lines().any(|l| mask_os_error_code(l) == expected));
-    let masked: Vec<String> = stderr.lines().map(mask_os_error_code).collect();
-    assert!(
-        masked.iter().any(|l| l == &expected),
-        "expected the byte-identical (os-error-masked) line {expected:?}; masked \
-         stderr:\n{masked:#?}\nraw stderr:\n{stderr}"
-    );
-}
-
-#[test]
-fn b6c7a_json_format_demo_bootstrap_default_missing_wasm_is_a_warn_event_on_restact_boot() {
-    let host = HostProc::start(&[("RESTACT_LOG_FORMAT", "json")]);
-    let default_path = "examples/demo/target/wasm32-wasip1/release/demo.wasm";
-    let prefix = demo_bootstrap_failure_prefix(default_path);
-    let stderr = host.stderr_when(|s| {
-        s.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).any(|v| {
-            v.get("message").and_then(|m| m.as_str()).is_some_and(|m| m.starts_with(&prefix))
-        })
-    });
-    let found = stderr.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).find(|v| {
-        v.get("message").and_then(|m| m.as_str()).is_some_and(|m| m.starts_with(&prefix))
-    });
-    let v = found.unwrap_or_else(|| panic!("no JSON line's message started with {prefix:?}; full stderr:\n{stderr}"));
+    let (_d, dir) = seed_dir(entries, &[]);
+    let host = HostProc::start(&[("RESTACT_SEED_DIRS", &dir), ("RESTACT_QUOTA_OBJECTS", "1"), ("RESTACT_LOG_FORMAT", "json")]);
+    let prefix = seed_warning_prefix(&dir, 1, "docs/architecture");
+    let stderr = host.stderr_when(|s| json_event_starting_with(s, &prefix).is_some());
+    let v = json_event_starting_with(&stderr, &prefix).unwrap_or_else(|| panic!("no JSON line started with {prefix:?}; full stderr:\n{stderr}"));
     assert_eq!(v["target"], "restact.boot", "wrong target: {v}");
     assert_eq!(v["level"], "WARN", "wrong level: {v}");
+    assert!(json_event_starting_with(&stderr, &seed_warning_prefix(&dir, 0, "docs/README")).is_none(), "control: the first object seeds without a warning:\n{stderr}");
 }
 
-/// R2-m3(b) (the review round 2): the demo bootstrap warning above is
-/// driven only by a MISSING file (`std::fs::read`'s `io::Error`), which is
-/// why the pin header called `{e}` "here always a plain `std::fs::read`
-/// `io::Error`". But `bootstrap_demo` calls `state.exec.deploy(...)` (the
-/// SAME `compile_code`-only path `docs:renderHTML`/`docs:renderPDF` use), so
-/// once the file exists and parses as a component, `{e}` can ALSO carry
-/// `DeployError::DisallowedImport` -- a component author's own import name,
-/// not host-fixed text. This is the fourth `compile_code`-only call site
-/// m-6 named a count for but didn't list (`facade.rs`'s `TARGET_GUEST_BOOT`
-/// doc, the `:388` pin-header row).
+/// A valid component that the host accepts must not warn at all (a control for the two component pins above, so a
+/// refusal text that never changes cannot satisfy them by accident).
 #[test]
-fn b6c7a_demo_bootstrap_disallowed_import_warning_byte_identical() {
-    let component_bytes = wat::parse_str(r#"(component (import "c7ar:sentinel/evil@0.1.0" (func)))"#)
-        .expect("parse a component with one disallowed import");
-    let dir = private_tempdir::private_tempdir();
-    let path = dir.path().join("demo.wasm");
-    std::fs::write(&path, &component_bytes).expect("write the demo component");
-    let host = HostProc::start(&[("RESTACT_DEMO_WASM", path.to_str().expect("utf8 path"))]);
-    let expected = format!(
-        "{}disallowed import: c7ar:sentinel/evil@0.1.0",
-        demo_bootstrap_failure_prefix(path.to_str().expect("utf8 path"))
+fn b6c7a_a_valid_component_entry_seeds_without_a_warning() {
+    let component_bytes = wat::parse_str(VERB_COMPONENT).expect("parse the verb component");
+    let (_d, dir) = seed_dir(
+        serde_json::json!([{"verb": "demo:run", "module": "demo.wasm", "optional": true}]),
+        &[("demo.wasm", &component_bytes)],
     );
-    let stderr = host.stderr_when(|s| has_line(s, &expected));
-    assert!(
-        stderr.lines().any(|l| l == expected),
-        "expected the byte-identical line {expected:?}; full stderr:\n{stderr}"
-    );
+    let host = HostProc::start(&[("RESTACT_SEED_DIRS", &dir)]);
+    host.settle();
+    let stderr = host.stderr_text();
+    assert!(!stderr.lines().any(|l| l.starts_with("warning: seed:")), "a valid component seeds silently:\n{stderr}");
+    let status = http().post(&format!("{}/v1/demo:run", host.base)).send("").map(|r| r.status().as_u16()).unwrap_or(0);
+    assert_ne!(status, 404, "control: the seeded verb is deployed, so the call is not a 404");
+}
+
+/// An optional entry whose file is absent is skipped with a warning that names the directory, the entry and the
+/// route (the demo verb on a checkout that never built it), on `restact.boot`.
+fn absent_demo_dir() -> (tempfile::TempDir, String) {
+    seed_dir(serde_json::json!([{"verb": "demo:run", "module": "no-such-demo.wasm", "optional": true}]), &[])
+}
+
+#[test]
+fn b6c7a_an_absent_optional_file_is_a_warning_naming_the_entry() {
+    let (_d, dir) = absent_demo_dir();
+    let host = HostProc::start(&[("RESTACT_SEED_DIRS", &dir)]);
+    let prefix = seed_warning_prefix(&dir, 0, "demo:run");
+    let stderr = host.stderr_when(|s| s.lines().any(|l| l.starts_with(&prefix)));
+    assert!(stderr.lines().any(|l| l.starts_with(&prefix)), "expected a line starting {prefix:?}; full stderr:\n{stderr}");
+}
+
+#[test]
+fn b6c7a_json_format_an_absent_optional_file_is_a_warn_event_on_restact_boot() {
+    let (_d, dir) = absent_demo_dir();
+    let host = HostProc::start(&[("RESTACT_SEED_DIRS", &dir), ("RESTACT_LOG_FORMAT", "json")]);
+    let prefix = seed_warning_prefix(&dir, 0, "demo:run");
+    let stderr = host.stderr_when(|s| json_event_starting_with(s, &prefix).is_some());
+    let v = json_event_starting_with(&stderr, &prefix).unwrap_or_else(|| panic!("no JSON line started with {prefix:?}; full stderr:\n{stderr}"));
+    assert_eq!(v["target"], "restact.boot", "wrong target: {v}");
+    assert_eq!(v["level"], "WARN", "wrong level: {v}");
 }
 
 // ═════════════════════════════════════════════════════════════════════════
@@ -2318,29 +2157,28 @@ fn b6c7a_demo_bootstrap_disallowed_import_warning_byte_identical() {
 
 #[test]
 fn b6c7a_restact_log_error_hides_the_bootstrap_warn_but_not_the_secrets_fatal() {
-    // Half 1: RESTACT_LOG=error hides the bootstrap WARN (the default
-    // demo-missing-wasm line).
-    let host = HostProc::start(&[("RESTACT_LOG", "error")]);
+    // Half 1: RESTACT_LOG=error hides the seed WARN (an absent optional file).
+    let (_d, dir) = absent_demo_dir();
+    let host = HostProc::start(&[("RESTACT_SEED_DIRS", &dir), ("RESTACT_LOG", "error")]);
     // An ABSENCE has no condition of its own to wait on: wait for the
     // capture to stop growing (the pre-existing barrier), and the presence
     // control below waits on its own line.
     host.settle();
     let stderr = host.stderr_text();
     assert!(
-        !stderr.lines().any(|l| l.starts_with("warning: could not bootstrap demo from ")),
-        "RESTACT_LOG=error must hide the WARN-level demo-bootstrap line via a live EnvFilter; \
+        !stderr.lines().any(|l| l.starts_with("warning: seed:")),
+        "RESTACT_LOG=error must hide the WARN-level seed line via a live EnvFilter; \
          full stderr:\n{stderr}"
     );
     // Presence control: a second host differing ONLY in RESTACT_LOG (unset)
     // must print the byte-identical line.
-    let host2 = HostProc::start(&[]);
-    let default_path = "examples/demo/target/wasm32-wasip1/release/demo.wasm";
-    let prefix = demo_bootstrap_failure_prefix(default_path);
+    let host2 = HostProc::start(&[("RESTACT_SEED_DIRS", &dir)]);
+    let prefix = seed_warning_prefix(&dir, 0, "demo:run");
     let stderr2 = host2.stderr_when(|s| s.lines().any(|l| l.starts_with(&prefix)));
     assert!(
         stderr2.lines().any(|l| l.starts_with(&prefix)),
         "presence control: with RESTACT_LOG unset (the ONLY difference from the host above), \
-         the demo-bootstrap warning MUST print; full stderr:\n{stderr2}"
+         the seed warning MUST print; full stderr:\n{stderr2}"
     );
 
     // Half 2: RESTACT_LOG=error must NOT hide a secrets `fatal:` (ERROR)
@@ -2484,7 +2322,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
         target: "TARGET_GUEST_AUDIT_SECRETS",
         args: "crate::store::now_unix()",
     },
-    // -- bootstrap.rs (9 sites) --
+    // -- bootstrap.rs (the runner sites; the seed's own warnings are pinned black-box above) --
     site_pin::SitePin {
         file: "src/bootstrap.rs",
         fragment: "warning: {kind} runner file {path} named by {wasm_var} cannot be read: {e}; {tier_name} tier off",
@@ -2527,52 +2365,15 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
         target: "TARGET_BOOT",
         args: "",
     },
-    site_pin::SitePin {
-        file: "src/bootstrap.rs",
-        fragment: "warning: could not bootstrap JS example '{route}': {e}",
-        level: "warn",
-        target: "TARGET_GUEST_BOOT",
-        args: "",
-    },
-    site_pin::SitePin {
-        file: "src/bootstrap.rs",
-        fragment: "warning: could not bootstrap Python example '{route}': {e}",
-        level: "warn",
-        target: "TARGET_GUEST_BOOT",
-        args: "",
-    },
-    site_pin::SitePin {
-        file: "src/bootstrap.rs",
-        fragment: "warning: could not deploy {route}: {e}",
-        level: "warn",
-        target: "TARGET_BOOT",
-        args: "",
-    },
-    site_pin::SitePin {
-        file: "src/bootstrap.rs",
-        fragment: "warning: could not seed docs/{stem}: {e:?}",
-        level: "warn",
-        target: "TARGET_BOOT",
-        args: "",
-    },
-    site_pin::SitePin {
-        file: "src/bootstrap.rs",
-        fragment: "warning: could not bootstrap demo from {demo_path}: {e}",
-        level: "warn",
-        target: "TARGET_BOOT",
-        args: "",
-    },
 ];
 
 #[test]
 fn b6c7a_every_site_has_pinned_level_target_and_args() {
     assert_eq!(
         SITE_TABLE.len(),
-        20,
-        "cluster 7a's re-inventory named 20 converted sites (9 in secrets.rs, 11 in \
-         bootstrap.rs); restact#485 folded the six JS and Python runner sites into four in one \
-         parameterized function, one of them new (an unreadable explicit path), and the compile-limit \
-         boot lines add two, so bootstrap.rs has 11 and the table has 20"
+        15,
+        "9 converted sites in secrets.rs and 6 in bootstrap.rs (the JS and Python runner sites in one \
+         parameterized function, plus the compile-limit boot lines); seeding's warnings moved to seed.rs"
     );
     let failures = site_pin::check_sites(SITE_TABLE);
     assert!(

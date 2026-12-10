@@ -19,10 +19,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::compile_cache::sched::Scheduler;
 use crate::compile_cache::slots::SlotFiles;
 
-fn locked(path: &Path) -> bool {
-    let f = File::open(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    rustix::fs::flock(&f, rustix::fs::FlockOperation::NonBlockingLockExclusive).is_err()
-}
+use crate::tests::compile_iso_tests::locked;
 
 fn names(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();

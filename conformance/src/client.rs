@@ -2,6 +2,7 @@
 //! responses are returned as a normal `Resp`, not an error (the suite asserts on
 //! error statuses).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use ureq::unversioned::resolver::DefaultResolver;
 use ureq::unversioned::transport::{
@@ -18,6 +19,47 @@ pub const SETUP_ROUTES: &[&str] = &[
     "conf:slow", "conf:fan", "conf:c0", "conf:c1", "conf:c2", "conf:c3", "conf:c4", "conf:c5",
     "conf:c6", "conf:c7", "conf:c8", "dp-default:carry", ":rootping",
 ];
+
+/// The server advertises a coupled objectBinding (`strict`): a deploy needs the object its route
+/// hangs from to exist first.
+pub static COUPLED_BINDING: AtomicBool = AtomicBool::new(false);
+
+/// The server advertises a coupled binding mode.
+pub fn coupled() -> bool {
+    COUPLED_BINDING.load(Ordering::Relaxed)
+}
+
+/// `{` and `}` as a route is written in a URL (`%7B`, `%7D`, either case), restored; nothing else is decoded.
+fn unbrace(s: &str) -> String {
+    s.replace("%7B", "{").replace("%7b", "{").replace("%7D", "}").replace("%7d", "}")
+}
+
+/// While set (a coupled server, and a check that is not itself about object binding), every deploy is preceded by the
+/// creation of the object its route hangs from, as the deploying principal. The checks that assert the binding
+/// refusals clear it, because the absent object is what they measure.
+pub static ANCHOR_DEPLOYS: AtomicBool = AtomicBool::new(false);
+
+/// The object a deploy request anchors to, from `POST /v1/modules?verb=<route>` or `PUT /v1/<route>/code`; `None` for any
+/// other request, an unbound route, or one that starts with a wildcard (a coupled server refuses that one outright).
+fn deploy_anchor(method: &str, path: &str) -> Option<String> {
+    let route = if method.eq_ignore_ascii_case("POST") {
+        let query = path.strip_prefix("/v1/modules?")?;
+        unbrace(query.split('&').find_map(|kv| kv.strip_prefix("verb="))?)
+    } else if method.eq_ignore_ascii_case("PUT") {
+        unbrace(path.strip_prefix("/v1/")?.strip_suffix("/code")?)
+    } else {
+        return None;
+    };
+    anchor_path(&route)
+}
+
+/// The deepest concrete ancestor of a verb route: its literal segments before the first `{...}` one, with the `:verb`
+/// name dropped (the host's `registry::concrete_ancestor`).
+pub fn anchor_path(route: &str) -> Option<String> {
+    let (obj, _verb) = route.rsplit_once(':')?;
+    let segs: Vec<&str> = obj.split('/').filter(|s| !s.is_empty()).take_while(|s| !(s.starts_with('{') && s.ends_with('}'))).collect();
+    (!segs.is_empty()).then(|| segs.join("/"))
+}
 
 pub fn is_setup_route(path: &str) -> bool {
     let Some(rest) = path.strip_prefix("/v1/") else { return false };
@@ -53,9 +95,20 @@ pub fn location_id(request_url: &str, location: &str) -> Option<String> {
     u.path_segments()?.rfind(|s| !s.is_empty()).map(String::from)
 }
 
-/// `scheme://host:port` of a URL, for the same-origin test before a token is attached.
-fn origin_of(u: &str) -> Option<String> {
-    url::Url::parse(u).ok().map(|u| u.origin().ascii_serialization())
+/// Whether `target` lies under `base`: the same origin and a path equal to the base's prefix or
+/// inside it, by whole segments, compared after parsing so dot segments are folded. An encoded
+/// slash or backslash is never under the base: common proxies decode them and route elsewhere.
+fn is_under_base(target: &str, base: &str) -> bool {
+    let (Ok(t), Ok(b)) = (url::Url::parse(target), url::Url::parse(base)) else { return false };
+    if t.origin() != b.origin() {
+        return false;
+    }
+    let lower = t.path().to_ascii_lowercase();
+    if lower.contains("%2f") || lower.contains("%5c") {
+        return false;
+    }
+    let prefix = b.path().trim_end_matches('/');
+    prefix.is_empty() || t.path() == prefix || t.path().strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/'))
 }
 
 pub struct Client {
@@ -331,9 +384,10 @@ impl Client {
     ) -> Result<Resp, String> {
         let from = if from_path.starts_with("http") { from_path.to_string() } else { join_base(&self.base, from_path) };
         let target = resolve_ref(&from, reference);
-        // A reference to another origin carries no credentials: neither the client's token nor an
-        // explicit authorization header, or a hostile server could harvest them with a `Location`.
-        if origin_of(&target) != origin_of(&from) {
+        // A reference outside the base URL (another origin, or another application on this one)
+        // carries no credentials: neither the client's token nor an explicit authorization header,
+        // or a hostile server could harvest them with a `Location`.
+        if !is_under_base(&target, &self.base) {
             let kept: Vec<(&str, &str)> =
                 headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("authorization")).copied().collect();
             return self.anonymous().send(method, &target, &kept, body);
@@ -372,6 +426,29 @@ impl Client {
     ) -> Result<Resp, String> {
         if let Some(why) = self.setup_skipped.as_deref().filter(|_| is_setup_route(path)) {
             return Err(format!("{UNAVAILABLE}{why}"));
+        }
+        if ANCHOR_DEPLOYS.load(Ordering::Relaxed) {
+            if let Some(obj) = deploy_anchor(method, path) {
+                // As the deployer, and best effort: a refusal here (an object another principal owns, an anonymous
+                // caller) is left for the deploy itself to answer. The PUT follows a 404 only and is create-only,
+                // so stored data is never overwritten, even by a server whose read lags its write.
+                let auth: Vec<(&str, &str)> = headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("authorization")).copied().collect();
+                let path = format!("/v1/{obj}");
+                match self.send_any("GET", &path, &auth, None) {
+                    Ok(g) if g.status == 404 => {
+                        let mut put = auth;
+                        put.push(("content-type", "application/json"));
+                        put.push(("if-none-match", "*"));
+                        match self.send_any("PUT", &path, &put, Some(b"{}")) {
+                            Ok(p) if (200..300).contains(&p.status) || p.status == 412 => {}
+                            Ok(p) => eprintln!("note: creating the anchor {path} answered {}", p.status),
+                            Err(e) => eprintln!("note: creating the anchor {path} failed: {e}"),
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => eprintln!("note: reading the anchor {path} failed: {e}"),
+                }
+            }
         }
         let req = self.request(method, path, headers);
         // `None` runs as `()` (no framing); `Some`, even empty, keeps its content-length.
@@ -461,7 +538,7 @@ impl Client {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn parse(text: &str) -> Vec<SseFrame> {
@@ -501,6 +578,71 @@ mod tests {
     fn parser_empty_event_is_message_and_a_field_without_colon_is_empty() {
         assert_eq!(parse("event:\ndata: x\n\n")[0].event, "message");
         assert_eq!(parse("data\n\n"), vec![SseFrame { id: None, event: "message".into(), data: String::new() }]);
+    }
+
+    /// The tests that set the process-wide anchoring flags take this, so they cannot interleave.
+    pub static FLAGS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Answers every request with `status` and records `METHOD target`.
+    fn recorder(status: u16) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr").to_string();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut s) = conn else { return };
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                let mut line = head.lines().next().unwrap_or("").split_whitespace();
+                let (method, target) = (line.next().unwrap_or(""), line.next().unwrap_or(""));
+                sink.lock().expect("lock").push(format!("{method} {target}"));
+                let reply = format!("HTTP/1.1 {status} X\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+                let _ = s.write_all(reply.as_bytes());
+            }
+        });
+        (addr, seen)
+    }
+
+    #[test]
+    fn a_deploy_sends_an_anchor_request_only_while_anchoring_is_on_and_puts_only_after_a_404() {
+        let _g = FLAGS.lock().unwrap_or_else(|e| e.into_inner());
+        let deploy = "/v1/modules?verb=conf/%7Bid%7D:item&kind=function";
+        // Implicit or absent objectBinding leaves the flag off: the deploy is the only request.
+        ANCHOR_DEPLOYS.store(false, Ordering::Relaxed);
+        let (addr, seen) = recorder(404);
+        Client::new(format!("http://{addr}"), None).send("POST", deploy, &[], Some(b"x")).expect("send");
+        assert_eq!(*seen.lock().expect("lock"), vec![format!("POST {deploy}")]);
+        // On: an absent anchor (404) is read, then created create-only, then the deploy goes.
+        ANCHOR_DEPLOYS.store(true, Ordering::Relaxed);
+        let (addr, seen) = recorder(404);
+        Client::new(format!("http://{addr}"), None).send("POST", deploy, &[], Some(b"x")).expect("send");
+        assert_eq!(*seen.lock().expect("lock"), vec!["GET /v1/conf".to_string(), "PUT /v1/conf".to_string(), format!("POST {deploy}")]);
+        // An anchor that exists is left alone.
+        let (addr, seen) = recorder(200);
+        Client::new(format!("http://{addr}"), None).send("POST", deploy, &[], Some(b"x")).expect("send");
+        assert_eq!(*seen.lock().expect("lock"), vec!["GET /v1/conf".to_string(), format!("POST {deploy}")]);
+        ANCHOR_DEPLOYS.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn deploy_anchor_is_the_concrete_ancestor_of_the_route() {
+        let a = |m, p| deploy_anchor(m, p);
+        assert_eq!(a("POST", "/v1/modules?verb=conf:run&calls=conf:other").as_deref(), Some("conf"));
+        assert_eq!(a("POST", "/v1/modules?kind=action&verb=conf/%7Bid%7D:item").as_deref(), Some("conf"));
+        assert_eq!(a("POST", "/v1/modules?verb=conf/1/%7Bid%7D:crossa").as_deref(), Some("conf/1"));
+        assert_eq!(a("POST", "/v1/modules?verb=conf/%7Bid%7D/p:crossa").as_deref(), Some("conf"));
+        assert_eq!(a("PUT", "/v1/confdesc:v/code").as_deref(), Some("confdesc"));
+        assert_eq!(a("PUT", "/v1/confhk/%7Bid%7D:onChange/code").as_deref(), Some("confhk"));
+        // Unbound, leading-wildcard and non-deploy requests have no anchor.
+        assert_eq!(a("POST", "/v1/modules?verb=:rootping"), None);
+        assert_eq!(a("POST", "/v1/modules?verb=%7Bid%7D:objlead"), None);
+        assert_eq!(a("PUT", "/v1/:confrootr/code"), None);
+        assert_eq!(a("GET", "/v1/modules?verb=conf:run"), None);
+        assert_eq!(a("PUT", "/v1/conf/policy"), None);
+        assert_eq!(a("POST", "/v1/conf:run"), None);
     }
 
     #[test]
@@ -690,6 +832,85 @@ mod tests {
         assert!(head.starts_with("get /x "), "{head}");
         assert!(!head.contains("authorization") && !head.contains("secret-token") && !head.contains("alice"), "{head}");
         assert!(head.contains("x-keep: 1"), "{head}");
+    }
+
+    /// A server that answers every request on every connection, recording each request head.
+    fn recording_server() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let heads = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = heads.clone();
+        std::thread::spawn(move || {
+            while let Ok((mut s, _)) = listener.accept() {
+                let sink = sink.clone();
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    sink.lock().expect("lock").push(String::from_utf8_lossy(&buf[..n]).to_lowercase());
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+                });
+            }
+        });
+        (format!("http://{addr}"), heads)
+    }
+
+    #[test]
+    fn a_reference_under_the_base_prefix_carries_the_credentials() {
+        let (origin, heads) = recording_server();
+        let c = Client::new(format!("{origin}/restact"), Some("secret-token".into()));
+        for reference in ["/restact", "/restact/operations/7", "../operations/7"] {
+            let r = c.send_ref("GET", reference, "/v1/a:act", &[], None).expect("send");
+            assert_eq!(r.status, 200);
+        }
+        let heads = heads.lock().expect("lock");
+        assert_eq!(heads.len(), 3);
+        for h in heads.iter() {
+            assert!(h.contains("authorization: bearer secret-token"), "{h}");
+        }
+    }
+
+    #[test]
+    fn a_same_origin_reference_outside_the_base_prefix_carries_no_credentials() {
+        let (origin, heads) = recording_server();
+        let c = Client::new(format!("{origin}/restact"), Some("secret-token".into()));
+        let cases = [
+            "/other-app/collect",
+            "/restactx/operations/7",
+            "/restact/../other-app/collect",
+            "/restact/%2e%2e/other-app/collect",
+            "/",
+            "/restact/..%2Fother-app/collect",
+            "/restact/..%2fother-app/collect",
+            "/restact/%2e%2e%2fother-app/collect",
+            "/restact%2F..%2Fother-app/collect",
+            "/restact/..%5Cother-app/collect",
+        ];
+        for reference in cases {
+            let before = heads.lock().expect("lock").len();
+            let r = c
+                .send_ref("GET", reference, "/v1/a:act", &[("Authorization", "Bearer alice"), ("x-keep", "1")], None)
+                .expect("send");
+            assert_eq!(r.status, 200);
+            let seen = heads.lock().expect("lock");
+            assert_eq!(seen.len(), before + 1, "{reference:?} was requested, so the test is not vacuous");
+            let head = &seen[before];
+            assert!(
+                !head.contains("authorization") && !head.contains("secret-token") && !head.contains("alice"),
+                "{reference:?} is outside /restact but carried a credential: {head}"
+            );
+            assert!(head.contains("x-keep: 1"), "{head}");
+        }
+    }
+
+    #[test]
+    fn with_no_base_prefix_a_same_origin_reference_keeps_the_credentials() {
+        let (origin, heads) = recording_server();
+        let c = Client::new(origin, Some("secret-token".into()));
+        c.send_ref("GET", "/anything/at/all", "/v1/a:act", &[], None).expect("send");
+        let heads = heads.lock().expect("lock");
+        assert_eq!(heads.len(), 1);
+        assert!(heads[0].contains("authorization: bearer secret-token"), "{}", heads[0]);
     }
 
     /// A server that reads only the request head, answers `status` with `Connection: close` and closes

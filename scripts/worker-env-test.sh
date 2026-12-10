@@ -12,7 +12,6 @@ cd "$ROOT" || exit 2
 TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"
 [ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
 
-DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
 DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-wenv.XXXXXX")"
 run_dir_init worker-env
 LOG="$RUN_DIR/host.log"
@@ -57,7 +56,7 @@ RESTACT_SECRETS_URL="file:$DATA.sec/s.json" RESTACT_SECRETS_MOUNT='ws/{ws}/secre
 RESTACT_EGRESS_ALLOW=example.com:443 RESTACT_EGRESS_CONNECTOR_PREFIX='ws/{ws}/connectors' \
 RUST_LOG=warn RUST_BACKTRACE=1 TZ=UTC RESTACT_CONSISTENCY=atomic-invocation RESTACT_MAX_BLOB_BYTES=1048576 \
 RESTACT_GUEST_LOG_RATE_PER_SEC=21 RESTACT_MAX_VERB_MEMORY_MB=256 RESTACT_DEMO_NATIVE=1 \
-RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" RESTACT_PARENT_DUMPABLE=1 \
+RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" RESTACT_PARENT_DUMPABLE=1 \
   ./target/debug/restactd >"$LOG" 2>&1 &
 HOST=$!
 for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
@@ -67,11 +66,17 @@ say "A worker still serves with the rebuilt environment"
 got="$(curl -gs -H "$AH" -X POST --data-binary 'echo hello' "$B/v1/demo:run")"
 case "$got" in *hello*) ok "demo:run echoes through a worker (got: $got)";; *) bad "worker invoke: got '$got'";; esac
 
-say "Capture a live worker's environment (a fuel-burning verb keeps it alive)"
+say "Capture a live worker's environment (a verb that spins to its wall bound keeps it alive)"
+# The default 200M fuel ends a spin in tens of milliseconds, before the capture below can read the worker, so the
+# spin verb gets a fuel ceiling it cannot reach and a wall bound of its own, which outlasts the capture.
+DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
+curl -gs -o /dev/null -H "$AH" -X PUT -H 'Content-Type: application/json' --data '{}' "$B/v1/we"
+dc="$(curl -gs -o "$RUN_DIR/deploy.out" -w '%{http_code}' -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=we:spin&kind=action&fuel=100000000000&wall_ms=8000")"
+[ "$dc" = 201 ] && ok "deployed the spin verb (HTTP $dc)" || bad "deploy the spin verb: wanted 201, got $dc: $(cut -c1-300 "$RUN_DIR/deploy.out")"
 ENVF="$RUN_DIR/worker.environ"; : >"$ENVF"
 LOOPS=
-for _ in 1 2 3 4 5 6; do
-  curl -gs -o /dev/null -m 60 -H "$AH" -X POST --data-binary 'loop' "$B/v1/demo:run" &
+for _ in 1 2 3; do
+  curl -gs -o /dev/null -m 30 -H "$AH" -X POST --data-binary 'loop' "$B/v1/we:spin" &
   LOOPS="$LOOPS $!"
 done
 for _ in $(seq 1 1000); do
@@ -83,6 +88,8 @@ for _ in $(seq 1 1000); do
   [ -s "$ENVF" ] && break
   sleep 0.01
 done
+# shellcheck disable=SC2086
+kill $LOOPS 2>/dev/null
 # shellcheck disable=SC2086
 wait $LOOPS 2>/dev/null
 [ -s "$ENVF" ] && ok "captured a worker's environment ($(wc -l <"$ENVF" | tr -d ' ') variables)" \
