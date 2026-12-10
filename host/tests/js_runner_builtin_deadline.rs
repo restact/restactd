@@ -2809,3 +2809,19 @@ fn json_stringify_integer_keys_from_50k_to_70k_in_a_loop() {
     }
     assert!(over.is_empty(), "key counts over {MAX_GAP_FUEL} fuel between clock reads: {}", over.join(", "));
 }
+
+// A string built by appending one character at a time, as a function local (OP_add_loc, which holds the string twice and so copies it
+// every append) and as a global (js_add_slow). The build is run once and then left to spin, so the gaps measured are the build's.
+macro_rules! append_cases {
+    ($($name:ident => $body:expr;)*) => {$(
+        #[test]
+        fn $name() { hot(stringify!($name), concat!($body, " for (;;) {}")); }
+    )*};
+}
+
+append_cases! {
+    local_built_by_20k_one_character_appends => "var s = ''; for (var k = 0; k < 20000; k++) s += 'a';";
+    local_built_by_20k_one_wide_character_appends => "var s = ''; for (var k = 0; k < 20000; k++) s += String.fromCharCode(4660);";
+    global_built_by_20k_one_character_appends => "globalThis.s = ''; for (var k = 0; k < 20000; k++) s += 'a';";
+    global_built_by_20k_one_wide_character_appends => "globalThis.s = ''; for (var k = 0; k < 20000; k++) s += String.fromCharCode(4660);";
+}
