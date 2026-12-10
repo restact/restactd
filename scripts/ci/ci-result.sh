@@ -5,7 +5,8 @@
 #   1  fail: a line per part that did not succeed, as an error annotation
 #   2  unusable input (empty, not one JSON object, no classify entry, no part besides classify); never a pass
 # A part is every entry but classify. A classify that failed has no heavy output, which counts as heavy,
-# like the != 'false' test the heavy jobs use. A skipped part passes only under an explicit heavy == 'false'.
+# like the != 'false' test the heavy jobs use. A skipped part passes only under an explicit heavy == 'false', except
+# js-builtin-sweep, which also passes skipped under an explicit js_sweep == 'false' (its own path gate).
 set -u
 command -v jq >/dev/null || { echo "ci-result: jq is required" >&2; exit 2; }
 if [ "$#" -ge 1 ]; then needs=$1; else needs=$(cat); fi
@@ -22,8 +23,10 @@ fi
 
 bad=$(printf '%s' "$needs" | jq -sr '.[0]
   | (.classify.result == "success" and .classify.outputs.heavy == "false") as $light
+  | (.classify.result == "success" and .classify.outputs.js_sweep == "false") as $noqjs
   | to_entries[] | select(.key != "classify")
-  | select(.value.result != "success" and ($light and .value.result == "skipped" | not))
+  | select(.value.result != "success"
+           and ((($light or (.key == "js-builtin-sweep" and $noqjs)) and .value.result == "skipped") | not))
   | "::error::\(.key): \(.value.result)"') || exit 2
 
 if [ -n "$bad" ]; then

@@ -27,8 +27,8 @@ contains (`make help` lists the targets; CLAUDE.md §"Build / run / test" descri
 Run the **smallest tier that covers the change** while iterating, then the tiers CI will run on the
 PR. PRs open as drafts (`gh pr create --draft`), and a draft runs only the light jobs (`classify`,
 `static`, `plugins-static`, `supply-chain`, and the final `suites` check, which passes at once there), so the local tiers carry the iteration. The heavy jobs
-(`gate`, `lint-test`, `suites-host`, `suites-lanes`, `postgres`, `otel`, `wasm-runner`; the final `suites` check follows them) start at `gh pr ready` unless every
-changed path is on `classify-changes.sh`'s docs skip-list; a ready PR whose base is not `main` (a stacked PR) runs everything; on a ready PR into `main`, `otel`, `postgres`, `wasm-runner`,
+(`gate`, `lint-test`, `suites-host`, `suites-lanes`, `postgres`, `otel`, `wasm-runner`, `js-builtin-sweep`; the final `suites` check follows them) start at `gh pr ready` unless every
+changed path is on `classify-changes.sh`'s docs skip-list; a ready PR whose base is not `main` (a stacked PR) runs everything; on a ready PR into `main`, `otel`, `postgres`, `wasm-runner`, `js-builtin-sweep` (a part of the `suites` verdict),
 and the `suites-lanes` job's `plugins-e2e` and `mcp` entries run only when the changed paths need them
 (`scripts/ci/classify-jobs.sh`), and manual runs run everything. A push to main runs everything unless every path changed since the last successful main run is on the docs skip-list (a docs-only push is light; no successful run to diff against means heavy). A host change
 that alters observable behaviour needs its black-box suite on **both backends** (the suites run

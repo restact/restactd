@@ -265,13 +265,21 @@ embeds) and non-Markdown files directly in `docs/` are not on the list. A ready 
 is any other branch runs every job, because retargeting it to `main` starts no new run and a skipped job
 would carry over.
 
-The otel, PostgreSQL and wasm-runner jobs, the MCP bridge and plugin end-to-end suites inside the `suites-lanes` job, and the
+The otel, PostgreSQL, wasm-runner and `js-builtin-sweep` jobs, the MCP bridge and plugin end-to-end suites inside the `suites-lanes` job, and the
 QuickJS memory-limit cells under ASan and UBSan (a step of `lint-test`, `make quickjs-memlimit-asan`)
 run only when the change touches what they test.
 [`scripts/ci/classify-jobs.sh`](../scripts/ci/classify-jobs.sh) decides this from the changed paths
 and, for otel and PostgreSQL, from whether a changed file contains `feature = "otel"` or
 `feature = "postgres"`. A push to `main` runs every CI job. The ASan cells run when a changed path is under
 `examples/js-runner/quickjs/`, on a push to `main`, on a manual run, and every night (the `nightly` workflow).
+The generated builtin sweep (the `js-builtin-sweep` job, `make js-builtin-sweep`) has its own gate, `js_sweep`, because its
+readings move with more than the vendored engine: it runs when a changed path is under `examples/js-runner/`, is
+`scripts/build-js-runner.sh`, the sweep's harness files (`host/tests/js_runner_builtin_sweep*`, `host/tests/js_runner_support/`), `Cargo.lock`,
+`rust-toolchain.toml`, `wit/`, the `Makefile` or `.github/workflows/ci.yml`, on a push to `main`, on a manual run, and in the scheduled run of `ci.yml`.
+It is a part of the `suites` verdict: red or cancelled fails the required check, and only a skip by its own gate passes. It loops every
+native QuickJS builtin on the built JS runner and fails on one that reads over 10M fuel between clock reads without an exact entry (a function id, a
+filed issue number, a reason) in `host/tests/js_runner_builtin_sweep.allow`, on an entry whose function reads 9M or less, and on any difference
+between the walked functions and `host/tests/js_runner_builtin_sweep.inventory` (`RESTACT_SWEEP_WRITE_INVENTORY=1` rewrites it after a bump).
 
 The otel job runs only what the feature adds, not the whole suite a second time.
 [`scripts/ci/otel-tests.sh`](../scripts/ci/otel-tests.sh) runs:
