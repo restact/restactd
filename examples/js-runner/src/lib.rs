@@ -76,6 +76,9 @@ use bindings::rest_act::plugin::{compose, event, identity, llm, object, request,
 use bindings::{Guest, InvocationError, Payload};
 
 use std::cell::{Cell, RefCell};
+use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 use std::rc::Rc;
 
 use rquickjs::function::Opt;
@@ -1157,17 +1160,34 @@ fn drains_queue() -> bool {
     true
 }
 
-/// A promise rejected while it had no handler and still has none: what a call that ends with one fails on. Newest last.
-type Unhandled = Rc<RefCell<Vec<Persistent<Promise<'static>>>>>;
+/// The promises rejected while they had no handler and still have none: what a call that ends with one fails on. Each is keyed
+/// by its object, so a handler attached later takes it off in constant time however many are listed; `order` says which was
+/// reported first. The fixed hasher keeps the runner free of the platform's random seed.
+#[derive(Default)]
+struct UnhandledList {
+    order: u64,
+    by_promise: HashMap<Persistent<Promise<'static>>, u64, BuildHasherDefault<DefaultHasher>>,
+}
+
+impl UnhandledList {
+    fn oldest(&self) -> Option<Persistent<Promise<'static>>> {
+        self.by_promise.iter().min_by_key(|(_, order)| **order).map(|(p, _)| p.clone())
+    }
+}
+
+type Unhandled = Rc<RefCell<UnhandledList>>;
 
 /// The host's rejection tracker: a rejection with no handler is listed, and a handler attached later takes it off again.
 fn track_rejection<'js>(ctx: &Ctx<'js>, unhandled: &Unhandled, promise: Value<'js>, handled: bool) {
     let Some(promise) = promise.into_promise() else { return };
     let mut list = unhandled.borrow_mut();
-    if !handled {
-        list.push(Persistent::save(ctx, promise));
-    } else if let Some(at) = list.iter().rposition(|p| p.clone().restore(ctx).is_ok_and(|q| q == promise)) {
-        list.remove(at);
+    let key = Persistent::save(ctx, promise);
+    if handled {
+        list.by_promise.remove(&key);
+    } else {
+        let order = list.order;
+        list.order += 1;
+        list.by_promise.insert(key, order);
     }
 }
 
@@ -1196,9 +1216,11 @@ fn drain_jobs(ctx: &Ctx) -> Result<(), InvocationError> {
         if let Some(stop) = stopped_now() {
             return Err(stop);
         }
+        // Only the call's one context ever runs a job, so the context a failed job reports is not read.
         let mut failed: *mut rquickjs::qjs::JSContext = std::ptr::null_mut();
-        // SAFETY: `rt` is the runtime of `ctx`, which holds its lock for the whole closure this runs in. A failed job leaves
-        // its exception on `failed`, the one context a call uses, and `from_error` takes it from there.
+        // SAFETY: `rt` is the runtime of `ctx`, which holds its lock for the whole closure this runs in. A failed job leaves its
+        // exception pending on the runtime, and `from_error` takes it from there. Unlike rquickjs's own job step this does not
+        // resume a Rust panic a callback stashed; wasm32 aborts on panic, so none is stashed there.
         match unsafe { rquickjs::qjs::JS_ExecutePendingJob(rt, &mut failed) } {
             0 => return Ok(()),
             1 => {}
@@ -1223,11 +1245,7 @@ fn settle<'js>(ctx: &Ctx<'js>, unhandled: &Unhandled, ret: Value<'js>) -> Result
             return Err(rejection(ctx, promise));
         }
     }
-    let first = unhandled.borrow().first().cloned();
-    if let Some(promise) = first {
-        let promise = promise.restore(ctx).map_err(|e| err("script-error", e.to_string()))?;
-        return Err(rejection(ctx, &promise));
-    }
+    first_unhandled(ctx, unhandled)?;
     match entry {
         Some(promise) => match promise.result::<Value>() {
             Some(Ok(v)) => Ok(v),
@@ -1236,6 +1254,28 @@ fn settle<'js>(ctx: &Ctx<'js>, unhandled: &Unhandled, ret: Value<'js>) -> Result
         },
         None => Ok(ret),
     }
+}
+
+/// Fails with the reason of the oldest promise still rejected with no handler, as a throw of it would.
+fn first_unhandled(ctx: &Ctx, unhandled: &Unhandled) -> Result<(), InvocationError> {
+    let first = unhandled.borrow().oldest();
+    match first {
+        Some(promise) => {
+            let promise = promise.restore(ctx).map_err(|e| err("script-error", e.to_string()))?;
+            Err(rejection(ctx, &promise))
+        }
+        None => Ok(()),
+    }
+}
+
+/// Run the queue dry, then fail the call if a stop landed or a rejection is still unhandled. It runs wherever script has just run
+/// with no other check after it: at the top level, and after the answer was read (a `toJSON` or a getter can queue work).
+fn quiesce(ctx: &Ctx, unhandled: &Unhandled) -> Result<(), InvocationError> {
+    drain_jobs(ctx)?;
+    if let Some(stop) = stopped_now() {
+        return Err(stop);
+    }
+    first_unhandled(ctx, unhandled)
 }
 
 /// A rejected promise's reason, as the error a throw of it would have ended the call with.
@@ -1271,7 +1311,7 @@ fn printable<'a>(name: &'a str, placeholder: &'a str) -> &'a str {
 /// Apply the `{status, headers, body}` a `handle` returned through the response setters and
 /// produce the body bytes. `undefined` counts as `{}`; an absent member leaves earlier setter calls
 /// in force and a returned one replaces them (ADR-0161 D16).
-fn apply_handle_return<'js>(ctx: &Ctx<'js>, ret: Value<'js>) -> Result<Vec<u8>, InvocationError> {
+fn apply_handle_return<'js>(ctx: &Ctx<'js>, ret: Value<'js>, after_read: &dyn Fn() -> Result<(), InvocationError>) -> Result<Vec<u8>, InvocationError> {
     const SHAPE: &str = "return {status, headers, body}";
     if ret.is_undefined() {
         return Ok(Vec::new());
@@ -1353,6 +1393,10 @@ fn apply_handle_return<'js>(ctx: &Ctx<'js>, ret: Value<'js>) -> Result<Vec<u8>, 
         }
     }
     let body = value_to_bytes(ctx, body);
+    // The reads above are script, and what they queued runs before anything is applied; the bytes already read stay the body.
+    if body.is_ok() {
+        after_read()?;
+    }
     if let Some(stop) = stopped_now() {
         return Err(stop);
     }
@@ -1486,6 +1530,10 @@ fn run_mode(script: &[u8], input: &[u8], max_ticks: u32, heap: usize, http: bool
             install_globals(&ctx).map_err(|e| err("internal", e.to_string()))?;
             // Defining the entry point does not execute it; only the script's top level runs.
             ctx.eval::<(), _>(script).catch(&ctx).map_err(|e| err("script-error", e.to_string()))?;
+            // A microtask checkpoint: work the top level queued runs before the entry is called, as in any host that evaluates a script.
+            if drains_queue() {
+                quiesce(&ctx, &unhandled)?;
+            }
             // Mode 0x01 never looks for `handle`; in mode 0x03 a defined `handle` must be callable.
             let handle: Option<Function> = if http {
                 match ctx.globals().get::<_, Value>("handle").map_err(|e| err("script-error", e.to_string()))? {
@@ -1520,14 +1568,19 @@ fn run_mode(script: &[u8], input: &[u8], max_ticks: u32, heap: usize, http: bool
                 Ok(ret) => ret,
                 Err(caught) => return Err(failure(&caught)),
             };
+            let after_read = || if drains_queue() { quiesce(&ctx, &unhandled) } else { Ok(()) };
             if handle.is_some() {
-                apply_handle_return(&ctx, ret)
+                apply_handle_return(&ctx, ret, &after_read)
             } else {
-                value_to_bytes(&ctx, ret)
+                let body = value_to_bytes(&ctx, ret);
+                if body.is_ok() {
+                    after_read()?;
+                }
+                body
             }
         })();
         // The list holds values of this runtime, so it is emptied while the runtime is locked and alive.
-        unhandled.borrow_mut().clear();
+        unhandled.borrow_mut().by_promise.clear();
         (result, stack_overflowed(&ctx), heap_refused(&ctx))
     });
     // One check for every path above, in this order (`stop_answer`). A trip wins over whatever the aborted script produced, a
