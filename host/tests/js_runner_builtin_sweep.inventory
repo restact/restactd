@@ -232,6 +232,7 @@ Error.stackTraceLimit[get]
 Error.stackTraceLimit[set]
 EvalError
 FinalizationRegistry
+FinalizationRegistry.prototype.[restactd.finalization-registry.register]
 FinalizationRegistry.prototype.register
 FinalizationRegistry.prototype.unregister
 Float16Array
@@ -388,8 +389,12 @@ Promise#reject
 Promise#resolve
 Promise.[Symbol.species][get]
 Promise.all
+Promise.all#resolveElement
 Promise.allSettled
+Promise.allSettled#rejectElement
+Promise.allSettled#resolveElement
 Promise.any
+Promise.any#rejectElement
 Promise.prototype.catch
 Promise.prototype.finally
 Promise.prototype.finally#thenFinally

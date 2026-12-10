@@ -174,9 +174,14 @@ var __S = (function () {
   // wraps its callback in, the capability executor and a bound function.
   function grab(id, run) { try { run(function (f) { add(f, id, null, ''); }); } catch (e) {} }
   function thenable(take) { return { then: function (a, b) { take(a, b); } }; }
-  grab('Promise.all#resolveElement', function (t) { Promise.all([thenable(function (a) { t(a); })]); });
-  grab('Promise.allSettled#resolveElement', function (t) { Promise.allSettled([thenable(function (a, b) { t(a); t(b); })]); });
-  grab('Promise.any#rejectElement', function (t) { Promise.any([thenable(function (a, b) { t(b); })]); });
+  // A constructor whose resolve hands the thenable back makes the combinators call its then at once, so no job is queued
+  // (the runner refuses a verb that leaves promise work queued).
+  function Sync(ex) { ex(function () {}, function () {}); }
+  Sync.resolve = function (v) { return v; };
+  grab('Promise.all#resolveElement', function (t) { Promise.all.call(Sync, [thenable(function (a) { t(a); })]); });
+  grab('Promise.allSettled#resolveElement', function (t) { Promise.allSettled.call(Sync, [thenable(function (a) { t(a); })]); });
+  grab('Promise.allSettled#rejectElement', function (t) { Promise.allSettled.call(Sync, [thenable(function (a, b) { t(b); })]); });
+  grab('Promise.any#rejectElement', function (t) { Promise.any.call(Sync, [thenable(function (a, b) { t(b); })]); });
   grab('Promise.prototype.finally#thenFinally', function (t) { var p = Promise.resolve(1); p.then = function (a, b) { t(a); t(b); }; p.finally(function () {}); });
   grab('Promise#capabilityExecutor', function (t) { Promise.resolve.call(function (ex) { t(ex); ex(function () {}, function () {}); }, 1); });
   grab('Function.prototype.bind#bound', function (t) { t(function () {}.bind(null)); });
