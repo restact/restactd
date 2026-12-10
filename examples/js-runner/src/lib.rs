@@ -206,9 +206,8 @@ const STACK_LIMIT_DETAIL: &str = "script stack limit exceeded";
 /// The interrupt handler bounds CPU for hosts with no fuel: after `max_ticks` calls it aborts the
 /// script and keeps doing so. Script code cannot catch the abort, and the returned flag lets the
 /// caller report `cpu-budget` whatever error the abort surfaced as. The builtins that catch an
-/// error pass it on, but a few engine helpers (the async generator's resolve helpers) leave it pending and
-/// let the script resume; the handler then stops the whole instance (a wasm trap, not `cpu-budget`) once
-/// it is called `BACKSTOP_CALLS` more times after the trip. The vendored QuickJS (ADR-0182) charges its native
+/// error pass it on, so a trip ends the call where it is raised. Should a helper ever let the script resume, the handler
+/// stops the whole instance (a wasm trap, not `cpu-budget`) once it is called `BACKSTOP_CALLS` more times after the trip. The vendored QuickJS (ADR-0182) charges its native
 /// builtins by the work they do, so they reach the handler about every 10M fuel; what it does not
 /// charge (a realloc's copy of a heap-sized block, compilation, hashing and the rest of `quickjs/POLL-INVENTORY.md`)
 /// still needs a host with no fuel to bring its own wall-clock bound. `max_ticks` is at most
@@ -220,7 +219,8 @@ const STACK_LIMIT_DETAIL: &str = "script stack limit exceeded";
 /// the entry of a catch or finally clause), so those calls are not counted toward the 8-call backstop; after an overflow the
 /// handler counts them, since the overflow error alone stops nothing a builtin swallows. `run_mode` reports `memory-limit`
 /// instead of `cpu-budget` for a refusal, and `cpu-budget` for a trip whatever else the engine flagged. The host imports
-/// check the engine's flags too (`live`), and the answer checks them and the trip, since a callback can return a value after a stop.
+/// check the handler's trip and the engine's flags too (`live`), and the answer checks them, since a callback can return a value
+/// after a stop.
 fn new_runtime(max_ticks: u32, heap: usize) -> Result<(Runtime, Rc<Cell<bool>>, heap::Record), InvocationError> {
     // The counting allocator owns the heap cap (< the host's 32 MiB memory limiter, so this one
     // bites) and records a refusal; `set_memory_limit` would refuse first and leave no record.
@@ -228,6 +228,7 @@ fn new_runtime(max_ticks: u32, heap: usize) -> Result<(Runtime, Rc<Cell<bool>>, 
     let (refused, cap) = (heap_alloc.record(), heap_alloc.cap());
     let rt = Runtime::new_with_alloc(heap_alloc).map_err(|e| err("internal", e.to_string()))?;
     ENGINE.with(|e| e.set(std::ptr::null_mut()));
+    TRIPPED.with(|t| t.set(false));
     cap.set(heap);
     // Stack cap, measured in the shadow stack, which the vendored QuickJS checks on wasm32 (ADR-0182).
     // Interpreted recursion reaches it before Wasmtime's 1 MiB native stack (see `STACK_LIMIT_BYTES`), so
@@ -258,6 +259,7 @@ fn new_runtime(max_ticks: u32, heap: usize) -> Result<(Runtime, Rc<Cell<bool>>, 
         ticks = ticks.saturating_add(1);
         if ticks > max_ticks {
             flag.set(true);
+            TRIPPED.with(|t| t.set(true));
         }
         if flag.get() {
             after_trip += 1;
@@ -293,6 +295,9 @@ thread_local! {
     /// whose runtime rquickjs does not expose. `run_mode` sets it once its context exists and clears it
     /// before the runtime is dropped; `new_runtime` clears it, so a runtime nobody registered reads false.
     static ENGINE: Cell<*mut rquickjs::qjs::JSRuntime> = const { Cell::new(std::ptr::null_mut()) };
+    /// Whether the handler tripped the tick cap in this call, for the host imports and the handle-return check, which have no
+    /// handle on the `Rc` `new_runtime` returns. `new_runtime` clears it.
+    static TRIPPED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Whether the engine is stopping the script: it raised its stack overflow, met a refused allocation or stopped a long
@@ -328,18 +333,30 @@ fn stop_answer(tripped: bool, overflowed: bool, refused: Option<heap::Cause>) ->
     })
 }
 
-/// The stop the engine itself raised in the call in progress (not the handler's trip: a script that swallows a trip runs on,
-/// and the clock and the backstop end it), read from its flags.
+/// Whether the handler tripped the tick cap in the call in progress.
+fn tripped_in_handler() -> bool {
+    TRIPPED.with(|t| t.get())
+}
+
+/// The stop the engine itself raised in the call in progress (an overflow, a refusal, a compare it cut off), read from its flags.
 fn engine_stop() -> Option<InvocationError> {
     stop_answer(false, stack_overflowed_in_engine(), heap_refused_in_engine().then_some(heap::Cause::Cap))
 }
 
-/// Called by every host import after it has converted its arguments and before it acts. Converting an argument runs script
-/// (a `toJSON`, a getter), and a callback that returns after the engine stopped the call (a compare it cut off, a refusal an
-/// opcode ignored) hands back a value the script never computed. The import then neither calls the host nor reaches an effect
-/// (a log line, an event), and raises the stop's own error; the call ends with its fixed text (`run_mode`).
+/// The answer the call in progress must end with, if it has stopped: the handler's trip, then the engine's own stops, in the
+/// order of `stop_answer`. Nothing reads script's result once this is `Some`.
+fn stopped_now() -> Option<InvocationError> {
+    stop_answer(tripped_in_handler(), false, None).or_else(engine_stop)
+}
+
+/// Called by every host import that takes an argument, after it has converted its arguments and before it acts. Converting an
+/// argument runs script (a `toJSON`, a getter), and a callback that returns after the call stopped (a trip the handler raised, a
+/// compare the engine cut off, a refusal an opcode ignored) hands back a value the script never computed. The import then neither
+/// calls the host nor reaches an effect (a log line, an event), and raises the stop's own error; the call ends with its fixed text
+/// (`run_mode`). The imports that take no argument (`obj.path`, `obj.getBytes`, `obj.shape`, the ambient `caller` reads and
+/// `request.method`) have no value to carry and carry no check: after a stop no script reaches them, since every call ends at its entry.
 fn live(ctx: &Ctx) -> rquickjs::Result<()> {
-    match engine_stop() {
+    match stopped_now() {
         Some(e) => Err(throw(ctx, &e.code, &e.message)),
         None => Ok(()),
     }
@@ -1181,12 +1198,17 @@ fn apply_handle_return<'js>(ctx: &Ctx<'js>, ret: Value<'js>) -> Result<Vec<u8>, 
     let status = member(has_status, "status")?;
     let headers = member(has_headers, "headers")?;
     let body = member(has_body, "body")?;
-    if !status.is_undefined() {
+    // Everything the handle supplies is read into plain values first: a getter, a Proxy trap or a `toJSON` is script, and a
+    // value it computes after the call stopped is not the script's own. Then the stop is checked once, and nothing below runs script.
+    let status = if status.is_undefined() {
+        None
+    } else {
         let Some(n) = status.as_number().and_then(status_u16) else {
             return Err(bad_return("handle returned a status that is not an HTTP status code (an integer)".to_string()));
         };
-        response::set_status(n)?;
-    }
+        Some(n)
+    };
+    let mut fields: Vec<(String, String)> = Vec::new();
     if !headers.is_undefined() {
         let Some(h) = headers.as_object().filter(|_| !headers.is_array() && !headers.is_function()) else {
             return Err(bad_return("handle returned headers that are not an object of names to strings".to_string()));
@@ -1198,16 +1220,26 @@ fn apply_handle_return<'js>(ctx: &Ctx<'js>, ret: Value<'js>) -> Result<Vec<u8>, 
                 return Err(bad_return(format!("handle returned header '{}' with a value that is not a string", printable(&name, "(unprintable field name)"))));
             };
             let value = value.map_err(|e| err("script-error", e.to_string()))?;
-            // Names match case-insensitively; content-type has its own setter and declared set.
-            let r = if name.eq_ignore_ascii_case("content-type") {
-                response::set_content_type(&value)
-            } else {
-                response::set_header(&name, &value)
-            };
-            r?;
+            fields.push((name, value));
         }
     }
-    value_to_bytes(ctx, body)
+    let body = value_to_bytes(ctx, body);
+    if let Some(stop) = stopped_now() {
+        return Err(stop);
+    }
+    if let Some(n) = status {
+        response::set_status(n)?;
+    }
+    for (name, value) in &fields {
+        // Names match case-insensitively; content-type has its own setter and declared set.
+        let r = if name.eq_ignore_ascii_case("content-type") {
+            response::set_content_type(value)
+        } else {
+            response::set_header(name, value)
+        };
+        r?;
+    }
+    body
 }
 
 /// Coerce a JS return value to response bytes: a string passes through; a `Uint8Array` or
@@ -1342,7 +1374,7 @@ fn run_mode(script: &[u8], input: &[u8], max_ticks: u32, heap: usize, http: bool
             // A return after a stop is not the script's own: neither the status and headers of a handle nor the bytes of an
             // answer are read from it.
             if called.is_ok() {
-                if let Some(stop) = stop_answer(tripped.get(), stack_overflowed_in_engine(), heap_refused_in_engine().then_some(heap::Cause::Cap)) {
+                if let Some(stop) = stopped_now() {
                     return Err(stop);
                 }
             }
@@ -2278,11 +2310,11 @@ mod interrupt_tests {
 
     #[test]
     fn trip_beats_a_host_error_tag_thrown_after_a_swallowed_trip() {
-        // The Promise constructor swallows the abort (one trip, a short unwind), then the script
+        // The test absorber swallows the abort (one trip, a short unwind), then the script
         // throws a host-error-tagged error. Without the final check this surfaces as `forbidden`.
         assert_eq!(
             code(
-                "function invoke(i){ new Promise(()=>{ while(true){} }); \
+                "function invoke(i){ __absorb(()=>{ while(true){} }); \
                  throw new Error('\\u0001restact-host-error\\u0001forbidden\\u0001no'); }"
             ),
             "cpu-budget"
@@ -2338,7 +2370,8 @@ mod interrupt_tests {
     }
 
     /// A builtin that catches the abort must hand an uncatchable one on: the call then ends as `cpu-budget` and the child exits 0.
-    /// A site that still swallows it lets the script resume, and the handler's backstop must stop the instance.
+    /// A site that still swallowed it would let the script resume, and the handler's backstop must stop the instance: the test-only
+    /// absorber stands in for such a site, since the shipped engine has none.
     #[test]
     fn swallowing_builtins_hit_the_backstop() {
         for (name, script, exit) in [
@@ -2352,13 +2385,13 @@ mod interrupt_tests {
             ("for await over a sync iterator", "function invoke(i){ while(true){ (async function(){ for await (var x of { [Symbol.iterator](){ return { next(){ while(true){} } }; } }) {} })(); } }", 0),
             ("Reflect.defineProperty", "function invoke(i){ while(true){ Reflect.defineProperty(new Float64Array(1), 0, { value: { valueOf(){ while(true){} } } }); } }", 0),
             ("iterator close on a throw", "function invoke(i){ while(true){ try { for (var x of { [Symbol.iterator](){ return { next(){ return { done: false }; }, return(){ while(true){} } }; } }) { throw 1; } } catch(e){} } }", 0),
-            // The async generator resolves its request's promise from a helper that discards the result of the resolving function, so
-            // a trip in a poisoned `Object.prototype.then` is swallowed there.
+            // The async generator's resolution path hands an uncatchable error on too.
             (
-                "async generator resolution, then getter",
+                "async generator resolution",
                 "function invoke(i){ Object.defineProperty(Object.prototype, 'then', { get(){ while(true){} }, configurable: true }); while(true){ (async function*(){})().next(); } }",
-                BACKSTOP_EXIT,
+                0,
             ),
+            ("test absorber", "function invoke(i){ while(true){ __absorb(()=>{ while(true){} }); } }", BACKSTOP_EXIT),
         ] {
             assert_eq!(child_exit(script), Some(exit), "{name}");
         }
