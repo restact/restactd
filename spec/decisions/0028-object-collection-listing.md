@@ -126,11 +126,10 @@ facet's `filter_by_prefix`): they drop non-matching entries from the page the ho
 caller gets sparse or empty pages and still walks the whole store (`mcp/SPEC-GAPS.md` (j)).
 
 The cost showed on PostgreSQL. `PgStore::query` matched the prefix with `object_path LIKE $1` and
-ordered by `object_path` in the database collation. restact#378, from research memo A
-(`spec/decisions/board/research-memo-A.md`), measured that `LIKE $1` loses the
+ordered by `object_path` in the database collation. restact#378 records that `LIKE $1` loses the
 `object_attrs_path_pattern` index under generic plans, which sqlx's cached statements reach after
 five executions, and that in `en_US` and ICU databases even custom plans walk the primary key: about
-200k rows read to return 51. Until now only a deployer whose verb holds the `object` grant could
+200k rows read. Until now only a deployer whose verb holds the `object` grant could
 choose the prefix. This amendment gives the choice to every caller, anonymous ones included on a
 read-open host.
 
@@ -397,5 +396,4 @@ diagnostics (L6). JS and Python runners: unchanged.
 
 ADR-0023, ADR-0037, ADR-0038, ADR-0052, ADR-0053, ADR-0055, ADR-0071 (restact#291 amendment),
 ADR-0092; Objects draft §Object collection listing; draft §Collections, Security Considerations; restact#291,
-restact#378, restact#380, restact#456, restact#458; restact-mcp `mcp/SPEC-GAPS.md` (j);
-research memo A (`spec/decisions/board/research-memo-A.md`).
+restact#378, restact#380, restact#456, restact#458; restact-mcp `mcp/SPEC-GAPS.md` (j).

@@ -238,7 +238,7 @@ features and runs against any compliant server.
   binds the superset world.
 - **x-restact schema** (`openapi/x-restact-extension.schema.json`) is strict (`additionalProperties:
   false`); extend via new `$defs`, then `python3 openapi/scripts/validate.py`.
-- **Decisions** live in `spec/decisions/` (frontmatter + a generated index in its README, `make adr-check`); deferred work is a GitHub issue (`gh issue create`: one type label, an `area:*` label, the Project's Program field; never a markdown row or a `D-` id; close with `Closes #n`; see `DEFERRED.md`). When you
+- **Decisions** live in `spec/decisions/` (frontmatter + a generated index in its README, `make adr-check`); deferred work is a GitHub issue (`gh issue create`: one type label, an `area:*` label, the Project's Program field; never a markdown row or a `D-` id; close with `Closes #n`). When you
   make a non-obvious design decision, add/extend an ADR.
 - **Comments say why, briefly.** A line or two, an ADR link when one holds the reasoning; no history words, no
   stage/round/finding labels, one line per manifest dependency; a security rationale is shortened, never dropped.

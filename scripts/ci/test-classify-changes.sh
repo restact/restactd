@@ -11,7 +11,7 @@ check() { # expected, then the paths (printf'd one per line; none = empty stdin)
   if [ "$got" = "heavy=$want" ]; then echo "ok   heavy=$want  <- $*"; else echo "FAIL want heavy=$want got '$got' <- $*"; fail=1; fi
 }
 check false docs/design/canvas/Main.dc.html docs/images/restact-mark.svg
-check false README.md CLAUDE.md DEFERRED.md
+check false README.md CLAUDE.md
 check false .claude/HANDOFF.md .claude/skills/verify-green/SKILL.md LICENSE LICENSE-MIT
 check true  docs/guides/rust.md
 check false docs/x/a.md README.md spec/decisions/0001-x.md

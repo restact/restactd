@@ -34,8 +34,7 @@ PRIVATE_REPOS=(
 # .claude/) are left out: they leave the public tree before release.
 SCOPE=(host cli conformance scripts sdk examples wit docs spec/decisions plugins openapi docs-site/src
   README.md CONTRIBUTING.md SECURITY.md CODE_OF_CONDUCT.md CHANGELOG.md DEMO.md)
-EXCLUDES=(':(exclude,glob)**/target/**' ':(exclude)scripts/check-internal-refs.sh' ':(exclude)scripts/check-internal-refs-selftest.sh'
-  ':(exclude)spec/decisions/board')  # #919 deletes spec/decisions/board/ and drops this exclude with it
+EXCLUDES=(':(exclude,glob)**/target/**' ':(exclude)scripts/check-internal-refs.sh' ':(exclude)scripts/check-internal-refs-selftest.sh')
 
 cd "$(git rev-parse --show-toplevel)" || exit 2
 
