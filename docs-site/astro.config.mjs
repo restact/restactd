@@ -14,6 +14,8 @@ import { ecThemes } from './src/lib/ec-themes.mjs';
 import { buildSidebar } from './scripts/sync-content.mjs';
 import {
   INDEXABLE,
+  REPO_BRANCH,
+  REPO_URL,
   SITE_DESCRIPTION,
   SITE_TITLE,
 } from './site.config.mjs';
@@ -145,7 +147,9 @@ export default defineConfig({
       },
       lastUpdated: false,
       credits: false,
-      /* No editLink: the repository is private, so an "Edit page" link would 404 for readers. */
+      /* Pages are copied from docs/ and carry their own `editUrl` (scripts/sync-content.mjs). This base
+         covers the hand-written pages under docs-site/src/content/docs; the 404 opts out. */
+      editLink: { baseUrl: `${REPO_URL}/edit/${REPO_BRANCH}/docs-site/` },
       customCss: [
         '@fontsource-variable/space-grotesk',
         // The header wordmark and its label, in restact-site's face.

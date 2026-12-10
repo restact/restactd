@@ -98,7 +98,7 @@ CLI: `node sync-content.mjs [--root DIR] [--manifest FILE] [--out DIR] [--c4-dir
 fail|placeholder] [--allow-missing] [--repo-url URL] [--base PATH]`. Added flag `--base` (default env
 `DOCS_BASE`, else ''): URL prefix for rewritten page links, no trailing slash. Defaults: manifest
 `<root>/docs-site/content.manifest.json`, out `<root>/docs-site/src/content/docs`, c4-dir
-`<root>/docs-site/build/c4`, c4-missing `fail`, repo-url `https://github.com/restact/restactd`.
+`<root>/docs-site/build/c4`, c4-missing `fail`, repo-url `REPO_URL` from `docs-site/site.config.mjs` (the branch in links is its `REPO_BRANCH`).
 Errors print to stderr and exit 1 (never 0): missing src (unless `--allow-missing`), duplicate slug (message
 names it), a link to a nonexistent file (names the target), a missing C4 view in fail mode (names the key).
 
@@ -107,12 +107,14 @@ Pipeline per page: `stripOmitted` -> (`stripRefs`, flagged entries only) -> `toS
 ---
 title: "<JSON-quoted>"
 description: "<JSON-quoted>"
+editUrl: "<repo-url>/edit/<branch>/<src>"
 sidebar:
   label: "<manifest label>"
   order: <manifest order>
 ---
 <body>
 ```
+`editUrl` aims the page's "Edit page" link at its source; the generated page and the stubs get `editUrl: false`.
 Before writing, wipe `<out>` except top-level `index.mdx` and `404.md`. A missing src with
 `--allow-missing` writes a page (title = label) whose body contains `This page is a stub`.
 `<slug>` of the generated entry gets one section `## <Key>` + mermaid fence per `structurizr-<Key>.mmd`,
@@ -131,8 +133,8 @@ Helpers (exported, pure unless noted):
   unless they are the text of a link. Untouched targets: `scheme:` URLs, `mailto:`,
   `#anchor`, `/root-absolute`. Relative targets resolve against `dirname(srcPath)`. A target equal to a page
   `src` (checked first, no disk check) -> `${base}/${slug}/` + `#anchor`. Otherwise it must exist under
-  `root` (else throw naming the target and srcPath); file -> `${repoUrl}/blob/main/<repo-path>`,
-  directory -> `${repoUrl}/tree/main/<repo-path>` (no trailing slash); `#anchor` is kept.
+  `root` (else throw naming the target and srcPath); file -> `${repoUrl}/blob/${REPO_BRANCH}/<repo-path>`,
+  directory -> `${repoUrl}/tree/${REPO_BRANCH}/<repo-path>` (no trailing slash); `#anchor` is kept.
   A target under `spec/decisions/` is never linked: an inline link becomes its plain text (or "the design
   record" when the text itself contains `spec/decisions`), with no disk check; a reference-style definition
   pointing there throws. Decision records are not published and their file names must not reach the site.
@@ -194,5 +196,5 @@ by markup (`<strong>ADR</strong>-0071`) is not seen, because the scan does not s
 `check-public-leaks.mjs` and `check-site-build.mjs --dist docs-site/dist --manifest docs-site/content.manifest.json
 --build-log docs-site/build.log --repo-root .` (every manifest slug served, `architecture/c4-all-views` always, no
 `[ERROR]` or unknown route-collision line in the log, no page rendered below 20% of its source length, `llms.txt` with a `# restactd` heading, and `llms-full.txt` and
-`llms-small.txt` present).
+`llms-small.txt` present). With `--repo-root`, every synced page's "Edit page" link is `${REPO_URL}/edit/${REPO_BRANCH}/<src>` to a file that exists, the generated page has none, and the home page links `docs-site/src/content/docs/index.mdx`. With or without it, no other page links an edit into `docs-site/src/content/docs/`.
 `contrast.mjs` measures the theme's colour pairs (`pnpm contrast`, `--check` fails under a floor); it is a tool, not a gate.
