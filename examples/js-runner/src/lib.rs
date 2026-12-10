@@ -1171,8 +1171,14 @@ struct UnhandledList {
 
 /// A listed promise. Its equality is the saved object's; under test each comparison is counted, which pins the list's cost
 /// without a clock.
-#[derive(Hash, Eq)]
+#[derive(Eq)]
 struct PromiseKey(Persistent<Promise<'static>>);
+
+impl std::hash::Hash for PromiseKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
 
 impl PartialEq for PromiseKey {
     fn eq(&self, other: &Self) -> bool {
