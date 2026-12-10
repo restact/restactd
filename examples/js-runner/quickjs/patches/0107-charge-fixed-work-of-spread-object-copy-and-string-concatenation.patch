@@ -30,7 +30,8 @@ that is no object, or that holds no property to copy, is charged nothing here.
 
 String concatenation (the string branch of js_add_slow, which every `+` that makes a string and every template reaches) is charged
 by the path JS_ConcatString takes, where it takes it, so the path that hands an operand back runs no code for it and the others
-add one debit after their work. Only js_add_slow asks for the charge; the other callers of JS_ConcatString pass none.
+add one debit after their work. js_add_slow, the string branch of OP_add_loc (`t += w` on a function local, which holds the string twice and so always copies) and the
+slow path of String.prototype.concat ask for the charge, each through the one charged entry; a builtin's own use of JS_ConcatString passes none.
  - an operand handed back (an empty operand) or an atom string made of null, a boolean or undefined: a + '' costs 290 fuel,
    '' + a rope 295, null + '' 446, charged nothing;
  - the second operand appended in place at the end of an unshared string: (a + b) + b costs 525 beyond a + b, 569 with literals,
@@ -52,7 +53,9 @@ The charges of one `+` add where its paths do, and none is over the least of its
 and a rope node (1), 1,200 against 1,578 to 1,586 for r + 'z' and 'z' + r; (b + c) + a rope with a short left leaf is at most 5 units
 (2,000) against 2,098; k + a short string is an integer (1) and an append in place (1), 800 against 1,181. A double's text is charged
 by js_dtoa2 (patch 0106).
-`s += t` of a shared string does not pass here (OP_add_loc) and reads 4.4M.
+`t += w` on a local reaches the same paths (patch 0107 charged it through js_add_slow only): a loop of it read 74M fuel between clock reads at
+8,192 characters and about 1.1G widening. The rope branch is not gated on the charge: an uncharged caller gets a rope node for a first
+operand over 8,192 characters beside a rope's short leaf, the same string.
 
 Key strings of a name list in JSON.stringify (js_json_free_keys_poll): each name of an object with integer keys is a string that
 the stringify releases a chunk at a time, charged 240 fuel a string, which is 10 units a chunk of 32 (250 a string) against the
@@ -65,7 +68,7 @@ iterator 5.3M to 5.5M. JSON.stringify({}, null, 10) stays at 10.0M, which no pat
 Upstream: none yet
 License: MIT
 ---
- quickjs.c | 73 insertions(+), 12 deletions(-)
+ quickjs.c | 78 insertions(+), 14 deletions(-)
 diff --git a/quickjs.c b/quickjs.c
 --- a/quickjs.c
 +++ b/quickjs.c
@@ -110,18 +113,19 @@ diff --git a/quickjs.c b/quickjs.c
  
  static JSValue JS_ConcatString1(JSContext *ctx, JSString *p1, JSString *p2)
  {
-@@ -6188,7 +6206,9 @@ static JSValue JS_ConcatString1(JSContex
+@@ -6188,7 +6206,10 @@ static JSValue JS_ConcatString1(JSContex
  }
  
  /* flat string concatenation - op1 and op2 must be JS_TAG_STRING */
 -static JSValue JS_ConcatString2(JSContext *ctx, JSValue op1, JSValue op2)
-+/* `charge` is set by js_add_slow alone, a constant at each instance of js_concat_string_impl, so the other callers run the
-+   code they ran. Each path debits its own work after doing it, and the path that hands an operand back debits none. */
++/* `charge` is a constant at each instance of js_concat_string_impl: it is set where script reaches a concatenation (js_add_slow,
++   OP_add_loc, the slow path of String.prototype.concat), and the builtins' own callers of JS_ConcatString run the code they ran.
++   Each path debits its own work after doing it, and the path that hands an operand back debits none. */
 +static inline __attribute__((always_inline)) JSValue JS_ConcatString2(JSContext *ctx, JSValue op1, JSValue op2, bool charge)
  {
      JSValue ret;
      JSString *p1, *p2;
-@@ -6214,11 +6234,27 @@ static JSValue JS_ConcatString2(JSContex
+@@ -6214,11 +6235,28 @@ static JSValue JS_ConcatString2(JSContex
              p1->len += p2->len;
              str8(p1)[p1->len] = '\0';
          }
@@ -132,7 +136,8 @@ diff --git a/quickjs.c b/quickjs.c
          return op1;
      }
 +    /* A first operand over the short limit reaches here beside a rope's short leaf. Its copy is one stretch of work a debit
-+       cannot cut (17 fuel a character when it widens), so it is a rope node: the copy is then at most 8,704 characters. */
++       cannot cut (17 fuel a character when it widens), so it is a rope node: the copy is then at most 8,704 characters.
++       The branch is not gated on `charge`: an uncharged caller gets the same string as a rope node, not a flat copy. */
 +    if (p1->len > JS_STRING_ROPE_SHORT2_LEN)
 +        return js_concat_rope(ctx, op1, op2, charge);
      ret = JS_ConcatString1(ctx, p1, p2);
@@ -149,7 +154,7 @@ diff --git a/quickjs.c b/quickjs.c
      JS_FreeValue(ctx, op1);
      JS_FreeValue(ctx, op2);
      return ret;
-@@ -6226,19 +6262,25 @@ static JSValue JS_ConcatString2(JSContex
+@@ -6226,19 +6264,25 @@ static JSValue JS_ConcatString2(JSContex
  
  /* op1 and op2 are converted to strings. For convenience, op1 or op2 =
     JS_EXCEPTION are accepted and return JS_EXCEPTION.  */
@@ -176,7 +181,7 @@ diff --git a/quickjs.c b/quickjs.c
          if (JS_IsException(op2)) {
              JS_FreeValue(ctx, op1);
              return JS_EXCEPTION;
-@@ -6256,9 +6298,9 @@ static JSValue JS_ConcatString(JSContext
+@@ -6256,9 +6300,9 @@ static JSValue JS_ConcatString(JSContext
              if (JS_VALUE_GET_TAG(op1) == JS_TAG_STRING) {
                  p1 = JS_VALUE_GET_STRING(op1);
                  if (p1->len <= JS_STRING_ROPE_SHORT2_LEN) {
@@ -188,7 +193,7 @@ diff --git a/quickjs.c b/quickjs.c
                  }
              } else {
                  JSStringRope *r1;
-@@ -6266,12 +6308,12 @@ static JSValue JS_ConcatString(JSContext
+@@ -6266,12 +6310,12 @@ static JSValue JS_ConcatString(JSContext
                  if (JS_VALUE_GET_TAG(r1->right) == JS_TAG_STRING &&
                      JS_VALUE_GET_STRING(r1->right)->len <= JS_STRING_ROPE_SHORT_LEN) {
                      JSValue val, ret;
@@ -203,7 +208,7 @@ diff --git a/quickjs.c b/quickjs.c
                      JS_FreeValue(ctx, op1);
                      return ret;
                  }
-@@ -6288,17 +6330,27 @@ static JSValue JS_ConcatString(JSContext
+@@ -6288,17 +6332,27 @@ static JSValue JS_ConcatString(JSContext
          if (JS_VALUE_GET_TAG(r2->left) == JS_TAG_STRING &&
              JS_VALUE_GET_STRING(r2->left)->len <= JS_STRING_ROPE_SHORT_LEN) {
              JSValue val, ret;
@@ -234,7 +239,7 @@ diff --git a/quickjs.c b/quickjs.c
  }
  
  /* Shape support */
-@@ -9732,7 +9784,7 @@ static inline __exception int js_poll_in
+@@ -9732,7 +9786,7 @@ static inline __exception int js_poll_in
  #define JS_POLL_FUEL_NAMES_FILL   350 /* and the atom it adds to the list, or an index of a fast array made into one (about 350 fuel) */
  #define JS_POLL_FUEL_NAMES_SORT   140 /* a step of the sort of the array-index names, per name and per level of the sort (about 140 fuel) */
  #define JS_POLL_FUEL_NAMES_FREE    60 /* an atom of the name list released, which the list's owner does once it has used the names (about 55 fuel) */
@@ -243,7 +248,7 @@ diff --git a/quickjs.c b/quickjs.c
  #define JS_POLL_FUEL_NAMES_RESULT  80 /* a name of the array Object.keys and its kin return, freed when the caller drops it (about 78 fuel) */
  #define JS_POLL_FUEL_NAMES_PAIR  1000 /* a [name, value] pair of the array Object.entries returns, freed with it (array, name and value) */
  #define JS_POLL_FUEL_FOR_IN_FREE  200 /* a name of the iterator for-in builds, freed when the loop ends (about 190 fuel) */
-@@ -17434,7 +17486,8 @@ static no_inline __exception int js_add_
+@@ -17434,7 +17488,8 @@ static no_inline __exception int js_add_
      }
  
      if (tag_is_string(tag1) || tag_is_string(tag2)) {
@@ -253,7 +258,7 @@ diff --git a/quickjs.c b/quickjs.c
          if (JS_IsException(sp[-2]))
              goto exception;
          return 0;
-@@ -19247,6 +19300,7 @@ static __exception int js_append_enumera
+@@ -19247,6 +19302,7 @@ static __exception int js_append_enumera
  {
      JSValue iterator, enumobj, method, value;
      int is_array_iterator;
@@ -261,7 +266,7 @@ diff --git a/quickjs.c b/quickjs.c
      JSValue *arrp;
      uint32_t i, count32, pos;
  
-@@ -19276,6 +19330,8 @@ static __exception int js_append_enumera
+@@ -19276,6 +19332,8 @@ static __exception int js_append_enumera
      enumobj = JS_GetIterator(ctx, sp[-1], false);
      if (JS_IsException(enumobj))
          return -1;
@@ -270,7 +275,7 @@ diff --git a/quickjs.c b/quickjs.c
      method = JS_GetProperty(ctx, enumobj, JS_ATOM_next);
      if (JS_IsException(method)) {
          JS_FreeValue(ctx, enumobj);
-@@ -19320,6 +19376,7 @@ static __exception int js_append_enumera
+@@ -19320,6 +19378,7 @@ static __exception int js_append_enumera
                  goto exception;
          }
      }
@@ -278,7 +283,7 @@ diff --git a/quickjs.c b/quickjs.c
      /* Note: could raise an error if too many elements */
      sp[-2] = js_int32(pos);
      JS_FreeValue(ctx, enumobj);
-@@ -19347,6 +19404,7 @@ static __exception int JS_CopyDataProper
+@@ -19347,6 +19406,7 @@ static __exception int JS_CopyDataProper
      int ret, gpn_flags;
      int desc_flags;
      bool is_enumerable;
@@ -286,7 +291,7 @@ diff --git a/quickjs.c b/quickjs.c
      int64_t copy_fuel;
  
      if (JS_VALUE_GET_TAG(source) != JS_TAG_OBJECT)
-@@ -19401,6 +19459,7 @@ static __exception int JS_CopyDataProper
+@@ -19401,6 +19461,7 @@ static __exception int JS_CopyDataProper
          val = JS_GetProperty(ctx, source, tab_atom[i].atom);
          if (JS_IsException(val))
              goto exception;
@@ -294,7 +299,7 @@ diff --git a/quickjs.c b/quickjs.c
          if (setprop)
              ret = JS_SetProperty(ctx, target, tab_atom[i].atom, val);
          else
-@@ -19410,6 +19469,8 @@ static __exception int JS_CopyDataProper
+@@ -19410,6 +19471,8 @@ static __exception int JS_CopyDataProper
              goto exception;
      }
      js_interrupt_debit_small(ctx, JS_POLL_TAIL(tab_atom_count) * copy_fuel / JS_POLL_FUEL_PER_UNIT); /* since the last poll */
@@ -303,3 +308,22 @@ diff --git a/quickjs.c b/quickjs.c
      js_free_prop_enum(ctx, tab_atom, tab_atom_count);
      return 0;
   exception:
+@@ -22138,7 +22201,8 @@ static JSValue JS_CallInternal(JSContext
+                     op1 = JS_ToPrimitiveFree(ctx, op1, HINT_NONE);
+                     if (JS_IsException(op1))
+                         goto exception;
+-                    op1 = JS_ConcatString(ctx, js_dup(*pv), op1);
++                    /* *pv is held twice here, so this always builds a copy, which the charged entry debits (an out-of-line call, like js_add_slow's) */
++                    op1 = js_concat_string_charged(ctx, js_dup(*pv), op1);
+                     if (JS_IsException(op1))
+                         goto exception;
+                     set_value(ctx, pv, op1);
+@@ -50354,7 +50418,7 @@ slow_path:
+     for (i = 0; i < argc; i++) {
+         if (JS_IsException(r))
+             break;
+-        r = JS_ConcatString(ctx, r, js_dup(argv[i]));
++        r = js_concat_string_charged(ctx, r, js_dup(argv[i]));
+     }
+     return r;
+ }

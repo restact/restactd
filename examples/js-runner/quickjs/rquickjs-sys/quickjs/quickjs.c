@@ -6249,8 +6249,9 @@ static JSValue JS_ConcatString1(JSContext *ctx, JSString *p1, JSString *p2)
 }
 
 /* flat string concatenation - op1 and op2 must be JS_TAG_STRING */
-/* `charge` is set by js_add_slow alone, a constant at each instance of js_concat_string_impl, so the other callers run the
-   code they ran. Each path debits its own work after doing it, and the path that hands an operand back debits none. */
+/* `charge` is a constant at each instance of js_concat_string_impl: it is set where script reaches a concatenation (js_add_slow,
+   OP_add_loc, the slow path of String.prototype.concat), and the builtins' own callers of JS_ConcatString run the code they ran.
+   Each path debits its own work after doing it, and the path that hands an operand back debits none. */
 static inline __attribute__((always_inline)) JSValue JS_ConcatString2(JSContext *ctx, JSValue op1, JSValue op2, bool charge)
 {
     JSValue ret;
@@ -6284,7 +6285,8 @@ static inline __attribute__((always_inline)) JSValue JS_ConcatString2(JSContext 
         return op1;
     }
     /* A first operand over the short limit reaches here beside a rope's short leaf. Its copy is one stretch of work a debit
-       cannot cut (17 fuel a character when it widens), so it is a rope node: the copy is then at most 8,704 characters. */
+       cannot cut (17 fuel a character when it widens), so it is a rope node: the copy is then at most 8,704 characters.
+       The branch is not gated on `charge`: an uncharged caller gets the same string as a rope node, not a flat copy. */
     if (p1->len > JS_STRING_ROPE_SHORT2_LEN)
         return js_concat_rope(ctx, op1, op2, charge);
     ret = JS_ConcatString1(ctx, p1, p2);
@@ -22260,7 +22262,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     op1 = JS_ToPrimitiveFree(ctx, op1, HINT_NONE);
                     if (JS_IsException(op1))
                         goto exception;
-                    op1 = JS_ConcatString(ctx, js_dup(*pv), op1);
+                    /* *pv is held twice here, so this always builds a copy, which the charged entry debits (an out-of-line call, like js_add_slow's) */
+                    op1 = js_concat_string_charged(ctx, js_dup(*pv), op1);
                     if (JS_IsException(op1))
                         goto exception;
                     set_value(ctx, pv, op1);
@@ -50476,7 +50479,7 @@ slow_path:
     for (i = 0; i < argc; i++) {
         if (JS_IsException(r))
             break;
-        r = JS_ConcatString(ctx, r, js_dup(argv[i]));
+        r = js_concat_string_charged(ctx, r, js_dup(argv[i]));
     }
     return r;
 }

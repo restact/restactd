@@ -268,6 +268,11 @@ fn builtin_cases(n: usize) -> Vec<(String, String, String, String)> {
             // copy's charge, and the same with an 8-bit operand widened (patch 0107).
             c("string_add_flat_of_8000", "var a = 'x'.repeat(8000);", "a + 'b'"),
             c("string_add_widened_of_8000", "var a = 'x'.repeat(8000), w = String.fromCharCode(4660);", "a + w"),
+            // `t += w` on a function local is OP_add_loc, which a store directly before the load would merge away, so the operands are
+            // locals set apart from it (patch 0107).
+            c("string_add_local_flat", "var a = 'a', b = 'b';", "var t = a, w = b; t += w"),
+            c("string_add_local_flat_of_8000", "var a = 'x'.repeat(8000), b = 'b';", "var t = a, w = b; t += w"),
+            c("string_add_local_widened_of_8000", "var a = 'x'.repeat(8000), b = String.fromCharCode(4660);", "var t = a, w = b; t += w"),
             c("string_add_int", "var k = 7;", "k + ''"),
             c("string_add_rope_of_empty", "var a = 'x'.repeat(1000);", "'' + a"),
             c("array_spread_of_three", "var a = [1, 2, 3];", "[...a]"),

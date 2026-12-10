@@ -2738,6 +2738,31 @@ work_ceiling_cases! {
     wide_string_of_4000_plus_a_string_of_512_in_a_loop => "var w = String.fromCharCode(4660).repeat(4000), s = 'x'.repeat(512); for (;;) { w + s; }";
 }
 
+// `+=` on a function local is its own opcode (OP_add_loc), which a store directly before the load would merge away: the `k++` between
+// them keeps it, so each cell's charge is the one that opcode takes (restactd#2046). An 8-bit local of 8,192 characters is the
+// longest flat build, a widened one costs 17 fuel a character, and a wide local is copied as it is.
+work_ceiling_cases! {
+    local_of_8192_plus_equals_a_narrow_character_in_a_loop => "function f(s, w) { var t, k = 0; for (;;) { t = s; k++; t += w; } } f('x'.repeat(8192), 'y');";
+    local_of_8192_plus_equals_a_wide_character_in_a_loop => "function f(s, w) { var t, k = 0; for (;;) { t = s; k++; t += w; } } f('x'.repeat(8192), String.fromCharCode(4660));";
+    local_of_8192_plus_equals_512_wide_characters_in_a_loop => "function f(s, w) { var t, k = 0; for (;;) { t = s; k++; t += w; } } f('x'.repeat(8192), String.fromCharCode(4660).repeat(512));";
+    wide_local_of_4000_plus_equals_a_narrow_character_in_a_loop => "function f(s, w) { var t, k = 0; for (;;) { t = s; k++; t += w; } } f(String.fromCharCode(4660).repeat(4000), 'y');";
+    wide_local_of_4000_plus_equals_a_wide_character_in_a_loop => "function f(s, w) { var t, k = 0; for (;;) { t = s; k++; t += w; } } f(String.fromCharCode(4660).repeat(4000), String.fromCharCode(4661));";
+    local_of_100000_plus_equals_a_wide_character_in_a_loop => "function f(s, w) { var t, k = 0; for (;;) { t = s; k++; t += w; } } f('x'.repeat(100000), String.fromCharCode(4660));";
+    local_of_8192_plus_equals_an_integer_in_a_loop => "function f(s, w) { var t, k = 0; for (;;) { t = s; k++; t += w; } } f('x'.repeat(8192), 7);";
+}
+
+// The cheapest `+=` on a local is charged what it costs, so a loop of it still reaches the D4 floor.
+work_floor_cases! {
+    local_plus_equals_a_short_string_in_a_loop => "function f(s, w) { var t, k = 0; for (;;) { t = s; k++; t += w; } } f('a', 'b');";
+    local_plus_equals_an_empty_string_in_a_loop => "function f(s, w) { var t, k = 0; for (;;) { t = s; k++; t += w; } } f('a', '');";
+}
+
+// String.prototype.concat's slow path (a width mix, a non-string argument) builds with the same copy as `+`.
+work_ceiling_cases! {
+    string_of_8192_concat_a_wide_character_in_a_loop => "var a = 'x'.repeat(8192), w = String.fromCharCode(4660); for (;;) { a.concat(w); }";
+    string_of_8192_concat_an_integer_in_a_loop => "var a = 'x'.repeat(8192); for (;;) { a.concat(7); }";
+}
+
 // The function constructor compiles a wrapper of two functions, which the compile's fixed charge covers, so the loop holds the ceiling.
 #[test]
 fn new_function_with_no_source_in_a_loop() {
@@ -2783,4 +2808,20 @@ fn json_stringify_integer_keys_from_50k_to_70k_in_a_loop() {
         }
     }
     assert!(over.is_empty(), "key counts over {MAX_GAP_FUEL} fuel between clock reads: {}", over.join(", "));
+}
+
+// A string built by appending one character at a time, as a function local (OP_add_loc, which holds the string twice and so copies it
+// every append) and as a global (js_add_slow). The build is run once and then left to spin, so the gaps measured are the build's.
+macro_rules! append_cases {
+    ($($name:ident => $body:expr;)*) => {$(
+        #[test]
+        fn $name() { hot(stringify!($name), concat!($body, " for (;;) {}")); }
+    )*};
+}
+
+append_cases! {
+    local_built_by_20k_one_character_appends => "var s = ''; for (var k = 0; k < 20000; k++) s += 'a';";
+    local_built_by_20k_one_wide_character_appends => "var s = ''; for (var k = 0; k < 20000; k++) s += String.fromCharCode(4660);";
+    global_built_by_20k_one_character_appends => "globalThis.s = ''; for (var k = 0; k < 20000; k++) s += 'a';";
+    global_built_by_20k_one_wide_character_appends => "globalThis.s = ''; for (var k = 0; k < 20000; k++) s += String.fromCharCode(4660);";
 }
