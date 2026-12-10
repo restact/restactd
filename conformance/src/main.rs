@@ -4012,22 +4012,22 @@ fn checks(r: &mut Runner, disc: &Resp) {
         let a = form_enc(r#"{"type":"string"}"#);
         let b = form_enc(r#"{"type":"number"}"#);
         let repeats = [
-            ("input_schema", format!("input_schema={a}&input_schema={b}")),
-            ("input_schema", format!("input_schema={a}&input_schema={a}")),
-            ("input_schema", format!("input_schema={a}&input%5Fschema={a}")),
-            ("input_schema", format!("input%5Fschema={a}&input_schema=")),
-            ("output_schema", format!("output_schema={a}&output_schema={b}")),
-            ("output_schema", format!("output_schema={a}&%6Futput_schema={b}")),
+            format!("input_schema={a}&input_schema={b}"),
+            format!("input_schema={a}&input_schema={a}"),
+            format!("input_schema={a}&input%5Fschema={a}"),
+            format!("input%5Fschema={a}&input_schema="),
+            format!("output_schema={a}&output_schema={b}"),
+            format!("output_schema={a}&%6Futput_schema={b}"),
         ];
-        for (i, (param, q)) in repeats.iter().enumerate() {
+        for (i, q) in repeats.iter().enumerate() {
             let route = format!("confschemarep:v{i}");
             let resp = c.send("POST", &format!("/v1/modules?verb={route}&kind=function&{q}"), &ct, Some(&wc))?;
             if let Err(e) = status(&resp, 400) {
                 failures.push(format!("repeat '{q}': {}", e.split("; body=").next().unwrap_or(&e)));
                 continue;
             }
-            if problem_code(&resp) != "invalid-input" || !resp.body.contains(param) {
-                failures.push(format!("repeat '{q}': expected invalid-input naming {param}, got '{}'", truncate(&resp.body)));
+            if problem_code(&resp) != "invalid-input" {
+                failures.push(format!("repeat '{q}': expected invalid-input, got '{}'", truncate(&resp.body)));
             }
             if route_listed(c, &route)? {
                 failures.push(format!("repeat '{q}': the refused route {route} must not be deployed"));

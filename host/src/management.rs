@@ -123,6 +123,19 @@ pub(crate) fn unknown_param_problem(keys: &[&str], known: &[&str], verb: &str) -
     problem(StatusCode::BAD_REQUEST, "invalid-input", detail, verb)
 }
 
+/// The parameter names of a raw query, decoded as the typed extractor decodes them (`%6Bind` is `kind`).
+fn query_keys(raw_query: Option<&str>) -> Vec<String> {
+    raw_query
+        .unwrap_or("")
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| {
+            let k = pair.split('=').next().unwrap_or("").replace('+', " ");
+            percent_encoding::percent_decode_str(&k).decode_utf8_lossy().into_owned()
+        })
+        .collect()
+}
+
 /// A `400 invalid-input` naming the first parameter in `known` whose value is not UTF-8.
 fn invalid_utf8_param(raw_query: Option<&str>, known: &[&str], verb: &str) -> Option<Response> {
     known
@@ -134,7 +147,14 @@ fn invalid_utf8_param(raw_query: Option<&str>, known: &[&str], verb: &str) -> Op
 /// The answer when the typed extractor refused the query: a parameter that is not UTF-8 is named
 /// as such, anything else (a number that is not one, no `verb`) carries the extractor's reason.
 fn unreadable_param_problem(raw_query: Option<&str>, rej: &axum::extract::rejection::QueryRejection, state: &AppState) -> Response {
-    if let Some(r) = invalid_utf8_param(raw_query, &deploy_params(state), "") {
+    let known = deploy_params(state);
+    // An unrecognized parameter is named before any value problem, as on the path that reads the query.
+    let keys = query_keys(raw_query);
+    let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+    if keys.iter().any(|k| !known.contains(k)) {
+        return unknown_param_problem(&keys, &known, "");
+    }
+    if let Some(r) = invalid_utf8_param(raw_query, &known, "") {
         return r;
     }
     problem(StatusCode::BAD_REQUEST, "invalid-input", rej.body_text(), "")
@@ -1054,17 +1074,7 @@ async fn upload_module_inner(
             &p.verb,
         );
     }
-    // Keys are decoded as the typed extractor decodes them, so `%6Bind` is `kind`.
-    let keys: Vec<String> = raw_query
-        .as_deref()
-        .unwrap_or("")
-        .split('&')
-        .filter(|pair| !pair.is_empty())
-        .map(|pair| {
-            let k = pair.split('=').next().unwrap_or("").replace('+', " ");
-            percent_encoding::percent_decode_str(&k).decode_utf8_lossy().into_owned()
-        })
-        .collect();
+    let keys = query_keys(raw_query.as_deref());
     let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
     let known = deploy_params(&state);
     if keys.iter().any(|k| !known.contains(k)) {
@@ -1080,10 +1090,6 @@ async fn upload_module_inner(
         // Name the parameter, so a deployer sees which one (every key here is already a known one).
         let which = q.split('&').find(|pair| pair.contains("%00")).and_then(|pair| pair.split('=').next()).unwrap_or("");
         return problem(StatusCode::BAD_REQUEST, "invalid-input", format!("upload parameter '{which}' may not contain U+0000"), "");
-    }
-    // `Query<UploadParams>` decodes `verb` lossily; the route is refused, not mangled, when it is not UTF-8.
-    if strict_decode_all(raw_query.as_deref(), "verb").is_err() {
-        return problem(StatusCode::BAD_REQUEST, "invalid-input", "verb is not valid UTF-8".to_string(), "");
     }
     // restact#279 review C1: refuse non-canonical object paths for everyone.
     if let Err(r) = check_canonical_route(&p.verb) {
@@ -3377,7 +3383,7 @@ mod parse_props_tests {
         }
     }
 
-    /// A schema number is reflected as the binary64 an I-JSON reader gets (restact#265 P1): the host
+    /// A schema number is reflected as the binary64 an I-JSON reader gets (restact#265): the host
     /// parses a long significand without a one-ULP drift.
     #[test]
     fn a_schema_number_is_parsed_exactly_to_binary64() {

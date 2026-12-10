@@ -946,7 +946,7 @@ async fn invalid_schema_parameters_are_refused_before_deploy() {
     assert_eq!(s, StatusCode::CREATED, "{body}");
 }
 
-/// restact#265 P6 — a repeated schema parameter is refused, names compared after decoding, and
+/// restact#265: a repeated schema parameter is refused, names compared after decoding, and
 /// the refused request deploys nothing and changes nothing.
 #[tokio::test]
 async fn a_repeated_schema_parameter_is_refused_before_deploy() {
@@ -974,7 +974,7 @@ async fn a_repeated_schema_parameter_is_refused_before_deploy() {
     assert_eq!(s, StatusCode::CREATED, "{body}");
 }
 
-/// restact#265 P5 — every reference-profile parameter refuses invalid UTF-8 as a 400
+/// restact#265: every reference-profile parameter refuses invalid UTF-8 as a 400
 /// invalid-input that names it, with or without the HTTP-handler and webhook switches.
 #[tokio::test]
 async fn every_deploy_parameter_refuses_invalid_utf8() {
@@ -985,11 +985,8 @@ async fn every_deploy_parameter_refuses_invalid_utf8() {
         Arc::new(st)
     };
     let c = component_with_no_imports();
-    let params = [
-        "verb", "kind", "exec", "compose", "object", "event", "llm", "produces", "calls", "fuel", "mem_mb", "wall_ms",
-        "lang", "runs_as", "invoker", "description", "input_schema", "output_schema", "requires", "http",
-        "request_headers", "http_produces", "redirects", "verify", "verify_secret",
-    ];
+    let params = crate::management::deploy_params(&st);
+    assert!(params.contains(&"verify_secret") && params.contains(&"redirects"), "the switches are on: {params:?}");
     let mut failures = Vec::new();
     for p in params {
         let q = match p {
@@ -1010,7 +1007,7 @@ async fn every_deploy_parameter_refuses_invalid_utf8() {
     assert!(!disc.contains("vs:u8"), "no refused deploy may reach discovery: {disc}");
 }
 
-/// restact#265 P2b/P4/P8/P9 — the new refusals reach the wire as 400 invalid-input that names the
+/// restact#265: the new refusals reach the wire as 400 invalid-input that names the
 /// parameter, and an accepted spelling is reflected unchanged.
 #[tokio::test]
 async fn the_verb_schema_rules_hold_on_the_wire() {
@@ -1040,6 +1037,33 @@ async fn the_verb_schema_rules_hold_on_the_wire() {
     assert_eq!(s, StatusCode::CREATED, "{body}");
     let v = vs_disc_verb(&st, "vs:ruleok").await;
     assert_eq!(v["inputSchema"], serde_json::from_str::<serde_json::Value>(accepted).unwrap(), "{v}");
+}
+
+/// A deploy parameter the typed extractor cannot read (a number that is not one, no `verb`, a repeated
+/// `verb`) is a problem document naming the field, and an unrecognized parameter is named first.
+#[tokio::test]
+async fn an_unreadable_deploy_parameter_is_a_problem_document() {
+    let st = fresh_state();
+    let c = component_with_no_imports();
+    let cases = [
+        ("verb=vs:bad1&fuel=abc", "fuel"),
+        ("verb=vs:bad2&mem_mb=-1", "mem_mb"),
+        ("verb=vs:bad3&wall_ms=1.5", "wall_ms"),
+        ("kind=function", "verb"),
+        ("verb=vs:bad4&verb=vs:bad5", "verb"),
+        // The unrecognized parameter is reported before a number that does not parse.
+        ("bogus=1&fuel=abc", "bogus"),
+        ("fuel=abc&verb=vs:bad6&bogus=1", "bogus"),
+    ];
+    for (q, named) in cases {
+        let (s, body) = upload(&st, q, Some("application/wasm"), &c).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{q}: {body}");
+        let pj: serde_json::Value = serde_json::from_str(&body).unwrap_or_else(|e| panic!("{q}: not a problem document ({e}): {body}"));
+        assert_eq!(pj["restact_code"], "invalid-input", "{q}: {body}");
+        assert!(pj["detail"].as_str().is_some_and(|d| d.contains(named)), "{q} must name {named}: {body}");
+    }
+    let (_, disc) = get(&st, "/.well-known/restact").await;
+    assert!(!disc.contains("vs:bad"), "no refused deploy may reach discovery: {disc}");
 }
 
 /// ADR-0137 D4 persistence: schemas survive a real FsStore reopen (a `#[serde(skip)]`

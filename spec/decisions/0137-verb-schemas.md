@@ -115,7 +115,7 @@ the type the meta-schema gives it. Examples:
 This is the draft's SHOULD.
 
 **What the check leaves alone.**
-- Unknown keywords pass and are not walked. `format` is not asserted, and `pattern` is not compiled.
+- Unknown keywords pass. They are not walked as schemas, but the identifier rule scans their values (see the 2026-12-09 amendment, D2). `format` is not asserted, and `pattern` is not compiled.
 - `const`, `default`, `enum` and `examples` are data. They are not walked as schemas.
 
 **Why this profile.**
@@ -288,7 +288,7 @@ headers and a body, so its result is not the body alone.
 
 - **The token.** `verb-schemas` is unconditional, like `typed-values` and `verb-history`.
 - **No off-switch.** With no schemas declared, every document is byte-identical to today.
-- **An absent host ignores unknown query parameters.** So the clients gate before sending:
+- **An absent host may refuse or ignore the parameters** (the 2026-12-09 amendment, D1, says the draft has a host refuse a parameter it does not recognize). So the clients gate before sending:
   `restact deploy` exits 3, and the bridge refuses.
 - **No `501` case.** There is no capability to answer `501` for.
 - **Conformance.** `OPT/VERB-SCHEMAS-01` covers the round trip, the code-only preservation and the
@@ -418,9 +418,10 @@ The draft paragraph merged in restact/restact#282 tightens what a host refuses. 
   strictly from the raw query first, and an extractor refusal (a number that is not one, no `verb`)
   is answered as the same Problem Details after authentication, not as the extractor's plain text.
   Before this, `kind=%FF` deployed an action and `lang=%FF` answered `415`.
-- A host built without the HTTP-handler or webhook switches refuses their parameters as unknown
-  parameters (`400`), as it did before. The draft's wording for a server that does not advertise the
-  token is that it refuses them, which is what the host does.
+- An unrecognized deploy parameter is refused `400 invalid-input` naming it, and it is named before a
+  value problem such as a number that does not parse. This is the draft's rule, and restactd has
+  always advertised `verb-schemas`; a host built without the HTTP-handler or webhook switches refuses
+  their parameters the same way.
 - `serde_json` is built with `float_roundtrip` (restactd#2113). A schema number is parsed to the
   binary64 its text names, so reflection is value-equal; without it a 17-digit number could come back
   one ULP off. The conformance cell `OPT/VERB-SCHEMAS-03` holds the portable floor (an 8000-byte

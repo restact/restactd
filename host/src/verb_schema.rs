@@ -202,10 +202,8 @@ fn walk(v: &Value, root: &Value, ptr: &str) -> Result<(), String> {
             "definitions" => return bad("keyword is from an earlier draft; write $defs"),
             "dependencies" => return bad("keyword is from an earlier draft; write dependentSchemas or dependentRequired"),
             "additionalItems" => return bad("keyword is from an earlier draft; write items after prefixItems"),
-            "id" => return bad("keyword is an earlier draft's identifier and is not allowed in a self-contained schema"),
-            "$recursiveAnchor" | "$recursiveRef" => {
-                return bad("keyword is an earlier draft's identifier and is not allowed in a self-contained schema")
-            }
+            "id" | "$recursiveAnchor" => return bad("keyword is an earlier draft's identifier and is not allowed in a self-contained schema"),
+            "$recursiveRef" => return bad("keyword is an earlier draft's dynamic reference and is not allowed in a self-contained schema"),
             "$schema" if !ptr.is_empty() => return bad("$schema is allowed only at the root"),
             "$schema" if x.as_str() != Some("https://json-schema.org/draft/2020-12/schema") => {
                 return bad("$schema must be https://json-schema.org/draft/2020-12/schema")
@@ -592,7 +590,7 @@ mod tests {
         assert!(validate_schema(&json!({"a\u{0}": 1})).unwrap_err().contains("(root)"));
     }
 
-    // ---- identifiers inside the values of other keywords (restact#265 P2b) ----
+    // ---- identifiers inside the values of other keywords (restact#265) ----
 
     #[test]
     fn refuses_an_identifier_inside_an_unknown_keyword_at_any_depth() {
@@ -619,7 +617,7 @@ mod tests {
         refused(json!({"contentSchema": {"$id": "urn:x"}}), "/contentSchema/$id");
     }
 
-    // ---- non-schema values at every schema position (restact#265 P3) ----
+    // ---- non-schema values at every schema position (restact#265) ----
 
     #[test]
     fn refuses_a_non_schema_value_a_ref_could_otherwise_reach() {
@@ -628,7 +626,7 @@ mod tests {
         refused(json!({"allOf": []}), "/allOf");
     }
 
-    // ---- $ref fragments (restact#265 P4, P8) ----
+    // ---- $ref fragments (restact#265) ----
 
     #[test]
     fn decodes_percent_escapes_before_unescaping_the_pointer() {
@@ -673,7 +671,7 @@ mod tests {
         ok(json!({"$defs": {"a/not": {}}, "items": {"$ref": "#/$defs/a~1not"}}));
     }
 
-    // ---- keywords of older drafts (restact#265 P7, P9) ----
+    // ---- keywords of older drafts (restact#265) ----
 
     #[test]
     fn refuses_each_keyword_older_drafts_read_as_a_schema_or_an_identifier() {
