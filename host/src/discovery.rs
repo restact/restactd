@@ -584,7 +584,7 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         "openapi": "/openapi.json",
         "features": features,
         "acceptedSourceLanguages": accepted,
-        "defaultCapabilities": capabilities_json("plugin", &["rest-act:plugin/host".to_string()], &d),
+        "defaultCapabilities": capabilities_json("plugin", &["rest-act:plugin/host".to_string()], &d, false),
     });
     // L9 (ADR-0092 D2 requires it): report the sub-token TTL default/ceiling
     // in discovery, alongside the `path-scoped-tokens` token that names the
@@ -654,20 +654,26 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
 // this can never disagree with what the descriptor's own `interfaces` array
 // says was granted. A script verb is granted `llm` only at a deploy on a host
 // offering `llm-connector`, so this narrowing follows the stored grant.
-fn capabilities_json(world: &str, interfaces: &[String], limits: &Limits) -> serde_json::Value {
+//
+// A server-provided (native) verb is exempt from the memory and compute limits, so its descriptor carries
+// the wall alone; `defaultCapabilities` describes deployed verbs and keeps all three.
+fn capabilities_json(world: &str, interfaces: &[String], limits: &Limits, native: bool) -> serde_json::Value {
     let network_access = if interfaces.iter().any(|i| i.starts_with("rest-act:plugin/llm")) {
         "outbound"
     } else {
         "none"
     };
-    serde_json::json!({
+    let mut caps = serde_json::json!({
         "world": world,
         "interfaces": interfaces,
         "networkAccess": network_access,
         "maxDurationSeconds": (limits.wall_clock_ms as f64) / 1000.0,
-        "maxComputeUnits": limits.fuel,
-        "maxMemoryBytes": limits.memory_bytes,
-    })
+    });
+    if !native {
+        caps["maxComputeUnits"] = limits.fuel.into();
+        caps["maxMemoryBytes"] = limits.memory_bytes.into();
+    }
+    caps
 }
 
 /// Render a deployed verb as an x-restact-verb descriptor.
@@ -778,7 +784,7 @@ fn verb_descriptor_json_inner(vi: &VerbInfo, redact: bool) -> serde_json::Value 
         "name": vi.name,
         "kind": vi.kind.as_str(),
         "binding": vi.binding.as_str(),
-        "capabilities": capabilities_json(world, &interfaces, &vi.limits),
+        "capabilities": capabilities_json(world, &interfaces, &vi.limits, vi.source_media_type == crate::wasm_exec::NATIVE_SOURCE_MEDIA_TYPE),
         "callGraph": call_graph,
         "sourceMediaType": vi.source_media_type,
     });
