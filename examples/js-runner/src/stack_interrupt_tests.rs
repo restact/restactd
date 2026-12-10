@@ -6,6 +6,7 @@
 //! A stack the engine refuses ends the call as `memory-limit` (ADR-0186); a recursion the fix makes
 //! iterative returns its answer.
 
+use super::refusal_backstop_tests::probe;
 use super::{run_mode, MIN_SCRIPT_HEAP_BYTES, STACK_LIMIT_DETAIL};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -14,8 +15,6 @@ use std::time::{Duration, Instant};
 pub(crate) const BIG_HEAP: usize = 1 << 30;
 /// A child that has not answered by now never polled the interrupt handler.
 const HANG_AFTER: Duration = Duration::from_secs(8);
-/// The runner's own backstop exit code (`BACKSTOP_EXIT`): a script that swallows the tick cap's trip ends this way.
-const BACKSTOP: &str = "exit:97";
 
 /// A red cell dies by SIGABRT or SIGSEGV; `ulimit -c 0` stops the core file but systemd-coredump still logs the crash, so the
 /// child makes itself non-dumpable.
@@ -63,11 +62,18 @@ fn run_jobs(script: &str, heap: usize, ticks: u32) -> String {
     };
     let ctx = rquickjs::Context::full(&rt).unwrap();
     let _engine = super::EngineGuard::new(&ctx);
+    ctx.with(|c| {
+        let _ = super::install_test_absorber(&c);
+    });
     if ctx.with(|c| c.eval::<(), _>(script.to_string()).is_err()) {
         return "eval-error".to_string();
     }
     match ctx.with(|c| c.drain_jobs().is_ok()) {
-        true => format!("jobs-done tripped={}", tripped.get()),
+        true => {
+            let marker: String = ctx.with(|c| c.eval("typeof __marker === 'undefined' ? '' : String(__marker)").unwrap_or_default());
+            let marker = if marker.is_empty() { String::new() } else { format!(" marker={marker}") };
+            format!("jobs-done tripped={}{marker}", tripped.get())
+        }
         false => format!("jobs-error tripped={}", tripped.get()),
     }
 }
@@ -325,13 +331,13 @@ fn c5fd1959_bounded_loops_over_the_same_branches_finish() {
 }
 
 /// Every place where QuickJS takes the pending error and turns it into a promise rejection, a `SuppressedError`, a `false` or
-/// a kept earlier error (the sites of quickjs-ng#1776, quickjs-ng#1777 and quickjs-ng#1871). Patch 0085 takes only the
-/// async-generator resume and the thenable job; the rest still take the uncatchable interrupt and rely on patch 0002 and the
-/// runner's backstop (ADR-0182). `{B}` is the body that throws; each group's comment names the C site its entries reach.
+/// a kept earlier error (the sites of quickjs-ng#1776, quickjs-ng#1777 and quickjs-ng#1871). Each hands an
+/// uncatchable error on (patches 0085 and 0104, ADR-0182). `{B}` is the body that throws; each group's comment names the C site its entries reach.
 pub(crate) fn swallowing_paths() -> Vec<(&'static str, String)> {
     const POISONED: &str = "var p = Promise.resolve(1); Object.defineProperty(p, 'constructor', { get() { {B} } });";
     const THEN_POISONED: &str = "var p = Promise.resolve(1); Object.defineProperty(p, 'then', { get() { {B} } });";
     const AIP: &str = "var AIP = Object.getPrototypeOf(Object.getPrototypeOf((async function* () {}).prototype));";
+    const RESOLVE_HOOK: &str = "Object.defineProperty(Object.prototype, 'then', { get() { {B} }, configurable: true });";
     vec![
         // js_promise_constructor, js_promise_try
         ("Promise constructor executor", "new Promise(function () { {B} });".into()),
@@ -387,6 +393,12 @@ pub(crate) fn swallowing_paths() -> Vec<(&'static str, String)> {
         ("Error.prepareStackTrace", "Error.prepareStackTrace = function () { {B} }; new Error('x').stack;".into()),
         // JS_SetPropertyValue for Reflect.defineProperty on a typed array: the conversion error becomes false
         ("Reflect.defineProperty on a typed array", "Reflect.defineProperty(new Uint8Array(1), 0, { value: { valueOf() { {B} } } });".into()),
+        // js_async_generator_resolve_or_reject (the paths that resolve within the call)
+        ("async generator resolution, end of the body", format!("{RESOLVE_HOOK} (async function* () {{}})().next(); delete Object.prototype.then;")),
+        (
+            "async generator resolution, finished generator",
+            format!("var g = (async function* () {{}})(); g.next(); {RESOLVE_HOOK} g.next(); delete Object.prototype.then;"),
+        ),
     ]
 }
 
@@ -398,10 +410,10 @@ fn all_paths_answer(body: &str, wrap: &dyn Fn(&str) -> String, want: &dyn Fn(&st
 }
 
 /// A path entered again and again, each entry spinning until the interrupt: wherever the builtin swallows it the loop goes
-/// on, and the call must still end as `cpu-budget` or through the backstop.
+/// on, and the call must still end as `cpu-budget`, not through the backstop.
 #[test]
 fn builtins_that_swallow_the_interrupt_still_end_the_call() {
-    all_paths_answer("for (;;) {}", &|s| format!("function invoke(i) {{ for (;;) {{ {s} }} }}"), &|a| cpu_budget(a) || a == BACKSTOP, "cpu-budget or the backstop exit");
+    all_paths_answer("for (;;) {}", &|s| format!("function invoke(i) {{ for (;;) {{ {s} }} }}"), &|a| cpu_budget(a), "error:cpu-budget (no backstop)");
 }
 
 /// One swallowed trip, then the script answers: a tripped call is `cpu-budget` whatever it returns. A path whose body never
@@ -514,4 +526,468 @@ fn c081d50c_a_script_class_compiled_at_the_heap_cap_never_hangs() {
         }
     }
     assert!(compiled > 0 && refused > 0, "the sweep never crossed the heap cap inside a compile ({compiled} compiled, {refused} refused)");
+}
+
+/// Error.prepareStackTrace is script that runs while an error is built, and it is polled like any other: the tick cap's trip
+/// can land inside it. The trip is uncatchable, so the error being built
+/// is replaced by it and the call ends as `cpu-budget`, never through the backstop.
+fn prepare_loop(body: &str) -> String {
+    format!("function invoke(i){{ Error.prepareStackTrace = function (e, s) {{ return 'x'; }}; for (;;) {{ {body} }} }}")
+}
+
+#[test]
+fn a_trip_inside_prepare_stack_trace_ends_the_call_as_cpu_budget() {
+    let cells = [
+        ("new Error", prepare_loop("new Error('x');")),
+        ("throw and catch", prepare_loop("try { throw new Error('x'); } catch (e) {}")),
+        ("a failing eval", prepare_loop("try { (0, eval)('}'); } catch (e) {}")),
+        ("a trace sixty frames deep", "function f(n) { return n ? f(n - 1) : new Error('x').stack; } function invoke(i){ Error.prepareStackTrace = function (e, s) { return 'x'; }; for (;;) f(60); }".to_string()),
+        ("captureStackTrace", prepare_loop("Error.captureStackTrace({});")),
+        ("an engine error", prepare_loop("try { null.x; } catch (e) {}")),
+    ];
+    all_answer(&cells, MIN_SCRIPT_HEAP_BYTES, Some(TICKS), &|a| cpu_budget(a), "error:cpu-budget (the trip is kept)");
+}
+
+/// A hook that never returns is stopped by the trip raised inside it, in a loop so that a dropped trip shows as the backstop (a
+/// tripped call answers `cpu-budget` whatever it returns).
+#[test]
+fn a_prepare_stack_trace_that_never_returns_ends_as_cpu_budget() {
+    let cells = [
+        ("new Error", "function invoke(i){ Error.prepareStackTrace = function () { for (;;) {} }; for (;;) new Error('x'); }"),
+        ("throw", "function invoke(i){ Error.prepareStackTrace = function () { for (;;) {} }; for (;;) { try { throw new Error('x'); } catch (e) {} } }"),
+        ("captureStackTrace", "function invoke(i){ Error.prepareStackTrace = function () { for (;;) {} }; for (;;) Error.captureStackTrace({}); }"),
+        ("an engine error", "function invoke(i){ Error.prepareStackTrace = function () { for (;;) {} }; for (;;) { try { null.x; } catch (e) {} } }"),
+    ];
+    let cells: Vec<(&str, String)> = cells.into_iter().map(|(n, s)| (n, s.to_string())).collect();
+    all_answer(&cells, MIN_SCRIPT_HEAP_BYTES, Some(TICKS), &|a| cpu_budget(a), "error:cpu-budget");
+}
+
+/// The same for the limit's own coercion, which also runs script while an error is built.
+#[test]
+fn a_stack_trace_limit_that_never_returns_ends_as_cpu_budget() {
+    let cells = [
+        ("new Error", "function invoke(i){ Error.stackTraceLimit = { valueOf() { for (;;) {} } }; for (;;) new Error('x'); }"),
+        ("throw", "function invoke(i){ Error.stackTraceLimit = { valueOf() { for (;;) {} } }; for (;;) { try { throw new Error('x'); } catch (e) {} } }"),
+        ("captureStackTrace", "function invoke(i){ Error.stackTraceLimit = { valueOf() { for (;;) {} } }; for (;;) Error.captureStackTrace({}); }"),
+    ];
+    let cells: Vec<(&str, String)> = cells.into_iter().map(|(n, s)| (n, s.to_string())).collect();
+    all_answer(&cells, MIN_SCRIPT_HEAP_BYTES, Some(TICKS), &|a| cpu_budget(a), "error:cpu-budget");
+}
+
+/// Control: a hook that throws an ordinary error is still caught, and the error being built is the one the script sees.
+#[test]
+fn an_ordinary_error_from_prepare_stack_trace_stays_catchable() {
+    let script = "function invoke(i){ Error.prepareStackTrace = function () { throw new RangeError('hook'); }; \
+        try { throw new TypeError('own'); } catch (e) { return e.name + ':' + e.message; } }";
+    assert_eq!(answer(script, MIN_SCRIPT_HEAP_BYTES, Some(TICKS)), "ok:TypeError:own");
+}
+
+/// Error.captureStackTrace installs the trace on its target with a define, and a Proxy target runs its defineProperty trap there:
+/// the trip raised in the trap is kept too.
+#[test]
+fn a_trip_inside_a_capture_target_trap_ends_the_call_as_cpu_budget() {
+    let script = "function invoke(i){ var p = new Proxy({}, { defineProperty() { for (;;) {} } }); for (;;) Error.captureStackTrace(p); }";
+    let got = answer(script, MIN_SCRIPT_HEAP_BYTES, Some(TICKS));
+    assert!(cpu_budget(&got), "want cpu-budget, got {got}");
+}
+
+/// A builtin that catches the error its callee raised must pass an uncatchable one on, not turn it into a rejection, a `false`
+/// or a `SuppressedError`. Each site is entered in a loop whose callee does nothing, so the tick cap's trip lands inside the
+/// builtin and not in a spinning body, and `k` extra native calls before the site move where in it the trip lands. A trip that
+/// was swallowed shows as the runner's backstop (`exit:97`) instead of `cpu-budget`.
+fn swallow_site_cells(sites: &[(&str, &str)], phases: &[usize]) -> Vec<(String, String)> {
+    let mut cells = Vec::new();
+    for (name, site) in sites {
+        for k in phases {
+            let pad = "Math.abs(0); ".repeat(*k);
+            cells.push((format!("{name}, k={k}"), format!("function invoke(i) {{ for (;;) {{ {pad}{site} }} }}")));
+        }
+    }
+    cells
+}
+
+fn all_swallow_cells(cells: &[(String, String)]) {
+    let cells: Vec<(&str, String)> = cells.iter().map(|(n, s)| (n.as_str(), s.clone())).collect();
+    // A loop of pending promises must reach the tick cap before it reaches the heap cap.
+    all_answer(&cells, 1 << 26, Some(TICKS), &|a| cpu_budget(a), "error:cpu-budget (no backstop)");
+}
+
+/// Each Promise and typed-array builtin that catches an error, at sixteen phases each.
+#[test]
+fn a_trip_inside_a_promise_or_typed_array_builtin_ends_the_call_as_cpu_budget() {
+    let sites = [
+        ("Promise.all", "Promise.all([]);"),
+        ("Promise.allSettled", "Promise.allSettled([]);"),
+        ("Promise.any", "Promise.any([]);"),
+        ("Promise.race", "Promise.race([]);"),
+        ("Promise.try", "Promise.try(function () {});"),
+        ("new Promise", "new Promise(function () {});"),
+        ("for await over a sync iterable", "(async function () { for await (var x of [1]) {} })();"),
+        (
+            "Reflect.defineProperty on a Float64Array",
+            "Reflect.defineProperty(new Float64Array(1), 0, { value: { valueOf() { return 1; } } });",
+        ),
+    ];
+    let phases: Vec<usize> = (0..16).collect();
+    all_swallow_cells(&swallow_site_cells(&sites, &phases));
+}
+
+/// The other builtins that caught an error and went on.
+#[test]
+fn a_trip_inside_a_disposal_close_or_import_builtin_ends_the_call_as_cpu_budget() {
+    let aip = "Object.getPrototypeOf(Object.getPrototypeOf((async function* () {}).prototype))";
+    let async_dispose = format!("{aip}[Symbol.asyncDispose].call({{ return() {{}} }});");
+    let sites = [
+        ("Promise.resolve of a thenable", "Promise.resolve({ get then() { return 1; } });"),
+        ("using, after a throw", "try { using x = { [Symbol.dispose]() {} }; throw 1; } catch (e) {}"),
+        (
+            "DisposableStack, after a throw",
+            "var s = new DisposableStack(); s.defer(function () {}); s.defer(function () { throw 1; }); try { s.dispose(); } catch (e) {}",
+        ),
+        ("AsyncDisposableStack", "var s = new AsyncDisposableStack(); s.defer(function () {}); s.disposeAsync();"),
+        ("AsyncIterator dispose", async_dispose.as_str()),
+        (
+            "for-of close on throw",
+            "try { for (var x of { [Symbol.iterator]() { return { next() { return { done: false }; }, return() {} }; } }) { throw 1; } } catch (e) {}",
+        ),
+        (
+            "Array.from close on throw",
+            "try { Array.from({ [Symbol.iterator]() { return { next() { return { done: false }; }, return() {} }; } }, function () { throw 1; }); } catch (e) {}",
+        ),
+        (
+            "destructuring close on throw",
+            "try { var [a = (function () { throw 1; })()] = { [Symbol.iterator]() { return { next() { return { done: false }; }, return() {} }; } }; } catch (e) {}",
+        ),
+        ("import() specifier", "import({ toString() { return 'x'; } });"),
+    ];
+    all_swallow_cells(&swallow_site_cells(&sites, &[0, 3, 7, 11]));
+}
+
+/// Control: an ordinary error in each of these callees is still caught, and the handler sees it: the handler stores the error in
+/// `__marker`, which `run_jobs` reports after the queue is drained.
+#[test]
+fn an_ordinary_error_in_a_swallowing_builtin_is_still_a_rejection_the_handler_sees() {
+    let h = ".catch(function (e) { __marker = 'seen:' + e; });";
+    let cells = [
+        ("Promise.try", format!("Promise.try(function () {{ throw 1; }}){h}")),
+        ("new Promise", format!("new Promise(function () {{ throw 1; }}){h}")),
+        ("Promise.all iterator", format!("Promise.all({{ [Symbol.iterator]() {{ throw 1; }} }}){h}")),
+        ("Promise.allSettled iterator", format!("Promise.allSettled({{ [Symbol.iterator]() {{ throw 1; }} }}){h}")),
+        ("Promise.any iterator", format!("Promise.any({{ [Symbol.iterator]() {{ throw 1; }} }}){h}")),
+        ("Promise.race iterator", format!("Promise.race({{ [Symbol.iterator]() {{ throw 1; }} }}){h}")),
+        ("Promise.all element", format!("Promise.all([{{ get then() {{ throw 1; }} }}]){h}")),
+        ("Promise.resolve of a thenable", format!("Promise.resolve({{ get then() {{ throw 1; }} }}){h}")),
+        (
+            "for await over a sync iterator",
+            format!("(async function () {{ for await (var x of {{ [Symbol.iterator]() {{ return {{ next() {{ throw 1; }} }}; }} }}) {{}} }})(){h}"),
+        ),
+    ];
+    let bad: Vec<String> = cells
+        .iter()
+        .map(|(name, s)| (name, answer_in(&format!("var __marker; {s}"), MIN_SCRIPT_HEAP_BYTES, Some(TICKS), true)))
+        .filter(|(_, a)| a != "jobs-done tripped=false marker=seen:1")
+        .map(|(name, a)| format!("  {name}: {a}"))
+        .collect();
+    assert!(bad.is_empty(), "want jobs-done tripped=false marker=seen:1\n{}", bad.join("\n"));
+}
+
+/// Control: the conversion error of a typed-array define is still `false`, and the iterator's close keeps the error it was
+/// closing for when `return()` throws.
+#[test]
+fn an_ordinary_error_in_a_define_or_a_close_keeps_its_answer() {
+    let cases = [
+        (
+            "function invoke(i) { return String(Reflect.defineProperty(new Float64Array(1), 0, { value: { valueOf() { throw 1; } } })); }",
+            "ok:false",
+        ),
+        (
+            "function invoke(i) { try { for (var x of { [Symbol.iterator]() { return { next() { return { done: false }; }, return() { throw 2; } }; } }) { throw 1; } } catch (e) { return String(e); } }",
+            "ok:1",
+        ),
+        (
+            "function invoke(i) { try { using x = { [Symbol.dispose]() { throw 2; } }; throw 1; } catch (e) { return String(e.error) + String(e.suppressed); } }",
+            "ok:21",
+        ),
+    ];
+    for (script, want) in cases {
+        assert_eq!(answer(script, MIN_SCRIPT_HEAP_BYTES, Some(TICKS)), want, "{script}");
+    }
+}
+
+/// A trip in the stack-trace hook ends the call with no script after it: the cells below leave their marks in the global
+/// `trace`, and a catch clause, a trap or a store that ran after the trip shows as text. `drain` runs the job queue afterwards,
+/// an embedder's way (the runner never does).
+fn nothing_ran_after_the_trip(cells: &[(&str, String)], drain: bool) {
+    let bad: Vec<String> = cells
+        .iter()
+        .filter_map(|(name, script)| {
+            let a = probe(script, MIN_SCRIPT_HEAP_BYTES, Some(TICKS), drain, false);
+            (a != "refused=false tripped=true trace=").then(|| format!("  {name}: {a}"))
+        })
+        .collect();
+    assert!(bad.is_empty(), "want refused=false tripped=true trace= (no script ran after the trip):\n{}", bad.join("\n"));
+}
+
+/// A hook that spins the first time an error of `class` is built, so the trip lands in the hook of exactly that error.
+fn arm_once(class: &str) -> String {
+    format!("var armed = false; Error.prepareStackTrace = function (e, s) {{ if (!armed && e instanceof {class}) {{ armed = true; for (;;) {{}} }} return 'x'; }};")
+}
+
+/// A SuppressedError is built when a second disposer throws, and building it runs the hook. A trip there is not a
+/// `SuppressedError`: the call ends, and the catch clause never sees the interrupt as the `suppressed` field.
+#[test]
+fn a_trip_building_a_suppressed_error_ends_the_call_with_no_catch_run() {
+    let arm = arm_once("SuppressedError");
+    let cells = [
+        (
+            "using, two throwing disposers",
+            format!(
+                "var trace = ''; function invoke(i) {{ {arm} try {{ using a = {{ [Symbol.dispose]() {{ throw 2; }} }}; using b = {{ [Symbol.dispose]() {{ throw 1; }} }}; throw 0; }} catch (e) {{ trace += 'caught:' + (e && e.suppressed && e.suppressed.message); }} return 'r'; }}"
+            ),
+        ),
+        (
+            "using, three throwing disposers",
+            format!(
+                "var trace = ''; function invoke(i) {{ {arm} try {{ using a = {{ [Symbol.dispose]() {{ throw 3; }} }}; using b = {{ [Symbol.dispose]() {{ throw 2; }} }}; using c = {{ [Symbol.dispose]() {{ throw 1; }} }}; }} catch (e) {{ trace += 'caught'; }} return 'r'; }}"
+            ),
+        ),
+        (
+            "DisposableStack, three throwing disposers",
+            format!(
+                "var trace = ''; function invoke(i) {{ {arm} var s = new DisposableStack(); s.defer(function () {{ throw 3; }}); s.defer(function () {{ throw 2; }}); s.defer(function () {{ throw 1; }}); try {{ s.dispose(); }} catch (e) {{ trace += 'caught:' + (e && e.suppressed && e.suppressed.message); }} return 'r'; }}"
+            ),
+        ),
+    ];
+    nothing_ran_after_the_trip(&cells, false);
+}
+
+/// The asynchronous disposal builds its SuppressedError in a job; the trip comes out of the job, and no handler runs.
+#[test]
+fn a_trip_building_a_suppressed_error_in_an_async_disposal_runs_no_handler() {
+    let arm = arm_once("SuppressedError");
+    let cells = [(
+        "AsyncDisposableStack, three throwing disposers",
+        format!(
+            "var trace = ''; function invoke(i) {{ {arm} var s = new AsyncDisposableStack(); s.defer(function () {{ throw 3; }}); s.defer(function () {{ throw 2; }}); s.defer(function () {{ throw 1; }}); s.disposeAsync().catch(function (e) {{ trace += 'caught'; }}); return 'r'; }}"
+        ),
+    )];
+    nothing_ran_after_the_trip(&cells, true);
+}
+
+/// A trip in the hook while the trace is installed on a Proxy or a revoked Proxy: the define does not run (a trap would run
+/// script, and what it throws would replace the trip), and the trip is what the call ends with.
+#[test]
+fn a_trip_before_a_capture_target_define_runs_no_trap_and_no_catch() {
+    let hook = "var armed = false; Error.prepareStackTrace = function (e, s) { if (!armed) { armed = true; for (;;) {} } return 'x'; };";
+    let cells = [
+        (
+            "a revoked Proxy",
+            format!("var trace = ''; function invoke(i) {{ {hook} var r = Proxy.revocable({{}}, {{}}); r.revoke(); try {{ Error.captureStackTrace(r.proxy); }} catch (e) {{ trace += 'caught:' + e.name; }} return 'r'; }}"),
+        ),
+        (
+            "a trap that throws",
+            format!("var trace = ''; function invoke(i) {{ {hook} var p = new Proxy({{}}, {{ defineProperty() {{ trace += 'T'; throw 1; }} }}); try {{ Error.captureStackTrace(p); }} catch (e) {{ trace += 'caught:' + e; }} return 'r'; }}"),
+        ),
+        (
+            "a trap that returns",
+            format!("var trace = ''; function invoke(i) {{ {hook} var p = new Proxy({{}}, {{ defineProperty() {{ trace += 'T'; return true; }} }}); Error.captureStackTrace(p); trace += 'after'; return 'r'; }}"),
+        ),
+        (
+            "a limit coercion that trips, on a revoked Proxy",
+            "var trace = ''; function invoke(i) { var armed = false; Error.stackTraceLimit = { valueOf() { if (!armed) { armed = true; for (;;) {} } return 10; } }; var r = Proxy.revocable({}, {}); r.revoke(); try { Error.captureStackTrace(r.proxy); } catch (e) { trace += 'caught:' + e.name; } return 'r'; }".to_string(),
+        ),
+    ];
+    nothing_ran_after_the_trip(&cells, false);
+}
+
+/// The same trips in a loop end `cpu-budget`, never through the backstop.
+#[test]
+fn a_trip_in_the_hook_under_a_suppressed_error_or_a_capture_define_repeats_as_cpu_budget() {
+    let cells = [
+        (
+            "using, two throwing disposers",
+            "var trace = ''; function invoke(i) { Error.prepareStackTrace = function (e) { if (e instanceof SuppressedError) for (;;) {} return 'x'; }; for (;;) { try { using a = { [Symbol.dispose]() { throw 2; } }; using b = { [Symbol.dispose]() { throw 1; } }; throw 0; } catch (e) { trace = 'caught'; } } }".to_string(),
+        ),
+        (
+            "captureStackTrace on a revoked Proxy",
+            "var trace = ''; function invoke(i) { Error.prepareStackTrace = function () { for (;;) {} }; var r = Proxy.revocable({}, {}); r.revoke(); for (;;) { try { Error.captureStackTrace(r.proxy); } catch (e) { trace = 'caught:' + e.name; } } }".to_string(),
+        ),
+    ];
+    all_answer(&cells, MIN_SCRIPT_HEAP_BYTES, Some(TICKS), &|a| cpu_budget(a), "error:cpu-budget (no backstop)");
+}
+
+/// Controls: with no trip the SuppressedError is built and caught as before, and the define on a Proxy target runs its trap and
+/// answers as before, so the cells above reach the define.
+#[test]
+fn a_suppressed_error_and_a_capture_failure_stay_catchable_without_a_trip() {
+    let cells = [
+        (
+            "using, two throwing disposers",
+            "var trace = ''; function invoke(i) { try { using a = { [Symbol.dispose]() { throw 2; } }; using b = { [Symbol.dispose]() { throw 1; } }; throw 0; } catch (e) { trace += (e instanceof SuppressedError) + ':' + e.error + e.suppressed.error + e.suppressed.suppressed; } return 'r'; }",
+            "refused=false tripped=false trace=true:210",
+        ),
+        (
+            "DisposableStack, three throwing disposers",
+            "var trace = ''; function invoke(i) { var s = new DisposableStack(); s.defer(function () { throw 3; }); s.defer(function () { throw 2; }); s.defer(function () { throw 1; }); try { s.dispose(); } catch (e) { trace += (e instanceof SuppressedError) + ':' + e.error; } return 'r'; }",
+            "refused=false tripped=false trace=true:3",
+        ),
+        (
+            "captureStackTrace on a revoked Proxy",
+            "var trace = ''; function invoke(i) { var r = Proxy.revocable({}, {}); r.revoke(); Error.captureStackTrace(r.proxy); trace += 'ok'; return 'r'; }",
+            "refused=false tripped=false trace=ok",
+        ),
+        (
+            "captureStackTrace on a Proxy whose trap throws",
+            "var trace = ''; function invoke(i) { var p = new Proxy({}, { defineProperty() { trace += 'T'; throw 7; } }); Error.captureStackTrace(p); trace += 'ok'; return 'r'; }",
+            "refused=false tripped=false trace=Tok",
+        ),
+        (
+            "captureStackTrace on a Proxy whose trap returns",
+            "var trace = ''; function invoke(i) { var p = new Proxy({}, { defineProperty() { trace += 'T'; return true; } }); Error.captureStackTrace(p); trace += 'ok'; return 'r'; }",
+            "refused=false tripped=false trace=Tok",
+        ),
+    ];
+    let bad: Vec<String> = cells
+        .iter()
+        .filter_map(|(name, script, want)| {
+            let a = probe(script, MIN_SCRIPT_HEAP_BYTES, Some(TICKS), false, false);
+            (a != *want).then(|| format!("  {name}: {a} (want {want})"))
+        })
+        .collect();
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// A TypeError built in a native frame runs the hook, and a trip there is not a rejection or a thrown value: the call ends.
+/// Each of these takes the TypeError of a wrong receiver.
+#[test]
+fn a_trip_building_the_type_error_of_a_wrong_receiver_ends_the_call() {
+    let arm = arm_once("TypeError");
+    let agp = "var AGP = Object.getPrototypeOf((async function* () {}).prototype);";
+    let cells = [
+        (
+            "an async generator's next",
+            format!("var trace = ''; function invoke(i) {{ {arm} {agp} AGP.next.call({{}}); trace += 'after'; return 'r'; }}"),
+        ),
+        (
+            "an async generator's return",
+            format!("var trace = ''; function invoke(i) {{ {arm} {agp} AGP.return.call({{}}); trace += 'after'; return 'r'; }}"),
+        ),
+        (
+            "an async generator's throw",
+            format!("var trace = ''; function invoke(i) {{ {arm} {agp} AGP.throw.call({{}}); trace += 'after'; return 'r'; }}"),
+        ),
+        (
+            "an AsyncDisposableStack's disposeAsync",
+            format!("var trace = ''; function invoke(i) {{ {arm} AsyncDisposableStack.prototype.disposeAsync.call({{}}); trace += 'after'; return 'r'; }}"),
+        ),
+        (
+            "a DisposableStack's dispose",
+            format!("var trace = ''; function invoke(i) {{ {arm} try {{ DisposableStack.prototype.dispose.call({{}}); }} catch (e) {{ trace += 'caught'; }} trace += 'after'; return 'r'; }}"),
+        ),
+    ];
+    nothing_ran_after_the_trip(&cells, false);
+}
+
+/// The wrong receiver's loop: it ends `cpu-budget`, not at the backstop.
+#[test]
+fn a_wrong_receiver_in_a_loop_under_a_spinning_hook_ends_as_cpu_budget() {
+    let cells = [
+        (
+            "an async generator's next",
+            "var trace = ''; function invoke(i) { Error.prepareStackTrace = function (e) { if (e instanceof TypeError) for (;;) {} return 'x'; }; var AGP = Object.getPrototypeOf((async function* () {}).prototype); for (;;) { AGP.next.call({}); trace = 'after'; } }".to_string(),
+        ),
+        (
+            "an AsyncDisposableStack's disposeAsync",
+            "var trace = ''; function invoke(i) { Error.prepareStackTrace = function (e) { if (e instanceof TypeError) for (;;) {} return 'x'; }; for (;;) { AsyncDisposableStack.prototype.disposeAsync.call({}); trace = 'after'; } }".to_string(),
+        ),
+    ];
+    all_answer(&cells, MIN_SCRIPT_HEAP_BYTES, Some(TICKS), &|a| cpu_budget(a), "error:cpu-budget (no backstop)");
+}
+
+/// The reject call of a wrong receiver or of an import() that fails before it queues anything is itself a call, so the tick cap
+/// can trip there with no hook installed; a loop of them must end `cpu-budget`, not at the backstop.
+#[test]
+fn a_reject_call_in_a_loop_with_no_hook_ends_as_cpu_budget() {
+    let agp = "var AGP = Object.getPrototypeOf((async function* () {}).prototype);";
+    let cells = [
+        ("an async generator's next", format!("{agp} function invoke(i) {{ for (;;) {{ AGP.next.call({{}}); }} }}")),
+        ("an async generator's return", format!("{agp} function invoke(i) {{ for (;;) {{ AGP.return.call({{}}); }} }}")),
+        ("an async generator's throw", format!("{agp} function invoke(i) {{ for (;;) {{ AGP.throw.call({{}}); }} }}")),
+        (
+            "an AsyncDisposableStack's disposeAsync",
+            "function invoke(i) { for (;;) { AsyncDisposableStack.prototype.disposeAsync.call({}); } }".to_string(),
+        ),
+        ("import() of a symbol", "function invoke(i) { for (;;) { import(Symbol()); } }".to_string()),
+        ("import() with options that are not an object", "function invoke(i) { for (;;) { import('x', 5); } }".to_string()),
+    ];
+    all_answer(&cells, MIN_SCRIPT_HEAP_BYTES, Some(TICKS), &|a| cpu_budget(a), "error:cpu-budget (no backstop)");
+}
+
+/// Controls: with no trip a wrong receiver is still a TypeError the script sees (a rejection for the async forms).
+#[test]
+fn a_wrong_receiver_is_still_a_type_error_the_script_sees() {
+    let agp = "var AGP = Object.getPrototypeOf((async function* () {}).prototype);";
+    let cells = [
+        (
+            "an async generator's next",
+            format!("var trace = ''; function invoke(i) {{ {agp} AGP.next.call({{}}).catch(function (e) {{ trace += 'r:' + e.name; }}); return 'r'; }}"),
+            true,
+        ),
+        (
+            "an AsyncDisposableStack's disposeAsync",
+            "var trace = ''; function invoke(i) { AsyncDisposableStack.prototype.disposeAsync.call({}).catch(function (e) { trace += 'r:' + e.name; }); return 'r'; }".to_string(),
+            true,
+        ),
+        (
+            "a DisposableStack's dispose",
+            "var trace = ''; function invoke(i) { try { DisposableStack.prototype.dispose.call({}); } catch (e) { trace += 'c:' + e.name; } return 'r'; }".to_string(),
+            false,
+        ),
+    ];
+    let bad: Vec<String> = cells
+        .iter()
+        .filter_map(|(name, script, drain)| {
+            let a = probe(script, MIN_SCRIPT_HEAP_BYTES, Some(TICKS), *drain, false);
+            let want = if *drain { "refused=false tripped=false trace=r:TypeError" } else { "refused=false tripped=false trace=c:TypeError" };
+            (a != want).then(|| format!("  {name}: {a} (want {want})"))
+        })
+        .collect();
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// A trip raised while a generator's request is resolved (the end of the body, a finished generator) ends the call:
+/// nothing after the statement runs (a yield resolves in a later job, which `invoke` does not wait for). Ordinary errors in the same place stay rejections (`swallowing_paths`, the control cell).
+#[test]
+fn a_trip_while_a_generator_request_is_resolved_ends_the_call_with_nothing_after_it() {
+    let spin = "Object.defineProperty(Object.prototype, 'then', { get() { for (;;) {} }, configurable: true });";
+    let cells = [
+        ("end of the body", format!("var trace = ''; function invoke(i) {{ {spin} (async function* () {{}})().next(); trace += 'after'; return 'r'; }}")),
+        (
+            "finished generator",
+            format!("var trace = ''; function invoke(i) {{ var g = (async function* () {{}})(); g.next(); {spin} g.next(); trace += 'after'; return 'r'; }}"),
+        ),
+    ];
+    nothing_ran_after_the_trip(&cells, false);
+}
+
+/// `return()` on a finished async generator looks up the `constructor` of a promise it is given; a getter that trips there ends the call, and
+/// the error is no rejection. In a loop it ends `cpu-budget`, so the helper does not leave the error pending for the script to
+/// run on.
+#[test]
+fn a_trip_in_the_constructor_lookup_of_a_completed_generators_return_ends_the_call() {
+    let poisoned = "var p = Promise.resolve(1); Object.defineProperty(p, 'constructor', { get() { for (;;) {} } });";
+    let once = format!("var trace = ''; function invoke(i) {{ {poisoned} (async function* () {{}})().return(p); trace += 'after'; return 'r'; }}");
+    nothing_ran_after_the_trip(&[("a getter that spins", once)], false);
+    let looping = [
+        (
+            "a getter that spins",
+            format!("var trace = ''; function invoke(i) {{ {poisoned} for (;;) {{ (async function* () {{}})().return(p); trace = 'after'; }} }}"),
+        ),
+        (
+            "no getter at all",
+            "var trace = ''; function invoke(i) { for (;;) { (async function* () {})().return(1); trace = 'after'; } }".to_string(),
+        ),
+    ];
+    // A loop of pending promises must reach the tick cap before it reaches the heap cap.
+    all_answer(&looping, 1 << 26, Some(TICKS), &|a| cpu_budget(a), "error:cpu-budget (no backstop)");
 }

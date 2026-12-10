@@ -1,8 +1,8 @@
 //! The clock-import trap contract: the JS runner reads the monotonic clock in every interrupt-handler call, so a
 //! host with no fuel ends a script by trapping there, and that trap ends the instance wherever the handler runs:
-//! inside script callbacks a builtin makes, inside `Error.prepareStackTrace` and `Error.stackTraceLimit` hooks, after a
-//! swallowed tick-cap trip, past a swallowed stack overflow and after a heap refusal the script absorbed. A script has no way to
-//! catch it, run on after it, or call back into the instance. Each cell also runs without the trap, so a script
+//! inside script callbacks a builtin makes, inside `Error.prepareStackTrace` and `Error.stackTraceLimit` hooks, at the tripping poll of the
+//! tick cap, past a stack overflow and after a heap refusal. A script has no way to catch it, run on after it, or call back into
+//! the instance. Each cell also runs without the trap, so a script
 //! that never reaches its hook cannot pass vacuously. Skipped when the runner is not built; a panic under
 //! `RESTACT_REQUIRE_JS=1`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -137,31 +137,36 @@ fn trap_in_top_level_code() {
     trapped("top level", src, Opts::default(), &["top-end", "after"]);
 }
 
-/// The tick cap tripped inside a swallowing builtin (a Promise executor): the script resumes with the handler still
-/// tripped, and each handler call still reads the clock.
+/// The tripping poll reads the clock like every other, so a deadline-enforcing embedder's clock ends the instance there. The
+/// number of reads after the marker is found by moving the trap one read later until the call stops being trapped: the trap
+/// at the last read ends the instance, and a trap one read later never fires because the trip ends the call at that poll. The
+/// probes are ambient identity reads, which no runner check gates.
 #[test]
-fn trap_after_a_swallowed_tick_cap_trip() {
-    let src = "new Promise(function(){ while (true) {} }); log('hot'); function invoke(i){ for (;;) {} }";
-    let Some(c) = control(src, Opts { ticks: Some(3), ..Opts::default() }) else { return };
-    assert!(c.marker.is_some(), "control: the swallowing Promise never let the script resume ({:?})", c.outcome);
-    assert!(matches!(c.outcome, Outcome::Returned(_)), "control: a tripped call returns its cpu-budget error, got {:?}", c.outcome);
+fn a_clock_trap_at_the_tripping_poll_ends_the_instance() {
+    let src = "function invoke(i){ caller.isAnonymous(); for (;;) {} }";
     let sh = shared().unwrap();
-    let r = run(sh, src, &Opts { ticks: Some(3), trap_after_marker: Some(1), ..Opts::default() });
-    assert_eq!(r.outcome, Outcome::ClockTrap, "a call of the handler after the trip reads the clock ({} reads after the marker)", r.reads_after_marker());
+    let go = |k: Option<u64>| run(sh, src, &Opts { ticks: Some(3), trap_after_marker: k, ..Opts::default() });
+    let c = go(None);
+    assert!(c.marker.is_some(), "control: the marker never fired ({:?})", c.outcome);
+    assert!(matches!(&c.outcome, Outcome::Returned(s) if s.contains("cpu-budget")), "control: a tripped call returns its cpu-budget error, got {:?}", c.outcome);
+    let last = (1..=64u64).take_while(|k| go(Some(*k)).outcome == Outcome::ClockTrap).last().expect("the first read after the marker did not trap");
+    let r = go(Some(last));
+    assert_eq!(r.outcome, Outcome::ClockTrap, "a call of the handler at the trip reads the clock ({} reads after the marker)", r.reads_after_marker());
     assert!(r.reentry_trapped);
+    let past = go(Some(last + 1));
+    assert!(matches!(&past.outcome, Outcome::Returned(s) if s.contains("cpu-budget")), "the call ended cpu-budget at the trip, with no read after it: {:?}", past.outcome);
 }
 
-/// The runner's own backstop ends a script that keeps swallowing the trip; a clock trap that comes before it wins.
+/// A trip ends the call where it is raised: neither a finally block nor the statements after the loop run, so no handler call and
+/// no host import follows it, and the runner's instance backstop is never reached.
 #[test]
-fn trap_before_the_backstop_of_a_script_that_keeps_swallowing_the_trip() {
-    let src = "new Promise(function(){ while (true) {} }); log('hot'); function invoke(i){ for (;;) { new Promise(function(){ while (true) {} }); } }";
+fn a_tripped_call_runs_no_script_after_the_trip() {
+    let src = "function invoke(i){ caller.isAnonymous(); try { for (;;) {} } finally { caller.roles(); for (;;) {} } caller.scopes(); }";
     let Some(c) = control(src, Opts { ticks: Some(3), ..Opts::default() }) else { return };
-    assert!(c.marker.is_some(), "control: the first swallow never resumed ({:?})", c.outcome);
-    assert_eq!(c.outcome, Outcome::Backstop, "control: without a clock trap the runner's backstop must end the instance");
-    let sh = shared().unwrap();
-    let r = run(sh, src, &Opts { ticks: Some(3), trap_after_marker: Some(3), ..Opts::default() });
-    assert_eq!(r.outcome, Outcome::ClockTrap, "a clock trap inside the backstop's allowance ends the instance first ({} reads after the marker)", r.reads_after_marker());
-    assert!(r.reentry_trapped);
+    assert!(c.logged("hot"), "control: the marker never fired ({:?})", c.outcome);
+    assert!(matches!(&c.outcome, Outcome::Returned(s) if s.contains("cpu-budget")), "want cpu-budget, got {:?}", c.outcome);
+    assert!(!c.logged("end") && !c.logged("after"), "script ran after the trip (logs: {:?})", c.logs.iter().map(|l| &l.0).collect::<Vec<_>>());
+    assert!(c.fuel_used < 500_000_000, "the trip took {} fuel to end the call", c.fuel_used);
 }
 
 /// Stack overflow is uncatchable and the handler stops the script at every poll from then on, a finally block's loop
@@ -178,24 +183,24 @@ fn a_stack_overflow_in_a_finally_still_ends_the_call() {
     assert!(c.fuel_used < 500_000_000, "the overflow path took {} fuel to end", c.fuel_used);
 }
 
-/// The heap cap refuses an allocation, a Promise executor absorbs the uncatchable error, and the runner stops the script at its
-/// next poll: that poll reads the clock like every other, so a clock trap there ends the instance. The control without a refusal
-/// gives the number of reads before the script's own next statement; the first read past them is the stop poll.
+/// The heap cap refuses an allocation inside a Promise executor and the call ends there: a later statement never runs. The poll
+/// the engine makes to end the call reads the clock like every other, so a clock trap there ends the instance. The control without a
+/// refusal gives the number of reads before the script's own next statement; the first read past them is the stop poll.
 #[test]
 fn a_clock_trap_after_a_heap_refusal_ends_the_instance_at_once() {
     let Some(sh) = shared() else { return };
-    let src = |refuse: &str| format!("function invoke(i){{ log('hot'); new Promise(function(){{ {refuse} }}); log('end'); log('after-heap'); SPIN; return 'done'; }}");
+    let src = |refuse: &str| format!("function invoke(i){{ caller.isAnonymous(); new Promise(function(){{ {refuse} }}); caller.roles(); caller.scopes(); SPIN; return 'done'; }}");
     let c = control(&src("0;"), Opts { fuel: FUEL, ..Opts::default() }).unwrap();
-    assert!(c.logged("after-heap") && matches!(c.outcome, Outcome::Returned(_)), "control: the script must run on without a refusal ({:?})", c.outcome);
+    assert!(c.logged("after") && matches!(c.outcome, Outcome::Returned(_)), "control: the script must run on without a refusal ({:?})", c.outcome);
     let (m, end) = (c.marker.expect("control: the hot marker never fired"), c.logs.iter().find(|l| l.0 == "end").expect("control: no end log").2);
     let pre = end - m;
     let r = control(&src("new ArrayBuffer(1073741824);"), Opts { fuel: FUEL, ..Opts::default() }).unwrap();
-    assert!(r.marker.is_some() && !r.logged("end") && !r.logged("after-heap"), "the script ran on after the refusal (logs {:?})", r.logs.iter().map(|l| &l.0).collect::<Vec<_>>());
+    assert!(r.marker.is_some() && !r.logged("end") && !r.logged("after"), "the script ran on after the refusal (logs {:?})", r.logs.iter().map(|l| &l.0).collect::<Vec<_>>());
     assert!(matches!(&r.outcome, Outcome::Returned(s) if s.contains("memory-limit")), "an untrapped refusal ends memory-limit, got {:?}", r.outcome);
     assert!(r.reads_after_marker() > pre, "the stop poll after the refusal reads the clock: {} reads after the marker, want at least {}", r.reads_after_marker(), pre + 1);
     let t = run(sh, &script(&src("new ArrayBuffer(1073741824);")), &Opts { trap_after_marker: Some(pre as u64 + 1), fuel: FUEL, ..Opts::default() });
     assert_eq!(t.outcome, Outcome::ClockTrap, "the first clock read after the refusal ({} after the marker) must end the instance; the call ended {:?}", pre + 1, t.outcome);
-    assert!(!t.logged("end") && !t.logged("after-heap"), "the script ran on after the refusal");
+    assert!(!t.logged("end") && !t.logged("after"), "the script ran on after the refusal");
     assert!(t.reentry_trapped, "the instance accepted a second call after the trap");
 }
 
@@ -232,7 +237,7 @@ fn a_clock_trap_after_a_stack_overflow_ends_the_instance_at_once() {
         }
     }
     let pre = reads_to_depth(lo).unwrap();
-    let src = "function f(n){ return n === 0 ? 0 : 1 + f(n - 1); } function invoke(i){ log('hot'); try { f(1000000000); } catch (e) { log('caught'); } finally { for (;;) {} } }";
+    let src = "function f(n){ return n === 0 ? 0 : 1 + f(n - 1); } function invoke(i){ log('hot'); try { f(1000000000); } catch (e) { caller.roles(); } finally { for (;;) {} } }";
     let r = run(sh, src, &Opts { trap_after_marker: Some(pre as u64 + 1), ..Opts::default() });
     let m = r.marker.expect("the hot marker never fired");
     assert_eq!(
@@ -243,7 +248,7 @@ fn a_clock_trap_after_a_stack_overflow_ends_the_instance_at_once() {
         r.outcome,
         r.reads_after_marker()
     );
-    assert!(!r.logged("caught"), "the script caught the overflow");
+    assert!(!r.logged("end"), "the script caught the overflow");
     assert!(r.reentry_trapped, "the instance accepted a second call after the trap");
     let from = if pre > 0 { r.reads[m + pre - 1] } else { r.logs.iter().find(|l| l.0 == "hot").unwrap().1 };
     let to = *r.reads.last().unwrap();
