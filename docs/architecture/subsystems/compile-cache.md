@@ -59,7 +59,8 @@ is released. A breach ends the child and the deploy answers `400 invalid-compone
 
 An executor built directly compiles in-process; `CompileMode::Child` is the seam the server installs. At boot the
 parent runs the child twice in probe mode (`boot::decide_compile_probe`): a loose probe must commit memory, a
-tight one must be refused it, and the fingerprints must match.
+tight one must be refused it, the fingerprints must match, and neither probe may be broken (a success whose growth of
+the child's `VmData` is unproven, a thread that never started, or an unreadable `VmData`; the override never covers it).
 
 **A stored component's first use.** After a restart a stored component compiles on its first call, in the same child, serially and with no function count (`compile_cache/lazy.rs`). The caller holds no cache lock: `Flights` elects one leader per sha and the others wait for it up to their own deadline. Only a built, refused, memory or cpu outcome is passed on; a leader that ended busy, on its deadline or in a crash hands over nothing and one follower takes the lead. The leader takes a slot in the scheduler's priority class, ahead of queued deploys, and the request's deadline (the root's for a composed call) bounds both the wait and the child. A refusal is remembered in a lazy negative cache apart from the deploy one (`lazy::Negative`, in memory only): refused and memory for ten minutes, cpu for a minute after two in a row, and a cpu refusal never replaces a live refused or memory one. The entry is written after the executor's cache is updated, before the leader's slot frees and before the followers are released, so a follower, or a worker's artifact ask served by the parent, whose lookup misses finds it. A compile that waited for a slot looks at the disk entry again before it compiles.
 

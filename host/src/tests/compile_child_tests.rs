@@ -63,7 +63,7 @@ use crate::boot::{decide_compile_probe, Platform, ProbeCheck, ProbeDecision};
 use crate::compile_cache::{load_component_with, CompileCache, CompileCacheConfig};
 use crate::compile_child::{
     classify, drive, uncounted_mapping, write_ok_header, ChildConfig, Class, CompileFailure, CompileMode, DriveOptions,
-    FrameState, KillReason, ProbeError, ProbeReport, Refusal, PROBE_PROVEN_KIB,
+    parse_vm_data_kib, FrameState, KillReason, ProbeError, ProbeReport, Refusal, PROBE_PROVEN_KIB,
 };
 use crate::store::MemStore;
 use crate::wasm_exec::{CompileLimits, WasmtimeExecutor};
@@ -633,6 +633,34 @@ fn compile_child_a_compile_past_the_cpu_limit_is_classed_cpu() {
 
 // -------------------------------------------------------------------- U7: probe
 
+#[test]
+fn compile_child_vm_data_parser_reads_the_line_whatever_bytes_the_name_holds() {
+    let mut status = b"Name:\t\xff\xfe\x80child\nUmask:\t0022\nVmData:\t  123456 kB\nVmStk:\t132 kB\n".to_vec();
+    assert_eq!(parse_vm_data_kib(&status), Some(123_456));
+    // The line is found wherever it sits, and the last line may be the one.
+    status = b"Name:\tx\nVmData:\t7 kB\n".to_vec();
+    assert_eq!(parse_vm_data_kib(&status), Some(7));
+}
+
+#[test]
+fn compile_child_vm_data_parser_ignores_an_unterminated_last_line() {
+    // A read that stopped mid-number must not yield the digits it holds.
+    assert_eq!(parse_vm_data_kib(b"Name:\tx\nVmData:\t12"), None);
+    assert_eq!(parse_vm_data_kib(b"Name:\tx\nVmData:\t12 kB"), None);
+    assert_eq!(parse_vm_data_kib(b"Name:\tx\nVmData:\t12 kB\nVmSt"), Some(12));
+    assert_eq!(parse_vm_data_kib(b""), None);
+}
+
+#[test]
+fn compile_child_vm_data_parser_refuses_a_missing_or_malformed_figure() {
+    assert_eq!(parse_vm_data_kib(b"Name:\tx\nVmStk:\t132 kB\n"), None);
+    assert_eq!(parse_vm_data_kib(b"VmData:\t kB\n"), None);
+    assert_eq!(parse_vm_data_kib(b"VmData:\t12x kB\n"), None);
+    assert_eq!(parse_vm_data_kib(b"VmData:\t99999999999999999999999 kB\n"), None);
+}
+
+// -------------------------------------------------------------------- U7: probe
+
 #[cfg(target_os = "linux")]
 mod probe_real_child {
     use super::*;
@@ -668,18 +696,19 @@ mod probe_real_child {
         }
     }
 
-    /// A measurement sanity check: the tight child's margin is below the proof threshold, so whatever it
-    /// allocated before the refusal cannot reach it. (The decision never relies on this; a refused
-    /// allocation reports `ok = false`, which needs no proof.)
+    /// The tight child measured (VmData readable, second thread started), so its refusals are real answers
+    /// and not a blind probe. What it allocated before the refusal stays inside the tight margin.
     #[test]
-    fn compile_child_tight_probe_growth_stays_below_the_proof_threshold() {
+    fn compile_child_tight_probe_measured_and_grew_only_within_its_margin() {
+        const TIGHT_MARGIN_KIB: u64 = 64 * 1024;
         let r = probe(&child_exe(), ProbeMode::Tight).expect("the tight probe answers");
+        assert!(!r.measurement_unavailable && !r.second_thread_spawn_failed, "{r:?}");
         for (what, grew) in [
             ("reserve", r.reserve_growth_kib),
             ("main thread chunks", r.main_thread_growth_kib),
             ("second thread chunks", r.second_thread_growth_kib),
         ] {
-            assert!(grew < PROBE_PROVEN_KIB, "{what} grew VmData by {grew} KiB under the tight limit: {r:?}");
+            assert!(grew < TIGHT_MARGIN_KIB, "{what} grew VmData by {grew} KiB under the tight limit: {r:?}");
         }
     }
 
@@ -717,6 +746,7 @@ mod probe_real_child {
 
     /// A wrapper that hands the probe child a debug test seam: the child clears its environment, so only a
     /// script can set one. A subprocess writes it (see the core-limit test above).
+    #[cfg(debug_assertions)]
     fn seamed_child(dir: &Path, seam: &str) -> PathBuf {
         let wrapper = dir.join("seamed-child.sh");
         let made = Command::new("/bin/sh")
@@ -733,6 +763,7 @@ mod probe_real_child {
     }
 
     /// The flag crosses the wire: a child that cannot read VmData says so, and its allocations still ran.
+    #[cfg(debug_assertions)]
     #[test]
     fn compile_child_probe_reports_an_unreadable_vmdata_on_the_wire() {
         let tmp = tempfile::tempdir().unwrap();
@@ -743,6 +774,7 @@ mod probe_real_child {
     }
 
     /// The errno crosses the wire: a second thread whose spawn failed reports it, and is never "ok".
+    #[cfg(debug_assertions)]
     #[test]
     fn compile_child_probe_reports_a_refused_thread_spawn_with_its_errno_on_the_wire() {
         let tmp = tempfile::tempdir().unwrap();

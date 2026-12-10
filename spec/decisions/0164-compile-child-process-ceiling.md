@@ -17,7 +17,7 @@ fingerprint mismatch or a probe with no answer (D2). **Feature token:** none. **
 
 **Amended (2026-12-08, restactd#1405):** a reset whose quiesce times out, or is skipped because the wasm in-flight cap is `0` or above 4294967295, no longer goes on. It answers `503 unavailable` having changed nothing (ADR-0047's amendment of that date), which closes Residual risk 11.
 
-**Amended (2026-12-09, restactd#2130):** the probe proves each allocation by the growth of the child's `VmData` while it is held, and reads a success that grew less than three quarters of what was asked, or a second thread that never started, as a *broken probe*: the build's probe allocation was optimized away or did not run, so neither verdict on the ceiling can be trusted. The host refuses to boot on a broken probe, and `RESTACT_COMPILE_ALLOW_UNENFORCED` never covers it (D2).
+**Amended (2026-12-09, restactd#2130):** the probe proves each allocation by the growth of the child's `VmData` while it is held, and reads a success that grew less than three quarters of what was asked, a second thread that never started, or a `VmData` that could not be read as a *broken probe*: its evidence cannot be trusted, whether the build's probe allocation was optimized away or the platform refused a thread (for example `EAGAIN`), so neither verdict on the ceiling stands. The refusal names the cause. The host refuses to boot on a broken probe, and `RESTACT_COMPILE_ALLOW_UNENFORCED` never covers it (D2): that override waives a ceiling the probe proved unenforced, and a broken probe proves nothing, so booting on it would waive a check that never ran.
 
 **Amends** three earlier decisions:
 
@@ -153,12 +153,12 @@ three must fail. The host refuses to start in any of these cases:
 - the loose probe could not, so the ceiling cannot be met (Linux);
 - the fingerprints differ;
 - a probe gave no answer within 10 s;
-- a probe is broken: a success whose allocation did not grow `VmData` by at least three quarters of what was asked, or a second thread that never started (the check runs after the fingerprint check, on both probes, on Linux).
+- a probe is broken: a success whose allocation did not grow `VmData` by at least three quarters of what was asked, a second thread that never started, or a `VmData` the child could not read (the check runs after the fingerprint check, on both probes, on Linux).
 
 An operator whose platform does not enforce the ceiling can set `RESTACT_COMPILE_ALLOW_UNENFORCED`. The host then starts
 despite the first two cases, logs an error-level warning that names the failed check, and says in its boot line that
 the ceiling is not enforced. Every other limit still applies. The override does not cover the last three cases. With
-the first two no compile can succeed, and with a broken probe the ceiling check proves nothing; the cause is the build or its packaging, not the platform. Refusing by
+the first two no compile can succeed, and with a broken probe the ceiling check never ran, so there is nothing for the override to waive; a failed fingerprint or answer points at the build or its packaging, and a broken probe at either the build or the platform (the refusal says which it saw). Refusing by
 default means nobody runs without the bound by accident; the override means a platform such as a kernel before 4.7 can
 still run restactd, by the operator's explicit choice.
 

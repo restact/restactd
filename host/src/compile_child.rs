@@ -1208,8 +1208,23 @@ pub(crate) fn child_main() -> ! {
 fn vm_data_kib() -> Option<u64> {
     let mut buf = [0u8; 8192];
     let n = std::fs::File::open("/proc/self/status").and_then(|mut f| f.read(&mut buf)).ok()?;
-    let text = std::str::from_utf8(&buf[..n]).ok()?;
-    text.lines().find_map(|l| l.strip_prefix("VmData:").and_then(|r| r.split_whitespace().next()).and_then(|n| n.parse().ok()))
+    parse_vm_data_kib(&buf[..n])
+}
+
+/// The `VmData` figure of a `/proc/self/status` read, in KiB. It works on bytes because the `Name:` line can hold
+/// any byte, and it ignores an unterminated last line, which a short or full buffer may have cut mid-number.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_vm_data_kib(status: &[u8]) -> Option<u64> {
+    let complete = &status[..status.iter().rposition(|&b| b == b'\n')?];
+    complete.split(|&b| b == b'\n').find_map(|line| {
+        let rest = line.strip_prefix(b"VmData:")?;
+        let digits = rest.trim_ascii_start();
+        let end = digits.iter().position(|b| !b.is_ascii_digit()).unwrap_or(digits.len());
+        if end == 0 || digits.get(end).is_some_and(|b| !b.is_ascii_whitespace()) {
+            return None;
+        }
+        digits[..end].iter().try_fold(0u64, |n, d| n.checked_mul(10)?.checked_add(u64::from(d - b'0')))
+    })
 }
 
 #[cfg(not(target_os = "linux"))]
