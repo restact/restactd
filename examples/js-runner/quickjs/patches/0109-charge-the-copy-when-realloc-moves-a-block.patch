@@ -1,0 +1,144 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: restactd maintainers <noreply@stackumi.invalid>
+Date: Wed, 9 Dec 2026 12:00:00 -0600
+Subject: [PATCH] Charge the copy when realloc moves a block
+
+A block that realloc cannot grow where it stands is allocated anew, copied
+and freed. wasi-libc copies it with one memory.copy, which wasmtime charges
+at one fuel a byte; no builtin sees that copy. An array grown by push, the
+name list and the output buffer of JSON.stringify, a Map or Set table, a
+string built by appends and an object's property table all grow this way,
+and the move of a block of 8 MB put 8M fuel between two reads of the clock
+that no poll had counted: JSON.stringify of an object of 58,000 integer
+keys read 10.18M, an array grown by push to 1.2 million integers 12.7M.
+
+js_arena_realloc, where a block over the arena's 512 bytes is handed to the
+allocator, now debits the smaller of the old usable size and the new size,
+at one fuel a byte (JS_POLL_FUEL_COPY), when the pointer it gets back
+differs from the one it gave. The charge is rounded down to whole units and
+skipped under JS_POLL_FUEL_MIN, so it never exceeds the copy, and is clamped
+to one tick. It is a debit only, since nothing there can unwind. A block
+that grows in place charges nothing, and a block of 512 bytes or less, whose
+copy is under JS_POLL_FUEL_MIN, is not touched. The allocator has no
+context, so each context of the runtime is debited; the runner has one.
+
+A debit made after the copy cannot shorten the gap that holds it, which is
+the fuel since the last read of the clock plus the copy: an 8 MB move read
+12.6M with the debit alone. A realloc of a block of 256 KiB or more
+(JS_REALLOC_POLL_MIN) whose copy the debit would use a whole tick on
+therefore reads the clock first, the way a long string comparison does
+(0108), so the read the debit would force lands before the copy and the gap
+that holds it starts there. A realloc that leaves the tick room is not
+polled. When the handler stops the script, the realloc is refused, like any
+refused allocation (0102), and no script runs after it. A script that is
+already stopping is not refused again. No result changes.
+
+Upstream: none yet
+License: MIT
+---
+ quickjs.c | 50 ++++++++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 48 insertions(+), 2 deletions(-)
+
+diff --git a/quickjs.c b/quickjs.c
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -1537,6 +1537,8 @@
+ static inline __exception int js_poll_work(JSContext *ctx, int64_t fuel);
+ static inline void js_debit_fixed_work(JSContext *ctx, int64_t fuel);
+ static inline void js_debit_fixed_units(JSContext *ctx, int64_t units);
++static void js_debit_realloc_copy(JSRuntime *rt, size_t copied);
++static bool js_poll_before_copy(JSRuntime *rt, size_t copied);
+ /* Fixed work, the work an operation does whatever its input (ADR-0182 D3). It is charged at the function that does it,
+    by a debit that polls nothing, at half the price of bulk work: the call around it (arguments, the free of its result, the
+    loop) is charged only by the interpreter's poll points, and at 400 fuel a unit a loop stays under the ceiling when the
+@@ -1589,6 +1591,7 @@
+ #define JS_POLL_FUEL_CONCAT_COPY     1 /* and a byte of the flat string, charged after the copy in whole fixed units, so under it: 1.0 fuel a byte over 1,000 to 8,000 characters, wide or not (a mixed-width copy costs far more) */
+ #define JS_POLL_UNITS_CONCAT_INT     1 /* an integer made a string first: k + '' costs 1,009 fuel beyond k, and k + a string of 10,000 characters 1,573, of which the rope is 854 at the least. An empty operand, null, a boolean or undefined builds nothing (a + '' costs 290, null + '' 446) and is charged nothing */
+ #define JS_POLL_FUEL_COPY          1 /* bulk work: a byte moved, filled or zeroed by memmove, memset or calloc (fuel) */
++#define JS_REALLOC_POLL_MIN (256 * 1024) /* bytes: a realloc of a block this large reads the clock first, when its copy would use up the tick */
+ #define JS_POLL_FUEL_FLATTEN_WIDE  36 /* a character of a rope that flattens to wide text: 16 when every leaf is wide, 36 when one is 8-bit and widened */
+ /* The keyed hash on the runner build, measured (fuel) on strings of 512 Ki characters and on ropes of 400 leaves: */
+ #define JS_POLL_FUEL_HASH          17 /* a byte through wyhash: an 8-bit character, half a 16-bit one, a quarter of a BigInt limb (16.6 to 16.2) */
+@@ -2018,7 +2021,7 @@
+     }
+ }
+ 
+-static void *js_arena_realloc(JSRuntime *rt, void *ptr, size_t size)
++static void *js_arena_realloc(JSRuntime *rt, void *ptr, size_t size, size_t old_size)
+ {
+     JSMallocBlockHeader *b;
+ 
+@@ -2029,12 +2032,22 @@
+             return js_arena_malloc(rt, size);
+         } else {
+             JSMallocBlockHeader *nb;
++            uintptr_t old_addr = (uintptr_t)b; /* an address as a number: the freed pointer is not comparable */
++            size_t copied = old_size < size ? old_size : size;
++
++            /* A block that moves is copied, and no poll sees the copy: a block this large reads the clock first when
++               the debit of its copy would use up the tick, and a block that moved is charged after (js_debit_realloc_copy).
++               A stop is a refused allocation, as for a long string comparison (ADR-0179 D9). */
++            if (unlikely(copied >= JS_REALLOC_POLL_MIN) && js_poll_before_copy(rt, copied))
++                return NULL;
+             nb = rt->mf.js_realloc(rt->malloc_state.opaque, b,
+                                    sizeof(JSMallocBlockHeader) + size);
+             if (!nb)
+                 return NULL;
+             nb->u.block_idx = JS_ARENA_FREE_NIL;
+             nb->block_size_idx = 0xff;
++            if (unlikely((uintptr_t)nb != old_addr))
++                js_debit_realloc_copy(rt, copied);
+             return nb->user_data;
+         }
+     } else {
+@@ -2249,7 +2262,7 @@
+     if (s->malloc_size + size - old_size > s->malloc_limit - 1)
+         return js_alloc_refused(rt);
+ 
+-    ptr = js_arena_realloc(rt, ptr, size);
++    ptr = js_arena_realloc(rt, ptr, size, old_size);
+     if (!ptr)
+         return js_alloc_refused(rt);
+ 
+@@ -10001,6 +10014,39 @@
+     ctx->interrupt_counter -= (int)units; /* a constant or a table entry, far under an int */
+ }
+ 
++/* The copy a moved realloc made (ADR-0182 D3): wasi-libc's realloc copies a block it cannot grow in place with one memory.copy, one
++   fuel a byte, and the arena's with memcpy, and no builtin sees either: an array grown by push, a name list, a Map table, a
++   JSON output buffer. Charged where the allocator moves a large block, as bulk work, rounded down so a charge never
++   exceeds the work. Debit only, as nothing here can unwind: the next poll is the interpreter's own. The funnel has no
++   context, so every context of the runtime is debited (the runner has one). */
++static no_inline void js_debit_realloc_copy(JSRuntime *rt, size_t copied)
++{
++    struct list_head *el;
++    int64_t fuel = (int64_t)copied * JS_POLL_FUEL_COPY; /* js_interrupt_debit clamps a charge to one tick */
++
++    if (fuel < JS_POLL_FUEL_MIN)
++        return;
++    list_for_each(el, &rt->context_list) {
++        js_interrupt_debit(list_entry(el, JSContext, link), fuel / JS_POLL_FUEL_PER_UNIT);
++    }
++}
++
++/* The clock read before a realloc that may copy a large block (js_arena_realloc), made when the debit of that copy would use up
++   the tick, which is when the debit made after it cannot keep the gap that holds the copy under the ceiling: the read the
++   debit would force then lands before the copy. The funnel has no context, so the runtime's first one is used (the runner has
++   one). A script that is already stopping is not refused again: its unwinding still reallocates. */
++static no_inline bool js_poll_before_copy(JSRuntime *rt, size_t copied)
++{
++    JSContext *ctx;
++
++    if (rt->heap_refused || list_empty(&rt->context_list))
++        return false;
++    ctx = list_entry(rt->context_list.next, JSContext, link);
++    if ((int64_t)copied * JS_POLL_FUEL_COPY / JS_POLL_FUEL_PER_UNIT < ctx->interrupt_counter)
++        return false;
++    return js_poll_leaf(ctx);
++}
++
+ /* A Proxy's descriptor trap is script and costs far more than the flag read of any other exotic object, so only it is charged;
+    out of line, so the name-list loops that call it keep their code. */
+ static no_inline int js_poll_proxy_desc(JSContext *ctx, JSObject *p)
+-- 
+2.56.1
