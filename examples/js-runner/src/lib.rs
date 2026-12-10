@@ -55,6 +55,10 @@ mod oom_shape_tests;
 #[cfg(test)]
 mod internal_error_tests;
 #[cfg(test)]
+mod pending_jobs_tests;
+#[cfg(test)]
+mod registry_hold_tests;
+#[cfg(test)]
 mod qjs_fork_fix_tests;
 #[cfg(test)]
 mod rebase_regression_tests;
@@ -72,11 +76,11 @@ use bindings::{Guest, InvocationError, Payload};
 use std::cell::Cell;
 use std::rc::Rc;
 
-use rquickjs::function::Opt;
-use rquickjs::object::Filter;
+use rquickjs::function::{Args, Opt, Rest, This};
+use rquickjs::object::{Filter, Property};
 use rquickjs::{
     Array, ArrayBuffer, CatchResultExt, CaughtError, Context, Ctx, Exception, Function, IntoJs, Module, Object,
-    Runtime, TypedArray, Value,
+    Runtime, Symbol, TypedArray, Value,
 };
 
 struct Component;
@@ -743,6 +747,7 @@ fn host_error_from(caught: &CaughtError) -> Option<(String, String)> {
 /// named (not elided) so the `caller.*` closures can return `'js`-branded JS
 /// values (arrays) tied to the runtime, the same shape rquickjs uses internally.
 fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
+    install_finalization_registry(ctx)?;
     let g = ctx.globals();
 
     // log(msg) and console.log(msg) → host.log.
@@ -1117,6 +1122,104 @@ fn install_test_absorber<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     )
 }
 
+fn native_register_key<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Symbol<'js>> {
+    Symbol::new_global(ctx.clone(), "restactd.finalization-registry.register")
+}
+
+/// A registry cleanup callback never runs here (ADR-0024): `register` hands the engine the target next to the held value, so
+/// the target lives until the call ends and no cleanup job is queued. The wrapper captures no script value.
+fn install_finalization_registry<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
+    #[cfg(test)]
+    if engine_probe_active() {
+        return Ok(());
+    }
+    let proto: Object = ctx.globals().get::<_, Object>("FinalizationRegistry")?.get("prototype")?;
+    let native: Function = proto.get("register")?;
+    proto.prop(native_register_key(ctx)?, Property::from(native))?;
+    let register = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, this: This<Value<'js>>, args: Rest<Value<'js>>| -> rquickjs::Result<Value<'js>> {
+            let native: Option<Function> = match this.0.as_object() {
+                Some(o) => o.get(native_register_key(&ctx)?)?,
+                None => None,
+            };
+            let Some(native) = native else {
+                return Err(Exception::throw_type(&ctx, "not a FinalizationRegistry"));
+            };
+            let mut args = args.0;
+            if let Some(target) = args.first().cloned().filter(|t| t.is_object() || t.is_symbol()) {
+                while args.len() < 2 {
+                    args.push(Value::new_undefined(ctx.clone()));
+                }
+                // A held value that is the target keeps its own refusal from the engine.
+                if !target.strict_eq(&args[1]) {
+                    // Defined, not assigned, so an accessor a script put on `Array.prototype` cannot take the target.
+                    let pair = Array::new(ctx.clone())?;
+                    let data = |v: Value<'js>| Property::from(v).writable().enumerable().configurable();
+                    pair.as_object().prop(0u32, data(args[1].clone()))?;
+                    pair.as_object().prop(1u32, data(target))?;
+                    args[1] = pair.into_value();
+                }
+            }
+            let mut call = Args::new(ctx, args.len());
+            call.this(this.0)?;
+            call.push_args(args)?;
+            native.call_arg(call)
+        },
+    )?
+    .with_name("register")?
+    .with_length(2)?;
+    proto.prop("register", Property::from(register).writable().configurable())
+}
+
+// Engine-regression harnesses probe QuickJS itself through scripts that leave jobs queued and let registered targets die;
+// they run with the engine's own registry and without the pending-work refusal. Per thread, test builds only.
+#[cfg(test)]
+thread_local! {
+    static ENGINE_PROBE: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) struct EngineProbe;
+
+#[cfg(test)]
+impl EngineProbe {
+    pub(crate) fn enter() -> EngineProbe {
+        ENGINE_PROBE.set(true);
+        EngineProbe
+    }
+}
+
+#[cfg(test)]
+impl Drop for EngineProbe {
+    fn drop(&mut self) {
+        ENGINE_PROBE.set(false);
+    }
+}
+
+#[cfg(test)]
+fn engine_probe_active() -> bool {
+    ENGINE_PROBE.get()
+}
+
+/// Whether a call that ends with queued promise work is refused (always, outside engine-regression tests).
+fn refuses_pending_work() -> bool {
+    #[cfg(test)]
+    if engine_probe_active() {
+        return false;
+    }
+    true
+}
+
+/// A call that ends with queued promise work the runner never runs (ADR-0024). The plain `script-error` code takes the
+/// host's path for a thrown error.
+fn pending_work() -> InvocationError {
+    err(
+        "script-error",
+        "invoke and handle run synchronously; this verb queued promise work the runner does not run",
+    )
+}
+
 /// The error for a `handle` return the runner cannot apply (ADR-0161 D16), minted here like
 /// `cpu-budget` so the host trusts the code.
 fn bad_return(detail: String) -> InvocationError {
@@ -1379,6 +1482,8 @@ fn run_mode(script: &[u8], input: &[u8], max_ticks: u32, heap: usize, http: bool
                 }
             }
             match called {
+                // An async entry point or an explicit promise: its settled value would never be read.
+                Ok(ret) if ret.is_promise() && refuses_pending_work() => Err(pending_work()),
                 Ok(ret) if handle.is_some() => apply_handle_return(&ctx, ret),
                 Ok(ret) => value_to_bytes(&ctx, ret),
                 // An UNCAUGHT host-capability error surfaces with its original code
@@ -1400,6 +1505,8 @@ fn run_mode(script: &[u8], input: &[u8], max_ticks: u32, heap: usize, http: bool
     // read. The allocator's record names the cause; the engine's flag covers a refusal it ignored and a compare stop.
     match stop_answer(tripped.get(), overflowed, refused.get().or(engine_refused.then_some(heap::Cause::Cap))) {
         Some(stop) => Err(stop),
+        // The queue is read outside `ctx.with` (the runtime lock is held inside). A thrown error keeps its own answer.
+        None if result.is_ok() && refuses_pending_work() && rt.is_job_pending() => Err(pending_work()),
         None => result,
     }
 }

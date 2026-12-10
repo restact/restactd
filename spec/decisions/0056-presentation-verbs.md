@@ -5,6 +5,8 @@ summary: >-
 ---
 # ADR-0056 — Presentation verbs: server-authored, untrusted-safe UI via a host-owned component catalog (`application/vnd.restact.ui+json`)
 
+Amended 2026-12-09 for restact/restact#279: the view rule compares `produces` by type and subtype and needs `kind=function` ([amendment](#amendment-2026-12-09-restactrestact279-the-view-rule-compares-by-type-and-subtype-and-only-a-function-is-a-view)).
+
 ## Context
 
 REST:ACT makes an application's **functionality** mutable by an untrusted client or agent: upload a
@@ -105,3 +107,13 @@ object uses **two verb names** (`:detailView` and `:renderHTML`), or a bare-obje
 - **Normativity.** The catalog and media type are normative and registered ([ADR-0114](0114-presentation-verbs-normative.md)); the hosts need no protocol change beyond stamping `produces` and `nosniff`. The two discovery additions are optional advertising, and a client can fall back to the `produces` media type alone.
 - **Multi-client reach is bounded by catalog awareness.** A REST:ACT-native, catalog-aware client renders any view. A *fixed* third-party client (a stock Mastodon app) has no extension point, cannot be structurally reshaped, and is out of scope; views target catalog-aware clients.
 - **Out of scope here:** a gated `request` WIT interface so an *uploaded* view can negotiate representation (#231). Targeted live view invalidation is [ADR-0083](0083-targeted-live-view-invalidation.md).
+
+## Amendment (2026-12-09, restact/restact#279): the view rule compares by type and subtype, and only a function is a view
+
+The Presentation draft now states the rule this ADR left to an exact string match. `produces` (and, on a host with HTTP
+verbs, each `http_produces` entry) is the UI type when its type and subtype are `application/vnd.restact.ui+json`,
+compared case-insensitively and ignoring parameters (RFC 9110, Section 8.3.1). Discovery tags `role: "view"` only on a
+`kind=function` verb whose name is not reserved and whose `produces` is the UI type so compared. A deploy, through
+`POST /v1/modules` or a seed manifest, refuses an action that declares the UI type with `400` `invalid-input`
+naming the parameter, so an action is never a view. A client that keys on `produces` instead of `role` compares it
+the same way and treats no non-function as a view.

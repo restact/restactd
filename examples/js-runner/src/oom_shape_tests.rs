@@ -73,6 +73,7 @@ fn padded_object_input(pad: usize, keys: usize) -> Vec<u8> {
 fn oom_shape_child() {
     let Ok(script) = std::env::var("OOM_SHAPE_SCRIPT") else { return };
     let input = std::env::var("OOM_SHAPE_INPUT").ok().and_then(|p| std::fs::read(p).ok()).unwrap_or_default();
+    let _probe = super::EngineProbe::enter();
     let out = match run(script.as_bytes(), &input) {
         Ok(b) => String::from_utf8_lossy(&b).into_owned(),
         Err(e) => format!("error:{}:{}", e.code, e.message),

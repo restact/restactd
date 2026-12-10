@@ -946,6 +946,126 @@ async fn invalid_schema_parameters_are_refused_before_deploy() {
     assert_eq!(s, StatusCode::CREATED, "{body}");
 }
 
+/// restact#265: a repeated schema parameter is refused, names compared after decoding, and
+/// the refused request deploys nothing and changes nothing.
+#[tokio::test]
+async fn a_repeated_schema_parameter_is_refused_before_deploy() {
+    let st = fresh_state();
+    let c = component_with_no_imports();
+    let s1 = pct_encode_bytes(r#"{"type":"string"}"#);
+    let s2 = pct_encode_bytes(r#"{"type":"number"}"#);
+    let cases = [
+        ("vs:rep1", format!("input_schema={s1}&input_schema={s2}"), "input_schema"),
+        ("vs:rep2", format!("input_schema={s1}&input%5Fschema={s1}"), "input_schema"),
+        ("vs:rep3", format!("output_schema={s1}&output_schema="), "output_schema"),
+        ("vs:rep4", format!("output_schema={s1}&%6Futput_schema={s2}"), "output_schema"),
+        ("vs:rep5", format!("input_schema=&input_schema={s1}"), "input_schema"),
+    ];
+    for (route, q, param) in cases {
+        let (s, body) = upload(&st, &format!("verb={route}&{q}"), Some("application/wasm"), &c).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{route}: {body}");
+        assert!(body.contains("invalid-input"), "{route}: {body}");
+        assert!(body.contains(param), "{route} must name {param}: {body}");
+        let (_, disc) = get(&st, "/.well-known/restact").await;
+        assert!(!disc.contains(route), "{route} refused deploy must not reach discovery: {disc}");
+    }
+    // One of each is the ordinary declaration.
+    let (s, body) = upload(&st, &format!("verb=vs:once&input_schema={s1}&output_schema={s2}"), Some("application/wasm"), &c).await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+}
+
+/// restact#265: every reference-profile parameter refuses invalid UTF-8 as a 400
+/// invalid-input that names it, with or without the HTTP-handler and webhook switches.
+#[tokio::test]
+async fn every_deploy_parameter_refuses_invalid_utf8() {
+    let st = {
+        let st = fresh_state();
+        let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+        st.http_verbs = Some(crate::http_verb::HttpVerbsConfig::for_test(&["x-a"], &[], true));
+        Arc::new(st)
+    };
+    let c = component_with_no_imports();
+    let params = crate::management::deploy_params(&st);
+    assert!(params.contains(&"verify_secret") && params.contains(&"redirects"), "the switches are on: {params:?}");
+    let mut failures = Vec::new();
+    for p in params {
+        let q = match p {
+            "verb" => "verb=%FF".to_string(),
+            "kind" => "verb=vs:u8&kind=%FF".to_string(),
+            _ => format!("verb=vs:u8&kind=function&{p}=%FF"),
+        };
+        let (s, body) = upload(&st, &q, Some("application/wasm"), &c).await;
+        let named = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .is_some_and(|pj| pj["detail"].as_str().is_some_and(|d| d.contains(p)));
+        if s != StatusCode::BAD_REQUEST || !body.contains("invalid-input") || !named {
+            failures.push(format!("{p}: {s} {body}"));
+        }
+    }
+    assert!(failures.is_empty(), "each must be a 400 invalid-input naming the parameter:\n{}", failures.join("\n"));
+    let (_, disc) = get(&st, "/.well-known/restact").await;
+    assert!(!disc.contains("vs:u8"), "no refused deploy may reach discovery: {disc}");
+}
+
+/// restact#265: the new refusals reach the wire as 400 invalid-input that names the
+/// parameter, and an accepted spelling is reflected unchanged.
+#[tokio::test]
+async fn the_verb_schema_rules_hold_on_the_wire() {
+    let st = fresh_state();
+    let c = component_with_no_imports();
+    let refused = [
+        r#"{"x-k":{"$id":"urn:x"}}"#,
+        r##"{"$defs":{"a b":{}},"items":{"$ref":"#/$defs/a b"}}"##,
+        r##"{"$defs":{"a":{"not":{}}},"items":{"$ref":"#/$defs/a%2Fnot"}}"##,
+        r#"{"definitions":{"X":{}}}"#,
+        r#"{"dependencies":{"a":["b"]}}"#,
+        r#"{"additionalItems":{}}"#,
+        r#"{"id":"urn:x"}"#,
+        r##"{"$recursiveRef":"#"}"##,
+        r#"{"$recursiveAnchor":true}"#,
+    ];
+    for (i, v) in refused.iter().enumerate() {
+        let route = format!("vs:rule{i}");
+        let (s, body) = upload(&st, &format!("verb={route}&input_schema={}", pct_encode_bytes(v)), Some("application/wasm"), &c).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}: {body}");
+        assert!(body.contains("invalid-input") && body.contains("input_schema"), "{v}: {body}");
+        let (_, disc) = get(&st, "/.well-known/restact").await;
+        assert!(!disc.contains(&route), "{v}: refused deploy must not reach discovery");
+    }
+    let accepted = r##"{"default":{"$id":"urn:x"},"properties":{"$id":{"type":"string"},"id":{"type":"string"}},"required":["id"],"$defs":{"a/b":{}},"items":{"$ref":"#/$defs/a%7E1b"}}"##;
+    let (s, body) = upload(&st, &format!("verb=vs:ruleok&input_schema={}", pct_encode_bytes(accepted)), Some("application/wasm"), &c).await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let v = vs_disc_verb(&st, "vs:ruleok").await;
+    assert_eq!(v["inputSchema"], serde_json::from_str::<serde_json::Value>(accepted).unwrap(), "{v}");
+}
+
+/// A deploy parameter the typed extractor cannot read (a number that is not one, no `verb`, a repeated
+/// `verb`) is a problem document naming the field, and an unrecognized parameter is named first.
+#[tokio::test]
+async fn an_unreadable_deploy_parameter_is_a_problem_document() {
+    let st = fresh_state();
+    let c = component_with_no_imports();
+    let cases = [
+        ("verb=vs:bad1&fuel=abc", "fuel"),
+        ("verb=vs:bad2&mem_mb=-1", "mem_mb"),
+        ("verb=vs:bad3&wall_ms=1.5", "wall_ms"),
+        ("kind=function", "verb"),
+        ("verb=vs:bad4&verb=vs:bad5", "verb"),
+        // The unrecognized parameter is reported before a number that does not parse.
+        ("bogus=1&fuel=abc", "bogus"),
+        ("fuel=abc&verb=vs:bad6&bogus=1", "bogus"),
+    ];
+    for (q, named) in cases {
+        let (s, body) = upload(&st, q, Some("application/wasm"), &c).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{q}: {body}");
+        let pj: serde_json::Value = serde_json::from_str(&body).unwrap_or_else(|e| panic!("{q}: not a problem document ({e}): {body}"));
+        assert_eq!(pj["restact_code"], "invalid-input", "{q}: {body}");
+        assert!(pj["detail"].as_str().is_some_and(|d| d.contains(named)), "{q} must name {named}: {body}");
+    }
+    let (_, disc) = get(&st, "/.well-known/restact").await;
+    assert!(!disc.contains("vs:bad"), "no refused deploy may reach discovery: {disc}");
+}
+
 /// ADR-0137 D4 persistence: schemas survive a real FsStore reopen (a `#[serde(skip)]`
 /// on the record fields, or a missed record construction, fails here).
 #[tokio::test]
@@ -7442,6 +7562,15 @@ async fn read_set_header_present_on_ui_json_and_absent_otherwise() {
         crate::policy::Policy::default_for("anonymous"),
         false,
         None,
+        read_both.clone(),
+    );
+    // restact#279: the UI type with another case and a parameter is still the UI type.
+    register_probe(
+        &exec,
+        "probe:mixedview",
+        crate::policy::Policy::default_for("anonymous"),
+        false,
+        Some("Application/Vnd.Restact.UI+JSON; charset=utf-8"),
         read_both,
     );
     let st = mk_state(Arc::new(exec), None, Default::default());
@@ -7457,6 +7586,13 @@ async fn read_set_header_present_on_ui_json_and_absent_otherwise() {
         Some("pub/1, pub/2"),
         "ui+json response carries the exact, sorted read-set"
     );
+    let (s, h, _) = send(
+        &st,
+        Request::builder().method("GET").uri("/v1/probe:mixedview").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(read_set_header(&h).as_deref(), Some("pub/1, pub/2"), "the UI type is compared by type and subtype");
     assert!(read_set_coarse_header(&h).is_none(), "under bounds: no coarse header");
 
     let (s, h, _) = send(
@@ -25477,6 +25613,42 @@ async fn presentation_verbs_token_and_view_role_in_discovery() {
 
     let plain = verb("pv/plain:fn");
     assert!(plain.get("role").is_none(), "no produces, no role: {plain}");
+}
+
+/// restact#279: `role: "view"` compares `produces` by type and subtype, needs `kind=function`, and skips the reserved
+/// names. Natively registered verbs skip the deploy-time checks, so they reach discovery with any kind and name.
+#[tokio::test]
+async fn view_role_compares_type_and_subtype_and_needs_a_non_reserved_function() {
+    use crate::wasm_exec::VerbKind;
+    let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("build executor");
+    let handler: crate::wasm_exec::NativeHandler = std::sync::Arc::new(|_ctx| Ok(br#"{"type":"page"}"#.to_vec()));
+    let mixed = "Application/Vnd.Restact.UI+JSON; charset=utf-8";
+    for (route, kind, produces) in [
+        ("pv279:plainView", VerbKind::Function, crate::discovery::PRESENTATION_MEDIA_TYPE),
+        ("pv279:mixedView", VerbKind::Function, mixed),
+        ("pv279:actionView", VerbKind::Action, crate::discovery::PRESENTATION_MEDIA_TYPE),
+        ("pv279:onLoad", VerbKind::Function, crate::discovery::PRESENTATION_MEDIA_TYPE),
+        ("pv279:notUi", VerbKind::Function, "application/vnd.restact.ui+jsonx"),
+    ] {
+        let mut spec = crate::wasm_exec::NativeVerbSpec::new(kind, crate::policy::Policy::default_for("anonymous"));
+        spec.produces = Some(produces.to_string());
+        exec.register_native_verb(route, spec, handler.clone());
+    }
+    let st = mk_state(Arc::new(exec), None, Default::default());
+    let (s, body) = get(&st, "/.well-known/restact").await;
+    assert_eq!(s, StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let role = |route: &str| {
+        v["verbs"].as_array().unwrap().iter().find(|e| e["route"] == route).unwrap_or_else(|| panic!("{route} listed"))
+            ["verb"]["role"]
+            .clone()
+    };
+    assert_eq!(role("pv279:plainView"), "view");
+    assert_eq!(role("pv279:mixedView"), "view", "case and parameters do not change the type");
+    assert!(role("pv279:actionView").is_null(), "an action is never a view");
+    assert!(role("pv279:onLoad").is_null(), "a hook-reserved name is never a view");
+    assert!(role("pv279:notUi").is_null(), "another subtype is not the UI type");
 }
 
 #[tokio::test]

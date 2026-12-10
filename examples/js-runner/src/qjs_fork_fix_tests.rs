@@ -31,6 +31,7 @@ fn asyncify(body: &str) -> String {
 }
 
 fn run_script(script: &str) -> Result<(), String> {
+    let _probe = super::EngineProbe::enter();
     let (rt, _tripped, _refused) =
         new_runtime(MAX_INTERRUPT_TICKS, SCRIPT_HEAP_BYTES).map_err(|e| format!("{}: {}", e.code, e.message))?;
     if std::env::var_os(BIG_STACK).is_some() {

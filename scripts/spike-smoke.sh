@@ -1219,6 +1219,10 @@ check_body "discovery advertises caller-groups" "caller-groups" "$B/.well-known/
 # Presentation verbs (ADR-0056): the token, and a UI-producing function tagged role "view".
 check_body "discovery advertises presentation-verbs" "presentation-verbs" "$B/.well-known/restact"
 check_code "deploy pv:homeView (ui+json function)" 201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=pv:homeView&kind=function&produces=application%2Fvnd.restact.ui%2Bjson&$WALL"
+# restact#279: only a function may answer with the UI type, compared by type and subtype.
+check_code "deploy pv:actView (ui+json action) -> 400" 400 -X POST --data-binary @"$WC" "$B/v1/modules?verb=pv:actView&kind=action&produces=Application%2FVnd.Restact.UI%2BJSON%3B%20charset%3Dutf-8&$WALL"
+check_body "the ui+json action refusal names produces" '"detail":"produces names' -X POST --data-binary @"$WC" "$B/v1/modules?verb=pv:actView&kind=action&produces=application%2Fvnd.restact.ui%2Bjson&$WALL"
+check_code "the refused pv:actView is not deployed" 404 -X POST --data-binary x "$B/v1/pv:actView"
 # #977: the strict CSP covers EVERY verb output type; a script-capable non-HTML type is also forced to
 # download; text/html in any case stays inline. Same word-count component, different `produces`.
 CSP977="default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox"

@@ -128,7 +128,7 @@ Every check id maps to one document of the specification, except the few `restac
 | HTTP Verbs | Yes | Verb HTTP handlers: request access, status, headers, content type, the commit predicate, and webhook verification schemes. The webhook checks need a secrets mount and run only in their own leg. |
 | restactd's own behavior | A few | Four checks of reference-host behavior that no draft defines yet: admin reset, operations listing, and two event-subscription rules. |
 | Connectors | None | No check is defined by this draft. |
-| Presentation | None | No check is defined by this draft. |
+| Presentation | Yes | The view role in discovery (a function whose `produces` is the UI type by type and subtype, a reserved name excluded) and the refusal of an action that declares the UI type. |
 | MCP | None | The `restact mcp` bridge has its own black-box suites, which are not part of this runner. |
 
 The per-check table is `CHECK_DOCS` in [`conformance/src/checkdocs.rs`](../../conformance/src/checkdocs.rs); the runner prints each check's document and section next to its id.

@@ -252,6 +252,16 @@ async fn c1153_anonymous_gets_401_before_the_parameter_check_pin() {
     assert!(!r.text.contains("frobnicate"), "the 401 does not echo the unknown name: {}", r.text);
 }
 
+/// The same order when the typed extractor refuses the query (a number that is not one): still 401, no echo.
+#[tokio::test(flavor = "multi_thread")]
+async fn c1153_anonymous_gets_401_before_an_unreadable_parameter_is_read_pin() {
+    let st = auth_state(backends().remove(0).store.clone());
+    let route = format!("{}:probe", uniq("s1153"));
+    let r = deploy(&st, None, &format!("verb={route}&frobnicate=1&fuel=x")).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.text);
+    assert!(!r.text.contains("frobnicate"), "the 401 does not echo the unknown name: {}", r.text);
+}
+
 /// On an open host (no auth configured) the rule is the same.
 #[tokio::test(flavor = "multi_thread")]
 async fn c1153_open_host_refuses_too() {

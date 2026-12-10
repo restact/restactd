@@ -45,6 +45,7 @@ fn si_child() {
         println!("SI_RESULT={}", run_jobs(&script, heap, ticks));
         return;
     }
+    let _probe = super::EngineProbe::enter();
     let out = match run_mode(script.as_bytes(), b"", ticks, heap, false) {
         Ok(b) => format!("ok:{}", String::from_utf8_lossy(&b)),
         Err(e) => format!("error:{}:{}", e.code, e.message),

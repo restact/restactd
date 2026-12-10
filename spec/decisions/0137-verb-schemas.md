@@ -69,7 +69,7 @@ percent-encoded.
   take the key.
 - Invalid UTF-8 is refused, never replaced with U+FFFD.
 - An empty value means absent.
-- If a parameter repeats, the first one wins.
+- A repeated parameter is refused (amended 2026-12-09, below).
 
 **The bound.** 8192 bytes per schema after decoding (`MAX_VERB_SCHEMA_BYTES`, a constant). Even with
 every byte percent-encoded, both schemas plus a description stay under hyper's 65,534-byte request
@@ -115,7 +115,7 @@ the type the meta-schema gives it. Examples:
 This is the draft's SHOULD.
 
 **What the check leaves alone.**
-- Unknown keywords pass and are not walked. `format` is not asserted, and `pattern` is not compiled.
+- Unknown keywords pass. They are not walked as schemas, but the identifier rule scans their values (see the 2026-12-09 amendment, D2). `format` is not asserted, and `pattern` is not compiled.
 - `const`, `default`, `enum` and `examples` are data. They are not walked as schemas.
 
 **Why this profile.**
@@ -288,7 +288,7 @@ headers and a body, so its result is not the body alone.
 
 - **The token.** `verb-schemas` is unconditional, like `typed-values` and `verb-history`.
 - **No off-switch.** With no schemas declared, every document is byte-identical to today.
-- **An absent host ignores unknown query parameters.** So the clients gate before sending:
+- **A host without the token refuses the parameters as unrecognized** (the draft's rule; the 2026-12-09 amendment, D1). So the clients gate before sending:
   `restact deploy` exits 3, and the bridge refuses.
 - **No `501` case.** There is no capability to answer `501` for.
 - **Conformance.** `OPT/VERB-SCHEMAS-01` covers the round trip, the code-only preservation and the
@@ -382,7 +382,8 @@ headers and a body, so its result is not the body alone.
    only about 2–3 KiB of compact schema.
 5. **Schemas can lie, or drift from the code** (D3, D5's rollback).
 6. **Some positions are not inspected for reference-shaped strings:** `const`, `enum`, `default`,
-   `examples` and unknown keywords.
+   `examples` and unknown keywords. Unknown keywords are inspected for identifiers only (amended
+   2026-12-09).
 7. **The shape check is not the full meta-schema.** `format` is not asserted and `pattern` is not
    compiled.
 8. **The `x-restact-verb` copy in `/openapi.json` keeps unrelocated refs** inside an extension
@@ -401,3 +402,50 @@ headers and a body, so its result is not the body alone.
   [ADR-0136](0136-typed-property-values.md).
 - JSON Schema draft 2020-12 Core and Validation; RFC 6901; RFC 7493; MCP `Tool.inputSchema`/
   `outputSchema`.
+
+## Amendment (2026-12-09, restactd#2112, restact/restact#265): decoding, identifiers and `$ref` spelling
+
+The draft paragraph merged in restact/restact#282 tightens what a host refuses. Approved by Chris Byrd
+2026-12-09. `wit/` is unchanged.
+
+### D1 — A repeated schema parameter, and strict decoding of every parameter
+
+- `input_schema` or `output_schema` given more than once is `400 invalid-input` naming it. Names are
+  compared after decoding, so `input%5Fschema` repeats `input_schema`, and an empty value counts as a
+  repeat. This replaces "the first one wins".
+- Every reference-profile deploy parameter refuses a value that is not UTF-8 with `400 invalid-input`
+  naming it. The typed extractor decodes lossily, so `upload_module` checks every known parameter
+  strictly from the raw query first, and an extractor refusal (a number that is not one, no `verb`)
+  is answered as the same Problem Details after authentication, not as the extractor's plain text.
+  Before this, `kind=%FF` deployed an action and `lang=%FF` answered `415`.
+- An unrecognized deploy parameter is refused `400 invalid-input` naming it, and it is named before a
+  value problem such as a number that does not parse. This is the draft's rule, and restactd has
+  always advertised `verb-schemas`; a host built without the HTTP-handler or webhook switches refuses
+  their parameters the same way.
+- `serde_json` is built with `float_roundtrip` (restactd#2113). A schema number is parsed to the
+  binary64 its text names, so reflection is value-equal; without it a 17-digit number could come back
+  one ULP off. The conformance cell `OPT/VERB-SCHEMAS-03` holds the portable floor (an 8000-byte
+  target, a 4096-byte encoded schema, 32 levels, large numbers).
+
+### D2 — The identifier rule, earlier-draft keywords, and `$ref` spelling
+
+- **Identifier rule.** In an object in a schema position, a member that is neither a schema keyword nor
+  a data keyword (`const`, `default`, `enum`, `examples`) may not hold, at any depth within objects and
+  arrays, an object with a member named `$id`, `$anchor` or `$dynamicAnchor`. Inside such a value names
+  and keywords are not told apart, so `{"x-k":{"properties":{"$id":{}}}}` is refused too. A property
+  named `$id` under `properties` stays a name, and data keywords are never read. The refusal names the
+  pointer of the member.
+- **Earlier-draft keywords.** `definitions`, `dependencies`, `additionalItems`, `id`,
+  `$recursiveAnchor` and `$recursiveRef` in a schema position are refused, each message naming the
+  2020-12 spelling (`$defs`; `dependentSchemas` or `dependentRequired`; `items` after `prefixItems`).
+  As member names under `properties` or inside data keywords they stay data.
+- **`$ref` raw characters.** Only characters the RFC 3986 `fragment` rule allows may appear raw after
+  the `#`; anything else (a space, a quote, a second `#`, a non-ASCII character) is refused before
+  decoding and must be percent-encoded. This keeps every consumer reading the same bytes.
+- **`%2F` in a `$ref`.** `%2F`, in either case, anywhere in a `$ref` is refused. A `/` inside a member
+  name is written `~1`. A consumer that splits a pointer before decoding and one that decodes first
+  therefore reach the same schema.
+- **Non-schema values.** A value in a schema position that is neither an object nor a boolean, a
+  non-object `$defs`/`properties`/`patternProperties`/`dependentSchemas`, and a non-array or empty
+  `prefixItems`/`allOf`/`anyOf`/`oneOf` stay refused, so a `$ref` cannot reach a non-schema through
+  them.
