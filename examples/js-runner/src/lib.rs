@@ -57,6 +57,8 @@ mod internal_error_tests;
 #[cfg(test)]
 mod pending_jobs_tests;
 #[cfg(test)]
+mod promise_jobs_tests;
+#[cfg(test)]
 mod registry_hold_tests;
 #[cfg(test)]
 mod qjs_fork_fix_tests;
