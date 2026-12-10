@@ -17847,6 +17847,18 @@ static int js_compare_bigint(JSContext *ctx, OPCodeEnum op,
     return res;
 }
 
+/* The result of a comparison opcode while the script is stopping (a refused allocation, or the handler stopping a long string
+   comparison, which answers "different" and throws nothing): not pushed. The opcode throws the uncatchable error instead, so
+   no value a stopped comparison chose leaves the interpreter, whether a branch would poll or the script returns it to a
+   native, or to the embedder, that runs on (ADR-0179 D9). Out of line; the both-int fast path never gets here. */
+static no_inline int js_compare_stopped(JSContext *ctx, JSValue *sp)
+{
+    JS_ThrowInterrupted(ctx);
+    sp[-2] = JS_UNDEFINED;
+    sp[-1] = JS_UNDEFINED;
+    return -1;
+}
+
 static no_inline int js_relational_slow(JSContext *ctx, JSValue *sp,
                                         OPCodeEnum op)
 {
@@ -17982,6 +17994,8 @@ static no_inline int js_relational_slow(JSContext *ctx, JSValue *sp,
         }
     }
  done:
+    if (unlikely(ctx->rt->heap_refused))
+        return js_compare_stopped(ctx, sp);
     sp[-2] = js_bool(res);
     return 0;
  exception:
@@ -18120,6 +18134,8 @@ static no_inline __exception int js_eq_slow(JSContext *ctx, JSValue *sp,
         JS_FreeValue(ctx, op2);
     }
  done:
+    if (unlikely(ctx->rt->heap_refused))
+        return js_compare_stopped(ctx, sp);
     sp[-2] = js_bool(res ^ is_neq);
     return 0;
  exception:
@@ -18319,6 +18335,8 @@ static no_inline int js_strict_eq_slow(JSContext *ctx, JSValue *sp,
     res = js_strict_eq(ctx, sp[-2], sp[-1]);
     JS_FreeValue(ctx, sp[-2]);
     JS_FreeValue(ctx, sp[-1]);
+    if (unlikely(ctx->rt->heap_refused))
+        return js_compare_stopped(ctx, sp);
     sp[-2] = js_bool(res ^ is_neq);
     return 0;
 }
