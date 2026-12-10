@@ -1581,10 +1581,12 @@ static inline void js_debit_fixed_units(JSContext *ctx, int64_t units);
 #define JS_POLL_UNITS_SETLIKE       1 /* js_setlike_get_props, the opening of every Set method: its two property reads (a Set's own size is a field); s.isSubsetOf(t) that answers at once costs 770 to 820 fuel beyond the native call */
 #define JS_POLL_FUEL_ERROR_CTOR  1600 /* js_error_constructor apart from its backtrace: new Error('x') with Error.stackTraceLimit = 0 costs 3,615 fuel, new Error() 2,759 */
 #define JS_POLL_UNITS_APPEND         5 /* js_append_enumerate apart from its elements (the array iterator, its next and their release): [...e] of an empty array costs 2,734 fuel beyond [e], of a Set 2,722, of a string 2,816, f(...e) 4,902 */
-#define JS_POLL_UNITS_APPEND_SELF    2 /* the same when the operand is its own iterator, which allocates none (a generator, or a string, Map, Set, array or helper iterator): [...it] costs 1,002 fuel beyond [it] at the least */
+#define JS_POLL_UNITS_APPEND_SELF    2 /* the same when the iterator already existed, so none is allocated (the operand is a generator, or a string, Map, Set, array or helper iterator, or its [Symbol.iterator]() returns one): [...it] costs 1,002 fuel beyond [it] at the least, [...o] of an object that returns one 1,034 */
 #define JS_POLL_UNITS_COPY_PROPS     1 /* JS_CopyDataProperties of a source with a property, beside its name list (1) and its properties (1,100 each): ({...o}) of { a: 1 } costs 2,097 fuel beyond ({}), Object.assign({}, o) 1,956 beyond Object.assign({}); an empty source does less than a unit beyond its list */
 #define JS_POLL_UNITS_CONCAT_APPEND  1 /* a string + that appends the second operand in place at the end of an unshared string: (a + b) + b costs 668 fuel beyond a + b */
-#define JS_POLL_UNITS_CONCAT_BUILD   2 /* a flat string or a rope node built: a + b of two strings costs 1,121 fuel beyond a, with a wide string 1,093, '' + a 988, a rope of a long string and a short one 854 at the least */
+#define JS_POLL_UNITS_CONCAT_ROPE    1 /* a rope node built, with locals and literals for operands: '' + s costs 727 fuel beyond s, s + s 731, s + 'b' of a string over 8,192 characters 769, 'a' + s 773, `${s}` 780 */
+#define JS_POLL_UNITS_CONCAT_BUILD   2 /* a flat string built, beside the characters it copies: a + b of two one-character strings costs 950 fuel beyond a, with a wide one 927, 'a' + b 1,025, a + null 1,106 */
+#define JS_POLL_FUEL_CONCAT_COPY     1 /* and a byte of the flat string, charged after the copy in whole fixed units, so under it: 1.0 fuel a byte over 1,000 to 8,000 characters, wide or not (a mixed-width copy costs far more) */
 #define JS_POLL_UNITS_CONCAT_INT     1 /* an integer made a string first: k + '' costs 1,009 fuel beyond k, and k + a string of 10,000 characters 1,573, of which the rope is 854 at the least. An empty operand, null, a boolean or undefined builds nothing (a + '' costs 290, null + '' 446) and is charged nothing */
 #define JS_POLL_FUEL_COPY          1 /* bulk work: a byte moved, filled or zeroed by memmove, memset or calloc (fuel) */
 #define JS_POLL_FUEL_FLATTEN_WIDE  36 /* a character of a rope that flattens to wide text: 16 when every leaf is wide, 36 when one is 8-bit and widened */
@@ -6217,7 +6219,7 @@ static inline __attribute__((always_inline)) JSValue js_concat_rope(JSContext *c
 {
     JSValue ret = js_new_string_rope(ctx, op1, op2);
     if (charge)
-        js_debit_fixed_units(ctx, JS_POLL_UNITS_CONCAT_BUILD);
+        js_debit_fixed_units(ctx, JS_POLL_UNITS_CONCAT_ROPE);
     return ret;
 }
 
@@ -6246,9 +6248,8 @@ static JSValue JS_ConcatString1(JSContext *ctx, JSString *p1, JSString *p2)
 }
 
 /* flat string concatenation - op1 and op2 must be JS_TAG_STRING */
-/* `charge` is set by the string branch of js_add_slow alone: each path debits its own fixed work where it does it, so the path
-   that hands an operand back runs no code for it. It is a constant at each of the two instances of js_concat_string_impl, so
-   the other callers run the code they ran without it. */
+/* `charge` is set by js_add_slow alone, a constant at each instance of js_concat_string_impl, so the other callers run the
+   code they ran. Each path debits its own work after doing it, and the path that hands an operand back debits none. */
 static inline __attribute__((always_inline)) JSValue JS_ConcatString2(JSContext *ctx, JSValue op1, JSValue op2, bool charge)
 {
     JSValue ret;
@@ -6282,8 +6283,14 @@ static inline __attribute__((always_inline)) JSValue JS_ConcatString2(JSContext 
         return op1;
     }
     ret = JS_ConcatString1(ctx, p1, p2);
-    if (charge)
+    if (charge) {
         js_debit_fixed_units(ctx, JS_POLL_UNITS_CONCAT_BUILD);
+        if (likely(!JS_IsException(ret))) {
+            /* the copy is up to 8,192 characters, or the whole of a longer first operand beside a rope's short leaf */
+            p1 = JS_VALUE_GET_STRING(ret);
+            js_interrupt_debit(ctx, ((int64_t)p1->len << p1->is_wide_char) * JS_POLL_FUEL_CONCAT_COPY / JS_POLL_FUEL_PER_FIXED_UNIT);
+        }
+    }
     JS_FreeValue(ctx, op1);
     JS_FreeValue(ctx, op2);
     return ret;
@@ -19359,8 +19366,8 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
     enumobj = JS_GetIterator(ctx, sp[-1], false);
     if (JS_IsException(enumobj))
         return -1;
-    /* an operand that is its own iterator allocated none; sp[-1] is held by the stack, so no address is reused */
-    own_iterator = JS_VALUE_GET_TAG(sp[-1]) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(enumobj) == JS_VALUE_GET_OBJ(sp[-1]);
+    /* an iterator that already existed (the operand, or one its method returned) has a second holder and allocated none */
+    own_iterator = JS_REF_COUNT(JS_VALUE_GET_OBJ(enumobj)) > 1;
     method = JS_GetProperty(ctx, enumobj, JS_ATOM_next);
     if (JS_IsException(method)) {
         JS_FreeValue(ctx, enumobj);

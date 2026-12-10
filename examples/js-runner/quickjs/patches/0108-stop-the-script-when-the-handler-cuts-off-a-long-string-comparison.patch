@@ -35,7 +35,7 @@ License: MIT
 diff --git a/quickjs.c b/quickjs.c
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -2123,8 +2123,8 @@ static no_inline void *js_alloc_refused(JSRuntime *rt)
+@@ -2125,8 +2125,8 @@ static no_inline void *js_alloc_refused(JSRuntime *rt)
      return NULL;
  }
  
@@ -46,7 +46,7 @@ diff --git a/quickjs.c b/quickjs.c
  bool JS_HasHeapRefused(JSRuntime *rt)
  {
      return rt->heap_refused;
-@@ -2145,6 +2145,21 @@ void JS_ResetStopping(JSRuntime *rt)
+@@ -2147,6 +2147,21 @@ void JS_ResetStopping(JSRuntime *rt)
      }
  }
  
@@ -68,7 +68,7 @@ diff --git a/quickjs.c b/quickjs.c
  void *js_calloc_rt(JSRuntime *rt, size_t count, size_t size)
  {
      void *ptr;
-@@ -5804,12 +5819,38 @@ static inline int string_order_at(JSString *p1, JSString *p2, int x1, int x2, in
+@@ -5806,12 +5821,38 @@ static inline int string_order_at(JSString *p1, JSString *p2, int x1, int x2, in
      return common == len ? 0 : string_get(p1, x1 + common) - string_get(p2, x2 + common);
  }
  
@@ -110,7 +110,7 @@ diff --git a/quickjs.c b/quickjs.c
      return string_order_at(p1, p2, 0, 0, len, common);
  }
  
-@@ -5925,8 +5966,10 @@ static int js_string_rope_compare(JSContext *ctx, JSValueConst op1,
+@@ -5927,8 +5968,10 @@ static int js_string_rope_compare(JSContext *ctx, JSValueConst op1,
      while (len != 0) {
          l = min_uint32(p1->len - pos1, p2->len - pos2);
          l = min_uint32(l, len);
