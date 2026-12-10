@@ -282,9 +282,16 @@ fn hot_after_setup(name: &str, setup: &str, body: &str) {
 
 /// `hot_after_setup` with the ceiling given, for a cell that holds one stretch the engine copies in a single realloc (restactd#1578).
 fn hot_after_setup_under(name: &str, setup: &str, body: &str, ceiling: u64) {
+    hot_after_setup_at(name, setup, body, ceiling, FUEL, false);
+}
+
+/// `hot_after_setup_under` with the fuel limit given, for a loop whose work does not fit the default one, and with the option to
+/// require that the body called `log('cb')` (a run that got that far has reached the size its name states).
+fn hot_after_setup_at(name: &str, setup: &str, body: &str, ceiling: u64, fuel: u64, reached: bool) {
     let Some(sh) = shared() else { return };
-    let r = run(sh, &format!("function invoke(i){{ {WARMUP}{setup} log('hot'); {body} }}"), None);
+    let r = run_with_fuel(sh, &format!("function invoke(i){{ {WARMUP}{setup} log('hot'); {body} }}"), None, None, fuel);
     assert!(r.marker.is_some(), "{name}: the log('hot') marker never fired ({})", r.outcome);
+    assert!(!reached || r.callbacks >= 1, "{name}: the loop did not finish inside {fuel} fuel, so the size in its name was never reached");
     assert!(
         matches!(r.outcome, Outcome::OutOfFuel),
         "{name}: expected the script to run until the fuel safety net, got: {}",
@@ -331,6 +338,14 @@ macro_rules! hot_setup_residual_cases {
     )*};
 }
 
+/// The same cells with the fuel limit given and the loop required to finish (the body ends in `log('cb')`).
+macro_rules! hot_setup_fuel_cases {
+    ($($name:ident => $setup:expr, $body:expr, $fuel:expr, $reached:expr;)*) => {$(
+        #[test]
+        fn $name() { hot_after_setup_at(stringify!($name), $setup, $body, MAX_GAP_FUEL, $fuel, $reached); }
+    )*};
+}
+
 macro_rules! hot_setup_cases {
     ($($name:ident => $setup:expr, $body:expr;)*) => {$(
         #[test]
@@ -350,12 +365,26 @@ hot_setup_cases! {
 }
 
 // A string built one 600-character piece at a time is a rope that stays near its depth limit, so it is rebalanced again and again:
-// a pass walks every leaf, builds a new node for it and frees the old one. The bounded forms stop at 8,000, 30,000 and 100,000
-// leaves and then spin, so the stretch a rebalance of that many leaves leaves between two clock reads is measured.
+// a pass walks every leaf, builds a new node for it and frees the old one. The bounded forms stop at 8,000 and 30,000 appends
+// and then spin, so the stretch a rebalance of that many leaves leaves between two clock reads is measured. The pass walks
+// about n squared over 70 leaves in all, so 30,000 appends read some 13G fuel and the limits of those cells are raised to fit.
+hot_setup_fuel_cases! {
+    rope_rebalance_append_600_chars_30000_times => "var r = '', t = 'y'.repeat(600);", "for (var n = 0; n < 30000; n++) { r = r + t; } log('cb'); for (;;) {}", 20_000_000_000, true;
+    rope_rebalance_append_600_chars_unbounded_at_25g => "var r = '', t = 'y'.repeat(600);", "for (;;) { r = r + t; }", 25_000_000_000, false;
+}
+
+// A rope that shares its nodes (u + u) has far more leaves than nodes. A pass over it is polled and charged, and so is the free of
+// the nodes it built, which a debit cannot split: 2^16 leaves are 131K nodes, one stretch of 17M fuel at about 215 a node.
+hot_setup_cases! {
+    rope_rebalance_shared_16_doublings_result_dropped => "var t = 'y'.repeat(600), u = t; for (var k = 0; k < 16; k++) u = u + u;", "for (;;) { var v = u; for (var i = 0; i < 50; i++) v = v + t; v = ''; }";
+    rope_rebalance_shared_17_doublings_result_dropped => "var t = 'y'.repeat(600), u = t; for (var k = 0; k < 17; k++) u = u + u;", "for (;;) { var v = u; for (var i = 0; i < 50; i++) v = v + t; v = ''; }";
+    rope_rebalance_shared_three_results_dropped_together => "var t = 'y'.repeat(600), u = t; for (var k = 0; k < 16; k++) u = u + u; function f() { var x = u, y = u, z = u; for (var i = 0; i < 50; i++) { x = x + t; y = y + t; z = z + t; } }", "for (;;) { f(); }";
+    // A leaf of 9,000 characters costs 1,097 fuel to visit, so the debits alone would let the handler wait 10,000 leaves, 11M fuel.
+    rope_rebalance_shared_9000_char_leaves_result_dropped => "var t = 'y'.repeat(9000), u = t; for (var k = 0; k < 14; k++) u = u + u;", "for (;;) { var v = u; for (var i = 0; i < 50; i++) v = v + t; v = ''; }";
+}
+
 hot_setup_cases! {
     rope_rebalance_append_600_chars_8000_times => "var r = '', t = 'y'.repeat(600);", "for (var n = 0; n < 8000; n++) { r = r + t; } for (;;) {}";
-    rope_rebalance_append_600_chars_30000_times => "var r = '', t = 'y'.repeat(600);", "for (var n = 0; n < 30000; n++) { r = r + t; } for (;;) {}";
-    rope_rebalance_append_600_chars_100000_times => "var r = '', t = 'y'.repeat(600);", "for (var n = 0; n < 100000; n++) { r = r + t; } for (;;) {}";
     rope_rebalance_append_600_chars_unbounded => "var r = '', t = 'y'.repeat(600);", "for (;;) { r = r + t; }";
     rope_rebalance_compound_append_600_chars_unbounded => "var r = '', t = 'y'.repeat(600);", "for (;;) { r += t; }";
     rope_rebalance_compound_append_600_chars_30000_times => "var r = '', t = 'y'.repeat(600);", "for (var n = 0; n < 30000; n++) { r += t; } for (;;) {}";

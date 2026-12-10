@@ -387,6 +387,8 @@ struct JSRuntime {
     bool stack_overflowed; /* set by JS_ThrowStackOverflow, never cleared */
     bool heap_refused; /* set when an allocation is refused, never cleared: no script may run (see js_alloc_refused) */
     bool stopping; /* stack_overflowed || heap_refused: every poll reaches the handler (see js_stop_script) */
+    uint32_t rope_free_nodes; /* rope nodes freed since the last charge for them (see js_poll_rope_free) */
+    int contexts_freeing; /* JS_FreeContext calls running: a half-freed context is not handed to the handler */
     /* true if inside build_backtrace, to avoid recursing */
     bool in_build_stack_trace;
     /* true if inside JS_FreeRuntime */
@@ -1588,7 +1590,10 @@ static inline void js_debit_fixed_units(JSContext *ctx, int64_t units);
 #define JS_POLL_UNITS_CONCAT_BUILD   2 /* a flat string built, beside the characters it copies: a + b of two one-character strings costs 950 fuel beyond a, with a wide one 927, 'a' + b 1,025, a + null 1,106 */
 #define JS_POLL_FUEL_CONCAT_COPY     1 /* and a byte of the flat string, charged after the copy in whole fixed units, so under it: 1.0 fuel a byte over 1,000 to 8,000 characters, wide or not */
 #define JS_POLL_FUEL_CONCAT_WIDEN   15 /* and a character of an 8-bit operand that copy_str16 widens into a wide result, beside its two bytes: 17.0 fuel a character in all (1,000 to 8,000 characters + one wide, 8,192 + 512 wide, a wide string + 10 to 512 characters, 100,000 + a rope's wide leaf) */
-#define JS_POLL_UNITS_REBALANCE_LEAF 2 /* a leaf the rope rebalance visits, with the nodes it builds for it: 923 fuel measured over 4,096 to 131,072 leaves (972 at 1,024, 1,128 at 256) */
+#define JS_POLL_UNITS_REBALANCE_LEAF 1 /* a leaf the rope rebalance visits, with the nodes it builds for it: 706 fuel at the least (leaves of 1, 600 and 1 characters), 947 for 600, 1,111 for 9,000 */
+#define JS_POLL_REBALANCE_LEAVES  4096 /* and the rebalance gives the handler its turn this often whatever the debits say: 4.6M fuel at the dearest leaf, where the debits alone would wait 11M */
+#define JS_POLL_ROPE_FREE_NODES   1024 /* a rope node freed is 215 fuel; the free is charged in batches of this many nodes, */
+#define JS_POLL_ROPE_FREE_UNITS    512 /* this many units a batch (205K fuel, under the 220K it costs), and the handler is polled once they have used the tick up */
 #define JS_POLL_UNITS_CONCAT_INT     1 /* an integer made a string first: k + '' costs 1,009 fuel beyond k, and k + a string of 10,000 characters 1,573, of which the rope is 854 at the least. An empty operand, null, a boolean or undefined builds nothing (a + '' costs 290, null + '' 446) and is charged nothing */
 #define JS_POLL_FUEL_COPY          1 /* bulk work: a byte moved, filled or zeroed by memmove, memset or calloc (fuel) */
 #define JS_POLL_FUEL_FLATTEN_WIDE  36 /* a character of a rope that flattens to wide text: 16 when every leaf is wide, 36 when one is 8-bit and widened */
@@ -3376,6 +3381,7 @@ void JS_FreeContext(JSContext *ctx)
     if (--JS_REF_COUNT(ctx) > 0)
         return;
     assert(JS_REF_COUNT(ctx) == 0);
+    rt->contexts_freeing++;
 
 #ifdef ENABLE_DUMPS // JS_DUMP_ATOMS
     if (check_dump_flag(rt, JS_DUMP_ATOMS))
@@ -3445,6 +3451,7 @@ void JS_FreeContext(JSContext *ctx)
     list_del(&ctx->link);
     remove_gc_object(&ctx->header);
     js_free_rt(ctx->rt, ctx);
+    rt->contexts_freeing--;
 }
 
 JSRuntime *JS_GetRuntime(JSContext *ctx)
@@ -6086,7 +6093,7 @@ static const uint32_t rope_bucket_len[ROPE_N_BUCKETS] = {
 };
 
 static int js_rebalance_string_rope_rec(JSContext *ctx, JSValue *buckets,
-                                        JSValueConst val)
+                                        JSValueConst val, uint32_t *leaves)
 {
     if (JS_VALUE_GET_TAG(val) == JS_TAG_STRING) {
         JSString *p = JS_VALUE_GET_STRING(val);
@@ -6130,19 +6137,21 @@ static int js_rebalance_string_rope_rec(JSContext *ctx, JSValue *buckets,
             i++;
         }
         buckets[i] = a;
-        /* A rope that shares nodes (u + u) has far more leaves than nodes, and each visit builds nodes, so the pass is charged
-           per leaf and polls. A stop fails it as a refused allocation does: the caller frees the buckets, and the uncatchable
-           error passes out of the concatenation. */
+        /* A rope that shares nodes (u + u) has far more leaves than nodes, so the pass is charged and polled per leaf (ADR-0182
+           D3, D4). A stop fails it as a refused allocation does: the callers free the buckets and the uncatchable error passes out. */
         js_debit_fixed_units(ctx, JS_POLL_UNITS_REBALANCE_LEAF);
-        if (unlikely(ctx->interrupt_counter <= 0) && js_poll_leaf(ctx)) {
-            JS_ThrowInterrupted(ctx);
-            return -1;
+        if (unlikely(ctx->interrupt_counter <= 0 || ++*leaves >= JS_POLL_REBALANCE_LEAVES)) {
+            *leaves = 0;
+            if (js_poll_leaf(ctx)) {
+                JS_ThrowInterrupted(ctx);
+                return -1;
+            }
         }
     } else {
         JSStringRope *r = JS_VALUE_GET_STRING_ROPE(val);
-        if (js_rebalance_string_rope_rec(ctx, buckets, r->left))
+        if (js_rebalance_string_rope_rec(ctx, buckets, r->left, leaves))
             return -1;
-        if (js_rebalance_string_rope_rec(ctx, buckets, r->right))
+        if (js_rebalance_string_rope_rec(ctx, buckets, r->right, leaves))
             return -1;
     }
     return 0;
@@ -6154,11 +6163,12 @@ static int js_rebalance_string_rope_rec(JSContext *ctx, JSValue *buckets,
 static JSValue js_rebalance_string_rope(JSContext *ctx, JSValueConst rope)
 {
     JSValue buckets[ROPE_N_BUCKETS], a, b;
+    uint32_t leaves = 0;
     int i;
 
     for(i = 0; i < ROPE_N_BUCKETS; i++)
         buckets[i] = JS_NULL;
-    if (js_rebalance_string_rope_rec(ctx, buckets, rope))
+    if (js_rebalance_string_rope_rec(ctx, buckets, rope, &leaves))
         goto fail;
     a = JS_NULL;
     for(i = 0; i < ROPE_N_BUCKETS; i++) {
@@ -8012,6 +8022,22 @@ static void free_zero_refcount(JSRuntime *rt)
     rt->gc_phase = JS_GC_PHASE_NONE;
 }
 
+/* A rope that shares nodes (u + u) has far more nodes after a rebalance than before, and freeing them is one stretch no debit
+   can split. The free is charged by the batch, and when that has used the tick up the handler gets its turn (the free itself
+   runs on, as a free cannot stop part-way). No context is polled while one is being freed, or when none is live. */
+static no_inline void js_poll_rope_free(JSRuntime *rt)
+{
+    JSContext *ctx;
+
+    rt->rope_free_nodes = 0;
+    if (rt->contexts_freeing || list_empty(&rt->context_list))
+        return;
+    ctx = list_entry(rt->context_list.next, JSContext, link);
+    js_debit_fixed_units(ctx, JS_POLL_ROPE_FREE_UNITS);
+    if (ctx->interrupt_counter <= 0)
+        js_poll_leaf(ctx);
+}
+
 /* called with the ref_count of 'v' reaches zero. */
 static void js_free_value_rt(JSRuntime *rt, JSValue v)
 {
@@ -8040,6 +8066,8 @@ static void js_free_value_rt(JSRuntime *rt, JSValue v)
     case JS_TAG_STRING_ROPE:
         {
             JSStringRope *p = JS_VALUE_GET_STRING_ROPE(v);
+            if (unlikely(++rt->rope_free_nodes >= JS_POLL_ROPE_FREE_NODES))
+                js_poll_rope_free(rt);
             JS_FreeValueRT(rt, p->left);
             JS_FreeValueRT(rt, p->right);
             js_free_rt(rt, p);
