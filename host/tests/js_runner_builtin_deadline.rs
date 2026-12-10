@@ -912,7 +912,7 @@ fn the_reviver_victims_parse_under_the_tick_cap() {
     let Some(sh) = shared() else { return };
     for (name, victim) in [
         ("array text", r#"'[' + '1,'.repeat(1499) + '1]'"#),
-        ("object text", r#"(function () { var p = []; for (var i = 0; i < 1000; i++) p.push('"k' + i + '":1'); return '{' + p.join(',') + '}'; })()"#),
+        ("object text", r#"(function () { var p = []; for (var i = 0; i < 1000; i++) p[i] = '"k' + i + '":1'; return '{' + p.join(',') + '}'; })()"#),
     ] {
         let r = run_with_ticks(sh, &format!("var v = {victim}; function invoke(i){{ JSON.parse(v); return 'done'; }}"), None, Some(3));
         assert!(builder_ok(&r), "the {name} does not parse under the 3-tick cap: {}", r.answer);
@@ -2417,7 +2417,7 @@ hot_setup_cases! {
 // A reviver's hooks, as for every builtin that calls script: the interrupt error runs none, and the call answers cpu-budget.
 reentrancy_cases! {
     reentrancy_json_parse_reviver_over_array => r#"(function () { globalThis.rv = function (k, v) { if (k !== '') globalThis.h = this; return v; }; return '[' + '1,'.repeat(1499) + '1]'; })()"#, "h.length = 0", "JSON.parse(v, rv)";
-    reentrancy_json_parse_reviver_over_object => r#"(function () { globalThis.rv = function (k, v) { if (k !== '') globalThis.h = this; return v; }; var p = []; for (var i = 0; i < 1000; i++) p.push('"k' + i + '":1'); return '{' + p.join(',') + '}'; })()"#, "for (var q in h) delete h[q]", "JSON.parse(v, rv)";
+    reentrancy_json_parse_reviver_over_object => r#"(function () { globalThis.rv = function (k, v) { if (k !== '') globalThis.h = this; return v; }; var p = []; for (var i = 0; i < 1000; i++) p[i] = '"k' + i + '":1'; return '{' + p.join(',') + '}'; })()"#, "for (var q in h) delete h[q]", "JSON.parse(v, rv)";
 }
 
 // JSON.stringify's quoting is charged by the character, and a long output is made room for once. The strings are built before the
