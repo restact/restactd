@@ -27,7 +27,9 @@
 //!   `child_engine(parallel: bool) -> anyhow::Result<Engine>`; `uncounted_mapping(maps: &str) -> Option<String>`.
 //! - the probe: `ProbeMode { Loose, Tight }`, `probe(exe: &Path, ProbeMode) -> Result<ProbeReport, ProbeError>`,
 //!   `ProbeReport` (`Default`; `reserve_ok`, `main_thread_ok`, `second_thread_ok: bool`, `dumpable: u8`,
-//!   `oom_score_adj: i32`, `rlimit_core: u64`, `baseline_kib: u64`, `fingerprint: Option<Fingerprint>`),
+//!   `oom_score_adj: i32`, `rlimit_core: u64`, `baseline_kib: u64`, `fingerprint: Option<Fingerprint>`, `reserve_growth_kib`,
+//!   `main_thread_growth_kib`, `second_thread_growth_kib: u64`, `second_thread_spawn_failed`, `measurement_unavailable: bool`,
+//!   `second_thread_spawn_errno: i32`), and `PROBE_PROVEN_KIB`, the growth that proves one allocation was made,
 //!   `ProbeError::NoAnswer(String)`.
 //!
 //! `crate::compile_cache::load_component_with(&CompileMode, Option<&CompileCache>, &Engine, &[u8]) ->
@@ -35,8 +37,8 @@
 //!
 //! `crate::boot::decide_compile_probe(loose: Result<ProbeReport, ProbeError>, tight: Result<ProbeReport,
 //! ProbeError>, allow_unenforced: bool, platform: Platform, parent: &Fingerprint) -> ProbeDecision`, with
-//! `Platform { Linux, MacOs }`, `ProbeCheck { NotEnforced, CouldNotCommit, Fingerprint, NoAnswer }` (`Display`:
-//! "not enforced", "could not commit", "fingerprint", "no answer") and `ProbeDecision { Boot { note: Option<String> },
+//! `Platform { Linux, MacOs }`, `ProbeCheck { NotEnforced, CouldNotCommit, Fingerprint, NoAnswer, BrokenProbe }` (`Display`:
+//! "not enforced", "could not commit", "fingerprint", "no answer", "broken probe") and `ProbeDecision { Boot { note: Option<String> },
 //! BootUnenforced { check, warning: String, boot_line: String }, Refuse { check, text: String } }`.
 //!
 //! Run with `cargo test -p restactd --lib compile_child`.
@@ -61,7 +63,7 @@ use crate::boot::{decide_compile_probe, Platform, ProbeCheck, ProbeDecision};
 use crate::compile_cache::{load_component_with, CompileCache, CompileCacheConfig};
 use crate::compile_child::{
     classify, drive, uncounted_mapping, write_ok_header, ChildConfig, Class, CompileFailure, CompileMode, DriveOptions,
-    FrameState, KillReason, ProbeError, ProbeReport, Refusal,
+    parse_vm_data_kib, FrameState, KillReason, ProbeError, ProbeReport, Refusal, PROBE_PROVEN_KIB,
 };
 use crate::store::MemStore;
 use crate::wasm_exec::{CompileLimits, WasmtimeExecutor};
@@ -631,6 +633,32 @@ fn compile_child_a_compile_past_the_cpu_limit_is_classed_cpu() {
 
 // -------------------------------------------------------------------- U7: probe
 
+#[test]
+fn compile_child_vm_data_parser_reads_the_line_whatever_bytes_the_name_holds() {
+    let mut status = b"Name:\t\xff\xfe\x80child\nUmask:\t0022\nVmData:\t  123456 kB\nVmStk:\t132 kB\n".to_vec();
+    assert_eq!(parse_vm_data_kib(&status), Some(123_456));
+    // The line is found wherever it sits, and the last line may be the one.
+    status = b"Name:\tx\nVmData:\t7 kB\n".to_vec();
+    assert_eq!(parse_vm_data_kib(&status), Some(7));
+}
+
+#[test]
+fn compile_child_vm_data_parser_ignores_an_unterminated_last_line() {
+    // A read that stopped mid-number must not yield the digits it holds.
+    assert_eq!(parse_vm_data_kib(b"Name:\tx\nVmData:\t12"), None);
+    assert_eq!(parse_vm_data_kib(b"Name:\tx\nVmData:\t12 kB"), None);
+    assert_eq!(parse_vm_data_kib(b"Name:\tx\nVmData:\t12 kB\nVmSt"), Some(12));
+    assert_eq!(parse_vm_data_kib(b""), None);
+}
+
+#[test]
+fn compile_child_vm_data_parser_refuses_a_missing_or_malformed_figure() {
+    assert_eq!(parse_vm_data_kib(b"Name:\tx\nVmStk:\t132 kB\n"), None);
+    assert_eq!(parse_vm_data_kib(b"VmData:\t kB\n"), None);
+    assert_eq!(parse_vm_data_kib(b"VmData:\t12x kB\n"), None);
+    assert_eq!(parse_vm_data_kib(b"VmData:\t99999999999999999999999 kB\n"), None);
+}
+
 #[cfg(target_os = "linux")]
 mod probe_real_child {
     use super::*;
@@ -649,6 +677,37 @@ mod probe_real_child {
         assert_eq!(r.rlimit_core, 1, "{r:?}");
         assert!(r.baseline_kib > 0, "{r:?}");
         assert_eq!(r.fingerprint, Some(Fingerprint::of(&parent_engine())), "the real binary's child engine matches the parent's");
+    }
+
+    /// The probe proves each allocation by VmData growth, so an allocation the optimizer deleted
+    /// reports none; a loose child that was granted 512 MiB grows by what it asked.
+    #[test]
+    fn compile_child_loose_probe_reports_vmdata_growth_for_every_allocation_it_made() {
+        let r = probe(&child_exe(), ProbeMode::Loose).expect("the loose probe answers");
+        assert!(!r.measurement_unavailable && !r.second_thread_spawn_failed, "{r:?}");
+        for (what, grew) in [
+            ("reserve", r.reserve_growth_kib),
+            ("main thread chunks", r.main_thread_growth_kib),
+            ("second thread chunks", r.second_thread_growth_kib),
+        ] {
+            assert!(grew >= PROBE_PROVEN_KIB, "{what} grew VmData by {grew} KiB, the proof is {PROBE_PROVEN_KIB}: {r:?}");
+        }
+    }
+
+    /// The tight child measured (VmData readable, second thread started), so its refusals are real answers
+    /// and not a blind probe. What it allocated before the refusal stays inside the tight margin.
+    #[test]
+    fn compile_child_tight_probe_measured_and_grew_only_within_its_margin() {
+        const TIGHT_MARGIN_KIB: u64 = 64 * 1024;
+        let r = probe(&child_exe(), ProbeMode::Tight).expect("the tight probe answers");
+        assert!(!r.measurement_unavailable && !r.second_thread_spawn_failed, "{r:?}");
+        for (what, grew) in [
+            ("reserve", r.reserve_growth_kib),
+            ("main thread chunks", r.main_thread_growth_kib),
+            ("second thread chunks", r.second_thread_growth_kib),
+        ] {
+            assert!(grew < TIGHT_MARGIN_KIB, "{what} grew VmData by {grew} KiB under the tight limit: {r:?}");
+        }
     }
 
     #[test]
@@ -683,6 +742,53 @@ mod probe_real_child {
         assert_eq!(r.dumpable, 0, "{r:?}");
     }
 
+    /// A wrapper that hands the probe child a debug test seam: the child clears its environment, so only a
+    /// script can set one. A subprocess writes it (see the core-limit test above).
+    #[cfg(debug_assertions)]
+    fn seamed_child(dir: &Path, seam: &str) -> PathBuf {
+        let wrapper = dir.join("seamed-child.sh");
+        let made = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("printf '#!/bin/sh\\nRESTACT_TEST_COMPILE_CHILD=%s\\nexport RESTACT_TEST_COMPILE_CHILD\\nexec %s \"$@\"\\n' \"$3\" \"$2\" > \"$1\" && chmod 755 \"$1\"")
+            .arg("sh")
+            .arg(&wrapper)
+            .arg(child_exe())
+            .arg(seam)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        wrapper
+    }
+
+    /// The flag crosses the wire: a child that cannot read VmData says so, and its allocations still ran.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn compile_child_probe_reports_an_unreadable_vmdata_on_the_wire() {
+        let tmp = tempfile::tempdir().unwrap();
+        let r = probe(&seamed_child(tmp.path(), "probe-no-measure"), ProbeMode::Loose).expect("the child answers");
+        assert!(r.measurement_unavailable, "{r:?}");
+        assert!(r.reserve_ok && r.main_thread_ok && r.second_thread_ok, "the allocations themselves still ran: {r:?}");
+        assert_eq!((r.reserve_growth_kib, r.main_thread_growth_kib, r.second_thread_growth_kib), (0, 0, 0), "{r:?}");
+    }
+
+    /// The errno crosses the wire: a second thread whose spawn failed reports it, and is never "ok".
+    #[cfg(debug_assertions)]
+    #[test]
+    fn compile_child_probe_reports_a_refused_thread_spawn_with_its_errno_on_the_wire() {
+        let tmp = tempfile::tempdir().unwrap();
+        let r = probe(&seamed_child(tmp.path(), "probe-spawn-fail"), ProbeMode::Loose).expect("the child answers");
+        assert!(r.second_thread_spawn_failed && !r.second_thread_ok, "{r:?}");
+        assert_eq!(r.second_thread_spawn_errno, 11, "{r:?}");
+        assert!(!r.measurement_unavailable, "{r:?}");
+    }
+
+    /// A healthy child reports neither.
+    #[test]
+    fn compile_child_probe_of_a_healthy_child_reports_no_platform_fault() {
+        let r = probe(&child_exe(), ProbeMode::Loose).expect("the child answers");
+        assert!(!r.measurement_unavailable && !r.second_thread_spawn_failed && r.second_thread_spawn_errno == 0, "{r:?}");
+    }
+
     /// A binary that cannot be re-executed as the child fails here, not at the first deploy.
     #[test]
     fn compile_child_probe_of_a_binary_that_is_not_the_child_has_no_answer() {
@@ -703,6 +809,9 @@ fn pass_loose(fp: &Fingerprint) -> ProbeReport {
         rlimit_core: 1,
         baseline_kib: 40_000,
         fingerprint: Some(*fp),
+        reserve_growth_kib: PROBE_PROVEN_KIB,
+        main_thread_growth_kib: PROBE_PROVEN_KIB,
+        second_thread_growth_kib: PROBE_PROVEN_KIB,
         ..ProbeReport::default()
     }
 }
@@ -712,7 +821,15 @@ fn pass_tight() -> ProbeReport {
 }
 
 fn tight_allocated() -> ProbeReport {
-    ProbeReport { reserve_ok: true, main_thread_ok: true, second_thread_ok: true, ..pass_tight() }
+    ProbeReport {
+        reserve_ok: true,
+        main_thread_ok: true,
+        second_thread_ok: true,
+        reserve_growth_kib: PROBE_PROVEN_KIB,
+        main_thread_growth_kib: PROBE_PROVEN_KIB,
+        second_thread_growth_kib: PROBE_PROVEN_KIB,
+        ..pass_tight()
+    }
 }
 
 fn other_fp() -> Fingerprint {
@@ -737,6 +854,163 @@ fn compile_child_probe_check_names_are_the_documented_words() {
     assert_eq!(ProbeCheck::CouldNotCommit.to_string(), "could not commit");
     assert_eq!(ProbeCheck::Fingerprint.to_string(), "fingerprint");
     assert_eq!(ProbeCheck::NoAnswer.to_string(), "no answer");
+    assert_eq!(ProbeCheck::BrokenProbe.to_string(), "broken probe");
+}
+
+/// A success the probe cannot prove (VmData did not grow) is evidence that can't be trusted, so it is
+/// never "not enforced" and no override covers it (ADR-0164).
+#[test]
+fn compile_child_a_tight_success_without_vmdata_growth_is_a_broken_probe_the_override_never_covers() {
+    type Unprove = fn(&mut ProbeReport);
+    let unproven: [(&str, Unprove); 3] = [
+        ("reserve", |r| {
+            r.reserve_ok = true;
+            r.reserve_growth_kib = 0;
+        }),
+        ("main thread", |r| {
+            r.main_thread_ok = true;
+            r.main_thread_growth_kib = 0;
+        }),
+        ("second thread", |r| {
+            r.second_thread_ok = true;
+            r.second_thread_growth_kib = 0;
+        }),
+    ];
+    for (what, set) in unproven {
+        let mut tight = pass_tight();
+        set(&mut tight);
+        for allow in [false, true] {
+            match decide(Ok(pass_loose(&fp())), Ok(tight.clone()), allow, Platform::Linux) {
+                ProbeDecision::Refuse { check, text } => {
+                    assert_eq!(check, ProbeCheck::BrokenProbe, "{what}, allow={allow}");
+                    assert!(text.contains("broken probe"), "{text}");
+                    if allow {
+                        assert!(text.contains(VAR) && text.contains("does not cover"), "{text}");
+                    }
+                }
+                other => panic!("{what}, allow={allow}: expected a refusal, got {other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn compile_child_a_loose_success_without_vmdata_growth_is_a_broken_probe_not_a_pass() {
+    let unproven: [fn(&mut ProbeReport); 3] = [
+        |r| r.reserve_growth_kib = 0,
+        |r| r.main_thread_growth_kib = 0,
+        |r| r.second_thread_growth_kib = 0,
+    ];
+    for (i, set) in unproven.into_iter().enumerate() {
+        let mut loose = pass_loose(&fp());
+        set(&mut loose);
+        for allow in [false, true] {
+            match decide(Ok(loose.clone()), Ok(pass_tight()), allow, Platform::Linux) {
+                ProbeDecision::Refuse { check, .. } => assert_eq!(check, ProbeCheck::BrokenProbe, "case {i}, allow={allow}"),
+                other => panic!("case {i}, allow={allow}: a claim of commit with no growth must refuse, got {other:?}"),
+            }
+        }
+    }
+}
+
+/// A second thread that never started proves nothing: its `false` must not read as "the ceiling
+/// refused it". The probe reports the failed spawn as its own condition and boot refuses.
+#[test]
+fn compile_child_a_second_thread_that_failed_to_spawn_is_a_broken_probe_never_enforced() {
+    let spawn_failed = |mut r: ProbeReport| {
+        r.second_thread_ok = false;
+        r.second_thread_growth_kib = 0;
+        r.second_thread_spawn_failed = true;
+        r
+    };
+    for allow in [false, true] {
+        match decide(Ok(pass_loose(&fp())), Ok(spawn_failed(pass_tight())), allow, Platform::Linux) {
+            ProbeDecision::Refuse { check, text } => {
+                assert_eq!(check, ProbeCheck::BrokenProbe, "tight, allow={allow}");
+                if allow {
+                    assert!(text.contains(VAR) && text.contains("does not cover"), "{text}");
+                }
+            }
+            other => panic!("tight, allow={allow}: a failed spawn must refuse, got {other:?}"),
+        }
+        match decide(Ok(spawn_failed(pass_loose(&fp()))), Ok(pass_tight()), allow, Platform::Linux) {
+            ProbeDecision::Refuse { check, .. } => assert_eq!(check, ProbeCheck::BrokenProbe, "loose, allow={allow}"),
+            other => panic!("loose, allow={allow}: a failed spawn must refuse, got {other:?}"),
+        }
+    }
+}
+
+/// The proof threshold is exact: one KiB under it is broken, the threshold itself is proven.
+#[test]
+fn compile_child_the_proof_threshold_is_exact() {
+    let mut loose = pass_loose(&fp());
+    loose.reserve_growth_kib = PROBE_PROVEN_KIB - 1;
+    match decide(Ok(loose), Ok(pass_tight()), false, Platform::Linux) {
+        ProbeDecision::Refuse { check, .. } => assert_eq!(check, ProbeCheck::BrokenProbe),
+        other => panic!("one KiB under the proof must refuse, got {other:?}"),
+    }
+    assert!(matches!(decide(Ok(pass_loose(&fp())), Ok(pass_tight()), false, Platform::Linux), ProbeDecision::Boot { .. }));
+}
+
+/// A child that could not read its own VmData measured nothing, so it proved nothing. The refusal says so,
+/// and no override covers it.
+#[test]
+fn compile_child_a_probe_that_could_not_measure_is_a_broken_probe_that_says_so() {
+    let unmeasured = |mut r: ProbeReport| {
+        r.measurement_unavailable = true;
+        r.reserve_growth_kib = 0;
+        r.main_thread_growth_kib = 0;
+        r.second_thread_growth_kib = 0;
+        r
+    };
+    for allow in [false, true] {
+        for loose_side in [true, false] {
+            let (l, t) = if loose_side {
+                (unmeasured(pass_loose(&fp())), pass_tight())
+            } else {
+                (pass_loose(&fp()), unmeasured(pass_tight()))
+            };
+            match decide(Ok(l), Ok(t), allow, Platform::Linux) {
+                ProbeDecision::Refuse { check, text } => {
+                    assert_eq!(check, ProbeCheck::BrokenProbe, "loose_side={loose_side}, allow={allow}");
+                    assert!(text.contains("could not read VmData"), "{text}");
+                    if allow {
+                        assert!(text.contains(VAR) && text.contains("does not cover"), "{text}");
+                    }
+                }
+                other => panic!("loose_side={loose_side}, allow={allow}: an unmeasured probe must refuse, got {other:?}"),
+            }
+        }
+    }
+}
+
+/// The refusal names the errno a refused thread spawn returned, so an operator sees the platform cause
+/// (EAGAIN from a thread or pid limit) and not only "broken".
+#[test]
+fn compile_child_a_failed_second_thread_spawn_names_its_errno() {
+    let mut tight = pass_tight();
+    tight.second_thread_spawn_failed = true;
+    tight.second_thread_spawn_errno = 11;
+    match decide(Ok(pass_loose(&fp())), Ok(tight), false, Platform::Linux) {
+        ProbeDecision::Refuse { check, text } => {
+            assert_eq!(check, ProbeCheck::BrokenProbe);
+            assert!(text.contains("second thread never started") && text.contains("os error 11"), "{text}");
+        }
+        other => panic!("got {other:?}"),
+    }
+}
+
+/// Proven results keep today's verdicts: the proof field must not turn a real "not enforced" into a pass.
+#[test]
+fn compile_child_proven_success_and_proven_failure_keep_their_verdicts() {
+    assert!(matches!(
+        decide(Ok(pass_loose(&fp())), Ok(tight_allocated()), false, Platform::Linux),
+        ProbeDecision::Refuse { check: ProbeCheck::NotEnforced, .. }
+    ));
+    assert!(matches!(
+        decide(Ok(pass_loose(&fp())), Ok(pass_tight()), false, Platform::Linux),
+        ProbeDecision::Boot { note: None }
+    ));
 }
 
 #[test]

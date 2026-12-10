@@ -73,7 +73,7 @@ fn check_outcome(ctx: &Context, script: &str) -> Result<(), String> {
 }
 
 /// In the parent: re-run this test in a child with core dumps off and turn a crash into a named failure.
-fn case_with_stack(test: &str, script: String, big_stack: bool) {
+pub(super) fn case_with_stack(test: &str, script: String, big_stack: bool) {
     if std::env::var_os(CHILD).is_some() {
         if let Err(e) = run_script(&script) {
             panic!("{e}");

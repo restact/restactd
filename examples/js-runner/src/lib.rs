@@ -63,6 +63,8 @@ mod finalization_registry_tests;
 #[cfg(test)]
 mod qjs_fork_fix_tests;
 #[cfg(test)]
+mod rope_compare_tests;
+#[cfg(test)]
 mod rebase_regression_tests;
 #[cfg(test)]
 mod refusal_backstop_tests;

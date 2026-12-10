@@ -10134,6 +10134,20 @@ async fn granted_memory_above_pool_slot_is_usable() {
     assert_eq!(body, (200usize * 1024 * 1024).to_string());
 }
 
+/// The guest's allocation is only proven if it costs what it should: zeroing 200 MiB is ~200M fuel
+/// (see above), so a budget well under that must refuse. An allocation the optimizer deleted from
+/// the demo guest would sail through here and fail this test, instead of passing the one above vacuously.
+#[tokio::test]
+async fn granted_memory_grow_really_allocates_it_costs_the_fuel_of_zeroing() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=mem:cost&mem_mb=256&fuel=50000000", &demo).await;
+
+    let (s, body) = post(&st, "/v1/mem:cost", b"grow 200").await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "zeroing 200 MiB must exhaust 50M fuel: {body}");
+    assert!(body.contains("cpu-budget"), "{body}");
+}
+
 #[tokio::test]
 async fn async_operation_surfaces_verb_error() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
