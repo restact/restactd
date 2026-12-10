@@ -1,0 +1,585 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: restactd maintainers <noreply@stackumi.invalid>
+Date: Wed, 9 Dec 2026 18:00:00 -0600
+Subject: [PATCH] Charge and poll the base64 and hex encoders and decoders in windows
+
+Uint8Array.prototype.toBase64 and toHex, btoa, atob, Uint8Array.fromBase64 and fromHex, and setFromBase64 and setFromHex each
+encode or decode a whole buffer or string in one loop that neither charged nor polled: toBase64 and toHex of a 1 MiB array read
+781.7M fuel between two reads of the clock in the builtin sweep, and atob of a 1M-character string 21.7M (the ceiling is 10M;
+restactd#2046, ADR-0182 D3). Each loop now runs over windows of 3,072 bytes or characters: the inner loop is the old one with the
+window's end as its bound, so it tests no extra counter, and between two windows the work is charged and the handler polled. What
+is left when the call returns, under a window, is charged by a debit. When the handler stops the script the partial string or
+buffer is freed and the call returns an exception. The encoders run on whole groups (3,072 is a multiple of 3 and of 2), so their
+output is unchanged; a decoder's windows only bound its loops, so its result and its errors are unchanged.
+
+Each rate is at or under the least fuel measured for its work, as the marginal fuel of a call on wasm32-wasip2 (the cost
+harness's method: the fuel of 100 calls minus 50 in a loop, less a control, per byte or character between inputs of 4,096 and
+40,960):
+ - toBase64 26.7 a byte read, btoa 26.7 a character: 26 fuel. toHex 33.0 a byte: 32 fuel.
+ - atob first checks a one-byte string for a character over 0x7F, 14.0 a character (an input that fails on its last character):
+   13 fuel; or copies a two-byte string, 22.0 a character: 21 fuel. Its decoder then reads whitespace at 21.0 a character (35.0
+   in all, less the check) and a digit at 50.0, 29 more, which is 38.7 a byte written: 20 fuel a character read and 38 a byte
+   written.
+ - fromBase64 and setFromBase64 read their argument through JS_ToCStringLen first, 16.2 a character on its own (setFromHex into a
+   16-byte array, which decodes 32 characters, costs 16.0 a character of its argument). Past that copy, whitespace costs 19.8 a
+   character: 17 fuel; the four-character path, whose every character is a digit, 29.3: 26 fuel; and a character the decoder
+   takes one at a time (after whitespace or padding; past the copy ' QUJD...' costs 133.6 a character and 'QUJD ...' 110.8, 81 of
+   them charged) another 64 fuel, charged for each 1,024 when they are done.
+ - fromHex and setFromHex past the same copy: 43.3 a character of 'ab': 42 fuel.
+A decoder that stops at an invalid character is charged for what it read, not for the rest of its input.
+
+diff --git a/quickjs.c b/quickjs.c
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -68752,6 +68752,66 @@
+     ['-']=K_VAL,['_']=K_VAL,
+ };
+ 
++/* The encoders and decoders below copy a whole string or buffer in one call, so a long one is charged and polled in chunks
++   (restactd#2046): each chunk is charged after it is done, at or under the least fuel measured for its work on the wasm build,
++   and the last part, under a chunk, is charged when the call returns. Fuel a byte encoded, or a character decoded: */
++#define JS_POLL_FUEL_B64_ENC  26 /* toBase64 and btoa, a byte read: 26.7 measured */
++#define JS_POLL_FUEL_HEX_ENC  32 /* toHex, a byte read: 33.0 measured */
++#define JS_POLL_FUEL_ATOB_SCAN 13 /* atob's check of a one-byte string for a character over 0x7F, a character: 14.0 measured */
++#define JS_POLL_FUEL_ATOB_WIDE 21 /* atob's copy of a two-byte string, a character: 22.0 measured */
++#define JS_POLL_FUEL_ATOB     20 /* atob's decoder, a character read: 21.0 measured for whitespace */
++#define JS_POLL_FUEL_ATOB_BYTE 38 /* atob's decoder, a byte written, beyond its characters: a digit costs 50.0, 29 more than whitespace, 38.7 a byte */
++#define JS_POLL_FUEL_B64_DEC  17 /* fromBase64 and setFromBase64, a character read past the C-string copy (16.2): 19.8 for whitespace */
++#define JS_POLL_FUEL_B64_FAST 26 /* the same, a character of the four-character path (every one a digit): 29.3 measured */
++#define JS_POLL_FUEL_B64_SLOW 64 /* the same, a character taken one at a time (after whitespace or padding), beyond its read */
++#define JS_POLL_B64_SLOW_CHUNK 1024 /* characters taken one at a time between two polls */
++#define JS_POLL_FUEL_HEX_DEC  42 /* fromHex and setFromHex, a character read past the C-string copy: 43.3 measured */
++#define JS_POLL_CODEC_CHUNK 3072 /* bytes or characters between two polls: a multiple of 3 and of 2 */
++
++/* A decoder reads its input in windows of at most JS_POLL_CODEC_CHUNK characters, so its inner loops test no counter. Between two
++   windows it charges the characters read since its last poll and polls, once a chunk has been read; -1 if the handler stops the
++   script. What is left is charged when the decoder returns (js_codec_debit_rest). */
++static inline __exception int js_codec_poll(JSContext *ctx, size_t *p_polled, size_t pos, int fuel)
++{
++    if (likely(pos - *p_polled < JS_POLL_CODEC_CHUNK))
++        return 0;
++    int64_t units = (int64_t)(pos - *p_polled) * fuel / JS_POLL_FUEL_PER_FIXED_UNIT;
++    *p_polled = pos;
++    return js_poll_interrupts_n(ctx, units);
++}
++
++static inline size_t js_codec_window_end(size_t pos, size_t len)
++{
++    return len - pos > JS_POLL_CODEC_CHUNK ? pos + JS_POLL_CODEC_CHUNK : len;
++}
++
++static inline void js_codec_debit_rest(JSContext *ctx, size_t polled, size_t pos, int fuel)
++{
++    if (pos > polled)
++        js_interrupt_debit(ctx, (int64_t)(pos - polled) * fuel / JS_POLL_FUEL_PER_FIXED_UNIT);
++}
++
++static size_t b64_encode(const uint8_t *src, size_t len, char *dst,
++                         const unsigned char *alpha);
++
++/* b64_encode in chunks of JS_POLL_CODEC_CHUNK bytes, each charged and polled after it is written; -1 if the handler stops the
++   script, with the output left unfinished for the caller to free. */
++static __exception int b64_encode_polled(JSContext *ctx, const uint8_t *src, size_t len, char *dst,
++                                         const unsigned char *alpha, size_t *p_written)
++{
++    size_t i = 0, j = 0;
++    while (len - i > JS_POLL_CODEC_CHUNK) {
++        j += b64_encode(src + i, JS_POLL_CODEC_CHUNK, dst + j, alpha);
++        i += JS_POLL_CODEC_CHUNK;
++        if (js_poll_interrupts_n(ctx, (int64_t)JS_POLL_CODEC_CHUNK * JS_POLL_FUEL_B64_ENC / JS_POLL_FUEL_PER_FIXED_UNIT))
++            return -1;
++    }
++    j += b64_encode(src + i, len - i, dst + j, alpha);
++    js_codec_debit_rest(ctx, i, len, JS_POLL_FUEL_B64_ENC);
++    *p_written = j;
++    return 0;
++}
++
+ static size_t b64_encode(const uint8_t *src, size_t len, char *dst,
+                          const unsigned char *alpha)
+ {
+@@ -68785,31 +68845,44 @@
+ 
+ /* Implements https://infra.spec.whatwg.org/#forgiving-base64-decode */
+ static size_t
+-b64_decode(const char *src, size_t len, uint8_t *dst, int *err)
++b64_decode(JSContext *ctx, const char *src, size_t len, uint8_t *dst, int *err)
+ {
+-    size_t i, j;
++    size_t i, j, end, polled, polled_j;
+     uint32_t acc;
+     int seen, pad;
+     unsigned ch;
+ 
+     acc = 0;
+     seen = 0;
+-    for (i = 0, j = 0; i < len; i++) {
+-        ch = (unsigned char)src[i];
+-        if ((b64_flags[ch] & K_WS))
+-            continue;
+-        if (!(b64_flags[ch] & K_VAL))
+-            break;
+-        acc = (acc << 6) | b64_val[ch];
+-        seen++;
+-        if (seen == 4) {
+-            dst[j++] = (acc >> 16) & 0xFF;
+-            dst[j++] = (acc >> 8) & 0xFF;
+-            dst[j++] = acc & 0xFF;
+-            seen = 0;
+-            acc = 0;
++    polled = 0;
++    polled_j = 0;
++    for (i = 0, j = 0; i < len; ) {
++        if (i - polled >= JS_POLL_CODEC_CHUNK) {
++            int64_t units = ((int64_t)(i - polled) * JS_POLL_FUEL_ATOB + (int64_t)(j - polled_j) * JS_POLL_FUEL_ATOB_BYTE) /
++                            JS_POLL_FUEL_PER_FIXED_UNIT;
++            polled = i;
++            polled_j = j;
++            if (js_poll_interrupts_n(ctx, units))
++                goto stopped;
++        }
++        for (end = js_codec_window_end(i, len); i < end; i++) {
++            ch = (unsigned char)src[i];
++            if ((b64_flags[ch] & K_WS))
++                continue;
++            if (!(b64_flags[ch] & K_VAL))
++                goto main_done;
++            acc = (acc << 6) | b64_val[ch];
++            seen++;
++            if (seen == 4) {
++                dst[j++] = (acc >> 16) & 0xFF;
++                dst[j++] = (acc >> 8) & 0xFF;
++                dst[j++] = acc & 0xFF;
++                seen = 0;
++                acc = 0;
++            }
+         }
+     }
++ main_done:
+ 
+     if (seen != 0) {
+         if (seen == 3) {
+@@ -68821,21 +68894,31 @@
+             *err = 1;
+             return 0;
+         }
+-        for (pad = 0; i < len; i++) {
+-            ch = (unsigned char)src[i];
+-            if (pad < 2 && ch == '=')
+-                pad++;
+-            else if (!(b64_flags[ch] & K_WS))
+-                break;
++        for (pad = 0; i < len; ) {
++            if (unlikely(js_codec_poll(ctx, &polled, i, JS_POLL_FUEL_ATOB)))
++                goto stopped;
++            for (end = js_codec_window_end(i, len); i < end; i++) {
++                ch = (unsigned char)src[i];
++                if (pad < 2 && ch == '=')
++                    pad++;
++                else if (!(b64_flags[ch] & K_WS))
++                    goto pad_done;
++            }
+         }
++    pad_done:
+         if (pad != 0 && seen + pad != 4) {
+             *err = 1;
+             return 0;
+         }
+     }
+ 
++    js_codec_debit_rest(ctx, polled, i, JS_POLL_FUEL_ATOB);
++    js_codec_debit_rest(ctx, polled_j, j, JS_POLL_FUEL_ATOB_BYTE);
+     *err = i < len;
+     return j;
++ stopped:
++    *err = -1;
++    return 0;
+ }
+ 
+ static JSValue js_btoa(JSContext *ctx, JSValueConst this_val,
+@@ -68889,7 +68972,10 @@
+         goto fail;
+ 
+     outp = str8(ostr);
+-    written = b64_encode(in8, len, (char *)outp, b64_enc);
++    if (b64_encode_polled(ctx, in8, len, (char *)outp, b64_enc, &written)) {
++        js_free_string(ctx->rt, ostr);
++        goto fail;
++    }
+     outp[written] = '\0';
+     ostr->len = out_len;
+     ret = JS_MKPTR(JS_TAG_STRING, ostr);
+@@ -68907,7 +68993,7 @@
+     uint8_t *tmp = NULL, *outp;
+     JSValue val, ret = JS_EXCEPTION;
+     JSString *s, *ostr;
+-    size_t slen, out_cap, out_len;
++    size_t slen, out_cap, out_len, polled;
+     int err;
+ 
+     val = JS_ToString(ctx, argv[0]);
+@@ -68917,29 +69003,40 @@
+     s = JS_VALUE_GET_STRING(val);
+     slen = (size_t)s->len;
+ 
++    polled = 0;
+     if (likely(!s->is_wide_char)) {
+         const uint8_t *p = (const uint8_t *)str8(s);
+-        for (size_t i = 0; i < slen; i++) {
+-            if (unlikely(p[i] & 0x80)) {
+-                JS_ThrowDOMException(ctx, "InvalidCharacterError",
+-                    "The string to be decoded is not correctly encoded");
++        for (size_t i = 0, end; i < slen; ) {
++            if (unlikely(js_codec_poll(ctx, &polled, i, JS_POLL_FUEL_ATOB_SCAN)))
+                 goto fail;
++            for (end = js_codec_window_end(i, slen); i < end; i++) {
++                if (unlikely(p[i] & 0x80)) {
++                    JS_ThrowDOMException(ctx, "InvalidCharacterError",
++                        "The string to be decoded is not correctly encoded");
++                    goto fail;
++                }
+             }
+         }
++        js_codec_debit_rest(ctx, polled, slen, JS_POLL_FUEL_ATOB_SCAN);
+         in = p;
+     } else {
+         const uint16_t *src = str16(s);
+         tmp = js_malloc(ctx, likely(slen) ? slen : 1);
+         if (unlikely(!tmp))
+             goto fail;
+-        for (size_t i = 0; i < slen; i++) {
+-            if (unlikely(src[i] > 0x7F)) {
+-                JS_ThrowDOMException(ctx, "InvalidCharacterError",
+-                    "The string to be decoded is not correctly encoded");
++        for (size_t i = 0, end; i < slen; ) {
++            if (unlikely(js_codec_poll(ctx, &polled, i, JS_POLL_FUEL_ATOB_WIDE)))
+                 goto fail;
++            for (end = js_codec_window_end(i, slen); i < end; i++) {
++                if (unlikely(src[i] > 0x7F)) {
++                    JS_ThrowDOMException(ctx, "InvalidCharacterError",
++                        "The string to be decoded is not correctly encoded");
++                    goto fail;
++                }
++                tmp[i] = (uint8_t)src[i];
+             }
+-            tmp[i] = (uint8_t)src[i];
+         }
++        js_codec_debit_rest(ctx, polled, slen, JS_POLL_FUEL_ATOB_WIDE);
+         in = tmp;
+     }
+ 
+@@ -68959,7 +69056,11 @@
+ 
+     outp = str8(ostr);
+     err = 0;
+-    out_len = b64_decode((const char *)in, slen, outp, &err);
++    out_len = b64_decode(ctx, (const char *)in, slen, outp, &err);
++    if (unlikely(err < 0)) {
++        js_free_string(ctx->rt, ostr);
++        goto fail;
++    }
+ 
+     if (unlikely(err)) {
+         js_free_string(ctx->rt, ostr);
+@@ -68997,12 +69098,21 @@
+ };
+ 
+ 
+-static size_t b64_skip_ws(const char *src, size_t len, size_t index,
+-                          const char *flags)
++/* Skip whitespace a window at a time, charging and polling between windows; on a stop, *p_err is -1. */
++static size_t b64_skip_ws(JSContext *ctx, size_t *p_polled, const char *src, size_t len, size_t index,
++                          const char *flags, int *p_err)
+ {
+-    while (index < len && (flags[(unsigned char)src[index]] & K_WS))
+-        index++;
+-    return index;
++    for (;;) {
++        size_t end = js_codec_window_end(index, len);
++        while (index < end && (flags[(unsigned char)src[index]] & K_WS))
++            index++;
++        if (index < end || end == len)
++            return index;
++        if (js_codec_poll(ctx, p_polled, index, JS_POLL_FUEL_B64_DEC)) {
++            *p_err = -1;
++            return index;
++        }
++    }
+ }
+ 
+ /* Implements the FromBase64 abstract operation.
+@@ -69013,7 +69123,8 @@
+    *p_read: set to number of input characters consumed
+    *p_err: set to 1 on error, 0 on success
+    Returns: number of bytes written to dst */
+-static size_t from_base64(const char *src, size_t src_len,
++static size_t from_base64(JSContext *ctx, size_t *p_polled,
++                          const char *src, size_t src_len,
+                           uint8_t *dst, size_t max_len,
+                           const char *flags, int last_chunk,
+                           size_t *p_read, int *p_err)
+@@ -69032,23 +69143,33 @@
+ 
+     /* Fast path: decode complete groups of 4 valid characters.
+        Breaks out on whitespace, padding, invalid chars, or capacity. */
+-    while (index + 4 <= src_len && written + 3 <= max_len) {
+-        uint8_t f = flags[(unsigned char)src[index]]
+-                  & flags[(unsigned char)src[index + 1]]
+-                  & flags[(unsigned char)src[index + 2]]
+-                  & flags[(unsigned char)src[index + 3]];
+-        if (!(f & K_VAL))
++    for (;;) {
++        size_t end = js_codec_window_end(index, src_len);
++        while (index + 4 <= end && written + 3 <= max_len) {
++            uint8_t f = flags[(unsigned char)src[index]]
++                      & flags[(unsigned char)src[index + 1]]
++                      & flags[(unsigned char)src[index + 2]]
++                      & flags[(unsigned char)src[index + 3]];
++            if (!(f & K_VAL))
++                goto fast_done;
++            uint32_t v = ((uint32_t)b64_val[(unsigned char)src[index]] << 18)
++                       | ((uint32_t)b64_val[(unsigned char)src[index + 1]] << 12)
++                       | ((uint32_t)b64_val[(unsigned char)src[index + 2]] << 6)
++                       | (uint32_t)b64_val[(unsigned char)src[index + 3]];
++            dst[written]     = (uint8_t)(v >> 16);
++            dst[written + 1] = (uint8_t)(v >> 8);
++            dst[written + 2] = (uint8_t)(v);
++            written += 3;
++            index += 4;
++        }
++        if (end == src_len || written + 3 > max_len)
+             break;
+-        uint32_t v = ((uint32_t)b64_val[(unsigned char)src[index]] << 18)
+-                   | ((uint32_t)b64_val[(unsigned char)src[index + 1]] << 12)
+-                   | ((uint32_t)b64_val[(unsigned char)src[index + 2]] << 6)
+-                   | (uint32_t)b64_val[(unsigned char)src[index + 3]];
+-        dst[written]     = (uint8_t)(v >> 16);
+-        dst[written + 1] = (uint8_t)(v >> 8);
+-        dst[written + 2] = (uint8_t)(v);
+-        written += 3;
+-        index += 4;
++        if (unlikely(js_codec_poll(ctx, p_polled, index, JS_POLL_FUEL_B64_FAST))) {
++            *p_err = -1;
++            return 0;
++        }
+     }
++ fast_done:
+     read = index;
+ 
+     if (written >= max_len) {
+@@ -69057,8 +69178,21 @@
+     }
+ 
+     /* Slow path: handle whitespace, padding, partial groups, capacity. */
+-    for (;;) {
+-        index = b64_skip_ws(src, src_len, index, flags);
++    for (int slow = 0;; ) {
++        if (unlikely(js_codec_poll(ctx, p_polled, index, JS_POLL_FUEL_B64_DEC))) {
++            *p_err = -1;
++            return 0;
++        }
++        if (unlikely(++slow == JS_POLL_B64_SLOW_CHUNK)) {
++            slow = 0;
++            if (js_poll_interrupts_n(ctx, JS_POLL_B64_SLOW_CHUNK * JS_POLL_FUEL_B64_SLOW / JS_POLL_FUEL_PER_FIXED_UNIT)) {
++                *p_err = -1;
++                return 0;
++            }
++        }
++        index = b64_skip_ws(ctx, p_polled, src, src_len, index, flags, p_err);
++        if (unlikely(*p_err < 0))
++            return 0;
+ 
+         if (index == src_len) {
+             if (seen > 0) {
+@@ -69088,7 +69222,9 @@
+                 *p_err = 1;
+                 return 0;
+             }
+-            index = b64_skip_ws(src, src_len, index, flags);
++            index = b64_skip_ws(ctx, p_polled, src, src_len, index, flags, p_err);
++        if (unlikely(*p_err < 0))
++            return 0;
+             if (seen == 2) {
+                 if (index == src_len) {
+                     if (last_chunk == B64_LAST_STOP_BEFORE_PARTIAL) {
+@@ -69100,7 +69236,9 @@
+                 }
+                 if (src[index] == '=') {
+                     index++;
+-                    index = b64_skip_ws(src, src_len, index, flags);
++                    index = b64_skip_ws(ctx, p_polled, src, src_len, index, flags, p_err);
++        if (unlikely(*p_err < 0))
++            return 0;
+                 } else {
+                     *p_err = 1;
+                     return 0;
+@@ -69188,7 +69326,8 @@
+ 
+ /* Decode hex string to bytes.
+    Returns bytes written. Sets *p_read to chars consumed, *p_err on error. */
+-static size_t u8a_hex_decode(const char *src, size_t src_len,
++static size_t u8a_hex_decode(JSContext *ctx, size_t *p_polled,
++                             const char *src, size_t src_len,
+                              uint8_t *dst, size_t max_len,
+                              size_t *p_read, int *p_err)
+ {
+@@ -69201,14 +69340,20 @@
+     }
+ 
+     while (i < src_len && written < max_len) {
+-        int hi = u8a_hex_nibble(src[i]);
+-        int lo = u8a_hex_nibble(src[i + 1]);
+-        if (hi < 0 || lo < 0) {
+-            *p_err = 1;
++        if (unlikely(js_codec_poll(ctx, p_polled, i, JS_POLL_FUEL_HEX_DEC))) {
++            *p_err = -1;
+             return 0;
+         }
+-        dst[written++] = (uint8_t)((hi << 4) | lo);
+-        i += 2;
++        /* src_len is even, and so is a window's end */
++        for (size_t end = js_codec_window_end(i, src_len); i < end && written < max_len; i += 2) {
++            int hi = u8a_hex_nibble(src[i]);
++            int lo = u8a_hex_nibble(src[i + 1]);
++            if (hi < 0 || lo < 0) {
++                *p_err = 1;
++                return 0;
++            }
++            dst[written++] = (uint8_t)((hi << 4) | lo);
++        }
+     }
+ 
+     *p_read = i;
+@@ -69385,8 +69530,10 @@
+         return JS_EXCEPTION;
+ 
+     dst = (char *)str8(ostr);
+-    written = b64_encode(data, len, dst,
+-                         alphabet == B64_ALPHABET_BASE64URL ? b64url_enc : b64_enc);
++    if (b64_encode_polled(ctx, data, len, dst, alphabet == B64_ALPHABET_BASE64URL ? b64url_enc : b64_enc, &written)) {
++        js_free_string(ctx->rt, ostr);
++        return JS_EXCEPTION;
++    }
+     if (omit_padding) {
+         while (written > 0 && dst[written - 1] == '=')
+             written--;
+@@ -69420,7 +69567,16 @@
+     if (!ostr)
+         return JS_EXCEPTION;
+ 
+-    u8a_hex_encode(data, len, (char *)str8(ostr));
++    for (size_t i = 0; i < len; i += JS_POLL_CODEC_CHUNK) {
++        size_t n = len - i < JS_POLL_CODEC_CHUNK ? len - i : JS_POLL_CODEC_CHUNK;
++        u8a_hex_encode(data + i, n, (char *)str8(ostr) + 2 * i);
++        if (n < JS_POLL_CODEC_CHUNK) {
++            js_codec_debit_rest(ctx, 0, n, JS_POLL_FUEL_HEX_ENC);
++        } else if (js_poll_interrupts_n(ctx, (int64_t)JS_POLL_CODEC_CHUNK * JS_POLL_FUEL_HEX_ENC / JS_POLL_FUEL_PER_FIXED_UNIT)) {
++            js_free_string(ctx->rt, ostr);
++            return JS_EXCEPTION;
++        }
++    }
+     str8(ostr)[out_len] = '\0';
+     return JS_MKPTR(JS_TAG_STRING, ostr);
+ }
+@@ -69430,7 +69586,7 @@
+                                          int argc, JSValueConst *argv)
+ {
+     const char *str;
+-    size_t str_len, read_pos, decoded_len, out_cap;
++    size_t str_len, read_pos, decoded_len, out_cap, polled;
+     int alphabet, last_chunk, err;
+     uint8_t *buf;
+     JSValue result, options;
+@@ -69465,11 +69621,17 @@
+         return JS_EXCEPTION;
+     }
+ 
+-    decoded_len = from_base64(str, str_len, buf, out_cap,
++    polled = 0;
++    decoded_len = from_base64(ctx, &polled, str, str_len, buf, out_cap,
+                               alphabet == B64_ALPHABET_BASE64URL
+                                   ? b64_flags_url : b64_flags,
+                               last_chunk, &read_pos, &err);
+     JS_FreeCString(ctx, str);
++    if (err < 0) {
++        js_free(ctx, buf);
++        return JS_EXCEPTION;
++    }
++    js_codec_debit_rest(ctx, polled, err ? polled : read_pos, JS_POLL_FUEL_B64_DEC);
+ 
+     if (err) {
+         js_free(ctx, buf);
+@@ -69486,7 +69648,7 @@
+                                       int argc, JSValueConst *argv)
+ {
+     const char *str;
+-    size_t str_len, read_pos, decoded_len, out_cap;
++    size_t str_len, read_pos, decoded_len, out_cap, polled;
+     int err;
+     uint8_t *buf;
+     JSValue result;
+@@ -69505,8 +69667,14 @@
+         return JS_EXCEPTION;
+     }
+ 
+-    decoded_len = u8a_hex_decode(str, str_len, buf, out_cap, &read_pos, &err);
++    polled = 0;
++    decoded_len = u8a_hex_decode(ctx, &polled, str, str_len, buf, out_cap, &read_pos, &err);
+     JS_FreeCString(ctx, str);
++    if (err < 0) {
++        js_free(ctx, buf);
++        return JS_EXCEPTION;
++    }
++    js_codec_debit_rest(ctx, polled, err ? polled : read_pos, JS_POLL_FUEL_HEX_DEC);
+ 
+     if (err) {
+         js_free(ctx, buf);
+@@ -69544,7 +69712,7 @@
+     uint8_t *data;
+     size_t len;
+     const char *str;
+-    size_t str_len, read_pos, decoded_len;
++    size_t str_len, read_pos, decoded_len, polled;
+     JSObject *p;
+     int alphabet, last_chunk, err;
+     JSValue options;
+@@ -69584,11 +69752,15 @@
+         return JS_EXCEPTION;
+     }
+ 
+-    decoded_len = from_base64(str, str_len, data, len,
++    polled = 0;
++    decoded_len = from_base64(ctx, &polled, str, str_len, data, len,
+                               alphabet == B64_ALPHABET_BASE64URL
+                                   ? b64_flags_url : b64_flags,
+                               last_chunk, &read_pos, &err);
+     JS_FreeCString(ctx, str);
++    if (err < 0)
++        return JS_EXCEPTION;
++    js_codec_debit_rest(ctx, polled, err ? polled : read_pos, JS_POLL_FUEL_B64_DEC);
+ 
+     if (err)
+         return JS_ThrowSyntaxError(ctx, "invalid base64 string");
+@@ -69604,7 +69776,7 @@
+     uint8_t *data;
+     size_t len;
+     const char *str;
+-    size_t str_len, read_pos, decoded_len;
++    size_t str_len, read_pos, decoded_len, polled;
+     JSObject *p;
+     int err;
+ 
+@@ -69627,8 +69799,12 @@
+         return JS_EXCEPTION;
+     }
+ 
+-    decoded_len = u8a_hex_decode(str, str_len, data, len, &read_pos, &err);
++    polled = 0;
++    decoded_len = u8a_hex_decode(ctx, &polled, str, str_len, data, len, &read_pos, &err);
+     JS_FreeCString(ctx, str);
++    if (err < 0)
++        return JS_EXCEPTION;
++    js_codec_debit_rest(ctx, polled, err ? polled : read_pos, JS_POLL_FUEL_HEX_DEC);
+ 
+     if (err)
+         return JS_ThrowSyntaxError(ctx, "invalid hex string");
