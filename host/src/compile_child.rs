@@ -65,7 +65,7 @@ const EXIT_BAD_REQUEST: i32 = 1;
 const KIND_OK: u8 = 1;
 const KIND_REFUSED: u8 = 2;
 const KIND_PROBE: u8 = 3;
-const PROBE_LEN: usize = 3 + 1 + 4 + 8 + 8 + 1 + 32 + 3 * 8 + 1;
+const PROBE_LEN: usize = 3 + 1 + 4 + 8 + 8 + 1 + 32 + 3 * 8 + 1 + 1 + 4;
 
 // ------------------------------------------------------------------ classes
 
@@ -988,32 +988,48 @@ pub(crate) struct ProbeReport {
     pub second_thread_growth_kib: u64,
     /// The second thread never ran, so its `false` says nothing about the ceiling.
     pub second_thread_spawn_failed: bool,
+    /// The errno of the refused spawn; 0 when there is none (a thread that panicked has no errno either).
+    pub second_thread_spawn_errno: i32,
+    /// The child could not read its own VmData, so no growth figure above was measured.
+    pub measurement_unavailable: bool,
     /// The parent's wall time for the whole probe round trip, spawn included; not on the wire.
     pub round_trip_ms: u64,
 }
 
 impl ProbeReport {
-    /// A claimed success that grew VmData by less than `PROBE_PROVEN_KIB`, or a second thread that never
-    /// started: the probe's own allocation did not happen, so neither verdict on the ceiling can be trusted.
     /// The figures the broken-probe refusal prints, so an operator's report carries them.
     pub(crate) fn growth_summary(&self) -> String {
         format!(
-            "reserve ok={} grew {} KiB, main thread ok={} grew {} KiB, second thread ok={} grew {} KiB, spawn failed={}",
+            "reserve ok={} grew {} KiB, main thread ok={} grew {} KiB, second thread ok={} grew {} KiB, spawn failed={}, VmData unreadable={}",
             self.reserve_ok,
             self.reserve_growth_kib,
             self.main_thread_ok,
             self.main_thread_growth_kib,
             self.second_thread_ok,
             self.second_thread_growth_kib,
-            self.second_thread_spawn_failed
+            self.second_thread_spawn_failed,
+            self.measurement_unavailable
         )
     }
 
-    pub(crate) fn unproven(&self) -> bool {
-        self.second_thread_spawn_failed
-            || (self.reserve_ok && self.reserve_growth_kib < PROBE_PROVEN_KIB)
+    /// Why this report proves nothing about the ceiling, or `None` when every success grew VmData by at least
+    /// `PROBE_PROVEN_KIB`: the probe's own allocation did not happen, a thread never started, or nothing could be
+    /// measured. A platform fault is named as one so the operator is not sent after the build.
+    pub(crate) fn unproven_cause(&self) -> Option<String> {
+        if self.measurement_unavailable {
+            return Some("the child could not read VmData from /proc/self/status, so it measured nothing".to_string());
+        }
+        if self.second_thread_spawn_failed {
+            let why = match self.second_thread_spawn_errno {
+                0 => "no OS error".to_string(),
+                n => std::io::Error::from_raw_os_error(n).to_string(),
+            };
+            return Some(format!("the second thread never started ({why})"));
+        }
+        let short = (self.reserve_ok && self.reserve_growth_kib < PROBE_PROVEN_KIB)
             || (self.main_thread_ok && self.main_thread_growth_kib < PROBE_PROVEN_KIB)
-            || (self.second_thread_ok && self.second_thread_growth_kib < PROBE_PROVEN_KIB)
+            || (self.second_thread_ok && self.second_thread_growth_kib < PROBE_PROVEN_KIB);
+        short.then(|| "a probe allocation did not grow the child's data segment".to_string())
     }
 }
 
@@ -1045,6 +1061,8 @@ fn decode_probe(p: &[u8]) -> Option<ProbeReport> {
         main_thread_growth_kib: u64::from_le_bytes(p[65..73].try_into().ok()?),
         second_thread_growth_kib: u64::from_le_bytes(p[73..81].try_into().ok()?),
         second_thread_spawn_failed: p[81] == 1,
+        measurement_unavailable: p[82] == 1,
+        second_thread_spawn_errno: i32::from_le_bytes(p[83..87].try_into().ok()?),
         round_trip_ms: 0,
     })
 }
@@ -1184,19 +1202,32 @@ pub(crate) fn child_main() -> ! {
     std::process::exit(code)
 }
 
+/// The child's VmData in KiB, or `None` when it cannot be read. One read into a stack buffer: it allocates
+/// nothing, so it works under a data limit that has just refused an allocation.
 #[cfg(target_os = "linux")]
-fn vm_data_kib() -> u64 {
-    std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|s| {
-            s.lines().find_map(|l| l.strip_prefix("VmData:").and_then(|r| r.split_whitespace().next()).and_then(|n| n.parse().ok()))
-        })
-        .unwrap_or(0)
+fn vm_data_kib() -> Option<u64> {
+    let mut buf = [0u8; 8192];
+    let n = std::fs::File::open("/proc/self/status").and_then(|mut f| f.read(&mut buf)).ok()?;
+    let text = std::str::from_utf8(&buf[..n]).ok()?;
+    text.lines().find_map(|l| l.strip_prefix("VmData:").and_then(|r| r.split_whitespace().next()).and_then(|n| n.parse().ok()))
 }
 
 #[cfg(not(target_os = "linux"))]
-fn vm_data_kib() -> u64 {
-    0
+fn vm_data_kib() -> Option<u64> {
+    None
+}
+
+/// The probe's VmData reading; the `probe-no-measure` seam makes it unreadable.
+fn probe_vm_data_kib() -> Option<u64> {
+    if seam("probe-no-measure") {
+        return None;
+    }
+    vm_data_kib()
+}
+
+/// VmData growth between two readings; `None` when either was unreadable.
+fn growth_kib(before: Option<u64>, after: Option<u64>) -> Option<u64> {
+    Some(after?.saturating_sub(before?))
 }
 
 /// Set the limits the order in D1 requires and return the probe's baseline and `oom_score_adj` read-back.
@@ -1219,7 +1250,7 @@ fn set_limits(h: &Header) -> Result<(u64, i32), i32> {
         if probe {
             oom = std::fs::read_to_string("/proc/self/oom_score_adj").ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
         }
-        baseline = vm_data_kib();
+        baseline = vm_data_kib().unwrap_or(0);
     }
     let data = if probe { baseline.saturating_mul(1024).saturating_add(h.mem_bytes) } else { h.mem_bytes };
     let set = |res, soft: u64, hard: u64| setrlimit(res, Rlimit { current: Some(soft), maximum: Some(hard) });
@@ -1448,18 +1479,18 @@ fn proc_report(ppid: u32, tcp_port: Option<u16>, maps: std::io::Result<std::fs::
 
 /// Try `PROBE_ALLOC` bytes in 64 KiB pieces, kept until the total is reached: brk on the main thread,
 /// a thread arena grown by `mprotect` on another. Returns whether they fit and the VmData growth while they
-/// are held; `black_box` keeps the optimizer from deleting an allocation nothing reads.
-fn chunks_fit() -> (bool, u64) {
-    let before = vm_data_kib();
+/// are held (`None`: unreadable); `black_box` keeps the optimizer from deleting an allocation nothing reads.
+fn chunks_fit() -> (bool, Option<u64>) {
+    let before = probe_vm_data_kib();
     let mut held: Vec<Vec<u8>> = Vec::new();
     for _ in 0..PROBE_ALLOC / PROBE_CHUNK {
         let mut v: Vec<u8> = Vec::new();
         if v.try_reserve(PROBE_CHUNK).is_err() {
-            return (false, vm_data_kib().saturating_sub(before));
+            return (false, growth_kib(before, probe_vm_data_kib()));
         }
         held.push(std::hint::black_box(v));
     }
-    let grew = vm_data_kib().saturating_sub(before);
+    let grew = growth_kib(before, probe_vm_data_kib());
     std::hint::black_box(&held);
     (true, grew)
 }
@@ -1467,17 +1498,27 @@ fn chunks_fit() -> (bool, u64) {
 fn run_probe(h: &Header, baseline: u64, oom: i32) -> Result<(), i32> {
     // The second thread goes first: the other two probes leave a tight child no room for its stack, and a spawn
     // refused for that reason would read as a broken probe.
-    let second = std::thread::Builder::new().spawn(chunks_fit).ok().and_then(|t| t.join().ok());
+    let spawned = if seam("probe-spawn-fail") {
+        Err(std::io::Error::from_raw_os_error(11))
+    } else {
+        std::thread::Builder::new().spawn(chunks_fit)
+    };
+    let (second, second_thread_spawn_errno) = match spawned {
+        Ok(t) => (t.join().ok(), 0),
+        Err(e) => (None, e.raw_os_error().unwrap_or(0)),
+    };
     let second_thread_spawn_failed = second.is_none();
-    let (second_thread_ok, second_growth) = second.unwrap_or((false, 0));
+    let (second_thread_ok, second_growth) = second.unwrap_or((false, Some(0)));
     // Measured before the drop: glibc unmaps a block this size on free.
-    let before = vm_data_kib();
+    let before = probe_vm_data_kib();
     let mut big: Vec<u8> = Vec::new();
     let reserve_ok = big.try_reserve_exact(PROBE_ALLOC).is_ok();
     std::hint::black_box(&mut big);
-    let reserve_growth = vm_data_kib().saturating_sub(before);
+    let reserve_growth = growth_kib(before, probe_vm_data_kib());
     drop(big);
     let (main_thread_ok, main_growth) = chunks_fit();
+    let measurement_unavailable = [reserve_growth, main_growth, second_growth].iter().any(Option::is_none);
+    let [reserve_growth, main_growth, second_growth] = [reserve_growth, main_growth, second_growth].map(|g| g.unwrap_or(0));
     let fingerprint = matches!(h.mode, Mode::ProbeLoose)
         .then(|| child_engine(false).ok().map(|e| Fingerprint::of(&e)))
         .flatten();
@@ -1498,6 +1539,8 @@ fn run_probe(h: &Header, baseline: u64, oom: i32) -> Result<(), i32> {
         p.extend_from_slice(&g.to_le_bytes());
     }
     p.push(u8::from(second_thread_spawn_failed));
+    p.push(u8::from(measurement_unavailable));
+    p.extend_from_slice(&second_thread_spawn_errno.to_le_bytes());
     let io = |_: std::io::Error| EXIT_BAD_REQUEST;
     let mut reply = std::io::stdout().lock();
     reply.write_all(RESPONSE_MAGIC).map_err(io)?;

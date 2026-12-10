@@ -819,11 +819,13 @@ pub(crate) fn decide_compile_probe(
     if platform == Platform::MacOs {
         return ProbeDecision::Boot { note: Some("compile memory ceiling is not enforced on this platform".to_string()) };
     }
-    if loose.unproven() || tight.unproven() {
+    if let Some(cause) = loose.unproven_cause().map(|c| ("loose", c)).or_else(|| tight.unproven_cause().map(|c| ("tight", c))) {
         return refuse(
             ProbeCheck::BrokenProbe,
             format!(
-                "a probe allocation did not grow the child's data segment (or its second thread never started), so its answer proves nothing about the ceiling; this build's probe is broken (loose: {}; tight: {})",
+                "the {} probe proves nothing about the ceiling: {}; if that is not a fault of this platform, this build's probe is broken (loose: {}; tight: {})",
+                cause.0,
+                cause.1,
                 loose.growth_summary(),
                 tight.growth_summary()
             ),
@@ -873,6 +875,15 @@ pub(crate) fn bend_probes(loose: ProbeResult, tight: ProbeResult) -> (ProbeResul
                 t.reserve_ok = true;
                 t.main_thread_ok = true;
                 t.second_thread_ok = true;
+                t.reserve_growth_kib = crate::compile_child::PROBE_PROVEN_KIB;
+                t.main_thread_growth_kib = crate::compile_child::PROBE_PROVEN_KIB;
+                t.second_thread_growth_kib = crate::compile_child::PROBE_PROVEN_KIB;
+            }
+        }
+        "broken-probe" => {
+            if let Ok(t) = tight.as_mut() {
+                t.reserve_ok = true;
+                t.reserve_growth_kib = 0;
             }
         }
         "could-not-commit" => {

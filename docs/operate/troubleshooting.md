@@ -159,7 +159,7 @@ Use the `restactd-full` download or the `-full` image, build with `--features po
 
 ### Compile ceiling boot refusals
 
-The host re-runs its own binary twice at boot to check that the compile memory ceiling holds, and prints one `compile ceiling:` line with the limits. Two refusals:
+The host re-runs its own binary twice at boot to check that the compile memory ceiling holds, and prints one `compile ceiling:` line with the limits. Three refusals:
 
 ```text
 fatal: compile memory ceiling check failed (not enforced): this kernel does not apply RLIMIT_DATA to the compile child's allocations; set RESTACT_COMPILE_ALLOW_UNENFORCED=1 to boot anyway, at the cost that one compile can then use all of this host's memory
@@ -177,7 +177,7 @@ The binary cannot be re-executed as its compile child, or the child's engine dif
 fatal: compile child probe failed (broken probe): ... RESTACT_COMPILE_ALLOW_UNENFORCED does not cover this check
 ```
 
-A probe allocation did not grow the child's data segment, or the probe's second thread never started, so the probe's answer proves nothing about the ceiling. The binary's probe is broken, and the override never covers it; report it with the build that produced the binary.
+A probe allocation did not grow the child's data segment, the probe's second thread never started, or the child could not read its own `VmData` from `/proc/self/status`, so the probe's answer proves nothing about the ceiling. The refusal names which one. A spawn error (`os error 11` is a thread or process limit) or an unreadable `/proc` is the platform's; an allocation that did not grow means the binary's probe is broken. The override never covers any of them; fix the platform, or report the build that produced the binary.
 
 With `RESTACT_ISOLATION=process`, `RESTACT_COMPILE_CACHE_DIR=off` (or no usable cache root) also refuses boot, because the host serves every component a worker asks for from the cache, compiling it on a miss. A cache directory under the store, under any other path a worker may read, or holding one (the store, a TLS or password file), refuses boot too, unless `RESTACT_WORKER_CONFINEMENT=off`.
 
