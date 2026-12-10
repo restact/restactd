@@ -44,10 +44,10 @@ add one debit after their work. Only js_add_slow asks for the charge; the other 
    rope's short leaf. A debit of this kind is at most one tick;
  - an integer made a string: k + '' costs 1,006 fuel beyond k, and beside a rope the conversion is about 700 (k + a string of
    10,000 characters costs 1,573 in all): 1 unit.
-The charges of one `+` add where its paths do, and none is over the least of its class: a rope of a rope or a rope beside a short
-string is a flat build (2) and a rope node (1), 1,200 against 1,578 to 1,586 for r + 'z' and 'z' + r; the same with a short leaf
-before it, 1,600 to 2,000 against 2,098; k + a short string is an integer (1) and an append in place (1), against 1,181. A
-double's text is charged by js_dtoa2 (patch 0106).
+The charges of one `+` add where its paths do, and none is over the least of its class: a rope beside a short string is a flat build (2)
+and a rope node (1), 1,200 against 1,578 to 1,586 for r + 'z' and 'z' + r; (b + c) + a rope with a short left leaf is at most 5 units
+(2,000) against 2,098; k + a short string is an integer (1) and an append in place (1), 800 against 1,181. A double's text is charged
+by js_dtoa2 (patch 0106).
 `s += t` of a shared string does not pass here (OP_add_loc) and reads 4.4M.
 
 Key strings of a name list in JSON.stringify (js_json_free_keys_poll): each name of an object with integer keys is a string that

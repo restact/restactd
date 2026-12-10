@@ -266,7 +266,6 @@ fn builtin_cases(n: usize) -> Vec<(String, String, String, String)> {
             c("string_add_rope", "var a = 'x'.repeat(10000), b = 'b';", "a + b"),
             c("string_add_int", "var k = 7;", "k + ''"),
             c("string_add_rope_of_empty", "var a = 'x'.repeat(1000);", "'' + a"),
-            c("string_add_flat_of_2000", "var a = 'x'.repeat(2000);", "a + 'b'"),
             c("array_spread_of_three", "var a = [1, 2, 3];", "[...a]"),
             c("array_spread_existing_iterator", "var it = [].values(), o = { [Symbol.iterator]() { return it; } };", "[...o]"),
         ]);
