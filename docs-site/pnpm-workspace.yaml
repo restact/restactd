@@ -27,8 +27,10 @@ allowBuilds:
 #
 # overrides: security floors for transitive build-time packages whose dependents still pin the
 # vulnerable major. katex (via mermaid; GHSA-238p-pmpm-9mq7) and postcss-selector-parser (via
-# postcss-nested in expressive-code; GHSA-rj75-hqrm-r3gf). Drop each once its dependent allows the
+# postcss-nested in expressive-code; GHSA-rj75-hqrm-r3gf), and css-what (via svgo, which pins ^7;
+# three advisories fixed in 8.1.0). Drop each once its dependent allows the
 # fixed version by itself.
 overrides:
   katex: ^0.18.2
   postcss-selector-parser: ^7.1.6
+  css-what: ^8.1.0
