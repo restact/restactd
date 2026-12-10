@@ -757,6 +757,7 @@ pub(crate) enum ProbeCheck {
     CouldNotCommit,
     Fingerprint,
     NoAnswer,
+    BrokenProbe,
 }
 
 impl std::fmt::Display for ProbeCheck {
@@ -766,6 +767,7 @@ impl std::fmt::Display for ProbeCheck {
             ProbeCheck::CouldNotCommit => "could not commit",
             ProbeCheck::Fingerprint => "fingerprint",
             ProbeCheck::NoAnswer => "no answer",
+            ProbeCheck::BrokenProbe => "broken probe",
         })
     }
 }
@@ -785,8 +787,8 @@ pub(crate) enum ProbeDecision {
 }
 
 /// Decide the boot from the loose and tight probe children (ADR-0164 D2). Pure: the caller runs the
-/// probes. The override covers only *not enforced* and *could not commit*: with a fingerprint mismatch
-/// or no answer no compile can succeed, and the cause is the build, not the platform.
+/// probes. The override covers only *not enforced* and *could not commit*: with a fingerprint mismatch,
+/// no answer or a broken probe the cause is the build, not the platform.
 pub(crate) fn decide_compile_probe(
     loose: Result<crate::compile_child::ProbeReport, crate::compile_child::ProbeError>,
     tight: Result<crate::compile_child::ProbeReport, crate::compile_child::ProbeError>,
@@ -816,6 +818,16 @@ pub(crate) fn decide_compile_probe(
     }
     if platform == Platform::MacOs {
         return ProbeDecision::Boot { note: Some("compile memory ceiling is not enforced on this platform".to_string()) };
+    }
+    if loose.unproven() || tight.unproven() {
+        return refuse(
+            ProbeCheck::BrokenProbe,
+            format!(
+                "a probe allocation did not grow the child's data segment (or its second thread never started), so its answer proves nothing about the ceiling; this build's probe is broken (loose: {}; tight: {})",
+                loose.growth_summary(),
+                tight.growth_summary()
+            ),
+        );
     }
     let failed = if !(loose.reserve_ok && loose.main_thread_ok && loose.second_thread_ok) {
         Some((

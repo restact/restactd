@@ -17,6 +17,8 @@ fingerprint mismatch or a probe with no answer (D2). **Feature token:** none. **
 
 **Amended (2026-12-08, restactd#1405):** a reset whose quiesce times out, or is skipped because the wasm in-flight cap is `0` or above 4294967295, no longer goes on. It answers `503 unavailable` having changed nothing (ADR-0047's amendment of that date), which closes Residual risk 11.
 
+**Amended (2026-12-09, restactd#2130):** the probe proves each allocation by the growth of the child's `VmData` while it is held, and reads a success that grew less than three quarters of what was asked, or a second thread that never started, as a *broken probe*: the build's probe allocation was optimized away or did not run, so neither verdict on the ceiling can be trusted. The host refuses to boot on a broken probe, and `RESTACT_COMPILE_ALLOW_UNENFORCED` never covers it (D2).
+
 **Amends** three earlier decisions:
 
 - ADR-0082's 2026-11-11 amendment, whose compiled-unit cap was taken to bound compile memory and does not;
@@ -150,12 +152,13 @@ three must fail. The host refuses to start in any of these cases:
 - the tight probe allocated, so the ceiling is not enforced (Linux);
 - the loose probe could not, so the ceiling cannot be met (Linux);
 - the fingerprints differ;
-- a probe gave no answer within 10 s.
+- a probe gave no answer within 10 s;
+- a probe is broken: a success whose allocation did not grow `VmData` by at least three quarters of what was asked, or a second thread that never started (the check runs after the fingerprint check, on both probes, on Linux).
 
 An operator whose platform does not enforce the ceiling can set `RESTACT_COMPILE_ALLOW_UNENFORCED`. The host then starts
 despite the first two cases, logs an error-level warning that names the failed check, and says in its boot line that
-the ceiling is not enforced. Every other limit still applies. The override does not cover the last two cases. With
-either of them no compile can succeed, and the cause is the build or its packaging, not the platform. Refusing by
+the ceiling is not enforced. Every other limit still applies. The override does not cover the last three cases. With
+the first two no compile can succeed, and with a broken probe the ceiling check proves nothing; the cause is the build or its packaging, not the platform. Refusing by
 default means nobody runs without the bound by accident; the override means a platform such as a kernel before 4.7 can
 still run restactd, by the operator's explicit choice.
 

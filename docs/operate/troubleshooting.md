@@ -173,6 +173,12 @@ fatal: compile child probe failed (fingerprint): ... RESTACT_COMPILE_ALLOW_UNENF
 
 The binary cannot be re-executed as its compile child, or the child's engine differs from the host's. The override never covers these two; run the binary the host was built as.
 
+```text
+fatal: compile child probe failed (broken probe): ... RESTACT_COMPILE_ALLOW_UNENFORCED does not cover this check
+```
+
+A probe allocation did not grow the child's data segment, or the probe's second thread never started, so the probe's answer proves nothing about the ceiling. The binary's probe is broken, and the override never covers it; report it with the build that produced the binary.
+
 With `RESTACT_ISOLATION=process`, `RESTACT_COMPILE_CACHE_DIR=off` (or no usable cache root) also refuses boot, because the host serves every component a worker asks for from the cache, compiling it on a miss. A cache directory under the store, under any other path a worker may read, or holding one (the store, a TLS or password file), refuses boot too, unless `RESTACT_WORKER_CONFINEMENT=off`.
 
 Under `RESTACT_ISOLATION=process` the host also makes a `slots/<id>/` directory under the cache directory and holds a lock on `slots/<id>/alive` while it runs. A boot that cannot create them refuses to start, so the cache directory must be writable by the server's user. The next boot removes the directories of a host that has exited; a live host's are never touched.

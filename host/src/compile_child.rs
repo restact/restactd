@@ -47,6 +47,9 @@ const PROBE_LOOSE_MARGIN: u64 = 512 * MIB;
 const PROBE_TIGHT_MARGIN: u64 = 64 * MIB;
 const PROBE_ALLOC: usize = 128 << 20;
 const PROBE_CHUNK: usize = 64 << 10;
+/// VmData growth (KiB) that proves one probe allocation was really made: three quarters of what was asked.
+/// A success below it means the optimizer removed the allocation, which the ceiling check cannot see through.
+pub(crate) const PROBE_PROVEN_KIB: u64 = (PROBE_ALLOC as u64 >> 10) * 3 / 4;
 
 const EXIT_WATCHDOG: i32 = 3;
 const EXIT_PARENT_GONE: i32 = 4;
@@ -62,7 +65,7 @@ const EXIT_BAD_REQUEST: i32 = 1;
 const KIND_OK: u8 = 1;
 const KIND_REFUSED: u8 = 2;
 const KIND_PROBE: u8 = 3;
-const PROBE_LEN: usize = 3 + 1 + 4 + 8 + 8 + 1 + 32;
+const PROBE_LEN: usize = 3 + 1 + 4 + 8 + 8 + 1 + 32 + 3 * 8 + 1;
 
 // ------------------------------------------------------------------ classes
 
@@ -978,8 +981,40 @@ pub(crate) struct ProbeReport {
     pub rlimit_core: u64,
     pub baseline_kib: u64,
     pub fingerprint: Option<Fingerprint>,
+    /// VmData growth in KiB measured while each allocation was held (the reserve before its drop, each thread's
+    /// pieces before they drop): the proof that a success allocated.
+    pub reserve_growth_kib: u64,
+    pub main_thread_growth_kib: u64,
+    pub second_thread_growth_kib: u64,
+    /// The second thread never ran, so its `false` says nothing about the ceiling.
+    pub second_thread_spawn_failed: bool,
     /// The parent's wall time for the whole probe round trip, spawn included; not on the wire.
     pub round_trip_ms: u64,
+}
+
+impl ProbeReport {
+    /// A claimed success that grew VmData by less than `PROBE_PROVEN_KIB`, or a second thread that never
+    /// started: the probe's own allocation did not happen, so neither verdict on the ceiling can be trusted.
+    /// The figures the broken-probe refusal prints, so an operator's report carries them.
+    pub(crate) fn growth_summary(&self) -> String {
+        format!(
+            "reserve ok={} grew {} KiB, main thread ok={} grew {} KiB, second thread ok={} grew {} KiB, spawn failed={}",
+            self.reserve_ok,
+            self.reserve_growth_kib,
+            self.main_thread_ok,
+            self.main_thread_growth_kib,
+            self.second_thread_ok,
+            self.second_thread_growth_kib,
+            self.second_thread_spawn_failed
+        )
+    }
+
+    pub(crate) fn unproven(&self) -> bool {
+        self.second_thread_spawn_failed
+            || (self.reserve_ok && self.reserve_growth_kib < PROBE_PROVEN_KIB)
+            || (self.main_thread_ok && self.main_thread_growth_kib < PROBE_PROVEN_KIB)
+            || (self.second_thread_ok && self.second_thread_growth_kib < PROBE_PROVEN_KIB)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1006,6 +1041,10 @@ fn decode_probe(p: &[u8]) -> Option<ProbeReport> {
         rlimit_core: u64::from_le_bytes(p[8..16].try_into().ok()?),
         baseline_kib: u64::from_le_bytes(p[16..24].try_into().ok()?),
         fingerprint,
+        reserve_growth_kib: u64::from_le_bytes(p[57..65].try_into().ok()?),
+        main_thread_growth_kib: u64::from_le_bytes(p[65..73].try_into().ok()?),
+        second_thread_growth_kib: u64::from_le_bytes(p[73..81].try_into().ok()?),
+        second_thread_spawn_failed: p[81] == 1,
         round_trip_ms: 0,
     })
 }
@@ -1408,25 +1447,37 @@ fn proc_report(ppid: u32, tcp_port: Option<u16>, maps: std::io::Result<std::fs::
 }
 
 /// Try `PROBE_ALLOC` bytes in 64 KiB pieces, kept until the total is reached: brk on the main thread,
-/// a thread arena grown by `mprotect` on another.
-fn chunks_fit() -> bool {
+/// a thread arena grown by `mprotect` on another. Returns whether they fit and the VmData growth while they
+/// are held; `black_box` keeps the optimizer from deleting an allocation nothing reads.
+fn chunks_fit() -> (bool, u64) {
+    let before = vm_data_kib();
     let mut held: Vec<Vec<u8>> = Vec::new();
     for _ in 0..PROBE_ALLOC / PROBE_CHUNK {
         let mut v: Vec<u8> = Vec::new();
         if v.try_reserve(PROBE_CHUNK).is_err() {
-            return false;
+            return (false, vm_data_kib().saturating_sub(before));
         }
-        held.push(v);
+        held.push(std::hint::black_box(v));
     }
-    true
+    let grew = vm_data_kib().saturating_sub(before);
+    std::hint::black_box(&held);
+    (true, grew)
 }
 
 fn run_probe(h: &Header, baseline: u64, oom: i32) -> Result<(), i32> {
+    // The second thread goes first: the other two probes leave a tight child no room for its stack, and a spawn
+    // refused for that reason would read as a broken probe.
+    let second = std::thread::Builder::new().spawn(chunks_fit).ok().and_then(|t| t.join().ok());
+    let second_thread_spawn_failed = second.is_none();
+    let (second_thread_ok, second_growth) = second.unwrap_or((false, 0));
+    // Measured before the drop: glibc unmaps a block this size on free.
+    let before = vm_data_kib();
     let mut big: Vec<u8> = Vec::new();
     let reserve_ok = big.try_reserve_exact(PROBE_ALLOC).is_ok();
+    std::hint::black_box(&mut big);
+    let reserve_growth = vm_data_kib().saturating_sub(before);
     drop(big);
-    let main_thread_ok = chunks_fit();
-    let second_thread_ok = std::thread::Builder::new().spawn(chunks_fit).ok().and_then(|t| t.join().ok()).unwrap_or(false);
+    let (main_thread_ok, main_growth) = chunks_fit();
     let fingerprint = matches!(h.mode, Mode::ProbeLoose)
         .then(|| child_engine(false).ok().map(|e| Fingerprint::of(&e)))
         .flatten();
@@ -1443,6 +1494,10 @@ fn run_probe(h: &Header, baseline: u64, oom: i32) -> Result<(), i32> {
     p.extend_from_slice(&baseline.to_le_bytes());
     p.push(u8::from(fingerprint.is_some()));
     p.extend_from_slice(fingerprint.as_ref().map_or(&[0u8; 32], |f| f.as_bytes()));
+    for g in [reserve_growth, main_growth, second_growth] {
+        p.extend_from_slice(&g.to_le_bytes());
+    }
+    p.push(u8::from(second_thread_spawn_failed));
     let io = |_: std::io::Error| EXIT_BAD_REQUEST;
     let mut reply = std::io::stdout().lock();
     reply.write_all(RESPONSE_MAGIC).map_err(io)?;

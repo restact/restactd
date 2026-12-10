@@ -651,6 +651,35 @@ mod probe_real_child {
         assert_eq!(r.fingerprint, Some(Fingerprint::of(&parent_engine())), "the real binary's child engine matches the parent's");
     }
 
+    /// The probe proves each allocation by VmData growth, so an allocation the optimizer deleted
+    /// reports none; a loose child that was granted 512 MiB grows by what it asked.
+    #[test]
+    fn compile_child_loose_probe_reports_vmdata_growth_for_every_allocation_it_made() {
+        let r = probe(&child_exe(), ProbeMode::Loose).expect("the loose probe answers");
+        let asked_kib: u64 = 128 << 10;
+        for (what, grew) in [
+            ("reserve", r.reserve_growth_kib),
+            ("main thread chunks", r.main_thread_growth_kib),
+            ("second thread chunks", r.second_thread_growth_kib),
+        ] {
+            assert!(grew >= asked_kib * 3 / 4, "{what} grew VmData by {grew} KiB, asked {asked_kib}: {r:?}");
+        }
+    }
+
+    /// A refused allocation grows nothing like what was asked, so the proof cannot be faked by a failure.
+    #[test]
+    fn compile_child_tight_probe_reports_no_growth_for_the_allocations_it_was_refused() {
+        let r = probe(&child_exe(), ProbeMode::Tight).expect("the tight probe answers");
+        let asked_kib: u64 = 128 << 10;
+        for (what, grew) in [
+            ("reserve", r.reserve_growth_kib),
+            ("main thread chunks", r.main_thread_growth_kib),
+            ("second thread chunks", r.second_thread_growth_kib),
+        ] {
+            assert!(grew < asked_kib / 2, "{what} grew VmData by {grew} KiB under the tight limit: {r:?}");
+        }
+    }
+
     #[test]
     fn compile_child_tight_probe_fails_every_allocation_path() {
         let exe = child_exe();
@@ -703,16 +732,30 @@ fn pass_loose(fp: &Fingerprint) -> ProbeReport {
         rlimit_core: 1,
         baseline_kib: 40_000,
         fingerprint: Some(*fp),
+        reserve_growth_kib: PROBE_KIB,
+        main_thread_growth_kib: PROBE_KIB,
+        second_thread_growth_kib: PROBE_KIB,
         ..ProbeReport::default()
     }
 }
+
+/// What the probe asks for (128 MiB) as VmData KiB; a success that grew none of it is a broken probe.
+const PROBE_KIB: u64 = 128 << 10;
 
 fn pass_tight() -> ProbeReport {
     ProbeReport { dumpable: 0, oom_score_adj: 1000, rlimit_core: 1, baseline_kib: 40_000, ..ProbeReport::default() }
 }
 
 fn tight_allocated() -> ProbeReport {
-    ProbeReport { reserve_ok: true, main_thread_ok: true, second_thread_ok: true, ..pass_tight() }
+    ProbeReport {
+        reserve_ok: true,
+        main_thread_ok: true,
+        second_thread_ok: true,
+        reserve_growth_kib: PROBE_KIB,
+        main_thread_growth_kib: PROBE_KIB,
+        second_thread_growth_kib: PROBE_KIB,
+        ..pass_tight()
+    }
 }
 
 fn other_fp() -> Fingerprint {
@@ -737,6 +780,103 @@ fn compile_child_probe_check_names_are_the_documented_words() {
     assert_eq!(ProbeCheck::CouldNotCommit.to_string(), "could not commit");
     assert_eq!(ProbeCheck::Fingerprint.to_string(), "fingerprint");
     assert_eq!(ProbeCheck::NoAnswer.to_string(), "no answer");
+    assert_eq!(ProbeCheck::BrokenProbe.to_string(), "broken probe");
+}
+
+/// A success the probe cannot prove (VmData did not grow) means the probe's allocation was optimized
+/// away. That is the build's fault, so no override covers it, and it is never "not enforced".
+#[test]
+fn compile_child_a_tight_success_without_vmdata_growth_is_a_broken_probe_the_override_never_covers() {
+    type Unprove = fn(&mut ProbeReport);
+    let unproven: [(&str, Unprove); 3] = [
+        ("reserve", |r| {
+            r.reserve_ok = true;
+            r.reserve_growth_kib = 0;
+        }),
+        ("main thread", |r| {
+            r.main_thread_ok = true;
+            r.main_thread_growth_kib = 0;
+        }),
+        ("second thread", |r| {
+            r.second_thread_ok = true;
+            r.second_thread_growth_kib = 0;
+        }),
+    ];
+    for (what, set) in unproven {
+        let mut tight = pass_tight();
+        set(&mut tight);
+        for allow in [false, true] {
+            match decide(Ok(pass_loose(&fp())), Ok(tight.clone()), allow, Platform::Linux) {
+                ProbeDecision::Refuse { check, text } => {
+                    assert_eq!(check, ProbeCheck::BrokenProbe, "{what}, allow={allow}");
+                    assert!(text.contains("broken probe"), "{text}");
+                    if allow {
+                        assert!(text.contains(VAR) && text.contains("does not cover"), "{text}");
+                    }
+                }
+                other => panic!("{what}, allow={allow}: expected a refusal, got {other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn compile_child_a_loose_success_without_vmdata_growth_is_a_broken_probe_not_a_pass() {
+    let unproven: [fn(&mut ProbeReport); 3] = [
+        |r| r.reserve_growth_kib = 0,
+        |r| r.main_thread_growth_kib = 0,
+        |r| r.second_thread_growth_kib = 0,
+    ];
+    for (i, set) in unproven.into_iter().enumerate() {
+        let mut loose = pass_loose(&fp());
+        set(&mut loose);
+        for allow in [false, true] {
+            match decide(Ok(loose.clone()), Ok(pass_tight()), allow, Platform::Linux) {
+                ProbeDecision::Refuse { check, .. } => assert_eq!(check, ProbeCheck::BrokenProbe, "case {i}, allow={allow}"),
+                other => panic!("case {i}, allow={allow}: a claim of commit with no growth must refuse, got {other:?}"),
+            }
+        }
+    }
+}
+
+/// A second thread that never started proves nothing: its `false` must not read as "the ceiling
+/// refused it". The probe reports the failed spawn as its own condition and boot refuses.
+#[test]
+fn compile_child_a_second_thread_that_failed_to_spawn_is_a_broken_probe_never_enforced() {
+    let spawn_failed = |mut r: ProbeReport| {
+        r.second_thread_ok = false;
+        r.second_thread_growth_kib = 0;
+        r.second_thread_spawn_failed = true;
+        r
+    };
+    for allow in [false, true] {
+        match decide(Ok(pass_loose(&fp())), Ok(spawn_failed(pass_tight())), allow, Platform::Linux) {
+            ProbeDecision::Refuse { check, text } => {
+                assert_eq!(check, ProbeCheck::BrokenProbe, "tight, allow={allow}");
+                if allow {
+                    assert!(text.contains(VAR) && text.contains("does not cover"), "{text}");
+                }
+            }
+            other => panic!("tight, allow={allow}: a failed spawn must refuse, got {other:?}"),
+        }
+        match decide(Ok(spawn_failed(pass_loose(&fp()))), Ok(pass_tight()), allow, Platform::Linux) {
+            ProbeDecision::Refuse { check, .. } => assert_eq!(check, ProbeCheck::BrokenProbe, "loose, allow={allow}"),
+            other => panic!("loose, allow={allow}: a failed spawn must refuse, got {other:?}"),
+        }
+    }
+}
+
+/// Proven results keep today's verdicts: the proof field must not turn a real "not enforced" into a pass.
+#[test]
+fn compile_child_proven_success_and_proven_failure_keep_their_verdicts() {
+    assert!(matches!(
+        decide(Ok(pass_loose(&fp())), Ok(tight_allocated()), false, Platform::Linux),
+        ProbeDecision::Refuse { check: ProbeCheck::NotEnforced, .. }
+    ));
+    assert!(matches!(
+        decide(Ok(pass_loose(&fp())), Ok(pass_tight()), false, Platform::Linux),
+        ProbeDecision::Boot { note: None }
+    ));
 }
 
 #[test]
