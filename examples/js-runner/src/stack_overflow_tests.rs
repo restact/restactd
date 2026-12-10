@@ -3,8 +3,9 @@
 //! brings back an engine-dependent trap. The detail is a fixed runner string, never guest text.
 
 use super::{
-    host_error_from, install_globals, new_runtime, run, run_mode, run_with_heap, run_with_tick_cap, validate,
+    heap_refused, host_error_from, install_globals, new_runtime, run, run_mode, run_with_heap, run_with_tick_cap, validate,
     EngineGuard, InvocationError, MAX_INTERRUPT_TICKS, SCRIPT_HEAP_BYTES, STACK_LIMIT_DETAIL,
+    stack_overflowed,
 };
 use rquickjs::{CatchResultExt, Context, Function, Value};
 
@@ -133,7 +134,8 @@ mod unwind {
                 Err(c) => c,
             };
             assert!(host_error_from(&caught).is_none(), "an overflow is not a host-capability error");
-            ctx.eval::<i32, _>("globalThis.cb | 0").catch(&ctx).unwrap()
+            // A property read, not a script: the engine interrupts every script poll after an overflow.
+            ctx.globals().get::<_, Option<i32>>("cb").unwrap().unwrap_or(0)
         })
     }
 
@@ -207,7 +209,7 @@ mod swallowed {
     fn a_guest_range_error_inside_a_promise_constructor_is_ordinary() {
         let out = run(
             b"function invoke(i){ var p = new Promise(function(){ throw new RangeError('Maximum call stack size exceeded'); }); \
-              p.catch(function(){}); return 'fine'; }",
+              return 'fine'; }",
             b"",
         )
         .expect("a rejected promise is the script's own business");
@@ -247,6 +249,11 @@ mod no_guest_code {
     /// Run `invoke` in a kept context, registered with the handler as `run_mode` registers it, and say whether
     /// the guest's `mark()` ran. The call's own outcome is not looked at: `assert_stopped` checks that through `run`.
     fn marked_after(script: &str, ticks: u32, heap: usize) -> bool {
+        flags_after(script, ticks, heap).0
+    }
+
+    /// `marked_after`, plus whether the engine raised its stack overflow and whether it met a refused allocation.
+    fn flags_after(script: &str, ticks: u32, heap: usize) -> (bool, bool, bool) {
         let (rt, _tripped, _) = new_runtime(ticks, heap).unwrap();
         let ctx = Context::full(&rt).unwrap();
         let _engine = EngineGuard::new(&ctx);
@@ -256,16 +263,22 @@ mod no_guest_code {
             let f: Function = ctx.globals().get("invoke").unwrap();
             let _ = f.call::<_, Value>((String::new(),)).catch(&ctx);
             // A property read, not a script: after an overflow every script poll is interrupted.
-            ctx.globals().get::<_, Option<i32>>("marked").unwrap().is_some()
+            let marked = ctx.globals().get::<_, Option<i32>>("marked").unwrap().is_some();
+            (marked, stack_overflowed(&ctx), heap_refused(&ctx))
         })
     }
 
     fn assert_stopped_with(body: &str, ticks: u32, heap: usize, what: &str) {
+        assert_stopped_as(body, ticks, heap, STACK_LIMIT_DETAIL, what);
+    }
+
+    /// `assert_stopped_with` for a call whose first stop is another one, whose fixed detail is `detail`.
+    fn assert_stopped_as(body: &str, ticks: u32, heap: usize, detail: &str, what: &str) {
         let script = format!("{PRE}{body}");
         let e = fail(run_with_limits(script.as_bytes(), ticks, heap), what);
         assert_eq!(e.code, "memory-limit", "{what}: {}", e.message);
-        assert_eq!(e.message, STACK_LIMIT_DETAIL, "{what}");
-        assert!(!marked_after(&script, ticks, heap), "{what}: the guest ran after the overflow");
+        assert_eq!(e.message, detail, "{what}");
+        assert!(!marked_after(&script, ticks, heap), "{what}: the guest ran after the stop");
     }
 
     fn run_with_limits(script: &[u8], ticks: u32, heap: usize) -> Result<Vec<u8>, InvocationError> {
@@ -348,17 +361,48 @@ mod no_guest_code {
         );
     }
 
-    /// With the heap full the engine cannot allocate the overflow's error and throws a plain `null`.
+    /// The script fills the heap by absorbing refusals before it recurses. The first refusal is the first stop, so the call
+    /// ends with the heap's text and the recursion never starts (ADR-0179): the overflow's error is never needed, and no
+    /// catch clause runs.
     #[test]
-    fn an_overflow_with_no_heap_left_for_its_error_runs_no_catch() {
-        assert_stopped_with(
+    fn a_heap_filled_by_absorbed_refusals_stops_before_the_recursion_starts() {
+        assert_stopped_as(
             "function invoke(i){ var a = []; try { for (;;) a.push(new Array(64)); } catch (e) {} \
              try { for (;;) a.push({}); } catch (e) {} \
              try { return r(0); } catch (e) { mark(); return 'resumed'; } }",
             MAX_INTERRUPT_TICKS,
             2 * 1024 * 1024,
-            "overflow with a full heap",
+            "script heap limit exceeded",
+            "recursion on a full heap",
         );
+    }
+
+    /// With the heap nearly full when the stack runs out, the engine may have no room for the overflow's error, and then
+    /// throws its preallocated uncatchable error, not a `null` a catch clause would take. Each frame holds an array, so the
+    /// cap is reached at some depth: swept over caps either side of the one the overflow needs, every call ends as the memory
+    /// limit with a fixed text, whichever stop came first, and no catch clause runs.
+    #[test]
+    fn an_overflow_with_the_heap_nearly_full_runs_no_catch() {
+        let _probe = crate::EngineProbe::enter();
+        let body = "function invoke(i){ function f(n){ var s = 'x'.repeat(8192); return f(n + 1) + s.length; } \
+                    try { return f(0); } catch (e) { mark(); return 'resumed'; } }";
+        let script = format!("{PRE}{body}");
+        let mut details = std::collections::BTreeSet::new();
+        let mut both = Vec::new();
+        for kib in (1024..=3072).step_by(8) {
+            let heap = kib * 1024;
+            let e = fail(run_with_limits(script.as_bytes(), MAX_INTERRUPT_TICKS, heap), "frames that each hold an array");
+            assert_eq!(e.code, "memory-limit", "heap {kib}K: {}", e.message);
+            let (marked, overflowed, refused) = flags_after(&script, MAX_INTERRUPT_TICKS, heap);
+            assert!(!marked, "heap {kib}K: the guest ran after the stop");
+            if overflowed && refused {
+                both.push(kib);
+            }
+            details.insert(e.message);
+        }
+        assert!(!both.is_empty(), "no cap of the sweep refused the overflow's own error object");
+        let want: std::collections::BTreeSet<String> = [STACK_LIMIT_DETAIL, "script heap limit exceeded"].map(String::from).into();
+        assert_eq!(details, want, "the sweep did not cross from one stop to the other");
     }
 
     /// The runner's own bridge must not turn the pending overflow into a fresh, catchable error: `llm.complete`

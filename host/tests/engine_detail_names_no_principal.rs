@@ -41,6 +41,7 @@ const ALLOW: &[(&str, &str, &str, usize, &str)] = &[
     ("wasm_exec/data.rs", "", "let caller = principal.label();", 1, "ownership comparison and ACL owner input; its refusal text is fixed"),
     ("wasm_exec/data.rs", "", "crate::secrets::audit(\"delete\"", 2, "operator audit line"),
     ("wasm_exec/data.rs", "", "row.attrs.str_of(\"$owner\") == Some(principal.label())", 1, "ownership comparison"),
+    ("wasm_exec/data.rs", "", "row.attrs.str_of(\"$owner\") != Some(principal.label())", 1, "ownership comparison: an owner's own hidden row stays in the query"),
     ("wasm_exec/data.rs", "", ".map(|o| o == principal.label())", 1, "ownership comparison"),
     ("wasm_exec/data.rs", "", "acl_owner_of(attrs, pending_create.then(|| principal.label()))", 1, "ACL owner resolution input"),
     ("wasm_exec/data.rs", "", "acl_owner_of(instance_attrs, pending_create.then(|| principal.label()))", 1, "ACL owner resolution input"),

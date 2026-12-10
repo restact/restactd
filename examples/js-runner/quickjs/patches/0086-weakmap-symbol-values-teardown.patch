@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Preston <johnprestonmail@gmail.com>
+Date: Thu, 12 Nov 2026 21:56:39 +0400
+Subject: [PATCH] Free the values of symbol-keyed WeakMap entries before the
+ last collection
+
+A WeakMap entry keyed by a symbol holds its value through a counted reference the cycle collector never sees, because
+a symbol is not a collected object. When the runtime is freed, the final collection cannot free such a value, and the
+value keeps its shape, prototype and realm alive, so the free of the runtime stops on its list-empty assertion (the
+runner traps, and a script that ended with the three statements `var s = Symbol(); var wm = new WeakMap(); wm.set(s,
+{});` ends its call that way instead of answering) and a build without assertions leaves the heap allocated.
+JS_FreeRuntime now resets the weak references of every symbol that still has some before that collection, holding its
+own reference across each reset because the value freed may hold the last one on its key. The fork's api-test case is
+not taken. quickjs-ng master (a36054a06) does not have this fix.
+
+Backported from TelegramMessenger/quickjs d128cac (quickjs-ng#1917).
+Upstream: https://github.com/TelegramMessenger/quickjs/commit/d128cac12291697f72b6eb59e616ba413c1597f0
+License: MIT
+---
+ quickjs.c | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/quickjs.c b/quickjs.c
+index be62074..7a76fd5 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -2849,6 +2849,17 @@ void JS_FreeRuntime(JSRuntime *rt)
+     }
+     init_list_head(&rt->job_list);
+ 
++    /* the values of weak map entries keyed by a symbol are not seen by the GC */
++    for(i = 0; i < rt->atom_size; i++) {
++        JSAtomStruct *p = rt->atom_array[i];
++        if (!atom_is_free(p) && p->atom_type == JS_ATOM_TYPE_SYMBOL &&
++            p->first_weak_ref) {
++            JS_REF_COUNT(p)++;
++            reset_weak_ref(rt, &p->first_weak_ref);
++            JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_SYMBOL, p));
++        }
++    }
++
+     JS_RunGC(rt);
+ 
+ #ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
+-- 
+2.56.1

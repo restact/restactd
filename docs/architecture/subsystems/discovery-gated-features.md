@@ -4,6 +4,7 @@ name: 'Discovery-gated optional features: small core + advertised extensions'
 sources:
   - path: host/src/discovery.rs
   - path: host/src/openapi_doc.rs
+  - path: host/src/mcp_facet.rs
   - path: host/src/verb_schema.rs
   - path: conformance/src/main.rs
   - path: conformance/src/checkdocs.rs
@@ -25,7 +26,7 @@ under `atomic-invocation`, ...) is simply NOT advertised. A verb may require a f
 unsupported one is a `501`.
 
 **Rule for every change:** a new capability is optional and advertised, never assumed. The
-normative definition is the core protocol draft ([source](https://github.com/stackumi/restact/blob/main/draft-byrd-restact-protocol-00.md)) or, for a feature an extension defines, that extension's draft (the feature-tokens registry names which);
+normative definition is the core protocol draft ([source](https://github.com/restact/restact/blob/main/draft-byrd-restact-protocol-00.md)) or, for a feature an extension defines, that extension's draft (the feature-tokens registry names which);
 the discovery document's concrete schema is
 `openapi/x-restact-extension.schema.json` (strict, `additionalProperties: false`, extended via
 new `$defs`, checked by `openapi/scripts/validate.py`).
@@ -36,6 +37,11 @@ advertised features (an unadvertised optional feature is skipped, not failed;
 serves `GET /openapi.json` (ADR-0054) from the same descriptor source discovery redacts from, so it
 never reveals more than discovery shows the same caller. Both list only the verbs the caller may read, invoke or manage, and answer `401` to a bad credential. Downstream, the `restact` client core (`cli/src/discovery.rs`) and the bridge on top of
 it treat unadvertised features as absent too.
+
+Each entry of the discovery `verbs` array is built by one function, `verb_entry_json`, which both discovery and the `/mcp`
+facet's `list_verbs` call. It adds `ownedByCaller` (feature `verb-owned-by-caller`, ADR-0191) beside `route` and
+`verb`: the caller compared with the stored owner, false for anonymous, never inside the descriptor that `meta` and
+`/openapi.json` reuse. The entry is true only when `DeployedVerb.owner_authored` also holds: the record's `code_written_by`, `declarations_written_by` and `props_written_by` all name its owner (ADR-0191 D7), refreshed by each write of their kind and set by `apply_writers` beside `apply_history`, with an empty one meaning another principal's. `Registry::descriptors` yields one entry per route (at a native's key, the native; a record stored there is dormant).
 
 Every check id maps to the specification document and section that define it
 (`conformance/src/checkdocs.rs`), and the report label comes from that table. `--profile core`

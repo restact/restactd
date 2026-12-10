@@ -9,6 +9,8 @@ summary: >-
 ---
 # ADR-0123 — Source validation budget and timeout status (restact#491)
 
+Amended by [ADR-0193](0193-startup-seeding.md) (D9): a seeded script is validated under the fixed seed backstop, not the upload window.
+
 Accepted 2026-10-21. Amends [ADR-0024](0024-js-scripting-embed-interpret.md) and
 [ADR-0025](0025-python-scripting-tier-monty.md).
 
@@ -56,6 +58,10 @@ verdicts on the host's budget, not on the source.
 - Running a source verb re-parses the source on every invoke under the verb's own run fuel (200M by
   default), so a large source needs an explicit `fuel=` at upload to run. That cost is out of scope here.
 
-## Amendment (2026-11-10, stackumi/restact#74, restactd#1149): a server-ended deadline is 504
+## Amendment (2026-11-10, restact/restact#74, restactd#1149): a server-ended deadline is 504
 
 The core draft answers a request the server ends at its own deadline with `504` `timeout`, and `408` only for a request whose content was still arriving. The validation window is a capacity bound on unmetered work, not the request's deadline, so a window timeout stays 503 `unavailable` (Chris Byrd, 2026-11-10), the code the draft registers for a server at capacity. Read this record's "408 stays scoped to a terminated verb" as: a verb's wall clock, and any other request the server ends at its own deadline, is 504.
+
+## Amendment (2026-12-05, restactd#1957): built-in examples are outside the window
+
+The wall window bounds untrusted uploads. The built-in JavaScript and Python examples the host seeds at boot and on reset are operator files, so they are validated under a fixed 60 s backstop instead. On a slow node the 5 s window could elapse for a built-in, and the seed, which only logs a validation failure, left the verb undeployed (`404 verb-not-deployed`). A failure that is not a timeout still skips the example with its warning. Uploads, code replacement, policy rewrites and rollback keep the operator's window.

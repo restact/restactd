@@ -1,0 +1,155 @@
+# A minimal workflow with the structure scripts/ci/check-ci-jobs.py requires of ci.yml; its self-test breaks one
+# rule per case from this file.
+name: ci
+on:
+  pull_request:
+  schedule:
+    - cron: '17 6 * * *'
+env:
+  CARGO_NET_RETRY: 10
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'schedule' && 'schedule' || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+jobs:
+  classify:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    outputs:
+      heavy: ${{ steps.c.outputs.heavy }}
+      mcp: ${{ steps.c.outputs.mcp }}
+      plugins_e2e: ${{ steps.c.outputs.plugins_e2e }}
+    steps:
+      - id: c
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: scripts/ci/classify-event.sh "$EVENT" "$BASE_SHA" "$HEAD_SHA" "$DRAFT" "$REF" "$BASE_REF" | tee -a "$GITHUB_OUTPUT"
+  static:
+    runs-on: ubuntu-26.04
+    if: ${{ !cancelled() }}
+    timeout-minutes: 15
+    steps:
+      - run: make ci-static check-bare-wait check-bare-wait-selftest cpu-probe-test
+      - run: |
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o x \
+            https://example.invalid/x
+  plugins-static:
+    runs-on: ubuntu-26.04
+    if: ${{ !cancelled() }}
+    timeout-minutes: 5
+    steps:
+      - run: make plugins-check
+  supply-chain:
+    runs-on: ubuntu-26.04
+    if: ${{ !cancelled() }}
+    timeout-minutes: 10
+    steps:
+      - run: make deny
+  lint-test:
+    runs-on: ubuntu-26.04
+    needs: [classify]
+    if: ${{ !cancelled() && needs.classify.outputs.heavy != 'false' }}
+    timeout-minutes: 45
+    steps:
+      - run: make clippy
+  gate:
+    name: compile gate (check-unsafe + workspace clippy)
+    runs-on: ubuntu-26.04
+    needs: [classify]
+    if: ${{ !cancelled() && needs.classify.outputs.heavy != 'false' }}
+    timeout-minutes: 15
+    steps:
+      - uses: Swatinem/rust-cache@v2
+        if: ${{ github.event_name != 'schedule' }}
+        with:
+          shared-key: lint
+          save-if: false
+      - name: non-incremental cargo (nightly)
+        if: github.event_name == 'schedule'
+        run: echo CARGO_INCREMENTAL=0 >> "$GITHUB_ENV"
+      - run: make check-unsafe
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+  suites-host:
+    name: restactd tests (JS + Python required)
+    runs-on: ubuntu-26.04
+    needs: [classify, gate]
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.classify.outputs.heavy != 'false' }}
+    timeout-minutes: 70
+    env:
+      RESTACT_REQUIRE_JS: '1'
+      RESTACT_REQUIRE_PY: '1'
+    steps:
+      - uses: Swatinem/rust-cache@v2
+        if: ${{ github.event_name != 'schedule' }}
+        with:
+          shared-key: suites-host
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: non-incremental cargo (nightly)
+        if: github.event_name == 'schedule'
+        run: echo CARGO_INCREMENTAL=0 >> "$GITHUB_ENV"
+      - run: bash scripts/build-js-runner.sh
+      - run: bash scripts/build-examples.sh
+      - run: bash scripts/build-py-runner.sh
+      - run: scripts/ci/host-tests.sh
+  suites-lanes:
+    name: black-box suites (JS + Python required)
+    runs-on: ubuntu-26.04
+    needs: [classify, gate]
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.classify.outputs.heavy != 'false' }}
+    timeout-minutes: ${{ (inputs.lanes || vars.RESTACT_CI_LANES || '1') == '1' && 130 || 75 }}
+    steps:
+      - uses: Swatinem/rust-cache@v2
+        if: ${{ github.event_name != 'schedule' }}
+        with:
+          shared-key: suites-lanes
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: non-incremental cargo (nightly)
+        if: github.event_name == 'schedule'
+        run: echo CARGO_INCREMENTAL=0 >> "$GITHUB_ENV"
+      - run: bash scripts/build-js-runner.sh
+      - run: bash scripts/build-examples.sh
+      - run: bash scripts/build-py-runner.sh
+      - run: bash scripts/ci/lanes.sh
+        timeout-minutes: ${{ (inputs.lanes || vars.RESTACT_CI_LANES || '1') == '1' && 120 || 65 }}
+        env:
+          RESTACT_LANES: ${{ inputs.lanes || vars.RESTACT_CI_LANES || '1' }}
+          RESTACT_REQUIRE_JS: '1'
+          RESTACT_REQUIRE_PY: '1'
+          RESTACT_GATE_MCP: ${{ needs.classify.outputs.mcp }}
+          RESTACT_GATE_PLUGINS_E2E: ${{ needs.classify.outputs.plugins_e2e }}
+      - if: ${{ failure() || cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: suite-lanes
+          path: lanes/*.log
+  suites:
+    name: spike-smoke + conformance (JS + Python required)
+    runs-on: ubuntu-26.04
+    needs: [classify, gate, suites-host, suites-lanes]
+    if: ${{ !cancelled() }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: scripts/ci/ci-result.sh "$NEEDS"
+  postgres:
+    runs-on: ubuntu-26.04
+    needs: [classify, gate]
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.classify.outputs.heavy != 'false' }}
+    timeout-minutes: 35
+    steps:
+      - run: make postgres-test
+  otel:
+    runs-on: ubuntu-26.04
+    needs: [classify, gate]
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.classify.outputs.heavy != 'false' }}
+    timeout-minutes: 25
+    steps:
+      - run: make otel-tests
+  wasm-runner:
+    runs-on: ubuntu-26.04
+    needs: [classify, gate]
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.classify.outputs.heavy != 'false' }}
+    timeout-minutes: 30
+    steps:
+      - run: make wasm-runner

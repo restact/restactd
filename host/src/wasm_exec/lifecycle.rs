@@ -923,7 +923,8 @@ impl WasmtimeExecutor {
         let granted_compose = rec.granted_compose && declares_compose(&imports);
         let granted_data = rec.granted_data && declares_data(&imports);
         let granted_event = rec.granted_event && declares_event(&imports);
-        let granted_llm = rec.granted_llm && declares_llm(&imports);
+        // The record holds the declared grant; `llm` is also never effective for a function (ADR-0095 D4).
+        let granted_llm = effective_llm_grant(VerbKind::from_str(&rec.kind), &imports, rec.granted_llm);
         // ADR-0111 F5: `$`-prefixed names are host-reserved; the management API
         // refuses new declarations of them, and a legacy stored one is dropped
         // here (inert) so it can never govern a data-plane write.
@@ -960,6 +961,7 @@ impl WasmtimeExecutor {
                 granted_data,
                 granted_event,
                 granted_llm,
+                declared: DeclaredGrants { compose: rec.granted_compose, data: rec.granted_data, event: rec.granted_event, llm: rec.granted_llm },
                 http: rec.http.clone(),
                 source_media_type: rec.source_media_type.clone(),
                 source_sha256: rec.source_sha256.clone(),
@@ -973,6 +975,7 @@ impl WasmtimeExecutor {
                 invoker_grant: rec.invoker_grant,
                 elevated: rec.delegation.stamp.clone(),
                 paused: rec.paused,
+                owner_authored: rec.owner_authored(),
                 code_fault,
                 native: None,
             },

@@ -13,10 +13,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use restactd::HostBuilder;
+#[path = "common/drained.rs"]
+mod drained;
 #[path = "common/private_tempdir.rs"]
 mod private_tempdir;
 
 
+#[path = "common/shared_compile_cache.rs"]
+mod shared_compile_cache;
 #[path = "support/bound_port.rs"]
 mod bound_port;
 use bound_port::wait_for_bound_port;
@@ -35,29 +39,14 @@ fn host_child() {
 
 type Log = Arc<Mutex<Vec<u8>>>;
 
-fn drain(mut s: impl Read + Send + 'static) -> Log {
-    let log: Log = Arc::new(Mutex::new(Vec::new()));
-    let l2 = log.clone();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 8192];
-        while let Ok(n) = s.read(&mut buf) {
-            if n == 0 {
-                break;
-            }
-            l2.lock().unwrap().extend_from_slice(&buf[..n]);
-        }
-    });
-    log
-}
-
 fn text(l: &Log) -> String {
     String::from_utf8_lossy(&l.lock().unwrap()).into_owned()
 }
 
-fn spawn_child(prefix: &str) -> Child {
+fn spawn_child(prefix: &str) -> (Child, shared_compile_cache::FirstCompile) {
     let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "host_child", "--nocapture", "--test-threads=1"])
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", "host_child", "--nocapture", "--test-threads=1"])
         .current_dir(&repo)
         .env("SEAM_CHILD", "1")
         .env("SEAM_PREFIX", prefix)
@@ -71,9 +60,9 @@ fn spawn_child(prefix: &str) -> Child {
         .env_remove("RESTACT_RESERVED_SUBJECT_PREFIXES")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn child host")
+        .stderr(Stdio::piped());
+    let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
+    (cmd.spawn().expect("spawn child host"), warm)
 }
 
 fn put(port: u16, path: &str, subject: &str) -> u16 {
@@ -98,14 +87,16 @@ fn a_builder_reserved_prefix_is_enforced_by_the_booted_host() {
     if std::env::var("SEAM_CHILD").as_deref() == Ok("1") {
         return;
     }
-    let mut child = spawn_child("agent:");
-    let out = drain(child.stdout.take().unwrap());
-    let err = drain(child.stderr.take().unwrap());
+    let (mut child, warm) = spawn_child("agent:");
+    let (out, _out_reader) = drained::spawn_reader(child.stdout.take().unwrap());
+    let (err, mut err_reader) = drained::spawn_reader(child.stderr.take().unwrap());
     let port = wait_for_bound_port(&mut child, &out, &err, Duration::from_secs(90));
+    warm.warmed(&text(&out));
     let refused = put(port, "/v1/seam/a", "agent:ws:slug");
     let served = put(port, "/v1/seam/b", "repo:x");
     let _ = child.kill();
     let _ = child.wait();
+    drained::finish(&mut err_reader, &err, "stderr");
     assert_eq!(refused, 401, "the builder-reserved prefix must be refused; stderr:\n{}", text(&err));
     assert_eq!(served, 201, "a colon subject outside the prefix is served; stderr:\n{}", text(&err));
 }
@@ -117,9 +108,9 @@ fn an_empty_builder_prefix_is_a_boot_error() {
     if std::env::var("SEAM_CHILD").as_deref() == Ok("1") {
         return;
     }
-    let mut child = spawn_child("");
-    let out = drain(child.stdout.take().unwrap());
-    let err = drain(child.stderr.take().unwrap());
+    let (mut child, _first_compile) = spawn_child("");
+    let (out, mut out_reader) = drained::spawn_reader(child.stdout.take().unwrap());
+    let (err, mut err_reader) = drained::spawn_reader(child.stderr.take().unwrap());
     let deadline = Instant::now() + Duration::from_secs(90);
     let mut status = None;
     while Instant::now() < deadline {
@@ -133,7 +124,8 @@ fn an_empty_builder_prefix_is_a_boot_error() {
         let _ = child.kill();
     }
     let _ = child.wait();
-    std::thread::sleep(Duration::from_millis(150));
+    drained::finish(&mut out_reader, &out, "stdout");
+    drained::finish(&mut err_reader, &err, "stderr");
     let (o, e) = (text(&out), text(&err));
     let st = status.unwrap_or_else(|| panic!("the host booted instead of refusing; stdout:\n{o}\nstderr:\n{e}"));
     assert!(!st.success(), "exit status {st}; stderr:\n{e}");
@@ -152,19 +144,19 @@ fn a_non_unicode_reservation_variable_is_a_boot_error() {
         return;
     }
     for var in ["RESTACT_RESERVED_SUBJECT_PREFIXES", "RESTACT_EXTERNAL_SUBJECT_ALLOW"] {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_restactd"))
-            .env("RESTACT_BIND", "127.0.0.1:0")
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_restactd"));
+        cmd.env("RESTACT_BIND", "127.0.0.1:0")
             .env("RESTACT_JWT_SECRET", SECRET)
             .env_remove("RESTACT_DATABASE_URL")
             .env_remove("RESTACT_DATA_DIR")
             .env(var, std::ffi::OsStr::from_bytes(b"agent:\xff"))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn");
-        let _out = drain(child.stdout.take().unwrap());
-        let err = drain(child.stderr.take().unwrap());
+            .stderr(Stdio::piped());
+        let _first_compile = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
+        let mut child = cmd.spawn().expect("spawn");
+        let (out, mut out_reader) = drained::spawn_reader(child.stdout.take().unwrap());
+        let (err, mut err_reader) = drained::spawn_reader(child.stderr.take().unwrap());
         let deadline = Instant::now() + Duration::from_secs(90);
         let mut status = None;
         while Instant::now() < deadline {
@@ -178,7 +170,8 @@ fn a_non_unicode_reservation_variable_is_a_boot_error() {
             let _ = child.kill();
         }
         let _ = child.wait();
-        std::thread::sleep(Duration::from_millis(150));
+        drained::finish(&mut out_reader, &out, "stdout");
+        drained::finish(&mut err_reader, &err, "stderr");
         let e = text(&err);
         let st = status.unwrap_or_else(|| panic!("{var}: the host booted instead of refusing; stderr:\n{e}"));
         assert!(!st.success(), "{var}: exit status {st}");

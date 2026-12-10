@@ -87,6 +87,16 @@ pub enum CodeFault {
     Missing,
 }
 
+/// The grants a deployment declared (`?compose=`, `?object=`, `?event=`, `?llm=`; allow unless `deny`),
+/// before the code's imports narrow them. Mirrors the stored record's `granted_*` fields.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeclaredGrants {
+    pub compose: bool,
+    pub data: bool,
+    pub event: bool,
+    pub llm: bool,
+}
+
 /// A deployed verb.
 pub struct DeployedVerb {
     /// Content hash: the lazy-compile cache key (and the content-addressed store
@@ -103,7 +113,7 @@ pub struct DeployedVerb {
     pub action_calls: HashSet<String>,
     /// Authorization policy (MOO subset; ADR-0017).
     pub policy: Policy,
-    /// Whether the host GRANTS the compose capability (⊆ declared; E-3).
+    /// Whether the host GRANTS the compose capability: declared AND imported (E-3).
     pub granted_compose: bool,
     /// Whether the host GRANTS the object-data capability (⊆ declared; ADR-0023).
     pub granted_data: bool,
@@ -113,6 +123,10 @@ pub struct DeployedVerb {
     /// declared; ADR-0095). A `function`-kind verb can never have this true in
     /// practice — deploy refuses a `function` that declares `llm` (D4).
     pub granted_llm: bool,
+    /// The declared grants the four above are derived from. A code-only replacement or a policy write
+    /// re-derives the effective grants from these, so an import a replacement drops and a later one
+    /// restores does not withdraw the grant for good.
+    pub declared: DeclaredGrants,
     /// The HTTP-verb declaration (ADR-0161 D4); `None` for a verb that is not one.
     pub http: Option<crate::http_verb::HttpDecl>,
     /// The source language the verb was authored in (MIME; ADR-0010), e.g.
@@ -154,6 +168,9 @@ pub struct DeployedVerb {
     pub elevated: Option<crate::store::DelegatedWrite>,
     /// ADR-0111 D4: a paused lifecycle hook is not fired. Never in `VerbInfo`.
     pub paused: bool,
+    /// The owner wrote the verb's code, declarations and data-property declarations (ADR-0191 D7),
+    /// derived from the record's writer fields. False for a native verb.
+    pub owner_authored: bool,
     /// Set on a fenced entry: the record is indexed for its declarations, policy and place in resolution,
     /// but its code could not be read, so it never runs (ADR-0016).
     pub code_fault: Option<CodeFault>,
@@ -161,7 +178,7 @@ pub struct DeployedVerb {
     /// to this host Rust function instead of compiling/instantiating wasm — but
     /// still resolves, composes, ACL-gates, and bills like any verb. `None` for an
     /// ordinary wasm/source verb. Native verbs are registered at startup (never
-    /// uploaded) and act as DEFAULTS an uploaded verb at the same key shadows.
+    /// uploaded); an upload never takes their key, and shadows one at a more specific route only if it opted in.
     pub native: Option<crate::wasm_exec::NativeHandler>,
 }
 
@@ -244,6 +261,28 @@ pub struct VerbInfo {
     /// The verb's execute/read/write policy (ADR-0139): discovery lists the verb only to a
     /// principal that policy admits. Read from the same registry entry as the rest of the descriptor.
     pub policy: crate::policy::Policy,
+    /// Whether the owner wrote the code and every declaration (ADR-0191 D7); the ownership marker needs it.
+    pub owner_authored: bool,
+}
+
+/// How a definition write collides with a native verb (ADR-0052 sub-decision 2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeConflict {
+    /// The write names a native verb's own route; refused whatever the native's `shadow` says.
+    Key,
+    /// The write would define a route that wins over a `Shadow::Deny` native on some path.
+    Shadow,
+}
+
+/// The kind of write whose conflict with a native verb is asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeWrite {
+    /// Defines or replaces code: `POST /v1/modules`, `PUT :verb/code`, `POST :verb/rollback`.
+    Define,
+    /// `PUT :verb/policy`: also creates a definition at a route with no exact upload of its own (instance-path creation).
+    Policy,
+    /// Changes or removes a definition that exists: `DELETE :verb/code`, `PUT :verb/props`.
+    Edit,
 }
 
 struct Entry {
@@ -251,11 +290,12 @@ struct Entry {
     path: Vec<Seg>,
     verb: String,
     dv: Arc<DeployedVerb>,
-    /// Whether this entry is a native (host-registered) DEFAULT (ADR-0052). An
-    /// uploaded entry and a native default may COEXIST at the same `(path, verb)`
-    /// key; the uploaded one shadows the native default at resolution time (so
-    /// removing the upload re-exposes the default).
+    /// Whether this entry is a native (host-registered) verb (ADR-0052). An upload and a native may
+    /// COEXIST at the same `(path, verb)` key (a record stored before the registration); the native is
+    /// the definition there and the upload is dormant (see `Entries::dormant`).
     is_native: bool,
+    /// For a native default: an upload that would win over it on some path is refused (`Shadow::Deny`).
+    shadow_deny: bool,
     /// Registry write sequence at which this entry was last written (see [`Registry::mark`]).
     stamp: u64,
 }
@@ -336,10 +376,10 @@ impl Node {
     }
 
     /// The stamp of the most specific entry whose pattern matches `concrete` exactly. Trying the literal
-    /// child before the wildcard at each segment is the leftmost-literal rule (see `rank`); an uploaded
-    /// entry outranks a native default at one pattern (ADR-0052).
+    /// child before the wildcard at each segment is the leftmost-literal rule (see `rank`); a native
+    /// outranks an upload at one pattern (ADR-0052).
     fn best(&self, concrete: &[&str]) -> Option<u64> {
-        let Some((head, rest)) = concrete.split_first() else { return self.slots[0].or(self.slots[1]) };
+        let Some((head, rest)) = concrete.split_first() else { return self.slots[1].or(self.slots[0]) };
         if let Some(s) = self.lits.get(*head).and_then(|c| c.best(rest)) {
             return Some(s);
         }
@@ -358,15 +398,62 @@ struct Entries {
     roots: HashMap<String, Node>,
     /// How many uploaded entries run each sha, so "no route references it" is a lookup.
     uploaded_refs: HashMap<String, usize>,
+    /// Stamps of uploaded entries that sit at the exact key of a native verb. The native is the definition
+    /// there (ADR-0052), so such an entry is never resolved, listed or served; it stays stored and becomes
+    /// live again if the native is gone.
+    dormant: std::collections::HashSet<u64>,
+    /// How many natives with `shadow_deny` each verb name has, so a write of another name skips the shadow walk.
+    deny_natives: HashMap<String, usize>,
 }
 
 impl Entries {
-    /// Every entry in write order. Each step is counted in tests, so an index regressing to a scan shows.
+    /// Every live entry in write order (a dormant upload is skipped). Each step is counted in tests, so an
+    /// index regressing to a scan shows.
     fn iter(&self) -> impl Iterator<Item = &Entry> {
+        let it = self.by_stamp.iter().filter(|(s, _)| !self.dormant.contains(s)).map(|(_, e)| e);
+        #[cfg(test)]
+        let it = it.inspect(|_| work::ENTRY_VISIT.with(|c| c.set(c.get() + 1)));
+        it
+    }
+
+    /// Every entry, a dormant upload included. Property declarations resolve over this: a dormant record's
+    /// declarations keep their ACLs after a native registers at its key, so registering a native never loosens
+    /// who may read or write a property.
+    fn iter_all(&self) -> impl Iterator<Item = &Entry> {
         let it = self.by_stamp.values();
         #[cfg(test)]
         let it = it.inspect(|_| work::ENTRY_VISIT.with(|c| c.set(c.get() + 1)));
         it
+    }
+
+    /// Whether a native default with `shadow_deny` has a pattern that a definition at `q` would beat on some
+    /// path: `q` is deeper, or of the same depth with the literal at the first segment where the two differ
+    /// (they agree segment by segment otherwise). `q` equal to the native's own pattern is not a shadow.
+    /// Walks only the verb's trie, down the segments of `q`.
+    fn shadows_deny_native(&self, q: &[Seg], verb: &str) -> bool {
+        if !self.deny_natives.contains_key(verb) {
+            return false;
+        }
+        let Some(root) = self.roots.get(verb) else { return false };
+        // `first_diff`: whether `q` holds the literal at the first segment where the paths differ.
+        fn walk(es: &Entries, node: &Node, q: &[Seg], first_diff: Option<bool>) -> bool {
+            let native_denies = node.slots[1].and_then(|s| es.by_stamp.get(&s)).is_some_and(|e| e.shadow_deny);
+            if native_denies && (!q.is_empty() || first_diff == Some(true)) {
+                return true;
+            }
+            let Some((head, rest)) = q.split_first() else { return false };
+            match head {
+                Seg::Lit(l) => {
+                    node.lits.get(l).is_some_and(|c| walk(es, c, rest, first_diff))
+                        || node.wild.as_deref().is_some_and(|c| walk(es, c, rest, first_diff.or(Some(true))))
+                }
+                Seg::Wild => {
+                    node.lits.values().any(|c| walk(es, c, rest, first_diff.or(Some(false))))
+                        || node.wild.as_deref().is_some_and(|c| walk(es, c, rest, first_diff))
+                }
+            }
+        }
+        walk(self, root, q, None)
     }
 
     /// The entry of the given kind at exactly `(path, verb)`.
@@ -383,11 +470,27 @@ impl Entries {
 
     fn take(&mut self, path: &[Seg], verb: &str, native: bool) -> Option<Entry> {
         let root = self.roots.get_mut(verb)?;
+        let sibling = root.at(path).and_then(|n| n.slots[usize::from(!native)]);
         let stamp = root.unset(path, usize::from(native))?;
         if root.is_empty() {
             self.roots.remove(verb);
         }
         let e = self.by_stamp.remove(&stamp)?;
+        self.dormant.remove(&stamp);
+        if e.is_native {
+            // The upload under a removed native is live again.
+            if let Some(s) = sibling {
+                self.dormant.remove(&s);
+            }
+            if e.shadow_deny {
+                if let Some(n) = self.deny_natives.get_mut(verb) {
+                    *n -= 1;
+                    if *n == 0 {
+                        self.deny_natives.remove(verb);
+                    }
+                }
+            }
+        }
         if !e.is_native {
             if let Some(n) = self.uploaded_refs.get_mut(&e.dv.sha256) {
                 *n -= 1;
@@ -401,17 +504,31 @@ impl Entries {
 
     /// Add `e`; its key's slot of that kind must be empty (`take` first).
     fn put(&mut self, e: Entry) {
-        let slot = &mut self.roots.entry(e.verb.clone()).or_default().at_or_insert(&e.path).slots[usize::from(e.is_native)];
+        let node = self.roots.entry(e.verb.clone()).or_default().at_or_insert(&e.path);
+        let sibling = node.slots[usize::from(!e.is_native)];
+        let slot = &mut node.slots[usize::from(e.is_native)];
         debug_assert!(slot.is_none(), "put over an occupied slot: take it first");
         *slot = Some(e.stamp);
+        // Of an upload and a native at one key, the upload is dormant.
+        if let Some(s) = sibling {
+            self.dormant.insert(if e.is_native { s } else { e.stamp });
+        }
+        if e.is_native && e.shadow_deny {
+            *self.deny_natives.entry(e.verb.clone()).or_default() += 1;
+        }
         if !e.is_native {
             *self.uploaded_refs.entry(e.dv.sha256.clone()).or_default() += 1;
         }
         self.by_stamp.insert(e.stamp, e);
     }
 
+    /// Drop every upload and keep the natives: they are the host's own registrations, not stored state, so
+    /// a reset must not leave their keys open to a deployment.
     fn clear(&mut self) {
-        *self = Self::default();
+        let natives: Vec<Entry> = std::mem::take(self).by_stamp.into_values().filter(|e| e.is_native).collect();
+        for e in natives {
+            self.put(e);
+        }
     }
 
     /// Of `shas`, those no uploaded entry references (each once).
@@ -521,8 +638,8 @@ impl Registry {
         self.tombs.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
-    /// Remove every entry (the operator clean-reset, ADR-0047). Subsequent
-    /// resolves 404 until bootstrap / new deploys repopulate the index.
+    /// Remove every uploaded entry (the operator clean-reset, ADR-0047); the natives stay. Subsequent
+    /// resolves of an uploaded verb 404 until bootstrap / new deploys repopulate the index.
     ///
     /// Records no tombstones: the reset holds the reconcile lock across this clear and the store
     /// wipe, so no reconcile can read the store in between. A `refresh_held` takes no reconcile
@@ -548,7 +665,7 @@ impl Registry {
     ) -> Option<(String, String)> {
         let pattern = parse_pattern(object_path);
         let r = self.inner.read_safe();
-        for e in r.iter() {
+        for e in r.iter_all() {
             if e.path == pattern && e.verb != verb && (e.is_native || !natives_only) {
                 for p in &e.dv.data_properties {
                     if names.iter().any(|n| n == &p.name) {
@@ -565,6 +682,33 @@ impl Registry {
     /// existing identical `(path, verb)` definition. Returns the shas the replacement left
     /// without a route.
     pub fn insert(&self, object_path: &str, verb: &str, dv: DeployedVerb) -> Vec<String> {
+        self.insert_entry(object_path, verb, dv, false)
+    }
+
+    /// [`Registry::insert`] for a native default (`dv.native` set); `shadow_deny` refuses uploads that
+    /// would win over it (ADR-0052).
+    pub fn insert_native(&self, object_path: &str, verb: &str, dv: DeployedVerb, shadow_deny: bool) -> Vec<String> {
+        self.insert_entry(object_path, verb, dv, shadow_deny)
+    }
+
+    /// How a `write` at `(object_path, verb)` collides with a registered native verb: at its own key
+    /// (whatever its `shadow`), or by creating a definition that wins over a `Shadow::Deny` native on some
+    /// path. Reads the registry only.
+    pub fn native_conflict(&self, object_path: &str, verb: &str, write: NativeWrite) -> Option<NativeConflict> {
+        let q = parse_pattern(object_path);
+        let r = self.inner.read_safe();
+        if r.get(&q, verb, true).is_some() {
+            return Some(NativeConflict::Key);
+        }
+        let creates = match write {
+            NativeWrite::Define => true,
+            NativeWrite::Policy => r.get(&q, verb, false).is_none(),
+            NativeWrite::Edit => false,
+        };
+        (creates && r.shadows_deny_native(&q, verb)).then_some(NativeConflict::Shadow)
+    }
+
+    fn insert_entry(&self, object_path: &str, verb: &str, dv: DeployedVerb, shadow_deny: bool) -> Vec<String> {
         let path = parse_pattern(object_path);
         let is_native = dv.native.is_some();
         let mut w = self.inner.write_safe();
@@ -593,7 +737,7 @@ impl Registry {
             _ => Vec::new(),
         };
         let stamp = self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-        w.put(Entry { path, verb: verb.to_string(), dv: Arc::new(dv), is_native, stamp });
+        w.put(Entry { path, verb: verb.to_string(), dv: Arc::new(dv), is_native, shadow_deny: is_native && shadow_deny, stamp });
         w.unreferenced(replaced)
     }
 
@@ -688,7 +832,7 @@ impl Registry {
             // Among the verbs declaring `name` at this level, the most-specific
             // object wins (literal over wildcard), so the choice is deterministic.
             let declarers = r
-                .iter()
+                .iter_all()
                 .filter(|e| e.dv.data_properties.iter().any(|p| p.name == name));
             if let Some(e) = most_specific(declarers, anc) {
                 if let Some(p) = e.dv.data_properties.iter().find(|p| p.name == name) {
@@ -699,15 +843,25 @@ impl Registry {
         None
     }
 
-    /// Every registered declaration of data property `name`, at ANY object path.
-    /// Backs the query ordering gate (restact#261): whether the caller can read the
-    /// column on EVERY row is decided from these, without a per-path probe.
-    pub fn declarations_named(&self, name: &str) -> Vec<PropertyDef> {
+    /// The declarations of `name` whose pattern can cover some row under the string prefix `prefix`: the
+    /// pattern is an ancestor of, equal to, or below the prefix's path, wildcards matching any segment. A
+    /// declaration elsewhere covers none of those rows, so it must not decide how this query orders them.
+    pub fn declarations_named_under(&self, name: &str, prefix: &str) -> Vec<PropertyDef> {
         if crate::wasm_exec::props::is_reserved_property(name) {
             return Vec::new();
         }
+        let segs = split_segments(prefix);
+        let partial = !prefix.is_empty() && !prefix.ends_with('/');
+        let covers = |pattern: &[Seg]| {
+            pattern.iter().zip(&segs).enumerate().all(|(i, (p, s))| match p {
+                Seg::Wild => true,
+                Seg::Lit(l) if partial && i + 1 == segs.len() => l.starts_with(*s),
+                Seg::Lit(l) => l == s,
+            })
+        };
         let r = self.inner.read_safe();
-        r.iter()
+        r.iter_all()
+            .filter(|e| covers(&e.path))
             .flat_map(|e| e.dv.data_properties.iter())
             .filter(|p| p.name == name)
             .cloned()
@@ -727,7 +881,7 @@ impl Registry {
         let names: Vec<String> = {
             let r = self.inner.read_safe();
             let mut names: Vec<String> = Vec::new();
-            for e in r.iter() {
+            for e in r.iter_all() {
                 let matches_ancestor =
                     (0..=concrete.len()).any(|n| pattern_matches(&e.path, &concrete[..n]));
                 if matches_ancestor {
@@ -751,13 +905,12 @@ impl Registry {
     /// Resolve the verb registered EXACTLY at `(object_path, verb)` — no ancestor
     /// walk (ADR-0060 D1: a redeploy over an existing registration is gated on
     /// THAT registration's own policy, never an ancestor's). If an uploaded entry
-    /// and a native default coexist at the same key (ADR-0052), the uploaded one
-    /// wins — same ranking `most_specific` applies, restricted to this one key
-    /// (a native default still counts as a registration when nothing shadows it).
+    /// and a native coexist at the same key (ADR-0052), the native wins — same
+    /// ranking `most_specific` applies, restricted to this one key.
     pub fn resolve_exact(&self, object_path: &str, verb: &str) -> Option<Arc<DeployedVerb>> {
         let pattern = parse_pattern(object_path);
         let r = self.inner.read_safe();
-        r.get(&pattern, verb, false).or_else(|| r.get(&pattern, verb, true)).map(|e| e.dv.clone())
+        r.get(&pattern, verb, true).or_else(|| r.get(&pattern, verb, false)).map(|e| e.dv.clone())
     }
 
     /// Every same-level pair of distinct patterns for one verb name that match a common path and
@@ -977,6 +1130,7 @@ impl Registry {
                     invoker_grant: e.dv.invoker_grant,
                     elevated: e.dv.elevated.clone(),
                     policy: e.dv.policy.clone(),
+                    owner_authored: e.dv.owner_authored,
                 });
             }
         }
@@ -993,11 +1147,11 @@ impl Registry {
             .collect()
     }
 
-    /// Verb descriptors for the discovery document, sorted by route.
+    /// Verb descriptors for the discovery document, sorted by route. One per route: at a native's key
+    /// the native is the definition that runs, so a stored upload there is left out (ADR-0191 D2).
     pub fn descriptors(&self) -> Vec<VerbInfo> {
-        let mut v: Vec<VerbInfo> = self
-            .inner
-            .read_safe()
+        let r = self.inner.read_safe();
+        let mut v: Vec<VerbInfo> = r
             .iter()
             .map(|e| {
                 let mut calls: Vec<String> = e.dv.allowed_calls.iter().cloned().collect();
@@ -1026,6 +1180,7 @@ impl Registry {
                     invoker_grant: e.dv.invoker_grant,
                     elevated: e.dv.elevated.clone(),
                     policy: e.dv.policy.clone(),
+                    owner_authored: e.dv.owner_authored,
                 }
             })
             .collect();
@@ -1178,10 +1333,10 @@ fn most_specific<'a>(
 ) -> Option<&'a Entry> {
     entries
         .filter(|e| pattern_matches(&e.path, concrete))
-        // Rank by (leftmost-literal order, is-uploaded): the literal prefix decides,
-        // and at the SAME pattern an UPLOADED verb outranks a native default
-        // (ADR-0052). Order-independent: it depends only on the entries' properties.
-        .max_by_key(|e| (rank(&e.path), usize::from(!e.is_native)))
+        // Rank by (leftmost-literal order, is-native): the literal prefix decides,
+        // and at the SAME pattern a native outranks an upload (ADR-0052).
+        // Order-independent: it depends only on the entries' properties.
+        .max_by_key(|e| (rank(&e.path), usize::from(e.is_native)))
 }
 
 fn render_route(path: &[Seg], verb: &str) -> String {
@@ -1340,6 +1495,8 @@ mod tests {
 
     fn dv(kind: VerbKind) -> DeployedVerb {
         DeployedVerb {
+            declared: Default::default(),
+            owner_authored: false,
             http: None,
             sha256: "deadbeef".into(),
             kind,
@@ -1479,11 +1636,67 @@ mod tests {
     }
 
     #[test]
-    fn resolve_exact_prefers_uploaded_over_coexisting_native() {
-        // ADR-0060 D1: when an upload and a native default coexist at the same
-        // key, resolve_exact answers with the uploaded entry (same precedence as
-        // `most_specific`/`resolve`) — but a BARE native default still resolves
-        // (natives count as registrations).
+    fn native_conflict_follows_segment_agreement_depth_and_literal_rules() {
+        use NativeConflict::{Key, Shadow};
+        let r = Registry::new();
+        r.insert_native("feed/{id}", "t", dv_native(VerbKind::Action), true);
+        r.insert_native("open/{id}", "t", dv_native(VerbKind::Action), false);
+        r.insert_native("mix/{id}/c", "t", dv_native(VerbKind::Action), true);
+        let c = |p: &str, v: &str| r.native_conflict(p, v, NativeWrite::Define);
+        // A native's own key conflicts whatever its opt-in; `{name}` is the same segment as `{id}`.
+        assert_eq!(c("feed/{id}", "t"), Some(Key));
+        assert_eq!(c("feed/{x}", "t"), Some(Key));
+        assert_eq!(c("open/{id}", "t"), Some(Key));
+        // Deeper, or the same depth with the literal where the native has `{id}`.
+        assert_eq!(c("feed/{id}/sub", "t"), Some(Shadow));
+        assert_eq!(c("feed/7/sub/{id}", "t"), Some(Shadow));
+        assert_eq!(c("feed/7", "t"), Some(Shadow));
+        assert_eq!(c("mix/x/{id}", "t"), Some(Shadow));
+        assert_eq!(c("mix/x/c", "t"), Some(Shadow));
+        // A native that allows shadowing never conflicts below its own key.
+        assert_eq!(c("open/7", "t"), None);
+        assert_eq!(c("open/{id}/sub", "t"), None);
+        // Shallower, unrelated, another name, or the native holds the literal where the upload has `{id}`.
+        assert_eq!(c("feed", "t"), None);
+        assert_eq!(c("", "t"), None);
+        assert_eq!(c("feeds/7", "t"), None);
+        assert_eq!(c("feed/7", "other"), None);
+        assert_eq!(c("mix/{id}/{id}", "t"), None);
+        assert_eq!(c("mix/{id}/d", "t"), None);
+    }
+
+    #[test]
+    fn native_root_deny_covers_every_deeper_pattern_of_its_name() {
+        let r = Registry::new();
+        r.insert_native("", "search", dv_native(VerbKind::Function), true);
+        assert_eq!(r.native_conflict("a/b", "search", NativeWrite::Define), Some(NativeConflict::Shadow));
+        assert_eq!(r.native_conflict("", "search", NativeWrite::Define), Some(NativeConflict::Key));
+    }
+
+    /// A policy write creates a definition at a route with no exact upload, so it is a shadow there; an edit
+    /// of an existing definition (`DELETE code`, `PUT props`) conflicts only at a native's own key.
+    #[test]
+    fn native_conflict_by_kind_of_write() {
+        use NativeConflict::{Key, Shadow};
+        let r = Registry::new();
+        r.insert_native("feed/{id}", "t", dv_native(VerbKind::Action), true);
+        r.insert("feed/7", "t", dv(VerbKind::Action));
+        let c = |p: &str, w| r.native_conflict(p, "t", w);
+        assert_eq!(c("feed/9", NativeWrite::Policy), Some(Shadow), "no exact upload: the write would create one");
+        assert_eq!(c("feed/7", NativeWrite::Policy), None, "an upload that already wins is edited in place");
+        assert_eq!(c("feed/9", NativeWrite::Edit), None);
+        assert_eq!(c("feed/7", NativeWrite::Edit), None);
+        for w in [NativeWrite::Define, NativeWrite::Policy, NativeWrite::Edit] {
+            assert_eq!(c("feed/{id}", w), Some(Key), "{w:?}");
+        }
+        assert_eq!(c("feed/9", NativeWrite::Define), Some(Shadow));
+    }
+
+    #[test]
+    fn resolve_exact_prefers_native_over_coexisting_upload() {
+        // When a stored upload and a native coexist at the same key, resolve_exact answers
+        // with the native (same precedence as `most_specific`/`resolve`); a bare native
+        // still resolves (natives count as registrations).
         for native_first in [true, false] {
             let r = Registry::new();
             if native_first {
@@ -1494,10 +1707,10 @@ mod tests {
                 r.insert("feed/{id}", "list", dv_native(VerbKind::Function));
             }
             let e = r.resolve_exact("feed/{id}", "list").unwrap();
-            assert!(e.native.is_none(), "uploaded entry wins");
-            assert_eq!(e.kind, VerbKind::Action);
+            assert!(e.native.is_some(), "the native wins");
+            assert_eq!(e.kind, VerbKind::Function);
         }
-        // A bare native default (no upload) still resolves exactly.
+        // A bare native (no upload) still resolves exactly.
         let r2 = Registry::new();
         r2.insert("sys", "objects", dv_native(VerbKind::Function));
         let e = r2.resolve_exact("sys", "objects").unwrap();
@@ -1637,12 +1850,15 @@ mod tests {
         DeployedVerb { native: Some(handler), ..dv(kind) }
     }
 
+    // At a native's exact key the native is the definition: a record stored before the native was registered
+    // (a restart over an old store) is dormant, never resolved or listed, and live again once the native is gone.
+    // Management admits no write there, and under a deny native none that is more specific (native_shadow_tests).
     #[test]
-    fn uploaded_verb_shadows_native_default_and_removal_re_exposes_it() {
+    fn a_stored_upload_at_a_native_key_is_dormant_and_the_native_answers() {
         for native_first in [true, false] {
             let r = Registry::new();
-            // The native default is a Function; the uploaded shadow is an Action — so
-            // the resolved `kind` tells us which one won, order-independently.
+            // The native is a Function; the stored upload is an Action — so the resolved
+            // `kind` tells us which one won, order-independently.
             if native_first {
                 r.insert("feed/{id}", "list", dv_native(VerbKind::Function));
                 r.insert("feed/{id}", "list", dv(VerbKind::Action));
@@ -1650,19 +1866,57 @@ mod tests {
                 r.insert("feed/{id}", "list", dv(VerbKind::Action));
                 r.insert("feed/{id}", "list", dv_native(VerbKind::Function));
             }
-            // Both coexist; the UPLOADED verb shadows the native default.
-            assert!(r.resolve("feed/7", "list").unwrap().native.is_none(), "upload wins");
-            assert_eq!(r.resolve("feed/7", "list").unwrap().kind, VerbKind::Action);
+            // Both coexist; the native answers and the upload is neither resolved nor listed.
+            assert!(r.resolve("feed/7", "list").unwrap().native.is_some(), "the native wins");
+            assert_eq!(r.resolve("feed/7", "list").unwrap().kind, VerbKind::Function);
+            assert!(r.info("feed/7", "list").is_some());
+            assert_eq!(r.descriptors().len(), 1, "one entry for the route");
+            assert!(r.exists_exact_uploaded("feed/{id}", "list"), "the record is still held");
 
-            // Un-deploying the upload re-exposes the native default.
-            assert!(r.remove_exact("feed/{id}", "list"));
+            // Without the native the record is live again.
+            assert!(r.inner.write_safe().take(&parse_pattern("feed/{id}"), "list", true).is_some());
             let after = r.resolve("feed/7", "list").unwrap();
-            assert!(after.native.is_some(), "native default re-exposed");
-            assert_eq!(after.kind, VerbKind::Function);
-            // A second removal targets only uploads (none left) → no-op, native stays.
-            assert!(!r.remove_exact("feed/{id}", "list"));
-            assert!(r.resolve("feed/7", "list").unwrap().native.is_some());
+            assert!(after.native.is_none(), "the stored upload answers again");
+            assert_eq!(after.kind, VerbKind::Action);
+            assert_eq!(r.descriptors().len(), 1);
         }
+    }
+
+    // A dormant record's property declarations stay in resolution, so registering a native at its key never
+    // loosens a property's ACL; the native still wins a same-name tie.
+    #[test]
+    fn a_dormant_records_property_declarations_still_resolve_and_conflict() {
+        for native_first in [true, false] {
+            let r = Registry::new();
+            let up = dv_with_props(VerbKind::Action, vec![pdef("secret")]);
+            if native_first {
+                r.insert_native("feed/{id}", "tally", dv_native(VerbKind::Function), true);
+                r.insert("feed/{id}", "tally", up);
+            } else {
+                r.insert("feed/{id}", "tally", up);
+                r.insert_native("feed/{id}", "tally", dv_native(VerbKind::Function), true);
+            }
+            assert!(r.resolve("feed/1", "tally").unwrap().native.is_some(), "the native is the definition");
+            assert!(r.resolve_property("feed/1", "secret").is_some(), "the dormant record's declaration still resolves");
+            assert_eq!(r.effective_properties("feed/1").len(), 1);
+            assert_eq!(r.declarations_named_under("secret", "feed/").len(), 1);
+            assert_eq!(r.property_conflict("feed/{id}", "other", &["secret".to_string()], false), Some(("secret".to_string(), "tally".to_string())));
+        }
+    }
+
+    #[test]
+    fn a_clear_keeps_the_natives_and_drops_the_uploads() {
+        let r = Registry::new();
+        r.insert_native("feed/{id}", "tally", dv_native(VerbKind::Function), true);
+        r.insert("feed/{id}", "tally", dv(VerbKind::Action));
+        r.insert("docs", "ping", dv(VerbKind::Action));
+        r.clear();
+        assert!(r.resolve("docs", "ping").is_none());
+        assert!(r.resolve("feed/1", "tally").unwrap().native.is_some());
+        assert!(!r.exists_exact_uploaded("feed/{id}", "tally"));
+        assert_eq!(r.native_conflict("feed/{id}", "tally", NativeWrite::Define), Some(NativeConflict::Key));
+        assert_eq!(r.native_conflict("feed/7", "tally", NativeWrite::Define), Some(NativeConflict::Shadow), "the deny index is rebuilt");
+        assert_eq!(r.descriptors().len(), 1);
     }
 
     #[test]
@@ -2057,11 +2311,12 @@ mod tests {
                 r.insert("n", "v", dv_named(VerbKind::Action, "upload-1"));
                 r.insert("n", "v", native("native-1"));
             }
-            assert_eq!(who(r.resolve_exact("n", "v")), "upload-1", "the upload shadows the native");
+            assert_eq!(who(r.resolve_exact("n", "v")), "native-1", "the native wins at its key");
             r.insert("n", "v", native("native-2"));
-            assert_eq!(who(r.resolve_exact("n", "v")), "upload-1", "a new native default replaces the old native only");
+            assert_eq!(who(r.resolve_exact("n", "v")), "native-2", "a new native replaces the old native");
+            assert!(r.exists_exact_uploaded("n", "v"), "and leaves the upload alone");
             assert!(r.remove_exact("n", "v"), "removing the upload");
-            assert_eq!(who(r.resolve_exact("n", "v")), "native-2", "the replaced native default is what the removal re-exposes");
+            assert_eq!(who(r.resolve_exact("n", "v")), "native-2", "the native still answers");
             assert_eq!(r.descriptors().len(), 1);
         }
     }
@@ -2208,7 +2463,7 @@ mod tests {
                     .iter()
                     .filter(|e| e.verb == verb)
                     .filter(|e| matches(&e.path, anc))
-                    .max_by_key(|e| (lit_flags(&e.path), usize::from(!e.native)))
+                    .max_by_key(|e| (lit_flags(&e.path), usize::from(e.native)))
             }
 
             fn resolve(&self, concrete: &[&str], verb: &str) -> Option<&OEntry> {
@@ -2301,7 +2556,7 @@ mod tests {
                     "resolve_exact",
                     &text,
                     id_of(&reg.resolve_exact(&text, verb)),
-                    up.or_else(|| o.exact(&pat, verb, true)).map(|e| e.id.clone()),
+                    o.exact(&pat, verb, true).or(up).map(|e| e.id.clone()),
                 );
                 ctx.check(
                     "uploaded_sha",
@@ -2317,9 +2572,13 @@ mod tests {
                 );
                 ctx.check("exists_exact_uploaded", &text, reg.exists_exact_uploaded(&text, verb), up.is_some());
             }
-            // Discovery order: by route, ties (an upload beside a native default) in write order.
-            let mut want: Vec<(String, String)> =
-                o.entries.iter().map(|e| (render_route(&e.path, &e.verb), e.id.clone())).collect();
+            // Discovery order: by route; at a native's key the native lists alone.
+            let mut want: Vec<(String, String)> = o
+                .entries
+                .iter()
+                .filter(|e| e.native || o.exact(&e.path, &e.verb, true).is_none())
+                .map(|e| (render_route(&e.path, &e.verb), e.id.clone()))
+                .collect();
             want.sort_by(|a, b| a.0.cmp(&b.0));
             let got: Vec<(String, String)> = reg.descriptors().into_iter().map(|d| (d.route, d.description.unwrap())).collect();
             ctx.check("descriptors", "", got, want);
@@ -2338,7 +2597,13 @@ mod tests {
             let routes: Vec<String> = o
                 .entries
                 .iter()
-                .filter(|e| e.verb == verb && !e.native && e.path.len() <= concrete.len() && matches(&e.path, &concrete[..e.path.len()]))
+                .filter(|e| {
+                    e.verb == verb
+                        && !e.native
+                        && o.exact(&e.path, &e.verb, true).is_none()
+                        && e.path.len() <= concrete.len()
+                        && matches(&e.path, &concrete[..e.path.len()])
+                })
                 .map(|e| render_route(&e.path, &e.verb))
                 .collect();
             ctx.check("matching_routes", &path, reg.matching_routes(&path, verb), routes);
@@ -2421,7 +2686,7 @@ mod tests {
                         if rng.below(8) == 0 {
                             ctx.log.push("clear".into());
                             reg.clear();
-                            o.entries.clear();
+                            o.entries.retain(|e| e.native);
                         }
                     }
                 }

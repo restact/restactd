@@ -21,7 +21,7 @@ async fn host() -> (SocketAddr, Arc<Notify>) {
     let addr = listener.local_addr().unwrap();
     let stop = Arc::new(Notify::new());
     let stop2 = stop.clone();
-    let limits = ConnLimits { max_connections: Some(64), header_read: None, send_stall: None, head_bytes: MAX_REQUEST_HEAD_BYTES, send_buffer: None };
+    let limits = ConnLimits { max_connections: Some(64), max_per_source: None, header_read: None, send_stall: None, head_bytes: MAX_REQUEST_HEAD_BYTES, send_buffer: None };
     tokio::spawn(async move {
         serve_with_limits(listener, app, limits, Arc::new(ConnStats::default()), async move { stop2.notified().await }).await;
     });
@@ -210,7 +210,7 @@ async fn a_post_with_a_body_to_the_probe_router_announces_close() {
     let addr = listener.local_addr().unwrap();
     let stop = Arc::new(Notify::new());
     let stop2 = stop.clone();
-    let limits = ConnLimits { max_connections: Some(64), header_read: None, send_stall: None, head_bytes: MAX_REQUEST_HEAD_BYTES, send_buffer: None };
+    let limits = ConnLimits { max_connections: Some(64), max_per_source: None, header_read: None, send_stall: None, head_bytes: MAX_REQUEST_HEAD_BYTES, send_buffer: None };
     tokio::spawn(async move {
         serve_with_limits(listener, app, limits, Arc::new(ConnStats::default()), async move { stop2.notified().await }).await;
     });

@@ -18,6 +18,10 @@ This page is the reference for all three. For a task-shaped walkthrough, start w
   it can reach. Everything else is denied.
 - A verb runs with the caller's authority, intersected with what it declared and what the
   target's policy allows. It can never do something the caller could not.
+- A verb that runs past its wall-clock limit ends with `504` `timeout`. A host call the verb starts after the limit
+  takes no effect: a write to another object, a `publish`, an `llm.complete` and a `compose` are refused, and a
+  `set` or `remove` on the bound object is dropped with the timeout. A refused call ends the verb, so it cannot be
+  caught and answered.
 
 See [The model in one page](concepts/overview.md) for the full model.
 
@@ -129,6 +133,10 @@ reserves (`unauthorized`, `quota`, `cpu-budget`, an `egress-*` code, and so on) 
 those. A code the host raised in the same request, such as a refusal from a call the verb made and
 passed up, keeps its status.
 
+The record has no field for structured error detail, such as a list of field errors. A verb that needs to
+return one declares itself an HTTP verb and answers `400` or `422` with a JSON body it designs
+([Shape the response](#shape-the-response)); it cannot use `application/problem+json` there.
+
 ### 3. Build and deploy
 
 ```sh
@@ -198,9 +206,9 @@ An object path a verb names is never percent-decoded, so `%2e%2e` there is an or
   readable property names, the readable direct child paths and the verb names the caller's discovery listing would show. `shape()`
   reflects committed state, so a `set` earlier in the same invocation is not visible yet.
   A call examines at most the first 10,000 direct children in path order, readable or not, and lists the readable
-  ones among them. To see every child, page with `obj.query`.
+  ones among them, so the bound counts children the caller cannot read. Use `obj.query` to see them all.
   A call still running past the invocation's wall-clock limit ends it with `timeout`, as any overrun does.
-- `query` reads a page of objects under a path prefix. A call still running past the invocation's wall-clock limit ends it with
+- `query` reads a page of objects under a path prefix. A non-empty prefix must end in `/`, as the `GET /v1` listing prefix does; any other prefix returns a page with no rows and no cursor, and reads nothing. A call still running past the invocation's wall-clock limit ends it with
   `timeout`, as any overrun does, and that stop returns no partial page.
 - `get-bytes()` and `get-bytes-at(path)` read an object's binary value: the
   `(content-type, bytes)` of its content-addressed blob, or `None`, with the same read gate as
@@ -260,6 +268,10 @@ roles, scopes and claims.
 
 `subject()` and `invoker()` return a **pairwise** identifier by default: opaque, stable for one user towards one verb owner, different between owners. Each frame computes its own from the frame's verb owner and runs-as principal (a `runs_as=owner` frame sees the owner's), and `claim()` returns `none` except for names the operator lists. `actor()` needs no key: on a host that does not disclose real identities it returns the fixed string `delegated` (it names no actor), and the real actor id on one that does. `subject-kind()` says which form the host gives (`identity-subject-kind`, always advertised; `identity-real` is advertised only when the operator discloses real identities). To store the caller's real subject, for a `prop:` matcher to name, call `object::set-subject` / `set-subject-at` (`object-set-subject`; `object` capability). It returns nothing, an anonymous caller is refused, on a pairwise host a frame is refused unless the caller's credential carries the `identity:disclose` scope (never a delegated one) or the frame is on its verb owner's own chain (a `runs_as=owner` verb, a hook, the owner calling their own verb, and the owner's own verbs they compose; a third party's verb composing yours is not), and a `get` of the property then reads the real subject. Native verbs read the same values; server code reaches the real identity only through the `real_*` accessors of `NativeCtx` and the raw `header()`.
 
+### When the caller scopes your writes
+
+A caller can send `Restact-Write-Scope` (feature `invocation-write-scope`) to bound every write of a call to a list of object path prefixes, or to none. A verb sees nothing new: a write outside the scope, in the verb or in any verb it composes, comes back as the ordinary `forbidden` error, decided from the path alone, so an existing and an absent object answer alike. This covers `set`, `set-at`, `set-at-if`, `remove`, `remove-at`, the byte and subject writes, object creation and `event.publish` (the topic is the target). The verb cannot read, widen or drop the scope. Two more refusals follow from it, both `forbidden`: a scoped caller does not enter a `runs_as=owner` verb owned by someone else (a function included), and a typed connector call (`llm`) is refused unless the caller owns the connector. A verb that needs either has to be called without the scope. Lifecycle hooks and scheduled runs are not bound. See [Write scope](http-api.md#write-scope-invocation-write-scope).
+
 ## Composition
 
 To call another verb, target `plugin-compose` (or `plugin-object-compose`) and declare every edge at
@@ -281,6 +293,8 @@ curl -X POST --data-binary @summarize.wasm \
 
 The host enforces the declared graph (undeclared edge → `403`), a shared per-request budget,
 depth/fan-out limits, cycle detection (`508`), and capability attenuation. Every edge must be declared. A function may declare calls only to other functions; an action may call either kind. Each edge's kind is recorded when the verb is written, so redeploy a caller after a callee changes kind (a call over a stale function edge is `403` `forbidden-side-effect`). See [Architecture → Composition](architecture.md#composition).
+
+A verb that traps, or is stopped by its wall, leaves the fuel it burned unknown, so the tenant's fuel quota is charged what was measured plus a ceiling of 120 fuel per nanosecond of its own run time, never more than its grant. At the default wall a wall stop reaches its whole grant, so the cap mainly bounds instant and early traps. The caller that composed it still receives the error and keeps the rest of the shared budget, so catching a callee's trap does not make it cheaper, and a tree whose children trap is bounded by its wall, fan-out and depth rather than by one budget.
 
 The verb you call may be native: a privileged primitive the platform exposes (an indexed
 cross-user query, a media transform) that your uploaded verb composes but cannot bypass. This is how
@@ -331,7 +345,7 @@ authority is still gated by `allowed_calls` + the property ACLs + grants + polic
 | `caller.claim(name)` | `identity.claim` | a single scalar token claim, or `undefined` |
 | `caller.invoker()` | `identity.invoker` | the principal on whose behalf the whole invocation tree runs; not ambient: `undefined` unless the verb was deployed with `?invoker=1` |
 | `publish(topic, name, data?)` | `event.publish` | publishes an event; gated by the event grant, throws when denied; an HTTP verb's events are held until its writes commit and dropped when they are discarded |
-| `obj.query(options)` | `object.query` | a page of objects under a path prefix, ACL-filtered (feature `verb-object-query`); Python: `obj.query(prefix=..., order_by=..., limit=..., cursor=...)` returning a page with `.objects` and `.cursor` |
+| `obj.query(options)` | `object.query` | a page of objects under a path prefix that is empty or ends in `/` (any other prefix gives an empty page), ACL-filtered (feature `verb-object-query`); Python: `obj.query(prefix=..., order_by=..., limit=..., cursor=...)` returning a page with `.objects` and `.cursor` |
 | `obj.path()` | `object.path` | the concrete path of the object the verb is bound to, or `null` when unbound |
 | `caller.actor()` | `identity.actor` | feature `identity-actor`, ambient: the string `delegated` when a delegation bounds this frame (the actor's real id on a disclosing host), else `undefined` |
 
@@ -450,6 +464,8 @@ The JavaScript tier is interpreted, and a few properties follow from that design
   the body: a `Uint8Array` or `ArrayBuffer` is sent as raw bytes, a string passes through, an
   object/array is JSON-stringified, and `null`/`undefined` is an empty body. Compose results are
   decoded as UTF-8. To accept binary input, author the verb in Rust.
+- `invoke` is synchronous. A returned promise, or promise work still queued when it returns (a `.then` or `await`
+  continuation, `queueMicrotask`), ends the call `422` `script-error`. A `FinalizationRegistry` cleanup callback never runs: the runner keeps each registered target alive until the call ends (`WeakRef.deref()` stays defined, and the target counts toward the memory cap).
 - A thrown error's message reaches the caller. An uncaught exception surfaces as a `script-error`
   whose message text (including any QuickJS source location) is returned in the RFC 9457
   `detail`. Don't put secrets in error messages, and treat a script's diagnostics as
@@ -497,7 +513,7 @@ still gated by `allowed_calls` + the property ACLs + grants + policy):
 | `obj.remove(name)` / `obj.remove_at(path, name)` | `object.remove`/`remove-at` | removes a property of `this` / another object (authorized as the matching write); raises `property-final` for a set `final` property, and `remove_at` raises `not-found` when no object is stored at `path` |
 | `obj.set_at_if(path, name, value, expected=None)` | `object.set-at-if` | compare-and-swap write; raises with `precondition-failed` when the current value is not `expected` (`None` means absent); always, without comparing, when the caller may write but not read the property |
 | `obj.path()` | `object.path` | the concrete path of the bound object, or `None` |
-| `obj.query(prefix=None, order_by=None, descending=False, predicate=None, limit=None, cursor=None)` | `object.query` | one ACL-filtered page: `.objects` (rows with `.path`/`.properties`/`.order_value`) and `.cursor` (`None`, or pass it back as `cursor=`) |
+| `obj.query(prefix=None, order_by=None, descending=False, predicate=None, limit=None, cursor=None)` | `object.query` | one ACL-filtered page: `.objects` (rows with `.path`/`.properties`/`.order_value`) and `.cursor` (`None`, or pass it back as `cursor=`); a `prefix` that is not empty and does not end in `/` gives an empty page |
 | `obj.shape()` / `obj.shape_at(path)` | `object.shape`/`shape-at` | a dataclass with `.properties`/`.children`/`.verbs` |
 | `caller.subject()` | `identity.subject` | the caller's id (an opaque pairwise id by default), or `None` when anonymous |
 | `caller.subject_kind()` | `identity.subject-kind` | `"pairwise"` or `"real"` |
@@ -647,7 +663,7 @@ the same as `{}`, so a `handle` that only calls the setters works. A verb deploy
 `handle` called, and the `request` and `response` globals exist in both modes, but only an `http=true` verb may call any of them; in a verb deployed without `http=true`, a call of `request.method()`, `request.header` or a setter ends the call `500` `trap`. The globals are `request.method()`,
 `request.header(name)`, and `response.setStatus(n)`, `setHeader(name, value)`, `setContentType(type)` (Python:
 `set_status`, `set_header`, `set_content_type`). The editor stubs are `sdk/js/restact.d.ts` and
-`sdk/python/restact.pyi`. `handle` runs synchronously: do not make it `async`.
+`sdk/python/restact.pyi`. `handle` runs synchronously: do not make it `async`. The same holds for `invoke`: a returned promise, or promise work still queued when the entry point returns (a `.then` or `await` continuation, `queueMicrotask`), ends the call `422` `script-error` with a fixed message, because the runner never runs queued promise work. Writes made before the return are kept or discarded exactly as for a thrown error.
 
 ### JavaScript example: create a note and answer `201`
 

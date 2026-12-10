@@ -11,7 +11,7 @@ If port 8080 is taken, start `restactd` with `RESTACT_BIND=127.0.0.1:PORT` and u
 ## 1. Start a server with authentication on
 
 ```sh
-export RESTACT_JWT_SECRET=$(openssl rand -base64 32)
+export RESTACT_JWT_SECRET=$(openssl rand -base64 48)
 restactd > restactd.log 2>&1 &
 SERVER=$!
 curl -s --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:8080/healthz

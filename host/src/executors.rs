@@ -6,12 +6,12 @@
 //! implements it today, and a process- or microVM-isolated backend (ADR-0018)
 //! or a cloud adapter (Cloudflare Workers for Platforms, AWS Lambda, Cloud Run,
 //! Azure Hyperlight-Wasm) can implement it later without touching the protocol
-//! layer. See [`concepts.md`](https://github.com/stackumi/restact/blob/main/concepts.md) §10.
+//! layer. See [`concepts.md`](https://github.com/restact/restact/blob/main/concepts.md) §10.
 
 use crate::auth::Principal;
 use crate::policy::Policy;
 use crate::quota::QuotaHit;
-use crate::registry::VerbInfo;
+use crate::registry::{NativeConflict, NativeWrite, VerbInfo};
 use crate::store::{ObjectPolicyRecord, PropertyDefRecord};
 /// What a reown changed on one verb (ADR-0111 D3's response entry).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,7 +93,9 @@ pub struct ExactRegistration {
 /// ```
 pub(crate) trait Executor: Send + Sync {
     /// Deploy a verb from its component bytes under `route`: validate, enforce
-    /// the import allow-list, persist (content-addressed), and index it.
+    /// the import allow-list, persist (content-addressed), and index it. The server deploys through
+    /// `prepare_deploy` and `commit_deploy`; this one-call form is for tests.
+    #[cfg(test)]
     fn deploy(
         &self,
         route: &str,
@@ -104,7 +106,8 @@ pub(crate) trait Executor: Send + Sync {
     /// Deploy a verb from SOURCE authored in a language interpreted by a shared
     /// runtime (ADR-0024): store the source and bind it to the runtime — no
     /// per-upload compilation. `opts.source_media_type` selects the runtime;
-    /// `UnsupportedLanguage` if none is registered.
+    /// `UnsupportedLanguage` if none is registered. Tests only, like [`Self::deploy`].
+    #[cfg(test)]
     fn deploy_source(
         &self,
         route: &str,
@@ -122,6 +125,13 @@ pub(crate) trait Executor: Send + Sync {
         want_wasm: bool,
         opts: &DeployOptions,
     ) -> Result<PreparedDeploy, DeployError>;
+
+    /// [`Self::prepare_deploy`] for source a seed directory ships (ADR-0193): the source check runs under the fixed
+    /// `SEED_SOURCE_VALIDATE_WALL_MS` backstop, not the operator's upload window, which bounds untrusted uploads
+    /// (ADR-0123). Default: the ordinary source preparation.
+    fn prepare_source_trusted(&self, route: &str, source: &[u8], opts: &DeployOptions) -> Result<PreparedDeploy, DeployError> {
+        self.prepare_deploy(route, source, false, opts)
+    }
 
     /// How a deploy gets its component without a wasm permit or a lock (ADR-0164 D4): `Some` when this
     /// executor compiles uploads in a compile child. The default compiles in the closure that prepares.
@@ -162,35 +172,6 @@ pub(crate) trait Executor: Send + Sync {
         prepared: PreparedDeploy,
         opts: DeployOptions,
     ) -> Result<DeployInfo, DeployError>;
-
-    /// Create bare object `object_path` for `principal` while the CALLER holds that
-    /// object's write lock (so [`Self::object_put`], which takes it, cannot be used).
-    /// Same write gates as `object_put`; no lifecycle hook fires. Returns whether the
-    /// object was newly created.
-    fn object_create_held(&self, object_path: &str, principal: &Principal) -> Result<bool, InvokeError>;
-
-    /// [`Self::object_create_held`] for a request whose operator-exemption status the edge
-    /// decided (the ancestor-creation guard). The default ignores the origin, so an
-    /// implementation that does not forward it is never more permissive.
-    fn object_create_held_origin(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-        origin: crate::ancestry_guard::CreateOrigin,
-    ) -> Result<bool, InvokeError> {
-        let _ = origin;
-        self.object_create_held(object_path, principal)
-    }
-
-    /// Fire the lifecycle reaction of an [`Self::object_create_held`] creation, after
-    /// the object's lock is released.
-    fn object_fire_created(&self, object_path: &str, principal: &Principal);
-    /// Record the creation's bus event inside the caller's critical section (ADR-0156).
-    fn object_publish_created(&self, object_path: &str, principal: &Principal);
-
-    /// Remove an object [`Self::object_create_held`] just created, because the work it
-    /// was created for failed. The caller still holds the object's lock.
-    fn object_discard_created(&self, object_path: &str);
 
     /// Register the shared interpreter runtime for a source media type
     /// (ADR-0024). Returns the runner component's content hash.
@@ -257,6 +238,10 @@ pub(crate) trait Executor: Send + Sync {
     /// replacement of existing ACL-protected data, gated on its own `write`, not
     /// on a route this resolves to via ancestry (that stays first-deployer-owns).
     fn verb_registration_at(&self, route: &str) -> Option<ExactRegistration>;
+
+    /// Whether a `write` at `route` collides with a native verb (ADR-0052 sub-decision 2). Reads the route
+    /// and the registry only. Required, so an executor cannot skip the check by omission.
+    fn native_write_conflict(&self, route: &str, write: NativeWrite) -> Option<NativeConflict>;
 
     /// The resolved verb's component bytes + content hash (`code` property).
     fn verb_code(&self, route: &str) -> Option<(Vec<u8>, String)>;
@@ -549,6 +534,16 @@ pub(crate) trait Executor: Send + Sync {
     /// from its own read (`Err`, `Unavailable`) instead of answering `false`. For a caller that
     /// must tell "cannot read" from "could not check" (the deploy gate, restact#1082).
     fn object_directly_readable_checked(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<bool, InvokeError>;
+
+    /// Could `principal` write the existing object `object_path` as the data plane would (its
+    /// effective `$policy.write`, never a path-confined credential)? `Err` is a store fault or a
+    /// governance walk that failed closed, never a denial. A pure stored-state check, answered
+    /// in-process by `ProcessExecutor`. The coupled-binding deploy gate asks it of an object's owner.
+    fn object_write_allowed_checked(
         &self,
         object_path: &str,
         principal: &Principal,

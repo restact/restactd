@@ -12,7 +12,7 @@
 
 # PORT is the docker publish address; PORT=0.0.0.0:8080 exposes the container on every interface.
 # ---- Overridable variables (e.g. `make docker-run PORT=127.0.0.1:9090 TAG=v0.1.0`) -----
-IMAGE      ?= ghcr.io/stackumi/restactd
+IMAGE      ?= ghcr.io/restact/restactd
 TAG        ?= dev
 PORT       ?= 127.0.0.1:8080
 DATA_VOL   ?= restact-data
@@ -24,7 +24,7 @@ WR_HARNESS_MANIFEST := examples/wasm-runner/harness/Cargo.toml
 SDK_MANIFEST := sdk/rust/Cargo.toml
 # The `restact mcp` bridge's black-box milestone suites (cli/scripts/mcp/m<N>-*.sh, one per
 # landed milestone).
-MCP_SUITES := m0-bridge m1-resources m2-forge m3-demo m4-transport m5-affordances m6-advertised-openapi m7-data-tools m8-invoke m9-admin m9-blobs m9-registrations m10-provenance m11-context m12-listen m13-prefix m14-http-verbs m15-bearer-per-host
+MCP_SUITES := m0-bridge m1-resources m2-forge m3-demo m4-transport m5-affordances m6-advertised-openapi m7-data-tools m8-invoke m9-admin m9-blobs m9-registrations m10-provenance m11-context m12-listen m13-prefix m14-http-verbs m15-bearer-per-host m16-foreign-actions m17-delegated
 
 .DEFAULT_GOAL := help
 SHELL := /usr/bin/env bash
@@ -51,6 +51,10 @@ build-examples: ## Build the Rust example verbs (render-html/pdf, obj-probe, wor
 .PHONY: build-js-runner
 build-js-runner: ## Build the trusted QuickJS runner (text/javascript tier, ADR-0024)
 	./scripts/build-js-runner.sh
+
+.PHONY: js-gap-figures
+js-gap-figures: build-js-runner ## Measure the largest fuel between two clock reads per class on the built JS runner and rewrite the table in examples/js-runner/README.md
+	RESTACT_REQUIRE_JS=1 RESTACT_JS_GAP_README=$(CURDIR)/examples/js-runner/README.md cargo test -p restactd --test js_runner_gap_figures -- --ignored
 
 .PHONY: build-py-runner
 build-py-runner: ## Build the trusted monty runner (text/x-python tier, ADR-0025)
@@ -84,12 +88,19 @@ build-all: build build-examples build-runners ## Build host + example verbs + bo
 
 ##@ Run
 .PHONY: run
-run: ## Run the host (debug) on :8080, with the built-in site and the example content (RESTACT_EXAMPLES=1) — build-all first for the demo/docs/JS/Python tiers
-	RESTACT_EXAMPLES=1 RESTACT_BUILTIN_SITE=1 cargo run -p restactd
+run: ## Run the host (debug) on :8080 with the example content (RESTACT_SEED_DIRS) and the playground's origin admitted (make playground serves it) — build-all first for the demo/docs/JS/Python tiers
+	RESTACT_SEED_DIRS=examples:docs RESTACT_CORS_ALLOW_ORIGIN=http://127.0.0.1:9160,http://localhost:9160 cargo run -p restactd
 
 .PHONY: run-release
-run-release: ## Run the host (release) on :8080, with the built-in site and the example content (RESTACT_EXAMPLES=1)
-	RESTACT_EXAMPLES=1 RESTACT_BUILTIN_SITE=1 cargo run -p restactd --release
+run-release: ## Run the host (release) on :8080 with the example content (RESTACT_SEED_DIRS) and the playground's origin admitted
+	RESTACT_SEED_DIRS=examples:docs RESTACT_CORS_ALLOW_ORIGIN=http://127.0.0.1:9160,http://localhost:9160 cargo run -p restactd --release
+
+# Outside the suites' ports (9171-9174, 9180-9184, 9190-9194, 9201-9204); 9190 is C4_LOCAL_PORT.
+PLAYGROUND_PORT ?= 9160
+
+.PHONY: playground
+playground: ## Serve examples/playground/ (a static page, no build) on 127.0.0.1:$(PLAYGROUND_PORT) (default 9160); it calls the host that make run starts
+	python3 -m http.server $(PLAYGROUND_PORT) --bind 127.0.0.1 --directory examples/playground
 
 .PHONY: kill
 kill: ## Stop the restactd on RESTACT_BIND's port (default 8080); an isolating host lsof cannot see is found through RESTACT_DATA_DIR's lock. Leaves other processes alone
@@ -105,7 +116,7 @@ test-members: ## Unit tests for the workspace members other than restactd (CI's 
 	cargo test --workspace --exclude restactd
 
 .PHONY: host-tests
-host-tests: build-runners build-examples ## restactd's whole suite once, every artifact required (the host-tests step of CI's suites job; ~7 min warm, scripts/ci/host-tests.sh)
+host-tests: build-runners build-examples ## restactd's whole suite once, every artifact required (CI's suites-host job; ~7 min warm, scripts/ci/host-tests.sh)
 	scripts/ci/host-tests.sh
 
 .PHONY: test-runners
@@ -161,8 +172,8 @@ openapi-validate: ## Validate the x-restact OpenAPI schema + examples (needs: pi
 	python3 openapi/scripts/validate.py
 
 .PHONY: js-test
-js-test: ## Playground JS unit tests (esc() output-encoding / XSS regression; needs node)
-	node --test site/play.test.mjs
+js-test: ## Playground JS unit tests (esc() output-encoding / XSS regressions; needs node)
+	node --test examples/playground/play.test.mjs
 
 .PHONY: deny
 deny: ## cargo-deny over the workspace + the three runner TCBs, the wasm-runner harness + the restact-sdk (advisories/licenses/bans/sources)
@@ -264,9 +275,15 @@ check-loopback-publish: ## Fail when a compose file or a container command in th
 check-loopback-publish-selftest: ## Selftest of check-loopback-publish: each open publish fires; a loopback publish or one with authentication passes
 	./scripts/check-loopback-publish-selftest.sh
 
-.PHONY: check-suite-run-dirs check-suite-run-dirs-selftest run-dir-selftest
+.PHONY: check-wallclock-elapsed check-wallclock-elapsed-selftest check-suite-run-dirs check-suite-run-dirs-selftest run-dir-selftest
 check-suite-run-dirs: ## Fail when a black-box suite names a fixed path under /tmp or ${TMPDIR:-/tmp} instead of keeping per-run files in one mktemp -d directory
 	./scripts/ci/check-suite-run-dirs.sh
+
+check-wallclock-elapsed: ## Fail when a black-box suite bounds elapsed time with the wall clock (SECONDS, date +%s, time.time()) instead of a monotonic source
+	./scripts/ci/check-wallclock-elapsed.sh
+
+check-wallclock-elapsed-selftest: ## Selftest of check-wallclock-elapsed: each wall-clock form in the bad fixture fires; the good fixture passes
+	./scripts/ci/test-wallclock-elapsed.sh
 
 check-suite-run-dirs-selftest: ## Selftest of check-suite-run-dirs: each fixed form in the bad fixture fires; the good fixture passes
 	./scripts/ci/test-suite-run-dirs.sh
@@ -338,16 +355,23 @@ otel-tests-test: ## Self-test of scripts/ci/otel-tests.sh's integration-binary s
 check-lanes: ## Self-test of the suite-lane manifest scripts/ci/lanes.txt: every black-box suite placed once, fixed-port and shared-binary suites in lane C, port blocks disjoint
 	./scripts/ci/test-lanes.sh
 
+.PHONY: cpu-probe-test
+cpu-probe-test: ## Self-test of scripts/ci/cpu-probe.sh on a VM (fake /proc): CPU model, steal, iowait, load, image and tool versions, and the memory counters
+	./scripts/ci/test-cpu-probe.sh
+
+.PHONY: check-bare-wait check-bare-wait-selftest
+check-bare-wait: ## Fail on a bare `wait` (no pid) or a background job in $(...) with no explicit wait on its pid, in the tracked shell scripts
+	./scripts/ci/check-bare-wait.sh
+
+check-bare-wait-selftest: ## Selftest of check-bare-wait: each bare form in testdata/bare-wait fires at its line; waits on pids, comments and look-alike names do not
+	./scripts/ci/test-check-bare-wait.sh
+
 .PHONY: ci-classify-test
 ci-classify-test: ## Self-test of scripts/ci/classify-changes.sh (docs-only skip) and classify-jobs.sh + the draft flag and pr-draft.sh
 	./scripts/ci/test-classify-changes.sh
 	./scripts/ci/test-classify-jobs.sh
 	./scripts/ci/test-pr-draft.sh
 	./scripts/ci/test-last-green-main.sh
-
-.PHONY: ci-workdir-test
-ci-workdir-test: ## Self-test of scripts/ci/workdir.sh, the persistent PR work directory, plus the ci.yml static guard
-	./scripts/ci/test-workdir.sh
 
 .PHONY: bootstrap-test
 bootstrap-test: ## Static check that scripts/bootstrap.sh covers the gate tools and installs every tool --locked at its pin, and that mise.toml and the documented install commands match CI
@@ -367,17 +391,24 @@ image-release-mode-test: ## Release mode of the image scripts: scratch fixture i
 
 # The static gates, shared by ci-static and ci so the two lists cannot drift. adr-check stays out:
 # both targets run it LAST, so an ADR typo never hides clippy or test results.
-STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test check-lanes otel-tests-test ci-workdir-test bootstrap-test image-check-test quickjs-watch-selftest check-quickjs-vendor check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-image-pins-resolve-test check-playwright-image-test check-no-apt-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test workflow-lint check-runner-routing check-static-gates release-static check-host-wit check-host-wit-selftest check-seeded-docs check-seeded-docs-selftest check-internal-refs check-internal-refs-selftest check-make-help check-mktemp check-mktemp-selftest check-tmp-leaks check-loopback-publish check-loopback-publish-selftest check-release-gate check-calibration-inputs check-calibration-inputs-selftest check-suite-run-dirs check-suite-run-dirs-selftest run-dir-selftest check-confinement-default check-confinement-default-selftest
+STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test check-lanes otel-tests-test bootstrap-test image-check-test quickjs-watch-selftest check-quickjs-vendor check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-image-pins-resolve-test check-playwright-image-test check-no-apt-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test workflow-lint check-runner-routing check-static-gates release-static check-host-wit check-host-wit-selftest check-seeded-docs check-seeded-docs-selftest check-playground-bundle check-playground-bundle-selftest check-internal-refs check-internal-refs-selftest check-make-help check-mktemp check-mktemp-selftest check-tmp-leaks check-bare-wait check-bare-wait-selftest cpu-probe-test check-loopback-publish check-loopback-publish-selftest check-release-gate check-calibration-inputs check-calibration-inputs-selftest check-suite-run-dirs check-suite-run-dirs-selftest run-dir-selftest check-wallclock-elapsed check-wallclock-elapsed-selftest check-confinement-default check-confinement-default-selftest
 
 .PHONY: workflow-lint check-runner-routing check-static-gates
-check-runner-routing: ## Self-test of the runner-routing guard, then the guard: no PR-reachable job can land on a self-hosted runner for a fork or public-repo PR
+check-runner-routing: ## Self-test of the runner-routing guard, then the guard: every job runs on a pinned GitHub-hosted label and has a timeout-minutes
 	bash scripts/ci/test-runner-routing.sh
 	python3 -I scripts/ci/check-runner-routing.py
+.PHONY: ci-result-test check-ci-jobs
+ci-result-test: ## Self-test of scripts/ci/ci-result.sh, the final suites job's verdict over the needs context
+	bash scripts/ci/test-ci-result.sh
+check-ci-jobs: ## Self-test of the ci.yml job-graph guard, then the guard: suites is the verdict over gate, suites-host and suites-lanes; nothing waits on lint-test; every workflow and composite action keeps its network retries
+	python3 -I scripts/ci/check-ci-jobs.py --selftest
+	python3 -I scripts/ci/check-ci-jobs.py
+STATIC_GATES += ci-result-test check-ci-jobs
 workflow-lint: ## Self-test of the lint wrapper, then actionlint (+ shellcheck over run: blocks), shellcheck over the composite actions and zizmor, pinned in mise.toml
 	bash scripts/ci/test-workflow-lint.sh
 	./scripts/ci/workflow-lint.sh
 
-STATIC_GATES += check-deny-legs check-notices
+STATIC_GATES += check-deny-legs check-notices quickjs-differential-selftest
 .PHONY: check-deny-legs
 check-deny-legs: ## Self-test of the deny-legs guard, then the guard: the deny recipe and ci.yml's supply-chain job run the same cargo-deny legs
 	bash scripts/ci/test-deny-legs.sh
@@ -461,12 +492,18 @@ check-pins-current-test: ## Offline self-test of scripts/ci/check-pins-current.s
 update-pins-issue-test: ## Self-test of scripts/ci/update-pins-issue.sh against a stubbed gh: a SKIPPED line or a failed producer never closes the issue
 	bash scripts/ci/test-update-pins-issue.sh
 
-.PHONY: quickjs-watch quickjs-watch-selftest check-quickjs-vendor quickjs-upstream-test quickjs-differential
+.PHONY: quickjs-watch quickjs-watch-selftest check-quickjs-vendor quickjs-upstream-test quickjs-differential quickjs-differential-selftest quickjs-memlimit-asan
 quickjs-upstream-test: ## SLOW, opt-in: quickjs-ng's own tests on upstream + the patch series, under ASan/UBSan (UPDATE_TEST262=1 adds test262; ADR-0182)
 	bash scripts/quickjs-upstream-test.sh
 
-quickjs-differential: ## SLOW, opt-in: the T5a corpus on the pristine and the patched runner must agree (UPDATE=1 rewrites the goldens from the pristine build; ADR-0182)
+quickjs-differential: ## SLOW, opt-in: the T5a corpus on the pristine and the patched runner must agree, and the cost corpus's overhead of the per-side median fuel over eight heap offsets within budget (UPDATE=1 rewrites the goldens from the pristine build; ADR-0182)
 	bash scripts/quickjs-differential.sh
+
+quickjs-differential-selftest: ## Self-test of the cost gate of scripts/quickjs-differential.sh (median over heap offsets, budgets, named limits, exact controls) against fixture tables; builds no runner
+	bash scripts/quickjs-differential-selftest.sh
+
+quickjs-memlimit-asan: ## SLOW, opt-in: the memory-limit cells (a failed allocation at every point) on the vendored engine under ASan/UBSan; needs clang (CC overrides)
+	bash examples/js-runner/quickjs/tests/memlimit/run.sh
 
 quickjs-watch: ## Compare the vendored quickjs-ng version with upstream security advisories (needs gh + network)
 	./scripts/quickjs-watch.sh
@@ -493,7 +530,7 @@ clippy-guests: clippy-wasm-runner
 ci: test-wasm-runner
 
 .PHONY: ci
-ci: $(STATIC_GATES) package-check-test check-unsafe clippy clippy-openbao clippy-otel clippy-postgres clippy-guests test-members sdk-doc sdk-package-check check-rust-snippets host-tests test-runners deny secrets-scan notices-fingerprint-check plugins-check adr-check ## Run most of the CI gate set (static + lint-test + suites' host-tests step + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
+ci: $(STATIC_GATES) package-check-test check-unsafe clippy clippy-openbao clippy-otel clippy-postgres clippy-guests test-members sdk-doc sdk-package-check check-rust-snippets host-tests test-runners deny secrets-scan notices-fingerprint-check plugins-check adr-check ## Run most of the CI gate set (static + lint-test + the suites-host job's tests + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
 
 ##@ Black-box suites (each starts its own host; exit non-zero on failure)
 .PHONY: smoke
@@ -516,12 +553,20 @@ check-env-namespaces: ## Guard: the host and the client crate read disjoint REST
 check-env-namespaces-selftest: ## Contract test for check-env-namespaces: each defect fires, prose mentions do not
 	./scripts/check-env-namespaces-selftest.sh
 
+.PHONY: check-playground-bundle
+check-playground-bundle: ## Guard: examples/playground/ holds only the playground bundle (make playground serves the directory whole)
+	./scripts/check-playground-bundle.sh
+
+.PHONY: check-playground-bundle-selftest
+check-playground-bundle-selftest: ## Contract test for check-playground-bundle: a build directory, a stray file, a symlink and a nested example each fail
+	./scripts/check-playground-bundle-selftest.sh
+
 .PHONY: check-seeded-docs
-check-seeded-docs: ## Guard: every page SEEDED_DOCS lists exists under docs/, and site/docs.html and scripts/seed-docs.sh list the same pages
+check-seeded-docs: ## Guard: every page docs/restact-seed.json seeds exists under docs/ with the title its heading gives
 	python3 scripts/check-seeded-docs.py
 
 .PHONY: check-seeded-docs-selftest
-check-seeded-docs-selftest: ## Contract test for check-seeded-docs: a missing page, an extra row and a differing loop each fail
+check-seeded-docs-selftest: ## Contract test for check-seeded-docs: a missing page, a drifted title, an entry that reads another file, a page with no heading and a page listed twice each fail
 	./scripts/check-seeded-docs-selftest.sh
 
 .PHONY: check-cli-buildinfo
@@ -565,7 +610,7 @@ worker-env-test: ## The isolation worker's environment is rebuilt from an allowl
 	./scripts/worker-env-test.sh
 
 .PHONY: object-binding-test
-object-binding-test: ## Object-binding modes (implicit/auto-create/strict) + DELETE cascade, both backends (ADR-0030)
+object-binding-test: ## Object-binding modes (implicit/strict) + DELETE cascade, both backends (ADR-0030)
 	./scripts/object-binding-test.sh
 
 .PHONY: http-verbs-test
@@ -616,6 +661,10 @@ query-test: build ## Verb-tier object query (obj.query): order/predicate pushdow
 transport-test: build ## Host allowlist + cross-origin checks + non-loopback bind interlock, both backends (ADR-0117)
 	./scripts/transport-test.sh
 
+.PHONY: playground-cors-test
+playground-cors-test: build ## The playground's CORS origins (make run's preset): preflight, deploy, invoke admitted; an unlisted origin 403; Allow not exposed, both backends (ADR-0194)
+	./scripts/playground-cors-test.sh
+
 .PHONY: self-path-test
 self-path-test: build ## Verb self-path (obj.path()): concrete-not-pattern, unbound/deny none, composition/runs-as-owner/accessor/hook corner cases, both backends (ADR-0080)
 	./scripts/self-path-test.sh
@@ -636,9 +685,21 @@ remove-test: build ## Removing an object property: a null PUT member and the ver
 path-cap-test: build ## Object path cap: over 1024 bytes is 400 invalid-input on the data plane, bound verb routes and the verb tier; exactly 1024 lives a full life, both backends
 	./scripts/path-cap-test.sh
 
+.PHONY: seed-test
+seed-test: build ## Startup seeding (RESTACT_SEED_DIRS): records, restart, tenant protection, plan errors, optional skips, reset, the repository bundles, both backends (ADR-0193)
+	./scripts/seed-test.sh
+
+.PHONY: js-pending-jobs-test
+js-pending-jobs-test: build build-js-runner ## Queued promise work in a JS verb ends 422 script-error and its writes never land; a pre-return write lands under conditional, is discarded under atomic-invocation and for HTTP verbs; a FinalizationRegistry callback never runs and never fails a call; in-process and under process isolation
+	./scripts/js-pending-jobs-test.sh
+
 .PHONY: attested-codes-test
 attested-codes-test: build ## Only the host attests host codes: a verb that returns or forges a reserved code gets no host status or header (Wasm, JS, Python), the host's own 401/429 keep theirs, both backends
 	./scripts/attested-codes-test.sh
+
+.PHONY: write-scope-test
+write-scope-test: build ## Invocation write scope (Restact-Write-Scope): a caller bounds what one request writes; every write outside is 403 forbidden, on both backends and both consistency levels (ADR-0187)
+	./scripts/write-scope-test.sh
 
 .PHONY: object-parity-test
 object-parity-test: build ## Object-capability parity with the data plane and the commit: call-time prop: check, inherited bound get, read-set holder, both backends and both consistency levels
@@ -692,7 +753,7 @@ bench-isolation: ## Informational isolation-startup envelope vs verb, digest and
 	./scripts/bench-isolation.sh $(or $(RESULTS),target/bench-isolation-results)
 
 .PHONY: suites
-suites: build-runners build-examples ## CI 'suites' job: host tests, then every black-box suite from scripts/ci/lanes.txt (serial; RESTACT_LANES=3 runs three concurrent lanes), the mcp bridge suites and plugins-e2e included
+suites: build-runners build-examples ## CI's suites-host and suites-lanes jobs: host tests, then every black-box suite from scripts/ci/lanes.txt (serial; RESTACT_LANES=3 runs three concurrent lanes), the mcp bridge suites and plugins-e2e included
 	scripts/ci/host-tests.sh
 	scripts/ci/lanes.sh
 
@@ -709,7 +770,7 @@ binary-test: build ## Binary/blob object values + object.get-bytes, both backend
 	./scripts/binary-test.sh
 
 .PHONY: mcp-black-box
-mcp-black-box: build ## `restact mcp` bridge black-box suites (cli/scripts/mcp/m0-bridge.sh … m15-bearer-per-host.sh); needs the JS runner (make build-js-runner)
+mcp-black-box: build ## `restact mcp` bridge black-box suites (cli/scripts/mcp/m0-bridge.sh … m17-delegated.sh); needs the JS runner (make build-js-runner)
 	cargo build -p restact
 	$(MAKE) mcp-black-box-run
 
@@ -719,24 +780,38 @@ mcp-black-box-run: ## The mcp suites WITHOUT any cargo build (scripts/ci/lanes.s
 
 ##@ Agent plugins (plugins/ — Claude Code marketplace + Codex/Cursor skills)
 .PHONY: plugins-sync
-plugins-sync: ## Re-vendor canonical files into plugins/ per tools/vendored.manifest (after reviewing distilled cheat-sheets: tools/sync-vendored.sh --update-lock)
+plugins-sync: ## Re-vendor canonical files into plugins/ per tools/vendored.manifest
 	./plugins/tools/sync-vendored.sh
 
 .PHONY: plugins-check
-plugins-check: ## Lint the agent skills (frontmatter/paths/budgets; needs python3 + PyYAML) + shellcheck + vendored-copy & sources.lock drift + mcp pin-updater fixture test + sources.lock merge test
+plugins-check: plugins-lint plugins-sources-check ## Lint the agent skills + vendored-copy drift + the distilled-sources review gate over this branch's commits (needs origin/main)
+
+.PHONY: plugins-lint
+plugins-lint: ## Lint the agent skills (frontmatter/paths/budgets; needs python3 + PyYAML) + shellcheck + vendored-copy drift + the plugin fixture tests
 	./plugins/tools/sync-vendored.sh
 	@git diff --exit-code -- plugins/ || { echo "ERROR: vendored plugin copies drifted — commit the result of 'make plugins-sync'"; exit 1; }
 	./plugins/tools/lint-skills.sh
+
+# A canonical doc behind a distilled cheat-sheet needs a sheet edit or a Plugins-Reviewed: trailer in the
+# same range. PLUGINS_RANGE defaults to this branch's commits since origin/main; CI passes the PR or push range.
+.PHONY: plugins-sources-check
+plugins-sources-check: ## Fail when a mapped canonical doc changed in PLUGINS_RANGE (default: since origin/main) with no sheet edit or Plugins-Reviewed: trailer
+	@if [ -n "$(PLUGINS_RANGE)" ]; then ./plugins/tools/check-sources-reviewed.sh "$(PLUGINS_RANGE)"; \
+	else \
+	  base=$$(git merge-base origin/main HEAD 2>/dev/null) || { echo "ERROR: no origin/main to compare against (git fetch origin main), or pass PLUGINS_RANGE=<revision range>"; exit 2; }; \
+	  ./plugins/tools/check-sources-reviewed.sh "$$base..HEAD"; \
+	fi
+
+.PHONY: plugins-sources-check-test
+plugins-sources-check-test: ## Test plugins/tools/check-sources-reviewed.sh and ci-sources-range.sh (the distilled-sources review gate) against throwaway git repos
+	./plugins/tools/test-check-sources-reviewed.sh
+	./plugins/tools/test-ci-sources-range.sh
 
 .PHONY: plugins-e2e
 plugins-e2e: ## Drive the client plugin's restact CLI commands end-to-end against a locally built host (needs the JS runner: make build-js-runner)
 	./scripts/plugins-e2e.sh
 
 ##@ Docs
-.PHONY: seed-docs
-seed-docs: ## Over REST: PUT the listed docs pages (SEEDED_DOCS) as object data + deploy docs:renderHTML (needs a running host)
-	./scripts/seed-docs.sh
-
 .PHONY: adr-index-test
 adr-index-test: ## Test the ADR index/lint generator against fixtures (scripts/adr-index.py)
 	./scripts/test-adr-index.sh
@@ -776,14 +851,18 @@ image-check: ## Structure + boot smoke of a built image: make image-check IMAGE=
 # The image has no authentication, so it starts only with RESTACT_ALLOW_UNAUTHENTICATED_BIND, and
 # docker-run passes that only while PORT publishes on loopback. A wider PORT is refused at boot.
 DOCKER_RUN_UNAUTH = $(if $(filter 127.0.0.1:% [::1]:%,$(PORT)),-e RESTACT_ALLOW_UNAUTHENTICATED_BIND=1)
+# The bundles the image ships under /app, by absolute path so the value does not depend on the container's working directory.
+DOCKER_SEED_DIRS = /app/examples:/app/docs
+# The playground (make playground, on 9160) calls the container's published port across origins.
+DOCKER_CORS = -e RESTACT_CORS_ALLOW_ORIGIN=http://127.0.0.1:9160,http://localhost:9160
 
 .PHONY: docker-run
-docker-run: ## Run the image in the foreground, $(PORT) -> 8080 (default loopback only; it has no authentication, so a PORT beyond loopback such as 0.0.0.0:8080 is refused at boot; the image answers only to Host localhost, 127.0.0.1 and [::1] by default; set RESTACT_ALLOWED_HOSTS in the container environment for other names), persisting to volume $(DATA_VOL), with the built-in site and no authentication
-	docker run --rm -p $(PORT):8080 -v $(DATA_VOL):/data -e RESTACT_EXAMPLES=1 -e RESTACT_BUILTIN_SITE=1 $(DOCKER_RUN_UNAUTH) --name $(CONTAINER) $(IMAGE):$(TAG)
+docker-run: ## Run the image in the foreground, $(PORT) -> 8080 (default loopback only; it has no authentication, so a PORT beyond loopback such as 0.0.0.0:8080 is refused at boot; the image answers only to Host localhost, 127.0.0.1 and [::1] by default; set RESTACT_ALLOWED_HOSTS in the container environment for other names), persisting to volume $(DATA_VOL), with the example content, the playground's origin admitted and no authentication
+	docker run --rm -p $(PORT):8080 -v $(DATA_VOL):/data -e RESTACT_SEED_DIRS=$(DOCKER_SEED_DIRS) $(DOCKER_CORS) $(DOCKER_RUN_UNAUTH) --name $(CONTAINER) $(IMAGE):$(TAG)
 
 .PHONY: docker-run-d
-docker-run-d: ## Run the image detached, with the built-in site and no authentication
-	docker run -d -p $(PORT):8080 -v $(DATA_VOL):/data -e RESTACT_EXAMPLES=1 -e RESTACT_BUILTIN_SITE=1 $(DOCKER_RUN_UNAUTH) --name $(CONTAINER) $(IMAGE):$(TAG)
+docker-run-d: ## Run the image detached, with the example content, the playground's origin admitted and no authentication
+	docker run -d -p $(PORT):8080 -v $(DATA_VOL):/data -e RESTACT_SEED_DIRS=$(DOCKER_SEED_DIRS) $(DOCKER_CORS) $(DOCKER_RUN_UNAUTH) --name $(CONTAINER) $(IMAGE):$(TAG)
 
 .PHONY: docker-logs
 docker-logs: ## Tail logs of the running container
@@ -827,11 +906,11 @@ help: ## Show this help
 # comment in this block sits on its own line.
 
 # Pinned by digest, the same image stackumi's docs gate uses.
-STRUCTURIZR_IMAGE ?= structurizr/structurizr:2026.06.28@sha256:251905a1a2d73195e84b784966babc71b329223fdbb25368261a9e3ba39041c4
+STRUCTURIZR_IMAGE ?= structurizr/structurizr:2026.10.26@sha256:8aebde645a7cc8d3b9e1e774cd6d75a84ce45d74ae70eb783876182fe7db31a2
 # The image the Astro build runs in when DOCS_SITE_IN_IMAGE is set (CI). The browser and its system
 # libraries then come from a registry, not apt, so a distro-mirror outage cannot fail the gate. The
 # version in the tag must equal `playwright` in docs-site/pnpm-lock.yaml (make check-playwright-image-test).
-PLAYWRIGHT_IMAGE := mcr.microsoft.com/playwright:v1.64.1-noble@sha256:2f05f8a734509a7b3f26a912639488ee08f58a7b292d14d62271bcff9038768f
+PLAYWRIGHT_IMAGE := mcr.microsoft.com/playwright:v1.65.2-noble@sha256:d25b33f3d4d72b7cdc149823ebe8ced8df5d9cd2ceb543cfc92e1bfac071d2e5
 # Empty (the default): Chromium on the host, which `docs-site-browser` downloads. Non-empty: the
 # Astro build, the one step that draws diagrams, runs in PLAYWRIGHT_IMAGE. The image carries its own Node,
 # which differs from the Node 24 mise pins; a Playwright bump can change it.
@@ -844,7 +923,7 @@ C4_EXPORT ?= run
 C4_LOCAL_PORT ?= 9190
 DOCS_SITE_PORT ?= 9191
 # The deployed shape; the Pages workflow overrides both from actions/configure-pages.
-DOCS_SITE ?= https://stackumi.github.io
+DOCS_SITE ?= https://restact.github.io
 DOCS_BASE ?= /restactd
 export DOCS_SITE DOCS_BASE
 

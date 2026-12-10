@@ -173,23 +173,10 @@ fn validate_function_llm_purity(
     Ok(())
 }
 
-/// D4 (ADR-0095), applied to a SOURCE-LANGUAGE verb as an EFFECTIVE-GRANT gate
-/// rather than a deploy-time refusal (`deploy_source`'s own scope note
-/// explains why: the shared runner's imports are the world SUPERSET, not this
-/// verb's own, so a refusal here would — the rebuilt runner DOES import `llm`
-/// today — refuse EVERY function-kind script verb outright). A
-/// `function` is NEVER granted `llm`, full stop, regardless of what the
-/// runner declares or what `grant_llm` says. As of fix round 1 (I-1),
-/// `llm::Host::complete`'s runtime `forbidden-side-effect` check
-/// (`llm_refusal`'s purity arm) is ordered AHEAD of the grant check and so is
-/// the actual D4.1 producer for a source `function`/`view` regardless of
-/// what this function computes — this conjunct is kept anyway (belt-and-
-/// braces, matching the wasm-component side, and matching D4's own "never
-/// granted, full stop" framing) so a `function` is never granted the
-/// capability even in principle, not merely refused at the last moment it
-/// would be spent.
-fn source_granted_llm(kind: VerbKind, runner_imports: &[String], grant_llm: bool) -> bool {
-    declares_llm(runner_imports) && grant_llm && kind != VerbKind::Function
+/// The effective `llm` grant: declared by the deployment, imported by the code (or shared runner), and never
+/// for a `function` (ADR-0095 D4). Applied at deploy and again when a stored record is indexed.
+pub(crate) fn effective_llm_grant(kind: VerbKind, imports: &[String], grant_llm: bool) -> bool {
+    declares_llm(imports) && grant_llm && kind != VerbKind::Function
 }
 
 /// Validate any `*:<verbName>` compose patterns in the declared call list
@@ -365,6 +352,13 @@ thread_local! {
     static VALIDATION_SPEND: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The fuel the last validation run on this thread consumed, as `run_runtime` measured it from the store, so a test can
+    /// compare the ledger with each run's own charge.
+    static LAST_RUN_FUEL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Start a fresh ledger for the request about to run on this thread.
 pub(crate) fn begin_validation_ledger() {
     VALIDATION_SPEND.with(|c| c.set(None));
@@ -441,6 +435,7 @@ impl WasmtimeExecutor {
     /// Deploy a verb from its component `wasm` bytes under route id `route`
     /// (e.g. `docs/{id}:wordCount`): validate (compile), enforce the import
     /// allow-list, persist (content-addressed blob + record), and index it.
+    #[cfg(test)]
     pub fn deploy(
         &self,
         route: &str,
@@ -466,7 +461,7 @@ impl WasmtimeExecutor {
         if want_wasm {
             self.prepare_wasm(route, bytes, opts)
         } else {
-            self.prepare_source(route, bytes, opts, None)
+            self.prepare_source(route, bytes, opts, None, self.ctx.validate_wall_ms)
         }
     }
 
@@ -710,18 +705,14 @@ impl WasmtimeExecutor {
         validate_function_call_edges(&self.ctx.registry, kind, &allowed_calls)?;
         validate_call_patterns(kind, &allowed_calls)?;
         validate_http_calls(&self.ctx.registry, http.is_some(), &allowed_calls)?;
-        // A grant can only WITHHOLD a declared capability, never add one.
+        // The record keeps what the deployment declared (`grant_*`); a grant can only WITHHOLD a
+        // capability the component imports, so the effective one is that AND the imports, and a later
+        // code replacement that changes the imports re-derives it from the declaration. The D4 check
+        // above (ADR-0095) already refuses a `function` that imports llm.
         let granted_compose = declares_compose(&imports) && grant_compose;
         let granted_data = declares_data(&imports) && grant_data;
-        // Event publish (ADR-0039): granted iff declared AND not denied at deploy
-        // (`?event=deny`), symmetric with compose/object.
         let granted_event = declares_event(&imports) && grant_event;
-        // `llm` typed connector (ADR-0095): granted iff declared AND not denied
-        // at deploy (`?llm=deny`), symmetric with compose/object/event. The D4
-        // check just above already refuses a `function` that declares it, so a
-        // `Function` kind can never reach this with `declares_llm(&imports)`
-        // true.
-        let granted_llm = declares_llm(&imports) && grant_llm;
+        let granted_llm = effective_llm_grant(kind, &imports, grant_llm);
         crate::http_verb::check_record(route, matches!(kind, VerbKind::Action), http.as_ref(), &requires, &policy.execute, &policy.owner, granted_llm && http.as_ref().is_some_and(|h| h.verify.is_some()))
             .map_err(DeployError::InvalidInput)?;
 
@@ -734,7 +725,14 @@ impl WasmtimeExecutor {
         // restact#279 fix round 3: ONE canonical store key -- lookup, write and
         // notify all use the registry's spelling, never the raw string a deployer sent.
         let store_route = crate::registry::canonical_route(route);
-        let prior_rec: Option<DeploymentRecord> = self.store.deployment(&store_route).ok().flatten();
+        // A failed read is a refusal, never "no record": a creating write would name this writer as the author of everything.
+        let prior_rec: Option<DeploymentRecord> = match self.store.deployment(&store_route) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "deploy: the verb's record could not be read: {e}");
+                return Err(DeployError::Unavailable("the verb's record could not be read from the store; retry".into()));
+            }
+        };
         let prior_props: Vec<PropertyDefRecord> =
             prior_rec
                 .as_ref()
@@ -765,10 +763,10 @@ impl WasmtimeExecutor {
             read: render_subjects(&policy.read),
             execute: render_subjects(&policy.execute),
             write: render_subjects(&policy.write),
-            granted_compose,
-            granted_data,
-            granted_event,
-            granted_llm,
+            granted_compose: grant_compose,
+            granted_data: grant_data,
+            granted_event: grant_event,
+            granted_llm: grant_llm,
             http: http.clone(),
             produces: produces.clone(),
             description: description.clone(),
@@ -787,6 +785,9 @@ impl WasmtimeExecutor {
             code_deployed_at_unix: None,
             history: Vec::new(),
             delegation: Default::default(),
+            code_written_by: None,
+            declarations_written_by: None,
+            props_written_by: None,
         };
         // ADR-0109 D6 c / D9: the version's provenance is set BEFORE the history
         // push (so the entry it supersedes keeps ITS provenance), and the stamp
@@ -794,6 +795,7 @@ impl WasmtimeExecutor {
         set_version_provenance(&mut rec, &stamp_ctx);
         let writer = deployed_by.clone();
         rec.apply_history(prior_rec.as_ref(), deployed_by);
+        rec.apply_writers(prior_rec.as_ref(), stamp_ctx.authored, writer.as_deref());
         if self.ctx.coordinator.spans_nodes() {
             drop_unstored_history(&*self.store, &mut rec);
         }
@@ -829,6 +831,7 @@ impl WasmtimeExecutor {
                 granted_data,
                 granted_event,
                 granted_llm,
+                declared: DeclaredGrants { compose: grant_compose, data: grant_data, event: grant_event, llm: grant_llm },
                 source_media_type: source_media_type.to_string(),
                 source_sha256: None,
                 produces,
@@ -838,6 +841,7 @@ impl WasmtimeExecutor {
                 data_properties: prior_props.iter().map(|p| p.to_def()).collect(),
                 runs_as_owner,
                 invoker_grant,
+                owner_authored: rec.owner_authored(),
                 elevated: rec.delegation.stamp.clone(),
                 paused,
                 code_fault: None,
@@ -896,6 +900,7 @@ impl WasmtimeExecutor {
             owner: "anonymous".to_string(),
             owner_chain: false,
             actor: None,
+            write_scope: None,
             script_heap: Some(super::frame::SCRIPT_HEAP_BYTES),
             http: None,
             invoker_granted: false,
@@ -904,9 +909,11 @@ impl WasmtimeExecutor {
             data: None,
             request: None,
         };
-        let (r, store) = instantiate_and_call(&self.ctx.engine, &pre, state, deadline, self.ctx.tick_ms, limits.fuel, payload);
-        // Fuel actually burned (a trap that left none reports the whole budget).
+        let (r, store, _) = instantiate_and_call(&self.ctx.engine, &pre, state, deadline, self.ctx.tick_ms, limits.fuel, payload);
+        // The trusted runner calls constantly, so a trap's stale gap is small and the flat deploy cost absorbs it.
         let consumed = limits.fuel.saturating_sub(store.get_fuel().unwrap_or(0));
+        #[cfg(test)]
+        LAST_RUN_FUEL.with(|c| c.set(consumed));
         (r, consumed)
     }
 
@@ -915,6 +922,7 @@ impl WasmtimeExecutor {
     /// interpreter runtime registered for its media type — there is NO per-upload
     /// compilation. At invoke time the host frames the source ahead of the
     /// request input and runs it through that runner.
+    #[cfg(test)]
     pub fn deploy_source(
         &self,
         route: &str,
@@ -922,6 +930,18 @@ impl WasmtimeExecutor {
         opts: DeployOptions,
     ) -> std::result::Result<DeployInfo, DeployError> {
         self.deploy_source_bound(route, source, opts, None, EdgeKinds::Record)
+    }
+
+    /// [`Self::prepare_deploy`] for source a seed directory ships: validated under the fixed
+    /// `SEED_SOURCE_VALIDATE_WALL_MS` backstop, not the operator's upload window, so a slow node cannot
+    /// leave a seeded verb undeployed. The source is a file the operator mounted, never request content.
+    pub fn prepare_source_trusted(
+        &self,
+        route: &str,
+        source: &[u8],
+        opts: &DeployOptions,
+    ) -> std::result::Result<PreparedDeploy, DeployError> {
+        self.prepare_source(route, source, opts, None, super::frame::SEED_SOURCE_VALIDATE_WALL_MS)
     }
 
     /// `deploy_source`, optionally bound to the runner a verb's own record already names
@@ -936,7 +956,7 @@ impl WasmtimeExecutor {
         bound: Option<ScriptRuntime>,
         edges: EdgeKinds,
     ) -> std::result::Result<DeployInfo, DeployError> {
-        let prepared = self.prepare_source(route, source, &opts, bound)?;
+        let prepared = self.prepare_source(route, source, &opts, bound, self.ctx.validate_wall_ms)?;
         self.commit_deploy_with(route, source, prepared, opts, edges)
     }
 
@@ -946,6 +966,7 @@ impl WasmtimeExecutor {
         source: &[u8],
         opts: &DeployOptions,
         bound: Option<ScriptRuntime>,
+        validate_wall_ms: u64,
     ) -> std::result::Result<PreparedDeploy, DeployError> {
         let kind = opts.kind;
         let allowed_calls = &opts.allowed_calls;
@@ -995,7 +1016,7 @@ impl WasmtimeExecutor {
         // failing only at first invoke. Runs under a TIGHT budget so a pathological
         // parser is bounded well below the run-time limits (sec-F1 / perf-F5).
         // Runtime errors still surface at invoke.
-        let validate_limits = Limits { wall_clock_ms: self.ctx.validate_wall_ms, ..VALIDATE_LIMITS };
+        let validate_limits = Limits { wall_clock_ms: validate_wall_ms, ..VALIDATE_LIMITS };
         let (validated, validate_fuel) =
             self.run_runtime(&runtime.sha256, frame(FRAME_VALIDATE, source, &[]), validate_limits);
         note_validation_spend(validate_fuel);
@@ -1045,9 +1066,9 @@ impl WasmtimeExecutor {
         validate_function_call_edges(&self.ctx.registry, kind, &allowed_calls)?;
         validate_call_patterns(kind, &allowed_calls)?;
         validate_http_calls(&self.ctx.registry, http.is_some(), &allowed_calls)?;
-        // Grants are computed against the RUNNER's imports (its world is the
-        // superset); a grant only ever withholds a declared capability, and the
-        // host still enforces allowed_calls + ACLs per verb at runtime.
+        // The record keeps the declared grants; the effective ones are computed against the
+        // RUNNER's imports (its world is the superset). A grant only ever withholds a declared
+        // capability, and the host still enforces allowed_calls + ACLs per verb at runtime.
         let granted_compose = declares_compose(&runtime.imports) && grant_compose;
         let granted_data = declares_data(&runtime.imports) && grant_data;
         // Event publish (ADR-0039): granted iff the shared runner declares the
@@ -1055,15 +1076,11 @@ impl WasmtimeExecutor {
         // verbs are not yet granted publish (host lifecycle auto-publish covers
         // the demo); a rebuilt runner that imports `event` enables it.
         let granted_event = declares_event(&runtime.imports) && grant_event;
-        // `llm` typed connector (ADR-0095): D4's purity rule, enforced here as
-        // an EFFECTIVE-GRANT gate rather than a deploy-time refusal (see the
-        // scope note above) — extracted to `source_granted_llm` (pure) so the
-        // "a function is NEVER granted llm" conjunct is unit-tested directly,
-        // without needing a runner component that actually instantiates. The
-        // connector check is NOT here: it applies where a grant is declared (the
-        // upload handler, bootstrap seeding), so a policy or code re-save carries
-        // the stored grant through.
-        let granted_llm = source_granted_llm(kind, &runtime.imports, grant_llm);
+        // `llm` (ADR-0095): D4's purity rule is an effective-grant gate here, not a deploy-time
+        // refusal (see `effective_llm_grant`). The connector check is NOT here: it applies where a
+        // grant is declared (the upload handler, bootstrap seeding), so a policy or code re-save
+        // carries the stored declaration through.
+        let granted_llm = effective_llm_grant(kind, &runtime.imports, grant_llm);
         crate::http_verb::check_record(route, matches!(kind, VerbKind::Action), http.as_ref(), &requires, &policy.execute, &policy.owner, granted_llm && http.as_ref().is_some_and(|h| h.verify.is_some()))
             .map_err(DeployError::InvalidInput)?;
 
@@ -1079,7 +1096,14 @@ impl WasmtimeExecutor {
         // restact#279 fix round 3: ONE canonical store key -- lookup, write and
         // notify all use the registry's spelling, never the raw string a deployer sent.
         let store_route = crate::registry::canonical_route(route);
-        let prior_rec: Option<DeploymentRecord> = self.store.deployment(&store_route).ok().flatten();
+        // A failed read is a refusal, never "no record": a creating write would name this writer as the author of everything.
+        let prior_rec: Option<DeploymentRecord> = match self.store.deployment(&store_route) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "deploy: the verb's record could not be read: {e}");
+                return Err(DeployError::Unavailable("the verb's record could not be read from the store; retry".into()));
+            }
+        };
         let prior_props: Vec<PropertyDefRecord> =
             prior_rec
                 .as_ref()
@@ -1111,10 +1135,10 @@ impl WasmtimeExecutor {
             read: render_subjects(&policy.read),
             execute: render_subjects(&policy.execute),
             write: render_subjects(&policy.write),
-            granted_compose,
-            granted_data,
-            granted_event,
-            granted_llm,
+            granted_compose: grant_compose,
+            granted_data: grant_data,
+            granted_event: grant_event,
+            granted_llm: grant_llm,
             http: http.clone(),
             produces: produces.clone(),
             description: description.clone(),
@@ -1131,6 +1155,9 @@ impl WasmtimeExecutor {
             code_deployed_at_unix: None,
             history: Vec::new(),
             delegation: Default::default(),
+            code_written_by: None,
+            declarations_written_by: None,
+            props_written_by: None,
         };
         // ADR-0109 D6 c / D9: the version's provenance is set BEFORE the history
         // push (so the entry it supersedes keeps ITS provenance), and the stamp
@@ -1138,6 +1165,7 @@ impl WasmtimeExecutor {
         set_version_provenance(&mut rec, &stamp_ctx);
         let writer = deployed_by.clone();
         rec.apply_history(prior_rec.as_ref(), deployed_by);
+        rec.apply_writers(prior_rec.as_ref(), stamp_ctx.authored, writer.as_deref());
         if self.ctx.coordinator.spans_nodes() {
             drop_unstored_history(&*self.store, &mut rec);
         }
@@ -1162,6 +1190,7 @@ impl WasmtimeExecutor {
                 granted_data,
                 granted_event,
                 granted_llm,
+                declared: DeclaredGrants { compose: grant_compose, data: grant_data, event: grant_event, llm: grant_llm },
                 source_media_type: source_media_type.clone(),
                 produces,
                 description,
@@ -1170,6 +1199,7 @@ impl WasmtimeExecutor {
                 data_properties: prior_props.iter().map(|p| p.to_def()).collect(),
                 runs_as_owner,
                 invoker_grant,
+                owner_authored: rec.owner_authored(),
                 elevated: rec.delegation.stamp.clone(),
                 paused,
                 code_fault: None,
@@ -1447,7 +1477,7 @@ mod tests {
 
         // Re-derived: a SECOND executor over the SAME store simulates a process
         // restart (`WasmtimeExecutor::new` calls `load_from_store`, which
-        // re-derives `granted_llm = rec.granted_llm && declares_llm(&imports)`
+        // re-derives `granted_llm` from the stored declaration and the imports
         // exactly where `granted_event`/`granted_compose`/`granted_data` do —
         // `host/src/wasm_exec/lifecycle.rs`'s `index_record`).
         let exec2 = WasmtimeExecutor::new(store).expect("build executor 2");
@@ -1710,12 +1740,22 @@ mod tests {
         assert_eq!(crate::management::validation_charge(big_spent), big_spent, "the debit is the consumed fuel when it exceeds the floor");
         assert_eq!(crate::management::validation_charge(spent), crate::DEPLOY_FUEL, "a small source is charged the floor");
 
-        // Two preparations in one request (a hint that is re-prepared) pay for both.
+        // Two preparations in one request (a hint that is re-prepared) pay for both. Each run's fuel differs by a few steps
+        // with the instance's random seed, so the amounts are checked against the run that produced them: the ledger holds
+        // each run's own consumption, and the second run's adds to the first's exactly.
+        begin_validation_ledger();
+        note_validation_spend(5);
+        note_validation_spend(7);
+        assert_eq!(take_validation_spend(), Some(12), "validations in one request add up");
         begin_validation_ledger();
         let _ = exec.deploy_source("ledger:bad", b"function invoke(i){ return ; ((( }", o.clone());
+        let first = LAST_RUN_FUEL.with(|c| c.get());
+        assert!(first > 0, "the first validation consumed fuel");
+        assert_eq!(VALIDATION_SPEND.with(|c| c.get()), Some(first), "the ledger holds what the first run consumed");
         let _ = exec.deploy_source("ledger:bad", b"function invoke(i){ return ; ((( }", o.clone());
-        let twice = take_validation_spend().expect("ran validation");
-        assert_eq!(twice, spent * 2, "validations in one request add up");
+        let second = LAST_RUN_FUEL.with(|c| c.get());
+        assert!(second > 0, "the second validation consumed fuel");
+        assert_eq!(take_validation_spend(), Some(first + second), "validations in one request add up");
 
         begin_validation_ledger();
         let r = exec.deploy("ledger:junk", b"not a component", opts(VerbKind::Action, false));
@@ -1773,28 +1813,28 @@ mod tests {
 
     /// A coordinator ruling's gate item: a `function`-kind script
     /// verb is NEVER granted `llm`, even once a rebuilt runner declares the
-    /// import — exercised directly against the pure `source_granted_llm` gate
+    /// import — exercised directly against the pure `effective_llm_grant` gate
     /// (no wasm instantiation needed, so this holds regardless of whether
     /// a rebuilt runner declares it).
     #[test]
     fn deploy_source_never_grants_llm_to_a_function_even_if_the_runner_declares_it() {
         let imports_with_llm = vec!["rest-act:plugin/llm@0.1.0".to_string()];
         assert!(
-            source_granted_llm(VerbKind::Action, &imports_with_llm, true),
+            effective_llm_grant(VerbKind::Action, &imports_with_llm, true),
             "an action-kind script verb, granted, with a runner that declares llm, must be \
              granted"
         );
         assert!(
-            !source_granted_llm(VerbKind::Function, &imports_with_llm, true),
+            !effective_llm_grant(VerbKind::Function, &imports_with_llm, true),
             "a function-kind script verb must NEVER be granted llm, even with grant_llm=true \
              and a runner that declares it"
         );
         assert!(
-            !source_granted_llm(VerbKind::Action, &imports_with_llm, false),
+            !effective_llm_grant(VerbKind::Action, &imports_with_llm, false),
             "grant_llm=false must still withhold regardless of kind"
         );
         assert!(
-            !source_granted_llm(VerbKind::Function, &[], true),
+            !effective_llm_grant(VerbKind::Function, &[], true),
             "no llm import at all must never grant, regardless of kind"
         );
     }

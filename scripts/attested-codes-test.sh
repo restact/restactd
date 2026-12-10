@@ -21,7 +21,6 @@ command -v openssl >/dev/null 2>&1 || { echo "skip: needs openssl to mint JWTs";
 PASS=0; FAIL=0; HOST=; DATA=; run_dir_init attested; LOG="$RUN_DIR/host.log"
 HDR="$RUN_DIR/restact-attested.$$.hdr"
 PROBE=examples/obj-remove-probe/target/wasm32-wasip1/release/obj_remove_probe.wasm
-DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
 PY_RUNNER=examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm
 SECRET="attested-test-secret-$$-padding-to-32-bytes"
@@ -45,7 +44,7 @@ start_host() { # [KEY=VAL...]
   stop_host
   [ -n "$DATA" ] && rm -rf "$DATA"
   DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-attested.XXXXXX")"
-  env RESTACT_OBJECT_BINDING=implicit RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" \
+  env RESTACT_OBJECT_BINDING=implicit RESTACT_DATA_DIR="$DATA" \
     RESTACT_JS_RUNNER_WASM="$JS_RUNNER" RESTACT_PY_RUNNER_WASM="$PY_RUNNER" "$@" ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && break; sleep 0.1; done

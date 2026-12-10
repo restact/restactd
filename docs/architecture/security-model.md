@@ -29,6 +29,8 @@ Fuel, a wall-clock deadline and a memory cap bound every invocation, on both exe
 
 A verb executes with the caller's authority, never more. Verbs that call verbs pass down at most the same authority. A verb can opt into running as its owner, but the execute check still runs against the real caller first, and cost still goes to the caller. Lifecycle hooks run as the principal who deployed them, so the user who triggers a hook does not lend it their authority. See [Identity and authority](../concepts/identity-and-authority.md).
 
+A caller can also narrow what one call writes. A request that sends `Restact-Write-Scope` (feature `invocation-write-scope`) is refused `403` for any write its call tree makes as the caller outside the listed path prefixes, including through composed verbs and asynchronous operations, and for entering another owner's `runs_as=owner` verb or calling a connector the caller does not own. It is the answer to a confused deputy: calling a stranger's verb no longer lets it write to a place the caller did not name. It is deny-only, does not limit reads, and does not bound writes inside the prefixes. See [Write scope](../http-api.md#write-scope-invocation-write-scope).
+
 ### Anonymous mutation
 
 Once any authentication is configured, anonymous callers can read and invoke public actions but cannot mutate. Deploys, management writes and data-plane writes return `401`. With no authentication configured, the server is open by design and meant for loopback only. A non-loopback bind with no authentication refuses to start unless `RESTACT_ALLOW_UNAUTHENTICATED_BIND` is set.
@@ -40,6 +42,8 @@ Every request's `Host` header must be a loopback name or listed in `RESTACT_ALLO
 ### Authentication
 
 Identity comes from a verified OIDC token (RS256 or ES256, with the algorithm pinned from the signing key and a mandatory audience), an HS256 token (which must carry `exp` and may not live longer than `RESTACT_JWT_MAX_TTL_SECS`, seven days by default), or a trusted header from a proxy. OIDC verification fails closed on any fetch or claim failure. All three OIDC variables (issuer, JWKS URL and audience) are required: setting only some of them, or any to an empty value, refuses boot and names what is missing. The JWKS URL must be `https://` (plain `http://` only to a loopback address), and the boot line `auth: OIDC/JWKS verification enabled …` confirms it. A set-but-unusable JWT secret or trusted-header setting refuses boot too, so a host never starts with auth silently off. The trusted identity, roles, groups and scopes headers are unsigned, so they are safe only when the server is reachable solely through a proxy that removes the client's copy of each one, including one the proxy does not set itself.
+
+The `/mcp` facet authenticates each tool call on its own. It admits a delegated token while delegation is on and gives each tool the outcome of the equivalent HTTP request made with it, so a read-only grant refuses an action there as it does over HTTP. It refuses a path-scoped sub-token. A read-only grant limits changes only: an agent holding one still reads whatever its subject can read, including verb output and object values other principals wrote.
 
 ### Process isolation
 
@@ -92,12 +96,12 @@ The default backend runs every verb inside the host process, so concurrent invoc
 
 ### Shadowed verbs
 
-Resolution picks the most specific definition that matches the object's path. A literal segment beats an `{id}` wildcard, so `ws/bobws:pageView` replaces `ws/{id}:pageView` for that one object, and an uploaded verb replaces a native verb registered at the same route. This is how a user customizes their own object, and it also means the verb that runs is not always the one a caller expects. The same rule applies to the accessor verbs (`:get`, `:list`, `:update`, `:set`, `:create`, `:delete`) that serve the plain `GET` and `PUT` of an object, so a shadowing accessor can answer for the object's data.
+Resolution picks the most specific definition that matches the object's path. A literal segment beats an `{id}` wildcard, so `ws/bobws:pageView` replaces `ws/{id}:pageView` for that one object, and an upload at a more specific route replaces a native verb on the paths it matches, when the embedder registered that native with `Shadow::Allow`. By default the host refuses such an upload, and refuses every write at a native verb's own route. This is how a user customizes their own object, and it also means the verb that runs is not always the one a caller expects. The same rule applies to the accessor verbs (`:get`, `:list`, `:update`, `:set`, `:create`, `:delete`) that serve the plain `GET` and `PUT` of an object, so a shadowing accessor can answer for the object's data.
 
 A caller who invokes a verb on someone else's object therefore runs code the object's owner chose, with the caller's own authority. If the owner deployed the shadow with `runs_as=owner`, it runs with the owner's authority instead, and the caller has still asked for something other than they expected. What limits this:
 
 - A new verb is private to its deployer. A shadow reaches other callers only after its owner grants them `execute`.
-- On a host with authentication, the default `strict` binding mode refuses a verb deployed on an object the deployer does not own. Under `implicit` binding, which is the default only without authentication, any caller can define a verb at a route nothing is registered at, including under another principal's objects.
+- On a host with authentication, the default `strict` binding mode refuses a verb deployed on an object the deployer does not own, or may not write. Under `implicit` binding, which is the default only without authentication, any caller can define a verb at a route nothing is registered at, including under another principal's objects.
 - A read-only delegated grant admits only function invocations, so a shadow it reaches can return false output but cannot change state. A path-scoped sub-token runs no verb and no accessor: it reads the stored representation of an object directly.
 
 What remains is left to the people on each side. The server does not stop an object's owner from shadowing a verb that the collection's owner deployed, and there is no way to seal a definition against shadowing. Clients should treat the output of a verb on an object they do not own as untrusted. Operators decide who may own the objects that shared verbs run against, which is the same decision as who may define verbs where.

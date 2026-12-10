@@ -1,97 +1,122 @@
 #!/usr/bin/env bash
-# Opt-in (not in `make ci`): the T5a corpus (host/tests/data/quickjs-differential) must give the same output on the
-# pristine runner (the crate pinned in SOURCE, no patches) and the patched one (ADR-0182). Two cold QuickJS builds.
+# Opt-in (not in make ci): the T5a corpus (host/tests/data/quickjs-differential) must give the same output on the
+# pristine runner (the crate pinned in SOURCE, no C patches) and the patched one (ADR-0182), and the cost corpus must stay
+# within budget. Two cold QuickJS builds, then an incremental rebuild of each per heap offset.
 #
 #   scripts/quickjs-differential.sh            check both runners against the goldens, so against each other
 #   UPDATE=1 scripts/quickjs-differential.sh   rewrite the goldens from the PRISTINE build, then check the patched one
+#   QUICKJS_DIFF_OFFSETS="0 16 32"             the heap offsets (bytes of .bss pad, default 0 16 ... 112); one gives a single layout
 #
-# It also runs the cost corpus (host/tests/js_runner_cost.rs): the fuel of each patched builtin on ordinary inputs,
-# pristine against patched (ADR-0182, design section 4). An interpreter-only control must cost the same fuel within
-# CONTROL_TOLERANCE_PCT (fuel counts wasm instructions, so a figure is exact, but the allocator patch 0020 moves the
-# arena rebuilds its setup pays); a patched builtin may cost at most 2% more (ADR-0182
-# Consequences), 3% for string comparison and short-needle search (COST_EXCEPTIONS, a regexp over case names, names
-# the cases; it defaults to none) and for a global regexp replace with an empty replacement (below).
-# A size-16 case may cost 2.5%: on a tiny input the fixed per-call work outweighs the work the checks bound.
-# Ten rows are named exceptions with their own limit, each its measured figure rounded up (EXCEPTION_LIMITS below).
-# Every size is judged: the cost is marginal (fuel of K2 calls minus K1 calls, the empty loop removed), so setup cancels;
-# the baseline below holds the layout equal.
+# The cost corpus (host/tests/js_runner_cost.rs) measures the fuel of each patched builtin on ordinary inputs, pristine
+# against patched (ADR-0182, design section 4). QuickJS hashes heap addresses, so one layout moves a row's fuel and its
+# overhead by about 1 to 1.5 points with no code change. Both runners are therefore built at each offset, the same pad
+# appended to the same quickjs.c in both, and scripts/quickjs-differential-gate.sh gates each row on the overhead of the
+# per-side median fuel over the offsets, with the budgets, the named exceptions and the exact controls it describes.
+# Keep the offsets contiguous at a stride of 16, which the median needs. The cost is
+# marginal (fuel of K2 calls minus K1 calls, the empty loop removed), so setup cancels. The correctness corpus runs once
+# per runner, on the first offset: it checks output, not cost.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 cd "$ROOT"
+. scripts/lib/mono.sh
+OFFSETS="${QUICKJS_DIFF_OFFSETS:-0 16 32 48 64 80 96 112}"
+[ -n "${OFFSETS// /}" ] || { echo "quickjs-differential: QUICKJS_DIFF_OFFSETS is empty" >&2; exit 2; }
+norm=""
+for off in $OFFSETS; do
+  case "$off" in ''|*[!0-9]*) echo "quickjs-differential: heap offset '$off' is not a number of bytes" >&2; exit 2 ;; esac
+  off=$((10#$off))
+  case " $norm " in *" $off "*) echo "quickjs-differential: heap offset $off is listed twice" >&2; exit 2 ;; esac
+  norm="$norm $off"
+done
+OFFSETS="${norm# }"
 W="$(mktemp -d "${TMPDIR:-/tmp}/quickjs-differential.XXXXXX")"
-[ "${KEEP:-0}" = 1 ] && echo "work dir kept: $W" || trap 'rm -rf "$W"' EXIT
+if [ "${KEEP:-0}" = 1 ]; then echo "work dir kept: $W"; else trap 'rm -rf "$W"' EXIT; fi
+mkdir -p "$W/wasm" "$W/cost"
 
-echo "== patched runner"
-./scripts/build-js-runner.sh >"$W/patched.log" 2>&1 || { tail -n 30 "$W/patched.log" >&2; echo "quickjs-differential: the patched build failed" >&2; exit 1; }
-patched="$ROOT/examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm"
-cp "$patched" "$W/patched.wasm"
-
-# The baseline is built the way the runner is: the same layout (scripts/build-js-runner.sh, the manifest and lock, the
-# vendored crate path) with the series emptied, so the vendored tree is the pinned crate as published, less the excluded files, and the same
-# path maps, run from the same relative directories. Fuel on a layout-sensitive row moves by over 1% with the length of
-# a build path that reaches the data segment, so a baseline built any other way would depend on where it is built.
-echo "== pristine runner (the vendored layout with an empty series)"
-P="$W/p"
-mkdir -p "$P/scripts" "$P/examples/js-runner/quickjs/patches"
-cp -R wit "$P/wit"
-cp scripts/build-js-runner.sh "$P/scripts/"
-[ -f release/versions.env ] && { mkdir -p "$P/release"; cp release/versions.env "$P/release/"; }
-cp -R examples/js-runner/src examples/js-runner/Cargo.toml examples/js-runner/Cargo.lock examples/js-runner/build.rs "$P/examples/js-runner/"
+# Both runners are built the way the runner is: the same layout (scripts/build-js-runner.sh, the manifest and lock,
+# the vendored crate path), run from the same relative directories, in scratch trees whose paths have the same length
+# ($W/p and $W/q). Fuel on a layout-sensitive row moves by over 1% with the length of a build path that reaches the
+# data segment, so a baseline built any other way would depend on where it is built. The pristine tree vendors the crate
+# as published, less the excluded files, with no C patches; the patched one is the vendored tree as it stands.
+layout() { # $1 = tree: everything but the vendored crate
+  mkdir -p "$1/scripts" "$1/examples/js-runner/quickjs/patches"
+  cp -R wit "$1/wit"
+  cp scripts/build-js-runner.sh "$1/scripts/"
+  [ -f release/versions.env ] && { mkdir -p "$1/release"; cp release/versions.env "$1/release/"; }
+  cp -R examples/js-runner/src examples/js-runner/Cargo.toml examples/js-runner/Cargo.lock examples/js-runner/build.rs "$1/examples/js-runner/"
+}
+QC=examples/js-runner/quickjs/rquickjs-sys/quickjs/quickjs.c
+P="$W/p"; Q="$W/q"
+echo "== pristine tree (the vendored layout with no C patches)"
+layout "$P"
 { cat examples/js-runner/quickjs/SOURCE; echo ALLOW_EMPTY_SERIES=1; } >"$P/examples/js-runner/quickjs/SOURCE"
-QUICKJS_VENDOR_DIR="$P/examples/js-runner/quickjs" QUICKJS_VENDOR_MANIFEST="$P/examples/js-runner" ./scripts/quickjs-vendor.sh --write \
+# The crate-level series carries the build.rs change that makes cargo rescan the crate when quickjs.c changes; without it
+# the padded source is never rebuilt after the first offset.
+cp -R examples/js-runner/quickjs/crate-patches "$P/examples/js-runner/quickjs/"
+# The vendor script joins a patch path onto the working directory, so the tree is given relative to it.
+QUICKJS_VENDOR_DIR="$(python3 -I -c 'import os, sys; print(os.path.relpath(sys.argv[1], sys.argv[2]))' "$P/examples/js-runner/quickjs" "$ROOT")" QUICKJS_VENDOR_MANIFEST="$P/examples/js-runner" ./scripts/quickjs-vendor.sh --write \
   >"$W/pristine-vendor.log" 2>&1 || { tail -n 30 "$W/pristine-vendor.log" >&2; echo "quickjs-differential: the pristine crate could not be vendored" >&2; exit 1; }
-# The runner reads the overflow flag patch 0033 adds; the unpatched engine never overflows (no stack limit on wasm32),
-# so a stub that says so lets the same runner source link against it.
-printf '\nbool JS_HasStackOverflowed(JSRuntime *rt) { return false; }\n' >>"$P/examples/js-runner/quickjs/rquickjs-sys/quickjs/quickjs.c"
-( cd "$P" && env -u CARGO_TARGET_DIR ./scripts/build-js-runner.sh ) >"$W/pristine.log" 2>&1 \
-  || { tail -n 30 "$W/pristine.log" >&2; echo "quickjs-differential: the pristine build failed" >&2; exit 1; }
-pristine="$P/examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm"
-[ -f "$pristine" ] || { echo "quickjs-differential: no pristine runner at $pristine" >&2; exit 1; }
-if cmp -s "$pristine" "$W/patched.wasm"; then
-  echo "quickjs-differential: the pristine and the patched runner are byte-identical; the patches are not in the build" >&2; exit 1
-fi
+# The runner reads the overflow flag patch 0033 adds and the refusal flag patch 0102 adds; the unpatched engine never
+# overflows (no stack limit on wasm32) and the runner's own allocator records refusals, so stubs that say so let the same
+# runner source link against it.
+printf '\nbool JS_HasStackOverflowed(JSRuntime *rt) { return false; }\nbool JS_HasHeapRefused(JSRuntime *rt) { return false; }\n' >>"$P/$QC"
+echo "== patched tree (the vendored crate and its series)"
+layout "$Q"
+cp -R examples/js-runner/quickjs/. "$Q/examples/js-runner/quickjs/"
+cp "$P/$QC" "$W/quickjs.c.pristine"
+cp "$Q/$QC" "$W/quickjs.c.patched"
 
+# build LABEL TREE OFFSET: the runner of one side at one offset. The pad is a zero-initialised array, so it lands in .bss
+# after all the data and moves the .bss that follows it and the heap start; the code is the same at every offset, and
+# the build directory is reused, so only quickjs.c and the link rebuild. A runner byte-identical to the previous
+# offset's means the pad did not reach the build.
+build() {
+  local label="$1" tree="$2" off="$3"
+  cp "$W/quickjs.c.$label" "$tree/$QC" || return 1
+  if [ "$off" -ne 0 ]; then
+    printf '\nchar restact_heap_pad[%s] __attribute__((aligned(16), used));\n' "$off" >>"$tree/$QC" || return 1
+  fi
+  ( cd "$tree" && env -u CARGO_TARGET_DIR ./scripts/build-js-runner.sh ) >"$W/build-$label-$off.log" 2>&1 \
+    || { tail -n 30 "$W/build-$label-$off.log" >&2; echo "quickjs-differential: the $label build failed at offset $off" >&2; return 1; }
+  cp "$tree/examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm" "$W/wasm/$label-$off.wasm" \
+    || { echo "quickjs-differential: no $label runner at offset $off" >&2; return 1; }
+  if [ -n "${prev_off:-}" ] && cmp -s "$W/wasm/$label-$off.wasm" "$W/wasm/$label-$prev_off.wasm"; then
+    echo "quickjs-differential: the $label runner at offset $off is byte-identical to the one at offset $prev_off; the pad did not reach the build" >&2; return 1
+  fi
+}
+# measure LABEL TREE OFFSET: build, then run the cost corpus on the runner
+measure() {
+  build "$1" "$2" "$3" || return 1
+  QUICKJS_COST_OUT="$W/cost/cost-$1-$3.tsv" QUICKJS_DIFFERENTIAL_WASM="$W/wasm/$1-$3.wasm" cargo test -p restactd --test js_runner_cost >"$W/cost-$1-$3.log" 2>&1 \
+    || { tail -n 30 "$W/cost-$1-$3.log" >&2; echo "quickjs-differential: the cost run failed on the $1 runner at offset $3" >&2; return 1; }
+  [ -s "$W/cost/cost-$1-$3.tsv" ] || { echo "quickjs-differential: the cost run wrote no table (the $1 runner, offset $3)" >&2; return 1; }
+}
 run() { # $1 = runner, $2 = label
   echo "== T5a corpus on the $2 runner"
   QUICKJS_DIFFERENTIAL_WASM="$1" RESTACT_REQUIRE_JS=1 cargo test -p restactd --test js_runner_differential
 }
-run "$pristine" pristine
-UPDATE= run "$W/patched.wasm" patched
-echo "== cost corpus (fuel per builtin call; setup cancels)"
-for r in pristine patched; do
-  wasm="$pristine"; [ "$r" = patched ] && wasm="$W/patched.wasm"
-  QUICKJS_COST_OUT="$W/cost-$r.tsv" QUICKJS_DIFFERENTIAL_WASM="$wasm" cargo test -p restactd --test js_runner_cost >"$W/cost-$r.log" 2>&1 \
-    || { tail -n 30 "$W/cost-$r.log" >&2; echo "quickjs-differential: the cost run failed on the $r runner" >&2; exit 1; }
-  [ -s "$W/cost-$r.tsv" ] || { echo "quickjs-differential: the cost run wrote no table (the $r runner)" >&2; exit 1; }
+
+first=1
+prev_off=""
+start=$(mono_s)
+for off in $OFFSETS; do
+  t0=$(mono_s)
+  echo "== cost corpus at heap offset $off (both runners built, fuel per builtin call)"
+  measure pristine "$P" "$off" & pp=$!
+  measure patched "$Q" "$off" & pq=$!
+  rc=0; wait "$pp" || rc=1; wait "$pq" || rc=1
+  [ "$rc" = 0 ] || exit 1
+  echo "   offset $off: $(( $(mono_s) - t0 )) s"
+  if [ "$first" = 1 ]; then
+    first=0
+    if cmp -s "$W/wasm/pristine-$off.wasm" "$W/wasm/patched-$off.wasm"; then
+      echo "quickjs-differential: the pristine and the patched runner are byte-identical; the patches are not in the build" >&2; exit 1
+    fi
+    run "$W/wasm/pristine-$off.wasm" pristine
+    UPDATE='' run "$W/wasm/patched-$off.wasm" patched
+  fi
+  prev_off="$off"
 done
-CONTROL_TOLERANCE_PCT=0.001 # 63 fuel of 108M moved by the allocator patch (0020); a poll in a control would be far above it
-# Named exceptions, each the measured figure rounded up; the cause of each row is its own, listed here:
-# - proxy_own_keys_non_extensible/16 (+2.63%): the ownKeys checks charge each key, and each key's atom pays the hash check.
-# - map_has_short_keys/2047 and /2049 (+4.06%): 0024's check, 3 fuel a call as at /16, 64 from 0005 to 0008 and 0020, and a
-#   step of 1,831 that arrives with 0018 and that its code does not explain (it touches no Map, hash or string
-#   comparison); the rest of the figure is runner-source layout (ADR-0186 D8).
-# - map_has_string/16 (+2.89%): 0024's check, 3 fuel a call, plus 0018's layout step of 2,248.
-# - map_has_rope/16 (+3.74%): a rope key is hashed leaf by leaf with each leaf charged, 56 fuel a call.
-# - string_trim_both_run/16 (+3.05%): 0018's 94 fuel a call (the per-character count in the trim scan and one combined
-#   charge for 32 spaces); 0023 to 0025 add nothing.
-# - ab_resize/2047 and /2049 (+2.36%): 0017's +1.6%, plus 14 fuel a resize call from 0027 (the instructions of the moved
-#   test and of the fold; ceil(2047/800) is 3 units with or without it); the rest of the figure is runner-source layout
-#   (ADR-0186 D8).
-# - ta_copywithin/2047 and /2049 (+2.28%): data layout. Rows that touch no stack, typed-array copy or Map code of the
-#   series move by about 2% in either direction with the runner build, while every interpreter-only control stays within
-#   0.001%. Patch 0033 moves none of the ten rows (the series without it, with the same runner source, measures the same fuel).
-EXCEPTION_LIMITS="proxy_own_keys_non_extensible/16=2.7 map_has_short_keys/2047=4.1 map_has_short_keys/2049=4.1 map_has_string/16=2.9 map_has_rope/16=3.8 string_trim_both_run/16=3.1 ab_resize/2047=2.4 ab_resize/2049=2.4 ta_copywithin/2047=2.3 ta_copywithin/2049=2.3"
-awk -F'\t' -v tol="$CONTROL_TOLERANCE_PCT" -v exc="${COST_EXCEPTIONS:-^$}" -v named="$EXCEPTION_LIMITS" '
-  BEGIN { n = split(named, e, " "); for (i = 1; i <= n; i++) { split(e[i], kv, "="); lim[kv[1]] = kv[2] } }
-  NR == FNR { base[$1] = $2; next }
-  { pr = base[$1]; pa = $2
-    if (pr == "") { printf "%-32s no pristine figure\n", $1; bad = 1; next }
-    ratio = pr > 0 ? (pa - pr) * 100 / pr : (pa > 0 ? 100 : 0)
-    printf "%-32s pristine %12d  patched %12d  %+7.2f%%\n", $1, pr, pa, ratio
-    if ($1 ~ /^control_/) { if ((ratio < 0 ? -ratio : ratio) > tol) { print "  FAIL: an interpreter-only control changed"; bad = 1 } }
-    # regexp_replace_delete: each match is a poll unpatched QuickJS never made (about 16 fuel of 1,000 a match), and a coarser
-    # charge breaks the 10M ceiling of control_regexp_backtracking
-    else if (ratio > ($1 in lim ? lim[$1] : ($1 ~ exc || $1 ~ /^regexp_replace_delete\// ? 3 : ($1 ~ /\/16$/ ? 2.5 : 2)))) { print "  FAIL: over the cost budget"; bad = 1 } }
-  END { exit bad }' "$W/cost-pristine.tsv" "$W/cost-patched.tsv" \
-  || { echo "quickjs-differential: the cost corpus is over budget" >&2; exit 1; }
+echo "== cost corpus: $(echo "$OFFSETS" | wc -w) heap offsets in $(( $(mono_s) - start )) s"
+./scripts/quickjs-differential-gate.sh "$W/cost" || { echo "quickjs-differential: the cost corpus is over budget" >&2; exit 1; }
 echo "== quickjs-differential: ok (pristine and patched runners agree on the corpus)"

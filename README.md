@@ -5,12 +5,12 @@
 
 # restactd
 
-restactd is the reference server for [REST:ACT](https://github.com/stackumi/restact), a
+restactd is the reference server for [REST:ACT](https://github.com/restact/restact), a
 protocol that lets HTTP clients upload small WebAssembly programs, called verbs, and call them at
 a URL, so an API's clients can add behavior next to the server's data without a server release. It
 is written in Rust and runs each call in Wasmtime under fuel, memory and time limits.
 
-[Quick start](#quick-start) · [Documentation](docs/README.md) · [Specification](https://github.com/stackumi/restact) · [Agent plugins](plugins/README.md)
+[Quick start](#quick-start) · [Documentation](docs/README.md) · [Specification](https://github.com/restact/restact) · [Agent plugins](plugins/README.md)
 
 ```http
 GET  /v1/greeter:hello?input=Ada    # a function: called with GET, cannot change state
@@ -20,23 +20,23 @@ GET  /v1/pages/home                 # the data stored on the object pages/home, 
 
 restactd is pre-1.0 and the HTTP surface may change. The
 `rest-act:plugin@0.1.0` WIT package is not frozen yet; it freezes at the first release that is not a release candidate, or earlier if a maintainer declares it. The motivation
-is in [The problem](https://github.com/stackumi/restact#the-problem) and
-[Compared with other approaches](https://github.com/stackumi/restact#compared-with-other-approaches)
+is in [The problem](https://github.com/restact/restact#the-problem) and
+[Compared with other approaches](https://github.com/restact/restact#compared-with-other-approaches)
 in the specification repository.
 
 ## Quick start
 
 ### Download a release
 
-Each release on [GitHub](https://github.com/stackumi/restactd/releases) has `restactd` and `restact`
+Each release on [GitHub](https://github.com/restact/restactd/releases) has `restactd` and `restact`
 archives for Linux (x86-64 and arm64) and Apple-silicon macOS, a `checksums.txt`, and two container
-images at `ghcr.io/stackumi/restactd`. `restactd` is the server and carries the JavaScript and Python
+images at `ghcr.io/restact/restactd`. `restactd` is the server and carries the JavaScript and Python
 runners; `restact` is the command line client the examples below use. Download both:
 
 ```sh
 VERSION=0.1.0                            # the release you want
 TARGET=x86_64-unknown-linux-gnu          # or aarch64-unknown-linux-gnu, aarch64-apple-darwin
-base=https://github.com/stackumi/restactd/releases/download/v$VERSION
+base=https://github.com/restact/restactd/releases/download/v$VERSION
 curl -fLO $base/restactd-v$VERSION-$TARGET.tar.gz
 curl -fLO $base/restact-v$VERSION-$TARGET.tar.gz
 curl -fLO $base/checksums.txt
@@ -74,7 +74,7 @@ and `cargo-component` builds the JavaScript runner; installing it compiles it fr
 takes a few minutes.
 
 ```sh
-git clone https://github.com/stackumi/restactd
+git clone https://github.com/restact/restactd
 cd restactd
 rustup toolchain install                 # the pinned toolchain from rust-toolchain.toml
 cargo install cargo-component --locked --version 0.21.1
@@ -94,16 +94,16 @@ The examples below call the client as `restact`; put `target/debug` on your `PAT
 
 The first build compiles Wasmtime and takes a few minutes. A plain start seeds no example
 content. `make build-all` adds the Python runner and the example verbs, and `make run` starts the
-host with `RESTACT_EXAMPLES=1` (the demo verbs, the example verbs and the main docs pages as objects) and a
-browser playground at `http://127.0.0.1:8080/playground.html`.
+host with `RESTACT_SEED_DIRS` naming the two seed bundles (the demo and example verbs, and the main docs pages as objects) and the
+playground's origin admitted. `make playground` serves the playground, a static page that calls that host, at `http://127.0.0.1:9160`.
 
 ### Run with Docker
 
-Releases publish images to `ghcr.io/stackumi/restactd` ([Install](docs/start/install.md#run-a-container-image)). Run one:
+Releases publish images to `ghcr.io/restact/restactd` ([Install](docs/start/install.md#run-a-container-image)). Run one:
 
 ```sh
 VERSION=0.1.0                            # the release you want
-docker run --rm -p 127.0.0.1:8080:8080 -v restact-data:/data -e RESTACT_ALLOW_UNAUTHENTICATED_BIND=1 ghcr.io/stackumi/restactd:$VERSION
+docker run --rm -p 127.0.0.1:8080:8080 -v restact-data:/data -e RESTACT_ALLOW_UNAUTHENTICATED_BIND=1 ghcr.io/restact/restactd:$VERSION
 ```
 
 The image holds the server only; `restact` is not in it. In a second terminal, get the client from its
@@ -112,7 +112,7 @@ release archive and put it on your `PATH`:
 ```sh
 VERSION=0.1.0                            # the release you started
 TARGET=x86_64-unknown-linux-gnu          # or aarch64-unknown-linux-gnu, aarch64-apple-darwin
-base=https://github.com/stackumi/restactd/releases/download/v$VERSION
+base=https://github.com/restact/restactd/releases/download/v$VERSION
 curl -fLO $base/restact-v$VERSION-$TARGET.tar.gz
 curl -fLO $base/checksums.txt
 sha256sum -c checksums.txt --ignore-missing   # macOS: shasum -a 256 -c checksums.txt --ignore-missing
@@ -125,9 +125,9 @@ The commands under [Deploy and call a verb](#deploy-and-call-a-verb) then run ag
 an image from a checkout instead:
 
 ```sh
-git clone https://github.com/stackumi/restactd
+git clone https://github.com/restact/restactd
 cd restactd
-make docker-build                        # ghcr.io/stackumi/restactd:dev, with JavaScript and Python
+make docker-build                        # ghcr.io/restact/restactd:dev, with JavaScript and Python
 make docker-run                          # data persists in the restact-data volume
 ```
 
@@ -165,7 +165,7 @@ curl -X POST --data-binary @hello.js \
 curl 'localhost:8080/v1/greeter:hello?input=Ada'
 ```
 
-The `lang=` parameter selects the language; the request's `Content-Type` does not.
+On `POST /v1/modules` the `lang=` parameter selects the language, as the draft's deployment profile says, and the request's `Content-Type` is not read. Replacing a deployed verb's code with `PUT …:verb/code` takes the language from `Content-Type` instead.
 
 An action bound to every object under `pages/` can write that object's data:
 
@@ -234,7 +234,7 @@ See [JavaScript](docs/authoring-verbs.md#javascript-server-side-no-toolchain),
 ## How it works
 
 Verbs, objects, capabilities and the shared budget are explained in
-[How it works](https://github.com/stackumi/restact#how-it-works) in the specification README.
+[How it works](https://github.com/restact/restact#how-it-works) in the specification README.
 Three things are specific to this host:
 
 - Each call gets its own Wasmtime store with a fuel budget, an epoch deadline and a memory cap. The
@@ -261,7 +261,6 @@ The defaults:
 | Storage | in memory, lost on exit | `RESTACT_DATA_DIR`, or `RESTACT_DATABASE_URL` with `--features postgres` |
 | Authentication | none | `RESTACT_JWT_SECRET`, or `RESTACT_OIDC_ISSUER` + `RESTACT_OIDC_JWKS_URL` + `RESTACT_OIDC_AUDIENCE` |
 | Process isolation | off | `RESTACT_ISOLATION=process` (needs a data directory or database) |
-| Built-in site | off | `RESTACT_BUILTIN_SITE=1` |
 | MCP endpoint | off | `RESTACT_MCP=1` |
 | JavaScript and Python tiers | on when the runner file exists | `RESTACT_JS_RUNNER_WASM`, `RESTACT_PY_RUNNER_WASM` |
 
@@ -289,7 +288,7 @@ For Claude Code, install the plugins from the marketplace in this repository.
 build a REST:ACT system:
 
 ```text
-/plugin marketplace add stackumi/restactd
+/plugin marketplace add restact/restactd
 /plugin install restact-client@restact
 /plugin install restact-builder@restact
 ```
@@ -314,14 +313,13 @@ it is described in [Use restactd from AI agents](docs/guides/ai-agents.md) and l
   users who read different records.
 - [`DEMO.md`](DEMO.md) walks through an agent writing and deploying a verb over MCP against a book
   library.
-- The built-in site has a demo page at `/demos.html` when the server runs with
-  `RESTACT_BUILTIN_SITE=1`; `make docker-run` sets it. Its playground panels and the docs page call the example verbs and `docs/` objects, so they need `RESTACT_EXAMPLES=1` too (also set by `make docker-run`) and return 404 without it.
+- The [playground](examples/playground/README.md) is a static page for trying a host from a browser: `make run` (or `make docker-run`) starts a host with the example content, and `make playground` serves the page.
 
 ## Embedding restactd
 
 restactd is also a Rust library. Your own server adds native verbs and routes with
 `HostBuilder::register_native_verb` and `register_route`, calls `restactd::run(builder)`, and keeps
-the stock host's environment variables except `RESTACT_BUILTIN_SITE` and `RESTACT_DEMO_NATIVE`. The crate is not on crates.io (`publish = false`), so depend on it by
+the stock host's environment variables except `RESTACT_DEMO_NATIVE`. The crate is not on crates.io (`publish = false`), so depend on it by
 git or path. See [Building applications](docs/building-applications.md).
 
 ## Conformance
@@ -347,7 +345,7 @@ server advertises. `make conformance` runs it against restactd on both executor 
 | [Development](docs/development.md) | building, testing, Docker, the [repository layout](docs/development.md#repository-layout) |
 | [Project](docs/project/status.md) | status, FAQ and contributing |
 | [Decisions](spec/decisions/README.md) | the architecture decision records, with a generated index |
-| [Specification](https://github.com/stackumi/restact) | the draft, concepts and registries |
+| [Specification](https://github.com/restact/restact) | the draft, concepts and registries |
 
 ## Contributing
 

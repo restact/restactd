@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The whole restactd test suite, run ONCE with every artifact built (restact#366).
 #
-# Callers: CI's `suites` job and `make host-tests`. Build the artifacts first
+# Callers: CI's `suites-host` job and `make host-tests`. Build the artifacts first
 # (`make build-runners build-examples`); this script then requires them, so a missing
 # runner/example is a failure, never a skip.
 #
@@ -9,9 +9,9 @@
 #   * lib + bins + doctests stay on `cargo test` (nextest cannot run doctests; the lib is one binary).
 #   * Every integration binary runs in ONE `cargo nextest run --profile ci` (#874): one process per test and
 #     the binaries overlapping, instead of ~100 binaries one after another. .config/nextest.toml carries the
-#     thread pins from scripts/ci/thread-pins.sh as test groups (serial = --test-threads=1, four = 4,
-#     fixed-port = tests that bind fixed ports). This script fails (exit 2) when that file's group filters
-#     differ from the arrays in thread-pins.sh, so the two cannot drift, or when a pinned binary is gone.
+#     thread pins from scripts/ci/thread-pins.sh as test groups (serial = --test-threads=1, four = 4). This
+#     script fails (exit 2) when that file's group filters differ from the arrays in thread-pins.sh, so the
+#     two cannot drift, or when a pinned binary is gone.
 #     JUnit lands in target/nextest/ci/junit.xml.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -36,18 +36,18 @@ for p in json.load(sys.stdin)["packages"]:
 [ -n "$all" ] || { echo "host-tests: cargo metadata found no restactd test targets" >&2; exit 2; }
 
 # A pinned name that no longer exists would silently drop its pin.
-for n in "${SERIAL[@]}" "${FOUR[@]}" "${FIXED_PORT[@]}"; do
+for n in "${SERIAL[@]}" "${FOUR[@]}"; do
   case $'\n'"$all"$'\n' in *$'\n'"$n"$'\n'*) ;; *) echo "host-tests: pinned test target $n is gone; update scripts/ci/thread-pins.sh and .config/nextest.toml" >&2; exit 2 ;; esac
 done
 
 # nextest's group filters (.config/nextest.toml) must name exactly the thread-pins.sh binaries.
-python3 - "${SERIAL[*]}" "${FOUR[*]}" "${FIXED_PORT[*]}" <<'PY' || exit 2
+python3 - "${SERIAL[*]}" "${FOUR[*]}" <<'PY' || exit 2
 import re, sys
 try:
     import tomllib
 except ImportError:
     print("host-tests: python3 tomllib (3.11+) is required", file=sys.stderr); sys.exit(2)
-want = {"serial": sys.argv[1].split(), "four": sys.argv[2].split(), "fixed-port": sys.argv[3].split()}
+want = {"serial": sys.argv[1].split(), "four": sys.argv[2].split()}
 got = {g: [] for g in want}
 one = r"binary\(=[^)]+\)"
 overrides = [o for prof in tomllib.load(open(".config/nextest.toml", "rb"))["profile"].values() for o in prof.get("overrides", [])]

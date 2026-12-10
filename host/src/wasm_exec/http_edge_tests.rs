@@ -30,6 +30,9 @@ use crate::tests::grants_tests::{backends, token, uniq, SECRET};
 
 const SHA: &str = "http-edge-test:probe";
 const DEADLINE: Duration = Duration::from_secs(10);
+// A cell parks a frame at the gate while it does other work; a wall the hold can pass ends the frame as Timeout
+// on a loaded runner, so the cells' own wall is far above any hold.
+const WALL_MS: u64 = 60_000;
 
 struct Edge {
     st: Arc<AppState>,
@@ -112,9 +115,11 @@ async fn deploy(e: &Edge, route: &str, kind: &str, extra: &str) {
         object,
         verb,
         DeployedVerb {
+            declared: Default::default(),
+            owner_authored: false,
             sha256: SHA.to_string(),
             kind: if kind == "action" { VerbKind::Action } else { VerbKind::Function },
-            limits: Limits::default(),
+            limits: Limits { wall_clock_ms: WALL_MS, ..Limits::default() },
             imports: [
                 "rest-act:plugin/request@0.1.0",
                 "rest-act:plugin/response@0.1.0",
@@ -203,9 +208,11 @@ fn gate(e: &Edge, route: &str) -> Gate {
     let (reached_tx, release_rx) = (std::sync::Mutex::new(reached_tx), std::sync::Mutex::new(release_rx));
     let object = route.split(':').next().unwrap();
     seed(e, object);
+    let mut spec = NativeVerbSpec::new(VerbKind::Function, Policy::owner_only("alice"));
+    spec.limits.wall_clock_ms = WALL_MS;
     e.exec.register_native_verb(
         route,
-        NativeVerbSpec::new(VerbKind::Function, Policy::owner_only("alice")),
+        spec,
         Arc::new(move |_ctx: &mut NativeCtx| {
             reached_tx.lock().unwrap().send(()).ok();
             // The 20 s bound keeps a broken test from hanging.

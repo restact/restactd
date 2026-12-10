@@ -94,7 +94,7 @@ A subscription's topic object must already exist and be readable by the register
 
 `RESTACT_ADMIN_RESET=<matcher>` enables `POST /admin/reset`. A clean rebuild: probe discovery for
 the `admin-reset` token → `POST /admin/reset` as an admitted principal (wipes ALL tenant state,
-re-runs the startup bootstrap — restart-over-fresh-data-dir equivalence, though the event `seq`
+re-runs the startup wiring and `RESTACT_SEED_DIRS` seeding — restart-over-fresh-data-dir equivalence, though the event `seq`
 survives for SSE cursors; it answers `409 conflict` while a checkpoint runs, so retry) → re-run the idempotent seed. Without the feature, the seed's own
 idempotency is the reset; groom prior-session strays with individual `DELETE`s. On PostgreSQL the reset is not atomic across nodes: stop the other nodes and have no management writes in flight, reset on one, then restart them.
 

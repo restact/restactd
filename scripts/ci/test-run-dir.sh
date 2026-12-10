@@ -47,7 +47,8 @@ rm -f "$work/path"; bash "$probe" sleep 2>"$work/err" & pid=$!
 ready; kill -TERM "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; rc=$?; check "TERM" kept 143
 # ALRM is how timeout's own timer fires: it marks the run timed out and signals the child, then the group. Sending
 # it once the probe is ready keeps the real timeout path without racing a short duration; 60 s is only a backstop.
-expire() { ( ready; kill -ALRM "$(cat "$work/ppid")" 2>/dev/null ) & }
+helpers=()
+expire() { ( ready; kill -ALRM "$(cat "$work/ppid")" 2>/dev/null ) & helpers+=($!); }
 rm -f "$work/path" "$work/ppid"; expire; timeout 60 bash "$probe" sleep 2>"$work/err"; rc=$?; check "timeout" kept 124
 for sig in INT:130 HUP:129; do
   rm -f "$work/path" "$work/ppid"; expire
@@ -60,11 +61,12 @@ for sig in INT:130 TERM:143 HUP:129; do
   rm -f "$work/path" "$work/ppid" "$work/pid" "$work/cleaning" "$work/sent"; expire
   ( for _ in $(seq 1 600); do [ -e "$work/cleaning" ] && break; sleep 0.1; done
     kill -"${sig%:*}" "$(cat "$work/pid")" 2>/dev/null && : > "$work/sent" ) &
+  helpers+=($!)
   timeout --preserve-status -s "${sig%:*}" 60 bash "$probe" slow 2>"$work/err"; rc=$?
   check "second ${sig%:*} during cleanup" kept "${sig#*:}"
-  wait # this cell's helpers finish before the next cell rewrites the files they read
+  wait "${helpers[@]}" 2>/dev/null # this cell's helpers finish before the next cell rewrites the files they read
   [ -e "$work/sent" ] || { echo "FAIL: second ${sig%:*} during cleanup: the second signal was never delivered"; fail=1; }
 done
-wait
+wait "${helpers[@]}" 2>/dev/null
 [ "$fail" -eq 0 ] && echo "run-dir selftest: ok"
 exit "$fail"

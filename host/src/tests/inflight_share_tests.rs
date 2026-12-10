@@ -110,7 +110,7 @@ fn small_app(gate: &Arc<Gate>) -> Router {
 
 /// The real router, plus a `/hold` route that waits on the gate, so the share can be filled.
 fn real_app(st: &Arc<AppState>, gate: &Arc<Gate>) -> Router {
-    Router::new().route("/hold", any(hold)).with_state(gate.clone()).merge(crate::build_router_with(st.clone(), Vec::new(), false))
+    Router::new().route("/hold", any(hold)).with_state(gate.clone()).merge(crate::build_router_with(st.clone(), Vec::new()))
 }
 
 fn limits(permits: usize, anonymous: Option<usize>, cors: bool) -> InflightLimits {
@@ -518,7 +518,7 @@ async fn wait_calls(s: &PingStore, n: usize) {
 async fn n10_concurrent_readiness_probes_share_one_store_ping() {
     let store = PingStore::new();
     let st = build(store.clone(), Cfg::default());
-    let app = crate::build_router_with(st, Vec::new(), false);
+    let app = crate::build_router_with(st, Vec::new());
 
     // Fifty probes while the ping is blocked run one ping and answer alike once it returns.
     let probes: Vec<_> = (0..50).map(|_| spawn(&app, get_req("/readyz", None))).collect();
@@ -623,7 +623,7 @@ async fn n12_a_ping_that_panics_does_not_wedge_the_probe() {
     let store = PingStore::new();
     store.set_open(true);
     let st = build(store.clone(), Cfg::default());
-    let app = crate::build_router_with(st, Vec::new(), false);
+    let app = crate::build_router_with(st, Vec::new());
     store.panic_in_ping.store(true, Ordering::SeqCst);
     let r = at_once(spawn(&app, get_req("/readyz", None)), "the probe whose ping panicked").await;
     assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.body);

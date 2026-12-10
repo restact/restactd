@@ -11,14 +11,14 @@ that implements them.
 
 | Path | Component | Role |
 |---|---|---|
-| `spec/` | **Decisions** | Maintainer design notes. The protocol specification (the draft, concepts, registries) lives in [stackumi/restact](https://github.com/stackumi/restact). |
+| `spec/` | **Decisions** | Maintainer design notes. The protocol specification (the draft, concepts, registries) lives in [restact/restact](https://github.com/restact/restact). |
 | [`wit/`](../wit/) | **Contract** | The `rest-act:plugin@0.1.0` WIT world — the host/guest interface every verb implements. |
 | [`openapi/`](../openapi/) | **Description format** | The `x-restact` OpenAPI 3.1 extension for describing verbs (kind, binding, capabilities, call graph), plus a strict JSON Schema and a validator. |
 | [`host/`](../host/) | **Reference server** | The Rust implementation: axum HTTP layer + Wasmtime executor. The management and invocation planes. |
 | [`sdk/`](../sdk/) | **Guest SDK** | `restact-sdk` (`sdk/rust/`), the Rust crate for *writing* verbs, plus guidance for other languages. |
 | [`examples/`](../examples/) | **Sample verbs** | `word-count` (function), `summarize` (action + composition), and the test verbs the black-box suites use. |
 | [`conformance/`](../conformance/) | **Conformance suite** | A black-box runner that drives *any* compliant server and is the executable definition of "compliant". |
-| [`site/`](../site/) | **Website + playground** | Static site and an interactive verb playground, served same-origin by the host — opt-in (`RESTACT_BUILTIN_SITE=1`, off by default). |
+| [`examples/playground/`](../examples/playground/) | **Playground** | A static page that calls a host across origins (`make playground`); the host serves no website. |
 | [`scripts/`](../scripts/) | **Dev/test scripts** | Bootstrap, builds, and the black-box test suites. See [Development](development.md). |
 
 ## The host (`host/src/`)
@@ -29,7 +29,7 @@ The reference server has two planes — a **management plane** (deploy and confi
 ```
                        ┌─────────────────────────────────────────────┐
    HTTP request  ───▶  │  server/  (axum: routing, dispatch, errors)  │
-                       │   • /healthz, site + in-repo docs (opt-in)   │
+                       │   • /healthz, /readyz                        │
                        │   • /.well-known/restact  (discovery)        │
                        │   • /v1/modules           (upload/deploy)    │
                        │   • /v1/<obj>:<verb>      (invoke)           │
@@ -59,7 +59,7 @@ The table covers the core modules and the security-relevant ones. It is not an e
 | Module | Responsibility |
 |---|---|
 | **`lib.rs`** | The **library crate root**: the `run`/`run_default` entry points and `HostBuilder` (the embedding boundary — [Embed restactd in a Rust app](building-applications.md)), the curated `pub use` block and the re-exports of the modules below. **`main.rs`** is a thin binary that calls `restactd::cli::main()`, which runs the `--help`, `--version`, `healthcheck`, `checkpoint`, `restore`, `reown`, `audit ancestry` and `token mint` commands to completion and otherwise calls `restactd::run_default()`. See [HTTP surface](architecture/subsystems/http-surface.md). |
-| **`server/`** | The axum HTTP layer: `serve.rs` (the boot sequence and graceful shutdown), `router.rs` (the route table, `/healthz` and `/readyz`, the static site and curated in-repo doc serving when enabled), `middleware.rs` (body limit, the `http.server` span, CORS), `dispatch.rs` (`handle_v1`, the `GET /v1` listing, preconditions, accessor dispatch) and `access_log.rs`. Discovery, the `:verb/{code,policy,meta,props}` management plane and async operations are the per-concern handler modules `discovery.rs`, `management.rs`, `invoke.rs`, `data_plane.rs`, `object_list.rs` and `registrations.rs`. RFC 9457 problem mapping lives in `http_util.rs`, and the site and bootstrap code in `site.rs` and `bootstrap.rs`. |
+| **`server/`** | The axum HTTP layer: `serve.rs` (the boot sequence and graceful shutdown), `router.rs` (the route table, `/healthz` and `/readyz`), `middleware.rs` (body limit, the `http.server` span, CORS), `dispatch.rs` (`handle_v1`, the `GET /v1` listing, preconditions, accessor dispatch) and `access_log.rs`. Discovery, the `:verb/{code,policy,meta,props}` management plane and async operations are the per-concern handler modules `discovery.rs`, `management.rs`, `invoke.rs`, `data_plane.rs`, `object_list.rs` and `registrations.rs`. RFC 9457 problem mapping lives in `http_util.rs`, runner registration and startup wiring in `bootstrap.rs`, and the seed manifests in `seed.rs`. |
 | **`boot.rs`**, **`edge_auth.rs`**, **`sse.rs`** | `boot.rs` turns the process environment into running backends (env parsing, the data-dir lock, coordinator selection, `open_backends`, the `fatal_*` boot refusals). `edge_auth.rs` is the per-request identity chain. `sse.rs` is SSE detection, framing and `sse_subscribe`. |
 | **`custom_routes.rs`**, **`worker.rs`**, **`demo.rs`** | `custom_routes.rs` is the embedder route surface (`RouteContext`, `RouteResponse`, `RouteHandler`, the `custom_route_handler` adapter). `worker.rs` is the `RESTACT_WORKER` subprocess side of process isolation. `demo.rs` is `configure_host`, the example and demo content wiring. |
 | **`wasm_exec.rs` + `wasm_exec/`** | `WasmtimeExecutor`. **One execution path** — every verb is a wasip2 **component** (`bindgen!` on the superset `plugin-object-compose-event-llm-http-handler` WIT world). Owns fuel/epoch/memory limits, composition (shared budget, runs-as-caller), the gated `object`/`event`/`identity` capabilities, and data-property enforcement. **Native (host-implemented) verbs** are a `DeployedVerb` kind `invoke_core` dispatches to a Rust fn via `wasm_exec/native.rs`'s `NativeCtx` — the trusted analogue of the sandbox host state, reusing the same capability cores. The **JavaScript/Python tiers** register a shared QuickJS / monty **runner** component and *interpret* the stored source under the same limits/capabilities (no per-upload compilation). |
@@ -132,7 +132,9 @@ the tree). The host mediates every edge, deny-by-default:
 2. **Authority attenuates, never escalates** — the callee runs with a *subset* of the caller's
    authority (consistent with runs-as-caller).
 3. **One shared budget** — the entire call tree debits a single resource pool (the primary
-   denial-of-wallet defense).
+   denial-of-wallet defense). A callee that traps hands its stale fuel reading back to the pool so the caller
+   can catch the error; the tree is then bounded by its wall, fan-out and depth, and the tenant's quota is
+   charged each trapped frame up to a per-nanosecond ceiling on its run time.
 4. **Bounds** — max depth, max fan-out, and host-side cycle detection (depth over the bound,
    a cycle, and fan-out over the bound each answer `508 composition-cycle`).
 5. **Side-effect rule** — functions chain freely; actions chain only when declared.
@@ -195,7 +197,7 @@ Two data-plane enablers sit on this store:
 
 - **The query primitive (collections).** `Store::query` — ordered (by a property value), prefix-scoped,
   predicate-filtered, keyset-paginated — backs `GET /v1` object listing and the native `query`
-  capability (ACL-filtered above the store, so listing ⊆ readable). A default scan on Mem/Fs; a real
+  capability (ACL-filtered above the store, so listing ⊆ readable); a verb's query prefix outside the listing grammar is an empty page before any store read. A default scan on Mem/Fs; a real
   indexed SQL query with a `(order, path)` keyset on PostgreSQL.
 - **Binary object values.** A property whose value is binary (an avatar, post media) stores the bytes
   in the content-addressed blob store and keeps a small `$blob` reference in the attribute map — so

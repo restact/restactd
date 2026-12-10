@@ -251,9 +251,33 @@ pub fn resolve_route_kind<'a>(
     host: usize,
     route: &str,
 ) -> RouteKind {
-    let pair = |a: &CatalogEntry, b: &CatalogEntry| RouteKind::Conflict {
-        first: (a.route.clone(), a.kind),
-        second: (b.route.clone(), b.kind),
+    match resolve_route_entry(entries, host, route) {
+        RouteMatch::Entry(entry) => RouteKind::Kind(entry.kind),
+        RouteMatch::NoMatch => RouteKind::NoMatch,
+        RouteMatch::Conflict(kind) => kind,
+    }
+}
+
+/// What [`resolve_route_entry`] found: the entry the host's rules pick, none, or a conflict
+/// (carried as the [`RouteKind::Conflict`] it is).
+#[derive(Debug)]
+pub enum RouteMatch<'a> {
+    Entry(&'a CatalogEntry),
+    NoMatch,
+    Conflict(RouteKind),
+}
+
+/// [`resolve_route_kind`]'s rules, returning the winning entry itself.
+pub fn resolve_route_entry<'a>(
+    entries: impl IntoIterator<Item = &'a CatalogEntry>,
+    host: usize,
+    route: &str,
+) -> RouteMatch<'a> {
+    let pair = |a: &CatalogEntry, b: &CatalogEntry| {
+        RouteMatch::Conflict(RouteKind::Conflict {
+            first: (a.route.clone(), a.kind),
+            second: (b.route.clone(), b.kind),
+        })
     };
     let mut exact: Option<&CatalogEntry> = None;
     let mut exact_conflict: Option<&CatalogEntry> = None;
@@ -288,13 +312,13 @@ pub fn resolve_route_kind<'a>(
     if let Some(exact) = exact {
         return match exact_conflict {
             Some(other) => pair(exact, other),
-            None => RouteKind::Kind(exact.kind),
+            None => RouteMatch::Entry(exact),
         };
     }
     match (best, tied) {
         (Some(cur), Some(other)) => pair(cur, other),
-        (Some(cur), None) => RouteKind::Kind(cur.kind),
-        _ => RouteKind::NoMatch,
+        (Some(cur), None) => RouteMatch::Entry(cur),
+        _ => RouteMatch::NoMatch,
     }
 }
 

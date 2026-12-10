@@ -9,7 +9,7 @@ integration tests.
 1. Fetches the server's `/.well-known/restact` discovery document.
 2. Asserts the **mandatory core** (every conformant server), then each **optional feature the server
    advertises** — unadvertised features are SKIPPED, not failed. This is the draft's "small core +
-   advertised optional features" model ([ADR-0015](https://github.com/stackumi/restactd/blob/main/spec/decisions/0015-conformance-minimal-core.md)).
+   advertised optional features" model ([ADR-0015](https://github.com/restact/restactd/blob/main/spec/decisions/0015-conformance-minimal-core.md)).
 3. Reports per-check `PASS`/`FAIL`/`WARN` (a `SHOULD`)/`SKIP` with a label naming the specification
    document and section that define the behavior, and exits non-zero on any failure.
 
@@ -53,6 +53,8 @@ one that does not advertise `delegated-tokens` refuses with `401` a bearer whose
 the feature. `scripts/conformance-test.sh` also runs `--profile core` on a host with eventing and
 delegation off (a core-minimal host), on both executor backends, and requires both to PASS there.
 
+`RESTACT_CONFORMANCE_FORCE_FEATURES=a,b` treats those tokens as advertised, so the checks gated on them run against a server that does not advertise them yet (a check written ahead of its implementation fails on its behaviour, not on the missing token).
+
 The run lists each check it ran, and the exit code is non-zero on any failure. An unknown profile,
 format or flag is a usage error: the runner exits 2, naming the text, before it sends any request. Without
 `--profile` every check runs, each gated on discovery.
@@ -78,13 +80,13 @@ applies only to the table.
 
 - **Core:** addressing grammar + `404` resolution; **verb resolution** up the hierarchy, `{id}`
   bound-verb patterns, a literal entity definition overriding a same-depth `{id}` wildcard
-  deterministically on every call ([ADR-0029](https://github.com/stackumi/restactd/blob/main/spec/decisions/0029-resolution-most-specific-match.md)),
+  deterministically on every call ([ADR-0029](https://github.com/restact/restactd/blob/main/spec/decisions/0029-resolution-most-specific-match.md)),
   and unbound `/:verb` at the root; the function/action method taxonomy (`405`
   on mismatch); RFC 9457 Problem Details shape; the required resource limits (wall-clock `504`,
   memory `507`); discovery + `OPTIONS` + descriptor `kind`/`binding` vocabulary.
 - **Core:** discovery document shape + a valid consistency level.
 - **Idempotency-Key** (`REC/IDEM-01`): a server that honours the key replays the original result
-  (or refuses the changed payload with `422`); one that re-executes is skipped, since honouring it is optional.
+  (or refuses the changed payload with `422`); one that re-executes fails, except with no `RESTACT_CONFORMANCE_TOKEN`, where it skips, since a server may ignore an anonymous key.
 - **`SHOULD`:** a compute limit in a deterministic
   unit answers a runaway loop with `429 cpu-budget` (`CORE/LIM-02`). A server with no per-verb compute
   limit answers the setup's `fuel` declaration with `501`, and the setup deploys that fixture
@@ -119,7 +121,7 @@ applies only to the table.
 ```
 
 builds the host + runner + fixtures and runs the suite against **both** Executor backends — the
-in-process executor and the process-isolation worker ([ADR-0019](https://github.com/stackumi/restactd/blob/main/spec/decisions/0019-process-isolation-backend.md))
+in-process executor and the process-isolation worker ([ADR-0019](https://github.com/restact/restactd/blob/main/spec/decisions/0019-process-isolation-backend.md))
 — proving identical observable behavior.
 
 Against an arbitrary server: set `RESTACT_BASE_URL` (it may carry a path prefix, such as `https://h.example/restact`; the runner joins its own paths to it as text and resolves `Location` and `service.openapi` as RFC 3986 references, so a prefixed server must write those with the prefix), optionally `RESTACT_CONFORMANCE_TOKEN` (bearer),
@@ -133,24 +135,29 @@ with a `groups` claim containing `builders`; `RESTACT_TOKEN_CLIENT` for the dele
 checks); without them they SKIP. `RESTACT_TOKEN_DELEGATED_AUD` (alice with `aud: ["restact-delegated"]`) feeds
 `CORE/RESERVED-DELEG-AUD-01`.
 With no `RESTACT_CONFORMANCE_TOKEN`, ASYNC-01..03 skip when the server declines
-`Prefer: respond-async` for the anonymous principal.
+`Prefer: respond-async` for the anonymous principal, and `REC/IDEM-01` skips when the server ignores the
+anonymous caller's `Idempotency-Key`.
 Each unset `RESTACT_FIX_*` variable (including `RESTACT_FIX_COUNTER`) falls back to its file in
 `../share/restact-conformance/fixtures/` next to the runner's binary (the release tarball layout); a variable
 that is set always wins.
-A wasm fixture path (`RESTACT_FIX_DEMO`, `RESTACT_FIX_WC`, `RESTACT_FIX_NET`) that is unset or unreadable
-makes the checks needing it SKIP, naming the variable, and the run continues; an empty `verbs[]` in
-discovery is compliant.
+A wasm fixture path (`RESTACT_FIX_DEMO`, `RESTACT_FIX_WC`, `RESTACT_FIX_NET`, `RESTACT_FIX_HTTP`, `RESTACT_FIX_OBJPROBE`,
+`RESTACT_FIX_OBJPROBE_EVENT`, `RESTACT_FIX_BYTES`) that is unset or unreadable makes the checks needing it SKIP, naming the
+variable, and the run continues. `RESTACT_FIX_OBJPROBE` (the write-scope probe, `obj_probe_wscope_sdk.wasm`) serves every
+`OPT/WSCOPE-*` check that drives a Wasm verb except `OPT/WSCOPE-PUBLISH`, which reads `RESTACT_FIX_OBJPROBE_EVENT`
+(`obj_probe_sdk.wasm`, the probe that imports `event`), and `OPT/WSCOPE-SETBYTES` and `-SETBYTESAT`, which read
+`RESTACT_FIX_BYTES` (`bytes_sdk.wasm`); `RESTACT_FIX_HTTP` is `http_probe.wasm`. An empty `verbs[]` in discovery is compliant.
 `RESTACT_CONFORMANCE_TIMING=1` (or `true`) appends ` [N ms]` to every check line and prints the ten slowest
 checks after the summary. It times the check's own body; fixture setup isn't counted; a check that didn't run
 shows 0 ms. The output is unchanged when the variable is unset or has any other value.
 Dot-segment checks (`CORE/ADDR-03` to `-05`) send `.` and `..` segments, literal and percent-encoded, unnormalized, and expect `400 invalid-input`. Set `RESTACT_CONFORMANCE_NORMALIZED_PATHS=1` for a server whose platform normalizes the path first: `ADDR-03` and `-04` then probe the deployed `conf:wc` (they SKIP when it is not deployed or does not answer 2xx) and pass when each dotted path answers what the clean path answers, or `400 invalid-input`. `ADDR-05` sends a dot name that remains, literal or percent-encoded (`..:noise`, `%2E%2E:noise`, `%2e:noise`), and needs `400 invalid-input` in both modes.
 The delegated-schedule checks (`AUTHZ/DELEG-REGISTRATION`, `AUTHZ/DELEG-ELEVATED-DOOR-SCHEDULE`, the schedule leg of `AUTHZ/DELEG-ACTOR`) register their schedules at the server's own minimum interval, which they read from the `400` a below-floor registration returns ("below the server floor N"; a host that doesn't say gets 10 s), and size every quiet window as that interval plus 6 s. A stock host (floor 10 s) therefore sees 10 s schedules and 16 s windows; `scripts/conformance-test.sh` starts its hosts with `RESTACT_SCHEDULE_MIN_INTERVAL_SECS=2`. There is no variable for it. The interval is never below 2 s, even on a host whose floor is lower; a host that accepts a 1 s registration gets the probe as a real schedule, which the runner then deletes. A host whose floor is above about 25 s still times out the fixed `wait_n` and `poll_body` bounds of these checks.
+Against a server whose discovery document reports `objectBinding` `strict`, the runner creates the object a verb route hangs from (its literal prefix before the first `{id}` segment) before each deploy, as the deploying principal: it reads the object and, on a `404`, creates it with a create-only `PUT` of `{}` (`If-None-Match: *`), so a check measures its own behaviour and not the `409 object-binding` of an absent object. The checks that assert the binding refusals (`OPT/OBJBIND-*`, `AUTHZ/FRESHKEY-*`, `AUTHZ/WRITE-AUTHORITY-*`, `AUTHZ/CASCADE-*`, `AUTHZ/ANCESTOR-CLAIM*`, `AUTHZ/ROOT-SCOPE-*`) are exempt, since the absent object is what they measure. Two checks whose meaning needs a non-owner to deploy onto another principal's object SKIP under a coupled mode: `AUTHZ/REDEPLOY-GRANTEE` and `AUTHZ/REDEPLOY-MANAGE-403` (`AUTHZ/REDEPLOY-NONGRANTEE` still runs). Two others run a coupled variant, since the object gate refuses a non-owner's deploy before the rule they measure: `AUTHZ/HOOK-CODE-OWNER-ONLY` compares bob's rollback of the hook (`403`, rollback being exempt from the object gate) with his rollback of a plain verb (`204`), and `AUTHZ/DELEG-ROLLBACK-RESTAMP` makes the groups principal the owner of the anchor and the verb, with bob as its delegate, and checks the stamp on the delegate's own rollback; the stamp re-applied after another principal's rollback is checked only under `implicit`. A leading-wildcard route has no anchor to create. Under `implicit`, or with no `objectBinding`, nothing is created.
 `RESTACT_CONFORMANCE_ONLY=OPT/OBJBIND,AUTHZ/FRESHKEY` runs only the checks whose
 id starts with one of the comma-separated prefixes (the coupled-binding legs of the script use it). The
 coupled-binding items are `OPT/OBJBIND-*` (including `OPT/OBJBIND-TOKEN` and `OPT/OBJBIND-IMPLICIT-DELETE`), `AUTHZ/FRESHKEY-*`,
-`AUTHZ/CASCADE-FAILCLOSED`; the replacement-authorization items are `AUTHZ/REDEPLOY-*`; the verb
-description item is `OPT/VERB-DESCRIPTION`; the verb-schema items are `OPT/VERB-SCHEMAS-01` (round trip) and `OPT/VERB-SCHEMAS-02` (refusals), gated on `verb-schemas`; the accessor items are `OPT/ACCESSOR-*`. `RESTACT_CONFORMANCE_SECRETS_PATH` names a path under the
-secrets mount for the secret-value check.
+`AUTHZ/WRITE-AUTHORITY-OWNER-403`, `AUTHZ/CASCADE-FAILCLOSED`, `AUTHZ/ANCESTOR-CLAIM*`, `AUTHZ/ROOT-SCOPE-*`; the replacement-authorization items are `AUTHZ/REDEPLOY-*`; the verb
+description item is `OPT/VERB-DESCRIPTION`; the verb-schema items are `OPT/VERB-SCHEMAS-01` (round trip), `OPT/VERB-SCHEMAS-02` (refusals) and `OPT/VERB-SCHEMAS-03` (the portable floor), gated on `verb-schemas`; the accessor items are `OPT/ACCESSOR-*`. `RESTACT_CONFORMANCE_SECRETS_PATH` names a path under the
+secrets mount for the secret-value check and for `OPT/SECRETS-BIRTH-POLICY` (a creating write there with a `$policy` broader than owner-only is `400`).
 
 ## Status
 

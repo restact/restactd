@@ -127,7 +127,7 @@ start_host() { # start_host [VAR=val ...] — extra environment for the host
   RESTACT_OIDC_ISSUER="$OIDC_ISS" \
   RESTACT_OIDC_JWKS_URL="http://127.0.0.1:$JWKS_PORT/jwks" \
   RESTACT_OIDC_AUDIENCE="$OIDC_AUD" \
-  RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" "$@" \
+  RESTACT_DATA_DIR="$DATA" "$@" \
     ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && return 0; sleep 0.1; done

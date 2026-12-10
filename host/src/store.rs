@@ -107,30 +107,27 @@ pub struct DeploymentRecord {
     pub execute: Vec<String>,
     #[serde(default = "default_write_acl", deserialize_with = "de_string_or_vec")]
     pub write: Vec<String>,
-    // Capability grant (E-3): whether the host grants compose (⊆ declared).
+    // The DECLARED capability grants (`?compose=`/`?object=`/`?event=`/`?llm=`, allow unless `deny`),
+    // not the effective ones: the effective grant is the declaration AND the code's imports, computed
+    // where the verb is indexed. A code-only replacement keeps these, so one that drops an import and a
+    // later one that restores it end granted.
+    // Whether the host grants compose.
     #[serde(default = "grant_true")]
     pub granted_compose: bool,
-    // Capability grant: whether the host grants object-data access (⊆ declared;
-    // ADR-0023). Default true so pre-existing manifests that later gain an
-    // `object` import are granted; a verb that never imports `object` is
-    // unaffected (granted_data is AND-ed with declares_data at index time).
+    // Whether the host grants object-data access (ADR-0023). Default true so a record whose code later
+    // gains an `object` import is granted; a verb that never imports `object` is unaffected
+    // (AND-ed with declares_data at index time).
     #[serde(default = "grant_true")]
     pub granted_data: bool,
-    // Capability grant: whether the host grants event publish (⊆ declared;
-    // ADR-0030). Default true; AND-ed with declares_event at index time, so a
-    // verb that never imports `event` is unaffected.
+    // Whether the host grants event publish (ADR-0030). Default true; AND-ed with declares_event at
+    // index time.
     #[serde(default = "grant_true")]
     pub granted_event: bool,
-    // Capability grant: whether the host grants the `llm` typed-connector
-    // capability (⊆ declared; ADR-0095). Default FALSE — NOT `grant_true`
-    // like `granted_compose`/`granted_data`/`granted_event` above. `llm` is
-    // credentialed and spend-bearing (D6); a capability that can spend money
-    // is never granted by default, and the AND with `declares_llm` at reload
-    // time is not by itself enough protection — the earlier review's I-2
-    // finding: with `grant_true`, the moment a rebuilt runner
-    // declares `llm`, every PRE-EXISTING source-language manifest on disk —
-    // including a `function`-kind one — reloads granted, because
-    // `declares_llm` reads the RUNNER's imports, not the verb's own. See
+    // Whether the host grants the `llm` typed-connector capability (ADR-0095). Default FALSE, unlike
+    // the three above: `llm` is credentialed and spend-bearing (D6), and the AND with `declares_llm`
+    // alone is not enough, since for a script verb `declares_llm` reads the RUNNER's imports, so
+    // with a true default a rebuilt runner would grant every stored script manifest, a
+    // `function`-kind one included (it is never effective for a function either). See
     // `legacy_record_with_no_granted_llm_field_reloads_as_not_granted`
     // (`wasm_exec/deploy.rs`).
     #[serde(default)]
@@ -222,6 +219,19 @@ pub struct DeploymentRecord {
     // delegated credential ever wrote.
     #[serde(default, skip_serializing_if = "DelegationState::is_empty")]
     pub delegation: DelegationState,
+    // ADR-0191 D7: who put this verb in place, one principal per kind of write, so the discovery
+    // ownership marker can tell the owner's own work from a write-grantee's. Each is refreshed by
+    // every write of its kind, changed or not, which `deployed_by` is not. Absent means another
+    // principal's: a record from before the fields, a bootstrap install, an anonymous write.
+    /// The latest write of the verb's code (a deployment, `PUT :verb/code`, a rollback).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_written_by: Option<String>,
+    /// The latest deployment, which sets the description and schemas with the call graph.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declarations_written_by: Option<String>,
+    /// The latest write of the data-property declarations (`PUT :verb/props`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub props_written_by: Option<String>,
 }
 
 /// A delegation a write was made under, as the host remembers it (ADR-0109
@@ -274,9 +284,23 @@ impl DelegationState {
     }
 }
 
+/// Which of a verb's writer records a write sets (ADR-0191 D7); the rest carry forward.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Authored {
+    /// A deployment: the code and the declarations (the creating one sets the props writer too).
+    #[default]
+    Deployment,
+    /// A replacement of the code alone: `PUT :verb/code` or a rollback.
+    Code,
+    /// A policy rewrite, which sets none.
+    Nothing,
+}
+
 /// What a stamping write is, for [`next_stamp`] (ADR-0109 D6 c).
 #[derive(Clone, Debug, Default)]
 pub struct StampCtx {
+    /// Which writer records the write sets.
+    pub authored: Authored,
     /// The delegation the write was made under; `None` for a non-delegated
     /// credential.
     pub via: Option<DelegatedWrite>,
@@ -445,6 +469,47 @@ impl DeploymentRecord {
         );
         self.history.truncate(HISTORY_LIMIT);
         self.dedupe_live_from_history();
+    }
+
+    /// Advance the ADR-0191 D7 writer records for a write by `writer` of the kind `authored`. Only a
+    /// deployment creates a definition, so a code or policy write with no prior record leaves them unset.
+    pub fn apply_writers(&mut self, prior: Option<&DeploymentRecord>, authored: Authored, writer: Option<&str>) {
+        let writer = writer.map(str::to_string);
+        let Some(prior) = prior else {
+            if authored == Authored::Deployment {
+                self.code_written_by = writer.clone();
+                self.declarations_written_by = writer.clone();
+                self.props_written_by = writer;
+            } else {
+                self.code_written_by = None;
+                self.declarations_written_by = None;
+                self.props_written_by = None;
+            }
+            return;
+        };
+        self.props_written_by = prior.props_written_by.clone();
+        match authored {
+            Authored::Deployment => {
+                self.code_written_by = writer.clone();
+                self.declarations_written_by = writer;
+            }
+            Authored::Code => {
+                self.code_written_by = writer;
+                self.declarations_written_by = prior.declarations_written_by.clone();
+            }
+            Authored::Nothing => {
+                self.code_written_by = prior.code_written_by.clone();
+                self.declarations_written_by = prior.declarations_written_by.clone();
+            }
+        }
+    }
+
+    /// Did the record's owner write its code, its declarations and its data-property declarations
+    /// (ADR-0191 D7)? A missing writer is another principal's.
+    pub fn owner_authored(&self) -> bool {
+        [&self.code_written_by, &self.declarations_written_by, &self.props_written_by]
+            .into_iter()
+            .all(|w| w.as_deref() == Some(self.owner.as_str()))
     }
 
     /// Invariant (PR #71 security review item 6): the ring never holds an
@@ -5980,6 +6045,12 @@ pub(crate) fn verify_store_root(dir: &Path) -> Result<(), String> {
             stamp.get("format").map(|f| f.to_string()).unwrap_or_else(|| "<none>".into())
         ));
     }
+    // serde_json reads a value's reserved member name as raw JSON, so a typed read below would not see it.
+    for name in ["deployments.json", "registrations.json", "grants.json"] {
+        if let Some(detail) = fs::read(dir.join(name)).ok().and_then(|b| crate::strict_json::reserved_name_detail(&b)) {
+            return Err(at(name, &detail));
+        }
+    }
     let deployments = read_manifest_or_refuse::<DeploymentRecord>(&dir.join("deployments.json"), "deployments")
         .map_err(|e| e.to_string())?;
     read_manifest_or_refuse::<RegistrationRecord>(&dir.join("registrations.json"), "registrations")
@@ -6013,6 +6084,9 @@ pub(crate) fn verify_store_root(dir: &Path) -> Result<(), String> {
                     continue;
                 }
                 let bytes = fs::read(&path).map_err(|e| at("state file", &e))?;
+                if let Some(detail) = crate::strict_json::reserved_name_detail(&bytes) {
+                    return Err(format!("{} is not a stored-object record: {detail}", path.display()));
+                }
                 let attrs: Attrs = serde_json::from_slice(&bytes).map_err(|e| {
                     format!(
                         "{} is not a stored-object record (line {} column {})",
@@ -7144,8 +7218,22 @@ mod tests {
         assert!(serde_json::from_value::<DeploymentRecord>(j).unwrap().paused);
     }
 
+    /// Only a deployment creates a definition: a code or policy write with no prior record names no writer.
+    #[test]
+    fn apply_writers_without_a_prior_record_sets_them_only_for_a_deployment() {
+        for (authored, want) in [(Authored::Deployment, Some("alice")), (Authored::Code, None), (Authored::Nothing, None)] {
+            let mut r = rec("w:act", "h");
+            r.apply_writers(None, authored, Some("alice"));
+            let want = want.map(str::to_string);
+            assert_eq!((&r.code_written_by, &r.declarations_written_by, &r.props_written_by), (&want, &want, &want), "{authored:?}");
+        }
+    }
+
     fn rec(route: &str, sha: &str) -> DeploymentRecord {
         DeploymentRecord {
+            code_written_by: None,
+            declarations_written_by: None,
+            props_written_by: None,
             route: route.to_string(),
             kind: "action".to_string(),
             sha256: sha.to_string(),

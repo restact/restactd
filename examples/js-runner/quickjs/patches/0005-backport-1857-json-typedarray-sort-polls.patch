@@ -4,7 +4,7 @@ Date: Sun, 15 Nov 2026 01:15:29 -0600
 Subject: [PATCH] Poll for interrupts in JSON.parse and stringify, typed-array
  set and the default sort comparison
 
-Backport of quickjs-ng/quickjs#1857 (head 109ec0a) as it applies to 0fdea21f,
+Backport of quickjs-ng/quickjs#1857 (head 109ec0a) as it applies to d06a85c,
 so the patch can be dropped when upstream merges it. JSON.parse tokenizes a
 source of any length, TypedArray.prototype.set copies from an array-like one
 element at a time, and the default Array sort comparison converts and compares
@@ -36,10 +36,10 @@ License: MIT
  1 file changed, 12 insertions(+)
 
 diff --git a/quickjs.c b/quickjs.c
-index e2658c4..c98431b 100644
+index 36a8507..e7014f0 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -23794,6 +23794,9 @@ static __exception int json_next_token(JSParseState *s)
+@@ -24121,6 +24121,9 @@ static __exception int json_next_token(JSParseState *s)
          JS_ThrowStackOverflow(s->ctx);
          return -1;
      }
@@ -49,7 +49,7 @@ index e2658c4..c98431b 100644
  
      json_free_token(s, &s->token);
  
-@@ -44792,6 +44795,8 @@ static int js_array_cmp_generic(const void *a, const void *b, void *opaque) {
+@@ -45319,6 +45322,8 @@ static int js_array_cmp_generic(const void *a, const void *b, void *opaque) {
              cmp = (val > 0) - (val < 0);
          }
      } else {
@@ -58,7 +58,7 @@ index e2658c4..c98431b 100644
          /* Not supposed to bypass ToString even for identical objects as
           * tested in test262/test/built-ins/Array/prototype/sort/bug_596_1.js
           */
-@@ -51508,6 +51513,9 @@ static JSValue js_json_rawJSON(JSContext *ctx, JSValueConst this_val,
+@@ -52045,6 +52050,9 @@ static JSValue js_json_rawJSON(JSContext *ctx, JSValueConst this_val,
      }
      res = js_json_parse(ctx, JS_UNDEFINED, 1, (JSValueConst *)&str);
      if (JS_IsException(res)) {
@@ -68,7 +68,7 @@ index e2658c4..c98431b 100644
      syntax_error:
          JS_ThrowSyntaxError(ctx, "invalid rawJSON string");
          goto fail;
-@@ -51678,6 +51686,8 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
+@@ -52215,6 +52223,8 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
                  goto exception;
              string_buffer_putc8(jsc->b, '[');
              for(i = 0; i < len; i++) {
@@ -77,7 +77,7 @@ index e2658c4..c98431b 100644
                  if (i > 0)
                      string_buffer_putc8(jsc->b, ',');
                  string_buffer_concat_value(jsc->b, sep);
-@@ -60154,6 +60164,8 @@ static JSValue js_typed_array_set_internal(JSContext *ctx,
+@@ -60758,6 +60768,8 @@ static JSValue js_typed_array_set_internal(JSContext *ctx,
          }
      }
      for(i = 0; i < src_len; i++) {
@@ -87,5 +87,4 @@ index e2658c4..c98431b 100644
          if (JS_IsException(val))
              goto fail;
 -- 
-2.56.0
-
+2.56.1

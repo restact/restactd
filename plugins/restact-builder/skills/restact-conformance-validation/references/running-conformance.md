@@ -45,15 +45,20 @@ RESTACT_BASE_URL=https://staging.example.com scripts/run-conformance.sh
 | `RESTACT_TOKEN_GROUPS` | *(unset)* | A bearer whose subject is `gina` with a `groups` claim containing `builders`, enabling the group, delegation and subscription checks. |
 | `RESTACT_TOKEN_CLIENT` | *(unset)* | A bearer whose subject begins `client:`, enabling the delegated client-actor checks. |
 | `RESTACT_TOKEN_DELEGATED_AUD` | *(unset)* | Alice with `aud: ["restact-delegated"]`, validly signed; `CORE/RESERVED-DELEG-AUD-01` expects `401` from a server that does not advertise `delegated-tokens`. |
-| `RESTACT_CONFORMANCE_SECRETS_PATH` | *(unset)* | A path under the secrets mount, used by the delegation secret-value check. |
+| `RESTACT_CONFORMANCE_SECRETS_PATH` | *(unset)* | A path under the secrets mount, used by the delegation secret-value check and the born-owner-only check (`OPT/SECRETS-BIRTH-POLICY`). |
 | `RESTACT_CONFORMANCE_NO_SETUP` | *(unset)* | Set `1` to **skip fixture deployment** — assume the `conf:*` verbs are already deployed. Use when the runner's principal can't deploy, or fixtures are pre-seeded. |
 | `RESTACT_FIX_COUNTER` | *(unset)* | Path to the JavaScript `counter` fixture (source) that increments a `count` attribute; with neither it nor the shipped `counter.js` the declared-data-property checks (`OPT/DATAPROP-*`) SKIP. |
 | `RESTACT_FIX_DEMO` | *(unset)* | Path to the `demo` fixture component (used by some checks). Each unset `RESTACT_FIX_*` variable falls back to its file in `../share/restact-conformance/fixtures/` next to the runner's binary (the release tarball layout); a variable that is set always wins. A wasm fixture variable that is unset or unreadable makes the checks needing it SKIP, naming the variable. |
 | `RESTACT_FIX_WC` | *(unset)* | Path to the `word-count` fixture component. |
 | `RESTACT_CONFORMANCE_ONLY` | *(unset)* | Comma-separated check-id prefixes (`OPT/OBJBIND,AUTHZ/FRESHKEY`); only matching checks run. |
+| `RESTACT_CONFORMANCE_FORCE_FEATURES` | *(unset)* | Comma-separated feature tokens treated as advertised, so checks gated on them run against a server that does not advertise them yet (a test aid). |
 | `RESTACT_CONFORMANCE_TIMING` | *(unset)* | Set to `1` or `true` to append ` [N ms]` to every check line and list the ten slowest checks after the summary. It times the check's own body; fixture setup isn't counted; a check that didn't run shows 0 ms. The output is unchanged when the variable is unset or has any other value. |
 | `RESTACT_CONFORMANCE_NORMALIZED_PATHS` | *(unset)* | Set to `1` for a server whose platform normalizes dot segments first: `CORE/ADDR-03`/`-04` probe the deployed `conf:wc` (SKIP without it) and accept a dotted path that answers as the clean path does, or `400 invalid-input`; `CORE/ADDR-05` (a remaining dot name, literal or percent-encoded) still needs `400 invalid-input`. |
 | `RESTACT_FIX_NET` | *(unset)* | Path to the capability-denial (`net`) fixture component. |
+| `RESTACT_FIX_HTTP` | *(unset)* | Path to the HTTP-verb probe component (`http_probe.wasm`); the `HTTPV-*` checks need it. |
+| `RESTACT_FIX_OBJPROBE` | *(unset)* | Path to the write-scope probe (`obj_probe_wscope_sdk.wasm`, base object ops only); every `OPT/WSCOPE-*` check that drives a Wasm verb needs it, except `OPT/WSCOPE-PUBLISH` and the two set-bytes checks. |
+| `RESTACT_FIX_OBJPROBE_EVENT` | *(unset)* | Path to the probe that imports `event` (`obj_probe_sdk.wasm`); only `OPT/WSCOPE-PUBLISH` reads it, and SKIPs naming the variable without it. |
+| `RESTACT_FIX_BYTES` | *(unset)* | Path to the binary-value writer (`bytes_sdk.wasm`); the `OPT/WSCOPE-*` checks that write bytes need it. |
 
 The delegated-schedule checks (`AUTHZ/DELEG-REGISTRATION`, `AUTHZ/DELEG-ELEVATED-DOOR-SCHEDULE`, the schedule leg of `AUTHZ/DELEG-ACTOR`) register their schedules at the server's own minimum interval, which they read from the `400` that a below-floor registration returns ("below the server floor N"; a host that doesn't say gets 10 s), and size each quiet window as that interval plus 6 s. A host with the default floor sees 10 s schedules and 16 s windows. `scripts/conformance-test.sh` starts its hosts with `RESTACT_SCHEDULE_MIN_INTERVAL_SECS=2`. No runner variable sets it. The interval is never below 2 s, even on a host whose floor is lower; a host that accepts a 1 s registration gets the probe as a real schedule, which the runner then deletes. A host whose floor is above about 25 s still times out the fixed `wait_n` and `poll_body` bounds of these checks.
 
@@ -65,6 +70,9 @@ The delegated-schedule checks (`AUTHZ/DELEG-REGISTRATION`, `AUTHZ/DELEG-ELEVATED
 - **Runner deploys fixtures (default).** The suite deploys the `conf:*` verbs it needs via the
   management plane, using `RESTACT_CONFORMANCE_TOKEN` (or anonymously on an open host). The runner's
   principal must be allowed to deploy.
+- **Strict binding.** Against a server reporting `objectBinding` `strict`, the runner
+  creates the object a verb's route hangs from (create-only, as the deploying principal) before each deploy;
+  the checks that assert the binding refusals are exempt and a few non-owner-deploy checks SKIP.
 - **Pre-deployed fixtures.** Deploy the `conf:*` verbs yourself and set
   `RESTACT_CONFORMANCE_NO_SETUP=1`. The suite then only invokes them.
 
@@ -105,7 +113,7 @@ stderr do not change; an unknown format exits 2 like an unknown profile.
   required resource limits (wall-clock `504`, memory `507`); discovery + `OPTIONS` +
   descriptor `kind`/`binding` vocabulary; discovery shape + a valid consistency level.
 - **Idempotency-Key** (`REC/IDEM-01`): a server that honours it replays the original result (or
-  refuses the changed payload with `422`); a server that re-executes is a SKIP.
+  refuses the changed payload with `422`); runs only on a server that advertises `idempotency-key`, else a SKIP; with no `RESTACT_CONFORMANCE_TOKEN` it skips if the repeat re-executes, because a server may ignore an anonymous caller's key.
 - **`SHOULD`:** a compute limit answers a runaway loop with `429 cpu-budget` (`CORE/LIM-02`); a WARN
   if not. A server with no per-verb compute limit answers the setup's `fuel` declaration with `501`; the
   setup then deploys that fixture again without it.

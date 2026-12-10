@@ -27,13 +27,17 @@
 //! (PostgreSQL cells: add `--features postgres`).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, dead_code)]
 
+#[path = "common/drained.rs"]
+mod drained;
 #[path = "common/private_tempdir.rs"]
 mod private_tempdir;
 #[path = "../src/tests/require_artifact.rs"]
 mod require_artifact;
+#[path = "common/shared_compile_cache.rs"]
+mod shared_compile_cache;
 
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -192,6 +196,7 @@ fn shell_quote(s: &str) -> String {
 }
 
 fn pty_cmdline(args: &[&str]) -> String {
+    // no-first-compile-lock: an offline command, it boots no runner
     let mut s = shell_quote(env!("CARGO_BIN_EXE_restactd"));
     for a in args {
         s.push(' ');
@@ -235,21 +240,6 @@ fn mint(sub: &str) -> String {
 // ---- running a host ----------------------------------------------------------------------------
 
 type Log = Arc<Mutex<Vec<u8>>>;
-
-fn reader(mut s: impl Read + Send + 'static) -> Log {
-    let log: Log = Arc::new(Mutex::new(Vec::new()));
-    let l2 = log.clone();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 8192];
-        loop {
-            match s.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => l2.lock().unwrap().extend_from_slice(&buf[..n]),
-            }
-        }
-    });
-    log
-}
 
 fn text(log: &Log) -> String {
     String::from_utf8_lossy(&log.lock().unwrap()).into_owned()
@@ -335,9 +325,10 @@ fn spawn(dir: Option<&Path>, env: &[(&str, &str)]) -> Outcome {
     for (k, v) in env {
         cmd.env(k, v);
     }
+    let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
     let mut child = cmd.spawn().expect("spawn restactd");
-    let stdout = reader(child.stdout.take().unwrap());
-    let stderr = reader(child.stderr.take().unwrap());
+    let (stdout, mut out_reader) = drained::spawn_reader(child.stdout.take().unwrap());
+    let (stderr, mut err_reader) = drained::spawn_reader(child.stderr.take().unwrap());
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
         if let Some(line) = text(&stdout).lines().find(|l| l.starts_with("REST:ACT host on http://")) {
@@ -348,10 +339,12 @@ fn spawn(dir: Option<&Path>, env: &[(&str, &str)]) -> Outcome {
                 assert!(Instant::now() < h, "booted host never became healthy");
                 std::thread::sleep(Duration::from_millis(30));
             }
+            warm.warmed(&text(&stdout));
             return Outcome::Booted(Host { child, base, stderr });
         }
         if let Some(st) = child.try_wait().unwrap() {
-            std::thread::sleep(Duration::from_millis(100));
+            drained::finish(&mut out_reader, &stdout, "stdout");
+            drained::finish(&mut err_reader, &stderr, "stderr");
             return Outcome::Exited { code: st.code(), stderr: text(&stderr) };
         }
         assert!(Instant::now() < deadline, "restactd neither booted nor exited in 90s");
@@ -466,8 +459,19 @@ fn scrub_floor(s: &str) -> String {
     format!("{}{}", &s[..start], &s[end..])
 }
 
+/// The test's hold on the data directory lock. An `flock` belongs to the open file description, and
+/// a child forked by another test thread keeps a copy until its exec, so dropping unlocks with
+/// `LOCK_UN`, which releases the lock however many copies of the description exist.
+struct Held(std::fs::File);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Hold the data directory's lock from this process, with `text` as the holder text.
-fn hold(dir: &Path, text: &[u8]) -> std::fs::File {
+fn hold(dir: &Path, text: &[u8]) -> Held {
     std::fs::create_dir_all(dir.join("locks")).unwrap();
     let mut f = std::fs::OpenOptions::new()
         .read(true)
@@ -478,7 +482,7 @@ fn hold(dir: &Path, text: &[u8]) -> std::fs::File {
         .unwrap();
     f.write_all(text).unwrap();
     f.try_lock().expect("the test takes the data directory lock");
-    f
+    Held(f)
 }
 
 const SERVER_TEXT: &[u8] = b"{\"holder\":\"server\",\"pid\":1,\"since\":1,\"build\":\"test\"}\n";
@@ -710,7 +714,10 @@ fn d1_a_real_move_off_a_terminal_without_yes_exits_2_before_the_store_is_opened(
     let mut c = base_cmd(&["reown", "--from", "bob", "--to", "alice", "--path", "ws/acme", "--no-secrets"], Some(d.path()), &[]);
     c.stdin(Stdio::piped());
     let mut child = c.spawn().unwrap();
-    child.stdin.take().unwrap().write_all(b"y\n").unwrap();
+    // reown never reads it, so it may exit before the write lands; a broken pipe is that, not a failure.
+    if let Err(e) = child.stdin.take().unwrap().write_all(b"y\n") {
+        assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "write to reown's stdin: {e}");
+    }
     let piped = wait_out(child, 120);
     refused(&piped, 2, "--yes", d.path(), &before, "stdin piped");
     let yes = gogo(d.path(), "bob", "alice", "ws/acme", &[]);
@@ -1076,6 +1083,46 @@ fn d3_busy_is_exit_6_and_a_server_holder_gets_the_admin_reown_hint() {
     assert!(o.stderr.contains("restact admin reown"), "{}", o.dump());
 }
 
+/// restactd#2049: a child that still holds a copy of the guard's open file description (one forked by
+/// another test thread before its exec) must not keep the directory locked once the guard drops. This
+/// child keeps its copy for the whole test, so the window is always open.
+#[test]
+fn a_dropped_hold_releases_the_lock_while_a_forked_child_still_holds_a_copy_of_it() {
+    let d = tempfile::tempdir().unwrap();
+    let guard = hold(d.path(), OTHER_TEXT);
+    let lock_path = d.path().join("locks/data-dir.lock");
+    // True when another open file description of the lock file cannot take the lock.
+    let busy = || {
+        let f = std::fs::OpenOptions::new().read(true).write(true).open(&lock_path).unwrap();
+        match f.try_lock() {
+            Ok(()) => false,
+            Err(std::fs::TryLockError::WouldBlock) => true,
+            Err(std::fs::TryLockError::Error(e)) => panic!("probing the lock failed: {e}"),
+        }
+    };
+    assert!(busy(), "control: a held guard locks the directory");
+    // Kills and reaps the child even when an assertion below panics.
+    struct Reap(std::process::Child);
+    impl Drop for Reap {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    // A stdio descriptor is not close-on-exec, so this child keeps its copy across the exec.
+    let child = Command::new("sleep")
+        .arg("60")
+        .stdin(Stdio::from(guard.0.try_clone().unwrap()))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn sleep");
+    let mut child = Reap(child);
+    assert!(child.0.try_wait().unwrap().is_none(), "the child that holds the copy is running");
+    drop(guard);
+    assert!(!busy(), "the dropped guard left the directory locked: a child holds a copy of its descriptor");
+}
+
 /// ADR-0131 D3: the lock is "held for the whole run, a terminal prompt included, with the holder
 /// text `reown`. A server started meanwhile exits 1 naming `restactd reown`."
 #[test]
@@ -1087,7 +1134,7 @@ fn d3_the_lock_is_held_through_the_prompt_with_the_holder_reown() {
         d.path(),
         &[],
     );
-    let out = reader(child.stdout.take().unwrap());
+    let (out, _out_reader) = drained::spawn_reader(child.stdout.take().unwrap());
     let mut stdin = child.stdin.take().unwrap();
     let end = Instant::now() + Duration::from_secs(60);
     while !text(&out).contains("[y/N]") {
@@ -1665,6 +1712,26 @@ fn d5_no_secrets_beside_a_set_variable_is_exit_2_naming_it() {
 // RESTACT_DATABASE_URL (RESTACT_TEST_REQUIRE_PG=1 turns a missing one into a failure).
 // =================================================================================================
 
+/// Two dumps of the same rows compare equal in any row order, and still differ when a row differs.
+#[cfg(feature = "postgres")]
+#[test]
+fn the_dump_comparison_ignores_row_order_but_not_rows() {
+    let a = "\\restrict k1\nCOPY public.t (a, b) FROM stdin;\nx\t1\ny\t2\n\\.\n\\unrestrict k1\n";
+    let b = "\\restrict k2\nCOPY public.t (a, b) FROM stdin;\ny\t2\nx\t1\n\\.\n\\unrestrict k2\n";
+    let c = "COPY public.t (a, b) FROM stdin;\ny\t2\nx\t3\n\\.\n";
+    assert_ne!(a, b, "control: the raw dumps differ");
+    assert_eq!(pg::normalize_dump(a), pg::normalize_dump(b));
+    assert_ne!(pg::normalize_dump(a), pg::normalize_dump(c));
+    assert!(pg::normalize_dump(a).contains("x\t1\ny\t2\n\\.\n"), "{}", pg::normalize_dump(a));
+    // Each block sorts on its own, an empty block passes through, an escaped `\\.` row is data, and a row
+    // that looks like a `\restrict` line inside a block is kept.
+    let multi = "COPY public.e (a) FROM stdin;\n\\.\nCOPY public.u (a) FROM stdin;\nz\n\\\\.\n\\restrict r\n\\.\nSET x;\nCOPY public.v (a) FROM stdin;\nb\na\n\\.\n";
+    assert_eq!(
+        pg::normalize_dump(multi),
+        "COPY public.e (a) FROM stdin;\n\\.\nCOPY public.u (a) FROM stdin;\n\\\\.\n\\restrict r\nz\n\\.\nSET x;\nCOPY public.v (a) FROM stdin;\na\nb\n\\.\n"
+    );
+}
+
 #[cfg(feature = "postgres")]
 mod pg {
     use super::*;
@@ -1706,7 +1773,9 @@ mod pg {
     impl Db {
         pub fn create(base: &str, template: Option<&Db>) -> Db {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            let name = format!("reown392_{}_{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
+            // The pid and counter are unique in this process; the clock keeps a leftover from an earlier run apart.
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+            let name = format!("reown392_{}_{}_{}", std::process::id(), nanos % 10u128.pow(19), N.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
             let sql = match template {
                 Some(t) => format!("CREATE DATABASE {name} TEMPLATE {}", t.name),
                 None => format!("CREATE DATABASE {name}"),
@@ -1733,23 +1802,46 @@ mod pg {
                 .output()
                 .expect("pg_dump on PATH");
             assert!(o.status.success(), "pg_dump: {}", String::from_utf8_lossy(&o.stderr));
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .filter(|l| !l.starts_with("\\restrict ") && !l.starts_with("\\unrestrict "))
-                .map(|l| format!("{l}\n"))
-                .collect()
+            normalize_dump(&String::from_utf8_lossy(&o.stdout))
         }
         pub fn dump(&self) -> String {
             let o = Command::new("pg_dump").args(["--data-only", "--no-owner", &self.url]).output().expect("pg_dump on PATH");
             assert!(o.status.success(), "pg_dump: {}", String::from_utf8_lossy(&o.stderr));
-            // pg_dump 17.6+/18 wraps every dump in `\restrict <key>` ... `\unrestrict <key>` with a
-            // fresh random key, so two dumps of the same data differ only there; drop those lines.
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .filter(|l| !l.starts_with("\\restrict ") && !l.starts_with("\\unrestrict "))
-                .map(|l| format!("{l}\n"))
-                .collect()
+            normalize_dump(&String::from_utf8_lossy(&o.stdout))
         }
+    }
+
+    /// A data-only dump in a form two databases holding the same rows share. pg_dump writes each table's rows in
+    /// heap order, which differs between databases that wrote the same rows in a different order, so the rows of
+    /// each `COPY` block are sorted. pg_dump 17.6+/18 wraps every dump in `\restrict <key>` ... `\unrestrict <key>`
+    /// with a fresh random key, so those lines are dropped.
+    pub fn normalize_dump(raw: &str) -> String {
+        let mut out = String::with_capacity(raw.len());
+        let mut rows: Option<Vec<&str>> = None;
+        for l in raw.lines() {
+            match rows.as_mut() {
+                Some(r) if l != "\\." => r.push(l),
+                Some(r) => {
+                    r.sort_unstable();
+                    for row in r.drain(..) {
+                        out.push_str(row);
+                        out.push('\n');
+                    }
+                    out.push_str("\\.\n");
+                    rows = None;
+                }
+                None if l.starts_with("\\restrict ") || l.starts_with("\\unrestrict ") => {}
+                None => {
+                    out.push_str(l);
+                    out.push('\n');
+                    if l.starts_with("COPY ") && l.ends_with(" FROM stdin;") {
+                        rows = Some(vec![]);
+                    }
+                }
+            }
+        }
+        assert!(rows.is_none(), "a COPY block in the dump has no \\. terminator");
+        out
     }
 
     impl Drop for Db {

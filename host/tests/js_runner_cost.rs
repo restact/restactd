@@ -11,7 +11,10 @@ use std::io::Write;
 use std::path::PathBuf;
 use wasmtime::component::{Component, Linker, Val};
 use wasmtime::{Config, Engine, Store, StoreContextMut};
-use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
+use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxView, WasiView};
+
+mod js_runner_support;
+use js_runner_support::pinned_wasi;
 
 const FUEL: u64 = 100_000_000_000;
 /// Sizes straddling the 2048-element chunk, and a large one.
@@ -39,7 +42,7 @@ fn fuel_of(engine: &Engine, component: &Component, script: &str) -> u64 {
         .unwrap();
     linker.allow_shadowing(false);
     linker.define_unknown_imports_as_traps(component).unwrap();
-    let st = St { wasi: WasiCtxBuilder::new().build(), table: ResourceTable::new() };
+    let st = St { wasi: pinned_wasi().build(), table: ResourceTable::new() };
     let mut store = Store::new(engine, st);
     store.set_fuel(FUEL).unwrap();
     let instance = linker.instantiate(&mut store, component).expect("instantiate runner");

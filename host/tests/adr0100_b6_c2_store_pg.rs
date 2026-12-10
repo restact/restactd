@@ -118,6 +118,8 @@ macro_rules! require_js_runner {
 
 #[path = "support/bound_port.rs"]
 mod bound_port;
+#[path = "common/shared_compile_cache.rs"]
+mod shared_compile_cache;
 use bound_port::wait_for_bound_port;
 
 /// Same as cluster 1's, PLUS `RESTACT_DATABASE_URL`: this cluster's `store.rs`
@@ -176,6 +178,7 @@ impl HostProc {
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
+        let warm = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
         let mut child = cmd.spawn().expect("spawn restactd");
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
@@ -222,6 +225,7 @@ impl HostProc {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+        warm.warmed(&String::from_utf8_lossy(&stdout_log.lock().expect("log mutex")));
         Self { child, log, data }
     }
 
@@ -319,6 +323,7 @@ fn run_to_exit(
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
+    let _first_compile = shared_compile_cache::first_compile_lock(&cmd, &shared_compile_cache::env_runners(&cmd));
     let mut child = cmd.spawn().expect("spawn restactd");
     let mut out_pipe = child.stdout.take().expect("piped stdout");
     let mut err_pipe = child.stderr.take().expect("piped stderr");
@@ -490,7 +495,7 @@ fn b6c2_store_adopting_prestamp_stderr_byte_identical() {
 fn assert_json_line(stderr: &str, expected_message: &str, expected_target: &str, expected_level: &str) {
     let mut found = None;
     for line in stderr.lines() {
-        if line.starts_with("telemetry:") || line.starts_with("warning: could not bootstrap demo") {
+        if line.starts_with("telemetry:") {
             continue;
         }
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
@@ -519,7 +524,7 @@ fn assert_json_line_prefix(
 ) {
     let mut found = None;
     for line in stderr.lines() {
-        if line.starts_with("telemetry:") || line.starts_with("warning: could not bootstrap demo") {
+        if line.starts_with("telemetry:") {
             continue;
         }
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {

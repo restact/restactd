@@ -541,7 +541,7 @@ mod route_executor_invoke {
             }
         });
         let mut hb = crate::HostBuilder::new().register_route("POST", "/pi-route", handler);
-        let app = crate::build_router_with(st.clone(), hb.take_routes(), false);
+        let app = crate::build_router_with(st.clone(), hb.take_routes());
         let call = |app: axum::Router| async move {
             let req = Request::builder()
                 .method("POST")

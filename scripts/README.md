@@ -39,6 +39,7 @@ their target URL to the same port). The shared helper is [`lib/test-host.sh`](li
   [`lib/run-dir.sh`](lib/run-dir.sh): `run_dir_init <suite>` makes `$RUN_DIR`, and the suite's EXIT trap
   calls `run_dir_finish "$rc"` after the host stops. It is removed on success and kept, with its path printed,
   on failure, an interrupt or a timeout. `make check-suite-run-dirs` rejects a fixed `/tmp` path.
+- [`lib/mono.sh`](lib/mono.sh): `mono_ms` and `mono_s`, a monotonic clock for elapsed-time assertions (a wall-clock step must not change a measured interval); `test-host.sh` sources it, and `make check-wallclock-elapsed` (in `make ci-static`) lints against `$SECONDS`, `date +%s` and `time.time()` bounds. On Linux it reads `/proc/uptime` with no exec. Time a single curl call with its own `-w '%{time_total}'` instead.
 - `make kill` is port-scoped the same way: it uses the port of `RESTACT_BIND` (default 8080), so a host started on another port needs `make kill RESTACT_BIND=127.0.0.1:<port>`. For an isolating host, which lsof cannot see, also pass `RESTACT_DATA_DIR`: the pid comes from the directory's lock, and is signalled only when the port is still bound and the process is a restactd.
 - `cli/scripts/mcp/m4-transport.sh` also needs `HTTP_PORT` (18080) free, and `m12-listen.sh` needs `HTTP_PORT` (18081); each reaps a stale `restact mcp` bridge there.
 
@@ -47,9 +48,9 @@ their target URL to the same port). The shared helper is [`lib/test-host.sh`](li
 | Script | What it does |
 |---|---|
 | `bootstrap.sh` | Idempotent dev setup: installs the Rust toolchain + `wasm32-wasip2` target, `cargo-component`, and the RFC tooling. Run once. |
-| `build-examples.sh` | Builds the Rust example verbs (`render-html`, `obj-probe`, `word-count`, `summarize`) to WASI 0.2 components with `cargo-component` → `examples/<name>/target/wasm32-wasip1/release/*.wasm` (gitignored). The host's `bootstrap_docs`/`bootstrap_demo` read these paths. |
+| `build-examples.sh` | Builds the Rust example verbs (`render-html`, `obj-probe`, `word-count`, `summarize`) to WASI 0.2 components with `cargo-component` → `examples/<name>/target/wasm32-wasip1/release/*.wasm` (gitignored). The seed manifest `examples/restact-seed.json` names these paths. |
 | `build-js-runner.sh` | Builds the trusted **QuickJS runner** component (`examples/js-runner/`) for the server-side JavaScript tier ([ADR-0024](../spec/decisions/0024-js-scripting-embed-interpret.md)) → `examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm`. The host stores a `text/javascript` verb's source and *interprets* it through this one shared runner (no per-upload compilation). Kept separate from `build-examples.sh` because the `rquickjs` build fetches a WASI SDK + compiles QuickJS from C. Needs `cargo-component`; set `RESTACT_JS_RUNNER_WASM` to override the bootstrap path. |
-| `seed-docs.sh` | Seeds a **running** host over the REST API (the dogfooding path; ADR-0023): `PUT`s each of the listed docs pages (`SEEDED_DOCS` in host/src/bootstrap.rs) as object data at `/v1/docs/<name>` and uploads the markdown renderer on `docs:renderHTML` (`produces=text/html`). Builds `render-html` first if needed. |
+| `seed-test.sh` | Startup seeding black-box suite (`RESTACT_SEED_DIRS`, [ADR-0193](../spec/decisions/0193-startup-seeding.md)): records, restart, tenant protection, plan errors, optional skips, reset and the repository bundles, on both backends. |
 
 ## Tests (black-box, exit non-zero on failure)
 
@@ -58,7 +59,7 @@ their target URL to the same port). The shared helper is [`lib/test-host.sh`](li
 | `js-runner-repro-test.sh` | Builds the JS runner from two checkout paths (different lengths, one reached through a symlink) with hostile host `CFLAGS` set, and fails unless the sha256 sums match (`make js-runner-repro`; `KEEP=1` keeps the copies). Needs `cargo-component` and network for the WASI SDK. |
 | `spike-smoke.sh` | The security spine end-to-end (~77 assertions): invocation, limits, routing/taxonomy, the upload allow-list, composition, auth, idempotency, async ops, discovery/OPTIONS, and the declared data-properties. |
 | `conformance-test.sh` | The full black-box [conformance suite](../conformance/) (47 checks) run against **both** the in-process and process-isolation backends. |
-| `cli-test.sh` | The `restact` command line ([#486](https://github.com/stackumi/restactd/issues/486)): contexts, discover, exit codes, `--version`, and a hostile-server fixture (no redirect, no ambient proxy for `http://`, escapes and line injection cleaned, body capped, trickled body cut, credentials checked on the open handle), both backends. Uses `RESTACT_TEST_PORT` and the three ports after it (default run: pick a free base such as 9300). |
+| `cli-test.sh` | The `restact` command line ([#486](https://github.com/restact/restactd/issues/486)): contexts, discover, exit codes, `--version`, and a hostile-server fixture (no redirect, no ambient proxy for `http://`, escapes and line injection cleaned, body capped, trickled body cut, credentials checked on the open handle), both backends. Uses `RESTACT_TEST_PORT` and the three ports after it (default run: pick a free base such as 9300). |
 | `auth-test.sh` | Authentication + authorization: HS256 bearer tokens, MOO `public`/`owner` policy, runs-as-caller ([ADR-0017](../spec/decisions/0017-auth-depth-reference-host.md)). |
 | `persistence-test.sh` | Durable content-addressed store: an uploaded verb + its module survive a host restart ([ADR-0016](../spec/decisions/0016-persistence-content-addressed-store.md)). |
 | `quota-test.sh` | Per-tenant invocation/compute quotas, fail-closed ([ADR-0016](../spec/decisions/0016-persistence-content-addressed-store.md)). |

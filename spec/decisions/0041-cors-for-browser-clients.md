@@ -10,9 +10,10 @@ summary: >-
 
 REST:ACT verbs and object data are addressed over plain HTTP, so the most natural client for a
 verb is a browser: a single-page app authors, deploys, and invokes verbs and reads/writes object
-data. The bundled site + playground (`site/`, served by the host) call the API **same-origin**, so
-they need no CORS, so CORS is off by default (no `Access-Control-*` headers: a strict
-same-origin-only posture).
+data. The bundled site + playground (`site/`, served by the host) called the API **same-origin**, so
+they needed no CORS, so CORS is off by default (no `Access-Control-*` headers: a strict
+same-origin-only posture). The host now serves no website; the playground is a static page on
+another origin that needs the CORS opt-in below ([ADR-0194](0194-no-builtin-site.md)).
 
 That posture breaks the moment a browser client is served from a **different origin** than the API.
 Two deployment shapes matter:

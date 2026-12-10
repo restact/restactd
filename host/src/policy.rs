@@ -35,16 +35,12 @@ pub enum Action {
 /// - `Implicit` (default): verbs and object data are independent planes — deploy
 ///   neither requires nor creates the object (today's behavior, the FaaS-style
 ///   model the protocol has always allowed).
-/// - `AutoCreate`: the object is the primary entity that owns its verbs; deploying
-///   a verb on a not-yet-existing object *materializes* an empty, caller-owned
-///   object record.
-/// - `Strict`: same coupling, but deploying a verb on a missing object is *refused*.
-///
-/// In both coupled modes deleting the object cascades to the verbs bound to it.
+/// - `Strict`: the object is the primary entity that owns its verbs; deploying a
+///   verb on a missing object is *refused*, and deleting the object cascades to the
+///   verbs bound to it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ObjectBinding {
     Implicit,
-    AutoCreate,
     Strict,
 }
 
@@ -55,7 +51,6 @@ impl ObjectBinding {
     #[cfg(test)]
     pub fn from_env_str(s: Option<&str>) -> Self {
         match s.map(str::trim) {
-            Some("auto-create") => ObjectBinding::AutoCreate,
             Some("strict") => ObjectBinding::Strict,
             _ => ObjectBinding::Implicit,
         }
@@ -64,14 +59,13 @@ impl ObjectBinding {
     pub fn as_str(self) -> &'static str {
         match self {
             ObjectBinding::Implicit => "implicit",
-            ObjectBinding::AutoCreate => "auto-create",
             ObjectBinding::Strict => "strict",
         }
     }
-    /// Coupled modes treat the object as the entity that owns its verbs: the
+    /// The coupled mode treats the object as the entity that owns its verbs: the
     /// deploy-time gate applies and object DELETE cascades to bound verbs.
     pub fn is_coupled(self) -> bool {
-        matches!(self, ObjectBinding::AutoCreate | ObjectBinding::Strict)
+        matches!(self, ObjectBinding::Strict)
     }
 }
 
@@ -103,9 +97,9 @@ pub fn auth_configured(jwt_secret: bool, oidc: bool, trusted_header: bool) -> bo
 /// Resolve `RESTACT_OBJECT_BINDING` (read once at boot, server process only) against
 /// whether authentication is configured (restact#282):
 /// unset/empty -> `strict` when authenticated, else `implicit`; an explicit
-/// `implicit` is honored (the caller warns when authenticated); `auto-create` and
-/// `strict` as given; an unrecognized value -> `strict` when authenticated (a typo is
-/// not an explicit choice), else `implicit`.
+/// `implicit` is honored (the caller warns when authenticated); `strict` as given
+/// ([`removed_binding_value`] refuses the removed `auto-create` first); an unrecognized value
+/// -> `strict` when authenticated (a typo is not an explicit choice), else `implicit`.
 pub fn resolve_object_binding(
     raw: Option<&str>,
     auth_configured: bool,
@@ -114,12 +108,22 @@ pub fn resolve_object_binding(
         None if auth_configured => (ObjectBinding::Strict, BindingReason::UnsetAuthenticated),
         None => (ObjectBinding::Implicit, BindingReason::UnsetAnonymous),
         Some("implicit") => (ObjectBinding::Implicit, BindingReason::Explicit),
-        Some("auto-create") => (ObjectBinding::AutoCreate, BindingReason::Explicit),
         Some("strict") => (ObjectBinding::Strict, BindingReason::Explicit),
         Some(_) if auth_configured => {
             (ObjectBinding::Strict, BindingReason::UnrecognizedAuthenticated)
         }
         Some(_) => (ObjectBinding::Implicit, BindingReason::UnrecognizedAnonymous),
+    }
+}
+
+/// The refusal for `RESTACT_OBJECT_BINDING=auto-create`, a removed mode: mapping it to a fallback
+/// would silently uncouple a host whose operator asked for coupling (ADR-0189).
+pub fn removed_binding_value(raw: Option<&str>) -> Option<&'static str> {
+    match raw.map(str::trim) {
+        Some("auto-create") => Some(
+            "RESTACT_OBJECT_BINDING=auto-create was removed; use strict (create the object, then deploy) or implicit",
+        ),
+        _ => None,
     }
 }
 
@@ -180,7 +184,7 @@ impl Policy {
     /// matcher — never stored, never parsed from a policy body.
     ///
     /// `readers` resolves the verb-only `readers:<path>` matcher (ADR-0108 D7)
-    /// against the live object store, fresh on every call (no cache).
+    /// against the live object store; a request-scoped resolver may answer a repeat from the same request.
     pub(crate) fn allows(&self, action: Action, p: &Principal, readers: &dyn ReadersResolver) -> bool {
         match action {
             Action::Manage => Subject::Owner.matches(p, &self.owner),
@@ -248,7 +252,7 @@ pub enum Subject {
 
 /// Answers "can THIS principal read the object at `path` right now?" for the
 /// verb-only `readers:<path>` matcher (ADR-0108 D7). Implementations must read
-/// the live store on every call (no cache) and fail closed: an absent object,
+/// the live store per request, or per call where no request is live, and fail closed: an absent object,
 /// a store error or a read the principal does not hold all answer `false`.
 /// The principal is passed exactly as being checked (sub-token confinement and
 /// registrant attenuation included), never widened.
@@ -556,6 +560,13 @@ impl PropAcl {
             other => other.matches_ctx(principal, "", None),
         })
     }
+    /// Whether the read ACL refuses `principal` on every object the property could sit on: no
+    /// matcher needs the row (`owner`, `prop:`, `readers:`) and none admits the caller. The
+    /// complement of both [`Self::statically_admits_read`] and a row-dependent answer.
+    pub fn statically_denies_read(&self, principal: &Principal) -> bool {
+        !self.read.iter().any(|s| matches!(s, Subject::Owner | Subject::Prop(_) | Subject::Readers(_)))
+            && !self.statically_admits_read(principal)
+    }
     /// Default: world-readable, owner-writable (mirrors the MOO verb default).
     pub fn default_acl() -> Self {
         Self { read: vec![Subject::Public], write: vec![Subject::Owner] }
@@ -618,6 +629,12 @@ impl PropertyDef {
     /// statically admits the caller. A column that fails this orders as absent.
     pub fn statically_admits_member_read(&self, principal: &Principal) -> bool {
         self.in_instance_representation() && self.acl.statically_admits_read(principal)
+    }
+    /// Whether no row could show this member to `principal`: `shared` scope, or a read ACL that
+    /// refuses the caller without consulting the row. Narrower than failing
+    /// [`Self::statically_admits_member_read`], which also holds for a row-dependent ACL.
+    pub fn statically_denies_member_read(&self, principal: &Principal) -> bool {
+        !self.in_instance_representation() || self.acl.statically_denies_read(principal)
     }
 }
 
@@ -855,6 +872,14 @@ mod tests {
         assert!(!def(PropScope::Shared, Subject::Owner).statically_admits_member_read(&bob));
         assert!(!def(PropScope::Instance, Subject::Never).statically_admits_member_read(&bob));
         assert!(def(PropScope::Instance, Subject::Public).statically_admits_member_read(&anon()));
+        // A refusal that never needs the row; a row-dependent ACL is neither admitted nor denied here.
+        assert!(def(PropScope::Instance, Subject::Sub("alice".into())).statically_denies_member_read(&bob));
+        assert!(def(PropScope::Instance, Subject::Never).statically_denies_member_read(&bob));
+        assert!(def(PropScope::Shared, Subject::Public).statically_denies_member_read(&bob));
+        assert!(def(PropScope::Shared, Subject::Owner).statically_denies_member_read(&bob));
+        assert!(!def(PropScope::Instance, Subject::Owner).statically_denies_member_read(&bob));
+        assert!(!def(PropScope::Instance, Subject::Prop("p".into())).statically_denies_member_read(&bob));
+        assert!(!def(PropScope::Instance, Subject::Public).statically_denies_member_read(&bob));
     }
 
     #[test]
@@ -1111,9 +1136,10 @@ mod tests {
 
     #[test]
     fn object_binding_parse_defaults_to_implicit_and_round_trips() {
-        // The three recognized tokens.
+        // The two recognized tokens.
         assert_eq!(ObjectBinding::from_env_str(Some("implicit")), ObjectBinding::Implicit);
-        assert_eq!(ObjectBinding::from_env_str(Some("auto-create")), ObjectBinding::AutoCreate);
+        // `auto-create` is not a mode: it parses as any other unrecognized value.
+        assert_eq!(ObjectBinding::from_env_str(Some("auto-create")), ObjectBinding::Implicit);
         assert_eq!(ObjectBinding::from_env_str(Some("strict")), ObjectBinding::Strict);
         // Surrounding whitespace is tolerated.
         assert_eq!(ObjectBinding::from_env_str(Some("  strict ")), ObjectBinding::Strict);
@@ -1123,12 +1149,11 @@ mod tests {
         assert_eq!(ObjectBinding::from_env_str(Some("Strict")), ObjectBinding::Implicit);
         assert_eq!(ObjectBinding::from_env_str(Some("garbage")), ObjectBinding::Implicit);
         // Token round-trips for the discovery advert.
-        for m in [ObjectBinding::Implicit, ObjectBinding::AutoCreate, ObjectBinding::Strict] {
+        for m in [ObjectBinding::Implicit, ObjectBinding::Strict] {
             assert_eq!(ObjectBinding::from_env_str(Some(m.as_str())), m);
         }
-        // Only the two coupled modes gate deploy / cascade DELETE.
+        // Only `strict` gates deploy / cascade DELETE.
         assert!(!ObjectBinding::Implicit.is_coupled());
-        assert!(ObjectBinding::AutoCreate.is_coupled());
         assert!(ObjectBinding::Strict.is_coupled());
     }
 
@@ -1239,8 +1264,6 @@ mod tests {
         assert_eq!(r(Some(""), true), (Strict, UnsetAuthenticated));
         assert_eq!(r(Some("implicit"), false), (Implicit, Explicit));
         assert_eq!(r(Some(" implicit "), true), (Implicit, Explicit));
-        assert_eq!(r(Some("auto-create"), true), (AutoCreate, Explicit));
-        assert_eq!(r(Some("auto-create"), false), (AutoCreate, Explicit));
         assert_eq!(r(Some("strict"), false), (Strict, Explicit));
         assert_eq!(r(Some("strict"), true), (Strict, Explicit));
         assert_eq!(r(Some("Implicit"), false), (Implicit, UnrecognizedAnonymous));

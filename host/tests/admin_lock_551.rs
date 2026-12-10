@@ -58,6 +58,7 @@ fn text(l: &Log) -> String {
 struct Host {
     child: Child,
     base: String,
+    stdout: Log,
     stderr: Log,
 }
 
@@ -117,7 +118,7 @@ fn boot(data: &Path, ckpt: &Path, pause: &Path, backend: &[(&str, &str)]) -> Hos
                 assert!(Instant::now() < h, "never healthy");
                 std::thread::sleep(Duration::from_millis(30));
             }
-            return Host { child, base, stderr };
+            return Host { child, base, stdout, stderr };
         }
         assert!(child.try_wait().unwrap().is_none(), "host exited at boot:\n{}", text(&stderr));
         assert!(Instant::now() < end, "host never booted");
@@ -397,8 +398,9 @@ fn checkpoint_survives_a_client_that_gave_up_process_isolation() {
     checkpoint_survives_a_client_that_gave_up(PROCESS);
 }
 
-fn bootstrap_runs(h: &Host) -> usize {
-    text(&h.stderr).matches("could not bootstrap demo").count()
+/// How many times the host has run its seeding: one summary line on stdout per directory per run (ADR-0193 D12).
+fn seed_runs(h: &Host) -> usize {
+    text(&h.stdout).lines().filter(|l| l.starts_with("seed: ")).count()
 }
 
 /// D5: the reset is one task that owns the lock and the quiesce permits. A client that disconnects
@@ -414,15 +416,23 @@ fn reset_whose_client_left_still_reseeds(backend: &[(&str, &str)]) {
     let rp = rpause.path().to_str().unwrap().to_string();
     let mut env: Vec<(&str, &str)> = backend.to_vec();
     env.push(("RESTACT_TEST_RESET_PAUSE_DIR", &rp));
-    // A nonexistent demo path, so an exported RESTACT_DEMO_WASM cannot hide the marker line.
-    let nowasm = data.path().join("no-such-demo.wasm");
-    let nowasm = nowasm.to_str().unwrap().to_string();
-    env.push(("RESTACT_DEMO_WASM", &nowasm));
-    // Example content is opt-in (ADR-0132); the marker comes from the example bootstrap.
-    env.push(("RESTACT_EXAMPLES", "1"));
+    // A bundle that needs no artifact: its summary line is the marker of each seeding run.
+    let bundle = private_tempdir::private_tempdir();
+    std::fs::write(
+        bundle.path().join("restact-seed.json"),
+        r#"{"restact_seed":1,"entries":[{"object":"marker/x","members":{"k":"v"},"optional":true}]}"#,
+    )
+    .unwrap();
+    let dirs = bundle.path().to_str().unwrap().to_string();
+    env.push(("RESTACT_SEED_DIRS", &dirs));
     let h = boot(data.path(), ckpt.path(), pause.path(), &env);
-    let boot_runs = bootstrap_runs(&h);
-    assert!(boot_runs >= 1, "the boot bootstrap leaves its marker line on stderr:\n{}", text(&h.stderr));
+    // The summary line is written before the boot line, but the stdout reader is a separate thread: wait for it.
+    let end = Instant::now() + Duration::from_secs(30);
+    while seed_runs(&h) == 0 && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let boot_runs = seed_runs(&h);
+    assert!(boot_runs >= 1, "the boot seeding leaves its summary line on stdout:\n{}", text(&h.stdout));
 
     let addr = h.base.trim_start_matches("http://").to_string();
     let mut s = std::net::TcpStream::connect(&addr).unwrap();
@@ -436,11 +446,16 @@ fn reset_whose_client_left_still_reseeds(backend: &[(&str, &str)]) {
     std::fs::write(rpause.path().join("release"), b"").unwrap();
     let after = checkpoint_until_not_busy(&h.base);
     assert_eq!(after, 200);
+    // The post-reset summary line is written by the host, but the stdout reader is a separate thread: wait for it.
+    let end = Instant::now() + Duration::from_secs(30);
+    while seed_runs(&h) <= boot_runs && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     assert_eq!(
-        bootstrap_runs(&h),
+        seed_runs(&h),
         boot_runs + 1,
-        "the lock freed before the post-reset bootstrap ran (a wiped, unseeded store):\n{}",
-        text(&h.stderr)
+        "the lock freed before the post-reset seeding ran (a wiped, unseeded store):\n{}",
+        text(&h.stdout)
     );
 }
 

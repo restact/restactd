@@ -20,14 +20,42 @@ const FORWARD: &[&str] = &[
     "RESTACT_TEST_REQUIRE_PG",
     "RESTACT_JS_RUNNER_WASM",
     "RESTACT_PY_RUNNER_WASM",
-    "RESTACT_DEMO_WASM",
-    "RESTACT_RENDER_WASM",
-    "RESTACT_RENDER_PDF_WASM",
     "RESTACT_REQUIRE_JS",
     "RESTACT_REQUIRE_PY",
     "RESTACT_REQUIRE_DEMO",
     "RESTACT_REQUIRE_SDK",
 ];
+
+/// Seed the repository bundles `rels` (paths under the repository root) the way boot does: plan every manifest, then
+/// apply (ADR-0193). A refused plan or a failed required entry panics; an optional entry that does not apply only warns,
+/// so a caller asserts the state it needs afterwards.
+pub(crate) fn seed_bundles(st: &crate::AppState, rels: &[&str]) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let dirs: Vec<std::path::PathBuf> = rels.iter().map(|r| root.join(r)).collect();
+    let plan = crate::seed::plan(&crate::write_rules::WriteRules::from_state(st), &dirs).expect("the seed plan is accepted");
+    crate::seed::apply(st, &plan).expect("the seed applies");
+}
+
+/// Seed only the playground's example scripts: the manifest entries of `examples/restact-seed.json` that name
+/// `playground/examples/*`, with their files, in a scratch bundle. The scripting-tier tests need these six verbs, not the
+/// demo and renderer components the whole `examples` bundle adds (each a compile).
+pub(crate) fn seed_playground_scripts(st: &crate::AppState) {
+    const PREFIX: &str = "playground/examples/";
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples");
+    let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join("restact-seed.json")).expect("the examples manifest reads")).expect("the examples manifest parses");
+    let entries: Vec<serde_json::Value> = manifest["entries"].as_array().expect("entries").iter().filter(|e| e["module"].as_str().is_some_and(|m| m.starts_with(PREFIX))).cloned().collect();
+    assert!(!entries.is_empty(), "the examples manifest names no playground script");
+    let dir = tempfile::tempdir().expect("scratch bundle");
+    for e in &entries {
+        let module = e["module"].as_str().expect("module");
+        std::fs::create_dir_all(dir.path().join(PREFIX)).expect("scratch dir");
+        std::fs::copy(root.join(module), dir.path().join(module)).expect("copy the script");
+    }
+    let scratch = serde_json::json!({ "restact_seed": 1, "entries": entries });
+    std::fs::write(dir.path().join("restact-seed.json"), serde_json::to_vec(&scratch).expect("serialize")).expect("write the manifest");
+    let plan = crate::seed::plan(&crate::write_rules::WriteRules::from_state(st), &[dir.path().to_path_buf()]).expect("the seed plan is accepted");
+    crate::seed::apply(st, &plan).expect("the seed applies");
+}
 
 /// A port that refuses connections and stays reserved while the guard lives: one socket that is
 /// bound but never `listen()`ed, so on Linux the kernel answers a connect with RST and no bind (std or

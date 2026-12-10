@@ -21,10 +21,10 @@
 #   RESTACT_TOKEN_ALICE / RESTACT_TOKEN_BOB   two distinct-subject bearers enabling the
 #                               authorization checks (optional; unset -> those checks SKIP)
 #   RESTACT_CONFORMANCE_NO_SETUP=1  assume conf:* fixtures are pre-deployed (skip setup)
-#   RESTACT_FIX_DEMO / RESTACT_FIX_WC / RESTACT_FIX_NET   fixture component paths (optional)
+#   RESTACT_FIX_DEMO / _WC / _NET / _HTTP / _OBJPROBE / _OBJPROBE_EVENT / _BYTES   fixture component paths (optional)
 set -euo pipefail
 
-CLONE_URL="https://github.com/stackumi/restactd"
+CLONE_URL="https://github.com/restact/restactd"
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/restact-conformance/restactd"
 
 has_conformance() { [ -f "$1/conformance/Cargo.toml" ]; }

@@ -508,8 +508,10 @@ fn open_scripts(store: Arc<dyn Store>, switch: bool, js: &str, py: Option<&str>)
     st
 }
 
+/// A composing cell runs several frames under one wall, and the 2 s default 504s it on a loaded runner (restactd#2107);
+/// none of these cells asserts timing, so a deploy gets a generous wall.
 async fn deploy_src(st: &Arc<AppState>, tok: &str, query: &str, ct: &str, src: &str) -> R {
-    send(st, "POST", &format!("/v1/modules?{query}"), tok, ct, src.as_bytes().to_vec(), &[]).await
+    send(st, "POST", &format!("/v1/modules?{query}&wall_ms=30000"), tok, ct, src.as_bytes().to_vec(), &[]).await
 }
 
 #[tokio::test(flavor = "multi_thread")]

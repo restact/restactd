@@ -244,7 +244,7 @@ fn poll_list_wasm(n: u32) -> Vec<u8> {
 fn poll_list_of_own_pollables_is_refused_above_the_cap() {
     let exec = in_process();
     // A top-level guest lends its own handles, and those are charged against the store's handle cap, so
-    // this cell does not prove the `poll` shadow; `poll_list_of_one_borrow_is_refused_above_the_cap` does.
+    // this cell does not prove the `poll` shadow; `lowered_poll_cap_is_served_at_the_limit_and_refused_above` does.
     let n = served_len(invoke(&exec, &poll_list_wasm(9_000)), "poll over 9000 pollables");
     assert_eq!(n, 9_000, "every pollable is ready, so the ready list has one entry per element");
     assert_refused(invoke(&exec, &poll_list_wasm(HANDLE_CAP + 1)), "poll over cap+1 pollables");
@@ -347,9 +347,9 @@ fn output_stream_write_is_served_at_the_permit_and_refused_above() {
     }
 }
 
-/// `wasi:io/poll.poll` over `k` copies of ONE borrow, issued by a nested component. A borrow slot is
-/// not charged against the store's handle cap (wasmtime `resource_lend` leaves the counter alone for a
-/// borrow), so the stock lift is bounded only by hostcall fuel; the host's `poll` shadow is the guard.
+/// `wasi:io/poll.poll` over `k` copies of ONE borrow, issued by a nested component. Each copy is a
+/// lend charged against the store's handle cap as it is lifted, after the stock lift has reserved the
+/// whole list; the host's `poll` shadow bounds the list before that reservation.
 /// The outer component makes a pollable and lends it to the inner one, which builds the list.
 fn nested_poll_wasm(k: u32) -> Vec<u8> {
     component(
@@ -400,11 +400,13 @@ fn nested_poll_wasm(k: u32) -> Vec<u8> {
 }
 
 #[test]
-fn poll_list_of_one_borrow_is_refused_above_the_cap() {
+fn poll_list_of_one_borrow_is_refused_at_the_handle_cap() {
+    // Each lent copy counts against the handle cap, which the live handles share, so the lend traps
+    // at that cap; the poll cap's own refusal is pinned under a lowered poll cap.
     let exec = in_process();
     let n = served_len(invoke(&exec, &nested_poll_wasm(9_000)), "nested poll over 9000 copies of one borrow");
     assert_eq!(n, 9_000, "every copy is the one ready pollable, so the ready list has one entry per element");
-    assert_refused(invoke(&exec, &nested_poll_wasm(HANDLE_CAP + 1)), "nested poll over cap+1 copies of one borrow");
+    assert_refused(invoke(&exec, &nested_poll_wasm(HANDLE_CAP)), "nested poll over cap copies of one borrow");
     assert_refused(invoke(&exec, &nested_poll_wasm(1_000_000)), "nested poll over 1,000,000 copies of one borrow");
 }
 
@@ -492,17 +494,18 @@ fn lowered_poll_cap_is_served_at_the_limit_and_refused_above() {
 }
 
 #[test]
-fn the_poll_cap_and_the_handle_cap_are_independent() {
+fn a_lowered_poll_cap_leaves_the_handle_cap_and_a_lowered_handle_cap_bounds_a_borrow_list() {
     // Lower the poll cap only: live handles still reach the default handle cap.
     let exec = limited(|l| l.poll_list = 100);
     let _ = served_len(invoke(&exec, &own_resources_wasm(HANDLES_SERVED)), "default handle cap with a lowered poll cap");
     assert_refused(invoke(&exec, &own_resources_wasm(HANDLE_CAP + 1)), "handles above the default cap");
-    // Lower the handle cap only: a poll list longer than it is still served up to the default poll cap
-    // (borrows of one pollable are not live handles).
+    // Lower the handle cap only: every lent copy of the borrow counts against it, so a list under the
+    // default poll cap is refused once the copies and the live handles pass the handle cap.
     let exec = limited(|l| l.handles = 50);
-    let n = served_len(invoke(&exec, &nested_poll_wasm(9_000)), "nested poll over 9000 with a handle cap of 50");
-    assert_eq!(n, 9_000);
-    assert_refused(invoke(&exec, &nested_poll_wasm(HANDLE_CAP + 1)), "nested poll above the default poll cap");
+    let n = served_len(invoke(&exec, &nested_poll_wasm(40)), "nested poll over 40 with a handle cap of 50");
+    assert_eq!(n, 40);
+    assert_refused(invoke(&exec, &nested_poll_wasm(50)), "nested poll over 50 with a handle cap of 50");
+    assert_refused(invoke(&exec, &nested_poll_wasm(9_000)), "nested poll over 9000 with a handle cap of 50");
 }
 
 #[test]
@@ -547,7 +550,8 @@ fn lowered_caps_hold_under_process_isolation() {
     let l = WasiLimits {
         random_bytes: 1000,
         handles: 50,
-        poll_list: 100,
+        // Under the handle cap, which every lent copy of a borrow also counts against.
+        poll_list: 30,
         stream_write_bytes: 1000,
         blocking_write_bytes: 100,
         table_elements: 1000,
@@ -558,8 +562,8 @@ fn lowered_caps_hold_under_process_isolation() {
     assert_refused(invoke(&exec, &random_wasm(1001, false)), "worker random(1001) at a cap of 1000");
     let _ = served_len(invoke(&exec, &own_resources_wasm(49)), "worker: 49 handles at a cap of 50");
     assert_refused(invoke(&exec, &own_resources_wasm(51)), "worker: 51 handles at a cap of 50");
-    assert_eq!(served_len(invoke(&exec, &nested_poll_wasm(100)), "worker nested poll over 100"), 100);
-    assert_refused(invoke(&exec, &nested_poll_wasm(101)), "worker nested poll over 101 at a cap of 100");
+    assert_eq!(served_len(invoke(&exec, &nested_poll_wasm(30)), "worker nested poll over 30"), 30);
+    assert_refused(invoke(&exec, &nested_poll_wasm(31)), "worker nested poll over 31 at a cap of 30");
     assert_eq!(served_len(invoke(&exec, &write_wasm(1000)), "worker write of 1000"), 0);
     assert_refused(invoke(&exec, &write_wasm(1001)), "worker write of 1001 at a cap of 1000");
     let method = "blocking-write-and-flush";

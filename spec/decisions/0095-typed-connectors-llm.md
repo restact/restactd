@@ -565,6 +565,9 @@ contended, in place of `budget-internal-error`. An `llm.complete` that runs afte
 `501 unsupported-feature`, in place of `mediated-egress-unavailable`. `typed-call-unavailable-under-isolation`
 answers `501`.
 
+**Amendment (2026-12-04): a record holds the declared grants.**
+A deployment record stores what the deployment declared, and the effective grant is that AND the code's imports (and, for `llm`, a kind other than `function`), so a code-only write or a rollback can raise an effective grant up to the declaration, including a wasm verb's `llm`, and a verify-gated verb whose new code adds an `llm` import is refused `400`.
+
 ## What is NOT asked
 
 - **No raw HTTP from verbs**, not now and not as a future member of this framework (D1). A verb that

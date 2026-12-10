@@ -339,37 +339,38 @@ async fn vq_policy_write_at_a_new_wildcard_instance_path_is_checked_and_props_is
     }
 }
 
-/// The creation test reads the STORED record: an upload over a native exact route stores a new
-/// record, so it counts as a creation (a registry lookup would call it a replace). The record keeps
-/// the native route's policy, so it is charged to the route's owner (carol), not the uploader (alice).
+/// A native's own route takes no upload (403, before any count), and an upload at a more specific route the
+/// native allows is a creation: a fresh verb born under the uploader, so it is charged to the uploader (alice),
+/// never to the native route's owner (carol).
 #[tokio::test(flavor = "multi_thread")]
-async fn vq_an_upload_over_a_native_exact_route_is_charged_to_the_native_routes_owner() {
+async fn vq_a_shadow_upload_over_a_native_is_a_creation_charged_to_the_uploader() {
     use crate::policy::{Policy, Subject};
     use crate::wasm_exec::{NativeCtx, NativeHandler, NativeVerbSpec, VerbKind};
     let reg = |exec: &WasmtimeExecutor| {
         let handler: NativeHandler = Arc::new(|_ctx: &mut NativeCtx| Ok(Vec::new()));
         let mut pol = Policy::default_for("carol");
         pol.write = vec![Subject::Public];
-        exec.register_native_verb("nat:go", NativeVerbSpec::new(VerbKind::Action, pol), handler);
+        exec.register_native_verb("nat/{id}:go", NativeVerbSpec::new(VerbKind::Action, pol).shadow(crate::Shadow::Allow), handler);
     };
     for (n, store, _d) in stores() {
         let free = state_with(store, None, None, reg);
-        assert_ok(&upload_plain(&free, "alice", "nat:go").await, &format!("[{n}] control: the native route is replaceable"));
+        let r = upload_plain(&free, "alice", "nat/%7Bid%7D:go").await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "[{n}] the native's own key is refused: {}", r.text);
+        assert_created(&upload_plain(&free, "alice", "nat/7:go").await, &format!("[{n}] control: a more specific route is admitted"));
     }
     for (n, store, _d) in stores() {
-        // Carol is at her cap: alice's upload is refused.
+        // Carol is at her cap: it does not matter to alice's upload.
         let st = state_with(store, Some(1), None, reg);
         assert_created(&deploy_wasm(&st, "carol", "q:c1", false, &[]).await, &format!("[{n}] carol 1"));
-        let r = upload_plain(&st, "alice", "nat:go").await;
-        assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "[{n}] carol at her cap: {}", r.text);
-        assert_eq!(r.json["restact_code"], "quota", "[{n}] {}", r.text);
+        assert_created(&upload_plain(&st, "alice", "nat/7:go").await, &format!("[{n}] carol at her cap, alice under hers"));
     }
     for (n, store, _d) in stores() {
-        // Alice is at her cap, carol is under hers: allowed.
+        // Alice is at her cap: her upload is refused, whoever owns the native.
         let st = state_with(store, Some(1), None, reg);
         assert_created(&deploy_wasm(&st, "alice", "q:a1", false, &[]).await, &format!("[{n}] alice 1"));
-        let r = upload_plain(&st, "alice", "nat:go").await;
-        assert_created(&r, &format!("[{n}] alice at her cap, carol under hers"));
+        let r = upload_plain(&st, "alice", "nat/7:go").await;
+        assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "[{n}] alice at her cap: {}", r.text);
+        assert_eq!(r.json["restact_code"], "quota", "[{n}] {}", r.text);
     }
 }
 
@@ -440,13 +441,18 @@ async fn vq_an_unreadable_count_is_a_store_fault_not_a_quota_refusal() {
 // ---- boot deploys are exempt ---------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread")]
-async fn vq_boot_deploys_are_exempt_so_a_tiny_cap_still_boots_with_example_content() {
+async fn vq_seed_deploys_are_exempt_so_a_tiny_cap_still_boots_with_seeded_content() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let wasm = dir.path().join("demo.wasm");
-    std::fs::write(&wasm, verb_component("")).expect("write fixture");
+    std::fs::write(dir.path().join("demo.wasm"), verb_component("")).expect("write fixture");
+    let manifest = serde_json::json!({"restact_seed": 1, "entries": [
+        {"verb": "demo:run", "module": "demo.wasm", "calls": ["demo:other"], "compose": "allow"},
+        {"verb": "demo:other", "module": "demo.wasm"},
+    ]});
+    std::fs::write(dir.path().join("restact-seed.json"), manifest.to_string()).expect("write manifest");
     for (n, store, _d) in stores() {
         let st = state(store, Some(1), None);
-        crate::bootstrap::bootstrap_demo(&st, wasm.to_str().expect("utf8")).expect("a cap of 1 must not stop the boot deploys");
+        let plan = crate::seed::plan(&crate::write_rules::WriteRules::from_state(&st), &[dir.path().to_path_buf()]).expect("the bundle plans");
+        crate::seed::apply(&st, &plan).expect("a cap of 1 must not stop the seed deploys");
         assert!(st.exec.verb_registration_at("demo:run").is_some() && st.exec.verb_registration_at("demo:other").is_some(), "[{n}] both demo verbs deployed past a cap of 1");
         // The intercept is live in the same state: the cap binds the HTTP plane (alice 1 ok, 2nd refused).
         assert_created(&deploy_wasm(&st, "alice", "q:a1", false, &[]).await, &format!("[{n}] alice 1 after boot"));

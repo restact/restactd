@@ -1,0 +1,112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: restactd maintainers <noreply@stackumi.invalid>
+Date: Tue, 1 Dec 2026 19:00:00 -0600
+Subject: [PATCH] End the call when an interrupt reaches an async generator or
+ a thenable job
+
+An async generator whose return() runs a spinning finally, and a for await over a thenable whose
+then() spins, turned the interrupt into a rejection: js_async_generator_resume_next and
+js_promise_resolve_thenable_job took the pending error with JS_GetException and rejected a promise
+with it, so the script resumed. The interrupt handler is read once every JS_INTERRUPT_COUNTER_INIT
+ticks and the spin lasts that long, so a loop that starts a new spin each time never reads it in
+its own frames. The runner's backstop ended such a call with a trap (exit 97 natively), after a promise had been
+rejected with the interrupt for each spin; the call now ends as cpu-budget.
+
+Both paths now leave an uncatchable error pending and return it, the way promise_reaction_job
+already does: resume_next returns -1 after it marks the generator completed, its two callers return
+JS_EXCEPTION, and the thenable job returns before its reject call, after its AFTER promise hook so the hooks stay
+paired. The error reaches the embedder from the job queue or from the call that started the spin. The runner
+never drains the job queue, so the thenable half reaches embedders only. The other builtins
+that take an error with JS_GetException (the Promise constructor, Promise.try, the combinators, the
+async-from-sync iterator) still swallow it and the runner's backstop ends the call.
+
+This is the case the fork's 9ddb1b8 covers with a runtime-wide pending flag that every converting
+site reads. That is not taken: it touches each of those sites and the runtime structure, and the
+swallow-and-backstop design already ends the call at them. Only the two paths a script reaches with
+a spinning body are changed.
+
+Upstream: none yet
+License: MIT
+---
+ quickjs.c | 31 ++++++++++++++++++++++++++-----
+ 1 file changed, 26 insertions(+), 5 deletions(-)
+
+diff --git a/quickjs.c b/quickjs.c
+index 0c84f0c..be62074 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -23406,8 +23406,10 @@ static int js_async_generator_completed_return(JSContext *ctx,
+     return res;
+ }
+ 
+-static void js_async_generator_resume_next(JSContext *ctx,
+-                                           JSAsyncGeneratorData *s)
++/* -1 when the generator's body ended with an uncatchable error (an interrupt, a stack overflow): the error stays
++   pending for the caller to return, and no request is rejected with it, since a script that saw it could go on. */
++static int js_async_generator_resume_next(JSContext *ctx,
++                                          JSAsyncGeneratorData *s)
+ {
+     JSAsyncGeneratorRequest *next;
+     JSValue func_ret, value;
+@@ -23461,6 +23463,10 @@ static void js_async_generator_resume_next(JSContext *ctx,
+         resume_exec:
+             func_ret = async_func_resume(ctx, &s->func_state);
+             if (JS_IsException(func_ret)) {
++                if (JS_IsUncatchableError(ctx->rt->current_exception)) {
++                    js_async_generator_complete(ctx, s);
++                    return -1;
++                }
+                 value = JS_GetException(ctx);
+                 js_async_generator_complete(ctx, s);
+                 js_async_generator_reject(ctx, s, value);
+@@ -23507,7 +23513,8 @@ static void js_async_generator_resume_next(JSContext *ctx,
+             abort();
+         }
+     }
+- done: ;
++ done:
++    return 0;
+ }
+ 
+ static JSValue js_async_generator_resolve_function(JSContext *ctx,
+@@ -23543,7 +23550,8 @@ static JSValue js_async_generator_resolve_function(JSContext *ctx,
+             /* return value of await */
+             s->func_state.frame.cur_sp[-1] = js_dup(arg);
+         }
+-        js_async_generator_resume_next(ctx, s);
++        if (js_async_generator_resume_next(ctx, s) < 0)
++            return JS_EXCEPTION;
+     }
+     return JS_UNDEFINED;
+ }
+@@ -23582,7 +23590,10 @@ static JSValue js_async_generator_next(JSContext *ctx, JSValueConst this_val,
+     req->resolving_funcs[1] = resolving_funcs[1];
+     list_add_tail(&req->link, &s->queue);
+     if (s->state != JS_ASYNC_GENERATOR_STATE_EXECUTING) {
+-        js_async_generator_resume_next(ctx, s);
++        if (js_async_generator_resume_next(ctx, s) < 0) {
++            JS_FreeValue(ctx, promise);
++            return JS_EXCEPTION;
++        }
+     }
+     return promise;
+  fail:
+@@ -59464,6 +59475,16 @@ static JSValue js_promise_resolve_thenable_job(JSContext *ctx,
+                          rt->promise_hook_opaque);
+     }
+     res = JS_Call(ctx, then, thenable, 2, vc(args));
++    if (JS_IsException(res) && JS_IsUncatchableError(rt->current_exception)) {
++        /* an interrupt in `then` ends the call: rejecting the promise would let the script run on and start it again */
++        JS_FreeValue(ctx, args[0]);
++        JS_FreeValue(ctx, args[1]);
++        if (rt->promise_hook) {
++            rt->promise_hook(ctx, JS_PROMISE_HOOK_AFTER, promise, JS_UNDEFINED,
++                             rt->promise_hook_opaque);
++        }
++        return res;
++    }
+     if (rt->promise_hook) {
+         rt->promise_hook(ctx, JS_PROMISE_HOOK_AFTER, promise, JS_UNDEFINED,
+                          rt->promise_hook_opaque);
+-- 
+2.56.1

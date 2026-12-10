@@ -16,7 +16,7 @@ had to be handed a hand-written `.yaml` **out of band**, which immediately drift
 surface. The discovery document advertised its own location (`service.discovery`) but not an OpenAPI
 one.
 
-The reference host's `repo_doc` static fallback (off by default, [ADR-0106](0106-builtin-site-off-by-default.md)) is a developer convenience, not a canonical, redaction-aware surface derived from the live registry.
+The reference host serves no static documentation fallback ([ADR-0194](0194-no-builtin-site.md)); the OpenAPI document is the one generated surface derived from the live registry.
 
 This ADR does **not** resolve the separate gap that per-verb *input schemas* are permissive.
 

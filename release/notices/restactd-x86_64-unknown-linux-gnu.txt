@@ -52,6 +52,7 @@ compact_str MIT
 const-oid Apache-2.0 OR MIT
 core_detect MIT OR Apache-2.0
 cpp_demangle MIT OR Apache-2.0
+cpubits MIT OR Apache-2.0
 cpufeatures MIT OR Apache-2.0
 cranelift-assembler-x64 Apache-2.0 WITH LLVM-exception
 cranelift-assembler-x64-meta Apache-2.0 WITH LLVM-exception
@@ -72,6 +73,7 @@ crossbeam-epoch MIT OR Apache-2.0
 crossbeam-utils MIT OR Apache-2.0
 crypto-bigint Apache-2.0 OR MIT
 crypto-common MIT OR Apache-2.0
+crypto-primes Apache-2.0 OR MIT
 ctutils Apache-2.0 OR MIT
 curve25519-dalek BSD-3-Clause
 curve25519-dalek-derive MIT OR Apache-2.0
@@ -124,7 +126,6 @@ hash32 MIT OR Apache-2.0
 hashbrown MIT OR Apache-2.0
 heapless MIT OR Apache-2.0
 heck MIT OR Apache-2.0
-hkdf MIT OR Apache-2.0
 hmac MIT OR Apache-2.0
 http MIT OR Apache-2.0
 http-body MIT
@@ -186,9 +187,7 @@ monty-types MIT
 multiversion_no_op Apache-2.0 OR MIT
 nu-ansi-term MIT
 num-bigint MIT OR Apache-2.0
-num-bigint-dig MIT OR Apache-2.0
 num-integer MIT OR Apache-2.0
-num-iter MIT OR Apache-2.0
 num-traits MIT OR Apache-2.0
 object Apache-2.0 OR MIT
 once_cell MIT OR Apache-2.0
@@ -212,6 +211,7 @@ pkcs8 Apache-2.0 OR MIT
 postcard MIT OR Apache-2.0
 potential_utf Unicode-3.0
 ppv-lite86 MIT OR Apache-2.0
+primefield Apache-2.0 OR MIT
 primeorder Apache-2.0 OR MIT
 proc-macro-utils MIT OR Apache-2.0
 proc-macro2 MIT OR Apache-2.0
@@ -285,7 +285,6 @@ slab MIT
 smallvec MIT OR Apache-2.0
 socket2 MIT OR Apache-2.0
 speedate MIT
-spin MIT
 spki Apache-2.0 OR MIT
 sse-stream MIT OR Apache-2.0
 stable_deref_trait MIT OR Apache-2.0
@@ -300,7 +299,6 @@ sync_wrapper Apache-2.0
 synstructure MIT
 tap MIT
 target-lexicon Apache-2.0 WITH LLVM-exception
-tempfile MIT OR Apache-2.0
 termcolor Unlicense OR MIT
 thin-vec MIT OR Apache-2.0
 thiserror MIT OR Apache-2.0
@@ -369,6 +367,7 @@ wit-bindgen-rt Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
 wit-component Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
 wit-parser Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
 witx Apache-2.0
+wnaf Apache-2.0 OR MIT
 writeable Unicode-3.0
 wyz MIT
 yoke Unicode-3.0
@@ -416,12 +415,14 @@ Used by:
   const-oid
   core_detect
   cpp_demangle
+  cpubits
   cpufeatures
   crossbeam-deque
   crossbeam-epoch
   crossbeam-utils
   crypto-bigint
   crypto-common
+  crypto-primes
   ctutils
   curve25519-dalek-derive
   debugid
@@ -454,7 +455,6 @@ Used by:
   hashbrown
   heapless
   heck
-  hkdf
   hmac
   httparse
   httpdate
@@ -481,9 +481,7 @@ Used by:
   miniz_oxide
   multiversion_no_op
   num-bigint
-  num-bigint-dig
   num-integer
-  num-iter
   num-traits
   object
   once_cell
@@ -500,6 +498,7 @@ Used by:
   pkcs1
   pkcs8
   postcard
+  primefield
   primeorder
   proc-macro2
   psm
@@ -549,7 +548,6 @@ Used by:
   static_assertions
   syn
   sync_wrapper
-  tempfile
   thin-vec
   thiserror
   thiserror-impl
@@ -569,6 +567,7 @@ Used by:
   uuid
   version_check
   witx
+  wnaf
   zeroize
   zeroize_derive
 --------------------------------------------------------------------------------
@@ -2524,6 +2523,7 @@ Used by:
 --------------------------------------------------------------------------------
 Copyright (c) 2016-2021 isis agora lovecruft. All rights reserved.
 Copyright (c) 2016-2021 Henry de Valence. All rights reserved.
+Copyright (c) 2025-2026 The Beneficial AI Foundation. All rights reserved.
 
 Redistribution and use in source and binary forms, with or without
 modification, are permitted provided that the following conditions are
@@ -2547,42 +2547,6 @@ PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
 HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
 SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED
 TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
-PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
-LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
-NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
-SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE. 
-
-========================================================================
-
-Portions of curve25519-dalek were originally derived from Adam Langley's
-Go ed25519 implementation, found at <https://github.com/agl/ed25519/>,
-under the following licence:
-
-========================================================================
-
-Copyright (c) 2012 The Go Authors. All rights reserved.
-
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions are
-met:
-
-   * Redistributions of source code must retain the above copyright
-notice, this list of conditions and the following disclaimer.
-   * Redistributions in binary form must reproduce the above
-copyright notice, this list of conditions and the following disclaimer
-in the documentation and/or other materials provided with the
-distribution.
-   * Neither the name of Google Inc. nor the names of its
-contributors may be used to endorse or promote products derived from
-this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS
-IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED
-TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A
-PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER
-OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
-EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
-PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
 PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
 LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
 NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
@@ -7000,33 +6964,6 @@ SOFTWARE.
 
 --------------------------------------------------------------------------------
 Used by:
-  spin
-  tracing-core
---------------------------------------------------------------------------------
-The MIT License (MIT)
-
-Copyright (c) 2014 Mathijs van de Nes
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
---------------------------------------------------------------------------------
-Used by:
   strsim
 --------------------------------------------------------------------------------
 The MIT License (MIT)
@@ -7301,6 +7238,32 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
+
+--------------------------------------------------------------------------------
+Used by:
+  tracing-core
+--------------------------------------------------------------------------------
+The MIT License (MIT)
+
+Copyright (c) 2014 Mathijs van de Nes
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 --------------------------------------------------------------------------------
 Used by:

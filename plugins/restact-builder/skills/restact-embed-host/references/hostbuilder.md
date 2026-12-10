@@ -34,7 +34,6 @@ as closures so the error type is inferred from the `NativeHandler` alias.)
 HostBuilder::new() -> Self                        // Default; cheap to Clone (handlers are Arc)
   .register_native_verb(route: impl Into<String>, spec: NativeVerbSpec, handler: NativeHandler) -> Self
   .register_route(method: &str, path: impl Into<String>, handler: RouteHandler) -> Self
-  .with_builtin_site() -> Self                     // opt-in (ADR-0106); off by default
   .reserve_subject_prefix(prefix: impl Into<String>) -> Self   // ADR-0121
   .compile_child_exe(path: impl Into<PathBuf>) -> Self        // ADR-0164 D1: the binary re-executed as the compile child
 ```
@@ -54,13 +53,6 @@ HostBuilder::new() -> Self                        // Default; cheap to Clone (ha
   fail `401`; an HS256 bearer is exempt, so it is how your own principals in that namespace
   authenticate. End the prefix with its separator. An empty prefix, or one holding whitespace or a
   control character, stops the host at boot. Same effect as `RESTACT_RESERVED_SUBJECT_PREFIXES`.
-- `with_builtin_site()` mounts the reference host's own demo static site (10 pages,
-  `/uses/{name}`, 3 assets, 6 example sources) AND the `repo_doc` fallback that serves five
-  top-level directories of the process's working directory read-only. Idempotent, no argument,
-  no disabling counterpart — **off is the default**, so those paths are ordinary free
-  custom-route territory unless this is called. The stock binary reads
-  `RESTACT_BUILTIN_SITE=1`/`true` for the same effect; an embedding binary is unaffected by
-  that variable and must call this method itself.
 - **Determinism rule:** under `RESTACT_ISOLATION=process` the worker re-execs the binary and
   rebuilds the builder — registrations must be identical to the parent's. Reading inherited
   env vars is fine; random/wall-clock decisions are not.
@@ -68,11 +60,12 @@ HostBuilder::new() -> Self                        // Default; cheap to Clone (ha
 ## Native verbs
 
 ```rust
-NativeVerbSpec::new(kind: VerbKind, policy: Policy) -> NativeVerbSpec  // no grants, default limits; a native root's limits.wall_clock_ms bounds its composed subtree
+NativeVerbSpec::new(kind: VerbKind, policy: Policy) -> NativeVerbSpec  // no grants, default limits; limits.wall_clock_ms (default 2 s) is the verb's wall, enforced: after it, set_at/set_value_at/set_subject_at, remove_at, publish, compose and block_on are refused with timeout (bound set/set_value/set_subject/remove still return Ok and are dropped with the buffer at the verdict), and a handler returning after it, with a success or an error, answers 504 and commits nothing; a native is exempt from the memory and compute limits, so its descriptor carries maxDurationSeconds and omits maxComputeUnits and maxMemoryBytes
 // then set any of the public fields:
 //   kind, limits, imports, allowed_calls, policy,
 //   granted_compose, granted_data, granted_event,
-//   produces, data_properties, runs_as_owner
+//   produces, data_properties, runs_as_owner,
+// or chain .shadow(Shadow::Allow) (default Shadow::Deny; `restactd::Shadow`)
 
 VerbKind::Function   // GET, pure/cacheable
 VerbKind::Action     // POST, side-effecting
@@ -82,7 +75,10 @@ Policy::default_for(owner: &str) -> Policy   // read=public, execute=public, wri
 
 `NativeHandler` is `Arc<dyn Fn(&mut NativeCtx) -> Result<Vec<u8>, InvocationError> + Send + Sync>`.
 Return the response bytes; an `Err(InvocationError { code, message })` maps to an HTTP status +
-RFC 9457 problem (`not-found` → 404; an unrecognized code → 422).
+RFC 9457 problem (`not-found` → 404; an unrecognized code → 422). `quota` and `timeout` are the exception: only the
+host's own quota and deadline checks raise them, so a native that returns one gets `422` `invalid-input` naming it
+unless the host raised it in the same request (a composed call's, or the commit's). For a busy or slow upstream,
+return `unavailable` (503).
 
 ### NativeCtx methods
 
@@ -94,7 +90,7 @@ RFC 9457 problem (`not-found` → 404; an unrecognized code → 422).
 | `get_at(path, name) -> Result<Option<String>, InvocationError>` / `set_at(path, name, value)` | another object's data (ACL-/policy-gated as the caller); `Ok(None)` for absent or unreadable, `unavailable` on a store fault. `get_value_at` is the typed form |
 | `remove(name)` / `remove_at(path, name)` | remove a property of `this` / another object (authorized as the matching write) |
 | `get_bytes(path) -> Result<Option<(String, Vec<u8>)>, InvocationError>` | read a binary object value `(content_type, bytes)`; `Ok(None)` for absent or unreadable, `unavailable` on a store fault, `internal` for a dangling or corrupt blob |
-| `query(prefix, order_by: Option<&str>, descending: bool, predicate: Option<(&str,&str)>, limit: usize, cursor: Option<&str>) -> Result<(Vec<QueryObject>, Option<String>), InvocationError>` | ordered, prefix-scoped, ACL-filtered collection query |
+| `query(prefix, order_by: Option<&str>, descending: bool, predicate: Option<(&str,&str)>, limit: usize, cursor: Option<&str>) -> Result<(Vec<QueryObject>, Option<String>), InvocationError>` | ordered, prefix-scoped, ACL-filtered collection query; the prefix is empty or ends in `/`, any other gives an empty page; ordering by a property whose read access depends on the row examines the whole prefix and fails `unsupported-feature` past 10,000 rows |
 | `compose(verb, input: Vec<u8>) -> Result<Vec<u8>, _>` | invoke another verb under the shared budget |
 | `publish(topic, name, data) -> Result<(), _>` | emit an event (needs `granted_event`); name 1-128 bytes, no ASCII control chars, and not `onCreate`/`onChange`/`onDelete`/`gap` (`forbidden`); data empty or one JSON object with no top-level `$` member, else `invalid-input`; the host adds a `$publisher` member naming the verb's route; topic at most 1024 bytes (`invalid-input`); data over 64 KiB stamped, or over 4 MiB published in one invocation, is `413 payload-too-large` |
 | `subject() -> Result<Option<String>, _>` / `invoker()` / `claim(name)` / `actor()` / `subject_kind()` | run-as-caller identity as an uploaded verb of the same owner reads it: pairwise over the native verb's own owner by default, real when the operator discloses; `claim` passes only operator-listed names, `actor` reads `delegated` under a delegation, `invoker` is none unless `invoker_grant`; a host with no identity key fails the invocation with `internal` and refuses the frame's later writes, publishes and composes, and `block_on` returns `None` (ADR-0173 D9) |
@@ -108,9 +104,7 @@ RFC 9457 problem (`not-found` → 404; an unrecognized code → 422).
 means "call again from here" even when fewer than `limit` rows came back (the query caps the
 candidates it scans per call); only `next == None` means the collection is exhausted.
 
-**Default-vs-override:** a native verb is a *default* an uploaded verb at the same
-`(object, verb)` key shadows; a more-specific upload also outranks a native at a less
-specific pattern. Un-deploy the upload and the native re-appears. At the native's exact key a replacement must also pass the native's own `write` policy; an anonymous-owned native (`Policy::default_for("anonymous")`) admits no signed-in user on an authenticated host, so users override it at a more specific route on an object they own.
+**Default-vs-override:** no upload can write a native's own `(object, verb)` key: `POST /v1/modules`, `PUT …/code`, `DELETE …/code`, `PUT …/policy`, `PUT …/props` and `POST …/rollback` there are `403`, whatever the native's policy. A record stored at a native's own key before the native was registered is dormant: never resolved, listed or served, and live again if the host stops registering the native. An upload at a more specific pattern (deeper, or the same depth with a literal where the native has `{id}`, same verb name) outranks the native on the paths it matches, but is refused `403` unless the native is registered with `.shadow(Shadow::Allow)`. Un-deploy an admitted upload and the native re-appears. A stored definition at a more specific route that already wins when the host starts keeps winning and can be removed, not replaced. List the verb names an application relies on before registering a native verb under one with the default.
 
 ## Custom routes
 
@@ -132,9 +126,9 @@ RouteError::new(status: u16, detail: impl Into<String>)         // -> applicatio
 `&Principal`** — so the route chooses the identity it acts as. `Principal::anonymous` is the
 public default. The fallible methods (`object_put`, `object_put_blob`, `object_get_blob`, `invoke`) return the public `InvocationError` (`code`, `message`), and `query_objects` returns `PageTokenError`. A federation route verifies its own signatures and picks the principal. The principal passed pays: `invoke` and `object_put` count against its call quota, and `object_put_blob` counts one call. Its stored bytes are charged by the store to the row's `$owner`, not to the passed principal, against the storage cap as on the data plane (ADR-0152), with no exemption for a route acting for the host. Pass `rc.caller()` (the host-verified caller) to charge the request's caller. A lifetime calls or fuel cap (the default) and a storage cap are not retryable: send no `Retry-After`; a windowed cap resets in the seconds its `quota` message names.
 
-A `(path, method)` collision with a built-in route panics at startup. On a default
-`HostBuilder` the 20 built-in-site paths (`GET /`, `/index.html`, …) are NOT built-in — they
-collide only when `with_builtin_site()` is also called.
+A `(path, method)` collision with a built-in route panics at startup. The host serves no website
+(ADR-0194), so `GET /` and every path outside the protocol's prefixes are free for an embedder; an
+unrouted path answers the host's one 404.
 
 ## Enablers (mostly ADR-0053)
 
@@ -145,7 +139,9 @@ collide only when `with_builtin_site()` is also called.
   canonical pattern is a read-time transform (`avatar:get` reads bytes, transforms, returns
   new bytes — no second stored copy, no write capability).
 - **Representation negotiation** — one object, many representations; inspect `accept()` and
-  `set_content_type(...)` per invocation (HTML vs `application/activity+json` vs JSON:API).
+  `set_content_type(...)` per invocation (HTML vs `application/activity+json` vs JSON:API). A
+  type the host cannot send as written (a non-ASCII parameter) is served as
+  `application/octet-stream`, as an attachment.
 - **Run-as-caller** — every capability is evaluated against the caller's principal; a
   platform verb that must act with its *owner's* authority opts in with `runs_as_owner`
   (setuid-style, ADR-0044).

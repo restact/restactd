@@ -40,11 +40,8 @@ pub(crate) fn node(url: &str) -> Arc<dyn Store> {
 pub(crate) async fn with_scratch(what: &str, body: impl FnOnce(String)) {
     let Some(base) = url(what) else { return };
     let _scope = super::test_support::scope_for(3, super::test_support::MAX_EXTRA_LOCKERS);
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let db = format!("idk{}x{nanos}x{}", std::process::id(), SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     let mut admin = super::test_support::raw_connect(&base).await.expect("admin connection");
-    admin.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {db}")))).await.expect("create scratch database");
+    let db = super::test_support::create_scratch_database(&mut admin, "idk").await.expect("create scratch database");
     let scratch = url_with_db(&base, &db);
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(scratch)));
     let _ = admin.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP DATABASE {db} WITH (FORCE)")))).await;

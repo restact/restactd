@@ -33,7 +33,7 @@ fn restactd_proposals() -> BTreeMap<String, bool> {
 fn the_engine_object_holds_every_setting_the_plan_lists() {
     let j = json();
     let e = &j["engine"];
-    assert_eq!(j["wasmtime"], "50.0.3");
+    assert_eq!(j["wasmtime"], "51.0.1");
     assert_eq!(e["target"], "pulley32");
     assert_eq!(e["consume_fuel"], true);
     assert_eq!(e["epoch_interruption"], false);

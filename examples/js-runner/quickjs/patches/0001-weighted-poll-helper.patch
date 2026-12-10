@@ -17,10 +17,10 @@ License: MIT
  1 file changed, 43 insertions(+)
 
 diff --git a/quickjs.c b/quickjs.c
-index 508a3ca..92c10a3 100644
+index 9a893f4..f05ea13 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -8667,6 +8667,49 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
+@@ -8918,6 +8918,49 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
      }
  }
  
@@ -70,3 +70,5 @@ index 508a3ca..92c10a3 100644
  /* return -1 (exception) or true/false */
  static int JS_SetPrototypeInternal(JSContext *ctx, JSValueConst obj,
                                     JSValueConst proto_val, bool throw_flag)
+-- 
+2.56.1

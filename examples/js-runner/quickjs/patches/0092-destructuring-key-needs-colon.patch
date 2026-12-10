@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Preston <johnprestonmail@gmail.com>
+Date: Thu, 12 Nov 2026 21:08:37 +0400
+Subject: [PATCH] Require ':' after a property name in a destructuring pattern
+
+js_parse_property_name returns an identifier-type key for string, numeric, computed and reserved-word keys without
+looking at the next token, and the destructuring parser then skipped whatever token stood where the colon belongs, so
+`var {"a" + x} = o` or `var {0 ...x} = o` parsed. The pattern parser's look-ahead scan counts brackets and notes a
+rest element, and a swallowed bracket or `...` makes the scan and the parse disagree; a rest element the scan had not
+announced threw the InternalError "unexpected ellipsis token", which a script cannot catch, so one bad pattern in an
+eval ended the call. The colon is now required and the remaining mismatch is the SyntaxError the same function already
+uses. The fork's test file is not taken. quickjs-ng master (a36054a06) does not have this fix.
+
+Backported from TelegramMessenger/quickjs 2e52302 (quickjs-ng#1917).
+Upstream: https://github.com/TelegramMessenger/quickjs/commit/2e52302650900d243010c26b2e62434c370e7de5
+License: MIT
+---
+ quickjs.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/quickjs.c b/quickjs.c
+index 88288ad..cd8df0e 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -28513,7 +28513,7 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
+             int prop_type;
+             if (s->token.val == TOK_ELLIPSIS) {
+                 if (!has_ellipsis) {
+-                    JS_ThrowInternalError(s->ctx, "unexpected ellipsis token");
++                    js_parse_error(s, "too complicated destructuring expression");
+                     return -1;
+                 }
+                 if (next_token(s))
+@@ -28552,7 +28552,7 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
+             label_lvalue = -1;
+             depth_lvalue = 0;
+             if (prop_type == PROP_TYPE_IDENT) {
+-                if (next_token(s))
++                if (js_parse_expect(s, ':'))
+                     goto prop_error;
+                 if ((s->token.val == '[' || s->token.val == '{')
+                     &&  ((tok1 = js_parse_skip_parens_token(s, &skip_bits, false)) == ',' ||
+-- 
+2.56.1

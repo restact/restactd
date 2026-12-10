@@ -28,6 +28,8 @@
 mod bound_port;
 #[path = "common/private_tempdir.rs"]
 mod private_tempdir;
+#[path = "common/shared_compile_cache.rs"]
+mod shared_compile_cache;
 
 use sha2::{Digest, Sha256};
 use std::io::Read;
@@ -96,6 +98,8 @@ impl Prefix {
     fn new(share: bool, js: Option<&Path>, py: Option<&Path>) -> Self {
         // Under the target dir, the binary's own filesystem: a hard link there is free, whereas a
         // copy of the debug binary per test fills a tmpfs /tmp.
+        // Cargo creates it only when it compiles the test; something may have cleared it since.
+        std::fs::create_dir_all(env!("CARGO_TARGET_TMPDIR")).expect("create CARGO_TARGET_TMPDIR");
         let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("prefix tempdir");
         let bin = root.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
@@ -146,12 +150,7 @@ const SCRUBBED: &[&str] = &[
     "RESTACT_PY_RUNNER_WASM",
     "RESTACT_JS_RUNNER_SHA",
     "RESTACT_PY_RUNNER_SHA",
-    "RESTACT_DEMO_WASM",
-    "RESTACT_SITE_DIR",
-    "RESTACT_DOCS_DIR",
-    "RESTACT_RENDER_WASM",
-    "RESTACT_RENDER_PDF_WASM",
-    "RESTACT_EXAMPLES",
+    "RESTACT_SEED_DIRS",
     "RESTACT_DATA_DIR",
     "RESTACT_DATABASE_URL",
     "RESTACT_ISOLATION",
@@ -161,10 +160,12 @@ const SCRUBBED: &[&str] = &[
     "RESTACT_LOG_FORMAT",
     "RESTACT_ACCESS_LOG",
     "RESTACT_COMPILE_CACHE_DIR",
-    "RESTACT_BUILTIN_SITE",
     "OTEL_EXPORTER_OTLP_ENDPOINT",
     "OTEL_SDK_DISABLED",
 ];
+
+/// The wall clock `deploy_source` asks for, and the host ceiling `Host::start` raises to match.
+const VERB_WALL_MS: u64 = 120_000;
 
 fn http() -> ureq::Agent {
     ureq::Agent::config_builder().http_status_as_error(false).proxy(None).build().into()
@@ -208,13 +209,24 @@ impl Host {
             .env("RESTACT_BIND", "127.0.0.1:0")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            // These cases check which runner is served, not latency, and sibling tests can starve the
+            // CI pod's CPU: the verb wall gets room, with the worker kill and request deadline above it.
+            .env("RESTACT_MAX_VERB_WALL_MS", VERB_WALL_MS.to_string())
+            .env("RESTACT_WORKER_TIMEOUT_MS", (VERB_WALL_MS + 30_000).to_string())
+            .env("RESTACT_REQUEST_TIMEOUT_MS", (VERB_WALL_MS + 50_000).to_string());
         for k in SCRUBBED {
             cmd.env_remove(k);
         }
         for (k, v) in env {
             cmd.env(k, v);
         }
+        // Held until the host is healthy, so a cold runner compile is not repeated by every host booted at once.
+        let runners: Vec<_> = [("javascript", js_runner_path()), ("python", py_runner_path())]
+            .into_iter()
+            .filter_map(|(tier, p)| p.map(|p| (tier, p)))
+            .collect();
+        let warm = shared_compile_cache::first_compile_lock(&cmd, &runners);
         let mut child = cmd.spawn().expect("spawn restactd");
         let stdout = drain(child.stdout.take().unwrap());
         let stderr = drain(child.stderr.take().unwrap());
@@ -230,6 +242,7 @@ impl Host {
             assert!(Instant::now() < deadline, "restactd never became healthy; stderr:\n{}", text(&stderr));
             std::thread::sleep(Duration::from_millis(20));
         }
+        warm.warmed(&text(&stdout));
         Host { child, base, stdout, stderr }
     }
 
@@ -269,7 +282,7 @@ impl Host {
 
     fn deploy_source(&self, route: &str, kind: &str, media: &str, src: &str) -> u16 {
         let url = format!(
-            "{}/v1/modules?verb={}&kind={kind}&lang={media}&wall_ms=30000",
+            "{}/v1/modules?verb={}&kind={kind}&lang={media}&wall_ms={VERB_WALL_MS}",
             self.base,
             route.replace('{', "%7B").replace('}', "%7D"),
         );
@@ -707,80 +720,84 @@ explicit_withdraw_rows! {
     r1_py_off_withdraws_the_stored_runner_under_process_isolation: py_runner_path, "RESTACT_REQUIRE_PY", "Python", "RESTACT_PY_RUNNER_WASM", PY, "python", PY_VERB, "py:", Bad::Off, Some("process");
 }
 
-// ---- case 13: installed mode does not seed from the cwd ----------------------------------------
+// ---- case 13: no layout seeds from the cwd on its own ------------------------------------------
 
 const HELLO_JS: &str = r#"function invoke(i){ return "hello from the cwd"; }"#;
 
-fn plant_site_examples(cwd: &Path) {
-    let dir = cwd.join("site/examples");
+/// An `examples` bundle in the cwd: `hello:greet` from `hello.js`.
+fn plant_examples_bundle(cwd: &Path) {
+    let dir = cwd.join("examples");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("hello.js"), HELLO_JS).unwrap();
+    std::fs::write(
+        dir.join("restact-seed.json"),
+        r#"{"restact_seed":1,"entries":[{"verb":"hello:greet","kind":"function","module":"hello.js","compose":"deny","object":"allow","event":"allow","llm":"allow","optional":true}]}"#,
+    )
+    .unwrap();
 }
 
 #[test]
 fn case13_installed_mode_does_not_deploy_example_verbs_found_in_the_cwd() {
-    // RESTACT_EXAMPLES=1 is the opt-in to example content (ADR-0132). The runner is named
-    // explicitly so the cwd's `site/examples` is the only thing that differs from the control.
+    // Unset RESTACT_SEED_DIRS seeds nothing in every layout (ADR-0193 D1). The runner is named
+    // explicitly so the cwd's `examples` bundle is the only thing that differs from the controls.
     let js = require_runner!(js_runner_path, "RESTACT_REQUIRE_JS", "JavaScript");
     let prefix = Prefix::new(true, Some(&js), None);
     let cwd = new_cwd();
-    plant_site_examples(cwd.path());
+    plant_examples_bundle(cwd.path());
     let runner = prefix.share().join("runners/js_runner.wasm");
-    let host = Host::start(
-        &prefix.exe(),
-        cwd.path(),
-        &[("RESTACT_EXAMPLES", "1"), ("RESTACT_JS_RUNNER_WASM", runner.to_str().unwrap())],
-    );
+    let host = Host::start(&prefix.exe(), cwd.path(), &[("RESTACT_JS_RUNNER_WASM", runner.to_str().unwrap())]);
     assert!(host.languages().iter().any(|l| l == JS), "the tier is on, so the 404 is not for want of a runner");
     let (code, body) = host.get("/v1/hello:greet");
-    assert_eq!(code, 404, "an installed binary never seeds from its working directory; body: {body}");
-    assert!(!host.stdout_text().contains("bootstrapped JavaScript examples"), "{}", host.stdout_text());
+    assert_eq!(code, 404, "no layout seeds from its working directory; body: {body}");
+    assert!(!host.stdout_text().contains("seed: "), "{}", host.stdout_text());
     assert!(host.line("layout:").starts_with("layout: installed ("), "{}", host.stdout_text());
 }
 
 #[test]
-fn case13_an_explicit_site_dir_does_deploy_in_installed_mode() {
+fn case13_an_explicit_seed_dir_does_deploy_in_installed_mode() {
     let js = require_runner!(js_runner_path, "RESTACT_REQUIRE_JS", "JavaScript");
     let prefix = Prefix::new(true, Some(&js), None);
     let cwd = new_cwd();
-    plant_site_examples(cwd.path());
-    let site = cwd.path().join("site");
+    plant_examples_bundle(cwd.path());
+    let bundle = cwd.path().join("examples");
     let runner = prefix.share().join("runners/js_runner.wasm");
     let host = Host::start(
         &prefix.exe(),
         cwd.path(),
-        &[
-            ("RESTACT_EXAMPLES", "1"),
-            ("RESTACT_SITE_DIR", site.to_str().unwrap()),
-            ("RESTACT_JS_RUNNER_WASM", runner.to_str().unwrap()),
-        ],
+        &[("RESTACT_SEED_DIRS", bundle.to_str().unwrap()), ("RESTACT_JS_RUNNER_WASM", runner.to_str().unwrap())],
     );
     let (code, body) = host.get("/v1/hello:greet");
     assert_eq!((code, body.contains("hello from the cwd")), (200, true), "stderr:\n{}", host.stderr_text());
+    assert!(host.stdout_text().lines().any(|l| l.starts_with("seed: ")), "{}", host.stdout_text());
 }
 
 #[test]
-fn case13_control_checkout_mode_still_seeds_from_the_cwd() {
+fn case13_control_checkout_mode_seeds_nothing_unset_and_resolves_a_relative_dir_against_the_cwd() {
     let js = require_runner!(js_runner_path, "RESTACT_REQUIRE_JS", "JavaScript");
     let prefix = Prefix::new(false, None, None);
     let cwd = new_cwd();
-    plant_site_examples(cwd.path());
-    let host = Host::start(
+    plant_examples_bundle(cwd.path());
+    let unset = Host::start(&prefix.exe(), cwd.path(), &[("RESTACT_JS_RUNNER_WASM", js.to_str().unwrap())]);
+    let (code, _) = unset.get("/v1/hello:greet");
+    assert_eq!(code, 404, "checkout mode no longer seeds from the cwd on its own; stderr:\n{}", unset.stderr_text());
+    drop(unset);
+    let rel = Host::start(
         &prefix.exe(),
         cwd.path(),
-        &[("RESTACT_EXAMPLES", "1"), ("RESTACT_JS_RUNNER_WASM", js.to_str().unwrap())],
+        &[("RESTACT_SEED_DIRS", "examples"), ("RESTACT_JS_RUNNER_WASM", js.to_str().unwrap())],
     );
-    let (code, _) = host.get("/v1/hello:greet");
-    assert_eq!(code, 200, "checkout mode is unchanged; stderr:\n{}", host.stderr_text());
-    assert!(host.line("layout:").starts_with("layout: checkout ("), "{}", host.stdout_text());
+    let (code, _) = rel.get("/v1/hello:greet");
+    assert_eq!(code, 200, "a relative seed dir resolves against the working directory; stderr:\n{}", rel.stderr_text());
+    assert!(rel.line("layout:").starts_with("layout: checkout ("), "{}", rel.stdout_text());
 }
 
 // ---- audit parity (release cut T1 delta): `restactd audit ancestry` reads the same seeds --------------
 
 const AUDIT_SECRET: &str = "install-layout-485-secret-0123456789abcdef";
 
-fn repo_site() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../site")
+/// The repository's examples bundle: its manifest and the playground scripts it names.
+fn repo_examples() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../examples")
 }
 
 /// Run `exe args` as a one-shot in `cwd`, with the scrubbed environment plus `env`.
@@ -802,22 +819,21 @@ fn run_once(exe: &Path, cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> (i32
     )
 }
 
-/// An installed host seeds the example verbs from an EXPLICIT site dir on an HS256 store, and alice
-/// writes `counters/alice1` below the anonymous `counters` backing object bootstrap created.
+/// An installed host seeds the example verbs from an EXPLICIT seed dir on an HS256 store, and alice
+/// writes `counters/alice1` below the anonymous `counters` backing object the seed created.
 fn seed_counters_claim_installed(prefix: &Prefix, data: &Path) {
     let cwd = new_cwd();
-    let site = repo_site();
+    let examples = repo_examples();
     let runner = prefix.share().join("runners/js_runner.wasm");
     let env = [
         ("RESTACT_JWT_SECRET", AUDIT_SECRET),
-        ("RESTACT_EXAMPLES", "1"),
-        ("RESTACT_SITE_DIR", site.to_str().unwrap()),
+        ("RESTACT_SEED_DIRS", examples.to_str().unwrap()),
         ("RESTACT_DATA_DIR", data.to_str().unwrap()),
         // Named explicitly: this helper seeds; the lookup is not what the audit cases test.
         ("RESTACT_JS_RUNNER_WASM", runner.to_str().unwrap()),
     ];
     let host = Host::start(&prefix.exe(), cwd.path(), &env);
-    assert!(host.stdout_text().contains("bootstrapped JavaScript examples"), "control: seeded\n{}", host.stdout_text());
+    assert!(host.stdout_text().lines().any(|l| l.starts_with("seed: ")), "control: seeded\n{}", host.stdout_text());
     let (code, token, err) = run_once(&prefix.exe(), cwd.path(), &["token", "mint", "--sub", "alice", "--ttl", "10m"], &[("RESTACT_JWT_SECRET", AUDIT_SECRET)]);
     assert_eq!(code, 0, "token mint: {err}");
     let status = status_of(
@@ -837,13 +853,12 @@ fn audit_installed_mode_classifies_the_same_seeds_as_the_server() {
     let data = private_tempdir::private_tempdir();
     seed_counters_claim_installed(&prefix, data.path());
 
-    let site = repo_site();
+    let examples = repo_examples();
     let cwd = new_cwd();
-    // The audit given the server's own explicit site dir recognizes the claim as bootstrap's.
+    // The audit given the server's own seed dirs recognizes the claim as a seed's.
     let same = [
         ("RESTACT_JWT_SECRET", AUDIT_SECRET),
-        ("RESTACT_EXAMPLES", "1"),
-        ("RESTACT_SITE_DIR", site.to_str().unwrap()),
+        ("RESTACT_SEED_DIRS", examples.to_str().unwrap()),
         ("RESTACT_DATA_DIR", data.path().to_str().unwrap()),
     ];
     let (code, out, err) = run_once(&prefix.exe(), cwd.path(), &["audit", "ancestry"], &same);
@@ -852,36 +867,32 @@ fn audit_installed_mode_classifies_the_same_seeds_as_the_server() {
 
 #[test]
 fn audit_installed_mode_never_takes_seeds_from_the_cwd() {
-    // The server in installed mode seeds nothing from `site/examples` in its cwd (case 13), so the
-    // audit must not recognize them either: otherwise it would call a stranger's file "bootstrap".
+    // No host seeds from `examples` in its cwd on its own (case 13), so the audit must not recognize
+    // them either: otherwise it would call a stranger's file "bootstrap".
     let js = require_runner!(js_runner_path, "RESTACT_REQUIRE_JS", "JavaScript");
     let prefix = Prefix::new(true, Some(&js), None);
     let data = private_tempdir::private_tempdir();
     seed_counters_claim_installed(&prefix, data.path());
 
-    // A cwd that DOES hold byte-identical example sources at the checkout-default location.
+    // A cwd that DOES hold byte-identical example sources and manifest at the checkout's own bundle location (`examples/`).
     let cwd = new_cwd();
-    let dst = cwd.path().join("site");
-    std::fs::create_dir_all(&dst).unwrap();
-    let src = repo_site().join("examples");
-    std::fs::create_dir_all(dst.join("examples")).unwrap();
-    for e in std::fs::read_dir(&src).unwrap() {
+    let dst = cwd.path().join("examples");
+    let scripts = dst.join("playground/examples");
+    std::fs::create_dir_all(&scripts).unwrap();
+    std::fs::copy(repo_examples().join("restact-seed.json"), dst.join("restact-seed.json")).unwrap();
+    for e in std::fs::read_dir(repo_examples().join("playground/examples")).unwrap() {
         let e = e.unwrap();
         if e.file_type().unwrap().is_file() {
-            std::fs::copy(e.path(), dst.join("examples").join(e.file_name())).unwrap();
+            std::fs::copy(e.path(), scripts.join(e.file_name())).unwrap();
         }
     }
-    let env = [
-        ("RESTACT_JWT_SECRET", AUDIT_SECRET),
-        ("RESTACT_EXAMPLES", "1"),
-        ("RESTACT_DATA_DIR", data.path().to_str().unwrap()),
-    ];
+    let env = [("RESTACT_JWT_SECRET", AUDIT_SECRET), ("RESTACT_DATA_DIR", data.path().to_str().unwrap())];
     let (code, out, err) = run_once(&prefix.exe(), cwd.path(), &["audit", "ancestry"], &env);
-    assert_eq!(code, 3, "installed mode seeds nothing from the cwd, so the claim is counted\n{out}\n{err}");
+    assert_eq!(code, 3, "nothing is seeded from the cwd, so the claim is counted\n{out}\n{err}");
     assert!(!out.contains("host-bootstrap"), "nothing is classed host-bootstrap\n{out}");
 
-    // Control: the same cwd and env in the checkout layout (no share dir) matches, as today.
+    // The checkout layout reads no cwd default either.
     let checkout = Prefix::new(false, None, None);
     let (code, out, err) = run_once(&checkout.exe(), cwd.path(), &["audit", "ancestry"], &env);
-    assert_eq!(code, 0, "checkout mode reads the cwd default, as before\n{out}\n{err}");
+    assert_eq!(code, 3, "checkout mode seeds and recognises nothing from the cwd\n{out}\n{err}");
 }

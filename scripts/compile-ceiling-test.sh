@@ -28,7 +28,8 @@
 #               a rollback with the cache off wait without holding the verb key (in-process only: isolation needs the cache)
 #   reset       POST /admin/reset takes a priority slot before it wipes: it answers only after the running compile
 #               ends, never runs a compile beside it, wipes nothing while it waits, and brings the runners back; at the
-#               defaults (cache off, examples on, in-process only) it answers 200 and every built-in answers; the request
+#               defaults (cache off, examples on, in-process only) it answers 200 and every built-in answers, also under a
+#               100 ms RESTACT_SOURCE_VALIDATE_WALL_MS (the examples are trusted, the window guards uploads); the request
 #               timeout does not cut it; with no slot in one backstop it answers 503 and changes nothing
 #   charge      the charge and contention rows again on PostgreSQL, where the debit is a database write. Only
 #               RESTACT_DATABASE_URL names the database, and only this leg passes it to a host; scripts/postgres-test.sh
@@ -124,11 +125,11 @@ start_host() {
   local a=(); [ "${AUTH:-0}" = 1 ] && a=(RESTACT_JWT_SECRET="$SECRET")
   local i=(); [ -n "${ISO:-}" ] && i=(RESTACT_ISOLATION=process)
   local rt=() f2
-  for f2 in "RESTACT_JS_RUNNER_WASM=$JS_RUNNER" "RESTACT_PY_RUNNER_WASM=$PY_RUNNER" "RESTACT_DEMO_WASM=$DEMO"; do
+  for f2 in "RESTACT_JS_RUNNER_WASM=$JS_RUNNER" "RESTACT_PY_RUNNER_WASM=$PY_RUNNER"; do
     [ -f "$ROOT/${f2#*=}" ] && rt+=("${f2%%=*}=$ROOT/${f2#*=}")
   done
   local db=(); [ "${PGLEG:-}" = 1 ] && db=(RESTACT_DATABASE_URL="$PG_URL")
-  ( cd "$RUN_DIR/cwd" && exec env RESTACT_DATA_DIR="$DATA" RESTACT_COMPILE_CACHE_DIR="$CACHE" "${rt[@]}" RESTACT_EXAMPLES=0 RESTACT_OBJECT_BINDING=implicit \
+  ( cd "$RUN_DIR/cwd" && exec env RESTACT_DATA_DIR="$DATA" RESTACT_COMPILE_CACHE_DIR="$CACHE" "${rt[@]}" RESTACT_SEED_DIRS= RESTACT_OBJECT_BINDING=implicit \
       RESTACT_MAX_WASM_INFLIGHT=64 "${a[@]}" "${i[@]}" "${db[@]}" "$@" "$BIN" ) >"$LOG" 2>&1 &
   HOST=$!
   local n
@@ -160,8 +161,8 @@ entry_of() { # entry_of <file>: the cache entry for exactly these bytes, if any
 }
 vmhwm_kib() { awk '/^VmHWM:/ {print $2}' "/proc/$HOST/status"; }
 no_child_within() { # no_child_within <seconds>
-  local end=$(( $(date +%s) + $1 ))
-  while [ "$(children)" -gt 0 ] && [ "$(date +%s)" -lt "$end" ]; do sleep 0.1; done
+  local end=$(( $(mono_s) + $1 ))
+  while [ "$(children)" -gt 0 ] && [ "$(mono_s)" -lt "$end" ]; do sleep 0.1; done
   [ "$(children)" -eq 0 ]
 }
 # sample_children <file>: background sampler of the host's child count every 50 ms; writes the peak to <file>.
@@ -561,12 +562,41 @@ property_nocache_rows() {
 }
 
 # --------------------------------------------------------------------------- the reset, more rows
+# seed_bundle: a temporary examples bundle (the demo, the $ALT renderer, the six playground scripts) whose
+# directories are named by RESTACT_SEED_DIRS; the host runs from $RUN_DIR/cwd, so only absolute directories reach it.
+# Copies, not links: a seed file may not leave its directory (ADR-0193).
+seed_bundle() {
+  SB="$RUN_DIR/seed"; rm -rf "$SB"; mkdir -p "$SB/examples/demo/target/wasm32-wasip1/release" "$SB/examples/render-html/target/wasm32-wasip1/release"
+  cp "$ROOT/$DEMO" "$SB/examples/demo/target/wasm32-wasip1/release/demo.wasm"
+  cp "$ROOT/$ALT" "$SB/examples/render-html/target/wasm32-wasip1/release/render_html.wasm"
+  cp "$ROOT/examples/restact-seed.json" "$SB/examples/"
+  mkdir -p "$SB/examples/playground"
+  cp -R "$ROOT/examples/playground/examples" "$SB/examples/playground/examples"
+}
+
 # reset_smoke <label>: every built-in of the examples host answers its call.
 reset_smoke() {
   local a=(-H "Authorization: Bearer $(mint alice)") out
+  local code
   out=$(curl -gs --max-time 10 "${a[@]}" -X POST --data-binary 'count w x y z' "$B/v1/demo:run"); [ "$out" = 4 ] && ok "$1: demo:run answers its call" || bad "$1: demo:run answered '$out'"
-  [ "$(curl -gs -o /dev/null -w '%{http_code}' --max-time 10 "${a[@]}" "$B/v1/hello:greet")" = 200 ] && ok "$1: the JS example answers" || bad "$1: hello:greet did not answer 200"
-  [ "$(curl -gs -o /dev/null -w '%{http_code}' --max-time 10 "${a[@]}" "$B/v1/hello-py:greet")" = 200 ] && ok "$1: the Python example answers" || bad "$1: hello-py:greet did not answer 200"
+  # The status and a body head name what a missing example answered (404 is an undeployed verb).
+  code=$(curl -gs -o "$RUN_DIR/smoke.body" -w '%{http_code}' --max-time 10 "${a[@]}" "$B/v1/hello:greet")
+  [ "$code" = 200 ] && ok "$1: the JS example answers" || bad "$1: hello:greet did not answer 200 (got $code: $(head -c 200 "$RUN_DIR/smoke.body"))"
+  code=$(curl -gs -o "$RUN_DIR/smoke.body" -w '%{http_code}' --max-time 10 "${a[@]}" "$B/v1/hello-py:greet")
+  [ "$code" = 200 ] && ok "$1: the Python example answers" || bad "$1: hello-py:greet did not answer 200 (got $code: $(head -c 200 "$RUN_DIR/smoke.body"))"
+}
+
+# The examples are trusted files, so a validation window far below a slow node's compile time (the floor, 100 ms) must
+# not leave one undeployed at boot or after a reset.
+reset_tight_window_row() {
+  [ -n "${ISO:-}" ] && return 0
+  say "reset: built-in examples under a 100 ms source-validation window"
+  AUTH=1; local r; seed_bundle
+  start_host rw RESTACT_ADMIN_RESET=sub:ops RESTACT_SOURCE_VALIDATE_WALL_MS=100 RESTACT_COMPILE_CACHE_DIR=off RESTACT_SEED_DIRS="$SB/examples:$ROOT/docs" || { bad "tight-window host did not boot"; return; }
+  reset_smoke "tight window, before any reset"
+  r=$(req POST /admin/reset ops application/json - 300)
+  [ "${r%% *}" = 200 ] && ok "the reset under the tight window answers 200 (${r#* }s)" || bad "reset under the tight window: $r $(cat "$RUN_DIR/r.body")"
+  reset_smoke "tight window, after the reset"
 }
 
 # The defaults: the compile cache off, the examples on, neither the request timeout nor the CPU limit set. In-process
@@ -574,8 +604,8 @@ reset_smoke() {
 reset_default_rows() {
   [ -n "${ISO:-}" ] && return 0
   say "reset: at the defaults"
-  AUTH=1; local r rp
-  start_host rd RESTACT_ADMIN_RESET=sub:ops RESTACT_COMPILE_CACHE_DIR=off RESTACT_EXAMPLES=1 RESTACT_SITE_DIR="$ROOT/site" RESTACT_DOCS_DIR="$ROOT/docs" RESTACT_RENDER_WASM="$ROOT/$ALT" || { bad "defaults host did not boot"; return; }
+  AUTH=1; local r rp; seed_bundle
+  start_host rd RESTACT_ADMIN_RESET=sub:ops RESTACT_COMPILE_CACHE_DIR=off RESTACT_SEED_DIRS="$SB/examples:$ROOT/docs" || { bad "defaults host did not boot"; return; }
   reset_smoke "before any reset"
   r=$(req POST /admin/reset ops application/json - 300)
   [ "${r%% *}" = 200 ] && ok "the reset at the defaults answers 200 (${r#* }s)" || bad "reset at the defaults: $r $(cat "$RUN_DIR/r.body")"
@@ -620,8 +650,8 @@ reset_refused_row() {
   ( dep "$(shape honest 7)" rf:parked alice 120 >"$RUN_DIR/rf.dep" 2>&1 ) & dp=$!
   while [ ! -e "$pause/reached" ] && [ $t -lt 100 ]; do sleep 0.1; t=$((t+1)); done
   [ -e "$pause/reached" ] && ok "a deploy is parked in its hand-off, holding the slot" || { bad "RESTACT_TEST_COMPILE_HANDOFF_PAUSE_DIR never fired; the row proves nothing"; touch "$pause/release"; wait "$dp"; return; }
-  start=$(date +%s.%N)
-  r=$(req POST /admin/reset ops application/json - 60); dt=$(awk -v a="$start" -v b="$(date +%s.%N)" 'BEGIN{printf "%.1f", b-a}')
+  start=$(mono_ms)
+  r=$(req POST /admin/reset ops application/json - 60); dt=$(awk -v a="$start" -v b="$(mono_ms)" 'BEGIN{printf "%.1f", (b-a)/1000}')
   [ "${r%% *}" = 503 ] && ok "the reset answers 503 with no slot" || bad "reset with the slot held: $r $(cat "$RUN_DIR/r.body")"
   awk -v t="$dt" 'BEGIN{exit !(t>19 && t<30)}' && ok "after about one backstop (${dt}s)" || bad "the refused reset took ${dt}s, not about 21 s"
   grep -q 'the host is busy compiling; the reset changed nothing; run it again' "$RUN_DIR/r.body" && ok "the body carries the reset's detail" || bad "the 503 body: $(cat "$RUN_DIR/r.body")"
@@ -702,8 +732,8 @@ probe_boot() { # probe_boot <fail-kind> <override|none> -> 0 when the host boots
 probe_rows() {
   say "probe: a failed probe refuses boot; the override covers two checks"
   local t0 end
-  t0=$(date +%s); probe_boot not-enforced none && bad "not-enforced without the override booted" || {
-    [ $(( $(date +%s) - t0 )) -le 15 ] && ok "not-enforced: the host exits within 15 s" || bad "not-enforced: took too long to exit"
+  t0=$(mono_s); probe_boot not-enforced none && bad "not-enforced without the override booted" || {
+    [ $(( $(mono_s) - t0 )) -le 15 ] && ok "not-enforced: the host exits within 15 s" || bad "not-enforced: took too long to exit"
     grep -qi 'not enforced' "$LOG" && grep -q 'RESTACT_COMPILE_ALLOW_UNENFORCED' "$LOG" && ok "its output names the check and the override" || bad "output lacks the check or the override: $(tail -3 "$LOG")"
     test_host_port_in_use "$RESTACT_TEST_PORT" && bad "something listens after a refused boot" || ok "nothing listens on the port"; }
   stop_host
@@ -966,7 +996,6 @@ iso_500_row() {
 isolation_row() {
   say "isolation: the compile cache is required"
   AUTH=0; ISO=process
-  local t0; t0=$(date +%s)
   start_host iso RESTACT_COMPILE_CACHE_DIR=off && bad "isolation with the compile cache off booted" || {
     grep -q 'RESTACT_ISOLATION' "$LOG" && grep -q 'RESTACT_COMPILE_CACHE_DIR' "$LOG" && ok "refused at boot, naming RESTACT_ISOLATION and RESTACT_COMPILE_CACHE_DIR" || bad "refusal does not name both variables: $(tail -3 "$LOG")"
     test_host_port_in_use "$RESTACT_TEST_PORT" && bad "something listens after the refusal" || ok "nothing listens on the port"; }
@@ -984,7 +1013,7 @@ if [ -z "$PG_ONLY" ]; then
     want deadline && deadline_row
     want queue && queue_rows
     want property && { property_rows; property_burst_rows; property_nocache_rows; }
-    want reset && { reset_rows; reset_default_rows; reset_timeout_row; reset_refused_row; }
+    want reset && { reset_rows; reset_default_rows; reset_tight_window_row; reset_timeout_row; reset_refused_row; }
     want charge && charge_rows
     want core && core_rows
     want lazy && lazy_rows
