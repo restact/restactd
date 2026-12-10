@@ -274,7 +274,7 @@ function invoke(input) {
 |---|---|
 | Modern ECMAScript (arrow functions, destructuring, template strings, optional chaining), `JSON`, `Math`, `Date`, `Map`, `Set`, `RegExp`, `BigInt`, typed arrays, `atob`/`btoa`, `encodeURIComponent` | `fetch`, `XMLHttpRequest`, sockets, a filesystem |
 | `log`, `console.log`, `compose`, `obj`, `caller`, `publish(topic, name, data)` (events, when the verb has the event grant), `llm.complete(request)` (messages take the role `"user"` or `"assistant"`, and the host refuses any other; only when the host has an llm connector configured, and not in a function) | `setTimeout`, `require`, ES `import`, `TextEncoder`, `structuredClone` |
-| Synchronous code | Awaiting: an `async` function returns a promise, which is serialized as `{}` |
+| Synchronous code | Awaiting: `invoke` and `handle` run synchronously and the runner never runs queued promise work, so a returned promise (an `async` entry point included) or a `.then`, `await` or `queueMicrotask` continuation still queued when the entry point returns ends the call `422` `script-error`. A promise that queues nothing is fine, and a `FinalizationRegistry` cleanup callback never runs, because the runner keeps each registered target alive until the call ends (`WeakRef.deref()` stays defined, and the target counts toward the memory cap) |
 
 Every invocation runs under per-request limits, which discovery reports under `defaultCapabilities`: 200 million compute units, 2 seconds of wall-clock time and 32 MiB of memory by default. The runner also caps its own heap at 24 MiB and declares a 160 MiB linear-memory maximum, so a `mem_mb` above 160 has no further effect for a JavaScript verb.
 
@@ -289,7 +289,7 @@ Source is parsed on every invocation, out of the run fuel, so keep hot scripts s
 
 The runner installs `obj`, `caller`, `log`, `compose`, `publish`, `llm` and `console` as globals, so an editor reports them as undefined. [`sdk/js/restact.d.ts`](../../sdk/js/restact.d.ts) declares them. Copy it next to your verb and add `/// <reference path="restact.d.ts" />`, or list it in `tsconfig.json` with `checkJs` on. [`sdk/README.md`](../../sdk/README.md#editor-types-for-javascript-and-python-verbs) has the config.
 
-The file declares what the runner exposes through the host. It does not declare `atob`, `btoa`, `performance` or `queueMicrotask`, which the QuickJS engine provides (see the table above). If a verb uses one, add your own declaration.
+The file declares what the runner exposes through the host. It does not declare `atob`, `btoa` or `performance`, which the QuickJS engine provides (see the table above). If a verb uses one, add your own declaration. `queueMicrotask` exists in the engine too, but any use of it ends the call with `script-error`, since the runner never runs queued promise work.
 
 ## Next steps
 

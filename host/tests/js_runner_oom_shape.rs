@@ -142,7 +142,7 @@ fn a_lazy_builtin_that_cannot_load_for_want_of_heap_ends_memory_limit() {
             .map(|k| {
                 let src = format!("function invoke(i){{ var f='x'.repeat({k}); try {{ {builtin}; return 'loaded'; }} catch(e2) {{ log('caught'); return 'caught:' + typeof e2; }} }}");
                 let r = run(sh, &src, &Opts { fuel: 40_000_000_000, ..Opts::default() });
-                (k, refused(&r.outcome) && !r.logged("caught"), matches!(&r.outcome, Outcome::Returned(s) if s.contains("U8(108), U8(111)")))
+                (k, refused(&r.outcome) && !r.logged("caught"), !r.logged("caught") && matches!(&r.outcome, Outcome::Returned(s) if s.contains("U8(108), U8(111)") || s.contains("queued promise work")))
             })
             .collect();
         let bad: Vec<_> = seen.iter().filter(|(_, r, l)| !r && !l).collect();
