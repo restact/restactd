@@ -9839,6 +9839,7 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
 #define JS_POLL_UTF32_COMPARE_UNITS 256 /* a chunk of the comparison, about 30 fuel a character */
 #define JS_POLL_UTF32_UNITS      512 /* a chunk of the conversion, about 50 fuel a character */
 #define JS_POLL_ATOF_CHUNK      2048 /* characters of a number's text scanned or copied per poll */
+#define JS_POLL_UNITS_NATIVE_CALL  1 /* the floor of a native call: the least measured, Math.max(), costs 593 fuel */
 #define JS_POLL_HTML_ATTR_CHUNK 4096 /* characters of an HTML method's attribute value per poll */
 #define JS_POLL_FUEL_HTML_ATTR    80 /* a character of the attribute value copied: 83 measured wide, 84 narrow */
 #define JS_POLL_FUEL_ATOD_DIGIT   32 /* js_atod, a digit it only counts: 36 a leading zero measured, 56 a digit past the value */
@@ -16419,7 +16420,7 @@ static const uint16_t js_number_text_units[3][JS_NUMBER_TEXT_BINS] = {
 /* The text of a double, charged where it is made: a debit, so no function gains an exit. A whole number below 2**53 takes
    js_dtoa's integer path, which costs a little more than a conversion's fixed part; the digits of the others are charged by
    exponent. */
-static inline void js_debit_number_text(JSContext *ctx, double d, int radix, int flags, const char *buf, int len)
+static inline void js_debit_number_text(JSContext *ctx, double d, int radix, int flags, const char *buf, int len, int paid)
 {
     uint64_t a = float64_as_uint64(d);
     int be = (int)((a >> 52) & 0x7ff), fmt = flags & JS_DTOA_FORMAT_MASK;
@@ -16453,11 +16454,13 @@ static inline void js_debit_number_text(JSContext *ctx, double d, int radix, int
         }
         units = js_number_text_units[row][bin];
     }
-    js_debit_fixed_units(ctx, units);
+    /* paid: the units the call's own floor charges for it, when this text is all the call makes */
+    js_debit_fixed_units(ctx, units > paid ? units - paid : 0);
 }
 
-static JSValue js_dtoa2(JSContext *ctx,
-                        double d, int radix, int n_digits, int flags)
+/* js_dtoa2, for a builtin whose one conversion is the whole call: the native-call floor already charges paid units of it */
+static JSValue js_dtoa3(JSContext *ctx,
+                        double d, int radix, int n_digits, int flags, int paid)
 {
     char static_buf[128], *buf, *tmp_buf;
     int len, len_max;
@@ -16476,10 +16479,16 @@ static JSValue js_dtoa2(JSContext *ctx,
         buf = static_buf;
     }
     len = js_dtoa(buf, d, radix, n_digits, flags, &dtoa_mem);
-    js_debit_number_text(ctx, d, radix, flags, buf, len);
+    js_debit_number_text(ctx, d, radix, flags, buf, len, paid);
     res = js_new_string8_len(ctx, buf, len);
     js_free(ctx, tmp_buf);
     return res;
+}
+
+static JSValue js_dtoa2(JSContext *ctx,
+                        double d, int radix, int n_digits, int flags)
+{
+    return js_dtoa3(ctx, d, radix, n_digits, flags, 0);
 }
 
 static JSValue JS_ToStringInternal(JSContext *ctx, JSValueConst val,
@@ -20153,6 +20162,10 @@ static JSValue js_call_c_function(JSContext *ctx, JSValueConst func_obj,
     }
 
     rt->current_stack_frame = sf->prev_frame;
+    /* every native call is charged a unit after it returns, so a loop of calls that charge nothing of their own still uses the
+       tick up (ADR-0182, the per-native-call floor); a site a builtin charges is priced so that it and this unit stay at or under
+       the call's work. A debit: the caller's next poll fires the handler. */
+    js_interrupt_debit(ctx, JS_POLL_UNITS_NATIVE_CALL);
     return ret_val;
 }
 
@@ -49933,7 +49946,7 @@ static JSValue js_number_toString(JSContext *ctx, JSValueConst this_val,
     flags = JS_DTOA_FORMAT_FREE;
     if (base != 10)
         flags |= JS_DTOA_EXP_DISABLED;
-    return js_dtoa2(ctx, d, base, 0, flags);
+    return js_dtoa3(ctx, d, base, 0, flags, JS_POLL_UNITS_NATIVE_CALL);
  fail:
     JS_FreeValue(ctx, val);
     return JS_EXCEPTION;
@@ -49959,7 +49972,7 @@ static JSValue js_number_toFixed(JSContext *ctx, JSValueConst this_val,
         flags = JS_DTOA_FORMAT_FREE;
     else
         flags = JS_DTOA_FORMAT_FRAC;
-    return js_dtoa2(ctx, d, 10, f, flags);
+    return js_dtoa3(ctx, d, 10, f, flags, JS_POLL_UNITS_NATIVE_CALL);
 }
 
 static JSValue js_number_toExponential(JSContext *ctx, JSValueConst this_val,
@@ -49988,7 +50001,7 @@ static JSValue js_number_toExponential(JSContext *ctx, JSValueConst this_val,
         f++;
         flags = JS_DTOA_FORMAT_FIXED;
     }
-    return js_dtoa2(ctx, d, 10, f, flags | JS_DTOA_EXP_ENABLED);
+    return js_dtoa3(ctx, d, 10, f, flags | JS_DTOA_EXP_ENABLED, JS_POLL_UNITS_NATIVE_CALL);
 }
 
 static JSValue js_number_toPrecision(JSContext *ctx, JSValueConst this_val,
@@ -50013,7 +50026,7 @@ static JSValue js_number_toPrecision(JSContext *ctx, JSValueConst this_val,
     }
     if (p < 1 || p > 100)
         return JS_ThrowRangeError(ctx, "invalid number of digits");
-    return js_dtoa2(ctx, d, 10, p, JS_DTOA_FORMAT_FIXED);
+    return js_dtoa3(ctx, d, 10, p, JS_DTOA_FORMAT_FIXED, JS_POLL_UNITS_NATIVE_CALL);
 }
 
 static const JSCFunctionListEntry js_number_proto_funcs[] = {
