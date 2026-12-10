@@ -100,8 +100,8 @@ not an option: the script writes it.
 
   Two catching sites stay as they are, each for its own reason. `js_new_callsite_data` and `js_new_callsite_data2` clear only a refused
   allocation, after which the flag ends the script at the next poll. The module loader paths (`js_load_module_*`,
-  `js_dynamic_import_job`, `js_evaluate_module`, `js_inner_module_evaluation`) are unreachable: `import()` only queues a job, the runner
-  registers no loader and never runs the job queue, so a host that drains jobs or adds a loader has to review them. No other site that
+  `js_dynamic_import_job`, `js_evaluate_module`, `js_inner_module_evaluation`) are reached only through a job: the runner registers no loader, so an `import()` job rejects at once, and the runner runs the
+  job queue with the stop flags read before every job (ADR-0024), so a swallow there cannot reach a later job. A host that adds a loader has to review them. No other site that
   swallows an uncatchable error is left. The runner's backstop (8 handler calls after a trip, 4096 after an overflow) remains for a handler
   added later, and the runner's own checks below are a second line. `__absorb` is a test-only native for the cells, and `host/tests/js_runner_absorber_guard.rs` proves the shipped runner lacks it.
 

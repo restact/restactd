@@ -24,8 +24,8 @@ def invoke(input):
 
 ## HTTP verbs: `handle(input)` (feature `verb-http-handler`)
 
-Deployed with `http=true`, a script defines `handle(input)` (synchronous, never `async`) instead of
-`invoke` and returns the response; without `http=true` `handle` is never called. `invoke` and `handle` are synchronous: a returned promise or promise work still queued at the return (`.then`, `await`, `queueMicrotask`) ends the call `422` `script-error`; a `FinalizationRegistry` callback never runs, and its registered targets stay alive until the call ends.
+Deployed with `http=true`, a script defines `handle(input)` instead of
+`invoke` and returns the response; without `http=true` `handle` is never called. In JavaScript both may be `async`: queued promise work (`.then`, `await`, `queueMicrotask`) runs to completion inside the call, and an `async` entry answers its resolved value. An unhandled rejection, a job that throws, or an entry promise that never settles ends the call `422` `script-error`; an entry that throws runs no job. Jobs the top level queued run before the entry is called (a rejection from them must be handled by then, or the call fails), and jobs queued while the answer is read (`toJSON`, a getter) run before the call answers. A `FinalizationRegistry` callback runs as an ordinary job, at a time the engine chooses. Python entry points are synchronous.
 
 ```js
 function handle(input) {

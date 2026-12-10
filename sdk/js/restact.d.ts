@@ -7,7 +7,7 @@
 // The engine also provides atob, btoa and performance. They are not declared here.
 // If a verb uses one, declare it in the project, for example
 // `declare function atob(data: string): string;`.
-// queueMicrotask exists too, but any use of it ends the call with script-error: the runner never runs queued promise work.
+// queueMicrotask exists too; its callbacks run inside the call.
 //
 // Property values and verb input are strings. Pass numbers and objects through String() or
 // JSON.stringify() and read them back with Number() or JSON.parse().
@@ -39,9 +39,10 @@
 //
 // For status and headers, undefined leaves the member absent, while null, a status that is not an
 // integer and a header value that is not a string fail the call as invalid-verb-response. Only own
-// properties of the returned object count. handle and invoke run synchronously: a returned Promise, or
-// promise work still queued when they return (.then, await, queueMicrotask), fails the call as script-error,
-// so do not make them async. A FinalizationRegistry cleanup callback never runs. request and response are declared as globals below, so a
+// properties of the returned object count. handle and invoke may be async: queued promise work (.then, await,
+// queueMicrotask) runs to completion inside the call and a returned Promise answers its resolved value. An unhandled
+// rejection, a job that throws and a Promise that never settles fail the call as script-error. Jobs queued by the script's top level run before the entry is called, and jobs queued while the answer is read run before the call answers. A
+// FinalizationRegistry cleanup callback runs as an ordinary job, at a time the engine chooses. request and response are declared as globals below, so a
 // script that redeclares one at the top level shadows the runner's and TypeScript reports the clash.
 
 /** Write one line to the host log at info level. */

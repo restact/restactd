@@ -21,10 +21,10 @@ fn debug_of(s: &str) -> String {
 /// A trap, an unreachable backstop or a wrong answer all fail the cell with the outcome named.
 fn cell(body: &str) {
     let Some(sh) = shared() else { return };
-    // The verdict is logged because an async generator cell leaves a job queued, which the runner answers with its refusal.
+    // The verdict is logged as well as returned, so a cell that ends another way still names what it saw.
     let script = format!("{GC} function invoke(i){{ var bad=''; globalThis.leaked=null; {body} gc(); gc(); log('cell:' + (bad || 'ok')); return bad || 'ok'; }}");
     let r = run(sh, &script, &Opts { fuel: 40_000_000_000, ..Opts::default() });
-    let ended = matches!(&r.outcome, Outcome::Returned(s) if *s == debug_of("ok") || s.contains("queued promise work"));
+    let ended = matches!(&r.outcome, Outcome::Returned(s) if *s == debug_of("ok"));
     assert!(
         ended && r.logged("cell:ok"),
         "the verb must answer ok after the collections; a trap or another answer is the engine walking a freed frame value: {:?} {:?}",

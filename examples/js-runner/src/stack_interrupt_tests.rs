@@ -53,7 +53,7 @@ fn si_child() {
     println!("SI_RESULT={out}");
 }
 
-/// Runs `script` at the top level, then drains the promise job queue the way an embedder does (the runner never does):
+/// Runs `script` at the top level, then drains the promise job queue the way an embedder does, without the runner's stop check before each job:
 /// `jobs-error` when a job ends with an exception, `jobs-done` when the queue empties; `tripped` is the tick cap's flag.
 fn run_jobs(script: &str, heap: usize, ticks: u32) -> String {
     let (rt, tripped, _refused) = match super::new_runtime(ticks, heap) {
@@ -449,7 +449,7 @@ fn an_ordinary_error_on_each_swallowing_path_runs_its_body_once() {
 
 /// Patch 0085: an interrupt in an async-generator resume or a thenable job (the `finally` of an async generator's `return()`,
 /// the `then` of a thenable that a `for await` awaits) comes out of the job, as it does for a plain `then` handler, and the
-/// queue does not run on. The runner never runs jobs, so these cells drain the queue as an embedder does.
+/// queue does not run on. These cells drain the queue as an embedder does, without the runner's stop check before each job, so the engine's own handling is what they show.
 #[test]
 fn an_interrupt_in_an_async_generator_resume_or_a_thenable_job_ends_the_job_queue() {
     let cells = [
@@ -716,7 +716,7 @@ fn an_ordinary_error_in_a_define_or_a_close_keeps_its_answer() {
 
 /// A trip in the stack-trace hook ends the call with no script after it: the cells below leave their marks in the global
 /// `trace`, and a catch clause, a trap or a store that ran after the trip shows as text. `drain` runs the job queue afterwards,
-/// an embedder's way (the runner never does).
+/// an embedder's way (no stop check before each job, unlike the runner).
 fn nothing_ran_after_the_trip(cells: &[(&str, String)], drain: bool) {
     let bad: Vec<String> = cells
         .iter()

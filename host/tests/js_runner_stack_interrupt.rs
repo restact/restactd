@@ -102,14 +102,13 @@ fn ccfb7229_freeing_a_long_symbol_chain_does_not_overflow_the_stack() {
     let registry = "function invoke(i){ var registry = new FinalizationRegistry(function () {}); var first = Symbol('first'); var last = first; var middle; \
         for (var k = 0; k < 20000; k++) { var next = Symbol(); registry.register(last, undefined, next); if (k == 10000) middle = new WeakRef(next); last = next; next = undefined; } \
         var held = typeof middle.deref(); last = undefined; first = undefined; var v = held + ':' + typeof middle.deref(); log('value:' + v); return v; }";
-    // The runner keeps a registry's targets alive until the call ends (ADR-0024), so the registry's chain is freed with
-    // the runtime, not mid-call; the in-crate cells run the engine's own registry. The logged value is written before the return.
+    // The registry is the engine's own, so both chains are freed mid-call. The logged value is written before the return.
     let failed: Vec<String> = [("WeakMap value chain", map), ("FinalizationRegistry token chain", registry)]
         .into_iter()
         .filter_map(|(name, script)| {
             let r = call(script, Opts::default())?;
             let a = answer(&r);
-            let ok = if name == "WeakMap value chain" { a == "ok:symbol:undefined" } else { a == "ok:symbol:symbol" && r.logged("value:symbol:symbol") };
+            let ok = if name == "WeakMap value chain" { a == "ok:symbol:undefined" } else { a == "ok:symbol:undefined" && r.logged("value:symbol:undefined") };
             (!ok).then(|| format!("{name}: the call ended as {a} (fuel used {}, logs {:?})", r.fuel_used, r.logs))
         })
         .collect();
@@ -136,11 +135,9 @@ fn ccfb7229_mixed_weak_records_clear_the_key_and_keep_the_held_value() {
         map.set(key, value); map.set(value, {}); set.add(key); registry.register(key, value, value); \
         value = undefined; var before = typeof valueRef.deref(); key = undefined; \
         var v = before + ':' + typeof ref.deref() + ':' + typeof valueRef.deref(); log('value:' + v); return v; }";
-    // The runner keeps the registered key alive until the call ends (ADR-0024), so its weak reference does not clear
-    // mid-call; the in-crate cell reads the references with the engine's own registry.
     let Some(r) = call(script, Opts::default()) else { return };
     let a = answer(&r);
-    assert!(a == "ok:symbol:symbol:symbol" && r.logged("value:symbol:symbol:symbol"), "mixed records: the call ended as {a} (fuel used {}, logs {:?})", r.fuel_used, r.logs);
+    assert!(a == "ok:symbol:undefined:symbol" && r.logged("value:symbol:undefined:symbol"), "mixed records: the call ended as {a} (fuel used {}, logs {:?})", r.fuel_used, r.logs);
 }
 
 /// Sloppy code (a `with` object, a variable a direct eval declares) is reachable through the `Function` constructor.
@@ -181,7 +178,7 @@ fn c5fd1959_bounded_loops_over_the_same_branches_finish() {
 
 /// Patch 0085: an interrupt in an async-generator resume ends the call as `cpu-budget`. Without the patch the engine rejects a
 /// promise with the interrupt, the loop starts the next spin, and the runner's backstop trap ends the call instead. The
-/// runner never runs promise jobs, so the thenable-job half of the patch reaches embedders only.
+/// runner's own drain stops before each job once the call has stopped, so the thenable-job half of the patch is what protects an embedder that drains without that check.
 #[test]
 fn an_interrupt_in_an_async_generator_resume_ends_the_call_as_cpu_budget() {
     let script = "function invoke(i){ for(;;){ (async function*(){ for(;;){} })().next(); } }";

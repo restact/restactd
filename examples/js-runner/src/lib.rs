@@ -57,7 +57,9 @@ mod internal_error_tests;
 #[cfg(test)]
 mod pending_jobs_tests;
 #[cfg(test)]
-mod registry_hold_tests;
+mod promise_jobs_tests;
+#[cfg(test)]
+mod finalization_registry_tests;
 #[cfg(test)]
 mod qjs_fork_fix_tests;
 #[cfg(test)]
@@ -75,14 +77,17 @@ use bindings::rest_act::plugin::host::{log, LogLevel};
 use bindings::rest_act::plugin::{compose, event, identity, llm, object, request, response};
 use bindings::{Guest, InvocationError, Payload};
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 use std::rc::Rc;
 
-use rquickjs::function::{Args, Opt, Rest, This};
-use rquickjs::object::{Filter, Property};
+use rquickjs::function::Opt;
+use rquickjs::object::Filter;
 use rquickjs::{
     Array, ArrayBuffer, CatchResultExt, CaughtError, Context, Ctx, Exception, Function, IntoJs, Module, Object,
-    Runtime, Symbol, TypedArray, Value,
+    Persistent, Promise, Runtime, TypedArray, Value,
 };
 
 struct Component;
@@ -747,7 +752,6 @@ fn host_error_from(caught: &CaughtError) -> Option<(String, String)> {
 /// named (not elided) so the `caller.*` closures can return `'js`-branded JS
 /// values (arrays) tied to the runtime, the same shape rquickjs uses internally.
 fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
-    install_finalization_registry(ctx)?;
     let g = ctx.globals();
 
     // log(msg) and console.log(msg) → host.log.
@@ -1124,58 +1128,8 @@ fn install_test_absorber<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     ctx.globals().set("__stopped", Function::new(ctx.clone(), || stopped_now().is_some())?)
 }
 
-fn native_register_key<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Symbol<'js>> {
-    Symbol::new_global(ctx.clone(), "restactd.finalization-registry.register")
-}
-
-/// A registry cleanup callback never runs here (ADR-0024): `register` hands the engine the target next to the held value, so
-/// the target lives until the call ends and no cleanup job is queued. The wrapper captures no script value.
-fn install_finalization_registry<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
-    #[cfg(test)]
-    if engine_probe_active() {
-        return Ok(());
-    }
-    let proto: Object = ctx.globals().get::<_, Object>("FinalizationRegistry")?.get("prototype")?;
-    let native: Function = proto.get("register")?;
-    proto.prop(native_register_key(ctx)?, Property::from(native))?;
-    let register = Function::new(
-        ctx.clone(),
-        move |ctx: Ctx<'js>, this: This<Value<'js>>, args: Rest<Value<'js>>| -> rquickjs::Result<Value<'js>> {
-            let native: Option<Function> = match this.0.as_object() {
-                Some(o) => o.get(native_register_key(&ctx)?)?,
-                None => None,
-            };
-            let Some(native) = native else {
-                return Err(Exception::throw_type(&ctx, "not a FinalizationRegistry"));
-            };
-            let mut args = args.0;
-            if let Some(target) = args.first().cloned().filter(|t| t.is_object() || t.is_symbol()) {
-                while args.len() < 2 {
-                    args.push(Value::new_undefined(ctx.clone()));
-                }
-                // A held value that is the target keeps its own refusal from the engine.
-                if !target.strict_eq(&args[1]) {
-                    // Defined, not assigned, so an accessor a script put on `Array.prototype` cannot take the target.
-                    let pair = Array::new(ctx.clone())?;
-                    let data = |v: Value<'js>| Property::from(v).writable().enumerable().configurable();
-                    pair.as_object().prop(0u32, data(args[1].clone()))?;
-                    pair.as_object().prop(1u32, data(target))?;
-                    args[1] = pair.into_value();
-                }
-            }
-            let mut call = Args::new(ctx, args.len());
-            call.this(this.0)?;
-            call.push_args(args)?;
-            native.call_arg(call)
-        },
-    )?
-    .with_name("register")?
-    .with_length(2)?;
-    proto.prop("register", Property::from(register).writable().configurable())
-}
-
-// Engine-regression harnesses probe QuickJS itself through scripts that leave jobs queued and let registered targets die;
-// they run with the engine's own registry and without the pending-work refusal. Per thread, test builds only.
+// Engine-regression harnesses probe QuickJS itself through scripts that leave jobs queued and drain the queue their own way;
+// they run without the runner's drain. Per thread, test builds only.
 #[cfg(test)]
 thread_local! {
     static ENGINE_PROBE: Cell<bool> = const { Cell::new(false) };
@@ -1199,27 +1153,163 @@ impl Drop for EngineProbe {
     }
 }
 
-#[cfg(test)]
-fn engine_probe_active() -> bool {
-    ENGINE_PROBE.get()
-}
-
-/// Whether a call that ends with queued promise work is refused (always, outside engine-regression tests).
-fn refuses_pending_work() -> bool {
+/// Whether the call runs the queued promise jobs (always, outside engine-regression tests).
+fn drains_queue() -> bool {
     #[cfg(test)]
-    if engine_probe_active() {
+    if ENGINE_PROBE.get() {
         return false;
     }
     true
 }
 
-/// A call that ends with queued promise work the runner never runs (ADR-0024). The plain `script-error` code takes the
-/// host's path for a thrown error.
-fn pending_work() -> InvocationError {
-    err(
-        "script-error",
-        "invoke and handle run synchronously; this verb queued promise work the runner does not run",
-    )
+/// The promises rejected while they had no handler and still have none: what a call that ends with one fails on. Each is keyed
+/// by its object, so a handler attached later takes it off in constant time however many are listed; `order` says which was
+/// reported first. The fixed hasher keeps the runner free of the platform's random seed.
+#[derive(Default)]
+struct UnhandledList {
+    order: u64,
+    by_promise: HashMap<PromiseKey, u64, BuildHasherDefault<DefaultHasher>>,
+}
+
+/// A listed promise. Its equality is the saved object's; under test each comparison is counted, which pins the list's cost
+/// without a clock.
+#[derive(Eq)]
+struct PromiseKey(Persistent<Promise<'static>>);
+
+impl std::hash::Hash for PromiseKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+
+impl PartialEq for PromiseKey {
+    fn eq(&self, other: &Self) -> bool {
+        #[cfg(test)]
+        KEY_COMPARISONS.set(KEY_COMPARISONS.get() + 1);
+        self.0 == other.0
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static KEY_COMPARISONS: Cell<u64> = const { Cell::new(0) };
+}
+
+impl UnhandledList {
+    fn oldest(&self) -> Option<Persistent<Promise<'static>>> {
+        self.by_promise.iter().min_by_key(|(_, order)| **order).map(|(p, _)| p.0.clone())
+    }
+}
+
+type Unhandled = Rc<RefCell<UnhandledList>>;
+
+/// The host's rejection tracker: a rejection with no handler is listed, and a handler attached later takes it off again.
+fn track_rejection<'js>(ctx: &Ctx<'js>, unhandled: &Unhandled, promise: Value<'js>, handled: bool) {
+    let Some(promise) = promise.into_promise() else { return };
+    let mut list = unhandled.borrow_mut();
+    let key = PromiseKey(Persistent::save(ctx, promise));
+    if handled {
+        list.by_promise.remove(&key);
+    } else {
+        let order = list.order;
+        list.order += 1;
+        list.by_promise.insert(key, order);
+    }
+}
+
+/// The answer for an error a call ended with: an UNCAUGHT host-capability error surfaces with its original code
+/// (property-final -> 409, forbidden -> 403); a script-level throw, including a host error the script caught and
+/// replaced, is a generic script-error.
+fn failure(caught: &CaughtError) -> InvocationError {
+    match host_error_from(caught) {
+        Some((code, message)) => InvocationError { code, message },
+        None => err("script-error", caught.to_string()),
+    }
+}
+
+/// The answer for an entry-point promise that is still pending when the queue is empty. The text echoes nothing of the script.
+fn never_settled() -> InvocationError {
+    err("script-error", "the entry point returned a promise that never settled")
+}
+
+/// Run every queued promise job to completion under the call's own budget (ADR-0024). The stops are read before each job, so
+/// no job starts once the call has tripped, overflowed or been refused, whatever a builtin swallowed on the way. A job that
+/// throws ends the drain and fails the call like an uncaught throw.
+fn drain_jobs(ctx: &Ctx) -> Result<(), InvocationError> {
+    // SAFETY: `ctx` is a live context of the runtime.
+    let rt = unsafe { rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
+    loop {
+        if let Some(stop) = stopped_now() {
+            return Err(stop);
+        }
+        // Only the call's one context ever runs a job, so the context a failed job reports is not read.
+        let mut failed: *mut rquickjs::qjs::JSContext = std::ptr::null_mut();
+        // SAFETY: `rt` is the runtime of `ctx`, which holds its lock for the whole closure this runs in. A failed job leaves its
+        // exception pending on the runtime, and `from_error` takes it from there. Unlike rquickjs's own job step this does not
+        // resume a Rust panic a callback stashed; wasm32 aborts on panic, so none is stashed there.
+        match unsafe { rquickjs::qjs::JS_ExecutePendingJob(rt, &mut failed) } {
+            0 => return Ok(()),
+            1 => {}
+            _ => return Err(failure(&CaughtError::from_error(ctx, rquickjs::Error::Exception))),
+        }
+    }
+}
+
+/// The call's answer once its entry point returned `ret` normally: run the queue, then read what the entry settled to. A
+/// promise (an `async` entry, or one returned) answers its resolved value and fails like a throw when rejected; any other
+/// promise rejected with no handler when the queue is empty fails the call; an entry promise still pending then fails it too.
+fn settle<'js>(ctx: &Ctx<'js>, unhandled: &Unhandled, ret: Value<'js>) -> Result<Value<'js>, InvocationError> {
+    drain_jobs(ctx)?;
+    if let Some(stop) = stopped_now() {
+        return Err(stop);
+    }
+    let entry = ret.clone().into_promise();
+    if let Some(promise) = &entry {
+        if promise.state() == rquickjs::promise::PromiseState::Rejected {
+            // Read as the call's answer, so it is no longer unhandled.
+            track_rejection(ctx, unhandled, promise.clone().into_value(), true);
+            return Err(rejection(ctx, promise));
+        }
+    }
+    first_unhandled(ctx, unhandled)?;
+    match entry {
+        Some(promise) => match promise.result::<Value>() {
+            Some(Ok(v)) => Ok(v),
+            Some(Err(e)) => Err(failure(&CaughtError::from_error(ctx, e))),
+            None => Err(never_settled()),
+        },
+        None => Ok(ret),
+    }
+}
+
+/// Fails with the reason of the oldest promise still rejected with no handler, as a throw of it would.
+fn first_unhandled(ctx: &Ctx, unhandled: &Unhandled) -> Result<(), InvocationError> {
+    let first = unhandled.borrow().oldest();
+    match first {
+        Some(promise) => {
+            let promise = promise.restore(ctx).map_err(|e| err("script-error", e.to_string()))?;
+            Err(rejection(ctx, &promise))
+        }
+        None => Ok(()),
+    }
+}
+
+/// Run the queue dry, then fail the call if a stop landed or a rejection is still unhandled. It runs wherever script has just run
+/// with no other check after it: at the top level, and after the answer was read (a `toJSON` or a getter can queue work).
+fn quiesce(ctx: &Ctx, unhandled: &Unhandled) -> Result<(), InvocationError> {
+    drain_jobs(ctx)?;
+    if let Some(stop) = stopped_now() {
+        return Err(stop);
+    }
+    first_unhandled(ctx, unhandled)
+}
+
+/// A rejected promise's reason, as the error a throw of it would have ended the call with.
+fn rejection<'js>(ctx: &Ctx<'js>, promise: &Promise<'js>) -> InvocationError {
+    match promise.result::<Value>() {
+        Some(Err(e)) => failure(&CaughtError::from_error(ctx, e)),
+        _ => err("script-error", "a promise was rejected"),
+    }
 }
 
 /// The error for a `handle` return the runner cannot apply (ADR-0161 D16), minted here like
@@ -1247,7 +1337,7 @@ fn printable<'a>(name: &'a str, placeholder: &'a str) -> &'a str {
 /// Apply the `{status, headers, body}` a `handle` returned through the response setters and
 /// produce the body bytes. `undefined` counts as `{}`; an absent member leaves earlier setter calls
 /// in force and a returned one replaces them (ADR-0161 D16).
-fn apply_handle_return<'js>(ctx: &Ctx<'js>, ret: Value<'js>) -> Result<Vec<u8>, InvocationError> {
+fn apply_handle_return<'js>(ctx: &Ctx<'js>, ret: Value<'js>, after_read: &dyn Fn() -> Result<(), InvocationError>) -> Result<Vec<u8>, InvocationError> {
     const SHAPE: &str = "return {status, headers, body}";
     if ret.is_undefined() {
         return Ok(Vec::new());
@@ -1329,6 +1419,10 @@ fn apply_handle_return<'js>(ctx: &Ctx<'js>, ret: Value<'js>) -> Result<Vec<u8>, 
         }
     }
     let body = value_to_bytes(ctx, body);
+    // The reads above are script, and what they queued runs before anything is applied; the bytes already read stay the body.
+    if body.is_ok() {
+        after_read()?;
+    }
     if let Some(stop) = stopped_now() {
         return Err(stop);
     }
@@ -1449,12 +1543,23 @@ fn run_mode(script: &[u8], input: &[u8], max_ticks: u32, heap: usize, http: bool
     let _engine = EngineGuard::new(&ctx);
     let script = script.to_vec();
     let input = String::from_utf8_lossy(input).into_owned();
+    let unhandled: Unhandled = Rc::default();
+    if drains_queue() {
+        let list = unhandled.clone();
+        rt.set_host_promise_rejection_tracker(Some(Box::new(move |ctx, promise, _reason, handled| {
+            track_rejection(&ctx, &list, promise, handled)
+        })));
+    }
 
     let (result, overflowed, engine_refused) = ctx.with(|ctx| {
         let result = (|| -> Result<Vec<u8>, InvocationError> {
             install_globals(&ctx).map_err(|e| err("internal", e.to_string()))?;
             // Defining the entry point does not execute it; only the script's top level runs.
             ctx.eval::<(), _>(script).catch(&ctx).map_err(|e| err("script-error", e.to_string()))?;
+            // A microtask checkpoint: work the top level queued runs before the entry is called, as in any host that evaluates a script.
+            if drains_queue() {
+                quiesce(&ctx, &unhandled)?;
+            }
             // Mode 0x01 never looks for `handle`; in mode 0x03 a defined `handle` must be callable.
             let handle: Option<Function> = if http {
                 match ctx.globals().get::<_, Value>("handle").map_err(|e| err("script-error", e.to_string()))? {
@@ -1483,20 +1588,25 @@ fn run_mode(script: &[u8], input: &[u8], max_ticks: u32, heap: usize, http: bool
                     return Err(stop);
                 }
             }
-            match called {
-                // An async entry point or an explicit promise: its settled value would never be read.
-                Ok(ret) if ret.is_promise() && refuses_pending_work() => Err(pending_work()),
-                Ok(ret) if handle.is_some() => apply_handle_return(&ctx, ret),
-                Ok(ret) => value_to_bytes(&ctx, ret),
-                // An UNCAUGHT host-capability error surfaces with its original code
-                // (property-final → 409, forbidden → 403); a script-level throw — incl.
-                // a host error the script caught and replaced — is a generic script-error.
-                Err(caught) => match host_error_from(&caught) {
-                    Some((code, message)) => Err(InvocationError { code, message }),
-                    None => Err(err("script-error", caught.to_string())),
-                },
+            // A throw runs no queued job: the call already failed. A normal return runs them all before its answer is read.
+            let ret = match called {
+                Ok(ret) if drains_queue() => settle(&ctx, &unhandled, ret)?,
+                Ok(ret) => ret,
+                Err(caught) => return Err(failure(&caught)),
+            };
+            let after_read = || if drains_queue() { quiesce(&ctx, &unhandled) } else { Ok(()) };
+            if handle.is_some() {
+                apply_handle_return(&ctx, ret, &after_read)
+            } else {
+                let body = value_to_bytes(&ctx, ret);
+                if body.is_ok() {
+                    after_read()?;
+                }
+                body
             }
         })();
+        // The list holds values of this runtime, so it is emptied while the runtime is locked and alive.
+        unhandled.borrow_mut().by_promise.clear();
         (result, stack_overflowed(&ctx), heap_refused(&ctx))
     });
     // One check for every path above, in this order (`stop_answer`). A trip wins over whatever the aborted script produced, a
@@ -1507,8 +1617,6 @@ fn run_mode(script: &[u8], input: &[u8], max_ticks: u32, heap: usize, http: bool
     // read. The allocator's record names the cause; the engine's flag covers a refusal it ignored.
     match stop_answer(tripped.get(), overflowed, refused.get().or(engine_refused.then_some(heap::Cause::Cap))) {
         Some(stop) => Err(stop),
-        // The queue is read outside `ctx.with` (the runtime lock is held inside). A thrown error keeps its own answer.
-        None if result.is_ok() && refuses_pending_work() && rt.is_job_pending() => Err(pending_work()),
         None => result,
     }
 }

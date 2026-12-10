@@ -464,8 +464,8 @@ The JavaScript tier is interpreted, and a few properties follow from that design
   the body: a `Uint8Array` or `ArrayBuffer` is sent as raw bytes, a string passes through, an
   object/array is JSON-stringified, and `null`/`undefined` is an empty body. Compose results are
   decoded as UTF-8. To accept binary input, author the verb in Rust.
-- `invoke` is synchronous. A returned promise, or promise work still queued when it returns (a `.then` or `await`
-  continuation, `queueMicrotask`), ends the call `422` `script-error`. A `FinalizationRegistry` cleanup callback never runs: the runner keeps each registered target alive until the call ends (`WeakRef.deref()` stays defined, and the target counts toward the memory cap).
+- `invoke` may be `async`. Queued promise jobs (a `.then` or `await` continuation, `queueMicrotask`) run to completion inside the call,
+  and an `async` entry answers its resolved value. An unhandled rejection when the queue is empty, a job that throws, and an entry promise that never settles end the call `422` `script-error`; an entry that throws runs no job. Jobs the script's top level queued run before the entry is called, and a rejection from them must be handled by then or the call fails, and jobs queued while the answer is read (a `toJSON`, a getter) run before the call answers. A `FinalizationRegistry` cleanup callback runs as an ordinary job when the collector queued it, at a time the engine chooses.
 - A thrown error's message reaches the caller. An uncaught exception surfaces as a `script-error`
   whose message text (including any QuickJS source location) is returned in the RFC 9457
   `detail`. Don't put secrets in error messages, and treat a script's diagnostics as
@@ -663,7 +663,7 @@ the same as `{}`, so a `handle` that only calls the setters works. A verb deploy
 `handle` called, and the `request` and `response` globals exist in both modes, but only an `http=true` verb may call any of them; in a verb deployed without `http=true`, a call of `request.method()`, `request.header` or a setter ends the call `500` `trap`. The globals are `request.method()`,
 `request.header(name)`, and `response.setStatus(n)`, `setHeader(name, value)`, `setContentType(type)` (Python:
 `set_status`, `set_header`, `set_content_type`). The editor stubs are `sdk/js/restact.d.ts` and
-`sdk/python/restact.pyi`. `handle` runs synchronously: do not make it `async`. The same holds for `invoke`: a returned promise, or promise work still queued when the entry point returns (a `.then` or `await` continuation, `queueMicrotask`), ends the call `422` `script-error` with a fixed message, because the runner never runs queued promise work. Writes made before the return are kept or discarded exactly as for a thrown error.
+`sdk/python/restact.pyi`. In JavaScript `handle` and `invoke` may be `async`: queued promise jobs run to completion inside the call, and the resolved value of an `async` `handle` is checked and applied like a synchronous return. Queued work that fails the call (an unhandled rejection, a job that throws, an entry promise that never settles) ends it `422` `script-error`, and writes made before the failure are kept or discarded exactly as for a thrown error. Python entry points are synchronous.
 
 ### JavaScript example: create a note and answer `201`
 

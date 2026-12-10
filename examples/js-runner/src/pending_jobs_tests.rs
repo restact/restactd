@@ -1,157 +1,93 @@
-//! Queued promise work at the end of a call (ADR-0024). `invoke` and `handle` run synchronously: the runner never runs
-//! the job queue, so a continuation queued during the call would be dropped with its writes while the call answered
-//! success. A call that ends with a promise return or a pending job answers `script-error` instead, and no job runs.
-//! A job body that spins forever tells a run from a refusal: running it would trip the tick cap (`cpu-budget`).
+//! Queued promise work at the end of a call (ADR-0024). `invoke` and `handle` run to completion with every job they queue: a continuation
+//! that wrote something is not dropped, and a call that ends with queued work answers like any other. The cells in
+//! `promise_jobs_tests.rs` hold the stops and the re-audit; these keep the shape of the call's own answer.
+//! A job body that spins forever tells a run from a skip: running it trips the tick cap (`cpu-budget`).
 
-use super::{run_mode, InvocationError, SCRIPT_HEAP_BYTES};
+use super::promise_jobs_tests::{want_err, want_ok, Entry, Stop, ENTRIES, SPIN, SPIN_TICKS};
+use super::{MAX_INTERRUPT_TICKS, SCRIPT_HEAP_BYTES};
 
-/// Small enough that a spinning job trips fast, large enough for the one-line scripts here.
-const SPIN_TICKS: u32 = 20;
-const SPIN: &str = "function () { while (true) {} }";
-/// The one sentence every refusal carries.
+/// The sentence an earlier runner refused a queued-work call with. The runner runs that work, so no call answers it, and a cell asserts the answer never contains it.
 pub(crate) const REFUSAL: &str = "invoke and handle run synchronously; this verb queued promise work the runner does not run";
 
-#[derive(Clone, Copy)]
-enum Entry {
-    Invoke,
-    Handle,
-}
-
-const ENTRIES: [Entry; 2] = [Entry::Invoke, Entry::Handle];
-
-impl Entry {
-    fn name(self) -> &'static str {
-        match self {
-            Entry::Invoke => "invoke",
-            Entry::Handle => "handle",
-        }
-    }
-
-    /// A synchronous entry point that runs `pre` and then returns normally.
-    fn sync(self, pre: &str) -> String {
-        match self {
-            Entry::Invoke => format!("function invoke(i) {{ {pre} return 'ok'; }}"),
-            Entry::Handle => format!("function handle(i) {{ {pre} return {{ body: 'ok' }}; }}"),
-        }
-    }
-
-    /// An entry point written as `body` (a full function expression body after the signature), `async` or not.
-    fn custom(self, prefix: &str, body: &str) -> String {
-        format!("{prefix} function {}(i) {{ {body} }}", self.name())
-    }
-
-    fn run(self, script: &str, ticks: u32) -> Result<Vec<u8>, InvocationError> {
-        let http = matches!(self, Entry::Handle);
-        run_mode(script.as_bytes(), b"", ticks, SCRIPT_HEAP_BYTES, http)
-    }
-}
-
-/// Every cell must end `script-error` with the one fixed sentence; returns the sentence so a caller can compare across cells.
-fn refused(what: &str, entry: Entry, script: &str, ticks: u32) -> String {
-    match entry.run(script, ticks) {
-        Err(e) if e.code == "script-error" => {
-            assert_eq!(e.message, REFUSAL, "{what} ({}): the refusal sentence is fixed", entry.name());
-            e.message
-        }
-        other => panic!("{what} ({}): wanted script-error, got {:?}", entry.name(), other.map(|b| String::from_utf8_lossy(&b).into_owned()).map_err(|e| format!("{}: {}", e.code, e.message))),
-    }
-}
-
-fn ok_body(what: &str, entry: Entry, script: &str, ticks: u32) {
-    match entry.run(script, ticks) {
-        Ok(b) => assert_eq!(b, b"ok", "{what} ({})", entry.name()),
-        Err(e) => panic!("{what} ({}): wanted success, got {}: {}", entry.name(), e.code, e.message),
+#[test]
+fn a_queued_then_continuation_runs_and_its_answer_is_the_calls() {
+    for e in ENTRIES {
+        // The spinning body proves it ran: running it answers cpu-budget; a refusal would answer script-error.
+        want_err("then", &e.run(&e.sync(&format!("Promise.resolve().then({SPIN});")), SPIN_TICKS), "cpu-budget");
+        want_err("catch", &e.run(&e.sync(&format!("Promise.reject(new Error('x')).catch({SPIN});")), SPIN_TICKS), "cpu-budget");
+        want_ok("then (default cap)", &e.run(&e.sync("Promise.resolve(1).then(function (v) { return v; });"), MAX_INTERRUPT_TICKS), "ok");
     }
 }
 
 #[test]
-fn a_queued_then_continuation_ends_the_call_script_error_and_never_runs() {
-    let mut msgs = Vec::new();
+fn a_queued_microtask_runs_and_its_answer_is_the_calls() {
     for e in ENTRIES {
-        // The spinning body proves it never ran: running it would answer cpu-budget.
-        msgs.push(refused("then", e, &e.sync(&format!("Promise.resolve().then({SPIN});")), SPIN_TICKS));
-        msgs.push(refused("then (default cap)", e, &e.sync("Promise.resolve(1).then(function (v) { return v; });"), super::MAX_INTERRUPT_TICKS));
-        msgs.push(refused("catch", e, &e.sync(&format!("Promise.reject(new Error('x')).catch({SPIN});")), SPIN_TICKS));
-    }
-    assert!(msgs.windows(2).all(|w| w[0] == w[1]), "the refusal sentence is fixed: {msgs:?}");
-}
-
-#[test]
-fn a_queued_microtask_ends_the_call_script_error_and_never_runs() {
-    for e in ENTRIES {
-        refused("queueMicrotask", e, &e.sync(&format!("queueMicrotask({SPIN});")), SPIN_TICKS);
-        refused("queueMicrotask (default cap)", e, &e.sync("queueMicrotask(function () {});"), super::MAX_INTERRUPT_TICKS);
+        want_err("queueMicrotask", &e.run(&e.sync(&format!("queueMicrotask({SPIN});")), SPIN_TICKS), "cpu-budget");
+        want_ok("queueMicrotask (default cap)", &e.run(&e.sync("queueMicrotask(function () {});"), MAX_INTERRUPT_TICKS), "ok");
     }
 }
 
 #[test]
-fn an_async_entry_point_ends_the_call_script_error() {
+fn an_async_entry_point_runs_and_answers_its_value() {
     for e in ENTRIES {
-        refused("async, no await", e, &e.custom("async", "return 'ok';"), super::MAX_INTERRUPT_TICKS);
-        refused("async, await", e, &e.custom("async", "await null; return 'ok';"), super::MAX_INTERRUPT_TICKS);
-        // The code after the await is a job: spinning there must not run.
-        refused("async, spin after await", e, &e.custom("async", "await null; while (true) {}"), SPIN_TICKS);
+        want_ok("async, no await", &e.run(&e.custom("async", e_ret(e)), MAX_INTERRUPT_TICKS), "ok");
+        want_ok("async, await", &e.run(&e.custom("async", &format!("await null; {}", e_ret(e))), MAX_INTERRUPT_TICKS), "ok");
+        want_err("async, spin after await", &e.run(&e.custom("async", "await null; for (;;) {}"), SPIN_TICKS), "cpu-budget");
+    }
+}
+
+fn e_ret(e: Entry) -> &'static str {
+    match e {
+        Entry::Invoke => "return 'ok';",
+        Entry::Handle => "return { body: 'ok' };",
     }
 }
 
 #[test]
-fn a_returned_promise_ends_the_call_script_error() {
+fn a_returned_promise_answers_its_value_or_its_failure() {
     for e in ENTRIES {
-        // Already resolved, with no reaction queued: the return itself is the refusal.
-        refused("returned resolved promise", e, &e.custom("", "return Promise.resolve('ok');"), super::MAX_INTERRUPT_TICKS);
-        // Pending forever.
-        refused("returned pending promise", e, &e.custom("", "return new Promise(function () {});"), super::MAX_INTERRUPT_TICKS);
-        refused("returned rejected promise", e, &e.custom("", "return Promise.reject(new Error('no'));"), super::MAX_INTERRUPT_TICKS);
+        let wrap = |p: &str| match e {
+            Entry::Invoke => p.to_string(),
+            Entry::Handle => format!("{p}.then(function (b) {{ return {{ body: b }}; }})"),
+        };
+        want_ok("resolved", &e.run(&e.custom("", &format!("return {};", wrap("Promise.resolve('ok')"))), MAX_INTERRUPT_TICKS), "ok");
+        want_err("rejected", &e.run(&e.custom("", "return Promise.reject(new Error('no'));"), MAX_INTERRUPT_TICKS), "script-error");
+        want_err("pending forever", &e.run(&e.custom("", "return new Promise(function () {});"), MAX_INTERRUPT_TICKS), "script-error");
     }
 }
 
 #[test]
 fn a_plain_synchronous_verb_still_succeeds() {
     for e in ENTRIES {
-        ok_body("control", e, &e.sync(""), super::MAX_INTERRUPT_TICKS);
-        ok_body("control with loop", e, &e.sync("var s = 0; for (var k = 0; k < 100; k++) s += k;"), super::MAX_INTERRUPT_TICKS);
+        want_ok("control", &e.run(&e.sync(""), MAX_INTERRUPT_TICKS), "ok");
+        want_ok("control with loop", &e.run(&e.sync("var s = 0; for (var k = 0; k < 100; k++) s += k;"), MAX_INTERRUPT_TICKS), "ok");
     }
 }
 
 #[test]
 fn promises_that_queue_no_reaction_are_not_pending_work() {
     for e in ENTRIES {
-        ok_body("resolved promise, no then", e, &e.sync("var p = Promise.resolve(1);"), super::MAX_INTERRUPT_TICKS);
-        ok_body("never-settled promise, unreturned", e, &e.sync("var p = new Promise(function () {});"), super::MAX_INTERRUPT_TICKS);
-        // A promise settled inside the executor with nothing attached queues nothing either.
-        ok_body("executor-resolved promise, no then", e, &e.sync("var p = new Promise(function (res) { res(2); });"), super::MAX_INTERRUPT_TICKS);
+        want_ok("resolved promise, no then", &e.run(&e.sync("var p = Promise.resolve(1);"), MAX_INTERRUPT_TICKS), "ok");
+        want_ok("never-settled promise, unreturned", &e.run(&e.sync("var p = new Promise(function () {});"), MAX_INTERRUPT_TICKS), "ok");
+        want_ok("executor-resolved promise, no then", &e.run(&e.sync("var p = new Promise(function (res) { res(2); });"), MAX_INTERRUPT_TICKS), "ok");
     }
 }
 
-/// A FinalizationRegistry cleanup never makes a call fail: the runner keeps each registered target alive until the call
-/// ends, so the engine queues no cleanup job, whether the target would die by refcount or in a cycle the collector frees,
-/// which depends on allocation volume. The spinning callback proves it never ran.
+/// A target the script dropped queues its cleanup, a job like any other: a returning callback fails nothing.
 #[test]
-fn a_finalization_registry_target_dropped_during_the_call_does_not_fail_it_and_the_callback_never_runs() {
+fn a_finalization_registry_target_dropped_during_the_call_does_not_fail_it() {
     for e in ENTRIES {
-        // Dropped by refcount at the assignment.
-        let freed = format!(
-            "var reg = new FinalizationRegistry({SPIN}); var t = {{}}; reg.register(t, 'held'); t = null;"
-        );
-        ok_body("target dropped by refcount", e, &e.sync(&freed), SPIN_TICKS);
-        // In a cycle, with allocation pressure that makes the collector run inside the call.
-        let cyclic = format!(
-            "var reg = new FinalizationRegistry({SPIN}); \
-             (function () {{ var t = {{}}; t.self = t; reg.register(t, 'held'); }})(); \
-             for (var k = 0; k < 20000; k++) {{ var a = {{}}; a.self = a; }}"
-        );
-        ok_body("target in a cycle, collector forced", e, &e.sync(&cyclic), SPIN_TICKS);
+        let by_refcount = "var reg = new FinalizationRegistry(function () {}); var t = {}; reg.register(t, 'held'); t = null;";
+        want_ok("target dropped by refcount", &e.run(&e.sync(by_refcount), MAX_INTERRUPT_TICKS), "ok");
     }
 }
 
-/// The registry holds a dropped target until the call ends.
+/// A registered target the script dropped is collected during the call, as an unregistered one is: nothing holds it for the call.
 #[test]
-fn a_registered_target_the_script_dropped_is_still_alive_for_the_call() {
-    for e in ENTRIES {
-        let script = e.sync("var reg = new FinalizationRegistry(function () {}); var w; (function () { var t = {}; w = new WeakRef(t); reg.register(t, 'held'); })(); \
-            for (var k = 0; k < 2000; k++) { var a = {}; a.self = a; } if (w.deref() === undefined) throw new Error('collected');");
-        ok_body("weakref of a registered target", e, &script, super::MAX_INTERRUPT_TICKS);
-    }
+fn a_registered_target_the_script_dropped_is_collected_and_fails_nothing() {
+    let churn = "for (var k = 0; k < 2000; k++) { var a = {}; a.self = a; }";
+    let target = "var reg = new FinalizationRegistry(function () {}); var w; (function () { var t = {}; w = new WeakRef(t); reg.register(t, 'held'); })();";
+    want_ok("registered", &super::promise_jobs_tests::run(&format!("function invoke(i) {{ {target} {churn} return String(w.deref() === undefined); }}"), MAX_INTERRUPT_TICKS, false), "true");
 }
 
 /// A registry whose targets are all still alive when the call returns has queued nothing.
@@ -159,79 +95,53 @@ fn a_registered_target_the_script_dropped_is_still_alive_for_the_call() {
 fn a_registry_with_live_targets_queues_nothing_and_succeeds() {
     for e in ENTRIES {
         let live = format!("var reg = new FinalizationRegistry({SPIN}); var t = {{}}; reg.register(t, 'held'); globalThis.t = t;");
-        ok_body("live registered target", e, &e.sync(&live), SPIN_TICKS);
+        want_ok("live registered target", &e.run(&e.sync(&live), SPIN_TICKS), "ok");
+        let off = format!("var reg = new FinalizationRegistry({SPIN}); var t = {{}}, tok = {{}}; reg.register(t, 'held', tok); reg.unregister(tok); t = null;");
+        want_ok("unregistered target", &e.run(&e.sync(&off), SPIN_TICKS), "ok");
     }
 }
 
-/// A registry alongside a queued continuation is still refused.
+/// A registry alongside a queued continuation: the continuation still runs.
 #[test]
 fn a_finalization_registry_does_not_hide_a_queued_continuation() {
     for e in ENTRIES {
-        let script = e.sync("var reg = new FinalizationRegistry(function () {}); var t = {}; reg.register(t, 1); t = null; Promise.resolve().then(function () {});");
-        refused("registry plus then", e, &script, super::MAX_INTERRUPT_TICKS);
+        let script = e.sync(&format!("var reg = new FinalizationRegistry(function () {{}}); var t = {{}}; reg.register(t, 1); t = null; Promise.resolve().then({SPIN});"));
+        want_err("registry plus then", &e.run(&script, SPIN_TICKS), "cpu-budget");
     }
 }
 
 #[test]
 fn an_uncaught_trip_in_a_call_that_queued_work_keeps_cpu_budget() {
     for e in ENTRIES {
-        let script = e.sync("Promise.resolve().then(function () {}); while (true) {}");
-        match e.run(&script, SPIN_TICKS) {
-            Err(err) => assert_eq!(err.code, "cpu-budget", "{}: {}", e.name(), err.message),
-            Ok(_) => panic!("{}: a spinning call succeeded", e.name()),
-        }
+        want_err(e.name(), &e.run(&e.sync("Promise.resolve().then(function () {}); while (true) {}"), SPIN_TICKS), "cpu-budget");
     }
 }
 
 // A Promise executor swallows the tick-cap trip, so the entry returns normally with the trip flag set and a job queued;
-// the trip must win over the queued-work refusal. Once the engine closes that swallow site the call ends in an error
-// and a test-only absorber must replace this cell. The overflow and heap-refusal cells below end in an error on this
-// engine (it stops the script at the overflow or refusal), so they pin that the stop keeps its own code.
+// the trip wins, and the queued job never starts. The overflow and heap-refusal cells end in an error on this engine
+// (it stops the script at the overflow or refusal), so they pin that the stop keeps its own code.
 
 #[test]
 fn a_swallowed_trip_in_a_call_that_queued_work_is_still_cpu_budget() {
     for e in ENTRIES {
-        let script = e.sync("Promise.resolve().then(function () {}); new Promise(function () { while (true) {} });");
-        match e.run(&script, SPIN_TICKS) {
-            Err(err) => assert_eq!(err.code, "cpu-budget", "{}: {}", e.name(), err.message),
-            Ok(b) => panic!("{}: answered {:?}", e.name(), String::from_utf8_lossy(&b)),
-        }
+        let script = e.sync(&format!("Promise.resolve().then({SPIN}); new Promise(function () {{ while (true) {{}} }});"));
+        want_err(e.name(), &e.run(&script, SPIN_TICKS), "cpu-budget");
     }
 }
 
 #[test]
 fn an_overflow_in_a_call_that_queued_work_keeps_the_stack_limit() {
     for e in ENTRIES {
-        let script = e.sync("Promise.resolve().then(function () {}); function r() { new Promise(r); } r();");
-        match e.run(&script, super::MAX_INTERRUPT_TICKS) {
-            Err(err) => assert_eq!((err.code.as_str(), err.message.as_str()), ("memory-limit", super::STACK_LIMIT_DETAIL), "{}", e.name()),
-            Ok(b) => panic!("{}: answered {:?}", e.name(), String::from_utf8_lossy(&b)),
-        }
+        let script = e.sync(&format!("Promise.resolve().then({SPIN}); function r() {{ new Promise(r); }} r();"));
+        Stop::Overflow.check(e.name(), &e.run(&script, MAX_INTERRUPT_TICKS));
     }
 }
 
 #[test]
 fn a_heap_refusal_in_a_call_that_queued_work_keeps_memory_limit() {
     for e in ENTRIES {
-        let script = e.sync("Promise.resolve().then(function () {}); new Promise(function () { new ArrayBuffer(64 * 1048576); });");
-        match e.run(&script, super::MAX_INTERRUPT_TICKS) {
-            Err(err) => assert_eq!((err.code.as_str(), err.message.as_str()), ("memory-limit", "script heap limit exceeded"), "{}", e.name()),
-            Ok(b) => panic!("{}: answered {:?}", e.name(), String::from_utf8_lossy(&b)),
-        }
-    }
-}
-
-#[test]
-fn a_throw_in_a_call_that_queued_work_keeps_its_own_error() {
-    for e in ENTRIES {
-        let script = e.custom("", "Promise.resolve().then(function () {}); throw new Error('boom-marker');");
-        match e.run(&script, super::MAX_INTERRUPT_TICKS) {
-            Err(err) => {
-                assert_eq!(err.code, "script-error", "{}", e.name());
-                assert!(err.message.contains("boom-marker"), "{}: the throw is the answer, got {}", e.name(), err.message);
-            }
-            Ok(_) => panic!("{}: a throwing call succeeded", e.name()),
-        }
+        let script = e.sync(&format!("Promise.resolve().then({SPIN}); new Promise(function () {{ new ArrayBuffer(64 * 1048576); }});"));
+        Stop::Refuse.check(e.name(), &e.run(&script, MAX_INTERRUPT_TICKS));
     }
 }
 

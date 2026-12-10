@@ -58,7 +58,7 @@ fn rb_child() {
 }
 
 /// What the script left behind after the call (and, with `drain`, after the job queue ran, an embedder's way;
-/// the runner never drains it): `refused=<bool> tripped=<bool> trace=<the script's global trace>`, or `hung` /
+/// the runner's own drain would stop before a job after a stop, this one does not): `refused=<bool> tripped=<bool> trace=<the script's global trace>`, or `hung` /
 /// `exit:<n>` when the child never answered.
 pub(crate) fn probe(script: &str, heap: usize, ticks: Option<u32>, drain: bool, gc: bool) -> String {
     probe_with_input(script, b"", heap, ticks, drain, gc)

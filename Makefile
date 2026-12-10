@@ -690,7 +690,7 @@ seed-test: build ## Startup seeding (RESTACT_SEED_DIRS): records, restart, tenan
 	./scripts/seed-test.sh
 
 .PHONY: js-pending-jobs-test
-js-pending-jobs-test: build build-js-runner ## Queued promise work in a JS verb ends 422 script-error and its writes never land; a pre-return write lands under conditional, is discarded under atomic-invocation and for HTTP verbs; a FinalizationRegistry callback never runs and never fails a call; in-process and under process isolation
+js-pending-jobs-test: build build-js-runner ## Queued promise work in a JS verb runs inside the call: a job's write lands, an unhandled rejection or a never-settling entry ends 422 script-error, a stop in a job ends with its own status; a pre-failure write lands under conditional and is discarded under atomic-invocation and for HTTP verbs; in-process and under process isolation
 	./scripts/js-pending-jobs-test.sh
 
 .PHONY: attested-codes-test
