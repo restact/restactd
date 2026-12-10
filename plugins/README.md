@@ -192,18 +192,17 @@ The updater itself is covered by a network-free fixture test
 
 ## Nightly prereleases
 
-While the repository is private it also builds a nightly prerelease of the conformance runner and its fixtures. It runs
-weekly (Monday, 06:23 UTC) and on demand (run the release workflow with channel `nightly`), always from `main`.
-A scheduled run that finds `main` unchanged since the newest published nightly builds nothing. Once the repository is public
-none of this runs.
+The release workflow builds a nightly prerelease of the conformance runner and its fixtures only in a private repository,
+weekly (Monday, 06:23 UTC) or on demand (channel `nightly`), always from `main`. This repository is public, so it builds
+none. The nightlies built before it went public, up to `nightly-20261207`, stay published; restact-js's CI pins one of
+them for its conformance runner until the first release.
 A nightly is not a release: it has no attestations and no images.
 
 Each nightly gets a tag, `nightly-YYYYMMDD`, and a second build on the same day gets `nightly-YYYYMMDD.2`, then `.3`.
 The version in the file names is the workspace version plus the same suffix, for example
 `0.0.0-nightly.20261112`, while the binaries inside still report the plain workspace version.
 
-To use one, download the Linux x86_64 conformance runner and check it against `checksums.txt`.
-`GH_TOKEN` must be a fine-grained token with `Contents: read` on the repository:
+To use one, download the Linux x86_64 conformance runner and check it against `checksums.txt`:
 
 ```sh
 gh release download nightly-20261112 -R restact/restactd \
@@ -211,7 +210,7 @@ gh release download nightly-20261112 -R restact/restactd \
 sha256sum -c --ignore-missing checksums.txt
 ```
 
-Nightlies are deleted 90 days after their tag date, with their tags. The newest one is always kept.
+Nothing prunes them: the 90-day pruning ran only as part of publishing a new nightly.
 
 ## Repo development
 
