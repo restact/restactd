@@ -13,23 +13,35 @@ of a 1 MiB Uint8Array read 781.7M fuel between two reads of the clock in the bui
    Int16Array 117 (525). Counting is charged 4 fuel an element (the whole sort of a Uint8Array costs 25.5) and writing back a two-byte element 1;
    a one-byte value is written by memset, which costs next to nothing, and is not charged. An
    Int16Array of 4,096 elements pays for the 64K counters (1.66M fuel, 1.71M before).
- - A wider array (32-bit and 64-bit integers, Float16, Float32 and Float64) is sorted by a copy of rqsort that charges each part
-   it partitions, 32 fuel an element, once 4,096 have built up, and polls. A part of over 65,536 elements also stops its two
-   scans every 4,096 elements, by bounding them at a limit in place of the other scan's position, which they compare against
-   anyway; a smaller part runs rqsort's own loops and is charged when it is done (at most about 2.3M fuel). rqsort's heapsort
-   fallback for a part that recursed 50 deep is polled every 1,024 steps. The array is only ever permuted, so a script stopped in
-   the middle leaves its elements unsorted.
-   The least fuel per element of a part partitioned, measured on Int32Array and Float64Array of 40,960 elements: 36 for values
-   0 to 3, 37.8 for ascending values, 41 for two values, 49 for a scramble, 58 for one value: 32 fuel. The cost over the old
-   sort is 0 to 2.0% for 4,096 to 40,960 elements of every type (the accounting per part), and 4.5% to 5.9% for 200,000 (the
-   bounded scans of the top parts).
+ - A wider array (32-bit and 64-bit integers, Float16, Float32 and Float64) is sorted by an LSD radix sort into a buffer of the
+   same size: one pass counts every digit of every element, then each digit whose elements do not all share one value moves
+   them, stably, from one copy to the other. A digit is 11 bits (8 for Float16), so three passes for four bytes and six for
+   eight. The key of an element is its bits with the sign bit flipped for a signed integer, and for a float its bits flipped
+   whole when negative or with the sign bit set when not, so -0 comes before +0 and every NaN last, as the comparison has them;
+   the result is byte for byte the comparison sort's (the cells in cost_centre_tests.rs check every type). Each window of 2,048
+   elements is charged after it and polled: 28 fuel a digit counted (29 for Float16 to 41 for Float32 measured, against
+   arrays of zeros) and 38 an element moved in a pass (40 for Uint32 to 60 for Float32 and Float64, against random values). A
+   stopped sort copies the elements back, so the array keeps every element, in some order.
+   Fuel an element, the radix sort against the old comparison sort, at 40,960 and 204,800 elements: Int32Array 253 and 250
+   against 565 and 560, Uint32Array 233 and 230 against 584 and 535, Float32Array 309 and 306 against 751 and 749,
+   Float64Array 581 and 576 against 751 and 749, BigInt64Array 483 and 478 against 565 and 560, Float16Array 166 and 166
+   against 189 and 196.
+ - An array of 8-byte elements under 16,384 long, where the six passes cost more than the comparisons (at 4,096 a BigInt64Array
+   costs 548 fuel an element by radix and 477 by comparison), and an array for which the buffer cannot be allocated, are
+   sorted by a copy of rqsort that charges each part it partitions, 32 fuel an element, once 4,096 have built up, and polls. A
+   part of over 65,536 elements also stops its two scans every 4,096 elements, by bounding them at a limit in place of the
+   other scan's position, which they compare against anyway; a smaller part runs rqsort's own loops and is charged when it is
+   done. rqsort's heapsort fallback for a part that recursed 50 deep is polled every 1,024 steps. The least fuel per element
+   of a part partitioned, measured on Int32Array and Float64Array of 40,960 elements: 36 for values 0 to 3, 37.8 for ascending
+   values, 41 for two values, 49 for a scramble, 58 for one value: 32 fuel. The cost over the old sort at 4,096 elements:
+   1.3% for Float64Array, 1.7% for BigInt64Array.
 
 A stopped counting sort leaves its array part written, as a stopped fill does.
 
 diff --git a/quickjs.c b/quickjs.c
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -66174,6 +66174,273 @@
+@@ -66174,6 +66174,371 @@
      return cmp;
  }
  
@@ -41,6 +53,10 @@ diff --git a/quickjs.c b/quickjs.c
 +#define JS_POLL_TA_SORT_STEPS   1024 /* heapsort steps between two polls, each charged as an element */
 +#define JS_POLL_TA_SORT_PLAIN  65536 /* elements of a part partitioned by rqsort's own loops, polled only when it is done */
 +#define JS_POLL_FUEL_TA_CMP       32 /* an element of a part partitioned: 36 to 49 measured (see the patch) */
++#define JS_POLL_TA_RADIX_MIN64  16384 /* the least 8-byte elements the radix sort takes: 548 fuel an element at 4,096, against
++                                           477 for BigInt64Array's rqsort; 483 at 40,960 against 565 */
++#define JS_POLL_FUEL_TA_RADIX_COUNT 28 /* the radix sort's count of an element's digit: 29 (Float16) to 41 (Float32) measured */
++#define JS_POLL_FUEL_TA_RADIX_MOVE  38 /* the radix sort's move of an element in one pass: 40 (Uint32) to 60 (Float32, Float64) */
 +#define JS_POLL_FUEL_TA_COUNT      4 /* an element counted: the whole counting sort of a Uint8Array costs 25.5 an element */
 +#define JS_POLL_FUEL_TA_WRITE      1 /* a two-byte element written back */
 +
@@ -250,6 +266,100 @@ diff --git a/quickjs.c b/quickjs.c
 +    return 0;
 +}
 +
++/* The radix sort's key of an element: its bits, with the sign bit flipped for a signed integer; for a float the bits flipped
++   whole when negative and the sign bit set when not, so keys ascend as the values do and -0 comes before +0, and every NaN the
++   largest key, as the comparison puts NaN last. kind: 0 unsigned, 1 signed, 2 float. */
++static inline uint16_t js_TA_key16(uint16_t x, int kind)
++{
++    if ((x & 0x7fff) > 0x7c00)
++        return 0xffff;
++    return (x & 0x8000) ? ~x : x | 0x8000;
++}
++
++static inline uint32_t js_TA_key32(uint32_t x, int kind)
++{
++    if (kind == 0)
++        return x;
++    if (kind == 1)
++        return x ^ 0x80000000u;
++    if ((x & 0x7fffffffu) > 0x7f800000u)
++        return 0xffffffffu;
++    return (x & 0x80000000u) ? ~x : x | 0x80000000u;
++}
++
++static inline uint64_t js_TA_key64(uint64_t x, int kind)
++{
++    if (kind == 0)
++        return x;
++    if (kind == 1)
++        return x ^ ((uint64_t)1 << 63);
++    if ((x & ~((uint64_t)1 << 63)) > ((uint64_t)0x7ff << 52))
++        return UINT64_MAX;
++    return (x >> 63) ? ~x : x | ((uint64_t)1 << 63);
++}
++
++/* LSD radix sort of a typed array of n elements on digits of RB bits, into tmp and back, with cnt holding
++   JS_TA_RADIX_DIGITS(T, RB) << RB counters: one pass counts every digit, then each digit whose elements do not all share one
++   value moves them, stably. Each window of JS_INTERRUPT_POLL_INTERVAL elements is charged after it and polled; -1 if the handler
++   stops the script, with every element still in a but in some order. */
++#define JS_TA_RADIX_DIGITS(T, RB) ((int)((sizeof(T) * 8 + (RB) - 1) / (RB)))
++#define JS_TA_RADIX_SORT(NAME, T, KEY, RB)                                                          \
++static __exception int NAME(JSContext *ctx, T *a, T *tmp, uint32_t *cnt, size_t n, int kind)        \
++{                                                                                                   \
++    enum { D = JS_TA_RADIX_DIGITS(T, RB), BINS = 1 << (RB) };                                       \
++    T *src = a, *dst = tmp, *t, k;                                                                  \
++    size_t i, j, end;                                                                               \
++    int d, b;                                                                                       \
++                                                                                                    \
++    memset(cnt, 0, sizeof(uint32_t) * D * BINS);                                                    \
++    for (i = 0; i < n; i = end) {                                                                   \
++        end = n - i > JS_INTERRUPT_POLL_INTERVAL ? i + JS_INTERRUPT_POLL_INTERVAL : n;              \
++        for (j = i; j < end; j++) {                                                                 \
++            k = KEY(a[j], kind);                                                                    \
++            for (d = 0; d < D; d++)                                                                 \
++                cnt[d * BINS + ((k >> ((RB) * d)) & (BINS - 1))]++;                                 \
++        }                                                                                           \
++        if (js_poll_interrupts_n(ctx, (int64_t)(end - i) * D * JS_POLL_FUEL_TA_RADIX_COUNT /        \
++                                 JS_POLL_FUEL_PER_FIXED_UNIT))                                      \
++            return -1;                                                                              \
++    }                                                                                               \
++    for (d = 0; d < D; d++) {                                                                       \
++        uint32_t *cd = cnt + d * BINS, sum = 0, x;                                                  \
++        int sh = (RB) * d;                                                                          \
++        if (cd[(KEY(src[0], kind) >> sh) & (BINS - 1)] == n)                                        \
++            continue;                                                                               \
++        for (b = 0; b < BINS; b++) {                                                                \
++            x = cd[b];                                                                              \
++            cd[b] = sum;                                                                            \
++            sum += x;                                                                               \
++        }                                                                                           \
++        for (i = 0; i < n; i = end) {                                                               \
++            end = n - i > JS_INTERRUPT_POLL_INTERVAL ? i + JS_INTERRUPT_POLL_INTERVAL : n;          \
++            for (j = i; j < end; j++)                                                               \
++                dst[cd[(KEY(src[j], kind) >> sh) & (BINS - 1)]++] = src[j];                         \
++            if (js_poll_interrupts_n(ctx, (int64_t)(end - i) * JS_POLL_FUEL_TA_RADIX_MOVE /         \
++                                     JS_POLL_FUEL_PER_FIXED_UNIT)) {                                \
++                /* src still holds every element */                                                 \
++                if (src != a)                                                                       \
++                    memcpy(a, src, n * sizeof(T));                                                  \
++                return -1;                                                                          \
++            }                                                                                       \
++        }                                                                                           \
++        t = src;                                                                                    \
++        src = dst;                                                                                  \
++        dst = t;                                                                                    \
++    }                                                                                               \
++    if (src != a)                                                                                   \
++        memcpy(a, src, n * sizeof(T));                                                              \
++    return 0;                                                                                       \
++}
++
++#define JS_TA_RADIX_BITS16 8
++#define JS_TA_RADIX_BITS   11
++JS_TA_RADIX_SORT(js_TA_radix16, uint16_t, js_TA_key16, JS_TA_RADIX_BITS16)
++JS_TA_RADIX_SORT(js_TA_radix32, uint32_t, js_TA_key32, JS_TA_RADIX_BITS)
++JS_TA_RADIX_SORT(js_TA_radix64, uint64_t, js_TA_key64, JS_TA_RADIX_BITS)
++
 +/* Counting sort of an 8-bit or 16-bit integer typed array of len elements; -1 with an exception pending if allocation fails or
 +   the handler stops the script, which may leave the array part written, as a stopped fill does. A key is the element's bits with
 +   the sign bit flipped for a signed type, so keys ascend as the values do. */
@@ -303,7 +413,7 @@ diff --git a/quickjs.c b/quickjs.c
  static JSValue js_typed_array_sort(JSContext *ctx, JSValueConst this_val,
                                     int argc, JSValueConst *argv)
  {
-@@ -66315,9 +66582,13 @@
+@@ -66315,9 +66680,37 @@
              js_free(ctx, array_tmp);
          done:
              js_free(ctx, array_idx);
@@ -315,7 +425,31 @@ diff --git a/quickjs.c b/quickjs.c
 +            if (js_TA_sort_count(ctx, p, len))
 +                return JS_EXCEPTION;
 +        } else {
-+            if (js_TA_rqsort(ctx, p->u.array.u.ptr, len, elt_size, cmpfun, &tsc))
++            int kind = p->class_id == JS_CLASS_FLOAT16_ARRAY || p->class_id == JS_CLASS_FLOAT32_ARRAY ||
++                       p->class_id == JS_CLASS_FLOAT64_ARRAY ? 2 :
++                       p->class_id == JS_CLASS_INT32_ARRAY || p->class_id == JS_CLASS_BIG_INT64_ARRAY ? 1 : 0;
++            /* the elements' copy, then the counters; no exception when it cannot have them: the polled rqsort needs neither */
++            size_t cnt_off = ((size_t)len * elt_size + 7) & ~(size_t)7;
++            int rb = elt_size == 2 ? JS_TA_RADIX_BITS16 : JS_TA_RADIX_BITS;
++            size_t cnt_size = sizeof(uint32_t) * ((elt_size * 8 + rb - 1) / rb) << rb;
++            /* an 8-byte radix sort's six passes cost more than the rqsort's comparisons below JS_POLL_TA_RADIX_MIN64 elements */
++            uint8_t *tmp = elt_size == 8 && len < JS_POLL_TA_RADIX_MIN64 ? NULL :
++                           js_malloc_rt(ctx->rt, cnt_off + cnt_size);
++            uint32_t *cnt;
++            int ret;
++            if (!tmp) {
++                ret = js_TA_rqsort(ctx, p->u.array.u.ptr, len, elt_size, cmpfun, &tsc);
++            } else {
++                cnt = (uint32_t *)(tmp + cnt_off);
++                if (elt_size == 2)
++                    ret = js_TA_radix16(ctx, p->u.array.u.ptr, (uint16_t *)tmp, cnt, len, kind);
++                else if (elt_size == 4)
++                    ret = js_TA_radix32(ctx, p->u.array.u.ptr, (uint32_t *)tmp, cnt, len, kind);
++                else
++                    ret = js_TA_radix64(ctx, p->u.array.u.ptr, (uint64_t *)tmp, cnt, len, kind);
++                js_free_rt(ctx->rt, tmp);
++            }
++            if (ret)
                  return JS_EXCEPTION;
          }
      }

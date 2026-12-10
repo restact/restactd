@@ -43,6 +43,8 @@
 mod bindings;
 mod heap;
 #[cfg(test)]
+mod cost_centre_tests;
+#[cfg(test)]
 mod heap_alloc_tests;
 #[cfg(test)]
 mod heap_cap_tests;
