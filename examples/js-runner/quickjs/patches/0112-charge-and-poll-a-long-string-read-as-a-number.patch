@@ -1,0 +1,387 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: restactd maintainers <noreply@stackumi.invalid>
+Date: Wed, 9 Dec 2026 20:00:00 -0600
+Subject: [PATCH] Charge and poll a long string read as a number or as a C string
+
+ToNumber, ToIndex and the other numeric conversions of a 1M-character string read 727.2M fuel between two reads of the clock in
+the builtin sweep (Number, parseInt, parseFloat, isNaN, the Math functions, String.prototype.at, charAt, slice, repeat and the
+typed-array constructors, all with a long string argument; restactd#2046, ADR-0182 D3), and so did every builtin that reads its
+argument with JS_ToCStringLen (Uint8Array.fromBase64, fromHex, setFromBase64 and setFromHex). The text went through four loops
+that neither charged nor polled:
+
+ - JS_ToCStringLen2 scans a one-byte string for a character over 0x7F, and copies it, or encodes a two-byte string as UTF-8. Each
+   loop now runs over windows of 4,096 characters, the old loop with the window's end as its bound, and polls between windows,
+   charging the window; what is left of the scan is charged by a debit. A stopped copy frees its string. 16.0 fuel a character
+   measured for the scan of 'a' (Number('a'.repeat(n))): 15 fuel; a copy of 'é' costs 53.0 a character with the scan, 'a' then
+   U+0100 28.0 and an em space 231.0, all charged 15 for the copy beside the scan's 15.
+ - The white space before and after a number's text: skip_spaces_n stops once a bound is skipped, and js_skip_spaces_polled,
+   which every conversion of a string to a number now calls, polls between windows of 4,096 bytes. ' '.repeat(n) costs 30.0 a
+   byte past the copy: 20 fuel. JS_StringToBigInt charged len >> 3 units for the conversion's read; that read now charges itself,
+   so only its fixed call charge stays.
+ - js_atof scanned the digits of a number other than a BigInt, its fraction and its exponent with no bound but the text's end.
+   They now run in chunks of 2,048 characters as the BigInt scan already did, and are charged JS_POLL_ATOF_SCAN_UNITS a chunk.
+ - js_atod (dtoa.c) still reads a long run of digits in one block, about 56 fuel a digit past the significant ones; dtoa.c is
+   outside the files the vendor script lets the series change, so that is left for a separate decision.
+
+The cost on a long input (4,096 characters against 40,960, against the same build without the change): Number of digits 117.1 a
+character against 114.0, of zeros 97.1 against 96.0, of a fraction 112.1 against 107.0, of an exponent of zeros 101.0 against 93.0,
+of spaces 46.0 against 40.0 (the bounded skip), of letters 16.0 against 16.0.
+
+diff --git a/quickjs.c b/quickjs.c
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -1543,6 +1543,12 @@
+    charged work is 40% of an iteration or more. Each constant is the least fuel of that work on wasm32-wasip2 on a tiny
+    input, measured as the marginal fuel of a call (host/tests/js_runner_cost.rs), and under it. */
+ #define JS_POLL_FUEL_PER_FIXED_UNIT 400 /* fuel of one unit of fixed work */
++#define JS_POLL_CSTR_CHUNK      4096 /* characters JS_ToCStringLen2 scans or copies between two polls */
++#define JS_POLL_FUEL_CSTR_SCAN    15 /* its scan of a one-byte string for a character over 0x7F, a character: 16.2 measured */
++#define JS_POLL_FUEL_CSTR_COPY    15 /* its copy of a one-byte string that has one, a character */
++#define JS_POLL_FUEL_CSTR_WIDE    15 /* its UTF-8 encoding of a two-byte string, a character */
++static inline __exception int js_poll_interrupts_n(JSContext *ctx, int64_t units);
++static inline void js_interrupt_debit(JSContext *ctx, int64_t units);
+ #define JS_POLL_FUEL_COMPILE     2000 /* __JS_EvalInternal apart from its functions: eval('') costs 14,600 fuel through indirect eval (19,100 direct) of which one function is the rest */
+ #define JS_POLL_FUEL_FUNCTION   12000 /* a function of a compiled source, nested or not (js_create_function): '(function(){})' adds 17,000 fuel to '1', and each nested function in '(function(){function g(){}...})' 18,000 to 19,000 */
+ #define JS_POLL_FUEL_COMPILE_BYTE  27 /* a byte of source the tokenizer read: the least is a line comment of 4-byte characters (28.1; a block comment 28.5, spaces 37.5) */
+@@ -5624,9 +5630,17 @@
+            strings, which is the most common case.
+          */
+         count = 0;
+-        for (pos = 0; pos < len; pos++) {
+-            count += src[pos] >> 7;
++        for (pos = 0; pos < len; ) {
++            int end = min_int(len, pos + JS_POLL_CSTR_CHUNK);
++            for (; pos < end; pos++) {
++                count += src[pos] >> 7;
++            }
++            if (pos < len && js_poll_interrupts_n(ctx, JS_POLL_CSTR_CHUNK * JS_POLL_FUEL_CSTR_SCAN / JS_POLL_FUEL_PER_FIXED_UNIT)) {
++                JS_FreeValue(ctx, val);
++                goto fail;
++            }
+         }
++        js_interrupt_debit(ctx, (int64_t)(len ? (len - 1) % JS_POLL_CSTR_CHUNK + 1 : 0) * JS_POLL_FUEL_CSTR_SCAN / JS_POLL_FUEL_PER_FIXED_UNIT);
+         if (count == 0 && str->kind == JS_STRING_KIND_NORMAL) {
+             if (plen)
+                 *plen = len;
+@@ -5636,14 +5650,19 @@
+         if (!str_new)
+             goto fail;
+         q = str8(str_new);
+-        for (pos = 0; pos < len; pos++) {
+-            c = src[pos];
+-            if (c < 0x80) {
+-                *q++ = c;
+-            } else {
+-                *q++ = (c >> 6) | 0xc0;
+-                *q++ = (c & 0x3f) | 0x80;
++        for (pos = 0; pos < len; ) {
++            int end = min_int(len, pos + JS_POLL_CSTR_CHUNK);
++            for (; pos < end; pos++) {
++                c = src[pos];
++                if (c < 0x80) {
++                    *q++ = c;
++                } else {
++                    *q++ = (c >> 6) | 0xc0;
++                    *q++ = (c & 0x3f) | 0x80;
++                }
+             }
++            if (pos < len && js_poll_interrupts_n(ctx, JS_POLL_CSTR_CHUNK * JS_POLL_FUEL_CSTR_COPY / JS_POLL_FUEL_PER_FIXED_UNIT))
++                goto fail_new;
+         }
+     } else {
+         const uint16_t *src = str16(str);
+@@ -5656,27 +5675,32 @@
+         q = str8(str_new);
+         pos = 0;
+         while (pos < len) {
+-            c = src[pos++];
+-            if (c < 0x80) {
+-                *q++ = c;
+-            } else {
+-                if (is_hi_surrogate(c)) {
+-                    if (pos < len && !cesu8) {
+-                        c1 = src[pos];
+-                        if (is_lo_surrogate(c1)) {
+-                            pos++;
+-                            c = from_surrogate(c, c1);
++            int end = min_int(len, pos + JS_POLL_CSTR_CHUNK);
++            while (pos < end) {
++                c = src[pos++];
++                if (c < 0x80) {
++                    *q++ = c;
++                } else {
++                    if (is_hi_surrogate(c)) {
++                        if (pos < len && !cesu8) {
++                            c1 = src[pos];
++                            if (is_lo_surrogate(c1)) {
++                                pos++;
++                                c = from_surrogate(c, c1);
++                            } else {
++                                /* Keep unmatched surrogate code points */
++                                /* c = 0xfffd; */ /* error */
++                            }
+                         } else {
+                             /* Keep unmatched surrogate code points */
+                             /* c = 0xfffd; */ /* error */
+                         }
+-                    } else {
+-                        /* Keep unmatched surrogate code points */
+-                        /* c = 0xfffd; */ /* error */
+                     }
++                    q += utf8_encode(q, c);
+                 }
+-                q += utf8_encode(q, c);
+             }
++            if (pos < len && js_poll_interrupts_n(ctx, JS_POLL_CSTR_CHUNK * JS_POLL_FUEL_CSTR_WIDE / JS_POLL_FUEL_PER_FIXED_UNIT))
++                goto fail_new;
+         }
+     }
+ 
+@@ -5686,6 +5710,9 @@
+     if (plen)
+         *plen = str_new->len;
+     return (const char *)str8(str_new);
++fail_new:
++    js_free_string(ctx->rt, str_new);
++    JS_FreeValue(ctx, val);
+ fail:
+     if (plen)
+         *plen = 0;
+@@ -9787,6 +9814,7 @@
+ #define JS_POLL_UTF32_COMPARE_UNITS 256 /* a chunk of the comparison, about 30 fuel a character */
+ #define JS_POLL_UTF32_UNITS      512 /* a chunk of the conversion, about 50 fuel a character */
+ #define JS_POLL_ATOF_CHUNK      2048 /* characters of a number's text scanned or copied per poll */
++#define JS_POLL_FUEL_SPACE        20 /* a byte of white space skipped before or after a number's text: 23.8 measured for ' ' */
+ #define JS_POLL_ATOF_SCAN_UNITS  256 /* a chunk of the scan, about 30 fuel a character */
+ #define JS_POLL_ATOF_COPY_UNITS  128 /* a chunk of the copy, about 15 fuel a character */
+ #define JS_POLL_ITERATOR_STEP_UNITS 1 /* one step of a built-in iterator taken by a native consumer (50 to 500 fuel) */
+@@ -13864,27 +13892,49 @@
+     return JS_ToBoolFree(ctx, js_dup(val));
+ }
+ 
+-/* pc points to pure ASCII or UTF-8, null terminated contents */
+-static int skip_spaces(const char *pc)
++/* pc points to pure ASCII or UTF-8, null terminated contents; stops once max bytes are skipped (a character may take it up to
++   3 past) */
++static int skip_spaces_n(const char *pc, int max)
+ {
+     const uint8_t *p, *p_next, *p_start;
+     uint32_t c;
+ 
+     p = p_start = (const uint8_t *)pc;
+-    for (;;) {
++    while (p - p_start < max) {
+         c = *p++;
+         if (c < 0x80) {
+             if (!((c >= 0x09 && c <= 0x0d) || (c == 0x20)))
+-                break;
++                return p - 1 - p_start;
+         } else {
+             c = utf8_decode(p - 1, &p_next);
+             /* no need to test for invalid UTF-8, 0xFFFD is not a space */
+             if (!lre_is_space(c))
+-                break;
++                return p - 1 - p_start;
+             p = p_next;
+         }
+     }
+-    return p - 1 - p_start;
++    return p - p_start;
++}
++
++static int skip_spaces(const char *pc)
++{
++    return skip_spaces_n(pc, INT_MAX);
++}
++
++/* skip_spaces over the text of a string, a window at a time: each window is charged after it and polled; -1 if the
++   handler stops the script, with *pp unchanged. */
++static __exception int js_skip_spaces_polled(JSContext *ctx, const char **pp)
++{
++    const char *p = *pp;
++    int n;
++
++    while ((n = skip_spaces_n(p, JS_POLL_CSTR_CHUNK)) >= JS_POLL_CSTR_CHUNK) {
++        p += n;
++        if (js_poll_interrupts_n(ctx, (int64_t)n * JS_POLL_FUEL_SPACE / JS_POLL_FUEL_PER_FIXED_UNIT))
++            return -1;
++    }
++    *pp = p + n;
++    return 0;
+ }
+ 
+ static inline int js_to_digit(int c)
+@@ -15489,31 +15539,22 @@
+         radix = 10;
+     is_float = false;
+     p_start = p;
+-    if (atod_type == ATOD_TYPE_BIG_INT) {
+-        /* a long text is scanned a chunk at a time; the stop is only compared, never dereferenced */
+-        for(;;) {
+-            uintptr_t stop = (uintptr_t)p + JS_POLL_ATOF_CHUNK;
+-            while ((uintptr_t)p != stop &&
+-                   (js_to_digit((uint8_t)*p) < radix
+-                    ||  (*p == sep && (radix != 10 ||
+-                                       p != p_start + 1 || p[-1] != '0') &&
+-                         js_to_digit((uint8_t)p[1]) < radix))) {
+-                p++;
+-            }
+-            if ((uintptr_t)p != stop)
+-                break;
+-            if (js_poll_interrupts_n(ctx, JS_POLL_ATOF_SCAN_UNITS)) {
+-                val = JS_EXCEPTION;
+-                goto done;
+-            }
+-        }
+-    } else {
+-        while (js_to_digit((uint8_t)*p) < radix
+-               ||  (*p == sep && (radix != 10 ||
+-                                  p != p_start + 1 || p[-1] != '0') &&
+-                    js_to_digit((uint8_t)p[1]) < radix)) {
++    /* a long text is scanned a chunk at a time; the stop is only compared, never dereferenced */
++    for(;;) {
++        uintptr_t stop = (uintptr_t)p + JS_POLL_ATOF_CHUNK;
++        while ((uintptr_t)p != stop &&
++               (js_to_digit((uint8_t)*p) < radix
++                ||  (*p == sep && (radix != 10 ||
++                                   p != p_start + 1 || p[-1] != '0') &&
++                     js_to_digit((uint8_t)p[1]) < radix))) {
+             p++;
+         }
++        if ((uintptr_t)p != stop)
++            break;
++        if (js_poll_interrupts_n(ctx, JS_POLL_ATOF_SCAN_UNITS)) {
++            val = JS_EXCEPTION;
++            goto done;
++        }
+     }
+     if (!(flags & ATOD_INT_ONLY) && radix == 10) {
+         if (*p == '.' && (p > p_start || js_to_digit((uint8_t)p[1]) < radix)) {
+@@ -15521,9 +15562,19 @@
+             p++;
+             if (*p == sep)
+                 goto fail;
+-            while (js_to_digit((uint8_t)*p) < radix ||
+-                   (*p == sep && js_to_digit((uint8_t)p[1]) < radix))
+-                p++;
++            for(;;) {
++                uintptr_t stop = (uintptr_t)p + JS_POLL_ATOF_CHUNK;
++                while ((uintptr_t)p != stop &&
++                       (js_to_digit((uint8_t)*p) < radix ||
++                        (*p == sep && js_to_digit((uint8_t)p[1]) < radix)))
++                    p++;
++                if ((uintptr_t)p != stop)
++                    break;
++                if (js_poll_interrupts_n(ctx, JS_POLL_ATOF_SCAN_UNITS)) {
++                    val = JS_EXCEPTION;
++                    goto done;
++                }
++            }
+         }
+         if (p > p_start && (*p == 'e' || *p == 'E')) {
+             const char *p1 = p + 1;
+@@ -15535,8 +15586,18 @@
+             }
+             if (is_digit((uint8_t)*p1)) {
+                 p = p1 + 1;
+-                while (is_digit((uint8_t)*p) || (*p == sep && is_digit((uint8_t)p[1])))
+-                    p++;
++                for(;;) {
++                    uintptr_t stop = (uintptr_t)p + JS_POLL_ATOF_CHUNK;
++                    while ((uintptr_t)p != stop &&
++                           (is_digit((uint8_t)*p) || (*p == sep && is_digit((uint8_t)p[1]))))
++                        p++;
++                    if ((uintptr_t)p != stop)
++                        break;
++                    if (js_poll_interrupts_n(ctx, JS_POLL_ATOF_SCAN_UNITS)) {
++                        val = JS_EXCEPTION;
++                        goto done;
++                    }
++                }
+             }
+         }
+     }
+@@ -15675,15 +15736,18 @@
+             if (!str)
+                 return JS_EXCEPTION;
+             p = str;
+-            p += skip_spaces(p);
+-            if ((p - str) == len) {
++            if (js_skip_spaces_polled(ctx, &p)) {
++                ret = JS_EXCEPTION;
++            } else if ((p - str) == len) {
+                 ret = JS_NewInt32(ctx, 0);
+             } else {
+                 int flags = ATOD_ACCEPT_BIN_OCT;
+                 ret = js_atof(ctx, p, &p, 0, flags);
+                 if (!JS_IsException(ret)) {
+-                    p += skip_spaces(p);
+-                    if ((p - str) != len) {
++                    if (js_skip_spaces_polled(ctx, &p)) {
++                        JS_FreeValue(ctx, ret);
++                        ret = JS_EXCEPTION;
++                    } else if ((p - str) != len) {
+                         JS_FreeValue(ctx, ret);
+                         ret = JS_NAN;
+                     }
+@@ -16977,23 +17041,24 @@
+     JS_FreeValue(ctx, val);
+     if (!str)
+         return JS_EXCEPTION;
+-    /* the conversion read every character (about 16 fuel each); spaces and leading zeros are charged nothing else.
+-       The count fits an int (a string is under 2^30 characters, so its UTF-8 is under 3 * 2^30 bytes and len >> 3
+-       under 2^29), so the unclamped debit is safe. */
+-    if (js_poll_small(ctx, JS_POLL_CALL_UNITS + (int64_t)(len >> 3))) {
++    /* the conversion charged its own read of every character, and the spaces are charged as they are skipped */
++    if (js_poll_small(ctx, JS_POLL_CALL_UNITS)) {
+         JS_FreeCString(ctx, str);
+         return JS_EXCEPTION;
+     }
+     p = str;
+-    p += skip_spaces(p);
+-    if ((p - str) == len) {
++    if (js_skip_spaces_polled(ctx, &p)) {
++        val = JS_EXCEPTION;
++    } else if ((p - str) == len) {
+         val = JS_NewBigInt64(ctx, 0);
+     } else {
+         flags = ATOD_INT_ONLY | ATOD_ACCEPT_BIN_OCT | ATOD_TYPE_BIG_INT;
+         val = js_atof(ctx, p, &p, 0, flags);
+-        p += skip_spaces(p);
+         if (!JS_IsException(val)) {
+-            if ((p - str) != len) {
++            if (js_skip_spaces_polled(ctx, &p)) {
++                JS_FreeValue(ctx, val);
++                val = JS_EXCEPTION;
++            } else if ((p - str) != len) {
+                 JS_FreeValue(ctx, val);
+                 val = JS_NAN;
+             }
+@@ -49886,9 +49951,12 @@
+         ret = JS_NAN;
+     } else {
+         p = str;
+-        p += skip_spaces(p);
+-        flags = ATOD_INT_ONLY | ATOD_ACCEPT_PREFIX_AFTER_SIGN;
+-        ret = js_atof(ctx, p, NULL, radix, flags);
++        if (js_skip_spaces_polled(ctx, &p)) {
++            ret = JS_EXCEPTION;
++        } else {
++            flags = ATOD_INT_ONLY | ATOD_ACCEPT_PREFIX_AFTER_SIGN;
++            ret = js_atof(ctx, p, NULL, radix, flags);
++        }
+     }
+     JS_FreeCString(ctx, str);
+     return ret;
+@@ -49904,7 +49972,10 @@
+     if (!str)
+         return JS_EXCEPTION;
+     p = str;
+-    p += skip_spaces(p);
++    if (js_skip_spaces_polled(ctx, &p)) {
++        JS_FreeCString(ctx, str);
++        return JS_EXCEPTION;
++    }
+     ret = js_atof(ctx, p, NULL, 10, 0);
+     JS_FreeCString(ctx, str);
+     /* not for a text that is no number, which stops at its first character */
