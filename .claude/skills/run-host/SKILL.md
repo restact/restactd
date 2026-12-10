@@ -1,14 +1,14 @@
 ---
 name: run-host
-description: Start, check, and stop a local restactd for manual testing (curl, the `restact mcp` bridge, the playground in a browser) without colliding with k3d's :8080 or killing other sessions' hosts. Use whenever you need a live host that a black-box script isn't starting for you.
+description: Start, check, and stop a local restactd for manual testing (curl, the `restact mcp` bridge, the playground in a browser) without colliding with another process on :8080 or killing other sessions' hosts. Use whenever you need a live host that a black-box script isn't starting for you.
 ---
 
 # run-host
 
 ## Start
 
-On pathfinder the k3d `dev` load balancer owns `:8080`, so a local host uses **`127.0.0.1:9180`**
-(free here; stackumi's dev stack uses 9080 and 8081–8215). Pick another free port if 9180 is
+A local host uses **`127.0.0.1:9180`** so it never collides with a default `:8080` host.
+Pick another free port if 9180 is
 taken — `lsof -iTCP:9180 -sTCP:LISTEN` first.
 
 ```sh
