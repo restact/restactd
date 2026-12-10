@@ -937,7 +937,8 @@ fn setup_ticks(sh: &Shared, setup: &str) -> u32 {
 
 /// A comparison the interrupt cuts off ends the call with cpu-budget: no catch, no finally and no call after the
 /// comparison runs, and no branch on its (unequal) result is taken. The operands are equal, so the comparison's true
-/// answer takes no marked branch, and a call of the ambient identity import is the branch on a false (a probe the runner's own import check does not gate, so these cells see the engine's stop, not the runner's). The cap is swept over the first
+/// answer takes no marked branch, and a call of the ambient identity import is the branch on a false. That import is a probe the
+/// runner's own check does not gate, so these cells see the engine's stop, not the runner's. The cap is swept over the first
 /// ticks after the setup, so the stop lands at several points of the compare.
 fn compare_trip(name: &str, setup: &str, stmt: &str) {
     let Some(sh) = shared() else { return };

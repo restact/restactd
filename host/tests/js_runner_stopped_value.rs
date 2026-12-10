@@ -4,7 +4,9 @@
 //! handle) hands a value the script never computed to the import that called it. The imports are recording stubs, and
 //! every cell fails if a stub saw the false-derived value, or if the call did not end cpu-budget. Each cell has a control
 //! (unequal strings, no cap) that must see the same value, so a script that never reaches its import cannot pass vacuously.
-//! The refusal cells do the same for an allocation refusal the engine ignores (memory-limit). The real runner under
+//! The refusal cells do the same for an allocation refusal the engine ignores (memory-limit), and the trip cells for a tick-cap
+//! trip raised in the async-generator resolve path (every import, and the getters, Proxy trap and header values a handle's return
+//! supplies); a refusal placed inside those getters is searched out at the heap edge. The real runner under
 //! wasmtime; skipped when it is not built, a panic under RESTACT_REQUIRE_JS=1.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![allow(clippy::disallowed_methods)] // test code compiles the runner directly (ADR-0119 D1 pins production code)
@@ -265,8 +267,7 @@ stopped_value_cases! {
 }
 
 /// The imports whose arguments are strings convert nothing that runs script (a non-string argument is refused before the
-/// import), and a string computed from the compare reaches them through a call, which the engine ends at its entry: the
-/// call after a stop is never made.
+/// import), and the compare the interrupt cut off throws before it builds the string, so no string computed from it reaches them.
 #[test]
 fn a_string_computed_from_a_cut_off_compare_reaches_no_string_import() {
     let calls = "log(s); publish(s, 'n', 'd'); publish('t', 'n', s); compose(s, 'x'); compose('v', s); obj.getAt(s, 'k'); obj.getAt('p', s); obj.removeAt(s, 'k'); caller.claim(s);";
