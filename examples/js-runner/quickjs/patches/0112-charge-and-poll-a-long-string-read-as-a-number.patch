@@ -19,9 +19,9 @@ that neither charged nor polled:
    byte past the copy: 20 fuel. JS_StringToBigInt charged len >> 3 units for the conversion's read; that read now charges itself,
    so only its fixed call charge stays.
  - js_atof scanned the digits of a number other than a BigInt, its fraction and its exponent with no bound but the text's end.
-   They now run in chunks of 2,048 characters as the BigInt scan already did, and are charged JS_POLL_ATOF_SCAN_UNITS a chunk.
- - js_atod (dtoa.c) still reads a long run of digits in one block, about 56 fuel a digit past the significant ones; dtoa.c is
-   outside the files the vendor script lets the series change, so that is left for a separate decision.
+   They now run in chunks of 2,048 characters as the BigInt scan already did, and are charged JS_POLL_ATOF_SCAN_UNITS a chunk;
+   the part of a chunk a scan ends in is charged by a debit, as is the white space short of a window, so a short text read many
+   times pays for what it reads.
 
 The cost on a long input (4,096 characters against 40,960, against the same build without the change): Number of digits 117.1 a
 character against 114.0, of zeros 97.1 against 96.0, of a fraction 112.1 against 107.0, of an exponent of zeros 101.0 against 93.0,
@@ -155,7 +155,7 @@ diff --git a/quickjs.c b/quickjs.c
  #define JS_POLL_ATOF_SCAN_UNITS  256 /* a chunk of the scan, about 30 fuel a character */
  #define JS_POLL_ATOF_COPY_UNITS  128 /* a chunk of the copy, about 15 fuel a character */
  #define JS_POLL_ITERATOR_STEP_UNITS 1 /* one step of a built-in iterator taken by a native consumer (50 to 500 fuel) */
-@@ -13864,27 +13892,49 @@
+@@ -13864,27 +13892,50 @@
      return JS_ToBoolFree(ctx, js_dup(val));
  }
  
@@ -206,12 +206,13 @@ diff --git a/quickjs.c b/quickjs.c
 +        if (js_poll_interrupts_n(ctx, (int64_t)n * JS_POLL_FUEL_SPACE / JS_POLL_FUEL_PER_FIXED_UNIT))
 +            return -1;
 +    }
++    js_interrupt_debit(ctx, (int64_t)n * JS_POLL_FUEL_SPACE / JS_POLL_FUEL_PER_FIXED_UNIT);
 +    *pp = p + n;
 +    return 0;
  }
  
  static inline int js_to_digit(int c)
-@@ -15489,31 +15539,22 @@
+@@ -15489,31 +15540,25 @@
          radix = 10;
      is_float = false;
      p_start = p;
@@ -248,8 +249,11 @@ diff --git a/quickjs.c b/quickjs.c
 +                     js_to_digit((uint8_t)p[1]) < radix))) {
              p++;
          }
-+        if ((uintptr_t)p != stop)
++        if ((uintptr_t)p != stop) {
++            /* the part of a chunk scanned */
++            js_interrupt_debit(ctx, (int64_t)((uintptr_t)p + JS_POLL_ATOF_CHUNK - stop) * JS_POLL_ATOF_SCAN_UNITS / JS_POLL_ATOF_CHUNK);
 +            break;
++        }
 +        if (js_poll_interrupts_n(ctx, JS_POLL_ATOF_SCAN_UNITS)) {
 +            val = JS_EXCEPTION;
 +            goto done;
@@ -257,7 +261,7 @@ diff --git a/quickjs.c b/quickjs.c
      }
      if (!(flags & ATOD_INT_ONLY) && radix == 10) {
          if (*p == '.' && (p > p_start || js_to_digit((uint8_t)p[1]) < radix)) {
-@@ -15521,9 +15562,19 @@
+@@ -15521,9 +15566,22 @@
              p++;
              if (*p == sep)
                  goto fail;
@@ -270,8 +274,11 @@ diff --git a/quickjs.c b/quickjs.c
 +                       (js_to_digit((uint8_t)*p) < radix ||
 +                        (*p == sep && js_to_digit((uint8_t)p[1]) < radix)))
 +                    p++;
-+                if ((uintptr_t)p != stop)
++                if ((uintptr_t)p != stop) {
++                    /* the part of a chunk scanned */
++                    js_interrupt_debit(ctx, (int64_t)((uintptr_t)p + JS_POLL_ATOF_CHUNK - stop) * JS_POLL_ATOF_SCAN_UNITS / JS_POLL_ATOF_CHUNK);
 +                    break;
++                }
 +                if (js_poll_interrupts_n(ctx, JS_POLL_ATOF_SCAN_UNITS)) {
 +                    val = JS_EXCEPTION;
 +                    goto done;
@@ -280,7 +287,7 @@ diff --git a/quickjs.c b/quickjs.c
          }
          if (p > p_start && (*p == 'e' || *p == 'E')) {
              const char *p1 = p + 1;
-@@ -15535,8 +15586,18 @@
+@@ -15535,8 +15593,21 @@
              }
              if (is_digit((uint8_t)*p1)) {
                  p = p1 + 1;
@@ -291,8 +298,11 @@ diff --git a/quickjs.c b/quickjs.c
 +                    while ((uintptr_t)p != stop &&
 +                           (is_digit((uint8_t)*p) || (*p == sep && is_digit((uint8_t)p[1]))))
 +                        p++;
-+                    if ((uintptr_t)p != stop)
++                    if ((uintptr_t)p != stop) {
++                        /* the part of a chunk scanned */
++                        js_interrupt_debit(ctx, (int64_t)((uintptr_t)p + JS_POLL_ATOF_CHUNK - stop) * JS_POLL_ATOF_SCAN_UNITS / JS_POLL_ATOF_CHUNK);
 +                        break;
++                    }
 +                    if (js_poll_interrupts_n(ctx, JS_POLL_ATOF_SCAN_UNITS)) {
 +                        val = JS_EXCEPTION;
 +                        goto done;
@@ -301,7 +311,7 @@ diff --git a/quickjs.c b/quickjs.c
              }
          }
      }
-@@ -15675,15 +15736,18 @@
+@@ -15675,15 +15746,18 @@
              if (!str)
                  return JS_EXCEPTION;
              p = str;
@@ -324,7 +334,7 @@ diff --git a/quickjs.c b/quickjs.c
                          JS_FreeValue(ctx, ret);
                          ret = JS_NAN;
                      }
-@@ -16977,23 +17041,24 @@
+@@ -16977,23 +17051,24 @@
      JS_FreeValue(ctx, val);
      if (!str)
          return JS_EXCEPTION;
@@ -357,7 +367,7 @@ diff --git a/quickjs.c b/quickjs.c
                  JS_FreeValue(ctx, val);
                  val = JS_NAN;
              }
-@@ -49886,9 +49951,12 @@
+@@ -49886,9 +49961,12 @@
          ret = JS_NAN;
      } else {
          p = str;
@@ -373,7 +383,7 @@ diff --git a/quickjs.c b/quickjs.c
      }
      JS_FreeCString(ctx, str);
      return ret;
-@@ -49904,7 +49972,10 @@
+@@ -49904,7 +49982,10 @@
      if (!str)
          return JS_EXCEPTION;
      p = str;

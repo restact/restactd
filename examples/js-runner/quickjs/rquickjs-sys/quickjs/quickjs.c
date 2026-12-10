@@ -13933,6 +13933,7 @@ static __exception int js_skip_spaces_polled(JSContext *ctx, const char **pp)
         if (js_poll_interrupts_n(ctx, (int64_t)n * JS_POLL_FUEL_SPACE / JS_POLL_FUEL_PER_FIXED_UNIT))
             return -1;
     }
+    js_interrupt_debit(ctx, (int64_t)n * JS_POLL_FUEL_SPACE / JS_POLL_FUEL_PER_FIXED_UNIT);
     *pp = p + n;
     return 0;
 }
@@ -15549,8 +15550,11 @@ static JSValue js_atof(JSContext *ctx, const char *str, const char **pp,
                      js_to_digit((uint8_t)p[1]) < radix))) {
             p++;
         }
-        if ((uintptr_t)p != stop)
+        if ((uintptr_t)p != stop) {
+            /* the part of a chunk scanned */
+            js_interrupt_debit(ctx, (int64_t)((uintptr_t)p + JS_POLL_ATOF_CHUNK - stop) * JS_POLL_ATOF_SCAN_UNITS / JS_POLL_ATOF_CHUNK);
             break;
+        }
         if (js_poll_interrupts_n(ctx, JS_POLL_ATOF_SCAN_UNITS)) {
             val = JS_EXCEPTION;
             goto done;
@@ -15568,8 +15572,11 @@ static JSValue js_atof(JSContext *ctx, const char *str, const char **pp,
                        (js_to_digit((uint8_t)*p) < radix ||
                         (*p == sep && js_to_digit((uint8_t)p[1]) < radix)))
                     p++;
-                if ((uintptr_t)p != stop)
+                if ((uintptr_t)p != stop) {
+                    /* the part of a chunk scanned */
+                    js_interrupt_debit(ctx, (int64_t)((uintptr_t)p + JS_POLL_ATOF_CHUNK - stop) * JS_POLL_ATOF_SCAN_UNITS / JS_POLL_ATOF_CHUNK);
                     break;
+                }
                 if (js_poll_interrupts_n(ctx, JS_POLL_ATOF_SCAN_UNITS)) {
                     val = JS_EXCEPTION;
                     goto done;
@@ -15591,8 +15598,11 @@ static JSValue js_atof(JSContext *ctx, const char *str, const char **pp,
                     while ((uintptr_t)p != stop &&
                            (is_digit((uint8_t)*p) || (*p == sep && is_digit((uint8_t)p[1]))))
                         p++;
-                    if ((uintptr_t)p != stop)
+                    if ((uintptr_t)p != stop) {
+                        /* the part of a chunk scanned */
+                        js_interrupt_debit(ctx, (int64_t)((uintptr_t)p + JS_POLL_ATOF_CHUNK - stop) * JS_POLL_ATOF_SCAN_UNITS / JS_POLL_ATOF_CHUNK);
                         break;
+                    }
                     if (js_poll_interrupts_n(ctx, JS_POLL_ATOF_SCAN_UNITS)) {
                         val = JS_EXCEPTION;
                         goto done;
