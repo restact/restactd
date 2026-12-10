@@ -659,8 +659,6 @@ fn compile_child_vm_data_parser_refuses_a_missing_or_malformed_figure() {
     assert_eq!(parse_vm_data_kib(b"VmData:\t99999999999999999999999 kB\n"), None);
 }
 
-// -------------------------------------------------------------------- U7: probe
-
 #[cfg(target_os = "linux")]
 mod probe_real_child {
     use super::*;
@@ -859,8 +857,8 @@ fn compile_child_probe_check_names_are_the_documented_words() {
     assert_eq!(ProbeCheck::BrokenProbe.to_string(), "broken probe");
 }
 
-/// A success the probe cannot prove (VmData did not grow) means the probe's allocation was optimized
-/// away. That is the build's fault, so no override covers it, and it is never "not enforced".
+/// A success the probe cannot prove (VmData did not grow) is evidence that can't be trusted, so it is
+/// never "not enforced" and no override covers it (ADR-0164).
 #[test]
 fn compile_child_a_tight_success_without_vmdata_growth_is_a_broken_probe_the_override_never_covers() {
     type Unprove = fn(&mut ProbeReport);

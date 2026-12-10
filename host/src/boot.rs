@@ -787,9 +787,7 @@ pub(crate) enum ProbeDecision {
 }
 
 /// Decide the boot from the loose and tight probe children (ADR-0164 D2). Pure: the caller runs the
-/// probes. The override covers only *not enforced* and *could not commit*, which a probe proved. A broken
-/// probe (an unproven success, a second thread that never started, an unreadable `VmData`) proves nothing,
-/// so booting on it would waive a check that never ran; a fingerprint mismatch or no answer is the build's.
+/// probes. The override covers only what a probe proved (*not enforced*, *could not commit*), never a broken probe.
 pub(crate) fn decide_compile_probe(
     loose: Result<crate::compile_child::ProbeReport, crate::compile_child::ProbeError>,
     tight: Result<crate::compile_child::ProbeReport, crate::compile_child::ProbeError>,

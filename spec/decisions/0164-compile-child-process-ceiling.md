@@ -17,7 +17,7 @@ fingerprint mismatch or a probe with no answer (D2). **Feature token:** none. **
 
 **Amended (2026-12-08, restactd#1405):** a reset whose quiesce times out, or is skipped because the wasm in-flight cap is `0` or above 4294967295, no longer goes on. It answers `503 unavailable` having changed nothing (ADR-0047's amendment of that date), which closes Residual risk 11.
 
-**Amended (2026-12-09, restactd#2130):** the probe proves each allocation by the growth of the child's `VmData` while it is held, and reads a success that grew less than three quarters of what was asked, a second thread that never started, or a `VmData` that could not be read as a *broken probe*: its evidence cannot be trusted, whether the build's probe allocation was optimized away or the platform refused a thread (for example `EAGAIN`), so neither verdict on the ceiling stands. The refusal names the cause. The host refuses to boot on a broken probe, and `RESTACT_COMPILE_ALLOW_UNENFORCED` never covers it (D2): that override waives a ceiling the probe proved unenforced, and a broken probe proves nothing, so booting on it would waive a check that never ran.
+**Amended (2026-12-09, restactd#2130):** the probe proves each allocation by the growth of the child's `VmData` while it is held, and reads a success that grew less than three quarters of what was asked, a second thread that never started, or a `VmData` that could not be read as a *broken probe*: its evidence cannot be trusted, whether the build's probe allocation was optimized away or the platform refused a thread (for example `EAGAIN`), so neither verdict on the ceiling stands. The refusal names the cause. The host refuses to boot on a broken probe, and `RESTACT_COMPILE_ALLOW_UNENFORCED` never covers it (D2): that override waives a ceiling the probe proved unenforced or could not commit under, and a broken probe proves nothing, so booting on it would waive a check that never ran.
 
 **Amends** three earlier decisions:
 
@@ -158,7 +158,7 @@ three must fail. The host refuses to start in any of these cases:
 An operator whose platform does not enforce the ceiling can set `RESTACT_COMPILE_ALLOW_UNENFORCED`. The host then starts
 despite the first two cases, logs an error-level warning that names the failed check, and says in its boot line that
 the ceiling is not enforced. Every other limit still applies. The override does not cover the last three cases. With
-the first two no compile can succeed, and with a broken probe the ceiling check never ran, so there is nothing for the override to waive; a failed fingerprint or answer points at the build or its packaging, and a broken probe at either the build or the platform (the refusal says which it saw). Refusing by
+a fingerprint mismatch or no answer no compile can succeed, and with a broken probe the ceiling check never ran, so there is nothing for the override to waive; a failed fingerprint or answer points at the build or its packaging, and a broken probe at either the build or the platform (the refusal says which it saw). Refusing by
 default means nobody runs without the bound by accident; the override means a platform such as a kernel before 4.7 can
 still run restactd, by the operator's explicit choice.
 
@@ -407,7 +407,7 @@ the failed check, and an error-level line says what that costs.
   does not enforce `RLIMIT_DATA` for `mmap` could not run restactd at all. Lost to a refusal by default with an
   explicit override.
 - **The override covers every probe failure.** A fingerprint mismatch or a probe with no answer means no compile can
-  succeed, so booting would only give a host whose every deploy fails. Lost.
+  succeed, so booting would only give a host whose every deploy fails, and a broken probe proves nothing about the ceiling, so booting on it would waive a check that never ran. Lost.
 - **The request holds the slot.** A client that closed its connection would free the slot while its child ran on, so
   a loop of abandoned requests could run children outside the pool. Lost to the slot belonging to the compile.
 - **Charge every request that reaches the queue.** Simpler, but a principal holding the slot would then drain the
