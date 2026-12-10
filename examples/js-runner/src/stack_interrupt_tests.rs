@@ -990,3 +990,23 @@ fn a_trip_in_the_constructor_lookup_of_a_completed_generators_return_ends_the_ca
     // A loop of pending promises must reach the tick cap before it reaches the heap cap.
     all_answer(&looping, 1 << 26, Some(TICKS), &|a| cpu_budget(a), "error:cpu-budget (no backstop)");
 }
+
+/// A rope that shares its nodes (`u + u`, sixteen times) has 65,536 leaves behind sixteen nodes. The rebalance the 61st level starts
+/// visits every leaf and builds nodes for it, so it polls: under a small tick cap the call ends as `cpu-budget` inside the
+/// rebalance, whatever catch or finally surrounds it, and with no cap the same script finishes with the right length.
+const SHARED_ROPE: &str = "var t = 'y'.repeat(600), u = t; for (var k = 0; k < 16; k++) u = u + u;";
+
+#[test]
+fn a_rope_rebalance_over_shared_leaves_is_stopped_by_the_tick_cap() {
+    let grow = |wrap: &str| format!("function invoke(i) {{ {SHARED_ROPE} {wrap} return String(u.length); }}");
+    let plain = grow("for (var i = 0; i < 50; i++) u = u + t;");
+    let compound = grow("for (var i = 0; i < 50; i++) u += t;");
+    let caught = grow("try { for (var i = 0; i < 50; i++) u = u + t; } catch (e) { return 'caught'; } finally { u = 'finally'; }");
+    let prepend = grow("for (var i = 0; i < 50; i++) u = t + u;");
+    let cells = [("append", plain.clone()), ("compound append", compound), ("inside try", caught), ("prepend", prepend)];
+    for ticks in 1..=4 {
+        all_answer(&cells, BIG_HEAP, Some(ticks), &|a| cpu_budget(a), "error:cpu-budget (the rebalance polls)");
+    }
+    // The control reaches the same rebalance and finishes: 2^16 leaves and fifty more, 600 characters each.
+    assert_eq!(answer(&plain, BIG_HEAP, None), format!("ok:{}", (65_536 + 50) * 600));
+}

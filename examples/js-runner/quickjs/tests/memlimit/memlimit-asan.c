@@ -1984,6 +1984,51 @@ static void long_string_comparison_stopped_by_the_handler_returns_no_value(void)
     }
 }
 
+/* The handler's context for a stop at the Nth call: its first N - 1 calls decline. */
+struct stop_at {
+    int calls;
+    int stop;
+};
+
+static int interrupt_on_nth_call(JSContext *ctx, void *opaque)
+{
+    struct stop_at *s = opaque;
+    return ++s->calls >= s->stop;
+}
+
+/* A rope rebalance the handler stops partway: the pass frees what it built and the concatenation answers the uncatchable error,
+ * so no handler runs, the operands keep their references (ASan sees a leak or a double free) and the rope the script held before
+ * is intact. The rope doubles itself 16 times (65,536 leaves seen through 16 nodes), so the rebalance the 61st level starts visits
+ * every leaf and polls many times; the cell stops it at each of the first calls. */
+static void rope_rebalance_stopped_by_the_handler_frees_what_it_built(void)
+{
+    int stop;
+    for (stop = 1; stop <= 20; stop++) {
+        struct stop_at s = { 0, stop };
+        JSRuntime *rt = new_runtime();
+        JSContext *ctx = JS_NewContext(rt);
+        JSValue ret = eval(ctx, "var m = 0, t = 'y'.repeat(600), u = t; for (var k = 0; k < 16; k++) u = u + u;");
+        assert(!JS_IsException(ret));
+        JS_FreeValue(ctx, ret);
+        JS_SetInterruptHandler(rt, interrupt_on_nth_call, &s);
+        ret = eval(ctx, "try { for (var i = 0; i < 50; i++) u = u + t; m = 1; } catch (e) { m = 2; } finally { m = 3; }");
+        assert(JS_IsException(ret) && s.calls >= stop);
+        JS_FreeValue(ctx, ret);
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        JS_SetInterruptHandler(rt, NULL, NULL);
+        JS_ResetStopping(rt);
+        /* no catch or finally ran; the loop stopped inside an append, so u is one of the ropes it held before */
+        ret = eval(ctx, "m");
+        assert(!JS_IsException(ret) && JS_VALUE_GET_TAG(ret) == JS_TAG_INT && JS_VALUE_GET_INT(ret) == 0);
+        JS_FreeValue(ctx, ret);
+        ret = eval(ctx, "if ((u + t).length !== u.length + 600 || u.length < 65536 * 600) throw new Error('bad rope'); u.charAt(u.length - 1);");
+        assert(!JS_IsException(ret));
+        JS_FreeValue(ctx, ret);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+    }
+}
+
 static void spin_watchdog(int sig)
 {
     static const char msg[] = "Assertion failed: compiling a \\p{Script=...} class never returned after a failed allocation\n";
@@ -2069,6 +2114,7 @@ static const struct { const char *name; void (*fn)(void); } cells[] = {
     CELL(cng1826_array_find_interrupt_frees_the_element_once),
     CELL(long_string_comparison_stopped_by_the_handler_runs_no_handler),
     CELL(long_string_comparison_stopped_by_the_handler_returns_no_value),
+    CELL(rope_rebalance_stopped_by_the_handler_frees_what_it_built),
     CELL(cng081d50c_unicode_script_allocation_failure),
     CELL(cng081d50c_unicode_script_extensions_allocation_failure),
 };

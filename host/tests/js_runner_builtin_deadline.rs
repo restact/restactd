@@ -349,6 +349,23 @@ hot_setup_cases! {
     json_stringify_with_indent_in_a_loop => "var o = {}; for (var k = 0; k < 100000; k++) o['k' + k] = 1;", "for (;;) { JSON.stringify(o, null, 2); }";
 }
 
+// A string built one 600-character piece at a time is a rope that stays near its depth limit, so it is rebalanced again and again:
+// a pass walks every leaf, builds a new node for it and frees the old one. The bounded forms stop at 8,000, 30,000 and 100,000
+// leaves and then spin, so the stretch a rebalance of that many leaves leaves between two clock reads is measured.
+hot_setup_cases! {
+    rope_rebalance_append_600_chars_8000_times => "var r = '', t = 'y'.repeat(600);", "for (var n = 0; n < 8000; n++) { r = r + t; } for (;;) {}";
+    rope_rebalance_append_600_chars_30000_times => "var r = '', t = 'y'.repeat(600);", "for (var n = 0; n < 30000; n++) { r = r + t; } for (;;) {}";
+    rope_rebalance_append_600_chars_100000_times => "var r = '', t = 'y'.repeat(600);", "for (var n = 0; n < 100000; n++) { r = r + t; } for (;;) {}";
+    rope_rebalance_append_600_chars_unbounded => "var r = '', t = 'y'.repeat(600);", "for (;;) { r = r + t; }";
+    rope_rebalance_compound_append_600_chars_unbounded => "var r = '', t = 'y'.repeat(600);", "for (;;) { r += t; }";
+    rope_rebalance_compound_append_600_chars_30000_times => "var r = '', t = 'y'.repeat(600);", "for (var n = 0; n < 30000; n++) { r += t; } for (;;) {}";
+    rope_rebalance_append_600_wide_chars_30000_times => "var r = '', t = String.fromCharCode(257).repeat(600);", "for (var n = 0; n < 30000; n++) { r = r + t; } for (;;) {}";
+    rope_rebalance_append_600_wide_chars_unbounded => "var r = '', t = String.fromCharCode(257).repeat(600);", "for (;;) { r = r + t; }";
+    rope_rebalance_prepend_600_chars_30000_times => "var r = '', t = 'y'.repeat(600);", "for (var n = 0; n < 30000; n++) { r = t + r; } for (;;) {}";
+    rope_rebalance_append_513_chars_30000_times => "var r = '', t = 'y'.repeat(513);", "for (var n = 0; n < 30000; n++) { r = r + t; } for (;;) {}";
+    rope_rebalance_append_9000_chars_30000_times => "var r = '', t = 'y'.repeat(9000);", "for (var n = 0; n < 30000; n++) { r = r + t; } for (;;) {}";
+}
+
 // The name list is one stretch of tens of millions of fuel at 200k properties; what stays above the ceiling there is the free of
 // the dropped result array or iterator, one stretch of a huge object (#1489), so the cells stop at the size the free fits in.
 hot_setup_cases! {
