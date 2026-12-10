@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { REPO_URL, REPO_BRANCH } from '../site.config.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '../..');
@@ -196,7 +197,6 @@ const SCHEME = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 export function rewriteLinks(md, { srcPath, pages, repoUrl, base = '', root }) {
   const dir = path.posix.dirname(srcPath);
   const byPageSrc = new Map(pages.map((p) => [p.src, p]));
-  const repo = repoUrl.replace(/\/+$/, '');
   const rewrite = (target) => {
     if (!target || SCHEME.test(target) || target.startsWith('#') || target.startsWith('/')) return target;
     const hashAt = target.indexOf('#');
@@ -210,7 +210,7 @@ export function rewriteLinks(md, { srcPath, pages, repoUrl, base = '', root }) {
     if (resolved.startsWith('..') || !fs.existsSync(disk)) {
       throw new Error(`${srcPath}: link target not found: ${target}`);
     }
-    return `${repo}/${fs.statSync(disk).isDirectory() ? 'tree' : 'blob'}/main/${resolved}${anchor}`;
+    return `${repoUrl}/${fs.statSync(disk).isDirectory() ? 'tree' : 'blob'}/${REPO_BRANCH}/${resolved}${anchor}`;
   };
   return mapLines(md, (line, inFence) => {
     if (inFence) return undefined;
@@ -326,10 +326,11 @@ export function readManifest(file) {
   return m;
 }
 
-/* `editUrl` points the page's "Edit page" link at the docs/ source it was copied from, not the
-   generated copy; a generated page has no source to edit, so it gets `false`. */
+/* `editUrl` points the page's "Edit page" link at the source file it was copied from (under docs/,
+   or CHANGELOG.md at the root), not the generated copy; a generated page has no source to edit, so it
+   gets `false`. repoUrl arrives without a trailing slash (sync). */
 function frontmatter({ title, description }, entry, repoUrl, editable = true) {
-  const editUrl = editable ? JSON.stringify(`${repoUrl.replace(/\/+$/, '')}/edit/main/${entry.src}`) : 'false';
+  const editUrl = editable ? JSON.stringify(`${repoUrl}/edit/${REPO_BRANCH}/${entry.src}`) : 'false';
   return `---\ntitle: ${JSON.stringify(title)}\ndescription: ${JSON.stringify(description)}\neditUrl: ${editUrl}\nsidebar:\n  label: ${JSON.stringify(entry.label)}\n  order: ${Number(entry.order ?? 0)}\n---\n`;
 }
 
@@ -364,7 +365,8 @@ function allViewsBody(c4Dir, mode) {
   return intro + keys.map((k) => `## ${viewLabel(k, keys)}\n\n${embedC4(`<!-- c4:${k} -->`, c4Dir, mode)}\n`).join('\n');
 }
 
-export function sync({ root, manifest, out, publicDir = path.join(root, 'docs-site/public'), c4Dir, c4Missing = 'fail', allowMissing = false, repoUrl, base = '' }) {
+export function sync({ root, manifest, out, publicDir = path.join(root, 'docs-site/public'), c4Dir, c4Missing = 'fail', allowMissing = false, repoUrl = REPO_URL, base = '' }) {
+  repoUrl = repoUrl.replace(/\/+$/, '');
   const errors = [];
   const slugs = new Map();
   for (const p of manifest) {
@@ -439,7 +441,7 @@ function main(argv) {
       c4Dir: path.resolve(opt['c4-dir'] ?? path.join(root, 'docs-site/build/c4')),
       c4Missing: mode,
       allowMissing: !!opt.allowMissing,
-      repoUrl: opt['repo-url'] ?? 'https://github.com/restact/restactd',
+      repoUrl: opt['repo-url'],
       base: (opt.base ?? process.env.DOCS_BASE ?? '').replace(/\/+$/, ''),
     });
     if (r.errors.length) {

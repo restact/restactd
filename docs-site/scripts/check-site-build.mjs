@@ -18,6 +18,9 @@
  *     to turn this off), the dist page's rendered text inside its `sl-markdown-content` div must be
  *     at least MIN_BODY_RATIO of the source markdown's character count (frontmatter stripped). A page
  *     with no such div counts as 0 characters. Generated sources are skipped.
+ *   - Edit links: with `--repo-root`, every synced page's "Edit page" link is
+ *     `<REPO_URL>/edit/<REPO_BRANCH>/<src>` and that file exists under the root; the generated page has none.
+ *     In any case no page links an edit into docs-site/src/content/docs/ except its index.mdx.
  *   - `<dist>/llms.txt` must exist with a `# restactd` heading; `llms-full.txt` and `llms-small.txt` must exist.
  *   - Exit 1 if any violation is found (each printed on stderr), exit 0 otherwise.
  */
@@ -25,6 +28,7 @@
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { slugPath } from "./sync-content.mjs";
+import { REPO_URL, REPO_BRANCH } from "../site.config.mjs";
 
 const HARDCODED_PAGES = ["architecture/c4-all-views"];
 
@@ -38,6 +42,21 @@ const COLLISION_LINE_RE = /Could not render .* conflicts with higher priority ro
 const MIN_BODY_RATIO = 0.2;
 
 const ERROR_LINE_RE = /\[ERROR\]/;
+
+// Starlight's "Edit page" anchor.
+const EDIT_LINK_RE = /<a href="([^"]*)"[^>]*class="[^"]*sl-flex print:hidden/g;
+const CONTENT_TREE_EDIT = `${REPO_URL}/edit/${REPO_BRANCH}/docs-site/src/content/docs/`;
+
+const pageIndexPath = (dist, slug) => path.join(dist, ...slugPath("", slug).split("/").filter(Boolean), "index.html");
+const editLinksOf = (html) => [...html.matchAll(EDIT_LINK_RE)].map((m) => m[1]);
+
+function htmlFilesUnder(dir) {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
+    const p = path.join(dir, e.name);
+    if (e.isDirectory()) return e.name === "_astro" ? [] : htmlFilesUnder(p);
+    return e.name.endsWith(".html") ? [p] : [];
+  });
+}
 
 function parseArgs(argv) {
   const opts = { dist: null, manifest: null, buildLog: null, repoRoot: null };
@@ -111,6 +130,20 @@ export function checkSiteBuild(opts) {
       violations.push(`${slug}: a diagram canvas carries an inline min-width; diagrams fit the column`);
     }
 
+    // Edit link: off unless --repo-root is supplied.
+    if (opts.repoRoot) {
+      const links = editLinksOf(pageHtml);
+      if (entry.src.startsWith("generated:")) {
+        if (links.length) violations.push(`${slug}: the generated page has an Edit link (${links[0]}); it has no source to edit`);
+      } else if (links.length === 0) {
+        violations.push(`${slug}: no Edit link`);
+      } else {
+        const expected = `${REPO_URL}/edit/${REPO_BRANCH}/${entry.src}`;
+        if (links[0] !== expected) violations.push(`${slug}: Edit link ${links[0]} expected ${expected}`);
+        else if (!existsSync(path.join(opts.repoRoot, entry.src))) violations.push(`${slug}: Edit link source ${entry.src} does not exist under the repo root`);
+      }
+    }
+
     // Minimum body: off unless --repo-root is supplied; skipped per entry when `src` is not a file there.
     if (!opts.repoRoot) continue;
     const srcPath = path.join(opts.repoRoot, entry.src);
@@ -133,6 +166,15 @@ export function checkSiteBuild(opts) {
   for (const slug of HARDCODED_PAGES) {
     if (!distHasPage(opts.dist, slug)) {
       violations.push(`dist missing hardcoded page: ${slug}`);
+    }
+  }
+
+  // A copied page edits its source, never the generated copy; only the hand-written home page links into the content tree.
+  for (const f of htmlFilesUnder(opts.dist)) {
+    for (const href of editLinksOf(readFileSync(f, "utf8"))) {
+      if (href.startsWith(CONTENT_TREE_EDIT) && href !== `${CONTENT_TREE_EDIT}index.mdx`) {
+        violations.push(`${path.relative(opts.dist, f)}: Edit link points into the generated content tree: ${href}`);
+      }
     }
   }
 

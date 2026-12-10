@@ -167,6 +167,22 @@ test('CLI: generates architecture/c4-all-views.md with every .mmd, context first
   assert.match(p, /^[^#\n].*\.\n/m, 'a one-sentence intro');
   assert.match(p, /```mermaid\nC4Container/);
   assert.match(p, /```mermaid\nC4Context/);
+  assert.match(p, /\neditUrl: false\n/, 'a generated page has no source to edit');
+});
+
+test('CLI: without --repo-url the edit link uses the site config repository and branch', async () => {
+  const { REPO_URL, REPO_BRANCH } = await import(pathToFileURL(path.join(HERE, '../site.config.mjs')).href);
+  const { root, out } = setup();
+  const r = spawnSync(process.execPath, [SYNC, '--root', root, '--manifest', path.join(root, 'manifest.json'), '--out', out,
+    '--c4-dir', path.join(root, 'c4')], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(fs.readFileSync(path.join(out, 'start/intro.md'), 'utf8').includes(`editUrl: "${REPO_URL}/edit/${REPO_BRANCH}/docs/intro.md"\n`));
+});
+
+test('CLI: a repo URL with a trailing slash still gives a clean edit link', () => {
+  const { root, out } = setup();
+  assert.equal(run(root, out, '--repo-url', `${REPO}/`).status, 0);
+  assert.ok(fs.readFileSync(path.join(out, 'start/intro.md'), 'utf8').includes(`editUrl: "${REPO}/edit/main/docs/intro.md"\n`));
 });
 
 test('CLI: a missing c4 view fails by default and passes with --c4-missing placeholder', () => {
@@ -194,6 +210,7 @@ test('CLI: a missing src fails unless --allow-missing, which writes a marked stu
   const stub = fs.readFileSync(path.join(out, 'guides/later.md'), 'utf8');
   assert.match(stub, /title: "Later"/);
   assert.match(stub, /This page is a stub/);
+  assert.match(stub, /\neditUrl: false\n/, 'a stub has no source to edit');
 });
 
 test('CLI: a duplicate slug fails naming the slug', () => {

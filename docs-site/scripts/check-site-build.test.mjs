@@ -20,10 +20,12 @@ const tmp = () => {
 after(() => {
   for (const d of tmpDirs) fs.rmSync(d, { recursive: true, force: true });
 });
-const page = (dist, slug, text = 'x') => {
+const EDIT_BASE = 'https://github.com/restact/restactd/edit/main/';
+const editLink = (href) => `<a href="${href}" class="sl-flex print:hidden" data-astro-cid-x><svg></svg>Edit page</a>`;
+const page = (dist, slug, text = 'x', edit = '') => {
   const f = path.join(dist, ...slugPath('', slug).split('/').filter(Boolean), 'index.html');
   fs.mkdirSync(path.dirname(f), { recursive: true });
-  fs.writeFileSync(f, `<html><div class="sl-markdown-content">${text}</div><footer></footer></html>`);
+  fs.writeFileSync(f, `<html><div class="sl-markdown-content">${text}</div><footer>${edit ? editLink(edit) : ''}</footer></html>`);
 };
 const manifestOf = (d, entries) => {
   const f = path.join(d, 'm.json');
@@ -108,15 +110,43 @@ test('minimum body: a page rendered as a bare title fails when --repo-root is gi
   llms(dist);
   fs.mkdirSync(path.join(d, 'repo/docs'), { recursive: true });
   fs.writeFileSync(path.join(d, 'repo/docs/a.md'), `---\ntitle: A\n---\n${'word '.repeat(200)}`);
-  page(dist, 'a/one', 'tiny');
+  page(dist, 'a/one', 'tiny', `${EDIT_BASE}docs/a.md`);
   page(dist, 'architecture/c4-all-views', 'tiny');
   const m = manifestOf(d, [{ src: 'docs/a.md', slug: 'a/one' }, GEN]);
   assert.deepEqual(checkSiteBuild({ dist, manifest: m }), []);
   const v = checkSiteBuild({ dist, manifest: m, repoRoot: path.join(d, 'repo') });
   assert.equal(v.length, 1);
   assert.match(v[0], /truncated: a\/one/);
-  page(dist, 'a/one', 'word '.repeat(150));
+  page(dist, 'a/one', 'word '.repeat(150), `${EDIT_BASE}docs/a.md`);
   assert.deepEqual(checkSiteBuild({ dist, manifest: m, repoRoot: path.join(d, 'repo') }), []);
+});
+
+test('edit links: each synced page points at its source on main; the generated page has none; nothing points into the content tree', () => {
+  const d = tmp();
+  const dist = path.join(d, 'dist');
+  llms(dist);
+  const repoRoot = path.join(d, 'repo');
+  fs.mkdirSync(path.join(repoRoot, 'docs'), { recursive: true });
+  fs.writeFileSync(path.join(repoRoot, 'docs/a.md'), 'word '.repeat(10));
+  const m = manifestOf(d, [{ src: 'docs/a.md', slug: 'a/one' }, GEN]);
+  const run = (link, genLink = '') => {
+    page(dist, 'a/one', 'word '.repeat(10), link);
+    page(dist, 'architecture/c4-all-views', 'x', genLink);
+    return checkSiteBuild({ dist, manifest: m, repoRoot }).join('\n');
+  };
+  assert.equal(run(`${EDIT_BASE}docs/a.md`), '');
+  assert.match(run(''), /a\/one: no Edit link/);
+  assert.match(run(`${EDIT_BASE}docs/other.md`), /a\/one: Edit link .*docs\/other\.md.* expected .*docs\/a\.md/);
+  assert.match(run(`${EDIT_BASE}docs-site/src/content/docs/a/one.md`), /content\/docs\/a\/one\.md/);
+  assert.match(run(`${EDIT_BASE}docs/a.md`, `${EDIT_BASE}docs/a.md`), /c4-all-views: .*Edit link/);
+  // The source must exist under the repo root, so a link to a file that is not there fails.
+  fs.rmSync(path.join(repoRoot, 'docs/a.md'));
+  assert.match(run(`${EDIT_BASE}docs/a.md`), /a\/one: .*docs\/a\.md.* does not exist/);
+  // The hand-written home page keeps its own link into the content tree.
+  fs.writeFileSync(path.join(repoRoot, 'docs/a.md'), 'x');
+  page(dist, 'a/one', 'word '.repeat(10), `${EDIT_BASE}docs/a.md`);
+  fs.writeFileSync(path.join(dist, 'index.html'), `<html>${editLink(`${EDIT_BASE}docs-site/src/content/docs/index.mdx`)}</html>`);
+  assert.equal(checkSiteBuild({ dist, manifest: m, repoRoot }).join('\n'), '');
 });
 
 test('CLI: exit 1 with the violations on stderr, 0 when clean, 1 for a missing argument', () => {

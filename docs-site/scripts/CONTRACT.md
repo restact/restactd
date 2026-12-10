@@ -98,7 +98,7 @@ CLI: `node sync-content.mjs [--root DIR] [--manifest FILE] [--out DIR] [--c4-dir
 fail|placeholder] [--allow-missing] [--repo-url URL] [--base PATH]`. Added flag `--base` (default env
 `DOCS_BASE`, else ''): URL prefix for rewritten page links, no trailing slash. Defaults: manifest
 `<root>/docs-site/content.manifest.json`, out `<root>/docs-site/src/content/docs`, c4-dir
-`<root>/docs-site/build/c4`, c4-missing `fail`, repo-url `https://github.com/restact/restactd`.
+`<root>/docs-site/build/c4`, c4-missing `fail`, repo-url `REPO_URL` from `docs-site/site.config.mjs` (the branch in links is its `REPO_BRANCH`).
 Errors print to stderr and exit 1 (never 0): missing src (unless `--allow-missing`), duplicate slug (message
 names it), a link to a nonexistent file (names the target), a missing C4 view in fail mode (names the key).
 
@@ -107,12 +107,14 @@ Pipeline per page: `stripOmitted` -> (`stripRefs`, flagged entries only) -> `toS
 ---
 title: "<JSON-quoted>"
 description: "<JSON-quoted>"
+editUrl: "<repo-url>/edit/<branch>/<src>"
 sidebar:
   label: "<manifest label>"
   order: <manifest order>
 ---
 <body>
 ```
+`editUrl` aims the page's "Edit page" link at its source; the generated page and the stubs get `editUrl: false`.
 Before writing, wipe `<out>` except top-level `index.mdx` and `404.md`. A missing src with
 `--allow-missing` writes a page (title = label) whose body contains `This page is a stub`.
 `<slug>` of the generated entry gets one section `## <Key>` + mermaid fence per `structurizr-<Key>.mmd`,
