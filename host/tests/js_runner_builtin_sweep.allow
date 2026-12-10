@@ -1,3 +1,5 @@
 // Functions the builtin sweep reads over 10M fuel between clock reads, each with the open issue that charges it.
-// One entry a line: FUNCTION-ID #ISSUE one-line reason. A trailing * names every id with that prefix.
-// The sweep fails on a function over the bound that no entry names, and on an entry whose function is now under it.
+// One entry a line: FUNCTION-ID #ISSUE one-line reason. The id is exact (the sweep prints it); a prefix or `*` is refused, because
+// a reading is per function and a wildcard would hide a new one. The issue is a real, filed number: a placeholder is refused.
+// The sweep fails on a function over the bound that no entry names, and on an entry whose function reads 9M or less now
+// (the margin keeps a function near the bound from flipping with an unrelated input).

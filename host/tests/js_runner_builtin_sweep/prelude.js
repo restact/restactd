@@ -10,10 +10,24 @@ var __S = (function () {
   var runnerGlobals = { log: 1, console: 1, compose: 1, publish: 1, obj: 1, llm: 1, caller: 1, request: 1, response: 1, invoke: 1, handle: 1, __S: 1 };
 
   function bigStr() { return 'a'.repeat(1 << 20); }
-  function bigArr() { var a = []; for (var i = 0; i < 100000; i++) a.push((i * 7919) % 100003); return a; }
-  function bigObj() { var o = {}; for (var i = 0; i < 20000; i++) o['k' + i] = i; return o; }
-  function bigMap() { var m = new Map(); for (var i = 0; i < 20000; i++) m.set('k' + i, i); return m; }
-  function bigSet() { var s = new Set(); for (var i = 0; i < 20000; i++) s.add('k' + i); return s; }
+  // Each is built once per instance and copied by a native, so a pool of receivers costs little setup fuel.
+  var baseArr, baseObj, baseMap, baseSet;
+  function bigArr() {
+    if (!baseArr) { baseArr = []; for (var i = 0; i < 100000; i++) baseArr.push((i * 7919) % 100003); }
+    return baseArr.slice();
+  }
+  function bigObj() {
+    if (!baseObj) { baseObj = {}; for (var i = 0; i < 20000; i++) baseObj['k' + i] = i; }
+    return Object.assign({}, baseObj);
+  }
+  function bigMap() {
+    if (!baseMap) { baseMap = new Map(); for (var i = 0; i < 20000; i++) baseMap.set('k' + i, i); }
+    return new Map(baseMap);
+  }
+  function bigSet() {
+    if (!baseSet) { baseSet = new Set(); for (var i = 0; i < 20000; i++) baseSet.add('k' + i); }
+    return new Set(baseSet);
+  }
   function forever() { return (function* () { for (;;) yield 1; })(); }
   function foreverAsync() { return (async function* () { for (;;) yield 1; })(); }
 
@@ -46,7 +60,12 @@ var __S = (function () {
     '%MapIteratorPrototype%': function () { return new Map([[1, 2]]).entries(); },
     '%SetIteratorPrototype%': function () { return new Set([1, 2]).values(); },
     '%RegExpStringIteratorPrototype%': function () { return 'abab'.matchAll(/a/g); },
-    '%IteratorPrototype%': forever,
+    'Iterator.prototype': function () { return [1, 2, 3].values(); },
+    '%AsyncIteratorPrototype%': foreverAsync,
+    'Uint8Array.prototype': function () { return new Uint8Array(16); },
+    'DisposableStack.prototype': function () { var s = new DisposableStack(); s.defer(function () {}); return s; },
+    'AsyncDisposableStack.prototype': function () { var s = new AsyncDisposableStack(); s.defer(function () {}); return s; },
+    'DOMException.prototype': function () { return new DOMException('m', 'AbortError'); },
     '%IteratorHelperPrototype%': function () { return forever().map(function (x) { return x; }); },
     '%WrapForValidIteratorPrototype%': function () { return Iterator.from({ next: function () { return { value: 1, done: false }; } }); },
     '%GeneratorFunction.prototype%': function () { return function* () {}; },
@@ -55,8 +74,14 @@ var __S = (function () {
     '%AsyncGeneratorFunction.prototype%.prototype': foreverAsync,
     '%AsyncFunction.prototype%': function () { return async function () {}; }
   };
-  // The receivers that grow with the input: a long string, an array, a typed array, a collection.
+  function bigStack(S) { var s = new S(); for (var i = 0; i < 50000; i++) s.defer(Math.abs); return s; }
+  // The receivers that grow with the input: a long string, an array, a typed array, a collection, a stack of native callbacks.
   var longRecv = {
+    'Iterator.prototype': function () { return bigArr().values(); },
+    'Uint8Array.prototype': function () { return new Uint8Array(1 << 20); },
+    'DisposableStack.prototype': function () { return bigStack(DisposableStack); },
+    'AsyncDisposableStack.prototype': function () { return bigStack(AsyncDisposableStack); },
+    'DOMException.prototype': function () { return new DOMException('a'.repeat(1 << 20), 'AbortError'); },
     'String.prototype': bigStr,
     'Array.prototype': bigArr,
     'Object.prototype': bigObj,
@@ -83,7 +108,9 @@ var __S = (function () {
     La: function () { return [bigArr()]; },
     Lo: function () { return [bigObj()]; },
     // 50k integer keys: the name list sorts them (Object.keys, JSON.stringify, for-in).
-    Li: function () { var o = {}; for (var i = 0; i < 50000; i++) o[i] = 1; return [o]; }
+    Li: function () { var o = {}; for (var i = 0; i < 50000; i++) o[i] = 1; return [o]; },
+    // A size near the runner's memory cap: allocation and fill of a count the script chose.
+    Ln: function () { return [1 << 24]; }
   };
 
   var entries = [], seenObj = new Set(), seenFn = new Set();
@@ -122,7 +149,6 @@ var __S = (function () {
     ['%MapIteratorPrototype%', function () { return protoOf(new Map()[Symbol.iterator]()); }],
     ['%SetIteratorPrototype%', function () { return protoOf(new Set()[Symbol.iterator]()); }],
     ['%RegExpStringIteratorPrototype%', function () { return protoOf(''.matchAll(/a/g)); }],
-    ['%IteratorPrototype%', function () { return protoOf(protoOf([][Symbol.iterator]())); }],
     ['%IteratorHelperPrototype%', function () { return protoOf([].values().map(function (x) { return x; })); }],
     ['%WrapForValidIteratorPrototype%', function () { return protoOf(Iterator.from({ next: function () {} })); }],
     ['%GeneratorFunction.prototype%', function () { return protoOf(function* () {}); }],
@@ -137,18 +163,47 @@ var __S = (function () {
   try { var tte = gopd(Function.prototype, 'caller'); if (tte && tte.get) add(tte.get, '%ThrowTypeError%', Function.prototype, 'Function.prototype'); } catch (e) {}
   try { add(Proxy.revocable({}, {}).revoke, 'Proxy.revocable()#revoke', null, ''); } catch (e) {}
   try { new Promise(function (res, rej) { add(res, 'Promise#resolve', null, ''); add(rej, 'Promise#reject', null, ''); }); } catch (e) {}
+  // Natives a builtin creates per call and hands to script: the element functions of the combinators, the functions finally
+  // wraps its callback in, the capability executor and a bound function.
+  function grab(id, run) { try { run(function (f) { add(f, id, null, ''); }); } catch (e) {} }
+  function thenable(take) { return { then: function (a, b) { take(a, b); } }; }
+  grab('Promise.all#resolveElement', function (t) { Promise.all([thenable(function (a) { t(a); })]); });
+  grab('Promise.allSettled#resolveElement', function (t) { Promise.allSettled([thenable(function (a, b) { t(a); t(b); })]); });
+  grab('Promise.any#rejectElement', function (t) { Promise.any([thenable(function (a, b) { t(b); })]); });
+  grab('Promise.prototype.finally#thenFinally', function (t) { var p = Promise.resolve(1); p.then = function (a, b) { t(a); t(b); }; p.finally(function () {}); });
+  grab('Promise#capabilityExecutor', function (t) { Promise.resolve.call(function (ex) { t(ex); ex(function () {}, function () {}); }, 1); });
+  grab('Function.prototype.bind#bound', function (t) { t(function () {}.bind(null)); });
 
-  function receiver(e, long) {
-    if (e.holder === null || e.holder === G) return undefined;
-    var t = long ? longRecv : recv;
-    var mk = t[e.holderId];
-    return mk ? mk() : e.holder;
+  // The holders whose methods can empty or detach their receiver; building a pool of the others only spends setup fuel.
+  var emptiable = { 'Array.prototype': 1, 'Map.prototype': 1, 'Set.prototype': 1, 'ArrayBuffer.prototype': 1, 'Iterator.prototype': 1,
+    'DisposableStack.prototype': 1, 'AsyncDisposableStack.prototype': 1 };
+  // A function that empties its receiver (clear, shift, dispose, transfer) is only measured on the first call, so the loop
+  // cycles a pool built before the marker.
+  function receivers(e, long) {
+    if (e.holder === null || e.holder === G) return [undefined];
+    var mk = (long ? longRecv : recv)[e.holderId], n = long && emptiable[e.holderId] ? 3 : 1, out = [];
+    for (var i = 0; i < n; i++) out.push(mk ? mk() : e.holder);
+    return out;
+  }
+  // A prototype-like holder with a method and no receiver entry would be called on the prototype itself, so only its
+  // TypeError path would be measured.
+  function missingReceivers() {
+    var seen = {}, out = [];
+    for (var i = 0; i < entries.length; i++) {
+      var h = entries[i].holderId;
+      if (entries[i].holder === null || seen[h]) continue;
+      seen[h] = 1;
+      if (/prototype%?$/i.test(h) && !recv[h]) out.push(h);
+    }
+    return out;
   }
   return {
     fns: entries, ra: ra, rc: rc, log: lg,
-    receiver: receiver,
+    receivers: receivers,
     hasLong: function (e) { return e.holder !== null && e.holder !== G && !!longRecv[e.holderId]; },
     shape: function (name) { return shapes[name](); },
-    list: function () { return JSON.stringify(entries.map(function (e) { return [e.id, e.ctor ? 1 : 0, this.hasLong(e) ? 1 : 0]; }, this)); }
+    list: function () {
+      return JSON.stringify({ funs: entries.map(function (e) { return [e.id, e.ctor ? 1 : 0, this.hasLong(e) ? 1 : 0]; }, this), missing: missingReceivers() });
+    }
   };
 })();
