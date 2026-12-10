@@ -23911,43 +23911,53 @@ static int js_async_generator_await(JSContext *ctx,
     return -1;
 }
 
-static void js_async_generator_resolve_or_reject(JSContext *ctx,
-                                                 JSAsyncGeneratorData *s,
-                                                 JSValueConst result,
-                                                 int is_reject)
+/* -1 when the resolving function raised an uncatchable error (an interrupt, a stack overflow): the error stays pending for the
+   caller to return, and the generator's state machine does not go on. The request is released either way. */
+static int js_async_generator_resolve_or_reject(JSContext *ctx,
+                                                JSAsyncGeneratorData *s,
+                                                JSValueConst result,
+                                                int is_reject)
 {
     JSAsyncGeneratorRequest *next;
     JSValue ret;
+    int res = 0;
 
     next = list_entry(s->queue.next, JSAsyncGeneratorRequest, link);
     list_del(&next->link);
     ret = JS_Call(ctx, next->resolving_funcs[is_reject], JS_UNDEFINED, 1,
                   &result);
+    if (JS_IsException(ret) && js_uncatchable_pending(ctx))
+        res = -1;
     JS_FreeValue(ctx, ret);
     JS_FreeValue(ctx, next->result);
     JS_FreeValue(ctx, next->promise);
     JS_FreeValue(ctx, next->resolving_funcs[0]);
     JS_FreeValue(ctx, next->resolving_funcs[1]);
     js_free(ctx, next);
+    return res;
 }
 
-static void js_async_generator_resolve(JSContext *ctx,
-                                       JSAsyncGeneratorData *s,
-                                       JSValueConst value,
-                                       bool done)
+static int js_async_generator_resolve(JSContext *ctx,
+                                      JSAsyncGeneratorData *s,
+                                      JSValueConst value,
+                                      bool done)
 {
     JSValue result;
+    int res;
     result = js_create_iterator_result(ctx, js_dup(value), done);
-    /* XXX: better exception handling ? */
-    js_async_generator_resolve_or_reject(ctx, s, result, 0);
+    /* the iterator result could not be built: the error stays pending and the request stays queued */
+    if (JS_IsException(result))
+        return -1;
+    res = js_async_generator_resolve_or_reject(ctx, s, result, 0);
     JS_FreeValue(ctx, result);
- }
+    return res;
+}
 
-static void js_async_generator_reject(JSContext *ctx,
-                                       JSAsyncGeneratorData *s,
-                                       JSValueConst exception)
+static int js_async_generator_reject(JSContext *ctx,
+                                     JSAsyncGeneratorData *s,
+                                     JSValueConst exception)
 {
-    js_async_generator_resolve_or_reject(ctx, s, exception, 1);
+    return js_async_generator_resolve_or_reject(ctx, s, exception, 1);
 }
 
 static void js_async_generator_complete(JSContext *ctx,
@@ -24001,13 +24011,15 @@ static int js_async_generator_completed_return(JSContext *ctx,
     return res;
 }
 
-/* -1 when the generator's body ended with an uncatchable error (an interrupt, a stack overflow): the error stays
-   pending for the caller to return, and no request is rejected with it, since a script that saw it could go on. */
+/* -1 when the generator's body ended with an uncatchable error (an interrupt, a stack overflow), or when resolving or
+   rejecting a request raised one: the error stays pending for the caller to return, and no request is rejected with it,
+   since a script that saw it could go on. */
 static int js_async_generator_resume_next(JSContext *ctx,
                                           JSAsyncGeneratorData *s)
 {
     JSAsyncGeneratorRequest *next;
     JSValue func_ret, value;
+    int ret;
 
     for(;;) {
         if (list_empty(&s->queue))
@@ -24029,14 +24041,16 @@ static int js_async_generator_resume_next(JSContext *ctx,
             break;
         case JS_ASYNC_GENERATOR_STATE_COMPLETED:
             if (next->completion_type == GEN_MAGIC_NEXT) {
-                js_async_generator_resolve(ctx, s, JS_UNDEFINED, true);
+                if (js_async_generator_resolve(ctx, s, JS_UNDEFINED, true) < 0)
+                    return -1;
             } else if (next->completion_type == GEN_MAGIC_RETURN) {
                 s->state = JS_ASYNC_GENERATOR_STATE_AWAITING_RETURN;
                 if (js_async_generator_completed_return(ctx, s, next->result) < 0 &&
                     js_uncatchable_pending(ctx))
                     return -1;
             } else {
-                js_async_generator_reject(ctx, s, next->result);
+                if (js_async_generator_reject(ctx, s, next->result) < 0)
+                    return -1;
             }
             goto done;
         case JS_ASYNC_GENERATOR_STATE_SUSPENDED_YIELD:
@@ -24066,10 +24080,12 @@ static int js_async_generator_resume_next(JSContext *ctx,
                 }
                 value = JS_GetException(ctx);
                 js_async_generator_complete(ctx, s);
-                js_async_generator_reject(ctx, s, value);
+                ret = js_async_generator_reject(ctx, s, value);
                 JS_FreeValue(ctx, value);
+                if (ret < 0)
+                    return -1;
             } else if (JS_VALUE_GET_TAG(func_ret) == JS_TAG_INT) {
-                int func_ret_code, ret;
+                int func_ret_code;
                 value = s->func_state.frame.cur_sp[-1];
                 s->func_state.frame.cur_sp[-1] = JS_UNDEFINED;
                 func_ret_code = JS_VALUE_GET_INT(func_ret);
@@ -24080,8 +24096,10 @@ static int js_async_generator_resume_next(JSContext *ctx,
                         s->state = JS_ASYNC_GENERATOR_STATE_SUSPENDED_YIELD_STAR;
                     else
                         s->state = JS_ASYNC_GENERATOR_STATE_SUSPENDED_YIELD;
-                    js_async_generator_resolve(ctx, s, value, false);
+                    ret = js_async_generator_resolve(ctx, s, value, false);
                     JS_FreeValue(ctx, value);
+                    if (ret < 0)
+                        return -1;
                     break;
                 case FUNC_RET_AWAIT:
                     ret = js_async_generator_await(ctx, s, value);
@@ -24102,8 +24120,10 @@ static int js_async_generator_resume_next(JSContext *ctx,
                 value = s->func_state.frame.cur_sp[-1];
                 s->func_state.frame.cur_sp[-1] = JS_UNDEFINED;
                 js_async_generator_complete(ctx, s);
-                js_async_generator_resolve(ctx, s, value, true);
+                ret = js_async_generator_resolve(ctx, s, value, true);
                 JS_FreeValue(ctx, value);
+                if (ret < 0)
+                    return -1;
             }
             break;
         default:
@@ -24133,9 +24153,11 @@ static JSValue js_async_generator_resolve_function(JSContext *ctx,
         s->return_registered = false;
         s->state = JS_ASYNC_GENERATOR_STATE_COMPLETED;
         if (is_reject) {
-            js_async_generator_reject(ctx, s, arg);
+            if (js_async_generator_reject(ctx, s, arg) < 0)
+                return JS_EXCEPTION;
         } else {
-            js_async_generator_resolve(ctx, s, arg, true);
+            if (js_async_generator_resolve(ctx, s, arg, true) < 0)
+                return JS_EXCEPTION;
         }
     } else if (s->state == JS_ASYNC_GENERATOR_STATE_AWAITING) {
         /* restart function execution after await() */

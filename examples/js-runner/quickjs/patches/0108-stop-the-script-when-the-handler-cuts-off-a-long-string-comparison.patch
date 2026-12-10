@@ -27,7 +27,7 @@ The "different" is never a value the script, a native or the embedder can use:
 What can still run after a stop is straight-line bytecode that makes no call, loop or jump to a target. A refusal an opcode
 ignores (0102) has the same window, and a callback that returns after one hands its value to whatever called it, which for a
 host import is the embedder's code: the restactd runner checks the flag after it converts the arguments of every host call and
-before it acts, and before it applies the return of a handle.
+before it acts. It reads every value a handle's return supplies first, then checks, and only then calls the response setters.
 
 JS_HasHeapRefused now also reads true after a compare stop. The restactd runner reports a tripped call as cpu-budget before it
 reads the flag, as it does for a refusal.
