@@ -35,8 +35,8 @@ A tick is one call of the QuickJS interrupt handler, about every 10,000 poll poi
 The runner imports `wasi:random/random`. QuickJS draws a per-runtime key for its hash tables (ADR-0182, Amendment
 2026-12-09) and a seed for `Math.random` from it, so the source must be unpredictable.
 
-- A runtime draws 56 bytes in one `get-random-bytes` call and each context 8 more; an instance serves one call, so every
-  call gets fresh values. The draws are not shared, and a `Math.random` output reveals nothing of the key.
+- A runtime draws 56 bytes in one `get-random-bytes` call (16 for `shape_hash_mul`, 8 for `prop_hash_seed`, 32 for `hash_key`) and each
+  context 8 more; an instance serves one call, so every call gets fresh values. The draws are not shared, and a `Math.random` output reveals nothing of the key.
 - A host that caps the size of a `get-random-bytes` request must allow at least 56 bytes. wasmtime traps on a request
   over its cap, which ends the call. restactd's `RESTACT_WASI_MAX_RANDOM_BYTES` has a floor of 256 for this reason.
 - Fix the source only to compare fuel exactly between two builds. A fixed source makes the keyed hash predictable.
@@ -53,6 +53,15 @@ wall-clock bound for them.
 - **Load-time canary.** With a tick cap of 1, `Array.prototype.copyWithin.call({length: 2**53-1}, 0, 1)` must
   answer `cpu-budget` within a second. A runner without the patches runs it for years, so a pinned or swapped
   runner that fails the canary is not this build.
+- **Fixed work is charged where it is done.** A loop of one builtin on a tiny input would otherwise read the clock only every few
+  thousand calls, so the work a call does whatever its input (compiling, a pattern, a backtrace, number text, name lists, spread,
+  string concatenation) is charged at 400 fuel a unit by a debit that polls nothing (`quickjs/README.md`, "Charging fixed work").
+- **A stopped call ends with its own code.** When the interrupt handler asks to stop in a place that cannot return an error (a
+  comparison of two long strings), the engine behaves as it does after a refused allocation: it ends the call at the next poll, and the
+  runner makes no host call after it. `JS_HasHeapRefused` is true after such a stop, and the runner reads its own trip first, so the
+  answer is `cpu-budget`. An embedder of the bare engine whose handler stops without a flag of its own would read that as a refusal.
+- **An uncatchable error is never turned into a value.** A tick-cap trip, a stack overflow and a script-built `InternalError` pass through
+  every builtin that catches an error (ADR-0179 D9), so a script never runs after one; the call ends with the matching code.
 - **The runner's sha256 changes with each change to the patch series.** An embedder that pins the runner by
   hash re-pins it, and checks the canary against the new build.
 - restactd keeps running a deployed JS verb on the runner it was deployed with (ADR-0172 D5), so the polling patches need

@@ -26,7 +26,7 @@ test cells in `host/tests/js_runner_builtin_deadline.rs`; `host/tests/data/quick
 | js_typed_array_set_internal (from an array-like), js_typed_array_sort | quickjs.c:59981 | 0005 | L | polled by 0005 | `sort_of_100k_denormal_doubles`, `sort_of_100k_doubles`, `sort_of_100k_huge_doubles`, `sort_of_100k_numbers`, `sort_of_100k_short_strings`, `sort_of_100k_tiny_doubles` (+2) |
 | js_string_indexOf, lastIndexOf, includes, startsWith/endsWith | quickjs.c:47355 | 0007 | Q | polled by 0007 (chunked search, weighted) | `string_includes_quadratic`, `string_includes_tiny_in_a_loop`, `string_includes_wide_char_in_ascii_in_a_loop`, `string_indexof_absent_in_a_loop`, `string_indexof_char_absent_in_a_loop`, `string_indexof_char_found_in_a_loop` (+16) |
 | js_string_split, js_string_replace (string pattern), replaceAll | quickjs.c:47787 | 0007, 0029 | Q | polled by 0007; 0029 charges the append of the replacement (the same helper as the regexp path), so a function replacer's long result is polled as it is copied | `string_replace_dense_in_a_loop`, `string_replace_dense_wide_in_a_loop`, `string_replace_quadratic`, `string_replace_tiny_in_a_loop`, `string_replace_wide_char_in_ascii_in_a_loop`, `string_replaceall_empty_in_a_loop`, `string_replace_function_result_in_a_loop` (+16) |
-| js_string_compare, js_string_rope_compare, js_string_eq (long operands) | quickjs.c:5162 | 0008 | V | debited by 0008 (a leaf cannot return an error: one compare of two strings over about 450 KB is still one stretch, #1489) | `string_compare_long_in_a_loop`, `string_compare_mixed_in_a_loop`, `string_equals_long_in_a_loop`, `string_equals_mixed_in_a_loop`, `string_equals_tiny_in_a_loop`, `string_less_tiny_in_a_loop` (+2) |
+| js_string_compare, js_string_rope_compare, js_string_eq (long operands) | quickjs.c:5162 | 0008, 0108 | V | debited by 0008; chunked at 65,536 characters by 0108, each chunk charged by the characters it compared (the whole length, no longer clamped to a tick) and the tick looked at between chunks. A leaf cannot return an error, so when the handler asks to stop `js_poll_leaf` sets the strong-R2 flag (`heap_refused`, as a refused allocation does), zeroes every poll counter and answers "different"; the compare opcodes' slow paths and the runner's host-import and answer checks end the call before that answer can be used (ADR-0179 D9). Two equal 8M-character strings read 1.33M to 1.49M between two reads | `string_compare_long_in_a_loop`, `string_compare_mixed_in_a_loop`, `string_equals_long_in_a_loop`, `string_equals_mixed_in_a_loop`, `string_equals_tiny_in_a_loop`, `string_less_tiny_in_a_loop` (+2), the 23 `*_cut_off_by_the_interrupt` cells and `long_string_comparisons_that_finish_answer_correctly` (`host/tests/js_runner_builtin_deadline.rs`), `equal_distinct_8m_strings_compared_in_a_loop`, `host/tests/js_runner_stopped_value.rs`, and the ASan cells `long_string_comparison_stopped_by_the_handler_runs_no_handler` and `long_string_comparison_stopped_by_the_handler_returns_no_value` |
 | js_string_repeat | quickjs.c:48038 | 0009 | L | polled by 0009 | `string_repeat_in_a_loop`, `string_repeat_long_wide_in_a_loop`, `string_repeat_one_char_in_a_loop`, `string_repeat_tiny_in_a_loop`, `string_repeat_two_chars_in_a_loop`, `string_repeat_wide_in_a_loop` |
 | js_string_pad | quickjs.c:47967 | 0009 | L | polled by 0009 | `string_padend_1m_wide_this_in_a_loop`, `string_padend_huge_this_into_wide_in_a_loop`, `string_padend_long_filler_into_wide_in_a_loop`, `string_padend_long_this_in_a_loop`, `string_padend_long_this_into_wide_in_a_loop`, `string_padend_long_wide_this_in_a_loop` (+19) |
 | js_bigint_mul, js_bigint_divrem, js_bigint_to_string1, js_bigint_from_string, JS_StringToBigInt | quickjs.c:12890 | 0010 | Q | polled by 0010 (limb steps windowed; a power-of-two text a chunk of 2,048 digits at a time); BigInt(string) over about 400k characters and Number(text) stay single stretches | `bigint_divide`, `bigint_divide_negatives_small_by_huge`, `bigint_divide_one_limb`, `bigint_divide_small_by_huge`, `bigint_divide_small_by_two_limbs`, `bigint_divide_tiny_in_a_loop` (+33) |
@@ -73,10 +73,10 @@ test cells in `host/tests/js_runner_builtin_deadline.rs`; `host/tests/data/quick
 | `string_buffer_widen`, in every StringBuffer builtin (a late wide character widens the whole buffer in one copy: `unescape('a'.repeat(4 << 20) + '%u0100')` 137.7M fuel, `decodeURIComponent` of the same 137.9M, `('a' + 'b'.repeat(3 << 20) + 'Σ').toLowerCase()` 95.5M) | quickjs.c:4412 | L | follow-up [#1489](https://github.com/restact/restactd/issues/1489) |
 | The allocator's copy when a realloc moves a block: `resize` and `transfer` of an ArrayBuffer are charged after the move by 0027, one stretch left; `string_buffer_realloc` (quickjs.c:4432), `expand_fast_array` and the other context-level `js_realloc` sites are single stretches, not charged | quickjs.c:59519, 59603, 4432 | L | follow-up [#1578](https://github.com/restact/restactd/issues/1578) (numbers under Residuals) |
 | A wide `join` element | quickjs.c:46573 | L | follow-up [#1472](https://github.com/restact/restactd/issues/1472) |
-| Converting a denormal number to a string (dtoa): about 900k fuel, so formatting is not constant-bounded | dtoa.c | C, wrongly | follow-up [#1471](https://github.com/restact/restactd/issues/1471) |
+| Converting a denormal number to a string (dtoa): about 900k fuel, so formatting is not constant-bounded | dtoa.c | C, wrongly | charged after the conversion by 0106 (706,400 fuel for 5e-324, the least of its bin); one conversion stays one stretch, 4.4M in the loop cell `denormal_double_to_string_in_a_loop`. Follow-up [#1471](https://github.com/restact/restactd/issues/1471) |
 | `BigInt(string)` and `Number(text)` of a long text | quickjs.c:13460, 15067 | L | follow-up [#1496](https://github.com/restact/restactd/issues/1496) |
 | The tail of a comparator-less or comparator `TypedArray.prototype.sort`: the `memcpy` and the permutation pass after the sort | quickjs.c:61380 | L | follow-up [#1675](https://github.com/restact/restactd/issues/1675) |
-| The interpreter's flat concatenation (`JS_ConcatString2`): `a + 'y'` of a 4,000-character `a` is 29.5M fuel a tick, 235.6M with a wide right operand; the pristine runner is identical | quickjs.c:5450 | | L | follow-up [#1490](https://github.com/restact/restactd/issues/1490) |
+| `find_atom` / `__JS_FindAtom` compares the characters of a long string with the raw `js_string_memcmp` (21 fuel a character, no context to charge or poll): a property key of two equal distinct 4M-character strings (`o[a] = 1; for (;;) o[b];`) reads 853M fuel in one stretch | quickjs.c (find_atom) | L | follow-up [#2125](https://github.com/restact/restactd/issues/2125) |
 | Hash flooding (design F3): a seeded hash for the atom table, Map and Set keys, shapes and property tables | quickjs.c:3224 | Q | upstream: the keyed hash of quickjs-ng (`c8b37fa` and the commits before it) draws its seed from `wasi:random/random` when the runtime is created, so crafted colliding keys no longer share one chain ([#1674](https://github.com/restact/restactd/issues/1674)); the cost of hashing a long key is polled by 0024 |
 | A long prototype chain (design F4): the walk in `JS_GetPropertyInternal` and the `setPrototypeOf` cycle check are O(chain length), on the interpreter's property-access path | quickjs.c:9101, 8726 | L | follow-up [#1676](https://github.com/restact/restactd/issues/1676) |
 
@@ -117,43 +117,65 @@ Each is gone from the series because the base has the fix; its cells stay and no
 | 0094 | freeing a `WeakMap` with symbol values | upstream: `25a005b` |
 | 0096-0098 | RegExp deletion bytecode lifetime, `Array.find` value ownership, the `unicode_script()` failure return | upstream: `3d5cb14`, `e22ce4d`, `081d50c` |
 
-### Builtins of 10M fuel and more between two clock reads
+### Fixed work on tiny inputs
 
-A sweep on 2026-12-08 ran each builtin family on tiny inputs in a loop and read the fuel between two clock reads (its steady maximum). These families read more than the 10M ceiling of ADR-0182 D3 on inputs that are tiny, so the cost is not in the size of the input. They are open, restactd#2046, and this change does not fix them. JSON.stringify's string quoting is a separate gap (restactd#2042, fixed by patch 0099).
+A loop of one builtin on a tiny input is charged the interpreter's two or three units an iteration, so work a call does whatever its input
+went uncharged: 27 of the 75 families of a sweep on 2026-12-08 read 12M to 177M fuel between two clock reads, over the 10M ceiling of ADR-0182
+D3. Each site below charges that work where it is done, at 400 fuel a unit, by a debit that polls nothing ([the README](README.md#charging-fixed-work)),
+at or under the least fuel the work costs (ADR-0182 D4). Every site has a floor cell (3.5M fuel between reads) beside its ceiling cell, so a
+charge over its work shows as a gap under the floor.
 
-| Family | Fuel between two reads | Status |
-|---|---|---|
-| `func_ctor` | 177.1M | open, restactd#2046 |
-| `eval_tiny` | 121.4M | open, restactd#2046 |
-| `try_throw` | 106.4M | open, restactd#2046 |
-| `err_new` | 66.4M | open, restactd#2046 |
-| `err_stack` | 46.4M | open, restactd#2046 |
-| `re_new` | 43.3M | open, restactd#2046 |
-| `date_new_iso` | 41.1M | open, restactd#2046 |
-| `obj_defineProperty` | 37.3M | open, restactd#2046 |
-| `promise_resolve` | 31.0M | open, restactd#2046 |
-| `num_toString` | 31.0M | open, restactd#2046 |
-| `json_stringify_num` | 29.7M | open, restactd#2046 |
-| `obj_keys` | 28.0M | open, restactd#2046 |
-| `obj_entries` | 26.8M | open, restactd#2046 |
-| `typed_new` | 26.4M | open, restactd#2046 |
-| `func_bind` | 25.2M | open, restactd#2046 |
-| `obj_freeze` | 22.8M | open, restactd#2046 |
-| `reflect_ownKeys` | 19.6M | open, restactd#2046 |
-| `date_parse` | 16.1M | open, restactd#2046 |
-| `obj_spread` | 15.7M | open, restactd#2046 |
-| `parseFloat` | 15.4M | open, restactd#2046 |
-| `str_concat_template` | 14.9M | open, restactd#2046 |
-| `json_stringify_obj` | 14.5M | open, restactd#2046 |
-| `set_union` | 14.0M | open, restactd#2046 |
-| `obj_assign` | 13.5M | open, restactd#2046 |
-| `arr_spread` | 13.5M | open, restactd#2046 |
-| `num_toFixed` | 12.3M | open, restactd#2046 |
-| `map_new` | 12.0M | open, restactd#2046 |
+| Site | Patch | Charge | Least measured work | Cells |
+|---|---|---|---|---|
+| `__JS_EvalInternal`, after the parse, and `js_create_function`, for each function it builds | 0105 | 2,000 fixed and 27 fuel for each byte the tokenizer read; 12,000 a function (the top level included) | 14,600 for the empty source, 17,000 a function, 28.1 a byte (a source that fails early is charged what it read; a non-string `eval` argument nothing) | `direct_eval_of_a_tiny_source_in_a_loop`, `indirect_eval_of_a_tiny_source_in_a_loop`, `new_function_constructor_tiny_in_a_loop`, `new_function_with_no_source_in_a_loop`, `eval_of_a_number_in_a_loop` |
+| `js_compile_regexp`, after the compile and after the SyntaxError of a failed one | 0105 | 3,600 fixed and 47 fuel a byte of the pattern (the whole pattern for a failed compile) | 4,012 for an empty pattern, 47.0 a byte | `new_regexp_tiny_in_a_loop` |
+| `build_backtrace`, after the prepare call or the text build, and not at all at `stackTraceLimit = 0` | 0105 | 1,500 for the text (500 beside `prepareStackTrace`); a frame 7,000 as text, 3,800 native, 3,300 as a call site, 3,100 native; 25 fuel a byte of line table read | 13,100 for `new Error('x')`; a frame 7,721, 3,874, 3,633 and 3,105 | `throw_and_catch_an_error_in_a_loop`, `new_error_tiny_in_a_loop`, `error_stack_read_in_a_loop`, `capture_stack_trace_in_a_loop`, `error_built_in_a_deep_stack_in_a_loop`, `throw_a_primitive_in_a_loop`, `engine_made_type_error_in_a_loop` |
+| `js_dtoa2`, a double's text, whoever asks for it | 0106 | units by binary exponent in three rows (one non-zero digit, more digits, the fixed digits of `toPrecision`), 3 to 1,766 units a bin, each entry the least of its bin rounded down; a whole number below 2**53 (900 + 30 a character) / 400 units; Infinity and NaN 1, zero 2, `toFixed` 2, another radix 3 | 2e-251 8,429, 0.5 1,908, 3e271 29,481, 5e-324 872,313; whole numbers 988 for the first digit and 33 each after | `number_to_string_of_a_double_in_a_loop`, `number_to_fixed_in_a_loop`, the `clean_double_*`, `denormal_double_*`, `whole_number_double_*`, `to_precision_*`, `to_string_radix_2_*` and `infinity_to_string`/`nan_to_string` cells |
+| `parseFloat`, `Date.parse` | 0106 | 1 unit for a whole result, 4 with a fraction, none for no number; (500 + 80 a character, to 127) / 400 units | 707 to 2,318; 544 and 86 a character | `parse_float_tiny_in_a_loop`, `parse_float_of_zero_in_a_loop`, `date_parse_iso_in_a_loop`, `date_parse_of_one_space_in_a_loop` |
+| `JS_GetOwnPropertyNamesInternal` and the tail of `JS_GetOwnPropertyNames2` (the names made since the last chunk's poll) | 0106 | 1 unit for the list; 600 a call and 600 a value made (2,000 an entry), none for a name skipped | 488 to 546 for the list; 1,400 to 1,540 a name | `object_keys_of_two_in_a_loop`, `object_keys_of_an_empty_object_in_a_loop`, `object_entries_of_two_in_a_loop`, `object_entries_of_a_function_in_a_loop`, `reflect_own_keys_of_two_in_a_loop`, `object_freeze_tiny_in_a_loop`, `object_is_frozen_of_a_frozen_object_in_a_loop` |
+| The promise capability, `js_function_bind`, `js_obj_to_desc`, the date constructor and `get_date_string`, the typed-array and ArrayBuffer constructors, the Map and Set constructors, `js_setlike_get_props` and the Error constructor | 0106 | 4,400; 2,400; 2,400; 800 and 1,500 plus 1,500 a part; 1,400 and 1,000; 1,000; 1 unit; 1,600 | 9,299 less 1,301; 5,221; 2,880; 2,652 and 5,944; 5,227 and 3,173; 3,050; 483 to 534; 3,615 | `promise_resolve_tiny_in_a_loop`, `function_bind_tiny_in_a_loop`, `object_define_property_tiny_in_a_loop`, `date_to_iso_string_tiny_in_a_loop`, `new_typed_array_tiny_in_a_loop`, `new_map_empty_in_a_loop`, `set_union_of_one_element_sets_in_a_loop`, `set_is_disjoint_from_setlike_tiny_in_a_loop`, `error_with_no_stack_trace_in_a_loop` |
+| `js_append_enumerate`, after the elements (array spread, call spread) | 0107 | 5 units, 2 when the iterator already existed, nothing for an exception | 2,722 to 4,902; 1,002 to 1,378 | `array_spread_of_three_in_a_loop`, the `spread_of_an_exhausted_*` and `call_spread_of_an_exhausted_array_iterator_in_a_loop` cells |
+| `JS_CopyDataProperties`, after the loop (object spread, rest, `Object.assign`) | 0107 | 1 unit when a property was read and written | 456 beyond the list and the property | `object_spread_of_two_in_a_loop`, `object_assign_of_one_member_in_a_loop` |
+| `js_add_slow`'s string branch (`+`, templates), by the path `JS_ConcatString` takes | 0107 | nothing when an operand is handed back; 1 unit for an append in place, a rope node or an integer made a string; 2 units for a flat build, a unit for each 400 bytes of the result after the copy, and 15 fuel for each character of an 8-bit operand widened into a wide result; a first operand over 8,192 characters beside a rope's short leaf joins as a rope node | 290 to 1,106 by path; 1.0 fuel a byte copied, 17.0 for a widened character | `template_literal_with_a_number_in_a_loop`, `string_add_short_in_a_loop`, the `string_of_*_plus_*` and `*_plus_an_empty_string_in_a_loop` cells |
+| `js_json_free_keys_poll`, each key string `JSON.stringify` releases | 0107 | 240 fuel a string (10 units a chunk of 32) | 252.7 over the ticks of a free of 69,000 strings (an average, not a least) | `json_stringify_integer_keys_from_50k_to_70k_in_a_loop` |
+
+Families of the sweep, with the gap each read before and the gap its loop reads now:
+
+| Family | Before | Now | Patch | Cells |
+|---|---|---|---|---|
+| `func_ctor` | 177.1M | 7.4M | 0105 | `new_function_constructor_tiny_in_a_loop` |
+| `eval_tiny` | 121.4M | 6.4M (indirect 5.2M) | 0105 | `direct_eval_of_a_tiny_source_in_a_loop`, `indirect_eval_of_a_tiny_source_in_a_loop` |
+| `try_throw` | 106.4M | 5.7M | 0105 | `throw_and_catch_an_error_in_a_loop`, `throw_a_primitive_in_a_loop`, `engine_made_type_error_in_a_loop` |
+| `err_new` | 66.4M | 5.6M | 0105, 0106 (the constructor) | `new_error_tiny_in_a_loop`, `error_with_no_stack_trace_in_a_loop` |
+| `err_stack` | 46.4M | 5.7M | 0105 | `error_stack_read_in_a_loop`, `capture_stack_trace_in_a_loop`, `error_built_in_a_deep_stack_in_a_loop` |
+| `re_new` | 43.3M | 5.6M | 0105 | `new_regexp_tiny_in_a_loop` |
+| `date_new_iso` | 41.1M | 7.3M | 0106 | `date_to_iso_string_tiny_in_a_loop` |
+| `obj_defineProperty` | 37.3M | 8.2M | 0106 | `object_define_property_tiny_in_a_loop` |
+| `promise_resolve` | 31.0M | 6.7M | 0106 | `promise_resolve_tiny_in_a_loop` |
+| `num_toString` | 31.0M | 4.5M | 0106 | number_to_string_of_a_double_in_a_loop and the clean_double_*, denormal_double_*, whole_number_double_* cells |
+| `json_stringify_num` | 29.7M | 4.4M to 8.5M | 0099 (the call charge) | `json_stringify_of_a_number_literal_in_a_loop` |
+| `obj_keys` | 28.0M | 7.1M | 0106 | `object_keys_of_two_in_a_loop`, `object_keys_of_an_empty_object_in_a_loop` |
+| `obj_entries` | 26.8M | 6.4M | 0106 | `object_entries_of_two_in_a_loop`, `object_entries_of_a_function_in_a_loop` |
+| `typed_new` | 26.4M | under 10M | 0106 | `new_typed_array_tiny_in_a_loop` |
+| `func_bind` | 25.2M | 6.5M | 0106 | `function_bind_tiny_in_a_loop` |
+| `obj_freeze` | 22.8M | 8.0M | 0106 | `object_freeze_tiny_in_a_loop` |
+| `reflect_ownKeys` | 19.6M | 6.7M | 0106 | `reflect_own_keys_of_two_in_a_loop` |
+| `date_parse` | 16.1M | 5.8M | 0106 | `date_parse_iso_in_a_loop`, `date_parse_of_one_space_in_a_loop` |
+| `obj_spread` | 15.7M | 9.7M | 0107 | `object_spread_of_two_in_a_loop` |
+| `parseFloat` | 15.4M | 5.2M | 0106 | `parse_float_tiny_in_a_loop`, `parse_float_of_zero_in_a_loop` |
+| `str_concat_template` | 14.9M | 5.0M | 0107 | `template_literal_with_a_number_in_a_loop`, `template_literal_with_a_double_in_a_loop` |
+| `json_stringify_obj` | 14.5M | 4.4M to 8.5M | 0099 (the call charge) | `json_stringify_of_a_one_member_object_literal_in_a_loop` |
+| `set_union` | 14.0M | 8.7M | 0106 | `set_union_of_one_element_sets_in_a_loop`, `set_union_tiny_in_a_loop` |
+| `obj_assign` | 13.5M | 8.5M | 0107 | `object_assign_of_one_member_in_a_loop` |
+| `arr_spread` | 13.5M | 6.8M | 0107 | `array_spread_of_three_in_a_loop` |
+| `num_toFixed` | 12.3M | 6.3M | 0106 | `number_to_fixed_in_a_loop`, `to_fixed_of_a_tiny_double_in_a_loop` |
+| `map_new` | 12.0M | under 10M | 0106 | `new_map_empty_in_a_loop` |
+
+The cell `json_stringify_integer_keys_from_50k_to_70k_in_a_loop` reads 8.1M to 10.5M: a block the allocator moves is copied with no charge, and the copy of the output buffer is one of those moves.
 
 ## Constant-bounded and already polled (no patch)
 
-- argc loops (`fromCharCode`, `fromCodePoint`, `concat`, `Math.*`), `build_backtrace` (64 frames), `js_atod` (digit-capped): constant-bounded. dtoa formatting is not (#1471, above).
+- argc loops (`fromCharCode`, `fromCodePoint`, `concat`, `Math.*`), `build_backtrace` (64 frames, charged by 0105), `js_atod` (digit-capped): constant-bounded. dtoa formatting is not: it is charged after the conversion by 0106 (the denormal row above).
 - `Promise.all`/`race`, the iterator helpers `filter`/`map`/`flatMap`, `Iterator.zip`, `Array.fromAsync`: polled by the interpreter through the calls they make. (The Map/Set constructors and `groupBy` are not: their default adder is a native function, charged by 0021 above.)
 - `Atomics.wait`: compiled out under `__wasi__` (`CONFIG_ATOMICS`).
 
@@ -161,8 +183,8 @@ A sweep on 2026-12-08 ran each builtin family on tiny inputs in a loop and read 
 
 | Row | Issue |
 |---|---|
-| Rope flattening, `string_buffer_widen`, long string compares, huge frees: single unpolled stretches. Flattening is charged by 0018 for the characters it writes, by width, after the copy, which closes the loop-scale part for every width; one flatten past about 256 Ki mixed-width or 512 Ki wide characters (36M fuel for 1 Mi characters of mixed width), the widening copy of `string_buffer_widen` and the free cascade remain | [#1489](https://github.com/restact/restactd/issues/1489), [#1473](https://github.com/restact/restactd/issues/1473) |
-| Allocating interpreted loops: 20M-69M fuel between polls | [#1490](https://github.com/restact/restactd/issues/1490) |
+| Rope flattening, `string_buffer_widen`, huge frees: single unpolled stretches. Flattening is charged by 0018 for the characters it writes, by width, after the copy, which closes the loop-scale part for every width; one flatten past about 256 Ki mixed-width or 512 Ki wide characters (36M fuel for 1 Mi characters of mixed width), the widening copy of `string_buffer_widen` and the free cascade remain | [#1489](https://github.com/restact/restactd/issues/1489), [#1473](https://github.com/restact/restactd/issues/1473) |
+| Allocating interpreted loops: 20M-69M fuel between polls (the flat string concatenation's part is charged by 0107) | [#1490](https://github.com/restact/restactd/issues/1490) |
 | Short back-references and long literal runs in a regexp | [#1504](https://github.com/restact/restactd/issues/1504) |
 | Compiling a script reads no clock (a regexp's forward references compile in linear time) | [#1505](https://github.com/restact/restactd/issues/1505) |
 | A garbage-collection pass grows with live objects (about 7M fuel for one pass over 1,000 live results of 254 captures) | [#1473](https://github.com/restact/restactd/issues/1473) |
