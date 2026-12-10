@@ -73,3 +73,29 @@ return 'same'}";
 fn numbers_read_from_long_texts_keep_their_values() {
     same(NUMBERS, "numbers");
 }
+
+/// Moves values with shift, unshift and splice and copies them with toReversed at lengths around the move chunk (65,536
+/// values on a 64-bit build, 131,072 on the runner) and checks every value and length the plain algorithms give.
+const ARRAY_MOVES: &str = "function eqv(a,b,m){if(a!==b)throw new Error(m+': '+a+' vs '+b)}\n\
+function val(x){return typeof x==='object'?x.v:x}\n\
+function seq(n){var a=[];for(var k=0;k<n;k++)a.push(k);return a}\n\
+function invoke(i){for(var n of [1,2,3,65535,65536,65537,65538,131071,131072,131073,131074]){\n\
+var a=[];for(var k=0;k<n;k++)a.push(n<=65538?{v:k}:k);var h=val(a.shift());eqv(h,0,'shift head '+n);eqv(a.length,n-1,'shift length '+n);\n\
+for(var k=0;k<n-1;k++)if(val(a[k])!==k+1)eqv(val(a[k]),k+1,'shift '+n+' at '+k);eqv(a[n-1],undefined,'shift tail '+n);eqv(a.hasOwnProperty(n-1),false,'shift own tail '+n);\n\
+var b=seq(n);eqv(b.unshift('x','y','z'),n+3,'unshift result '+n);eqv(b.length,n+3,'unshift length '+n);eqv(b.join('').slice(0,4),'xyz0','unshift head '+n);\n\
+for(var k=0;k<n;k++)if(b[k+3]!==k)eqv(b[k+3],k,'unshift '+n+' at '+k);\n\
+var c=seq(n);eqv(c.unshift(-1),n+1,'unshift one '+n);eqv(c[0],-1,'unshift one head '+n);eqv(c[n],n-1,'unshift one tail '+n);\n\
+var d=seq(n);var r=d.splice(0,2);eqv(r.length,Math.min(2,n),'splice result '+n);eqv(d.length,Math.max(n-2,0),'splice length '+n);\n\
+for(var k=0;k<d.length;k++)if(d[k]!==k+2)eqv(d[k],k+2,'splice '+n+' at '+k);eqv(d.hasOwnProperty(n-1),false,'splice own tail '+n);\n\
+var e=seq(n);e.splice(1,0,'p','q');eqv(e.length,n+2,'splice insert length '+n);eqv(e[1],'p',n+' p');eqv(e[n+1],n>1?n-1:'q','splice insert tail '+n);\n\
+var f=seq(n);var g=f.toReversed();eqv(g.length,n,'toReversed length '+n);for(var k=0;k<n;k++)if(g[k]!==n-1-k)eqv(g[k],n-1-k,'toReversed '+n+' at '+k);\n\
+if(n>1){var o={length:n};o[0]='a';o[n-1]='z';var t=Array.prototype.toReversed.call(o);eqv(t[0],'z','generic toReversed head '+n);eqv(t[n-1],'a','generic toReversed tail '+n);eqv(t.length,n,'generic toReversed length '+n);}a=b=c=d=e=f=g=o=t=null;}\n\
+var u=[1,2];Object.freeze(u);try{u.unshift(0);eqv(1,0,'frozen unshift')}catch(x){eqv(x instanceof TypeError,true,'frozen unshift throws')}eqv(u.length,2,'frozen length');\n\
+var w=[1,2,3];Object.defineProperty(w,'length',{writable:false});try{w.unshift(0);eqv(1,0,'fixed-length unshift')}catch(x){eqv(x instanceof TypeError,true,'fixed-length unshift throws')}\n\
+var many=seq(60000);var big=seq(5);big.unshift.apply(big,many);eqv(big.length,60005,'unshift many');eqv(big[59999],59999,'unshift many last arg');eqv(big[60000],0,'unshift many first value');\n\
+return 'same'}";
+
+#[test]
+fn arrays_moved_in_place_keep_their_values() {
+    same(ARRAY_MOVES, "array moves");
+}

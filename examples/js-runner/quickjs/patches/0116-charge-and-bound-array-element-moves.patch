@@ -1,0 +1,247 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: restactd maintainers <noreply@stackumi.invalid>
+Date: Wed, 9 Dec 2026 23:30:00 -0600
+Subject: [PATCH] Charge and bound the element moves of shift, unshift, splice
+ and toReversed
+
+Array element moves charged nothing, so a loop of them on a long array went far past the clock (restactd#2046, ADR-0182
+cost centre 3; the builtin sweep read 499M fuel for shift and toReversed on a 100k array, 51.6M for splice and 30.7M for
+unshift). Fuel below is measured on the runner, per call on a 100k-value fast array.
+
+shift moved the values down with one memmove (8 fuel a value). It now moves them a chunk of JS_POLL_BULK_CHUNK bytes at a
+time, charging each chunk after it moves at a fuel a byte and polling. The slot a chunk leaves behind is set to undefined
+before the poll, so the array holds each value once whatever the handler decides.
+
+unshift with more than one argument stored past the end of the array first, which turned a fast array into an ordinary
+object in one pass (659 fuel a value; 60 with one argument, moved through JS_CopySubArray). On a fast array of the standard
+kind (the conditions of push's fast path) it now grows the array by undefined values and moves the values up the same way:
+8 fuel a value with one argument or two. A splice that inserts more than it deletes does the same (65.9M to 0.81M). A splice
+that deletes dropped its trailing values one delete at a time, and the first delete turned the array into an ordinary
+object; on a fast array the length store after it drops them as the deletes would (65.5M to 6.0M).
+
+toReversed copied without a charge. It now charges as toSpliced, with and toSorted do (js_array_copy_begin, the copy per
+chunk of JS_POLL_GENERIC_CHUNK values, js_array_copy_end); a generic read is charged at JS_POLL_FUEL_COPY_READ. 8,102,955 to
+8,244,469 fuel (+1.7%).
+
+convert_fast_array_to_array, which a delete, an accessor or a store past the end reaches, makes each value a property at
+246 fuel a value (50k and 100k values) and charged nothing. It now debits 200 a value after the work. A debit only uses up
+the rest of the tick, so one conversion of a long array remains one stretch: 24.6M for 100k values. Bounding it needs a
+chunked conversion, which this patch does not do.
+
+diff --git a/quickjs.c b/quickjs.c
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -9865,6 +9865,8 @@
+ #define JS_POLL_FUEL_COPY_DUP    300 /* an element they copy from a fast array: 35 fuel measured, and the rest keeps a copy of the length the heap allows past the tick cap of a script that does nothing else */
+ #define JS_POLL_FUEL_COPY_ALLOC   30 /* an element of the result array made, charged after the allocation that made it, which a poll cannot split */
+ #define JS_POLL_FUEL_COPY_FREE    30 /* an element of the result freed, charged as the call returns it */
++#define JS_POLL_MOVE_CHUNK (JS_POLL_BULK_CHUNK / sizeof(JSValue)) /* values shift and unshift move per poll, at a fuel a byte */
++#define JS_POLL_FUEL_ARRAY_CONVERT 200 /* an element of a fast array made a property when the array turns ordinary (246 fuel measured on 50k and 100k elements) */
+ #define JS_POLL_FUEL_RAW_INDEX   600 /* an index of String.raw: the generic get of the template string, its conversion and its append (340 to 590 fuel measured) */
+ #define JS_POLL_FUEL_RAW_ARG     50 /* an argument of the call, made on the stack before String.raw ran (about 47 fuel) */
+ #define JS_POLL_FUEL_RAW_SUBST   300 /* a substitution String.raw appends beside that (about 270) */
+@@ -11828,6 +11830,8 @@
+             pr = add_property(ctx, p, __JS_AtomFromUInt32(i), JS_PROP_C_W_E);
+             pr->u.value = *tab++;
+         }
++        /* a debit after the work, as a caller deep in a property operation has no poll to take: the next poll fires the handler */
++        js_interrupt_debit(ctx, (int64_t)len * JS_POLL_FUEL_ARRAY_CONVERT / JS_POLL_FUEL_PER_FIXED_UNIT);
+     }
+     js_free(ctx, p->u.array.u.values);
+     p->u.array.count = 0;
+@@ -47322,6 +47326,73 @@
+     return JS_EXCEPTION;
+ }
+ 
++/* Grow a fast array of the standard kind, len values long, by k undefined values at its end, which unshift and an inserting
++   splice then move values into: 1 when it grew, 0 when obj is not such an array (the caller takes the generic path, which
++   would store past the end first and so turn the array into an ordinary object in one pass), -1 on an exception. */
++static int js_array_grow_fast(JSContext *ctx, JSValueConst obj, int64_t len, int64_t k)
++{
++    JSObject *p;
++    uint32_t i, new_len;
++
++    if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT)
++        return 0;
++    p = JS_VALUE_GET_OBJ(obj);
++    if (!(p->class_id == JS_CLASS_ARRAY &&
++          p->fast_array &&
++          p->extensible &&
++          p->shape->proto == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]) &&
++          ctx->std_array_prototype &&
++          JS_VALUE_GET_TAG(p->prop[0].u.value) == JS_TAG_INT &&
++          (get_shape_prop(p->shape)->flags & JS_PROP_WRITABLE)))
++        return 0;
++    if (len != p->u.array.count || len != JS_VALUE_GET_INT(p->prop[0].u.value) ||
++        k <= 0 || len + k > INT32_MAX)
++        return 0;
++    new_len = len + k;
++    if (new_len > p->u.array.u1.size) {
++        if (expand_fast_array(ctx, p, new_len))
++            return -1;
++    }
++    for(i = len; i < new_len; i++)
++        p->u.array.u.values[i] = JS_UNDEFINED;
++    p->u.array.count = new_len;
++    p->prop[0].u.value = js_uint32(new_len);
++    return 1;
++}
++
++/* Move the n values of a fast array down one slot (shift), a chunk at a time, each charged after it moves and the handler
++   polled. The slot a chunk leaves behind is set to undefined before the poll, so the array holds each value once whatever
++   the handler decides. Nonzero means the handler stopped it. */
++static int js_array_move_down(JSContext *ctx, JSValue *v, uint32_t n)
++{
++    uint32_t s, c;
++
++    for (s = 0; s + 1 < n; s += c) {
++        c = min_uint32(n - 1 - s, JS_POLL_MOVE_CHUNK);
++        memmove(v + s, v + s + 1, c * sizeof(*v));
++        v[s + c] = JS_UNDEFINED;
++        if (js_poll_work(ctx, (int64_t)c * sizeof(*v) * JS_POLL_FUEL_COPY))
++            return -1;
++    }
++    return 0;
++}
++
++/* The same up k slots (unshift), from the top: the k slots below a chunk's new place are the ones it leaves behind. */
++static int js_array_move_up(JSContext *ctx, JSValue *v, uint32_t n, uint32_t k)
++{
++    uint32_t e, c, i;
++
++    for (e = n; e > 0; e -= c) {
++        c = min_uint32(e, JS_POLL_MOVE_CHUNK);
++        memmove(v + e - c + k, v + e - c, c * sizeof(*v));
++        for (i = e - c; i < e - c + min_uint32(k, c); i++)
++            v[i] = JS_UNDEFINED;
++        if (js_poll_work(ctx, (int64_t)c * sizeof(*v) * JS_POLL_FUEL_COPY))
++            return -1;
++    }
++    return 0;
++}
++
+ static JSValue js_array_pop(JSContext *ctx, JSValueConst this_val,
+                             int argc, JSValueConst *argv, int shift)
+ {
+@@ -47341,7 +47412,8 @@
+             JSObject *p = JS_VALUE_GET_OBJ(obj);
+             if (shift) {
+                 res = arrp[0];
+-                memmove(arrp, arrp + 1, (count32 - 1) * sizeof(*arrp));
++                if (js_array_move_down(ctx, arrp, count32))
++                    goto exception;
+                 p->u.array.count--;
+             } else {
+                 res = arrp[count32 - 1];
+@@ -47412,6 +47484,22 @@
+         }
+     }
+ 
++    /* unshift on a fast array: grow it, move its values up in place and store the arguments below them */
++    if (unshift && argc > 0 && JS_VALUE_GET_TAG(this_val) == JS_TAG_OBJECT) {
++        JSObject *p = JS_VALUE_GET_OBJ(this_val);
++        int64_t array_len = p->fast_array ? p->u.array.count : 0;
++        int grown = js_array_grow_fast(ctx, this_val, array_len, argc);
++        if (grown < 0)
++            return JS_EXCEPTION;
++        if (grown) {
++            if (js_array_move_up(ctx, p->u.array.u.values, array_len, argc))
++                return JS_EXCEPTION;
++            for(i = 0; i < argc; i++)
++                p->u.array.u.values[i] = js_dup(argv[i]);
++            return js_int32(array_len + argc);
++        }
++    }
++
+     obj = JS_ToObject(ctx, this_val);
+     if (js_get_length64(ctx, &len, obj))
+         goto exception;
+@@ -47533,7 +47621,7 @@
+ {
+     JSValue arr, obj, ret, *arrp, *pval;
+     JSObject *p;
+-    int64_t i, len;
++    int64_t i, j, e, len;
+     uint32_t count32;
+ 
+     ret = JS_EXCEPTION;
+@@ -47545,23 +47633,36 @@
+     arr = js_allocate_fast_array(ctx, len);
+     if (JS_IsException(arr))
+         goto exception;
++    if (js_array_copy_begin(ctx, len))
++        goto exception;
+ 
+     if (len > 0) {
+         p = JS_VALUE_GET_OBJ(arr);
+ 
+         i = len - 1;
+         pval = p->u.array.u.values;
++        /* charged as js_array_dup_range and js_array_read_range charge a copy, in reverse */
+         if (js_get_fast_array(ctx, obj, &arrp, &count32) && count32 == len) {
+-            for (; i >= 0; i--, pval++)
+-                *pval = js_dup(arrp[i]);
++            for (j = 0; j < len; j += JS_POLL_GENERIC_CHUNK) {
++                if (j != 0 && js_poll_work(ctx, (int64_t)JS_POLL_GENERIC_CHUNK * JS_POLL_FUEL_COPY_DUP))
++                    goto exception;
++                for (e = i - min_int64(i + 1, JS_POLL_GENERIC_CHUNK); i > e; i--, pval++)
++                    *pval = js_dup(arrp[i]);
++            }
++            js_interrupt_debit_small(ctx, JS_POLL_TAIL(len) * JS_POLL_FUEL_COPY_DUP / JS_POLL_FUEL_PER_UNIT);
+         } else {
+             // Query order is observable; test262 expects descending order.
+-            for (; i >= 0; i--, pval++) {
++            for (j = 0; i >= 0; i--, j++, pval++) {
++                if (unlikely((j & (JS_POLL_GENERIC_CHUNK - 1)) == 0) && j != 0 &&
++                    js_poll_work(ctx, (int64_t)JS_POLL_GENERIC_CHUNK * JS_POLL_FUEL_COPY_READ))
++                    goto exception;
+                 if (-1 == JS_TryGetPropertyInt64(ctx, obj, i, pval))
+                     goto exception;
+             }
++            js_interrupt_debit_small(ctx, JS_POLL_TAIL(len) * JS_POLL_FUEL_COPY_READ / JS_POLL_FUEL_PER_UNIT);
+         }
+     }
++    js_array_copy_end(ctx, len);
+ 
+     ret = arr;
+     arr = JS_UNDEFINED;
+@@ -47660,16 +47761,31 @@
+     if (splice) {
+         new_len = len + item_count - del_count;
+         if (item_count != del_count) {
+-            if (JS_CopySubArray(ctx, obj, start + item_count,
+-                                start + del_count, len - (start + del_count),
+-                                item_count <= del_count ? +1 : -1) < 0)
+-                goto exception;
+-
+-            for (k = len; k-- > new_len; ) {
+-                if (js_poll_interrupts(ctx))
++            int grown = 0;
++            if (item_count > del_count) {
++                grown = js_array_grow_fast(ctx, obj, len, item_count - del_count);
++                if (grown < 0)
+                     goto exception;
+-                if (JS_DeletePropertyInt64(ctx, obj, k, JS_PROP_THROW) < 0)
++            }
++            if (grown) {
++                if (js_array_move_up(ctx, JS_VALUE_GET_OBJ(obj)->u.array.u.values + start + del_count,
++                                     len - (start + del_count), item_count - del_count))
+                     goto exception;
++            } else if (JS_CopySubArray(ctx, obj, start + item_count,
++                                       start + del_count, len - (start + del_count),
++                                       item_count <= del_count ? +1 : -1) < 0) {
++                goto exception;
++            }
++
++            /* a fast array drops the values past its new length when the length is set below, as these deletes would, and
++               the first delete would turn it into an ordinary object in one pass */
++            if (!(js_get_fast_array(ctx, obj, &arrp, &count32) && count32 == len)) {
++                for (k = len; k-- > new_len; ) {
++                    if (js_poll_interrupts(ctx))
++                        goto exception;
++                    if (JS_DeletePropertyInt64(ctx, obj, k, JS_PROP_THROW) < 0)
++                        goto exception;
++                }
+             }
+         }
+         for (i = 0; i < item_count; i++) {

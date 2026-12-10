@@ -415,6 +415,14 @@ hot_setup_cases! {
     array_of_500k_strings_built_by_push_then_joined => "var a = []; for (var i = 0; i < 500000; i++) a.push('abcd');", "for (;;) { a.join(); }";
     error_to_string_long_name_and_message_in_a_loop => "var e = new Error('m'.repeat(1 << 17)); e.name = 'n'.repeat(1 << 17);", "for (;;) { e.toString(); }";
     error_to_string_huge_name_in_a_loop => "var e = new Error('m'); e.name = 'n'.repeat(1 << 23);", "for (;;) { e.toString(); }";
+    array_shift_of_100k_values_in_a_loop => "var a = []; for (var i = 0; i < 100000; i++) a.push(i);", "for (;;) { a.shift(); a.push(1); }";
+    array_shift_of_1m_values_in_a_loop => "var a = new Array(1 << 20).fill(0);", "for (;;) { a.shift(); a.push(1); }";
+    array_unshift_of_two_values_in_a_loop => "var a = []; for (var i = 0; i < 100000; i++) a.push(i);", "for (;;) { a.unshift(1, 2); a.pop(); a.pop(); }";
+    array_unshift_of_one_value_in_a_loop => "var a = []; for (var i = 0; i < 100000; i++) a.push(i);", "for (;;) { a.unshift(1); a.pop(); }";
+    array_to_reversed_of_100k_values_in_a_loop => "var a = []; for (var i = 0; i < 100000; i++) a.push(i);", "for (;;) { a.toReversed(); }";
+    array_to_reversed_of_an_arraylike_in_a_loop => "var o = { length: 1 << 16 };", "for (;;) { Array.prototype.toReversed.call(o); }";
+    array_splice_inserting_two_values_in_a_loop => "var a = []; for (var i = 0; i < 100000; i++) a.push(i);", "for (;;) { a.splice(1, 0, 1, 2); a.pop(); a.pop(); }";
+    array_splice_off_the_front_in_a_loop => "var a = []; for (var i = 0; i < 100000; i++) a.push(i);", "for (;;) { a.splice(0, 1); a.push(1); }";
 }
 
 // A long run of digits read as a number: past the digits that make the value, js_atod only counts them, about 56 fuel a
