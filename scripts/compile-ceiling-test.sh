@@ -34,7 +34,8 @@
 #   charge      the charge and contention rows again on PostgreSQL, where the debit is a database write. Only
 #               RESTACT_DATABASE_URL names the database, and only this leg passes it to a host; scripts/postgres-test.sh
 #               runs the leg alone (RESTACT_COMPILE_CEILING_PG_ONLY=1) on a binary built with `--features postgres`
-#   probe       once: a failed probe refuses boot; the override boots only for the two platform checks
+#   probe       once: a failed probe refuses boot; the override boots only for the two platform checks, and never past a
+#               broken probe (a success the child cannot prove it made)
 #   isolation   once: RESTACT_ISOLATION=process with the compile cache off refuses boot
 #   lazy        a stored component's first use compiles in the child (in-process only): over the ceiling it answers 500
 #               with the stored-component detail and a second use spawns nothing; a cached verb answers while another
@@ -53,7 +54,7 @@ set -u
 # Only the PostgreSQL leg may reach the database: every other host runs on its own store.
 PG_URL="${RESTACT_DATABASE_URL:-}"; unset RESTACT_DATABASE_URL
 PG_ONLY="${RESTACT_COMPILE_CEILING_PG_ONLY:-}"
-# RESTACT_COMPILE_CEILING_ROWS="property reset" runs only the named per-backend rows (default: all of them).
+# RESTACT_COMPILE_CEILING_ROWS="property reset" runs only the named rows (default: all of them); `probe` is the run-once boot probe row.
 ROWS="${RESTACT_COMPILE_CEILING_ROWS:-}"
 want() { [ -z "$ROWS" ] || case " $ROWS " in *" $1 "*) return 0;; *) return 1;; esac; }
 # RESTACT_COMPILE_CEILING_BACKENDS="inproc" or "process" runs one backend's rows (default both), so CI can run the suite as
@@ -742,6 +743,8 @@ probe_rows() {
     grep -qiE 'ERROR.*not enforced|not enforced.*override' "$LOG" && ok "override: an error-level warning names the check" || bad "override: no error-level warning"
     [ "$(st "$(dep "$DEMO" pr:demo)")" = 201 ] && ok "override: the demo deploys 201" || bad "override: the demo did not deploy"; } || bad "not-enforced with the override did not boot: $(tail -3 "$LOG")"
   stop_host
+  probe_boot broken-probe override && bad "broken-probe with the override booted" || { grep -qi 'broken probe' "$LOG" && grep -qi 'does not cover' "$LOG" && ok "a broken probe refuses even with the override, and says it is not covered" || bad "broken-probe refusal lacks the check name or the 'does not cover' sentence: $(tail -3 "$LOG")"; }
+  stop_host
   probe_boot could-not-commit override && { grep -qi 'could not commit' "$LOG" && ok "could-not-commit with the override boots, check named" || bad "could-not-commit boot does not name the check"; } || bad "could-not-commit with the override did not boot"
   stop_host
   probe_boot fingerprint override && bad "fingerprint with the override booted" || { grep -qi 'does not cover' "$LOG" && ok "fingerprint refuses even with the override, and says it is not covered" || bad "fingerprint refusal lacks the 'does not cover' sentence: $(tail -3 "$LOG")"; }
@@ -1020,7 +1023,10 @@ if [ -z "$PG_ONLY" ]; then
     want isocompile && { iso_compile_rows; iso_once_row; iso_sweep_row; iso_500_row; }
   done
   ISO=
-  [ -z "$ROWS" ] && backend process && { probe_rows; isolation_row; }
+  if backend process; then
+    { [ -z "$ROWS" ] || want probe; } && probe_rows
+    [ -z "$ROWS" ] && isolation_row
+  fi
 fi
 if [ -n "$PG_URL" ] && ! backend inproc; then
   : # the inproc entry runs the PostgreSQL leg

@@ -757,6 +757,7 @@ pub(crate) enum ProbeCheck {
     CouldNotCommit,
     Fingerprint,
     NoAnswer,
+    BrokenProbe,
 }
 
 impl std::fmt::Display for ProbeCheck {
@@ -766,6 +767,7 @@ impl std::fmt::Display for ProbeCheck {
             ProbeCheck::CouldNotCommit => "could not commit",
             ProbeCheck::Fingerprint => "fingerprint",
             ProbeCheck::NoAnswer => "no answer",
+            ProbeCheck::BrokenProbe => "broken probe",
         })
     }
 }
@@ -785,8 +787,7 @@ pub(crate) enum ProbeDecision {
 }
 
 /// Decide the boot from the loose and tight probe children (ADR-0164 D2). Pure: the caller runs the
-/// probes. The override covers only *not enforced* and *could not commit*: with a fingerprint mismatch
-/// or no answer no compile can succeed, and the cause is the build, not the platform.
+/// probes. The override covers only what a probe proved (*not enforced*, *could not commit*), never a broken probe.
 pub(crate) fn decide_compile_probe(
     loose: Result<crate::compile_child::ProbeReport, crate::compile_child::ProbeError>,
     tight: Result<crate::compile_child::ProbeReport, crate::compile_child::ProbeError>,
@@ -816,6 +817,18 @@ pub(crate) fn decide_compile_probe(
     }
     if platform == Platform::MacOs {
         return ProbeDecision::Boot { note: Some("compile memory ceiling is not enforced on this platform".to_string()) };
+    }
+    if let Some(cause) = loose.unproven_cause().map(|c| ("loose", c)).or_else(|| tight.unproven_cause().map(|c| ("tight", c))) {
+        return refuse(
+            ProbeCheck::BrokenProbe,
+            format!(
+                "the {} probe proves nothing about the ceiling: {}; if that is not a fault of this platform, this build's probe is broken (loose: {}; tight: {})",
+                cause.0,
+                cause.1,
+                loose.growth_summary(),
+                tight.growth_summary()
+            ),
+        );
     }
     let failed = if !(loose.reserve_ok && loose.main_thread_ok && loose.second_thread_ok) {
         Some((
@@ -861,6 +874,15 @@ pub(crate) fn bend_probes(loose: ProbeResult, tight: ProbeResult) -> (ProbeResul
                 t.reserve_ok = true;
                 t.main_thread_ok = true;
                 t.second_thread_ok = true;
+                t.reserve_growth_kib = crate::compile_child::PROBE_PROVEN_KIB;
+                t.main_thread_growth_kib = crate::compile_child::PROBE_PROVEN_KIB;
+                t.second_thread_growth_kib = crate::compile_child::PROBE_PROVEN_KIB;
+            }
+        }
+        "broken-probe" => {
+            if let Ok(t) = tight.as_mut() {
+                t.reserve_ok = true;
+                t.reserve_growth_kib = 0;
             }
         }
         "could-not-commit" => {
