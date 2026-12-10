@@ -1166,12 +1166,30 @@ fn drains_queue() -> bool {
 #[derive(Default)]
 struct UnhandledList {
     order: u64,
-    by_promise: HashMap<Persistent<Promise<'static>>, u64, BuildHasherDefault<DefaultHasher>>,
+    by_promise: HashMap<PromiseKey, u64, BuildHasherDefault<DefaultHasher>>,
+}
+
+/// A listed promise. Its equality is the saved object's; under test each comparison is counted, which pins the list's cost
+/// without a clock.
+#[derive(Hash, Eq)]
+struct PromiseKey(Persistent<Promise<'static>>);
+
+impl PartialEq for PromiseKey {
+    fn eq(&self, other: &Self) -> bool {
+        #[cfg(test)]
+        KEY_COMPARISONS.set(KEY_COMPARISONS.get() + 1);
+        self.0 == other.0
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static KEY_COMPARISONS: Cell<u64> = const { Cell::new(0) };
 }
 
 impl UnhandledList {
     fn oldest(&self) -> Option<Persistent<Promise<'static>>> {
-        self.by_promise.iter().min_by_key(|(_, order)| **order).map(|(p, _)| p.clone())
+        self.by_promise.iter().min_by_key(|(_, order)| **order).map(|(p, _)| p.0.clone())
     }
 }
 
@@ -1181,7 +1199,7 @@ type Unhandled = Rc<RefCell<UnhandledList>>;
 fn track_rejection<'js>(ctx: &Ctx<'js>, unhandled: &Unhandled, promise: Value<'js>, handled: bool) {
     let Some(promise) = promise.into_promise() else { return };
     let mut list = unhandled.borrow_mut();
-    let key = Persistent::save(ctx, promise);
+    let key = PromiseKey(Persistent::save(ctx, promise));
     if handled {
         list.by_promise.remove(&key);
     } else {

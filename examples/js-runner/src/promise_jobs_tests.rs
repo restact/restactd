@@ -8,7 +8,7 @@
 //! backstop (`exit:97`), a runaway as `hung`, and neither may take the harness with it.
 
 use super::stack_interrupt_tests::no_core_record;
-use super::{run_mode, MAX_INTERRUPT_TICKS, SCRIPT_HEAP_BYTES, STACK_LIMIT_DETAIL};
+use super::{run_mode, KEY_COMPARISONS, MAX_INTERRUPT_TICKS, SCRIPT_HEAP_BYTES, STACK_LIMIT_DETAIL};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -645,6 +645,28 @@ fn a_read_that_queues_work_keeps_its_bytes_and_the_work_runs() {
     );
 }
 
+/// A read that throws ends the call as a throw does: what it queued before throwing runs no job, so the failure is its own and not the
+/// spin's.
+#[test]
+fn a_read_that_queues_work_and_then_throws_runs_no_job() {
+    let spin = "queueMicrotask(function () { for (;;) {} }); throw new Error('read');";
+    for (what, script, http) in [
+        ("invoke", format!("function invoke(i) {{ return {{ toJSON: function () {{ {spin} }} }}; }}"), false),
+        ("handle", format!("function handle(i) {{ return {{ body: {{ toJSON: function () {{ {spin} }} }} }}; }}"), true),
+    ] {
+        let got = run(&script, SPIN_TICKS, http);
+        want_err(what, &got, "script-error");
+    }
+}
+
+/// The bytes the read produced are the answer: a job it queued that changes what the read returned does not change them.
+#[test]
+fn a_read_is_not_repeated_after_the_work_it_queued_runs() {
+    let read = "var n = 'a'; var o = { toJSON: function () { queueMicrotask(function () { n = 'b'; }); return n; } };";
+    want_ok("invoke", &run(&format!("{read} function invoke(i) {{ return o; }}"), MAX_INTERRUPT_TICKS, false), "\"a\"");
+    want_ok("handle", &run(&format!("{read} function handle(i) {{ return {{ body: o }}; }}"), MAX_INTERRUPT_TICKS, true), "\"a\"");
+}
+
 /// A cleanup the collector queued during the read is a job like any other.
 #[test]
 fn a_registry_cleanup_queued_while_the_answer_is_read_runs() {
@@ -655,30 +677,29 @@ fn a_registry_cleanup_queued_while_the_answer_is_read_runs() {
 
 // ---- the rejection tracker's cost --------------------------------------------------------------------------------------------------
 
-fn handled_in_order(order: &str) -> std::time::Duration {
+fn handled_in_order(order: &str) {
     let script = format!(
         "function invoke(i) {{ var ps = []; for (var k = 0; k < 20000; k++) ps.push(Promise.reject(k)); \
          {order} return 'ok'; }}"
     );
-    let start = Instant::now();
     let got = run_mode(script.as_bytes(), b"", MAX_INTERRUPT_TICKS, SCRIPT_HEAP_BYTES, false);
-    let took = start.elapsed();
     assert_eq!(got.map(|b| String::from_utf8_lossy(&b).into_owned()).map_err(|e| format!("{}:{}", e.code, e.message)), Ok("ok".to_string()));
-    took
 }
 
-/// Handling twenty thousand unhandled rejections oldest first costs about what newest first does: a handled rejection is taken off the
-/// tracker's list in constant time, so a script cannot make the runner's own bookkeeping quadratic.
+/// Handling twenty thousand unhandled rejections, oldest first or newest first, compares keys a few times per rejection at most: a
+/// handled rejection is taken off the tracker's list by its key, so a script cannot make the runner's own bookkeeping quadratic.
+/// A scan from either end would compare about n squared over two.
 #[test]
-fn handling_rejections_oldest_first_is_not_quadratic() {
+fn handling_rejections_in_either_order_compares_keys_linearly() {
+    const N: u64 = 20000;
     let oldest_first = "var h = function () {}; for (var k = 0; k < ps.length; k++) ps[k].catch(h);";
     let newest_first = "var h = function () {}; for (var k = ps.length - 1; k >= 0; k--) ps[k].catch(h);";
-    let (mut old, mut new) = (std::time::Duration::MAX, std::time::Duration::MAX);
-    for _ in 0..2 {
-        old = old.min(handled_in_order(oldest_first));
-        new = new.min(handled_in_order(newest_first));
+    for (name, order) in [("oldest first", oldest_first), ("newest first", newest_first)] {
+        KEY_COMPARISONS.set(0);
+        handled_in_order(order);
+        let compared = KEY_COMPARISONS.get();
+        assert!(compared <= 4 * N, "{name}: {compared} key comparisons for {N} rejections");
     }
-    assert!(old < new * 4 + Duration::from_millis(500), "oldest first took {old:?}, newest first {new:?}");
 }
 
 // ---- a registered target in a cycle ----------------------------------------------------------------------------------------------

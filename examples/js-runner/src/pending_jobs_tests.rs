@@ -6,7 +6,7 @@
 use super::promise_jobs_tests::{want_err, want_ok, Entry, Stop, ENTRIES, SPIN, SPIN_TICKS};
 use super::{MAX_INTERRUPT_TICKS, SCRIPT_HEAP_BYTES};
 
-/// The sentence of the refusal #2119 gave a call that queued work. The runner runs that work now, so no call answers it.
+/// The sentence an earlier runner refused a queued-work call with. The runner runs that work, so no call answers it, and a cell asserts the answer never contains it.
 pub(crate) const REFUSAL: &str = "invoke and handle run synchronously; this verb queued promise work the runner does not run";
 
 #[test]
