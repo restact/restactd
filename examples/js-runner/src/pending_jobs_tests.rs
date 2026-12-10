@@ -9,7 +9,7 @@ use super::{run_mode, InvocationError, SCRIPT_HEAP_BYTES};
 const SPIN_TICKS: u32 = 20;
 const SPIN: &str = "function () { while (true) {} }";
 /// The one sentence every refusal carries.
-const REFUSAL: &str = "invoke and handle run synchronously; this verb queued promise work the runner does not run";
+pub(crate) const REFUSAL: &str = "invoke and handle run synchronously; this verb queued promise work the runner does not run";
 
 #[derive(Clone, Copy)]
 enum Entry {
