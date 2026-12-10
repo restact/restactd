@@ -63,7 +63,8 @@ fn handler() -> NativeHandler {
             }
         }
         if a["err"].as_bool() == Some(true) {
-            return Err(InvocationError { code: "invalid-input".to_string(), message: "late handler error".to_string() });
+            let code = a["code"].as_str().unwrap_or("invalid-input").to_string();
+            return Err(InvocationError { code, message: "late handler error".to_string() });
         }
         Ok(b"{}".to_vec())
     })
@@ -235,18 +236,47 @@ fn a_swallowed_refusal_still_ends_as_a_timeout() {
     }
 }
 
-/// 8: a late handler error with no refusal keeps its own code (the verdict only rewrites a success or a refusal).
+/// 8: a handler that returns an error past its wall, with no refusal, is a timeout and its buffered write is dropped:
+/// a late result is discarded whatever it is.
 #[test]
-fn a_late_handler_error_with_no_refusal_keeps_its_code() {
+fn a_late_handler_error_is_a_timeout() {
     for atomic in LEVELS {
-        let mut input = late("none");
+        let mut ctl = in_time("set");
+        ctl["err"] = json!(true);
+        let c = run(atomic, ctl);
+        assert!(
+            matches!(&c.result, Err(InvokeError::Guest { code, .. }) if code == "invalid-input"),
+            "control (atomic={atomic}): an in-time error keeps its code, got {:?}",
+            c.result
+        );
+        let mut input = late("set");
         input["err"] = json!(true);
         let l = run(atomic, input);
+        assert!(timed_out(&l.result), "atomic={atomic}: a late error must be a timeout, got {:?}", l.result);
+        assert_eq!(l.title.as_deref(), Some("old"), "atomic={atomic}: a late error committed its buffered write");
+    }
+}
+
+/// 8b: a code the host tracks (`quota`) that a handler returns past its wall is a timeout, not a quota refusal: the
+/// wall verdict runs before the attested-code gate. The same return in time shows the code the late cell must not keep.
+#[test]
+fn a_late_forged_quota_is_a_timeout() {
+    for atomic in LEVELS {
+        let mut ctl = in_time("set");
+        ctl["err"] = json!(true);
+        ctl["code"] = json!("quota");
+        let c = run(atomic, ctl);
         assert!(
-            matches!(&l.result, Err(InvokeError::Guest { code, .. }) if code == "invalid-input"),
-            "atomic={atomic}: a late error must keep its code, got {:?}",
-            l.result
+            matches!(&c.result, Err(InvokeError::Guest { code, message }) if code == "invalid-input" && message.contains("quota")),
+            "control (atomic={atomic}): an in-time forged quota is refused by the attested-code gate, got {:?}",
+            c.result
         );
+        let mut input = late("set");
+        input["err"] = json!(true);
+        input["code"] = json!("quota");
+        let l = run(atomic, input);
+        assert!(timed_out(&l.result), "atomic={atomic}: a late forged quota must be a timeout, got {:?}", l.result);
+        assert_eq!(l.title.as_deref(), Some("old"), "atomic={atomic}: a late forged quota committed its buffered write");
     }
 }
 

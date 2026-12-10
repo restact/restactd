@@ -153,6 +153,16 @@ fn run_with_fuel(sh: &Shared, script: &str, deadline_after_marker: Option<u64>, 
             Ok(())
         })
         .unwrap();
+    // The ambient identity read the compare cells use as their probe: a call of it is a script that ran on.
+    linker
+        .instance("rest-act:plugin/identity@0.1.0")
+        .unwrap()
+        .func_new("is-anonymous", |mut c, _ty, _args, res| {
+            c.data_mut().callbacks += 1;
+            res[0] = Val::Bool(false);
+            Ok(())
+        })
+        .unwrap();
     linker.define_unknown_imports_as_traps(&sh.component).unwrap();
 
     let mut wasi = pinned_wasi();
@@ -337,6 +347,23 @@ hot_setup_cases! {
     json_stringify_getters_in_a_loop => "var o = {}, g = function () { return 1; }; for (var k = 0; k < 50000; k++) Object.defineProperty(o, 'k' + k, { get: g, enumerable: true });", "for (;;) { JSON.stringify(o); }";
     json_stringify_to_json_members_in_a_loop => "var o = {}, t = { toJSON: function () { return 1; } }; for (var k = 0; k < 50000; k++) o['k' + k] = t;", "for (;;) { JSON.stringify(o); }";
     json_stringify_with_indent_in_a_loop => "var o = {}; for (var k = 0; k < 100000; k++) o['k' + k] = 1;", "for (;;) { JSON.stringify(o, null, 2); }";
+}
+
+// A string built one 600-character piece at a time is a rope that stays near its depth limit, so it is rebalanced again and again:
+// a pass walks every leaf, builds a new node for it and frees the old one. The bounded forms stop at 8,000, 30,000 and 100,000
+// leaves and then spin, so the stretch a rebalance of that many leaves leaves between two clock reads is measured.
+hot_setup_cases! {
+    rope_rebalance_append_600_chars_8000_times => "var r = '', t = 'y'.repeat(600);", "for (var n = 0; n < 8000; n++) { r = r + t; } for (;;) {}";
+    rope_rebalance_append_600_chars_30000_times => "var r = '', t = 'y'.repeat(600);", "for (var n = 0; n < 30000; n++) { r = r + t; } for (;;) {}";
+    rope_rebalance_append_600_chars_100000_times => "var r = '', t = 'y'.repeat(600);", "for (var n = 0; n < 100000; n++) { r = r + t; } for (;;) {}";
+    rope_rebalance_append_600_chars_unbounded => "var r = '', t = 'y'.repeat(600);", "for (;;) { r = r + t; }";
+    rope_rebalance_compound_append_600_chars_unbounded => "var r = '', t = 'y'.repeat(600);", "for (;;) { r += t; }";
+    rope_rebalance_compound_append_600_chars_30000_times => "var r = '', t = 'y'.repeat(600);", "for (var n = 0; n < 30000; n++) { r += t; } for (;;) {}";
+    rope_rebalance_append_600_wide_chars_30000_times => "var r = '', t = String.fromCharCode(257).repeat(600);", "for (var n = 0; n < 30000; n++) { r = r + t; } for (;;) {}";
+    rope_rebalance_append_600_wide_chars_unbounded => "var r = '', t = String.fromCharCode(257).repeat(600);", "for (;;) { r = r + t; }";
+    rope_rebalance_prepend_600_chars_30000_times => "var r = '', t = 'y'.repeat(600);", "for (var n = 0; n < 30000; n++) { r = t + r; } for (;;) {}";
+    rope_rebalance_append_513_chars_30000_times => "var r = '', t = 'y'.repeat(513);", "for (var n = 0; n < 30000; n++) { r = r + t; } for (;;) {}";
+    rope_rebalance_append_9000_chars_30000_times => "var r = '', t = 'y'.repeat(9000);", "for (var n = 0; n < 30000; n++) { r = r + t; } for (;;) {}";
 }
 
 // The name list is one stretch of tens of millions of fuel at 200k properties; what stays above the ceiling there is the free of
@@ -960,13 +987,14 @@ fn setup_ticks(sh: &Shared, setup: &str) -> u32 {
 
 /// A comparison the interrupt cuts off ends the call with cpu-budget: no catch, no finally and no call after the
 /// comparison runs, and no branch on its (unequal) result is taken. The operands are equal, so the comparison's true
-/// answer takes no marked branch, and a "cb" log (a call) is the branch on a false. The cap is swept over the first
+/// answer takes no marked branch, and a call of the ambient identity import is the branch on a false. That import is a probe the
+/// runner's own check does not gate, so these cells see the engine's stop, not the runner's. The cap is swept over the first
 /// ticks after the setup, so the stop lands at several points of the compare.
 fn compare_trip(name: &str, setup: &str, stmt: &str) {
     let Some(sh) = shared() else { return };
     let base = setup_ticks(sh, setup);
     let script = format!(
-        "var g = 0; function invoke(i){{ try {{ {setup} for (;;) {{ {stmt} }} }} catch (e) {{ log('cb'); return 'caught'; }} finally {{ log('cb'); }} }}"
+        "var g = 0; function invoke(i){{ try {{ {setup} for (;;) {{ {stmt} }} }} catch (e) {{ caller.isAnonymous(); return 'caught'; }} finally {{ caller.isAnonymous(); }} }}"
     );
     for extra in 1..=8u32 {
         let r = run_with_ticks(sh, &script, None, Some(base + extra));
@@ -989,29 +1017,29 @@ const EQUAL_4M_IN_AN_ARRAY: &str = "var a = 'a'.repeat(4000000), b = 'a'.repeat(
 const EQUAL_4M_MAP: &str = "var a = 'a'.repeat(4000000), b = 'a'.repeat(4000000), m = new Map([[b, 1]]), s = new Set([b]);";
 
 compare_trip_cases! {
-    strict_equal_cut_off_by_the_interrupt => EQUAL_4M, "if (a === b) { g = 1; } else { log('cb'); }";
-    strict_not_equal_cut_off_by_the_interrupt => EQUAL_4M, "if (a !== b) { log('cb'); }";
-    loose_equal_cut_off_by_the_interrupt => EQUAL_4M, "if (a == b) { g = 1; } else { log('cb'); }";
-    loose_not_equal_cut_off_by_the_interrupt => EQUAL_4M, "if (a != b) { log('cb'); }";
-    switch_case_cut_off_by_the_interrupt => EQUAL_4M, "switch (a) { case b: g = 1; break; default: log('cb'); }";
-    greater_than_cut_off_by_the_interrupt => EQUAL_4M, "if (a > b) { log('cb'); }";
-    less_than_cut_off_by_the_interrupt => EQUAL_4M, "if (a < b) { log('cb'); } else { g = 1; }";
-    less_or_equal_cut_off_by_the_interrupt => EQUAL_4M, "if (a <= b) { g = 1; } else { log('cb'); }";
-    greater_or_equal_cut_off_by_the_interrupt => EQUAL_4M, "if (a >= b) { g = 1; } else { log('cb'); }";
-    object_is_cut_off_by_the_interrupt => EQUAL_4M, "if (!Object.is(a, b)) { log('cb'); }";
-    array_includes_cut_off_by_the_interrupt => EQUAL_4M_IN_AN_ARRAY, "if (!v.includes(a)) { log('cb'); }";
-    array_index_of_cut_off_by_the_interrupt => EQUAL_4M_IN_AN_ARRAY, "if (v.indexOf(a) < 0) { log('cb'); }";
-    array_last_index_of_cut_off_by_the_interrupt => EQUAL_4M_IN_AN_ARRAY, "if (v.lastIndexOf(a) < 0) { log('cb'); }";
-    map_has_cut_off_by_the_interrupt => EQUAL_4M_MAP, "if (!m.has(a)) { log('cb'); }";
-    map_get_cut_off_by_the_interrupt => EQUAL_4M_MAP, "if (m.get(a) === undefined) { log('cb'); }";
-    set_has_cut_off_by_the_interrupt => EQUAL_4M_MAP, "if (!s.has(a)) { log('cb'); }";
-    array_like_includes_cut_off_by_the_interrupt => EQUAL_4M_IN_AN_ARRAY, "if (!Array.prototype.includes.call({ length: 4, 3: b }, a)) { log('cb'); }";
-    array_like_index_of_cut_off_by_the_interrupt => EQUAL_4M_IN_AN_ARRAY, "if (Array.prototype.indexOf.call({ length: 4, 3: b }, a) < 0) { log('cb'); }";
-    array_like_last_index_of_cut_off_by_the_interrupt => EQUAL_4M_IN_AN_ARRAY, "if (Array.prototype.lastIndexOf.call({ length: 4, 3: b }, a) < 0) { log('cb'); }";
-    default_sort_cut_off_by_the_interrupt => EQUAL_4M, "if ([a, b].sort()[0] !== a) { log('cb'); }";
-    wide_strict_equal_cut_off_by_the_interrupt => EQUAL_4M_WIDE, "if (a === b) { g = 1; } else { log('cb'); }";
-    rope_strict_equal_cut_off_by_the_interrupt => EQUAL_ROPES, "if (a === b) { g = 1; } else { log('cb'); }";
-    rope_greater_than_cut_off_by_the_interrupt => EQUAL_ROPES, "if (a > b) { log('cb'); }";
+    strict_equal_cut_off_by_the_interrupt => EQUAL_4M, "if (a === b) { g = 1; } else { caller.isAnonymous(); }";
+    strict_not_equal_cut_off_by_the_interrupt => EQUAL_4M, "if (a !== b) { caller.isAnonymous(); }";
+    loose_equal_cut_off_by_the_interrupt => EQUAL_4M, "if (a == b) { g = 1; } else { caller.isAnonymous(); }";
+    loose_not_equal_cut_off_by_the_interrupt => EQUAL_4M, "if (a != b) { caller.isAnonymous(); }";
+    switch_case_cut_off_by_the_interrupt => EQUAL_4M, "switch (a) { case b: g = 1; break; default: caller.isAnonymous(); }";
+    greater_than_cut_off_by_the_interrupt => EQUAL_4M, "if (a > b) { caller.isAnonymous(); }";
+    less_than_cut_off_by_the_interrupt => EQUAL_4M, "if (a < b) { caller.isAnonymous(); } else { g = 1; }";
+    less_or_equal_cut_off_by_the_interrupt => EQUAL_4M, "if (a <= b) { g = 1; } else { caller.isAnonymous(); }";
+    greater_or_equal_cut_off_by_the_interrupt => EQUAL_4M, "if (a >= b) { g = 1; } else { caller.isAnonymous(); }";
+    object_is_cut_off_by_the_interrupt => EQUAL_4M, "if (!Object.is(a, b)) { caller.isAnonymous(); }";
+    array_includes_cut_off_by_the_interrupt => EQUAL_4M_IN_AN_ARRAY, "if (!v.includes(a)) { caller.isAnonymous(); }";
+    array_index_of_cut_off_by_the_interrupt => EQUAL_4M_IN_AN_ARRAY, "if (v.indexOf(a) < 0) { caller.isAnonymous(); }";
+    array_last_index_of_cut_off_by_the_interrupt => EQUAL_4M_IN_AN_ARRAY, "if (v.lastIndexOf(a) < 0) { caller.isAnonymous(); }";
+    map_has_cut_off_by_the_interrupt => EQUAL_4M_MAP, "if (!m.has(a)) { caller.isAnonymous(); }";
+    map_get_cut_off_by_the_interrupt => EQUAL_4M_MAP, "if (m.get(a) === undefined) { caller.isAnonymous(); }";
+    set_has_cut_off_by_the_interrupt => EQUAL_4M_MAP, "if (!s.has(a)) { caller.isAnonymous(); }";
+    array_like_includes_cut_off_by_the_interrupt => EQUAL_4M_IN_AN_ARRAY, "if (!Array.prototype.includes.call({ length: 4, 3: b }, a)) { caller.isAnonymous(); }";
+    array_like_index_of_cut_off_by_the_interrupt => EQUAL_4M_IN_AN_ARRAY, "if (Array.prototype.indexOf.call({ length: 4, 3: b }, a) < 0) { caller.isAnonymous(); }";
+    array_like_last_index_of_cut_off_by_the_interrupt => EQUAL_4M_IN_AN_ARRAY, "if (Array.prototype.lastIndexOf.call({ length: 4, 3: b }, a) < 0) { caller.isAnonymous(); }";
+    default_sort_cut_off_by_the_interrupt => EQUAL_4M, "if ([a, b].sort()[0] !== a) { caller.isAnonymous(); }";
+    wide_strict_equal_cut_off_by_the_interrupt => EQUAL_4M_WIDE, "if (a === b) { g = 1; } else { caller.isAnonymous(); }";
+    rope_strict_equal_cut_off_by_the_interrupt => EQUAL_ROPES, "if (a === b) { g = 1; } else { caller.isAnonymous(); }";
+    rope_greater_than_cut_off_by_the_interrupt => EQUAL_ROPES, "if (a > b) { caller.isAnonymous(); }";
 }
 
 /// A comparison nobody cut off answers as it always did: equal, and different only at the last character, over every
@@ -2746,6 +2774,45 @@ work_ceiling_cases! {
     wide_string_of_4000_plus_a_literal_in_a_loop => "var a = String.fromCharCode(4660).repeat(4000); for (;;) { a + 'b'; }";
 }
 
+// An 8-bit operand beside a wide one is copied into a wide result a character at a time, which costs far more than a same-width
+// copy, so each width mix is a ceiling cell of its own: a wide character, a wide string, and a rope whose left leaf is wide.
+work_ceiling_cases! {
+    string_of_1000_plus_a_wide_character_in_a_loop => "var a = 'x'.repeat(1000), w = String.fromCharCode(4660); for (;;) { a + w; }";
+    string_of_2000_plus_a_wide_character_in_a_loop => "var a = 'x'.repeat(2000), w = String.fromCharCode(4660); for (;;) { a + w; }";
+    string_of_4000_plus_a_wide_character_in_a_loop => "var a = 'x'.repeat(4000), w = String.fromCharCode(4660); for (;;) { a + w; }";
+    string_of_8000_plus_a_wide_character_in_a_loop => "var a = 'x'.repeat(8000), w = String.fromCharCode(4660); for (;;) { a + w; }";
+    string_of_8192_plus_512_wide_characters_in_a_loop => "var a = 'x'.repeat(8192), w = String.fromCharCode(4660).repeat(512); for (;;) { a + w; }";
+    string_of_100000_plus_a_rope_with_a_wide_left_leaf_in_a_loop => "var a = 'x'.repeat(100000), r = String.fromCharCode(4660) + 'y'.repeat(10000); for (;;) { a + r; }";
+    string_of_1000000_plus_a_rope_with_a_wide_left_leaf_in_a_loop => "var a = 'x'.repeat(1000000), r = String.fromCharCode(4660) + 'y'.repeat(10000); for (;;) { a + r; }";
+    wide_character_plus_a_string_of_512_in_a_loop => "var w = String.fromCharCode(4660), s = 'x'.repeat(512); for (;;) { w + s; }";
+    wide_string_of_4000_plus_a_string_of_512_in_a_loop => "var w = String.fromCharCode(4660).repeat(4000), s = 'x'.repeat(512); for (;;) { w + s; }";
+}
+
+// `+=` on a function local is its own opcode (OP_add_loc), which a store directly before the load would merge away: the `k++` between
+// them keeps it, so each cell's charge is the one that opcode takes (restactd#2046). An 8-bit local of 8,192 characters is the
+// longest flat build, a widened one costs 17 fuel a character, and a wide local is copied as it is.
+work_ceiling_cases! {
+    local_of_8192_plus_equals_a_narrow_character_in_a_loop => "function f(s, w) { var t, k = 0; for (;;) { t = s; k++; t += w; } } f('x'.repeat(8192), 'y');";
+    local_of_8192_plus_equals_a_wide_character_in_a_loop => "function f(s, w) { var t, k = 0; for (;;) { t = s; k++; t += w; } } f('x'.repeat(8192), String.fromCharCode(4660));";
+    local_of_8192_plus_equals_512_wide_characters_in_a_loop => "function f(s, w) { var t, k = 0; for (;;) { t = s; k++; t += w; } } f('x'.repeat(8192), String.fromCharCode(4660).repeat(512));";
+    wide_local_of_4000_plus_equals_a_narrow_character_in_a_loop => "function f(s, w) { var t, k = 0; for (;;) { t = s; k++; t += w; } } f(String.fromCharCode(4660).repeat(4000), 'y');";
+    wide_local_of_4000_plus_equals_a_wide_character_in_a_loop => "function f(s, w) { var t, k = 0; for (;;) { t = s; k++; t += w; } } f(String.fromCharCode(4660).repeat(4000), String.fromCharCode(4661));";
+    local_of_100000_plus_equals_a_wide_character_in_a_loop => "function f(s, w) { var t, k = 0; for (;;) { t = s; k++; t += w; } } f('x'.repeat(100000), String.fromCharCode(4660));";
+    local_of_8192_plus_equals_an_integer_in_a_loop => "function f(s, w) { var t, k = 0; for (;;) { t = s; k++; t += w; } } f('x'.repeat(8192), 7);";
+}
+
+// The cheapest `+=` on a local is charged what it costs, so a loop of it still reaches the D4 floor.
+work_floor_cases! {
+    local_plus_equals_a_short_string_in_a_loop => "function f(s, w) { var t, k = 0; for (;;) { t = s; k++; t += w; } } f('a', 'b');";
+    local_plus_equals_an_empty_string_in_a_loop => "function f(s, w) { var t, k = 0; for (;;) { t = s; k++; t += w; } } f('a', '');";
+}
+
+// String.prototype.concat's slow path (a width mix, a non-string argument) builds with the same copy as `+`.
+work_ceiling_cases! {
+    string_of_8192_concat_a_wide_character_in_a_loop => "var a = 'x'.repeat(8192), w = String.fromCharCode(4660); for (;;) { a.concat(w); }";
+    string_of_8192_concat_an_integer_in_a_loop => "var a = 'x'.repeat(8192); for (;;) { a.concat(7); }";
+}
+
 // The function constructor compiles a wrapper of two functions, which the compile's fixed charge covers, so the loop holds the ceiling.
 #[test]
 fn new_function_with_no_source_in_a_loop() {
@@ -2791,4 +2858,20 @@ fn json_stringify_integer_keys_from_50k_to_70k_in_a_loop() {
         }
     }
     assert!(over.is_empty(), "key counts over {MAX_GAP_FUEL} fuel between clock reads: {}", over.join(", "));
+}
+
+// A string built by appending one character at a time, as a function local (OP_add_loc, which holds the string twice and so copies it
+// every append) and as a global (js_add_slow). The build is run once and then left to spin, so the gaps measured are the build's.
+macro_rules! append_cases {
+    ($($name:ident => $body:expr;)*) => {$(
+        #[test]
+        fn $name() { hot(stringify!($name), concat!($body, " for (;;) {}")); }
+    )*};
+}
+
+append_cases! {
+    local_built_by_20k_one_character_appends => "var s = ''; for (var k = 0; k < 20000; k++) s += 'a';";
+    local_built_by_20k_one_wide_character_appends => "var s = ''; for (var k = 0; k < 20000; k++) s += String.fromCharCode(4660);";
+    global_built_by_20k_one_character_appends => "globalThis.s = ''; for (var k = 0; k < 20000; k++) s += 'a';";
+    global_built_by_20k_one_wide_character_appends => "globalThis.s = ''; for (var k = 0; k < 20000; k++) s += String.fromCharCode(4660);";
 }

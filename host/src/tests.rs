@@ -197,6 +197,9 @@ pub(crate) mod fault_store_tests;
 #[cfg(test)]
 pub(crate) mod fenced_record_tests;
 pub(crate) mod native_shadow_tests;
+/// A native verb's descriptor advertises its wall and no memory or compute limit.
+#[cfg(test)]
+pub(crate) mod native_limits_discovery_tests;
 #[cfg(test)]
 pub(crate) mod registry_restore_work_tests;
 #[cfg(test)]

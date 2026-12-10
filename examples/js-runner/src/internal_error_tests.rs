@@ -6,14 +6,21 @@
 
 use super::refusal_backstop_tests::{probe, HEAP};
 use super::stack_interrupt_tests::{all_answer, answer, swallowing_paths};
+use super::pending_jobs_tests::REFUSAL;
 use super::MIN_SCRIPT_HEAP_BYTES;
+
+/// The error the script threw, not the refusal of a call that ended with a job queued: both are `script-error`, and only the
+/// first shows the uncatchable error got through the site under test.
+fn threw_script_error(a: &str) -> bool {
+    a.starts_with("error:script-error:") && !a.contains(REFUSAL)
+}
 
 /// `throw new InternalError()` inside try/catch/finally skips both clauses and ends the call `script-error`.
 #[test]
 fn a_thrown_internal_error_skips_catch_and_finally_and_ends_script_error() {
     let script = "var trace = ''; function invoke(i) { try { throw new InternalError('boom'); } catch (e) { trace += 'c'; } finally { trace += 'f'; } return 'escaped'; }";
     let got = answer(script, HEAP, None);
-    assert!(got.starts_with("error:script-error:"), "want script-error, got {got}");
+    assert!(threw_script_error(&got), "want script-error, got {got}");
     assert_eq!(probe(script, HEAP, None, false, false), "refused=false tripped=false trace=", "a catch or finally ran");
 }
 
@@ -31,7 +38,7 @@ fn a_thrown_error_runs_catch_and_finally() {
 fn an_internal_error_in_a_promise_executor_ends_the_call_as_script_error() {
     let script = "function invoke(i) { new Promise(function () { throw new InternalError('boom'); }); return 'escaped'; }";
     let got = answer(script, HEAP, None);
-    assert!(got.starts_with("error:script-error:"), "want script-error, got {got}");
+    assert!(threw_script_error(&got), "want script-error, got {got}");
 }
 
 /// Building one runs no `Error.prepareStackTrace` (the engine builds an uncatchable error with no script running). An ordinary
@@ -84,5 +91,5 @@ fn a_script_built_internal_error_ends_the_call_as_script_error_at_every_swallowi
         .into_iter()
         .map(|(n, s)| (n, format!("function invoke(i) {{ {} return 'escaped'; }}", s.replace("{B}", "throw new InternalError('x');"))))
         .collect();
-    all_answer(&cells, MIN_SCRIPT_HEAP_BYTES, Some(3), &|a| a.starts_with("error:script-error:"), "error:script-error");
+    all_answer(&cells, MIN_SCRIPT_HEAP_BYTES, Some(3), &|a| threw_script_error(a), "error:script-error from the thrown InternalError, not the pending-work refusal");
 }

@@ -77,6 +77,8 @@ mod pre_cache;
 // when an embedder registers native verbs — so the dead-code lint is allowed here.
 #[allow(dead_code)]
 mod native;
+/// The `source_media_type` of a host-implemented verb; discovery keys the native descriptor on it.
+pub(crate) const NATIVE_SOURCE_MEDIA_TYPE: &str = "application/x-native";
 
 pub use native::{NativeCtx, SubjectForm};
 pub(crate) use native::on_blocking_pool;
@@ -6552,10 +6554,9 @@ fn invoke_native(
             store_fault = Some(InvokeError::Internal(KEYLESS_MESSAGE.into()));
             return Err(ie("internal", KEYLESS_MESSAGE.into()));
         }
-        // A success returned past the wall, or a return after a call was refused (for starting past the wall, or
-        // by a timed-out ancestor probe), is a timeout and commits nothing, as for a guest frame. The answer goes
-        // out when the handler returns: native code cannot be stopped.
-        if nctx.wall().refused() || (nctx.wall().expired() && result.is_ok()) {
+        // After the keyless check, any return past the wall, or after a refused call, is a timeout whatever it
+        // holds, and commits nothing (ADR-0052). A guest's error keeps its code (`settle_at_wall`).
+        if nctx.wall().refused() || nctx.wall().expired() {
             store_fault = Some(InvokeError::Timeout);
             return Err(ie("timeout", "wall-clock deadline exceeded".into()));
         }

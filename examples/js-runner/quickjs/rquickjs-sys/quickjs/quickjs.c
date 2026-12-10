@@ -1592,7 +1592,9 @@ static inline void js_interrupt_debit(JSContext *ctx, int64_t units);
 #define JS_POLL_UNITS_CONCAT_APPEND  1 /* a string + that appends the second operand in place at the end of an unshared string: (a + b) + b costs 668 fuel beyond a + b */
 #define JS_POLL_UNITS_CONCAT_ROPE    1 /* a rope node built, with locals and literals for operands: '' + s costs 727 fuel beyond s, s + s 731, s + 'b' of a string over 8,192 characters 769, 'a' + s 773, `${s}` 780 */
 #define JS_POLL_UNITS_CONCAT_BUILD   2 /* a flat string built, beside the characters it copies: a + b of two one-character strings costs 950 fuel beyond a, with a wide one 927, 'a' + b 1,025, a + null 1,106 */
-#define JS_POLL_FUEL_CONCAT_COPY     1 /* and a byte of the flat string, charged after the copy in whole fixed units, so under it: 1.0 fuel a byte over 1,000 to 8,000 characters, wide or not (a mixed-width copy costs far more) */
+#define JS_POLL_FUEL_CONCAT_COPY     1 /* and a byte of the flat string, charged after the copy in whole fixed units, so under it: 1.0 fuel a byte over 1,000 to 8,000 characters, wide or not */
+#define JS_POLL_FUEL_CONCAT_WIDEN   15 /* and a character of an 8-bit operand that copy_str16 widens into a wide result, beside its two bytes: 17.0 fuel a character in all (1,000 to 8,000 characters + one wide, 8,192 + 512 wide, a wide string + 10 to 512 characters, 100,000 + a rope's wide leaf) */
+#define JS_POLL_UNITS_REBALANCE_LEAF 2 /* a leaf the rope rebalance visits, with the nodes it builds for it: 923 fuel measured over 4,096 to 131,072 leaves (972 at 1,024, 1,128 at 256) */
 #define JS_POLL_UNITS_CONCAT_INT     1 /* an integer made a string first: k + '' costs 1,009 fuel beyond k, and k + a string of 10,000 characters 1,573, of which the rope is 854 at the least. An empty operand, null, a boolean or undefined builds nothing (a + '' costs 290, null + '' 446) and is charged nothing */
 #define JS_POLL_FUEL_COPY          1 /* bulk work: a byte moved, filled or zeroed by memmove, memset or calloc (fuel) */
 #define JS_POLL_FUEL_FLATTEN_WIDE  36 /* a character of a rope that flattens to wide text: 16 when every leaf is wide, 36 when one is 8-bit and widened */
@@ -6032,6 +6034,7 @@ static int js_string_rope_compare(JSContext *ctx, JSValueConst op1,
 /* forward declaration */
 static int string_buffer_concat_value(StringBuffer *s, JSValueConst v);
 static JSValue js_rebalance_string_rope(JSContext *ctx, JSValueConst rope);
+static void JS_ThrowInterrupted(JSContext *ctx);
 
 /* op1 and op2 must be strings or string ropes */
 static JSValue js_new_string_rope(JSContext *ctx, JSValue op1, JSValue op2)
@@ -6160,6 +6163,14 @@ static int js_rebalance_string_rope_rec(JSContext *ctx, JSValue *buckets,
             i++;
         }
         buckets[i] = a;
+        /* A rope that shares nodes (u + u) has far more leaves than nodes, and each visit builds nodes, so the pass is charged
+           per leaf and polls. A stop fails it as a refused allocation does: the caller frees the buckets, and the uncatchable
+           error passes out of the concatenation. */
+        js_debit_fixed_units(ctx, JS_POLL_UNITS_REBALANCE_LEAF);
+        if (unlikely(ctx->interrupt_counter <= 0) && js_poll_leaf(ctx)) {
+            JS_ThrowInterrupted(ctx);
+            return -1;
+        }
     } else {
         JSStringRope *r = JS_VALUE_GET_STRING_ROPE(val);
         if (js_rebalance_string_rope_rec(ctx, buckets, r->left))
@@ -6281,8 +6292,9 @@ static JSValue JS_ConcatString1(JSContext *ctx, JSString *p1, JSString *p2)
 }
 
 /* flat string concatenation - op1 and op2 must be JS_TAG_STRING */
-/* `charge` is set by js_add_slow alone, a constant at each instance of js_concat_string_impl, so the other callers run the
-   code they ran. Each path debits its own work after doing it, and the path that hands an operand back debits none. */
+/* `charge` is a constant at each instance of js_concat_string_impl: it is set where script reaches a concatenation (js_add_slow,
+   OP_add_loc, the slow path of String.prototype.concat), and the builtins' own callers of JS_ConcatString run the code they ran.
+   Each path debits its own work after doing it, and the path that hands an operand back debits none. */
 static inline __attribute__((always_inline)) JSValue JS_ConcatString2(JSContext *ctx, JSValue op1, JSValue op2, bool charge)
 {
     JSValue ret;
@@ -6315,13 +6327,20 @@ static inline __attribute__((always_inline)) JSValue JS_ConcatString2(JSContext 
         JS_FreeValue(ctx, op2);
         return op1;
     }
+    /* A first operand over the short limit reaches here beside a rope's short leaf. Its copy is one stretch of work a debit
+       cannot cut (17 fuel a character when it widens), so it is a rope node: the copy is then at most 8,704 characters.
+       The branch is not gated on `charge`: an uncharged caller gets the same string as a rope node, not a flat copy. */
+    if (p1->len > JS_STRING_ROPE_SHORT2_LEN)
+        return js_concat_rope(ctx, op1, op2, charge);
     ret = JS_ConcatString1(ctx, p1, p2);
     if (charge) {
         js_debit_fixed_units(ctx, JS_POLL_UNITS_CONCAT_BUILD);
         if (likely(!JS_IsException(ret))) {
-            /* the copy is up to 8,192 characters, or the whole of a longer first operand beside a rope's short leaf */
-            p1 = JS_VALUE_GET_STRING(ret);
-            js_interrupt_debit(ctx, ((int64_t)p1->len << p1->is_wide_char) * JS_POLL_FUEL_CONCAT_COPY / JS_POLL_FUEL_PER_FIXED_UNIT);
+            JSString *q = JS_VALUE_GET_STRING(ret);
+            /* an 8-bit operand widened into a wide result is copied a character at a time, at 17 fuel: its two bytes are charged
+               with the result, the rest here */
+            int64_t widened = q->is_wide_char ? (p1->is_wide_char ? 0 : p1->len) + (p2->is_wide_char ? 0 : p2->len) : 0;
+            js_interrupt_debit(ctx, (((int64_t)q->len << q->is_wide_char) * JS_POLL_FUEL_CONCAT_COPY + widened * JS_POLL_FUEL_CONCAT_WIDEN) / JS_POLL_FUEL_PER_FIXED_UNIT);
         }
     }
     JS_FreeValue(ctx, op1);
@@ -17945,6 +17964,18 @@ static int js_compare_bigint(JSContext *ctx, OPCodeEnum op,
     return res;
 }
 
+/* The result of a comparison opcode while the script is stopping (a refused allocation, or the handler stopping a long string
+   comparison, which answers "different" and throws nothing): not pushed. The opcode throws the uncatchable error instead, so
+   no value a stopped comparison chose leaves the interpreter, whether a branch would poll or the script returns it to a
+   native, or to the embedder, that runs on (ADR-0179 D9). Out of line; the both-int fast path never gets here. */
+static no_inline int js_compare_stopped(JSContext *ctx, JSValue *sp)
+{
+    JS_ThrowInterrupted(ctx);
+    sp[-2] = JS_UNDEFINED;
+    sp[-1] = JS_UNDEFINED;
+    return -1;
+}
+
 static no_inline int js_relational_slow(JSContext *ctx, JSValue *sp,
                                         OPCodeEnum op)
 {
@@ -18080,6 +18111,8 @@ static no_inline int js_relational_slow(JSContext *ctx, JSValue *sp,
         }
     }
  done:
+    if (unlikely(ctx->rt->heap_refused))
+        return js_compare_stopped(ctx, sp);
     sp[-2] = js_bool(res);
     return 0;
  exception:
@@ -18218,6 +18251,8 @@ static no_inline __exception int js_eq_slow(JSContext *ctx, JSValue *sp,
         JS_FreeValue(ctx, op2);
     }
  done:
+    if (unlikely(ctx->rt->heap_refused))
+        return js_compare_stopped(ctx, sp);
     sp[-2] = js_bool(res ^ is_neq);
     return 0;
  exception:
@@ -18417,6 +18452,8 @@ static no_inline int js_strict_eq_slow(JSContext *ctx, JSValue *sp,
     res = js_strict_eq(ctx, sp[-2], sp[-1]);
     JS_FreeValue(ctx, sp[-2]);
     JS_FreeValue(ctx, sp[-1]);
+    if (unlikely(ctx->rt->heap_refused))
+        return js_compare_stopped(ctx, sp);
     sp[-2] = js_bool(res ^ is_neq);
     return 0;
 }
@@ -22333,7 +22370,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     op1 = JS_ToPrimitiveFree(ctx, op1, HINT_NONE);
                     if (JS_IsException(op1))
                         goto exception;
-                    op1 = JS_ConcatString(ctx, js_dup(*pv), op1);
+                    /* *pv is held twice here, so this always builds a copy, which the charged entry debits (an out-of-line call, like js_add_slow's) */
+                    op1 = js_concat_string_charged(ctx, js_dup(*pv), op1);
                     if (JS_IsException(op1))
                         goto exception;
                     set_value(ctx, pv, op1);
@@ -23991,43 +24029,53 @@ static int js_async_generator_await(JSContext *ctx,
     return -1;
 }
 
-static void js_async_generator_resolve_or_reject(JSContext *ctx,
-                                                 JSAsyncGeneratorData *s,
-                                                 JSValueConst result,
-                                                 int is_reject)
+/* -1 when the resolving function raised an uncatchable error (an interrupt, a stack overflow): the error stays pending for the
+   caller to return, and the generator's state machine does not go on. The request is released either way. */
+static int js_async_generator_resolve_or_reject(JSContext *ctx,
+                                                JSAsyncGeneratorData *s,
+                                                JSValueConst result,
+                                                int is_reject)
 {
     JSAsyncGeneratorRequest *next;
     JSValue ret;
+    int res = 0;
 
     next = list_entry(s->queue.next, JSAsyncGeneratorRequest, link);
     list_del(&next->link);
     ret = JS_Call(ctx, next->resolving_funcs[is_reject], JS_UNDEFINED, 1,
                   &result);
+    if (JS_IsException(ret) && js_uncatchable_pending(ctx))
+        res = -1;
     JS_FreeValue(ctx, ret);
     JS_FreeValue(ctx, next->result);
     JS_FreeValue(ctx, next->promise);
     JS_FreeValue(ctx, next->resolving_funcs[0]);
     JS_FreeValue(ctx, next->resolving_funcs[1]);
     js_free(ctx, next);
+    return res;
 }
 
-static void js_async_generator_resolve(JSContext *ctx,
-                                       JSAsyncGeneratorData *s,
-                                       JSValueConst value,
-                                       bool done)
+static int js_async_generator_resolve(JSContext *ctx,
+                                      JSAsyncGeneratorData *s,
+                                      JSValueConst value,
+                                      bool done)
 {
     JSValue result;
+    int res;
     result = js_create_iterator_result(ctx, js_dup(value), done);
-    /* XXX: better exception handling ? */
-    js_async_generator_resolve_or_reject(ctx, s, result, 0);
+    /* the iterator result could not be built: the error stays pending and the request stays queued */
+    if (JS_IsException(result))
+        return -1;
+    res = js_async_generator_resolve_or_reject(ctx, s, result, 0);
     JS_FreeValue(ctx, result);
- }
+    return res;
+}
 
-static void js_async_generator_reject(JSContext *ctx,
-                                       JSAsyncGeneratorData *s,
-                                       JSValueConst exception)
+static int js_async_generator_reject(JSContext *ctx,
+                                     JSAsyncGeneratorData *s,
+                                     JSValueConst exception)
 {
-    js_async_generator_resolve_or_reject(ctx, s, exception, 1);
+    return js_async_generator_resolve_or_reject(ctx, s, exception, 1);
 }
 
 static void js_async_generator_complete(JSContext *ctx,
@@ -24081,13 +24129,15 @@ static int js_async_generator_completed_return(JSContext *ctx,
     return res;
 }
 
-/* -1 when the generator's body ended with an uncatchable error (an interrupt, a stack overflow): the error stays
-   pending for the caller to return, and no request is rejected with it, since a script that saw it could go on. */
+/* -1 when the generator's body ended with an uncatchable error (an interrupt, a stack overflow), or when resolving or
+   rejecting a request raised one: the error stays pending for the caller to return, and no request is rejected with it,
+   since a script that saw it could go on. */
 static int js_async_generator_resume_next(JSContext *ctx,
                                           JSAsyncGeneratorData *s)
 {
     JSAsyncGeneratorRequest *next;
     JSValue func_ret, value;
+    int ret;
 
     for(;;) {
         if (list_empty(&s->queue))
@@ -24109,14 +24159,16 @@ static int js_async_generator_resume_next(JSContext *ctx,
             break;
         case JS_ASYNC_GENERATOR_STATE_COMPLETED:
             if (next->completion_type == GEN_MAGIC_NEXT) {
-                js_async_generator_resolve(ctx, s, JS_UNDEFINED, true);
+                if (js_async_generator_resolve(ctx, s, JS_UNDEFINED, true) < 0)
+                    return -1;
             } else if (next->completion_type == GEN_MAGIC_RETURN) {
                 s->state = JS_ASYNC_GENERATOR_STATE_AWAITING_RETURN;
                 if (js_async_generator_completed_return(ctx, s, next->result) < 0 &&
                     js_uncatchable_pending(ctx))
                     return -1;
             } else {
-                js_async_generator_reject(ctx, s, next->result);
+                if (js_async_generator_reject(ctx, s, next->result) < 0)
+                    return -1;
             }
             goto done;
         case JS_ASYNC_GENERATOR_STATE_SUSPENDED_YIELD:
@@ -24146,10 +24198,12 @@ static int js_async_generator_resume_next(JSContext *ctx,
                 }
                 value = JS_GetException(ctx);
                 js_async_generator_complete(ctx, s);
-                js_async_generator_reject(ctx, s, value);
+                ret = js_async_generator_reject(ctx, s, value);
                 JS_FreeValue(ctx, value);
+                if (ret < 0)
+                    return -1;
             } else if (JS_VALUE_GET_TAG(func_ret) == JS_TAG_INT) {
-                int func_ret_code, ret;
+                int func_ret_code;
                 value = s->func_state.frame.cur_sp[-1];
                 s->func_state.frame.cur_sp[-1] = JS_UNDEFINED;
                 func_ret_code = JS_VALUE_GET_INT(func_ret);
@@ -24160,8 +24214,10 @@ static int js_async_generator_resume_next(JSContext *ctx,
                         s->state = JS_ASYNC_GENERATOR_STATE_SUSPENDED_YIELD_STAR;
                     else
                         s->state = JS_ASYNC_GENERATOR_STATE_SUSPENDED_YIELD;
-                    js_async_generator_resolve(ctx, s, value, false);
+                    ret = js_async_generator_resolve(ctx, s, value, false);
                     JS_FreeValue(ctx, value);
+                    if (ret < 0)
+                        return -1;
                     break;
                 case FUNC_RET_AWAIT:
                     ret = js_async_generator_await(ctx, s, value);
@@ -24182,8 +24238,10 @@ static int js_async_generator_resume_next(JSContext *ctx,
                 value = s->func_state.frame.cur_sp[-1];
                 s->func_state.frame.cur_sp[-1] = JS_UNDEFINED;
                 js_async_generator_complete(ctx, s);
-                js_async_generator_resolve(ctx, s, value, true);
+                ret = js_async_generator_resolve(ctx, s, value, true);
                 JS_FreeValue(ctx, value);
+                if (ret < 0)
+                    return -1;
             }
             break;
         default:
@@ -24213,9 +24271,11 @@ static JSValue js_async_generator_resolve_function(JSContext *ctx,
         s->return_registered = false;
         s->state = JS_ASYNC_GENERATOR_STATE_COMPLETED;
         if (is_reject) {
-            js_async_generator_reject(ctx, s, arg);
+            if (js_async_generator_reject(ctx, s, arg) < 0)
+                return JS_EXCEPTION;
         } else {
-            js_async_generator_resolve(ctx, s, arg, true);
+            if (js_async_generator_resolve(ctx, s, arg, true) < 0)
+                return JS_EXCEPTION;
         }
     } else if (s->state == JS_ASYNC_GENERATOR_STATE_AWAITING) {
         /* restart function execution after await() */
@@ -50556,7 +50616,7 @@ slow_path:
     for (i = 0; i < argc; i++) {
         if (JS_IsException(r))
             break;
-        r = JS_ConcatString(ctx, r, js_dup(argv[i]));
+        r = js_concat_string_charged(ctx, r, js_dup(argv[i]));
     }
     return r;
 }

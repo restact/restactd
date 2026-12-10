@@ -261,10 +261,10 @@ fn a_script_stopped_by_a_refusal_never_trips_the_cpu_budget() {
     assert_eq!(got, "refused=true tripped=false trace=", "the script ran on after the refusal");
 }
 
-/// A trip the script survives: the async generator's resolve helper discards the result of its resolving function, so a trip
-/// raised in a poisoned `then` getter is swallowed there and the script runs on.
+/// A trip the script survives: the test absorber drops the error of its callee, so a trip raised in it is swallowed and the
+/// script runs on. No shipped helper does this.
 pub(crate) fn trip() -> &'static str {
-    "Object.defineProperty(Object.prototype, 'then', { get() { for (;;) {} }, configurable: true }); (async function* () {})().next(); delete Object.prototype.then;"
+    "__absorb(function () { for (;;) {} });"
 }
 
 const OVERFLOW: &str = "__absorb(function () { (function f() { return 1 + f(); })(); });";

@@ -264,8 +264,21 @@ fn builtin_cases(n: usize) -> Vec<(String, String, String, String)> {
             c("string_add_kept", "var a = 'a';", "a + ''"),
             c("string_add_in_place", "var a = 'a', b = 'b';", "(a + b) + b"),
             c("string_add_rope", "var a = 'x'.repeat(10000), b = 'b';", "a + b"),
+            // A copy of 8,000 characters, where patch 0020's saving on a string of 1,000 to 4,000 no longer masks the overhead of the
+            // copy's charge, and the same with an 8-bit operand widened (patch 0107).
+            c("string_add_flat_of_8000", "var a = 'x'.repeat(8000);", "a + 'b'"),
+            c("string_add_widened_of_8000", "var a = 'x'.repeat(8000), w = String.fromCharCode(4660);", "a + w"),
+            // `t += w` on a function local is OP_add_loc, which a store directly before the load would merge away, so the operands are
+            // locals set apart from it (patch 0107).
+            c("string_add_local_flat", "var a = 'a', b = 'b';", "var t = a, w = b; t += w"),
+            c("string_add_local_flat_of_8000", "var a = 'x'.repeat(8000), b = 'b';", "var t = a, w = b; t += w"),
+            c("string_add_local_widened_of_8000", "var a = 'x'.repeat(8000), b = String.fromCharCode(4660);", "var t = a, w = b; t += w"),
             c("string_add_int", "var k = 7;", "k + ''"),
             c("string_add_rope_of_empty", "var a = 'x'.repeat(1000);", "'' + a"),
+            // A rope of shared leaves pushed past the depth limit rebalances, one pass over 2,048 leaves per call; a rope built one
+            // piece at a time rebalances again and again (patch 0120).
+            c("rope_rebalance_shared", "var t = 'y'.repeat(600), u = t; for (var k = 0; k < 11; k++) u = u + u;", "var v = u; for (var i = 0; i < 50; i++) v = v + t"),
+            c("rope_rebalance_append_loop", "var t = 'y'.repeat(600);", "var r = ''; for (var i = 0; i < 400; i++) r = r + t"),
             c("array_spread_of_three", "var a = [1, 2, 3];", "[...a]"),
             c("array_spread_existing_iterator", "var it = [].values(), o = { [Symbol.iterator]() { return it; } };", "[...o]"),
         ]);

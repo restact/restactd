@@ -13,29 +13,36 @@ characters at a time (about 150K fuel), each chunk debited by the characters it 
 when the debits have used it up. A comparison of at most one chunk is made and debited as before, and a short one (up to 32
 characters) never reaches this code. The comparison cannot return an exception, so when the handler asks to stop, js_poll_leaf
 stops the script the way a refused allocation does (patch 0102): heap_refused is set and every poll counter is zeroed, nothing is
-thrown, and the comparison answers "different". The call ends at the very next poll, native return or handler entry, and the
-exception label enters no catch or finally on the way, so no script observes the answer: the embedder answers cpu-budget with
-fixed text, since its handler tripped, and nothing the straight-line bytecode between the comparison and that stop computed
-reaches it. That bytecode can make no call (every call polls on entry), run no loop (a backward branch polls) and enter no handler.
-A native that took the "different" (Array.prototype.includes, indexOf and lastIndexOf, a Map or Set lookup, a sort's compare, Object.is)
-returns through JS_CallInternal, which drops its result for the uncatchable error. Once the script is stopping, a comparison of
-more than 32 characters makes no comparison and answers "different" at once, so a native loop over many elements ends in
-constant work per element.
+thrown, and the comparison answers "different". Once the script is stopping, a comparison of more than 32 characters makes no
+comparison and answers "different" at once, so a native loop over many elements ends in constant work per element.
 
-JS_HasHeapRefused now also reads true after such a stop. The restactd runner reports a tripped call as cpu-budget before it reads
-the flag, as it does for a refusal.
+The "different" is never a value the script, a native or the embedder can use:
+- The compare opcodes' slow paths (js_relational_slow, js_eq_slow, js_strict_eq_slow) throw the uncatchable error instead of
+  pushing their result once heap_refused is set. A callback that returns a comparison without branching on it (a toJSON, a
+  getter, a handle) therefore returns the error, not the false. The both-int fast path is untouched.
+- A native that took the "different" (Array.prototype.includes, indexOf and lastIndexOf, a Map or Set lookup, a sort's compare,
+  Object.is) returns through JS_CallInternal, which drops its result for the uncatchable error (0102).
+- A branch on the result polls and stops before its target: every call and backward branch polls, and neither the exception
+  label nor OP_gosub enters a catch or finally once the script is stopping.
+What can still run after a stop is straight-line bytecode that makes no call, loop or jump to a target. A refusal an opcode
+ignores (0102) has the same window, and a callback that returns after one hands its value to whatever called it, which for a
+host import is the embedder's code: the restactd runner checks the flag after it converts the arguments of every host call and
+before it acts. It reads every value a handle's return supplies first, then checks, and only then calls the response setters.
 
-The cost is a load of heap_refused and a loop around the existing comparison for strings over 32 characters; the interpreter
-controls are unchanged.
+JS_HasHeapRefused now also reads true after a compare stop. The restactd runner reports a tripped call as cpu-budget before it
+reads the flag, as it does for a refusal.
+
+The cost is a load of heap_refused and a loop around the existing comparison for strings over 32 characters, and a load of
+heap_refused at the end of each compare slow path; the interpreter controls are unchanged.
 
 Upstream: none yet
 License: MIT
 ---
- quickjs.c | 50 insertions(+), 7 deletions(-)
+ quickjs.c | 62 insertions(+), 7 deletions(-)
 diff --git a/quickjs.c b/quickjs.c
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -2125,8 +2125,8 @@ static no_inline void *js_alloc_refused(JSRuntime *rt)
+@@ -2126,8 +2126,8 @@ static no_inline void *js_alloc_refused(
      return NULL;
  }
  
@@ -46,7 +53,7 @@ diff --git a/quickjs.c b/quickjs.c
  bool JS_HasHeapRefused(JSRuntime *rt)
  {
      return rt->heap_refused;
-@@ -2147,6 +2147,21 @@ void JS_ResetStopping(JSRuntime *rt)
+@@ -2148,6 +2148,21 @@ void JS_ResetStopping(JSRuntime *rt)
      }
  }
  
@@ -68,7 +75,7 @@ diff --git a/quickjs.c b/quickjs.c
  void *js_calloc_rt(JSRuntime *rt, size_t count, size_t size)
  {
      void *ptr;
-@@ -5806,12 +5821,38 @@ static inline int string_order_at(JSString *p1, JSString *p2, int x1, int x2, in
+@@ -5807,12 +5822,38 @@ static inline int string_order_at(JSStri
      return common == len ? 0 : string_get(p1, x1 + common) - string_get(p2, x2 + common);
  }
  
@@ -110,7 +117,7 @@ diff --git a/quickjs.c b/quickjs.c
      return string_order_at(p1, p2, 0, 0, len, common);
  }
  
-@@ -5927,8 +5968,10 @@ static int js_string_rope_compare(JSContext *ctx, JSValueConst op1,
+@@ -5928,8 +5969,10 @@ static int js_string_rope_compare(JSCont
      while (len != 0) {
          l = min_uint32(p1->len - pos1, p2->len - pos2);
          l = min_uint32(l, len);
@@ -123,3 +130,49 @@ diff --git a/quickjs.c b/quickjs.c
          if (common != l)
              return string_order_at(p1, p2, pos1, pos2, l, common);
          len -= l;
+@@ -17813,6 +17856,18 @@ static int js_compare_bigint(JSContext *
+     return res;
+ }
+ 
++/* The result of a comparison opcode while the script is stopping (a refused allocation, or the handler stopping a long string
++   comparison, which answers "different" and throws nothing): not pushed. The opcode throws the uncatchable error instead, so
++   no value a stopped comparison chose leaves the interpreter, whether a branch would poll or the script returns it to a
++   native, or to the embedder, that runs on (ADR-0179 D9). Out of line; the both-int fast path never gets here. */
++static no_inline int js_compare_stopped(JSContext *ctx, JSValue *sp)
++{
++    JS_ThrowInterrupted(ctx);
++    sp[-2] = JS_UNDEFINED;
++    sp[-1] = JS_UNDEFINED;
++    return -1;
++}
++
+ static no_inline int js_relational_slow(JSContext *ctx, JSValue *sp,
+                                         OPCodeEnum op)
+ {
+@@ -17948,6 +18003,8 @@ static no_inline int js_relational_slow(
+         }
+     }
+  done:
++    if (unlikely(ctx->rt->heap_refused))
++        return js_compare_stopped(ctx, sp);
+     sp[-2] = js_bool(res);
+     return 0;
+  exception:
+@@ -18086,6 +18143,8 @@ static no_inline __exception int js_eq_s
+         JS_FreeValue(ctx, op2);
+     }
+  done:
++    if (unlikely(ctx->rt->heap_refused))
++        return js_compare_stopped(ctx, sp);
+     sp[-2] = js_bool(res ^ is_neq);
+     return 0;
+  exception:
+@@ -18285,6 +18344,8 @@ static no_inline int js_strict_eq_slow(J
+     res = js_strict_eq(ctx, sp[-2], sp[-1]);
+     JS_FreeValue(ctx, sp[-2]);
+     JS_FreeValue(ctx, sp[-1]);
++    if (unlikely(ctx->rt->heap_refused))
++        return js_compare_stopped(ctx, sp);
+     sp[-2] = js_bool(res ^ is_neq);
+     return 0;
+ }

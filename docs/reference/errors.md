@@ -28,7 +28,7 @@ content-type: application/problem+json
 
 Two headers can come with an error. A `401` carries `WWW-Authenticate: Bearer`. A `408`, a compute-budget `429`, a `429` for a full anonymous share, a `429` for a caller's own schedule or subscription writes in progress or a `503` for a full request-body or response budget carries `Retry-After: 1`, an advisory number of seconds. A `504` carries none, because a deadline the server enforced recurs on retry (a first use of a stored component still compiling at the request deadline is one). A quota `429` carries the seconds until the quota window rolls over, and no `Retry-After` when waiting will not help (a lifetime cap, the storage quota or the object count).
 
-A request that the web framework rejects before routing, such as a `POST /v1/modules` without the required `verb` query parameter, returns a short `text/plain` `400` instead of a problem document. A body over a size limit is the exception: on the REST routes it is always a `413` problem document.
+A body over a size limit is always a `413` problem document on the REST routes.
 
 A `414` or `431` has no body at all, and a node at its connection cap resets a new connection before it answers, so a client sees a connection error and no status. See [Request line and header limits](../http-api.md#request-line-and-header-limits).
 

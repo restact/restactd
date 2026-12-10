@@ -454,6 +454,8 @@ declaration of behavior; no effect on invocation, authorization, or any other pr
 re-declares it (an omitted value clears a previously-declared one); `PUT :verb/code` and a rollback
 preserve the currently-registered one. The KEY is percent-decoded before it is
 matched, so `%64escription=…` is `description`; decoding the key is lossy, so a key that is not valid UTF-8 matches nothing and is refused `400`.
+A value of any deploy parameter that is not valid UTF-8 is `400 invalid-input` naming the parameter, never read lossily
+(`kind=%FF` is not an action, `lang=%FF` is not a language). A `+` in a name or value is a space, so send a literal `+` as `%2B`.
 
 `requires` declares the feature tokens the verb needs, as a comma-separated list of lowercase
 kebab-case names (`requires=data-plane,event-subscriptions`); an empty value declares none. A value
@@ -486,13 +488,22 @@ input and output as JSON Schema 2020-12, each the percent-encoded JSON text of o
 8192 bytes after decoding. They are documentation for clients and models: the host never validates
 an invocation against them. A schema must be self-contained: a JSON object or a boolean, `$schema`
 only at the root and only the 2020-12 URI, no `$id`, `$anchor`, `$dynamicAnchor`, `$dynamicRef` or
-`$vocabulary`, every `$ref` a `#/...` JSON Pointer that resolves to a subschema inside the document
-(use `$defs`; legacy `definitions` is refused), at most 64 levels deep, no U+0000, no repeated member name, no member named `$serde_json::private::RawValue`, and every
-standard keyword of the right shape. A violation is `400 invalid-input` naming the parameter and
+`$vocabulary`, and none of the earlier-draft keywords `definitions`, `dependencies`, `additionalItems`,
+`id`, `$recursiveAnchor` and `$recursiveRef` (the message names the 2020-12 spelling: `$defs`,
+`dependentSchemas` or `dependentRequired`, `items` after `prefixItems`). Inside the value of a keyword that is
+neither a schema keyword nor one of `const`, `default`, `enum` and `examples` (an `x-` extension, say), no object
+at any depth may have a member named `$id`, `$anchor` or `$dynamicAnchor`; a property named `$id` under
+`properties` is fine. Every `$ref` is `#` or a `#/...` JSON Pointer that resolves to a subschema inside the
+document, written with only the characters a URI fragment allows (percent-encode a space, a quote or a
+non-ASCII character) and with no `%2F` (write `~1` for a `/` in a name). The schema is at most 64
+levels deep, with no U+0000, no repeated member name, no member named `$serde_json::private::RawValue`, and every
+standard keyword of the right shape. A number is read as the binary64 its text names. A violation is `400 invalid-input` naming the parameter and
 the pointer of the node, and nothing is deployed. They are emitted unredacted as `inputSchema` and
 `outputSchema` in discovery, `:verb/meta` and `x-restact-verb`, and re-declared by every POST
-(omitting one clears it); `PUT :verb/code` and a rollback preserve the registered ones. A host
-without the token ignores the parameters, so clients check `service.features` first.
+(omitting one clears it); `PUT :verb/code` and a rollback preserve the registered ones. Giving
+either parameter more than once is `400 invalid-input` (names compare after decoding, so `input%5Fschema`
+counts). A host that does not advertise the token refuses the parameters as unknown deploy parameters, so
+clients check `service.features` first.
 
 `fuel` is the verb's per-invocation compute, clamped to the operator ceiling. A JavaScript or Python
 verb is parsed on every call out of that fuel, so a large source (roughly 73 KB of Python or 185 KB
@@ -718,7 +729,7 @@ OPTIONS /v1/<obj>:<verb>/<prop>   # the Allow set for a property
 
 The discovery document advertises the service `version`, `consistency` level, the optional
 `features` the host supports, `defaultCapabilities`, and the verbs with their kinds, limits,
-declared capabilities, and call graph (each edge with the kind recorded when the caller was written). It lists only the verbs the caller may read, invoke or
+declared capabilities, and call graph (each edge with the kind recorded when the caller was written). A verb the server provides itself (a native verb) carries `maxDurationSeconds` but not `maxComputeUnits` or `maxMemoryBytes`, which it is exempt from; the same holds for its `:verb/meta` and `/openapi.json` descriptors. It lists only the verbs the caller may read, invoke or
 manage, so two callers can see different lists; a credential that fails is refused `401`, and no
 credential is the anonymous caller. Each response carries `Vary` over the identity headers the host
 reads, and every response carries `Cache-Control: no-cache` (`private, no-cache` when computed for a signed-in caller).
@@ -765,9 +776,12 @@ book-API demo's data plane).
 **Presentation verbs** (feature token `presentation-verbs`, always advertised): a
 `kind=function` verb deployed with `?produces=application/vnd.restact.ui+json` returns a declarative
 **UI document** — a JSON tree of components from a fixed catalog (the trust boundary) that a
-catalog-aware client renders. Such a verb carries `role: "view"` in its descriptor (unless its name
-is a reserved accessor or hook name (`on` plus an uppercase letter), where the `produces` type is the equivalent signal), so a
-client builds its navigation from discovery: untemplated views (`library:homeView`) are top-level,
+catalog-aware client renders. The type is compared by type and subtype, case-insensitively and ignoring
+parameters. Only a function may declare it: a deploy of an action whose `produces`, or any `http_produces`
+entry, is the UI type is refused `400` `invalid-input` naming the parameter, and nothing is deployed. Such a
+function carries `role: "view"` in its descriptor (unless its name is a reserved accessor or hook name (`on`
+plus an uppercase letter), where the `produces` type is the equivalent signal), so a client builds its
+navigation from discovery: untemplated views (`library:homeView`) are top-level,
 templated ones (`library/book/{id}:detailView`) are per-object. See
 the presentation verbs in [the REST:ACT specification](https://github.com/restact/restact).
 
@@ -862,7 +876,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `501` | unsupported feature (host can't satisfy a verb's requirement, or a needed setting such as the HS256 secret that issues a token is absent) |
 | `502` | an upstream call failed: mediated egress or the `llm` connector (`egress-upstream-error`, `llm-upstream-error`) |
 | `503` | the backing store or secrets mount is unreachable or refuses a write (`unavailable`), a server-wide capacity is full (the in-flight `Idempotency-Key` table, the node's claim capacity for keyed calls and `respond-async` starts (`Retry-After: 1`, after a wait of a second; nothing was claimed) and the request-body budget, `RESTACT_MAX_INFLIGHT_BODY_BYTES`, and the blocking-read limit, `RESTACT_MAX_BLOCKING_READS`, among them, and the response budget, `RESTACT_MAX_INFLIGHT_RESPONSE_BYTES`, which refuses a `GET` or `OPTIONS` whose body over 64 KiB does not fit: nothing was done, retry after `Retry-After`; any other method waits for room instead, because its effect has already happened), including a failing `/readyz`, a source upload's syntax check timed out (`unavailable` + `Retry-After`, nothing stored; `RESTACT_SOURCE_VALIDATE_WALL_MS`), or a stored component's first use needs more CPU time than the host allows or finds no compile slot free in time (`unavailable` + `Retry-After`) |
-| `504` | wall-clock timeout (time a verb spends sleeping or waiting on a WASI clock counts; a successful result that arrives after the deadline is a `504` too, while an error returned late keeps its own code; a host call the verb starts after the deadline takes no effect, and one that finished before it stays, except that under `atomic-invocation` consistency a write to another object is buffered and dropped too. A native verb's `504` is sent when its handler returns, since native code cannot be stopped, or at the request timeout) or the request timeout (`restact_code: timeout`), including a `POST`, `PUT`, `PATCH` or `DELETE` that waited past the deadline for room in the response budget (`RESTACT_MAX_INFLIGHT_RESPONSE_BYTES`), or a stored component's first use still compiling at the deadline |
+| `504` | wall-clock timeout (time a verb spends sleeping or waiting on a WASI clock counts; a successful result that arrives after the deadline is a `504` too, while an error a guest returns late keeps its own code (a native verb's late result is a `504` whatever it is); a host call the verb starts after the deadline takes no effect, and one that finished before it stays, except that under `atomic-invocation` consistency a write to another object is buffered and dropped too. A native verb's `504` is sent when its handler returns, since native code cannot be stopped, or at the request timeout) or the request timeout (`restact_code: timeout`), including a `POST`, `PUT`, `PATCH` or `DELETE` that waited past the deadline for room in the response budget (`RESTACT_MAX_INFLIGHT_RESPONSE_BYTES`), or a stored component's first use still compiling at the deadline |
 | `507` | memory limit exceeded (including the wasm stack) |
 | `508` | composition cycle / depth / fan-out exceeded |
 

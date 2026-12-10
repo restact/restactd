@@ -216,7 +216,7 @@ mod swallowed {
     fn a_guest_range_error_inside_a_promise_constructor_is_ordinary() {
         let out = run(
             b"function invoke(i){ var p = new Promise(function(){ throw new RangeError('Maximum call stack size exceeded'); }); \
-              p.catch(function(){}); return 'fine'; }",
+              return 'fine'; }",
             b"",
         )
         .expect("a rejected promise is the script's own business");
@@ -396,6 +396,7 @@ mod no_guest_code {
     /// limit with a fixed text, whichever stop came first, and no catch clause runs.
     #[test]
     fn an_overflow_with_the_heap_nearly_full_runs_no_catch() {
+        let _probe = crate::EngineProbe::enter();
         let body = "function invoke(i){ function f(n){ var s = 'x'.repeat(8192); return f(n + 1) + s.length; } \
                     try { return f(0); } catch (e) { mark(); return 'resumed'; } }";
         let script = format!("{PRE}{body}");

@@ -12,6 +12,12 @@ use super::*;
 /// document drawn from the component catalog. Used to tag the descriptor `role`.
 pub(crate) const PRESENTATION_MEDIA_TYPE: &str = "application/vnd.restact.ui+json";
 
+/// Whether `ct` names the presentation media type: type and subtype compared case-insensitively, parameters
+/// ignored (RFC 9110, Section 8.3.1; restact#279).
+pub(crate) fn is_presentation_type(ct: &str) -> bool {
+    crate::http_util::media_base(ct) == PRESENTATION_MEDIA_TYPE
+}
+
 /// The discovery document (draft §Discovery), served at /.well-known/restact.
 /// Shape: `{ service: <x-restact serviceConfig>, verbs: [<x-restact-verb>...] }`
 /// — directly composing the two definitions in the companion OpenAPI extension.
@@ -578,7 +584,7 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         "openapi": "/openapi.json",
         "features": features,
         "acceptedSourceLanguages": accepted,
-        "defaultCapabilities": capabilities_json("plugin", &["rest-act:plugin/host".to_string()], &d),
+        "defaultCapabilities": capabilities_json("plugin", &["rest-act:plugin/host".to_string()], &d, false),
     });
     // L9 (ADR-0092 D2 requires it): report the sub-token TTL default/ceiling
     // in discovery, alongside the `path-scoped-tokens` token that names the
@@ -648,20 +654,26 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
 // this can never disagree with what the descriptor's own `interfaces` array
 // says was granted. A script verb is granted `llm` only at a deploy on a host
 // offering `llm-connector`, so this narrowing follows the stored grant.
-fn capabilities_json(world: &str, interfaces: &[String], limits: &Limits) -> serde_json::Value {
+//
+// A server-provided (native) verb is exempt from the memory and compute limits, so its descriptor carries
+// the wall alone; `defaultCapabilities` describes deployed verbs and keeps all three.
+fn capabilities_json(world: &str, interfaces: &[String], limits: &Limits, native: bool) -> serde_json::Value {
     let network_access = if interfaces.iter().any(|i| i.starts_with("rest-act:plugin/llm")) {
         "outbound"
     } else {
         "none"
     };
-    serde_json::json!({
+    let mut caps = serde_json::json!({
         "world": world,
         "interfaces": interfaces,
         "networkAccess": network_access,
         "maxDurationSeconds": (limits.wall_clock_ms as f64) / 1000.0,
-        "maxComputeUnits": limits.fuel,
-        "maxMemoryBytes": limits.memory_bytes,
-    })
+    });
+    if !native {
+        caps["maxComputeUnits"] = limits.fuel.into();
+        caps["maxMemoryBytes"] = limits.memory_bytes.into();
+    }
+    caps
 }
 
 /// Render a deployed verb as an x-restact-verb descriptor.
@@ -772,7 +784,7 @@ fn verb_descriptor_json_inner(vi: &VerbInfo, redact: bool) -> serde_json::Value 
         "name": vi.name,
         "kind": vi.kind.as_str(),
         "binding": vi.binding.as_str(),
-        "capabilities": capabilities_json(world, &interfaces, &vi.limits),
+        "capabilities": capabilities_json(world, &interfaces, &vi.limits, vi.source_media_type == crate::wasm_exec::NATIVE_SOURCE_MEDIA_TYPE),
         "callGraph": call_graph,
         "sourceMediaType": vi.source_media_type,
     });
@@ -800,12 +812,14 @@ fn verb_descriptor_json_inner(vi: &VerbInfo, redact: bool) -> serde_json::Value 
         // function (reloaded from the store or registered natively, which skip the deploy-time
         // kind check) stays an application verb, as the schema's lifecycle-hook branch needs `action`.
         desc["role"] = serde_json::Value::String("lifecycle-hook".into());
-    } else if vi.produces.as_deref() == Some(PRESENTATION_MEDIA_TYPE) {
-        // A presentation (view) verb (ADR-0056): a non-reserved-name function
-        // producing a UI document. Tagged so a catalog-aware client can build
-        // its navigation from discovery (the `produces` type is the equivalent
-        // signal). A reserved-name view (e.g. `:get`) keeps its accessor role
-        // above; the client keys on `produces` there.
+    } else if vi.kind == crate::wasm_exec::VerbKind::Function
+        && !crate::wasm_exec::is_hook_name(&vi.name)
+        && vi.produces.as_deref().is_some_and(is_presentation_type)
+    {
+        // A presentation (view) verb (ADR-0056, restact#279): a function whose name is not reserved and whose
+        // `produces` is the UI type by type and subtype, so a catalog-aware client can build its navigation from
+        // discovery. An action that declares the type is never a view, however it was stored, and a reserved-name
+        // view (e.g. `:get`) keeps its accessor role above.
         desc["role"] = serde_json::Value::String("view".into());
     }
     // Output media type (ADR-0023), if declared.

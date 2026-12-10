@@ -45,6 +45,7 @@ fn si_child() {
         println!("SI_RESULT={}", run_jobs(&script, heap, ticks));
         return;
     }
+    let _probe = super::EngineProbe::enter();
     let out = match run_mode(script.as_bytes(), b"", ticks, heap, false) {
         Ok(b) => format!("ok:{}", String::from_utf8_lossy(&b)),
         Err(e) => format!("error:{}:{}", e.code, e.message),
@@ -330,13 +331,13 @@ fn c5fd1959_bounded_loops_over_the_same_branches_finish() {
 }
 
 /// Every place where QuickJS takes the pending error and turns it into a promise rejection, a `SuppressedError`, a `false` or
-/// a kept earlier error (the sites of quickjs-ng#1776, quickjs-ng#1777 and quickjs-ng#1871). Patch 0085 takes only the
-/// async-generator resume and the thenable job; the rest still take the uncatchable interrupt and rely on patch 0002 and the
-/// runner's backstop (ADR-0182). `{B}` is the body that throws; each group's comment names the C site its entries reach.
+/// a kept earlier error (the sites of quickjs-ng#1776, quickjs-ng#1777 and quickjs-ng#1871). Each hands an
+/// uncatchable error on (patches 0085 and 0104, ADR-0182). `{B}` is the body that throws; each group's comment names the C site its entries reach.
 pub(crate) fn swallowing_paths() -> Vec<(&'static str, String)> {
     const POISONED: &str = "var p = Promise.resolve(1); Object.defineProperty(p, 'constructor', { get() { {B} } });";
     const THEN_POISONED: &str = "var p = Promise.resolve(1); Object.defineProperty(p, 'then', { get() { {B} } });";
     const AIP: &str = "var AIP = Object.getPrototypeOf(Object.getPrototypeOf((async function* () {}).prototype));";
+    const RESOLVE_HOOK: &str = "Object.defineProperty(Object.prototype, 'then', { get() { {B} }, configurable: true });";
     vec![
         // js_promise_constructor, js_promise_try
         ("Promise constructor executor", "new Promise(function () { {B} });".into()),
@@ -392,6 +393,12 @@ pub(crate) fn swallowing_paths() -> Vec<(&'static str, String)> {
         ("Error.prepareStackTrace", "Error.prepareStackTrace = function () { {B} }; new Error('x').stack;".into()),
         // JS_SetPropertyValue for Reflect.defineProperty on a typed array: the conversion error becomes false
         ("Reflect.defineProperty on a typed array", "Reflect.defineProperty(new Uint8Array(1), 0, { value: { valueOf() { {B} } } });".into()),
+        // js_async_generator_resolve_or_reject (the paths that resolve within the call)
+        ("async generator resolution, end of the body", format!("{RESOLVE_HOOK} (async function* () {{}})().next(); delete Object.prototype.then;")),
+        (
+            "async generator resolution, finished generator",
+            format!("var g = (async function* () {{}})(); g.next(); {RESOLVE_HOOK} g.next(); delete Object.prototype.then;"),
+        ),
     ]
 }
 
@@ -948,6 +955,21 @@ fn a_wrong_receiver_is_still_a_type_error_the_script_sees() {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
+/// A trip raised while a generator's request is resolved (the end of the body, a finished generator) ends the call:
+/// nothing after the statement runs (a yield resolves in a later job, which `invoke` does not wait for). Ordinary errors in the same place stay rejections (`swallowing_paths`, the control cell).
+#[test]
+fn a_trip_while_a_generator_request_is_resolved_ends_the_call_with_nothing_after_it() {
+    let spin = "Object.defineProperty(Object.prototype, 'then', { get() { for (;;) {} }, configurable: true });";
+    let cells = [
+        ("end of the body", format!("var trace = ''; function invoke(i) {{ {spin} (async function* () {{}})().next(); trace += 'after'; return 'r'; }}")),
+        (
+            "finished generator",
+            format!("var trace = ''; function invoke(i) {{ var g = (async function* () {{}})(); g.next(); {spin} g.next(); trace += 'after'; return 'r'; }}"),
+        ),
+    ];
+    nothing_ran_after_the_trip(&cells, false);
+}
+
 /// `return()` on a finished async generator looks up the `constructor` of a promise it is given; a getter that trips there ends the call, and
 /// the error is no rejection. In a loop it ends `cpu-budget`, so the helper does not leave the error pending for the script to
 /// run on.
@@ -968,4 +990,24 @@ fn a_trip_in_the_constructor_lookup_of_a_completed_generators_return_ends_the_ca
     ];
     // A loop of pending promises must reach the tick cap before it reaches the heap cap.
     all_answer(&looping, 1 << 26, Some(TICKS), &|a| cpu_budget(a), "error:cpu-budget (no backstop)");
+}
+
+/// A rope that shares its nodes (`u + u`, sixteen times) has 65,536 leaves behind sixteen nodes. The rebalance the 61st level starts
+/// visits every leaf and builds nodes for it, so it polls: under a small tick cap the call ends as `cpu-budget` inside the
+/// rebalance, whatever catch or finally surrounds it, and with no cap the same script finishes with the right length.
+const SHARED_ROPE: &str = "var t = 'y'.repeat(600), u = t; for (var k = 0; k < 16; k++) u = u + u;";
+
+#[test]
+fn a_rope_rebalance_over_shared_leaves_is_stopped_by_the_tick_cap() {
+    let grow = |wrap: &str| format!("function invoke(i) {{ {SHARED_ROPE} {wrap} return String(u.length); }}");
+    let plain = grow("for (var i = 0; i < 50; i++) u = u + t;");
+    let compound = grow("for (var i = 0; i < 50; i++) u += t;");
+    let caught = grow("try { for (var i = 0; i < 50; i++) u = u + t; } catch (e) { return 'caught'; } finally { u = 'finally'; }");
+    let prepend = grow("for (var i = 0; i < 50; i++) u = t + u;");
+    let cells = [("append", plain.clone()), ("compound append", compound), ("inside try", caught), ("prepend", prepend)];
+    for ticks in 1..=4 {
+        all_answer(&cells, BIG_HEAP, Some(ticks), &|a| cpu_budget(a), "error:cpu-budget (the rebalance polls)");
+    }
+    // The control reaches the same rebalance and finishes: 2^16 leaves and fifty more, 600 characters each.
+    assert_eq!(answer(&plain, BIG_HEAP, None), format!("ok:{}", (65_536 + 50) * 600));
 }

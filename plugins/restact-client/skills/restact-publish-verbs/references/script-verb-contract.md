@@ -25,7 +25,7 @@ def invoke(input):
 ## HTTP verbs: `handle(input)` (feature `verb-http-handler`)
 
 Deployed with `http=true`, a script defines `handle(input)` (synchronous, never `async`) instead of
-`invoke` and returns the response; without `http=true` `handle` is never called.
+`invoke` and returns the response; without `http=true` `handle` is never called. `invoke` and `handle` are synchronous: a returned promise or promise work still queued at the return (`.then`, `await`, `queueMicrotask`) ends the call `422` `script-error`; a `FinalizationRegistry` callback never runs, and its registered targets stay alive until the call ends.
 
 ```js
 function handle(input) {

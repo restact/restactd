@@ -214,7 +214,8 @@ A host that runs the wasm-runner follows these rules. MUST and SHOULD carry thei
 - **H13.** The host SHOULD give a verb that requests no memory restactd's default of 32 MiB, so the verb behaves the same on both. The ceiling is the host's choice, up to the header's 512 MiB.
 - **H14.** The host SHOULD capture the compiler instance's `wasi:cli/stderr` for each VALIDATE, keeping at least the first 4 KiB and never failing a write. When the instance traps, it answers `invalid-component` with restactd's text at its default ceiling when the capture holds one of the out-of-memory markers that `wasm-runner.json` lists; `internal` with "the host could not compile the component" for any other trap, and for every trap when it captures nothing; and `internal` for either, when it is recompiling a stored component (H10). A deadline or a platform kill of the instance is the host's own outcome, not this rule's. Only the compiler's own code writes a marker, since VALIDATE never runs the component, and either answer refuses it.
 - **H18.** The host MUST keep one fuel ledger per composition tree, as described in [the next section](#sharing-fuel-across-a-composition-tree): the pool starts at the root verb's fuel; each frame's grant is the smaller of the pool and the verb's fuel, and a grant of 0 sends no frame (the root's answers `429` `cpu-budget`, and a child's compose answers `cpu-budget` to its parent); `fuel.compose` returns to the pool at most the smaller of `lent` and what the frame holds, and gives back at most that amount; `fuel.settle` returns at most what the frame holds; and a frame that does not settle stays charged. A host MAY instead run in per-frame mode.
-- **H19.** The host MAY advertise `maxComputeUnits` only while it runs H18's ledger and every frame that can join the tree draws from that one pool in one unit. A host may charge frames that meter in another unit, such as script steps, to the pool at a fixed, deterministic rate. A tree whose frames are not all charged to the pool takes the draft's composition rule 3 exception and advertises no `maxComputeUnits`.
+- **H19.** The host MAY advertise `maxComputeUnits` for a verb deployed to it only while it runs H18's ledger and every frame of deployed code that can join the tree draws from that one pool in one unit. A host may charge frames that meter in another unit, such as script steps, to the pool at a fixed, deterministic rate. A tree whose deployed-code frames are not all charged to the pool takes the draft's composition rule 3 exception and advertises no `maxComputeUnits`. A frame whose implementation is part of the host is not deployed code and is governed by H20.
+- **H20.** A frame whose implementation is part of the host, such as a native verb of an embedding application, is not deployed code, so the draft's compute and memory limits do not govern it. The host MAY run it outside the pool, taking no grant and lending or settling nothing, and MAY bound it by its wall-clock limit alone. A deployed-code child that such a frame composes still takes H18's grant, `min(pool, the child's fuel)`, so the tree never spends more fuel than its pool. The host SHOULD NOT advertise `maxComputeUnits` or `maxMemoryBytes` for such a verb, since it enforces neither on it.
 
 ## Sharing fuel across a composition tree
 
@@ -256,7 +257,19 @@ A host may answer `fuel.compose` by giving the child its verb's own fuel, return
 
 ### Trees with frames in another unit
 
-A host whose trees also contain frames metered in something other than Wasmtime fuel, such as interrupt ticks for a script verb, has no single unit for the pool. H19 lets it advertise `maxComputeUnits` only if it charges those frames to the pool at a fixed, deterministic rate. Otherwise it advertises none for a tree such a frame can join. How it meters those frames is its own decision.
+A host whose trees also contain frames metered in something other than Wasmtime fuel, such as interrupt ticks for a script verb, has no single unit for the pool. H19 lets it advertise `maxComputeUnits` only if it charges those frames to the pool at a fixed, deterministic rate. Otherwise it advertises none for a tree such a frame can join. How it meters those frames is its own decision. A frame the host itself implements is not in another unit: it is outside the pool, as the next section says.
+
+### Frames the host implements
+
+A host may run verbs whose implementation is part of the host (H20). restactd does, as native verbs, and a native frame meets the ledger this way:
+
+- It takes no grant. It holds no fuel, so the pool is whole while it runs. When it is the root, the pool starts at the verb's own fuel setting, and a guest child it composes may draw all of it.
+- It lends and settles nothing. Its compose goes to the same child entry a Wasm frame's does, but skips the lend and reclaim that exist to move fuel the frame holds.
+- It starts no frame when the pool is 0: a native that finds a drained pool is refused with `cpu-budget`, and a child it composes at that point answers `cpu-budget` to it.
+- A guest child it composes is granted `min(pool, the child's fuel)` and returns what it did not burn, as under any other parent. With a native frame at any depth, `pool` is still the root's fuel minus what the Wasm frames burned, so the tree never consumes more than the root's fuel.
+- No memory limit applies to it. The limit is the linear-memory limiter of a Wasm instance, and a native frame has no instance. Its wall-clock limit is its bound.
+
+So the `maxComputeUnits` a deployed verb advertises stays true when a native frame joins its tree: the figure bounds the fuel the sandbox charges to the tree, and a native frame is charged none. It says nothing about the CPU the host's own code uses, which only the wall-clock limit bounds, and for that reason a native verb's own descriptor carries `maxDurationSeconds` and neither `maxComputeUnits` nor `maxMemoryBytes`.
 
 ## What Tier 2 means
 
