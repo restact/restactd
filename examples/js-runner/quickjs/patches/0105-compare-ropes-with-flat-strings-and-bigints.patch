@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: restactd maintainers <noreply@stackumi.invalid>
+Date: Wed, 9 Dec 2026 18:00:00 -0600
+Subject: [PATCH] Compare ropes with flat strings and BigInts correctly
+
+A rope (what `+` builds when its right operand is longer than 512 characters, or its left is longer than 8192) and
+a flat string with the same text compared unequal under `==`: js_eq_slow called js_strict_eq2 only when both tags
+were identical, so a rope against a flat string matched no branch and answered false, as did a String object, an
+array or a toString result that turned into one of them. A deny check written with `==` therefore let a banned
+value through whenever the value had been built long enough to be a rope.
+
+`<`, `<=`, `>` and `>=` between a rope and a BigInt had the same cause: js_relational_slow tested JS_TAG_STRING only,
+so a rope went through a Number (losing digits past 2^53, or becoming Infinity) instead of StringToBigInt.
+
+js_eq_slow gets the string-and-string branch that bellard/quickjs has, and js_relational_slow tests tag_is_string in
+its four places. Strict equality, Map and Set keys and the string methods were already right.
+
+Upstream: https://github.com/bellard/quickjs/commit/156d981afeb07d7520ad75685e15b8dabd95f35a
+License: MIT
+---
+ quickjs.c | 13 +++++++++----
+ 1 file changed, 9 insertions(+), 4 deletions(-)
+
+diff --git a/quickjs.c b/quickjs.c
+index 62d6b6003..1b0dff527 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -17613,10 +17613,10 @@ static no_inline int js_relational_slow(JSContext *ctx, JSValue *sp,
+         goto float64_compare;
+     } else {
+         if ((((tag1 == JS_TAG_BIG_INT || tag1 == JS_TAG_SHORT_BIG_INT) &&
+-              tag2 == JS_TAG_STRING) ||
++              tag_is_string(tag2)) ||
+              ((tag2 == JS_TAG_BIG_INT || tag2 == JS_TAG_SHORT_BIG_INT) &&
+-              tag1 == JS_TAG_STRING))) {
+-            if (tag1 == JS_TAG_STRING) {
++              tag_is_string(tag1)))) {
++            if (tag_is_string(tag1)) {
+                 op1 = JS_StringToBigInt(ctx, op1);
+                 if (JS_IsException(op1) && JS_IsUncatchableError(ctx->rt->current_exception)) {
+                     JS_FreeValue(ctx, op2);
+@@ -17626,7 +17626,7 @@ static no_inline int js_relational_slow(JSContext *ctx, JSValue *sp,
+                     JS_VALUE_GET_TAG(op1) != JS_TAG_SHORT_BIG_INT)
+                     goto invalid_bigint_string;
+             }
+-            if (tag2 == JS_TAG_STRING) {
++            if (tag_is_string(tag2)) {
+                 op2 = JS_StringToBigInt(ctx, op2);
+                 if (JS_IsException(op2) && JS_IsUncatchableError(ctx->rt->current_exception)) {
+                     JS_FreeValue(ctx, op1);
+@@ -17751,6 +17751,11 @@ static no_inline __exception int js_eq_slow(JSContext *ctx, JSValue *sp,
+     } else if ((tag1 == JS_TAG_NULL && tag2 == JS_TAG_UNDEFINED) ||
+                (tag2 == JS_TAG_NULL && tag1 == JS_TAG_UNDEFINED)) {
+         res = true;
++    } else if (tag_is_string(tag1) && tag_is_string(tag2)) {
++        /* needed when comparing strings and ropes */
++        res = js_strict_eq2(ctx, op1, op2, JS_EQ_STRICT);
++        JS_FreeValue(ctx, op1);
++        JS_FreeValue(ctx, op2);
+     } else if ((tag_is_string(tag1) && tag_is_number(tag2)) ||
+                (tag_is_string(tag2) && tag_is_number(tag1))) {
+ 
+-- 
+2.56.1
+

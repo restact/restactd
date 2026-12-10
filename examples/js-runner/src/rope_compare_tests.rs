@@ -50,10 +50,23 @@ for (var i = 0; i < 9000; i++) { s = s + "k"; f = f.concat("k"); }
 eqBoth(s, f, true, "append loop");
 eqBoth(s, "k".repeat(9000), true, "append loop vs repeat");
 "##);
+// concat() builds a flat string only when both operands have the same width; a mixed pair goes through the same
+// rope-building concatenation as `+`, so a mixed twin is joined instead.
 rope_case!(a_wide_rope_equals_its_flat_twin, r##"
-var head = "x", tail = "€".repeat(600);
-eqBoth(rope(head, tail), flat(head, tail), true, "wide tail");
-eqBoth(rope("€", "a".repeat(600)), flat("€", "a".repeat(600)), true, "wide head");
+var tail = "€".repeat(600);
+eqBoth(rope("€", tail), flat("€", tail), true, "wide head and tail");
+"##);
+rope_case!(a_narrow_head_and_a_wide_tail_rope_equals_its_flat_twin, r##"
+var tail = "€".repeat(600);
+eqBoth(rope("x", tail), ["x", tail].join(""), true, "narrow head, wide tail");
+"##);
+rope_case!(a_wide_head_and_a_narrow_tail_rope_equals_its_flat_twin, r##"
+var tail = "a".repeat(600);
+eqBoth(rope("€", tail), ["€", tail].join(""), true, "wide head, narrow tail");
+"##);
+rope_case!(a_wide_head_past_8192_rope_equals_its_flat_twin, r##"
+var head = "€".repeat(8193);
+eqBoth(rope(head, "€"), flat(head, "€"), true, "wide head past 8192");
 "##);
 rope_case!(a_narrow_rope_with_an_empty_head_equals_its_flat_twin, r##"
 var tail = "ab".repeat(600);
@@ -121,6 +134,10 @@ bigint_case!(a_rope_equal_to_a_bigint, r##"checkBigInt("42", 42n, false, true, f
 bigint_case!(a_rope_above_a_bigint, r##"checkBigInt("42", 41n, false, false, true);"##);
 bigint_case!(a_rope_just_past_the_double_precision_limit_is_above_a_bigint, r##"
 checkBigInt("9007199254740993", 9007199254740992n, false, false, true);
+"##);
+bigint_case!(a_rope_of_four_hundred_digits_equals_the_bigint_it_spells, r##"
+checkBigInt("1" + "0".repeat(400), 10n ** 400n, false, true, false);
+checkBigInt("1" + "0".repeat(400), 10n ** 400n + 1n, true, false, false);
 "##);
 bigint_case!(a_fractional_rope_is_neither_below_equal_nor_above_a_bigint, r##"checkBigInt("1.5", 1n, false, false, false);"##);
 bigint_case!(an_exponent_rope_is_neither_below_equal_nor_above_a_bigint, r##"checkBigInt("1e3", 1000n, false, false, false);"##);
