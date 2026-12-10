@@ -11,7 +11,8 @@ use crate::discovery::verb_descriptor_json;
 use crate::registry::{NativeConflict, NativeWrite};
 use crate::policy::{render_subjects, Subject};
 use crate::write_rules::{
-    canonical_call_entry, check_canonical_route, check_description_len, check_produces_len, check_produces_media, non_canonical_object_path,
+    canonical_call_entry, check_canonical_route, check_description_len, check_presentation_kind, check_produces_len, check_produces_media,
+    non_canonical_object_path,
     parse_exec, parse_kind, WriteRules,
 };
 
@@ -1185,6 +1186,10 @@ async fn upload_module_inner(
         Ok(h) => h,
         Err(resp) => return *resp,
     };
+    let http_produces = http.as_ref().map(|h| h.produces.as_slice()).unwrap_or_default();
+    if let Err(r) = check_presentation_kind(kind, p.produces.as_deref(), http_produces, &p.verb) {
+        return r.into_response();
+    }
     let runs_as_stated = p.runs_as.is_some();
     let secrets_mount = rules.secrets_mount.clone();
     let secrets_backend = state.secrets_backend.clone();
