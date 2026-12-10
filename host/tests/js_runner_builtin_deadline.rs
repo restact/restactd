@@ -2734,6 +2734,8 @@ work_ceiling_cases! {
     string_of_8192_plus_512_wide_characters_in_a_loop => "var a = 'x'.repeat(8192), w = String.fromCharCode(4660).repeat(512); for (;;) { a + w; }";
     string_of_100000_plus_a_rope_with_a_wide_left_leaf_in_a_loop => "var a = 'x'.repeat(100000), r = String.fromCharCode(4660) + 'y'.repeat(10000); for (;;) { a + r; }";
     string_of_1000000_plus_a_rope_with_a_wide_left_leaf_in_a_loop => "var a = 'x'.repeat(1000000), r = String.fromCharCode(4660) + 'y'.repeat(10000); for (;;) { a + r; }";
+    wide_character_plus_a_string_of_512_in_a_loop => "var w = String.fromCharCode(4660), s = 'x'.repeat(512); for (;;) { w + s; }";
+    wide_string_of_4000_plus_a_string_of_512_in_a_loop => "var w = String.fromCharCode(4660).repeat(4000), s = 'x'.repeat(512); for (;;) { w + s; }";
 }
 
 // The function constructor compiles a wrapper of two functions, which the compile's fixed charge covers, so the loop holds the ceiling.
