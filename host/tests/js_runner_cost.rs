@@ -275,6 +275,10 @@ fn builtin_cases(n: usize) -> Vec<(String, String, String, String)> {
             c("string_add_local_widened_of_8000", "var a = 'x'.repeat(8000), b = String.fromCharCode(4660);", "var t = a, w = b; t += w"),
             c("string_add_int", "var k = 7;", "k + ''"),
             c("string_add_rope_of_empty", "var a = 'x'.repeat(1000);", "'' + a"),
+            // A rope of shared leaves pushed past the depth limit rebalances, one pass over 2,048 leaves per call; a rope built one
+            // piece at a time rebalances again and again (patch 0120).
+            c("rope_rebalance_shared", "var t = 'y'.repeat(600), u = t; for (var k = 0; k < 11; k++) u = u + u;", "var v = u; for (var i = 0; i < 50; i++) v = v + t"),
+            c("rope_rebalance_append_loop", "var t = 'y'.repeat(600);", "var r = ''; for (var i = 0; i < 400; i++) r = r + t"),
             c("array_spread_of_three", "var a = [1, 2, 3];", "[...a]"),
             c("array_spread_existing_iterator", "var it = [].values(), o = { [Symbol.iterator]() { return it; } };", "[...o]"),
         ]);
