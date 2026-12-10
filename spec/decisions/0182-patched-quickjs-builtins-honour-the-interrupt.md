@@ -351,8 +351,9 @@ empty arena counts as live, so the collection trigger and the out-of-memory boun
   until upstream absorbs it. cargo-deny no longer matches RustSec advisories against `rquickjs-sys` (a path crate);
   `rquickjs` is still matched, and the weekly watch already judges GitHub advisories against both.
 - The weekly watch reads the vendored `quickjs.h` and reports when a series PR has merged upstream.
-- New opt-in gates: a differential and cost run of the pristine against the patched runner, an AddressSanitizer run of
-  quickjs-ng with the series and the generated builtin sweep (`make js-builtin-sweep`), all required at every series change and bump.
+- New gates: a differential and cost run of the pristine against the patched runner, an AddressSanitizer run of
+  quickjs-ng with the series, and the generated builtin sweep (`make js-builtin-sweep`, the `js-builtin-sweep` job of `ci.yml`, a part of the
+  required `suites` verdict), all required at every series change and bump.
 
 ## Channel reach
 

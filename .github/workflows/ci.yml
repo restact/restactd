@@ -17,8 +17,8 @@
 #                              gate on (retargeting starts no new run, so a skip would follow it to main; restactd#2045).
 #                              Docs-only PRs into main skip the heavy jobs.
 #                              It also emits per-job gates (scripts/ci/classify-jobs.sh, restact#439):
-#                              `otel`, `postgres`, `plugins_e2e`, `mcp`, `wasm_runner` and `quickjs_asan` (`plugins_e2e` and `mcp` gate suite entries, `quickjs_asan` a
-#                              step of lint-test, not jobs). On a ready PR into `main` each runs only when the change touches its trigger paths (the evidence is
+#                              `otel`, `postgres`, `plugins_e2e`, `mcp`, `wasm_runner`, `quickjs_asan` and `js_sweep` (`plugins_e2e` and `mcp` gate suite entries, `quickjs_asan` two steps
+#                              of lint-test, `js_sweep` the js-builtin-sweep job). On a ready PR into `main` each runs only when the change touches its trigger paths (the evidence is
 #                              in that script, with the accepted gaps the main-push run covers:
 #                              facade callers that only otel-only pins assert on, and invoke.rs's
 #                              use of shared_state); a heavy push, manual runs and any classify failure run all
@@ -47,12 +47,12 @@
 #                              three concurrent lanes; the job and step timeouts follow it (serial 130/120 min, 3 lanes 75/65).
 #                              Each suites job restores and, on main, saves its own rust-cache entry (the nightly does neither).
 #   suites                     the required check ("spike-smoke + conformance (JS + Python required)"): a verdict over classify,
-#                              gate, suites-host and suites-lanes (scripts/ci/ci-result.sh on toJSON(needs)). It passes when classify
+#                              gate, suites-host, suites-lanes and js-builtin-sweep (which may also be skipped by its own `js_sweep` gate) (scripts/ci/ci-result.sh on toJSON(needs)). It passes when classify
 #                              said `heavy` is false or every part succeeded, so a part skipped behind a red gate fails it. It runs
 #                              `!cancelled()`: in a cancelled run it ends cancelled, which blocks a merge without a false red check.
 #   postgres                   heavy, needs gate: the PostgreSQL backend (Docker service container) (gated: `postgres`).
 #   wasm-runner                heavy, needs gate: the wasm-runner pair's native tests and the harness against the built pair (gated: `wasm_runner`).
-#   js-builtin-sweep           heavy, needs gate: the generated builtin sweep on the built JS runner, `make js-builtin-sweep` (gated: `quickjs_asan`, the QuickJS series gate).
+#   js-builtin-sweep           heavy, needs gate: the generated builtin sweep on the built JS runner, `make js-builtin-sweep` (gated: `js_sweep`; a part of the `suites` verdict, skipped only when its gate is false).
 #   otel                       heavy, needs gate: only the `otel` feature's own tests, i.e. the otel-only lib tests and the host/tests binaries that mention otel in any case plus every adr0100_* (scripts/ci/otel-tests.sh; gated: `otel`).
 #
 # The heavy jobs start only when `gate` SUCCEEDED (a red or skipped gate starts nothing). The gate is a
@@ -135,6 +135,7 @@ jobs:
       plugins_e2e: ${{ steps.c.outputs.plugins_e2e }}
       mcp: ${{ steps.c.outputs.mcp }}
       quickjs_asan: ${{ steps.c.outputs.quickjs_asan }}
+      js_sweep: ${{ steps.c.outputs.js_sweep }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -710,7 +711,7 @@ jobs:
   suites:
     name: spike-smoke + conformance (JS + Python required)
     runs-on: ubuntu-26.04
-    needs: [classify, gate, suites-host, suites-lanes]
+    needs: [classify, gate, suites-host, suites-lanes, js-builtin-sweep]
     if: ${{ !cancelled() }}
     timeout-minutes: 5
     steps:
@@ -1027,11 +1028,11 @@ jobs:
     name: JS runner builtin sweep (ADR-0182)
     # Every native QuickJS builtin looped on the built runner: a function over 10M fuel between clock reads needs an open issue in
     # host/tests/js_runner_builtin_sweep.allow. Its own job: it builds the restactd test binary and the runner, then runs thousands of instances.
-    # Gated like the ASan leg (a change under examples/js-runner/quickjs/, a push to main, a manual run and the nightly).
+    # Gated on `js_sweep` (scripts/ci/classify-jobs.sh: the runner's sources and build, the harness, the lock files, the job itself; a heavy push, a manual run and the nightly run it). A required part of the `suites` verdict.
     runs-on: ubuntu-26.04
     needs: [classify, gate]
-    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.classify.outputs.heavy != 'false' && needs.classify.outputs.quickjs_asan != 'false' }}
-    timeout-minutes: 60
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.classify.outputs.heavy != 'false' && needs.classify.outputs.js_sweep != 'false' }}
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1040,15 +1041,34 @@ jobs:
         continue-on-error: true
         run: scripts/ci/cpu-probe.sh start
       - uses: ./.github/actions/rust-toolchain
-      # main-only save: see lint-test's rust-cache step
+      # Restores suites-host's entry (same workspaces, so the same key) and never saves: a second entry of about 1 GB would
+      # evict others from the repository's cache cap, as lint-test's entry does for the gate.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: github.event_name != 'schedule'
         with:
-          shared-key: js-builtin-sweep
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: suites-host
+          save-if: false
           workspaces: |
             . -> target
             examples/js-runner -> target
+            examples/py-runner -> target
+            examples/demo -> target
+            examples/render-html -> target
+            examples/render-pdf -> target
+            examples/obj-probe -> target
+            examples/obj-remove-probe -> target
+            examples/identity-probe -> target
+            examples/word-count -> target
+            examples/summarize -> target
+            examples/lifecycle-hook -> target
+            examples/netizen -> target
+            examples/word-count-sdk -> target
+            examples/summarize-sdk -> target
+            examples/clock-probe-sdk -> target
+            examples/obj-probe-wscope-sdk -> target
+            examples/obj-probe-sdk -> target
+            examples/bytes-sdk -> target
+            examples/http-sdk -> target
       - name: non-incremental cargo (nightly)
         if: github.event_name == 'schedule'
         run: echo CARGO_INCREMENTAL=0 >> "$GITHUB_ENV"

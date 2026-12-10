@@ -3,7 +3,7 @@
 #
 # stdin : changed paths, one per line, repo-relative (e.g. `git diff --name-only --no-renames`).
 #         Run from the repo root of the checked-out tree (the PR merge ref in CI): a changed file's CONTENT is checked.
-# stdout: otel=, postgres=, plugins_e2e=, mcp=, wasm_runner=, quickjs_asan= (each true|false; CI appends them to $GITHUB_OUTPUT).
+# stdout: otel=, postgres=, plugins_e2e=, mcp=, wasm_runner=, quickjs_asan=, js_sweep= (each true|false; CI appends them to $GITHUB_OUTPUT).
 #
 # Each is `true` when a changed path is on that job's trigger set. An empty list, a blank line or a
 # git-quoted path is all `true`: a mistake here must cost minutes, never a silently skipped gate.
@@ -44,20 +44,26 @@
 #   quickjs_asan  the ASan and UBSan leg of lint-test (`make quickjs-memlimit-asan`) and the js-builtin-sweep job (`make js-builtin-sweep`): examples/js-runner/quickjs/** only (the vendored engine, its patches
 #            and the harness). The runner's own sources are not compiled by the harness, so examples/js-runner/src does not trigger it, and neither
 #            does the common set; a heavy main push and a manual run run every gate, and nightly.yml runs the leg every night.
+#   js_sweep the js-builtin-sweep job: its figures move with everything the runner is built from or the harness runs on, so examples/js-runner/** (the
+#            vendored engine, the interrupt handler in src, Cargo.toml, Cargo.lock, build.rs), scripts/build-js-runner.sh, the harness files
+#            (host/tests/js_runner_builtin_sweep*, host/tests/js_runner_support/**), the workspace Cargo.lock (Wasmtime), rust-toolchain.toml, the Makefile
+#            (the target) and .github/workflows/ci.yml (the job). The rest of the common set does not trigger it. A heavy main push, a manual run and the
+#            ci.yml nightly run it.
 # Accepted gaps, covered by the main-push run (no content match on `telemetry::`, no `invoke.rs`:
 # ~30 core host files use the facade, so that would trigger otel on nearly every host PR):
 #   - facade callers that only otel-only pins assert on (e.g. a metric label added in llm.rs);
 #   - invoke.rs's use of shared_state (postgres).
 set -u
 
-otel=false; postgres=false; plugins=false; mcp=false; wasm=false; qjs=false
+otel=false; postgres=false; plugins=false; mcp=false; wasm=false; qjs=false; sweep=false
 core() { otel=true; postgres=true; plugins=true; mcp=true; }
-all() { core; wasm=true; qjs=true; }
+all() { core; wasm=true; qjs=true; sweep=true; }
 
 seen=0
 while IFS= read -r p || [ -n "$p" ]; do
   seen=1
   case "$p" in examples/js-runner/quickjs/*) qjs=true ;; esac
+  case "$p" in examples/js-runner/*|scripts/build-js-runner.sh|host/tests/js_runner_builtin_sweep*|host/tests/js_runner_support/*|Cargo.lock|rust-toolchain.toml|Makefile|.github/workflows/ci.yml) sweep=true ;; esac
   case "$p" in
     ''|\"*) all; continue ;;                               # blank or git-quoted: conservative
     .github/workflows/*|scripts/ci/*|scripts/lib/*|Makefile|Cargo.toml|Cargo.lock|host/Cargo.toml|rust-toolchain.toml|mise.toml|.config/*|wit/*)
@@ -86,5 +92,5 @@ while IFS= read -r p || [ -n "$p" ]; do
   fi
 done
 [ "$seen" -eq 1 ] || all
-echo "otel=$otel"; echo "postgres=$postgres"; echo "plugins_e2e=$plugins"; echo "mcp=$mcp"; echo "wasm_runner=$wasm"; echo "quickjs_asan=$qjs"
+echo "otel=$otel"; echo "postgres=$postgres"; echo "plugins_e2e=$plugins"; echo "mcp=$mcp"; echo "wasm_runner=$wasm"; echo "quickjs_asan=$qjs"; echo "js_sweep=$sweep"
 exit 0

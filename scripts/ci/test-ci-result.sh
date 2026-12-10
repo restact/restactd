@@ -52,6 +52,19 @@ case_ "an unknown part that failed under heavy=false" 1 "{$(cl success false),$(
 case_ "an unknown part that was skipped under heavy=true" 1 "{$(cl success true),$(parts success success success),$(part future-part skipped)}"
 case_ "an unknown part that succeeded" 0 "{$(cl success true),$(parts success success success),$(part future-part success)}"
 
+# js-builtin-sweep is a part with its own path gate: skipped passes when classify said js_sweep is false, never otherwise.
+clq() { printf '"classify":{"result":"success","outputs":{"heavy":"%s","js_sweep":"%s"}}' "$1" "$2"; }
+sw() { part js-builtin-sweep "$1"; }
+case_ "sweep succeeded under heavy=true" 0 "{$(clq true true),$(parts success success success),$(sw success)}"
+case_ "sweep failed" 1 "{$(clq true true),$(parts success success success),$(sw failure)}"
+case_ "sweep cancelled" 1 "{$(clq true true),$(parts success success success),$(sw cancelled)}"
+case_ "sweep skipped by its path gate" 0 "{$(clq true false),$(parts success success success),$(sw skipped)}"
+case_ "sweep skipped though its gate is open" 1 "{$(clq true true),$(parts success success success),$(sw skipped)}"
+case_ "sweep skipped with no js_sweep output" 1 "{$(cl success true),$(parts success success success),$(sw skipped)}"
+case_ "sweep failed though its gate is closed" 1 "{$(clq true false),$(parts success success success),$(sw failure)}"
+case_ "another part skipped does not borrow the sweep's gate" 1 "{$(clq true false),$(parts success skipped success),$(sw success)}"
+case_ "sweep skipped under heavy=false" 0 "{$(cl success false),$(parts skipped skipped skipped),$(sw skipped)}"
+
 # A classify that succeeded without a heavy output counts as heavy, so skipped parts fail.
 case_ "classify succeeded with no heavy output, parts skipped" 1 "{$(cl success -),$(parts skipped skipped skipped)}"
 

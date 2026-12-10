@@ -124,7 +124,7 @@ jobs:
   suites:
     name: spike-smoke + conformance (JS + Python required)
     runs-on: ubuntu-26.04
-    needs: [classify, gate, suites-host, suites-lanes]
+    needs: [classify, gate, suites-host, suites-lanes, js-builtin-sweep]
     if: ${{ !cancelled() }}
     timeout-minutes: 5
     steps:
@@ -153,3 +153,10 @@ jobs:
     timeout-minutes: 30
     steps:
       - run: make wasm-runner
+  js-builtin-sweep:
+    runs-on: ubuntu-26.04
+    needs: [classify, gate]
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.classify.outputs.heavy != 'false' && needs.classify.outputs.js_sweep != 'false' }}
+    timeout-minutes: 40
+    steps:
+      - run: make js-builtin-sweep
