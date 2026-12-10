@@ -211,16 +211,22 @@ mod swallowed {
     }
 
     /// A guest's own `RangeError` with the engine's words, thrown inside the constructor, is an ordinary
-    /// rejection: nothing was overflowed.
+    /// rejection, here handled: nothing was overflowed. Left unhandled it fails the call as a `script-error`.
     #[test]
     fn a_guest_range_error_inside_a_promise_constructor_is_ordinary() {
         let out = run(
             b"function invoke(i){ var p = new Promise(function(){ throw new RangeError('Maximum call stack size exceeded'); }); \
-              return 'fine'; }",
+              p.catch(function(){}); return 'fine'; }",
             b"",
         )
         .expect("a rejected promise is the script's own business");
         assert_eq!(out, b"fine");
+        let e = run(
+            b"function invoke(i){ new Promise(function(){ throw new RangeError('Maximum call stack size exceeded'); }); return 'fine'; }",
+            b"",
+        )
+        .unwrap_err();
+        assert_eq!(e.code, "script-error", "{}", e.message);
     }
 
     /// After a swallowed overflow the next poll interrupts, so a script that tries to keep going (a loop of
