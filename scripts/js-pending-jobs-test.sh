@@ -106,6 +106,31 @@ cells() {
   dep "$p/{id}:handled" 'function invoke(i){ var q = Promise.reject(new Error("x")); queueMicrotask(function(){ q.catch(function(){}); }); return "done"; }'
   want_done "[$p] a rejection handled before the queue empties" "$p/14:handled"
 
+  # Work the top level queued runs before the entry, and a rejection it leaves unhandled when that queue empties fails the call
+  # even when the entry would have handled it.
+  dep "$p/{id}:toplevel" 'queueMicrotask(function(){ globalThis.ready = 1; }); function invoke(i){ if (globalThis.ready !== 1) return "early"; obj.set("tl", 1); return "done"; }'
+  want_done "[$p] top-level work runs before the entry" "$p/17:toplevel"
+  has "[$p] the entry saw the top-level job's effect" "$p/17" '"tl":1'
+  dep "$p/{id}:toprej" 'Promise.reject(new Error("x")); function invoke(i){ return "done"; }'
+  want_422 "[$p] a top-level rejection left unhandled" "$p/18:toprej"
+  dep "$p/{id}:toplate" 'var init = (async function(){ throw new Error("init"); })(); async function invoke(i){ try { await init; } catch (e) { return "caught"; } }'
+  want_422 "[$p] a top-level rejection only the entry handles" "$p/19:toplate"
+
+  # Reading the answer is script too: work its toJSON or getter queues runs before the call answers, with the bytes already read kept.
+  dep "$p/{id}:readjob" 'function invoke(i){ return { toJSON: function(){ queueMicrotask(function(){ obj.set("read", 1); }); return "done"; } }; }'
+  call "$p/20:readjob"
+  if [ "$ST" = 200 ] && [ "$BODY" = '"done"' ]; then ok "[$p] a read that queues a job answers its bytes"; else bad "[$p] read that queues a job: $ST $BODY"; fi
+  has "[$p] the job the read queued ran and its write landed" "$p/20" '"read":1'
+  dep "$p/{id}:readrej" 'function invoke(i){ return { toJSON: function(){ Promise.reject(new Error("x")); return "done"; } }; }'
+  want_422 "[$p] a read that leaves a rejection unhandled" "$p/21:readrej"
+  dep "$p/{id}:readthrow" 'function invoke(i){ return { toJSON: function(){ queueMicrotask(function(){ obj.set("read", 1); }); throw new Error("x"); } }; }'
+  want_422 "[$p] a read that queues a job and then throws" "$p/22:readthrow"
+  lacks "[$p] a read that throws runs no job it queued" "$p/22" '"read":1'
+  dep "$p/{id}:readhandle" 'function handle(i){ return { status: 200, body: { toJSON: function(){ queueMicrotask(function(){ obj.set("read", 1); }); return "x"; } } }; }' '&http=true'
+  call "$p/23:readhandle"
+  if [ "$ST" = 200 ] && [ "$BODY" = '"x"' ]; then ok "[$p] an http handle's read that queues a job answers its bytes"; else bad "[$p] http handle read: $ST $BODY"; fi
+  has "[$p] the job the http handle's read queued ran" "$p/23" '"read":1'
+
   # A stop inside a job: the stop's own status, and no write after it.
   dep "$p/{id}:refuse" 'function invoke(i){ Promise.resolve().then(function(){ try { new ArrayBuffer(1073741824); } catch (e) {} obj.set("after", 1); }); return "done"; }'
   want_status "[$p] a heap refusal inside a .then" "$p/15:refuse" 507 memory-limit
