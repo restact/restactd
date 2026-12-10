@@ -330,13 +330,13 @@ fn c5fd1959_bounded_loops_over_the_same_branches_finish() {
 }
 
 /// Every place where QuickJS takes the pending error and turns it into a promise rejection, a `SuppressedError`, a `false` or
-/// a kept earlier error (the sites of quickjs-ng#1776, quickjs-ng#1777 and quickjs-ng#1871). Patch 0085 takes only the
-/// async-generator resume and the thenable job; the rest still take the uncatchable interrupt and rely on patch 0002 and the
-/// runner's backstop (ADR-0182). `{B}` is the body that throws; each group's comment names the C site its entries reach.
+/// a kept earlier error (the sites of quickjs-ng#1776, quickjs-ng#1777 and quickjs-ng#1871). Each hands an
+/// uncatchable error on (patches 0085 and 0104, ADR-0182). `{B}` is the body that throws; each group's comment names the C site its entries reach.
 pub(crate) fn swallowing_paths() -> Vec<(&'static str, String)> {
     const POISONED: &str = "var p = Promise.resolve(1); Object.defineProperty(p, 'constructor', { get() { {B} } });";
     const THEN_POISONED: &str = "var p = Promise.resolve(1); Object.defineProperty(p, 'then', { get() { {B} } });";
     const AIP: &str = "var AIP = Object.getPrototypeOf(Object.getPrototypeOf((async function* () {}).prototype));";
+    const RESOLVE_HOOK: &str = "Object.defineProperty(Object.prototype, 'then', { get() { {B} }, configurable: true });";
     vec![
         // js_promise_constructor, js_promise_try
         ("Promise constructor executor", "new Promise(function () { {B} });".into()),
@@ -392,6 +392,12 @@ pub(crate) fn swallowing_paths() -> Vec<(&'static str, String)> {
         ("Error.prepareStackTrace", "Error.prepareStackTrace = function () { {B} }; new Error('x').stack;".into()),
         // JS_SetPropertyValue for Reflect.defineProperty on a typed array: the conversion error becomes false
         ("Reflect.defineProperty on a typed array", "Reflect.defineProperty(new Uint8Array(1), 0, { value: { valueOf() { {B} } } });".into()),
+        // js_async_generator_resolve_or_reject (the paths that resolve within the call)
+        ("async generator resolution, end of the body", format!("{RESOLVE_HOOK} (async function* () {{}})().next(); delete Object.prototype.then;")),
+        (
+            "async generator resolution, finished generator",
+            format!("var g = (async function* () {{}})(); g.next(); {RESOLVE_HOOK} g.next(); delete Object.prototype.then;"),
+        ),
     ]
 }
 
@@ -946,6 +952,21 @@ fn a_wrong_receiver_is_still_a_type_error_the_script_sees() {
         })
         .collect();
     assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// A trip raised while a generator's request is resolved (the end of the body, a finished generator) ends the call:
+/// nothing after the statement runs (a yield resolves in a later job, which `invoke` does not wait for). Ordinary errors in the same place stay rejections (`swallowing_paths`, the control cell).
+#[test]
+fn a_trip_while_a_generator_request_is_resolved_ends_the_call_with_nothing_after_it() {
+    let spin = "Object.defineProperty(Object.prototype, 'then', { get() { for (;;) {} }, configurable: true });";
+    let cells = [
+        ("end of the body", format!("var trace = ''; function invoke(i) {{ {spin} (async function* () {{}})().next(); trace += 'after'; return 'r'; }}")),
+        (
+            "finished generator",
+            format!("var trace = ''; function invoke(i) {{ var g = (async function* () {{}})(); g.next(); {spin} g.next(); trace += 'after'; return 'r'; }}"),
+        ),
+    ];
+    nothing_ran_after_the_trip(&cells, false);
 }
 
 /// `return()` on a finished async generator looks up the `constructor` of a promise it is given; a getter that trips there ends the call, and

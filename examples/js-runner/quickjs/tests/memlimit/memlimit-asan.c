@@ -874,6 +874,13 @@ static const MarkerCase marker_cases[] = {
     { "async-generator-yield", "{ const p = Promise.resolve(1); Object.defineProperty(p, 'constructor', { get: fail });"
       " async function* ag() { yield p; } ag().next().then(v => rec('agyield-ok', v), e => rec('agyield', e)); }" },
     { "async-function", "(async () => { fail(); })().then(v => rec('async-ok', v), e => rec('async', e));" },
+    /* async-generator resolve path: the end of the body, a yield, a finished generator */
+    { "async-generator-resolve-end", "{ Object.defineProperty(Object.prototype, 'then', { get: fail, configurable: true });"
+      " async function* ag() { } ag().next(); delete Object.prototype.then; rec('after', 0); }" },
+    { "async-generator-resolve-yield", "{ Object.defineProperty(Object.prototype, 'then', { get: fail, configurable: true });"
+      " async function* ag() { yield 1; } ag().next(); }" },
+    { "async-generator-resolve-finished", "{ async function* ag() { } const g = ag(); g.next();"
+      " Object.defineProperty(Object.prototype, 'then', { get: fail, configurable: true }); g.next(); delete Object.prototype.then; rec('after', 0); }" },
 };
 
 typedef struct { char seen[512]; int exceptions; int uncatchable; } MarkerRun;
@@ -938,13 +945,14 @@ static void cfad2647_marker_never_reaches_a_handler(void)
 }
 
 /* the error is uncatchable: the paths below stop on it instead of delivering it to a handler, so no script runs
- * from the native that failed. The async generator and async-from-sync paths still deliver it, as an error
- * object, which the cell above covers. */
+ * from the native that failed. The generator entries that hand a promise's constructor getter to return() or yield
+ * still deliver it, as an error object, which the cell above covers. */
 static void cfad2647_uncatchable_error_runs_no_handler(void)
 {
     static const char *const stopping[] = {
         "direct", "reflect", "reaction", "ctor", "try", "thenable", "then-getter", "then-getter-resolver",
         "all", "allSettled", "any", "race", "iterator-next", "async-function",
+        "async-generator-resolve-end", "async-generator-resolve-yield", "async-generator-resolve-finished",
     };
     MarkerRun m;
     size_t i, j;
@@ -1932,8 +1940,45 @@ static void long_string_comparison_stopped_by_the_handler_runs_no_handler(void)
         JS_ResetStopping(rt);
         ret = eval(ctx, "m");
         assert(!JS_IsException(ret));
-        assert(JS_VALUE_GET_TAG(ret) == JS_TAG_INT && (JS_VALUE_GET_INT(ret) == 0 || JS_VALUE_GET_INT(ret) == 2));
+        /* the comparison throws instead of answering "different", so no branch on it is taken */
+        assert(JS_VALUE_GET_TAG(ret) == JS_TAG_INT && JS_VALUE_GET_INT(ret) == 0);
         JS_FreeValue(ctx, ret);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+    }
+}
+
+/* A comparison the handler cut off hands its caller the error, not a false: a function that returns the comparison, with no
+   branch to poll, is called straight from C and must come back as an exception. */
+static void long_string_comparison_stopped_by_the_handler_returns_no_value(void)
+{
+    static const char *const exprs[] = {
+        "a === b", "a !== b", "a == b", "a != b", "a < b", "a > b", "a <= b", "a >= b", "[b].includes(a)", "Object.is(a, b)",
+        "a + a === b + b", "a + a < b + b",
+    };
+    size_t i;
+    for (i = 0; i < countof(exprs); i++) {
+        char code[256];
+        int polls = 0;
+        JSRuntime *rt = new_runtime();
+        JSContext *ctx = JS_NewContext(rt);
+        JSValue ret = eval(ctx, "var a = 'a'.repeat(3000000), b = 'a'.repeat(3000000);");
+        assert(!JS_IsException(ret));
+        JS_FreeValue(ctx, ret);
+        snprintf(code, sizeof(code), "function cmp() { return %s; }", exprs[i]);
+        ret = eval(ctx, code);
+        assert(!JS_IsException(ret));
+        JS_FreeValue(ctx, ret);
+        JSValue global = JS_GetGlobalObject(ctx);
+        JSValue cmp = JS_GetPropertyStr(ctx, global, "cmp");
+        JS_SetInterruptHandler(rt, interrupt_on_second_call, &polls);
+        ret = JS_Call(ctx, cmp, JS_UNDEFINED, 0, NULL);
+        assert(JS_IsException(ret) && polls >= 2);
+        JS_FreeValue(ctx, ret);
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        JS_FreeValue(ctx, cmp);
+        JS_FreeValue(ctx, global);
+        JS_SetInterruptHandler(rt, NULL, NULL);
         JS_FreeContext(ctx);
         JS_FreeRuntime(rt);
     }
@@ -2023,6 +2068,7 @@ static const struct { const char *name; void (*fn)(void); } cells[] = {
     CELL(cng1827_regexp_delete_recompile_in_last_index),
     CELL(cng1826_array_find_interrupt_frees_the_element_once),
     CELL(long_string_comparison_stopped_by_the_handler_runs_no_handler),
+    CELL(long_string_comparison_stopped_by_the_handler_returns_no_value),
     CELL(cng081d50c_unicode_script_allocation_failure),
     CELL(cng081d50c_unicode_script_extensions_allocation_failure),
 };

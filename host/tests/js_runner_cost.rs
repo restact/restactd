@@ -275,6 +275,10 @@ fn builtin_cases(n: usize) -> Vec<(String, String, String, String)> {
             c("string_add_kept", "var a = 'a';", "a + ''"),
             c("string_add_in_place", "var a = 'a', b = 'b';", "(a + b) + b"),
             c("string_add_rope", "var a = 'x'.repeat(10000), b = 'b';", "a + b"),
+            // A copy of 8,000 characters, where patch 0020's saving on a string of 1,000 to 4,000 no longer masks the overhead of the
+            // copy's charge, and the same with an 8-bit operand widened (patch 0107).
+            c("string_add_flat_of_8000", "var a = 'x'.repeat(8000);", "a + 'b'"),
+            c("string_add_widened_of_8000", "var a = 'x'.repeat(8000), w = String.fromCharCode(4660);", "a + w"),
             c("string_add_int", "var k = 7;", "k + ''"),
             c("string_add_rope_of_empty", "var a = 'x'.repeat(1000);", "'' + a"),
             c("array_spread_of_three", "var a = [1, 2, 3];", "[...a]"),

@@ -204,6 +204,28 @@ pub fn run(sh: &Shared, script: &str, o: &Opts) -> Run {
             Ok(())
         })
         .unwrap();
+    // Ungated probes: the runner checks the engine's stop in every import that takes an argument, so a script that ran on after a
+    // stop cannot be seen through `log`. These three ambient identity reads take none. Each records the message of the
+    // same name a script would log: `caller.isAnonymous()` is "hot" (and sets the marker), `caller.roles()` is "end" and
+    // `caller.scopes()` is "after".
+    {
+        let mut identity = linker.instance("rest-act:plugin/identity@0.1.0").unwrap();
+        for (import, msg) in [("is-anonymous", HOT), ("roles", "end"), ("scopes", "after")] {
+            identity
+                .func_new(import, move |mut c, _ty, _args, res| {
+                    let fuel = c.get_fuel()?;
+                    let st = c.data_mut();
+                    if msg == HOT && st.marker.is_none() {
+                        st.marker = Some(st.reads.len());
+                    }
+                    let n = st.reads.len();
+                    st.logs.push((msg.to_string(), fuel, n));
+                    res[0] = if import == "is-anonymous" { Val::Bool(false) } else { Val::List(Vec::new()) };
+                    Ok(())
+                })
+                .unwrap();
+        }
+    }
     linker.define_unknown_imports_as_traps(&sh.component).unwrap();
 
     let mut wasi = if o.fresh_random { WasiCtxBuilder::new() } else { pinned_wasi() };
