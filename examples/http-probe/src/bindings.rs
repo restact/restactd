@@ -2360,7 +2360,7 @@ pub mod rest_act {
             /// so a verb never names a blob and cannot point an object at bytes it did not
             /// supply. The object's JSON properties are left as they are.
             ///
-            /// `content-type` must be a single media type (`type/subtype` with optional
+            /// `content-type` must be a single ASCII media type (`type/subtype` with optional
             /// parameters, no comma, no control character) and not a JSON type
             /// (`application/json`, `application/<x>+json`, the property form), else
             /// `invalid-input`; `""` stores `application/octet-stream`. `data` over the
@@ -3485,7 +3485,7 @@ pub mod rest_act {
         /// manifest. At runtime the host enforces the declared call graph,
         /// depth/fan-out/cycle limits, a single shared per-request resource budget, and
         /// capability attenuation (the callee receives a SUBSET of the caller's
-        /// authority — never more). See https://github.com/stackumi/restact/blob/main/concepts.md §8 and the core draft §Composition.
+        /// authority — never more). See https://github.com/restact/restact/blob/main/concepts.md §8 and the core draft §Composition.
         #[allow(dead_code, async_fn_in_trait, unused_imports, clippy::all)]
         pub mod compose {
             #[used]
