@@ -1,6 +1,6 @@
 ---
 name: verify-green
-description: Use to decide which gate to run and to triage a red leg — before claiming a task is done, after a leg fails, or when deciding whether a failure is a real break or a load-induced flake. Covers the make ci / make suites / per-suite ladder, what can and cannot run locally on pathfinder (k3d owns :8080), and the flake-binning rule.
+description: Use to decide which gate to run and to triage a red leg — before claiming a task is done, after a leg fails, or when deciding whether a failure is a real break or a load-induced flake. Covers the make ci / make suites / per-suite ladder, what can and cannot run locally (port conflicts), and the flake-binning rule.
 ---
 
 # verify-green
@@ -48,9 +48,9 @@ After a push, wait until that push's run appears (`gh run list --commit "$(git r
 before `gh pr ready`, and push nothing between the last commit and ready: if `ready` is processed
 before the push reaches the PR, its run builds the old SHA.
 
-## The pathfinder port caveat (read before running a black-box suite)
+## The port caveat (read before running a black-box suite)
 
-On pathfinder the k3d `dev` cluster's load balancer owns `0.0.0.0:8080`, so a suite left on its
+When another process holds `:8080`, a suite left on its
 default port fails its preflight (exit 2, naming the process that holds the port). Options, in order:
 
 1. Point the suite at a free port: `RESTACT_TEST_PORT=9181 make <suite>` (every script under
@@ -62,8 +62,6 @@ default port fails its preflight (exit 2, naming the process that holds the port
    `scripts/ci/lanes.sh` sets ports itself: warmup on 9171 and lanes A/B/C on 9181/9191/9201 (each plus the +1 neighbour), overridable with `RESTACT_LANES_PORTS="warmup=… A=… B=… C=…"` (every lane needs a numeric port, or it exits 2). Don't run it while a suite or `run-host` holds one of those ports.
 2. Mark the draft ready (`gh pr ready`) and let CI run `suites-host` and `suites-lanes` on the GitHub-hosted runner — that is the
    authoritative run.
-3. Only with a maintainer's OK: `k3d cluster stop dev` (it holds the local registry and app-run deploy
-   targets, so leaving it up is the default).
 
 Suite cleanup is port-scoped (`scripts/lib/test-host.sh`): a suite kills only a restactd
 (or, for m4, a `restact mcp` bridge) listening on a port it owns, never a host elsewhere on the machine, and
@@ -96,5 +94,5 @@ the same port at the same time.
 
 State the tier(s) you ran, the exit status of each, and — if anything was rerun — which leg, why
 you judged it a flake, and the evidence (load average, standalone pass). Say plainly which tiers
-you did **not** run locally (e.g. "suites left to CI: :8080 held by k3d"). Never describe a suite
+you did **not** run locally (e.g. "suites left to CI: port held"). Never describe a suite
 as passing without having seen it exit 0.

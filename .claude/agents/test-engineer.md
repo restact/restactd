@@ -35,8 +35,7 @@ make tests pass.
 - **A test that holds or intercepts something asserts the intercept fired**, so a later route or
   name change breaks it loudly instead of degrading it into a vacuous pass.
 - **Ports:** a suite that starts its own host sources `scripts/lib/test-host.sh` and binds
-  `RESTACT_TEST_PORT` (default 8080; on pathfinder the k3d load balancer owns `:8080`, so run with
-  9181+). Never add a hard-coded `:8080`, and never `pkill -f` a binary path: clean up with the
+  `RESTACT_TEST_PORT` (default 8080; concurrent sessions use a free port, 9181+). Never add a hard-coded `:8080`, and never `pkill -f` a binary path: clean up with the
   helper's port-scoped `test_host_kill_port`.
   Keep every per-run file (host log, captures) in `$RUN_DIR` from `scripts/lib/run-dir.sh`
   (`run_dir_init <suite>`, then `run_dir_finish "$rc"` in the EXIT cleanup), never a fixed `/tmp` path;
@@ -75,8 +74,7 @@ make tests pass.
 - **Deferred work is a GitHub issue, never a markdown row.** A deferred item, residual or follow-up
   is a `gh issue create -R restact/restactd` with labels (exactly one type: `bug enhancement
   documentation flake debt security`; at least one `area:*`), the Project's Program field, and
-  native links (sub-issue, blocked-by). A follow-up that belongs to the stackumi app goes in
-  `stackumi/stackumi`. Never mint a `D-` id; a fix closes its issue with `Closes #n`.
+  native links (sub-issue, blocked-by). Never mint a `D-` id; a fix closes its issue with `Closes #n`.
   `DEFERRED.md` is a frozen stub.
 
 Report: summarize what you did, test commands run and their results, and any concerns. Never claim

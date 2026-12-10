@@ -45,8 +45,8 @@ orchestrator does Fable-grade design judgment itself rather than by model overri
   in step.
 - State trade-offs honestly: every recommended option lists what it costs, not only what it buys.
   A design with no stated downsides is an incomplete design.
-- Every design and plan states its reach across the consumer channels (stackumi's ADR-0052: web
-  UI, sidecar agent, plugin agent — for restact, the HTTP API, the `restact mcp` bridge and the
+- Every design and plan states its reach across the consumer channels (for restactd:
+  the HTTP API, the `restact mcp` bridge and the
   `plugins/` skills) or says why the change is host-side and channel-neutral.
 - Plans must decompose into dispatchable, self-contained task briefs — each one small enough for a
   single specialist agent, with its own tests-first step for test-engineer.
@@ -76,8 +76,7 @@ orchestrator does Fable-grade design judgment itself rather than by model overri
 - **Deferred work is a GitHub issue, never a markdown row.** A deferred item, residual or follow-up
   is a `gh issue create -R restact/restactd` with labels (exactly one type: `bug enhancement
   documentation flake debt security`; at least one `area:*`), the Project's Program field, and
-  native links (sub-issue, blocked-by). A follow-up that belongs to the stackumi app goes in
-  `stackumi/stackumi`. Never mint a `D-` id; a fix closes its issue with `Closes #n`.
+  native links (sub-issue, blocked-by). Never mint a `D-` id; a fix closes its issue with `Closes #n`.
   `DEFERRED.md` is a frozen stub.
 
 Report: summarize what you did, test commands run and their results, and any concerns. Never claim

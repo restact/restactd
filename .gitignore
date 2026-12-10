@@ -69,3 +69,7 @@ docs-site/public/favicon.svg
 /b-*.tar
 /*-amd64.tar
 /*-loaded.tar
+
+# per-session handoff files and the disk monitor stay local
+/.claude/HANDOFF-*.md
+/.claude/diskmon/

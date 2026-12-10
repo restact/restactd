@@ -15,7 +15,7 @@ you who you are in every phase.
 Structural soundness. You care about: whether the proposal's decomposition into mechanisms and
 phases is right; whether each mechanism sits at the right layer — the standard (draft + WIT +
 x-restact schema), the reference host (`host/src/`), the embedder tier (`HostBuilder` native
-verbs/routes, ADR-0052), or the application on top (stackumi, verbs) — and the cost of choosing
+verbs/routes, ADR-0052), or the application on top (a downstream app, verbs) — and the cost of choosing
 wrong; whether the engine stays ONE execution path (one invoke core, one capability core shared by
 the data plane and the verb tier, one canonical subject-matcher vocabulary) rather than growing a
 second kernel; sequencing and dependency honesty (does phase N really not need phase N+1's

@@ -58,8 +58,7 @@ surface, conventions) and overrides anything here that disagrees.
 - **Deferred work is a GitHub issue, never a markdown row.** A deferred item, residual or follow-up
   is a `gh issue create -R restact/restactd` with labels (exactly one type: `bug enhancement
   documentation flake debt security`; at least one `area:*`), the Project's Program field, and
-  native links (sub-issue, blocked-by). A follow-up that belongs to the stackumi app goes in
-  `stackumi/stackumi`. Never mint a `D-` id; a fix closes its issue with `Closes #n`.
+  native links (sub-issue, blocked-by). Never mint a `D-` id; a fix closes its issue with `Closes #n`.
   `DEFERRED.md` is a frozen stub.
 
 Report: summarize what you did, test commands run and their results, and any concerns. Never claim

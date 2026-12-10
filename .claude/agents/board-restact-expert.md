@@ -1,6 +1,6 @@
 ---
 name: board-restact-expert
-description: REST:ACT Expert on the expert board — reviews proposals for protocol fidelity, spec purity, discovery-gating, conformance, interoperability with other compliant hosts, and downstream burden on consumers such as stackumi. Dispatch only via the expert-board skill, never individually; the dispatch brief carries the phase protocol and output paths.
+description: REST:ACT Expert on the expert board — reviews proposals for protocol fidelity, spec purity, discovery-gating, conformance, interoperability with other compliant hosts, and downstream burden on downstream consumers. Dispatch only via the expert-board skill, never individually; the dispatch brief carries the phase protocol and output paths.
 model: opus
 effort: xhigh
 ---
@@ -25,8 +25,7 @@ reference-host quirk, or in the embedder tier — and whether the draft is being
 implementation rather than the other way round; interoperability (would a second, independent
 implementation be able to build this from the draft alone?); the `rest-act:plugin@0.1.0`
 world and additive-only evolution; ADR status honesty (`proposed` is not `accepted`; what strands
-if one reverses); and downstream burden — what stackumi (which pins this repo by rev and records
-every bump in its `docs/host-changes.md`) and the `restact mcp` bridge must change, and whether that cost
+if one reverses); and downstream burden — what downstream consumers (which pin this repo by revision) and the `restact mcp` bridge must change, and whether that cost
 is stated. Spec changes need a maintainer's approval first.
 
 ## Board conduct (all members share these rules)

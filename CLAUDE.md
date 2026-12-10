@@ -51,7 +51,7 @@ one.
   `pkill -f target/debug/restactd`: that regex matches by binary path, not port, so it kills
   every restactd on the machine, including other sessions' hosts on unrelated ports (`make
   kill` kills by port: `RESTACT_BIND`'s, default 8080). Run it in the background when you need it
-  to persist across steps. **On pathfinder the k3d `dev` load balancer owns `:8080`**, so run a
+  to persist across steps. Concurrent sessions each need a free port: run a
   local host on `RESTACT_BIND=127.0.0.1:9180` (the `run-host` skill). The black-box suites
   (`scripts/*.sh`, `cli/scripts/mcp/m*.sh`) honour `RESTACT_TEST_PORT=<free port>` (default 8080; use
   9181+ so they don't reap a `run-host` host on 9180); their cleanup is port-scoped, never
