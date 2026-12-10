@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 
-/// A document of the specification. No check yet is defined by Connectors or Presentation. `HttpVerbs` is the HTTP Verbs extension
+/// A document of the specification. No check yet is defined by Connectors. `HttpVerbs` is the HTTP Verbs extension
 /// (`draft-byrd-restact-http-verbs-00`).
 #[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -470,6 +470,8 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "OPT/OPTS-02" Core "Discovery";
     "OPT/POL-01" Core "Verb properties (the program itself)";
     "OPT/POL-02" Core "Verb properties (the program itself)";
+    "OPT/PRES-KIND-01" Presentation "A presentation verb";
+    "OPT/PRES-VIEW-01" Presentation "Discovery";
     "OPT/PRODUCES-01" Core "Verb declaration (deployment profile)";
     "OPT/PROPDEF-01" Objects "Declared Data Properties";
     "OPT/PROPDEF-02" Objects "Declared Data Properties";

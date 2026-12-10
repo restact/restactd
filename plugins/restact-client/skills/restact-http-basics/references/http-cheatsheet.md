@@ -36,10 +36,11 @@ resolves UP the path hierarchy: `:ping` on `docs/42` searches `docs/42`, then
 
 Output `Content-Type` is the verb's declared `produces` (default
 `application/octet-stream`). A function whose `produces` is
-`application/vnd.restact.ui+json` is a **presentation verb** (feature
-`presentation-verbs`): its output is a declarative UI document a
-catalog-aware client renders; such verbs carry `role: "view"` in their
-discovery descriptor.
+`application/vnd.restact.ui+json` (by type and subtype, ignoring case and
+parameters) is a **presentation verb** (feature `presentation-verbs`): its
+output is a declarative UI document a catalog-aware client renders; such
+verbs carry `role: "view"` in their discovery descriptor. Deploying an action
+with that `produces` or `http_produces` type is `400 invalid-input`.
 
 ## HTTP verbs (feature `verb-http-handler`)
 
