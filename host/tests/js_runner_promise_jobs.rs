@@ -322,7 +322,7 @@ fn an_entry_promise_that_never_settles_fails_with_one_message_and_keeps_its_earl
     assert!(code(&a, "script-error") && code(&b, "script-error"), "{:?} {:?}", a.answer, b.answer);
     assert!(called(&a, "before-wait") && !called(&a, "unreachable"), "{:?}", a.calls);
     assert_eq!(a.answer, b.answer, "the never-settled message is fixed");
-    assert!(!a.answer.contains("queued promise work"), "the retired refusal sentence is not the answer: {:?}", a.answer);
+    assert!(!a.answer.contains("queued promise work"), "the refusal sentence is not the answer: {:?}", a.answer);
 }
 
 // ---- stops inside jobs: no host call after the stop -----------------------------------------------------------------------------
@@ -393,6 +393,34 @@ after_stop_cases! {
         "function invoke(i){ queueMicrotask(function(){ {S} }); queueMicrotask(function(){ obj.set('k', { toJSON: function(){ log('after-stop'); return 1; } }); }); return 'x'; }";
 }
 
+// A stop while the answer is read leaves the work that read queued unrun.
+after_stop_cases! {
+    a_job_queued_by_a_tojson_does_not_run_after_a_stop_in_it => INVOKE, "log('c');",
+        "function invoke(i){ return { toJSON: function(){ queueMicrotask(function(){ log('after-stop'); }); {S} return 'x'; } }; }";
+    a_job_queued_by_a_body_getter_does_not_run_after_a_stop_in_it => HTTP, "log('c');",
+        "function handle(i){ return { get body(){ queueMicrotask(function(){ log('after-stop'); }); {S} return 'x'; } }; }";
+}
+
+/// What the read of the answer queued reaches the host before the call answers, with the bytes already read.
+#[test]
+fn work_queued_while_the_answer_is_read_reaches_the_host() {
+    let Some(sh) = shared() else { return };
+    let r = run(sh, "function invoke(i){ return { toJSON: function(){ queueMicrotask(function(){ obj.set('k', 'read-job'); }); return 'x'; } }; }", None, INVOKE);
+    assert!(answered(&r, "\"x\"") && called(&r, "read-job"), "{:?} {:?}", r.answer, r.calls);
+    let r = run(sh, "function handle(i){ return { get body(){ Promise.resolve().then(function(){ obj.set('k', 'body-job'); }); return 'b'; } }; }", None, HTTP);
+    assert!(answered(&r, "b") && called(&r, "body-job"), "{:?} {:?}", r.answer, r.calls);
+}
+
+/// Work the top level queued runs before the entry is called.
+#[test]
+fn work_queued_at_the_top_level_reaches_the_host_before_the_entry() {
+    let Some(sh) = shared() else { return };
+    let r = run(sh, "Promise.resolve().then(function(){ obj.set('k', 'top-job'); }); function invoke(i){ log('entry'); return 'done'; }", None, INVOKE);
+    assert!(answered(&r, "done"), "{:?}", r.answer);
+    let at = |m: &str| r.calls.iter().position(|c| c.contains(m));
+    assert!(at("top-job").is_some() && at("top-job") < at("entry"), "the top-level job runs first: {:?}", r.calls);
+}
+
 /// The import called from a job is gated like one called from the entry frame: every write function, every effect.
 #[test]
 fn each_host_import_called_after_a_stop_in_a_job_is_refused() {
@@ -411,7 +439,7 @@ fn each_host_import_called_after_a_stop_in_a_job_is_refused() {
     }
 }
 
-/// A refusal in a .then that then calls setAt: the memory-limit answer, no setAt (restactd#2111, the brief's named cell).
+/// A refusal in a .then that then calls setAt: the memory-limit answer, no setAt (restactd#2111).
 #[test]
 fn a_refusal_in_a_then_that_goes_on_to_set_at_makes_no_call() {
     let Some(sh) = shared() else { return };

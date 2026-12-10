@@ -59,7 +59,7 @@ mod pending_jobs_tests;
 #[cfg(test)]
 mod promise_jobs_tests;
 #[cfg(test)]
-mod registry_hold_tests;
+mod finalization_registry_tests;
 #[cfg(test)]
 mod qjs_fork_fix_tests;
 #[cfg(test)]

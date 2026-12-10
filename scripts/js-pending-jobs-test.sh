@@ -51,14 +51,14 @@ dep() {
 }
 ST=; BODY=
 call() { BODY="$(curl -gs -w '\n%{http_code}' -X POST -H 'Content-Type: text/plain' --data-binary x "$B/v1/$1")"; ST="${BODY##*$'\n'}"; BODY="${BODY%$'\n'*}"; }
-OLD_SENTENCE='queued promise work the runner does not run'
+REFUSAL_SENTENCE='queued promise work the runner does not run'
 want_status() { # label route status code
   call "$2"
   if [ "$ST" = "$3" ] && printf '%s' "$BODY" | grep -q "\"restact_code\":\"$4\""; then ok "$1 -> $3 $4"; else bad "$1: wanted $3 $4, got $ST $BODY"; fi
 }
-want_422() { # label route: script-error, and never the retired refusal sentence
+want_422() { # label route: script-error, and never the refusal sentence
   want_status "$1" "$2" 422 script-error
-  case "$BODY" in *"$OLD_SENTENCE"*) bad "$1: answered the retired refusal sentence: $BODY" ;; *) ok "$1: not the retired sentence" ;; esac
+  case "$BODY" in *"$REFUSAL_SENTENCE"*) bad "$1: answered the refusal sentence: $BODY" ;; *) ok "$1: not the refusal sentence" ;; esac
 }
 want_done() { # label route
   call "$2"
@@ -139,7 +139,7 @@ cells inproc
 say "Under process isolation"
 start_host RESTACT_ISOLATION=process || exit 1
 cells isolation
-say "Under atomic-invocation (a refused call's writes are discarded)"
+say "Under atomic-invocation (a failed call's writes are discarded)"
 start_host RESTACT_CONSISTENCY=atomic-invocation || exit 1
 cells atomic
 # Atomic: a job's write commits with a call that succeeds, and a call that fails in a job discards every write, the job's too.
@@ -153,7 +153,7 @@ lacks "[atomic] the pre-return write was discarded" "atomicfail/1" '"pre":1'
 lacks "[atomic] the job's write was discarded" "atomicfail/1" '"late":1'
 dep "atomicstop/{id}:stop" 'function invoke(i){ obj.set("pre", 1); Promise.resolve().then(function(){ obj.set("late", 1); try { new ArrayBuffer(1073741824); } catch (e) {} obj.set("after", 1); }); return "done"; }'
 want_status "[atomic] a heap refusal in a job" "atomicstop/1:stop" 507 memory-limit
-lacks "[atomic] nothing of the refused call committed" "atomicstop/1" '"pre":1'
+lacks "[atomic] nothing of the failed call committed" "atomicstop/1" '"pre":1'
 lacks "[atomic] no write after the refusal" "atomicstop/1" after
 
 say "Results: $PASS passed, $FAIL failed"

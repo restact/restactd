@@ -3,16 +3,16 @@
 //! `promise_jobs_tests.rs` hold the stops and the re-audit; these keep the shape of the call's own answer.
 //! A job body that spins forever tells a run from a skip: running it trips the tick cap (`cpu-budget`).
 
-use super::promise_jobs_tests::{run, want_err, want_ok, Entry, Stop, ENTRIES, SPIN, SPIN_TICKS};
+use super::promise_jobs_tests::{want_err, want_ok, Entry, Stop, ENTRIES, SPIN, SPIN_TICKS};
 use super::{MAX_INTERRUPT_TICKS, SCRIPT_HEAP_BYTES};
 
-/// The sentence the runner used to answer a call that ended with queued work. No call answers it any more.
+/// The sentence of the refusal #2119 gave a call that queued work. The runner runs that work now, so no call answers it.
 pub(crate) const REFUSAL: &str = "invoke and handle run synchronously; this verb queued promise work the runner does not run";
 
 #[test]
 fn a_queued_then_continuation_runs_and_its_answer_is_the_calls() {
     for e in ENTRIES {
-        // The spinning body proves it ran: running it answers cpu-budget, where the old refusal answered script-error.
+        // The spinning body proves it ran: running it answers cpu-budget; a refusal would answer script-error.
         want_err("then", &e.run(&e.sync(&format!("Promise.resolve().then({SPIN});")), SPIN_TICKS), "cpu-budget");
         want_err("catch", &e.run(&e.sync(&format!("Promise.reject(new Error('x')).catch({SPIN});")), SPIN_TICKS), "cpu-budget");
         want_ok("then (default cap)", &e.run(&e.sync("Promise.resolve(1).then(function (v) { return v; });"), MAX_INTERRUPT_TICKS), "ok");
@@ -82,14 +82,12 @@ fn a_finalization_registry_target_dropped_during_the_call_does_not_fail_it() {
     }
 }
 
-/// A registered target the script dropped may be collected during the call; reading its WeakRef fails nothing.
+/// A registered target the script dropped is collected during the call, as an unregistered one is: nothing holds it for the call.
 #[test]
-fn a_registered_target_the_script_dropped_may_be_collected_and_fails_nothing() {
-    for e in ENTRIES {
-        let script = e.sync("var reg = new FinalizationRegistry(function () {}); var w; (function () { var t = {}; w = new WeakRef(t); reg.register(t, 'held'); })(); \
-            for (var k = 0; k < 2000; k++) { var a = {}; a.self = a; } w.deref();");
-        want_ok("weakref of a registered target", &e.run(&script, MAX_INTERRUPT_TICKS), "ok");
-    }
+fn a_registered_target_the_script_dropped_is_collected_and_fails_nothing() {
+    let churn = "for (var k = 0; k < 2000; k++) { var a = {}; a.self = a; }";
+    let target = "var reg = new FinalizationRegistry(function () {}); var w; (function () { var t = {}; w = new WeakRef(t); reg.register(t, 'held'); })();";
+    want_ok("registered", &super::promise_jobs_tests::run(&format!("function invoke(i) {{ {target} {churn} return String(w.deref() === undefined); }}"), MAX_INTERRUPT_TICKS, false), "true");
 }
 
 /// A registry whose targets are all still alive when the call returns has queued nothing.
@@ -165,5 +163,4 @@ fn a_freed_registry_target_does_queue_a_cleanup_job() {
     assert!(a_job_runs_when_drained(&freed), "freeing a registered target queues its cleanup job");
     let kept = format!("var reg = new FinalizationRegistry({SPIN}); var t = {{}}; reg.register(t, 'held');");
     assert!(!a_job_runs_when_drained(&kept), "a live target queues nothing");
-    let _ = run;
 }
