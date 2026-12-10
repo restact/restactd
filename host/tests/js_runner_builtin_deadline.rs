@@ -2723,6 +2723,18 @@ work_ceiling_cases! {
     wide_string_of_4000_plus_a_literal_in_a_loop => "var a = String.fromCharCode(4660).repeat(4000); for (;;) { a + 'b'; }";
 }
 
+// An 8-bit operand beside a wide one is copied into a wide result a character at a time, which costs far more than a same-width
+// copy, so each width mix is a ceiling cell of its own: a wide character, a wide string, and a rope whose left leaf is wide.
+work_ceiling_cases! {
+    string_of_1000_plus_a_wide_character_in_a_loop => "var a = 'x'.repeat(1000), w = String.fromCharCode(4660); for (;;) { a + w; }";
+    string_of_2000_plus_a_wide_character_in_a_loop => "var a = 'x'.repeat(2000), w = String.fromCharCode(4660); for (;;) { a + w; }";
+    string_of_4000_plus_a_wide_character_in_a_loop => "var a = 'x'.repeat(4000), w = String.fromCharCode(4660); for (;;) { a + w; }";
+    string_of_8000_plus_a_wide_character_in_a_loop => "var a = 'x'.repeat(8000), w = String.fromCharCode(4660); for (;;) { a + w; }";
+    string_of_8192_plus_512_wide_characters_in_a_loop => "var a = 'x'.repeat(8192), w = String.fromCharCode(4660).repeat(512); for (;;) { a + w; }";
+    string_of_100000_plus_a_rope_with_a_wide_left_leaf_in_a_loop => "var a = 'x'.repeat(100000), r = String.fromCharCode(4660) + 'y'.repeat(10000); for (;;) { a + r; }";
+    string_of_1000000_plus_a_rope_with_a_wide_left_leaf_in_a_loop => "var a = 'x'.repeat(1000000), r = String.fromCharCode(4660) + 'y'.repeat(10000); for (;;) { a + r; }";
+}
+
 // The function constructor compiles a wrapper of two functions, which the compile's fixed charge covers, so the loop holds the ceiling.
 #[test]
 fn new_function_with_no_source_in_a_loop() {
