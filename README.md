@@ -1,5 +1,8 @@
 <img src="docs/images/restact-wordmark.png" width="320" height="64" alt="REST:ACT">
 
+[![CI](https://github.com/restact/restactd/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/restact/restactd/actions/workflows/ci.yml)
+[![Docs](https://github.com/restact/restactd/actions/workflows/docs-site.yml/badge.svg?branch=main)](https://restact.github.io/restactd/)
+
 # restactd
 
 restactd is the reference server for [REST:ACT](https://github.com/restact/restact), a
