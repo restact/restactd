@@ -41,7 +41,7 @@
 // integer and a header value that is not a string fail the call as invalid-verb-response. Only own
 // properties of the returned object count. handle and invoke may be async: queued promise work (.then, await,
 // queueMicrotask) runs to completion inside the call and a returned Promise answers its resolved value. An unhandled
-// rejection, a job that throws and a Promise that never settles fail the call as script-error. A
+// rejection, a job that throws and a Promise that never settles fail the call as script-error. Jobs queued by the script's top level run before the entry is called, and jobs queued while the answer is read run before the call answers. A
 // FinalizationRegistry cleanup callback runs as an ordinary job, at a time the engine chooses. request and response are declared as globals below, so a
 // script that redeclares one at the top level shadows the runner's and TypeScript reports the clash.
 
