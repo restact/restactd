@@ -14,7 +14,8 @@ of the scope of that issue. Reversing ADR-0171 D4 is the move D4 itself names. *
 "Mapping capped exhaustion" alternative, D9's "at the maximum" bullet, and the last Residual-risk bullet).
 **Feature token:** none. **Amended 2026-12-09** (D3, D4, D5, D6, D8 and D9) by Chris Byrd's ruling of 2026-12-08 on restactd#2035,
 the re-vendor onto rquickjs 0.15, which takes upstream's uncatchable out of memory error and adds a stop after the first
-refusal. **Driven by:** the draft's Resource Limits section giving a verb that exceeds its memory
+refusal; D5 and D9 again the same day by his ruling that a script-built `InternalError` ends the call as `script-error` wherever it
+is raised. **Driven by:** the draft's Resource Limits section giving a verb that exceeds its memory
 limit `507`, while a JavaScript verb that exhausted its heap got `422` `script-error`. **No `wit/`, x-restact schema,
 registry, draft or discovery change.**
 
@@ -59,8 +60,8 @@ not an option: the script writes it.
   gate is unchanged. A result too large to convert (a 12 MiB string of wide characters) fails after a refusal, so it
   converts too. Validate mode ignores the record: a source too large to compile in the cap is still a
   `syntax-error` (ADR-0171 D5).
-- **D5 — The false `507` is accepted, and a recovered refusal is `507` too.** A script that catches a refusal, or
-  whose builtin absorbs one (a Promise executor), and returns normally gets `memory-limit`, where it once got its result:
+- **D5 — The false `507` is accepted, and a recovered refusal is `507` too.** A script that catches a refusal and
+  returns normally gets `memory-limit`, where it once got its result:
   the engine stops the script at the refusal (D9), so what it returns after is not read. An allocation the engine itself
   ignores (an optional table resize near the cap) ends the call the same way, so a call that never failed in script can
   answer `507` once its heap sits within a few allocations of the cap. A call that met no refused allocation never gets
@@ -87,8 +88,31 @@ not an option: the script writes it.
   the runner's backstop counts the handler calls after a stack overflow but not after a refusal. When the error object itself cannot be allocated, the
   engine throws an out of memory error made at context creation, never `null`. The runner reads the flag beside the
   allocator's record, which names the cause. A script can build an uncatchable error with `throw new InternalError()`;
-  its own catch, finally and disposal are skipped. The call ends `script-error` when the error propagates; a builtin that takes
-  any exception, such as a Promise executor, absorbs it, and only a heap refusal turns a returned value into `507`.
+  its own catch, finally and disposal are skipped, and the call ends `script-error` wherever the error is raised: in a `catch` or
+  `finally`, and inside every builtin that catches an error and goes on (the Promise constructor, `Promise.try` and the combinators, the
+  thenable job, the async-from-sync iterator, a typed-array define, an iterator close, `using` and disposable-stack disposal,
+  `import()` and an `Error.prepareStackTrace` hook; ADR-0182 patch 0104). No builtin turns an
+  uncatchable error into a value, a rejection or a `false`, so no engine path hands the script a value after one. Approved by Chris
+  Byrd, 2026-12-09, that a script-built `InternalError` ends the call as `script-error` wherever it is raised; only a heap refusal
+  turns a returned value into `507`. The runner's own codes come from its trip, overflow and refusal flags, so a value shaped like an
+  `InternalError` (a plain object, an `Error` with its prototype, `Reflect.construct(Error, [], InternalError)`, a Proxy around one, a
+  subclass of `Error`, a primitive) stays an ordinary catchable error at every one of those sites.
+
+  Two catching sites stay as they are, each for its own reason. `js_new_callsite_data` and `js_new_callsite_data2` clear only a refused
+  allocation, after which the flag ends the script at the next poll. The module loader paths (`js_load_module_*`,
+  `js_dynamic_import_job`, `js_evaluate_module`, `js_inner_module_evaluation`) are unreachable: `import()` only queues a job, the runner
+  registers no loader and never runs the job queue, so a host that drains jobs or adds a loader has to review them. No other site that
+  swallows an uncatchable error is left. The runner's backstop (8 handler calls after a trip, 4096 after an overflow) remains for a handler
+  added later, and the runner's own checks below are a second line. `__absorb` is a test-only native for the cells, and `host/tests/js_runner_absorber_guard.rs` proves the shipped runner lacks it.
+
+  **The runner's backstop closes the value and refusal windows.** A callback can return a value after the call stopped (the engine
+  ignores a refused allocation in a few opcodes, and the tick cap's trip ends a call only at the next poll), and that value could
+  reach a host import, an HTTP handle's status or the answer. Every host import that takes an argument therefore checks the handler's
+  trip and the engine's flags after converting it and before acting, and `run_mode` checks them before it reads the answer. A handle's
+  return is read into plain values first, then checked, then acted on, so no script runs after the check. A stopped call ends with
+  its own code (`cpu-budget` or `memory-limit`), and no host import that takes a value acts on one after the stop. Imports with no
+  argument carry no check: they carry no script value and cause no effect, and no builtin turns a stop into a value, so the script
+  does not run on to them. The interrupt handler still reads the clock at every poll after a stop, by the clock-trap contract.
 
   What remains. After a refusal the engine stops at the next poll, on return from the native call, and at the entry of
   any handler, a finally entered on a normal completion included (`OP_gosub`). When an opcode itself ignores a refused

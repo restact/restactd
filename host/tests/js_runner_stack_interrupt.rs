@@ -190,3 +190,60 @@ fn an_interrupt_in_an_async_generator_resume_ends_the_call_as_cpu_budget() {
     assert!(a.starts_with("error:cpu-budget:"), "the interrupt was swallowed ({:?}): {a}", r.outcome);
 }
 
+/// The tick cap's trip can be raised inside `Error.prepareStackTrace`, and
+/// it must reach the embedder as `cpu-budget`; an error being built must not replace it, which would end the call in the
+/// backstop trap (restactd#1470).
+#[test]
+fn a_trip_inside_prepare_stack_trace_ends_the_call_as_cpu_budget() {
+    let cells = [
+        ("new Error", "function invoke(i){ Error.prepareStackTrace = function (e, s) { return 'x'; }; for (;;) new Error('x'); }"),
+        ("throw and catch", "function invoke(i){ Error.prepareStackTrace = function (e, s) { return 'x'; }; for (;;) { try { throw new Error('x'); } catch (e) {} } }"),
+        ("a hook that never returns", "function invoke(i){ Error.prepareStackTrace = function () { for (;;) {} }; for (;;) new Error('x'); }"),
+        ("a capture target's trap", "function invoke(i){ var p = new Proxy({}, { defineProperty() { for (;;) {} } }); for (;;) Error.captureStackTrace(p); }"),
+        ("a limit that never returns", "function invoke(i){ Error.stackTraceLimit = { valueOf() { for (;;) {} } }; for (;;) new Error('x'); }"),
+    ];
+    let bad: Vec<String> = cells
+        .iter()
+        .filter_map(|(name, script)| {
+            let r = call(script, Opts { ticks: Some(20), ..Opts::default() })?;
+            let a = answer(&r);
+            (!a.starts_with("error:cpu-budget:")).then(|| format!("  {name}: {a} (fuel used {})", r.fuel_used))
+        })
+        .collect();
+    assert!(bad.is_empty(), "want error:cpu-budget:\n{}", bad.join("\n"));
+}
+
+/// A builtin that catches the error its callee raised must pass the tick cap's trip on: a swallowed trip lets the loop run until the
+/// instance's backstop traps, which answers a different error from `cpu-budget`. Each site is entered in a loop whose callee does
+/// nothing, with `k` extra native calls before it to move where the trip lands. `Promise.try` is not a row: at this cap it passes
+/// without the patch too, and `swallowing_builtins_hit_the_backstop` in the runner's tests covers it.
+#[test]
+fn a_trip_inside_a_swallowing_builtin_ends_the_call_as_cpu_budget() {
+    let sites = [
+        ("Promise.all", "Promise.all([]);"),
+        ("Promise.allSettled", "Promise.allSettled([]);"),
+        ("Promise.any", "Promise.any([]);"),
+        ("Promise.race", "Promise.race([]);"),
+        ("for await", "(async function () { for await (var x of [1]) {} })();"),
+        ("Reflect.defineProperty", "Reflect.defineProperty(new Float64Array(1), 0, { value: { valueOf() { return 1; } } });"),
+        ("using", "try { using x = { [Symbol.dispose]() {} }; throw 1; } catch (e) {}"),
+        (
+            "iterator close on a throw",
+            "try { for (var x of { [Symbol.iterator]() { return { next() { return { done: false }; }, return() {} }; } }) { throw 1; } } catch (e) {}",
+        ),
+    ];
+    let mut bad = Vec::new();
+    for (name, site) in sites {
+        for k in [0usize, 1, 4, 9, 15] {
+            let pad = "Math.abs(0); ".repeat(k);
+            let script = format!("function invoke(i) {{ for (;;) {{ {pad}{site} }} }}");
+            // A cap of 20 lets the for-await loop fill the heap and `using` run out of fuel before either reaches the trip.
+            let Some(r) = call(&script, Opts { ticks: Some(3), ..Opts::default() }) else { continue };
+            let a = answer(&r);
+            if !a.starts_with("error:cpu-budget:") {
+                bad.push(format!("  {name}, k={k}: {a}"));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "want error:cpu-budget:\n{}", bad.join("\n"));
+}

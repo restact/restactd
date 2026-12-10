@@ -64,10 +64,9 @@ Facts the decision rests on:
     `POLL-INVENTORY.md` (D7).
   - `examples/js-runner/Cargo.toml` gains `[patch.crates-io] rquickjs-sys = { path = "quickjs/rquickjs-sys" }`
     and `[workspace] exclude = ["quickjs/rquickjs-sys"]`. `rquickjs` stays pinned with `=`, currently 0.15.0, from crates.io.
-  - Every cargo entry point works unchanged: the build script, the release runners stage (which already copies
-    `examples/js-runner`), the dev Dockerfile, CI's clippy, unit-test and cargo-deny legs, `js-runner-repro` and
-    Dependabot. The Rust side of the runner build gains a remap of the checkout root, since an excluded path crate
-    compiles with absolute paths.
+  - Every cargo entry point works unchanged (the build script, the release runners stage, the dev Dockerfile, CI's clippy,
+    unit-test and cargo-deny legs, `js-runner-repro`, Dependabot). The runner build gains a remap of the checkout root,
+    since an excluded path crate compiles with absolute paths.
 - **D2 — A static check proves the tree is the pinned crate plus the series.** `scripts/quickjs-vendor.sh`
   (`make check-quickjs-vendor`, one of the static gates) fetches the pristine `.crate` (from the cargo cache or
   crates.io, refused on any sha256 mismatch), removes the exclude list, applies the series with no fuzz, and
@@ -75,10 +74,9 @@ Facts the decision rests on:
   `rquickjs-sys` is not the path crate, the `[patch]` entry is missing, or `rquickjs` is not pinned with `=`:
   otherwise an `rquickjs` bump makes cargo warn "patch not used" and build the unpatched crate. `--write` is the
   only sanctioned way to change the tree; `--selftest` proves each failure. With an empty series the built runner
-  is not byte-identical to the registry build: cargo gives a path crate its own `-C metadata` hash, which reaches
-  four C `__FILE__` strings and the code order. It is reproducible, and it gives every output of the recorded
-  differential corpus that the registry build gives, so the empty-series build is the baseline every later patch
-  is measured against.
+  is not byte-identical to the registry build (cargo gives a path crate its own `-C metadata` hash, which reaches
+  four C `__FILE__` strings and the code order) but is reproducible and gives every output of the recorded
+  differential corpus that the registry build gives: the baseline every later patch is measured against.
 - **D3 — One unit, the poll point, charged by work.** The series adds one helper beside `js_poll_interrupts`:
   `js_poll_interrupts_n(ctx, units)` debits the counter and calls the handler when it runs out;
   `js_interrupt_debit(ctx, units)` debits only, for leaves with no error return. A tick stays 10,000 units and one
@@ -154,9 +152,8 @@ Facts the decision rests on:
   bindings propagates its exception; only a value with no JSON form is `invalid-input`. Today any failure,
   including an uncatchable interrupt, becomes a catchable `invalid-input`.
 - **D12 — Upstream is the exit.** The series is offered to quickjs-ng, coordinated on #1856 first, one PR per
-  patch with `tests/bug1672/`-style tests and callgrind numbers; Chris files them. A declined part stays in the
-  series, rebased at each bump, with its reason in the README. When the series is empty, the vendored tree, the
-  `[patch]` and the exclude go, and the check fails until they do.
+  patch with `tests/bug1672`-style tests and callgrind numbers; Chris files them. A declined part stays in the series, rebased
+  at each bump, with its reason in the README. When the series is empty, the vendored tree, the `[patch]` and the exclude go, and the check fails until they do.
 
 ## Amendment, 2026-11-24: a crate-level series for `build.rs`
 
@@ -187,13 +184,12 @@ The runner's README states the contract a fuel-less embedder relies on:
 - a trap in the import ends the instance wherever the read happens (script callbacks, `Error.prepareStackTrace`,
   after a tick-cap trip, after a heap-cap refusal, after a stack overflow), and script cannot catch it;
 - an embedder whose import suspends (JSPI) and then throws should get the same end, since the runner has no
-  exception-handling instructions to catch it; no test here runs a JSPI host;
+  exception-handling instructions to catch it (no test runs a JSPI host);
 - the instance is not reused after a trap;
 - the largest fuel between reads, per class, is a table regenerated per build by `make js-gap-figures`.
 
 `host/tests/js_runner_clock_trap.rs` pins the contract and `js_runner_gap_figures.rs` measures the table. The change
-alters the runner's sha256, which the first consequence below already covers: it reaches embedders through the next
-release's runners tarball.
+alters the runner's sha256.
 
 ## Amendment, 2026-12-09: a seeded engine (restactd#2035, #1674)
 
@@ -213,11 +209,22 @@ error and `InternalError` stay with the engine's stop after the first refused al
 - **The drop list.** Upstream carries 0022 and 0026 (its keyed hash mixes every bit of a numeric key), 0040, 0044, 0048, 0049,
   0054, 0094, restactd#2036's 0096 to 0098 and 0100 (quickjs-ng#1929), so the series omits them. 0041, 0042, 0045, 0046 and 0047 keep only what upstream
   lacks; 0002 is re-derived, 0007, 0008 and 0024 rebased onto upstream's `memchr` scan and string hash cache, 0033 hand-ported.
-  0099 and 0101 to 0103 are ours (0102, 0103: ADR-0179 D9). `quickjs/README.md` has the table.
+  0099 and 0101 to 0104 are ours (0102 to 0104: ADR-0179 D9). `quickjs/README.md` has the table.
 
 The D7 follow-up "hash flooding of the atom table and Map/Set" is addressed for Map and Set keys, with cells over crafted
 string and number keys; the other tables are keyed by construction and have no flood cell. A verb keeps the runner its record
 names (ADR-0172 D5), so one deployed earlier keeps the unkeyed hash until it is redeployed, and the release notes say so.
+
+## Amendment, 2026-12-09: where the CPU bound sits
+
+- **On restactd the host's Wasmtime fuel and epoch are the CPU bound.** The runner's tick cap cannot fire first there:
+  `MAX_INTERRUPT_TICKS` times `MIN_FUEL_PER_TICK` is pinned at or above `DEFAULT_MAX_VERB_FUEL`, and the guest environment never
+  carries `RESTACT_JS_MAX_TICKS`. A CPU stop is a Wasmtime trap: `429` `cpu-budget` on fuel, `504` on the epoch (at most one 10 ms tick late).
+- **The runner's 10M-fuel clock-gap ceiling (D3) serves embeddings with no fuel meter.** restact-js refuses an in-process runner
+  for untrusted verbs unless the host sets `trustedVerbs: true`; a Worker on workerd sets it until restact-js's hosted contract job
+  passes, so there the runner's interrupt is the only CPU bound.
+- **The uncatchable-stop guarantees matter on every host.** Allocation refusals and stack overflows are runner-level stops on
+  restactd too, so patch 0104 and the runner's backstop (ADR-0179 D9) keep a stopped call from running on or acting through a host import.
 
 ## Approval
 
@@ -323,9 +330,8 @@ empty arena counts as live, so the collection trigger and the out-of-memory boun
   the residual risks below.
 - The runner's sha256 changes from the first patch on. The next release's runners tarball and the baked
   `RESTACT_BUILD_JS_RUNNER_SHA` change through `make release-runners`; embedders that pin by hash re-pin, and the
-  runner's release note is revised. A restactd host keeps running already-deployed JS verbs on their deploy-time
-  runner until they are redeployed. That needs no action for the fuel patches, since restactd does not need them; the keyed
-  hash needs a redeploy (Amendment, 2026-12-09).
+  runner's release note is revised. A restactd host keeps running deployed JS verbs on their deploy-time runner until they
+  are redeployed: no action for the fuel patches, which restactd does not need; the keyed hash needs a redeploy (Amendment, 2026-12-09).
 - Results do not change on ordinary inputs; goldens recorded from the unpatched runner prove it. Interpreter-only code
   costs the same fuel to within 0.001%, except a `for-of` over a builtin iterator (its step is inlined without the poll,
   since its loop polls: at most 0%, budget 1%); a patched builtin costs at most 2% more (3% for string comparison and
@@ -334,14 +340,12 @@ empty arena counts as live, so the collection trigger and the out-of-memory boun
   2026-11-16), except the named rows in `scripts/quickjs-differential-gate.sh`, up to 3.0%:
   `proxy_own_keys_non_extensible/16` 3.0, `proxy_own_keys/16` 2.6, `json_parse/2047` and `/2049` 2.4, `json_parse/100000`
   2.7, `string_trim_few/2047`, `/2049` and `/100000` 2.1, `string_is_well_formed/16` 2.6 (Approval). A row is gated on the
-  overhead of the per-side medians over eight heap offsets, not on one layout: QuickJS hashes heap addresses (the shape
-  hash mixes in the prototype pointer, a Map or Set key hashes its object pointer), so one layout moves a row's fuel, and
-  the overhead, by 1 to 1.5 points with no change to the code. The script builds both runners at each offset (0 to 112
-  bytes in steps of 16, a zero-initialised array appended to the same `quickjs.c` in both, so the pad moves the `.bss`
-  after it and the heap start), takes each side's median fuel over the offsets, and gates (patched minus pristine) over
-  pristine. The two sides at one offset are uncorrelated, so they are not paired; the offsets stay contiguous because
-  pristine costs more at odd multiples of 16 than at even ones. `QUICKJS_DIFF_OFFSETS` sets the list. A control must match
-  at every offset. The T5a correctness corpus runs once per runner. The rows the Approval section names but the list does
+  overhead of the per-side medians over eight heap offsets, not on one layout: QuickJS hashes heap addresses, so one layout
+  moves a row's overhead by 1 to 1.5 points with no change to the code. The script builds both runners at each offset (0 to 112
+  bytes in steps of 16, a zero-initialised array appended to `quickjs.c` in both, which moves the heap start), takes each
+  side's median fuel and gates (patched minus pristine) over pristine. The sides are not paired (uncorrelated at one offset),
+  and the offsets stay contiguous because pristine costs more at odd multiples of 16. `QUICKJS_DIFF_OFFSETS` sets the list; a
+  control must match at every offset; the T5a correctness corpus runs once per runner. The rows the Approval section names but the list does
   not (`bigint_parse_hex/16`, `map_has_short_keys` at every size, `map_has_string/16`, `string_trim_both_run/16`,
   `ab_resize/2047` and `/2049`, `ta_copywithin/2047` and `/2049`, `ab_transfer/2047` and `/2049`) sit within the default
   budget.
@@ -375,9 +379,8 @@ out-of-memory behaviour of the 0.15 base is ADR-0179's channel reach.
   heap-bounded pass, under about half a second, without a clock read.
 - **One moved ArrayBuffer copy (accepted, Chris, 2026-11-18).** 0027 charges the copy of a moved `resize` or
   `transfer` realloc at the exit, so a loop of moves is charged, but the one copy in flight runs inside the
-  allocator first. Measured in the wasm cells, that leaves a gap of about 13.6M fuel for a ping-pong of 12 MiB
-  blocks, and about 15.7M when the grow is zeroed in 1 MiB pieces, against `MAX_GAP_FUEL` of 10M. The gap is one
-  copy and does not grow with the loop.
+  allocator first: a gap of about 13.6M fuel for a ping-pong of 12 MiB blocks, 15.7M when the grow is zeroed in 1 MiB
+  pieces, against `MAX_GAP_FUEL` of 10M. It is one copy and does not grow with the loop.
 - **The keyed hash is unproven against an adaptive attacker,** and an unredeployed verb has none (Amendment, 2026-12-09).
 - **A new abort path is attacker-timed.** A bug on an exit path is memory corruption inside the runner's wasm
   instance. It grants no authority (every capability is checked host-side against the caller), and each
@@ -388,10 +391,7 @@ out-of-memory behaviour of the 0.15 base is ADR-0179's channel reach.
   twice above `MIN_FUEL_PER_TICK` and twenty times above the hard limit the pinned product implies; the target
   range sits 2.5 to 10 times under the ceiling. JIT hosts run at their own speed per wasm instruction, so the
   bound is in work, not time.
-- **Third-party code before upstream review.** The backports may change before upstream merges them; the bump
-  takes upstream's final form.
-- **Pre-existing, unchanged:** some Promise paths and `JS_IteratorClose` still mishandle an uncatchable error
-  (#1871 and its follow-ups); the runner's backstop still traps those.
+- **Third-party code before upstream review.** The backports may change before upstream merges them; the bump takes upstream's final form.
 
 ## References
 
