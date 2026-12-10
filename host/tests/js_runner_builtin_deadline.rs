@@ -2747,6 +2747,7 @@ fn json_stringify_integer_keys_from_50k_to_70k_in_a_loop() {
         );
         let r = run_with_fuel(sh, &script, None, None, FUEL / 2);
         assert!(r.marker.is_some(), "{n} keys: the log('hot') marker never fired ({})", r.outcome);
+        assert!(matches!(r.outcome, Outcome::OutOfFuel), "{n} keys: expected the loop to run until the fuel safety net, got: {}", r.outcome);
         let mut gaps = steady_gaps(&r);
         if let Some(last) = r.reads.last() {
             gaps.push(*last);
@@ -2758,4 +2759,25 @@ fn json_stringify_integer_keys_from_50k_to_70k_in_a_loop() {
         }
     }
     assert!(over.is_empty(), "key counts over {MAX_GAP_FUEL} fuel between clock reads: {}", over.join(", "));
+}
+
+// A structure that grows by realloc is built once here and then left to spin, so the gaps measured are the build's: a block that
+// moves is one copy no tick sees (restactd#2046). Each size is the smallest the gap shows at, and each single copy stays under 10 MB.
+// The string-builder cell reads the same at every larger size, so what it holds is not one copy; the join cell's gap grows with the
+// array (11M at 250k strings, 21M at 500k) though the same join of a prebuilt array stays under 1M.
+macro_rules! growth_cases {
+    ($($name:ident => $body:expr;)*) => {$(
+        #[test]
+        fn $name() { hot(stringify!($name), concat!($body, " for (;;) {}")); }
+    )*};
+}
+
+growth_cases! {
+    array_grown_by_push_to_1200k_integers => "var a = []; for (var k = 0; k < 1200000; k++) a.push(k);";
+    array_of_500k_strings_built_by_push_then_joined => "var a = []; for (var k = 0; k < 500000; k++) a.push('abcd'); a.join('');";
+    string_built_by_20k_one_character_appends => "var s = ''; for (var k = 0; k < 20000; k++) s += 'a';";
+    map_grown_by_set_to_200k_integer_keys => "var m = new Map(); for (var k = 0; k < 200000; k++) m.set(k, k);";
+    set_grown_by_add_to_300k_integers => "var s = new Set(); for (var k = 0; k < 300000; k++) s.add(k);";
+    object_grown_to_100k_fresh_string_keys => "var o = {}; for (var k = 0; k < 100000; k++) o['k' + k] = 1;";
+    object_grown_to_100k_fresh_integer_keys => "var o = {}; for (var k = 0; k < 100000; k++) o[k] = 1;";
 }

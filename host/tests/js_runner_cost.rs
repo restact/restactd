@@ -79,6 +79,8 @@ fn builtin_cases(n: usize) -> Vec<(String, String, String, String)> {
     let arr = format!("var a = Array({n}).fill(1);");
     // The base is what the call is measured against: what the loop does besides the call.
     let c = |name: &str, setup: &str, call: &str| (format!("{name}/{n}"), setup.to_string(), call.to_string(), "0".to_string());
+    // The same with the base given: what the loop does besides the call.
+    let cb = |name: &str, setup: &str, call: &str, base: &str| (format!("{name}/{n}"), setup.to_string(), call.to_string(), base.to_string());
     // Two equal-length strings that differ in the last character; join builds a flat string, `+` a rope.
     let two = format!("var x = 'a'.repeat({n}), a = [x, 'c'].join(''), b = [x, 'b'].join('');");
     let two_ropes = format!("var x = 'a'.repeat({n}), a = x + 'c', b = x + 'b';");
@@ -237,6 +239,15 @@ fn builtin_cases(n: usize) -> Vec<(String, String, String, String)> {
         c("substitution_named", &format!("var r = 'name $<a>, '.repeat({n} / 12);"), "'x'.replace(/(?<a>x)/, r)"),
         // JSON.stringify's replacer list
         c("json_replacer_array", &format!("var k = Array({m}).fill(0).map((v, i) => 'k' + i), o = {{ k1: 1 }};", m = n.min(3000)), "JSON.stringify(o, k)"),
+        // growth by realloc (restactd#2046): the integer-key name list, the JSON output buffer, an array grown by push, a string built by
+        // appends, and the Map and Set tables
+        c("json_stringify_integer_keys", &format!("var o = {{}}; for (var i = 0; i < {n}; i++) o[i] = i;"), "JSON.stringify(o)"),
+        c("json_stringify_output_buffer", &format!("var a = Array({n}).fill('abcdefgh');"), "JSON.stringify(a)"),
+        cb("array_push_growth", "", &format!("var b = []; for (var j = 0; j < {n}; j++) b.push(j)"), &format!("var b = []; for (var j = 0; j < {n}; j++) {{}}")),
+        cb("array_push_growth_strings", "", &format!("var b = []; for (var j = 0; j < {n}; j++) b.push('abcd')"), &format!("var b = []; for (var j = 0; j < {n}; j++) {{}}")),
+        cb("string_build_appends", "", &format!("var b = ''; for (var j = 0; j < {n}; j++) b += 'a'"), &format!("var b = ''; for (var j = 0; j < {n}; j++) {{}}")),
+        cb("map_growth", "", &format!("var m = new Map(); for (var j = 0; j < {n}; j++) m.set(j, j)"), &format!("var m = new Map(); for (var j = 0; j < {n}; j++) {{}}")),
+        cb("set_growth", "", &format!("var m = new Set(); for (var j = 0; j < {n}; j++) m.add(j)"), &format!("var m = new Set(); for (var j = 0; j < {n}; j++) {{}}")),
         c("json_object_keys", &format!("var o = {{}}; for (var i = 0; i < {n}; i++) o['k' + i] = i;"), "JSON.stringify(o)"),
         // the per-key value Object.keys and Reflect.ownKeys build, charged for every object
         c("object_keys", &format!("var o = {{}}; for (var i = 0; i < {n}; i++) o['k' + i] = i;"), "Object.keys(o)"),
