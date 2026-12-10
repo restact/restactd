@@ -6259,9 +6259,8 @@ static JSValue JS_ConcatString1(JSContext *ctx, JSString *p1, JSString *p2)
 }
 
 /* flat string concatenation - op1 and op2 must be JS_TAG_STRING */
-/* `charge` is a constant at each instance of js_concat_string_impl: it is set where script reaches a concatenation (js_add_slow,
-   OP_add_loc, the slow path of String.prototype.concat), and the builtins' own callers of JS_ConcatString run the code they ran.
-   Each path debits its own work after doing it, and the path that hands an operand back debits none. */
+/* `charge` is set where script reaches a concatenation (js_add_slow, OP_add_loc, String.prototype.concat's slow path); builtins pass none.
+   Each path debits its own work after doing it; the path that hands an operand back debits none. */
 static inline __attribute__((always_inline)) JSValue JS_ConcatString2(JSContext *ctx, JSValue op1, JSValue op2, bool charge)
 {
     JSValue ret;
@@ -6294,9 +6293,8 @@ static inline __attribute__((always_inline)) JSValue JS_ConcatString2(JSContext 
         JS_FreeValue(ctx, op2);
         return op1;
     }
-    /* A first operand over the short limit reaches here beside a rope's short leaf. Its copy is one stretch of work a debit
-       cannot cut (17 fuel a character when it widens), so it is a rope node: the copy is then at most 8,704 characters.
-       The branch is not gated on `charge`: an uncharged caller gets the same string as a rope node, not a flat copy. */
+    /* A first operand over the short limit beside a rope's short leaf is a rope node, as its flat copy (17 fuel a character when it
+       widens) is more than one debit can cut; ungated, so an uncharged caller gets the same string. */
     if (p1->len > JS_STRING_ROPE_SHORT2_LEN)
         return js_concat_rope(ctx, op1, op2, charge);
     ret = JS_ConcatString1(ctx, p1, p2);
@@ -6403,7 +6401,7 @@ static JSValue JS_ConcatString(JSContext *ctx, JSValue op1, JSValue op2)
     return js_concat_string_impl(ctx, op1, op2, false);
 }
 
-static JSValue js_concat_string_charged(JSContext *ctx, JSValue op1, JSValue op2)
+static no_inline JSValue js_concat_string_charged(JSContext *ctx, JSValue op1, JSValue op2)
 {
     return js_concat_string_impl(ctx, op1, op2, true);
 }
@@ -22272,7 +22270,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     op1 = JS_ToPrimitiveFree(ctx, op1, HINT_NONE);
                     if (JS_IsException(op1))
                         goto exception;
-                    /* *pv is held twice here, so this always builds a copy, which the charged entry debits (an out-of-line call, like js_add_slow's) */
+                    /* *pv is held twice, so nothing is appended in place; the charged entry debits the copy or rope node (an empty operand is handed back, uncharged) */
                     op1 = js_concat_string_charged(ctx, js_dup(*pv), op1);
                     if (JS_IsException(op1))
                         goto exception;

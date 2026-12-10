@@ -130,7 +130,7 @@ diff --git a/quickjs.c b/quickjs.c
          if (common != l)
              return string_order_at(p1, p2, pos1, pos2, l, common);
          len -= l;
-@@ -17813,6 +17856,18 @@ static int js_compare_bigint(JSContext *
+@@ -17811,6 +17854,18 @@ static int js_compare_bigint(JSContext *
      return res;
  }
  
@@ -149,7 +149,7 @@ diff --git a/quickjs.c b/quickjs.c
  static no_inline int js_relational_slow(JSContext *ctx, JSValue *sp,
                                          OPCodeEnum op)
  {
-@@ -17948,6 +18003,8 @@ static no_inline int js_relational_slow(
+@@ -17946,6 +18001,8 @@ static no_inline int js_relational_slow(
          }
      }
   done:
@@ -158,7 +158,7 @@ diff --git a/quickjs.c b/quickjs.c
      sp[-2] = js_bool(res);
      return 0;
   exception:
-@@ -18086,6 +18143,8 @@ static no_inline __exception int js_eq_s
+@@ -18084,6 +18141,8 @@ static no_inline __exception int js_eq_s
          JS_FreeValue(ctx, op2);
      }
   done:
@@ -167,7 +167,7 @@ diff --git a/quickjs.c b/quickjs.c
      sp[-2] = js_bool(res ^ is_neq);
      return 0;
   exception:
-@@ -18285,6 +18344,8 @@ static no_inline int js_strict_eq_slow(J
+@@ -18283,6 +18342,8 @@ static no_inline int js_strict_eq_slow(J
      res = js_strict_eq(ctx, sp[-2], sp[-1]);
      JS_FreeValue(ctx, sp[-2]);
      JS_FreeValue(ctx, sp[-1]);

@@ -2755,9 +2755,8 @@ work_ceiling_cases! {
     wide_string_of_4000_plus_a_string_of_512_in_a_loop => "var w = String.fromCharCode(4660).repeat(4000), s = 'x'.repeat(512); for (;;) { w + s; }";
 }
 
-// `+=` on a function local is its own opcode (OP_add_loc), which a store directly before the load would merge away: the `k++` between
-// them keeps it, so each cell's charge is the one that opcode takes (restactd#2046). An 8-bit local of 8,192 characters is the
-// longest flat build, a widened one costs 17 fuel a character, and a wide local is copied as it is.
+// `+=` on a function local is OP_add_loc, which a store right before the load would merge away, so `k++` sits between them (restactd#2046).
+// An 8-bit local of 8,192 characters is the longest flat build, a widened one costs 17 fuel a character, a wide one is copied as it is.
 work_ceiling_cases! {
     local_of_8192_plus_equals_a_narrow_character_in_a_loop => "function f(s, w) { var t, k = 0; for (;;) { t = s; k++; t += w; } } f('x'.repeat(8192), 'y');";
     local_of_8192_plus_equals_a_wide_character_in_a_loop => "function f(s, w) { var t, k = 0; for (;;) { t = s; k++; t += w; } } f('x'.repeat(8192), String.fromCharCode(4660));";
@@ -2774,7 +2773,13 @@ work_floor_cases! {
     local_plus_equals_an_empty_string_in_a_loop => "function f(s, w) { var t, k = 0; for (;;) { t = s; k++; t += w; } } f('a', '');";
 }
 
-// String.prototype.concat's slow path (a width mix, a non-string argument) builds with the same copy as `+`.
+// String.prototype.concat's slow path (a width mix, a non-string argument) builds with the same copy as `+`; the cheapest forms of it
+// still reach the D4 floor.
+work_floor_cases! {
+    short_string_concat_an_integer_in_a_loop => "var a = 'a'; for (;;) { a.concat(7); }";
+    short_string_concat_a_wide_character_in_a_loop => "var a = 'a', w = String.fromCharCode(4660); for (;;) { a.concat(w); }";
+}
+
 work_ceiling_cases! {
     string_of_8192_concat_a_wide_character_in_a_loop => "var a = 'x'.repeat(8192), w = String.fromCharCode(4660); for (;;) { a.concat(w); }";
     string_of_8192_concat_an_integer_in_a_loop => "var a = 'x'.repeat(8192); for (;;) { a.concat(7); }";

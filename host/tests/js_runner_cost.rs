@@ -273,6 +273,9 @@ fn builtin_cases(n: usize) -> Vec<(String, String, String, String)> {
             c("string_add_local_flat", "var a = 'a', b = 'b';", "var t = a, w = b; t += w"),
             c("string_add_local_flat_of_8000", "var a = 'x'.repeat(8000), b = 'b';", "var t = a, w = b; t += w"),
             c("string_add_local_widened_of_8000", "var a = 'x'.repeat(8000), b = String.fromCharCode(4660);", "var t = a, w = b; t += w"),
+            // String.prototype.concat's slow path, charged like `+` (patch 0107).
+            c("string_concat_slow_int", "var a = 'a';", "a.concat(7)"),
+            c("string_concat_slow_widened_of_8000", "var a = 'x'.repeat(8000), w = String.fromCharCode(4660);", "a.concat(w)"),
             c("string_add_int", "var k = 7;", "k + ''"),
             c("string_add_rope_of_empty", "var a = 'x'.repeat(1000);", "'' + a"),
             // A rope of shared leaves pushed past the depth limit rebalances, one pass over 2,048 leaves per call; a rope built one
