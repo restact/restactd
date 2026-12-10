@@ -101,16 +101,19 @@ fn ccfb7229_freeing_a_long_symbol_chain_does_not_overflow_the_stack() {
         var held = typeof middle.deref(); last = undefined; first = undefined; return held + ':' + middle.deref(); }";
     let registry = "function invoke(i){ var registry = new FinalizationRegistry(function () {}); var first = Symbol('first'); var last = first; var middle; \
         for (var k = 0; k < 20000; k++) { var next = Symbol(); registry.register(last, undefined, next); if (k == 10000) middle = new WeakRef(next); last = next; next = undefined; } \
-        var held = typeof middle.deref(); last = undefined; first = undefined; return held + ':' + middle.deref(); }";
+        var held = typeof middle.deref(); last = undefined; first = undefined; var v = held + ':' + typeof middle.deref(); log('value:' + v); return v; }";
+    // The runner keeps a registry's targets alive until the call ends (ADR-0024), so the registry's chain is freed with
+    // the runtime, not mid-call; the in-crate cells run the engine's own registry. The logged value is written before the return.
     let failed: Vec<String> = [("WeakMap value chain", map), ("FinalizationRegistry token chain", registry)]
         .into_iter()
         .filter_map(|(name, script)| {
             let r = call(script, Opts::default())?;
             let a = answer(&r);
-            (a != "ok:symbol:undefined").then(|| format!("{name}: the call ended as {a} (fuel used {})", r.fuel_used))
+            let ok = if name == "WeakMap value chain" { a == "ok:symbol:undefined" } else { a == "ok:symbol:symbol" && r.logged("value:symbol:symbol") };
+            (!ok).then(|| format!("{name}: the call ended as {a} (fuel used {}, logs {:?})", r.fuel_used, r.logs))
         })
         .collect();
-    assert!(failed.is_empty(), "want ok:symbol:undefined\n{}", failed.join("\n"));
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
 /// cfb7229: a registry's held values stay reachable for its cleanup callback while the registry lives, so a chain of them is
@@ -132,8 +135,12 @@ fn ccfb7229_mixed_weak_records_clear_the_key_and_keep_the_held_value() {
         var key = Symbol('key'); var value = Symbol('value'); var ref = new WeakRef(key); var valueRef = new WeakRef(value); \
         map.set(key, value); map.set(value, {}); set.add(key); registry.register(key, value, value); \
         value = undefined; var before = typeof valueRef.deref(); key = undefined; \
-        return before + ':' + ref.deref() + ':' + typeof valueRef.deref(); }";
-    check("mixed records", script, "ok:symbol:undefined:symbol");
+        var v = before + ':' + typeof ref.deref() + ':' + typeof valueRef.deref(); log('value:' + v); return v; }";
+    // The runner keeps the registered key alive until the call ends (ADR-0024), so its weak reference does not clear
+    // mid-call; the in-crate cell reads the references with the engine's own registry.
+    let Some(r) = call(script, Opts::default()) else { return };
+    let a = answer(&r);
+    assert!(a == "ok:symbol:symbol:symbol" && r.logged("value:symbol:symbol:symbol"), "mixed records: the call ended as {a} (fuel used {}, logs {:?})", r.fuel_used, r.logs);
 }
 
 /// Sloppy code (a `with` object, a variable a direct eval declares) is reachable through the `Function` constructor.

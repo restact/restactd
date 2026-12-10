@@ -689,6 +689,10 @@ path-cap-test: build ## Object path cap: over 1024 bytes is 400 invalid-input on
 seed-test: build ## Startup seeding (RESTACT_SEED_DIRS): records, restart, tenant protection, plan errors, optional skips, reset, the repository bundles, both backends (ADR-0193)
 	./scripts/seed-test.sh
 
+.PHONY: js-pending-jobs-test
+js-pending-jobs-test: build build-js-runner ## Queued promise work in a JS verb ends 422 script-error and its writes never land; a pre-return write lands under conditional, is discarded under atomic-invocation and for HTTP verbs; a FinalizationRegistry callback never runs and never fails a call; in-process and under process isolation
+	./scripts/js-pending-jobs-test.sh
+
 .PHONY: attested-codes-test
 attested-codes-test: build ## Only the host attests host codes: a verb that returns or forges a reserved code gets no host status or header (Wasm, JS, Python), the host's own 401/429 keep theirs, both backends
 	./scripts/attested-codes-test.sh
