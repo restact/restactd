@@ -153,6 +153,16 @@ fn run_with_fuel(sh: &Shared, script: &str, deadline_after_marker: Option<u64>, 
             Ok(())
         })
         .unwrap();
+    // The ambient identity read the compare cells use as their probe: a call of it is a script that ran on.
+    linker
+        .instance("rest-act:plugin/identity@0.1.0")
+        .unwrap()
+        .func_new("is-anonymous", |mut c, _ty, _args, res| {
+            c.data_mut().callbacks += 1;
+            res[0] = Val::Bool(false);
+            Ok(())
+        })
+        .unwrap();
     linker.define_unknown_imports_as_traps(&sh.component).unwrap();
 
     let mut wasi = pinned_wasi();
@@ -927,13 +937,13 @@ fn setup_ticks(sh: &Shared, setup: &str) -> u32 {
 
 /// A comparison the interrupt cuts off ends the call with cpu-budget: no catch, no finally and no call after the
 /// comparison runs, and no branch on its (unequal) result is taken. The operands are equal, so the comparison's true
-/// answer takes no marked branch, and a "cb" log (a call) is the branch on a false. The cap is swept over the first
+/// answer takes no marked branch, and a call of the ambient identity import is the branch on a false (a probe the runner's own import check does not gate, so these cells see the engine's stop, not the runner's). The cap is swept over the first
 /// ticks after the setup, so the stop lands at several points of the compare.
 fn compare_trip(name: &str, setup: &str, stmt: &str) {
     let Some(sh) = shared() else { return };
     let base = setup_ticks(sh, setup);
     let script = format!(
-        "var g = 0; function invoke(i){{ try {{ {setup} for (;;) {{ {stmt} }} }} catch (e) {{ log('cb'); return 'caught'; }} finally {{ log('cb'); }} }}"
+        "var g = 0; function invoke(i){{ try {{ {setup} for (;;) {{ {stmt} }} }} catch (e) {{ caller.isAnonymous(); return 'caught'; }} finally {{ caller.isAnonymous(); }} }}"
     );
     for extra in 1..=8u32 {
         let r = run_with_ticks(sh, &script, None, Some(base + extra));
@@ -956,29 +966,29 @@ const EQUAL_4M_IN_AN_ARRAY: &str = "var a = 'a'.repeat(4000000), b = 'a'.repeat(
 const EQUAL_4M_MAP: &str = "var a = 'a'.repeat(4000000), b = 'a'.repeat(4000000), m = new Map([[b, 1]]), s = new Set([b]);";
 
 compare_trip_cases! {
-    strict_equal_cut_off_by_the_interrupt => EQUAL_4M, "if (a === b) { g = 1; } else { log('cb'); }";
-    strict_not_equal_cut_off_by_the_interrupt => EQUAL_4M, "if (a !== b) { log('cb'); }";
-    loose_equal_cut_off_by_the_interrupt => EQUAL_4M, "if (a == b) { g = 1; } else { log('cb'); }";
-    loose_not_equal_cut_off_by_the_interrupt => EQUAL_4M, "if (a != b) { log('cb'); }";
-    switch_case_cut_off_by_the_interrupt => EQUAL_4M, "switch (a) { case b: g = 1; break; default: log('cb'); }";
-    greater_than_cut_off_by_the_interrupt => EQUAL_4M, "if (a > b) { log('cb'); }";
-    less_than_cut_off_by_the_interrupt => EQUAL_4M, "if (a < b) { log('cb'); } else { g = 1; }";
-    less_or_equal_cut_off_by_the_interrupt => EQUAL_4M, "if (a <= b) { g = 1; } else { log('cb'); }";
-    greater_or_equal_cut_off_by_the_interrupt => EQUAL_4M, "if (a >= b) { g = 1; } else { log('cb'); }";
-    object_is_cut_off_by_the_interrupt => EQUAL_4M, "if (!Object.is(a, b)) { log('cb'); }";
-    array_includes_cut_off_by_the_interrupt => EQUAL_4M_IN_AN_ARRAY, "if (!v.includes(a)) { log('cb'); }";
-    array_index_of_cut_off_by_the_interrupt => EQUAL_4M_IN_AN_ARRAY, "if (v.indexOf(a) < 0) { log('cb'); }";
-    array_last_index_of_cut_off_by_the_interrupt => EQUAL_4M_IN_AN_ARRAY, "if (v.lastIndexOf(a) < 0) { log('cb'); }";
-    map_has_cut_off_by_the_interrupt => EQUAL_4M_MAP, "if (!m.has(a)) { log('cb'); }";
-    map_get_cut_off_by_the_interrupt => EQUAL_4M_MAP, "if (m.get(a) === undefined) { log('cb'); }";
-    set_has_cut_off_by_the_interrupt => EQUAL_4M_MAP, "if (!s.has(a)) { log('cb'); }";
-    array_like_includes_cut_off_by_the_interrupt => EQUAL_4M_IN_AN_ARRAY, "if (!Array.prototype.includes.call({ length: 4, 3: b }, a)) { log('cb'); }";
-    array_like_index_of_cut_off_by_the_interrupt => EQUAL_4M_IN_AN_ARRAY, "if (Array.prototype.indexOf.call({ length: 4, 3: b }, a) < 0) { log('cb'); }";
-    array_like_last_index_of_cut_off_by_the_interrupt => EQUAL_4M_IN_AN_ARRAY, "if (Array.prototype.lastIndexOf.call({ length: 4, 3: b }, a) < 0) { log('cb'); }";
-    default_sort_cut_off_by_the_interrupt => EQUAL_4M, "if ([a, b].sort()[0] !== a) { log('cb'); }";
-    wide_strict_equal_cut_off_by_the_interrupt => EQUAL_4M_WIDE, "if (a === b) { g = 1; } else { log('cb'); }";
-    rope_strict_equal_cut_off_by_the_interrupt => EQUAL_ROPES, "if (a === b) { g = 1; } else { log('cb'); }";
-    rope_greater_than_cut_off_by_the_interrupt => EQUAL_ROPES, "if (a > b) { log('cb'); }";
+    strict_equal_cut_off_by_the_interrupt => EQUAL_4M, "if (a === b) { g = 1; } else { caller.isAnonymous(); }";
+    strict_not_equal_cut_off_by_the_interrupt => EQUAL_4M, "if (a !== b) { caller.isAnonymous(); }";
+    loose_equal_cut_off_by_the_interrupt => EQUAL_4M, "if (a == b) { g = 1; } else { caller.isAnonymous(); }";
+    loose_not_equal_cut_off_by_the_interrupt => EQUAL_4M, "if (a != b) { caller.isAnonymous(); }";
+    switch_case_cut_off_by_the_interrupt => EQUAL_4M, "switch (a) { case b: g = 1; break; default: caller.isAnonymous(); }";
+    greater_than_cut_off_by_the_interrupt => EQUAL_4M, "if (a > b) { caller.isAnonymous(); }";
+    less_than_cut_off_by_the_interrupt => EQUAL_4M, "if (a < b) { caller.isAnonymous(); } else { g = 1; }";
+    less_or_equal_cut_off_by_the_interrupt => EQUAL_4M, "if (a <= b) { g = 1; } else { caller.isAnonymous(); }";
+    greater_or_equal_cut_off_by_the_interrupt => EQUAL_4M, "if (a >= b) { g = 1; } else { caller.isAnonymous(); }";
+    object_is_cut_off_by_the_interrupt => EQUAL_4M, "if (!Object.is(a, b)) { caller.isAnonymous(); }";
+    array_includes_cut_off_by_the_interrupt => EQUAL_4M_IN_AN_ARRAY, "if (!v.includes(a)) { caller.isAnonymous(); }";
+    array_index_of_cut_off_by_the_interrupt => EQUAL_4M_IN_AN_ARRAY, "if (v.indexOf(a) < 0) { caller.isAnonymous(); }";
+    array_last_index_of_cut_off_by_the_interrupt => EQUAL_4M_IN_AN_ARRAY, "if (v.lastIndexOf(a) < 0) { caller.isAnonymous(); }";
+    map_has_cut_off_by_the_interrupt => EQUAL_4M_MAP, "if (!m.has(a)) { caller.isAnonymous(); }";
+    map_get_cut_off_by_the_interrupt => EQUAL_4M_MAP, "if (m.get(a) === undefined) { caller.isAnonymous(); }";
+    set_has_cut_off_by_the_interrupt => EQUAL_4M_MAP, "if (!s.has(a)) { caller.isAnonymous(); }";
+    array_like_includes_cut_off_by_the_interrupt => EQUAL_4M_IN_AN_ARRAY, "if (!Array.prototype.includes.call({ length: 4, 3: b }, a)) { caller.isAnonymous(); }";
+    array_like_index_of_cut_off_by_the_interrupt => EQUAL_4M_IN_AN_ARRAY, "if (Array.prototype.indexOf.call({ length: 4, 3: b }, a) < 0) { caller.isAnonymous(); }";
+    array_like_last_index_of_cut_off_by_the_interrupt => EQUAL_4M_IN_AN_ARRAY, "if (Array.prototype.lastIndexOf.call({ length: 4, 3: b }, a) < 0) { caller.isAnonymous(); }";
+    default_sort_cut_off_by_the_interrupt => EQUAL_4M, "if ([a, b].sort()[0] !== a) { caller.isAnonymous(); }";
+    wide_strict_equal_cut_off_by_the_interrupt => EQUAL_4M_WIDE, "if (a === b) { g = 1; } else { caller.isAnonymous(); }";
+    rope_strict_equal_cut_off_by_the_interrupt => EQUAL_ROPES, "if (a === b) { g = 1; } else { caller.isAnonymous(); }";
+    rope_greater_than_cut_off_by_the_interrupt => EQUAL_ROPES, "if (a > b) { caller.isAnonymous(); }";
 }
 
 /// A comparison nobody cut off answers as it always did: equal, and different only at the last character, over every

@@ -214,10 +214,13 @@ const STACK_LIMIT_DETAIL: &str = "script stack limit exceeded";
 /// still needs a host with no fuel to bring its own wall-clock bound. `max_ticks` is at most
 /// `MAX_INTERRUPT_TICKS`; an embedder lowers it through `RESTACT_JS_MAX_TICKS` (see `tick_cap`).
 /// A stack overflow or a refused allocation is handled the same way without a trip: the engine remembers it
-/// (`stack_overflowed`, `heap_refused`) and the handler stops the script at each poll. After a refusal the engine
-/// ends the call itself (at every poll, when a native call returns and at the entry of a catch or finally clause), so
-/// those calls are not counted; after an overflow the handler counts them toward the backstop, since the overflow
-/// error alone stops nothing a builtin swallows. `run_mode` reports `memory-limit` instead of `cpu-budget`.
+/// (`stack_overflowed`, `heap_refused`) and the handler stops the script at each poll. The engine sets `heap_refused` too
+/// when the handler cuts off a long string comparison, which cannot return an exception, so that flag also reads true after
+/// that trip. After a refusal or a compare stop the engine ends the call itself (at every poll, when a native call returns and at
+/// the entry of a catch or finally clause), so those calls are not counted toward the 8-call backstop; after an overflow the
+/// handler counts them, since the overflow error alone stops nothing a builtin swallows. `run_mode` reports `memory-limit`
+/// instead of `cpu-budget` for a refusal, and `cpu-budget` for a trip whatever else the engine flagged. The host imports
+/// check the engine's flags too (`live`), and the answer checks them and the trip, since a callback can return a value after a stop.
 fn new_runtime(max_ticks: u32, heap: usize) -> Result<(Runtime, Rc<Cell<bool>>, heap::Record), InvocationError> {
     // The counting allocator owns the heap cap (< the host's 32 MiB memory limiter, so this one
     // bites) and records a refusal; `set_memory_limit` would refuse first and leave no record.
@@ -280,7 +283,8 @@ extern "C" {
     /// Defined by the vendored QuickJS (ADR-0182), declared in no header: whether this runtime ever raised its
     /// stack overflow. Only the engine sets it, so a script cannot, and a swallowing builtin cannot clear it.
     fn JS_HasStackOverflowed(rt: *mut rquickjs::qjs::JSRuntime) -> bool;
-    /// The same for a refused allocation: set where the engine meets the refusal, whether or not it reports it.
+    /// The same for a refused allocation: set where the engine meets the refusal, whether or not it reports it, and where
+    /// the handler stops a long string comparison.
     fn JS_HasHeapRefused(rt: *mut rquickjs::qjs::JSRuntime) -> bool;
 }
 
@@ -291,17 +295,60 @@ thread_local! {
     static ENGINE: Cell<*mut rquickjs::qjs::JSRuntime> = const { Cell::new(std::ptr::null_mut()) };
 }
 
-/// Whether the engine is stopping the script: it raised its stack overflow or met a refused allocation.
+/// Whether the engine is stopping the script: it raised its stack overflow, met a refused allocation or stopped a long
+/// string comparison for the handler.
 fn stopping_in_engine() -> bool {
+    stack_overflowed_in_engine() || heap_refused_in_engine()
+}
+
+/// Whether the engine's heap-refused flag is set in the registered runtime, which a refused allocation and a compare stop both set.
+fn heap_refused_in_engine() -> bool {
     let rt = ENGINE.with(|e| e.get());
-    // SAFETY: a non-null pointer is the runtime that owns the calling handler, alive until `EngineGuard` clears it.
-    !rt.is_null() && unsafe { JS_HasStackOverflowed(rt) || JS_HasHeapRefused(rt) }
+    // SAFETY: as in `stack_overflowed_in_engine`.
+    !rt.is_null() && unsafe { JS_HasHeapRefused(rt) }
+}
+
+/// The answer a stopped call ends with, from the stops in the order `run_mode` reports them: a trip, then a stack overflow,
+/// then a refusal. Nothing the script computed after the stop is read, so the text is fixed.
+fn stop_answer(tripped: bool, overflowed: bool, refused: Option<heap::Cause>) -> Option<InvocationError> {
+    if tripped {
+        return Some(cpu_budget());
+    }
+    if overflowed {
+        return Some(stack_limit());
+    }
+    refused.map(|cause| {
+        err(
+            "memory-limit",
+            match cause {
+                heap::Cause::Cap => "script heap limit exceeded",
+                heap::Cause::Backing => "memory limit exceeded",
+            },
+        )
+    })
+}
+
+/// The stop the engine itself raised in the call in progress (not the handler's trip: a script that swallows a trip runs on,
+/// and the clock and the backstop end it), read from its flags.
+fn engine_stop() -> Option<InvocationError> {
+    stop_answer(false, stack_overflowed_in_engine(), heap_refused_in_engine().then_some(heap::Cause::Cap))
+}
+
+/// Called by every host import after it has converted its arguments and before it acts. Converting an argument runs script
+/// (a `toJSON`, a getter), and a callback that returns after the engine stopped the call (a compare it cut off, a refusal an
+/// opcode ignored) hands back a value the script never computed. The import then neither calls the host nor reaches an effect
+/// (a log line, an event), and raises the stop's own error; the call ends with its fixed text (`run_mode`).
+fn live(ctx: &Ctx) -> rquickjs::Result<()> {
+    match engine_stop() {
+        Some(e) => Err(throw(ctx, &e.code, &e.message)),
+        None => Ok(()),
+    }
 }
 
 /// Whether the engine raised its stack overflow in the registered runtime.
 fn stack_overflowed_in_engine() -> bool {
     let rt = ENGINE.with(|e| e.get());
-    // SAFETY: as in `stopping_in_engine`.
+    // SAFETY: a non-null pointer is the runtime that owns the calling handler, alive until `EngineGuard` clears it.
     !rt.is_null() && unsafe { JS_HasStackOverflowed(rt) }
 }
 
@@ -334,8 +381,9 @@ fn stack_overflowed(ctx: &Ctx) -> bool {
     unsafe { JS_HasStackOverflowed(rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr())) }
 }
 
-/// Whether the engine met a refused allocation in this runtime during the call. The record the counting allocator keeps
-/// says why; this is the engine's own flag, which also covers a refusal the engine ignored.
+/// Whether the engine met a refused allocation in this runtime during the call, or stopped a long string comparison for the
+/// handler. The record the counting allocator keeps says why; this is the engine's own flag, which also covers a refusal the
+/// engine ignored.
 fn heap_refused(ctx: &Ctx) -> bool {
     // SAFETY: `ctx` is a live context of the runtime.
     unsafe { JS_HasHeapRefused(rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr())) }
@@ -681,7 +729,11 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     let g = ctx.globals();
 
     // log(msg) and console.log(msg) → host.log.
-    let log_fn = Function::new(ctx.clone(), |msg: String| log(LogLevel::Info, &msg))?;
+    let log_fn = Function::new(ctx.clone(), |ctx: Ctx, msg: String| -> rquickjs::Result<()> {
+        live(&ctx)?;
+        log(LogLevel::Info, &msg);
+        Ok(())
+    })?;
     g.set("log", log_fn.clone())?;
     let console = Object::new(ctx.clone())?;
     console.set("log", log_fn)?;
@@ -691,6 +743,7 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     let compose_fn = Function::new(
         ctx.clone(),
         |ctx: Ctx, verb: String, input: Opt<String>| -> rquickjs::Result<String> {
+            live(&ctx)?;
             let body = input.0.unwrap_or_default();
             match compose::invoke(&verb, body.as_bytes()) {
                 Ok(out) => Ok(String::from_utf8_lossy(&out).into_owned()),
@@ -705,6 +758,7 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     let publish_fn = Function::new(
         ctx.clone(),
         |ctx: Ctx, topic: String, name: String, data: Opt<String>| -> rquickjs::Result<()> {
+            live(&ctx)?;
             match event::publish(&topic, &name, &data.0.unwrap_or_default()) {
                 Ok(()) => Ok(()),
                 Err(e) => Err(throw(&ctx, &e.code, &e.message)),
@@ -736,10 +790,17 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
             }
         })?,
     )?;
-    obj.set("get", Function::new(ctx.clone(), |ctx: Ctx<'js>, key: String| opt_pv_to_js(&ctx, object::get(&key)))?)?;
+    obj.set(
+        "get",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, key: String| -> rquickjs::Result<Value<'js>> {
+            live(&ctx)?;
+            opt_pv_to_js(&ctx, object::get(&key))
+        })?,
+    )?;
     obj.set(
         "getAt",
-        Function::new(ctx.clone(), |ctx: Ctx<'js>, path: String, key: String| {
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, path: String, key: String| -> rquickjs::Result<Value<'js>> {
+            live(&ctx)?;
             opt_pv_to_js(&ctx, object::get_at(&path, &key))
         })?,
     )?;
@@ -752,6 +813,7 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     obj.set(
         "getBytesAt",
         Function::new(ctx.clone(), |ctx: Ctx<'js>, path: String| -> rquickjs::Result<Value<'js>> {
+            live(&ctx)?;
             binary_to_js(&ctx, object::get_bytes_at(&path))
         })?,
     )?;
@@ -759,6 +821,7 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
         "set",
         Function::new(ctx.clone(), |ctx: Ctx<'js>, key: String, val: Value<'js>| -> rquickjs::Result<()> {
             let val = js_to_pv(&ctx, val)?;
+            live(&ctx)?;
             object::set(&key, &val).map_err(|e| throw(&ctx, &e.code, &e.message))
         })?,
     )?;
@@ -767,12 +830,14 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     obj.set(
         "remove",
         Function::new(ctx.clone(), |ctx: Ctx, key: String| -> rquickjs::Result<()> {
+            live(&ctx)?;
             object::remove(&key).map_err(|e| throw(&ctx, &e.code, &e.message))
         })?,
     )?;
     obj.set(
         "removeAt",
         Function::new(ctx.clone(), |ctx: Ctx, path: String, key: String| -> rquickjs::Result<()> {
+            live(&ctx)?;
             object::remove_at(&path, &key).map_err(|e| throw(&ctx, &e.code, &e.message))
         })?,
     )?;
@@ -781,12 +846,14 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     obj.set(
         "setSubject",
         Function::new(ctx.clone(), |ctx: Ctx, key: String| -> rquickjs::Result<()> {
+            live(&ctx)?;
             object::set_subject(&key).map_err(|e| throw(&ctx, &e.code, &e.message))
         })?,
     )?;
     obj.set(
         "setSubjectAt",
         Function::new(ctx.clone(), |ctx: Ctx, path: String, key: String| -> rquickjs::Result<()> {
+            live(&ctx)?;
             object::set_subject_at(&path, &key).map_err(|e| throw(&ctx, &e.code, &e.message))
         })?,
     )?;
@@ -798,6 +865,7 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
             ctx.clone(),
             |ctx: Ctx<'js>, path: String, key: String, val: Value<'js>| -> rquickjs::Result<()> {
                 let val = js_to_pv(&ctx, val)?;
+                live(&ctx)?;
                 object::set_at(&path, &key, &val).map_err(|e| throw(&ctx, &e.code, &e.message))
             },
         )?,
@@ -827,6 +895,7 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
                     Some(v) => js_to_expected(&ctx, v)?,
                     None => None,
                 };
+                live(&ctx)?;
                 object::set_at_if(&path, &key, &val, expected.as_ref())
                     .map_err(|e| throw(&ctx, &e.code, &e.message))
             },
@@ -850,8 +919,9 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     // A pure read, so `function` verbs may call it (view verbs are the point).
     obj.set(
         "query",
-        Function::new(ctx.clone(), |opts: Opt<Object>| -> rquickjs::Result<JsQueryPage> {
+        Function::new(ctx.clone(), |ctx: Ctx, opts: Opt<Object>| -> rquickjs::Result<JsQueryPage> {
             let (prefix, order_by, descending, predicate, limit, cursor) = query_opts(opts)?;
+            live(&ctx)?;
             let pred = predicate.as_ref().map(|(k, v)| (k.as_str(), v.as_str()));
             Ok(JsQueryPage(object::query(
                 &prefix,
@@ -866,7 +936,10 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     obj.set("shape", Function::new(ctx.clone(), || JsShape(object::shape()))?)?;
     obj.set(
         "shapeAt",
-        Function::new(ctx.clone(), |path: String| JsShape(object::shape_at(&path)))?,
+        Function::new(ctx.clone(), |ctx: Ctx, path: String| -> rquickjs::Result<JsShape> {
+            live(&ctx)?;
+            Ok(JsShape(object::shape_at(&path)))
+        })?,
     )?;
     g.set("obj", obj)?;
 
@@ -894,6 +967,7 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
             ctx.clone(),
             |ctx: Ctx<'js>, req: Object<'js>| -> rquickjs::Result<JsCompletion> {
                 let request = read_completion_request(&ctx, &req)?;
+                live(&ctx)?;
                 match llm::complete(&request) {
                     Ok(resp) => Ok(JsCompletion(resp)),
                     Err(e) => Err(throw(&ctx, &e.code, &e.message)),
@@ -929,7 +1003,13 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
             identity::groups().into_js(&ctx)
         })?,
     )?;
-    caller.set("claim", Function::new(ctx.clone(), |name: String| identity::claim(&name))?)?;
+    caller.set(
+        "claim",
+        Function::new(ctx.clone(), |ctx: Ctx, name: String| -> rquickjs::Result<Option<String>> {
+            live(&ctx)?;
+            Ok(identity::claim(&name))
+        })?,
+    )?;
     // invoker() (ADR-0084): UNLIKE every other `caller.*` binding above, this
     // one is NOT ambient — the host returns null unless THIS verb was deployed
     // with the `?invoker=1` grant. No JS-side gating needed: the host enforces
@@ -955,6 +1035,7 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     request_obj.set(
         "header",
         Function::new(ctx.clone(), |ctx: Ctx<'js>, name: String| -> rquickjs::Result<Value<'js>> {
+            live(&ctx)?;
             match request::header(&name) {
                 Ok(Some(v)) => v.into_js(&ctx),
                 Ok(None) => Ok(Value::new_null(ctx.clone())),
@@ -969,18 +1050,21 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
         Function::new(ctx.clone(), |ctx: Ctx<'js>, status: Value<'js>| -> rquickjs::Result<()> {
             // The same integer-in-range rule as a returned `status`; the host's table decides the rest.
             let status = status.as_number().and_then(status_u16).ok_or_else(|| rquickjs::Error::new_from_js("value", "u16"))?;
+            live(&ctx)?;
             response::set_status(status).map_err(|e| throw(&ctx, &e.code, &e.message))
         })?,
     )?;
     response_obj.set(
         "setHeader",
         Function::new(ctx.clone(), |ctx: Ctx, name: String, value: String| -> rquickjs::Result<()> {
+            live(&ctx)?;
             response::set_header(&name, &value).map_err(|e| throw(&ctx, &e.code, &e.message))
         })?,
     )?;
     response_obj.set(
         "setContentType",
         Function::new(ctx.clone(), |ctx: Ctx, value: String| -> rquickjs::Result<()> {
+            live(&ctx)?;
             response::set_content_type(&value).map_err(|e| throw(&ctx, &e.code, &e.message))
         })?,
     )?;
@@ -1254,7 +1338,15 @@ fn run_mode(script: &[u8], input: &[u8], max_ticks: u32, heap: usize, http: bool
                     ctx.globals().get("invoke").map_err(|_| err("invalid-input", missing))?
                 }
             };
-            match entry.call::<_, Value>((input,)).catch(&ctx) {
+            let called = entry.call::<_, Value>((input,)).catch(&ctx);
+            // A return after a stop is not the script's own: neither the status and headers of a handle nor the bytes of an
+            // answer are read from it.
+            if called.is_ok() {
+                if let Some(stop) = stop_answer(tripped.get(), stack_overflowed_in_engine(), heap_refused_in_engine().then_some(heap::Cause::Cap)) {
+                    return Err(stop);
+                }
+            }
+            match called {
                 Ok(ret) if handle.is_some() => apply_handle_return(&ctx, ret),
                 Ok(ret) => value_to_bytes(&ctx, ret),
                 // An UNCAUGHT host-capability error surfaces with its original code
@@ -1268,28 +1360,14 @@ fn run_mode(script: &[u8], input: &[u8], max_ticks: u32, heap: usize, http: bool
         })();
         (result, stack_overflowed(&ctx), heap_refused(&ctx))
     });
-    // One check for every path above: a trip wins over whatever the aborted script produced,
-    // a stack overflow included (a script that overflowed after the trip was cut off for CPU).
-    if tripped.get() {
-        return Err(cpu_budget());
-    }
-    // An overflow ends the call whatever the script returned or threw afterwards: it is the
-    // engine's flag, never the error's text or class, that decides, so a guest's own `RangeError`
-    // with the same words stays ordinary. It also wins over a heap refusal the script caught earlier.
-    if overflowed {
-        return Err(stack_limit());
-    }
-    // A refused allocation ends the call whatever the script returned or threw (ADR-0179): the engine stops the script
-    // at the refusal, so what follows is never the script's own, and a value or tag it produced before is not read.
-    // The text is fixed. The allocator's record names the cause; the engine's flag covers a refusal it ignored.
-    match refused.get().or(engine_refused.then_some(heap::Cause::Cap)) {
-        Some(cause) => Err(err(
-            "memory-limit",
-            match cause {
-                heap::Cause::Cap => "script heap limit exceeded",
-                heap::Cause::Backing => "memory limit exceeded",
-            },
-        )),
+    // One check for every path above, in this order (`stop_answer`). A trip wins over whatever the aborted script produced, a
+    // stack overflow included. An overflow ends the call whatever the script returned or threw afterwards: it is the engine's
+    // flag, never the error's text or class, that decides, so a guest's own `RangeError` with the same words stays ordinary, and
+    // it wins over a heap refusal the script caught earlier. A refused allocation (ADR-0179) ends the call too: the engine
+    // stops the script at the refusal, so what follows is never the script's own, and a value or tag it produced before is not
+    // read. The allocator's record names the cause; the engine's flag covers a refusal it ignored and a compare stop.
+    match stop_answer(tripped.get(), overflowed, refused.get().or(engine_refused.then_some(heap::Cause::Cap))) {
+        Some(stop) => Err(stop),
         None => result,
     }
 }
