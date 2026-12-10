@@ -5,7 +5,7 @@
 
 use super::qjs_fork_fix_tests::case_with_stack;
 
-/// `rope(head, tail)` joins with `+`, `flat(head, tail)` with concat(), which never builds a rope.
+/// `rope(head, tail)` joins with `+`, `flat(head, tail)` with concat(), which builds a flat string when both operands have the same width.
 const HELPERS: &str = r##"
 function rope(head, tail) { return head + tail; }
 function flat(head, tail) { return head.concat(tail); }

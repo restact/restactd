@@ -15,7 +15,7 @@ so a rope went through a Number (losing digits past 2^53, or becoming Infinity) 
 js_eq_slow gets the string-and-string branch that bellard/quickjs has, and js_relational_slow tests tag_is_string in
 its four places. Strict equality, Map and Set keys and the string methods were already right.
 
-Upstream: https://github.com/bellard/quickjs/commit/156d981afeb07d7520ad75685e15b8dabd95f35a
+Upstream: none yet in quickjs-ng; js_eq_slow's branch is the one in https://github.com/bellard/quickjs/commit/156d981afeb07d7520ad75685e15b8dabd95f35a, and the js_relational_slow hunk is ported by hand over 0010
 License: MIT
 ---
  quickjs.c | 13 +++++++++----

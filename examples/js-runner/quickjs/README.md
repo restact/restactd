@@ -50,7 +50,7 @@ part is reduced to what is left, and says so in its header.
 | 0037, 0038, 0043, 0050-0053, 0060-0074, 0086-0093 | Fork fixes for memory-limit and parser failures. | Carried (0038 and 0060 rebased by hand). |
 | 0039 | Throw out of memory when a bytecode atom cannot be allocated. | Ours; in neither quickjs-ng nor the fork. |
 | 0101 | Free the value `drop()` skips from a built-in iterator. | Ours; upstream leaks it. |
-| 0105 | Compare a rope with a flat string under `==`, and a rope with a BigInt under `<`, `<=`, `>`, `>=`. | bellard/quickjs has both pieces (`156d981`); quickjs-ng's port of ropes (#1324) left them out. |
+| 0105 | Compare a rope with a flat string under `==`, and a rope with a BigInt under `<`, `<=`, `>`, `>=`. | bellard/quickjs has both pieces (`156d981`); quickjs-ng's port of ropes (quickjs-ng#1324) left them out. |
 
 0065 fails a compile that leaves any exception pending, not only an uncatchable one, so a compile that left a plain value pending cannot succeed. An exception an embedder left pending on entry fails the compile too, which is the safe side; upstream's `api-test.c` leaves one once, and `tests/upstream-overrides/0003-raw-context-takes-its-pending-exception.patch` takes it first.
 Numbers are final at merge, and gaps stay. 0095 (restactd#1578) is not in the series.
