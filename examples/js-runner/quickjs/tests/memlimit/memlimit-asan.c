@@ -1998,8 +1998,8 @@ static int interrupt_on_nth_call(JSContext *ctx, void *opaque)
 
 /* A rope rebalance the handler stops partway: the pass frees what it built and the concatenation answers the uncatchable error,
  * so no handler runs, the operands keep their references (ASan sees a leak or a double free) and the rope the script held before
- * is intact. The rope doubles itself 16 times (65,536 leaves seen through 16 nodes), so the rebalance the 61st level starts visits
- * every leaf and polls many times; the cell stops it at each of the first calls. */
+ * is intact. The rope doubles itself 17 times (131,072 leaves seen through 17 nodes), so the rebalance the 61st level starts visits
+ * every leaf and polls some 25 times; the cell stops it at each of the first twenty calls. */
 static void rope_rebalance_stopped_by_the_handler_frees_what_it_built(void)
 {
     int stop;
@@ -2007,7 +2007,7 @@ static void rope_rebalance_stopped_by_the_handler_frees_what_it_built(void)
         struct stop_at s = { 0, stop };
         JSRuntime *rt = new_runtime();
         JSContext *ctx = JS_NewContext(rt);
-        JSValue ret = eval(ctx, "var m = 0, t = 'y'.repeat(600), u = t; for (var k = 0; k < 16; k++) u = u + u;");
+        JSValue ret = eval(ctx, "var m = 0, t = 'y'.repeat(600), u = t; for (var k = 0; k < 17; k++) u = u + u;");
         assert(!JS_IsException(ret));
         JS_FreeValue(ctx, ret);
         JS_SetInterruptHandler(rt, interrupt_on_nth_call, &s);
@@ -2021,7 +2021,7 @@ static void rope_rebalance_stopped_by_the_handler_frees_what_it_built(void)
         ret = eval(ctx, "m");
         assert(!JS_IsException(ret) && JS_VALUE_GET_TAG(ret) == JS_TAG_INT && JS_VALUE_GET_INT(ret) == 0);
         JS_FreeValue(ctx, ret);
-        ret = eval(ctx, "if ((u + t).length !== u.length + 600 || u.length < 65536 * 600) throw new Error('bad rope'); u.charAt(u.length - 1);");
+        ret = eval(ctx, "if ((u + t).length !== u.length + 600 || u.length < 131072 * 600) throw new Error('bad rope'); u.charAt(u.length - 1);");
         assert(!JS_IsException(ret));
         JS_FreeValue(ctx, ret);
         JS_FreeContext(ctx);

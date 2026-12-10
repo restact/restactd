@@ -1588,6 +1588,7 @@ static inline void js_debit_fixed_units(JSContext *ctx, int64_t units);
 #define JS_POLL_UNITS_CONCAT_BUILD   2 /* a flat string built, beside the characters it copies: a + b of two one-character strings costs 950 fuel beyond a, with a wide one 927, 'a' + b 1,025, a + null 1,106 */
 #define JS_POLL_FUEL_CONCAT_COPY     1 /* and a byte of the flat string, charged after the copy in whole fixed units, so under it: 1.0 fuel a byte over 1,000 to 8,000 characters, wide or not */
 #define JS_POLL_FUEL_CONCAT_WIDEN   15 /* and a character of an 8-bit operand that copy_str16 widens into a wide result, beside its two bytes: 17.0 fuel a character in all (1,000 to 8,000 characters + one wide, 8,192 + 512 wide, a wide string + 10 to 512 characters, 100,000 + a rope's wide leaf) */
+#define JS_POLL_UNITS_REBALANCE_LEAF 2 /* a leaf the rope rebalance visits, with the nodes it builds for it: 923 fuel measured over 4,096 to 131,072 leaves (972 at 1,024, 1,128 at 256) */
 #define JS_POLL_UNITS_CONCAT_INT     1 /* an integer made a string first: k + '' costs 1,009 fuel beyond k, and k + a string of 10,000 characters 1,573, of which the rope is 854 at the least. An empty operand, null, a boolean or undefined builds nothing (a + '' costs 290, null + '' 446) and is charged nothing */
 #define JS_POLL_FUEL_COPY          1 /* bulk work: a byte moved, filled or zeroed by memmove, memset or calloc (fuel) */
 #define JS_POLL_FUEL_FLATTEN_WIDE  36 /* a character of a rope that flattens to wide text: 16 when every leaf is wide, 36 when one is 8-bit and widened */
@@ -6000,6 +6001,7 @@ static int js_string_rope_compare(JSContext *ctx, JSValueConst op1,
 /* forward declaration */
 static int string_buffer_concat_value(StringBuffer *s, JSValueConst v);
 static JSValue js_rebalance_string_rope(JSContext *ctx, JSValueConst rope);
+static void JS_ThrowInterrupted(JSContext *ctx);
 
 /* op1 and op2 must be strings or string ropes */
 static JSValue js_new_string_rope(JSContext *ctx, JSValue op1, JSValue op2)
@@ -6128,6 +6130,14 @@ static int js_rebalance_string_rope_rec(JSContext *ctx, JSValue *buckets,
             i++;
         }
         buckets[i] = a;
+        /* A rope that shares nodes (u + u) has far more leaves than nodes, and each visit builds nodes, so the pass is charged
+           per leaf and polls. A stop fails it as a refused allocation does: the caller frees the buckets, and the uncatchable
+           error passes out of the concatenation. */
+        js_debit_fixed_units(ctx, JS_POLL_UNITS_REBALANCE_LEAF);
+        if (unlikely(ctx->interrupt_counter <= 0) && js_poll_leaf(ctx)) {
+            JS_ThrowInterrupted(ctx);
+            return -1;
+        }
     } else {
         JSStringRope *r = JS_VALUE_GET_STRING_ROPE(val);
         if (js_rebalance_string_rope_rec(ctx, buckets, r->left))
