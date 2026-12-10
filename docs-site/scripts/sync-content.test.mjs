@@ -145,6 +145,7 @@ test('CLI: writes pages with frontmatter, converted body, wipes stale output, ke
   const page = fs.readFileSync(path.join(out, 'start/intro.md'), 'utf8');
   assert.match(page, /^---\ntitle: "Intro page"\n/);
   assert.match(page, /description: "Intro uses the guide, reads lib/);
+  assert.ok(page.includes(`editUrl: "${REPO}/edit/main/docs/intro.md"\n`));
   assert.match(page, /sidebar:\n {2}label: "Intro"\n {2}order: 1\n/);
   assert.match(page, /\(\/restactd\/guides\/guide\/#setup\)/);
   assert.match(page, new RegExp(`\\(${REPO}/blob/main/host/src/lib\\.rs\\)`));

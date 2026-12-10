@@ -326,8 +326,11 @@ export function readManifest(file) {
   return m;
 }
 
-function frontmatter({ title, description }, entry) {
-  return `---\ntitle: ${JSON.stringify(title)}\ndescription: ${JSON.stringify(description)}\nsidebar:\n  label: ${JSON.stringify(entry.label)}\n  order: ${Number(entry.order ?? 0)}\n---\n`;
+/* `editUrl` points the page's "Edit page" link at the docs/ source it was copied from, not the
+   generated copy; a generated page has no source to edit, so it gets `false`. */
+function frontmatter({ title, description }, entry, repoUrl, editable = true) {
+  const editUrl = editable ? JSON.stringify(`${repoUrl.replace(/\/+$/, '')}/edit/main/${entry.src}`) : 'false';
+  return `---\ntitle: ${JSON.stringify(title)}\ndescription: ${JSON.stringify(description)}\neditUrl: ${editUrl}\nsidebar:\n  label: ${JSON.stringify(entry.label)}\n  order: ${Number(entry.order ?? 0)}\n---\n`;
 }
 
 const VIEW_RANK = (k) => (k === 'SystemContext' ? 0 : k === 'Containers' ? 1 : k === 'HostComponents' ? 2 : k === 'BridgeComponents' || k === 'ClientCoreComponents' ? 4 : k === 'DockerDeployment' ? 5 : 3);
@@ -373,14 +376,14 @@ export function sync({ root, manifest, out, publicDir = path.join(root, 'docs-si
   for (const entry of manifest) {
     try {
       if (entry.src === GENERATED_C4) {
-        const fm = frontmatter({ title: entry.label, description: 'Every generated C4 view of restactd.' }, entry);
+        const fm = frontmatter({ title: entry.label, description: 'Every generated C4 view of restactd.' }, entry, repoUrl, false);
         outputs.push([entry.slug, `${fm}${allViewsBody(c4Dir, c4Missing)}`]);
         continue;
       }
       const file = path.join(root, entry.src);
       if (!fs.existsSync(file)) {
         if (!allowMissing) throw new Error(`${entry.src}: source file not found`);
-        outputs.push([entry.slug, `${frontmatter({ title: entry.label, description: '' }, entry)}This page is a stub: ${entry.src} has not been written yet.\n`]);
+        outputs.push([entry.slug, `${frontmatter({ title: entry.label, description: '' }, entry, repoUrl, false)}This page is a stub: ${entry.src} has not been written yet.\n`]);
         continue;
       }
       let md = stripOmitted(fs.readFileSync(file, 'utf8'), entry.src);
@@ -391,7 +394,7 @@ export function sync({ root, manifest, out, publicDir = path.join(root, 'docs-si
       const img = rewriteImages(b, { srcPath: entry.src, base, root });
       img.assets.forEach((a) => assets.add(a));
       b = embedC4(img.md, c4Dir, c4Missing);
-      outputs.push([entry.slug, `${frontmatter(fmv, entry)}${b.replace(/^\n+/, '')}`]);
+      outputs.push([entry.slug, `${frontmatter(fmv, entry, repoUrl)}${b.replace(/^\n+/, '')}`]);
     } catch (e) {
       errors.push(e.message);
     }

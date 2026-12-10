@@ -145,7 +145,9 @@ export default defineConfig({
       },
       lastUpdated: false,
       credits: false,
-      /* No editLink: the repository is private, so an "Edit page" link would 404 for readers. */
+      /* Pages are copied from docs/ and carry their own `editUrl` (scripts/sync-content.mjs). This base
+         covers the hand-written pages under docs-site/src/content/docs; the 404 opts out. */
+      editLink: { baseUrl: 'https://github.com/restact/restactd/edit/main/docs-site/' },
       customCss: [
         '@fontsource-variable/space-grotesk',
         // The header wordmark and its label, in restact-site's face.
