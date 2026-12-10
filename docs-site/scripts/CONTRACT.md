@@ -196,5 +196,5 @@ by markup (`<strong>ADR</strong>-0071`) is not seen, because the scan does not s
 `check-public-leaks.mjs` and `check-site-build.mjs --dist docs-site/dist --manifest docs-site/content.manifest.json
 --build-log docs-site/build.log --repo-root .` (every manifest slug served, `architecture/c4-all-views` always, no
 `[ERROR]` or unknown route-collision line in the log, no page rendered below 20% of its source length, `llms.txt` with a `# restactd` heading, and `llms-full.txt` and
-`llms-small.txt` present). With `--repo-root`, every synced page's "Edit page" link is `${REPO_URL}/edit/${REPO_BRANCH}/<src>` to a file that exists, the generated page has none, the home page links `docs-site/src/content/docs/index.mdx`, and no other page links an edit into `docs-site/src/content/docs/`.
+`llms-small.txt` present). With `--repo-root`, every synced page's "Edit page" link is `${REPO_URL}/edit/${REPO_BRANCH}/<src>` to a file that exists, the generated page has none, and the home page links `docs-site/src/content/docs/index.mdx`. With or without it, no other page links an edit into `docs-site/src/content/docs/`.
 `contrast.mjs` measures the theme's colour pairs (`pnpm contrast`, `--check` fails under a floor); it is a tool, not a gate.

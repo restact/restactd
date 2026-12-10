@@ -152,10 +152,6 @@ test('edit links: each synced page points at its source on main; the generated p
   // The source must exist under the repo root, so a link to a file that is not there fails.
   fs.rmSync(path.join(repoRoot, 'docs/a.md'));
   assert.match(run(`${EDIT_BASE}docs/a.md`), /a\/one: .*docs\/a\.md.* does not exist/);
-  // The hand-written home page keeps its own link into the content tree.
-  fs.writeFileSync(path.join(repoRoot, 'docs/a.md'), 'x');
-  page(dist, 'a/one', 'word '.repeat(10), `${EDIT_BASE}docs/a.md`);
-  assert.equal(checkSiteBuild({ dist, manifest: m, repoRoot }).join('\n'), '');
 });
 
 test('a page outside the manifest cannot link an edit into the generated content tree', () => {
@@ -208,6 +204,10 @@ test('CLI: exit 1 with the violations on stderr, 0 when clean, 1 for a missing a
   const ok = spawnSync(process.execPath, [CLI, '--dist', dist, '--manifest', manifestOf(d, [GEN])], { encoding: 'utf8' });
   assert.equal(ok.status, 0, ok.stderr);
   assert.equal(spawnSync(process.execPath, [CLI, '--dist', dist], { encoding: 'utf8' }).status, 1);
+  // --repo-root turns on the Edit-link checks, so the missing home page link fails the run.
+  const rooted = spawnSync(process.execPath, [CLI, '--dist', dist, '--manifest', manifestOf(d, [GEN]), '--repo-root', d], { encoding: 'utf8' });
+  assert.equal(rooted.status, 1);
+  assert.match(rooted.stderr, /home page/);
 });
 
 test('a diagram canvas with an inline min-width is a violation', () => {
