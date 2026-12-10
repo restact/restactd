@@ -55,6 +55,10 @@ wall-clock bound for them.
   runner that fails the canary is not this build.
 - **The runner's sha256 changes with each change to the patch series.** An embedder that pins the runner by
   hash re-pins it, and checks the canary against the new build.
+- **An uncatchable error is never turned into a value.** A tick-cap trip, a stack overflow and a script-built `InternalError` pass through
+  every builtin that catches an error (ADR-0179 D9), so a script never runs after one; the call ends with the matching code.
+- **A stopped call ends with its own code.** After a trip, a stack overflow or a refused allocation no host import acts on a script value:
+  every host import that takes an argument checks the stop after converting it, and the answer is read only when none was raised.
 - restactd keeps running a deployed JS verb on the runner it was deployed with (ADR-0172 D5), so the polling patches need
   no action; redeploying a verb moves it to the new runner, which the keyed hash needs.
 
@@ -66,7 +70,7 @@ the runner does around that import is part of its interface.
 - Every interrupt-handler call reads `monotonic-clock.now`, the one that follows a stack overflow included. The
   reads a script makes itself through `performance.now()` only add read points.
 - A trap in that import ends the instance wherever the read happens: in script callbacks a builtin makes, in
-  `Error.prepareStackTrace` and `Error.stackTraceLimit` hooks, after a swallowed tick-cap trip, after the heap cap
+  `Error.prepareStackTrace` and `Error.stackTraceLimit` hooks, at the poll that trips the tick cap, after the heap cap
   refused an allocation, and after a stack overflow.
 - Script cannot catch it, run on after it, or call back into the instance.
 - An embedder whose import suspends (JSPI) and then throws should get the same end: the runner has no
@@ -199,8 +203,8 @@ unchanged `[0x52 0x41] [mode] [u32 LE script length] [script] [input]`.
 - A refusal the engine ignores, such as an optional table resize near the cap, ends the call the same way, so a call whose
   script never failed can answer `507` once its heap is within a few allocations of the cap.
 - A script's own `throw new InternalError()` is uncatchable too: its `catch`, `finally` and disposal are skipped, and the call
-  ends `422` when it propagates. A builtin that takes any exception, such as a `Promise` executor, can absorb it; only a heap
-  refusal turns a returned value into `507`.
+  ends `422` wherever it is raised, inside a `Promise` executor or a disposal included. Only a heap refusal turns a returned
+  value into `507`.
 - Any other option bit, or an unknown mode, is a malformed frame. Pin the runner build you encode against.
 - restactd sends no cap. Its memory limiter binds a verb below 160 MiB, and the runner's declared maximum (next
   section) binds above it.
