@@ -168,6 +168,26 @@ pub(crate) fn check_produces_media(produces: &str, verb: &str) -> Result<(), Ref
     Ok(())
 }
 
+/// Only a function may answer with the presentation media type, by `produces` or any `http_produces` entry
+/// (restact#279). Shared by the deploy handler and the seed plan, which deploy without it.
+pub(crate) fn check_presentation_kind(kind: VerbKind, produces: Option<&str>, http_produces: &[String], verb: &str) -> Result<(), Refusal> {
+    if kind != VerbKind::Action {
+        return Ok(());
+    }
+    let ui = crate::discovery::is_presentation_type;
+    let param = if produces.is_some_and(ui) {
+        "produces"
+    } else if http_produces.iter().any(|t| ui(t)) {
+        "http_produces"
+    } else {
+        return Ok(());
+    };
+    Err(Refusal::invalid(
+        format!("{param} names {}, which only a function may answer with (kind=function)", crate::discovery::PRESENTATION_MEDIA_TYPE),
+        verb,
+    ))
+}
+
 /// Bound a decoded verb description; over the bound is refused, never truncated (the deployer's own text).
 pub(crate) fn check_description_len(description: &str, verb: &str) -> Result<(), Refusal> {
     if description.len() > MAX_DESCRIPTION_BYTES {
