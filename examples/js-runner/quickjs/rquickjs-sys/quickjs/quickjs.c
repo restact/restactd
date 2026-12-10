@@ -1586,7 +1586,8 @@ static inline void js_debit_fixed_units(JSContext *ctx, int64_t units);
 #define JS_POLL_UNITS_CONCAT_APPEND  1 /* a string + that appends the second operand in place at the end of an unshared string: (a + b) + b costs 668 fuel beyond a + b */
 #define JS_POLL_UNITS_CONCAT_ROPE    1 /* a rope node built, with locals and literals for operands: '' + s costs 727 fuel beyond s, s + s 731, s + 'b' of a string over 8,192 characters 769, 'a' + s 773, `${s}` 780 */
 #define JS_POLL_UNITS_CONCAT_BUILD   2 /* a flat string built, beside the characters it copies: a + b of two one-character strings costs 950 fuel beyond a, with a wide one 927, 'a' + b 1,025, a + null 1,106 */
-#define JS_POLL_FUEL_CONCAT_COPY     1 /* and a byte of the flat string, charged after the copy in whole fixed units, so under it: 1.0 fuel a byte over 1,000 to 8,000 characters, wide or not (a mixed-width copy costs far more) */
+#define JS_POLL_FUEL_CONCAT_COPY     1 /* and a byte of the flat string, charged after the copy in whole fixed units, so under it: 1.0 fuel a byte over 1,000 to 8,000 characters, wide or not */
+#define JS_POLL_FUEL_CONCAT_WIDEN   15 /* and a character of an 8-bit operand that copy_str16 widens into a wide result, beside its two bytes: 17.0 fuel a character in all (1,000 to 8,000 characters + one wide, 8,192 + 512 wide, a wide string + 10 to 512 characters, 100,000 + a rope's wide leaf) */
 #define JS_POLL_UNITS_CONCAT_INT     1 /* an integer made a string first: k + '' costs 1,009 fuel beyond k, and k + a string of 10,000 characters 1,573, of which the rope is 854 at the least. An empty operand, null, a boolean or undefined builds nothing (a + '' costs 290, null + '' 446) and is charged nothing */
 #define JS_POLL_FUEL_COPY          1 /* bulk work: a byte moved, filled or zeroed by memmove, memset or calloc (fuel) */
 #define JS_POLL_FUEL_FLATTEN_WIDE  36 /* a character of a rope that flattens to wide text: 16 when every leaf is wide, 36 when one is 8-bit and widened */
@@ -6282,13 +6283,19 @@ static inline __attribute__((always_inline)) JSValue JS_ConcatString2(JSContext 
         JS_FreeValue(ctx, op2);
         return op1;
     }
+    /* A first operand over the short limit reaches here beside a rope's short leaf. Its copy is one stretch of work a debit
+       cannot cut (17 fuel a character when it widens), so it is a rope node: the copy is then at most 8,704 characters. */
+    if (p1->len > JS_STRING_ROPE_SHORT2_LEN)
+        return js_concat_rope(ctx, op1, op2, charge);
     ret = JS_ConcatString1(ctx, p1, p2);
     if (charge) {
         js_debit_fixed_units(ctx, JS_POLL_UNITS_CONCAT_BUILD);
         if (likely(!JS_IsException(ret))) {
-            /* the copy is up to 8,192 characters, or the whole of a longer first operand beside a rope's short leaf */
-            p1 = JS_VALUE_GET_STRING(ret);
-            js_interrupt_debit(ctx, ((int64_t)p1->len << p1->is_wide_char) * JS_POLL_FUEL_CONCAT_COPY / JS_POLL_FUEL_PER_FIXED_UNIT);
+            JSString *q = JS_VALUE_GET_STRING(ret);
+            /* an 8-bit operand widened into a wide result is copied a character at a time, at 17 fuel: its two bytes are charged
+               with the result, the rest here */
+            int64_t widened = q->is_wide_char ? (p1->is_wide_char ? 0 : p1->len) + (p2->is_wide_char ? 0 : p2->len) : 0;
+            js_interrupt_debit(ctx, (((int64_t)q->len << q->is_wide_char) * JS_POLL_FUEL_CONCAT_COPY + widened * JS_POLL_FUEL_CONCAT_WIDEN) / JS_POLL_FUEL_PER_FIXED_UNIT);
         }
     }
     JS_FreeValue(ctx, op1);
