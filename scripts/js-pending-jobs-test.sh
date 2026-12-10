@@ -2,11 +2,11 @@
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
 . "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
-# Queued promise work in a JS verb (ADR-0024): invoke runs synchronously and the runner never runs the job queue, so a
-# continuation queued by a .then, an await or queueMicrotask would be dropped with its writes while the call answered
-# success. The call must end 422 script-error and the continuation's write must not land; a synchronous verb is
-# unchanged, and a write made before the return follows the same rule as a thrown error. In-process, under
-# RESTACT_ISOLATION=process, and under atomic-invocation (the writes of a failed call are discarded).
+# Queued promise work in a JS verb (ADR-0024) runs inside the call: a .then, an await continuation, queueMicrotask and a
+# FinalizationRegistry cleanup run to completion, an async entry's settled value is the answer, a rejection still unhandled when
+# the queue empties, a job that throws and an entry promise that never settles end the call 422 script-error, and a stop (heap
+# refusal) inside a job ends it with its own status and no write after it. A synchronous verb is unchanged. In-process, under
+# RESTACT_ISOLATION=process, and under atomic-invocation (a job's write commits only with a call that succeeds).
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -51,10 +51,18 @@ dep() {
 }
 ST=; BODY=
 call() { BODY="$(curl -gs -w '\n%{http_code}' -X POST -H 'Content-Type: text/plain' --data-binary x "$B/v1/$1")"; ST="${BODY##*$'\n'}"; BODY="${BODY%$'\n'*}"; }
-SENTENCE='invoke and handle run synchronously; this verb queued promise work the runner does not run'
-want_refused() { # label route
+OLD_SENTENCE='queued promise work the runner does not run'
+want_status() { # label route status code
   call "$2"
-  if [ "$ST" = 422 ] && printf '%s' "$BODY" | grep -q '"restact_code":"script-error"' && printf '%s' "$BODY" | grep -qF "$SENTENCE"; then ok "$1 -> 422 script-error, the fixed sentence"; else bad "$1: wanted 422 script-error with the fixed sentence, got $ST $BODY"; fi
+  if [ "$ST" = "$3" ] && printf '%s' "$BODY" | grep -q "\"restact_code\":\"$4\""; then ok "$1 -> $3 $4"; else bad "$1: wanted $3 $4, got $ST $BODY"; fi
+}
+want_422() { # label route: script-error, and never the retired refusal sentence
+  want_status "$1" "$2" 422 script-error
+  case "$BODY" in *"$OLD_SENTENCE"*) bad "$1: answered the retired refusal sentence: $BODY" ;; *) ok "$1: not the retired sentence" ;; esac
+}
+want_done() { # label route
+  call "$2"
+  if [ "$ST" = 200 ] && [ "$BODY" = done ]; then ok "$1 -> 200 done"; else bad "$1: wanted 200 done, got $ST $BODY"; fi
 }
 obj() { curl -gs "$B/v1/$1"; }
 has()   { case "$(obj "$2")" in *"$3"*) ok "$1" ;; *) bad "$1: GET $2 lacks $3: $(obj "$2")" ;; esac; }
@@ -62,52 +70,67 @@ lacks() { case "$(obj "$2")" in *"$3"*) bad "$1: GET $2 holds $3: $(obj "$2")" ;
 
 cells() {
   local p="$1" a b
-  # Control: a verb of the same shape without queued work succeeds and its write lands, so the refusals below are the
-  # queued promise work and not a broken fixture.
+  # Control: a verb of the same shape without queued work succeeds and its write lands, so the cells below are about queued
+  # promise work and not a broken fixture.
   dep "$p/{id}:sync" 'function invoke(i){ obj.set("ctl", 1); return "done"; }'
-  call "$p/1:sync"
-  if [ "$ST" = 200 ] && [ "$BODY" = done ]; then ok "[$p] synchronous verb answers 200"; else bad "[$p] synchronous control: $ST $BODY"; fi
+  want_done "[$p] synchronous verb" "$p/1:sync"
   has "[$p] synchronous verb's write lands (the intercept path is live)" "$p/1" '"ctl":1'
 
+  # A queued job runs inside the call and its write lands.
   dep "$p/{id}:then" 'function invoke(i){ Promise.resolve().then(function(){ obj.set("late", 1); }); return "done"; }'
-  want_refused "[$p] write inside .then" "$p/2:then"
-  lacks "[$p] the .then write did not land" "$p/2" late
+  want_done "[$p] write inside .then" "$p/2:then"
+  has "[$p] the .then write landed" "$p/2" '"late":1'
 
   dep "$p/{id}:micro" 'function invoke(i){ queueMicrotask(function(){ obj.set("late", 1); }); return "done"; }'
-  want_refused "[$p] write inside queueMicrotask" "$p/3:micro"
-  lacks "[$p] the queueMicrotask write did not land" "$p/3" late
+  want_done "[$p] write inside queueMicrotask" "$p/3:micro"
+  has "[$p] the queueMicrotask write landed" "$p/3" '"late":1'
 
   dep "$p/{id}:async" 'async function invoke(i){ await null; obj.set("late", 1); return "done"; }'
-  want_refused "[$p] async invoke with await" "$p/4:async"
-  lacks "[$p] the write after await did not land" "$p/4" late
+  want_done "[$p] async invoke with await" "$p/4:async"
+  has "[$p] the write after await landed" "$p/4" '"late":1'
 
-  dep "$p/{id}:retp" 'function invoke(i){ return Promise.resolve("done"); }'
-  want_refused "[$p] a returned promise" "$p/5:retp"
+  dep "$p/{id}:retp" 'function invoke(i){ return Promise.resolve().then(function(){ return "done"; }); }'
+  want_done "[$p] a returned promise answers its value" "$p/5:retp"
 
   dep "$p/{id}:fin" 'function invoke(i){ var r = new FinalizationRegistry(function(){ obj.set("late", 1); }); var t = {}; r.register(t, 1); t = null; return "done"; }'
-  # A cleanup callback never makes a call fail: the runner keeps the registered target alive until the call ends.
-  call "$p/8:fin"
-  if [ "$ST" = 200 ] && [ "$BODY" = done ]; then ok "[$p] a FinalizationRegistry target dropped during the call answers 200"; else bad "[$p] FinalizationRegistry cell: $ST $BODY"; fi
-  lacks "[$p] the cleanup callback never ran" "$p/8" late
+  want_done "[$p] a FinalizationRegistry target dropped during the call" "$p/8:fin"
+  has "[$p] the cleanup callback ran as a job and its write landed" "$p/8" '"late":1'
 
-  # An HTTP verb: the refusal is the same 422, and its pre-return write is discarded, as for a throw from handle.
-  dep "$p/{id}:httpthen" 'function handle(i){ obj.set("pre", 1); Promise.resolve().then(function(){}); return { status: 200, body: "x" }; }' '&http=true'
+  # A rejection still unhandled when the queue empties, a job that throws, and a promise the entry returns that never settles fail the call.
+  dep "$p/{id}:unh" 'function invoke(i){ Promise.reject(new Error("x")); return "done"; }'
+  want_422 "[$p] an unhandled rejection" "$p/11:unh"
+  dep "$p/{id}:jobthrow" 'function invoke(i){ queueMicrotask(function(){ throw new Error("x"); }); return "done"; }'
+  want_422 "[$p] a queueMicrotask callback that throws" "$p/12:jobthrow"
+  dep "$p/{id}:never" 'async function invoke(i){ await new Promise(function(){}); return "done"; }'
+  want_422 "[$p] an entry promise that never settles" "$p/13:never"
+  dep "$p/{id}:handled" 'function invoke(i){ var q = Promise.reject(new Error("x")); queueMicrotask(function(){ q.catch(function(){}); }); return "done"; }'
+  want_done "[$p] a rejection handled before the queue empties" "$p/14:handled"
+
+  # A stop inside a job: the stop's own status, and no write after it.
+  dep "$p/{id}:refuse" 'function invoke(i){ Promise.resolve().then(function(){ try { new ArrayBuffer(1073741824); } catch (e) {} obj.set("after", 1); }); return "done"; }'
+  want_status "[$p] a heap refusal inside a .then" "$p/15:refuse" 507 memory-limit
+  lacks "[$p] no write after the refusal" "$p/15" after
+
+  # An HTTP verb: a job's write lands, and a failing job's pre-return write follows the thrown-error rule.
+  dep "$p/{id}:httpthen" 'async function handle(i){ await null; obj.set("late", 1); return { status: 200, body: "x" }; }' '&http=true'
+  call "$p/9:httpthen"
+  if [ "$ST" = 200 ] && [ "$BODY" = x ]; then ok "[$p] async http handle answers 200"; else bad "[$p] async http handle: $ST $BODY"; fi
+  has "[$p] the http handle's write after await landed" "$p/9" '"late":1'
   dep "$p/{id}:httpthrow" 'function handle(i){ obj.set("pre", 1); throw new Error("boom"); }' '&http=true'
-  want_refused "[$p] http handle with a queued .then" "$p/9:httpthen"
-  call "$p/10:httpthrow"
-  [ "$ST" = 422 ] && ok "[$p] http throwing twin answers 422" || bad "[$p] http throwing twin: $ST $BODY"
-  lacks "[$p] the http refusal's pre-return write was discarded" "$p/9" '"pre":1'
+  dep "$p/{id}:httprej" 'function handle(i){ obj.set("pre", 1); Promise.reject(new Error("boom")); return { status: 200, body: "x" }; }' '&http=true'
+  want_status "[$p] http throwing twin" "$p/10:httpthrow" 422 script-error
+  want_422 "[$p] http handle with an unhandled rejection" "$p/16:httprej"
   lacks "[$p] the http throw's pre-return write was discarded" "$p/10" '"pre":1'
+  lacks "[$p] the http rejection's pre-return write was discarded" "$p/16" '"pre":1'
 
-  # A write before the return does for a refusal whatever it does for a thrown error.
-  dep "$p/{id}:thenpre" 'function invoke(i){ obj.set("pre", 1); Promise.resolve().then(function(){}); return "done"; }'
+  # A write before a failing job follows the rule for a thrown error, whatever it is.
+  dep "$p/{id}:rejpre" 'function invoke(i){ obj.set("pre", 1); Promise.resolve().then(function(){ obj.set("late", 1); Promise.reject(new Error("x")); }); return "done"; }'
   dep "$p/{id}:throwpre" 'function invoke(i){ obj.set("pre", 1); throw new Error("boom"); }'
-  want_refused "[$p] write then .then" "$p/6:thenpre"
-  call "$p/7:throwpre"
-  [ "$ST" = 422 ] && ok "[$p] throwing twin answers 422" || bad "[$p] throwing twin: $ST $BODY"
+  want_422 "[$p] write, then a job that leaves a rejection unhandled" "$p/6:rejpre"
+  want_status "[$p] throwing twin" "$p/7:throwpre" 422 script-error
   case "$(obj "$p/6")" in *'"pre":1'*) a=lands ;; *) a=discarded ;; esac
   case "$(obj "$p/7")" in *'"pre":1'*) b=lands ;; *) b=discarded ;; esac
-  [ "$a" = "$b" ] && ok "[$p] a pre-return write is $a for the refusal exactly as for a throw" || bad "[$p] refusal $a but throw $b"
+  [ "$a" = "$b" ] && ok "[$p] a pre-failure write is $a for the failing job exactly as for a throw" || bad "[$p] failing job $a but throw $b"
 }
 
 say "In-process"
@@ -119,9 +142,19 @@ cells isolation
 say "Under atomic-invocation (a refused call's writes are discarded)"
 start_host RESTACT_CONSISTENCY=atomic-invocation || exit 1
 cells atomic
-dep "atomicpre/{id}:pre" 'function invoke(i){ obj.set("pre", 1); Promise.resolve().then(function(){}); return "done"; }'
-want_refused "[atomic] write then .then" "atomicpre/1:pre"
-lacks "[atomic] the pre-return write was discarded" "atomicpre/1" '"pre":1'
+# Atomic: a job's write commits with a call that succeeds, and a call that fails in a job discards every write, the job's too.
+dep "atomicok/{id}:ok" 'function invoke(i){ obj.set("pre", 1); Promise.resolve().then(function(){ obj.set("late", 1); }); return "done"; }'
+want_done "[atomic] a call whose job writes" "atomicok/1:ok"
+has "[atomic] the entry's write committed" "atomicok/1" '"pre":1'
+has "[atomic] the job's write committed with it" "atomicok/1" '"late":1'
+dep "atomicfail/{id}:fail" 'function invoke(i){ obj.set("pre", 1); Promise.resolve().then(function(){ obj.set("late", 1); Promise.reject(new Error("x")); }); return "done"; }'
+want_422 "[atomic] a job leaves a rejection unhandled" "atomicfail/1:fail"
+lacks "[atomic] the pre-return write was discarded" "atomicfail/1" '"pre":1'
+lacks "[atomic] the job's write was discarded" "atomicfail/1" '"late":1'
+dep "atomicstop/{id}:stop" 'function invoke(i){ obj.set("pre", 1); Promise.resolve().then(function(){ obj.set("late", 1); try { new ArrayBuffer(1073741824); } catch (e) {} obj.set("after", 1); }); return "done"; }'
+want_status "[atomic] a heap refusal in a job" "atomicstop/1:stop" 507 memory-limit
+lacks "[atomic] nothing of the refused call committed" "atomicstop/1" '"pre":1'
+lacks "[atomic] no write after the refusal" "atomicstop/1" after
 
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ] || exit 1
