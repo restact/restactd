@@ -786,18 +786,18 @@ Details pass through) and the `plugins/` skills all see the same 409 and detail.
   anchor (D6).
 - **H2, prospective claims and insertion inside a subtree.** Anyone may still create an absent
   root, or a child under someone else's object (bob creates `ws/1/pages` before alice does), and
-  then hold authority over whatever is created under it later. Stackumi's flow 6 (Downstream) is
+  then hold authority over whatever is created under it later; squatting a predictable name is
   one case. Closing H2 needs authority from the parent at creation, meaning a `create` policy
   action and a follow-up ADR. Until then, use ADR-0062 anchors with `governed-creation`, ids that
   cannot be predicted, and container objects created before their children.
 
   The parent-authority issue on restact/restactd is filed before this ADR is accepted (#389), with one type label, an `area:*` label and the Program field. It records
-  the triggers (stackumi flows 1, 2 and 6; the first deployment that needs a non-owner to create
+  the triggers (embedder flows that hit it; the first deployment that needs a non-owner to create
   beneath another principal's object without the operator; the first reported squat); the `create`
   policy action and its two consent sources, a `create` grant on the existing ancestor from its
   owner and a `create` grant on the absent X from the owner of the objects below, which is the only
   delegation the invariant permits (a governed-creation `write` grant counts as neither); the cases
-  to evaluate (workspace-name squatting, born-with-agent's two-party tree); the creation-admission
+  to evaluate (workspace-name squatting, an owner-and-agent tree); the creation-admission
   function (D2) as the point where it plugs in; and, as design inputs, the nearest-ancestor
   admission (Q1(f)) with Security's conditions, DX's designated-owner creation and a link to a
   future parent-required hierarchy-mode ADR. Orphan definitions stay in this ADR.
@@ -808,8 +808,8 @@ Details pass through) and the `plugins/` skills all see the same 409 and detail.
   descendant that blocks every authenticated creation of its ancestor. A verb that writes a
   caller-chosen path validates it against the caller's namespace. The other mitigations are
   unpredictable ids, the operator exemption, and operator clean-up through reown or delete, for
-  which the operator-log line (D4) names the blocking path. Stackumi's flow 6 is H3 on public,
-  predictable names (Downstream).
+  which the operator-log line (D4) names the blocking path. Public, predictable names are the
+  case these mitigations cover least (Downstream).
 - **H4, the oracle.** One bit of "something at or below X may belong to someone else" (D4).
 - **H4b, the probe's timing.** The probe's latency grows with the creator's own descendants that
   sort before the first foreign one, and a creator can plant rows to amplify that difference and
@@ -844,104 +844,40 @@ Details pass through) and the `plugins/` skills all see the same 409 and detail.
 
 ## Downstream
 
-### stackumi
+### Embedders
 
-These are recommendations to stackumi; this ADR has no authority there.
+This ADR has no authority over an embedder. To adopt a host with the guard, an embedder:
 
-**Sequencing.** Stackumi ships these changes before it moves its restactd pin to a host with the
-guard. Both orders work on today's host. The `rev-bump-restact` checklist names them.
-
-**The stackumi issue.** One stackumi issue lists the items below, including the
-`RESTACT_ADMIN_REOWN` Helm value and the explicit signal, and Security's point that an agent's
-restraints stay out of agent-owned subtrees. It lists the three gaps in the security note as
-pre-existing items, not as consequences of this ADR. It is filed before the phase-1 PR merges.
-
-**Client handling.** The stackumi client handles `409 ancestor-claim` as terminal, not retryable.
-
-- **Flow 1, born-with-agent.**
-  - Write nothing under an absent anchor. Move the `waiting` return (`builderSetup.ts:423`) above
-    the write loop (`:411`), so the eight `${anchor}/…` entries (`agentLedgerPlan.ts:187-202`) wait
-    until the anchor exists. Invert `builderSetup.test.ts:151-159`.
-  - Entries outside the anchor's subtree (`budget/state`, `budget/ledger`) are unaffected. The order
-    then matches `seed-agent-ledger.sh`: the anchor, then the sub-anchors, then the mark.
-  - The existing `requireOwned` checks (`builderSetup.ts:343-346`, applied at `:353-361`) stay in
-    the reordered flow.
-  - Stackumi confirms that `wakes-dropped`, which is unmarked, is acceptable when the agent creates
-    it.
-  - **The reorder's squat window** (once the anchor exists, the agent could create a child under it
-    before the owner does). No new check is needed for it. The finisher already refuses a
-    sub-anchor someone else created, for 7 of its 8 names (`requireOwned`,
-    `builderSetup.ts:343-346`, applied at `:353-361`; pinned by `builderSetup.test.ts:484-493`). It
-    also refuses a foreign budget-ledger child (`checkLedgerChildren`, `:438-465`, re-run before
-    promotion at `:426-427`). Three gaps remain, and all three exist in today's code with or
-    without the reorder: `${anchor}/wakes-dropped`, which is unmarked by design; a plant between
-    `createGuarded`'s GET and PUT (`:261-266`), since only ledger children are re-checked before
-    promotion and the host has no create-if-absent precondition; and names under the anchor
-    outside the eight probed. Whether to close them is stackumi's design call.
-  - **At upgrade.** A workspace stuck in "joining" needs a one-time repair, with no operator. The
-    owner deletes the children she created under the absent anchor, then re-runs. They hold no
-    agent data, because the agent never ran.
-  - `workspaceWatch.ensureAnchor` (`:165-192`) logs `restact_code` and `detail`, and treats
-    `409 ancestor-claim` as terminal instead of retrying. The rail then shows "couldn't finish
-    joining: <detail>" (`railState.ts:370-373`), not `joiningLate`.
-- **Flow 2, `threadPost`.** Create the thread root first (create-if-absent `setAtIf`, absent
-  precondition, `precondition-failed` swallowed; `:288`, `:586`), then claim the message. The first
-  poster owns the root today too, so ownership does not change.
-- **Flows 3 and 4 need an operator.** Stock stackumi configures none. Stackumi sets
-  `RESTACT_ADMIN_REOWN` to a dedicated operator subject, not the steward's everyday account, and its operator requests carry the reference host's explicit signal
-  (D1). The Helm chart has no env passthrough, so this needs a new Helm value, which
-  `check-deploy.sh` checks.
-  - **Flow 3, delete then re-create.** The objects screen (`objectsScreen.ts:546`) warns before it
-    deletes an object that has other principals' descendants: that path cannot be re-created while
-    they exist (Consequences).
-  - **Flow 4, a late seed.** Seeds run before users exist (`deploy.md:251-266`). Follow the runbook
-    order, or seed as the REOWN subject. A seed refused with `ancestor-claim` stops and says to use
-    the operator credential.
-- **Flow 5, `ws_applyProposal`.** Possible, not observed. No code change: a refusal lands in the
-  documented post-CAS window. Proposal templates create containers before children, and that
-  window's documentation names `ancestor-claim`.
-- **Flow 6, a squatter denying a workspace name** by writing `ws/<name>/x` first.
-  - This is H3, denial by planting, on public, predictable names. It adds no capability: the same
-    principal can already take `ws/<name>` outright under H2 (governed creation is on,
-    `compose.yaml:60`, and `data.rs:2444-2453` admits a self-anchoring create). It is a second,
-    less visible route to the same denial: a client that probes only `ws/<name>` sees nothing
-    (security-r1:80). D1 also removes the silent plant inside a future workspace that today's host
-    admits. On stock stackumi none of H3's mitigations applies (the names are human-chosen, and no
-    operator is configured), so both routes stay unmitigated until one of the remedies below ships
-    or the parent-authority work (H2) lands.
-  - It is a named trigger of the parent-authority issue (H2).
-  - `createWorkspace` renders `409 ancestor-claim` on `ws/<name>` as "this name is not available".
-  - Stackumi's remedy is to govern `ws`, or to use server-unique workspace ids.
-
-**Security note.**
-- **The current exposure.** In both orders, the agent owns the ancestor of its own restraint
-  objects. Under strict binding it can deploy `<anchor>/{id}:…` patterns and hooks covering them
-  (`management.rs:350-368`). A verb of that name, invoked on a restraint path by the workspace
-  owner or the steward, runs the agent's code with the invoker's authority.
-- **The structural remedy.** Keep restraints outside the agent-owned subtree, or make the anchor
-  owner-owned and grant the agent through `prop:principal`.
-- **Until then.** Stackumi invokes no verb by name under an agent anchor except the ones it
+- **Sequences the change.** It ships its client changes before it moves its restactd pin to a host
+  with the guard. Both orders work on a host without it.
+- **Handles the refusal.** It treats `409 ancestor-claim` as terminal, not retryable, and shows its
+  `detail`.
+- **Creates containers before children.** It writes nothing under an absent anchor, and creates a
+  shared root first (create-if-absent, `precondition-failed` swallowed) before it claims a child. A
+  tree left with children under an absent anchor before the upgrade needs a one-time repair: their
+  owner deletes them and re-runs.
+- **Configures an operator where it needs one.** Re-creating a path that still has other
+  principals' descendants, and seeding after users exist, need the operator exemption. It sets
+  `RESTACT_ADMIN_REOWN` to a dedicated operator subject, not an everyday account, and its operator
+  requests carry the reference host's explicit signal (D1). It warns before it deletes an object
+  that has other principals' descendants, since that path cannot be re-created while they exist
+  (Consequences).
+- **Protects predictable names.** Public, predictable names are open to H2 and H3. It governs the
+  parent (ADR-0062 `governed-creation`) or uses server-unique ids.
+- **Keeps restraints out of agent-owned subtrees.** An agent that owns the ancestor of its own
+  restraint objects can deploy patterns and hooks covering them under strict binding
+  (`management.rs:350-368`); a verb of that name, invoked on a restraint path by another principal,
+  runs the agent's code with the invoker's authority. The structural remedy is to keep restraints
+  outside the agent-owned subtree, or to make the anchor owner-owned and grant the agent through
+  `prop:principal`. Until then it invokes no verb by name under an agent anchor except the ones it
   deployed itself, and uses a read-only delegated grant for any read there.
-- **Keep the existing checks, and know their gaps.**
-  - `requireOwned` (`builderSetup.ts:343-346`, applied at `:353-361`) and `checkLedgerChildren`
-    (`:438-465`, run again before promotion at `:426-427`) stay in the reordered flow.
-  - They already refuse a pre-planted child for seven of the eight sub-anchor names, and every
-    foreign budget-ledger child.
-  - Three gaps exist today in either order, and the reorder does not widen them:
-    - `wakes-dropped`, which is unmarked by design (`seed-agent-ledger.sh:115-117`);
-    - a plant between `createGuarded`'s GET and its PUT (`:261-266`), because the host has no
-      create-if-absent precondition (`data.rs:2551-2563`);
-    - any name under the anchor outside the eight that are probed.
-  - Whether to close them is stackumi's call.
-
-**The stackumi canary.** Stackumi's `m21-born-with-agent` e2e sends a chat before anchor promotion
-and expects it held, not refused 409. That check lives in stackumi, not here.
 
 ### Independent implementations and tools
 
 - Independent implementations now need an ordered descendant probe on the object store.
 - restact-mcp: an optional hint only.
-- This repo: `scripts/object-binding-test.sh` encodes flow 1 as the canonical refusal cell.
+- This repo: `scripts/object-binding-test.sh` encodes a write under an absent anchor as the
+  canonical refusal cell.
 
 ## Implementation plan (dispatchable briefs; each starts with a failing-tests step)
 
@@ -950,7 +886,7 @@ pass, and code-reviewer reviews the diff. Each step runs both executor backends,
 that touches storage runs Mem, Fs and PostgreSQL.
 
 0. **Measure** (test-engineer, host-engineer). A log-only guard prototype run over the guard-active
-   suites, the coupled/inheritance `http_tests`, stackumi's `e2e-m21-agent` leg and
+   suites, the coupled/inheritance `http_tests`, an embedder's agent end-to-end leg and
    `scripts/smoke-m15-agents.sh` finds which fixtures create ancestors after their children and
    decides the conformance leg (D5).
 1. **Step 1a, D8** (registry; restact#370). Tests: both deploy orders on both backends, after a
@@ -977,7 +913,7 @@ that touches storage runs Mem, Fs and PostgreSQL.
 
 Phase 2 (sealing) belongs to D10's own ADR.
 
-**Follow-up issues:** the stackumi issue (before the phase-1 PR merges; Downstream), the parent-authority issue (#389, before acceptance; H2), the client definition pin (#390;
+**Follow-up issues:** the embedder-side issue (filed downstream before the phase-1 PR merges), the parent-authority issue (#389, before acceptance; H2), the client definition pin (#390;
 S5, H5). `secret_mount_put` no longer stamps `$owner` on a legacy ownerless slot (#275). The
 `object-binding` advertisement is #388.
 

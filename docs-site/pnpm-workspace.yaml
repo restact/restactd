@@ -1,6 +1,6 @@
 # Not a workspace: this file exists only because pnpm reads these settings from
 # pnpm-workspace.yaml. `packages:` is deliberately absent, so this directory is its own only
-# project, with its own lockfile. restact-site and stackumi/site carry the same settings.
+# project, with its own lockfile. restact-site carries the same settings.
 #
 # pmOnFail: ignore keeps pnpm-lock.yaml a single YAML document. Without it, pnpm 12 writes the
 # pinned pnpm into a first "env" document, and GitHub's dependency graph reads only that first

@@ -829,7 +829,7 @@ async fn pn_a_removal_survives_a_restart_on_the_filesystem_store() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Behaviours stackumi depends on, each pinned on its own
+// Behaviours an embedder depends on, each pinned on its own
 // ---------------------------------------------------------------------------------------------
 
 /// D2 atomicity, the success shape: one PUT that sets `secretRefs` and removes the legacy
@@ -902,7 +902,7 @@ async fn pn_one_refused_member_leaves_every_other_member_untouched() {
     }
 }
 
-/// A `null` on a top-level member removes it (stackumi's dead `nextLedgerSeq` copy).
+/// A `null` on a top-level member removes it (an embedder's dead `nextLedgerSeq` copy).
 #[tokio::test]
 async fn pn_null_on_a_top_level_member_removes_it() {
     for b in backends() {

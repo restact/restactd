@@ -16362,7 +16362,7 @@ async fn secret_mount_grant_flow_policy_put_after_creation_keeps_working() {
 
 /// A mount + inheritance state, with `ws/w1` an inherited anchor whose grant
 /// admits `bob` as an EDITOR (read+write, never delete) — the workspace shape
-/// a stackumi editor gets. Alice owns the anchor and everything she creates.
+/// an embedder's editor gets. Alice owns the anchor and everything she creates.
 async fn secrets_editor_state() -> (Arc<AppState>, Arc<TestSecretsBackend>, String, String) {
     let store = Arc::new(MemStore::new());
     let mut exec = WasmtimeExecutor::new(store).expect("exec");

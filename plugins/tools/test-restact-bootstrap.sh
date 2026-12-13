@@ -1031,7 +1031,7 @@ cargo install --locked --git $U.git restact
 cargo install --locked --git $U/ restact
 cargo install --locked --git=$U restact
 cargo install --locked --git "$U" restact
-cargo install --locked --git HTTPS://GITHUB.COM/Stackumi/restactd restact
+cargo install --locked --git HTTPS://GITHUB.COM/Restact/restactd restact
 cargo install --locked --git https://www.github.com/restact/restactd restact
 cargo install --locked --git http://github.com/restact/restactd restact
 cargo install --locked --git ssh://git@github.com/restact/restactd restact
@@ -1144,7 +1144,7 @@ for pr in "" "$RA"; do
   raw_case "mark-bad-$lab" "$pr" fail "a marker with no space is text before the command: $lab" "-$c_"
   # Text around the one span may not carry any of the forbidden characters or words.
   # shellcheck disable=SC1003,SC2016 # a lone backslash and dollar are the characters under test
-  for bad in '$' '{' '}' ';' '|' '&' '\' '--' 'stackumi' 'STACKUMI' '<code' '<pre' '`'; do
+  for bad in '$' '{' '}' ';' '|' '&' '\' '--' 'stackumi' 'STACKUMI' '<code' '<pre' '`'; do  # internal-refs:allow
     # shellcheck disable=SC2016
     raw_case "out-$(printf '%s' "$bad" | od -An -tx1 | tr -d ' \n')-$lab" "$pr" fail "text '$bad' before the span: $lab" "see $bad here \`$c_\`"
     # shellcheck disable=SC2016

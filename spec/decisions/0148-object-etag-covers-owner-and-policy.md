@@ -43,7 +43,7 @@ caller-readable member map. That map never holds `$owner` or `$policy` (ADR-0023
 §Native representation). So a `PUT` that only sets `$policy`, a `"$policy": null` removal
 (`put-null-removes`, ADR-0127) and an operator reassignment of `$owner` (ADR-0111 D3, ADR-0131)
 leave every caller's tag unchanged, and `If-Match` cannot see them. A policy editor that reads
-`?meta=policy`, edits and writes back (stackumi's `objectPolicyEditor.ts`; the bridge's `get_policy`
+`?meta=policy`, edits and writes back (an embedder's policy editor; the bridge's `get_policy`
 then `put_object`) silently overwrites a concurrent manager's change.
 
 Where a tag is made or compared today: the JSON `GET` (`data_plane.rs`, from the readable map), the
@@ -249,8 +249,8 @@ No registry row changes: `conditional-requests` and `binary-values` already say 
 
 ## Consequences
 
-- Every object tag changes once at upgrade (D10). stackumi's cached tags (`client/src/facetHttp.ts`)
-  miss once.
+- Every object tag changes once at upgrade (D10). A client's cached tags miss
+  once.
 - A member writer's `If-Match` now also fails when a manager changed the policy, or the operator
   reassigned the owner, since it was read: a spurious `412` for that writer, who re-reads and retries.
 - A binary tag is not the content hash: the same bytes at two paths, or under two content types,
@@ -270,8 +270,8 @@ No registry row changes: `conditional-requests` and `binary-values` already say 
   order for `get_object`, `get_policy` and `put_object`.
 - **`plugins/`:** the `restact-data-plane` cheat-sheets drop "the binary ETag is the content hash"
   and gain the D7 order.
-- **stackumi:** `objectPolicyEditor.ts` adopts the D7 order after the restact pin bump (a
-  downstream issue).
+- **Embedders:** a policy editor adopts the D7 order after the restact pin bump (a downstream
+  issue).
 
 ## Residual risk
 
@@ -387,7 +387,7 @@ check deletes what it creates):
    `references/objects.md`, `cli/docs/mcp/README.md`; then `make plugins-sync`, the re-bless,
    `make plugins-check` and `make adr-check`.
 7. **Spec PR** (orchestrator): the Standard text on restact/restact.
-8. **Issues** (orchestrator): the recreate window (restactd) and the editor change (stackumi).
+8. **Issues** (orchestrator): the recreate window (restactd) and the editor change (downstream).
 
 ## References
 

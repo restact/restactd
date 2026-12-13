@@ -876,12 +876,12 @@ Several of the draft's rules meet the engine as it stands:
   guide carries a signing recipe per scheme, the receiver pattern (Consequences), what a sender sees
   on a resend (`409` during a run, the `200` replay after a commit, a new run after a release),
   revoking through `verifiers` or `read` before rotating, and rotation per sender.
-- **Downstream.** A stackumi host that moves past the changes that switch the two tokens on gets
+- **Downstream.** An embedder that moves past the changes that switch the two tokens on gets
   both tokens on by default, and verify-gated routes reachable by anonymous callers on any host
   with a secrets mount, which egress already implies. It also gets a new PostgreSQL migration, the
   CORS exposure of `Content-Disposition` (D14), new runner hashes, and the derived `requires`
-  tokens, which appear in stored records and in `requiresFeatures`. stackumi's Rust surface is
-  untouched. The bridge work is about 180 turns, in two halves, one per token.
+  tokens, which appear in stored records and in `requiresFeatures`. The embedding Rust surface
+  is untouched.
 - **Host-side only.** The key cache, the owner cap, the clock rules, the store artifact
   change nothing a client sends. A client sees them only as the `503` and boot
   behaviour described above.

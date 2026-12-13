@@ -110,9 +110,9 @@ are approved, and a prefix must end in `/` (L2).
 
 ### Context
 
-`GET /v1` cannot be narrowed to a subtree, so a client walks the whole listing or seeks into it. The
-stackumi sidecar seeks: `queryTailPaged` (`agent/src/hostWriter.ts`) and several ledgers send
-`pageToken=<the prefix without its trailing slash>` and keep the entries that start with the prefix.
+`GET /v1` cannot be narrowed to a subtree, so a client walks the whole listing or seeks into it. A
+downstream embedder seeks: it sends `pageToken=<the prefix without its trailing slash>` and keeps
+the entries that start with the prefix.
 restact#291 seals the token, so each of those seeks now answers `400 invalid-input`; the draft
 already forbade building one (§Collections).
 

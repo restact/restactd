@@ -13,7 +13,7 @@ _install_scan() {
       root = "\"[$][{]XDG_CACHE_HOME:-[$]HOME/[.]cache[}]\"/restact/restact/cargo-install/" key
       CANON = "^cargo install --locked( --rev " hex40() ")? --git https://github[.]com/restact/restactd( --root " root ")? (restact|restactd)$"
       HINT = "an install command sits alone on one line: a fenced line, or one inline span; write it as cargo install --locked [--rev <commit>] --git https://github.com/restact/restactd [--root \"${XDG_CACHE_HOME:-$HOME/.cache}\"/restact/restact/cargo-install/<commit>] restact"
-      split("$ { } ; | & \\ -- stackumi <code <pre", FORBID, " ")
+      split("$ { } ; | & \\ -- stackumi <code <pre", FORBID, " ")  # internal-refs:allow
     }
     # The line as the checker reads it: no CR, indentation, `>` markers or one list marker.
     function normalize(raw,   l) {

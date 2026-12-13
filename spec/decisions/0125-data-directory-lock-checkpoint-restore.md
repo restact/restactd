@@ -392,7 +392,7 @@ A reset is the one writer that deletes blobs, so a checkpoint and a reset never 
   draft or registry text changes. A second server on a directory in use does not start.
 - restact-mcp bridge: unaffected; it has no checkpoint tool and gains none.
 - `plugins/` skills: `restact-host-config-deploy` mentions `checkpoint` and `restore`.
-- Embedders, stackumi among them: the data-directory lock, taken in `open_backends`. Their own
+- Embedders: the data-directory lock, taken in `open_backends`. Their own
   binaries carry neither command (ADR-0124 D1).
 
 ## Residual risk

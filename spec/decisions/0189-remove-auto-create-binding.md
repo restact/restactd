@@ -26,7 +26,7 @@ count check (ADR-0129), the discard when the deploy fails, the `onCreate` publis
 ADR-0109 D9), the reserved delegation namespace (ADR-0109 D12), the ancestor guard (ADR-0118 D2), the `404` a
 non-reader's upload gets where other coupled paths answer `409` (ADR-0023 A6), and log escaping (ADR-0100 D10).
 
-Nothing uses the mode: stackumi runs `strict` or `implicit` and rejected `auto-create`, and restact-js never
+Nothing uses the mode: no known embedder runs `auto-create`, and restact-js never
 implemented it. It is also the weaker coupled mode, since whoever deploys first at an absent path owns it where
 `strict` refuses (ADR-0079). There is no release yet, so no operator depends on it.
 

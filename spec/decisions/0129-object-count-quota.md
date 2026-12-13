@@ -323,7 +323,7 @@ on a host without one, object creation stays unbounded (R8).
   `restact-host-config-deploy` (`SKILL.md`, `references/config-cheatsheet.md`,
   `references/docker-postgres.md`) for the variable and its default. Then `make plugins-sync` and
   `make plugins-check`.
-- **Downstream.** stackumi sees no change until it sets `RESTACT_QUOTA_OBJECTS`.
+- **Downstream.** An embedder sees no change until it sets `RESTACT_QUOTA_OBJECTS`.
 
 ## Testing
 

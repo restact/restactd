@@ -103,7 +103,7 @@ under the old rule would make the extensions non-conforming.
 
 ## Channel reach
 
-Per stackumi ADR-0052: no change to the wire, so none for the HTTP API, the host `/mcp` facet, the
+No change to the wire, so none for the HTTP API, the host `/mcp` facet, the
 `restact mcp` bridge or the `plugins/` skills. The ADR changes how the specification documents relate.
 
 ## Residual risk

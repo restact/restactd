@@ -335,7 +335,7 @@ Four PRs, each opened with test-engineer's failing tests, then the implementer, 
 ## References
 
 - ADR-0109 (D3 exchange, D7 refused surfaces, D8 client actors, D12 off switch, honest limit 8), ADR-0128 (D3, D4,
-  D5), ADR-0188, ADR-0190, stackumi ADR-0052.
+  D5), ADR-0188, ADR-0190.
 - The Delegation draft: the grants API, the token exchange, §Client actors.
 - RFC 8693 (token exchange), RFC 7636 (PKCE), RFC 8252 (native apps), RFC 9700 (refresh-token rotation).
 - restactd#1845, restact/restact#245, restactd#510, restactd#527.
