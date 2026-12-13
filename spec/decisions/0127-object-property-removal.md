@@ -13,7 +13,7 @@ summary: >-
 Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): an HTTP verb's removals are buffered and discarded with its other writes.
 
 Accepted 2026-10-29 (proposed 2026-10-23). Driven by restactd #197, a migration need from
-stackumi. Implemented. Amends [ADR-0023](0023-object-data-capability.md) and
+a downstream embedder. Implemented. Amends [ADR-0023](0023-object-data-capability.md) and
 [ADR-0033](0033-object-capability-shape-and-set-at.md) (the `object` interface gains two functions,
 and a data-plane `PUT` member may be `null`) and [ADR-0046](0046-atomic-invocation-consistency.md)
 (the atomic write set carries removals).
@@ -27,10 +27,10 @@ draft text listed under "Draft and registry changes". The restact-specs PR (#31)
 
 Neither plane can delete a property. A verb's `set`/`set-at` and a data-plane `PUT` can only write a
 string, and a `PUT` member that is not a string is refused with `400`. A stale key can be tolerated
-or read around, never removed. stackumi has two live cases (#197):
+or read around, never removed. An embedder has two live cases (#197):
 
 1. Older connector records carry a legacy `secretRef` key holding the string `"null"`, which
-   stackumi's strict write validator refuses. A migration cannot strip it.
+   the embedder's strict write validator refuses. A migration cannot strip it.
 2. An older budget state root may carry a dead top-level `nextLedgerSeq` copy that every writer
    ignores.
 
@@ -381,8 +381,8 @@ tokens (a standard change), then `python3 openapi/scripts/validate.py`.
 
 ## Consequences
 
-- stackumi's migrations can strip `secretRef` and the stale `nextLedgerSeq` once a host advertises
-  the tokens, closing both #197 cases downstream.
+- The embedder's migrations can strip `secretRef` and the stale `nextLedgerSeq` once a host
+  advertises the tokens, closing both #197 cases downstream.
 - `final` gains a sharper meaning: a set `final` property cannot be blanked or removed.
 - A client that sent `null` and relied on the `400` now changes data on a host with the token.
   restactd has no deployments, so no compatibility mode is kept.

@@ -262,7 +262,7 @@ so the two backends cannot differ here.
 - `plugins/` skills: `restact-host-config-deploy` mentions `restactd --version` and, in the Docker
   reference, the image's `restactd healthcheck`. The `mint-hs256-token.sh` helper gives way to `restactd token mint` when the
   `restact` client ships.
-- Embedders, stackumi among them: one more stdout line before the banner. Their own binaries carry
+- Embedders: one more stdout line before the banner. Their own binaries carry
   none of the commands (D1).
 
 ## Residual risk

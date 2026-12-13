@@ -8,7 +8,9 @@
 #   3. a downstream task id: T, digits, an optional letter, a dot, digits (T24b.75, T19.40);
 #   4. a downstream milestone marker written `M<digits> T<digits>` (M19 T19.40);
 #   5. a private downstream file name from PRIVATE_FILES below;
-#   6. a private repository name from PRIVATE_REPOS below.
+#   6. a private repository name from PRIVATE_REPOS below;
+#   7. the private downstream product, stackumi, by name in any case. The `noreply@stackumi.invalid`
+#      author address in the vendored QuickJS patch headers is exempt (the patches are pinned).
 # A line carrying the marker `internal-refs:allow` passes only when the token sits in its code, not in its
 # trailing comment (e.g. a path the code itself skips).
 # Bare milestone ids (M4, M8) are not matched: M3 is a public term (the M3 auth posture).
@@ -76,6 +78,13 @@ scan 'task-id' '(?<![A-Za-z0-9_])T[0-9]+[a-z]?\.[0-9]+'
 scan 'milestone-task' '(?<![A-Za-z0-9_])M[0-9]+ T[0-9]+'
 for f in "${PRIVATE_FILES[@]}"; do scan 'private-file' "$f"; done
 for r in "${PRIVATE_REPOS[@]}"; do scan 'private-repo' "(?<![A-Za-z0-9_-])$r(?![A-Za-z0-9_-])"; done
+
+# Rule 7: drop the exempt patch author address from each line, then test what remains.
+product='(?i)(?<![a-z0-9_-])stackumi(?![a-z0-9_-])'
+rule7="$(grep_scope "$product" | allow_filter "$product" \
+  | perl -ne 'my $l=$_; $l =~ s{noreply\@stackumi\.invalid}{}gi; print if $l =~ /(?<![a-z0-9_-])stackumi(?![a-z0-9_-])/i' \
+  | sed 's|^|[private-product] |')" || exit 2
+if [ -n "$rule7" ]; then printf '%s\n' "$rule7"; fail=1; fi
 
 if [ "$fail" -ne 0 ]; then
   echo "check-internal-refs: internal references in public code or docs (restact#472); reword them" >&2

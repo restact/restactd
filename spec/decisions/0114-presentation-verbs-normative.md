@@ -33,7 +33,7 @@ only in code.
    malformed values. Rulings that fix behavior: `card` has no always-present empty heading; `link` and
    `action` are inert without a label; `submit.extra` does not override form fields on a key
    collision; a `null` entry in `form.fields` is skipped, never a crash.
-3. **The stackumi client is the conformance reference implementation**
+3. **A downstream embedder's client is the conformance reference implementation**
    (`spec/presentation-verbs.md` names it). The contract is the spec plus the registry, not any one
    implementation.
 4. **IANA additions** in [`spec/draft-byrd-restact-protocol-00.md`](https://github.com/restact/restact/blob/main/draft-byrd-restact-protocol-00.md):

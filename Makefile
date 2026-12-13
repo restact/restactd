@@ -252,7 +252,7 @@ check-make-help: ## Guard: `make help` says what each target does, with no issue
 	./scripts/check-make-help.sh
 
 .PHONY: check-internal-refs check-internal-refs-selftest
-check-internal-refs: ## Fail if host/ cli/ conformance/ scripts/ sdk/ examples/ wit/ docs/ spec/decisions/ reference .superpowers/, review-*.md, downstream task ids, private downstream files or private repositories
+check-internal-refs: ## Fail if host/ cli/ conformance/ scripts/ sdk/ examples/ wit/ docs/ spec/decisions/ reference .superpowers/, review-*.md, downstream task ids, private downstream files, private repositories or the private downstream product
 	./scripts/check-internal-refs.sh
 
 check-internal-refs-selftest: ## Selftest of check-internal-refs: each rule fires on a planted fixture, the ADR-0022 name is exempt, a clean fixture passes
@@ -905,7 +905,7 @@ help: ## Show this help
 # Gotcha: an inline `#` comment on a `?=` line bakes trailing whitespace into the value, so every
 # comment in this block sits on its own line.
 
-# Pinned by digest, the same image stackumi's docs gate uses.
+# Pinned by digest, the same image a downstream embedder's docs gate uses.
 STRUCTURIZR_IMAGE ?= structurizr/structurizr:2026.10.26@sha256:8aebde645a7cc8d3b9e1e774cd6d75a84ce45d74ae70eb783876182fe7db31a2
 # The image the Astro build runs in when DOCS_SITE_IN_IMAGE is set (CI). The browser and its system
 # libraries then come from a registry, not apt, so a distro-mirror outage cannot fail the gate. The

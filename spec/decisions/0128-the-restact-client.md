@@ -210,7 +210,7 @@ percent-encoded once.
   `mcp` argument.
 - **Docs:** [`docs/cli.md`](../../docs/cli.md) is the reference; the quickstart and README use `restact`
   and keep `curl` where the raw protocol is the point.
-- **stackumi:** an embedder of `restactd::run` is unaffected.
+- **Embedders:** an embedder of `restactd::run` is unaffected.
 
 ## Residual risk
 

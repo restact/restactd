@@ -342,9 +342,9 @@ would only re-open the disclosure.
 ### Consequences
 
 - Clients that already treated the token as opaque are unaffected: restact-mcp, the JS and Rust SDK
-  round trips, the plugins. A client that built a `pageToken` now gets `400`. stackumi's sidecar
-  does: it seeks `GET /v1` by setting `pageToken` to a path prefix, because the listing has no
-  `prefix` parameter. stackumi pins restactd by revision, so nothing breaks before it bumps; the
+  round trips, the plugins. A client that built a `pageToken` now gets `400`. A downstream
+  embedder does: it seeks `GET /v1` by setting `pageToken` to a path prefix, because the listing has
+  no `prefix` parameter. It pins restactd by revision, so nothing breaks before it bumps; the
   replacement is undecided and tracked downstream.
 - A refused verb cursor is a trap the verb cannot catch (a composing parent can). A verb that keeps
   a cursor across invocations fails until the cursor is cleared if the key is regenerated (a

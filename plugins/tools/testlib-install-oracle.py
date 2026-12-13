@@ -21,7 +21,7 @@ CANON = re.compile(
     + r"(?: --root " + ROOT + r")? (?:restact|restactd)$",
     re.ASCII,
 )
-FORBIDDEN_OUTSIDE = ["`", "$", "{", "}", ";", "|", "&", "\\", "--", "stackumi", "<code", "<pre"]
+FORBIDDEN_OUTSIDE = ["`", "$", "{", "}", ";", "|", "&", "\\", "--", "stackumi", "<code", "<pre"]  # internal-refs:allow
 HINT = "an install command sits alone on one line: a fenced line, or one inline span"
 CANON_FORM = f"cargo install --locked --git {URL} restact"
 

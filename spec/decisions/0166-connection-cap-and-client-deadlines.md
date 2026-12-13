@@ -285,8 +285,7 @@ Consumer ADR-0052.
 - **`/mcp` facet.** Stateless JSON requests on counted connections; no long-lived stream.
 - **`plugins/` skills.** Configuration and error cheat-sheet rows only; no script changes.
 - **Embedders.** `restactd::run` serves through the same loops, with the same variables and defaults.
-  The open-file raise applies to the whole embedding process. stackumi takes the cap and deadlines as
-  they are.
+  The open-file raise applies to the whole embedding process.
 
 ## Residual risk
 

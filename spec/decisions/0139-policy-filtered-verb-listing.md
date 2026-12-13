@@ -295,7 +295,6 @@ For restact/restact#47, against the draft on `main`:
 
 ## Channel reach
 
-Per stackumi ADR-0052:
 - **HTTP API**: filtered listing, `Vary`/`private`, `401` on a bad credential.
 - **Host `/mcp` facet**: `list_verbs` filtered; `tools/list` unchanged.
 - **`restact mcp` bridge**: `tools/list` is built from discovery fetched with the request's bearer,
