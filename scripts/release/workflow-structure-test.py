@@ -1078,7 +1078,7 @@ def check_release_r3(t, d):
     # --verify-tag: the draft is created only for a tag that exists.
     if res['absent'] is not None and not any(c.startswith('release create') and '--verify-tag' in c for c in res['absent'][1]):
         out.append('R43-STATE-EXEC publish: gh release create must pass --verify-tag')
-    # R48: the pins step runs whenever the repository is not private, nothing narrower.
+    # R48: the pins step runs for a public run that is not a nightly, nothing narrower.
     i_pins = _find(d['jobs']['verify'], _is_pins)
     if i_pins is None or steps(d['jobs']['verify'])[i_pins].get('if') != '${{ %s }}' % NOT_NIGHTLY_SHAPE:
         out.append('R48-PINS-IF verify: the pins step must carry exactly `if: ${{ %s }}`' % NOT_NIGHTLY_SHAPE)
@@ -1840,8 +1840,8 @@ REAL = {'release': '.github/workflows/release.yml', 'docker': '.github/workflows
 # check or three-target checksums) is keyed on the preflight channel, not on privacy. Conditions are EVALUATED
 # (a small GitHub-expression evaluator), the preflight step and the checksums step are EXECUTED against stubs,
 # so the cases pin behaviour and not the spelling of an expression. The older exact-spelling rules (N02, N16-IF,
-# R23, R39, R48, R50-DOCS-IF, R50-DOCS-VERIFY-IF and the good fixture) pin the private-only design and are
-# replaced by these in the change that makes them green.
+# R23, R39, R48, R50-DOCS-IF, R50-DOCS-VERIFY-IF and the good fixture) were updated to the public-nightly
+# spellings and are kept beside these, which pin the behaviour.
 
 _GH_TOK = re.compile(r"\s*(?:(\d+(?:\.\d+)?)|'((?:[^']|'')*)'|([A-Za-z_][\w.\-]*)|(==|!=|&&|\|\||[()!,]))")
 
@@ -2053,6 +2053,38 @@ def _pf_case_public(d, event, channel='', private=False, var='', ref='refs/heads
         return r.returncode, r.stdout + r.stderr, rd_(outf), [l for l in rd_(logf).split('\n') if l]
 
 
+PRIVATE_ONLY = "${{ github.event.repository.private != true }}"
+
+
+def private_only_reverts():
+    """[(name, fn(d) -> bool)]: each puts back one of origin/main's private-only spellings (restact/restactd#2139)."""
+    def set_if(job, pred, val):
+        def f(d):
+            for x in ([d['jobs'][job]] if pred is None else steps(d['jobs'][job])):
+                if pred is None or pred(x):
+                    x['if'] = val
+                    return True
+            return False
+        return f
+
+    def sub_run(job, pred, old, new):
+        def f(d):
+            return bool(_step_sub(d['jobs'][job], pred, old, new))
+        return f
+    is_docs_sha = lambda x: 'restactd-docs-v' in x.get('run', '') and 'sha256sum' in x.get('run', '')
+    return [
+        ('the preflight job if on private only', set_if('preflight', None, "${{ github.event_name != 'schedule' || github.event.repository.private == true }}")),
+        ('the preflight step refusing unless private', sub_run('preflight', lambda x: 'preflight.sh' in x.get('run', ''), 'if [ "$PRIVATE" != true ] && [ "${NIGHTLY_PRERELEASE,,}" != true ]; then', 'if [ "$PRIVATE" != true ]; then')),
+        ('publish-nightly on private only', lambda d: bool(d['jobs']['publish-nightly'].update({'if': d['jobs']['publish-nightly']['if'].replace(
+            "(github.event.repository.private == true || vars.NIGHTLY_PRERELEASE == 'true')", 'github.event.repository.private == true')}) or True)),
+        ('build-hosted skipped for private only', set_if('build-hosted', None, PRIVATE_ONLY)),
+        ('docs skipped for private only', set_if('docs', None, PRIVATE_ONLY)),
+        ('the docs .sha256 step skipped for private only', set_if('verify', is_docs_sha, PRIVATE_ONLY)),
+        ('the pins step skipped for private only', set_if('verify', _is_pins, PRIVATE_ONLY)),
+        ('checksums.sh --x86-only for private only', sub_run('verify', _is_xonly, ' || [ "$CHANNEL" = nightly ]', '')),
+    ]
+
+
 def public_nightly_cases(d):
     """[(description, None | why not)] for the public-nightly design. Every case reads the file it is given."""
     res = []
@@ -2074,6 +2106,8 @@ def public_nightly_cases(d):
     for ev, priv, var, want, why in (
             ('schedule', True, '', True, 'a private schedule runs (unchanged)'),
             ('schedule', False, 'true', True, 'a public schedule with NIGHTLY_PRERELEASE=true runs'),
+            ('schedule', False, 'True', True, 'a public schedule with NIGHTLY_PRERELEASE=True runs (expression comparison ignores case)'),
+            ('schedule', False, 'TRUE', True, 'a public schedule with NIGHTLY_PRERELEASE=TRUE runs (expression comparison ignores case)'),
             ('schedule', False, '', False, 'a public schedule with the variable unset does nothing'),
             ('schedule', False, 'false', False, 'a public schedule with NIGHTLY_PRERELEASE=false does nothing'),
             ('schedule', False, 'yes', False, 'a public schedule with NIGHTLY_PRERELEASE=yes does nothing (only true counts)'),
@@ -2124,6 +2158,10 @@ def public_nightly_cases(d):
                  lambda *a: ran_nightly(*a, extra=('--skip-unchanged', '--ref'))),
                 ('P03 a public channel=nightly dispatch with NIGHTLY_PRERELEASE=true builds the nightly', _pf_case_public(d, 'workflow_dispatch', channel='nightly', private=False, var='true'),
                  lambda *a: ran_nightly(*a, extra=('--ref',))),
+                ('P03 a public schedule with NIGHTLY_PRERELEASE=True builds the nightly (the shell check agrees with the expressions)', _pf_case_public(d, 'schedule', private=False, var='True'),
+                 lambda *a: ran_nightly(*a, extra=('--skip-unchanged', '--ref'))),
+                ('P03 a public channel=nightly dispatch with NIGHTLY_PRERELEASE=TRUE builds the nightly', _pf_case_public(d, 'workflow_dispatch', channel='nightly', private=False, var='TRUE'),
+                 lambda *a: ran_nightly(*a, extra=('--ref',))),
                 ('P03 a public schedule without the variable is refused', _pf_case_public(d, 'schedule', private=False, var=''), refused),
                 ('P03 a public nightly dispatch without the variable is refused', _pf_case_public(d, 'workflow_dispatch', channel='nightly', private=False, var=''), refused),
                 ('P03 a public nightly dispatch with NIGHTLY_PRERELEASE=false is refused', _pf_case_public(d, 'workflow_dispatch', channel='nightly', private=False, var='false'), refused),
@@ -2148,6 +2186,7 @@ def public_nightly_cases(d):
     for desc, kw, want in (
             ('a private nightly publishes (unchanged)', dict(private=True), True),
             ('a public nightly with NIGHTLY_PRERELEASE=true publishes', dict(private=False, var='true'), True),
+            ('a public nightly with NIGHTLY_PRERELEASE=TRUE publishes (expression comparison ignores case)', dict(private=False, var='TRUE'), True),
             ('a public nightly without the variable does not publish', dict(private=False, var=''), False),
             ('a public nightly with NIGHTLY_PRERELEASE=false does not publish', dict(private=False, var='false'), False),
             ('an unknown visibility without the variable does not publish', dict(private=None, var=''), False),
@@ -2381,6 +2420,17 @@ def main():
     # restact/restactd#2139: nightly prereleases from a public repository.
     for desc, why in public_nightly_cases(rd):
         row(why is None, f'public nightly: {desc}', why or '')
+    # The P-cases must fail on the old private-only spellings: each revert alone, then all together.
+    reverts = private_only_reverts()
+    for name, fn in reverts + [('all of them', None)]:
+        md = copy.deepcopy(rd)
+        if fn is None:
+            applied = all(f(md) for _, f in reverts)
+        else:
+            applied = fn(md)
+        failed = [dsc for dsc, why in public_nightly_cases(md) if why is not None] if applied else []
+        row(applied and bool(failed), f'public nightly cases fail with {name} restored',
+            'the revert did not apply to release.yml' if not applied else 'every public-nightly case still passes')
     print(f'\n{ok} passed, {bad} failed')
     sys.exit(1 if bad else 0)
 
