@@ -9,8 +9,11 @@
 #   4. a downstream milestone marker written `M<digits> T<digits>` (M19 T19.40);
 #   5. a private downstream file name from PRIVATE_FILES below;
 #   6. a private repository name from PRIVATE_REPOS below;
-#   7. the private downstream product, stackumi, by name in any case. The `noreply@stackumi.invalid`
-#      author address in the vendored QuickJS patch headers is exempt (the patches are pinned).
+#   7. the private downstream product, stackumi, by name in any case. Two pinned strings are exempt:
+#      the `noreply@stackumi.invalid` author address in the vendored QuickJS patch headers, and the
+#      old-org concepts.md link in the compose.wit doc comment (and the bindings generated from it),
+#      which the wasm-runner calibration fingerprints. Point that link at restact/restact, and drop
+#      its exemption here, at the next calibration re-run.
 # A line carrying the marker `internal-refs:allow` passes only when the token sits in its code, not in its
 # trailing comment (e.g. a path the code itself skips).
 # Bare milestone ids (M4, M8) are not matched: M3 is a public term (the M3 auth posture).
@@ -82,7 +85,7 @@ for r in "${PRIVATE_REPOS[@]}"; do scan 'private-repo' "(?<![A-Za-z0-9_-])$r(?![
 # Rule 7: drop the exempt patch author address from each line, then test what remains.
 product='(?i)(?<![a-z0-9_-])stackumi(?![a-z0-9_-])'
 rule7="$(grep_scope "$product" | allow_filter "$product" \
-  | perl -ne 'my $l=$_; $l =~ s{noreply\@stackumi\.invalid}{}gi; print if $l =~ /(?<![a-z0-9_-])stackumi(?![a-z0-9_-])/i' \
+  | perl -ne 'my $l=$_; $l =~ s{noreply\@stackumi\.invalid}{}gi; $l =~ s{github\.com/stackumi/restact/blob/main/concepts\.md}{}g; print if $l =~ /(?<![a-z0-9_-])stackumi(?![a-z0-9_-])/i' \
   | sed 's|^|[private-product] |')" || exit 2
 if [ -n "$rule7" ]; then printf '%s\n' "$rule7"; fail=1; fi
 
