@@ -648,31 +648,37 @@ fn the_plans_member_count_check_counts_the_owner_stamp() {
 
 #[test]
 fn seed_apply_hash_integrity_and_tamper_cases() {
-    the_spy_sees_the_executor_calls_it_is_built_to_see();
-    the_bytes_deployed_and_written_are_the_bytes_the_plan_hashed();
-    a_module_changed_after_the_plan_is_refused_and_never_compiled();
-    an_optional_entry_changed_after_the_plan_warns_and_the_rest_apply();
-    a_text_file_changed_after_the_plan_writes_nothing_of_its_object();
-    a_reboot_redeploys_an_anonymous_owned_verb_with_the_new_bytes();
+    crate::tests::test_support::run_cases!(
+        the_spy_sees_the_executor_calls_it_is_built_to_see,
+        the_bytes_deployed_and_written_are_the_bytes_the_plan_hashed,
+        a_module_changed_after_the_plan_is_refused_and_never_compiled,
+        an_optional_entry_changed_after_the_plan_warns_and_the_rest_apply,
+        a_text_file_changed_after_the_plan_writes_nothing_of_its_object,
+        a_reboot_redeploys_an_anonymous_owned_verb_with_the_new_bytes,
+    );
 }
 
 #[test]
 fn seed_apply_ownership_and_native_shadow_cases() {
-    a_route_another_principal_owns_is_refused_before_anything_is_compiled();
-    a_route_recorded_as_deployed_by_another_principal_is_refused_even_with_an_anonymous_policy_owner();
-    a_verb_entry_at_a_natives_key_or_under_a_shadow_denying_one_is_refused_and_one_under_an_allowing_one_is_not();
-    a_required_verb_entry_at_a_natives_key_refuses_the_apply();
-    an_owner_who_takes_the_route_between_prepare_and_commit_is_refused_by_the_recheck_under_the_lock();
-    a_required_refusal_stops_the_apply_and_keeps_the_earlier_entries();
-    an_object_another_principal_owns_keeps_its_members_when_its_acl_refuses_anonymous();
+    crate::tests::test_support::run_cases!(
+        a_route_another_principal_owns_is_refused_before_anything_is_compiled,
+        a_route_recorded_as_deployed_by_another_principal_is_refused_even_with_an_anonymous_policy_owner,
+        a_verb_entry_at_a_natives_key_or_under_a_shadow_denying_one_is_refused_and_one_under_an_allowing_one_is_not,
+        a_required_verb_entry_at_a_natives_key_refuses_the_apply,
+        an_owner_who_takes_the_route_between_prepare_and_commit_is_refused_by_the_recheck_under_the_lock,
+        a_required_refusal_stops_the_apply_and_keeps_the_earlier_entries,
+        an_object_another_principal_owns_keeps_its_members_when_its_acl_refuses_anonymous,
+    );
 }
 
 #[test]
 fn seed_apply_coupled_anchors_and_locking_cases() {
-    a_coupled_anchor_another_principal_owns_refuses_the_verb();
-    a_coupled_verb_that_fails_to_prepare_leaves_no_anchor_behind();
-    a_coupled_verb_compiles_outside_every_section_and_commits_inside_the_one_holding_its_anchor();
-    an_uncoupled_verb_still_commits_inside_a_section_and_compiles_outside();
+    crate::tests::test_support::run_cases!(
+        a_coupled_anchor_another_principal_owns_refuses_the_verb,
+        a_coupled_verb_that_fails_to_prepare_leaves_no_anchor_behind,
+        a_coupled_verb_compiles_outside_every_section_and_commits_inside_the_one_holding_its_anchor,
+        an_uncoupled_verb_still_commits_inside_a_section_and_compiles_outside,
+    );
 }
 
 #[test]

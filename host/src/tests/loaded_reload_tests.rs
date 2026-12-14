@@ -306,10 +306,12 @@ async fn w4_a_reload_that_waits_behind_a_queued_deploy_past_its_wait_answers_bus
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn scenario_group_01_w3_a_reload_from() {
-    w3_a_reload_from_disk_compiles_nothing_and_takes_no_slot().await;
-    w4_a_reload_compile_takes_a_ring_turn_behind_a_queued_deploy_and_a_first_use_goes_ahead().await;
-    w4_a_reload_that_waits_behind_a_queued_deploy_past_its_wait_answers_busy().await;
+async fn w3_a_reload_compile_waits_cases() {
+    crate::tests::test_support::run_async_cases!(
+        w3_a_reload_from_disk_compiles_nothing_and_takes_no_slot,
+        w4_a_reload_compile_takes_a_ring_turn_behind_a_queued_deploy_and_a_first_use_goes_ahead,
+        w4_a_reload_that_waits_behind_a_queued_deploy_past_its_wait_answers_busy,
+    );
 }
 
 // ------------------------------------------------------------------------------------------ a key cycling its verbs
@@ -483,10 +485,12 @@ async fn w8_a_deploy_by_a_named_caller_over_http_charges_that_caller() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn scenario_group_02_w8_an_anonymous_deploy() {
-    w8_an_anonymous_deploy_on_an_open_host_charges_the_anonymous_key().await;
-    w8_an_anonymous_rollback_and_policy_write_charge_the_anonymous_key().await;
-    w8_a_deploy_by_a_named_caller_over_http_charges_that_caller().await;
+async fn w8_an_anonymous_rollback_deploy_cases() {
+    crate::tests::test_support::run_async_cases!(
+        w8_an_anonymous_deploy_on_an_open_host_charges_the_anonymous_key,
+        w8_an_anonymous_rollback_and_policy_write_charge_the_anonymous_key,
+        w8_a_deploy_by_a_named_caller_over_http_charges_that_caller,
+    );
 }
 
 /// The root caller pays for the first call, also for a composed callee another principal deployed.
@@ -516,10 +520,12 @@ fn w8_a_hit_by_another_key_leaves_the_key_unchanged() {
 }
 
 #[test]
-fn scenario_group_09_w8_a_deploy_charges() {
-    w8_a_deploy_charges_the_deployers_key();
-    w8_a_first_call_charges_the_root_caller_also_for_a_composed_callee();
-    w8_a_hit_by_another_key_leaves_the_key_unchanged();
+fn w8_a_deploy_first_another_cases() {
+    crate::tests::test_support::run_cases!(
+        w8_a_deploy_charges_the_deployers_key,
+        w8_a_first_call_charges_the_root_caller_also_for_a_composed_callee,
+        w8_a_hit_by_another_key_leaves_the_key_unchanged,
+    );
 }
 
 /// Two hooks per event, because the first write to an object is its create: whichever the host fires is the one
@@ -578,9 +584,11 @@ async fn w8_a_delete_firing_a_hook_registered_by_someone_else_charges_the_delete
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn scenario_group_03_w8_a_put_firing() {
-    w8_a_put_firing_a_hook_registered_by_someone_else_charges_the_writer().await;
-    w8_a_delete_firing_a_hook_registered_by_someone_else_charges_the_deleter().await;
+async fn w8_a_firing_delete_cases() {
+    crate::tests::test_support::run_async_cases!(
+        w8_a_put_firing_a_hook_registered_by_someone_else_charges_the_writer,
+        w8_a_delete_firing_a_hook_registered_by_someone_else_charges_the_deleter,
+    );
 }
 
 /// A capability write inside a verb that fires a hook charges the tree's root caller.
@@ -619,9 +627,11 @@ async fn w8_a_schedules_call_charges_its_registrant() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn scenario_group_04_w8_a_capability_write() {
-    w8_a_capability_write_firing_a_hook_charges_the_root_caller().await;
-    w8_a_schedules_call_charges_its_registrant().await;
+async fn w8_a_capability_schedules_cases() {
+    crate::tests::test_support::run_async_cases!(
+        w8_a_capability_write_firing_a_hook_charges_the_root_caller,
+        w8_a_schedules_call_charges_its_registrant,
+    );
 }
 
 /// Seeded content is host-initiated work: the host key, which is not a subject.
@@ -700,11 +710,13 @@ async fn w9_two_keys_missing_the_same_evicted_sha_share_one_compile() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn scenario_group_05_w3_concurrent_reloads_of() {
-    w3_concurrent_reloads_of_an_evicted_sha_open_the_disk_entry_once().await;
-    w5_a_key_cycling_its_verbs_does_not_starve_another_keys_deploy().await;
-    w5_a_first_call_of_its_own_verb_is_served_ahead_of_another_keys_reloads().await;
-    w9_two_keys_missing_the_same_evicted_sha_share_one_compile().await;
+async fn w3_concurrent_reloads_cycling_first_keys_cases() {
+    crate::tests::test_support::run_async_cases!(
+        w3_concurrent_reloads_of_an_evicted_sha_open_the_disk_entry_once,
+        w5_a_key_cycling_its_verbs_does_not_starve_another_keys_deploy,
+        w5_a_first_call_of_its_own_verb_is_served_ahead_of_another_keys_reloads,
+        w9_two_keys_missing_the_same_evicted_sha_share_one_compile,
+    );
 }
 
 /// The attack: A queues five reloads of its own, then calls V's evicted verb S (behind the five in A's FIFO); V calls S.
@@ -785,10 +797,12 @@ async fn w9_a_waiter_that_gives_up_leaves_the_item_for_the_others() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn scenario_group_06_w9_a_victim_reload() {
-    w9_a_victim_reload_joined_by_a_long_queue_is_served_in_the_victims_own_next_turn().await;
-    w9_when_the_other_keys_turn_reaches_the_item_first_the_waiters_turn_is_not_spent().await;
-    w9_a_waiter_that_gives_up_leaves_the_item_for_the_others().await;
+async fn w9_a_victim_other_waiter_cases() {
+    crate::tests::test_support::run_async_cases!(
+        w9_a_victim_reload_joined_by_a_long_queue_is_served_in_the_victims_own_next_turn,
+        w9_when_the_other_keys_turn_reaches_the_item_first_the_waiters_turn_is_not_spent,
+        w9_a_waiter_that_gives_up_leaves_the_item_for_the_others,
+    );
 }
 
 /// When every waiter of a key has given up, that key's FIFO no longer holds the item: A's turn goes to A's next item.
@@ -858,10 +872,12 @@ async fn w9_a_pick_and_a_leave_at_the_same_moment_have_exactly_one_winner() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn scenario_group_07_w9_a_key_whose() {
-    w9_a_key_whose_every_waiter_gave_up_no_longer_queues_the_item().await;
-    w9_a_picked_waiter_outlives_its_wait_time_and_the_others_get_the_outcome().await;
-    w9_a_pick_and_a_leave_at_the_same_moment_have_exactly_one_winner().await;
+async fn w9_a_whose_picked_pick_cases() {
+    crate::tests::test_support::run_async_cases!(
+        w9_a_key_whose_every_waiter_gave_up_no_longer_queues_the_item,
+        w9_a_picked_waiter_outlives_its_wait_time_and_the_others_get_the_outcome,
+        w9_a_pick_and_a_leave_at_the_same_moment_have_exactly_one_winner,
+    );
 }
 
 /// Rule 2: of one key's waiters, the one with more time left runs the compile, so the compile is not cut at the
@@ -937,10 +953,12 @@ async fn w9_a_deadline_end_of_the_runner_shares_no_outcome_and_keeps_the_victims
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn scenario_group_08_w9_the_waiter_with() {
-    w9_the_waiter_with_more_time_left_runs_the_compile().await;
-    w9_a_crash_in_a_turn_shares_no_outcome_and_keeps_the_victims_place().await;
-    w9_a_deadline_end_of_the_runner_shares_no_outcome_and_keeps_the_victims_place().await;
+async fn w9_the_waiter_crash_deadline_cases() {
+    crate::tests::test_support::run_async_cases!(
+        w9_the_waiter_with_more_time_left_runs_the_compile,
+        w9_a_crash_in_a_turn_shares_no_outcome_and_keeps_the_victims_place,
+        w9_a_deadline_end_of_the_runner_shares_no_outcome_and_keeps_the_victims_place,
+    );
 }
 
 // ------------------------------------------------------------------------------------------ a worker bound below the floor
@@ -987,7 +1005,9 @@ fn x3_a_worker_bound_below_the_floor_evicts_and_reopens_but_answers_right() {
 }
 
 #[test]
-fn scenario_group_10_w8_seeded_examples_charge() {
-    w8_seeded_examples_charge_the_host_key();
-    x3_a_worker_bound_below_the_floor_evicts_and_reopens_but_answers_right();
+fn w8_seeded_examples_worker_cases() {
+    crate::tests::test_support::run_cases!(
+        w8_seeded_examples_charge_the_host_key,
+        x3_a_worker_bound_below_the_floor_evicts_and_reopens_but_answers_right,
+    );
 }

@@ -533,11 +533,13 @@ async fn a_mismatching_signature_is_403_and_takes_no_claim_and_runs_nothing() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_01_a_valid_delivery_runs() {
-    a_valid_delivery_runs_once_and_its_redelivery_is_an_empty_200_replay().await;
-    a_percent_encoded_spelling_of_the_route_is_the_same_identity().await;
-    a_verifiers_entry_written_as_the_alias_lists_the_canonical_route().await;
-    a_mismatching_signature_is_403_and_takes_no_claim_and_runs_nothing().await;
+async fn a_valid_delivery_encoded_entry_signature_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_valid_delivery_runs_once_and_its_redelivery_is_an_empty_200_replay,
+        a_percent_encoded_spelling_of_the_route_is_the_same_identity,
+        a_verifiers_entry_written_as_the_alias_lists_the_canonical_route,
+        a_mismatching_signature_is_403_and_takes_no_claim_and_runs_nothing,
+    );
 }
 
 /// Plan: each step-4 reason is `403 signature-invalid` in the draft's order (missing, then malformed, then the
@@ -676,11 +678,13 @@ async fn a_422_from_the_verb_releases_the_claim_and_the_redelivery_runs() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_02_each_step_4_reason() {
-    each_step_4_reason_is_a_403_and_never_reaches_the_backend().await;
-    a_delivery_that_reaches_the_verb_by_inheritance_is_403_forbidden().await;
-    every_step_5_failure_is_the_same_503_and_the_listing_is_checked_before_any_lookup().await;
-    a_422_from_the_verb_releases_the_claim_and_the_redelivery_runs().await;
+async fn each_step_reason_reaches_failure_verb_cases() {
+    crate::tests::test_support::run_async_cases!(
+        each_step_4_reason_is_a_403_and_never_reaches_the_backend,
+        a_delivery_that_reaches_the_verb_by_inheritance_is_403_forbidden,
+        every_step_5_failure_is_the_same_503_and_the_listing_is_checked_before_any_lookup,
+        a_422_from_the_verb_releases_the_claim_and_the_redelivery_runs,
+    );
 }
 
 /// Plan: "a delivery while the first is in flight is 409", and "a disconnect mid-run, then a resend, gives 409;
@@ -874,12 +878,14 @@ async fn a_worker_reply_marked_unknown_outcome_leaves_the_delivery_accepted() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn scenario_group_06_a_delivery_in_flight() {
-    a_delivery_in_flight_is_409_and_a_disconnect_changes_nothing().await;
-    a_worker_that_commits_and_returns_no_reply_leaves_the_delivery_accepted().await;
-    a_store_fault_at_the_commit_leaves_the_delivery_accepted_and_the_redelivery_runs_nothing().await;
-    an_atomic_action_faulted_at_its_commit_keeps_its_idempotency_key_and_a_retry_runs_nothing().await;
-    a_worker_reply_marked_unknown_outcome_leaves_the_delivery_accepted().await;
+async fn a_delivery_flight_commits_fault_action_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_delivery_in_flight_is_409_and_a_disconnect_changes_nothing,
+        a_worker_that_commits_and_returns_no_reply_leaves_the_delivery_accepted,
+        a_store_fault_at_the_commit_leaves_the_delivery_accepted_and_the_redelivery_runs_nothing,
+        an_atomic_action_faulted_at_its_commit_keeps_its_idempotency_key_and_a_retry_runs_nothing,
+        a_worker_reply_marked_unknown_outcome_leaves_the_delivery_accepted,
+    );
 }
 
 /// D17: step 5 (the reference read, before any MAC) is reachable by an anonymous sender holding only a
@@ -994,11 +1000,13 @@ async fn a_delivery_that_runs_spends_the_webhook_account_only() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_03_a_full_owner_guard() {
-    a_full_owner_guard_refuses_that_owner_only_and_names_its_scope().await;
-    a_full_host_guard_names_the_host_variable().await;
-    a_delivery_is_refused_when_the_owners_webhook_account_is_spent().await;
-    a_delivery_that_runs_spends_the_webhook_account_only().await;
+async fn a_full_owner_host_refused_runs_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_full_owner_guard_refuses_that_owner_only_and_names_its_scope,
+        a_full_host_guard_names_the_host_variable,
+        a_delivery_is_refused_when_the_owners_webhook_account_is_spent,
+        a_delivery_that_runs_spends_the_webhook_account_only,
+    );
 }
 
 /// D19: a verified delivery runs as anonymous even when it carries a credential, and the credential's scope, any
@@ -1148,11 +1156,13 @@ async fn a_native_compose_to_a_verify_gated_verb_is_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_04_a_verified_delivery_runs() {
-    a_verified_delivery_runs_anonymous_and_sees_no_actor_or_scope().await;
-    a_delivery_with_an_idempotency_key_stores_none_and_an_unsigned_request_is_refused().await;
-    a_composed_call_to_a_verify_gated_verb_is_refused().await;
-    a_native_compose_to_a_verify_gated_verb_is_refused().await;
+async fn a_verified_delivery_idempotency_call_compose_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_verified_delivery_runs_anonymous_and_sees_no_actor_or_scope,
+        a_delivery_with_an_idempotency_key_stores_none_and_an_unsigned_request_is_refused,
+        a_composed_call_to_a_verify_gated_verb_is_refused,
+        a_native_compose_to_a_verify_gated_verb_is_refused,
+    );
 }
 
 /// The MCP facet answers a verify-gated verb `403 signature-invalid`, reason `missing-header`, and takes no claim
@@ -1253,10 +1263,13 @@ async fn the_audit_line_escapes_the_route_and_names_an_outcome_when_no_reason_fi
     assert_eq!(lines[2], "webhook-audit: outcome=released scheme=github route=r");
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn scenario_group_08_a_refusal_writes_an() {
-    a_refusal_writes_an_audit_line_with_the_reason_and_never_the_signature().await;
-    the_audit_line_escapes_the_route_and_names_an_outcome_when_no_reason_fits().await;
+#[test]
+fn a_refusal_writes_line_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        a_refusal_writes_an_audit_line_with_the_reason_and_never_the_signature,
+        the_audit_line_escapes_the_route_and_names_an_outcome_when_no_reason_fits,
+    );
 }
 
 /// A server MUST ignore `Idempotency-Key` on a verify-gated route (draft, "Idempotency-Key"), so a signed delivery
@@ -1282,10 +1295,12 @@ async fn a_signed_delivery_with_a_repeated_idempotency_key_runs() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_05_the_mcp_facet_gets() {
-    the_mcp_facet_gets_signature_invalid_missing_header_and_takes_no_claim().await;
-    schedule_and_subscription_entries_are_refused_and_take_no_claim().await;
-    a_signed_delivery_with_a_repeated_idempotency_key_runs().await;
+async fn the_mcp_facet_subscription_delivery_cases() {
+    crate::tests::test_support::run_async_cases!(
+        the_mcp_facet_gets_signature_invalid_missing_header_and_takes_no_claim,
+        schedule_and_subscription_entries_are_refused_and_take_no_claim,
+        a_signed_delivery_with_a_repeated_idempotency_key_runs,
+    );
 }
 
 // ---- PostgreSQL ---------------------------------------------------------------------------------------------
@@ -1452,9 +1467,11 @@ async fn a_full_anonymous_share_refuses_a_delivery_429_before_its_pre_signature_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn scenario_group_07_repeated_readers_entries_cost() {
-    repeated_readers_entries_cost_one_pre_signature_read_per_delivery().await;
-    a_full_read_limiter_refuses_a_delivery_before_its_pre_signature_reads().await;
-    a_delivery_holds_its_read_permit_across_the_pre_signature_reads_and_not_the_run().await;
-    a_full_anonymous_share_refuses_a_delivery_429_before_its_pre_signature_reads().await;
+async fn repeated_readers_entries_read_holds_anonymous_cases() {
+    crate::tests::test_support::run_async_cases!(
+        repeated_readers_entries_cost_one_pre_signature_read_per_delivery,
+        a_full_read_limiter_refuses_a_delivery_before_its_pre_signature_reads,
+        a_delivery_holds_its_read_permit_across_the_pre_signature_reads_and_not_the_run,
+        a_full_anonymous_share_refuses_a_delivery_429_before_its_pre_signature_reads,
+    );
 }

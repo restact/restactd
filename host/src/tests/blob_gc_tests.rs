@@ -915,11 +915,13 @@ impl sc::Rig for FsRig {
 
 #[test]
 fn u10_to_u13_fs_failure_boot_and_checkpoint_cases() {
-    u10_fs_a_failed_state_write_never_leaves_a_count_low();
-    u10_fs_a_failed_index_write_keeps_the_blob_of_the_row_that_landed();
-    u11_fs_boot_rebuilds_meta_and_the_pass_removes_only_unreferenced_blobs();
-    u12_only_the_four_deploy_sites_call_put_blob_and_data_uses_put_data_blob();
-    u13_fs_a_live_checkpoint_defers_reclaim_until_the_copy_ends();
+    crate::tests::test_support::run_cases!(
+        u10_fs_a_failed_state_write_never_leaves_a_count_low,
+        u10_fs_a_failed_index_write_keeps_the_blob_of_the_row_that_landed,
+        u11_fs_boot_rebuilds_meta_and_the_pass_removes_only_unreferenced_blobs,
+        u12_only_the_four_deploy_sites_call_put_blob_and_data_uses_put_data_blob,
+        u13_fs_a_live_checkpoint_defers_reclaim_until_the_copy_ends,
+    );
 }
 
 #[test]
@@ -1011,6 +1013,14 @@ fn fs_killed_release_leaves(point: crate::store::ReleaseKillPoint, tag: &str) ->
 }
 
 /// Killed releases across all three kill points leave nothing after the parent's release.
+///
+/// `fs_a_release_killed_after_its_meta_step_leaves_nothing_after_the_parents_release`: A kill after the meta change and before the pin-index entry is removed leaves an entry the parent's
+/// release visits, because it reads the index directory.
+///
+/// `fs_a_release_killed_between_the_bytes_and_the_meta_leaves_nothing_after_the_parents_release`: A kill between the bytes' removal and the meta's removal leaves a pinned meta with no bytes.
+///
+/// `fs_a_release_killed_before_it_changes_anything_is_cleaned_up_by_the_parents_release`: A kill before the release changes anything leaves the pin and its index entry, which the parent's
+/// release finds and reclaims.
 fn fs_killed_releases_leave_nothing_after_parents_release() {
     use crate::store::ReleaseKillPoint::*;
     for (point, tag) in [(AfterMetaStep, "k1fs"), (AfterBytesRemoved, "k2fs"), (BeforeUnpin, "k3fs")] {
@@ -1219,15 +1229,17 @@ fn a_temp_file_name_parses_back_to_its_target_and_writer() {
 
 #[test]
 fn fs_killed_release_and_temp_file_cleanup_cases() {
-    fs_killed_releases_leave_nothing_after_parents_release();
-    fs_the_boot_pass_deletes_leftover_blob_temp_files();
-    fs_the_boot_rebuild_deletes_leftover_state_temp_files();
-    fs_discard_writer_temp_removes_only_that_pids_blob_temp_files();
-    fs_the_boot_rebuild_deletes_leftover_root_temp_files();
-    fs_discard_writer_temp_removes_only_that_pids_root_temp_files();
-    fs_an_unremovable_temp_file_does_not_stop_the_boot_passes();
-    fs_the_runtime_recounts_leave_a_live_state_temp_file();
-    a_temp_file_name_parses_back_to_its_target_and_writer();
+    crate::tests::test_support::run_cases!(
+        fs_killed_releases_leave_nothing_after_parents_release,
+        fs_the_boot_pass_deletes_leftover_blob_temp_files,
+        fs_the_boot_rebuild_deletes_leftover_state_temp_files,
+        fs_discard_writer_temp_removes_only_that_pids_blob_temp_files,
+        fs_the_boot_rebuild_deletes_leftover_root_temp_files,
+        fs_discard_writer_temp_removes_only_that_pids_root_temp_files,
+        fs_an_unremovable_temp_file_does_not_stop_the_boot_passes,
+        fs_the_runtime_recounts_leave_a_live_state_temp_file,
+        a_temp_file_name_parses_back_to_its_target_and_writer,
+    );
 }
 
 /// The releases that must keep a blob, and the one that must free it, on every store.

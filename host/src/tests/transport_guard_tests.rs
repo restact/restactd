@@ -404,25 +404,31 @@ async fn cross_origin_star_admits_preflighted_refuses_simple() {
     }
 }
 
-#[tokio::test]
-async fn host_guard_all_cases() {
-    host_guard_refuses_forged_host().await;
-    host_guard_admits_loopback_names_any_port().await;
-    host_guard_admits_request_without_host().await;
-    host_guard_exempts_health_probes().await;
-    host_guard_ip_literal_must_be_listed().await;
-    host_guard_checks_request_target_authority().await;
-    host_guard_rejects_malformed_host().await;
-    host_guard_refuses_trailing_dot().await;
-    host_guard_admits_listed_name().await;
-    host_guard_star_disables_check().await;
+#[test]
+fn host_guard_all_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        host_guard_refuses_forged_host,
+        host_guard_admits_loopback_names_any_port,
+        host_guard_admits_request_without_host,
+        host_guard_exempts_health_probes,
+        host_guard_ip_literal_must_be_listed,
+        host_guard_checks_request_target_authority,
+        host_guard_rejects_malformed_host,
+        host_guard_refuses_trailing_dot,
+        host_guard_admits_listed_name,
+        host_guard_star_disables_check,
+    );
 }
 
-#[tokio::test]
-async fn cross_origin_guard_all_cases() {
-    cross_origin_refuses_cross_site_unsafe_requests().await;
-    cross_origin_admits_same_origin_and_non_browser().await;
-    cross_origin_ignores_safe_methods_off_mcp().await;
-    cross_origin_admits_listed_cors_origin().await;
-    cross_origin_star_admits_preflighted_refuses_simple().await;
+#[test]
+fn cross_origin_guard_all_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        cross_origin_refuses_cross_site_unsafe_requests,
+        cross_origin_admits_same_origin_and_non_browser,
+        cross_origin_ignores_safe_methods_off_mcp,
+        cross_origin_admits_listed_cors_origin,
+        cross_origin_star_admits_preflighted_refuses_simple,
+    );
 }

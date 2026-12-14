@@ -508,29 +508,38 @@ async fn adr0148_neg_a_non_writer_gets_403_not_412_with_a_stale_or_a_current_tag
     }
 }
 
-#[tokio::test]
-async fn adr0148_policy_etag_change_stale_and_reader_cases() {
-    adr0148_c1_a_policy_write_changes_the_tag_and_not_the_body().await;
-    adr0148_c2_a_stale_tag_is_refused_and_nothing_is_written().await;
-    adr0148_c3_a_policy_removal_changes_the_tag_and_a_stale_removal_is_refused().await;
-    adr0148_c4_an_identical_policy_rewrite_leaves_the_tag_unchanged().await;
-    adr0148_c6_a_reader_sees_the_tag_change_and_nothing_else().await;
+#[test]
+fn adr0148_policy_etag_change_stale_and_reader_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        adr0148_c1_a_policy_write_changes_the_tag_and_not_the_body,
+        adr0148_c2_a_stale_tag_is_refused_and_nothing_is_written,
+        adr0148_c3_a_policy_removal_changes_the_tag_and_a_stale_removal_is_refused,
+        adr0148_c4_an_identical_policy_rewrite_leaves_the_tag_unchanged,
+        adr0148_c6_a_reader_sees_the_tag_change_and_nothing_else,
+    );
 }
 
-#[tokio::test]
-async fn adr0148_etag_opacity_path_binding_worker_and_anchor_cases() {
-    adr0148_c7a_the_tag_is_not_a_plain_hash_of_anything_a_reader_can_compute().await;
-    adr0148_c7b_the_tag_is_bound_to_the_path().await;
-    adr0148_c7c_the_server_and_a_worker_key_serve_one_tag().await;
-    adr0148_c8_an_anchors_policy_write_changes_its_tag_and_not_a_descendants().await;
+#[test]
+fn adr0148_etag_opacity_path_binding_worker_and_anchor_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        adr0148_c7a_the_tag_is_not_a_plain_hash_of_anything_a_reader_can_compute,
+        adr0148_c7b_the_tag_is_bound_to_the_path,
+        adr0148_c7c_the_server_and_a_worker_key_serve_one_tag,
+        adr0148_c8_an_anchors_policy_write_changes_its_tag_and_not_a_descendants,
+    );
 }
 
-#[tokio::test]
-async fn adr0148_binary_etag_comparison_and_non_writer_cases() {
-    adr0148_c9a_a_binary_tag_is_not_the_content_hash().await;
-    adr0148_c9d_a_member_write_on_a_binary_object_stales_the_tag().await;
-    adr0148_c9b_a_policy_write_on_a_binary_object_stales_the_tag().await;
-    adr0148_c9c_the_content_type_is_in_the_binary_tag().await;
-    adr0148_c10_the_tag_get_serves_is_the_tag_writes_compare().await;
-    adr0148_neg_a_non_writer_gets_403_not_412_with_a_stale_or_a_current_tag().await;
+#[test]
+fn adr0148_binary_etag_comparison_and_non_writer_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        adr0148_c9a_a_binary_tag_is_not_the_content_hash,
+        adr0148_c9d_a_member_write_on_a_binary_object_stales_the_tag,
+        adr0148_c9b_a_policy_write_on_a_binary_object_stales_the_tag,
+        adr0148_c9c_the_content_type_is_in_the_binary_tag,
+        adr0148_c10_the_tag_get_serves_is_the_tag_writes_compare,
+        adr0148_neg_a_non_writer_gets_403_not_412_with_a_stale_or_a_current_tag,
+    );
 }

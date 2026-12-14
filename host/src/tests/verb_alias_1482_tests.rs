@@ -520,32 +520,41 @@ async fn va1482_empty_segment_spellings_run_nothing_the_canonical_spelling_refus
     });
 }
 
-#[tokio::test]
-async fn va1482_invoke_deploy_delete_and_policy_alias_cases() {
-    va1482_the_alias_invokes_a_function_and_an_action_like_the_canonical_spelling().await;
-    va1482_the_alias_on_an_id_bound_route_names_the_same_object().await;
-    va1482_the_management_reads_through_the_alias_equal_the_canonical_ones().await;
-    va1482_a_deploy_through_the_alias_creates_the_canonical_route_and_a_second_deploy_replaces_it().await;
-    va1482_delete_and_policy_writes_through_the_alias_hit_the_canonical_route().await;
-    va1482_a_verb_policy_decides_the_alias_as_it_decides_the_canonical_spelling().await;
-    va1482_an_object_policy_decides_an_alias_on_a_bound_verb_as_it_decides_the_canonical_spelling().await;
+#[test]
+fn va1482_invoke_deploy_delete_and_policy_alias_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        va1482_the_alias_invokes_a_function_and_an_action_like_the_canonical_spelling,
+        va1482_the_alias_on_an_id_bound_route_names_the_same_object,
+        va1482_the_management_reads_through_the_alias_equal_the_canonical_ones,
+        va1482_a_deploy_through_the_alias_creates_the_canonical_route_and_a_second_deploy_replaces_it,
+        va1482_delete_and_policy_writes_through_the_alias_hit_the_canonical_route,
+        va1482_a_verb_policy_decides_the_alias_as_it_decides_the_canonical_spelling,
+        va1482_an_object_policy_decides_an_alias_on_a_bound_verb_as_it_decides_the_canonical_spelling,
+    );
 }
 
-#[tokio::test]
-async fn va1482_auth_delegation_binding_and_second_verb_alias_cases() {
-    va1482_a_readers_matcher_gates_the_alias_as_it_gates_the_canonical_spelling().await;
-    va1482_an_anonymous_management_write_through_the_alias_is_401_like_the_canonical_one().await;
-    va1482_a_path_scoped_sub_token_gets_nothing_more_through_the_alias().await;
-    va1482_a_read_only_delegation_admits_the_alias_exactly_as_it_admits_the_canonical_spelling().await;
-    va1482_the_object_binding_gate_sees_the_canonical_object_for_an_alias_deploy().await;
-    va1482_a_second_verb_segment_is_501_for_every_method_and_before_authentication().await;
+#[test]
+fn va1482_auth_delegation_binding_and_second_verb_alias_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        va1482_a_readers_matcher_gates_the_alias_as_it_gates_the_canonical_spelling,
+        va1482_an_anonymous_management_write_through_the_alias_is_401_like_the_canonical_one,
+        va1482_a_path_scoped_sub_token_gets_nothing_more_through_the_alias,
+        va1482_a_read_only_delegation_admits_the_alias_exactly_as_it_admits_the_canonical_spelling,
+        va1482_the_object_binding_gate_sees_the_canonical_object_for_an_alias_deploy,
+        va1482_a_second_verb_segment_is_501_for_every_method_and_before_authentication,
+    );
 }
 
-#[tokio::test]
-async fn va1482_segment_root_compose_and_empty_alias_cases() {
-    va1482_a_dot_or_at_segment_is_refused_ahead_of_the_second_verb_501().await;
-    va1482_a_path_whose_first_segment_is_a_verb_is_an_unbound_verb_on_the_root().await;
-    va1482_compose_reaches_a_route_through_either_spelling_when_the_other_is_declared().await;
-    va1482_an_alias_cannot_plant_a_root_scope_verb_for_a_non_operator().await;
-    va1482_empty_segment_spellings_run_nothing_the_canonical_spelling_refuses().await;
+#[test]
+fn va1482_segment_root_compose_and_empty_alias_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        va1482_a_dot_or_at_segment_is_refused_ahead_of_the_second_verb_501,
+        va1482_a_path_whose_first_segment_is_a_verb_is_an_unbound_verb_on_the_root,
+        va1482_compose_reaches_a_route_through_either_spelling_when_the_other_is_declared,
+        va1482_an_alias_cannot_plant_a_root_scope_verb_for_a_non_operator,
+        va1482_empty_segment_spellings_run_nothing_the_canonical_spelling_refuses,
+    );
 }

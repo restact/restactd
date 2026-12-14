@@ -1,4 +1,6 @@
-//! A worker holds a per-boot key K_b, never the cache key K (ADR-0180 D1).
+//! A worker holds a per-boot key K_b, never the cache key K (ADR-0180 D1). The parent re-tags a copy of an
+//! entry K -> K_b with `reseal`; these pin that the primitives give a boot-key entry exactly the
+//! guarantees of a cache-key one, so the worker's `open` under K_b is as strict as the parent's under K.
 
 use std::cell::Cell;
 
@@ -65,6 +67,7 @@ fn boot_key_reseal_verifies_cache_key_and_opens_only_under_boot_key() {
 
     assert_eq!(open_ok(&f, &f.boot, &buf), Ok(()), "opens under K_b");
     assert_eq!(open_ok(&f, &f.cache, &buf), Err(Error::Tag), "a worker's copy is no cache-key entry: K no longer opens it");
+    // The original, still under K, is not accepted under K_b either.
     assert_eq!(open_ok(&f, &f.boot, &f.entry), Err(Error::Tag), "original under K is not accepted under K_b");
 }
 

@@ -1,4 +1,13 @@
 //! `restact_cwasm::reseal`: the parent's hand-off of an artifact a compile child sealed.
+//!
+//! The child seals under a key made for that one compile; the parent verifies that tag and only then
+//! overwrites the 32 tag bytes in place with the tag under the long-lived cache key. So the only bytes
+//! that ever carry a cache-key tag are bytes that already carried a valid per-compile tag, and no
+//! function in the crate seals arbitrary bytes.
+//!
+//! The API these tests name:
+//! `reseal(from: &CacheKey, to: &CacheKey, fp: &Fingerprint, digest: &[u8; 32], entry: &mut [u8])
+//!  -> Result<(), Error>`. A refusal leaves `entry` byte-for-byte unchanged.
 
 use restact_cwasm::{open, reseal, seal, CacheKey, Error, Fingerprint};
 use wasmtime::component::Component;
@@ -28,6 +37,7 @@ fn exports(c: &Component, engine: &Engine) -> Vec<String> {
     c.component_type().exports(engine).map(|(n, _)| n.to_string()).collect()
 }
 
+/// Key material from a counter pattern, never a committed secret literal.
 fn key(seed: u8) -> CacheKey {
     let bytes: Vec<u8> = (0..32).map(|i: u32| (i as u8).wrapping_mul(29).wrapping_add(seed)).collect();
     CacheKey::from_bytes(&bytes).expect("32-byte key")
@@ -50,6 +60,8 @@ fn fixture() -> Fixture {
     Fixture { engine, fp, per_compile, cache, entry }
 }
 
+/// `resealing_twice_is_refused`: The tag is verified before it is overwritten, so a second reseal of the same buffer cannot succeed:
+/// the per-compile tag is no longer there to verify.
 #[test]
 fn reseal_in_place_handoff_and_double_reseal_refusal() {
     let f = fixture();
@@ -84,6 +96,7 @@ fn reseal_tamper_wrong_inputs_and_length_refusals() {
     let f = fixture();
 
     // Flipped byte in header, tag, strided artifact, or last byte is refused without touching buffer.
+    // Every header and tag byte, then a stride through the artifact and its last byte.
     let mut at: Vec<usize> = (0..HEADER_LEN + TAG_LEN).collect();
     at.extend((HEADER_LEN + TAG_LEN..f.entry.len()).step_by(97));
     at.push(f.entry.len() - 1);
@@ -105,6 +118,7 @@ fn reseal_tamper_wrong_inputs_and_length_refusals() {
     assert_eq!(reseal(&key(12), &f.cache, &f.fp, &DIGEST, &mut buf), Err(Error::Tag), "wrong per-compile key");
     assert_eq!(buf, f.entry);
 
+    // An entry already under the cache key is not a child's output: reseal is not an identity for it.
     let mut under_cache = seal(&f.cache, &f.fp, &DIGEST, &component(&f.engine, "alpha"), |_| Ok::<_, String>(Vec::new())).expect("seal");
     let before = under_cache.clone();
     assert_eq!(reseal(&f.per_compile, &f.cache, &f.fp, &DIGEST, &mut under_cache), Err(Error::Tag));

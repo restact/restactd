@@ -574,30 +574,39 @@ async fn r4_empty_put_without_write_authority_fires_no_hook_and_publishes_no_eve
     });
 }
 
-#[tokio::test]
-async fn hook_read_gate_lifecycle_pre_delete_and_principal_cases() {
-    onchange_hook_is_skipped_when_its_registrant_cannot_read().await;
-    oncreate_hook_is_skipped_when_its_registrant_cannot_read().await;
-    ondelete_hook_is_gated_on_the_pre_delete_policy().await;
-    an_empty_pre_delete_read_set_skips_the_hook().await;
-    a_refused_hook_does_not_fall_through_to_an_ancestor_hook().await;
-    the_gate_principal_is_the_registrant_not_the_writer().await;
-    a_runs_as_owner_writer_does_not_stand_in_for_the_registrant().await;
-    a_role_group_scope_or_claim_only_registrant_is_refused().await;
+#[test]
+fn hook_read_gate_lifecycle_pre_delete_and_principal_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        onchange_hook_is_skipped_when_its_registrant_cannot_read,
+        oncreate_hook_is_skipped_when_its_registrant_cannot_read,
+        ondelete_hook_is_gated_on_the_pre_delete_policy,
+        an_empty_pre_delete_read_set_skips_the_hook,
+        a_refused_hook_does_not_fall_through_to_an_ancestor_hook,
+        the_gate_principal_is_the_registrant_not_the_writer,
+        a_runs_as_owner_writer_does_not_stand_in_for_the_registrant,
+        a_role_group_scope_or_claim_only_registrant_is_refused,
+    );
 }
 
-#[tokio::test]
-async fn hook_read_gate_verb_sets_atomic_and_accessor_cases() {
-    gate_covers_a_bound_object_set().await;
-    gate_covers_a_foreign_set_at().await;
-    gate_covers_the_atomic_commit().await;
-    gate_covers_the_atomic_commit_of_a_bound_set().await;
-    gate_covers_an_accessor_mediated_write().await;
+#[test]
+fn hook_read_gate_verb_sets_atomic_and_accessor_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        gate_covers_a_bound_object_set,
+        gate_covers_a_foreign_set_at,
+        gate_covers_the_atomic_commit,
+        gate_covers_the_atomic_commit_of_a_bound_set,
+        gate_covers_an_accessor_mediated_write,
+    );
 }
 
-#[tokio::test]
-async fn hook_read_gate_quota_paused_and_empty_put_cases() {
-    a_skipped_hook_debits_no_quota().await;
-    a_paused_hook_on_an_unreadable_object_logs_the_paused_line().await;
-    r4_empty_put_without_write_authority_fires_no_hook_and_publishes_no_event().await;
+#[test]
+fn hook_read_gate_quota_paused_and_empty_put_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        a_skipped_hook_debits_no_quota,
+        a_paused_hook_on_an_unreadable_object_logs_the_paused_line,
+        r4_empty_put_without_write_authority_fires_no_hook_and_publishes_no_event,
+    );
 }

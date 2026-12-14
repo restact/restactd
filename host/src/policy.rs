@@ -906,8 +906,14 @@ mod tests {
         assert!(!def(PropScope::Instance, Subject::Public).statically_denies_member_read(&bob));
     }
 
+    // ---- Subject::try_parse (strict management-path parse) ----------------
+    /// `subject_parse_round_trip_and_fail_closed`: unknown prefixes fail closed
+    ///
+    /// `subject_matches_allow_and_deny_per_variant`: deny path
     #[test]
     fn subject_parsing_and_matching_matrix() {
+        // Recognized matchers parse; unknown/malformed ones are rejected (None)
+        // so the management path returns a 400 rather than storing a deny-all.
         for tok in ["public", "owner", "sub:a", "role:r", "group:g", "scope:s", "claim:k=v"] {
             assert!(Subject::try_parse(tok).is_some(), "{tok} should parse");
         }
@@ -919,16 +925,20 @@ mod tests {
         {
             assert_eq!(Subject::parse(tok).as_token(), tok, "round-trip {tok}");
         }
+        // claim: without '=' fails closed
         for bad in ["claim:dept", "team:admins", "garbage"] {
             assert_eq!(Subject::parse(bad), Subject::Never, "fail-closed {bad}");
         }
 
         let owner = "alice";
         let p = principal(Some("bob"), &["editor"], &["write"], &[("dept", "eng")]);
+        // public admits anyone; never admits no one
         assert!(Subject::Public.matches(&p, owner));
         assert!(!Subject::Never.matches(&p, owner));
+        // owner matcher compares against the resource owner
         assert!(!Subject::Owner.matches(&p, owner));
         assert!(Subject::Owner.matches(&principal(Some("alice"), &[], &[], &[]), owner));
+        // sub / role / scope / claim — allow path
         assert!(Subject::Owner.matches(&anon(), "anonymous"));
         assert!(!Subject::Owner.matches(&anon(), "alice"));
 
@@ -945,11 +955,29 @@ mod tests {
         ] {
             assert_eq!(Subject::parse(tok).matches(&p, owner), expected, "matcher {tok}");
         }
+        // group — matches against Principal.groups
         let g = principal_with_groups(Some("dave"), &["platform", "oncall"]);
         assert!(Subject::parse("group:platform").matches(&g, owner));
         assert!(!Subject::parse("group:secops").matches(&g, owner));
     }
 
+    // ---- Policy.allows (canonical matchers) -------------------------------
+    /// `policy_execute_matcher_list_is_or_and_empty_denies`: execute admits role:editor OR role:admin; write admits a group.
+    ///
+    /// `policy_execute_matcher_list_is_or_and_empty_denies`: owner without the role is NOT admitted (the policy chose role-based execute)
+    ///
+    /// `policy_execute_matcher_list_is_or_and_empty_denies`: write:group:platform admits a caller carrying the group
+    ///
+    /// `policy_execute_matcher_list_is_or_and_empty_denies`: an empty list admits no one (default-deny)
+    ///
+    /// `manage_action_is_implicit_owner_only_ignoring_write_grants`: ADR-0060 D3: `Manage` is NOT a stored matcher list — it is the implicit
+    /// `[owner]` rule, so opening `write` to a grantee (even `public`) never
+    /// admits them to `Manage`.
+    ///
+    /// `anonymous_owner_admits_anonymous_caller`: The open default: an "anonymous"-owned verb treats anonymous callers
+    /// as the owner (documented SEC-L4 behavior).
+    ///
+    /// `anonymous_owner_admits_anonymous_caller`: a NAMED caller is not the "anonymous" owner
     #[test]
     fn policy_allows_owner_execute_manage_and_anonymous_owner() {
         // Default policy: write=[owner], read/execute=public.
@@ -957,6 +985,7 @@ mod tests {
         assert!(pol.allows(Action::Write, &principal(Some("alice"), &[], &[], &[]), &NoReadersResolver));
         assert!(!pol.allows(Action::Write, &principal(Some("bob"), &[], &[], &[]), &NoReadersResolver));
         assert!(!pol.allows(Action::Write, &anon(), &NoReadersResolver));
+        // read/execute are public
         assert!(pol.allows(Action::Read, &anon(), &NoReadersResolver));
         assert!(pol.allows(Action::Execute, &principal(Some("bob"), &[], &[], &[]), &NoReadersResolver));
 
@@ -985,6 +1014,8 @@ mod tests {
         assert!(open_write.allows(Action::Manage, &principal(Some("alice"), &[], &[], &[]), &NoReadersResolver));
         assert!(!open_write.allows(Action::Manage, &principal(Some("bob"), &[], &[], &[]), &NoReadersResolver));
         assert!(!open_write.allows(Action::Manage, &anon(), &NoReadersResolver));
+        // An anonymous-owned verb still admits an anonymous caller to Manage
+        // (mirrors the `Owner` matcher's anonymous-owner special case).
         let anon_owned = Policy::default_for("anonymous");
         assert!(anon_owned.allows(Action::Manage, &anon(), &NoReadersResolver));
         assert!(anon_owned.allows(Action::Write, &anon(), &NoReadersResolver));
@@ -998,6 +1029,7 @@ mod tests {
         assert_eq!(Subject::parse("prop:for").as_token(), "prop:for");
         assert_eq!(Subject::parse("prop:owner-name_2"), Subject::Prop("owner-name_2".to_string()));
         assert!(Subject::try_parse("prop:for").is_some());
+        // Reserved/system names and malformed arguments are unrepresentable.
         for bad in ["prop:$owner", "prop:", "prop:1abc", "prop:a b"] {
             assert_eq!(Subject::parse(bad), Subject::Never, "bad prop {bad}");
         }
@@ -1008,11 +1040,15 @@ mod tests {
         let carol = principal(Some("carol"), &[], &[], &[]);
         let mut attrs = BTreeMap::new();
         attrs.insert("for".to_string(), serde_json::Value::from("bob".to_string()));
+        // The named subject matches; others (and anonymous) do not.
         assert!(m.matches_ctx(&bob, "alice", Some(&attrs)));
         assert!(!m.matches_ctx(&carol, "alice", Some(&attrs)));
         assert!(!m.matches_ctx(&anon(), "alice", Some(&attrs)));
+        // Missing attribute → no match (fail closed).
         assert!(!m.matches_ctx(&bob, "alice", Some(&BTreeMap::new())));
+        // No instance context (the context-free `matches`) → no match.
         assert!(!m.matches(&bob, "alice"));
+        // Exact, single-value match only: a list-ish value is not split.
         let mut multi = BTreeMap::new();
         multi.insert("for".to_string(), serde_json::Value::from("bob,carol".to_string()));
         assert!(!m.matches_ctx(&bob, "alice", Some(&multi)));
@@ -1020,6 +1056,7 @@ mod tests {
         let acl = PropAcl { read: vec![Subject::parse("prop:for")], write: vec![Subject::Owner] };
         assert!(acl.allows_read_ctx(&bob, "alice", Some(&attrs)));
         assert!(!acl.allows_read_ctx(&carol, "alice", Some(&attrs)));
+        // The context-free legacy gate stays fail-closed for prop: matchers.
         assert!(!acl.allows_read_ctx(&bob, "alice", None));
         let pol = ObjectPolicy {
             read: vec![Subject::parse("prop:for"), Subject::Owner],
@@ -1031,6 +1068,18 @@ mod tests {
         assert!(pol.allows_read_ctx(&principal(Some("alice"), &[], &[], &[]), "alice", Some(&attrs)));
     }
 
+    /// `object_policy_default_reproduces_todays_behavior`: Default = public read, owner write, owner delete — so the object-level
+    /// gate is transparent until someone sets a restrictive $policy.
+    ///
+    /// `object_policy_default_reproduces_todays_behavior`: read: anyone (incl. anonymous)
+    ///
+    /// `object_policy_default_reproduces_todays_behavior`: write/delete: only the owner
+    ///
+    /// `object_policy_restrictive_read_and_role_write`: read:owner — owner sees it, others (incl. anon) do not
+    ///
+    /// `object_policy_restrictive_read_and_role_write`: write:role:editor — admits any caller carrying the role
+    ///
+    /// `object_policy_restrictive_read_and_role_write`: delete:public — anyone may delete
     #[test]
     fn prop_acl_and_object_policy_rules() {
         let alice = principal(Some("alice"), &[], &[], &[]);
@@ -1069,6 +1118,17 @@ mod tests {
         assert!(res_pol.allows_delete_ctx(&anon(), "alice", None));
     }
 
+    /// `readers_token_is_deny_all_in_the_shared_lenient_parser`: D7 "never evaluated outside verb policy": the shared lenient parser stays
+    /// ignorant of `readers:`, so a token that reaches an object `$policy` or a
+    /// property ACL out of band loads deny-all, never as an evaluable matcher.
+    /// Green today and must stay green: the guard against the shared parser
+    /// learning `readers:` (recursion + widening on upgrade).
+    ///
+    /// `readers_token_in_admin_env_keeps_the_feature_off`: D7: `RESTACT_ADMIN_RESET=readers:x` must stay OFF with the warning, not
+    /// enable the admin gate with a context-free matcher. Green today; pins it.
+    ///
+    /// `an_empty_sub_id_in_an_admin_list_keeps_the_feature_off`: An empty `sub:` id names nobody, so the admin list refuses it as `RESTACT_ADMIN_REOWN`
+    /// does; a named subject and `sub:anonymous` (which is excluded later, at root scope) parse.
     #[test]
     fn readers_and_admin_list_fail_closed_rules() {
         let s = Subject::Readers("ws/a".to_string());
@@ -1087,6 +1147,7 @@ mod tests {
         assert!(!subs[0].matches(&alice, "alice"));
         assert!(!subs[0].matches(&anon(), "alice"));
 
+        // The value form, so no environment write; `parse_admin_matchers_reads_its_variable_and_fails_closed` covers the reader.
         const VAR: &str = "RESTACT_T9_READERS_ADMIN";
         assert!(parse_admin_value(VAR, "readers:x").is_none());
         assert!(parse_admin_value(VAR, "sub:alice,readers:x").is_none());
@@ -1096,6 +1157,33 @@ mod tests {
         assert!(parse_admin_value("X", "role:admin,sub:ops").is_some());
     }
 
+    /// `parse_admin_matchers` is what the boot path calls for each `RESTACT_ADMIN_*` variable: unset or empty
+    /// leaves the feature off, a context-free or malformed matcher keeps it off, a valid list turns it on.
+    /// The variable is written under the shared test env lock.
+    #[test]
+    fn parse_admin_matchers_reads_its_variable_and_fails_closed() {
+        let _g = crate::tests::test_support::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const VAR: &str = "RESTACT_T9_READERS_ADMIN";
+        std::env::remove_var(VAR);
+        assert!(parse_admin_matchers(VAR).is_none(), "unset");
+        std::env::set_var(VAR, "");
+        assert!(parse_admin_matchers(VAR).is_none(), "empty");
+        std::env::set_var(VAR, "readers:x");
+        assert!(parse_admin_matchers(VAR).is_none(), "a readers matcher has no context here");
+        std::env::set_var(VAR, "sub:alice,readers:x");
+        assert!(parse_admin_matchers(VAR).is_none(), "one bad token disables the whole list");
+        std::env::set_var(VAR, "sub:alice,role:ops");
+        assert_eq!(parse_admin_matchers(VAR).map(|v| v.len()), Some(2), "a valid list parses");
+        std::env::remove_var(VAR);
+    }
+
+    /// `object_binding_parse_defaults_to_implicit_and_round_trips`: The two recognized tokens.
+    ///
+    /// `object_binding_parse_defaults_to_implicit_and_round_trips`: `auto-create` is not a mode: it parses as any other unrecognized value.
+    ///
+    /// `object_binding_parse_defaults_to_implicit_and_round_trips`: Surrounding whitespace is tolerated.
+    ///
+    /// `object_binding_parse_defaults_to_implicit_and_round_trips`: Unset, empty, or unrecognized → the backward-compatible default.
     #[test]
     fn object_binding_and_auth_configured_resolution() {
         use BindingReason::*;
@@ -1112,9 +1200,11 @@ mod tests {
         ] {
             assert_eq!(ObjectBinding::from_env_str(input), want, "from_env_str({input:?})");
         }
+        // Token round-trips for the discovery advert.
         for m in [Implicit, Strict] {
             assert_eq!(ObjectBinding::from_env_str(Some(m.as_str())), m);
         }
+        // Only `strict` gates deploy / cascade DELETE.
         assert!(!Implicit.is_coupled());
         assert!(Strict.is_coupled());
 
@@ -1216,17 +1306,22 @@ mod read_gap_tests {
         assert!(read_gap(&[Everyone], &[], false), "a never-executable accessor over a public read warns");
 
         // Claim aliasing over-warns by design.
+        // E names claim:sub=alice while R names sub:alice: the same principal on a real IdP,
+        // but the comparison is attribute-independent, so it warns. Pinned so a change is seen.
         assert!(read_gap(&[Sub(s("alice"))], &[Claim(s("sub"), s("alice"))], false));
         assert!(read_gap(&[Scope(s("x"))], &[Claim(s("scope"), s("x"))], false));
     }
 
     #[test]
     fn open_host_only_anonymous_exists() {
+        // The owner of every verb is "anonymous" here, so E=[owner] holds Anon and admits all.
         assert!(!read_gap(&[Everyone], &[Anon], true));
         assert!(!read_gap(&[Anon], &[Anon], true));
         assert!(!read_gap(&[Everyone], &[Everyone], true));
+        // A matcher no anonymous caller can satisfy does narrow, and is a real gap.
         assert!(read_gap(&[Everyone], &[Role(s("x"))], true));
         assert!(read_gap(&[Anon], &[Role(s("x"))], true));
+        // An object read no anonymous caller can satisfy leaks nothing to the anonymous universe.
         assert!(!read_gap(&[Sub(s("bob"))], &[Role(s("x"))], true));
         assert!(!read_gap(&[Role(s("staff"))], &[Anon], true));
     }
@@ -1292,6 +1387,9 @@ mod pre_delete_read_tests {
         );
     }
 
+    /// `encode_decode_round_trips_every_atom_kind`: Every atom kind survives the column encoding.
+    ///
+    /// `decode_is_strict`: The decoder is strict: anything it cannot place is `None`, which the gate withholds.
     #[test]
     fn encode_decode_round_trip_and_strictness() {
         for atom in every_kind() {

@@ -367,12 +367,15 @@ async fn a_resume_never_replays_what_was_published_while_the_reader_was_out_head
     narrow_and_restore(Cur::Header(0)).await;
 }
 
-#[tokio::test]
-async fn scenario_group_01_a_policy_write_stamps() {
-    a_policy_write_stamps_the_bus_high_water().await;
-    each_bus_mints_its_own_epoch().await;
-    the_mark_is_invisible_unwritable_and_outside_the_etag().await;
-    a_resume_never_replays_what_was_published_while_the_reader_was_out_header().await;
+#[test]
+fn a_policy_write_mints_invisible_replays_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        a_policy_write_stamps_the_bus_high_water,
+        each_bus_mints_its_own_epoch,
+        the_mark_is_invisible_unwritable_and_outside_the_etag,
+        a_resume_never_replays_what_was_published_while_the_reader_was_out_header,
+    );
 }
 
 /// Same through `?after=`.
@@ -477,12 +480,15 @@ async fn a_resume_gap_after_a_narrow_and_restore_names_no_count() {
     }
 }
 
-#[tokio::test]
-async fn scenario_group_02_a_resume_never_replays() {
-    a_resume_never_replays_what_was_published_while_the_reader_was_out_after().await;
-    a_fresh_subscribe_starts_after_the_floor_without_a_gap().await;
-    a_floor_below_the_cursor_leaves_the_eviction_gap_alone().await;
-    a_resume_gap_after_a_narrow_and_restore_names_no_count().await;
+#[test]
+fn a_resume_replays_subscribe_below_after_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        a_resume_never_replays_what_was_published_while_the_reader_was_out_after,
+        a_fresh_subscribe_starts_after_the_floor_without_a_gap,
+        a_floor_below_the_cursor_leaves_the_eviction_gap_alone,
+        a_resume_gap_after_a_narrow_and_restore_names_no_count,
+    );
 }
 
 /// A replay that holds an `onCreate` boundary above the floor sends no gap whatever the ring evicted
@@ -565,12 +571,15 @@ async fn removing_an_intermediate_policy_withholds_a_descendants_earlier_events(
     }
 }
 
-#[tokio::test]
-async fn scenario_group_03_a_held_boundary_above() {
-    a_held_boundary_above_the_floor_sends_no_gap().await;
-    an_anchor_policy_change_withholds_a_descendants_earlier_events().await;
-    creating_an_intermediate_policy_withholds_a_descendants_earlier_events().await;
-    removing_an_intermediate_policy_withholds_a_descendants_earlier_events().await;
+#[test]
+fn a_held_boundary_policy_intermediate_withholds_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        a_held_boundary_above_the_floor_sends_no_gap,
+        an_anchor_policy_change_withholds_a_descendants_earlier_events,
+        creating_an_intermediate_policy_withholds_a_descendants_earlier_events,
+        removing_an_intermediate_policy_withholds_a_descendants_earlier_events,
+    );
 }
 
 /// Reowning the governing anchor (the operator's online door) withholds the descendant's earlier events and
@@ -690,12 +699,15 @@ async fn a_mark_counts_only_in_its_own_epoch() {
     }
 }
 
-#[tokio::test]
-async fn scenario_group_04_reowning_the_governing_anchor() {
-    reowning_the_governing_anchor_withholds_a_descendants_earlier_events().await;
-    reowning_an_object_withholds_its_earlier_events().await;
-    a_change_the_object_does_not_depend_on_withholds_nothing().await;
-    a_mark_counts_only_in_its_own_epoch().await;
+#[test]
+fn reowning_the_governing_object_depend_counts_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        reowning_the_governing_anchor_withholds_a_descendants_earlier_events,
+        reowning_an_object_withholds_its_earlier_events,
+        a_change_the_object_does_not_depend_on_withholds_nothing,
+        a_mark_counts_only_in_its_own_epoch,
+    );
 }
 
 // ---- store faults -----------------------------------------------------------------------------
@@ -798,11 +810,14 @@ async fn an_unreadable_event_sequence_refuses_the_subscribe_and_the_policy_write
     }
 }
 
-#[tokio::test]
-async fn scenario_group_05_a_store_fault_while() {
-    a_store_fault_while_reading_the_floor_never_opens_a_stream().await;
-    a_fault_in_the_floor_itself_answers_503().await;
-    an_unreadable_event_sequence_refuses_the_subscribe_and_the_policy_write().await;
+#[test]
+fn a_store_fault_floor_event_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        a_store_fault_while_reading_the_floor_never_opens_a_stream,
+        a_fault_in_the_floor_itself_answers_503,
+        an_unreadable_event_sequence_refuses_the_subscribe_and_the_policy_write,
+    );
 }
 
 // ---- tombstones: a deleted marked anchor (ADR-0158 D4) ----------------------------------------
@@ -896,11 +911,14 @@ async fn deleting_an_unmarked_policy_or_a_plain_object_leaves_no_tombstone() {
     }
 }
 
-#[tokio::test]
-async fn scenario_group_06_deleting_a_marked_anchor() {
-    deleting_a_marked_anchor_withholds_the_descendants_earlier_events().await;
-    re_creating_the_anchor_does_not_lift_the_tombstone().await;
-    deleting_an_unmarked_policy_or_a_plain_object_leaves_no_tombstone().await;
+#[test]
+fn deleting_a_marked_anchor_unmarked_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        deleting_a_marked_anchor_withholds_the_descendants_earlier_events,
+        re_creating_the_anchor_does_not_lift_the_tombstone,
+        deleting_an_unmarked_policy_or_a_plain_object_leaves_no_tombstone,
+    );
 }
 
 /// The tombstone is written whatever `RESTACT_POLICY_INHERITANCE` says, so turning inheritance on later
@@ -982,11 +1000,14 @@ async fn a_descendant_with_its_own_policy_is_not_cut_by_a_deleted_anchor() {
     }
 }
 
-#[tokio::test]
-async fn scenario_group_07_the_tombstone_is_written() {
-    the_tombstone_is_written_with_inheritance_off_and_cuts_nothing_while_it_is_off().await;
-    a_tombstone_reaches_exactly_the_descendants_whose_walk_crosses_it().await;
-    a_descendant_with_its_own_policy_is_not_cut_by_a_deleted_anchor().await;
+#[test]
+fn the_tombstone_written_reaches_policy_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        the_tombstone_is_written_with_inheritance_off_and_cuts_nothing_while_it_is_off,
+        a_tombstone_reaches_exactly_the_descendants_whose_walk_crosses_it,
+        a_descendant_with_its_own_policy_is_not_cut_by_a_deleted_anchor,
+    );
 }
 
 /// A tombstone write that fails refuses the DELETE `503`, deletes nothing and leaves no tombstone; once the
@@ -1085,11 +1106,14 @@ async fn an_unreadable_tombstone_on_the_walk_answers_503() {
     }
 }
 
-#[tokio::test]
-async fn scenario_group_08_a_tombstone_that_cannot() {
-    a_tombstone_that_cannot_be_written_refuses_the_delete_with_503().await;
-    an_unreadable_event_sequence_refuses_the_delete_of_a_marked_anchor().await;
-    an_unreadable_tombstone_on_the_walk_answers_503().await;
+#[test]
+fn a_tombstone_cannot_event_walk_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        a_tombstone_that_cannot_be_written_refuses_the_delete_with_503,
+        an_unreadable_event_sequence_refuses_the_delete_of_a_marked_anchor,
+        an_unreadable_tombstone_on_the_walk_answers_503,
+    );
 }
 
 /// A tombstone is invisible and unwritable: `GET`, `PUT`, `PATCH`, `DELETE` and an event subscription on
@@ -1247,11 +1271,14 @@ async fn a_tombstone_is_kept_while_any_source_holds_an_event_it_withholds() {
     }
 }
 
-#[tokio::test]
-async fn scenario_group_09_a_tombstone_is_invisible() {
-    a_tombstone_is_invisible_unwritable_uncounted_and_checkpointed().await;
-    the_sweep_removes_only_tombstones_that_withhold_no_retained_event().await;
-    a_tombstone_is_kept_while_any_source_holds_an_event_it_withholds().await;
+#[test]
+fn a_tombstone_invisible_removes_kept_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        a_tombstone_is_invisible_unwritable_uncounted_and_checkpointed,
+        the_sweep_removes_only_tombstones_that_withhold_no_retained_event,
+        a_tombstone_is_kept_while_any_source_holds_an_event_it_withholds,
+    );
 }
 
 /// A delete of the path between the gathering and the removal rewrites the tombstone with a fresher mark and
@@ -1346,11 +1373,14 @@ async fn a_boot_without_a_log_keeps_what_the_stored_log_still_serves() {
     }
 }
 
-#[tokio::test]
-async fn scenario_group_10_the_sweep_rereads_a() {
-    the_sweep_rereads_a_tombstone_under_the_lock().await;
-    the_sweep_pages_through_a_prefix_query().await;
-    a_boot_without_a_log_keeps_what_the_stored_log_still_serves().await;
+#[test]
+fn the_sweep_rereads_pages_without_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        the_sweep_rereads_a_tombstone_under_the_lock,
+        the_sweep_pages_through_a_prefix_query,
+        a_boot_without_a_log_keeps_what_the_stored_log_still_serves,
+    );
 }
 
 /// With events off nothing publishes, so nothing is retained under any path and a create, delete cycle's
@@ -1425,9 +1455,12 @@ async fn a_tombstone_written_while_the_sweep_pages_is_kept() {
     }
 }
 
-#[tokio::test]
-async fn scenario_group_11_with_events_off_a() {
-    with_events_off_a_delete_cycle_leaves_no_tombstone_after_a_sweep().await;
-    a_deleted_anchor_keeps_its_tombstone_while_its_events_are_retained().await;
-    a_tombstone_written_while_the_sweep_pages_is_kept().await;
+#[test]
+fn with_events_delete_anchor_written_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        with_events_off_a_delete_cycle_leaves_no_tombstone_after_a_sweep,
+        a_deleted_anchor_keeps_its_tombstone_while_its_events_are_retained,
+        a_tombstone_written_while_the_sweep_pages_is_kept,
+    );
 }

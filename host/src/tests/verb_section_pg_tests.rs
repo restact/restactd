@@ -661,39 +661,47 @@ async fn pg_vcr_restarted_server_hides_a_declared_property_when_the_declaring_bl
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pg_vcr_create_only_and_policy_merge_cases() {
-    pg_vcr_create_only_sequential().await;
-    pg_vcr_create_only_concurrent().await;
-    pg_vcr_policy_put_keeps_peer_reupload().await;
-    pg_vcr_reupload_keeps_peer_policy().await;
-    pg_vcr_stale_if_match_refused().await;
-    pg_vcr_plain_post_cannot_take_peer_route().await;
+    crate::tests::test_support::run_async_cases!(
+        pg_vcr_create_only_sequential,
+        pg_vcr_create_only_concurrent,
+        pg_vcr_policy_put_keeps_peer_reupload,
+        pg_vcr_reupload_keeps_peer_policy,
+        pg_vcr_stale_if_match_refused,
+        pg_vcr_plain_post_cannot_take_peer_route,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pg_vcr_refresh_strict_keys_and_reown_cases() {
-    pg_vcr_native_default_survives_refresh().await;
-    pg_vcr_strict_create_only_two_keys().await;
-    pg_vcr_reown_waits_for_the_anchor_lock().await;
-    pg_vcr_instance_write_sees_peer_specific_definition().await;
-    pg_vcr_props_conflict_across_nodes().await;
+    crate::tests::test_support::run_async_cases!(
+        pg_vcr_native_default_survives_refresh,
+        pg_vcr_strict_create_only_two_keys,
+        pg_vcr_reown_waits_for_the_anchor_lock,
+        pg_vcr_instance_write_sees_peer_specific_definition,
+        pg_vcr_props_conflict_across_nodes,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pg_vcr_stale_peer_and_cluster_lock_cases() {
-    pg_vcr_stale_peer_writes_do_not_resurrect_a_deleted_verb().await;
-    pg_vcr_stale_peer_former_owner_cannot_undo_a_reown().await;
-    pg_vcr_policy_etag_is_the_committed_rows_and_keeps_the_peer_change().await;
-    pg_vcr_verb_lock_is_cluster_wide().await;
-    pg_vcr_strict_management_write_waits_for_its_anchor().await;
+    crate::tests::test_support::run_async_cases!(
+        pg_vcr_stale_peer_writes_do_not_resurrect_a_deleted_verb,
+        pg_vcr_stale_peer_former_owner_cannot_undo_a_reown,
+        pg_vcr_policy_etag_is_the_committed_rows_and_keeps_the_peer_change,
+        pg_vcr_verb_lock_is_cluster_wide,
+        pg_vcr_strict_management_write_waits_for_its_anchor,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pg_vcr_strict_races_and_fenced_verb_cases() {
-    pg_vcr_strict_create_only_races_a_delete_of_the_anchor().await;
-    pg_vcr_strict_stale_peer_revoked_writer_rollback_refused().await;
-    pg_vcr_a_fixture_removing_its_blob_leaves_another_verbs_props_write_alone().await;
-    pg_vcr_fenced_verb_can_be_deleted_only_by_its_owner().await;
-    pg_vcr_fenced_verb_can_be_redeployed_only_by_its_owner().await;
-    pg_vcr_fenced_verb_runs_again_when_the_next_reconcile_reads_its_code().await;
-    pg_vcr_restarted_server_hides_a_declared_property_when_the_declaring_blob_is_gone().await;
+    crate::tests::test_support::run_async_cases!(
+        pg_vcr_strict_create_only_races_a_delete_of_the_anchor,
+        pg_vcr_strict_stale_peer_revoked_writer_rollback_refused,
+        pg_vcr_a_fixture_removing_its_blob_leaves_another_verbs_props_write_alone,
+        pg_vcr_fenced_verb_can_be_deleted_only_by_its_owner,
+        pg_vcr_fenced_verb_can_be_redeployed_only_by_its_owner,
+        pg_vcr_fenced_verb_runs_again_when_the_next_reconcile_reads_its_code,
+        pg_vcr_restarted_server_hides_a_declared_property_when_the_declaring_blob_is_gone,
+    );
 }

@@ -758,27 +758,33 @@ fn the_stub_directory_is_kept_with_a_report_when_a_test_panics_and_removed_when_
 
 #[test]
 fn compile_iso_parent_instance_liveness_and_cleanup_cases() {
-    an_isolation_parents_boot_makes_its_instance_and_holds_it_alive();
-    an_in_process_executor_makes_no_instance_and_an_isolation_parent_does();
-    two_parents_on_one_cache_root_get_separate_instances_and_never_contend_for_a_slot();
-    a_boot_removes_a_dead_hosts_directories_and_leaves_a_live_or_a_fresh_ones();
-    two_workers_on_one_cold_sha_run_one_compile_child_and_both_succeed();
+    crate::tests::test_support::run_cases!(
+        an_isolation_parents_boot_makes_its_instance_and_holds_it_alive,
+        an_in_process_executor_makes_no_instance_and_an_isolation_parent_does,
+        two_parents_on_one_cache_root_get_separate_instances_and_never_contend_for_a_slot,
+        a_boot_removes_a_dead_hosts_directories_and_leaves_a_live_or_a_fresh_ones,
+        two_workers_on_one_cold_sha_run_one_compile_child_and_both_succeed,
+    );
 }
 
 #[test]
 fn compile_iso_slot_locking_deadline_and_pool_cases() {
-    a_compile_child_inherits_no_slot_or_liveness_descriptor();
-    a_slot_file_held_from_outside_blocks_the_parents_compile_and_a_compile_holds_it();
-    a_slot_probe_leaves_the_slot_free_while_a_forked_child_holds_its_descriptor();
-    a_parents_compile_for_a_worker_ends_at_the_request_deadline();
-    the_parents_pool_of_two_runs_two_compiles_for_three_workers_and_the_third_waits();
+    crate::tests::test_support::run_cases!(
+        a_compile_child_inherits_no_slot_or_liveness_descriptor,
+        a_slot_file_held_from_outside_blocks_the_parents_compile_and_a_compile_holds_it,
+        a_slot_probe_leaves_the_slot_free_while_a_forked_child_holds_its_descriptor,
+        a_parents_compile_for_a_worker_ends_at_the_request_deadline,
+        the_parents_pool_of_two_runs_two_compiles_for_three_workers_and_the_third_waits,
+    );
 }
 
 #[test]
 fn compile_iso_handoff_spawn_claims_and_stub_report_cases() {
-    a_hand_off_tag_failure_names_both_lengths_and_the_rig_names_both_keys();
-    the_spawn_number_claim_is_exclusive_even_when_mkdir_reports_success_on_a_lost_race();
-    sixty_four_simultaneous_claims_get_sixty_four_distinct_numbers();
-    the_report_names_a_spawn_number_that_more_than_one_child_claimed();
-    the_stub_directory_is_kept_with_a_report_when_a_test_panics_and_removed_when_it_does_not();
+    crate::tests::test_support::run_cases!(
+        a_hand_off_tag_failure_names_both_lengths_and_the_rig_names_both_keys,
+        the_spawn_number_claim_is_exclusive_even_when_mkdir_reports_success_on_a_lost_race,
+        sixty_four_simultaneous_claims_get_sixty_four_distinct_numbers,
+        the_report_names_a_spawn_number_that_more_than_one_child_claimed,
+        the_stub_directory_is_kept_with_a_report_when_a_test_panics_and_removed_when_it_does_not,
+    );
 }

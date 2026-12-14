@@ -367,30 +367,39 @@ async fn w3_a_dropped_waiter_holding_the_share_slot_returns_it() {
     assert_eq!(limiter.available(), (1, 1));
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn e1_to_e6_sse_live_gate_and_limiter_delay_cases() {
-    e1_the_object_topic_live_gate_reads_off_the_runtime_thread().await;
-    e2_the_subtree_live_gate_reads_off_the_runtime_thread().await;
-    e3_a_full_limiter_delays_an_event_instead_of_dropping_it().await;
-    e4_a_full_limiter_delays_a_subtree_event_instead_of_dropping_it().await;
-    e5_a_full_anonymous_share_delays_an_anonymous_streams_event().await;
-    e6_a_full_anonymous_share_does_not_delay_an_authenticated_streams_event().await;
+#[test]
+fn e1_to_e6_sse_live_gate_and_limiter_delay_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        e1_the_object_topic_live_gate_reads_off_the_runtime_thread,
+        e2_the_subtree_live_gate_reads_off_the_runtime_thread,
+        e3_a_full_limiter_delays_an_event_instead_of_dropping_it,
+        e4_a_full_limiter_delays_a_subtree_event_instead_of_dropping_it,
+        e5_a_full_anonymous_share_delays_an_anonymous_streams_event,
+        e6_a_full_anonymous_share_does_not_delay_an_authenticated_streams_event,
+    );
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn e7_to_e10_rv_and_f1_sse_delete_recreate_panic_and_revoke_cases() {
-    e7_a_live_ondelete_reads_nothing_and_takes_no_permit().await;
-    e8_a_replayed_ondelete_adds_no_store_read().await;
-    e9_a_host_topic_event_reads_nothing_and_takes_no_permit().await;
-    rv1_a_subtree_event_waiting_across_a_delete_and_recreate_is_withheld().await;
-    rv2_an_object_topic_event_waiting_across_a_delete_and_recreate_is_withheld().await;
-    f1_a_gate_read_task_that_panics_withholds_the_event_and_sends_a_gap().await;
-    e10_a_revoked_reader_gets_no_further_events().await;
+#[test]
+fn e7_to_e10_rv_and_f1_sse_delete_recreate_panic_and_revoke_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        e7_a_live_ondelete_reads_nothing_and_takes_no_permit,
+        e8_a_replayed_ondelete_adds_no_store_read,
+        e9_a_host_topic_event_reads_nothing_and_takes_no_permit,
+        rv1_a_subtree_event_waiting_across_a_delete_and_recreate_is_withheld,
+        rv2_an_object_topic_event_waiting_across_a_delete_and_recreate_is_withheld,
+        f1_a_gate_read_task_that_panics_withholds_the_event_and_sends_a_gap,
+        e10_a_revoked_reader_gets_no_further_events,
+    );
 }
 
-#[tokio::test]
-async fn w1_to_w3_waiting_acquire_and_dropped_waiter_cases() {
-    w1_acquire_waiting_outlasts_the_request_wait_and_is_never_refused().await;
-    w2_an_anonymous_waiting_acquire_waits_for_the_share_and_a_dropped_one_leaves_the_queue().await;
-    w3_a_dropped_waiter_holding_the_share_slot_returns_it().await;
+#[test]
+fn w1_to_w3_waiting_acquire_and_dropped_waiter_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        w1_acquire_waiting_outlasts_the_request_wait_and_is_never_refused,
+        w2_an_anonymous_waiting_acquire_waits_for_the_share_and_a_dropped_one_leaves_the_queue,
+        w3_a_dropped_waiter_holding_the_share_slot_returns_it,
+    );
 }

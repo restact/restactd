@@ -43,10 +43,13 @@ fn parse_accepts_grammar_boundaries_and_valid_dates() {
     }
 
     // 2026-11-06 10:00:00 UTC (Friday): "0-59/99" is minute 0 only -> 11:00.
+    // 2026-11-06 10:00:00 UTC (Friday)
     let from = 1_793_959_200;
+    // "0-59/99" is minute 0 only: next fire is the top of the next hour, 11:00.
     assert_eq!(next("0-59/99 * * * *", from), Some(from + 3600));
 
     // Exactly 128 bytes is accepted; 130 bytes is TooLong.
+    // "10" then 59 x ",1" = 120 bytes of minute list, plus " * * * *" (8) = 128.
     let src = format!("10{} * * * *", ",1".repeat(59));
     assert_eq!(src.len(), 128);
     assert!(parse(&src).is_ok());
@@ -57,8 +60,10 @@ fn parse_accepts_grammar_boundaries_and_valid_dates() {
 
 // ---- refusals ----
 
+/// `refuses_dom_and_dow_both_restricted`: `*/1` is restricted text even though it matches every value.
 #[test]
 fn parse_refusals_exact_variants() {
+    // Every number, value or step, is 1-2 digits: a third digit is malformed.
     use CronField::*;
 
     // TooLong
@@ -113,6 +118,7 @@ fn parse_refusals_exact_variants() {
     ] {
         assert_eq!(err(src), CronError::OutOfRange { field, value }, "{src:?}");
     }
+    // out of range inside a range or list
 
     // ZeroStep and ReversedRange
     assert_eq!(err("*/0 * * * *"), CronError::ZeroStep { field: Minute });
@@ -154,6 +160,44 @@ fn parse_refusals_exact_variants() {
 
 // ---- next_after at fixed instants ----
 
+/// `weekday_nine_from_friday_lands_on_monday`: from 2026-11-06 10:00:00 UTC (Friday) to 2026-11-09 09:00:00 UTC (Monday)
+///
+/// `step_from_minute_seven_lands_on_quarter`: from 2026-11-06 10:07:00 UTC to 2026-11-06 10:15:00 UTC
+///
+/// `result_is_strictly_after_the_instant`: 2026-11-10 09:00:00 UTC (Tuesday) is itself a match: the next one is
+/// 2026-11-11 09:00:00 UTC (Wednesday).
+///
+/// `result_is_strictly_after_the_instant`: 09:00:30 is past the 09:00 minute: same answer.
+///
+/// `result_is_strictly_after_the_instant`: one second before 09:00 still lands on 09:00.
+///
+/// `month_rollover`: from 2026-01-31 12:00:00 UTC to 2026-02-01 00:00:00 UTC
+///
+/// `year_rollover`: from 2026-12-15 12:00:00 UTC to 2027-01-01 00:00:00 UTC
+///
+/// `leap_day_inside_the_horizon`: from 2024-03-01 00:00:00 UTC to 2028-02-29 00:00:00 UTC
+///
+/// `leap_day_inside_the_horizon`: from 2097-03-01 00:00:00 UTC across the non-leap 2100 to 2104-02-29 00:00:00 UTC
+///
+/// `day_of_week_only`: "30 6 * * 0": Sundays 06:30. From 2026-11-04 12:00:00 UTC (Wednesday)
+/// to 2026-11-08 06:30:00 UTC (Sunday).
+///
+/// `day_of_week_only`: "0 0 * * 6": Saturdays. From the same instant to 2026-11-07 00:00:00 UTC (Saturday).
+///
+/// `day_of_week_only`: 1600-01-01 was a Saturday: from 1599-12-31 23:59:00 UTC to 1600-01-01 00:00:00 UTC.
+///
+/// `day_of_month_only_skips_non_matching_days`: "0 0 15 * *" from 2026-11-04 12:00 UTC lands on 2026-11-15 00:00 UTC.
+/// python: calendar.timegm((2026,11,15,0,0)) = 1794700800
+///
+/// `day_of_month_only_skips_non_matching_days`: "0 0 31 * *" skips 30-day months: from 2026-04-15 00:00 UTC to 2026-05-31 00:00 UTC,
+///
+/// `day_of_month_only_skips_non_matching_days`: and skips February: from 2026-01-31 00:00 UTC (itself a match) to 2026-03-31 00:00 UTC.
+///
+/// `range_step_includes_the_end_only_when_the_step_lands_on_it`: from 2026-11-10 09:15:00 UTC: "10-20/5" is 10,15,20, so 09:20:00 UTC the same day;
+///
+/// `range_step_includes_the_end_only_when_the_step_lands_on_it`: "10-19/5" is 10,15 only, so 2026-11-11 09:10:00 UTC.
+///
+/// `negative_after_works`: before 1970: every minute strictly after -1 is 0.
 #[test]
 fn next_after_fixed_instants_and_i64_bounds() {
     let cases: [(&str, &str, i64, Option<i64>); 22] = [
@@ -181,17 +225,22 @@ fn next_after_fixed_instants_and_i64_bounds() {
         ("neg -60 -> 0", "* * * * *", -60, Some(0)),
     ];
     for (label, expr, after, want) in cases {
+        // 1969-12-31 23:30:00 UTC; "0 0 * * *" next fires 1970-01-01 00:00:00 UTC.
         assert_eq!(next(expr, after), want, "{label}: {expr:?} after {after}");
+    // a minute boundary exactly at a negative instant is excluded.
     }
     // 1969-12-31 is a Wednesday: "0 12 * * 3" fires 1969-12-31 12:00 = -43200.
     assert_eq!(next("0 12 * * 3", -86_400), Some(-43_200));
 
     // Near i64::MAX / i64::MIN without panic.
     let e = ok("* * * * *");
+    // The last minute boundary an i64 holds is i64::MAX - 7 (9_223_372_036_854_775_800 = 60 x
+    // 153_722_867_280_912_930). From i64::MAX - 10 it still fits; from it, the next would overflow.
     assert_eq!(e.next_after(i64::MAX - 10), Some(i64::MAX - 7));
     assert_eq!(e.next_after(i64::MAX - 7), None);
     assert_eq!(e.next_after(i64::MAX), None);
     assert_eq!(ok("0 0 29 2 *").next_after(i64::MAX - 10), None);
+    // and the far negative end must not panic either (any result is acceptable).
     let _ = e.next_after(i64::MIN);
     let _ = e.next_after(i64::MIN + 10);
 }
@@ -216,9 +265,11 @@ fn naive_month_starts() -> Vec<(i64, u32, i64)> {
 }
 
 #[test]
+// Each step is 4 years, or 8 across a non-leap century, which the horizon must reach.
 fn gregorian_calendar_month_starts_and_leap_days_1600_to_2500() {
     let starts = naive_month_starts();
     assert_eq!(starts[0].2, -11_676_096_000); // 1600-01-01 00:00:00 UTC
+    // Days before the epoch, and the non-leap centuries 1700, 1800, 1900, 2100, 2200 and 2300.
     let e = ok("0 0 1 * *");
     let mut t = starts[0].2 - 1;
     for &(y, m, want) in &starts {
@@ -236,6 +287,20 @@ fn gregorian_calendar_month_starts_and_leap_days_1600_to_2500() {
 
 // ---- min_gap_secs ----
 
+/// `min_gap_single_time_of_day_is_a_day`: one time of day: wrap = 1440 - t + t = 1440 min = 86400 s.
+///
+/// `min_gap_half_hourly`: times of day: every hour at :00 and :30 -> consecutive differences are all 30 min.
+///
+/// `min_gap_wraps_midnight`: times of day (min since 00:00): 0 and 23*60 = 1380. Difference 1380; wrap 1440 - 1380 + 0 = 60 min.
+/// min = 60 min = 3600 s.
+///
+/// `min_gap_wraps_midnight`: times: 0, 59, 1380, 1439. Differences: 59, 1321, 59; wrap 1440 - 1439 + 0 = 1 min. min = 60 s.
+///
+/// `min_gap_seven_minute_step`: */7 in the minute field -> minutes 0,7,14,...,56 (9 values, every hour).
+/// Within an hour the differences are 7. Across each hour (h:56 to h+1:00) they are 4, and so
+/// is the wrap: 1440 - (23*60 + 56) + 0 = 4 min. min = 4 min = 240 s.
+///
+/// `min_gap_hour_step`: 0 */6 -> hours 0,6,12,18 at minute 0. Differences 360 min; wrap 1440 - 1080 + 0 = 360. min = 21600 s.
 #[test]
 fn min_gap_secs_table() {
     for (expr, want) in [
@@ -251,6 +316,7 @@ fn min_gap_secs_table() {
         ("15,45 9 * * *", 1800),
     ] {
         assert_eq!(ok(expr).min_gap_secs(), want, "{expr:?}");
+    // 15,45 at hour 9 only: times 555 and 585; difference 30; wrap 1440 - 585 + 555 = 1410. min = 30 min = 1800 s.
     }
 }
 
@@ -272,17 +338,22 @@ fn is_due_rules_and_catchup_without_burst() {
     assert!(!is_due(&e, CREATED, None, FIRST - 1));
     assert!(!is_due(&e, CREATED, None, CREATED));
     // last_fired after created is the base.
+    // fired at the first match: the next is SECOND, so noon of day one is not due.
     assert!(!is_due(&e, CREATED, Some(FIRST), FIRST + 3 * 3600));
     assert!(is_due(&e, CREATED, Some(FIRST), SECOND));
     // last_fired before created is ignored.
+    // a stale last_fired from before created must not pull the base back: created wins.
     let stale = CREATED - 10 * 86_400;
     assert!(!is_due(&e, CREATED, Some(stale), FIRST - 1));
     assert!(is_due(&e, CREATED, Some(stale), FIRST));
     // Long downtime is due once then waits for the next match.
+    // 2026-11-10 12:00 UTC: seven matches (09:00 on Nov 4 through Nov 10) were missed.
     let now = 1_794_312_000;
     assert!(is_due(&e, CREATED, None, now));
+    // the host fires once and records `now`: no burst of catch-ups afterwards.
     assert!(!is_due(&e, CREATED, Some(now), now));
     assert!(!is_due(&e, CREATED, Some(now), now + 3600));
+    // 2026-11-11 09:00 UTC is the next real match.
     assert!(!is_due(&e, CREATED, Some(now), 1_794_387_600 - 1));
     assert!(is_due(&e, CREATED, Some(now), 1_794_387_600));
 }

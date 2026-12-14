@@ -461,29 +461,38 @@ async fn paused_new_verb_is_never_paused() {
     });
 }
 
-#[tokio::test]
-async fn paused_hook_firing_invocation_and_visibility_cases() {
-    paused_hook_is_not_fired().await;
-    paused_hook_does_not_fall_through_to_an_ancestor_hook().await;
-    paused_hook_direct_invocation_runs_as_caller().await;
-    paused_hook_scheduled_invocation_unaffected().await;
-    paused_hook_composed_invocation_unaffected().await;
-    paused_hook_meta_shows_paused_and_discovery_does_not().await;
+#[test]
+fn paused_hook_firing_invocation_and_visibility_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        paused_hook_is_not_fired,
+        paused_hook_does_not_fall_through_to_an_ancestor_hook,
+        paused_hook_direct_invocation_runs_as_caller,
+        paused_hook_scheduled_invocation_unaffected,
+        paused_hook_composed_invocation_unaffected,
+        paused_hook_meta_shows_paused_and_discovery_does_not,
+    );
 }
 
-#[tokio::test]
-async fn paused_hook_clear_and_carry_write_cases() {
-    paused_cleared_by_code_put().await;
-    paused_cleared_by_rollback().await;
-    paused_cleared_by_reregistration().await;
-    paused_carried_by_policy_write().await;
-    paused_carried_by_unchanged_policy_resave().await;
-    paused_carried_by_props_write().await;
+#[test]
+fn paused_hook_clear_and_carry_write_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        paused_cleared_by_code_put,
+        paused_cleared_by_rollback,
+        paused_cleared_by_reregistration,
+        paused_carried_by_policy_write,
+        paused_carried_by_unchanged_policy_resave,
+        paused_carried_by_props_write,
+    );
 }
 
-#[tokio::test]
-async fn paused_hook_inheritance_reload_and_new_verb_cases() {
-    paused_inherited_by_an_instance_path_policy_shadow().await;
-    paused_survives_a_store_reload().await;
-    paused_new_verb_is_never_paused().await;
+#[test]
+fn paused_hook_inheritance_reload_and_new_verb_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        paused_inherited_by_an_instance_path_policy_shadow,
+        paused_survives_a_store_reload,
+        paused_new_verb_is_never_paused,
+    );
 }

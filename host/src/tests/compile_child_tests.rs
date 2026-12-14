@@ -192,11 +192,13 @@ fn compile_child_allow_unenforced_parses_like_the_plaintext_opt_out() {
 }
 
 #[test]
-fn scenario_group_01_compile_child_limits_default() {
-    compile_child_limits_default_to_the_documented_values();
-    compile_child_limits_accept_both_ends_of_each_range();
-    compile_child_limits_refuse_out_of_range_and_malformed_values_naming_the_variable();
-    compile_child_allow_unenforced_parses_like_the_plaintext_opt_out();
+fn compile_child_limits_accept_refuse_allow_cases() {
+    crate::tests::test_support::run_cases!(
+        compile_child_limits_default_to_the_documented_values,
+        compile_child_limits_accept_both_ends_of_each_range,
+        compile_child_limits_refuse_out_of_range_and_malformed_values_naming_the_variable,
+        compile_child_allow_unenforced_parses_like_the_plaintext_opt_out,
+    );
 }
 
 // ------------------------------------------------------------- U2: fingerprint
@@ -296,11 +298,13 @@ fn compile_child_classes_map_to_the_documented_http_statuses() {
 }
 
 #[test]
-fn scenario_group_02_compile_child_engines_have() {
-    compile_child_engines_have_the_parents_fingerprint_and_the_one_dense_image_guarantee();
-    compile_child_classification_follows_the_table_row_by_row();
-    compile_child_an_ok_frame_does_not_rescue_a_bad_exit();
-    compile_child_classes_map_to_the_documented_http_statuses();
+fn compile_child_engines_classification_frame_classes_cases() {
+    crate::tests::test_support::run_cases!(
+        compile_child_engines_have_the_parents_fingerprint_and_the_one_dense_image_guarantee,
+        compile_child_classification_follows_the_table_row_by_row,
+        compile_child_an_ok_frame_does_not_rescue_a_bad_exit,
+        compile_child_classes_map_to_the_documented_http_statuses,
+    );
 }
 
 // ------------------------------------------------------------------ U4: driver
@@ -398,11 +402,13 @@ fn compile_child_driver_wall_backstop_is_twice_the_cpu_limit_plus_a_second() {
 }
 
 #[test]
-fn scenario_group_03_compile_child_driver_kills() {
-    compile_child_driver_kills_and_reaps_a_child_at_its_deadline();
-    compile_child_request_watchdog_is_the_backstop_plus_five_seconds();
-    compile_child_driver_reports_a_wall_stop_only_when_the_backstop_timer_ended_the_child();
-    compile_child_driver_wall_backstop_is_twice_the_cpu_limit_plus_a_second();
+fn compile_child_driver_request_reports_wall_cases() {
+    crate::tests::test_support::run_cases!(
+        compile_child_driver_kills_and_reaps_a_child_at_its_deadline,
+        compile_child_request_watchdog_is_the_backstop_plus_five_seconds,
+        compile_child_driver_reports_a_wall_stop_only_when_the_backstop_timer_ended_the_child,
+        compile_child_driver_wall_backstop_is_twice_the_cpu_limit_plus_a_second,
+    );
 }
 
 fn compile_child_driver_never_reserves_a_frame_longer_than_the_cap() {
@@ -453,11 +459,13 @@ fn compile_child_driver_lets_the_exit_status_decide_when_the_child_never_reads_s
 }
 
 #[test]
-fn scenario_group_04_compile_child_driver_never() {
-    compile_child_driver_never_reserves_a_frame_longer_than_the_cap();
-    compile_child_driver_reads_a_frame_that_fills_the_pipe_while_it_polls();
-    compile_child_a_declared_length_with_a_short_body_is_malformed();
-    compile_child_driver_lets_the_exit_status_decide_when_the_child_never_reads_stdin();
+fn compile_child_driver_reads_declared_lets_cases() {
+    crate::tests::test_support::run_cases!(
+        compile_child_driver_never_reserves_a_frame_longer_than_the_cap,
+        compile_child_driver_reads_a_frame_that_fills_the_pipe_while_it_polls,
+        compile_child_a_declared_length_with_a_short_body_is_malformed,
+        compile_child_driver_lets_the_exit_status_decide_when_the_child_never_reads_stdin,
+    );
 }
 
 fn compile_child_driver_stops_on_the_cancel_flag_and_never_spawns_after_it() {
@@ -595,11 +603,13 @@ fn compile_child_a_compile_past_the_memory_ceiling_is_classed_memory_and_writes_
 }
 
 #[test]
-fn scenario_group_05_compile_child_driver_stops() {
-    compile_child_driver_stops_on_the_cancel_flag_and_never_spawns_after_it();
-    compile_child_the_lease_is_released_after_the_reap_on_the_normal_path_too();
-    compile_child_the_guard_signals_through_the_child_handle_never_a_raw_pid();
-    compile_child_a_compile_past_the_memory_ceiling_is_classed_memory_and_writes_nothing();
+fn compile_child_driver_lease_guard_past_cases() {
+    crate::tests::test_support::run_cases!(
+        compile_child_driver_stops_on_the_cancel_flag_and_never_spawns_after_it,
+        compile_child_the_lease_is_released_after_the_reap_on_the_normal_path_too,
+        compile_child_the_guard_signals_through_the_child_handle_never_a_raw_pid,
+        compile_child_a_compile_past_the_memory_ceiling_is_classed_memory_and_writes_nothing,
+    );
 }
 
 /// The same ceiling compiles an honest component, so the memory class above is the shape and not the child's
@@ -668,11 +678,13 @@ fn compile_child_vm_data_parser_ignores_an_unterminated_last_line() {
 }
 
 #[test]
-fn scenario_group_06_compile_child_an_honest() {
-    compile_child_an_honest_component_compiles_under_the_same_small_ceiling();
-    compile_child_a_compile_past_the_cpu_limit_is_classed_cpu();
-    compile_child_vm_data_parser_reads_the_line_whatever_bytes_the_name_holds();
-    compile_child_vm_data_parser_ignores_an_unterminated_last_line();
+fn compile_child_honest_past_data_parser_cases() {
+    crate::tests::test_support::run_cases!(
+        compile_child_an_honest_component_compiles_under_the_same_small_ceiling,
+        compile_child_a_compile_past_the_cpu_limit_is_classed_cpu,
+        compile_child_vm_data_parser_reads_the_line_whatever_bytes_the_name_holds,
+        compile_child_vm_data_parser_ignores_an_unterminated_last_line,
+    );
 }
 
 fn compile_child_vm_data_parser_refuses_a_missing_or_malformed_figure() {
@@ -740,11 +752,13 @@ mod probe_real_child {
     }
 
     #[test]
-    fn scenario_group_13_compile_child_loose_probe() {
-        compile_child_loose_probe_proves_the_setup_order_and_the_fingerprint();
-        compile_child_loose_probe_reports_vmdata_growth_for_every_allocation_it_made();
-        compile_child_tight_probe_measured_and_grew_only_within_its_margin();
-        compile_child_tight_probe_fails_every_allocation_path();
+    fn compile_child_loose_probe_tight_fails_cases() {
+        crate::tests::test_support::run_cases!(
+            compile_child_loose_probe_proves_the_setup_order_and_the_fingerprint,
+            compile_child_loose_probe_reports_vmdata_growth_for_every_allocation_it_made,
+            compile_child_tight_probe_measured_and_grew_only_within_its_margin,
+            compile_child_tight_probe_fails_every_allocation_path,
+        );
     }
 
     /// A host run under a hard core limit of 0 (docker `--ulimit core=0`, `LimitCORE=0`) still starts the child.
@@ -808,9 +822,11 @@ mod probe_real_child {
 
     #[cfg(debug_assertions)]
     #[test]
-    fn scenario_group_15_compile_child_probe_reports() {
-        compile_child_probe_reports_an_unreadable_vmdata_on_the_wire();
-        compile_child_probe_reports_a_refused_thread_spawn_with_its_errno_on_the_wire();
+    fn compile_child_probe_reports_unreadable_refused_cases() {
+        crate::tests::test_support::run_cases!(
+            compile_child_probe_reports_an_unreadable_vmdata_on_the_wire,
+            compile_child_probe_reports_a_refused_thread_spawn_with_its_errno_on_the_wire,
+        );
     }
 
     /// A healthy child reports neither.
@@ -826,10 +842,12 @@ mod probe_real_child {
     }
 
     #[test]
-    fn scenario_group_14_compile_child_starts_under() {
-        compile_child_starts_under_an_inherited_hard_core_limit_of_zero();
-        compile_child_probe_of_a_healthy_child_reports_no_platform_fault();
-        compile_child_probe_of_a_binary_that_is_not_the_child_has_no_answer();
+    fn compile_child_starts_probe_binary_cases() {
+        crate::tests::test_support::run_cases!(
+            compile_child_starts_under_an_inherited_hard_core_limit_of_zero,
+            compile_child_probe_of_a_healthy_child_reports_no_platform_fault,
+            compile_child_probe_of_a_binary_that_is_not_the_child_has_no_answer,
+        );
     }
 }
 
@@ -947,11 +965,13 @@ fn compile_child_a_loose_success_without_vmdata_growth_is_a_broken_probe_not_a_p
 }
 
 #[test]
-fn scenario_group_07_compile_child_vm_data() {
-    compile_child_vm_data_parser_refuses_a_missing_or_malformed_figure();
-    compile_child_probe_check_names_are_the_documented_words();
-    compile_child_a_tight_success_without_vmdata_growth_is_a_broken_probe_the_override_never_covers();
-    compile_child_a_loose_success_without_vmdata_growth_is_a_broken_probe_not_a_pass();
+fn compile_child_data_probe_tight_loose_cases() {
+    crate::tests::test_support::run_cases!(
+        compile_child_vm_data_parser_refuses_a_missing_or_malformed_figure,
+        compile_child_probe_check_names_are_the_documented_words,
+        compile_child_a_tight_success_without_vmdata_growth_is_a_broken_probe_the_override_never_covers,
+        compile_child_a_loose_success_without_vmdata_growth_is_a_broken_probe_not_a_pass,
+    );
 }
 
 /// A second thread that never started proves nothing: its `false` must not read as "the ceiling
@@ -1038,11 +1058,13 @@ fn compile_child_a_failed_second_thread_spawn_names_its_errno() {
 }
 
 #[test]
-fn scenario_group_08_compile_child_a_second() {
-    compile_child_a_second_thread_that_failed_to_spawn_is_a_broken_probe_never_enforced();
-    compile_child_the_proof_threshold_is_exact();
-    compile_child_a_probe_that_could_not_measure_is_a_broken_probe_that_says_so();
-    compile_child_a_failed_second_thread_spawn_names_its_errno();
+fn compile_child_second_proof_probe_failed_cases() {
+    crate::tests::test_support::run_cases!(
+        compile_child_a_second_thread_that_failed_to_spawn_is_a_broken_probe_never_enforced,
+        compile_child_the_proof_threshold_is_exact,
+        compile_child_a_probe_that_could_not_measure_is_a_broken_probe_that_says_so,
+        compile_child_a_failed_second_thread_spawn_names_its_errno,
+    );
 }
 
 /// Proven results keep today's verdicts: the proof field must not turn a real "not enforced" into a pass.
@@ -1126,11 +1148,13 @@ fn compile_child_the_override_never_covers_a_fingerprint_mismatch_or_no_answer()
 }
 
 #[test]
-fn scenario_group_09_compile_child_proven_success() {
-    compile_child_proven_success_and_proven_failure_keep_their_verdicts();
-    compile_child_boot_refuses_when_the_ceiling_is_not_enforced_unless_overridden();
-    compile_child_boot_refuses_when_the_loose_child_cannot_commit_unless_overridden();
-    compile_child_the_override_never_covers_a_fingerprint_mismatch_or_no_answer();
+fn compile_child_proven_boot_refuses_override_cases() {
+    crate::tests::test_support::run_cases!(
+        compile_child_proven_success_and_proven_failure_keep_their_verdicts,
+        compile_child_boot_refuses_when_the_ceiling_is_not_enforced_unless_overridden,
+        compile_child_boot_refuses_when_the_loose_child_cannot_commit_unless_overridden,
+        compile_child_the_override_never_covers_a_fingerprint_mismatch_or_no_answer,
+    );
 }
 
 fn compile_child_a_passing_probe_boots_and_an_unused_override_says_so_once() {
@@ -1199,11 +1223,13 @@ fn compile_child_a_child_compile_opens_with_the_same_imports_and_writes_an_entry
 }
 
 #[test]
-fn scenario_group_10_compile_child_a_passing() {
-    compile_child_a_passing_probe_boots_and_an_unused_override_says_so_once();
-    compile_child_on_macos_an_unenforced_ceiling_boots_with_the_platform_wording();
-    compile_child_the_entry_cap_is_64_mib();
-    compile_child_a_child_compile_opens_with_the_same_imports_and_writes_an_entry_the_next_boot_opens();
+fn compile_child_passing_macos_entry_opens_cases() {
+    crate::tests::test_support::run_cases!(
+        compile_child_a_passing_probe_boots_and_an_unused_override_says_so_once,
+        compile_child_on_macos_an_unenforced_ceiling_boots_with_the_platform_wording,
+        compile_child_the_entry_cap_is_64_mib,
+        compile_child_a_child_compile_opens_with_the_same_imports_and_writes_an_entry_the_next_boot_opens,
+    );
 }
 
 fn compile_child_with_the_cache_off_the_parent_opens_the_artifact_without_a_cache_key() {
@@ -1252,10 +1278,12 @@ fn compile_child_a_sparse_memory_does_not_become_a_large_artifact() {
 }
 
 #[test]
-fn scenario_group_11_compile_child_with_the() {
-    compile_child_with_the_cache_off_the_parent_opens_the_artifact_without_a_cache_key();
-    compile_child_an_artifact_over_the_cap_is_refused_with_the_artifact_reason_and_not_cached();
-    compile_child_a_sparse_memory_does_not_become_a_large_artifact();
+fn compile_child_cache_artifact_sparse_cases() {
+    crate::tests::test_support::run_cases!(
+        compile_child_with_the_cache_off_the_parent_opens_the_artifact_without_a_cache_key,
+        compile_child_an_artifact_over_the_cap_is_refused_with_the_artifact_reason_and_not_cached,
+        compile_child_a_sparse_memory_does_not_become_a_large_artifact,
+    );
 }
 
 /// The count and the construct checks run in the child, so the parent parses no upload bytes, and a refusal
@@ -1317,8 +1345,10 @@ fn the_reseeds_thread_count_belongs_to_its_own_thread() {
 }
 
 #[test]
-fn scenario_group_12_compile_child_the_count() {
-    compile_child_the_count_and_construct_refusals_come_from_the_child_with_the_same_text();
-    compile_child_the_mapping_tripwire_flags_shared_writable_and_memfd_mappings_only();
-    the_reseeds_thread_count_belongs_to_its_own_thread();
+fn compile_child_count_mapping_thread_cases() {
+    crate::tests::test_support::run_cases!(
+        compile_child_the_count_and_construct_refusals_come_from_the_child_with_the_same_text,
+        compile_child_the_mapping_tripwire_flags_shared_writable_and_memfd_mappings_only,
+        the_reseeds_thread_count_belongs_to_its_own_thread,
+    );
 }

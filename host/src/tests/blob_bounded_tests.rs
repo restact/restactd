@@ -544,27 +544,33 @@ fn c1_an_oversize_component_is_not_served_as_code() {
 
 #[test]
 fn s1_to_s3_store_bounded_read_and_ceiling_cases() {
-    s1_mem_store_bounded_read_edges();
-    s1_fs_store_bounded_read_edges();
-    s2_an_oversize_fs_blob_is_refused_without_reading_it();
-    s3_a_symlink_or_fifo_at_the_blob_name_is_an_integrity_fault();
-    the_class_ceilings_are_the_write_caps();
-    read_blob_maps_oversize_to_an_integrity_fault_that_hides_the_length();
+    crate::tests::test_support::run_cases!(
+        s1_mem_store_bounded_read_edges,
+        s1_fs_store_bounded_read_edges,
+        s2_an_oversize_fs_blob_is_refused_without_reading_it,
+        s3_a_symlink_or_fifo_at_the_blob_name_is_an_integrity_fault,
+        the_class_ceilings_are_the_write_caps,
+        read_blob_maps_oversize_to_an_integrity_fault_that_hides_the_length,
+    );
 }
 
 #[test]
 fn c1_component_source_and_data_ceiling_cases() {
-    c1_component_sites_read_with_the_component_ceiling();
-    c1_source_sites_read_with_the_source_ceiling();
-    c1_data_sites_read_with_the_data_ceiling();
-    c1_an_oversize_data_value_is_damage_at_every_data_reader();
-    c1_management_sites_read_with_the_component_ceiling();
+    crate::tests::test_support::run_cases!(
+        c1_component_sites_read_with_the_component_ceiling,
+        c1_source_sites_read_with_the_source_ceiling,
+        c1_data_sites_read_with_the_data_ceiling,
+        c1_an_oversize_data_value_is_damage_at_every_data_reader,
+        c1_management_sites_read_with_the_component_ceiling,
+    );
 }
 
 #[test]
 fn c1_management_reown_and_compile_cache_ceiling_cases() {
-    c1_source_management_sites_read_with_the_source_ceiling();
-    c1_reown_reads_with_the_component_ceiling();
-    c1_the_compile_cache_stored_read_uses_the_component_ceiling();
-    c1_an_oversize_component_is_not_served_as_code();
+    crate::tests::test_support::run_cases!(
+        c1_source_management_sites_read_with_the_source_ceiling,
+        c1_reown_reads_with_the_component_ceiling,
+        c1_the_compile_cache_stored_read_uses_the_component_ceiling,
+        c1_an_oversize_component_is_not_served_as_code,
+    );
 }

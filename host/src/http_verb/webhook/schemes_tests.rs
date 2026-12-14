@@ -109,6 +109,8 @@ fn name_of(s: Scheme) -> &'static str {
 
 // ---- registry vectors, scheme names, reasons, prefixes ----
 
+// ---- registry vectors ----
+/// `scheme_names_resolve`: `hmac-sha256` is a primitive of another registry; no scheme takes it.
 #[test]
 fn registry_vectors_names_reasons_and_prefixes() {
     // All four scheme vectors recompute.
@@ -161,6 +163,8 @@ fn registry_vectors_names_reasons_and_prefixes() {
 
 // ---- wrong signature, timestamp binding, binary body ----
 
+// ---- wrong signature / wrong inputs ----
+/// `the_timestamp_is_signed_as_received_and_bound_to_the_body`: A signature for ts A does not verify under ts B.
 #[test]
 fn mismatch_timestamp_binding_and_binary_body() {
     let h = github(GH_SIG);
@@ -178,6 +182,7 @@ fn mismatch_timestamp_binding_and_binary_body() {
     let m = mac(ST_KEY, &[ts.as_bytes(), b".", ST_BODY]);
     let h = stripe(&format!("t={ts},v1={}", hex(&m)));
     assert_eq!(run(Scheme::Stripe, ST_KEY, &h, ST_BODY, NOW), Ok(()));
+    // The same MAC under the normalised value must not verify.
     let h = stripe(&format!("t=1614265330,v1={}", hex(&m)));
     expect(run(Scheme::Stripe, ST_KEY, &h, ST_BODY, NOW), Reason::Mismatch);
 
@@ -190,10 +195,12 @@ fn mismatch_timestamp_binding_and_binary_body() {
 
 // ---- header form: github, multiline, non-text / non-ascii ----
 
+// ---- header form: github ----
 #[test]
 fn github_forms_multiline_and_non_ascii_headers() {
     // Missing header (and neighbouring x-hub-signature ignored).
     expect(run(Scheme::Github, GH_KEY, &HeaderMap::new(), b"x", NOW), Reason::MissingHeader);
+    // A neighbouring scheme's field is not read.
     expect(run(Scheme::Github, GH_KEY, &hdrs(&[("x-hub-signature", "sha1=abc")]), b"x", NOW), Reason::MissingHeader);
 
     // Malformed github forms.
@@ -230,6 +237,7 @@ fn github_forms_multiline_and_non_ascii_headers() {
     h.insert(HeaderName::from_static("x-hub-signature-256"), HeaderValue::from_bytes(b"sha256=\xff\xfe").unwrap());
     expect(run(Scheme::Github, GH_KEY, &h, b"x", NOW), Reason::MalformedHeader);
 
+    // Correctly signed over the raw bytes, so only the field's form refuses it.
     let id: &[u8] = "msg_\u{e9}".as_bytes();
     let key = dk(Scheme::StandardWebhooks, SW_KEY).unwrap();
     let sig = format!("v1,{}", b64(&mac(&key, &[id, b".", SW_TS.as_bytes(), b".", SW_BODY])));
@@ -237,6 +245,7 @@ fn github_forms_multiline_and_non_ascii_headers() {
     h.insert(HeaderName::from_static("webhook-id"), HeaderValue::from_bytes(id).unwrap());
     expect(run(Scheme::StandardWebhooks, SW_KEY, &h, SW_BODY, NOW), Reason::MalformedHeader);
 
+    // An unknown element is otherwise ignored, so only the field's form refuses it.
     let v = format!("{},x=\u{e9}", st_header("1614265330", ""));
     let mut h = HeaderMap::new();
     h.insert(HeaderName::from_static("stripe-signature"), HeaderValue::from_bytes(v.as_bytes()).unwrap());
@@ -277,12 +286,14 @@ fn stripe_forms_v1_matching_and_key_bytes() {
     let wrong = "0".repeat(64);
     let v = format!("t=1614265330,v1={wrong},v1={ST_SIG}");
     assert_eq!(run(Scheme::Stripe, ST_KEY, &stripe(&v), ST_BODY, NOW), Ok(()));
+    // Grammar-wise the element is present; a non-hex or uppercase v1 only fails to match.
     for bad in ["zz".to_string(), ST_SIG.to_uppercase(), ST_SIG[..62].to_string()] {
         let v = format!("t=1614265330,v1={bad}");
         expect(run(Scheme::Stripe, ST_KEY, &stripe(&v), ST_BODY, NOW), Reason::Mismatch);
     }
 
     // Stored bytes prefix included (stripping whsec_ changes key).
+    // Decoding or stripping `whsec_` would give a different key.
     let h = stripe(&st_header("1614265330", ""));
     expect(run(Scheme::Stripe, b"test_secret_0123xxxxx", &h, ST_BODY, NOW), Reason::Mismatch);
 }
@@ -338,9 +349,11 @@ fn standard_webhooks_forms_candidates_and_key_decoding() {
     expect(run(Scheme::StandardWebhooks, SW_KEY, &sw(SW_ID, "12.5", SW_SIG), SW_BODY, NOW), Reason::MalformedHeader);
 
     // Empty webhook-id is malformed even when signed; presence before form before window.
+    // Signed over `.<ts>.<body>`, so only the id's form refuses it.
     let key = dk(Scheme::StandardWebhooks, SW_KEY).unwrap();
     let sig = format!("v1,{}", b64(&mac(&key, &[b".", SW_TS.as_bytes(), b".", SW_BODY])));
     expect(run(Scheme::StandardWebhooks, SW_KEY, &sw("", SW_TS, &sig), SW_BODY, NOW), Reason::MalformedHeader);
+    // Form comes after presence and before the window.
     expect(run(Scheme::StandardWebhooks, SW_KEY, &sw("", SW_TS, &sig), SW_BODY, NOW + 301), Reason::MalformedHeader);
     let h = hdrs(&[("webhook-id", ""), ("webhook-timestamp", SW_TS)]);
     expect(run(Scheme::StandardWebhooks, SW_KEY, &h, SW_BODY, NOW), Reason::MissingHeader);
@@ -368,6 +381,7 @@ fn standard_webhooks_forms_candidates_and_key_decoding() {
     let m = mac(&raw, &[SW_ID.as_bytes(), b".", SW_TS.as_bytes(), b".", SW_BODY]);
     let sig = format!("v1,{}", b64(&m));
     let h = sw(SW_ID, SW_TS, &sig);
+    // `whsec_` plus base64, and the base64 alone, are the same key.
     let prefixed = format!("whsec_{}", b64(&raw));
     assert_eq!(run(Scheme::StandardWebhooks, prefixed.as_bytes(), &h, SW_BODY, NOW), Ok(()));
     assert_eq!(run(Scheme::StandardWebhooks, b64(&raw).as_bytes(), &h, SW_BODY, NOW), Ok(()));
@@ -378,12 +392,14 @@ fn standard_webhooks_forms_candidates_and_key_decoding() {
 
 // ---- key floor and timestamp window ----
 
+// ---- the key floor ----
 #[test]
 fn key_floor_and_timestamp_window_rules() {
     // 16-byte key floor for every scheme; short key never verifies even with matching MAC.
     for s in [Scheme::Github, Scheme::Stripe, Scheme::Slack] {
         assert_eq!(dk(s, &[b'k'; 15]), Err(Reason::KeyTooShort));
         assert_eq!(dk(s, &[b'k'; 16]), Ok(vec![b'k'; 16]));
+        // A longer key is never refused for its length.
         assert_eq!(dk(s, &[b'k'; 4096]).map(|k| k.len()), Ok(4096));
         assert_eq!(dk(s, b""), Err(Reason::KeyTooShort));
     }
@@ -429,13 +445,16 @@ fn key_floor_and_timestamp_window_rules() {
     expect(run(Scheme::Stripe, ST_KEY, &h, ST_BODY, NOW), Reason::StaleTimestamp);
 
     // Timestamp grammar is at most 19 ASCII digits.
+    // 19 digits is well-formed and past the window: no overflow panic, no wrap to stale.
     let nineteen = "9".repeat(19);
     assert_eq!(parse(Scheme::Slack, &slack(&nineteen, SLACK_SIG), NOW).map(|_| ()), Err(Reason::FutureTimestamp));
+    // 20 digits is malformed, even when every digit is a zero.
     for twenty in ["1".repeat(20), "0".repeat(20)] {
         assert_eq!(parse(Scheme::Slack, &slack(&twenty, SLACK_SIG), NOW).map(|_| ()), Err(Reason::MalformedHeader), "{twenty}");
     }
     assert_eq!(parse(Scheme::Stripe, &stripe(&st_header(&"1".repeat(20), "")), NOW).map(|_| ()), Err(Reason::MalformedHeader));
     assert_eq!(parse(Scheme::StandardWebhooks, &sw(SW_ID, &"1".repeat(20), SW_SIG), NOW).map(|_| ()), Err(Reason::MalformedHeader));
+    // Non-ASCII digits are not digits.
     let arabic = HeaderValue::from_bytes("١٢٣".as_bytes()).unwrap();
     let mut h = slack(SLACK_TS, SLACK_SIG);
     h.insert(HeaderName::from_static("x-slack-request-timestamp"), arabic);
@@ -458,6 +477,7 @@ fn verify_candidate_matching_length_and_computed_tag() {
 
     // Full-length decoded bytes comparison.
     let m = mac(&key, &[b"body"]);
+    // A prefix of the right MAC, or the MAC with a byte appended, is a different value.
     let mut longer = m.clone();
     longer.push(0);
     for bad in [m[..31].to_vec(), m[..16].to_vec(), longer, Vec::new()] {
@@ -471,10 +491,12 @@ fn verify_candidate_matching_length_and_computed_tag() {
     let m = mac(&key, &[b"ab", b"cd"]);
     let clean: [u8; 32] = verify(&key, &[b"ab", b"cd"], std::slice::from_ref(&m)).unwrap();
     assert_eq!(clean.as_slice(), m.as_slice());
+    // A bogus candidate ahead of the real one changes nothing the caller can see.
     let bogus = vec![0xeeu8; 32];
     let mixed = verify(&key, &[b"ab", b"cd"], &[bogus.clone(), m.clone()]).unwrap();
     assert_eq!(mixed, clean);
     assert_ne!(mixed.as_slice(), bogus.as_slice());
+    // The same delivery through the scheme path yields the same identity input.
     let p = parse(Scheme::Github, &github(GH_SIG), NOW).unwrap();
     let k = decode_key(Scheme::Github, GH_KEY).unwrap();
     let tag = verify(&k, &[&p.prefix, b"Hello, World!"], &p.candidates).unwrap();

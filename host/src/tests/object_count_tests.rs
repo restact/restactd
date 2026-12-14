@@ -1140,35 +1140,43 @@ async fn h17_an_admin_reset_clears_the_counts() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn h1_to_h6_object_count_put_verb_and_commit_cases() {
-    h1_a_json_put_creating_past_the_cap_is_429_and_stores_nothing().await;
-    h2_blob_and_secret_creations_past_the_cap_are_429_and_write_no_secret().await;
-    h4_a_verb_creating_past_the_cap_gets_the_quota_code_at_the_call().await;
-    h5_an_invocation_creating_more_than_the_remaining_budget_is_429().await;
-    h6_a_creation_landing_before_the_commit_is_refused_at_the_commit().await;
-    h6b_a_creation_landing_before_a_native_verbs_commit_is_refused_at_the_commit().await;
-    h5b_a_synchronous_foreign_create_counts_the_staged_bound_create().await;
+    crate::tests::test_support::run_async_cases!(
+        h1_a_json_put_creating_past_the_cap_is_429_and_stores_nothing,
+        h2_blob_and_secret_creations_past_the_cap_are_429_and_write_no_secret,
+        h4_a_verb_creating_past_the_cap_gets_the_quota_code_at_the_call,
+        h5_an_invocation_creating_more_than_the_remaining_budget_is_429,
+        h6_a_creation_landing_before_the_commit_is_refused_at_the_commit,
+        h6b_a_creation_landing_before_a_native_verbs_commit_is_refused_at_the_commit,
+        h5b_a_synchronous_foreign_create_counts_the_staged_bound_create,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn h7_to_h10_object_count_owner_hook_delegated_and_anon_cases() {
-    h7_under_runs_as_owner_the_object_count_follows_the_owner().await;
-    h8_a_hook_creation_is_charged_to_the_registrant_and_never_blocks_the_trigger().await;
-    h9_a_delegated_write_charges_the_subject_not_the_actor().await;
-    h10_anonymous_callers_share_one_count_on_an_open_host().await;
-    h10b_an_anonymous_public_action_charges_the_anonymous_count().await;
+    crate::tests::test_support::run_async_cases!(
+        h7_under_runs_as_owner_the_object_count_follows_the_owner,
+        h8_a_hook_creation_is_charged_to_the_registrant_and_never_blocks_the_trigger,
+        h9_a_delegated_write_charges_the_subject_not_the_actor,
+        h10_anonymous_callers_share_one_count_on_an_open_host,
+        h10b_an_anonymous_public_action_charges_the_anonymous_count,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn h11_to_h13_object_count_hidden_probe_operator_and_reown_cases() {
-    h11_a_write_to_a_hidden_object_answers_like_an_empty_path_at_the_cap().await;
-    h11b_a_hidden_object_in_an_atomic_frame_answers_like_an_empty_path().await;
-    h12_the_count_is_judged_before_the_ancestor_probe().await;
-    h13_the_operator_signal_does_not_exempt_the_count().await;
-    h13b_a_reown_over_the_cap_succeeds_and_moves_the_counts().await;
+    crate::tests::test_support::run_async_cases!(
+        h11_a_write_to_a_hidden_object_answers_like_an_empty_path_at_the_cap,
+        h11b_a_hidden_object_in_an_atomic_frame_answers_like_an_empty_path,
+        h12_the_count_is_judged_before_the_ancestor_probe,
+        h13_the_operator_signal_does_not_exempt_the_count,
+        h13b_a_reown_over_the_cap_succeeds_and_moves_the_counts,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn h14_and_h17_object_count_uncapped_zero_and_reset_cases() {
-    h14_no_cap_never_refuses_and_still_counts_and_a_cap_of_zero_refuses_every_creation().await;
-    h17_an_admin_reset_clears_the_counts().await;
+    crate::tests::test_support::run_async_cases!(
+        h14_no_cap_never_refuses_and_still_counts_and_a_cap_of_zero_refuses_every_creation,
+        h17_an_admin_reset_clears_the_counts,
+    );
 }

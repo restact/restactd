@@ -193,10 +193,12 @@ fn mn_instance_write_waiting_on_resync_holds_no_cluster_lock() {
 }
 
 #[test]
-fn scenario_group_01_mn_policy_put_control() {
-    mn_policy_put_control_without_a_running_reconcile();
-    mn_policy_put_does_not_wait_for_resync();
-    mn_instance_write_waiting_on_resync_holds_no_cluster_lock();
+fn mn_policy_control_wait_write_cases() {
+    crate::tests::test_support::run_cases!(
+        mn_policy_put_control_without_a_running_reconcile,
+        mn_policy_put_does_not_wait_for_resync,
+        mn_instance_write_waiting_on_resync_holds_no_cluster_lock,
+    );
 }
 
 // ---- restact#1167: instance-path writes authorize against the store-resolved definition ----
@@ -259,10 +261,12 @@ fn mn_instance_write_sees_peer_removed_specific_definition() {
 }
 
 #[test]
-fn scenario_group_02_mn_instance_write_control() {
-    mn_instance_write_control();
-    mn_instance_write_sees_peer_specific_definition();
-    mn_instance_write_sees_peer_removed_specific_definition();
+fn mn_instance_write_control_sees_peer_cases() {
+    crate::tests::test_support::run_cases!(
+        mn_instance_write_control,
+        mn_instance_write_sees_peer_specific_definition,
+        mn_instance_write_sees_peer_removed_specific_definition,
+    );
 }
 
 /// A peer deletes the exact key while B's write waits for the cluster lock: B answers 503 and writes nothing.
@@ -350,10 +354,12 @@ fn mn_props_conflict_with_peer_declaration_is_409() {
 }
 
 #[test]
-fn scenario_group_03_mn_exact_key_deleted() {
-    mn_exact_key_deleted_during_wait_is_503();
-    mn_stale_exact_instance_key_falls_back_to_a_fresh_wildcard();
-    mn_props_conflict_with_peer_declaration_is_409();
+fn mn_exact_deleted_instance_conflict_cases() {
+    crate::tests::test_support::run_cases!(
+        mn_exact_key_deleted_during_wait_is_503,
+        mn_stale_exact_instance_key_falls_back_to_a_fresh_wildcard,
+        mn_props_conflict_with_peer_declaration_is_409,
+    );
 }
 
 fn mn_props_no_false_conflict_after_peer_removed_it() {
@@ -401,10 +407,12 @@ fn mn_props_conflict_store_error_is_503() {
 }
 
 #[test]
-fn scenario_group_04_mn_props_no_false() {
-    mn_props_no_false_conflict_after_peer_removed_it();
-    mn_props_concurrent_declarations_one_wins();
-    mn_props_conflict_store_error_is_503();
+fn mn_props_false_concurrent_conflict_cases() {
+    crate::tests::test_support::run_cases!(
+        mn_props_no_false_conflict_after_peer_removed_it,
+        mn_props_concurrent_declarations_one_wins,
+        mn_props_conflict_store_error_is_503,
+    );
 }
 
 /// Maintainer ruling (2026-11-07): the props: lock is taken on EVERY backend. One in-memory node, no
@@ -467,10 +475,12 @@ fn mn_instance_write_sees_peer_root_definition() {
 }
 
 #[test]
-fn scenario_group_05_props_declarations_on_one() {
-    props_declarations_on_one_object_serialize_on_a_single_node();
-    mn_instance_write_sees_peer_leading_wildcard_definition();
-    mn_instance_write_sees_peer_root_definition();
+fn props_declarations_object_write_sees_cases() {
+    crate::tests::test_support::run_cases!(
+        props_declarations_on_one_object_serialize_on_a_single_node,
+        mn_instance_write_sees_peer_leading_wildcard_definition,
+        mn_instance_write_sees_peer_root_definition,
+    );
 }
 
 /// The store scan of an instance write fails: 503 and nothing written.
@@ -525,10 +535,12 @@ fn mn_props_absent_instance_record_is_404_not_a_conflict() {
 }
 
 #[test]
-fn scenario_group_06_mn_instance_write_store() {
-    mn_instance_write_store_scan_error_is_503();
-    mn_props_conflict_with_native_declaration_is_409();
-    mn_props_absent_instance_record_is_404_not_a_conflict();
+fn mn_instance_write_conflict_absent_cases() {
+    crate::tests::test_support::run_cases!(
+        mn_instance_write_store_scan_error_is_503,
+        mn_props_conflict_with_native_declaration_is_409,
+        mn_props_absent_instance_record_is_404_not_a_conflict,
+    );
 }
 
 // ---- review fixes ----
@@ -578,10 +590,12 @@ fn mn_reown_error_path_does_not_wait_for_a_running_reconcile() {
 }
 
 #[test]
-fn scenario_group_07_mn_unloadable_less_specific() {
-    mn_unloadable_less_specific_candidate_does_not_fail_the_write();
-    mn_unloadable_more_specific_candidate_still_fails_the_write();
-    mn_reown_error_path_does_not_wait_for_a_running_reconcile();
+fn mn_unloadable_less_more_error_cases() {
+    crate::tests::test_support::run_cases!(
+        mn_unloadable_less_specific_candidate_does_not_fail_the_write,
+        mn_unloadable_more_specific_candidate_still_fails_the_write,
+        mn_reown_error_path_does_not_wait_for_a_running_reconcile,
+    );
 }
 
 /// A blob READ fault (not an absent blob) is transient: the 503 keeps the retry text.
@@ -647,10 +661,12 @@ fn mn_stale_local_entry_inserted_during_the_scan_is_dropped() {
 }
 
 #[test]
-fn scenario_group_08_mn_blob_read_fault() {
-    mn_blob_read_fault_on_a_candidate_says_retry();
-    mn_scan_does_not_hold_the_reconcile_mutex();
-    mn_stale_local_entry_inserted_during_the_scan_is_dropped();
+fn mn_blob_read_hold_local_cases() {
+    crate::tests::test_support::run_cases!(
+        mn_blob_read_fault_on_a_candidate_says_retry,
+        mn_scan_does_not_hold_the_reconcile_mutex,
+        mn_stale_local_entry_inserted_during_the_scan_is_dropped,
+    );
 }
 
 fn send_with(st: &Arc<AppState>, bearer: Option<&str>, method: &str, uri: &str, ctype: &str, body: Vec<u8>) -> Reply {
@@ -711,10 +727,12 @@ fn props_store_read_error_is_503_not_404() {
 }
 
 #[test]
-fn scenario_group_09_mn_anonymous_mutation_under() {
-    mn_anonymous_mutation_under_auth_never_scans();
-    mn_out_of_scope_delegation_never_scans();
-    props_store_read_error_is_503_not_404();
+fn mn_anonymous_mutation_scope_read_cases() {
+    crate::tests::test_support::run_cases!(
+        mn_anonymous_mutation_under_auth_never_scans,
+        mn_out_of_scope_delegation_never_scans,
+        props_store_read_error_is_503_not_404,
+    );
 }
 
 // ---- restact#204: a management write on a peer that missed an update is decided on the STORED
@@ -838,10 +856,12 @@ fn stale_peer_owner_reupload_keeps_the_narrowed_policy() {
 }
 
 #[test]
-fn scenario_group_10_stale_peer_create_only() {
-    stale_peer_create_only_is_412_for_the_owner_and_403_for_a_non_writer();
-    stale_peer_plain_deploy_cannot_hijack_and_heals_the_node();
-    stale_peer_owner_reupload_keeps_the_narrowed_policy();
+fn stale_peer_create_plain_owner_cases() {
+    crate::tests::test_support::run_cases!(
+        stale_peer_create_only_is_412_for_the_owner_and_403_for_a_non_writer,
+        stale_peer_plain_deploy_cannot_hijack_and_heals_the_node,
+        stale_peer_owner_reupload_keeps_the_narrowed_policy,
+    );
 }
 
 /// A writer revoked on A cannot replace the code from B, by `PUT code`, `POST /v1/modules`, or an
@@ -920,10 +940,12 @@ fn stale_peer_writes_do_not_resurrect_a_deleted_verb() {
 }
 
 #[test]
-fn scenario_group_11_stale_peer_revoked_writer() {
-    stale_peer_revoked_writer_cannot_replace_code();
-    stale_peer_if_match_is_412_heals_and_returns_the_committed_tag();
-    stale_peer_writes_do_not_resurrect_a_deleted_verb();
+fn stale_peer_revoked_match_writes_cases() {
+    crate::tests::test_support::run_cases!(
+        stale_peer_revoked_writer_cannot_replace_code,
+        stale_peer_if_match_is_412_heals_and_returns_the_committed_tag,
+        stale_peer_writes_do_not_resurrect_a_deleted_verb,
+    );
 }
 
 /// After A reowns a verb, its former owner's writes on B are refused and the new owner's succeed.
@@ -1005,10 +1027,12 @@ fn stale_peer_process_isolation_node_syncs_too() {
 }
 
 #[test]
-fn scenario_group_12_stale_peer_former_owner() {
-    stale_peer_former_owner_cannot_undo_a_reown();
-    stale_peer_store_read_failure_fails_closed_on_every_verb_write();
-    stale_peer_process_isolation_node_syncs_too();
+fn stale_peer_former_store_process_cases() {
+    crate::tests::test_support::run_cases!(
+        stale_peer_former_owner_cannot_undo_a_reown,
+        stale_peer_store_read_failure_fails_closed_on_every_verb_write,
+        stale_peer_process_isolation_node_syncs_too,
+    );
 }
 
 /// A node whose coordinator does not span nodes adds no store read: one `PUT policy` costs exactly
@@ -1086,8 +1110,10 @@ fn listener_reload_of_an_unloadable_row_logs_one_skip_warning() {
 }
 
 #[test]
-fn scenario_group_13_single_node_verb_write() {
-    single_node_verb_write_adds_no_store_read();
-    stale_peer_unloadable_row_refuses_the_write_instead_of_judging_the_old_entry();
-    listener_reload_of_an_unloadable_row_logs_one_skip_warning();
+fn single_node_verb_unloadable_logs_cases() {
+    crate::tests::test_support::run_cases!(
+        single_node_verb_write_adds_no_store_read,
+        stale_peer_unloadable_row_refuses_the_write_instead_of_judging_the_old_entry,
+        listener_reload_of_an_unloadable_row_logs_one_skip_warning,
+    );
 }

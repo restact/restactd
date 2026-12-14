@@ -6376,14 +6376,22 @@ mod tests {
             std::fs::write(fs.blob_path(&sha), b"tampered").unwrap();
             assert!(fs.get_blob_bounded(&sha, 100).is_err());
     }
-        a_reported_length_over_max_is_refused_without_a_read();
-        a_stale_length_cannot_make_the_read_unbounded();
-        a_bounded_read_refuses_what_grew_past_the_bound();
-        fs_get_blob_bounded_refuses_oversize_links_and_corruption();
+        crate::tests::test_support::run_cases!(
+            a_reported_length_over_max_is_refused_without_a_read,
+            a_stale_length_cannot_make_the_read_unbounded,
+            a_bounded_read_refuses_what_grew_past_the_bound,
+            fs_get_blob_bounded_refuses_oversize_links_and_corruption,
+        );
     }
 
     #[test]
     fn sha256_hex_matches_the_cases() {
+        /// `sha256_hex` is the CONTENT ADDRESS — the durable on-disk key of every
+        /// stored artifact and the `sha256` a `:verb/rollback` names. Every other
+        /// test computes it and compares it to itself, so a hash function that
+        /// changed output would stay self-consistent, pass the whole suite, and
+        /// silently orphan every existing store. Pin it to the FIPS 180-4 vectors
+        /// instead, so the digest is checked against something outside this crate.
         fn sha256_hex_matches_the_published_vectors() {
             assert_eq!(
                 sha256_hex(b""),
@@ -6452,10 +6460,12 @@ mod tests {
             s.put_blob("abc", b"second").unwrap();
             assert_eq!(s.blob_unbounded("abc").unwrap().as_deref(), Some(&b"first"[..]));
     }
-        sha256_hex_matches_the_published_vectors();
-        deployment_record_loads_legacy_single_string_and_array_policy();
-        sha256_hex_is_deterministic_content_address();
-        memstore_blob_round_trip_and_write_once();
+        crate::tests::test_support::run_cases!(
+            sha256_hex_matches_the_published_vectors,
+            deployment_record_loads_legacy_single_string_and_array_policy,
+            sha256_hex_is_deterministic_content_address,
+            memstore_blob_round_trip_and_write_once,
+        );
     }
 
     // ---- Store::query (the Collections query primitive) ------------------
@@ -6557,10 +6567,12 @@ mod tests {
             }
             assert_eq!(seen, vec!["feed/alice/2", "feed/alice/3", "feed/alice/1"]);
     }
-        memstore_attrs_round_trip_per_object();
-        memstore_list_objects_returns_raw_keys();
-        query_orders_by_property_within_prefix();
-        query_predicate_and_keyset_pagination();
+        crate::tests::test_support::run_cases!(
+            memstore_attrs_round_trip_per_object,
+            memstore_list_objects_returns_raw_keys,
+            query_orders_by_property_within_prefix,
+            query_predicate_and_keyset_pagination,
+        );
     }
 
     /// Property-ordered paging across every rank (absent and strings, numbers, booleans, arrays,
@@ -6700,6 +6712,9 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             property_order_walk(&FsStore::open(dir.path()).unwrap());
     }
+        /// A stored grant carrying `prefixes` (even `null`, even `[]`) is not live
+        /// (ADR-0109 D1), and a stored `null` survives a JSON round-trip
+        /// as PRESENT rather than collapsing to absent.
         fn a_stored_grant_with_prefixes_is_not_live_even_when_null() {
             let live = grant_fixture("g1");
             assert!(live.is_live(150));
@@ -6715,14 +6730,17 @@ mod tests {
                 assert!(!again.is_live(150), "prefixes {v} must survive a round-trip");
             }
     }
-        query_identical_across_mem_and_fs_backends();
-        memstore_property_ordered_paging_across_ranks_ties_and_inserts();
-        fsstore_property_ordered_paging_across_ranks_ties_and_inserts();
-        a_stored_grant_with_prefixes_is_not_live_even_when_null();
+        crate::tests::test_support::run_cases!(
+            query_identical_across_mem_and_fs_backends,
+            memstore_property_ordered_paging_across_ranks_ties_and_inserts,
+            fsstore_property_ordered_paging_across_ranks_ties_and_inserts,
+            a_stored_grant_with_prefixes_is_not_live_even_when_null,
+        );
     }
 
     #[test]
     fn fsstore_grants_persist_across_cases() {
+        /// FsStore keeps grants across a reopen, and a delete is durable too.
         fn fsstore_grants_persist_across_reopen_and_delete_is_durable() {
             let dir = tempfile::tempdir().unwrap();
             {
@@ -6735,6 +6753,11 @@ mod tests {
             let ids: Vec<String> = s.grants().unwrap().into_iter().map(|g| g.id).collect();
             assert_eq!(ids, vec!["g2".to_string()]);
     }
+        /// THE cost claim ADR-0077 exists to fix: a resumed path-ordered page must not
+        /// re-read attrs for rows at-or-before the cursor. Before this ADR, `FsStore`
+        /// re-visited the WHOLE prefix slice on every page (P pages over N rows cost
+        /// P×N `get_attrs` reads); after it, a resumed page costs O(window). Proven by
+        /// `get_attrs` CALL COUNT (exact, not wall-clock timing, which would be flaky).
         fn fsstore_query_resume_does_not_reread_attrs_before_the_cursor() {
             const N: usize = 300;
             const PAGE: usize = 20;
@@ -6768,6 +6791,8 @@ mod tests {
                  (~{PAGE}), not O(collection) (N={N}); a re-scan regressed"
             );
     }
+        /// Same claim, `MemStore`'s new ordered index (ADR-0077: "MemStore needs an
+        /// ordered index to get the same property").
         fn memstore_query_resume_does_not_reread_attrs_before_the_cursor() {
             const N: usize = 300;
             const PAGE: usize = 20;
@@ -6793,6 +6818,10 @@ mod tests {
                  (~{PAGE}), not O(collection) (N={N}); a re-scan regressed"
             );
     }
+        /// The same resume property in the DESCENDING direction: a resumed descending
+        /// page must not re-walk the rows it already returned. (The very first
+        /// descending page is NOT specially optimized — see `query_path_ordered_resume`'s
+        /// doc comment — so this test starts from page 2.)
         fn fsstore_query_descending_resume_does_not_reread_attrs_past_the_cursor() {
             const N: usize = 300;
             const PAGE: usize = 20;
@@ -6822,14 +6851,19 @@ mod tests {
                  O(window) (~{PAGE}), not O(collection) (N={N})"
             );
     }
-        fsstore_grants_persist_across_reopen_and_delete_is_durable();
-        fsstore_query_resume_does_not_reread_attrs_before_the_cursor();
-        memstore_query_resume_does_not_reread_attrs_before_the_cursor();
-        fsstore_query_descending_resume_does_not_reread_attrs_past_the_cursor();
+        crate::tests::test_support::run_cases!(
+            fsstore_grants_persist_across_reopen_and_delete_is_durable,
+            fsstore_query_resume_does_not_reread_attrs_before_the_cursor,
+            memstore_query_resume_does_not_reread_attrs_before_the_cursor,
+            fsstore_query_descending_resume_does_not_reread_attrs_past_the_cursor,
+        );
     }
 
     #[test]
     fn fsstore_query_out_of_cases() {
+        /// A cursor that doesn't belong to this prefix (e.g. reused across an unrelated
+        /// collection) must never panic and must fall back to the correct — if
+        /// unoptimized — full-slice scan, per `cursor_in_scope`'s contract.
         fn fsstore_query_out_of_scope_cursor_falls_back_safely() {
             let dir = tempfile::tempdir().unwrap();
             let s = FsStore::open(dir.path()).unwrap();
@@ -6860,6 +6894,10 @@ mod tests {
             assert!(rows.is_empty(), "a cursor past every real row yields an empty page: {rows:?}");
             assert!(next.is_none());
     }
+        /// THE win. `list_objects`/`query` re-read AND re-parsed the whole
+        /// `objects.json` on every call — an O(store) charge independent of prefix,
+        /// window and cursor (ADR-0077 §"The companion lever"). With nothing mutating
+        /// the index, N reads must parse it exactly ONCE.
         fn fsstore_repeated_reads_parse_the_object_index_once() {
             let dir = tempfile::tempdir().unwrap();
             seed_many(&FsStore::open(dir.path()).unwrap(), "big/", 50);
@@ -6891,6 +6929,8 @@ mod tests {
                  per-call charge ADR-0077's companion lever exists to remove is back"
             );
     }
+        /// Freshness, this process's own writes: a cached parse must never outlive a
+        /// `put_attrs` that added a path or a `delete_attrs` that removed one.
         fn fsstore_index_cache_yields_to_this_processs_own_writes() {
             let dir = tempfile::tempdir().unwrap();
             let s = FsStore::open(dir.path()).unwrap();
@@ -6917,6 +6957,18 @@ mod tests {
                 "a cached index survived wipe_all — the store was emptied but still lists objects"
             );
     }
+        /// **The exact scenario the first attempt was declined on** (review OPS-1):
+        /// under `RESTACT_ISOLATION=process` an isolation WORKER is a separate process
+        /// with its own `FsStore` writing the SAME `objects.json`, so a parent that
+        /// caches a parse must still see what the worker created. The parent learns
+        /// this from the worker's REAP — `Store::note_foreign_write`, which
+        /// `ProcessExecutor` calls the moment a worker subprocess exits — not from a
+        /// file-metadata fingerprint (mtime/length, which cannot prove a change).
+        ///
+        /// The middle assertion is the mutation check: it pins that the cache is real
+        /// and that the reap hook is what clears it. Delete the `note_foreign_write`
+        /// call from `process_exec.rs` and the LAST assertion fails — this test cannot
+        /// pass vacuously.
         fn fsstore_index_cache_yields_to_a_reaped_workers_write() {
             let dir = tempfile::tempdir().unwrap();
             let parent = FsStore::open(dir.path()).unwrap();
@@ -6954,14 +7006,19 @@ mod tests {
                  — the freshness guarantee (review OPS-1) the first attempt was declined on"
             );
     }
-        fsstore_query_out_of_scope_cursor_falls_back_safely();
-        fsstore_repeated_reads_parse_the_object_index_once();
-        fsstore_index_cache_yields_to_this_processs_own_writes();
-        fsstore_index_cache_yields_to_a_reaped_workers_write();
+        crate::tests::test_support::run_cases!(
+            fsstore_query_out_of_scope_cursor_falls_back_safely,
+            fsstore_repeated_reads_parse_the_object_index_once,
+            fsstore_index_cache_yields_to_this_processs_own_writes,
+            fsstore_index_cache_yields_to_a_reaped_workers_write,
+        );
     }
 
     #[test]
     fn fsstore_index_cache_yields_cases() {
+        /// The same, for a worker DELETE: a reaped worker's prune must not be masked
+        /// by the parent's cached parse (an object that no longer exists must stop
+        /// being listed).
         fn fsstore_index_cache_yields_to_a_reaped_workers_delete() {
             let dir = tempfile::tempdir().unwrap();
             let parent = FsStore::open(dir.path()).unwrap();
@@ -6982,6 +7039,9 @@ mod tests {
                 "the parent kept listing an object a reaped worker deleted"
             );
     }
+        /// The cache must never change WHAT a read returns — only how often the file
+        /// is parsed. Rows and ordering stay byte-identical to a cold store's
+        /// (ADR-0077 §"What is NOT asked for").
         fn fsstore_index_cache_returns_the_same_rows_as_a_cold_store() {
             let dir = tempfile::tempdir().unwrap();
             let warm = FsStore::open(dir.path()).unwrap();
@@ -7036,10 +7096,12 @@ mod tests {
             let s2 = FsStore::open(dir.path()).unwrap();
             assert_eq!(s2.list_objects().unwrap(), vec!["things/2".to_string()]);
     }
-        fsstore_index_cache_yields_to_a_reaped_workers_delete();
-        fsstore_index_cache_returns_the_same_rows_as_a_cold_store();
-        memstore_delete_attrs_prunes_data_and_index();
-        fsstore_delete_attrs_prunes_file_index_and_survives_reopen();
+        crate::tests::test_support::run_cases!(
+            fsstore_index_cache_yields_to_a_reaped_workers_delete,
+            fsstore_index_cache_returns_the_same_rows_as_a_cold_store,
+            memstore_delete_attrs_prunes_data_and_index,
+            fsstore_delete_attrs_prunes_file_index_and_survives_reopen,
+        );
     }
 
     #[test]
@@ -7072,6 +7134,9 @@ mod tests {
                 vec!["@shared/counters/{id}", "counters/1", "docs/intro"]
             );
     }
+        /// A corrupt or unreadable `objects.json` is an error, never an empty index. The
+        /// store may refuse at `open` or on the first index read/write; what it must not
+        /// do is answer as if no object existed, or rewrite the damaged file.
         fn fsstore_corrupt_object_index_fails_closed_and_is_never_overwritten() {
             let dir = tempfile::tempdir().unwrap();
             let mut a = BTreeMap::new();
@@ -7101,6 +7166,9 @@ mod tests {
                 "the damaged index must be left for the operator, not rewritten"
             );
     }
+        /// The same, when the file is damaged under a running store (another process, a
+        /// disk fault): the write path's read-merge-write must not start from empty and
+        /// drop every other object.
         fn fsstore_put_after_index_damage_does_not_drop_the_other_objects() {
             let dir = tempfile::tempdir().unwrap();
             let mut a = BTreeMap::new();
@@ -7116,6 +7184,8 @@ mod tests {
             assert!(s.delete_attrs("docs/other").is_err(), "a delete that must prune a damaged index fails");
             assert_eq!(fs::read(&index).unwrap(), garbage, "the delete must not rewrite the damaged index");
     }
+        /// An unreadable index (here a directory in its place) is the same error, while a
+        /// MISSING file stays an empty index (a fresh store).
         fn fsstore_unreadable_object_index_fails_closed_but_missing_is_empty() {
             let dir = tempfile::tempdir().unwrap();
             {
@@ -7132,10 +7202,12 @@ mod tests {
             }
             assert!(index.is_dir(), "the unreadable index is left alone");
     }
-        fsstore_list_objects_persist_across_reopen();
-        fsstore_corrupt_object_index_fails_closed_and_is_never_overwritten();
-        fsstore_put_after_index_damage_does_not_drop_the_other_objects();
-        fsstore_unreadable_object_index_fails_closed_but_missing_is_empty();
+        crate::tests::test_support::run_cases!(
+            fsstore_list_objects_persist_across_reopen,
+            fsstore_corrupt_object_index_fails_closed_and_is_never_overwritten,
+            fsstore_put_after_index_damage_does_not_drop_the_other_objects,
+            fsstore_unreadable_object_index_fails_closed_but_missing_is_empty,
+        );
     }
 
     fn rec(route: &str, sha: &str) -> DeploymentRecord {
@@ -7198,6 +7270,7 @@ mod tests {
             assert_eq!(j["paused"], true);
             assert!(serde_json::from_value::<DeploymentRecord>(j).unwrap().paused);
     }
+        /// Only a deployment creates a definition: a code or policy write with no prior record names no writer.
         fn apply_writers_without_a_prior_record_sets_them_only_for_a_deployment() {
             for (authored, want) in [(Authored::Deployment, Some("alice")), (Authored::Code, None), (Authored::Nothing, None)] {
                 let mut r = rec("w:act", "h");
@@ -7234,10 +7307,12 @@ mod tests {
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
             assert!(is_blob_integrity_fault(&err), "a hash mismatch is an integrity fault (500), not a store error (503)");
     }
-        deployment_record_without_paused_loads_unpaused();
-        apply_writers_without_a_prior_record_sets_them_only_for_a_deployment();
-        fsstore_blob_round_trip_and_write_once();
-        fsstore_get_blob_rejects_corrupt_content_address();
+        crate::tests::test_support::run_cases!(
+            deployment_record_without_paused_loads_unpaused,
+            apply_writers_without_a_prior_record_sets_them_only_for_a_deployment,
+            fsstore_blob_round_trip_and_write_once,
+            fsstore_get_blob_rejects_corrupt_content_address,
+        );
     }
 
     // ---- F-2 (2026-09-24): a corrupt FS deployment manifest must error, ----
@@ -7293,6 +7368,9 @@ mod tests {
             assert_eq!(recs[0].route, "c:d");
             assert_eq!(recs[0].produces.as_deref(), Some("text/html"));
     }
+        /// RED (F-2): opening a store whose `deployments.json` exists but fails to
+        /// parse must error — today it succeeds with zero deployments, which is
+        /// indistinguishable from "no deployments were ever made".
         fn fsstore_open_errors_on_corrupt_present_deployment_manifest() {
             let dir = tempfile::tempdir().unwrap();
             {
@@ -7308,6 +7386,17 @@ mod tests {
                 reopened.map(|s| s.deployments().unwrap().len())
             );
     }
+        /// M-2: a refused `open` must never change the data dir
+        /// first. `open` used to `create_dir_all(blobs/)`/`create_dir_all(state/)`
+        /// and write a fresh `format.json` BEFORE validating the manifests — live
+        /// on a stampless dir holding only a corrupt `deployments.json`, that
+        /// meant the refusal's own remediation text ("restore deployments from a
+        /// backup, or move the file aside to start with no deployments") no
+        /// longer described the dir it was refusing to open. This pin starts
+        /// with a dir holding ONLY a corrupt `deployments.json` (no `format.json`,
+        /// no `blobs/`, no `state/` — the exact stampless shape the review
+        /// observed) and asserts the listing is byte-for-byte the same after the
+        /// refusal.
         fn fsstore_open_refused_by_a_corrupt_manifest_leaves_the_dir_listing_unchanged() {
             let dir = tempfile::tempdir().unwrap();
             fs::write(dir.path().join("deployments.json"), corrupt_manifest_bytes()).unwrap();
@@ -7334,6 +7423,10 @@ mod tests {
                  remediation text"
             );
     }
+        /// RED (F-2): once `open` reports the corruption, its error text must
+        /// never echo the manifest's own bytes (mirrors `get_attrs`'s and PG's
+        /// `map_deployment_row_err`'s position/kind-only substitution) — a
+        /// deployer's own route/policy/subject strings live in this file.
         fn fsstore_open_corrupt_manifest_error_never_echoes_stored_bytes() {
             let dir = tempfile::tempdir().unwrap();
             FsStore::open(dir.path()).unwrap();
@@ -7351,14 +7444,23 @@ mod tests {
                 "error text echoes the stored bytes verbatim: {text:?}"
             );
     }
-        fsstore_deployments_persist_across_reopen();
-        fsstore_open_errors_on_corrupt_present_deployment_manifest();
-        fsstore_open_refused_by_a_corrupt_manifest_leaves_the_dir_listing_unchanged();
-        fsstore_open_corrupt_manifest_error_never_echoes_stored_bytes();
+        crate::tests::test_support::run_cases!(
+            fsstore_deployments_persist_across_reopen,
+            fsstore_open_errors_on_corrupt_present_deployment_manifest,
+            fsstore_open_refused_by_a_corrupt_manifest_leaves_the_dir_listing_unchanged,
+            fsstore_open_corrupt_manifest_error_never_echoes_stored_bytes,
+        );
     }
 
     #[test]
     fn fsstore_corrupt_manifest_then_cases() {
+        /// RED (F-2): the worst consequence — proved, not assumed. Today, a
+        /// corrupt-but-present manifest is read as empty at `open`, and the NEXT
+        /// deploy blindly serializes that (wrongly empty) in-memory map back over
+        /// the file, permanently destroying every pre-corruption deployment
+        /// record with no signal. Once fixed, `open` refuses to load at all, so
+        /// there is no live store to deploy against and the corrupt bytes are
+        /// left completely untouched for forensics/manual recovery.
         fn fsstore_corrupt_manifest_then_deploy_history_loss() {
             let dir = tempfile::tempdir().unwrap();
             {
@@ -7403,6 +7505,12 @@ mod tests {
                 }
             }
     }
+        /// RED (F-2): even short of a full re-`open`, a LIVE store handle must
+        /// never blindly clobber a manifest that was externally corrupted under
+        /// it (disk corruption, a manual edit, another process) — "no write path
+        /// may overwrite a manifest it failed to parse". Today `put_deployment`
+        /// never reads the file at all; it just serializes its in-memory map over
+        /// whatever is there, silently erasing the evidence of corruption.
         fn fsstore_put_deployment_refuses_to_overwrite_externally_corrupted_manifest() {
             let dir = tempfile::tempdir().unwrap();
             let s = FsStore::open(dir.path()).unwrap();
@@ -7423,6 +7531,9 @@ mod tests {
                 "a refused write must leave the corrupted manifest byte-for-byte untouched"
             );
     }
+        /// The F-2 amendment (#2) names BOTH `put_deployment` and `delete_deployment` for the
+        /// read-before-write tripwire — this is `delete_deployment`'s half, mirroring
+        /// the `put_deployment` pin above (no separate pin existed before this fix).
         fn fsstore_delete_deployment_refuses_to_overwrite_externally_corrupted_manifest() {
             let dir = tempfile::tempdir().unwrap();
             let s = FsStore::open(dir.path()).unwrap();
@@ -7444,6 +7555,16 @@ mod tests {
                 "a refused delete-write must leave the corrupted manifest byte-for-byte untouched"
             );
     }
+        /// I-2: the on-disk byte-unchanged pins above don't prove
+        /// the in-memory CACHE stayed untouched too — `deployments()` reads
+        /// `self.manifest` (the cache), never the disk file, so a refusal that
+        /// mutated `map` before the tripwire check would still show `after ==
+        /// corrupt` on disk while silently drifting the live cache from what a
+        /// concurrent reader (or the registry that resolves verbs from it) sees.
+        /// This pin — moving the tripwire's placement relative to `map.insert` —
+        /// is exactly what the reviewer's mutation targets (see the sibling
+        /// `#[test]` below this one, run manually against a reverted ordering to
+        /// confirm it goes RED where the byte-unchanged pins above stay green).
         fn fsstore_put_deployment_refused_write_leaves_the_in_memory_cache_untouched() {
             let dir = tempfile::tempdir().unwrap();
             let s = FsStore::open(dir.path()).unwrap();
@@ -7461,10 +7582,12 @@ mod tests {
                  deployments() must keep showing exactly the pre-attempt content, not 'c:d' too"
             );
     }
-        fsstore_corrupt_manifest_then_deploy_history_loss();
-        fsstore_put_deployment_refuses_to_overwrite_externally_corrupted_manifest();
-        fsstore_delete_deployment_refuses_to_overwrite_externally_corrupted_manifest();
-        fsstore_put_deployment_refused_write_leaves_the_in_memory_cache_untouched();
+        crate::tests::test_support::run_cases!(
+            fsstore_corrupt_manifest_then_deploy_history_loss,
+            fsstore_put_deployment_refuses_to_overwrite_externally_corrupted_manifest,
+            fsstore_delete_deployment_refuses_to_overwrite_externally_corrupted_manifest,
+            fsstore_put_deployment_refused_write_leaves_the_in_memory_cache_untouched,
+        );
     }
 
     // ---- F-2 (2026-09-24): `registrations.json` has the IDENTICAL bug -------
@@ -7486,6 +7609,7 @@ mod tests {
 
     #[test]
     fn fsstore_delete_deployment_refused_cases() {
+        /// I-2's `delete_deployment` half: mirrors the pin above.
         fn fsstore_delete_deployment_refused_write_leaves_the_in_memory_cache_untouched() {
             let dir = tempfile::tempdir().unwrap();
             let s = FsStore::open(dir.path()).unwrap();
@@ -7506,6 +7630,7 @@ mod tests {
                  deployments() must keep showing 'a:b' still present, exactly the pre-attempt content"
             );
     }
+        /// I-2's `registrations.json` half — mirrors the two pins above.
         fn fsstore_put_registration_refused_write_leaves_the_in_memory_cache_untouched() {
             let dir = tempfile::tempdir().unwrap();
             let s = FsStore::open(dir.path()).unwrap();
@@ -7522,6 +7647,7 @@ mod tests {
                 "a refused put_registration must never insert into the in-memory cache"
             );
     }
+        /// I-2's `delete_registration` half.
         fn fsstore_delete_registration_refused_write_leaves_the_in_memory_cache_untouched() {
             let dir = tempfile::tempdir().unwrap();
             let s = FsStore::open(dir.path()).unwrap();
@@ -7541,6 +7667,8 @@ mod tests {
                 "a refused delete_registration must never remove from the in-memory cache"
             );
     }
+        /// RED (F-2): opening a store whose `registrations.json` exists but fails
+        /// to parse must error — today it succeeds with zero registrations.
         fn fsstore_open_errors_on_corrupt_present_registration_manifest() {
             let dir = tempfile::tempdir().unwrap();
             {
@@ -7556,14 +7684,18 @@ mod tests {
                 reopened.map(|s| s.registrations().unwrap().len())
             );
     }
-        fsstore_delete_deployment_refused_write_leaves_the_in_memory_cache_untouched();
-        fsstore_put_registration_refused_write_leaves_the_in_memory_cache_untouched();
-        fsstore_delete_registration_refused_write_leaves_the_in_memory_cache_untouched();
-        fsstore_open_errors_on_corrupt_present_registration_manifest();
+        crate::tests::test_support::run_cases!(
+            fsstore_delete_deployment_refused_write_leaves_the_in_memory_cache_untouched,
+            fsstore_put_registration_refused_write_leaves_the_in_memory_cache_untouched,
+            fsstore_delete_registration_refused_write_leaves_the_in_memory_cache_untouched,
+            fsstore_open_errors_on_corrupt_present_registration_manifest,
+        );
     }
 
     #[test]
     fn fsstore_open_corrupt_registration_cases() {
+        /// RED (F-2): once `open` reports the corruption, its error text must
+        /// never echo the manifest's own bytes.
         fn fsstore_open_corrupt_registration_manifest_error_never_echoes_stored_bytes() {
             let dir = tempfile::tempdir().unwrap();
             FsStore::open(dir.path()).unwrap();
@@ -7581,6 +7713,9 @@ mod tests {
                 "error text echoes the stored bytes verbatim: {text:?}"
             );
     }
+        /// RED (F-2): a LIVE store handle must refuse a `put_registration` once
+        /// the on-disk file is externally corrupted under it, rather than
+        /// blindly clobbering it.
         fn fsstore_put_registration_refuses_to_overwrite_externally_corrupted_manifest() {
             let dir = tempfile::tempdir().unwrap();
             let s = FsStore::open(dir.path()).unwrap();
@@ -7601,6 +7736,8 @@ mod tests {
                 "a refused write must leave the corrupted manifest byte-for-byte untouched"
             );
     }
+        /// `delete_registration`'s half of the same tripwire (the F-2 amendment (#3): the
+        /// identical two rules as deployments, including the delete path).
         fn fsstore_delete_registration_refuses_to_overwrite_externally_corrupted_manifest() {
             let dir = tempfile::tempdir().unwrap();
             let s = FsStore::open(dir.path()).unwrap();
@@ -7622,26 +7759,35 @@ mod tests {
                 "a refused delete-write must leave the corrupted manifest byte-for-byte untouched"
             );
     }
+        /// GREEN no-change: a MISSING registrations file keeps meaning "no
+        /// registrations" — only a PRESENT-but-unparseable file becomes an error.
         fn fsstore_open_with_absent_registration_manifest_still_means_no_registrations() {
             let dir = tempfile::tempdir().unwrap();
             let s = FsStore::open(dir.path()).unwrap();
             assert!(s.registrations().unwrap().is_empty());
     }
-        fsstore_open_corrupt_registration_manifest_error_never_echoes_stored_bytes();
-        fsstore_put_registration_refuses_to_overwrite_externally_corrupted_manifest();
-        fsstore_delete_registration_refuses_to_overwrite_externally_corrupted_manifest();
-        fsstore_open_with_absent_registration_manifest_still_means_no_registrations();
+        crate::tests::test_support::run_cases!(
+            fsstore_open_corrupt_registration_manifest_error_never_echoes_stored_bytes,
+            fsstore_put_registration_refuses_to_overwrite_externally_corrupted_manifest,
+            fsstore_delete_registration_refuses_to_overwrite_externally_corrupted_manifest,
+            fsstore_open_with_absent_registration_manifest_still_means_no_registrations,
+        );
     }
 
     // ---- F-2 GREEN no-change: existing meanings must survive the fix -------
 
     #[test]
     fn fsstore_open_with_absent_cases() {
+        /// GREEN no-change: a MISSING manifest (no file at all) keeps meaning "no
+        /// deployments" — only a PRESENT-but-unparseable file becomes an error.
         fn fsstore_open_with_absent_manifest_still_means_no_deployments() {
             let dir = tempfile::tempdir().unwrap();
             let s = FsStore::open(dir.path()).unwrap();
             assert!(s.deployments().unwrap().is_empty());
     }
+        /// A fresh key (no prior record at this route): both timestamps are set to
+        /// the SAME "now", `deployed_by` is the caller performing this deploy, and
+        /// the ring starts empty — there is nothing yet to supersede.
         fn apply_history_fresh_key_sets_matching_stamps_and_empty_ring() {
             let mut r = rec("a:b", "h1");
             r.apply_history(None, Some("alice".to_string()));
@@ -7650,6 +7796,10 @@ mod tests {
             assert_eq!(r.first_deployed_at_unix, r.code_deployed_at_unix);
             assert_eq!(r.deployed_by.as_deref(), Some("alice"));
     }
+        /// A policy-only rewrite (deploy() re-persists the SAME code) pushes
+        /// NOTHING to history and preserves both stamps from the prior record —
+        /// even though a different `deployed_by_now` is passed in (the policy
+        /// editor is not the code's deployer of record).
         fn apply_history_unchanged_triple_pushes_nothing_and_preserves_both_stamps() {
             let mut prior = rec("a:b", "h1");
             prior.deployed_by = Some("alice".to_string());
@@ -7677,6 +7827,10 @@ mod tests {
             assert_eq!(next.code_deployed_at_unix, Some(100), "code_deployed_at_unix must NOT refresh on a no-op-triple rewrite");
             assert_eq!(next.deployed_by.as_deref(), Some("alice"), "deployed_by must stay the CODE's deployer, not the policy editor");
     }
+        /// A code change (different sha256) pushes EXACTLY one entry carrying the
+        /// superseded triple and honest-absent options, refreshes
+        /// `code_deployed_at_unix` and `deployed_by` to the new deploy's identity,
+        /// and carries `first_deployed_at_unix` forward verbatim.
         fn apply_history_code_change_pushes_exactly_one_entry() {
             let mut prior = rec("a:b", "h1");
             prior.kind = "function".to_string();
@@ -7701,14 +7855,18 @@ mod tests {
             assert_eq!(next.deployed_by.as_deref(), Some("bob"), "the NEW deploy's identity");
             assert_ne!(next.code_deployed_at_unix, Some(100), "refreshed to now");
     }
-        fsstore_open_with_absent_manifest_still_means_no_deployments();
-        apply_history_fresh_key_sets_matching_stamps_and_empty_ring();
-        apply_history_unchanged_triple_pushes_nothing_and_preserves_both_stamps();
-        apply_history_code_change_pushes_exactly_one_entry();
+        crate::tests::test_support::run_cases!(
+            fsstore_open_with_absent_manifest_still_means_no_deployments,
+            apply_history_fresh_key_sets_matching_stamps_and_empty_ring,
+            apply_history_unchanged_triple_pushes_nothing_and_preserves_both_stamps,
+            apply_history_code_change_pushes_exactly_one_entry,
+        );
     }
 
     #[test]
     fn apply_history_cases() {
+        /// A source-language verb's superseded entry carries `source_sha256` AND
+        /// `source_media_type` (the paired presence a rollback echo needs).
         fn apply_history_source_verb_entry_carries_source_fields() {
             let mut prior = rec("a:b", "runner-sha");
             prior.source_sha256 = Some("src-1".to_string());
@@ -7725,6 +7883,17 @@ mod tests {
             assert_eq!(e.source_sha256.as_deref(), Some("src-1"));
             assert_eq!(e.source_media_type.as_deref(), Some("text/javascript"));
     }
+        /// PR #71 security review item 2 (the runner-upgrade phantom code
+        /// change): a source verb's `sha256` names the SHARED RUNNER, not the
+        /// verb's own code — so a runner rebuild (the `source_sha256`/
+        /// `source_media_type` held IDENTICAL, only the runner `sha256` moving,
+        /// exactly what happens on the downstream's normal rev-bump cadence)
+        /// MUST NOT register as a code change: no push, `deployed_by` untouched,
+        /// `code_deployed_at_unix` untouched. This is what a bare
+        /// `PUT :verb/policy` on an existing source verb does after ANY runner
+        /// rebuild — `set_policy` re-runs `deploy_source` with the CURRENT
+        /// runner resolution, so its `sha256` differs from the stored record's
+        /// even though nothing about THIS verb changed.
         fn apply_history_runner_upgrade_alone_is_not_a_code_change() {
             let mut prior = rec("a:b", "runner-sha-OLD");
             prior.source_sha256 = Some("src-1".to_string());
@@ -7764,11 +7933,14 @@ mod tests {
             // treats it as unchanged, not the live record's own `sha256` field.
             assert_eq!(next.sha256, "runner-sha-NEW");
     }
+        /// Anonymous deploys record `deployed_by` absent, never fabricated.
         fn apply_history_anonymous_deploy_leaves_deployed_by_absent() {
             let mut r = rec("a:b", "h1");
             r.apply_history(None, None);
             assert_eq!(r.deployed_by, None);
     }
+        /// The ring is bounded at HISTORY_LIMIT: pushing an 11th entry drops the
+        /// OLDEST (last, since the ring is newest-first).
         fn apply_history_ring_truncates_at_history_limit() {
             let mut prior = rec("a:b", "h-old");
             prior.history = (0..HISTORY_LIMIT)
@@ -7796,14 +7968,25 @@ mod tests {
                 "the oldest entry is dropped to make room"
             );
     }
-        apply_history_source_verb_entry_carries_source_fields();
-        apply_history_runner_upgrade_alone_is_not_a_code_change();
-        apply_history_anonymous_deploy_leaves_deployed_by_absent();
-        apply_history_ring_truncates_at_history_limit();
+        crate::tests::test_support::run_cases!(
+            apply_history_source_verb_entry_carries_source_fields,
+            apply_history_runner_upgrade_alone_is_not_a_code_change,
+            apply_history_anonymous_deploy_leaves_deployed_by_absent,
+            apply_history_ring_truncates_at_history_limit,
+        );
     }
 
     #[test]
     fn apply_history_rollback_past_cases() {
+        /// PR #71 security review item 6 (the idempotent-rollback asymmetry): a
+        /// multi-hop rollback sequence (roll back past the MOST RECENT superseded
+        /// version to an older one) must never leave the ring holding an entry
+        /// that duplicates the code identity `apply_history` just made live —
+        /// otherwise a client re-echoing that live triple would find it "in the
+        /// ring" and silently no-op (204) through the stale residual, instead of
+        /// getting the SAME 409 every other "echo names the live state" attempt
+        /// gets. Sequence: C is superseded by B, B by A (live=A, history=[B, C]);
+        /// roll back PAST B, straight to C.
         fn apply_history_rollback_past_a_ring_entry_dedupes_it_from_the_result() {
             // live = A; history = [B, C] (B is the most recent supersession, C
             // before it) — the shape after two ordinary code changes: C -> B -> A.
@@ -7852,6 +8035,10 @@ mod tests {
             // B is untouched — still an ordinary (non-live, non-duplicated) entry.
             assert!(rolled_back_to_c.history.iter().any(|e| e.sha256 == "sha-B"));
     }
+        /// `DeploymentHistoryEntry`/the new `DeploymentRecord` fields round-trip
+        /// through JSON with options honest-absent — no null-fabrication, and a
+        /// record predating this ADR (no history/stamps in the JSON at all) still
+        /// loads, exactly like every other `#[serde(default)]` field on this record.
         fn deployment_record_history_fields_are_honest_absent_and_load_pre_adr_records() {
             let mut r = rec("a:b", "h1");
             r.apply_history(None, Some("alice".to_string()));
@@ -7881,6 +8068,9 @@ mod tests {
             assert_eq!(rec.code_deployed_at_unix, None);
             assert!(rec.history.is_empty());
     }
+        /// The full round trip through BOTH durable-manifest backends: history and
+        /// attribution stamps survive a store round trip identically (MemStore in
+        /// process, FsStore across a reopen).
         fn deployment_history_round_trips_through_memstore_and_fsstore() {
             let mut prior = rec("a:b", "h1");
             prior.apply_history(None, Some("alice".to_string()));
@@ -7918,10 +8108,12 @@ mod tests {
             fs::write(&state_file, b"{ this is not json").unwrap();
             assert!(s.get_attrs("docs/1").is_err());
     }
-        apply_history_rollback_past_a_ring_entry_dedupes_it_from_the_result();
-        deployment_record_history_fields_are_honest_absent_and_load_pre_adr_records();
-        deployment_history_round_trips_through_memstore_and_fsstore();
-        fsstore_attrs_round_trip_and_corrupt_is_error();
+        crate::tests::test_support::run_cases!(
+            apply_history_rollback_past_a_ring_entry_dedupes_it_from_the_result,
+            deployment_record_history_fields_are_honest_absent_and_load_pre_adr_records,
+            deployment_history_round_trips_through_memstore_and_fsstore,
+            fsstore_attrs_round_trip_and_corrupt_is_error,
+        );
     }
 
     #[test]
@@ -8042,10 +8234,12 @@ mod tests {
             let marked = ObjectPolicyRecord { inherit: true, ..Default::default() };
             assert!(serde_json::to_string(&marked).unwrap().contains("\"inherit\":true"));
     }
-        property_def_record_round_trips_through_def();
-        inherit_defaults_false_in_older_manifests();
-        object_policy_record_parses_and_fails_closed();
-        inherit_marker_parse_and_round_trip_compat();
+        crate::tests::test_support::run_cases!(
+            property_def_record_round_trips_through_def,
+            inherit_defaults_false_in_older_manifests,
+            object_policy_record_parses_and_fails_closed,
+            inherit_marker_parse_and_round_trip_compat,
+        );
     }
 
     fn sample_deployment(route: &str) -> DeploymentRecord {
@@ -8169,10 +8363,12 @@ mod tests {
             assert!(v["createdAt"].as_u64().is_some(), "stamp records creation time");
             let _again = FsStore::open(dir.path()).unwrap(); // reload accepts its own stamp
     }
-        from_policy_round_trips_and_drops_never_on_corrupt_input();
-        mem_store_wipe_all_clears_everything();
-        fs_store_wipe_all_clears_disk_and_a_reopen_sees_nothing();
-        fsstore_stamps_fresh_root_and_reloads();
+        crate::tests::test_support::run_cases!(
+            from_policy_round_trips_and_drops_never_on_corrupt_input,
+            mem_store_wipe_all_clears_everything,
+            fs_store_wipe_all_clears_disk_and_a_reopen_sees_nothing,
+            fsstore_stamps_fresh_root_and_reloads,
+        );
     }
 
     #[test]
@@ -8187,6 +8383,14 @@ mod tests {
             fs::write(dir.path().join("format.json"), "not json").unwrap();
             assert!(FsStore::open(dir.path()).is_err());
     }
+        /// R2-M2: the read-only foreign-format check must run
+        /// BEFORE the manifest tripwires, so a dir that carries BOTH a foreign
+        /// `format.json` AND a corrupt `deployments.json` gets ADR-0048's own
+        /// refusal and wording ("declares format … this host reads
+        /// restact-fsstore/2") — not the manifest tripwire's, whose remediation
+        /// ("restore deployments from a backup, or move the file aside") makes no
+        /// sense for a store this host never owned. Side-effect-free either way:
+        /// the dir listing must be unchanged (M-2's own guarantee still holds).
         fn fsstore_open_a_foreign_stamp_plus_a_corrupt_manifest_gives_the_foreign_format_error() {
             let dir = tempfile::tempdir().unwrap();
             fs::write(dir.path().join("format.json"), r#"{"format":"someone-else/3"}"#).unwrap();
@@ -8249,10 +8453,12 @@ mod tests {
             s.checkpoint(&second).unwrap();
             assert!(!second.join(STORE_SUBDIR).join("snapshots").exists(), "no nested snapshots dir");
     }
-        fsstore_refuses_foreign_format();
-        fsstore_open_a_foreign_stamp_plus_a_corrupt_manifest_gives_the_foreign_format_error();
-        fsstore_checkpoint_copies_durable_state();
-        fsstore_checkpoint_never_recurses_into_snapshots();
+        crate::tests::test_support::run_cases!(
+            fsstore_refuses_foreign_format,
+            fsstore_open_a_foreign_stamp_plus_a_corrupt_manifest_gives_the_foreign_format_error,
+            fsstore_checkpoint_copies_durable_state,
+            fsstore_checkpoint_never_recurses_into_snapshots,
+        );
     }
 
     // ── `write_atomic` temp-file collision ──────────────────────────────────
@@ -8359,10 +8565,12 @@ mod tests {
             assert!(errors.is_empty(), "write_atomic errored under a concurrent writer: {errors:?}");
             assert_eq!(torn, 0, "published a partial/foreign payload {torn} times (torn write)");
     }
-        memstore_checkpoint_writes_single_file_dump();
-        fsstore_adopts_prestamp_store_with_data();
-        write_atomic_publishes_completely_when_another_writers_temp_file_is_in_the_way();
-        write_atomic_never_publishes_bytes_a_concurrent_writer_truncated();
+        crate::tests::test_support::run_cases!(
+            memstore_checkpoint_writes_single_file_dump,
+            fsstore_adopts_prestamp_store_with_data,
+            write_atomic_publishes_completely_when_another_writers_temp_file_is_in_the_way,
+            write_atomic_never_publishes_bytes_a_concurrent_writer_truncated,
+        );
     }
 
     // ---- restact#254 C4 fix round 2 (I1-residual a): a failed manifest write changes nothing ----
@@ -8529,6 +8737,10 @@ mod tests {
             // error as fatal leaves the revoke unapplied.
             assert!(errs.is_empty(), "{} policy-bearing writes failed: {:?}", errs.len(), &errs[..errs.len().min(3)]);
     }
+        /// `put_deployment` whose manifest write fails must leave every read exactly as it was: the
+        /// in-memory cache that serves reads may not run ahead of the disk (as `put_grant` already
+        /// guarantees by copy-on-write). Otherwise the caller sees an error while a read returns the
+        /// "failed" value, and a retry decides from that phantom state.
         fn fs_put_deployment_write_failure_leaves_reads_unchanged() {
             let dir = tempfile::tempdir().unwrap();
             let store = FsStore::open(dir.path()).unwrap();
@@ -8554,6 +8766,7 @@ mod tests {
             let reopened = FsStore::open(dir.path()).unwrap();
             assert_eq!(reopened.deployment("ws/o:v").unwrap().unwrap().owner, "bob");
     }
+        /// `delete_deployment` whose manifest write fails must leave the record readable.
         fn fs_delete_deployment_write_failure_leaves_reads_unchanged() {
             let dir = tempfile::tempdir().unwrap();
             let store = FsStore::open(dir.path()).unwrap();
@@ -8568,10 +8781,12 @@ mod tests {
             let reopened = FsStore::open(dir.path()).unwrap();
             assert!(reopened.deployment("ws/o:v").unwrap().is_some(), "and the disk still has it");
     }
-        write_atomic_survives_many_concurrent_writers_of_one_path();
-        concurrent_writes_never_publish_a_policy_that_fails_open();
-        fs_put_deployment_write_failure_leaves_reads_unchanged();
-        fs_delete_deployment_write_failure_leaves_reads_unchanged();
+        crate::tests::test_support::run_cases!(
+            write_atomic_survives_many_concurrent_writers_of_one_path,
+            concurrent_writes_never_publish_a_policy_that_fails_open,
+            fs_put_deployment_write_failure_leaves_reads_unchanged,
+            fs_delete_deployment_write_failure_leaves_reads_unchanged,
+        );
     }
 
     // ---- restact#280: registration writes and wipe_all keep the cache honest ----
@@ -8589,6 +8804,9 @@ mod tests {
 
     #[test]
     fn fs_put_registration_write_cases() {
+        /// `put_registration` whose manifest write fails must leave reads exactly as they were: a
+        /// "failed" (500) registration may not be readable, nor get persisted by the next
+        /// successful registration write (where a failed schedule would silently become durable).
         fn fs_put_registration_write_failure_leaves_reads_unchanged() {
             let dir = tempfile::tempdir().unwrap();
             let store = FsStore::open(dir.path()).unwrap();
@@ -8609,6 +8827,8 @@ mod tests {
             disk.sort();
             assert_eq!(disk, vec!["sch-next".to_string(), "sch-old".to_string()], "the failed record was persisted by a later write");
     }
+        /// `delete_registration` whose manifest write fails must leave the record readable: a
+        /// dropped cache entry would let the next write silently persist the deletion.
         fn fs_delete_registration_write_failure_leaves_reads_unchanged() {
             let dir = tempfile::tempdir().unwrap();
             let store = FsStore::open(dir.path()).unwrap();
@@ -8625,6 +8845,8 @@ mod tests {
             let reopened = FsStore::open(dir.path()).unwrap();
             assert_eq!(reopened.registrations().unwrap().len(), 3, "the failed delete was persisted by a later write");
     }
+        /// A `wipe_all` that fails part-way (a blob cannot be removed) must not leave the caches
+        /// empty while the disk still holds the data: reads must agree with what a restart would see.
         fn fs_wipe_all_failure_leaves_reads_agreeing_with_disk() {
             let dir = tempfile::tempdir().unwrap();
             let store = FsStore::open(dir.path()).unwrap();
@@ -8674,10 +8896,12 @@ mod tests {
             store.wipe_all().unwrap();
             assert_eq!(*store.page_token_key(&key_b()).unwrap(), key_a(), "wipe_all keeps the key");
     }
-        fs_put_registration_write_failure_leaves_reads_unchanged();
-        fs_delete_registration_write_failure_leaves_reads_unchanged();
-        fs_wipe_all_failure_leaves_reads_agreeing_with_disk();
-        page_token_key_mem_is_insert_if_absent_and_survives_wipe();
+        crate::tests::test_support::run_cases!(
+            fs_put_registration_write_failure_leaves_reads_unchanged,
+            fs_delete_registration_write_failure_leaves_reads_unchanged,
+            fs_wipe_all_failure_leaves_reads_agreeing_with_disk,
+            page_token_key_mem_is_insert_if_absent_and_survives_wipe,
+        );
     }
 
     #[test]
@@ -8780,10 +9004,12 @@ mod tests {
                 "wipe_all leaves the key file and its bytes unchanged"
             );
     }
-        page_token_key_fs_is_insert_if_absent_persistent_and_0600();
-        page_token_key_fs_concurrent_first_boots_agree();
-        page_token_key_fs_refuses_a_bad_key_file();
-        page_token_key_is_not_checkpointed_and_not_wiped();
+        crate::tests::test_support::run_cases!(
+            page_token_key_fs_is_insert_if_absent_persistent_and_0600,
+            page_token_key_fs_concurrent_first_boots_agree,
+            page_token_key_fs_refuses_a_bad_key_file,
+            page_token_key_is_not_checkpointed_and_not_wiped,
+        );
     }
 
     // ---- ADR-0173 D3: the identity key slot, its id, and `holds_data` -----------------
@@ -8863,10 +9089,12 @@ mod tests {
             assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o600, "a replacement is 0600 too");
             assert_eq!(*FsStore::open(dir.path()).unwrap().load_identity_key().unwrap().expect("present"), key_b());
     }
-        load_page_token_key_is_load_only();
-        identity_key_mem_is_insert_if_absent_replaceable_and_survives_wipe();
-        identity_key_id_mem_round_trips();
-        identity_key_fs_is_insert_if_absent_persistent_and_0600();
+        crate::tests::test_support::run_cases!(
+            load_page_token_key_is_load_only,
+            identity_key_mem_is_insert_if_absent_replaceable_and_survives_wipe,
+            identity_key_id_mem_round_trips,
+            identity_key_fs_is_insert_if_absent_persistent_and_0600,
+        );
     }
 
     #[test]
@@ -8962,10 +9190,12 @@ mod tests {
                 .collect();
             assert!(strays.is_empty(), "a load must create nothing, found {strays:?}");
     }
-        identity_key_fs_concurrent_first_boots_agree();
-        identity_key_fs_refuses_a_bad_key_file();
-        identity_key_id_fs_refuses_a_bad_id_file();
-        identity_key_load_creates_nothing();
+        crate::tests::test_support::run_cases!(
+            identity_key_fs_concurrent_first_boots_agree,
+            identity_key_fs_refuses_a_bad_key_file,
+            identity_key_id_fs_refuses_a_bad_id_file,
+            identity_key_load_creates_nothing,
+        );
     }
 
     // ---- ADR-0173 D3: the recorded identity mode --------------------------------------
@@ -8992,6 +9222,8 @@ mod tests {
             );
             assert_eq!(store.identity_key_id().unwrap(), Some(id), "wipe_all keeps the key id beside the key");
     }
+        /// A server opens the store root and sets the key directory to the data directory: the key lands beside
+        /// `store/`, the id stays a store artifact, and a bare store keeps both in its root.
         fn identity_key_fs_lives_beside_store_and_the_id_in_it() {
             let data = tempfile::tempdir().unwrap();
             let root = fs_store_root(data.path());
@@ -9043,10 +9275,12 @@ mod tests {
             store.wipe_all().unwrap();
             assert_eq!(store.identity_mode().unwrap(), Some(Real), "wipe_all keeps the mode beside the key");
     }
-        identity_key_id_fs_round_trips_and_survives_wipe_with_the_key();
-        identity_key_fs_lives_beside_store_and_the_id_in_it();
-        identity_key_checkpoint_carries_the_id_but_not_the_key();
-        identity_mode_mem_round_trips_and_upserts();
+        crate::tests::test_support::run_cases!(
+            identity_key_id_fs_round_trips_and_survives_wipe_with_the_key,
+            identity_key_fs_lives_beside_store_and_the_id_in_it,
+            identity_key_checkpoint_carries_the_id_but_not_the_key,
+            identity_mode_mem_round_trips_and_upserts,
+        );
     }
 
     #[test]
@@ -9099,10 +9333,12 @@ mod tests {
             let e = store.identity_mode().unwrap_err();
             assert_ne!(e.kind(), std::io::ErrorKind::InvalidData, "a read failure is not a malformed record: {e}");
     }
-        identity_mode_fs_round_trips_upserts_and_survives_reopen_and_wipe();
-        identity_mode_fs_refuses_a_malformed_file_and_does_not_read_it_as_absent();
-        claim_identity_mode_records_if_absent_and_returns_the_recorded_mode();
-        identity_mode_fs_names_a_malformed_file_as_invalid_data_and_an_unreadable_one_as_something_else();
+        crate::tests::test_support::run_cases!(
+            identity_mode_fs_round_trips_upserts_and_survives_reopen_and_wipe,
+            identity_mode_fs_refuses_a_malformed_file_and_does_not_read_it_as_absent,
+            claim_identity_mode_records_if_absent_and_returns_the_recorded_mode,
+            identity_mode_fs_names_a_malformed_file_as_invalid_data_and_an_unreadable_one_as_something_else,
+        );
     }
 
     #[test]
@@ -9159,9 +9395,11 @@ mod tests {
             s.put_blob(&sha256_hex(b"x"), b"x").unwrap();
             assert!(!s.holds_data().unwrap(), "registrations and blobs alone cannot hold pairwise-keyed data");
     }
-        identity_mode_checkpoint_carries_the_mode();
-        holds_data_is_false_when_empty_and_true_for_an_object_a_deployment_or_a_shared_row();
-        holds_data_ignores_registrations_and_blobs_alone();
+        crate::tests::test_support::run_cases!(
+            identity_mode_checkpoint_carries_the_mode,
+            holds_data_is_false_when_empty_and_true_for_an_object_a_deployment_or_a_shared_row,
+            holds_data_ignores_registrations_and_blobs_alone,
+        );
     }
 }
 
@@ -9545,10 +9783,12 @@ mod objcount_tests {
             let tmp = tempfile::tempdir().unwrap();
             sc::s6_race(&fs_pair(tmp.path()), 1, 0, "oc6b");
     }
-        objcount_s6_race_last_slot_mem();
-        objcount_s6_race_new_owner_cap_one_mem();
-        objcount_s6_race_last_slot_fs_two_handles();
-        objcount_s6_race_new_owner_cap_one_fs_two_handles();
+        crate::tests::test_support::run_cases!(
+            objcount_s6_race_last_slot_mem,
+            objcount_s6_race_new_owner_cap_one_mem,
+            objcount_s6_race_last_slot_fs_two_handles,
+            objcount_s6_race_new_owner_cap_one_fs_two_handles,
+        );
     }
 
     on_both!(objcount_s11_batch_repeat_mem, objcount_s11_batch_repeat_fs, |open, _dir| {
@@ -9563,6 +9803,8 @@ mod objcount_tests {
             let tmp = tempfile::tempdir().unwrap();
             sc::s10_delete_race(&fs_pair(tmp.path()), "oc10");
     }
+        /// The Fs batch fast path (no count moves) must not skip the object index for a key the index
+        /// cache has not seen: an unowned, brand-new key written through a batch is listed afterwards.
         fn objcount_batch_of_a_new_unowned_key_is_indexed() {
             let tmp = tempfile::tempdir().unwrap();
             let s = FsStore::open_with_object_cap(tmp.path(), Some(5)).unwrap();
@@ -9576,6 +9818,8 @@ mod objcount_tests {
             s.put_attrs_batch(&[("oc13/new".to_string(), unowned)]).unwrap();
             assert_eq!(s.list_objects().unwrap().iter().filter(|p| *p == "oc13/new").count(), 1);
     }
+        /// A failed index write after the state file landed leaves the row stored, so its owner stays
+        /// charged: the count equals the stored rows, never fewer.
         fn objcount_index_write_failure_keeps_the_charge() {
             let tmp = tempfile::tempdir().unwrap();
             let s = FsStore::open_with_object_cap(tmp.path(), Some(5)).unwrap();
@@ -9592,10 +9836,12 @@ mod objcount_tests {
             let stored = ["oc12/a1", "oc12/a2", "oc12/a3"].iter().filter(|p| !s.get_attrs(p).unwrap().is_empty()).count() as u64;
             assert_eq!(s.owner_object_count("alice").unwrap(), stored);
     }
-        objcount_s10_delete_race_mem();
-        objcount_s10_delete_race_fs_two_handles();
-        objcount_batch_of_a_new_unowned_key_is_indexed();
-        objcount_index_write_failure_keeps_the_charge();
+        crate::tests::test_support::run_cases!(
+            objcount_s10_delete_race_mem,
+            objcount_s10_delete_race_fs_two_handles,
+            objcount_batch_of_a_new_unowned_key_is_indexed,
+            objcount_index_write_failure_keeps_the_charge,
+        );
     }
 
     // ---- S7: the Fs recount ----
@@ -9623,6 +9869,8 @@ mod objcount_tests {
 
     #[test]
     fn objcount_damaged_index_refuses_cases() {
+        /// Ruling A: a damaged index refuses a write of a NEW path before anything is written: no
+        /// state file, no count change, through `put_attrs` and `put_attrs_batch`.
         fn objcount_damaged_index_refuses_a_new_path_before_any_write() {
             let tmp = tempfile::tempdir().unwrap();
             let s = FsStore::open_with_object_cap(tmp.path(), Some(5)).unwrap();
@@ -9639,6 +9887,9 @@ mod objcount_tests {
             assert_eq!(s.owner_object_count("alice").unwrap(), 1, "the refused batch left the owner count alone");
             assert_eq!(std::fs::read(tmp.path().join("objects.json")).unwrap(), garbage);
     }
+        /// I2: a stale per-process write hint must not skip an index add. Two handles on one
+        /// directory: h2's hint still holds P after h1 deleted it, so h2's re-creation of P has to
+        /// re-add it to `objects.json` from the fresh index it read under the lock.
         fn objcount_stale_hint_in_a_second_handle_still_indexes_a_recreated_path() {
             let tmp = tempfile::tempdir().unwrap();
             let owned = |o: &str| Attrs::from([("$owner".to_string(), o.into())]);
@@ -9670,10 +9921,12 @@ mod objcount_tests {
             assert_recounted(&s);
             assert_eq!(s.owner_object_count("ghost").unwrap(), 0, "an owner with no rows ends at zero");
     }
-        objcount_damaged_index_refuses_a_new_path_before_any_write();
-        objcount_stale_hint_in_a_second_handle_still_indexes_a_recreated_path();
-        objcount_s7_recount_rebuilds_a_missing_counts_file();
-        objcount_s7_recount_corrects_wrong_numbers();
+        crate::tests::test_support::run_cases!(
+            objcount_damaged_index_refuses_a_new_path_before_any_write,
+            objcount_stale_hint_in_a_second_handle_still_indexes_a_recreated_path,
+            objcount_s7_recount_rebuilds_a_missing_counts_file,
+            objcount_s7_recount_corrects_wrong_numbers,
+        );
     }
 
     #[test]
@@ -9695,8 +9948,10 @@ mod objcount_tests {
             assert_eq!(s.owner_object_count("carol").unwrap(), 1, "state files, not objects.json, are the truth");
             assert_eq!(s.owner_object_count("alice").unwrap(), 3);
     }
-        objcount_s7_recount_drops_a_torn_creation();
-        objcount_s7_recount_counts_an_unindexed_state_file();
+        crate::tests::test_support::run_cases!(
+            objcount_s7_recount_drops_a_torn_creation,
+            objcount_s7_recount_counts_an_unindexed_state_file,
+        );
     }
 }
 
@@ -10209,10 +10464,12 @@ mod ownerbytes_tests {
             let (a, b) = fs_pair(tmp.path())(None, None);
             sc::s13_stress(vec![a, b], 4, 200, "ob13");
     }
-        ownerbytes_s9_race_mem();
-        ownerbytes_s9_race_fs_two_handles();
-        ownerbytes_s13_stress_mem();
-        ownerbytes_s13_stress_fs_two_handles();
+        crate::tests::test_support::run_cases!(
+            ownerbytes_s9_race_mem,
+            ownerbytes_s9_race_fs_two_handles,
+            ownerbytes_s13_stress_mem,
+            ownerbytes_s13_stress_fs_two_handles,
+        );
     }
 
     // ---- S10 (Fs): the counts file ----
@@ -10242,6 +10499,7 @@ mod ownerbytes_tests {
             std::fs::remove_file(tmp.path().join(OBJECT_COUNTS_FILE)).expect("the counts file exists after writes");
             assert_rebuilt(&FsStore::open_with_caps(tmp.path(), None, Some(1000)).unwrap());
     }
+        /// The older-format file is `{owner: n}`. Reading it must rebuild, not charge zero bytes.
         fn ownerbytes_s10_an_old_format_counts_file_is_rebuilt_with_bytes() {
             let tmp = tempfile::tempdir().unwrap();
             drop(fs_with_rows(tmp.path()));
@@ -10260,13 +10518,16 @@ mod ownerbytes_tests {
             assert_rebuilt(&s);
             assert_rebuilt(&FsStore::open_with_caps(tmp.path(), None, Some(1000)).unwrap());
     }
-        ownerbytes_s10_a_missing_counts_file_is_rebuilt_with_bytes();
-        ownerbytes_s10_an_old_format_counts_file_is_rebuilt_with_bytes();
-        ownerbytes_s10_a_tampered_counts_file_is_repaired_by_a_recount();
+        crate::tests::test_support::run_cases!(
+            ownerbytes_s10_a_missing_counts_file_is_rebuilt_with_bytes,
+            ownerbytes_s10_an_old_format_counts_file_is_rebuilt_with_bytes,
+            ownerbytes_s10_a_tampered_counts_file_is_repaired_by_a_recount,
+        );
     }
 
     #[test]
     fn ownerbytes_s10_a_failed_cases() {
+        /// A state-file write that fails after the tallies rose restores them: nothing was stored.
         fn ownerbytes_s10_a_failed_state_write_restores_the_tallies() {
             let tmp = tempfile::tempdir().unwrap();
             let s = fs_with_rows(tmp.path());
@@ -10285,6 +10546,7 @@ mod ownerbytes_tests {
             sc::put(&s, "ob10f", "ob10f/a2", "b3", "alice", 40).unwrap();
             assert_eq!(s.owner_stored_bytes("alice").unwrap(), 100, "the retry charges once");
     }
+        /// S14: a restart under a lowered cap keeps the holdings, which can still be deleted.
         fn ownerbytes_s14_a_restart_keeps_the_tally_under_a_new_cap() {
             let tmp = tempfile::tempdir().unwrap();
             drop(fs_with_rows(tmp.path()));
@@ -10294,8 +10556,10 @@ mod ownerbytes_tests {
             lowered.delete_attrs("ob10f/a1").unwrap();
             assert_eq!(lowered.owner_stored_bytes("alice").unwrap(), 0, "and can still be deleted");
     }
-        ownerbytes_s10_a_failed_state_write_restores_the_tallies();
-        ownerbytes_s14_a_restart_keeps_the_tally_under_a_new_cap();
+        crate::tests::test_support::run_cases!(
+            ownerbytes_s10_a_failed_state_write_restores_the_tallies,
+            ownerbytes_s14_a_restart_keeps_the_tally_under_a_new_cap,
+        );
     }
 }
 
@@ -10361,8 +10625,10 @@ mod scan_deadline_tests {
             let q = Query { descending: true, cursor: Some(Cursor::with_rank("s/r09", "s/r09", 1)), ..base() };
             assert_stops("descending resume", run_held(q, |i, q, g| query_path_ordered_resume(i, q, g)));
     }
-        store_query_deadline_full_scan_checks_every_read();
-        store_query_deadline_ascending_resume_checks_every_read();
-        store_query_deadline_descending_resume_checks_every_read();
+        crate::tests::test_support::run_cases!(
+            store_query_deadline_full_scan_checks_every_read,
+            store_query_deadline_ascending_resume_checks_every_read,
+            store_query_deadline_descending_resume_checks_every_read,
+        );
     }
 }

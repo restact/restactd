@@ -192,14 +192,16 @@ fn unknown_type_byte_is_an_error() {
 }
 
 #[test]
-fn scenario_group_01_frame_round_trips_every() {
-    frame_round_trips_every_type();
-    type_bytes_are_the_agreed_wire_values();
-    empty_payload_round_trips();
-    a_payload_at_exactly_the_cap_is_read_and_one_over_is_refused();
-    oversize_frame_of_each_type_is_refused_before_allocating();
-    the_cap_is_chosen_per_frame_type();
-    unknown_type_byte_is_an_error();
+fn frame_round_trips_agreed_exactly_each_cases() {
+    crate::tests::test_support::run_cases!(
+        frame_round_trips_every_type,
+        type_bytes_are_the_agreed_wire_values,
+        empty_payload_round_trips,
+        a_payload_at_exactly_the_cap_is_read_and_one_over_is_refused,
+        oversize_frame_of_each_type_is_refused_before_allocating,
+        the_cap_is_chosen_per_frame_type,
+        unknown_type_byte_is_an_error,
+    );
 }
 
 fn truncated_length_is_an_error() {
@@ -263,14 +265,16 @@ fn query_json_of_exactly_4_kib_is_accepted_and_one_more_byte_is_refused() {
 }
 
 #[test]
-fn scenario_group_02_truncated_length_is_an() {
-    truncated_length_is_an_error();
-    eof_after_the_length_but_before_the_type_or_payload_is_an_error();
-    a_zero_length_frame_has_no_type_byte_and_is_an_error();
-    two_frames_back_to_back_read_in_order();
-    query_round_trips_with_its_kind_and_arguments();
-    query_json_over_4_kib_is_refused_both_ways();
-    query_json_of_exactly_4_kib_is_accepted_and_one_more_byte_is_refused();
+fn truncated_length_error_before_frame_back_cases() {
+    crate::tests::test_support::run_cases!(
+        truncated_length_is_an_error,
+        eof_after_the_length_but_before_the_type_or_payload_is_an_error,
+        a_zero_length_frame_has_no_type_byte_and_is_an_error,
+        two_frames_back_to_back_read_in_order,
+        query_round_trips_with_its_kind_and_arguments,
+        query_json_over_4_kib_is_refused_both_ways,
+        query_json_of_exactly_4_kib_is_accepted_and_one_more_byte_is_refused,
+    );
 }
 
 fn query_of_unknown_kind_is_refused() {
@@ -351,14 +355,16 @@ fn the_answer_cap_counts_the_whole_encoded_payload() {
 }
 
 #[test]
-fn scenario_group_03_query_of_unknown_kind() {
-    query_of_unknown_kind_is_refused();
-    answer_ok_round_trips_json_and_raw_tail();
-    answer_not_ok_decodes_to_a_code();
-    answer_with_a_json_length_past_the_payload_is_an_error();
-    an_answer_takes_id_and_ok_from_the_variant_not_from_its_fields();
-    answer_fields_that_are_not_an_object_are_an_error_not_dropped();
-    the_answer_cap_counts_the_whole_encoded_payload();
+fn query_of_unknown_round_decodes_json_cases() {
+    crate::tests::test_support::run_cases!(
+        query_of_unknown_kind_is_refused,
+        answer_ok_round_trips_json_and_raw_tail,
+        answer_not_ok_decodes_to_a_code,
+        answer_with_a_json_length_past_the_payload_is_an_error,
+        an_answer_takes_id_and_ok_from_the_variant_not_from_its_fields,
+        answer_fields_that_are_not_an_object_are_an_error_not_dropped,
+        the_answer_cap_counts_the_whole_encoded_payload,
+    );
 }
 
 fn an_answer_tail_is_shared_not_copied() {
@@ -414,13 +420,15 @@ fn query_budget_artifact_cap_is_enforced_and_kinds_are_counted_separately() {
 }
 
 #[test]
-fn scenario_group_04_an_answer_tail_is() {
-    an_answer_tail_is_shared_not_copied();
-    decode_answer_leaves_the_tail_in_the_buffer_it_arrived_in();
-    the_per_kind_caps_are_the_agreed_numbers();
-    the_artifact_cap_covers_the_deepest_legal_call_tree();
-    query_budget_counts_every_query_not_distinct_ones();
-    query_budget_artifact_cap_is_enforced_and_kinds_are_counted_separately();
+fn an_answer_tail_leaves_kind_covers_cases() {
+    crate::tests::test_support::run_cases!(
+        an_answer_tail_is_shared_not_copied,
+        decode_answer_leaves_the_tail_in_the_buffer_it_arrived_in,
+        the_per_kind_caps_are_the_agreed_numbers,
+        the_artifact_cap_covers_the_deepest_legal_call_tree,
+        query_budget_counts_every_query_not_distinct_ones,
+        query_budget_artifact_cap_is_enforced_and_kinds_are_counted_separately,
+    );
 }
 
 // ================= the exchange driver =================
@@ -535,13 +543,15 @@ fn a_deadline_already_past_ends_the_exchange_without_answering() {
 }
 
 #[test]
-fn scenario_group_05_a_reply_as_the() {
-    a_reply_as_the_only_frame_is_returned();
-    queries_are_answered_in_order_then_the_reply_ends_the_exchange();
-    a_worker_that_queries_then_stalls_ends_at_the_deadline();
-    a_query_arriving_after_the_deadline_is_not_answered();
-    a_query_decoded_after_the_deadline_is_charged_but_never_reaches_the_answerer();
-    a_deadline_already_past_ends_the_exchange_without_answering();
+fn a_reply_frame_answered_queries_arriving_cases() {
+    crate::tests::test_support::run_cases!(
+        a_reply_as_the_only_frame_is_returned,
+        queries_are_answered_in_order_then_the_reply_ends_the_exchange,
+        a_worker_that_queries_then_stalls_ends_at_the_deadline,
+        a_query_arriving_after_the_deadline_is_not_answered,
+        a_query_decoded_after_the_deadline_is_charged_but_never_reaches_the_answerer,
+        a_deadline_already_past_ends_the_exchange_without_answering,
+    );
 }
 
 fn an_answer_finished_after_the_deadline_is_not_written() {
@@ -626,13 +636,15 @@ fn a_query_of_an_unknown_kind_is_refused_and_never_reaches_the_answerer() {
 }
 
 #[test]
-fn scenario_group_06_an_answer_finished_after() {
-    an_answer_finished_after_the_deadline_is_not_written();
-    a_worker_that_dies_without_a_reply_is_an_error_not_an_empty_reply();
-    a_parent_that_dies_mid_query_leaves_the_worker_with_an_error();
-    a_parent_that_dies_halfway_through_an_answer_leaves_the_worker_with_an_error();
-    a_worker_that_stops_reading_answers_is_an_error_not_a_panic();
-    a_query_of_an_unknown_kind_is_refused_and_never_reaches_the_answerer();
+fn an_answer_finished_dies_query_halfway_cases() {
+    crate::tests::test_support::run_cases!(
+        an_answer_finished_after_the_deadline_is_not_written,
+        a_worker_that_dies_without_a_reply_is_an_error_not_an_empty_reply,
+        a_parent_that_dies_mid_query_leaves_the_worker_with_an_error,
+        a_parent_that_dies_halfway_through_an_answer_leaves_the_worker_with_an_error,
+        a_worker_that_stops_reading_answers_is_an_error_not_a_panic,
+        a_query_of_an_unknown_kind_is_refused_and_never_reaches_the_answerer,
+    );
 }
 
 fn an_unknown_frame_type_from_the_worker_ends_the_exchange() {
@@ -747,13 +759,15 @@ fn the_query_past_the_artifact_count_ends_the_exchange_and_is_not_answered() {
 }
 
 #[test]
-fn scenario_group_07_an_unknown_frame_type() {
-    an_unknown_frame_type_from_the_worker_ends_the_exchange();
-    a_worker_may_not_send_a_request_or_answer_frame_to_the_parent();
-    an_empty_parent_only_frame_from_the_worker_is_a_violation();
-    an_oversize_query_or_reply_from_the_worker_is_refused_without_reading_the_body();
-    an_answer_over_the_artifact_cap_is_never_delivered();
-    the_query_past_the_artifact_count_ends_the_exchange_and_is_not_answered();
+fn an_unknown_frame_send_parent_query_cases() {
+    crate::tests::test_support::run_cases!(
+        an_unknown_frame_type_from_the_worker_ends_the_exchange,
+        a_worker_may_not_send_a_request_or_answer_frame_to_the_parent,
+        an_empty_parent_only_frame_from_the_worker_is_a_violation,
+        an_oversize_query_or_reply_from_the_worker_is_refused_without_reading_the_body,
+        an_answer_over_the_artifact_cap_is_never_delivered,
+        the_query_past_the_artifact_count_ends_the_exchange_and_is_not_answered,
+    );
 }
 
 fn an_ok_false_answer_is_forwarded_so_the_worker_can_trap_the_asking_frame() {
@@ -877,13 +891,15 @@ fn a_worker_that_stops_reading_stdin_while_holding_it_open_ends_at_the_deadline(
 }
 
 #[test]
-fn scenario_group_08_an_ok_false_answer() {
-    an_ok_false_answer_is_forwarded_so_the_worker_can_trap_the_asking_frame();
-    an_answer_is_checked_against_the_cap_by_its_encoded_size();
-    each_kinds_answer_cap_is_its_own();
-    an_answer_for_a_different_id_is_refused_and_not_sent();
-    an_answer_whose_fields_are_not_an_object_is_refused_and_not_sent();
-    a_worker_that_stops_reading_stdin_while_holding_it_open_ends_at_the_deadline();
+fn an_ok_false_checked_answer_different_cases() {
+    crate::tests::test_support::run_cases!(
+        an_ok_false_answer_is_forwarded_so_the_worker_can_trap_the_asking_frame,
+        an_answer_is_checked_against_the_cap_by_its_encoded_size,
+        each_kinds_answer_cap_is_its_own,
+        an_answer_for_a_different_id_is_refused_and_not_sent,
+        an_answer_whose_fields_are_not_an_object_is_refused_and_not_sent,
+        a_worker_that_stops_reading_stdin_while_holding_it_open_ends_at_the_deadline,
+    );
 }
 
 fn the_reader_runs_a_bounded_number_of_frames_ahead() {
@@ -1018,13 +1034,15 @@ fn a_worker_that_dies_mid_reply_is_an_error_not_a_short_reply() {
 }
 
 #[test]
-fn scenario_group_09_the_reader_runs_a() {
-    the_reader_runs_a_bounded_number_of_frames_ahead();
-    a_frame_claiming_more_than_it_sends_costs_a_bounded_buffer();
-    an_interrupted_read_is_retried_and_the_frame_still_arrives();
-    a_large_frame_arrives_whole_through_small_reads();
-    a_worker_that_stalls_before_replying_ends_at_the_deadline();
-    a_worker_that_dies_mid_reply_is_an_error_not_a_short_reply();
+fn the_reader_runs_claiming_read_frame_cases() {
+    crate::tests::test_support::run_cases!(
+        the_reader_runs_a_bounded_number_of_frames_ahead,
+        a_frame_claiming_more_than_it_sends_costs_a_bounded_buffer,
+        an_interrupted_read_is_retried_and_the_frame_still_arrives,
+        a_large_frame_arrives_whole_through_small_reads,
+        a_worker_that_stalls_before_replying_ends_at_the_deadline,
+        a_worker_that_dies_mid_reply_is_an_error_not_a_short_reply,
+    );
 }
 
 fn a_query_while_the_answer_caps_are_zero_is_refused_and_nothing_reaches_the_worker() {
@@ -1209,13 +1227,15 @@ fn an_answer_for_another_id_is_an_error() {
 }
 
 #[test]
-fn scenario_group_10_a_query_while_the() {
-    a_query_while_the_answer_caps_are_zero_is_refused_and_nothing_reaches_the_worker();
-    an_ask_writes_one_query_and_returns_the_answer_with_its_id_and_tail();
-    successive_asks_carry_distinct_ids_and_each_gets_its_own_answer();
-    concurrent_asks_never_interleave_and_each_thread_gets_its_own_answer();
-    an_ok_false_answer_is_returned_for_the_caller_to_trap_not_an_error_of_the_channel();
-    an_answer_for_another_id_is_an_error();
+fn a_query_while_writes_carry_interleave_cases() {
+    crate::tests::test_support::run_cases!(
+        a_query_while_the_answer_caps_are_zero_is_refused_and_nothing_reaches_the_worker,
+        an_ask_writes_one_query_and_returns_the_answer_with_its_id_and_tail,
+        successive_asks_carry_distinct_ids_and_each_gets_its_own_answer,
+        concurrent_asks_never_interleave_and_each_thread_gets_its_own_answer,
+        an_ok_false_answer_is_returned_for_the_caller_to_trap_not_an_error_of_the_channel,
+        an_answer_for_another_id_is_an_error,
+    );
 }
 
 fn a_frame_that_is_not_an_answer_is_an_error() {
@@ -1289,13 +1309,15 @@ fn a_plain_deadline_grants_while_it_has_not_passed_and_moves_nothing() {
 }
 
 #[test]
-fn scenario_group_11_a_frame_that_is() {
-    a_frame_that_is_not_an_answer_is_an_error();
-    eof_before_the_answer_is_an_error();
-    an_answer_over_the_cap_is_refused_from_its_header_alone();
-    an_answer_exactly_at_the_cap_is_taken();
-    a_grant_moves_the_deadline_to_now_plus_the_grace_and_refuses_when_less_than_the_grace_remains();
-    a_plain_deadline_grants_while_it_has_not_passed_and_moves_nothing();
+fn a_frame_answer_error_over_exactly_cases() {
+    crate::tests::test_support::run_cases!(
+        a_frame_that_is_not_an_answer_is_an_error,
+        eof_before_the_answer_is_an_error,
+        an_answer_over_the_cap_is_refused_from_its_header_alone,
+        an_answer_exactly_at_the_cap_is_taken,
+        a_grant_moves_the_deadline_to_now_plus_the_grace_and_refuses_when_less_than_the_grace_remains,
+        a_plain_deadline_grants_while_it_has_not_passed_and_moves_nothing,
+    );
 }
 
 fn a_kill_counts_as_cutting_a_commit_only_near_its_grant() {
@@ -1392,13 +1414,15 @@ fn a_silent_worker_after_a_grant_is_still_cut_at_the_moved_deadline() {
 }
 
 #[test]
-fn scenario_group_12_a_kill_counts_as() {
-    a_kill_counts_as_cutting_a_commit_only_near_its_grant();
-    a_grant_keeps_the_exchange_open_past_the_original_deadline();
-    a_request_arriving_after_the_deadline_gets_no_grant();
-    a_request_the_parent_refuses_as_late_is_answered_so_the_worker_discards();
-    a_run_of_requests_never_keeps_the_exchange_past_the_cap();
-    a_silent_worker_after_a_grant_is_still_cut_at_the_moved_deadline();
+fn a_kill_counts_keeps_arriving_parent_cases() {
+    crate::tests::test_support::run_cases!(
+        a_kill_counts_as_cutting_a_commit_only_near_its_grant,
+        a_grant_keeps_the_exchange_open_past_the_original_deadline,
+        a_request_arriving_after_the_deadline_gets_no_grant,
+        a_request_the_parent_refuses_as_late_is_answered_so_the_worker_discards,
+        a_run_of_requests_never_keeps_the_exchange_past_the_cap,
+        a_silent_worker_after_a_grant_is_still_cut_at_the_moved_deadline,
+    );
 }
 
 fn a_request_past_the_per_exchange_count_is_a_violation() {
@@ -1484,13 +1508,15 @@ fn a_refusal_clears_an_earlier_grant_so_a_kill_after_it_is_not_reported_as_a_cut
 }
 
 #[test]
-fn scenario_group_13_a_request_past_the() {
-    a_request_past_the_per_exchange_count_is_a_violation();
-    a_commit_request_with_a_payload_is_refused_from_its_header();
-    the_worker_writes_one_empty_commit_frame_and_proceeds_only_on_a_grant();
-    a_parent_that_never_answers_is_given_up_on();
-    a_commit_request_that_errs_after_its_frame_breaks_the_exchange_so_a_stale_grant_is_never_read();
-    a_refusal_clears_an_earlier_grant_so_a_kill_after_it_is_not_reported_as_a_cut_commit();
+fn a_request_past_payload_writes_answers_cases() {
+    crate::tests::test_support::run_cases!(
+        a_request_past_the_per_exchange_count_is_a_violation,
+        a_commit_request_with_a_payload_is_refused_from_its_header,
+        the_worker_writes_one_empty_commit_frame_and_proceeds_only_on_a_grant,
+        a_parent_that_never_answers_is_given_up_on,
+        a_commit_request_that_errs_after_its_frame_breaks_the_exchange_so_a_stale_grant_is_never_read,
+        a_refusal_clears_an_earlier_grant_so_a_kill_after_it_is_not_reported_as_a_cut_commit,
+    );
 }
 
 // ---- forfeit frames (worker to parent: the fuel a trapped frame left unmeasured) ----
@@ -1601,11 +1627,13 @@ fn the_reader_stops_tallying_a_forfeit_flood_shortly_after_the_exchange_ends() {
 }
 
 #[test]
-fn scenario_group_14_a_forfeit_frame_has() {
-    a_forfeit_frame_has_its_own_type_byte_and_reads_back_its_figure();
-    forfeit_frames_before_the_reply_do_not_end_the_exchange();
-    a_forfeit_frame_that_is_not_eight_bytes_is_refused();
-    an_oversized_forfeit_frame_is_refused_from_its_header_alone();
-    the_worker_writes_a_forfeit_as_one_eight_byte_frame_and_a_closed_pipe_changes_nothing();
-    the_reader_stops_tallying_a_forfeit_flood_shortly_after_the_exchange_ends();
+fn a_forfeit_frame_before_eight_refused_cases() {
+    crate::tests::test_support::run_cases!(
+        a_forfeit_frame_has_its_own_type_byte_and_reads_back_its_figure,
+        forfeit_frames_before_the_reply_do_not_end_the_exchange,
+        a_forfeit_frame_that_is_not_eight_bytes_is_refused,
+        an_oversized_forfeit_frame_is_refused_from_its_header_alone,
+        the_worker_writes_a_forfeit_as_one_eight_byte_frame_and_a_closed_pipe_changes_nothing,
+        the_reader_stops_tallying_a_forfeit_flood_shortly_after_the_exchange_ends,
+    );
 }

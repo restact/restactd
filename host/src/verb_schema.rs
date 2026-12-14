@@ -358,6 +358,7 @@ mod tests {
                 "fragment grammar allowed chars",
                 {
                     let name = "a-._~!$&'()*+,;=:@?";
+                    // The member name keeps ~ as itself, so the pointer escapes it.
                     let escaped = "a-._~0!$&'()*+,;=:@?";
                     json!({"$defs": {(name): {}}, "items": {"$ref": format!("#/$defs/{escaped}")}})
                 },
@@ -425,6 +426,7 @@ mod tests {
         }
     }
 
+    /// `older_keyword_spellings_are_data_as_member_names_and_in_data_keywords`: A draft-04 reader that records ids inside an extension value is the residual the draft names.
     #[test]
     fn refuses_banned_dollar_and_older_draft_keywords() {
         refused(json!({"$schema": "http://json-schema.org/draft-07/schema#"}), "/$schema");
@@ -442,6 +444,8 @@ mod tests {
         ] {
             refused(v, at);
         }
+        // Inside an extension value names and keywords are not told apart, so a property named
+        // like an identifier is refused too.
         refused_any(json!({"x-foo": {"properties": {"$id": {}}}}));
 
         for (k, v) in [
@@ -535,6 +539,7 @@ mod tests {
 
     // ---- cycles & relocation ----
 
+    // ---- relocation ----
     #[test]
     fn ref_cycles_that_never_reach_a_schema_are_refused() {
         refused_any(json!({"$ref": "#"}));
@@ -586,6 +591,7 @@ mod tests {
         }
     }
 
+    /// `decodes_percent_escapes_before_unescaping_the_pointer`: %7E1 is the escape ~1, which names the member "a/b"; unescaping first would look for "a~1b".
     #[test]
     fn every_walked_keyword_checks_shape_and_relocates() {
         let schema_kws = ["items", "contains", "additionalProperties", "propertyNames", "if", "then", "else", "not",

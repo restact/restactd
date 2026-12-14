@@ -1,4 +1,21 @@
-//! restactd#1638: marking inherited descriptors close-on-exec, both injected walk/close_range and real kernel entry point.
+//! restactd#1638: the startup step that marks every inherited descriptor close-on-exec, so a worker, the compile
+//! child and the boot probe child (all `exec` of this binary) do not carry one across Landlock, which never
+//! revokes an open descriptor.
+//!
+//! The API under test (`restact_cwasm::inherited_fds`):
+//!
+//! - `mark_inherited_fds_cloexec() -> Result<(), InheritedFdsError>`: `close_range(3, !0, CLOSE_RANGE_CLOEXEC)`
+//!   first; on `ENOSYS`, `EINVAL` or `EPERM` the walk of `/proc/self/fd` (`/dev/fd` on macOS); any other errno, or a walk
+//!   that cannot read its directory, is an error.
+//! - `mark_inherited_fds_cloexec_with(close_range, walk_dir) -> Result<(), InheritedFdsError>`: the same decision
+//!   with the `close_range` result and the walk directory injected. `close_range` is
+//!   `impl FnOnce() -> std::io::Result<()>` and is called exactly once.
+//! - The walk sets `FD_CLOEXEC` on each entry numbered 3 or higher, never closes one, and skips the descriptor
+//!   its own directory listing holds. `InheritedFdsError` implements `Display` and `std::error::Error`.
+//!
+//! The injected-walk cases share one process and mark descriptors, so they run one at a time. The production
+//! entry point marks every descriptor from 3 up in its process, so it runs in a child process of this binary
+//! (see `production_entry_point_marks_every_descriptor_from_three_up`) and never touches a sibling test's fixtures.
 
 use restact_cwasm::inherited_fds::{mark_inherited_fds_cloexec, mark_inherited_fds_cloexec_with, InheritedFdsError};
 use rustix::fs::{open, Mode, OFlags};
@@ -123,7 +140,7 @@ fn close_range_errno_fallback_and_error_matrix() {
 }
 
 #[test]
-fn real_proc_walk_and_production_entrypoint_mark_descriptors_from_three_up() {
+fn real_proc_walk_marks_descriptors_from_three_up() {
     let _g = serial();
 
     #[cfg(target_os = "linux")]
@@ -132,8 +149,27 @@ fn real_proc_walk_and_production_entrypoint_mark_descriptors_from_three_up() {
         mark_inherited_fds_cloexec_with(|| errno(Errno::NOSYS), Path::new("/proc/self/fd")).unwrap();
         assert!(is_cloexec(&fd));
     }
+}
 
-    // Production entry point on the running kernel (formerly inherited_fds_real.rs).
+/// The production entry point on the running kernel. It marks every descriptor from 3 up in the whole process,
+/// which would race the fixtures of every sibling test in this binary, so the body runs in a fresh process of this
+/// same binary and the parent insists that exactly that one test ran and passed.
+#[test]
+fn production_entry_point_marks_every_descriptor_from_three_up() {
+    let exe = std::env::current_exe().unwrap();
+    let name = format!("{}::production_entry_point_child", module_path!().split_once("::").map_or("", |(_, rest)| rest));
+    let out = std::process::Command::new(exe)
+        .args(["--exact", &name, "--ignored", "--test-threads=1"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "the child run failed:\n{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+    assert!(stdout.contains("1 passed"), "the child must run exactly the one test, got:\n{stdout}");
+}
+
+#[test]
+#[ignore = "runs only as the child of production_entry_point_marks_every_descriptor_from_three_up"]
+fn production_entry_point_child() {
     let a = open("/dev/null", OFlags::RDONLY, Mode::empty()).unwrap();
     let b = open("/dev/null", OFlags::WRONLY, Mode::empty()).unwrap();
     for fd in [&a, &b] {

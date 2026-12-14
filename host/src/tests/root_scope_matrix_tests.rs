@@ -623,22 +623,26 @@ async fn root_scope_operator_delete_is_refused_for_everyone_else() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn root_scope_operator_auth_and_matcher_refusal_cases() {
-    root_scope_is_operator_only_in_every_binding_mode().await;
-    root_scope_refusal_comes_before_the_strict_wildcard_conflict().await;
-    root_scope_with_no_operator_configured_refuses_everyone().await;
-    root_scope_without_authentication_is_unchanged().await;
-    root_scope_operator_list_naming_anonymous_confers_nothing().await;
-    root_scope_operator_is_never_conferred_by_a_role_group_scope_or_claim_matcher().await;
-    root_scope_operator_is_never_conferred_by_the_public_or_owner_matcher().await;
+    crate::tests::test_support::run_async_cases!(
+        root_scope_is_operator_only_in_every_binding_mode,
+        root_scope_refusal_comes_before_the_strict_wildcard_conflict,
+        root_scope_with_no_operator_configured_refuses_everyone,
+        root_scope_without_authentication_is_unchanged,
+        root_scope_operator_list_naming_anonymous_confers_nothing,
+        root_scope_operator_is_never_conferred_by_a_role_group_scope_or_claim_matcher,
+        root_scope_operator_is_never_conferred_by_the_public_or_owner_matcher,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn root_scope_operator_write_replace_rollback_delete_and_props_cases() {
-    root_scope_operator_still_needs_write_on_a_verb_another_principal_owns().await;
-    root_scope_operator_who_holds_write_replaces_a_root_verb_another_principal_owns().await;
-    root_scope_rollback_refusal_ignores_a_stale_expected_echo().await;
-    root_scope_operator_can_delete_a_root_verb_another_principal_owns().await;
-    root_scope_props_refusal_does_not_depend_on_a_verb_being_defined().await;
-    root_scope_upload_refusal_comes_before_the_replacement_checks().await;
-    root_scope_operator_delete_is_refused_for_everyone_else().await;
+    crate::tests::test_support::run_async_cases!(
+        root_scope_operator_still_needs_write_on_a_verb_another_principal_owns,
+        root_scope_operator_who_holds_write_replaces_a_root_verb_another_principal_owns,
+        root_scope_rollback_refusal_ignores_a_stale_expected_echo,
+        root_scope_operator_can_delete_a_root_verb_another_principal_owns,
+        root_scope_props_refusal_does_not_depend_on_a_verb_being_defined,
+        root_scope_upload_refusal_comes_before_the_replacement_checks,
+        root_scope_operator_delete_is_refused_for_everyone_else,
+    );
 }

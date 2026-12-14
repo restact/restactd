@@ -475,11 +475,13 @@ async fn deleg_exchange_mismatch_step2_and_malformed() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_01_deleg_exchange_principal_actor() {
-    deleg_exchange_principal_actor_gets_a_delegated_token().await;
-    deleg_ttl_clamp().await;
-    deleg_exchange_mismatch_step1_authorization_header().await;
-    deleg_exchange_mismatch_step2_and_malformed().await;
+async fn deleg_exchange_principal_clamp_mismatch_step2_cases() {
+    crate::tests::test_support::run_async_cases!(
+        deleg_exchange_principal_actor_gets_a_delegated_token,
+        deleg_ttl_clamp,
+        deleg_exchange_mismatch_step1_authorization_header,
+        deleg_exchange_mismatch_step2_and_malformed,
+    );
 }
 
 /// Step 3: the actor token is VERIFIED before it is classified. A forged token
@@ -639,11 +641,13 @@ async fn e1_a_grant_revoked_between_check_and_write_issues_no_token() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_02_deleg_exchange_mismatch_step3() {
-    deleg_exchange_mismatch_step3_verify_then_classify().await;
-    deleg_exchange_mismatch_steps4_and_5_are_indistinguishable().await;
-    e1_exchanged_at_is_set_once_by_success_only().await;
-    e1_a_grant_revoked_between_check_and_write_issues_no_token().await;
+async fn deleg_exchange_mismatch_steps4_once_grant_cases() {
+    crate::tests::test_support::run_async_cases!(
+        deleg_exchange_mismatch_step3_verify_then_classify,
+        deleg_exchange_mismatch_steps4_and_5_are_indistinguishable,
+        e1_exchanged_at_is_set_once_by_success_only,
+        e1_a_grant_revoked_between_check_and_write_issues_no_token,
+    );
 }
 
 /// N3 (the exchange half): a PATCH that lands between the exchange's read and its
@@ -822,11 +826,13 @@ async fn deleg_exchange_rate_limit_per_actor_never_the_grant() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_03_n3_an_exchange_does() {
-    n3_an_exchange_does_not_undo_a_concurrent_patch().await;
-    x1_a_patch_narrowing_read_only_and_expiry_survives_the_exchange().await;
-    deleg_exchange_rate_limit_per_source_never_the_grant().await;
-    deleg_exchange_rate_limit_per_actor_never_the_grant().await;
+async fn n3_an_exchange_patch_rate_limit_cases() {
+    crate::tests::test_support::run_async_cases!(
+        n3_an_exchange_does_not_undo_a_concurrent_patch,
+        x1_a_patch_narrowing_read_only_and_expiry_survives_the_exchange,
+        deleg_exchange_rate_limit_per_source_never_the_grant,
+        deleg_exchange_rate_limit_per_actor_never_the_grant,
+    );
 }
 
 // =========================================================================
@@ -1067,11 +1073,13 @@ async fn deleg_client_create_returns_a_client_id_and_a_code() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_04_deleg_actor_no_mint() {
-    deleg_actor_no_mint_and_named_not_bound_through_the_exchange().await;
-    d7_sub_token_mint_applies_the_one_predicate().await;
-    deleg_no_redelegation_at_the_token_endpoints().await;
-    deleg_client_create_returns_a_client_id_and_a_code().await;
+async fn deleg_actor_mint_token_redelegation_create_cases() {
+    crate::tests::test_support::run_async_cases!(
+        deleg_actor_no_mint_and_named_not_bound_through_the_exchange,
+        d7_sub_token_mint_applies_the_one_predicate,
+        deleg_no_redelegation_at_the_token_endpoints,
+        deleg_client_create_returns_a_client_id_and_a_code,
+    );
 }
 
 /// D8 refusals at creation: `actor` AND `client` together, a method other than
@@ -1163,10 +1171,12 @@ async fn deleg_client_redeem_failure_consumes_the_code() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_05_deleg_client_create_refusals() {
-    deleg_client_create_refusals().await;
-    deleg_client_redeem_gives_the_secret_once().await;
-    deleg_client_redeem_failure_consumes_the_code().await;
+async fn deleg_client_create_redeem_failure_cases() {
+    crate::tests::test_support::run_async_cases!(
+        deleg_client_create_refusals,
+        deleg_client_redeem_gives_the_secret_once,
+        deleg_client_redeem_failure_consumes_the_code,
+    );
 }
 
 /// D8: the code lives at most 120 s. At 90 s it still redeems; at 121 s it does
@@ -1276,10 +1286,12 @@ async fn deleg_client_reuse_of_a_superseded_secret_revokes_the_grant() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_06_deleg_client_code_expires() {
-    deleg_client_code_expires_after_120_seconds().await;
-    deleg_client_exchange_rotates_the_secret_every_time().await;
-    deleg_client_reuse_of_a_superseded_secret_revokes_the_grant().await;
+async fn deleg_client_code_exchange_reuse_cases() {
+    crate::tests::test_support::run_async_cases!(
+        deleg_client_code_expires_after_120_seconds,
+        deleg_client_exchange_rotates_the_secret_every_time,
+        deleg_client_reuse_of_a_superseded_secret_revokes_the_grant,
+    );
 }
 
 /// On the client-secret path, from a source that is already limited:
@@ -1362,10 +1374,12 @@ async fn deleg_redeem_rate_limit_never_refuses_a_valid_code() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_07_deleg_limited_source_still() {
-    deleg_limited_source_still_exchanges_a_secret_and_reuse_still_revokes().await;
-    deleg_client_secret_declared_as_a_bearer_is_refused().await;
-    deleg_redeem_rate_limit_never_refuses_a_valid_code().await;
+async fn deleg_limited_source_secret_rate_cases() {
+    crate::tests::test_support::run_async_cases!(
+        deleg_limited_source_still_exchanges_a_secret_and_reuse_still_revokes,
+        deleg_client_secret_declared_as_a_bearer_is_refused,
+        deleg_redeem_rate_limit_never_refuses_a_valid_code,
+    );
 }
 
 /// M3: a VERIFIED sub-token is a known subject, so its refusals count against
@@ -1407,9 +1421,11 @@ fn a_full_failure_map_fails_closed_for_new_keys() {
 }
 
 #[test]
-fn scenario_group_09_x1_record_exchange_is() {
-    x1_record_exchange_is_conditional_on_liveness_and_the_presented_secret();
-    a_full_failure_map_fails_closed_for_new_keys();
+fn x1_record_exchange_failure_cases() {
+    crate::tests::test_support::run_cases!(
+        x1_record_exchange_is_conditional_on_liveness_and_the_presented_secret,
+        a_full_failure_map_fails_closed_for_new_keys,
+    );
 }
 
 /// B2: a dual-stack listener presents an IPv4 peer as `::ffff:a.b.c.d`. Two
@@ -1451,9 +1467,11 @@ fn restact_delegation_parsing_is_an_exact_recognised_set() {
 }
 
 #[test]
-fn scenario_group_10_source_key_maps_ipv4() {
-    source_key_maps_ipv4_mapped_peers_to_their_ipv4_address();
-    restact_delegation_parsing_is_an_exact_recognised_set();
+fn source_key_maps_parsing_cases() {
+    crate::tests::test_support::run_cases!(
+        source_key_maps_ipv4_mapped_peers_to_their_ipv4_address,
+        restact_delegation_parsing_is_an_exact_recognised_set,
+    );
 }
 
 fn seed_every_kind_of_grant(store: &Arc<dyn Store>, alice: &str, bob: &str) -> Vec<String> {
@@ -1542,8 +1560,10 @@ async fn off_state_exchange_and_redeem_are_404_on_the_ordinary_router() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_08_deleg_a_verified_sub() {
-    deleg_a_verified_sub_token_counts_against_its_subject().await;
-    restact_delegation_off_boot_revokes_everything_and_on_revives_nothing().await;
-    off_state_exchange_and_redeem_are_404_on_the_ordinary_router().await;
+async fn deleg_a_verified_boot_exchange_cases() {
+    crate::tests::test_support::run_async_cases!(
+        deleg_a_verified_sub_token_counts_against_its_subject,
+        restact_delegation_off_boot_revokes_everything_and_on_revives_nothing,
+        off_state_exchange_and_redeem_are_404_on_the_ordinary_router,
+    );
 }

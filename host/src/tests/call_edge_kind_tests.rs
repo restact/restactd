@@ -189,11 +189,13 @@ async fn an_empty_calls_value_declares_none() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_01_an_encoded_comma_is() {
-    an_encoded_comma_is_one_entry_and_a_raw_comma_splits().await;
-    two_raw_entries_are_two_edges().await;
-    the_slash_colon_spelling_is_recorded_canonical_and_deduplicated().await;
-    an_empty_calls_value_declares_none().await;
+async fn an_encoded_comma_entries_colon_calls_cases() {
+    crate::tests::test_support::run_async_cases!(
+        an_encoded_comma_is_one_entry_and_a_raw_comma_splits,
+        two_raw_entries_are_two_edges,
+        the_slash_colon_spelling_is_recorded_canonical_and_deduplicated,
+        an_empty_calls_value_declares_none,
+    );
 }
 
 async fn an_entry_that_is_not_utf8_is_400_invalid_input() {
@@ -259,11 +261,13 @@ async fn a_pattern_in_the_alias_spelling_is_the_pattern() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_02_an_entry_that_is() {
-    an_entry_that_is_not_utf8_is_400_invalid_input().await;
-    the_bounds_apply_to_decoded_entries().await;
-    a_function_declaring_a_pattern_is_still_invalid_call_graph_and_a_placeholder_entry_is_kept().await;
-    a_pattern_in_the_alias_spelling_is_the_pattern().await;
+async fn an_entry_utf8_apply_declaring_alias_cases() {
+    crate::tests::test_support::run_async_cases!(
+        an_entry_that_is_not_utf8_is_400_invalid_input,
+        the_bounds_apply_to_decoded_entries,
+        a_function_declaring_a_pattern_is_still_invalid_call_graph_and_a_placeholder_entry_is_kept,
+        a_pattern_in_the_alias_spelling_is_the_pattern,
+    );
 }
 
 // ---- B. recording -----------------------------------------------------------------------------------------
@@ -383,11 +387,13 @@ async fn a_record_without_recorded_kinds_reads_as_all_function_calls() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_03_a_function_records_no() {
-    a_function_records_no_action_edge_and_an_action_records_the_edges_that_are_not_functions().await;
-    a_policy_or_properties_write_keeps_the_kinds_and_a_code_write_records_them_again().await;
-    a_rollback_records_the_kinds_again().await;
-    a_record_without_recorded_kinds_reads_as_all_function_calls().await;
+async fn a_function_records_properties_kinds_without_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_function_records_no_action_edge_and_an_action_records_the_edges_that_are_not_functions,
+        a_policy_or_properties_write_keeps_the_kinds_and_a_code_write_records_them_again,
+        a_rollback_records_the_kinds_again,
+        a_record_without_recorded_kinds_reads_as_all_function_calls,
+    );
 }
 
 async fn a_recorded_name_that_is_not_declared_is_ignored_and_a_function_record_loads_empty() {
@@ -470,10 +476,12 @@ async fn call_graph_keeps_the_recorded_kind_across_a_flip_until_the_caller_is_wr
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_04_a_recorded_name_that() {
-    a_recorded_name_that_is_not_declared_is_ignored_and_a_function_record_loads_empty().await;
-    a_native_verbs_edges_follow_its_own_kind_not_the_registry().await;
-    call_graph_keeps_the_recorded_kind_across_a_flip_until_the_caller_is_written_again().await;
+async fn a_recorded_name_verbs_keeps_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_recorded_name_that_is_not_declared_is_ignored_and_a_function_record_loads_empty,
+        a_native_verbs_edges_follow_its_own_kind_not_the_registry,
+        call_graph_keeps_the_recorded_kind_across_a_flip_until_the_caller_is_written_again,
+    );
 }
 
 async fn a_recorded_action_edge_stays_an_action_when_the_target_becomes_a_function() {
@@ -587,10 +595,12 @@ async fn a_code_write_to_the_caller_records_the_edge_again_and_a_policy_write_do
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_05_a_recorded_action_edge() {
-    a_recorded_action_edge_stays_an_action_when_the_target_becomes_a_function().await;
-    a_function_edge_whose_target_became_an_action_is_refused_and_the_target_does_not_run().await;
-    a_code_write_to_the_caller_records_the_edge_again_and_a_policy_write_does_not().await;
+async fn a_recorded_action_edge_write_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_recorded_action_edge_stays_an_action_when_the_target_becomes_a_function,
+        a_function_edge_whose_target_became_an_action_is_refused_and_the_target_does_not_run,
+        a_code_write_to_the_caller_records_the_edge_again_and_a_policy_write_does_not,
+    );
 }
 
 async fn a_rollback_of_the_caller_records_the_edge_again() {
@@ -628,10 +638,12 @@ async fn a_pattern_only_edge_reaches_an_action() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_06_a_rollback_of_the() {
-    a_rollback_of_the_caller_records_the_edge_again().await;
-    an_exact_edge_beats_a_pattern_that_also_matches().await;
-    a_pattern_only_edge_reaches_an_action().await;
+async fn a_rollback_caller_edge_reaches_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_rollback_of_the_caller_records_the_edge_again,
+        an_exact_edge_beats_a_pattern_that_also_matches,
+        a_pattern_only_edge_reaches_an_action,
+    );
 }
 
 async fn an_action_edge_whose_target_became_a_function_is_allowed() {
@@ -687,10 +699,12 @@ async fn a_reown_keeps_the_recorded_kinds() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_07_an_action_edge_whose() {
-    an_action_edge_whose_target_became_a_function_is_allowed().await;
-    a_record_without_recorded_kinds_refuses_a_call_to_an_action().await;
-    a_reown_keeps_the_recorded_kinds().await;
+async fn an_action_edge_without_keeps_cases() {
+    crate::tests::test_support::run_async_cases!(
+        an_action_edge_whose_target_became_a_function_is_allowed,
+        a_record_without_recorded_kinds_refuses_a_call_to_an_action,
+        a_reown_keeps_the_recorded_kinds,
+    );
 }
 
 async fn an_accessors_composed_call_over_a_stale_edge_is_refused_and_bare_path_dispatch_is_not() {
@@ -771,10 +785,12 @@ async fn a_calls_entry_with_a_url_scheme_is_400_invalid_input_and_deploys_nothin
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_08_an_accessors_composed_call() {
-    an_accessors_composed_call_over_a_stale_edge_is_refused_and_bare_path_dispatch_is_not().await;
-    a_natives_edges_do_not_depend_on_the_registry_it_registers_into().await;
-    a_calls_entry_with_a_url_scheme_is_400_invalid_input_and_deploys_nothing().await;
+async fn an_accessors_composed_edges_entry_cases() {
+    crate::tests::test_support::run_async_cases!(
+        an_accessors_composed_call_over_a_stale_edge_is_refused_and_bare_path_dispatch_is_not,
+        a_natives_edges_do_not_depend_on_the_registry_it_registers_into,
+        a_calls_entry_with_a_url_scheme_is_400_invalid_input_and_deploys_nothing,
+    );
 }
 
 /// A path that is not valid UTF-8 once decoded is the client's mistake and answers a JSON problem,
@@ -840,10 +856,12 @@ async fn a_scheme_qualified_compose_target_is_refused_and_runs_nothing() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_09_a_non_utf8_object() {
-    a_non_utf8_object_path_is_a_400_invalid_input_problem_on_get_and_put().await;
-    a_verb_route_that_is_not_utf8_is_400_invalid_input_and_deploys_nothing().await;
-    a_scheme_qualified_compose_target_is_refused_and_runs_nothing().await;
+async fn a_non_utf8_route_qualified_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_non_utf8_object_path_is_a_400_invalid_input_problem_on_get_and_put,
+        a_verb_route_that_is_not_utf8_is_400_invalid_input_and_deploys_nothing,
+        a_scheme_qualified_compose_target_is_refused_and_runs_nothing,
+    );
 }
 
 /// `get-at`, `set-at`, `shape-at` and `query` treat a path that begins with a scheme exactly as they
@@ -920,8 +938,10 @@ async fn a_scheme_qualified_deploy_route_is_refused_and_deploys_nothing() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_10_a_scheme_qualified_object() {
-    a_scheme_qualified_object_path_is_refused_by_the_object_capability().await;
-    a_scheme_qualified_readers_matcher_is_400_invalid_input().await;
-    a_scheme_qualified_deploy_route_is_refused_and_deploys_nothing().await;
+async fn a_scheme_qualified_object_readers_deploy_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_scheme_qualified_object_path_is_refused_by_the_object_capability,
+        a_scheme_qualified_readers_matcher_is_400_invalid_input,
+        a_scheme_qualified_deploy_route_is_refused_and_deploys_nothing,
+    );
 }

@@ -655,11 +655,13 @@ async fn idpw_actor_of_a_client_grant_is_delegated() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_01_idpw_root_frame_and() {
-    idpw_root_frame_and_anonymous().await;
-    idpw_composition_and_runs_as_owner().await;
-    idpw_server_initiated_and_accessor_frames().await;
-    idpw_actor_of_a_client_grant_is_delegated().await;
+async fn idpw_root_frame_runs_initiated_client_cases() {
+    crate::tests::test_support::run_async_cases!(
+        idpw_root_frame_and_anonymous,
+        idpw_composition_and_runs_as_owner,
+        idpw_server_initiated_and_accessor_frames,
+        idpw_actor_of_a_client_grant_is_delegated,
+    );
 }
 
 async fn idpw_actor_in_a_switched_frame_is_delegated() {
@@ -694,11 +696,13 @@ async fn idpw_disclosing_host_returns_real_values() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_02_idpw_actor_in_a() {
-    idpw_actor_in_a_switched_frame_is_delegated().await;
-    idpw_actor_in_a_hook_of_delegated_work_is_delegated().await;
-    idpw_claims_withheld_unless_allow_listed().await;
-    idpw_disclosing_host_returns_real_values().await;
+async fn idpw_actor_switched_hook_withheld_host_cases() {
+    crate::tests::test_support::run_async_cases!(
+        idpw_actor_in_a_switched_frame_is_delegated,
+        idpw_actor_in_a_hook_of_delegated_work_is_delegated,
+        idpw_claims_withheld_unless_allow_listed,
+        idpw_disclosing_host_returns_real_values,
+    );
 }
 
 async fn idpw_no_key_and_no_disclosure_traps() {
@@ -746,11 +750,13 @@ async fn idpw_discovery_and_requires_identity_real() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_03_idpw_no_key_and() {
-    idpw_no_key_and_no_disclosure_traps().await;
-    idpw_owner_is_not_a_channel().await;
-    idpw_wasm_and_python_tiers().await;
-    idpw_discovery_and_requires_identity_real().await;
+async fn idpw_no_disclosure_channel_python_requires_cases() {
+    crate::tests::test_support::run_async_cases!(
+        idpw_no_key_and_no_disclosure_traps,
+        idpw_owner_is_not_a_channel,
+        idpw_wasm_and_python_tiers,
+        idpw_discovery_and_requires_identity_real,
+    );
 }
 
 /// The same identifiers after a restart: a new executor over the same durable store reads the stored key.
@@ -808,11 +814,13 @@ async fn idpw_actor_switched_frame_under_process_isolation() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_04_idpw_identifiers_survive_a() {
-    idpw_identifiers_survive_a_restart_on_fs().await;
-    idpw_frames_under_process_isolation().await;
-    idpw_actor_client_under_process_isolation().await;
-    idpw_actor_switched_frame_under_process_isolation().await;
+async fn idpw_identifiers_survive_under_client_switched_cases() {
+    crate::tests::test_support::run_async_cases!(
+        idpw_identifiers_survive_a_restart_on_fs,
+        idpw_frames_under_process_isolation,
+        idpw_actor_client_under_process_isolation,
+        idpw_actor_switched_frame_under_process_isolation,
+    );
 }
 
 async fn idpw_actor_hook_under_process_isolation() {
@@ -841,10 +849,12 @@ async fn idpw_disclosing_under_process_isolation() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_05_idpw_actor_hook_under() {
-    idpw_actor_hook_under_process_isolation().await;
-    idpw_claim_allow_list_under_process_isolation().await;
-    idpw_disclosing_under_process_isolation().await;
+async fn idpw_actor_hook_allow_under_cases() {
+    crate::tests::test_support::run_async_cases!(
+        idpw_actor_hook_under_process_isolation,
+        idpw_claim_allow_list_under_process_isolation,
+        idpw_disclosing_under_process_isolation,
+    );
 }
 
 async fn idpw_no_key_traps_under_process_isolation() {
@@ -1023,10 +1033,12 @@ async fn idpw_native_root_reads_pairwise_over_its_owner() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_06_idpw_no_key_traps() {
-    idpw_no_key_traps_under_process_isolation().await;
-    idpw_a_worker_request_without_identity_fields_fails_closed().await;
-    idpw_native_root_reads_pairwise_over_its_owner().await;
+async fn idpw_no_traps_worker_root_cases() {
+    crate::tests::test_support::run_async_cases!(
+        idpw_no_key_traps_under_process_isolation,
+        idpw_a_worker_request_without_identity_fields_fails_closed,
+        idpw_native_root_reads_pairwise_over_its_owner,
+    );
 }
 
 /// N2: a native verb and an uploaded verb of one owner read one name for a caller.
@@ -1089,10 +1101,12 @@ async fn idpw_native_output_does_not_launder_into_a_python_composer() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_07_idpw_native_matches_an() {
-    idpw_native_matches_an_upload_of_the_same_owner().await;
-    idpw_native_output_does_not_launder_into_a_composer().await;
-    idpw_native_output_does_not_launder_into_a_python_composer().await;
+async fn idpw_native_matches_output_launder_cases() {
+    crate::tests::test_support::run_async_cases!(
+        idpw_native_matches_an_upload_of_the_same_owner,
+        idpw_native_output_does_not_launder_into_a_composer,
+        idpw_native_output_does_not_launder_into_a_python_composer,
+    );
 }
 
 /// N4: a `runs_as_owner` native reads pw(O, O), and a granted invoker is the originator over that owner.
@@ -1143,10 +1157,12 @@ async fn idpw_native_claims_follow_the_allow_list() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_08_idpw_native_runs_as() {
-    idpw_native_runs_as_owner_and_invoker().await;
-    idpw_native_ungranted_invoker_is_none().await;
-    idpw_native_claims_follow_the_allow_list().await;
+async fn idpw_native_runs_ungranted_claims_cases() {
+    crate::tests::test_support::run_async_cases!(
+        idpw_native_runs_as_owner_and_invoker,
+        idpw_native_ungranted_invoker_is_none,
+        idpw_native_claims_follow_the_allow_list,
+    );
 }
 
 /// N7: under a delegation the native reads `delegated`, never the actor; without one, none.
@@ -1222,10 +1238,12 @@ function invoke(i){ try { return "ok:" + compose("natanon:who",""); } catch(e) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_09_idpw_native_actor_is() {
-    idpw_native_actor_is_delegated().await;
-    idpw_native_disclosing_reads_real().await;
-    idpw_native_keyless_fails_closed().await;
+async fn idpw_native_actor_disclosing_keyless_cases() {
+    crate::tests::test_support::run_async_cases!(
+        idpw_native_actor_is_delegated,
+        idpw_native_disclosing_reads_real,
+        idpw_native_keyless_fails_closed,
+    );
 }
 
 /// N9 control: with a key the same two writers commit what they buffered, so N9's empty read is the latch's doing.
@@ -1295,8 +1313,10 @@ async fn idpw_native_anonymous_caller() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_10_idpw_native_keyed_writers() {
-    idpw_native_keyed_writers_commit().await;
-    idpw_native_keyless_refuses_later_effects().await;
-    idpw_native_anonymous_caller().await;
+async fn idpw_native_keyed_keyless_anonymous_cases() {
+    crate::tests::test_support::run_async_cases!(
+        idpw_native_keyed_writers_commit,
+        idpw_native_keyless_refuses_later_effects,
+        idpw_native_anonymous_caller,
+    );
 }

@@ -2480,6 +2480,8 @@ mod tests {
             assert!(back.groups.is_empty());
             assert!(back.egress_connector_prefix.is_none() && back.secrets_mount_pattern.is_none());
     }
+        /// ADR-0187: the call tree's write scope rides the request as its canonical text, and a request without one
+        /// stays byte-identical to what the parent sent before the feature.
         fn the_worker_request_carries_the_write_scope_when_there_is_one() {
             let bare = r#"{"root":"o:v","input_b64":"","principal":null,"required":null,"scopes":[],"roles":[],"claims":{}}"#;
             let req: WireRequest = serde_json::from_str(bare).unwrap();
@@ -2492,6 +2494,7 @@ mod tests {
             let again: WireRequest = serde_json::from_value(serde_json::to_value(&req).unwrap()).unwrap();
             assert_eq!(again.write_scope, req.write_scope, "the text survives a round trip");
     }
+        /// The parent fills the member from the scope the invoke on this thread carries, beside the actor.
         fn the_parent_fills_the_wire_scope_from_the_invoke_it_is_running() {
             let dir = tempfile::tempdir().unwrap();
             let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
@@ -2505,6 +2508,8 @@ mod tests {
             assert_eq!(crate::write_scope::with_invoke_write_scope(Some(none), || wire(&pe)).as_deref(), Some("none"));
             assert_eq!(wire(&pe), None, "the scope does not outlive the invoke");
     }
+        /// The parent's resolved connector prefix and secrets mount pattern are what a worker adopts: its own
+        /// environment holds neither setting, so what it derived there must be replaced, not merged.
         fn a_worker_adopts_the_parents_resolved_prefix_and_mount_pattern() {
             let tmp = tempfile::tempdir().unwrap();
             let store = Arc::new(FsStore::open(tmp.path()).unwrap());
@@ -2523,10 +2528,12 @@ mod tests {
             worker.adopt_worker_hand_over(None, None);
             assert_eq!(worker.worker_hand_over(), (None, None), "an absent hand-over clears what the worker derived");
     }
-        wire_request_round_trips_full_principal_incl_groups();
-        the_worker_request_carries_the_write_scope_when_there_is_one();
-        the_parent_fills_the_wire_scope_from_the_invoke_it_is_running();
-        a_worker_adopts_the_parents_resolved_prefix_and_mount_pattern();
+        crate::tests::test_support::run_cases!(
+            wire_request_round_trips_full_principal_incl_groups,
+            the_worker_request_carries_the_write_scope_when_there_is_one,
+            the_parent_fills_the_wire_scope_from_the_invoke_it_is_running,
+            a_worker_adopts_the_parents_resolved_prefix_and_mount_pattern,
+        );
     }
 
     fn demo_bytes() -> Option<Vec<u8>> {
@@ -2614,6 +2621,11 @@ mod tests {
 
     #[test]
     fn wire_outcome_tag_unknown_cases() {
+        /// `WireOutcomeTag` is `WireResponse.outcome`'s serde enum — a tag this
+        /// binary never sends (an old/foreign binary's, or plain corruption)
+        /// must decode successfully to `Unknown` rather than fail the whole
+        /// `WireResponse` decode, and `Unknown` must map onto the SAME
+        /// `WorkerFailed` fallback an absent tag gets.
         fn wire_outcome_tag_unknown_string_decodes_to_the_fallback() {
             let json = r#"{"ok":false,"output_b64":null,"status":500,"code":"internal",
                 "detail":"d","outcome":"a-tag-this-binary-never-sends"}"#;
@@ -2684,6 +2696,7 @@ mod tests {
                 assert!(again.get(member).is_none(), "the worker request must not carry `{member}`: {again}");
             }
     }
+        /// ADR-0180 D5: a booted isolating host whose executor cannot serve artifacts refuses, and one that can does not.
         fn a_booted_host_without_an_artifact_server_refuses() {
             let dir = tempfile::tempdir().unwrap();
             let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
@@ -2700,6 +2713,8 @@ mod tests {
             inner.set_compile_scheduler(crate::compile_cache::sched::Scheduler::new(1, 60));
             ProcessExecutor::for_boot(inner, Some(dir.path().to_str().unwrap().to_string())).expect("control: a compile cache and child serve artifacts");
     }
+        /// ADR-0168 D7: the worker's loaded-component bound rides the request, and a payload without the field
+        /// means the default, never 0 (a 0 would make a worker keep nothing).
         fn the_worker_request_carries_the_loaded_component_bound() {
             let json = r#"{"root":"o:v","input_b64":"","principal":null,"required":null,"scopes":[],"roles":[],"claims":{},
                 "loaded_components_max_bytes":123456789}"#;
@@ -2712,14 +2727,17 @@ mod tests {
             let v = serde_json::to_value(serde_json::from_str::<WireRequest>(bare).unwrap()).unwrap();
             assert_eq!(v[LOADED_BOUND_WIRE], LOADED_BOUND_DEFAULT, "no field means 512 MiB, not 0: {v}");
     }
-        wire_outcome_tag_unknown_string_decodes_to_the_fallback();
-        the_wire_request_has_no_compile_cache_member();
-        a_booted_host_without_an_artifact_server_refuses();
-        the_worker_request_carries_the_loaded_component_bound();
+        crate::tests::test_support::run_cases!(
+            wire_outcome_tag_unknown_string_decodes_to_the_fallback,
+            the_wire_request_has_no_compile_cache_member,
+            a_booted_host_without_an_artifact_server_refuses,
+            the_worker_request_carries_the_loaded_component_bound,
+        );
     }
 
     #[test]
     fn the_parent_fills_the_cases() {
+        /// The parent fills the wire field from its own resolved bound, not the default.
         fn the_parent_fills_the_wire_bound_from_its_resolved_bound() {
             let dir = tempfile::tempdir().unwrap();
             let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
@@ -2729,6 +2747,7 @@ mod tests {
             let v = serde_json::to_value(&req).unwrap();
             assert_eq!(v[LOADED_BOUND_WIRE], 123_456_789, "the request a worker is handed carries the parent's bound: {v}");
     }
+        /// The worker reads its bound from the request only: a parent that holds the variable does not hand it over.
         fn the_spawned_worker_environment_does_not_contain_the_loaded_component_variable() {
             // Both parents (`data_dir: None` is the PostgreSQL one), each with an allowlisted control that must pass.
             for postgres_parent in [false, true] {
@@ -2745,6 +2764,9 @@ mod tests {
                 assert!(var.is_none(), "postgres_parent={postgres_parent}: the worker command hands the variable over: {var:?}");
             }
     }
+        /// ADR-0168 D7: the isolation parent runs data-plane hook trees and loads them through its bounded cache under
+        /// the writer's key, but never warms its cache with a deploy (it runs an upload only when a write fires it).
+        /// Runs on every store `backends()` offers, PostgreSQL included when `RESTACT_DATABASE_URL` is set.
         fn x2_the_parents_cache_holds_a_hook_only_after_a_write_fires_it_under_the_writers_key() {
             use crate::tests::compile_deploy_tests::wat_unique;
             use crate::wasm_exec::loaded_cache_tests::{charge_of, probe};
@@ -2794,6 +2816,9 @@ mod tests {
                 }
             }
     }
+        /// restact#386: the base64 key the parent builds for each worker request is a secret, so it is held in
+        /// `Zeroizing` and wiped when the request drops. Pinned on the type: this stops compiling if the field goes
+        /// back to a plain `String`.
         fn the_worker_wire_key_is_held_in_a_zeroizing_string() {
             fn takes_zeroizing(_: &Option<zeroize::Zeroizing<String>>) {}
             let json = r#"{"root":"o:v","input_b64":"","principal":null,"required":null,
@@ -2803,10 +2828,12 @@ mod tests {
             takes_zeroizing(&req.artifact_key_b64);
             assert_eq!(req.artifact_key_b64.as_ref().map(|k| k.as_str()), Some("a2V5LWJ5dGVz"));
     }
-        the_parent_fills_the_wire_bound_from_its_resolved_bound();
-        the_spawned_worker_environment_does_not_contain_the_loaded_component_variable();
-        x2_the_parents_cache_holds_a_hook_only_after_a_write_fires_it_under_the_writers_key();
-        the_worker_wire_key_is_held_in_a_zeroizing_string();
+        crate::tests::test_support::run_cases!(
+            the_parent_fills_the_wire_bound_from_its_resolved_bound,
+            the_spawned_worker_environment_does_not_contain_the_loaded_component_variable,
+            x2_the_parents_cache_holds_a_hook_only_after_a_write_fires_it_under_the_writers_key,
+            the_worker_wire_key_is_held_in_a_zeroizing_string,
+        );
     }
 
     // ---- the worker's store is the PARENT's decision -----------------------------------
@@ -2863,6 +2890,8 @@ mod tests {
             let kf = cmd.get_envs().find(|(k, _)| *k == "RESTACT_COMPILE_CACHE_KEY_FILE");
             assert!(kf.is_none_or(|(_, v)| v.is_none()), "RESTACT_COMPILE_CACHE_KEY_FILE must not be set for the worker");
     }
+        /// restact#478: the worker is re-exec'd with NO argv (the CLI parse must stay a no-op for
+        /// it; any argument would be a usage error exit 2 in the worker). Pins that contract.
         fn the_worker_is_spawned_with_no_arguments() {
             let dir = tempfile::tempdir().unwrap();
             let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
@@ -2931,10 +2960,12 @@ mod tests {
             let s = probe.compile_cache_stats();
             assert_eq!((s.hits, s.rejected), (1, 0), "the rewrite is sealed under the cache key");
     }
-        the_spawned_worker_environment_carries_no_key_material();
-        the_worker_is_spawned_with_no_arguments();
-        a_postgres_parents_worker_is_handed_no_data_dir();
-        a_workers_invoke_leaves_a_good_entry_alone_and_the_parent_replaces_a_tampered_one();
+        crate::tests::test_support::run_cases!(
+            the_spawned_worker_environment_carries_no_key_material,
+            the_worker_is_spawned_with_no_arguments,
+            a_postgres_parents_worker_is_handed_no_data_dir,
+            a_workers_invoke_leaves_a_good_entry_alone_and_the_parent_replaces_a_tampered_one,
+        );
     }
 
     #[test]
@@ -2997,10 +3028,12 @@ mod tests {
                 other => unreachable!("expected Remote, got {other:?}"),
             }
     }
-        an_entry_planted_without_the_key_is_replaced_by_the_parent_for_a_worker();
-        identity_key_travels_only_while_pairwise();
-        b64_round_trips_and_unb64_tolerates_garbage();
-        host_err_is_a_500_remote();
+        crate::tests::test_support::run_cases!(
+            an_entry_planted_without_the_key_is_replaced_by_the_parent_for_a_worker,
+            identity_key_travels_only_while_pairwise,
+            b64_round_trips_and_unb64_tolerates_garbage,
+            host_err_is_a_500_remote,
+        );
     }
 
     /// Build a process executor over a durable temp store. Returns `None` (skip)
@@ -3252,6 +3285,8 @@ mod tests {
             assert!(matches!(pe.remove("pe:op"), Some(Ok(()))));
             assert!(pe.remove("pe:op").is_none());
     }
+        /// The worker refuses a verb whose required feature the parent does not advertise, exactly as
+        /// the parent would: the set rides the wire request.
         fn worker_refuses_a_verb_requiring_an_unadvertised_feature() {
             let Some((pe, _dir)) = process_executor_with_host() else {
                 crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "restactd binary");
@@ -3271,6 +3306,8 @@ mod tests {
             let r = pe.invoke("pe:req", Some(VerbKind::Action), &who, Vec::new());
             assert!(!format!("{r:?}").contains("unsupported-feature"), "{r:?}");
     }
+        /// An executor nobody told about confinement hands its workers no decision, and a worker refuses that rather
+        /// than run unconfined.
         fn a_worker_of_an_executor_without_a_confinement_decision_refuses() {
             let Some(demo) = demo_bytes() else {
                 crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
@@ -3345,10 +3382,12 @@ mod tests {
                 "got {err:?}"
             );
     }
-        management_and_data_planes_delegate_to_inner();
-        worker_refuses_a_verb_requiring_an_unadvertised_feature();
-        a_worker_of_an_executor_without_a_confinement_decision_refuses();
-        worker_invocation_round_trips_through_real_host_binary();
+        crate::tests::test_support::run_cases!(
+            management_and_data_planes_delegate_to_inner,
+            worker_refuses_a_verb_requiring_an_unadvertised_feature,
+            a_worker_of_an_executor_without_a_confinement_decision_refuses,
+            worker_invocation_round_trips_through_real_host_binary,
+        );
     }
 
     /// [`http_tests.rs`'s `require_js_or_skip`], duplicated here rather than
@@ -3444,6 +3483,10 @@ mod tests {
 
     #[test]
     fn a_workers_verb_not_cases() {
+        /// restactd#737 D7: under process isolation the worker's `Remote { 404, "verb-not-deployed" }` is
+        /// taken only when the parent's own registry also resolves nothing for the route. A route the
+        /// parent still holds but the worker could not find (a call racing a deploy or a delete) gets the
+        /// fail-closed `not-found`: the parent never takes a worker's word over its own registry.
         fn a_workers_verb_not_deployed_is_accepted_only_when_the_parents_registry_agrees() {
             let Some(demo) = demo_bytes() else {
                 crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
@@ -3481,6 +3524,9 @@ mod tests {
                 "the parent still resolves the route, so the worker's verb-not-deployed becomes not-found: {err:?}"
             );
     }
+        /// A worker whose wasm deadline has already passed starts no frame: the response is a
+        /// timeout (504) that consumed no fuel. Drives the real worker binary behind a proxy that overrides the
+        /// request's deadline, so it pins the call site in `invoke_core`, not only the deadline helper.
         fn a_worker_past_its_wasm_deadline_runs_nothing_and_answers_504_with_no_fuel() {
             let Some(demo) = demo_bytes() else {
                 crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
@@ -3506,6 +3552,11 @@ mod tests {
             assert_eq!(late.status, Some(504), "{:?}", late.detail);
             assert_eq!(late.consumed_fuel, 0, "no frame started, so no fuel was spent");
     }
+        /// ADR-0108 D7, process backend: the `readers:<path>` execute gate
+        /// is enforced INSIDE the worker subprocess, against the shared durable store,
+        /// and is live across invocations (each invoke is a fresh worker that reads
+        /// the CURRENT object state). Mirrors the wasmtime-backend http tests; the
+        /// black-box twin is the conformance suite's `AUTHZ/READERS-*` cases.
         fn readers_execute_gate_is_enforced_in_the_worker_live_and_fails_closed() {
             let demo = match demo_bytes() {
                 Some(b) => b,
@@ -3561,6 +3612,30 @@ mod tests {
             assert!(is_403(&err), "absent object fails closed in the worker, got {err:?}");
             assert!(run(&alice).is_ok(), "the `owner` matcher still admits the verb owner");
     }
+        /// ADR-0095 D7, from a REAL guest under process isolation: the
+        /// gap `llm.rs`'s own module doc named — "nothing yet proves
+        /// `effective.llm`/`granted_llm` reaches `llm::Host::complete` from a real
+        /// wasm guest invocation" — closed here for the js-runner path AND the D7
+        /// isolation refusal specifically, through the REAL subprocess re-exec
+        /// (`RESTACT_WORKER=1`), not the pure `llm_refusal` predicate test
+        /// (`wasm_exec.rs`'s `llm_seam_tests`). The connector is real and points
+        /// at a live loopback listener — a canary.
+        ///
+        /// What actually proves the regression can be caught is the error-code
+        /// assertion below (`typed-call-unavailable-under-isolation`), now that
+        /// [`host_binary`] rebuilds the worker binary before every run (fix
+        /// round 1/I-3) — that is what the review's M3 mutation (disabling the
+        /// D7 arm in `wasm_exec.rs`) actually kills. The `canary.hit_count() ==
+        /// 0` assertion is honest DECORATION, not a second independent proof
+        /// (fix round 1/m-4): a `build_worker_executor`'d worker never has an
+        /// egress config or secrets backend wired AT ALL (that wiring happens
+        /// only in the parent's `serve()`), so nothing could reach this canary
+        /// even if the D7 check were bypassed entirely — confirmed by the same
+        /// M3 mutation, which left `hit_count()` at 0 while the primary
+        /// assertion above failed. Making this negative load-bearing would need
+        /// the worker to have a REAL egress config for the test's duration — a
+        /// structural capability the worker deliberately does not have in
+        /// production, not something to fake in for one test.
         fn llm_complete_refuses_under_process_isolation_from_a_real_js_guest() {
             let js_runner = match js_runner_bytes() {
                 Some(b) => b,
@@ -3675,14 +3750,28 @@ mod tests {
                 "no ledger row"
             );
     }
-        a_workers_verb_not_deployed_is_accepted_only_when_the_parents_registry_agrees();
-        a_worker_past_its_wasm_deadline_runs_nothing_and_answers_504_with_no_fuel();
-        readers_execute_gate_is_enforced_in_the_worker_live_and_fails_closed();
-        llm_complete_refuses_under_process_isolation_from_a_real_js_guest();
+        crate::tests::test_support::run_cases!(
+            a_workers_verb_not_deployed_is_accepted_only_when_the_parents_registry_agrees,
+            a_worker_past_its_wasm_deadline_runs_nothing_and_answers_504_with_no_fuel,
+            readers_execute_gate_is_enforced_in_the_worker_live_and_fails_closed,
+            llm_complete_refuses_under_process_isolation_from_a_real_js_guest,
+        );
     }
 
     #[test]
     fn reaping_a_worker_retires_cases() {
+        /// ADR-0077 amendment 2, through the REAL subprocess path: reaping a worker
+        /// must retire the parent's cached parse of the shared object index, because a
+        /// worker opens its own `FsStore` over the same data dir and may have written
+        /// it (review OPS-1 — the freshness requirement the companion cache was
+        /// declined on the first time).
+        ///
+        /// Observed by the parse COUNT rather than by a worker that writes: it isolates
+        /// exactly the link this test owns — that `run_in_worker` reaches
+        /// `Store::note_foreign_write` when a real spawned process exits. That the
+        /// invalidation then restores freshness is pinned at the store layer
+        /// (`fsstore_index_cache_yields_to_a_reaped_workers_write`), and end to end over
+        /// HTTP by `scripts/native-test.sh`'s process-isolation matrix.
         fn reaping_a_worker_retires_the_parents_cached_object_index() {
             let demo = match demo_bytes() {
                 Some(b) => b,
@@ -3751,6 +3840,10 @@ mod tests {
                 .expect_err("deadline");
             assert!(matches!(err, InvokeError::Timeout), "got {err:?}");
     }
+        /// #722 E5: a worker killed at the deadline after a set-bytes reports nothing, yet the bytes it
+        /// wrote through are reclaimed, because the parent releases the worker's pins after reaping it.
+        /// A watcher confirms the worker really wrote before it was killed, so the absence afterwards
+        /// is a reclaim and not a kill that came too early.
         fn a_killed_workers_unreferenced_blob_is_reclaimed() {
             let probe = {
                 let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -3816,9 +3909,11 @@ mod tests {
             assert!(!file.exists(), "the parent's release after the reap reclaimed the killed worker's blob");
             assert!(store.blob_unbounded(&sha).unwrap().is_none(), "and the store agrees");
     }
-        reaping_a_worker_retires_the_parents_cached_object_index();
-        worker_that_outlives_the_deadline_is_killed_as_timeout();
-        a_killed_workers_unreferenced_blob_is_reclaimed();
+        crate::tests::test_support::run_cases!(
+            reaping_a_worker_retires_the_parents_cached_object_index,
+            worker_that_outlives_the_deadline_is_killed_as_timeout,
+            a_killed_workers_unreferenced_blob_is_reclaimed,
+        );
     }
 
     /// A worker killed mid-write leaves a blob temp file named for its pid. The parent's reap removes it.
@@ -4073,10 +4168,12 @@ mod tests {
                 workers[0].fields
             );
     }
-        worker_wasi_sleep_forever_ends_at_the_verb_wall_limit_not_the_worker_timeout();
-        worker_span_records_ok_exit_class();
-        worker_span_records_timeout_exit_class();
-        worker_span_records_decode_failed_exit_class();
+        crate::tests::test_support::run_cases!(
+            worker_wasi_sleep_forever_ends_at_the_verb_wall_limit_not_the_worker_timeout,
+            worker_span_records_ok_exit_class,
+            worker_span_records_timeout_exit_class,
+            worker_span_records_decode_failed_exit_class,
+        );
     }
 
     // ═════════════════════════════════════════════════════════════════════
@@ -4111,6 +4208,16 @@ mod tests {
 
     #[test]
     fn worker_span_records_decode_cases() {
+        /// `/bin/echo` ignores stdin and exits near-instantly, so a request
+        /// large enough to overflow the pipe's 64 KiB buffer makes the parent's
+        /// `stdin.write_all` fail with EPIPE DETERMINISTICALLY — no timing race,
+        /// unlike the small requests the sibling tests above/below send (whose
+        /// EPIPE depends on whether the child has already exited by the time
+        /// the parent writes, which is why those were found flaky under load).
+        /// A child that spawned successfully and then exited/closed its pipe
+        /// before or during the write is NOT a spawn failure; it must still be
+        /// classified from what it actually did — here, `decode-failed` (echo's
+        /// stdout is not a `WireResponse`).
         fn worker_span_records_decode_failed_exit_class_when_stdin_write_epipes_after_a_large_input() {
             if !std::path::Path::new("/bin/echo").exists() {
                 eprintln!("  (skip) /bin/echo unavailable on this machine");
@@ -4147,6 +4254,20 @@ mod tests {
                 workers[0].fields
             );
     }
+        /// D4's `restact.worker.exit` closed enum gains `spawn-failed`, reserved
+        /// for `Command::spawn`/stdout-take/`wait`/reader-panic failures — a
+        /// process that never ran, or one whose plumbing broke before it could
+        /// produce ANY output — distinct from `decode-failed`, which means a
+        /// process exited cleanly but its stdout was not valid `WireResponse`
+        /// JSON (`worker_span_records_decode_failed_exit_class` above, via
+        /// `/bin/echo`). A stdin-write failure is NOT in `spawn-failed`'s list:
+        /// by the time a write to the child can fail, it has already spawned,
+        /// so it falls through to the wait/drain/decode path and is classified
+        /// from what it actually did instead. `set_exe` at a nonexistent path
+        /// makes `cmd.spawn()` itself fail (ENOENT) — today that arm (this file,
+        /// the `Err(e) => return (…, WorkerExit::DecodeFailed)` right after
+        /// `cmd.spawn()`) is misclassified as `decode-failed` too. RED until the
+        /// enum and that arm are split.
         fn worker_span_records_spawn_failed_exit_class_when_the_worker_binary_does_not_exist() {
             let dir = tempfile::tempdir().unwrap();
             let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
@@ -4218,6 +4339,8 @@ mod tests {
                 workers[0].fields
             );
     }
+        /// Fix round 2 (Minor 2, G10): the isolated site labels a delegated request's
+        /// invoke span `delegated` (and an ordinary one by its principal's shape).
         fn the_isolated_invoke_span_of_a_delegated_request_is_labelled_delegated() {
             let Some(js_runner) = js_runner_bytes() else {
                 crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js-runner.wasm");
@@ -4247,10 +4370,12 @@ mod tests {
             assert_eq!(kind(false).as_deref(), Some("anonymous"), "control");
             assert_eq!(kind(true).as_deref(), Some("delegated"));
     }
-        worker_span_records_decode_failed_exit_class_when_stdin_write_epipes_after_a_large_input();
-        worker_span_records_spawn_failed_exit_class_when_the_worker_binary_does_not_exist();
-        worker_span_records_killed_exit_class_when_the_child_dies_by_signal();
-        the_isolated_invoke_span_of_a_delegated_request_is_labelled_delegated();
+        crate::tests::test_support::run_cases!(
+            worker_span_records_decode_failed_exit_class_when_stdin_write_epipes_after_a_large_input,
+            worker_span_records_spawn_failed_exit_class_when_the_worker_binary_does_not_exist,
+            worker_span_records_killed_exit_class_when_the_child_dies_by_signal,
+            the_isolated_invoke_span_of_a_delegated_request_is_labelled_delegated,
+        );
     }
 
     /// There was no `RESTACT_ISOLATION=process` test at the HTTP seam (i.e.
@@ -4301,6 +4426,10 @@ mod tests {
 
     #[test]
     fn i4_worker_span_is_cases() {
+        /// I4: `restact.worker` (created inside `run_in_worker`, called from
+        /// `ProcessExecutor::invoke` while the `restact.invoke` span built above
+        /// it is entered) must be a CHILD of that `restact.invoke` span — a span
+        /// id comparison, not just a name match.
         fn i4_worker_span_is_a_child_of_the_invoke_span_under_process_isolation() {
             let js_runner = match js_runner_bytes() {
                 Some(b) => b,
@@ -4343,6 +4472,16 @@ mod tests {
                 workers[0].parent
             );
     }
+        /// The verb-arm `restact.policy` pre-check (D4's documented parent of
+        /// the root `restact.invoke` — see `WasmtimeExecutor::invoke`,
+        /// `wasm_exec.rs:2742-2759`, the execute-policy re-evaluation entered
+        /// just long enough for `invoke_span` to pick it up as parent) must
+        /// exist under process isolation too, not only in the in-process
+        /// backend — `ProcessExecutor::invoke` (this file, just above) mints its
+        /// OWN `restact.policy` span for the same reason, so under
+        /// `RESTACT_ISOLATION=process` (the ADR's own tree diagram is explicitly
+        /// captioned "under process isolation") the documented parent is
+        /// present too.
         fn i4_policy_span_wraps_the_invoke_span_under_process_isolation_too() {
             let js_runner = match js_runner_bytes() {
                 Some(b) => b,
@@ -4391,6 +4530,11 @@ mod tests {
                 invokes[0].parent
             );
     }
+        /// The pin above covers ALLOW only for the process-isolation verb-arm
+        /// `restact.policy` span — cheap to also pin DENY. An owner-only verb,
+        /// invoked by a non-owner, must still mint
+        /// exactly one `restact.policy{decision=deny}` span under process
+        /// isolation, mirroring the in-process backend's verb-arm gate.
         fn i4_policy_span_records_deny_for_an_execute_refusal_under_process_isolation() {
             let js_runner = match js_runner_bytes() {
                 Some(b) => b,
@@ -4444,6 +4588,13 @@ mod tests {
                 policies[0].fields
             );
     }
+        /// B1: an uncaught script-level `throw` (no host-capability tag) reaches
+        /// the parent as `Remote{code:"script-error",..}` (the js-runner's own
+        /// `run()` — `examples/js-runner/src/lib.rs` — maps a bare guest throw to
+        /// `"script-error"`, distinct from a propagated host-capability code).
+        /// Expected: `restact.invoke.outcome == "verb-error"`, matching the
+        /// in-process path's `InvokeError::Guest{..} => "verb-error"` arm. RED
+        /// today: `invoke_outcome` reports `"worker-failed"` for every `Remote`.
         fn b1_invoke_outcome_is_verb_error_for_a_guest_exception_under_process_isolation() {
             let js_runner = match js_runner_bytes() {
                 Some(b) => b,
@@ -4484,14 +4635,24 @@ mod tests {
                 invokes[0].fields
             );
     }
-        i4_worker_span_is_a_child_of_the_invoke_span_under_process_isolation();
-        i4_policy_span_wraps_the_invoke_span_under_process_isolation_too();
-        i4_policy_span_records_deny_for_an_execute_refusal_under_process_isolation();
-        b1_invoke_outcome_is_verb_error_for_a_guest_exception_under_process_isolation();
+        crate::tests::test_support::run_cases!(
+            i4_worker_span_is_a_child_of_the_invoke_span_under_process_isolation,
+            i4_policy_span_wraps_the_invoke_span_under_process_isolation_too,
+            i4_policy_span_records_deny_for_an_execute_refusal_under_process_isolation,
+            b1_invoke_outcome_is_verb_error_for_a_guest_exception_under_process_isolation,
+        );
     }
 
     #[test]
     fn b1_invoke_outcome_cases() {
+        /// B1: a verb whose `execute` policy admits only its owner, invoked by a
+        /// different named principal, produces `InvokeError::Forbidden` inside
+        /// the worker (`wasm_exec.rs`'s execute-policy gate runs in-process
+        /// inside the child under process isolation, same as any other
+        /// invocation), which `invoke_error_parts` maps to `code:"forbidden"`.
+        /// Expected: `restact.invoke.outcome == "policy-denied"`, matching the
+        /// in-process path's `InvokeError::Forbidden(_) => "policy-denied"` arm.
+        /// RED today for the same reason as the guest-exception pin above.
         fn b1_invoke_outcome_is_policy_denied_for_an_execute_refusal_under_process_isolation() {
             let js_runner = match js_runner_bytes() {
                 Some(b) => b,
@@ -4539,6 +4700,13 @@ mod tests {
                 invokes[0].fields
             );
     }
+        /// B1: a busy loop (`while(true){}`) exhausts the worker's wasmtime fuel
+        /// (`wasmtime::Trap::OutOfFuel` → `InvokeError::OutOfFuel` →
+        /// `code:"cpu-budget"`, the same mapping `spans_tests.rs`'s in-process
+        /// `invoke_outcome_is_fuel_exhausted_on_a_busy_loop` pins). Expected:
+        /// `restact.invoke.outcome == "fuel-exhausted"`, matching the in-process
+        /// path's `OutOfFuel | BudgetExhausted | Quota(_) => "fuel-exhausted"`
+        /// arm. RED today for the same reason as the two pins above.
         fn b1_invoke_outcome_is_fuel_exhausted_on_a_busy_loop_under_process_isolation() {
             let js_runner = match js_runner_bytes() {
                 Some(b) => b,
@@ -4579,6 +4747,15 @@ mod tests {
                 invokes[0].fields
             );
     }
+        /// B1 (confirming pin, not a defect): a genuine HOST-ERROR class remote
+        /// failure (`code:"internal"`, produced here by swapping the worker
+        /// exe to `/bin/echo` AFTER a real deploy — `verb_info` still resolves
+        /// locally so the invoke stays spanned, but the spawned "worker" emits
+        /// unparseable stdout) is the one class `"worker-failed"` legitimately
+        /// covers, both before and after B1's fix. This stays green throughout —
+        /// it exists so a future change that widens `worker-failed` to swallow
+        /// another class again is caught here, not just by the three red pins
+        /// above going green.
         fn b1_invoke_outcome_stays_worker_failed_for_a_genuine_host_error() {
             let js_runner = match js_runner_bytes() {
                 Some(b) => b,
@@ -4629,13 +4806,30 @@ mod tests {
                 invokes[0].fields
             );
     }
-        b1_invoke_outcome_is_policy_denied_for_an_execute_refusal_under_process_isolation();
-        b1_invoke_outcome_is_fuel_exhausted_on_a_busy_loop_under_process_isolation();
-        b1_invoke_outcome_stays_worker_failed_for_a_genuine_host_error();
+        crate::tests::test_support::run_cases!(
+            b1_invoke_outcome_is_policy_denied_for_an_execute_refusal_under_process_isolation,
+            b1_invoke_outcome_is_fuel_exhausted_on_a_busy_loop_under_process_isolation,
+            b1_invoke_outcome_stays_worker_failed_for_a_genuine_host_error,
+        );
     }
 
     #[test]
     fn b1_guest_forged_forbidden_cases() {
+        /// The four `b1_invoke_outcome_*` pins above only
+        /// exercise a NATIVE class or a plain script-error; none of them can
+        /// distinguish "classify natively, on the fully-typed error, before it
+        /// is flattened to `code`" (B-1's real fix) from "re-derive from the
+        /// FLATTENED `code` string" (B-1's original hole) for a code REUSED by
+        /// both a real refusal and a guest forgery — `b1_invoke_outcome_is_
+        /// policy_denied_for_an_execute_refusal_under_process_isolation` above
+        /// cannot: a GENUINE forbidden also flattens to `code:"forbidden"`, so
+        /// re-deriving from `code` gives the SAME (correct) answer for it too.
+        /// This drives a GUEST that throws the exact tagged shape a real
+        /// host-capability error carries (`\u{1}restact-host-error\u{1}<code>
+        /// \u{1}<message>`, see `examples/js-runner/src/lib.rs`'s `HOST_ERR_TAG`/
+        /// `host_error_from`) WITHOUT calling anything that could produce a real
+        /// one — a guest forgery of a RESERVED code — and asserts the recorded
+        /// outcome is `verb-error`, never `policy-denied`.
         fn b1_guest_forged_forbidden_code_still_classifies_verb_error_under_process_isolation() {
             let js_runner = match js_runner_bytes() {
                 Some(b) => b,
@@ -4683,6 +4877,20 @@ mod tests {
                 invokes[0].fields
             );
     }
+        /// A worker that produced a DECODABLE `WireResponse` — it spoke the wire
+        /// protocol, unlike the decode-failure/spawn-failure/timeout paths
+        /// above, all of which never reach a worker able to classify anything —
+        /// but sent no recognized `outcome` tag is NOT given a second chance to
+        /// steer the outcome via `code`. Ruling: such a response is itself a
+        /// worker failure, classified `worker-failed` REGARDLESS of `code` —
+        /// covering both a value the old per-code fallback would have mapped to
+        /// `policy-denied` (`"forbidden"`) and one it would have mapped to
+        /// `fuel-exhausted` (`"quota"`), the two codes found exploitable under
+        /// that design (a guest could choose either string for its OWN failure
+        /// and land on a more favorable classification). Mutation: revert
+        /// `run_in_worker_inner`'s no-tag arm to fall back to `code`/`detail`
+        /// (i.e. `None` instead of `Some(WorkerFailed)`) → RED (both codes land
+        /// back on the retired per-code bucket).
         fn b1_no_wire_tag_classifies_worker_failed_regardless_of_code() {
             let demo = match demo_bytes() {
                 Some(b) => b,
@@ -4747,8 +4955,10 @@ mod tests {
                 );
             }
     }
-        b1_guest_forged_forbidden_code_still_classifies_verb_error_under_process_isolation();
-        b1_no_wire_tag_classifies_worker_failed_regardless_of_code();
+        crate::tests::test_support::run_cases!(
+            b1_guest_forged_forbidden_code_still_classifies_verb_error_under_process_isolation,
+            b1_no_wire_tag_classifies_worker_failed_regardless_of_code,
+        );
     }
     /// The parent decodes a NON-EMPTY `hook_usage` from the worker's reply and debits each entry
     /// to its registrant's ledger; an entry naming anyone who is not a deployed hook's registrant
@@ -4936,6 +5146,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_parent_drops_a_cases() {
+        /// The parent does not rely on the worker having checked the per-event cap: an over-cap event in a
+        /// reply is dropped with a warn line and never forwarded; a within-cap event in the same reply is.
         fn the_parent_drops_a_worker_event_over_the_data_cap_and_logs_it() {
             use tracing_subscriber::layer::SubscriberExt as _;
             let big = format!(r#"{{"p":"{}"}}"#, "o".repeat(70 * 1024));
@@ -4967,6 +5179,8 @@ mod tests {
             assert!(replay_names(&pe, &long).is_empty());
             assert_eq!(replay_names(&pe, "wk/short"), vec!["fine"]);
     }
+        /// A topic deleted while the worker ran loses the worker's events on it, lifecycle and verb alike; a topic
+        /// that was not deleted keeps its events, and one warn line gives the count.
         fn the_republish_drops_a_workers_events_on_a_topic_deleted_during_the_run() {
             use tracing_subscriber::layer::SubscriberExt as _;
             let reply = events_reply(serde_json::json!([
@@ -4996,6 +5210,8 @@ mod tests {
             assert_eq!(warned.len(), 1, "one warn line gives the number of events dropped (2) for the deleted topic: {warned:?}");
             assert!(!warned[0].contains("EARLIER-INCARNATION"), "the line carries no event data: {warned:?}");
     }
+        /// The mark is taken when the worker spawns: a topic deleted before then is an earlier incarnation the
+        /// worker already saw, so its events are kept. The same events on a topic deleted during the run are not.
         fn the_republish_keeps_events_on_a_topic_deleted_before_the_worker_spawned() {
             let reply = events_reply(serde_json::json!([
                 ["wk/old", "note", "{}", true],
@@ -5007,10 +5223,12 @@ mod tests {
             assert_eq!(replay_names(&pe, "wk/old"), vec!["onDelete", "note"], "a delete before the spawn does not drop the worker's events");
             assert_eq!(replay_names(&pe, "wk/mid"), vec!["onDelete"], "control: a delete during the run does");
     }
-        the_parent_drops_a_worker_event_over_the_data_cap_and_logs_it();
-        the_parent_drops_a_worker_event_on_a_topic_over_the_length_cap();
-        the_republish_drops_a_workers_events_on_a_topic_deleted_during_the_run();
-        the_republish_keeps_events_on_a_topic_deleted_before_the_worker_spawned();
+        crate::tests::test_support::run_cases!(
+            the_parent_drops_a_worker_event_over_the_data_cap_and_logs_it,
+            the_parent_drops_a_worker_event_on_a_topic_over_the_length_cap,
+            the_republish_drops_a_workers_events_on_a_topic_deleted_during_the_run,
+            the_republish_keeps_events_on_a_topic_deleted_before_the_worker_spawned,
+        );
     }
 
     // ---- ADR-0158 D8: the republish drops events on a topic whose authorization floor moved during the run ----
@@ -5104,6 +5322,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_republish_cases() {
+        /// A topic whose authorization floor reaches the dispatch high-water while the worker runs loses the
+        /// worker's events on it, lifecycle and verb alike, because the parent cannot tell which were published
+        /// under the old authority. Its live subscribers get one seq-0 `gap` for the lot, nothing is retained, and
+        /// a topic whose floor did not move keeps its events and gets no gap.
+        /// Kills: a republish that ignores the floor (both events reach the subscriber); one gap per dropped
+        /// event; a gap for the untouched topic; a retained gap.
         fn the_republish_drops_a_workers_events_on_a_topic_whose_floor_moved_during_the_run() {
             let reply = events_reply(serde_json::json!([
                 ["wk/pol", "note", "{\"m\":\"PRE-CHANGE\"}", true],
@@ -5128,6 +5352,9 @@ mod tests {
             assert_eq!(replay_names(&pe, "wk/ok"), vec!["note"], "control: the topic whose floor did not move keeps its event");
             assert_eq!(drain_rx(&mut rx_ok).iter().map(|e| e.1.as_str()).collect::<Vec<_>>(), vec!["note"], "control: and its subscriber gets no gap");
     }
+        /// A floor below the dispatch high-water belongs to a change the worker had already seen when it was
+        /// dispatched, so what it publishes afterwards is republished as before and no gap is sent.
+        /// Kills: a drop on any non-zero floor.
         fn the_republish_keeps_a_workers_events_when_the_floor_is_below_the_dispatch_mark() {
             let reply = events_reply(serde_json::json!([["wk/pol", "note", "{}", true], ["wk/pol", "onChange", "{}", false]]));
             let (pe, _dir, started, go, store) = gated_stub_worker_with_store(&reply);
@@ -5140,6 +5367,11 @@ mod tests {
             let live: Vec<String> = drain_rx(&mut rx).into_iter().map(|e| e.1).collect();
             assert_eq!(live, vec!["note", "onChange"], "and the subscriber gets them with no gap: {live:?}");
     }
+        /// A real authorization change lands on the topic a run reports a `pending` mark for, while the run is
+        /// under way. Whatever the run published there may predate that change, and the parent cannot say which,
+        /// so all of it is dropped and the subscribers get one gap. The reported topic is no exception.
+        /// Kills: a republish that exempts the topics a run reports `pending` marks for (the run's events are
+        /// delivered above a mark that postdates its dispatch).
         fn the_republish_drops_events_on_its_own_pending_topic_when_a_real_mark_overwrote_it() {
             let (pe, _dir, started, go, store) = gated_stub_worker_with_store(&pending_reply());
             let bus = pe.inner.event_bus();
@@ -5164,6 +5396,10 @@ mod tests {
             assert_eq!(replay_names(&pe, "wk/ok"), vec!["note"], "control: a topic nobody marked keeps its event");
             assert_eq!(drain_rx(&mut rx_ok).len(), 1, "control: and gets no gap");
     }
+        /// The run's own commit stored `pending`. Everything the run published on that topic is dropped, its
+        /// `onChange` included, the parent dates the commit with a real mark, and the next run on the topic, which
+        /// is dispatched after that mark, keeps its events.
+        /// Kills: the exemption for a reported `pending` topic; a dating mark the next run's dispatch can equal.
         fn the_republish_drops_events_on_a_topic_the_run_itself_marked() {
             let (pe, _dir, started, go, store) = gated_stub_worker_with_store(&pending_reply());
             let bus = pe.inner.event_bus();
@@ -5187,15 +5423,20 @@ mod tests {
             let again: Vec<String> = drain_rx(&mut rx_pp).into_iter().map(|e| e.1).collect();
             assert_eq!(again, vec!["note", "onChange"], "and its subscriber gets them, with no gap: {again:?}");
     }
-        the_republish_drops_a_workers_events_on_a_topic_whose_floor_moved_during_the_run();
-        the_republish_keeps_a_workers_events_when_the_floor_is_below_the_dispatch_mark();
-        the_republish_drops_events_on_its_own_pending_topic_when_a_real_mark_overwrote_it();
-        the_republish_drops_events_on_a_topic_the_run_itself_marked();
+        crate::tests::test_support::run_cases!(
+            the_republish_drops_a_workers_events_on_a_topic_whose_floor_moved_during_the_run,
+            the_republish_keeps_a_workers_events_when_the_floor_is_below_the_dispatch_mark,
+            the_republish_drops_events_on_its_own_pending_topic_when_a_real_mark_overwrote_it,
+            the_republish_drops_events_on_a_topic_the_run_itself_marked,
+        );
     }
 
     #[cfg(unix)]
     #[test]
     fn the_republish_drops_events_cases() {
+        /// Another run's parent dates the same `pending` mark while this run is under way. The mark it stamps is
+        /// a real one above this run's dispatch, so this run's events there are dropped too.
+        /// Kills: the exemption, on the second interleaving that overwrites the reported `pending`.
         fn the_republish_drops_events_when_another_runs_parent_dated_the_pending_during_the_run() {
             let (pe, _dir, started, go, store) = gated_stub_worker_with_store(&pending_reply());
             let bus = pe.inner.event_bus();
@@ -5225,6 +5466,10 @@ mod tests {
             assert_eq!(pp, vec![(0, "gap".to_string())], "one gap for the dropped run: {pp:?}");
             assert_eq!(replay_names(&pe, "wk/ok"), vec!["note"], "control: the untouched topic keeps its event");
     }
+        /// A run publishes for the reader the topic had, then its commit hands the topic to another. Nothing it
+        /// published reaches the bus, so no tap, ring or receiver can show it to a reader who was not one then; the
+        /// subscriber who can read the topic now gets one gap.
+        /// Kills: a republish that hands the pre-commit event to `fan_out` once the commit is stored.
         fn an_isolated_runs_pre_commit_event_never_reaches_the_bus_after_its_own_commit() {
             let reply = serde_json::json!({
                 "ok": true, "output_b64": "", "consumed_fuel": 0,
@@ -5262,8 +5507,10 @@ mod tests {
             assert_eq!(replay_names(&pe, "room/x"), Vec::<String>::new(), "the topic's ring holds an event of the run");
             assert_eq!(drain_rx(&mut rx), vec![(0, "gap".to_string())], "the subscriber holds only the gap");
     }
-        the_republish_drops_events_when_another_runs_parent_dated_the_pending_during_the_run();
-        an_isolated_runs_pre_commit_event_never_reaches_the_bus_after_its_own_commit();
+        crate::tests::test_support::run_cases!(
+            the_republish_drops_events_when_another_runs_parent_dated_the_pending_during_the_run,
+            an_isolated_runs_pre_commit_event_never_reaches_the_bus_after_its_own_commit,
+        );
     }
 
     /// What a PostgreSQL republish left in the log.
@@ -5386,6 +5633,10 @@ mod tests {
     #[cfg(all(unix, feature = "postgres"))]
     #[test]
     fn pg_the_republish_drops_cases() {
+        /// On PostgreSQL a delete a PEER committed while the worker ran is not on this node's bus yet, so the
+        /// republish asks the database: the worker's events on that topic are dropped, a topic nobody deleted keeps
+        /// its events.
+        /// Kills: a republish that trusts only the local bus (the peer's delete is invisible to it).
         fn pg_the_republish_drops_events_on_a_topic_a_peer_deleted_during_the_run() {
             use std::os::unix::fs::PermissionsExt as _;
             let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) else {
@@ -5444,6 +5695,9 @@ mod tests {
             );
             assert_eq!(replay_names(&pe, &keep), vec!["note"], "control: a topic nobody deleted keeps its event");
     }
+        /// A delete a peer committed BEFORE the worker spawned is an earlier incarnation: the mark is the node's
+        /// head, so the database check does not count it and the worker's events are kept.
+        /// Kills: a mark that is 0 on a node whose listener has not drained (every old delete reads as new).
         fn pg_the_republish_keeps_events_on_a_topic_a_peer_deleted_before_the_worker_spawned() {
             use std::os::unix::fs::PermissionsExt as _;
             let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) else {
@@ -5497,6 +5751,10 @@ mod tests {
             assert!(del_names.iter().any(|n| n == "note"), "a delete before the spawn dropped the worker's events: {del_names:?}");
             assert_eq!(replay_names(&pe, &keep), vec!["note"], "control: a topic nobody deleted keeps its event");
     }
+        /// A delete that commits after the parent's deletion check and before its republish append is not seen by the
+        /// check, so one pre-delete event lands after the boundary and a subscriber of the re-created object replays it.
+        /// The test holds the log's ledger lock so the append waits behind the delete; a fix that checks and appends
+        /// under one statement or lock decides after the delete commits.
         fn pg_a_delete_between_the_republish_check_and_its_append_drops_the_event() {
             let Some(out) = republish_with_the_log_locked(true) else { return };
             assert!(
@@ -5511,20 +5769,25 @@ mod tests {
             );
             assert_eq!(out.kept_rows, vec!["note"], "control: a topic nobody deleted keeps its event");
     }
+        /// Control: the same held append with no delete behind it is only delayed, never lost or doubled.
         fn pg_a_delayed_republish_append_with_no_delete_lands_once() {
             let Some(out) = republish_with_the_log_locked(false) else { return };
             assert_eq!(out.raced_rows, vec!["note"]);
             assert_eq!(out.kept_rows, vec!["note"]);
     }
-        pg_the_republish_drops_events_on_a_topic_a_peer_deleted_during_the_run();
-        pg_the_republish_keeps_events_on_a_topic_a_peer_deleted_before_the_worker_spawned();
-        pg_a_delete_between_the_republish_check_and_its_append_drops_the_event();
-        pg_a_delayed_republish_append_with_no_delete_lands_once();
+        crate::tests::test_support::run_cases!(
+            pg_the_republish_drops_events_on_a_topic_a_peer_deleted_during_the_run,
+            pg_the_republish_keeps_events_on_a_topic_a_peer_deleted_before_the_worker_spawned,
+            pg_a_delete_between_the_republish_check_and_its_append_drops_the_event,
+            pg_a_delayed_republish_append_with_no_delete_lands_once,
+        );
     }
 
     #[cfg(unix)]
     #[test]
     fn the_parent_forwards_lifecycle_cases() {
+        /// The host's own lifecycle events in a reply are not held to the verb's caps: past a full total and
+        /// on a topic over the length cap they still reach the bus. The same events marked as a verb's are not.
         fn the_parent_forwards_lifecycle_events_past_the_verb_caps() {
             let data = format!(r#"{{"p":"{}"}}"#, "t".repeat(60 * 1024));
             let long = format!("wk/{}", "t".repeat(crate::events::MAX_TOPIC_BYTES));
@@ -5559,6 +5822,8 @@ mod tests {
             assert_eq!(replay_names(&pe, "wk/u/ok"), vec!["onChange"]);
             assert_eq!(replay_names(&pe, "wk/u/verb"), vec!["say"]);
     }
+        /// The host-built lifecycle payload carries the object path, so a long path makes the payload longer than
+        /// the data cap without being oversized: it is forwarded.
         fn an_unmarked_lifecycle_event_may_exceed_the_data_cap_by_its_topic() {
             let topic = format!("wk/{}", "t".repeat(70 * 1024));
             let data = format!(r#"{{"object":"{}"}}"#, "t".repeat(66_000));
@@ -5580,15 +5845,19 @@ mod tests {
             let n: usize = (0..30).map(|i| replay_names(&pe, &format!("wk/lt/{i}")).len()).sum();
             assert!(n > 0 && n < 30, "{n} lifecycle events forwarded");
     }
-        the_parent_forwards_lifecycle_events_past_the_verb_caps();
-        unmarked_worker_events_must_be_bounded_lifecycle_events();
-        an_unmarked_lifecycle_event_may_exceed_the_data_cap_by_its_topic();
-        unmarked_worker_events_past_the_lifecycle_total_are_dropped();
+        crate::tests::test_support::run_cases!(
+            the_parent_forwards_lifecycle_events_past_the_verb_caps,
+            unmarked_worker_events_must_be_bounded_lifecycle_events,
+            an_unmarked_lifecycle_event_may_exceed_the_data_cap_by_its_topic,
+            unmarked_worker_events_past_the_lifecycle_total_are_dropped,
+        );
     }
 
     #[cfg(unix)]
     #[test]
     fn the_parent_drops_worker_cases() {
+        /// One reply may carry at most the invocation total: past it the rest is dropped, whichever topics
+        /// the events name (so the per-topic ring cannot be what holds the line).
         fn the_parent_drops_worker_events_past_the_invocation_total() {
             let data = format!(r#"{{"p":"{}"}}"#, "t".repeat(60 * 1024));
             let events: Vec<_> = (0..80).map(|i| serde_json::json!([format!("wk/inv/{i}"), "e", data, true])).collect();
@@ -5599,6 +5868,7 @@ mod tests {
             assert!(forwarded > 0 && forwarded < 80, "{forwarded} events forwarded");
             assert!(forwarded * 60 * 1024 <= 4 * 1024 * 1024, "{forwarded} events forwarded");
     }
+        /// A reply longer than the parent will read is a failed worker, and nothing in it is recorded.
         fn a_worker_reply_past_the_stdout_limit_is_a_failed_worker_and_records_nothing() {
             let reply = serde_json::json!({
                 "ok": true, "output_b64": "", "consumed_fuel": 0,
@@ -5613,6 +5883,8 @@ mod tests {
             assert!(matches!(&err, InvokeError::Remote { code, .. } if code == "internal"), "got {err:?}");
             assert!(replay_names(&pe, "wk/lim").is_empty(), "nothing from the over-long reply is recorded");
     }
+        /// A worker that never stops writing is cut at the limit: the parent stops reading and fails the
+        /// worker, instead of waiting out the deadline holding everything the worker wrote.
         fn the_parent_stops_reading_a_worker_that_never_stops_writing() {
             let pad = "x".repeat(1024);
             // A reply frame header that claims a megabyte, then padding for as long as the pipe stays open.
@@ -5634,9 +5906,11 @@ mod tests {
             assert!(matches!(&err, InvokeError::Remote { code, .. } if code == "internal"), "got {err:?}");
             assert!(start.elapsed() < Duration::from_millis(3500), "the parent waited out the deadline: {:?}", start.elapsed());
     }
-        the_parent_drops_worker_events_past_the_invocation_total();
-        a_worker_reply_past_the_stdout_limit_is_a_failed_worker_and_records_nothing();
-        the_parent_stops_reading_a_worker_that_never_stops_writing();
+        crate::tests::test_support::run_cases!(
+            the_parent_drops_worker_events_past_the_invocation_total,
+            a_worker_reply_past_the_stdout_limit_is_a_failed_worker_and_records_nothing,
+            the_parent_stops_reading_a_worker_that_never_stops_writing,
+        );
     }
 
     #[test]
@@ -5701,6 +5975,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn an_over_limit_worker_cases() {
+        /// The metering guard for the error-code table: a worker whose reply is over the
+        /// stdout limit is charged the root verb's whole fuel limit, whatever code the refusal carries.
+        /// This goes through `invoke` and the tenant's ledger, so it pins the charge and not the name
+        /// of the code the over-limit refusal happens to use.
         fn an_over_limit_worker_reply_debits_the_verbs_whole_fuel_limit_on_the_ledger() {
             let pad = "x".repeat(8 * 1024);
             let dir = tempfile::tempdir().unwrap();
@@ -5748,6 +6026,7 @@ mod tests {
                 "an over-limit worker reply must debit the verb's whole fuel limit, or flooding is free"
             );
     }
+        /// A killed worker is charged the root limit plus the forfeits it sent before the kill.
         fn a_killed_workers_call_is_charged_its_limit_plus_the_forfeits_it_reported() {
             let mut wire = forfeit_wire(1_000_000);
             wire.extend(forfeit_wire(2_500_000));
@@ -5755,6 +6034,8 @@ mod tests {
             assert!(matches!(r, Err(InvokeError::Timeout)), "the worker is killed at its timeout: {r:?}");
             assert_eq!(charged, KILL_LIMIT + 3_500_000, "limit plus the two forfeits the worker reported");
     }
+        /// The control and the floor: a kill with no forfeit, or one that reports zero, is charged the limit exactly,
+        /// so a worker cannot lower its bill and a kill is not charged a flat extra.
         fn a_killed_worker_that_reported_no_forfeit_is_charged_exactly_its_limit() {
             for (what, wire) in [("no frame", Vec::new()), ("a zero forfeit", forfeit_wire(0))] {
                 let (r, charged) = stub_call_charge(&wire, "exec sleep 30");
@@ -5762,14 +6043,18 @@ mod tests {
                 assert_eq!(charged, KILL_LIMIT, "{what}");
             }
     }
-        an_over_limit_worker_reply_debits_the_verbs_whole_fuel_limit_on_the_ledger();
-        a_killed_workers_call_is_charged_its_limit_plus_the_forfeits_it_reported();
-        a_killed_worker_that_reported_no_forfeit_is_charged_exactly_its_limit();
+        crate::tests::test_support::run_cases!(
+            an_over_limit_worker_reply_debits_the_verbs_whole_fuel_limit_on_the_ledger,
+            a_killed_workers_call_is_charged_its_limit_plus_the_forfeits_it_reported,
+            a_killed_worker_that_reported_no_forfeit_is_charged_exactly_its_limit,
+        );
     }
 
     #[cfg(unix)]
     #[test]
     fn forfeits_a_killed_worker_cases() {
+        /// The worker's figures are untrusted: forfeits add with saturation, so no pair of them wraps the charge
+        /// back down to a small number.
         fn forfeits_a_killed_worker_reported_saturate_instead_of_wrapping() {
             let mut wire = forfeit_wire(u64::MAX);
             wire.extend(forfeit_wire(u64::MAX - 3));
@@ -5778,6 +6063,8 @@ mod tests {
             assert!(matches!(r, Err(InvokeError::Timeout)), "killed at the timeout: {r:?}");
             assert_eq!(charged, u64::MAX, "the sum saturates at the top");
     }
+        /// A worker that reports a forfeit and then answers is charged the figure its reply measured. That figure
+        /// already carries the frame's forfeit (run_tree folds it in), so adding the frame again would charge it twice.
         fn a_forfeit_before_a_normal_reply_is_not_charged_twice() {
             let reply = |fuel: u64| crate::frames::reply_frame(format!(r#"{{"ok":true,"output_b64":"","consumed_fuel":{fuel}}}"#).as_bytes());
             let mut with = forfeit_wire(4_000_000);
@@ -5789,8 +6076,10 @@ mod tests {
             assert!(r.is_ok(), "{r:?}");
             assert_eq!(control, 9_000_000, "control: the same reply with no forfeit frame");
     }
-        forfeits_a_killed_worker_reported_saturate_instead_of_wrapping();
-        a_forfeit_before_a_normal_reply_is_not_charged_twice();
+        crate::tests::test_support::run_cases!(
+            forfeits_a_killed_worker_reported_saturate_instead_of_wrapping,
+            a_forfeit_before_a_normal_reply_is_not_charged_twice,
+        );
     }
 
     #[test]
@@ -5800,6 +6089,7 @@ mod tests {
             assert!(cut.len() <= WORKER_DETAIL_MAX_BYTES && cut.len() > WORKER_DETAIL_MAX_BYTES - 2);
             assert_eq!(truncate_to("short".into(), 4096), "short");
     }
+        /// The code and detail are inside the stdout limit: a worker's largest legitimate error reply fits.
         fn the_stdout_limit_covers_a_maximal_error_reply() {
             let resp = WireResponse {
                 ok: false,
@@ -5827,9 +6117,11 @@ mod tests {
             assert!(l > 1024 * 1024 * 4 / 3 + 4 * 1024 * 1024, "{l}");
             assert!(l < 1024 * 1024 * 1024, "{l}");
     }
-        an_error_detail_is_cut_to_a_fixed_size_on_a_character_boundary();
-        the_stdout_limit_covers_a_maximal_error_reply();
-        the_stdout_limit_covers_the_output_the_events_and_an_envelope();
+        crate::tests::test_support::run_cases!(
+            an_error_detail_is_cut_to_a_fixed_size_on_a_character_boundary,
+            the_stdout_limit_covers_a_maximal_error_reply,
+            the_stdout_limit_covers_the_output_the_events_and_an_envelope,
+        );
     }
 
     /// The registrants a worker may charge come from the STORE: a hook a peer node stored, absent
@@ -6144,10 +6436,12 @@ mod tests {
                 }
             }
     }
-        n2_a_verb_sees_no_preopened_directories_in_process_and_in_a_worker();
-        n3_a_pooled_slot_is_zeroed_between_tenants_in_process_and_in_a_worker();
-        n4_instantiation_of_extended_const_globals_is_metered();
-        the_worker_command_removes_every_compile_variable();
+        crate::tests::test_support::run_cases!(
+            n2_a_verb_sees_no_preopened_directories_in_process_and_in_a_worker,
+            n3_a_pooled_slot_is_zeroed_between_tenants_in_process_and_in_a_worker,
+            n4_instantiation_of_extended_const_globals_is_metered,
+            the_worker_command_removes_every_compile_variable,
+        );
     }
 
     // ---- the worker's environment is an allowlist ------------------------------------
@@ -6302,9 +6596,11 @@ mod tests {
                 .collect();
             assert!(stray.is_empty(), "variables outside the allowlist reached the worker: {stray:?}");
     }
-        check_no_otel_spelling();
-        a_postgres_parents_worker_is_cleared_too_but_keeps_the_connection_settings();
-        the_worker_keeps_what_it_needs_and_nothing_else_is_added();
+        crate::tests::test_support::run_cases!(
+            check_no_otel_spelling,
+            a_postgres_parents_worker_is_cleared_too_but_keeps_the_connection_settings,
+            the_worker_keeps_what_it_needs_and_nothing_else_is_added,
+        );
     }
 
     // ---- the allowlist's selection, and the classification guard --------------------
@@ -6388,6 +6684,8 @@ mod tests {
             let pg = ProcessExecutor::new(inner, None).unwrap();
             assert_eq!(database_url_in(&pg.worker_command_from(vars())).as_deref(), Some("postgres://x/db"), "a PostgreSQL parent's worker takes the URL");
     }
+        /// sqlx finds the default password file through the home directory, which a worker does not hold, so the
+        /// parent hands over the path it resolved: the file the confinement plan grants.
         fn a_postgres_workers_default_passfile_is_handed_over_resolved_and_home_is_not() {
             let url = "postgres://u@db/d";
             let (file, home) = pg_worker_passfile(&[("HOME", "/x"), ("RESTACT_DATABASE_URL", url)], Some("/x"));
@@ -6422,9 +6720,11 @@ mod tests {
             let cmd = fs.worker_command_from(os(&[("HOME", "/x"), ("RESTACT_DATABASE_URL", "postgres://u@db/d")]).into_iter());
             assert!(cmd.get_envs().all(|(k, _)| k != std::ffi::OsStr::new("PGPASSFILE") && k != std::ffi::OsStr::new("HOME")));
     }
-        a_filesystem_parents_worker_does_not_inherit_the_database_url();
-        a_postgres_workers_default_passfile_is_handed_over_resolved_and_home_is_not();
-        a_filesystem_workers_environment_never_carries_a_passfile();
+        crate::tests::test_support::run_cases!(
+            a_filesystem_parents_worker_does_not_inherit_the_database_url,
+            a_postgres_workers_default_passfile_is_handed_over_resolved_and_home_is_not,
+            a_filesystem_workers_environment_never_carries_a_passfile,
+        );
     }
 
     #[test]
@@ -6597,6 +6897,9 @@ mod tests {
 
     #[test]
     fn every_documented_variable_is_cases() {
+        /// A variable added to the configuration page has to be decided: inherited, handed over by
+        /// `worker_command`, or parent-only. Otherwise a worker silently loses a setting it reads, or a secret
+        /// is one edit from reaching it.
         fn every_documented_variable_is_classified_for_the_worker_exactly_once() {
             let documented = documented_variables();
             assert!(documented.len() > 100, "the configuration page's tables were not parsed: {} names", documented.len());
@@ -6633,6 +6936,8 @@ mod tests {
                 assert!(set.iter().any(|k| k == name), "{name} is listed as handed over but worker_command does not set it: {set:?}");
             }
     }
+        /// A worker is non-dumpable unless the parent opted out, and a `RESTACT_WORKER_DUMPABLE` the parent merely
+        /// holds never reaches it.
         fn a_worker_is_dumpable_only_when_the_parent_opted_out() {
             let tmp = tempfile::tempdir().unwrap();
             let store = Arc::new(FsStore::open(tmp.path()).unwrap());
@@ -6652,9 +6957,11 @@ mod tests {
             assert_eq!(held("0"), None, "a false opt-out leaves the worker non-dumpable");
             assert_eq!(held("junk"), None, "an unparsable opt-out is not an opt-out");
     }
-        every_documented_variable_is_classified_for_the_worker_exactly_once();
-        worker_command_sets_each_hand_over_it_lists();
-        a_worker_is_dumpable_only_when_the_parent_opted_out();
+        crate::tests::test_support::run_cases!(
+            every_documented_variable_is_classified_for_the_worker_exactly_once,
+            worker_command_sets_each_hand_over_it_lists,
+            a_worker_is_dumpable_only_when_the_parent_opted_out,
+        );
     }
 
     // ---- every environment read on the worker path is classified ---------------------
@@ -7095,9 +7402,11 @@ mod tests {
             let v: serde_json::Value = serde_json::from_slice(&b[5..]).expect("the payload is the request JSON");
             assert!(v.is_object(), "{v}");
     }
-        the_worker_request_on_stdin_carries_no_cache_key();
-        the_worker_request_carries_no_compile_hand_off();
-        the_worker_request_is_one_request_frame();
+        crate::tests::test_support::run_cases!(
+            the_worker_request_on_stdin_carries_no_cache_key,
+            the_worker_request_carries_no_compile_hand_off,
+            the_worker_request_is_one_request_frame,
+        );
     }
 
     /// Runs the demo against a worker that prints `reply` (a file the test wrote) and exits.
@@ -7143,8 +7452,10 @@ mod tests {
             let out = r.expect("a reply frame around a valid response is the worker's answer");
             assert_eq!(out, b"framed ok");
     }
-        an_unframed_worker_reply_fails_internal();
-        a_reply_frame_from_the_worker_is_accepted();
+        crate::tests::test_support::run_cases!(
+            an_unframed_worker_reply_fails_internal,
+            a_reply_frame_from_the_worker_is_accepted,
+        );
     }
 
     // ---- the frames on the pipes, with no query kind enabled ----
@@ -7213,9 +7524,11 @@ mod tests {
                 drop(dir);
             }
     }
-        a_worker_that_stalls_before_replying_is_cut_at_the_worker_timeout();
-        a_worker_that_dies_mid_reply_fails_internal();
-        a_reply_after_a_refused_query_is_never_accepted();
-        a_query_from_a_worker_is_refused_and_ends_the_invocation_at_once();
+        crate::tests::test_support::run_cases!(
+            a_worker_that_stalls_before_replying_is_cut_at_the_worker_timeout,
+            a_worker_that_dies_mid_reply_fails_internal,
+            a_reply_after_a_refused_query_is_never_accepted,
+            a_query_from_a_worker_is_refused_and_ends_the_invocation_at_once,
+        );
     }
 }

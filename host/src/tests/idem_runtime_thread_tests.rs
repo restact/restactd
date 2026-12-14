@@ -923,31 +923,40 @@ async fn a_delivery_refused_after_its_claim_has_released_it_before_it_answers() 
     }
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn keyed_action_and_claim_limiter_off_runtime_thread_cases() {
-    a_held_claim_leaves_the_runtime_serving_unrelated_requests().await;
-    a_sync_keyed_action_makes_no_store_call_on_the_runtime_thread().await;
-    a_keyed_call_refused_at_the_principal_cap_releases_off_the_runtime_thread().await;
-    a_keyed_async_start_makes_no_store_call_on_the_runtime_thread().await;
-    a_keyed_call_aborted_waiting_for_a_wasm_permit_releases_off_the_runtime_thread().await;
-    a_keyed_call_aborted_mid_claim_leaves_its_key_free().await;
-    the_claim_limiter_bounds_claims_in_flight_and_refuses_the_next_with_503().await;
-    a_principal_past_its_claim_share_gets_429_and_others_are_unaffected().await;
+#[test]
+fn keyed_action_and_claim_limiter_off_runtime_thread_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        a_held_claim_leaves_the_runtime_serving_unrelated_requests,
+        a_sync_keyed_action_makes_no_store_call_on_the_runtime_thread,
+        a_keyed_call_refused_at_the_principal_cap_releases_off_the_runtime_thread,
+        a_keyed_async_start_makes_no_store_call_on_the_runtime_thread,
+        a_keyed_call_aborted_waiting_for_a_wasm_permit_releases_off_the_runtime_thread,
+        a_keyed_call_aborted_mid_claim_leaves_its_key_free,
+        the_claim_limiter_bounds_claims_in_flight_and_refuses_the_next_with_503,
+        a_principal_past_its_claim_share_gets_429_and_others_are_unaffected,
+    );
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn async_start_and_operation_create_off_runtime_thread_cases() {
-    an_unkeyed_async_start_makes_no_operation_store_call_on_the_runtime_thread().await;
-    a_parked_operation_create_leaves_the_runtime_serving().await;
-    a_start_aborted_at_its_operation_create_strands_neither_operation_nor_key().await;
-    a_principal_past_its_share_of_held_async_starts_gets_429_and_others_are_served().await;
-    a_keyed_start_refused_at_its_start_permit_releases_its_key_before_the_503().await;
+#[test]
+fn async_start_and_operation_create_off_runtime_thread_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        an_unkeyed_async_start_makes_no_operation_store_call_on_the_runtime_thread,
+        a_parked_operation_create_leaves_the_runtime_serving,
+        a_start_aborted_at_its_operation_create_strands_neither_operation_nor_key,
+        a_principal_past_its_share_of_held_async_starts_gets_429_and_others_are_served,
+        a_keyed_start_refused_at_its_start_permit_releases_its_key_before_the_503,
+    );
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn webhook_delivery_off_runtime_thread_cases() {
-    a_verified_delivery_makes_no_webhook_store_call_on_the_runtime_thread().await;
-    a_delivery_aborted_mid_claim_leaves_its_identity_claimable().await;
-    a_delivery_the_claim_limiter_cannot_admit_is_refused_and_claims_nothing().await;
-    a_delivery_refused_after_its_claim_has_released_it_before_it_answers().await;
+#[test]
+fn webhook_delivery_off_runtime_thread_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        a_verified_delivery_makes_no_webhook_store_call_on_the_runtime_thread,
+        a_delivery_aborted_mid_claim_leaves_its_identity_claimable,
+        a_delivery_the_claim_limiter_cannot_admit_is_refused_and_claims_nothing,
+        a_delivery_refused_after_its_claim_has_released_it_before_it_answers,
+    );
 }

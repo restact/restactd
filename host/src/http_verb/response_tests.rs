@@ -54,6 +54,7 @@ fn grants_for(g: G) -> Vec<RedirectGrant> {
     }
 }
 
+// ---- the assembled response -----------------------------------------------------------------
 fn rules<'a>(kind: crate::wasm_exec::VerbKind, grant: RedirectGrant) -> ResponseRules<'a> {
     ResponseRules { kind, accessor: None, grant, listed_origins: &[PARTNER], declared_types: DECLARED }
 }
@@ -71,6 +72,7 @@ fn lang_of_len(n: usize) -> String {
     format!("{}{}", "a".repeat(rest), s)
 }
 
+// ---- the Location that is sent is the checked serialization ---------------------------------
 fn sent(value: &str, grant: RedirectGrant, listed: &[&str]) -> String {
     check_location(value, grant, listed).unwrap_or_else(|r| panic!("{value:?}: {}", r.detail))
 }
@@ -338,6 +340,7 @@ fn content_disposition_rebuild_fallbacks_and_stored_totals() {
     let stored = rebuild_content_disposition(&cd).unwrap();
     assert!(stored.len() > cd.len());
     let names = "Content-Disposition".len() + "Content-Language".len();
+    // The verb's raw text totals exactly 8192; the host's rebuild is longer, so the response is over.
     let lang = lang_of_len(8192 - names - cd.len());
     let h = [f("Content-Disposition", &cd), f("Content-Language", &lang)];
     check_header_set(&h).expect("the raw values fit");
@@ -405,6 +408,7 @@ fn content_disposition_refusals_categories_and_length_limits() {
     }
 
     // Refuses file names by general category.
+    // Reached through `filename*`, the only way a non-ASCII code point gets into the name.
     let mut accepted = Vec::new();
     for (cp, enc) in [
         ("U+FFFE Cn noncharacter", "%EF%BF%BE"),
@@ -458,8 +462,11 @@ fn content_disposition_refusals_categories_and_length_limits() {
 
     // A name the server does not send is still checked.
     for bad in [
+        // A bad name beside an empty one.
         "attachment; filename*=UTF-8''; filename=\"a/b\"",
+        // A bad name beside an empty one.
         "attachment; filename=\"\"; filename*=UTF-8''a%2Fb",
+        // The only unsent name: filename* wins, so the bad filename is never sent.
         "attachment; filename=\"a/b\"; filename*=UTF-8''ok.txt",
     ] {
         refused(rebuild_content_disposition(bad));
@@ -468,6 +475,7 @@ fn content_disposition_refusals_categories_and_length_limits() {
 
 // ---- Cache-Control & Content-Language -------------------------------------------------------
 
+// ---- Cache-Control --------------------------------------------------------------------------
 #[test]
 fn cache_control_and_content_language_rules() {
     // Function may add the two directives.
@@ -652,6 +660,7 @@ fn location_serialization_normalization_and_size_caps() {
     assert_eq!(stored, vec![f("Location", "/b?q=%27")]);
 
     // Serialization past 2048 bytes is refused.
+    // Each apostrophe is one byte raw and three serialized: "/a?" + 10 of them + filler.
     let pad = |n: usize| format!("/a?{}{}", "'".repeat(10), "x".repeat(n));
     let ok = pad(2015);
     assert_eq!(ok.len(), 2028, "raw length is under the cap");
@@ -665,6 +674,7 @@ fn location_serialization_normalization_and_size_caps() {
     refused(check_location(&abs(2048 - "https://partner.example/a?".len() - 29), ListedOrigins, &[PARTNER]));
 
     // Location that pushes stored total past 8192 is refused.
+    // The raw fields total 8189 bytes either way; only the apostrophes grow when stored.
     let tags = format!("en{}", ", en".repeat(1890));
     let loc = |c: &str| format!("/a?{}", c.repeat(600));
     let headers = |c: &str| [f("Location", &loc(c)), f("Content-Language", &tags)];
@@ -700,6 +710,7 @@ fn location_serialization_normalization_and_size_caps() {
 #[test]
 fn location_network_path_refusal_and_generated_dot_segment_sweep() {
     // Paths resolving to a network-path reference are refused under every grant.
+    // Dot segments leave an empty first segment, so the serialization would read `//evil.example/x`.
     for bad in [
         "/.//evil.example/x",
         "/..//evil.example/x",

@@ -334,22 +334,26 @@ async fn json_ceiling_native_verb_writes_over_the_ceiling_are_refused_and_store_
 
 #[test]
 fn json_ceiling_unit_counting_and_validation_cases() {
-    json_ceiling_values_at_the_ceiling_pass_and_one_over_is_refused();
-    json_ceiling_an_empty_object_counts_as_a_value_but_not_as_an_object();
-    json_ceiling_scalars_arrays_and_nested_arrays_all_count();
-    json_ceiling_non_empty_objects_at_the_ceiling_pass_and_one_over_is_refused();
-    json_ceiling_objects_are_counted_at_every_depth();
-    json_ceiling_a_one_mib_flat_array_of_numbers_is_admitted();
-    json_ceiling_a_one_mib_array_of_realistic_records_is_admitted();
-    json_ceiling_still_names_a_repeated_member_first_in_a_small_document();
-    json_ceiling_value_in_refuses_a_json_value_over_the_ceiling();
+    crate::tests::test_support::run_cases!(
+        json_ceiling_values_at_the_ceiling_pass_and_one_over_is_refused,
+        json_ceiling_an_empty_object_counts_as_a_value_but_not_as_an_object,
+        json_ceiling_scalars_arrays_and_nested_arrays_all_count,
+        json_ceiling_non_empty_objects_at_the_ceiling_pass_and_one_over_is_refused,
+        json_ceiling_objects_are_counted_at_every_depth,
+        json_ceiling_a_one_mib_flat_array_of_numbers_is_admitted,
+        json_ceiling_a_one_mib_array_of_realistic_records_is_admitted,
+        json_ceiling_still_names_a_repeated_member_first_in_a_small_document,
+        json_ceiling_value_in_refuses_a_json_value_over_the_ceiling,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn json_ceiling_write_core_data_plane_and_native_cases() {
-    json_ceiling_the_write_core_counts_all_property_values_together().await;
-    json_ceiling_data_plane_put_over_the_ceiling_is_400_and_stores_nothing().await;
-    json_ceiling_a_stored_object_at_the_ceiling_reads_back_and_writes_back().await;
-    json_ceiling_data_plane_writes_cannot_merge_past_the_ceiling().await;
-    json_ceiling_native_verb_writes_over_the_ceiling_are_refused_and_store_nothing().await;
+    crate::tests::test_support::run_async_cases!(
+        json_ceiling_the_write_core_counts_all_property_values_together,
+        json_ceiling_data_plane_put_over_the_ceiling_is_400_and_stores_nothing,
+        json_ceiling_a_stored_object_at_the_ceiling_reads_back_and_writes_back,
+        json_ceiling_data_plane_writes_cannot_merge_past_the_ceiling,
+        json_ceiling_native_verb_writes_over_the_ceiling_are_refused_and_store_nothing,
+    );
 }

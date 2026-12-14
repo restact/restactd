@@ -514,24 +514,30 @@ async fn wnr_delete_preconditions_from_a_principal_who_may_not_read() {
     }
 }
 
-#[tokio::test]
-async fn wnr_policy_write_and_governed_descendant_cases() {
-    wnr_a_non_owner_writer_who_may_read_cannot_set_policy_403().await;
-    wnr_a_non_owner_writer_who_may_not_read_cannot_set_policy_404().await;
-    wnr_the_owner_needs_no_write_grant_for_policy_but_does_for_other_members().await;
-    wnr_an_ownerless_object_is_owned_by_anonymous_so_no_write_grant_admits_policy().await;
-    wnr_a_governed_descendants_policy_takes_the_anchors_owner().await;
-    wnr_a_governed_descendants_policy_reads_back_to_the_anchors_owner().await;
+#[test]
+fn wnr_policy_write_and_governed_descendant_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        wnr_a_non_owner_writer_who_may_read_cannot_set_policy_403,
+        wnr_a_non_owner_writer_who_may_not_read_cannot_set_policy_404,
+        wnr_the_owner_needs_no_write_grant_for_policy_but_does_for_other_members,
+        wnr_an_ownerless_object_is_owned_by_anonymous_so_no_write_grant_admits_policy,
+        wnr_a_governed_descendants_policy_takes_the_anchors_owner,
+        wnr_a_governed_descendants_policy_reads_back_to_the_anchors_owner,
+    );
 }
 
-#[tokio::test]
-async fn wnr_write_only_grantee_anonymous_and_meta_policy_cases() {
-    wnr_a_write_only_grantee_of_an_ungoverned_object_writes_members().await;
-    wnr_a_write_only_grantee_of_a_marked_object_writes_members_but_not_policy().await;
-    wnr_a_nested_marked_anchor_needs_both_owners_to_set_and_to_read_back().await;
-    wnr_an_anonymous_caller_never_reads_a_policy_back_when_auth_is_on().await;
-    wnr_meta_policy_answers_only_the_owner().await;
-    wnr_put_semantics_around_policy_are_unchanged().await;
+#[test]
+fn wnr_write_only_grantee_anonymous_and_meta_policy_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        wnr_a_write_only_grantee_of_an_ungoverned_object_writes_members,
+        wnr_a_write_only_grantee_of_a_marked_object_writes_members_but_not_policy,
+        wnr_a_nested_marked_anchor_needs_both_owners_to_set_and_to_read_back,
+        wnr_an_anonymous_caller_never_reads_a_policy_back_when_auth_is_on,
+        wnr_meta_policy_answers_only_the_owner,
+        wnr_put_semantics_around_policy_are_unchanged,
+    );
 }
 
 #[tokio::test]

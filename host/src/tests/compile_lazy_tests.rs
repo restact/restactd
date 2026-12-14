@@ -314,11 +314,13 @@ async fn a_stored_component_over_the_memory_ceiling_answers_500_internal_with_th
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn scenario_group_01_a_stored_components_first() {
-    a_stored_components_first_use_compiles_in_a_child_once().await;
-    a_stored_components_first_use_never_falls_back_to_compiling_in_the_parent().await;
-    a_stored_component_the_child_refuses_answers_500_internal_with_the_stored_detail_and_stores_nothing().await;
-    a_stored_component_over_the_memory_ceiling_answers_500_internal_with_the_stored_detail().await;
+async fn a_stored_components_first_component_over_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_stored_components_first_use_compiles_in_a_child_once,
+        a_stored_components_first_use_never_falls_back_to_compiling_in_the_parent,
+        a_stored_component_the_child_refuses_answers_500_internal_with_the_stored_detail_and_stores_nothing,
+        a_stored_component_over_the_memory_ceiling_answers_500_internal_with_the_stored_detail,
+    );
 }
 
 async fn a_stored_component_over_the_cpu_limit_answers_503_unavailable_with_retry_after() {
@@ -382,11 +384,13 @@ async fn a_composed_calls_lazy_compile_ends_at_the_roots_deadline() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn scenario_group_02_a_stored_component_over() {
-    a_stored_component_over_the_cpu_limit_answers_503_unavailable_with_retry_after().await;
-    a_busy_child_answers_503_with_retry_after_and_a_later_use_compiles_again().await;
-    the_request_deadline_kills_a_stored_components_compile_child().await;
-    a_composed_calls_lazy_compile_ends_at_the_roots_deadline().await;
+async fn a_stored_component_child_deadline_calls_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_stored_component_over_the_cpu_limit_answers_503_unavailable_with_retry_after,
+        a_busy_child_answers_503_with_retry_after_and_a_later_use_compiles_again,
+        the_request_deadline_kills_a_stored_components_compile_child,
+        a_composed_calls_lazy_compile_ends_at_the_roots_deadline,
+    );
 }
 
 // -------------------------------------------------------------------------------- single-flight
@@ -451,10 +455,12 @@ async fn a_follower_shares_a_leaders_refused_memory_or_cpu_outcome() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn scenario_group_03_a_cached_shas_first() {
-    a_cached_shas_first_use_returns_while_another_shas_compile_is_blocked().await;
-    two_concurrent_first_uses_of_one_sha_run_one_child().await;
-    a_follower_shares_a_leaders_refused_memory_or_cpu_outcome().await;
+async fn a_cached_shas_first_shares_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_cached_shas_first_use_returns_while_another_shas_compile_is_blocked,
+        two_concurrent_first_uses_of_one_sha_run_one_child,
+        a_follower_shares_a_leaders_refused_memory_or_cpu_outcome,
+    );
 }
 
 async fn a_follower_whose_leader_ended_busy_compiles_for_itself() {
@@ -513,10 +519,12 @@ async fn a_refused_or_memory_capped_stored_sha_costs_one_compile_and_other_shas_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn scenario_group_04_a_follower_whose_leader() {
-    a_follower_whose_leader_ended_busy_compiles_for_itself().await;
-    a_follower_whose_leader_hit_its_own_deadline_compiles_within_its_own().await;
-    a_refused_or_memory_capped_stored_sha_costs_one_compile_and_other_shas_are_unaffected().await;
+async fn a_follower_whose_leader_memory_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_follower_whose_leader_ended_busy_compiles_for_itself,
+        a_follower_whose_leader_hit_its_own_deadline_compiles_within_its_own,
+        a_refused_or_memory_capped_stored_sha_costs_one_compile_and_other_shas_are_unaffected,
+    );
 }
 
 async fn a_cpu_refusal_is_remembered_only_after_two_in_a_row_and_then_for_at_most_a_minute() {
@@ -592,11 +600,13 @@ fn lazy_negative_cache_cpu_streak_survives_load_outcomes() {
 }
 
 #[test]
-fn scenario_group_09_lazy_negative_cache_keeps() {
-    lazy_negative_cache_keeps_refused_and_memory_ten_minutes();
-    lazy_negative_cache_stores_cpu_only_after_two_in_a_row_for_a_minute();
-    lazy_negative_cache_cpu_streak_resets_on_a_success_and_is_per_tuple();
-    lazy_negative_cache_cpu_streak_survives_load_outcomes();
+fn lazy_negative_cache_keeps_stores_streak_survives_cases() {
+    crate::tests::test_support::run_cases!(
+        lazy_negative_cache_keeps_refused_and_memory_ten_minutes,
+        lazy_negative_cache_stores_cpu_only_after_two_in_a_row_for_a_minute,
+        lazy_negative_cache_cpu_streak_resets_on_a_success_and_is_per_tuple,
+        lazy_negative_cache_cpu_streak_survives_load_outcomes,
+    );
 }
 
 fn lazy_negative_cache_cpu_streak_ends_on_a_refused_or_memory_entry() {
@@ -640,10 +650,12 @@ fn lazy_negative_cache_never_stores_a_busy_deadline_oom_or_crash() {
 }
 
 #[test]
-fn scenario_group_10_lazy_negative_cache_cpu() {
-    lazy_negative_cache_cpu_streak_ends_on_a_refused_or_memory_entry();
-    lazy_negative_cache_needs_a_fresh_streak_after_a_cpu_entry_expires();
-    lazy_negative_cache_never_stores_a_busy_deadline_oom_or_crash();
+fn lazy_negative_cache_streak_needs_stores_cases() {
+    crate::tests::test_support::run_cases!(
+        lazy_negative_cache_cpu_streak_ends_on_a_refused_or_memory_entry,
+        lazy_negative_cache_needs_a_fresh_streak_after_a_cpu_entry_expires,
+        lazy_negative_cache_never_stores_a_busy_deadline_oom_or_crash,
+    );
 }
 
 // ------------------------------------------------------------------------ deadlines, the log line, the negative cache's edges
@@ -689,10 +701,12 @@ async fn a_hook_fired_by_a_data_plane_write_compiles_within_the_requests_deadlin
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn scenario_group_05_a_cpu_refusal_is() {
-    a_cpu_refusal_is_remembered_only_after_two_in_a_row_and_then_for_at_most_a_minute().await;
-    a_mcp_tool_calls_lazy_compile_ends_at_the_request_deadline().await;
-    a_hook_fired_by_a_data_plane_write_compiles_within_the_requests_deadline().await;
+async fn a_cpu_refusal_tool_fired_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_cpu_refusal_is_remembered_only_after_two_in_a_row_and_then_for_at_most_a_minute,
+        a_mcp_tool_calls_lazy_compile_ends_at_the_request_deadline,
+        a_hook_fired_by_a_data_plane_write_compiles_within_the_requests_deadline,
+    );
 }
 
 async fn a_refused_and_an_aborted_compile_each_log_one_line_with_the_status_and_no_caller_bytes() {
@@ -780,10 +794,12 @@ async fn a_lazy_compile_is_served_before_a_deploy_that_queued_earlier() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn scenario_group_06_a_refused_and_an() {
-    a_refused_and_an_aborted_compile_each_log_one_line_with_the_status_and_no_caller_bytes().await;
-    a_remembered_refusal_does_no_blob_read().await;
-    a_lazy_compile_is_served_before_a_deploy_that_queued_earlier().await;
+async fn a_refused_aborted_refusal_compile_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_refused_and_an_aborted_compile_each_log_one_line_with_the_status_and_no_caller_bytes,
+        a_remembered_refusal_does_no_blob_read,
+        a_lazy_compile_is_served_before_a_deploy_that_queued_earlier,
+    );
 }
 
 // ------------------------------------------------------------------------------ the stub itself
@@ -840,10 +856,12 @@ async fn an_http_functions_lazy_compile_ends_at_the_request_deadline() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn scenario_group_07_the_stub_child_modes() {
-    the_stub_child_modes_classify_as_the_cells_expect().await;
-    an_http_actions_lazy_compile_ends_at_the_request_deadline().await;
-    an_http_functions_lazy_compile_ends_at_the_request_deadline().await;
+async fn the_stub_child_actions_functions_cases() {
+    crate::tests::test_support::run_async_cases!(
+        the_stub_child_modes_classify_as_the_cells_expect,
+        an_http_actions_lazy_compile_ends_at_the_request_deadline,
+        an_http_functions_lazy_compile_ends_at_the_request_deadline,
+    );
 }
 
 async fn a_mcp_tool_calls_http_verb_lazy_compile_ends_at_the_request_deadline() {
@@ -912,8 +930,10 @@ async fn a_first_use_over_the_charge_ceiling_is_refused_with_the_charge_detail_a
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn scenario_group_08_a_mcp_tool_calls() {
-    a_mcp_tool_calls_http_verb_lazy_compile_ends_at_the_request_deadline().await;
-    a_put_dispatched_to_an_http_accessors_lazy_compile_ends_at_the_request_deadline().await;
-    a_first_use_over_the_charge_ceiling_is_refused_with_the_charge_detail_and_remembered().await;
+async fn a_mcp_tool_dispatched_over_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_mcp_tool_calls_http_verb_lazy_compile_ends_at_the_request_deadline,
+        a_put_dispatched_to_an_http_accessors_lazy_compile_ends_at_the_request_deadline,
+        a_first_use_over_the_charge_ceiling_is_refused_with_the_charge_detail_and_remembered,
+    );
 }

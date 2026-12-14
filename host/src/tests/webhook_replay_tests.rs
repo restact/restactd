@@ -417,11 +417,13 @@ fn mem_the_fill_gauge_and_the_eighty_percent_warning() {
 
 #[test]
 fn mem_replay_guard_cases() {
-    mem_github_retention_runs_from_acceptance();
-    mem_cap_semantics_and_claim_table();
-    mem_a_pending_claim_never_lapses();
-    mem_reset_keeps_the_guard_and_clears_idempotency();
-    mem_the_fill_gauge_and_the_eighty_percent_warning();
+    crate::tests::test_support::run_cases!(
+        mem_github_retention_runs_from_acceptance,
+        mem_cap_semantics_and_claim_table,
+        mem_a_pending_claim_never_lapses,
+        mem_reset_keeps_the_guard_and_clears_idempotency,
+        mem_the_fill_gauge_and_the_eighty_percent_warning,
+    );
 }
 
 // ---- Fs ----------------------------------------------------------------------------------------
@@ -744,26 +746,30 @@ fn fs_a_live_checkpoint_copies_the_log_after_state() {
 
 #[test]
 fn fs_replay_guard_core_and_restart_cases() {
-    fs_github_retention_runs_from_acceptance();
-    fs_github_retention_from_acceptance_survives_a_reopen();
-    fs_cap_semantics_and_claim_table();
-    fs_a_pending_claim_never_lapses();
-    fs_reset_keeps_the_guard_and_clears_idempotency();
-    fs_the_fill_gauge_and_the_eighty_percent_warning();
-    fs_accept_is_appended_before_it_returns();
-    fs_an_accepted_identity_survives_a_restart_and_a_pending_one_does_not();
-    fs_the_caps_count_what_the_restart_loaded();
-    fs_boot_drops_expired_records_from_memory_and_from_the_file();
+    crate::tests::test_support::run_cases!(
+        fs_github_retention_runs_from_acceptance,
+        fs_github_retention_from_acceptance_survives_a_reopen,
+        fs_cap_semantics_and_claim_table,
+        fs_a_pending_claim_never_lapses,
+        fs_reset_keeps_the_guard_and_clears_idempotency,
+        fs_the_fill_gauge_and_the_eighty_percent_warning,
+        fs_accept_is_appended_before_it_returns,
+        fs_an_accepted_identity_survives_a_restart_and_a_pending_one_does_not,
+        fs_the_caps_count_what_the_restart_loaded,
+        fs_boot_drops_expired_records_from_memory_and_from_the_file,
+    );
 }
 
 #[test]
 fn fs_replay_guard_recovery_and_checkpoint_cases() {
-    fs_a_torn_last_record_is_ignored();
-    fs_boot_removes_a_leftover_tmp_and_keeps_the_log();
-    fs_the_log_is_compacted_when_it_doubles();
-    fs_the_replay_log_is_not_a_store_artifact();
-    fs_wipe_all_leaves_the_log_in_place_and_appendable();
-    fs_opening_the_store_leaves_the_log_and_a_tmp_alone();
-    fs_an_unwritable_log_refuses_new_claims_until_a_rewrite_succeeds();
-    fs_a_live_checkpoint_copies_the_log_after_state();
+    crate::tests::test_support::run_cases!(
+        fs_a_torn_last_record_is_ignored,
+        fs_boot_removes_a_leftover_tmp_and_keeps_the_log,
+        fs_the_log_is_compacted_when_it_doubles,
+        fs_the_replay_log_is_not_a_store_artifact,
+        fs_wipe_all_leaves_the_log_in_place_and_appendable,
+        fs_opening_the_store_leaves_the_log_and_a_tmp_alone,
+        fs_an_unwritable_log_refuses_new_claims_until_a_rewrite_succeeds,
+        fs_a_live_checkpoint_copies_the_log_after_state,
+    );
 }

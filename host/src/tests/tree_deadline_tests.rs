@@ -468,27 +468,33 @@ fn a_publish_inside_the_wall_reaches_the_bus() {
 
 #[test]
 fn tree_deadline_chain_and_frame_wall_cases() {
-    fixture_chain_completes_when_within_every_wall();
-    a_tree_whose_frames_each_fit_but_together_exceed_the_root_wall_is_cut_at_the_root_wall();
-    a_child_with_a_larger_wall_is_cut_at_the_root_deadline();
-    a_child_with_a_smaller_wall_still_times_out_at_its_own_wall();
-    a_frame_starting_after_the_tree_deadline_does_not_run();
+    crate::tests::test_support::run_cases!(
+        fixture_chain_completes_when_within_every_wall,
+        a_tree_whose_frames_each_fit_but_together_exceed_the_root_wall_is_cut_at_the_root_wall,
+        a_child_with_a_larger_wall_is_cut_at_the_root_deadline,
+        a_child_with_a_smaller_wall_still_times_out_at_its_own_wall,
+        a_frame_starting_after_the_tree_deadline_does_not_run,
+    );
 }
 
 #[test]
 fn tree_deadline_late_ok_and_buffered_write_cases() {
-    a_frame_returning_ok_after_its_wall_following_uncut_host_calls_is_a_timeout();
-    a_composed_frame_returning_ok_after_its_own_wall_is_a_timeout();
-    a_frame_returning_ok_inside_its_wall_after_the_same_host_calls_answers_ok();
-    a_composed_frame_returning_ok_inside_every_wall_answers_ok();
-    a_late_success_discards_the_writes_it_buffered();
-    an_in_time_success_commits_the_write();
+    crate::tests::test_support::run_cases!(
+        a_frame_returning_ok_after_its_wall_following_uncut_host_calls_is_a_timeout,
+        a_composed_frame_returning_ok_after_its_own_wall_is_a_timeout,
+        a_frame_returning_ok_inside_its_wall_after_the_same_host_calls_answers_ok,
+        a_composed_frame_returning_ok_inside_every_wall_answers_ok,
+        a_late_success_discards_the_writes_it_buffered,
+        an_in_time_success_commits_the_write,
+    );
 }
 
 #[test]
 fn tree_deadline_set_at_and_publish_after_wall_cases() {
-    a_set_at_a_frame_starts_after_its_wall_does_not_land();
-    a_set_at_inside_the_wall_lands();
-    a_publish_a_frame_starts_after_its_wall_emits_no_event();
-    a_publish_inside_the_wall_reaches_the_bus();
+    crate::tests::test_support::run_cases!(
+        a_set_at_a_frame_starts_after_its_wall_does_not_land,
+        a_set_at_inside_the_wall_lands,
+        a_publish_a_frame_starts_after_its_wall_emits_no_event,
+        a_publish_inside_the_wall_reaches_the_bus,
+    );
 }

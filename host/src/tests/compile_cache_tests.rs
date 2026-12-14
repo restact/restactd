@@ -345,12 +345,14 @@ fn an_entry_for_component_b_planted_at_component_as_path_never_runs_as_a() {
 }
 
 #[test]
-fn scenario_group_01_first_load_writes_a() {
-    first_load_writes_a_private_entry_under_a_private_root_with_a_32_byte_key();
-    a_second_executor_on_the_same_root_loads_from_cache_without_touching_the_entry();
-    every_kind_of_tampered_entry_is_rejected_recompiled_and_rewritten();
-    a_tampered_entry_for_a_deployed_verb_still_returns_the_right_output();
-    an_entry_for_component_b_planted_at_component_as_path_never_runs_as_a();
+fn first_load_writes_executor_tampered_entry_cases() {
+    crate::tests::test_support::run_cases!(
+        first_load_writes_a_private_entry_under_a_private_root_with_a_32_byte_key,
+        a_second_executor_on_the_same_root_loads_from_cache_without_touching_the_entry,
+        every_kind_of_tampered_entry_is_rejected_recompiled_and_rewritten,
+        a_tampered_entry_for_a_deployed_verb_still_returns_the_right_output,
+        an_entry_for_component_b_planted_at_component_as_path_never_runs_as_a,
+    );
 }
 
 // -------------------------- T5: foreign key, and a valid tag over a bad artifact
@@ -486,12 +488,14 @@ fn an_operator_key_file_readable_by_group_or_other_is_still_used() {
 }
 
 #[test]
-fn scenario_group_02_an_entry_sealed_under() {
-    an_entry_sealed_under_another_key_is_rejected_and_recompiled();
-    a_good_tag_over_an_artifact_wasmtime_refuses_is_rejected_not_fatal();
-    an_operator_key_file_that_is_missing_or_the_wrong_size_is_a_fatal_resolve_error();
-    an_operator_key_is_used_instead_of_the_default_and_no_default_key_is_created();
-    an_operator_key_file_readable_by_group_or_other_is_still_used();
+fn an_entry_sealed_over_file_used_cases() {
+    crate::tests::test_support::run_cases!(
+        an_entry_sealed_under_another_key_is_rejected_and_recompiled,
+        a_good_tag_over_an_artifact_wasmtime_refuses_is_rejected_not_fatal,
+        an_operator_key_file_that_is_missing_or_the_wrong_size_is_a_fatal_resolve_error,
+        an_operator_key_is_used_instead_of_the_default_and_no_default_key_is_created,
+        an_operator_key_file_readable_by_group_or_other_is_still_used,
+    );
 }
 
 // ------------------------------- T7: unsafe default key or root -> cache off
@@ -594,12 +598,14 @@ fn two_hosts_resolving_one_new_root_at_once_agree_on_one_key() {
 }
 
 #[test]
-fn scenario_group_03_a_default_key_file() {
-    a_default_key_file_with_loose_mode_turns_the_disk_cache_off_and_is_not_regenerated();
-    a_default_key_file_of_the_wrong_size_or_type_turns_the_disk_cache_off();
-    a_root_with_a_group_or_other_write_bit_turns_the_disk_cache_off();
-    a_root_that_is_not_a_directory_turns_the_disk_cache_off();
-    two_hosts_resolving_one_new_root_at_once_agree_on_one_key();
+fn a_default_file_wrong_group_directory_cases() {
+    crate::tests::test_support::run_cases!(
+        a_default_key_file_with_loose_mode_turns_the_disk_cache_off_and_is_not_regenerated,
+        a_default_key_file_of_the_wrong_size_or_type_turns_the_disk_cache_off,
+        a_root_with_a_group_or_other_write_bit_turns_the_disk_cache_off,
+        a_root_that_is_not_a_directory_turns_the_disk_cache_off,
+        two_hosts_resolving_one_new_root_at_once_agree_on_one_key,
+    );
 }
 
 // ---------------------------------------------- T8: location (D2)
@@ -762,12 +768,14 @@ fn the_sweep_removes_stale_other_fingerprint_directories_only() {
 }
 
 #[test]
-fn scenario_group_04_cache_dir_off_and() {
-    cache_dir_off_and_no_home_or_xdg_disable_the_disk_cache();
-    the_default_root_is_xdg_cache_home_when_absolute_else_home_dot_cache();
-    max_bytes_defaults_to_two_gib_and_honours_the_variable();
-    with_the_disk_cache_off_compiles_work_and_nothing_is_written();
-    the_sweep_removes_stale_other_fingerprint_directories_only();
+fn cache_dir_home_root_defaults_disk_cases() {
+    crate::tests::test_support::run_cases!(
+        cache_dir_off_and_no_home_or_xdg_disable_the_disk_cache,
+        the_default_root_is_xdg_cache_home_when_absolute_else_home_dot_cache,
+        max_bytes_defaults_to_two_gib_and_honours_the_variable,
+        with_the_disk_cache_off_compiles_work_and_nothing_is_written,
+        the_sweep_removes_stale_other_fingerprint_directories_only,
+    );
 }
 
 fn entry_in(dir: &Path) -> PathBuf {
@@ -920,10 +928,12 @@ fn a_symlinked_v1_makes_the_sweep_leave_the_link_target_alone() {
 }
 
 #[test]
-fn scenario_group_05_over_the_cap_the() {
-    over_the_cap_the_sweep_deletes_oldest_first_down_to_three_quarters();
-    under_the_cap_the_sweep_deletes_nothing_from_the_current_fingerprint();
-    a_symlinked_v1_makes_the_sweep_leave_the_link_target_alone();
+fn over_the_sweep_deletes_makes_cases() {
+    crate::tests::test_support::run_cases!(
+        over_the_cap_the_sweep_deletes_oldest_first_down_to_three_quarters,
+        under_the_cap_the_sweep_deletes_nothing_from_the_current_fingerprint,
+        a_symlinked_v1_makes_the_sweep_leave_the_link_target_alone,
+    );
 }
 
 fn a_symlinked_foreign_fingerprint_dir_makes_the_sweep_leave_the_link_target_alone() {
@@ -1022,11 +1032,13 @@ fn a_fifo_at_an_entry_path_is_rejected_and_the_component_still_loads() {
 }
 
 #[test]
-fn scenario_group_06_a_symlinked_foreign_fingerprint() {
-    a_symlinked_foreign_fingerprint_dir_makes_the_sweep_leave_the_link_target_alone();
-    a_symlinked_current_fingerprint_dir_makes_the_sweep_trim_nothing_through_it();
-    a_symlinked_root_turns_the_disk_cache_off_and_touches_nothing_behind_the_link();
-    a_fifo_at_an_entry_path_is_rejected_and_the_component_still_loads();
+fn a_symlinked_foreign_current_root_entry_cases() {
+    crate::tests::test_support::run_cases!(
+        a_symlinked_foreign_fingerprint_dir_makes_the_sweep_leave_the_link_target_alone,
+        a_symlinked_current_fingerprint_dir_makes_the_sweep_trim_nothing_through_it,
+        a_symlinked_root_turns_the_disk_cache_off_and_touches_nothing_behind_the_link,
+        a_fifo_at_an_entry_path_is_rejected_and_the_component_still_loads,
+    );
 }
 
 fn a_fifo_at_the_default_key_path_disables_the_cache_promptly() {
@@ -1129,11 +1141,13 @@ fn off_in_any_case_disables_the_disk_cache() {
 }
 
 #[test]
-fn scenario_group_07_a_fifo_at_the() {
-    a_fifo_at_the_default_key_path_disables_the_cache_promptly();
-    a_fifo_as_the_operator_key_file_is_a_prompt_fatal_error();
-    an_entry_larger_than_the_entry_cap_is_never_written();
-    off_in_any_case_disables_the_disk_cache();
+fn a_fifo_default_operator_larger_case_cases() {
+    crate::tests::test_support::run_cases!(
+        a_fifo_at_the_default_key_path_disables_the_cache_promptly,
+        a_fifo_as_the_operator_key_file_is_a_prompt_fatal_error,
+        an_entry_larger_than_the_entry_cap_is_never_written,
+        off_in_any_case_disables_the_disk_cache,
+    );
 }
 
 // ------------------------------------------------------------------------------------------
@@ -1275,11 +1289,13 @@ fn reset_then_register_script_runtime_does_not_recompile_or_reload_the_runner() 
 }
 
 #[test]
-fn scenario_group_08_a_write_never_creates() {
-    a_write_never_creates_anything_behind_a_symlinked_v1_and_warns_once();
-    a_write_never_goes_through_a_symlinked_fingerprint_dir();
-    a_group_or_other_writable_v1_or_fingerprint_dir_is_not_written_into();
-    reset_then_register_script_runtime_does_not_recompile_or_reload_the_runner();
+fn a_write_creates_goes_other_register_cases() {
+    crate::tests::test_support::run_cases!(
+        a_write_never_creates_anything_behind_a_symlinked_v1_and_warns_once,
+        a_write_never_goes_through_a_symlinked_fingerprint_dir,
+        a_group_or_other_writable_v1_or_fingerprint_dir_is_not_written_into,
+        reset_then_register_script_runtime_does_not_recompile_or_reload_the_runner,
+    );
 }
 
 // ==========================================================================================
@@ -1652,12 +1668,14 @@ mod bound {
     }
 
     #[test]
-    fn scenario_group_09_a_flood_of_distinct() {
-        a_flood_of_distinct_components_stays_under_the_cap();
-        concurrent_writers_never_pass_the_cap();
-        the_running_total_recovers();
-        a_zero_total_over_a_full_directory_is_corrected_by_the_boot_pass();
-        entries_deleted_behind_the_cache_s_back_are_not_a_reason_to_evict();
+    fn a_flood_distinct_pass_total_over_cases() {
+        crate::tests::test_support::run_cases!(
+            a_flood_of_distinct_components_stays_under_the_cap,
+            concurrent_writers_never_pass_the_cap,
+            the_running_total_recovers,
+            a_zero_total_over_a_full_directory_is_corrected_by_the_boot_pass,
+            entries_deleted_behind_the_cache_s_back_are_not_a_reason_to_evict,
+        );
     }
 
     fn a_pass_deletes_dead_in_flight_files_and_keeps_live_ones() {
@@ -1741,11 +1759,13 @@ mod bound {
     }
 
     #[test]
-    fn scenario_group_10_a_pass_deletes_dead() {
-        a_pass_deletes_dead_in_flight_files_and_keeps_live_ones();
-        the_reservation_comes_first_and_failures_never_undercount();
-        a_failed_reservation_write_writes_no_entry();
-        a_failed_rename_unlinks_its_file_and_never_subtracts_the_old_entry();
+    fn a_pass_deletes_comes_reservation_rename_cases() {
+        crate::tests::test_support::run_cases!(
+            a_pass_deletes_dead_in_flight_files_and_keeps_live_ones,
+            the_reservation_comes_first_and_failures_never_undercount,
+            a_failed_reservation_write_writes_no_entry,
+            a_failed_rename_unlinks_its_file_and_never_subtracts_the_old_entry,
+        );
     }
 
     fn a_total_below_the_replaced_entry_clamps_at_zero() {
@@ -1825,11 +1845,13 @@ mod bound {
     }
 
     #[test]
-    fn scenario_group_11_a_total_below_the() {
-        a_total_below_the_replaced_entry_clamps_at_zero();
-        the_total_counts_each_entry_rounded_up_to_4_kib();
-        a_write_that_cannot_fit_still_serves_its_call();
-        a_busy_lock_skips_the_write_without_failing_the_call();
+    fn a_total_below_counts_cannot_lock_cases() {
+        crate::tests::test_support::run_cases!(
+            a_total_below_the_replaced_entry_clamps_at_zero,
+            the_total_counts_each_entry_rounded_up_to_4_kib,
+            a_write_that_cannot_fit_still_serves_its_call,
+            a_busy_lock_skips_the_write_without_failing_the_call,
+        );
     }
 
     fn an_unusable_bound_file_or_a_lock_error_skips_at_once() {
@@ -1976,11 +1998,13 @@ mod bound {
     }
 
     #[test]
-    fn scenario_group_12_an_unusable_bound_file() {
-        an_unusable_bound_file_or_a_lock_error_skips_at_once();
-        the_rate_limited_line_logs_once_per_minute_per_process();
-        writes_skipped_for_in_flight_room_are_counted_on_the_line();
-        a_recently_loaded_entry_outlives_older_ones();
+    fn an_unusable_bound_limited_flight_loaded_cases() {
+        crate::tests::test_support::run_cases!(
+            an_unusable_bound_file_or_a_lock_error_skips_at_once,
+            the_rate_limited_line_logs_once_per_minute_per_process,
+            writes_skipped_for_in_flight_room_are_counted_on_the_line,
+            a_recently_loaded_entry_outlives_older_ones,
+        );
     }
 
     fn refreshes_happen_at_most_once_per_ten_seconds() {
@@ -2064,11 +2088,13 @@ mod bound {
     }
 
     #[test]
-    fn scenario_group_13_refreshes_happen_at_most() {
-        refreshes_happen_at_most_once_per_ten_seconds();
-        a_rejected_entry_is_not_refreshed();
-        a_rewrite_is_accounted_once();
-        the_order_survives_clock_steps();
+    fn refreshes_happen_most_entry_accounted_survives_cases() {
+        crate::tests::test_support::run_cases!(
+            refreshes_happen_at_most_once_per_ten_seconds,
+            a_rejected_entry_is_not_refreshed,
+            a_rewrite_is_accounted_once,
+            the_order_survives_clock_steps,
+        );
     }
 
     fn two_entries_a_millisecond_apart_are_evicted_in_time_order() {
@@ -2264,11 +2290,13 @@ mod bound {
     }
 
     #[test]
-    fn scenario_group_14_two_entries_a_millisecond() {
-        two_entries_a_millisecond_apart_are_evicted_in_time_order();
-        the_bulk_write_runs_outside_the_bound_lock();
-        one_writer_per_sha();
-        in_flight_writes_cannot_empty_the_cache();
+    fn two_entries_millisecond_write_per_writes_cases() {
+        crate::tests::test_support::run_cases!(
+            two_entries_a_millisecond_apart_are_evicted_in_time_order,
+            the_bulk_write_runs_outside_the_bound_lock,
+            one_writer_per_sha,
+            in_flight_writes_cannot_empty_the_cache,
+        );
     }
 
     fn a_writer_that_dies_between_reserve_and_rename_only_over_counts() {
@@ -2463,11 +2491,13 @@ mod bound {
     }
 
     #[test]
-    fn scenario_group_15_a_writer_that_dies() {
-        a_writer_that_dies_between_reserve_and_rename_only_over_counts();
-        a_scan_that_cannot_stat_an_entry_fails_closed();
-        the_stale_directory_sweep_removes_inflight();
-        small_entries_count_at_the_floor();
+    fn a_writer_dies_cannot_directory_count_cases() {
+        crate::tests::test_support::run_cases!(
+            a_writer_that_dies_between_reserve_and_rename_only_over_counts,
+            a_scan_that_cannot_stat_an_entry_fails_closed,
+            the_stale_directory_sweep_removes_inflight,
+            small_entries_count_at_the_floor,
+        );
     }
 
     fn a_full_directory_holds_at_most_16384_entries() {
@@ -2564,11 +2594,13 @@ mod bound {
     }
 
     #[test]
-    fn scenario_group_16_a_full_directory_holds() {
-        a_full_directory_holds_at_most_16384_entries();
-        an_entry_whose_type_is_unknown_and_cannot_be_statted_fails_the_scan_closed();
-        a_live_in_flight_file_of_unknown_type_is_still_counted_at_its_reservation();
-        the_boot_pass_logs_what_it_evicts();
+    fn a_full_directory_whose_flight_pass_cases() {
+        crate::tests::test_support::run_cases!(
+            a_full_directory_holds_at_most_16384_entries,
+            an_entry_whose_type_is_unknown_and_cannot_be_statted_fails_the_scan_closed,
+            a_live_in_flight_file_of_unknown_type_is_still_counted_at_its_reservation,
+            the_boot_pass_logs_what_it_evicts,
+        );
     }
 }
 
@@ -2661,9 +2693,11 @@ mod needs_new_api {
     }
 
     #[test]
-    fn scenario_group_17_a_load_after_a() {
-        a_load_after_a_miss_whose_entry_appeared_is_not_rewritten_but_a_rejected_one_is();
-        a_pinned_write_goes_ahead_while_the_in_flight_quarter_is_full();
+    fn a_load_after_write_cases() {
+        crate::tests::test_support::run_cases!(
+            a_load_after_a_miss_whose_entry_appeared_is_not_rewritten_but_a_rejected_one_is,
+            a_pinned_write_goes_ahead_while_the_in_flight_quarter_is_full,
+        );
     }
 }
 
@@ -2887,11 +2921,13 @@ mod wiring {
     }
 
     #[test]
-    fn scenario_group_18_a_call_served_from() {
-        a_call_served_from_memory_keeps_its_entry_recent();
-        the_registered_runner_survives_a_flood();
-        a_runner_a_record_names_is_pinned_though_another_is_registered();
-        no_bound_wait_runs_under_the_pre_cache_guard();
+    fn a_call_served_runner_record_wait_cases() {
+        crate::tests::test_support::run_cases!(
+            a_call_served_from_memory_keeps_its_entry_recent,
+            the_registered_runner_survives_a_flood,
+            a_runner_a_record_names_is_pinned_though_another_is_registered,
+            no_bound_wait_runs_under_the_pre_cache_guard,
+        );
     }
 
     fn a_lazy_loads_lock_wait_is_the_call_budget_not_the_deploy_budget() {
@@ -2946,10 +2982,12 @@ mod wiring {
     }
 
     #[test]
-    fn scenario_group_19_a_lazy_loads_lock() {
-        a_lazy_loads_lock_wait_is_the_call_budget_not_the_deploy_budget();
-        a_deploy_waits_up_to_its_own_two_second_budget();
-        a_settle_that_times_out_leaves_no_file_in_flight_and_never_undercounts();
+    fn a_lazy_loads_waits_times_cases() {
+        crate::tests::test_support::run_cases!(
+            a_lazy_loads_lock_wait_is_the_call_budget_not_the_deploy_budget,
+            a_deploy_waits_up_to_its_own_two_second_budget,
+            a_settle_that_times_out_leaves_no_file_in_flight_and_never_undercounts,
+        );
     }
 }
 
@@ -3177,11 +3215,13 @@ mod needs_wiring {
     }
 
     #[test]
-    fn scenario_group_20_runners_over_the_cap() {
-        runners_over_the_cap_warn_stay_and_are_rewritten();
-        the_hold_evicts_nothing_and_the_boot_pass_rearms();
-        a_failed_probe_makes_the_cache_read_only();
-        bound_skips_warn_once_then_log_at_debug_after_the_boot_warning();
+    fn runners_over_warn_evicts_probe_once_cases() {
+        crate::tests::test_support::run_cases!(
+            runners_over_the_cap_warn_stay_and_are_rewritten,
+            the_hold_evicts_nothing_and_the_boot_pass_rearms,
+            a_failed_probe_makes_the_cache_read_only,
+            bound_skips_warn_once_then_log_at_debug_after_the_boot_warning,
+        );
     }
 }
 

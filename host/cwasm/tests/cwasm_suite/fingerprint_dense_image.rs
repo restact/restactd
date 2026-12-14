@@ -1,4 +1,7 @@
 //! `Fingerprint::of` covers `memory_guaranteed_dense_image_size`.
+//!
+//! The setting sits outside Wasmtime's compatibility hash yet changes the compiled artifact, so two
+//! engines that differ only in it must not share cache entries: the fingerprint has to differ.
 
 use restact_cwasm::Fingerprint;
 use wasmtime::{Config, Engine};

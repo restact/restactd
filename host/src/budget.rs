@@ -1500,10 +1500,12 @@ mod tests {
             let err = resolve_budget(e.ctx(), None, "alice").expect_err("no budget path");
             assert_eq!(refused_code(&err), BUDGET_UNCONFIGURED);
     }
-        a_sub_ceiling_refusal_names_no_principal();
-        an_owner_mismatch_refusal_names_no_principal();
-        a_malformed_caller_sub_ceiling_entry_names_no_principal();
-        resolve_budget_refuses_no_budget_configured();
+        crate::tests::test_support::run_cases!(
+            a_sub_ceiling_refusal_names_no_principal,
+            an_owner_mismatch_refusal_names_no_principal,
+            a_malformed_caller_sub_ceiling_entry_names_no_principal,
+            resolve_budget_refuses_no_budget_configured,
+        );
     }
 
     #[test]
@@ -1556,10 +1558,12 @@ mod tests {
             let err = resolve_budget(e.ctx(), Some("ws/b"), "alice").expect_err("write list not literal owner");
             assert_eq!(refused_code(&err), BUDGET_UNGOVERNED);
     }
-        resolve_budget_refuses_absent_state();
-        resolve_budget_refuses_owner_mismatch_b1();
-        resolve_budget_admits_owner_equality_regardless_of_anchor_shape();
-        resolve_budget_refuses_ungoverned_write_list();
+        crate::tests::test_support::run_cases!(
+            resolve_budget_refuses_absent_state,
+            resolve_budget_refuses_owner_mismatch_b1,
+            resolve_budget_admits_owner_equality_regardless_of_anchor_shape,
+            resolve_budget_refuses_ungoverned_write_list,
+        );
     }
 
     // ---- reserve / reconcile: the tier ladder -----------------------------
@@ -1642,6 +1646,8 @@ mod tests {
             );
             assert_eq!(refused_code(&resolve_budget(e.ctx(), Some("ws/b"), "alice").unwrap_err()), BUDGET_UNCONFIGURED);
     }
+        /// ADR-0148 D1: a state object that also holds `$blob` keeps a tag covering its members, so
+        /// `reserve` commits its CAS (it does not end `busy`) and every call is counted.
         fn reserve_on_a_state_that_holds_a_blob_commits_and_counts_every_call() {
             let e = exec();
             e.object_put_blob("ws/b/state", &owner_p("alice"), "application/octet-stream", vec![1], None).expect("blob");
@@ -1652,10 +1658,12 @@ mod tests {
             assert_eq!((r1.seq, r2.seq), (1, 2));
             assert_eq!(json_dec0(&read_totals(&e, "ws/b", "alice"), "calls"), 2);
     }
-        resolve_budget_refuses_ungoverned_delete_list();
-        resolve_budget_refuses_legacy_top_level_members();
-        resolve_budget_refuses_unusable_totals_variants();
-        reserve_on_a_state_that_holds_a_blob_commits_and_counts_every_call();
+        crate::tests::test_support::run_cases!(
+            resolve_budget_refuses_ungoverned_delete_list,
+            resolve_budget_refuses_legacy_top_level_members,
+            resolve_budget_refuses_unusable_totals_variants,
+            reserve_on_a_state_that_holds_a_blob_commits_and_counts_every_call,
+        );
     }
 
     #[test]
@@ -1727,10 +1735,12 @@ mod tests {
             assert_eq!(row.str_of("cacheState"), Some("warm"));
             assert_eq!(row.str_of("inputTokens"), Some("100"));
     }
-        reserve_then_reconcile_tier0_never_tracks_usd();
-        reserve_then_reconcile_tier1_bills_the_estimate();
-        tier2_arithmetic_matches_the_consumer_fixture();
-        reserve_then_reconcile_tier2_bills_real_usage_and_marks_warm();
+        crate::tests::test_support::run_cases!(
+            reserve_then_reconcile_tier0_never_tracks_usd,
+            reserve_then_reconcile_tier1_bills_the_estimate,
+            tier2_arithmetic_matches_the_consumer_fixture,
+            reserve_then_reconcile_tier2_bills_real_usage_and_marks_warm,
+        );
     }
 
     #[test]
@@ -1806,6 +1816,11 @@ mod tests {
                  not just a coincidentally-equal one"
             );
     }
+        /// I-1 (the reviewer's PD probe): a reservation that
+        /// was already folded (its estimate banked as a PLACEHOLDER, its row
+        /// stamped `folded`/`foldedAt`, no `reconciledAt`) must still receive its
+        /// one real reconcile — the row ends up with the REAL usage, not stuck at
+        /// the folded estimate.
         fn reconcile_after_fold_writes_the_row_with_the_real_usage_not_the_folded_estimate() {
             let e = exec();
             seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))))]));
@@ -1841,14 +1856,22 @@ mod tests {
             assert!(row.contains_key("reconciledAt"), "the one real reconcile has now landed");
             assert_eq!(row.str_of("folded"), Some("true"), "the fold's own stamp is carried, not erased");
     }
-        reserve_then_reconcile_tier2_no_usage_block_bills_the_estimate();
-        reserve_then_reconcile_failed_bills_the_estimate_conservatively();
-        reconcile_is_idempotent_a_reconciled_row_is_never_rewritten();
-        reconcile_after_fold_writes_the_row_with_the_real_usage_not_the_folded_estimate();
+        crate::tests::test_support::run_cases!(
+            reserve_then_reconcile_tier2_no_usage_block_bills_the_estimate,
+            reserve_then_reconcile_failed_bills_the_estimate_conservatively,
+            reconcile_is_idempotent_a_reconciled_row_is_never_rewritten,
+            reconcile_after_fold_writes_the_row_with_the_real_usage_not_the_folded_estimate,
+        );
     }
 
     #[test]
     fn reconcile_after_fold_applies_cases() {
+        /// C1 (reviewer's reproduction): a reservation that
+        /// has already been folded (its `openReservations` entry removed, its
+        /// estimate already banked from reserved to spent) must be reconciled
+        /// exactly ONCE for real money. Before the fix, `reconcile` applied its
+        /// totals deltas unconditionally, so the SAME call was banked twice —
+        /// once by the fold, once by the reconcile that arrives after it.
         fn reconcile_after_fold_applies_only_the_correction_not_a_second_charge() {
             let e = exec();
             seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))))]));
@@ -1872,6 +1895,12 @@ mod tests {
                  reconcile must apply a zero correction, not double-bill"
             );
     }
+        /// I1: the row's birth `$policy`/`$owner` — ADR-0087's
+        /// birth idiom, and §8's "the birth `$policy`, owner-only mutability …
+        /// unchanged" sentence — had ZERO test surface before this. Pinned by
+        /// reading the row back through the host's ordinary `object_owner`/
+        /// `object_own_policy_raw` (the SAME accessors `resolve_budget` itself
+        /// uses on `state`), never by reaching into `birth_row`'s internals.
         fn ledger_row_is_born_with_state_owner_and_state_read_matchers_write_delete_owner_only() {
             let e = exec();
             seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))))]));
@@ -1912,14 +1941,20 @@ mod tests {
             let err = reserve(e.ctx(), &b, req("bob", 1, 1_001), WALL, 1_000, FOLD_AFTER).expect_err("over root ceiling");
             assert_eq!(refused_code(&err), BUDGET_EXHAUSTED);
     }
-        reconcile_after_fold_applies_only_the_correction_not_a_second_charge();
-        ledger_row_is_born_with_state_owner_and_state_read_matchers_write_delete_owner_only();
-        reserve_refuses_root_call_ceiling();
-        reserve_refuses_root_usd_ceiling();
+        crate::tests::test_support::run_cases!(
+            reconcile_after_fold_applies_only_the_correction_not_a_second_charge,
+            ledger_row_is_born_with_state_owner_and_state_read_matchers_write_delete_owner_only,
+            reserve_refuses_root_call_ceiling,
+            reserve_refuses_root_usd_ceiling,
+        );
     }
 
     #[test]
     fn reserve_admits_the_root_cases() {
+        /// M-2: the review's Mutation M5 (`> cu` → `>= cu`
+        /// at `budget.rs:334`) SURVIVED all existing tests — only the N+1 case
+        /// (`reserve_refuses_root_usd_ceiling`) was covered. An estimate exactly
+        /// AT the ceiling must be admitted, not refused.
         fn reserve_admits_the_root_usd_ceiling_exactly_at_the_boundary() {
             let e = exec();
             let mut attrs = BTreeMap::new();
@@ -1931,6 +1966,18 @@ mod tests {
                 .expect("an estimate exactly AT the ceiling is admitted, not refused");
             assert_eq!(r.estimate_usd_micros, 1_000);
     }
+        /// I-3 delta 4: the HOST's own admission formula
+        /// already reads `spent + reserved + estimate` against the ceiling — this
+        /// pins it with a LIVE reservation already open, not just spent history.
+        /// (The consumer's own writer omitting `reservedUsdMicros` from its own
+        /// admission check is a SEPARATE defect, dispatched separately — this
+        /// test only verifies and pins the host's own half.)
+        ///
+        /// n-4: the SAME property, for the SUB-ceiling's
+        /// own `s_reserved` term — a live per-subject reservation must count
+        /// against `subCeilings[principal]` too, not just that subject's spend
+        /// history. Root headroom is left wide open here so only the sub-ceiling
+        /// comparison can refuse.
         fn reserve_admission_counts_a_live_reservation_not_just_spent() {
             let e = exec();
             let mut attrs = BTreeMap::new();
@@ -1993,10 +2040,12 @@ mod tests {
             // carol has no subCeilings entry -> bounded by root only.
             assert!(reserve(e.ctx(), &b, req("carol", 1, 5_000), WALL, 1_000, FOLD_AFTER).is_ok());
     }
-        reserve_admits_the_root_usd_ceiling_exactly_at_the_boundary();
-        reserve_admission_counts_a_live_reservation_not_just_spent();
-        reserve_refuses_subject_sub_ceiling_while_root_has_headroom();
-        reserve_admits_a_different_subject_when_root_far_from_exhausted();
+        crate::tests::test_support::run_cases!(
+            reserve_admits_the_root_usd_ceiling_exactly_at_the_boundary,
+            reserve_admission_counts_a_live_reservation_not_just_spent,
+            reserve_refuses_subject_sub_ceiling_while_root_has_headroom,
+            reserve_admits_a_different_subject_when_root_far_from_exhausted,
+        );
     }
 
     // ---- #882: ceilings stored with the wrong shape fail closed -----------
@@ -2073,10 +2122,12 @@ mod tests {
             let huge = json!("42535295865117307932921825928971026432"); // 2^125
             assert_unconfigured_naming("overflow", "periodSeconds", reserve_with(vec![("periodSeconds", huge)]));
     }
-        reserve_converse_root_exhausted_before_subject();
-        reserve_refuses_a_root_member_stored_with_the_wrong_shape();
-        reserve_refuses_a_malformed_ceiling_at_tier_zero_too();
-        reserve_refuses_a_period_that_overflows_the_rollover_arithmetic();
+        crate::tests::test_support::run_cases!(
+            reserve_converse_root_exhausted_before_subject,
+            reserve_refuses_a_root_member_stored_with_the_wrong_shape,
+            reserve_refuses_a_malformed_ceiling_at_tier_zero_too,
+            reserve_refuses_a_period_that_overflows_the_rollover_arithmetic,
+        );
     }
 
     #[test]
@@ -2122,10 +2173,12 @@ mod tests {
             let (r, _, _) = reserve_with(vec![("subCeilings", sc(json!({"carol": "junk", "dave": {"ceilingUsdMicros": 7}})))]);
             r.expect("a malformed entry for another principal is not inspected");
     }
-        reserve_refuses_a_period_start_that_overflows_the_rollover_arithmetic();
-        reserve_admits_a_zero_period_without_rolling();
-        reserve_refuses_malformed_sub_ceilings();
-        reserve_still_admits_absent_and_ignorable_ceiling_members();
+        crate::tests::test_support::run_cases!(
+            reserve_refuses_a_period_start_that_overflows_the_rollover_arithmetic,
+            reserve_admits_a_zero_period_without_rolling,
+            reserve_refuses_malformed_sub_ceilings,
+            reserve_still_admits_absent_and_ignorable_ceiling_members,
+        );
     }
 
     // ---- #886: `totals` sub-members stored with the wrong shape fail closed ----
@@ -2209,10 +2262,12 @@ mod tests {
                 }
             }
     }
-        reserve_still_enforces_well_formed_string_ceilings();
-        reserve_refuses_a_malformed_root_accrual_member();
-        reserve_refuses_a_malformed_container_member();
-        reserve_refuses_a_malformed_by_subject_entry_for_the_caller_or_another_principal();
+        crate::tests::test_support::run_cases!(
+            reserve_still_enforces_well_formed_string_ceilings,
+            reserve_refuses_a_malformed_root_accrual_member,
+            reserve_refuses_a_malformed_container_member,
+            reserve_refuses_a_malformed_by_subject_entry_for_the_caller_or_another_principal,
+        );
     }
 
     /// Reserve once against good totals, replace the stored `totals` with `corrupt`
@@ -2325,10 +2380,12 @@ mod tests {
                 assert_eq!(before, after, "{label}: reconcile must not rewrite a malformed totals (the embedder's value survives)");
             }
     }
-        reserve_refuses_a_malformed_open_or_folded_reservation_entry();
-        reserve_still_admits_absent_accrual_members_and_reads_them_as_zero();
-        a_well_formed_envelope_reserves_and_carries_unknown_members_through();
-        reconcile_over_a_malformed_envelope_writes_nothing_and_refuses();
+        crate::tests::test_support::run_cases!(
+            reserve_refuses_a_malformed_open_or_folded_reservation_entry,
+            reserve_still_admits_absent_accrual_members_and_reads_them_as_zero,
+            a_well_formed_envelope_reserves_and_carries_unknown_members_through,
+            reconcile_over_a_malformed_envelope_writes_nothing_and_refuses,
+        );
     }
 
     #[test]
@@ -2406,10 +2463,12 @@ mod tests {
             assert_eq!(json_dec0(bob, "calls"), 1);
             assert_eq!(json_dec0(bob, "reservedUsdMicros"), 50, "reserved is carried across rollover, never reset");
     }
-        release_over_a_malformed_envelope_writes_no_totals_but_marks_the_row_first();
-        a_malformed_bysubject_detail_never_names_a_principal();
-        reconcile_over_a_well_formed_envelope_carries_unknown_members_through();
-        rollover_snaps_to_the_grid_not_to_now();
+        crate::tests::test_support::run_cases!(
+            release_over_a_malformed_envelope_writes_no_totals_but_marks_the_row_first,
+            a_malformed_bysubject_detail_never_names_a_principal,
+            reconcile_over_a_well_formed_envelope_carries_unknown_members_through,
+            rollover_snaps_to_the_grid_not_to_now,
+        );
     }
 
     // ---- fold ------------------------------------------------------------
@@ -2456,6 +2515,16 @@ mod tests {
             let end = read_totals(&e, "ws/b", "alice");
             assert_eq!(json_dec0(&end, "spentUsdMicros"), 250, "accounting lands even with the row absent");
     }
+        /// m-3: a "crash between `release`'s two writes" —
+        /// the row lands (`release_row`) but the totals compensation write
+        /// (`release_reservation`) never runs (simulated here by calling the two
+        /// halves directly and skipping the second, rather than through
+        /// `release()`). The reservation stays open in `openReservations`, so it
+        /// eventually ages into a LATER fold. Before this fix that fold would
+        /// bank the reservation's stale ESTIMATE as spent — billing a call the
+        /// row itself already recorded as free. m-3's self-heal: `fold_expired`
+        /// consults the row and, finding it already terminal, banks the row's
+        /// own real figure (0) instead.
         fn a_crash_between_releases_two_writes_self_heals_at_the_next_fold_without_double_billing() {
             let e = exec();
             seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))))]));
@@ -2494,14 +2563,26 @@ mod tests {
             assert_eq!(json_dec0(&end, "reservedUsdMicros"), 250, "young reservation still open");
             assert_eq!(json_dec0(&end, "spentUsdMicros"), 0);
     }
-        fold_moves_spend_and_stamps_a_present_row();
-        fold_moves_spend_even_when_the_row_is_absent();
-        a_crash_between_releases_two_writes_self_heals_at_the_next_fold_without_double_billing();
-        fold_leaves_a_young_reservation_untouched();
+        crate::tests::test_support::run_cases!(
+            fold_moves_spend_and_stamps_a_present_row,
+            fold_moves_spend_even_when_the_row_is_absent,
+            a_crash_between_releases_two_writes_self_heals_at_the_next_fold_without_double_billing,
+            fold_leaves_a_young_reservation_untouched,
+        );
     }
 
     #[test]
     fn reconcile_twice_after_the_cases() {
+        /// n-1, the reviewer's probe P1 promoted to a
+        /// shipped test: a `reconcile` that ARRIVES A SECOND TIME after the row
+        /// is gone — the row write failed, or was never attempted, or the row
+        /// was pruned/deleted by something else — must be idempotent on the
+        /// SAME totals-committed state a first reconcile with no row at all
+        /// would see. Before this fix, `reconcile`'s absent-`openReservations`
+        /// branch always applied the `actual − estimate` correction, mistaking
+        /// "the row happens to be gone" for "this was folded" — so a second
+        /// reconcile on an already-reconciled-but-rowless reservation re-applied
+        /// the correction and erased the first reconcile's own spend.
         fn reconcile_twice_after_the_row_is_gone_is_idempotent_on_totals() {
             let e = exec();
             seed_state(
@@ -2549,6 +2630,9 @@ mod tests {
             );
             assert_eq!(json_dec0(&after2, "reservedUsdMicros"), 0);
     }
+        /// Contention on the ledger is a capacity refusal with the same fallback as every other
+        /// (retry later), so it answers the registered `unavailable`, not a code of its own. Spelled as
+        /// a literal so the test does not move with the constant it replaces.
         fn reserve_refuses_unavailable_once_the_wall_budget_is_exhausted() {
             let e = exec();
             seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))))]));
@@ -2558,6 +2642,13 @@ mod tests {
             assert_eq!(refused_code(&err), "unavailable");
             assert_ne!(refused_code(&err), "egress-busy", "the retired name must not come back");
     }
+        /// The probabilistic half: under REAL sustained contention from many
+        /// writers, `reserve` retries on every `412` rather than surfacing it
+        /// directly — proven by these threads producing a positive `conflicts`
+        /// count while `reserve` still eventually lands (this repo's per-object
+        /// write lock is FAIR, not adversarial, so an unbounded wall budget always
+        /// eventually wins; a starved-forever outcome needs the wall budget itself
+        /// to run out, covered deterministically above).
         fn reserve_retries_through_real_contention_and_still_lands() {
             let e = Arc::new(exec());
             seed_state(&e, "ws/b", "alice", BTreeMap::from([("totals".to_string(), serde_json::Value::from(totals_str(&base_totals(0))))]));
@@ -2630,16 +2721,29 @@ mod tests {
             let open = after.get("openReservations").and_then(Value::as_object);
             assert!(open.map(|o| o.is_empty()).unwrap_or(true));
     }
-        reconcile_twice_after_the_row_is_gone_is_idempotent_on_totals();
-        reserve_refuses_unavailable_once_the_wall_budget_is_exhausted();
-        reserve_retries_through_real_contention_and_still_lands();
-        a_ledger_the_owner_cannot_write_releases_the_reservation_and_refuses_ungoverned();
+        crate::tests::test_support::run_cases!(
+            reconcile_twice_after_the_row_is_gone_is_idempotent_on_totals,
+            reserve_refuses_unavailable_once_the_wall_budget_is_exhausted,
+            reserve_retries_through_real_contention_and_still_lands,
+            a_ledger_the_owner_cannot_write_releases_the_reservation_and_refuses_ungoverned,
+        );
     }
 
     // ---- release/reconcile ordering and idempotency --
 
     #[test]
     fn release_row_first_a_cases() {
+        /// n-2: [`release`]'s row-FIRST order, pinned by making `release_row`'s
+        /// own write genuinely fail (a row governed by someone else's `$policy`,
+        /// not the budget owner) while `release_reservation`'s totals write would
+        /// otherwise succeed cleanly. `totals` and the row are seeded directly —
+        /// standing in for a reservation `reserve` already admitted — since a
+        /// row already misgoverned this way can never be BORN by `reserve`
+        /// itself (that is `a_ledger_the_owner_cannot_write_…`, a different
+        /// scenario: refusal at birth, not at release). Under row-first the `?`
+        /// after `release_row` returns before `release_reservation` ever runs,
+        /// so `reservedUsdMicros` stays exactly 500; under totals-first it would
+        /// already read 0 by the time the row's failure is discovered.
         fn release_row_first_a_governed_row_leaves_totals_untouched_when_the_row_write_fails() {
             let e = exec();
             let eve = owner_p("eve");
@@ -2687,6 +2791,21 @@ mod tests {
                 "row-first: release_row's refusal must return before release_reservation ever touches totals"
             );
     }
+        /// n-2's other half: [`reconcile`]'s totals-FIRST order — the opposite of
+        /// [`release`]'s row-first order above, and deliberately so (the ruling
+        /// clause). Same construction (a row governed by someone else's
+        /// `$policy`, seeded directly alongside totals standing in for an
+        /// already-admitted reservation), but the assertion is the MIRROR of the
+        /// row-first test's: under totals-first, `reconcile_totals`'s CAS has
+        /// already landed (`reservedUsdMicros` -> 0, `spentUsdMicros` -> the
+        /// actual) by the time `update_row`'s write is discovered to be refused,
+        /// so totals show the settlement even though `reconcile()` still
+        /// surfaces the row's `Err`. Under a (wrong) row-first reconcile, the
+        /// row's `?` would return before `reconcile_totals` ever ran, and totals
+        /// would stay at the pre-reconcile figures — this is exactly what a
+        /// reverted totals-first-to-row-first mutation flips, and this test
+        /// catches it (unlike `reconcile_crash_between_totals_and_the_row_…`
+        /// below, whose two idempotent no-op arms mask an ordering swap).
         fn reconcile_totals_first_a_governed_row_leaves_totals_updated_even_when_the_row_write_fails() {
             let e = exec();
             let eve = owner_p("eve");
@@ -2739,6 +2858,10 @@ mod tests {
                 "totals-first: the actual was already banked before the row's refusal surfaced"
             );
     }
+        /// n-3: the reviewer's probe P2 promoted to a shipped test — releasing
+        /// the SAME reservation twice must never eat an UNRELATED live
+        /// reservation's headroom. This is the only test that exercises
+        /// `release_reservation`'s `still_open` guard (arm 1's own condition).
         fn release_twice_does_not_eat_an_unrelated_live_reservations_headroom() {
             let e = exec();
             seed_state(
@@ -2768,6 +2891,12 @@ mod tests {
                 "n-3 (P2): a second release must never eat an unrelated live reservation's headroom"
             );
     }
+        /// The release-after-fold probe: a reservation whose row hasn't gone
+        /// terminal ages into a fold (banking its estimate as a PLACEHOLDER
+        /// spend, §8 item 4), and only THEN is `release`d — the call never
+        /// actually happened. Arm 2 (folded) must reverse that placeholder spend
+        /// back out, leaving `reservedUsdMicros` at 0 (already resolved by the
+        /// fold) and `spentUsdMicros` back to its pre-fold value.
         fn release_after_fold_reverses_the_banked_estimate_back_out() {
             let e = exec();
             seed_state(
@@ -2815,10 +2944,12 @@ mod tests {
                 "the call never happened — the placeholder spend must come back out, back to pre-fold"
             );
     }
-        release_row_first_a_governed_row_leaves_totals_untouched_when_the_row_write_fails();
-        reconcile_totals_first_a_governed_row_leaves_totals_updated_even_when_the_row_write_fails();
-        release_twice_does_not_eat_an_unrelated_live_reservations_headroom();
-        release_after_fold_reverses_the_banked_estimate_back_out();
+        crate::tests::test_support::run_cases!(
+            release_row_first_a_governed_row_leaves_totals_untouched_when_the_row_write_fails,
+            reconcile_totals_first_a_governed_row_leaves_totals_updated_even_when_the_row_write_fails,
+            release_twice_does_not_eat_an_unrelated_live_reservations_headroom,
+            release_after_fold_reverses_the_banked_estimate_back_out,
+        );
     }
 
     // ---- concurrency: the host's `object_put`+If-Match vs an embedder's own --
@@ -2969,6 +3100,12 @@ mod tests {
 
     #[test]
     fn reconcile_crash_between_totals_cases() {
+        /// n-2's other half: [`reconcile`]'s own ordering — totals land, THEN the
+        /// row — pinned the same way the fold self-heal test pins `release`'s
+        /// order: simulate the crash by calling [`reconcile_totals`] directly
+        /// (skipping [`update_row`] entirely), then retry through the REAL
+        /// `reconcile()`. (a) totals are already resolved after the simulated
+        /// crash; (b) the retry is a no-op on totals and still completes the row.
         fn reconcile_crash_between_totals_and_the_row_then_a_retry_completes_the_row() {
             let e = exec();
             seed_state(
@@ -3086,10 +3223,12 @@ mod tests {
         fn concurrency_a2_host_reserve_races_a_verb_tier_set_at_if_writer() {
             run_concurrency_pair(set_at_if_write);
     }
-        reconcile_crash_between_totals_and_the_row_then_a_retry_completes_the_row();
-        unknown_members_survive_reserve_and_reconcile_and_fold_and_rollover();
-        concurrency_a1_host_reserve_races_an_if_match_embedder_writer();
-        concurrency_a2_host_reserve_races_a_verb_tier_set_at_if_writer();
+        crate::tests::test_support::run_cases!(
+            reconcile_crash_between_totals_and_the_row_then_a_retry_completes_the_row,
+            unknown_members_survive_reserve_and_reconcile_and_fold_and_rollover,
+            concurrency_a1_host_reserve_races_an_if_match_embedder_writer,
+            concurrency_a2_host_reserve_races_a_verb_tier_set_at_if_writer,
+        );
     }
     // ======================================================================
     // Fix round 4 — new pinning tests (r-1/r-2 probes, r-3/r-4
@@ -3098,6 +3237,15 @@ mod tests {
 
     #[test]
     fn release_retry_after_a_cases() {
+        /// r-1 + r-2, PR1: after a release whose row write
+        /// landed but totals compensation was lost to a concurrent fold (the
+        /// fold self-heals by consulting the now-terminal row, banking `0`, not
+        /// the held `500`), a caller's retry of the SAME release must be a pure
+        /// no-op — an UNRELATED prior spend survives untouched. Was RED on
+        /// 243d32e: the pre-r-1 fold recorded ONLY `estimate` (no separate
+        /// `banked`), so `release`'s arm-2 correction subtracted the held `500`
+        /// a SECOND time, landing at `500` instead of `1000` (captured:
+        /// `left: 500, right: 1000`).
         fn release_retry_after_a_release_crash_and_fold_leaves_unrelated_spend_intact_pr1() {
             let e = exec();
             let mut totals = base_totals(0);
@@ -3136,6 +3284,17 @@ mod tests {
                 "PR1: unrelated spend must survive intact"
             );
     }
+        /// PR2: the same crash+fold as PR1, but a reconcile arrives instead of a
+        /// release retry. r-2's upfront terminal-row precheck (the row is
+        /// already `released`) makes this a TRUE no-op before any totals CAS —
+        /// so this lands at `1000`, not the review's literal illustrative
+        /// "1200": that number evaluated r-1 in isolation, without r-2's
+        /// precheck also landing in the SAME round (see task-t72-report.md's
+        /// "Fix round 4" for the reconciliation). Was RED on 243d32e: no
+        /// upfront check existed there, so the pre-fix reconcile ran its arm-2
+        /// correction against the held estimate, billing `actual − estimate =
+        /// 200 − 500`, saturating to land at `700` (captured:
+        /// `left: 700, right: 1000`).
         fn reconcile_after_a_release_crash_and_fold_is_a_true_no_op_pr2() {
             let e = exec();
             let mut totals = base_totals(0);
@@ -3176,6 +3335,13 @@ mod tests {
                 "PR2 (combined r-1+r-2): must be a true no-op"
             );
     }
+        /// PR8 (r-2): a released row — no fold ever involved — must never be
+        /// billed by a later reconcile. Was RED on 243d32e (no upfront check):
+        /// the pre-fix reconcile found `openReservations[seq]` STILL present
+        /// (the row-first release write landed but the row's own totals
+        /// compensation never ran, simulating that exact crash) and billed the
+        /// full `200` in arm 1 against a call the row already says never
+        /// happened (captured: `left: 200, right: 0`).
         fn a_released_row_is_never_billed_by_a_later_reconcile_pr8() {
             let e = exec();
             seed_state(
@@ -3215,6 +3381,16 @@ mod tests {
                 "totals are untouched by the no-op reconcile"
             );
     }
+        /// PR4a: the mirror of PR2/PR8 —
+        /// release-after-reconcile, no fold involved. A full `reconcile()`
+        /// already consumed `openReservations[seq]` (arm 1: `reserved -= 500`,
+        /// `spent += 200`) and marked the row `Terminal(200)`; a `release()`
+        /// arriving afterward finds neither `openReservations` nor
+        /// `foldedReservations` still carrying this seq (release_reservation's
+        /// arm 3, decided from totals alone, never the row) and its row-half is
+        /// separately a no-op on an already-terminal row — so `spentUsdMicros`
+        /// and `calls` must be byte-identical before and after. `reserved-after-
+        /// reconcile is unpinned` per the finding — this pins it.
         fn release_after_a_full_reconcile_is_a_true_no_op_pr4a() {
             let e = exec();
             seed_state(
@@ -3251,14 +3427,23 @@ mod tests {
                 "PR4a: release-after-reconcile never decrements calls a second time"
             );
     }
-        release_retry_after_a_release_crash_and_fold_leaves_unrelated_spend_intact_pr1();
-        reconcile_after_a_release_crash_and_fold_is_a_true_no_op_pr2();
-        a_released_row_is_never_billed_by_a_later_reconcile_pr8();
-        release_after_a_full_reconcile_is_a_true_no_op_pr4a();
+        crate::tests::test_support::run_cases!(
+            release_retry_after_a_release_crash_and_fold_leaves_unrelated_spend_intact_pr1,
+            reconcile_after_a_release_crash_and_fold_is_a_true_no_op_pr2,
+            a_released_row_is_never_billed_by_a_later_reconcile_pr8,
+            release_after_a_full_reconcile_is_a_true_no_op_pr4a,
+        );
     }
 
     #[test]
     fn release_after_a_reconcile_cases() {
+        /// PR4b: release-after-reconcile AFTER a
+        /// fold banked the estimate first — a fold banks 500 as a placeholder
+        /// spend (r-1), the reconcile's arm 2 corrects it to the real 200
+        /// (`spent -= (banked − actual)` since `actual < banked`) and consumes
+        /// `foldedReservations[seq]`, then a `release()` arriving afterward
+        /// finds neither map still carrying this seq — the same true no-op as
+        /// PR4a, reached via the fold path instead of the direct-reconcile one.
         fn release_after_a_reconcile_that_followed_a_fold_is_a_true_no_op_pr4b() {
             let e = exec();
             seed_state(
@@ -3317,6 +3502,16 @@ mod tests {
                  (bob's own release is arm 3's no-op; carol's fold-triggering reserve is still live)"
             );
     }
+        /// r-3: pin arm-2 entry consumption for reconcile with a NONZERO
+        /// correction (held=500, settled=200 — asymmetric, so a re-applied
+        /// correction is visible). White-box (direct `reconcile_totals` calls,
+        /// bypassing `update_row`/r-2's row-terminal precheck) because the
+        /// public `reconcile()` API's SECOND call would be intercepted by r-2's
+        /// own upfront check before ever reaching arm 3 — this test exists to
+        /// pin `reconcile_totals`'s OWN arm-2-then-arm-3 transition,
+        /// independent of that precheck. Mutation M2a (deleting
+        /// `reconcile_totals`'s `folded_map.remove()`) must make the second
+        /// call re-apply the correction and this test die.
         fn reconcile_totals_consumes_its_folded_entry_after_a_fold_with_a_nonzero_delta_r3() {
             let e = exec();
             seed_state(
@@ -3382,6 +3577,16 @@ mod tests {
                 "r-3: a second arrival must not re-apply the correction"
             );
     }
+        /// r-3: release's twin — pin arm-2 entry consumption with a NONZERO
+        /// correction (fold banks 500 as spent; release's arm-2 subtracts it
+        /// back out) via the PUBLIC `release()` API called twice. Unlike
+        /// reconcile, `release_reservation` carries no upfront row-terminal
+        /// precheck (only `release_row`'s own idempotency, which never touches
+        /// totals) — the second call's row half is a no-op, but its totals half
+        /// still exercises `release_reservation`'s own arm-2 -> arm-3
+        /// transition directly. Mutation M2b (deleting `release_reservation`'s
+        /// `folded_map.remove()`) must make the second call re-subtract 500 and
+        /// this test die.
         fn release_consumes_its_folded_entry_after_a_fold_with_a_nonzero_delta_r3() {
             let e = exec();
             seed_state(
@@ -3431,6 +3636,13 @@ mod tests {
                 "r-3: a second release must not re-subtract"
             );
     }
+        /// r-4 (+r-6): `prune_folded_reservations` must run inside EVERY
+        /// totals-CAS writer, not just `reserve`'s fold pass — otherwise the
+        /// bound is traffic-dependent on reserve() being called again. Three
+        /// folded entries age past the horizon; a `reconcile` of an UNRELATED,
+        /// still-open reservation is the only totals write that follows — and
+        /// it alone must empty `foldedReservations`. Mutation M3 (no-op the
+        /// prune call) must make this test die.
         fn prune_runs_inside_reconciles_own_totals_cas_not_only_reserves_r4() {
             let e = exec();
             seed_state(
@@ -3486,10 +3698,12 @@ mod tests {
                 "r-4: reconcile's own prune must empty the map, got {folded_end:?}"
             );
     }
-        release_after_a_reconcile_that_followed_a_fold_is_a_true_no_op_pr4b();
-        reconcile_totals_consumes_its_folded_entry_after_a_fold_with_a_nonzero_delta_r3();
-        release_consumes_its_folded_entry_after_a_fold_with_a_nonzero_delta_r3();
-        prune_runs_inside_reconciles_own_totals_cas_not_only_reserves_r4();
+        crate::tests::test_support::run_cases!(
+            release_after_a_reconcile_that_followed_a_fold_is_a_true_no_op_pr4b,
+            reconcile_totals_consumes_its_folded_entry_after_a_fold_with_a_nonzero_delta_r3,
+            release_consumes_its_folded_entry_after_a_fold_with_a_nonzero_delta_r3,
+            prune_runs_inside_reconciles_own_totals_cas_not_only_reserves_r4,
+        );
     }
 
     // ---- STRUCTURAL: seeded sequence-property test -------------------------
@@ -3971,6 +4185,15 @@ mod tests {
 
     #[test]
     fn fold_expireds_own_prune_cases() {
+        /// s-1 (re-review 4): the prune call
+        /// INSIDE `fold_expired` itself (`budget.rs:765`, reached only through
+        /// `reserve`) had zero test surface — the other two writers' prune
+        /// calls (`reconcile_totals`, `release_reservation`) are pinned above
+        /// and by the property test, but a workload with NO reconcile/release
+        /// at all (every call abandoned, only ever `reserve`d) is the one shape
+        /// `MpruneFold` (deleting that one line) survives 838/838 against.
+        /// Every writer here is `reserve` — never `reconcile`/`release` — so a
+        /// died assertion can only be `fold_expired`'s own internal prune.
         fn fold_expireds_own_prune_call_bounds_a_reserve_only_workload_s1() {
             let e = exec();
             seed_state(
@@ -4014,13 +4237,20 @@ mod tests {
                  {folded_end:?}"
             );
     }
+        /// STRUCTURAL: 320 deterministically seeded random
+        /// sequences (seeds `0..320`), each over 1-6 reservations, exercised
+        /// against the independent oracle above. Was RED on 243d32e — the
+        /// r-1 bug surfaces almost immediately; see task-t72-report.md's
+        /// "Fix round 4" for the first failing seed/step pasted verbatim.
         fn budget_plane_sequence_property_holds_the_oracle_over_320_random_sequences() {
             const SEEDS: u64 = 320;
             for seed in 0..SEEDS {
                 run_one_property_sequence(seed);
             }
     }
-        fold_expireds_own_prune_call_bounds_a_reserve_only_workload_s1();
-        budget_plane_sequence_property_holds_the_oracle_over_320_random_sequences();
+        crate::tests::test_support::run_cases!(
+            fold_expireds_own_prune_call_bounds_a_reserve_only_workload_s1,
+            budget_plane_sequence_property_holds_the_oracle_over_320_random_sequences,
+        );
     }
 }

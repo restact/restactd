@@ -321,11 +321,13 @@ async fn each_invariant_refuses_a_verify_deploy_and_deploys_nothing() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_01_a_verify_deploy_records() {
-    a_verify_deploy_records_the_gate_the_stamps_and_the_acceptor().await;
-    the_response_carries_warnings_always_and_the_effective_http().await;
-    a_profile_deploy_that_removes_http_warns().await;
-    each_invariant_refuses_a_verify_deploy_and_deploys_nothing().await;
+async fn a_verify_deploy_carries_removes_refuses_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_verify_deploy_records_the_gate_the_stamps_and_the_acceptor,
+        the_response_carries_warnings_always_and_the_effective_http,
+        a_profile_deploy_that_removes_http_warns,
+        each_invariant_refuses_a_verify_deploy_and_deploys_nothing,
+    );
 }
 
 async fn a_verify_deploy_whose_execute_does_not_admit_anonymous_says_so() {
@@ -400,11 +402,13 @@ async fn a_reference_outside_the_mount_is_secret_not_mount_before_anything_else(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_02_a_verify_deploy_whose() {
-    a_verify_deploy_whose_execute_does_not_admit_anonymous_says_so().await;
-    an_anonymous_owner_may_not_verify().await;
-    a_policy_write_that_drops_public_execute_is_refused().await;
-    a_reference_outside_the_mount_is_secret_not_mount_before_anything_else().await;
+async fn a_verify_deploy_owner_write_outside_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_verify_deploy_whose_execute_does_not_admit_anonymous_says_so,
+        an_anonymous_owner_may_not_verify,
+        a_policy_write_that_drops_public_execute_is_refused,
+        a_reference_outside_the_mount_is_secret_not_mount_before_anything_else,
+    );
 }
 
 async fn an_absent_or_unreadable_reference_is_secret_denied_alike_and_before_the_binding() {
@@ -501,11 +505,13 @@ async fn the_secret_checks_answer_the_first_that_applies() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_03_an_absent_or_unreadable() {
-    an_absent_or_unreadable_reference_is_secret_denied_alike_and_before_the_binding().await;
-    an_unbound_route_is_secret_not_bound_and_says_which_case_with_the_entry_expected().await;
-    a_short_key_is_secret_too_short_with_the_remedy_and_never_the_length().await;
-    the_secret_checks_answer_the_first_that_applies().await;
+async fn an_absent_unreadable_route_secret_checks_cases() {
+    crate::tests::test_support::run_async_cases!(
+        an_absent_or_unreadable_reference_is_secret_denied_alike_and_before_the_binding,
+        an_unbound_route_is_secret_not_bound_and_says_which_case_with_the_entry_expected,
+        a_short_key_is_secret_too_short_with_the_remedy_and_never_the_length,
+        the_secret_checks_answer_the_first_that_applies,
+    );
 }
 
 // ---- warnings ---------------------------------------------------------------------------------
@@ -608,11 +614,13 @@ async fn a_code_replacement_keeps_verify_and_who_accepted_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_04_a_secret_that_verifies() {
-    a_secret_that_verifies_two_routes_warns_and_one_that_verifies_one_does_not().await;
-    verify_on_a_caller_run_verb_that_imports_object_warns_of_anonymous_storage().await;
-    only_the_owner_sets_keeps_or_clears_verify().await;
-    a_code_replacement_keeps_verify_and_who_accepted_it().await;
+async fn a_secret_verifies_caller_owner_replacement_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_secret_that_verifies_two_routes_warns_and_one_that_verifies_one_does_not,
+        verify_on_a_caller_run_verb_that_imports_object_warns_of_anonymous_storage,
+        only_the_owner_sets_keeps_or_clears_verify,
+        a_code_replacement_keeps_verify_and_who_accepted_it,
+    );
 }
 
 async fn a_profile_deploy_that_omits_verify_keeps_the_gate_and_the_declared_headers() {
@@ -702,11 +710,13 @@ async fn clearing_the_gate_of_an_owner_run_verb_needs_runs_as() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_05_a_profile_deploy_that() {
-    a_profile_deploy_that_omits_verify_keeps_the_gate_and_the_declared_headers().await;
-    a_kept_gate_is_checked_against_the_reference_again().await;
-    a_rollback_keeps_verify().await;
-    clearing_the_gate_of_an_owner_run_verb_needs_runs_as().await;
+async fn a_profile_deploy_gate_keeps_owner_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_profile_deploy_that_omits_verify_keeps_the_gate_and_the_declared_headers,
+        a_kept_gate_is_checked_against_the_reference_again,
+        a_rollback_keeps_verify,
+        clearing_the_gate_of_an_owner_run_verb_needs_runs_as,
+    );
 }
 
 async fn clearing_with_runs_as_caller_deploys_and_the_verb_runs_as_the_caller() {
@@ -800,11 +810,13 @@ async fn llm_and_verify_refuse_each_other_whatever_the_order() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_06_clearing_with_runs_as() {
-    clearing_with_runs_as_caller_deploys_and_the_verb_runs_as_the_caller().await;
-    clearing_with_runs_as_owner_and_public_execute_deploys_with_a_warning().await;
-    clearing_the_gate_of_a_caller_run_verb_needs_no_runs_as().await;
-    llm_and_verify_refuse_each_other_whatever_the_order().await;
+async fn clearing_with_runs_owner_gate_verify_cases() {
+    crate::tests::test_support::run_async_cases!(
+        clearing_with_runs_as_caller_deploys_and_the_verb_runs_as_the_caller,
+        clearing_with_runs_as_owner_and_public_execute_deploys_with_a_warning,
+        clearing_the_gate_of_a_caller_run_verb_needs_no_runs_as,
+        llm_and_verify_refuse_each_other_whatever_the_order,
+    );
 }
 
 async fn a_code_replacement_that_adds_an_llm_import_to_a_verify_gated_verb_is_refused() {
@@ -864,11 +876,13 @@ async fn http_with_object_cas_is_refused_naming_both() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_07_a_code_replacement_that() {
-    a_code_replacement_that_adds_an_llm_import_to_a_verify_gated_verb_is_refused().await;
-    a_verify_gated_verb_that_does_not_import_llm_deploys_without_llm_deny().await;
-    the_llm_parameter_stays_strict_under_verify().await;
-    http_with_object_cas_is_refused_naming_both().await;
+async fn a_code_replacement_gated_parameter_object_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_code_replacement_that_adds_an_llm_import_to_a_verify_gated_verb_is_refused,
+        a_verify_gated_verb_that_does_not_import_llm_deploys_without_llm_deny,
+        the_llm_parameter_stays_strict_under_verify,
+        http_with_object_cas_is_refused_naming_both,
+    );
 }
 
 // ---- the parameter-list detail ------------------------------------------------------------------------------
@@ -945,10 +959,12 @@ async fn a_verify_gated_verb_answers_501_naming_webhook_verification_when_only_t
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_08_an_unadvertised_token_names() {
-    an_unadvertised_token_names_the_feature_in_the_unknown_parameter_detail().await;
-    no_deploy_detail_says_not_supported_by_this_server().await;
-    a_verify_gated_verb_answers_501_naming_webhook_verification_when_only_that_switch_is_off().await;
+async fn an_unadvertised_token_detail_gated_cases() {
+    crate::tests::test_support::run_async_cases!(
+        an_unadvertised_token_names_the_feature_in_the_unknown_parameter_detail,
+        no_deploy_detail_says_not_supported_by_this_server,
+        a_verify_gated_verb_answers_501_naming_webhook_verification_when_only_that_switch_is_off,
+    );
 }
 
 // ---- verify=none clears the http declaration with the gate (D22) ----------------------------------
@@ -999,10 +1015,12 @@ async fn a_code_replacement_with_a_verify_parameter_does_not_blame_the_switch() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_09_verify_none_without_http() {
-    verify_none_without_http_drops_the_declaration_and_warns().await;
-    verify_none_with_http_true_declares_http_again_without_the_gate().await;
-    a_code_replacement_with_a_verify_parameter_does_not_blame_the_switch().await;
+async fn verify_none_without_http_replacement_cases() {
+    crate::tests::test_support::run_async_cases!(
+        verify_none_without_http_drops_the_declaration_and_warns,
+        verify_none_with_http_true_declares_http_again_without_the_gate,
+        a_code_replacement_with_a_verify_parameter_does_not_blame_the_switch,
+    );
 }
 
 async fn a_repeated_verify_parameter_is_refused() {
@@ -1046,10 +1064,12 @@ async fn a_standard_webhooks_secret_that_is_not_base64_says_so_under_secret_too_
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_10_a_repeated_verify_parameter() {
-    a_repeated_verify_parameter_is_refused().await;
-    a_non_canonical_secret_reference_is_refused().await;
-    a_standard_webhooks_secret_that_is_not_base64_says_so_under_secret_too_short().await;
+async fn a_repeated_verify_canonical_webhooks_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_repeated_verify_parameter_is_refused,
+        a_non_canonical_secret_reference_is_refused,
+        a_standard_webhooks_secret_that_is_not_base64_says_so_under_secret_too_short,
+    );
 }
 
 async fn clearing_a_verb_that_never_had_a_gate_draws_no_owner_run_warning() {
@@ -1118,8 +1138,10 @@ async fn discovery_and_openapi_render_verify_as_the_scheme_only() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_11_clearing_a_verb_that() {
-    clearing_a_verb_that_never_had_a_gate_draws_no_owner_run_warning().await;
-    the_anonymous_storage_warning_needs_the_object_grant().await;
-    discovery_and_openapi_render_verify_as_the_scheme_only().await;
+async fn clearing_a_verb_storage_openapi_cases() {
+    crate::tests::test_support::run_async_cases!(
+        clearing_a_verb_that_never_had_a_gate_draws_no_owner_run_warning,
+        the_anonymous_storage_warning_needs_the_object_grant,
+        discovery_and_openapi_render_verify_as_the_scheme_only,
+    );
 }

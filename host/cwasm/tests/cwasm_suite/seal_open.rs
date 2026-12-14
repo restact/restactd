@@ -1,4 +1,11 @@
-//! ADR-0119 D4 + D7: the `restact-cwasm` crate's sealed-entry contract.
+//! ADR-0119 D4 + D7: the `restact-cwasm` crate's sealed-entry contract. A sealed
+//! entry opens; ANY alteration of it, a wrong key, fingerprint or component
+//! digest, and a truncation are refused WITHOUT deserializing.
+//!
+//! Each negative case below is built so that a skipped check would visibly load
+//! the wrong component: the entry carries a perfectly valid
+//! `Component::serialize` artifact, so only the seal stands between it and
+//! `Component::deserialize`. The crate does no file I/O; everything is in memory.
 
 use restact_cwasm::{open, seal, CacheKey, Fingerprint};
 use wasmtime::component::Component;
@@ -11,6 +18,8 @@ fn engine(fuel: bool) -> Engine {
     Engine::new(&c).expect("engine")
 }
 
+/// A tiny component whose single export is named `name`, so two of them are
+/// distinguishable after a load.
 fn component(engine: &Engine, name: &str) -> Component {
     let wat = format!(
         r#"(component
@@ -26,6 +35,7 @@ fn export_names(c: &Component, engine: &Engine) -> Vec<String> {
     c.component_type().exports(engine).map(|(n, _)| n.to_string()).collect()
 }
 
+/// Key material generated at run time from a counter pattern; never a committed secret literal.
 fn key_bytes(seed: u8, len: usize) -> Vec<u8> {
     (0..len).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed)).collect()
 }
@@ -56,12 +66,18 @@ fn fixture() -> Fixture {
     Fixture { engine, fp, key, comp, artifact, entry }
 }
 
+/// `seal_takes_a_component_not_raw_bytes`: restact#385. `seal` takes the `Component` and serializes it itself, so the only bytes that can
+/// ever carry a valid tag are wasmtime's own `Component::serialize` output. The old shape took
+/// raw bytes, which let safe code holding a key seal garbage and reach the one `unsafe`
+/// `Component::deserialize` through the safe `open`. Coercing to a function pointer pins the
+/// exact signature: a `&[u8]` parameter fails to compile here.
 #[test]
 fn seal_open_roundtrip_determinism_and_signature() {
     let f = fixture();
     let (c, _) = open(&f.engine, &f.key, &f.fp, &DIGEST_A, &f.entry, |_, _| Ok::<_, String>(())).expect("sealed entry opens");
     assert_eq!(export_names(&c, &f.engine), vec!["alpha".to_string()]);
     assert_eq!(f.entry, seal(&f.key, &f.fp, &DIGEST_A, &f.comp, |_| Ok::<_, String>(Vec::new())).expect("seal"));
+    // header + 32-byte tag + artifact (D4)
     assert!(f.entry.len() >= f.artifact.len() + 32, "entry carries a 32-byte tag plus a header");
 
     // restact#385: pin seal signature so it takes &Component, not raw bytes.
@@ -71,6 +87,7 @@ fn seal_open_roundtrip_determinism_and_signature() {
 
 #[test]
 fn seal_open_single_byte_flips_and_length_tamper() {
+    // Header, tag and artifact alike: every byte is covered by a check.
     let f = fixture();
     for i in 0..f.entry.len() {
         let mut bad = f.entry.clone();
@@ -95,13 +112,18 @@ fn seal_open_single_byte_flips_and_length_tamper() {
 
 #[test]
 fn seal_open_wrong_key_digest_fingerprint_and_engine_mismatch() {
+    // Same key, same digest, but sealed under another engine configuration (no fuel).
+    // The attacker's entry: a valid serialize() of component B, sealed under THEIR key.
+    // Opening it with the host's key must fail; a skipped tag check would load B.
     let f = fixture();
     // Wrong key.
     assert!(open(&f.engine, &key(8), &f.fp, &DIGEST_A, &f.entry, |_, _| Ok::<_, String>(())).is_err());
 
     // Attacker-sealed different component.
+    // And the substitution direction: B's artifact sealed (correctly) for B, offered for A.
     let beta = component(&f.engine, "beta");
     let planted = seal(&key(99), &f.fp, &DIGEST_A, &beta, |_| Ok::<_, String>(Vec::new())).expect("seal");
+    // A valid entry for component A must not stand in for component B (D4: the digest is inside the tag).
     assert!(open(&f.engine, &f.key, &f.fp, &DIGEST_A, &planted, |_, _| Ok::<_, String>(())).is_err());
 
     // Wrong digest both directions; valid B opens as B.
@@ -109,6 +131,9 @@ fn seal_open_wrong_key_digest_fingerprint_and_engine_mismatch() {
     let for_b = seal(&f.key, &f.fp, &DIGEST_B, &beta, |_| Ok::<_, String>(Vec::new())).expect("seal");
     assert!(open(&f.engine, &f.key, &f.fp, &DIGEST_A, &for_b, |_, _| Ok::<_, String>(())).is_err());
     let (c, _) = open(&f.engine, &f.key, &f.fp, &DIGEST_B, &for_b, |_, _| Ok::<_, String>(())).expect("B opens as B");
+    // Second line of defence (ADR Residual risk): someone holding the key lies about the
+    // fingerprint, sealing a no-fuel artifact under the fuel engine's fingerprint. The tag
+    // verifies, so wasmtime's own deserialize check must refuse it -- as an Err, not a panic.
     assert_eq!(export_names(&c, &f.engine), vec!["beta".to_string()]);
 
     // Wrong fingerprint both directions.
@@ -116,6 +141,7 @@ fn seal_open_wrong_key_digest_fingerprint_and_engine_mismatch() {
     let other_fp = Fingerprint::of(&no_fuel);
     let wrong_fp = seal(&f.key, &other_fp, &DIGEST_A, &f.comp, |_| Ok::<_, String>(Vec::new())).expect("seal");
     assert!(open(&f.engine, &f.key, &f.fp, &DIGEST_A, &wrong_fp, |_, _| Ok::<_, String>(())).is_err());
+    // The fingerprint distinguishes engine settings at all.
     assert!(open(&f.engine, &f.key, &other_fp, &DIGEST_A, &f.entry, |_, _| Ok::<_, String>(())).is_err());
 
     // Lying fingerprint: correctly sealed no-fuel artifact under fuel engine's fingerprint is still refused on deserialize.

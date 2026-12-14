@@ -104,13 +104,15 @@ fn fs_parent_only_data_dir_entries_are_not_under_any_grant() {
 }
 
 #[test]
-fn scenario_group_01_mode_parses_the_three() {
-    mode_parses_the_three_values_and_defaults_by_isolation();
-    mode_refuses_junk_naming_the_variable();
-    fs_worker_gets_the_store_root_and_no_tcp();
-    fs_plan_never_grants_the_filesystem_root_proc_or_home();
-    fs_root_identity_key_files_are_not_under_any_grant();
-    fs_parent_only_data_dir_entries_are_not_under_any_grant();
+fn mode_parses_three_junk_gets_grants_cases() {
+    crate::tests::test_support::run_cases!(
+        mode_parses_the_three_values_and_defaults_by_isolation,
+        mode_refuses_junk_naming_the_variable,
+        fs_worker_gets_the_store_root_and_no_tcp,
+        fs_plan_never_grants_the_filesystem_root_proc_or_home,
+        fs_root_identity_key_files_are_not_under_any_grant,
+        fs_parent_only_data_dir_entries_are_not_under_any_grant,
+    );
 }
 
 fn d5_refuses_a_secret_beneath_the_fs_root() {
@@ -170,12 +172,14 @@ fn d5_resolves_symlinks_before_comparing() {
 }
 
 #[test]
-fn scenario_group_02_d5_refuses_a_secret() {
-    d5_refuses_a_secret_beneath_the_fs_root();
-    d5_refuses_the_old_layout_with_the_identity_key_under_the_root();
-    the_plan_inputs_withhold_the_identity_key_files_on_fs_and_not_on_postgres();
-    d5_refuses_a_secret_that_is_the_grant_itself();
-    d5_resolves_symlinks_before_comparing();
+fn d5_refuses_secret_layout_inputs_grant_cases() {
+    crate::tests::test_support::run_cases!(
+        d5_refuses_a_secret_beneath_the_fs_root,
+        d5_refuses_the_old_layout_with_the_identity_key_under_the_root,
+        the_plan_inputs_withhold_the_identity_key_files_on_fs_and_not_on_postgres,
+        d5_refuses_a_secret_that_is_the_grant_itself,
+        d5_resolves_symlinks_before_comparing,
+    );
 }
 
 fn d5_is_a_path_prefix_check_not_a_string_prefix_check() {
@@ -226,12 +230,14 @@ fn a_grant_that_resolves_through_a_symlink_into_the_compile_cache_root_refuses_t
 }
 
 #[test]
-fn scenario_group_03_d5_is_a_path() {
-    d5_is_a_path_prefix_check_not_a_string_prefix_check();
-    the_worker_plan_grants_nothing_under_the_compile_cache_root();
-    a_compile_cache_root_beneath_a_worker_grant_refuses_the_plan();
-    a_worker_grant_inside_the_compile_cache_root_refuses_the_plan();
-    a_grant_that_resolves_through_a_symlink_into_the_compile_cache_root_refuses_the_plan();
+fn d5_is_path_plan_cache_grant_cases() {
+    crate::tests::test_support::run_cases!(
+        d5_is_a_path_prefix_check_not_a_string_prefix_check,
+        the_worker_plan_grants_nothing_under_the_compile_cache_root,
+        a_compile_cache_root_beneath_a_worker_grant_refuses_the_plan,
+        a_worker_grant_inside_the_compile_cache_root_refuses_the_plan,
+        a_grant_that_resolves_through_a_symlink_into_the_compile_cache_root_refuses_the_plan,
+    );
 }
 
 fn a_relative_compile_cache_dir_reaches_the_plan_absolute() {
@@ -273,12 +279,14 @@ fn pg_worker_has_no_write_grant_and_reads_the_tls_paths() {
 }
 
 #[test]
-fn scenario_group_04_a_relative_compile_cache() {
-    a_relative_compile_cache_dir_reaches_the_plan_absolute();
-    a_secret_file_above_a_grant_is_not_refused();
-    the_worker_plan_grants_no_execute_right();
-    pg_worker_connects_only_to_the_url_port_and_reads_etc();
-    pg_worker_has_no_write_grant_and_reads_the_tls_paths();
+fn a_relative_compile_file_plan_connects_cases() {
+    crate::tests::test_support::run_cases!(
+        a_relative_compile_cache_dir_reaches_the_plan_absolute,
+        a_secret_file_above_a_grant_is_not_refused,
+        the_worker_plan_grants_no_execute_right,
+        pg_worker_connects_only_to_the_url_port_and_reads_etc,
+        pg_worker_has_no_write_grant_and_reads_the_tls_paths,
+    );
 }
 
 fn pg_extra_read_path_over_a_secret_is_refused() {
@@ -340,12 +348,14 @@ fn pg_inputs_grant_no_default_pgpass_when_a_password_is_already_known() {
 }
 
 #[test]
-fn scenario_group_05_pg_extra_read_path() {
-    pg_extra_read_path_over_a_secret_is_refused();
-    a_pg_plan_below_abi_4_has_no_tcp_rules();
-    a_pg_plan_grants_no_trust_store();
-    pg_inputs_read_the_default_pgpass_only_without_pgpassfile();
-    pg_inputs_grant_no_default_pgpass_when_a_password_is_already_known();
+fn pg_extra_read_plan_grants_default_cases() {
+    crate::tests::test_support::run_cases!(
+        pg_extra_read_path_over_a_secret_is_refused,
+        a_pg_plan_below_abi_4_has_no_tcp_rules,
+        a_pg_plan_grants_no_trust_store,
+        pg_inputs_read_the_default_pgpass_only_without_pgpassfile,
+        pg_inputs_grant_no_default_pgpass_when_a_password_is_already_known,
+    );
 }
 
 fn pg_inputs_take_the_home_directory_sqlx_finds_not_the_home_variable() {
@@ -411,12 +421,14 @@ fn describe_names_the_enabled_rights_and_only_those() {
 }
 
 #[test]
-fn scenario_group_06_pg_inputs_take_the() {
-    pg_inputs_take_the_home_directory_sqlx_finds_not_the_home_variable();
-    boot_hands_the_workers_a_plan_with_no_execute_right();
-    mem_worker_has_no_data_grant_and_no_tcp();
-    rights_turn_on_with_the_abi();
-    describe_names_the_enabled_rights_and_only_those();
+fn pg_inputs_take_workers_data_abi_cases() {
+    crate::tests::test_support::run_cases!(
+        pg_inputs_take_the_home_directory_sqlx_finds_not_the_home_variable,
+        boot_hands_the_workers_a_plan_with_no_execute_right,
+        mem_worker_has_no_data_grant_and_no_tcp,
+        rights_turn_on_with_the_abi,
+        describe_names_the_enabled_rights_and_only_those,
+    );
 }
 
 fn describe_names_what_stays_open() {
@@ -488,12 +500,14 @@ fn the_wire_decision_round_trips_and_a_missing_one_is_undecided() {
 }
 
 #[test]
-fn scenario_group_07_describe_names_what_stays() {
-    describe_names_what_stays_open();
-    a_filtered_fs_or_mem_line_claims_no_network_reach_and_never_ends_in_an_empty_list();
-    describe_says_or_newer_at_the_crates_cap();
-    describe_names_pathname_unix_sockets_as_open_below_abi_9();
-    the_wire_decision_round_trips_and_a_missing_one_is_undecided();
+fn describe_names_what_line_newer_pathname_cases() {
+    crate::tests::test_support::run_cases!(
+        describe_names_what_stays_open,
+        a_filtered_fs_or_mem_line_claims_no_network_reach_and_never_ends_in_an_empty_list,
+        describe_says_or_newer_at_the_crates_cap,
+        describe_names_pathname_unix_sockets_as_open_below_abi_9,
+        the_wire_decision_round_trips_and_a_missing_one_is_undecided,
+    );
 }
 
 fn a_plan_that_does_not_apply_is_decided_by_the_mode() {
@@ -699,11 +713,13 @@ fn a_pg_plan_clamped_to_abi_3_applies() {
 }
 
 #[test]
-fn scenario_group_08_a_plan_that_does() {
-    a_plan_that_does_not_apply_is_decided_by_the_mode();
-    a_confined_fs_child_loses_the_parents_secrets_and_keeps_its_data_dir();
-    a_confined_pg_child_loses_the_parents_secrets_and_reaches_only_the_db_port();
-    a_pg_plan_clamped_to_abi_3_applies();
+fn a_plan_apply_child_loses_clamped_cases() {
+    crate::tests::test_support::run_cases!(
+        a_plan_that_does_not_apply_is_decided_by_the_mode,
+        a_confined_fs_child_loses_the_parents_secrets_and_keeps_its_data_dir,
+        a_confined_pg_child_loses_the_parents_secrets_and_reaches_only_the_db_port,
+        a_pg_plan_clamped_to_abi_3_applies,
+    );
 }
 
 const HOLD_ENV: &str = "RESTACT_CONFINE_HOLD";
@@ -948,9 +964,11 @@ mod socket_filter {
     }
 
     #[test]
-    fn scenario_group_10_socket_probe_child() {
-        the_filter_is_installed_after_the_plan_applies();
-        an_fs_worker_may_create_no_inet_socket_of_any_kind();
+    fn the_filter_installed_worker_cases() {
+        crate::tests::test_support::run_cases!(
+            the_filter_is_installed_after_the_plan_applies,
+            an_fs_worker_may_create_no_inet_socket_of_any_kind,
+        );
     }
 
     fn a_pg_worker_keeps_tcp_udp_and_unix_sockets() {
@@ -980,10 +998,12 @@ mod socket_filter {
     }
 
     #[test]
-    fn scenario_group_11_a_pg_worker_keeps() {
-        a_pg_worker_keeps_tcp_udp_and_unix_sockets();
-        a_pg_worker_is_refused_every_other_protocol_and_family();
-        a_pg_worker_still_resolves_localhost();
+    fn a_pg_worker_keeps_refused_still_cases() {
+        crate::tests::test_support::run_cases!(
+            a_pg_worker_keeps_tcp_udp_and_unix_sockets,
+            a_pg_worker_is_refused_every_other_protocol_and_family,
+            a_pg_worker_still_resolves_localhost,
+        );
     }
 }
 
@@ -1022,8 +1042,10 @@ fn every_rig_that_spawns_the_real_worker_decides_its_confinement() {
 }
 
 #[test]
-fn scenario_group_09_holder_child() {
-    a_confined_worker_cannot_read_a_sibling_workers_environ();
-    the_worker_plan_reads_only_its_own_procfs();
-    every_rig_that_spawns_the_real_worker_decides_its_confinement();
+fn a_confined_worker_plan_spawns_cases() {
+    crate::tests::test_support::run_cases!(
+        a_confined_worker_cannot_read_a_sibling_workers_environ,
+        the_worker_plan_reads_only_its_own_procfs,
+        every_rig_that_spawns_the_real_worker_decides_its_confinement,
+    );
 }

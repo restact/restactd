@@ -321,11 +321,13 @@ fn the_deadline_scope_restores_the_previous_value_on_drop_and_a_nested_one_only_
 
 #[test]
 fn store_walk_probe_deadline_cases() {
-    a_probe_whose_deadline_has_passed_reads_no_row_and_times_out();
-    a_probe_stops_at_the_row_boundary_after_its_deadline_passes();
-    a_probe_with_no_deadline_scope_is_unchanged();
-    a_probe_inside_a_future_or_empty_deadline_scope_answers_as_without_one();
-    the_deadline_scope_restores_the_previous_value_on_drop_and_a_nested_one_only_tightens();
+    crate::tests::test_support::run_cases!(
+        a_probe_whose_deadline_has_passed_reads_no_row_and_times_out,
+        a_probe_stops_at_the_row_boundary_after_its_deadline_passes,
+        a_probe_with_no_deadline_scope_is_unchanged,
+        a_probe_inside_a_future_or_empty_deadline_scope_answers_as_without_one,
+        the_deadline_scope_restores_the_previous_value_on_drop_and_a_nested_one_only_tightens,
+    );
 }
 
 // ---- B. the verb tier, through the real frame -------------------------------------------------
@@ -509,12 +511,14 @@ fn a_javascript_verb_that_catches_the_probe_timeout_and_returns_success_still_ti
 
 #[test]
 fn verb_set_at_probe_deadline_cases() {
-    a_creating_set_at_ends_at_the_wall_when_the_probe_outlives_it();
-    a_creating_set_at_ends_at_the_wall_under_process_isolation();
-    a_guest_cannot_catch_the_probe_timeout_in_a_wasm_verb();
-    a_refusal_that_is_not_the_probe_timeout_still_reaches_the_guest_as_a_value();
-    a_guest_cannot_catch_the_probe_timeout_in_a_javascript_verb();
-    a_javascript_verb_that_catches_the_probe_timeout_and_returns_success_still_times_out();
+    crate::tests::test_support::run_cases!(
+        a_creating_set_at_ends_at_the_wall_when_the_probe_outlives_it,
+        a_creating_set_at_ends_at_the_wall_under_process_isolation,
+        a_guest_cannot_catch_the_probe_timeout_in_a_wasm_verb,
+        a_refusal_that_is_not_the_probe_timeout_still_reaches_the_guest_as_a_value,
+        a_guest_cannot_catch_the_probe_timeout_in_a_javascript_verb,
+        a_javascript_verb_that_catches_the_probe_timeout_and_returns_success_still_times_out,
+    );
 }
 
 // ---- set-subject-at writes through the same path, so it stops at the same wall ------------------
@@ -558,11 +562,13 @@ fn a_guest_cannot_catch_a_set_subject_at_probe_timeout_in_a_python_verb() {
 
 #[test]
 fn verb_set_subject_at_probe_deadline_cases() {
-    a_creating_set_subject_at_ends_at_the_wall_when_the_probe_outlives_it();
-    a_creating_set_subject_at_ends_at_the_wall_under_process_isolation();
-    a_guest_cannot_catch_a_set_subject_at_probe_timeout_in_a_wasm_verb();
-    a_guest_cannot_catch_a_set_subject_at_probe_timeout_in_a_javascript_verb();
-    a_guest_cannot_catch_a_set_subject_at_probe_timeout_in_a_python_verb();
+    crate::tests::test_support::run_cases!(
+        a_creating_set_subject_at_ends_at_the_wall_when_the_probe_outlives_it,
+        a_creating_set_subject_at_ends_at_the_wall_under_process_isolation,
+        a_guest_cannot_catch_a_set_subject_at_probe_timeout_in_a_wasm_verb,
+        a_guest_cannot_catch_a_set_subject_at_probe_timeout_in_a_javascript_verb,
+        a_guest_cannot_catch_a_set_subject_at_probe_timeout_in_a_python_verb,
+    );
 }
 
 // ---- the write scope and the probe trap, each alone ----------------------------------------------
@@ -848,12 +854,14 @@ fn a_data_plane_create_ends_at_the_request_deadline_when_the_probe_outlives_it()
 
 #[test]
 fn composed_child_and_request_deadline_probe_cases() {
-    a_composed_child_creating_set_at_stops_at_its_wall();
-    a_composed_child_creating_set_subject_at_stops_at_its_wall();
-    a_set_at_probe_timeout_traps_before_the_wall();
-    a_set_subject_at_probe_timeout_traps_before_the_wall();
-    a_bound_set_subject_probe_timeout_traps_before_the_wall();
-    a_data_plane_create_ends_at_the_request_deadline_when_the_probe_outlives_it();
+    crate::tests::test_support::run_cases!(
+        a_composed_child_creating_set_at_stops_at_its_wall,
+        a_composed_child_creating_set_subject_at_stops_at_its_wall,
+        a_set_at_probe_timeout_traps_before_the_wall,
+        a_set_subject_at_probe_timeout_traps_before_the_wall,
+        a_bound_set_subject_probe_timeout_traps_before_the_wall,
+        a_data_plane_create_ends_at_the_request_deadline_when_the_probe_outlives_it,
+    );
 }
 
 /// A request deadline far away, over ordinary rows: the create is admitted as before. Pinned.

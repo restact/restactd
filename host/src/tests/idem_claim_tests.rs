@@ -163,10 +163,12 @@ async fn an_errored_run_releases_its_claim_and_a_retry_runs() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn scenario_group_01_a_dropped_keyed_request() {
-    a_dropped_keyed_request_keeps_its_claim_while_the_verb_still_runs().await;
-    the_dropped_runs_result_is_replayed_once_the_verb_has_ended().await;
-    an_errored_run_releases_its_claim_and_a_retry_runs().await;
+async fn a_dropped_keyed_runs_releases_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_dropped_keyed_request_keeps_its_claim_while_the_verb_still_runs,
+        the_dropped_runs_result_is_replayed_once_the_verb_has_ended,
+        an_errored_run_releases_its_claim_and_a_retry_runs,
+    );
 }
 
 /// Pin: a successful run leaves its result behind and a retry replays it without running.
@@ -234,10 +236,12 @@ mod bounded {
     }
 
     #[test]
-    fn scenario_group_04_a_pending_claim_survives() {
-        a_pending_claim_survives_a_flood_of_other_entries();
-        a_cache_full_of_pending_claims_refuses_a_new_one();
-        settled_entries_are_evicted_oldest_first();
+    fn a_pending_claim_full_evicted_cases() {
+        crate::tests::test_support::run_cases!(
+            a_pending_claim_survives_a_flood_of_other_entries,
+            a_cache_full_of_pending_claims_refuses_a_new_one,
+            settled_entries_are_evicted_oldest_first,
+        );
     }
 }
 
@@ -291,9 +295,11 @@ mod per_principal {
     }
 
     #[test]
-    fn scenario_group_05_a_principal_at_its() {
-        a_principal_at_its_pending_sub_cap_is_refused_a_new_claim();
-        another_principal_still_claims_while_one_is_at_its_sub_cap();
+    fn a_principal_pending_still_cases() {
+        crate::tests::test_support::run_cases!(
+            a_principal_at_its_pending_sub_cap_is_refused_a_new_claim,
+            another_principal_still_claims_while_one_is_at_its_sub_cap,
+        );
     }
 
     /// A table full of OTHER principals' claims is the server-wide condition, not alice's share.
@@ -322,9 +328,11 @@ mod per_principal {
     }
 
     #[test]
-    fn scenario_group_06_a_table_full_of() {
-        a_table_full_of_other_principals_claims_is_saturated_not_principal_saturated();
-        a_principals_done_entries_do_not_count_toward_its_pending_sub_cap();
+    fn a_table_full_done_cases() {
+        crate::tests::test_support::run_cases!(
+            a_table_full_of_other_principals_claims_is_saturated_not_principal_saturated,
+            a_principals_done_entries_do_not_count_toward_its_pending_sub_cap,
+        );
     }
 }
 
@@ -371,10 +379,12 @@ async fn a_keyed_call_is_refused_503_while_the_cache_is_full_of_held_claims() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn scenario_group_02_a_successful_run_is() {
-    a_successful_run_is_replayed_for_the_same_key_without_running().await;
-    one_principal_at_its_held_claim_cap_does_not_block_another_principals_keyed_call().await;
-    a_keyed_call_is_refused_503_while_the_cache_is_full_of_held_claims().await;
+async fn a_successful_replayed_held_call_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_successful_run_is_replayed_for_the_same_key_without_running,
+        one_principal_at_its_held_claim_cap_does_not_block_another_principals_keyed_call,
+        a_keyed_call_is_refused_503_while_the_cache_is_full_of_held_claims,
+    );
 }
 
 // ---- one principal's churn cannot evict another principal's settled results ----
@@ -458,10 +468,12 @@ mod cross_principal {
     }
 
     #[test]
-    fn scenario_group_07_one_principals_flood_does() {
-        one_principals_flood_does_not_evict_another_principals_settled_results();
-        the_flooding_principals_own_oldest_results_are_evicted_first();
-        a_flooding_principal_still_keeps_at_least_the_victim_sized_window();
+    fn one_principals_flood_oldest_principal_cases() {
+        crate::tests::test_support::run_cases!(
+            one_principals_flood_does_not_evict_another_principals_settled_results,
+            the_flooding_principals_own_oldest_results_are_evicted_first,
+            a_flooding_principal_still_keeps_at_least_the_victim_sized_window,
+        );
     }
 
     /// Several principals under their share each keep everything while one floods.
@@ -522,10 +534,12 @@ mod cross_principal {
     }
 
     #[test]
-    fn scenario_group_08_many_principals_under_their() {
-        many_principals_under_their_share_all_survive_one_flood();
-        a_new_principal_is_stored_when_every_principal_is_at_its_share();
-        a_principal_exactly_at_a_quarter_share_keeps_all_of_it();
+    fn many_principals_under_principal_exactly_cases() {
+        crate::tests::test_support::run_cases!(
+            many_principals_under_their_share_all_survive_one_flood,
+            a_new_principal_is_stored_when_every_principal_is_at_its_share,
+            a_principal_exactly_at_a_quarter_share_keeps_all_of_it,
+        );
     }
 
     /// A lone principal may use the whole table: a hard per-principal limit is not the design.
@@ -569,10 +583,12 @@ mod cross_principal {
     }
 
     #[test]
-    fn scenario_group_09_a_lone_principal_keeps() {
-        a_lone_principal_keeps_a_full_table_of_settled_results();
-        a_held_claim_survives_its_owners_own_churn();
-        one_principals_held_claims_do_not_evict_another_principals_settled_results();
+    fn a_lone_principal_claim_held_cases() {
+        crate::tests::test_support::run_cases!(
+            a_lone_principal_keeps_a_full_table_of_settled_results,
+            a_held_claim_survives_its_owners_own_churn,
+            one_principals_held_claims_do_not_evict_another_principals_settled_results,
+        );
     }
 }
 
@@ -672,10 +688,12 @@ async fn a_victims_settled_operation_still_polls_after_another_principal_floods_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn scenario_group_03_a_victims_retry_replays() {
-    a_victims_retry_replays_after_another_principal_floods_the_cache().await;
-    anonymous_keyed_calls_under_auth_store_nothing_and_evict_nothing().await;
-    a_victims_settled_operation_still_polls_after_another_principal_floods_the_table().await;
+async fn a_victims_retry_calls_settled_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_victims_retry_replays_after_another_principal_floods_the_cache,
+        anonymous_keyed_calls_under_auth_store_nothing_and_evict_nothing,
+        a_victims_settled_operation_still_polls_after_another_principal_floods_the_table,
+    );
 }
 
 async fn call_get(st: &Arc<AppState>, who: &str, uri: &str) -> (StatusCode, String) {
@@ -789,12 +807,15 @@ mod key_cap {
         assert_eq!((s, b.as_str()), (StatusCode::OK, "run-0"), "a 255-byte key is within the limit: {b}");
     }
 
-    #[tokio::test]
-    async fn scenario_group_10_a_key_of_exactly() {
-        a_key_of_exactly_255_bytes_is_accepted_and_replays().await;
-        a_key_of_256_bytes_is_refused_and_the_verb_does_not_run().await;
-        a_repeated_key_field_is_refused_and_the_verb_does_not_run().await;
-        the_cap_counts_bytes_not_characters().await;
+    #[test]
+    fn a_key_exactly_bytes_field_counts_cases() {
+        crate::tests::test_support::run_isolated_async_cases!(
+            unpaused;
+            a_key_of_exactly_255_bytes_is_accepted_and_replays,
+            a_key_of_256_bytes_is_refused_and_the_verb_does_not_run,
+            a_repeated_key_field_is_refused_and_the_verb_does_not_run,
+            the_cap_counts_bytes_not_characters,
+        );
     }
 
     async fn a_refused_key_leaves_no_claim_and_evicts_nothing() {
@@ -855,12 +876,15 @@ mod key_cap {
         assert_eq!((s, b.as_str()), (StatusCode::OK, "run-0"), "{b}");
     }
 
-    #[tokio::test]
-    async fn scenario_group_11_a_refused_key_leaves() {
-        a_refused_key_leaves_no_claim_and_evicts_nothing().await;
-        a_255_byte_key_on_a_full_table_does_evict_the_oldest_settled_result().await;
-        an_over_long_key_is_refused_in_async_mode_and_starts_no_operation().await;
-        an_anonymous_caller_under_auth_is_refused_for_an_over_long_key().await;
+    #[test]
+    fn a_refused_leaves_byte_long_caller_cases() {
+        crate::tests::test_support::run_isolated_async_cases!(
+            unpaused;
+            a_refused_key_leaves_no_claim_and_evicts_nothing,
+            a_255_byte_key_on_a_full_table_does_evict_the_oldest_settled_result,
+            an_over_long_key_is_refused_in_async_mode_and_starts_no_operation,
+            an_anonymous_caller_under_auth_is_refused_for_an_over_long_key,
+        );
     }
 
     /// A key that is not visible ASCII is not a valid Structured Field String, so it is refused rather
@@ -914,12 +938,15 @@ mod key_cap {
         assert_eq!(runs.load(Ordering::SeqCst), 0);
     }
 
-    #[tokio::test]
-    async fn scenario_group_12_a_key_that_is() {
-        a_key_that_is_not_ascii_is_refused_and_the_verb_does_not_run().await;
-        a_refused_non_ascii_key_leaves_no_claim_and_a_repeat_is_refused_again().await;
-        a_non_ascii_key_is_refused_in_async_mode_and_starts_no_operation().await;
-        an_anonymous_caller_under_auth_is_refused_for_a_non_ascii_key().await;
+    #[test]
+    fn a_key_ascii_leaves_refused_caller_cases() {
+        crate::tests::test_support::run_isolated_async_cases!(
+            unpaused;
+            a_key_that_is_not_ascii_is_refused_and_the_verb_does_not_run,
+            a_refused_non_ascii_key_leaves_no_claim_and_a_repeat_is_refused_again,
+            a_non_ascii_key_is_refused_in_async_mode_and_starts_no_operation,
+            an_anonymous_caller_under_auth_is_refused_for_a_non_ascii_key,
+        );
     }
 }
 
@@ -1045,12 +1072,15 @@ mod async_key {
         assert_eq!(runs.load(Ordering::SeqCst), 2);
     }
 
-    #[tokio::test]
-    async fn scenario_group_13_a_repeat_with_the() {
-        a_repeat_with_the_same_key_returns_the_original_202_and_starts_no_second_operation().await;
-        concurrent_repeats_start_exactly_one_operation().await;
-        the_same_key_on_another_route_or_for_another_caller_is_a_different_key().await;
-        without_a_key_each_async_post_starts_its_own_operation().await;
+    #[test]
+    fn a_repeat_same_start_another_each_cases() {
+        crate::tests::test_support::run_isolated_async_cases!(
+            unpaused;
+            a_repeat_with_the_same_key_returns_the_original_202_and_starts_no_second_operation,
+            concurrent_repeats_start_exactly_one_operation,
+            the_same_key_on_another_route_or_for_another_caller_is_a_different_key,
+            without_a_key_each_async_post_starts_its_own_operation,
+        );
     }
 
     /// The key's scope is (caller, route, key) whatever the mode: a key settled by a synchronous call
@@ -1097,10 +1127,13 @@ mod async_key {
         assert_eq!(runs.load(Ordering::SeqCst), 1);
     }
 
-    #[tokio::test]
-    async fn scenario_group_14_a_key_is_shared() {
-        a_key_is_shared_by_both_modes().await;
-        a_keyed_async_start_refused_for_capacity_frees_its_claim().await;
-        a_key_settled_by_a_synchronous_call_still_replays_synchronously().await;
+    #[test]
+    fn a_key_shared_async_settled_cases() {
+        crate::tests::test_support::run_isolated_async_cases!(
+            unpaused;
+            a_key_is_shared_by_both_modes,
+            a_keyed_async_start_refused_for_capacity_frees_its_claim,
+            a_key_settled_by_a_synchronous_call_still_replays_synchronously,
+        );
     }
 }

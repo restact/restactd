@@ -535,11 +535,13 @@ async fn deleg_grant_expired_is_not_live_everywhere() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_04_deleg_grant_crud() {
-    deleg_grant_crud().await;
-    deleg_grant_ttl_is_honoured_clamped_and_reset_by_patch().await;
-    deleg_grant_list_is_newest_first_and_paginated().await;
-    deleg_grant_expired_is_not_live_everywhere().await;
+async fn deleg_grant_crud_honoured_list_expired_cases() {
+    crate::tests::test_support::run_async_cases!(
+        deleg_grant_crud,
+        deleg_grant_ttl_is_honoured_clamped_and_reset_by_patch,
+        deleg_grant_list_is_newest_first_and_paginated,
+        deleg_grant_expired_is_not_live_everywhere,
+    );
 }
 
 // =========================================================================
@@ -705,11 +707,13 @@ async fn deleg_prefixes_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_05_deleg_grant_not_yours() {
-    deleg_grant_not_yours().await;
-    deleg_grant_anon().await;
-    deleg_grant_self_actor().await;
-    deleg_prefixes_refused().await;
+async fn deleg_grant_yours_anon_self_refused_cases() {
+    crate::tests::test_support::run_async_cases!(
+        deleg_grant_not_yours,
+        deleg_grant_anon,
+        deleg_grant_self_actor,
+        deleg_prefixes_refused,
+    );
 }
 
 /// D1: a STORED grant carrying `prefixes` (after a downgrade or a
@@ -858,11 +862,13 @@ async fn deleg_subtoken_caller_is_refused_on_the_grants_api() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_06_stored_prefixes_grant_is() {
-    stored_prefixes_grant_is_not_live().await;
-    deleg_snapshot_is_captured_and_recaptured().await;
-    deleg_stored_secrets_never_reach_the_wire().await;
-    deleg_subtoken_caller_is_refused_on_the_grants_api().await;
+async fn stored_prefixes_grant_captured_secrets_caller_cases() {
+    crate::tests::test_support::run_async_cases!(
+        stored_prefixes_grant_is_not_live,
+        deleg_snapshot_is_captured_and_recaptured,
+        deleg_stored_secrets_never_reach_the_wire,
+        deleg_subtoken_caller_is_refused_on_the_grants_api,
+    );
 }
 
 /// DELEG-ACTOR-NO-MINT (grants-API legs; its sub-token leg is conformance-only
@@ -1088,10 +1094,12 @@ fn i1_create_prunes_only_the_subjects_expired_records_bounded_on_every_backend()
 }
 
 #[test]
-fn scenario_group_01_grant_store_round_trips() {
-    grant_store_round_trips_a_record_on_every_backend();
-    b1_record_exchange_never_resurrects_a_deleted_grant_on_every_backend();
-    i1_create_prunes_only_the_subjects_expired_records_bounded_on_every_backend();
+fn grant_store_round_exchange_prunes_cases() {
+    crate::tests::test_support::run_cases!(
+        grant_store_round_trips_a_record_on_every_backend,
+        b1_record_exchange_never_resurrects_a_deleted_grant_on_every_backend,
+        i1_create_prunes_only_the_subjects_expired_records_bounded_on_every_backend,
+    );
 }
 
 /// I1 over HTTP: a POST removes the caller's expired records.
@@ -1110,11 +1118,13 @@ async fn i1_post_removes_expired_records_over_http() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_07_deleg_actor_of_a() {
-    deleg_actor_of_a_live_grant_cannot_mint_or_renew().await;
-    pr1_every_grants_route_is_404_on_the_ordinary_router().await;
-    pr1_a_delegated_token_is_401_on_the_ordinary_router().await;
-    i1_post_removes_expired_records_over_http().await;
+async fn deleg_actor_live_grants_delegated_removes_cases() {
+    crate::tests::test_support::run_async_cases!(
+        deleg_actor_of_a_live_grant_cannot_mint_or_renew,
+        pr1_every_grants_route_is_404_on_the_ordinary_router,
+        pr1_a_delegated_token_is_401_on_the_ordinary_router,
+        i1_post_removes_expired_records_over_http,
+    );
 }
 
 /// S2: the reserved namespace holds on the ORDINARY router after percent
@@ -1246,10 +1256,12 @@ async fn e1_named_but_unexchanged_actor_is_not_bound_exchanged_is() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_08_s2_reserved_namespace_refuses() {
-    s2_reserved_namespace_refuses_writes_on_the_ordinary_router().await;
-    m1_fallback_405_on_live_routes_is_no_store().await;
-    e1_named_but_unexchanged_actor_is_not_bound_exchanged_is().await;
+async fn s2_reserved_namespace_live_unexchanged_cases() {
+    crate::tests::test_support::run_async_cases!(
+        s2_reserved_namespace_refuses_writes_on_the_ordinary_router,
+        m1_fallback_405_on_live_routes_is_no_store,
+        e1_named_but_unexchanged_actor_is_not_bound_exchanged_is,
+    );
 }
 
 /// E1 shared predicate: only a LIVE, EXCHANGED grant binds its actor. The
@@ -1280,10 +1292,12 @@ fn e1_the_shared_predicate_needs_live_and_exchanged() {
 }
 
 #[test]
-fn scenario_group_02_m3_grant_record_debug() {
-    m3_grant_record_debug_redacts_secrets();
-    b1_handlers_never_upsert_a_grant();
-    e1_the_shared_predicate_needs_live_and_exchanged();
+fn m3_grant_record_upsert_shared_cases() {
+    crate::tests::test_support::run_cases!(
+        m3_grant_record_debug_redacts_secrets,
+        b1_handlers_never_upsert_a_grant,
+        e1_the_shared_predicate_needs_live_and_exchanged,
+    );
 }
 
 /// E1: `exchanged_at` is set once and never cleared: a PATCH that read the grant
@@ -1390,8 +1404,10 @@ fn n3_patch_writes_only_its_own_fields_and_never_resurrects() {
 }
 
 #[test]
-fn scenario_group_03_e1_patch_never_clears() {
-    e1_patch_never_clears_exchanged_at();
-    m4_cap_is_enforced_atomically_in_the_store_on_every_backend();
-    n3_patch_writes_only_its_own_fields_and_never_resurrects();
+fn e1_patch_clears_enforced_writes_cases() {
+    crate::tests::test_support::run_cases!(
+        e1_patch_never_clears_exchanged_at,
+        m4_cap_is_enforced_atomically_in_the_store_on_every_backend,
+        n3_patch_writes_only_its_own_fields_and_never_resurrects,
+    );
 }

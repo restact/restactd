@@ -471,13 +471,16 @@ async fn http_server_span_is_router_wide_for_an_operation_item_route() {
     );
 }
 
-#[tokio::test]
-async fn scenario_group_01_http_server_span_has() {
-    http_server_span_has_exactly_the_five_semconv_keys_on_a_matched_route().await;
-    http_server_span_omits_http_route_on_an_unmatched_path().await;
-    adr0194_embedder_get_slash_records_http_route().await;
-    http_server_span_is_router_wide_for_the_object_collection_route().await;
-    http_server_span_is_router_wide_for_an_operation_item_route().await;
+#[test]
+fn http_server_span_omits_slash_router_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        http_server_span_has_exactly_the_five_semconv_keys_on_a_matched_route,
+        http_server_span_omits_http_route_on_an_unmatched_path,
+        adr0194_embedder_get_slash_records_http_route,
+        http_server_span_is_router_wide_for_the_object_collection_route,
+        http_server_span_is_router_wide_for_an_operation_item_route,
+    );
 }
 
 /// ADR-0100 C.8 pin 10 superseding edit (orchestrator-ruled design, plan
@@ -785,13 +788,16 @@ async fn url_scheme_is_absent_for_a_non_http_https_scheme() {
     );
 }
 
-#[tokio::test]
-async fn scenario_group_02_async_operation_continuation_gets() {
-    async_operation_continuation_gets_its_own_root_never_the_kickoffs_trace().await;
-    http_server_and_auth_spans_are_router_wide_for_a_management_deploy_request().await;
-    auth_span_is_a_child_of_http_server_for_an_ordinary_verb_dispatch().await;
-    http_request_method_falls_back_to_other_for_a_non_standard_method().await;
-    url_scheme_is_absent_for_a_non_http_https_scheme().await;
+#[test]
+fn async_operation_continuation_auth_child_method_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        async_operation_continuation_gets_its_own_root_never_the_kickoffs_trace,
+        http_server_and_auth_spans_are_router_wide_for_a_management_deploy_request,
+        auth_span_is_a_child_of_http_server_for_an_ordinary_verb_dispatch,
+        http_request_method_falls_back_to_other_for_a_non_standard_method,
+        url_scheme_is_absent_for_a_non_http_https_scheme,
+    );
 }
 
 // ═════════════════════════════════════════════════════════════════════════
@@ -901,13 +907,16 @@ async fn server_address_is_absent_for_a_host_header_carrying_userinfo() {
     );
 }
 
-#[tokio::test]
-async fn scenario_group_03_sub_token_mint_gets() {
-    sub_token_mint_gets_exactly_one_auth_span_child_of_http_server().await;
-    schedule_create_gets_exactly_one_auth_span_child_of_http_server().await;
-    subscription_create_gets_exactly_one_auth_span_child_of_http_server().await;
-    server_address_is_absent_for_an_oversized_host_header().await;
-    server_address_is_absent_for_a_host_header_carrying_userinfo().await;
+#[test]
+fn sub_token_mint_gets_exactly_absent_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        sub_token_mint_gets_exactly_one_auth_span_child_of_http_server,
+        schedule_create_gets_exactly_one_auth_span_child_of_http_server,
+        subscription_create_gets_exactly_one_auth_span_child_of_http_server,
+        server_address_is_absent_for_an_oversized_host_header,
+        server_address_is_absent_for_a_host_header_carrying_userinfo,
+    );
 }
 
 async fn server_address_is_recorded_verbatim_for_a_valid_host_header() {
@@ -1065,13 +1074,16 @@ async fn invoke_span_records_the_deployed_route_pattern_never_the_concrete_path(
     );
 }
 
-#[tokio::test]
-async fn scenario_group_04_server_address_is_recorded() {
-    server_address_is_recorded_verbatim_for_a_valid_host_header().await;
-    auth_span_records_hs256_mechanism_when_a_bearer_is_presented().await;
-    auth_span_records_trusted_header_mechanism_when_presented().await;
-    auth_span_has_no_mechanism_field_for_an_anonymous_caller().await;
-    invoke_span_records_the_deployed_route_pattern_never_the_concrete_path().await;
+#[test]
+fn server_address_recorded_records_trusted_mechanism_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        server_address_is_recorded_verbatim_for_a_valid_host_header,
+        auth_span_records_hs256_mechanism_when_a_bearer_is_presented,
+        auth_span_records_trusted_header_mechanism_when_presented,
+        auth_span_has_no_mechanism_field_for_an_anonymous_caller,
+        invoke_span_records_the_deployed_route_pattern_never_the_concrete_path,
+    );
 }
 
 async fn invoke_outcome_is_ok_on_success() {
@@ -1216,13 +1228,16 @@ async fn invoke_depth_is_0_at_the_root_and_1_for_a_composed_sub_invocation() {
     );
 }
 
-#[tokio::test]
-async fn scenario_group_05_invoke_outcome_is_ok() {
-    invoke_outcome_is_ok_on_success().await;
-    invoke_outcome_is_verb_error_on_a_thrown_guest_exception().await;
-    invoke_outcome_is_policy_denied_for_an_owner_only_verb_invoked_by_a_non_owner().await;
-    invoke_outcome_is_fuel_exhausted_on_a_busy_loop().await;
-    invoke_depth_is_0_at_the_root_and_1_for_a_composed_sub_invocation().await;
+#[test]
+fn invoke_outcome_success_verb_policy_fuel_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        invoke_outcome_is_ok_on_success,
+        invoke_outcome_is_verb_error_on_a_thrown_guest_exception,
+        invoke_outcome_is_policy_denied_for_an_owner_only_verb_invoked_by_a_non_owner,
+        invoke_outcome_is_fuel_exhausted_on_a_busy_loop,
+        invoke_depth_is_0_at_the_root_and_1_for_a_composed_sub_invocation,
+    );
 }
 
 // ═════════════════════════════════════════════════════════════════════════
@@ -1499,11 +1514,13 @@ fn export_filter_admits_the_cluster_2_store_target() {
 }
 
 #[test]
-fn scenario_group_16_export_filter_admits_a() {
-    export_filter_admits_a_facade_span_and_rejects_a_third_party_target_at_any_level();
-    export_filter_admits_the_cluster_1_registrations_and_events_targets();
-    export_filter_rejects_the_guest_registrations_target_but_admits_its_host_sibling();
-    export_filter_admits_the_cluster_2_store_target();
+fn export_filter_admits_cluster_rejects_store_cases() {
+    crate::tests::test_support::run_cases!(
+        export_filter_admits_a_facade_span_and_rejects_a_third_party_target_at_any_level,
+        export_filter_admits_the_cluster_1_registrations_and_events_targets,
+        export_filter_rejects_the_guest_registrations_target_but_admits_its_host_sibling,
+        export_filter_admits_the_cluster_2_store_target,
+    );
 }
 
 /// ADR-0100 B.6 cluster 2: the `pg/` backend's converted diagnostics are
@@ -1792,11 +1809,13 @@ fn no_authenticate_request_call_outside_the_helper_and_the_ad_hoc_wrappers() {
 }
 
 #[test]
-fn scenario_group_17_export_filter_rejects_the() {
-    export_filter_rejects_the_reserved_guest_log_target_even_though_it_is_restact_prefixed();
-    export_filter_rejects_a_guest_log_sub_target_under_either_prefix_form();
-    no_restact_dotted_literal_exists_outside_the_facade_file();
-    no_authenticate_request_call_outside_the_helper_and_the_ad_hoc_wrappers();
+fn export_filter_rejects_guest_dotted_request_cases() {
+    crate::tests::test_support::run_cases!(
+        export_filter_rejects_the_reserved_guest_log_target_even_though_it_is_restact_prefixed,
+        export_filter_rejects_a_guest_log_sub_target_under_either_prefix_form,
+        no_restact_dotted_literal_exists_outside_the_facade_file,
+        no_authenticate_request_call_outside_the_helper_and_the_ad_hoc_wrappers,
+    );
 }
 
 /// Parses a Rust function signature LINE down to its bare name, tolerating
@@ -2064,13 +2083,16 @@ async fn battery_guest_error_message_never_leaks() {
     );
 }
 
-#[tokio::test]
-async fn scenario_group_06_egress_call_records_unvalidated() {
-    egress_call_records_unvalidated_connector_on_the_validate_refusal_arm().await;
-    spawn_blocking_carries_the_calling_span_into_the_blocking_closure().await;
-    battery_bearer_token_never_leaks_into_any_captured_field().await;
-    battery_request_body_and_verb_result_never_leak().await;
-    battery_guest_error_message_never_leaks().await;
+#[test]
+fn egress_call_records_carries_token_body_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        egress_call_records_unvalidated_connector_on_the_validate_refusal_arm,
+        spawn_blocking_carries_the_calling_span_into_the_blocking_closure,
+        battery_bearer_token_never_leaks_into_any_captured_field,
+        battery_request_body_and_verb_result_never_leak,
+        battery_guest_error_message_never_leaks,
+    );
 }
 
 async fn battery_guest_log_line_never_leaks() {
@@ -2385,13 +2407,16 @@ async fn policy_span_records_deny_reason_policy_for_a_non_owner_read_of_an_owner
     );
 }
 
-#[tokio::test]
-async fn scenario_group_07_battery_guest_log_line() {
-    battery_guest_log_line_never_leaks().await;
-    battery_concrete_object_path_never_leaks().await;
-    battery_secret_value_never_leaks_through_a_real_backend_splice().await;
-    policy_span_records_allow_when_the_owner_reads_its_own_governed_object().await;
-    policy_span_records_deny_reason_policy_for_a_non_owner_read_of_an_owner_only_object().await;
+#[test]
+fn battery_guest_line_object_value_records_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        battery_guest_log_line_never_leaks,
+        battery_concrete_object_path_never_leaks,
+        battery_secret_value_never_leaks_through_a_real_backend_splice,
+        policy_span_records_allow_when_the_owner_reads_its_own_governed_object,
+        policy_span_records_deny_reason_policy_for_a_non_owner_read_of_an_owner_only_object,
+    );
 }
 
 async fn policy_span_records_deny_reason_sub_token_scope_for_an_out_of_scope_read() {
@@ -2618,13 +2643,16 @@ async fn policy_span_is_recorded_for_a_denied_write_not_just_a_denied_read() {
     );
 }
 
-#[tokio::test]
-async fn scenario_group_08_policy_span_records_deny() {
-    policy_span_records_deny_reason_sub_token_scope_for_an_out_of_scope_read().await;
-    sub_token_mint_attenuation_read_gate_is_not_an_orphan_root().await;
-    policy_span_records_deny_reason_object_binding_for_a_strict_deploy_onto_an_absent_object().await;
-    policy_span_records_deny_reason_policy_for_a_strict_deploy_onto_a_hidden_object().await;
-    policy_span_is_recorded_for_a_denied_write_not_just_a_denied_read().await;
+#[test]
+fn policy_span_records_mint_deny_reason_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        policy_span_records_deny_reason_sub_token_scope_for_an_out_of_scope_read,
+        sub_token_mint_attenuation_read_gate_is_not_an_orphan_root,
+        policy_span_records_deny_reason_object_binding_for_a_strict_deploy_onto_an_absent_object,
+        policy_span_records_deny_reason_policy_for_a_strict_deploy_onto_a_hidden_object,
+        policy_span_is_recorded_for_a_denied_write_not_just_a_denied_read,
+    );
 }
 
 /// The object-level DELETE gate (`data.rs:379`,
@@ -2839,13 +2867,16 @@ async fn invoke_span_is_a_child_of_the_verb_arm_policy_span() {
     );
 }
 
-#[tokio::test]
-async fn scenario_group_09_policy_span_is_recorded() {
-    policy_span_is_recorded_for_a_denied_delete().await;
-    policy_span_is_recorded_for_a_denied_blob_put().await;
-    policy_span_is_recorded_for_a_denied_policy_meta_read().await;
-    one_policy_span_per_put_regardless_of_property_count().await;
-    invoke_span_is_a_child_of_the_verb_arm_policy_span().await;
+#[test]
+fn policy_span_recorded_denied_meta_regardless_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        policy_span_is_recorded_for_a_denied_delete,
+        policy_span_is_recorded_for_a_denied_blob_put,
+        policy_span_is_recorded_for_a_denied_policy_meta_read,
+        one_policy_span_per_put_regardless_of_property_count,
+        invoke_span_is_a_child_of_the_verb_arm_policy_span,
+    );
 }
 
 // ═════════════════════════════════════════════════════════════════════════
@@ -2952,13 +2983,16 @@ async fn store_op_records_list_for_the_object_collection_endpoint() {
     );
 }
 
-#[tokio::test]
-async fn scenario_group_10_store_op_records_get() {
-    store_op_records_get_with_fs_backend_and_never_the_concrete_object_id().await;
-    store_op_records_put_with_fs_backend_and_never_the_concrete_object_id().await;
-    store_op_records_cas_for_an_if_match_gated_write().await;
-    store_op_records_delete_with_fs_backend_and_never_the_concrete_object_id().await;
-    store_op_records_list_for_the_object_collection_endpoint().await;
+#[test]
+fn store_op_records_backend_concrete_match_delete_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        store_op_records_get_with_fs_backend_and_never_the_concrete_object_id,
+        store_op_records_put_with_fs_backend_and_never_the_concrete_object_id,
+        store_op_records_cas_for_an_if_match_gated_write,
+        store_op_records_delete_with_fs_backend_and_never_the_concrete_object_id,
+        store_op_records_list_for_the_object_collection_endpoint,
+    );
 }
 
 async fn store_op_is_a_child_of_restact_invoke_when_driven_from_a_verb() {
@@ -3082,13 +3116,16 @@ async fn verb_rollback_span_wraps_the_rollback_post_arm() {
     assert_eq!(rollbacks.len(), 1, "captured: {:?}", layer.spans());
 }
 
-#[tokio::test]
-async fn scenario_group_11_store_op_is_a() {
-    store_op_is_a_child_of_restact_invoke_when_driven_from_a_verb().await;
-    store_op_concrete_object_id_never_leaks_in_any_encoded_form().await;
-    verb_deploy_span_wraps_upload_module().await;
-    verb_property_span_wraps_a_props_write().await;
-    verb_rollback_span_wraps_the_rollback_post_arm().await;
+#[test]
+fn store_op_child_concrete_span_wraps_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        store_op_is_a_child_of_restact_invoke_when_driven_from_a_verb,
+        store_op_concrete_object_id_never_leaks_in_any_encoded_form,
+        verb_deploy_span_wraps_upload_module,
+        verb_property_span_wraps_a_props_write,
+        verb_rollback_span_wraps_the_rollback_post_arm,
+    );
 }
 
 async fn object_delete_span_recorded_when_the_deleted_object_binds_a_verb() {
@@ -3253,12 +3290,15 @@ async fn subscription_deliver_span_is_a_root_span_per_delivery() {
     );
 }
 
-#[tokio::test]
-async fn scenario_group_12_object_delete_span_recorded() {
-    object_delete_span_recorded_when_the_deleted_object_binds_a_verb().await;
-    object_delete_span_not_recorded_when_the_deleted_object_is_plain().await;
-    schedule_fire_span_is_a_root_span_per_tick().await;
-    subscription_deliver_span_is_a_root_span_per_delivery().await;
+#[test]
+fn object_delete_span_recorded_root_delivery_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        object_delete_span_recorded_when_the_deleted_object_binds_a_verb,
+        object_delete_span_not_recorded_when_the_deleted_object_is_plain,
+        schedule_fire_span_is_a_root_span_per_tick,
+        subscription_deliver_span_is_a_root_span_per_delivery,
+    );
 }
 
 async fn mcp_call_tool_span_wraps_a_tool_call_and_never_leaks_arguments_or_result() {
@@ -3417,12 +3457,15 @@ async fn sse_subscribe_topic_never_leaks_in_any_encoded_form() {
     assert_sentinel_absent_every_form(&layer.all_text(), TOPIC_SENTINEL, "SSE topic/object path");
 }
 
-#[tokio::test]
-async fn scenario_group_13_mcp_call_tool_span() {
-    mcp_call_tool_span_wraps_a_tool_call_and_never_leaks_arguments_or_result().await;
-    mcp_call_tool_span_is_a_child_of_http_server_only().await;
-    sse_subscribe_never_creates_a_span_and_emits_an_event_naming_the_subscribe_without_the_topic().await;
-    sse_subscribe_topic_never_leaks_in_any_encoded_form().await;
+#[test]
+fn mcp_call_tool_span_creates_topic_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        mcp_call_tool_span_wraps_a_tool_call_and_never_leaks_arguments_or_result,
+        mcp_call_tool_span_is_a_child_of_http_server_only,
+        sse_subscribe_never_creates_a_span_and_emits_an_event_naming_the_subscribe_without_the_topic,
+        sse_subscribe_topic_never_leaks_in_any_encoded_form,
+    );
 }
 
 // ═════════════════════════════════════════════════════════════════════════
@@ -3555,12 +3598,15 @@ async fn turn_id_is_absent_for_an_anonymous_caller_even_with_the_header_present(
     assert_eq!(auths[0].fields.get("restact.caller.kind").map(String::as_str), Some("anonymous"));
 }
 
-#[tokio::test]
-async fn scenario_group_14_turn_id_is_recorded() {
-    turn_id_is_recorded_with_the_exact_value_for_a_non_anonymous_caller().await;
-    turn_id_is_absent_for_a_value_that_fails_the_grammar().await;
-    turn_id_is_absent_for_a_value_over_64_characters().await;
-    turn_id_is_absent_for_an_anonymous_caller_even_with_the_header_present().await;
+#[test]
+fn turn_id_is_recorded_absent_value_anonymous_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        turn_id_is_recorded_with_the_exact_value_for_a_non_anonymous_caller,
+        turn_id_is_absent_for_a_value_that_fails_the_grammar,
+        turn_id_is_absent_for_a_value_over_64_characters,
+        turn_id_is_absent_for_an_anonymous_caller_even_with_the_header_present,
+    );
 }
 
 // ═════════════════════════════════════════════════════════════════════════
@@ -3677,11 +3723,13 @@ fn export_filter_admits_the_cluster_34_mgmt_invoke_egress_targets() {
 }
 
 #[test]
-fn scenario_group_18_fn_name_from_signature() {
-    fn_name_from_signature_recognizes_every_visibility_and_qualifier_shape();
-    structural_pin_detects_a_restact_literal_after_a_commented_mod_close();
-    firing_spans_have_no_parent_inside_an_entered_ambient_span();
-    export_filter_admits_the_cluster_34_mgmt_invoke_egress_targets();
+fn fn_name_signature_detects_have_admits_cases() {
+    crate::tests::test_support::run_cases!(
+        fn_name_from_signature_recognizes_every_visibility_and_qualifier_shape,
+        structural_pin_detects_a_restact_literal_after_a_commented_mod_close,
+        firing_spans_have_no_parent_inside_an_entered_ambient_span,
+        export_filter_admits_the_cluster_34_mgmt_invoke_egress_targets,
+    );
 }
 
 /// ADR-0100 D4's never-list: the two audit lines' guest-authored-text
@@ -3892,11 +3940,13 @@ fn export_filter_admits_the_cluster_6_boot_lifecycle_and_auth_targets_via_bare_l
 }
 
 #[test]
-fn scenario_group_19_export_filter_rejects_the() {
-    export_filter_rejects_the_guest_audit_targets_but_admits_their_host_sibling();
-    export_filter_admits_the_cluster_5_wasm_and_telemetry_targets();
-    export_filter_rejects_the_guest_wasm_and_guest_targets_but_admits_their_host_sibling();
-    export_filter_admits_the_cluster_6_boot_lifecycle_and_auth_targets_via_bare_literals();
+fn export_filter_rejects_admits_guest_cluster_cases() {
+    crate::tests::test_support::run_cases!(
+        export_filter_rejects_the_guest_audit_targets_but_admits_their_host_sibling,
+        export_filter_admits_the_cluster_5_wasm_and_telemetry_targets,
+        export_filter_rejects_the_guest_wasm_and_guest_targets_but_admits_their_host_sibling,
+        export_filter_admits_the_cluster_6_boot_lifecycle_and_auth_targets_via_bare_literals,
+    );
 }
 
 /// The constant-based sibling of the probe above — the VALUE-drift catch
@@ -4040,11 +4090,13 @@ fn export_filter_admits_the_cluster_7a_secrets_target_via_constant() {
 }
 
 #[test]
-fn scenario_group_20_export_filter_admits_the() {
-    export_filter_admits_the_cluster_6_boot_lifecycle_and_auth_targets_via_constants();
-    export_filter_rejects_a_restact_guest_auth_target_but_admits_its_cluster_6_host_sibling();
-    export_filter_admits_the_cluster_7a_secrets_target_via_bare_literal();
-    export_filter_admits_the_cluster_7a_secrets_target_via_constant();
+fn export_filter_admits_rejects_cluster_secrets_cases() {
+    crate::tests::test_support::run_cases!(
+        export_filter_admits_the_cluster_6_boot_lifecycle_and_auth_targets_via_constants,
+        export_filter_rejects_a_restact_guest_auth_target_but_admits_its_cluster_6_host_sibling,
+        export_filter_admits_the_cluster_7a_secrets_target_via_bare_literal,
+        export_filter_admits_the_cluster_7a_secrets_target_via_constant,
+    );
 }
 
 /// Ruling 2026-09-23: the D8 audit line's `path`
@@ -4160,11 +4212,13 @@ fn export_filter_rejects_the_cluster_7a_guest_boot_target_via_constant() {
 }
 
 #[test]
-fn scenario_group_21_export_filter_rejects_the() {
-    export_filter_rejects_the_cluster_7a_guest_audit_secrets_target_via_bare_literal_but_admits_its_host_sibling();
-    export_filter_rejects_the_cluster_7a_guest_audit_secrets_target_via_constant();
-    export_filter_rejects_the_cluster_7a_guest_boot_target_but_admits_its_host_sibling();
-    export_filter_rejects_the_cluster_7a_guest_boot_target_via_constant();
+fn export_filter_rejects_the_audit_secrets_boot_target_cases() {
+    crate::tests::test_support::run_cases!(
+        export_filter_rejects_the_cluster_7a_guest_audit_secrets_target_via_bare_literal_but_admits_its_host_sibling,
+        export_filter_rejects_the_cluster_7a_guest_audit_secrets_target_via_constant,
+        export_filter_rejects_the_cluster_7a_guest_boot_target_but_admits_its_host_sibling,
+        export_filter_rejects_the_cluster_7a_guest_boot_target_via_constant,
+    );
 }
 
 // =========================================================================
@@ -4256,10 +4310,13 @@ async fn refused_request_records_one_http_server_span() {
     );
 }
 
-#[tokio::test]
-async fn scenario_group_15_b6_step0_span_volume() {
-    b6_step0_span_volume_get_v1_listing_of_fifty_objects().await;
-    deleg_traces_the_auth_span_carries_delegated_kind_actor_and_grant_id().await;
-    deleg_traces_a_refused_delegated_token_never_records_delegated().await;
-    refused_request_records_one_http_server_span().await;
+#[test]
+fn b6_step0_span_auth_refused_records_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        b6_step0_span_volume_get_v1_listing_of_fifty_objects,
+        deleg_traces_the_auth_span_carries_delegated_kind_actor_and_grant_id,
+        deleg_traces_a_refused_delegated_token_never_records_delegated,
+        refused_request_records_one_http_server_span,
+    );
 }

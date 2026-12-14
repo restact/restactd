@@ -1251,30 +1251,36 @@ async fn control_pg_a_revoke_on_one_node_is_seen_by_the_other_on_the_test_router
 
 #[tokio::test(flavor = "multi_thread")]
 async fn d12_delegation_advertisement_and_schema_cases() {
-    d12_signing_and_switch_on_advertises_both_tokens_and_the_delegation_config().await;
-    d12_without_signing_nothing_is_advertised().await;
-    d12_switched_off_advertises_nothing().await;
-    d12_delegated_prefixes_is_never_advertised_and_client_actors_need_the_base_token().await;
-    d12_identity_actor_is_advertised_only_alongside_delegated_tokens().await;
-    mcp_delegated_tokens_is_advertised_only_with_the_facet_and_live_delegation().await;
-    d12_identity_actor_reaches_the_discovery_documents().await;
-    d12_the_on_state_document_is_declared_in_the_x_restact_schema().await;
-    d12_discovery_and_openapi_over_http_carry_the_advertisement().await;
+    crate::tests::test_support::run_async_cases!(
+        d12_signing_and_switch_on_advertises_both_tokens_and_the_delegation_config,
+        d12_without_signing_nothing_is_advertised,
+        d12_switched_off_advertises_nothing,
+        d12_delegated_prefixes_is_never_advertised_and_client_actors_need_the_base_token,
+        d12_identity_actor_is_advertised_only_alongside_delegated_tokens,
+        mcp_delegated_tokens_is_advertised_only_with_the_facet_and_live_delegation,
+        d12_identity_actor_reaches_the_discovery_documents,
+        d12_the_on_state_document_is_declared_in_the_x_restact_schema,
+        d12_discovery_and_openapi_over_http_carry_the_advertisement,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn stock_delegation_mounting_and_recognition_cases() {
-    stock_mounts_grants_exchange_and_redeem_when_advertised().await;
-    stock_recognises_delegated_tokens_when_advertised().await;
-    a_delegated_token_without_exp_is_401_even_with_a_real_grant().await;
-    stock_switched_off_is_404_and_401_while_the_on_state_serves_the_same_token().await;
-    m8_two_routers_from_one_state_keep_independent_recognition().await;
+    crate::tests::test_support::run_async_cases!(
+        stock_mounts_grants_exchange_and_redeem_when_advertised,
+        stock_recognises_delegated_tokens_when_advertised,
+        a_delegated_token_without_exp_is_401_even_with_a_real_grant,
+        stock_switched_off_is_404_and_401_while_the_on_state_serves_the_same_token,
+        m8_two_routers_from_one_state_keep_independent_recognition,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn delegation_custom_route_exchange_and_trace_cases() {
-    n1_a_delegated_token_on_a_custom_route_is_401_when_delegation_is_off().await;
-    m5_the_exchange_without_connect_info_is_served_not_refused_at_mount().await;
-    deleg_traces_a_delegated_data_plane_write_publishes_actor_beside_subject().await;
-    control_deleg_traces_a_delegated_create_is_owned_by_the_subject().await;
+    crate::tests::test_support::run_async_cases!(
+        n1_a_delegated_token_on_a_custom_route_is_401_when_delegation_is_off,
+        m5_the_exchange_without_connect_info_is_served_not_refused_at_mount,
+        deleg_traces_a_delegated_data_plane_write_publishes_actor_beside_subject,
+        control_deleg_traces_a_delegated_create_is_owned_by_the_subject,
+    );
 }

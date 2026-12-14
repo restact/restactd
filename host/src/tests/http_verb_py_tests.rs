@@ -166,11 +166,13 @@ async fn a_non_http_verb_with_a_function_named_handle_still_runs_invoke() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_01_a_handle_returning_status() {
-    a_handle_returning_status_headers_and_body_answers_them().await;
-    handle_receives_the_input().await;
-    an_http_verb_with_both_runs_handle().await;
-    a_non_http_verb_with_a_function_named_handle_still_runs_invoke().await;
+async fn a_handle_returning_input_verb_http_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_handle_returning_status_headers_and_body_answers_them,
+        handle_receives_the_input,
+        an_http_verb_with_both_runs_handle,
+        a_non_http_verb_with_a_function_named_handle_still_runs_invoke,
+    );
 }
 
 /// `None` counts as `{}`: a `handle` that only calls the setters works.
@@ -213,11 +215,13 @@ async fn a_handle_returning_a_non_dict_is_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_02_a_handle_returning_none() {
-    a_handle_returning_none_after_set_status_answers_that_status().await;
-    a_returned_key_outside_status_headers_body_is_refused_naming_it().await;
-    a_valid_key_beside_an_unknown_one_is_refused().await;
-    a_handle_returning_a_non_dict_is_refused().await;
+async fn a_handle_returning_outside_beside_dict_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_handle_returning_none_after_set_status_answers_that_status,
+        a_returned_key_outside_status_headers_body_is_refused_naming_it,
+        a_valid_key_beside_an_unknown_one_is_refused,
+        a_handle_returning_a_non_dict_is_refused,
+    );
 }
 
 // ---- how a return meets the setters -------------------------------------------------------------
@@ -262,11 +266,13 @@ async fn a_returned_content_type_goes_to_the_content_type_channel() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_03_a_returned_status_replaces() {
-    a_returned_status_replaces_an_earlier_set_status().await;
-    an_absent_member_leaves_the_earlier_setter_calls_in_force().await;
-    a_returned_header_replaces_an_earlier_one_case_insensitively().await;
-    a_returned_content_type_goes_to_the_content_type_channel().await;
+async fn a_returned_status_member_header_content_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_returned_status_replaces_an_earlier_set_status,
+        an_absent_member_leaves_the_earlier_setter_calls_in_force,
+        a_returned_header_replaces_an_earlier_one_case_insensitively,
+        a_returned_content_type_goes_to_the_content_type_channel,
+    );
 }
 
 /// `body` follows `invoke`'s return rules: a dict is JSON, `None` is empty.
@@ -314,10 +320,12 @@ async fn a_function_returning_201_is_refused_and_an_action_is_not() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_04_a_returned_body_follows() {
-    a_returned_body_follows_invokes_return_rules().await;
-    returned_members_a_setter_would_refuse_are_refused().await;
-    a_function_returning_201_is_refused_and_an_action_is_not().await;
+async fn a_returned_body_setter_returning_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_returned_body_follows_invokes_return_rules,
+        returned_members_a_setter_would_refuse_are_refused,
+        a_function_returning_201_is_refused_and_an_action_is_not,
+    );
 }
 
 /// M-8: a refused setter's detail names the call as Python spells it, never the JS or WIT spelling.
@@ -364,10 +372,12 @@ async fn a_caught_refusal_is_still_a_500() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_05_a_refused_setter_names() {
-    a_refused_setter_names_the_python_spelling().await;
-    admitted_setter_calls_answer_normally().await;
-    a_caught_refusal_is_still_a_500().await;
+async fn a_refused_setter_calls_refusal_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_refused_setter_names_the_python_spelling,
+        admitted_setter_calls_answer_normally,
+        a_caught_refusal_is_still_a_500,
+    );
 }
 
 /// Any call of `request` or `response` from a verb deployed without `http=true` ends the invocation as a trap,
@@ -417,10 +427,12 @@ async fn request_method_is_the_root_frames_method_in_a_python_http_verb() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_06_a_global_call_in() {
-    a_global_call_in_a_non_http_verb_traps().await;
-    a_non_http_verb_that_touches_neither_global_still_runs().await;
-    request_method_is_the_root_frames_method_in_a_python_http_verb().await;
+async fn a_global_call_http_root_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_global_call_in_a_non_http_verb_traps,
+        a_non_http_verb_that_touches_neither_global_still_runs,
+        request_method_is_the_root_frames_method_in_a_python_http_verb,
+    );
 }
 
 /// An undeclared header name is `invalid-input` naming `request_headers`, and never a value.
@@ -472,10 +484,12 @@ async fn an_http_verb_with_only_invoke_returns_a_body() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_07_request_header_refuses_an() {
-    request_header_refuses_an_undeclared_name().await;
-    a_module_level_assignment_shadows_the_global_in_both_modes().await;
-    an_http_verb_with_only_invoke_returns_a_body().await;
+async fn request_header_refuses_level_verb_cases() {
+    crate::tests::test_support::run_async_cases!(
+        request_header_refuses_an_undeclared_name,
+        a_module_level_assignment_shadows_the_global_in_both_modes,
+        an_http_verb_with_only_invoke_returns_a_body,
+    );
 }
 
 // ---- what a client sees ---------------------------------------------------------------------------
@@ -544,10 +558,12 @@ async fn a_declared_request_header_the_request_lacks_reads_none() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_08_a_client_sees_the() {
-    a_client_sees_the_handle_return_and_a_bad_one_as_a_500().await;
-    a_huge_returned_key_is_not_echoed().await;
-    a_declared_request_header_the_request_lacks_reads_none().await;
+async fn a_client_sees_returned_request_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_client_sees_the_handle_return_and_a_bad_one_as_a_500,
+        a_huge_returned_key_is_not_echoed,
+        a_declared_request_header_the_request_lacks_reads_none,
+    );
 }
 
 async fn post_headers(st: &Arc<AppState>, route: &str, headers: &[(&str, &str)]) -> Out {
@@ -635,10 +651,12 @@ async fn the_callee_frames_own_declaration_decides_the_trap_in_python() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_09_a_client_sent_header() {
-    a_client_sent_header_is_read_when_declared_and_an_escaped_refusal_is_422().await;
-    a_composed_child_declaring_the_same_name_reads_none_in_python().await;
-    the_callee_frames_own_declaration_decides_the_trap_in_python().await;
+async fn a_client_sent_child_frames_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_client_sent_header_is_read_when_declared_and_an_escaped_refusal_is_422,
+        a_composed_child_declaring_the_same_name_reads_none_in_python,
+        the_callee_frames_own_declaration_decides_the_trap_in_python,
+    );
 }
 
 /// A hook that a write in a Python HTTP verb fires reads none.
@@ -741,8 +759,10 @@ async fn a_caught_callee_trap_keeps_the_callers_writes_in_python() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_10_a_lifecycle_hook_fired() {
-    a_lifecycle_hook_fired_by_a_python_http_verb_reads_none().await;
-    a_calling_verb_catches_a_callees_trap_in_python().await;
-    a_caught_callee_trap_keeps_the_callers_writes_in_python().await;
+async fn a_lifecycle_hook_verb_callee_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_lifecycle_hook_fired_by_a_python_http_verb_reads_none,
+        a_calling_verb_catches_a_callees_trap_in_python,
+        a_caught_callee_trap_keeps_the_callers_writes_in_python,
+    );
 }

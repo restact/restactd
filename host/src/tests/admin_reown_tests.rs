@@ -398,12 +398,15 @@ async fn reown_anonymous_is_401() {
     }
 }
 
-#[tokio::test]
-async fn scenario_group_01_reown_off_is_404() {
-    reown_off_is_404_including_options().await;
-    reown_on_advertises_the_token().await;
-    reown_invalid_credential_is_401().await;
-    reown_anonymous_is_401().await;
+#[test]
+fn reown_off_including_advertises_credential_401_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        reown_off_is_404_including_options,
+        reown_on_advertises_the_token,
+        reown_invalid_credential_is_401,
+        reown_anonymous_is_401,
+    );
 }
 
 // 5
@@ -473,10 +476,12 @@ fn parse_reown_matchers_refuses_anonymous_and_authless() {
 }
 
 #[test]
-fn scenario_group_13_parse_reown_matchers_accepts() {
-    parse_reown_matchers_accepts_sub_only();
-    parse_reown_matchers_refuses_each_non_sub_token();
-    parse_reown_matchers_refuses_anonymous_and_authless();
+fn parse_reown_matchers_accepts_refuses_anonymous_cases() {
+    crate::tests::test_support::run_cases!(
+        parse_reown_matchers_accepts_sub_only,
+        parse_reown_matchers_refuses_each_non_sub_token,
+        parse_reown_matchers_refuses_anonymous_and_authless,
+    );
 }
 
 // ---- the body ---------------------------------------------------------------------------
@@ -582,12 +587,15 @@ async fn reown_from_anonymous_is_allowed() {
     }
 }
 
-#[tokio::test]
-async fn scenario_group_02_reown_sub_token_is() {
-    reown_sub_token_is_403().await;
-    reown_non_operator_is_403().await;
-    reown_body_refusals_are_400_and_change_nothing().await;
-    reown_from_anonymous_is_allowed().await;
+#[test]
+fn reown_sub_token_operator_refusals_anonymous_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        reown_sub_token_is_403,
+        reown_non_operator_is_403,
+        reown_body_refusals_are_400_and_change_nothing,
+        reown_from_anonymous_is_allowed,
+    );
 }
 
 // ---- selection --------------------------------------------------------------------------
@@ -689,12 +697,15 @@ async fn reown_never_selects_native_verbs() {
     }
 }
 
-#[tokio::test]
-async fn scenario_group_03_reown_exact_path_moves() {
-    reown_exact_path_moves_object_and_verbs_on_it().await;
-    reown_subtree_moves_descendants_and_pattern_routes().await;
-    reown_leaves_other_owners_untouched_and_unreported().await;
-    reown_never_selects_native_verbs().await;
+#[test]
+fn reown_exact_path_moves_other_selects_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        reown_exact_path_moves_object_and_verbs_on_it,
+        reown_subtree_moves_descendants_and_pattern_routes,
+        reown_leaves_other_owners_untouched_and_unreported,
+        reown_never_selects_native_verbs,
+    );
 }
 
 // 16
@@ -824,12 +835,15 @@ async fn reown_keeps_actions_deployed_by_and_history() {
     });
 }
 
-#[tokio::test]
-async fn scenario_group_04_reown_skips_and_counts() {
-    reown_skips_and_counts_secret_slots().await;
-    reown_clears_runs_as_and_invoker_grant().await;
-    reown_pauses_a_moved_hook().await;
-    reown_keeps_actions_deployed_by_and_history().await;
+#[test]
+fn reown_skips_counts_runs_moved_actions_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        reown_skips_and_counts_secret_slots,
+        reown_clears_runs_as_and_invoker_grant,
+        reown_pauses_a_moved_hook,
+        reown_keeps_actions_deployed_by_and_history,
+    );
 }
 
 // 20
@@ -915,12 +929,15 @@ async fn reown_old_owner_loses_manage() {
     });
 }
 
-#[tokio::test]
-async fn scenario_group_05_reown_new_owner_resumes() {
-    reown_new_owner_resumes_the_hook_and_it_runs_as_new_owner().await;
-    reown_code_put_keeps_runs_as_off_until_reregistration().await;
-    reown_policy_resave_does_not_resume().await;
-    reown_old_owner_loses_manage().await;
+#[test]
+fn reown_new_owner_keeps_resave_loses_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        reown_new_owner_resumes_the_hook_and_it_runs_as_new_owner,
+        reown_code_put_keeps_runs_as_off_until_reregistration,
+        reown_policy_resave_does_not_resume,
+        reown_old_owner_loses_manage,
+    );
 }
 
 // 24
@@ -1003,12 +1020,15 @@ async fn reown_is_idempotent_on_retry() {
     });
 }
 
-#[tokio::test]
-async fn scenario_group_06_reown_unblocks_a_strict() {
-    reown_unblocks_a_strict_binding_root().await;
-    reown_object_move_fires_no_hook().await;
-    reown_publishes_no_event().await;
-    reown_is_idempotent_on_retry().await;
+#[test]
+fn reown_unblocks_strict_move_event_idempotent_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        reown_unblocks_a_strict_binding_root,
+        reown_object_move_fires_no_hook,
+        reown_publishes_no_event,
+        reown_is_idempotent_on_retry,
+    );
 }
 
 // 27
@@ -1196,12 +1216,15 @@ async fn reown_is_visible_to_a_peer_after_reload_route() {
     }
 }
 
-#[tokio::test]
-async fn scenario_group_07_reown_response_is_sorted() {
-    reown_response_is_sorted().await;
-    reown_dry_run_changes_nothing_and_matches_the_real_shape().await;
-    reown_partial_failure_is_500_with_counts().await;
-    reown_is_visible_to_a_peer_after_reload_route().await;
+#[test]
+fn reown_response_sorted_changes_failure_visible_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        reown_response_is_sorted,
+        reown_dry_run_changes_nothing_and_matches_the_real_shape,
+        reown_partial_failure_is_500_with_counts,
+        reown_is_visible_to_a_peer_after_reload_route,
+    );
 }
 
 // ---- the review notes (Task B review, F3) -----------------------------------------------
@@ -1279,9 +1302,11 @@ async fn reown_racing_a_redeploy_never_500s() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn scenario_group_14_reown_and_policy_put() {
-    reown_and_policy_put_serialize_on_the_verb().await;
-    reown_racing_a_redeploy_never_500s().await;
+async fn reown_and_policy_redeploy_cases() {
+    crate::tests::test_support::run_async_cases!(
+        reown_and_policy_put_serialize_on_the_verb,
+        reown_racing_a_redeploy_never_500s,
+    );
 }
 
 // ---- C4 fix round 1: I1, I2, m1, m3, m4, m5, m7 ---------------------------
@@ -1776,12 +1801,15 @@ async fn reown_audit_line_escapes_bidi_and_format_characters_in_the_path() {
     assert!(lines[0].contains("\\u{202e}"), "escaped form present: {:?}", lines[0]);
 }
 
-#[tokio::test]
-async fn scenario_group_08_reown_blob_read_fault() {
-    reown_blob_read_fault_leaves_store_and_registry_in_agreement().await;
-    reown_deployment_read_fault_is_500_not_a_silent_skip().await;
-    reown_audit_line_is_written_when_the_response_is_dropped().await;
-    reown_audit_line_escapes_bidi_and_format_characters_in_the_path().await;
+#[test]
+fn reown_blob_read_fault_line_escapes_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        reown_blob_read_fault_leaves_store_and_registry_in_agreement,
+        reown_deployment_read_fault_is_500_not_a_silent_skip,
+        reown_audit_line_is_written_when_the_response_is_dropped,
+        reown_audit_line_escapes_bidi_and_format_characters_in_the_path,
+    );
 }
 
 // 36 (m1)
@@ -1856,11 +1884,14 @@ async fn reown_subject_with_surrounding_whitespace_is_400_and_moves_nothing() {
     });
 }
 
-#[tokio::test]
-async fn scenario_group_09_policy_put_set_policy() {
-    policy_put_set_policy_conflict_is_409().await;
-    reown_audit_line_marks_a_partway_stop().await;
-    reown_subject_with_surrounding_whitespace_is_400_and_moves_nothing().await;
+#[test]
+fn policy_put_conflict_line_surrounding_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        policy_put_set_policy_conflict_is_409,
+        reown_audit_line_marks_a_partway_stop,
+        reown_subject_with_surrounding_whitespace_is_400_and_moves_nothing,
+    );
 }
 
 // 39 (m5)
@@ -1968,11 +1999,14 @@ async fn reown_put_deployment_committed_then_error_reloads_and_notifies() {
     assert_failed_write_recovers(&fx, &store, &coord, "committed-then-error").await;
 }
 
-#[tokio::test]
-async fn scenario_group_10_reown_body_limit_is() {
-    reown_body_limit_is_after_the_off_gate_and_small_when_on().await;
-    reown_notifies_the_registry_change_coordinator().await;
-    reown_put_deployment_committed_then_error_reloads_and_notifies().await;
+#[test]
+fn reown_body_limit_registry_deployment_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        reown_body_limit_is_after_the_off_gate_and_small_when_on,
+        reown_notifies_the_registry_change_coordinator,
+        reown_put_deployment_committed_then_error_reloads_and_notifies,
+    );
 }
 
 // 42 (I1-residual b, store does not commit)
@@ -2073,11 +2107,14 @@ async fn reown_index_failure_after_the_write_reloads_and_notifies() {
     assert!(inv.text.contains("script frame"), "after the retry: refused for its missing script: {}", inv.text);
 }
 
-#[tokio::test]
-async fn scenario_group_11_reown_put_deployment_error() {
-    reown_put_deployment_error_leaves_agreement_notifies_and_retry_moves().await;
-    reown_fs_manifest_write_failure_leaves_agreement_and_retry_moves().await;
-    reown_index_failure_after_the_write_reloads_and_notifies().await;
+#[test]
+fn reown_put_deployment_manifest_failure_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        reown_put_deployment_error_leaves_agreement_notifies_and_retry_moves,
+        reown_fs_manifest_write_failure_leaves_agreement_and_retry_moves,
+        reown_index_failure_after_the_write_reloads_and_notifies,
+    );
 }
 
 // 45 (m-b)
@@ -2197,9 +2234,11 @@ async fn reown_under_an_implicit_binding_takes_no_anchor_lock() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn scenario_group_15_reown_under_a_coupled() {
-    reown_under_a_coupled_binding_waits_for_the_anchor_lock().await;
-    reown_under_an_implicit_binding_takes_no_anchor_lock().await;
+async fn reown_under_coupled_implicit_cases() {
+    crate::tests::test_support::run_async_cases!(
+        reown_under_a_coupled_binding_waits_for_the_anchor_lock,
+        reown_under_an_implicit_binding_takes_no_anchor_lock,
+    );
 }
 
 // ---- ADR-0148 cell 5 (restactd#252): the object ETag covers `$owner` ---------------------------
@@ -2249,9 +2288,12 @@ async fn adr0148_c5_an_owner_reassignment_moves_the_tag() {
     }
 }
 
-#[tokio::test]
-async fn scenario_group_12_reown_panic_in_the() {
-    reown_panic_in_the_blocking_closure_still_writes_one_partway_audit_line().await;
-    reown_audit_event_carries_the_request_span().await;
-    adr0148_c5_an_owner_reassignment_moves_the_tag().await;
+#[test]
+fn reown_panic_blocking_event_owner_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        reown_panic_in_the_blocking_closure_still_writes_one_partway_audit_line,
+        reown_audit_event_carries_the_request_span,
+        adr0148_c5_an_owner_reassignment_moves_the_tag,
+    );
 }

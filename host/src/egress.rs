@@ -3690,10 +3690,12 @@ mod tests {
             );
             assert_eq!(config.connector_prefix, "ws/{ws}/connectors");
     }
-        allow_unset_is_feature_absent_whatever_else_is_configured();
-        allow_without_the_secrets_mount_is_fatal_and_names_both_vars();
-        allow_without_a_connector_prefix_is_fatal();
-        allow_with_mount_and_prefix_configures_the_feature();
+        crate::tests::test_support::run_cases!(
+            allow_unset_is_feature_absent_whatever_else_is_configured,
+            allow_without_the_secrets_mount_is_fatal_and_names_both_vars,
+            allow_without_a_connector_prefix_is_fatal,
+            allow_with_mount_and_prefix_configures_the_feature,
+        );
     }
 
     // ---- fixtures for the refusal matrix -----------------------------------
@@ -3927,10 +3929,12 @@ mod tests {
                 Ok(_) => panic!("nothing may succeed before the send lands"),
             }
     }
-        a_loopback_allow_entry_without_the_acknowledgement_is_fatal();
-        a_loopback_allow_entry_with_the_acknowledgement_warns_once();
-        an_unparseable_allow_entry_is_fatal();
-        an_anonymous_principal_is_denied();
+        crate::tests::test_support::run_cases!(
+            a_loopback_allow_entry_without_the_acknowledgement_is_fatal,
+            a_loopback_allow_entry_with_the_acknowledgement_warns_once,
+            an_unparseable_allow_entry_is_fatal,
+            an_anonymous_principal_is_denied,
+        );
     }
 
     #[test]
@@ -3984,10 +3988,12 @@ mod tests {
             let st = state_with(&[("ws/1/rogue/api", connector(&[("$policy", "")]))]);
             refused(&st, &alice(), &r, EGRESS_CONNECTOR_UNGOVERNED);
     }
-        a_sub_token_principal_is_denied();
-        the_worker_role_refuses_the_whole_surface();
-        every_admitted_method_survives_to_the_send_seam();
-        a_governed_connector_outside_the_declared_prefix_is_admitted();
+        crate::tests::test_support::run_cases!(
+            a_sub_token_principal_is_denied,
+            the_worker_role_refuses_the_whole_surface,
+            every_admitted_method_survives_to_the_send_seam,
+            a_governed_connector_outside_the_declared_prefix_is_admitted,
+        );
     }
 
     // ---- OQ5's creating-write rule (the amendment, item 6) -----------------
@@ -4070,10 +4076,12 @@ mod tests {
                 Ok(_) => panic!("nothing may succeed before the send lands"),
             }
     }
-        a_creating_write_under_the_prefix_needs_a_born_owner_only_policy();
-        the_birth_rule_binds_only_creating_writes_under_the_declared_prefix();
-        a_connector_path_with_traversal_is_refused();
-        a_request_path_with_a_backslash_or_double_encoding_is_refused();
+        crate::tests::test_support::run_cases!(
+            a_creating_write_under_the_prefix_needs_a_born_owner_only_policy,
+            the_birth_rule_binds_only_creating_writes_under_the_declared_prefix,
+            a_connector_path_with_traversal_is_refused,
+            a_request_path_with_a_backslash_or_double_encoding_is_refused,
+        );
     }
 
     #[test]
@@ -4124,10 +4132,12 @@ mod tests {
                 Ok(_) => panic!("nothing may succeed before the send lands"),
             }
     }
-        a_request_path_with_traversal_is_refused();
-        a_request_path_outside_the_connectors_path_prefixes_is_refused();
-        a_placeholder_in_a_caller_header_is_refused();
-        a_placeholder_in_a_caller_body_is_refused();
+        crate::tests::test_support::run_cases!(
+            a_request_path_with_traversal_is_refused,
+            a_request_path_outside_the_connectors_path_prefixes_is_refused,
+            a_placeholder_in_a_caller_header_is_refused,
+            a_placeholder_in_a_caller_body_is_refused,
+        );
     }
 
     // ---- D3 / D1 rules 1+3 (A3): governance and the use-grant --------------
@@ -4164,10 +4174,12 @@ mod tests {
             let st = state_with(&[("ws/1", anchor), (CONN, connector(&[("$policy", "")]))]);
             refused(&st, &alice(), &req(), EGRESS_CONNECTOR_UNGOVERNED);
     }
-        an_absent_connector_is_denied();
-        a_connector_the_caller_cannot_read_is_denied_indistinguishably();
-        a_connector_with_no_policy_of_its_own_is_ungoverned();
-        a_connector_governed_only_by_an_inherited_anchor_is_ungoverned();
+        crate::tests::test_support::run_cases!(
+            an_absent_connector_is_denied,
+            a_connector_the_caller_cannot_read_is_denied_indistinguishably,
+            a_connector_with_no_policy_of_its_own_is_ungoverned,
+            a_connector_governed_only_by_an_inherited_anchor_is_ungoverned,
+        );
     }
 
     #[test]
@@ -4198,6 +4210,8 @@ mod tests {
             let e = refused(&st, &alice(), &req(), EGRESS_DENIED);
             assert!(e.detail.contains("connector-read"), "{e}");
     }
+        /// The shape check itself (rule 3), called directly: a bare-string `write`/`delete`
+        /// is ungoverned regardless of what the object plane does with the record.
         fn connector_policy_rejects_a_bare_string_owner_directly() {
             let e = connector_policy(
                 Some(r#"{"read":["owner"],"write":"owner","delete":"owner"}"#.to_string()),
@@ -4213,10 +4227,12 @@ mod tests {
             let st = state_with_connector(&[("$policy", r#"{"read":["owner"]}"#)]);
             refused(&st, &alice(), &req(), EGRESS_CONNECTOR_UNGOVERNED);
     }
-        a_connector_policy_admitting_any_other_writer_is_ungoverned();
-        a_connector_policy_with_a_bare_string_owner_is_ungoverned();
-        connector_policy_rejects_a_bare_string_owner_directly();
-        a_connector_policy_omitting_write_and_delete_is_ungoverned();
+        crate::tests::test_support::run_cases!(
+            a_connector_policy_admitting_any_other_writer_is_ungoverned,
+            a_connector_policy_with_a_bare_string_owner_is_ungoverned,
+            connector_policy_rejects_a_bare_string_owner_directly,
+            a_connector_policy_omitting_write_and_delete_is_ungoverned,
+        );
     }
 
     #[test]
@@ -4283,10 +4299,12 @@ mod tests {
                 assert_rule(&e, "destination-ip-literal");
             }
     }
-        a_connector_policy_with_no_explicit_read_list_is_denied();
-        an_explicitly_granted_reader_may_call_through_the_connector();
-        a_malformed_destination_is_refused();
-        an_address_in_a_non_dotted_quad_spelling_is_refused();
+        crate::tests::test_support::run_cases!(
+            a_connector_policy_with_no_explicit_read_list_is_denied,
+            an_explicitly_granted_reader_may_call_through_the_connector,
+            a_malformed_destination_is_refused,
+            an_address_in_a_non_dotted_quad_spelling_is_refused,
+        );
     }
 
     #[test]
@@ -4330,10 +4348,12 @@ mod tests {
             )]);
             refused(&st, &alice(), &req(), EGRESS_CONNECTOR_INVALID);
     }
-        an_ip_literal_destination_is_refused();
-        a_typed_connector_is_refused_until_adr_0095_lands();
-        secret_refs_without_splice_is_refused();
-        splice_without_secret_refs_is_refused();
+        crate::tests::test_support::run_cases!(
+            an_ip_literal_destination_is_refused,
+            a_typed_connector_is_refused_until_adr_0095_lands,
+            secret_refs_without_splice_is_refused,
+            splice_without_secret_refs_is_refused,
+        );
     }
 
     #[test]
@@ -4360,6 +4380,8 @@ mod tests {
                 refused(&st, &alice(), &req(), EGRESS_CONNECTOR_INVALID);
             }
     }
+        /// ADR-0136 D6: a typed (non-string) host-read member is refused like an unparseable string,
+        /// never read as absent ("any path" / "server ceilings" / "http").
         fn a_non_string_host_read_member_is_refused_not_read_as_absent() {
             for (member, rule, value) in [
                 ("kind", "connector-kind", serde_json::json!(5)),
@@ -4374,6 +4396,9 @@ mod tests {
                 assert_rule(&e, rule);
             }
     }
+        /// A non-string `destination` is refused as "not a string", not misreported
+        /// as an absent member.
+        /// Refs restactd#833
         fn a_non_string_destination_is_refused_as_not_a_string() {
             for v in [
                 serde_json::json!(5),
@@ -4387,6 +4412,9 @@ mod tests {
                 assert!(e.detail.contains("`destination` is not a string"), "for {v}: {e}");
             }
     }
+        /// A non-string `splice` (empty `secretRefs`) is refused, not read as absent
+        /// (which would accept the record and drop the owner's splice).
+        /// Refs restactd#833
         fn a_non_string_splice_with_empty_secret_refs_is_refused() {
             for v in [serde_json::json!({"headers":{"authorization":"x"}}), serde_json::json!(5)] {
                 let mut rec = connector(&[]);
@@ -4397,14 +4425,19 @@ mod tests {
                 assert!(e.detail.contains("rule splice-required"), "for {v}: {e}");
             }
     }
-        a_malformed_splice_or_path_prefix_or_limits_member_is_refused();
-        a_non_string_host_read_member_is_refused_not_read_as_absent();
-        a_non_string_destination_is_refused_as_not_a_string();
-        a_non_string_splice_with_empty_secret_refs_is_refused();
+        crate::tests::test_support::run_cases!(
+            a_malformed_splice_or_path_prefix_or_limits_member_is_refused,
+            a_non_string_host_read_member_is_refused_not_read_as_absent,
+            a_non_string_destination_is_refused_as_not_a_string,
+            a_non_string_splice_with_empty_secret_refs_is_refused,
+        );
     }
 
     #[test]
     fn a_malformed_secret_connectors_cases() {
+        /// A secret reference whose `connectors` is non-string or unparseable fails
+        /// closed with its own reason, not the generic "does not list connector".
+        /// Refs restactd#833
         fn a_malformed_secret_connectors_member_is_refused_with_its_own_reason() {
             for (v, why) in [
                 (serde_json::json!([CONN]), "`connectors` is not a string"),
@@ -4494,16 +4527,19 @@ mod tests {
                 );
             }
     }
-        a_malformed_secret_connectors_member_is_refused_with_its_own_reason();
-        a_well_formed_credentialed_connector_validates_and_reaches_the_splice();
-        in_flight_exhaustion_refuses_rather_than_queueing();
-        every_code_maps_to_the_status_the_adr_gives_it();
+        crate::tests::test_support::run_cases!(
+            a_malformed_secret_connectors_member_is_refused_with_its_own_reason,
+            a_well_formed_credentialed_connector_validates_and_reaches_the_splice,
+            in_flight_exhaustion_refuses_rather_than_queueing,
+            every_code_maps_to_the_status_the_adr_gives_it,
+        );
     }
 
     // ---- the refusals that answer registered codes -------------------
 
     #[test]
     fn a_method_outside_the_cases() {
+        /// A method outside the six the surface admits is an invalid input, not a code of its own.
         fn a_method_outside_the_six_is_invalid_input() {
             let st = good_state();
             for m in ["OPTIONS", "TRACE", "CONNECT", "get\r\nX", ""] {
@@ -4512,6 +4548,8 @@ mod tests {
                 assert_eq!(e.status(), 422, "{e}");
             }
     }
+        /// A connector whose `kind` does not fit this call is the registered `connector-kind-mismatch`:
+        /// the same fix (use the right kind of connector) as the llm path's.
         fn a_typed_connector_on_the_untyped_surface_is_a_kind_mismatch() {
             for kind in ["llm", "Http", "smtp"] {
                 let st = state_with_connector(&[("kind", kind)]);
@@ -4519,6 +4557,8 @@ mod tests {
                 assert_eq!(e.status(), 422, "{kind}: {e}");
             }
     }
+        /// The in-flight bound refuses with the same answer every other capacity bound gives: 503
+        /// `unavailable`, retry later. The detail says which capacity it was.
         fn in_flight_exhaustion_is_unavailable_503() {
             let st = good_state();
             let mut cfg = cfg();
@@ -4529,6 +4569,8 @@ mod tests {
             assert!(!e.detail.is_empty(), "the detail says which capacity: {e}");
             drop(held);
     }
+        /// A stored secret that is not UTF-8 stays unusable until its owner rewrites it, so it is a 422:
+        /// a 503 would invite a retry that cannot help. The code keeps its name.
         fn a_non_utf8_secret_is_422_not_a_retryable_503() {
             let (st, backend) = credentialed(&[], &[], &[(SECRET, SENTINEL)]);
             backend.set_raw(SECRET, vec![0x73, 0x6b, 0xff, 0xfe, 0x5f, 0x01, 0x02, 0x03]);
@@ -4537,10 +4579,12 @@ mod tests {
             assert_eq!(EgressError::new("secret-not-utf8", "x").status(), 422);
             assert!(!e.detail.contains(SENTINEL), "the refusal names the path, never the value: {e}");
     }
-        a_method_outside_the_six_is_invalid_input();
-        a_typed_connector_on_the_untyped_surface_is_a_kind_mismatch();
-        in_flight_exhaustion_is_unavailable_503();
-        a_non_utf8_secret_is_422_not_a_retryable_503();
+        crate::tests::test_support::run_cases!(
+            a_method_outside_the_six_is_invalid_input,
+            a_typed_connector_on_the_untyped_surface_is_a_kind_mismatch,
+            in_flight_exhaustion_is_unavailable_503,
+            a_non_utf8_secret_is_422_not_a_retryable_503,
+        );
     }
 
     // ---- D4: destination affinity, resolve, and the splice ----------------
@@ -4668,6 +4712,9 @@ mod tests {
 
     #[test]
     fn the_folded_codes_are_cases() {
+        /// The registered replacements carry the statuses the table gives them, and the names the table
+        /// does not carry are not reserved: nothing a verb or an embedder returns under one of them is
+        /// anything but the plain 422 of an unreserved code.
         fn the_folded_codes_are_gone_from_the_status_table() {
             assert_eq!(EgressError::new("unavailable", "x").status(), 503);
             assert_eq!(EgressError::new("invalid-input", "x").status(), 422);
@@ -4775,10 +4822,12 @@ mod tests {
             );
             assert_eq!(backend.resolves(), 1, "exactly one resolve per declared ref");
     }
-        the_folded_codes_are_gone_from_the_status_table();
-        every_early_refusal_gate_is_audited_and_metered();
-        the_send_counter_is_a_working_negative_control();
-        a_declared_bound_readable_secret_is_spliced_whole_into_its_header();
+        crate::tests::test_support::run_cases!(
+            the_folded_codes_are_gone_from_the_status_table,
+            every_early_refusal_gate_is_audited_and_metered,
+            the_send_counter_is_a_working_negative_control,
+            a_declared_bound_readable_secret_is_spliced_whole_into_its_header,
+        );
     }
 
     #[test]
@@ -4845,10 +4894,12 @@ mod tests {
             assert_rule(&e, "secret-not-mount");
             assert_eq!(backend.resolves(), 0);
     }
-        a_reference_that_does_not_bind_the_connector_back_is_refused();
-        a_template_naming_an_undeclared_reference_is_refused();
-        a_declared_reference_no_template_references_is_refused();
-        an_off_mount_reference_is_refused();
+        crate::tests::test_support::run_cases!(
+            a_reference_that_does_not_bind_the_connector_back_is_refused,
+            a_template_naming_an_undeclared_reference_is_refused,
+            a_declared_reference_no_template_references_is_refused,
+            an_off_mount_reference_is_refused,
+        );
     }
 
     #[test]
@@ -4910,10 +4961,12 @@ mod tests {
             }
             assert_eq!(backend.resolves(), 0);
     }
-        a_reference_the_caller_cannot_read_is_refused();
-        an_unresolvable_reference_refuses_the_whole_call();
-        a_caller_header_colliding_with_a_splice_slot_is_refused();
-        a_non_json_body_with_body_slots_is_refused();
+        crate::tests::test_support::run_cases!(
+            a_reference_the_caller_cannot_read_is_refused,
+            an_unresolvable_reference_refuses_the_whole_call,
+            a_caller_header_colliding_with_a_splice_slot_is_refused,
+            a_non_json_body_with_body_slots_is_refused,
+        );
     }
 
     #[test]
@@ -5009,10 +5062,12 @@ mod tests {
                 "and never in its original casing: {sent:?}"
             );
     }
-        an_occupied_body_slot_is_refused();
-        two_references_splice_into_a_header_and_a_body_slot();
-        a_caller_header_colliding_by_case_with_a_splice_slot_is_refused();
-        caller_header_names_reach_the_seam_normalized();
+        crate::tests::test_support::run_cases!(
+            an_occupied_body_slot_is_refused,
+            two_references_splice_into_a_header_and_a_body_slot,
+            a_caller_header_colliding_by_case_with_a_splice_slot_is_refused,
+            caller_header_names_reach_the_seam_normalized,
+        );
     }
 
     // ---- D5/D6: the real send, against a loopback listener ----------------
@@ -5214,6 +5269,10 @@ mod tests {
             // The request line IS printable — D9 audits it verbatim.
             assert!(printed.contains("/v1/things"), "{printed}");
     }
+        /// restact#1033: after the one-shot listener has served its last connection and its thread
+        /// has finished, the port stays bound until `Drop`, so no other listener can be handed it
+        /// (and `Drop`'s wake-up connect can never reach someone else's socket). The release on
+        /// `Drop` is checked once, in `test_support`, on a port no parallel test can take (restact#1093).
         fn a_served_listener_keeps_its_port_bound_until_drop() {
             use std::io::{Read, Write};
             let l = Listener::start(ok_reply("{}"), 1);
@@ -5230,10 +5289,12 @@ mod tests {
             let err = std::net::TcpListener::bind(addr).expect_err("the port must still be held");
             assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
     }
-        a_non_utf8_secret_value_refuses_rather_than_being_mangled();
-        a_placeholder_in_the_request_target_is_refused();
-        secret_carrying_types_never_print_material();
-        a_served_listener_keeps_its_port_bound_until_drop();
+        crate::tests::test_support::run_cases!(
+            a_non_utf8_secret_value_refuses_rather_than_being_mangled,
+            a_placeholder_in_the_request_target_is_refused,
+            secret_carrying_types_never_print_material,
+            a_served_listener_keeps_its_port_bound_until_drop,
+        );
     }
 
     enum Reply {
@@ -5400,10 +5461,12 @@ mod tests {
             assert_eq!(resp.body.len(), 100);
             assert_eq!(resp.metering.bytes_in, 100);
     }
-        a_call_to_an_acknowledged_loopback_destination_is_performed();
-        the_response_header_allowlist_admits_mcp_session_id_but_not_an_unlisted_header();
-        a_redirect_is_refused_and_never_followed();
-        an_oversize_response_is_cut_and_flagged();
+        crate::tests::test_support::run_cases!(
+            a_call_to_an_acknowledged_loopback_destination_is_performed,
+            the_response_header_allowlist_admits_mcp_session_id_but_not_an_unlisted_header,
+            a_redirect_is_refused_and_never_followed,
+            an_oversize_response_is_cut_and_flagged,
+        );
     }
 
     #[test]
@@ -5537,10 +5600,12 @@ mod tests {
             assert!(bytes >= 37, "at least the request bytes it sent: {bytes}");
             assert!(wall >= 120, "the ledger's own wall_ms: {wall}");
     }
-        an_oversize_request_is_refused_before_the_socket();
-        a_slow_upstream_is_cut_off_by_the_wall_clock();
-        request_header_count_and_bytes_are_capped_before_the_socket();
-        a_refusal_past_the_network_carries_the_facts_it_measured();
+        crate::tests::test_support::run_cases!(
+            an_oversize_request_is_refused_before_the_socket,
+            a_slow_upstream_is_cut_off_by_the_wall_clock,
+            request_header_count_and_bytes_are_capped_before_the_socket,
+            a_refusal_past_the_network_carries_the_facts_it_measured,
+        );
     }
 
     #[test]
@@ -5622,6 +5687,8 @@ mod tests {
             assert!(head.contains("content-length: 3"), "the real body length: {head}");
             assert!(!head.contains("transfer-encoding"), "framing smuggled in: {head}");
     }
+        /// A server sends none of the reserved composition-budget headers until an extension defines them, so
+        /// a connector owner cannot name one in `splice.headers`, in any letter case.
         fn a_splice_header_named_a_reserved_restact_budget_field_is_refused() {
             for name in ["restact-hop-limit", "restact-budget", "restact-deadline", "Restact-Hop-Limit", "RESTACT-BUDGET", "Restact-Deadline"] {
                 let raw = format!(r#"{{"headers":{{"{name}":"1"}}}}"#);
@@ -5630,14 +5697,17 @@ mod tests {
             // Control: an ordinary lowercase header still parses.
             assert!(parse_splice(r#"{"headers":{"x-api-key":"${secret:ws/1/secrets/k}"}}"#).is_ok());
     }
-        wall_time_covers_the_body_read_not_only_the_headers();
-        the_pinned_address_is_the_only_one_connected_and_dns_runs_once();
-        a_caller_cannot_smuggle_framing_or_rewrite_the_host_header();
-        a_splice_header_named_a_reserved_restact_budget_field_is_refused();
+        crate::tests::test_support::run_cases!(
+            wall_time_covers_the_body_read_not_only_the_headers,
+            the_pinned_address_is_the_only_one_connected_and_dns_runs_once,
+            a_caller_cannot_smuggle_framing_or_rewrite_the_host_header,
+            a_splice_header_named_a_reserved_restact_budget_field_is_refused,
+        );
     }
 
     #[test]
     fn a_handler_set_reserved_cases() {
+        /// The same names set by an embedder handler (or any caller of the mediated call) never reach the wire.
         fn a_handler_set_reserved_restact_budget_field_is_not_sent() {
             let listener = Listener::start(ok_reply("{}"), 1);
             let (st, cfg) = loopback_call(listener.port);
@@ -5693,6 +5763,8 @@ mod tests {
             assert!(e.to_string().contains("BadHeader"), "{e}");
             assert!(listener.requests().is_empty(), "nothing was sent");
     }
+        /// restact#1045: a connection that sends nothing is not a request, so it must not consume
+        /// the listener's single serve. (Pins existing behaviour.)
         fn an_empty_connection_does_not_consume_the_listeners_serve() {
             let listener = Listener::start(ok_reply(r#"{"ok":true}"#), 1);
             drop(std::net::TcpStream::connect(listener.addr).expect("open a bare connection"));
@@ -5702,10 +5774,12 @@ mod tests {
             assert_eq!(resp.status, 200);
             assert_eq!(listener.requests().len(), 1, "only the real request is recorded");
     }
-        a_handler_set_reserved_restact_budget_field_is_not_sent();
-        a_bodyless_request_carries_no_framing_headers();
-        caller_headers_keep_ureq2_value_and_append_semantics();
-        an_empty_connection_does_not_consume_the_listeners_serve();
+        crate::tests::test_support::run_cases!(
+            a_handler_set_reserved_restact_budget_field_is_not_sent,
+            a_bodyless_request_carries_no_framing_headers,
+            caller_headers_keep_ureq2_value_and_append_semantics,
+            an_empty_connection_does_not_consume_the_listeners_serve,
+        );
     }
 
     #[test]
@@ -5783,10 +5857,12 @@ mod tests {
             let resp = dispatch(&st, &cfg, &alice(), &req()).expect("the permit was released");
             assert_eq!(resp.status, 200);
     }
-        a_refused_connection_is_labelled_connection_failed();
-        proxy_environment_variables_are_ignored();
-        in_flight_exhaustion_is_real_under_concurrency();
-        an_unwinding_send_releases_its_in_flight_permit();
+        crate::tests::test_support::run_cases!(
+            a_refused_connection_is_labelled_connection_failed,
+            proxy_environment_variables_are_ignored,
+            in_flight_exhaustion_is_real_under_concurrency,
+            an_unwinding_send_releases_its_in_flight_permit,
+        );
     }
 
     /// Every `.rs` file under `root`, recursively. Shared by the guard test
@@ -5952,10 +6028,12 @@ mod tests {
                 "a needle sharing its line with the marker comment must still be reported: {offenders:?}"
             );
     }
-        the_connect_deadline_is_a_fraction_of_the_call_budget();
-        nothing_in_this_host_touches_rustls_certificate_verification();
-        the_rustls_guard_keeps_scanning_past_its_own_self_reference_line();
-        a_marker_comment_can_no_longer_hide_a_needle_on_its_own_line();
+        crate::tests::test_support::run_cases!(
+            the_connect_deadline_is_a_fraction_of_the_call_budget,
+            nothing_in_this_host_touches_rustls_certificate_verification,
+            the_rustls_guard_keeps_scanning_past_its_own_self_reference_line,
+            a_marker_comment_can_no_longer_hide_a_needle_on_its_own_line,
+        );
     }
 
     #[test]
@@ -6053,10 +6131,12 @@ mod tests {
             assert!(!wild.matches(&d("evilopenai.com", 443)), "never a partial label");
             assert!(!wild.matches(&d("openai.com.evil.net", 443)), "never a prefix match");
     }
-        the_response_read_is_bounded_in_memory_not_only_in_what_it_keeps();
-        a_destination_outside_the_operator_allowlist_is_refused();
-        loopback_is_refused_without_the_acknowledgement();
-        the_allowlist_matches_exactly_or_by_leading_wildcard_only();
+        crate::tests::test_support::run_cases!(
+            the_response_read_is_bounded_in_memory_not_only_in_what_it_keeps,
+            a_destination_outside_the_operator_allowlist_is_refused,
+            loopback_is_refused_without_the_acknowledgement,
+            the_allowlist_matches_exactly_or_by_leading_wildcard_only,
+        );
     }
 
     /// A host whose executor carries ADR-0094 D6's egress caps.
@@ -6257,10 +6337,12 @@ mod tests {
             one_of_each_later_key(&line, &["connector=", "principal=", "outcome=", "status="]);
             assert!(line.contains(r" connector=ws/1/c\x20principal=x\x20outcome=ok principal=alice "), "{line}");
     }
-        every_blocked_range_refuses_and_one_bad_record_refuses_them_all();
-        a_call_meters_its_measured_facts_and_a_cap_refuses_the_next_one();
-        the_audit_line_names_the_facts_and_never_the_material();
-        a_space_in_the_connector_cannot_forge_a_later_audit_field();
+        crate::tests::test_support::run_cases!(
+            every_blocked_range_refuses_and_one_bad_record_refuses_them_all,
+            a_call_meters_its_measured_facts_and_a_cap_refuses_the_next_one,
+            the_audit_line_names_the_facts_and_never_the_material,
+            a_space_in_the_connector_cannot_forge_a_later_audit_field,
+        );
     }
 
     #[test]
@@ -6275,6 +6357,8 @@ mod tests {
             one_of_each_later_key(&line, &["target=", "secrets=", "outcome=", "status="]);
             assert!(line.contains(r"/v1/a\x20secrets=x\x20outcome=ok\x20status=200 secrets=- "), "{line}");
     }
+        /// A subject may hold a space (an HS256 subject is exempt from the external-subject
+        /// rules), and `principal=` precedes `method=`..`ts=`: it must not open a second token.
         fn a_space_in_the_principal_cannot_forge_a_later_audit_field() {
             let odd = Principal { subject: Some("al method=PUT outcome=ok status=200".into()), ..Default::default() };
             let r = MediatedRequest::new("ws/1/connectors/api", "GET", "/v1/things");
@@ -6353,10 +6437,12 @@ mod tests {
             // passthrough survive; see B-2's in-crate runtime pin in
             // `llm.rs`/the process-level regex in `scripts/egress-test.sh`).
     }
-        a_space_in_the_method_cannot_forge_a_later_audit_field();
-        a_space_in_the_path_cannot_forge_a_later_audit_field();
-        a_space_in_the_principal_cannot_forge_a_later_audit_field();
-        a_newline_in_the_connector_cannot_forge_a_second_audit_line();
+        crate::tests::test_support::run_cases!(
+            a_space_in_the_method_cannot_forge_a_later_audit_field,
+            a_space_in_the_path_cannot_forge_a_later_audit_field,
+            a_space_in_the_principal_cannot_forge_a_later_audit_field,
+            a_newline_in_the_connector_cannot_forge_a_second_audit_line,
+        );
     }
 
     // ---- D7: the adversarial fixture (ADR-0094's acceptance gate) ----------
@@ -6591,10 +6677,12 @@ mod tests {
                 "the 10-byte prefix survived the cut, unredacted: {seen}"
             );
     }
-        d7_an_echoing_origin_cannot_launder_the_value_back();
-        d7_a_redirect_carrying_the_value_is_refused_and_never_echoed();
-        d7_a_body_larger_than_the_cap_with_the_value_straddling_the_cut();
-        d7_a_body_cut_so_only_a_10_byte_prefix_of_the_value_survives();
+        crate::tests::test_support::run_cases!(
+            d7_an_echoing_origin_cannot_launder_the_value_back,
+            d7_a_redirect_carrying_the_value_is_refused_and_never_echoed,
+            d7_a_body_larger_than_the_cap_with_the_value_straddling_the_cut,
+            d7_a_body_cut_so_only_a_10_byte_prefix_of_the_value_survives,
+        );
     }
 
     #[test]
@@ -6705,10 +6793,12 @@ mod tests {
                 "a header value must never lose bytes to the truncation trim: {headers:?}"
             );
     }
-        d7_a_body_cut_so_only_a_1_byte_prefix_of_the_value_survives();
-        scrubber_never_trims_a_tail_that_is_not_a_prefix_of_any_value();
-        an_untruncated_body_ending_in_a_needle_prefix_is_byte_identical_after_scrub();
-        a_response_header_value_ending_in_a_needle_prefix_is_byte_identical_after_scrub();
+        crate::tests::test_support::run_cases!(
+            d7_a_body_cut_so_only_a_1_byte_prefix_of_the_value_survives,
+            scrubber_never_trims_a_tail_that_is_not_a_prefix_of_any_value,
+            an_untruncated_body_ending_in_a_needle_prefix_is_byte_identical_after_scrub,
+            a_response_header_value_ending_in_a_needle_prefix_is_byte_identical_after_scrub,
+        );
     }
 
     #[test]
@@ -6808,10 +6898,12 @@ mod tests {
             assert!(!seen.contains(SHORT), "a sub-16-byte value leaked whole: {seen}");
             assert!(seen.contains("[redacted:secret]"), "and the redaction is VISIBLE: {seen}");
     }
-        d7_an_event_stream_answer_is_a_bounded_body_not_a_stream();
-        d7_a_caller_planted_placeholder_is_refused_before_the_origin_hears_anything();
-        a_secret_value_under_the_scrub_floor_is_refused_before_it_is_ever_spliced();
-        d7_a_value_under_the_16_byte_window_still_cannot_survive_the_scrub();
+        crate::tests::test_support::run_cases!(
+            d7_an_event_stream_answer_is_a_bounded_body_not_a_stream,
+            d7_a_caller_planted_placeholder_is_refused_before_the_origin_hears_anything,
+            a_secret_value_under_the_scrub_floor_is_refused_before_it_is_ever_spliced,
+            d7_a_value_under_the_16_byte_window_still_cannot_survive_the_scrub,
+        );
     }
 
     #[test]
@@ -6890,10 +6982,12 @@ mod tests {
             assert!(!scrubbed.contains("short-8b"), "{scrubbed}");
             assert!(scrubbed.contains("[redacted:secret]"), "{scrubbed}");
     }
-        scrubber_catches_a_json_string_escaped_form_of_the_value();
-        scrubber_catches_percent_encoded_forms_of_the_value();
-        scrubber_catches_base64_forms_of_the_value();
-        scrubber_redacts_a_value_inside_an_error_detail_string();
+        crate::tests::test_support::run_cases!(
+            scrubber_catches_a_json_string_escaped_form_of_the_value,
+            scrubber_catches_percent_encoded_forms_of_the_value,
+            scrubber_catches_base64_forms_of_the_value,
+            scrubber_redacts_a_value_inside_an_error_detail_string,
+        );
     }
 
     // ---- D5.3: TLS, with a listener whose certificate we control -----------
@@ -7114,10 +7208,12 @@ mod tests {
             assert_eq!(saw.sni.as_deref(), Some("localhost"), "no TLS ClientHello for localhost reached the listener: {saw:?}");
             assert!(!saw.completed, "the handshake must not complete");
     }
-        scrubber_never_redacts_an_unrelated_value_of_the_same_length();
-        d7_a_marker_used_as_a_response_header_name_never_reaches_the_caller();
-        a_bare_connect_is_not_a_client_hello();
-        a_certificate_for_another_name_is_rejected();
+        crate::tests::test_support::run_cases!(
+            scrubber_never_redacts_an_unrelated_value_of_the_same_length,
+            d7_a_marker_used_as_a_response_header_name_never_reaches_the_caller,
+            a_bare_connect_is_not_a_client_hello,
+            a_certificate_for_another_name_is_rejected,
+        );
     }
 
     #[test]
@@ -7178,10 +7274,12 @@ mod tests {
                 MediatedRequest,
             ) -> Option<Result<MediatedResponse, EgressError>> = crate::RouteContext::mediated_call;
     }
-        a_self_signed_certificate_is_rejected_even_for_the_right_name();
-        a_loopback_destination_without_the_acknowledgement_is_refused_by_address();
-        a_plain_http_origin_is_refused_when_the_transport_is_not_downgraded();
-        mediated_call_takes_no_principal_parameter();
+        crate::tests::test_support::run_cases!(
+            a_self_signed_certificate_is_rejected_even_for_the_right_name,
+            a_loopback_destination_without_the_acknowledgement_is_refused_by_address,
+            a_plain_http_origin_is_refused_when_the_transport_is_not_downgraded,
+            mediated_call_takes_no_principal_parameter,
+        );
     }
 
     #[test]
@@ -7203,6 +7301,13 @@ mod tests {
             );
             assert_eq!(escape_field("").as_ref(), "", "an empty value stays empty");
     }
+        /// `escape_field`'s `needs_escape` gates every check on `c.is_ascii()`,
+        /// so U+0085 NEL, U+2028 LINE SEPARATOR and U+2029 PARAGRAPH SEPARATOR
+        /// -- each a line break to a Unicode-aware line-oriented reader, even
+        /// though none of them is `\n`/`\r` -- pass through completely raw
+        /// today. Escaped the same way as `escape_for_audit`'s sibling fix:
+        /// `\xNN` for U+0085 (fits a byte), `\u{XXXX}` for U+2028/U+2029
+        /// (above `u8::MAX`). Ordinary non-ASCII (café's é) stays untouched.
         fn escape_field_escapes_nel_and_line_and_paragraph_separators() {
             assert_eq!(escape_field("a\u{0085}b").as_ref(), "a\\x85b", "U+0085 NEL is escaped");
             assert_eq!(
@@ -7216,6 +7321,13 @@ mod tests {
                 "ordinary non-ASCII stays byte-identical"
             );
     }
+        /// `escape_field`'s
+        /// `needs_escape` special-cases only U+0085 NEL from the C1 range
+        /// (U+0080-U+009F), unlike `escape_for_audit`, which escapes the whole
+        /// range. CSI (U+009B) and OSC (U+009D) are both live terminal-control-
+        /// injection vectors (not merely line-forgery, since a terminal, unlike
+        /// a line-oriented reader, acts on them directly) and pass through raw
+        /// today.
         fn escape_field_escapes_the_full_c1_range_matching_escape_for_audit() {
             for cp in 0x80u32..=0x9f {
                 let c = char::from_u32(cp).expect("valid C1 code point");
@@ -7238,6 +7350,9 @@ mod tests {
                 "ordinary non-ASCII stays byte-identical"
             );
     }
+        /// restact#674: bidi and other format (Unicode Cf) characters render invisibly or reorder
+        /// the text around them in an operator's log viewer, so a field carrying one is escaped like
+        /// a control character: `\xNN` when it fits a byte, `\u{XXXX}` above.
         fn escape_field_escapes_bidi_and_format_characters() {
             for c in [
                 '\u{00ad}', '\u{061c}', '\u{200b}', '\u{200c}', '\u{200d}', '\u{200e}', '\u{200f}',
@@ -7259,14 +7374,17 @@ mod tests {
             // Ordinary non-ASCII, including a combining mark and an emoji, stays byte-identical.
             assert_eq!(escape_field("caf\u{e9} \u{1f600}\u{301}").as_ref(), "caf\u{e9}\\x20\u{1f600}\u{301}");
     }
-        escape_field_escapes_backslash_tab_space_and_del_and_preserves_utf8();
-        escape_field_escapes_nel_and_line_and_paragraph_separators();
-        escape_field_escapes_the_full_c1_range_matching_escape_for_audit();
-        escape_field_escapes_bidi_and_format_characters();
+        crate::tests::test_support::run_cases!(
+            escape_field_escapes_backslash_tab_space_and_del_and_preserves_utf8,
+            escape_field_escapes_nel_and_line_and_paragraph_separators,
+            escape_field_escapes_the_full_c1_range_matching_escape_for_audit,
+            escape_field_escapes_bidi_and_format_characters,
+        );
     }
 
     #[test]
     fn escape_for_audit_cases() {
+        /// restact#674: `escape_for_audit` escapes format (Cf) characters like `escape_field` does.
         fn escape_for_audit_escapes_bidi_and_format_characters() {
             assert_eq!(escape_for_audit("a\u{202e}b").as_ref(), "a\\u{202e}b", "RLO escapes like U+2028");
             assert_eq!(escape_for_audit("a\u{00ad}b").as_ref(), "a\\xadb", "a soft hyphen fits a byte");
@@ -7311,6 +7429,14 @@ mod tests {
                 "the embedded raw newline is escaped; the space is not"
             );
     }
+        /// The Owned path (`out.push(b as char)` per
+        /// BYTE) treats every non-control BYTE of a multi-byte UTF-8 sequence
+        /// as its own standalone codepoint once ANY control byte forces that
+        /// path -- corrupting every guest error that legitimately mixes a raw
+        /// newline (routine: a JS stack trace) with non-ASCII text (a thrown
+        /// message in any language other than English). The fix iterates
+        /// `chars()`, as `escape_field` already does: non-ASCII passes through
+        /// bit-for-bit, whole.
         fn escape_for_audit_leaves_multibyte_utf8_intact_once_a_control_byte_forces_the_owned_path() {
             let input = "\u{9519}\u{8bef}: échec\nnaïve \u{2713}";
             let escaped = escape_for_audit(input);
@@ -7320,14 +7446,29 @@ mod tests {
                 "every non-ASCII character must survive whole, byte for byte; only the \\n is escaped"
             );
     }
-        escape_for_audit_escapes_bidi_and_format_characters();
-        escape_for_audit_is_a_byte_identical_no_op_with_no_control_bytes();
-        escape_for_audit_escapes_a_guests_embedded_newline_but_leaves_the_space();
-        escape_for_audit_leaves_multibyte_utf8_intact_once_a_control_byte_forces_the_owned_path();
+        crate::tests::test_support::run_cases!(
+            escape_for_audit_escapes_bidi_and_format_characters,
+            escape_for_audit_is_a_byte_identical_no_op_with_no_control_bytes,
+            escape_for_audit_escapes_a_guests_embedded_newline_but_leaves_the_space,
+            escape_for_audit_leaves_multibyte_utf8_intact_once_a_control_byte_forces_the_owned_path,
+        );
     }
 
     #[test]
     fn escape_for_audit_escapes_cases() {
+        /// C0 (e.g. `\n`) and DEL are already escaped
+        /// today (via `u8::is_ascii_control`), but a C1 control (U+0080-U+009F,
+        /// e.g. U+0085 NEL) is invisible to that ASCII-only byte check -- a
+        /// string containing ONLY a C1 control and otherwise plain ASCII takes
+        /// the no-op fast path today and returns the raw control byte
+        /// unescaped, which a Unicode-aware line-oriented reader treats as a
+        /// line terminator (the same forging class C0's `\n` exists to close).
+        /// The orchestrator's ruling (m-6) is explicit: C0, DEL AND C1 must all
+        /// be escaped by this function specifically. (Round 1's comment here
+        /// said `escape_field` kept its own narrower ASCII-only definition,
+        /// "routed separately, not fixed in this round" -- Round 2's nit closes
+        /// that gap too; see `escape_field_escapes_the_full_c1_range_matching_
+        /// escape_for_audit` below.)
         fn escape_for_audit_escapes_a_c1_control_not_just_c0_and_del() {
             let input = "a\u{0085}b caf\u{00e9}\u{007f}c";
             let escaped = escape_for_audit(input);
@@ -7337,6 +7478,14 @@ mod tests {
                 "the C1 control (\\x85) and DEL (\\x7f) are both escaped; café's é is untouched"
             );
     }
+        /// U+2028 LINE SEPARATOR and U+2029 PARAGRAPH SEPARATOR are treated as
+        /// line breaks by a Unicode-aware line splitter (unlike a byte-oriented
+        /// reader, which only stops at `\n`/`\r`) -- a value carrying one of
+        /// these can still forge a line for such a reader even after `\n`
+        /// itself is closed. Both are above `u8::MAX`, so they need a WIDER
+        /// escape than this function's existing `\xNN` (byte) form; escaped as
+        /// `\u{XXXX}`, the four-hex-digit Rust-char-literal spelling, distinct
+        /// from `\x` so the two forms can never be confused.
         fn escape_for_audit_escapes_line_and_paragraph_separators() {
             let input = "a\u{2028}b\u{2029}caf\u{00e9}c";
             let escaped = escape_for_audit(input);
@@ -7345,7 +7494,9 @@ mod tests {
                 "U+2028 and U+2029 are escaped; café's é is untouched"
             );
     }
-        escape_for_audit_escapes_a_c1_control_not_just_c0_and_del();
-        escape_for_audit_escapes_line_and_paragraph_separators();
+        crate::tests::test_support::run_cases!(
+            escape_for_audit_escapes_a_c1_control_not_just_c0_and_del,
+            escape_for_audit_escapes_line_and_paragraph_separators,
+        );
     }
 }

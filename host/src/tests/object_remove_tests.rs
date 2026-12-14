@@ -519,13 +519,16 @@ async fn vr_a_function_verb_gets_forbidden_side_effect() {
     }
 }
 
-#[tokio::test]
-async fn scenario_group_01_vr_discovery_advertises_object() {
-    vr_discovery_advertises_object_remove().await;
-    vr_remove_unsets_a_bound_property_and_leaves_the_rest().await;
-    vr_removing_an_unset_property_succeeds_and_leaves_no_trace().await;
-    vr_without_the_object_grant_remove_is_forbidden().await;
-    vr_a_function_verb_gets_forbidden_side_effect().await;
+#[test]
+fn vr_discovery_advertises_unsets_unset_object_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        vr_discovery_advertises_object_remove,
+        vr_remove_unsets_a_bound_property_and_leaves_the_rest,
+        vr_removing_an_unset_property_succeeds_and_leaves_no_trace,
+        vr_without_the_object_grant_remove_is_forbidden,
+        vr_a_function_verb_gets_forbidden_side_effect,
+    );
 }
 
 /// D1 step 3: reserved and unaddressable names are refused exactly as `set` and `set-at` refuse them,
@@ -625,12 +628,15 @@ async fn vr1487_a_bound_set_then_remove_leaves_no_object_in_view() {
     }
 }
 
-#[tokio::test]
-async fn scenario_group_02_vr_reserved_names_and() {
-    vr_reserved_names_and_bad_paths_are_forbidden().await;
-    vr_remove_on_a_free_path_is_not_found_and_creates_nothing().await;
-    vr_set_then_remove_on_a_fresh_object_creates_nothing().await;
-    vr1487_a_bound_set_then_remove_leaves_no_object_in_view().await;
+#[test]
+fn vr_reserved_names_free_remove_bound_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        vr_reserved_names_and_bad_paths_are_forbidden,
+        vr_remove_on_a_free_path_is_not_found_and_creates_nothing,
+        vr_set_then_remove_on_a_fresh_object_creates_nothing,
+        vr1487_a_bound_set_then_remove_leaves_no_object_in_view,
+    );
 }
 
 /// Every buffered property cancelled, in either order of removal: still no object in view, none created.
@@ -703,12 +709,15 @@ async fn vr1487_atomic_a_foreign_path_follows_its_remaining_properties() {
     }
 }
 
-#[tokio::test]
-async fn scenario_group_03_vr1487_a_bound_set() {
-    vr1487_a_bound_set_set_remove_remove_leaves_no_object_in_view_and_creates_none().await;
-    vr1487_a_bound_object_with_a_property_left_set_stays_in_view_and_is_created().await;
-    vr1487_atomic_a_foreign_set_at_then_remove_at_leaves_no_object_in_view().await;
-    vr1487_atomic_a_foreign_path_follows_its_remaining_properties().await;
+#[test]
+fn vr1487_a_bound_object_foreign_path_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        vr1487_a_bound_set_set_remove_remove_leaves_no_object_in_view_and_creates_none,
+        vr1487_a_bound_object_with_a_property_left_set_stays_in_view_and_is_created,
+        vr1487_atomic_a_foreign_set_at_then_remove_at_leaves_no_object_in_view,
+        vr1487_atomic_a_foreign_path_follows_its_remaining_properties,
+    );
 }
 
 /// The per-owner object-count cap counts only paths that commit as an object. Bob's cap is one, so a
@@ -765,12 +774,15 @@ async fn vr1487_atomic_cap_a_cancelled_foreign_path_does_not_block_the_bound_cre
     assert_eq!(fx.members(&bound).await, json!({"a":"1"}));
 }
 
-#[tokio::test]
-async fn scenario_group_04_vr1487_cap_control_two() {
-    vr1487_cap_control_two_real_creations_exceed_a_cap_of_one().await;
-    vr1487_cap_a_cancelled_bound_path_is_not_a_pending_create().await;
-    vr1487_atomic_cap_a_cancelled_foreign_path_is_not_a_pending_create().await;
-    vr1487_atomic_cap_a_cancelled_foreign_path_does_not_block_the_bound_creation().await;
+#[test]
+fn vr1487_cap_control_cancelled_foreign_path_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        vr1487_cap_control_two_real_creations_exceed_a_cap_of_one,
+        vr1487_cap_a_cancelled_bound_path_is_not_a_pending_create,
+        vr1487_atomic_cap_a_cancelled_foreign_path_is_not_a_pending_create,
+        vr1487_atomic_cap_a_cancelled_foreign_path_does_not_block_the_bound_creation,
+    );
 }
 
 /// Guard: after a cancelled `set`/`remove`, the invocation's other reads answer as at an untouched free
@@ -833,12 +845,15 @@ async fn vr1487_atomic_cap_a_recreated_foreign_path_is_counted_again_after_anoth
     assert_eq!(fx.get(Some(&fx.alice), &p).await.status, StatusCode::NOT_FOUND);
 }
 
-#[tokio::test]
-async fn scenario_group_05_vr1487_reads_after_a() {
-    vr1487_reads_after_a_cancelled_set_and_remove_match_an_untouched_free_path().await;
-    vr1487_cap_a_recreated_bound_path_is_counted_again().await;
-    vr1487_atomic_cap_a_recreated_foreign_path_is_counted_again_after_a_bound_creation().await;
-    vr1487_atomic_cap_a_recreated_foreign_path_is_counted_again_after_another_foreign_creation().await;
+#[test]
+fn vr1487_reads_after_recreated_foreign_path_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        vr1487_reads_after_a_cancelled_set_and_remove_match_an_untouched_free_path,
+        vr1487_cap_a_recreated_bound_path_is_counted_again,
+        vr1487_atomic_cap_a_recreated_foreign_path_is_counted_again_after_a_bound_creation,
+        vr1487_atomic_cap_a_recreated_foreign_path_is_counted_again_after_another_foreign_creation,
+    );
 }
 
 /// D1 step 4: a bound `remove` of a `shared` name skips the existence check, and clears the verb's
@@ -935,12 +950,15 @@ async fn vr_a_bound_removal_by_a_non_reader_is_the_free_path_answer_for_every_re
     }
 }
 
-#[tokio::test]
-async fn scenario_group_06_vr_bound_remove_of() {
-    vr_bound_remove_of_a_shared_name_clears_the_shared_state().await;
-    vr_shared_names_follow_set().await;
-    vr_a_non_reader_gets_the_free_path_answer_and_a_reader_gets_forbidden().await;
-    vr_a_bound_removal_by_a_non_reader_is_the_free_path_answer_for_every_refusal().await;
+#[test]
+fn vr_bound_remove_names_reader_removal_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        vr_bound_remove_of_a_shared_name_clears_the_shared_state,
+        vr_shared_names_follow_set,
+        vr_a_non_reader_gets_the_free_path_answer_and_a_reader_gets_forbidden,
+        vr_a_bound_removal_by_a_non_reader_is_the_free_path_answer_for_every_refusal,
+    );
 }
 
 /// Under atomic invocation a foreign `remove-at` runs the creation gate at the call, as `set-at`
@@ -1021,12 +1039,15 @@ async fn vr_a_set_final_property_gives_property_final_and_an_unset_one_is_a_no_o
     }
 }
 
-#[tokio::test]
-async fn scenario_group_07_vr_atomic_remove_at() {
-    vr_atomic_remove_at_runs_the_creation_gate_at_the_call_like_set_at().await;
-    vr_authority_is_decided_before_final_and_presence().await;
-    vr_a_declared_write_acl_refuses_removal().await;
-    vr_a_set_final_property_gives_property_final_and_an_unset_one_is_a_no_op().await;
+#[test]
+fn vr_atomic_remove_decided_declared_final_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        vr_atomic_remove_at_runs_the_creation_gate_at_the_call_like_set_at,
+        vr_authority_is_decided_before_final_and_presence,
+        vr_a_declared_write_acl_refuses_removal,
+        vr_a_set_final_property_gives_property_final_and_an_unset_one_is_a_no_op,
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1121,12 +1142,15 @@ async fn vr_default_level_a_racing_final_drops_one_removal_with_a_warning() {
     }
 }
 
-#[tokio::test]
-async fn scenario_group_08_vr_default_level_a() {
-    vr_default_level_a_buffered_remove_is_discarded_on_a_trap_and_a_foreign_one_survives().await;
-    vr_last_call_wins_and_reads_see_the_removal().await;
-    vr_a_removed_inherit_property_reads_as_the_inherited_value_then_the_default().await;
-    vr_default_level_a_racing_final_drops_one_removal_with_a_warning().await;
+#[test]
+fn vr_default_level_call_removed_racing_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        vr_default_level_a_buffered_remove_is_discarded_on_a_trap_and_a_foreign_one_survives,
+        vr_last_call_wins_and_reads_see_the_removal,
+        vr_a_removed_inherit_property_reads_as_the_inherited_value_then_the_default,
+        vr_default_level_a_racing_final_drops_one_removal_with_a_warning,
+    );
 }
 
 /// When every name in a commit is dropped, nothing is stored, stamped, published or hooked.
@@ -1226,12 +1250,15 @@ async fn vr_atomic_get_at_sees_a_buffered_foreign_removal_before_it_commits() {
     }
 }
 
-#[tokio::test]
-async fn scenario_group_09_vr_a_commit_whose() {
-    vr_a_commit_whose_every_removal_was_refused_leaves_no_trace().await;
-    vr_a_removal_that_finds_the_property_already_gone_has_no_effect().await;
-    vr_atomic_bound_and_foreign_removals_commit_together_or_not_at_all().await;
-    vr_atomic_get_at_sees_a_buffered_foreign_removal_before_it_commits().await;
+#[test]
+fn vr_a_commit_removal_bound_sees_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        vr_a_commit_whose_every_removal_was_refused_leaves_no_trace,
+        vr_a_removal_that_finds_the_property_already_gone_has_no_effect,
+        vr_atomic_bound_and_foreign_removals_commit_together_or_not_at_all,
+        vr_atomic_get_at_sees_a_buffered_foreign_removal_before_it_commits,
+    );
 }
 
 /// A foreign removal counts toward the 32-path cap with a foreign set, once per path.
@@ -1331,12 +1358,15 @@ async fn vr_atomic_an_object_deleted_meanwhile_is_not_a_refusal() {
     }
 }
 
-#[tokio::test]
-async fn scenario_group_10_vr_atomic_removals_count() {
-    vr_atomic_removals_count_toward_the_32_path_cap().await;
-    vr_atomic_path_cap_refusal_is_object_too_large().await;
-    vr_atomic_a_removal_refused_at_commit_discards_everything().await;
-    vr_atomic_an_object_deleted_meanwhile_is_not_a_refusal().await;
+#[test]
+fn vr_atomic_removals_path_removal_object_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        vr_atomic_removals_count_toward_the_32_path_cap,
+        vr_atomic_path_cap_refusal_is_object_too_large,
+        vr_atomic_a_removal_refused_at_commit_discards_everything,
+        vr_atomic_an_object_deleted_meanwhile_is_not_a_refusal,
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1424,12 +1454,15 @@ async fn vr_a_removal_with_no_effect_fires_no_hook_and_publishes_nothing() {
     }
 }
 
-#[tokio::test]
-async fn scenario_group_11_vr_query_reads_committed() {
-    vr_query_reads_committed_state_so_a_buffered_removal_and_a_buffered_set_are_both_invisible().await;
-    vr_an_effective_removal_fires_on_change_only_stamps_and_moves_the_etag().await;
-    vr_a_set_plus_a_removal_is_one_stamp_one_event_one_hook().await;
-    vr_a_removal_with_no_effect_fires_no_hook_and_publishes_nothing().await;
+#[test]
+fn vr_query_reads_effective_plus_removal_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        vr_query_reads_committed_state_so_a_buffered_removal_and_a_buffered_set_are_both_invisible,
+        vr_an_effective_removal_fires_on_change_only_stamps_and_moves_the_etag,
+        vr_a_set_plus_a_removal_is_one_stamp_one_event_one_hook,
+        vr_a_removal_with_no_effect_fires_no_hook_and_publishes_nothing,
+    );
 }
 
 /// Removing the last data member leaves the object, and it is listed only to its owner.
@@ -1560,12 +1593,15 @@ async fn vrw_a_wasm_verb_removes_through_the_wit_imports() {
     }
 }
 
-#[tokio::test]
-async fn scenario_group_12_vr_removing_the_last() {
-    vr_removing_the_last_member_keeps_the_object_and_lists_it_only_to_its_owner().await;
-    vr_a_removal_is_seen_by_a_second_state_on_the_same_store().await;
-    vr_a_removal_survives_a_restart_on_the_filesystem_store().await;
-    vrw_a_wasm_verb_removes_through_the_wit_imports().await;
+#[test]
+fn vr_removing_last_removal_survives_wasm_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        vr_removing_the_last_member_keeps_the_object_and_lists_it_only_to_its_owner,
+        vr_a_removal_is_seen_by_a_second_state_on_the_same_store,
+        vr_a_removal_survives_a_restart_on_the_filesystem_store,
+        vrw_a_wasm_verb_removes_through_the_wit_imports,
+    );
 }
 
 async fn vrw_a_wasm_function_verb_is_refused_and_a_non_reader_gets_the_free_path_answer() {
@@ -1657,12 +1693,15 @@ async fn vrw_shape_reads_committed_state_so_a_buffered_removal_and_a_buffered_se
     }
 }
 
-#[tokio::test]
-async fn scenario_group_13_vrw_a_wasm_function() {
-    vrw_a_wasm_function_verb_is_refused_and_a_non_reader_gets_the_free_path_answer().await;
-    vrw_a_wasm_verb_commits_and_discards_removals_per_level().await;
-    vrw_set_at_if_compares_against_the_state_after_a_removal().await;
-    vrw_shape_reads_committed_state_so_a_buffered_removal_and_a_buffered_set_are_both_invisible().await;
+#[test]
+fn vrw_a_wasm_verb_compares_reads_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        vrw_a_wasm_function_verb_is_refused_and_a_non_reader_gets_the_free_path_answer,
+        vrw_a_wasm_verb_commits_and_discards_removals_per_level,
+        vrw_set_at_if_compares_against_the_state_after_a_removal,
+        vrw_shape_reads_committed_state_so_a_buffered_removal_and_a_buffered_set_are_both_invisible,
+    );
 }
 
 // ---- restact#784: the shared write core refuses a verb's removal of a reserved name ----
@@ -1778,12 +1817,15 @@ async fn vr784_data_plane_policy_null_still_removes_the_policy() {
     }
 }
 
-#[tokio::test]
-async fn scenario_group_14_vr784_core_refuses_a() {
-    vr784_core_refuses_a_verb_removal_of_policy_and_owner().await;
-    vr784_core_refuses_a_verb_removal_of_any_reserved_prefix().await;
-    vr784_core_still_removes_an_ordinary_name_for_a_verb().await;
-    vr784_data_plane_policy_null_still_removes_the_policy().await;
+#[test]
+fn vr784_core_refuses_verb_still_plane_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        vr784_core_refuses_a_verb_removal_of_policy_and_owner,
+        vr784_core_refuses_a_verb_removal_of_any_reserved_prefix,
+        vr784_core_still_removes_an_ordinary_name_for_a_verb,
+        vr784_data_plane_policy_null_still_removes_the_policy,
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1932,9 +1974,11 @@ mod snapshot_stripes_955 {
     }
 
     #[test]
-    fn scenario_group_15_snapshot_with_two_keys() {
-        snapshot_with_two_keys_on_one_stripe_returns_in_process();
-        snapshot_with_two_keys_on_one_stripe_returns_under_file_lock_coordinator();
-        snapshot_takes_stripes_in_the_order_with_locks_does();
+    fn snapshot_with_keys_stripe_stripes_cases() {
+        crate::tests::test_support::run_cases!(
+            snapshot_with_two_keys_on_one_stripe_returns_in_process,
+            snapshot_with_two_keys_on_one_stripe_returns_under_file_lock_coordinator,
+            snapshot_takes_stripes_in_the_order_with_locks_does,
+        );
     }
 }

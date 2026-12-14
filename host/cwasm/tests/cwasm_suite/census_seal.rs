@@ -1,4 +1,16 @@
 //! The census sealed into the entry under the tag, and the two closures.
+//!
+//! An entry is `RACWCC2\n || TAG || LEN (2, little endian) || CENSUS || ARTIFACT`; the tag covers the header, the
+//! versioned label, the engine fingerprint, the component digest, the length, the census and the artifact, as the
+//! crate's module doc states. The API these tests name:
+//!
+//! - `seal(key, fp, digest, &Component, census: impl FnOnce(&[u8]) -> Result<Vec<u8>, E>) -> Result<Vec<u8>, Error>`
+//!   with `E: Display`: the crate serializes the component, hands its own artifact to the closure, and tags what
+//!   the closure returns beside that artifact. A closure's refusal is `Error::Refused(String)` and no entry.
+//! - `open(engine, key, fp, digest, entry, admit: impl FnOnce(&[u8], usize) -> Result<(), E>)
+//!   -> Result<(Component, Vec<u8>), Error>`: after the tag verifies and before anything is deserialized, `admit`
+//!   gets the census and the artifact's length; its refusal is `Error::Refused(String)`.
+//! - `reseal` keeps its signature and carries the census.
 
 use hmac::{Hmac, KeyInit, Mac};
 use restact_cwasm::{census_len, open, reseal, seal, CacheKey, Error, Fingerprint};
@@ -59,6 +71,7 @@ fn census_at(entry: &[u8]) -> std::ops::Range<usize> {
 }
 
 /// The tag under the old format's inputs: label, fingerprint, digest, artifact.
+// --------------------------------------------------------------------------------- the old header
 fn old_entry(key: &CacheKey, fp: &Fingerprint, artifact: &[u8]) -> Vec<u8> {
     let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key.as_bytes()).expect("key");
     mac.update(b"restact-compile-cache-v1");
@@ -82,6 +95,7 @@ fn tagged_entry(key: &CacheKey, fp: &Fingerprint, census: &[u8], artifact: &[u8]
     [b"RACWCC2\n".as_slice(), &mac.finalize().into_bytes(), &len, census, artifact].concat()
 }
 
+// --------------------------------------------------------------------------------- the census travels in the sealed entry
 #[test]
 fn c1_census_roundtrip_bit_flips_and_splice() {
     let f = fixture();
@@ -113,6 +127,7 @@ fn c1_census_roundtrip_bit_flips_and_splice() {
             assert_eq!(r.err(), Some(Error::Tag), "bit {bit} of {what} must fail the tag");
             assert!(!ran, "admit must not run on an entry whose tag failed ({what}, bit {bit})");
         }
+    // Two entries of one component with different censuses: splicing one's census field into the other fails.
     }
 
     // Splicing another entry's census fails the tag.
@@ -124,6 +139,7 @@ fn c1_census_roundtrip_bit_flips_and_splice() {
     assert_eq!(open(&f.engine, &f.key, &f.fp, &DIGEST, &spliced, accept).err(), Some(Error::Tag));
 }
 
+// --------------------------------------------------------------------------------- reseal carries the census
 #[test]
 fn c2_reseal_carries_census_and_refuses_tampered_census() {
     let f = fixture();
@@ -142,6 +158,14 @@ fn c2_reseal_carries_census_and_refuses_tampered_census() {
     assert_eq!(bad, before, "a refusal leaves the entry byte for byte unchanged");
 }
 
+/// `c3_an_old_entry_with_a_length_and_census_inserted_fails_the_tag`: An inserted length and census change the tag's input on their own, so this cell does not prove the header is
+/// tagged; `c3_a_v1_entry_with_only_its_version_byte_rewritten_fails_the_tag_and_never_reaches_admit` does.
+///
+/// `c3_a_v1_entry_read_as_an_in_bound_length_with_its_version_byte_rewritten_fails_the_tag`: The case the length bound cannot stop: the artifact's first two bytes read as a length within the bound, so
+/// only the header and the versioned label under the tag refuse a v1 entry whose version byte was rewritten.
+///
+/// `c3_a_v1_entry_with_only_its_version_byte_rewritten_fails_the_tag_and_never_reaches_admit`: The artifact's first two bytes read as the length 0x457f = 17,791, so the old tag's input and the
+/// new format's input are the same bytes unless the header and a new label are under the tag.
 #[test]
 fn c3_legacy_v1_header_forgeries_and_census_bound() {
     let f = fixture();
@@ -170,6 +194,13 @@ fn c3_legacy_v1_header_forgeries_and_census_bound() {
     ] {
         let mut art = lead.to_vec();
         art.resize(size, 0xAB);
+        // The premises that keep each row what its label says: an out-of-bound lead needs an artifact longer than
+        // the length it reads as, an in-bound one must read as a length the census bound admits.
+        if label.starts_with("out-of-bound") {
+            assert!(art.len() > 17_793, "{label}: the artifact must be longer than the length it reads as");
+        } else {
+            assert!(u16::from_le_bytes(lead) as usize <= 1024, "{label}: the length the artifact reads as is inside the bound");
+        }
         let mut forged = old_entry(&f.key, &f.fp, &art);
         assert_eq!(forged[6], b'1', "{label}");
         forged[6] = b'2';
@@ -183,6 +214,7 @@ fn c3_legacy_v1_header_forgeries_and_census_bound() {
     }
 
     // Census bound: 1024 reaches admit; 1025 fails Tag without reaching admit even under valid tag.
+    // The helper's tag is the real one: a census at the bound reaches admit.
     let mut ran = false;
     let at_bound = tagged_entry(&f.key, &f.fp, &[7u8; 1024], &artifact);
     let r = open(&f.engine, &f.key, &f.fp, &DIGEST, &at_bound, |_, _| {
@@ -201,6 +233,10 @@ fn c3_legacy_v1_header_forgeries_and_census_bound() {
     assert!(!ran, "a census over the bound never reaches admit");
 }
 
+/// `c5_the_crates_public_functions_are_the_known_set`: No function of the crate tags a byte slice: the public functions are the ones ADR-0119 D7 allows, and the
+/// two that tag take a `Component` (`seal`) or an entry whose tag already verified (`reseal`). `census_len` only
+/// reads the length an entry declares for a diagnostic line; it tags and deserializes nothing.
+// --------------------------------------------------------------------------------- the closure sees the artifact
 #[test]
 fn c5_closure_artifact_refusal_public_surface_and_census_len() {
     // Closure sees exact artifact; admit sees census and artifact length.
@@ -260,6 +296,7 @@ fn c5_closure_artifact_refusal_public_surface_and_census_len() {
     }
 }
 
+// --------------------------------------------------------------------------------- admit runs before the deserializer
 #[test]
 fn c6_admit_runs_before_deserialize_and_returns_component_with_census() {
     let f = fixture();

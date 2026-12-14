@@ -1820,6 +1820,10 @@ mod tests {
 
     #[test]
     fn a_served_listener_keeps_cases() {
+        /// restact#1033: after the one-shot listener has served its last connection and its thread
+        /// has finished, the port stays bound until `Drop`, so no other listener can be handed it
+        /// (and `Drop`'s wake-up connect can never reach someone else's socket). The release on
+        /// `Drop` is checked once, in `test_support`, on a port no parallel test can take (restact#1093).
         fn a_served_listener_keeps_its_port_bound_until_drop() {
             use std::io::{Read, Write};
             let l = Listener::start(ok_reply("{}"));
@@ -1836,6 +1840,8 @@ mod tests {
             let err = std::net::TcpListener::bind(addr).expect_err("the port must still be held");
             assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
     }
+        /// A store fault while reading the connector's owner refuses the call as 503 `unavailable`,
+        /// never an unowned-connector answer and never a retired code.
         fn a_store_fault_reading_the_connector_owner_is_503_unavailable() {
             use crate::tests::fault_store_tests::FaultStore;
             let listener = Listener::start(ok_reply(r#"{}"#));
@@ -1849,6 +1855,8 @@ mod tests {
             assert!(err.detail.contains("could not be read"), "{}", err.detail);
             assert!(listener.requests().is_empty(), "nothing was sent");
     }
+        /// A store fault on any early read of the connector record is `unavailable`, never the
+        /// "no connector readable" denial that an absent record gets.
         fn a_store_fault_reading_the_connector_record_is_503_unavailable_not_denied() {
             use crate::tests::fault_store_tests::FaultStore;
             let mut unavailable = 0;
@@ -1899,14 +1907,25 @@ mod tests {
             // — the response body came from the stub, which never echoes it).
             assert!(!resp.text.contains(CREDENTIAL));
     }
-        a_served_listener_keeps_its_port_bound_until_drop();
-        a_store_fault_reading_the_connector_owner_is_503_unavailable();
-        a_store_fault_reading_the_connector_record_is_503_unavailable_not_denied();
-        a_granted_action_completes_and_the_stub_saw_the_spliced_credential();
+        crate::tests::test_support::run_cases!(
+            a_served_listener_keeps_its_port_bound_until_drop,
+            a_store_fault_reading_the_connector_owner_is_503_unavailable,
+            a_store_fault_reading_the_connector_record_is_503_unavailable_not_denied,
+            a_granted_action_completes_and_the_stub_saw_the_spliced_credential,
+        );
     }
 
     #[test]
     fn the_credential_never_appears_cases() {
+        /// D9: the credential never appears in the audit line either. Since
+        /// `audit` writes to stderr (not capturable in-process here), this test
+        /// instead proves the STRUCTURAL guarantee that makes that true: nothing
+        /// in `dispatch`'s success path ever calls `escape_for_audit` (or
+        /// anything else) on the resolved credential — only on `connector` and
+        /// `requested_model`, both caller/owner-authored strings, never the
+        /// secret. Cross-checked against `resolve_secret_refs`'s own scrub
+        /// contract (D7.1): a value that never enters a formatted string in the
+        /// first place needs no backstop.
         fn the_credential_never_appears_in_the_error_detail_on_a_provider_error() {
             let listener = Listener::start(status_reply(
                 401,
@@ -1923,6 +1942,18 @@ mod tests {
                 err.detail
             );
     }
+        /// Fix round 1 (I-1): `resolve_secret_refs` can itself refuse AFTER it
+        /// has already called `scrubber.learn(value)` — its own `SECRET_NOT_UTF8`
+        /// arm (`egress.rs`), the one shape a typed connector's exactly-one-
+        /// `secretRefs` record can hit. That refusal must be scrubbed exactly
+        /// like a `send()` refusal (the D7.1 backstop this module's `dispatch`
+        /// claims to mirror), not merely a refusal past the resolve. Forced so
+        /// the detail WOULD contain the value if unscrubbed: the secret's own
+        /// object path is made to CONTAIN the credential substring verbatim (a
+        /// real, addressable path), and the credential resolves to bytes that
+        /// clear `MIN_SECRET_LEN` but are NOT valid UTF-8 (a trailing 0xFF), so
+        /// `resolve_secret_refs` learns it and only then refuses with
+        /// `SECRET_NOT_UTF8`, whose message echoes the reference path.
         fn a_post_learn_secret_refusal_is_scrubbed() {
             let secret_path = format!("ws/1/secrets/{CREDENTIAL}");
             let mut non_utf8 = CREDENTIAL.as_bytes().to_vec();
@@ -1963,6 +1994,16 @@ mod tests {
                 "a resolve-time refusal must never reach the network"
             );
     }
+        /// ADR-0100 B.6 cluster 4: `egress.rs`'s own `#[cfg(test)] mod tests`
+        /// has a shape/field test for its `egress-audit:` line
+        /// (`audit_line_for_prepared`'s test); this file had none for
+        /// `llm-audit:` before this task (only the credential-leak-freedom test
+        /// right below) — added per the cluster's brief ("process-level byte
+        /// pins for `egress-audit` already exist ... add one for llm if none
+        /// exists"). Pins the CONTENT (prefix + every field); the cluster's
+        /// process-level pin file (`adr0100_b6_c34_mgmt_invoke_egress_llm.rs`)
+        /// pins the enclosing `tracing::info!` call's level/target instead, per
+        /// rule 9 — the two are deliberately non-overlapping.
         fn llm_audit_line_has_the_expected_prefix_and_fields() {
             let ok = Ok(MediatedResponse {
                 status: 200,
@@ -1990,6 +2031,35 @@ mod tests {
             assert!(line.contains("model=- budget=- seq=- outcome="), "{line}");
             assert!(!line.contains("detail never logged"), "{line}");
     }
+        /// B-2 (review B6-c34.md): an IN-CRATE runtime pin through the REAL
+        /// stderr path, chosen over a process-level test because `audit()` is
+        /// reachable directly (it needs no network round trip, unlike a full
+        /// mediated-llm call) — `EnvFilter::new(crate::telemetry::DEFAULT_LOG_FILTER)`
+        /// (the DEFAULT `RESTACT_LOG`, i.e. unset) layered over the REAL
+        /// `crate::telemetry::StderrFormat` (widened `private` -> `pub(crate)`
+        /// this round, same-crate visibility only, so this file can build one
+        /// directly instead of a hand-rolled stand-in that could drift from the
+        /// real formatter), the exact `registry().with(filter).with(layer)` +
+        /// `tracing::subscriber::with_default` pattern `telemetry.rs`'s own
+        /// `default_filter_restact_dot_prefix_admits_custom_targets_rejects_non_dot_restact_prefix`
+        /// uses. This pins THREE things `llm_audit_line_has_the_expected_prefix_and_fields`'s
+        /// return-value `contains`-per-field checks (property 3's "insufficient"
+        /// shape) cannot reach, in one assertion: (i) the DEFAULT filter admits
+        /// `restact.guest.audit.llm` at INFO — `restact.=info`'s trailing-dot
+        /// entry matches any `restact.`-prefixed custom target, including a
+        /// `restact.guest.`-prefixed one (admission is orthogonal to
+        /// `export_filter`'s SEPARATE guest exclusion, which governs OTLP export
+        /// only, never stderr); (ii) the formatter's `"{}"` passthrough survives
+        /// byte-for-byte (G5, review B6-c34.md: this goes RED if a byte is
+        /// inserted anywhere in the format string BEFORE ` ts=`, e.g. doubling
+        /// one space, or if a byte is inserted inside the `ts=` digit run
+        /// itself); (iii) the one `llm-audit: ` line `capture_audit_line` keeps is
+        /// EXACTLY the expected bytes, with ONLY the `ts=` value's digits masked (the
+        /// mask is `line.rsplit_once(" ts=")` plus an all-ASCII-digits assertion
+        /// on the tail, not a bare `rfind("ts=")` that silently discards
+        /// whatever follows the digits — a byte appended after the digit run,
+        /// or a field appended after `ts=`, is NOT masked away and so is still
+        /// caught by the equality check below).
         fn llm_audit_line_survives_the_default_filter_and_the_real_formatter_byte_for_byte() {
             let listener = Listener::start(ok_reply(OK_BODY));
             let exec = executor_with(listener.port(), &[]);
@@ -2020,14 +2090,20 @@ mod tests {
                  stderr formatter byte-for-byte (ts masked); got: {line:?}"
             );
     }
-        the_credential_never_appears_in_the_error_detail_on_a_provider_error();
-        a_post_learn_secret_refusal_is_scrubbed();
-        llm_audit_line_has_the_expected_prefix_and_fields();
-        llm_audit_line_survives_the_default_filter_and_the_real_formatter_byte_for_byte();
+        crate::tests::test_support::run_cases!(
+            the_credential_never_appears_in_the_error_detail_on_a_provider_error,
+            a_post_learn_secret_refusal_is_scrubbed,
+            llm_audit_line_has_the_expected_prefix_and_fields,
+            llm_audit_line_survives_the_default_filter_and_the_real_formatter_byte_for_byte,
+        );
     }
 
     #[test]
     fn the_credential_never_appears_cases_2() {
+        /// M-3, fix round 1: `audit`'s prior form had only a structural argument
+        /// (a doc comment) for "the credential never reaches the audit line" —
+        /// now `audit_line` is a plain string-returning function, so this
+        /// asserts it directly rather than only reading the source.
         fn the_credential_never_appears_in_the_audit_line() {
             let ok = Ok(MediatedResponse {
                 status: 200,
@@ -2055,6 +2131,20 @@ mod tests {
                  {line}"
             );
     }
+        // ---- (1b) the RUNTIME posture on a token-less host -----------
+        //
+        // `deploy_source` never gates a JS-source verb's `llm` grant on egress
+        // availability (ADR-0095 amendment item 9 — the shared runner's world is
+        // a superset, not a per-verb fact, so there is no upload-time refusal for
+        // that verb class; that's `wasm_exec::deploy`'s (component-only) job,
+        // covered by `discovery.rs`'s `llm_connector_token_advertised_iff_the_feature_exists`
+        // and `deploy.rs`'s own D8 tests). So a JS verb CAN be granted `llm` and
+        // reach this call site on a host that never configured
+        // `RESTACT_EGRESS_ALLOW` — this pins that the result is the core's
+        // 501 `unsupported-feature` refusal,
+        // reached via the SAME `ctx.egress_config()` read the D8 predicate itself
+        // is defined over (`egress::llm_connector_available`) — never a
+        // script-error 500, and never a hang.
         fn complete_refuses_unsupported_feature_on_a_token_less_host() {
             let store = Arc::new(MemStore::new());
             let exec = WasmtimeExecutor::new(store).expect("build executor");
@@ -2074,6 +2164,8 @@ mod tests {
                 "the caller sees a stable, non-500 problem+json status: {err}"
             );
     }
+        /// A stored llm verb that runs after egress was switched off gets the core's answer for a
+        /// feature the server does not have: 501 `unsupported-feature`. It carries no 404 and no llm-specific code.
         fn complete_without_egress_is_501_unsupported_feature() {
             let store = Arc::new(MemStore::new());
             let exec = WasmtimeExecutor::new(store).expect("build executor");
@@ -2082,6 +2174,8 @@ mod tests {
             assert_eq!(err.code, "unsupported-feature", "{err}");
             assert_eq!(err.status(), 501, "{err}");
     }
+        /// The budget plane's own faults. A store fault is `unavailable` (503), anything else the plane
+        /// was not expected to do is `internal` (500). Neither is the unregistered code that fell to 422.
         fn a_budget_plane_fault_is_internal_or_unavailable_never_a_422() {
             let internal = |e: InvokeError| budget_err(e);
             for e in [
@@ -2095,14 +2189,18 @@ mod tests {
             let got = budget_err(InvokeError::Unavailable("store".into()));
             assert_eq!((got.code, got.status()), ("unavailable", 503), "a store fault: {got}");
     }
-        the_credential_never_appears_in_the_audit_line();
-        complete_refuses_unsupported_feature_on_a_token_less_host();
-        complete_without_egress_is_501_unsupported_feature();
-        a_budget_plane_fault_is_internal_or_unavailable_never_a_422();
+        crate::tests::test_support::run_cases!(
+            the_credential_never_appears_in_the_audit_line,
+            complete_refuses_unsupported_feature_on_a_token_less_host,
+            complete_without_egress_is_501_unsupported_feature,
+            a_budget_plane_fault_is_internal_or_unavailable_never_a_422,
+        );
     }
 
     #[test]
     fn ledger_contention_reaches_the_cases() {
+        /// Contention on the ledger is a capacity refusal with the same caller fallback as every other:
+        /// retry later. It is `unavailable`, and it keeps its detail.
         fn ledger_contention_reaches_the_verb_as_unavailable() {
             let got = budget_err(InvokeError::Refused { code: "unavailable".into(), detail: "ledger busy".into() });
             assert_eq!((got.code, got.status()), ("unavailable", 503), "{got}");
@@ -2206,10 +2304,12 @@ mod tests {
                 "max_output_tokens must be clamped to the cap, never raised past it: {sent}"
             );
     }
-        ledger_contention_reaches_the_verb_as_unavailable();
-        message_count_at_the_cap_is_admitted_one_over_is_refused();
-        request_bytes_at_the_cap_is_admitted_one_over_is_refused();
-        max_output_tokens_is_clamped_to_the_cap_never_raised();
+        crate::tests::test_support::run_cases!(
+            ledger_contention_reaches_the_verb_as_unavailable,
+            message_count_at_the_cap_is_admitted_one_over_is_refused,
+            request_bytes_at_the_cap_is_admitted_one_over_is_refused,
+            max_output_tokens_is_clamped_to_the_cap_never_raised,
+        );
     }
 
     // ---- (3) model not in allowed; wrong kind ------------------------------
@@ -2232,6 +2332,8 @@ mod tests {
             assert_eq!(err.code, LLM_MODEL_NOT_ALLOWED);
             assert!(listener.requests().is_empty());
     }
+        /// Refs restactd#825: an ABSENT `kind` keeps the mismatch code; only a
+        /// non-string one takes the invalid-record code.
         fn a_connector_with_no_kind_is_a_kind_mismatch() {
             let listener = Listener::start(ok_reply(r#"{}"#));
             let exec = executor_with(listener.port(), &[("kind", "")]);
@@ -2246,14 +2348,20 @@ mod tests {
             assert_eq!(err.code, CONNECTOR_KIND_MISMATCH);
             assert!(listener.requests().is_empty());
     }
-        a_model_not_in_allowed_is_refused_before_any_send();
-        no_model_requested_and_no_default_is_refused();
-        a_connector_with_no_kind_is_a_kind_mismatch();
-        a_connector_of_the_wrong_kind_is_refused();
+        crate::tests::test_support::run_cases!(
+            a_model_not_in_allowed_is_refused_before_any_send,
+            no_model_requested_and_no_default_is_refused,
+            a_connector_with_no_kind_is_a_kind_mismatch,
+            a_connector_of_the_wrong_kind_is_refused,
+        );
     }
 
     #[test]
     fn a_connector_with_no_cases() {
+        /// Fix round 1 (I-4): D2's `budget` member is REQUIRED for `llm` — a
+        /// connector with none must never reach the stub. This is an admission
+        /// check only (presence); the budget plane owns everything past it (reserve/
+        /// reconcile/`budget-exhausted`).
         fn a_connector_with_no_budget_is_budget_unconfigured() {
             let listener = Listener::start(ok_reply(r#"{}"#));
             let exec = executor_with(listener.port(), &[("budget", "")]);
@@ -2264,6 +2372,20 @@ mod tests {
                 "a budget-less llm connector must never reach the network"
             );
     }
+        /// N-3: `record.contains_key("budget")` admits
+        /// `budget: ""` — a present-but-empty value clears llm.rs's OWN
+        /// admission gate, which checks presence only. The fixture helper's
+        /// `extra` convention (`llm_connector`, an empty override value REMOVES
+        /// the key) cannot even express this case — the ABSENT case is
+        /// [`a_connector_with_no_budget_is_budget_unconfigured`] above, which
+        /// removes the key entirely. This test builds the connector directly so
+        /// `budget` is genuinely PRESENT with an EMPTY value, and proves the
+        /// call still refuses `budget-unconfigured` end to end — not because
+        /// llm.rs's own admission check catches it (it does not), but because
+        /// the real `budget::resolve_budget` trims and filters an empty
+        /// root (`budget.rs:220-223`) before ever reading past it. Per the
+        /// ruling: the resolver is ground truth; nothing here
+        /// changes it.
         fn a_connector_with_an_empty_budget_value_is_budget_unconfigured() {
             let listener = Listener::start(ok_reply(r#"{}"#));
             let store = Arc::new(MemStore::new());
@@ -2310,6 +2432,13 @@ mod tests {
             // than a synthetic test against a `const` that cannot be varied
             // per-test — see I-3's own fix note.
     }
+        /// M-9(a) fix round 1: `pathPrefixes[0]`'s SHAPE is validated with the
+        /// local `llm_path_prefix_ok` — a value that isn't `/`-rooted, or carries
+        /// a `?`, a `#`, or a control byte, must never be spliced ahead of the
+        /// provider's fixed `/v1/messages`, and must never reach the network
+        /// first. The control-byte case is JSON-escaped (`\u0007`) so it survives
+        /// `serde_json::from_str` as a genuine 0x07 byte in the parsed string,
+        /// rather than being rejected earlier as malformed JSON.
         fn a_malformed_path_prefix_is_refused_before_any_send() {
             let listener = Listener::start(ok_reply(r#"{}"#));
             for bad_json in [
@@ -2328,10 +2457,12 @@ mod tests {
                 "a malformed pathPrefixes[0] must never reach the network"
             );
     }
-        a_connector_with_no_budget_is_budget_unconfigured();
-        a_connector_with_an_empty_budget_value_is_budget_unconfigured();
-        an_unregistered_provider_is_refused();
-        a_malformed_path_prefix_is_refused_before_any_send();
+        crate::tests::test_support::run_cases!(
+            a_connector_with_no_budget_is_budget_unconfigured,
+            a_connector_with_an_empty_budget_value_is_budget_unconfigured,
+            an_unregistered_provider_is_refused,
+            a_malformed_path_prefix_is_refused_before_any_send,
+        );
     }
 
     /// Runs `complete` against a connector with `key` overridden by `value`
@@ -2349,6 +2480,8 @@ mod tests {
 
     #[test]
     fn a_well_formed_path_cases() {
+        /// The positive control for the M-9(a) fix: a well-formed prefix is still
+        /// honored (this is a validation gate, not a de facto ban on the field).
         fn a_well_formed_path_prefix_is_still_honored() {
             let listener = Listener::start(ok_reply(
                 r#"{"content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","model":"claude-3-5-sonnet","usage":{"input_tokens":1,"output_tokens":1}}"#,
@@ -2385,6 +2518,8 @@ mod tests {
             assert_eq!(err.code, egress::EGRESS_CONNECTOR_INVALID);
             assert!(listener.requests().is_empty());
     }
+        /// A non-string `pathPrefixes` fails closed instead of reading as "no prefix".
+        /// Refs restactd#825
         fn a_non_string_path_prefixes_member_is_refused() {
             for v in [serde_json::json!(["/base"]), serde_json::json!(7)] {
                 let err = refusal_for_member("pathPrefixes", v.clone());
@@ -2393,14 +2528,18 @@ mod tests {
                 assert!(err.detail.contains("; rule path-prefixes"), "for {v}: {}", err.detail);
             }
     }
-        a_well_formed_path_prefix_is_still_honored();
-        a_typed_connector_carrying_splice_is_refused();
-        a_connector_with_two_secret_refs_is_refused();
-        a_non_string_path_prefixes_member_is_refused();
+        crate::tests::test_support::run_cases!(
+            a_well_formed_path_prefix_is_still_honored,
+            a_typed_connector_carrying_splice_is_refused,
+            a_connector_with_two_secret_refs_is_refused,
+            a_non_string_path_prefixes_member_is_refused,
+        );
     }
 
     #[test]
     fn an_unparseable_path_prefixes_cases() {
+        /// An unparseable `pathPrefixes` string fails closed instead of reading as "no prefix".
+        /// Refs restactd#825
         fn an_unparseable_path_prefixes_member_is_refused() {
             let listener = Listener::start(ok_reply(r#"{}"#));
             let exec = executor_with(listener.port(), &[("pathPrefixes", "not json")]);
@@ -2409,6 +2548,8 @@ mod tests {
             assert!(err.detail.contains("`pathPrefixes` is not JSON"), "{}", err.detail);
             assert!(listener.requests().is_empty());
     }
+        /// Every record member the host reads refuses a non-string stored value.
+        /// Refs restactd#825
         fn a_non_string_record_member_is_refused() {
             for key in ["models", "budget", "meterTier", "estimateUsdMicrosPerCall", "pricing", "secretRefs", "provider", "kind"] {
                 for v in [serde_json::json!(1), serde_json::json!({})] {
@@ -2422,6 +2563,10 @@ mod tests {
                 }
             }
     }
+        /// `models` that parses but is not an object, `allowed` that is not an
+        /// array, and a non-string `allowed`/`default` entry all refuse instead of
+        /// reading as absent or silently dropping the entry.
+        /// Refs restactd#832
         fn a_wrongly_shaped_models_member_is_refused() {
             for raw in [
                 r#"[]"#,
@@ -2440,6 +2585,9 @@ mod tests {
                 assert!(err.detail.contains("not a"), "{raw}: {}", err.detail);
             }
     }
+        /// `allowed` as a bare string used to read as "no allow-list" (any model);
+        /// a request for a model outside the intended list must now be refused.
+        /// Refs restactd#832
         fn a_string_allowed_list_does_not_open_every_model() {
             let listener = Listener::start(ok_reply(r#"{}"#));
             let exec = executor_with(listener.port(), &[("models", r#"{"default":"m","allowed":"m"}"#)]);
@@ -2450,14 +2598,19 @@ mod tests {
             assert!(err.detail.contains("; rule models"), "{}", err.detail);
             assert!(listener.requests().is_empty());
     }
-        an_unparseable_path_prefixes_member_is_refused();
-        a_non_string_record_member_is_refused();
-        a_wrongly_shaped_models_member_is_refused();
-        a_string_allowed_list_does_not_open_every_model();
+        crate::tests::test_support::run_cases!(
+            an_unparseable_path_prefixes_member_is_refused,
+            a_non_string_record_member_is_refused,
+            a_wrongly_shaped_models_member_is_refused,
+            a_string_allowed_list_does_not_open_every_model,
+        );
     }
 
     #[test]
     fn a_wrongly_shaped_path_cases() {
+        /// `pathPrefixes` that parses but is not an array, is empty, or whose first
+        /// entry is not a string refuses (it used to read as "no prefix").
+        /// Refs restactd#832
         fn a_wrongly_shaped_path_prefixes_member_is_refused() {
             for (raw, why) in [
                 (r#""/base""#, "`pathPrefixes` is not a JSON array"),
@@ -2474,6 +2627,8 @@ mod tests {
                 assert!(err.detail.contains(why), "{raw}: {}", err.detail);
             }
     }
+        /// Control for #832: well-shaped `models` and `pathPrefixes` still complete.
+        /// Refs restactd#832
         fn well_shaped_models_and_path_prefixes_still_validate() {
             let listener = Listener::start(ok_reply(
                 r#"{"content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","model":"claude-3-5-sonnet","usage":{"input_tokens":1,"output_tokens":1}}"#,
@@ -2482,6 +2637,9 @@ mod tests {
             let resp = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect("must complete");
             assert_eq!(resp.text, "hi");
     }
+        /// A non-string `destination` is refused as such, not as "no `destination`
+        /// member" (shared `parse_destination`, reached by the typed connector).
+        /// Refs restactd#833
         fn a_non_string_destination_is_refused_as_not_a_string() {
             for v in [serde_json::json!(5), serde_json::json!({"host":"localhost","port":"9","tls":"required"})] {
                 let err = refusal_for_member("destination", v.clone());
@@ -2489,6 +2647,9 @@ mod tests {
                 assert!(err.detail.contains("`destination` is not a string"), "for {v}: {}", err.detail);
             }
     }
+        /// Control: the unmodified all-string fixture still completes, so the
+        /// refusals above are about the member's type and nothing else.
+        /// Refs restactd#825
         fn an_all_string_record_still_validates() {
             let listener = Listener::start(ok_reply(
                 r#"{"content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","model":"claude-3-5-sonnet","usage":{"input_tokens":1,"output_tokens":1}}"#,
@@ -2497,10 +2658,12 @@ mod tests {
             let resp = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect("must complete");
             assert_eq!(resp.text, "hi");
     }
-        a_wrongly_shaped_path_prefixes_member_is_refused();
-        well_shaped_models_and_path_prefixes_still_validate();
-        a_non_string_destination_is_refused_as_not_a_string();
-        an_all_string_record_still_validates();
+        crate::tests::test_support::run_cases!(
+            a_wrongly_shaped_path_prefixes_member_is_refused,
+            well_shaped_models_and_path_prefixes_still_validate,
+            a_non_string_destination_is_refused_as_not_a_string,
+            an_all_string_record_still_validates,
+        );
     }
 
     // ---- the invocation write scope's connector gate (ADR-0187) -----------
@@ -2524,6 +2687,8 @@ mod tests {
 
     #[test]
     fn a_scoped_call_through_cases() {
+        /// A connector another owner holds, readable by alice: under a scope rooted at alice the call is `forbidden` with the
+        /// fixed sentence, nothing reaches the destination, and no budget reservation is opened.
         fn a_scoped_call_through_another_owners_connector_is_forbidden_before_any_send_or_reservation() {
             let listener = Listener::start(ok_reply(OK_BODY));
             let exec = executor_with(listener.port(), &[("$owner", "bob"), ("$policy", PUBLIC_READ)]);
@@ -2535,6 +2700,7 @@ mod tests {
             assert_eq!(budget_totals(&exec).get("nextLedgerSeq").and_then(Value::as_str), Some("1"), "no reservation was opened");
             assert!(exec.object_get(&format!("{BUDGET}/ledger/1"), &alice()).is_none(), "no ledger row was written");
     }
+        /// A connector the scoping caller owns is called as without a scope.
         fn a_scoped_call_through_the_callers_own_connector_proceeds() {
             let listener = Listener::start(ok_reply(OK_BODY));
             let exec = executor_with(listener.port(), &[]);
@@ -2543,12 +2709,15 @@ mod tests {
             assert_eq!(resp.text, "hi");
             assert_eq!(listener.requests().len(), 1, "the call reached the destination");
     }
+        /// Without a scope the gate is absent: another owner's connector is not refused by it.
         fn an_unscoped_call_through_another_owners_connector_is_not_refused_by_the_gate() {
             let listener = Listener::start(ok_reply(OK_BODY));
             let exec = executor_with(listener.port(), &[("$owner", "bob"), ("$policy", PUBLIC_READ)]);
             let r = complete_scoped(&exec, &alice(), None);
             assert!(!matches!(&r, Err(e) if e.detail == crate::write_scope::CONNECTOR_REFUSAL), "{r:?}");
     }
+        /// A caller who may not read the connector gets the connector-read refusal, scoped or not, so the scope
+        /// reveals no owner to a non-reader.
         fn a_scoped_non_reader_gets_the_connector_read_refusal_not_an_owner_answer() {
             let listener = Listener::start(ok_reply(OK_BODY));
             let exec = executor_with(listener.port(), &[]);
@@ -2560,14 +2729,17 @@ mod tests {
             assert_eq!((scoped.code, &scoped.detail), (unscoped.code, &unscoped.detail));
             assert!(listener.requests().is_empty());
     }
-        a_scoped_call_through_another_owners_connector_is_forbidden_before_any_send_or_reservation();
-        a_scoped_call_through_the_callers_own_connector_proceeds();
-        an_unscoped_call_through_another_owners_connector_is_not_refused_by_the_gate();
-        a_scoped_non_reader_gets_the_connector_read_refusal_not_an_owner_answer();
+        crate::tests::test_support::run_cases!(
+            a_scoped_call_through_another_owners_connector_is_forbidden_before_any_send_or_reservation,
+            a_scoped_call_through_the_callers_own_connector_proceeds,
+            an_unscoped_call_through_another_owners_connector_is_not_refused_by_the_gate,
+            a_scoped_non_reader_gets_the_connector_read_refusal_not_an_owner_answer,
+        );
     }
 
     #[test]
     fn a_scoped_anonymous_call_cases() {
+        /// A scoped anonymous-rooted tree admits no owner; the anonymous refusal comes first, so the answer is unchanged.
         fn a_scoped_anonymous_call_keeps_the_anonymous_refusal() {
             let listener = Listener::start(ok_reply(OK_BODY));
             let exec = executor_with(listener.port(), &[]);
@@ -2630,10 +2802,12 @@ mod tests {
             let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect_err("bad JSON refuses");
             assert_eq!(err.code, LLM_UPSTREAM_ERROR, "{err:?}");
     }
-        a_scoped_anonymous_call_keeps_the_anonymous_refusal();
-        a_provider_5xx_is_llm_upstream_error_with_a_bounded_excerpt();
-        a_provider_4xx_is_llm_upstream_error();
-        a_non_json_response_body_is_llm_upstream_error();
+        crate::tests::test_support::run_cases!(
+            a_scoped_anonymous_call_keeps_the_anonymous_refusal,
+            a_provider_5xx_is_llm_upstream_error_with_a_bounded_excerpt,
+            a_provider_4xx_is_llm_upstream_error,
+            a_non_json_response_body_is_llm_upstream_error,
+        );
     }
 
     // ---- (8) response bounded at the D6 cap --------------------------------
@@ -2725,10 +2899,12 @@ mod tests {
             let out = parse_anthropic_response(resp, None).expect("parses");
             assert_eq!(out.stop_reason, "other");
     }
-        a_response_over_the_response_byte_ceiling_is_truncated_and_refused();
-        stop_reason_and_usage_and_text_block_filtering();
-        cache_read_tokens_absent_defaults_to_zero();
-        unrecognized_stop_reason_maps_to_other();
+        crate::tests::test_support::run_cases!(
+            a_response_over_the_response_byte_ceiling_is_truncated_and_refused,
+            stop_reason_and_usage_and_text_block_filtering,
+            cache_read_tokens_absent_defaults_to_zero,
+            unrecognized_stop_reason_maps_to_other,
+        );
     }
 
     // ---- the `llm-audit:` line names the budget and the reservation seq ----
@@ -2804,6 +2980,9 @@ mod tests {
             r.messages[0].role = "assistant".to_string();
             assert!(build_anthropic_request("m", &r, MAX_OUTPUT_TOKENS).is_ok());
     }
+        /// A budgeted, completed call names the budget root and the seq of the ledger row it
+        /// wrote, so an operator joins `<budget>/ledger/<seq>` to the line that carries the
+        /// real principal. Two calls prove the seq is the call's own, not a constant.
         fn audit_line_names_the_budget_and_the_seq_of_the_ledger_row_the_call_wrote() {
             let listener = Listener::start_n(ok_reply(OK_BODY), 2);
             let exec = executor_with(listener.port(), &[]);
@@ -2847,6 +3026,9 @@ mod tests {
                 assert!(!line.contains(CREDENTIAL), "{line}");
             }
     }
+        /// A call that reserved and then failed before the first byte was sent (the secret
+        /// does not resolve) RELEASES its reservation; the line is still written and still
+        /// names the budget and the released reservation's seq.
         fn audit_line_names_the_budget_and_seq_of_a_reservation_released_before_send() {
             let listener = Listener::start(ok_reply(OK_BODY));
             // The connector names a secret the backend does not hold, so resolution fails
@@ -2869,14 +3051,17 @@ mod tests {
             assert!(line.contains(" seq=1 "), "{line}");
             assert!(line.contains(&format!(" outcome={} ", err.code)), "{line}");
     }
-        a_nan_temperature_is_refused_before_serialization();
-        a_role_other_than_user_or_assistant_is_refused_before_any_send();
-        audit_line_names_the_budget_and_the_seq_of_the_ledger_row_the_call_wrote();
-        audit_line_names_the_budget_and_seq_of_a_reservation_released_before_send();
+        crate::tests::test_support::run_cases!(
+            a_nan_temperature_is_refused_before_serialization,
+            a_role_other_than_user_or_assistant_is_refused_before_any_send,
+            audit_line_names_the_budget_and_the_seq_of_the_ledger_row_the_call_wrote,
+            audit_line_names_the_budget_and_seq_of_a_reservation_released_before_send,
+        );
     }
 
     #[test]
     fn audit_line_cases() {
+        /// No budget, or a failure before any reservation exists, reads `-` for both fields.
         fn audit_line_reads_dash_for_budget_and_seq_when_no_reservation_was_made() {
             // (a) the connector carries no budget.
             let listener = Listener::start(ok_reply(OK_BODY));
@@ -2907,6 +3092,9 @@ mod tests {
             assert!(line.contains(" budget=- seq=- "), "{line}");
             assert_eq!(listener.requests().len(), 1, "only the first call of (c) reached the stub");
     }
+        /// The budget path is the connector record's own string, and nothing stored checks
+        /// it for control bytes, so `budget=` is escaped like `connector=`: a newline inside
+        /// it must not split or forge a record.
         fn audit_line_escapes_a_control_byte_in_the_budget_path() {
             let odd_root = "ws/1/bud\nforged";
             let listener = Listener::start(ok_reply(OK_BODY));
@@ -2933,6 +3121,9 @@ mod tests {
             );
             assert!(!line.contains('\n'), "{line:?}");
     }
+        /// The budget root is an owner-written record value and a path may hold a space, which
+        /// `escape_for_audit` passes through: it must not be able to open a second `seq=` or
+        /// `outcome=` token on the line.
         fn audit_line_budget_path_with_spaces_cannot_forge_a_field() {
             let odd_root = "ws/1/b seq=9 outcome=ok";
             let listener = Listener::start(ok_reply(OK_BODY));
@@ -2960,6 +3151,8 @@ mod tests {
                 "the path appears escaped, then the real fields: {line}"
             );
     }
+        /// A connector path the call refuses (it is not an object path) is still audited, and
+        /// the caller chose its bytes: a space in it must not open a second `principal=` token.
         fn audit_line_refused_connector_path_with_spaces_cannot_forge_a_field() {
             let listener = Listener::start(ok_reply(OK_BODY));
             let exec = executor_with(listener.port(), &[]);
@@ -2976,10 +3169,12 @@ mod tests {
                 "the connector appears escaped: {line}"
             );
     }
-        audit_line_reads_dash_for_budget_and_seq_when_no_reservation_was_made();
-        audit_line_escapes_a_control_byte_in_the_budget_path();
-        audit_line_budget_path_with_spaces_cannot_forge_a_field();
-        audit_line_refused_connector_path_with_spaces_cannot_forge_a_field();
+        crate::tests::test_support::run_cases!(
+            audit_line_reads_dash_for_budget_and_seq_when_no_reservation_was_made,
+            audit_line_escapes_a_control_byte_in_the_budget_path,
+            audit_line_budget_path_with_spaces_cannot_forge_a_field,
+            audit_line_refused_connector_path_with_spaces_cannot_forge_a_field,
+        );
     }
 
     /// The count of `key=` tokens on an audit line's whitespace split.
@@ -2991,6 +3186,9 @@ mod tests {
 
     #[test]
     fn audit_line_cases_2() {
+        /// The model is the guest's own string and is printed on every exit, including the
+        /// `models.allowed` refusal: it must not open a second `budget=`, `seq=`, `outcome=` or
+        /// `status=` token.
         fn audit_line_model_with_spaces_cannot_forge_a_field_on_a_refused_call() {
             let listener = Listener::start(ok_reply(OK_BODY));
             let exec = executor_with(listener.port(), &[]);
@@ -3008,6 +3206,8 @@ mod tests {
                 "the model appears escaped: {line}"
             );
     }
+        /// Without `models.allowed` the forging model reaches a real, reserved call, and must not
+        /// shadow that call's own `budget=` and `seq=`.
         fn audit_line_model_with_spaces_cannot_forge_a_field_on_a_real_call() {
             let listener = Listener::start(ok_reply(OK_BODY));
             let exec = executor_with(listener.port(), &[("models", r#"{"default":"claude-3-5-sonnet"}"#)]);
@@ -3022,6 +3222,8 @@ mod tests {
             }
             assert!(line.contains(&format!(" budget={BUDGET} seq=1 outcome=ok status=200 ")), "{line}");
     }
+        /// A subject may hold a space (an HS256 subject is exempt from the external-subject
+        /// rules), and `principal=` precedes `budget=`/`seq=`: it must not open a second token.
         fn audit_line_principal_with_a_space_cannot_forge_a_field() {
             let listener = Listener::start(ok_reply(OK_BODY));
             let exec = executor_with(listener.port(), &[]);
@@ -3038,6 +3240,8 @@ mod tests {
                 "the principal appears escaped: {line}"
             );
     }
+        /// A failure after the send still prints the budget and the seq of the reservation the
+        /// call held.
         fn audit_line_names_the_budget_and_seq_of_a_call_that_failed_after_the_send() {
             let listener = Listener::start(status_reply(500, "Internal Server Error", "{}"));
             let exec = executor_with(listener.port(), &[]);
@@ -3048,10 +3252,12 @@ mod tests {
             assert_eq!(listener.requests().len(), 1, "the request left the host");
             assert!(line.contains(&format!(" budget={BUDGET} seq=1 ")), "{line}");
     }
-        audit_line_model_with_spaces_cannot_forge_a_field_on_a_refused_call();
-        audit_line_model_with_spaces_cannot_forge_a_field_on_a_real_call();
-        audit_line_principal_with_a_space_cannot_forge_a_field();
-        audit_line_names_the_budget_and_seq_of_a_call_that_failed_after_the_send();
+        crate::tests::test_support::run_cases!(
+            audit_line_model_with_spaces_cannot_forge_a_field_on_a_refused_call,
+            audit_line_model_with_spaces_cannot_forge_a_field_on_a_real_call,
+            audit_line_principal_with_a_space_cannot_forge_a_field,
+            audit_line_names_the_budget_and_seq_of_a_call_that_failed_after_the_send,
+        );
     }
 
     // ---- (D6) the budget plane, end to end through a real stub -------------
@@ -3071,6 +3277,8 @@ mod tests {
 
     #[test]
     fn d6_budget_unconfigured_never_cases() {
+        /// A connector with no `budget` at all refuses `budget-unconfigured`
+        /// BEFORE ever reaching the network — the credential is never touched.
         fn d6_budget_unconfigured_never_touches_the_credential() {
             let listener = Listener::start(ok_reply(
                 r#"{"content":[],"model":"m","stop_reason":"end_turn","usage":{"input_tokens":0,"output_tokens":0}}"#,
@@ -3081,6 +3289,8 @@ mod tests {
             assert_eq!(err.code, budget::BUDGET_UNCONFIGURED);
             assert!(listener.requests().is_empty(), "the stub was never contacted");
     }
+        /// The root's `ceilingCalls` refuses the SECOND call once the first has
+        /// landed — the refusal itself never reaches the network.
         fn d6_root_call_ceiling_refuses_the_second_call() {
             let listener = Listener::start(ok_reply(
                 r#"{"content":[],"model":"claude-3-5-sonnet","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#,
@@ -3093,6 +3303,9 @@ mod tests {
             assert_eq!(err.code, budget::BUDGET_EXHAUSTED);
             assert_eq!(listener.requests().len(), 1, "only the first call ever reached the network");
     }
+        /// A root already within `estimate` of `ceilingUsdMicros` refuses BEFORE
+        /// dispatch — proven with the ceiling pre-exhausted so no network call is
+        /// even attempted, and the stub confirms it was never contacted.
         fn d6_root_usd_ceiling_refuses_before_dispatch() {
             let listener = Listener::start(ok_reply(
                 r#"{"content":[],"model":"claude-3-5-sonnet","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#,
@@ -3113,6 +3326,11 @@ mod tests {
             assert_eq!(err.code, budget::BUDGET_EXHAUSTED);
             assert!(listener.requests().is_empty(), "the stub was never contacted");
     }
+        /// A per-subject `subCeilings` entry refuses the SUBJECT's own call while
+        /// the root has ample headroom — and demonstrates D6.5 in the same test:
+        /// the connector is read (the use-grant) as `alice` (its owner), but the
+        /// BILLED principal is `bob`, so `bob`'s own sub-ceiling — not alice's
+        /// headroom — is what refuses.
         fn d6_subject_sub_ceiling_refuses_while_root_has_headroom() {
             let listener = Listener::start(ok_reply(
                 r#"{"content":[],"model":"claude-3-5-sonnet","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#,
@@ -3131,10 +3349,12 @@ mod tests {
             assert_eq!(err.code, budget::BUDGET_EXHAUSTED);
             assert!(listener.requests().is_empty(), "the stub was never contacted");
     }
-        d6_budget_unconfigured_never_touches_the_credential();
-        d6_root_call_ceiling_refuses_the_second_call();
-        d6_root_usd_ceiling_refuses_before_dispatch();
-        d6_subject_sub_ceiling_refuses_while_root_has_headroom();
+        crate::tests::test_support::run_cases!(
+            d6_budget_unconfigured_never_touches_the_credential,
+            d6_root_call_ceiling_refuses_the_second_call,
+            d6_root_usd_ceiling_refuses_before_dispatch,
+            d6_subject_sub_ceiling_refuses_while_root_has_headroom,
+        );
     }
 
     const OK_BODY: &str = r#"{"content":[{"type":"text","text":"hi"}],"model":"claude-3-5-sonnet","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#;
@@ -3150,6 +3370,10 @@ mod tests {
 
     #[test]
     fn d6_5_billed_principal_cases() {
+        /// D6.5, standalone: the connector's use-grant is evaluated for the
+        /// ACTING principal (`alice`, the connector's owner), but the ledger row
+        /// and `bySubject` entry the call bills are the BILLED principal's
+        /// (`bob`) — never alice's, even though alice is who read the connector.
         fn d6_5_billed_principal_is_the_real_caller_not_the_acting_one() {
             let listener = Listener::start(ok_reply(OK_BODY));
             let exec = executor_with(listener.port(), &[]);
@@ -3169,6 +3393,9 @@ mod tests {
             assert!(!by_subject.contains_key(&alice_id), "alice (the acting principal) was never charged");
             assert!(!by_subject.contains_key("alice") && !by_subject.contains_key("bob"), "no raw subject: {by_subject:?}");
     }
+        /// Billing rule (ADR-0044 rule 4, ADR-0095 D6.5): under a switched frame
+        /// (acting = owner `alice`, billed = real caller `bob`) the egress ledger
+        /// debit lands on `bob`, never on the owner.
         fn egress_debit_lands_on_the_billed_caller_not_the_acting_owner() {
             let listener = Listener::start(ok_reply(OK_BODY));
             let exec = executor_with(listener.port(), &[]);
@@ -3178,6 +3405,8 @@ mod tests {
             assert_eq!(q.egress_usage("bob").0, 1, "the billed caller was debited");
             assert_eq!(q.egress_usage("alice"), (0, 0, 0), "the acting owner's ledger is untouched");
     }
+        /// A caller already at their own egress cap is refused (`quota`) before
+        /// dispatch even though the acting owner is far under it.
         fn egress_cap_gate_refuses_a_caller_over_cap_while_the_owner_is_under() {
             let listener = Listener::start(ok_reply(OK_BODY));
             let exec = executor_with_egress_cap(listener.port(), 1);
@@ -3188,6 +3417,8 @@ mod tests {
             assert!(err.detail.contains("rule quota"), "got {}", err.detail);
             assert!(listener.requests().is_empty(), "the refusal never reached the provider");
     }
+        /// An owner over the egress cap must NOT block a caller who is under it
+        /// (the owner's ledger is not the caller's).
         fn egress_cap_gate_ignores_an_owner_over_cap_when_the_caller_is_under() {
             let listener = Listener::start(ok_reply(OK_BODY));
             let exec = executor_with_egress_cap(listener.port(), 1);
@@ -3197,14 +3428,18 @@ mod tests {
             assert_eq!(listener.requests().len(), 1);
             assert_eq!(exec.ctx().quotas().egress_usage("bob").0, 1);
     }
-        d6_5_billed_principal_is_the_real_caller_not_the_acting_one();
-        egress_debit_lands_on_the_billed_caller_not_the_acting_owner();
-        egress_cap_gate_refuses_a_caller_over_cap_while_the_owner_is_under();
-        egress_cap_gate_ignores_an_owner_over_cap_when_the_caller_is_under();
+        crate::tests::test_support::run_cases!(
+            d6_5_billed_principal_is_the_real_caller_not_the_acting_one,
+            egress_debit_lands_on_the_billed_caller_not_the_acting_owner,
+            egress_cap_gate_refuses_a_caller_over_cap_while_the_owner_is_under,
+            egress_cap_gate_ignores_an_owner_over_cap_when_the_caller_is_under,
+        );
     }
 
     #[test]
     fn egress_quota_unswitched_frame_cases() {
+        /// Guard: an unswitched frame (acting == billed) still gates and debits
+        /// that one principal.
         fn egress_quota_unswitched_frame_gates_and_debits_the_one_principal() {
             let listener = Listener::start(ok_reply(OK_BODY));
             let exec = executor_with_egress_cap(listener.port(), 1);
@@ -3215,6 +3450,9 @@ mod tests {
             assert_eq!(err.code, egress::QUOTA);
             assert_eq!(listener.requests().len(), 1, "the second call never reached the provider");
     }
+        /// The tier ladder's Tier-0 rung: `Usage.meter_tier == 0` and
+        /// `estimated_usd_micros` stays `None` — never a usd figure — and the
+        /// ledger row reconciles at zero.
         fn d6_tier0_never_reports_a_usd_figure() {
             let listener = Listener::start(ok_reply(
                 r#"{"content":[{"type":"text","text":"hi"}],"model":"claude-3-5-sonnet","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#,
@@ -3226,6 +3464,8 @@ mod tests {
             let row = budget_row(&exec, 1);
             assert_eq!(row.str_of("usdMicros"), Some("0"));
     }
+        /// Tier 1: the response reports the connector's own conservative
+        /// estimate, and the ledger row reconciles at exactly that figure.
         fn d6_tier1_reports_and_bills_the_estimate() {
             let listener = Listener::start(ok_reply(
                 r#"{"content":[{"type":"text","text":"hi"}],"model":"claude-3-5-sonnet","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#,
@@ -3241,6 +3481,11 @@ mod tests {
             assert_eq!(row.str_of("usdMicros"), Some("777"));
             assert_eq!(row.str_of("estimate"), Some("true"));
     }
+        /// Tier 2 with a real usage block: the response reports the RECONCILED
+        /// figure — `pricing` applied to the provider's own reported tokens
+        /// (`budget::tier2_usd_micros`, the SAME arithmetic `budget::tests`
+        /// pins) — never the pre-send estimate, and the row is marked `warm`
+        /// (cache-read tokens present) with `estimate:"false"`.
         fn d6_tier2_reconciles_real_usage_over_the_estimate() {
             let listener = Listener::start(ok_reply(
                 r#"{"content":[{"type":"text","text":"hi"}],"model":"claude-3-5-sonnet","stop_reason":"end_turn",
@@ -3268,10 +3513,12 @@ mod tests {
             assert_eq!(row.str_of("cacheState"), Some("warm"));
             assert_eq!(row.str_of("inputTokens"), Some("100"));
     }
-        egress_quota_unswitched_frame_gates_and_debits_the_one_principal();
-        d6_tier0_never_reports_a_usd_figure();
-        d6_tier1_reports_and_bills_the_estimate();
-        d6_tier2_reconciles_real_usage_over_the_estimate();
+        crate::tests::test_support::run_cases!(
+            egress_quota_unswitched_frame_gates_and_debits_the_one_principal,
+            d6_tier0_never_reports_a_usd_figure,
+            d6_tier1_reports_and_bills_the_estimate,
+            d6_tier2_reconciles_real_usage_over_the_estimate,
+        );
     }
 
     // ---- the budget keys a caller by the budget owner's pairwise id ----
@@ -3297,6 +3544,9 @@ mod tests {
 
     #[test]
     fn d6_tier2_no_usage_cases() {
+        /// Tier 2 with NO usage block in the response: reconciles at the
+        /// (conservative) estimate, `estimate` stays `"true"` — the
+        /// `Tier2NoUsage` path, distinct from a genuinely-zero-token response.
         fn d6_tier2_no_usage_block_bills_the_estimate() {
             let listener = Listener::start(ok_reply(
                 r#"{"content":[{"type":"text","text":"hi"}],"model":"claude-3-5-sonnet","stop_reason":"end_turn"}"#,
@@ -3319,6 +3569,9 @@ mod tests {
             assert_eq!(row.str_of("usdMicros"), Some("555"));
             assert_eq!(row.str_of("estimate"), Some("true"));
     }
+        /// A post-send failure (an upstream error status) still reconciles — at
+        /// the estimate, conservative, never zero (D6 point 3) — so the
+        /// reservation never lingers to be rediscovered only by the fold.
         fn d6_a_post_send_failure_still_reconciles_at_the_estimate() {
             let listener = Listener::start(status_reply(500, "Internal Server Error", "{}"));
             let exec = executor_with(
@@ -3338,6 +3591,13 @@ mod tests {
                 "reserved was released back to zero by the reconcile"
             );
     }
+        /// I2: a host that discloses real identities keys `bySubject` by the raw invoker
+        /// `sub`, never a synthesized name.
+        /// A downstream embedder's agent principal IS that raw sub —
+        /// `agent:<wsid>:<slug>` (ADR-0023 D5; the downstream client's budget charge
+        /// requires `invoker == that string`) — so a host-mediated LLM call
+        /// already lands under the SAME `bySubject` key a consumer-mediated one
+        /// would. Pinned here rather than left as a prose claim only.
         fn d6_5_by_subject_key_is_the_raw_invoker_sub_matching_the_consumers_agent_principal() {
             let listener = Listener::start(ok_reply(
                 r#"{"content":[{"type":"text","text":"hi"}],"model":"claude-3-5-sonnet","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#,
@@ -3356,6 +3616,8 @@ mod tests {
                 "the bySubject key must equal the invoker sub verbatim: {by_subject:?}"
             );
     }
+        /// A caller who spends is recorded under the id the budget owner's own verb reads from `subject()`, in
+        /// all three copies (`bySubject`, the open reservation, the ledger row), and the real subject is in none.
         fn every_copy_of_the_callers_key_is_the_owners_pairwise_id_never_the_subject() {
             let store = Arc::new(MemStore::new());
             let in_flight: Arc<Mutex<Option<String>>> = Arc::default();
@@ -3389,14 +3651,18 @@ mod tests {
             let dump = budget_dump(&exec, 1);
             assert!(!dump.contains(MARKER), "the subject appears nowhere in the budget's records: {dump}");
     }
-        d6_tier2_no_usage_block_bills_the_estimate();
-        d6_a_post_send_failure_still_reconciles_at_the_estimate();
-        d6_5_by_subject_key_is_the_raw_invoker_sub_matching_the_consumers_agent_principal();
-        every_copy_of_the_callers_key_is_the_owners_pairwise_id_never_the_subject();
+        crate::tests::test_support::run_cases!(
+            d6_tier2_no_usage_block_bills_the_estimate,
+            d6_a_post_send_failure_still_reconciles_at_the_estimate,
+            d6_5_by_subject_key_is_the_raw_invoker_sub_matching_the_consumers_agent_principal,
+            every_copy_of_the_callers_key_is_the_owners_pairwise_id_never_the_subject,
+        );
     }
 
     #[test]
     fn a_pre_send_release_cases() {
+        /// A failure before the provider is called releases the reservation; neither the released entry nor its
+        /// row may name the subject.
         fn a_pre_send_release_leaves_only_the_pairwise_id() {
             let listener = Listener::start(ok_reply(OK_BODY));
             let exec = executor_with(listener.port(), &[("secretRefs", r#"["ws/1/secrets/absent"]"#)]);
@@ -3408,6 +3674,8 @@ mod tests {
             let dump = budget_dump(&exec, 1);
             assert!(!dump.contains(MARKER), "the subject appears nowhere after a release: {dump}");
     }
+        /// One caller, two budgets with different owners: two different keys, each the one that owner's own verb
+        /// reads from `identity.subject()` (`pairwise` over the owner, as `visible_subject` computes it).
         fn two_budgets_with_different_owners_key_one_caller_differently() {
             let store_a: Arc<dyn Store> = Arc::new(MemStore::new());
             let key = identity_key(store_a.as_ref());
@@ -3434,6 +3702,7 @@ mod tests {
             assert_eq!(key_c, pw(&key, "carol", "bob"));
             assert_ne!(key_a, key_c, "the owners must not be able to match bob across budgets");
     }
+        /// Ids are pairwise, so a ceiling under the real subject names nobody.
         fn a_sub_ceiling_under_the_real_subject_does_not_bind_a_pairwise_host() {
             let listener = Listener::start(ok_reply(OK_BODY));
             let exec = executor_with_budget(
@@ -3445,6 +3714,7 @@ mod tests {
                 .expect("a ceiling keyed by the raw subject must not bind the pairwise key");
             assert_eq!(listener.requests().len(), 1, "the call reached the stub");
     }
+        /// With disclosure on, keys are real subjects: a raw-subject ceiling binds and the rows name the subject.
         fn with_disclosure_on_the_keys_are_the_real_subject() {
             let listener = Listener::start_n(ok_reply(OK_BODY), 2);
             let exec = executor_disclosing(llm_connector(listener.port(), &[]), &[]);
@@ -3460,14 +3730,18 @@ mod tests {
                 .expect_err("bob's raw-subject ceiling binds under disclosure");
             assert_eq!(err.code, budget::BUDGET_EXHAUSTED);
     }
-        a_pre_send_release_leaves_only_the_pairwise_id();
-        two_budgets_with_different_owners_key_one_caller_differently();
-        a_sub_ceiling_under_the_real_subject_does_not_bind_a_pairwise_host();
-        with_disclosure_on_the_keys_are_the_real_subject();
+        crate::tests::test_support::run_cases!(
+            a_pre_send_release_leaves_only_the_pairwise_id,
+            two_budgets_with_different_owners_key_one_caller_differently,
+            a_sub_ceiling_under_the_real_subject_does_not_bind_a_pairwise_host,
+            with_disclosure_on_the_keys_are_the_real_subject,
+        );
     }
 
     #[test]
     fn a_caller_who_is_cases() {
+        /// A caller who is neither the budget's owner nor its connector's (a runs-as-caller call: acting and billed
+        /// are both carol) is keyed as alice, the budget's owner, would read her, never as carol reads herself.
         fn a_caller_who_is_not_the_budgets_owner_is_keyed_for_that_owner() {
             let store = Arc::new(MemStore::new());
             let in_flight: Arc<Mutex<Option<String>>> = Arc::default();
@@ -3508,6 +3782,8 @@ mod tests {
             let dump = format!("{mid}{}", budget_dump(&exec, 1));
             assert!(!dump.contains(&for_herself), "carol's own id is in no record: {dump}");
     }
+        /// A host with neither a key nor disclosure has no id to give the budget, so the call fails with `internal`
+        /// before it reserves anything.
         fn a_host_with_no_identity_key_refuses_before_it_reserves() {
             let listener = Listener::start(ok_reply(OK_BODY));
             let exec = executor_with_identity(llm_connector(listener.port(), &[]), &[], |i| {
@@ -3521,6 +3797,7 @@ mod tests {
             assert_eq!(budget_totals(&exec), before, "the budget state is untouched");
             assert!(exec.object_get(&format!("{BUDGET}/ledger/1"), &alice()).is_none(), "no ledger row was written");
     }
+        /// An anonymous billed principal (a `runs_as=owner` verb called anonymously) keeps its label as the key.
         fn an_anonymous_billed_principal_keeps_the_anonymous_key() {
             let listener = Listener::start(ok_reply(OK_BODY));
             let exec = executor_with(listener.port(), &[]);
@@ -3528,6 +3805,8 @@ mod tests {
             assert_eq!(budget_row(&exec, 1).str_of("principal"), Some("anonymous"));
             assert_eq!(by_subject_keys(&budget_totals(&exec)), vec!["anonymous".to_string()]);
     }
+        /// The line names the real billed principal (not its id) next to the acting one, so an operator can still
+        /// attribute a row now that the row holds only an id.
         fn the_audit_line_names_the_real_billed_principal_as_invoker() {
             let listener = Listener::start(ok_reply(OK_BODY));
             let exec = executor_with(listener.port(), &[]);
@@ -3536,14 +3815,17 @@ mod tests {
             assert!(line.contains(&format!(" principal=alice invoker={MARKER} provider=")), "{line}");
             assert!(!line.contains(&exec_pw(&exec, "alice", MARKER)), "the line carries the real subject, not the id: {line}");
     }
-        a_caller_who_is_not_the_budgets_owner_is_keyed_for_that_owner();
-        a_host_with_no_identity_key_refuses_before_it_reserves();
-        an_anonymous_billed_principal_keeps_the_anonymous_key();
-        the_audit_line_names_the_real_billed_principal_as_invoker();
+        crate::tests::test_support::run_cases!(
+            a_caller_who_is_not_the_budgets_owner_is_keyed_for_that_owner,
+            a_host_with_no_identity_key_refuses_before_it_reserves,
+            an_anonymous_billed_principal_keeps_the_anonymous_key,
+            the_audit_line_names_the_real_billed_principal_as_invoker,
+        );
     }
 
     #[test]
     fn a_forging_invoker_cannot_cases() {
+        /// The billed subject is caller-chosen: spaces and line breaks in it cannot open a field or a record.
         fn a_forging_invoker_cannot_add_a_field_or_a_record() {
             let listener = Listener::start_n(ok_reply(OK_BODY), 2);
             let exec = executor_with(listener.port(), &[]);
@@ -3561,6 +3843,13 @@ mod tests {
             result.expect("completes");
             assert!(line.contains(r" invoker=bo\x0allm-audit:\x20connector=forged provider="), "{line:?}");
     }
+        /// I5: a failure BEFORE the first byte of the
+        /// request leaves the socket (here, D4's secret-read gate: the connector
+        /// names a secret reference that was never seeded) must RELEASE the
+        /// reservation `dispatch` already opened, never bill it. Before the fix,
+        /// `plane_out` was set immediately after `reserve` — before secret
+        /// resolution — so `complete`'s post-parse reconcile ran for a call that
+        /// never reached the network and billed the full estimate.
         fn i5_a_pre_send_secret_resolution_failure_releases_the_reservation_not_bills_it() {
             let listener = Listener::start(ok_reply(
                 r#"{"content":[],"model":"claude-3-5-sonnet","stop_reason":"end_turn","usage":{"input_tokens":0,"output_tokens":0}}"#,
@@ -3607,6 +3896,17 @@ mod tests {
             assert!(row.contains_key("releasedAt"), "the row is written terminal, not left open for the fold");
             assert!(!row.contains_key("reconciledAt"), "a release is not a reconcile");
     }
+        /// m-1 (the reviewer's MP mutation): `dispatch` must
+        /// leave `plane_out` at `None` for a failure strictly BEFORE the first
+        /// byte of the request leaves the socket (D4 secret resolution here) —
+        /// `complete` only invokes its post-parse `budget::reconcile` when
+        /// `plane_out` is `Some`, and I5 (fix round 1) already handles a pre-send
+        /// failure via `budget::release` itself; `plane_out` staying `None` is
+        /// what keeps `complete` from ALSO invoking `reconcile` for the same
+        /// reservation. Pins the reviewer's MP mutation directly, at the source
+        /// — where `plane_out` gets set — rather than only through row/totals
+        /// state that a correct idempotency guard (I-2) makes unobservable
+        /// either way once the row is already terminal.
         fn m1_plane_out_stays_none_on_a_pre_send_secret_resolution_failure() {
             let missing_secret = format!("{SECRET}-missing");
             // A syntactically valid, non-zero port — `parse_destination` refuses
@@ -3637,8 +3937,10 @@ mod tests {
                  reconcile ALSO runs for a reservation `dispatch` already released"
             );
     }
-        a_forging_invoker_cannot_add_a_field_or_a_record();
-        i5_a_pre_send_secret_resolution_failure_releases_the_reservation_not_bills_it();
-        m1_plane_out_stays_none_on_a_pre_send_secret_resolution_failure();
+        crate::tests::test_support::run_cases!(
+            a_forging_invoker_cannot_add_a_field_or_a_record,
+            i5_a_pre_send_secret_resolution_failure_releases_the_reservation_not_bills_it,
+            m1_plane_out_stays_none_on_a_pre_send_secret_resolution_failure,
+        );
     }
 }

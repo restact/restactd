@@ -171,12 +171,15 @@ async fn t1b_u9_the_ninth_waiter_of_a_key_is_429_and_the_sixty_fifth_host_wide_i
     }
 }
 
-#[tokio::test]
-async fn scenario_group_01_t1b_u9_never_more() {
-    t1b_u9_never_more_than_the_slots_run_at_once().await;
-    t1b_u9_one_key_is_served_first_in_first_out().await;
-    t1b_u9_keys_take_turns_round_robin().await;
-    t1b_u9_the_ninth_waiter_of_a_key_is_429_and_the_sixty_fifth_host_wide_is_503().await;
+#[test]
+fn t1b_u9_more_served_keys_ninth_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        t1b_u9_never_more_than_the_slots_run_at_once,
+        t1b_u9_one_key_is_served_first_in_first_out,
+        t1b_u9_keys_take_turns_round_robin,
+        t1b_u9_the_ninth_waiter_of_a_key_is_429_and_the_sixty_fifth_host_wide_is_503,
+    );
 }
 
 async fn t1b_u9_with_two_slots_one_key_runs_two_while_eight_wait() {
@@ -232,11 +235,14 @@ async fn t1b_u9_a_waiter_past_the_deadline_minus_the_cpu_limit_is_503() {
     assert!(waited >= Duration::from_millis(300) && waited < Duration::from_millis(900), "waits until deadline - cpu limit: {waited:?}");
 }
 
-#[tokio::test]
-async fn scenario_group_02_t1b_u9_with_two() {
-    t1b_u9_with_two_slots_one_key_runs_two_while_eight_wait().await;
-    t1b_u9_every_anonymous_caller_shares_one_key_and_its_429_says_so().await;
-    t1b_u9_a_waiter_past_the_deadline_minus_the_cpu_limit_is_503().await;
+#[test]
+fn t1b_u9_slots_every_waiter_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        t1b_u9_with_two_slots_one_key_runs_two_while_eight_wait,
+        t1b_u9_every_anonymous_caller_shares_one_key_and_its_429_says_so,
+        t1b_u9_a_waiter_past_the_deadline_minus_the_cpu_limit_is_503,
+    );
 }
 
 async fn t1b_u9_a_free_slot_starts_at_once_whatever_the_deadline() {
@@ -274,11 +280,14 @@ async fn t1b_u9_a_dropped_waiter_leaves_its_queue() {
     assert!(again.is_ok(), "the slot did not go to the dropped waiter");
 }
 
-#[tokio::test]
-async fn scenario_group_03_t1b_u9_a_free() {
-    t1b_u9_a_free_slot_starts_at_once_whatever_the_deadline().await;
-    t1b_u9_without_a_deadline_the_wait_is_at_most_the_cpu_limit().await;
-    t1b_u9_a_dropped_waiter_leaves_its_queue().await;
+#[test]
+fn t1b_u9_free_without_dropped_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        t1b_u9_a_free_slot_starts_at_once_whatever_the_deadline,
+        t1b_u9_without_a_deadline_the_wait_is_at_most_the_cpu_limit,
+        t1b_u9_a_dropped_waiter_leaves_its_queue,
+    );
 }
 
 // ------------------------------------------------------------ negative cache (U10)
@@ -577,11 +586,13 @@ async fn t1b_u12_a_waiting_deploy_holds_no_wasm_permit() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn scenario_group_05_t1b_u11_the_request() {
-    t1b_u11_the_request_deadline_kills_the_child().await;
-    t1b_u18_a_dropped_request_leaves_no_child().await;
-    t1b_u18_the_slot_is_not_reused_before_the_reap().await;
-    t1b_u12_a_waiting_deploy_holds_no_wasm_permit().await;
+async fn t1b_u11_request_dropped_slot_waiting_cases() {
+    crate::tests::test_support::run_async_cases!(
+        t1b_u11_the_request_deadline_kills_the_child,
+        t1b_u18_a_dropped_request_leaves_no_child,
+        t1b_u18_the_slot_is_not_reused_before_the_reap,
+        t1b_u12_a_waiting_deploy_holds_no_wasm_permit,
+    );
 }
 
 // ----------------------------------------------------------- the charge and the order (U16)
@@ -635,11 +646,13 @@ async fn t1b_u16_an_over_quota_tenant_is_refused_before_any_compile() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn scenario_group_06_t1b_u16_a_refused() {
-    t1b_u16_a_refused_compile_is_charged_once_and_the_reply_is_400().await;
-    t1b_u16_the_debit_lands_before_the_response().await;
-    t1b_u16_a_dropped_deploy_is_charged_once_when_its_child_ends().await;
-    t1b_u16_an_over_quota_tenant_is_refused_before_any_compile().await;
+async fn t1b_u16_refused_debit_dropped_over_cases() {
+    crate::tests::test_support::run_async_cases!(
+        t1b_u16_a_refused_compile_is_charged_once_and_the_reply_is_400,
+        t1b_u16_the_debit_lands_before_the_response,
+        t1b_u16_a_dropped_deploy_is_charged_once_when_its_child_ends,
+        t1b_u16_an_over_quota_tenant_is_refused_before_any_compile,
+    );
 }
 
 async fn t1b_u16_free_refusals_spawn_no_child_and_are_not_charged() {
@@ -794,11 +807,13 @@ async fn t1b_u18_a_drop_before_an_ok_frames_hand_off_writes_no_cache_entry_and_r
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn scenario_group_07_t1b_u16_free_refusals() {
-    t1b_u16_free_refusals_spawn_no_child_and_are_not_charged().await;
-    t1b_u16_an_admission_refusal_is_free_however_often_it_is_retried().await;
-    t1b_u18_a_drop_between_the_grant_and_the_spawn_spawns_nothing_and_the_slot_goes_to_the_next_waiter().await;
-    t1b_u18_a_drop_before_an_ok_frames_hand_off_writes_no_cache_entry_and_returns_slot_and_charge().await;
+async fn t1b_u16_free_admission_drop_before_cases() {
+    crate::tests::test_support::run_async_cases!(
+        t1b_u16_free_refusals_spawn_no_child_and_are_not_charged,
+        t1b_u16_an_admission_refusal_is_free_however_often_it_is_retried,
+        t1b_u18_a_drop_between_the_grant_and_the_spawn_spawns_nothing_and_the_slot_goes_to_the_next_waiter,
+        t1b_u18_a_drop_before_an_ok_frames_hand_off_writes_no_cache_entry_and_returns_slot_and_charge,
+    );
 }
 
 async fn t1b_u18_a_drop_during_the_hand_off_finishes_it_holds_the_slot_and_charges_once() {
@@ -876,11 +891,13 @@ async fn t1b_u16_a_non_writers_refused_compile_answers_403_not_400_and_is_charge
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn scenario_group_08_t1b_u18_a_drop() {
-    t1b_u18_a_drop_during_the_hand_off_finishes_it_holds_the_slot_and_charges_once().await;
-    t1b_u18_a_driver_panic_after_the_spawn_reaps_before_the_next_grant_and_charges_once().await;
-    t1b_u16_a_spawn_that_fails_with_eagain_is_503_free_and_returns_the_slot().await;
-    t1b_u16_a_non_writers_refused_compile_answers_403_not_400_and_is_charged().await;
+async fn t1b_u18_drop_driver_spawn_writers_cases() {
+    crate::tests::test_support::run_async_cases!(
+        t1b_u18_a_drop_during_the_hand_off_finishes_it_holds_the_slot_and_charges_once,
+        t1b_u18_a_driver_panic_after_the_spawn_reaps_before_the_next_grant_and_charges_once,
+        t1b_u16_a_spawn_that_fails_with_eagain_is_503_free_and_returns_the_slot,
+        t1b_u16_a_non_writers_refused_compile_answers_403_not_400_and_is_charged,
+    );
 }
 
 async fn t1b_u16_a_non_writers_admission_refusals_answer_403_not_429_or_503_and_are_not_charged() {
@@ -992,11 +1009,13 @@ async fn t1b_u10_a_cached_sha_is_accepted_after_the_count_limit_is_lowered_and_s
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn scenario_group_09_t1b_u16_a_non() {
-    t1b_u16_a_non_writers_admission_refusals_answer_403_not_429_or_503_and_are_not_charged().await;
-    t1b_u16_a_source_upload_that_reaches_validation_is_charged_once().await;
-    t1b_u16_a_source_upload_dropped_during_validation_is_charged_once_when_the_closure_ends().await;
-    t1b_u10_a_cached_sha_is_accepted_after_the_count_limit_is_lowered_and_spawns_no_child().await;
+async fn t1b_u16_writers_source_upload_cached_cases() {
+    crate::tests::test_support::run_async_cases!(
+        t1b_u16_a_non_writers_admission_refusals_answer_403_not_429_or_503_and_are_not_charged,
+        t1b_u16_a_source_upload_that_reaches_validation_is_charged_once,
+        t1b_u16_a_source_upload_dropped_during_validation_is_charged_once_when_the_closure_ends,
+        t1b_u10_a_cached_sha_is_accepted_after_the_count_limit_is_lowered_and_spawns_no_child,
+    );
 }
 
 // ------------------------------------------------------------- a cache hit never blocks a worker (U20)
@@ -1055,10 +1074,12 @@ fn t1b_q7_the_cache_off_without_isolation_still_boots_and_isolation_with_a_cache
 }
 
 #[test]
-fn scenario_group_04_t1b_u10_negative_cache() {
-    t1b_u10_negative_cache_keeps_refused_forever_memory_ten_minutes_and_never_cpu();
-    t1b_q7_isolation_with_the_cache_off_is_a_boot_refusal_naming_both_variables();
-    t1b_q7_the_cache_off_without_isolation_still_boots_and_isolation_with_a_cache_still_boots();
+fn t1b_u10_negative_isolation_cache_cases() {
+    crate::tests::test_support::run_cases!(
+        t1b_u10_negative_cache_keeps_refused_forever_memory_ten_minutes_and_never_cpu,
+        t1b_q7_isolation_with_the_cache_off_is_a_boot_refusal_naming_both_variables,
+        t1b_q7_the_cache_off_without_isolation_still_boots_and_isolation_with_a_cache_still_boots,
+    );
 }
 
 // ======================================================================= verb-property writes
@@ -1206,10 +1227,12 @@ async fn t1c_u17_no_property_write_compiles_under_the_verb_key() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn scenario_group_10_t1b_u20_parked_cache() {
-    t1b_u20_parked_cache_hits_leave_the_runtime_free().await;
-    t1c_u17_a_property_write_waits_for_its_slot_holding_no_permit_no_lock_and_no_child_and_reads_no_blob().await;
-    t1c_u17_no_property_write_compiles_under_the_verb_key().await;
+async fn t1b_u20_parked_property_write_cases() {
+    crate::tests::test_support::run_async_cases!(
+        t1b_u20_parked_cache_hits_leave_the_runtime_free,
+        t1c_u17_a_property_write_waits_for_its_slot_holding_no_permit_no_lock_and_no_child_and_reads_no_blob,
+        t1c_u17_no_property_write_compiles_under_the_verb_key,
+    );
 }
 
 async fn t1c_u17_a_policy_write_on_a_cached_verb_takes_no_slot_and_reads_no_blob() {
@@ -1271,10 +1294,12 @@ async fn t1c_u17_a_rollback_whose_history_moved_between_the_phases_is_503_and_co
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn scenario_group_11_t1c_u17_a_policy() {
-    t1c_u17_a_policy_write_on_a_cached_verb_takes_no_slot_and_reads_no_blob().await;
-    t1c_u17_a_registration_change_between_the_phases_reuses_the_carried_component().await;
-    t1c_u17_a_rollback_whose_history_moved_between_the_phases_is_503_and_compiles_nothing_more().await;
+async fn t1c_u17_a_policy_registration_rollback_cases() {
+    crate::tests::test_support::run_async_cases!(
+        t1c_u17_a_policy_write_on_a_cached_verb_takes_no_slot_and_reads_no_blob,
+        t1c_u17_a_registration_change_between_the_phases_reuses_the_carried_component,
+        t1c_u17_a_rollback_whose_history_moved_between_the_phases_is_503_and_compiles_nothing_more,
+    );
 }
 
 async fn t1c_u17_a_policy_write_whose_stored_code_changed_between_the_phases_is_503() {
@@ -1364,10 +1389,12 @@ async fn t1c_u17_a_policy_write_on_a_verb_whose_blob_is_gone_under_an_unchanged_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn scenario_group_12_t1c_u17_a_policy() {
-    t1c_u17_a_policy_write_whose_stored_code_changed_between_the_phases_is_503().await;
-    t1c_u17_a_rollback_whose_entry_was_pruned_while_it_waited_is_the_race_503_and_free().await;
-    t1c_u17_a_policy_write_on_a_verb_whose_blob_is_gone_under_an_unchanged_record_is_409().await;
+async fn t1c_u17_a_policy_rollback_write_cases() {
+    crate::tests::test_support::run_async_cases!(
+        t1c_u17_a_policy_write_whose_stored_code_changed_between_the_phases_is_503,
+        t1c_u17_a_rollback_whose_entry_was_pruned_while_it_waited_is_the_race_503_and_free,
+        t1c_u17_a_policy_write_on_a_verb_whose_blob_is_gone_under_an_unchanged_record_is_409,
+    );
 }
 
 /// The other side of the unchanged-record test: the plan found the code gone, but the record changed before
@@ -1424,10 +1451,12 @@ async fn t1c_u17_a_policy_write_whose_blob_fails_verification_under_an_unchanged
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn scenario_group_13_t1c_u17_a_policy() {
-    t1c_u17_a_policy_write_whose_record_changed_while_its_blob_was_gone_is_the_race_503().await;
-    t1c_u17_a_policy_write_whose_blob_read_fails_under_an_unchanged_record_is_503().await;
-    t1c_u17_a_policy_write_whose_blob_fails_verification_under_an_unchanged_record_is_409().await;
+async fn t1c_u17_a_policy_record_blob_fails_cases() {
+    crate::tests::test_support::run_async_cases!(
+        t1c_u17_a_policy_write_whose_record_changed_while_its_blob_was_gone_is_the_race_503,
+        t1c_u17_a_policy_write_whose_blob_read_fails_under_an_unchanged_record_is_503,
+        t1c_u17_a_policy_write_whose_blob_fails_verification_under_an_unchanged_record_is_409,
+    );
 }
 
 async fn t1c_u17_a_rollback_whose_entry_is_present_but_whose_blob_is_gone_is_409_with_a_cold_cache() {
@@ -1476,10 +1505,12 @@ async fn t1c_u17_an_unplanned_rollback_compiles_nothing_under_the_locks_when_its
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn scenario_group_14_t1c_u17_a_rollback() {
-    t1c_u17_a_rollback_whose_entry_is_present_but_whose_blob_is_gone_is_409_with_a_cold_cache().await;
-    t1c_u17_a_rollback_whose_entry_is_present_but_whose_blob_is_gone_is_409_with_a_warm_cache().await;
-    t1c_u17_an_unplanned_rollback_compiles_nothing_under_the_locks_when_its_target_enters_the_history().await;
+async fn t1c_u17_rollback_whose_unplanned_cases() {
+    crate::tests::test_support::run_async_cases!(
+        t1c_u17_a_rollback_whose_entry_is_present_but_whose_blob_is_gone_is_409_with_a_cold_cache,
+        t1c_u17_a_rollback_whose_entry_is_present_but_whose_blob_is_gone_is_409_with_a_warm_cache,
+        t1c_u17_an_unplanned_rollback_compiles_nothing_under_the_locks_when_its_target_enters_the_history,
+    );
 }
 
 async fn t1c_u17_a_write_refused_by_its_plan_gates_is_free_and_one_refused_after_its_compile_is_charged_once() {
@@ -1548,10 +1579,12 @@ async fn t1c_u17_a_rollback_to_a_sha_outside_this_verbs_history_opens_nothing_an
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn scenario_group_15_t1c_u17_a_write() {
-    t1c_u17_a_write_refused_by_its_plan_gates_is_free_and_one_refused_after_its_compile_is_charged_once().await;
-    t1c_u17_a_dropped_code_replace_leaves_no_child().await;
-    t1c_u17_a_rollback_to_a_sha_outside_this_verbs_history_opens_nothing_and_is_409().await;
+async fn t1c_u17_a_write_dropped_rollback_cases() {
+    crate::tests::test_support::run_async_cases!(
+        t1c_u17_a_write_refused_by_its_plan_gates_is_free_and_one_refused_after_its_compile_is_charged_once,
+        t1c_u17_a_dropped_code_replace_leaves_no_child,
+        t1c_u17_a_rollback_to_a_sha_outside_this_verbs_history_opens_nothing_and_is_409,
+    );
 }
 
 async fn t1c_u20_a_policy_writes_cache_hit_never_blocks_a_runtime_worker() {
@@ -1645,10 +1678,12 @@ async fn t1c_u19_a_reset_waits_for_a_running_compile_then_wipes_ahead_of_a_deplo
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn scenario_group_16_t1c_u20_a_policy() {
-    t1c_u20_a_policy_writes_cache_hit_never_blocks_a_runtime_worker().await;
-    t1c_u19_the_lease_is_granted_after_the_quiesce_and_before_the_wipe().await;
-    t1c_u19_a_reset_waits_for_a_running_compile_then_wipes_ahead_of_a_deploy_queued_earlier().await;
+async fn t1c_u20_policy_lease_reset_cases() {
+    crate::tests::test_support::run_async_cases!(
+        t1c_u20_a_policy_writes_cache_hit_never_blocks_a_runtime_worker,
+        t1c_u19_the_lease_is_granted_after_the_quiesce_and_before_the_wipe,
+        t1c_u19_a_reset_waits_for_a_running_compile_then_wipes_ahead_of_a_deploy_queued_earlier,
+    );
 }
 
 async fn t1c_u19_a_reset_with_no_slot_in_one_backstop_is_503_and_changes_nothing() {
@@ -1798,8 +1833,10 @@ async fn t1c_u19_the_reseeds_compiles_run_at_the_parallel_thread_count_under_the
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn scenario_group_17_t1c_u19_a_reset() {
-    t1c_u19_a_reset_with_no_slot_in_one_backstop_is_503_and_changes_nothing().await;
-    t1c_u19_the_reseed_compiles_every_builtin_under_one_lease_and_no_deploy_takes_the_slot_between_them().await;
-    t1c_u19_the_reseeds_compiles_run_at_the_parallel_thread_count_under_the_held_lease().await;
+async fn t1c_u19_reset_reseed_reseeds_cases() {
+    crate::tests::test_support::run_async_cases!(
+        t1c_u19_a_reset_with_no_slot_in_one_backstop_is_503_and_changes_nothing,
+        t1c_u19_the_reseed_compiles_every_builtin_under_one_lease_and_no_deploy_takes_the_slot_between_them,
+        t1c_u19_the_reseeds_compiles_run_at_the_parallel_thread_count_under_the_held_lease,
+    );
 }

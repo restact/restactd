@@ -548,13 +548,15 @@ mod deploy_gate {
 
     #[test]
     fn deploy_gate_store_fault_and_control_cases() {
-        deploy_gate_store_fault_refuses_non_owner_503();
-        deploy_gate_store_fault_is_503_for_the_owner_and_for_the_rollback_exemption();
-        one_shot_fault_in_the_readability_probe_is_503_not_hidden();
-        one_shot_fault_on_an_ancestor_during_the_policy_walk_is_503_not_hidden();
-        one_shot_fault_on_the_owners_write_decision_read_is_503_not_proceed();
-        one_shot_fault_on_the_anchor_during_the_owners_write_decision_is_503_not_proceed();
-        deploy_gate_answers_ordinarily_when_nothing_faults_on_the_gated_object();
+        crate::tests::test_support::run_cases!(
+            deploy_gate_store_fault_refuses_non_owner_503,
+            deploy_gate_store_fault_is_503_for_the_owner_and_for_the_rollback_exemption,
+            one_shot_fault_in_the_readability_probe_is_503_not_hidden,
+            one_shot_fault_on_an_ancestor_during_the_policy_walk_is_503_not_hidden,
+            one_shot_fault_on_the_owners_write_decision_read_is_503_not_proceed,
+            one_shot_fault_on_the_anchor_during_the_owners_write_decision_is_503_not_proceed,
+            deploy_gate_answers_ordinarily_when_nothing_faults_on_the_gated_object,
+        );
     }
 }
 
@@ -1049,6 +1051,10 @@ fn inherited_walk_set_at_if_lazy_and_get_bytes_faults() {
     get_bytes_one_shot_policy_walk_fault_is_503_not_no_value();
 }
 
+/// The inherited-value walk under process isolation: the worker reads the ancestor through its own
+/// `FsStore`, so the fault is a real one, an ancestor's state file that no longer parses. A bound JS
+/// `get` of an inherited property answers 503 in the worker exactly as in-process, never the
+/// farther holder's value. Needs the QuickJS runner (skips otherwise).
 #[test]
 fn worker_reports_inherited_walk_store_fault_as_503() {
     use crate::executors::Executor;

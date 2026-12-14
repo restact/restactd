@@ -225,10 +225,12 @@ fn p3_share_follows_the_limit_but_is_still_checked() {
 }
 
 #[test]
-fn scenario_group_01_p1_defaults_and_off() {
-    p1_defaults_and_off();
-    p2_junk_refuses_naming_the_variable_and_the_escaped_value();
-    p3_share_follows_the_limit_but_is_still_checked();
+fn p1_defaults_off_refuses_follows_cases() {
+    crate::tests::test_support::run_cases!(
+        p1_defaults_and_off,
+        p2_junk_refuses_naming_the_variable_and_the_escaped_value,
+        p3_share_follows_the_limit_but_is_still_checked,
+    );
 }
 
 // ---- the limiter -------------------------------------------------------------------------------
@@ -285,12 +287,15 @@ async fn l4_off_never_refuses() {
     }
 }
 
-#[tokio::test]
-async fn scenario_group_02_l1_a_full_node() {
-    l1_a_full_node_answers_503_after_the_wait().await;
-    l2_a_full_share_refuses_at_once_and_leaves_authenticated_callers_alone().await;
-    l3_an_abandoned_anonymous_wait_returns_its_share_slot().await;
-    l4_off_never_refuses().await;
+#[test]
+fn l1_a_full_share_abandoned_refuses_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        l1_a_full_node_answers_503_after_the_wait,
+        l2_a_full_share_refuses_at_once_and_leaves_authenticated_callers_alone,
+        l3_an_abandoned_anonymous_wait_returns_its_share_slot,
+        l4_off_never_refuses,
+    );
 }
 
 // ---- the covered surfaces ----------------------------------------------------------------------
@@ -333,12 +338,15 @@ async fn s4_discovery() {
     busy_cell(true, "GET", "/.well-known/restact", Some("alice"), "discovery").await;
 }
 
-#[tokio::test]
-async fn scenario_group_03_s1_listing_get() {
-    s1_listing_get().await;
-    s2_listing_head().await;
-    s3_meta_facet().await;
-    s4_discovery().await;
+#[test]
+fn s1_listing_get_head_facet_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        s1_listing_get,
+        s2_listing_head,
+        s3_meta_facet,
+        s4_discovery,
+    );
 }
 
 async fn s5_openapi() {
@@ -375,12 +383,15 @@ async fn s8_facet_list_objects() {
     facet_cell("list_objects", "objects").await;
 }
 
-#[tokio::test]
-async fn scenario_group_04_s5_openapi() {
-    s5_openapi().await;
-    s6_verb_code_read().await;
-    s7_verb_policy_read().await;
-    s8_facet_list_objects().await;
+#[test]
+fn s5_openapi_code_policy_list_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        s5_openapi,
+        s6_verb_code_read,
+        s7_verb_policy_read,
+        s8_facet_list_objects,
+    );
 }
 
 async fn s9_facet_list_verbs() {
@@ -514,10 +525,13 @@ async fn s13_subscribe_head_read_runs_on_the_blocking_pool_under_the_permit() {
     assert_head_reads(&probe, 1, "object topic");
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn scenario_group_11_s11_subscribe_gate_reads() {
-    s11_subscribe_gate_reads_the_store_off_the_runtime_thread().await;
-    s13_subscribe_head_read_runs_on_the_blocking_pool_under_the_permit().await;
+#[test]
+fn s11_subscribe_gate_head_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        s11_subscribe_gate_reads_the_store_off_the_runtime_thread,
+        s13_subscribe_head_read_runs_on_the_blocking_pool_under_the_permit,
+    );
 }
 
 async fn s14_subtree_subscribe_head_reads_run_on_the_blocking_pool_under_the_permit() {
@@ -540,10 +554,13 @@ async fn s15_subtree_subscribe_answers_503_without_a_head_read_when_the_limiter_
     assert_eq!(subscribe(&st, "/v1/doc?scope=subtree").await.status, StatusCode::OK);
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn scenario_group_12_s14_subtree_subscribe_head() {
-    s14_subtree_subscribe_head_reads_run_on_the_blocking_pool_under_the_permit().await;
-    s15_subtree_subscribe_answers_503_without_a_head_read_when_the_limiter_is_full().await;
+#[test]
+fn s14_subtree_subscribe_answers_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        s14_subtree_subscribe_head_reads_run_on_the_blocking_pool_under_the_permit,
+        s15_subtree_subscribe_answers_503_without_a_head_read_when_the_limiter_is_full,
+    );
 }
 
 async fn s16_host_topic_subscribe_takes_a_read_permit_after_its_auth_check() {
@@ -563,12 +580,15 @@ async fn s16_host_topic_subscribe_takes_a_read_permit_after_its_auth_check() {
     assert_eq!(st.read_limiter.available().0, 1, "the 401 left no waiter queued for the freed permit");
 }
 
-#[tokio::test]
-async fn scenario_group_05_s9_facet_list_verbs() {
-    s9_facet_list_verbs().await;
-    s10_uncovered_routes_are_not_held_up().await;
-    s12_subscribe_answers_503_when_the_read_limiter_is_full().await;
-    s16_host_topic_subscribe_takes_a_read_permit_after_its_auth_check().await;
+#[test]
+fn s9_facet_list_routes_answers_topic_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        s9_facet_list_verbs,
+        s10_uncovered_routes_are_not_held_up,
+        s12_subscribe_answers_503_when_the_read_limiter_is_full,
+        s16_host_topic_subscribe_takes_a_read_permit_after_its_auth_check,
+    );
 }
 
 async fn s17_a_full_anonymous_share_answers_an_event_subscribe_429() {
@@ -618,12 +638,15 @@ async fn d1_a_parked_listing_fills_the_limiter_and_the_data_plane_carries_on() {
     assert_eq!(parked.await.unwrap().status, StatusCode::OK);
 }
 
-#[tokio::test]
-async fn scenario_group_06_s17_a_full_anonymous() {
-    s17_a_full_anonymous_share_answers_an_event_subscribe_429().await;
-    s18_a_full_anonymous_share_answers_facet_list_objects_429().await;
-    s19_a_full_anonymous_share_answers_facet_list_verbs_429().await;
-    d1_a_parked_listing_fills_the_limiter_and_the_data_plane_carries_on().await;
+#[test]
+fn s17_a_full_anonymous_share_parked_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        s17_a_full_anonymous_share_answers_an_event_subscribe_429,
+        s18_a_full_anonymous_share_answers_facet_list_objects_429,
+        s19_a_full_anonymous_share_answers_facet_list_verbs_429,
+        d1_a_parked_listing_fills_the_limiter_and_the_data_plane_carries_on,
+    );
 }
 
 async fn d2_a_dropped_request_leaves_its_permit_with_the_running_read() {
@@ -677,11 +700,14 @@ async fn a1_a_full_anonymous_share_answers_429_and_spares_authenticated_callers(
     assert_eq!(parked.await.unwrap().status, StatusCode::OK);
 }
 
-#[tokio::test]
-async fn scenario_group_07_d2_a_dropped_request() {
-    d2_a_dropped_request_leaves_its_permit_with_the_running_read().await;
-    d3_a_request_dropped_while_waiting_holds_and_reads_nothing().await;
-    a1_a_full_anonymous_share_answers_429_and_spares_authenticated_callers().await;
+#[test]
+fn d2_a_dropped_request_full_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        d2_a_dropped_request_leaves_its_permit_with_the_running_read,
+        d3_a_request_dropped_while_waiting_holds_and_reads_nothing,
+        a1_a_full_anonymous_share_answers_429_and_spares_authenticated_callers,
+    );
 }
 
 async fn a2_a_dropped_anonymous_request_keeps_its_share_slot_until_the_read_ends() {
@@ -757,11 +783,14 @@ async fn c1_a_cancelled_list_objects_leaves_the_read_queue_and_reads_nothing() {
     assert_eq!(query_reads(&store), 0, "a call cancelled before it held a permit started a listing read");
 }
 
-#[tokio::test]
-async fn scenario_group_08_a2_a_dropped_anonymous() {
-    a2_a_dropped_anonymous_request_keeps_its_share_slot_until_the_read_ends().await;
-    a3_an_open_host_has_no_share().await;
-    c1_a_cancelled_list_objects_leaves_the_read_queue_and_reads_nothing().await;
+#[test]
+fn a2_a_dropped_open_cancelled_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        a2_a_dropped_anonymous_request_keeps_its_share_slot_until_the_read_ends,
+        a3_an_open_host_has_no_share,
+        c1_a_cancelled_list_objects_leaves_the_read_queue_and_reads_nothing,
+    );
 }
 
 async fn c2_a_cancelled_list_verbs_leaves_the_read_queue() {
@@ -798,11 +827,14 @@ async fn c3b_an_uncancelled_get_object_waits_for_the_wasm_permit_and_answers() {
     assert!(doc_reads(&store) >= 1, "the intercept did not see the read");
 }
 
-#[tokio::test]
-async fn scenario_group_09_c2_a_cancelled_list() {
-    c2_a_cancelled_list_verbs_leaves_the_read_queue().await;
-    c3_a_cancelled_get_object_leaves_the_wasm_queue_and_reads_nothing().await;
-    c3b_an_uncancelled_get_object_waits_for_the_wasm_permit_and_answers().await;
+#[test]
+fn c2_a_cancelled_object_uncancelled_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        c2_a_cancelled_list_verbs_leaves_the_read_queue,
+        c3_a_cancelled_get_object_leaves_the_wasm_queue_and_reads_nothing,
+        c3b_an_uncancelled_get_object_waits_for_the_wasm_permit_and_answers,
+    );
 }
 
 async fn c4_a_list_objects_cancelled_after_its_permit_runs_to_the_end() {
@@ -857,9 +889,12 @@ async fn c6_an_invoke_verb_dropped_while_queued_still_takes_the_permit_and_runs(
     assert!(v["result"].is_object(), "the verb answers again after the dropped call: {v}");
 }
 
-#[tokio::test]
-async fn scenario_group_10_c4_a_list_objects() {
-    c4_a_list_objects_cancelled_after_its_permit_runs_to_the_end().await;
-    c5_a_get_object_cancelled_after_its_wasm_permit_runs_to_the_end().await;
-    c6_an_invoke_verb_dropped_while_queued_still_takes_the_permit_and_runs().await;
+#[test]
+fn c4_a_list_object_invoke_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        c4_a_list_objects_cancelled_after_its_permit_runs_to_the_end,
+        c5_a_get_object_cancelled_after_its_wasm_permit_runs_to_the_end,
+        c6_an_invoke_verb_dropped_while_queued_still_takes_the_permit_and_runs,
+    );
 }

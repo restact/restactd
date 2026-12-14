@@ -393,29 +393,35 @@ fn move_object_owner_stops_when_the_durable_log_cannot_be_read() {
 
 #[test]
 fn reown_rules_selection_and_move_object_owner_cases() {
-    value_rules_give_the_routes_reason_text();
-    selection_is_the_literal_prefix_on_a_segment_boundary();
-    a_definition_is_selected_by_its_anchor();
-    move_object_owner_moves_stamps_and_skips_a_changed_owner();
-    move_object_owner_reports_a_failed_write();
-    reown_verb_record_outcomes();
-    a_failed_record_write_is_uncertain();
+    crate::tests::test_support::run_cases!(
+        value_rules_give_the_routes_reason_text,
+        selection_is_the_literal_prefix_on_a_segment_boundary,
+        a_definition_is_selected_by_its_anchor,
+        move_object_owner_moves_stamps_and_skips_a_changed_owner,
+        move_object_owner_reports_a_failed_write,
+        reown_verb_record_outcomes,
+        a_failed_record_write_is_uncertain,
+    );
 }
 
 #[test]
 fn reown_run_ordering_dry_run_and_error_stopping_cases() {
-    run_orders_verbs_then_objects_skips_slots_and_calls_on_item_after_commit();
-    a_dry_run_counts_and_reports_items_but_moves_nothing_and_calls_no_mover();
-    a_store_failing_part_way_stops_the_run_and_the_audit_text_says_so();
-    the_audit_message_escapes_every_field();
-    an_on_item_error_stops_the_run_after_the_committed_item();
-    an_on_item_error_on_the_first_object_stops_a_dry_run_and_a_real_move();
+    crate::tests::test_support::run_cases!(
+        run_orders_verbs_then_objects_skips_slots_and_calls_on_item_after_commit,
+        a_dry_run_counts_and_reports_items_but_moves_nothing_and_calls_no_mover,
+        a_store_failing_part_way_stops_the_run_and_the_audit_text_says_so,
+        the_audit_message_escapes_every_field,
+        an_on_item_error_stops_the_run_after_the_committed_item,
+        an_on_item_error_on_the_first_object_stops_a_dry_run_and_a_real_move,
+    );
 }
 
 #[test]
 fn reown_cap_anchor_lock_and_durable_log_cases() {
-    move_object_owner_moves_the_count_past_the_cap();
-    run_takes_the_anchor_lock_when_lock_anchors();
-    run_without_lock_anchors_takes_no_object_lock();
-    move_object_owner_stops_when_the_durable_log_cannot_be_read();
+    crate::tests::test_support::run_cases!(
+        move_object_owner_moves_the_count_past_the_cap,
+        run_takes_the_anchor_lock_when_lock_anchors,
+        run_without_lock_anchors_takes_no_object_lock,
+        move_object_owner_stops_when_the_durable_log_cannot_be_read,
+    );
 }

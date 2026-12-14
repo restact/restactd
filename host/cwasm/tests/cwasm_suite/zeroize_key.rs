@@ -1,4 +1,8 @@
-//! restact#386: the cache key is wiped on drop while remaining readable and redacted in Debug.
+//! restact#386: the cache key does not outlive its owner in memory. `CacheKey` holds the raw key
+//! bytes (for the worker hand-off) and a keyed MAC state; both must be wiped on drop, the same
+//! defence in depth the egress secret values already get. The private fields cannot be inspected
+//! from a test, so the contract is pinned on the type: `ZeroizeOnDrop` is only implemented by a
+//! type whose fields all are (derive) or that wipes itself in its own `Drop`.
 
 use restact_cwasm::CacheKey;
 use zeroize::ZeroizeOnDrop;

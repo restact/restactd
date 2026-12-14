@@ -669,30 +669,36 @@ fn t8_a_waiter_ends_at_its_own_deadline_when_the_fetch_never_settles() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn r1_to_r5_oidc_cache_healing_and_throttle_cases() {
-    r1_a_cold_cache_classifies_anonymous_then_heals_with_one_fetch().await;
-    r2_a_stale_cache_heals_the_same_way().await;
-    r3_a_rotated_kid_heals_and_the_old_key_keeps_classifying().await;
-    r4_a_flood_of_bogus_kids_costs_one_fetch_per_throttle_window().await;
-    r5_an_oidc_caller_is_refused_only_until_the_refresh_lands_while_the_share_is_full().await;
+    crate::tests::test_support::run_async_cases!(
+        r1_a_cold_cache_classifies_anonymous_then_heals_with_one_fetch,
+        r2_a_stale_cache_heals_the_same_way,
+        r3_a_rotated_kid_heals_and_the_old_key_keeps_classifying,
+        r4_a_flood_of_bogus_kids_costs_one_fetch_per_throttle_window,
+        r5_an_oidc_caller_is_refused_only_until_the_refresh_lands_while_the_share_is_full,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn r6_to_r10_and_t6_oidc_stalled_refresh_and_settle_cases() {
-    r6_the_chain_waits_for_a_refresh_the_classifier_started().await;
-    r7_a_panicking_refresh_does_not_stop_later_refreshes().await;
-    r8_the_chain_serves_a_held_key_while_a_refresh_stalls().await;
-    r9_the_classifier_stays_prompt_while_a_fetch_stalls().await;
-    r10_concurrent_misses_during_a_stalled_fetch_start_one_refresh().await;
-    t6_after_the_fetch_settles_the_waiter_is_answered_by_its_result().await;
+    crate::tests::test_support::run_async_cases!(
+        r6_the_chain_waits_for_a_refresh_the_classifier_started,
+        r7_a_panicking_refresh_does_not_stop_later_refreshes,
+        r8_the_chain_serves_a_held_key_while_a_refresh_stalls,
+        r9_the_classifier_stays_prompt_while_a_fetch_stalls,
+        r10_concurrent_misses_during_a_stalled_fetch_start_one_refresh,
+        t6_after_the_fetch_settles_the_waiter_is_answered_by_its_result,
+    );
 }
 
 #[test]
 fn t1_to_t5_and_t7_t8_oidc_blocking_thread_and_waiter_deadline_cases() {
-    t1_waiting_on_a_fetch_holds_no_blocking_thread();
-    t2_a_dropped_request_stops_waiting_and_the_fetch_stays_held();
-    t3_a_fetch_outlives_the_request_that_started_it();
-    t4_past_the_waiter_cap_the_chain_answers_503_and_never_falls_through();
-    t5_every_waiter_ends_at_the_fetch_deadline();
-    t7_a_refresh_never_waits_on_a_fetch_in_flight();
-    t8_a_waiter_ends_at_its_own_deadline_when_the_fetch_never_settles();
+    crate::tests::test_support::run_cases!(
+        t1_waiting_on_a_fetch_holds_no_blocking_thread,
+        t2_a_dropped_request_stops_waiting_and_the_fetch_stays_held,
+        t3_a_fetch_outlives_the_request_that_started_it,
+        t4_past_the_waiter_cap_the_chain_answers_503_and_never_falls_through,
+        t5_every_waiter_ends_at_the_fetch_deadline,
+        t7_a_refresh_never_waits_on_a_fetch_in_flight,
+        t8_a_waiter_ends_at_its_own_deadline_when_the_fetch_never_settles,
+    );
 }

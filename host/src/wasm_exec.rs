@@ -5133,6 +5133,7 @@ mod probe_timeout_trap_tests {
         note_probe_timeout();
         let e = trap_on_probe_timeout(timeout_value()).expect_err("a trap");
         assert!(matches!(classify_trap_inner(false, e), InvokeError::Timeout));
+        // The mark is consumed, so the next write's own `timeout` is a value again.
         assert!(trap_on_probe_timeout(timeout_value()).is_ok());
 
         // Another refusal or Ok stays a value even with probe mark set.
@@ -7659,6 +7660,32 @@ mod page_token_trap_tests {
 mod llm_seam_tests {
     use super::*;
 
+    /// `llm_refusal_fires_only_under_worker_when_otherwise_admitted`: D7 (ADR-0095): the worker-isolation refusal fires whenever `in_worker`
+    /// is true, regardless of grant/kind — unit-testable WITHOUT mutating the
+    /// process environment or a live frame, mirroring ADR-0094's own
+    /// `mediated_call_inner` test shape.
+    ///
+    /// `worker_refusal_wins_precedence_over_grant_and_purity_simultaneously`: A review's I-3 fix, pinned directly: a frame that is
+    /// SIMULTANEOUSLY in a worker, ungranted, AND a function must still
+    /// receive `typed-call-unavailable-under-isolation` — never
+    /// `forbidden`/`forbidden-side-effect`. A mutation that moves the worker
+    /// check to LAST (as the review's own M2 did) would make this assert a
+    /// different code and fail.
+    ///
+    /// `a_function_frame_refuses_forbidden_side_effect_even_when_ungranted`: Fix round 1 (I-1): purity is checked AHEAD of the grant, so an
+    /// UNGRANTED function frame still gets `forbidden-side-effect` — never
+    /// the generic `forbidden` an ungranted non-function frame gets
+    /// (`ungranted_refuses_forbidden_when_not_in_a_worker` above). This is
+    /// exactly the case a source-language `function`/`view` verb hits in
+    /// practice (`effective_llm_grant` never grants `Function` kind, so
+    /// `granted` is always `false` here for that verb class) — pinning it
+    /// with `granted: false` closes the gap the review's own EXP mutation
+    /// (move the purity arm above the grant arm) proved by execution.
+    ///
+    /// `llm_calls_exceeded_at_the_cap_is_admitted_one_over_is_refused`: M-4, fix round 1: the D3 per-tree call cap had NO boundary test —
+    /// mutation `> MAX_CALLS_PER_TREE + 1000` left 776/776 green. `count`
+    /// here is the POST-increment count (the function's own doc comment), so
+    /// exactly-the-cap (4) is admitted and one-over (5) refuses.
     #[test]
     fn llm_refusal_precedence_cap_and_capset() {
         for (label, in_worker, granted, kind, want_code) in [
@@ -7677,6 +7704,9 @@ mod llm_seam_tests {
         assert!(llm_calls_exceeded(4).is_none(), "exactly the cap (the 4th call) must be admitted");
         let e = llm_calls_exceeded(5).expect("one over the cap must refuse");
         assert_eq!(e.code, crate::llm::LLM_CALLS_EXCEEDED);
+        // The request root's capability CEILING includes `llm` — attenuation
+        // narrows it per-verb from there (E-3 / ADR-0095 D1 rule 2), exactly
+        // like `compose`/`data`/`event`.
         assert!(CapSet::all().llm);
     }
 }
@@ -7924,6 +7954,37 @@ mod llm_call_site_tests {
         }
     }
 
+    /// `a_worker_frame_refuses_before_any_budget_debit_or_send`: (a) I-2's fix note item (a): a worker frame — granted, `action` kind,
+    /// against a LIVE stub — must refuse `typed-call-unavailable-under-
+    /// isolation` with ZERO connections, and must never debit the
+    /// egress/budget ledger past that refusal (checked via the same
+    /// egress-quota test seam `egress.rs`'s own suite uses:
+    /// `Quotas::egress_usage`, debited only by `crate::llm`'s own `meter()`,
+    /// which `dispatch` never reaches once `complete_inner` refuses first).
+    /// N-4: renamed from `..._before_any_READ_budget_
+    /// or_send` — the harness has no object/policy read counter, so no
+    /// assertion here ever observed a "read"; only the ledger debit and the
+    /// connection count are checked.
+    ///
+    /// `a_function_frame_refuses_before_any_send`: (b) I-2's fix note item (b): a `function` frame — granted, NOT in a
+    /// worker, against a LIVE stub — must refuse `forbidden-side-effect`
+    /// with ZERO connections, REGARDLESS of the grant (`effective_llm: true`
+    /// below is deliberate: fix round 1/I-1 orders purity ahead of the
+    /// grant check, so this holds even for a frame the grant machinery would
+    /// otherwise allow). This is the arm a SOURCE-LANGUAGE verb relies on as
+    /// its SOLE D4.1 producer (`llm_refusal`'s own doc comment).
+    ///
+    /// `an_admitted_frame_reaches_the_stub_and_advances_the_counter`: The mutation this whole module exists to kill: with the refusal
+    /// call site intact, an admitted (non-worker, granted, action-kind)
+    /// frame reaches the REAL stub and the counter DOES advance — the
+    /// positive control that (a)/(b) above are not vacuously green because
+    /// nothing in this harness can ever connect.
+    ///
+    /// `a_call_started_after_the_wall_never_reaches_the_provider`: A call started after the frame's wall is refused before it reaches the provider or the ledger;
+    /// the control above (`an_admitted_frame_reaches_the_stub_and_advances_the_counter`) shows the
+    /// same frame with the wall ahead connects.
+    ///
+    /// `a_worker_frame_refuses_before_any_budget_debit_or_send`: (c) refusal-before-counter: the D3 per-tree counter is untouched.
     #[test]
     fn worker_function_admitted_and_expired_wall_gating() {
         // Refused calls (worker, function, expired wall) make 0 connections, 0 egress debits, 0 counter ticks.
@@ -8027,6 +8088,13 @@ mod llm_call_site_tests {
         assert_eq!(listener.connections(), 1);
     }
 
+    /// `a_deliverys_llm_call_bills_the_trees_webhook_account`: A delivery's llm call bills the tree's webhook account for its egress, not the invoker's own label
+    /// (a delivery's invoker is `anonymous` or the verifying principal).
+    ///
+    /// `a_switched_frame_gates_the_egress_quota_on_the_invoker`: Billing wiring: `complete_inner` passes the frame's `invoker` (the real caller) as the
+    /// billed principal. Under a `runs_as=owner` frame (principal alice, invoker bob) with bob
+    /// already at the egress cap, the call is refused `quota` before any connection, even though
+    /// alice (the acting owner) is under the cap.
     #[test]
     fn webhook_account_and_switched_invoker_egress_billing() {
         // Delivery bills the tree's webhook account, not the anonymous invoker.
@@ -8157,6 +8225,11 @@ mod script_blob_read_tests {
         (format!("{TAG}memory-limit\u{1}{DETAIL}"), Vec::new())
     }
 
+    /// `one_byte_over_the_cap_is_refused_in_the_exact_form_without_a_blob_read`: One byte over: the exact refusal form on both reads, and NO blob read at all (the size
+    /// comes from `$blob-size`, so the over-cap bytes never leave the store).
+    ///
+    /// `a_missing_or_understated_blob_size_is_refused_by_the_real_length`: A missing or understated `$blob-size` cannot smuggle a large value past the check: the
+    /// real length is checked after the read, and the bytes are not handed back.
     #[test]
     fn script_cap_boundary_and_understated_size_enforcement() {
         assert_eq!(frame::SCRIPT_HEAP_BYTES, 24 * 1024 * 1024);
@@ -8194,18 +8267,29 @@ mod script_blob_read_tests {
         }
     }
 
+    /// `absent_non_binary_and_unreadable_stay_none_over_the_cap`: The refusal is no existence oracle: absent, non-binary and unreadable stay `none` at any
+    /// size, decided before the size is looked at.
+    ///
+    /// `without_the_object_grant_a_big_value_is_none_not_a_refusal`: No `object` grant: `none` at any size, never the refusal (which would confirm a value).
+    ///
+    /// `a_compiled_frame_reads_past_the_cap`: A compiled frame keeps the full `RESTACT_MAX_BLOB_BYTES` (8 MiB by default).
+    ///
+    /// `a_function_frame_may_read_and_gets_the_same_refusal`: A `function` frame may read (a pure read), at the cap, and gets the refusal over it.
     #[test]
     fn script_vs_compiled_grant_function_and_non_oracle_cases() {
         let (store, exec) = setup();
         // Non-binary, unreadable, and size-only objects stay None (no existence oracle).
+        // Non-binary: a JSON object.
         let mut json = BTreeMap::new();
         json.insert("name".to_string(), serde_json::Value::from("alice".to_string()));
         store.put_attrs("users/alice", &json).unwrap();
+        // Unreadable: alice-only read policy on a over-cap blob, with the size recorded.
         let mut seed = BTreeMap::new();
         seed.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
         seed.insert("$policy".to_string(), serde_json::Value::from(r#"{"read":["sub:alice"]}"#.to_string()));
         store.put_attrs("media/private", &seed).unwrap();
         put(&exec, "media/private", CAP + 1);
+        // An over-cap size recorded on an object with no blob at all.
         let mut sized = BTreeMap::new();
         sized.insert("$blob-size".to_string(), serde_json::Value::from((CAP + 1).to_string()));
         store.put_attrs("media/sizeonly", &sized).unwrap();
@@ -8239,6 +8323,13 @@ mod script_blob_read_tests {
         assert_eq!(st.get_bytes_at("media/over".into()).unwrap(), Some(refusal()));
     }
 
+    /// `a_content_type_with_a_control_character_is_refused_at_write`: The tag names a code a runner turns into an error; stored data must never be able to carry
+    /// it, so the one funnel for blob writes refuses a control character in a content type.
+    ///
+    /// `a_content_type_that_is_not_one_media_type_is_refused_at_write`: restact#673: the blob funnel enforces the data plane's single type/subtype rule, so an
+    /// embedder cannot store a type a list-reading filter or a browser would read as another
+    /// (a comma anywhere, even inside a parameter, is a second type). Same error kind as the
+    /// control-character refusal.
     #[test]
     fn blob_content_type_validation_at_write() {
         let (_s, exec) = setup();
@@ -8269,6 +8360,9 @@ mod script_blob_read_tests {
             }
             assert!(exec.object_get_blob_checked("media/bad", &alice).unwrap().is_none(), "{ct:?}: nothing stored");
         }
+        // Accepted: a plain type, a parameterised one, a structured suffix, and the empty type
+        // (which defaults to application/octet-stream).
+        // An ordinary parameterised type still stores.
         for (i, ct) in ["image/png", "image/svg+xml; charset=utf-8", "application/vnd.api+json", "Text/Plain;Charset=UTF-8", ""]
             .into_iter()
             .enumerate()
@@ -8321,6 +8415,8 @@ mod script_blob_read_tests {
         store.get_attrs(path).unwrap().str_of("$blob").expect("$blob ref").to_string()
     }
 
+    /// `absent_and_unreadable_stay_no_value_with_blob_faults_armed`: Only errors change: absent, unreadable and non-binary stay "no value" even with every
+    /// blob fault armed, and a refusal reaches no blob read (no existence oracle).
     #[test]
     fn blob_read_store_faults_and_dangling_refs() {
         let (store, exec) = setup();
@@ -8538,6 +8634,7 @@ mod frame_boundary_tests {
 
         let c = "verb-not-deployed\u{1}x".to_string();
         assert_eq!(code_of(&rewrite_not_deployed(InvokeError::Guest { code: c.clone(), message: "m".into() })), "not-found");
+        // The plain code is still rewritten in the Remote and Refused arms; others are untouched.
         let r = rewrite_not_deployed(InvokeError::Remote { status: 404, code: c.clone(), detail: "m".into(), over_limit: false });
         assert_eq!(code_of(&r), "not-found");
         assert!(matches!(r, InvokeError::Remote { status: 404, .. }));
@@ -8558,6 +8655,9 @@ mod frame_boundary_tests {
         gate_guest_codes(Err(InvokeError::Guest { code: code.into(), message: "m".into() }), &tree).expect_err("err")
     }
 
+    /// `a_script_frames_invalid_verb_response_is_attested_and_a_forgery_is_not`: A script frame's runner-minted `invalid-verb-response` is attested like `cpu-budget`; unrecorded,
+    /// it is a forgery answered `invalid-input`. The compiled-frame half is the `source_sha256` guard at
+    /// the call site, pinned by the Wasm leg of `attested-codes-test.sh`.
     #[test]
     fn attested_host_codes_tree_scopes_and_runner_refusals() {
         // Unminted host codes (including `internal`) become invalid-input naming the forged code.
@@ -8617,6 +8717,7 @@ mod frame_boundary_tests {
         }
 
         // Forged suffixes never match reserved delegation codes.
+        // Through the boundary a forged suffix is invalid-input, so the exact-match gate is moot.
         for c in ["delegation-bound\u{1}x", "verb-unlinkable\u{1}x"] {
             let e = guest_error(c.to_string(), "m".into());
             let out = gate_guest_codes(Err(e), &Arc::new(Mutex::new(TreeRefusals::default())));
@@ -8630,6 +8731,7 @@ mod tree_deadline_unit_tests {
     use super::TreeDeadline;
     use std::time::Duration;
 
+    /// `an_overflowing_wall_is_no_deadline_and_does_not_panic`: restact#1216: a wall too large to add to an `Instant` means no tree deadline, not a panic.
     #[test]
     fn tree_deadline_start_stickiness_and_overflow_safety() {
         let d = TreeDeadline::new(Duration::from_secs(5));
@@ -8639,6 +8741,7 @@ mod tree_deadline_unit_tests {
         assert!(d.at.get().is_some(), "get() starts the clock");
         assert_eq!(d.get(), first, "a later get() returns the same instant");
 
+        // The largest wall a verb can declare; whether it overflows depends on the platform's `Instant`.
         let d = TreeDeadline::new(Duration::from_millis(u64::MAX));
         let _ = d.get();
         assert!(!d.passed(), "a huge wall has not passed");

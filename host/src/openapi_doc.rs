@@ -512,6 +512,8 @@ mod tests {
         assert_eq!(doc["openapi"], "3.1.0");
         assert!(doc["info"]["title"].is_string());
         assert!(doc["info"]["version"].is_string());
+        // info.x-restact carries the shared serviceConfig, so it advertises the
+        // OpenAPI location + feature token exactly as discovery does.
         assert_eq!(doc["info"]["x-restact"]["openapi"], "/openapi.json");
         assert!(doc["paths"].is_object());
 
@@ -524,11 +526,15 @@ mod tests {
 
     #[test]
     fn verb_operation_metadata_and_path_params() {
+        // A synthetic redacted descriptor stands in for `verb_descriptor_redacted`
+        // (which is exercised end-to-end in http_tests with a real component).
         let descriptor = serde_json::json!({ "name": "summarize", "kind": "function" });
         let op = verb_operation("get", "docs/1:summarize", VerbKind::Function, descriptor.clone(), &[]);
         assert_eq!(op["operationId"], "get_docs_1_summarize");
         assert_eq!(op["x-restact-verb"], descriptor);
+        // Permissive request/response schemas (ADR-0054).
         assert_eq!(op["responses"]["200"]["content"]["application/json"]["schema"]["type"], "object");
+        // No path params declared for this route → no `parameters` key at all.
         assert!(op.get("parameters").is_none());
 
         let action = verb_operation("post", ":bulkImport", VerbKind::Action, serde_json::json!({}), &[]);
@@ -625,8 +631,10 @@ mod tests {
             );
             let merged = merge_openapi_base(&base, serde_json::json!({}), &generated);
             let op = &merged["paths"]["/v1/api:wc"]["get"];
+            // The operator's own fields survive…
             assert_eq!(op["operationId"], "operatorsWordCount");
             assert_eq!(op["responses"]["200"]["description"], "operator's own");
+            // …but the descriptor is refreshed to the live one.
             assert_eq!(op["x-restact-verb"]["kind"], "function");
         }
 
@@ -673,6 +681,9 @@ mod tests {
 
         // Leaves undeployed documented routes untouched.
         {
+            // The base documents a route for a verb that isn't (or isn't currently)
+            // deployed: no matching entry in `generated_paths` at all. It must survive
+            // the merge byte-for-byte, hand-written x-restact-verb included.
             let base = serde_json::json!({
                 "openapi": "3.1.0",
                 "info": {},
@@ -696,6 +707,8 @@ mod tests {
 
         // Panic-free over a non-object base.
         {
+            // A malformed base that somehow made it past load_openapi_base (defensive
+            // only — the merge itself must never panic).
             let base = serde_json::json!("not an object");
             let mut generated = serde_json::Map::new();
             generated.insert("/v1/api:run".to_string(), serde_json::json!({ "post": {} }));
@@ -728,6 +741,7 @@ mod tests {
             ("bad.yaml", "openapi: 3.1.0\ninfo: [unterminated\n"),
         ] {
             let path = dir.path().join(filename);
+            // Mismatched indentation / an unterminated flow mapping — invalid YAML.
             std::fs::write(&path, bad_content).unwrap();
             let err = load_openapi_base(path.to_str().unwrap()).unwrap_err();
             assert!(err.to_string().contains(path.to_str().unwrap()), "bad syntax {filename}");
@@ -768,6 +782,12 @@ mod tests {
     }
 
     /// YAML 1.2 semantics: merge keys, duplicate key refusal, plain string yes/no/on/off, octal/leading-zero ints.
+    ///
+    /// `yaml_merge_keys_merge_and_duplicate_keys_error`: `<<` merge keys expand, and a duplicate key is a startup error rather than last-wins.
+    ///
+    /// `yaml_12_yes_no_on_off_stay_strings`: yes/no/on/off are plain strings, not booleans.
+    ///
+    /// `yaml_12_octal_and_leading_zero_integers`: YAML 1.2: `0o17` is octal 15; a leading-zero `017` is decimal 17 (not octal 15).
     #[test]
     fn yaml_12_semantics_merge_keys_scalars_and_numbers() {
         let v = yaml_value("base: &b {x: 1, y: 2}\nderived:\n  <<: *b\n  y: 3\n");
@@ -782,6 +802,8 @@ mod tests {
 
         let v = yaml_value("a: 0o17\nb: 017\n");
         assert_eq!(v["a"], serde_json::json!(15));
+        // the parser reads a leading-zero decimal through the YAML 1.2 float rule, so it
+        // arrives as 17.0. The value is what is pinned, not the int/float type.
         assert!(v["b"].is_number());
         assert_eq!(v["b"].as_f64(), Some(17.0));
     }
@@ -819,6 +841,7 @@ mod tests {
             format!("{}1{}\n", "[".repeat(depth), "]".repeat(depth))
         }
 
+        // yaml_load(text) is the production entry this module pins; see each crate's wrapper.
         #[test]
         fn depth_and_alias_limits() {
             yaml_load(&nested_block(32)).expect("32 levels of block nesting must parse");
@@ -827,9 +850,11 @@ mod tests {
             assert!(yaml_load(&nested_flow(500)).is_err(), "500 flow levels must be refused");
 
             yaml_load("base: &b {x: 1}\nuse: *b\nother: *b\n").expect("a few aliases are fine");
+            // One anchor, thousands of aliases of it: the alias/anchor ratio guard (10x past 100 aliases).
             let aliases = vec!["*a"; 2_000].join(",");
             let ratio = format!("x: &a 1\ny: [{aliases}]\n");
             assert!(yaml_load(&ratio).is_err(), "2000 aliases of one anchor must be refused");
+            // Classic nested expansion (each level references the previous ten times).
             let mut lol = String::from("l0: &l0 [a,a,a,a,a,a,a,a,a,a]\n");
             for i in 1..9 {
                 let p = i - 1;

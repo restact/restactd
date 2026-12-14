@@ -609,24 +609,29 @@ async fn http_deploy_of_a_missing_function_answers_403_disallowed_import_with_th
 
 #[test]
 fn link_at_deploy_unit_and_runner_registration_cases() {
-    the_refusal_names_the_import_the_linker_rejected_not_an_earlier_one();
-    deploy_refuses_a_component_that_does_not_link_and_stores_and_indexes_nothing();
-    deploy_refuses_a_component_without_the_world_export_and_stores_and_indexes_nothing();
-    deploy_accepts_well_formed_components_of_every_world();
-    runner_registration_refuses_a_component_that_does_not_link();
-    runner_registration_refuses_a_component_without_the_world_export();
-    runner_registration_still_accepts_the_real_js_runner();
-    host_interfaces_match_the_wit_package();
-    a_missing_function_is_named_with_its_import_and_the_first_one_declared_wins();
+    crate::tests::test_support::run_cases!(
+        the_refusal_names_the_import_the_linker_rejected_not_an_earlier_one,
+        deploy_refuses_a_component_that_does_not_link_and_stores_and_indexes_nothing,
+        deploy_refuses_a_component_without_the_world_export_and_stores_and_indexes_nothing,
+        deploy_accepts_well_formed_components_of_every_world,
+        runner_registration_refuses_a_component_that_does_not_link,
+        runner_registration_refuses_a_component_without_the_world_export,
+        runner_registration_still_accepts_the_real_js_runner,
+        host_interfaces_match_the_wit_package,
+        a_missing_function_is_named_with_its_import_and_the_first_one_declared_wins,
+    );
 }
 
-#[tokio::test]
-async fn link_at_deploy_http_deploy_and_code_replace_cases() {
-    http_deploy_refuses_a_component_that_does_not_link_with_disallowed_import().await;
-    http_deploy_refuses_a_component_without_the_world_export_with_invalid_component().await;
-    http_code_replace_refuses_a_component_that_does_not_link_and_keeps_the_deployed_code().await;
-    http_deploy_refusal_of_a_hostile_import_name_is_clean_text().await;
-    http_code_replace_refusal_of_a_hostile_import_name_is_clean_text().await;
-    http_deploy_still_accepts_well_formed_components_of_every_world().await;
-    http_deploy_of_a_missing_function_answers_403_disallowed_import_with_the_function_form().await;
+#[test]
+fn link_at_deploy_http_deploy_and_code_replace_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        http_deploy_refuses_a_component_that_does_not_link_with_disallowed_import,
+        http_deploy_refuses_a_component_without_the_world_export_with_invalid_component,
+        http_code_replace_refuses_a_component_that_does_not_link_and_keeps_the_deployed_code,
+        http_deploy_refusal_of_a_hostile_import_name_is_clean_text,
+        http_code_replace_refusal_of_a_hostile_import_name_is_clean_text,
+        http_deploy_still_accepts_well_formed_components_of_every_world,
+        http_deploy_of_a_missing_function_answers_403_disallowed_import_with_the_function_form,
+    );
 }

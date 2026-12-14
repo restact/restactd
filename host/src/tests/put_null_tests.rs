@@ -284,12 +284,15 @@ async fn pn_an_all_null_put_on_a_free_path_creates_an_empty_owned_object() {
     }
 }
 
-#[tokio::test]
-async fn scenario_group_01_pn_discovery_advertises_put() {
-    pn_discovery_advertises_put_null_removes().await;
-    pn_null_removes_the_property_and_the_other_members_are_set().await;
-    pn_null_for_an_absent_property_behaves_as_an_empty_put().await;
-    pn_an_all_null_put_on_a_free_path_creates_an_empty_owned_object().await;
+#[test]
+fn pn_discovery_advertises_removes_absent_null_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        pn_discovery_advertises_put_null_removes,
+        pn_null_removes_the_property_and_the_other_members_are_set,
+        pn_null_for_an_absent_property_behaves_as_an_empty_put,
+        pn_an_all_null_put_on_a_free_path_creates_an_empty_owned_object,
+    );
 }
 
 async fn pn_removing_the_last_data_member_leaves_the_object_readable() {
@@ -368,12 +371,15 @@ async fn pn_a_refused_removal_refuses_the_whole_put() {
     }
 }
 
-#[tokio::test]
-async fn scenario_group_02_pn_removing_the_last() {
-    pn_removing_the_last_data_member_leaves_the_object_readable().await;
-    pn_an_effective_removal_changes_the_etag().await;
-    pn_a_caller_without_write_cannot_remove().await;
-    pn_a_refused_removal_refuses_the_whole_put().await;
+#[test]
+fn pn_removing_last_effective_caller_refused_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        pn_removing_the_last_data_member_leaves_the_object_readable,
+        pn_an_effective_removal_changes_the_etag,
+        pn_a_caller_without_write_cannot_remove,
+        pn_a_refused_removal_refuses_the_whole_put,
+    );
 }
 
 async fn pn_a_shared_scope_property_cannot_be_removed_through_the_data_plane() {
@@ -471,12 +477,15 @@ async fn pn_a_non_reader_null_put_is_answered_as_at_a_free_path() {
     }
 }
 
-#[tokio::test]
-async fn scenario_group_03_pn_a_shared_scope() {
-    pn_a_shared_scope_property_cannot_be_removed_through_the_data_plane().await;
-    pn_a_set_final_property_cannot_be_removed_and_an_unset_one_is_a_no_op().await;
-    pn_owner_and_other_dollar_names_cannot_be_nulled().await;
-    pn_a_non_reader_null_put_is_answered_as_at_a_free_path().await;
+#[test]
+fn pn_a_shared_final_other_reader_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        pn_a_shared_scope_property_cannot_be_removed_through_the_data_plane,
+        pn_a_set_final_property_cannot_be_removed_and_an_unset_one_is_a_no_op,
+        pn_owner_and_other_dollar_names_cannot_be_nulled,
+        pn_a_non_reader_null_put_is_answered_as_at_a_free_path,
+    );
 }
 
 /// A non-reader's `$policy: null` on an owner-only object is answered 404 (the A3 free-path
@@ -553,12 +562,15 @@ async fn pn_policy_null_on_a_top_level_anchor_under_governed_creation_is_refused
     }
 }
 
-#[tokio::test]
-async fn scenario_group_04_pn_a_non_reader() {
-    pn_a_non_reader_policy_null_on_an_owner_only_object_is_404_and_changes_nothing().await;
-    pn_policy_null_on_a_governed_descendant_is_refused_beside_a_write_bob_may_make().await;
-    pn_a_declared_write_acl_refuses_a_removal_at_a_free_path().await;
-    pn_policy_null_on_a_top_level_anchor_under_governed_creation_is_refused().await;
+#[test]
+fn pn_a_reader_null_declared_level_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        pn_a_non_reader_policy_null_on_an_owner_only_object_is_404_and_changes_nothing,
+        pn_policy_null_on_a_governed_descendant_is_refused_beside_a_write_bob_may_make,
+        pn_a_declared_write_acl_refuses_a_removal_at_a_free_path,
+        pn_policy_null_on_a_top_level_anchor_under_governed_creation_is_refused,
+    );
 }
 
 /// The ADR's motivating case: removing an `inherit` property through the data plane makes the
@@ -648,12 +660,15 @@ async fn pn_policy_null_on_a_governed_descendant_needs_the_anchor_owner() {
     }
 }
 
-#[tokio::test]
-async fn scenario_group_05_pn_removing_an_inherit() {
-    pn_removing_an_inherit_property_falls_back_to_the_ancestor_then_the_default().await;
-    pn_policy_null_removes_an_ungoverned_policy_and_the_default_applies().await;
-    pn_policy_null_needs_the_authority_a_rewrite_needs().await;
-    pn_policy_null_on_a_governed_descendant_needs_the_anchor_owner().await;
+#[test]
+fn pn_removing_inherit_null_needs_governed_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        pn_removing_an_inherit_property_falls_back_to_the_ancestor_then_the_default,
+        pn_policy_null_removes_an_ungoverned_policy_and_the_default_applies,
+        pn_policy_null_needs_the_authority_a_rewrite_needs,
+        pn_policy_null_on_a_governed_descendant_needs_the_anchor_owner,
+    );
 }
 
 /// A marked anchor's own policy: its own owner removes it, a mere writer may not, and the
@@ -723,11 +738,14 @@ async fn pn_policy_null_alone_at_a_free_path_creates_an_empty_owned_object() {
     }
 }
 
-#[tokio::test]
-async fn scenario_group_06_pn_policy_null_on() {
-    pn_policy_null_on_a_marked_anchor_needs_its_owner_and_ungoverns_descendants().await;
-    pn_policy_null_where_governed_creation_needs_a_policy_is_refused().await;
-    pn_policy_null_alone_at_a_free_path_creates_an_empty_owned_object().await;
+#[test]
+fn pn_policy_null_marked_where_alone_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        pn_policy_null_on_a_marked_anchor_needs_its_owner_and_ungoverns_descendants,
+        pn_policy_null_where_governed_creation_needs_a_policy_is_refused,
+        pn_policy_null_alone_at_a_free_path_creates_an_empty_owned_object,
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -806,11 +824,14 @@ async fn pn_a_no_op_removal_put_is_recorded_as_an_empty_put_and_a_refused_one_is
     }
 }
 
-#[tokio::test]
-async fn scenario_group_07_pn_a_mixed_put() {
-    pn_a_mixed_put_is_one_stamp_one_event_one_hook().await;
-    pn_an_effective_removal_fires_on_change_only().await;
-    pn_a_no_op_removal_put_is_recorded_as_an_empty_put_and_a_refused_one_is_not().await;
+#[test]
+fn pn_a_mixed_effective_removal_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        pn_a_mixed_put_is_one_stamp_one_event_one_hook,
+        pn_an_effective_removal_fires_on_change_only,
+        pn_a_no_op_removal_put_is_recorded_as_an_empty_put_and_a_refused_one_is_not,
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -890,11 +911,14 @@ async fn pn_a_put_setting_secret_refs_and_nulling_secret_ref_is_one_write() {
     }
 }
 
-#[tokio::test]
-async fn scenario_group_08_pn_a_removal_is() {
-    pn_a_removal_is_seen_by_a_second_state_sharing_one_store().await;
-    pn_a_removal_survives_a_restart_on_the_filesystem_store().await;
-    pn_a_put_setting_secret_refs_and_nulling_secret_ref_is_one_write().await;
+#[test]
+fn pn_a_removal_survives_setting_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        pn_a_removal_is_seen_by_a_second_state_sharing_one_store,
+        pn_a_removal_survives_a_restart_on_the_filesystem_store,
+        pn_a_put_setting_secret_refs_and_nulling_secret_ref_is_one_write,
+    );
 }
 
 /// D2 atomicity, the refusal shape: whichever member is refused (bad type, authority, `final`,
@@ -978,9 +1002,12 @@ async fn pn_a_bounded_credential_gets_the_same_answer_at_a_free_path_and_an_exis
     }
 }
 
-#[tokio::test]
-async fn scenario_group_09_pn_one_refused_member() {
-    pn_one_refused_member_leaves_every_other_member_untouched().await;
-    pn_null_on_a_top_level_member_removes_it().await;
-    pn_a_bounded_credential_gets_the_same_answer_at_a_free_path_and_an_existing_object().await;
+#[test]
+fn pn_one_refused_level_bounded_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        pn_one_refused_member_leaves_every_other_member_untouched,
+        pn_null_on_a_top_level_member_removes_it,
+        pn_a_bounded_credential_gets_the_same_answer_at_a_free_path_and_an_existing_object,
+    );
 }

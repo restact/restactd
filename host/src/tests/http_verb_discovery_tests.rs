@@ -522,33 +522,39 @@ async fn a_redirect_response_declares_a_location_header() {
 
 #[test]
 fn http_verb_world_and_interface_reporting_cases() {
-    an_http_component_reports_the_http_handler_world_that_extends_its_base();
-    an_http_component_with_no_extending_world_reports_its_base_world_unchanged();
-    a_component_importing_request_and_response_lists_each_once();
-    an_http_verb_lists_request_and_response_even_when_the_component_imports_neither();
-    an_http_script_verb_reports_the_world_its_grants_select();
-    a_verb_that_is_not_an_http_verb_keeps_its_world_and_lists_neither_interface();
+    crate::tests::test_support::run_cases!(
+        an_http_component_reports_the_http_handler_world_that_extends_its_base,
+        an_http_component_with_no_extending_world_reports_its_base_world_unchanged,
+        a_component_importing_request_and_response_lists_each_once,
+        an_http_verb_lists_request_and_response_even_when_the_component_imports_neither,
+        an_http_script_verb_reports_the_world_its_grants_select,
+        a_verb_that_is_not_an_http_verb_keeps_its_world_and_lists_neither_interface,
+    );
 }
 
 #[test]
 fn http_verb_descriptor_and_ceiling_schema_cases() {
-    the_descriptor_carries_the_declaration_with_the_produces_type_first();
-    a_verify_gated_descriptor_names_the_scheme_and_nothing_else_of_the_gate();
-    a_descriptor_with_no_declared_fields_still_carries_the_required_members();
-    an_http_verb_descriptor_satisfies_the_x_restact_schema();
-    the_ceiling_is_advertised_sorted_and_only_when_the_switch_is_on();
-    the_advertised_ceiling_never_lists_a_denied_name();
-    the_advertised_ceiling_never_lists_a_header_the_server_reads_identity_from();
-    service_http_verbs_satisfies_the_x_restact_schema();
+    crate::tests::test_support::run_cases!(
+        the_descriptor_carries_the_declaration_with_the_produces_type_first,
+        a_verify_gated_descriptor_names_the_scheme_and_nothing_else_of_the_gate,
+        a_descriptor_with_no_declared_fields_still_carries_the_required_members,
+        an_http_verb_descriptor_satisfies_the_x_restact_schema,
+        the_ceiling_is_advertised_sorted_and_only_when_the_switch_is_on,
+        the_advertised_ceiling_never_lists_a_denied_name,
+        the_advertised_ceiling_never_lists_a_header_the_server_reads_identity_from,
+        service_http_verbs_satisfies_the_x_restact_schema,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn http_verb_openapi_redirects_and_parameters_cases() {
-    a_same_origin_function_lists_302_and_a_function_without_a_grant_does_not().await;
-    an_action_with_a_redirect_grant_lists_303_not_302().await;
-    declared_request_headers_are_header_parameters_and_undeclared_ones_are_not().await;
-    a_verb_that_is_not_an_http_verb_keeps_its_operation_unchanged().await;
-    an_accessor_operation_lists_only_the_statuses_its_name_admits().await;
-    accept_and_content_type_are_not_header_parameters().await;
-    a_redirect_response_declares_a_location_header().await;
+    crate::tests::test_support::run_async_cases!(
+        a_same_origin_function_lists_302_and_a_function_without_a_grant_does_not,
+        an_action_with_a_redirect_grant_lists_303_not_302,
+        declared_request_headers_are_header_parameters_and_undeclared_ones_are_not,
+        a_verb_that_is_not_an_http_verb_keeps_its_operation_unchanged,
+        an_accessor_operation_lists_only_the_statuses_its_name_admits,
+        accept_and_content_type_are_not_header_parameters,
+        a_redirect_response_declares_a_location_header,
+    );
 }

@@ -142,7 +142,7 @@ impl WasmtimeExecutor {
         wasi_limits: WasiLimits,
         loaded_bound: u64,
     ) -> Result<Self> {
-        Self::build(store, coordinator, quotas, role, compile_cache, page_token_key, identity, wasi_limits, loaded_bound, false, false, false)
+        Self::build(store, coordinator, quotas, role, compile_cache, page_token_key, identity, wasi_limits, loaded_bound, Self::default_engine)
     }
 
     /// Tests only: [`new`](Self::new) over an engine whose pooling allocator holds exactly one
@@ -156,7 +156,7 @@ impl WasmtimeExecutor {
         let quotas = Arc::new(Quotas::from_env());
         let key = crate::page_token::server_key(store.as_ref())?;
         let identity = crate::identity::IdentityConfig::for_store(store.as_ref())?;
-        Self::build(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, identity, WasiLimits::default(), component_charge::default_bound(), true, false, true)
+        Self::build(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, identity, WasiLimits::default(), component_charge::default_bound(), Self::single_slot_engine)
     }
 
     /// Tests only: [`new`](Self::new) over an engine on the on-demand allocator, the fallback the
@@ -167,7 +167,7 @@ impl WasmtimeExecutor {
         let quotas = Arc::new(Quotas::from_env());
         let key = crate::page_token::server_key(store.as_ref())?;
         let identity = crate::identity::IdentityConfig::for_store(store.as_ref())?;
-        Self::build(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, identity, WasiLimits::default(), component_charge::default_bound(), false, true, true)
+        Self::build(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, identity, WasiLimits::default(), component_charge::default_bound(), Self::on_demand_engine)
     }
 
     /// Tests only: [`new`](Self::new) with a dedicated engine (bypassing the shared test engine) so
@@ -178,38 +178,114 @@ impl WasmtimeExecutor {
         let quotas = Arc::new(Quotas::from_env());
         let key = crate::page_token::server_key(store.as_ref())?;
         let identity = crate::identity::IdentityConfig::for_store(store.as_ref())?;
-        Self::build(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, identity, WasiLimits::default(), component_charge::default_bound(), false, false, true)
+        Self::build(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, identity, WasiLimits::default(), component_charge::default_bound(), Self::production_engine)
     }
 
+    /// The engine the executor serves on: a fresh one built from the production pool, except that the unit
+    /// tests share one process-wide engine whenever they ask for the stock limits.
+    #[cfg(not(test))]
+    fn default_engine(wasi_limits: &WasiLimits) -> Result<(Engine, Arc<Linker<HostState>>)> {
+        Self::production_engine(wasi_limits)
+    }
+
+    #[cfg(test)]
+    fn default_engine(wasi_limits: &WasiLimits) -> Result<(Engine, Arc<Linker<HostState>>)> {
+        if wasi_limits.table_elements == WasiLimits::default().table_elements && max_verb_memory_bytes() == DEFAULT_MAX_VERB_MEMORY_BYTES {
+            Self::test_shared_engine()
+        } else {
+            Self::production_engine(wasi_limits)
+        }
+    }
+
+    /// An engine over `pool`, or over the on-demand allocator when `pool` is `None`.
+    fn new_engine(pool: Option<PoolingAllocationConfig>) -> Result<Engine> {
+        let mut config = engine_config();
+        // The compiled-component cache is the host's own (ADR-0119): wasmtime's cache is
+        // never configured, so no per-user wasmtime configuration file can feed this engine
+        // native code. `compile_cache` in `build` seals and verifies every entry.
+        config.allocation_strategy(match pool {
+            Some(pool) => InstanceAllocationStrategy::Pooling(pool),
+            None => InstanceAllocationStrategy::OnDemand,
+        });
+        Ok(Engine::new(&config)?)
+    }
+
+    /// Starts the epoch ticker for `engine` and builds the component linker ONCE (wasi + host + compose +
+    /// object), reused for every per-component `InstancePre`.
+    fn start_engine(engine: Engine) -> Result<(Engine, Arc<Linker<HostState>>)> {
+        // Weak, so dropping the executor frees the engine and its pool reservation, and the
+        // ticker ends (restact#828).
+        let weak = engine.weak();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_millis(EPOCH_TICK_MS));
+            let Some(engine) = weak.upgrade() else { break };
+            engine.increment_epoch();
+        });
+        let linker = Arc::new(build_linker(&engine)?);
+        Ok((engine, linker))
+    }
+
+    /// The serving engine. In-process runtime hardening (E-4, ADR-0018): cross-tenant address-space
+    /// isolation (OS process / microVM) is a deferred Executor backend; the pooling allocator bounds blast
+    /// radius and resource exhaustion in-process, and falls back to on-demand if the pool can't initialize.
+    fn production_engine(wasi_limits: &WasiLimits) -> Result<(Engine, Arc<Linker<HostState>>)> {
+        let pool = pooling_config(wasi_limits.table_elements, max_verb_memory_bytes());
+        let engine = match Self::new_engine(Some(pool)) {
+            Ok(e) => e,
+            Err(e) => {
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_WASM,
+                    "warning: pooling allocator unavailable ({e}); using on-demand"
+                );
+                Self::new_engine(None)?
+            }
+        };
+        Self::start_engine(engine)
+    }
+
+    /// Tests only: an engine whose pool holds exactly one component instance and one memory in total.
+    #[cfg(test)]
+    fn single_slot_engine(wasi_limits: &WasiLimits) -> Result<(Engine, Arc<Linker<HostState>>)> {
+        let mut pool = pooling_config(wasi_limits.table_elements, max_verb_memory_bytes());
+        pool.total_component_instances(1);
+        // The memory pool is sharded per thread, so one component slot alone does not
+        // force a shared memory slot; one memory in total does.
+        pool.total_memories(1);
+        let engine = Self::new_engine(Some(pool)).map_err(|e| anyhow::anyhow!("single-slot pooling allocator unavailable: {e}"))?;
+        Self::start_engine(engine)
+    }
+
+    /// Tests only: an engine on the on-demand allocator.
+    #[cfg(test)]
+    fn on_demand_engine(_wasi_limits: &WasiLimits) -> Result<(Engine, Arc<Linker<HostState>>)> {
+        Self::start_engine(Self::new_engine(None)?)
+    }
+
+    /// Tests only: the one engine every stock-limit test executor in the process shares, so the pool is
+    /// reserved and the linker built once. Built from [`pooling_config`] like the serving engine, with
+    /// the slot counts scaled up: each test used to own a full pool, and the tests now run side by side
+    /// on one, so the pool is sized for `threads` concurrent tests at `SLOTS_PER_TEST_THREAD` times the
+    /// production pool's share of a single caller instead of for one host. A test that asserts on the
+    /// pool's limits or on slot reuse builds its own engine ([`single_slot_engine`], `new_fresh_engine`)
+    /// and is unaffected by its siblings.
     #[cfg(test)]
     fn test_shared_engine() -> Result<(Engine, Arc<Linker<HostState>>)> {
         type SharedEngine = std::result::Result<(Engine, Arc<Linker<HostState>>), String>;
         static SHARED: std::sync::OnceLock<SharedEngine> = std::sync::OnceLock::new();
         let res = SHARED.get_or_init(|| {
-            let mut config = engine_config();
-            let mut pool = PoolingAllocationConfig::default();
-            pool.total_component_instances(1000);
-            pool.total_core_instances(1000);
-            pool.total_memories(256);
-            pool.total_tables(256);
-            pool.table_elements(WasiLimits::default().table_elements);
-            pool.max_memory_size(DEFAULT_MAX_VERB_MEMORY_BYTES);
-            config.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
-            let engine = match Engine::new(&config) {
+            let from_env = std::env::var("RUST_TEST_THREADS").ok().and_then(|v| v.parse::<usize>().ok());
+            let threads = from_env.max(std::thread::available_parallelism().ok().map(|n| n.get())).unwrap_or(8).max(8);
+            let scale = (threads.div_ceil(8) * SLOTS_PER_TEST_THREAD).clamp(1, 64) as u32;
+            let mut pool = pooling_config(WasiLimits::default().table_elements, DEFAULT_MAX_VERB_MEMORY_BYTES);
+            pool.total_component_instances(POOL_COMPONENT_INSTANCES * scale);
+            pool.total_core_instances(POOL_CORE_INSTANCES * scale);
+            pool.total_memories(POOL_MEMORIES * scale);
+            pool.total_tables(POOL_TABLES * scale);
+            let engine = match Self::new_engine(Some(pool)) {
                 Ok(e) => e,
-                Err(_) => {
-                    config.allocation_strategy(InstanceAllocationStrategy::OnDemand);
-                    Engine::new(&config).map_err(|e| e.to_string())?
-                }
+                Err(_) => Self::new_engine(None).map_err(|e| e.to_string())?,
             };
-            let weak = engine.weak();
-            std::thread::spawn(move || loop {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-                let Some(e) = weak.upgrade() else { break };
-                e.increment_epoch();
-            });
-            let linker = Arc::new(build_linker(&engine).map_err(|e| e.to_string())?);
-            Ok((engine, linker))
+            Self::start_engine(engine).map_err(|e| e.to_string())
         });
         match res {
             Ok((e, l)) => Ok((e.clone(), Arc::clone(l))),
@@ -217,6 +293,7 @@ impl WasmtimeExecutor {
         }
     }
 
+    /// Builds the executor. `make_engine` supplies the engine and linker once the `engine_init` phase has begun.
     #[allow(clippy::too_many_arguments)]
     fn build(
         store: Arc<dyn VerbStore>,
@@ -228,100 +305,11 @@ impl WasmtimeExecutor {
         identity: crate::identity::IdentityConfig,
         wasi_limits: WasiLimits,
         loaded_bound: u64,
-        #[cfg_attr(not(test), allow(unused_variables))] single_slot: bool,
-        #[cfg_attr(not(test), allow(unused_variables))] on_demand: bool,
-        #[cfg_attr(not(test), allow(unused_variables))] fresh_engine: bool,
+        make_engine: impl FnOnce(&WasiLimits) -> Result<(Engine, Arc<Linker<HostState>>)>,
     ) -> Result<Self> {
         let engine_init = matches!(role, StoreRole::Worker | StoreRole::IsolationWorker).then(|| crate::phase_timing::worker("engine_init"));
-        let tick_ms = 10;
-        let max_mem = max_verb_memory_bytes();
-        #[cfg(test)]
-        let reuse_shared = !fresh_engine
-            && !single_slot
-            && !on_demand
-            && wasi_limits.table_elements == WasiLimits::default().table_elements
-            && max_mem == DEFAULT_MAX_VERB_MEMORY_BYTES;
-        #[cfg(not(test))]
-        let reuse_shared = false;
-
-        let (engine, linker) = if reuse_shared {
-            #[cfg(test)]
-            {
-                Self::test_shared_engine()?
-            }
-            #[cfg(not(test))]
-            {
-                unreachable!()
-            }
-        } else {
-            let mut config = engine_config();
-            // The compiled-component cache is the host's own (ADR-0119): wasmtime's cache is
-            // never configured, so no per-user wasmtime configuration file can feed this engine
-            // native code. `compile_cache` below seals and verifies every entry.
-            // In-process runtime hardening (E-4, ADR-0018). Cross-tenant
-            // address-space isolation (OS process / microVM) is a deferred Executor
-            // backend; this bounds blast radius and resource exhaustion in-process.
-            // Pooling allocator: pre-reserved, bounded instance/memory pools with
-            // guard regions — DoS resistance + deterministic memory. Generous,
-            // tunable limits; falls back to on-demand if the pool can't initialize.
-            let mut pool = PoolingAllocationConfig::default();
-            pool.total_component_instances(1000);
-            pool.total_core_instances(1000);
-            pool.total_memories(256);
-            pool.total_tables(256);
-            // MOD-D2: the pool bounds each slot's elements per table; the ResourceLimiter
-            // caps dynamic growth at the same table-element cap.
-            pool.table_elements(wasi_limits.table_elements);
-            #[cfg(test)]
-            if single_slot {
-                pool.total_component_instances(1);
-                // The memory pool is sharded per thread, so one component slot alone does not
-                // force a shared memory slot; one memory in total does.
-                pool.total_memories(1);
-            }
-            // Per-slot memory reservation = the per-verb memory CEILING (the same
-            // value the management plane clamps `?mem_mb=` to), so every grant the
-            // upload plane can hand out is one the pool can actually back. A slot
-            // below the ceiling let a guest's allocation trap INSIDE its granted
-            // budget (an unaccountable 500 instead of a working verb). Reservation
-            // is virtual address space, not resident memory; an over-large ceiling
-            // that the pool can't reserve falls back to on-demand below.
-            pool.max_memory_size(max_mem);
-            config.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
-            #[cfg(test)]
-            if on_demand {
-                config.allocation_strategy(InstanceAllocationStrategy::OnDemand);
-            }
-            let engine = match Engine::new(&config) {
-                Ok(e) => e,
-                #[cfg(test)]
-                Err(e) if single_slot => return Err(anyhow::anyhow!("single-slot pooling allocator unavailable: {e}")),
-                Err(e) => {
-                    tracing::warn!(
-                        target: crate::telemetry::facade::TARGET_WASM,
-                        "warning: pooling allocator unavailable ({e}); using on-demand"
-                    );
-                    config.allocation_strategy(InstanceAllocationStrategy::OnDemand);
-                    Engine::new(&config)?
-                }
-            };
-
-            {
-                // Weak, so dropping the executor frees the engine and its pool reservation, and the
-                // ticker ends (restact#828).
-                let engine = engine.weak();
-                std::thread::spawn(move || loop {
-                    std::thread::sleep(std::time::Duration::from_millis(tick_ms));
-                    let Some(engine) = engine.upgrade() else { break };
-                    engine.increment_epoch();
-                });
-            }
-
-            // Build the component linker ONCE (wasi + host + compose + object),
-            // reused for every per-component InstancePre.
-            let linker = Arc::new(build_linker(&engine)?);
-            (engine, linker)
-        };
+        let tick_ms = EPOCH_TICK_MS;
+        let (engine, linker) = make_engine(&wasi_limits)?;
         let compile_cache = compile_cache.map(|c| Arc::new(crate::compile_cache::CompileCache::for_engine(c, &engine)));
         drop(engine_init);
         let ctx = ExecCtx {
@@ -1300,6 +1288,39 @@ impl BlobMemo {
     pub(super) fn remember(&mut self, sha: &str, verdict: BlobVerdict) {
         self.0.insert(sha.to_string(), verdict);
     }
+}
+
+/// Epoch tick of the engine's ticker thread.
+const EPOCH_TICK_MS: u64 = 10;
+
+const POOL_COMPONENT_INSTANCES: u32 = 1000;
+const POOL_CORE_INSTANCES: u32 = 1000;
+const POOL_MEMORIES: u32 = 256;
+const POOL_TABLES: u32 = 256;
+/// How many production pools' worth of slots the tests' shared engine reserves per 8 test threads.
+#[cfg(test)]
+const SLOTS_PER_TEST_THREAD: usize = 2;
+
+/// The pooling allocator's limits: pre-reserved, bounded instance and memory pools with guard regions, for
+/// DoS resistance and deterministic memory. One definition for the serving engine and the tests' shared one.
+fn pooling_config(table_elements: usize, max_memory: usize) -> PoolingAllocationConfig {
+    let mut pool = PoolingAllocationConfig::default();
+    pool.total_component_instances(POOL_COMPONENT_INSTANCES);
+    pool.total_core_instances(POOL_CORE_INSTANCES);
+    pool.total_memories(POOL_MEMORIES);
+    pool.total_tables(POOL_TABLES);
+    // MOD-D2: the pool bounds each slot's elements per table; the ResourceLimiter
+    // caps dynamic growth at the same table-element cap.
+    pool.table_elements(table_elements);
+    // Per-slot memory reservation = the per-verb memory CEILING (the same
+    // value the management plane clamps `?mem_mb=` to), so every grant the
+    // upload plane can hand out is one the pool can actually back. A slot
+    // below the ceiling let a guest's allocation trap INSIDE its granted
+    // budget (an unaccountable 500 instead of a working verb). Reservation
+    // is virtual address space, not resident memory; an over-large ceiling
+    // that the pool can't reserve falls back to on-demand.
+    pool.max_memory_size(max_memory);
+    pool
 }
 
 /// The engine settings shared by the serving engine and the compile child's engine, so an artifact

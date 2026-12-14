@@ -635,29 +635,37 @@ async fn the_listing_prefix_refusal_names_the_dot_segment_rule() {
 
 #[test]
 fn dot_segment_validators_and_native_ctx_cases() {
-    the_addressable_path_validator_refuses_dot_segments();
-    the_other_object_path_validators_agree();
-    native_ctx_refuses_dot_segments();
-    native_compose_refuses_dot_and_at_segment_targets_as_not_found();
+    crate::tests::test_support::run_cases!(
+        the_addressable_path_validator_refuses_dot_segments,
+        the_other_object_path_validators_agree,
+        native_ctx_refuses_dot_segments,
+        native_compose_refuses_dot_and_at_segment_targets_as_not_found,
+    );
 }
 
-#[tokio::test]
-async fn dot_segment_data_plane_invoke_and_verb_tier_cases() {
-    a_dot_segment_on_the_data_plane_is_refused_for_every_method().await;
-    dotted_names_on_the_data_plane_stay_valid().await;
-    a_dot_segment_in_the_listing_prefix_is_refused().await;
-    a_dot_segment_on_an_invoke_route_is_refused().await;
-    the_verb_tier_refuses_literal_dot_segments().await;
-    a_percent_encoded_dot_name_in_a_verb_path_is_an_ordinary_name().await;
+#[test]
+fn dot_segment_data_plane_invoke_and_verb_tier_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        a_dot_segment_on_the_data_plane_is_refused_for_every_method,
+        dotted_names_on_the_data_plane_stay_valid,
+        a_dot_segment_in_the_listing_prefix_is_refused,
+        a_dot_segment_on_an_invoke_route_is_refused,
+        the_verb_tier_refuses_literal_dot_segments,
+        a_percent_encoded_dot_name_in_a_verb_path_is_an_ordinary_name,
+    );
 }
 
-#[tokio::test]
-async fn dot_segment_deploy_management_compose_and_auth_order_cases() {
-    deploying_a_verb_at_a_dot_segment_route_is_refused().await;
-    the_management_plane_refuses_a_dot_segment_verb_route().await;
-    compose_refuses_dot_and_at_segment_targets_like_an_unresolved_one().await;
-    schedule_and_subscription_targets_with_a_dot_segment_are_refused().await;
-    an_at_segment_on_the_binding_path_is_refused().await;
-    a_dot_segment_is_refused_before_authentication().await;
-    the_listing_prefix_refusal_names_the_dot_segment_rule().await;
+#[test]
+fn dot_segment_deploy_management_compose_and_auth_order_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        deploying_a_verb_at_a_dot_segment_route_is_refused,
+        the_management_plane_refuses_a_dot_segment_verb_route,
+        compose_refuses_dot_and_at_segment_targets_like_an_unresolved_one,
+        schedule_and_subscription_targets_with_a_dot_segment_are_refused,
+        an_at_segment_on_the_binding_path_is_refused,
+        a_dot_segment_is_refused_before_authentication,
+        the_listing_prefix_refusal_names_the_dot_segment_rule,
+    );
 }

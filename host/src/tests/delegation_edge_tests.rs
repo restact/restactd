@@ -336,11 +336,13 @@ async fn deleg_expire_makes_the_next_request_401() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_01_d4_a_delegated_token() {
-    d4_a_delegated_token_acts_as_the_subject().await;
-    d4_a_client_actor_delegated_token_acts_as_the_subject().await;
-    deleg_revoke_makes_the_next_request_401().await;
-    deleg_expire_makes_the_next_request_401().await;
+async fn d4_a_delegated_client_makes_next_cases() {
+    crate::tests::test_support::run_async_cases!(
+        d4_a_delegated_token_acts_as_the_subject,
+        d4_a_client_actor_delegated_token_acts_as_the_subject,
+        deleg_revoke_makes_the_next_request_401,
+        deleg_expire_makes_the_next_request_401,
+    );
 }
 
 /// D4 step 2: a grant with NO recorded exchange is not
@@ -474,11 +476,13 @@ async fn d4_an_act_claim_on_any_other_credential_is_ignored() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_02_d4_a_grant_with() {
-    d4_a_grant_with_no_recorded_exchange_is_401().await;
-    d4_restore_without_the_exchange_refuses_a_previously_good_token().await;
-    d4_each_mismatch_and_malformed_shape_is_401().await;
-    d4_an_act_claim_on_any_other_credential_is_ignored().await;
+async fn d4_a_grant_without_mismatch_claim_cases() {
+    crate::tests::test_support::run_async_cases!(
+        d4_a_grant_with_no_recorded_exchange_is_401,
+        d4_restore_without_the_exchange_refuses_a_previously_good_token,
+        d4_each_mismatch_and_malformed_shape_is_401,
+        d4_an_act_claim_on_any_other_credential_is_ignored,
+    );
 }
 
 // =========================================================================
@@ -633,11 +637,13 @@ async fn deleg_write_grant_is_still_under_the_ceiling() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_03_deleg_ceiling_the_actor() {
-    deleg_ceiling_the_actor_adds_nothing().await;
-    d4_the_principal_comes_from_the_snapshot_and_envelope_claims_are_not_matchable().await;
-    deleg_readonly_data_plane().await;
-    deleg_write_grant_is_still_under_the_ceiling().await;
+async fn deleg_ceiling_actor_principal_data_grant_cases() {
+    crate::tests::test_support::run_async_cases!(
+        deleg_ceiling_the_actor_adds_nothing,
+        d4_the_principal_comes_from_the_snapshot_and_envelope_claims_are_not_matchable,
+        deleg_readonly_data_plane,
+        deleg_write_grant_is_still_under_the_ceiling,
+    );
 }
 
 /// The verb arm (`server/dispatch.rs`, `deny_unscoped` site): under a read-only grant a
@@ -768,11 +774,13 @@ async fn deleg_the_object_listing_is_a_read() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_04_deleg_readonly_verb_arm() {
-    deleg_readonly_verb_arm().await;
-    deleg_operations_reads_allowed_cancel_is_a_change().await;
-    deleg_registrations_list_allowed_create_and_delete_are_changes().await;
-    deleg_the_object_listing_is_a_read().await;
+async fn deleg_readonly_verb_reads_list_object_cases() {
+    crate::tests::test_support::run_async_cases!(
+        deleg_readonly_verb_arm,
+        deleg_operations_reads_allowed_cancel_is_a_change,
+        deleg_registrations_list_allowed_create_and_delete_are_changes,
+        deleg_the_object_listing_is_a_read,
+    );
 }
 
 // =========================================================================
@@ -980,11 +988,13 @@ async fn mcp_facet_read_only_token_cannot_invoke_an_action() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_05_d7_sse_subscribe_is() {
-    d7_sse_subscribe_is_refused().await;
-    d7_mcp_facet_admits_a_delegated_token_with_the_subjects_view().await;
-    mcp_facet_read_only_token_reads_as_http_does().await;
-    mcp_facet_read_only_token_cannot_invoke_an_action().await;
+async fn d7_sse_subscribe_facet_read_token_cases() {
+    crate::tests::test_support::run_async_cases!(
+        d7_sse_subscribe_is_refused,
+        d7_mcp_facet_admits_a_delegated_token_with_the_subjects_view,
+        mcp_facet_read_only_token_reads_as_http_does,
+        mcp_facet_read_only_token_cannot_invoke_an_action,
+    );
 }
 
 /// Every facet tool is classified as a read or an invocation (ADR-0188 D9). The names come from
@@ -1090,10 +1100,12 @@ async fn m8_mcp_facet_follows_its_routers_recognition() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_06_mcp_facet_every_tool() {
-    mcp_facet_every_tool_is_classified_for_a_read_only_token().await;
-    mcp_facet_sub_token_stays_refused_with_delegation_live().await;
-    m8_mcp_facet_follows_its_routers_recognition().await;
+async fn mcp_facet_every_token_follows_cases() {
+    crate::tests::test_support::run_async_cases!(
+        mcp_facet_every_tool_is_classified_for_a_read_only_token,
+        mcp_facet_sub_token_stays_refused_with_delegation_live,
+        m8_mcp_facet_follows_its_routers_recognition,
+    );
 }
 
 /// Embedder custom routes (`custom_routes.rs`). The handler never runs under a delegated
@@ -1189,10 +1201,12 @@ async fn d7_admin_reown_is_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_07_d7_embedder_custom_routes() {
-    d7_embedder_custom_routes_are_refused().await;
-    d7_admin_reset_is_refused().await;
-    d7_admin_reown_is_refused().await;
+async fn d7_embedder_custom_reset_reown_cases() {
+    crate::tests::test_support::run_async_cases!(
+        d7_embedder_custom_routes_are_refused,
+        d7_admin_reset_is_refused,
+        d7_admin_reown_is_refused,
+    );
 }
 
 /// `/admin/checkpoint` (checkpoint.rs:201). As above, with its own policy. Kills:
@@ -1297,10 +1311,12 @@ async fn d13_a_delegated_value_put_is_refused_but_the_reference_may_be_created()
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_08_d7_admin_checkpoint_is() {
-    d7_admin_checkpoint_is_refused().await;
-    d7_a_delegated_token_cannot_reach_the_grants_api_or_mint().await;
-    d13_a_delegated_value_put_is_refused_but_the_reference_may_be_created().await;
+async fn d7_admin_checkpoint_delegated_value_cases() {
+    crate::tests::test_support::run_async_cases!(
+        d7_admin_checkpoint_is_refused,
+        d7_a_delegated_token_cannot_reach_the_grants_api_or_mint,
+        d13_a_delegated_value_put_is_refused_but_the_reference_may_be_created,
+    );
 }
 
 // =========================================================================
@@ -1435,8 +1451,10 @@ async fn deleg_readonly_deployment_is_a_change() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_09_d7_native_header_withholds() {
-    d7_native_header_withholds_authorization_under_delegation().await;
-    d4_trusted_header_with_a_delegated_bearer_is_401().await;
-    deleg_readonly_deployment_is_a_change().await;
+async fn d7_native_header_delegated_deployment_cases() {
+    crate::tests::test_support::run_async_cases!(
+        d7_native_header_withholds_authorization_under_delegation,
+        d4_trusted_header_with_a_delegated_bearer_is_401,
+        deleg_readonly_deployment_is_a_change,
+    );
 }

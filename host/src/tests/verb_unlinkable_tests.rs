@@ -641,8 +641,10 @@ fn verb_unlinkable_process_isolation_and_policy_checks() {
 
 #[test]
 fn verb_unlinkable_redeploy_detail_and_child_forgery_cases() {
-    a_redeploy_to_a_different_unlinkable_component_is_logged_again();
-    the_detail_and_the_log_name_the_deployed_route_pattern();
-    the_detail_names_the_function_the_linker_rejected();
-    a_child_link_failure_passed_on_keeps_its_code_and_a_forgery_does_not();
+    crate::tests::test_support::run_cases!(
+        a_redeploy_to_a_different_unlinkable_component_is_logged_again,
+        the_detail_and_the_log_name_the_deployed_route_pattern,
+        the_detail_names_the_function_the_linker_rejected,
+        a_child_link_failure_passed_on_keeps_its_code_and_a_forgery_does_not,
+    );
 }

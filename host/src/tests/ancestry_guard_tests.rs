@@ -329,11 +329,14 @@ async fn ownerless_and_anonymous_owned_descendants_are_foreign_to_every_writer()
     }
 }
 
-#[tokio::test]
-async fn scenario_group_04_discovery_advertises_the_guard() {
-    discovery_advertises_the_guard_token_exactly_when_the_switch_is_on().await;
-    a_json_create_above_a_foreign_descendant_is_refused().await;
-    ownerless_and_anonymous_owned_descendants_are_foreign_to_every_writer().await;
+#[test]
+fn discovery_advertises_guard_create_anonymous_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        discovery_advertises_the_guard_token_exactly_when_the_switch_is_on,
+        a_json_create_above_a_foreign_descendant_is_refused,
+        ownerless_and_anonymous_owned_descendants_are_foreign_to_every_writer,
+    );
 }
 
 async fn the_guard_is_off_when_its_premise_is_gone() {
@@ -392,11 +395,14 @@ async fn a_secret_mount_create_above_a_foreign_descendant_is_refused() {
     }
 }
 
-#[tokio::test]
-async fn scenario_group_05_the_guard_is_off() {
-    the_guard_is_off_when_its_premise_is_gone().await;
-    a_blob_create_above_a_foreign_descendant_is_refused().await;
-    a_secret_mount_create_above_a_foreign_descendant_is_refused().await;
+#[test]
+fn the_guard_premise_create_mount_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        the_guard_is_off_when_its_premise_is_gone,
+        a_blob_create_above_a_foreign_descendant_is_refused,
+        a_secret_mount_create_above_a_foreign_descendant_is_refused,
+    );
 }
 
 /// The creation predicate is the write's own "no stored state before it": an update to an
@@ -532,11 +538,14 @@ async fn an_uncaught_refusal_through_accessor_dispatch_is_a_409() {
     }
 }
 
-#[tokio::test]
-async fn scenario_group_06_updating_an_existing_ownerless() {
-    updating_an_existing_ownerless_object_is_not_a_creation().await;
-    a_verb_creating_above_a_foreign_descendant_is_refused_at_the_call().await;
-    an_uncaught_refusal_through_accessor_dispatch_is_a_409().await;
+#[test]
+fn updating_an_existing_creating_refusal_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        updating_an_existing_ownerless_object_is_not_a_creation,
+        a_verb_creating_above_a_foreign_descendant_is_refused_at_the_call,
+        an_uncaught_refusal_through_accessor_dispatch_is_a_409,
+    );
 }
 
 // ---- definitions listed by the store, not by this node's registry (restact#549) -------------
@@ -697,10 +706,12 @@ fn the_store_lists_routes_by_prefix_and_verb_on_every_backend() {
 }
 
 #[test]
-fn scenario_group_01_ancestor_claim_renders_409() {
-    ancestor_claim_renders_409_in_the_status_table();
-    the_store_lists_the_definitions_at_or_beneath_an_object_and_not_a_sibling();
-    the_store_lists_routes_by_prefix_and_verb_on_every_backend();
+fn ancestor_claim_renders_lists_routes_cases() {
+    crate::tests::test_support::run_cases!(
+        ancestor_claim_renders_409_in_the_status_table,
+        the_store_lists_the_definitions_at_or_beneath_an_object_and_not_a_sibling,
+        the_store_lists_routes_by_prefix_and_verb_on_every_backend,
+    );
 }
 
 /// The registrants whose lifecycle hooks a process-isolation worker may charge come from the same
@@ -760,11 +771,14 @@ async fn a_coupled_delete_keeps_the_definitions_anchored_at_other_objects_beneat
     }
 }
 
-#[tokio::test]
-async fn scenario_group_07_a_coupled_delete_removes() {
-    a_coupled_delete_removes_a_definition_this_nodes_registry_has_not_loaded().await;
-    a_coupled_delete_removes_exactly_the_definitions_anchored_at_the_object().await;
-    a_coupled_delete_keeps_the_definitions_anchored_at_other_objects_beneath_it().await;
+#[test]
+fn a_coupled_delete_removes_exactly_keeps_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        a_coupled_delete_removes_a_definition_this_nodes_registry_has_not_loaded,
+        a_coupled_delete_removes_exactly_the_definitions_anchored_at_the_object,
+        a_coupled_delete_keeps_the_definitions_anchored_at_other_objects_beneath_it,
+    );
 }
 
 /// Negative: the store-side listing does not widen what a DELETE may remove. A definition anchored
@@ -844,11 +858,14 @@ async fn a_foreign_orphan_definition_below_the_object_refuses_its_creation() {
     }
 }
 
-#[tokio::test]
-async fn scenario_group_08_a_coupled_delete_still() {
-    a_coupled_delete_still_refuses_an_unloaded_definition_the_caller_may_not_remove().await;
-    the_creation_guard_sees_a_definition_this_nodes_registry_has_not_loaded().await;
-    a_foreign_orphan_definition_below_the_object_refuses_its_creation().await;
+#[test]
+fn a_coupled_delete_guard_orphan_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        a_coupled_delete_still_refuses_an_unloaded_definition_the_caller_may_not_remove,
+        the_creation_guard_sees_a_definition_this_nodes_registry_has_not_loaded,
+        a_foreign_orphan_definition_below_the_object_refuses_its_creation,
+    );
 }
 
 async fn under_implicit_binding_a_foreign_pattern_does_not_refuse_creation() {
@@ -940,11 +957,14 @@ async fn an_operator_write_dispatched_to_an_accessor_is_not_exempt() {
     }
 }
 
-#[tokio::test]
-async fn scenario_group_09_under_implicit_binding_a() {
-    under_implicit_binding_a_foreign_pattern_does_not_refuse_creation().await;
-    the_operator_exemption_needs_the_request_signal_and_a_direct_request().await;
-    an_operator_write_dispatched_to_an_accessor_is_not_exempt().await;
+#[test]
+fn under_implicit_binding_exemption_write_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        under_implicit_binding_a_foreign_pattern_does_not_refuse_creation,
+        the_operator_exemption_needs_the_request_signal_and_a_direct_request,
+        an_operator_write_dispatched_to_an_accessor_is_not_exempt,
+    );
 }
 
 // ---- the operator signal's edge decision and the bootstrap degrade ---------------------------
@@ -1003,10 +1023,12 @@ fn bootstrap_degrades_with_a_warning_when_the_guard_refuses_a_backing_object() {
 }
 
 #[test]
-fn scenario_group_02_the_hook_registrants_include() {
-    the_hook_registrants_include_a_hook_this_nodes_registry_has_not_loaded();
-    the_edge_decision_exempts_only_a_direct_unscoped_operator_request_with_the_signal();
-    bootstrap_degrades_with_a_warning_when_the_guard_refuses_a_backing_object();
+fn the_hook_registrants_decision_warning_cases() {
+    crate::tests::test_support::run_cases!(
+        the_hook_registrants_include_a_hook_this_nodes_registry_has_not_loaded,
+        the_edge_decision_exempts_only_a_direct_unscoped_operator_request_with_the_signal,
+        bootstrap_degrades_with_a_warning_when_the_guard_refuses_a_backing_object,
+    );
 }
 
 // ---- the signal is honoured only on a direct, full-authority request (HTTP wiring) ------------
@@ -1158,9 +1180,11 @@ fn an_ownerless_descendant_logs_none_as_its_owner() {
 }
 
 #[test]
-fn scenario_group_03_the_check_limit_refusal() {
-    the_check_limit_refusal_logs_the_bound();
-    an_ownerless_descendant_logs_none_as_its_owner();
+fn the_check_limit_descendant_cases() {
+    crate::tests::test_support::run_cases!(
+        the_check_limit_refusal_logs_the_bound,
+        an_ownerless_descendant_logs_none_as_its_owner,
+    );
 }
 
 /// A foreign definition refuses, and the line names the `definition` kind.
@@ -1181,9 +1205,12 @@ async fn a_foreign_definition_logs_the_definition_kind() {
     }
 }
 
-#[tokio::test]
-async fn scenario_group_10_a_delegated_or_sub() {
-    a_delegated_or_sub_scoped_operator_gets_no_exemption_even_with_the_signal().await;
-    a_hook_fired_by_an_exempt_create_is_not_itself_exempt().await;
-    a_foreign_definition_logs_the_definition_kind().await;
+#[test]
+fn a_delegated_scoped_fired_definition_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        a_delegated_or_sub_scoped_operator_gets_no_exemption_even_with_the_signal,
+        a_hook_fired_by_an_exempt_create_is_not_itself_exempt,
+        a_foreign_definition_logs_the_definition_kind,
+    );
 }

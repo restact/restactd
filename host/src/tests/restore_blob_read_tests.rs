@@ -441,12 +441,14 @@ fn a_real_worker_and_the_in_process_executor_answer_a_missing_damaged_or_unreada
 
 #[test]
 fn worker_restore_and_legacy_component_cases() {
-    a_worker_restore_reads_no_component_bodies();
-    an_invoke_after_a_worker_restore_reads_only_the_blob_it_runs();
-    a_record_written_before_any_new_field_restores_in_a_worker_and_runs();
-    a_legacy_core_module_record_is_read_once_at_restore_and_resolves_as_not_deployed();
-    a_component_claim_over_bytes_that_are_not_a_component_answers_unavailable();
-    a_component_claim_with_the_blob_deleted_answers_unavailable_not_not_found();
+    crate::tests::test_support::run_cases!(
+        a_worker_restore_reads_no_component_bodies,
+        an_invoke_after_a_worker_restore_reads_only_the_blob_it_runs,
+        a_record_written_before_any_new_field_restores_in_a_worker_and_runs,
+        a_legacy_core_module_record_is_read_once_at_restore_and_resolves_as_not_deployed,
+        a_component_claim_over_bytes_that_are_not_a_component_answers_unavailable,
+        a_component_claim_with_the_blob_deleted_answers_unavailable_not_not_found,
+    );
 }
 
 #[test]
@@ -459,9 +461,11 @@ fn component_kind_recording_across_commit_paths() {
 
 #[test]
 fn worker_blob_caching_deletion_and_read_error_cases() {
-    a_tree_calling_one_verb_fifty_times_does_not_read_its_blob_per_frame();
-    a_composed_child_with_its_blob_gone_is_refused_and_the_root_is_not_marked();
-    a_record_with_its_blob_deleted_keeps_its_paused_flag_and_http_declaration_in_a_worker();
-    a_worker_answers_a_read_error_busy_and_marks_the_store_fault_for_the_parent();
-    a_real_worker_and_the_in_process_executor_answer_a_missing_damaged_or_unreadable_blob_alike();
+    crate::tests::test_support::run_cases!(
+        a_tree_calling_one_verb_fifty_times_does_not_read_its_blob_per_frame,
+        a_composed_child_with_its_blob_gone_is_refused_and_the_root_is_not_marked,
+        a_record_with_its_blob_deleted_keeps_its_paused_flag_and_http_declaration_in_a_worker,
+        a_worker_answers_a_read_error_busy_and_marks_the_store_fault_for_the_parent,
+        a_real_worker_and_the_in_process_executor_answer_a_missing_damaged_or_unreadable_blob_alike,
+    );
 }

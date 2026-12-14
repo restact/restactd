@@ -772,7 +772,9 @@ async fn sp276_anonymous_subject_reservation_across_all_carriers() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn sp275_mediated_value_write_ownerless_and_fresh_slot_cases() {
-    sp275_a_mediated_value_write_does_not_claim_an_ownerless_slot().await;
-    sp275_a_policy_less_ownerless_slot_is_not_claimed_either().await;
-    sp275_a_fresh_slot_is_still_born_owned().await;
+    crate::tests::test_support::run_async_cases!(
+        sp275_a_mediated_value_write_does_not_claim_an_ownerless_slot,
+        sp275_a_policy_less_ownerless_slot_is_not_claimed_either,
+        sp275_a_fresh_slot_is_still_born_owned,
+    );
 }

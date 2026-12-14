@@ -86,11 +86,13 @@ fn switched_on_alone_has_the_default_ceiling_and_no_origins_or_webhooks() {
 }
 
 #[test]
-fn scenario_group_01_the_handlers_switch_defaults() {
-    the_handlers_switch_defaults_on_and_webhook_needs_a_mount();
-    the_handlers_switch_reads_the_shared_boolean_forms();
-    a_bad_boolean_refuses_boot_naming_the_variable();
-    switched_on_alone_has_the_default_ceiling_and_no_origins_or_webhooks();
+fn the_handlers_switch_reads_boolean_alone_cases() {
+    crate::tests::test_support::run_cases!(
+        the_handlers_switch_defaults_on_and_webhook_needs_a_mount,
+        the_handlers_switch_reads_the_shared_boolean_forms,
+        a_bad_boolean_refuses_boot_naming_the_variable,
+        switched_on_alone_has_the_default_ceiling_and_no_origins_or_webhooks,
+    );
 }
 
 fn webhooks_exist_only_when_both_switches_are_on_and_a_mount_is_configured() {
@@ -135,11 +137,13 @@ fn a_ceiling_with_a_non_token_or_a_pattern_refuses_boot() {
 }
 
 #[test]
-fn scenario_group_02_webhooks_exist_only_when() {
-    webhooks_exist_only_when_both_switches_are_on_and_a_mount_is_configured();
-    the_ceiling_is_lowercased_exact_names_in_order();
-    a_default_name_in_the_variable_changes_nothing();
-    a_ceiling_with_a_non_token_or_a_pattern_refuses_boot();
+fn webhooks_exist_both_lowercased_name_token_cases() {
+    crate::tests::test_support::run_cases!(
+        webhooks_exist_only_when_both_switches_are_on_and_a_mount_is_configured,
+        the_ceiling_is_lowercased_exact_names_in_order,
+        a_default_name_in_the_variable_changes_nothing,
+        a_ceiling_with_a_non_token_or_a_pattern_refuses_boot,
+    );
 }
 
 fn a_ceiling_naming_a_fixed_deny_field_refuses_boot() {
@@ -192,11 +196,13 @@ fn redirect_origins_are_https_origins_as_the_url_crate_writes_them() {
 }
 
 #[test]
-fn scenario_group_03_a_ceiling_naming_a() {
-    a_ceiling_naming_a_fixed_deny_field_refuses_boot();
-    the_configured_identity_headers_join_the_deny();
-    the_fixed_deny_holds_the_draft_list_the_configured_names_and_the_connection_fields();
-    redirect_origins_are_https_origins_as_the_url_crate_writes_them();
+fn a_ceiling_naming_identity_deny_https_cases() {
+    crate::tests::test_support::run_cases!(
+        a_ceiling_naming_a_fixed_deny_field_refuses_boot,
+        the_configured_identity_headers_join_the_deny,
+        the_fixed_deny_holds_the_draft_list_the_configured_names_and_the_connection_fields,
+        redirect_origins_are_https_origins_as_the_url_crate_writes_them,
+    );
 }
 
 fn a_redirect_origin_that_is_not_a_bare_https_origin_refuses_boot() {
@@ -267,10 +273,12 @@ fn deploy_params_cover_every_upload_params_field_with_every_token_on() {
 }
 
 #[test]
-fn scenario_group_04_a_redirect_origin_that() {
-    a_redirect_origin_that_is_not_a_bare_https_origin_refuses_boot();
-    the_parameter_list_follows_the_advertised_tokens();
-    deploy_params_cover_every_upload_params_field_with_every_token_on();
+fn a_redirect_origin_list_cover_cases() {
+    crate::tests::test_support::run_cases!(
+        a_redirect_origin_that_is_not_a_bare_https_origin_refuses_boot,
+        the_parameter_list_follows_the_advertised_tokens,
+        deploy_params_cover_every_upload_params_field_with_every_token_on,
+    );
 }
 
 // ---- management ---------------------------------------------------------------------------
@@ -422,12 +430,14 @@ async fn an_empty_request_headers_value_declares_none() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_07_with_the_token_off() {
-    with_the_token_off_each_http_parameter_is_refused_as_unknown().await;
-    verify_is_refused_while_only_the_http_token_is_on().await;
-    a_declaration_is_stored_with_names_lowercased_in_order().await;
-    http_false_and_no_parameter_record_no_declaration().await;
-    an_empty_request_headers_value_declares_none().await;
+async fn with_the_token_refused_stored_parameter_cases() {
+    crate::tests::test_support::run_async_cases!(
+        with_the_token_off_each_http_parameter_is_refused_as_unknown,
+        verify_is_refused_while_only_the_http_token_is_on,
+        a_declaration_is_stored_with_names_lowercased_in_order,
+        http_false_and_no_parameter_record_no_declaration,
+        an_empty_request_headers_value_declares_none,
+    );
 }
 
 async fn the_other_parameters_without_http_true_are_refused() {
@@ -490,11 +500,13 @@ async fn a_name_outside_the_ceiling_or_on_the_deny_is_refused_in_the_same_words(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_08_the_other_parameters_without() {
-    the_other_parameters_without_http_true_are_refused().await;
-    http_takes_only_true_or_false().await;
-    at_most_sixteen_names_inside_the_ceiling().await;
-    a_name_outside_the_ceiling_or_on_the_deny_is_refused_in_the_same_words().await;
+async fn the_other_parameters_true_sixteen_outside_cases() {
+    crate::tests::test_support::run_async_cases!(
+        the_other_parameters_without_http_true_are_refused,
+        http_takes_only_true_or_false,
+        at_most_sixteen_names_inside_the_ceiling,
+        a_name_outside_the_ceiling_or_on_the_deny_is_refused_in_the_same_words,
+    );
 }
 
 async fn a_name_outside_a_narrow_ceiling_is_refused() {
@@ -565,11 +577,13 @@ async fn an_accessor_verb_may_not_redirect() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_09_a_name_outside_a() {
-    a_name_outside_a_narrow_ceiling_is_refused().await;
-    http_produces_refuses_server_only_types_and_control_characters().await;
-    redirects_takes_none_same_origin_or_listed_origins().await;
-    an_accessor_verb_may_not_redirect().await;
+async fn a_name_outside_refuses_none_verb_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_name_outside_a_narrow_ceiling_is_refused,
+        http_produces_refuses_server_only_types_and_control_characters,
+        redirects_takes_none_same_origin_or_listed_origins,
+        an_accessor_verb_may_not_redirect,
+    );
 }
 
 async fn an_http_verb_may_not_declare_a_call_to_an_action_or_a_pattern() {
@@ -695,11 +709,13 @@ async fn a_rollback_keeps_the_declaration() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_10_an_http_verb_may() {
-    an_http_verb_may_not_declare_a_call_to_an_action_or_a_pattern().await;
-    the_record_round_trips_on_every_backend().await;
-    replacing_the_code_keeps_the_declaration().await;
-    a_rollback_keeps_the_declaration().await;
+async fn an_http_verb_round_code_keeps_cases() {
+    crate::tests::test_support::run_async_cases!(
+        an_http_verb_may_not_declare_a_call_to_an_action_or_a_pattern,
+        the_record_round_trips_on_every_backend,
+        replacing_the_code_keeps_the_declaration,
+        a_rollback_keeps_the_declaration,
+    );
 }
 
 async fn a_profile_deployment_declares_http_again() {
@@ -816,10 +832,12 @@ fn the_identity_headers_come_from_the_resolved_auth_configuration() {
 }
 
 #[test]
-fn scenario_group_05_a_record_without_http() {
-    a_record_without_http_loads_as_none_and_none_is_not_written();
-    a_configured_identity_header_equal_to_a_default_name_leaves_the_ceiling();
-    the_identity_headers_come_from_the_resolved_auth_configuration();
+fn a_record_without_identity_headers_cases() {
+    crate::tests::test_support::run_cases!(
+        a_record_without_http_loads_as_none_and_none_is_not_written,
+        a_configured_identity_header_equal_to_a_default_name_leaves_the_ceiling,
+        the_identity_headers_come_from_the_resolved_auth_configuration,
+    );
 }
 
 /// Each header the auth layer reads reaches the deny: a ceiling naming it refuses boot, and a
@@ -895,10 +913,12 @@ fn every_ungated_upload_params_field_is_a_core_parameter() {
 }
 
 #[test]
-fn scenario_group_06_every_resolved_identity_header() {
-    every_resolved_identity_header_reaches_the_fixed_deny_at_boot();
-    the_switches_and_lists_are_read_from_their_own_variables();
-    every_ungated_upload_params_field_is_a_core_parameter();
+fn every_resolved_identity_lists_upload_cases() {
+    crate::tests::test_support::run_cases!(
+        every_resolved_identity_header_reaches_the_fixed_deny_at_boot,
+        the_switches_and_lists_are_read_from_their_own_variables,
+        every_ungated_upload_params_field_is_a_core_parameter,
+    );
 }
 
 async fn an_http_verb_may_not_declare_a_server_only_produces_type() {
@@ -944,11 +964,13 @@ async fn http_produces_is_bounded_like_the_other_declared_lists() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_11_a_profile_deployment_declares() {
-    a_profile_deployment_declares_http_again().await;
-    a_declared_oidc_token_header_is_refused_like_an_unlisted_name().await;
-    an_http_verb_may_not_declare_a_server_only_produces_type().await;
-    http_produces_is_bounded_like_the_other_declared_lists().await;
+async fn a_profile_deployment_oidc_verb_bounded_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_profile_deployment_declares_http_again,
+        a_declared_oidc_token_header_is_refused_like_an_unlisted_name,
+        an_http_verb_may_not_declare_a_server_only_produces_type,
+        http_produces_is_bounded_like_the_other_declared_lists,
+    );
 }
 
 /// The stored declaration holds only values the response setter accepts as declared types, and
@@ -1037,11 +1059,13 @@ async fn a_policy_write_keeps_the_declaration_of_a_script_verb() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_12_http_produces_follows_the() {
-    http_produces_follows_the_setters_grammar_and_is_deduplicated().await;
-    an_accessor_set_verb_may_not_redirect().await;
-    a_policy_write_keeps_the_declaration_of_a_wasm_verb().await;
-    a_policy_write_keeps_the_declaration_of_a_script_verb().await;
+async fn http_produces_follows_verb_write_keeps_cases() {
+    crate::tests::test_support::run_async_cases!(
+        http_produces_follows_the_setters_grammar_and_is_deduplicated,
+        an_accessor_set_verb_may_not_redirect,
+        a_policy_write_keeps_the_declaration_of_a_wasm_verb,
+        a_policy_write_keeps_the_declaration_of_a_script_verb,
+    );
 }
 
 // ---- a component that imports the HTTP interfaces never sits under a plain record ---------------
@@ -1161,9 +1185,11 @@ async fn a_replacement_that_turns_a_view_into_an_action_is_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_13_a_code_replacement_that() {
-    a_code_replacement_that_imports_response_without_http_is_refused().await;
-    a_rollback_to_http_code_under_a_plain_record_is_refused().await;
-    an_action_declaring_the_ui_media_type_is_refused_naming_the_parameter().await;
-    a_replacement_that_turns_a_view_into_an_action_is_refused().await;
+async fn a_code_replacement_http_declaring_turns_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_code_replacement_that_imports_response_without_http_is_refused,
+        a_rollback_to_http_code_under_a_plain_record_is_refused,
+        an_action_declaring_the_ui_media_type_is_refused_naming_the_parameter,
+        a_replacement_that_turns_a_view_into_an_action_is_refused,
+    );
 }

@@ -522,24 +522,28 @@ async fn native_shadow_a_sub_token_or_a_read_only_grant_keeps_its_own_refusal() 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn native_shadow_deny_opt_in_and_specificity_cases() {
-    native_shadow_a_write_at_a_native_key_is_refused_whatever_the_opt_in().await;
-    native_shadow_anonymous_write_at_a_native_key_is_401_not_403().await;
-    native_shadow_a_more_specific_definition_under_a_deny_native_is_refused().await;
-    native_shadow_the_refusal_does_not_depend_on_who_asks().await;
-    native_shadow_a_removal_at_a_shadowing_route_is_not_refused_as_shadowing().await;
-    native_shadow_a_less_specific_or_unrelated_definition_is_admitted_and_the_native_still_wins().await;
-    native_shadow_an_allow_native_admits_a_more_specific_definition_and_it_wins().await;
-    native_shadow_the_opt_in_is_per_native().await;
+    crate::tests::test_support::run_async_cases!(
+        native_shadow_a_write_at_a_native_key_is_refused_whatever_the_opt_in,
+        native_shadow_anonymous_write_at_a_native_key_is_401_not_403,
+        native_shadow_a_more_specific_definition_under_a_deny_native_is_refused,
+        native_shadow_the_refusal_does_not_depend_on_who_asks,
+        native_shadow_a_removal_at_a_shadowing_route_is_not_refused_as_shadowing,
+        native_shadow_a_less_specific_or_unrelated_definition_is_admitted_and_the_native_still_wins,
+        native_shadow_an_allow_native_admits_a_more_specific_definition_and_it_wins,
+        native_shadow_the_opt_in_is_per_native,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn native_shadow_stored_dormant_reset_and_precedence_cases() {
-    native_shadow_a_stored_shadowing_definition_keeps_winning_can_be_removed_and_cannot_be_replaced().await;
-    native_shadow_an_allow_native_admits_a_policy_write_at_a_more_specific_route().await;
-    native_shadow_a_stored_exact_key_definition_is_dormant_and_takes_no_write().await;
-    native_shadow_a_dormant_records_property_declaration_still_conflicts().await;
-    native_shadow_a_reset_keeps_the_natives_and_their_refusals().await;
-    native_shadow_the_property_plane_refusal_takes_no_slot_or_permit().await;
-    native_shadow_the_refusal_precedes_the_body_checks().await;
-    native_shadow_a_sub_token_or_a_read_only_grant_keeps_its_own_refusal().await;
+    crate::tests::test_support::run_async_cases!(
+        native_shadow_a_stored_shadowing_definition_keeps_winning_can_be_removed_and_cannot_be_replaced,
+        native_shadow_an_allow_native_admits_a_policy_write_at_a_more_specific_route,
+        native_shadow_a_stored_exact_key_definition_is_dormant_and_takes_no_write,
+        native_shadow_a_dormant_records_property_declaration_still_conflicts,
+        native_shadow_a_reset_keeps_the_natives_and_their_refusals,
+        native_shadow_the_property_plane_refusal_takes_no_slot_or_permit,
+        native_shadow_the_refusal_precedes_the_body_checks,
+        native_shadow_a_sub_token_or_a_read_only_grant_keeps_its_own_refusal,
+    );
 }

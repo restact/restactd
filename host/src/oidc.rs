@@ -969,6 +969,8 @@ mod tests {
         OidcVerifier::new(&cfg(), Arc::new(StaticJwksProvider::from_jwks_json(JWKS)))
     }
 
+    /// `custom_subject_claim_remaps_and_numeric_subject_stringifies`: Remapping the subject to a present claim succeeds (only the *absent*
+    /// case was covered elsewhere); a numeric claim is stringified.
     #[test]
     fn rs256_and_es256_verification_and_claims_mapping() {
         let v = verifier();
@@ -981,6 +983,8 @@ mod tests {
         assert_eq!(p.claims.get("active").map(String::as_str), Some("true"));
 
         let p_ec = v.verify(ES256_TOKEN, NOW).expect("valid ES256");
+        // The claim→principal mapping, exercised directly (no signed token needed)
+        // — guards the `groups` extraction the signed fixtures don't carry.
         assert_eq!(p_ec.subject.as_deref(), Some("alice@example.com"));
 
         // Direct claim→principal mapping including groups and minimal claims.
@@ -996,6 +1000,7 @@ mod tests {
         assert_eq!(p.scopes, vec!["read".to_string(), "write".to_string()]);
         assert_eq!(p.roles, vec!["editor".to_string(), "admin".to_string()]);
         assert_eq!(p.groups, vec!["platform".to_string(), "oncall".to_string()]);
+        // absent roles/groups → empty (not an error).
         assert_eq!(p.claims.get("dept").map(String::as_str), Some("eng"));
         let p2 = v.principal_from_claims(&serde_json::json!({"sub": "bob"})).expect("minimal principal");
         assert!(p2.roles.is_empty() && p2.groups.is_empty() && p2.scopes.is_empty());
@@ -1009,6 +1014,11 @@ mod tests {
         }
     }
 
+    /// `expired_token_rejected`: now past exp (2000000000).
+    ///
+    /// `zero_clock_fails_closed`: SEC-M3 parity: an exp-bearing token must not validate with now == 0.
+    ///
+    /// `not_yet_valid_rejected`: now before nbf (1000000000), beyond the leeway.
     #[test]
     fn verification_rejections_and_error_classification() {
         let v = verifier();
@@ -1031,14 +1041,19 @@ mod tests {
         let v_empty = OidcVerifier::new(&cfg(), Arc::new(StaticJwksProvider::from_jwks_json(r#"{"keys":[]}"#)));
         assert!(matches!(v_empty.verify(RS256_TOKEN, NOW), Err(OidcError::UnknownKid)), "unknown kid");
 
-        // Tampered signature.
+        // Tampered signature, on a verifier whose key cache is cold: the refusal must come from the first
+        // signature check, not from a key a previous verification already built (the warm-cache refusal is
+        // pinned with the key cache cases).
         let mut tampered = RS256_TOKEN.to_string();
         let last = tampered.pop().unwrap();
         tampered.push(if last == 'a' { 'b' } else { 'a' });
-        assert!(matches!(v.verify(&tampered, NOW), Err(OidcError::Verify(_))), "tampered sig");
+        assert!(matches!(verifier().verify(&tampered, NOW), Err(OidcError::Verify(_))), "tampered sig, cold key cache");
 
         // Alg-confusion token without kid -> MissingKid.
         let h = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, r#"{"alg":"HS256","typ":"JWT"}"#);
+        // A token whose header omits kid can't select a JWK → MissingKid (this
+        // is also the shape an HS256 service token takes, so it falls through to
+        // the HS256 path at the call site).
         let p = base64::Engine::encode(
             &base64::engine::general_purpose::URL_SAFE_NO_PAD,
             r#"{"sub":"attacker","exp":2000000000,"iss":"https://issuer.test/","aud":"restact-test"}"#,
@@ -1055,6 +1070,8 @@ mod tests {
         assert!(matches!(v_sub.verify(RS256_TOKEN, NOW), Err(OidcError::MissingSubject)), "missing subject");
 
         // JWKS provider failure maps to OidcError::Jwks.
+        // End-to-end: a provider that fails to supply keys → verify() returns
+        // OidcError::Jwks (fail-closed), NOT UnknownKid or a success.
         struct ErrProvider;
         impl JwksProvider for ErrProvider {
             fn jwk_for_kid(&self, _kid: &str, _now: u64) -> Result<Option<Jwk>, JwksError> {
@@ -1065,6 +1082,8 @@ mod tests {
         assert!(matches!(v_err.verify(RS256_TOKEN, NOW), Err(OidcError::Jwks(_))), "jwks error");
 
         // is_benign_fallthrough classification.
+        // Benign = "wasn't an OIDC token" (likely an HS256 service token) → not
+        // logged as a failure on fall-through. Everything else is a real decline.
         assert!(OidcError::MissingKid.is_benign_fallthrough());
         assert!(OidcError::Malformed("x".into()).is_benign_fallthrough());
         assert!(!OidcError::UnknownKid.is_benign_fallthrough());
@@ -1082,6 +1101,8 @@ mod tests {
         h.insert(axum::http::header::AUTHORIZATION, "Bearer abc.def.ghi".parse().unwrap());
         assert_eq!(v.extract_bearer(&h).as_deref(), Some("abc.def.ghi"));
 
+        // RFC 6750: the scheme is case-insensitive and may be followed by ≥1
+        // spaces/tabs; all of these must strip to the bare token.
         for raw in [
             "bearer abc.def.ghi",
             "BEARER abc.def.ghi",
@@ -1094,6 +1115,7 @@ mod tests {
             assert_eq!(v.extract_bearer(&m).as_deref(), Some("abc.def.ghi"), "header {raw:?}");
         }
 
+        // Empty / absent / scheme-only → None (fall through to HS256).
         assert!(v.extract_bearer(&HeaderMap::new()).is_none());
         for raw in ["   ", "Bearer ", "bearer   "] {
             let mut m = HeaderMap::new();
@@ -1101,6 +1123,7 @@ mod tests {
             assert!(v.extract_bearer(&m).is_none(), "header {raw:?} should be None");
         }
 
+        // Custom header, raw token (no Bearer prefix).
         let mut c = cfg();
         c.header = "x-id-token".into();
         let v2 = OidcVerifier::new(&c, Arc::new(StaticJwksProvider::from_jwks_json(JWKS)));
@@ -1115,6 +1138,12 @@ mod tests {
         verify_time(&claims, now)
     }
 
+    /// `verify_time_accepts_within_window`: exp only (nbf/iat optional).
+    ///
+    /// `verify_time_missing_exp_is_rejected`: exp is required by the verifier; verify_time also rejects its absence
+    /// (defense in depth) rather than treating the token as non-expiring.
+    ///
+    /// `verify_time_zero_clock_fails_closed`: SEC-M3: an exp-bearing token must not validate with the clock unavailable.
     #[test]
     fn verify_time_window_clock_zero_and_leeway() {
         assert!(timed(serde_json::json!({"exp": 2000, "nbf": 1000, "iat": 1000}), 1500).is_ok(), "within window");
@@ -1129,6 +1158,7 @@ mod tests {
             ("iat beyond leeway", serde_json::json!({"exp": 9999, "iat": 5000}), 5000 - LEEWAY_SECS - 1),
         ] {
             assert!(matches!(timed(claims, now), Err(OidcError::Time(_))), "case: {label}");
+        // within leeway, nbf/iat skew is tolerated.
         }
     }
 
@@ -1148,10 +1178,13 @@ mod tests {
                 calls.set(calls.get() + 1);
                 Ok(test_jwkset())
             };
+            // First miss fetches and finds the key.
             assert!(p.jwk_for_kid_with("test-rsa-1", 1_000, fetch).unwrap().is_some());
             assert_eq!(calls.get(), 1);
+            // A bogus kid 1s later is within MIN_REFETCH → throttled, no fetch, None.
             assert!(p.jwk_for_kid_with("bogus", 1_001, fetch).unwrap().is_none());
             assert_eq!(calls.get(), 1, "must not refetch within the throttle window");
+            // After MIN_REFETCH_SECS an unknown kid may refetch (still absent → None).
             assert!(p.jwk_for_kid_with("bogus", 1_000 + MIN_REFETCH_SECS, fetch).unwrap().is_none());
             assert_eq!(calls.get(), 2);
         }
@@ -1165,6 +1198,7 @@ mod tests {
                 Ok(test_jwkset())
             };
             assert!(p.jwk_for_kid_with("test-rsa-1", 1_000, fetch).unwrap().is_some());
+            // A known kid within TTL is served from cache — no second fetch.
             assert!(p.jwk_for_kid_with("test-rsa-1", 2_000, fetch).unwrap().is_some());
             assert_eq!(calls.get(), 1);
         }
@@ -1179,6 +1213,7 @@ mod tests {
                 Ok(test_jwkset())
             };
             assert!(p.jwk_for_kid_with("test-rsa-1", 1_000, fetch).unwrap().is_some());
+            // Past TTL (and past the refetch throttle) → refetch even for a known kid.
             let later = 1_000 + ttl + MIN_REFETCH_SECS;
             assert!(p.jwk_for_kid_with("test-rsa-1", later, fetch).unwrap().is_some());
             assert_eq!(calls.get(), 2);
@@ -1186,12 +1221,18 @@ mod tests {
 
         // Fetch failure fails closed.
         {
+            // A fetch error propagates as JwksError (the caller rejects the token) —
+            // it is never swallowed into Ok(None)/an accept path.
             let p = HttpJwksProvider::new("https://issuer.test/jwks".into(), DEFAULT_JWKS_TTL_SECS);
             let res = p.jwk_for_kid_with("test-rsa-1", 1_000, || Err(JwksError("boom".into())));
             assert!(matches!(res, Err(JwksError(_))));
         }
     }
 
+    /// `http_provider_blocking_lookup_never_waits_on_another_claim`: Another caller's claim is held unrun: the blocking lookup answers what it holds at once rather
+    /// than waiting, so no pool thread ever waits on a fetch.
+    ///
+    /// `http_provider_a_stale_waiter_does_not_return_a_newer_fetchs_place`: A waiter of a finished fetch returns no place of the fetch that replaced it.
     #[test]
     fn http_provider_concurrency_claim_blocking_and_stale_waiter() {
         // Blocking lookup never waits on another claim.
@@ -1238,6 +1279,10 @@ mod tests {
     }
 
     /// A claim dropped unrun or a fetch that panics clears `fetching` and wakes subscribed waiters.
+    ///
+    /// `http_provider_a_claim_dropped_unrun_wakes_its_waiters`: A claim dropped without running clears `fetching` and wakes a subscribed waiter.
+    ///
+    /// `http_provider_a_panicking_fetch_wakes_its_waiters`: A fetch that panics clears `fetching` and wakes a subscribed waiter.
     #[tokio::test]
     async fn http_provider_waiter_wakeup_on_dropped_claim_and_panicking_fetch() {
         // Case 1: claim dropped without running.
@@ -1291,6 +1336,7 @@ mod tests {
     /// A refresh that owns the fetch runs it and stops: no second blocking task queues behind it.
     #[test]
     fn a_refresh_that_owns_the_fetch_starts_no_second_task() {
+        // The endpoint accepts at the TCP level and never answers, so the fetch holds its one thread.
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/jwks", l.local_addr().unwrap());
         let provider = Arc::new(HttpJwksProvider::with_fetch_timeout(url, DEFAULT_JWKS_TTL_SECS, Duration::from_secs(1)));
@@ -1301,6 +1347,10 @@ mod tests {
         rt.shutdown_background();
     }
 
+    /// A tiny loopback HTTP stub, modeled on `http_tests.rs`'s `LlmStub`
+    /// (duplicated, not shared -- sibling private test modules, no common
+    /// exposed seam). Serves `/jwks` with a 302 to `/jwks-redirected`, and
+    /// `/jwks-redirected` with 200 + a valid JWKS body.
     struct RedirectStub {
         addr: std::net::SocketAddr,
         redirect_target_hit: Arc<std::sync::atomic::AtomicBool>,
@@ -1362,6 +1412,7 @@ mod tests {
     impl Drop for RedirectStub {
         fn drop(&mut self) {
             self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            // Unblock the accept loop's final blocking `accept()`.
             let _ = std::net::TcpStream::connect(self.addr);
             if let Some(h) = self.handle.take() {
                 let _ = h.join();
@@ -1389,6 +1440,7 @@ mod tests {
                 if let Ok((mut sock, _)) = listener.accept() {
                     let mut buf = [0u8; 4096];
                     let _ = sock.read(&mut buf);
+                    // A minimal but perfectly VALID (if empty) JWKS body.
                     let body = r#"{"keys":[]}"#;
                     let resp = format!(
                         "HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
@@ -1410,6 +1462,20 @@ mod tests {
         DECODING_KEY_BUILDS.with(|c| c.get())
     }
 
+    /// `a_repeat_verification_with_the_same_kid_builds_no_new_key`: A second verification with the same `kid` must not parse the JWK again. RED today:
+    /// `verify` calls `DecodingKey::from_jwk` on every call.
+    ///
+    /// `a_warm_key_cache_still_refuses_tampered_and_expired_tokens`: Caching the key must not cache the verdict: with a warm cache a tampered signature is
+    /// still refused, and an expired token is still refused (the time check runs per call).
+    ///
+    /// `a_key_replaced_under_the_same_kid_is_not_served_stale`: A key the provider REPLACES under the same `kid` (rotation, or a hostile JWKS change) must
+    /// take effect on the very next verification: a cached parse of the old key may not outlive
+    /// it. The replacement is a DIFFERENT RSA key (same algorithm, so the pinned algorithm alone
+    /// cannot refuse it): the token signed by the old key must now be refused, and the new JWK
+    /// must have been parsed once.
+    ///
+    /// `a_kid_the_jwks_dropped_is_evicted_from_the_key_cache`: A kid the JWKS dropped is forgotten: the next verification reports it unknown and the
+    /// cached parse is gone (restoring the key parses it again).
     #[test]
     fn key_cache_reuse_warm_refusals_rotation_and_sync_eviction() {
         // Repeat verifications reuse the parsed key; distinct kids build once each.
@@ -1422,6 +1488,7 @@ mod tests {
             v.verify(RS256_TOKEN, NOW).expect("second verification");
             v.verify(RS256_TOKEN, NOW).expect("third verification");
             assert_eq!(key_builds() - before, first, "repeat verifications of the same kid must reuse the key");
+            // A different kid is a different key: it builds once, then is reused too.
             v.verify(ES256_TOKEN, NOW).expect("another kid");
             v.verify(ES256_TOKEN, NOW).expect("another kid again");
             assert_eq!(key_builds() - before, first + 1, "one build per distinct kid");
@@ -1431,6 +1498,7 @@ mod tests {
         {
             let v = verifier();
             v.verify(RS256_TOKEN, NOW).expect("warm the cache");
+            // Flip the last character of the signature segment.
             let mut t = RS256_TOKEN.to_string();
             let last = t.pop().unwrap();
             t.push(if last == 'a' { 'b' } else { 'a' });
@@ -1479,6 +1547,7 @@ mod tests {
             let v = OidcVerifier::new(&cfg(), provider.clone());
             v.verify(RS256_TOKEN, NOW).expect("verifies");
             assert_eq!(v.keys.lock().unwrap().len(), 1);
+            // Empty JWKS → no key matches the token's kid.
             *provider.0.lock().unwrap() = None;
             assert!(matches!(v.verify(RS256_TOKEN, NOW), Err(OidcError::UnknownKid)));
             assert!(v.keys.lock().unwrap().is_empty(), "the dropped kid's parsed key must be evicted");

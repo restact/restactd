@@ -581,12 +581,15 @@ async fn sb1_an_owner_over_the_cap_may_shrink_and_rewrite_at_the_same_size() {
     assert_eq!(code(&out[0]), "quota", "growth over the cap is still refused: {out:?}");
 }
 
-#[tokio::test]
-async fn scenario_group_01_sb1_refusals_carry_their() {
-    sb1_refusals_carry_their_code_and_never_reach_put_blob().await;
-    sb1_exactly_the_cap_is_stored().await;
-    sb1_the_storage_quota_refuses_before_put_blob().await;
-    sb1_an_owner_over_the_cap_may_shrink_and_rewrite_at_the_same_size().await;
+#[test]
+fn sb1_refusals_carry_stored_storage_owner_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        sb1_refusals_carry_their_code_and_never_reach_put_blob,
+        sb1_exactly_the_cap_is_stored,
+        sb1_the_storage_quota_refuses_before_put_blob,
+        sb1_an_owner_over_the_cap_may_shrink_and_rewrite_at_the_same_size,
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -800,12 +803,15 @@ async fn sb1_a_worker_under_a_storage_cap_enforces_it_with_no_503() {
     assert!(fx.blob_ref(&other).is_none(), "nothing was written to the other object");
 }
 
-#[tokio::test]
-async fn scenario_group_02_sb2_the_stored_reference() {
-    sb2_the_stored_reference_equals_a_binary_puts().await;
-    sb3_the_verb_decides_as_a_binary_put_by_the_caller_does().await;
-    sb3_the_matrix_holds_at_both_levels_for_the_bound_and_the_at_entry().await;
-    sb1_a_worker_under_a_storage_cap_enforces_it_with_no_503().await;
+#[test]
+fn sb2_the_stored_verb_matrix_worker_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        sb2_the_stored_reference_equals_a_binary_puts,
+        sb3_the_verb_decides_as_a_binary_put_by_the_caller_does,
+        sb3_the_matrix_holds_at_both_levels_for_the_bound_and_the_at_entry,
+        sb1_a_worker_under_a_storage_cap_enforces_it_with_no_503,
+    );
 }
 
 /// Governed creation: an ownerless legacy object, and a free path under no governing anchor, are
@@ -896,12 +902,15 @@ async fn sb3_the_object_count_cap_applies_to_a_creating_write() {
     assert!(fx.blob_ref(&fx.p("o-new3")).is_none(), "the refused create stored nothing");
 }
 
-#[tokio::test]
-async fn scenario_group_03_sb3_the_governed_creation() {
-    sb3_the_governed_creation_gate_applies().await;
-    sb3_the_connector_birth_rule_applies().await;
-    sb3_the_ancestor_claim_guard_applies().await;
-    sb3_the_object_count_cap_applies_to_a_creating_write().await;
+#[test]
+fn sb3_the_governed_connector_ancestor_object_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        sb3_the_governed_creation_gate_applies,
+        sb3_the_connector_birth_rule_applies,
+        sb3_the_ancestor_claim_guard_applies,
+        sb3_the_object_count_cap_applies_to_a_creating_write,
+    );
 }
 
 /// A composed child that lacks the `object` grant cannot write, even though its caller can
@@ -1030,12 +1039,15 @@ async fn sb4_a_policy_change_between_call_and_commit_drops_the_write() {
     }
 }
 
-#[tokio::test]
-async fn scenario_group_04_sb3_a_composed_child() {
-    sb3_a_composed_child_without_the_data_bit_cannot_write().await;
-    sb4_a_trap_discards_the_reference_and_the_blob().await;
-    sb4_set_and_set_bytes_on_one_object_are_one_commit().await;
-    sb4_a_policy_change_between_call_and_commit_drops_the_write().await;
+#[test]
+fn sb3_a_composed_trap_bytes_policy_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        sb3_a_composed_child_without_the_data_bit_cannot_write,
+        sb4_a_trap_discards_the_reference_and_the_blob,
+        sb4_set_and_set_bytes_on_one_object_are_one_commit,
+        sb4_a_policy_change_between_call_and_commit_drops_the_write,
+    );
 }
 
 /// At `conditional`, a foreign `set-bytes-at` commits at the call and survives a later trap; at
@@ -1138,12 +1150,15 @@ async fn sb5_the_read_gate_applies_to_the_read_back() {
     }
 }
 
-#[tokio::test]
-async fn scenario_group_05_sb4_a_foreign_write() {
-    sb4_a_foreign_write_commits_at_the_call_or_is_discarded_by_a_trap().await;
-    sb4_atomic_foreign_set_bytes_counts_toward_the_32_path_cap().await;
-    sb5_a_later_read_in_the_same_invocation_sees_the_write().await;
-    sb5_the_read_gate_applies_to_the_read_back().await;
+#[test]
+fn sb4_a_foreign_bytes_later_read_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        sb4_a_foreign_write_commits_at_the_call_or_is_discarded_by_a_trap,
+        sb4_atomic_foreign_set_bytes_counts_toward_the_32_path_cap,
+        sb5_a_later_read_in_the_same_invocation_sees_the_write,
+        sb5_the_read_gate_applies_to_the_read_back,
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1272,12 +1287,15 @@ async fn gc_e1_repeated_set_bytes_in_one_invocation_leaves_only_the_last_blob() 
     }
 }
 
-#[tokio::test]
-async fn scenario_group_06_sb6_stored_bytes_are() {
-    sb6_stored_bytes_are_charged_to_the_rows_owner_and_a_runs_as_owner_create_charges_the_verb_owner().await;
-    sb7_a_verb_still_cannot_write_the_blob_reference_properties().await;
-    sb8_discovery_advertises_object_binary_write().await;
-    gc_e1_repeated_set_bytes_in_one_invocation_leaves_only_the_last_blob().await;
+#[test]
+fn sb6_stored_bytes_verb_advertises_repeated_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        sb6_stored_bytes_are_charged_to_the_rows_owner_and_a_runs_as_owner_create_charges_the_verb_owner,
+        sb7_a_verb_still_cannot_write_the_blob_reference_properties,
+        sb8_discovery_advertises_object_binary_write,
+        gc_e1_repeated_set_bytes_in_one_invocation_leaves_only_the_last_blob,
+    );
 }
 
 /// E3: a composed child commits at its own success (ADR-0046); a later trap in its parent drops
@@ -1390,11 +1408,14 @@ async fn gc_e6_a_read_racing_an_overwrite_re_resolves() {
     }
 }
 
-#[tokio::test]
-async fn scenario_group_07_gc_e3_a_committed() {
-    gc_e3_a_committed_child_keeps_its_blob_when_the_parent_traps().await;
-    gc_e4_a_hook_that_ends_first_does_not_release_its_callers_pins().await;
-    gc_e6_a_read_racing_an_overwrite_re_resolves().await;
+#[test]
+fn gc_e3_committed_hook_read_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        gc_e3_a_committed_child_keeps_its_blob_when_the_parent_traps,
+        gc_e4_a_hook_that_ends_first_does_not_release_its_callers_pins,
+        gc_e6_a_read_racing_an_overwrite_re_resolves,
+    );
 }
 
 /// ADR-0151 D4: a read that loses its race on every attempt gives up after three re-resolves and answers 503,
@@ -1484,11 +1505,14 @@ async fn gc_a_tree_that_pinned_nothing_does_not_release() {
     }
 }
 
-#[tokio::test]
-async fn scenario_group_08_gc_e6_a_read() {
-    gc_e6_a_read_that_keeps_losing_the_race_answers_503().await;
-    gc_a_commit_refused_for_a_reclaimed_blob_answers_503().await;
-    gc_a_tree_that_pinned_nothing_does_not_release().await;
+#[test]
+fn gc_e6_read_commit_tree_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        gc_e6_a_read_that_keeps_losing_the_race_answers_503,
+        gc_a_commit_refused_for_a_reclaimed_blob_answers_503,
+        gc_a_tree_that_pinned_nothing_does_not_release,
+    );
 }
 
 /// A read-back of a staged `set-bytes` whose blob was reclaimed (its pin expired) is retryable: 503, not
@@ -1592,9 +1616,12 @@ async fn set_bytes_at_on_a_reserved_delegation_path_is_forbidden() {
     }
 }
 
-#[tokio::test]
-async fn scenario_group_09_gc_a_staged_read() {
-    gc_a_staged_read_of_a_reclaimed_blob_answers_503().await;
-    set_bytes_on_an_unresolvable_policy_is_unavailable().await;
-    set_bytes_at_on_a_reserved_delegation_path_is_forbidden().await;
+#[test]
+fn gc_a_staged_unresolvable_reserved_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        gc_a_staged_read_of_a_reclaimed_blob_answers_503,
+        set_bytes_on_an_unresolvable_policy_is_unavailable,
+        set_bytes_at_on_a_reserved_delegation_path_is_forbidden,
+    );
 }

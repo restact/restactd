@@ -213,12 +213,15 @@ async fn own_object_non_owner_refused_whatever_value() {
     }
 }
 
-#[tokio::test]
-async fn scenario_group_01_own_object_owner_cannot() {
-    own_object_owner_cannot_give_away().await;
-    own_object_refused_give_away_changes_nothing().await;
-    own_object_restating_current_owner_is_a_noop().await;
-    own_object_non_owner_refused_whatever_value().await;
+#[test]
+fn own_object_owner_refused_restating_whatever_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        own_object_owner_cannot_give_away,
+        own_object_refused_give_away_changes_nothing,
+        own_object_restating_current_owner_is_a_noop,
+        own_object_non_owner_refused_whatever_value,
+    );
 }
 
 /// 5. An empty or non-string `$owner` is `400 invalid-input`. Regression pin:
@@ -276,12 +279,15 @@ async fn own_object_client_subject_refused() {
     }
 }
 
-#[tokio::test]
-async fn scenario_group_02_own_object_empty_or() {
-    own_object_empty_or_non_string_owner_is_400().await;
-    own_object_authenticated_create_with_owner_is_403().await;
-    own_object_anonymous_create_cannot_assign_owner().await;
-    own_object_client_subject_refused().await;
+#[test]
+fn own_object_empty_authenticated_anonymous_client_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        own_object_empty_or_non_string_owner_is_400,
+        own_object_authenticated_create_with_owner_is_403,
+        own_object_anonymous_create_cannot_assign_owner,
+        own_object_client_subject_refused,
+    );
 }
 
 // ---- verb plane -------------------------------------------------------------
@@ -391,12 +397,15 @@ async fn own_verb_policy_owner_compare_is_exact() {
     }
 }
 
-#[tokio::test]
-async fn scenario_group_03_own_verb_policy_owner() {
-    own_verb_policy_owner_differs_is_403_and_nothing_applies().await;
-    own_verb_policy_owner_equal_is_noop().await;
-    own_verb_policy_owner_non_string_is_400().await;
-    own_verb_policy_owner_compare_is_exact().await;
+#[test]
+fn own_verb_policy_owner_differs_equal_string_compare_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        own_verb_policy_owner_differs_is_403_and_nothing_applies,
+        own_verb_policy_owner_equal_is_noop,
+        own_verb_policy_owner_non_string_is_400,
+        own_verb_policy_owner_compare_is_exact,
+    );
 }
 
 /// 13. A `client:` subject is refused as a verb owner (#254 sequence 3, verb half).
@@ -467,11 +476,14 @@ async fn own_254_variant_b_hook_give_away_refused() {
     }
 }
 
-#[tokio::test]
-async fn scenario_group_04_own_verb_client_subject() {
-    own_verb_client_subject_refused().await;
-    own_254_variant_a_runs_as_owner_give_away_refused().await;
-    own_254_variant_b_hook_give_away_refused().await;
+#[test]
+fn own_verb_client_variant_hook_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        own_verb_client_subject_refused,
+        own_254_variant_a_runs_as_owner_give_away_refused,
+        own_254_variant_b_hook_give_away_refused,
+    );
 }
 
 /// 16. The stamp-free core of P2: a `runs_as=owner` verb cannot change hands in
@@ -615,11 +627,14 @@ async fn f1_bound_set_create_under_runs_as_owner_records_the_deployer() {
     }
 }
 
-#[tokio::test]
-async fn scenario_group_05_own_p2_core_owned() {
-    own_p2_core_owned_runs_as_verb_cannot_change_hands().await;
-    f1_bound_set_create_records_the_caller_as_owner().await;
-    f1_bound_set_create_under_runs_as_owner_records_the_deployer().await;
+#[test]
+fn own_p2_core_create_under_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        own_p2_core_owned_runs_as_verb_cannot_change_hands,
+        f1_bound_set_create_records_the_caller_as_owner,
+        f1_bound_set_create_under_runs_as_owner_records_the_deployer,
+    );
 }
 
 /// 19. A plain `PUT` to an EXISTING ownerless object never records the writer as owner
@@ -722,11 +737,14 @@ async fn f1_review_seize_sequence_fails_on_a_verb_created_object() {
     }
 }
 
-#[tokio::test]
-async fn scenario_group_06_f1_plain_put_on() {
-    f1_plain_put_on_existing_ownerless_object_never_records_an_owner().await;
-    f1_verb_writes_on_existing_ownerless_object_never_record_an_owner().await;
-    f1_review_seize_sequence_fails_on_a_verb_created_object().await;
+#[test]
+fn f1_plain_existing_writes_seize_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        f1_plain_put_on_existing_ownerless_object_never_records_an_owner,
+        f1_verb_writes_on_existing_ownerless_object_never_record_an_owner,
+        f1_review_seize_sequence_fails_on_a_verb_created_object,
+    );
 }
 
 // ---- F1 part 2: an ownerless object's `$policy` is owner-only, owner = anonymous ------
@@ -802,11 +820,14 @@ async fn f1_blob_put_on_existing_ownerless_object_never_records_an_owner() {
     }
 }
 
-#[tokio::test]
-async fn scenario_group_07_f1_policy_write_on() {
-    f1_policy_write_on_ownerless_object_is_refused_for_a_named_caller().await;
-    f1_policy_write_on_ownerless_object_is_admitted_for_the_anonymous_caller().await;
-    f1_blob_put_on_existing_ownerless_object_never_records_an_owner().await;
+#[test]
+fn f1_policy_write_ownerless_existing_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        f1_policy_write_on_ownerless_object_is_refused_for_a_named_caller,
+        f1_policy_write_on_ownerless_object_is_admitted_for_the_anonymous_caller,
+        f1_blob_put_on_existing_ownerless_object_never_records_an_owner,
+    );
 }
 
 /// 25. M6 (restact#254 F1 review, flipped by restact#276): a bearer whose `sub` is literally
@@ -1027,11 +1048,14 @@ async fn s375_data_plane_write_to_ownerless_object_honours_the_anchors_write_pol
     }
 }
 
-#[tokio::test]
-async fn scenario_group_08_f1_m6_bearer_with() {
-    f1_m6_bearer_with_sub_anonymous_is_refused().await;
-    i1_legacy_dollar_name_declarations_never_govern_data_writes().await;
-    s375_data_plane_write_to_ownerless_object_honours_the_anchors_write_policy().await;
+#[test]
+fn f1_m6_bearer_dollar_plane_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        f1_m6_bearer_with_sub_anonymous_is_refused,
+        i1_legacy_dollar_name_declarations_never_govern_data_writes,
+        s375_data_plane_write_to_ownerless_object_honours_the_anchors_write_policy,
+    );
 }
 
 /// Verb plane: bob's verb writes `ws/x` through a foreign `set-at` and through a bound
@@ -1186,11 +1210,14 @@ async fn s375_owner_matcher_means_the_anchors_owner() {
     }
 }
 
-#[tokio::test]
-async fn scenario_group_09_s375_verb_write_to() {
-    s375_verb_write_to_ownerless_object_honours_the_anchors_write_policy().await;
-    s375_bound_set_refusal_is_exact_and_the_allowed_caller_lands().await;
-    s375_owner_matcher_means_the_anchors_owner().await;
+#[test]
+fn s375_verb_write_refusal_matcher_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        s375_verb_write_to_ownerless_object_honours_the_anchors_write_policy,
+        s375_bound_set_refusal_is_exact_and_the_allowed_caller_lands,
+        s375_owner_matcher_means_the_anchors_owner,
+    );
 }
 
 /// An anchor bob cannot even read: the data plane and the verb plane both answer 404 (a non-reader
@@ -1306,9 +1333,12 @@ async fn s407_inherited_value_gated_at_the_holder_on_every_store() {
     }
 }
 
-#[tokio::test]
-async fn scenario_group_10_s375_unreadable_anchor_refuses() {
-    s375_unreadable_anchor_refuses_the_bound_set_and_leaves_the_object_alone().await;
-    s375_governed_creation_refuses_an_ownerless_write_with_no_anchor().await;
-    s407_inherited_value_gated_at_the_holder_on_every_store().await;
+#[test]
+fn s375_unreadable_anchor_creation_value_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        s375_unreadable_anchor_refuses_the_bound_set_and_leaves_the_object_alone,
+        s375_governed_creation_refuses_an_ownerless_write_with_no_anchor,
+        s407_inherited_value_gated_at_the_holder_on_every_store,
+    );
 }

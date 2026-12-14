@@ -555,23 +555,29 @@ async fn write_rules_char_path_refusals_on_every_method() {
     }
 }
 
-#[tokio::test]
-async fn write_rules_char_deploy_cases() {
-    write_rules_char_deploy_refusals().await;
-    write_rules_char_deploy_clamps_the_limits().await;
-    write_rules_char_deploy_size_caps().await;
-    write_rules_char_unknown_kind_is_an_action().await;
-    write_rules_char_deploy_accepted_values_are_recorded().await;
-    write_rules_char_script_llm_needs_the_connector().await;
-    write_rules_char_deploy_exact_and_precedence().await;
+#[test]
+fn write_rules_char_deploy_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        write_rules_char_deploy_refusals,
+        write_rules_char_deploy_clamps_the_limits,
+        write_rules_char_deploy_size_caps,
+        write_rules_char_unknown_kind_is_an_action,
+        write_rules_char_deploy_accepted_values_are_recorded,
+        write_rules_char_script_llm_needs_the_connector,
+        write_rules_char_deploy_exact_and_precedence,
+    );
 }
 
-#[tokio::test]
-async fn write_rules_char_put_core_cases() {
-    write_rules_char_put_refusals().await;
-    write_rules_char_put_paths().await;
-    write_rules_char_put_owner_and_null().await;
-    write_rules_char_put_secrets_mount().await;
+#[test]
+fn write_rules_char_put_core_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        write_rules_char_put_refusals,
+        write_rules_char_put_paths,
+        write_rules_char_put_owner_and_null,
+        write_rules_char_put_secrets_mount,
+    );
 }
 
 #[tokio::test]

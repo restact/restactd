@@ -114,11 +114,13 @@ fn p3_headroom() {
 }
 
 #[test]
-fn scenario_group_01_p1_max_connections_parse() {
-    p1_max_connections_parse();
-    p2_deadline_parse_for_both_variables();
-    p3_nofile_plan();
-    p3_headroom();
+fn p1_max_connections_parse_plan_cases() {
+    crate::tests::test_support::run_cases!(
+        p1_max_connections_parse,
+        p2_deadline_parse_for_both_variables,
+        p3_nofile_plan,
+        p3_headroom,
+    );
 }
 
 fn p4_cap_below_limits_warning() {
@@ -187,11 +189,13 @@ fn p8_probe_bind_parse() {
 }
 
 #[test]
-fn scenario_group_02_p4_cap_below_limits() {
-    p4_cap_below_limits_warning();
-    p5_refusal_log_is_throttled();
-    p7_head_envelope_stays_within_seven_eighths_of_the_limit();
-    p8_probe_bind_parse();
+fn p4_cap_below_throttled_envelope_bind_cases() {
+    crate::tests::test_support::run_cases!(
+        p4_cap_below_limits_warning,
+        p5_refusal_log_is_throttled,
+        p7_head_envelope_stays_within_seven_eighths_of_the_limit,
+        p8_probe_bind_parse,
+    );
 }
 
 // ------------------------------------------------- send-stall guard on duplex (paused)
@@ -257,12 +261,16 @@ async fn l15e_each_read_is_progress_and_restarts_the_timer() {
     assert_eq!(reader.await.unwrap(), BIG_LEN);
 }
 
-#[tokio::test(start_paused = true)]
-async fn scenario_group_12_l14d_a_client_that() {
-    l14d_a_client_that_reads_nothing_is_cut_at_the_send_deadline().await;
-    l14e_a_pause_longer_than_the_deadline_is_a_stall_even_between_reads().await;
-    l15d_a_reading_client_is_not_cut().await;
-    l15e_each_read_is_progress_and_restarts_the_timer().await;
+/// Each case runs on its own paused-clock runtime: their timers and clock advances must not meet.
+#[test]
+fn l14d_a_client_pause_reading_read_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        paused;
+        l14d_a_client_that_reads_nothing_is_cut_at_the_send_deadline,
+        l14e_a_pause_longer_than_the_deadline_is_a_stall_even_between_reads,
+        l15d_a_reading_client_is_not_cut,
+        l15e_each_read_is_progress_and_restarts_the_timer,
+    );
 }
 
 // ---------------------------------------------------------------- loop fixtures
@@ -556,12 +564,15 @@ async fn l3_a_closed_holder_frees_its_permit() {
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
 }
 
-#[tokio::test]
-async fn scenario_group_04_p6_send_stall_guard() {
-    p6_send_stall_guard_forwards_vectored_writes().await;
-    l1_the_cap_holds_and_the_overflow_gets_a_reset_with_no_bytes().await;
-    l2_counted_connections_are_served().await;
-    l3_a_closed_holder_frees_its_permit().await;
+#[test]
+fn p6_send_stall_holds_connections_closed_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        p6_send_stall_guard_forwards_vectored_writes,
+        l1_the_cap_holds_and_the_overflow_gets_a_reset_with_no_bytes,
+        l2_counted_connections_are_served,
+        l3_a_closed_holder_frees_its_permit,
+    );
 }
 
 async fn l4_the_permit_returns_on_every_path_and_never_twice() {
@@ -662,12 +673,15 @@ async fn l8_a_slow_handler_is_not_cut_by_the_head_deadline() {
     assert_eq!(body, b"slept");
 }
 
-#[tokio::test]
-async fn scenario_group_05_l4_the_permit_returns() {
-    l4_the_permit_returns_on_every_path_and_never_twice().await;
-    l6_a_slowloris_head_is_cut_without_a_response().await;
-    l7_an_idle_keep_alive_connection_is_closed().await;
-    l8_a_slow_handler_is_not_cut_by_the_head_deadline().await;
+#[test]
+fn l4_the_permit_slowloris_idle_slow_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        l4_the_permit_returns_on_every_path_and_never_twice,
+        l6_a_slowloris_head_is_cut_without_a_response,
+        l7_an_idle_keep_alive_connection_is_closed,
+        l8_a_slow_handler_is_not_cut_by_the_head_deadline,
+    );
 }
 
 async fn l9_a_streaming_response_is_not_cut_by_the_head_deadline() {
@@ -715,12 +729,15 @@ async fn l12_an_h2_preface_is_refused_by_the_http1_connection() {
     assert!(seen.is_empty() || seen.starts_with(b"HTTP/1.1 "), "never an h2 frame: {seen:?}");
 }
 
-#[tokio::test]
-async fn scenario_group_06_l9_a_streaming_response() {
-    l9_a_streaming_response_is_not_cut_by_the_head_deadline().await;
-    l10_a_slow_body_is_not_cut_by_the_head_deadline().await;
-    l11_the_head_limit().await;
-    l12_an_h2_preface_is_refused_by_the_http1_connection().await;
+#[test]
+fn l9_a_streaming_slow_head_preface_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        l9_a_streaming_response_is_not_cut_by_the_head_deadline,
+        l10_a_slow_body_is_not_cut_by_the_head_deadline,
+        l11_the_head_limit,
+        l12_an_h2_preface_is_refused_by_the_http1_connection,
+    );
 }
 
 async fn l13_connect_info_carries_the_peer_address() {
@@ -831,11 +848,15 @@ async fn l17_off_means_no_timer_of_any_kind() {
     assert_eq!(srv.stats.open(), 3, "a default deadline survived `off`");
 }
 
-#[tokio::test(start_paused = true)]
-async fn scenario_group_13_l5_a_zero_byte() {
-    l5_a_zero_byte_connection_is_cut_at_the_header_deadline().await;
-    l14_a_stalled_socket_is_cut_at_the_send_deadline().await;
-    l17_off_means_no_timer_of_any_kind().await;
+/// Each case runs on its own paused-clock runtime: their timers and clock advances must not meet.
+#[test]
+fn l5_a_zero_stalled_means_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        paused;
+        l5_a_zero_byte_connection_is_cut_at_the_header_deadline,
+        l14_a_stalled_socket_is_cut_at_the_send_deadline,
+        l17_off_means_no_timer_of_any_kind,
+    );
 }
 
 async fn l18_pipelined_requests_are_answered_in_order() {
@@ -850,12 +871,15 @@ async fn l18_pipelined_requests_are_answered_in_order() {
     }
 }
 
-#[tokio::test]
-async fn scenario_group_07_l13_connect_info_carries() {
-    l13_connect_info_carries_the_peer_address().await;
-    l15r_a_client_that_keeps_reading_is_not_cut().await;
-    l16_graceful_shutdown_delivers_the_in_flight_response().await;
-    l18_pipelined_requests_are_answered_in_order().await;
+#[test]
+fn l13_connect_info_client_shutdown_requests_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        l13_connect_info_carries_the_peer_address,
+        l15r_a_client_that_keeps_reading_is_not_cut,
+        l16_graceful_shutdown_delivers_the_in_flight_response,
+        l18_pipelined_requests_are_answered_in_order,
+    );
 }
 
 async fn l19_an_upgrade_request_is_answered_as_a_plain_request() {
@@ -972,12 +996,15 @@ async fn l23_the_probe_loop_finishing_first_does_not_end_the_main_drain() {
     assert_eq!(t.on_stop_calls.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
-async fn scenario_group_08_l19_an_upgrade_request() {
-    l19_an_upgrade_request_is_answered_as_a_plain_request().await;
-    l20_http10_keep_alive_is_honoured().await;
-    l21_expect_100_continue_is_honoured().await;
-    l23_the_probe_loop_finishing_first_does_not_end_the_main_drain().await;
+#[test]
+fn l19_an_upgrade_keep_continue_probe_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        l19_an_upgrade_request_is_answered_as_a_plain_request,
+        l20_http10_keep_alive_is_honoured,
+        l21_expect_100_continue_is_honoured,
+        l23_the_probe_loop_finishing_first_does_not_end_the_main_drain,
+    );
 }
 
 async fn l23b_the_main_loop_finishing_first_does_not_end_the_probe_drain() {
@@ -1041,11 +1068,14 @@ async fn l25_a_main_loop_that_ends_early_takes_the_normal_shutdown_path() {
     assert_eq!(ended.faulted, Some("main"));
 }
 
-#[tokio::test]
-async fn scenario_group_09_l23b_the_main_loop() {
-    l23b_the_main_loop_finishing_first_does_not_end_the_probe_drain().await;
-    l25_a_probe_loop_that_ends_early_takes_the_normal_shutdown_path().await;
-    l25_a_main_loop_that_ends_early_takes_the_normal_shutdown_path().await;
+#[test]
+fn l23b_the_main_probe_loop_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        l23b_the_main_loop_finishing_first_does_not_end_the_probe_drain,
+        l25_a_probe_loop_that_ends_early_takes_the_normal_shutdown_path,
+        l25_a_main_loop_that_ends_early_takes_the_normal_shutdown_path,
+    );
 }
 
 /// ADR-0169: the boot read-back expects the kernel's doubled value on Linux and warns, naming the sysctl,
@@ -1130,11 +1160,13 @@ fn s9_a_zero_share_leaves_no_entry() {
 }
 
 #[test]
-fn scenario_group_03_s1_per_source_parse() {
-    s1_per_source_parse();
-    s2_source_key_groups_addresses();
-    s9_share_entries_are_removed_when_the_last_connection_drops();
-    s9_a_zero_share_leaves_no_entry();
+fn s1_per_source_groups_entries_zero_cases() {
+    crate::tests::test_support::run_cases!(
+        s1_per_source_parse,
+        s2_source_key_groups_addresses,
+        s9_share_entries_are_removed_when_the_last_connection_drops,
+        s9_a_zero_share_leaves_no_entry,
+    );
 }
 
 /// A client socket bound to `from` before it connects, or None when the address cannot be bound here.
@@ -1194,11 +1226,14 @@ async fn s5_another_source_is_served_while_the_first_is_at_its_share() {
     assert!(read_until_closed(&mut over, REAL_BOUND).await.is_empty(), "the first source is still at its share");
 }
 
-#[tokio::test]
-async fn scenario_group_10_s3_a_source_over() {
-    s3_a_source_over_its_share_is_reset_with_no_bytes().await;
-    s4_closing_a_connection_frees_the_source_a_slot().await;
-    s5_another_source_is_served_while_the_first_is_at_its_share().await;
+#[test]
+fn s3_a_source_connection_served_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        s3_a_source_over_its_share_is_reset_with_no_bytes,
+        s4_closing_a_connection_frees_the_source_a_slot,
+        s5_another_source_is_served_while_the_first_is_at_its_share,
+    );
 }
 
 async fn s6_a_refused_source_holds_no_global_slot() {
@@ -1276,9 +1311,12 @@ async fn s8_the_share_warning_names_the_variable_and_never_the_peer() {
     assert!(!all.contains("127.0.0.1") && !all.contains(&peer.port().to_string()), "the line names no source: {all}");
 }
 
-#[tokio::test]
-async fn scenario_group_11_s6_a_refused_source() {
-    s6_a_refused_source_holds_no_global_slot().await;
-    s7_the_share_is_checked_before_the_global_permit().await;
-    s8_the_share_warning_names_the_variable_and_never_the_peer().await;
+#[test]
+fn s6_a_refused_share_warning_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        s6_a_refused_source_holds_no_global_slot,
+        s7_the_share_is_checked_before_the_global_permit,
+        s8_the_share_warning_names_the_variable_and_never_the_peer,
+    );
 }

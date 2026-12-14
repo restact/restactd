@@ -386,36 +386,44 @@ fn fsb_every_backend_refuses_a_batch_whose_last_row_names_an_absent_blob_without
 
 #[test]
 fn fsb_fast_and_slow_path_key_failure_rollback_cases() {
-    fsb_fast_path_failure_at_the_middle_key_leaves_every_row_as_it_was();
-    fsb_fast_path_failure_at_the_first_key_leaves_every_row_as_it_was();
-    fsb_fast_path_failure_at_the_last_key_leaves_every_row_as_it_was();
-    fsb_slow_path_failure_at_the_middle_key_leaves_rows_and_counts_as_they_were();
-    fsb_slow_path_failure_at_the_first_key_leaves_rows_and_counts_as_they_were();
-    fsb_slow_path_failure_at_the_last_key_leaves_rows_and_counts_as_they_were();
+    crate::tests::test_support::run_cases!(
+        fsb_fast_path_failure_at_the_middle_key_leaves_every_row_as_it_was,
+        fsb_fast_path_failure_at_the_first_key_leaves_every_row_as_it_was,
+        fsb_fast_path_failure_at_the_last_key_leaves_every_row_as_it_was,
+        fsb_slow_path_failure_at_the_middle_key_leaves_rows_and_counts_as_they_were,
+        fsb_slow_path_failure_at_the_first_key_leaves_rows_and_counts_as_they_were,
+        fsb_slow_path_failure_at_the_last_key_leaves_rows_and_counts_as_they_were,
+    );
 }
 
 #[test]
 fn fsb_new_key_index_repeat_and_cap_rollback_cases() {
-    fsb_a_new_key_before_the_failure_is_neither_readable_nor_listed();
-    fsb_an_index_write_failure_after_a_new_state_file_removes_that_file();
-    fsb_a_repeated_path_returns_to_its_value_before_the_batch();
-    fsb_creates_under_a_cap_leave_the_owner_counts_exact_when_the_batch_is_refused();
-    fsb_a_refused_batch_that_raised_blob_refs_never_leaves_them_lower();
+    crate::tests::test_support::run_cases!(
+        fsb_a_new_key_before_the_failure_is_neither_readable_nor_listed,
+        fsb_an_index_write_failure_after_a_new_state_file_removes_that_file,
+        fsb_a_repeated_path_returns_to_its_value_before_the_batch,
+        fsb_creates_under_a_cap_leave_the_owner_counts_exact_when_the_batch_is_refused,
+        fsb_a_refused_batch_that_raised_blob_refs_never_leaves_them_lower,
+    );
 }
 
 #[test]
 fn fsb_torn_vs_rolled_back_fault_and_blob_ref_cases() {
-    fsb_a_refused_batch_whose_rollback_fails_answers_the_torn_fault();
-    fsb_a_refused_batch_that_was_put_back_answers_the_rolled_back_fault();
-    fsb_a_shadow_that_cannot_be_removed_for_an_unwritten_row_does_not_tear_the_batch();
-    fsb_a_rolled_back_batch_gives_back_the_blob_references_it_raised();
-    fsb_a_torn_batch_keeps_the_blob_references_it_raised();
-    fsb_an_absent_blob_on_the_batch_path_stays_the_blob_gone_fault();
+    crate::tests::test_support::run_cases!(
+        fsb_a_refused_batch_whose_rollback_fails_answers_the_torn_fault,
+        fsb_a_refused_batch_that_was_put_back_answers_the_rolled_back_fault,
+        fsb_a_shadow_that_cannot_be_removed_for_an_unwritten_row_does_not_tear_the_batch,
+        fsb_a_rolled_back_batch_gives_back_the_blob_references_it_raised,
+        fsb_a_torn_batch_keeps_the_blob_references_it_raised,
+        fsb_an_absent_blob_on_the_batch_path_stays_the_blob_gone_fault,
+    );
 }
 
 #[test]
 fn fsb_pre_write_fault_unfaulted_control_and_absent_blob_cases() {
-    fsb_a_fault_before_any_row_is_written_is_a_rolled_back_refusal_with_the_counts_restored();
-    fsb_control_unfaulted_batches_land_whole();
-    fsb_every_backend_refuses_a_batch_whose_last_row_names_an_absent_blob_without_writing_the_earlier_rows();
+    crate::tests::test_support::run_cases!(
+        fsb_a_fault_before_any_row_is_written_is_a_rolled_back_refusal_with_the_counts_restored,
+        fsb_control_unfaulted_batches_land_whole,
+        fsb_every_backend_refuses_a_batch_whose_last_row_names_an_absent_blob_without_writing_the_earlier_rows,
+    );
 }

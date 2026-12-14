@@ -666,35 +666,43 @@ fn a_blob_read_error_answers_missing_and_logs_one_warn() {
 
 #[test]
 fn process_artifact_boot_key_cap_and_query_protocol_cases() {
-    the_request_hands_the_worker_the_boot_key_and_never_the_cache_key();
-    the_request_carries_the_artifact_answer_cap();
-    without_a_compile_cache_a_worker_is_handed_no_boot_key();
-    an_artifact_ask_is_answered_with_boot_key_bytes_the_worker_can_open();
-    a_malformed_query_is_a_protocol_fault_decided_before_any_compile();
-    a_fingerprint_mismatch_fails_internal_and_logs_both_prints();
+    crate::tests::test_support::run_cases!(
+        the_request_hands_the_worker_the_boot_key_and_never_the_cache_key,
+        the_request_carries_the_artifact_answer_cap,
+        without_a_compile_cache_a_worker_is_handed_no_boot_key,
+        an_artifact_ask_is_answered_with_boot_key_bytes_the_worker_can_open,
+        a_malformed_query_is_a_protocol_fault_decided_before_any_compile,
+        a_fingerprint_mismatch_fails_internal_and_logs_both_prints,
+    );
 }
 
 #[test]
 fn process_artifact_missing_compile_deadline_and_charge_cases() {
-    a_missing_blob_answers_missing_not_failed_and_compiles_nothing();
-    a_failed_compile_answers_with_the_in_process_status();
-    a_compile_past_the_request_deadline_answers_failed_deadline();
-    a_charge_refusal_is_remembered_so_a_second_ask_spawns_no_child();
+    crate::tests::test_support::run_cases!(
+        a_missing_blob_answers_missing_not_failed_and_compiles_nothing,
+        a_failed_compile_answers_with_the_in_process_status,
+        a_compile_past_the_request_deadline_answers_failed_deadline,
+        a_charge_refusal_is_remembered_so_a_second_ask_spawns_no_child,
+    );
 }
 
 #[test]
 fn process_artifact_reload_ring_and_query_limit_cases() {
-    a_second_ask_in_one_exchange_is_a_reload();
-    a_reload_takes_the_requests_principals_ring_turn_whatever_the_query_names();
-    a_first_ask_cannot_claim_the_reload_class();
-    the_257th_artifact_query_fails_internal_and_reaps_the_worker();
-    a_pinned_runner_is_served_from_the_memo_after_its_file_is_gone();
+    crate::tests::test_support::run_cases!(
+        a_second_ask_in_one_exchange_is_a_reload,
+        a_reload_takes_the_requests_principals_ring_turn_whatever_the_query_names,
+        a_first_ask_cannot_claim_the_reload_class,
+        the_257th_artifact_query_fails_internal_and_reaps_the_worker,
+        a_pinned_runner_is_served_from_the_memo_after_its_file_is_gone,
+    );
 }
 
 #[test]
 fn process_artifact_exchange_deadline_and_blob_bounds_cases() {
-    a_hung_compile_without_a_request_deadline_ends_at_the_exchange_deadline();
-    an_oversized_blob_is_refused_before_it_is_read();
-    a_blob_exactly_at_the_cap_is_still_compiled_and_served();
-    a_blob_read_error_answers_missing_and_logs_one_warn();
+    crate::tests::test_support::run_cases!(
+        a_hung_compile_without_a_request_deadline_ends_at_the_exchange_deadline,
+        an_oversized_blob_is_refused_before_it_is_read,
+        a_blob_exactly_at_the_cap_is_still_compiled_and_served,
+        a_blob_read_error_answers_missing_and_logs_one_warn,
+    );
 }

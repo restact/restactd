@@ -332,27 +332,33 @@ async fn a_charged_multi_frame_body_whose_rounded_frames_exceed_the_charge_does_
 
 #[test]
 fn response_budget_charge_rounding_and_frame_cases() {
-    charges_fill_to_exactly_the_cap_and_the_next_is_refused_untaken();
-    a_charge_rounds_up_to_the_next_kib();
-    sixteen_threads_never_see_more_than_the_cap_and_end_at_zero();
-    a_charge_above_the_cap_takes_the_whole_cap_and_runs_alone();
-    a_frame_keeps_its_charge_until_the_last_clone_of_its_bytes_drops();
-    the_wrapping_body_forwards_an_exact_size_hint_and_the_bytes();
+    crate::tests::test_support::run_cases!(
+        charges_fill_to_exactly_the_cap_and_the_next_is_refused_untaken,
+        a_charge_rounds_up_to_the_next_kib,
+        sixteen_threads_never_see_more_than_the_cap_and_end_at_zero,
+        a_charge_above_the_cap_takes_the_whole_cap_and_runs_alone,
+        a_frame_keeps_its_charge_until_the_last_clone_of_its_bytes_drops,
+        the_wrapping_body_forwards_an_exact_size_hint_and_the_bytes,
+    );
 }
 
 #[test]
 fn response_budget_parsers_static_scan_and_take_cases() {
-    the_budget_parser_takes_the_default_off_a_number_in_range_and_refuses_the_rest();
-    the_send_buffer_parser_takes_the_default_off_a_number_in_range_and_refuses_the_rest();
-    every_streamed_body_site_in_production_code_is_classified();
-    the_default_budget_fits_every_in_flight_object_and_the_exemption_is_64_kib();
-    the_http1_builder_pins_the_queue_strategy();
-    take_after_exhaustion_is_none_and_take_zero_takes_nothing();
+    crate::tests::test_support::run_cases!(
+        the_budget_parser_takes_the_default_off_a_number_in_range_and_refuses_the_rest,
+        the_send_buffer_parser_takes_the_default_off_a_number_in_range_and_refuses_the_rest,
+        every_streamed_body_site_in_production_code_is_classified,
+        the_default_budget_fits_every_in_flight_object_and_the_exemption_is_64_kib,
+        the_http1_builder_pins_the_queue_strategy,
+        take_after_exhaustion_is_none_and_take_zero_takes_nothing,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn response_budget_waiter_fifo_and_cancellation_cases() {
-    a_waiting_charge_is_served_in_order_and_a_later_small_one_cannot_jump_it().await;
-    freeing_less_than_a_waiter_needs_does_not_let_a_later_try_charge_through().await;
-    a_cancelled_wait_leaves_the_budget_where_it_was_and_a_later_waiter_completes().await;
+    crate::tests::test_support::run_async_cases!(
+        a_waiting_charge_is_served_in_order_and_a_later_small_one_cannot_jump_it,
+        freeing_less_than_a_waiter_needs_does_not_let_a_later_try_charge_through,
+        a_cancelled_wait_leaves_the_budget_where_it_was_and_a_later_waiter_completes,
+    );
 }

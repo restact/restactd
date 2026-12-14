@@ -560,33 +560,41 @@ async fn the_probe_router_refuses_the_field_and_answers_a_plain_probe() {
 
 #[test]
 fn write_scope_parsing_matching_vary_and_cors_cases() {
-    a_list_of_strings_parses_and_echoes_as_received();
-    the_token_none_is_the_only_bare_item();
-    everything_else_is_refused();
-    seventeen_members_are_refused_sixteen_are_not();
-    a_member_is_a_concrete_object_path_as_written_after_v1();
-    contains_matches_on_a_segment_boundary();
-    field_lines_are_combined_before_parsing();
-    the_dispatcher_and_the_scope_check_classify_a_tail_alike();
-    vary_keeps_what_is_listed_and_defers_to_a_star_or_no_store();
-    the_cors_layer_lists_the_field_both_ways();
+    crate::tests::test_support::run_cases!(
+        a_list_of_strings_parses_and_echoes_as_received,
+        the_token_none_is_the_only_bare_item,
+        everything_else_is_refused,
+        seventeen_members_are_refused_sixteen_are_not,
+        a_member_is_a_concrete_object_path_as_written_after_v1,
+        contains_matches_on_a_segment_boundary,
+        field_lines_are_combined_before_parsing,
+        the_dispatcher_and_the_scope_check_classify_a_tail_alike,
+        vary_keeps_what_is_listed_and_defers_to_a_star_or_no_store,
+        the_cors_layer_lists_the_field_both_ways,
+    );
 }
 
-#[tokio::test]
-async fn write_scope_route_gating_echo_and_vary_cases() {
-    a_route_that_does_not_read_the_field_refuses_it().await;
-    a_verb_property_route_refuses_the_field_for_every_method().await;
-    a_malformed_field_on_a_reading_route_is_a_400_that_runs_nothing().await;
-    an_applied_scope_is_echoed_on_every_answer_but_the_400().await;
-    a_cacheable_read_that_carries_the_field_varies_on_it().await;
+#[test]
+fn write_scope_route_gating_echo_and_vary_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        a_route_that_does_not_read_the_field_refuses_it,
+        a_verb_property_route_refuses_the_field_for_every_method,
+        a_malformed_field_on_a_reading_route_is_a_400_that_runs_nothing,
+        an_applied_scope_is_echoed_on_every_answer_but_the_400,
+        a_cacheable_read_that_carries_the_field_varies_on_it,
+    );
 }
 
-#[tokio::test]
-async fn write_scope_enforcement_auth_facet_and_probe_cases() {
-    an_own_write_outside_the_scope_is_refused_whatever_is_at_the_target().await;
-    an_own_write_inside_the_scope_behaves_as_it_does_with_none().await;
-    none_refuses_every_own_write_and_admits_a_read().await;
-    the_scope_does_not_replace_authentication_or_the_policy_gate().await;
-    the_facet_route_passes_the_field_through_the_gate().await;
-    the_probe_router_refuses_the_field_and_answers_a_plain_probe().await;
+#[test]
+fn write_scope_enforcement_auth_facet_and_probe_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        an_own_write_outside_the_scope_is_refused_whatever_is_at_the_target,
+        an_own_write_inside_the_scope_behaves_as_it_does_with_none,
+        none_refuses_every_own_write_and_admits_a_read,
+        the_scope_does_not_replace_authentication_or_the_policy_gate,
+        the_facet_route_passes_the_field_through_the_gate,
+        the_probe_router_refuses_the_field_and_answers_a_plain_probe,
+    );
 }

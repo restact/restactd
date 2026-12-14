@@ -1218,6 +1218,9 @@ mod tests {
         }
     }
 
+    /// A `2026-07-28` `tools/list`: the version rides the header AND the per-request
+    /// `_meta` (that revision has no `initialize`), plus SEP-2243's `Mcp-Method` header.
+    // ---- SEP-2549: 2026-07-28 requires ttlMs + cacheScope on list results ----
     async fn tools_list_2026(state: &Arc<AppState>) -> (StatusCode, Value) {
         let body = json!({
             "jsonrpc": "2.0", "id": 1, "method": "tools/list",
@@ -1253,6 +1256,12 @@ mod tests {
         with_mcp_enabled(mk_state(Arc::new(exec), jwt, Default::default()))
     }
 
+    /// `list_verbs_entry_carries_a_declared_description`: ADR-0102 T7 — the facet's `list_verbs` entry carries a declared
+    /// description (it passes the redacted descriptor through verbatim, but
+    /// this proves the wiring end to end rather than assuming it).
+    ///
+    /// `list_verbs_entry_carries_declared_schemas`: ADR-0137 T8 — the facet's `list_verbs` entry carries the declared schemas (the redacted
+    /// descriptor passes through verbatim; this proves the wiring end to end).
     #[tokio::test]
     async fn list_verbs_carries_declared_description_and_schemas() {
         // Declared description via executor deploy.
@@ -1321,6 +1330,8 @@ mod tests {
 
     // ---- D4/D6.1: invoke_verb ------------------------------------------
 
+    /// `invoke_verb_refuses_a_scheme_qualified_route`: A route that begins with a scheme names no verb on this host: the facet refuses it as it
+    /// refuses an unaddressable route, and runs nothing.
     #[tokio::test]
     async fn invoke_verb_happy_path_scheme_refusal_and_error_envelopes() {
         let state = state_with_native(VerbKind::Function, "demo:hello", Policy::default_for("anonymous"), None);
@@ -1352,6 +1363,7 @@ mod tests {
         assert!(body.get("result").is_none());
     }
 
+    /// The verb's own HTTP body, via the data plane, for the byte-for-byte comparison.
     async fn http_body(state: &Arc<AppState>, route: &str) -> String {
         let req = Request::builder()
             .method("GET")
@@ -1365,6 +1377,7 @@ mod tests {
         String::from_utf8(bytes.to_vec()).unwrap()
     }
 
+    /// A `2026-07-28` `tools/call`: the version rides the header and the per-request `_meta`.
     async fn mcp_call_2026(state: &Arc<AppState>, route: &str) -> (StatusCode, Value) {
         let body = json!({
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -1391,6 +1404,9 @@ mod tests {
         send(state, req).await
     }
 
+    /// `assert_non_object_result_is_text`: On the revisions that type `structuredContent` as an object (2025-06-18, 2025-11-25) a
+    /// non-object JSON success, or a body with repeated keys, is text only: the field is absent
+    /// and the text is the HTTP body unchanged.
     #[tokio::test]
     async fn invoke_verb_2025_and_2026_json_result_shaping() {
         // Register all raw-body test verbs on ONE shared AppState.
@@ -1460,6 +1476,8 @@ mod tests {
 
     use base64::Engine as _;
 
+    /// A `tools/call` of `invoke_verb` under `version` (`None`: no `MCP-Protocol-Version` header,
+    /// which rmcp records as 2025-03-26). `2026-07-28` also rides the per-request `_meta`.
     async fn invoke_under(state: &Arc<AppState>, version: Option<&str>, route: &str) -> Value {
         let mut params = json!({"name": "invoke_verb", "arguments": {"route": route}});
         if version == Some("2026-07-28") {
@@ -1488,6 +1506,7 @@ mod tests {
         resp["result"].clone()
     }
 
+    /// The one embedded `resource` block of `result`: `(uri, mimeType, decoded blob bytes)`.
     fn sole_blob(result: &Value) -> (String, String, Vec<u8>) {
         let content = result["content"].as_array().expect("content array");
         assert_eq!(content.len(), 1, "exactly one block, no U+FFFD text twin: {result}");
@@ -1500,6 +1519,15 @@ mod tests {
 
     const NON_UTF8: [u8; 6] = [0x89, 0x00, 0xFF, 0xFE, 0x80, 0xC3];
 
+    /// `undeclared_json_object_is_structured_with_text`: A verb with no declared type and a JSON object body is structured, with the text block.
+    ///
+    /// `undeclared_utf8_non_json_is_text`: An undeclared UTF-8 body that is not JSON is one text block.
+    ///
+    /// `undeclared_invalid_utf8_is_an_octet_stream_blob`: An undeclared body that is not UTF-8 is an octet-stream blob with the exact bytes.
+    ///
+    /// `declared_produces_json_is_structured`: A verb whose definition declares `produces: application/json` is structured by media type.
+    ///
+    /// `declared_text_plain_json_looking_body_stays_text`: A declared `text/plain` body that parses as JSON stays text: the declared type decides.
     #[tokio::test]
     async fn invoke_verb_undeclared_and_declared_produces_content_classification() {
         let store = Arc::new(MemStore::new());
@@ -1521,7 +1549,8 @@ mod tests {
         assert_eq!(r["content"][0]["text"], r#"{ "a" : 1 }"#, "{r}");
 
         let r = invoke_under(&state, Some("2025-11-25"), "demo:t").await;
-        assert!(r.get("structuredContent").is_none() && r["content"].as_array().unwrap().len() == 1);
+        assert!(r.get("structuredContent").is_none(), "no structuredContent is attached");
+        assert!(r["content"].as_array().unwrap().len() == 1, "exactly one content block");
         assert_eq!(r["content"][0]["text"], "hello, world");
 
         let r = invoke_under(&state, Some("2025-11-25"), "demo:b").await;
@@ -1537,6 +1566,13 @@ mod tests {
         assert_eq!(r["content"][0]["text"], r#"{"k":true}"#);
     }
 
+    /// `blob_resource_uri_is_percent_encoded`: The resource uri percent-encodes the object path (space, `#`) and keeps `/`.
+    ///
+    /// `get_object_of_a_blob_object_is_a_resource_block_with_the_exact_bytes`: a `$blob` object comes back as the exact bytes.
+    ///
+    /// `invoke_verb_octet_stream_output_is_a_resource_block_with_the_exact_bytes`: an octet-stream verb output is a resource block with the exact bytes.
+    ///
+    /// `invoke_verb_image_output_is_an_image_block_base64_exact`: `image/png` bytes are an `image` block, base64-exact.
     #[tokio::test]
     async fn blob_resource_get_object_and_invoke_verb_binary_image_outputs() {
         let store = Arc::new(MemStore::new());
@@ -1595,6 +1631,17 @@ mod tests {
         assert_eq!((bytes, mime.as_str()), (vec![b'c', b'a', b'f', 0xE9], "text/plain; charset=iso-8859-1"));
     }
 
+    /// `text_plain_number_is_text_only_on_2026_07_28`: a `text/plain` `42` is text on 2026-07-28 (the media type, not the parse, decides).
+    ///
+    /// `json_number_is_structured_on_2026_07_28`: an `application/json` `42` stays structured on 2026-07-28.
+    ///
+    /// `json_object_with_nul_is_structured_on_both_revisions`: a JSON object holding U+0000 is structured content with the body as the text block.
+    ///
+    /// `json_object_with_repeated_keys_is_text_only_by_media_type`: repeated keys in an `application/json` object are text only.
+    ///
+    /// `json_object_with_the_reserved_member_name_is_text_only_by_media_type`: the reserved member name in an `application/json` object is text only, the body the exact text.
+    ///
+    /// `a_call_without_the_version_header_gets_the_object_only_rule`: no `MCP-Protocol-Version` header records 2025-03-26, so only an object is structured.
     #[tokio::test]
     async fn json_edge_cases_and_protocol_version_fallback() {
         let store = Arc::new(MemStore::new());
@@ -1617,7 +1664,8 @@ mod tests {
 
         // text/plain vs application/json number on 2026-07-28.
         let r = invoke_under(&state, Some("2026-07-28"), "demo:tp_num").await;
-        assert!(r.get("structuredContent").is_none() && r["content"].as_array().unwrap().len() == 1);
+        assert!(r.get("structuredContent").is_none(), "no structuredContent is attached");
+        assert!(r["content"].as_array().unwrap().len() == 1, "exactly one content block");
         assert_eq!((r["content"][0]["type"].as_str(), r["content"][0]["text"].as_str()), (Some("text"), Some("42")));
 
         let r = invoke_under(&state, Some("2026-07-28"), "demo:js_num").await;
@@ -1644,7 +1692,8 @@ mod tests {
 
         // Absent MCP-Protocol-Version header gets object-only rule (2025-03-26).
         let r = invoke_under(&state, None, "demo:arr").await;
-        assert!(r.get("structuredContent").is_none() && r["content"][0]["text"] == "[1]");
+        assert!(r.get("structuredContent").is_none(), "no structuredContent is attached");
+        assert!(r["content"][0]["text"] == "[1]", "the text block carries the body");
         let r = invoke_under(&state, None, "demo:obj").await;
         assert_eq!(r["structuredContent"], json!({"a": 1}));
     }
@@ -1657,11 +1706,17 @@ mod tests {
         b.body(Body::from(body)).unwrap()
     }
 
+    /// The media-type matrix, driven straight at the conversion (uri threaded as the last argument).
     async fn convert(content_type: Option<&str>, body: &[u8], version: &rmcp::model::ProtocolVersion) -> Value {
         let resp = typed_response(content_type, body.to_vec());
         serde_json::to_value(super::response_to_tool_result(resp, Some(version), "http://h.example/v1/x").await).unwrap()
     }
 
+    /// `invalid_utf8_text_plain_is_a_blob_with_the_exact_bytes`: a latin-1 `text/plain` body is a blob, never lossily decoded.
+    ///
+    /// `media_type_matrix_blob_kinds`: No Content-Type: octet-stream blob, and the uri is the one passed in.
+    ///
+    /// `media_type_matrix_blob_kinds`: A non-textual type is a blob even when its bytes happen to be valid UTF-8.
     #[tokio::test]
     async fn media_type_matrix_and_failure_body_conversion() {
         let v25 = rmcp::model::ProtocolVersion::V_2025_11_25;
@@ -1702,8 +1757,10 @@ mod tests {
             let r = convert(Some(ct), br#"{"a":1}"#, &v25).await;
             assert_eq!(r["structuredContent"], json!({"a": 1}), "[{ct}] {r}");
         }
+        // An unparseable JSON-typed body falls back to text, unchanged.
         let r = convert(Some("application/json"), b"{nope", &v25).await;
-        assert!(r.get("structuredContent").is_none() && r["content"][0]["text"] == "{nope");
+        assert!(r.get("structuredContent").is_none(), "no structuredContent is attached");
+        assert!(r["content"][0]["text"] == "{nope", "the text block carries the body as sent");
 
         // Non-object failure body is text error on older revision.
         let resp = axum::response::Response::builder().status(StatusCode::INTERNAL_SERVER_ERROR).body(Body::from("[1]")).unwrap();
@@ -1715,10 +1772,19 @@ mod tests {
 
     // ---- D3/D6.1: authorization refusal parity + sub-tokens -------------
 
+    /// `anonymous_execute_denied_matches_http_plane`: The HTTP plane's own answer to the anonymous action call.
     #[tokio::test]
     async fn authorization_refusal_parity_and_sub_token_refusal() {
         // Anonymous execute denied matches HTTP plane (401 + same restact_code).
         {
+            // Owner-only execute (never the `default_for` public-execute default)
+            // so an anonymous caller is genuinely refused by the VERB'S OWN policy
+            // on both planes — this facet must add no gate the HTTP plane lacks,
+            // and must lift none the HTTP plane has either. The host's own rule
+            // (`wasm_exec.rs`: "Anonymous denial → 401, otherwise 403") means an
+            // ANONYMOUS execute denial is 401 — asserted via the HTTP plane's own
+            // answer below, not assumed, so this test would have caught it if the
+            // facet added a stricter/looser gate on top.
             let owner_only = Policy {
                 owner: "alice".to_string(),
                 read: vec![crate::policy::Subject::Public],
@@ -1729,6 +1795,7 @@ mod tests {
             let http_req = Request::builder().method("POST").uri("/v1/demo:bump").body(Body::empty()).unwrap();
             let (http_status, http_body) = send(&state, http_req).await;
             assert_eq!(http_status, StatusCode::UNAUTHORIZED);
+            // The facet's answer, over invoke_verb, for the IDENTICAL anonymous caller.
 
             let (mcp_status, mcp_body) = mcp_call(&state, None, tools_call_body(1, "invoke_verb", json!({"route": "demo:bump"}))).await;
             assert_eq!(mcp_status, StatusCode::OK);
@@ -1750,6 +1817,8 @@ mod tests {
                 "sub": "alice", "aud": crate::auth::SUBTOKEN_AUD, "prefix": "", "read_only": true, "iat": now, "exp": now + 300,
             });
             let token = crate::auth::mint_hs256(&claims, &secret);
+            // A sub-token is refused for EVERY tool, not just ones that touch the
+            // data plane: `list_verbs` doesn't even read an object.
             for (id, (tool, args)) in [
                 ("list_verbs", json!({})),
                 ("list_objects", json!({})),
@@ -1767,6 +1836,9 @@ mod tests {
         }
     }
 
+    /// The executor enforces a verb's kind: a function request on an action route is refused
+    /// before the handler runs. A facet that passes a delegated read-only token on as a "function" call
+    /// relies on this (ADR-0188 D3), so it is pinned here.
     #[tokio::test]
     async fn a_function_request_on_an_action_route_is_refused_before_the_handler_runs() {
         let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1782,6 +1854,10 @@ mod tests {
         assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
     }
 
+    /// `every_catalog_tool_has_a_class`: Every tool the catalog lists has a class (ADR-0188 D9), so a tool added to the catalog fails here
+    /// until its class is decided.
+    ///
+    /// `the_access_line_names_only_a_known_tool`: An access line names a known tool and otherwise a fixed token, whatever length the caller's name has.
     #[test]
     fn catalog_tool_classes_and_logged_tool_names() {
         for tool in super::tool_catalog() {
@@ -1796,6 +1872,10 @@ mod tests {
         }
     }
 
+    /// `an_unknown_tool_with_a_long_name_is_invalid_params`: An unknown tool name of any length is a protocol error, never a tool result or a dispatch.
+    ///
+    /// `a_call_cancelled_before_dispatch_reads_nothing_and_takes_no_permit`: A call whose token is already cancelled does not dispatch: no store read, no permit taken. An rmcp
+    /// `RequestContext` cannot be built in a test, so this drives the core `call_tool_impl` hands off to.
     #[tokio::test]
     async fn unknown_tool_and_pre_cancelled_call_handling() {
         let (state, store) = crate::tests::read_limiter_tests::built(false, 2, None, std::time::Duration::from_secs(1));
@@ -1834,6 +1914,7 @@ mod tests {
 
     const TARGET: &str = "ws/elsewhere";
 
+    /// A host whose native action `wr:go` writes `TARGET` as the caller; the store is returned to read it back.
     fn state_with_writer() -> (Arc<AppState>, Arc<MemStore>) {
         let store = Arc::new(MemStore::new());
         let exec = WasmtimeExecutor::new(store.clone()).expect("build executor");
@@ -1852,6 +1933,7 @@ mod tests {
         store.get_attrs(TARGET).is_ok_and(|a| a.get("k") == Some(&json!("v")))
     }
 
+    /// A raw `POST`/`GET` to `/mcp` carrying `Restact-Write-Scope: scope`, with the status, the field of the response and its body.
     async fn mcp_scoped(state: &Arc<AppState>, method: &str, body: Option<Value>, scope: &str) -> (StatusCode, Option<String>, Value) {
         let req = Request::builder()
             .method(method)
@@ -1893,15 +1975,18 @@ mod tests {
         assert!(!written(&store));
 
         // Valid scopes: excluding target and `none` refuse 403 + echo; covering target succeeds + echoes.
+        // A scope that excludes the target: the write is a 403 tool error, the scope was applied, so the response echoes it.
         let (status, echo, body) = mcp_scoped(&state, "POST", Some(call.clone()), r#""ws/inside""#).await;
         assert_eq!((status, tool_error_status(&body), echo.as_deref()), (StatusCode::OK, Some(403), Some(r#""ws/inside""#)));
         assert_eq!(body["result"]["structuredContent"]["restact_code"], "forbidden");
         assert!(!written(&store));
 
+        // `none` admits no write at all.
         let (_, echo, body) = mcp_scoped(&state, "POST", Some(call.clone()), "none").await;
         assert_eq!((tool_error_status(&body), echo.as_deref()), (Some(403), Some("none")));
         assert!(!written(&store));
 
+        // A scope that holds the target runs the verb and echoes too.
         let (_, echo, body) = mcp_scoped(&state, "POST", Some(call.clone()), r#""ws/elsewhere""#).await;
         assert_eq!((body["result"]["isError"].as_bool(), echo.as_deref()), (Some(false), Some(r#""ws/elsewhere""#)));
         assert!(written(&store));
@@ -1913,6 +1998,7 @@ mod tests {
         assert!(written(&store2));
     }
 
+    /// `any_other_message_carrying_the_field_is_an_http_400_with_no_echo`: Control: the same messages without the field are not refused by this rule.
     #[tokio::test]
     async fn write_scope_refused_on_other_tools_and_other_messages() {
         let (state, store) = state_with_writer();
@@ -1922,6 +2008,7 @@ mod tests {
                 assert_eq!((status, tool_error_status(&body), echo), (StatusCode::OK, Some(400), None), "{name} {scope}");
                 assert_eq!(body["result"]["structuredContent"]["restact_code"], "invalid-input", "{name}: {body}");
             }
+            // Control: the same call without the field is no tool error of that kind.
             let (_, body) = mcp_call(&state, None, tools_call_body(1, name, args)).await;
             assert_ne!(tool_error_status(&body), Some(400), "{name} without field: {body}");
         }
@@ -1955,6 +2042,17 @@ mod tests {
 
     // ---- D4: list_objects / get_object -----------------------------------
 
+    /// `state_with_raw_body`: A native verb whose handler returns exactly `body` (odd spacing kept on purpose, so a
+    /// re-serialisation is visible), as the facet's `invoke_verb` and the HTTP plane both see it.
+    ///
+    /// `state_with_typed_body`: A native verb answering exactly `body` under `content_type` (none: the host's default).
+    ///
+    /// `state_with_produces`: A native verb that declares `produces` (no runtime `set_content_type`) and returns `body`.
+    ///
+    /// `list_objects_page_token_is_sealed`: restact#291 / #380: the facet's `list_objects` shares `list_objects_op`, so a
+    /// client-built `pageToken` is a tool error naming `invalid-input`, and an issued
+    /// token returns the next page.
+    // ---- restact#456 (L9): the facet splits `prefix` after its last '/' ----
     async fn facet_listing_state(paths: &[&str]) -> Arc<AppState> {
         use crate::store::Store;
         let store = Arc::new(MemStore::new());
@@ -2001,6 +2099,14 @@ mod tests {
         assert_eq!(facet_paths(&body), ["m/2"], "{body}");
     }
 
+    /// `list_objects_prefix_is_server_side`: A prefix ending in '/' is a server-side listing prefix: pages are full and
+    /// the token continues under the same prefix.
+    ///
+    /// `list_objects_tail_is_matched_locally`: The string-prefix contract: the tail after the last '/' is matched locally.
+    ///
+    /// `list_objects_prefix_without_slash_still_works`: A prefix with no '/' is not forwarded (the host would refuse it): still a string prefix.
+    ///
+    /// `list_objects_bad_prefix_head_is_a_tool_error`: A head the host refuses is a tool error naming `invalid-input`, not a silent empty page.
     #[tokio::test]
     async fn list_objects_prefix_splitting_and_validation() {
         let state = facet_listing_state(&["a/1", "b/1", "b/2", "b/10", "bc/1"]).await;
@@ -2032,6 +2138,8 @@ mod tests {
 
     // ---- ADR-0117 (D1, D3, D4): Host and Origin checks on /mcp ----------------------------------
 
+    /// Like `mcp_call`, but with explicit extra headers and a `Host` the caller picks (`None`
+    /// sends no Host header). Returns the raw status, content type and body text.
     async fn mcp_raw(
         state: &Arc<AppState>,
         method: &str,
@@ -2062,14 +2170,20 @@ mod tests {
         (status, ct, String::from_utf8_lossy(&bytes).to_string())
     }
 
+    /// `cross_origin_get_mcp_with_facet_off_is_404`: With the facet off `/mcp` is an ordinary path: a cross-origin GET is an absent route
+    /// (404), not a guard refusal; an unsafe method keeps the every-route 403.
+    ///
+    /// `mcp_admits_listed_host_and_listed_origin`: D4: a same-origin call used to be refused when a CORS list existed and omitted it.
     #[tokio::test]
     async fn mcp_host_and_origin_guards_facet_on_and_off() {
         use crate::tests::http_tests::{with_allowed_hosts, with_cors_origins};
+        // rmcp would refuse in plain text if its list were not mirrored from the allowlist.
 
         let on = with_mcp_enabled(fresh_state());
         // Forged Host refused before rmcp in problem+json without echoing Host.
         let (status, ct, body) = mcp_raw(&on, "POST", Some("evil.example"), &[]).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        // rmcp's own Host refusal is plain text; problem+json proves the router guard answered.
         assert!(ct.starts_with("application/problem+json"), "ct={ct:?} {body}");
         assert!(!body.contains("evil.example"), "{body}");
 
@@ -2124,6 +2238,7 @@ mod tests {
         assert!(cfg.allowed_hosts.is_empty());
     }
 
+    /// A state whose request-body budget is `cap` bytes.
     fn with_budget(state: Arc<AppState>, cap: usize) -> Arc<AppState> {
         let mut st = Arc::try_unwrap(state).unwrap_or_else(|_| panic!("state already shared"));
         st.body_budget = Some(Arc::new(crate::body_budget::BodyBudget::new(cap)));
@@ -2148,8 +2263,15 @@ mod tests {
 
     const REPEATED: &str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"x","arguments":{"a":1,"a":2}}}"#;
 
+    /// `mcp_reserved_member_name_is_refused_before_rmcp_reads_it`: rmcp reads `arguments` through serde_json's `Value`, which re-parses the string under the reserved member
+    /// name, so `{"a":1,"a":2}` would reach the verb as `{"a":2}`; the body is refused as a repeat is.
+    // ---- D4: fixed, stable-order, four-tool catalog --------------------
+    // ---- D2: Streamable HTTP, stateless, GET refused -------------------
+    /// `mcp_refuses_cross_origin`: Every method on /mcp, unlike the data plane (a safe GET is checked here too).
     #[tokio::test]
     async fn mcp_body_cap_strict_json_and_reserved_member_refusals() {
+        // D2: every request is self-contained under the stateless config — a
+        // client is never REQUIRED to hold a session from a prior initialize.
         let state = with_mcp_enabled(fresh_state());
 
         // Over cap -> 413 without reaching rmcp.

@@ -276,11 +276,13 @@ async fn fenced_shape_does_not_name_the_property() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn scenario_group_01_fenced_anonymous_get_hides() {
-    fenced_anonymous_get_hides_an_owner_only_property().await;
-    fenced_another_owners_verb_cannot_read_the_property().await;
-    fenced_query_and_listing_do_not_expose_the_property().await;
-    fenced_shape_does_not_name_the_property().await;
+async fn fenced_anonymous_hides_owners_listing_name_cases() {
+    crate::tests::test_support::run_async_cases!(
+        fenced_anonymous_get_hides_an_owner_only_property,
+        fenced_another_owners_verb_cannot_read_the_property,
+        fenced_query_and_listing_do_not_expose_the_property,
+        fenced_shape_does_not_name_the_property,
+    );
 }
 
 // ---- 6: writes and final ---------------------------------------------------------------------
@@ -357,11 +359,13 @@ async fn fenced_record_still_shadows_a_less_specific_verb() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn scenario_group_02_fenced_declared_writes_and() {
-    fenced_declared_writes_and_final_still_refuse_a_non_owner().await;
-    fenced_verb_answers_unavailable_and_indexed_routes_still_run().await;
-    a_property_write_on_a_fenced_verb_is_refused_and_stores_nothing().await;
-    fenced_record_still_shadows_a_less_specific_verb().await;
+async fn fenced_declared_writes_answers_write_still_cases() {
+    crate::tests::test_support::run_async_cases!(
+        fenced_declared_writes_and_final_still_refuse_a_non_owner,
+        fenced_verb_answers_unavailable_and_indexed_routes_still_run,
+        a_property_write_on_a_fenced_verb_is_refused_and_stores_nothing,
+        fenced_record_still_shadows_a_less_specific_verb,
+    );
 }
 
 /// An accessor verb is the host's default for its key: a fenced `:get` still answers in its place.
@@ -454,11 +458,13 @@ async fn the_owner_can_delete_a_fenced_verb_on_a_store_that_spans_nodes() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn scenario_group_03_fenced_accessor_still_shadows() {
-    fenced_accessor_still_shadows_the_native_default().await;
-    fenced_verb_can_be_redeployed_and_deleted_only_by_its_owner().await;
-    fenced_verb_can_be_healed_by_its_owner_on_a_store_that_spans_nodes().await;
-    the_owner_can_delete_a_fenced_verb_on_a_store_that_spans_nodes().await;
+async fn fenced_accessor_still_redeployed_healed_delete_cases() {
+    crate::tests::test_support::run_async_cases!(
+        fenced_accessor_still_shadows_the_native_default,
+        fenced_verb_can_be_redeployed_and_deleted_only_by_its_owner,
+        fenced_verb_can_be_healed_by_its_owner_on_a_store_that_spans_nodes,
+        the_owner_can_delete_a_fenced_verb_on_a_store_that_spans_nodes,
+    );
 }
 
 // ---- 10: the fence lifts ---------------------------------------------------------------------
@@ -594,11 +600,13 @@ async fn fenced_javascript_runner_blob_does_not_drop_any_script_verbs_declaratio
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn scenario_group_04_fenced_verb_runs_again() {
-    fenced_verb_runs_again_after_the_store_heals_and_the_node_reloads().await;
-    a_worker_that_cannot_list_deployments_answers_busy_to_every_request().await;
-    a_reload_on_a_transient_read_error_keeps_the_registry().await;
-    fenced_javascript_runner_blob_does_not_drop_any_script_verbs_declarations().await;
+async fn fenced_verb_runs_cannot_transient_runner_cases() {
+    crate::tests::test_support::run_async_cases!(
+        fenced_verb_runs_again_after_the_store_heals_and_the_node_reloads,
+        a_worker_that_cannot_list_deployments_answers_busy_to_every_request,
+        a_reload_on_a_transient_read_error_keeps_the_registry,
+        fenced_javascript_runner_blob_does_not_drop_any_script_verbs_declarations,
+    );
 }
 
 async fn fenced_python_runner_blob_does_not_drop_any_script_verbs_declarations() {
@@ -694,11 +702,13 @@ async fn a_failed_reset_that_lost_the_code_blob_fences_the_verb() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn scenario_group_05_fenced_python_runner_blob() {
-    fenced_python_runner_blob_does_not_drop_any_script_verbs_declarations().await;
-    fenced_hook_still_shadows_the_ancestors_hook().await;
-    a_failed_reset_keeps_every_declaration().await;
-    a_failed_reset_that_lost_the_code_blob_fences_the_verb().await;
+async fn fenced_python_runner_still_reset_lost_cases() {
+    crate::tests::test_support::run_async_cases!(
+        fenced_python_runner_blob_does_not_drop_any_script_verbs_declarations,
+        fenced_hook_still_shadows_the_ancestors_hook,
+        a_failed_reset_keeps_every_declaration,
+        a_failed_reset_that_lost_the_code_blob_fences_the_verb,
+    );
 }
 
 /// A failed wipe and a failed list read together: the node cannot say what it holds, so every request is
@@ -872,11 +882,13 @@ async fn the_object_primitives_refuse_while_the_registry_is_unknown() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn scenario_group_06_a_failed_reset_that() {
-    a_failed_reset_that_cannot_list_deployments_refuses_until_a_reconcile().await;
-    a_node_that_cannot_say_what_it_holds_refuses_every_reader_and_writer().await;
-    a_reset_that_succeeds_lifts_the_refusal().await;
-    the_object_primitives_refuse_while_the_registry_is_unknown().await;
+async fn a_failed_reset_cannot_succeeds_primitives_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_failed_reset_that_cannot_list_deployments_refuses_until_a_reconcile,
+        a_node_that_cannot_say_what_it_holds_refuses_every_reader_and_writer,
+        a_reset_that_succeeds_lifts_the_refusal,
+        the_object_primitives_refuse_while_the_registry_is_unknown,
+    );
 }
 
 /// Under `RESTACT_ISOLATION=process` the parent answers the data plane itself, so it must refuse too.
@@ -968,8 +980,10 @@ async fn a_damaged_code_blob_answers_unavailable_without_a_retry_hint() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn scenario_group_07_an_isolating_parent_refuses() {
-    an_isolating_parent_refuses_while_the_registry_is_unknown().await;
-    a_redeploy_that_narrows_a_property_applies_when_the_new_code_cannot_be_read().await;
-    a_damaged_code_blob_answers_unavailable_without_a_retry_hint().await;
+async fn an_isolating_parent_narrows_code_cases() {
+    crate::tests::test_support::run_async_cases!(
+        an_isolating_parent_refuses_while_the_registry_is_unknown,
+        a_redeploy_that_narrows_a_property_applies_when_the_new_code_cannot_be_read,
+        a_damaged_code_blob_answers_unavailable_without_a_retry_hint,
+    );
 }

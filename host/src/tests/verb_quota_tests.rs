@@ -466,22 +466,26 @@ fn vq_the_cap_parser_reads_unset_empty_and_off_as_no_cap_and_numbers_as_the_cap(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn vq_cap_enforcement_per_owner_replace_and_delete_cases() {
-    vq_a_creation_past_the_cap_is_refused_429_quota_with_no_retry_after_and_stores_nothing().await;
-    vq_a_cap_of_zero_refuses_the_first_creation_and_no_cap_never_refuses().await;
-    vq_the_count_is_per_owner_bob_is_unaffected_by_alice_at_her_cap().await;
-    vq_at_the_cap_a_replace_a_rollback_and_policy_and_props_writes_are_not_refused().await;
-    vq_deleting_a_verb_frees_a_slot_for_a_creation().await;
-    vq_the_create_only_post_with_if_none_match_is_checked_too().await;
-    vq_script_source_creation_is_checked_and_script_and_wasm_verbs_count_together().await;
+    crate::tests::test_support::run_async_cases!(
+        vq_a_creation_past_the_cap_is_refused_429_quota_with_no_retry_after_and_stores_nothing,
+        vq_a_cap_of_zero_refuses_the_first_creation_and_no_cap_never_refuses,
+        vq_the_count_is_per_owner_bob_is_unaffected_by_alice_at_her_cap,
+        vq_at_the_cap_a_replace_a_rollback_and_policy_and_props_writes_are_not_refused,
+        vq_deleting_a_verb_frees_a_slot_for_a_creation,
+        vq_the_create_only_post_with_if_none_match_is_checked_too,
+        vq_script_source_creation_is_checked_and_script_and_wasm_verbs_count_together,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn vq_wildcard_shadow_precedence_fault_and_seed_cases() {
-    vq_put_code_at_a_wildcard_instance_path_creates_a_registration_and_is_checked().await;
-    vq_policy_write_at_a_new_wildcard_instance_path_is_checked_and_props_is_a_404().await;
-    vq_a_shadow_upload_over_a_native_is_a_creation_charged_to_the_uploader().await;
-    vq_a_grantees_shadow_write_is_charged_to_the_definitions_owner().await;
-    vq_a_grantee_who_would_get_403_gets_403_not_429_when_the_owner_is_at_the_cap().await;
-    vq_an_unreadable_count_is_a_store_fault_not_a_quota_refusal().await;
-    vq_seed_deploys_are_exempt_so_a_tiny_cap_still_boots_with_seeded_content().await;
+    crate::tests::test_support::run_async_cases!(
+        vq_put_code_at_a_wildcard_instance_path_creates_a_registration_and_is_checked,
+        vq_policy_write_at_a_new_wildcard_instance_path_is_checked_and_props_is_a_404,
+        vq_a_shadow_upload_over_a_native_is_a_creation_charged_to_the_uploader,
+        vq_a_grantees_shadow_write_is_charged_to_the_definitions_owner,
+        vq_a_grantee_who_would_get_403_gets_403_not_429_when_the_owner_is_at_the_cap,
+        vq_an_unreadable_count_is_a_store_fault_not_a_quota_refusal,
+        vq_seed_deploys_are_exempt_so_a_tiny_cap_still_boots_with_seeded_content,
+    );
 }

@@ -967,11 +967,13 @@ async fn deleg_elevated_door() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_01_deleg_registration_follows_its() {
-    deleg_registration_follows_its_grant().await;
-    deleg_registration_grant_survives_a_reload().await;
-    deleg_actor_registration_on_an_unstamped_target_records_no_grant().await;
-    deleg_elevated_door().await;
+async fn deleg_registration_follows_grant_unstamped_door_cases() {
+    crate::tests::test_support::run_async_cases!(
+        deleg_registration_follows_its_grant,
+        deleg_registration_grant_survives_a_reload,
+        deleg_actor_registration_on_an_unstamped_target_records_no_grant,
+        deleg_elevated_door,
+    );
 }
 
 async fn deleg_elevated_door_under_process_isolation() {
@@ -1131,11 +1133,13 @@ async fn deleg_stamp_site_hook_firing_under_process_isolation() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_02_deleg_elevated_door_under() {
-    deleg_elevated_door_under_process_isolation().await;
-    deleg_stamp_site_switch().await;
-    deleg_stamp_site_hook_firing().await;
-    deleg_stamp_site_hook_firing_under_process_isolation().await;
+async fn deleg_elevated_door_site_hook_firing_cases() {
+    crate::tests::test_support::run_async_cases!(
+        deleg_elevated_door_under_process_isolation,
+        deleg_stamp_site_switch,
+        deleg_stamp_site_hook_firing,
+        deleg_stamp_site_hook_firing_under_process_isolation,
+    );
 }
 
 /// SITE 3, registration firing. The actor's own schedule on a stamped target
@@ -1334,11 +1338,13 @@ async fn deleg_stamped_functions_pause_only_on_a_dead_grant_under_process_isolat
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_03_deleg_stamp_site_registration() {
-    deleg_stamp_site_registration_firing().await;
-    deleg_stamp_site_registration_firing_under_process_isolation().await;
-    deleg_stamped_functions_pause_only_on_a_dead_grant().await;
-    deleg_stamped_functions_pause_only_on_a_dead_grant_under_process_isolation().await;
+async fn deleg_stamp_site_registration_functions_pause_cases() {
+    crate::tests::test_support::run_async_cases!(
+        deleg_stamp_site_registration_firing,
+        deleg_stamp_site_registration_firing_under_process_isolation,
+        deleg_stamped_functions_pause_only_on_a_dead_grant,
+        deleg_stamped_functions_pause_only_on_a_dead_grant_under_process_isolation,
+    );
 }
 
 // ---- DELEG-ELEVATED-DOOR-POLICY ------------------------------------------------
@@ -1676,11 +1682,13 @@ async fn deleg_rollback_restamp_under_process_isolation() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_04_deleg_elevated_door_policy() {
-    deleg_elevated_door_policy().await;
-    deleg_elevated_door_policy_under_process_isolation().await;
-    deleg_rollback_restamp().await;
-    deleg_rollback_restamp_under_process_isolation().await;
+async fn deleg_elevated_door_policy_restamp_under_cases() {
+    crate::tests::test_support::run_async_cases!(
+        deleg_elevated_door_policy,
+        deleg_elevated_door_policy_under_process_isolation,
+        deleg_rollback_restamp,
+        deleg_rollback_restamp_under_process_isolation,
+    );
 }
 
 /// The exception: a rollback made with a non-delegated credential of THE GRANT'S
@@ -1861,11 +1869,13 @@ async fn deleg_rollback_to_a_non_elevated_version_does_not_restamp() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_05_deleg_rollback_by_the() {
-    deleg_rollback_by_the_subject_does_not_restamp().await;
-    deleg_a_third_principals_registration_on_a_stamped_target_records_no_grant().await;
-    deleg_a_delegated_non_elevating_write_keeps_the_stamp().await;
-    deleg_rollback_to_a_non_elevated_version_does_not_restamp().await;
+async fn deleg_rollback_subject_third_delegated_elevated_cases() {
+    crate::tests::test_support::run_async_cases!(
+        deleg_rollback_by_the_subject_does_not_restamp,
+        deleg_a_third_principals_registration_on_a_stamped_target_records_no_grant,
+        deleg_a_delegated_non_elevating_write_keeps_the_stamp,
+        deleg_rollback_to_a_non_elevated_version_does_not_restamp,
+    );
 }
 
 /// A delegated write that leaves the code unchanged (an unchanged policy
@@ -2072,11 +2082,13 @@ async fn deleg_a_delegated_props_write_on_an_owner_hook_stamps_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_06_deleg_an_unchanged_delegated() {
-    deleg_an_unchanged_delegated_policy_write_does_not_claim_the_code().await;
-    deleg_nonsubject_owner_rollback_of_a_plain_verb_does_not_restamp().await;
-    deleg_stamp_is_set_by_a_wasm_code_replacement().await;
-    deleg_a_delegated_props_write_on_an_owner_hook_stamps_it().await;
+async fn deleg_an_unchanged_owner_wasm_delegated_cases() {
+    crate::tests::test_support::run_async_cases!(
+        deleg_an_unchanged_delegated_policy_write_does_not_claim_the_code,
+        deleg_nonsubject_owner_rollback_of_a_plain_verb_does_not_restamp,
+        deleg_stamp_is_set_by_a_wasm_code_replacement,
+        deleg_a_delegated_props_write_on_an_owner_hook_stamps_it,
+    );
 }
 
 /// M-4. A grant that cannot be READ is dead: the switch is refused
@@ -2322,11 +2334,13 @@ async fn deleg_a_delegated_code_act_resumes_a_paused_hook_and_stamps_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_07_deleg_an_unreadable_grant() {
-    deleg_an_unreadable_grant_fails_closed().await;
-    deleg_a_refused_give_away_leaves_the_stamp_until_the_owner_resaves().await;
-    deleg_an_operator_reown_clears_the_stamp().await;
-    deleg_a_delegated_code_act_resumes_a_paused_hook_and_stamps_it().await;
+async fn deleg_an_unreadable_refused_operator_delegated_cases() {
+    crate::tests::test_support::run_async_cases!(
+        deleg_an_unreadable_grant_fails_closed,
+        deleg_a_refused_give_away_leaves_the_stamp_until_the_owner_resaves,
+        deleg_an_operator_reown_clears_the_stamp,
+        deleg_a_delegated_code_act_resumes_a_paused_hook_and_stamps_it,
+    );
 }
 
 /// ADR-0111 D8 item 5, rollback half (restact#288 m3). After `admin-reown` moves a stamped
@@ -2554,11 +2568,13 @@ async fn deleg_a_hooks_own_writes_carry_the_actor() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_08_deleg_a_rollback_after() {
-    deleg_a_rollback_after_a_reown_does_not_restamp().await;
-    deleg_an_owner_swap_does_not_launder_the_stamp().await;
-    deleg_an_owner_swap_without_a_resave_does_not_launder_the_stamp().await;
-    deleg_a_hooks_own_writes_carry_the_actor().await;
+async fn deleg_a_rollback_owner_swap_hooks_cases() {
+    crate::tests::test_support::run_async_cases!(
+        deleg_a_rollback_after_a_reown_does_not_restamp,
+        deleg_an_owner_swap_does_not_launder_the_stamp,
+        deleg_an_owner_swap_without_a_resave_does_not_launder_the_stamp,
+        deleg_a_hooks_own_writes_carry_the_actor,
+    );
 }
 
 // ---- one stamp-setting test per write kind ---------------------------------
@@ -2886,11 +2902,13 @@ async fn deleg_stamp_is_set_by_an_unchanged_policy_write() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_09_deleg_stamp_is_set() {
-    deleg_stamp_is_set_by_a_deployment().await;
-    deleg_stamp_is_set_by_a_code_replacement().await;
-    deleg_stamp_is_set_by_a_rollback().await;
-    deleg_stamp_is_set_by_an_unchanged_policy_write().await;
+async fn deleg_stamp_is_set_deployment_code_rollback_unchanged_cases() {
+    crate::tests::test_support::run_async_cases!(
+        deleg_stamp_is_set_by_a_deployment,
+        deleg_stamp_is_set_by_a_code_replacement,
+        deleg_stamp_is_set_by_a_rollback,
+        deleg_stamp_is_set_by_an_unchanged_policy_write,
+    );
 }
 
 /// Write kind: an OTHER verb-property write (`PUT :verb/props`). Stamps an
@@ -3209,11 +3227,13 @@ async fn deleg_only_the_subject_or_the_owner_clears_the_stamp() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_10_deleg_stamp_is_set() {
-    deleg_stamp_is_set_by_a_property_write().await;
-    deleg_a_later_delegated_write_replaces_the_stamp().await;
-    deleg_stamp_survives_a_reload().await;
-    deleg_only_the_subject_or_the_owner_clears_the_stamp().await;
+async fn deleg_stamp_property_later_survives_subject_cases() {
+    crate::tests::test_support::run_async_cases!(
+        deleg_stamp_is_set_by_a_property_write,
+        deleg_a_later_delegated_write_replaces_the_stamp,
+        deleg_stamp_survives_a_reload,
+        deleg_only_the_subject_or_the_owner_clears_the_stamp,
+    );
 }
 
 /// A DELEGATED write never clears: an unchanged policy re-save presented through
@@ -3450,11 +3470,13 @@ async fn b1_an_off_node_skips_a_peers_live_registration() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_11_deleg_a_delegated_write() {
-    deleg_a_delegated_write_never_clears_the_stamp().await;
-    deleg_stamp_check_reads_liveness_in_a_worker_per_invocation().await;
-    b1_an_off_node_refuses_the_authority_switch_for_a_peers_live_grant().await;
-    b1_an_off_node_skips_a_peers_live_registration().await;
+async fn deleg_a_delegated_check_node_skips_cases() {
+    crate::tests::test_support::run_async_cases!(
+        deleg_a_delegated_write_never_clears_the_stamp,
+        deleg_stamp_check_reads_liveness_in_a_worker_per_invocation,
+        b1_an_off_node_refuses_the_authority_switch_for_a_peers_live_grant,
+        b1_an_off_node_skips_a_peers_live_registration,
+    );
 }
 
 /// Site 2: a stamped hook firing.
@@ -3717,11 +3739,13 @@ async fn m4_a_delegated_deploy_records_the_lifecycle_metric_as_delegated() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn scenario_group_12_b1_an_off_node() {
-    b1_an_off_node_does_not_fire_a_peers_stamped_hook().await;
-    m4_the_invoke_span_of_a_delegated_request_is_labelled_delegated().await;
-    n1_a_node_without_a_signing_secret_skips_a_peers_live_registration().await;
-    m4_a_delegated_deploy_records_the_lifecycle_metric_as_delegated().await;
+async fn b1_an_node_invoke_without_delegated_cases() {
+    crate::tests::test_support::run_async_cases!(
+        b1_an_off_node_does_not_fire_a_peers_stamped_hook,
+        m4_the_invoke_span_of_a_delegated_request_is_labelled_delegated,
+        n1_a_node_without_a_signing_secret_skips_a_peers_live_registration,
+        m4_a_delegated_deploy_records_the_lifecycle_metric_as_delegated,
+    );
 }
 
 // ADR-0109 D6 a / D9 frames / D10 provenance tests (child module).

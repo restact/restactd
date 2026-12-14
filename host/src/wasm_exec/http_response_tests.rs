@@ -145,6 +145,14 @@ fn body(v: &str) -> Value {
 
 // ---- status and baseline ----
 
+/// `the_probe_runs_and_a_verb_that_sets_nothing_answers_200`: Control for every cell below: the probe links, runs and returns its body, so a red cell is the
+/// setters' gap and not a broken guest.
+///
+/// `a_status_outside_the_table_is_refused_and_an_admitted_one_is_not`: A status the table refuses is a `500 invalid-verb-response` whose detail names the call and the
+/// rule. Controls: the same call shape with an admitted status.
+///
+/// `a_function_may_not_answer_201_and_an_action_may`: A function's table has no `201` or `202`; the same calls from an action are admitted.
+// ---- the fixture, before anything depends on a setter ----
 #[test]
 fn baseline_status_replacement_and_table_rules() {
     let e = rig();
@@ -161,6 +169,7 @@ fn baseline_status_replacement_and_table_rules() {
     let o = ok(run(&e, &r, vec![status(201), body("made")]));
     assert_eq!(o.status, 201);
     assert_eq!(o.body, b"made", "the body is the payload, untouched by the status");
+    // A status of 400 or more is still served with the verb's body (ADR-0161 D9).
     let o = ok(run(&e, &r, vec![status(404), body("nope")]));
     assert_eq!((o.status, o.body.as_slice()), (404, &b"nope"[..]));
 
@@ -205,6 +214,13 @@ fn baseline_status_replacement_and_table_rules() {
 
 // ---- the sticky refusal ----
 
+/// `a_refused_setter_makes_the_outcome_500_with_the_first_refusals_detail`: The first refused call decides the outcome, even when the verb then sets a valid status and
+/// returns normally; its detail names that call, and a later refusal never replaces it.
+///
+/// `a_guest_error_after_a_refused_setter_is_still_the_refusal`: A guest that returns its own `invocation-error` after a refusal still answers the refusal. A
+/// control with no refusal passes the guest's error through.
+///
+/// `a_trap_after_a_refused_setter_is_the_traps_outcome`: A trap, or a limit failure, wins over the refusal. Control: the trap alone is the same outcome.
 #[test]
 fn sticky_refusal_guest_error_and_trap_precedence() {
     let e = rig();
@@ -216,6 +232,7 @@ fn sticky_refusal_guest_error_and_trap_precedence() {
     assert!(!d.contains("set-status"), "a later refusal never replaces the first: {d}");
     let d = refused(run(&e, &r, vec![status(500), status(201), hdr("x-foo", "1")]));
     assert!(d.contains("response.set-status") && d.contains("500") && !d.contains("x-foo"), "{d}");
+    // Control: the same script without the refused calls is the verb's own answer.
     let o = ok(run(&e, &r, vec![status(201), hdr("content-language", "en"), body("fine")]));
     assert_eq!((o.status, o.body.as_slice()), (201, &b"fine"[..]));
 
@@ -239,6 +256,11 @@ fn sticky_refusal_guest_error_and_trap_precedence() {
 
 // ---- the assembled response ----
 
+/// `a_redirect_needs_the_grant_the_right_status_for_its_kind_and_a_location`: Redirects: the status is refused without the grant, a function redirects with 302 and an action
+/// with 303 (each refused from the other), and a redirect needs its `Location`.
+///
+/// `an_accessor_named_verb_gets_the_accessor_status_subset_on_its_route`: A verb named for an accessor gets the accessor's status subset on its own route: no `204` for
+/// `get`, no `201` for `update`. `create` answers `201` (control).
 #[test]
 fn assembled_204_redirects_and_accessor_subset() {
     let e = rig();
@@ -249,6 +271,7 @@ fn assembled_204_redirects_and_accessor_subset() {
     assert!(d.contains("204") && d.contains("body"), "{d}");
     let o = ok(run(&e, &r, vec![status(204)]));
     assert_eq!((o.status, o.body.len()), (204, 0), "control");
+    // The body is never cut silently: the same body under 200 is served whole.
     assert_eq!(ok(run(&e, &r, vec![status(200), body("x")])).body, b"x");
 
     // Redirects need grant, kind-matched status, and Location.
@@ -257,23 +280,29 @@ fn assembled_204_redirects_and_accessor_subset() {
     put(&e, "pb/ac0", "run", VerbKind::Action, Some(decl(&[], Redirects::None)), None, &[]);
     put(&e, "pb/ac1", "run", VerbKind::Action, Some(decl(&[], Redirects::SameOrigin)), None, &[]);
     let go = |s: u16| vec![status(s), hdr("location", "/v1/x")];
+    // 302 without the grant.
     let d = refused(run(&e, "pb/fn0:view", go(302)));
     assert!(d.contains("302") && d.contains("grant"), "{d}");
+    // 303 from a function, grant or not: the detail says which status applies.
     for r in ["pb/fn0:view", "pb/fn1:view"] {
         let d = refused(run(&e, r, go(303)));
         assert!(d.contains("303") && d.contains("302"), "{r}: {d}");
     }
+    // 302 from an action, grant or not.
     for r in ["pb/ac0:run", "pb/ac1:run"] {
         let d = refused(run(&e, r, go(302)));
         assert!(d.contains("302") && d.contains("303"), "{r}: {d}");
     }
+    // 303 from an action without the grant.
     let d = refused(run(&e, "pb/ac0:run", go(303)));
     assert!(d.contains("303") && d.contains("grant"), "{d}");
+    // Controls: with the grant and a Location each kind redirects with its own status.
     for (r, s) in [("pb/fn1:view", 302u16), ("pb/ac1:run", 303)] {
         let o = ok(run(&e, r, go(s)));
         assert_eq!(o.status, s, "{r}");
         assert_eq!(header(&o, "location"), Some("/v1/x"), "{r}: the Location the server sends");
     }
+    // The granted redirect still needs its Location, and a Location needs a status that carries one.
     let d = refused(run(&e, "pb/ac1:run", vec![status(303)]));
     assert!(d.contains("303") && d.contains("Location"), "{d}");
     let d = refused(run(&e, "pb/ac1:run", vec![status(200), hdr("location", "/v1/x")]));
@@ -294,6 +323,13 @@ fn assembled_204_redirects_and_accessor_subset() {
 
 // ---- header fields ----
 
+/// `a_header_name_with_a_bidi_control_is_refused_without_echoing_it`: A field name that is not a token is never echoed: the detail carries the placeholder and no
+/// control or format character, so a verb cannot write into the server's own refusal.
+///
+/// `a_header_value_is_checked_at_the_call_and_a_disposition_is_rebuilt`: A value the rules refuse is refused at the call, and what is sent for `Content-Disposition` is the
+/// host's own rebuild: no other parameter survives.
+///
+/// `an_empty_file_name_through_the_setter_sends_the_type_alone`: An empty file name is no name: the field is the type alone, and the call leaves no refusal behind.
 #[test]
 fn header_allowlist_bidi_disposition_and_empty_filename() {
     let e = rig();
@@ -306,6 +342,7 @@ fn header_allowlist_bidi_disposition_and_empty_filename() {
     }
     let o = ok(run(&e, &r, vec![hdr("content-language", "en")]));
     assert_eq!(header(&o, "content-language"), Some("en"), "control: {:?}", o.headers);
+    // Cache-Control is a function's alone: an action's is refused, a function's is sent.
     let d = refused(run(&e, &r, vec![hdr("cache-control", "no-store")]));
     assert!(d.contains("response.set-header") && d.contains("cache-control") && d.contains("action"), "{d}");
     put(&e, "pb/hdf", "view", VerbKind::Function, Some(decl(&[], Redirects::None)), None, &[]);
@@ -336,6 +373,12 @@ fn header_allowlist_bidi_disposition_and_empty_filename() {
 
 // ---- content type and failed frame discard ----
 
+/// `a_failed_frame_leaves_the_content_type_channel_empty`: The content-type channel `RequestContext` carries is written only by a frame that returns: a
+/// trap, an `invocation-error` and a refusal leave it empty. Control: a successful return writes it.
+///
+/// `a_failed_frame_returns_no_outcome`: The same discard through `invoke_http`'s outcome: no part of a failed frame's response is
+/// returned, so a trap after a valid status leaves nothing to read.
+// ---- content type ----
 #[test]
 fn content_type_declared_and_failed_frame_discards_channels() {
     let e = rig();
@@ -347,6 +390,7 @@ fn content_type_declared_and_failed_frame_discards_channels() {
         let d = refused(run(&e, route, vec![ctype(bad)]));
         assert!(d.contains("response.set-content-type"), "{bad}: {d}");
     }
+    // Controls: the produces type, an http_produces type, and one with a parameter.
     for good in ["text/plain", "text/csv", "text/csv; charset=utf-8"] {
         assert_eq!(ok(run(&e, route, vec![ctype(good)])).content_type.as_deref(), Some(good));
     }
@@ -382,6 +426,19 @@ fn content_type_declared_and_failed_frame_discards_channels() {
 
 // ---- non-HTTP verbs and frame isolation ----
 
+/// `a_plain_verb_calling_a_setter_is_refused_naming_the_call_and_the_declaration`: A setter called by a verb deployed without `http=true` is refused, and the detail names the call
+/// and the declaration it needs. Control: the same call from an `http=true` deployment is admitted.
+///
+/// `a_composed_childs_setter_calls_never_reach_the_roots_outcome`: Each frame keeps its own response state: a composed child's setters, admitted or refused, never
+/// reach the root's outcome. Controls: the root's own setters do, and the child's output is the body.
+/// The child is a function: an HTTP verb composes functions only.
+///
+/// `a_childs_refused_setter_does_not_poison_the_roots_response`: A child whose own setter is refused fails in its own frame; the root sees an error from its
+/// `compose.invoke`, the child's detail reaches it, and the root's outcome is not refused for it.
+///
+/// `a_plain_child_calling_a_setter_is_refused_in_its_own_frame_only`: A non-HTTP child calling a setter is refused with the declaration it lacks, and that does not
+/// reach an HTTP root. Control: the root's own admitted setter is its outcome.
+// ---- a verb that is not an HTTP verb ----
 #[test]
 fn plain_verb_refusal_and_composed_frame_isolation() {
     let e = rig();
@@ -397,7 +454,9 @@ fn plain_verb_refusal_and_composed_frame_isolation() {
     for (what, op, call) in cases {
         let d = refused(run(&e, "pb/plain:run", vec![op.clone()]));
         assert!(d.contains(call) && d.contains("http=true"), "{what}: {d}");
+        // Sticky: the verb then returning normally changes nothing.
         refused(run(&e, "pb/plain:run", vec![op.clone(), body("fine")]));
+        // Control.
         ok(run(&e, "pb/http:run", vec![op, body("fine")]));
     }
 
@@ -412,12 +471,14 @@ fn plain_verb_refusal_and_composed_frame_isolation() {
     assert_eq!(o.status, 200, "the child's status is its own");
     assert!(o.headers.is_empty(), "the child's header fields are its own: {:?}", o.headers);
     assert_eq!(o.content_type, None, "the child's content type is its own");
+    // Control: the root's own setters, beside the child's call, are the outcome.
     let o = ok(run(&e, "pb/root:run", vec![status(202), child]));
     assert_eq!((o.status, o.body.as_slice()), (202, &b"kid-body"[..]));
 
     // Child's refused setter does not poison root's response.
     put(&e, "pb/kid2", "view", VerbKind::Function, Some(decl(&[], Redirects::None)), None, &[]);
     put(&e, "pb/root2", "run", VerbKind::Action, Some(decl(&[], Redirects::None)), None, &["pb/kid2:view"]);
+    // 201 is not in a function's table.
     let bad_child = json!({"op": "compose", "route": "pb/kid2:view", "input": serde_json::to_string(&json!([status(201)])).unwrap()});
     let o = ok(run(&e, "pb/root2:run", vec![status(202), bad_child]));
     assert_eq!(o.status, 202, "the root's own status stands");
@@ -459,6 +520,10 @@ fn composed(e: &WasmtimeExecutor, root: &str, child_route: &str, child_ops: Vec<
     String::from_utf8_lossy(&composed_outcome(e, root, child_route, child_ops).body).into_owned()
 }
 
+/// `a_composed_http_function_below_400_returns_its_body`: The control for the table: a child below 400 returns its body.
+///
+/// `a_composed_302_returns_the_body_as_a_success`: A `302` is below 400, so a composed child that redirects (under its grant) returns its body as a
+/// success; the `Location` is a header field and is dropped.
 #[test]
 fn composition_status_table_and_below_400() {
     let e = rig();
@@ -467,6 +532,7 @@ fn composition_status_table_and_below_400() {
         put(&e, &kid, "view", VerbKind::Function, Some(decl(&[], Redirects::None)), None, &[]);
         let child_route = format!("{kid}:view");
         let calls = [child_route.as_str()];
+        // An HTTP root, and a root that is not an HTTP verb.
         let http_root = format!("pb/ctr{n}");
         let plain_root = format!("pb/ctp{n}");
         put(&e, &http_root, "run", VerbKind::Action, Some(decl(&[], Redirects::None)), None, &calls);
@@ -474,6 +540,7 @@ fn composition_status_table_and_below_400() {
         for root in [format!("{http_root}:run"), format!("{plain_root}:run")] {
             let o = composed_outcome(&e, &root, &child_route, vec![status(*st), hdr("content-language", "fr"), body("kid-body-must-not-pass")]);
             let text = String::from_utf8_lossy(&o.body).into_owned();
+            // A failed child leaves the root's own outcome untouched: no status, field or type of the child's.
             assert_eq!(o.status, 200, "{root}: the child's {st} is not the root's status");
             assert!(o.headers.is_empty(), "{root}: the child's header fields are dropped: {:?}", o.headers);
             assert_eq!(o.content_type, None, "{root}: the child's content type is dropped");
@@ -500,6 +567,11 @@ fn composition_status_table_and_below_400() {
 
 // ---- the spelling a component's refusal uses, and the frame mode a run is sent in ----
 
+/// `a_component_setter_refusal_names_the_wit_spelling`: A component's refused setter names the WIT call it made, kebab-case, and never the camelCase
+/// the JavaScript runner spells. The control is the same call with an admitted status.
+///
+/// `an_http_verb_runs_in_mode_0x03_and_a_plain_verb_in_0x01`: The host picks the frame mode for a run: an HTTP verb's is 0x03, every other script verb's 0x01.
+/// Validate stays 0x02. This pins the choice itself, from the deployed record.
 #[test]
 fn component_wit_spelling_and_frame_mode() {
     use crate::wasm_exec::frame::{run_mode, FRAME_VALIDATE};
