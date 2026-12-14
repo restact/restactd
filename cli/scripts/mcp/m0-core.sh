@@ -161,6 +161,7 @@ m0_run_anonymous_round() {
 
   mcp_stop
   stop_host
+  section_done m0_run_anonymous_round
 }
 
 m0_run_auth_round() {
@@ -241,6 +242,7 @@ m0_run_auth_round() {
 
   mcp_stop
   stop_host
+  section_done m0_run_auth_round
 }
 
 m0_run_anonymous_round
@@ -400,6 +402,7 @@ m1_run_anonymous_round() {
 
   mcp_stop
   stop_host
+  section_done m1_run_anonymous_round
 }
 
 m1_run_auth_round() {
@@ -474,6 +477,7 @@ m1_run_auth_round() {
 
   mcp_stop
   stop_host
+  section_done m1_run_auth_round
 }
 
 m1_run_anonymous_round
@@ -543,6 +547,7 @@ run_gated_round() {
 
   mcp_stop
   stop_host
+  section_done run_gated_round
 }
 
 run_forge_loop_round() {
@@ -719,6 +724,7 @@ run_forge_loop_round() {
 
   mcp_stop
   stop_host
+  section_done run_forge_loop_round
 }
 
 run_gated_round
@@ -956,6 +962,7 @@ run_forge_loop_demo() {
 
   mcp_stop
   stop_host
+  section_done run_forge_loop_demo
 }
 
 run_forge_loop_demo
@@ -1524,6 +1531,7 @@ m5_run_suite() {
   mcp_stop
 
   stop_host
+  section_done m5_run_suite
 }
 
 m5_run_suite
@@ -1719,6 +1727,7 @@ m6_run_suite() {
   fi
   mcp_stop
   stop_host
+  section_done m6_run_suite
 }
 
 m6_run_suite
@@ -1859,6 +1868,7 @@ run_invoke_loop_round() {
 
   mcp_stop
   stop_host
+  section_done run_invoke_loop_round
 }
 
 run_gated_bridge_round() {
@@ -1894,12 +1904,13 @@ run_gated_bridge_round() {
 
   mcp_stop
   stop_host
+  section_done run_gated_bridge_round
 }
 
 run_invoke_loop_round
 run_gated_bridge_round
 
 force_stop_host
-# Floor on executed rows (ok + bad): a section that silently does not run fails the suite.
-MCP_MIN_ROWS=105
+MCP_SECTIONS="m0_run_anonymous_round m0_run_auth_round m1_run_anonymous_round m1_run_auth_round run_gated_round run_forge_loop_round run_forge_loop_demo m5_run_suite m6_run_suite run_invoke_loop_round run_gated_bridge_round"
+MCP_EXPECT_ROWS=120
 summary

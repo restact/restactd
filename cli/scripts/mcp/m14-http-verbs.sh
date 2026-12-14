@@ -185,6 +185,7 @@ run_envelope_round() {
 
   mcp_stop
   stop_host
+  section_done run_envelope_round
 }
 
 # ---- round 2: the verb's own error -----------------------------------------------------------
@@ -209,6 +210,7 @@ run_error_round() {
   validates hv__clash && ok "...and the error validates against the declared outputSchema too" || bad "the 409 envelope does not validate: $VALIDATION_WHY"
   mcp_stop
   stop_host
+  section_done run_error_round
 }
 
 # ---- round 3: provenance, a stub that is not the verb ---------------------------------------
@@ -287,6 +289,7 @@ run_provenance_round() {
   fi
   mcp_stop
   stop_stub
+  section_done run_provenance_round
 }
 
 # ---- round 4: the header ceiling ---------------------------------------------------------------
@@ -322,6 +325,7 @@ run_ceiling_round() {
   mcp_stop
   stop_host
   rm -rf "$keep"
+  section_done run_ceiling_round
 }
 
 # ---- round 5: deploy_verb -----------------------------------------------------------------
@@ -414,6 +418,7 @@ run_deploy_round() {
     && ok "...and in the text" || bad "the host's warning is not in the text: $(texts)"
   mcp_stop
   stop_host
+  section_done run_deploy_round
 }
 
 sc_is_created() { printf '%s' "$BODY" | jq -e '.result.structuredContent.created == true' >/dev/null 2>&1; }
@@ -522,6 +527,7 @@ run_webhook_round() {
   mcp_stop
   stop_host
   rm -rf "$sec"
+  section_done run_webhook_round
 }
 
 sc_created_with_reachable() {
@@ -535,4 +541,6 @@ run_ceiling_round
 run_deploy_round
 run_webhook_round
 
+MCP_SECTIONS="run_envelope_round run_error_round run_provenance_round run_ceiling_round run_deploy_round run_webhook_round"
+MCP_EXPECT_ROWS=50
 summary

@@ -53,6 +53,7 @@ fn sse_parser_retry_cursor_control_chars_and_utf8() {
     feed_all(&mut p, b"retry: 250\n\n");
     assert_eq!(p.retry_ms(), Some(250));
     feed_all(&mut p, b"retry: soon\n\n");
+    assert_eq!(p.retry_ms(), Some(250), "a non-numeric retry is ignored");
     feed_all(&mut p, b"retry: -5\n\n");
     assert_eq!(p.retry_ms(), Some(250));
 

@@ -7,7 +7,12 @@ cd "$(dirname "$0")" || exit 1
 
 require_jq
 require_host_bin
-require_js_runner
+# Only the M9 blob rounds deploy JavaScript; the M7 data-plane rounds run without the runner.
+js_runner_or_fail() {
+  [ -f "$JS_RUNNER_WASM" ] && return 0
+  bad "js-runner wasm not built at $JS_RUNNER_WASM (bash scripts/build-js-runner.sh)"
+  return 1
+}
 command -v python3 >/dev/null 2>&1 || { echo "python3 not found"; exit 2; }
 [ -x "$VBIN" ] || { echo "restact not built at $VBIN; build: cargo build -p restact"; exit 2; }
 
@@ -19,9 +24,9 @@ test_host_preflight
 # spec-first server instructions. Demo feedback motivating this milestone: agents using the
 # bundled MCP bridge were curling the host's data plane directly and never reading the OpenAPI
 # spec resource, because the bridge exposed no data-plane tools of its own and nothing steered a
-# cold-start agent to the spec. This suite deploys no JS verbs, so (like m1-resources.sh) it does
-# NOT require the js-runner. The discovery-failure round (#460) stages a failing discovery with a
-# tiny python3 stub server, so python3 is required (exit 2 without it). The stub listens on
+# cold-start agent to the spec. The M7 rounds deploy no JS verbs, so they run without the js-runner;
+# the M9 blob rounds below need it. The discovery-failure round (#460) stages a failing discovery with
+# a tiny python3 stub server, so python3 is required (exit 2 without it). The stub listens on
 # M7_STUB_PORT (default 18197; set it to a free port when running suites side by side).
 
 # Port-scoped (restact#300): only a restactd listening on RESTACT_TEST_PORT is touched; a kill by
@@ -208,6 +213,7 @@ run_data_tools_round() {
 
   mcp_stop
   stop_host
+  section_done run_data_tools_round
 }
 
 run_write_gate_round() {
@@ -250,6 +256,7 @@ run_write_gate_round() {
 
   mcp_stop
   stop_host
+  section_done run_write_gate_round
 }
 
 run_instructions_round() {
@@ -281,6 +288,7 @@ run_instructions_round() {
 
   mcp_stop
   stop_host
+  section_done run_instructions_round
 }
 
 run_ancestor_claim_round() {
@@ -318,6 +326,7 @@ run_ancestor_claim_round() {
   fi
   mcp_stop
   stop_host
+  section_done run_ancestor_claim_round
 }
 
 run_etag_round() {
@@ -433,6 +442,7 @@ run_etag_round() {
 
   mcp_stop
   stop_host
+  section_done run_etag_round
 }
 
 # restact/restactd#460: a host whose DISCOVERY answers an HTTP failure. The reference host
@@ -536,6 +546,7 @@ run_discovery_http_failure_round() {
     stop_discovery_stub
   done
   rm -f "$STUB_LOG"
+  section_done run_discovery_http_failure_round
 }
 
 run_data_tools_round
@@ -569,7 +580,6 @@ HOST_CAP=1048576
 
 call() { mcp_req tools/call "$(jq -nc --arg n "$1" --argjson a "$2" '{name:$n,arguments:$a}')"; }
 tool_ok() { printf '%s' "$BODY" | jq -e '(.result | type) == "object" and .result.isError != true' >/dev/null 2>&1; }
-refused_call() { printf '%s' "$BODY" | jq -e '(.result.isError == true) or (.error.code == -32602)' >/dev/null 2>&1; }
 # the host's status for GET /v1/<path>, never following anything
 status_of() { curl -gs -o /dev/null -w '%{http_code}' "$BASE/v1/$1"; }
 
@@ -577,6 +587,7 @@ status_of() { curl -gs -o /dev/null -w '%{http_code}' "$BASE/v1/$1"; }
 make_png() { { printf '\x89PNG\r\n\x1a\n\x00\xff\xfe'; head -c "$2" /dev/urandom; } >"$1"; }
 
 run_roundtrip_round() {
+  js_runner_or_fail || return 0
   say "M9 task 4 — a PNG round-trips byte-identically with Content-Type and ETag"
   FILE_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/m9-blobs.XXXXXX")
   start_host "$HOSTENV" "RESTACT_MAX_BLOB_BYTES=$HOST_CAP" || { bad "start_host failed to start"; return 0; }
@@ -616,10 +627,10 @@ run_roundtrip_round() {
   : >"$FILE_ROOT/empty.bin"
   for ct in application/json 'Application/JSON; charset=utf-8' text/json application/ld+json; do
     call put_blob "$(jq -nc --arg c "$ct" '{path:"art/jsonput",file:"settings.json",content_type:$c}')"
-    refused_call && ok "put_blob refuses content type '$ct'" || bad "put_blob accepted '$ct': $BODY"
+    refused_as tool 'is a JSON type' && ok "put_blob refuses content type '$ct'" || bad "put_blob accepted '$ct': $BODY"
   done
   call put_blob '{"path":"art/jsonput","file":"empty.bin","content_type":"application/octet-stream"}'
-  refused_call && ok "put_blob refuses an empty file" || bad "put_blob accepted an empty file: $BODY"
+  refused_as tool 'is empty' && ok "put_blob refuses an empty file" || bad "put_blob accepted an empty file: $BODY"
   [ "$(status_of art/jsonput)" = "404" ] && ok "none of the refused uploads touched art/jsonput" || bad "art/jsonput exists on the host"
 
   call get_blob '{"path":"art/logo","file":"dl/copy.png"}'
@@ -643,7 +654,7 @@ run_roundtrip_round() {
   head -c 64 /dev/urandom >"$FILE_ROOT/dl/keep.bin"
   cp "$FILE_ROOT/dl/keep.bin" "$FILE_ROOT/keep.orig"
   call get_blob '{"path":"art/logo","file":"dl/keep.bin"}'
-  if refused_call && cmp -s "$FILE_ROOT/dl/keep.bin" "$FILE_ROOT/keep.orig"; then
+  if refused_as tool 'already exists; pass overwrite' && cmp -s "$FILE_ROOT/dl/keep.bin" "$FILE_ROOT/keep.orig"; then
     ok "get_blob onto an existing file is refused and the file is untouched"
   else
     bad "get_blob overwrote (or did not refuse) an existing file: $BODY"
@@ -666,7 +677,7 @@ run_roundtrip_round() {
   call put_blob '{"path":"art/big","file":"big.bin","content_type":"application/octet-stream"}'
   tool_ok || bad "seed put_blob of a 70000-byte blob failed: $BODY"
   call get_blob '{"path":"art/big","file":"dl/big-inline.bin","inline":true}'
-  if refused_call && [ ! -e "$FILE_ROOT/dl/big-inline.bin" ]; then
+  if refused_as tool 'larger than the inline cap' && [ ! -e "$FILE_ROOT/dl/big-inline.bin" ]; then
     ok "inline:true above 64 KiB is refused"
   else
     bad "inline above 64 KiB must be refused: $BODY"
@@ -681,9 +692,11 @@ run_roundtrip_round() {
   mcp_stop
   stop_host
   rm -rf "$FILE_ROOT"
+  section_done run_roundtrip_round
 }
 
 run_cap_round() {
+  js_runner_or_fail || return 0
   say "M9 task 4 — RESTACT_MCP_MAX_BLOB_BYTES refuses locally; the host's 413 surfaces"
   FILE_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/m9-blobs.XXXXXX")
   start_host "$HOSTENV" "RESTACT_MAX_BLOB_BYTES=$HOST_CAP" || { bad "start_host failed to start"; return 0; }
@@ -695,7 +708,7 @@ run_cap_round() {
   call put_blob '{"path":"art/ok","file":"ok.bin","content_type":"application/octet-stream"}'
   tool_ok && ok "a file under RESTACT_MCP_MAX_BLOB_BYTES uploads" || bad "an under-cap file was refused: $BODY"
   call put_blob '{"path":"art/over","file":"over.bin","content_type":"application/octet-stream"}'
-  if refused_call && printf '%s' "$BODY" | jq -e '[.. | strings] | join(" ") | test("RESTACT_MCP_MAX_BLOB_BYTES")' >/dev/null 2>&1; then
+  if refused_as tool 'RESTACT_MCP_MAX_BLOB_BYTES' && printf '%s' "$BODY" | jq -e '[.. | strings] | join(" ") | test("RESTACT_MCP_MAX_BLOB_BYTES")' >/dev/null 2>&1; then
     ok "a 2000-byte file over RESTACT_MCP_MAX_BLOB_BYTES=1000 is refused, naming the knob"
   else
     bad "an over-cap file must be refused naming the knob: $BODY"
@@ -710,7 +723,7 @@ run_cap_round() {
   [ "$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: application/octet-stream' --data-binary @"$FILE_ROOT/mid.bin" "$BASE/v1/art/mid")" = "201" ] \
     || bad "seeding art/mid (1500 bytes) failed"
   call get_object '{"path":"art/mid"}'
-  if refused_call && printf '%s' "$BODY" | jq -e '[.. | strings] | join(" ") | test("RESTACT_MCP_MAX_BLOB_BYTES")' >/dev/null 2>&1; then
+  if refused_as tool 'RESTACT_MCP_MAX_BLOB_BYTES' && printf '%s' "$BODY" | jq -e '[.. | strings] | join(" ") | test("RESTACT_MCP_MAX_BLOB_BYTES")' >/dev/null 2>&1; then
     ok "get_object of a 1500-byte object over RESTACT_MCP_MAX_BLOB_BYTES=1000 is refused, naming the knob"
   else
     bad "an over-cap get_object must be refused naming the knob: $BODY"
@@ -728,9 +741,11 @@ run_cap_round() {
   mcp_stop
   stop_host
   rm -rf "$FILE_ROOT"
+  section_done run_cap_round
 }
 
 run_confinement_round() {
+  js_runner_or_fail || return 0
   say "M9 task 4 — root escapes and facet paths are refused before anything reaches the host"
   FILE_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/m9-blobs.XXXXXX")
   OUTSIDE=$(mktemp -d "${TMPDIR:-/tmp}/m9-blobs.XXXXXX")
@@ -749,7 +764,7 @@ run_confinement_round() {
   for f in "../$(basename "$OUTSIDE")/secret.txt" "sub/../../$(basename "$OUTSIDE")/secret.txt" "$OUTSIDE/secret.txt" \
            "leak.txt" "portal/secret.txt" "sub" "." "logo.png/"; do
     call put_blob "$(jq -nc --arg f "$f" '{path:"art/escape",file:$f,content_type:"text/plain"}')"
-    refused_call && ok "put_blob refuses file '$f'" || bad "put_blob accepted file '$f': $BODY"
+    refused_as tool "('\\.\\.' segment|is absolute|outside RESTACT_MCP_FILE_ROOT|not a regular file|names the root|names a directory)" && ok "put_blob refuses file '$f'" || bad "put_blob accepted file '$f': $BODY"
   done
   [ "$(status_of art/escape)" = "404" ] && ok "none of the refused uploads created art/escape" || bad "art/escape exists on the host"
 
@@ -757,7 +772,7 @@ run_confinement_round() {
   tool_ok && ok "control: get_blob writes a new file in the root" || bad "control download failed: $BODY"
   for f in "../$(basename "$OUTSIDE")/x.png" "$OUTSIDE/x.png" "portal/x.png" "leak.txt" "dangling.png" "nodir/x.png" "sub/"; do
     call get_blob "$(jq -nc --arg f "$f" '{path:"art/ok",file:$f,overwrite:true}')"
-    refused_call && ok "get_blob refuses file '$f' even with overwrite" || bad "get_blob accepted file '$f': $BODY"
+    refused_as tool "('\\.\\.' segment|is absolute|symlink|does not exist|names a directory)" && ok "get_blob refuses file '$f' even with overwrite" || bad "get_blob accepted file '$f': $BODY"
   done
   if [ "$(cat "$OUTSIDE/secret.txt")" = "secret" ] && [ ! -e "$OUTSIDE/x.png" ] && [ ! -e "$OUTSIDE/planted.png" ] && [ ! -e "$FILE_ROOT/nodir" ]; then
     ok "nothing was written outside the root and no directory was created"
@@ -767,18 +782,20 @@ run_confinement_round() {
 
   for p in 'art/ok?meta=policy' 'art/ok#f' 'art/ok:verb' 'art/../ok' 'art/a%2Fb'; do
     call put_blob "$(jq -nc --arg p "$p" '{path:$p,file:"logo.png",content_type:"image/png"}')"
-    refused_call && ok "put_blob refuses path '$p'" || bad "put_blob accepted path '$p': $BODY"
+    refused_as tool 'not a plain object path|could address a different object' && ok "put_blob refuses path '$p'" || bad "put_blob accepted path '$p': $BODY"
     call get_blob "$(jq -nc --arg p "$p" '{path:$p,file:"other.png"}')"
-    refused_call && ok "get_blob refuses path '$p'" || bad "get_blob accepted path '$p': $BODY"
+    refused_as tool 'not a plain object path|could address a different object' && ok "get_blob refuses path '$p'" || bad "get_blob accepted path '$p': $BODY"
   done
   [ ! -e "$FILE_ROOT/other.png" ] && ok "a refused path wrote no file" || bad "other.png was written for a refused path"
 
   mcp_stop
   stop_host
   rm -rf "$FILE_ROOT" "$OUTSIDE"
+  section_done run_confinement_round
 }
 
 m9b_run_gating_round() {
+  js_runner_or_fail || return 0
   say "M9 task 4 — gates: no root means no blob tools; data writes off means no put_blob"
   FILE_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/m9-blobs.XXXXXX")
   start_host "$HOSTENV" || { bad "start_host failed to start"; return 0; }
@@ -805,9 +822,11 @@ m9b_run_gating_round() {
   mcp_stop
   stop_host
   rm -rf "$FILE_ROOT"
+  section_done m9b_run_gating_round
 }
 
 run_overwrite_gate_round() {
+  js_runner_or_fail || return 0
   say "#1012 — get_blob overwrite needs RESTACT_MCP_ALLOW_DATA_WRITES; a replaced file is 0600"
   FILE_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/m9-blobs.XXXXXX")
   start_host "$HOSTENV" || { bad "start_host failed to start"; return 0; }
@@ -850,7 +869,7 @@ run_overwrite_gate_round() {
     bad "the refused overwrite changed keep.bin (mode $(mode_of "$FILE_ROOT/keep.bin"))"
   fi
   call get_blob '{"path":"art/seed","file":"keep.bin","overwrite":false}'
-  refused_call && cmp -s "$FILE_ROOT/keep.bin" "$FILE_ROOT/keep.orig" \
+  refused_as tool 'already exists; pass overwrite' && cmp -s "$FILE_ROOT/keep.bin" "$FILE_ROOT/keep.orig" \
     && ok "overwrite:false onto an existing file is refused like omitted; file untouched" \
     || bad "overwrite:false onto an existing file must be refused: $BODY"
   call get_blob '{"path":"art/seed","file":"fresh.png","overwrite":false}'
@@ -875,9 +894,11 @@ run_overwrite_gate_round() {
   mcp_stop
   stop_host
   rm -rf "$FILE_ROOT"
+  section_done run_overwrite_gate_round
 }
 
 run_binary_read_round() {
+  js_runner_or_fail || return 0
   say "#1171 — get_object and resources/read return a binary body byte-exact (image block / blob contents)"
   FILE_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/m9-blobs.XXXXXX")
   start_host "$HOSTENV" || { bad "start_host failed to start"; return 0; }
@@ -906,6 +927,7 @@ run_binary_read_round() {
   mcp_stop
   stop_host
   rm -rf "$FILE_ROOT"
+  section_done run_binary_read_round
 }
 
 run_roundtrip_round
@@ -916,6 +938,6 @@ run_overwrite_gate_round
 run_binary_read_round
 
 force_stop_host
-# Floor on executed rows (ok + bad): a section that silently does not run fails the suite.
-MCP_MIN_ROWS=110
+MCP_SECTIONS="run_data_tools_round run_discovery_http_failure_round run_etag_round run_ancestor_claim_round run_write_gate_round run_instructions_round run_roundtrip_round run_cap_round run_confinement_round m9b_run_gating_round run_overwrite_gate_round run_binary_read_round"
+MCP_EXPECT_ROWS=125
 summary

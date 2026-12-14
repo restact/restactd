@@ -12,7 +12,7 @@ command -v python3 >/dev/null 2>&1 || { echo "python3 not found (stub servers, r
 [ -x "$VBIN" ] || { echo "restact not built at $VBIN; build: cargo build -p restact"; exit 2; }
 CLI_BIN="${RESTACT_BIN:-$REPO_ROOT/target/debug/restact}"
 [ -x "$CLI_BIN" ] || { echo "restact binary missing at $CLI_BIN; build: cargo build -p restact"; exit 2; }
-# M11 needs the four ports above RESTACT_TEST_PORT free (sink, dead, listener); checked once up front.
+# The next three ports above RESTACT_TEST_PORT hold the M15 and M16 stubs, the M11 sink and the bridge listeners, never together; checked once up front.
 for pp in $((RESTACT_TEST_PORT + 1)) $((RESTACT_TEST_PORT + 2)) $((RESTACT_TEST_PORT + 3)); do
   if python3 -I -c 'import socket,sys; s=socket.socket(); s.settimeout(1); sys.exit(0 if s.connect_ex(("127.0.0.1", int(sys.argv[1]))) == 0 else 1)' "$pp"; then
     echo "m10: port $pp is in use; pick a RESTACT_TEST_PORT whose next three ports are free"; exit 2
@@ -30,8 +30,7 @@ test_host_preflight
 # advertises it), a provenance read returns {created, updated:{subject, actor?, at}}, a
 # stranger is refused exactly as a plain GET refuses, get_verb carries `boundVia` for an
 # elevated verb written under a delegated token, and a bound token's write becomes a tool
-# error whose neutral wording says a delegation refused the call (restact/restactd#270). Written BEFORE the implementation (TDD): every round
-# below that needs the new tool is red until it lands.
+# error whose neutral wording says a delegation refused the call (restact/restactd#270).
 #
 # Port/kill discipline: own ports, killed only by the PID recorded (`stop_host`, STUB_PID).
 M10_PORT="${M10_PORT:-18195}"
@@ -41,7 +40,6 @@ BOUND_WORDING="a delegation refused this call"
 m10_call() { mcp_req tools/call "$(jq -nc --arg n "$1" --argjson a "$2" '{name:$n,arguments:$a}')"; }
 m10_tool_ok() { printf '%s' "$BODY" | jq -e '(.result | type) == "object" and .result.isError != true' >/dev/null 2>&1; }
 m10_tool_err() { printf '%s' "$BODY" | jq -e '.result.isError == true' >/dev/null 2>&1; }
-m10_refused_call() { printf '%s' "$BODY" | jq -e '(.result.isError == true) or (.error.code == -32602)' >/dev/null 2>&1; }
 m10_has_tool() { printf '%s' "$BODY" | jq -e --arg t "$1" '[.result.tools[].name] | index($t) != null' >/dev/null 2>&1; }
 m10_tool_text() { printf '%s' "$BODY" | jq -r '[.result.content[]?.text] | join(" ")'; }
 form_enc() { jq -rn --arg v "$1" '$v|@uri'; }
@@ -99,7 +97,7 @@ run_listing_gate_round() {
     bad "the stub round is broken (no get_object either): $(printf '%s' "$BODY" | head -c 300)"
   fi
   m10_call get_provenance '{"path":"rooms/lobby"}'
-  m10_refused_call && ok "calling get_provenance anyway is refused" || bad "get_provenance on an unadvertising host was accepted: $BODY"
+  refused_as tool 'does not advertise' && ok "calling get_provenance anyway is refused" || bad "get_provenance on an unadvertising host was accepted: $BODY"
   if printf '%s' "$BODY" | grep -q "object-provenance" && ! grep -q "meta=provenance" "$STUB_LOG"; then
     ok "...the refusal names object-provenance and no provenance request reached the host"
   else
@@ -114,7 +112,7 @@ run_listing_gate_round() {
   m10_start_stub "\"data-plane\", \"object-provenance\""
   mcp_start RESTACT_MCP_HOST_URL="http://127.0.0.1:$M10_STUB_PORT"
   m10_call get_provenance '{"path":"rooms/../lobby"}'
-  m10_refused_call && ! grep -q "meta=provenance" "$STUB_LOG" \
+  refused_as params 'could address a different object' && ! grep -q "meta=provenance" "$STUB_LOG" \
     && ok "an unsafe path is refused and nothing was sent" \
     || bad "unsafe path accepted or sent: $BODY / $(head -c 300 "$STUB_LOG")"
   m10_call get_provenance '{"path":"rooms/lobby"}'
@@ -124,6 +122,7 @@ run_listing_gate_round() {
   mcp_stop
   m10_stop_stub
   rm -f "$STUB_LOG"
+  section_done run_listing_gate_round
 }
 
 # m10_start_stub <feature-token-list-as-json-array-items>: sets STUB_PID; logs "METHOD path" to $STUB_LOG.
@@ -216,6 +215,7 @@ run_provenance_round() {
   printf '%s' "$(m10_tool_text)" | grep -q "a delegation refused this call" && bad "a stranger's refusal (a 404) must not use the delegation wording" || ok "...and it is not the delegation wording"
   mcp_stop
   stop_host
+  section_done run_provenance_round
 }
 
 run_delegation_round() {
@@ -327,6 +327,7 @@ run_delegation_round() {
     || bad "the host's paused-stamp detail is missing from the line: $(m10_tool_text)"
   mcp_stop
   stop_host
+  section_done run_delegation_round
 }
 
 run_m10() {
@@ -336,6 +337,7 @@ run_m10() {
   run_provenance_round
   run_delegation_round
   force_stop_host
+  section_done m10
 }
 run_m10
 BASE="http://127.0.0.1:$RESTACT_TEST_PORT"
@@ -475,6 +477,7 @@ if [ -n "$TOOL_A" ]; then
   else ok "a call to host a: host b never saw the client's token"; fi
 fi
 
+section_done m15
 }
 
 # === M16: Foreign Actions ===
@@ -492,6 +495,7 @@ fi
 
 run_m16() {
 BASE="http://127.0.0.1:$RESTACT_TEST_PORT"
+local STUB_PORT VAR ALICE BOB POKE ACC PING PEEK HDRS SCOPE_PORT LISTEN_PORT LURL SCOPE_LOG CLIENT_TOK RPC_ID
 STUB_PORT=$((RESTACT_TEST_PORT + 1))
 HOSTENV="RESTACT_BIND=127.0.0.1:$RESTACT_TEST_PORT"
 VAR=RESTACT_MCP_FOREIGN_ACTIONS
@@ -511,7 +515,7 @@ cleanup_m16() {
 }
 
 m16_call() { mcp_req tools/call "$(jq -nc --arg n "$1" --argjson a "$2" '{name:$n,arguments:$a}')"; }
-m16_refused_call() { printf '%s' "$BODY" | jq -e '(.result.isError == true) or (.error.code == -32602)' >/dev/null 2>&1; }
+m16_tool_ok() { result_ok; }
 m16_call_text() { printf '%s' "$BODY" | jq -r '[.result.content[]?.text] | join(" ")'; }
 m16_call_msg() { printf '%s' "$BODY" | jq -r '(.error.message // "") + " " + ([.result.content[]?.text] | join(" "))'; }
 list_tools() { mcp_req tools/list '{}'; }
@@ -560,7 +564,7 @@ start_bob() { mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$BOB" "
 # gated <what> succeeds when the host honours the scope and emits the marker; else it says what skips.
 gated() {
   [ "$HAS_SCOPE" = 1 ] && [ "$HAS_OWNED" = 1 ] && return 0
-  echo "  skip : $1 (discovery lacks invocation-write-scope and/or verb-owned-by-caller)"
+  skip "$1 (discovery lacks invocation-write-scope and/or verb-owned-by-caller)"
   return 1
 }
 
@@ -590,19 +594,19 @@ for mode in refuse read-only allow; do
       || bad "[read-only] no bridge line on the description: $(tool_desc "$POKE_TOOL")"
   fi
   m16_call "${PEEK_TOOL:-alice__peek}" '{}'
-  m16_refused_call && bad "[$mode] the function was refused: $(m16_call_msg)" || ok "[$mode] the function runs"
+  m16_tool_ok && ok "[$mode] the function runs" || bad "[$mode] the function was refused or errored: $(m16_call_msg)"
   m16_call invoke_verb '{"route":"alice:ping"}'
-  m16_refused_call && bad "[$mode] the inert action was refused: $(m16_call_msg)" || ok "[$mode] the inert action runs"
+  m16_tool_ok && ok "[$mode] the inert action runs" || bad "[$mode] the inert action was refused or errored: $(m16_call_msg)"
   # By its tool name and through invoke_verb: the gate holds at call time whatever the list showed.
   m16_call "${POKE_TOOL:-alice__poke}" "{\"path\":\"bob/t_$mode\"}"
   if [ "$mode" = allow ]; then
-    m16_refused_call && bad "[allow] alice:poke refused: $(m16_call_msg)" || ok "[allow] alice:poke ran"
+    m16_tool_ok && ok "[allow] alice:poke ran" || bad "[allow] alice:poke refused or errored: $(m16_call_msg)"
     hit "bob/t_$mode" && ok "[allow] bob's object was written" || bad "[allow] bob's object unchanged"
   else
-    m16_refused_call && ok "[$mode] alice:poke by name is refused or fails under the scope" || bad "[$mode] alice:poke ran: $(m16_call_text)"
+    refused_as tool "$VAR=$mode|outside this request.s write scope" && ok "[$mode] alice:poke by name is refused or fails under the scope" || bad "[$mode] alice:poke ran: $(m16_call_text)"
     hit "bob/t_$mode" && bad "[$mode] another principal's action wrote bob's object" || ok "[$mode] bob's object is unchanged"
     m16_call invoke_verb "{\"route\":\"alice:poke\",\"input\":{\"path\":\"bob/t_$mode\"}}"
-    m16_refused_call && ok "[$mode] invoke_verb is refused or fails under the scope" || bad "[$mode] invoke_verb ran: $(m16_call_text)"
+    refused_as tool "$VAR=$mode|outside this request.s write scope" && ok "[$mode] invoke_verb is refused or fails under the scope" || bad "[$mode] invoke_verb ran: $(m16_call_text)"
     REFUSAL=$(m16_call_msg)
     hit "bob/t_$mode" && bad "[$mode] invoke_verb wrote bob's object" || ok "[$mode] still unchanged after invoke_verb"
     if [ "$mode" = refuse ] || [ "$HAS_SCOPE" != 1 ]; then
@@ -618,27 +622,27 @@ for mode in refuse read-only allow; do
   start_bob "$mode"
   m16_call invoke_verb "{\"route\":\"bob:own\",\"input\":{\"path\":\"bob/own_$mode\"}}"
   if [ "$HAS_OWNED" = 1 ] || [ "$mode" = allow ]; then
-    m16_refused_call && bad "[$mode] bob's own action refused: $(m16_call_msg)" || ok "[$mode] bob's own action ran"
+    m16_tool_ok && ok "[$mode] bob's own action ran" || bad "[$mode] bob's own action refused or errored: $(m16_call_msg)"
     hit "bob/own_$mode" && ok "[$mode] it wrote" || bad "[$mode] it did not write"
   elif [ "$mode" = refuse ] || [ "$HAS_SCOPE" != 1 ]; then
-    m16_refused_call && ok "[$mode] marker absent: bob's own action is refused (fail closed)" || bad "[$mode] marker absent but the action ran: $(m16_call_text)"
+    refused_as tool "$VAR=$mode|not provably yours" && ok "[$mode] marker absent: bob's own action is refused (fail closed)" || bad "[$mode] marker absent but the action ran: $(m16_call_text)"
   fi
   # The same action deployed through the bridge's own forge tool, as a user would.
   start_bob "$mode"
   put_obj "bob/forge_$mode" "$BOB"
   FV="forged$(printf '%s' "$mode" | tr -d '-' | sed 's/^./\U&/')"
   m16_call deploy_verb "$(jq -nc --arg s "$POKE" --arg v "$FV" '{object:"bob",verb:$v,kind:"action",compose:"deny",source:$s}')"
-  m16_refused_call && bad "[$mode] deploy_verb of bob's own action failed: $(m16_call_msg)" || ok "[$mode] bob deployed an action through deploy_verb"
+  m16_tool_ok && ok "[$mode] bob deployed an action through deploy_verb" || bad "[$mode] deploy_verb of bob's own action failed: $(m16_call_msg)"
   m16_call invoke_verb "$(jq -nc --arg r "bob:$FV" --arg p "bob/forge_$mode" '{route:$r,input:{path:$p}}')"
   if [ "$HAS_OWNED" = 1 ] || [ "$mode" = allow ]; then
     hit "bob/forge_$mode" && ok "[$mode] the bridge-deployed action wrote" || bad "[$mode] the bridge-deployed action did not write: $(m16_call_msg)"
   elif [ "$mode" = refuse ] || [ "$HAS_SCOPE" != 1 ]; then
-    m16_refused_call && ok "[$mode] marker absent: the bridge-deployed action is refused (fail closed)" || bad "[$mode] marker absent but it ran: $(m16_call_text)"
+    refused_as tool "$VAR=$mode|not provably yours" && ok "[$mode] marker absent: the bridge-deployed action is refused (fail closed)" || bad "[$mode] marker absent but it ran: $(m16_call_text)"
   fi
   mcp_stop
 done
 
-say "M16 - a m16_call with no bearer is never gated"
+say "M16 - a call with no bearer is never gated"
 mcp_start RESTACT_MCP_HOST_URL="$BASE" "$VAR=refuse"
 list_tools
 [ -n "$(tool_named 'alice.*poke')" ] && ok "[no bearer] alice:poke stays listed under refuse" || bad "[no bearer] alice:poke hidden from an anonymous caller"
@@ -646,16 +650,16 @@ m16_call invoke_verb '{"route":"alice:ping"}'
 m16_call_msg | grep -q "$VAR" && bad "[no bearer] the gate refused an anonymous call: $(m16_call_msg)" || ok "[no bearer] the gate did not act"
 mcp_stop
 
-say "M16 - an accessor reached by put_object is gated like a verb m16_call (a write outside its target)"
+say "M16 - an accessor reached by put_object is gated like a verb call (a write outside its target)"
 for mode in refuse read-only allow; do
   put_obj bob/acc "$BOB"
   start_bob "$mode"
   m16_call put_object '{"path":"alice","value":{"x":1}}'
   if [ "$mode" = allow ]; then
     hit bob/acc && ok "[$mode] control: alice's accessor ran and wrote (the refusals below are not vacuous)" \
-      || echo "  skip : [$mode] bob may not PUT alice, so the accessor never ran: $(m16_call_msg)"
+      || skip "[$mode] bob may not PUT alice, so the accessor never ran: $(m16_call_msg)"
   elif [ "$mode" = refuse ] || [ "$HAS_SCOPE" != 1 ] || [ "$HAS_OWNED" != 1 ]; then
-    m16_refused_call && ok "[$mode] put_object on alice's accessor is refused" || bad "[$mode] put_object ran through a foreign accessor: $(m16_call_text)"
+    refused_as tool "$VAR=$mode|another principal's .update. accessor" && ok "[$mode] put_object on alice's accessor is refused" || bad "[$mode] put_object ran through a foreign accessor: $(m16_call_text)"
     REFUSAL=$(m16_call_msg)
     hit bob/acc && bad "[$mode] the accessor wrote bob's object" || ok "[$mode] bob's object is unchanged"
     printf '%s' "$REFUSAL" | grep -q "$VAR" && ok "[$mode] the refusal names $VAR" || bad "[$mode] the refusal does not name $VAR: $REFUSAL"
@@ -665,7 +669,7 @@ done
 start_bob refuse
 put_obj bob/acc "$BOB"
 m16_call delete_object '{"path":"alice"}'
-m16_refused_call && ok "[refuse] delete_object on alice's accessor is refused" || bad "[refuse] delete_object ran through a foreign accessor: $(m16_call_text)"
+refused_as tool "forbidden.*may not delete object|$VAR=refuse" && ok "[refuse] delete_object on alice's accessor is refused" || bad "[refuse] delete_object ran through a foreign accessor: $(m16_call_text)"
 mcp_stop
 
 say "M16 - an inherited ancestor verb reached by the OPTIONS probe counts as foreign"
@@ -679,13 +683,13 @@ if printf '%s' "$HDRS" | grep -qi '^allow:.*POST'; then
     if [ "$mode" = allow ]; then
       hit "bob/inh_$mode" && ok "[$mode] control: the inherited verb ran and wrote" || bad "[$mode] the inherited verb did not run: $(m16_call_msg)"
     elif [ "$mode" = refuse ] || [ "$HAS_SCOPE" != 1 ]; then
-      m16_refused_call && ok "[$mode] the inherited foreign action is refused" || bad "[$mode] the inherited foreign action ran: $(m16_call_text)"
+      refused_as tool "$VAR=$mode" && ok "[$mode] the inherited foreign action is refused" || bad "[$mode] the inherited foreign action ran: $(m16_call_text)"
       hit "bob/inh_$mode" && bad "[$mode] the inherited verb wrote bob's object" || ok "[$mode] bob's object is unchanged"
     fi
     mcp_stop
   done
 else
-  echo "  skip : the host does not answer Allow: POST for an inherited ancestor verb: $HDRS"
+  skip "the host does not answer Allow: POST for an inherited ancestor verb: $HDRS"
 fi
 
 say "M16 - a read-only delegated grant is delegation-bound in every mode (the gate never replaces the host's wording)"
@@ -702,9 +706,9 @@ if [ "$HAS_DELEG" = 1 ]; then
       put_obj "alice/dg_$mode" "$ALICE"
       mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$DTOK" "$VAR=$mode"
       m16_call invoke_verb "$(jq -nc --arg p "alice/dg_$mode" '{route:"alice:poke",input:{path:$p}}')"
-      m16_refused_call && ok "[$mode] a read-only delegated token's action is refused" || bad "[$mode] a delegated read-only token ran an action: $(m16_call_text)"
+      refused_as tool "$VAR=$mode|delegation-bound" && ok "[$mode] a read-only delegated token's action is refused" || bad "[$mode] a delegated read-only token ran an action: $(m16_call_text)"
       # The bridge parses no token, so where it refuses locally (refuse, or read-only on a host without
-      # the scope) the m16_call never reaches the host; the host's wording is seen wherever the m16_call is sent.
+      # the scope) the call never reaches the host; the host's wording is seen wherever the call is sent.
       if [ "$mode" = refuse ] || { [ "$mode" = read-only ] && [ "$HAS_SCOPE" != 1 ]; }; then
         m16_call_msg | grep -q "$VAR" && ok "[$mode] refused locally, naming $VAR" || bad "[$mode] not the bridge's refusal: $(m16_call_msg)"
       else
@@ -718,7 +722,7 @@ if [ "$HAS_DELEG" = 1 ]; then
     bad "the delegation exchange gave no token"
   fi
 else
-  echo "  skip : the host does not advertise delegated-tokens"
+  skip "the host does not advertise delegated-tokens"
 fi
 
 # m16_start_stub <port> <log> <features-csv> serves a discovery listing stub:go (a stateful action) whose
@@ -751,7 +755,7 @@ STUB_LOG=$(mktemp "${TMPDIR:-/tmp}/restact-m16.XXXXXX")
 m16_start_stub "$STUB_PORT" "$STUB_LOG" data-plane,verb-owned-by-caller
 mcp_start RESTACT_MCP_HOSTS="a=$BASE,b=http://127.0.0.1:$STUB_PORT" RESTACT_MCP_BEARER_A="$BOB" RESTACT_MCP_BEARER_B="$BOB" "$VAR=read-only"
 m16_call invoke_verb '{"host":"b","route":"stub:go"}'
-m16_refused_call && ok "[two hosts] the stub's action is refused under read-only" || bad "[two hosts] the stub's action ran: $(m16_call_text)"
+refused_as tool "$VAR=read-only.*invocation-write-scope" && ok "[two hosts] the stub's action is refused under read-only" || bad "[two hosts] the stub's action ran: $(m16_call_text)"
 grep -q "/.well-known/restact" "$STUB_LOG" && ok "[two hosts] the stub was asked for discovery (the intercept fired)" || bad "[two hosts] the stub saw no discovery request"
 grep -qE "^POST " "$STUB_LOG" && bad "[two hosts] the stub received a POST: $(cat "$STUB_LOG")" || ok "[two hosts] the stub received no POST"
 mcp_stop
@@ -799,7 +803,7 @@ if [ "$up" = 1 ]; then
     m16_h_session || { bad "[listen] session for $tok failed ($RC)"; continue; }
     : >"$SCOPE_LOG"
     m16_h_rpc tools/call '{"name":"invoke_verb","arguments":{"host":"a","route":"stub:go"}}'
-    grep -q "^POST /v1/stub:go" "$SCOPE_LOG" && ok "[listen] the m16_call as $tok reached the stub (the intercept fired)" || bad "[listen] no POST for $tok: $(cat "$SCOPE_LOG")"
+    grep -q "^POST /v1/stub:go" "$SCOPE_LOG" && ok "[listen] the call as $tok reached the stub (the intercept fired)" || bad "[listen] no POST for $tok: $(cat "$SCOPE_LOG")"
     if [ "$tok" = client-tok-m16 ]; then
       grep -q "^POST /v1/stub:go scope=-$" "$SCOPE_LOG" && ok "[listen] the caller's own action (marker true for its token) is unscoped" \
         || bad "[listen] the caller's own action was scoped or not sent: $(cat "$SCOPE_LOG")"
@@ -819,7 +823,7 @@ if gated "the scoped call, a stale list, a shadowed route, a runs_as=owner actio
   put_obj bob/scoped "$BOB"
   start_bob read-only
   m16_call invoke_verb '{"route":"alice:poke","input":{"path":"bob/scoped"}}'
-  m16_refused_call && ok "[scope] the scoped m16_call is refused by the host" || bad "[scope] the scoped m16_call succeeded: $(m16_call_text)"
+  refused_as tool "outside this request.s write scope" && ok "[scope] the scoped call is refused by the host" || bad "[scope] the scoped call succeeded: $(m16_call_text)"
   hit bob/scoped && bad "[scope] bob's object was written under Restact-Write-Scope: none" || ok "[scope] bob's object is unchanged"
   # A stale list: alice makes the inert action stateful after bob listed it.
   list_tools
@@ -834,7 +838,7 @@ if gated "the scoped call, a stale list, a shadowed route, a runs_as=owner actio
   deploy "$BOB" "docs/%7Bid%7D:render&kind=action&exec=public&object=allow&compose=deny" "$POKE"
   deploy "$ALICE" "docs/a1:render&kind=action&exec=public&object=allow" "$POKE"
   m16_call invoke_verb '{"route":"docs/a1:render","input":{"path":"bob/sh_a"}}'
-  hit bob/sh_a && bad "[shadow] alice's shadow wrote bob's object" || ok "[shadow] the shadowed object's m16_call is scoped"
+  hit bob/sh_a && bad "[shadow] alice's shadow wrote bob's object" || ok "[shadow] the shadowed object's call is scoped"
   m16_call invoke_verb '{"route":"docs/b1:render","input":{"path":"bob/sh_b"}}'
   hit bob/sh_b && ok "[shadow] the unshadowed object runs bob's own code and writes" || bad "[shadow] bob's own template did not write: $(m16_call_msg)"
   mcp_stop
@@ -850,10 +854,11 @@ if gated "the scoped call, a stale list, a shadowed route, a runs_as=owner actio
   put_obj bob/ro "$BOB"
   start_bob read-only
   m16_call invoke_verb '{"route":"alice:ro","input":{"path":"bob/ro"}}'
-  m16_refused_call && ok "[runs_as=owner] refused" || bad "[runs_as=owner] ran"
+  refused_as tool "runs as its owner" && ok "[runs_as=owner] refused" || bad "[runs_as=owner] ran or was refused for another reason: $(m16_call_msg)"
   hit bob/ro && bad "[runs_as=owner] wrote bob's object" || ok "[runs_as=owner] bob's object unchanged"
   mcp_stop
 fi
+section_done m16
 }
 
 # === M17: Delegated Grants ===
@@ -862,7 +867,7 @@ fi
 # using the token, and keeps working while a parallel `restact` command rotates the same secret.
 # Against a real HS256 host with delegation on: grant create, then the bridge on that context lists
 # verbs and runs a function; an action under the read-only grant is delegation-bound; a parallel
-# CLI exchange rotates the secret while the bridge runs; after grant rm the next tool m17_call says
+# CLI exchange rotates the secret while the bridge runs; after grant rm the next tool call says
 # the grant is gone and names the command to run again.
 #
 # Ports: RESTACT_TEST_PORT (the host).
@@ -871,10 +876,11 @@ fi
 
 run_m17() {
 BASE="http://127.0.0.1:$RESTACT_TEST_PORT"
+local ALICE CLEAN BASE_ENV STDIN_DATA
 M17_WORK="$(mktemp -d "${TMPDIR:-/tmp}/restact-m17.XXXXXX")"
 CFGDIR="$M17_WORK/cfg"; CFG="$CFGDIR/config.toml"; HOMED="$M17_WORK/home"
 mkdir -p "$HOMED"
-cleanup_m17() { mcp_stop; force_stop_host; rm -rf "$M17_WORK"; }
+cleanup_m17() { mcp_stop; force_stop_host; [ -n "$M17_WORK" ] && rm -rf "$M17_WORK"; M17_WORK=""; }
 
 ALICE=$(mint_sub alice)
 CLEAN=(-u RESTACT_MCP_HOST_URL -u RESTACT_MCP_HOSTS -u RESTACT_MCP_BEARER -u RESTACT_URL -u RESTACT_CONTEXT -u RESTACT_TOKEN)
@@ -886,7 +892,6 @@ m17_cli() {
   printf '%s' "${STDIN_DATA-}" | env -i PATH="$PATH" HOME="$HOMED" RESTACT_CONFIG="$CFG" "$CLI_BIN" "$@" >"$M17_WORK/m17_cli.out" 2>"$M17_WORK/m17_cli.err"
 }
 m17_call() { mcp_req tools/call "$(jq -nc --arg n "$1" --argjson a "$2" '{name:$n,arguments:$a}')"; }
-m17_refused_call() { printf '%s' "$BODY" | jq -e '(.result.isError == true) or (.error.code == -32602)' >/dev/null 2>&1; }
 m17_call_msg() { printf '%s' "$BODY" | jq -r '(.error.message // "") + " " + ([.result.content[]?.text] | join(" "))'; }
 m17_whoami_subject() {
   m17_call invoke_verb '{"route":"ctx:whoami"}'
@@ -924,7 +929,7 @@ if [ "$got" = alice ]; then ok "a function runs for the grantor (ctx:whoami answ
 
 # -- 2. an action under the read-only grant is delegation-bound ---------------------------------------
 m17_call invoke_verb '{"route":"ctx:poke"}'
-if m17_refused_call && m17_call_msg | grep -q "a delegation refused this call"; then
+if refused_as tool "a delegation refused this call"; then
   ok "an action under the read-only grant is refused as delegation-bound"
 else bad "action under a read-only grant: $BODY"; fi
 
@@ -941,16 +946,17 @@ got=$(m17_whoami_subject)
 if [ "$got" = alice ]; then ok "a new bridge uses the secret the CLI left"; else bad "new bridge: ctx:whoami answered '$got'"; fi
 if grep -q "grant-secret\|access-token" "$MCP_STDERR_LOG" 2>/dev/null; then bad "the bridge's stderr names a secret"; else ok "the bridge's stderr names no secret"; fi
 
-# -- 4. after grant rm the next m17_call says the grant is gone ---------------------------------------------------
+# -- 4. after grant rm the next call says the grant is gone ---------------------------------------------------
 if m17_cli --context alice grant rm agent --yes; then ok "grant rm agent"; else bad "grant rm: $(cat "$M17_WORK/m17_cli.err")"; fi
 m17_call invoke_verb '{"route":"ctx:whoami"}'
-if m17_refused_call && m17_call_msg | grep -q "restact grant create agent"; then
-  ok "after grant rm the next tool m17_call is an error naming restact grant create agent"
-else bad "m17_call after grant rm: $BODY"; fi
+if refused_as tool "restact grant create agent"; then
+  ok "after grant rm the next tool call is an error naming restact grant create agent"
+else bad "call after grant rm: $BODY"; fi
 mcp_req ping '{}'
 if [ -z "$MCP_ERR" ]; then ok "the bridge is still up"; else bad "the bridge went away: $MCP_ERR"; fi
 mcp_stop
 force_stop_host
+section_done m17
 }
 
 # === M11: CLI Context ===
@@ -977,6 +983,7 @@ force_stop_host
 
 run_m11() {
 BASE="http://127.0.0.1:$RESTACT_TEST_PORT"
+local SINK_PORT DEAD_PORT SINK_URL DEAD_URL LISTEN_PORT ALICE BOB ROOT_JWT CLEAN BASE_ENV STDIN_DATA ALT_URL LURL N1_RC SINK_HITS OFF_BOX
 
 SINK_PORT=$((RESTACT_TEST_PORT + 1))
 DEAD_PORT=$((RESTACT_TEST_PORT + 2))
@@ -992,7 +999,9 @@ mkdir -p "$HOMED"
 cleanup_m11() {
   [ -n "$BR_PID" ] && { kill "$BR_PID" 2>/dev/null; wait "$BR_PID" 2>/dev/null; }
   [ -n "$SINK_PID" ] && { kill "$SINK_PID" 2>/dev/null; wait "$SINK_PID" 2>/dev/null; }
-  rm -rf "$WORK"
+  BR_PID=""; SINK_PID=""
+  [ -n "$WORK" ] && rm -rf "$WORK"
+  WORK=""
 }
 
 ALICE=$(mint_sub alice)
@@ -1432,7 +1441,7 @@ if python3 -I -c 'import socket,sys; s=socket.socket(); s.settimeout(1); sys.exi
   if [ -n "${CI:-}" ]; then
     bad "section 9b: 127.0.0.1:8080 is held by $holder; in CI the fallback must be observable"
   else
-    echo "m11: SKIP section 9b: 127.0.0.1:8080 is held by $holder; the fallback cannot be observed"
+    skip "m11 section 9b: 127.0.0.1:8080 is held by $holder; the fallback cannot be observed"
   fi
 else
   MCP_ARGS=()
@@ -1477,6 +1486,7 @@ else
 fi
 
 force_stop_host
+section_done m11
 }
 
 run_m15
@@ -1487,6 +1497,6 @@ run_m17
 cleanup_m17
 run_m11
 cleanup_m11
-# Floor on executed rows (ok + bad): a section that silently does not run fails the suite.
-MCP_MIN_ROWS=200
+MCP_SECTIONS="run_listing_gate_round run_provenance_round run_delegation_round m10 m15 m16 m17 m11"
+MCP_EXPECT_ROWS=227
 summary

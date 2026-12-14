@@ -120,6 +120,7 @@ run_default_round() {
 
   mcp_stop
   stop_host
+  section_done run_default_round
 }
 
 run_flags_round() {
@@ -166,6 +167,7 @@ run_flags_round() {
   mcp_stop
   stop_host
   rm -rf "$FILE_ROOT"
+  section_done run_flags_round
 }
 
 run_options_round() {
@@ -233,6 +235,7 @@ run_options_round() {
 
   mcp_stop
   stop_host
+  section_done run_options_round
 }
 
 run_timeout_round() {
@@ -260,6 +263,7 @@ run_timeout_round() {
 
   mcp_stop
   stop_host
+  section_done run_timeout_round
 }
 
 run_ifmatch_scope_round() {
@@ -320,6 +324,7 @@ run_ifmatch_scope_round() {
 
   mcp_stop
   stop_host
+  section_done run_ifmatch_scope_round
 }
 
 # structuredContent of the last tools/call, as compact JSON.
@@ -489,6 +494,7 @@ run_deploy_round() {
 
   mcp_stop
   stop_host
+  section_done run_deploy_round
 }
 
 run_noconnector_round() {
@@ -537,6 +543,7 @@ run_noconnector_round() {
   fi
   stop_host
   rm -rf "$EG_DIR" "$KEEP_DIR"
+  section_done run_noconnector_round
 }
 
 run_withhold_round() {
@@ -587,6 +594,7 @@ run_withhold_round() {
   mcp_stop
   stop_host
   rm -rf "$EG_DIR"
+  section_done run_withhold_round
 }
 
 run_etag_round() {
@@ -650,6 +658,7 @@ run_etag_round() {
   fi
   mcp_stop
   stop_host
+  section_done run_etag_round
 }
 
 run_deploy_auth_round() {
@@ -683,6 +692,7 @@ run_deploy_auth_round() {
   [ "$PBEFORE" = "$PAFTER" ] && ok "the refused redeploy left demo:co's policy as it was" || bad "policy moved: $PAFTER"
   mcp_stop
   stop_host
+  section_done run_deploy_auth_round
 }
 
 # call <tool> <arguments-json>: a tools/call whose arguments are built by jq (no quoting accidents).
@@ -690,7 +700,6 @@ call() { mcp_req tools/call "$(jq -nc --arg n "$1" --argjson a "$2" '{name:$n,ar
 # .result is a real object (a JSON-RPC error has none) and is not a tool error.
 tool_ok() { printf '%s' "$BODY" | jq -e '(.result | type) == "object" and .result.isError != true' >/dev/null 2>&1; }
 # a tool error OR a JSON-RPC error: the call did not succeed.
-refused_call() { printf '%s' "$BODY" | jq -e '(.result.isError == true) or (.error.code == -32602)' >/dev/null 2>&1; }
 # the policy of a route as sorted JSON with every matcher list normalised to an array.
 npolicy_of() { curl -gs "$BASE/v1/$1/policy" | jq -S '{owner, read: ([.read]|flatten), execute: ([.execute]|flatten), write: ([.write]|flatten)}'; }
 code_of() { curl -gs "$BASE/v1/$1/code"; }
@@ -760,7 +769,7 @@ run_verb_admin_round() {
   CURSRC=$(curl -gs "$BASE/v1/demo:adm/history" | jq -r '.sourceSha256')
   [ "$SSHA" != "$CURSRC" ] || bad "precondition: the history entry should differ from the current source"
   call rollback_verb '{"object":"demo","verb":"adm","sha256":"0000000000000000000000000000000000000000000000000000000000000000"}'
-  if refused_call && [ "$(code_of demo:adm)" = "$V2" ]; then
+  if refused_as tool 'conflict|rollback target does not match' && [ "$(code_of demo:adm)" = "$V2" ]; then
     ok "rollback_verb to an unknown hash is a tool error and the code is unchanged"
   else
     bad "an unknown rollback target should fail with nothing changed: $BODY"
@@ -819,7 +828,7 @@ run_verb_admin_round() {
     fi
   done
   call set_verb_policy '{"object":"demo","verb":"adm","policy":"owner"}'
-  if refused_call && printf '%s' "$BODY" | jq -e '.error.code == -32602' >/dev/null 2>&1; then
+  if refused_as params "'policy' must be an object" && printf '%s' "$BODY" | jq -e '.error.code == -32602' >/dev/null 2>&1; then
     ok "set_verb_policy with a non-object policy is invalid_params"
   else
     bad "a string policy should be invalid_params: $BODY"
@@ -833,7 +842,7 @@ run_verb_admin_round() {
     bad "set_verb_props should declare 'note': $BODY / $(curl -gs "$BASE/v1/demo:adm/props")"
   fi
   call set_verb_props '{"object":"demo","verb":"adm","dataProperties":{"note":"x"}}'
-  if refused_call && curl -gs "$BASE/v1/demo:adm/props" | jq -e '[.dataProperties[].name] == ["note"]' >/dev/null 2>&1; then
+  if refused_as params "'dataProperties' must be an array" && curl -gs "$BASE/v1/demo:adm/props" | jq -e '[.dataProperties[].name] == ["note"]' >/dev/null 2>&1; then
     ok "set_verb_props with an object (not an array) is refused and the declarations survive"
   else
     bad "an object dataProperties should be refused: $BODY"
@@ -909,10 +918,11 @@ run_verb_admin_round() {
 
   # --- a route no discovery lists is an error, nothing is created ---
   call set_verb_policy '{"object":"demo","verb":"ghost","policy":{"execute":["owner"]}}'
-  if refused_call; then ok "set_verb_policy on an unknown verb fails"; else bad "unknown verb should fail: $BODY"; fi
+  if refused_as params "unknown route 'demo:ghost'"; then ok "set_verb_policy on an unknown verb fails"; else bad "unknown verb should fail: $BODY"; fi
 
   mcp_stop
   stop_host
+  section_done run_verb_admin_round
 }
 
 run_literal_route_round() {
@@ -941,7 +951,7 @@ run_literal_route_round() {
   call set_verb_policy '{"object":"a%2Fb","verb":"pol","policy":{"execute":["owner"]}}'
   [ "$(npolicy_of a/b:pol)" = "$PA" ] && ok "set_verb_policy on 'a%2Fb' left the REAL a/b:pol policy alone" || bad "a%2Fb reached a/b:pol: $BODY"
   call set_verb_policy '{"object":"demo/../demo","verb":"pol","policy":{"execute":["owner"]}}'
-  if [ "$(npolicy_of demo:pol)" = "$PB" ] && refused_call; then
+  if [ "$(npolicy_of demo:pol)" = "$PB" ] && refused_as params 'not addressable safely'; then
     ok "set_verb_policy on 'demo/../demo' is refused and demo:pol is untouched"
   else
     bad "demo/../demo must be refused: $BODY"
@@ -971,10 +981,11 @@ run_literal_route_round() {
   printf '%s' "$BODY" | jq -e '[.verbs[].route] | index("demo:pol") != null' >/dev/null 2>&1 \
     && ok "delete_verb on 'demo/../demo' did not delete demo:pol" || bad "dot-segment delete removed demo:pol"
   call set_verb_policy '{"object":"demo","verb":"pol/policy","policy":{"execute":["owner"]}}'
-  refused_call && ok "a verb name carrying a facet ('pol/policy') is refused" || bad "facet-bearing verb name accepted: $BODY"
+  refused_as params 'not addressable safely' && ok "a verb name carrying a facet ('pol/policy') is refused" || bad "facet-bearing verb name accepted: $BODY"
 
   mcp_stop
   stop_host
+  section_done run_literal_route_round
 }
 
 run_verb_admin_gates_round() {
@@ -1024,9 +1035,10 @@ run_verb_admin_gates_round() {
     fi
   done
   call set_verb_policy '{"object":"demo","verb":"gate","policy":{"execute":["owner"]},"if_match":"\"x\""}'
-  refused_call && ok "an if_match on set_verb_policy is refused at call time" || bad "if_match accepted: $BODY"
+  refused_as params "set_verb_policy' is disabled.*RESTACT_MCP_ALLOW_VERB_ADMIN" && ok "an if_match on set_verb_policy is refused at call time" || bad "if_match accepted: $BODY"
   mcp_stop
   stop_host
+  section_done run_verb_admin_gates_round
 }
 
 run_source_bound_round() {
@@ -1059,6 +1071,7 @@ run_source_bound_round() {
   fi
   mcp_stop
   stop_host
+  section_done run_source_bound_round
 }
 
 run_default_round
@@ -1098,7 +1111,6 @@ MIN1="RESTACT_SCHEDULE_MIN_INTERVAL_SECS=1"
 
 m9r_call() { mcp_req tools/call "$(jq -nc --arg n "$1" --argjson a "$2" '{name:$n,arguments:$a}')"; }
 m9r_tool_ok() { printf '%s' "$BODY" | jq -e '(.result | type) == "object" and .result.isError != true' >/dev/null 2>&1; }
-m9r_refused_call() { printf '%s' "$BODY" | jq -e '(.result.isError == true) or (.error.code == -32602)' >/dev/null 2>&1; }
 tool_names() { printf '%s' "$BODY" | jq -c '[.result.tools[].name]'; }
 has_tool() { printf '%s' "$BODY" | jq -e --arg t "$1" '[.result.tools[].name] | index($t) != null' >/dev/null 2>&1; }
 
@@ -1191,17 +1203,18 @@ run_schedule_round() {
   # unsafe ids never reach the host
   for id in '../v1/schedules' 'sch-1/../../x' 'sch-1?all=1' '' '..'; do
     m9r_call delete_registration "$(jq -nc --arg id "$id" '{id:$id,kind:"schedule"}')"
-    m9r_refused_call && ok "delete_registration refuses id '$id'" || bad "delete_registration accepted id '$id': $BODY"
+    refused_as params 'is not a plain id' && ok "delete_registration refuses id '$id'" || bad "delete_registration accepted id '$id': $BODY"
   done
   m9r_call create_schedule '{"target":"demo:tick","intervalSeconds":0}'
-  m9r_refused_call && ok "create_schedule refuses intervalSeconds 0" || bad "intervalSeconds 0 accepted: $BODY"
+  refused_as params "intervalSeconds' must be a positive" && ok "create_schedule refuses intervalSeconds 0" || bad "intervalSeconds 0 accepted: $BODY"
   m9r_call create_schedule '{"target":"demo:tick/policy","intervalSeconds":5}'
-  m9r_refused_call && ok "create_schedule refuses a facet target" || bad "facet target accepted: $BODY"
+  refused_as params 'verb facet' && ok "create_schedule refuses a facet target" || bad "facet target accepted: $BODY"
   [ "$(curl -gs "$BASE/v1/schedules" | jq '.schedules | length')" = "0" ] \
     && ok "none of the refused calls registered anything" || bad "a refused create_schedule registered something"
 
   mcp_stop
   stop_host
+  section_done run_schedule_round
 }
 
 run_subscription_round() {
@@ -1245,6 +1258,7 @@ run_subscription_round() {
 
   mcp_stop
   stop_host
+  section_done run_subscription_round
 }
 
 run_operation_round() {
@@ -1280,10 +1294,11 @@ run_operation_round() {
     && ok "an unknown operation is the host's 404 as a tool error" || bad "unknown op should be a 404 tool error: $BODY"
   for id in '../v1/schedules' 'a/b' 'op-1?x=1' '' '..'; do
     m9r_call get_operation "$(jq -nc --arg id "$id" '{id:$id}')"
-    m9r_refused_call && ok "get_operation refuses id '$id'" || bad "get_operation accepted id '$id': $BODY"
+    refused_as params 'is not a plain id' && ok "get_operation refuses id '$id'" || bad "get_operation accepted id '$id': $BODY"
   done
   mcp_stop
   stop_host
+  section_done run_operation_round
 }
 
 m9r_run_gating_round() {
@@ -1334,6 +1349,7 @@ m9r_run_gating_round() {
   fi
   mcp_stop
   stop_host
+  section_done m9r_run_gating_round
 }
 
 run_schedule_round
@@ -1342,6 +1358,6 @@ run_operation_round
 m9r_run_gating_round
 
 force_stop_host
-# Floor on executed rows (ok + bad): a section that silently does not run fails the suite.
-MCP_MIN_ROWS=140
+MCP_SECTIONS="run_default_round run_flags_round run_ifmatch_scope_round run_options_round run_timeout_round run_deploy_round run_noconnector_round run_withhold_round run_etag_round run_deploy_auth_round run_verb_admin_round run_literal_route_round run_verb_admin_gates_round run_source_bound_round run_schedule_round run_subscription_round run_operation_round m9r_run_gating_round"
+MCP_EXPECT_ROWS=159
 summary

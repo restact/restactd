@@ -28,11 +28,10 @@ JS_RUNNER_WASM="${JS_RUNNER_WASM:-$REPO_ROOT/examples/js-runner/target/wasm32-wa
 
 PASS=0
 FAIL=0
+SKIP=0
+HOST_BOOTS=0
 HOST_PID=""
 DATA_DIR=""
-HOST_ENV_SIG=""
-HOST_RESET_BEARER=""
-HOST_REUSE="${RESTACT_MCP_HOST_REUSE:-0}"
 RC=""
 BODY=""
 
@@ -110,53 +109,17 @@ deploy_js() {
 }
 
 # --- host lifecycle (mktemp data dir, background, poll /healthz) -----------------------------
-#
-# Host reuse (RESTACT_MCP_HOST_REUSE=1, off by default): a reusable host is started with
-# RESTACT_ADMIN_RESET (public, or sub:mcp-reset-admin under HS256) and a later start_host with the
-# same env resets it through POST /admin/reset instead of booting. That reset operator and the
-# admin-reset feature are visible to discovery, operator and auth-posture assertions, and the reset
-# keeps the event bus, operation counter, identity key and compile caches, so a section opts in
-# (HOST_REUSE=1 around its rounds) only after checking it cannot observe any of that.
 
-# start_host [ENV=VAL ...] -> launches restactd over a fresh temp data dir, or reuses the
-# running host via POST /admin/reset when HOST_REUSE=1 and the env signature matches.
+# start_host [ENV=VAL ...] -> launches restactd over a fresh temp data dir; every call boots a new host.
 start_host() {
-  local reusable=1 a sig="$*" reset_args=() reset_bearer=""
-  for a in "$@"; do
-    case "$a" in
-      RESTACT_DATA_DIR=*|RESTACT_ADMIN_RESET=*|RESTACT_OPENAPI_SPEC=*) reusable=0 ;;
-      RESTACT_JWT_SECRET=*) reset_bearer="jwt" ;;
-    esac
-  done
-  if [ "$HOST_REUSE" = 1 ] && [ "$reusable" = 1 ] && [ -n "$HOST_PID" ] && kill -0 "$HOST_PID" 2>/dev/null && [ "$HOST_ENV_SIG" = "$sig" ]; then
-    local rargs=(-s --max-time 10 -o /dev/null -w '%{http_code}' -X POST "$BASE/admin/reset")
-    [ -n "$HOST_RESET_BEARER" ] && rargs+=(-H "authorization: Bearer $HOST_RESET_BEARER")
-    if [ "$(curl "${rargs[@]}")" = 200 ]; then
-      return 0
-    fi
-    # Fallback to a clean restart if reset failed for any reason.
-    force_stop_host
-  elif [ -n "$HOST_PID" ]; then
-    force_stop_host
-  fi
-  # Defensive check: fail loudly if an unrelated host is already holding $BASE.
+  [ -n "$HOST_PID" ] && force_stop_host
+  # Fail loudly if an unrelated host is already holding $BASE: a bind failure would otherwise leave the
+  # round running against that host's state.
   if curl -fsS "$BASE/healthz" >/dev/null 2>&1; then
     echo "stale host already answering $BASE/healthz before start_host; a previous round didn't stop cleanly"
     return 1
   fi
-  if [ "$HOST_REUSE" = 1 ] && [ "$reusable" = 1 ]; then
-    if [ "$reset_bearer" = "jwt" ]; then
-      reset_args=(RESTACT_ADMIN_RESET="sub:mcp-reset-admin")
-      HOST_RESET_BEARER="$(mint_sub mcp-reset-admin)"
-    else
-      reset_args=(RESTACT_ADMIN_RESET=public)
-      HOST_RESET_BEARER=""
-    fi
-    HOST_ENV_SIG="$sig"
-  else
-    HOST_ENV_SIG="__NO_REUSE__"
-    HOST_RESET_BEARER=""
-  fi
+  HOST_BOOTS=$((HOST_BOOTS + 1))
   DATA_DIR=$(mktemp -d "${TMPDIR:-/tmp}/lib.XXXXXX")
   # `env` so caller-supplied `KEY=VALUE` operands (e.g. RESTACT_JWT_SECRET=... via "$@") are
   # parsed as environment assignments rather than as a command word.
@@ -164,7 +127,6 @@ start_host() {
     RESTACT_DATA_DIR="$DATA_DIR" \
     RESTACT_JS_RUNNER_WASM="$JS_RUNNER_WASM" \
     RESTACT_SEED_DIRS= \
-    ${reset_args[@]+"${reset_args[@]}"} \
     "$@" "$HOST_BIN" >"$DATA_DIR/host.log" 2>&1 &
   HOST_PID=$!
   for _ in $(seq 1 300); do
@@ -189,19 +151,10 @@ force_stop_host() {
   [ -n "$DATA_DIR" ] && rm -rf "$DATA_DIR"
   HOST_PID=""
   DATA_DIR=""
-  HOST_ENV_SIG=""
-  HOST_RESET_BEARER=""
 }
 
-# stop_host: when HOST_REUSE=1 and the host is reusable, leave it running so the next start_host
-# with identical env resets it in milliseconds; non-reusable hosts (explicit RESTACT_DATA_DIR, etc.)
-# are stopped immediately so data-dir locks release before the next restart.
-stop_host() {
-  if [ "$HOST_REUSE" = 1 ] && [ -n "$HOST_PID" ] && [ "$HOST_ENV_SIG" != "__NO_REUSE__" ]; then
-    return 0
-  fi
-  force_stop_host
-}
+# stop_host: kill the host and wait until it exits and releases the port.
+stop_host() { force_stop_host; }
 
 # --- MCP-over-stdio client: one bridge session = one bash coproc -----------------------------
 #
@@ -331,12 +284,54 @@ mcp_stop() {
   MCP_STDERR_LOG=""
 }
 
-# summary: MCP_MIN_ROWS is the suite's committed floor on executed rows (ok + bad); a section that
-# silently did not run leaves the count under it and fails the suite.
+# refusal_text -> the JSON-RPC error message plus every tool-result text of BODY.
+refusal_text() { printf '%s' "$BODY" | jq -r '(.error.message // "") + " " + ([.result.content[]?.text] | join(" "))'; }
+
+# refused_as <tool|params> <ERE> -> 0 only when BODY is that KIND of refusal (a tool result with
+# isError, or a JSON-RPC -32602 invalid-params error) AND its text matches the expected wording, so a
+# protocol error (-32601, -32603) or an unrelated refusal can never satisfy a row.
+refused_as() {
+  local kind="$1" re="$2" expr
+  case "$kind" in
+    tool) expr='.result.isError == true' ;;
+    params) expr='.error.code == -32602' ;;
+    *) return 2 ;;
+  esac
+  printf '%s' "$BODY" | jq -e "$expr" >/dev/null 2>&1 || return 1
+  refusal_text | grep -Eiq -- "$re"
+}
+
+# result_ok -> 0 when BODY is a tool result that is not an error.
+result_ok() { printf '%s' "$BODY" | jq -e '(.result | type) == "object" and .result.isError != true' >/dev/null 2>&1; }
+
+# skip <why> -> counts a row the host's advertised features make inapplicable. Under CI (CI set) the
+# reference host advertises everything these suites exercise, so a skip is a failure there.
+skip() {
+  if [ -n "${CI:-}" ]; then bad "skipped under CI: $1"; return 0; fi
+  SKIP=$((SKIP + 1)); printf '  skip : %s\n' "$1"
+}
+
+# section_done <name> -> a section calls this when it ran to its end; summary requires every name in
+# MCP_SECTIONS, so a section that aborted or never ran fails the suite.
+MCP_DONE=" "
+section_done() { MCP_DONE="$MCP_DONE$1 "; }
+
+# summary: MCP_SECTIONS lists the sections that must have finished and MCP_EXPECT_ROWS is the suite's
+# exact count of ok + FAIL rows, so a silently missing or extra row changes the total and fails.
 summary() {
-  printf '\n--- %d passed, %d failed ---\n' "$PASS" "$FAIL"
-  if [ -n "${MCP_MIN_ROWS:-}" ] && [ $((PASS + FAIL)) -lt "$MCP_MIN_ROWS" ]; then
-    printf 'FAIL : only %d rows ran, the suite floor is %d (a section did not run)\n' "$((PASS + FAIL))" "$MCP_MIN_ROWS"
+  printf '\n--- %d passed, %d failed, %d skipped (%d host boots) ---\n' "$PASS" "$FAIL" "$SKIP" "$HOST_BOOTS"
+  local s missing=""
+  for s in ${MCP_SECTIONS:-}; do
+    case "$MCP_DONE" in *" $s "*) ;; *) missing="$missing $s" ;; esac
+  done
+  if [ -n "$missing" ]; then
+    printf 'FAIL : sections that did not finish:%s\n' "$missing"
+    return 1
+  fi
+  # A host that lacks a feature runs fewer rows by design (and CI turns a skip into a failure), so the exact
+  # total binds only when nothing was skipped.
+  if [ -n "${MCP_EXPECT_ROWS:-}" ] && [ "$SKIP" -eq 0 ] && [ $((PASS + FAIL)) -ne "$MCP_EXPECT_ROWS" ]; then
+    printf 'FAIL : %d rows ran, the suite commits exactly %d (a section did not run or a row changed)\n' "$((PASS + FAIL))" "$MCP_EXPECT_ROWS"
     return 1
   fi
   [ "$FAIL" -eq 0 ]

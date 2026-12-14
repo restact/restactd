@@ -268,6 +268,7 @@ run_stdio_round() {
 
   mcp_stop
   stop_host
+  section_done run_stdio_round
 }
 
 # =================================================================================================
@@ -327,6 +328,7 @@ run_http_basic_round() {
 
   stop_http_bridge
   stop_host
+  section_done run_http_basic_round
 }
 
 # =================================================================================================
@@ -459,6 +461,7 @@ run_http_auth_round() {
 
   stop_http_bridge
   stop_host
+  section_done run_http_auth_round
 }
 
 # =================================================================================================
@@ -565,6 +568,7 @@ run_multihost_anonymous_round() {
   mcp_stop
   stop_host2
   stop_host
+  section_done run_multihost_anonymous_round
 }
 
 run_multihost_bearer_round() {
@@ -617,6 +621,7 @@ run_multihost_bearer_round() {
   mcp_stop
   stop_host2
   stop_host
+  section_done run_multihost_bearer_round
 }
 
 # =================================================================================================
@@ -698,6 +703,7 @@ run_http_catalog_round() {
 
   stop_http_bridge
   stop_host
+  section_done run_http_catalog_round
 }
 
 run_stdio_round
@@ -879,6 +885,7 @@ run_listen_round() {
 
   mcp_stop
   stop_host
+  section_done run_listen_round
 }
 
 run_filter_round() {
@@ -925,6 +932,7 @@ run_filter_round() {
 
   mcp_stop
   stop_host
+  section_done run_filter_round
 }
 
 run_legacy_round() {
@@ -967,6 +975,7 @@ run_legacy_round() {
   fi
   mcp_stop
   stop_host
+  section_done run_legacy_round
 }
 
 # Streamable HTTP carries 2026-07-28 requests statelessly, each on its own POST: a listen stream is
@@ -1018,6 +1027,7 @@ run_http_round() {
   wait "$bridge_pid" 2>/dev/null
   rm -f "$sse" "$bridge_log"
   stop_host
+  section_done run_http_round
 }
 
 # 256 listen streams are the cap, one pool for the process. The 257th is acknowledged with no grant
@@ -1061,6 +1071,7 @@ run_capacity_round() {
   fi
   mcp_stop
   stop_host
+  section_done run_capacity_round
 }
 
 # A listening bridge shares its file root and fallback bearer with every local process, loopback
@@ -1124,6 +1135,7 @@ run_shared_listener_round() {
   done
   rm -rf "$root"
   stop_host
+  section_done run_shared_listener_round
 }
 
 run_listen_round
@@ -1300,11 +1312,12 @@ run_prefix_round() {
   mcp_stop
   stop_host
   stop_proxy
+  section_done run_prefix_round
 }
 
 run_prefix_round
 
 force_stop_host
-# Floor on executed rows (ok + bad): a section that silently does not run fails the suite.
-MCP_MIN_ROWS=65
+MCP_SECTIONS="run_stdio_round run_http_basic_round run_http_auth_round run_multihost_anonymous_round run_multihost_bearer_round run_http_catalog_round run_listen_round run_filter_round run_legacy_round run_http_round run_capacity_round run_shared_listener_round run_prefix_round"
+MCP_EXPECT_ROWS=74
 summary
