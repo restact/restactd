@@ -18,13 +18,14 @@ targets_of() {
     sed 's/[#;&|].*$//' | tr ' ' '\n' | sed -E '/^$/d; /^-/d; /=/d; /^\$/d'
 }
 
+MAKE_ARGS=()   # extra make arguments (the self-test points it at a temp Makefile)
 # resolve_bad T... : print the targets `make -n` cannot resolve (a missing target, or one whose prerequisites are missing).
 # One `make -n` over all of them is the common, green case; only a failure pays the per-target subprocesses.
 resolve_bad() {
   [ $# -gt 0 ] || return 0
-  make -n "$@" >/dev/null 2>&1 && return 0
+  make "${MAKE_ARGS[@]}" -n "$@" >/dev/null 2>&1 && return 0
   local t
-  for t in "$@"; do make -n "$t" >/dev/null 2>&1 || printf '%s\n' "$t"; done
+  for t in "$@"; do make "${MAKE_ARGS[@]}" -n "$t" >/dev/null 2>&1 || printf '%s\n' "$t"; done
 }
 
 check_dir() { # check_dir DIR : prints one line per missing target
@@ -63,9 +64,15 @@ m2="$(check_dir "$TMP")"
 case "$m2" in *"make no-such-target-r2"*) ok "a missing target is refused" ;; *) bad "a missing target is refused" "reported: ${m2:-nothing}" ;; esac
 case "$m2" in *"make check-version"*) bad "an existing target is not refused" "$m2" ;; *) ok "an existing target is not refused" ;; esac
 
-# a defined target whose prerequisite is missing is refused too (the name alone is not enough)
-printf '.PHONY: x-t\nx-t: no-such-prereq-r4\n\t@true\n' >"$TMP/Makefile.prereq"
-if make -n -f "$TMP/Makefile.prereq" x-t >/dev/null 2>&1; then bad "a target with a missing prerequisite is detected by make -n"; else ok "a target with a missing prerequisite is detected by make -n"; fi
+# a defined target whose prerequisite is missing is refused too (the name alone is not enough): the same check_dir,
+# pointed at a Makefile where `x-t` exists but needs a rule nothing provides
+printf '.PHONY: x-t y-t\nx-t: no-such-prereq-r4\n\t@true\ny-t:\n\t@true\n' >"$TMP/Makefile.prereq"
+mkdir "$TMP/p"; printf 'jobs:\n  a:\n    steps:\n      - run: make x-t\n      - run: make y-t\n' >"$TMP/p/w.yml"
+MAKE_ARGS=(-f "$TMP/Makefile.prereq")
+m3="$(check_dir "$TMP/p")"
+MAKE_ARGS=()
+case "$m3" in *"make x-t"*) ok "a target with a missing prerequisite is refused" ;; *) bad "a target with a missing prerequisite is refused" "reported: ${m3:-nothing}" ;; esac
+case "$m3" in *"make y-t"*) bad "a target whose prerequisites exist is not refused" "$m3" ;; *) ok "a target whose prerequisites exist is not refused" ;; esac
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

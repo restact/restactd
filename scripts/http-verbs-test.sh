@@ -406,7 +406,7 @@ open_matrix() { # open_matrix <label> <iso>
   stop_host
 }
 
-# ---- (3) Idempotency-Key claim fate for HTTP verbs (formerly http-verb-edge-test.sh) ------------
+# ---- (3) Idempotency-Key claim fate for HTTP verbs ----------------------------------------------
 edge_run() { curl -gs -m 20 -w '\n%{http_code}' -X POST -H "Authorization: Bearer $1" -H "Idempotency-Key: $2" --data-binary "sleep:$3" "$B/v1/ik:sleep"; }
 
 edge_matrix() { # edge_matrix <label> <iso> [KEY=VAL...]

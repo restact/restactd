@@ -33,7 +33,7 @@ LOG="$(mktemp "${TMPDIR:-/tmp}/restact-conformance.XXXXXX")"
 RESTACT_TEST_PORT="${RESTACT_CONFORMANCE_PORT:-${RESTACT_TEST_PORT:-8080}}"   # RESTACT_CONFORMANCE_PORT: alias, wins here
 . ./scripts/lib/test-host.sh   # cwd is the repo root here (cd above)
 # The discovery-walking checks (CORE/DISC-03/04, OPT/OPENAPI-01) iterate the seeded verbs and pass vacuously on an empty host.
-test_host_seed_default
+[ -n "${RESTACT_SEED_DIRS:-}" ] || test_host_seed_default   # an explicit value wins
 test_host_preflight
 PORT="$RESTACT_TEST_PORT"
 HOST=

@@ -19,9 +19,10 @@
 #   Group 4 (HS256, atomic-invocation): ADR-0112 inherited values gated at holder + object-parity at atomic-invocation;
 #   Group 5 (HS256, policy-inheritance): ADR-0062 prefix-inherited policy + governed-creation gate-off +
 #                                       restactd#1495 refusal-detail identity scrub (JS/Py/delegated/HTTP/legacy);
-#   Group 6 (HS256, governed-creation): ADR-0085 governed creation + D2 boot interlock +
-#                                       verb write on unreadable object (both consistency levels & backends) +
-#                                       strict-binding identity-scrub check.
+#   Group 6 (HS256, governed-creation): ADR-0085 governed creation + verb write on unreadable object (both
+#                                       consistency levels & backends);
+#   Group 7 (no auth):                  the D2 boot interlock (governed creation without inheritance refuses to boot);
+#   Group 8 (HS256, strict binding):    strict-binding identity-scrub check.
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -48,6 +49,8 @@ SKIPPED=0
 skip() { SKIPPED=$((SKIPPED+1)); printf '  \033[33mSKIP\033[0m %s\n' "$*"; }
 # need_js WHAT: true when the JS runner is built; else a loud SKIP (RESTACT_REQUIRE_JS=1 refuses to start without it).
 need_js() { [ "$HAVE_JS" = 1 ] && return 0; skip "$1: JS runner not built (scripts/build-js-runner.sh)"; return 1; }
+# need_probe WHAT: true when the obj-probe guest exists; else a counted SKIP (probe_build already failed the run then).
+need_probe() { [ -f "$OBJ_PROBE" ] && return 0; skip "$1: obj-probe is not built"; return 1; }
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
 bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
@@ -76,7 +79,7 @@ launch_host() {
     kill -0 "$HOST" 2>/dev/null || break   # a refused boot fails now, not after the full window
     sleep 0.1
   done
-  bad "host failed to start (see $LOG)"; HOST=; return 1
+  bad "host failed to start (see $LOG)"; stop_host; return 1
 }
 # start_host [KEY=VAL...]: fresh data dir + launch.
 start_host() {
@@ -452,10 +455,10 @@ remove_matrix() {
     e2="$(etag_of -H "$AH" "$B/v1/$o")"
     if [ -n "$e1" ] && [ "$e1" != "$e2" ]; then ok "[$p] an effective removal moves the ETag"; else bad "[$p] ETag did not move ($e1 -> $e2)"; fi
     code "[$p] removing the last data member keeps the object" 200 -H "$AH" "$B/v1/$o"
-  elif [ -f "$OBJ_PROBE" ]; then
+  elif need_probe "[$p] obj-probe cells"; then
     bad "[$p] $RM_PROBE is not built although $OBJ_PROBE is"
   else
-    echo "  (skip) [$p] Wasm obj-remove-probe cells: example verbs not built"
+    skip "[$p] Wasm obj-remove-probe cells: example verbs not built"
   fi
 
   # Runner-tier remove cells (JS + Python)
@@ -464,7 +467,7 @@ remove_matrix() {
     rp="$p/$t"
     if [ "$t" = js ]; then lang=text/javascript; runner="$JS_RUNNER"; src="$JS_RM"
     else lang=text/x-python; runner="$PY_RUNNER"; src="$PY_RM"; fi
-    [ -f "$runner" ] || continue
+    [ -f "$runner" ] || { skip "[$rp] $t runner not built"; continue; }
     code "[$rp] deploy action $rp/{id}:rm" 201 -H "$AH" -X POST -H "Content-Type: $lang" --data-binary "$src" "$B/v1/modules?verb=$rp/%7Bid%7D:rm&kind=action&lang=$lang&exec=public&object=allow&$WALL"
     code "[$rp] deploy function $rp/{id}:fn" 201 -H "$AH" -X POST -H "Content-Type: $lang" --data-binary "$src" "$B/v1/modules?verb=$rp/%7Bid%7D:fn&kind=function&lang=$lang&exec=public&object=allow&$WALL"
     o="$rp/o"; other="$rp/other"
@@ -596,7 +599,7 @@ object_parity_suite() { # object_parity_suite <label> <extra-restart-flags...>
   # (4)-(5b) typed values (Rust probe + JS), U+0000 refusal, 65536 doc ceiling
   local cas_ok=1; case "$p" in */atomic-invocation) cas_ok=0 ;; esac
   say "[$p] (4)-(5b) typed property values, U+0000 refusal, document ceiling"
-  if [ -f "$OBJ_PROBE" ]; then
+  if need_probe "[$p] obj-probe cells"; then
     code "[$p] deploy tp/{id}:probe" 201 "${AH[@]}" -X POST --data-binary @"$OBJ_PROBE" "$B/v1/modules?verb=tp/{id}:probe&kind=action&exec=public&$WALL"
     code "[$p] alice seeds tp/1" 201 "${AH[@]}" -X PUT "${J[@]}" --data '{"n":5,"s":"5","o":{"z":1,"a":2}}' "$B/v1/tp/1"
     pr() { curl -gs "${AH[@]}" -X POST --data-binary "$1" "$B/v1/tp/1:probe"; }
@@ -672,7 +675,7 @@ object_parity_suite() { # object_parity_suite <label> <extra-restart-flags...>
     case "$out" in *$'\n'422) case "$out" in *invalid-input*) ok "$1";; *) bad "$1 — 422 without invalid-input: '$out'";; esac;; *) bad "$1 — wanted 422, got '$out'";; esac; }
   jnul() { local out; out="$(curl -gs -w '\n%{http_code}' "${AH[@]}" -X POST --data "$2" "$B/v1/ty/1:js")"
     case "$out" in *$'\n'422) case "$out" in *invalid-input*) ok "$1";; *) bad "$1 — 422 without invalid-input: '$out'";; esac;; *) bad "$1 — wanted 422, got '$out'";; esac; }
-  if [ -f "$OBJ_PROBE" ]; then
+  if need_probe "[$p] obj-probe cells"; then
     pnul "[$p] probe set raw NUL -> 422" 'set kz a\0b'
     pnul "[$p] probe setj \\u0000 -> 422" 'setj kz "a\\u0000b"'
     pnul "[$p] probe set NUL name -> 422" 'set a\0b 1'
@@ -688,13 +691,13 @@ object_parity_suite() { # object_parity_suite <label> <extra-restart-flags...>
   jnul "[$p] js obj.setAt NUL -> 422" '{"op":"setat","path":"tp/2","k":"z","v":"a\u0000b"}'
   jnul "[$p] js obj.setAt NUL name -> 422" '{"op":"setat","path":"tp/2","k":"a\u0000b","v":1}'
   for o in tp/1 tp/2; do
-    [ -f "$OBJ_PROBE" ] && nbody "[$p] nothing named kz on $o" '"kz"' "${AH[@]}" "$B/v1/$o"
+    need_probe "[$p] obj-probe read" && nbody "[$p] nothing named kz on $o" '"kz"' "${AH[@]}" "$B/v1/$o"
     nbody "[$p] no U+0000 on $o" '\u0000' "${AH[@]}" "$B/v1/$o"
   done
   nbody "[$p] nothing named z by refused js" '"z":"a' "${AH[@]}" "$B/v1/ty/1"
   nbody "[$p] no U+0000 on ty/1" '\u0000' "${AH[@]}" "$B/v1/ty/1"
   # After the no-U+0000 reads: the control stores the characters backslash-u0000, which those reads would match.
-  if [ -f "$OBJ_PROBE" ]; then
+  if need_probe "[$p] obj-probe cells"; then
     exp1 "[$p] control: backslash-u0000 text accepted" 'ok' 'setj kd "a\\u0000b"'
     body "[$p] control: reads back as text" '"kd":"a\\u0000b"' "${AH[@]}" "$B/v1/tp/1"
   fi
@@ -708,7 +711,7 @@ object_parity_suite() { # object_parity_suite <label> <extra-restart-flags...>
   done
   vref() { local d="$1" url="$2" out; shift 2; out="$(curl -gs -w '\n%{http_code}' "${AH[@]}" -X POST "$@" "$url")"
     case "$out" in *$'\n'422) case "$out" in *invalid-input*) ok "$d";; *) bad "$d — 422 without invalid-input: '${out:0:300}'";; esac;; *) bad "$d — wanted 422, got '${out:0:300}'";; esac; }
-  if [ -f "$OBJ_PROBE" ]; then
+  if need_probe "[$p] obj-probe cells"; then
     { printf 'setj kbig '; objs $((CEIL+1)); } >"$IN"
     vref "[$p] probe set 65537 objects -> 422" "$B/v1/tp/31:probe" --data-binary @"$IN"
     { printf 'setatj tp/32 kbig '; objs $((CEIL+1)); } >"$IN"
@@ -737,10 +740,10 @@ object_parity_suite() { # object_parity_suite <label> <extra-restart-flags...>
     say "[$p] (9) set-at-if for a writer who may not read"
     pcas() { code "$1" "$2" "${BH[@]}" -X POST --data-binary "$3" "$B/v1/tp/1:probe"; }
     jcas() { code "$1" "$2" "${BH[@]}" -X POST --data "$3" "$B/v1/ty/1:js"; }
-    [ -f "$OBJ_PROBE" ] && code "[$p] vacuity: bob runs probe" 200 "${BH[@]}" -X POST --data-binary 'gett nope' "$B/v1/tp/1:probe"
+    need_probe "[$p] obj-probe vacuity" && code "[$p] vacuity: bob runs probe" 200 "${BH[@]}" -X POST --data-binary 'gett nope' "$B/v1/tp/1:probe"
     code "[$p] alice creates drop box nr/1" 201 "${AH[@]}" -X PUT "${J[@]}" --data "{\"k\":\"x\",\"\$policy\":$DROPP}" "$B/v1/nr/1"
     code "[$p] control: bob cannot read nr/1" 404 "${BH[@]}" "$B/v1/nr/1"
-    if [ -f "$OBJ_PROBE" ]; then
+    if need_probe "[$p] obj-probe cells"; then
       pcas "[$p] probe: stored value -> 412" 412 'cas nr/1 k "bob" t:x'
       pcas "[$p] probe: wrong value -> 412" 412 'cas nr/1 k "bob" t:zzz'
       pcas "[$p] probe: none -> 412" 412 'cas nr/1 k "bob" -'
@@ -749,7 +752,7 @@ object_parity_suite() { # object_parity_suite <label> <extra-restart-flags...>
     jcas "[$p] js: wrong value -> 412" 412 '{"op":"cas","path":"nr/1","k":"k","v":"bob","exp":"zzz"}'
     jcas "[$p] js: none -> 412" 412 '{"op":"cas","path":"nr/1","k":"k","v":"bob"}'
     body "[$p] stored value never changed" '"k":"x"' "${AH[@]}" "$B/v1/nr/1"
-    if [ -f "$OBJ_PROBE" ]; then
+    if need_probe "[$p] obj-probe cells"; then
       code "[$p] alice creates nr/2" 201 "${AH[@]}" -X PUT "${J[@]}" --data "{\"k\":\"x\",\"\$policy\":$DROPP}" "$B/v1/nr/2"
       code "[$p] control: alice stale -> 412" 412 "${AH[@]}" -X POST --data-binary 'cas nr/2 k "alice" t:zzz' "$B/v1/tp/1:probe"
       code "[$p] control: alice match lands" 200 "${AH[@]}" -X POST --data-binary 'cas nr/2 k "alice" t:x' "$B/v1/tp/1:probe"
@@ -766,7 +769,7 @@ object_parity_suite() { # object_parity_suite <label> <extra-restart-flags...>
     code "[$p] alice creates nrm" 201 "${AH[@]}" -X PUT "${J[@]}" --data "{\"m\":\"x\",\"open\":\"o\",\"\$policy\":$OPENP}" "$B/v1/nrm"
     code "[$p] control: bob reads nrm" 200 "${BH[@]}" "$B/v1/nrm"
     nbody "[$p] control: not member m" '"m"' "${BH[@]}" "$B/v1/nrm"
-    if [ -f "$OBJ_PROBE" ]; then
+    if need_probe "[$p] obj-probe cells"; then
       pcas "[$p] probe: member stored -> 412" 412 'cas nrm m "bob" t:x'
       pcas "[$p] probe: member wrong -> 412" 412 'cas nrm m "bob" t:zzz'
       pcas "[$p] probe: member none -> 412" 412 'cas nrm m "bob" -'
@@ -774,7 +777,7 @@ object_parity_suite() { # object_parity_suite <label> <extra-restart-flags...>
     jcas "[$p] js: member stored -> 412" 412 '{"op":"cas","path":"nrm","k":"m","v":"bob","exp":"x"}'
     jcas "[$p] js: member none -> 412" 412 '{"op":"cas","path":"nrm","k":"m","v":"bob"}'
     body "[$p] member unchanged" '"m":"x"' "${AH[@]}" "$B/v1/nrm"
-    if [ -f "$OBJ_PROBE" ]; then
+    if need_probe "[$p] obj-probe cells"; then
       pcas "[$p] control: readable member swaps" 200 'cas nrm open "bob" t:o'
       pcas "[$p] control: mismatch -> 412" 412 'cas nrm open "bob2" t:o'
     fi
@@ -782,7 +785,7 @@ object_parity_suite() { # object_parity_suite <label> <extra-restart-flags...>
     deploy_props "$A" "nrr:go" action 'function invoke(i){ obj.setAtIf("nr/3","k","viaowner","x"); return "ok"; }' '[{"name":"nrrnote"}]' '&runs_as=owner'
     body "[$p] control: runs_as=owner swaps" 'ok' "${BH[@]}" -X POST "$B/v1/nrr:go"
     body "[$p] control: landed" '"k":"viaowner"' "${AH[@]}" "$B/v1/nr/3"
-    if [ -f "$OBJ_PROBE" ]; then
+    if need_probe "[$p] obj-probe cells"; then
       pcas "[$p] probe: none creates at free path" 200 'cas nrfree k "first" -'
       pcas "[$p] probe: second create-if-absent -> 412" 412 'cas nrfree k "second" -'
       body "[$p] first value stands" '"k":"first"' "${BH[@]}" "$B/v1/nrfree"
@@ -1178,6 +1181,18 @@ atomic_write_leg() {
 # run goes on to the summary, so one broken configuration never hides the verdicts of the others.
 # =================================================================================================
 
+# probe_build: the Wasm probes the object cells deploy. Prebuilt, a missing artifact is exit 2 (the run was set up wrong);
+# otherwise a build that fails is a failure, never a silent skip of the cells that need it.
+probe_build() {
+  local ex path
+  for ex in obj-probe obj-remove-probe; do
+    path="examples/$ex/target/wasm32-wasip1/release/$(echo "$ex" | tr - _).wasm"
+    if guests_prebuilt; then require_guest "$path" || exit 2; ok "$ex prebuilt"
+    elif GUEST_BUILD_LOG="$RUN_DIR/restact-$ex-build.log" build_guest component "$ex"; then ok "$ex builds against the typed WIT"
+    else bad "$ex does not build (see $RUN_DIR/restact-$ex-build.log)"; fi
+  done
+}
+
 tokens() {
   ALICE_H=(-H "Authorization: Bearer $(mint alice)")
   BOB_H=(-H "Authorization: Bearer $(mint bob)")
@@ -1206,10 +1221,6 @@ group_2() { # open atomic-invocation host
 
 group_3() { # HS256 conditional host: flag-off + runs_as=owner + remove + object-parity
   tokens
-  if [ -f "$OBJ_PROBE" ] || ! guests_prebuilt; then
-    build_guest component obj-probe || true
-    build_guest component obj-remove-probe || true
-  fi
   if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_CONSISTENCY=conditional; then
     # policy inheritance off: the data plane stays inert (pure data plane, in-process only)
     nbody "[flag-off] feature token absent" "object-policy-inheritance" "$B/.well-known/restact"
@@ -1316,6 +1327,8 @@ group_8() { # strict binding: identity-scrub of a refused deploy
   [ "$sb_st" = 403 ] && ok "[strict] deploy onto anch provoked (HTTP 403)" || bad "[strict] deploy onto anch wanted 403, got $sb_st: $sb_body"
   scrub_clean "[strict] deploy onto anch body" "$sb_body"
 }
+
+probe_build
 
 # run_group NAME FN: a group that returns non-zero is recorded as failed; the run continues.
 run_group() {
