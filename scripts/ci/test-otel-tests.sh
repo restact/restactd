@@ -51,6 +51,25 @@ rm "$T/protocol_misc/planted_user.rs"
 echo 'mod planted_host;' > "$T/protocol_misc/main.rs"
 TESTS_DIR="$T" scripts/ci/otel-tests.sh --list-integration >/dev/null 2>&1 && ok "a main.rs that only declares an otel helper passes" || bad "a main.rs that only declares an otel helper failed"
 : > "$T/protocol_misc/main.rs"
+# an item main.rs defines over an otel helper is one itself: a module naming it is a user, though it never says otel
+echo 'fn boot() { let _ = "OTEL_EXPORTER_OTLP_ENDPOINT"; }' > "$T/support/planted_host.rs"
+printf 'mod planted_host;\nfn boot_wrapper() { planted_host::boot() }\n' > "$T/protocol_misc/main.rs"
+echo 'fn t() { crate::boot_wrapper(); }' > "$T/protocol_misc/planted_wrapper_user.rs"
+TESTS_DIR="$T" scripts/ci/otel-tests.sh --list-integration >/dev/null 2>&1 && bad "a module using a main.rs wrapper over an otel helper passed" || ok "a module using a main.rs wrapper over an otel helper fails"
+# the wrapper is found through another wrapper too
+printf 'mod planted_host;\nfn boot_wrapper() { planted_host::boot() }\nfn outer() { boot_wrapper() }\n' > "$T/protocol_misc/main.rs"
+echo 'fn t() { crate::outer(); }' > "$T/protocol_misc/planted_wrapper_user.rs"
+TESTS_DIR="$T" scripts/ci/otel-tests.sh --list-integration >/dev/null 2>&1 && bad "a module using a wrapper of a wrapper passed" || ok "a module using a wrapper of a wrapper fails"
+# an unrelated main.rs item is not a helper
+printf 'mod planted_host;\nfn boot_wrapper() { planted_host::boot() }\nfn plain() {}\n' > "$T/protocol_misc/main.rs"
+echo 'fn t() { crate::plain(); }' > "$T/protocol_misc/planted_wrapper_user.rs"
+TESTS_DIR="$T" scripts/ci/otel-tests.sh --list-integration >/dev/null 2>&1 && ok "a module using an unrelated main.rs item passes" || bad "a module using an unrelated main.rs item failed"
+rm "$T/protocol_misc/planted_wrapper_user.rs" "$T/support/planted_host.rs"
+: > "$T/protocol_misc/main.rs"
+# a module that uses a tabled module of its binary reads what that module reads
+echo 'use super::adr0111_reown_log_lines::boot;' > "$T/protocol_misc/planted_peer.rs"
+TESTS_DIR="$T" scripts/ci/otel-tests.sh --list-integration >/dev/null 2>&1 && bad "a module using a tabled module passed" || ok "a module using a tabled module fails"
+rm "$T/protocol_misc/planted_peer.rs"
 # a table module may mention otel, and a whole binary's modules always do
 echo 'otel' > "$(find "$T/boot_config" -name '*.rs' ! -name main.rs | head -1)"
 echo 'otel' > "$T/adr0100_otel/new_module.rs"

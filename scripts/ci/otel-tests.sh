@@ -14,7 +14,9 @@
 #               table entry whose binary or module file is gone FAILS, and so does an adr0100_*
 #               binary the table does not name. A module that mentions otel (any case, so OTEL_*
 #               env names count) or that names a helper module that does, in a binary the table
-#               does not run whole, must be in the table or it FAILS too, so a new otel test
+#               does not run whole, must be in the table or it FAILS too. So must a module that names an item
+#               its binary's main.rs defines over such a helper (transitively), or that names a module
+#               the table runs. A new otel test
 #               cannot be left out and a rename cannot empty the selection. Binaries pinned in thread-pins.sh keep their thread count.
 #
 # Usage: otel-tests.sh [--list-integration]   (the flag prints the selection, builds nothing)
@@ -60,6 +62,40 @@ covered() {
 # a dir with no main.rs) that does, and that the table does not run. Same text search the table was
 # derived from: grep, not rg, because the CI runner image has no ripgrep.
 unselected() {
+  local f u m files users stems="" mainf d n names b e w
+  files=$(g -rliI --include='*.rs' otel "$tests") || return 2
+  while IFS= read -r f; do
+    [ -n "$f" ] && is_helper "$f" && stems+=" $(basename "$f" .rs)"
+  done <<< "$files"
+  # an item main.rs defines over an otel helper is an otel helper itself, so a module naming it is a user
+  for mainf in "$tests"/*/main.rs; do
+    [ -f "$mainf" ] || continue
+    d="$(dirname "$mainf")"; b="$(basename "$d")"
+    # shellcheck disable=SC2086  # stems are plain identifiers
+    names=$(main_otel_names "$mainf" $stems) || return 2
+    for n in $names; do
+      users=$(g -rlwIF --include='*.rs' -e "$n" "$d") || return 2
+      while IFS= read -r u; do
+        [ -n "$u" ] || continue
+        [ "$(basename "$u")" = main.rs ] || unselected_one "$u"
+      done <<< "$users"
+    done
+  done
+  # a module that uses a tabled module of its binary reads what that module reads
+  for e in "${PARTIAL[@]}"; do
+    read -r -a w <<< "$e"
+    for m in "${w[@]:1}"; do
+      [ -f "$tests/${w[0]}/$m.rs" ] || continue
+      users=$(g -rlwIF --include='*.rs' -e "$m" "$tests/${w[0]}") || return 2
+      while IFS= read -r u; do
+        [ -n "$u" ] || continue
+        [ "$(basename "$u")" = main.rs ] || [ "$u" = "$tests/${w[0]}/$m.rs" ] || unselected_one "$u"
+      done <<< "$users"
+    done
+  done
+  unselected_otel_text
+}
+unselected_otel_text() {
   local f u m files users
   files=$(g -rliI --include='*.rs' otel "$tests") || return 2
   while IFS= read -r f; do
@@ -77,6 +113,60 @@ unselected() {
     fi
   done <<< "$files"
 }
+# Prints the names of the items a binary's main.rs defines over an otel helper (or otel itself), and
+# of every item that in turn uses one of those names: a module naming any of them reads the feature
+# through main.rs. Args: main.rs, then the otel helper module stems.
+main_otel_names() {
+  python3 - "$@" <<'PY'
+import re, sys
+main, stems = sys.argv[1], sys.argv[2:]
+chunks, cur, depth, prev_end = [], [], 0, True
+for line in open(main, encoding="utf-8", errors="replace").read().split("\n"):
+    code = re.sub(r"//.*", "", line).rstrip()
+    if not code.strip():
+        cur.append(line)
+        continue
+    if cur and line[0] not in " \t" and depth == 0 and prev_end and any(c.strip() for c in cur):
+        chunks.append("\n".join(cur))
+        cur = []
+    cur.append(line)
+    depth += code.count("{") - code.count("}")
+    prev_end = depth == 0 and (code.endswith((";", "}")) or code.lstrip().startswith("#!["))
+chunks.append("\n".join(cur))
+kw = r"(?:pub(?:\([^)]*\))?\s+)?(?:(?:unsafe|async|const|extern\s+\"C\")\s+)*"
+def names(chunk):
+    out = []
+    code = "\n".join(re.sub(r"//.*", "", l) for l in chunk.split("\n"))
+    m = re.search(r"^\s*" + kw + r"(?:fn|const|static|struct|enum|type|mod|trait|union)\s+([A-Za-z_]\w*)", code, re.M)
+    if m: out.append(m.group(1))
+    m = re.search(r"macro_rules!\s*([A-Za-z_]\w*)", code)
+    if m: out.append(m.group(1))
+    m = re.search(r"^\s*" + kw + r"use\s+([^;]*);", code, re.M | re.S)
+    if m:
+        body = m.group(1)
+        for a in re.findall(r"\bas\s+([A-Za-z_]\w*)", body): out.append(a)
+        inner = re.search(r"\{([^}]*)\}", body)
+        for part in (inner.group(1).split(",") if inner else [body]):
+            part = re.sub(r"\bas\s+\w+", "", part).strip()
+            if part: out.append(re.split(r"::", part)[-1].strip())
+    return [n for n in out if re.fullmatch(r"[A-Za-z_]\w*", n) and n not in ("self", "crate", "super")]
+tokens = set(stems)
+found = set()
+def uses(chunk):
+    if re.search("otel", chunk, re.I): return True
+    return any(re.search(r"\b" + re.escape(x) + r"\b", chunk) for x in tokens | found)
+changed = True
+while changed:
+    changed = False
+    for c in chunks:
+        if uses(c):
+            for n in names(c):
+                if n not in found:
+                    found.add(n); changed = True
+print("\n".join(sorted(found)))
+PY
+}
+
 unselected_one() {
   local rel="${1#"$tests"/}" b m
   case "$rel" in
