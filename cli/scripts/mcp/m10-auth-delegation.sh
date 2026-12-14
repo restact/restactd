@@ -561,6 +561,17 @@ seed() {
 
 start_bob() { mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$BOB" "$VAR=$1"; }
 
+# mode_wording <mode> -> the refusal the mode must give on this host: refuse and read-only without the
+# scope are refused by the bridge (nothing sent); read-only with the scope is sent scoped and the host
+# answers 403 "outside this request's write scope".
+mode_wording() {
+  case "$1" in
+    refuse) printf '%s=refuse does not run it' "$VAR" ;;
+    *) if [ "$HAS_SCOPE" = 1 ]; then printf "outside this request.s write scope"
+       else printf '%s=read-only runs it with no write access' "$VAR"; fi ;;
+  esac
+}
+
 # gated <what> succeeds when the host honours the scope and emits the marker; else it says what skips.
 gated() {
   [ "$HAS_SCOPE" = 1 ] && [ "$HAS_OWNED" = 1 ] && return 0
@@ -603,14 +614,15 @@ for mode in refuse read-only allow; do
     m16_tool_ok && ok "[allow] alice:poke ran" || bad "[allow] alice:poke refused or errored: $(m16_call_msg)"
     hit "bob/t_$mode" && ok "[allow] bob's object was written" || bad "[allow] bob's object unchanged"
   else
-    refused_as tool "$VAR=$mode|outside this request.s write scope" && ok "[$mode] alice:poke by name is refused or fails under the scope" || bad "[$mode] alice:poke ran: $(m16_call_text)"
+    refused_as tool "$(mode_wording "$mode")" && ok "[$mode] alice:poke by name is refused or fails under the scope" || bad "[$mode] alice:poke ran: $(m16_call_text)"
     hit "bob/t_$mode" && bad "[$mode] another principal's action wrote bob's object" || ok "[$mode] bob's object is unchanged"
     m16_call invoke_verb "{\"route\":\"alice:poke\",\"input\":{\"path\":\"bob/t_$mode\"}}"
-    refused_as tool "$VAR=$mode|outside this request.s write scope" && ok "[$mode] invoke_verb is refused or fails under the scope" || bad "[$mode] invoke_verb ran: $(m16_call_text)"
+    refused_as tool "$(mode_wording "$mode")" && ok "[$mode] invoke_verb is refused or fails under the scope" || bad "[$mode] invoke_verb ran: $(m16_call_text)"
     REFUSAL=$(m16_call_msg)
     hit "bob/t_$mode" && bad "[$mode] invoke_verb wrote bob's object" || ok "[$mode] still unchanged after invoke_verb"
     if [ "$mode" = refuse ] || [ "$HAS_SCOPE" != 1 ]; then
-      printf '%s' "$REFUSAL" | grep -q "$VAR" && ok "[$mode] the refusal names $VAR" || bad "[$mode] the refusal does not name $VAR: $REFUSAL"
+      printf '%s' "$REFUSAL" | grep -q "$(mode_wording "$mode")" && printf '%s' "$REFUSAL" | grep -q "Nothing was sent" \
+        && ok "[$mode] the bridge refused locally, naming $VAR, and sent nothing" || bad "[$mode] not the bridge's local refusal: $REFUSAL"
     fi
   fi
   mcp_stop
@@ -625,7 +637,7 @@ for mode in refuse read-only allow; do
     m16_tool_ok && ok "[$mode] bob's own action ran" || bad "[$mode] bob's own action refused or errored: $(m16_call_msg)"
     hit "bob/own_$mode" && ok "[$mode] it wrote" || bad "[$mode] it did not write"
   elif [ "$mode" = refuse ] || [ "$HAS_SCOPE" != 1 ]; then
-    refused_as tool "$VAR=$mode|not provably yours" && ok "[$mode] marker absent: bob's own action is refused (fail closed)" || bad "[$mode] marker absent but the action ran: $(m16_call_text)"
+    refused_as tool "$(mode_wording "$mode")" && ok "[$mode] marker absent: bob's own action is refused (fail closed)" || bad "[$mode] marker absent but the action ran: $(m16_call_text)"
   fi
   # The same action deployed through the bridge's own forge tool, as a user would.
   start_bob "$mode"
@@ -637,7 +649,7 @@ for mode in refuse read-only allow; do
   if [ "$HAS_OWNED" = 1 ] || [ "$mode" = allow ]; then
     hit "bob/forge_$mode" && ok "[$mode] the bridge-deployed action wrote" || bad "[$mode] the bridge-deployed action did not write: $(m16_call_msg)"
   elif [ "$mode" = refuse ] || [ "$HAS_SCOPE" != 1 ]; then
-    refused_as tool "$VAR=$mode|not provably yours" && ok "[$mode] marker absent: the bridge-deployed action is refused (fail closed)" || bad "[$mode] marker absent but it ran: $(m16_call_text)"
+    refused_as tool "$(mode_wording "$mode")" && ok "[$mode] marker absent: the bridge-deployed action is refused (fail closed)" || bad "[$mode] marker absent but it ran: $(m16_call_text)"
   fi
   mcp_stop
 done
@@ -659,7 +671,7 @@ for mode in refuse read-only allow; do
     hit bob/acc && ok "[$mode] control: alice's accessor ran and wrote (the refusals below are not vacuous)" \
       || skip "[$mode] bob may not PUT alice, so the accessor never ran: $(m16_call_msg)"
   elif [ "$mode" = refuse ] || [ "$HAS_SCOPE" != 1 ] || [ "$HAS_OWNED" != 1 ]; then
-    refused_as tool "$VAR=$mode|another principal's .update. accessor" && ok "[$mode] put_object on alice's accessor is refused" || bad "[$mode] put_object ran through a foreign accessor: $(m16_call_text)"
+    refused_as tool "another principal's .update. accessor.*$(mode_wording "$mode")" && ok "[$mode] put_object on alice's accessor is refused" || bad "[$mode] put_object ran through a foreign accessor: $(m16_call_text)"
     REFUSAL=$(m16_call_msg)
     hit bob/acc && bad "[$mode] the accessor wrote bob's object" || ok "[$mode] bob's object is unchanged"
     printf '%s' "$REFUSAL" | grep -q "$VAR" && ok "[$mode] the refusal names $VAR" || bad "[$mode] the refusal does not name $VAR: $REFUSAL"
@@ -669,7 +681,7 @@ done
 start_bob refuse
 put_obj bob/acc "$BOB"
 m16_call delete_object '{"path":"alice"}'
-refused_as tool "forbidden.*may not delete object|$VAR=refuse" && ok "[refuse] delete_object on alice's accessor is refused" || bad "[refuse] delete_object ran through a foreign accessor: $(m16_call_text)"
+refused_as tool "may not delete object" && ok "[refuse] bob's delete_object of alice's object is refused by the host" || bad "[refuse] bob's delete_object of alice's object was not refused by the host: $(m16_call_text)"
 mcp_stop
 
 say "M16 - an inherited ancestor verb reached by the OPTIONS probe counts as foreign"
@@ -683,7 +695,7 @@ if printf '%s' "$HDRS" | grep -qi '^allow:.*POST'; then
     if [ "$mode" = allow ]; then
       hit "bob/inh_$mode" && ok "[$mode] control: the inherited verb ran and wrote" || bad "[$mode] the inherited verb did not run: $(m16_call_msg)"
     elif [ "$mode" = refuse ] || [ "$HAS_SCOPE" != 1 ]; then
-      refused_as tool "$VAR=$mode" && ok "[$mode] the inherited foreign action is refused" || bad "[$mode] the inherited foreign action ran: $(m16_call_text)"
+      refused_as tool "$(mode_wording "$mode")" && ok "[$mode] the inherited foreign action is refused" || bad "[$mode] the inherited foreign action ran: $(m16_call_text)"
       hit "bob/inh_$mode" && bad "[$mode] the inherited verb wrote bob's object" || ok "[$mode] bob's object is unchanged"
     fi
     mcp_stop
@@ -706,11 +718,11 @@ if [ "$HAS_DELEG" = 1 ]; then
       put_obj "alice/dg_$mode" "$ALICE"
       mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$DTOK" "$VAR=$mode"
       m16_call invoke_verb "$(jq -nc --arg p "alice/dg_$mode" '{route:"alice:poke",input:{path:$p}}')"
-      refused_as tool "$VAR=$mode|delegation-bound" && ok "[$mode] a read-only delegated token's action is refused" || bad "[$mode] a delegated read-only token ran an action: $(m16_call_text)"
+      refused_as tool "$(if [ "$mode" = refuse ] || { [ "$mode" = read-only ] && [ "$HAS_SCOPE" != 1 ]; }; then mode_wording "$mode"; else printf 'delegation-bound'; fi)" && ok "[$mode] a read-only delegated token's action is refused" || bad "[$mode] a delegated read-only token ran an action: $(m16_call_text)"
       # The bridge parses no token, so where it refuses locally (refuse, or read-only on a host without
       # the scope) the call never reaches the host; the host's wording is seen wherever the call is sent.
       if [ "$mode" = refuse ] || { [ "$mode" = read-only ] && [ "$HAS_SCOPE" != 1 ]; }; then
-        m16_call_msg | grep -q "$VAR" && ok "[$mode] refused locally, naming $VAR" || bad "[$mode] not the bridge's refusal: $(m16_call_msg)"
+        m16_call_msg | grep -q "Nothing was sent" && refused_as tool "$(mode_wording "$mode")" && ok "[$mode] refused locally, naming $VAR, nothing sent" || bad "[$mode] not the bridge's refusal: $(m16_call_msg)"
       else
         printf '%s' "$BODY" | jq -e '.result.structuredContent.restact_code == "delegation-bound"' >/dev/null 2>&1 \
           && ok "[$mode] the host's delegation-bound refusal is what the caller sees" || bad "[$mode] not delegation-bound: $(m16_call_msg)"

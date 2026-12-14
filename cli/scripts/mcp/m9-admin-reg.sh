@@ -769,7 +769,7 @@ run_verb_admin_round() {
   CURSRC=$(curl -gs "$BASE/v1/demo:adm/history" | jq -r '.sourceSha256')
   [ "$SSHA" != "$CURSRC" ] || bad "precondition: the history entry should differ from the current source"
   call rollback_verb '{"object":"demo","verb":"adm","sha256":"0000000000000000000000000000000000000000000000000000000000000000"}'
-  if refused_as tool 'conflict|rollback target does not match' && [ "$(code_of demo:adm)" = "$V2" ]; then
+  if refused_as tool 'rollback target does not match any entry currently in the deployment history' && [ "$(code_of demo:adm)" = "$V2" ]; then
     ok "rollback_verb to an unknown hash is a tool error and the code is unchanged"
   else
     bad "an unknown rollback target should fail with nothing changed: $BODY"

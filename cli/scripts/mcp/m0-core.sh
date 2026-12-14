@@ -1484,13 +1484,13 @@ m5_run_suite() {
 
   # 21. negative: {} (missing input) is an MCP error, and so is a stray key (never silently dropped).
   mcp_req tools/call '{"name":"demo__typedStr","arguments":{}}'
-  if printf '%s' "$BODY" | jq -e '(.error != null) or (.result.isError == true)' >/dev/null 2>&1; then
+  if refused_as params 'which is missing'; then
     ok "demo__typedStr call {} (no input) is an MCP error"
   else
     bad "demo__typedStr call {} should be an error ($BODY)"
   fi
   mcp_req tools/call '{"name":"demo__typedStr","arguments":{"input":"hello","stray":1}}'
-  if printf '%s' "$BODY" | jq -e '(.error != null) or (.result.isError == true)' >/dev/null 2>&1; then
+  if refused_as params "unexpected argument 'stray'"; then
     ok "demo__typedStr call with an extra key is an MCP error (no silent drop)"
   else
     bad "demo__typedStr extra key should be an error ($BODY)"
