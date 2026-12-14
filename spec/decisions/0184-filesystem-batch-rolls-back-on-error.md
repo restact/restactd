@@ -89,4 +89,4 @@ outcome. A disk-full or permission fault is not a crash, though: the host is ali
 ## References
 `host/src/store.rs` (`FsStore::put_attrs_batch`, `write_batch_rows`, the `BatchRolledBack` and `BatchTorn` faults),
 `host/src/wasm_exec.rs` (`persist_atomic`), `host/src/tests/fs_batch_rollback_tests.rs`,
-`host/src/tests/fs_batch_commit_tests.rs`, `scripts/atomic-test.sh`, ADR-0046, ADR-0050, ADR-0161 D9 and D21, restactd#1793.
+`host/src/tests/fs_batch_commit_tests.rs`, `scripts/cas-test.sh`, ADR-0046, ADR-0050, ADR-0161 D9 and D21, restactd#1793.

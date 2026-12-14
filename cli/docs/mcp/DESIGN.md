@@ -9,8 +9,8 @@ nothing and granting nothing. Its whole authority is the bearer token it forward
 end to end, from the first `tools/list` to the verb an agent forges and calls a moment later.
 
 This file records the decisions behind that translation, grouped by the milestone that added them.
-The milestone numbers match the black-box suites in `cli/scripts/mcp/` (`m0-bridge.sh`,
-`m1-resources.sh` and so on), and the code comments cite sections the same way (`DESIGN.md M5, D6`).
+The milestone numbers are the section headers inside the black-box suites in `cli/scripts/mcp/` (`m0-core.sh`,
+`m4-transport.sh`, `m7-data-blobs.sh`, `m9-admin-reg.sh`, `m10-auth-delegation.sh`, `m14-http-verbs.sh`; each file's `MCP_SECTIONS` lists them), and the code comments cite sections the same way (`DESIGN.md M5, D6`).
 
 ## M0 — bridge core
 
@@ -254,7 +254,7 @@ MCP's `resources/list` has no page-size parameter — only an opaque `cursor` in
 `nextCursor` out (the client never chooses a page size). The host's `GET /v1`, by contrast, takes
 an explicit `pageSize` and defaults to 1000 objects per page. `RESTACT_MCP_PAGE_SIZE` (optional) lets
 an operator set the `pageSize` the bridge sends on every `GET /v1`, independent of what any given
-MCP client asks for — mainly so the black-box suite (`scripts/m1-resources.sh`) can force
+MCP client asks for — mainly so the black-box suite (`cli/scripts/mcp/m0-core.sh`'s M1 rounds) can force
 multi-page listings deterministically without seeding 1000 objects. The host's `nextPageToken` and
 MCP's `nextCursor`/`cursor` carry the identical opaque value **verbatim** in both directions — the
 bridge treats the cursor as a token to echo, never something to parse or reconstruct, the same
@@ -284,7 +284,7 @@ reference host's data-plane `GET` handler has no 401/403 branch at all — `obje
 `object_get_repr` return the identical `None` for "no data ever stored here" and "data stored, but
 this caller may not read it" (`host/src/executors.rs`), specifically so a caller who lacks read
 authority can't distinguish "forbidden" from "doesn't exist" and enumerate objects by their error
-codes. `scripts/m1-resources.sh`'s JWT round exercises exactly this: an anonymous read of an
+codes. `cli/scripts/mcp/m0-core.sh`'s M1 rounds's JWT round exercises exactly this: an anonymous read of an
 owner-read-restricted object comes back `-32002` — the same code as a genuinely missing object —
 and the assertion is that the bridge still turns it into a clean protocol error and stays alive,
 not that it gets a bespoke unauthorized-read signal (there isn't one to get).
@@ -449,7 +449,7 @@ bridge: CallToolResult { content: [text naming "demo:shout" and "demo__shout"] }
 ## M3 — the demo
 
 M3 adds no new bridge behavior — no `cli/src/mcp/` change lands with it. It is the README's motivating
-scenario, scripted end to end (`scripts/m3-demo.sh`): an agent
+scenario, scripted end to end (`cli/scripts/mcp/m0-core.sh`'s `run_forge_loop_demo`): an agent
 is asked an aggregate question the current verb catalog can't answer, forges a small JS verb that
 reads the object data it needs, and answers — composing M1 (resources = the raw data) and M2 (the
 forge) rather than introducing a third mapping. (A walkthrough of the same scenario that a person can
@@ -458,7 +458,7 @@ run, against a real book library rather than the 8-book seed below, is the repos
 
 ### The seed data and the gap
 
-`scripts/m3-demo.sh`'s inline seed step seeds 8 `library/book/<n>` objects (`{title, pages}`, `pages` a numeric
+`cli/scripts/mcp/m0-core.sh`'s `run_forge_loop_demo`'s inline seed step seeds 8 `library/book/<n>` objects (`{title, pages}`, `pages` a numeric
 string). Before any deploy, `tools/list` has no
 tool for "how many pages total" — the host only has per-book data, no aggregate verb — and
 `resources/list` shows exactly those 8 objects as MCP resources (M1). That gap is the demo's setup:
@@ -525,7 +525,7 @@ agent:  tools/call delete_verb {object:"library", verb:"totalPages"}    -- clean
 
 ### Recorded residuals
 
-- **The seed data is fixed, not randomized.** `scripts/m3-demo.sh`'s inline seed step's 8 books have deterministic
+- **The seed data is fixed, not randomized.** `cli/scripts/mcp/m0-core.sh`'s `run_forge_loop_demo`'s inline seed step's 8 books have deterministic
   page counts (`n*100`) precisely so the suite can assert the **exact** sum (3600) rather
   than "some plausible number" — a residual shared with every other milestone suite's preference for
   exact assertions over fuzzy ones, not new to M3.
@@ -907,7 +907,7 @@ as if it were something. Both deploy paths (`POST /v1/modules` for a new route, 
 a redeploy) now normalize to the same rule: `structuredContent` always carries `route` and `tool`;
 `host` appears **only** when the host's response body is actually meaningful (non-empty). A
 204-empty-body redeploy now yields exactly `{"route": "...", "tool": "..."}`, with no `host` key at
-all — verified directly by `scripts/m5-affordances.sh`'s redeploy assert, which checks for the
+all — verified directly by `cli/scripts/mcp/m0-core.sh`'s M5 section's redeploy assert, which checks for the
 key's absence, not merely a falsy value.
 
 ### D10 — resource templates: the data-plane URL shape, once per host
@@ -931,7 +931,7 @@ invalid-input`, `detail: "verb name 'Bad-Name' is not a valid identifier (camelC
 `422 invalid-source` case M2 already covers. The bridge does no verb-name pre-validation of its own
 (an explicit non-goal — the host is authoritative on what names it accepts, and duplicating that
 rule bridge-side risks the two drifting), so this surfaces through the same M0-established
-problem-to-tool-error path as any other host refusal; `scripts/m5-affordances.sh` pins this exact
+problem-to-tool-error path as any other host refusal; `cli/scripts/mcp/m0-core.sh`'s M5 section pins this exact
 `400`/`invalid-input` shape as its own assert, separate from the 422 case.
 
 ### Request-flow trace: an enriched `tools/list`, then the guide
@@ -1004,7 +1004,7 @@ surfaced three confirmed problems M5 itself didn't catch, all fixed in one follo
    (~line 830): `children` is built by filtering `self.object_paths()` (every FULL path already in
    the store) by `strip_prefix(&prefix)`, then collecting the surviving `p` — the untruncated
    original path — never the stripped suffix. The working demo verb
-   (`scripts/m3-demo.sh`'s `TOTAL_PAGES_JS`) already used children directly and correctly; the
+   (`cli/scripts/mcp/m0-core.sh`'s `run_forge_loop_demo`'s `TOTAL_PAGES_JS`) already used children directly and correctly; the
    guide's own worked example simply disagreed with the guide's own working demo. Fixed: the
    example now passes each child straight to `getAt`, renamed its property to `pages` to match the
    demo domain, and the gotchas bullet states the "full object paths" reading explicitly, citing
@@ -1108,7 +1108,7 @@ known, separately tracked spec gap (SPEC-GAPS (a)), not something M6 works aroun
 tool enriched from the reference host's OWN advertised document can look identical in SHAPE to the
 bridge's pre-M6 unenriched fallback; the reliable "did enrichment actually happen" signal is
 `outputSchema`'s mere PRESENCE (`tools::build_catalog` only ever sets it when some document
-described a 200 response at all), not its shape — `scripts/m6-advertised-openapi.sh`'s round 1
+described a 200 response at all), not its shape — `cli/scripts/mcp/m0-core.sh`'s M6 section's round 1
 asserts presence for exactly this reason, and its round 2 (env override) instead asserts a REAL
 non-permissive shape from `scripts/fixtures/m5.openapi.yaml`, precisely because an operator-
 supplied document CAN describe real shapes where the reference host's own generated one cannot yet.
@@ -1748,7 +1748,7 @@ spelling the caller never checked. `cli/src/host.rs` re-runs it, so a call site 
 wire. This is a recorded narrowing like D24's.
 
 **Black box.** The reference host advertises `binary-values` unconditionally (ADR-0053), so the
-"not advertised" direction is unit-tested against a mock host only; `scripts/m9-blobs.sh` covers the
+"not advertised" direction is unit-tested against a mock host only; `cli/scripts/mcp/m7-data-blobs.sh` covers the
 rest against the real host.
 
 ### D27 — registrations and operations: named collections, the registration token

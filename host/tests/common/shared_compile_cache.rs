@@ -57,7 +57,6 @@ struct Mark {
 }
 
 impl Mark {
-    /// Whether every tier's marker records a warm cache for these binaries.
     fn is_warm(&self) -> bool {
         std::fs::read_to_string(&self.path).is_ok_and(|s| s == self.stamp)
     }

@@ -10,7 +10,7 @@ require_host_bin
 # Only the rounds that deploy JavaScript need the runner; the M1 resource rounds run without it.
 js_runner_or_fail() {
   [ -f "$JS_RUNNER_WASM" ] && return 0
-  bad "js-runner wasm not built at $JS_RUNNER_WASM (bash scripts/build-js-runner.sh)"
+  bad "js-runner wasm not built at $JS_RUNNER_WASM (see scripts/README.md for the runner build)"
   return 1
 }
 [ -x "$VBIN" ] || { echo "restact not built at $VBIN; build: cargo build -p restact"; exit 2; }

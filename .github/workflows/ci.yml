@@ -854,7 +854,7 @@ jobs:
         # `pg_sf_` is the store-read-fault tests (restactd#1082): a FaultStore over PgStore, so the deploy gate and the bound snapshot answer 503, not absent.
         # `pg::shared::tests::pg_` is the shared operations and idempotency tables, e.g. a cancelled op's error shape (restactd#1025).
         # `pg_vcr_` is the two-node create-only / policy-write cells (restactd#204): each node re-reads the route under the cluster verb lock.
-        # `visibility_tests`, `delegation_edge_tests` and `delegation_advert_tests` are the whole modules that hold the delegated-token cells with a PostgreSQL leg; tests are batched per module, so the names no longer carry `grants`.
+        # The ten names after `pg_vcr_` are the batch tests that now hold the cells whose own names carried `grants` (the delegated-token and grants-API cells); a whole-module filter would also run `visibility_tests`' isolation cells with the database URL inherited by their workers.
         # `Store::deployment_routes` (prefix + verb route listing, restactd#1167) on each store runs in the provenance step below, under `ancestry_guard_tests`.
         # `put_create` is the 201-on-create / 204-on-replace status of every data-plane PUT on each store.
         # `pg::webhook_replay_tests` is the webhook replay guard on PostgreSQL; each test makes its own scratch database.
@@ -868,7 +868,7 @@ jobs:
         # `pg_rt_` is a keyed idempotency claim waiting on a row lock and a `respond-async` operation create waiting on its owner's advisory lock, while one runtime worker serves unrelated requests.
         # `storage_quota_tests` runs its PostgreSQL legs (each owner is unique, so a rerun sees an empty tally).
         # `wasm_exec::data::tests` runs the order-by placement cells on PostgreSQL too (each makes its own scratch database), static-column guard included.
-        run: cargo test -p restactd --features postgres --lib -- grants pg_a_ pg_an_ control_pg_ pg_lp_ pg_oc_ pg_ob_ storage_quota_tests pg_sf_ http_tests::hook_ link_at_deploy object_count_tests pg::events::tests::pg_ gap_669 nul_863_ nul_937_ pg::shared::tests::pg_ put_create wasm_exec::data::tests pg_vcr_ visibility_tests delegation_edge_tests delegation_advert_tests pg::blob_gc_tests pg::webhook_replay_tests pg::test_support::tests process_exec::tests::pg_ claim_race_tests store_children_ shape_cost_ pg_reg_cap_ pg_rt_ pg_fr_
+        run: cargo test -p restactd --features postgres --lib -- grants pg_a_ pg_an_ control_pg_ pg_lp_ pg_oc_ pg_ob_ storage_quota_tests pg_sf_ http_tests::hook_ link_at_deploy object_count_tests pg::events::tests::pg_ gap_669 nul_863_ nul_937_ pg::shared::tests::pg_ put_create wasm_exec::data::tests pg_vcr_ ownership_marker_delegation_shadows_and_surfaces writer_attribution_delegated_and_script_verbs subject_parsing_and_matching_matrix a_relative_compile_file_plan_connects_cases d5_is_path_plan_cache_grant_cases stock_delegation_mounting_and_recognition_cases d7_admin_checkpoint_delegated_value_cases a_frame_answer_error_over_exactly_cases http_verb_world_and_interface_reporting_cases llm_refusal_precedence_cap_and_capset pg::blob_gc_tests pg::webhook_replay_tests pg::test_support::tests process_exec::tests::pg_ claim_race_tests store_children_ shape_cost_ pg_reg_cap_ pg_rt_ pg_fr_
       # The webhook durable-store rule on PostgreSQL: a host with the URL and the webhook switch on boots.
       - name: Webhook verification boots on PostgreSQL
         env:

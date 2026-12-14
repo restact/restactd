@@ -12,8 +12,10 @@
 #   integration the explicit table below: whole binaries, and per-binary module filters for the
 #               modules that read the feature in binaries that are otherwise feature-neutral. A
 #               table entry whose binary or module file is gone FAILS, and so does an adr0100_*
-#               binary the table does not name, so a new otel test cannot be left out and a rename
-#               cannot empty the selection. Binaries pinned in thread-pins.sh keep their thread count.
+#               binary the table does not name. A module that mentions otel (any case, so OTEL_*
+#               env names count) or that names a helper module that does, in a binary the table
+#               does not run whole, must be in the table or it FAILS too, so a new otel test
+#               cannot be left out and a rename cannot empty the selection. Binaries pinned in thread-pins.sh keep their thread count.
 #
 # Usage: otel-tests.sh [--list-integration]   (the flag prints the selection, builds nothing)
 # TESTS_DIR overrides host/tests (used by the self-test, scripts/ci/test-otel-tests.sh).
@@ -34,6 +36,56 @@ PARTIAL=(
   "protocol_misc adr0111_reown_log_lines adr0113_object_binding_default adr0120_event_name_validation adr0120_publish_integrity adr0121_reserved_subjects event_data_bytes native_late_success_1407 oss2_discovery_fixes oss2_discovery_truthfulness public_text_425"
   "static_guards build_info_478"
 )
+
+# grep that fails only on an error (exit 2+), not on no match (exit 1).
+g() { grep "$@" || [ $? -eq 1 ]; }
+# A file in a dir under $tests that has no main.rs is a shared helper module, not a test binary.
+is_helper() {
+  local rel="${1#"$tests"/}" d
+  case "$rel" in */*) d="${rel%%/*}"; [ ! -f "$tests/$d/main.rs" ] ;; *) return 1 ;; esac
+}
+
+# True when the table runs module $2 of binary $1 (a whole binary covers every module).
+covered() {
+  local e w
+  case " ${WHOLE[*]} " in *" $1 "*) return 0 ;; esac
+  for e in "${PARTIAL[@]}"; do
+    read -r -a w <<< "$e"
+    [ "${w[0]}" = "$1" ] || continue
+    case " ${w[*]:1} " in *" $2 "*) return 0 ;; esac
+  done
+  return 1
+}
+# Prints "binary::module" for each file that mentions otel, or that names a helper module (a file in
+# a dir with no main.rs) that does, and that the table does not run. Same text search the table was
+# derived from: grep, not rg, because the CI runner image has no ripgrep.
+unselected() {
+  local f u m files users
+  files=$(g -rliI --include='*.rs' otel "$tests") || return 2
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    if is_helper "$f"; then
+      m="$(basename "$f" .rs)"
+      users=$(g -rlwIF --include='*.rs' -e "$m" "$tests") || return 2
+      while IFS= read -r u; do
+        [ -n "$u" ] || continue
+        # a binary's main.rs only declares the helper for its modules; the modules are what use it
+        is_helper "$u" || [ "$(basename "$u")" = main.rs ] || unselected_one "$u"
+      done <<< "$users"
+    else
+      unselected_one "$f"
+    fi
+  done <<< "$files"
+}
+unselected_one() {
+  local rel="${1#"$tests"/}" b m
+  case "$rel" in
+    */*) b="${rel%%/*}"; m="${rel#*/}"; m="${m%%/*}"; m="${m%.rs}" ;;
+    *) b="${rel%.rs}"; m=main ;;
+  esac
+  [ "$m" = main ] && { case " ${WHOLE[*]} " in *" $b "*) return 0 ;; esac; echo "$b::(binary)"; return 0; }
+  covered "$b" "$m" || echo "$b::$m"
+}
 
 # The selection, one line per `cargo test --test`: "binary" (whole) or "binary module..." (filtered).
 select_integration() {
@@ -59,6 +111,14 @@ select_integration() {
     b="$(basename "$f" .rs)"; [ "$b" = main ] && b="$(basename "$(dirname "$f")")"
     case " ${WHOLE[*]} " in *" $b "*) ;; *) echo "otel-tests: $b is an adr0100_* binary the WHOLE table does not name" >&2; rc=2 ;; esac
   done
+  # a module that mentions otel must be run: base's text search selected it, so the table may not drop it
+  local miss
+  miss=$(unselected | sort -u) || rc=2
+  if [ -n "$miss" ]; then
+    # shellcheck disable=SC2086  # one binary::module per line, none with spaces
+    printf 'otel-tests: %s mentions otel but the table does not run it\n' $miss >&2
+    rc=2
+  fi
   return "$rc"
 }
 

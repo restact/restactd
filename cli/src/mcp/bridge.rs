@@ -1042,7 +1042,7 @@ impl BridgeServer {
             // `Problem::summary()` (not just `detail`) so the message always names the
             // HTTP status/`restact_code`: the reference host's 404 detail ("no object
             // data at /v1/...") never says "404" or "not-found" itself, and a client
-            // (and the m1-resources suite) should be able to see WHY the read failed
+            // (and the M1 rounds of `m0-core.sh`) should be able to see WHY the read failed
             // from the message alone.
             Ok(Invocation::Problem(problem)) if problem.status == Some(404) => Err(
                 McpError::resource_not_found(format!("{uri}: {}", problem.summary()), None),
@@ -2437,9 +2437,9 @@ mod tests {
     // NOTE: `call_tool` itself (not just `call_builtin_data_tool_impl`) dispatches
     // `list_objects`/`get_object`/`put_object`/`delete_object` before ever consulting the
     // discovered-verb catalog — the same "reserved name short-circuits the catalog
-    // lookup" proof `m0-bridge.sh`'s black-box suite makes for `deploy_verb`/
+    // lookup" proof `m0-core.sh`'s M0 round makes for `deploy_verb`/
     // `delete_verb`. Exercising THAT specific path needs a full `RequestContext`/`Peer`,
-    // so it's covered black-box instead (`cli/scripts/mcp/m7-data-tools.sh`); the dispatch
+    // so it's covered black-box instead (`cli/scripts/mcp/m7-data-blobs.sh`); the dispatch
     // tests above already prove `call_builtin_data_tool_impl` itself end-to-end.
 
     /// End-to-end through `BridgeServer::call_builtin_tool_impl` (not just

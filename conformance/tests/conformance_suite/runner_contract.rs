@@ -29,11 +29,10 @@ fn bare_server(doc: Value) -> stub::Stub {
     serve(move |req: &Req| {
         if req.path() == "/.well-known/restact" {
             Reply::json(200, doc.clone())
-        // A dot segment, or a path that is not UTF-8 once decoded, is a client error with a problem body.
         } else if req.path().split('/').any(|seg| matches!(stub::percent_decode(seg).split(':').next(), Some(".") | Some("..")))
             || (req.path().starts_with("/v1/") && stub::percent_decode(req.path()).contains('\u{FFFD}'))
         {
-            // A path that is not UTF-8 once decoded is a client error with a problem body.
+            // A dot segment, or a path that is not UTF-8 once decoded, is a client error with a problem body.
             Reply {
                 status: 400,
                 content_type: "application/problem+json",
@@ -133,7 +132,6 @@ fn missing_and_unreadable_fixtures_skip_without_blocking_other_checks() {
     assert_no_fail(&rep);
 
     // Self-deploying check still runs when DEMO is set and setup is skipped (WC unset).
-    // ---- restact#362 ----------------------------------------------------------------------------
     // DEMO set, WC unset: setup is skipped, but a check that deploys its own `conf:*` verb from the
     // DEMO fixture still runs (it is not blocked behind the skipped setup).
     let dir = tempfile::tempdir().unwrap();
@@ -158,7 +156,7 @@ fn missing_and_unreadable_fixtures_skip_without_blocking_other_checks() {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Mode {
-    // Echoes the description byte for byte and keeps it across PUT :code.
+    /// Echoes the description byte for byte and keeps it across PUT :code.
     Faithful,
     /// Never emits the key (a server that declines descriptions).
     Omits,
@@ -170,7 +168,7 @@ enum Mode {
     FlattensNewline,
     /// Drops every non-ASCII character.
     DropsMultibyte,
-    // Faithful at deploy, but a code-only PUT drops it.
+    /// Faithful at deploy, but a code-only PUT drops it.
     LosesItOnCodePut,
 }
 
@@ -254,7 +252,7 @@ enum SchemaMode {
     NullAfterClear,
     /// Clearing leaves `"inputSchema": {}` behind.
     EmptyAfterClear,
-    // A code-only PUT drops the declaration.
+    /// A code-only PUT drops the declaration.
     LosesItOnCodePut,
 }
 
@@ -493,11 +491,8 @@ fn t7_the_write_scope_probes_are_found_beside_the_binary_when_the_env_is_unset()
 // * after the `N passed, ...` summary line, a blank line then `slowest 10 checks:` then up to ten
 //   rows `{N:>6} ms  {id}`, slowest first (ties by the order the checks ran).
 //
-
-//
-//
-//
 // Exit code and the summary line are identical either way.
+
 /// Fast everywhere except the one path `CORE/ADDR-01` alone posts to.
 fn slow_addr_server() -> stub::Stub {
     let doc = discovery_doc(json!([]));
@@ -1070,7 +1065,6 @@ fn webhook_run(srv: &stub::Stub, only: &str) -> stub::Report {
     run_conformance(&srv.base, &env)
 }
 
-// ---- webhook receivers: random key, narrow grants, teardown --------------------
 /// Every request the webhook stub saw, in order: method, target, body.
 type WhLog = Arc<Mutex<Vec<(String, String, Vec<u8>)>>>;
 

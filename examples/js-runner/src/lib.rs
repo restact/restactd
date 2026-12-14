@@ -1744,7 +1744,6 @@ mod tests {
     #[test]
     fn instance_lifecycle_and_forged_host_error_tags() {
         use super::{run_with_heap, validate_with_heap, Component, Guest};
-        // Engine setup failure with tiny heap answers internal.
         // An engine that cannot be set up is a host fault, so `run` and `validate` answer `internal`.
         // A heap below what a fresh context needs makes `Context::full` (or else `install_globals`) fail.
         let r = run_with_heap(b"function invoke(i){ return 1; }", b"", 1024).expect_err("run");
@@ -1752,7 +1751,6 @@ mod tests {
         let v = validate_with_heap(b"function invoke(i){ return 1; }", 1024).expect_err("validate");
         assert_eq!(v.code, "internal");
 
-        // Hand-built host-error tags for runner-minted codes are refused as forgery.
         // A script that types the host-error tag for a runner-minted code is refused, so only the
         // runner itself can raise one (ADR-0147).
         for code in ["cpu-budget", "invalid-verb-response"] {
@@ -1767,7 +1765,6 @@ mod tests {
         let e = on_fresh_instance(frame(FRAME_RUN, forged, b"")).expect_err("a forged tag is an error");
         assert_eq!(e.code, "invalid-input", "{}", e.message);
 
-        // One runner instance serves one call; a second call is refused before frame parsing.
         // A runner instance serves one call: a second `invoke` on it is refused `internal` before its frame
         // is read, in RUN and in VALIDATE mode, so memory a refused allocation corrupted never serves a
         // later call. The refusal is the same whatever the second frame holds and whatever the first answered.
@@ -1807,15 +1804,15 @@ mod tests {
         assert_eq!(used, "a runner instance serves one call");
         assert_ne!(used, fresh, "a used instance's refusal is not the frame parser's: {used}");
 
-        // Fresh instances each serve their first call, and mode 0x03 runs invoke when no handle exists.
+        // Fresh instances each serve their first call.
         assert_eq!(on_fresh_instance(frame(FRAME_RUN, ok, b"")).expect("run"), b"1");
         assert!(on_fresh_instance(frame(FRAME_VALIDATE, ok, b"")).is_ok(), "validate");
         assert_eq!(on_fresh_instance(frame(FRAME_RUN, ok, b"")).expect("run on another instance"), b"1");
         let invoke_script = b"function invoke(i){ return 'A' + i; }";
         let plain = on_fresh_instance(frame(0x01, invoke_script, b"x")).expect("mode 0x01 runs");
+        // A frame in HTTP mode (0x03) runs `invoke(input)` like a plain run: a script with no `handle`
+        // answers in 0x03 exactly as in 0x01.
         let http = on_fresh_instance(frame(0x03, invoke_script, b"x"))
-            // A frame in HTTP mode (0x03) runs `invoke(input)` like a plain run. A script with no `handle`
-            // runs `invoke(input)` in mode 0x03 exactly as in 0x01.
             .unwrap_or_else(|e| panic!("mode 0x03 must run invoke: {}: {}", e.code, e.message));
         assert_eq!(http, plain, "0x03 answers what 0x01 answers");
         assert!(String::from_utf8_lossy(&http).contains('A'), "control: the script ran");
@@ -2369,27 +2366,33 @@ mod interrupt_tests {
         }
     }
 
-    /// Run `script` in a child process and return its exit code, killing it after 30 s.
+    /// Run `script` in a child process and return its exit code, killing it after 30 s. A filter that
+    /// matches no test exits 0, so the child's libtest output must show its one test ran.
     fn child_exit(script: &str) -> Option<i32> {
+        use std::io::Read;
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "interrupt_tests::backstop_child", "--ignored", "--nocapture"])
             .env("BACKSTOP_SCRIPT", script)
-            .stdout(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap();
         let start = std::time::Instant::now();
-        loop {
+        let code = loop {
             if let Some(status) = child.try_wait().unwrap() {
-                return status.code();
+                break status.code();
             }
             if start.elapsed() > Duration::from_secs(30) {
                 let _ = child.kill();
                 let _ = child.wait();
-                return None;
+                break None;
             }
             std::thread::sleep(Duration::from_millis(50));
-        }
+        };
+        let mut stdout = String::new();
+        child.stdout.take().unwrap().read_to_string(&mut stdout).unwrap();
+        assert!(stdout.lines().any(|l| l.trim() == "running 1 test"), "the child ran no test (a wrong path passes vacuously):\n{stdout}");
+        code
     }
 
     /// Swallowing builtins and async functions honour the uncatchable flag (exit 0); only the test absorber hits the backstop.

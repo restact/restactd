@@ -1022,14 +1022,6 @@ struct PipedHostProc {
 }
 
 impl PipedHostProc {
-    /// Start the real `restactd` binary with a fresh data dir on its own
-    /// ephemeral port, and wait for `/healthz` — mirrors
-    /// `adr0100_telemetry_boot.rs`'s `HostProc::start`, including the
-    /// `Option<&PathBuf>` runner (every site this file drives independently
-    /// is a pure boot/config/byte-cap decision — none of them need the
-    /// js-runner artifact to boot the host itself; only `deploy_js`/
-    /// `post_route` below need it, gated by `require_js_runner!` at each
-    /// call site).
     fn start(runner: &PathBuf, extra_env: &[(&str, &str)]) -> Self {
         let data = private_tempdir::private_tempdir();
         let bin = env!("CARGO_BIN_EXE_restactd");
@@ -1095,8 +1087,6 @@ impl PipedHostProc {
         String::from_utf8_lossy(&self.stderr_buf.lock().expect("log mutex")).into_owned()
     }
 
-    /// Poll until the captured buffer stops growing, instead of guessing a
-    /// fixed sleep (identical rationale to every sibling suite's `settle`).
     fn settle(&self) {
         let mut last = self.stderr_buf.lock().expect("log mutex").len();
         let mut stable = 0;
@@ -1125,12 +1115,6 @@ impl PipedHostProc {
         status_of(req.send(src))
     }
 
-    /// Like `post_route`, but also returns the response BODY — used as a
-    /// "presence control on the same config" (review B6-c34.md m-4's
-    /// pattern): `LOG_PASSTHROUGH`'s only statement before `return "ok"` is
-    /// the `log()` call, so a 200 body of exactly `"ok"` is live proof the
-    /// invocation actually reached `HostState::log`, not merely that the
-    /// HTTP layer answered.
     fn post_routebody(&self, route: &str, body: &str) -> (u16, String) {
         let url = format!("{}/v1/{route}", self.base);
         match http().post(&url).send(body) {

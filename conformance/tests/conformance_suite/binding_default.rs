@@ -72,8 +72,6 @@ fn auto_create_binding_mode_is_rejected_with_and_without_token() {
 
     let rep_no_tok = run_with_mode_token(Some("auto-create"), false);
     assert_eq!(
-        // The token check covers every value, so an `auto-create` server that leaves out the token fails
-        // it too.
         rep_no_tok.tag("OPT/OBJBIND-TOKEN"),
         "FAIL",
         "OPT/OBJBIND-TOKEN must reject auto-create without token: {}",

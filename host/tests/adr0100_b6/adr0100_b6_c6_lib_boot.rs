@@ -708,7 +708,7 @@ fn b6c6_data_dir_corrupt_registrations_manifest_fatal_exits_nonzero_no_echo_no_o
 /// `FsStore::open` failure (`store.rs::open`'s stamp-parse branch) and so
 /// hits the SAME fatal wrapper as a corrupt manifest -- no separate boot pin
 /// existed for it before this fix, only the unit-level
-/// `fsstore_refuses_foreign_format`-style store.rs coverage.
+/// `fsstore_refuses_foreign_format`-style (a case of `fsstore_refuses_foreign_format_cases`) store.rs coverage.
 fn b6c6_data_dir_corrupt_format_json_fatal_exits_nonzero() {
     let data = private_tempdir::private_tempdir();
     std::fs::create_dir_all(data.path().join("store")).expect("mkdir store");
@@ -1150,8 +1150,7 @@ fn b6c6_oidc_partially_configured_warning_byte_identical() {
 /// as a bearer token against `host`'s `GET /v1`, returning the response
 /// status. The signature segment is left empty -- `decode_header` (the only
 /// thing this path reaches before the JWKS-unreachable rejection) never
-/// looks at it, matching this crate's own `oidc.rs` test convention
-/// (`alg_confusion_token_without_kid_rejected`).
+/// looks at it, matching this crate's own `oidc.rs` test convention.
 fn send_sentinel_oidc_bearer(host: &HostProc) -> u16 {
     let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .encode(r#"{"alg":"RS256","kid":"c6-SENTINEL-KID"}"#);
@@ -1239,11 +1238,6 @@ struct PipedHostProc {
 }
 
 impl PipedHostProc {
-    /// Start the real `restactd` binary with a fresh data dir on its own
-    /// ephemeral port, and wait for `/healthz` -- mirrors every sibling
-    /// cluster's own `HostProc::start`. `extra_env` entries are applied
-    /// AFTER the default `RESTACT_DATA_DIR`, so a caller can override it
-    /// (e.g. to point at a pre-made unwritable directory).
     fn start(extra_env: &[(&str, &str)]) -> Self {
         let data = private_tempdir::private_tempdir();
         let bin = env!("CARGO_BIN_EXE_restactd");
@@ -1308,8 +1302,6 @@ impl PipedHostProc {
         String::from_utf8_lossy(&self.stderr_buf.lock().expect("log mutex")).into_owned()
     }
 
-    /// Poll until the captured buffer stops growing, instead of guessing a
-    /// fixed sleep (identical rationale to every sibling suite's `settle`).
     fn settle(&self) {
         let mut last = self.stderr_buf.lock().expect("log mutex").len();
         let mut stable = 0;

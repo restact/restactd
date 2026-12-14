@@ -10,7 +10,7 @@ require_host_bin
 # Only the M9 blob rounds deploy JavaScript; the M7 data-plane rounds run without the runner.
 js_runner_or_fail() {
   [ -f "$JS_RUNNER_WASM" ] && return 0
-  bad "js-runner wasm not built at $JS_RUNNER_WASM (bash scripts/build-js-runner.sh)"
+  bad "js-runner wasm not built at $JS_RUNNER_WASM (see scripts/README.md for the runner build)"
   return 1
 }
 command -v python3 >/dev/null 2>&1 || { echo "python3 not found"; exit 2; }

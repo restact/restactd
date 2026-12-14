@@ -395,6 +395,7 @@ fn compile_count_units_instances_and_component_import_parity() {
     // The verb is about 6 units and the pad 1 + 49,900, well under 50,000.
     both_accept("just under the limit", &padded_verb(49_900));
 
+    // Depth 10 is 2048 instances; a second instantiation of the leaf is the 2049th.
     let leaf = "(type $r (resource (rep i32))) (core func (canon resource.new $r)) (core func (canon resource.rep $r))";
     let mut base = format!("(component (component $m0 {leaf})");
     for k in 1..=10 {
@@ -403,6 +404,7 @@ fn compile_count_units_instances_and_component_import_parity() {
     let over_inst = format!("{base} (instance (instantiate $m10)) (instance (instantiate $m0)))");
     both_refuse_with("2049 instances", &fixtures::wat(&over_inst), "component instantiates 2049 nested component instances; the limit is 2048");
 
+    // The verb's root plus the depth-10 chain below it flatten to exactly 2048 instances, the cap itself.
     let exact_inst = format!("{base} (instance (instantiate $m10)) {INVOKE_FIELDS})");
     both_accept("2048 instances", &fixtures::wat(&exact_inst));
 

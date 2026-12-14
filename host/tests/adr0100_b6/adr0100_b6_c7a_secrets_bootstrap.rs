@@ -261,7 +261,7 @@ struct HostProc {
 }
 
 impl HostProc {
-    /// F-PORT (ADR-0100 C.10, the review N-1): hands the child a literal
+    /// F-PORT (ADR-0100 C.10): hands the child a literal
     /// `RESTACT_BIND=127.0.0.1:0` -- no port is reserved-and-dropped by this
     /// harness -- and reads the REAL port the OS chose off the child's own
     /// post-bind boot line (`bound_port::wait_for_bound_port`), the same
@@ -1064,10 +1064,6 @@ fn b6c7a_json_format_openbao_not_compiled_is_an_error_event_on_restact_secrets()
 // Run via `cargo test --features openbao --test adr0100_b6 -- adr0100_b6_c7a_secrets_bootstrap::`.
 // ═════════════════════════════════════════════════════════════════════════
 
-// ═════════════════════════════════════════════════════════════════════════
-// secrets.rs -- `#[cfg(feature = "openbao")]` process-level byte pins.
-// Run via `cargo test --features openbao --test adr0100_b6_c7a_secrets_bootstrap`.
-// ═════════════════════════════════════════════════════════════════════════
 #[cfg(feature = "openbao")]
 fn openbao_token_file_missing_fatal_line() -> &'static str {
     "fatal: RESTACT_SECRETS_URL selects the OpenBao backend, but RESTACT_SECRETS_TOKEN_FILE is \
@@ -1316,13 +1312,6 @@ struct OpenBaoStub {
 }
 
 impl OpenBaoStub {
-    /// F-PORT (ADR-0100 C.10, the review N-1): hands the child a literal
-    /// `RESTACT_BIND=127.0.0.1:0` -- no port is reserved-and-dropped by this
-    /// harness -- and reads the REAL port the OS chose off the child's own
-    /// post-bind boot line (`bound_port::wait_for_bound_port`), the same
-    /// mechanism `support/c7a_host.rs::start_in` uses. `free_port()` above
-    /// stays, for the deliberately-closed-port controls elsewhere in this
-    /// file (e.g. `:1284`).
     fn start(respond: impl Fn(&str, &str) -> (u16, String) + Send + Sync + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub");
         listener.set_nonblocking(true).expect("nonblocking");
