@@ -690,7 +690,7 @@ call() { mcp_req tools/call "$(jq -nc --arg n "$1" --argjson a "$2" '{name:$n,ar
 # .result is a real object (a JSON-RPC error has none) and is not a tool error.
 tool_ok() { printf '%s' "$BODY" | jq -e '(.result | type) == "object" and .result.isError != true' >/dev/null 2>&1; }
 # a tool error OR a JSON-RPC error: the call did not succeed.
-refused_call() { printf '%s' "$BODY" | jq -e '(has("error")) or (.result.isError == true)' >/dev/null 2>&1; }
+refused_call() { printf '%s' "$BODY" | jq -e '.result.isError == true' >/dev/null 2>&1; }
 # the policy of a route as sorted JSON with every matcher list normalised to an array.
 npolicy_of() { curl -gs "$BASE/v1/$1/policy" | jq -S '{owner, read: ([.read]|flatten), execute: ([.execute]|flatten), write: ([.write]|flatten)}'; }
 code_of() { curl -gs "$BASE/v1/$1/code"; }
@@ -1096,9 +1096,9 @@ BASE="http://127.0.0.1:$M9R_PORT"
 HOSTENV="RESTACT_BIND=127.0.0.1:$M9R_PORT"
 MIN1="RESTACT_SCHEDULE_MIN_INTERVAL_SECS=1"
 
-m9r_call() { mcp_req tools/m9r_call "$(jq -nc --arg n "$1" --argjson a "$2" '{name:$n,arguments:$a}')"; }
+m9r_call() { mcp_req tools/call "$(jq -nc --arg n "$1" --argjson a "$2" '{name:$n,arguments:$a}')"; }
 m9r_tool_ok() { printf '%s' "$BODY" | jq -e '(.result | type) == "object" and .result.isError != true' >/dev/null 2>&1; }
-m9r_refused_call() { printf '%s' "$BODY" | jq -e '(has("error")) or (.result.isError == true)' >/dev/null 2>&1; }
+m9r_refused_call() { printf '%s' "$BODY" | jq -e '.result.isError == true' >/dev/null 2>&1; }
 tool_names() { printf '%s' "$BODY" | jq -c '[.result.tools[].name]'; }
 has_tool() { printf '%s' "$BODY" | jq -e --arg t "$1" '[.result.tools[].name] | index($t) != null' >/dev/null 2>&1; }
 

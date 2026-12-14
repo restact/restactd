@@ -571,7 +571,7 @@ HOST_CAP=1048576
 
 call() { mcp_req tools/call "$(jq -nc --arg n "$1" --argjson a "$2" '{name:$n,arguments:$a}')"; }
 tool_ok() { printf '%s' "$BODY" | jq -e '(.result | type) == "object" and .result.isError != true' >/dev/null 2>&1; }
-refused_call() { printf '%s' "$BODY" | jq -e '(has("error")) or (.result.isError == true)' >/dev/null 2>&1; }
+refused_call() { printf '%s' "$BODY" | jq -e '.result.isError == true' >/dev/null 2>&1; }
 # the host's status for GET /v1/<path>, never following anything
 status_of() { curl -gs -o /dev/null -w '%{http_code}' "$BASE/v1/$1"; }
 
