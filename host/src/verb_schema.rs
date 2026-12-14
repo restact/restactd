@@ -617,6 +617,23 @@ mod tests {
         refused(json!({"contentSchema": {"$id": "urn:x"}}), "/contentSchema/$id");
     }
 
+    // ---- dependentRequired member names are property names (restact#284) ----
+
+    #[test]
+    fn accepts_an_identifier_spelling_as_a_dependent_required_member_name() {
+        ok(json!({"type": "object", "properties": {"$id": {"type": "string"}, "a": {}}, "dependentRequired": {"$id": ["a"]}}));
+        ok(json!({"dependentRequired": {"$anchor": ["a"], "$dynamicAnchor": ["b"], "plain": ["$id"], "c": []}}));
+    }
+
+    #[test]
+    fn dependent_required_values_stay_strings_so_an_identifier_object_in_one_is_refused() {
+        refused(json!({"dependentRequired": {"a": [{"$id": "urn:x"}]}}), "/dependentRequired");
+        refused(json!({"dependentRequired": {"$id": {"$id": "urn:x"}}}), "/dependentRequired");
+        refused(json!({"dependentRequired": {"$id": "a"}}), "/dependentRequired");
+        refused(json!({"dependentRequired": {"$id": [1]}}), "/dependentRequired");
+        refused(json!({"dependentRequired": ["$id"]}), "/dependentRequired");
+    }
+
     // ---- non-schema values at every schema position (restact#265) ----
 
     #[test]

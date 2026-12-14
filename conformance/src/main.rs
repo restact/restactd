@@ -3954,6 +3954,8 @@ fn checks(r: &mut Runner, disc: &Resp) {
             r##"{"$defs":{"a/b":{}},"items":{"$ref":"#/$defs/a%7E1b"}}"##,
             r#"{"properties":{"definitions":{"type":"object"}}}"#,
             r#"{"properties":{"id":{"type":"string"}},"required":["id"]}"#,
+            // dependentRequired's member names are property names, so one spelled like an identifier is data.
+            r#"{"type":"object","properties":{"$id":{"type":"string"},"a":{}},"dependentRequired":{"$id":["a"]}}"#,
         ];
         for (i, v) in accepted.iter().enumerate() {
             let route = format!("confschemaok:v{i}");
@@ -4046,6 +4048,11 @@ fn checks(r: &mut Runner, disc: &Resp) {
             ("input_schema", r#"{"additionalItems":{}}"#),
             ("input_schema", r#"{"id":"urn:x"}"#),
             ("input_schema", r#"{"properties":{"a":{"definitions":{"X":{}}}}}"#),
+            // dependentRequired holds an object whose member values are arrays of strings.
+            ("input_schema", r#"{"dependentRequired":{"a":"b"}}"#),
+            ("input_schema", r#"{"dependentRequired":{"$id":[1]}}"#),
+            ("input_schema", r#"{"dependentRequired":{"a":[{"$id":"urn:x"}]}}"#),
+            ("input_schema", r#"{"dependentRequired":["a"]}"#),
         ];
         // Every cell runs, so one red cell does not hide the others.
         let mut failures: Vec<String> = Vec::new();
