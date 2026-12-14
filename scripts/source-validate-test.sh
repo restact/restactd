@@ -219,20 +219,27 @@ write_timeouts() {
 say "Build host"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 
-# Deploy-time source validation runs parent-side before worker execution; no worker IPC difference.
 say "Backend: in-process (default window)"
-start_host && { suite "in-process"; small_suite "in-process"; }
-say "Write timeouts (restart on the same data dir)"
+start_host && suite "in-process"
+say "Backend: process isolation (default window)"
+start_host RESTACT_ISOLATION=process && suite "process"
+say "Small sources + write timeouts (restart on the same data dir)"
+start_host && small_suite "in-process"
+start_host RESTACT_ISOLATION=process && small_suite "process"
 write_timeouts "in-process"
+write_timeouts "process" RESTACT_ISOLATION=process
 
 say "Backend: in-process (RESTACT_SOURCE_VALIDATE_WALL_MS=100)"
 start_host RESTACT_SOURCE_VALIDATE_WALL_MS=100 && tiny_window_suite "in-process"
+say "Backend: process isolation (RESTACT_SOURCE_VALIDATE_WALL_MS=100)"
+start_host RESTACT_ISOLATION=process RESTACT_SOURCE_VALIDATE_WALL_MS=100 && tiny_window_suite "process"
 
 say "Boot interlock -- a bad RESTACT_SOURCE_VALIDATE_WALL_MS refuses to start"
 boot_refused "below the 100 ms floor (50)" RESTACT_SOURCE_VALIDATE_WALL_MS=50
 boot_refused "non-numeric" RESTACT_SOURCE_VALIDATE_WALL_MS=abc
 boot_refused "above the effective RESTACT_MAX_VERB_WALL_MS (3000 > 2000)" RESTACT_MAX_VERB_WALL_MS=2000 RESTACT_SOURCE_VALIDATE_WALL_MS=3000
 boot_refused "explicit 5000 above a lowered RESTACT_MAX_VERB_WALL_MS (1000)" RESTACT_MAX_VERB_WALL_MS=1000 RESTACT_SOURCE_VALIDATE_WALL_MS=5000
+boot_refused "process backend: out-of-range" RESTACT_ISOLATION=process RESTACT_SOURCE_VALIDATE_WALL_MS=50
 
 echo
 echo "branches taken (timing-dependent cases): ${BRANCHES[*]:-none}"

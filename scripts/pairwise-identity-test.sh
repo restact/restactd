@@ -301,7 +301,6 @@ matrix() {
   [ ! -e "$W/store" ] && [ ! -e "$W/format.json" ] && ok "[$LABEL] ... and it created nothing there" || bad "[$LABEL] create wrote into a directory that is not a store"
   CTL_OUT="$(env -u RESTACT_DATA_DIR "$BIN" identity-key create 2>&1)"; CTL_RC=$?; want_rc "[$LABEL] create on an in-memory host" 2
 
-
   say "($LABEL) a disclosing boot over data with no key"
   W="$(copy_dir "$SEED")"; rm -f "$W/identity.key" "$W/store/identity.key-id" "$W/store/identity.mode"   # a store from before pairwise identity
   runs "[$LABEL] RESTACT_IDENTITY_DISCLOSE_REAL=1 runs keyless" "$W" RESTACT_IDENTITY_DISCLOSE_REAL=1

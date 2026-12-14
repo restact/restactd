@@ -8,7 +8,6 @@ fail=0
 T="$(mktemp -d "${TMPDIR:-/tmp}/test-suite-floors.XXXXXX")" || exit 2
 trap 'rm -rf "$T"' EXIT
 CHECK="$PWD/scripts/ci/check-suite-floors.sh"
-REALAWK="$(command -v awk)"
 
 pass() { echo "ok   $1"; }
 flunk() { echo "FAIL $1"; fail=1; }
@@ -97,10 +96,63 @@ rm -f "$T/t/scripts/c-test.sh"
 
 # an empty count (the counter printed nothing) fails the check instead of slipping through the -lt test
 mkdir -p "$T/shim"
-printf '#!/bin/sh\ncase "$*" in *" -v "*|"-v "*) exec "%s" "$@" ;; *) exit 0 ;; esac\n' "$REALAWK" >"$T/shim/awk"; chmod +x "$T/shim/awk"
+printf '#!/bin/sh\nexit 0\n' >"$T/shim/python3"; chmod +x "$T/shim/python3"
 printf 'a-test.sh %s\nb-test.sh %s\n' "$base" "$base" >"$fl"
 out="$(PATH="$T/shim:$PATH" bash "$CHECK" --root "$T/t" 2>&1)"; rc=$?
 if [ "$rc" -ne 0 ] && case "$out" in *"not a number"*) true ;; *) false ;; esac; then pass "an empty count fails the check"; else flunk "empty count passed (rc=$rc): $out"; fi
+
+# ---- quoting that used to blind the counter: a quote inside a command substitution inside a double-quoted string ----
+N="$T/nest-test.sh"
+cat >"$N" <<'SUITE'
+x="$(printf '%s' "$y" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
+ok "a"
+ok "b"
+SUITE
+if [ "$(count "$N")" = 2 ]; then pass "a sed program with double quotes inside \"\$(...)\" does not hide the calls after it"; else flunk "nested quoting: want 2, got $(count "$N")"; fi
+cat >"$N" <<'SUITE'
+v="$(curl -gs "$B/v1/a" | jq -r '.["x"]' | tr -d "'")"
+w="a $(echo "b $(echo "c" | sed 's/"/\\"/')") d"
+y=`echo "q"`
+cat <<EOF
+ok "inside a heredoc"
+EOF
+n=$(( 1 + 2 ))
+[ "${z:-"ok"}" = 1 ] && ok "c"
+case "$g" in *"$want"*) ok "d";; *) bad "e";; esac
+body "f" x <<<"$out"
+ok "g"
+SUITE
+printf 'body() { ok "x"; }\n' >>"$N"
+n="$(count "$N")"
+# ok c, ok d, bad e, the body "f" call, ok g and the ok inside body(): the heredoc line is not a call
+want=6
+if [ "$n" = "$want" ]; then pass "nested substitutions, backticks, arithmetic, heredocs and here-strings keep the state ($n)"; else flunk "mixed nesting: want $want, got $n"; fi
+printf 'x="never closes\nok "a"\n' >"$N"
+if python3 -I scripts/ci/suite-sites.py "$N" >/dev/null 2>&1; then flunk "an unbalanced file was counted"; else pass "an unbalanced file is refused, not miscounted"; fi
+
+# ---- deletion experiment: each call line removed from a fixture lowers the count by exactly one ----
+D="$T/del-test.sh"
+cat >"$D" <<'SUITE'
+body() { local g; g="$(curl -gs "$@")"; case "$g" in *"$2"*) ok "$1";; *) bad "$1";; esac; }
+matrix() {
+  local p="$1"
+  y="$(printf '%s' "$z" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
+  body "[$p] one" a
+  body "[$p] two" b
+  [ -n "$y" ] && ok "[$p] three" || bad "[$p] four"
+}
+matrix "inproc"
+matrix "process"
+body "tail" c
+SUITE
+full="$(count "$D")"; dl=0; bad_d=0
+for ln in $(grep -nE '^[[:space:]]*(body "|matrix "|\[ -n)' "$D" | cut -d: -f1); do
+  sed "${ln}d" "$D" >"$T/del2-test.sh"
+  got="$(count "$T/del2-test.sh")"; dl=$((dl + 1))
+  want=$((full - 1)); sed -n "${ln}p" "$D" | grep -q '&&' && want=$((full - 2))
+  [ "$got" = "$want" ] || { flunk "deleting line $ln: want $want, got $got"; bad_d=1; }
+done
+[ "$bad_d" = 0 ] && pass "deleting any one call line lowers the count ($dl deletions)"
 
 if [ "$fail" -eq 0 ]; then echo "test-suite-floors: all ok"; else echo "test-suite-floors: FAILED"; fi
 exit "$fail"

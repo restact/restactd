@@ -780,7 +780,7 @@ S((info[4][0], port), H).serve_forever()
   ORIGIN_PID=$!
   sleep 0.5
   start_ws RESTACT_EGRESS_ALLOW="localhost:$port" RESTACT_EGRESS_ALLOW_LOOPBACK=1 RESTACT_EGRESS_CONNECTOR_PREFIX='ws/{ws}/connectors' \
-    RESTACT_SECRETS_URL="file:$sec/secrets.json" RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' || return
+    RESTACT_SECRETS_URL="file:$sec/secrets.json" RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' || { kill "$ORIGIN_PID" 2>/dev/null; ORIGIN_PID=; rm -rf "$sec"; return; }
   local who ah n
   for who in alice:1 bob:2; do
     ah="Authorization: Bearer $(mint "${who%%:*}")"; n="${who##*:}"

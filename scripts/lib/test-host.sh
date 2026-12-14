@@ -35,11 +35,13 @@ export RESTACT_BIND="127.0.0.1:$RESTACT_TEST_PORT"
 # Default to empty RESTACT_SEED_DIRS so unrelated suites skip seeding the example verbs and fixture docs on every
 # host boot (ADR-0193). Suites that rely on the seeded examples/docs call test_host_seed_default right after sourcing
 # this file (never the live docs/ tree, so a prose edit under docs/ cannot change a verdict; restact#372).
-# The `-` without a colon lets a caller pre-set RESTACT_SEED_DIRS before sourcing; an explicit value wins.
+# A caller that pre-sets RESTACT_SEED_DIRS before sourcing (even to the empty string) keeps it: the default never overwrites it.
 _TH_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+_TH_SEED_EXPLICIT="${RESTACT_SEED_DIRS+x}"
 RESTACT_SEED_DIRS="${RESTACT_SEED_DIRS-}"
 export RESTACT_SEED_DIRS
 test_host_seed_default() {
+  [ -z "$_TH_SEED_EXPLICIT" ] || return 0
   RESTACT_SEED_DIRS="$_TH_ROOT/examples:$_TH_ROOT/scripts/fixtures/docs"
   export RESTACT_SEED_DIRS
 }

@@ -783,8 +783,14 @@ for mode in implicit strict; do
   core_smoke "$mode"   # the invoke here runs in a worker subprocess
 done
 
-# Pure parent-side deploy-gate, data-plane and offline-audit legs run once in-process above;
-# keep process isolation for the verb-tier ancestor-creation guard legs that execute in workers.
+# The gate itself runs parent-side, but these two legs dispatch a verb (fresh_key_gate invokes
+# ws/bobws:pageView, anchored_definitions dispatches through the worker's registry), so they run
+# here too. The other gate, data-plane and offline-audit legs never reach a worker and run once.
+say "Fresh-key gate parity under process isolation"
+fresh_key_gate "strict/auth/iso" RESTACT_ISOLATION=process
+say "Anchored definitions under process isolation"
+anchored_definitions "strict/auth/iso" RESTACT_ISOLATION=process
+
 say "The ancestor-creation guard (verb tier) under process isolation (restact#292)"
 ancestry_guard_verbs "guard/verbs/default/iso" - RESTACT_ISOLATION=process
 ancestry_guard_verbs "guard/verbs/default/atomic/iso" - RESTACT_ISOLATION=process RESTACT_CONSISTENCY=atomic-invocation

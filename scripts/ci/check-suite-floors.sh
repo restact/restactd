@@ -4,11 +4,11 @@
 # names a suite that is gone. Folding suites together keeps every cell only if the cells are still there; a lowered
 # floor is a visible line in review, never a silent drop.
 #
-# A site is a call of an assertion helper in command position, in any syntactic form (line start, after && || ; |,
-# after then/do/else, as a case arm). The helpers are derived per suite: ok and bad, plus every function whose body
-# calls a helper, transitively (body, nbody, chk, want_sub, a cell matrix, ...). Quoted text, comments and heredocs
-# are ignored, and a function's own "name()" header is not a call. Calls inside a helper's body count too (a constant
-# per helper). Counting is textual, so it needs no host and no build and takes about a second per suite.
+# A site is a call of an assertion helper in command position, in any syntactic form. The helpers are derived per
+# suite: ok and bad, plus every function whose body calls a helper, transitively (body, nbody, chk, a cell matrix,
+# ...). scripts/ci/suite-sites.py lexes the file with a nesting stack (quotes, command substitutions inside quotes,
+# backticks, brace expansions, arithmetic, heredocs, comments), drops quoted text and function headers, and counts
+# the rest. Calls inside a helper's body count too (a constant per helper). It needs no host and no build.
 #
 #   check-suite-floors.sh            check the repository (the suites are scripts/*-test.sh and scripts/spike-smoke.sh)
 #   check-suite-floors.sh --update   raise floors to the current counts and add floors for new suites; never lowers or
@@ -32,80 +32,23 @@ while [ $# -gt 0 ]; do
 done
 FLOORS="$ROOT/scripts/ci/suite-floors.txt"
 
-# Suites whose verdict is another tool's exit code, not assertion helpers, have no floor.
-UNCOUNTED="conformance-test.sh sdk-http-world-test.sh js-runner-repro-test.sh quickjs-upstream-test.sh check-verb-types-test.sh postgres-test.sh"
+# Suites with no assertion helpers of their own: a build or sanitizer run whose exit code is the verdict.
+UNCOUNTED="js-runner-repro-test.sh quickjs-upstream-test.sh"
+
+# Extra roots per suite, for verdicts that are not ok/bad calls. Each counts legs or rows, not cells: sdk-http-world
+# prints PASS/FAIL per cargo row, and conformance-test.sh's cells live in the Rust runner, so its sites are the
+# legs and profile runs that drive it.
+extra_roots() {
+  case "$1" in
+    sdk-http-world-test.sh) echo row ;;
+    conformance-test.sh) echo "run_against core_minimal assert_core_profile strict_leg" ;;
+  esac
+}
 
 count_sites() { # count_sites FILE: the number of helper call sites, or nothing on a read error
   [ -r "$1" ] || return 1
-  awk '
-    # pass 1: drop quoted text, comments and heredoc bodies, across lines
-    function clean(raw,   o, i, n, c) {
-      o = ""; n = length(raw)
-      for (i = 1; i <= n; i++) {
-        c = substr(raw, i, 1)
-        if (q == "d") { if (c == "\\") i++; else if (c == "\"") { q = ""; o = o "\"\"" } ; continue }
-        if (q == "s") { if (c == "\047") { q = ""; o = o "\047\047" } ; continue }
-        if (c == "\\") { i++; o = o " "; continue }
-        if (c == "\"") { q = "d"; continue }
-        if (c == "\047") { q = "s"; continue }
-        if (c == "#" && (i == 1 || substr(raw, i - 1, 1) ~ /[ \t;]/)) break
-        o = o c
-      }
-      return o
-    }
-    function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
-    # the first word of each command segment in s, one per line
-    function firsts(s,   t, n, k, a, w, out) {
-      t = s
-      gsub(/[A-Za-z_][A-Za-z0-9_]*[ \t]*\(\)/, " ", t)
-      gsub(/;;|;|&&|\|\||\||\(|\)|[{}]|&|\140/, "\n", t)
-      n = split(t, a, "\n"); out = ""
-      for (k = 1; k <= n; k++) {
-        w = trim(a[k])
-        while (w ~ /^(if|then|do|else|elif|while|until|time|!)([ \t]|$)/) { sub(/^(if|then|do|else|elif|while|until|time|!)[ \t]*/, "", w) }
-        if (match(w, /^[A-Za-z_][A-Za-z0-9_]*/) && (RLENGTH == length(w) || substr(w, RLENGTH + 1, 1) ~ /[ \t]/)) out = out substr(w, 1, RLENGTH) "\n"
-      }
-      return out
-    }
-    function calls(s,   n, k, a, c) {
-      n = split(firsts(s), a, "\n"); c = 0
-      for (k = 1; k <= n; k++) if (a[k] in S) c++
-      return c
-    }
-    {
-      raw = $0
-      if (hd != "") { if (trim(raw) == hd) hd = ""; L[NR] = ""; next }
-      L[NR] = clean(raw)
-      if (q == "" && raw !~ /<<</ && match(raw, /<<-?[ \t]*["\047]?[A-Za-z_][A-Za-z0-9_]*/)) {
-        hd = substr(raw, RSTART, RLENGTH); sub(/^<<-?[ \t]*["\047]?/, "", hd)
-      }
-    }
-    END {
-      nfn = 0
-      for (i = 1; i <= NR; i++) {
-        if (match(L[i], /^[ \t]*[A-Za-z_][A-Za-z0-9_]*[ \t]*\(\)[ \t]*[{]?/)) {
-          hdr = substr(L[i], 1, RLENGTH); name = hdr; sub(/^[ \t]*/, "", name); sub(/[ \t]*\(\).*$/, "", name)
-          indent = match(hdr, /[^ \t]/) - 1; rest = substr(L[i], RLENGTH + 1)
-          body = rest
-          if (rest !~ /[}][ \t]*$/ || rest ~ /^[ \t]*$/) {
-            for (j = i + 1; j <= NR; j++) {
-              if (L[j] ~ /^[ \t]*[}][ \t]*$/ && match(L[j], /[^ \t]/) - 1 == indent) break
-              body = body "\n" L[j]
-            }
-          }
-          fn[++nfn] = name; fb[nfn] = body
-        }
-      }
-      S["ok"] = 1; S["bad"] = 1; changed = 1
-      while (changed) {
-        changed = 0
-        for (k = 1; k <= nfn; k++) if (!(fn[k] in S) && calls(fb[k]) > 0) { S[fn[k]] = 1; changed = 1 }
-      }
-      total = 0
-      for (i = 1; i <= NR; i++) total += calls(L[i])
-      print total
-    }
-  ' "$1"
+  # shellcheck disable=SC2046  # the roots are plain words
+  python3 -I "$(dirname "$0")/suite-sites.py" "$1" $(extra_roots "$(basename "$1")")
 }
 
 suites() { # the suites, one basename per line
