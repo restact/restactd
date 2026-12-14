@@ -262,20 +262,17 @@ impl WasmtimeExecutor {
     }
 
     /// Tests only: the one engine every stock-limit test executor in the process shares, so the pool is
-    /// reserved and the linker built once. Built from [`pooling_config`] like the serving engine, with
-    /// the slot counts scaled up: each test used to own a full pool, and the tests now run side by side
-    /// on one, so the pool is sized for `threads` concurrent tests at `SLOTS_PER_TEST_THREAD` times the
-    /// production pool's share of a single caller instead of for one host. A test that asserts on the
-    /// pool's limits or on slot reuse builds its own engine ([`single_slot_engine`], `new_fresh_engine`)
-    /// and is unaffected by its siblings.
+    /// reserved and the linker built once. Built from [`pooling_config`] like the serving engine, with the
+    /// slot counts multiplied by [`shared_pool_scale`]: the tests run side by side on this one pool, so it
+    /// holds many production pools' worth of slots instead of one host's. A test that asserts on the pool's
+    /// limits or on slot reuse builds its own engine ([`single_slot_engine`], `new_fresh_engine`) and is
+    /// unaffected by its siblings.
     #[cfg(test)]
     fn test_shared_engine() -> Result<(Engine, Arc<Linker<HostState>>)> {
         type SharedEngine = std::result::Result<(Engine, Arc<Linker<HostState>>), String>;
         static SHARED: std::sync::OnceLock<SharedEngine> = std::sync::OnceLock::new();
         let res = SHARED.get_or_init(|| {
-            let from_env = std::env::var("RUST_TEST_THREADS").ok().and_then(|v| v.parse::<usize>().ok());
-            let threads = from_env.max(std::thread::available_parallelism().ok().map(|n| n.get())).unwrap_or(8).max(8);
-            let scale = (threads.div_ceil(8) * SLOTS_PER_TEST_THREAD).clamp(1, 64) as u32;
+            let scale = shared_pool_scale();
             let mut pool = pooling_config(WasiLimits::default().table_elements, DEFAULT_MAX_VERB_MEMORY_BYTES);
             pool.total_component_instances(POOL_COMPONENT_INSTANCES * scale);
             pool.total_core_instances(POOL_CORE_INSTANCES * scale);
@@ -283,7 +280,10 @@ impl WasmtimeExecutor {
             pool.total_tables(POOL_TABLES * scale);
             let engine = match Self::new_engine(Some(pool)) {
                 Ok(e) => e,
-                Err(_) => Self::new_engine(None).map_err(|e| e.to_string())?,
+                Err(e) => {
+                    eprintln!("test engine: a pool of {scale}x the production slots could not be reserved ({e}); the shared engine is on-demand, so pool-limit behaviour is not exercised");
+                    Self::new_engine(None).map_err(|e| e.to_string())?
+                }
             };
             Self::start_engine(engine).map_err(|e| e.to_string())
         });
@@ -1297,9 +1297,33 @@ const POOL_COMPONENT_INSTANCES: u32 = 1000;
 const POOL_CORE_INSTANCES: u32 = 1000;
 const POOL_MEMORIES: u32 = 256;
 const POOL_TABLES: u32 = 256;
-/// How many production pools' worth of slots the tests' shared engine reserves per 8 test threads.
+/// Tests only: production pools' worth of slots the tests' shared engine always reserves. Before the shared
+/// engine each test executor owned a full production pool, so no test needs more than one pool's slots, and
+/// a call tree holds one memory per live frame, so a typical test holds a small fraction of one. The floor
+/// covers this many tests at that worst case at once, far past any real peak.
 #[cfg(test)]
-const SLOTS_PER_TEST_THREAD: usize = 2;
+const SHARED_POOL_MIN_SCALE: u32 = 32;
+/// Tests only: the most production pools' worth the shared engine reserves. The memory pool alone is then
+/// 64 x 256 slots of virtual address space (reserved, not resident), well under the 47-bit limit.
+#[cfg(test)]
+const SHARED_POOL_MAX_SCALE: u32 = 64;
+
+/// Tests only: the shared engine's multiplier. The floor holds for any thread count; when the harness is
+/// asked for more than twice the floor in threads (`RUST_TEST_THREADS` or `--test-threads`) it grows to one
+/// pool per two threads, up to the ceiling.
+#[cfg(test)]
+fn shared_pool_scale() -> u32 {
+    let args: Vec<String> = std::env::args().collect();
+    let from_args = args.iter().enumerate().find_map(|(i, a)| match a.strip_prefix("--test-threads") {
+        Some("") => args.get(i + 1).and_then(|v| v.parse::<usize>().ok()),
+        Some(rest) => rest.strip_prefix('=').and_then(|v| v.parse::<usize>().ok()),
+        None => None,
+    });
+    let from_env = std::env::var("RUST_TEST_THREADS").ok().and_then(|v| v.parse::<usize>().ok());
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let threads = [from_args, from_env, Some(cores)].into_iter().flatten().max().unwrap_or(1);
+    (threads.div_ceil(2) as u32).clamp(SHARED_POOL_MIN_SCALE, SHARED_POOL_MAX_SCALE)
+}
 
 /// The pooling allocator's limits: pre-reserved, bounded instance and memory pools with guard regions, for
 /// DoS resistance and deterministic memory. One definition for the serving engine and the tests' shared one.

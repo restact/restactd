@@ -8,7 +8,7 @@
 //! The rig seeds one store through a healthy server executor, arms a [`FaultStore`] over it, and builds a
 //! fresh executor (`Worker` role, as an isolation worker restores, and `Server` role, as a restart does).
 //! Every reader of the declarations is one test, on each store backend, for a missing blob and for a read
-//! error. Process isolation is driven by `scripts/fenced-record-test.sh` and the PostgreSQL worker cells in
+//! error. Process isolation is driven by `scripts/verb-contract-test.sh` and the PostgreSQL worker cells in
 //! `pg/fenced_record_tests.rs`.
 //!
 //! Not testable here: an event payload carries no declared property value (only the writer's subject), so

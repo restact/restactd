@@ -2736,7 +2736,7 @@ mod tests {
     }
 
     #[test]
-    fn the_parent_fills_the_cases() {
+    fn the_parent_fills_cases() {
         /// The parent fills the wire field from its own resolved bound, not the default.
         fn the_parent_fills_the_wire_bound_from_its_resolved_bound() {
             let dir = tempfile::tempdir().unwrap();
@@ -2969,7 +2969,7 @@ mod tests {
     }
 
     #[test]
-    fn an_entry_planted_without_cases() {
+    fn an_entry_planted_cases() {
         fn an_entry_planted_without_the_key_is_replaced_by_the_parent_for_a_worker() {
             // A filesystem attacker plants a valid-looking entry for the right component, sealed under
             // a key of their own. The parent must not load it, so the worker gets a fresh one.
@@ -3482,7 +3482,7 @@ mod tests {
     }
 
     #[test]
-    fn a_workers_verb_not_cases() {
+    fn a_workers_verb_cases() {
         /// restactd#737 D7: under process isolation the worker's `Remote { 404, "verb-not-deployed" }` is
         /// taken only when the parent's own registry also resolves nothing for the route. A route the
         /// parent still holds but the worker could not find (a call racing a deploy or a delete) gets the
@@ -3623,15 +3623,13 @@ mod tests {
         ///
         /// What actually proves the regression can be caught is the error-code
         /// assertion below (`typed-call-unavailable-under-isolation`), now that
-        /// [`host_binary`] rebuilds the worker binary before every run (fix
-        /// round 1/I-3) — that is what the review's M3 mutation (disabling the
-        /// D7 arm in `wasm_exec.rs`) actually kills. The `canary.hit_count() ==
-        /// 0` assertion is honest DECORATION, not a second independent proof
-        /// (fix round 1/m-4): a `build_worker_executor`'d worker never has an
+        /// [`host_binary`] rebuilds the worker binary before every run — that is what disabling the D7 arm in
+        /// `wasm_exec.rs` actually kills. The `canary.hit_count() == 0` assertion is honest DECORATION, not a second
+        /// independent proof: a `build_worker_executor`'d worker never has an
         /// egress config or secrets backend wired AT ALL (that wiring happens
         /// only in the parent's `serve()`), so nothing could reach this canary
         /// even if the D7 check were bypassed entirely — confirmed by the same
-        /// M3 mutation, which left `hit_count()` at 0 while the primary
+        /// mutation, which left `hit_count()` at 0 while the primary
         /// assertion above failed. Making this negative load-bearing would need
         /// the worker to have a REAL egress config for the test's duration — a
         /// structural capability the worker deliberately does not have in
@@ -4339,7 +4337,7 @@ mod tests {
                 workers[0].fields
             );
     }
-        /// Fix round 2 (Minor 2, G10): the isolated site labels a delegated request's
+        /// The isolated site labels a delegated request's
         /// invoke span `delegated` (and an ordinary one by its principal's shape).
         fn the_isolated_invoke_span_of_a_delegated_request_is_labelled_delegated() {
             let Some(js_runner) = js_runner_bytes() else {
@@ -4425,7 +4423,7 @@ mod tests {
     }
 
     #[test]
-    fn i4_worker_span_is_cases() {
+    fn i4_worker_span_cases() {
         /// I4: `restact.worker` (created inside `run_in_worker`, called from
         /// `ProcessExecutor::invoke` while the `restact.invoke` span built above
         /// it is entered) must be a CHILD of that `restact.invoke` span — a span
@@ -4883,7 +4881,7 @@ mod tests {
         /// but sent no recognized `outcome` tag is NOT given a second chance to
         /// steer the outcome via `code`. Ruling: such a response is itself a
         /// worker failure, classified `worker-failed` REGARDLESS of `code` —
-        /// covering both a value the old per-code fallback would have mapped to
+        /// covering both a value a per-code fallback would have mapped to
         /// `policy-denied` (`"forbidden"`) and one it would have mapped to
         /// `fuel-exhausted` (`"quota"`), the two codes found exploitable under
         /// that design (a guest could choose either string for its OWN failure
@@ -5145,7 +5143,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn the_parent_drops_a_cases() {
+    fn the_parent_drops_cases() {
         /// The parent does not rely on the worker having checked the per-event cap: an over-cap event in a
         /// reply is dropped with a warn line and never forwarded; a within-cap event in the same reply is.
         fn the_parent_drops_a_worker_event_over_the_data_cap_and_logs_it() {
@@ -6083,7 +6081,7 @@ mod tests {
     }
 
     #[test]
-    fn an_error_detail_is_cases() {
+    fn an_error_detail_cases() {
         fn an_error_detail_is_cut_to_a_fixed_size_on_a_character_boundary() {
             let cut = truncate_to("é".repeat(5000), WORKER_DETAIL_MAX_BYTES);
             assert!(cut.len() <= WORKER_DETAIL_MAX_BYTES && cut.len() > WORKER_DETAIL_MAX_BYTES - 2);
@@ -6896,7 +6894,7 @@ mod tests {
     }
 
     #[test]
-    fn every_documented_variable_is_cases() {
+    fn every_documented_variable_cases() {
         /// A variable added to the configuration page has to be decided: inherited, handed over by
         /// `worker_command`, or parent-only. Otherwise a worker silently loses a setting it reads, or a secret
         /// is one edit from reaching it.

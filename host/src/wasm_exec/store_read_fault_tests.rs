@@ -241,10 +241,12 @@ fn shape_at_child_record_store_fault_fails_the_invocation_503_not_a_short_childr
 
 #[test]
 fn get_at_and_shape_at_store_faults() {
-    get_at_store_fault_fails_the_invocation_503_not_no_value();
-    get_at_shared_scope_store_fault_fails_the_invocation_503_not_no_value();
-    shape_at_own_record_store_fault_fails_the_invocation_503_not_an_empty_shape();
-    shape_at_child_record_store_fault_fails_the_invocation_503_not_a_short_children_list();
+    crate::tests::test_support::run_cases!(
+        get_at_store_fault_fails_the_invocation_503_not_no_value,
+        get_at_shared_scope_store_fault_fails_the_invocation_503_not_no_value,
+        shape_at_own_record_store_fault_fails_the_invocation_503_not_an_empty_shape,
+        shape_at_child_record_store_fault_fails_the_invocation_503_not_a_short_children_list,
+    );
 }
 
 /// A native verb granted `object` that declares one instance and one shared property, so its
@@ -385,10 +387,12 @@ fn bound_snapshot_is_unaffected_by_a_fault_on_an_unrelated_object() {
 
 #[test]
 fn bound_snapshot_store_faults() {
-    bound_snapshot_instance_store_fault_fails_the_invocation_503_and_the_verb_never_runs();
-    bound_snapshot_shared_store_fault_fails_the_invocation_503_and_the_verb_never_runs();
-    snapshot_store_fault_targets_follow_who_chose_the_key();
-    bound_snapshot_is_unaffected_by_a_fault_on_an_unrelated_object();
+    crate::tests::test_support::run_cases!(
+        bound_snapshot_instance_store_fault_fails_the_invocation_503_and_the_verb_never_runs,
+        bound_snapshot_shared_store_fault_fails_the_invocation_503_and_the_verb_never_runs,
+        snapshot_store_fault_targets_follow_who_chose_the_key,
+        bound_snapshot_is_unaffected_by_a_fault_on_an_unrelated_object,
+    );
 }
 
 // =====================================================================================
@@ -1025,30 +1029,38 @@ fn get_bytes_one_shot_policy_walk_fault_is_503_not_no_value() {
 /// farther holder's value. Needs the QuickJS runner (skips otherwise).
 #[test]
 fn resolve_budget_and_foreign_property_faults() {
-    resolve_budget_store_fault_is_unavailable_not_unconfigured();
-    bound_get_of_a_foreign_shared_property_store_fault_fails_the_invocation_503();
-    shape_at_listing_store_fault_fails_the_invocation_503_not_an_empty_children_list();
-    foreign_write_store_fault_is_503_and_never_quotes_the_store_error();
+    crate::tests::test_support::run_cases!(
+        resolve_budget_store_fault_is_unavailable_not_unconfigured,
+        bound_get_of_a_foreign_shared_property_store_fault_fails_the_invocation_503,
+        shape_at_listing_store_fault_fails_the_invocation_503_not_an_empty_children_list,
+        foreign_write_store_fault_is_503_and_never_quotes_the_store_error,
+    );
 }
 
 #[test]
 fn inherited_walk_get_at_and_bound_get_faults() {
-    get_at_inherited_walk_fault_on_a_nearer_ancestor_fails_503_not_the_farther_holders_value();
-    bound_get_inherited_walk_fault_on_a_nearer_ancestor_fails_503_not_the_farther_holders_value();
-    get_at_inherited_walk_one_shot_fault_fails_503();
+    crate::tests::test_support::run_cases!(
+        get_at_inherited_walk_fault_on_a_nearer_ancestor_fails_503_not_the_farther_holders_value,
+        bound_get_inherited_walk_fault_on_a_nearer_ancestor_fails_503_not_the_farther_holders_value,
+        get_at_inherited_walk_one_shot_fault_fails_503,
+    );
 }
 
 #[test]
 fn inherited_walk_policy_and_malformed_record_faults() {
-    get_at_governing_policy_store_fault_fails_503_not_no_value();
-    get_at_and_shape_at_malformed_policy_record_is_no_value_never_a_trap();
+    crate::tests::test_support::run_cases!(
+        get_at_governing_policy_store_fault_fails_503_not_no_value,
+        get_at_and_shape_at_malformed_policy_record_is_no_value_never_a_trap,
+    );
 }
 
 #[test]
 fn inherited_walk_set_at_if_lazy_and_get_bytes_faults() {
-    set_at_if_inherited_walk_fault_is_503_and_writes_nothing();
-    bound_get_lazy_inherited_walk_fault_fails_503();
-    get_bytes_one_shot_policy_walk_fault_is_503_not_no_value();
+    crate::tests::test_support::run_cases!(
+        set_at_if_inherited_walk_fault_is_503_and_writes_nothing,
+        bound_get_lazy_inherited_walk_fault_fails_503,
+        get_bytes_one_shot_policy_walk_fault_is_503_not_no_value,
+    );
 }
 
 /// The inherited-value walk under process isolation: the worker reads the ancestor through its own

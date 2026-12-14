@@ -6170,7 +6170,7 @@ mod tests {
     }
 
     #[test]
-    fn reload_all_does_not_cases() {
+    fn reload_all_cases() {
         /// restact#579/#580: read-your-writes on the writing node. A policy change and a removal
         /// that complete after a reconcile read its snapshot are not undone by that (older)
         /// snapshot when the reconcile applies it.
@@ -6266,7 +6266,7 @@ mod tests {
     }
 
     #[test]
-    fn reload_all_skips_the_cases() {
+    fn reload_all_skips_cases() {
         /// A reconcile of a record whose code the node already runs reads no blob, and still
         /// applies the record's changed policy.
         fn reload_all_skips_the_blob_read_for_unchanged_code() {
@@ -6369,7 +6369,7 @@ mod tests {
     }
 
     #[test]
-    fn reset_shuts_out_a_cases() {
+    fn reset_shuts_cases() {
         /// The operator reset holds the reconcile lock from the registry clear through the wipe: a
         /// reconcile started in between waits, so it cannot re-add a verb from the not-yet-wiped store.
         fn reset_shuts_out_a_reconcile_between_the_clear_and_the_wipe() {
@@ -6547,14 +6547,14 @@ mod tests {
     }
 
     #[test]
-    fn rollback_wasm_target_of_cases() {
+    fn rollback_wasm_target_cases() {
         /// PR #71 security review item 9: rolling back a CURRENTLY source-backed
         /// verb to an OLDER wasm entry (a route that started wasm, was later
         /// redeployed as source, and now rolls back to its pre-source history)
         /// must leave `source_media_type: "application/wasm"` alongside the
         /// (correctly reset) `source_sha256: None` — not a stale leftover of the
         /// CURRENT live registration's media type (e.g. `"text/javascript"`),
-        /// which the wasm branch of `rollback` used to copy forward from `dv`
+        /// which the wasm branch of `rollback` must not copy forward from `dv`
         /// unconditionally.
         fn rollback_wasm_target_of_a_source_backed_verb_clears_source_media_type() {
             let demo = match demo_component() {
@@ -6819,7 +6819,7 @@ mod tests {
         /// Acceptance criterion #1 (verb-tier CAS leg): many threads each append a
         /// distinct element to ONE JSON-array property via the bounded read-modify-write
         /// retry loop `set-at-if` is built for — zero lost updates. The atomic
-        /// compare-and-swap under the object write lock is what makes this hold; the old
+        /// compare-and-swap under the object write lock is what makes this hold; an
         /// unlocked read→write span would drop peers' appends.
         fn set_at_if_retry_loop_has_no_lost_updates_under_contention() {
             let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
@@ -7410,7 +7410,7 @@ mod tests {
     }
 
     #[test]
-    fn property_ordered_page_with_cases() {
+    fn property_ordered_page_cases() {
         /// The same bound when a predicate, not the ACL, makes the page sparse.
         fn property_ordered_page_with_a_selective_predicate_costs_one_prefix_pass() {
             sparse_workload(false);
@@ -7668,7 +7668,7 @@ mod tests {
     }
 
     #[test]
-    fn store_fault_on_a_cases() {
+    fn store_fault_cases() {
         /// A store fault on the mount slot fails the read closed, never as the anchor's value or a
         /// farther holder's. Only `value` is declared, so nothing else reads the slot.
         fn store_fault_on_a_mount_slot_fails_the_inherit_walk_closed() {
@@ -7755,7 +7755,7 @@ mod tests {
     }
 
     #[test]
-    fn a_record_memoised_as_cases() {
+    fn a_record_memoised_cases() {
         /// A record memoised as an earlier row's holder, whose own walk stopped there, still reads the
         /// anchor above it fresh when it is later read as a row: the anchor's memo entry predates it.
         fn a_record_memoised_as_a_holder_reads_its_anchor_fresh_as_a_row() {
@@ -9011,7 +9011,7 @@ mod tests {
     }
 
     #[test]
-    fn a_declaration_that_can_cases() {
+    fn a_declaration_cases() {
         /// A declaration whose pattern can cover rows under the prefix puts the query on the placed scan, which
         /// examines every row and so fails past the bound where the static scan would end a short page.
         fn a_declaration_that_can_cover_rows_under_the_prefix_places_the_query() {
@@ -9377,7 +9377,7 @@ mod tests {
     }
 
     #[test]
-    fn owner_matcher_resolves_against_cases() {
+    fn owner_matcher_resolves_cases() {
         fn owner_matcher_resolves_against_the_anchor_not_the_child() {
             let exec = exec_inherit();
             // alice's private root; a block first-written by editor bob (so $owner=bob),
@@ -9913,7 +9913,7 @@ mod tests {
     }
 
     #[test]
-    fn object_capability_reads_are_cases() {
+    fn object_capability_reads_cases() {
         /// ADR-0083 half 1: every `object`-capability read surface records onto the live
         /// [`crate::request::RequestContext`] — driven directly at the `ExecCtx` level
         /// (bypassing wasm/native dispatch) so this test is fast and exercises each
@@ -10328,7 +10328,7 @@ mod tests {
     }
 
     #[test]
-    fn a_read_set_over_cases() {
+    fn a_read_set_cases() {
         /// ADR-0159 D1 (cap): a set that would push the event past the per-event data cap becomes the empty
         /// set. The delete still succeeds, nobody is admitted, and one warn names the path and no matcher.
         fn a_read_set_over_the_event_cap_is_empty_and_the_delete_still_succeeds() {
@@ -10366,7 +10366,7 @@ mod tests {
             assert_eq!(warns.len(), 1, "exactly one warn names the object: {warns:?}");
             assert!(!warns[0].contains("prop:p") && !warns[0].contains("vvvvvvvv"), "no matcher text or value in the line: {warns:?}");
     }
-        /// restact#983 round 2: the `onDelete` boundary is on the bus BEFORE the store delete (so before the path can be
+        /// restact#983: the `onDelete` boundary is on the bus BEFORE the store delete (so before the path can be
         /// re-created). Seam: a transport that observes the store at the instant `onDelete` is published; it must still
         /// hold the object, and `onDelete` must be published exactly once.
         fn object_delete_publishes_the_ondelete_boundary_before_the_store_delete() {
@@ -10463,7 +10463,7 @@ mod tests {
                 .expect("create");
             assert_write_event_precedes_delete(&probe, "onCreate");
     }
-        /// restact#983 round 2: fail closed. If the boundary cannot be recorded (transport returns seq 0), the delete is
+        /// restact#983: fail closed. If the boundary cannot be recorded (transport returns seq 0), the delete is
         /// refused as a store fault and the object is untouched. (Not asserted: that no `onDelete` hook fired; the
         /// refusal returns before `on_object_delete`, and a deterministic hook probe needs a deployed guest.)
         fn object_delete_is_refused_and_nothing_is_deleted_when_the_boundary_cannot_be_published() {
@@ -10539,7 +10539,7 @@ mod tests {
             exec.object_delete("rooms/r1", &alice(), false, None).expect("delete");
             assert!(recorded_names(&exec, "rooms/r1").is_empty());
     }
-        /// restact#983 round 3: a coupled-mode (cascade) delete whose boundary cannot be recorded removes nothing, so the
+        /// restact#983: a coupled-mode (cascade) delete whose boundary cannot be recorded removes nothing, so the
         /// verb anchored at the object survives with it.
         fn cascade_delete_keeps_the_anchored_verb_when_the_boundary_cannot_be_published() {
             let (exec, mem, _probe) = probed_exec(true);
@@ -10563,7 +10563,7 @@ mod tests {
                 "the anchored verb survives the refused cascade"
             );
     }
-        /// restact#983 round 3: a secrets-mount delete whose boundary cannot be recorded purges nothing: the backend still
+        /// restact#983: a secrets-mount delete whose boundary cannot be recorded purges nothing: the backend still
         /// holds the value, the reference stays, and the refusal is audited as an event-log fault, not a backend one.
         fn secret_mount_delete_keeps_the_value_when_the_boundary_cannot_be_published() {
             let (exec, backend) = exec_secrets();
@@ -10838,7 +10838,7 @@ mod tests {
     }
 
     #[test]
-    fn secret_mount_put_cases_2() {
+    fn secret_mount_put_refused_write_cases() {
         /// R5: a refused write (unauthorized rotation attempt) never touches the
         /// backend at all — authorization is checked BEFORE any backend I/O.
         fn secret_mount_put_refused_write_never_calls_the_backend() {
@@ -10884,7 +10884,7 @@ mod tests {
     }
 
     #[test]
-    fn secret_mount_put_cases_3() {
+    fn secret_mount_put_under_a_marked_cases() {
         /// D6.2: under a MARKED anchor governing the mount, creating a secret is a
         /// MANAGE act reserved to the ANCHOR's owner — an editor merely admitted to
         /// the anchor's `write` list is refused, even though `check_creation_gate`
@@ -10913,11 +10913,11 @@ mod tests {
                 .expect("D6.2: the anchor owner may create");
             assert_eq!(exec.object_owner(MOUNT_PATH).unwrap().as_deref(), Some("alice"));
     }
-        /// Slots born BEFORE the fix: a policy-less object with `$owner` (what a
-        /// value-less `PUT {}` used to leave behind) must be stamped owner-only by
+        /// Slots born earlier: a policy-less object with `$owner` (what a
+        /// value-less `PUT {}` leaves behind) must be stamped owner-only by
         /// the first mediated `value` write, so the editor's inherited access ends
-        /// there. Seeded straight into the store (the old state cannot be produced
-        /// through the fixed write path).
+        /// there. Seeded straight into the store (that state cannot be produced
+        /// through the write path).
         fn secret_mount_put_value_onto_a_policyless_preexisting_slot_stamps_birth_policy() {
             let (mut exec, _backend) = exec_secrets();
             exec.set_policy_inheritance(true);
@@ -11143,7 +11143,7 @@ mod tests {
     }
 
     #[test]
-    fn secret_mount_delete_cases_2() {
+    fn secret_mount_delete_denies_a_stranger_cases() {
         /// R3/oracle-avoidance: a stranger with no read access to a born-private
         /// reference gets `NotFound` (absent-indistinguishable), never a `Forbidden`
         /// that would confirm the reference exists.
@@ -11295,6 +11295,9 @@ mod tests {
                 );
             }
     }
+        // Span-volume measurement for a SUCCESSFUL secrets-mount delete, not just the already-pinned refusal above.
+        // Printed with `--nocapture`; asserted only as a sanity floor, never an exact-count regression pin.
+
         /// A successful secrets-mount delete gates on TWO data-plane authorizing
         /// decisions: `secret_mount_delete`'s own mediated pre-check (this file,
         /// above) PLUS the ordinary object-delete permission gate `object_delete`
@@ -11550,7 +11553,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tombstone_fault_on_cases() {
+    fn a_tombstone_fault_cases() {
         /// The same for a secrets mount: a tombstone fault refuses the delete before the backend purge, so the
         /// secret survives with its reference. Kills: the tombstone written after the purge.
         fn a_tombstone_fault_on_a_secret_mount_delete_keeps_the_secret() {
@@ -11644,7 +11647,7 @@ mod tests {
     }
 
     #[test]
-    fn narrow_mixed_declared_and_cases() {
+    fn narrow_mixed_declared_cases() {
         /// #284 (b'), mixed PUT: one declared (ACL admits) plus one undeclared member by a
         /// principal without the object grant is all-or-nothing refused. RED today? The
         /// undeclared member already refuses it, so this PASSES today and pins the
@@ -12235,7 +12238,7 @@ mod tests {
             let born = commit("ws/1/connectors/new");
             assert!(born.is_empty(), "a bound set must not conjure a connector-shaped object: {born:?}");
     }
-        /// Review I2: the birth rule also refuses AT THE CALL (the guest's `set` gets the
+        /// the birth rule also refuses AT THE CALL (the guest's `set` gets the
         /// error), only for a create, and only after the authorization gates.
         fn issue_327_buffered_set_check_refuses_a_create_under_the_prefix_at_the_call() {
             let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
@@ -12258,7 +12261,7 @@ mod tests {
                 .buffered_prop_write_check("ws/1/connectors/api", &owned, &empty, "x", &alice(), "k", false)
                 .is_ok());
     }
-        /// Review R2: creation admission runs BEFORE the birth refusal at the call, so a
+        /// creation admission runs BEFORE the birth refusal at the call, so a
         /// creator the governing anchor denies gets that refusal (`not-found` where the anchor
         /// refuses their read as well), never the prefix oracle.
         fn issue_327_anchor_denied_creator_gets_forbidden_not_the_birth_refusal() {
@@ -12287,10 +12290,10 @@ mod tests {
     }
 
     #[test]
-    fn issue_327_cases_2() {
+    fn issue_327_atomic_foreign_set_cases() {
         /// The atomic-invocation commit (`persist_atomic`): a FOREIGN `set-at` create under
         /// the prefix discards the WHOLE write set, including the legitimate bound write
-        /// beside it. RED today: no birth check in Phase A, so both land.
+        /// beside it.
         fn issue_327_atomic_foreign_set_at_create_under_the_connector_prefix_discards_the_set() {
             let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
             let mut exec = WasmtimeExecutor::new(store).expect("executor");
@@ -12634,11 +12637,11 @@ mod tests {
     /// declared default to a verb's bound `get`, for the creator and for the holder's owner
     /// alike; `get-at` and the data plane say the same (restact#539).
     ///
-    /// `s407_data_plane_child_owned_by_reader_does_not_unlock_the_holder`: RED on 758ce3b: `h/c` is owned by bob, so `read:[owner]` evaluated against the
+    /// `s407_data_plane_child_owned_by_reader_does_not_unlock_the_holder`: `h/c` is owned by bob, so `read:[owner]` evaluated against the
     /// child admits him. Alice's reads through bob's child are A1's documented
     /// widening (never more than her direct read of `h`); they are RED today too.
     ///
-    /// `s407_shape_and_query_do_not_disclose_holder_gated_members`: RED on 758ce3b: shape names and query rows/predicates disclose a holder-gated
+    /// `s407_shape_and_query_do_not_disclose_holder_gated_members`: shape names and query rows/predicates disclose a holder-gated
     /// member through bob's child (they share the read core with `GET`).
     #[test]
     fn anchor_walk_refusal_logs_cases() {
@@ -12774,8 +12777,8 @@ mod tests {
     }
 
     #[test]
-    fn s407_attacker_declaration_on_cases() {
-        /// RED on 758ce3b (condition 3 of A1): bob owns `h/c` and so may declare there. His
+    fn s407_attacker_declaration_cases() {
+        /// condition 3 of A1: bob owns `h/c` and so may declare there. His
         /// `sec` declaration (`read:[public]`) is more specific at `h/c`, but the holder's
         /// own declaration (`read:[owner]`, alice) still decides what a direct read of `h`
         /// returns.
@@ -12809,7 +12812,7 @@ mod tests {
             assert_eq!(after.str_of("$owner"), Some("bob"));
             assert!(!after.contains_key("pub"), "an inherited value is never persisted: {after:?}");
     }
-        /// RED on 758ce3b: the seeded holder value counts as `fin` being set, so a verb's
+        /// the seeded holder value counts as `fin` being set, so a verb's
         /// first write to the child gets `PropertyFinal`; the data plane admits it.
         fn s407_final_inherit_member_is_writable_once_on_a_child() {
             let exec = inh_fixture();
@@ -12832,7 +12835,7 @@ mod tests {
 
     #[test]
     fn s407_refused_holder_falls_cases() {
-        /// RED on 758ce3b: a refused holder reads as absent and the walk continues. Today
+        /// a refused holder reads as absent and the walk continues. Today
         /// the walk stops at the first readable holder and the ACL is judged at the child.
         fn s407_refused_holder_falls_through_to_the_next_then_the_default() {
             let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
@@ -12862,7 +12865,7 @@ mod tests {
             let c = exec.object_get("a/m/x", &carol()).expect("carol reads a/m/x");
             assert!(!c.contains_key("sec"), "{c:?}");
     }
-        /// RED on 758ce3b (the inherited half of #295 M7): the seeded `editor=bob` lets the
+        /// the inherited half of #295 M7: the seeded `editor=bob` lets the
         /// call-time check admit `doc` (`write:[prop:editor]`); the commit then drops it
         /// silently. An inherited value is not a `prop:` source.
         fn s407_inherited_value_is_not_a_prop_source() {
@@ -12891,7 +12894,7 @@ mod tests {
             let r = exec.object_put("h2/c", &bob(), inc, None);
             assert!(matches!(r, Err(InvokeError::Forbidden(_))), "control: the data plane refuses: {r:?}");
     }
-        /// RED on 758ce3b (#407 on the `set-at-if` compare path): the compare observes the
+        /// #407 on the `set-at-if` compare path: the compare observes the
         /// holder-gated value, so a guess of `sec` succeeds or fails on its truth.
         fn s407_set_at_if_compare_does_not_observe_a_holder_gated_value() {
             let exec = inh_fixture();
@@ -12912,7 +12915,7 @@ mod tests {
 
     #[test]
     fn m295_m7_conditional_commit_cases() {
-        /// RED on 758ce3b (#295 M7, order dependence): the conditional commit decides each
+        /// #295 M7, order dependence: the conditional commit decides each
         /// member against a reload that already holds the members folded before it, so
         /// `doc` (`write:[prop:editor]`) lands whenever HashSet order visits `editor`
         /// first. The data plane decides against the pre-write state: `doc` is dropped.
@@ -12949,7 +12952,7 @@ mod tests {
                 }
             }
     }
-        /// RED on 758ce3b (#295 M1c): the conditional commit folds a 600 KB buffered value
+        /// #295 M1c: the conditional commit folds a 600 KB buffered value
         /// into a reload that a concurrent writer grew by another 600 KB, and never
         /// rechecks the size cap.
         fn m295_m1c_conditional_commit_rechecks_the_size_cap() {
@@ -12970,7 +12973,7 @@ mod tests {
             assert!(!after.contains_key("big"), "the write that no longer fits must be dropped");
             assert!(after.contains_key("other"), "the concurrent writer's value is untouched");
     }
-        /// restact#182 review M6: the create-only check (`If-None-Match: *`) and the write
+        /// restact#182: the create-only check (`If-None-Match: *`) and the write
         /// it guards are ONE critical section under the coordinator's per-object lock.
         ///
         /// Deterministic, no sleeps: the test holds the object's stripe itself, starts the
@@ -13292,7 +13295,7 @@ mod tests {
     }
 
     #[test]
-    fn m295_m3a_f10_through_cases() {
+    fn m295_m3a_f10_cases() {
         /// PIN (#295 M3a): F10 through the bound `get`. Mutation check: dropping the
         /// `object_read_allowed_checked` clause from the ancestor walk turns this RED.
         fn m295_m3a_f10_through_the_bound_get() {
@@ -13315,10 +13318,10 @@ mod tests {
         /// `blocked`. The case exists to catch an UNFILTERED condition 2 (resolving
         /// against the holder without the may-read filter); the implementer proves it
         /// with the mutation in brief-impl step 2.
-        /// Case (b): the child's own `blocked=bob` must play no part. RED on 758ce3b:
+        /// Case (b): the child's own `blocked=bob` must play no part. 
         /// main matches `prop:blocked` against the child's attributes.
         /// Case (c): the positive control: with `blocked` readable by bob, the match
-        /// follows the HOLDER's value. RED on 758ce3b (main resolves against the child).
+        /// follows the HOLDER's value (main resolves against the child).
         /// Case (d): hidden versus absent under an OR-list is indistinguishable. PIN on
         /// 758ce3b: it catches an implementation that refuses the whole ACL whenever a
         /// named member is hidden, which would drop `pub` in the hidden run only and so
@@ -13445,7 +13448,7 @@ mod tests {
     /// `bound_write_of_a_declared_member_on_an_unresolvable_policy_is_unavailable`: A bound set or remove of a DECLARED instance-scope member on an object whose governing policy
     /// cannot be resolved is `unavailable` at the call, as an undeclared name is.
     #[test]
-    fn m295_m3c_set_at_cases() {
+    fn m295_m3c_set_cases() {
         /// PIN (#295 M3c): a declared `write:[public]` must not admit, through `set-at-if`,
         /// someone `$policy.write` refuses. The compare is passed the value bob observes so
         /// the CAS passes and the write gate decides. Mutation check: skip the
@@ -13627,7 +13630,7 @@ mod tests {
     }
 
     #[test]
-    fn non_atomic_commit_on_cases() {
+    fn non_atomic_commit_cases() {
         /// The non-atomic commit must not swallow a write whose governing policy cannot be resolved: the
         /// invocation reports `Unavailable` and the stored object is untouched. (A merely narrowed policy
         /// still drops the racing write silently; only the unresolvable case is a fault.)

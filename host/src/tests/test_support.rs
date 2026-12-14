@@ -87,7 +87,7 @@ pub(crate) async fn run_each_async(cases: Vec<(&'static str, LocalCase<'_>)>) {
 /// `run_cases!(a, b, c)`: calls each `fn a()` in order and reports every one that panics, by name.
 macro_rules! run_cases {
     ($($f:path),+ $(,)?) => {
-        $crate::tests::test_support::run_each(&[$((stringify!($f), (|| { let _ = $f(); }) as fn())),+])
+        $crate::tests::test_support::run_each(&[$((stringify!($f), (|| $f()) as fn())),+])
     };
 }
 pub(crate) use run_cases;
@@ -97,7 +97,7 @@ macro_rules! run_async_cases {
     ($($f:path),+ $(,)?) => {
         $crate::tests::test_support::run_each_async(vec![$((
             stringify!($f),
-            ::std::boxed::Box::pin(async { let _ = $f().await; }) as ::std::pin::Pin<::std::boxed::Box<dyn ::std::future::Future<Output = ()> + '_>>,
+            ::std::boxed::Box::pin($f()) as ::std::pin::Pin<::std::boxed::Box<dyn ::std::future::Future<Output = ()> + '_>>,
         )),+])
         .await
     };
@@ -133,7 +133,7 @@ macro_rules! run_isolated_async_cases {
     (@ $paused:literal; $($f:path),+) => {
         $crate::tests::test_support::run_each_isolated($paused, &[$((
             stringify!($f),
-            (|| ::std::boxed::Box::pin(async { let _ = $f().await; }) as ::std::pin::Pin<::std::boxed::Box<dyn ::std::future::Future<Output = ()>>>) as fn() -> ::std::pin::Pin<::std::boxed::Box<dyn ::std::future::Future<Output = ()>>>,
+            (|| ::std::boxed::Box::pin($f()) as ::std::pin::Pin<::std::boxed::Box<dyn ::std::future::Future<Output = ()>>>) as fn() -> ::std::pin::Pin<::std::boxed::Box<dyn ::std::future::Future<Output = ()>>>,
         )),+])
     };
 }

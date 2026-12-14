@@ -302,11 +302,13 @@ async fn an_empty_resolve_is_remembered_for_five_seconds_then_retried() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn single_flight_lifetimes_and_negative_caching() {
-    fifty_concurrent_misses_for_one_reference_make_one_backend_call().await;
-    a_key_serves_for_thirty_seconds_then_resolves_again().await;
-    sweep_drops_expired_entries_and_keeps_live_ones().await;
-    a_backend_error_is_remembered_for_five_seconds_then_retried().await;
-    an_empty_resolve_is_remembered_for_five_seconds_then_retried().await;
+    crate::tests::test_support::run_async_cases!(
+        fifty_concurrent_misses_for_one_reference_make_one_backend_call,
+        a_key_serves_for_thirty_seconds_then_resolves_again,
+        sweep_drops_expired_entries_and_keeps_live_ones,
+        a_backend_error_is_remembered_for_five_seconds_then_retried,
+        an_empty_resolve_is_remembered_for_five_seconds_then_retried,
+    );
 }
 
 // ---- one resolve per owner -----------------------------------------------------------------------------
@@ -875,58 +877,74 @@ async fn a_refresh_returns_its_permit_before_it_wakes_a_waiter() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn owner_and_permit_bounds() {
-    a_second_resolve_for_one_owner_is_refused_at_once_and_holds_no_permit().await;
-    a_fifth_owners_miss_waits_for_a_permit_and_then_proceeds().await;
-    a_refresh_for_an_owner_with_a_resolve_in_flight_is_refused_at_once().await;
-    a_refresh_with_every_permit_held_is_refused_rate_limited_and_makes_no_call().await;
+    crate::tests::test_support::run_async_cases!(
+        a_second_resolve_for_one_owner_is_refused_at_once_and_holds_no_permit,
+        a_fifth_owners_miss_waits_for_a_permit_and_then_proceeds,
+        a_refresh_for_an_owner_with_a_resolve_in_flight_is_refused_at_once,
+        a_refresh_with_every_permit_held_is_refused_rate_limited_and_makes_no_call,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn refresh_after_mismatch_and_concurrency() {
-    a_mismatch_on_an_old_key_refreshes_once_and_returns_the_rotated_key().await;
-    a_mismatch_on_a_key_under_five_seconds_old_is_final_and_makes_no_call().await;
-    a_refresh_whose_resolve_fails_is_a_mismatch_and_counts_for_the_window().await;
-    a_refresh_whose_resolve_is_empty_is_a_mismatch_and_counts_for_the_window().await;
-    concurrent_refreshes_for_one_reference_make_one_call_between_them().await;
+    crate::tests::test_support::run_async_cases!(
+        a_mismatch_on_an_old_key_refreshes_once_and_returns_the_rotated_key,
+        a_mismatch_on_a_key_under_five_seconds_old_is_final_and_makes_no_call,
+        a_refresh_whose_resolve_fails_is_a_mismatch_and_counts_for_the_window,
+        a_refresh_whose_resolve_is_empty_is_a_mismatch_and_counts_for_the_window,
+        concurrent_refreshes_for_one_reference_make_one_call_between_them,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn inflight_mount_write_isolation() {
-    a_lookup_started_after_a_mount_write_is_never_served_the_pre_write_key().await;
-    a_refresh_started_after_a_mount_write_is_never_served_the_pre_write_key().await;
+    crate::tests::test_support::run_async_cases!(
+        a_lookup_started_after_a_mount_write_is_never_served_the_pre_write_key,
+        a_refresh_started_after_a_mount_write_is_never_served_the_pre_write_key,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn shared_failure_memory_and_expired_drop() {
-    a_failed_lookup_then_a_refresh_inside_five_seconds_makes_one_backend_call().await;
-    a_failed_refresh_then_a_lookup_inside_five_seconds_makes_one_backend_call().await;
-    a_lookup_that_hits_an_expired_entry_drops_it_before_any_fill().await;
+    crate::tests::test_support::run_async_cases!(
+        a_failed_lookup_then_a_refresh_inside_five_seconds_makes_one_backend_call,
+        a_failed_refresh_then_a_lookup_inside_five_seconds_makes_one_backend_call,
+        a_lookup_that_hits_an_expired_entry_drops_it_before_any_fill,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn invalidation_and_decorator_paths() {
-    a_put_through_the_decorator_drops_a_remembered_failure().await;
-    invalidate_clears_a_failed_refreshs_window().await;
-    a_put_or_delete_through_the_decorator_drops_the_references_entry().await;
-    a_delete_through_the_decorator_drops_a_remembered_failure_too().await;
+    crate::tests::test_support::run_async_cases!(
+        a_put_through_the_decorator_drops_a_remembered_failure,
+        invalidate_clears_a_failed_refreshs_window,
+        a_put_or_delete_through_the_decorator_drops_the_references_entry,
+        a_delete_through_the_decorator_drops_a_remembered_failure_too,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn panic_recovery_and_dropped_lookup() {
-    a_backend_that_panics_in_resolve_frees_the_permit_and_the_owner_and_is_remembered().await;
-    a_dropped_lookup_leaves_its_permit_held_and_still_fills_the_cache().await;
+    crate::tests::test_support::run_async_cases!(
+        a_backend_that_panics_in_resolve_frees_the_permit_and_the_owner_and_is_remembered,
+        a_dropped_lookup_leaves_its_permit_held_and_still_fills_the_cache,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn mount_boot_wrapping_and_no_secret_leak() {
-    the_mounts_put_and_delete_invalidate_through_the_boot_wrapping().await;
-    no_debug_output_or_error_text_carries_key_bytes().await;
+    crate::tests::test_support::run_async_cases!(
+        the_mounts_put_and_delete_invalidate_through_the_boot_wrapping,
+        no_debug_output_or_error_text_carries_key_bytes,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn permit_and_owner_slot_returned_before_waking_waiter() {
-    a_successful_resolve_returns_its_permit_before_it_wakes_a_waiter().await;
-    a_failed_resolve_returns_its_permit_before_it_wakes_a_waiter().await;
-    a_panicking_resolve_returns_its_permit_before_it_wakes_a_waiter().await;
-    a_refresh_returns_its_permit_before_it_wakes_a_waiter().await;
+    crate::tests::test_support::run_async_cases!(
+        a_successful_resolve_returns_its_permit_before_it_wakes_a_waiter,
+        a_failed_resolve_returns_its_permit_before_it_wakes_a_waiter,
+        a_panicking_resolve_returns_its_permit_before_it_wakes_a_waiter,
+        a_refresh_returns_its_permit_before_it_wakes_a_waiter,
+    );
 }

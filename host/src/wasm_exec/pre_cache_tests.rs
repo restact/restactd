@@ -93,12 +93,14 @@ fn u1_evicted_values_are_handed_back_for_dropping_after_the_lock() {
 
 #[test]
 fn u1_bound_lru_and_release() {
-    u1_insert_past_the_bound_evicts_the_least_recently_used_until_it_fits();
-    u1_a_large_insert_evicts_as_many_as_it_needs_in_recency_order();
-    u1_the_retained_total_never_exceeds_the_bound();
-    u1_a_hit_refreshes_recency();
-    u1_a_classified_hit_refreshes_recency_too();
-    u1_evicted_values_are_handed_back_for_dropping_after_the_lock();
+    crate::tests::test_support::run_cases!(
+        u1_insert_past_the_bound_evicts_the_least_recently_used_until_it_fits,
+        u1_a_large_insert_evicts_as_many_as_it_needs_in_recency_order,
+        u1_the_retained_total_never_exceeds_the_bound,
+        u1_a_hit_refreshes_recency,
+        u1_a_classified_hit_refreshes_recency_too,
+        u1_evicted_values_are_handed_back_for_dropping_after_the_lock,
+    );
 }
 
 fn u2_a_pinned_entry_is_never_evicted_and_is_outside_the_bound() {
@@ -489,10 +491,12 @@ fn u5_reset_removes_unpinned_entries_and_every_ghost_and_keeps_the_pins() {
 
 #[test]
 fn u5_drop_and_reset() {
-    u5_dropping_a_sha_removes_its_entry_and_charge_and_leaves_a_ghost();
-    u5_dropping_a_sha_that_was_never_loaded_leaves_nothing_behind();
-    u5_dropping_a_pinned_sha_does_nothing();
-    u5_reset_removes_unpinned_entries_and_every_ghost_and_keeps_the_pins();
+    crate::tests::test_support::run_cases!(
+        u5_dropping_a_sha_removes_its_entry_and_charge_and_leaves_a_ghost,
+        u5_dropping_a_sha_that_was_never_loaded_leaves_nothing_behind,
+        u5_dropping_a_pinned_sha_does_nothing,
+        u5_reset_removes_unpinned_entries_and_every_ghost_and_keeps_the_pins,
+    );
 }
 
 fn u6_an_entry_is_a_hit_an_evicted_or_dropped_sha_a_reload_and_an_unknown_sha_a_first_use() {
@@ -770,48 +774,58 @@ fn step_one_is_rechecked_before_each_victim() {
 
 #[test]
 fn u2_pins_outside_bound_and_unpin() {
-    u2_a_pinned_entry_is_never_evicted_and_is_outside_the_bound();
-    u2_a_pinned_entry_is_not_charged_to_any_share();
-    u2_reset_keeps_pinned_entries_and_their_bytes();
-    u2_inserting_a_pinned_sha_under_any_key_changes_nothing();
-    u2_a_sha_pinned_for_two_languages_stays_pinned_until_both_have_moved();
-    u2_unpinning_drops_the_entry_leaves_a_ghost_and_adds_no_retained_bytes();
-    a_pinned_sha_classifies_as_a_hit();
+    crate::tests::test_support::run_cases!(
+        u2_a_pinned_entry_is_never_evicted_and_is_outside_the_bound,
+        u2_a_pinned_entry_is_not_charged_to_any_share,
+        u2_reset_keeps_pinned_entries_and_their_bytes,
+        u2_inserting_a_pinned_sha_under_any_key_changes_nothing,
+        u2_a_sha_pinned_for_two_languages_stays_pinned_until_both_have_moved,
+        u2_unpinning_drops_the_entry_leaves_a_ghost_and_adds_no_retained_bytes,
+        a_pinned_sha_classifies_as_a_hit,
+    );
 }
 
 #[test]
 fn u3_shares_borrowing_and_eviction_order() {
-    u3_one_key_alone_may_borrow_the_whole_bound();
-    u3_a_key_within_its_share_takes_from_the_key_over_its_share_even_when_that_one_used_it_last();
-    u3_a_key_over_its_share_evicts_only_its_own_entries();
-    u3_with_nobody_over_their_share_the_global_least_recently_used_goes();
-    u3_configuring_auth_after_entries_exist_re_files_the_keys_over_their_new_share();
-    step_one_is_rechecked_before_each_victim();
+    crate::tests::test_support::run_cases!(
+        u3_one_key_alone_may_borrow_the_whole_bound,
+        u3_a_key_within_its_share_takes_from_the_key_over_its_share_even_when_that_one_used_it_last,
+        u3_a_key_over_its_share_evicts_only_its_own_entries,
+        u3_with_nobody_over_their_share_the_global_least_recently_used_goes,
+        u3_configuring_auth_after_entries_exist_re_files_the_keys_over_their_new_share,
+        step_one_is_rechecked_before_each_victim,
+    );
 }
 
 #[test]
 fn u6_ghosts_and_weak_revive_basics() {
-    u6_an_entry_is_a_hit_an_evicted_or_dropped_sha_a_reload_and_an_unknown_sha_a_first_use();
-    u6_a_ghost_carries_no_charge_and_no_key();
-    u6_a_value_nobody_holds_when_it_is_let_go_is_not_recorded_in_the_weak_map();
-    u6_a_value_a_call_still_holds_is_recorded_and_revives_as_the_same_arc_recharged();
-    u6_a_revive_makes_room_by_the_same_order_as_any_insert();
-    u6_a_value_dropped_by_every_holder_is_found_dead_removed_and_classifies_as_a_reload();
+    crate::tests::test_support::run_cases!(
+        u6_an_entry_is_a_hit_an_evicted_or_dropped_sha_a_reload_and_an_unknown_sha_a_first_use,
+        u6_a_ghost_carries_no_charge_and_no_key,
+        u6_a_value_nobody_holds_when_it_is_let_go_is_not_recorded_in_the_weak_map,
+        u6_a_value_a_call_still_holds_is_recorded_and_revives_as_the_same_arc_recharged,
+        u6_a_revive_makes_room_by_the_same_order_as_any_insert,
+        u6_a_value_dropped_by_every_holder_is_found_dead_removed_and_classifies_as_a_reload,
+    );
 }
 
 #[test]
 fn u6_weak_concurrency_caps_and_ghost_saturation() {
-    u6_two_keys_reviving_one_sha_at_once_leave_one_entry_and_one_charge();
-    u6_a_new_weak_past_the_cap_clears_the_oldest_live_one_when_none_is_dead();
-    u6_a_new_weak_past_the_cap_clears_the_dead_ones_first();
-    u6_at_the_ghost_cap_the_cache_saturates_once_and_unknown_shas_become_reloads();
-    u6_while_saturated_a_held_value_is_still_recorded_and_revives();
+    crate::tests::test_support::run_cases!(
+        u6_two_keys_reviving_one_sha_at_once_leave_one_entry_and_one_charge,
+        u6_a_new_weak_past_the_cap_clears_the_oldest_live_one_when_none_is_dead,
+        u6_a_new_weak_past_the_cap_clears_the_dead_ones_first,
+        u6_at_the_ghost_cap_the_cache_saturates_once_and_unknown_shas_become_reloads,
+        u6_while_saturated_a_held_value_is_still_recorded_and_revives,
+    );
 }
 
 #[test]
 fn release_handoff_and_interned_key_hashing() {
-    an_insert_over_a_cached_or_pinned_sha_hands_the_callers_value_back_unreleased_inside();
-    a_pin_over_an_existing_sha_hands_back_what_it_lets_go();
-    entries_of_one_key_share_one_interned_key_across_hits();
-    an_insert_that_evicts_many_hashes_the_inserting_key_a_fixed_number_of_times();
+    crate::tests::test_support::run_cases!(
+        an_insert_over_a_cached_or_pinned_sha_hands_the_callers_value_back_unreleased_inside,
+        a_pin_over_an_existing_sha_hands_back_what_it_lets_go,
+        entries_of_one_key_share_one_interned_key_across_hits,
+        an_insert_that_evicts_many_hashes_the_inserting_key_a_fixed_number_of_times,
+    );
 }

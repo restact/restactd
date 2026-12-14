@@ -750,24 +750,28 @@ async fn sp275_a_fresh_slot_is_still_born_owned() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn sp285_delegated_operator_root_scope_refusals() {
-    sp285_a_delegated_operator_cannot_deploy_at_root_scope().await;
-    sp285_a_delegated_operator_cannot_replace_roll_back_or_declare_props_at_root_scope().await;
-    sp285_a_delegated_operator_cannot_delete_a_root_verb().await;
+    crate::tests::test_support::run_async_cases!(
+        sp285_a_delegated_operator_cannot_deploy_at_root_scope,
+        sp285_a_delegated_operator_cannot_replace_roll_back_or_declare_props_at_root_scope,
+        sp285_a_delegated_operator_cannot_delete_a_root_verb,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn sp276_anonymous_subject_reservation_across_all_carriers() {
-    sp276_hs256_anonymous_subject_is_refused_and_is_no_oracle().await;
-    sp276_only_the_exact_subject_is_reserved().await;
-    sp276_the_reservation_holds_without_delegation().await;
-    sp276_sub_token_with_anonymous_subject_is_refused().await;
-    sp276_trusted_header_anonymous_subject_is_refused().await;
-    sp276_oidc_anonymous_subject_is_refused().await;
-    sp276_mcp_facet_anonymous_subject_is_refused().await;
-    sp276_exchange_actor_token_with_anonymous_subject_is_refused().await;
-    sp276_delegated_token_with_anonymous_grant_subject_is_refused().await;
-    sp276_reservation_is_unconditional_inside_and_outside_the_task_local().await;
-    sp276_the_client_prefix_reservation_is_unchanged().await;
+    crate::tests::test_support::run_async_cases!(
+        sp276_hs256_anonymous_subject_is_refused_and_is_no_oracle,
+        sp276_only_the_exact_subject_is_reserved,
+        sp276_the_reservation_holds_without_delegation,
+        sp276_sub_token_with_anonymous_subject_is_refused,
+        sp276_trusted_header_anonymous_subject_is_refused,
+        sp276_oidc_anonymous_subject_is_refused,
+        sp276_mcp_facet_anonymous_subject_is_refused,
+        sp276_exchange_actor_token_with_anonymous_subject_is_refused,
+        sp276_delegated_token_with_anonymous_grant_subject_is_refused,
+        sp276_reservation_is_unconditional_inside_and_outside_the_task_local,
+        sp276_the_client_prefix_reservation_is_unchanged,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -282,10 +282,12 @@ fn the_lease_is_the_longer_bound_plus_thirty_seconds() {
 
 #[test]
 fn replay_caps_and_lease_rules() {
-    the_owner_cap_defaults_to_a_quarter_of_the_host_cap_and_at_least_one();
-    the_owner_cap_is_off_for_zero_and_off();
-    a_bad_cap_refuses_boot_naming_its_variable();
-    the_lease_is_the_longer_bound_plus_thirty_seconds();
+    crate::tests::test_support::run_cases!(
+        the_owner_cap_defaults_to_a_quarter_of_the_host_cap_and_at_least_one,
+        the_owner_cap_is_off_for_zero_and_off,
+        a_bad_cap_refuses_boot_naming_its_variable,
+        the_lease_is_the_longer_bound_plus_thirty_seconds,
+    );
 }
 
 // ---- Mem ---------------------------------------------------------------------------------------

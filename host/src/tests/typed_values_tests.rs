@@ -557,40 +557,50 @@ fn value_in_parses_json_strictly() {
 
 #[test]
 fn jcs_canonicalization_vectors_key_order_and_escaping() {
-    jcs_appendix_b_number_vectors();
-    jcs_number_formatting_table();
-    jcs_rfc_section_3_2_2_example();
-    jcs_sorts_keys_by_utf16_code_units();
-    jcs_nested_sort_and_no_whitespace();
-    jcs_string_escaping();
-    canonical_json_is_total_over_out_of_range_integers();
+    crate::tests::test_support::run_cases!(
+        jcs_appendix_b_number_vectors,
+        jcs_number_formatting_table,
+        jcs_rfc_section_3_2_2_example,
+        jcs_sorts_keys_by_utf16_code_units,
+        jcs_nested_sort_and_no_whitespace,
+        jcs_string_escaping,
+        canonical_json_is_total_over_out_of_range_integers,
+    );
 }
 
 #[test]
 fn normalize_value_rules_and_depth_bound() {
-    normalize_folds_integral_doubles_and_negative_zero();
-    normalize_integer_boundary_is_2_pow_53_minus_1();
-    normalize_refuses_top_level_null_only();
-    normalize_value_bounds_depth_at_64();
+    crate::tests::test_support::run_cases!(
+        normalize_folds_integral_doubles_and_negative_zero,
+        normalize_integer_boundary_is_2_pow_53_minus_1,
+        normalize_refuses_top_level_null_only,
+        normalize_value_bounds_depth_at_64,
+    );
 }
 
 #[test]
 fn canonical_bytes_etag_compatibility() {
-    canonical_bytes_of_all_string_maps_are_unchanged();
-    canonical_bytes_distinguish_a_typed_value_from_its_string_and_follow_jcs_key_order();
+    crate::tests::test_support::run_cases!(
+        canonical_bytes_of_all_string_maps_are_unchanged,
+        canonical_bytes_distinguish_a_typed_value_from_its_string_and_follow_jcs_key_order,
+    );
 }
 
 #[test]
 fn page_token_v1_v2_and_ranks() {
-    a_v1_page_token_still_resumes_with_a_string_order_value();
-    a_new_page_token_is_version_2_and_round_trips_a_canonical_order_value();
-    page_tokens_round_trip_ranks_2_to_5_and_refuse_0_and_6();
+    crate::tests::test_support::run_cases!(
+        a_v1_page_token_still_resumes_with_a_string_order_value,
+        a_new_page_token_is_version_2_and_round_trips_a_canonical_order_value,
+        page_tokens_round_trip_ranks_2_to_5_and_refuse_0_and_6,
+    );
 }
 
 #[test]
 fn policy_fail_closed_and_wit_property_value_boundary() {
-    object_policy_from_attrs_denies_on_a_non_string_policy();
-    property_value_boundary_follows_d1();
-    a_non_string_default_is_admitted_and_normalized();
-    value_in_parses_json_strictly();
+    crate::tests::test_support::run_cases!(
+        object_policy_from_attrs_denies_on_a_non_string_policy,
+        property_value_boundary_follows_d1,
+        a_non_string_default_is_admitted_and_normalized,
+        value_in_parses_json_strictly,
+    );
 }

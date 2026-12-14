@@ -674,40 +674,48 @@ fn two_reload_askers_share_one_compile_through_the_ring() {
 
 #[test]
 fn artifact_accessor_hit_miss_boot_key_and_errors() {
-    a_hit_is_served_as_boot_key_bytes_without_a_compile();
-    the_boot_key_is_per_boot_and_fresh_random_bytes();
-    the_boot_key_type_is_wiped_on_drop();
-    a_miss_compiles_stores_under_the_cache_key_and_serves_boot_key_bytes();
-    a_missing_blob_is_missing_not_failed_and_compiles_nothing();
-    a_compile_that_produces_no_component_is_failed_with_the_lazy_failure_and_stores_nothing();
-    a_busy_compile_is_failed_busy_with_retry_after();
+    crate::tests::test_support::run_cases!(
+        a_hit_is_served_as_boot_key_bytes_without_a_compile,
+        the_boot_key_is_per_boot_and_fresh_random_bytes,
+        the_boot_key_type_is_wiped_on_drop,
+        a_miss_compiles_stores_under_the_cache_key_and_serves_boot_key_bytes,
+        a_missing_blob_is_missing_not_failed_and_compiles_nothing,
+        a_compile_that_produces_no_component_is_failed_with_the_lazy_failure_and_stores_nothing,
+        a_busy_compile_is_failed_busy_with_retry_after,
+    );
 }
 
 #[test]
 fn artifact_accessor_tampering_and_concurrency() {
-    a_tampered_entry_is_recompiled_by_the_parent_and_served();
-    a_tampered_entry_never_reaches_the_worker_even_resealed();
-    concurrent_asks_for_one_sha_compile_once();
-    a_reload_ask_takes_the_principals_ring_turn();
-    the_pinned_runner_is_served_from_the_memo();
+    crate::tests::test_support::run_cases!(
+        a_tampered_entry_is_recompiled_by_the_parent_and_served,
+        a_tampered_entry_never_reaches_the_worker_even_resealed,
+        concurrent_asks_for_one_sha_compile_once,
+        a_reload_ask_takes_the_principals_ring_turn,
+        the_pinned_runner_is_served_from_the_memo,
+    );
 }
 
 #[test]
 fn artifact_accessor_memo_bounds_and_validation() {
-    an_unpinned_sha_is_never_memoized();
-    a_memo_is_per_boot_key_so_a_new_server_serves_its_own_key();
-    a_tampered_entry_is_recompiled_on_a_reload_ask_too();
-    a_first_ask_does_not_wait_behind_another_principals_reload_turn();
-    the_memo_holds_a_bounded_number_of_runners();
-    a_malformed_sha_reads_nothing_and_compiles_nothing();
-    a_sha_pinned_after_the_server_is_built_is_memoized();
-    a_blob_whose_hash_differs_from_the_asked_sha_is_missing();
+    crate::tests::test_support::run_cases!(
+        an_unpinned_sha_is_never_memoized,
+        a_memo_is_per_boot_key_so_a_new_server_serves_its_own_key,
+        a_tampered_entry_is_recompiled_on_a_reload_ask_too,
+        a_first_ask_does_not_wait_behind_another_principals_reload_turn,
+        the_memo_holds_a_bounded_number_of_runners,
+        a_malformed_sha_reads_nothing_and_compiles_nothing,
+        a_sha_pinned_after_the_server_is_built_is_memoized,
+        a_blob_whose_hash_differs_from_the_asked_sha_is_missing,
+    );
 }
 
 #[test]
 fn artifact_accessor_herd_and_vanishing_entry() {
-    a_follower_gets_the_leaders_failure();
-    an_entry_that_keeps_vanishing_answers_busy_not_forever();
-    a_reload_herd_shares_one_compile_and_none_is_busy();
-    two_reload_askers_share_one_compile_through_the_ring();
+    crate::tests::test_support::run_cases!(
+        a_follower_gets_the_leaders_failure,
+        an_entry_that_keeps_vanishing_answers_busy_not_forever,
+        a_reload_herd_shares_one_compile_and_none_is_busy,
+        two_reload_askers_share_one_compile_through_the_ring,
+    );
 }

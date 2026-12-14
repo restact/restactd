@@ -1716,7 +1716,7 @@ mod tests {
     ///
     /// `media_type_matrix_blob_kinds`: No Content-Type: octet-stream blob, and the uri is the one passed in.
     ///
-    /// `media_type_matrix_blob_kinds`: A non-textual type is a blob even when its bytes happen to be valid UTF-8.
+    /// A non-textual type is a blob even when its bytes happen to be valid UTF-8.
     #[tokio::test]
     async fn media_type_matrix_and_failure_body_conversion() {
         let v25 = rmcp::model::ProtocolVersion::V_2025_11_25;
@@ -2173,7 +2173,7 @@ mod tests {
     /// `cross_origin_get_mcp_with_facet_off_is_404`: With the facet off `/mcp` is an ordinary path: a cross-origin GET is an absent route
     /// (404), not a guard refusal; an unsafe method keeps the every-route 403.
     ///
-    /// `mcp_admits_listed_host_and_listed_origin`: D4: a same-origin call used to be refused when a CORS list existed and omitted it.
+    /// `mcp_admits_listed_host_and_listed_origin`: D4: a same-origin call is admitted even when a CORS list exists and omits it.
     #[tokio::test]
     async fn mcp_host_and_origin_guards_facet_on_and_off() {
         use crate::tests::http_tests::{with_allowed_hosts, with_cors_origins};

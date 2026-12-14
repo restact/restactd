@@ -769,34 +769,42 @@ async fn vnd_a_accessor_plane_under_process_isolation() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn vnd_http_absent_auth_denial_and_async_in_process() {
-    vnd_h4_an_absent_route_answers_verb_not_deployed_for_every_caller().await;
-    vnd_h2_credential_refusals_do_not_depend_on_whether_a_verb_resolves().await;
-    vnd_h7_an_execute_denial_is_never_verb_not_deployed().await;
-    vnd_h10_a_verb_that_ran_never_passes_the_code_to_its_caller().await;
-    vnd_h11_an_async_invocation_of_an_absent_route_carries_the_code().await;
-    vnd_d4_the_answer_does_not_depend_on_the_object_or_who_may_read_it().await;
+    crate::tests::test_support::run_async_cases!(
+        vnd_h4_an_absent_route_answers_verb_not_deployed_for_every_caller,
+        vnd_h2_credential_refusals_do_not_depend_on_whether_a_verb_resolves,
+        vnd_h7_an_execute_denial_is_never_verb_not_deployed,
+        vnd_h10_a_verb_that_ran_never_passes_the_code_to_its_caller,
+        vnd_h11_an_async_invocation_of_an_absent_route_carries_the_code,
+        vnd_d4_the_answer_does_not_depend_on_the_object_or_who_may_read_it,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn vnd_http_absent_auth_async_and_accessor_under_process_isolation() {
-    vnd_h4_an_absent_route_answers_verb_not_deployed_under_process_isolation().await;
-    vnd_h2_credential_refusals_do_not_depend_on_whether_a_verb_resolves_under_process_isolation().await;
-    vnd_h10_a_verb_that_ran_never_passes_the_code_to_its_caller_under_process_isolation().await;
-    vnd_h11_an_async_invocation_of_an_absent_route_carries_the_code_under_process_isolation().await;
-    vnd_a_accessor_plane_under_process_isolation().await;
+    crate::tests::test_support::run_async_cases!(
+        vnd_h4_an_absent_route_answers_verb_not_deployed_under_process_isolation,
+        vnd_h2_credential_refusals_do_not_depend_on_whether_a_verb_resolves_under_process_isolation,
+        vnd_h10_a_verb_that_ran_never_passes_the_code_to_its_caller_under_process_isolation,
+        vnd_h11_an_async_invocation_of_an_absent_route_carries_the_code_under_process_isolation,
+        vnd_a_accessor_plane_under_process_isolation,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn vnd_composition_and_soh_in_process() {
-    vnd_c_composition_from_javascript().await;
-    vnd_c_composition_from_python().await;
-    vnd_soh_suffixed_code_is_replaced_at_the_frame_from_javascript().await;
-    vnd_soh_suffixed_code_is_replaced_at_the_frame_from_python().await;
-    vnd_a_accessor_plane().await;
+    crate::tests::test_support::run_async_cases!(
+        vnd_c_composition_from_javascript,
+        vnd_c_composition_from_python,
+        vnd_soh_suffixed_code_is_replaced_at_the_frame_from_javascript,
+        vnd_soh_suffixed_code_is_replaced_at_the_frame_from_python,
+        vnd_a_accessor_plane,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn vnd_composition_and_soh_under_process_isolation() {
-    vnd_c_composition_from_javascript_under_process_isolation().await;
-    vnd_soh_suffixed_code_is_replaced_at_the_frame_under_process_isolation().await;
+    crate::tests::test_support::run_async_cases!(
+        vnd_c_composition_from_javascript_under_process_isolation,
+        vnd_soh_suffixed_code_is_replaced_at_the_frame_under_process_isolation,
+    );
 }

@@ -964,20 +964,20 @@ mod tests {
     // ---- Policy.allows (canonical matchers) -------------------------------
     /// `policy_execute_matcher_list_is_or_and_empty_denies`: execute admits role:editor OR role:admin; write admits a group.
     ///
-    /// `policy_execute_matcher_list_is_or_and_empty_denies`: owner without the role is NOT admitted (the policy chose role-based execute)
+    /// owner without the role is NOT admitted (the policy chose role-based execute)
     ///
-    /// `policy_execute_matcher_list_is_or_and_empty_denies`: write:group:platform admits a caller carrying the group
+    /// write:group:platform admits a caller carrying the group
     ///
-    /// `policy_execute_matcher_list_is_or_and_empty_denies`: an empty list admits no one (default-deny)
+    /// an empty list admits no one (default-deny)
     ///
     /// `manage_action_is_implicit_owner_only_ignoring_write_grants`: ADR-0060 D3: `Manage` is NOT a stored matcher list — it is the implicit
     /// `[owner]` rule, so opening `write` to a grantee (even `public`) never
     /// admits them to `Manage`.
     ///
     /// `anonymous_owner_admits_anonymous_caller`: The open default: an "anonymous"-owned verb treats anonymous callers
-    /// as the owner (documented SEC-L4 behavior).
+    /// as the owner (documented behavior).
     ///
-    /// `anonymous_owner_admits_anonymous_caller`: a NAMED caller is not the "anonymous" owner
+    /// a NAMED caller is not the "anonymous" owner
     #[test]
     fn policy_allows_owner_execute_manage_and_anonymous_owner() {
         // Default policy: write=[owner], read/execute=public.
@@ -1071,15 +1071,15 @@ mod tests {
     /// `object_policy_default_reproduces_todays_behavior`: Default = public read, owner write, owner delete — so the object-level
     /// gate is transparent until someone sets a restrictive $policy.
     ///
-    /// `object_policy_default_reproduces_todays_behavior`: read: anyone (incl. anonymous)
+    /// read: anyone (incl. anonymous)
     ///
-    /// `object_policy_default_reproduces_todays_behavior`: write/delete: only the owner
+    /// write/delete: only the owner
     ///
     /// `object_policy_restrictive_read_and_role_write`: read:owner — owner sees it, others (incl. anon) do not
     ///
-    /// `object_policy_restrictive_read_and_role_write`: write:role:editor — admits any caller carrying the role
+    /// write:role:editor — admits any caller carrying the role
     ///
-    /// `object_policy_restrictive_read_and_role_write`: delete:public — anyone may delete
+    /// delete:public — anyone may delete
     #[test]
     fn prop_acl_and_object_policy_rules() {
         let alice = principal(Some("alice"), &[], &[], &[]);
@@ -1179,11 +1179,11 @@ mod tests {
 
     /// `object_binding_parse_defaults_to_implicit_and_round_trips`: The two recognized tokens.
     ///
-    /// `object_binding_parse_defaults_to_implicit_and_round_trips`: `auto-create` is not a mode: it parses as any other unrecognized value.
+    /// `auto-create` is not a mode: it parses as any other unrecognized value.
     ///
-    /// `object_binding_parse_defaults_to_implicit_and_round_trips`: Surrounding whitespace is tolerated.
+    /// Surrounding whitespace is tolerated.
     ///
-    /// `object_binding_parse_defaults_to_implicit_and_round_trips`: Unset, empty, or unrecognized → the backward-compatible default.
+    /// Unset, empty, or unrecognized → the backward-compatible default.
     #[test]
     fn object_binding_and_auth_configured_resolution() {
         use BindingReason::*;

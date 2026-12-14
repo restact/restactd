@@ -500,7 +500,7 @@ async fn a_name_outside_the_ceiling_or_on_the_deny_is_refused_in_the_same_words(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_other_parameters_true_sixteen_outside_cases() {
+async fn the_other_parameters_true_sixteen_cases() {
     crate::tests::test_support::run_async_cases!(
         the_other_parameters_without_http_true_are_refused,
         http_takes_only_true_or_false,

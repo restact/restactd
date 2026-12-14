@@ -391,13 +391,15 @@ async fn a_trusted_header_principal_lists_its_own_verbs() {
 
 #[tokio::test]
 async fn check1_discovery_principal_filtering_and_auth() {
-    discovery_lists_each_principal_only_what_it_may_read_or_invoke().await;
-    discovery_service_object_is_identical_across_principals().await;
-    discovery_readers_matcher_follows_the_object_acl_per_request().await;
-    discovery_and_openapi_refuse_a_bad_credential_with_401().await;
-    a_sub_token_lists_no_verbs_but_keeps_the_service_object().await;
-    an_anonymous_open_host_lists_everything().await;
-    a_trusted_header_principal_lists_its_own_verbs().await;
+    crate::tests::test_support::run_async_cases!(
+        discovery_lists_each_principal_only_what_it_may_read_or_invoke,
+        discovery_service_object_is_identical_across_principals,
+        discovery_readers_matcher_follows_the_object_acl_per_request,
+        discovery_and_openapi_refuse_a_bad_credential_with_401,
+        a_sub_token_lists_no_verbs_but_keeps_the_service_object,
+        an_anonymous_open_host_lists_everything,
+        a_trusted_header_principal_lists_its_own_verbs,
+    );
 }
 
 /// `/openapi.json` documents the verbs the caller's discovery lists, and only those.
@@ -531,11 +533,13 @@ async fn vary_names_a_separate_oidc_header() {
 
 #[tokio::test]
 async fn check2_and_3_openapi_etag_vary_and_oidc() {
-    openapi_paths_match_the_callers_discovery_routes().await;
-    openapi_etag_is_per_view().await;
-    responses_vary_on_the_identity_headers_and_are_private_for_a_caller().await;
-    an_invalid_oidc_token_is_refused_on_discovery_and_openapi().await;
-    vary_names_a_separate_oidc_header().await;
+    crate::tests::test_support::run_async_cases!(
+        openapi_paths_match_the_callers_discovery_routes,
+        openapi_etag_is_per_view,
+        responses_vary_on_the_identity_headers_and_are_private_for_a_caller,
+        an_invalid_oidc_token_is_refused_on_discovery_and_openapi,
+        vary_names_a_separate_oidc_header,
+    );
 }
 
 fn base_doc() -> Value {
@@ -629,9 +633,11 @@ async fn a_listed_verbs_edge_to_a_hidden_verb_stays_visible() {
 
 #[tokio::test]
 async fn check4_to_6_base_merge_facet_and_edges() {
-    base_merge_treats_a_hidden_verb_as_not_deployed().await;
-    facet_list_verbs_is_the_callers_inventory().await;
-    a_listed_verbs_edge_to_a_hidden_verb_stays_visible().await;
+    crate::tests::test_support::run_async_cases!(
+        base_merge_treats_a_hidden_verb_as_not_deployed,
+        facet_list_verbs_is_the_callers_inventory,
+        a_listed_verbs_edge_to_a_hidden_verb_stays_visible,
+    );
 }
 
 /// Hiding a verb from the list never turns its refusal into an absence.
@@ -721,11 +727,13 @@ async fn the_process_executor_descriptors_carry_the_parents_policy() {
 
 #[tokio::test]
 async fn check8_to_9_invocation_shadowing_pausing_and_isolation() {
-    invoking_a_hidden_verb_is_refused_never_answered_as_absent().await;
-    a_composed_call_to_a_hidden_verb_is_a_refusal_not_an_absence().await;
-    a_shadowed_native_and_its_upload_list_as_one_entry().await;
-    a_paused_hook_lists_like_an_unpaused_one().await;
-    the_process_executor_descriptors_carry_the_parents_policy().await;
+    crate::tests::test_support::run_async_cases!(
+        invoking_a_hidden_verb_is_refused_never_answered_as_absent,
+        a_composed_call_to_a_hidden_verb_is_a_refusal_not_an_absence,
+        a_shadowed_native_and_its_upload_list_as_one_entry,
+        a_paused_hook_lists_like_an_unpaused_one,
+        the_process_executor_descriptors_carry_the_parents_policy,
+    );
 }
 
 /// A delegated token lists exactly what its grant's subject lists (ADR-0139 D1), read-only or
@@ -780,8 +788,10 @@ async fn an_operator_who_is_not_the_owner_does_not_list_an_owner_only_verb() {
 
 #[tokio::test]
 async fn delegated_tokens_and_operators_visibility() {
-    a_delegated_token_lists_what_its_subject_lists().await;
-    an_operator_who_is_not_the_owner_does_not_list_an_owner_only_verb().await;
+    crate::tests::test_support::run_async_cases!(
+        a_delegated_token_lists_what_its_subject_lists,
+        an_operator_who_is_not_the_owner_does_not_list_an_owner_only_verb,
+    );
 }
 
 const OWNED_TOKEN: &str = "verb-owned-by-caller";
@@ -1139,29 +1149,35 @@ fn the_schema_declares_the_entry_the_document_and_the_token() {
 
 #[tokio::test]
 async fn ownership_marker_features_and_principals() {
-    the_owned_by_caller_token_is_advertised_to_every_caller().await;
-    the_idempotency_key_token_is_advertised_to_every_caller().await;
-    owner_is_true_and_every_other_principal_is_false().await;
-    an_operator_does_not_own_what_it_did_not_deploy().await;
-    anonymous_is_never_an_owner_even_on_an_open_host().await;
+    crate::tests::test_support::run_async_cases!(
+        the_owned_by_caller_token_is_advertised_to_every_caller,
+        the_idempotency_key_token_is_advertised_to_every_caller,
+        owner_is_true_and_every_other_principal_is_false,
+        an_operator_does_not_own_what_it_did_not_deploy,
+        anonymous_is_never_an_owner_even_on_an_open_host,
+    );
 }
 
 #[tokio::test]
 async fn ownership_marker_delegation_shadows_and_surfaces() {
-    a_delegated_token_reports_the_grants_subject().await;
-    a_shadow_and_its_template_each_carry_their_owners_bit().await;
-    a_route_holding_a_native_and_a_stored_upload_lists_once_as_the_native().await;
-    every_definition_a_caller_may_run_is_listed_with_a_marker().await;
-    meta_openapi_and_object_representations_never_carry_the_marker().await;
-    facet_list_verbs_carries_the_marker_like_discovery().await;
+    crate::tests::test_support::run_async_cases!(
+        a_delegated_token_reports_the_grants_subject,
+        a_shadow_and_its_template_each_carry_their_owners_bit,
+        a_route_holding_a_native_and_a_stored_upload_lists_once_as_the_native,
+        every_definition_a_caller_may_run_is_listed_with_a_marker,
+        meta_openapi_and_object_representations_never_carry_the_marker,
+        facet_list_verbs_carries_the_marker_like_discovery,
+    );
 }
 
 #[tokio::test]
 async fn ownership_marker_operator_reown_restart_and_privacy() {
-    an_operators_own_verb_is_true_only_for_that_operator().await;
-    the_bit_follows_a_reown().await;
-    a_restart_keeps_the_bit().await;
-    the_marker_names_no_principal().await;
+    crate::tests::test_support::run_async_cases!(
+        an_operators_own_verb_is_true_only_for_that_operator,
+        the_bit_follows_a_reown,
+        a_restart_keeps_the_bit,
+        the_marker_names_no_principal,
+    );
 }
 //
 // The marker is true only when the caller owns the definition AND the latest write that changed its
@@ -1593,14 +1609,18 @@ async fn a_script_verbs_writers_follow_the_same_rule() {
 
 #[tokio::test]
 async fn writer_attribution_stores_restart_legacy_and_faults() {
-    the_writer_records_hold_on_every_store().await;
-    a_restart_keeps_the_writer_records().await;
-    a_record_with_no_declarations_or_props_writer_reads_false().await;
-    a_failed_record_read_is_never_a_creating_write().await;
+    crate::tests::test_support::run_async_cases!(
+        the_writer_records_hold_on_every_store,
+        a_restart_keeps_the_writer_records,
+        a_record_with_no_declarations_or_props_writer_reads_false,
+        a_failed_record_read_is_never_a_creating_write,
+    );
 }
 
 #[tokio::test]
 async fn writer_attribution_delegated_and_script_verbs() {
-    a_delegated_write_is_the_grants_subjects().await;
-    a_script_verbs_writers_follow_the_same_rule().await;
+    crate::tests::test_support::run_async_cases!(
+        a_delegated_write_is_the_grants_subjects,
+        a_script_verbs_writers_follow_the_same_rule,
+    );
 }

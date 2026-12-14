@@ -1362,7 +1362,7 @@ async fn assert_verb_not_deployed(st: &Arc<AppState>, route: &str) {
 }
 
 #[tokio::test]
-async fn calls_entry_bound_is_cases() {
+async fn calls_entry_bound_cases() {
     /// #917: each declared `calls` entry is bounded by `max_route_bytes` (UTF-8 bytes, as
     /// decoded), refused 400 invalid-input, never truncated, before any side effect.
     async fn calls_entry_bound_is_max_route_bytes() {
@@ -1896,7 +1896,7 @@ fn component_with_no_imports() -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn bound_verb_ancestor_and_cases() {
+async fn bound_verb_ancestor_cases() {
     async fn bound_verb_ancestor_and_unbound_resolution() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = fresh_state();
@@ -2517,7 +2517,7 @@ async fn management_props_cases() {
 }
 
 #[tokio::test]
-async fn data_plane_refuses_an_cases() {
+async fn data_plane_refuses_cases() {
     /// A double of magnitude >= 2^53 is refused as a VALUE (so `1e21` too), not only as a literal.
     async fn data_plane_refuses_an_integral_double_past_the_safe_range() {
         let st = auth_state();
@@ -3553,28 +3553,22 @@ async fn discovery_advertises_verb_history_cases() {
 
 #[tokio::test]
 async fn rollback_object_binding_ownership_cases() {
-    /// D4/object-binding — **AMENDMENT (2026-08-12): superseded.** Before the
-    /// amendment, this test asserted bob's rollback here was `FORBIDDEN` — the
-    /// coupled-mode object gate's ancestor-ownership requirement blocked ANY
-    /// non-owner rollback regardless of a registration `write` grant. The
-    /// downstream owner ruled that finding a defect (
-    /// live-confirmed three independent ways at pin `3b2f222`): it broke the
-    /// granted-maintainer story ADR-0089 D5's write-gating implies, and left no
+    /// D4/object-binding: a non-owner holding a registration `write` grant may roll back. The
+    /// coupled-mode object gate's ancestor-ownership requirement would otherwise block ANY
+    /// non-owner rollback regardless of that grant (confirmed live three independent ways): that would
+    /// break the granted-maintainer story ADR-0089 D5's write-gating implies, and leave no
     /// human remediation path for agent-deployed verbs. The fix exempts
     /// `rollback` from the object gate's ancestor-OWNERSHIP branch specifically
     /// (rollback can only rebind to a hash triple already recorded in the
     /// route's own history, named by an unforgeable expected-echo — it can never
     /// introduce code the caller doesn't already have a write grant for, so the
     /// object gate's reason for existing, stopping the introduction of new code
-    /// onto an object the caller doesn't own, doesn't apply to it). This test is
-    /// RENAMED (was `rollback_is_gated_by_object_binding_independent_of_verb_policy`)
-    /// and its assertion FLIPPED to pin the new, correct behavior, rather than
-    /// silently deleting the old one — see the ADR-0089 amendment section for the
-    /// full rationale. What remains true about `is_verb_mutation` membership is
-    /// pinned separately, not here:
+    /// onto an object the caller doesn't own, doesn't apply to it). See the ADR-0089
+    /// amendment section for the full rationale. What remains true about
+    /// `is_verb_mutation` membership is pinned separately, not here:
     /// `object_binding_gate_ancestor_ownership_exemption_is_scoped_to_rollback`
     /// (below) exercises the gate function directly to show the exemption is
-    /// narrow — the existence check and the wildcard-rooted (SEC-1) refusal are
+    /// narrow — the existence check and the wildcard-rooted refusal are
     /// both UNCHANGED for rollback, and a non-exempt caller (a real deploy) is
     /// still refused exactly as before.
     async fn rollback_object_binding_ownership_exempt_for_write_grantee() {
@@ -3616,7 +3610,7 @@ async fn rollback_object_binding_ownership_cases() {
     /// The exemption above (ADR-0089 rollback exemption) is scoped to exactly
     /// ONE branch of `object_binding_gate` — the ancestor-OWNERSHIP mismatch.
     /// Every other branch is unaffected for rollback: the Strict-mode
-    /// missing-ancestor refusal and the wildcard-rooted (SEC-1) refusal both
+    /// missing-ancestor refusal and the wildcard-rooted refusal both
     /// still fire, and the non-exempt (real deploy/property-write) path is
     /// completely untouched. Exercised against `object_binding_gate` directly
     /// rather than through HTTP: a verb can't actually END UP wildcard-rooted or
@@ -3770,7 +3764,7 @@ async fn rollback_object_binding_ownership_cases() {
 }
 
 #[tokio::test]
-async fn rollback_target_naming_a_cases() {
+async fn rollback_target_naming_cases() {
     /// D7 / PR #71 review item 5 — a history entry naming a blob the store no
     /// longer has (the EXPECTED state after `/admin/reset` or a partial
     /// checkpoint-restore, not a server malfunction) must refuse `409 conflict`
@@ -4152,7 +4146,7 @@ async fn rollback_runs_as_owner_cases() {
     );
 }
 #[tokio::test]
-async fn hook_redeploy_owner_only_cases() {
+async fn hook_redeploy_owner_cases() {
     async fn hook_redeploy_owner_only_mem() {
         hook_redeploy_denied_to_write_grantee(auth_state(), "mem").await;
 }
@@ -4432,7 +4426,7 @@ fn auth_state_bound(binding: crate::policy::ObjectBinding) -> Arc<AppState> {
 }
 
 #[tokio::test]
-async fn implicit_binding_does_not_cases() {
+async fn implicit_binding_cases() {
     /// The residual, pinned as behavior — NOT an endorsement. Under `implicit` (the
     /// default), verbs and object data are independent planes: object ownership is
     /// not consulted at deploy, so bob may define a FRESH key under alice's object
@@ -4509,7 +4503,7 @@ async fn implicit_binding_does_not_cases() {
     /// `ws/{id}/pages/{id}/blocks/{id}:cellView`) is authorized against the
     /// collection root `ws` — deployable by the operator who owns `ws`, refused for
     /// everyone else. Only a LEADING wildcard (`{id}:v`) has no concrete ancestor
-    /// and is refused outright (SEC-1).
+    /// and is refused outright.
     async fn strict_binding_gates_wildcard_routes_on_their_concrete_ancestor() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         // `seed` is the host operator: a root-scope verb is operator-only on an auth host.
@@ -4633,7 +4627,7 @@ async fn implicit_binding_does_not_cases() {
 }
 
 #[tokio::test]
-async fn coupled_binding_ownership_is_cases() {
+async fn coupled_binding_ownership_cases() {
     /// Compatibility: on an ANONYMOUS-OPEN host the coupled gate is transparent for
     /// ownership (every caller is `anonymous`, so every object matches), leaving only
     /// strict's existence requirement — the pre-existing ADR-0030 behavior. Nothing
@@ -4934,7 +4928,7 @@ async fn sse_replay_cases() {
         let live = read_until(&mut stream, "event: onChange").await;
         assert!(live.contains("event: onChange"), "control: the stream delivers live events: {live:?}");
 }
-    /// restact#983 (round 2): a cursor INSIDE the deleted incarnation (alice's first `onChange`) still yields
+    /// restact#983: a cursor INSIDE the deleted incarnation (alice's first `onChange`) still yields
     /// nothing of alice and no `onDelete`; mallory sees her own `onCreate`.
     async fn sse_replay_with_a_cursor_inside_the_old_incarnation_shows_nothing_of_it() {
         let st = auth_state_shared_bus();
@@ -4964,7 +4958,7 @@ async fn sse_replay_cases() {
             assert!(!text.contains(bad), "a cursor inside the old incarnation replayed {bad:?}: {text:?}");
         }
 }
-    /// restact#983 (round 2): when the replay holds a boundary, every event the ring evicted predates it, so the
+    /// restact#983: when the replay holds a boundary, every event the ring evicted predates it, so the
     /// stream sends no `gap` frame. The control topic (same eviction, no boundary) still gets one, so the setup
     /// provably evicts.
     async fn sse_replay_sends_no_gap_frame_when_the_replay_holds_a_boundary() {
@@ -5015,7 +5009,7 @@ async fn sse_replay_cases() {
 }
 
 #[tokio::test]
-async fn sse_gap_excludes_the_cases() {
+async fn sse_gap_excludes_cases() {
     /// restact#1020 / ADR-0156 D2: alice's events, her delete, mallory's BINARY re-create (which publishes its own
     /// `onCreate`), then enough of mallory's events to evict the old incarnation, the `onDelete` and that `onCreate`,
     /// so no boundary is left in the replay to suppress the gap. Resuming with alice's cursor, the `gap`
@@ -5694,7 +5688,7 @@ async fn non_opted_in_subscriber_cases() {
 }
 
 #[tokio::test]
-async fn async_operation_lifecycle_and_cases() {
+async fn async_operation_lifecycle_cases() {
     async fn async_operation_lifecycle_and_cancel() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = fresh_state();
@@ -6205,7 +6199,7 @@ async fn prop_matcher_per_instance_cases() {
 // ---- Prefix-inherited object policy over HTTP (ADR-0062) -------------------
 
 #[tokio::test]
-async fn policy_inheritance_discovery_and_cases() {
+async fn policy_inheritance_discovery_cases() {
     async fn policy_inheritance_discovery_and_meta_source_gated_by_flag() {
         // Flag OFF: the `object-policy-inheritance` feature token is absent and
         // `?meta=policy` carries no `source` field (byte-identical to pre-ADR-0062).
@@ -6641,7 +6635,7 @@ async fn governed_creation_cases() {
 }
 
 #[tokio::test]
-async fn adr64_manage_gates_the_cases() {
+async fn adr64_manage_gates_cases() {
     /// ADR-0064 (amends ADR-0062): rewriting/re-marking/un-marking/clearing a
     /// governing ANCHOR's own `$policy` is a MANAGE act requiring the anchor's own
     /// owner, not mere `write`-list membership — closing the seizure hole where a
@@ -6959,7 +6953,7 @@ async fn prefix_paths(st: &Arc<AppState>, query: &str) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn listing_malformed_filter_is_cases() {
+async fn listing_malformed_filter_cases() {
     async fn listing_malformed_filter_is_checked_before_the_token() {
         let st = sealed_listing_fixture().await;
         let (s, b) = get(&st, "/v1?filter=oops&pageToken=garbage").await;
@@ -7094,7 +7088,7 @@ async fn listing_prefix_cases() {
 }
 
 #[tokio::test]
-async fn listing_prefix_cases_2() {
+async fn listing_prefix_is_not_normalised_cases() {
     async fn listing_prefix_is_not_normalised() {
         let st = fresh_state();
         for p in ["%C3%A9/1", "e%CC%81/1"] {
@@ -7143,7 +7137,7 @@ async fn listing_prefix_cases_2() {
 }
 
 #[tokio::test]
-async fn listing_prefix_cases_3() {
+async fn listing_prefix_pages_every_row_once_cases() {
     async fn listing_prefix_pages_every_row_once() {
         let st = prefix_fixture().await;
         let mut got = Vec::new();
@@ -7288,7 +7282,7 @@ async fn assert_page_token_key_unreachable(store: Arc<dyn crate::store::Store>) 
 }
 
 #[tokio::test]
-async fn page_token_key_is_unreachable_on_cases() {
+async fn page_token_key_is_unreachable_cases() {
     async fn page_token_key_is_unreachable_on_a_mem_host() {
         let store = Arc::new(MemStore::new());
         assert_page_token_key_unreachable(store.clone()).await;
@@ -7306,7 +7300,7 @@ async fn page_token_key_is_unreachable_on_cases() {
 }
 
 #[test]
-fn object_paths_filters_to_cases() {
+fn object_paths_filters_cases() {
     fn object_paths_filters_to_addressable() {
         use crate::store::Store;
         // object_paths drops the `@` namespace and empty-segment paths but keeps an
@@ -8307,6 +8301,9 @@ async fn custom_routes_map_results_cases() {
         let (s, _) = one(app.clone(), "/probe/propfind").await;
         assert_eq!(s, StatusCode::NOT_FOUND, "the skipped PROPFIND route was never mounted");
 }
+    // ADR-0194 (supersedes ADR-0106): an embedder owns `GET /` and every path outside the protocol's prefixes; the
+    // 404 and the 405 beside it.
+
     /// With no embedder `/`, `POST /` is 404 (nothing matches, so there is no 405 to give). With an embedder's
     /// `GET /`, `POST /` is 405, like any other custom route.
     async fn adr0194_post_slash_is_404_without_an_embedder_and_405_with_one() {
@@ -8387,7 +8384,7 @@ fn native_action_writes_object_cases() {
 }
 
 #[tokio::test]
-async fn binary_get_hardens_against_cases() {
+async fn binary_get_hardens_cases() {
     async fn binary_get_hardens_against_stored_xss() {
         // Review Sec-H1 (stored XSS): a blob's bytes + Content-Type are CALLER-controlled and
         // served on the host's own origin. A served HTML/SVG blob must carry the restrictive
@@ -8490,7 +8487,7 @@ async fn binary_get_hardens_against_cases() {
     /// C2 — function purity. A `function` (GET) verb must not mutate observable state
     /// M11 — a function's call-graph edges are rendered `function`-kind in discovery,
     /// even to a not-yet-deployed callee (C2 guarantees a function only calls functions,
-    /// so the old default-`action` synthesis would have produced a schema-invalid
+    /// so a default-`action` synthesis would produce a schema-invalid
     /// descriptor).
     async fn function_call_graph_edges_are_function_kind() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
@@ -8883,7 +8880,7 @@ async fn deploy_rejects_invalid_verb_cases() {
 }
 
 #[tokio::test]
-async fn object_property_acl_and_cases() {
+async fn object_property_acl_cases() {
     async fn object_property_acl_and_final() {
         let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
         let st = fresh_state();
@@ -9656,7 +9653,7 @@ async fn discovery_advertises_set_list_cases() {
 }
 
 #[tokio::test]
-async fn lifecycle_hook_onchange_after_cases() {
+async fn lifecycle_hook_onchange_cases() {
     async fn lifecycle_hook_onchange_after_nonput_creation() {
         // ADR-0035/0039: `was_created` is "no stored data before THIS write", decided
         // under the object lock — independent of HOW the object first appeared. Hooks
@@ -9931,7 +9928,7 @@ fn assert_no_host_paths(detail: &str, ctx: &str) {
 }
 
 #[tokio::test]
-async fn put_code_preconditions_and_cases() {
+async fn put_code_preconditions_cases() {
     async fn put_code_preconditions_and_validation() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = fresh_state();
@@ -11081,7 +11078,7 @@ fn js_llm_state(port: u16) -> Option<Arc<AppState>> {
 }
 
 #[tokio::test]
-async fn deploy_201_imports_of_cases() {
+async fn deploy_201_imports_cases() {
     /// A wasm component's 201 `imports` are its manifest, unchanged by the source rule:
     /// a component importing compose and deployed `compose=deny` still lists compose.
     async fn deploy_201_imports_of_a_wasm_component_are_unchanged() {
@@ -11296,7 +11293,7 @@ async fn deploy_201_imports_of_cases() {
     /// with the grant explicitly withheld (`&llm=deny`), refuses `forbidden`
     /// before ever reaching the stub.
     ///
-    /// Fix round 1 (I-6): the guest script passes ALL SIX `completion-request`
+    /// the guest script passes ALL SIX `completion-request`
     /// members (`connector`, `messages`, and — new here — `system`, `model`
     /// (an EXPLICIT non-default value), `maxOutputTokens`, `temperature`), and
     /// the assertions below inspect the stub's RECEIVED wire body for each of
@@ -11422,7 +11419,7 @@ async fn deploy_201_imports_of_cases() {
     /// wasm-component six-cell test's two refusing cells in EFFECT (403, before
     /// any dispatch), at the only layer that actually guards a source verb (see
     /// this section's own header comment for why there is no deploy-time 400
-    /// here). Fix round 1 (I-1): the observed code is `forbidden-side-effect`
+    /// here). The observed code is `forbidden-side-effect`
     /// (ADR-0095 D4.1, unconditional for a `function` frame) — `llm_refusal`'s
     /// purity arm is checked AHEAD of the grant, so this fires regardless of
     /// what `effective_llm_grant` decided, not the generic `forbidden` an
@@ -11498,7 +11495,7 @@ async fn deploy_201_imports_of_cases() {
 }
 
 #[tokio::test]
-async fn js_action_verb_over_cases() {
+async fn js_action_verb_cases() {
     /// (d) A D3 cap — `messages` over the 64-message ceiling — refused from a
     /// real guest with its D8 code, before any send.
     async fn js_action_verb_over_the_message_cap_is_refused_before_any_send() {
@@ -11534,7 +11531,7 @@ async fn js_action_verb_over_cases() {
             stub.requests()
         );
 }
-    /// (d), the admitted counterpart (fix round 1/m-3): `llm.rs`'s OWN symbolic
+    /// (d), the admitted counterpart: `llm.rs`'s OWN symbolic
     /// unit test (`message_count_at_the_cap_is_admitted_one_over_is_refused`)
     /// already pins BOTH sides of the D3 boundary — exactly `MAX_MESSAGES` is
     /// admitted, one over refuses — but it is written symbolically over the
@@ -11745,18 +11742,13 @@ async fn js_composed_llm_call_cases() {
         );
 }
     /// (e) presence tracks the RUNNER a verb is bound to, never a per-script
-    /// declaration — proven two ways after fix round 1 (I-7):
+    /// declaration — proven two ways:
     ///
-    /// Fix round 1 dropped the ORIGINAL version of this test, which compared the
-    /// current `js_runner.wasm` against `js_runner.pre-t73.wasm`, a sibling
-    /// snapshot the original author took by hand and never committed
-    /// (gitignored under `**/target`). Every OTHER clone — and this worktree
-    /// after any `cargo clean` of the examples target — hit a silent
-    /// `if !pre.exists() { skip }` and reported green with no artifact to
-    /// compare against at all. Chose the "replace with a static assertion"
-    /// branch of the I-7 ruling, not "drop": the claim ("presence tracks the
-    /// runner, not the script") is worth pinning, just not against an
-    /// unreproducible binary.
+    /// A comparison of the current `js_runner.wasm` against a hand-made snapshot of an
+    /// earlier runner (never committed, gitignored under `**/target`) would hit a silent
+    /// `if !pre.exists() { skip }` on every other clone and report green with no artifact
+    /// to compare against at all. The claim ("presence tracks the runner, not the script")
+    /// is worth pinning, just not against an unreproducible binary.
     ///
     /// [`pre_bump_world_declaration_lacked_the_llm_import`] below pins the
     /// STATIC half against real commit history (reproducible on any full
@@ -13088,7 +13080,7 @@ fn oidc_jwks_url_scheme_gate_cases() {
         assert!(!ok("ftp://idp.example/jwks")); // non-http(s) scheme → refused
         assert!(!ok("not a url at all")); // unparseable → refused
 }
-    /// F1: verdicts that FLIP from the old hand-scan (refused) to the ruled
+    /// F1: verdicts that FLIP from a literal hand-scan (refused) to the ruled
     /// `url::Url::parse`-based fix (accepted). The `url` crate normalizes each of
     /// these alternate loopback encodings to a genuine loopback `Ipv4`/`Ipv6`
     /// host — confirmed directly against `url::Url::parse` in a scratch binary —
@@ -13121,11 +13113,11 @@ fn oidc_jwks_url_scheme_gate_cases() {
 }
 
 #[test]
-fn oidc_jwks_url_scheme_gate_cases_2() {
+fn oidc_jwks_url_scheme_gate_trailing_cases() {
     /// F1: a trailing-dot FQDN (`localhost.`) is a DIFFERENT domain string from
     /// `localhost` under `url::Url::parse` (`Domain("localhost.")`, not
     /// `Domain("localhost")`) — so the ruled fix's literal-string comparison
-    /// refuses it, same verdict as the old hand-scan (which also never matched
+    /// refuses it, same verdict as a literal hand-scan (which also never matched
     /// "localhost." against its "localhost" literal). Not a flip: many resolvers
     /// treat a trailing dot as an alias for the same name, but this decision is
     /// made from the parsed host string alone, never DNS, so no inference is
@@ -13135,15 +13127,13 @@ fn oidc_jwks_url_scheme_gate_cases_2() {
 
         assert!(!ok("http://localhost./jwks"));
 }
-    /// F1 review I-1 (Important): the refuse direction of the typed `Ipv4`/
-    /// `Ipv6` arms was UNPINNED -- mutation M5 (replacing both match arms with
-    /// `=> true`, accepting plaintext `http://` to ANY IP literal, e.g. a
-    /// remote `http://203.0.113.9/jwks`) survived every OIDC/JWKS test in the
-    /// suite. The old hand-scan's literal `matches!(host, "127.0.0.1" |
-    /// "localhost" | "::1")` was immune to this class by construction (a typo'd
+    /// The refuse direction of the typed `Ipv4`/`Ipv6` arms must be pinned: replacing both
+    /// match arms with `=> true` would accept plaintext `http://` to ANY IP literal, e.g. a
+    /// remote `http://203.0.113.9/jwks`. A literal `matches!(host, "127.0.0.1" |
+    /// "localhost" | "::1")` is immune to this class by construction (a typo'd
     /// `=> true` there would still only match the three literal strings); the
-    /// new `is_loopback()` predicate is one edit away from a remote-plaintext
-    /// accept, and nothing was RED for it. These pin the refusal explicitly.
+    /// `is_loopback()` predicate is one edit away from a remote-plaintext
+    /// accept. These pin the refusal explicitly.
     fn oidc_jwks_url_scheme_gate_remote_ip_literals_refused() {
         use crate::jwks_url_is_secure as ok;
 
@@ -13177,9 +13167,9 @@ fn oidc_jwks_url_scheme_gate_cases_2() {
         // never lets a remote host through).
         assert!(!ok("http://[::ffff:127.0.0.1]/jwks"));
 }
-    /// F1 review m-1 (Minor): the accept->refuse flip (an `https://`-prefixed
+    /// The accept->refuse flip (an `https://`-prefixed
     /// URL that fails `url::Url::parse` outright, e.g. a raw unencoded `#`/`?`/
-    /// `/` inside userinfo) was previously pinned ONLY by three slow
+    /// `/` inside userinfo) is also pinned by three slow
     /// integration tests in adr0100_b6_sec_log_hygiene.rs (each waits on a real
     /// subprocess boot, ~10s apiece). These fast `--lib` pins cover the same
     /// class directly against `jwks_url_is_secure`, so the flip is caught in
@@ -13217,7 +13207,7 @@ const ID_CLAIMS: &str = r#"{"sub":"alice","exp":9999999999,"roles":["editor","ad
 const ID_CLAIMS_CONSENT: &str = r#"{"sub":"alice","exp":9999999999,"roles":["editor","admin"],"scope":"read write identity:disclose","groups":["builders","mods"],"dept":"eng"}"#;
 
 #[tokio::test]
-async fn fixed_routes_options_and_cases() {
+async fn fixed_routes_options_cases() {
     /// On these fixed routes OPTIONS and the method-mismatch 405 share one `Allow` string, the 405
     /// is a `method-not-allowed` problem, and a method answers 405 iff OPTIONS omits it (restact#1173).
     async fn fixed_routes_options_and_405_agree() {
@@ -13446,9 +13436,9 @@ async fn fixed_routes_options_and_cases() {
             ifaces.iter().any(|i| i == "rest-act:plugin/identity"),
             "manifest: {ifaces:?}"
         );
-// ADR-0173 D6/D7: the new WIT functions link in every tier. `subject-kind` answers `pairwise` and
-// `set-subject` and `set-subject-at` store alice's real subject.
 }
+    /// ADR-0173 D6/D7: the new WIT functions link in every tier. `subject-kind` answers `pairwise` and
+    /// `set-subject` and `set-subject-at` store alice's real subject.
     async fn subject_functions_link_wasm_tier() {
         let ident = require!(read_artifact(IDENT), "identity-probe.wasm");
         let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
@@ -14485,7 +14475,7 @@ async fn invoker_hook_per_frame_cases() {
 // `js_atomic_state()` test seam can override. Mutating `RESTACT_CONSISTENCY`
 // process-wide would race every other parallel `#[tokio::test]` in this crate
 // (the same reason `set_atomic_invocation`/`set_hooks_enabled` exist as
-// seams in the first place). Covered instead by `scripts/atomic-test.sh`,
+// seams in the first place). Covered instead by `scripts/cas-test.sh`,
 // which starts its own subprocess per consistency level.
 
 #[tokio::test]
@@ -14805,7 +14795,7 @@ async fn object_binding_cases() {
 }
 
 #[tokio::test]
-async fn object_binding_cases_2() {
+async fn object_binding_delete_owner_enforced_cases() {
     async fn object_binding_delete_owner_enforced_under_auth() {
         // Under auth, only the object's owner may delete it (mirrors the PUT ownership
         // rule). Uses the data plane's first-writer-owns semantics — no verb needed.
@@ -15186,7 +15176,7 @@ async fn assert_reset_refused_unchanged(st: &Arc<AppState>) -> String {
 }
 
 #[tokio::test]
-async fn admin_reset_cases_2() {
+async fn admin_reset_forgets_idempotency_replays_cases() {
     async fn admin_reset_forgets_idempotency_replays() {
         // A cached Idempotency-Key result must not replay across a reset — the key
         // belongs to the pre-reset world.
@@ -15878,7 +15868,7 @@ const WHERE_JS: &str = r#"function invoke(i){ return JSON.stringify({p: obj.path
 /// `self_path_under_accessor_dispatch_and_a_lifecycle_hook`: Two invocation paths a caller never names a verb on. Both build a CONCRETE
 /// route, so both see a concrete self path.
 #[tokio::test]
-async fn authenticated_async_flow_is_cases() {
+async fn authenticated_async_flow_cases() {
     async fn authenticated_async_flow_is_unchanged_by_the_anonymous_rules() {
         // #980 rule 5: alice starts, polls, lists and cancels her own op; bob stays scoped out.
         let demo = require!(read_artifact(DEMO), "demo.wasm");
@@ -16605,7 +16595,7 @@ async fn secret_slot_cases() {
 }
 
 #[tokio::test]
-async fn secret_slot_cases_2() {
+async fn secret_slot_create_with_other_members_cases() {
     /// A value-less create carrying OTHER (non-`$`) members is born owner-only too.
     async fn secret_slot_create_with_other_members_is_born_owner_only() {
         let (st, backend, alice, bob) = secrets_editor_state().await;
@@ -16691,7 +16681,7 @@ async fn assert_birth_refused(
 }
 
 #[tokio::test]
-async fn secret_slot_cases_3() {
+async fn secret_slot_valueless_create_with_broader_cases() {
     /// Without `value`: the creating write's own broader `$policy` is refused, under an anchor with
     /// inheritance on.
     async fn secret_slot_valueless_create_with_broader_policy_is_refused() {
@@ -16853,7 +16843,7 @@ async fn secret_slot_probe_state_s(atomic: bool) -> (Arc<AppState>, Arc<TestSecr
 }
 
 #[tokio::test]
-async fn secret_slot_cases_4() {
+async fn secret_slot_patch_cannot_create_cases() {
     /// PATCH is accessor-only and no method dispatches an accessor on a mount path, so it cannot
     /// create a reference with a policy of its own.
     async fn secret_slot_patch_cannot_create_a_reference_with_a_broader_policy() {
@@ -17030,7 +17020,7 @@ async fn rv2_state(atomic: bool) -> (Arc<AppState>, Arc<TestSecretsBackend>, Str
 }
 
 #[tokio::test]
-async fn secret_slot_cases_5() {
+async fn secret_slot_probe_d_editor_first_cases() {
     /// PROBE D: bob FIRST onto a legacy policy-less slot (alice owns) is refused — the
     /// legacy-order substitution. Legacy shape seeded through the store.
     async fn secret_slot_probe_d_editor_first_value_write_onto_legacy_slot_refused() {
@@ -17066,7 +17056,7 @@ async fn secret_slot_cases_5() {
         assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK);
         assert_eq!(delete_as(&st, &uri, &alice).await, StatusCode::NO_CONTENT);
 }
-    /// RV2-P4: an OWNERLESS non-empty legacy slot (what a pre-fix bound set left).
+    /// an OWNERLESS non-empty legacy slot (what an earlier bound set left).
     async fn secret_slot_rv2_p4_ownerless_nonempty_legacy_slot() {
         let (st, backend, alice, bob, store) = rv2_state(false).await;
         let mut attrs = std::collections::BTreeMap::new();
@@ -17211,7 +17201,7 @@ pub(crate) fn with_jwt_max_ttl(state: Arc<AppState>, cap: Option<u64>) -> Arc<Ap
 }
 
 #[tokio::test]
-async fn hs256_without_exp_or_cases() {
+async fn hs256_without_exp_cases() {
     /// An HS256 token must carry `exp` and, under a cap, expire within it: both refusals are `401`
     /// with the reason in the problem body, on a data read and on the sub-token mint, and the refused
     /// credential mints nothing. The within-cap bearer and a host-minted sub-token still work.
@@ -17508,7 +17498,7 @@ async fn sub_token_cases() {
 }
 
 #[tokio::test]
-async fn sub_token_cases_2() {
+async fn sub_token_cannot_mint_a_further_cases() {
     /// D5: a sub-token may not mint a further sub-token (scope-laundering /
     /// depth-attack foreclosure) — refused 403, the same "no per-object surface"
     /// rule that gates every other non-data-plane endpoint for a sub-token.
@@ -17557,7 +17547,11 @@ async fn sub_token_cases_2() {
         let (s, b) = get_as(&st, "/v1/ws/1", &forged).await;
         assert_eq!(s, StatusCode::UNAUTHORIZED, "{b}");
 }
-    /// C1 (Critical): verb invocation is refused for a sub-token — even a plain
+    // ADR-0092 v1 amendment, security fix pass: a sub-token's ENTIRE authority is a direct GET/HEAD read of the
+    // stored representation of an in-scope object; everything else is refused structurally (see the addendum in
+    // spec/decisions/0092-path-scoped-sub-tokens.md and `sub_tokens`'s module doc).
+
+    /// verb invocation is refused for a sub-token — even a plain
     /// GET (function) on a verb bound to an object strictly within the token's
     /// scope. Before this fix, the HTTP pre-gate only checked method + prefix on
     /// the OBJECT portion of `obj:verb`, so a GET verb call passed straight
@@ -17599,7 +17593,7 @@ async fn sub_token_cases_2() {
 async fn sub_token_cannot_cases() {
     /// H3/L14: the management plane's property reads — `:verb/history`,
     /// `:verb/code` — are refused for a sub-token, even on GET, even for a verb
-    /// bound to an in-scope object. `:verb/history` was reachable pre-fix because
+    /// bound to an in-scope object. `:verb/history` would be reachable because
     /// its ONLY prior gate was "Write policy", never sub-token confinement, and
     /// the top-level pre-gate at the time was method+prefix only.
     async fn sub_token_cannot_read_verb_history_or_code() {
@@ -17912,7 +17906,7 @@ async fn mediated_call_by_a_cases() {
             "the central wrapper refusal, not the handler's: {body}"
         );
 }
-    /// C1 (fix round 1) — **A1 by execution, not by reading.** `RouteContext` is
+    /// **A1 by execution, not by reading.** `RouteContext` is
     /// handed to the handler BY VALUE and `headers` is `pub`, so a handler can append
     /// or replace anything on it. On a trusted-forwarded-identity deployment,
     /// appending one header names any principal — and while `mediated_call` resolved
@@ -17998,7 +17992,7 @@ async fn a_handler_cannot_forge_cases() {
         );
         assert_eq!(body, "egress-denied");
 }
-    /// I5 (fix round 1) — OQ5's creating-write rule at the real data plane
+    /// OQ5's creating-write rule at the real data plane
     /// (ADR-0094 amendment item 6). An object CREATED under the declared connector
     /// prefix must be born governed: its creating write carries its own `$policy`
     /// whose `write`/`delete` are each exactly `["owner"]`. What the prefix removes
@@ -18093,7 +18087,7 @@ async fn a_handler_cannot_forge_cases() {
 
 #[tokio::test]
 async fn the_birth_rule_costs_cases() {
-    /// N1 (fix round 2) — the birth rule must be inert AND FREE when the feature is
+    /// the birth rule must be inert AND FREE when the feature is
     /// unconfigured. The first cut passed `!state.exec.object_exists(path)` as an
     /// EAGER argument in `data_plane.rs`, so every data-plane PUT on every host paid
     /// a full attribute read (an fs read + parse on `FsStore`, a round trip on
@@ -18135,7 +18129,7 @@ async fn the_birth_rule_costs_cases() {
              the rule must add no read in either posture"
         );
 }
-    /// N2 (fix round 2) — the refusal must never be an existence oracle. With the
+    /// the refusal must never be an existence oracle. With the
     /// rule ahead of the write-authorization gates, an unauthorized creating write
     /// under the prefix answered `422 connector-birth-ungoverned` while an
     /// unauthorized write to an EXISTING object answered `403` — so anyone could
@@ -18351,9 +18345,9 @@ fn alice_bob() -> (String, String) {
 
 #[tokio::test]
 async fn array_aud_ordinary_bearer_cases() {
-    /// M7 regression at the real HTTP surface: an ORDINARY bearer whose `aud`
+    /// At the real HTTP surface: an ORDINARY bearer whose `aud`
     /// claim is a spec-legal ARRAY (RFC 7519 §4.1.3) must still authenticate —
-    /// an `Option<String>`-typed `aud` field previously 401ed it outright.
+    /// an `Option<String>`-typed `aud` field would 401 it outright.
     async fn array_aud_ordinary_bearer_authenticates_over_http() {
         let st = auth_state();
         let token = mint(r#"{"sub":"alice","exp":9999999999,"aud":["api","other-service"]}"#);
@@ -18366,8 +18360,8 @@ async fn array_aud_ordinary_bearer_cases() {
 }
     /// L11: `HEAD` mirrors `GET` (RFC 9110 §9.3.2) on the bare object path —
     /// including for a sub-token, whose confinement gate treats GET and HEAD
-    /// identically. Not previously routed at all (`/v1/{*path}` had no `.head()`
-    /// method); now additive for every principal.
+    /// identically. `/v1/{*path}` needs an explicit `.head()` route; it is additive for
+    /// every principal.
     async fn head_mirrors_get_and_respects_sub_token_confinement() {
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
@@ -18485,7 +18479,7 @@ async fn array_aud_ordinary_bearer_cases() {
 }
 
 #[tokio::test]
-async fn exec_public_opts_in_cases() {
+async fn exec_public_opts_cases() {
     /// D2 — `exec=public` is the explicit opt-in to public execution; read and
     /// write stay owner-only.
     async fn exec_public_opts_in_to_public_execute_only() {
@@ -19478,7 +19472,7 @@ async fn instance_path_policy_put_cases() {
 }
 
 #[tokio::test]
-async fn undecodable_precondition_headers_are_cases() {
+async fn undecodable_precondition_headers_cases() {
     /// M2 — an `If-Match`/`If-None-Match` that is not visible ASCII fails closed
     /// (400), never reads as absent and falls through to an unconditional write.
     async fn undecodable_precondition_headers_are_400_and_change_nothing() {
@@ -20249,7 +20243,7 @@ async fn rg_delete_and_tap(st: &Arc<AppState>, alice: &str, revoke_first: bool) 
 }
 
 #[tokio::test]
-async fn a_lost_claim_does_cases() {
+async fn a_lost_claim_cases() {
     /// restact#691: a subscription whose claim a peer won does not fire here, the one this node won does, and
     /// the loser's reserved queue room is released (the pool goes idle).
     /// Kills: claim results zipped against the wrong pending entry (the lost one fires: a cross-node duplicate);
@@ -20363,7 +20357,7 @@ async fn rg_upload_fwd(st: &Arc<AppState>, carol: &str) {
 }
 
 #[tokio::test]
-async fn on_delete_withheld_from_cases() {
+async fn on_delete_withheld_cases() {
     /// D5: revoked BEFORE the delete -> the pre-delete authorization denies bob.
     async fn on_delete_withheld_from_a_principal_revoked_before_delete() {
         let Some(st) = rg_state(false) else { return };
@@ -20767,7 +20761,7 @@ async fn rd_invoke(st: &Arc<AppState>, verb: &str, token: &str) -> StatusCode {
 }
 
 #[tokio::test]
-async fn readers_matcher_refused_in_cases() {
+async fn readers_matcher_refused_cases() {
     /// D7 — refused in a per-property ACL (400), for every ACL action; the
     /// declaration stores nothing.
     async fn readers_matcher_refused_in_property_acl() {
@@ -20888,7 +20882,7 @@ async fn readers_matcher_refused_in_cases() {
 
 #[tokio::test]
 async fn readers_on_a_public_cases() {
-    /// I-1: a public object's `readers:` verb is decided by the resolver (read=public
+    /// a public object's `readers:` verb is decided by the resolver (read=public
     /// admits every authenticated caller, bob included), and tightening the object's
     /// read policy is honoured on the next call — never a widened fallback.
     async fn readers_on_a_public_object_is_decided_by_the_resolver_for_a_plain_member() {
@@ -20909,7 +20903,7 @@ async fn readers_on_a_public_cases() {
         rd_put_object(&st, "rdq/ws", &alice, &["owner"]).await;
         assert_eq!(rd_invoke(&st, "rdq:run", &bob).await, StatusCode::FORBIDDEN);
 }
-    /// I-2: a persisted `readers:` verb policy survives a host restart (it is loaded
+    /// a persisted `readers:` verb policy survives a host restart (it is loaded
     /// through `parse_verb_subjects`) and is still live afterwards.
     async fn readers_verb_policy_survives_a_restart_and_stays_live() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
@@ -21111,7 +21105,7 @@ fn readers_resolver_fails_closed_with_a_path_only_warn_on_every_store_or_record_
 
 #[tokio::test]
 async fn readers_resolver_applies_sub_cases() {
-    /// I-1: the resolver applies a path-scoped sub-token's confinement: an
+    /// the resolver applies a path-scoped sub-token's confinement: an
     /// out-of-scope principal is refused even where its subject could read.
     async fn readers_resolver_applies_sub_token_confinement() {
         use crate::auth::{Principal, SubScope};
@@ -21699,7 +21693,7 @@ async fn root_reserved_accessor_deploy_cases() {
 }
 
 #[tokio::test]
-async fn reserved_accessor_bound_to_cases() {
+async fn reserved_accessor_bound_cases() {
     /// Regression pin: a reserved accessor bound to an object the deployer OWNS
     /// still deploys and still answers that object's bare GET. The refusal is about
     /// the service root only.
@@ -21934,7 +21928,7 @@ async fn wildcard_first_segment_reserved_cases() {
         assert!(fails.is_empty(), "{} cells wrong:\n{}", fails.len(), fails.join("\n"));
 }
     /// (i) The operator may bind a leading-wildcard accessor under implicit binding
-    /// (under strict the pre-existing wildcard-rooted refusal, SEC-1, applies to
+    /// (under strict the pre-existing wildcard-rooted refusal applies to
     /// everyone, so strict is not asserted here).
     async fn wildcard_first_segment_reserved_accessor_deploy_is_allowed_for_the_operator_under_implicit() {
         for backend in [RootBackend::Mem, RootBackend::Fs] {
@@ -22387,7 +22381,7 @@ fn c1_kind(k: &str) -> crate::wasm_exec::VerbKind {
 }
 
 #[tokio::test]
-async fn operator_can_delete_a_cases() {
+async fn operator_can_delete_cases() {
     /// (b) Auth on: the operator DELETEs carol's planted root verb (reserved
     /// accessor, lifecycle hook, or ordinary) -> success and the verb is gone.
     async fn operator_can_delete_a_non_operators_root_verb() {
@@ -22836,7 +22830,7 @@ const R279_ACL: &[u8] =
     br#"{"dataProperties":[{"name":"pub","acl":{"read":["public"],"write":["public"]}},{"name":"sec","acl":{"read":["sub:alice"],"write":["sub:alice"]}}]}"#;
 
 #[tokio::test]
-async fn put_refused_for_a_cases() {
+async fn put_refused_cases() {
     /// Ruling A, HTTP leg. A PUT refused for a damaged index wrote nothing: the path is 404 afterwards.
     async fn put_refused_for_a_damaged_object_index_leaves_no_object_behind() {
         let data = tempfile::tempdir().unwrap();
@@ -23005,7 +22999,7 @@ async fn put_refused_for_a_cases() {
 }
 
 #[tokio::test]
-async fn isolation_worker_construction_does_cases() {
+async fn isolation_worker_construction_cases() {
     /// RV3-D. Building an isolation worker's executor (a fresh store handle over the same dir,
     /// opened BEFORE a parent deploy) must not write the store: every file under the data dir is
     /// byte-identical across the construction. `new()` is the Worker-role constructor; the real
@@ -23214,7 +23208,7 @@ fn server_boot_cases() {
             }
         }
 }
-    /// The old collision case (a canonical row and an alias of it) is refused too,
+    /// The collision case (a canonical row and an alias of it) is refused too,
     /// instead of one winning by timestamp, and neither row is deleted.
     fn server_boot_refuses_an_alias_beside_its_canonical_row() {
         for (tag, store, _guard) in r5_stores() {
@@ -23618,6 +23612,12 @@ async fn query_order_by_provenance_cases() {
             "orderBy:$owner leaked the owner to a non-manager ({s}): {body}"
         );
 }
+    /// #261: a member hidden by a property read ACL orders as ABSENT and never appears
+    /// in `orderValue`. bob cannot read `secret` (declared `read:[sub:alice]`); raw order
+    /// would be 2 (aaa), 1 (bbb), 3 (ccc) with the values exposed. Expected: no value in
+    /// the body and the rows in path order (all absent -> tied), each reporting the
+    /// order-value text(""). The control
+    /// asserts alice, who CAN read it, still gets the real ordering.
     async fn query_order_by_read_hidden_member_orders_as_absent() {
         let Some(st) = hb_query_fixture("alice").await else { return };
         let bob = tok("bob");
@@ -23712,6 +23712,8 @@ async fn reserved_delegation_paths_cases() {
     async fn reserved_delegation_paths_refuse_verb_bound_set_atomic_invocation() {
         hb_reserved_bound_set(true).await;
 }
+    /// Control: an ordinary path next to the reserved ones is still writable by the same
+    /// verb (the refusal is the reservation, not a blanket `tokens/` block).
     async fn reserved_delegation_paths_do_not_block_neighbours() {
         let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
         let (st, _store) = hb_state_with_store(false);
@@ -23913,12 +23915,14 @@ async fn s450_shared_set_cases() {
 
 #[tokio::test]
 async fn object_key_cap_applies_cases() {
+    /// RED today: the conditional bound `set` never runs the caps.
     async fn object_key_cap_applies_to_bound_set_conditional() {
         hb_key_cap(false, false).await;
 }
     async fn object_byte_cap_applies_to_bound_set_conditional() {
         hb_byte_cap(false, false).await;
 }
+    /// Control: the atomic-invocation path already enforces the caps (passes today).
     async fn object_key_cap_applies_to_bound_set_atomic_invocation() {
         hb_key_cap(true, false).await;
 }
@@ -23990,7 +23994,9 @@ async fn hb_c1_two_sets(atomic: bool) {
 }
 
 #[tokio::test]
-async fn object_caps_apply_to_cases() {
+async fn object_caps_apply_cases() {
+    /// Controls: a FOREIGN `set-at` already enforces both caps at both levels (these pass
+    /// today and must keep passing once the bound `set` is fixed).
     async fn object_caps_apply_to_set_at_conditional() {
         hb_key_cap(false, true).await;
         hb_byte_cap(false, true).await;
@@ -24123,7 +24129,9 @@ async fn sse_open_as(st: &Arc<AppState>, topic: &str, token: &str) -> axum::body
 }
 
 #[tokio::test]
-async fn c1_foreign_set_at_cases() {
+async fn c1_foreign_set_cases() {
+    /// The atomic FOREIGN buffer: two `set-at`s of declared default-ACL members of a
+    /// new foreign object.
     async fn c1_foreign_set_at_two_declared_members_atomic_invocation() {
         let Some(st) = hb_c1_state(true) else { return };
         let alice = tok("alice");
@@ -24149,6 +24157,9 @@ async fn c1_foreign_set_at_cases() {
         let (_, d) = get_as(&st, "/v1/pfor/1", &alice).await;
         assert!(d.contains("\"a\":\"1\"") && d.contains("\"b\":\"2\""), "{d}");
 }
+    /// restact#205 over HTTP: while a governing ancestor's record errors at the store,
+    /// the object plane answers a 5xx (a store fault), never `200` with the public
+    /// default and never the misleading `404`; a create under it is not accepted either.
     async fn issue_205_ancestor_store_fault_answers_5xx_not_the_public_default() {
         let (st, fs) = auth_state_inherit_faulty();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
@@ -24191,6 +24202,10 @@ async fn c1_foreign_set_at_cases() {
         fs.heal();
         assert_eq!(get_as(&st, "/v1/ws/new1", &alice).await.0, StatusCode::NOT_FOUND, "nothing was stored");
 }
+    /// restact#308: an open exact-topic stream re-checks read PER EVENT. Bob may read
+    /// `room/rev` when he subscribes; alice then revokes him; an event published after
+    /// the revocation must not reach his still-open stream, while alice's stream (the
+    /// proof the event was published and the stream machinery is live) gets it.
     async fn issue_308_exact_topic_stream_stops_delivering_after_read_revocation() {
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
@@ -24240,6 +24255,9 @@ async fn c1_foreign_set_at_cases() {
             "a revoked reader must stop receiving the topic's events: {b:?}"
         );
 }
+    /// ADR-0159 D4: an exact-topic stream admits an `onDelete` only through the same gate as every other
+    /// delivery. One carrying no read set (every `onDelete` on a store that cannot carry one, and a forged
+    /// one) is withheld, so a reader revoked before the deletion never learns of it.
     async fn an_ondelete_without_a_read_set_is_not_delivered_to_an_exact_topic_stream() {
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
@@ -24309,6 +24327,9 @@ async fn faulted_anchor() -> (Arc<AppState>, Arc<crate::tests::fault_store_tests
 
 #[tokio::test]
 async fn issue_308_exact_topic_cases() {
+    /// restact#308, on read sets: an `onDelete` whose carried set DENIES the subscriber is suppressed on an
+    /// exact-topic stream (as `event_read_gate` does for the subtree scope), while one whose set admits him is
+    /// delivered (the control that proves the intercept fired).
     async fn issue_308_exact_topic_ondelete_read_set_gate_matches_the_subtree_branch() {
         use crate::policy::{PreDeleteRead, ReadAtom};
         let st = auth_state();
@@ -24334,6 +24355,11 @@ async fn issue_308_exact_topic_cases() {
         let b = read_through_sentinel(&st, &mut bob_stream, "room/snap").await;
         assert!(!b.contains("EMPTY"), "the empty set admits no one: {b:?}");
 }
+    /// A pin, not a red test: on the in-memory store the snapshot gate already withheld this event, so it passes
+    /// with or without ADR-0159. The PostgreSQL tests and black-box phase carry the red side.
+    /// ADR-0159 D4: a reader revoked after opening an exact-topic stream, before the object is deleted, does
+    /// not receive that deletion; a stream on a twin object left readable does (the control), and the owner's
+    /// stream on the revoked topic proves the onDelete was published.
     async fn a_reader_revoked_before_the_delete_gets_no_ondelete_on_an_exact_topic_stream() {
         let st = shared_bus_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
@@ -24375,6 +24401,8 @@ async fn issue_308_exact_topic_cases() {
         let (_, d) = get_as(&st, "/v1/ws/p1", &alice).await;
         assert!(d.contains("\"body\":\"v\""), "{d}");
 }
+    /// the object's OWN record failing on the reload under the write lock is a
+    /// store fault (503), not a "guest trapped" 500 carrying the raw error.
     async fn issue_205_update_with_an_unreadable_own_record_is_503() {
         let (st, fs, alice) = faulted_anchor().await;
         fs.heal();
@@ -24404,7 +24432,7 @@ async fn issue_308_exact_topic_cases() {
 }
 
 #[tokio::test]
-async fn issue_205_delete_under_cases() {
+async fn issue_205_delete_cases() {
     async fn issue_205_delete_under_a_faulted_anchor_is_503_and_deletes_nothing() {
         let (st, fs, alice) = faulted_anchor().await;
         assert_eq!(send_method_as(&st, "DELETE", "/v1/ws/p1", &alice).await, StatusCode::SERVICE_UNAVAILABLE);
@@ -24424,6 +24452,8 @@ async fn issue_205_delete_under_cases() {
         fs.heal();
         assert_eq!(get_as(&st, "/v1/ws/p1?meta=policy", &alice).await.0, StatusCode::OK);
 }
+    /// restact#1011: the object's OWN record erroring on the `?meta=` facets is a fault (503), never
+    /// "no object data" (404). A record that is absent, or that the caller may not read, stays 404.
     async fn meta_facets_with_an_own_record_store_fault_are_503_not_404() {
         let (st, fs, alice) = faulted_anchor().await;
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
@@ -24443,6 +24473,8 @@ async fn issue_205_delete_under_cases() {
             assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND, "unreadable {facet}");
         }
 }
+    /// restact#1117: a ONE-SHOT fault on the object's own record (the first read errors, the next
+    /// succeeds) is still a fault on the `?meta=` facets: 503, not the 404 an absent record answers.
     async fn meta_facets_with_a_one_shot_own_record_fault_are_503_not_404() {
         let (st, fs, alice) = faulted_anchor().await;
         fs.heal();
@@ -24512,6 +24544,8 @@ async fn sse_open_status(st: &Arc<AppState>, uri: &str, alice: &str) -> StatusCo
 
 #[tokio::test]
 async fn inherited_value_walk_fault_cases() {
+    /// restact#1117: the inherited-value walk of a plain `GET` fails closed. A store error on the nearer
+    /// ancestor answers 503 `unavailable`, never `200` with the farther holder's value.
     async fn inherited_value_walk_fault_on_a_nearer_ancestor_answers_503_not_the_farther_holders_value() {
         use crate::policy::{PropAcl, Subject};
         use crate::policy::{PropScope, PropertyDef};
@@ -24555,6 +24589,9 @@ async fn inherited_value_walk_fault_cases() {
         fs.heal();
         assert_eq!(get_as(&st, "/v1/inh/g1/o1", &alice).await.0, StatusCode::OK, "healed");
 }
+    /// A subscribe needs only "exists and readable", so a fault on a nearer ancestor of an object that
+    /// declares an inherited property does not touch it, and a one-shot fault on the topic's own record is
+    /// a 503 (not a 404 from a second, healthy read).
     async fn sse_open_ignores_an_inherited_walk_fault_and_503s_a_one_shot_own_record_fault() {
         let (st, fs, alice) = inherited_walk_state().await;
         assert_eq!(sse_open_status(&st, "/v1/inh/g1/o1", &alice).await, StatusCode::OK, "control");
@@ -24575,6 +24612,7 @@ async fn inherited_value_walk_fault_cases() {
         assert_eq!(sse_open_status(&st, "/v1/ws/p1", &alice).await, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(fs.injected(), before + 1, "the one-shot fault never fired");
 }
+    /// The sub-token mint's read check answers a store fault 503, not the 403 of a refused authority.
     async fn sub_token_mint_under_a_store_fault_is_503_not_403() {
         let (st, fs, alice) = faulted_anchor().await;
         let (s, b) = post_as(&st, "/v1/tokens/sub", &alice, br#"{"prefix":"ws/p1"}"#).await;
@@ -24597,7 +24635,10 @@ async fn inherited_value_walk_fault_cases() {
 }
 
 #[tokio::test]
-async fn if_match_put_under_cases() {
+async fn if_match_put_cases() {
+    /// `If-Match` is judged against the tag of the representation the caller would read, inherited values
+    /// included. A fault on the nearer holder is a 503 and changes nothing, never a comparison against a
+    /// tag built from the farther holder's value.
     async fn if_match_put_under_an_inherited_walk_fault_is_503_and_changes_nothing() {
         let (st, fs, alice) = inherited_walk_state().await;
         let req = Request::builder()
@@ -24618,6 +24659,8 @@ async fn if_match_put_under_cases() {
         let (_, d) = get_as(&st, "/v1/inh/g1/o1", &alice).await;
         assert!(d.contains("\"title\":\"t\""), "nothing may be written: {d}");
 }
+    /// Creating a subscription reads the topic once through the requester's read gate: a store fault there
+    /// is a 503 (also when it hits only once), not the 404 of an absent or unreadable topic.
     async fn subscription_create_under_a_store_fault_is_503_not_404() {
         let fs = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
         let store: Arc<dyn crate::store::Store> = fs.clone();
@@ -24659,6 +24702,7 @@ async fn if_match_put_under_cases() {
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(fs.injected() > 0);
 }
+    /// Listing / query keep omitting rows they cannot resolve (200), as for any unreadable row.
     async fn issue_205_listing_omits_rows_under_a_faulted_anchor() {
         let (st, fs, _alice) = faulted_anchor().await;
         let al = crate::auth::Principal { subject: Some("alice".into()), ..Default::default() };
@@ -24759,6 +24803,9 @@ async fn issue_327_guest_bound_cases() {
         birth_327(false, true).await;
         birth_327(true, true).await;
 }
+    /// The replay-ring scenario: a bad-named event already retained on the topic must not
+    /// kill a fresh subscriber, nor the reconnect after it; the following good event
+    /// still arrives and the stream stays open.
     async fn sse_replay_of_a_crlf_named_event_is_skipped_and_the_stream_survives() {
         for bad in BAD_FRAME_NAMES_408 {
             let st = fresh_state();
@@ -24795,6 +24842,8 @@ async fn issue_327_guest_bound_cases() {
 
 #[tokio::test]
 async fn sse_live_crlf_named_cases() {
+    /// Live delivery (no replay): the subscriber is already attached when the bad-named
+    /// event is fanned out.
     async fn sse_live_crlf_named_event_is_skipped_and_the_stream_survives() {
         let st = fresh_state();
         assert_eq!(
@@ -24818,6 +24867,8 @@ async fn sse_live_crlf_named_cases() {
         st.event_bus.publish("room/408live", "good-event", "{}");
         assert_delivers_then_stays_open_408(&mut stream, "good-event", "exact live").await;
 }
+    /// Subtree streams (ADR-0083) frame through `event_to_sse_no_id`: a descendant's
+    /// bad-named event must be skipped there too.
     async fn subtree_stream_skips_a_crlf_named_descendant_event_and_survives() {
         let st = auth_state_inherit();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
@@ -24923,6 +24974,8 @@ fn native_publish_cases() {
             );
         }
 }
+    /// Defence in depth: whatever the publish path does with a bad name, nothing
+    /// malformed may reach the bus ring (which the replay path re-serves on reconnect).
     fn native_publish_of_a_malformed_name_leaves_nothing_on_the_bus() {
         let exec = native_publish_probe_408();
         let _ = native_publish_code_408(&exec, "x\ny");
@@ -25008,6 +25061,8 @@ async fn hb_407_bound_get_cases() {
     async fn hb_407_bound_get_absent_child_atomic_invocation() {
         hb_407_bound_get_absent_child(true).await;
 }
+    /// bob owns the child `ih/8`, so `read:[owner]` evaluated against it
+    /// admits him to the holder's value.
     async fn s407_js_data_plane_child_owned() {
         let Some(st) = hb_c1_state(false) else { return };
         let (alice, bob) = (tok("alice"), tok("bob"));
@@ -25059,6 +25114,9 @@ async fn hb_407_foreign_get_cases() {
     async fn hb_407_foreign_get_at_new_child_atomic_invocation() {
         hb_407_foreign_get_at_new_child(true).await;
 }
+    /// #407 on the `set-at-if` compare path, NOT #295 M3c: bob owns
+    /// `ih/8`, and the compare sees the holder's `sec`, so a guess matches. Conditional
+    /// only: the atomic level refuses `setAtIf`.
     async fn s407_js_set_at_if_is_no_oracle() {
         let Some(st) = hb_c1_state(false) else { return };
         let (alice, bob) = (tok("alice"), tok("bob"));
@@ -25250,6 +25308,8 @@ async fn hb_407_m3b_f1_cases() {
     async fn hb_407_m3b_f1_bound_get_reads_as_the_objects_owner_atomic_invocation() {
         hb_407_m3b(true).await;
 }
+    /// PIN (#295 M9): the atomic foreign buffer reads a pending create back through
+    /// `get-at` for an `owner`-read declared member.
     async fn c1_atomic_foreign_get_at_reads_back_a_pending_create() {
         let Some(st) = hb_c1_state(true) else { return };
         let (alice, bob) = (tok("alice"), tok("bob"));
@@ -25413,6 +25473,10 @@ async fn hb_407_prop_oracle_cases() {
     async fn hb_407_prop_oracle_is_closed_on_both_planes_atomic_invocation() {
         hb_407_prop_oracle(true).await;
 }
+    /// PIN (#295 M3c): a declared `write:[public]` does not widen the object's own write
+    /// policy through `set-at-if`. The expected value is what bob reads, so the CAS passes
+    /// and the write gate decides. Conditional only: the atomic level refuses `setAtIf`.
+    /// Mutation check: skip `check_object_write` for a `Cas` precondition and see it RED.
     async fn hb_m295_m3c_js_set_at_if_does_not_widen() {
         let Some(st) = hb_c1_state(false) else { return };
         let (alice, bob) = (tok("alice"), tok("bob"));
@@ -25549,6 +25613,9 @@ async fn n2_451(atomic: bool) {
 
 #[tokio::test]
 async fn n2_448_atomic_foreign_cases() {
+    /// The atomic foreign `set-at` buffer has the same two views: `editor` then `doc` on
+    /// a FOREIGN object. (Conditional mode commits each `set-at` at once, so the second
+    /// legitimately sees the first, like two separate requests; only atomic buffers.)
     async fn n2_448_atomic_foreign_set_at_call_time_prop_check_ignores_the_invocations_own_writes() {
         let Some(st) = hb_c1_state(true) else { return };
         let (alice, bob) = (tok("alice"), tok("bob"));
@@ -25753,7 +25820,7 @@ async fn n2_449_surfaces(atomic: bool) {
 }
 
 #[tokio::test]
-async fn n2_final_member_is_cases() {
+async fn n2_final_member_cases() {
     async fn n2_final_member_is_write_once_within_an_invocation_atomic() {
         n2_final(true).await;
 }
@@ -25809,6 +25876,8 @@ async fn n2_final_member_is_cases() {
 
 #[tokio::test]
 async fn view_role_compares_type_cases() {
+    /// restact#279: `role: "view"` compares `produces` by type and subtype, needs `kind=function`, and skips the reserved
+    /// names. Natively registered verbs skip the deploy-time checks, so they reach discovery with any kind and name.
     async fn view_role_compares_type_and_subtype_and_needs_a_non_reserved_function() {
         use crate::wasm_exec::VerbKind;
         let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
@@ -25888,6 +25957,10 @@ async fn view_role_compares_type_cases() {
 
 #[test]
 fn oidc_jwks_cases() {
+    /// ureq 3 dials `http::Uri`'s host, not `url::Url`'s. The boot gate therefore
+    /// hands the client the `url::Url` canonical serialization, so the checked host
+    /// and the dialed host agree by construction (restact#502). Each raw form here
+    /// is loopback under `url` but a different string to `http::Uri`.
     fn oidc_jwks_url_is_canonicalized_for_the_client() {
         use crate::secure_jwks_url as canon;
         assert_eq!(canon("http://127.1:9/jwks").as_deref(), Some("http://127.0.0.1:9/jwks"));
@@ -25901,6 +25974,8 @@ fn oidc_jwks_cases() {
         // The smuggled host stays in the fragment, where no client dials it.
         assert_eq!(canon("http://127.0.0.1#@evil.test/").as_deref(), Some("http://127.0.0.1/#@evil.test/"));
 }
+    /// End to end: the string the gate returns is the one the provider dials, so a
+    /// non-canonical loopback spelling reaches the real loopback listener.
     fn oidc_jwks_canonical_url_is_what_the_provider_dials() {
         use std::io::{Read, Write};
         let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -26015,6 +26090,8 @@ async fn governed_private_state() -> (Arc<AppState>, String, String) {
 
 #[tokio::test]
 async fn delete_of_an_unreadable_cases() {
+    /// DELETE of an object the caller may not read answers like GET and like an absent object:
+    /// the same status, problem body and headers.
     async fn delete_of_an_unreadable_object_is_404_like_get() {
         let (st, alice, bob) = private_and_shared_state().await;
         assert_eq!(get_as(&st, "/v1/p/priv", &bob).await.0, StatusCode::NOT_FOUND, "GET baseline");
@@ -26027,6 +26104,7 @@ async fn delete_of_an_unreadable_cases() {
         );
         assert_eq!(get_as(&st, "/v1/p/priv", &alice).await.0, StatusCode::OK, "the object is untouched");
 }
+    /// PUT to an object the caller may not read answers like GET and like an absent object.
     async fn put_to_an_unreadable_object_is_404_like_get() {
         let (st, alice, bob) = private_and_shared_state().await;
         assert_eq!(get_as(&st, "/v1/p/priv", &bob).await.0, StatusCode::NOT_FOUND, "GET baseline");
@@ -26038,6 +26116,8 @@ async fn delete_of_an_unreadable_cases() {
         );
         assert!(get_as(&st, "/v1/p/priv", &alice).await.1.contains("\"v\""), "unchanged");
 }
+    /// A JSON PUT by a non-reader to an existing object answers with the whole response a PUT to an
+    /// absent path under the same unreadable governing anchor gets: status, problem body, headers.
     async fn put_json_to_an_unreadable_object_answers_exactly_as_an_absent_path() {
         let (st, alice, bob) = governed_private_state().await;
         let body = br#"{"k":"mine"}"#;
@@ -26047,6 +26127,8 @@ async fn delete_of_an_unreadable_cases() {
         assert_eq!(unreadable, absent, "PUT must not tell a non-reader the object exists");
         assert!(get_as(&st, "/v1/ws/priv", &alice).await.1.contains("\"v\""), "unchanged");
 }
+    /// A binary (non-JSON) PUT by a non-reader to an existing object answers exactly as a binary PUT
+    /// to an absent path under the same anchor does, and stores nothing.
     async fn put_blob_to_an_unreadable_object_answers_exactly_as_an_absent_path() {
         let (st, alice, bob) = governed_private_state().await;
         let body = b"\x00\x01bob-bytes";
@@ -26067,7 +26149,8 @@ async fn delete_of_an_unreadable_cases() {
 }
 
 #[tokio::test]
-async fn put_blob_to_a_cases() {
+async fn put_blob_cases() {
+    /// A binary PUT by a reader who may not write is an honest 403 (the object is readable to them).
     async fn put_blob_to_a_readable_unwritable_object_is_403() {
         let (st, alice, bob) = private_and_shared_state().await;
         assert_eq!(get_as(&st, "/v1/p/shared", &bob).await.0, StatusCode::OK, "bob can read it");
@@ -26075,6 +26158,9 @@ async fn put_blob_to_a_cases() {
         assert_eq!(r.status, StatusCode::FORBIDDEN);
         assert!(get_as(&st, "/v1/p/shared", &alice).await.1.contains("\"v\""), "unchanged");
 }
+    /// A plain write by a non-reader to a marked anchor they cannot read answers as the same write at
+    /// an absent path (here the governed-creation refusal); a `$policy` write, which an absent path
+    /// would accept, is `not-found` and names no anchor.
     async fn policy_put_on_an_unreadable_marked_anchor_answers_as_absent() {
         let (st, alice, bob) = governed_private_state().await;
         assert_eq!(get_as(&st, "/v1/ws", &bob).await.0, StatusCode::NOT_FOUND, "the anchor is unreadable to bob");
@@ -26090,6 +26176,9 @@ async fn put_blob_to_a_cases() {
         assert_eq!(get_as(&st, "/v1/ws/priv", &alice).await.0, StatusCode::OK, "governance untouched");
         assert_eq!(get_as(&st, "/v1/ws/priv", &bob).await.0, StatusCode::NOT_FOUND, "bob was not admitted");
 }
+    /// A bare data object has no PATCH handler, so PATCH of an unreadable object and of an absent
+    /// one both answer 405; this pins that the two whole responses (status, `Allow`, body) are
+    /// identical.
     async fn patch_of_an_unreadable_object_answers_405_exactly_as_an_absent_one() {
         let (st, alice, bob) = private_and_shared_state().await;
         let body = br#"{"k":"mine"}"#;
@@ -26099,6 +26188,7 @@ async fn put_blob_to_a_cases() {
         assert_eq!(unreadable, absent);
         assert!(get_as(&st, "/v1/p/priv", &alice).await.1.contains("\"v\""), "unchanged");
 }
+    /// A caller who may read the object but not delete or write it gets an honest 403.
     async fn a_readable_but_unwritable_object_is_403_on_delete_and_put() {
         let (st, alice, bob) = private_and_shared_state().await;
         assert_eq!(get_as(&st, "/v1/p/shared", &bob).await.0, StatusCode::OK, "bob can read it");
@@ -26150,6 +26240,9 @@ async fn body_of(state: &Arc<AppState>, uri: &str) -> (StatusCode, Option<String
 
 #[tokio::test]
 async fn put_if_none_match_cases() {
+    /// `If-None-Match: *` on a PUT to an ABSENT object creates it; the same request
+    /// against the now-existing object is `412 precondition-failed` and the stored
+    /// representation is untouched (the create-only write, RFC 9110 13.1.2).
     async fn put_if_none_match_star_is_create_only() {
         let st = fresh_state();
         let inm: &[(&str, &str)] = &[("if-none-match", "*")];
@@ -26167,6 +26260,8 @@ async fn put_if_none_match_cases() {
         let text = String::from_utf8_lossy(&b).to_string();
         assert!(text.contains("first") && !text.contains("second"), "the refused write must change nothing: {text}");
 }
+    /// A plain PUT (no precondition) keeps replacing, and the refused create-only
+    /// write does not poison later unconditional writes.
     async fn put_without_precondition_still_overwrites_after_refused_create_only() {
         let st = fresh_state();
         let inm: &[(&str, &str)] = &[("if-none-match", "*")];
@@ -26186,6 +26281,11 @@ async fn put_if_none_match_cases() {
         let (_, _, b) = body_of(&st, "/v1/co182/b").await;
         assert!(String::from_utf8_lossy(&b).contains('3'));
 }
+    /// The draft's `conditional` text lets a mutating request carry both headers
+    /// and says nothing about the pair. `If-Match` (the object must match) and
+    /// `If-None-Match: *` (the object must not exist) cannot both hold, so the
+    /// stricter reading applies: refused `412` on an existing object even with its
+    /// current ETag, and unchanged. (Flagged in the report: the draft is silent.)
     async fn put_if_match_with_if_none_match_star_is_refused() {
         let st = fresh_state();
         assert_eq!(
@@ -26203,6 +26303,9 @@ async fn put_if_none_match_cases() {
         let (_, _, b) = body_of(&st, "/v1/co182/c").await;
         assert!(!String::from_utf8_lossy(&b).contains('2'), "the refused write must change nothing");
 }
+    /// `If-None-Match: <etag>` (not `*`) on a PUT whose validator does NOT match the
+    /// current representation proceeds, under both the RFC reading and today's
+    /// behaviour. (The matching-validator case is left open: the draft is silent.)
     async fn put_if_none_match_other_etag_proceeds() {
         let st = fresh_state();
         assert_eq!(
@@ -26227,7 +26330,9 @@ async fn put_if_none_match_cases() {
 }
 
 #[tokio::test]
-async fn put_if_none_match_cases_2() {
+async fn put_if_none_match_current_etag_cases() {
+    /// `If-None-Match: <etag>` on a PUT whose validator MATCHES the object's current
+    /// representation is refused `412` and changes nothing (RFC 9110 13.1.2).
     async fn put_if_none_match_current_etag_is_refused() {
         let st = fresh_state();
         assert_eq!(
@@ -26245,6 +26350,10 @@ async fn put_if_none_match_cases_2() {
         let (_, _, b) = body_of(&st, "/v1/co182/e").await;
         assert!(!String::from_utf8_lossy(&b).contains('2'), "the refused write must change nothing");
 }
+    /// The binary (blob) PUT is the same noun and the same lost-update hole: a
+    /// create-only blob PUT creates once, then is `412` and leaves the bytes alone.
+    /// (Blob PUT takes no `If-Match` today; the draft's `binary-values` token says
+    /// nothing about preconditions, flagged in the report.)
     async fn put_blob_if_none_match_star_is_create_only() {
         let st = fresh_state();
         let inm: &[(&str, &str)] = &[("if-none-match", "*")];
@@ -26256,6 +26365,8 @@ async fn put_if_none_match_cases_2() {
         assert_eq!(s, StatusCode::OK);
         assert_eq!(b, b"first-bytes");
 }
+    /// Of N concurrent first-creates with `If-None-Match: *` on one path, exactly
+    /// one is `201` and the rest are `412`; the winner's body is what is stored.
     async fn concurrent_create_only_puts_admit_exactly_one() {
         let st = fresh_state();
         let n = 8;
@@ -26286,6 +26397,9 @@ async fn put_if_none_match_cases_2() {
             String::from_utf8_lossy(&b)
         );
 }
+    /// Negative: `If-None-Match: *` is not a way around write authority. A caller
+    /// without write access to an existing object gets a refusal (403 or 412, never
+    /// a 2xx) and the object is unchanged.
     async fn create_only_put_does_not_bypass_write_authority() {
         let st = auth_state();
         let (alice, bob) = alice_bob();
@@ -26352,6 +26466,9 @@ async fn etag182(st: &Arc<AppState>, uri: &str, token: Option<&str>) -> String {
 
 #[tokio::test]
 async fn non_writer_gets_403_cases() {
+    /// I4: a caller who may not write is refused 403 for `If-None-Match: *` on an
+    /// ABSENT and on an EXISTING object under a governed tree (ADR-0062 creation gate),
+    /// and for a matching and a non-matching `If-Match`, never 412 (RFC 9110 13.2.1).
     async fn non_writer_gets_403_not_412_for_either_precondition_header() {
         let st = auth_state_governed();
         let (alice, bob) = alice_bob();
@@ -26397,6 +26514,7 @@ async fn non_writer_gets_403_cases() {
         assert!(body.contains("alice") && !body.contains("bob"), "{body}");
         assert_eq!(get_as(&st, "/v1/gv182/new", &alice).await.0, StatusCode::NOT_FOUND);
 }
+    /// The blob path honours both headers against the blob ETag.
     async fn blob_put_honours_if_match_and_if_none_match_against_the_blob_etag() {
         let st = fresh_state();
         assert_eq!(send(&st, put_blob_with("/v1/bl182/b", b"v1-bytes", &[])).await.0, StatusCode::CREATED);
@@ -26422,6 +26540,7 @@ async fn non_writer_gets_403_cases() {
         assert_eq!(s, StatusCode::NO_CONTENT, "{}", String::from_utf8_lossy(&b));
         assert_eq!(body_of(&st, "/v1/bl182/b").await.2, b"v2-bytes");
 }
+    /// I1 negative: a non-writer's blob PUT with either header is 403, not 412.
     async fn blob_put_precondition_does_not_bypass_write_authority() {
         let st = auth_state();
         let (alice, bob) = alice_bob();
@@ -26439,6 +26558,9 @@ async fn non_writer_gets_403_cases() {
         let (s, _, b) = send(&st, raw_req("GET", "/v1/bl182/own", Some(&alice), "", b"", &[])).await;
         assert_eq!((s, b.as_slice()), (StatusCode::OK, &b"alice-bytes"[..]));
 }
+    /// I2: the secrets mount honours `If-None-Match: *` (412 over an existing value,
+    /// backend untouched; 204 on an absent one) and answers 400 invalid-input for
+    /// `If-Match` or a non-`*` `If-None-Match`: its values have no ETag.
     async fn secrets_mount_put_honours_create_only_and_refuses_other_preconditions() {
         let (st, backend) = secrets_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
@@ -26513,6 +26635,8 @@ fn body_str(r: &(StatusCode, HeaderMap, Vec<u8>)) -> String {
 
 #[tokio::test]
 async fn put_to_an_undeployed_cases() {
+    /// M1: a method the verb plane has no route for (an undeployed verb) is 404, the
+    /// same answer OPTIONS gives, not a 405 without `Allow`.
     async fn put_to_an_undeployed_verb_is_404() {
         let st = fresh_state();
         let (s, _, b) = send(&st, put_json_with("/v1/m1obj:nosuchverb", br#"{"v":1}"#, &[])).await;
@@ -26520,6 +26644,8 @@ async fn put_to_an_undeployed_cases() {
         let (s, h, _) = send(&st, raw_req("OPTIONS", "/v1/m1obj:nosuchverb", None, "", b"", &[])).await;
         assert_eq!(s, StatusCode::NOT_FOUND, "OPTIONS agrees: {h:?}");
 }
+    /// M3: one parser for the data-plane `If-Match` / `If-None-Match`, on PUT and GET.
+    /// Malformed -> 400 invalid-input and the PUT changes nothing.
     async fn malformed_data_plane_precondition_headers_are_400_on_put_and_get() {
         let st = fresh_state();
         assert_eq!(send(&st, put_json_with("/v1/m3/x", br#"{"v":"orig"}"#, &[])).await.0, StatusCode::CREATED);
@@ -26545,6 +26671,9 @@ async fn put_to_an_undeployed_cases() {
         let (_, _, b) = body_of(&st, "/v1/m3/x").await;
         assert!(String::from_utf8_lossy(&b).contains("orig"), "a refused PUT changes nothing");
 }
+    /// M3: repeated header lines combine as one comma list, so a matching tag on any
+    /// line counts (PUT -> 412 and unchanged; GET -> 304), and a weak validator
+    /// matches for `If-None-Match`.
     async fn repeated_if_none_match_lines_combine_on_put_and_get() {
         let st = fresh_state();
         assert_eq!(send(&st, put_json_with("/v1/m3/y", br#"{"v":"orig"}"#, &[])).await.0, StatusCode::CREATED);
@@ -26572,6 +26701,10 @@ async fn put_to_an_undeployed_cases() {
         .await;
         assert_eq!(s, StatusCode::PRECONDITION_FAILED, "weak If-Match never matches");
 }
+    /// GET with `If-Match` follows RFC 9110 13.2.1: a stale tag on a readable object is
+    /// 412, a matching tag is 200, an ABSENT object is the normal 404, an object the
+    /// caller cannot read answers exactly as it does without the header, and
+    /// `If-None-Match: *` on an existing object is 304.
     async fn get_if_match_applies_only_to_a_readable_object() {
         let st = auth_state();
         let (alice, bob) = alice_bob();
@@ -26607,6 +26740,7 @@ async fn put_to_an_undeployed_cases() {
 
 #[tokio::test]
 async fn delete_if_match_uses_cases() {
+    /// DELETE of a binary value honours `If-Match` against the blob ETag that GET serves.
     async fn delete_if_match_uses_the_blob_etag() {
         let st = fresh_state();
         assert_eq!(send(&st, put_blob_with("/v1/d182/blob", b"\x00\x01\x02bytes", &[])).await.0, StatusCode::CREATED);
@@ -26618,6 +26752,7 @@ async fn delete_if_match_uses_cases() {
         assert_eq!(status_of(&ok), StatusCode::NO_CONTENT, "the ETag GET serves deletes the blob: {}", body_str(&ok));
         assert_eq!(body_of(&st, "/v1/d182/blob").await.0, StatusCode::NOT_FOUND);
 }
+    /// DELETE with `If-None-Match: *` on an existing object is 412 and deletes nothing.
     async fn delete_if_none_match_star_on_an_existing_object_is_412() {
         let st = fresh_state();
         assert_eq!(send(&st, put_json_with("/v1/d182/inm", br#"{"v":"keep"}"#, &[])).await.0, StatusCode::CREATED);
@@ -26627,6 +26762,7 @@ async fn delete_if_match_uses_cases() {
         assert_eq!(s, StatusCode::OK, "the object must survive");
         assert!(String::from_utf8_lossy(&b).contains("keep"));
 }
+    /// Repeated `If-Match` lines combine as one list: `[stale, current]` deletes.
     async fn delete_honours_combined_if_match_lines() {
         let st = fresh_state();
         assert_eq!(send(&st, put_json_with("/v1/d182/lines", br#"{"v":"x"}"#, &[])).await.0, StatusCode::CREATED);
@@ -26636,6 +26772,7 @@ async fn delete_if_match_uses_cases() {
         assert_eq!(status_of(&r), StatusCode::NO_CONTENT, "{}", body_str(&r));
         assert_eq!(body_of(&st, "/v1/d182/lines").await.0, StatusCode::NOT_FOUND);
 }
+    /// DELETE with `If-Match` on an absent object is the normal 404, not 412.
     async fn delete_if_match_on_an_absent_object_is_404() {
         let st = fresh_state();
         for v in [&b"\"nope\""[..], b"*"] {
@@ -26653,6 +26790,9 @@ async fn delete_if_match_uses_cases() {
 
 #[tokio::test]
 async fn delete_by_a_non_cases() {
+    /// Negative: authority comes first on DELETE. A caller who may not delete gets 403
+    /// for a stale tag, a matching tag, `If-None-Match: *` and a malformed header, never
+    /// 412 or 400, and the object survives.
     async fn delete_by_a_non_deleter_is_403_whatever_the_precondition() {
         let st = auth_state();
         let (alice, bob) = alice_bob();
@@ -26677,6 +26817,8 @@ async fn delete_by_a_non_cases() {
         }
         assert_eq!(get_as(&st, "/v1/d182/owned", &alice).await.0, StatusCode::OK, "object survives");
 }
+    /// A deleter with a malformed header still gets the 400 (it is only a caller without
+    /// authority that gets 403), and nothing is deleted.
     async fn delete_by_the_owner_with_a_malformed_header_is_400() {
         let st = auth_state();
         let (alice, _) = alice_bob();
@@ -26685,6 +26827,8 @@ async fn delete_by_a_non_cases() {
         assert_eq!(status_of(&r), StatusCode::BAD_REQUEST, "{}", body_str(&r));
         assert_eq!(get_as(&st, "/v1/d182/mal", &alice).await.0, StatusCode::OK);
 }
+    /// Negative: a PUT by a caller with no write authority is 403 even with a malformed
+    /// precondition header (authority before the syntax check, as on the verb plane).
     async fn put_by_a_non_writer_with_a_malformed_header_is_403() {
         let st = auth_state();
         let (alice, bob) = alice_bob();
@@ -26708,6 +26852,8 @@ async fn delete_by_a_non_cases() {
         assert_eq!(s, StatusCode::OK);
         assert!(!body.contains("bob"), "{body}");
 }
+    /// A GET by a caller who cannot read, with a malformed header, is the normal
+    /// not-found/forbidden answer rather than a 400.
     async fn get_by_a_non_reader_with_a_malformed_header_is_not_400() {
         let st = auth_state();
         let (alice, bob) = alice_bob();
@@ -26753,7 +26899,9 @@ async fn assert_405_allow_matches_options(st: &Arc<AppState>, method: &str, uri:
 }
 
 #[tokio::test]
-async fn if_match_star_is_cases() {
+async fn if_match_star_cases() {
+    /// A caller who may write but not read an existing object holds no tag, so `If-Match: *`
+    /// is 412 for them. A caller with no write authority is still refused 403.
     async fn if_match_star_is_412_for_a_write_only_caller() {
         let st = auth_state();
         let (alice, bob) = alice_bob();
@@ -26821,12 +26969,14 @@ async fn mount_with_value() -> (Arc<AppState>, Arc<TestSecretsBackend>, String, 
 }
 
 #[tokio::test]
-async fn method_mismatch_405_on_cases() {
+async fn method_mismatch_405_cases() {
     async fn method_mismatch_405_on_an_object_path_carries_allow() {
         let st = fresh_state();
         // A bare object path supports GET/PUT/DELETE; POST (no create accessor) is a mismatch.
         assert_405_allow_matches_options(&st, "POST", "/v1/al245/obj").await;
 }
+    /// A mount DELETE by its owner refuses a malformed, stale or `If-None-Match: *`
+    /// precondition and the secret survives each refusal.
     async fn secrets_mount_delete_refuses_every_precondition_and_keeps_the_secret() {
         let (st, backend, alice, _bob, uri) = mount_with_value().await;
         let cases: [(&str, &[u8], StatusCode); 3] = [
@@ -26853,6 +27003,8 @@ async fn method_mismatch_405_on_cases() {
         }
         assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK, "the reference survives too");
 }
+    /// restact#983: when the event log cannot record the deletion boundary, the DELETE is a 503 `unavailable` problem
+    /// and the object survives.
     async fn delete_is_503_unavailable_when_the_event_log_cannot_record_the_boundary() {
         struct Failing;
         impl crate::events::EventTransport for Failing {
@@ -26886,6 +27038,7 @@ async fn method_mismatch_405_on_cases() {
         assert!(b.contains("unavailable"), "problem type is unavailable: {b}");
         assert_eq!(get_as(&st, uri, &alice).await.0, StatusCode::OK, "the object survives the refused delete");
 }
+    /// Guard: an unconditional mount DELETE by the owner still purges.
     async fn secrets_mount_delete_without_a_header_still_204s() {
         let (st, backend, alice, _bob, uri) = mount_with_value().await;
         let r = send(&st, raw_req("DELETE", &uri, Some(&alice), "", b"", &[])).await;
@@ -26904,7 +27057,9 @@ async fn method_mismatch_405_on_cases() {
 }
 
 #[tokio::test]
-async fn secrets_mount_delete_by_cases() {
+async fn secrets_mount_delete_cases() {
+    /// Negative: a caller with no delete authority gets 403 for a malformed header, and
+    /// the secret survives.
     async fn secrets_mount_delete_by_a_non_deleter_is_403_whatever_the_header() {
         let (st, backend, _alice, bob, uri) = mount_with_value().await;
         for (name, val) in [("if-match", &b"abc"[..]), ("if-match", b"\"stale\""), ("if-none-match", b"*")] {
@@ -26913,6 +27068,8 @@ async fn secrets_mount_delete_by_cases() {
         }
         assert!(backend.versions.lock().unwrap().contains_key(MOUNT_PATH), "the secret survives");
 }
+    /// Negative: a mount PUT by a caller with no write authority is 403 whatever the
+    /// precondition header, never the 400 that would tell them about the header rule.
     async fn secrets_mount_put_by_a_non_writer_is_403_whatever_the_header() {
         let (st, backend, _alice, bob, uri) = mount_with_value().await;
         let before = backend.versions.lock().unwrap().get(MOUNT_PATH).copied();
@@ -26926,6 +27083,8 @@ async fn secrets_mount_delete_by_cases() {
         }
         assert_eq!(backend.versions.lock().unwrap().get(MOUNT_PATH).copied(), before, "nothing written");
 }
+    /// The owner sending a malformed `If-None-Match` is told it is malformed, not that
+    /// the value "has no ETag".
     async fn secrets_mount_put_malformed_header_message_says_malformed() {
         let (st, _backend, alice, _bob, uri) = mount_with_value().await;
         let r = send(
@@ -26937,6 +27096,9 @@ async fn secrets_mount_delete_by_cases() {
         let b = body_str(&r);
         assert!(!b.contains("no ETag"), "a malformed header is not an ETag complaint: {b}");
 }
+    /// Negative: in coupled mode a caller who may delete the object but not its bound
+    /// verb gets 403 for a malformed or stale precondition, never 400 or 412, and
+    /// nothing is removed.
     async fn coupled_cascade_checks_verb_authority_before_the_precondition() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let store = Arc::new(MemStore::new());
@@ -27046,13 +27208,15 @@ async fn verb_unreadable_write_is_not_found(atomic: bool) {
 }
 
 #[tokio::test]
-async fn verb_set_at_cases() {
+async fn verb_set_cases() {
     async fn verb_set_at_on_an_unreadable_object_is_not_found() {
         verb_unreadable_write_is_not_found(false).await;
 }
     async fn verb_set_at_on_an_unreadable_object_is_not_found_atomic_invocation() {
         verb_unreadable_write_is_not_found(true).await;
 }
+    /// `set-at-if` is a conditional-consistency feature; under atomic invocation it is refused
+    /// before any existence check, so there the two targets must simply answer the same.
     async fn verb_set_at_if_on_an_unreadable_object_is_not_found() {
         let Some((st, alice, bob)) = verb_write_state(false, true).await else { return };
         assert_eq!(verb_write(&st, &alice, "ws/priv").await, "wrote", "vacuity: the owner may write it");
@@ -27209,7 +27373,9 @@ const R3_CREATE_WITH_POLICY_FOR_BOB: &str = r#"{"x":"1","$policy":{"read":["sub:
 // ---- Part A: data plane --------------------------------------------------------------------
 
 #[tokio::test]
-async fn coupled_cascade_refusal_to_cases() {
+async fn coupled_cascade_refusal_cases() {
+    /// A coupled DELETE by a caller who may delete the object but not read it, and who lacks authority
+    /// over a bound verb, is answered as for an absent object; a reader gets the honest 403.
     async fn coupled_cascade_refusal_to_a_non_reader_is_not_found() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let store = Arc::new(MemStore::new());
@@ -27240,6 +27406,9 @@ async fn coupled_cascade_refusal_to_cases() {
         assert_eq!(r, absent, "answered exactly as an absent object");
         assert_eq!(get_as(&st, "/v1/r3np:v/code", &bob).await.0, StatusCode::OK, "the verb survived");
 }
+    /// A write that no client may make at all (a host-managed system field) is refused the same way
+    /// whether the target exists and is unreadable or holds nothing: the refusal never depends on
+    /// stored state, so it is not turned into not-found.
     async fn reserved_field_write_answers_alike_for_unreadable_and_absent() {
         let (st, _alice, bob) = governed_private_state().await;
         let body = br#"{"$create_time":"x"}"#;
@@ -27248,6 +27417,8 @@ async fn coupled_cascade_refusal_to_cases() {
         assert_ne!(absent.status, StatusCode::NOT_FOUND, "a reserved-field refusal is not a not-found: {}", absent.body);
         assert_eq!(unreadable, absent);
 }
+    /// A JSON PUT by a caller who may read the anchor but not the object, and may not write under it,
+    /// gets the answer a PUT at a free path under that anchor gets (the anchor's 403, same detail).
     async fn r3_json_put_by_a_non_reader_equals_the_free_path_answer_under_a_readable_anchor() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
@@ -27296,7 +27467,8 @@ async fn r3_governed_no_anchor_fixture(store: Arc<dyn Store>) -> R3Fx {
 }
 
 #[tokio::test]
-async fn r3_delete_by_a_cases() {
+async fn r3_delete_cases() {
+    /// A DELETE keeps the absent answer (404) even where a PUT at a free path under the anchor is a 403.
     async fn r3_delete_by_a_non_reader_stays_not_found_under_a_readable_anchor() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
@@ -27308,6 +27480,8 @@ async fn r3_delete_by_a_cases() {
             assert_eq!(fx.snapshot(&secret).await.0, StatusCode::OK, "[{n}] still stored");
         }
 }
+    /// An anchor that refuses the caller both write and read answers 404 for a hidden object and for a
+    /// free path alike, for JSON, binary and DELETE.
     async fn r3_a_private_anchor_answers_not_found_for_hidden_and_free_alike() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
@@ -27325,6 +27499,8 @@ async fn r3_delete_by_a_cases() {
             assert_eq!(hd, fd, "[{n}] delete");
         }
 }
+    /// Governed creation with no anchor: a write without `$policy` is answered with the creation
+    /// rules' 403 whether the object exists or not.
     async fn r3_governed_creation_without_an_anchor_answers_a_plain_write_as_a_free_path() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
@@ -27340,6 +27516,8 @@ async fn r3_delete_by_a_cases() {
             assert_eq!(fx.snapshot(&hidden).await, before, "[{n}] unchanged");
         }
 }
+    /// A write that carries `$policy` would be admitted at a free path, so for a non-reader of an
+    /// existing object it is 404 and nothing (data, owner, policy) changes.
     async fn r3_governed_creation_without_an_anchor_answers_a_policy_write_as_not_found() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
@@ -27412,7 +27590,9 @@ async fn r3_bound_set_default_host(atomic: bool) {
 }
 
 #[tokio::test]
-async fn r3_a_write_a_cases() {
+async fn r3_a_write_cases() {
+    /// A default host (no anchor, no governed creation): a write a free path would accept is 404 when
+    /// the object exists and the caller may not read it, and creates or changes nothing.
     async fn r3_a_write_a_free_path_would_accept_is_not_found_for_a_non_reader_on_a_default_host() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
@@ -27570,10 +27750,13 @@ async fn r3_bound_set_under_cases() {
 }
 
 #[tokio::test]
-async fn r3_patch_through_an_cases() {
+async fn r3_patch_cases() {
     async fn r3_patch_through_an_update_accessor_answers_alike_for_unreadable_and_absent_atomic_invocation() {
         r3_patch_accessor(true).await;
 }
+    /// `set-at-if` decides authority before it compares: a non-reader gets the absent answer and a
+    /// reader without write access gets `forbidden`, never `precondition-failed`, even with a wrong
+    /// expected value.
     async fn r3_set_at_if_decides_authority_before_the_compare() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
@@ -27600,6 +27783,8 @@ async fn r3_patch_through_an_cases() {
             assert!(reader.contains("forbidden") && !reader.contains("precondition"), "[{n}] a reader without write: {reader}");
         }
 }
+    /// `$owner` written to an ungoverned path: an object the caller cannot read is answered as an
+    /// absent path is (the refusal to change the owner), and an absent path is not created.
     async fn r3_owner_put_on_an_ungoverned_path_answers_alike_for_unreadable_and_absent() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
@@ -27616,6 +27801,8 @@ async fn r3_patch_through_an_cases() {
             assert_eq!(fx.snapshot(&hidden).await, before, "[{n}] unchanged");
         }
 }
+    /// The 404 a data-plane PUT or DELETE gives names object data, as GET's does, for an absent and for
+    /// an unreadable object alike.
     async fn r3_data_plane_not_found_detail_names_object_data_like_get() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
@@ -27725,6 +27912,7 @@ async fn r3_mount_birth(atomic: bool) {
 
 #[tokio::test]
 async fn r3_secret_mount_put_cases() {
+    /// A non-reader's mediated `{"value"}` PUT on an existing slot is answered as at an absent sibling.
     async fn r3_secret_mount_put_by_a_non_reader_equals_the_absent_sibling() {
         let (st, backend, _alice, bob) = r3_mount_fixture(false, false).await.unwrap();
         let body = br#"{"value":"sk_bob"}"#;
@@ -27734,6 +27922,8 @@ async fn r3_secret_mount_put_cases() {
         assert_eq!(hidden, absent, "the mount PUT must not tell a non-reader the slot exists");
         assert!(backend.versions.lock().unwrap().is_empty(), "the backend was never reached");
 }
+    /// Refusals that do not depend on stored state keep their 403, and are the same for an existing
+    /// slot and an absent one: a shared-scoped member and a host-managed field.
     async fn r3_secret_mount_put_stateless_refusals_are_403_for_existing_and_absent() {
         let Some(demo) = read_artifact(DEMO) else {
             return crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
@@ -27844,6 +28034,8 @@ async fn r3_property_plane(binding: crate::policy::ObjectBinding) {
 
 #[tokio::test]
 async fn r3_strict_deploy_onto_cases() {
+    /// Under `strict`, a deploy onto an existing object the caller does not own and cannot read is
+    /// answered as a deploy onto an absent object (409 object-binding); a reader keeps the 403.
     async fn r3_strict_deploy_onto_a_hidden_object_equals_the_absent_object_answer() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         for b in crate::tests::grants_tests::backends() {
@@ -27865,6 +28057,9 @@ async fn r3_strict_deploy_onto_cases() {
     async fn r3_strict_verb_property_write_on_a_hidden_object_equals_the_absent_object_answer() {
         r3_property_plane(crate::policy::ObjectBinding::Strict).await;
 }
+    /// `implicit` is ungated: a deploy onto someone else's hidden object is accepted. In the coupled
+    /// modes an owner whose own `$policy.read` excludes them still deploys (authorized requests proceed
+    /// whatever the caller may read).
     async fn r3_implicit_stays_ungated_and_an_owner_who_cannot_read_still_deploys() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         for b in crate::tests::grants_tests::backends() {
@@ -28071,7 +28266,8 @@ overlap_tests! {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn coupled_delete_removes_a_cases() {
+async fn coupled_delete_removes_cases() {
+    /// The other order: the write completes first, then the DELETE removes what it wrote.
     async fn coupled_delete_removes_a_definition_whose_write_completed_first() {
         let binding = crate::policy::ObjectBinding::Strict;
         for w in ALL_PROP_WRITES {
@@ -28082,6 +28278,7 @@ async fn coupled_delete_removes_a_cases() {
             assert_no_definition(&fx, &ctx).await;
         }
 }
+    /// A pattern definition anchored at the object goes with it, as an exact one does.
     async fn coupled_delete_removes_a_pattern_definition_anchored_at_the_object() {
         let binding = crate::policy::ObjectBinding::Strict;
         let Some(fx) = anchor_fx(binding, true).await else { return };
@@ -28176,13 +28373,14 @@ async fn r3p_cas(anchor: Option<&str>) {
 }
 
 #[tokio::test]
-async fn r3p_json_put_if_cases() {
+async fn r3p_json_put_cases() {
     async fn r3p_json_put_if_match_by_a_non_reader_equals_the_absent_path_answer() {
         r3p_put_parity(false).await;
 }
     async fn r3p_binary_put_if_match_by_a_non_reader_equals_the_absent_path_answer() {
         r3p_put_parity(true).await;
 }
+    /// The same rule for a conditional DELETE of an object the caller may not read.
     async fn r3p_delete_if_match_by_a_non_reader_equals_the_absent_path_answer() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
@@ -28248,10 +28446,11 @@ async fn r3p_mount_fixture(
 }
 
 #[tokio::test]
-async fn r3p_set_at_if_cases() {
+async fn r3p_set_cases() {
     async fn r3p_set_at_if_wrong_expected_on_a_hidden_object_with_no_anchor_equals_absent() {
         r3p_cas(None).await;
 }
+    /// The private-anchor case keeps the absent answer (the creation is refused before any compare).
     async fn r3p_set_at_if_wrong_expected_under_a_private_anchor_equals_absent() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
@@ -28269,6 +28468,8 @@ async fn r3p_set_at_if_cases() {
             assert_eq!(fx.call(&fx.bob, &cas, &priv_, &[&priv_]).await, absent, "[{n}]");
         }
 }
+    /// A non-reader's mediated PUT with `If-Match` on an existing slot is answered as at an absent
+    /// sibling, whatever that answer is.
     async fn r3p_secret_mount_put_if_match_by_a_non_reader_equals_the_absent_sibling() {
         let (st, backend, _alice, bob) = r3p_mount_fixture(crate::policy::ObjectBinding::Implicit, false, true, false).await;
         let body = br#"{"value":"sk_bob"}"#;
@@ -28285,6 +28486,9 @@ async fn r3p_set_at_if_cases() {
         }
         assert!(backend.versions.lock().unwrap().is_empty(), "the backend was never reached");
 }
+    /// Under governed creation, a slot that carries its own `$policy` is answered to a non-reader
+    /// with "there is nothing to write" (404), never with the creation gate's 403: a mediated
+    /// creation carries its own `$policy`, so the free path clears that gate.
     async fn r3p_secret_mount_put_on_a_governed_slot_with_its_own_policy_answers_not_found_to_a_non_reader() {
         let (st, backend, _alice, bob) = r3p_mount_fixture(crate::policy::ObjectBinding::Implicit, true, true, false).await;
         let body = br#"{"value":"sk_bob"}"#;
@@ -28361,6 +28565,8 @@ async fn r4_empty_put_changes_nothing(fx: &R3Fx, n: &str, hidden: &str, free: &s
 
 #[tokio::test]
 async fn r3p_secret_mount_delete_cases() {
+    /// Under `strict` binding, deleting a secrets-mount object removes every verb definition
+    /// anchored at it, as the ordinary data-plane DELETE does.
     async fn r3p_secret_mount_delete_removes_definitions_anchored_at_the_slot_under_strict() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let binding = crate::policy::ObjectBinding::Strict;
@@ -28374,6 +28580,8 @@ async fn r3p_secret_mount_delete_cases() {
         let (_, disc) = get(&st, "/.well-known/restact").await;
         assert!(!disc.contains(&format!("{MOUNT_PATH}:m")), "discovery still lists the definition");
 }
+    /// When the anchor's lock cannot be taken, a verb-property write answers 503 with a fixed
+    /// message; the lock error's text never reaches the response body.
     async fn r3p_verb_property_write_lock_failure_answers_503_without_the_internal_error_text() {
         let Some(fx) = anchor_fx(crate::policy::ObjectBinding::Strict, false).await else { return };
         let AnchorFx { st, alice, url_route, .. } = fx;
@@ -28391,6 +28599,9 @@ async fn r3p_secret_mount_delete_cases() {
         assert!(h.contains_key(header::CONTENT_TYPE));
         assert!(!body.contains(R3P_INTERNAL_TEXT), "the 503 body must not carry the internal error text: {body}");
 }
+    /// An editor the anchor admits to write is refused for an existing owner-only slot exactly as for
+    /// an absent slot under the same anchor (a create under a marked anchor is the anchor owner's
+    /// act), whatever the body carries, and the slot is left as it was.
     async fn r4_editor_put_to_a_hidden_slot_under_a_marked_anchor_equals_the_absent_slot_answer() {
         let (st, backend, alice, bob) = secrets_editor_state().await;
         let uri = format!("/v1/{MOUNT_PATH}");
@@ -28436,7 +28647,7 @@ async fn r3p_secret_mount_delete_cases() {
 }
 
 #[tokio::test]
-async fn r4_empty_put_by_cases() {
+async fn r4_empty_put_cases() {
     async fn r4_empty_put_by_a_non_reader_under_a_private_anchor_equals_the_absent_path_answer() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
@@ -28446,6 +28657,8 @@ async fn r4_empty_put_by_cases() {
             r4_empty_put_changes_nothing(&fx, n, &fx.p("ws/priv"), &fx.p("ws/ghost"), StatusCode::NOT_FOUND).await;
         }
 }
+    /// Where a free path would accept the write, a non-reader's write to the existing object is the
+    /// answer its same write with a property gets, never a success.
     async fn r4_empty_put_by_a_non_reader_on_a_default_host_answers_as_a_write_with_a_property() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
@@ -28461,6 +28674,7 @@ async fn r4_empty_put_by_cases() {
             assert_eq!(r4_updated_subject(&fx, &hid).await, "alice", "[{n}] provenance still names the prior writer");
         }
 }
+    /// A caller who can read an object but not write it gets the 403 a non-empty body gets.
     async fn r4_empty_put_by_a_reader_without_write_authority_is_the_403_a_property_write_gets() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
@@ -28480,6 +28694,9 @@ async fn r4_empty_put_by_cases() {
             assert_eq!(fx.put(&fx.alice, &open, "{}").await, StatusCode::NO_CONTENT, "[{n}] the owner's empty write");
         }
 }
+    /// The host operator holds no read-all: on a pattern-route verb its property write at an
+    /// existing instance it cannot read is answered as at an absent instance, the answer a
+    /// non-operator gets.
     async fn r4_operator_pattern_verb_property_write_on_a_hidden_instance_equals_the_absent_instance_answer() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         for b in crate::tests::grants_tests::backends() {
@@ -28540,6 +28757,9 @@ mod gap_669 {
 
     #[tokio::test]
     async fn a_signalled_gap_reaches_cases() {
+        /// A reader who loses read access (or whose topic object is deleted) after subscribing still gets the
+        /// gap the bus signals: it says nothing about any object, and dropping it is silent loss. Alice's
+        /// stream on a topic she can still read is the control that the signal was sent.
         async fn a_signalled_gap_reaches_a_subscriber_whose_read_was_revoked() {
             let st = auth_state();
             let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
@@ -28566,6 +28786,7 @@ mod gap_669 {
             assert!(b.contains("event: gap"), "a revoked reader must still be told of a gap: {b:?}");
             assert!(!b.contains("id:"), "and the frame sets no resume id: {b:?}");
     }
+        /// The same when the topic's object is deleted while the stream is open.
         async fn a_signalled_gap_reaches_a_subscriber_whose_topic_object_was_deleted() {
             let st = auth_state();
             let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
@@ -28585,6 +28806,8 @@ mod gap_669 {
             let g = sse_drain(&mut gone, 1500).await;
             assert!(g.contains("event: gap"), "a stream on a deleted topic object must still be told of a gap: {g:?}");
     }
+        /// The tap's gap reaches the subscription-delivery loop, which cannot match it to any subscription:
+        /// the loop must say so in the log (a warning naming the gap), as it does for a lagged receiver.
         async fn the_subscription_loop_warns_when_the_tap_carries_a_gap() {
             let layer = crate::telemetry::test_capture::CaptureLayer::new();
             let _g = tracing::subscriber::set_default(tracing_subscriber::layer::SubscriberExt::with(
@@ -28757,13 +28980,15 @@ async fn pc_write_refusals(atomic: bool) {
 }
 
 #[tokio::test]
-async fn pc576_accessor_write_with_cases() {
+async fn pc576_accessor_write_cases() {
     async fn pc576_accessor_write_with_a_precondition_is_refused_400_and_never_runs() {
         pc_write_refusals(false).await;
 }
     async fn pc576_accessor_write_refusal_is_unchanged_under_atomic_invocation() {
         pc_write_refusals(true).await;
 }
+    /// A refused request writes no idempotency record: the same key, resent without the header,
+    /// runs the accessor for the first time.
     async fn pc576_refused_accessor_post_writes_no_idempotency_record() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
@@ -28782,6 +29007,8 @@ async fn pc576_accessor_write_with_cases() {
             assert!(fx.ran(&path).await, "[{n}] the retry without the header runs the accessor");
         }
 }
+    /// Anonymous is 401 (M3) and a read-only delegated grant is 403 `delegation-bound`, both ahead
+    /// of the precondition 400, malformed or not; the accessor does not run.
     async fn pc576_auth_and_delegation_gates_answer_before_the_precondition_refusal() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
@@ -28924,6 +29151,8 @@ async fn pc576_accessor_read_malformed_cases() {
             }
         }
 }
+    /// `?meta=policy`: after its manage gate a tag-list `If-Match` that holds no current tag is
+    /// 412 and a malformed value 400; a stranger is answered as without the header (no oracle).
     async fn pc576_meta_policy_evaluates_preconditions_after_its_manage_gate() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
@@ -28953,6 +29182,8 @@ async fn pc576_accessor_read_malformed_cases() {
             }
         }
 }
+    /// An SSE subscribe with any precondition is 400, after its read gate: a caller who may not
+    /// read the object is answered as without the header.
     async fn pc576_sse_subscribe_with_a_precondition_is_400_after_the_read_gate() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
@@ -28984,6 +29215,7 @@ async fn pc576_accessor_read_malformed_cases() {
             }
         }
 }
+    /// An ACTION carrying `If-Match` / `If-None-Match` is 400 invalid-input and the verb never runs.
     async fn pc659_verb_route_action_with_a_precondition_is_refused_400_and_never_runs() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
@@ -29022,7 +29254,9 @@ async fn pc576_accessor_read_malformed_cases() {
 }
 
 #[tokio::test]
-async fn pc659_async_action_with_cases() {
+async fn pc659_async_action_cases() {
+    /// `Prefer: respond-async` does not get an action past the refusal: 400, the verb never runs and
+    /// no operation is created.
     async fn pc659_async_action_with_a_precondition_is_refused_and_creates_no_operation() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
@@ -29042,6 +29276,8 @@ async fn pc659_async_action_with_cases() {
             assert_eq!(ops0, ops1, "[{n}] no operation was created");
         }
 }
+    /// The action refusal applies only to a deployed action: an undeployed verb stays 404 and a POST
+    /// to a function stays 405 with its `Allow` header, whatever the precondition headers say.
     async fn pc659_route_answers_keep_their_status_when_a_precondition_is_present() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
@@ -29059,6 +29295,7 @@ async fn pc659_async_action_with_cases() {
             assert!(h.get(header::ALLOW).is_some(), "[{n}] Allow present");
         }
 }
+    /// The refusal names the route as `/v1/<route>`.
     async fn pc659_action_refusal_names_the_v1_route() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
@@ -29072,6 +29309,8 @@ async fn pc659_async_action_with_cases() {
             assert!(body.contains(&format!("/v1/{route}")), "[{n}] detail names /v1/<route>: {body}");
         }
 }
+    /// A function's 304 is cache-marked like the data plane's blob 304; `If-Match` is checked first
+    /// and strongly; `If-None-Match: *` matches any output.
     async fn pc659_verb_route_function_304_headers_precedence_and_strong_if_match() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
@@ -29113,6 +29352,8 @@ async fn pc_fn_fx(b: &crate::tests::grants_tests::Backend) -> Option<(Pc, String
 
 #[tokio::test]
 async fn pc659_verb_route_function_cases() {
+    /// Already right today: the exact output tag in `If-None-Match` is 304, the current tag in
+    /// `If-Match` is 200.
     async fn pc659_verb_route_function_exact_if_none_match_and_current_if_match_keep_their_answers() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
@@ -29181,7 +29422,7 @@ async fn put_typed_as_alice(
 }
 
 #[tokio::test]
-async fn unlabelled_json_put_is_cases() {
+async fn unlabelled_json_put_cases() {
     async fn unlabelled_json_put_is_415_and_writes_nothing() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
@@ -29208,6 +29449,7 @@ async fn unlabelled_json_put_is_cases() {
             assert!(got.contains("old") && !got.contains("new"), "[{n}] unchanged: {got}");
         }
 }
+    /// Green pin: every labelled JSON body still merges.
     async fn labelled_json_puts_still_merge() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
@@ -29223,6 +29465,7 @@ async fn unlabelled_json_put_is_cases() {
             }
         }
 }
+    /// Green pin: a non-JSON type still stores a binary value.
     async fn binary_put_with_a_type_still_stores_a_blob() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
@@ -29247,6 +29490,8 @@ async fn unlabelled_json_put_is_cases() {
             );
         }
 }
+    /// Green pin: an empty body with no type is not the unlabelled-write refusal. Today it is a
+    /// 400 `invalid-input` (an empty body is not a JSON object), and it must stay that, not 415.
     async fn empty_unlabelled_put_keeps_its_current_answer() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
@@ -29286,6 +29531,7 @@ async fn put_cts_as_alice(
 
 #[tokio::test]
 async fn repeated_content_type_put_cases() {
+    /// Two `Content-Type` lines are refused in either order, and nothing is written; one line works.
     async fn repeated_content_type_put_is_415_and_writes_nothing() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
@@ -29303,6 +29549,7 @@ async fn repeated_content_type_put_cases() {
             assert_eq!(s, StatusCode::CREATED, "[{n}] one line still works: {body}");
         }
 }
+    /// A blank media type counts as no type: a body is the 415, an empty body keeps its 400.
     async fn blank_content_type_put_counts_as_none() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
@@ -29319,6 +29566,7 @@ async fn repeated_content_type_put_cases() {
             }
         }
 }
+    /// Ordering pin: under auth the M3 gate answers an anonymous unlabelled PUT first (401, not 415).
     async fn anonymous_unlabelled_put_is_401_before_415() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
@@ -29328,6 +29576,8 @@ async fn repeated_content_type_put_cases() {
             assert_eq!(s, StatusCode::UNAUTHORIZED, "[{n}] {}", String::from_utf8_lossy(&body));
         }
 }
+    /// Ordering pin: a path a deployed `:update` accessor serves gets the body unparsed, so an
+    /// unlabelled PUT reaches the accessor.
     async fn unlabelled_put_reaches_an_update_accessor() {
         if !artifact(JS_RUNNER).exists() {
             crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js-runner");
@@ -29374,7 +29624,8 @@ async fn repeated_content_type_put_cases() {
 }
 
 #[tokio::test]
-async fn unlabelled_put_on_a_cases() {
+async fn unlabelled_put_cases() {
+    /// Ordering pin: on a secrets-mount path an unlabelled `{"value":...}` is the 415 and creates nothing.
     async fn unlabelled_put_on_a_mount_path_is_415_and_creates_nothing() {
         let (st, backend, alice, _bob) = r3_mount_fixture(false, false).await.unwrap();
         let req = Request::builder()
@@ -29388,6 +29639,8 @@ async fn unlabelled_put_on_a_cases() {
         assert!(backend.versions.lock().unwrap().is_empty(), "the backend was never reached");
         assert_eq!(get_as(&st, &format!("/v1/{R3_OTHER_SLOT}"), &alice).await.0, StatusCode::NOT_FOUND);
 }
+    /// A comma-joined or slash-less type is refused like a missing one, on both backends, and
+    /// nothing is written; a plain parameterised JSON type still merges.
     async fn malformed_content_type_put_is_415_and_writes_nothing() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
@@ -29408,6 +29661,9 @@ async fn unlabelled_put_on_a_cases() {
             assert_eq!(s, StatusCode::CREATED, "[{n}] control: {body}");
         }
 }
+    /// A Content-Type with a non-ASCII parameter reads as absent at the 415 gate (`header_str` is
+    /// `to_str().ok()`), so the PUT is refused there and nothing is stored. The write core's own
+    /// refusal of such a type is pinned at the executor level.
     async fn non_ascii_content_type_put_is_refused_and_writes_nothing() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
@@ -29426,6 +29682,7 @@ async fn unlabelled_put_on_a_cases() {
             assert_eq!(get_as(&st, "/v1/nonascii/o", &tok).await.0, StatusCode::NOT_FOUND, "[{n}] nothing was written");
         }
 }
+    /// ADR-0126 D3: a tab in the Content-Type is never read as JSON and the blob write answers 422.
     async fn tab_in_content_type_put_is_422_and_stores_nothing() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
@@ -29453,6 +29710,11 @@ async fn unlabelled_put_on_a_cases() {
 // ==================================================================
 #[tokio::test]
 async fn issue_815_cases() {
+    // =========================================================================
+    // restact#815 (ADR-0136 D6, D8 step 1): typed values in the store, no observable change
+    // ==================================================================
+    /// Regression pin (flipped by #816, ADR-0136 D6): the data plane admits a non-string member and
+    /// stores it typed; before #816 it answered `400 must be a string value`.
     async fn issue_815_data_plane_stores_non_string_members_typed() {
         let st = auth_state();
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
@@ -29480,6 +29742,8 @@ async fn issue_815_cases() {
             assert_eq!(got["n"], want, "[{n}] stored typed");
         }
 }
+    /// Regression pin (flipped by #816): the embedding seam stores a non-string value typed, and the
+    /// number rule still refuses one outside the range.
     async fn issue_815_route_executor_object_put_stores_typed_and_refuses_out_of_range() {
         let st = auth_state();
         let re = crate::RouteExecutor::new(&st, crate::auth::Principal::anonymous());
@@ -29496,6 +29760,8 @@ async fn issue_815_cases() {
         }
         assert!(re.object_get("t815/route2", &anon).is_none(), "nothing stored");
 }
+    /// D6: a stored non-string `$` member (seeded through the store; the data plane cannot write
+    /// one) is unparseable: the readers deny and report no owner. They never coerce it to a string.
     async fn issue_815_non_string_dollar_members_fail_closed() {
         let store = Arc::new(MemStore::new());
         let exec = WasmtimeExecutor::new(store.clone()).expect("exec");
@@ -29547,6 +29813,10 @@ async fn issue_815_cases() {
         let b = String::from_utf8_lossy(&b).to_string();
         assert!(s != StatusCode::OK && !b.contains("SECRET815"), "anonymous read of a non-string $owner leaked: {s} {b}");
 }
+    /// D6 under policy inheritance (ADR-0062): a marked anchor whose stored `$owner` is a non-string
+    /// (seeded through the store) governs its children as "no owner matches", never as `anonymous`.
+    /// The anchor's owner-only read denies a stranger, and the creation gate (ADR-0085 `write:["owner"]`)
+    /// refuses an anonymous creating write under it through the embedding seam.
     async fn issue_815_non_string_anchor_owner_fails_closed_under_inheritance() {
         let store = Arc::new(MemStore::new());
         let mut exec = WasmtimeExecutor::new(store.clone()).expect("exec");
@@ -29599,7 +29869,8 @@ async fn issue_815_cases() {
 // =========================================================================
 
 #[tokio::test]
-async fn pn_policy_null_on_cases() {
+async fn pn_policy_null_cases() {
+    /// An existing mount slot cannot lose its policy: 422, and the slot stays owner-only.
     async fn pn_policy_null_on_an_existing_secrets_slot_is_422_and_the_slot_stays_owner_only() {
         let (st, backend, alice, bob) = secrets_editor_state().await;
         let uri = format!("/v1/{MOUNT_PATH}");
@@ -29618,6 +29889,7 @@ async fn pn_policy_null_on_cases() {
         let absent = r4_absent_slot_status(&st, &bob, br#"{"$policy":null}"#).await;
         assert_eq!(put_json_as(&st, &uri, &bob, br#"{"$policy":null}"#).await, absent, "a non-reader gets the free-slot answer");
 }
+    /// An all-null PUT at a free mount path is `PUT {}` there: a birth-stamped, owner-only, valueless slot.
     async fn pn_all_null_put_at_a_free_secrets_path_creates_a_birth_stamped_slot() {
         let (st, backend, alice, bob) = secrets_editor_state().await;
         let uri = format!("/v1/{MOUNT_PATH}");
@@ -29631,6 +29903,8 @@ async fn pn_policy_null_on_cases() {
         }
         let _ = uri;
 }
+    /// An ownerless legacy slot (attributes, no `$owner`) sent `$policy: null` is answered as `PUT {}`
+    /// there: the owner-only birth policy lands, and the slot is hidden from an editor.
     async fn pn_policy_null_on_an_ownerless_legacy_slot_gets_the_owner_only_birth_policy() {
         let mut results = Vec::new();
         for (i, body) in [&b"{}"[..], &br#"{"$policy":null}"#[..]].into_iter().enumerate() {
@@ -29659,6 +29933,7 @@ async fn pn_policy_null_on_cases() {
 
 #[tokio::test]
 async fn pn_null_beside_value_cases() {
+    /// `value` and `version` keep their rules beside a `null`.
     async fn pn_null_beside_value_on_a_secrets_slot_is_400_and_nothing_is_stored() {
         let (st, backend, alice, _bob) = secrets_editor_state().await;
         let uri = format!("/v1/{MOUNT_PATH}");
@@ -29674,6 +29949,7 @@ async fn pn_null_beside_value_cases() {
         assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::NOT_FOUND, "nothing was created");
         assert!(backend.versions.lock().unwrap().get(MOUNT_PATH).is_none(), "the backend was never reached");
 }
+    /// An existing connector keeps its born-governed policy: removal is the born-governed refusal.
     async fn pn_policy_null_under_the_connector_prefix_is_the_born_governed_refusal() {
         let st = egress_state(true);
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
@@ -29872,7 +30148,12 @@ impl MountPins {
 }
 
 #[tokio::test]
-async fn secret_mount_cases_2() {
+async fn secret_mount_slot_write_never_reaches_cases() {
+    /// No guest ever holds a secrets-mount slot's value (ADR-0087 D4/R1): an uploaded accessor deployed
+    /// at the slot pattern, or at an ancestor of it, must never receive a `{"value":..}` write aimed at a
+    /// slot. Either the deploy is refused, or the write is served by the mediated path (or refused) and
+    /// the accessor does not run. The accessor here is the echo example, so an accessor that ran would
+    /// return the caller's body verbatim.
     async fn secret_mount_slot_write_never_reaches_an_uploaded_accessor() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         // (deployed route, HTTP method that resolves to it)
@@ -29924,6 +30205,8 @@ async fn secret_mount_cases_2() {
         }
         assert!(fails.is_empty(), "{} failing case(s):\n{}", fails.len(), fails.join("\n"));
 }
+    /// With `:set`/`:create` accessors deployed on and above the slot, OPTIONS on the slot omits PATCH
+    /// and POST, and a PATCH's 405 `Allow` omits PATCH.
     async fn secret_mount_options_and_allow_ignore_accessors() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let (st, _backend) = secrets_state();
@@ -29964,6 +30247,7 @@ async fn secret_mount_cases_2() {
         let allow = h.get(header::ALLOW).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
         assert!(allow.contains("PATCH") && allow.contains("POST"), "control Allow: {allow}");
 }
+    /// A GET on a slot is served by the data plane even when an ancestor `:get` accessor is deployed.
     async fn secret_mount_get_ignores_an_ancestor_get_accessor() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let (st, _backend) = secrets_state();
@@ -29977,6 +30261,8 @@ async fn secret_mount_cases_2() {
         assert_eq!(s, StatusCode::OK, "{out}");
         assert!(out.contains("\"version\":\"1\"") && !out.contains("restact_verb"), "the data plane answered: {out}");
 }
+    /// ADR-0087 D4: no verb receives a mount slot's value. A create and a rotation under accessors on and
+    /// above the slot and an ancestor hook: no accessor runs, and no hook, event or stored object sees it.
     async fn secret_mount_value_never_reaches_an_accessor_a_hook_or_an_event() {
         let p = mount_pins("alice");
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
@@ -30037,7 +30323,9 @@ async fn secret_mount_cases_2() {
 }
 
 #[tokio::test]
-async fn secret_mount_value_never_cases() {
+async fn secret_mount_value_cases() {
+    /// The attack the Connectors draft's "No accessor dispatch" rule names: bob registers an ancestor `onChange` hook, alice grants bob read on her
+    /// reference and then rotates. Bob's hook fires (it could not before the grant) and never sees the value.
     async fn secret_mount_value_never_reaches_a_granted_readers_hook() {
         let p = mount_pins("bob");
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
@@ -30060,6 +30348,8 @@ async fn secret_mount_value_never_cases() {
         assert!(p.accessor_runs.lock().unwrap().is_empty(), "no accessor ran: {:?}", p.accessor_runs.lock().unwrap());
         p.assert_value_absent(&alice, &["onCreate", "onChange", "onChange"]).await;
 }
+    /// A pre-mount `value` member at a mount path never comes back through the verb-tier reads: bound
+    /// `get`, `get-at`, `query` rows and `orderBy:"value"`, and `shape` (which lists readable names).
     async fn legacy_stored_value_member_is_never_returned_to_a_verb() {
         if !artifact(JS_RUNNER).exists() {
             crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js-runner");
@@ -30107,6 +30397,8 @@ async fn secret_mount_value_never_cases() {
         assert!(!out.contains("\"value\""), "a read surface names the value member: {out}");
         assert_eq!(v.get("ctl").and_then(|x| x.as_str()), Some("1"), "control: version still readable: {out}");
 }
+    /// A plaintext `value` member stored before the mount existed is never returned by a read path,
+    /// and the next mediated write drops it from storage.
     async fn legacy_stored_value_member_on_a_mount_path_is_never_returned_and_is_dropped_on_put() {
         let store = Arc::new(MemStore::new());
         let mut exec = WasmtimeExecutor::new(store.clone()).expect("exec");
@@ -30127,6 +30419,8 @@ async fn secret_mount_value_never_cases() {
         assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"second"}"#).await, StatusCode::NO_CONTENT);
         assert!(!store.get_attrs(MOUNT_PATH).unwrap().contains_key("value"), "the put dropped the stored member");
 }
+    /// A mediated DELETE of a slot still runs when a `:delete` accessor is deployed at the slot pattern
+    /// or at an ancestor: the backend purge happens and the accessor does not run.
     async fn secret_mount_delete_is_mediated_despite_a_delete_accessor() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let mut fails: Vec<String> = Vec::new();
@@ -30203,6 +30497,7 @@ fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
 
 #[tokio::test]
 async fn ancestor_accessor_still_serves_cases() {
+    /// Control: an ancestor accessor of the mount still serves a non-mount object under it.
     async fn ancestor_accessor_still_serves_a_non_mount_object() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let (st, _backend) = secrets_state();
@@ -30221,6 +30516,8 @@ async fn ancestor_accessor_still_serves_cases() {
         // The demo component answers any command with `unknown-command` naming the verb: only the accessor does that.
         assert!(out.contains("ACCESSOR-RAN-MARKER") && out.contains("\"restact_verb\":\":update\""), "the accessor served the non-mount object: {s} {out}");
 }
+    /// A pre-mount `value` at a mount path is not inherited by a descendant that declares `value`
+    /// `inherit`, and `orderBy:"value"` never ranks the slot by it.
     async fn legacy_stored_value_member_is_neither_inherited_nor_ordered_on() {
         if !artifact(JS_RUNNER).exists() {
             crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js-runner");
@@ -30287,6 +30584,8 @@ async fn ancestor_accessor_still_serves_cases() {
         );
         assert!(out.contains("\"path\":\"ws/w1/secrets/stripe-key\",\"properties\":{") && out.contains("\"orderValue\":\"\""), "{out}");
 }
+    /// A placed ordering over more rows than one call may examine answers `501` `unsupported-feature`
+    /// through the verb tier, not a short page: the verb's `obj.query` cannot be swallowed by a `catch`.
     async fn placed_ordering_past_the_scan_bound_is_501_through_a_verb() {
         let store = Arc::new(MemStore::new());
         let rows: Vec<(String, crate::store::Attrs)> = (0..10_001)
@@ -30343,6 +30642,8 @@ async fn ancestor_accessor_still_serves_cases() {
         assert_eq!(s, StatusCode::NOT_IMPLEMENTED, "{out}");
         assert!(out.contains("unsupported-feature"), "{out}");
 }
+    /// Data-plane `GET` of a mount path never serves the stored bytes, under any `Accept`, and its ETag
+    /// can neither be learned nor used: a conditional `GET` with the content-hash ETag is not a `304`.
     async fn pre_mount_blob_on_a_mount_path_is_not_served_by_get() {
         let (st, _store, _exec) = state_with_pre_mount_blob(MOUNT_PATH);
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
@@ -30413,7 +30714,10 @@ async fn mount_slot_conditional_put(hdr: Option<(&'static str, String)>, use_get
 }
 
 #[tokio::test]
-async fn pre_mount_blob_on_cases() {
+async fn pre_mount_blob_cases() {
+    /// The executor reads a verb's `get-bytes`/`get-bytes-at` and native `get_bytes` funnel through
+    /// (`object_get_blob_checked`) and the data plane's (`object_get_repr`) answer nothing binary on a mount
+    /// path, for the owner too.
     async fn pre_mount_blob_on_a_mount_path_is_not_readable_as_bytes_by_the_executor() {
         use crate::executors::{Executor, ObjectRepr};
         let (_st, _store, exec) = state_with_pre_mount_blob(MOUNT_PATH);
@@ -30424,6 +30728,8 @@ async fn pre_mount_blob_on_cases() {
             "the data plane's representation read is still binary"
         );
 }
+    /// The next mediated write drops the stored `$blob` reference (and its siblings), and nothing
+    /// binary is readable afterwards.
     async fn mediated_put_on_a_slot_drops_a_pre_mount_blob_reference() {
         use crate::executors::Executor;
         let (st, store, exec) = state_with_pre_mount_blob(MOUNT_PATH);
@@ -30440,6 +30746,7 @@ async fn pre_mount_blob_on_cases() {
         assert_eq!(s, StatusCode::OK, "{out}");
         assert!(!out.contains("$blob") && out.contains("\"version\""), "{out}");
 }
+    /// Guard: a blob outside the mount is untouched by any of this.
     async fn blob_outside_the_mount_is_still_served() {
         use crate::executors::Executor;
         let path = "ws/w1/pages/logo";
@@ -30485,6 +30792,8 @@ async fn pre_mount_blob_slot_cases() {
             StatusCode::NO_CONTENT
         );
 }
+    /// The executor refuses to store a binary value on a mount path whoever calls it (the embedding
+    /// seam included), with the data plane's answer.
     async fn executor_object_put_blob_is_refused_on_a_mount_path() {
         use crate::executors::Executor;
         let (_st, store, exec) = state_with_pre_mount_blob("ws/w1/pages/logo");
@@ -30498,6 +30807,10 @@ async fn pre_mount_blob_slot_cases() {
         let ok = Executor::object_put_blob_origin(&*exec, "ws/w1/pages/other", &alice, "image/png", b"x".to_vec(), None, crate::ancestry_guard::CreateOrigin::REQUEST);
         assert!(ok.is_ok(), "{ok:?}");
 }
+    /// ADR-0148 cell 14 (restactd#252): a secrets-mount slot keeps the JSON basis and keeps its
+    /// conditional rules. Its `GET` tag is not the blob hash and (the new part, red today) not the
+    /// bare sha256 of the readable map either; `If-Match` on the slot's mediated `PUT` and on `DELETE`
+    /// is `400`; `If-None-Match: *` is `412` while the slot exists.
     async fn adr0148_mount_slot_keeps_its_conditional_rules_and_a_keyed_tag() {
         let (st, _store, _exec) = state_with_pre_mount_blob(MOUNT_PATH);
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
@@ -30573,6 +30886,7 @@ async fn t816_get(st: &Arc<AppState>, uri: &str) -> crate::tests::grants_tests::
 
 #[tokio::test]
 async fn issue_816_cases() {
+    /// Cell 1: typed members round-trip with their JSON types; a top-level null still removes.
     async fn issue_816_typed_put_round_trips_json_types() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
@@ -30599,6 +30913,7 @@ async fn issue_816_cases() {
             assert_eq!(g.json["b"], serde_json::json!(true), "[{n}] other typed members survive: {}", g.text);
         }
 }
+    /// Cell 2 (D2): the number rule.
     async fn issue_816_number_rule() {
         let st = crate::tests::grants_tests::state_on(crate::tests::grants_tests::backends().remove(0).store);
         let ok = t816_put(&st, "/v1/t816/num", r#"{"w":5.0,"z":-0,"edge":9007199254740991,"neg":-9007199254740991}"#).await;
@@ -30619,6 +30934,8 @@ async fn issue_816_cases() {
             assert_eq!(t816_get(&st, &format!("/v1/t816/bad-{name}")).await.status, StatusCode::NOT_FOUND, "[{name}] nothing stored");
         }
 }
+    /// Cell 3 (D6): `$` members. `$policy` as an object is stored as its JSON text; a non-string
+    /// `$owner`, and any other non-string `$` member, is refused. Negative: nothing is stored.
     async fn issue_816_dollar_members() {
         let st = crate::tests::grants_tests::state_on(crate::tests::grants_tests::backends().remove(0).store);
         // A typed member makes the PUT meaningful on a host that already accepts `$policy` objects.
@@ -30643,6 +30960,10 @@ async fn issue_816_cases() {
             assert_eq!(t816_get(&st, &format!("/v1/t816/d-{name}")).await.status, StatusCode::NOT_FOUND, "[{name}] nothing stored");
         }
 }
+    /// Cell 4 (D2), rewritten for ADR-0148 (restactd#252): the tag is keyed and path-bound, so it cannot
+    /// be recomputed from the readable map. What D2 still pins is that the tag is over the
+    /// CANONICAL map: two writes at one path that normalize to the same canonical map keep one tag.
+    /// The hand-written JCS check stays, on `canonical_json_map`.
     async fn issue_816_etag_is_over_the_canonical_map() {
         let st = crate::tests::grants_tests::state_on(crate::tests::grants_tests::backends().remove(0).store);
         let r = t816_put(&st, "/v1/t816/etag", r#"{"n":5.0}"#).await;
@@ -30673,7 +30994,8 @@ async fn issue_816_cases() {
 }
 
 #[tokio::test]
-async fn issue_816_cases_2() {
+async fn issue_816_filter_matches_string_cases() {
+    /// Cell 5 (D4): `filter=key=literal` matches a string byte for byte, a non-string by canonical JSON.
     async fn issue_816_filter_matches_string_and_typed_values() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
@@ -30701,6 +31023,9 @@ async fn issue_816_cases_2() {
             assert_eq!(run("b=true").await, ["t816f/num5", "t816f/str5"], "[{n}] b=true matches \"true\" and true, not 1");
         }
 }
+    /// Cell 6 (D4): type-rank order, tie-break by path, descending reverses, keyset paging walks the
+    /// same sequence. `GET /v1` orders by path only, so this drives `query_objects` (the primitive
+    /// behind the native/verb `query`) over objects written through the data plane.
     async fn issue_816_order_by_type_rank_and_paging() {
         for b in crate::tests::grants_tests::backends() {
             let n = b.name;
@@ -30737,6 +31062,7 @@ async fn issue_816_cases_2() {
             }
         }
 }
+    /// Cell 7 (D5): the token is advertised.
     async fn issue_816_discovery_advertises_typed_values() {
         let st = fresh_state();
         let (s, body) = get(&st, "/.well-known/restact").await;
@@ -30745,6 +31071,8 @@ async fn issue_816_cases_2() {
         let feats = v["service"]["features"].as_array().unwrap();
         assert!(feats.iter().any(|f| f == "typed-values"), "typed-values advertised: {feats:?}");
 }
+    /// Cell 8 (D7 row 9): a non-string `default` is admitted and an inherit read returns it
+    /// (through the verb tier's string boundary, its canonical text). Needs the JS runner.
     async fn issue_816_typed_default_is_admitted() {
         let Some(st) = hb_c1_state(false) else { return };
         let alice = tok("alice");
@@ -30860,6 +31188,7 @@ fn oa_out_site(op: &serde_json::Value) -> &serde_json::Value {
 
 #[tokio::test]
 async fn issue_816_non_string_cases() {
+    /// Cell 9 (D6): a non-string value counts its canonical bytes against the object cap.
     async fn issue_816_non_string_value_counts_canonical_bytes_against_the_cap() {
         let st = crate::tests::grants_tests::state_on(crate::tests::grants_tests::backends().remove(0).store);
         let ok = t816_put(&st, "/v1/t816/cap-ok", r#"{"a":[10,10,10]}"#).await;
@@ -30870,6 +31199,7 @@ async fn issue_816_non_string_cases() {
         assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE, "{}", r.text.chars().take(200).collect::<String>());
         assert_eq!(t816_get(&st, "/v1/t816/cap").await.status, StatusCode::NOT_FOUND, "nothing stored");
 }
+    /// A verb with no schemas yields exactly today's operation, and adds no `components`.
     async fn openapi_schemaless_verb_operation_is_unchanged() {
         let st = fresh_state();
         deploy_demo(&st, &oa_q("docs/{id}:plain", "function", ""), &component_with_no_imports()).await;
@@ -30890,6 +31220,8 @@ async fn issue_816_non_string_cases() {
             })
         );
 }
+    /// An action at an entity route: the body schema is a bare component ref; the component holds
+    /// the schema with refs relocated under it; no `input` param.
     async fn openapi_action_input_schema_is_a_component_with_relocated_refs() {
         let st = fresh_state();
         let q = oa_q("docs/{id}:act", "action", &oa_schema_q("input_schema", OA_SCHEMA));
@@ -30910,6 +31242,8 @@ async fn issue_816_non_string_cases() {
         assert!(params.iter().all(|p| p["name"] != "input"), "an action never gets ?input=: {params:?}");
         assert_eq!(params.len(), 1, "only the path parameter: {params:?}");
 }
+    /// A function with an inputSchema gets a `?input=` parameter (content only, no `schema`) whose
+    /// content schema is the SAME component ref as the body.
     async fn openapi_function_gets_input_query_parameter_referencing_the_component() {
         let st = fresh_state();
         let q = oa_q("docs/{id}:fn", "function", &oa_schema_q("input_schema", OA_SCHEMA));
@@ -30936,6 +31270,7 @@ async fn issue_816_non_string_cases() {
 
 #[tokio::test]
 async fn openapi_unbound_function_gets_cases() {
+    /// An UNBOUND function route (no path params) still gets `?input=` and its ref resolves.
     async fn openapi_unbound_function_gets_input_parameter_that_resolves() {
         let st = fresh_state();
         let q = oa_q("o:fn", "function", &oa_schema_q("input_schema", OA_SCHEMA));
@@ -30949,6 +31284,8 @@ async fn openapi_unbound_function_gets_cases() {
         let r = params[0]["content"]["application/json"]["schema"]["$ref"].as_str().unwrap();
         assert!(oa_resolve(&doc, r).is_some_and(|v| v.is_object()), "dangling {r}");
 }
+    /// outputSchema is a component too, referenced from the 200 response; a function without an
+    /// inputSchema gets no `input` param.
     async fn openapi_output_schema_is_a_component_referenced_from_200() {
         let st = fresh_state();
         let q = oa_q("o:out", "function", &oa_schema_q("output_schema", OA_SCHEMA));
@@ -30966,6 +31303,7 @@ async fn openapi_unbound_function_gets_cases() {
             "no inputSchema, no ?input= parameter"
         );
 }
+    /// Boolean schemas are components holding the boolean; the operation still carries a `$ref`.
     async fn openapi_boolean_schemas_are_components_holding_booleans() {
         let st = fresh_state();
         let q = oa_q("o:bool", "action", &(oa_schema_q("input_schema", "true") + &oa_schema_q("output_schema", "false")));
@@ -30986,6 +31324,7 @@ async fn openapi_unbound_function_gets_cases() {
 
 #[tokio::test]
 async fn openapi_x_restact_verb_cases() {
+    /// `x-restact-verb` keeps the ORIGINAL (unrelocated) schemas, equal to discovery's.
     async fn openapi_x_restact_verb_keeps_unrelocated_schemas() {
         let st = fresh_state();
         let q = oa_q("o:xv", "action", &(oa_schema_q("input_schema", OA_SCHEMA) + &oa_schema_q("output_schema", OA_SCHEMA)));
@@ -30996,6 +31335,8 @@ async fn openapi_x_restact_verb_cases() {
         assert_eq!(xv["outputSchema"], s, "{xv}");
         assert_eq!(xv, vs_disc_verb(&st, "o:xv").await);
 }
+    /// Every `$ref` in the generated document resolves within it, and component names are unique
+    /// per operation+half: templated `{id}`, multi-wildcard `{id2}`, `$defs` + root self-ref.
     async fn openapi_every_ref_resolves_and_component_names_are_unique() {
         let st = fresh_state();
         let both = oa_schema_q("input_schema", OA_SCHEMA) + &oa_schema_q("output_schema", OA_SCHEMA);
@@ -31040,7 +31381,9 @@ fn oa_resolve_rejects_invalid_percent_sequences() {
 }
 
 #[tokio::test]
-async fn openapi_size_does_not_cases() {
+async fn openapi_size_cases() {
+    /// Amplification bound: a long route + a ref-dense 8 KiB schema must not multiply the document
+    /// (a relocation-under-the-route design would put the route text in every ref).
     async fn openapi_size_does_not_scale_with_route_length_times_ref_count() {
         let st = fresh_state();
         let props: Vec<String> = (0..380).map(|i| format!("\"p{i}\":{{\"$ref\":\"#\"}}")).collect();
@@ -31056,6 +31399,9 @@ async fn openapi_size_does_not_cases() {
         let bound = 2 * (disc.len() + 64 * 1024);
         assert!(doc_len < bound, "/openapi.json is {doc_len} bytes, bound {bound} (discovery {})", disc.len());
 }
+    /// ADR-0055: an operator-documented route keeps its own operation (requestBody untouched) and NO
+    /// generated component is emitted for it (no orphan); operator `components.schemas` survive; a
+    /// verb on a free route still gets its component beside them.
     async fn openapi_operator_documented_route_keeps_its_operation_and_emits_no_orphan_component() {
         let pet = serde_json::json!({"type": "object", "title": "operator Pet"});
         let base = serde_json::json!({
@@ -31085,6 +31431,7 @@ async fn openapi_size_does_not_cases() {
         assert!(schemas.contains_key(&free));
         assert_eq!(schemas.len(), 2, "Pet + the free route's component only (no orphan): {:?}", schemas.keys());
 }
+    /// An operator's `components.schemas` entry under a generated name is never overwritten.
     async fn openapi_operator_component_under_a_generated_name_survives() {
         let c = component_with_no_imports();
         let q = oa_q("api:free", "action", &oa_schema_q("input_schema", OA_SCHEMA));
@@ -31195,7 +31542,7 @@ async fn swap_between_run_and_headers(
 }
 
 #[tokio::test]
-async fn a_response_carries_the_cases() {
+async fn a_response_carries_cases() {
     async fn a_response_carries_the_media_type_of_the_definition_that_ran() {
         if !artifact(JS_RUNNER).exists() {
             require_js_or_skip("js-runner unavailable (#1014)");
@@ -31275,7 +31622,8 @@ mod issue_999_blob_read_fault {
     }
 
     #[tokio::test]
-    async fn get_of_a_cases() {
+    async fn get_of_cases() {
+        /// Pinned today as well (restact#205); kept so the three binary read errors sit together.
         async fn get_of_a_binary_object_with_a_get_attrs_error_is_503_with_the_fixed_message() {
             let (st, fs, _) = seeded();
             assert_reads(&st, "/v1/media/logo").await;
@@ -31327,6 +31675,9 @@ mod issue_999_blob_read_fault {
 
     #[tokio::test]
     async fn a_script_verb_traps_cases() {
+        /// A dangling blob reached through `getBytesAt` traps and answers 500 `internal`, while a
+        /// script that types the same tag is refused `invalid-input` naming it. The fault store lives
+        /// in this process only, so this runs in-process.
         async fn a_script_verb_traps_to_internal_but_cannot_forge_it() {
             if !artifact(JS_RUNNER).exists() {
                 require_js_or_skip("js-runner unavailable (ADR-0137)");
@@ -31352,6 +31703,8 @@ mod issue_999_blob_read_fault {
             assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
             assert!(b.contains("\"restact_code\":\"invalid-input\"") && b.contains("internal"), "{b}");
     }
+        /// 404 stays 404: absent, and not readable by the caller, even with every blob fault armed
+        /// (the read gate runs first, so a fault is no existence oracle).
         async fn absent_and_unreadable_binary_objects_stay_404_with_blob_faults_armed() {
             let (st, fs, sha) = seeded();
             let (s, _) = get_as(&st, "/v1/media/secret", &token("bob")).await;
@@ -31856,6 +32209,7 @@ async fn accessor_advisory_cases() {
     async fn accessor_advisory_inheritance_mem() {
         adv_inherit(auth_state_inherit(), "ai").await;
 }
+    /// A store fault on the anchor walk never fails the deploy and never invents an advisory.
     async fn accessor_advisory_store_fault_is_silent() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let (st, fs) = auth_state_inherit_faulty();
@@ -31911,7 +32265,7 @@ async fn accessor_advisory_cases() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn accessor_advisory_cases_2() {
+async fn accessor_advisory_open_host_universe_cases() {
     async fn accessor_advisory_open_host_universe() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let st = mk_state(
@@ -31926,6 +32280,7 @@ async fn accessor_advisory_cases_2() {
         let w = adv_put_policy(&st, "od/%7Bid%7D:get", None, r#"{"execute":"role:x"}"#).await;
         assert_eq!(w.as_deref(), Some(ADV_INSTANCE_GET));
 }
+    /// The management writes run in the parent under process isolation; the advisory must too.
     async fn accessor_advisory_under_process_isolation() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let dir = tempfile::tempdir().expect("tempdir");
@@ -32085,7 +32440,7 @@ mod route_executor_quota {
     }
 
     #[tokio::test]
-    async fn invoke_counts_against_the_cases() {
+    async fn invoke_counts_cases() {
         async fn invoke_counts_against_the_passed_principals_call_quota() {
             let re = ping_route(2, crate::auth::Principal::anonymous());
             assert_eq!(ping(&re, "alice").unwrap(), b"pong");
@@ -32099,6 +32454,8 @@ mod route_executor_quota {
             assert_quota(ping(&re, "alice"), "alice paid for her own call");
             assert!(ping(&re, "bob").is_ok(), "the requester was not charged for alice's call");
     }
+        /// `RouteContext::caller()` is the principal the host verified: the bearer's subject, or
+        /// anonymous when no credential was presented.
         async fn caller_is_the_host_verified_principal() {
             let seen = Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
             let s2 = seen.clone();
@@ -32173,6 +32530,7 @@ mod live_floor_tests {
 
     #[tokio::test]
     async fn a_live_exact_stream_cases() {
+        /// A live exact stream drops an event below the topic's floor and still delivers one above it.
         async fn a_live_exact_stream_drops_an_event_below_the_deletion_floor() {
             let st = auth_state_shared_bus();
             let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
@@ -32191,6 +32549,7 @@ mod live_floor_tests {
                 "an event below the deletion floor reached a live exact stream: {text:?}"
             );
     }
+        /// The same for a `?scope=subtree` stream anchored above the object, whose merged arm is live-only.
         async fn a_live_subtree_stream_drops_an_event_below_the_deletion_floor() {
             let st = auth_state_shared_bus();
             let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
@@ -32208,6 +32567,8 @@ mod live_floor_tests {
                 "an event below the deletion floor reached a live subtree stream: {text:?}"
             );
     }
+        /// The boundary is the floor, not below it: the onDelete a subscriber of the old incarnation still holds is
+        /// delivered live (ADR-0156 D1, D6).
         async fn a_live_stream_still_delivers_the_ondelete_at_the_floor() {
             let st = auth_state_shared_bus();
             let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
@@ -32219,6 +32580,9 @@ mod live_floor_tests {
             let text = read_until(&mut stream, "event: onDelete").await;
             assert!(text.contains("event: onDelete"), "a subscriber that stayed connected gets the boundary: {text:?}");
     }
+        /// A stream that had not read its pre-delete events when the delete reached its node loses them and gets
+        /// the `onDelete` (ADR-0156 D6). The path stays deleted, so the read gate would drop them too; the floor
+        /// is what holds once a reader re-creates it (tests below).
         async fn a_connected_exact_stream_gets_only_the_ondelete_of_a_deleted_object() {
             let st = auth_state_shared_bus();
             let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
@@ -32274,6 +32638,8 @@ mod live_floor_tests {
             assert!(text.contains("event: onDelete"), "control: the stream receives the onDelete: {text:?}");
             assert!(!text.contains("last-note"), "an unread pre-delete event survived the delete: {text:?}");
     }
+        /// A reader whose access ended, then who re-creates the path, gets nothing of the earlier incarnation, and
+        /// the new object's own later events still arrive.
         async fn a_revoked_reader_who_recreates_the_path_gets_nothing_of_the_earlier_incarnation() {
             let st = auth_state_shared_bus();
             let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
@@ -32295,6 +32661,7 @@ mod live_floor_tests {
             assert!(!text.contains("secret") && !text.contains("after-revoke"), "the earlier incarnation's event reached bob: {text:?}");
             assert!(text.contains("event: onChange"), "control: an event of the new object reaches bob: {text:?}");
     }
+        /// A subtree reader who re-creates a private child gets none of that child's earlier events.
         async fn a_subtree_reader_who_recreates_a_private_child_gets_none_of_its_earlier_events() {
             let st = auth_state_shared_bus();
             let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
@@ -32313,6 +32680,9 @@ mod live_floor_tests {
             assert!(!text.contains("secret") && !text.contains("private-payload"), "the private child's earlier event reached bob: {text:?}");
             assert!(text.contains("event: onChange"), "control: an event of the new child reaches bob: {text:?}");
     }
+        /// An event below the floor is a final skip with reason `pre-delete`, even though the registrant can read the
+        /// re-created object: the claim is taken (a peer cannot deliver it later), nothing runs, nothing is
+        /// recorded on the registration, and one `warn` line names the reason. An event above the floor fires.
         async fn a_subscription_event_below_the_deletion_floor_is_skipped_as_pre_delete() {
             use tracing_subscriber::layer::SubscriberExt as _;
             let Some(st) = rg_state(false) else { return };
@@ -32357,6 +32727,8 @@ mod live_floor_tests {
 
     #[tokio::test]
     async fn the_pre_delete_check_cases() {
+        /// The pre-delete check runs before the read gate: a registrant who cannot read the re-created object
+        /// still gets `pre-delete`, not `not-readable`, for an event of the earlier incarnation.
         async fn the_pre_delete_check_runs_before_the_read_gate() {
             use tracing_subscriber::layer::SubscriberExt as _;
             let Some(st) = rg_state(false) else { return };
@@ -32380,6 +32752,8 @@ mod live_floor_tests {
             assert!(lines.iter().any(|m| m.contains("reason=pre-delete") && m.contains(&format!("seq={}", floor - 1))), "{lines:?}");
             assert!(lines.iter().any(|m| m.contains("reason=not-readable") && m.contains(&format!("seq={}", floor + 1))), "control: an event above the floor still meets the read gate: {lines:?}");
     }
+        /// The subscription loop itself, fed by the bus tap: an earlier incarnation's event queued behind a delete and a
+        /// re-create does not fire, and the next real event does.
         async fn the_subscription_loop_drops_a_backlogged_event_from_before_the_delete() {
             let Some(st) = rg_state(false) else { return };
             let (alice, bob, _, _) = rg_tokens();
@@ -32395,6 +32769,7 @@ mod live_floor_tests {
             st.regs.firings_idle().await;
             assert_eq!(rg_n(&st, "bobw", &bob).await, 1, "the loop fired the below-floor event too");
     }
+        /// The boundary itself is not skipped: a subscriber to `onDelete` still gets the event at the floor.
         async fn a_subscription_still_receives_the_ondelete_at_the_floor() {
             let Some(st) = rg_state(false) else { return };
             let (alice, bob, _, _) = rg_tokens();
@@ -32495,6 +32870,9 @@ const ADR0194_FORMER_PATHS: &[&str] = &[
 
 #[tokio::test]
 async fn issue_206_one_readers_cases() {
+    /// One request evaluates the same `readers:` entries at every point that checks execute (the
+    /// gate, the target validation, the invoke); each distinct path is still walked once, for an
+    /// admitted caller and a denied one, and a walk is deep (the anchor is read once per walk).
     async fn issue_206_one_readers_walk_per_distinct_path_per_request() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let (st, fs) = auth_state_inherit_faulty();
@@ -32538,6 +32916,9 @@ async fn issue_206_one_readers_cases() {
             assert_eq!(reads_of(&log, "rdm/anc"), 1, "{who}: the anchor is read once, by the single walk of rdm/anc/d: {log:?}");
         }
 }
+    /// A failing walk memoizes as deny: under a store that fails every readers path, one request
+    /// writes at most one warn per distinct path (the warn is written exactly where the injected
+    /// error is returned, so reads of a failing path count the warns) and is still refused.
     async fn issue_206_faulty_store_bounds_the_warns_and_still_denies() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let (st, fs) = auth_state_inherit_faulty();
@@ -32577,6 +32958,9 @@ async fn issue_206_one_readers_cases() {
         fs.heal();
         assert_eq!(rd_invoke(&st, "rdm2:run", &bob).await, StatusCode::OK, "healed store admits bob on the next request");
 }
+    /// The memo belongs to one request: each of several requests reads the store for itself, answers for its
+    /// own caller, and sees a grant revoked since the last. Two principals inside one request are pinned by
+    /// `request::tests::readers_memo_answers_each_principal_and_path_once_per_request`.
     async fn issue_206_the_memo_is_per_request() {
         let demo = require!(read_artifact(DEMO), "demo.wasm");
         let (st, fs) = auth_state_inherit_faulty();
@@ -32640,6 +33024,7 @@ async fn adr0194_unsafe_and_head_cases() {
             }
         }
 }
+    /// An embedder owns `/` and any path outside the protocol's prefixes; the build must not collide.
     async fn adr0194_an_embedder_registers_get_slash_and_other_paths_without_a_panic() {
         let mut builder = crate::HostBuilder::new()
             .register_route(

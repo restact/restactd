@@ -456,33 +456,39 @@ async fn no_identity_path_admits_a_subject_equal_to_a_webhook_account_key() {
 
 #[test]
 fn rxs_classifier_parsing_and_formatting_rules() {
-    rxs_classifier_orders_and_scopes_the_rules();
-    rxs_parse_prefixes();
-    rxs_parse_allow();
-    rxs_builder_and_env_union();
-    rxs_boot_line_states_the_rules();
-    rxs_log_text_names_mechanism_and_class_only();
-    rxs_format_character_table_is_pinned();
-    rxs_builder_entry_errors_name_the_builder_method();
+    crate::tests::test_support::run_cases!(
+        rxs_classifier_orders_and_scopes_the_rules,
+        rxs_parse_prefixes,
+        rxs_parse_allow,
+        rxs_builder_and_env_union,
+        rxs_boot_line_states_the_rules,
+        rxs_log_text_names_mechanism_and_class_only,
+        rxs_format_character_table_is_pinned,
+        rxs_builder_entry_errors_name_the_builder_method,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn rxs_oidc_trusted_header_and_hs256_rules() {
-    rxs_oidc_reserved_prefix_and_colon_are_refused().await;
-    rxs_trusted_header_reserved_prefix_is_refused().await;
-    rxs_hs256_keeps_only_the_control_rule().await;
-    rxs_hs256_served_beside_oidc_and_as_sub_token().await;
-    rxs_character_rules_and_their_opt_outs().await;
-    rxs_refusal_bodies_are_byte_identical_and_name_nothing().await;
-    rxs_refused_write_creates_nothing().await;
+    crate::tests::test_support::run_async_cases!(
+        rxs_oidc_reserved_prefix_and_colon_are_refused,
+        rxs_trusted_header_reserved_prefix_is_refused,
+        rxs_hs256_keeps_only_the_control_rule,
+        rxs_hs256_served_beside_oidc_and_as_sub_token,
+        rxs_character_rules_and_their_opt_outs,
+        rxs_refusal_bodies_are_byte_identical_and_name_nothing,
+        rxs_refused_write_creates_nothing,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn rxs_builtin_mcp_exchange_and_webhook_rules() {
-    rxs_external_rules_hold_outside_the_router_task_local().await;
-    rxs_delegation_off_client_subject().await;
-    rxs_builtin_reservations_unchanged().await;
-    rxs_mcp_facet_reserved_prefix().await;
-    rxs_exchange_actor_token_reserved_prefix().await;
-    no_identity_path_admits_a_subject_equal_to_a_webhook_account_key().await;
+    crate::tests::test_support::run_async_cases!(
+        rxs_external_rules_hold_outside_the_router_task_local,
+        rxs_delegation_off_client_subject,
+        rxs_builtin_reservations_unchanged,
+        rxs_mcp_facet_reserved_prefix,
+        rxs_exchange_actor_token_reserved_prefix,
+        no_identity_path_admits_a_subject_equal_to_a_webhook_account_key,
+    );
 }

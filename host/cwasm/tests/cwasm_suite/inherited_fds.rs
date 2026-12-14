@@ -98,6 +98,7 @@ fn walk_marks_without_closing_preserves_stdio_and_skips_on_close_range_success()
     let dir2 = FakeFdDir::with(&[fd2.as_raw_fd()]);
     mark_inherited_fds_cloexec_with(|| Ok(()), dir2.path()).unwrap();
     assert!(!is_cloexec(&fd2), "close_range reported success, so the walk must not have run");
+    // A walk directory that does not exist is not consulted either.
     mark_inherited_fds_cloexec_with(|| Ok(()), &missing_dir()).unwrap();
 }
 
@@ -139,6 +140,8 @@ fn close_range_errno_fallback_and_error_matrix() {
     }
 }
 
+/// The real listing holds one descriptor of its own while it is read; the walk must neither fail on it nor trip
+/// over it once it is closed.
 #[test]
 fn real_proc_walk_marks_descriptors_from_three_up() {
     let _g = serial();
@@ -151,7 +154,7 @@ fn real_proc_walk_marks_descriptors_from_three_up() {
     }
 }
 
-/// The production entry point on the running kernel. It marks every descriptor from 3 up in the whole process,
+/// The production entry point on the running kernel (restactd#1638). It marks every descriptor from 3 up in the whole process,
 /// which would race the fixtures of every sibling test in this binary, so the body runs in a fresh process of this
 /// same binary and the parent insists that exactly that one test ran and passed.
 #[test]
@@ -170,6 +173,7 @@ fn production_entry_point_marks_every_descriptor_from_three_up() {
 #[test]
 #[ignore = "runs only as the child of production_entry_point_marks_every_descriptor_from_three_up"]
 fn production_entry_point_child() {
+    let _g = serial();
     let a = open("/dev/null", OFlags::RDONLY, Mode::empty()).unwrap();
     let b = open("/dev/null", OFlags::WRONLY, Mode::empty()).unwrap();
     for fd in [&a, &b] {

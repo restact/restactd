@@ -1261,39 +1261,47 @@ async fn prov_an_operator_reown_stamps_the_operator() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn prov_core_mutation_and_facet_gating() {
-    prov_records_every_committed_mutation_kind().await;
-    prov_delegated_write_records_the_actor_and_never_a_grant_id().await;
-    prov_a_pre_feature_object_has_no_members_until_it_is_written().await;
-    prov_facet_is_read_gated_exactly_like_get().await;
-    prov_a_failed_write_leaves_no_provenance_change().await;
-    prov_event_actor_for_a_delegated_invoke_that_writes().await;
+    crate::tests::test_support::run_async_cases!(
+        prov_records_every_committed_mutation_kind,
+        prov_delegated_write_records_the_actor_and_never_a_grant_id,
+        prov_a_pre_feature_object_has_no_members_until_it_is_written,
+        prov_facet_is_read_gated_exactly_like_get,
+        prov_a_failed_write_leaves_no_provenance_change,
+        prov_event_actor_for_a_delegated_invoke_that_writes,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn prov_runs_as_isolation_hooks_and_registrations() {
-    prov_the_record_is_unchanged_across_a_runs_as_switch().await;
-    prov_a_stamped_elevated_frame_carries_the_stamps_actor().await;
-    prov_frames_under_process_isolation().await;
-    prov_hooks_and_hook_chains_carry_the_actor().await;
-    prov_a_registration_firing_carries_the_actor().await;
-    prov_an_async_operation_started_under_delegation_carries_the_actor().await;
+    crate::tests::test_support::run_async_cases!(
+        prov_the_record_is_unchanged_across_a_runs_as_switch,
+        prov_a_stamped_elevated_frame_carries_the_stamps_actor,
+        prov_frames_under_process_isolation,
+        prov_hooks_and_hook_chains_carry_the_actor,
+        prov_a_registration_firing_carries_the_actor,
+        prov_an_async_operation_started_under_delegation_carries_the_actor,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn prov_bound_write_stamps_keyed_and_native_verbs() {
-    prov_a_verbs_own_bound_write_records_subject_and_actor().await;
-    prov_a_stamped_hook_carries_the_stamps_actor_for_an_ordinary_write().await;
-    prov_a_client_cannot_write_the_record().await;
-    prov_a_keyed_action_carries_the_actor().await;
-    prov_a_native_verbs_writes_carry_the_actor().await;
+    crate::tests::test_support::run_async_cases!(
+        prov_a_verbs_own_bound_write_records_subject_and_actor,
+        prov_a_stamped_hook_carries_the_stamps_actor_for_an_ordinary_write,
+        prov_a_client_cannot_write_the_record,
+        prov_a_keyed_action_carries_the_actor,
+        prov_a_native_verbs_writes_carry_the_actor,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn prov_caps_visibility_anonymous_and_reown() {
-    prov_an_object_at_the_key_cap_stays_writable().await;
-    prov_an_object_at_the_byte_cap_stays_writable().await;
-    prov_the_record_never_surfaces_outside_the_facet().await;
-    prov_an_anonymous_write_has_no_subject_and_a_user_named_anonymous_is_refused().await;
-    prov_a_firing_never_runs_without_its_actor().await;
-    prov_an_operator_reown_stamps_the_operator().await;
+    crate::tests::test_support::run_async_cases!(
+        prov_an_object_at_the_key_cap_stays_writable,
+        prov_an_object_at_the_byte_cap_stays_writable,
+        prov_the_record_never_surfaces_outside_the_facet,
+        prov_an_anonymous_write_has_no_subject_and_a_user_named_anonymous_is_refused,
+        prov_a_firing_never_runs_without_its_actor,
+        prov_an_operator_reown_stamps_the_operator,
+    );
 }

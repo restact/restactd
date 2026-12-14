@@ -1016,7 +1016,7 @@ mod tests {
 
     /// `expired_token_rejected`: now past exp (2000000000).
     ///
-    /// `zero_clock_fails_closed`: SEC-M3 parity: an exp-bearing token must not validate with now == 0.
+    /// `zero_clock_fails_closed`: an exp-bearing token must not validate with now == 0.
     ///
     /// `not_yet_valid_rejected`: now before nbf (1000000000), beyond the leeway.
     #[test]
@@ -1143,11 +1143,12 @@ mod tests {
     /// `verify_time_missing_exp_is_rejected`: exp is required by the verifier; verify_time also rejects its absence
     /// (defense in depth) rather than treating the token as non-expiring.
     ///
-    /// `verify_time_zero_clock_fails_closed`: SEC-M3: an exp-bearing token must not validate with the clock unavailable.
+    /// `verify_time_zero_clock_fails_closed`: an exp-bearing token must not validate with the clock unavailable.
     #[test]
     fn verify_time_window_clock_zero_and_leeway() {
         assert!(timed(serde_json::json!({"exp": 2000, "nbf": 1000, "iat": 1000}), 1500).is_ok(), "within window");
         assert!(timed(serde_json::json!({"exp": 2000}), 1500).is_ok(), "exp only");
+        // Within leeway, nbf/iat skew is tolerated.
         assert!(timed(serde_json::json!({"exp": 9999, "nbf": 5000, "iat": 5000}), 5000 - 1).is_ok(), "within leeway");
 
         for (label, claims, now) in [
@@ -1158,7 +1159,6 @@ mod tests {
             ("iat beyond leeway", serde_json::json!({"exp": 9999, "iat": 5000}), 5000 - LEEWAY_SECS - 1),
         ] {
             assert!(matches!(timed(claims, now), Err(OidcError::Time(_))), "case: {label}");
-        // within leeway, nbf/iat skew is tolerated.
         }
     }
 
@@ -1420,6 +1420,11 @@ mod tests {
         }
     }
 
+    // The JWKS fetch must not follow redirects. `jwks_url_is_secure` (`boot.rs`) only validates the CONFIGURED URL, the
+    // first hop: a client that followed a 302 would let a secure-looking `https://` (or loopback `http://`) JWKS URL
+    // reach an attacker-controlled, unvalidated target the check never saw. The stub serves `/jwks` with a redirect
+    // and the target path with a perfectly valid JWKS body, so a client that wrongly followed would succeed and go
+    // undetected as a false green; `redirect_target_hit` records whether that second path was ever requested.
     #[test]
     fn http_provider_fetch_refuses_redirects_and_non_200_statuses() {
         // Redirect must not be followed.

@@ -1668,7 +1668,7 @@ mod bound {
     }
 
     #[test]
-    fn a_flood_distinct_pass_total_over_cases() {
+    fn a_flood_distinct_pass_total_cases() {
         crate::tests::test_support::run_cases!(
             a_flood_of_distinct_components_stays_under_the_cap,
             concurrent_writers_never_pass_the_cap,

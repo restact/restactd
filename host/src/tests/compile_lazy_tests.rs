@@ -314,7 +314,7 @@ async fn a_stored_component_over_the_memory_ceiling_answers_500_internal_with_th
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_stored_components_first_component_over_cases() {
+async fn a_stored_components_first_component_cases() {
     crate::tests::test_support::run_async_cases!(
         a_stored_components_first_use_compiles_in_a_child_once,
         a_stored_components_first_use_never_falls_back_to_compiling_in_the_parent,
@@ -930,7 +930,7 @@ async fn a_first_use_over_the_charge_ceiling_is_refused_with_the_charge_detail_a
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_mcp_tool_dispatched_over_cases() {
+async fn a_mcp_tool_dispatched_cases() {
     crate::tests::test_support::run_async_cases!(
         a_mcp_tool_calls_http_verb_lazy_compile_ends_at_the_request_deadline,
         a_put_dispatched_to_an_http_accessors_lazy_compile_ends_at_the_request_deadline,

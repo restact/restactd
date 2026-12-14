@@ -15,6 +15,8 @@ fn cache_key_zeroizes_on_drop_clones_independently_and_stays_redacted() {
 
     let raw: Vec<u8> = (0..40u8).map(|i| i.wrapping_mul(13).wrapping_add(3)).collect();
     let k = CacheKey::from_bytes(&raw).unwrap();
+    // A wiped key still works and still refuses to print itself: the zeroizing wrapper must not change how
+    // callers read the bytes.
     assert_eq!(k.as_bytes(), raw.as_slice());
     let dup = k.clone();
     drop(k);

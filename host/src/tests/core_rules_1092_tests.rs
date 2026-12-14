@@ -193,11 +193,13 @@ async fn c1092_coarse_read_set_header_absent_when_eventing_is_off() {
 
 #[tokio::test]
 async fn c1092_read_set_headers_gating_matrix() {
-    c1092_read_set_headers_absent_when_eventing_is_off().await;
-    c1092_read_set_headers_absent_under_process_isolation().await;
-    c1092_read_set_header_present_when_advertised().await;
-    c1092_read_set_headers_follow_the_advertisement().await;
-    c1092_coarse_read_set_header_absent_when_eventing_is_off().await;
+    crate::tests::test_support::run_async_cases!(
+        c1092_read_set_headers_absent_when_eventing_is_off,
+        c1092_read_set_headers_absent_under_process_isolation,
+        c1092_read_set_header_present_when_advertised,
+        c1092_read_set_headers_follow_the_advertisement,
+        c1092_coarse_read_set_header_absent_when_eventing_is_off,
+    );
 }
 
 // =========================================================================
@@ -391,13 +393,15 @@ async fn c1092_sse_refuses_a_delegated_bearer_when_delegation_is_off() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn c1092_delegated_aud_401_across_all_carriers() {
-    c1092_hs256_delegated_aud_is_401_when_delegation_is_off().await;
-    c1092_oidc_delegated_aud_is_401_when_delegation_is_off().await;
-    c1092_oidc_delegated_aud_is_401_when_delegation_is_live_too().await;
-    c1092_trusted_header_with_a_delegated_bearer_is_401_when_delegation_is_off().await;
-    c1092_custom_route_refuses_a_delegated_bearer_when_delegation_is_off().await;
-    c1092_mcp_refuses_a_delegated_bearer_when_delegation_is_off().await;
-    c1092_sse_refuses_a_delegated_bearer_when_delegation_is_off().await;
+    crate::tests::test_support::run_async_cases!(
+        c1092_hs256_delegated_aud_is_401_when_delegation_is_off,
+        c1092_oidc_delegated_aud_is_401_when_delegation_is_off,
+        c1092_oidc_delegated_aud_is_401_when_delegation_is_live_too,
+        c1092_trusted_header_with_a_delegated_bearer_is_401_when_delegation_is_off,
+        c1092_custom_route_refuses_a_delegated_bearer_when_delegation_is_off,
+        c1092_mcp_refuses_a_delegated_bearer_when_delegation_is_off,
+        c1092_sse_refuses_a_delegated_bearer_when_delegation_is_off,
+    );
 }
 
 // =========================================================================
@@ -602,13 +606,15 @@ async fn c1092_an_onfoo_action_gets_none_of_the_three_hooks_gates() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn c1092_hook_name_rules_and_elevation_gates() {
-    c1092_hook_names_deployed_as_functions_are_400_source_path().await;
-    c1092_hook_names_as_actions_and_ordinary_names_as_either_kind_deploy_source_path().await;
-    c1092_hook_name_on_a_bound_route_follows_the_same_rule().await;
-    c1092_hook_names_follow_the_kind_rule_on_the_wasm_path().await;
-    c1092_an_undefined_hook_name_is_not_fired_by_a_put().await;
-    c1092_an_undefined_hook_name_runs_as_its_caller_without_elevation().await;
-    c1092_an_onfoo_action_gets_none_of_the_three_hooks_gates().await;
+    crate::tests::test_support::run_async_cases!(
+        c1092_hook_names_deployed_as_functions_are_400_source_path,
+        c1092_hook_names_as_actions_and_ordinary_names_as_either_kind_deploy_source_path,
+        c1092_hook_name_on_a_bound_route_follows_the_same_rule,
+        c1092_hook_names_follow_the_kind_rule_on_the_wasm_path,
+        c1092_an_undefined_hook_name_is_not_fired_by_a_put,
+        c1092_an_undefined_hook_name_runs_as_its_caller_without_elevation,
+        c1092_an_onfoo_action_gets_none_of_the_three_hooks_gates,
+    );
 }
 
 // =========================================================================
@@ -722,10 +728,12 @@ async fn c1092_a_hook_named_function_is_not_tagged_lifecycle_hook() {
 
 #[tokio::test]
 async fn c1092_query_input_and_discovery_hook_roles() {
-    c1092_input_query_feeds_the_verb_get_path().await;
-    c1092_input_query_feeds_the_accessor_get_paths().await;
-    c1092_a_get_with_both_input_query_and_body_is_refused().await;
-    c1092_input_query_does_not_invoke_an_action_over_get().await;
-    c1092_discovery_tags_every_hook_name_lifecycle_hook().await;
-    c1092_a_hook_named_function_is_not_tagged_lifecycle_hook().await;
+    crate::tests::test_support::run_async_cases!(
+        c1092_input_query_feeds_the_verb_get_path,
+        c1092_input_query_feeds_the_accessor_get_paths,
+        c1092_a_get_with_both_input_query_and_body_is_refused,
+        c1092_input_query_does_not_invoke_an_action_over_get,
+        c1092_discovery_tags_every_hook_name_lifecycle_hook,
+        c1092_a_hook_named_function_is_not_tagged_lifecycle_hook,
+    );
 }

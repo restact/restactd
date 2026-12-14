@@ -1563,14 +1563,14 @@ mod tests {
 
     /// `concrete_ancestor_takes_literal_prefix_up_to_first_wildcard`: Fully concrete paths return themselves.
     ///
-    /// `concrete_ancestor_takes_literal_prefix_up_to_first_wildcard`: An entity pattern resolves to its concrete collection ancestor.
+    /// An entity pattern resolves to its concrete collection ancestor.
     ///
-    /// `concrete_ancestor_takes_literal_prefix_up_to_first_wildcard`: Nested wildcards stop at the FIRST wildcard (deeper literals are not
+    /// Nested wildcards stop at the FIRST wildcard (deeper literals are not
     /// addressable objects and could never satisfy the gate).
     ///
-    /// `concrete_ancestor_takes_literal_prefix_up_to_first_wildcard`: No concrete object: unbound (service-root) verb, or a leading wildcard.
+    /// No concrete object: unbound (service-root) verb, or a leading wildcard.
     ///
-    /// `concrete_ancestor_takes_literal_prefix_up_to_first_wildcard`: A bare verb with no colon is unbound (whole string is the verb name).
+    /// A bare verb with no colon is unbound (whole string is the verb name).
     #[test]
     fn resolution_ancestor_walk_specificity_and_exact_operations() {
         // Exact, ancestor walk, and resolve_exact (no ancestor walk).
@@ -1743,11 +1743,11 @@ mod tests {
     ///
     /// `native_conflict_follows_segment_agreement_depth_and_literal_rules`: A native's own key conflicts whatever its opt-in; `{name}` is the same segment as `{id}`.
     ///
-    /// `native_conflict_follows_segment_agreement_depth_and_literal_rules`: Deeper, or the same depth with the literal where the native has `{id}`.
+    /// Deeper, or the same depth with the literal where the native has `{id}`.
     ///
-    /// `native_conflict_follows_segment_agreement_depth_and_literal_rules`: A native that allows shadowing never conflicts below its own key.
+    /// A native that allows shadowing never conflicts below its own key.
     ///
-    /// `native_conflict_follows_segment_agreement_depth_and_literal_rules`: Shallower, unrelated, another name, or the native holds the literal where the upload has `{id}`.
+    /// Shallower, unrelated, another name, or the native holds the literal where the upload has `{id}`.
     #[test]
     fn native_conflict_matrix_and_write_kinds() {
         use NativeConflict::{Key, Shadow};
@@ -1815,7 +1815,7 @@ mod tests {
     /// with the native (same precedence as `most_specific`/`resolve`); a bare native
     /// still resolves (natives count as registrations).
     ///
-    /// `resolve_exact_prefers_native_over_coexisting_upload`: A bare native (no upload) still resolves exactly.
+    /// A bare native (no upload) still resolves exactly.
     ///
     /// `a_stored_upload_at_a_native_key_is_dormant_and_the_native_answers`: The native is a Function; the stored upload is an Action — so the resolved
     /// `kind` tells us which one won, order-independently.
@@ -1907,6 +1907,10 @@ mod tests {
     #[test]
     fn exists_exact_uploaded_and_upload_native_replacement_rules() {
         // Native-only route reports false for exists_exact_uploaded and remove_exact.
+        // `exists_exact_uploaded`'s `!e.is_native` filter is a hand-kept copy of `remove_exact`'s own (the manage
+        // `remove` and the data cascade call it as the pre-check before a store-first delete). If the two ever
+        // diverge, a native-only route would report "exists" while `remove_exact` finds nothing to remove: a false
+        // 204/success. This pins the filter directly, independent of any store-first ordering.
         {
             let r = Registry::new();
             r.insert("feed/{id}", "list", dv_native(VerbKind::Function));
@@ -1962,9 +1966,10 @@ mod tests {
         assert_eq!(r.tombstone_count(), 0, "the next reconcile discards it");
     }
 
+    // ---- definitions anchored at an object (coupled DELETE cascade) -------
+
     // ---- same-level precedence: the literal prefix decides ----------------
 
-    // ---- definitions anchored at an object (coupled DELETE cascade) -------
     fn dv_named(kind: VerbKind, name: &str) -> DeployedVerb {
         DeployedVerb { description: Some(name.to_string()), ..dv(kind) }
     }
@@ -1981,7 +1986,7 @@ mod tests {
         // precedence_changes lists only pairs the literal-count rule left open.
         {
             let r = Registry::new();
-            // Crossed, equal literal counts: the registry order used to decide.
+            // Crossed, equal literal counts: the registry order must not decide.
             r.insert("px/{id}", "v", dv(VerbKind::Action));
             r.insert("{id}/leaf", "v", dv(VerbKind::Action));
             // More literals on the right, the leftmost literal on the left: the winner moved.
@@ -2097,6 +2102,9 @@ mod tests {
     }
 
     // ---- exact-key work: independent of how many other entries are deployed ----
+    //
+    // These count `Seg` comparisons, never time (see `work`). Every entry shares one verb name, so a scan that tests
+    // the verb first still has to compare the path of each entry it passes.
 
     /// Entries per fill: well past any constant bound, small enough that a quadratic fill stays quick.
     const MANY: usize = 3000;

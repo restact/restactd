@@ -192,7 +192,7 @@ fn unknown_type_byte_is_an_error() {
 }
 
 #[test]
-fn frame_round_trips_agreed_exactly_each_cases() {
+fn frame_round_trips_agreed_exactly_cases() {
     crate::tests::test_support::run_cases!(
         frame_round_trips_every_type,
         type_bytes_are_the_agreed_wire_values,

@@ -468,39 +468,47 @@ async fn checkpoint_store_error_carries_no_failure_text() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn core_http_endpoints_task_failure_carries_no_failure_text() {
-    discovery_task_failure_carries_no_failure_text().await;
-    openapi_task_failure_carries_no_failure_text().await;
-    object_listing_task_failure_carries_no_failure_text().await;
-    meta_task_failure_carries_no_failure_text().await;
-    data_plane_task_failure_carries_no_failure_text().await;
-    management_task_failure_carries_no_failure_text().await;
-    deploy_task_failure_carries_no_failure_text().await;
+    crate::tests::test_support::run_async_cases!(
+        discovery_task_failure_carries_no_failure_text,
+        openapi_task_failure_carries_no_failure_text,
+        object_listing_task_failure_carries_no_failure_text,
+        meta_task_failure_carries_no_failure_text,
+        data_plane_task_failure_carries_no_failure_text,
+        management_task_failure_carries_no_failure_text,
+        deploy_task_failure_carries_no_failure_text,
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn mcp_and_sse_task_failure_carries_no_failure_text() {
-    mcp_list_verbs_task_failure_carries_no_failure_text().await;
-    mcp_list_objects_task_failure_carries_no_failure_text().await;
-    mcp_get_object_task_failure_carries_no_failure_text().await;
-    sse_subscribe_gate_task_failure_carries_no_failure_text().await;
-    sse_subscribe_floor_task_failure_carries_no_failure_text().await;
-    sse_subscribe_hop_task_failure_carries_no_failure_text().await;
-    sse_subtree_hop_task_failure_carries_no_failure_text().await;
+    crate::tests::test_support::run_async_cases!(
+        mcp_list_verbs_task_failure_carries_no_failure_text,
+        mcp_list_objects_task_failure_carries_no_failure_text,
+        mcp_get_object_task_failure_carries_no_failure_text,
+        sse_subscribe_gate_task_failure_carries_no_failure_text,
+        sse_subscribe_floor_task_failure_carries_no_failure_text,
+        sse_subscribe_hop_task_failure_carries_no_failure_text,
+        sse_subtree_hop_task_failure_carries_no_failure_text,
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn admin_and_registrations_task_failure_carries_no_failure_text() {
-    admin_reset_task_failure_carries_no_failure_text().await;
-    admin_reset_store_error_carries_no_failure_text().await;
-    admin_reown_task_failure_carries_no_failure_text().await;
-    registration_create_task_failure_carries_no_failure_text().await;
-    registration_delete_task_failure_carries_no_failure_text().await;
+    crate::tests::test_support::run_async_cases!(
+        admin_reset_task_failure_carries_no_failure_text,
+        admin_reset_store_error_carries_no_failure_text,
+        admin_reown_task_failure_carries_no_failure_text,
+        registration_create_task_failure_carries_no_failure_text,
+        registration_delete_task_failure_carries_no_failure_text,
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn edge_auth_and_checkpoint_task_failure_carries_no_failure_text() {
-    edge_auth_oidc_task_failure_carries_no_failure_text().await;
-    edge_auth_delegated_grant_task_failure_carries_no_failure_text().await;
-    checkpoint_task_failure_carries_no_failure_text().await;
-    checkpoint_store_error_carries_no_failure_text().await;
+    crate::tests::test_support::run_async_cases!(
+        edge_auth_oidc_task_failure_carries_no_failure_text,
+        edge_auth_delegated_grant_task_failure_carries_no_failure_text,
+        checkpoint_task_failure_carries_no_failure_text,
+        checkpoint_store_error_carries_no_failure_text,
+    );
 }

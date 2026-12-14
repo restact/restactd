@@ -16,7 +16,7 @@
 //!
 //! Every behaviour test loops [`backends`] (Mem, Fs and, under `--features postgres` with
 //! `RESTACT_DATABASE_URL`, PostgreSQL). Tests that count lifecycle hooks need the JS runner and print a
-//! SKIP without it. Process isolation is covered black-box by `scripts/remove-test.sh`.
+//! SKIP without it. Process isolation is covered black-box by `scripts/cas-test.sh`.
 //!
 //! A bounded credential (a path-scoped sub-token) cannot reach `remove-at`: sub-tokens may not
 //! invoke verbs and delegated grants carry no path bounds. So there is no verb-tier test that a

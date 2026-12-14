@@ -628,7 +628,7 @@ async fn f1_bound_set_create_under_runs_as_owner_records_the_deployer() {
 }
 
 #[test]
-fn own_p2_core_create_under_cases() {
+fn own_p2_core_create_cases() {
     crate::tests::test_support::run_isolated_async_cases!(
         unpaused;
         own_p2_core_owned_runs_as_verb_cannot_change_hands,

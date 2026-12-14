@@ -1802,14 +1802,14 @@ mod otlp {
             /// `global_budget_overflow_is_counted_and_bounded`: The GLOBAL item budget bounds memory across every pending
             /// root combined, independent of any one root's own budget.
             ///
-            /// `per_root_budget_counts_spans_and_logs_together`: Fix round 2 (m2): the per-root check counts
+            /// `per_root_budget_counts_spans_and_logs_together`: the per-root check counts
             /// SPANS and LOGS together against the SAME budget (the ADR's
-            /// "256 spans+logs") — before this fix the SPAN side compared
-            /// only `buffered_spans.len()`, so a root could hold up to
+            /// "256 spans+logs") — a SPAN side that compared
+            /// only `buffered_spans.len()` would let a root hold up to
             /// `max_items_per_root` spans PLUS `max_items_per_root` logs
             /// (511 items at the production limit) before overflowing. Logs
             /// are buffered FIRST here specifically because the log side's
-            /// own check already counted both together before this fix — a
+            /// own check already counted both together — a
             /// test that buffers spans first and logs second would pass
             /// even with the span-side bug present, since the log side's
             /// pre-existing combined check would catch the overflow anyway.
@@ -1820,12 +1820,12 @@ mod otlp {
             /// degrades to an unmodified flush plus a link fallback, and is
             /// counted, exactly like the span side.
             ///
-            /// `buffered_logs_count_against_the_per_root_budget_and_overflow_the_same_way`: m6: the global budget counter must
+            /// m6: the global budget counter must
             /// return to its starting value — every buffered-then-flushed
             /// record was counted going in and must be uncounted coming
             /// out, or a log-only overflow would leak budget forever.
             ///
-            /// `buffered_logs_count_against_the_per_root_budget_and_overflow_the_same_way`: A decision made AFTER a log-only overflow must still be
+            /// A decision made AFTER a log-only overflow must still be
             /// downgraded to a Link fallback — the SAME pre-existing
             /// `GraftTable::decide` fallback a span-triggered overflow
             /// already relies on; this proves the log side's `overflowed`
@@ -1983,11 +1983,8 @@ mod otlp {
             /// (now-overflowed) entry still present), but its CONCURRENT-ROOT
             /// budget slot is freed immediately, not held until the root
             /// actually ends — a root whose `http.server` never closes must
-            /// not hold that slot forever (review finding m5: "4,096 such
-            /// roots turn adoption off until the host restarts"). Superseded
-            /// round 1's assertion that the slot stayed held until the root
-            /// actually ended — that shape is exactly the m5 defect the
-            /// round-2 review found.
+            /// not hold that slot forever (4,096 such roots would turn adoption off until the host restarts). An assertion
+            /// that the slot stays held until the root actually ends would pin exactly that defect.
             ///
             /// `age_sweep_freeing_the_slot_lets_a_new_root_start`: m5's whole point: freeing the slot at age-out (not at the
             /// root's eventual real end, which may never come) lets a NEW
@@ -2382,9 +2379,9 @@ mod otlp {
             /// of `http.server`) is still found by the walk that seeds the
             /// continuation.
             ///
-            /// `setting_it_twice_on_the_same_span_replaces_rather_than_panics`: Fix round 2 (m1): calling
+            /// `setting_it_twice_on_the_same_span_replaces_rather_than_panics`: calling
             /// `set_route_subject_ext` twice on the SAME span must not
-            /// panic (the raw `ExtensionsMut::insert` it used to call does,
+            /// panic (the raw `ExtensionsMut::insert` does,
             /// once the type is already present) — the second call replaces
             /// the first's value entirely.
             #[test]
@@ -4180,7 +4177,7 @@ mod tests {
     /// plus `\n`, even for an event recorded inside an entered span that
     /// itself carries a field — no `myspan: ` prefix, no other fields.
     ///
-    /// `format_event_text_mode_message_less_event_prints_fields_not_a_blank_line`: R-B4-6 (review M1): a message-less event must never print a bare
+    /// `format_event_text_mode_message_less_event_prints_fields_not_a_blank_line`: a message-less event must never print a bare
     /// blank line in text mode — it prints its fields as space-joined
     /// `key=value` pairs instead.
     #[test]
@@ -4226,15 +4223,13 @@ mod tests {
 
     /// `format_event_json_mode_produces_one_parseable_line_with_fields`: `RESTACT_LOG_FORMAT=json`: one parseable JSON object per line,
     /// carrying `level`/`target`/`message` at the top level and the event's
-    /// own fields NESTED under `fields` (R-B4-1 / review I1 — the field
-    /// used to be merged into the top level, which let it shadow a
-    /// canonical key; see the shadowing test below for that regression).
+    /// own fields NESTED under `fields` (a top-level merge of the event's fields
+    /// would let one shadow a canonical key; see the shadowing test below).
     ///
-    /// `format_event_json_mode_event_field_named_like_a_canonical_key_cannot_shadow_it`: R-B4-1 (review I1): an event field named `level`, `target`, `ts`,
+    /// `format_event_json_mode_event_field_named_like_a_canonical_key_cannot_shadow_it`: an event field named `level`, `target`, `ts`,
     /// `trace_id` or `span_id` must NEVER shadow the canonical value — it
-    /// must show up under `fields` instead. This is exactly the mutation
-    /// the review executed live to prove the old (top-level-merge) code was
-    /// broken; kept as a permanent regression pin.
+    /// must show up under `fields` instead; a top-level merge of event fields would
+    /// break that. Kept as a permanent regression pin.
     #[test]
     fn format_event_json_mode_cases() {
         // One parseable JSON line with canonical keys and nested fields.
@@ -4484,28 +4479,26 @@ mod tests {
 
     /// `redact_url_handles_a_password_containing_at`: The LAST `@` before the path is the authority boundary.
     ///
-    /// ── ADR-0100 hardening fix round 1 (I-1/I-2, 2026-09-28): direct unit
+    /// ── ADR-0100 hardening: direct unit
     /// pins on redact_secrets_url / redact_secrets_url_in, the two functions
-    /// a review's I-2 flagged as guarded only through a process
-    /// boot that I-1 now makes impossible to construct with a query or
-    /// fragment in RESTACT_SECRETS_URL at all (it refuses at the front
+    /// that a process boot alone would guard, and a boot cannot be constructed
+    /// with a query or fragment in RESTACT_SECRETS_URL at all (it refuses at the front
     /// door). These test the pure functions directly, bypassing that
     /// refusal entirely, so the redaction itself stays guarded even though
-    /// no live boot can any longer exercise it end to end. ────────────────
+    /// no live boot can exercise it end to end. ────────────────
     ///
-    /// ── B-1(b) (2026-09-24, round-1 fix): redact_url_in is a GENERIC scrub —
+    /// ── redact_url_in is a GENERIC scrub —
     /// structural (find the authority's last `@`), never a known-prefix
     /// `.replace()` of `_raw_url`'s own userinfo. These pin that genericity
-    /// directly; every one already passes against the round-1 implementation
-    /// above (GREEN by design, per the brief's Phase A convention — the
-    /// structural scan never special-cases `_raw_url`'s spelling, so a
+    /// directly; every one passes against the structural scan by design (the
+    /// scan never special-cases `_raw_url`'s spelling, so a
     /// percent-encoded or differently-spelled userinfo scrubs the same way).
     ///
     /// `redact_url_in_strips_a_percent_encoded_userinfo_the_raw_url_never_names`: `_raw_url` names a DIFFERENT (unencoded) userinfo; the text under
     /// scrub carries a percent-encoded one instead. A known-prefix
     /// `.replace()` of `_raw_url`'s own userinfo would miss this entirely.
     ///
-    /// ── Round 2, R2-B1 (2026-09-24): the lenient hand-
+    /// ── The lenient hand-
     /// scan fallback is DELETED. `redact_url`'s decision is EXACTLY: (1) no
     /// `@` in raw -> return raw unchanged; (2) parse fails, OR the parsed URL
     /// has empty username AND no password despite raw carrying an `@` (the
@@ -4518,7 +4511,7 @@ mod tests {
     /// live surfaces (banner/error-line/secrets-fatal) for a subset of the
     /// same repros.
     ///
-    /// `redact_url_preserves_the_operators_own_spelling_case_and_path_bytes`: R2-n1: redact_url must NOT re-serialize through url::Url (which
+    /// `redact_url_preserves_the_operators_own_spelling_case_and_path_bytes`: redact_url must NOT re-serialize through url::Url (which
     /// lowercases the host and resolves ".." segments) -- only the
     /// userinfo span is cut from the RAW string; the operator's own
     /// case and an unresolved ".." segment both survive byte for byte.
@@ -4563,8 +4556,7 @@ mod tests {
     /// "u"), so username/password are both empty even though raw carries
     /// an '@' -- it landed in the path ("/SENTPW@host"), never userinfo.
     ///
-    /// `redact_url_returns_the_placeholder_for_a_raw_hash_in_the_userinfo`: m-2's original repro, re-pinned to the R2-B1
-    /// ruling: an unencoded '#' inside the userinfo is InvalidPort, same
+    /// `redact_url_returns_the_placeholder_for_a_raw_hash_in_the_userinfo`: an unencoded '#' inside the userinfo is InvalidPort, same
     /// family as the slash case above.
     ///
     /// `redact_url_returns_the_placeholder_for_a_scheme_less_url`: "c7ru:SENTINEL@…" has no "//" -> cannot-be-a-base, no host; the
@@ -4581,11 +4573,10 @@ mod tests {
     /// re-parse-and-compare check exists to catch (the mismatch forces
     /// the placeholder instead of a wrong-but-plausible-looking URL).
     ///
-    /// `redact_url_returns_the_placeholder_for_a_second_at_sign_past_a_backslash_host_confusion`: ROUND 2 GAP (self-found in Phase B mutation verification, not in
-    /// the review): every OTHER placeholder pin above happens to be
+    /// `redact_url_returns_the_placeholder_for_a_second_at_sign_past_a_backslash_host_confusion`: every OTHER placeholder pin above happens to be
     /// caught at step 2 (parse fails, or username/password both empty)
     /// -- none of them actually reaches step 3's re-parse-and-compare
-    /// check, so skipping that check entirely left every existing pin
+    /// check, so skipping that check entirely would leave every existing pin
     /// GREEN (a masked mutation). This input is engineered to reach
     /// step 3 with parsed username "u"/password "SENTINEL" both
     /// non-empty (a backslash terminates the AUTHORITY for a special
@@ -4598,7 +4589,7 @@ mod tests {
     /// host -- if the equality check is skipped. The step-3 check
     /// catches the mismatch and forces the placeholder instead.
     ///
-    /// `redact_url_returns_the_placeholder_for_an_at_sign_outside_the_authority_review_b6_c7b_sec_r3_n1`: R3-n1 (RULED accepted cost, pinned here): an
+    /// `redact_url_returns_the_placeholder_for_an_at_sign_outside_the_authority_review_b6_c7b_sec_r3_n1`: accepted cost, pinned here: an
     /// ordinary URL with a literal `@` in its PATH or QUERY -- never
     /// userinfo at all -- is syntactically indistinguishable from
     /// `scheme://user[:pass]@host` at the point `url::Url::parse` has
@@ -4623,6 +4614,13 @@ mod tests {
             ("scheme-less with @", "c7ru:SENTINEL@jwks.c7s.example/keys/jwks"),
             ("raw backslash host confusion", "https://host\\u:p@evil.example/x"),
             ("second @ past backslash", "https://u:SENTINEL@ho\\x@evil.example/path"),
+            // Credential retention: the input has no `//` after its scheme, which `url::Url::parse` still accepts (WHATWG
+            // leniency) as username "u", password "SENTINEL", host "host.example". The raw scan in `splice_userinfo`
+            // takes the FIRST literal "://" (the query's own embedded URL) for the authority and cuts "a@", leaving
+            // the real "u:SENTINEL@" in place; reparsing yields the credential back with the host unchanged. A step-3
+            // check that compared only `host_str()` would accept that and the credential would reach the caller
+            // verbatim, so only full `Url` equality against the cleared parse refuses it. Every other row here reaches
+            // step 3 through a host-shift shape and would not catch that weakening.
             ("credential retention with embedded url in query", "https:u:SENTINEL@host.example/x?r=http://a@b"),
             ("@ in path outside authority", "https://host.example/a@b/jwks"),
             ("@ in query outside authority", "https://host.example/jwks?tenant=a@b"),

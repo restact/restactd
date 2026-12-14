@@ -402,7 +402,7 @@ async fn a_reference_outside_the_mount_is_secret_not_mount_before_anything_else(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_verify_deploy_owner_write_outside_cases() {
+async fn a_verify_deploy_owner_write_cases() {
     crate::tests::test_support::run_async_cases!(
         a_verify_deploy_whose_execute_does_not_admit_anonymous_says_so,
         an_anonymous_owner_may_not_verify,

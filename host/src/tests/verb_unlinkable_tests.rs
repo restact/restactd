@@ -623,20 +623,24 @@ fn a_composition_only_unlinkable_verb_is_logged_once_under_process_isolation() {
 
 #[test]
 fn verb_unlinkable_in_process_invocation_caching_and_logging() {
-    invoking_a_stored_verb_that_no_longer_links_is_500_verb_unlinkable();
-    a_link_failure_is_remembered_so_later_calls_load_nothing_more();
-    an_unlinkable_verb_stays_listed_with_its_descriptor_unchanged();
-    each_unlinkable_verb_is_logged_once_at_boot_or_on_its_first_failed_link_never_per_call();
-    a_verb_returning_the_reserved_unlinkable_code_is_an_application_error_and_marks_nothing();
+    crate::tests::test_support::run_cases!(
+        invoking_a_stored_verb_that_no_longer_links_is_500_verb_unlinkable,
+        a_link_failure_is_remembered_so_later_calls_load_nothing_more,
+        an_unlinkable_verb_stays_listed_with_its_descriptor_unchanged,
+        each_unlinkable_verb_is_logged_once_at_boot_or_on_its_first_failed_link_never_per_call,
+        a_verb_returning_the_reserved_unlinkable_code_is_an_application_error_and_marks_nothing,
+    );
 }
 
 #[test]
 fn verb_unlinkable_process_isolation_and_policy_checks() {
-    process_isolation_answers_the_same_500_verb_unlinkable();
-    a_process_isolated_host_logs_each_unlinkable_verb_once_across_calls();
-    a_known_unlinkable_verb_keeps_its_execute_policy_and_method_checks_under_process_isolation();
-    a_runs_as_owner_unlinkable_verb_is_left_to_the_worker();
-    a_composition_only_unlinkable_verb_is_logged_once_under_process_isolation();
+    crate::tests::test_support::run_cases!(
+        process_isolation_answers_the_same_500_verb_unlinkable,
+        a_process_isolated_host_logs_each_unlinkable_verb_once_across_calls,
+        a_known_unlinkable_verb_keeps_its_execute_policy_and_method_checks_under_process_isolation,
+        a_runs_as_owner_unlinkable_verb_is_left_to_the_worker,
+        a_composition_only_unlinkable_verb_is_logged_once_under_process_isolation,
+    );
 }
 
 #[test]

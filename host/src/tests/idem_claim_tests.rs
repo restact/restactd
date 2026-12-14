@@ -1073,7 +1073,7 @@ mod async_key {
     }
 
     #[test]
-    fn a_repeat_same_start_another_each_cases() {
+    fn a_repeat_same_start_another_cases() {
         crate::tests::test_support::run_isolated_async_cases!(
             unpaused;
             a_repeat_with_the_same_key_returns_the_original_202_and_starts_no_second_operation,

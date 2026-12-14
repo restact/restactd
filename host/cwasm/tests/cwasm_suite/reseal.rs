@@ -48,6 +48,7 @@ struct Fixture {
     fp: Fingerprint,
     per_compile: CacheKey,
     cache: CacheKey,
+    /// What a compile child writes: sealed under the per-compile key.
     entry: Vec<u8>,
 }
 

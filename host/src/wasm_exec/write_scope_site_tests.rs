@@ -3,7 +3,7 @@
 //! existing, an absent and an unreadable target answer alike, and a record that cannot be read does not change the
 //! answer), inside the scope the write is unchanged, and the commit re-checks what the call-time checks decided.
 //!
-//! The foreign-path sites run at both consistency levels; `scripts/write-scope-test.sh` drives the same cells over
+//! The foreign-path sites run at both consistency levels; `scripts/verb-contract-test.sh` drives the same cells over
 //! HTTP for Wasm, JavaScript and the isolation worker.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 

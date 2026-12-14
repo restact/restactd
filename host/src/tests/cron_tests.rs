@@ -167,9 +167,9 @@ fn parse_refusals_exact_variants() {
 /// `result_is_strictly_after_the_instant`: 2026-11-10 09:00:00 UTC (Tuesday) is itself a match: the next one is
 /// 2026-11-11 09:00:00 UTC (Wednesday).
 ///
-/// `result_is_strictly_after_the_instant`: 09:00:30 is past the 09:00 minute: same answer.
+/// 09:00:30 is past the 09:00 minute: same answer.
 ///
-/// `result_is_strictly_after_the_instant`: one second before 09:00 still lands on 09:00.
+/// one second before 09:00 still lands on 09:00.
 ///
 /// `month_rollover`: from 2026-01-31 12:00:00 UTC to 2026-02-01 00:00:00 UTC
 ///
@@ -177,25 +177,25 @@ fn parse_refusals_exact_variants() {
 ///
 /// `leap_day_inside_the_horizon`: from 2024-03-01 00:00:00 UTC to 2028-02-29 00:00:00 UTC
 ///
-/// `leap_day_inside_the_horizon`: from 2097-03-01 00:00:00 UTC across the non-leap 2100 to 2104-02-29 00:00:00 UTC
+/// from 2097-03-01 00:00:00 UTC across the non-leap 2100 to 2104-02-29 00:00:00 UTC
 ///
 /// `day_of_week_only`: "30 6 * * 0": Sundays 06:30. From 2026-11-04 12:00:00 UTC (Wednesday)
 /// to 2026-11-08 06:30:00 UTC (Sunday).
 ///
-/// `day_of_week_only`: "0 0 * * 6": Saturdays. From the same instant to 2026-11-07 00:00:00 UTC (Saturday).
+/// "0 0 * * 6": Saturdays. From the same instant to 2026-11-07 00:00:00 UTC (Saturday).
 ///
-/// `day_of_week_only`: 1600-01-01 was a Saturday: from 1599-12-31 23:59:00 UTC to 1600-01-01 00:00:00 UTC.
+/// 1600-01-01 was a Saturday: from 1599-12-31 23:59:00 UTC to 1600-01-01 00:00:00 UTC.
 ///
 /// `day_of_month_only_skips_non_matching_days`: "0 0 15 * *" from 2026-11-04 12:00 UTC lands on 2026-11-15 00:00 UTC.
 /// python: calendar.timegm((2026,11,15,0,0)) = 1794700800
 ///
-/// `day_of_month_only_skips_non_matching_days`: "0 0 31 * *" skips 30-day months: from 2026-04-15 00:00 UTC to 2026-05-31 00:00 UTC,
+/// "0 0 31 * *" skips 30-day months: from 2026-04-15 00:00 UTC to 2026-05-31 00:00 UTC,
 ///
-/// `day_of_month_only_skips_non_matching_days`: and skips February: from 2026-01-31 00:00 UTC (itself a match) to 2026-03-31 00:00 UTC.
+/// and skips February: from 2026-01-31 00:00 UTC (itself a match) to 2026-03-31 00:00 UTC.
 ///
 /// `range_step_includes_the_end_only_when_the_step_lands_on_it`: from 2026-11-10 09:15:00 UTC: "10-20/5" is 10,15,20, so 09:20:00 UTC the same day;
 ///
-/// `range_step_includes_the_end_only_when_the_step_lands_on_it`: "10-19/5" is 10,15 only, so 2026-11-11 09:10:00 UTC.
+/// "10-19/5" is 10,15 only, so 2026-11-11 09:10:00 UTC.
 ///
 /// `negative_after_works`: before 1970: every minute strictly after -1 is 0.
 #[test]
@@ -221,13 +221,13 @@ fn next_after_fixed_instants_and_i64_bounds() {
         ("range step hits end", "10-20/5 9 * * *", 1_794_302_100, Some(1_794_302_400)),
         ("range step misses end", "10-19/5 9 * * *", 1_794_302_100, Some(1_794_388_200)),
         ("neg -1 -> 0", "* * * * *", -1, Some(0)),
+        // 1969-12-31 23:30:00 UTC; "0 0 * * *" next fires 1970-01-01 00:00:00 UTC.
         ("neg -1800 -> 0", "0 0 * * *", -1800, Some(0)),
+        // A minute boundary exactly at a negative instant is excluded: 1969-12-31 23:59:00 is excluded; next is 00:00.
         ("neg -60 -> 0", "* * * * *", -60, Some(0)),
     ];
     for (label, expr, after, want) in cases {
-        // 1969-12-31 23:30:00 UTC; "0 0 * * *" next fires 1970-01-01 00:00:00 UTC.
         assert_eq!(next(expr, after), want, "{label}: {expr:?} after {after}");
-    // a minute boundary exactly at a negative instant is excluded.
     }
     // 1969-12-31 is a Wednesday: "0 12 * * 3" fires 1969-12-31 12:00 = -43200.
     assert_eq!(next("0 12 * * 3", -86_400), Some(-43_200));
@@ -265,7 +265,6 @@ fn naive_month_starts() -> Vec<(i64, u32, i64)> {
 }
 
 #[test]
-// Each step is 4 years, or 8 across a non-leap century, which the horizon must reach.
 fn gregorian_calendar_month_starts_and_leap_days_1600_to_2500() {
     let starts = naive_month_starts();
     assert_eq!(starts[0].2, -11_676_096_000); // 1600-01-01 00:00:00 UTC
@@ -277,6 +276,7 @@ fn gregorian_calendar_month_starts_and_leap_days_1600_to_2500() {
         assert_eq!(t, want, "{y}-{m:02}-01");
     }
 
+    // Each step is 4 years, or 8 across a non-leap century, which the horizon must reach.
     let leap = ok("0 0 29 2 *");
     let mut t = starts[0].2;
     for &(y, _, feb1) in starts.iter().filter(|&&(y, m, _)| m == 2 && is_leap(y)) {
@@ -294,7 +294,7 @@ fn gregorian_calendar_month_starts_and_leap_days_1600_to_2500() {
 /// `min_gap_wraps_midnight`: times of day (min since 00:00): 0 and 23*60 = 1380. Difference 1380; wrap 1440 - 1380 + 0 = 60 min.
 /// min = 60 min = 3600 s.
 ///
-/// `min_gap_wraps_midnight`: times: 0, 59, 1380, 1439. Differences: 59, 1321, 59; wrap 1440 - 1439 + 0 = 1 min. min = 60 s.
+/// times: 0, 59, 1380, 1439. Differences: 59, 1321, 59; wrap 1440 - 1439 + 0 = 1 min. min = 60 s.
 ///
 /// `min_gap_seven_minute_step`: */7 in the minute field -> minutes 0,7,14,...,56 (9 values, every hour).
 /// Within an hour the differences are 7. Across each hour (h:56 to h+1:00) they are 4, and so
@@ -313,10 +313,10 @@ fn min_gap_secs_table() {
         ("0,59 0,23 * * *", 60),
         ("*/7 * * * *", 240),
         ("0 */6 * * *", 21_600),
+        // 15,45 at hour 9 only: times 555 and 585; difference 30; wrap 1440 - 585 + 555 = 1410. min = 30 min = 1800 s.
         ("15,45 9 * * *", 1800),
     ] {
         assert_eq!(ok(expr).min_gap_secs(), want, "{expr:?}");
-    // 15,45 at hour 9 only: times 555 and 585; difference 30; wrap 1440 - 585 + 555 = 1410. min = 30 min = 1800 s.
     }
 }
 
@@ -498,7 +498,9 @@ fn fuzz_mutated_expressions_reach_every_refusal() {
 
 #[test]
 fn deterministic_fuzz_random_structured_and_mutated() {
-    fuzz_random_strings_never_panic_and_ok_results_hold_invariants();
-    fuzz_structured_expressions_hold_invariants();
-    fuzz_mutated_expressions_reach_every_refusal();
+    crate::tests::test_support::run_cases!(
+        fuzz_random_strings_never_panic_and_ok_results_hold_invariants,
+        fuzz_structured_expressions_hold_invariants,
+        fuzz_mutated_expressions_reach_every_refusal,
+    );
 }

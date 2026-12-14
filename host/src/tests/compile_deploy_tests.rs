@@ -646,7 +646,7 @@ async fn t1b_u16_an_over_quota_tenant_is_refused_before_any_compile() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn t1b_u16_refused_debit_dropped_over_cases() {
+async fn t1b_u16_refused_debit_dropped_cases() {
     crate::tests::test_support::run_async_cases!(
         t1b_u16_a_refused_compile_is_charged_once_and_the_reply_is_400,
         t1b_u16_the_debit_lands_before_the_response,
@@ -807,7 +807,7 @@ async fn t1b_u18_a_drop_before_an_ok_frames_hand_off_writes_no_cache_entry_and_r
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn t1b_u16_free_admission_drop_before_cases() {
+async fn t1b_u16_free_admission_drop_cases() {
     crate::tests::test_support::run_async_cases!(
         t1b_u16_free_refusals_spawn_no_child_and_are_not_charged,
         t1b_u16_an_admission_refusal_is_free_however_often_it_is_retried,

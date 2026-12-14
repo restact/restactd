@@ -149,11 +149,13 @@ fn an_overflowing_census_saturates_over_the_ceiling() {
 
 #[test]
 fn charge_formula_monotonicity_ceiling_and_overflow() {
-    with_an_empty_census_the_charge_is_64_kib_plus_twice_the_image_rounded_up();
-    charge_never_decreases_and_is_always_a_granule_multiple();
-    the_largest_image_the_ceiling_accepts_is_charged_exactly_the_ceiling();
-    each_census_term_adds_its_coefficient();
-    an_overflowing_census_saturates_over_the_ceiling();
+    crate::tests::test_support::run_cases!(
+        with_an_empty_census_the_charge_is_64_kib_plus_twice_the_image_rounded_up,
+        charge_never_decreases_and_is_always_a_granule_multiple,
+        the_largest_image_the_ceiling_accepts_is_charged_exactly_the_ceiling,
+        each_census_term_adds_its_coefficient,
+        an_overflowing_census_saturates_over_the_ceiling,
+    );
 }
 
 fn census_round_trips() {
@@ -404,18 +406,22 @@ fn static_modules_are_counted_and_a_fused_adapter_is_one_more() {
 
 #[test]
 fn census_core_module_items_and_strings() {
-    interned_strings_grow_by_one_per_distinct_name();
-    functions_exports_and_imports_of_core_modules_are_counted();
-    globals_memories_tables_and_tags_are_counted_imported_ones_too();
+    crate::tests::test_support::run_cases!(
+        interned_strings_grow_by_one_per_distinct_name,
+        functions_exports_and_imports_of_core_modules_are_counted,
+        globals_memories_tables_and_tags_are_counted_imported_ones_too,
+    );
 }
 
 #[test]
 fn census_core_types_segments_slots_and_adapters() {
-    a_rec_groups_members_and_each_types_parameters_and_results_are_counted();
-    duplicate_type_declarations_in_one_module_are_counted_as_declared_not_as_interned();
-    data_segments_and_passive_element_segments_are_counted_together();
-    precomputed_slots_run_to_each_segments_top_gaps_included();
-    static_modules_are_counted_and_a_fused_adapter_is_one_more();
+    crate::tests::test_support::run_cases!(
+        a_rec_groups_members_and_each_types_parameters_and_results_are_counted,
+        duplicate_type_declarations_in_one_module_are_counted_as_declared_not_as_interned,
+        data_segments_and_passive_element_segments_are_counted_together,
+        precomputed_slots_run_to_each_segments_top_gaps_included,
+        static_modules_are_counted_and_a_fused_adapter_is_one_more,
+    );
 }
 
 fn component_type_bytes_grow_with_a_records_field_count() {
@@ -530,17 +536,21 @@ fn a_component_importing_a_core_module_is_counted_but_can_never_be_kept() {
 
 #[test]
 fn census_component_types_and_export_fan_out() {
-    component_type_bytes_grow_with_a_records_field_count();
-    an_instance_exported_under_several_names_two_levels_deep_counts_every_copy();
-    an_export_ascribed_the_empty_instance_type_is_counted_as_wasmtime_records_it();
+    crate::tests::test_support::run_cases!(
+        component_type_bytes_grow_with_a_records_field_count,
+        an_instance_exported_under_several_names_two_levels_deep_counts_every_copy,
+        an_export_ascribed_the_empty_instance_type_is_counted_as_wasmtime_records_it,
+    );
 }
 
 #[test]
 fn census_initializers_canonicals_and_imports() {
-    initializers_and_arguments_count_apart();
-    canonical_entries_grow_with_each_lift_and_lower();
-    component_imports_are_counted();
-    a_component_importing_a_core_module_is_counted_but_can_never_be_kept();
+    crate::tests::test_support::run_cases!(
+        initializers_and_arguments_count_apart,
+        canonical_entries_grow_with_each_lift_and_lower,
+        component_imports_are_counted,
+        a_component_importing_a_core_module_is_counted_but_can_never_be_kept,
+    );
 }
 
 fn a_non_elf_artifact_a_truncated_one_and_one_with_no_info_section_are_each_an_error() {
@@ -608,8 +618,10 @@ fn one_wasmtime_environ_at_wasmtime_s_version() {
 
 #[test]
 fn census_invalid_artifacts_trailing_byte_and_lockfile_version() {
-    a_non_elf_artifact_a_truncated_one_and_one_with_no_info_section_are_each_an_error();
-    a_trailing_byte_fails_the_decode();
-    one_wasmtime_environ_at_wasmtime_s_version();
+    crate::tests::test_support::run_cases!(
+        a_non_elf_artifact_a_truncated_one_and_one_with_no_info_section_are_each_an_error,
+        a_trailing_byte_fails_the_decode,
+        one_wasmtime_environ_at_wasmtime_s_version,
+    );
 }
 

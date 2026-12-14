@@ -12,7 +12,7 @@
 //! Every behaviour test loops [`backends`] (Mem, Fs and, under `--features postgres` with
 //! `RESTACT_DATABASE_URL`, PostgreSQL). Tests needing a declared property or a lifecycle hook
 //! need the JS runner and print a SKIP without it. Process isolation is exercised black-box in
-//! `scripts/remove-test.sh`.
+//! `scripts/cas-test.sh`.
 
 use crate::store::AttrsExt;
 use std::sync::Arc;

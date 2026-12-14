@@ -588,37 +588,45 @@ fn a_worker_without_a_cap_variable_refuses_to_start() {
 
 #[test]
 fn wasi_default_random_handle_and_isolation_caps() {
-    random_bytes_served_at_the_cap_and_refused_above();
-    insecure_random_bytes_served_at_the_cap_and_refused_above();
-    live_handles_below_the_cap_are_served_and_above_are_refused();
-    random_cap_holds_under_process_isolation();
-    handle_cap_holds_under_process_isolation();
-    component_defined_resources_are_capped_per_store();
+    crate::tests::test_support::run_cases!(
+        random_bytes_served_at_the_cap_and_refused_above,
+        insecure_random_bytes_served_at_the_cap_and_refused_above,
+        live_handles_below_the_cap_are_served_and_above_are_refused,
+        random_cap_holds_under_process_isolation,
+        handle_cap_holds_under_process_isolation,
+        component_defined_resources_are_capped_per_store,
+    );
 }
 
 #[test]
 fn wasi_poll_and_stream_write_caps() {
-    poll_list_of_own_pollables_is_refused_above_the_cap();
-    lowered_zero_fill_caps_are_served_at_the_limit_and_refused_above();
-    output_stream_write_is_served_at_the_permit_and_refused_above();
-    poll_list_of_one_borrow_is_refused_at_the_handle_cap();
-    stdout_check_write_permit_is_the_write_bound();
+    crate::tests::test_support::run_cases!(
+        poll_list_of_own_pollables_is_refused_above_the_cap,
+        lowered_zero_fill_caps_are_served_at_the_limit_and_refused_above,
+        output_stream_write_is_served_at_the_permit_and_refused_above,
+        poll_list_of_one_borrow_is_refused_at_the_handle_cap,
+        stdout_check_write_permit_is_the_write_bound,
+    );
 }
 
 #[test]
 fn wasi_lowered_and_raised_in_process_caps() {
-    lowered_random_cap_is_served_at_the_limit_and_refused_above();
-    raised_random_cap_serves_above_the_old_default();
-    lowered_handle_cap_is_served_below_and_refused_above();
-    lowered_poll_cap_is_served_at_the_limit_and_refused_above();
-    a_lowered_poll_cap_leaves_the_handle_cap_and_a_lowered_handle_cap_bounds_a_borrow_list();
-    lowered_stream_write_cap_is_served_at_the_limit_and_refused_above();
-    lowered_blocking_write_cap_is_served_at_the_limit_and_refused_above();
-    lowered_table_cap_is_served_below_and_refused_above();
+    crate::tests::test_support::run_cases!(
+        lowered_random_cap_is_served_at_the_limit_and_refused_above,
+        raised_random_cap_serves_above_the_old_default,
+        lowered_handle_cap_is_served_below_and_refused_above,
+        lowered_poll_cap_is_served_at_the_limit_and_refused_above,
+        a_lowered_poll_cap_leaves_the_handle_cap_and_a_lowered_handle_cap_bounds_a_borrow_list,
+        lowered_stream_write_cap_is_served_at_the_limit_and_refused_above,
+        lowered_blocking_write_cap_is_served_at_the_limit_and_refused_above,
+        lowered_table_cap_is_served_below_and_refused_above,
+    );
 }
 
 #[test]
 fn wasi_lowered_caps_process_isolation_and_missing_env_refusal() {
-    lowered_caps_hold_under_process_isolation();
-    a_worker_without_a_cap_variable_refuses_to_start();
+    crate::tests::test_support::run_cases!(
+        lowered_caps_hold_under_process_isolation,
+        a_worker_without_a_cap_variable_refuses_to_start,
+    );
 }

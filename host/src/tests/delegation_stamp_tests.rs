@@ -1682,7 +1682,7 @@ async fn deleg_rollback_restamp_under_process_isolation() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn deleg_elevated_door_policy_restamp_under_cases() {
+async fn deleg_elevated_door_policy_restamp_cases() {
     crate::tests::test_support::run_async_cases!(
         deleg_elevated_door_policy,
         deleg_elevated_door_policy_under_process_isolation,

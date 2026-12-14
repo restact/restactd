@@ -859,7 +859,7 @@ mod tests {
     /// `expired_token_rejected`: still valid one second before expiry
     #[test]
     fn hs256_expiry_and_nbf_leeway() {
-        // SEC-M3 regression: with the wall clock unavailable (now == 0) an
+        // With the wall clock unavailable (now == 0) an
         // expired token must NOT validate.
         let t = hs256(r#"{"sub":"alice","exp":100}"#);
         assert!(verify_hs256(&t, SECRET, 200, None).is_err(), "expired");
@@ -1171,8 +1171,8 @@ mod tests {
         assert_eq!(p.sub_scope.unwrap().prefix, "ws/1");
     }
 
-    /// `array_aud_ordinary_bearer_still_authenticates`: M7 regression: RFC 7519 §4.1.3 permits `aud` as a single string OR an
-    /// array of strings. An `Option<String>`-typed `aud` field previously made
+    /// `array_aud_ordinary_bearer_still_authenticates`: RFC 7519 §4.1.3 permits `aud` as a single string OR an
+    /// array of strings. An `Option<String>`-typed `aud` field would make
     /// claims deserialization fail OUTRIGHT for any token minted with an
     /// array `aud` (a spec-legal, unremarkable shape for e.g. a multi-audience
     /// access token) — 401ing an ordinary bearer that was never a sub-token

@@ -744,38 +744,46 @@ async fn nul_863_control_legacy_stored_u0000_still_loads_and_does_not_block_othe
 
 #[test]
 fn nul_863_value_and_path_validators() {
-    nul_863_normalize_value_refuses_u0000_in_strings_and_member_names();
-    nul_863_normalize_value_still_accepts_other_controls_and_the_escape_text();
-    nul_863_strict_json_refuses_u0000_in_strings_and_member_names();
-    nul_863_strict_json_accepts_the_escape_text_and_other_controls();
-    nul_863_repeat_detail_does_not_refuse_u0000();
-    nul_863_addressable_path_refuses_u0000();
-    nul_863_value_in_refuses_u0000_on_both_arms();
+    crate::tests::test_support::run_cases!(
+        nul_863_normalize_value_refuses_u0000_in_strings_and_member_names,
+        nul_863_normalize_value_still_accepts_other_controls_and_the_escape_text,
+        nul_863_strict_json_refuses_u0000_in_strings_and_member_names,
+        nul_863_strict_json_accepts_the_escape_text_and_other_controls,
+        nul_863_repeat_detail_does_not_refuse_u0000,
+        nul_863_addressable_path_refuses_u0000,
+        nul_863_value_in_refuses_u0000_on_both_arms,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn nul_863_http_data_plane_deploy_and_management() {
-    nul_863_data_plane_put_refuses_u0000_and_stores_nothing().await;
-    nul_863_anonymous_mutation_is_still_401_not_400().await;
-    nul_863_url_path_with_percent_00_is_400_on_every_method().await;
-    nul_863_deploy_refuses_u0000_in_upload_parameters().await;
-    nul_863_verb_policy_and_props_bodies_refuse_u0000().await;
+    crate::tests::test_support::run_async_cases!(
+        nul_863_data_plane_put_refuses_u0000_and_stores_nothing,
+        nul_863_anonymous_mutation_is_still_401_not_400,
+        nul_863_url_path_with_percent_00_is_400_on_every_method,
+        nul_863_deploy_refuses_u0000_in_upload_parameters,
+        nul_863_verb_policy_and_props_bodies_refuse_u0000,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn nul_863_registrations_grants_and_native_verbs() {
-    nul_863_registrations_refuse_u0000().await;
-    nul_863_grant_create_refuses_u0000_in_label_actor_and_snapshot().await;
-    nul_863_native_verb_writes_refuse_u0000_and_store_nothing().await;
-    nul_863_native_publish_refuses_a_nul_topic_but_allows_nul_in_event_data().await;
-    nul_863_embedder_object_put_refuses_a_nul_property_name().await;
+    crate::tests::test_support::run_async_cases!(
+        nul_863_registrations_refuse_u0000,
+        nul_863_grant_create_refuses_u0000_in_label_actor_and_snapshot,
+        nul_863_native_verb_writes_refuse_u0000_and_store_nothing,
+        nul_863_native_publish_refuses_a_nul_topic_but_allows_nul_in_event_data,
+        nul_863_embedder_object_put_refuses_a_nul_property_name,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn nul_863_async_error_and_controls() {
-    nul_863_async_operation_error_settles_with_u0000_replaced().await;
-    nul_863_control_other_controls_and_escape_text_round_trip().await;
-    nul_863_control_blob_bytes_with_a_zero_byte_round_trip().await;
-    nul_863_control_verb_input_with_u0000_reaches_the_verb().await;
-    nul_863_control_legacy_stored_u0000_still_loads_and_does_not_block_other_writes().await;
+    crate::tests::test_support::run_async_cases!(
+        nul_863_async_operation_error_settles_with_u0000_replaced,
+        nul_863_control_other_controls_and_escape_text_round_trip,
+        nul_863_control_blob_bytes_with_a_zero_byte_round_trip,
+        nul_863_control_verb_input_with_u0000_reaches_the_verb,
+        nul_863_control_legacy_stored_u0000_still_loads_and_does_not_block_other_writes,
+    );
 }

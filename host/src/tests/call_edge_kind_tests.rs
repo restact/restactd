@@ -387,7 +387,7 @@ async fn a_record_without_recorded_kinds_reads_as_all_function_calls() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_function_records_properties_kinds_without_cases() {
+async fn a_function_records_properties_kinds_cases() {
     crate::tests::test_support::run_async_cases!(
         a_function_records_no_action_edge_and_an_action_records_the_edges_that_are_not_functions,
         a_policy_or_properties_write_keeps_the_kinds_and_a_code_write_records_them_again,

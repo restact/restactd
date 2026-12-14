@@ -3476,7 +3476,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     // read-ACL/existence gate as the data-plane GET, returned before any stream
     // (so this is safe to assert with a non-streaming client). Live delivery +
     // Last-Event-ID replay are covered by the host test
-    // `sse_delivers_replay_and_honors_last_event_id`, a case of `coupled_binding_ownership_is_cases` in `host/src/tests/http_tests.rs` (M18.4).
+    // `sse_delivers_replay_and_honors_last_event_id`, a case of `coupled_binding_ownership_cases` in `host/src/tests/http_tests.rs` (M18.4).
     r.run("OPT/EVENT-SSE-GATE", Optional("event-subscriptions"), |c| {
         let r = c.send("GET", "/v1/conf-absent-topic/zzz", &[("accept", "text/event-stream")], None)?;
         status(&r, 404)

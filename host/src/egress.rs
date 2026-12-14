@@ -4003,7 +4003,7 @@ mod tests {
     }
 
     #[test]
-    fn a_creating_write_under_cases() {
+    fn a_creating_write_cases() {
         fn a_creating_write_under_the_prefix_needs_a_born_owner_only_policy() {
             // No policy at all in the creating write.
             let e = birth(CONN, None, true).expect("refused");
@@ -4085,7 +4085,7 @@ mod tests {
     }
 
     #[test]
-    fn a_request_path_with_cases() {
+    fn a_request_path_cases() {
         fn a_request_path_with_traversal_is_refused() {
             let st = good_state();
             for p in [
@@ -4143,7 +4143,7 @@ mod tests {
     // ---- D3 / D1 rules 1+3 (A3): governance and the use-grant --------------
 
     #[test]
-    fn an_absent_connector_is_cases() {
+    fn an_absent_connector_cases() {
         fn an_absent_connector_is_denied() {
             let st = good_state();
             let r = MediatedRequest::new("ws/1/connectors/nope", "GET", "/v1/things");
@@ -4236,7 +4236,7 @@ mod tests {
     }
 
     #[test]
-    fn a_connector_policy_with_cases() {
+    fn a_connector_policy_cases() {
         fn a_connector_policy_with_no_explicit_read_list_is_denied() {
             // D3: the use-grant is the connector's own EXPLICIT `read` list. An
             // omitted dimension resolves to the host default (public) — which is
@@ -4357,7 +4357,7 @@ mod tests {
     }
 
     #[test]
-    fn a_malformed_splice_or_cases() {
+    fn a_malformed_splice_cases() {
         fn a_malformed_splice_or_path_prefix_or_limits_member_is_refused() {
             for (member, value) in [
                 ("splice", "not json"),
@@ -4538,7 +4538,7 @@ mod tests {
     // ---- the refusals that answer registered codes -------------------
 
     #[test]
-    fn a_method_outside_the_cases() {
+    fn a_method_cases() {
         /// A method outside the six the surface admits is an invalid input, not a code of its own.
         fn a_method_outside_the_six_is_invalid_input() {
             let st = good_state();
@@ -4711,7 +4711,7 @@ mod tests {
     }
 
     #[test]
-    fn the_folded_codes_are_cases() {
+    fn the_folded_codes_cases() {
         /// The registered replacements carry the statuses the table gives them, and the names the table
         /// does not carry are not reserved: nothing a verb or an embedder returns under one of them is
         /// anything but the plain 422 of an unreserved code.
@@ -4831,7 +4831,7 @@ mod tests {
     }
 
     #[test]
-    fn a_reference_that_does_cases() {
+    fn a_reference_cases() {
         fn a_reference_that_does_not_bind_the_connector_back_is_refused() {
             // D4.1's secret-side half: the grantee who creates their own connector
             // and lists someone else's reference gets nothing.
@@ -5370,7 +5370,7 @@ mod tests {
     }
 
     #[test]
-    fn a_call_to_an_cases() {
+    fn a_call_cases() {
         fn a_call_to_an_acknowledged_loopback_destination_is_performed() {
             let listener = Listener::start(ok_reply(r#"{"ok":true}"#), 1);
             let (st, cfg) = loopback_call(listener.port);
@@ -5470,7 +5470,7 @@ mod tests {
     }
 
     #[test]
-    fn an_oversize_request_is_cases() {
+    fn an_oversize_request_cases() {
         fn an_oversize_request_is_refused_before_the_socket() {
             let listener = Listener::start(ok_reply("{}"), 1);
             let (st, mut cfg) = loopback_call(listener.port);
@@ -5609,7 +5609,7 @@ mod tests {
     }
 
     #[test]
-    fn wall_time_covers_the_cases() {
+    fn wall_time_covers_cases() {
         fn wall_time_covers_the_body_read_not_only_the_headers() {
             // I3: `wall_ms` was captured when the headers arrived, so a slow-drip
             // BODY was measured as taking no time at all.
@@ -5783,7 +5783,7 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_connection_is_cases() {
+    fn a_refused_connection_cases() {
         fn a_refused_connection_is_labelled_connection_failed() {
             // The call dials `localhost`, which may resolve to `::1` first. A bound-but-never-listening
             // dual-stack socket holds the port on every loopback address and refuses the connect, and it
@@ -5944,7 +5944,7 @@ mod tests {
     }
 
     #[test]
-    fn the_connect_deadline_is_cases() {
+    fn the_connect_deadline_cases() {
         fn the_connect_deadline_is_a_fraction_of_the_call_budget() {
             // M3: with connect, read, write and overall each set to the full budget,
             // a call that stalls at connect and then drips can take multiples of it.
@@ -6037,7 +6037,7 @@ mod tests {
     }
 
     #[test]
-    fn the_response_read_is_cases() {
+    fn the_response_read_cases() {
         fn the_response_read_is_bounded_in_memory_not_only_in_what_it_keeps() {
             // D6: an upstream that declares (or streams) far more than the cap must
             // not be able to make this host allocate it. A reader that PANICS past
@@ -6346,7 +6346,7 @@ mod tests {
     }
 
     #[test]
-    fn a_space_in_the_cases() {
+    fn a_space_cases() {
         fn a_space_in_the_method_cannot_forge_a_later_audit_field() {
             let line = refusal_line("ws/1/connectors/api", "GET target=evil outcome=ok", "/v1/things");
             one_of_each_later_key(&line, &["method=", "target=", "secrets=", "outcome=", "status="]);
@@ -7138,7 +7138,7 @@ mod tests {
     }
 
     #[test]
-    fn scrubber_never_redacts_an_cases() {
+    fn scrubber_never_redacts_cases() {
         fn scrubber_never_redacts_an_unrelated_value_of_the_same_length() {
             // Negative control (fix round 2): the floor and the exact-needle
             // mechanism must not turn into "redact anything >= 8 bytes" — an
@@ -7463,12 +7463,8 @@ mod tests {
         /// the no-op fast path today and returns the raw control byte
         /// unescaped, which a Unicode-aware line-oriented reader treats as a
         /// line terminator (the same forging class C0's `\n` exists to close).
-        /// The orchestrator's ruling (m-6) is explicit: C0, DEL AND C1 must all
-        /// be escaped by this function specifically. (Round 1's comment here
-        /// said `escape_field` kept its own narrower ASCII-only definition,
-        /// "routed separately, not fixed in this round" -- Round 2's nit closes
-        /// that gap too; see `escape_field_escapes_the_full_c1_range_matching_
-        /// escape_for_audit` below.)
+        /// C0, DEL AND C1 must all be escaped by this function specifically, not by a narrower ASCII-only field
+        /// escaper; see `escape_field_escapes_the_full_c1_range_matching_escape_for_audit` below.
         fn escape_for_audit_escapes_a_c1_control_not_just_c0_and_del() {
             let input = "a\u{0085}b caf\u{00e9}\u{007f}c";
             let escaped = escape_for_audit(input);

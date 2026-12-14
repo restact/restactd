@@ -542,8 +542,10 @@ fn wnr_write_only_grantee_anonymous_and_meta_policy_cases() {
 
 #[tokio::test]
 async fn wnr_etag_and_conditional_preconditions_without_read() {
-    wnr_a_writer_who_may_not_read_is_sent_no_etag().await;
-    wnr_if_match_from_a_writer_who_may_not_read_is_always_412().await;
-    wnr_if_none_match_from_a_writer_who_may_not_read_never_matches_a_tag().await;
-    wnr_delete_preconditions_from_a_principal_who_may_not_read().await;
+    crate::tests::test_support::run_async_cases!(
+        wnr_a_writer_who_may_not_read_is_sent_no_etag,
+        wnr_if_match_from_a_writer_who_may_not_read_is_always_412,
+        wnr_if_none_match_from_a_writer_who_may_not_read_never_matches_a_tag,
+        wnr_delete_preconditions_from_a_principal_who_may_not_read,
+    );
 }

@@ -1942,7 +1942,7 @@ mod tests {
                 err.detail
             );
     }
-        /// Fix round 1 (I-1): `resolve_secret_refs` can itself refuse AFTER it
+        /// `resolve_secret_refs` can itself refuse AFTER it
         /// has already called `scrubber.learn(value)` — its own `SECRET_NOT_UTF8`
         /// arm (`egress.rs`), the one shape a typed connector's exactly-one-
         /// `secretRefs` record can hit. That refusal must be scrubbed exactly
@@ -2031,7 +2031,7 @@ mod tests {
             assert!(line.contains("model=- budget=- seq=- outcome="), "{line}");
             assert!(!line.contains("detail never logged"), "{line}");
     }
-        /// B-2 (review B6-c34.md): an IN-CRATE runtime pin through the REAL
+        /// an IN-CRATE runtime pin through the REAL
         /// stderr path, chosen over a process-level test because `audit()` is
         /// reachable directly (it needs no network round trip, unlike a full
         /// mediated-llm call) — `EnvFilter::new(crate::telemetry::DEFAULT_LOG_FILTER)`
@@ -2050,7 +2050,7 @@ mod tests {
         /// `restact.guest.`-prefixed one (admission is orthogonal to
         /// `export_filter`'s SEPARATE guest exclusion, which governs OTLP export
         /// only, never stderr); (ii) the formatter's `"{}"` passthrough survives
-        /// byte-for-byte (G5, review B6-c34.md: this goes RED if a byte is
+        /// byte-for-byte (this goes RED if a byte is
         /// inserted anywhere in the format string BEFORE ` ts=`, e.g. doubling
         /// one space, or if a byte is inserted inside the `ts=` digit run
         /// itself); (iii) the one `llm-audit: ` line `capture_audit_line` keeps is
@@ -2099,11 +2099,9 @@ mod tests {
     }
 
     #[test]
-    fn the_credential_never_appears_cases_2() {
-        /// M-3, fix round 1: `audit`'s prior form had only a structural argument
-        /// (a doc comment) for "the credential never reaches the audit line" —
-        /// now `audit_line` is a plain string-returning function, so this
-        /// asserts it directly rather than only reading the source.
+    fn the_credential_never_appears_in_the_audit_cases() {
+        /// `audit_line` is a plain string-returning function, so this asserts directly that the credential never
+        /// reaches the audit line, rather than only reading the source.
         fn the_credential_never_appears_in_the_audit_line() {
             let ok = Ok(MediatedResponse {
                 status: 200,
@@ -2198,7 +2196,7 @@ mod tests {
     }
 
     #[test]
-    fn ledger_contention_reaches_the_cases() {
+    fn ledger_contention_reaches_cases() {
         /// Contention on the ledger is a capacity refusal with the same caller fallback as every other:
         /// retry later. It is `unavailable`, and it keeps its detail.
         fn ledger_contention_reaches_the_verb_as_unavailable() {
@@ -2315,7 +2313,7 @@ mod tests {
     // ---- (3) model not in allowed; wrong kind ------------------------------
 
     #[test]
-    fn a_model_not_in_cases() {
+    fn a_model_cases() {
         fn a_model_not_in_allowed_is_refused_before_any_send() {
             let listener = Listener::start(ok_reply(r#"{}"#));
             let exec = executor_with(listener.port(), &[]);
@@ -2357,8 +2355,8 @@ mod tests {
     }
 
     #[test]
-    fn a_connector_with_no_cases() {
-        /// Fix round 1 (I-4): D2's `budget` member is REQUIRED for `llm` — a
+    fn a_connector_cases() {
+        /// D2's `budget` member is REQUIRED for `llm` — a
         /// connector with none must never reach the stub. This is an admission
         /// check only (presence); the budget plane owns everything past it (reserve/
         /// reconcile/`budget-exhausted`).
@@ -2432,7 +2430,7 @@ mod tests {
             // than a synthetic test against a `const` that cannot be varied
             // per-test — see I-3's own fix note.
     }
-        /// M-9(a) fix round 1: `pathPrefixes[0]`'s SHAPE is validated with the
+        /// `pathPrefixes[0]`'s SHAPE is validated with the
         /// local `llm_path_prefix_ok` — a value that isn't `/`-rooted, or carries
         /// a `?`, a `#`, or a control byte, must never be spliced ahead of the
         /// provider's fixed `/v1/messages`, and must never reach the network
@@ -2480,7 +2478,7 @@ mod tests {
 
     #[test]
     fn a_well_formed_path_cases() {
-        /// The positive control for the M-9(a) fix: a well-formed prefix is still
+        /// The positive control: a well-formed prefix is still
         /// honored (this is a validation gate, not a de facto ban on the field).
         fn a_well_formed_path_prefix_is_still_honored() {
             let listener = Listener::start(ok_reply(
@@ -2585,8 +2583,8 @@ mod tests {
                 assert!(err.detail.contains("not a"), "{raw}: {}", err.detail);
             }
     }
-        /// `allowed` as a bare string used to read as "no allow-list" (any model);
-        /// a request for a model outside the intended list must now be refused.
+        /// `allowed` as a bare string must not read as "no allow-list" (any model):
+        /// a request for a model outside the intended list is refused.
         /// Refs restactd#832
         fn a_string_allowed_list_does_not_open_every_model() {
             let listener = Listener::start(ok_reply(r#"{}"#));
@@ -2609,7 +2607,7 @@ mod tests {
     #[test]
     fn a_wrongly_shaped_path_cases() {
         /// `pathPrefixes` that parses but is not an array, is empty, or whose first
-        /// entry is not a string refuses (it used to read as "no prefix").
+        /// entry is not a string refuses (it must not read as "no prefix").
         /// Refs restactd#832
         fn a_wrongly_shaped_path_prefixes_member_is_refused() {
             for (raw, why) in [
@@ -2686,7 +2684,7 @@ mod tests {
     }
 
     #[test]
-    fn a_scoped_call_through_cases() {
+    fn a_scoped_call_cases() {
         /// A connector another owner holds, readable by alice: under a scope rooted at alice the call is `forbidden` with the
         /// fixed sentence, nothing reaches the destination, and no budget reservation is opened.
         fn a_scoped_call_through_another_owners_connector_is_forbidden_before_any_send_or_reservation() {
@@ -2813,7 +2811,7 @@ mod tests {
     // ---- (8) response bounded at the D6 cap --------------------------------
 
     #[test]
-    fn a_response_over_the_cases() {
+    fn a_response_cases() {
         fn a_response_over_the_response_byte_ceiling_is_truncated_and_refused() {
             let big = "y".repeat(200);
             let body = format!(
@@ -2958,7 +2956,7 @@ mod tests {
     }
 
     #[test]
-    fn a_nan_temperature_is_cases() {
+    fn a_nan_temperature_cases() {
         fn a_nan_temperature_is_refused_before_serialization() {
             let mut r = req(one_message());
             r.temperature = Some(f32::NAN);
@@ -3185,7 +3183,7 @@ mod tests {
     const FORGING_MODEL: &str = "m budget=ws/9/victim seq=42 outcome=ok status=200";
 
     #[test]
-    fn audit_line_cases_2() {
+    fn audit_line_model_with_spaces_cannot_cases() {
         /// The model is the guest's own string and is printed on every exit, including the
         /// `models.allowed` refusal: it must not open a second `budget=`, `seq=`, `outcome=` or
         /// `status=` token.
@@ -3276,7 +3274,7 @@ mod tests {
     }
 
     #[test]
-    fn d6_budget_unconfigured_never_cases() {
+    fn d6_budget_unconfigured_cases() {
         /// A connector with no `budget` at all refuses `budget-unconfigured`
         /// BEFORE ever reaching the network — the credential is never touched.
         fn d6_budget_unconfigured_never_touches_the_credential() {
@@ -3739,7 +3737,7 @@ mod tests {
     }
 
     #[test]
-    fn a_caller_who_is_cases() {
+    fn a_caller_cases() {
         /// A caller who is neither the budget's owner nor its connector's (a runs-as-caller call: acting and billed
         /// are both carol) is keyed as alice, the budget's owner, would read her, never as carol reads herself.
         fn a_caller_who_is_not_the_budgets_owner_is_keyed_for_that_owner() {
@@ -3896,16 +3894,16 @@ mod tests {
             assert!(row.contains_key("releasedAt"), "the row is written terminal, not left open for the fold");
             assert!(!row.contains_key("reconciledAt"), "a release is not a reconcile");
     }
-        /// m-1 (the reviewer's MP mutation): `dispatch` must
+        /// `dispatch` must
         /// leave `plane_out` at `None` for a failure strictly BEFORE the first
         /// byte of the request leaves the socket (D4 secret resolution here) —
         /// `complete` only invokes its post-parse `budget::reconcile` when
-        /// `plane_out` is `Some`, and I5 (fix round 1) already handles a pre-send
+        /// `plane_out` is `Some`, and `complete` already handles a pre-send
         /// failure via `budget::release` itself; `plane_out` staying `None` is
         /// what keeps `complete` from ALSO invoking `reconcile` for the same
         /// reservation. Pins the reviewer's MP mutation directly, at the source
         /// — where `plane_out` gets set — rather than only through row/totals
-        /// state that a correct idempotency guard (I-2) makes unobservable
+        /// state that a correct idempotency guard makes unobservable
         /// either way once the row is already terminal.
         fn m1_plane_out_stays_none_on_a_pre_send_secret_resolution_failure() {
             let missing_secret = format!("{SECRET}-missing");

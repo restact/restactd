@@ -481,7 +481,7 @@ async fn a_resume_gap_after_a_narrow_and_restore_names_no_count() {
 }
 
 #[test]
-fn a_resume_replays_subscribe_below_after_cases() {
+fn a_resume_replays_subscribe_below_cases() {
     crate::tests::test_support::run_isolated_async_cases!(
         unpaused;
         a_resume_never_replays_what_was_published_while_the_reader_was_out_after,
@@ -1374,7 +1374,7 @@ async fn a_boot_without_a_log_keeps_what_the_stored_log_still_serves() {
 }
 
 #[test]
-fn the_sweep_rereads_pages_without_cases() {
+fn the_sweep_rereads_pages_cases() {
     crate::tests::test_support::run_isolated_async_cases!(
         unpaused;
         the_sweep_rereads_a_tombstone_under_the_lock,

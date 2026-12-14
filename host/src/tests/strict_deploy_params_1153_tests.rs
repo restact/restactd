@@ -383,30 +383,36 @@ async fn the_grant_refusal_detail_truncates_and_escapes_the_value() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn c1153_unknown_misspelt_encoded_and_redeploy_param_refusals() {
-    c1153_unknown_parameter_is_refused_and_deploys_nothing().await;
-    c1153_a_verify_parameter_is_refused_not_ignored().await;
-    c1153_misspelt_known_parameter_is_refused().await;
-    c1153_an_encoded_key_is_judged_by_its_decoded_name().await;
-    c1153_unknown_parameter_is_refused_with_any_value_shape().await;
-    c1153_two_unknown_parameters_are_refused().await;
-    c1153_refused_redeploy_leaves_the_previous_version().await;
-    c1153_put_code_redeploy_refuses_an_unknown_parameter().await;
+    crate::tests::test_support::run_async_cases!(
+        c1153_unknown_parameter_is_refused_and_deploys_nothing,
+        c1153_a_verify_parameter_is_refused_not_ignored,
+        c1153_misspelt_known_parameter_is_refused,
+        c1153_an_encoded_key_is_judged_by_its_decoded_name,
+        c1153_unknown_parameter_is_refused_with_any_value_shape,
+        c1153_two_unknown_parameters_are_refused,
+        c1153_refused_redeploy_leaves_the_previous_version,
+        c1153_put_code_redeploy_refuses_an_unknown_parameter,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn c1153_known_params_auth_order_open_host_and_detail_format() {
-    c1153_every_known_parameter_is_still_accepted_pin().await;
-    c1153_anonymous_gets_401_before_the_parameter_check_pin().await;
-    c1153_anonymous_gets_401_before_an_unreadable_parameter_is_read_pin().await;
-    c1153_open_host_refuses_too().await;
-    c1153_the_echoed_name_is_escaped().await;
-    c1153_the_echoed_name_is_clipped().await;
-    c1153_the_detail_lists_the_accepted_parameters().await;
-    c1153_put_code_detail_says_it_takes_no_parameters().await;
+    crate::tests::test_support::run_async_cases!(
+        c1153_every_known_parameter_is_still_accepted_pin,
+        c1153_anonymous_gets_401_before_the_parameter_check_pin,
+        c1153_anonymous_gets_401_before_an_unreadable_parameter_is_read_pin,
+        c1153_open_host_refuses_too,
+        c1153_the_echoed_name_is_escaped,
+        c1153_the_echoed_name_is_clipped,
+        c1153_the_detail_lists_the_accepted_parameters,
+        c1153_put_code_detail_says_it_takes_no_parameters,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn grant_parameters_allow_deny_and_refusal_detail() {
-    the_grant_parameters_take_allow_or_deny_and_nothing_else().await;
-    the_grant_refusal_detail_truncates_and_escapes_the_value().await;
+    crate::tests::test_support::run_async_cases!(
+        the_grant_parameters_take_allow_or_deny_and_nothing_else,
+        the_grant_refusal_detail_truncates_and_escapes_the_value,
+    );
 }

@@ -603,7 +603,7 @@ fn compile_child_a_compile_past_the_memory_ceiling_is_classed_memory_and_writes_
 }
 
 #[test]
-fn compile_child_driver_lease_guard_past_cases() {
+fn compile_child_driver_lease_guard_cases() {
     crate::tests::test_support::run_cases!(
         compile_child_driver_stops_on_the_cancel_flag_and_never_spawns_after_it,
         compile_child_the_lease_is_released_after_the_reap_on_the_normal_path_too,

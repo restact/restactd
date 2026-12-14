@@ -1804,7 +1804,7 @@ mod tests {
     /// `capture_records_without_fanout_and_drains`: The process-isolation worker path: publishes are recorded for the parent
     /// to republish, and do NOT populate the local ring.
     ///
-    /// `capture_records_without_fanout_and_drains`: Draining clears capture mode → subsequent publishes fan out normally.
+    /// Draining clears capture mode → subsequent publishes fan out normally.
     #[test]
     fn publish_monotonic_seq_topic_isolation_and_capture() {
         let bus = EventBus::new();
@@ -1950,11 +1950,11 @@ mod tests {
         let got = sub_anc.recv().await.unwrap();
         assert_eq!((got.seq, got.topic.as_str(), got.name.as_str()), (dev.seq, "ws/w1/pages/p1", "onChange"));
         assert!(tokio::time::timeout(std::time::Duration::from_millis(50), sub_sib.recv()).await.is_err(), "sibling must not receive");
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(50), exact_anc.recv()).await.is_err(), "exact ancestor must not receive");
+
         // Zero cost while nothing has opted in (ADR-0083): publishing under a path
         // whose ancestors nobody has ever touched must not panic, allocate an entry
         // per ancestor, or otherwise misbehave — just a HashMap-miss walk.
-        assert!(tokio::time::timeout(std::time::Duration::from_millis(50), exact_anc.recv()).await.is_err(), "exact ancestor must not receive");
-
         // No-cost ancestor walk when nobody has subscribed does not fabricate ancestor rings.
         bus.publish("never/touched/leaf", "onCreate", "{}");
         // No Topic entry should have been created for the ancestors just from the

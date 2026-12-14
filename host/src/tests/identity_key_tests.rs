@@ -67,10 +67,12 @@ fn key_id_matches_the_fixture_and_never_equals_a_pairwise_message_output() {
 
 #[test]
 fn pairwise_derivation_and_key_id_vectors() {
-    pairwise_matches_the_shared_vectors();
-    pairwise_matches_the_drafts_published_values();
-    pairwise_separates_owner_from_subject_and_keys_from_each_other();
-    key_id_matches_the_fixture_and_never_equals_a_pairwise_message_output();
+    crate::tests::test_support::run_cases!(
+        pairwise_matches_the_shared_vectors,
+        pairwise_matches_the_drafts_published_values,
+        pairwise_separates_owner_from_subject_and_keys_from_each_other,
+        key_id_matches_the_fixture_and_never_equals_a_pairwise_message_output,
+    );
 }
 
 // ---- D5: the settings ----------------------------------------------------------------------------
@@ -112,10 +114,12 @@ fn claims_list_refuses_the_names_that_would_link_a_caller_and_malformed_entries(
 
 #[test]
 fn identity_env_settings_parsing_and_refusals() {
-    disclose_real_parses_one_true_zero_false_and_unset_is_off();
-    disclose_real_refuses_junk();
-    claims_list_parses_names_and_empty_or_unset_is_none();
-    claims_list_refuses_the_names_that_would_link_a_caller_and_malformed_entries();
+    crate::tests::test_support::run_cases!(
+        disclose_real_parses_one_true_zero_false_and_unset_is_off,
+        disclose_real_refuses_junk,
+        claims_list_parses_names_and_empty_or_unset_is_none,
+        claims_list_refuses_the_names_that_would_link_a_caller_and_malformed_entries,
+    );
 }
 
 // ---- D3: the boot matrix -------------------------------------------------------------------------
@@ -273,14 +277,16 @@ fn a_bad_key_file_refuses_boot_even_when_disclosing_and_with_no_data() {
 
 #[test]
 fn boot_key_resolution_matrix() {
-    boot_with_no_data_creates_the_key_and_its_id_whatever_the_rest_and_whatever_the_setting();
-    boot_with_data_and_the_matching_key_runs_and_changes_nothing();
-    boot_with_data_a_key_and_no_id_writes_the_id_and_runs();
-    boot_with_data_and_a_different_key_refuses_even_when_disclosing_and_names_the_remedy();
-    boot_with_data_and_a_lost_key_refuses_but_a_disclosing_host_runs_keyless();
-    boot_with_data_and_never_a_key_refuses_but_a_disclosing_host_runs_keyless();
-    boot_with_data_and_the_key_present_while_disclosing_loads_it();
-    a_bad_key_file_refuses_boot_even_when_disclosing_and_with_no_data();
+    crate::tests::test_support::run_cases!(
+        boot_with_no_data_creates_the_key_and_its_id_whatever_the_rest_and_whatever_the_setting,
+        boot_with_data_and_the_matching_key_runs_and_changes_nothing,
+        boot_with_data_a_key_and_no_id_writes_the_id_and_runs,
+        boot_with_data_and_a_different_key_refuses_even_when_disclosing_and_names_the_remedy,
+        boot_with_data_and_a_lost_key_refuses_but_a_disclosing_host_runs_keyless,
+        boot_with_data_and_never_a_key_refuses_but_a_disclosing_host_runs_keyless,
+        boot_with_data_and_the_key_present_while_disclosing_loads_it,
+        a_bad_key_file_refuses_boot_even_when_disclosing_and_with_no_data,
+    );
 }
 
 // ---- D3: the recorded identity mode ---------------------------------------------------------------
@@ -549,15 +555,17 @@ fn holds_data_is_read_before_the_key_so_a_racing_first_boot_cannot_refuse_spurio
 
 #[test]
 fn boot_identity_mode_and_race_matrix() {
-    boot_with_no_data_writes_the_configured_mode_whatever_was_recorded();
-    boot_with_data_and_no_recorded_mode_writes_the_configured_mode_and_runs();
-    boot_with_data_and_no_key_or_mode_while_disclosing_runs_keyless_and_writes_real();
-    boot_with_data_and_the_matching_recorded_mode_runs_and_changes_nothing();
-    boot_with_data_and_a_different_recorded_mode_refuses_naming_both_modes_the_variable_and_the_command();
-    the_mode_check_comes_before_the_key_rows();
-    a_node_that_loses_the_first_boot_race_over_the_mode_refuses_and_leaves_the_winners_record();
-    a_boot_that_races_a_node_of_the_same_mode_runs();
-    a_malformed_mode_file_refuses_boot_with_and_without_data();
-    holds_data_is_read_before_the_key_so_a_racing_first_boot_cannot_refuse_spuriously();
+    crate::tests::test_support::run_cases!(
+        boot_with_no_data_writes_the_configured_mode_whatever_was_recorded,
+        boot_with_data_and_no_recorded_mode_writes_the_configured_mode_and_runs,
+        boot_with_data_and_no_key_or_mode_while_disclosing_runs_keyless_and_writes_real,
+        boot_with_data_and_the_matching_recorded_mode_runs_and_changes_nothing,
+        boot_with_data_and_a_different_recorded_mode_refuses_naming_both_modes_the_variable_and_the_command,
+        the_mode_check_comes_before_the_key_rows,
+        a_node_that_loses_the_first_boot_race_over_the_mode_refuses_and_leaves_the_winners_record,
+        a_boot_that_races_a_node_of_the_same_mode_runs,
+        a_malformed_mode_file_refuses_boot_with_and_without_data,
+        holds_data_is_read_before_the_key_so_a_racing_first_boot_cannot_refuse_spuriously,
+    );
 }
 

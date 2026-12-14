@@ -850,7 +850,7 @@ async fn l17_off_means_no_timer_of_any_kind() {
 
 /// Each case runs on its own paused-clock runtime: their timers and clock advances must not meet.
 #[test]
-fn l5_a_zero_stalled_means_cases() {
+fn l5_l14_l17_deadline_cases() {
     crate::tests::test_support::run_isolated_async_cases!(
         paused;
         l5_a_zero_byte_connection_is_cut_at_the_header_deadline,

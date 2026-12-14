@@ -11,7 +11,7 @@
 //! A "restart" is a second state over the same store: its executor reloads the records, and the
 //! switch is whatever `AppState.http_verbs` says. The composition and accessor-dispatch cells live
 //! in this file; the end-to-end run on a durable data directory is
-//! `scripts/http-verb-off-switch-test.sh`.
+//! `scripts/verb-contract-test.sh`.
 
 use std::sync::Arc;
 
@@ -247,15 +247,17 @@ async fn stamp_rollback() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn stamp_write_paths_preserve_and_merge_http_token() {
-    stamp_deploy().await;
-    a_deployer_cannot_remove_the_stamp().await;
-    a_verb_that_is_not_http_carries_no_stamp().await;
-    stamp_profile_redeploy().await;
-    stamp_options_redeploy().await;
-    stamp_profile_write().await;
-    stamp_policy_write().await;
-    stamp_code_replacement().await;
-    stamp_rollback().await;
+    crate::tests::test_support::run_async_cases!(
+        stamp_deploy,
+        a_deployer_cannot_remove_the_stamp,
+        a_verb_that_is_not_http_carries_no_stamp,
+        stamp_profile_redeploy,
+        stamp_options_redeploy,
+        stamp_profile_write,
+        stamp_policy_write,
+        stamp_code_replacement,
+        stamp_rollback,
+    );
 }
 
 // ---- the off switch ---------------------------------------------------------------------------
@@ -477,14 +479,16 @@ async fn a_record_planted_without_the_stamp_is_refused_and_hidden_the_same() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn off_switch_refuses_and_hides_http_verbs() {
-    the_switch_is_advertised_exactly_when_it_is_on().await;
-    a_stored_http_verb_answers_501_through_the_verb_route_when_the_switch_is_off().await;
-    an_async_start_settles_with_the_refusal_when_the_switch_is_off().await;
-    a_schedule_firing_a_stored_http_verb_fails_when_the_switch_is_off().await;
-    the_mcp_facet_reports_the_refusal_and_does_not_list_the_verb_when_the_switch_is_off().await;
-    discovery_and_openapi_leave_the_verb_out_while_the_switch_is_off_and_list_it_after_a_restart_with_it_on().await;
-    the_stamp_appears_in_requires_features_merged_with_the_declared_tokens().await;
-    a_record_planted_without_the_stamp_is_refused_and_hidden_the_same().await;
+    crate::tests::test_support::run_async_cases!(
+        the_switch_is_advertised_exactly_when_it_is_on,
+        a_stored_http_verb_answers_501_through_the_verb_route_when_the_switch_is_off,
+        an_async_start_settles_with_the_refusal_when_the_switch_is_off,
+        a_schedule_firing_a_stored_http_verb_fails_when_the_switch_is_off,
+        the_mcp_facet_reports_the_refusal_and_does_not_list_the_verb_when_the_switch_is_off,
+        discovery_and_openapi_leave_the_verb_out_while_the_switch_is_off_and_list_it_after_a_restart_with_it_on,
+        the_stamp_appears_in_requires_features_merged_with_the_declared_tokens,
+        a_record_planted_without_the_stamp_is_refused_and_hidden_the_same,
+    );
 }
 
 // ---- composition, accessor dispatch and the source-verb stamp -----------------------------------
@@ -648,11 +652,13 @@ async fn a_script_http_verb_that_returns_a_string_still_answers_200_through_the_
 
 #[tokio::test(flavor = "multi_thread")]
 async fn composition_accessor_and_source_http_verbs() {
-    a_plain_verb_composing_a_stored_http_verb_gets_the_mapped_501_when_the_switch_is_off().await;
-    an_accessor_dispatched_to_a_stored_http_verb_answers_501_when_the_switch_is_off().await;
-    a_source_verb_deployed_as_http_is_stamped_in_the_stored_record().await;
-    a_wasm_verb_deployed_as_http_is_stamped_in_the_stored_record().await;
-    a_script_http_verb_that_returns_a_string_still_answers_200_through_the_runner().await;
+    crate::tests::test_support::run_async_cases!(
+        a_plain_verb_composing_a_stored_http_verb_gets_the_mapped_501_when_the_switch_is_off,
+        an_accessor_dispatched_to_a_stored_http_verb_answers_501_when_the_switch_is_off,
+        a_source_verb_deployed_as_http_is_stamped_in_the_stored_record,
+        a_wasm_verb_deployed_as_http_is_stamped_in_the_stored_record,
+        a_script_http_verb_that_returns_a_string_still_answers_200_through_the_runner,
+    );
 }
 
 // ---- boot lines ---------------------------------------------------------------------------------
@@ -745,8 +751,10 @@ fn an_inert_dependent_variable_warns_with_the_exact_text_and_an_invalid_one_refu
 
 #[test]
 fn boot_warnings_and_inert_variables() {
-    webhook_verification_on_without_a_secrets_mount_warns_that_it_is_not_offered();
-    a_default_ceiling_name_that_carries_identity_leaves_the_ceiling_with_the_exact_warning();
-    an_unset_webhook_switch_draws_no_warning_that_names_it();
-    an_inert_dependent_variable_warns_with_the_exact_text_and_an_invalid_one_refuses_boot_whatever_the_switch_says();
+    crate::tests::test_support::run_cases!(
+        webhook_verification_on_without_a_secrets_mount_warns_that_it_is_not_offered,
+        a_default_ceiling_name_that_carries_identity_leaves_the_ceiling_with_the_exact_warning,
+        an_unset_webhook_switch_draws_no_warning_that_names_it,
+        an_inert_dependent_variable_warns_with_the_exact_text_and_an_invalid_one_refuses_boot_whatever_the_switch_says,
+    );
 }

@@ -582,8 +582,10 @@ fn write_rules_char_put_core_cases() {
 
 #[tokio::test]
 async fn write_rules_char_put_exact_json_policy_and_methods() {
-    write_rules_char_put_members_exact().await;
-    write_rules_char_put_strict_json_details().await;
-    write_rules_char_put_policy_set_and_null().await;
-    write_rules_char_path_refusals_on_every_method().await;
+    crate::tests::test_support::run_async_cases!(
+        write_rules_char_put_members_exact,
+        write_rules_char_put_strict_json_details,
+        write_rules_char_put_policy_set_and_null,
+        write_rules_char_path_refusals_on_every_method,
+    );
 }

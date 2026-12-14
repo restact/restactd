@@ -70,8 +70,9 @@ fn census_at(entry: &[u8]) -> std::ops::Range<usize> {
     start..start + len
 }
 
-/// The tag under the old format's inputs: label, fingerprint, digest, artifact.
 // --------------------------------------------------------------------------------- the old header
+
+/// The tag under the old format's inputs: label, fingerprint, digest, artifact.
 fn old_entry(key: &CacheKey, fp: &Fingerprint, artifact: &[u8]) -> Vec<u8> {
     let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key.as_bytes()).expect("key");
     mac.update(b"restact-compile-cache-v1");
@@ -127,10 +128,9 @@ fn c1_census_roundtrip_bit_flips_and_splice() {
             assert_eq!(r.err(), Some(Error::Tag), "bit {bit} of {what} must fail the tag");
             assert!(!ran, "admit must not run on an entry whose tag failed ({what}, bit {bit})");
         }
-    // Two entries of one component with different censuses: splicing one's census field into the other fails.
     }
 
-    // Splicing another entry's census fails the tag.
+    // Two entries of one component with different censuses: splicing one's census field into the other fails the tag.
     let other = seal(&f.key, &f.fp, &DIGEST, &f.comp, |_| Ok::<_, String>(b"\x01another".to_vec())).expect("seal");
     let (a, b) = (census_at(&f.entry), census_at(&other));
     let mut spliced = f.entry[..HEADER_LEN + TAG_LEN].to_vec();

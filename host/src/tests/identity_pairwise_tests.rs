@@ -849,7 +849,7 @@ async fn idpw_disclosing_under_process_isolation() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn idpw_actor_hook_allow_under_cases() {
+async fn idpw_actor_hook_allow_cases() {
     crate::tests::test_support::run_async_cases!(
         idpw_actor_hook_under_process_isolation,
         idpw_claim_allow_list_under_process_isolation,

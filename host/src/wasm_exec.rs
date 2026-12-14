@@ -7665,25 +7665,25 @@ mod llm_seam_tests {
     /// process environment or a live frame, mirroring ADR-0094's own
     /// `mediated_call_inner` test shape.
     ///
-    /// `worker_refusal_wins_precedence_over_grant_and_purity_simultaneously`: A review's I-3 fix, pinned directly: a frame that is
+    /// `worker_refusal_wins_precedence_over_grant_and_purity_simultaneously`: a frame that is
     /// SIMULTANEOUSLY in a worker, ungranted, AND a function must still
     /// receive `typed-call-unavailable-under-isolation` — never
     /// `forbidden`/`forbidden-side-effect`. A mutation that moves the worker
     /// check to LAST (as the review's own M2 did) would make this assert a
     /// different code and fail.
     ///
-    /// `a_function_frame_refuses_forbidden_side_effect_even_when_ungranted`: Fix round 1 (I-1): purity is checked AHEAD of the grant, so an
+    /// `a_function_frame_refuses_forbidden_side_effect_even_when_ungranted`: purity is checked AHEAD of the grant, so an
     /// UNGRANTED function frame still gets `forbidden-side-effect` — never
     /// the generic `forbidden` an ungranted non-function frame gets
     /// (`ungranted_refuses_forbidden_when_not_in_a_worker` above). This is
     /// exactly the case a source-language `function`/`view` verb hits in
     /// practice (`effective_llm_grant` never grants `Function` kind, so
     /// `granted` is always `false` here for that verb class) — pinning it
-    /// with `granted: false` closes the gap the review's own EXP mutation
-    /// (move the purity arm above the grant arm) proved by execution.
+    /// with `granted: false` closes the gap that moving the purity arm above the
+    /// grant arm would open.
     ///
-    /// `llm_calls_exceeded_at_the_cap_is_admitted_one_over_is_refused`: M-4, fix round 1: the D3 per-tree call cap had NO boundary test —
-    /// mutation `> MAX_CALLS_PER_TREE + 1000` left 776/776 green. `count`
+    /// `llm_calls_exceeded_at_the_cap_is_admitted_one_over_is_refused`: the D3 per-tree call cap needs a boundary test: a
+    /// mutation `> MAX_CALLS_PER_TREE + 1000` would leave the suite green. `count`
     /// here is the POST-increment count (the function's own doc comment), so
     /// exactly-the-cap (4) is admitted and one-over (5) refuses.
     #[test]
@@ -7954,7 +7954,7 @@ mod llm_call_site_tests {
         }
     }
 
-    /// `a_worker_frame_refuses_before_any_budget_debit_or_send`: (a) I-2's fix note item (a): a worker frame — granted, `action` kind,
+    /// `a_worker_frame_refuses_before_any_budget_debit_or_send`: a worker frame — granted, `action` kind,
     /// against a LIVE stub — must refuse `typed-call-unavailable-under-
     /// isolation` with ZERO connections, and must never debit the
     /// egress/budget ledger past that refusal (checked via the same
@@ -7966,10 +7966,10 @@ mod llm_call_site_tests {
     /// assertion here ever observed a "read"; only the ledger debit and the
     /// connection count are checked.
     ///
-    /// `a_function_frame_refuses_before_any_send`: (b) I-2's fix note item (b): a `function` frame — granted, NOT in a
+    /// `a_function_frame_refuses_before_any_send`: a `function` frame — granted, NOT in a
     /// worker, against a LIVE stub — must refuse `forbidden-side-effect`
     /// with ZERO connections, REGARDLESS of the grant (`effective_llm: true`
-    /// below is deliberate: fix round 1/I-1 orders purity ahead of the
+    /// below is deliberate: purity is ordered ahead of the
     /// grant check, so this holds even for a frame the grant machinery would
     /// otherwise allow). This is the arm a SOURCE-LANGUAGE verb relies on as
     /// its SOLE D4.1 producer (`llm_refusal`'s own doc comment).
@@ -8657,7 +8657,7 @@ mod frame_boundary_tests {
 
     /// `a_script_frames_invalid_verb_response_is_attested_and_a_forgery_is_not`: A script frame's runner-minted `invalid-verb-response` is attested like `cpu-budget`; unrecorded,
     /// it is a forgery answered `invalid-input`. The compiled-frame half is the `source_sha256` guard at
-    /// the call site, pinned by the Wasm leg of `attested-codes-test.sh`.
+    /// the call site, pinned by the Wasm leg of `scripts/verb-contract-test.sh`.
     #[test]
     fn attested_host_codes_tree_scopes_and_runner_refusals() {
         // Unminted host codes (including `internal`) become invalid-input naming the forged code.

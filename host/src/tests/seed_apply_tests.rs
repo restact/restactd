@@ -683,10 +683,12 @@ fn seed_apply_coupled_anchors_and_locking_cases() {
 
 #[test]
 fn seed_apply_logging_targets_and_plan_limits() {
-    a_prepare_failure_logs_on_the_guest_target_and_every_other_failure_on_the_boot_target();
-    a_required_prepare_failure_refuses_and_still_logs_on_the_guest_target();
-    an_absent_script_tier_is_a_boot_target_skip_for_an_optional_entry_and_a_refusal_for_a_required_one();
-    the_plans_text_size_check_counts_member_names_and_the_owner_stamp();
-    the_plans_running_text_total_ends_the_read_before_a_later_missing_file();
-    the_plans_member_count_check_counts_the_owner_stamp();
+    crate::tests::test_support::run_cases!(
+        a_prepare_failure_logs_on_the_guest_target_and_every_other_failure_on_the_boot_target,
+        a_required_prepare_failure_refuses_and_still_logs_on_the_guest_target,
+        an_absent_script_tier_is_a_boot_target_skip_for_an_optional_entry_and_a_refusal_for_a_required_one,
+        the_plans_text_size_check_counts_member_names_and_the_owner_stamp,
+        the_plans_running_text_total_ends_the_read_before_a_later_missing_file,
+        the_plans_member_count_check_counts_the_owner_stamp,
+    );
 }

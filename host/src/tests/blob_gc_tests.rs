@@ -967,9 +967,11 @@ fn r3_stress_fs_two_handles_on_one_directory_never_remove_a_live_blob() {
 
 #[test]
 fn r2_and_r3_stress_mem_and_fs() {
-    r2_stress_mem_8_threads_never_removes_a_live_blob_and_leaves_no_orphan();
-    r2_stress_fs_8_threads_never_removes_a_live_blob_and_leaves_no_orphan();
-    r3_stress_fs_two_handles_on_one_directory_never_remove_a_live_blob();
+    crate::tests::test_support::run_cases!(
+        r2_stress_mem_8_threads_never_removes_a_live_blob_and_leaves_no_orphan,
+        r2_stress_fs_8_threads_never_removes_a_live_blob_and_leaves_no_orphan,
+        r3_stress_fs_two_handles_on_one_directory_never_remove_a_live_blob,
+    );
 }
 
 // ---- a release ended mid-way, as the isolation parent's SIGKILL ends it --------------------

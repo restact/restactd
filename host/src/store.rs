@@ -6341,7 +6341,7 @@ mod tests {
     }
 
     #[test]
-    fn a_reported_length_over_cases() {
+    fn a_reported_length_cases() {
         fn a_reported_length_over_max_is_refused_without_a_read() {
             assert!(read_within(NeverRead, 11, 10).unwrap().is_none());
             assert!(read_within(NeverRead, u64::MAX, 10).unwrap().is_none());
@@ -6385,7 +6385,7 @@ mod tests {
     }
 
     #[test]
-    fn sha256_hex_matches_the_cases() {
+    fn sha256_hex_matches_cases() {
         /// `sha256_hex` is the CONTENT ADDRESS — the durable on-disk key of every
         /// stored artifact and the `sha256` a `:verb/rollback` names. Every other
         /// test computes it and compares it to itself, so a hash function that
@@ -6739,7 +6739,7 @@ mod tests {
     }
 
     #[test]
-    fn fsstore_grants_persist_across_cases() {
+    fn fsstore_grants_persist_cases() {
         /// FsStore keeps grants across a reopen, and a delete is durable too.
         fn fsstore_grants_persist_across_reopen_and_delete_is_durable() {
             let dir = tempfile::tempdir().unwrap();
@@ -6860,7 +6860,7 @@ mod tests {
     }
 
     #[test]
-    fn fsstore_query_out_of_cases() {
+    fn fsstore_query_cases() {
         /// A cursor that doesn't belong to this prefix (e.g. reused across an unrelated
         /// collection) must never panic and must fall back to the correct — if
         /// unoptimized — full-slice scan, per `cursor_in_scope`'s contract.
@@ -6894,6 +6894,10 @@ mod tests {
             assert!(rows.is_empty(), "a cursor past every real row yields an empty page: {rows:?}");
             assert!(next.is_none());
     }
+        // The generation-stamped object-index cache (ADR-0077): these tests pin BOTH halves of the bargain, the win (a
+        // repeated read parses `objects.json` once, not once per call) and the freshness property, including across the
+        // isolation-WORKER boundary that a file-metadata fingerprint could not prove.
+
         /// THE win. `list_objects`/`query` re-read AND re-parsed the whole
         /// `objects.json` on every call — an O(store) charge independent of prefix,
         /// window and cursor (ADR-0077 §"The companion lever"). With nothing mutating
@@ -7348,7 +7352,7 @@ mod tests {
     }
 
     #[test]
-    fn fsstore_deployments_persist_across_cases() {
+    fn fsstore_deployments_persist_cases() {
         fn fsstore_deployments_persist_across_reopen() {
             let dir = tempfile::tempdir().unwrap();
             {
@@ -7386,13 +7390,11 @@ mod tests {
                 reopened.map(|s| s.deployments().unwrap().len())
             );
     }
-        /// M-2: a refused `open` must never change the data dir
-        /// first. `open` used to `create_dir_all(blobs/)`/`create_dir_all(state/)`
-        /// and write a fresh `format.json` BEFORE validating the manifests — live
-        /// on a stampless dir holding only a corrupt `deployments.json`, that
-        /// meant the refusal's own remediation text ("restore deployments from a
-        /// backup, or move the file aside to start with no deployments") no
-        /// longer described the dir it was refusing to open. This pin starts
+        /// A refused `open` must never change the data dir first: an `open` that ran `create_dir_all(blobs/)`/
+        /// `create_dir_all(state/)` and wrote a fresh `format.json` BEFORE validating the manifests would, live on a
+        /// stampless dir holding only a corrupt `deployments.json`, leave the refusal's own remediation text ("restore
+        /// deployments from a backup, or move the file aside to start with no deployments") describing a dir it did not
+        /// refuse to open. This pin starts
         /// with a dir holding ONLY a corrupt `deployments.json` (no `format.json`,
         /// no `blobs/`, no `state/` — the exact stampless shape the review
         /// observed) and asserts the listing is byte-for-byte the same after the
@@ -7453,7 +7455,7 @@ mod tests {
     }
 
     #[test]
-    fn fsstore_corrupt_manifest_then_cases() {
+    fn fsstore_corrupt_manifest_cases() {
         /// RED (F-2): the worst consequence — proved, not assumed. Today, a
         /// corrupt-but-present manifest is read as empty at `open`, and the NEXT
         /// deploy blindly serializes that (wrongly empty) in-memory map back over
@@ -7533,7 +7535,7 @@ mod tests {
     }
         /// The F-2 amendment (#2) names BOTH `put_deployment` and `delete_deployment` for the
         /// read-before-write tripwire — this is `delete_deployment`'s half, mirroring
-        /// the `put_deployment` pin above (no separate pin existed before this fix).
+        /// the `put_deployment` pin above.
         fn fsstore_delete_deployment_refuses_to_overwrite_externally_corrupted_manifest() {
             let dir = tempfile::tempdir().unwrap();
             let s = FsStore::open(dir.path()).unwrap();
@@ -7555,7 +7557,7 @@ mod tests {
                 "a refused delete-write must leave the corrupted manifest byte-for-byte untouched"
             );
     }
-        /// I-2: the on-disk byte-unchanged pins above don't prove
+        /// the on-disk byte-unchanged pins above don't prove
         /// the in-memory CACHE stayed untouched too — `deployments()` reads
         /// `self.manifest` (the cache), never the disk file, so a refusal that
         /// mutated `map` before the tripwire check would still show `after ==
@@ -7609,7 +7611,7 @@ mod tests {
 
     #[test]
     fn fsstore_delete_deployment_refused_cases() {
-        /// I-2's `delete_deployment` half: mirrors the pin above.
+        /// The `delete_deployment` half: mirrors the pin above.
         fn fsstore_delete_deployment_refused_write_leaves_the_in_memory_cache_untouched() {
             let dir = tempfile::tempdir().unwrap();
             let s = FsStore::open(dir.path()).unwrap();
@@ -7630,7 +7632,7 @@ mod tests {
                  deployments() must keep showing 'a:b' still present, exactly the pre-attempt content"
             );
     }
-        /// I-2's `registrations.json` half — mirrors the two pins above.
+        /// The `registrations.json` half — mirrors the two pins above.
         fn fsstore_put_registration_refused_write_leaves_the_in_memory_cache_untouched() {
             let dir = tempfile::tempdir().unwrap();
             let s = FsStore::open(dir.path()).unwrap();
@@ -7647,7 +7649,7 @@ mod tests {
                 "a refused put_registration must never insert into the in-memory cache"
             );
     }
-        /// I-2's `delete_registration` half.
+        /// The `delete_registration` half.
         fn fsstore_delete_registration_refused_write_leaves_the_in_memory_cache_untouched() {
             let dir = tempfile::tempdir().unwrap();
             let s = FsStore::open(dir.path()).unwrap();
@@ -7977,7 +7979,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_history_rollback_past_cases() {
+    fn apply_history_rollback_cases() {
         /// PR #71 security review item 6 (the idempotent-rollback asymmetry): a
         /// multi-hop rollback sequence (roll back past the MOST RECENT superseded
         /// version to an older one) must never leave the ring holding an entry
@@ -8383,14 +8385,14 @@ mod tests {
             fs::write(dir.path().join("format.json"), "not json").unwrap();
             assert!(FsStore::open(dir.path()).is_err());
     }
-        /// R2-M2: the read-only foreign-format check must run
+        /// The read-only foreign-format check must run
         /// BEFORE the manifest tripwires, so a dir that carries BOTH a foreign
         /// `format.json` AND a corrupt `deployments.json` gets ADR-0048's own
         /// refusal and wording ("declares format … this host reads
         /// restact-fsstore/2") — not the manifest tripwire's, whose remediation
         /// ("restore deployments from a backup, or move the file aside") makes no
         /// sense for a store this host never owned. Side-effect-free either way:
-        /// the dir listing must be unchanged (M-2's own guarantee still holds).
+        /// the dir listing must be unchanged (a refused open still changes nothing).
         fn fsstore_open_a_foreign_stamp_plus_a_corrupt_manifest_gives_the_foreign_format_error() {
             let dir = tempfile::tempdir().unwrap();
             fs::write(dir.path().join("format.json"), r#"{"format":"someone-else/3"}"#).unwrap();

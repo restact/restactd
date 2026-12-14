@@ -296,35 +296,41 @@ fn probe_fs_a_missing_index_is_empty() {
 
 #[test]
 fn probe_ownership_and_prefix_matching() {
-    probe_default_bound_is_ten_thousand();
-    probe_no_descendants_is_none();
-    probe_own_descendants_only_is_none();
-    probe_one_foreign_descendant_reports_path_and_owner();
-    probe_foreign_row_after_many_own_rows_is_found();
-    probe_ownerless_descendant_is_foreign();
-    probe_anonymous_owned_descendant_is_foreign();
-    probe_anonymous_owned_is_foreign_even_to_a_writer_whose_sub_is_anonymous();
-    probe_without_an_owner_treats_every_descendant_as_foreign();
-    probe_the_prefix_itself_is_not_a_descendant();
-    probe_sibling_prefixes_are_not_descendants();
-    probe_matches_percent_underscore_and_backslash_literally();
+    crate::tests::test_support::run_cases!(
+        probe_default_bound_is_ten_thousand,
+        probe_no_descendants_is_none,
+        probe_own_descendants_only_is_none,
+        probe_one_foreign_descendant_reports_path_and_owner,
+        probe_foreign_row_after_many_own_rows_is_found,
+        probe_ownerless_descendant_is_foreign,
+        probe_anonymous_owned_descendant_is_foreign,
+        probe_anonymous_owned_is_foreign_even_to_a_writer_whose_sub_is_anonymous,
+        probe_without_an_owner_treats_every_descendant_as_foreign,
+        probe_the_prefix_itself_is_not_a_descendant,
+        probe_sibling_prefixes_are_not_descendants,
+        probe_matches_percent_underscore_and_backslash_literally,
+    );
 }
 
 #[test]
 fn probe_bound_limits_and_internal_prefixes() {
-    probe_own_rows_up_to_the_bound_minus_one_are_none();
-    probe_more_own_rows_than_the_bound_reaches_it();
-    probe_a_foreign_row_past_the_bound_is_not_reached();
-    probe_exactly_the_bound_of_own_rows_reaches_it();
-    probe_300_own_rows_then_a_foreign_one_is_found();
-    probe_never_reads_more_rows_than_the_bound();
-    probe_an_internal_prefix_is_refused();
+    crate::tests::test_support::run_cases!(
+        probe_own_rows_up_to_the_bound_minus_one_are_none,
+        probe_more_own_rows_than_the_bound_reaches_it,
+        probe_a_foreign_row_past_the_bound_is_not_reached,
+        probe_exactly_the_bound_of_own_rows_reaches_it,
+        probe_300_own_rows_then_a_foreign_one_is_found,
+        probe_never_reads_more_rows_than_the_bound,
+        probe_an_internal_prefix_is_refused,
+    );
 }
 
 #[test]
 fn probe_fs_index_visibility_and_corruption() {
-    probe_fs_sees_a_commit_by_another_store_on_the_same_directory();
-    probe_fs_a_corrupt_index_is_an_error_not_empty();
-    probe_fs_an_unreadable_index_is_an_error_not_empty();
-    probe_fs_a_missing_index_is_empty();
+    crate::tests::test_support::run_cases!(
+        probe_fs_sees_a_commit_by_another_store_on_the_same_directory,
+        probe_fs_a_corrupt_index_is_an_error_not_empty,
+        probe_fs_an_unreadable_index_is_an_error_not_empty,
+        probe_fs_a_missing_index_is_empty,
+    );
 }

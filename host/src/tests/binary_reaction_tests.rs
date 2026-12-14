@@ -816,30 +816,36 @@ async fn br17_the_hook_and_event_switches_apply_to_binary_writes() {
 
 #[tokio::test]
 async fn br1_to_br7_data_plane_and_embedder_binary_reactions() {
-    br1_data_plane_binary_put_publishes_create_then_change().await;
-    br2_data_plane_binary_put_fires_the_hooks().await;
-    br3_binary_put_respects_the_registrant_read_gate().await;
-    br4_embedding_api_blob_put_publishes_and_fires().await;
-    br5_switching_between_json_and_binary_is_a_change().await;
-    br6_delete_of_a_binary_object_is_an_ordinary_delete().await;
-    br7_refused_data_plane_binary_writes_fire_nothing().await;
+    crate::tests::test_support::run_async_cases!(
+        br1_data_plane_binary_put_publishes_create_then_change,
+        br2_data_plane_binary_put_fires_the_hooks,
+        br3_binary_put_respects_the_registrant_read_gate,
+        br4_embedding_api_blob_put_publishes_and_fires,
+        br5_switching_between_json_and_binary_is_a_change,
+        br6_delete_of_a_binary_object_is_an_ordinary_delete,
+        br7_refused_data_plane_binary_writes_fire_nothing,
+    );
 }
 
 #[tokio::test]
 async fn br8_to_br12_verb_set_bytes_and_atomic_reactions() {
-    br8_verb_set_bytes_on_the_bound_object_publishes_and_fires().await;
-    br9_a_frame_with_set_and_set_bytes_reacts_once().await;
-    br10_verb_set_bytes_at_reacts_per_consistency_level().await;
-    br10b_verb_set_bytes_at_creating_an_object_publishes_on_create().await;
-    br11_atomic_frame_reacts_once_per_changed_object_and_a_trap_for_none().await;
-    br12_a_trapped_conditional_frame_publishes_nothing_for_the_bound_object().await;
+    crate::tests::test_support::run_async_cases!(
+        br8_verb_set_bytes_on_the_bound_object_publishes_and_fires,
+        br9_a_frame_with_set_and_set_bytes_reacts_once,
+        br10_verb_set_bytes_at_reacts_per_consistency_level,
+        br10b_verb_set_bytes_at_creating_an_object_publishes_on_create,
+        br11_atomic_frame_reacts_once_per_changed_object_and_a_trap_for_none,
+        br12_a_trapped_conditional_frame_publishes_nothing_for_the_bound_object,
+    );
 }
 
 #[tokio::test]
 async fn br13_to_br17_refusals_hook_depth_ordering_and_switches() {
-    br13_refused_verb_binary_writes_fire_nothing().await;
-    br14_a_hook_that_writes_bytes_is_bounded_by_the_hook_depth().await;
-    br15_the_bytes_are_held_before_the_reaction().await;
-    br16_quota_and_governed_creation_refusals_fire_nothing().await;
-    br17_the_hook_and_event_switches_apply_to_binary_writes().await;
+    crate::tests::test_support::run_async_cases!(
+        br13_refused_verb_binary_writes_fire_nothing,
+        br14_a_hook_that_writes_bytes_is_bounded_by_the_hook_depth,
+        br15_the_bytes_are_held_before_the_reaction,
+        br16_quota_and_governed_creation_refusals_fire_nothing,
+        br17_the_hook_and_event_switches_apply_to_binary_writes,
+    );
 }

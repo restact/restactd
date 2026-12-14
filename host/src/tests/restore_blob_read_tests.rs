@@ -453,10 +453,12 @@ fn worker_restore_and_legacy_component_cases() {
 
 #[test]
 fn component_kind_recording_across_commit_paths() {
-    deploy_code_replacement_and_rollback_record_the_component_kind();
-    an_instance_path_definition_records_the_component_kind();
-    a_script_verb_records_the_component_kind_of_its_runner();
-    only_the_two_commit_paths_build_a_record_and_both_record_the_kind();
+    crate::tests::test_support::run_cases!(
+        deploy_code_replacement_and_rollback_record_the_component_kind,
+        an_instance_path_definition_records_the_component_kind,
+        a_script_verb_records_the_component_kind_of_its_runner,
+        only_the_two_commit_paths_build_a_record_and_both_record_the_kind,
+    );
 }
 
 #[test]
