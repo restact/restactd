@@ -27,6 +27,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT" || exit 1
 
 . ./scripts/lib/test-host.sh   # cwd is the repo root here (cd above)
+test_host_seed_default   # verify-discovery must validate a populated discovery document, not an empty host's
 test_host_preflight
 B="${RESTACT_BASE:-http://127.0.0.1:$RESTACT_TEST_PORT}"
 RESTACT="$ROOT/target/debug/restact"

@@ -18,20 +18,34 @@ targets_of() {
     sed 's/[#;&|].*$//' | tr ' ' '\n' | sed -E '/^$/d; /^-/d; /=/d; /^\$/d'
 }
 
-# Build the set of Makefile targets once (instead of spawning `make -n` per target).
-DEFINED_TARGETS="$(make -qp 2>/dev/null | awk -F: '/^[A-Za-z0-9_.-]+:/ && $1 !~ /^\./ {print $1}' | sort -u)"
-has_target() {
-  printf '%s\n' "$DEFINED_TARGETS" | grep -qxF -- "$1" || make -n "$1" >/dev/null 2>&1
+# resolve_bad T... : print the targets `make -n` cannot resolve (a missing target, or one whose prerequisites are missing).
+# One `make -n` over all of them is the common, green case; only a failure pays the per-target subprocesses.
+resolve_bad() {
+  [ $# -gt 0 ] || return 0
+  make -n "$@" >/dev/null 2>&1 && return 0
+  local t
+  for t in "$@"; do make -n "$t" >/dev/null 2>&1 || printf '%s\n' "$t"; done
 }
 
 check_dir() { # check_dir DIR : prints one line per missing target
-  local f t
+  local f t bad
+  local all=()
+  for f in "$1"/*.yml; do
+    [ -f "$f" ] || continue
+    for t in $(targets_of "$f" | sort -u); do all+=("$t"); done
+  done
+  [ ${#all[@]} -gt 0 ] || return 0
+  local uniq=()
+  mapfile -t uniq < <(printf '%s\n' "${all[@]}" | sort -u)
+  bad="$(resolve_bad "${uniq[@]}")"
+  [ -n "$bad" ] || return 0
   for f in "$1"/*.yml; do
     [ -f "$f" ] || continue
     for t in $(targets_of "$f" | sort -u); do
-      has_target "$t" || printf '%s: make %s\n' "$(basename "$f")" "$t"
+      grep -qxF -- "$t" <<<"$bad" && printf '%s: make %s\n' "$(basename "$f")" "$t"
     done
   done
+  return 0
 }
 
 DIR="${1:-.github/workflows}"
@@ -48,6 +62,10 @@ printf 'jobs:\n  a:\n    steps:\n      - name: x\n        run: make check-versio
 m2="$(check_dir "$TMP")"
 case "$m2" in *"make no-such-target-r2"*) ok "a missing target is refused" ;; *) bad "a missing target is refused" "reported: ${m2:-nothing}" ;; esac
 case "$m2" in *"make check-version"*) bad "an existing target is not refused" "$m2" ;; *) ok "an existing target is not refused" ;; esac
+
+# a defined target whose prerequisite is missing is refused too (the name alone is not enough)
+printf '.PHONY: x-t\nx-t: no-such-prereq-r4\n\t@true\n' >"$TMP/Makefile.prereq"
+if make -n -f "$TMP/Makefile.prereq" x-t >/dev/null 2>&1; then bad "a target with a missing prerequisite is detected by make -n"; else ok "a target with a missing prerequisite is detected by make -n"; fi
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

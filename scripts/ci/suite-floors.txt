@@ -1,0 +1,36 @@
+# Assertion-site floors per black-box suite (scripts/ci/check-suite-floors.sh): a suite may not hold fewer.
+# Regenerate with scripts/ci/check-suite-floors.sh --update (raises, never lowers); lower a line only on purpose.
+accessor-test.sh 223
+auth-test.sh 226
+binary-test.sh 306
+body-budget-test.sh 126
+body-deadline-test.sh 11
+cas-test.sh 413
+checkpoint-test.sh 114
+cli-test.sh 307
+compile-ceiling-test.sh 330
+component-limits-test.sh 64
+connection-limit-test.sh 63
+egress-test.sh 1
+http-verbs-test.sh 133
+isolation-test.sh 111
+lifecycle-test.sh 114
+native-test.sh 41
+object-binding-test.sh 290
+oidc-test.sh 26
+pairwise-identity-test.sh 197
+parent-dumpable-test.sh 73
+py-parity-test.sh 164
+query-test.sh 123
+quota-deploy-test.sh 56
+quota-test.sh 226
+read-limit-test.sh 52
+replay-floor-test.sh 225
+response-budget-test.sh 80
+schedule-test.sh 195
+seed-test.sh 56
+source-validate-test.sh 38
+transport-test.sh 39
+webhook-test.sh 98
+worker-env-test.sh 14
+spike-smoke.sh 61

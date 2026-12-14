@@ -5,6 +5,7 @@
 # Consolidated object-plane, CAS, self-path, property-removal, object-parity, atomic-invocation,
 # policy-inheritance, governed-creation and refusal-scrub black-box suite.
 #
+# Groups are independent: each boots its own hosts and tokens, and a group whose host will not boot fails alone.
 # Shares open and HS256 hosts across compatible feature groups while preserving every assertion
 # across both executor backends (in-process and RESTACT_ISOLATION=process) and consistency levels:
 #   Group 1 (open, conditional):        ADR-0061 CAS + If-Match/If-None-Match + concurrent obj.setAtIf +
@@ -43,6 +44,10 @@ OWN=zzowner1495
 OTH=zzother1495
 ACT=zzactor1495
 
+SKIPPED=0
+skip() { SKIPPED=$((SKIPPED+1)); printf '  \033[33mSKIP\033[0m %s\n' "$*"; }
+# need_js WHAT: true when the JS runner is built; else a loud SKIP (RESTACT_REQUIRE_JS=1 refuses to start without it).
+need_js() { [ "$HAVE_JS" = 1 ] && return 0; skip "$1: JS runner not built (scripts/build-js-runner.sh)"; return 1; }
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
 bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
@@ -66,17 +71,25 @@ launch_host() {
   stop_host
   env RESTACT_DATA_DIR="$DATA" RESTACT_JS_RUNNER_WASM="$JS_RUNNER" RESTACT_PY_RUNNER_WASM="$PY_RUNNER" "$@" ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
-  for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && return 0; sleep 0.1; done
-  bad "host failed to start (see $LOG)"; return 1
+  for _ in $(seq 1 3000); do
+    curl -sf "$B/healthz" >/dev/null 2>&1 && return 0
+    kill -0 "$HOST" 2>/dev/null || break   # a refused boot fails now, not after the full window
+    sleep 0.1
+  done
+  bad "host failed to start (see $LOG)"; HOST=; return 1
 }
 # start_host [KEY=VAL...]: fresh data dir + launch.
 start_host() {
+  HOST_ENV=("$@")
   stop_host
   curl -sf "$B/healthz" >/dev/null 2>&1 && { bad "something already answers on $B; refusing to reuse it"; return 1; }
   [ -n "$DATA" ] && rm -rf "$DATA"
   DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-cas.XXXXXX")"
   launch_host "$@"
 }
+
+# restart_host: the same host configuration over the same data directory, so a restart cell owns its restart.
+restart_host() { launch_host "${HOST_ENV[@]}"; }
 
 mint() { RESTACT_JWT_SECRET="$SECRET" ./target/debug/restactd token mint --sub "$1"; }
 
@@ -195,7 +208,7 @@ cas_and_self_path_matrix() {
   code "[$p] GET If-Match on an absent object → 404"      404 -H 'If-Match: "x"' "$B/v1/dl/absent"
   code "[$p] GET If-None-Match:* on existing → 304"       304 -H 'If-None-Match: *' "$B/v1/dl/1"
 
-  if [ "$HAVE_JS" = 1 ]; then
+  if need_js "[$p] verb-tier CAS + self-path"; then
     say "[$p] verb-tier CAS via obj.setAtIf + concurrency + policy write storm"
     code "[$p] deploy cas:swap"   201 -X POST -H 'Content-Type: text/javascript' --data-binary "$CAS_SWAP"   "$B/v1/modules?verb=cas:swap&kind=action&lang=text/javascript&$WALL"
     code "[$p] deploy cas:append" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$CAS_APPEND" "$B/v1/modules?verb=cas:append&kind=action&lang=text/javascript&$WALL"
@@ -359,7 +372,7 @@ remove_matrix() {
   code "[$p] \$owner null -> 400" 400 "${A[@]}" -X PUT -H "$JA" -d '{"a":null,"$owner":null}' "$B/v1/$o"
   body "[$p] a refused PUT removed nothing" '"a":"1"' "${A[@]}" "$B/v1/$o"
 
-  if [ "$HAVE_JS" = 1 ]; then
+  if need_js "[$p] remove: declared-property cells"; then
     o="$p/decl1"
     code "[$p] seed $o" 201 "${A[@]}" -X PUT -H "$JA" -d '{"locked":"x","once":"v","open":"y","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}' "$B/v1/$o"
     code "[$p] seed $p/decl2" 201 "${A[@]}" -X PUT -H "$JA" -d '{"k":"1"}' "$B/v1/$p/decl2"
@@ -533,7 +546,7 @@ object_parity_suite() { # object_parity_suite <label> <extra-restart-flags...>
   local A B_ AH BH J=(-H "$JA")
   A="$(mint alice)"; B_="$(mint bob)"
   AH=(-H "Authorization: Bearer $A"); BH=(-H "Authorization: Bearer $B_")
-  [ "$HAVE_JS" = 1 ] || return 0
+  need_js "[$p] object parity" || return 0
 
   say "[$p] object parity: (1) call-time prop: check + (2) inherited bound get + (3) read set"
   deploy_props "$A" "dd:decl" action 'function invoke(i){ return "d"; }' "$P448"
@@ -668,8 +681,6 @@ object_parity_suite() { # object_parity_suite <label> <extra-restart-flags...>
     pnul "[$p] probe set-at-json NUL -> 422" 'setatj tp/2 kz "a\\u0000b"'
     pnul "[$p] probe set-at NUL name -> 422" 'setat tp/2 a\0b 1'
     exp1 "[$p] control: U+0001 accepted" 'ok' 'setj kc "a\u0001b"'
-    exp1 "[$p] control: backslash-u0000 text accepted" 'ok' 'setj kd "a\\u0000b"'
-    body "[$p] control: reads back as text" '"kd":"a\\u0000b"' "${AH[@]}" "$B/v1/tp/1"
   fi
   jnul "[$p] js obj.set NUL -> 422" '{"op":"set","k":"z","v":"a\u0000b"}'
   jnul "[$p] js obj.set NUL name -> 422" '{"op":"set","k":"a\u0000b","v":1}'
@@ -682,6 +693,11 @@ object_parity_suite() { # object_parity_suite <label> <extra-restart-flags...>
   done
   nbody "[$p] nothing named z by refused js" '"z":"a' "${AH[@]}" "$B/v1/ty/1"
   nbody "[$p] no U+0000 on ty/1" '\u0000' "${AH[@]}" "$B/v1/ty/1"
+  # After the no-U+0000 reads: the control stores the characters backslash-u0000, which those reads would match.
+  if [ -f "$OBJ_PROBE" ]; then
+    exp1 "[$p] control: backslash-u0000 text accepted" 'ok' 'setj kd "a\\u0000b"'
+    body "[$p] control: reads back as text" '"kd":"a\\u0000b"' "${AH[@]}" "$B/v1/tp/1"
+  fi
   jbody "[$p] control: js backslash-u0000 accepted" 'ok' '{"op":"set","k":"zc","v":"a\\u0000b"}'
 
   objs() { awk -v n="$1" 'BEGIN{printf "["; for(i=0;i<n;i++) printf "%s{\"a\":0}", (i?",":""); printf "]"}'; }
@@ -822,7 +838,7 @@ object_parity_suite() { # object_parity_suite <label> <extra-restart-flags...>
 
 atomic_inherit_leg() {
   local m="$1" A BOB JS PROPS out st
-  [ "$HAVE_JS" = 1 ] || return 0
+  need_js "[$m] atomic inherited-holder gate" || return 0
   A=(-H "Authorization: Bearer $(mint alice)")
   BOB=(-H "Authorization: Bearer $(mint bob)")
   JS=(-X POST -H 'Content-Type: text/javascript')
@@ -953,7 +969,7 @@ scrub_clean() {
 identity_scrub_suite() { # identity_scrub_suite <label> <extra-restart-flags...>
   local p="$1"; shift
   if ! command -v jq >/dev/null 2>&1 || [ "$HAVE_JS" = 0 ] || [ "$HAVE_PY" = 0 ]; then
-    echo "  (skip) [$p] identity-scrub needs jq + JS + Python runners"
+    skip "[$p] identity-scrub needs jq + JS + Python runners"
     return 0
   fi
   local O M J=(-H "$JA") R OT MT G GID X DT actor_tok
@@ -1036,7 +1052,7 @@ identity_scrub_suite() { # identity_scrub_suite <label> <extra-restart-flags...>
   X="$(curl -gs -X POST -H 'Content-Type: application/x-www-form-urlencoded' \
     --data-urlencode 'grant_type=urn:ietf:params:oauth:grant-type:token-exchange' \
     --data-urlencode "subject_token=$GID" --data-urlencode 'subject_token_type=urn:restact:params:oauth:token-type:grant' \
-    --data-urlencode "actor_token=$actor_tok" --data-urlencode 'actor_token_type=urn:restact:params:oauth:token-type:access_token' \
+    --data-urlencode "actor_token=$actor_tok" --data-urlencode 'actor_token_type=urn:ietf:params:oauth:token-type:access_token' \
     "$B/v1/tokens/exchange")"
   DT="$(printf '%s' "$X" | jq -r .access_token 2>/dev/null)"
   [ -n "$DT" ] && [ "$DT" != null ] && ok "[$p] delegated token minted" || { bad "[$p] no delegated token: $X"; return; }
@@ -1138,7 +1154,7 @@ governed_creation_suite() {
 atomic_write_leg() {
   local m="$1" A BOB JSON=(-X PUT -H "$JA") absent unread shared
   local SRC='function invoke(i){ try { obj.setAt(String(i),"x","y"); return "wrote"; } catch(e){ return "refused:"+String((e&&e.message)||e); } }'
-  [ "$HAVE_JS" = 1 ] || return 0
+  need_js "[$m] verb write to unreadable object" || return 0
   A=(-H "Authorization: Bearer $(mint alice)")
   BOB=(-H "Authorization: Bearer $(mint bob)")
   say "[$m] verb write to unreadable object answered as absent"
@@ -1158,116 +1174,140 @@ atomic_write_leg() {
 
 # =================================================================================================
 # RUN ALL GROUPS
+# Each group owns its hosts and its tokens: a host that fails to boot fails that group (and its own legs) and the
+# run goes on to the summary, so one broken configuration never hides the verdicts of the others.
 # =================================================================================================
 
-say "=== Group 1: Open conditional host (CAS + self-path) ==="
-start_host RESTACT_OBJECT_BINDING=implicit || exit 1
-body "discovery advertises atomic-conditional" '"atomic-conditional"' "$B/.well-known/restact"
-body "discovery advertises object-cas"         '"object-cas"'         "$B/.well-known/restact"
-body "discovery advertises object-self-path"   '"object-self-path"'   "$B/.well-known/restact"
-body "consistency level still conditional"     '"consistency":"conditional"' "$B/.well-known/restact"
-cas_and_self_path_matrix "inproc"
-
-start_host RESTACT_OBJECT_BINDING=implicit RESTACT_ISOLATION=process || exit 1
-body "discovery advertises object-self-path (isolation)" '"object-self-path"' "$B/.well-known/restact"
-cas_and_self_path_matrix "isolation"
-
-if [ "$HAVE_JS" = 1 ]; then
-  say "=== Group 2: Open atomic-invocation host ==="
-  start_host RESTACT_CONSISTENCY=atomic-invocation RESTACT_OBJECT_BINDING=implicit || exit 1
-  atomic_open_matrix "inproc"
-  start_host RESTACT_CONSISTENCY=atomic-invocation RESTACT_OBJECT_BINDING=implicit RESTACT_ISOLATION=process || exit 1
-  atomic_open_matrix "isolation"
-fi
-
-say "=== Group 3: HS256 conditional host (flag-off + runs_as=owner + remove + object-parity) ==="
-if [ -f "$OBJ_PROBE" ] || ! guests_prebuilt; then
-  build_guest component obj-probe || true
-fi
-start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_CONSISTENCY=conditional || exit 1
-# Policy-inheritance flag-off check (in-process only, pure data plane)
-ALICE_H=(-H "Authorization: Bearer $(mint alice)")
-CAROL_H=(-H "Authorization: Bearer $(mint carol)")
-nbody "[flag-off] feature token absent" "object-policy-inheritance" "$B/.well-known/restact"
-code "[flag-off] alice creates 'marked' anchor (inert)" 201 -X PUT "${ALICE_H[@]}" -H "$JA" -d "$ANCHOR_SHARED" "$B/v1/piws"
-code "[flag-off] anyone may first-write under it" 201 -X PUT "${CAROL_H[@]}" -H "$JA" -d '{"body":"x"}' "$B/v1/piws/pages/p1"
-code "[flag-off] policy-less child is world-readable" 200 "$B/v1/piws/pages/p1"
-nbody "[flag-off] no source field in ?meta=policy" '"source"' "${ALICE_H[@]}" "$B/v1/piws?meta=policy"
-# Self-path runs_as=owner check (JS)
-if [ "$HAVE_JS" = 1 ]; then
+tokens() {
+  ALICE_H=(-H "Authorization: Bearer $(mint alice)")
   BOB_H=(-H "Authorization: Bearer $(mint bob)")
-  RAO='function invoke(i){ return JSON.stringify({p: obj.path(), as: caller.subject()}); }'
-  code "[rao] alice deploys rao/{id}:where runs_as=owner" 201 "${ALICE_H[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$RAO" "$B/v1/modules?verb=rao/%7Bid%7D:where&kind=function&lang=text/javascript&runs_as=owner&exec=public&$WALL"
-  code "[rao] alice deploys rao/{id}:plain" 201 "${ALICE_H[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$RAO" "$B/v1/modules?verb=rao/%7Bid%7D:plain&kind=function&lang=text/javascript&exec=public&$WALL"
-  r1="$(curl -gs "${BOB_H[@]}" "$B/v1/rao/x1:where")"; r2="$(curl -gs "${ALICE_H[@]}" "$B/v1/rao/x2:where")"; rp="$(curl -gs "${BOB_H[@]}" "$B/v1/rao/x1:plain")"
-  same_val "[rao] bob invoke reads rao/x1" 'rao/x1' "$(jf p <<<"$r1")"
-  same_val "[rao] alice invoke reads rao/x2" 'rao/x2' "$(jf p <<<"$r2")"
-  is_pw "[rao] bob switched frame reads pairwise id" "$(jf as <<<"$r1")"
-  same_val "[rao] bob switched reads what alice reads" "$(jf as <<<"$r2")" "$(jf as <<<"$r1")"
-  is_pw "[rao] bob unswitched reads pairwise id" "$(jf as <<<"$rp")"
-  differ_val "[rao] control: bob unswitched differs from owner" "$(jf as <<<"$rp")" "$(jf as <<<"$r1")"
-fi
-remove_matrix "inproc"
-# Seed persistence check for removal (verified after object_parity_suite's restart over the same $DATA!)
-code "[rm-persist] seed persist/p" 201 "${ALICE_H[@]}" -X PUT -H "$JA" -d '{"a":"1","b":"2"}' "$B/v1/persist/p"
-code "[rm-persist] remove b" 204 "${ALICE_H[@]}" -X PUT -H "$JA" -d '{"b":null}' "$B/v1/persist/p"
-object_parity_suite "inproc/conditional" RESTACT_CONSISTENCY=conditional
-body  "[rm-persist] a is still there after restart" '"a":"1"' "${ALICE_H[@]}" "$B/v1/persist/p"
-nbody "[rm-persist] b is still gone after restart" '"b"'     "${ALICE_H[@]}" "$B/v1/persist/p"
+  CAROL_H=(-H "Authorization: Bearer $(mint carol)")
+}
 
-start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_CONSISTENCY=conditional RESTACT_ISOLATION=process || exit 1
-remove_matrix "isolation"
-object_parity_suite "isolation/conditional" RESTACT_CONSISTENCY=conditional RESTACT_ISOLATION=process
+group_1() { # open conditional host: CAS + self-path
+  if start_host RESTACT_OBJECT_BINDING=implicit; then
+    body "discovery advertises atomic-conditional" '"atomic-conditional"' "$B/.well-known/restact"
+    body "discovery advertises object-cas"         '"object-cas"'         "$B/.well-known/restact"
+    body "discovery advertises object-self-path"   '"object-self-path"'   "$B/.well-known/restact"
+    body "consistency level still conditional"     '"consistency":"conditional"' "$B/.well-known/restact"
+    cas_and_self_path_matrix "inproc"
+  fi
+  if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_ISOLATION=process; then
+    body "discovery advertises object-self-path (isolation)" '"object-self-path"' "$B/.well-known/restact"
+    cas_and_self_path_matrix "isolation"
+  fi
+}
 
-say "=== Group 4: HS256 atomic-invocation host (inherited holder gate + object-parity) ==="
-start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_CONSISTENCY=atomic-invocation || exit 1
-atomic_inherit_leg "inproc+auth"
-object_parity_suite "inproc/atomic-invocation" RESTACT_CONSISTENCY=atomic-invocation
+group_2() { # open atomic-invocation host
+  need_js "atomic-invocation matrix" || return 0
+  if start_host RESTACT_CONSISTENCY=atomic-invocation RESTACT_OBJECT_BINDING=implicit; then atomic_open_matrix "inproc"; fi
+  if start_host RESTACT_CONSISTENCY=atomic-invocation RESTACT_OBJECT_BINDING=implicit RESTACT_ISOLATION=process; then atomic_open_matrix "isolation"; fi
+}
 
-start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_CONSISTENCY=atomic-invocation RESTACT_ISOLATION=process || exit 1
-atomic_inherit_leg "isolation+auth"
-object_parity_suite "isolation/atomic-invocation" RESTACT_CONSISTENCY=atomic-invocation RESTACT_ISOLATION=process
+group_3() { # HS256 conditional host: flag-off + runs_as=owner + remove + object-parity
+  tokens
+  if [ -f "$OBJ_PROBE" ] || ! guests_prebuilt; then
+    build_guest component obj-probe || true
+    build_guest component obj-remove-probe || true
+  fi
+  if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_CONSISTENCY=conditional; then
+    # policy inheritance off: the data plane stays inert (pure data plane, in-process only)
+    nbody "[flag-off] feature token absent" "object-policy-inheritance" "$B/.well-known/restact"
+    code "[flag-off] alice creates 'marked' anchor (inert)" 201 -X PUT "${ALICE_H[@]}" -H "$JA" -d "$ANCHOR_SHARED" "$B/v1/piws"
+    code "[flag-off] anyone may first-write under it" 201 -X PUT "${CAROL_H[@]}" -H "$JA" -d '{"body":"x"}' "$B/v1/piws/pages/p1"
+    code "[flag-off] policy-less child is world-readable" 200 "$B/v1/piws/pages/p1"
+    nbody "[flag-off] no source field in ?meta=policy" '"source"' "${ALICE_H[@]}" "$B/v1/piws?meta=policy"
+    if need_js "[rao] runs_as=owner self-path"; then
+      RAO='function invoke(i){ return JSON.stringify({p: obj.path(), as: caller.subject()}); }'
+      code "[rao] alice deploys rao/{id}:where runs_as=owner" 201 "${ALICE_H[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$RAO" "$B/v1/modules?verb=rao/%7Bid%7D:where&kind=function&lang=text/javascript&runs_as=owner&exec=public&$WALL"
+      code "[rao] alice deploys rao/{id}:plain" 201 "${ALICE_H[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$RAO" "$B/v1/modules?verb=rao/%7Bid%7D:plain&kind=function&lang=text/javascript&exec=public&$WALL"
+      local r1 r2 rp
+      r1="$(curl -gs "${BOB_H[@]}" "$B/v1/rao/x1:where")"; r2="$(curl -gs "${ALICE_H[@]}" "$B/v1/rao/x2:where")"; rp="$(curl -gs "${BOB_H[@]}" "$B/v1/rao/x1:plain")"
+      same_val "[rao] bob invoke reads rao/x1" 'rao/x1' "$(jf p <<<"$r1")"
+      same_val "[rao] alice invoke reads rao/x2" 'rao/x2' "$(jf p <<<"$r2")"
+      is_pw "[rao] bob switched frame reads pairwise id" "$(jf as <<<"$r1")"
+      same_val "[rao] bob switched reads what alice reads" "$(jf as <<<"$r2")" "$(jf as <<<"$r1")"
+      is_pw "[rao] bob unswitched reads pairwise id" "$(jf as <<<"$rp")"
+      differ_val "[rao] control: bob unswitched differs from owner" "$(jf as <<<"$rp")" "$(jf as <<<"$r1")"
+    fi
+    remove_matrix "inproc"
+    # The restart is this leg's own, so the persistence cells never depend on a later group's restart.
+    code "[rm-persist] seed persist/p" 201 "${ALICE_H[@]}" -X PUT -H "$JA" -d '{"a":"1","b":"2"}' "$B/v1/persist/p"
+    code "[rm-persist] remove b" 204 "${ALICE_H[@]}" -X PUT -H "$JA" -d '{"b":null}' "$B/v1/persist/p"
+    if restart_host; then
+      body  "[rm-persist] a is still there after restart" '"a":"1"' "${ALICE_H[@]}" "$B/v1/persist/p"
+      nbody "[rm-persist] b is still gone after restart" '"b"'     "${ALICE_H[@]}" "$B/v1/persist/p"
+    fi
+    object_parity_suite "inproc/conditional" RESTACT_CONSISTENCY=conditional
+  fi
+  if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_CONSISTENCY=conditional RESTACT_ISOLATION=process; then
+    remove_matrix "isolation"
+    object_parity_suite "isolation/conditional" RESTACT_CONSISTENCY=conditional RESTACT_ISOLATION=process
+  fi
+}
 
-say "=== Group 5: HS256 + RESTACT_POLICY_INHERITANCE=1 (policy-inheritance + gate-off + identity-scrub) ==="
-start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_POLICY_INHERITANCE=1 RESTACT_MAX_SCHEDULES=1 RESTACT_MAX_SUBSCRIPTIONS=1 || exit 1
-policy_inheritance_suite "in-process"
-# Governed-creation gate-off check (inheritance on, gate off)
-nbody "[gate-off] feature token absent" "governed-creation" "$B/.well-known/restact"
-code "[gate-off] alice PUT zzz/never/seen (no \$policy) -> 201" 201 -X PUT "${ALICE_H[@]}" -H "$JA" -d '{"body":"squat"}' "$B/v1/zzz/never/seen"
-identity_scrub_suite "inproc" RESTACT_MAX_SCHEDULES=1 RESTACT_MAX_SUBSCRIPTIONS=1
+group_4() { # HS256 atomic-invocation host: inherited holder gate + object-parity
+  tokens
+  if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_CONSISTENCY=atomic-invocation; then
+    atomic_inherit_leg "inproc+auth"
+    object_parity_suite "inproc/atomic-invocation" RESTACT_CONSISTENCY=atomic-invocation
+  fi
+  if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_CONSISTENCY=atomic-invocation RESTACT_ISOLATION=process; then
+    atomic_inherit_leg "isolation+auth"
+    object_parity_suite "isolation/atomic-invocation" RESTACT_CONSISTENCY=atomic-invocation RESTACT_ISOLATION=process
+  fi
+}
 
-start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_POLICY_INHERITANCE=1 RESTACT_ISOLATION=process RESTACT_MAX_SCHEDULES=1 RESTACT_MAX_SUBSCRIPTIONS=1 || exit 1
-identity_scrub_suite "isolation" RESTACT_ISOLATION=process RESTACT_MAX_SCHEDULES=1 RESTACT_MAX_SUBSCRIPTIONS=1
+group_5() { # HS256 + policy inheritance: policy-inheritance + gate-off + identity-scrub
+  tokens
+  if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_POLICY_INHERITANCE=1 RESTACT_MAX_SCHEDULES=1 RESTACT_MAX_SUBSCRIPTIONS=1; then
+    policy_inheritance_suite "in-process"
+    # governed creation off (inheritance on, gate off)
+    nbody "[gate-off] feature token absent" "governed-creation" "$B/.well-known/restact"
+    code "[gate-off] alice PUT zzz/never/seen (no \$policy) -> 201" 201 -X PUT "${ALICE_H[@]}" -H "$JA" -d '{"body":"squat"}' "$B/v1/zzz/never/seen"
+    identity_scrub_suite "inproc" RESTACT_MAX_SCHEDULES=1 RESTACT_MAX_SUBSCRIPTIONS=1
+  fi
+  if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_POLICY_INHERITANCE=1 RESTACT_ISOLATION=process RESTACT_MAX_SCHEDULES=1 RESTACT_MAX_SUBSCRIPTIONS=1; then
+    identity_scrub_suite "isolation" RESTACT_ISOLATION=process RESTACT_MAX_SCHEDULES=1 RESTACT_MAX_SUBSCRIPTIONS=1
+  fi
+}
 
-say "=== Group 6: HS256 + RESTACT_GOVERNED_CREATION=1 (governed-creation + unreadable-write + interlock + strict-scrub) ==="
-for lvl in conditional atomic-invocation; do
-  start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_POLICY_INHERITANCE=1 RESTACT_GOVERNED_CREATION=1 RESTACT_CONSISTENCY="$lvl" || exit 1
-  [ "$lvl" = conditional ] && governed_creation_suite "in-process"
-  atomic_write_leg "inproc+$lvl"
-  start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_POLICY_INHERITANCE=1 RESTACT_GOVERNED_CREATION=1 RESTACT_CONSISTENCY="$lvl" RESTACT_ISOLATION=process || exit 1
-  atomic_write_leg "isolation+$lvl"
-done
+group_6() { # HS256 + governed creation: governed-creation + unreadable-write, both levels and backends
+  local lvl
+  for lvl in conditional atomic-invocation; do
+    if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_POLICY_INHERITANCE=1 RESTACT_GOVERNED_CREATION=1 RESTACT_CONSISTENCY="$lvl"; then
+      [ "$lvl" = conditional ] && governed_creation_suite "in-process"
+      atomic_write_leg "inproc+$lvl"
+    fi
+    if start_host RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_POLICY_INHERITANCE=1 RESTACT_GOVERNED_CREATION=1 RESTACT_CONSISTENCY="$lvl" RESTACT_ISOLATION=process; then
+      atomic_write_leg "isolation+$lvl"
+    fi
+  done
+}
 
-# D2 boot interlock: governed creation without policy inheritance refuses to start
-stop_host
-[ -n "$DATA" ] && rm -rf "$DATA"
-DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-cas-d2.XXXXXX")"
-env RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" RESTACT_GOVERNED_CREATION=1 ./target/debug/restactd >"$LOG" 2>&1 &
-BOOT_PID=$!
-if ! test_host_wait_exit "$BOOT_PID" 60 curl -sf -m 2 "$B/healthz"; then
-  bad "D2: RESTACT_GOVERNED_CREATION=1 without RESTACT_POLICY_INHERITANCE=1 must refuse to boot: $(test_host_not_refused "$LOG")"
-else
-  ec=$TEST_HOST_EXIT
-  [ "$ec" != "0" ] && ok "D2: misconfigured boot refused (exit $ec)" || bad "D2: process exited 0 without serving"
-  grep -q "RESTACT_GOVERNED_CREATION=1 requires RESTACT_POLICY_INHERITANCE=1" "$LOG" \
-    && ok "D2: fatal message names RESTACT_POLICY_INHERITANCE" \
-    || bad "D2: fatal message did not name RESTACT_POLICY_INHERITANCE ($LOG)"
-fi
-HOST=
+group_7() { # D2 boot interlock: governed creation without policy inheritance refuses to start
+  local ec BOOT_PID
+  stop_host
+  [ -n "$DATA" ] && rm -rf "$DATA"
+  DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-cas-d2.XXXXXX")"
+  env RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" RESTACT_GOVERNED_CREATION=1 ./target/debug/restactd >"$LOG" 2>&1 &
+  BOOT_PID=$!
+  if ! test_host_wait_exit "$BOOT_PID" 60 curl -sf -m 2 "$B/healthz"; then
+    bad "D2: RESTACT_GOVERNED_CREATION=1 without RESTACT_POLICY_INHERITANCE=1 must refuse to boot: $(test_host_not_refused "$LOG")"
+  else
+    ec=$TEST_HOST_EXIT
+    [ "$ec" != "0" ] && ok "D2: misconfigured boot refused (exit $ec)" || bad "D2: process exited 0 without serving"
+    grep -q "RESTACT_GOVERNED_CREATION=1 requires RESTACT_POLICY_INHERITANCE=1" "$LOG" \
+      && ok "D2: fatal message names RESTACT_POLICY_INHERITANCE" \
+      || bad "D2: fatal message did not name RESTACT_POLICY_INHERITANCE ($LOG)"
+  fi
+  HOST=
+}
 
-# Strict-binding identity-scrub check
-if [ "$HAVE_JS" = 1 ]; then
-  start_host RESTACT_OBJECT_BINDING=strict RESTACT_JWT_SECRET="$SECRET" RESTACT_POLICY_INHERITANCE=1 || exit 1
+group_8() { # strict binding: identity-scrub of a refused deploy
+  need_js "[strict] identity-scrub" || return 0
+  start_host RESTACT_OBJECT_BINDING=strict RESTACT_JWT_SECRET="$SECRET" RESTACT_POLICY_INHERITANCE=1 || return 1
+  local sb_body sb_st
   curl -gs -o /dev/null -X PUT -H "Authorization: Bearer $(mint "$OWN")" -H "$JA" \
     --data '{"k":"x","$policy":{"read":["public"],"write":["owner"]}}' "$B/v1/anch"
   sb_body="$(curl -gs -w '\n%{http_code}' -H "Authorization: Bearer $(mint "$MARK")" -X POST -H 'Content-Type: text/javascript' \
@@ -1275,7 +1315,22 @@ if [ "$HAVE_JS" = 1 ]; then
   sb_st="${sb_body##*$'\n'}"; sb_body="${sb_body%$'\n'*}"
   [ "$sb_st" = 403 ] && ok "[strict] deploy onto anch provoked (HTTP 403)" || bad "[strict] deploy onto anch wanted 403, got $sb_st: $sb_body"
   scrub_clean "[strict] deploy onto anch body" "$sb_body"
-fi
+}
 
-say "Results: $PASS passed, $FAIL failed"
+# run_group NAME FN: a group that returns non-zero is recorded as failed; the run continues.
+run_group() {
+  local name="$1"; shift
+  say "=== $name ==="
+  "$@" || bad "group '$name' did not finish"
+}
+run_group "Group 1: open conditional host (CAS + self-path)"                       group_1
+run_group "Group 2: open atomic-invocation host"                                    group_2
+run_group "Group 3: HS256 conditional host (flag-off + runs_as=owner + remove + object-parity)" group_3
+run_group "Group 4: HS256 atomic-invocation host (inherited holder gate + object-parity)"        group_4
+run_group "Group 5: HS256 + policy inheritance (policy-inheritance + gate-off + identity-scrub)" group_5
+run_group "Group 6: HS256 + governed creation (governed-creation + unreadable-write)"           group_6
+run_group "Group 7: governed-creation boot interlock"                               group_7
+run_group "Group 8: strict-binding identity-scrub"                                  group_8
+
+say "Results: $PASS passed, $FAIL failed, $SKIPPED skipped"
 [ "$FAIL" -eq 0 ] || exit 1

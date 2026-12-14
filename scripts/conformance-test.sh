@@ -32,6 +32,8 @@ LOG="$(mktemp "${TMPDIR:-/tmp}/restact-conformance.XXXXXX")"
 # box where 8080 belongs to something else, set RESTACT_TEST_PORT (alias RESTACT_CONFORMANCE_PORT) to a free port.
 RESTACT_TEST_PORT="${RESTACT_CONFORMANCE_PORT:-${RESTACT_TEST_PORT:-8080}}"   # RESTACT_CONFORMANCE_PORT: alias, wins here
 . ./scripts/lib/test-host.sh   # cwd is the repo root here (cd above)
+# The discovery-walking checks (CORE/DISC-03/04, OPT/OPENAPI-01) iterate the seeded verbs and pass vacuously on an empty host.
+test_host_seed_default
 test_host_preflight
 PORT="$RESTACT_TEST_PORT"
 HOST=
@@ -186,9 +188,9 @@ start_host() {
   fi
   RESTACT_BIND="127.0.0.1:$PORT" "$@" >"$LOG" 2>&1 &
   HOST=$!
-  # Generous window for a cold CI runner: the host AOT-compiles the JS runner +
-  # the larger (~3.5 MB) monty Python runner + examples + docs renderer at
-  # bootstrap before binding (minutes cold on a debug host). Breaks early when ready.
+  # Generous window for a cold CI runner: the host AOT-compiles the JS runner + the larger (~3.5 MB)
+  # monty Python runner, then seeds the example verbs and the docs renderer (RESTACT_SEED_DIRS, set by
+  # test_host_seed_default) before binding; minutes cold on a debug host. Breaks early when ready.
   for _ in $(seq 1 3000); do
     curl -sf localhost:$PORT/healthz >/dev/null 2>&1 && break
     kill -0 "$HOST" 2>/dev/null || { echo "host ($label) exited before it was ready; log follows:"; cat "$LOG" 2>/dev/null; exit 2; }
