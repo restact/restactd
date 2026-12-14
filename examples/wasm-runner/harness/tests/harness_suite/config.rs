@@ -29,13 +29,16 @@ fn restactd_proposals() -> BTreeMap<String, bool> {
     out
 }
 
-/// `pool.<name>(<n>);` in restactd's engine setup.
+/// The `POOL_*` constant restactd's serving engine passes to `pool.<name>(..)`.
 fn restactd_pool(name: &str) -> u64 {
     let src = std::fs::read_to_string(repo_root().join("host/src/wasm_exec/lifecycle.rs")).expect("lifecycle.rs");
-    let needle = format!("pool.{name}(");
-    let at = src.find(&needle).unwrap_or_else(|| panic!("lifecycle.rs no longer sets pool.{name}"));
+    let konst = format!("POOL_{}", name.trim_start_matches("total_").to_uppercase());
+    assert!(src.contains(&format!("pool.{name}({konst});")), "lifecycle.rs no longer sets pool.{name} from {konst}");
+    let needle = format!("const {konst}: u32 =");
+    let at = src.find(&needle).unwrap_or_else(|| panic!("lifecycle.rs no longer defines {konst}"));
     let rest = &src[at + needle.len()..];
-    rest[..rest.find(')').expect("a closing paren")].trim().parse().unwrap_or_else(|_| panic!("pool.{name} is not a literal"))
+    let lit = rest[..rest.find(';').expect("a semicolon")].trim().replace('_', "");
+    lit.parse().unwrap_or_else(|_| panic!("{konst} is not a literal"))
 }
 
 /// `table_elements: N,` in the `Default` impl of restactd's `WasiLimits`.

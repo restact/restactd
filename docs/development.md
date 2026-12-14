@@ -126,7 +126,7 @@ running instance first.
 | `./scripts/checkpoint-test.sh` | The durable store: an uploaded verb + its module survive a host restart, checkpoints and clean-reset, both backends. |
 | `./scripts/cas-test.sh` | The object plane, both backends: CAS (`If-Match`, `obj.setAtIf`), `obj.path()`, atomic-invocation, property removal, object-capability parity, policy inheritance, governed creation, the refusal-detail identity scrub. |
 | `./scripts/verb-contract-test.sh` | The verb boundary, both backends (needs both runners): attested host codes, invocation write scope, the http switch off after a restart, fenced records, the object path cap, queued JS promise work, the playground CORS preset. |
-| `./scripts/http-verbs-test.sh` | HTTP-shaped verbs (ADR-0161), both backends: header ceiling, composition, the SDK world, `Idempotency-Key` claim fate (needs the py runner). |
+| `./scripts/http-verbs-test.sh` | HTTP-shaped verbs, both backends: header ceiling, composition, the SDK world, `Idempotency-Key` claim fate (needs the py runner). |
 | `./scripts/quota-test.sh` | Per-tenant invocation/compute quotas, fail-closed. |
 | `./scripts/isolation-test.sh` | The per-request process-isolation backend. |
 | `./scripts/egress-test.sh` | The mediated outbound call (feature `mediated-egress`): the boot-time configuration checks, a credentialed round trip, and that the secret never reaches the caller, the logs or stored objects. |
