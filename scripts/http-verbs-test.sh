@@ -484,7 +484,7 @@ edge_matrix() { # edge_matrix <label> <iso> [KEY=VAL...]
 }
 
 # ---- Run all groups -----------------------------------------------------------------------------
-say "Boot & switch-off refusals (parent-side checks, once)"
+say "Boot refusal (parent-side, once) and the http-sdk switch-off refusals (both backends)"
 fresh_data
 out="$(env RESTACT_DATA_DIR="$DATA" RESTACT_VERB_HTTP_HANDLERS=on RESTACT_TRUSTED_IDENTITY_HEADER=X-Remote-User \
   RESTACT_VERB_HTTP_REQUEST_HEADERS=x-remote-user timeout 30 ./target/debug/restactd 2>&1 </dev/null)"; rc=$?
@@ -493,15 +493,15 @@ case "$out" in *RESTACT_VERB_HTTP_REQUEST_HEADERS*) ok "[boot] the refusal names
 
 http_sdk_off() { # http_sdk_off <label> [KEY=VAL...]
   local lab="$1"; shift
-start_host RESTACT_VERB_HTTP_HANDLERS=0 "$@" && {
-  out="$(deploy_sdk hs:make '')"
-  case "$out" in *' 403') ok "[http-sdk/off/$lab] switch off: component refused 403 at deploy";; *) bad "[http-sdk/off/$lab] wanted 403, got $out";; esac
-  case "$out" in *disallowed-import*) ok "[http-sdk/off/$lab] ... as disallowed-import";; *) bad "[http-sdk/off/$lab] refusal not disallowed-import: $out";; esac
-  case "$out" in *rest-act:plugin/request*|*rest-act:plugin/response*) ok "[http-sdk/off/$lab] ... naming request/response import";; *) bad "[http-sdk/off/$lab] refusal names neither request nor response: $out";; esac
-  out="$(deploy_sdk hs:make '&http=true&produces=text/plain')"
-  case "$out" in *"'http'"*invalid-input*' 400') ok "[http-sdk/off/$lab] switch off: http=true refused 400 invalid-input naming 'http'";; *) bad "[http-sdk/off/$lab] http=true wanted 400 invalid-input naming 'http', got $out";; esac
-  stop_host
-}
+  start_host RESTACT_VERB_HTTP_HANDLERS=0 "$@" && {
+    out="$(deploy_sdk hs:make '')"
+    case "$out" in *' 403') ok "[http-sdk/off/$lab] switch off: component refused 403 at deploy";; *) bad "[http-sdk/off/$lab] wanted 403, got $out";; esac
+    case "$out" in *disallowed-import*) ok "[http-sdk/off/$lab] ... as disallowed-import";; *) bad "[http-sdk/off/$lab] refusal not disallowed-import: $out";; esac
+    case "$out" in *rest-act:plugin/request*|*rest-act:plugin/response*) ok "[http-sdk/off/$lab] ... naming request/response import";; *) bad "[http-sdk/off/$lab] refusal names neither request nor response: $out";; esac
+    out="$(deploy_sdk hs:make '&http=true&produces=text/plain')"
+    case "$out" in *"'http'"*invalid-input*' 400') ok "[http-sdk/off/$lab] switch off: http=true refused 400 invalid-input naming 'http'";; *) bad "[http-sdk/off/$lab] http=true wanted 400 invalid-input naming 'http', got $out";; esac
+    stop_host
+  }
 }
 http_sdk_off in-process
 http_sdk_off process RESTACT_ISOLATION=process

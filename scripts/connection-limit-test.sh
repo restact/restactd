@@ -558,10 +558,14 @@ boot_b() {
   HOST=
 }
 
-# Connection caps, deadlines and per-source shares live in the TCP/HTTP accept layer; no worker IPC difference.
-boot_a inproc
-boot_b inproc
-boot_s inproc
+# An isolating host also plans fd headroom for its workers, which moves the open-file plan and the cap A1/A6/A7 assert.
+for backend in inproc isolation; do
+  extra=()
+  [ "$backend" = isolation ] && extra=(RESTACT_ISOLATION=process)
+  boot_a "$backend" "${extra[@]}"
+  boot_b "$backend" "${extra[@]}"
+  boot_s "$backend" "${extra[@]}"
+done
 
 # Each bad value must refuse to start, naming the variable, ending "refusing to start", with the
 # escape byte escaped. A host that starts instead is a failure.
@@ -590,6 +594,7 @@ refusal() {  # refusal VAR VALUE [ALSO_NAMED_VAR]
 say "boot refusals (representative smoke checks; Rust unit tests cover every malformed value)"
 refusal RESTACT_MAX_CONNECTIONS $'\x1b[31m'
 refusal RESTACT_MAX_CONNECTIONS_PER_SOURCE 1025 RESTACT_MAX_CONNECTIONS
+for var in RESTACT_HEADER_READ_TIMEOUT_MS RESTACT_SEND_TIMEOUT_MS; do refusal "$var" 999; done
 refusal RESTACT_PROBE_BIND "127.0.0.1:$PORT" RESTACT_BIND
 
 say "RESTACT_PROBE_BIND=off starts and the boot line says so"

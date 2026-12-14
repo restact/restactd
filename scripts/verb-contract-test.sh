@@ -76,7 +76,7 @@ HAVE_JS=0; [ -f "$JS_RUNNER" ] && HAVE_JS=1
 if [ "$HAVE_JS" = 0 ] && [ "${RESTACT_REQUIRE_JS:-0}" = 1 ]; then echo "RESTACT_REQUIRE_JS=1 but $JS_RUNNER is not built (scripts/build-js-runner.sh)"; exit 2; fi
 [ -x ./target/debug/restactd ] || { echo "build first: cargo build -p restactd -p restact-conformance" >&2; exit 1; }
 
-HOSTENV=(RESTACT_OBJECT_BINDING=implicit RESTACT_JS_RUNNER_WASM="$JS_RUNNER" RESTACT_PY_RUNNER_WASM="$PY_RUNNER")
+HOSTENV=(RESTACT_OBJECT_BINDING=implicit RESTACT_JS_RUNNER_WASM="$JS_RUNNER")
 # boot_same [KEY=VAL...]: a host on the current $DATA, so a restart reloads what the last one stored.
 boot_same() {
   stop_host
@@ -88,10 +88,12 @@ boot_same() {
   curl -sf "$B/healthz" >/dev/null 2>&1 || { bad "host failed to start (see $LOG)"; return 1; }
 }
 boot() { stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-verb-contract.XXXXXX")"; boot_same "$@"; }
-# The HS256 hosts: the tick variable is set so the guest cannot see the host's environment, MCP is on for
-# invoke_verb, and the caller shares are lifted so concurrent cells are not 429ed.
-JWT_ENV=(RESTACT_JWT_SECRET="$SECRET" RESTACT_JS_MAX_TICKS=1 RESTACT_MCP=1 RESTACT_MAX_INFLIGHT_ANONYMOUS=off RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL=off)
-start_jwt() { boot "${JWT_ENV[@]}" "$@"; }
+# Each HS256 group gets the environment its checks need and no other: the attested-codes cells set the tick variable (and
+# read the host's environment back) so the guest is shown not to see it; the write-scope cells need MCP on and the caller shares lifted.
+ATT_ENV=(RESTACT_JWT_SECRET="$SECRET" RESTACT_JS_MAX_TICKS=1 RESTACT_PY_RUNNER_WASM="$PY_RUNNER")
+WS_ENV=(RESTACT_JWT_SECRET="$SECRET" RESTACT_MCP=1 RESTACT_MAX_INFLIGHT_ANONYMOUS=off RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL=off)
+start_att() { boot "${ATT_ENV[@]}" "$@"; }
+start_ws() { boot "${WS_ENV[@]}" "$@"; }
 # The preset make run sets, read from the Makefile so a change there is what is exercised.
 PRESET="$(sed -n '/^run:/,/^$/p' Makefile | grep -o 'RESTACT_CORS_ALLOW_ORIGIN=[^ ]*' | head -1 | cut -d= -f2-)"
 if [ "$PRESET" = "$PG1,$PG2" ]; then ok "make run presets $PRESET"; else bad "make run presets '$PRESET', wanted $PG1,$PG2"; PRESET="$PG1,$PG2"; fi
@@ -123,21 +125,6 @@ path_of() {
   printf '%s' "$p"
 }
 
-stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
-cleanup()   { local rc=$?; stop_host; test_host_kill_port; [ -n "$DATA" ] && rm -rf "$DATA"; run_dir_finish "$rc"; }
-trap cleanup EXIT
-
-start_host() {
-  stop_host
-  [ -n "$DATA" ] && rm -rf "$DATA"
-  DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-path-cap.XXXXXX")"
-  env RESTACT_DATA_DIR="$DATA" "$@" ./target/debug/restactd >"$LOG" 2>&1 &
-  HOST=$!
-  for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
-  curl -sf "$B/healthz" >/dev/null 2>&1 || { bad "host failed to start (see $LOG)"; return 1; }
-}
-
-EVF="$RUN_DIR/restact-path-cap.events.$$"
 run_probe() { curl -gs -X POST -H 'Content-Type: text/plain' --data-binary "$2" "$B/v1/$1:wrun"; }
 
 pc_matrix() {
@@ -789,10 +776,10 @@ class S(socketserver.TCPServer):
         open(log, "a").write("connection\n")
         return True
 S((info[4][0], port), H).serve_forever()
-' "$origin_log" "$port" &
+' "$origin_log" "$port" >/dev/null 2>&1 &
   ORIGIN_PID=$!
   sleep 0.5
-  start_jwt RESTACT_EGRESS_ALLOW="localhost:$port" RESTACT_EGRESS_ALLOW_LOOPBACK=1 RESTACT_EGRESS_CONNECTOR_PREFIX='ws/{ws}/connectors' \
+  start_ws RESTACT_EGRESS_ALLOW="localhost:$port" RESTACT_EGRESS_ALLOW_LOOPBACK=1 RESTACT_EGRESS_CONNECTOR_PREFIX='ws/{ws}/connectors' \
     RESTACT_SECRETS_URL="file:$sec/secrets.json" RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' || return
   local who ah n
   for who in alice:1 bob:2; do
@@ -1022,12 +1009,13 @@ PY
 }
 
 # ---- drivers ---------------------------------------------------------------------------------------
-# An unauthenticated host with the JS tier and the make-run CORS preset: the cap, CORS and queued-job cells share it.
+# The unauthenticated hosts share one boot per backend: with no auth configured the object binding already defaults to implicit,
+# so the cap cells (no variables), the CORS cells and the queued-job cells (implicit, JS tier) run on identical effective configuration.
+js_up() { curl -gs "$B/.well-known/restact" | grep -q 'text/javascript' || { bad "[$1] the JS tier is not up (see $LOG)"; return 1; }; }
 noauth_cells() { # <label>
   local p="$1"
-  [ -f "$PC_PROBE" ] || { bad "[$p] $PC_PROBE is not built (scripts/build-examples.sh)"; return; }
-  pc_matrix "$p"
-  if [ "$HAVE_JS" = 1 ]; then pg_matrix "$p"; jp_cells "$p"; fi
+  if [ -f "$PC_PROBE" ]; then pc_matrix "$p"; else bad "[$p] $PC_PROBE is not built (scripts/build-examples.sh)"; fi
+  if [ "$HAVE_JS" = 1 ]; then js_up "$p" && { pg_matrix "$p"; jp_cells "$p"; }; fi
 }
 ws_discovery() { curl -gs "$B/.well-known/restact" | grep -q '"invocation-write-scope"' && ok "[$1] discovery advertises invocation-write-scope" || bad "[$1] discovery does not advertise invocation-write-scope"; }
 
@@ -1037,34 +1025,39 @@ say "Unauthenticated host, under process isolation"
 boot RESTACT_CORS_ALLOW_ORIGIN="$PRESET" RESTACT_ISOLATION=process && noauth_cells isolation
 if [ "$HAVE_JS" = 1 ]; then
   say "Unauthenticated host, under atomic-invocation (a failed call's writes are discarded)"
-  boot RESTACT_CONSISTENCY=atomic-invocation && { jp_cells atomic
-# Atomic: a job's write commits with a call that succeeds, and a call that fails in a job discards every write, the job's too.
-jp_dep "atomicok/{id}:ok" 'function invoke(i){ obj.set("pre", 1); Promise.resolve().then(function(){ obj.set("late", 1); }); return "done"; }'
-jp_done "[atomic] a call whose job writes" "atomicok/1:ok"
-jp_has "[atomic] the entry's write committed" "atomicok/1" '"pre":1'
-jp_has "[atomic] the job's write committed with it" "atomicok/1" '"late":1'
-jp_dep "atomicfail/{id}:fail" 'function invoke(i){ obj.set("pre", 1); Promise.resolve().then(function(){ obj.set("late", 1); Promise.reject(new Error("x")); }); return "done"; }'
-jp_422 "[atomic] a job leaves a rejection unhandled" "atomicfail/1:fail"
-jp_lacks "[atomic] the pre-return write was discarded" "atomicfail/1" '"pre":1'
-jp_lacks "[atomic] the job's write was discarded" "atomicfail/1" '"late":1'
-jp_dep "atomicstop/{id}:stop" 'function invoke(i){ obj.set("pre", 1); Promise.resolve().then(function(){ obj.set("late", 1); try { new ArrayBuffer(1073741824); } catch (e) {} obj.set("after", 1); }); return "done"; }'
-jp_status "[atomic] a heap refusal in a job" "atomicstop/1:stop" 507 memory-limit
-jp_lacks "[atomic] nothing of the failed call committed" "atomicstop/1" '"pre":1'
-jp_lacks "[atomic] no write after the refusal" "atomicstop/1" after
+  if boot RESTACT_CONSISTENCY=atomic-invocation && js_up atomic; then
+    jp_cells atomic
+    # Atomic: a job's write commits with a call that succeeds, and a call that fails in a job discards every write, the job's too.
+    jp_dep "atomicok/{id}:ok" 'function invoke(i){ obj.set("pre", 1); Promise.resolve().then(function(){ obj.set("late", 1); }); return "done"; }'
+    jp_done "[atomic] a call whose job writes" "atomicok/1:ok"
+    jp_has "[atomic] the entry's write committed" "atomicok/1" '"pre":1'
+    jp_has "[atomic] the job's write committed with it" "atomicok/1" '"late":1'
+    jp_dep "atomicfail/{id}:fail" 'function invoke(i){ obj.set("pre", 1); Promise.resolve().then(function(){ obj.set("late", 1); Promise.reject(new Error("x")); }); return "done"; }'
+    jp_422 "[atomic] a job leaves a rejection unhandled" "atomicfail/1:fail"
+    jp_lacks "[atomic] the pre-return write was discarded" "atomicfail/1" '"pre":1'
+    jp_lacks "[atomic] the job's write was discarded" "atomicfail/1" '"late":1'
+    jp_dep "atomicstop/{id}:stop" 'function invoke(i){ obj.set("pre", 1); Promise.resolve().then(function(){ obj.set("late", 1); try { new ArrayBuffer(1073741824); } catch (e) {} obj.set("after", 1); }); return "done"; }'
+    jp_status "[atomic] a heap refusal in a job" "atomicstop/1:stop" 507 memory-limit
+    jp_lacks "[atomic] nothing of the failed call committed" "atomicstop/1" '"pre":1'
+    jp_lacks "[atomic] no write after the refusal" "atomicstop/1" after
 
-
-  }
+  fi
 fi
 
-say "HS256 host, in-process: attested codes and write scope"
-start_jwt && ws_fixtures_ok && { att_matrix inproc; ws_discovery inproc; ws_matrix inproc; ws_extras inproc; }
-say "HS256 host, under process isolation: attested codes and write scope"
+say "Attested codes, in-process"
+start_att && att_matrix inproc
+say "Attested codes, under process isolation"
 # Dumpable, so the host-environment cell can read the parent's environment back.
-start_jwt RESTACT_ISOLATION=process RESTACT_PARENT_DUMPABLE=1 && ws_fixtures_ok && { att_matrix isolation; ws_discovery isolation; ws_matrix isolation; ws_extras isolation; }
+start_att RESTACT_ISOLATION=process RESTACT_PARENT_DUMPABLE=1 && att_matrix isolation
+
+say "Write scope, in-process"
+start_ws && ws_fixtures_ok && { ws_discovery inproc; ws_matrix inproc; ws_extras inproc; }
+say "Write scope, under process isolation"
+start_ws RESTACT_ISOLATION=process && ws_fixtures_ok && { ws_discovery isolation; ws_matrix isolation; ws_extras isolation; }
 say "Write scope, atomic-invocation in-process"
-start_jwt RESTACT_CONSISTENCY=atomic-invocation && ws_fixtures_ok && { ws_discovery atomic; ws_matrix atomic; ws_conformance_group atomic; }
+start_ws RESTACT_CONSISTENCY=atomic-invocation && ws_fixtures_ok && { ws_discovery atomic; ws_matrix atomic; ws_conformance_group atomic; }
 say "Write scope, atomic-invocation under process isolation"
-start_jwt RESTACT_CONSISTENCY=atomic-invocation RESTACT_ISOLATION=process && ws_fixtures_ok && { ws_discovery isoatomic; ws_matrix isoatomic; ws_conformance_group isoatomic; }
+start_ws RESTACT_CONSISTENCY=atomic-invocation RESTACT_ISOLATION=process && ws_fixtures_ok && { ws_discovery isoatomic; ws_matrix isoatomic; ws_conformance_group isoatomic; }
 # The connector cells run in-process only: the llm capability is refused under process isolation (ADR-0095 D7).
 say "Write scope, typed connector refused before anything is sent"
 ws_connector_cells inproc
@@ -1079,6 +1072,11 @@ offsw_backend in-proc
 offsw_backend iso RESTACT_ISOLATION=process
 
 say "Results: $PASS passed, $FAIL failed"
-# A run that asserted next to nothing (a group that never booted) must not read as a pass.
-[ "$PASS" -ge 1200 ] || { echo "only $PASS assertions ran"; exit 1; }
+# A run that asserted next to nothing (a group that never booted) must not read as a pass. The floor applies only when
+# every tier the rows need is built; without them the rows skip by design and RESTACT_REQUIRE_JS/_PY make that fatal.
+if [ "$HAVE_JS" = 1 ] && [ -f "$PY_RUNNER" ] && command -v python3 >/dev/null 2>&1; then
+  [ "$PASS" -ge 1200 ] || { echo "only $PASS assertions ran"; exit 1; }
+else
+  echo "note: the assertion floor is not applied (a runner or python3 is missing, so rows skipped)"
+fi
 [ "$FAIL" = 0 ] || exit 1

@@ -209,8 +209,6 @@ matrix() {
     stop_host
   fi
 
-  # Boot refusals, the operator CLI, checkpoint and reset run in the parent before any worker spawns, so the isolation leg skips them.
-  if [ -z "$ISO" ]; then
   say "($LABEL) boot over data refuses by case, and each remedy works"
   W="$(copy_dir "$SEED")"; rm -f "$W/identity.key" "$W/store/identity.key-id"
   refuses "[$LABEL] never had a key" 'has never had an identity key' "$W"
@@ -303,7 +301,6 @@ matrix() {
   [ ! -e "$W/store" ] && [ ! -e "$W/format.json" ] && ok "[$LABEL] ... and it created nothing there" || bad "[$LABEL] create wrote into a directory that is not a store"
   CTL_OUT="$(env -u RESTACT_DATA_DIR "$BIN" identity-key create 2>&1)"; CTL_RC=$?; want_rc "[$LABEL] create on an in-memory host" 2
 
-  fi
 
   say "($LABEL) a disclosing boot over data with no key"
   W="$(copy_dir "$SEED")"; rm -f "$W/identity.key" "$W/store/identity.key-id" "$W/store/identity.mode"   # a store from before pairwise identity
@@ -316,10 +313,8 @@ matrix() {
   refuses "[$LABEL] RESTACT_IDENTITY_DISCLOSE_REAL=banana refuses boot" 'RESTACT_IDENTITY_DISCLOSE_REAL' "$(copy_dir "$SEED")" RESTACT_IDENTITY_DISCLOSE_REAL=banana
 
   say "($LABEL) RESTACT_IDENTITY_CLAIMS"
-  if [ -z "$ISO" ]; then
   refuses "[$LABEL] an allow-list naming sub refuses boot" 'RESTACT_IDENTITY_CLAIMS' "$(copy_dir "$SEED")" RESTACT_IDENTITY_CLAIMS=tenant,sub
   refuses "[$LABEL] an empty allow-list entry refuses boot" 'RESTACT_IDENTITY_CLAIMS' "$(copy_dir "$SEED")" "RESTACT_IDENTITY_CLAIMS=tenant,"
-  fi
   W="$(copy_dir "$SEED")"
   runs "[$LABEL] an allow-listed claim boots" "$W" RESTACT_IDENTITY_CLAIMS=tenant
   if [ "$HAVE_JS" = 1 ]; then
@@ -330,7 +325,6 @@ matrix() {
   fi
   stop_host
 
-  if [ -z "$ISO" ]; then
   say "($LABEL) a checkpoint carries the key id, not the key; restore then needs the key"
   W="$(copy_dir "$SEED")"
   runs "[$LABEL] host with checkpoints on" "$W" RESTACT_ADMIN_CHECKPOINT=role:wizard
@@ -373,7 +367,6 @@ matrix() {
   R2="$(fresh_dir)"; cp -p "$SEED/identity.key" "$R2/identity.key"
   ctl "$R2" restore --from "$W/snapshots/$SNAP"; want_rc "[$LABEL] control: restore beside the same key" 0
   runs "[$LABEL] control: the post-reset restore beside the same key boots" "$R2"; stop_host
-  fi
 }
 
 matrix "in-process" ""
