@@ -32,14 +32,12 @@ fn cfg(v: &EnvValues<'_>) -> HttpVerbsConfig {
     config_from_values(v).expect("parses").expect("the switch is on, so the config exists")
 }
 
-#[test]
 fn the_handlers_switch_defaults_on_and_webhook_needs_a_mount() {
     assert!(config_from_values(&EnvValues::default()).expect("parses").is_some());
     let cfg = config_from_values(&EnvValues { secrets_mount: true, ..Default::default() }).expect("parses").expect("on");
     assert!(cfg.webhooks.is_some());
 }
 
-#[test]
 fn the_handlers_switch_reads_the_shared_boolean_forms() {
     for v in ["1", "true", "on", "yes", " TRUE ", "On"] {
         let got = config_from_values(&EnvValues { handlers: Some(v), ..Default::default() });
@@ -51,7 +49,6 @@ fn the_handlers_switch_reads_the_shared_boolean_forms() {
     }
 }
 
-#[test]
 fn a_bad_boolean_refuses_boot_naming_the_variable() {
     for bad in ["maybe", "", "2", "enabled"] {
         let e = config_from_values(&EnvValues { handlers: Some(bad), ..Default::default() })
@@ -66,14 +63,6 @@ fn a_bad_boolean_refuses_boot_naming_the_variable() {
     }
 }
 
-#[test]
-fn a_malformed_switch_value_names_its_variable() {
-    let e = config_from_values(&EnvValues { handlers: Some("maybe"), ..Default::default() }).expect_err("refuses");
-    assert!(e.contains("RESTACT_VERB_HTTP_HANDLERS"), "{e}");
-    let e = config_from_values(&EnvValues { webhook: Some("maybe"), ..Default::default() }).expect_err("refuses");
-    assert!(e.contains("RESTACT_WEBHOOK_VERIFICATION"), "{e}");
-}
-
 /// The reference host's default ceiling (draft, "Reference-host defaults"; ADR-0161 D12).
 const DEFAULT_CEILING: [&str; 14] = [
     "accept", "accept-language", "content-type", "x-hub-signature-256", "x-github-event",
@@ -82,7 +71,6 @@ const DEFAULT_CEILING: [&str; 14] = [
     "webhook-signature",
 ];
 
-#[test]
 fn switched_on_alone_has_the_default_ceiling_and_no_origins_or_webhooks() {
     let c = cfg(&on());
     let mut got: Vec<&str> = c.ceiling.iter().map(String::as_str).collect();
@@ -98,6 +86,13 @@ fn switched_on_alone_has_the_default_ceiling_and_no_origins_or_webhooks() {
 }
 
 #[test]
+fn scenario_group_01_the_handlers_switch_defaults() {
+    the_handlers_switch_defaults_on_and_webhook_needs_a_mount();
+    the_handlers_switch_reads_the_shared_boolean_forms();
+    a_bad_boolean_refuses_boot_naming_the_variable();
+    switched_on_alone_has_the_default_ceiling_and_no_origins_or_webhooks();
+}
+
 fn webhooks_exist_only_when_both_switches_are_on_and_a_mount_is_configured() {
     let mk = |handlers, webhook, mount| EnvValues { handlers, webhook, secrets_mount: mount, ..Default::default() };
     let got = |v: EnvValues<'_>| config_from_values(&v).expect("parses");
@@ -114,7 +109,6 @@ fn webhooks_exist_only_when_both_switches_are_on_and_a_mount_is_configured() {
     assert!(got(mk(None, Some("1"), true)).expect("on").webhooks.is_some());
 }
 
-#[test]
 fn the_ceiling_is_lowercased_exact_names_in_order() {
     let c = cfg(&EnvValues { request_headers: Some("X-Event-Type, x-delivery-id ,X-Hook-Version"), ..on() });
     // The variable adds to the defaults; its own names keep their order after them.
@@ -124,7 +118,6 @@ fn the_ceiling_is_lowercased_exact_names_in_order() {
     assert_eq!(c.ceiling.len(), DEFAULT_CEILING.len() + 3, "no extra or repeated entry: {:?}", c.ceiling);
 }
 
-#[test]
 fn a_default_name_in_the_variable_changes_nothing() {
     let plain = cfg(&on());
     let c = cfg(&EnvValues { request_headers: Some("Accept, x-one,content-type"), ..on() });
@@ -133,7 +126,6 @@ fn a_default_name_in_the_variable_changes_nothing() {
     assert!(c.ceiling.iter().any(|n| n == "x-one"));
 }
 
-#[test]
 fn a_ceiling_with_a_non_token_or_a_pattern_refuses_boot() {
     for bad in ["*", "x-*", "x-a, *", "x foo", "x:y", "x-é", "x-a;x-b", "x(a)", "x\"a\""] {
         let e = config_from_values(&EnvValues { request_headers: Some(bad), ..on() })
@@ -143,6 +135,13 @@ fn a_ceiling_with_a_non_token_or_a_pattern_refuses_boot() {
 }
 
 #[test]
+fn scenario_group_02_webhooks_exist_only_when() {
+    webhooks_exist_only_when_both_switches_are_on_and_a_mount_is_configured();
+    the_ceiling_is_lowercased_exact_names_in_order();
+    a_default_name_in_the_variable_changes_nothing();
+    a_ceiling_with_a_non_token_or_a_pattern_refuses_boot();
+}
+
 fn a_ceiling_naming_a_fixed_deny_field_refuses_boot() {
     for bad in [
         "Authorization", "authorization", "proxy-authorization", "COOKIE", "cookie2",
@@ -155,7 +154,6 @@ fn a_ceiling_naming_a_fixed_deny_field_refuses_boot() {
     }
 }
 
-#[test]
 fn the_configured_identity_headers_join_the_deny() {
     let trusted: Vec<IdentityHeader> = ["X-Forwarded-User", "X-Roles", "X-Groups", "X-Scopes"]
         .map(|n| IdentityHeader { name: n.to_string(), source: "RESTACT_TRUSTED_IDENTITY_HEADER" })
@@ -170,7 +168,6 @@ fn the_configured_identity_headers_join_the_deny() {
     assert!(c.ceiling.iter().any(|n| n == "x-forwarded-user"), "{:?}", c.ceiling);
 }
 
-#[test]
 fn the_fixed_deny_holds_the_draft_list_the_configured_names_and_the_connection_fields() {
     let d = fixed_deny(&[IdentityHeader { name: "X-Auth-Subject".to_string(), source: "RESTACT_TRUSTED_IDENTITY_HEADER" }]);
     for n in [
@@ -186,7 +183,6 @@ fn the_fixed_deny_holds_the_draft_list_the_configured_names_and_the_connection_f
     assert!(!d.contains("x-event-type"), "an ordinary field is not denied");
 }
 
-#[test]
 fn redirect_origins_are_https_origins_as_the_url_crate_writes_them() {
     let c = cfg(&EnvValues {
         redirect_origins: Some("https://A.Example, https://b.example:443,https://c.example:8443"),
@@ -196,6 +192,13 @@ fn redirect_origins_are_https_origins_as_the_url_crate_writes_them() {
 }
 
 #[test]
+fn scenario_group_03_a_ceiling_naming_a() {
+    a_ceiling_naming_a_fixed_deny_field_refuses_boot();
+    the_configured_identity_headers_join_the_deny();
+    the_fixed_deny_holds_the_draft_list_the_configured_names_and_the_connection_fields();
+    redirect_origins_are_https_origins_as_the_url_crate_writes_them();
+}
+
 fn a_redirect_origin_that_is_not_a_bare_https_origin_refuses_boot() {
     for bad in [
         "https://a.example/path", "http://a.example", "https://a.example?q=1", "https://a.example#f",
@@ -217,7 +220,6 @@ fn names(st: &AppState) -> Vec<&'static str> {
     deploy_params(st)
 }
 
-#[test]
 fn the_parameter_list_follows_the_advertised_tokens() {
     let off = http_state(None);
     let http = http_state(Some(HttpVerbsConfig::for_test(&["x-a"], &[], false)));
@@ -240,7 +242,6 @@ fn the_parameter_list_follows_the_advertised_tokens() {
 
 /// Every `UploadParams` field must be in the list a server with every token accepts, or a
 /// token-gated parameter would be refused as unknown.
-#[test]
 fn deploy_params_cover_every_upload_params_field_with_every_token_on() {
     let src = include_str!("../management.rs");
     let start = src.find("pub(crate) struct UploadParams {").expect("struct");
@@ -263,6 +264,13 @@ fn deploy_params_cover_every_upload_params_field_with_every_token_on() {
     for p in HTTP_PARAMS.iter().chain(WEBHOOK_PARAMS) {
         assert!(all.contains(p), "`{p}` is missing from the list with every token on");
     }
+}
+
+#[test]
+fn scenario_group_04_a_redirect_origin_that() {
+    a_redirect_origin_that_is_not_a_bare_https_origin_refuses_boot();
+    the_parameter_list_follows_the_advertised_tokens();
+    deploy_params_cover_every_upload_params_field_with_every_token_on();
 }
 
 // ---- management ---------------------------------------------------------------------------
@@ -347,7 +355,6 @@ async fn assert_refused(st: &Arc<AppState>, tok: &str, route: &str, query: &str,
     r
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn with_the_token_off_each_http_parameter_is_refused_as_unknown() {
     let st = http_state(None);
     let tok = token("alice");
@@ -369,14 +376,12 @@ async fn with_the_token_off_each_http_parameter_is_refused_as_unknown() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn verify_is_refused_while_only_the_http_token_is_on() {
     let st = http_state(Some(HttpVerbsConfig::for_test(&["x-a"], &[], false)));
     let route = format!("{}:v", uniq("t3"));
     assert_refused(&st, &token("alice"), &route, "kind=action&http=true&verify=sig", "verify").await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_declaration_is_stored_with_names_lowercased_in_order() {
     for be in backends() {
         let st = state_on(be.store.clone(), http_ceiling(&["x-a", "x-b"], &[]));
@@ -396,7 +401,6 @@ fn http_ceiling(ceiling: &[&str], origins: &[&str]) -> Option<HttpVerbsConfig> {
     Some(HttpVerbsConfig::for_test(ceiling, origins, false))
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn http_false_and_no_parameter_record_no_declaration() {
     let st = token_on();
     let tok = token("alice");
@@ -408,7 +412,6 @@ async fn http_false_and_no_parameter_record_no_declaration() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn an_empty_request_headers_value_declares_none() {
     let st = token_on();
     let route = format!("{}:e", uniq("t3"));
@@ -419,6 +422,14 @@ async fn an_empty_request_headers_value_declares_none() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn scenario_group_07_with_the_token_off() {
+    with_the_token_off_each_http_parameter_is_refused_as_unknown().await;
+    verify_is_refused_while_only_the_http_token_is_on().await;
+    a_declaration_is_stored_with_names_lowercased_in_order().await;
+    http_false_and_no_parameter_record_no_declaration().await;
+    an_empty_request_headers_value_declares_none().await;
+}
+
 async fn the_other_parameters_without_http_true_are_refused() {
     let st = token_on();
     let tok = token("alice");
@@ -436,7 +447,6 @@ async fn the_other_parameters_without_http_true_are_refused() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn http_takes_only_true_or_false() {
     let st = token_on();
     let tok = token("alice");
@@ -448,7 +458,6 @@ async fn http_takes_only_true_or_false() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn at_most_sixteen_names_inside_the_ceiling() {
     let st = token_on();
     let tok = token("alice");
@@ -460,7 +469,6 @@ async fn at_most_sixteen_names_inside_the_ceiling() {
     assert_refused(&st, &tok, &route, &format!("kind=function&http=true&request_headers={}", all.join(",")), "request_headers").await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_name_outside_the_ceiling_or_on_the_deny_is_refused_in_the_same_words() {
     let st = token_on();
     let tok = token("alice");
@@ -482,6 +490,13 @@ async fn a_name_outside_the_ceiling_or_on_the_deny_is_refused_in_the_same_words(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn scenario_group_08_the_other_parameters_without() {
+    the_other_parameters_without_http_true_are_refused().await;
+    http_takes_only_true_or_false().await;
+    at_most_sixteen_names_inside_the_ceiling().await;
+    a_name_outside_the_ceiling_or_on_the_deny_is_refused_in_the_same_words().await;
+}
+
 async fn a_name_outside_a_narrow_ceiling_is_refused() {
     let st = http_state(Some(HttpVerbsConfig::for_test(&["x-a"], &[], false)));
     let ok = deploy(&st, &token("alice"), &format!("verb={}:in&kind=function&http=true&request_headers=x-a", uniq("t3"))).await;
@@ -490,7 +505,6 @@ async fn a_name_outside_a_narrow_ceiling_is_refused() {
     assert_refused(&st, &token("alice"), &route, "kind=function&http=true&request_headers=x-b", "request_headers").await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn http_produces_refuses_server_only_types_and_control_characters() {
     let st = token_on();
     let tok = token("alice");
@@ -508,7 +522,6 @@ async fn http_produces_refuses_server_only_types_and_control_characters() {
     assert_eq!(r.status, StatusCode::CREATED, "ordinary types are accepted: {}", r.text);
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn redirects_takes_none_same_origin_or_listed_origins() {
     let st = token_on();
     let tok = token("alice");
@@ -528,7 +541,6 @@ async fn redirects_takes_none_same_origin_or_listed_origins() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn an_accessor_verb_may_not_redirect() {
     let st = token_on();
     let tok = token("alice");
@@ -553,6 +565,13 @@ async fn an_accessor_verb_may_not_redirect() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn scenario_group_09_a_name_outside_a() {
+    a_name_outside_a_narrow_ceiling_is_refused().await;
+    http_produces_refuses_server_only_types_and_control_characters().await;
+    redirects_takes_none_same_origin_or_listed_origins().await;
+    an_accessor_verb_may_not_redirect().await;
+}
+
 async fn an_http_verb_may_not_declare_a_call_to_an_action_or_a_pattern() {
     let st = token_on();
     let tok = token("alice");
@@ -579,7 +598,6 @@ async fn an_http_verb_may_not_declare_a_call_to_an_action_or_a_pattern() {
 
 // ---- the record ---------------------------------------------------------------------------
 
-#[test]
 fn a_record_without_http_loads_as_none_and_none_is_not_written() {
     let old = serde_json::json!({
         "route": "r:v", "kind": "action", "sha256": "deadbeef",
@@ -591,7 +609,6 @@ fn a_record_without_http_loads_as_none_and_none_is_not_written() {
     assert!(back.get("http").is_none(), "an unset declaration leaves the stored shape unchanged: {back}");
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn the_record_round_trips_on_every_backend() {
     for be in backends() {
         let route = format!("{}:rt", uniq("t3rt"));
@@ -638,7 +655,6 @@ fn other_code() -> Vec<u8> {
     crate::tests::link_at_deploy_tests::verb_component("(core module)")
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn replacing_the_code_keeps_the_declaration() {
     for be in backends() {
         let st = state_on(be.store.clone(), http_ceiling(&["x-a"], &[]));
@@ -656,7 +672,6 @@ async fn replacing_the_code_keeps_the_declaration() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_rollback_keeps_the_declaration() {
     let st = token_on();
     let tok = token("alice");
@@ -680,6 +695,13 @@ async fn a_rollback_keeps_the_declaration() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn scenario_group_10_an_http_verb_may() {
+    an_http_verb_may_not_declare_a_call_to_an_action_or_a_pattern().await;
+    the_record_round_trips_on_every_backend().await;
+    replacing_the_code_keeps_the_declaration().await;
+    a_rollback_keeps_the_declaration().await;
+}
+
 async fn a_profile_deployment_declares_http_again() {
     let st = token_on();
     let tok = token("alice");
@@ -706,7 +728,6 @@ async fn a_profile_deployment_declares_http_again() {
 /// The default ceiling when a configured identity header equals one of its members: the member
 /// leaves the ceiling (the operator never wrote it), while a ceiling entry the operator writes
 /// for that name still refuses boot.
-#[test]
 fn a_configured_identity_header_equal_to_a_default_name_leaves_the_ceiling() {
     let trusted = vec![IdentityHeader { name: "Accept-Language".to_string(), source: "RESTACT_TRUSTED_IDENTITY_HEADER" }];
     let c = cfg(&EnvValues { identity: trusted.clone(), ..on() });
@@ -719,12 +740,10 @@ fn a_configured_identity_header_equal_to_a_default_name_leaves_the_ceiling() {
     assert!(e.contains(ENV_REQUEST_HEADERS), "{e}");
 }
 
-static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 /// Run `f` with exactly these variables set among the four HTTP-verb ones, then
 /// restore what was there.
 fn with_env<T>(set: &[(&str, &str)], f: impl FnOnce() -> T) -> T {
-    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = crate::tests::test_support::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let keys = [ENV_HANDLERS, ENV_WEBHOOK, ENV_REQUEST_HEADERS, ENV_REDIRECT_ORIGINS];
     let saved: Vec<(&str, Option<String>)> = keys.iter().map(|k| (*k, std::env::var(k).ok())).collect();
     for k in &keys {
@@ -768,7 +787,6 @@ fn auth_cells() -> Vec<(&'static str, crate::auth::TrustedHeaders, Option<crate:
 
 /// The names the auth layer reads identity from come out of the resolved configuration, and from
 /// nowhere else: nothing configured gives none, and a name appears once.
-#[test]
 fn the_identity_headers_come_from_the_resolved_auth_configuration() {
     use crate::http_verb::identity_headers;
     assert!(identity_headers(&crate::auth::TrustedHeaders::default(), None).is_empty(), "no auth, no names");
@@ -797,9 +815,15 @@ fn the_identity_headers_come_from_the_resolved_auth_configuration() {
     assert_eq!(got, ["x-c", "x-from-auth", "x-g", "x-r", "x-s"]);
 }
 
+#[test]
+fn scenario_group_05_a_record_without_http() {
+    a_record_without_http_loads_as_none_and_none_is_not_written();
+    a_configured_identity_header_equal_to_a_default_name_leaves_the_ceiling();
+    the_identity_headers_come_from_the_resolved_auth_configuration();
+}
+
 /// Each header the auth layer reads reaches the deny: a ceiling naming it refuses boot, and a
 /// configuration without that entry denies it to deployments.
-#[test]
 fn every_resolved_identity_header_reaches_the_fixed_deny_at_boot() {
     use crate::http_verb::identity_headers;
     let name = "x-from-auth";
@@ -817,7 +841,6 @@ fn every_resolved_identity_header_reaches_the_fixed_deny_at_boot() {
     }
 }
 
-#[test]
 fn the_switches_and_lists_are_read_from_their_own_variables() {
     let c = with_env(
         &[(ENV_HANDLERS, "1"), (ENV_WEBHOOK, "1"), (ENV_REQUEST_HEADERS, "x-one"), (ENV_REDIRECT_ORIGINS, "https://r.example")],
@@ -837,7 +860,6 @@ fn the_switches_and_lists_are_read_from_their_own_variables() {
 }
 
 /// A deployment may not declare the header the OIDC token travels in, said in the shared words.
-#[tokio::test(flavor = "multi_thread")]
 async fn a_declared_oidc_token_header_is_refused_like_an_unlisted_name() {
     let (_, trusted, oidc) = auth_cells().pop().expect("the oidc cell");
     let ids = crate::http_verb::identity_headers(&trusted, oidc.as_ref());
@@ -855,7 +877,6 @@ async fn a_declared_oidc_token_header_is_refused_like_an_unlisted_name() {
 
 /// Every `UploadParams` field outside the token-gated names is a core parameter, so a gated name
 /// cannot hide behind the all-tokens list.
-#[test]
 fn every_ungated_upload_params_field_is_a_core_parameter() {
     let src = include_str!("../management.rs");
     let start = src.find("pub(crate) struct UploadParams {").expect("struct");
@@ -873,7 +894,13 @@ fn every_ungated_upload_params_field_is_a_core_parameter() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[test]
+fn scenario_group_06_every_resolved_identity_header() {
+    every_resolved_identity_header_reaches_the_fixed_deny_at_boot();
+    the_switches_and_lists_are_read_from_their_own_variables();
+    every_ungated_upload_params_field_is_a_core_parameter();
+}
+
 async fn an_http_verb_may_not_declare_a_server_only_produces_type() {
     let st = token_on();
     let tok = token("alice");
@@ -897,7 +924,6 @@ async fn an_http_verb_may_not_declare_a_server_only_produces_type() {
     assert_eq!(r.status, StatusCode::CREATED, "an ordinary produces type deploys: {}", r.text);
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn http_produces_is_bounded_like_the_other_declared_lists() {
     let st = token_on();
     let tok = token("alice");
@@ -917,9 +943,16 @@ async fn http_produces_is_bounded_like_the_other_declared_lists() {
     assert_refused(&st, &tok, &route, &format!("kind=function&http=true&http_produces={}", entry(257)), "http_produces").await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn scenario_group_11_a_profile_deployment_declares() {
+    a_profile_deployment_declares_http_again().await;
+    a_declared_oidc_token_header_is_refused_like_an_unlisted_name().await;
+    an_http_verb_may_not_declare_a_server_only_produces_type().await;
+    http_produces_is_bounded_like_the_other_declared_lists().await;
+}
+
 /// The stored declaration holds only values the response setter accepts as declared types, and
 /// holds each once (`request_headers` de-duplicates the same way).
-#[tokio::test(flavor = "multi_thread")]
 async fn http_produces_follows_the_setters_grammar_and_is_deduplicated() {
     let st = token_on();
     let tok = token("alice");
@@ -942,7 +975,6 @@ async fn http_produces_follows_the_setters_grammar_and_is_deduplicated() {
     assert_eq!(http.produces, ["text/csv;charset=utf-8", "text/xml"], "parameters kept, duplicates once");
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn an_accessor_set_verb_may_not_redirect() {
     let st = token_on();
     let tok = token("alice");
@@ -966,7 +998,6 @@ async fn rewrite_policy(st: &Arc<AppState>, tok: &str, route: &str) {
     assert_eq!(r.status, StatusCode::NO_CONTENT, "policy write: {}", r.text);
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_policy_write_keeps_the_declaration_of_a_wasm_verb() {
     for be in backends() {
         let st = state_on(be.store.clone(), http_ceiling(&["x-a"], &[]));
@@ -980,7 +1011,6 @@ async fn a_policy_write_keeps_the_declaration_of_a_wasm_verb() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_policy_write_keeps_the_declaration_of_a_script_verb() {
     let runner = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
@@ -1006,6 +1036,14 @@ async fn a_policy_write_keeps_the_declaration_of_a_script_verb() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn scenario_group_12_http_produces_follows_the() {
+    http_produces_follows_the_setters_grammar_and_is_deduplicated().await;
+    an_accessor_set_verb_may_not_redirect().await;
+    a_policy_write_keeps_the_declaration_of_a_wasm_verb().await;
+    a_policy_write_keeps_the_declaration_of_a_script_verb().await;
+}
+
 // ---- a component that imports the HTTP interfaces never sits under a plain record ---------------
 
 /// A state whose executor advertises `verb-http-handler`, so an HTTP import is granted rather than 403.
@@ -1026,7 +1064,6 @@ fn assert_refused_naming_http(r: &R, what: &str) {
 }
 
 // The control is the same upload under `http=true`, so the refusal is the missing declaration.
-#[tokio::test(flavor = "multi_thread")]
 async fn a_code_replacement_that_imports_response_without_http_is_refused() {
     for be in backends() {
         let st = advertising(be.store.clone());
@@ -1049,7 +1086,6 @@ async fn a_code_replacement_that_imports_response_without_http_is_refused() {
 }
 
 // A redeploy without `http` redeclares the record, so history still holds the HTTP component.
-#[tokio::test(flavor = "multi_thread")]
 async fn a_rollback_to_http_code_under_a_plain_record_is_refused() {
     for be in backends() {
         let st = advertising(be.store.clone());
@@ -1086,7 +1122,6 @@ const UI_FORMS: [&str; 2] = [
     "Application%2FVnd.Restact.UI%2BJSON%3B%20charset%3Dutf-8",
 ];
 
-#[tokio::test(flavor = "multi_thread")]
 async fn an_action_declaring_the_ui_media_type_is_refused_naming_the_parameter() {
     for be in backends() {
         let st = token_on_store(be.store.clone());
@@ -1109,7 +1144,6 @@ async fn an_action_declaring_the_ui_media_type_is_refused_naming_the_parameter()
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_replacement_that_turns_a_view_into_an_action_is_refused() {
     for be in backends() {
         let st = token_on_store(be.store.clone());
@@ -1124,4 +1158,12 @@ async fn a_replacement_that_turns_a_view_into_an_action_is_refused() {
         let rec = record(&st, &route).expect("the function is still stored");
         assert_eq!(rec.kind, "function", "the refused replacement changed nothing");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scenario_group_13_a_code_replacement_that() {
+    a_code_replacement_that_imports_response_without_http_is_refused().await;
+    a_rollback_to_http_code_under_a_plain_record_is_refused().await;
+    an_action_declaring_the_ui_media_type_is_refused_naming_the_parameter().await;
+    a_replacement_that_turns_a_view_into_an_action_is_refused().await;
 }

@@ -217,7 +217,7 @@ impl Drop for LoopbackServer {
     }
 }
 
-static PROXY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 const PROXY_KEYS: [&str; 6] = ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy"];
 const NO_PROXY_KEYS: [&str; 2] = ["NO_PROXY", "no_proxy"];
 
@@ -231,7 +231,7 @@ pub(crate) struct ProxyEnv {
 
 impl ProxyEnv {
     pub(crate) fn route_all_to(proxy_url: &str) -> Self {
-        let _lock = PROXY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let saved = PROXY_KEYS.iter().chain(NO_PROXY_KEYS.iter()).map(|k| (*k, std::env::var_os(k))).collect();
         for k in PROXY_KEYS {
             std::env::set_var(k, proxy_url);

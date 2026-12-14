@@ -103,7 +103,6 @@ fn put_json(path: &str) -> String {
 
 // ---- 1. unit: the value rule (C1) ----------------------------------------------------------
 
-#[test]
 fn nul_863_normalize_value_refuses_u0000_in_strings_and_member_names() {
     use crate::canonical_json::normalize_value;
     let bad: Vec<(&str, Value)> = vec![
@@ -122,7 +121,6 @@ fn nul_863_normalize_value_refuses_u0000_in_strings_and_member_names() {
     }
 }
 
-#[test]
 fn nul_863_normalize_value_still_accepts_other_controls_and_the_escape_text() {
     use crate::canonical_json::normalize_value;
     for s in ["a\u{1}b", "a\u{1f}b", "a\u{7f}b", "a\nb\tc", "\\u0000"] {
@@ -133,7 +131,6 @@ fn nul_863_normalize_value_still_accepts_other_controls_and_the_escape_text() {
 
 // ---- 2. unit: the body rule (C2) ------------------------------------------------------------
 
-#[test]
 fn nul_863_strict_json_refuses_u0000_in_strings_and_member_names() {
     for body in [r#""\u0000""#, r#"{"a":"x\u0000"}"#, r#"{"a\u0000":1}"#, r#"[["\u0000"]]"#, r#"{"a":{"b":["\u0000x"]}}"#] {
         let e = crate::strict_json::from_slice(body.as_bytes()).expect_err(&format!("{body} must be refused"));
@@ -146,7 +143,6 @@ fn nul_863_strict_json_refuses_u0000_in_strings_and_member_names() {
     assert!(crate::strict_json::typed_from_slice::<std::collections::BTreeMap<String, String>>(br#"{"a\u0000":"x"}"#).is_err());
 }
 
-#[test]
 fn nul_863_strict_json_accepts_the_escape_text_and_other_controls() {
     assert_eq!(crate::strict_json::from_slice(br#""\\u0000""#).expect("backslash-u0000 text"), json!("\\u0000"));
     assert_eq!(crate::strict_json::from_slice(br#"{"a":"x\u0001y\u001f"}"#).expect("other controls"), json!({"a": "x\u{1}y\u{1f}"}));
@@ -154,7 +150,6 @@ fn nul_863_strict_json_accepts_the_escape_text_and_other_controls() {
 
 /// Verb input travels through the early repeat check and `/mcp` (`mcp_facet`): that pre-check must NOT
 /// learn the rule, or verb input carrying U+0000 would be refused (design C2: `Strict` only).
-#[test]
 fn nul_863_repeat_detail_does_not_refuse_u0000() {
     assert_eq!(crate::strict_json::repeat_detail(br#"{"a":"\u0000"}"#), None);
     assert_eq!(crate::strict_json::repeat_detail(br#"{"a\u0000":["\u0000"]}"#), None);
@@ -164,7 +159,6 @@ fn nul_863_repeat_detail_does_not_refuse_u0000() {
 
 // ---- 3. unit: paths (C4) and the WIT boundary (C1) ----------------------------------------------
 
-#[test]
 fn nul_863_addressable_path_refuses_u0000() {
     use crate::wasm_exec::is_addressable_object_path;
     for p in ["a\0b", "a/b\0", "\0", "a/\0/b"] {
@@ -173,7 +167,6 @@ fn nul_863_addressable_path_refuses_u0000() {
     assert!(is_addressable_object_path("a/b"), "control: an ordinary path stays addressable");
 }
 
-#[test]
 fn nul_863_value_in_refuses_u0000_on_both_arms() {
     use crate::wasm_exec::rest_act::plugin::object::PropertyValue::{Json, Text};
     use crate::wasm_exec::{value_in, InvokeError};
@@ -199,7 +192,6 @@ fn nul_863_value_in_refuses_u0000_on_both_arms() {
 
 // ---- 4. HTTP: the data plane (C1, C2, C6) -----------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn nul_863_data_plane_put_refuses_u0000_and_stores_nothing() {
     for b in backends() {
         let n = b.name;
@@ -235,7 +227,6 @@ async fn nul_863_data_plane_put_refuses_u0000_and_stores_nothing() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn nul_863_anonymous_mutation_is_still_401_not_400() {
     // Ordering pin: the M3 401 precedes the body check (the body is not read for an anonymous caller).
     for b in backends() {
@@ -248,7 +239,6 @@ async fn nul_863_anonymous_mutation_is_still_401_not_400() {
 
 // ---- 5. HTTP: URL paths (C3), every method (maintainer ruling Q1) ---------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn nul_863_url_path_with_percent_00_is_400_on_every_method() {
     for b in backends() {
         let n = b.name;
@@ -288,7 +278,6 @@ async fn nul_863_url_path_with_percent_00_is_400_on_every_method() {
 
 // ---- 6. HTTP: deploy upload parameters (C5) ---------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn nul_863_deploy_refuses_u0000_in_upload_parameters() {
     for b in backends() {
         let n = b.name;
@@ -326,7 +315,6 @@ async fn nul_863_deploy_refuses_u0000_in_upload_parameters() {
 
 // ---- 7. HTTP: verb policy / props bodies (C2) ---------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn nul_863_verb_policy_and_props_bodies_refuse_u0000() {
     for b in backends() {
         let n = b.name;
@@ -351,7 +339,6 @@ async fn nul_863_verb_policy_and_props_bodies_refuse_u0000() {
 
 // ---- 8. HTTP: registrations (C2, C4) ---------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn nul_863_registrations_refuse_u0000() {
     for b in backends() {
         let n = b.name;
@@ -381,7 +368,6 @@ async fn nul_863_registrations_refuse_u0000() {
 
 // ---- 9. HTTP: grants, label/actor and the credential snapshot (C2, C8) -------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn nul_863_grant_create_refuses_u0000_in_label_actor_and_snapshot() {
     for b in backends() {
         let n = b.name;
@@ -544,7 +530,6 @@ fn assert_invalid_input_line(line: &str, what: &str) {
     assert!(!rest.contains('\0'), "{what}: the message never echoes the value: {rest:?}");
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn nul_863_native_verb_writes_refuse_u0000_and_store_nothing() {
     for b in backends() {
         for atomic in [false, true] {
@@ -590,7 +575,6 @@ async fn nul_863_native_verb_writes_refuse_u0000_and_store_nothing() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn nul_863_native_publish_refuses_a_nul_topic_but_allows_nul_in_event_data() {
     for b in backends() {
         for atomic in [false, true] {
@@ -617,7 +601,6 @@ async fn nul_863_native_publish_refuses_a_nul_topic_but_allows_nul_in_event_data
 
 /// The write core (`write_object_props_as`) checks property names itself: an embedder's `object_put` reaches
 /// no other NUL check.
-#[tokio::test(flavor = "multi_thread")]
 async fn nul_863_embedder_object_put_refuses_a_nul_property_name() {
     for b in backends() {
         let n = b.name;
@@ -653,7 +636,6 @@ fn with_pg_shared(st: &mut Arc<AppState>, backend: &str, spare: &mut crate::test
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn nul_863_async_operation_error_settles_with_u0000_replaced() {
     let (all, mut spare) = crate::tests::grants_tests::backends_with_spare(1);
     for b in all {
@@ -686,7 +668,6 @@ async fn nul_863_async_operation_error_settles_with_u0000_replaced() {
 
 // ---- 12. must-not-refuse controls (pass before and after) ------------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn nul_863_control_other_controls_and_escape_text_round_trip() {
     for b in backends() {
         let n = b.name;
@@ -704,7 +685,6 @@ async fn nul_863_control_other_controls_and_escape_text_round_trip() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn nul_863_control_blob_bytes_with_a_zero_byte_round_trip() {
     for b in backends() {
         let n = b.name;
@@ -720,7 +700,6 @@ async fn nul_863_control_blob_bytes_with_a_zero_byte_round_trip() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn nul_863_control_verb_input_with_u0000_reaches_the_verb() {
     for b in backends() {
         let n = b.name;
@@ -740,7 +719,6 @@ async fn nul_863_control_verb_input_with_u0000_reaches_the_verb() {
 /// Stored data keeps loading: a legacy value holding U+0000 (seeded through the store, as a pre-fix Fs host
 /// would have) reads back, and a write of ANOTHER member is not blocked by it. PostgreSQL cannot hold such
 /// a row at all, so it is skipped there.
-#[tokio::test(flavor = "multi_thread")]
 async fn nul_863_control_legacy_stored_u0000_still_loads_and_does_not_block_other_writes() {
     for b in backends().into_iter().filter(|b| b.name != "postgres") {
         let n = b.name;
@@ -762,4 +740,42 @@ async fn nul_863_control_legacy_stored_u0000_still_loads_and_does_not_block_othe
         assert_eq!(g.json["fresh"], "1", "[{n}]");
         assert_eq!(g.json["old"], "a\u{0}b", "[{n}] the legacy member survives the merge");
     }
+}
+
+#[test]
+fn nul_863_value_and_path_validators() {
+    nul_863_normalize_value_refuses_u0000_in_strings_and_member_names();
+    nul_863_normalize_value_still_accepts_other_controls_and_the_escape_text();
+    nul_863_strict_json_refuses_u0000_in_strings_and_member_names();
+    nul_863_strict_json_accepts_the_escape_text_and_other_controls();
+    nul_863_repeat_detail_does_not_refuse_u0000();
+    nul_863_addressable_path_refuses_u0000();
+    nul_863_value_in_refuses_u0000_on_both_arms();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nul_863_http_data_plane_deploy_and_management() {
+    nul_863_data_plane_put_refuses_u0000_and_stores_nothing().await;
+    nul_863_anonymous_mutation_is_still_401_not_400().await;
+    nul_863_url_path_with_percent_00_is_400_on_every_method().await;
+    nul_863_deploy_refuses_u0000_in_upload_parameters().await;
+    nul_863_verb_policy_and_props_bodies_refuse_u0000().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nul_863_registrations_grants_and_native_verbs() {
+    nul_863_registrations_refuse_u0000().await;
+    nul_863_grant_create_refuses_u0000_in_label_actor_and_snapshot().await;
+    nul_863_native_verb_writes_refuse_u0000_and_store_nothing().await;
+    nul_863_native_publish_refuses_a_nul_topic_but_allows_nul_in_event_data().await;
+    nul_863_embedder_object_put_refuses_a_nul_property_name().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nul_863_async_error_and_controls() {
+    nul_863_async_operation_error_settles_with_u0000_replaced().await;
+    nul_863_control_other_controls_and_escape_text_round_trip().await;
+    nul_863_control_blob_bytes_with_a_zero_byte_round_trip().await;
+    nul_863_control_verb_input_with_u0000_reaches_the_verb().await;
+    nul_863_control_legacy_stored_u0000_still_loads_and_does_not_block_other_writes().await;
 }

@@ -31,12 +31,10 @@ fn on_both(body: impl Fn(&dyn Store)) {
     body(&FsStore::open(dir.path()).unwrap());
 }
 
-#[test]
 fn probe_default_bound_is_ten_thousand() {
     assert_eq!(crate::store::FOREIGN_DESCENDANT_BOUND, 10_000);
 }
 
-#[test]
 fn probe_no_descendants_is_none() {
     on_both(|s| {
         assert!(is_none(&probe(s, "ws", Some("alice"), 100)));
@@ -45,7 +43,6 @@ fn probe_no_descendants_is_none() {
     });
 }
 
-#[test]
 fn probe_own_descendants_only_is_none() {
     on_both(|s| {
         put(s, "ws/a", Some("alice"));
@@ -54,7 +51,6 @@ fn probe_own_descendants_only_is_none() {
     });
 }
 
-#[test]
 fn probe_one_foreign_descendant_reports_path_and_owner() {
     on_both(|s| {
         put(s, "ws/a", Some("alice"));
@@ -69,7 +65,6 @@ fn probe_one_foreign_descendant_reports_path_and_owner() {
     });
 }
 
-#[test]
 fn probe_foreign_row_after_many_own_rows_is_found() {
     on_both(|s| {
         for i in 0..30 {
@@ -83,7 +78,6 @@ fn probe_foreign_row_after_many_own_rows_is_found() {
     });
 }
 
-#[test]
 fn probe_ownerless_descendant_is_foreign() {
     on_both(|s| {
         put(s, "ws/a", None);
@@ -91,7 +85,6 @@ fn probe_ownerless_descendant_is_foreign() {
     });
 }
 
-#[test]
 fn probe_anonymous_owned_descendant_is_foreign() {
     on_both(|s| {
         put(s, "ws/a", Some("anonymous"));
@@ -99,7 +92,6 @@ fn probe_anonymous_owned_descendant_is_foreign() {
     });
 }
 
-#[test]
 fn probe_anonymous_owned_is_foreign_even_to_a_writer_whose_sub_is_anonymous() {
     on_both(|s| {
         put(s, "ws/a", Some("anonymous"));
@@ -111,7 +103,6 @@ fn probe_anonymous_owned_is_foreign_even_to_a_writer_whose_sub_is_anonymous() {
     });
 }
 
-#[test]
 fn probe_without_an_owner_treats_every_descendant_as_foreign() {
     on_both(|s| {
         put(s, "ws/a", Some("alice"));
@@ -119,7 +110,6 @@ fn probe_without_an_owner_treats_every_descendant_as_foreign() {
     });
 }
 
-#[test]
 fn probe_the_prefix_itself_is_not_a_descendant() {
     on_both(|s| {
         put(s, "ws", Some("bob"));
@@ -127,7 +117,6 @@ fn probe_the_prefix_itself_is_not_a_descendant() {
     });
 }
 
-#[test]
 fn probe_sibling_prefixes_are_not_descendants() {
     on_both(|s| {
         for p in ["ws-a", "wsx", "ws.x", "ws0", "WS/a", "w/a"] {
@@ -138,7 +127,6 @@ fn probe_sibling_prefixes_are_not_descendants() {
     });
 }
 
-#[test]
 fn probe_matches_percent_underscore_and_backslash_literally() {
     on_both(|s| {
         // Look-alikes that an unescaped LIKE would match.
@@ -159,7 +147,6 @@ fn probe_matches_percent_underscore_and_backslash_literally() {
     });
 }
 
-#[test]
 fn probe_own_rows_up_to_the_bound_minus_one_are_none() {
     on_both(|s| {
         for i in 0..4 {
@@ -169,7 +156,6 @@ fn probe_own_rows_up_to_the_bound_minus_one_are_none() {
     });
 }
 
-#[test]
 fn probe_more_own_rows_than_the_bound_reaches_it() {
     on_both(|s| {
         for i in 0..6 {
@@ -179,7 +165,6 @@ fn probe_more_own_rows_than_the_bound_reaches_it() {
     });
 }
 
-#[test]
 fn probe_a_foreign_row_past_the_bound_is_not_reached() {
     on_both(|s| {
         for i in 0..6 {
@@ -190,7 +175,6 @@ fn probe_a_foreign_row_past_the_bound_is_not_reached() {
     });
 }
 
-#[test]
 fn probe_exactly_the_bound_of_own_rows_reaches_it() {
     on_both(|s| {
         for i in 0..5 {
@@ -215,7 +199,6 @@ fn probe_bench_ten_thousand_own_rows() {
     });
 }
 
-#[test]
 fn probe_300_own_rows_then_a_foreign_one_is_found() {
     on_both(|s| {
         for i in 0..300 {
@@ -229,7 +212,6 @@ fn probe_300_own_rows_then_a_foreign_one_is_found() {
     });
 }
 
-#[test]
 fn probe_never_reads_more_rows_than_the_bound() {
     let m = MemStore::new();
     for i in 0..9 {
@@ -249,7 +231,6 @@ fn probe_never_reads_more_rows_than_the_bound() {
     assert_eq!(f.read_calls() - before, 5);
 }
 
-#[test]
 fn probe_an_internal_prefix_is_refused() {
     on_both(|s| {
         let e = s.probe_foreign_descendant("@shared", Some("alice"), 100).unwrap_err();
@@ -257,7 +238,6 @@ fn probe_an_internal_prefix_is_refused() {
     });
 }
 
-#[test]
 fn probe_fs_sees_a_commit_by_another_store_on_the_same_directory() {
     let dir = tempfile::tempdir().unwrap();
     let a = FsStore::open(dir.path()).unwrap();
@@ -279,7 +259,6 @@ fn probe_fs_sees_a_commit_by_another_store_on_the_same_directory() {
     assert!(matches!(probe(&b, "other", Some("bob"), 100), Probe::Foreign { path, .. } if path == "other/y"));
 }
 
-#[test]
 fn probe_fs_a_corrupt_index_is_an_error_not_empty() {
     let dir = tempfile::tempdir().unwrap();
     let s = FsStore::open(dir.path()).unwrap();
@@ -288,7 +267,6 @@ fn probe_fs_a_corrupt_index_is_an_error_not_empty() {
     assert!(s.probe_foreign_descendant("ws", Some("alice"), 100).is_err());
 }
 
-#[test]
 fn probe_fs_an_unreadable_index_is_an_error_not_empty() {
     use std::os::unix::fs::PermissionsExt;
     // A directory in place of the file is unreadable even for root.
@@ -310,9 +288,43 @@ fn probe_fs_an_unreadable_index_is_an_error_not_empty() {
     }
 }
 
-#[test]
 fn probe_fs_a_missing_index_is_empty() {
     let dir = tempfile::tempdir().unwrap();
     let s = FsStore::open(dir.path()).unwrap();
     assert!(is_none(&probe(&s, "ws", Some("alice"), 100)));
+}
+
+#[test]
+fn probe_ownership_and_prefix_matching() {
+    probe_default_bound_is_ten_thousand();
+    probe_no_descendants_is_none();
+    probe_own_descendants_only_is_none();
+    probe_one_foreign_descendant_reports_path_and_owner();
+    probe_foreign_row_after_many_own_rows_is_found();
+    probe_ownerless_descendant_is_foreign();
+    probe_anonymous_owned_descendant_is_foreign();
+    probe_anonymous_owned_is_foreign_even_to_a_writer_whose_sub_is_anonymous();
+    probe_without_an_owner_treats_every_descendant_as_foreign();
+    probe_the_prefix_itself_is_not_a_descendant();
+    probe_sibling_prefixes_are_not_descendants();
+    probe_matches_percent_underscore_and_backslash_literally();
+}
+
+#[test]
+fn probe_bound_limits_and_internal_prefixes() {
+    probe_own_rows_up_to_the_bound_minus_one_are_none();
+    probe_more_own_rows_than_the_bound_reaches_it();
+    probe_a_foreign_row_past_the_bound_is_not_reached();
+    probe_exactly_the_bound_of_own_rows_reaches_it();
+    probe_300_own_rows_then_a_foreign_one_is_found();
+    probe_never_reads_more_rows_than_the_bound();
+    probe_an_internal_prefix_is_refused();
+}
+
+#[test]
+fn probe_fs_index_visibility_and_corruption() {
+    probe_fs_sees_a_commit_by_another_store_on_the_same_directory();
+    probe_fs_a_corrupt_index_is_an_error_not_empty();
+    probe_fs_an_unreadable_index_is_an_error_not_empty();
+    probe_fs_a_missing_index_is_empty();
 }

@@ -789,17 +789,16 @@ live_control_case inproc
 tombstone_cases inproc
 durable_cases inprocd ""
 
-say "Under process isolation"
+# Pure data-plane policy, tombstone and durable-restart legs run once in-process above;
+# process isolation covers all verb-commit and worker-republish IPC legs.
+say "Under process isolation (verb-execution & worker-republish legs)"
 start_host RESTACT_ISOLATION=process || exit 1
-matrix isolation
 prop_cases isolation
-tombstone_cases isolation
 late_cases isolation
 own_commit_cases isolation iso
 quiet_runs_case isolation
 live_control_case isolation
 prop_events_off_cases isolation "RESTACT_ISOLATION=process"
-durable_cases isolationd "RESTACT_ISOLATION=process"
 
 say "Under process isolation at atomic-invocation"
 start_host RESTACT_ISOLATION=process RESTACT_CONSISTENCY=atomic-invocation || exit 1

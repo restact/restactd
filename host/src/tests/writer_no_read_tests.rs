@@ -132,7 +132,6 @@ fn quoted(tag: &str) -> String {
 /// A non-owner whose `write` grant admits it may still not set `$policy`: `403` to a caller who
 /// can read the object, and nothing of the write (the member beside it included) is stored. The
 /// owner's identical write lands, and bob's write of an ordinary member lands.
-#[tokio::test]
 async fn wnr_a_non_owner_writer_who_may_read_cannot_set_policy_403() {
     for b in backends() {
         let n = b.name;
@@ -157,7 +156,6 @@ async fn wnr_a_non_owner_writer_who_may_read_cannot_set_policy_403() {
 /// The drop box: bob may write it and may not read it, so his `$policy` write gets the answer for
 /// an absent object (`404`), and the object keeps its policy. Without this refusal bob admits
 /// himself to `read` and `delete`.
-#[tokio::test]
 async fn wnr_a_non_owner_writer_who_may_not_read_cannot_set_policy_404() {
     for b in backends() {
         let n = b.name;
@@ -183,7 +181,6 @@ async fn wnr_a_non_owner_writer_who_may_not_read_cannot_set_policy_404() {
 /// The owner needs no `write` grant for `$policy`, while every other member of the same write
 /// still needs one: alice, left out of her own `write` list, changes the policy alone, and a write
 /// that also carries a member she may not write stores neither.
-#[tokio::test]
 async fn wnr_the_owner_needs_no_write_grant_for_policy_but_does_for_other_members() {
     for b in backends() {
         let n = b.name;
@@ -205,7 +202,6 @@ async fn wnr_the_owner_needs_no_write_grant_for_policy_but_does_for_other_member
 
 /// An object with no recorded owner is owned by `anonymous` for this: no `write` grant admits a
 /// caller to set its `$policy`. Control: bob's ordinary write lands, and a reader gets `403`.
-#[tokio::test]
 async fn wnr_an_ownerless_object_is_owned_by_anonymous_so_no_write_grant_admits_policy() {
     for b in backends() {
         let n = b.name;
@@ -230,7 +226,6 @@ async fn wnr_an_ownerless_object_is_owned_by_anonymous_so_no_write_grant_admits_
 /// A governed descendant's `$policy` takes the anchor's owner: bob owns the descendant he created
 /// under a `write: [public]` anchor and may not set its `$policy`; the anchor's owner may.
 /// Regression pin: green on a host that already takes the anchor's owner.
-#[tokio::test]
 async fn wnr_a_governed_descendants_policy_takes_the_anchors_owner() {
     for b in backends() {
         let n = b.name;
@@ -253,7 +248,6 @@ async fn wnr_a_governed_descendants_policy_takes_the_anchors_owner() {
 /// Under a marked anchor the readback follows the set: the anchor's owner reads a descendant's
 /// policy and the descendant's own owner does not, whether or not the descendant stores a
 /// `$policy` of its own.
-#[tokio::test]
 async fn wnr_a_governed_descendants_policy_reads_back_to_the_anchors_owner() {
     for b in backends() {
         let n = b.name;
@@ -279,7 +273,6 @@ async fn wnr_a_governed_descendants_policy_reads_back_to_the_anchors_owner() {
 
 /// A write-only grantee of an ungoverned, unmarked object writes its members: write authority
 /// never depends on read authority, and the refusal path built for non-readers does not fire.
-#[tokio::test]
 async fn wnr_a_write_only_grantee_of_an_ungoverned_object_writes_members() {
     for b in backends() {
         let n = b.name;
@@ -296,7 +289,6 @@ async fn wnr_a_write_only_grantee_of_an_ungoverned_object_writes_members() {
 
 /// A write-only grantee who does not own a hidden, self-marked object may write its members (write
 /// authority never depends on read authority) and still may not set `$policy`.
-#[tokio::test]
 async fn wnr_a_write_only_grantee_of_a_marked_object_writes_members_but_not_policy() {
     const MARKED_BOX: &str = r#"{"inherit":true,"read":["owner"],"write":["public"],"delete":["owner"]}"#;
     for b in backends() {
@@ -317,7 +309,6 @@ async fn wnr_a_write_only_grantee_of_a_marked_object_writes_members_but_not_poli
 /// A marked anchor that is itself governed needs both owners: the outer anchor's (alice) and its
 /// own (bob, who created it). Neither alone may set its `$policy`, so neither reads it back; an
 /// object owned by alice under her own anchor, marked, is hers to set and to read.
-#[tokio::test]
 async fn wnr_a_nested_marked_anchor_needs_both_owners_to_set_and_to_read_back() {
     const MARKED: &str = r#"{"inherit":true,"read":["public"],"write":["public"],"delete":["owner"]}"#;
     for b in backends() {
@@ -346,7 +337,6 @@ async fn wnr_a_nested_marked_anchor_needs_both_owners_to_set_and_to_read_back() 
 
 /// An object created before auth was configured is owned by `anonymous`; with auth on, an
 /// anonymous caller may not set its `$policy`, so it may not read it back either.
-#[tokio::test]
 async fn wnr_an_anonymous_caller_never_reads_a_policy_back_when_auth_is_on() {
     for b in backends() {
         let n = b.name;
@@ -369,7 +359,6 @@ async fn wnr_an_anonymous_caller_never_reads_a_policy_back_when_auth_is_on() {
 
 /// `?meta=policy` and `?meta=policy&raw=1` answer only whoever may set `$policy`; every other
 /// caller, a writer and a reader included, gets `404`.
-#[tokio::test]
 async fn wnr_meta_policy_answers_only_the_owner() {
     for b in backends() {
         let n = b.name;
@@ -396,7 +385,6 @@ async fn wnr_meta_policy_answers_only_the_owner() {
 
 /// A `PUT` without `$policy` never removes the stored policy, and a `$policy`-only `PUT` leaves
 /// the other members alone. Regression pin: green on a host that already merges.
-#[tokio::test]
 async fn wnr_put_semantics_around_policy_are_unchanged() {
     for b in backends() {
         let n = b.name;
@@ -420,7 +408,6 @@ async fn wnr_put_semantics_around_policy_are_unchanged() {
 /// The drop box answers bob no `ETag` on any response, and a `GET` of it is the absent answer.
 /// Control: alice and a reader of an open object get one. Regression pin: green on a host that
 /// already withholds the tag.
-#[tokio::test]
 async fn wnr_a_writer_who_may_not_read_is_sent_no_etag() {
     for b in backends() {
         let n = b.name;
@@ -449,7 +436,6 @@ async fn wnr_a_writer_who_may_not_read_is_sent_no_etag() {
 /// bob's `If-Match` fails `412` whatever it carries, the object's real tag and `*` included, and
 /// nothing is written: a `412` that depended on the tag would let him test guesses at the content.
 /// Controls: the owner's real tag and a readable object's tag succeed.
-#[tokio::test]
 async fn wnr_if_match_from_a_writer_who_may_not_read_is_always_412() {
     for b in backends() {
         let n = b.name;
@@ -479,7 +465,6 @@ async fn wnr_if_match_from_a_writer_who_may_not_read_is_always_412() {
 /// bob's `If-None-Match` tag list never matches, so the request proceeds even when it lists the
 /// object's real tag; `If-None-Match: *` tests existence as for any caller. Controls: a reader's
 /// listed real tag stops the write. Regression pin: green on a host that already withholds the tag.
-#[tokio::test]
 async fn wnr_if_none_match_from_a_writer_who_may_not_read_never_matches_a_tag() {
     for b in backends() {
         let n = b.name;
@@ -506,7 +491,6 @@ async fn wnr_if_none_match_from_a_writer_who_may_not_read_never_matches_a_tag() 
 /// A `DELETE` from a principal who may delete and not read follows the same rules: `If-Match`
 /// (any tag, `*` included) is `412` and keeps the object; a listed `If-None-Match` tag does not
 /// stop it. Control: the owner's real tag deletes.
-#[tokio::test]
 async fn wnr_delete_preconditions_from_a_principal_who_may_not_read() {
     for b in backends() {
         let n = b.name;
@@ -528,4 +512,32 @@ async fn wnr_delete_preconditions_from_a_principal_who_may_not_read() {
         let r = fx.delete(&fx.alice, &d, &[("if-match", &quoted(&real_d))]).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] control: the owner's real tag deletes: {}", r.body);
     }
+}
+
+#[tokio::test]
+async fn wnr_policy_write_and_governed_descendant_cases() {
+    wnr_a_non_owner_writer_who_may_read_cannot_set_policy_403().await;
+    wnr_a_non_owner_writer_who_may_not_read_cannot_set_policy_404().await;
+    wnr_the_owner_needs_no_write_grant_for_policy_but_does_for_other_members().await;
+    wnr_an_ownerless_object_is_owned_by_anonymous_so_no_write_grant_admits_policy().await;
+    wnr_a_governed_descendants_policy_takes_the_anchors_owner().await;
+    wnr_a_governed_descendants_policy_reads_back_to_the_anchors_owner().await;
+}
+
+#[tokio::test]
+async fn wnr_write_only_grantee_anonymous_and_meta_policy_cases() {
+    wnr_a_write_only_grantee_of_an_ungoverned_object_writes_members().await;
+    wnr_a_write_only_grantee_of_a_marked_object_writes_members_but_not_policy().await;
+    wnr_a_nested_marked_anchor_needs_both_owners_to_set_and_to_read_back().await;
+    wnr_an_anonymous_caller_never_reads_a_policy_back_when_auth_is_on().await;
+    wnr_meta_policy_answers_only_the_owner().await;
+    wnr_put_semantics_around_policy_are_unchanged().await;
+}
+
+#[tokio::test]
+async fn wnr_etag_and_conditional_preconditions_without_read() {
+    wnr_a_writer_who_may_not_read_is_sent_no_etag().await;
+    wnr_if_match_from_a_writer_who_may_not_read_is_always_412().await;
+    wnr_if_none_match_from_a_writer_who_may_not_read_never_matches_a_tag().await;
+    wnr_delete_preconditions_from_a_principal_who_may_not_read().await;
 }

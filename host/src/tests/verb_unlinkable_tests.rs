@@ -136,7 +136,6 @@ fn process_over_fs(
 
 // ---- 1. the answer ---------------------------------------------------------------------------
 
-#[test]
 fn invoking_a_stored_verb_that_no_longer_links_is_500_verb_unlinkable() {
     for case in cases() {
         each_inprocess_backend(&case, |ctx, route, store| {
@@ -146,7 +145,6 @@ fn invoking_a_stored_verb_that_no_longer_links_is_500_verb_unlinkable() {
     }
 }
 
-#[test]
 fn process_isolation_answers_the_same_500_verb_unlinkable() {
     for case in cases() {
         let route = format!("{}:probe", tag());
@@ -176,7 +174,6 @@ fn cache_cfg(dir: &std::path::Path) -> crate::compile_cache::CompileCacheConfig 
     .expect("a fresh private root enables the disk cache")
 }
 
-#[test]
 fn a_link_failure_is_remembered_so_later_calls_load_nothing_more() {
     for case in cases() {
         let data = tempfile::tempdir().unwrap();
@@ -212,7 +209,6 @@ fn descriptor(exec: &dyn Executor, route: &str) -> String {
     )
 }
 
-#[test]
 fn an_unlinkable_verb_stays_listed_with_its_descriptor_unchanged() {
     for case in cases() {
         each_inprocess_backend(&case, |ctx, route, store| {
@@ -276,7 +272,6 @@ fn lines_for<'a>(text: &'a str, route: &str) -> Vec<&'a str> {
     text.lines().filter(|l| l.contains("verb-unlinkable:") && l.contains(route)).collect()
 }
 
-#[test]
 fn each_unlinkable_verb_is_logged_once_at_boot_or_on_its_first_failed_link_never_per_call() {
     for case in cases() {
         each_inprocess_backend(&case, |ctx, route, store| {
@@ -453,7 +448,6 @@ fn code_of(body: &str) -> String {
 
 /// A process-isolated host logs each unlinkable verb once across several calls, however many
 /// workers they spawn.
-#[test]
 fn a_process_isolated_host_logs_each_unlinkable_verb_once_across_calls() {
     for case in cases() {
         let route = format!("{}:probe", tag());
@@ -471,7 +465,6 @@ fn a_process_isolated_host_logs_each_unlinkable_verb_once_across_calls() {
 
 /// A verb cannot return the host's `verb-unlinkable` code as its own error, and calling a verb
 /// that tries leaves another verb's component alone, with or without process isolation.
-#[test]
 fn a_verb_returning_the_reserved_unlinkable_code_is_an_application_error_and_marks_nothing() {
     let healthy = Case { label: "healthy", import: "rest-act:plugin/host@0.1.0", wasm: crate::tests::link_at_deploy_tests::verb_component(""), known_at_boot: false };
     for isolated in [false, true] {
@@ -502,7 +495,6 @@ fn a_verb_returning_the_reserved_unlinkable_code_is_an_application_error_and_mar
 /// The parent answers a known-unlinkable verb itself only after the same authority checks the
 /// worker would apply: an owner-only verb refuses anonymous (401), another subject (403) and the
 /// wrong method (405) rather than revealing the link failure.
-#[test]
 fn a_known_unlinkable_verb_keeps_its_execute_policy_and_method_checks_under_process_isolation() {
     const SECRET: &str = "unlinkable-test-secret-0123456789abcdef";
     // A real host with the default 7-day lifetime cap: `exp` must sit within it.
@@ -529,7 +521,6 @@ fn a_known_unlinkable_verb_keeps_its_execute_policy_and_method_checks_under_proc
 
 /// A `runs_as=owner` verb is never answered from the parent's map: the worker decides, since it
 /// applies the delegation checks first.
-#[test]
 fn a_runs_as_owner_unlinkable_verb_is_left_to_the_worker() {
     let case = &cases()[0];
     for owner in [false, true] {
@@ -544,7 +535,6 @@ fn a_runs_as_owner_unlinkable_verb_is_left_to_the_worker() {
 
 /// The boot line is keyed by the component too: a redeploy to a different unlinkable component
 /// is logged again.
-#[test]
 fn a_redeploy_to_a_different_unlinkable_component_is_logged_again() {
     let a = &cases()[0];
     let other = "rest-act:plugin/retired-too@0.1.0";
@@ -568,7 +558,6 @@ fn a_redeploy_to_a_different_unlinkable_component_is_logged_again() {
 }
 
 /// A wildcard verb is named by its deployed pattern, not by the caller's concrete route.
-#[test]
 fn the_detail_and_the_log_name_the_deployed_route_pattern() {
     let case = &cases()[0];
     for be in backends() {
@@ -583,7 +572,6 @@ fn the_detail_and_the_log_name_the_deployed_route_pattern() {
 }
 
 /// A changed signature names the function the linker rejected, as deploy does.
-#[test]
 fn the_detail_names_the_function_the_linker_rejected() {
     let case = &cases()[1];
     let be = &backends()[0];
@@ -597,7 +585,6 @@ fn the_detail_names_the_function_the_linker_rejected() {
 /// A verb that passes on a composed child's real link failure answers it as the host does
 /// (500 `verb-unlinkable`), while a verb forging the code with no recorded refusal is an
 /// application error. Both backends.
-#[test]
 fn a_child_link_failure_passed_on_keeps_its_code_and_a_forgery_does_not() {
     for isolated in [false, true] {
         for case in cases() {
@@ -619,7 +606,6 @@ fn a_child_link_failure_passed_on_keeps_its_code_and_a_forgery_does_not() {
 }
 
 /// Under process isolation a stored verb reached only through composition is logged once.
-#[test]
 fn a_composition_only_unlinkable_verb_is_logged_once_under_process_isolation() {
     let case = &cases()[1];
     let child = format!("{}:child", tag());
@@ -633,4 +619,30 @@ fn a_composition_only_unlinkable_verb_is_logged_once_under_process_isolation() {
     }
     let text = host.stderr();
     assert_eq!(lines_for(&text, &child).len(), 1, "one line for the child across four calls: {text}");
+}
+
+#[test]
+fn verb_unlinkable_in_process_invocation_caching_and_logging() {
+    invoking_a_stored_verb_that_no_longer_links_is_500_verb_unlinkable();
+    a_link_failure_is_remembered_so_later_calls_load_nothing_more();
+    an_unlinkable_verb_stays_listed_with_its_descriptor_unchanged();
+    each_unlinkable_verb_is_logged_once_at_boot_or_on_its_first_failed_link_never_per_call();
+    a_verb_returning_the_reserved_unlinkable_code_is_an_application_error_and_marks_nothing();
+}
+
+#[test]
+fn verb_unlinkable_process_isolation_and_policy_checks() {
+    process_isolation_answers_the_same_500_verb_unlinkable();
+    a_process_isolated_host_logs_each_unlinkable_verb_once_across_calls();
+    a_known_unlinkable_verb_keeps_its_execute_policy_and_method_checks_under_process_isolation();
+    a_runs_as_owner_unlinkable_verb_is_left_to_the_worker();
+    a_composition_only_unlinkable_verb_is_logged_once_under_process_isolation();
+}
+
+#[test]
+fn verb_unlinkable_redeploy_detail_and_child_forgery_cases() {
+    a_redeploy_to_a_different_unlinkable_component_is_logged_again();
+    the_detail_and_the_log_name_the_deployed_route_pattern();
+    the_detail_names_the_function_the_linker_rejected();
+    a_child_link_failure_passed_on_keeps_its_code_and_a_forgery_does_not();
 }

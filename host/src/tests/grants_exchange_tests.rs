@@ -328,7 +328,6 @@ impl Store for HookStore {
 /// A caller needs no `Authorization` header. Kills: a missing/wrong claim, a
 /// `kid` (which would send the token to the IdP), a `grant_secret` for a
 /// principal, a missing no-store.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_exchange_principal_actor_gets_a_delegated_token() {
     for b in backends() {
         let n = b.name;
@@ -367,7 +366,6 @@ async fn deleg_exchange_principal_actor_gets_a_delegated_token() {
 /// DELEG-TTL-CLAMP. `expires_in` <= the advertised max (900) and <= the grant's
 /// remaining life; the token's `exp` never passes the grant's `expires_at`. A
 /// long grant gets exactly 900. Kills: no clamp to the grant, no clamp to the max.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_ttl_clamp() {
     for b in backends() {
         let n = b.name;
@@ -397,7 +395,6 @@ async fn deleg_ttl_clamp() {
 /// other part valid, and it precedes step 4 (an unknown grant is still `400`).
 /// The actor is proven only by `actor_token`. A sub-token or delegated token in
 /// the header is the same `400` (step 1 first), and issues nothing.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_exchange_mismatch_step1_authorization_header() {
     for b in backends() {
         let n = b.name;
@@ -430,7 +427,6 @@ async fn deleg_exchange_mismatch_step1_authorization_header() {
 /// token) and step 4 (an unknown grant). `requested_token_type` = access token is
 /// accepted. Malformed requests (wrong grant_type, a missing or wrong-typed
 /// member, a JSON body) are `400` `invalid_request` too.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_exchange_mismatch_step2_and_malformed() {
     for b in backends() {
         let n = b.name;
@@ -478,6 +474,14 @@ async fn deleg_exchange_mismatch_step2_and_malformed() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn scenario_group_01_deleg_exchange_principal_actor() {
+    deleg_exchange_principal_actor_gets_a_delegated_token().await;
+    deleg_ttl_clamp().await;
+    deleg_exchange_mismatch_step1_authorization_header().await;
+    deleg_exchange_mismatch_step2_and_malformed().await;
+}
+
 /// Step 3: the actor token is VERIFIED before it is classified. A forged token
 /// (wrong key), an expired one, garbage, and a forged token that CLAIMS a
 /// delegated or sub-token audience all get `401`, never `403` (so an unverified
@@ -485,7 +489,6 @@ async fn deleg_exchange_mismatch_step2_and_malformed() {
 /// classified, `403` `delegation-bound` (PX-3) -- and that precedes step 4 (an
 /// unknown grant id is still `403`). Kills: classify-before-verify, reading
 /// unverified claims, a 403 for a forgery.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_exchange_mismatch_step3_verify_then_classify() {
     for b in backends() {
         let n = b.name;
@@ -527,7 +530,6 @@ async fn deleg_exchange_mismatch_step3_verify_then_classify() {
 /// client grant ALL answer `401` `invalid_grant` with a byte-identical body.
 /// Kills: any distinguishing detail (a 404, a different message, a different
 /// `error`), and dispatching on the DECLARED type instead of `actor.kind`.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_exchange_mismatch_steps4_and_5_are_indistinguishable() {
     for b in backends() {
         let n = b.name;
@@ -589,7 +591,6 @@ async fn deleg_exchange_mismatch_steps4_and_5_are_indistinguishable() {
 
 /// E1: `exchanged_at` is set by the FIRST successful exchange, never moved by a
 /// later one, never set by a failed one. `last_used_at` follows every success.
-#[tokio::test(flavor = "multi_thread")]
 async fn e1_exchanged_at_is_set_once_by_success_only() {
     for b in backends() {
         let n = b.name;
@@ -619,7 +620,6 @@ async fn e1_exchanged_at_is_set_once_by_success_only() {
 /// the exchange holds a stale, live copy.) `401` (the indistinguishable refusal)
 /// or `500` are both what the amendment allows. Kills: an unconditional
 /// `put_grant`-style write, and issuing the token before the write is committed.
-#[tokio::test(flavor = "multi_thread")]
 async fn e1_a_grant_revoked_between_check_and_write_issues_no_token() {
     for b in backends() {
         let n = b.name;
@@ -638,12 +638,19 @@ async fn e1_a_grant_revoked_between_check_and_write_issues_no_token() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn scenario_group_02_deleg_exchange_mismatch_step3() {
+    deleg_exchange_mismatch_step3_verify_then_classify().await;
+    deleg_exchange_mismatch_steps4_and_5_are_indistinguishable().await;
+    e1_exchanged_at_is_set_once_by_success_only().await;
+    e1_a_grant_revoked_between_check_and_write_issues_no_token().await;
+}
+
 /// N3 (the exchange half): a PATCH that lands between the exchange's read and its
 /// write is not undone by it. The grant starts `read_only: false`; a concurrent
 /// PATCH narrows it to `read_only: true`; the exchange still succeeds, records
 /// `exchanged_at`, and the narrowing SURVIVES. Kills: a whole-record write from a
 /// stale read (which would silently widen the grant again).
-#[tokio::test(flavor = "multi_thread")]
 async fn n3_an_exchange_does_not_undo_a_concurrent_patch() {
     for b in backends() {
         let n = b.name;
@@ -667,7 +674,6 @@ async fn n3_an_exchange_does_not_undo_a_concurrent_patch() {
 /// grant keeps both narrowings, and the token it issued does not outlive the
 /// NARROWED expiry. Kills: a whole-record read-modify-write, and a token whose
 /// `exp` comes from the stale read.
-#[tokio::test(flavor = "multi_thread")]
 async fn x1_a_patch_narrowing_read_only_and_expiry_survives_the_exchange() {
     for b in backends() {
         let n = b.name;
@@ -698,7 +704,6 @@ async fn x1_a_patch_narrowing_read_only_and_expiry_survives_the_exchange() {
 /// written (two exchanges presenting one secret cannot both win); a good rotation
 /// swaps the hash and remembers the old one; a missing grant is `None`. Kills: a
 /// write that skips the liveness condition, a rotation without compare-and-swap.
-#[test]
 fn x1_record_exchange_is_conditional_on_liveness_and_the_presented_secret() {
     use crate::store::SecretRotation;
     for b in backends() {
@@ -749,7 +754,6 @@ fn x1_record_exchange_is_conditional_on_liveness_and_the_presented_secret() {
 /// can be what trips. The real actor from another source is untouched, so the
 /// GRANT is not the key (a party that learns a grant id cannot exhaust its
 /// actor's refreshes). Kills: no limiter, a per-grant limiter.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_exchange_rate_limit_per_source_never_the_grant() {
     for b in backends() {
         let n = b.name;
@@ -789,7 +793,6 @@ async fn deleg_exchange_rate_limit_per_source_never_the_grant() {
 /// The per-ACTOR key: one verified principal that keeps presenting someone
 /// else's grant, from a different source every time, is limited by who it is.
 /// Bob, the grant's real actor, is unaffected.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_exchange_rate_limit_per_actor_never_the_grant() {
     for b in backends() {
         let n = b.name;
@@ -818,6 +821,14 @@ async fn deleg_exchange_rate_limit_per_actor_never_the_grant() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn scenario_group_03_n3_an_exchange_does() {
+    n3_an_exchange_does_not_undo_a_concurrent_patch().await;
+    x1_a_patch_narrowing_read_only_and_expiry_survives_the_exchange().await;
+    deleg_exchange_rate_limit_per_source_never_the_grant().await;
+    deleg_exchange_rate_limit_per_actor_never_the_grant().await;
+}
+
 // =========================================================================
 // D7: the actor of a live, EXCHANGED grant (the sub-token mint), and the
 // token endpoints' refusals
@@ -832,7 +843,6 @@ async fn deleg_exchange_rate_limit_per_actor_never_the_grant() {
 /// refusal (the grants POST/PATCH sites are pinned by
 /// `grants_tests::deleg_actor_of_a_live_grant_cannot_mint_or_renew`), the refusal binding a
 /// merely-named actor, and a second predicate that is not `is_bound_actor`.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_actor_no_mint_and_named_not_bound_through_the_exchange() {
     for b in backends() {
         let n = b.name;
@@ -883,7 +893,6 @@ async fn deleg_actor_no_mint_and_named_not_bound_through_the_exchange() {
 /// exchanged but expired, or carries stored `prefixes`, does not bind; one that
 /// is exchanged and live does. Kills: a predicate reading `last_used_at`, one
 /// ignoring liveness, one ignoring `exchanged_at`.
-#[tokio::test(flavor = "multi_thread")]
 async fn d7_sub_token_mint_applies_the_one_predicate() {
     for b in backends() {
         let n = b.name;
@@ -921,7 +930,6 @@ async fn d7_sub_token_mint_applies_the_one_predicate() {
 /// a delegated token or a sub-token as the exchange's `actor_token`, and on
 /// redeem, is `403` `delegation-bound`. (A delegated token on the grants API and
 /// on `POST /v1/tokens/sub` is `401` when recognition is off: D12.)
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_no_redelegation_at_the_token_endpoints() {
     let _g = client_lock().await;
     for b in backends() {
@@ -1035,7 +1043,6 @@ pub(crate) async fn signed_in_with(st: &Arc<AppState>, owner_tok: &str, extra: V
 /// label}`, a one-time `code`, NO `code_challenge` and no secret on the wire; two
 /// grants never share an id or a code; the code has >= 128 bits. It shows in the
 /// subject's list with the host-assigned id beside the label.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_client_create_returns_a_client_id_and_a_code() {
     let _g = client_lock().await;
     for b in backends() {
@@ -1059,10 +1066,17 @@ async fn deleg_client_create_returns_a_client_id_and_a_code() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn scenario_group_04_deleg_actor_no_mint() {
+    deleg_actor_no_mint_and_named_not_bound_through_the_exchange().await;
+    d7_sub_token_mint_applies_the_one_predicate().await;
+    deleg_no_redelegation_at_the_token_endpoints().await;
+    deleg_client_create_returns_a_client_id_and_a_code().await;
+}
+
 /// D8 refusals at creation: `actor` AND `client` together, a method other than
 /// `S256`, a missing or malformed challenge, a missing label: each `400`
 /// `invalid-input`, and nothing is created.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_client_create_refusals() {
     let _g = client_lock().await;
     let b = backends().into_iter().next().expect("a backend");
@@ -1093,9 +1107,8 @@ async fn deleg_client_create_refusals() {
 
 /// D8 steps 5-6. Redeem (unauthenticated JSON `{code, code_verifier}`) gives
 /// `{grant_id, grant_secret, actor}` exactly once, `no-store`. The secret has
-/// >= 256 bits and is stored ONLY hashed (the stored record, serialised, does not
+/// at least 256 bits and is stored ONLY hashed (the stored record, serialised, does not
 /// contain it). The grant is live afterwards and not yet exchanged.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_client_redeem_gives_the_secret_once() {
     let _g = client_lock().await;
     for b in backends() {
@@ -1125,7 +1138,6 @@ async fn deleg_client_redeem_gives_the_secret_once() {
 /// verifier spends it (so the right one then fails); an unknown code, a wrong
 /// verifier, a spent code and a revoked grant all answer `401` with one identical
 /// body. Kills: a code that survives a failed attempt (online guessing).
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_client_redeem_failure_consumes_the_code() {
     let _g = client_lock().await;
     for b in backends() {
@@ -1150,6 +1162,13 @@ async fn deleg_client_redeem_failure_consumes_the_code() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn scenario_group_05_deleg_client_create_refusals() {
+    deleg_client_create_refusals().await;
+    deleg_client_redeem_gives_the_secret_once().await;
+    deleg_client_redeem_failure_consumes_the_code().await;
+}
+
 /// D8: the code lives at most 120 s. At 90 s it still redeems; at 121 s it does
 /// not, and having been tried it stays dead even if the clock goes back.
 ///
@@ -1158,7 +1177,6 @@ async fn deleg_client_redeem_failure_consumes_the_code() {
 /// loaded box overruns. 90 s leaves 30 s of real slack; the expiry side (121 s) cannot
 /// flake, since elapsed real time only pushes it further past the TTL. The product has
 /// no injectable clock beyond this skew, so the margin is widened instead.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_client_code_expires_after_120_seconds() {
     let _g = client_lock().await;
     assert_eq!(crate::grants::CLIENT_CODE_TTL_SECS, 120);
@@ -1184,7 +1202,6 @@ async fn deleg_client_code_expires_after_120_seconds() {
 /// (not the one presented), `subject` = the user, and a token whose `act.sub` is
 /// the `client:<random>` id. The stored hash changes on every exchange and is
 /// never the secret. The secret is not a bearer for any other route.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_client_exchange_rotates_the_secret_every_time() {
     let _g = client_lock().await;
     for b in backends() {
@@ -1227,7 +1244,6 @@ async fn deleg_client_exchange_rotates_the_secret_every_time() {
 /// the real secret still works afterwards. Kills: single-previous-hash memory, a
 /// reuse that only refuses, a never-valid secret that revokes (a grant-killing
 /// DoS for anyone who learns a grant id).
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_client_reuse_of_a_superseded_secret_revokes_the_grant() {
     let _g = client_lock().await;
     for b in backends() {
@@ -1259,12 +1275,18 @@ async fn deleg_client_reuse_of_a_superseded_secret_revokes_the_grant() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn scenario_group_06_deleg_client_code_expires() {
+    deleg_client_code_expires_after_120_seconds().await;
+    deleg_client_exchange_rotates_the_secret_every_time().await;
+    deleg_client_reuse_of_a_superseded_secret_revokes_the_grant().await;
+}
+
 /// On the client-secret path, from a source that is already limited:
 /// a VALID secret still exchanges, and REUSE of the superseded one is the `429`
 /// answer yet still revokes the grant (ADR-0109 D8: "whatever the source").
 /// Kills: a limit check ahead of the secret success path, and one ahead of the
 /// reuse revoke.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_limited_source_still_exchanges_a_secret_and_reuse_still_revokes() {
     let _g = client_lock().await;
     for b in backends() {
@@ -1297,7 +1319,6 @@ async fn deleg_limited_source_still_exchanges_a_secret_and_reuse_still_revokes()
 /// Dispatch on `actor.kind`, never the declared type: a client grant's secret
 /// declared as an access token is `401`, and the secret is not spent (it still
 /// exchanges afterwards).
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_client_secret_declared_as_a_bearer_is_refused() {
     let _g = client_lock().await;
     let b = backends().into_iter().next().expect("a backend");
@@ -1313,7 +1334,6 @@ async fn deleg_client_secret_declared_as_a_bearer_is_refused() {
 
 /// Redeem: a limited source still redeems a VALID single-use code;
 /// `429` replaces only a failure.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_redeem_rate_limit_never_refuses_a_valid_code() {
     let _g = client_lock().await;
     let b = backends().into_iter().next().expect("a backend");
@@ -1341,11 +1361,17 @@ async fn deleg_redeem_rate_limit_never_refuses_a_valid_code() {
     assert_eq!(bad.status, StatusCode::TOO_MANY_REQUESTS, "{}", bad.text);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn scenario_group_07_deleg_limited_source_still() {
+    deleg_limited_source_still_exchanges_a_secret_and_reuse_still_revokes().await;
+    deleg_client_secret_declared_as_a_bearer_is_refused().await;
+    deleg_redeem_rate_limit_never_refuses_a_valid_code().await;
+}
+
 /// M3: a VERIFIED sub-token is a known subject, so its refusals count against
 /// that subject's actor key too (from fresh sources, so only the actor key can
 /// be what limits it). The subject's own later failure is then `429`, while its
 /// valid ordinary exchange still succeeds.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_a_verified_sub_token_counts_against_its_subject() {
     let b = backends().into_iter().next().expect("a backend");
     let st = state_on(b.store.clone());
@@ -1370,7 +1396,6 @@ async fn deleg_a_verified_sub_token_counts_against_its_subject() {
 /// I1: past `FAIL_MAP_MAX` live keys, a NEW key is limited (fail closed), not
 /// silently unlimited; a tracked key under its budget is unaffected. Since a
 /// limit replaces only a failure's answer, no valid proof is refused by this.
-#[test]
 fn a_full_failure_map_fails_closed_for_new_keys() {
     use crate::grants::{FailLimiter, FAIL_MAP_MAX};
     let l = FailLimiter::new(5);
@@ -1381,10 +1406,15 @@ fn a_full_failure_map_fails_closed_for_new_keys() {
     assert!(l.limited("a-new-key"), "a new key past the map bound is limited, not unlimited");
 }
 
+#[test]
+fn scenario_group_09_x1_record_exchange_is() {
+    x1_record_exchange_is_conditional_on_liveness_and_the_presented_secret();
+    a_full_failure_map_fails_closed_for_new_keys();
+}
+
 /// B2: a dual-stack listener presents an IPv4 peer as `::ffff:a.b.c.d`. Two
 /// different mapped peers are two sources, a mapped peer keys like its plain
 /// IPv4 form, and genuine IPv6 peers are still keyed by /64.
-#[test]
 fn source_key_maps_ipv4_mapped_peers_to_their_ipv4_address() {
     let key = |a: SocketAddr| {
         let mut req = Request::builder().body(Body::empty()).expect("request");
@@ -1405,7 +1435,6 @@ fn source_key_maps_ipv4_mapped_peers_to_their_ipv4_address() {
 /// Every value: unset and `on` enable, `off` disables (trimmed, case-insensitive);
 /// anything else, the empty string, `0`, `false`, `no`, `yes`, `1`, `true`,
 /// `disabled`, refuses boot with a message naming the variable.
-#[test]
 fn restact_delegation_parsing_is_an_exact_recognised_set() {
     use crate::grants::parse_delegation_switch as p;
     assert_eq!(p(None), Ok(true));
@@ -1419,6 +1448,12 @@ fn restact_delegation_parsing_is_an_exact_recognised_set() {
         let e = p(Some(bad)).expect_err(&format!("{bad:?} must refuse boot"));
         assert!(e.contains("RESTACT_DELEGATION"), "the refusal names the variable: {e}");
     }
+}
+
+#[test]
+fn scenario_group_10_source_key_maps_ipv4() {
+    source_key_maps_ipv4_mapped_peers_to_their_ipv4_address();
+    restact_delegation_parsing_is_an_exact_recognised_set();
 }
 
 fn seed_every_kind_of_grant(store: &Arc<dyn Store>, alice: &str, bob: &str) -> Vec<String> {
@@ -1443,7 +1478,6 @@ fn seed_every_kind_of_grant(store: &Arc<dyn Store>, alice: &str, bob: &str) -> V
 /// the old ids no longer exchange and the owners must re-grant. A bad value
 /// refuses boot and touches nothing; an off boot whose revocation cannot be
 /// committed refuses boot; an on boot never touches the store.
-#[tokio::test(flavor = "multi_thread")]
 async fn restact_delegation_off_boot_revokes_everything_and_on_revives_nothing() {
     let _g = client_lock().await;
     for b in backends_exclusive() {
@@ -1497,7 +1531,6 @@ async fn restact_delegation_off_boot_revokes_everything_and_on_revives_nothing()
 /// what an off server mounts) the exchange and the redeem answer `404` with the
 /// same body as a path that does not exist. A guard for the off state, green
 /// today; it must stay green.
-#[tokio::test(flavor = "multi_thread")]
 async fn off_state_exchange_and_redeem_are_404_on_the_ordinary_router() {
     let b = backends().into_iter().next().expect("a backend");
     let st = crate::tests::grants_tests::state_off(b.store.clone());
@@ -1506,4 +1539,11 @@ async fn off_state_exchange_and_redeem_are_404_on_the_ordinary_router() {
         let r = resp_of(crate::build_router_with(st.clone(), vec![]).oneshot(req).await.unwrap()).await;
         assert_eq!(r.status, StatusCode::NOT_FOUND, "{uri}: {}", r.text);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scenario_group_08_deleg_a_verified_sub() {
+    deleg_a_verified_sub_token_counts_against_its_subject().await;
+    restact_delegation_off_boot_revokes_everything_and_on_revives_nothing().await;
+    off_state_exchange_and_redeem_are_404_on_the_ordinary_router().await;
 }

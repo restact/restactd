@@ -73,7 +73,6 @@ const JSON_CT: (&str, &str) = ("content-type", "application/json");
 
 // ---- Group A: default posture (D1) --------------------------------------------------------------
 
-#[tokio::test]
 async fn host_guard_refuses_forged_host() {
     let st = fresh_state();
     let r = send(&st, build("GET", "/v1", &[("host", "evil.example")], "")).await;
@@ -92,7 +91,6 @@ async fn host_guard_refuses_forged_host() {
     );
 }
 
-#[tokio::test]
 async fn host_guard_admits_loopback_names_any_port() {
     let st = fresh_state();
     for h in ["localhost", "localhost:9180", "LOCALHOST:1", "127.0.0.1:1", "[::1]:8080"] {
@@ -104,13 +102,11 @@ async fn host_guard_admits_loopback_names_any_port() {
     }
 }
 
-#[tokio::test]
 async fn host_guard_admits_request_without_host() {
     let st = fresh_state();
     assert_eq!(status_of(&st, "GET", "/v1", &[], "").await, StatusCode::OK);
 }
 
-#[tokio::test]
 async fn host_guard_exempts_health_probes() {
     let st = fresh_state();
     for p in ["/healthz", "/readyz"] {
@@ -128,7 +124,6 @@ async fn host_guard_exempts_health_probes() {
     );
 }
 
-#[tokio::test]
 async fn host_guard_ip_literal_must_be_listed() {
     let st = fresh_state();
     for h in ["192.168.1.5:8080", "127.0.0.2"] {
@@ -137,7 +132,6 @@ async fn host_guard_ip_literal_must_be_listed() {
     }
 }
 
-#[tokio::test]
 async fn host_guard_checks_request_target_authority() {
     let st = fresh_state();
     let r = send(&st, build("GET", "http://evil.example/v1", &[("host", "localhost")], "")).await;
@@ -151,7 +145,6 @@ async fn host_guard_checks_request_target_authority() {
     );
 }
 
-#[tokio::test]
 async fn host_guard_rejects_malformed_host() {
     let st = fresh_state();
     // Two Host headers.
@@ -172,7 +165,6 @@ async fn host_guard_rejects_malformed_host() {
     assert_refusal(&r, StatusCode::BAD_REQUEST, "invalid-input", &[], "non-UTF-8 Host");
 }
 
-#[tokio::test]
 async fn host_guard_refuses_trailing_dot() {
     let st = fresh_state();
     let r = send(&st, build("GET", "/v1", &[("host", "localhost.")], "")).await;
@@ -181,7 +173,6 @@ async fn host_guard_refuses_trailing_dot() {
 
 // ---- Group A: cross-origin (D3) ------------------------------------------------------------------
 
-#[tokio::test]
 async fn cross_origin_refuses_cross_site_unsafe_requests() {
     let st = fresh_state();
     let evil = "http://evil.example";
@@ -244,7 +235,6 @@ async fn cross_origin_refuses_cross_site_unsafe_requests() {
     assert_refusal(&r, StatusCode::FORBIDDEN, "forbidden", &[], "Origin: null POST");
 }
 
-#[tokio::test]
 async fn cross_origin_admits_same_origin_and_non_browser() {
     let st = fresh_state();
     let cases: &[(&str, Hdrs<'_>)] = &[
@@ -284,7 +274,6 @@ async fn cross_origin_admits_same_origin_and_non_browser() {
     assert_refusal(&r, StatusCode::FORBIDDEN, "forbidden", &["9999"], "Origin port differs from Host port");
 }
 
-#[tokio::test]
 async fn cross_origin_ignores_safe_methods_off_mcp() {
     let st = fresh_state();
     assert_eq!(
@@ -307,7 +296,6 @@ async fn cross_origin_ignores_safe_methods_off_mcp() {
 
 // ---- Group B: configured lists ------------------------------------------------------------------
 
-#[tokio::test]
 async fn host_guard_admits_listed_name() {
     let st = with_allowed_hosts(fresh_state(), &["api.example.com"]);
     for h in ["api.example.com:443", "API.EXAMPLE.COM", "localhost"] {
@@ -317,7 +305,6 @@ async fn host_guard_admits_listed_name() {
     assert_refusal(&r, StatusCode::FORBIDDEN, "forbidden", &["other.example.com"], "unlisted name");
 }
 
-#[tokio::test]
 async fn host_guard_star_disables_check() {
     let st = with_allowed_hosts(fresh_state(), &["*"]);
     assert_eq!(status_of(&st, "GET", "/v1", &[("host", "evil.example")], "").await, StatusCode::OK);
@@ -325,7 +312,6 @@ async fn host_guard_star_disables_check() {
     assert_eq!(status_of(&st, "GET", "/v1", &[("host", "a@localhost")], "").await, StatusCode::OK);
 }
 
-#[tokio::test]
 async fn cross_origin_admits_listed_cors_origin() {
     let st = with_cors_origins(fresh_state(), "http://app.example");
     let ok = send(
@@ -376,7 +362,6 @@ fn xsite(extra: &[(&'static str, &'static str)]) -> Vec<(&'static str, &'static 
 
 /// CORS `*` semantics (ADR-0117 D3), approved: a request that needed a preflight passes; a
 /// simple request (what a form or `text/plain` fetch can send) is refused even under `*`.
-#[tokio::test]
 async fn cross_origin_star_admits_preflighted_refuses_simple() {
     let st = with_cors_origins(fresh_state(), "*");
 
@@ -417,4 +402,27 @@ async fn cross_origin_star_admits_preflighted_refuses_simple() {
         assert_refusal(&r, StatusCode::FORBIDDEN, "forbidden", &["evil.example"], what);
         assert!(r.2.contains("RESTACT_CORS_ALLOW_ORIGIN"), "{what}: detail must name the knob: {}", r.2);
     }
+}
+
+#[tokio::test]
+async fn host_guard_all_cases() {
+    host_guard_refuses_forged_host().await;
+    host_guard_admits_loopback_names_any_port().await;
+    host_guard_admits_request_without_host().await;
+    host_guard_exempts_health_probes().await;
+    host_guard_ip_literal_must_be_listed().await;
+    host_guard_checks_request_target_authority().await;
+    host_guard_rejects_malformed_host().await;
+    host_guard_refuses_trailing_dot().await;
+    host_guard_admits_listed_name().await;
+    host_guard_star_disables_check().await;
+}
+
+#[tokio::test]
+async fn cross_origin_guard_all_cases() {
+    cross_origin_refuses_cross_site_unsafe_requests().await;
+    cross_origin_admits_same_origin_and_non_browser().await;
+    cross_origin_ignores_safe_methods_off_mcp().await;
+    cross_origin_admits_listed_cors_origin().await;
+    cross_origin_star_admits_preflighted_refuses_simple().await;
 }

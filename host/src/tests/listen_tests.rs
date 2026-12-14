@@ -34,7 +34,6 @@ const REAL_BOUND: Duration = Duration::from_secs(10);
 
 // ---------------------------------------------------------------- pure cells
 
-#[test]
 fn p1_max_connections_parse() {
     const VAR: &str = "RESTACT_MAX_CONNECTIONS";
     assert_eq!(parse_max_connections(None), Ok(Some(1024)));
@@ -56,7 +55,6 @@ fn p1_max_connections_parse() {
     }
 }
 
-#[test]
 fn p2_deadline_parse_for_both_variables() {
     for (key, default_ms) in [(HEADER_VAR, 75_000u64), (SEND_VAR, 60_000u64)] {
         assert_eq!(parse_deadline_ms(key, None, default_ms), Ok(Some(Duration::from_millis(default_ms))));
@@ -73,7 +71,6 @@ fn p2_deadline_parse_for_both_variables() {
     }
 }
 
-#[test]
 fn p3_nofile_plan() {
     // The raise passes the hard limit back exactly as read.
     let p = nofile_plan(Some(1024), Some(524_288), 1024, 1024);
@@ -106,7 +103,6 @@ fn p3_nofile_plan() {
     assert!(p.effective_cap <= huge);
 }
 
-#[test]
 fn p3_headroom() {
     assert_eq!(headroom(false, 256, false).0, 1024, "in-process");
     assert_eq!(headroom(true, 256, false).0, 1024 + 4 * 256, "process isolation adds 4 fds per wasm permit");
@@ -118,6 +114,13 @@ fn p3_headroom() {
 }
 
 #[test]
+fn scenario_group_01_p1_max_connections_parse() {
+    p1_max_connections_parse();
+    p2_deadline_parse_for_both_variables();
+    p3_nofile_plan();
+    p3_headroom();
+}
+
 fn p4_cap_below_limits_warning() {
     let w = cap_below_limits_warning(100, 256, 0).expect("cap 100 under inflight 256");
     assert!(w.contains("RESTACT_MAX_CONNECTIONS"), "{w}");
@@ -128,7 +131,6 @@ fn p4_cap_below_limits_warning() {
     assert_eq!(cap_below_limits_warning(300, 0, 256), None);
 }
 
-#[test]
 fn p5_refusal_log_is_throttled() {
     let log = RefusalLog::default();
     assert_eq!(log.note(0), Some(1), "the first refusal logs at once");
@@ -139,7 +141,6 @@ fn p5_refusal_log_is_throttled() {
     assert_eq!(log.note(11), None);
 }
 
-#[tokio::test]
 async fn p6_send_stall_guard_forwards_vectored_writes() {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let c = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
@@ -147,7 +148,6 @@ async fn p6_send_stall_guard_forwards_vectored_writes() {
     assert!(AsyncWrite::is_write_vectored(&guard), "without it hyper flattens every response body into its buffer");
 }
 
-#[test]
 fn p7_head_envelope_stays_within_seven_eighths_of_the_limit() {
     // hyper 1.12 proto/h1/role.rs:34 (MAX_URI_LEN = u16::MAX - 1); the wire check is the
     // hyper-cap cell. 20 = a 7-byte method, two spaces, `HTTP/1.1`, CRLF. 36 KiB is the largest
@@ -163,7 +163,6 @@ fn p7_head_envelope_stays_within_seven_eighths_of_the_limit() {
     };
 }
 
-#[test]
 fn p8_probe_bind_parse() {
     const VAR: &str = "RESTACT_PROBE_BIND";
     let main = "0.0.0.0:8080";
@@ -185,6 +184,14 @@ fn p8_probe_bind_parse() {
         let e = parse_probe_bind(Some("127.0.0.1:8080"), main).expect_err("the probe port equals the main port");
         assert!(e.contains(VAR) && e.contains("RESTACT_BIND"), "names both variables: {e}");
     }
+}
+
+#[test]
+fn scenario_group_02_p4_cap_below_limits() {
+    p4_cap_below_limits_warning();
+    p5_refusal_log_is_throttled();
+    p7_head_envelope_stays_within_seven_eighths_of_the_limit();
+    p8_probe_bind_parse();
 }
 
 // ------------------------------------------------- send-stall guard on duplex (paused)
@@ -218,7 +225,6 @@ fn spawn_pausing_reader(mut client_half: tokio::io::DuplexStream, pause: Duratio
     })
 }
 
-#[tokio::test(start_paused = true)]
 async fn l14d_a_client_that_reads_nothing_is_cut_at_the_send_deadline() {
     let (server_half, _client_half) = tokio::io::duplex(64 * 1024);
     let (r, took) = spawn_guarded_writer(server_half, Duration::from_secs(1)).await.unwrap();
@@ -227,7 +233,6 @@ async fn l14d_a_client_that_reads_nothing_is_cut_at_the_send_deadline() {
     assert!(took <= Duration::from_secs(2), "cut late, after {took:?}");
 }
 
-#[tokio::test(start_paused = true)]
 async fn l14e_a_pause_longer_than_the_deadline_is_a_stall_even_between_reads() {
     let (server_half, client_half) = tokio::io::duplex(64 * 1024);
     let reader = spawn_pausing_reader(client_half, Duration::from_secs(6));
@@ -236,7 +241,6 @@ async fn l14e_a_pause_longer_than_the_deadline_is_a_stall_even_between_reads() {
     reader.abort();
 }
 
-#[tokio::test(start_paused = true)]
 async fn l15d_a_reading_client_is_not_cut() {
     let (server_half, client_half) = tokio::io::duplex(64 * 1024);
     let reader = spawn_pausing_reader(client_half, Duration::from_secs(1));
@@ -245,13 +249,20 @@ async fn l15d_a_reading_client_is_not_cut() {
     assert_eq!(reader.await.unwrap(), BIG_LEN);
 }
 
-#[tokio::test(start_paused = true)]
 async fn l15e_each_read_is_progress_and_restarts_the_timer() {
     let (server_half, client_half) = tokio::io::duplex(64 * 1024);
     let reader = spawn_pausing_reader(client_half, Duration::from_secs(4));
     let (r, _) = spawn_guarded_writer(server_half, Duration::from_secs(5)).await.unwrap();
     r.expect("four seconds between reads is under the five second deadline");
     assert_eq!(reader.await.unwrap(), BIG_LEN);
+}
+
+#[tokio::test(start_paused = true)]
+async fn scenario_group_12_l14d_a_client_that() {
+    l14d_a_client_that_reads_nothing_is_cut_at_the_send_deadline().await;
+    l14e_a_pause_longer_than_the_deadline_is_a_stall_even_between_reads().await;
+    l15d_a_reading_client_is_not_cut().await;
+    l15e_each_read_is_progress_and_restarts_the_timer().await;
 }
 
 // ---------------------------------------------------------------- loop fixtures
@@ -512,7 +523,6 @@ fn default_limits() -> ConnLimits {
 
 // ---------------------------------------------------------------- loop cells
 
-#[tokio::test]
 async fn l1_the_cap_holds_and_the_overflow_gets_a_reset_with_no_bytes() {
     let srv = spawn_srv(limits(Some(2), None, None)).await;
     let _a = TcpStream::connect(srv.addr).await.unwrap();
@@ -525,7 +535,6 @@ async fn l1_the_cap_holds_and_the_overflow_gets_a_reset_with_no_bytes() {
     assert_eq!(srv.stats.open(), 2);
 }
 
-#[tokio::test]
 async fn l2_counted_connections_are_served() {
     let srv = spawn_srv(limits(Some(2), None, None)).await;
     let mut a = Conn::new(srv.addr).await;
@@ -536,7 +545,6 @@ async fn l2_counted_connections_are_served() {
     assert_eq!(body, b"ok");
 }
 
-#[tokio::test]
 async fn l3_a_closed_holder_frees_its_permit() {
     let srv = spawn_srv(limits(Some(2), None, None)).await;
     let a = TcpStream::connect(srv.addr).await.unwrap();
@@ -549,6 +557,13 @@ async fn l3_a_closed_holder_frees_its_permit() {
 }
 
 #[tokio::test]
+async fn scenario_group_04_p6_send_stall_guard() {
+    p6_send_stall_guard_forwards_vectored_writes().await;
+    l1_the_cap_holds_and_the_overflow_gets_a_reset_with_no_bytes().await;
+    l2_counted_connections_are_served().await;
+    l3_a_closed_holder_frees_its_permit().await;
+}
+
 async fn l4_the_permit_returns_on_every_path_and_never_twice() {
     let srv = spawn_srv(limits(Some(3), Some(Duration::from_secs(2)), Some(Duration::from_secs(2)))).await;
     let drained = |what: &'static str| {
@@ -591,7 +606,6 @@ async fn l4_the_permit_returns_on_every_path_and_never_twice() {
     poll_until("the fourth refused", REAL_BOUND, || srv.stats.refused() == 1).await;
 }
 
-#[tokio::test(start_paused = true)]
 async fn l5_a_zero_byte_connection_is_cut_at_the_header_deadline() {
     let srv = spawn_srv(limits(None, Some(Duration::from_secs(1)), None)).await;
     let mut c = TcpStream::connect(srv.addr).await.unwrap();
@@ -604,7 +618,6 @@ async fn l5_a_zero_byte_connection_is_cut_at_the_header_deadline() {
     assert!(matches!(c.read(&mut buf).await, Ok(0) | Err(_)));
 }
 
-#[tokio::test]
 async fn l6_a_slowloris_head_is_cut_without_a_response() {
     let srv = spawn_srv(limits(None, Some(Duration::from_secs(1)), None)).await;
     let (mut r, mut w) = TcpStream::connect(srv.addr).await.unwrap().into_split();
@@ -634,7 +647,6 @@ async fn l6_a_slowloris_head_is_cut_without_a_response() {
     drop(writer);
 }
 
-#[tokio::test]
 async fn l7_an_idle_keep_alive_connection_is_closed() {
     let srv = spawn_srv(limits(None, Some(Duration::from_secs(2)), None)).await;
     let mut c = Conn::new(srv.addr).await;
@@ -643,7 +655,6 @@ async fn l7_an_idle_keep_alive_connection_is_closed() {
     read_until_closed(&mut c.s, Duration::from_secs(20)).await;
 }
 
-#[tokio::test]
 async fn l8_a_slow_handler_is_not_cut_by_the_head_deadline() {
     let srv = spawn_srv(limits(None, Some(Duration::from_secs(2)), None)).await;
     let (head, body) = Conn::new(srv.addr).await.get("/sleep/5000").await;
@@ -652,6 +663,13 @@ async fn l8_a_slow_handler_is_not_cut_by_the_head_deadline() {
 }
 
 #[tokio::test]
+async fn scenario_group_05_l4_the_permit_returns() {
+    l4_the_permit_returns_on_every_path_and_never_twice().await;
+    l6_a_slowloris_head_is_cut_without_a_response().await;
+    l7_an_idle_keep_alive_connection_is_closed().await;
+    l8_a_slow_handler_is_not_cut_by_the_head_deadline().await;
+}
+
 async fn l9_a_streaming_response_is_not_cut_by_the_head_deadline() {
     let srv = spawn_srv(limits(None, Some(Duration::from_secs(2)), None)).await;
     let mut c = Conn::new(srv.addr).await;
@@ -663,7 +681,6 @@ async fn l9_a_streaming_response_is_not_cut_by_the_head_deadline() {
     assert_eq!(text.matches("chunk\n").count(), 10, "every chunk");
 }
 
-#[tokio::test]
 async fn l10_a_slow_body_is_not_cut_by_the_head_deadline() {
     let srv = spawn_srv(limits(None, Some(Duration::from_secs(2)), None)).await;
     let mut c = Conn::new(srv.addr).await;
@@ -677,7 +694,6 @@ async fn l10_a_slow_body_is_not_cut_by_the_head_deadline() {
     assert_eq!(body, vec![b'b'; 100]);
 }
 
-#[tokio::test]
 async fn l11_the_head_limit() {
     let srv = spawn_srv(default_limits()).await;
     let served = pad_head_response(srv.addr, 15).await;
@@ -691,7 +707,6 @@ async fn l11_the_head_limit() {
     );
 }
 
-#[tokio::test]
 async fn l12_an_h2_preface_is_refused_by_the_http1_connection() {
     let srv = spawn_srv(default_limits()).await;
     let mut c = TcpStream::connect(srv.addr).await.unwrap();
@@ -701,6 +716,13 @@ async fn l12_an_h2_preface_is_refused_by_the_http1_connection() {
 }
 
 #[tokio::test]
+async fn scenario_group_06_l9_a_streaming_response() {
+    l9_a_streaming_response_is_not_cut_by_the_head_deadline().await;
+    l10_a_slow_body_is_not_cut_by_the_head_deadline().await;
+    l11_the_head_limit().await;
+    l12_an_h2_preface_is_refused_by_the_http1_connection().await;
+}
+
 async fn l13_connect_info_carries_the_peer_address() {
     let srv = spawn_srv(default_limits()).await;
     let mut c = Conn::new(srv.addr).await;
@@ -709,7 +731,6 @@ async fn l13_connect_info_carries_the_peer_address() {
     assert_eq!(String::from_utf8_lossy(&body), local);
 }
 
-#[tokio::test(start_paused = true)]
 async fn l14_a_stalled_socket_is_cut_at_the_send_deadline() {
     let srv = spawn_srv(limits(None, None, Some(Duration::from_secs(1)))).await;
     let mut c = small_rcvbuf_client(srv.addr);
@@ -744,7 +765,6 @@ fn burst_bytes() -> usize {
     wmem_max.max(4 << 20)
 }
 
-#[tokio::test]
 async fn l15r_a_client_that_keeps_reading_is_not_cut() {
     let srv = spawn_srv(limits(None, None, Some(Duration::from_secs(10)))).await;
     let mut c = TcpStream::connect(srv.addr).await.unwrap();
@@ -767,7 +787,6 @@ async fn l15r_a_client_that_keeps_reading_is_not_cut() {
     assert!(total >= BIG_LEN, "all 32 MiB arrive, got {total}");
 }
 
-#[tokio::test]
 async fn l16_graceful_shutdown_delivers_the_in_flight_response() {
     let mut srv = spawn_srv(default_limits()).await;
     let mut a = Conn::new(srv.addr).await;
@@ -789,7 +808,6 @@ async fn l16_graceful_shutdown_delivers_the_in_flight_response() {
     assert!(srv.stats.finished());
 }
 
-#[tokio::test(start_paused = true)]
 async fn l17_off_means_no_timer_of_any_kind() {
     let header = parse_deadline_ms(HEADER_VAR, Some("off"), DEFAULT_HEADER_READ_TIMEOUT_MS).unwrap();
     let send = parse_deadline_ms(SEND_VAR, Some("off"), 60_000).unwrap();
@@ -813,7 +831,13 @@ async fn l17_off_means_no_timer_of_any_kind() {
     assert_eq!(srv.stats.open(), 3, "a default deadline survived `off`");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
+async fn scenario_group_13_l5_a_zero_byte() {
+    l5_a_zero_byte_connection_is_cut_at_the_header_deadline().await;
+    l14_a_stalled_socket_is_cut_at_the_send_deadline().await;
+    l17_off_means_no_timer_of_any_kind().await;
+}
+
 async fn l18_pipelined_requests_are_answered_in_order() {
     let srv = spawn_srv(default_limits()).await;
     let mut c = Conn::new(srv.addr).await;
@@ -827,6 +851,13 @@ async fn l18_pipelined_requests_are_answered_in_order() {
 }
 
 #[tokio::test]
+async fn scenario_group_07_l13_connect_info_carries() {
+    l13_connect_info_carries_the_peer_address().await;
+    l15r_a_client_that_keeps_reading_is_not_cut().await;
+    l16_graceful_shutdown_delivers_the_in_flight_response().await;
+    l18_pipelined_requests_are_answered_in_order().await;
+}
+
 async fn l19_an_upgrade_request_is_answered_as_a_plain_request() {
     let srv = spawn_srv(default_limits()).await;
     let mut c = Conn::new(srv.addr).await;
@@ -835,7 +866,6 @@ async fn l19_an_upgrade_request_is_answered_as_a_plain_request() {
     assert!(c.get("/ok").await.0.starts_with("HTTP/1.1 200"), "the connection serves a second request");
 }
 
-#[tokio::test]
 async fn l20_http10_keep_alive_is_honoured() {
     let srv = spawn_srv(default_limits()).await;
     let mut c = Conn::new(srv.addr).await;
@@ -848,7 +878,6 @@ async fn l20_http10_keep_alive_is_honoured() {
     assert!(c.response().await.0.contains(" 200"), "a second request on the same connection");
 }
 
-#[tokio::test]
 async fn l21_expect_100_continue_is_honoured() {
     let srv = spawn_srv(default_limits()).await;
     let mut c = Conn::new(srv.addr).await;
@@ -923,7 +952,6 @@ async fn spawn_two(main: Side, probe: Side) -> Two {
     Two { main_addr, probe_addr, main_hooks, probe_hooks, main_stats, probe_stats, signal, on_stop_calls, handle }
 }
 
-#[tokio::test]
 async fn l23_the_probe_loop_finishing_first_does_not_end_the_main_drain() {
     let mut t = spawn_two(Side::Real, Side::Real).await;
     let mut held = Conn::new(t.main_addr).await;
@@ -945,6 +973,13 @@ async fn l23_the_probe_loop_finishing_first_does_not_end_the_main_drain() {
 }
 
 #[tokio::test]
+async fn scenario_group_08_l19_an_upgrade_request() {
+    l19_an_upgrade_request_is_answered_as_a_plain_request().await;
+    l20_http10_keep_alive_is_honoured().await;
+    l21_expect_100_continue_is_honoured().await;
+    l23_the_probe_loop_finishing_first_does_not_end_the_main_drain().await;
+}
+
 async fn l23b_the_main_loop_finishing_first_does_not_end_the_probe_drain() {
     let mut t = spawn_two(Side::Real, Side::Real).await;
     let mut held = Conn::new(t.probe_addr).await;
@@ -965,7 +1000,6 @@ async fn l23b_the_main_loop_finishing_first_does_not_end_the_probe_drain() {
     assert_eq!(t.on_stop_calls.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
 async fn l25_a_probe_loop_that_ends_early_takes_the_normal_shutdown_path() {
     let (fault_tx, fault_rx) = tokio::sync::oneshot::channel();
     let mut t = spawn_two(Side::Real, Side::Fault(fault_rx)).await;
@@ -986,7 +1020,6 @@ async fn l25_a_probe_loop_that_ends_early_takes_the_normal_shutdown_path() {
     assert_eq!(ended.faulted, Some("probe"), "a later signal must not overwrite the fault");
 }
 
-#[tokio::test]
 async fn l25_a_main_loop_that_ends_early_takes_the_normal_shutdown_path() {
     let (fault_tx, fault_rx) = tokio::sync::oneshot::channel();
     let mut t = spawn_two(Side::Fault(fault_rx), Side::Real).await;
@@ -1006,6 +1039,13 @@ async fn l25_a_main_loop_that_ends_early_takes_the_normal_shutdown_path() {
     assert_eq!(body.len(), 64);
     let ended = timeout(REAL_BOUND, &mut t.handle).await.expect("returns after the drain").unwrap();
     assert_eq!(ended.faulted, Some("main"));
+}
+
+#[tokio::test]
+async fn scenario_group_09_l23b_the_main_loop() {
+    l23b_the_main_loop_finishing_first_does_not_end_the_probe_drain().await;
+    l25_a_probe_loop_that_ends_early_takes_the_normal_shutdown_path().await;
+    l25_a_main_loop_that_ends_early_takes_the_normal_shutdown_path().await;
 }
 
 /// ADR-0169: the boot read-back expects the kernel's doubled value on Linux and warns, naming the sysctl,
@@ -1037,7 +1077,6 @@ fn share_limits(global: Option<usize>, per_source: usize) -> ConnLimits {
     ConnLimits { max_per_source: Some(per_source), ..limits(global, None, None) }
 }
 
-#[test]
 fn s1_per_source_parse() {
     assert_eq!(parse_max_connections_per_source(None, Some(1024)), Ok(None));
     for off in ["off", "0", "000", " 0 ", " off "] {
@@ -1056,7 +1095,6 @@ fn s1_per_source_parse() {
     assert!(e.contains(SOURCE_VAR) && e.contains("RESTACT_MAX_CONNECTIONS") && e.ends_with("refusing to start"), "{e}");
 }
 
-#[test]
 fn s2_source_key_groups_addresses() {
     let k = |s: &str| source_key(s.parse().unwrap());
     assert_ne!(k("10.0.0.1"), k("10.0.0.2"));
@@ -1069,7 +1107,6 @@ fn s2_source_key_groups_addresses() {
     assert_ne!(k("::1"), k("127.0.0.1"));
 }
 
-#[test]
 fn s9_share_entries_are_removed_when_the_last_connection_drops() {
     let map = ShareMap::default();
     let (a, b) = (source_key("10.0.0.1".parse().unwrap()), source_key("10.0.0.2".parse().unwrap()));
@@ -1086,11 +1123,18 @@ fn s9_share_entries_are_removed_when_the_last_connection_drops() {
     assert_eq!(ShareGuard::entries(&map), 0, "the map holds no more entries than open connections");
 }
 
-#[test]
 fn s9_a_zero_share_leaves_no_entry() {
     let map = ShareMap::default();
     assert!(ShareGuard::try_take(&map, source_key("10.0.0.1".parse().unwrap()), 0).is_none());
     assert_eq!(ShareGuard::entries(&map), 0);
+}
+
+#[test]
+fn scenario_group_03_s1_per_source_parse() {
+    s1_per_source_parse();
+    s2_source_key_groups_addresses();
+    s9_share_entries_are_removed_when_the_last_connection_drops();
+    s9_a_zero_share_leaves_no_entry();
 }
 
 /// A client socket bound to `from` before it connects, or None when the address cannot be bound here.
@@ -1106,7 +1150,6 @@ async fn served(c: &mut Conn) {
     assert_eq!(body, b"ok");
 }
 
-#[tokio::test]
 async fn s3_a_source_over_its_share_is_reset_with_no_bytes() {
     let srv = spawn_srv(share_limits(Some(16), 3)).await;
     let mut held = Vec::new();
@@ -1124,7 +1167,6 @@ async fn s3_a_source_over_its_share_is_reset_with_no_bytes() {
     served(&mut held[0]).await;
 }
 
-#[tokio::test]
 async fn s4_closing_a_connection_frees_the_source_a_slot() {
     let srv = spawn_srv(share_limits(Some(16), 2)).await;
     let a = TcpStream::connect(srv.addr).await.unwrap();
@@ -1137,7 +1179,6 @@ async fn s4_closing_a_connection_frees_the_source_a_slot() {
     served(&mut Conn::new(srv.addr).await).await;
 }
 
-#[tokio::test]
 async fn s5_another_source_is_served_while_the_first_is_at_its_share() {
     let srv = spawn_srv(share_limits(Some(16), 2)).await;
     let _a = TcpStream::connect(srv.addr).await.unwrap();
@@ -1154,6 +1195,12 @@ async fn s5_another_source_is_served_while_the_first_is_at_its_share() {
 }
 
 #[tokio::test]
+async fn scenario_group_10_s3_a_source_over() {
+    s3_a_source_over_its_share_is_reset_with_no_bytes().await;
+    s4_closing_a_connection_frees_the_source_a_slot().await;
+    s5_another_source_is_served_while_the_first_is_at_its_share().await;
+}
+
 async fn s6_a_refused_source_holds_no_global_slot() {
     // Global cap 4, share 2: after repeated refusals of A, B can still fill the other two slots.
     let srv = spawn_srv(share_limits(Some(4), 2)).await;
@@ -1176,7 +1223,6 @@ async fn s6_a_refused_source_holds_no_global_slot() {
     assert_eq!(srv.stats.refused(), 4, "B was never refused");
 }
 
-#[tokio::test]
 async fn s7_the_share_is_checked_before_the_global_permit() {
     // Global cap 2 is full of A's two connections; A's third is over its share, so the per-source
     // line is the one logged and the global-cap line is not.
@@ -1201,7 +1247,6 @@ async fn s7_the_share_is_checked_before_the_global_permit() {
     );
 }
 
-#[tokio::test]
 async fn s8_the_share_warning_names_the_variable_and_never_the_peer() {
     crate::telemetry::test_capture::keep_callsite_registry_in_many_mode();
     let layer = crate::telemetry::test_capture::CaptureLayer::new();
@@ -1229,4 +1274,11 @@ async fn s8_the_share_warning_names_the_variable_and_never_the_peer() {
     assert!(lines[0].contains(SOURCE_VAR) && lines[0].contains('1'), "{lines:?}");
     let all = ev.iter().flat_map(|e| e.fields.values().cloned()).collect::<Vec<_>>().join(" ");
     assert!(!all.contains("127.0.0.1") && !all.contains(&peer.port().to_string()), "the line names no source: {all}");
+}
+
+#[tokio::test]
+async fn scenario_group_11_s6_a_refused_source() {
+    s6_a_refused_source_holds_no_global_slot().await;
+    s7_the_share_is_checked_before_the_global_permit().await;
+    s8_the_share_warning_names_the_variable_and_never_the_peer().await;
 }

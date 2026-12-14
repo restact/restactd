@@ -9,6 +9,8 @@
 //! doc comment as a **regression pin**; every other test fails on `main` at the
 //! give-away step, which succeeds there.
 
+#![allow(clippy::doc_lazy_continuation)]
+
 use std::path::PathBuf;
 use crate::store::AttrsExt;
 use std::sync::Arc;
@@ -152,7 +154,6 @@ const NOOP_JS: &str = r#"function invoke(i){ return "ok"; }"#;
 // ---- object plane -----------------------------------------------------------
 
 /// 1. The owner cannot give the object away.
-#[tokio::test]
 async fn own_object_owner_cannot_give_away() {
     for be in backends() {
         let st = state_on(be.store.clone());
@@ -166,7 +167,6 @@ async fn own_object_owner_cannot_give_away() {
 }
 
 /// 2. A refused give-away changes nothing else in the same write.
-#[tokio::test]
 async fn own_object_refused_give_away_changes_nothing() {
     for be in backends() {
         let st = state_on(be.store.clone());
@@ -181,7 +181,6 @@ async fn own_object_refused_give_away_changes_nothing() {
 
 /// 3. Restating the current owner is a no-op. Regression pin: green on `main`
 /// (ADR-0111 D1 keeps it).
-#[tokio::test]
 async fn own_object_restating_current_owner_is_a_noop() {
     for be in backends() {
         let st = state_on(be.store.clone());
@@ -201,7 +200,6 @@ async fn own_object_restating_current_owner_is_a_noop() {
 
 /// 4. A non-owner write-manager is refused whatever value it sends. Regression
 /// pin: green on `main`.
-#[tokio::test]
 async fn own_object_non_owner_refused_whatever_value() {
     for be in backends() {
         let st = state_on(be.store.clone());
@@ -215,9 +213,16 @@ async fn own_object_non_owner_refused_whatever_value() {
     }
 }
 
+#[tokio::test]
+async fn scenario_group_01_own_object_owner_cannot() {
+    own_object_owner_cannot_give_away().await;
+    own_object_refused_give_away_changes_nothing().await;
+    own_object_restating_current_owner_is_a_noop().await;
+    own_object_non_owner_refused_whatever_value().await;
+}
+
 /// 5. An empty or non-string `$owner` is `400 invalid-input`. Regression pin:
 /// green on `main`.
-#[tokio::test]
 async fn own_object_empty_or_non_string_owner_is_400() {
     for be in backends() {
         let st = state_on(be.store.clone());
@@ -233,7 +238,6 @@ async fn own_object_empty_or_non_string_owner_is_400() {
 
 /// 6. An authenticated creating write that carries `$owner` is `403` and creates
 /// nothing. Regression pin: green on `main`.
-#[tokio::test]
 async fn own_object_authenticated_create_with_owner_is_403() {
     for be in backends() {
         let st = state_on(be.store.clone());
@@ -247,7 +251,6 @@ async fn own_object_authenticated_create_with_owner_is_403() {
 
 /// 7. On an anonymous-open host a creating write may restate `anonymous` but can
 /// no longer assign a real subject. Red on `main`: the first write is `204`.
-#[tokio::test]
 async fn own_object_anonymous_create_cannot_assign_owner() {
     for be in backends() {
         let st = anon_state_on(be.store.clone());
@@ -262,7 +265,6 @@ async fn own_object_anonymous_create_cannot_assign_owner() {
 
 /// 8. A `client:` subject is refused as an object owner (#254 sequence 3, object
 /// half).
-#[tokio::test]
 async fn own_object_client_subject_refused() {
     for be in backends() {
         let st = state_on(be.store.clone());
@@ -274,10 +276,17 @@ async fn own_object_client_subject_refused() {
     }
 }
 
+#[tokio::test]
+async fn scenario_group_02_own_object_empty_or() {
+    own_object_empty_or_non_string_owner_is_400().await;
+    own_object_authenticated_create_with_owner_is_403().await;
+    own_object_anonymous_create_cannot_assign_owner().await;
+    own_object_client_subject_refused().await;
+}
+
 // ---- verb plane -------------------------------------------------------------
 
 /// 9. A policy body naming a different owner is `403` and applies nothing.
-#[tokio::test]
 async fn own_verb_policy_owner_differs_is_403_and_nothing_applies() {
     if !have_runner() {
         return;
@@ -306,7 +315,6 @@ async fn own_verb_policy_owner_differs_is_403_and_nothing_applies() {
 /// 10. A policy body restating the current owner is a no-op for the owner member
 /// and the rest of the body applies; GET-then-PUT round-trips. Regression pin:
 /// green on `main`.
-#[tokio::test]
 async fn own_verb_policy_owner_equal_is_noop() {
     if !have_runner() {
         return;
@@ -336,7 +344,6 @@ async fn own_verb_policy_owner_equal_is_noop() {
 
 /// 11. A present-but-non-string `owner` is `400 invalid-input` and the policy is
 /// unchanged. Red on `main`: it is silently ignored (`204`).
-#[tokio::test]
 async fn own_verb_policy_owner_non_string_is_400() {
     if !have_runner() {
         return;
@@ -368,7 +375,6 @@ async fn own_verb_policy_owner_non_string_is_400() {
 }
 
 /// 12. The owner comparison is exact: no trimming, no case folding.
-#[tokio::test]
 async fn own_verb_policy_owner_compare_is_exact() {
     if !have_runner() {
         return;
@@ -385,8 +391,15 @@ async fn own_verb_policy_owner_compare_is_exact() {
     }
 }
 
-/// 13. A `client:` subject is refused as a verb owner (#254 sequence 3, verb half).
 #[tokio::test]
+async fn scenario_group_03_own_verb_policy_owner() {
+    own_verb_policy_owner_differs_is_403_and_nothing_applies().await;
+    own_verb_policy_owner_equal_is_noop().await;
+    own_verb_policy_owner_non_string_is_400().await;
+    own_verb_policy_owner_compare_is_exact().await;
+}
+
+/// 13. A `client:` subject is refused as a verb owner (#254 sequence 3, verb half).
 async fn own_verb_client_subject_refused() {
     if !have_runner() {
         return;
@@ -405,7 +418,6 @@ async fn own_verb_client_subject_refused() {
 
 /// 14. Variant A: Bob's `runs_as=owner` verb cannot be given to Alice, and a
 /// third party's invoke still runs as Bob.
-#[tokio::test]
 async fn own_254_variant_a_runs_as_owner_give_away_refused() {
     if !have_runner() {
         return;
@@ -431,7 +443,6 @@ async fn own_254_variant_a_runs_as_owner_give_away_refused() {
 }
 
 /// 15. Variant B: Bob's lifecycle hook cannot be given to Alice.
-#[tokio::test]
 async fn own_254_variant_b_hook_give_away_refused() {
     if !have_runner() {
         return;
@@ -456,11 +467,17 @@ async fn own_254_variant_b_hook_give_away_refused() {
     }
 }
 
+#[tokio::test]
+async fn scenario_group_04_own_verb_client_subject() {
+    own_verb_client_subject_refused().await;
+    own_254_variant_a_runs_as_owner_give_away_refused().await;
+    own_254_variant_b_hook_give_away_refused().await;
+}
+
 /// 16. The stamp-free core of P2: a `runs_as=owner` verb cannot change hands in
 /// either direction, while an unchanged re-save by each owner is `204` and each
 /// verb still runs as its deployer. (The delegated sequence is pinned in the delegation
 /// tests, ADR-0111 D8 item 1.)
-#[tokio::test]
 async fn own_p2_core_owned_runs_as_verb_cannot_change_hands() {
     if !have_runner() {
         return;
@@ -539,7 +556,6 @@ async fn invoke_as(st: &Arc<AppState>, route: &str, tok: &str) -> (StatusCode, S
 /// 17. An object CREATED by a verb's bound `obj.set` records the caller as owner, the
 /// same principal a foreign `set-at` records for the same frame. Red on `main`: the bound
 /// create stores no `$owner`.
-#[tokio::test]
 async fn f1_bound_set_create_records_the_caller_as_owner() {
     if !have_runner() {
         return;
@@ -572,7 +588,6 @@ async fn f1_bound_set_create_records_the_caller_as_owner() {
 /// 18. Under `runs_as=owner` the frame's principal is the deployer, so both a bound create
 /// and a foreign `set-at` record the DEPLOYER, never the invoker. Red on `main`: the bound
 /// create records nobody.
-#[tokio::test]
 async fn f1_bound_set_create_under_runs_as_owner_records_the_deployer() {
     if !have_runner() {
         return;
@@ -600,10 +615,16 @@ async fn f1_bound_set_create_under_runs_as_owner_records_the_deployer() {
     }
 }
 
+#[tokio::test]
+async fn scenario_group_05_own_p2_core_owned() {
+    own_p2_core_owned_runs_as_verb_cannot_change_hands().await;
+    f1_bound_set_create_records_the_caller_as_owner().await;
+    f1_bound_set_create_under_runs_as_owner_records_the_deployer().await;
+}
+
 /// 19. A plain `PUT` to an EXISTING ownerless object never records the writer as owner
 /// (the review's `rv_ownerless_object_claimed_by_plain_write`), and a later invoke of the
 /// object's own verb by another principal still works. Red on `main`: Carol becomes owner.
-#[tokio::test]
 async fn f1_plain_put_on_existing_ownerless_object_never_records_an_owner() {
     if !have_runner() {
         return;
@@ -634,7 +655,6 @@ async fn f1_plain_put_on_existing_ownerless_object_never_records_an_owner() {
 /// 20. A verb's foreign `set-at` onto an EXISTING ownerless object never records the verb's
 /// principal (the review's `rv_ownerless_object_claimed_by_verb_set_at`); neither does a
 /// bound `obj.set` onto one. Red on `main`: the foreign write stamps Carol.
-#[tokio::test]
 async fn f1_verb_writes_on_existing_ownerless_object_never_record_an_owner() {
     if !have_runner() {
         return;
@@ -670,7 +690,6 @@ async fn f1_verb_writes_on_existing_ownerless_object_never_record_an_owner() {
 /// owns it); Carol can neither seize it with a plain `PUT` nor with her own verb's `set-at`;
 /// and Bob can still invoke Alice's verb afterwards. Red on `main`: Carol's writes succeed
 /// and the object ends up Carol's.
-#[tokio::test]
 async fn f1_review_seize_sequence_fails_on_a_verb_created_object() {
     if !have_runner() {
         return;
@@ -703,6 +722,13 @@ async fn f1_review_seize_sequence_fails_on_a_verb_created_object() {
     }
 }
 
+#[tokio::test]
+async fn scenario_group_06_f1_plain_put_on() {
+    f1_plain_put_on_existing_ownerless_object_never_records_an_owner().await;
+    f1_verb_writes_on_existing_ownerless_object_never_record_an_owner().await;
+    f1_review_seize_sequence_fails_on_a_verb_created_object().await;
+}
+
 // ---- F1 part 2: an ownerless object's `$policy` is owner-only, owner = anonymous ------
 //
 // ADR-0111: an unowned object "is owned by the anonymous identity". `check_object_write`
@@ -713,7 +739,6 @@ async fn f1_review_seize_sequence_fails_on_a_verb_created_object() {
 
 /// 22. A non-anonymous caller's `$policy` write on an EXISTING ownerless object is refused
 /// with 403 and nothing changes. Red before the fix: the write lands.
-#[tokio::test]
 async fn f1_policy_write_on_ownerless_object_is_refused_for_a_named_caller() {
     for be in backends() {
         let st = state_on(be.store.clone());
@@ -743,7 +768,6 @@ async fn f1_policy_write_on_ownerless_object_is_refused_for_a_named_caller() {
 
 /// 23. On an anonymous-open host the caller IS the anonymous identity, which owns an
 /// ownerless object, so its `$policy` write is admitted.
-#[tokio::test]
 async fn f1_policy_write_on_ownerless_object_is_admitted_for_the_anonymous_caller() {
     for be in backends() {
         let st = anon_state_on(be.store.clone());
@@ -758,7 +782,6 @@ async fn f1_policy_write_on_ownerless_object_is_admitted_for_the_anonymous_calle
 /// 24. A BINARY `PUT` by a named caller on an EXISTING ownerless object lands the blob and
 /// records no owner (the review's I2; restact#254 F1). Red when the
 /// blob path stamps the caller on an existing ownerless object.
-#[tokio::test]
 async fn f1_blob_put_on_existing_ownerless_object_never_records_an_owner() {
     for be in backends() {
         let st = state_on(be.store.clone());
@@ -779,6 +802,13 @@ async fn f1_blob_put_on_existing_ownerless_object_never_records_an_owner() {
     }
 }
 
+#[tokio::test]
+async fn scenario_group_07_f1_policy_write_on() {
+    f1_policy_write_on_ownerless_object_is_refused_for_a_named_caller().await;
+    f1_policy_write_on_ownerless_object_is_admitted_for_the_anonymous_caller().await;
+    f1_blob_put_on_existing_ownerless_object_never_records_an_owner().await;
+}
+
 /// 25. M6 (restact#254 F1 review, flipped by restact#276): a bearer whose `sub` is literally
 /// "anonymous" used to verify, and the `$policy` owner-equality check then let it
 /// re-policy an ownerless object (an absent owner resolves to the subject "anonymous",
@@ -786,7 +816,6 @@ async fn f1_blob_put_on_existing_ownerless_object_never_records_an_owner() {
 /// The subject is now RESERVED: such a credential is refused `401` at authentication, so the
 /// `$policy` write never reaches the object, which is unchanged. Control: another subject's
 /// bearer authenticates (and is refused by the object's policy as a non-owner).
-#[tokio::test]
 async fn f1_m6_bearer_with_sub_anonymous_is_refused() {
     for be in backends() {
         let st = state_on(be.store.clone());
@@ -851,7 +880,6 @@ async fn assert_dollar_declarations_inert(st: &Arc<AppState>, tag: &str) {
 /// Legacy records carrying `$policy` / `$sys` declarations, seeded in the store (mem and fs;
 /// postgres when `RESTACT_DATABASE_URL` is set), are inert after `reload_route` AND after a
 /// fresh executor loads the registry from the store.
-#[tokio::test]
 async fn i1_legacy_dollar_name_declarations_never_govern_data_writes() {
     if !have_runner() {
         return;
@@ -982,7 +1010,6 @@ fn k_of(st: &Arc<AppState>, path: &str) -> Option<String> {
 
 /// Data plane: bob's `PUT` of a data member onto the ownerless `ws/x` is refused and the
 /// object is unchanged; alice's identical write is admitted (control).
-#[tokio::test]
 async fn s375_data_plane_write_to_ownerless_object_honours_the_anchors_write_policy() {
     for be in backends() {
         let n = be.name;
@@ -1000,9 +1027,15 @@ async fn s375_data_plane_write_to_ownerless_object_honours_the_anchors_write_pol
     }
 }
 
+#[tokio::test]
+async fn scenario_group_08_f1_m6_bearer_with() {
+    f1_m6_bearer_with_sub_anonymous_is_refused().await;
+    i1_legacy_dollar_name_declarations_never_govern_data_writes().await;
+    s375_data_plane_write_to_ownerless_object_honours_the_anchors_write_policy().await;
+}
+
 /// Verb plane: bob's verb writes `ws/x` through a foreign `set-at` and through a bound
 /// `set`; both are refused and the object is unchanged. Alice's verbs are the control.
-#[tokio::test]
 async fn s375_verb_write_to_ownerless_object_honours_the_anchors_write_policy() {
     if !have_runner() {
         return;
@@ -1097,7 +1130,6 @@ fn is_forbidden(s: StatusCode, b: &str) -> bool {
 /// The bound path, undeclared and declared members: bob is refused with exactly `403
 /// forbidden` (no "forbidden: forbidden:" doubling, no "create"), alice's own bound write
 /// lands and claims nothing. Every backend, both consistency modes.
-#[tokio::test]
 async fn s375_bound_set_refusal_is_exact_and_the_allowed_caller_lands() {
     if !have_runner() {
         return;
@@ -1135,7 +1167,6 @@ async fn s375_bound_set_refusal_is_exact_and_the_allowed_caller_lands() {
 
 /// The anchor's `owner` matcher is the ANCHOR's owner: with `write:["owner"]` on an anchor
 /// alice owns, alice may write an ownerless descendant and bob may not.
-#[tokio::test]
 async fn s375_owner_matcher_means_the_anchors_owner() {
     if !have_runner() {
         return;
@@ -1155,9 +1186,15 @@ async fn s375_owner_matcher_means_the_anchors_owner() {
     }
 }
 
+#[tokio::test]
+async fn scenario_group_09_s375_verb_write_to() {
+    s375_verb_write_to_ownerless_object_honours_the_anchors_write_policy().await;
+    s375_bound_set_refusal_is_exact_and_the_allowed_caller_lands().await;
+    s375_owner_matcher_means_the_anchors_owner().await;
+}
+
 /// An anchor bob cannot even read: the data plane and the verb plane both answer 404 (a non-reader
 /// is told what a path with nothing stored would tell them); the object is unchanged either way.
-#[tokio::test]
 async fn s375_unreadable_anchor_refuses_the_bound_set_and_leaves_the_object_alone() {
     if !have_runner() {
         return;
@@ -1182,7 +1219,6 @@ async fn s375_unreadable_anchor_refuses_the_bound_set_and_leaves_the_object_alon
 
 /// RESTACT_GOVERNED_CREATION on, no anchor: the ownerless object is refused 403 on the data
 /// plane and the bound path alike. With it off, both admit.
-#[tokio::test]
 async fn s375_governed_creation_refuses_an_ownerless_write_with_no_anchor() {
     if !have_runner() {
         return;
@@ -1215,7 +1251,6 @@ async fn s375_governed_creation_refuses_an_ownerless_write_with_no_anchor() {
 /// RED on 758ce3b on every store and in both consistency modes: bob reads alice's
 /// `read:[owner]` value through a child he creates or owns. Section B's HTTP tests run
 /// the same flow on MemStore only; this one runs it on each backend.
-#[tokio::test]
 async fn s407_inherited_value_gated_at_the_holder_on_every_store() {
     if !have_runner() {
         return;
@@ -1269,4 +1304,11 @@ async fn s407_inherited_value_gated_at_the_holder_on_every_store() {
             assert!(!r.text.contains("S3CRET"), "[{tag}] owning the child unlocked the holder: {}", r.text);
         }
     }
+}
+
+#[tokio::test]
+async fn scenario_group_10_s375_unreadable_anchor_refuses() {
+    s375_unreadable_anchor_refuses_the_bound_set_and_leaves_the_object_alone().await;
+    s375_governed_creation_refuses_an_ownerless_write_with_no_anchor().await;
+    s407_inherited_value_gated_at_the_holder_on_every_store().await;
 }

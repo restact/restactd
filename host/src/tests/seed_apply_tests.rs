@@ -298,7 +298,6 @@ fn verb(route: &str, module: &str, optional: bool) -> Value {
 
 /// The spy sees a prepare and a commit made through the state's executor: the later cases rely on it, so a renamed
 /// method breaks here instead of turning them into vacuous passes.
-#[test]
 fn the_spy_sees_the_executor_calls_it_is_built_to_see() {
     let r = rig(ObjectBinding::Implicit);
     let wasm = wat_unique(900);
@@ -312,7 +311,6 @@ fn the_spy_sees_the_executor_calls_it_is_built_to_see() {
 
 // ------------------------------------------------------------------------------------------ read, hash, deploy
 
-#[test]
 fn the_bytes_deployed_and_written_are_the_bytes_the_plan_hashed() {
     let r = rig(ObjectBinding::Implicit);
     let wasm = wat_unique(901);
@@ -331,7 +329,6 @@ fn the_bytes_deployed_and_written_are_the_bytes_the_plan_hashed() {
     assert_eq!(o.get("k"), Some(&json!(1)));
 }
 
-#[test]
 fn a_module_changed_after_the_plan_is_refused_and_never_compiled() {
     let r = rig(ObjectBinding::Implicit);
     let d = bundle(vec![verb("chg/a:run", "a.wasm", false)], &[("a.wasm", &wat_unique(902))]);
@@ -343,7 +340,6 @@ fn a_module_changed_after_the_plan_is_refused_and_never_compiled() {
     assert!(r.probe.prepared_routes().is_empty(), "the changed bytes are not compiled");
 }
 
-#[test]
 fn an_optional_entry_changed_after_the_plan_warns_and_the_rest_apply() {
     let r = rig(ObjectBinding::Implicit);
     let d = bundle(
@@ -361,7 +357,6 @@ fn an_optional_entry_changed_after_the_plan_warns_and_the_rest_apply() {
     assert!(boot.iter().any(|l| l.contains("changed during seeding") && l.contains(&format!("entry {a} (chg2/a:run)"))), "{boot:?}");
 }
 
-#[test]
 fn a_text_file_changed_after_the_plan_writes_nothing_of_its_object() {
     let r = rig(ObjectBinding::Implicit);
     let d = bundle(vec![json!({ "object": "chg3/o", "members": { "k": 1 }, "text": { "body": "b.txt" } })], &[("b.txt", b"before")]);
@@ -372,7 +367,6 @@ fn a_text_file_changed_after_the_plan_writes_nothing_of_its_object() {
     assert!(r.st.exec.object_get("chg3/o", &Principal::anonymous()).is_none(), "neither the members nor the text were written");
 }
 
-#[test]
 fn a_reboot_redeploys_an_anonymous_owned_verb_with_the_new_bytes() {
     let r = rig(ObjectBinding::Implicit);
     let (first, second) = (wat_unique(907), wat_unique(908));
@@ -387,7 +381,6 @@ fn a_reboot_redeploys_an_anonymous_owned_verb_with_the_new_bytes() {
 
 // ------------------------------------------------------------------------------------------ ownership
 
-#[test]
 fn a_route_another_principal_owns_is_refused_before_anything_is_compiled() {
     let r = rig(ObjectBinding::Implicit);
     let theirs = wat_unique(909);
@@ -406,7 +399,6 @@ fn a_route_another_principal_owns_is_refused_before_anything_is_compiled() {
     assert!(boot.iter().any(|l| l.contains("held by another owner") && l.contains("fr/foreign:run")), "{boot:?}");
 }
 
-#[test]
 fn a_route_recorded_as_deployed_by_another_principal_is_refused_even_with_an_anonymous_policy_owner() {
     let r = rig(ObjectBinding::Implicit);
     let theirs = wat_unique(930);
@@ -429,7 +421,6 @@ fn native_at(exec: &WasmtimeExecutor, route: &str, allow: bool) {
     exec.register_native_verb(route, spec, handler);
 }
 
-#[test]
 fn a_verb_entry_at_a_natives_key_or_under_a_shadow_denying_one_is_refused_and_one_under_an_allowing_one_is_not() {
     // A coupled binding, which is where a deploy creates its anchor object.
     let r = rig_with(ObjectBinding::Strict, |e| {
@@ -454,7 +445,6 @@ fn a_verb_entry_at_a_natives_key_or_under_a_shadow_denying_one_is_refused_and_on
     assert!(!r.probe.prepared_routes().iter().any(|p| p.starts_with("nk/") && p.ends_with(":t")), "nothing compiled for a refused route");
 }
 
-#[test]
 fn a_required_verb_entry_at_a_natives_key_refuses_the_apply() {
     let r = rig_with(ObjectBinding::Implicit, |e| native_at(e, "nr/{id}:t", false));
     let d = bundle(vec![verb("nr/{id}:t", "a.wasm", false)], &[("a.wasm", &wat_unique(944))]);
@@ -462,7 +452,6 @@ fn a_required_verb_entry_at_a_natives_key_refuses_the_apply() {
     assert!(e.contains("nr/{id}:t") && e.contains("cannot be written"), "{e}");
 }
 
-#[test]
 fn an_owner_who_takes_the_route_between_prepare_and_commit_is_refused_by_the_recheck_under_the_lock() {
     let r = rig(ObjectBinding::Implicit);
     let theirs = wat_unique(932);
@@ -479,7 +468,6 @@ fn an_owner_who_takes_the_route_between_prepare_and_commit_is_refused_by_the_rec
     assert!(boot.iter().any(|l| l.contains("held by another owner") && l.contains("rc/raced:run")), "{boot:?}");
 }
 
-#[test]
 fn a_required_refusal_stops_the_apply_and_keeps_the_earlier_entries() {
     let r = rig(ObjectBinding::Implicit);
     deploy_as(&r, "stop/b:run", &wat_unique(912), Some("alice"));
@@ -493,7 +481,6 @@ fn a_required_refusal_stops_the_apply_and_keeps_the_earlier_entries() {
     assert!(!registered(&r, "stop/c:run"), "the entry after it never ran");
 }
 
-#[test]
 fn an_object_another_principal_owns_keeps_its_members_when_its_acl_refuses_anonymous() {
     let r = rig(ObjectBinding::Implicit);
     foreign_object(&r, "acl/o", &[("a", "1")]);
@@ -504,7 +491,6 @@ fn an_object_another_principal_owns_keeps_its_members_when_its_acl_refuses_anony
     assert_eq!(r.store.get_attrs("acl/o").unwrap().get("a"), Some(&Value::from("1")));
 }
 
-#[test]
 fn a_coupled_anchor_another_principal_owns_refuses_the_verb() {
     let r = rig(ObjectBinding::Strict);
     foreign_object(&r, "anch/things", &[]);
@@ -520,7 +506,6 @@ fn a_coupled_anchor_another_principal_owns_refuses_the_verb() {
 
 // ------------------------------------------------------------------------------------------ order
 
-#[test]
 fn a_coupled_verb_that_fails_to_prepare_leaves_no_anchor_behind() {
     let r = rig(ObjectBinding::Strict);
     let d = bundle(
@@ -537,7 +522,6 @@ fn a_coupled_verb_that_fails_to_prepare_leaves_no_anchor_behind() {
 
 /// The anchor is created outside the section (the section holds its lock and the write takes the same one), the
 /// compile runs with no section open, and the commit runs inside the section that holds the anchor.
-#[test]
 fn a_coupled_verb_compiles_outside_every_section_and_commits_inside_the_one_holding_its_anchor() {
     let r = rig(ObjectBinding::Strict);
     let d = bundle(vec![verb("bound/things:run", "v.wasm", false)], &[("v.wasm", &wat_unique(917))]);
@@ -549,7 +533,6 @@ fn a_coupled_verb_compiles_outside_every_section_and_commits_inside_the_one_hold
     assert!(r.probe.puts.lock().unwrap().iter().any(|(p, n)| p == "bound/things" && *n == 0), "the anchor is created outside the section");
 }
 
-#[test]
 fn an_uncoupled_verb_still_commits_inside_a_section_and_compiles_outside() {
     let r = rig(ObjectBinding::Implicit);
     let d = bundle(vec![verb("loose/v:run", "v.wasm", false)], &[("v.wasm", &wat_unique(918))]);
@@ -562,7 +545,6 @@ fn an_uncoupled_verb_still_commits_inside_a_section_and_compiles_outside() {
 
 // ------------------------------------------------------------------------------------------ log targets
 
-#[test]
 fn a_prepare_failure_logs_on_the_guest_target_and_every_other_failure_on_the_boot_target() {
     const MARKER: &str = "MARKER-9f3a-never-logged";
     let r = rig(ObjectBinding::Implicit);
@@ -591,7 +573,6 @@ fn a_prepare_failure_logs_on_the_guest_target_and_every_other_failure_on_the_boo
     }
 }
 
-#[test]
 fn a_required_prepare_failure_refuses_and_still_logs_on_the_guest_target() {
     let r = rig(ObjectBinding::Implicit);
     let d = bundle(vec![verb("lg2/bad:run", "bad.wasm", false)], &[("bad.wasm", b"this is not a component")]);
@@ -601,7 +582,6 @@ fn a_required_prepare_failure_refuses_and_still_logs_on_the_guest_target() {
     assert!(!registered(&r, "lg2/bad:run"));
 }
 
-#[test]
 fn an_absent_script_tier_is_a_boot_target_skip_for_an_optional_entry_and_a_refusal_for_a_required_one() {
     let r = rig(ObjectBinding::Implicit);
     let js: &[u8] = b"function invoke(i){return 'x';}";
@@ -631,7 +611,6 @@ fn plan_text(name: &str, size: usize) -> Result<(), String> {
     seed::plan(&WriteRules::for_tests(ObjectBinding::Implicit, None), &[d.path().to_path_buf()]).map(|_| ()).map_err(|e| e.to_string())
 }
 
-#[test]
 fn the_plans_text_size_check_counts_member_names_and_the_owner_stamp() {
     let max = crate::wasm_exec::MAX_OBJECT_BYTES;
     for name_len in [1usize, 100] {
@@ -645,7 +624,6 @@ fn the_plans_text_size_check_counts_member_names_and_the_owner_stamp() {
 
 /// The running total ends the loop at the file that crosses the cap, so a file after it is never read: a third text
 /// member whose file is absent would otherwise be the reported failure.
-#[test]
 fn the_plans_running_text_total_ends_the_read_before_a_later_missing_file() {
     let half = vec![b'x'; crate::wasm_exec::MAX_OBJECT_BYTES / 2 + 1];
     let d = bundle(
@@ -657,7 +635,6 @@ fn the_plans_running_text_total_ends_the_read_before_a_later_missing_file() {
     assert!(!e.contains("absent.txt"), "{e}");
 }
 
-#[test]
 fn the_plans_member_count_check_counts_the_owner_stamp() {
     let plan_members = |n: usize| {
         let members: Map<String, Value> = (0..n).map(|i| (format!("m{i}"), Value::from("1"))).collect();
@@ -667,4 +644,43 @@ fn the_plans_member_count_check_counts_the_owner_stamp() {
     plan_members(crate::wasm_exec::MAX_OBJECT_KEYS - 1).expect("1023 members and the owner stamp are 1024 keys");
     let e = plan_members(crate::wasm_exec::MAX_OBJECT_KEYS).expect_err("1024 members and the owner stamp are one key over");
     assert!(e.contains("1024") || e.contains("propert") || e.contains("limit"), "{e}");
+}
+
+#[test]
+fn seed_apply_hash_integrity_and_tamper_cases() {
+    the_spy_sees_the_executor_calls_it_is_built_to_see();
+    the_bytes_deployed_and_written_are_the_bytes_the_plan_hashed();
+    a_module_changed_after_the_plan_is_refused_and_never_compiled();
+    an_optional_entry_changed_after_the_plan_warns_and_the_rest_apply();
+    a_text_file_changed_after_the_plan_writes_nothing_of_its_object();
+    a_reboot_redeploys_an_anonymous_owned_verb_with_the_new_bytes();
+}
+
+#[test]
+fn seed_apply_ownership_and_native_shadow_cases() {
+    a_route_another_principal_owns_is_refused_before_anything_is_compiled();
+    a_route_recorded_as_deployed_by_another_principal_is_refused_even_with_an_anonymous_policy_owner();
+    a_verb_entry_at_a_natives_key_or_under_a_shadow_denying_one_is_refused_and_one_under_an_allowing_one_is_not();
+    a_required_verb_entry_at_a_natives_key_refuses_the_apply();
+    an_owner_who_takes_the_route_between_prepare_and_commit_is_refused_by_the_recheck_under_the_lock();
+    a_required_refusal_stops_the_apply_and_keeps_the_earlier_entries();
+    an_object_another_principal_owns_keeps_its_members_when_its_acl_refuses_anonymous();
+}
+
+#[test]
+fn seed_apply_coupled_anchors_and_locking_cases() {
+    a_coupled_anchor_another_principal_owns_refuses_the_verb();
+    a_coupled_verb_that_fails_to_prepare_leaves_no_anchor_behind();
+    a_coupled_verb_compiles_outside_every_section_and_commits_inside_the_one_holding_its_anchor();
+    an_uncoupled_verb_still_commits_inside_a_section_and_compiles_outside();
+}
+
+#[test]
+fn seed_apply_logging_targets_and_plan_limits() {
+    a_prepare_failure_logs_on_the_guest_target_and_every_other_failure_on_the_boot_target();
+    a_required_prepare_failure_refuses_and_still_logs_on_the_guest_target();
+    an_absent_script_tier_is_a_boot_target_skip_for_an_optional_entry_and_a_refusal_for_a_required_one();
+    the_plans_text_size_check_counts_member_names_and_the_owner_stamp();
+    the_plans_running_text_total_ends_the_read_before_a_later_missing_file();
+    the_plans_member_count_check_counts_the_owner_stamp();
 }

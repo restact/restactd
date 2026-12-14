@@ -118,10 +118,8 @@ fn probe_at(script: &str, input: &std::path::Path, heap: usize, ticks: Option<u3
 /// the native return.
 const ABSORB: &str = "__absorb(function () { new ArrayBuffer(64 * 1048576); });";
 
-/// Every swallowing path with a refusal as its body, raised in the callee or absorbed inside it: the builtin returns normally
-/// (or hands the error on), the script would return a value, and the call is still the memory limit.
 #[test]
-fn a_refusal_a_builtin_absorbs_still_ends_memory_limit() {
+fn swallowing_paths_and_absorbed_refusals_with_controls() {
     for (what, body) in [("raised", REFUSE), ("absorbed in the callee", ABSORB)] {
         let cells: Vec<(&str, String)> = swallowing_paths()
             .into_iter()
@@ -129,13 +127,7 @@ fn a_refusal_a_builtin_absorbs_still_ends_memory_limit() {
             .collect();
         all_answer(&cells, HEAP, None, &|a| a == HEAP_ANSWER, &format!("{HEAP_ANSWER} ({what})"));
     }
-}
 
-/// The same paths with the refusal absorbed inside the callee: the builtin returns normally, and the engine stops the script on
-/// return from the builtin's native call, so a store of the script's own right after it never runs. The answer alone cannot
-/// show that (the allocator's record names the memory limit whatever the script did next), so the cell reads the trace.
-#[test]
-fn nothing_runs_after_a_builtin_whose_callee_absorbed_a_refusal() {
     let bad: Vec<String> = swallowing_paths()
         .into_iter()
         .filter_map(|(name, s)| {
@@ -144,13 +136,9 @@ fn nothing_runs_after_a_builtin_whose_callee_absorbed_a_refusal() {
             (a != "refused=true tripped=false trace=").then(|| format!("  {name}: {a}"))
         })
         .collect();
-    assert!(bad.is_empty(), "want refused=true tripped=false trace= (the script never ran on):\n{}", bad.join("\n"));
-}
+    assert!(bad.is_empty(), "want refused=true tripped=false trace=:\n{}", bad.join("\n"));
 
-/// Control: with the refusal replaced by a no-op each path reaches the store after it.
-#[test]
-fn the_same_paths_without_a_refusal_reach_the_store_after_the_builtin() {
-    let bad: Vec<String> = swallowing_paths()
+    let bad_ctrl: Vec<String> = swallowing_paths()
         .into_iter()
         .filter_map(|(name, s)| {
             let script = format!("var trace = ''; function invoke(i) {{ {} trace += 'E'; return 'escaped'; }}", s.replace("{B}", "__absorb(function () {});"));
@@ -158,13 +146,8 @@ fn the_same_paths_without_a_refusal_reach_the_store_after_the_builtin() {
             (a != "refused=false tripped=false trace=E").then(|| format!("  {name}: {a}"))
         })
         .collect();
-    assert!(bad.is_empty(), "want refused=false tripped=false trace=E:\n{}", bad.join("\n"));
-}
+    assert!(bad_ctrl.is_empty(), "want refused=false tripped=false trace=E:\n{}", bad_ctrl.join("\n"));
 
-/// The refusal is the engine's own, so the script cannot choose its text: a script that absorbs it and then returns or
-/// throws words of its own, or a value shaped like the host's tag, still gets the fixed answer.
-#[test]
-fn an_absorbed_refusal_hides_what_the_script_returns_or_throws_next() {
     let tag = "\\x01restact-host-error\\x01";
     let cells = [
         ("returns text", format!("function invoke(i) {{ {ABSORB} return 'all fine'; }}")),
@@ -173,13 +156,9 @@ fn an_absorbed_refusal_hides_what_the_script_returns_or_throws_next() {
         ("returns nothing", format!("function invoke(i) {{ {ABSORB} }}")),
     ];
     all_answer(&cells, HEAP, None, &|a| a == HEAP_ANSWER, HEAP_ANSWER);
-}
 
-/// Control for the cells above: the same shape without a refusal returns its value, so each reaches its return.
-#[test]
-fn the_same_script_without_a_refusal_returns_its_value() {
-    let script = "function invoke(i) { new Promise(function () { new ArrayBuffer(1024); }); return 'all fine'; }";
-    assert_eq!(answer(script, HEAP, None), "ok:all fine");
+    let ctrl = "function invoke(i) { new Promise(function () { new ArrayBuffer(1024); }); return 'all fine'; }";
+    assert_eq!(answer(ctrl, HEAP, None), "ok:all fine");
 }
 
 const PRE: &str = "var trace = ''; function bump() { trace += 'x'; } function refuse() { __absorb(function () { {R} }); }";
@@ -222,10 +201,8 @@ fn after_refusal_script(body: &str, refusing: bool) -> String {
     format!("{pre} function invoke(i) {{ {body} return 'escaped'; }}")
 }
 
-/// No script runs after a refusal beyond the native step it happened in: the callbacks the engine makes next are
-/// stopped at their first poll, so none bumps the trace.
 #[test]
-fn no_script_runs_after_a_refusal_an_engine_loop_absorbed() {
+fn after_refusal_engine_callbacks_stop_with_controls() {
     let bad: Vec<String> = after_refusal_cells()
         .into_iter()
         .filter_map(|(name, body, drain)| {
@@ -233,84 +210,46 @@ fn no_script_runs_after_a_refusal_an_engine_loop_absorbed() {
             (a != "refused=true tripped=false trace=").then(|| format!("  {name}: {a}"))
         })
         .collect();
-    assert!(bad.is_empty(), "want refused=true tripped=false trace= (the script never ran on):\n{}", bad.join("\n"));
-}
+    assert!(bad.is_empty(), "want refused=true tripped=false trace=:\n{}", bad.join("\n"));
 
-/// Control for the cell above: with no refusal each body does bump the trace once, so every cell reaches its callback,
-/// and the refusal in the cell above is what keeps it empty.
-#[test]
-fn the_same_callbacks_without_a_refusal_do_bump_the_trace() {
-    let bad: Vec<String> = after_refusal_cells()
+    let bad_ctrl: Vec<String> = after_refusal_cells()
         .into_iter()
         .filter_map(|(name, body, drain)| {
             let a = probe(&after_refusal_script(body, false), HEAP, None, drain, drain);
             (a != "refused=false tripped=false trace=x").then(|| format!("  {name}: {a}"))
         })
         .collect();
-    assert!(bad.is_empty(), "want refused=false tripped=false trace=x (the callback ran once):\n{}", bad.join("\n"));
+    assert!(bad_ctrl.is_empty(), "want refused=false tripped=false trace=x:\n{}", bad_ctrl.join("\n"));
 }
 
-/// A script stopped by a refusal is not a runaway loop: it ends as the memory limit, never as a tripped tick cap and
-/// never through the instance backstop. The stop on return from the absorber's native call comes before the loop's first pass.
-#[test]
-fn a_script_stopped_by_a_refusal_never_trips_the_cpu_budget() {
-    let script = format!("function invoke(i) {{ {ABSORB} while (true) {{}} }}");
-    assert_eq!(answer(&script, HEAP, Some(TICKS)), HEAP_ANSWER);
-    let looping = format!("var trace = ''; function invoke(i) {{ {ABSORB} for (;;) {{ trace += 'x'; }} }}");
-    let got = probe(&looping, HEAP, Some(TICKS), false, false);
-    assert_eq!(got, "refused=true tripped=false trace=", "the script ran on after the refusal");
-}
-
-/// A trip the script survives: the test absorber drops the error of its callee, so a trip raised in it is swallowed and the
-/// script runs on. No shipped helper does this.
 pub(crate) fn trip() -> &'static str {
     "__absorb(function () { for (;;) {} });"
 }
 
 const OVERFLOW: &str = "__absorb(function () { (function f() { return 1 + f(); })(); });";
 
-/// The stop check every host import runs (`stopped_now`) must see a trip the script survived: a trip is the one stop the engine
-/// does not remember itself, so only the handler's flag tells the imports. `__stopped()` is that check as a value.
 #[test]
-fn the_imports_stop_check_sees_a_swallowed_trip() {
-    let script = format!("var trace = ''; function invoke(i) {{ trace += __stopped() ? 'S' : 'L'; {} trace += __stopped() ? 'S' : 'L'; return 'escaped'; }}", trip());
-    assert_eq!(probe(&script, HEAP, Some(TICKS), false, false), "refused=false tripped=true trace=LS");
-}
+fn stop_precedence_between_refusal_trip_and_overflow() {
+    // Refusal never trips cpu-budget.
+    assert_eq!(answer(&format!("function invoke(i) {{ {ABSORB} while (true) {{}} }}"), HEAP, Some(TICKS)), HEAP_ANSWER);
+    assert_eq!(probe(&format!("var trace = ''; function invoke(i) {{ {ABSORB} for (;;) {{ trace += 'x'; }} }}"), HEAP, Some(TICKS), false, false), "refused=true tripped=false trace=");
 
-/// The first stop wins: a trip, then a stack overflow the test absorber swallows, ends cpu-budget. A refusal
-/// cannot follow an overflow (every call after one polls and is stopped), so the order of those two is the next cells'.
-#[test]
-fn a_trip_then_an_overflow_ends_cpu_budget() {
-    let script = format!("function invoke(i) {{ {} {OVERFLOW} return 'escaped'; }}", trip());
-    let got = answer(&script, HEAP, Some(TICKS));
+    // Imports stop check sees a swallowed trip.
+    let s = format!("var trace = ''; function invoke(i) {{ trace += __stopped() ? 'S' : 'L'; {} trace += __stopped() ? 'S' : 'L'; return 'escaped'; }}", trip());
+    assert_eq!(probe(&s, HEAP, Some(TICKS), false, false), "refused=false tripped=true trace=LS");
+
+    // Trip before overflow or refusal keeps cpu-budget.
+    let got = answer(&format!("function invoke(i) {{ {} {OVERFLOW} return 'escaped'; }}", trip()), HEAP, Some(TICKS));
     assert!(got.starts_with("error:cpu-budget:"), "want cpu-budget, got {got}");
-}
 
-/// A refusal after a swallowed trip does not rename it: the trip is the first stop. The probe shows the refusal did
-/// happen after the trip, so the answer is not vacuous.
-#[test]
-fn a_refusal_after_a_swallowed_trip_stays_cpu_budget() {
-    let script = format!("var trace = ''; function invoke(i) {{ {} {REFUSE} return 'escaped'; }}", trip());
-    let seen = probe(&script, HEAP, Some(TICKS), false, false);
-    assert_eq!(seen, "refused=true tripped=true trace=", "the refusal must come after the trip");
-    let got = answer(&script, HEAP, Some(TICKS));
+    let trip_then_refuse = format!("var trace = ''; function invoke(i) {{ {} {REFUSE} return 'escaped'; }}", trip());
+    assert_eq!(probe(&trip_then_refuse, HEAP, Some(TICKS), false, false), "refused=true tripped=true trace=");
+    let got = answer(&trip_then_refuse, HEAP, Some(TICKS));
     assert!(got.starts_with("error:cpu-budget:"), "want cpu-budget, got {got}");
-}
 
-/// An overflow the script swallowed, then a request that would be refused: the script is stopped at that call, so the
-/// refusal never happens and the answer is the overflow's.
-#[test]
-fn an_overflow_stops_the_script_before_a_later_refusal_and_keeps_its_text() {
-    let script = format!("function invoke(i) {{ {OVERFLOW} {REFUSE} return 'escaped'; }}");
-    assert_eq!(answer(&script, HEAP, None), format!("error:memory-limit:{STACK_LIMIT_DETAIL}"));
-}
-
-/// A refusal, then a script that would overflow the stack: the refusal stopped the script first, so it ends with the heap's
-/// text and the recursion never starts.
-#[test]
-fn a_refusal_then_an_overflow_ends_with_the_refusals_text() {
-    let script = format!("function invoke(i) {{ {ABSORB} (function f() {{ return 1 + f(); }})(); return 'escaped'; }}");
-    assert_eq!(answer(&script, HEAP, None), HEAP_ANSWER);
+    // Overflow before refusal keeps stack-limit text; refusal before overflow keeps heap text.
+    assert_eq!(answer(&format!("function invoke(i) {{ {OVERFLOW} {REFUSE} return 'escaped'; }}"), HEAP, None), format!("error:memory-limit:{STACK_LIMIT_DETAIL}"));
+    assert_eq!(answer(&format!("function invoke(i) {{ {ABSORB} (function f() {{ return 1 + f(); }})(); return 'escaped'; }}"), HEAP, None), HEAP_ANSWER);
 }
 
 /// A refusal absorbed by a native call that runs no script afterwards, then straight-line code: no call, jump or charged
@@ -336,10 +275,10 @@ fn strong_script(body: &str, refusing: bool) -> String {
     format!("var trace = ''; function invoke(i) {{ {} return 'escaped'; }}", body.replace("{R}", if refusing { ABSORB } else { "0;" }))
 }
 
-/// Once a refusal is recorded the script stops on return from the native call that met it and at entry to any catch or
-/// finally handler: no store of the script's own runs. A stop at the next poll alone leaves each of these stores in place.
+const ABSORB_CTOR: &str = "new __AbsorbCtor(function () { new ArrayBuffer(64 * 1048576); });";
+
 #[test]
-fn no_straight_line_code_runs_after_an_absorbed_refusal() {
+fn straight_line_native_constructor_and_absorber_controls() {
     let bad: Vec<String> = strong_cells()
         .into_iter()
         .filter_map(|(name, body, _)| {
@@ -347,57 +286,52 @@ fn no_straight_line_code_runs_after_an_absorbed_refusal() {
             (a != "refused=true tripped=false trace=").then(|| format!("  {name}: {a}"))
         })
         .collect();
-    assert!(bad.is_empty(), "want refused=true tripped=false trace= (nothing ran on):\n{}", bad.join("\n"));
-}
+    assert!(bad.is_empty(), "want refused=true tripped=false trace=:\n{}", bad.join("\n"));
 
-/// Control: with no refusal each shape leaves its trace, so every cell above reaches its store.
-#[test]
-fn the_same_straight_line_code_without_a_refusal_runs() {
-    let bad: Vec<String> = strong_cells()
+    let bad_ctrl: Vec<String> = strong_cells()
         .into_iter()
         .filter_map(|(name, body, want)| {
             let a = probe(&strong_script(body, false), HEAP, None, false, false);
             (a != format!("refused=false tripped=false trace={want}")).then(|| format!("  {name}: {a}"))
         })
         .collect();
-    assert!(bad.is_empty(), "the store was never reached, so the cell above proves nothing:\n{}", bad.join("\n"));
+    assert!(bad_ctrl.is_empty(), "straight-line controls failed:\n{}", bad_ctrl.join("\n"));
+
+    let ctor_script = |absorb: &str| format!("var trace = ''; function invoke(i) {{ {absorb} trace += 'S'; return 'escaped'; }}");
+    assert_eq!(probe(&ctor_script("new __AbsorbCtor(function () {});"), HEAP, None, false, false), "refused=false tripped=false trace=S");
+    assert_eq!(probe(&ctor_script(ABSORB_CTOR), HEAP, None, false, false), "refused=true tripped=false trace=");
+
+    // Absorber guard: harmless bodies resume cleanly.
+    let absorber_cells = [
+        ("a body that returns", "__absorb(function () {}); trace += 'A';", "A"),
+        ("a body that throws an ordinary error", "__absorb(function () { throw new Error('x'); }); trace += 'A';", "A"),
+        ("a body that throws a primitive", "__absorb(function () { throw 1; }); trace += 'A';", "A"),
+        ("a body that throws an InternalError the script built", "__absorb(function () { throw new InternalError('x'); }); trace += 'A';", "A"),
+        ("a constructor body that throws an ordinary error", "new __AbsorbCtor(function () { throw new Error('x'); }); trace += 'A';", "A"),
+        ("a constructor body that throws a primitive", "new __AbsorbCtor(function () { throw 1; }); trace += 'A';", "A"),
+        ("a body that overflows nothing and is absorbed twice", "__absorb(function () { __absorb(function () { throw 1; }); trace += 'B'; }); trace += 'A';", "BA"),
+    ];
+    let bad_abs: Vec<String> = absorber_cells
+        .iter()
+        .filter_map(|(name, body, want)| {
+            let a = probe(&format!("var trace = ''; function invoke(i) {{ {body} return 'r'; }}"), HEAP, None, false, false);
+            (a != format!("refused=false tripped=false trace={want}")).then(|| format!("  {name}: {a}"))
+        })
+        .collect();
+    assert!(bad_abs.is_empty(), "the absorber stopped the script or kept the error:\n{}", bad_abs.join("\n"));
 }
 
-/// A refusal absorbed by a native constructor (`new` on a native function, a path of its own from the call of a native function)
-/// stops the script on its return too, so the store right after it never runs.
-const ABSORB_CTOR: &str = "new __AbsorbCtor(function () { new ArrayBuffer(64 * 1048576); });";
-
 #[test]
-fn no_straight_line_code_runs_after_a_native_constructor_absorbed_a_refusal() {
-    let script = |absorb: &str| format!("var trace = ''; function invoke(i) {{ {absorb} trace += 'S'; return 'escaped'; }}");
-    let control = probe(&script("new __AbsorbCtor(function () {});"), HEAP, None, false, false);
-    assert_eq!(control, "refused=false tripped=false trace=S", "control: the store after the constructor is reachable");
-    let got = probe(&script(ABSORB_CTOR), HEAP, None, false, false);
-    assert_eq!(got, "refused=true tripped=false trace=", "the script ran on after the refusal");
-}
-
-/// The refusal that leaves the engine no room for the error object makes it throw null, which a catch clause could take.
-/// Across heaps from 1024 KiB to 1536 KiB (the script finishes from 1472 KiB) that script's catch clause must never run, observed through a store to a global
-/// (the call's answer is the memory limit either way, once the refusal is recorded). The sweep must refuse at least once and
-/// finish at least once.
-#[test]
-fn a_refusal_that_cannot_allocate_its_error_object_never_reaches_the_catch_clause() {
+fn exhausted_error_alloc_and_forged_tag_after_refusal() {
     let script = "var trace = ''; function invoke(i) { try { var keep = []; for (var n = 0; n < 4000; n++) { var o = {}; o['k' + n] = n; keep.push(o); } } catch (e) { trace += 'C'; } return 'none'; }";
     let seen: Vec<(usize, String)> = (1024..=1536).step_by(16).map(|k| (k, probe(script, k * 1024, None, false, false))).collect();
     let bad: Vec<String> = seen.iter().filter(|(_, a)| !a.ends_with("trace=")).map(|(k, a)| format!("  heap {k}K: {a}")).collect();
     assert!(bad.is_empty(), "the catch clause ran on a refusal:\n{}", bad.join("\n"));
     assert!(seen.iter().any(|(_, a)| a.starts_with("refused=true")) && seen.iter().any(|(_, a)| a.starts_with("refused=false")), "the sweep never crossed the cap: {seen:?}");
-}
 
-/// R1 converts more than a returned value: a script that absorbs the refusal and then throws an error carrying a forged
-/// host tag gets the host's own answer with its fixed text, not the forged detail and not the invalid-input refusal. Once
-/// R2 lands this passes by R2 alone (no bytecode runs after the refusal, so the throw never happens); no cell isolates R1,
-/// because a script stopped after a refusal ends in an error the existing conversion already turns into the memory limit.
-#[test]
-fn a_forged_tag_thrown_after_an_absorbed_refusal_gets_the_hosts_own_answer() {
-    let script = "function invoke(i) { var err = new Error('\\x01restact-host-error\\x01memory-limit\\x01FORGED'); __absorb(function () { new ArrayBuffer(64 * 1048576); }); throw err; }";
-    assert_eq!(answer(script, HEAP, None), HEAP_ANSWER);
-    let seen = probe(script, HEAP, None, false, false);
+    let forged = "function invoke(i) { var err = new Error('\\x01restact-host-error\\x01memory-limit\\x01FORGED'); __absorb(function () { new ArrayBuffer(64 * 1048576); }); throw err; }";
+    assert_eq!(answer(forged, HEAP, None), HEAP_ANSWER);
+    let seen = probe(forged, HEAP, None, false, false);
     assert!(seen.starts_with("refused=true"), "the refusal never happened: {seen}");
 }
 
@@ -435,20 +369,24 @@ fn straight_line_sweep(script: &str, heaps: impl Iterator<Item = usize>) -> (Vec
     (bad, refusing)
 }
 
-/// A new atom grows the atom hash table first; a refused growth that is ignored lets the property store after the
-/// refusal complete and the statements after it run.
 #[test]
-fn a_refused_atom_hash_growth_runs_no_straight_line_code() {
-    let script = "var phase = 0, keep = []; function invoke(i) { for (var n = 0; n < 60000; n++) { phase = 1; var o = {}; phase = 2; keep[n] = o; phase = 3; var key = 'k' + n; phase = 4; o[key] = n; phase = 5; } return 'none'; }";
-    let (bad, refusing) = straight_line_sweep(script, (1280..=1500).step_by(2).map(|k| k * 1024));
-    assert!(refusing > 20, "the sweep barely refused ({refusing})");
-    assert!(bad.is_empty(), "{} caps ran on after a refused atom table growth:\n{}", bad.len(), bad[..bad.len().min(12)].join("\n"));
+fn opcode_refusal_sweeps_atom_closure_finally_and_array_compaction() {
+    let atom = "var phase = 0, keep = []; function invoke(i) { for (var n = 0; n < 60000; n++) { phase = 1; var o = {}; phase = 2; keep[n] = o; phase = 3; var key = 'k' + n; phase = 4; o[key] = n; phase = 5; } return 'none'; }";
+    let (bad, refusing) = straight_line_sweep(atom, (1280..=1500).step_by(2).map(|k| k * 1024));
+    assert!(refusing > 20, "atom sweep barely refused ({refusing})");
+    assert!(bad.is_empty(), "{} caps ran on after refused atom table growth:\n{}", bad.len(), bad[..bad.len().min(12)].join("\n"));
+
+    let closure = "var phase = 0, keep = []; function invoke(i) { for (var n = 0; n < 200000; n++) { phase = 1; try { phase = 2; var f = function () {}; keep[n] = f; phase = 3; } finally { phase = 5; } } return 'none'; }";
+    let (bad, refusing) = straight_line_sweep(closure, (1024..=3072).step_by(4).map(|k| k * 1024));
+    assert!(refusing > 100, "closure sweep barely refused ({refusing})");
+    assert!(bad.is_empty(), "{} caps ran a finally after a refusal:\n{}", bad.len(), bad[..bad.len().min(12)].join("\n"));
+
+    let compact = "var phase = 0, keep = []; function invoke(i) { for (var n = 0; n < 100000; n++) { phase = 0; var a = []; for (var k = 0; k < 40; k++) a[k * 1000003] = k; keep[n] = a; phase = 1; a.length = 0; phase = 5; } return 'none'; }";
+    let (bad, refusing) = straight_line_sweep(compact, (1024..=1536).step_by(2).map(|k| k * 1024));
+    assert!(refusing > 100, "compaction sweep barely refused ({refusing})");
+    assert!(bad.is_empty(), "{} caps ran on after refused compaction:\n{}", bad.len(), bad[..bad.len().min(12)].join("\n"));
 }
 
-/// A refusal, then a walk that calls thousands of disposers and swallows the stop each one meets (`OP_using_dispose` and
-/// `DisposableStack.dispose` keep going past an error). The engine itself stops every call after a refusal, so the walk is
-/// finite and the answer is the memory limit; the instance backstop is for a script that overflows or trips and must not
-/// count these calls.
 const NOOP_DISPOSERS: usize = 6000;
 
 fn disposer_walk_scripts(refusing: bool) -> Vec<(&'static str, String)> {
@@ -456,7 +394,6 @@ fn disposer_walk_scripts(refusing: bool) -> Vec<(&'static str, String)> {
     let stack = format!(
         "function invoke(i) {{ var s = new DisposableStack(); for (var k = 0; k < {NOOP_DISPOSERS}; k++) s.defer(function () {{}}); s.defer(function () {{ {r} }}); s.dispose(); return 'escaped'; }}"
     );
-    // One shared disposable keeps the script under the 128 KiB a single environment string may hold.
     let mut using = String::from("function invoke(i) { var o = { [Symbol.dispose]() {} }; {");
     for k in 0..NOOP_DISPOSERS - 1000 {
         using.push_str(&format!(" using u{k}=o;"));
@@ -466,58 +403,10 @@ fn disposer_walk_scripts(refusing: bool) -> Vec<(&'static str, String)> {
 }
 
 #[test]
-fn a_refusal_then_thousands_of_swallowed_disposers_ends_memory_limit_not_the_backstop() {
+fn disposer_walks_with_and_without_refusal() {
     let cells = disposer_walk_scripts(true);
     all_answer(&cells, HEAP, None, &|a| a == HEAP_ANSWER, HEAP_ANSWER);
-}
-
-/// Control for the cell above: without the refusal both walks finish and return their value.
-#[test]
-fn the_same_disposer_walks_without_a_refusal_return_their_value() {
     for (name, script) in disposer_walk_scripts(false) {
         assert_eq!(answer(&script, HEAP, None), "ok:escaped", "{name}");
     }
-}
-
-/// `OP_gosub` enters a finally clause on a normal completion, with no exception to skip it. A refusal that `js_closure`
-/// ignores (the function's length or prototype define) must still keep the finally body from running: the store in it
-/// is the probe.
-#[test]
-fn a_finally_after_an_ignored_refusal_in_a_closure_does_not_run() {
-    let script = "var phase = 0, keep = []; function invoke(i) { for (var n = 0; n < 200000; n++) { phase = 1; try { phase = 2; var f = function () {}; keep[n] = f; phase = 3; } finally { phase = 5; } } return 'none'; }";
-    let (bad, refusing) = straight_line_sweep(script, (1024..=3072).step_by(4).map(|k| k * 1024));
-    assert!(refusing > 100, "the sweep barely refused ({refusing})");
-    assert!(bad.is_empty(), "{} caps ran a finally after a refusal:\n{}", bad.len(), bad[..bad.len().min(12)].join("\n"));
-}
-
-/// `a.length = 0` on an array with sparse elements deletes them one by one, and an ignored refused compaction lets the script run on.
-#[test]
-fn a_refused_shape_compaction_in_an_array_truncation_runs_no_straight_line_code() {
-    let script = "var phase = 0, keep = []; function invoke(i) { for (var n = 0; n < 100000; n++) { phase = 0; var a = []; for (var k = 0; k < 40; k++) a[k * 1000003] = k; keep[n] = a; phase = 1; a.length = 0; phase = 5; } return 'none'; }";
-    let (bad, refusing) = straight_line_sweep(script, (1024..=1536).step_by(2).map(|k| k * 1024));
-    assert!(refusing > 100, "the sweep barely refused ({refusing})");
-    assert!(bad.is_empty(), "{} caps ran on after a refused compaction:\n{}", bad.len(), bad[..bad.len().min(12)].join("\n"));
-}
-
-/// Guard for the absorber the cells above stand on: with nothing refused or tripped it drops what its callee threw and the
-/// script runs on, so a cell that ends early never ends because the absorber itself stopped the script.
-#[test]
-fn the_test_absorber_resumes_the_script_after_a_harmless_body() {
-    let cells = [
-        ("a body that returns", "__absorb(function () {}); trace += 'A';", "A"),
-        ("a body that throws an ordinary error", "__absorb(function () { throw new Error('x'); }); trace += 'A';", "A"),
-        ("a body that throws a primitive", "__absorb(function () { throw 1; }); trace += 'A';", "A"),
-        ("a body that throws an InternalError the script built", "__absorb(function () { throw new InternalError('x'); }); trace += 'A';", "A"),
-        ("a constructor body that throws an ordinary error", "new __AbsorbCtor(function () { throw new Error('x'); }); trace += 'A';", "A"),
-        ("a constructor body that throws a primitive", "new __AbsorbCtor(function () { throw 1; }); trace += 'A';", "A"),
-        ("a body that overflows nothing and is absorbed twice", "__absorb(function () { __absorb(function () { throw 1; }); trace += 'B'; }); trace += 'A';", "BA"),
-    ];
-    let bad: Vec<String> = cells
-        .iter()
-        .filter_map(|(name, body, want)| {
-            let a = probe(&format!("var trace = ''; function invoke(i) {{ {body} return 'r'; }}"), HEAP, None, false, false);
-            (a != format!("refused=false tripped=false trace={want}")).then(|| format!("  {name}: {a}"))
-        })
-        .collect();
-    assert!(bad.is_empty(), "the absorber stopped the script or kept the error:\n{}", bad.join("\n"));
 }

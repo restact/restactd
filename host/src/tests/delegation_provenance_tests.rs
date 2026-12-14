@@ -193,7 +193,6 @@ fn writer_src(target: &str) -> String {
 /// capability write (a verb's `obj.setAt`, plain and `runs_as=owner`), blob write.
 /// Kills: a store write path that commits without recording provenance (one per kind);
 /// provenance recorded for the first write only; `created` overwritten by later writes.
-#[tokio::test(flavor = "multi_thread")]
 async fn prov_records_every_committed_mutation_kind() {
     for b in bk() {
         let Some(w) = W::new(b.store.clone()) else {
@@ -284,7 +283,6 @@ async fn prov_records_every_committed_mutation_kind() {
 /// id never appears; the facet is never part of the object's representation.
 /// Kills: dropping `actor`; recording the grant id (or the whole delegation record);
 /// leaking `provenance` into the representation; the previous write's actor surviving.
-#[tokio::test(flavor = "multi_thread")]
 async fn prov_delegated_write_records_the_actor_and_never_a_grant_id() {
     for b in bk() {
         let Some(w) = W::new(b.store.clone()) else {
@@ -352,7 +350,6 @@ async fn prov_delegated_write_records_the_actor_and_never_a_grant_id() {
 /// write then records its own.
 /// Kills: inventing a record for a legacy object (`updated` from a clock or the owner);
 /// `404` for a readable legacy object.
-#[tokio::test(flavor = "multi_thread")]
 async fn prov_a_pre_feature_object_has_no_members_until_it_is_written() {
     for b in bk() {
         let Some(w) = W::new(b.store.clone()) else {
@@ -380,7 +377,6 @@ async fn prov_a_pre_feature_object_has_no_members_until_it_is_written() {
 /// unknown-facet and `policy` facets behave as today.
 /// Kills: gating on write/manage; skipping the gate for the delegated or anonymous
 /// caller; a status that differs from the object's own refusal (an existence oracle).
-#[tokio::test(flavor = "multi_thread")]
 async fn prov_facet_is_read_gated_exactly_like_get() {
     for b in bk() {
         let Some(w) = W::new(b.store.clone()) else {
@@ -434,7 +430,6 @@ async fn prov_facet_is_read_gated_exactly_like_get() {
 /// throws -- leaves the facet byte-identical.
 /// Kills: recording provenance before the write is known to commit (or outside the
 /// write's lock/transaction).
-#[tokio::test(flavor = "multi_thread")]
 async fn prov_a_failed_write_leaves_no_provenance_change() {
     for b in bk() {
         let Some(w) = W::new(b.store.clone()) else {
@@ -605,7 +600,6 @@ async fn core_stamped_frame(p: &Pw, n: &str) {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn prov_event_actor_for_a_delegated_invoke_that_writes() {
     for b in bk() {
         let Some(p) = Pw::new(b.store.clone()) else {
@@ -615,7 +609,6 @@ async fn prov_event_actor_for_a_delegated_invoke_that_writes() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn prov_the_record_is_unchanged_across_a_runs_as_switch() {
     for b in bk() {
         let Some(p) = Pw::new(b.store.clone()) else {
@@ -625,7 +618,6 @@ async fn prov_the_record_is_unchanged_across_a_runs_as_switch() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn prov_a_stamped_elevated_frame_carries_the_stamps_actor() {
     for b in bk() {
         let Some(p) = Pw::new(b.store.clone()) else {
@@ -641,7 +633,6 @@ async fn prov_a_stamped_elevated_frame_carries_the_stamps_actor() {
 /// shared fs store, so a worker that did not receive the record shows no actor in either.
 /// Kills: the spawn envelope/`WorkerRequest` dropping the record; the worker not
 /// restoring it onto the frame; the stamp's actor lost on the wire.
-#[tokio::test(flavor = "multi_thread")]
 async fn prov_frames_under_process_isolation() {
     let Some(p) = Pw::process() else {
         return;
@@ -658,7 +649,6 @@ async fn prov_frames_under_process_isolation() {
 /// `actor` = bob, and both objects record the actor. Control: alice's own PUT does the
 /// same with no actor anywhere.
 /// Kills: clearing the record around `fire_hook`; the chain's second hop dropping it.
-#[tokio::test(flavor = "multi_thread")]
 async fn prov_hooks_and_hook_chains_carry_the_actor() {
     for b in bk() {
         let Some(p) = Pw::new(b.store.clone()) else {
@@ -706,7 +696,6 @@ async fn prov_hooks_and_hook_chains_carry_the_actor() {
 /// Both fire in the same sweep, against different targets, so neither can borrow the
 /// other's label.
 /// Kills: the firing path building its frame without the stored registration's actor.
-#[tokio::test(flavor = "multi_thread")]
 async fn prov_a_registration_firing_carries_the_actor() {
     for b in bk() {
         let Some(p) = Pw::new(b.store.clone()) else {
@@ -785,7 +774,6 @@ async fn finish_op(w: &W, tok: &str, id: &str) -> Value {
 /// is success + actor.)
 /// Kills: the continuation dropping the record (`start_async` carrying only a bool);
 /// re-checking liveness at completion; the actor lost between kickoff and continuation.
-#[tokio::test(flavor = "multi_thread")]
 async fn prov_an_async_operation_started_under_delegation_carries_the_actor() {
     for b in bk() {
         let Some(p) = Pw::new(b.store.clone()) else {
@@ -834,7 +822,6 @@ async fn prov_an_async_operation_started_under_delegation_carries_the_actor() {
 /// (`persist_object_data`, default) and the atomic-invocation batch
 /// (`persist_atomic`) -- is a committed mutation and records subject and actor.
 /// Kills: dropping the stamp from either commit path.
-#[tokio::test(flavor = "multi_thread")]
 async fn prov_a_verbs_own_bound_write_records_subject_and_actor() {
     for atomic in [false, true] {
         for b in bk() {
@@ -867,7 +854,6 @@ async fn prov_a_verbs_own_bound_write_records_subject_and_actor() {
 /// D6 a: a hook DEPLOYED under delegation is stamped; when it fires for an ORDINARY
 /// write (no actor on the writer) its frame still carries the stamp's actor.
 /// Kills: `fire_hook` not taking the live stamp's actor.
-#[tokio::test(flavor = "multi_thread")]
 async fn prov_a_stamped_hook_carries_the_stamps_actor_for_an_ordinary_write() {
     for b in bk() {
         let Some(p) = Pw::new(b.store.clone()) else {
@@ -895,7 +881,6 @@ async fn prov_a_stamped_hook_carries_the_stamps_actor_for_an_ordinary_write() {
 /// D10: the record is system-owned -- a client write of `$provenance` is refused as
 /// any reserved field, and a refused write moves nothing.
 /// Kills: admitting `$provenance` through the data plane.
-#[tokio::test(flavor = "multi_thread")]
 async fn prov_a_client_cannot_write_the_record() {
     for b in bk() {
         let Some(p) = Pw::new(b.store.clone()) else {
@@ -916,7 +901,6 @@ async fn prov_a_client_cannot_write_the_record() {
 /// D6 a: a delegated POST carrying an `Idempotency-Key` takes the replay-guarded edge
 /// (`invoke_action`'s keyed branch); its frame carries the actor all the same.
 /// Kills: that branch building its executor call without the record.
-#[tokio::test(flavor = "multi_thread")]
 async fn prov_a_keyed_action_carries_the_actor() {
     for b in bk() {
         let Some(p) = Pw::new(b.store.clone()) else {
@@ -946,7 +930,6 @@ async fn prov_a_keyed_action_carries_the_actor() {
 /// D6 a: a NATIVE (host-implemented) verb's frame carries the record, so its writes
 /// record the actor too.
 /// Kills: `invoke_native` running its handler outside the frame's write scope.
-#[tokio::test(flavor = "multi_thread")]
 async fn prov_a_native_verbs_writes_carry_the_actor() {
     for b in bk() {
         // A unique object per run: the PostgreSQL store outlives the test.
@@ -1000,7 +983,6 @@ const REWRITER: &str = r#"function invoke(i){ obj.set("p0", String(i)); return "
 /// the fix the first write stored 1025 keys (the record added after the check) and every
 /// later write was refused 413. Each step writes TWICE.
 /// Kills: the record counted by `check_object_size`.
-#[tokio::test(flavor = "multi_thread")]
 async fn prov_an_object_at_the_key_cap_stays_writable() {
     for atomic in [false, true] {
         for b in bk() {
@@ -1057,7 +1039,6 @@ async fn prov_an_object_at_the_key_cap_stays_writable() {
 
 /// B1, bytes: one property sized just under the byte cap; a rewrite must still land.
 /// Kills: the record counted by the byte cap.
-#[tokio::test(flavor = "multi_thread")]
 async fn prov_an_object_at_the_byte_cap_stays_writable() {
     for b in bk() {
         let Some(p) = Pw::new(b.store.clone()) else {
@@ -1082,7 +1063,6 @@ async fn prov_an_object_at_the_byte_cap_stays_writable() {
 /// `obj.get`, not in the event payload -- which is what makes excluding it from the caps
 /// safe.
 /// Kills: the record leaking into a representation / a verb's view.
-#[tokio::test(flavor = "multi_thread")]
 async fn prov_the_record_never_surfaces_outside_the_facet() {
     for b in bk() {
         let Some(p) = Pw::new(b.store.clone()) else {
@@ -1115,7 +1095,6 @@ async fn prov_the_record_never_surfaces_outside_the_facet() {
 /// anonymous write (the event's `subject` is null), and a principal whose subject is
 /// literally `anonymous` is refused (restact#276: reserved), so it cannot be confused with it.
 /// Kills: recording `principal.label()` (which renders both as "anonymous").
-#[tokio::test(flavor = "multi_thread")]
 async fn prov_an_anonymous_write_has_no_subject_and_a_user_named_anonymous_is_refused() {
     for b in bk() {
         let (Some(p), Some(pn)) = (Pw::anonymous_mode(b.store.clone()), Pw::new(b.store.clone())) else {
@@ -1153,7 +1132,6 @@ async fn prov_an_anonymous_write_has_no_subject_and_a_user_named_anonymous_is_re
 /// (fail closed, as the switch check is), and when the grant reads again it fires WITH
 /// its actor.
 /// Kills: a second, error-swallowing read of the grant for the actor.
-#[tokio::test(flavor = "multi_thread")]
 async fn prov_a_firing_never_runs_without_its_actor() {
     use crate::tests::grants_exchange_tests::HookStore;
     use std::sync::atomic::Ordering as O;
@@ -1253,7 +1231,6 @@ async fn prov_a_frames_actor_is_restored_after_a_stamped_hop_and_never_leaks() {
 /// ADR-0111 D8 item 7. An operator `admin-reown` of an object is a committed `$owner`
 /// mutation: the facet's `updated.subject` is the operator and it carries no `actor`;
 /// `created` is untouched. Kills: `reown_blocking` writing the new owner without stamping.
-#[tokio::test(flavor = "multi_thread")]
 async fn prov_an_operator_reown_stamps_the_operator() {
     for b in bk() {
         let n = b.name;
@@ -1280,4 +1257,43 @@ async fn prov_an_operator_reown_stamps_the_operator() {
         assert!(after["updated"].get("actor").is_none(), "[{n}] no actor on an operator write: {after}");
         assert_eq!(after["created"]["subject"], json!(alice), "[{n}] created is unchanged: {after}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn prov_core_mutation_and_facet_gating() {
+    prov_records_every_committed_mutation_kind().await;
+    prov_delegated_write_records_the_actor_and_never_a_grant_id().await;
+    prov_a_pre_feature_object_has_no_members_until_it_is_written().await;
+    prov_facet_is_read_gated_exactly_like_get().await;
+    prov_a_failed_write_leaves_no_provenance_change().await;
+    prov_event_actor_for_a_delegated_invoke_that_writes().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn prov_runs_as_isolation_hooks_and_registrations() {
+    prov_the_record_is_unchanged_across_a_runs_as_switch().await;
+    prov_a_stamped_elevated_frame_carries_the_stamps_actor().await;
+    prov_frames_under_process_isolation().await;
+    prov_hooks_and_hook_chains_carry_the_actor().await;
+    prov_a_registration_firing_carries_the_actor().await;
+    prov_an_async_operation_started_under_delegation_carries_the_actor().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn prov_bound_write_stamps_keyed_and_native_verbs() {
+    prov_a_verbs_own_bound_write_records_subject_and_actor().await;
+    prov_a_stamped_hook_carries_the_stamps_actor_for_an_ordinary_write().await;
+    prov_a_client_cannot_write_the_record().await;
+    prov_a_keyed_action_carries_the_actor().await;
+    prov_a_native_verbs_writes_carry_the_actor().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn prov_caps_visibility_anonymous_and_reown() {
+    prov_an_object_at_the_key_cap_stays_writable().await;
+    prov_an_object_at_the_byte_cap_stays_writable().await;
+    prov_the_record_never_surfaces_outside_the_facet().await;
+    prov_an_anonymous_write_has_no_subject_and_a_user_named_anonymous_is_refused().await;
+    prov_a_firing_never_runs_without_its_actor().await;
+    prov_an_operator_reown_stamps_the_operator().await;
 }

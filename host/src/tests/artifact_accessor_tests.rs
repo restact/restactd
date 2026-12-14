@@ -134,7 +134,6 @@ fn entry(a: Answer) -> Vec<u8> {
 
 // ---------------------------------------------------------------------------------------------- B4
 
-#[test]
 fn a_hit_is_served_as_boot_key_bytes_without_a_compile() {
     let r = rig(2);
     let bytes = wat_unique(1);
@@ -152,7 +151,6 @@ fn a_hit_is_served_as_boot_key_bytes_without_a_compile() {
     assert_ne!(s.boot_key().as_bytes(), r.k().as_bytes());
 }
 
-#[test]
 fn the_boot_key_is_per_boot_and_fresh_random_bytes() {
     let r = rig(1);
     let (a, b) = (r.server(), r.server());
@@ -162,7 +160,6 @@ fn the_boot_key_is_per_boot_and_fresh_random_bytes() {
     assert_ne!(a.boot_key().as_bytes(), [0u8; 32].as_slice());
 }
 
-#[test]
 fn the_boot_key_type_is_wiped_on_drop() {
     fn wiped<T: zeroize::ZeroizeOnDrop>(_: &T) {}
     let r = rig(1);
@@ -172,7 +169,6 @@ fn the_boot_key_type_is_wiped_on_drop() {
 
 // ---------------------------------------------------------------------------------------------- miss
 
-#[test]
 fn a_miss_compiles_stores_under_the_cache_key_and_serves_boot_key_bytes() {
     let r = rig(2);
     let bytes = wat_unique(2);
@@ -192,7 +188,6 @@ fn a_miss_compiles_stores_under_the_cache_key_and_serves_boot_key_bytes() {
     assert_eq!((r.spawned(), s.stats().hits), (1, 1), "the second ask is a hit");
 }
 
-#[test]
 fn a_missing_blob_is_missing_not_failed_and_compiles_nothing() {
     let r = rig(1);
     let bytes = wat_unique(3);
@@ -203,7 +198,6 @@ fn a_missing_blob_is_missing_not_failed_and_compiles_nothing() {
     assert!(!r.entry_path(&bytes).exists());
 }
 
-#[test]
 fn a_compile_that_produces_no_component_is_failed_with_the_lazy_failure_and_stores_nothing() {
     let r = rig(1);
     let bytes = wat_unique(4);
@@ -221,7 +215,6 @@ fn a_compile_that_produces_no_component_is_failed_with_the_lazy_failure_and_stor
     assert!(!r.entry_path(&bytes).exists(), "a refused compile writes no entry");
 }
 
-#[test]
 fn a_busy_compile_is_failed_busy_with_retry_after() {
     let r = rig(1);
     let bytes = wat_unique(5);
@@ -236,7 +229,6 @@ fn a_busy_compile_is_failed_busy_with_retry_after() {
 
 // ---------------------------------------------------------------------------------------------- B5
 
-#[test]
 fn a_tampered_entry_is_recompiled_by_the_parent_and_served() {
     let r = rig(2);
     let bytes = wat_unique(6);
@@ -257,7 +249,6 @@ fn a_tampered_entry_is_recompiled_by_the_parent_and_served() {
     assert_eq!(r.opens(r.k(), &bytes, &healed), Ok(()), "the rewritten entry verifies under K (ADR-0119 D5)");
 }
 
-#[test]
 fn a_tampered_entry_never_reaches_the_worker_even_resealed() {
     // The attacker-controlled bytes must not be re-tagged: reseal verifies under K first.
     let r = rig(2);
@@ -285,7 +276,6 @@ fn a_tampered_entry_never_reaches_the_worker_even_resealed() {
 
 // ---------------------------------------------------------------------------------------------- B6
 
-#[test]
 fn concurrent_asks_for_one_sha_compile_once() {
     const N: usize = 6;
     let r = rig(4);
@@ -315,7 +305,6 @@ fn concurrent_asks_for_one_sha_compile_once() {
 
 // ---------------------------------------------------------------------------------------------- B7
 
-#[test]
 fn a_reload_ask_takes_the_principals_ring_turn() {
     let r = rig(1);
     let bytes = wat_unique(9);
@@ -345,7 +334,6 @@ fn a_reload_ask_takes_the_principals_ring_turn() {
 
 // ---------------------------------------------------------------------------------------------- B14
 
-#[test]
 fn the_pinned_runner_is_served_from_the_memo() {
     let r = rig(2);
     let bytes = wat_unique(10);
@@ -369,7 +357,6 @@ fn the_pinned_runner_is_served_from_the_memo() {
     assert_eq!(r.spawned(), 1, "only the seed compiled");
 }
 
-#[test]
 fn an_unpinned_sha_is_never_memoized() {
     let r = rig(2);
     let bytes = wat_unique(11);
@@ -383,7 +370,6 @@ fn an_unpinned_sha_is_never_memoized() {
     assert_eq!((st.file_reads, st.verifies, st.memo_hits), (2, 2, 0), "each ask of an ordinary sha reads and verifies: {st:?}");
 }
 
-#[test]
 fn a_memo_is_per_boot_key_so_a_new_server_serves_its_own_key() {
     let r = rig(2);
     let bytes = wat_unique(12);
@@ -402,7 +388,6 @@ fn a_memo_is_per_boot_key_so_a_new_server_serves_its_own_key() {
 
 // ------------------------------------------------------------------------------ reload, flights, memo bound
 
-#[test]
 fn a_tampered_entry_is_recompiled_on_a_reload_ask_too() {
     let r = rig(2);
     let bytes = wat_unique(20);
@@ -427,7 +412,6 @@ fn a_tampered_entry_is_recompiled_on_a_reload_ask_too() {
 /// class, not queue behind that reload's flight: with a 2 s deadline (the compile CPU limit) it has no time to
 /// wait for a slot and answers busy at once. As a follower of the reload's flight it would wait out its whole
 /// deadline and answer deadline.
-#[test]
 fn a_first_ask_does_not_wait_behind_another_principals_reload_turn() {
     let r = rig(1);
     let bytes = wat_unique(21);
@@ -461,7 +445,6 @@ fn a_first_ask_does_not_wait_behind_another_principals_reload_turn() {
     assert_eq!(r.opens(s.boot_key(), &bytes, &e), Ok(()));
 }
 
-#[test]
 fn the_memo_holds_a_bounded_number_of_runners() {
     use crate::compile_cache::artifact::MEMO_MAX_ENTRIES;
     let r = rig(2);
@@ -489,7 +472,6 @@ fn the_memo_holds_a_bounded_number_of_runners() {
     assert!(end.verifies - mid.verifies >= (n - MEMO_MAX_ENTRIES) as u64, "and verified again: {mid:?} -> {end:?}");
 }
 
-#[test]
 fn a_malformed_sha_reads_nothing_and_compiles_nothing() {
     let r = rig(1);
     let good = hex_of(&wat_unique(30));
@@ -520,7 +502,6 @@ fn a_malformed_sha_reads_nothing_and_compiles_nothing() {
     assert_eq!(r.spawned(), 0);
 }
 
-#[test]
 fn a_sha_pinned_after_the_server_is_built_is_memoized() {
     let r = rig(2);
     let bytes = wat_unique(31);
@@ -536,7 +517,6 @@ fn a_sha_pinned_after_the_server_is_built_is_memoized() {
     assert_eq!(a, b);
 }
 
-#[test]
 fn a_blob_whose_hash_differs_from_the_asked_sha_is_missing() {
     let r = rig(1);
     let asked = wat_unique(32);
@@ -550,7 +530,6 @@ fn a_blob_whose_hash_differs_from_the_asked_sha_is_missing() {
     assert!(!r.entry_path(&asked).exists() && !r.entry_path(&other).exists());
 }
 
-#[test]
 fn a_follower_gets_the_leaders_failure() {
     let r = rig(2);
     let bytes = wat_unique(34);
@@ -588,7 +567,6 @@ fn a_follower_gets_the_leaders_failure() {
 /// `#[cfg(test)]`: while set, the server's own entry-file reads find nothing, as when an entry keeps vanishing after
 /// the compile child's open of it). Every pass then sees a build and no usable entry. With no deadline the ask must
 /// still end: busy, retry in a second.
-#[test]
 fn an_entry_that_keeps_vanishing_answers_busy_not_forever() {
     let r = rig(2);
     let bytes = wat_unique(40);
@@ -623,7 +601,6 @@ fn an_entry_that_keeps_vanishing_answers_busy_not_forever() {
 
 /// Six simultaneous reloads of one missing sha from three principals share the ring's one compile: a herd's
 /// later askers must not run out of passes while the compile waits for its turn.
-#[test]
 fn a_reload_herd_shares_one_compile_and_none_is_busy() {
     let r = rig(1);
     let bytes = wat_unique(42);
@@ -662,7 +639,6 @@ fn a_reload_herd_shares_one_compile_and_none_is_busy() {
     assert_eq!(r.opens(s.boot_key(), &bytes, &entries[0]), Ok(()));
 }
 
-#[test]
 fn two_reload_askers_share_one_compile_through_the_ring() {
     let r = rig(1);
     let bytes = wat_unique(41);
@@ -694,4 +670,44 @@ fn two_reload_askers_share_one_compile_through_the_ring() {
     assert_eq!(r.spawned(), 1, "one compile for both principals' reloads");
     assert_eq!(ea, eb);
     assert_eq!(r.opens(s.boot_key(), &bytes, &ea), Ok(()));
+}
+
+#[test]
+fn artifact_accessor_hit_miss_boot_key_and_errors() {
+    a_hit_is_served_as_boot_key_bytes_without_a_compile();
+    the_boot_key_is_per_boot_and_fresh_random_bytes();
+    the_boot_key_type_is_wiped_on_drop();
+    a_miss_compiles_stores_under_the_cache_key_and_serves_boot_key_bytes();
+    a_missing_blob_is_missing_not_failed_and_compiles_nothing();
+    a_compile_that_produces_no_component_is_failed_with_the_lazy_failure_and_stores_nothing();
+    a_busy_compile_is_failed_busy_with_retry_after();
+}
+
+#[test]
+fn artifact_accessor_tampering_and_concurrency() {
+    a_tampered_entry_is_recompiled_by_the_parent_and_served();
+    a_tampered_entry_never_reaches_the_worker_even_resealed();
+    concurrent_asks_for_one_sha_compile_once();
+    a_reload_ask_takes_the_principals_ring_turn();
+    the_pinned_runner_is_served_from_the_memo();
+}
+
+#[test]
+fn artifact_accessor_memo_bounds_and_validation() {
+    an_unpinned_sha_is_never_memoized();
+    a_memo_is_per_boot_key_so_a_new_server_serves_its_own_key();
+    a_tampered_entry_is_recompiled_on_a_reload_ask_too();
+    a_first_ask_does_not_wait_behind_another_principals_reload_turn();
+    the_memo_holds_a_bounded_number_of_runners();
+    a_malformed_sha_reads_nothing_and_compiles_nothing();
+    a_sha_pinned_after_the_server_is_built_is_memoized();
+    a_blob_whose_hash_differs_from_the_asked_sha_is_missing();
+}
+
+#[test]
+fn artifact_accessor_herd_and_vanishing_entry() {
+    a_follower_gets_the_leaders_failure();
+    an_entry_that_keeps_vanishing_answers_busy_not_forever();
+    a_reload_herd_shares_one_compile_and_none_is_busy();
+    two_reload_askers_share_one_compile_through_the_ring();
 }

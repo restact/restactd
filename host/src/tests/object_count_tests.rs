@@ -330,7 +330,6 @@ async fn wait_for(what: &str, f: impl Fn() -> bool) -> bool {
 
 // ---- H1: the data plane --------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn h1_a_json_put_creating_past_the_cap_is_429_and_stores_nothing() {
     for b in backends(Some(2)) {
         let n = b.name;
@@ -363,7 +362,6 @@ async fn h1_a_json_put_creating_past_the_cap_is_429_and_stores_nothing() {
 
 // ---- H2: blobs and secret mounts -----------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn h2_blob_and_secret_creations_past_the_cap_are_429_and_write_no_secret() {
     for b in backends(Some(2)) {
         let n = b.name;
@@ -406,7 +404,6 @@ fn set_at_src(target: &str) -> String {
 const BOUND_SET: &str = r#"function invoke(i){ obj.set("k","v"); return "ok"; }"#;
 const BOUND_SET_CAUGHT: &str = r#"function invoke(i){ try { obj.set("k","v"); return "no-error"; } catch(e){ return "caught:" + (String(e && e.message).indexOf("quota") >= 0 ? "quota" : String(e && e.message)); } }"#;
 
-#[tokio::test(flavor = "multi_thread")]
 async fn h4_a_verb_creating_past_the_cap_gets_the_quota_code_at_the_call() {
     let Some(runner) = have_runner() else { return };
     for atomic in [false, true] {
@@ -457,7 +454,6 @@ async fn h4_a_verb_creating_past_the_cap_gets_the_quota_code_at_the_call() {
 
 /// One invocation that creates more objects than the owner has left. Atomically, the whole write
 /// set is discarded; either way the answer is `429` and the count never passes the cap.
-#[tokio::test(flavor = "multi_thread")]
 async fn h5_an_invocation_creating_more_than_the_remaining_budget_is_429() {
     let Some(runner) = have_runner() else { return };
     for atomic in [false, true] {
@@ -608,7 +604,6 @@ impl Store for Spy {
 /// A creation by the same owner lands between the call-time check and the commit. The commit's
 /// store write is the authoritative judge: the invocation answers `429`, none of its writes
 /// persist, and the counts stay exact.
-#[tokio::test(flavor = "multi_thread")]
 async fn h6_a_creation_landing_before_the_commit_is_refused_at_the_commit() {
     let Some(runner) = have_runner() else { return };
     for atomic in [false, true] {
@@ -651,7 +646,6 @@ async fn h6_a_creation_landing_before_the_commit_is_refused_at_the_commit() {
 
 /// The same race as h6, driven through a NATIVE verb: its commit takes the same refusal, so the
 /// invocation answers `429` and none of its writes persist.
-#[tokio::test(flavor = "multi_thread")]
 async fn h6b_a_creation_landing_before_a_native_verbs_commit_is_refused_at_the_commit() {
     for atomic in [false, true] {
         for b in backends(Some(2)) {
@@ -705,7 +699,6 @@ async fn h6b_a_creation_landing_before_a_native_verbs_commit_is_refused_at_the_c
 /// Without atomic buffering the bound object's create is still staged until the commit, so a
 /// foreign creation in the same invocation counts it: at one held and a cap of two, the bound
 /// create takes the last slot and the foreign create is refused.
-#[tokio::test(flavor = "multi_thread")]
 async fn h5b_a_synchronous_foreign_create_counts_the_staged_bound_create() {
     let Some(runner) = have_runner() else { return };
     for b in backends(Some(2)) {
@@ -731,7 +724,6 @@ async fn h5b_a_synchronous_foreign_create_counts_the_staged_bound_create() {
 
 // ---- H7, H8, H9, H10: who is charged -------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn h7_under_runs_as_owner_the_object_count_follows_the_owner() {
     let Some(runner) = have_runner() else { return };
     for b in backends(Some(2)) {
@@ -761,7 +753,6 @@ async fn h7_under_runs_as_owner_the_object_count_follows_the_owner() {
 
 /// A lifecycle hook runs as its registrant and creates under the registrant's count. At the cap
 /// the hook cannot create, and the write that triggered it still succeeds.
-#[tokio::test(flavor = "multi_thread")]
 async fn h8_a_hook_creation_is_charged_to_the_registrant_and_never_blocks_the_trigger() {
     let Some(runner) = have_runner() else { return };
     for b in backends(Some(2)) {
@@ -810,7 +801,6 @@ async fn h8_a_hook_creation_is_charged_to_the_registrant_and_never_blocks_the_tr
 }
 
 /// A delegated token acts as its subject: the subject's count is charged, not the actor's.
-#[tokio::test(flavor = "multi_thread")]
 async fn h9_a_delegated_write_charges_the_subject_not_the_actor() {
     for b in backends(Some(1)) {
         let n = b.name;
@@ -858,7 +848,6 @@ async fn h9_a_delegated_write_charges_the_subject_not_the_actor() {
 }
 
 /// On an open host every caller is the anonymous principal, one shared count.
-#[tokio::test(flavor = "multi_thread")]
 async fn h10_anonymous_callers_share_one_count_on_an_open_host() {
     for b in local_backends(Some(2)) {
         let n = b.name;
@@ -879,7 +868,6 @@ async fn h10_anonymous_callers_share_one_count_on_an_open_host() {
 
 /// On an authenticated host an anonymous caller of a public action charges `anonymous` for what
 /// the verb creates.
-#[tokio::test(flavor = "multi_thread")]
 async fn h10b_an_anonymous_public_action_charges_the_anonymous_count() {
     let Some(runner) = have_runner() else { return };
     for b in local_backends(Some(1)) {
@@ -903,7 +891,6 @@ async fn h10b_an_anonymous_public_action_charges_the_anonymous_count() {
 // ---- H11, H12, H13: order, the hidden object, the operator ---------------------------------
 
 /// A write to a stored object the caller cannot see answers like a write to an empty path.
-#[tokio::test(flavor = "multi_thread")]
 async fn h11_a_write_to_a_hidden_object_answers_like_an_empty_path_at_the_cap() {
     for b in backends(Some(2)) {
         let n = b.name;
@@ -939,7 +926,6 @@ async fn h11_a_write_to_a_hidden_object_answers_like_an_empty_path_at_the_cap() 
 /// Inside an atomic invocation the staged creations count toward a hidden object's answer too:
 /// with one held and a cap of two, after one staged create a hidden object answers `quota` like
 /// the empty path beside it.
-#[tokio::test(flavor = "multi_thread")]
 async fn h11b_a_hidden_object_in_an_atomic_frame_answers_like_an_empty_path() {
     let Some(runner) = have_runner() else { return };
     for b in backends(Some(2)) {
@@ -975,7 +961,6 @@ async fn h11b_a_hidden_object_in_an_atomic_frame_answers_like_an_empty_path() {
 
 /// The count is judged before the ancestor-claim probe: at the cap a create that would also be an
 /// ancestor claim answers `429` and the probe never runs.
-#[tokio::test(flavor = "multi_thread")]
 async fn h12_the_count_is_judged_before_the_ancestor_probe() {
     for b in backends(Some(1)) {
         let n = b.name;
@@ -1005,7 +990,6 @@ async fn h12_the_count_is_judged_before_the_ancestor_probe() {
 }
 
 /// The operator's ancestor-claim signal exempts the claim, not the count.
-#[tokio::test(flavor = "multi_thread")]
 async fn h13_the_operator_signal_does_not_exempt_the_count() {
     // The operator is the fixed subject `op`, whose count outlives a test on PostgreSQL, so Mem and Fs only.
     for b in local_backends(Some(2)) {
@@ -1034,7 +1018,6 @@ async fn h13_the_operator_signal_does_not_exempt_the_count() {
 }
 
 /// A reown moves counts and is never refused, even into an owner past the cap.
-#[tokio::test(flavor = "multi_thread")]
 async fn h13b_a_reown_over_the_cap_succeeds_and_moves_the_counts() {
     for b in backends(Some(2)) {
         let n = b.name;
@@ -1073,7 +1056,6 @@ fn h14_the_cap_parser_reads_unset_empty_and_off_as_no_cap_and_numbers_as_the_cap
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn h14_no_cap_never_refuses_and_still_counts_and_a_cap_of_zero_refuses_every_creation() {
     for b in backends(None) {
         let n = b.name;
@@ -1136,7 +1118,6 @@ async fn h14b_counts_kept_without_a_cap_bind_when_a_cap_is_set_later() {
 
 // ---- H17: admin reset ------------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn h17_an_admin_reset_clears_the_counts() {
     for b in local_backends(Some(2)) {
         let n = b.name;
@@ -1155,4 +1136,39 @@ async fn h17_an_admin_reset_clears_the_counts() {
         assert_created(&put_json(&st, &alice, &format!("{t}/d")).await, &format!("[{n}]"));
         drop(b.dir);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn h1_to_h6_object_count_put_verb_and_commit_cases() {
+    h1_a_json_put_creating_past_the_cap_is_429_and_stores_nothing().await;
+    h2_blob_and_secret_creations_past_the_cap_are_429_and_write_no_secret().await;
+    h4_a_verb_creating_past_the_cap_gets_the_quota_code_at_the_call().await;
+    h5_an_invocation_creating_more_than_the_remaining_budget_is_429().await;
+    h6_a_creation_landing_before_the_commit_is_refused_at_the_commit().await;
+    h6b_a_creation_landing_before_a_native_verbs_commit_is_refused_at_the_commit().await;
+    h5b_a_synchronous_foreign_create_counts_the_staged_bound_create().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn h7_to_h10_object_count_owner_hook_delegated_and_anon_cases() {
+    h7_under_runs_as_owner_the_object_count_follows_the_owner().await;
+    h8_a_hook_creation_is_charged_to_the_registrant_and_never_blocks_the_trigger().await;
+    h9_a_delegated_write_charges_the_subject_not_the_actor().await;
+    h10_anonymous_callers_share_one_count_on_an_open_host().await;
+    h10b_an_anonymous_public_action_charges_the_anonymous_count().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn h11_to_h13_object_count_hidden_probe_operator_and_reown_cases() {
+    h11_a_write_to_a_hidden_object_answers_like_an_empty_path_at_the_cap().await;
+    h11b_a_hidden_object_in_an_atomic_frame_answers_like_an_empty_path().await;
+    h12_the_count_is_judged_before_the_ancestor_probe().await;
+    h13_the_operator_signal_does_not_exempt_the_count().await;
+    h13b_a_reown_over_the_cap_succeeds_and_moves_the_counts().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn h14_and_h17_object_count_uncapped_zero_and_reset_cases() {
+    h14_no_cap_never_refuses_and_still_counts_and_a_cap_of_zero_refuses_every_creation().await;
+    h17_an_admin_reset_clears_the_counts().await;
 }

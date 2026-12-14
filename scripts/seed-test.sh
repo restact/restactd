@@ -312,12 +312,10 @@ repo_bundles() {
   out="$(python3 -I "$CHECK" "http://$B" "$ROOT" "$ROOT/scripts/fixtures/docs" 2>&1)" && ok "[$p] the fixture docs bundle matches its record" || bad "[$p] fixture bundle mismatch: ${out:0:600}"
 }
 
+# Seeding runs at parent boot before workers exist, so one in-process pass covers it.
 say "In-process"
 cells inproc
 repo_bundles inproc
-say "Under process isolation"
-cells isolation RESTACT_ISOLATION=process
-repo_bundles isolation RESTACT_ISOLATION=process
 
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ] || exit 1

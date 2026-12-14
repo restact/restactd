@@ -394,15 +394,13 @@ if [ "$SENDBUF" = 1 ]; then
   for v in "64KiB" "" "100" "-1"; do refuse_boot RESTACT_SEND_BUFFER_BYTES "$v"; done
 fi
 
-# Process isolation needs a data directory, so it runs on Fs only.
+# Response-budget and live-window accounting run in the parent HTTP/SSE layer; no worker IPC difference.
 matrix inproc/mem mem
 matrix inproc/fs fs
-matrix isolation/fs fs RESTACT_ISOLATION=process
 
 if [ "$HAVE_JS" = 1 ]; then
   live_window inproc/mem mem
   live_window inproc/fs fs
-  live_window isolation/fs fs RESTACT_ISOLATION=process
 else
   echo "  (skip) B8: the JS runner is not built"
 fi

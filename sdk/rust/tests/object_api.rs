@@ -1,0 +1,116 @@
+//! Typed property values (ADR-0136 D1) and binary writes (`set_bytes`/`set_bytes_at`) on the
+//! SDK's `object` module (feature `object`), plus optional RFC 8785 JSON conversions (feature
+//! `json`).
+//!
+//! Run: `cargo test --features object,json --test object_api`.
+#![cfg(feature = "object")]
+
+use restact_sdk::object::{self, PropertyValue};
+use restact_sdk::Error;
+
+#[test]
+fn property_value_variants_and_set_bytes_signatures() {
+    // Exhaustive match: a third case (or a renamed one) breaks this loudly.
+    for v in [PropertyValue::Text("abc".into()), PropertyValue::Json("5".into())] {
+        match v {
+            PropertyValue::Text(s) => assert_eq!(s, "abc"),
+            PropertyValue::Json(t) => assert_eq!(t, "5"),
+        }
+    }
+
+    // Content type first, then bytes (WIT argument order); `_at` takes path first, like `set_at`.
+    let set_bytes_fn: fn(&str, &[u8]) -> Result<(), Error> = object::set_bytes;
+    let set_bytes_at_fn: fn(&str, &str, &[u8]) -> Result<(), Error> = object::set_bytes_at;
+    let _ = (set_bytes_fn, set_bytes_at_fn);
+}
+
+#[cfg(feature = "json")]
+mod json {
+    use super::PropertyValue;
+    use serde_json::{json, Value};
+
+    fn to_pv(v: Value) -> Result<PropertyValue, restact_sdk::Error> {
+        PropertyValue::try_from(v)
+    }
+    fn to_value(p: PropertyValue) -> Result<Value, restact_sdk::Error> {
+        Value::try_from(p)
+    }
+    fn text(p: &PropertyValue) -> &str {
+        match p {
+            PropertyValue::Text(s) | PropertyValue::Json(s) => s,
+        }
+    }
+
+    #[test]
+    fn value_conversions_errors_and_round_trip() {
+        // Value -> PropertyValue: strings become raw unquoted Text; non-strings become canonical
+        // (RFC 8785) Json; top-level null is invalid-input.
+        let to_pv_text_cases = [
+            ("plain string", json!("abc"), "abc"),
+            ("numeric string stays text", json!("5"), "5"),
+            ("empty string", json!(""), ""),
+        ];
+        for (label, input, expected) in to_pv_text_cases {
+            let p = to_pv(input).unwrap();
+            assert!(
+                matches!(p, PropertyValue::Text(ref s) if s == expected),
+                "{label}: got {}",
+                text(&p)
+            );
+        }
+
+        let to_pv_json_cases = [
+            ("integer", json!(5), "5"),
+            ("bool", json!(true), "true"),
+            ("array", json!([1, 2]), "[1,2]"),
+            // Keys sorted (RFC 8785), no whitespace, nested null kept as data.
+            ("object with sorted keys and nested null", json!({"z": 1, "a": [null, "x"]}), r#"{"a":[null,"x"],"z":1}"#),
+            // A number with a fraction round-trips through its shortest form.
+            ("float", json!(1.5), "1.5"),
+        ];
+        for (label, input, expected) in to_pv_json_cases {
+            let p = to_pv(input).unwrap();
+            assert!(
+                matches!(p, PropertyValue::Json(ref t) if t == expected),
+                "{label}: got {}",
+                text(&p)
+            );
+        }
+
+        let e = to_pv(Value::Null).expect_err("top-level null is not a value");
+        assert_eq!(e.code, "invalid-input", "top-level null error code");
+
+        // PropertyValue -> Value: Text maps to String; Json parses; one stored form for JSON string.
+        let to_val_cases = [
+            ("text abc", PropertyValue::Text("abc".into()), json!("abc")),
+            ("text 5", PropertyValue::Text("5".into()), json!("5")),
+            ("json 5", PropertyValue::Json("5".into()), json!(5)),
+            ("json object", PropertyValue::Json(r#"{"a":[1]}"#.into()), json!({"a": [1]})),
+            ("json true", PropertyValue::Json("true".into()), json!(true)),
+            ("json string collapses to string", PropertyValue::Json(r#""abc""#.into()), json!("abc")),
+        ];
+        for (label, pv, expected) in to_val_cases {
+            assert_eq!(to_value(pv).unwrap(), expected, "{label}");
+        }
+
+        // Malformed or top-level null JSON payload -> invalid-input.
+        for bad in ["{oops", "", "null"] {
+            let e = to_value(PropertyValue::Json(bad.into())).expect_err(bad);
+            assert_eq!(e.code, "invalid-input", "Json({bad:?})");
+        }
+
+        // Round-trip Value -> PropertyValue -> Value.
+        for v in [
+            json!("abc"),
+            json!("5"),
+            json!(5),
+            json!(1.5),
+            json!(false),
+            json!([1, "a"]),
+            json!({"a": {"b": [null]}}),
+        ] {
+            let back = to_value(to_pv(v.clone()).unwrap()).unwrap();
+            assert_eq!(back, v, "round-trip for {v}");
+        }
+    }
+}

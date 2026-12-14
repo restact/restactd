@@ -221,7 +221,6 @@ fn run_tree_n(what: &'static str, frames: Vec<Frame>, repeat: usize) -> Vec<Outc
 
 /// Sanity: the fixtures link, compose and finish when nothing is near a wall. Without this a
 /// broken fixture would turn every timeout cell below into a vacuous pass.
-#[test]
 fn fixture_chain_completes_when_within_every_wall() {
     let out = run_tree("fixture sanity", vec![("wl:r", 5_000, 50, Some("wl:m")), ("wl:m", 5_000, 50, Some("wl:l")), ("wl:l", 5_000, 50, None)]);
     for (name, r, took) in &out {
@@ -233,7 +232,6 @@ fn fixture_chain_completes_when_within_every_wall() {
 /// (a) Eight frames, each well inside its own 1000 ms wall (900 ms of sleep) but 7200 ms end to
 /// end, against a root wall of 1000 ms: the tree ends in a timeout at the root's wall, long before
 /// the chain's total.
-#[test]
 fn a_tree_whose_frames_each_fit_but_together_exceed_the_root_wall_is_cut_at_the_root_wall() {
     let frames = ["wl:f0", "wl:f1", "wl:f2", "wl:f3", "wl:f4", "wl:f5", "wl:f6", "wl:f7"];
     let tree = frames.iter().enumerate().map(|(i, r)| (*r, 1_000, 900, frames.get(i + 1).copied())).collect();
@@ -246,7 +244,6 @@ fn a_tree_whose_frames_each_fit_but_together_exceed_the_root_wall_is_cut_at_the_
 
 /// (b) A child deployed with a far larger wall (60 s) than the root (800 ms) is still cut at the
 /// root's deadline; the child would sleep 8 s.
-#[test]
 fn a_child_with_a_larger_wall_is_cut_at_the_root_deadline() {
     let out = run_tree("larger child wall", vec![("wl:r", 800, 300, Some("wl:big")), ("wl:big", 60_000, 8_000, None)]);
     for (name, r, took) in out {
@@ -257,7 +254,6 @@ fn a_child_with_a_larger_wall_is_cut_at_the_root_deadline() {
 
 /// (c) A child whose own wall (400 ms) is below the time left in the tree (20 s) times out at its
 /// own wall; it would sleep 8 s.
-#[test]
 fn a_child_with_a_smaller_wall_still_times_out_at_its_own_wall() {
     let out = run_tree("smaller child wall", vec![("wl:r", 20_000, 0, Some("wl:short")), ("wl:short", 400, 8_000, None)]);
     for (name, r, took) in out {
@@ -270,7 +266,6 @@ fn a_child_with_a_smaller_wall_still_times_out_at_its_own_wall() {
 /// (d) A frame that would start after the tree deadline does not run: the root's wait is cut at its
 /// 500 ms wall, then it composes a child that would sleep 8 s. (The "no fuel charged" half of the
 /// rule is not observable here; elapsed time is the proxy.)
-#[test]
 fn a_frame_starting_after_the_tree_deadline_does_not_run() {
     let out = run_tree("late child", vec![("wl:r", 500, 2_000, Some("wl:late")), ("wl:late", 60_000, 8_000, None)]);
     for (name, r, took) in out {
@@ -287,7 +282,6 @@ fn a_frame_starting_after_the_tree_deadline_does_not_run() {
 // guest's `realloc`, which is an epoch check, so compose cannot carry this case.)
 
 /// Ok 200 ms past the wall must end a timeout.
-#[test]
 fn a_frame_returning_ok_after_its_wall_following_uncut_host_calls_is_a_timeout() {
     for (name, r, took) in run_tree_n("drip root", vec![("wl:d", 200, 5, None)], 80) {
         assert!(took >= Duration::from_millis(350), "{name}: the drip did not run its 400 ms ({took:?}); the cell proves nothing");
@@ -297,7 +291,6 @@ fn a_frame_returning_ok_after_its_wall_following_uncut_host_calls_is_a_timeout()
 
 /// The same frame as a composed child under a root whose own wall is far off: the child's own wall
 /// is what ends it, and the request ends a timeout.
-#[test]
 fn a_composed_frame_returning_ok_after_its_own_wall_is_a_timeout() {
     let tree = vec![("wl:r", 20_000, 0, Some("wl:d")), ("wl:d", 200, 5, None)];
     for (name, r, took) in run_tree_n("drip child", tree, 80) {
@@ -307,7 +300,6 @@ fn a_composed_frame_returning_ok_after_its_own_wall_is_a_timeout() {
 }
 
 /// Control: the same drip inside a wall that holds answers Ok.
-#[test]
 fn a_frame_returning_ok_inside_its_wall_after_the_same_host_calls_answers_ok() {
     for (name, r, took) in run_tree_n("drip in time", vec![("wl:d", 5_000, 5, None)], 80) {
         assert!(r.is_ok(), "{name}: a frame inside its wall must answer Ok, got {r:?} after {took:?}");
@@ -316,7 +308,6 @@ fn a_frame_returning_ok_inside_its_wall_after_the_same_host_calls_answers_ok() {
 }
 
 /// Control: a composed child inside its wall under a root inside its own answers Ok.
-#[test]
 fn a_composed_frame_returning_ok_inside_every_wall_answers_ok() {
     let tree = vec![("wl:r", 20_000, 0, Some("wl:d")), ("wl:d", 5_000, 5, None)];
     for (name, r, took) in run_tree_n("drip child in time", tree, 80) {
@@ -366,7 +357,6 @@ fn run_write_drip(what: &'static str, wall_ms: u64, atomic: bool) -> Vec<WriteOu
 
 /// A write buffered by a frame that then returns Ok past its wall is discarded with the timeout:
 /// the verdict comes before the commit, at both consistency levels.
-#[test]
 fn a_late_success_discards_the_writes_it_buffered() {
     for atomic in [false, true] {
         for (name, r, stored) in run_write_drip("late write", 200, atomic) {
@@ -378,7 +368,6 @@ fn a_late_success_discards_the_writes_it_buffered() {
 }
 
 /// Control: the same frame inside its wall commits the write, so the cell above can fail.
-#[test]
 fn an_in_time_success_commits_the_write() {
     for atomic in [false, true] {
         for (name, r, stored) in run_write_drip("in-time write", 5_000, atomic) {
@@ -446,7 +435,6 @@ fn run_late_effect(what: &'static str, late: Late, wall_ms: u64) -> Vec<LateOutc
 }
 
 /// A frame that runs past its wall and then writes another object ends `504` and the write does not land.
-#[test]
 fn a_set_at_a_frame_starts_after_its_wall_does_not_land() {
     for o in run_late_effect("late set-at", Late::SetAt, 200) {
         assert!(is_timeout(&o.result), "{}: want a timeout, got {:?}", o.backend, o.result);
@@ -455,7 +443,6 @@ fn a_set_at_a_frame_starts_after_its_wall_does_not_land() {
 }
 
 /// Control: the same frame inside its wall writes the object, so the cell above can fail.
-#[test]
 fn a_set_at_inside_the_wall_lands() {
     for o in run_late_effect("in-time set-at", Late::SetAt, 5_000) {
         assert!(o.result.is_ok(), "{}: want Ok, got {:?}", o.backend, o.result);
@@ -464,7 +451,6 @@ fn a_set_at_inside_the_wall_lands() {
 }
 
 /// A frame that runs past its wall and then publishes ends `504` and no event reaches the bus.
-#[test]
 fn a_publish_a_frame_starts_after_its_wall_emits_no_event() {
     for o in run_late_effect("late publish", Late::Publish, 200) {
         assert!(is_timeout(&o.result), "{}: want a timeout, got {:?}", o.backend, o.result);
@@ -473,10 +459,36 @@ fn a_publish_a_frame_starts_after_its_wall_emits_no_event() {
 }
 
 /// Control: the same frame inside its wall publishes, so the cell above can fail.
-#[test]
 fn a_publish_inside_the_wall_reaches_the_bus() {
     for o in run_late_effect("in-time publish", Late::Publish, 5_000) {
         assert!(o.result.is_ok(), "{}: want Ok, got {:?}", o.backend, o.result);
         assert!(o.pinged, "{}: the in-time publish did not reach the bus", o.backend);
     }
+}
+
+#[test]
+fn tree_deadline_chain_and_frame_wall_cases() {
+    fixture_chain_completes_when_within_every_wall();
+    a_tree_whose_frames_each_fit_but_together_exceed_the_root_wall_is_cut_at_the_root_wall();
+    a_child_with_a_larger_wall_is_cut_at_the_root_deadline();
+    a_child_with_a_smaller_wall_still_times_out_at_its_own_wall();
+    a_frame_starting_after_the_tree_deadline_does_not_run();
+}
+
+#[test]
+fn tree_deadline_late_ok_and_buffered_write_cases() {
+    a_frame_returning_ok_after_its_wall_following_uncut_host_calls_is_a_timeout();
+    a_composed_frame_returning_ok_after_its_own_wall_is_a_timeout();
+    a_frame_returning_ok_inside_its_wall_after_the_same_host_calls_answers_ok();
+    a_composed_frame_returning_ok_inside_every_wall_answers_ok();
+    a_late_success_discards_the_writes_it_buffered();
+    an_in_time_success_commits_the_write();
+}
+
+#[test]
+fn tree_deadline_set_at_and_publish_after_wall_cases() {
+    a_set_at_a_frame_starts_after_its_wall_does_not_land();
+    a_set_at_inside_the_wall_lands();
+    a_publish_a_frame_starts_after_its_wall_emits_no_event();
+    a_publish_inside_the_wall_reaches_the_bus();
 }

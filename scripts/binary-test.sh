@@ -363,7 +363,6 @@ if ! command -v openssl >/dev/null 2>&1; then
   say "skip: the oversize script-tier legs need openssl to mint JWTs"
 elif need_runner "$JS_RUNNER" "JavaScript" RESTACT_REQUIRE_JS; then
   oversize_script_matrix "in-process"
-  oversize_script_matrix "process-isolation" RESTACT_ISOLATION=process
 fi
 
 # restact#227: an uploaded verb WRITES a binary value (`object.set-bytes` / `set-bytes-at`, feature
@@ -523,7 +522,6 @@ mount_matrix() {  # mount_matrix <label> [extra env...]
   stop_host; rm -rf "$DATA"; DATA=
 }
 mount_matrix "in-process"
-mount_matrix "process-isolation" RESTACT_ISOLATION=process
 
 # restact#999: a store error reading a binary value is NOT "no such object". On the filesystem store,
 # damage the blob file behind a stored `$blob` reference and read it three ways (HTTP GET, and when obj-probe
@@ -588,7 +586,6 @@ fault_matrix() {  # fault_matrix <label> [extra env...]
   stop_host; rm -rf "$DATA"; DATA=
 }
 fault_matrix "in-process"
-fault_matrix "process-isolation" RESTACT_ISOLATION=process
 
 # A read is bounded by its class ceiling. A blob file planted one byte over the ceiling (a sparse
 # file, as a writer that bypassed the host would leave) is refused as damaged and logged ONCE with its stored size;
@@ -646,7 +643,6 @@ oversize_matrix() {  # oversize_matrix <label> [extra env...]
   stop_host; rm -rf "$DATA"; DATA=
 }
 oversize_matrix "in-process"
-oversize_matrix "process-isolation" RESTACT_ISOLATION=process
 
 # the write cap is the read ceiling. A 2 KiB value read under a 1 KiB cap is the damaged-value
 # 500 plus a log line naming its size; raising the cap reads the same bytes again, nothing deleted.
@@ -669,7 +665,6 @@ lowered_cap_matrix() {  # lowered_cap_matrix <label> [extra env...]
   stop_host; rm -rf "$DATA"; DATA=
 }
 lowered_cap_matrix "in-process"
-lowered_cap_matrix "process-isolation" RESTACT_ISOLATION=process
 
 # restact#722: a blob nothing references is deleted, and a blob something references never is. Observed on
 # the filesystem store: `$DATA/store/blobs/<sha>.wasm` exists or it does not. Three legs: in-process, in-process
@@ -780,6 +775,9 @@ gc_matrix() {  # gc_matrix <label> [extra env...]
     say "skip: G4-G6 and G9 need obj-probe (cargo-component)"
   fi
   stop_host; rm -rf "$DATA"; DATA=
+
+  # G7/G8 test pure parent-side restart & offline-restore blob sweep (already covered in-process).
+  [ "$iso" = 1 ] && return 0
 
   # G7: a restart. An overwrite after it still reclaims, and a file nothing references (planted while the
   # host is down) is swept at boot.

@@ -11498,8 +11498,9 @@ mod tests {
     use super::{record_line, Outcome, Record, detail_names, detail_names_any, problem_detail, qin, reading_of, reads_real, repeated_field_outcome, Resp};
 
     #[test]
-    fn anchoring_is_off_for_an_implicit_server_and_for_the_binding_checks() {
+    fn runner_helpers_formatting_leak_scan_and_identity() {
         use std::sync::atomic::Ordering::Relaxed;
+        // Anchoring policy.
         let _g = crate::client::tests::FLAGS.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(super::advertised_binding(r#"{"service":{}}"#), "implicit");
         assert_eq!(super::advertised_binding(r#"{"service":{"objectBinding":"strict"}}"#), "strict");
@@ -11511,10 +11512,8 @@ mod tests {
             assert!(!super::Runner::anchoring(id), "{id} measures the absent object");
         }
         crate::client::COUPLED_BINDING.store(false, Relaxed);
-    }
 
-    #[test]
-    fn a_pass_note_shows_in_the_table_and_in_json_detail_and_a_bare_pass_keeps_detail_null() {
+        // Pass note formatting in text and JSON.
         let mut rec = Record::new("OPT/X-01", Outcome::Pass);
         rec.label = "doc §s".to_string();
         assert!(!record_line(&rec, true, false, false).contains('('), "a bare PASS has no suffix");
@@ -11523,10 +11522,8 @@ mod tests {
         assert!(record_line(&rec, true, false, false).ends_with(" (refused 400)"));
         let j: serde_json::Value = serde_json::from_str(&record_line(&rec, false, false, false)).unwrap();
         assert_eq!((j["result"].as_str(), j["detail"].as_str()), (Some("PASS"), Some("refused 400")));
-    }
 
-    #[test]
-    fn a_field_on_two_lines_is_refused_or_read_combined_and_nothing_else_passes() {
+        // Repeated field outcomes.
         let ok = |s, c, b| repeated_field_outcome(s, c, b).map_or_else(|e| format!("ERR {e}"), String::from);
         assert!(ok(400, "invalid-input", "").starts_with("refused"));
         assert!(ok(200, "", "one, two").starts_with("passed combined"));
@@ -11534,10 +11531,8 @@ mod tests {
         for (s, c, b) in [(200, "", "one"), (200, "", "two"), (422, "invalid-input", ""), (200, "", "two, one"), (200, "", " one, two "), (200, "", "one,two"), (200, "", ""), (403, "forbidden", ""), (500, "", "one, two"), (400, "forbidden", ""), (400, "", "")] {
             assert!(ok(s, c, b).starts_with("ERR"), "{s} {c:?} {b:?}");
         }
-    }
 
-    #[test]
-    fn a_leak_scan_passes_over_whole_tokens_only() {
+        // Leak scan passes over whole tokens only.
         let v = |j: &str| serde_json::from_str::<serde_json::Value>(j).unwrap();
         assert!(!super::json_names(&v(r#"{"id":"V99aS38PaYalicetsAzkvtmuRiRG64RmEKq9dcmhNimI"}"#), "alice"), "a whole token is passed over");
         assert!(super::json_names(&v(r#"{"x":[{"detail":"held by alice"}]}"#), "alice"), "a nested value is searched");
@@ -11545,20 +11540,14 @@ mod tests {
         assert!(super::json_names(&v(r#"{"instance":"acgx\/inner"}"#), "acgx/inner"), "an escaped path is searched decoded");
         assert!(super::json_names(&v(r#"{"t":"xxxxxxxxxxxxxxxxalice"}"#), "alice"), "21 characters is not a token");
         assert!(!super::json_names(&v(r#"{"t":"xxxxxxxxxxxxxxxxxalice"}"#), "alice"), "22 characters is");
-    }
 
-    #[test]
-    fn a_server_without_the_subject_kind_token_reads_real_and_one_advertising_it_does_not() {
+        // Identity reading, consistency, and read-tier implications.
         let set = |t: &[&str]| t.iter().map(|s| s.to_string()).collect::<std::collections::HashSet<_>>();
         assert!(reads_real(&set(&["caller-identity"])));
         assert!(reads_real(&set(&["identity-subject-kind", "identity-real"])));
         assert!(!reads_real(&set(&["caller-identity", "identity-subject-kind"])));
-        // On a server advertising the kind token a real name is refused, so the checks go red against it.
         assert!(reading_of(reads_real(&set(&["identity-subject-kind"])), "alice", "alice").is_err());
-    }
 
-    #[test]
-    fn a_reading_is_the_name_on_a_real_host_and_a_pairwise_identifier_otherwise() {
         let pw = "A".repeat(43);
         assert!(reading_of(true, "alice", "alice").is_ok());
         assert!(reading_of(true, &pw, "alice").is_err());
@@ -11566,6 +11555,34 @@ mod tests {
         assert!(reading_of(false, "alice", "alice").is_err());
         assert!(reading_of(false, &format!("{pw}+"), "alice").is_err());
         assert!(reading_of(false, &"A".repeat(21), "alice").is_err());
+
+        assert!(super::identity_consistency(&set(&["prop-matchers", "object-data-access"])).is_ok());
+        assert!(super::identity_consistency(&set(&["caller-identity"])).is_err());
+        assert!(super::identity_consistency(&set(&["caller-identity", "identity-subject-kind"])).is_ok());
+        let pw_set = ["caller-identity", "identity-subject-kind", "prop-matchers", "object-data-access"];
+        assert!(super::identity_consistency(&set(&pw_set)).is_err());
+        let mut with_ss = pw_set.to_vec();
+        with_ss.push("object-set-subject");
+        assert!(super::identity_consistency(&set(&with_ss)).is_ok());
+        let mut with_real = pw_set.to_vec();
+        with_real.push("identity-real");
+        assert!(super::identity_consistency(&set(&with_real)).is_ok());
+
+        assert!(super::read_tier_implications(&set(&[])).is_ok());
+        assert!(super::read_tier_implications(&set(&["object-data-read", "object-self-path"])).is_ok());
+        assert!(super::read_tier_implications(&set(&["object-data-access", "object-data-read", "object-cas"])).is_ok());
+        for broken in [
+            &["object-data-access"][..],
+            &["object-self-path"],
+            &["object-binary"],
+            &["verb-object-query"],
+            &["object-data-read", "object-cas"],
+            &["object-data-read", "object-remove"],
+            &["object-data-read", "object-set-subject"],
+            &["object-data-read", "object-binary-write"],
+        ] {
+            assert!(super::read_tier_implications(&set(broken)).is_err(), "{broken:?}");
+        }
     }
 
     fn problem(body: &str) -> Resp {
@@ -11587,17 +11604,13 @@ mod tests {
     }
 
     #[test]
-    fn a_replacing_deploy_may_answer_200_or_201_and_nothing_else() {
+    fn problem_detail_deploy_status_qin_and_schedule_helpers() {
         for (code, ok) in [(200, true), (201, true), (204, false), (202, false), (400, false), (409, false)] {
             let mut r = problem("{}");
             r.status = code;
             assert_eq!(super::deploy_replaced(&r).is_ok(), ok, "{code}");
         }
-    }
 
-    /// The parameter must be a whole word of the `detail` member and nothing else in the body.
-    #[test]
-    fn detail_names_matches_a_whole_word_of_the_detail_member_only() {
         let named = problem(r#"{"detail":"the parameter http is not recognized"}"#);
         assert!(detail_names(&named, "http").is_ok());
         for detail in [
@@ -11610,82 +11623,35 @@ mod tests {
             let r = problem(&format!(r#"{{"detail":"{detail}"}}"#));
             assert!(detail_names(&r, "http").is_err(), "{detail:?} does not name `http`");
         }
-        // `http` at the start and end of the detail, and next to punctuation, is a whole word.
         for detail in ["http is not recognized", "unrecognized: http", "unrecognized (http=true)", "`http`"] {
             let r = problem(&format!(r#"{{"detail":"{detail}"}}"#));
             assert!(detail_names(&r, "http").is_ok(), "{detail:?} names `http`");
         }
-        // Another member naming it does not count, and neither does a body without a string detail.
         assert!(detail_names(&problem(r#"{"type":"https://x/http","title":"http","detail":"nothing"}"#), "http").is_err());
         for body in ["not json", "{}", r#"{"detail":7}"#, r#"{"detail":null}"#] {
             assert!(detail_names(&problem(body), "http").is_err(), "{body}");
         }
-    }
 
-    #[test]
-    fn detail_names_any_accepts_any_listed_name_and_says_which_were_wanted() {
         let r = problem(r#"{"detail":"request_headers is not recognized"}"#);
         assert!(detail_names_any(&r, &["http", "request_headers"]).is_ok());
         let e = detail_names_any(&problem(r#"{"detail":"nothing to see"}"#), &["http", "request_headers"]).expect_err("names neither");
         assert!(e.contains("`http`") && e.contains("`request_headers`"), "{e}");
-    }
 
-    #[test]
-    fn problem_detail_is_the_detail_string_or_empty() {
         assert_eq!(problem_detail(&problem(r#"{"detail":"x y"}"#)), "x y");
         for body in ["", "[]", r#"{"detail":1}"#, "{"] {
             assert_eq!(problem_detail(&problem(body)), "", "{body:?}");
         }
-    }
 
-    #[test]
-    fn identity_consistency_follows_the_draft_musts() {
-        let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<std::collections::HashSet<String>>();
-        assert!(super::identity_consistency(&set(&["prop-matchers", "object-data-access"])).is_ok());
-        assert!(super::identity_consistency(&set(&["caller-identity"])).is_err());
-        assert!(super::identity_consistency(&set(&["caller-identity", "identity-subject-kind"])).is_ok());
-        let pw = ["caller-identity", "identity-subject-kind", "prop-matchers", "object-data-access"];
-        assert!(super::identity_consistency(&set(&pw)).is_err());
-        let mut ok = pw.to_vec();
-        ok.push("object-set-subject");
-        assert!(super::identity_consistency(&set(&ok)).is_ok());
-        let mut real = pw.to_vec();
-        real.push("identity-real");
-        assert!(super::identity_consistency(&set(&real)).is_ok());
-    }
-
-    #[test]
-    fn read_tier_implications_fail_on_the_first_broken_pair() {
-        let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<std::collections::HashSet<String>>();
-        assert!(super::read_tier_implications(&set(&[])).is_ok());
-        assert!(super::read_tier_implications(&set(&["object-data-read", "object-self-path"])).is_ok());
-        assert!(super::read_tier_implications(&set(&["object-data-access", "object-data-read", "object-cas"])).is_ok());
-        for broken in [
-            &["object-data-access"][..],
-            &["object-self-path"],
-            &["object-binary"],
-            &["verb-object-query"],
-            &["object-data-read", "object-cas"],
-            &["object-data-read", "object-remove"],
-            &["object-data-read", "object-set-subject"],
-            &["object-data-read", "object-binary-write"],
+        for (path, input, want) in [
+            ("/v1/x:f", "a b", "/v1/x:f?input=a%20b"),
+            ("/p", "x:y+z", "/p?input=x%3Ay%2Bz"),
+            ("/p", "A-z_0.9~", "/p?input=A-z_0.9~"),
+            ("/p", "100%", "/p?input=100%25"),
+            ("/p", "é", "/p?input=%C3%A9"),
         ] {
-            assert!(super::read_tier_implications(&set(broken)).is_err(), "{broken:?}");
+            assert_eq!(qin(path, input), want, "qin({path:?}, {input:?})");
         }
-    }
 
-    #[test]
-    fn qin_percent_encodes_the_input_bytes() {
-        assert_eq!(qin("/v1/x:f", "a b"), "/v1/x:f?input=a%20b");
-        assert_eq!(qin("/p", "x:y+z"), "/p?input=x%3Ay%2Bz");
-        assert_eq!(qin("/p", "A-z_0.9~"), "/p?input=A-z_0.9~");
-        assert_eq!(qin("/p", "100%"), "/p?input=100%25");
-        assert_eq!(qin("/p", "é"), "/p?input=%C3%A9");
-    }
-
-    #[test]
-    fn send_refuses_get_content_and_send_get_content_allows_it() {
-        // An unreachable base: the refusal comes before any connection, the allowed path reaches transport.
         let c = crate::client::Client::new("http://127.0.0.1:9".to_string(), None);
         let e = c.send("GET", "/v1/x:f", &[], Some(b"in")).err().unwrap_or_default();
         assert!(e.contains("GET with content"), "{e}");
@@ -11693,25 +11659,17 @@ mod tests {
         assert!(!ok.contains("GET with content"), "{ok}");
         let allowed = c.send_get_content("/v1/x:f", &[], b"in").err().unwrap_or_default();
         assert!(allowed.starts_with("transport"), "{allowed}");
-    }
 
-    use super::{floor_from_detail, openapi_path_key, quiet_window_secs};
-
-    /// The default floor must keep the 10 s schedules and the 16 s quiet window the checks always had.
-    #[test]
-    fn default_interval_keeps_the_sixteen_second_window() {
         assert_eq!(quiet_window_secs(10), 16);
         assert_eq!(quiet_window_secs(2), 8);
-    }
 
-    #[test]
-    fn floor_is_read_from_the_problem_detail() {
-        let body = r#"{"detail":"intervalSeconds=1 is below the server floor 10","status":400}"#;
-        assert_eq!(floor_from_detail(body), Some(10));
+        assert_eq!(floor_from_detail(r#"{"detail":"intervalSeconds=1 is below the server floor 10","status":400}"#), Some(10));
         assert_eq!(floor_from_detail(r#"{"detail":"intervalSeconds=1 is below the server floor 2."}"#), Some(2));
         assert_eq!(floor_from_detail(r#"{"detail":"target 'a:b' does not resolve to a deployed verb"}"#), None);
         assert_eq!(floor_from_detail("not json"), None);
     }
+
+    use super::{floor_from_detail, openapi_path_key, quiet_window_secs};
 
     /// The literal ids at the `call` sites in `src`. A first argument that is not a string
     /// literal panics: the guard could not see its id, so the call must be written with one.
@@ -11756,52 +11714,30 @@ mod tests {
     }
 
     #[test]
-    fn the_guard_sees_a_second_run_of_one_id() {
-        let src = r#"r.run("CORE/X-01", "d", Must, |c| ok); r.run(
+    fn runner_source_id_and_limit_invariants() {
+        // Guard selftest: duplicate run vs run+skip.
+        let dup_src = r#"r.run("CORE/X-01", "d", Must, |c| ok); r.run(
             "CORE/X-01", "d", Must, |c| ok); r.skip("CORE/X-01", "d", "why");"#;
-        assert_eq!(duplicates(&run_site_ids(src)), vec!["CORE/X-01".to_string()]);
-        // run + skip of one id is one check with two outcomes, not a duplicate.
-        let ok = r#"r.run("CORE/X-02", "d", Must, |c| ok); r.skip("CORE/X-02", "d", "why");"#;
-        assert!(duplicates(&run_site_ids(ok)).is_empty());
-    }
+        assert_eq!(duplicates(&run_site_ids(dup_src)), vec!["CORE/X-01".to_string()]);
+        let ok_src = r#"r.run("CORE/X-02", "d", Must, |c| ok); r.skip("CORE/X-02", "d", "why");"#;
+        assert!(duplicates(&run_site_ids(ok_src)).is_empty());
 
-    /// The runner source above the test module, with line endings normalized. The fixtures in
-    /// the tests below are not checks.
-    fn runner_source() -> String {
-        let src = include_str!("main.rs").replace("\r\n", "\n");
-        match src.split_once("#[cfg(test)]\nmod tests") {
-            Some((head, _)) => head.to_string(),
-            None => panic!("the test module marker moved; update runner_source"),
-        }
-    }
-
-    /// The core recommends a compute limit and requires only the wall-clock and memory limits, so
-    /// the compute check warns and a composed runaway may end at either limit.
-    #[test]
-    fn a_compute_limit_is_not_required() {
         let src = runner_source();
+
+        // Compute limit is SHOULD, and OPT/COMP-04 accepts both 504 timeout and 429 cpu-budget.
         assert!(src.contains(r#"r.run("CORE/LIM-02", Should,"#), "CORE/LIM-02 must stay a SHOULD check");
         let comp = &src[src.find(r#"r.run("OPT/COMP-04""#).expect("OPT/COMP-04 is registered")..];
         let comp = &comp[..comp.find("});").expect("the check ends")];
         assert!(comp.contains("504 =>") && comp.contains("429 =>"), "OPT/COMP-04 must accept 504 timeout and 429 cpu-budget");
-    }
 
-    /// restact#582: no two checks share an id.
-    #[test]
-    fn every_check_id_is_run_from_one_place() {
-        let ids = run_site_ids(&runner_source());
+        // Every check id is run from exactly one place.
+        let ids = run_site_ids(&src);
         assert!(ids.len() > 150, "the scan found only {} run sites; the pattern drifted", ids.len());
         assert_eq!(duplicates(&ids), Vec::<String>::new(), "check ids run from more than one place");
-    }
 
-    /// A skip or fail arm names a check that exists: an id with no run site is a typo or a
-    /// leftover from a removed check.
-    #[test]
-    fn every_skip_or_fail_id_has_a_run_site() {
-        let src = runner_source();
-        let runs: std::collections::BTreeSet<String> = run_site_ids(&src).into_iter().collect();
+        // Every skip/fail id has a run site.
+        let runs: std::collections::BTreeSet<String> = ids.into_iter().collect();
         let mut orphans: Vec<String> = site_ids(&src, "r.skip(").into_iter().chain(site_ids(&src, "r.fail(")).filter(|id| !runs.contains(id)).collect();
-        // The `for id in [...] { r.skip(id, ...) }` arrays carry ids as well.
         let mut rest = src.as_str();
         while let Some(at) = rest.find("for id in [") {
             rest = &rest[at + "for id in [".len()..];
@@ -11815,6 +11751,14 @@ mod tests {
         orphans.sort();
         orphans.dedup();
         assert_eq!(orphans, Vec::<String>::new(), "skip/fail ids with no run site");
+    }
+
+    fn runner_source() -> String {
+        let src = include_str!("main.rs").replace("\r\n", "\n");
+        match src.split_once("#[cfg(test)]\nmod tests") {
+            Some((head, _)) => head.to_string(),
+            None => panic!("the test module marker moved; update runner_source"),
+        }
     }
 
     /// Every string literal in `src` (plain, byte and raw), with its 1-based line. Comments are
@@ -12032,11 +11976,13 @@ mod tests {
         b.into_iter().collect()
     }
 
-    /// restact#425: the runner's report is public output, so a check label or title cites the
-    /// spec section, never a design-record id, an issue number or a bare decision id. Ids stay
-    /// in code comments.
+    /// restact#425: check labels carry no design-record id, and the guard skips test modules.
     #[test]
     fn check_labels_carry_no_design_record_id() {
+        let sample = "#[cfg(test)]\nmod t {\n fn x() { let _ = \"}\"; let _ = \"ADR-0009\"; }\n}\nfn prod() { let s = \"ADR-0001\"; }";
+        let lits: Vec<String> = string_literals(&without_test_modules(sample)).into_iter().map(|(_, l)| l).collect();
+        assert_eq!(lits, vec!["ADR-0001".to_string()]);
+
         let mut hits = Vec::new();
         for (line, lit) in string_literals(&without_test_modules(&include_str!("main.rs").replace("\r\n", "\n"))) {
             let c: Vec<char> = lit.chars().collect();
@@ -12055,68 +12001,34 @@ mod tests {
     }
 
     #[test]
-    fn the_label_guard_skips_a_test_module_and_scans_the_rest() {
-        let src = "#[cfg(test)]\nmod t {\n fn x() { let _ = \"}\"; let _ = \"ADR-0009\"; }\n}\nfn prod() { let s = \"ADR-0001\"; }";
-        let lits: Vec<String> = string_literals(&without_test_modules(src)).into_iter().map(|(_, l)| l).collect();
-        assert_eq!(lits, vec!["ADR-0001".to_string()]);
-    }
-
-    #[test]
     #[should_panic(expected = "needs a string-literal id")]
     fn a_non_literal_run_id_is_refused() {
         run_site_ids("r.run(id, \"d\", Must, |c| ok);");
     }
 
     #[test]
-    fn single_wildcard_unchanged() {
-        assert_eq!(openapi_path_key("docs/{id}:read"), "/v1/docs/{id}:read");
-    }
+    fn openapi_path_key_wildcard_and_colon_rules() {
+        let cases: &[(&str, &str)] = &[
+            ("docs/{id}:read", "/v1/docs/{id}:read"),
+            ("a/{id}/b/{id}:probe", "/v1/a/{id}/b/{id2}:probe"),
+            ("a/{id}/b/{id}/c/{id}:v", "/v1/a/{id}/b/{id2}/c/{id3}:v"),
+            ("docs:list", "/v1/docs:list"),
+            ("docs", "/v1/:docs"),
+            ("id2/{id}/id2/{id}:v", "/v1/id2/{id}/id2/{id2}:v"),
+            ("a/{id2}/{id}:v", "/v1/a/{id2}/{id}:v"),
+            ("a:b/{id}/c/{id}:v", "/v1/a:b/{id}/c/{id2}:v"),
+            (":bulkImport", "/v1/:bulkImport"),
+            ("noColon", "/v1/:noColon"),
+        ];
+        for (route, want) in cases {
+            assert_eq!(openapi_path_key(route), *want, "route={route:?}");
+        }
 
-    #[test]
-    fn two_wildcards_second_becomes_id2() {
-        assert_eq!(openapi_path_key("a/{id}/b/{id}:probe"), "/v1/a/{id}/b/{id2}:probe");
-    }
-
-    #[test]
-    fn three_wildcards_number_sequentially() {
-        assert_eq!(openapi_path_key("a/{id}/b/{id}/c/{id}:v"), "/v1/a/{id}/b/{id2}/c/{id3}:v");
-    }
-
-    #[test]
-    fn no_wildcards_unchanged() {
-        assert_eq!(openapi_path_key("docs:list"), "/v1/docs:list");
-        // No `:` at all: the whole string is the verb on the empty object path.
-        assert_eq!(openapi_path_key("docs"), "/v1/:docs");
-    }
-
-    #[test]
-    fn literal_id2_segment_is_not_a_wildcard() {
-        // A literal segment spelled `id2` (or `{id2}`) is left alone and does
-        // not consume a wildcard number.
-        assert_eq!(openapi_path_key("id2/{id}/id2/{id}:v"), "/v1/id2/{id}/id2/{id2}:v");
-        assert_eq!(openapi_path_key("a/{id2}/{id}:v"), "/v1/a/{id2}/{id}:v");
-    }
-
-    #[test]
-    fn splits_on_the_last_colon_like_the_host() {
-        // Mirrors `host/src/wasm_exec/types.rs::split_route` (`rsplit_once(':')`):
-        // a colon inside the object path belongs to the path, so its wildcards
-        // are still disambiguated; a route with no colon is a verb on the empty
-        // object path.
-        assert_eq!(openapi_path_key("a:b/{id}/c/{id}:v"), "/v1/a:b/{id}/c/{id2}:v");
-        assert_eq!(openapi_path_key(":bulkImport"), "/v1/:bulkImport");
-        assert_eq!(openapi_path_key("noColon"), "/v1/:noColon");
-    }
-
-    #[test]
-    fn genuinely_missing_route_still_fails_lookup() {
         let mut paths = serde_json::Map::new();
         paths.insert("/v1/a/{id}/b/{id2}:probe".into(), serde_json::json!({}));
         assert!(paths.contains_key(&openapi_path_key("a/{id}/b/{id}:probe")));
-        // Not the disambiguated key, and not a different route: absent.
         assert!(!paths.contains_key(&openapi_path_key("a/{id}/b/{id}:other")));
         assert!(!paths.contains_key(&openapi_path_key("a/{id}/c/{id}:probe")));
-        // The old literal key must not be what we look up for a multi-wildcard route.
         assert_ne!(openapi_path_key("a/{id}/b/{id}:probe"), "/v1/a/{id}/b/{id}:probe");
     }
 }

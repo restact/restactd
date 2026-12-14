@@ -277,9 +277,7 @@ jobs:
       - name: committed examples/*/bindings.rs match canonical wit/
         run: make check-bindings
       - name: OpenAPI x-restact validation
-        run: |
-          python -m pip install --quiet -r scripts/ci/requirements.txt
-          python openapi/scripts/validate.py
+        run: python openapi/scripts/validate.py
       - name: Playground JS tests (esc() output-encoding / XSS regression)
         run: node --test examples/playground/play.test.mjs
       - name: classify-changes self-test
@@ -818,7 +816,7 @@ jobs:
       # spans_tests::export_filter_admits_the_cluster_2_store_pg_target and
       # the two database_url_bogus tests in host/tests/adr0100_b6_c6_lib_boot.rs.
       - name: DB-free unit tests that exist only under --features postgres
-        run: 'cargo test -p restactd --features postgres --lib --test adr0100_b6_c6_lib_boot -- pg:: publish_local_fans_out export_filter_admits_the_cluster_2_store_pg_target database_url_bogus'
+        run: 'cargo test -p restactd --features postgres --lib --test adr0100_b6 -- pg:: publish_local_fans_out export_filter_admits_the_cluster_2_store_pg_target database_url_bogus'
       # ADR-0109 U1: the grants tests (host/src/tests/grants_tests.rs) add a PostgreSQL leg when the
       # feature is on AND a database is named; without the URL that leg prints SKIP and passes,
       # leaving the PG store of record untested. REQUIRE_PG turns a missing URL into a failure.
@@ -872,7 +870,7 @@ jobs:
           RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact
           RESTACT_PG_ALLOW_PLAINTEXT: "1"
           RESTACT_TEST_REQUIRE_PG: "1"
-        run: cargo test -p restactd --features postgres --test webhook_durable_store_boot
+        run: cargo test -p restactd --features postgres --test boot_config -- webhook_durable_store_boot
       # The two-node test deploys the JS counter/whoami verbs, so the JS runner TCB
       # must be built first (cargo-component, installed above).
       - name: Build JS runner (TCB)

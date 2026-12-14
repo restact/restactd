@@ -73,7 +73,6 @@ macro_rules! each_backend {
 
 // ---- 1: the same route -------------------------------------------------------------------------------
 
-#[tokio::test]
 async fn va1482_the_alias_invokes_a_function_and_an_action_like_the_canonical_spelling() {
     each_backend!(n, st, t, {
         deploy(&st, "alice", &format!("{t}:fx"), "kind=function&exec=public", &returns("fn-out")).await;
@@ -92,7 +91,6 @@ async fn va1482_the_alias_invokes_a_function_and_an_action_like_the_canonical_sp
     });
 }
 
-#[tokio::test]
 async fn va1482_the_alias_on_an_id_bound_route_names_the_same_object() {
     each_backend!(n, st, t, {
         let src = r#"function invoke(i){ return JSON.stringify({p: obj.path(), k: obj.get("k")}); }"#;
@@ -109,7 +107,6 @@ async fn va1482_the_alias_on_an_id_bound_route_names_the_same_object() {
     });
 }
 
-#[tokio::test]
 async fn va1482_the_management_reads_through_the_alias_equal_the_canonical_ones() {
     each_backend!(n, st, t, {
         deploy(&st, "alice", &format!("{t}:fx"), "kind=function&exec=public", &returns("fn-out")).await;
@@ -126,7 +123,6 @@ async fn va1482_the_management_reads_through_the_alias_equal_the_canonical_ones(
     });
 }
 
-#[tokio::test]
 async fn va1482_a_deploy_through_the_alias_creates_the_canonical_route_and_a_second_deploy_replaces_it() {
     each_backend!(n, st, t, {
         let alice = token("alice");
@@ -170,7 +166,6 @@ async fn va1482_a_deploy_through_the_alias_creates_the_canonical_route_and_a_sec
     });
 }
 
-#[tokio::test]
 async fn va1482_delete_and_policy_writes_through_the_alias_hit_the_canonical_route() {
     each_backend!(n, st, t, {
         let alice = token("alice");
@@ -190,7 +185,6 @@ async fn va1482_delete_and_policy_writes_through_the_alias_hit_the_canonical_rou
 
 // ---- 2: authorization sees the canonical path --------------------------------------------------------
 
-#[tokio::test]
 async fn va1482_a_verb_policy_decides_the_alias_as_it_decides_the_canonical_spelling() {
     each_backend!(n, st, t, {
         deploy(&st, "alice", &format!("{t}:pv"), "kind=action&exec=owner", &returns("secret-out")).await;
@@ -206,7 +200,6 @@ async fn va1482_a_verb_policy_decides_the_alias_as_it_decides_the_canonical_spel
     });
 }
 
-#[tokio::test]
 async fn va1482_an_object_policy_decides_an_alias_on_a_bound_verb_as_it_decides_the_canonical_spelling() {
     each_backend!(n, st, t, {
         let src = r#"function invoke(i){ return "got:" + String(obj.get("k")); }"#;
@@ -228,7 +221,6 @@ async fn va1482_an_object_policy_decides_an_alias_on_a_bound_verb_as_it_decides_
     });
 }
 
-#[tokio::test]
 async fn va1482_a_readers_matcher_gates_the_alias_as_it_gates_the_canonical_spelling() {
     each_backend!(n, st, t, {
         // The matcher's path is stored in the policy, never taken from the request, so the alias reaches
@@ -260,7 +252,6 @@ async fn va1482_a_readers_matcher_gates_the_alias_as_it_gates_the_canonical_spel
     });
 }
 
-#[tokio::test]
 async fn va1482_an_anonymous_management_write_through_the_alias_is_401_like_the_canonical_one() {
     each_backend!(n, st, t, {
         deploy(&st, "alice", &format!("{t}:mv"), "kind=function&exec=public", &returns("x")).await;
@@ -284,7 +275,6 @@ async fn va1482_an_anonymous_management_write_through_the_alias_is_401_like_the_
     });
 }
 
-#[tokio::test]
 async fn va1482_a_path_scoped_sub_token_gets_nothing_more_through_the_alias() {
     each_backend!(n, st, t, {
         let alice = token("alice");
@@ -317,7 +307,6 @@ async fn va1482_a_path_scoped_sub_token_gets_nothing_more_through_the_alias() {
     });
 }
 
-#[tokio::test]
 async fn va1482_a_read_only_delegation_admits_the_alias_exactly_as_it_admits_the_canonical_spelling() {
     each_backend!(n, st, t, {
         let alice = token("alice");
@@ -358,7 +347,6 @@ fn strict_state(store: Arc<dyn Store>, runner: &str) -> Arc<AppState> {
     st
 }
 
-#[tokio::test]
 async fn va1482_the_object_binding_gate_sees_the_canonical_object_for_an_alias_deploy() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
@@ -381,7 +369,6 @@ async fn va1482_the_object_binding_gate_sees_the_canonical_object_for_an_alias_d
 
 // ---- 3: a second :verb segment -----------------------------------------------------------------------
 
-#[tokio::test]
 async fn va1482_a_second_verb_segment_is_501_for_every_method_and_before_authentication() {
     each_backend!(n, st, t, {
         deploy(&st, "alice", &format!("{t}:x"), "kind=function&exec=public", &returns("x")).await;
@@ -405,7 +392,6 @@ async fn va1482_a_second_verb_segment_is_501_for_every_method_and_before_authent
     });
 }
 
-#[tokio::test]
 async fn va1482_a_dot_or_at_segment_is_refused_ahead_of_the_second_verb_501() {
     each_backend!(n, st, t, {
         for tail in [format!("{t}/../:x/:y"), format!("{t}/./:x/:y"), format!("{t}/@h/:x/:y"), format!("{t}/@h:x:y")] {
@@ -417,7 +403,6 @@ async fn va1482_a_dot_or_at_segment_is_refused_ahead_of_the_second_verb_501() {
 
 // ---- 4: the unbound root verb ------------------------------------------------------------------------
 
-#[tokio::test]
 async fn va1482_a_path_whose_first_segment_is_a_verb_is_an_unbound_verb_on_the_root() {
     // `/v1` is the only prefix this host serves (no configurable base URL), so the first segment is counted
     // after it.
@@ -466,7 +451,6 @@ fn va1482_a_declared_call_to_one_spelling_admits_the_other() {
     assert!(!call_allowed(&set(&[]), "a/:x"), "deny by default");
 }
 
-#[tokio::test]
 async fn va1482_compose_reaches_a_route_through_either_spelling_when_the_other_is_declared() {
     each_backend!(n, st, t, {
         deploy(&st, "alice", &format!("{t}:cx"), "kind=function&exec=public", &returns("callee")).await;
@@ -494,7 +478,6 @@ async fn va1482_compose_reaches_a_route_through_either_spelling_when_the_other_i
 /// The root-scope hole the canonical-path rule closes: an alias must not plant a root accessor. `{id}/:get` is
 /// `{id}:get`, a root-scope route, so a non-operator is refused 403 exactly as for the canonical spelling and
 /// nothing is stored.
-#[tokio::test]
 async fn va1482_an_alias_cannot_plant_a_root_scope_verb_for_a_non_operator() {
     each_backend!(n, st, t, {
         let bob = token("bob");
@@ -518,7 +501,6 @@ async fn va1482_an_alias_cannot_plant_a_root_scope_verb_for_a_non_operator() {
 /// The draft says a segment is never empty and does not say what a path with one answers, so only the
 /// security property is pinned: none of these runs a verb for a caller the canonical spelling refuses, and
 /// none of them reaches the verb as the unbound root verb or on a different object.
-#[tokio::test]
 async fn va1482_empty_segment_spellings_run_nothing_the_canonical_spelling_refuses() {
     each_backend!(n, st, t, {
         deploy(&st, "alice", &format!("{t}:pv"), "kind=action&exec=owner", &returns("secret-out")).await;
@@ -536,4 +518,34 @@ async fn va1482_empty_segment_spellings_run_nothing_the_canonical_spelling_refus
         }
         eprintln!("[{n}] empty-segment spellings (bob): {seen:?}");
     });
+}
+
+#[tokio::test]
+async fn va1482_invoke_deploy_delete_and_policy_alias_cases() {
+    va1482_the_alias_invokes_a_function_and_an_action_like_the_canonical_spelling().await;
+    va1482_the_alias_on_an_id_bound_route_names_the_same_object().await;
+    va1482_the_management_reads_through_the_alias_equal_the_canonical_ones().await;
+    va1482_a_deploy_through_the_alias_creates_the_canonical_route_and_a_second_deploy_replaces_it().await;
+    va1482_delete_and_policy_writes_through_the_alias_hit_the_canonical_route().await;
+    va1482_a_verb_policy_decides_the_alias_as_it_decides_the_canonical_spelling().await;
+    va1482_an_object_policy_decides_an_alias_on_a_bound_verb_as_it_decides_the_canonical_spelling().await;
+}
+
+#[tokio::test]
+async fn va1482_auth_delegation_binding_and_second_verb_alias_cases() {
+    va1482_a_readers_matcher_gates_the_alias_as_it_gates_the_canonical_spelling().await;
+    va1482_an_anonymous_management_write_through_the_alias_is_401_like_the_canonical_one().await;
+    va1482_a_path_scoped_sub_token_gets_nothing_more_through_the_alias().await;
+    va1482_a_read_only_delegation_admits_the_alias_exactly_as_it_admits_the_canonical_spelling().await;
+    va1482_the_object_binding_gate_sees_the_canonical_object_for_an_alias_deploy().await;
+    va1482_a_second_verb_segment_is_501_for_every_method_and_before_authentication().await;
+}
+
+#[tokio::test]
+async fn va1482_segment_root_compose_and_empty_alias_cases() {
+    va1482_a_dot_or_at_segment_is_refused_ahead_of_the_second_verb_501().await;
+    va1482_a_path_whose_first_segment_is_a_verb_is_an_unbound_verb_on_the_root().await;
+    va1482_compose_reaches_a_route_through_either_spelling_when_the_other_is_declared().await;
+    va1482_an_alias_cannot_plant_a_root_scope_verb_for_a_non_operator().await;
+    va1482_empty_segment_spellings_run_nothing_the_canonical_spelling_refuses().await;
 }

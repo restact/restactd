@@ -165,7 +165,6 @@ fn put_own(s: &dyn Store, path: &str) {
 
 /// A deadline already passed: no row is read and the answer is the typed timeout, on both stores.
 /// The Fs rows are FIFOs nobody writes, so any read of one hangs the cell.
-#[test]
 fn a_probe_whose_deadline_has_passed_reads_no_row_and_times_out() {
     let mem = MemStore::new();
     for i in 0..3 {
@@ -199,7 +198,6 @@ fn a_probe_whose_deadline_has_passed_reads_no_row_and_times_out() {
 
 /// A deadline that passes while a row is being read: the walk stops before the next row instead of
 /// visiting them all. `c0` is held for 400 ms against a 150 ms deadline, and `c1..` never answer.
-#[test]
 fn a_probe_stops_at_the_row_boundary_after_its_deadline_passes() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path().to_path_buf();
@@ -223,7 +221,6 @@ fn a_probe_stops_at_the_row_boundary_after_its_deadline_passes() {
 }
 
 /// No deadline in scope: the probe answers as it always did. Pinned; true before the change.
-#[test]
 fn a_probe_with_no_deadline_scope_is_unchanged() {
     let dir = tempfile::tempdir().unwrap();
     let fs = FsStore::open(dir.path()).unwrap();
@@ -243,7 +240,6 @@ fn a_probe_with_no_deadline_scope_is_unchanged() {
 }
 
 /// A deadline still in the future, and an explicit `None`, change no answer either.
-#[test]
 fn a_probe_inside_a_future_or_empty_deadline_scope_answers_as_without_one() {
     let dir = tempfile::tempdir().unwrap();
     let fs = FsStore::open(dir.path()).unwrap();
@@ -262,7 +258,6 @@ fn a_probe_inside_a_future_or_empty_deadline_scope_answers_as_without_one() {
 
 /// The scope restores what it found, nested or not, and a nested scope only tightens: a later or empty
 /// deadline inside an earlier one never loosens it. A probe's timeout leaves nothing behind.
-#[test]
 fn the_deadline_scope_restores_the_previous_value_on_drop_and_a_nested_one_only_tightens() {
     use crate::store::probe_deadline;
     assert!(!probe_deadline_passed(), "no scope, no deadline");
@@ -322,6 +317,15 @@ fn the_deadline_scope_restores_the_previous_value_on_drop_and_a_nested_one_only_
         assert!(mem.probe_foreign_descendant("ws", Some("alice"), 100).is_err());
     }
     assert!(matches!(mem.probe_foreign_descendant("ws", Some("alice"), 100), Ok(Probe::None)));
+}
+
+#[test]
+fn store_walk_probe_deadline_cases() {
+    a_probe_whose_deadline_has_passed_reads_no_row_and_times_out();
+    a_probe_stops_at_the_row_boundary_after_its_deadline_passes();
+    a_probe_with_no_deadline_scope_is_unchanged();
+    a_probe_inside_a_future_or_empty_deadline_scope_answers_as_without_one();
+    the_deadline_scope_restores_the_previous_value_on_drop_and_a_nested_one_only_tightens();
 }
 
 // ---- B. the verb tier, through the real frame -------------------------------------------------
@@ -439,7 +443,6 @@ const ISOLATED: Cell = Cell { process: true, atomic: false };
 /// A creating `set-at` under a prefix holding many of the caller's own descendants outlives the wall
 /// inside the probe: the invocation answers `timeout`. Without a deadline in the walk it blocks on
 /// `c1`, and the verb's own error code would be refused as a forged host code (not a timeout).
-#[test]
 fn a_creating_set_at_ends_at_the_wall_when_the_probe_outlives_it() {
     for (n, cell) in [("per-write", IN_PROCESS), ("atomic-invocation", ATOMIC)] {
         let Some(out) = run_creating("set-at probe wall", cell, None, "setat p k v") else { return };
@@ -447,7 +450,6 @@ fn a_creating_set_at_ends_at_the_wall_when_the_probe_outlives_it() {
     }
 }
 
-#[test]
 fn a_creating_set_at_ends_at_the_wall_under_process_isolation() {
     let Some(out) = run_creating("set-at probe wall, isolated", ISOLATED, None, "setat p k v") else { return };
     assert_ends_at_wall("set-at, process isolation", out);
@@ -457,7 +459,6 @@ fn a_creating_set_at_ends_at_the_wall_under_process_isolation() {
 /// verb with its own error. A timeout the guest could catch ends as that trap, not as a timeout; a
 /// timeout that traps the frame ends it at the first `setat`, so the second never runs. That the
 /// timeout leaves no "admitted" memo behind is the trap ending the frame, not something this cell shows.
-#[test]
 fn a_guest_cannot_catch_the_probe_timeout_in_a_wasm_verb() {
     for (n, cell) in [("per-write", IN_PROCESS), ("atomic-invocation", ATOMIC)] {
         let Some(out) = run_creating("swallow wasm", cell, None, "multi\nsetat p k v\nsetat p k w\ntrap") else { return };
@@ -468,7 +469,6 @@ fn a_guest_cannot_catch_the_probe_timeout_in_a_wasm_verb() {
 /// Pins the ancestor-claim refusal reaching the guest as a value it can catch, under both consistency
 /// levels: `set-at` returns it, `multi` renders an `ERR:` line, and the next write goes on. The probe-timeout
 /// marker itself is pinned by the `probe_timeout_trap_tests` unit cells in `wasm_exec.rs`.
-#[test]
 fn a_refusal_that_is_not_the_probe_timeout_still_reaches_the_guest_as_a_value() {
     let Some(wasm) = read_artifact(PROBE_REL, "obj_probe.wasm", crate::tests::require_artifact::Artifact::Demo) else { return };
     for (n, atomic) in [("per-write", false), ("atomic-invocation", true)] {
@@ -493,7 +493,6 @@ const JS_RETHROW: &str = r#"function invoke(i){ try { obj.setAt("p","k","v"); } 
 const JS_SWALLOW_AND_RETURN: &str = r#"function invoke(i){ try { obj.setAt("p","k","v"); } catch (e) { return "caught"; } return "returned"; }"#;
 
 /// A script that catches the `set-at` error and fails with its own error still answers `timeout`.
-#[test]
 fn a_guest_cannot_catch_the_probe_timeout_in_a_javascript_verb() {
     for (n, cell) in [("per-write", IN_PROCESS), ("atomic-invocation", ATOMIC)] {
         let Some(out) = run_creating("swallow js", cell, Some(JS_RETHROW), "") else { return };
@@ -503,16 +502,24 @@ fn a_guest_cannot_catch_the_probe_timeout_in_a_javascript_verb() {
 
 /// The same script returning success after the catch. The at-return wall check also turns this into a
 /// timeout; the cell pins that the creation is still not admitted and the walk still stopped.
-#[test]
 fn a_javascript_verb_that_catches_the_probe_timeout_and_returns_success_still_times_out() {
     let Some(out) = run_creating("swallow js ok", IN_PROCESS, Some(JS_SWALLOW_AND_RETURN), "") else { return };
     assert_ends_at_wall("js catch and return", out);
 }
 
+#[test]
+fn verb_set_at_probe_deadline_cases() {
+    a_creating_set_at_ends_at_the_wall_when_the_probe_outlives_it();
+    a_creating_set_at_ends_at_the_wall_under_process_isolation();
+    a_guest_cannot_catch_the_probe_timeout_in_a_wasm_verb();
+    a_refusal_that_is_not_the_probe_timeout_still_reaches_the_guest_as_a_value();
+    a_guest_cannot_catch_the_probe_timeout_in_a_javascript_verb();
+    a_javascript_verb_that_catches_the_probe_timeout_and_returns_success_still_times_out();
+}
+
 // ---- set-subject-at writes through the same path, so it stops at the same wall ------------------
 
 /// A creating `set-subject-at` runs the ancestor-creation probe as `set-at` does, so it ends at the wall too.
-#[test]
 fn a_creating_set_subject_at_ends_at_the_wall_when_the_probe_outlives_it() {
     for (n, cell) in [("per-write", IN_PROCESS), ("atomic-invocation", ATOMIC)] {
         let Some(out) = run_creating("set-subject-at probe wall", cell, None, "setsubjectat p k") else { return };
@@ -520,13 +527,11 @@ fn a_creating_set_subject_at_ends_at_the_wall_when_the_probe_outlives_it() {
     }
 }
 
-#[test]
 fn a_creating_set_subject_at_ends_at_the_wall_under_process_isolation() {
     let Some(out) = run_creating("set-subject-at probe wall, isolated", ISOLATED, None, "setsubjectat p k") else { return };
     assert_ends_at_wall("set-subject-at, process isolation", out);
 }
 
-#[test]
 fn a_guest_cannot_catch_a_set_subject_at_probe_timeout_in_a_wasm_verb() {
     for (n, cell) in [("per-write", IN_PROCESS), ("atomic-invocation", ATOMIC)] {
         let Some(out) = run_creating("swallow set-subject-at wasm", cell, None, "multi\nsetsubjectat p k\nsetsubjectat p j\ntrap") else { return };
@@ -537,7 +542,6 @@ fn a_guest_cannot_catch_a_set_subject_at_probe_timeout_in_a_wasm_verb() {
 const JS_SUBJECT_RETHROW: &str = r#"function invoke(i){ try { obj.setSubjectAt("p","k"); } catch (e) { throw new Error("swallowed:" + String(e && e.message)); } return "returned"; }"#;
 const PY_SUBJECT_RETHROW: &str = "def invoke(i):\n    try:\n        obj.set_subject_at('p', 'k')\n    except Exception as e:\n        raise Exception('swallowed:' + str(e))\n    return 'returned'\n";
 
-#[test]
 fn a_guest_cannot_catch_a_set_subject_at_probe_timeout_in_a_javascript_verb() {
     for (n, cell) in [("per-write", IN_PROCESS), ("atomic-invocation", ATOMIC)] {
         let Some(out) = run_creating("swallow set-subject-at js", cell, Some(JS_SUBJECT_RETHROW), "") else { return };
@@ -545,12 +549,20 @@ fn a_guest_cannot_catch_a_set_subject_at_probe_timeout_in_a_javascript_verb() {
     }
 }
 
-#[test]
 fn a_guest_cannot_catch_a_set_subject_at_probe_timeout_in_a_python_verb() {
     for (n, cell) in [("per-write", IN_PROCESS), ("atomic-invocation", ATOMIC)] {
         let Some(out) = run_creating_in("swallow set-subject-at py", cell, Some((PY, PY_SUBJECT_RETHROW)), "") else { return };
         assert_ends_at_wall(&format!("python set-subject-at catch and rethrow, {n}"), out);
     }
+}
+
+#[test]
+fn verb_set_subject_at_probe_deadline_cases() {
+    a_creating_set_subject_at_ends_at_the_wall_when_the_probe_outlives_it();
+    a_creating_set_subject_at_ends_at_the_wall_under_process_isolation();
+    a_guest_cannot_catch_a_set_subject_at_probe_timeout_in_a_wasm_verb();
+    a_guest_cannot_catch_a_set_subject_at_probe_timeout_in_a_javascript_verb();
+    a_guest_cannot_catch_a_set_subject_at_probe_timeout_in_a_python_verb();
 }
 
 // ---- the write scope and the probe trap, each alone ----------------------------------------------
@@ -605,13 +617,11 @@ fn assert_child_ends_at_its_wall(what: &str, out: Out) {
     assert!(!p_exists, "{what}: a creation whose probe timed out was admitted anyway");
 }
 
-#[test]
 fn a_composed_child_creating_set_at_stops_at_its_wall() {
     let Some(out) = run_composed_child("composed set-at", "setat p k v") else { return };
     assert_child_ends_at_its_wall("composed set-at", out);
 }
 
-#[test]
 fn a_composed_child_creating_set_subject_at_stops_at_its_wall() {
     let Some(out) = run_composed_child("composed set-subject-at", "setsubjectat p k") else { return };
     assert_child_ends_at_its_wall("composed set-subject-at", out);
@@ -658,20 +668,17 @@ fn assert_trapped(what: &str, out: Out) {
     assert!(!p_exists, "{what}: a creation whose probe timed out was admitted anyway");
 }
 
-#[test]
 fn a_set_at_probe_timeout_traps_before_the_wall() {
     let Some(out) = run_past_request_deadline("set-at trap", "p", "multi\nsetat p k v\nget x") else { return };
     assert_trapped("set-at", out);
 }
 
-#[test]
 fn a_set_subject_at_probe_timeout_traps_before_the_wall() {
     let Some(out) = run_past_request_deadline("set-subject-at trap", "p", "multi\nsetsubjectat p k\nget x") else { return };
     assert_trapped("set-subject-at", out);
 }
 
 /// The bound form: `set-subject` creating the route's own object runs the same probe over its children.
-#[test]
 fn a_bound_set_subject_probe_timeout_traps_before_the_wall() {
     let Some(out) = run_past_request_deadline("bound set-subject trap", "wl", "multi\nsetsubject k\nget x") else { return };
     assert_trapped("bound set-subject", out);
@@ -803,18 +810,13 @@ async fn commit_cell(atomic: bool, what: &'static str) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_commit_whose_reprobe_runs_past_the_deadline_is_refused_per_write() {
+async fn a_commit_whose_reprobe_runs_past_the_deadline_is_refused() {
     commit_cell(false, "commit, per-write").await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_commit_whose_reprobe_runs_past_the_deadline_is_refused_under_atomic_invocation() {
     commit_cell(true, "commit, atomic-invocation").await;
 }
 
 /// The data plane passes the request's deadline (the timeout layer's `RequestDeadline`) to its one
 /// probe per request: a `PUT` that creates `p` over a held walk answers `504 timeout` at the deadline.
-#[test]
 fn a_data_plane_create_ends_at_the_request_deadline_when_the_probe_outlives_it() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path().to_path_buf();
@@ -842,6 +844,16 @@ fn a_data_plane_create_ends_at_the_request_deadline_when_the_probe_outlives_it()
     assert_eq!(r.json["restact_code"], serde_json::json!("timeout"), "{}", r.text);
     let store = FsStore::open(&d).unwrap();
     assert!(store.get_attrs("p").unwrap().is_empty(), "a create whose probe timed out was committed");
+}
+
+#[test]
+fn composed_child_and_request_deadline_probe_cases() {
+    a_composed_child_creating_set_at_stops_at_its_wall();
+    a_composed_child_creating_set_subject_at_stops_at_its_wall();
+    a_set_at_probe_timeout_traps_before_the_wall();
+    a_set_subject_at_probe_timeout_traps_before_the_wall();
+    a_bound_set_subject_probe_timeout_traps_before_the_wall();
+    a_data_plane_create_ends_at_the_request_deadline_when_the_probe_outlives_it();
 }
 
 /// A request deadline far away, over ordinary rows: the create is admitted as before. Pinned.

@@ -114,7 +114,6 @@ async fn retry_until_settled(st: &Arc<AppState>, uri: &str, key: &str) -> (Statu
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_dropped_keyed_request_keeps_its_claim_while_the_verb_still_runs() {
     let Some(wasm) = clock() else { return };
     let st = state();
@@ -137,7 +136,6 @@ async fn a_dropped_keyed_request_keeps_its_claim_while_the_verb_still_runs() {
 
 /// Once the orphaned run has ended, its result is what the key replays: the run's commit is not
 /// tied to the request that started it, so a retry never runs the side effect a second time.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_dropped_runs_result_is_replayed_once_the_verb_has_ended() {
     let Some(wasm) = clock() else { return };
     let st = state();
@@ -151,7 +149,6 @@ async fn the_dropped_runs_result_is_replayed_once_the_verb_has_ended() {
 }
 
 /// Pin: a verb that ends in error releases its claim, so a retry with the same key runs.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_errored_run_releases_its_claim_and_a_retry_runs() {
     let Some(wasm) = clock() else { return };
     let st = state();
@@ -165,8 +162,14 @@ async fn an_errored_run_releases_its_claim_and_a_retry_runs() {
     assert_eq!((status, body.as_str()), (StatusCode::OK, "slept:10"), "a released key runs again: {body}");
 }
 
-/// Pin: a successful run leaves its result behind and a retry replays it without running.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_group_01_a_dropped_keyed_request() {
+    a_dropped_keyed_request_keeps_its_claim_while_the_verb_still_runs().await;
+    the_dropped_runs_result_is_replayed_once_the_verb_has_ended().await;
+    an_errored_run_releases_its_claim_and_a_retry_runs().await;
+}
+
+/// Pin: a successful run leaves its result behind and a retry replays it without running.
 async fn a_successful_run_is_replayed_for_the_same_key_without_running() {
     let Some(wasm) = clock() else { return };
     let st = state();
@@ -193,7 +196,6 @@ mod bounded {
 
     /// A flood of settled entries from other keys must not push out a victim's in-flight claim:
     /// its retry would claim the key afresh and run the side effect twice.
-    #[test]
     fn a_pending_claim_survives_a_flood_of_other_entries() {
         let s = InProcessSharedState::new();
         assert!(matches!(s.idem_claim("victim"), IdemOutcome::Claimed));
@@ -207,7 +209,6 @@ mod bounded {
 
     /// A cache full of in-flight claims refuses a new claim (the HTTP layer answers 503) and keeps
     /// every held claim; settling or releasing one makes room again.
-    #[test]
     fn a_cache_full_of_pending_claims_refuses_a_new_one() {
         let s = InProcessSharedState::new();
         for i in 0..MAX_IDEMPOTENCY_ENTRIES {
@@ -221,7 +222,6 @@ mod bounded {
     }
 
     /// Settled results stay best-effort: the oldest is evicted first.
-    #[test]
     fn settled_entries_are_evicted_oldest_first() {
         let s = InProcessSharedState::new();
         for i in 0..=MAX_IDEMPOTENCY_ENTRIES {
@@ -231,6 +231,13 @@ mod bounded {
         }
         assert!(matches!(s.idem_claim("done-1"), IdemOutcome::Replay(_)), "a newer settled entry is kept");
         assert!(matches!(s.idem_claim("done-0"), IdemOutcome::Claimed), "the oldest settled entry is evicted");
+    }
+
+    #[test]
+    fn scenario_group_04_a_pending_claim_survives() {
+        a_pending_claim_survives_a_flood_of_other_entries();
+        a_cache_full_of_pending_claims_refuses_a_new_one();
+        settled_entries_are_evicted_oldest_first();
     }
 }
 
@@ -260,7 +267,6 @@ mod per_principal {
         }
     }
 
-    #[test]
     fn a_principal_at_its_pending_sub_cap_is_refused_a_new_claim() {
         let s = InProcessSharedState::new();
         fill(&s, "alice");
@@ -271,7 +277,6 @@ mod per_principal {
     }
 
     /// The point of the sub-cap: one principal's held claims leave room for everyone else.
-    #[test]
     fn another_principal_still_claims_while_one_is_at_its_sub_cap() {
         let s = InProcessSharedState::new();
         fill(&s, "alice");
@@ -285,8 +290,13 @@ mod per_principal {
         }
     }
 
-    /// A table full of OTHER principals' claims is the server-wide condition, not alice's share.
     #[test]
+    fn scenario_group_05_a_principal_at_its() {
+        a_principal_at_its_pending_sub_cap_is_refused_a_new_claim();
+        another_principal_still_claims_while_one_is_at_its_sub_cap();
+    }
+
+    /// A table full of OTHER principals' claims is the server-wide condition, not alice's share.
     fn a_table_full_of_other_principals_claims_is_saturated_not_principal_saturated() {
         let s = InProcessSharedState::new();
         for i in 0..crate::shared_state::MAX_IDEMPOTENCY_ENTRIES {
@@ -299,7 +309,6 @@ mod per_principal {
     }
 
     /// Settled results are best-effort and evictable, so they do not count toward the held-claim cap.
-    #[test]
     fn a_principals_done_entries_do_not_count_toward_its_pending_sub_cap() {
         let s = InProcessSharedState::new();
         for i in 0..PENDING_SUB_CAP * 2 {
@@ -311,10 +320,15 @@ mod per_principal {
         fill(&s, "alice");
         assert!(matches!(s.idem_claim(&ck("alice", "done-0")), IdemOutcome::Replay(_)), "a settled entry was evicted by held claims below the cap");
     }
+
+    #[test]
+    fn scenario_group_06_a_table_full_of() {
+        a_table_full_of_other_principals_claims_is_saturated_not_principal_saturated();
+        a_principals_done_entries_do_not_count_toward_its_pending_sub_cap();
+    }
 }
 
 /// End to end: one principal's held claims get it 429 quota, and another principal's keyed call runs.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_principal_at_its_held_claim_cap_does_not_block_another_principals_keyed_call() {
     use crate::shared_state::IdemOutcome;
     let Some(wasm) = clock() else { return };
@@ -343,7 +357,6 @@ async fn one_principal_at_its_held_claim_cap_does_not_block_another_principals_k
 }
 
 /// End to end: with the cache full of held claims a keyed call is refused 503, not run.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_keyed_call_is_refused_503_while_the_cache_is_full_of_held_claims() {
     use crate::shared_state::{IdemOutcome, MAX_IDEMPOTENCY_ENTRIES};
     let Some(wasm) = clock() else { return };
@@ -355,6 +368,13 @@ async fn a_keyed_call_is_refused_503_while_the_cache_is_full_of_held_claims() {
     let (status, body) = call(&st, "POST", "/v1/idem:full", Some("k-new"), None, "sleep:10").await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert!(matches!(st.shared.idem_claim("held-0"), IdemOutcome::InProgress), "a held claim was evicted");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_group_02_a_successful_run_is() {
+    a_successful_run_is_replayed_for_the_same_key_without_running().await;
+    one_principal_at_its_held_claim_cap_does_not_block_another_principals_keyed_call().await;
+    a_keyed_call_is_refused_503_while_the_cache_is_full_of_held_claims().await;
 }
 
 // ---- one principal's churn cannot evict another principal's settled results ----
@@ -387,7 +407,6 @@ mod cross_principal {
     }
 
     /// The vulnerability: A's flood of new keys evicts B's settled results.
-    #[test]
     fn one_principals_flood_does_not_evict_another_principals_settled_results() {
         let s = InProcessSharedState::new();
         for i in 0..VICTIM_DONE {
@@ -405,7 +424,6 @@ mod cross_principal {
     }
 
     /// Eviction stays best-effort for the flooder itself: A's oldest go first, A's newest stay.
-    #[test]
     fn the_flooding_principals_own_oldest_results_are_evicted_first() {
         let s = InProcessSharedState::new();
         for i in 0..VICTIM_DONE {
@@ -426,7 +444,6 @@ mod cross_principal {
 
     /// The flooder is not starved either: it keeps a window of its own newest results at least
     /// as large as the victim's, not a sliver.
-    #[test]
     fn a_flooding_principal_still_keeps_at_least_the_victim_sized_window() {
         let s = InProcessSharedState::new();
         for i in 0..VICTIM_DONE {
@@ -440,8 +457,14 @@ mod cross_principal {
         assert_eq!(recent, VICTIM_DONE, "alice's own newest {VICTIM_DONE} results must replay");
     }
 
-    /// Several principals under their share each keep everything while one floods.
     #[test]
+    fn scenario_group_07_one_principals_flood_does() {
+        one_principals_flood_does_not_evict_another_principals_settled_results();
+        the_flooding_principals_own_oldest_results_are_evicted_first();
+        a_flooding_principal_still_keeps_at_least_the_victim_sized_window();
+    }
+
+    /// Several principals under their share each keep everything while one floods.
     fn many_principals_under_their_share_all_survive_one_flood() {
         let s = InProcessSharedState::new();
         let others = ["bob", "carol", "dave"];
@@ -463,7 +486,6 @@ mod cross_principal {
     /// are evictable, so this is never Saturated) and costs one existing entry. DESIGN-DEPENDENT:
     /// which principal pays is not asserted. Probing a missing key on a full table evicts one more
     /// entry, so a single real loss shows as one or two misses.
-    #[test]
     fn a_new_principal_is_stored_when_every_principal_is_at_its_share() {
         let s = InProcessSharedState::new();
         let share = MAX_IDEMPOTENCY_ENTRIES / 4;
@@ -486,7 +508,6 @@ mod cross_principal {
     /// Boundary: a principal holding a quarter of the table (the per-principal in-flight ceiling)
     /// keeps all of it while another principal churns. DESIGN-DEPENDENT: assumes the share is at
     /// least a quarter.
-    #[test]
     fn a_principal_exactly_at_a_quarter_share_keeps_all_of_it() {
         let s = InProcessSharedState::new();
         let share = MAX_IDEMPOTENCY_ENTRIES / 4;
@@ -500,8 +521,14 @@ mod cross_principal {
         assert_eq!(lost, 0, "bob, at a quarter of the table, lost {lost} settled results to alice");
     }
 
-    /// A lone principal may use the whole table: a hard per-principal limit is not the design.
     #[test]
+    fn scenario_group_08_many_principals_under_their() {
+        many_principals_under_their_share_all_survive_one_flood();
+        a_new_principal_is_stored_when_every_principal_is_at_its_share();
+        a_principal_exactly_at_a_quarter_share_keeps_all_of_it();
+    }
+
+    /// A lone principal may use the whole table: a hard per-principal limit is not the design.
     fn a_lone_principal_keeps_a_full_table_of_settled_results() {
         let s = InProcessSharedState::new();
         for i in 0..MAX_IDEMPOTENCY_ENTRIES {
@@ -513,7 +540,6 @@ mod cross_principal {
 
     /// A held claim is never a victim, even when it is its owner's oldest entry and the owner is
     /// the largest holder.
-    #[test]
     fn a_held_claim_survives_its_owners_own_churn() {
         let s = InProcessSharedState::new();
         assert!(matches!(s.idem_claim(&ck("alice", "held")), IdemOutcome::Claimed));
@@ -525,7 +551,6 @@ mod cross_principal {
 
     /// A principal's held (Pending) claims on a full table must not evict another principal's
     /// settled results: the slot comes from the largest holder, here the claimant.
-    #[test]
     fn one_principals_held_claims_do_not_evict_another_principals_settled_results() {
         let s = InProcessSharedState::new();
         for i in 0..VICTIM_DONE {
@@ -542,10 +567,16 @@ mod cross_principal {
         let lost = (0..VICTIM_DONE).filter(|&i| !replays(&s, "bob", i)).count();
         assert_eq!(lost, 0, "alice's held claims evicted {lost} of bob's settled results");
     }
+
+    #[test]
+    fn scenario_group_09_a_lone_principal_keeps() {
+        a_lone_principal_keeps_a_full_table_of_settled_results();
+        a_held_claim_survives_its_owners_own_churn();
+        one_principals_held_claims_do_not_evict_another_principals_settled_results();
+    }
 }
 
 /// End to end: B's stored result still replays after A's churn, so B's retry runs no second time.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_victims_retry_replays_after_another_principal_floods_the_cache() {
     use crate::shared_state::{IdemOutcome, MAX_IDEMPOTENCY_ENTRIES};
     let Some(wasm) = clock() else { return };
@@ -570,7 +601,6 @@ async fn a_victims_retry_replays_after_another_principal_floods_the_cache() {
 
 /// Anonymous callers under auth: their keyed calls store nothing (the key is ignored), so a flood
 /// of them cannot touch an authenticated principal's results. It guards the design.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn anonymous_keyed_calls_under_auth_store_nothing_and_evict_nothing() {
     use crate::shared_state::IdemOutcome;
     let Some(wasm) = clock() else { return };
@@ -602,7 +632,6 @@ async fn anonymous_keyed_calls_under_auth_store_nothing_and_evict_nothing() {
 
 /// End to end through `respond-async` and the poll route: bob's settled operation still polls after
 /// alice fills the table with her own.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_victims_settled_operation_still_polls_after_another_principal_floods_the_table() {
     use crate::shared_state::{OpCreate, MAX_OPERATIONS};
     let Some(wasm) = clock() else { return };
@@ -640,6 +669,13 @@ async fn a_victims_settled_operation_still_polls_after_another_principal_floods_
     let (status, body) = call_get(&st, "bob", &format!("/operations/{id}")).await;
     assert_eq!(status, StatusCode::OK, "bob's settled operation was evicted by alice's churn: {body}");
     assert!(body.contains("\"done\":true"), "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_group_03_a_victims_retry_replays() {
+    a_victims_retry_replays_after_another_principal_floods_the_cache().await;
+    anonymous_keyed_calls_under_auth_store_nothing_and_evict_nothing().await;
+    a_victims_settled_operation_still_polls_after_another_principal_floods_the_table().await;
 }
 
 async fn call_get(st: &Arc<AppState>, who: &str, uri: &str) -> (StatusCode, String) {
@@ -707,7 +743,6 @@ mod key_cap {
         format!("{who}\u{0}idem:cap\u{0}{key}")
     }
 
-    #[tokio::test]
     async fn a_key_of_exactly_255_bytes_is_accepted_and_replays() {
         let (st, runs) = counting_state();
         let key = "k".repeat(LIMIT);
@@ -718,7 +753,6 @@ mod key_cap {
         assert_eq!(runs.load(Ordering::SeqCst), 1);
     }
 
-    #[tokio::test]
     async fn a_key_of_256_bytes_is_refused_and_the_verb_does_not_run() {
         let (st, runs) = counting_state();
         let (s, b) = post(&st, "alice", "k".repeat(LIMIT + 1).as_bytes()).await;
@@ -729,7 +763,6 @@ mod key_cap {
         assert_eq!((s, b.as_str()), (StatusCode::OK, "run-0"), "{b}");
     }
 
-    #[tokio::test]
     async fn a_repeated_key_field_is_refused_and_the_verb_does_not_run() {
         let (st, runs) = counting_state();
         let (s, b) = post_with(&st, Some("alice"), b"k-1", &[("idempotency-key", "k-2")]).await;
@@ -740,7 +773,6 @@ mod key_cap {
         assert!(matches!(st.shared.idem_claim(&ck("alice", "k-1")), IdemOutcome::Claimed), "a refused request left a claim");
     }
 
-    #[tokio::test]
     async fn the_cap_counts_bytes_not_characters() {
         let (st, runs) = counting_state();
         // 128 two-byte characters is 128 chars but 256 bytes.
@@ -758,6 +790,13 @@ mod key_cap {
     }
 
     #[tokio::test]
+    async fn scenario_group_10_a_key_of_exactly() {
+        a_key_of_exactly_255_bytes_is_accepted_and_replays().await;
+        a_key_of_256_bytes_is_refused_and_the_verb_does_not_run().await;
+        a_repeated_key_field_is_refused_and_the_verb_does_not_run().await;
+        the_cap_counts_bytes_not_characters().await;
+    }
+
     async fn a_refused_key_leaves_no_claim_and_evicts_nothing() {
         let (st, runs) = counting_state();
         // A full table of settled results from another principal: a claim would evict the oldest.
@@ -776,7 +815,6 @@ mod key_cap {
     }
 
     /// Control for the test above, on a fresh full table with no probe claims: a real claim evicts.
-    #[tokio::test]
     async fn a_255_byte_key_on_a_full_table_does_evict_the_oldest_settled_result() {
         let (st, runs) = counting_state();
         for i in 0..MAX_IDEMPOTENCY_ENTRIES {
@@ -790,7 +828,6 @@ mod key_cap {
         assert!(matches!(st.shared.idem_claim(&ck("bob", "done-0")), IdemOutcome::Claimed), "a real claim on a full table evicts the oldest settled entry");
     }
 
-    #[tokio::test]
     async fn an_over_long_key_is_refused_in_async_mode_and_starts_no_operation() {
         let (st, runs) = counting_state();
         let pref = [("prefer", "respond-async")];
@@ -808,7 +845,6 @@ mod key_cap {
         assert_eq!(b.matches("operations/").count(), 1, "the control's operation must be listed: {b}");
     }
 
-    #[tokio::test]
     async fn an_anonymous_caller_under_auth_is_refused_for_an_over_long_key() {
         let (st, runs) = counting_state();
         let (s, b) = post_with(&st, None, "k".repeat(LIMIT + 1).as_bytes(), &[]).await;
@@ -819,9 +855,16 @@ mod key_cap {
         assert_eq!((s, b.as_str()), (StatusCode::OK, "run-0"), "{b}");
     }
 
+    #[tokio::test]
+    async fn scenario_group_11_a_refused_key_leaves() {
+        a_refused_key_leaves_no_claim_and_evicts_nothing().await;
+        a_255_byte_key_on_a_full_table_does_evict_the_oldest_settled_result().await;
+        an_over_long_key_is_refused_in_async_mode_and_starts_no_operation().await;
+        an_anonymous_caller_under_auth_is_refused_for_an_over_long_key().await;
+    }
+
     /// A key that is not visible ASCII is not a valid Structured Field String, so it is refused rather
     /// than dropped (a dropped key lets the client's retry run the action twice).
-    #[tokio::test]
     async fn a_key_that_is_not_ascii_is_refused_and_the_verb_does_not_run() {
         let (st, runs) = counting_state();
         let cases: [(&str, &[u8]); 3] = [
@@ -841,7 +884,6 @@ mod key_cap {
         assert_eq!((s, b.as_str()), (StatusCode::OK, "run-0"), "{b}");
     }
 
-    #[tokio::test]
     async fn a_refused_non_ascii_key_leaves_no_claim_and_a_repeat_is_refused_again() {
         let (st, runs) = counting_state();
         let key = "caf\u{e9}";
@@ -854,7 +896,6 @@ mod key_cap {
         assert_eq!(runs.load(Ordering::SeqCst), 0);
     }
 
-    #[tokio::test]
     async fn a_non_ascii_key_is_refused_in_async_mode_and_starts_no_operation() {
         let (st, runs) = counting_state();
         let (s, b) = post_with(&st, Some("alice"), "caf\u{e9}".as_bytes(), &[("prefer", "respond-async")]).await;
@@ -865,13 +906,20 @@ mod key_cap {
         assert_eq!(runs.load(Ordering::SeqCst), 0, "the action ran");
     }
 
-    #[tokio::test]
     async fn an_anonymous_caller_under_auth_is_refused_for_a_non_ascii_key() {
         let (st, runs) = counting_state();
         let (s, b) = post_with(&st, None, "caf\u{e9}".as_bytes(), &[]).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
         assert!(b.contains("invalid-input"), "{b}");
         assert_eq!(runs.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn scenario_group_12_a_key_that_is() {
+        a_key_that_is_not_ascii_is_refused_and_the_verb_does_not_run().await;
+        a_refused_non_ascii_key_leaves_no_claim_and_a_repeat_is_refused_again().await;
+        a_non_ascii_key_is_refused_in_async_mode_and_starts_no_operation().await;
+        an_anonymous_caller_under_auth_is_refused_for_a_non_ascii_key().await;
     }
 }
 
@@ -934,7 +982,6 @@ mod async_key {
         }
     }
 
-    #[tokio::test]
     async fn a_repeat_with_the_same_key_returns_the_original_202_and_starts_no_second_operation() {
         let (st, runs) = counting_state();
         let (s1, l1, b1) = post_async(&st, "alice", "idem:a", Some("ak-1")).await;
@@ -950,7 +997,6 @@ mod async_key {
         assert_eq!(op_count(&st, "alice").await, 1, "the repeat created a second operation");
     }
 
-    #[tokio::test]
     async fn concurrent_repeats_start_exactly_one_operation() {
         let (st, runs) = counting_state();
         let mut hs = Vec::new();
@@ -973,7 +1019,6 @@ mod async_key {
         assert_eq!(op_count(&st, "alice").await, 1);
     }
 
-    #[tokio::test]
     async fn the_same_key_on_another_route_or_for_another_caller_is_a_different_key() {
         let (st, runs) = counting_state();
         let (s, la, _) = post_async(&st, "alice", "idem:a", Some("ak-2")).await;
@@ -990,7 +1035,6 @@ mod async_key {
     }
 
     /// Without a key, two async POSTs are two operations (the key is what makes a repeat a replay).
-    #[tokio::test]
     async fn without_a_key_each_async_post_starts_its_own_operation() {
         let (st, runs) = counting_state();
         let (_, l1, _) = post_async(&st, "alice", "idem:a", None).await;
@@ -1001,10 +1045,17 @@ mod async_key {
         assert_eq!(runs.load(Ordering::SeqCst), 2);
     }
 
+    #[tokio::test]
+    async fn scenario_group_13_a_repeat_with_the() {
+        a_repeat_with_the_same_key_returns_the_original_202_and_starts_no_second_operation().await;
+        concurrent_repeats_start_exactly_one_operation().await;
+        the_same_key_on_another_route_or_for_another_caller_is_a_different_key().await;
+        without_a_key_each_async_post_starts_its_own_operation().await;
+    }
+
     /// The key's scope is (caller, route, key) whatever the mode: a key settled by a synchronous call
     /// replays its result to a `respond-async` request, and a key settled by an async start replays
     /// the 202 to a synchronous one.
-    #[tokio::test]
     async fn a_key_is_shared_by_both_modes() {
         let (st, runs) = counting_state();
         let (s, b) = call_as(&st, "alice", "POST", "/v1/idem:a", Some("sh-1"), "").await;
@@ -1021,7 +1072,6 @@ mod async_key {
 
     /// A keyed async start refused for capacity frees its claim: the retry with the same key is
     /// admitted rather than answered 409 behind a claim nothing will ever settle.
-    #[tokio::test]
     async fn a_keyed_async_start_refused_for_capacity_frees_its_claim() {
         let (st, runs) = counting_state();
         let mut ids = Vec::new();
@@ -1038,7 +1088,6 @@ mod async_key {
     }
 
     /// A sync run's stored result is not an async replay: the async decoder leaves a sync record alone.
-    #[tokio::test]
     async fn a_key_settled_by_a_synchronous_call_still_replays_synchronously() {
         let (st, runs) = counting_state();
         let (s, b) = call_as(&st, "alice", "POST", "/v1/idem:a", Some("ak-3"), "").await;
@@ -1046,5 +1095,12 @@ mod async_key {
         let (s, b) = call_as(&st, "alice", "POST", "/v1/idem:a", Some("ak-3"), "").await;
         assert_eq!((s, b.as_str()), (StatusCode::OK, "run-0"));
         assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn scenario_group_14_a_key_is_shared() {
+        a_key_is_shared_by_both_modes().await;
+        a_keyed_async_start_refused_for_capacity_frees_its_claim().await;
+        a_key_settled_by_a_synchronous_call_still_replays_synchronously().await;
     }
 }

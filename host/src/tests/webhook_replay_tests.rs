@@ -246,7 +246,6 @@ pub(crate) fn run_shared_cases(rig: &dyn Rig) {
 
 // ---- pure rules --------------------------------------------------------------------------------
 
-#[test]
 fn the_owner_cap_defaults_to_a_quarter_of_the_host_cap_and_at_least_one() {
     let c = ReplayCaps::parse(None, None).unwrap();
     assert_eq!((c.host, c.per_owner), (262_144, Some(65_536)));
@@ -257,14 +256,12 @@ fn the_owner_cap_defaults_to_a_quarter_of_the_host_cap_and_at_least_one() {
     assert_eq!(ReplayCaps::parse(Some("8"), Some("8")).unwrap().per_owner, Some(8), "equal to the host cap is allowed");
 }
 
-#[test]
 fn the_owner_cap_is_off_for_zero_and_off() {
     for off in ["0", "off"] {
         assert_eq!(ReplayCaps::parse(Some("100"), Some(off)).unwrap().per_owner, None, "{off}");
     }
 }
 
-#[test]
 fn a_bad_cap_refuses_boot_naming_its_variable() {
     let e = ReplayCaps::parse(Some("8"), Some("9")).unwrap_err();
     assert!(e.contains("RESTACT_WEBHOOK_MAX_REPLAY_IDS_PER_OWNER"), "an owner cap above the host cap: {e}");
@@ -277,11 +274,18 @@ fn a_bad_cap_refuses_boot_naming_its_variable() {
 }
 
 /// The one formula: max(wall + PG op timeout, worker timeout) + 30 s.
-#[test]
 fn the_lease_is_the_longer_bound_plus_thirty_seconds() {
     assert_eq!(lease_secs(30_000, 35_000, 30_000), 95, "the defaults");
     assert_eq!(lease_secs(30_000, 35_000, 200_000), 230, "the worker kill timeout dominates");
     assert_eq!(lease_secs(120_000, 5_000, 30_000), 155, "the wall limit and the PG op timeout add");
+}
+
+#[test]
+fn replay_caps_and_lease_rules() {
+    the_owner_cap_defaults_to_a_quarter_of_the_host_cap_and_at_least_one();
+    the_owner_cap_is_off_for_zero_and_off();
+    a_bad_cap_refuses_boot_naming_its_variable();
+    the_lease_is_the_longer_bound_plus_thirty_seconds();
 }
 
 // ---- Mem ---------------------------------------------------------------------------------------
@@ -303,18 +307,15 @@ impl Rig for MemRig {
     }
 }
 
-#[test]
 fn mem_github_retention_runs_from_acceptance() {
     github_retention_runs_from_acceptance(&MemRig(ManualClock::new()));
 }
 
-#[test]
 fn mem_cap_semantics_and_claim_table() {
     run_shared_cases(&MemRig(ManualClock::new()));
 }
 
 /// A pending claim ends only with its execution's outcome, however far the clock moves.
-#[test]
 fn mem_a_pending_claim_never_lapses() {
     let clock = ManualClock::new();
     let rig = MemRig(clock.clone());
@@ -331,7 +332,6 @@ fn mem_a_pending_claim_never_lapses() {
 }
 
 /// A guard survives the operator reset; idempotency does not.
-#[test]
 fn mem_reset_keeps_the_guard_and_clears_idempotency() {
     use crate::shared_state::IdemOutcome;
     let rig = MemRig(ManualClock::new());
@@ -409,11 +409,19 @@ pub(crate) fn fill_counts_unexpired_only(rig: &dyn Rig) {
     assert_eq!((f.owner_count, f.host_count), (0, 0), "[{}] an expired identity does not count", rig.name());
 }
 
-#[test]
 fn mem_the_fill_gauge_and_the_eighty_percent_warning() {
     let rig = MemRig(ManualClock::new());
     fill_gauge_and_warning(&rig);
     fill_counts_unexpired_only(&rig);
+}
+
+#[test]
+fn mem_replay_guard_cases() {
+    mem_github_retention_runs_from_acceptance();
+    mem_cap_semantics_and_claim_table();
+    mem_a_pending_claim_never_lapses();
+    mem_reset_keeps_the_guard_and_clears_idempotency();
+    mem_the_fill_gauge_and_the_eighty_percent_warning();
 }
 
 // ---- Fs ----------------------------------------------------------------------------------------
@@ -456,13 +464,11 @@ impl Rig for FsRig {
     }
 }
 
-#[test]
 fn fs_github_retention_runs_from_acceptance() {
     github_retention_runs_from_acceptance(&FsRig::new());
 }
 
 /// The log holds the accept-time expiry, so a reopened store ages a github identity from acceptance, not from its claim.
-#[test]
 fn fs_github_retention_from_acceptance_survives_a_reopen() {
     const RETAIN: u64 = 72 * 3600;
     let rig = FsRig::new();
@@ -481,12 +487,10 @@ fn fs_github_retention_from_acceptance_survives_a_reopen() {
     token_of(g.webhook_claim(&id(1), &owner(0), ret), "72 h and 1 s after acceptance the identity is claimable again");
 }
 
-#[test]
 fn fs_cap_semantics_and_claim_table() {
     run_shared_cases(&FsRig::new());
 }
 
-#[test]
 fn fs_a_pending_claim_never_lapses() {
     let rig = FsRig::new();
     let g = rig.open(cfg(100, None));
@@ -496,7 +500,6 @@ fn fs_a_pending_claim_never_lapses() {
     assert_eq!(g.webhook_start(&id(1), &t), WebhookStart::Run);
 }
 
-#[test]
 fn fs_reset_keeps_the_guard_and_clears_idempotency() {
     use crate::shared_state::IdemOutcome;
     let rig = FsRig::new();
@@ -511,7 +514,6 @@ fn fs_reset_keeps_the_guard_and_clears_idempotency() {
     assert!(matches!(g.idem_claim("ck"), IdemOutcome::Claimed));
 }
 
-#[test]
 fn fs_the_fill_gauge_and_the_eighty_percent_warning() {
     let rig = FsRig::new();
     fill_gauge_and_warning(&rig);
@@ -523,7 +525,6 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
 }
 
 /// Accept is on disk before it returns: a reader that never saw the guard drop finds the identity.
-#[test]
 fn fs_accept_is_appended_before_it_returns() {
     let rig = FsRig::new();
     let root = rig.fresh_root();
@@ -536,7 +537,6 @@ fn fs_accept_is_appended_before_it_returns() {
 }
 
 /// A restart keeps accepted identities and forgets every pending claim.
-#[test]
 fn fs_an_accepted_identity_survives_a_restart_and_a_pending_one_does_not() {
     let rig = FsRig::new();
     let root = rig.fresh_root();
@@ -558,7 +558,6 @@ fn fs_an_accepted_identity_survives_a_restart_and_a_pending_one_does_not() {
     assert!(!g.webhook_accept(&id(2), &pending_token), "the old holder's token is not the new claim's");
 }
 
-#[test]
 fn fs_the_caps_count_what_the_restart_loaded() {
     let rig = FsRig::new();
     let root = rig.fresh_root();
@@ -576,7 +575,6 @@ fn fs_the_caps_count_what_the_restart_loaded() {
 }
 
 /// Boot loads the unexpired records only and compacts the file.
-#[test]
 fn fs_boot_drops_expired_records_from_memory_and_from_the_file() {
     let rig = FsRig::new();
     let root = rig.fresh_root();
@@ -597,7 +595,6 @@ fn fs_boot_drops_expired_records_from_memory_and_from_the_file() {
 }
 
 /// A crash mid-append leaves a short last record; the whole ones before it still count.
-#[test]
 fn fs_a_torn_last_record_is_ignored() {
     let rig = FsRig::new();
     let root = rig.fresh_root();
@@ -622,7 +619,6 @@ fn fs_a_torn_last_record_is_ignored() {
 }
 
 /// Boot removes a half-written compaction and does not install it.
-#[test]
 fn fs_boot_removes_a_leftover_tmp_and_keeps_the_log() {
     let rig = FsRig::new();
     let root = rig.fresh_root();
@@ -640,7 +636,6 @@ fn fs_boot_removes_a_leftover_tmp_and_keeps_the_log() {
 }
 
 /// A growing log is compacted when it is twice its live size, so the file stays bounded.
-#[test]
 fn fs_the_log_is_compacted_when_it_doubles() {
     let rig = FsRig::new();
     let root = rig.fresh_root();
@@ -664,7 +659,6 @@ fn fs_the_log_is_compacted_when_it_doubles() {
 /// The guard file is parent-only and lives in the data directory, not the store: it is not a store
 /// artifact, and a snapshot carries it beside `store/` (see the live-checkpoint test below for its place
 /// in the copy order).
-#[test]
 fn fs_the_replay_log_is_not_a_store_artifact() {
     let root = std::path::Path::new("/store");
     let plan = crate::store::checkpoint_plan(root);
@@ -673,7 +667,6 @@ fn fs_the_replay_log_is_not_a_store_artifact() {
 }
 
 /// An operator reset empties the store but never unlinks the open guard file.
-#[test]
 fn fs_wipe_all_leaves_the_log_in_place_and_appendable() {
     let rig = FsRig::new();
     let root = rig.fresh_root();
@@ -693,7 +686,6 @@ fn fs_wipe_all_leaves_the_log_in_place_and_appendable() {
 }
 
 /// A worker opens the store too; only the parent's guard build may load, compact or clean up.
-#[test]
 fn fs_opening_the_store_leaves_the_log_and_a_tmp_alone() {
     let rig = FsRig::new();
     let root = rig.fresh_root();
@@ -710,7 +702,6 @@ fn fs_opening_the_store_leaves_the_log_and_a_tmp_alone() {
 
 /// A log that cannot be written keeps the accepted identity in memory but admits no new one, and
 /// recovers once a rewrite works. An identity already present still answers.
-#[test]
 fn fs_an_unwritable_log_refuses_new_claims_until_a_rewrite_succeeds() {
     let rig = FsRig::new();
     let root = rig.fresh_root();
@@ -734,7 +725,6 @@ fn fs_an_unwritable_log_refuses_new_claims_until_a_rewrite_succeeds() {
 
 /// An identity accepted while `state/` is being copied is in the snapshot's log, because the log is
 /// copied after it, so an identity is not left behind by a delivery that finished before the log copy.
-#[test]
 fn fs_a_live_checkpoint_copies_the_log_after_state() {
     let rig = FsRig::new();
     let root = rig.fresh_root();
@@ -750,4 +740,30 @@ fn fs_a_live_checkpoint_copies_the_log_after_state() {
     .unwrap();
     let bytes = std::fs::read(snap.join(LOG)).expect("the snapshot has the log");
     assert!(contains(&bytes, &id(1)), "the identity accepted after state/ was copied is in the snapshot's log");
+}
+
+#[test]
+fn fs_replay_guard_core_and_restart_cases() {
+    fs_github_retention_runs_from_acceptance();
+    fs_github_retention_from_acceptance_survives_a_reopen();
+    fs_cap_semantics_and_claim_table();
+    fs_a_pending_claim_never_lapses();
+    fs_reset_keeps_the_guard_and_clears_idempotency();
+    fs_the_fill_gauge_and_the_eighty_percent_warning();
+    fs_accept_is_appended_before_it_returns();
+    fs_an_accepted_identity_survives_a_restart_and_a_pending_one_does_not();
+    fs_the_caps_count_what_the_restart_loaded();
+    fs_boot_drops_expired_records_from_memory_and_from_the_file();
+}
+
+#[test]
+fn fs_replay_guard_recovery_and_checkpoint_cases() {
+    fs_a_torn_last_record_is_ignored();
+    fs_boot_removes_a_leftover_tmp_and_keeps_the_log();
+    fs_the_log_is_compacted_when_it_doubles();
+    fs_the_replay_log_is_not_a_store_artifact();
+    fs_wipe_all_leaves_the_log_in_place_and_appendable();
+    fs_opening_the_store_leaves_the_log_and_a_tmp_alone();
+    fs_an_unwritable_log_refuses_new_claims_until_a_rewrite_succeeds();
+    fs_a_live_checkpoint_copies_the_log_after_state();
 }

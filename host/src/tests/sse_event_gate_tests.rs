@@ -111,7 +111,6 @@ fn assert_off_runtime(reads: &[bool], what: &str) {
 // ---- thread placement --------------------------------------------------------------------------
 
 /// A live event's gate read parks its thread on PostgreSQL, so it must not run on a runtime worker.
-#[tokio::test(flavor = "current_thread")]
 async fn e1_the_object_topic_live_gate_reads_off_the_runtime_thread() {
     let (st, store) = built(false, 64, None, WAIT);
     let mut f = open(&st, "/v1/doc", None, None).await;
@@ -121,7 +120,6 @@ async fn e1_the_object_topic_live_gate_reads_off_the_runtime_thread() {
     assert_off_runtime(&gate_reads(&store, "doc"), "object topic");
 }
 
-#[tokio::test(flavor = "current_thread")]
 async fn e2_the_subtree_live_gate_reads_off_the_runtime_thread() {
     let (st, store) = built(false, 64, None, WAIT);
     st.exec.object_put("doc/child", &registrant_principal("alice"), [("k".to_string(), "v".into())].into(), None).expect("seed descendant");
@@ -135,7 +133,6 @@ async fn e2_the_subtree_live_gate_reads_off_the_runtime_thread() {
 // ---- the permit --------------------------------------------------------------------------------
 
 /// A full limiter delays the event; it neither drops nor refuses it, and the stream keeps no permit between events.
-#[tokio::test(flavor = "current_thread")]
 async fn e3_a_full_limiter_delays_an_event_instead_of_dropping_it() {
     let (st, _store) = built(false, 1, None, WAIT);
     let mut f = open(&st, "/v1/doc", None, None).await;
@@ -149,7 +146,6 @@ async fn e3_a_full_limiter_delays_an_event_instead_of_dropping_it() {
     until_free(&st, 1).await;
 }
 
-#[tokio::test(flavor = "current_thread")]
 async fn e4_a_full_limiter_delays_a_subtree_event_instead_of_dropping_it() {
     let (st, _store) = built(false, 1, None, WAIT);
     st.exec.object_put("doc/child", &registrant_principal("alice"), [("k".to_string(), "v".into())].into(), None).expect("seed descendant");
@@ -164,7 +160,6 @@ async fn e4_a_full_limiter_delays_a_subtree_event_instead_of_dropping_it() {
 }
 
 /// The anonymous share applies to an anonymous stream's events too: the share is held by someone else, so the event waits.
-#[tokio::test(flavor = "current_thread")]
 async fn e5_a_full_anonymous_share_delays_an_anonymous_streams_event() {
     let (st, _store) = built(true, 4, Some(1), WAIT);
     let mut f = open(&st, "/v1/doc", None, None).await;
@@ -177,7 +172,6 @@ async fn e5_a_full_anonymous_share_delays_an_anonymous_streams_event() {
 }
 
 /// The share does not hold an authenticated stream back.
-#[tokio::test(flavor = "current_thread")]
 async fn e6_a_full_anonymous_share_does_not_delay_an_authenticated_streams_event() {
     let (st, store) = built(true, 4, Some(1), WAIT);
     let mut f = open(&st, "/v1/doc", Some("alice"), None).await;
@@ -192,7 +186,6 @@ async fn e6_a_full_anonymous_share_does_not_delay_an_authenticated_streams_event
 // ---- no hop for a gate that reads nothing ------------------------------------------------------
 
 /// An `onDelete` is decided from the read set it carries: no store read, no permit.
-#[tokio::test(flavor = "current_thread")]
 async fn e7_a_live_ondelete_reads_nothing_and_takes_no_permit() {
     let (st, store) = built(false, 1, None, WAIT);
     let mut f = open(&st, "/v1/doc", None, None).await;
@@ -206,7 +199,6 @@ async fn e7_a_live_ondelete_reads_nothing_and_takes_no_permit() {
 
 /// The replay is cut to the object's current incarnation, so it holds no `onDelete` for the re-gate to decide:
 /// a replay with one costs the open no more store reads than one with any other event.
-#[tokio::test(flavor = "current_thread")]
 async fn e8_a_replayed_ondelete_adds_no_store_read() {
     async fn open_reads(with_delete: bool) -> usize {
         let (st, store) = built(false, 1, None, WAIT);
@@ -225,7 +217,6 @@ async fn e8_a_replayed_ondelete_adds_no_store_read() {
 }
 
 /// A host topic has no backing object: its events are delivered with no read and no permit.
-#[tokio::test(flavor = "current_thread")]
 async fn e9_a_host_topic_event_reads_nothing_and_takes_no_permit() {
     let (st, store) = built(true, 1, None, WAIT);
     let mut f = open(&st, "/v1/@host/probe", Some("alice"), None).await;
@@ -243,7 +234,6 @@ async fn e9_a_host_topic_event_reads_nothing_and_takes_no_permit() {
 /// the gate's read; the deletion floor, raised before the delete removed anything, still withholds it.
 /// `mk_state` gives the `AppState` a bus of its own, so the delete's boundary is published on it here, as the
 /// shared bus of a real host records it before the store delete.
-#[tokio::test(flavor = "current_thread")]
 async fn rv1_a_subtree_event_waiting_across_a_delete_and_recreate_is_withheld() {
     let (st, _store) = built(true, 1, None, WAIT);
     put_json(&st, "/v1/doc/secret", "alice", r#"{"k":"v","$policy":{"read":["owner"]}}"#).await;
@@ -261,7 +251,6 @@ async fn rv1_a_subtree_event_waiting_across_a_delete_and_recreate_is_withheld() 
     assert!(!f.seen.contains("event: secret"), "the deleted incarnation's event reached bob: {:?}", f.seen);
 }
 
-#[tokio::test(flavor = "current_thread")]
 async fn rv2_an_object_topic_event_waiting_across_a_delete_and_recreate_is_withheld() {
     let (st, _store) = built(true, 1, None, WAIT);
     put_json(&st, "/v1/sec", "alice", r#"{"k":"v"}"#).await;
@@ -283,7 +272,6 @@ async fn rv2_an_object_topic_event_waiting_across_a_delete_and_recreate_is_withh
 // ---- a failed read task --------------------------------------------------------------------------
 
 /// A gate read that dies withholds its event and tells the stream it missed one; the next event is gated normally.
-#[tokio::test(flavor = "current_thread")]
 async fn f1_a_gate_read_task_that_panics_withholds_the_event_and_sends_a_gap() {
     let (st, store) = built(false, 64, None, WAIT);
     let mut f = open(&st, "/v1/doc", None, None).await;
@@ -318,7 +306,6 @@ async fn t1_the_lifetime_bound_ends_a_stream_waiting_for_a_permit() {
 // ---- revocation --------------------------------------------------------------------------------
 
 /// A reader revoked after the stream opened stops receiving its events, through the offloaded gate.
-#[tokio::test(flavor = "current_thread")]
 async fn e10_a_revoked_reader_gets_no_further_events() {
     let (st, store) = built(true, 64, None, WAIT);
     put_json(&st, "/v1/rev", "alice", r#"{"k":"v"}"#).await;
@@ -335,7 +322,6 @@ async fn e10_a_revoked_reader_gets_no_further_events() {
 // ---- the waiting acquire -----------------------------------------------------------------------
 
 /// A stream's acquire has no timeout: it outlasts the request wait, and a dropped waiter leaves the queue.
-#[tokio::test]
 async fn w1_acquire_waiting_outlasts_the_request_wait_and_is_never_refused() {
     let limiter = Arc::new(ReadLimiter::new(Some(1), None, WAIT));
     let held = limiter.acquire(false, "").await.unwrap_or_else(|_| panic!("first permit"));
@@ -352,7 +338,6 @@ async fn w1_acquire_waiting_outlasts_the_request_wait_and_is_never_refused() {
     assert_eq!(limiter.available().0, 1);
 }
 
-#[tokio::test]
 async fn w2_an_anonymous_waiting_acquire_waits_for_the_share_and_a_dropped_one_leaves_the_queue() {
     let limiter = Arc::new(ReadLimiter::new(Some(4), Some(1), WAIT));
     let slot = limiter.acquire(true, "").await.unwrap_or_else(|_| panic!("the share's slot"));
@@ -367,7 +352,6 @@ async fn w2_an_anonymous_waiting_acquire_waits_for_the_share_and_a_dropped_one_l
 }
 
 /// A waiter that holds the share slot while it queues for the node permit returns the slot when dropped.
-#[tokio::test]
 async fn w3_a_dropped_waiter_holding_the_share_slot_returns_it() {
     let limiter = Arc::new(ReadLimiter::new(Some(1), Some(1), WAIT));
     let node = limiter.acquire(false, "").await.unwrap_or_else(|_| panic!("the node permit"));
@@ -381,4 +365,32 @@ async fn w3_a_dropped_waiter_holding_the_share_slot_returns_it() {
     assert_eq!(limiter.available(), (0, 1), "the dropped waiter kept the share slot");
     drop(node);
     assert_eq!(limiter.available(), (1, 1));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn e1_to_e6_sse_live_gate_and_limiter_delay_cases() {
+    e1_the_object_topic_live_gate_reads_off_the_runtime_thread().await;
+    e2_the_subtree_live_gate_reads_off_the_runtime_thread().await;
+    e3_a_full_limiter_delays_an_event_instead_of_dropping_it().await;
+    e4_a_full_limiter_delays_a_subtree_event_instead_of_dropping_it().await;
+    e5_a_full_anonymous_share_delays_an_anonymous_streams_event().await;
+    e6_a_full_anonymous_share_does_not_delay_an_authenticated_streams_event().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn e7_to_e10_rv_and_f1_sse_delete_recreate_panic_and_revoke_cases() {
+    e7_a_live_ondelete_reads_nothing_and_takes_no_permit().await;
+    e8_a_replayed_ondelete_adds_no_store_read().await;
+    e9_a_host_topic_event_reads_nothing_and_takes_no_permit().await;
+    rv1_a_subtree_event_waiting_across_a_delete_and_recreate_is_withheld().await;
+    rv2_an_object_topic_event_waiting_across_a_delete_and_recreate_is_withheld().await;
+    f1_a_gate_read_task_that_panics_withholds_the_event_and_sends_a_gap().await;
+    e10_a_revoked_reader_gets_no_further_events().await;
+}
+
+#[tokio::test]
+async fn w1_to_w3_waiting_acquire_and_dropped_waiter_cases() {
+    w1_acquire_waiting_outlasts_the_request_wait_and_is_never_refused().await;
+    w2_an_anonymous_waiting_acquire_waits_for_the_share_and_a_dropped_one_leaves_the_queue().await;
+    w3_a_dropped_waiter_holding_the_share_slot_returns_it().await;
 }

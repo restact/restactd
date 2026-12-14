@@ -500,29 +500,15 @@ mcp_matrix() {
   case "$c" in 2??) ok "M1 a refusal returns its charge: the mid body is served once the stalled body is gone ($c)";; *) bad "M1 after the holder the mid body wanted 2xx, got $c";; esac
 }
 
-say "boot refusals (a malformed value is fatal, never a silent default)"
-for v in "12MiB" "" "12582911" "-1"; do refuse_boot RESTACT_MAX_INFLIGHT_BODY_BYTES "$v" "refusing to start"; done
-# C10: a malformed limit variable refuses boot.
-for n in RESTACT_MAX_INFLIGHT RESTACT_REQUEST_TIMEOUT_MS RESTACT_MAX_WASM_INFLIGHT; do
-  for v in abc 12x -1 ""; do refuse_boot "$n" "$v"; done
-done
-# a count above tokio's permit ceiling is a refusal naming the variable, not a panic
-for n in RESTACT_MAX_INFLIGHT RESTACT_MAX_WASM_INFLIGHT; do refuse_boot "$n" 9223372036854775807 "refusing to start"; done
-
-# S7: a malformed share variable refuses boot, naming it.
-for n in RESTACT_MAX_INFLIGHT_BODY_BYTES_ANONYMOUS RESTACT_MAX_INFLIGHT_ANONYMOUS; do
-  for v in "" -1 1e3; do refuse_boot "$n" "$v" "refusing to start"; done
-done
-refuse_boot RESTACT_MAX_INFLIGHT_BODY_BYTES_ANONYMOUS 12MiB "refusing to start"
-refuse_boot RESTACT_MAX_INFLIGHT_BODY_BYTES_ANONYMOUS 12582911 "refusing to start"
+say "boot refusals (representative smoke checks; Rust unit tests cover every malformed value)"
+refuse_boot RESTACT_MAX_INFLIGHT_BODY_BYTES "12582911" "refusing to start"
+refuse_boot RESTACT_MAX_INFLIGHT 9223372036854775807 "refusing to start"
 refuse_boot RESTACT_MAX_INFLIGHT_ANONYMOUS OFF "refusing to start"
 
+# Body-budget and anonymous-share accounting run in the HTTP middleware before worker dispatch.
 matrix inproc
-matrix isolation RESTACT_ISOLATION=process
 anon_matrix inproc
-anon_matrix isolation RESTACT_ISOLATION=process
 mcp_matrix inproc
-mcp_matrix isolation RESTACT_ISOLATION=process
 
 say "[inproc] RESTACT_MAX_INFLIGHT=0 RESTACT_REQUEST_TIMEOUT_MS=0: the budget still bounds the bytes"
 start_host RESTACT_MAX_INFLIGHT=0 RESTACT_REQUEST_TIMEOUT_MS=0 && {

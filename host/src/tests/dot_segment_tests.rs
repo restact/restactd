@@ -36,7 +36,6 @@ const GOOD_PATHS: [&str; 10] = [
     "a.b", "...", ".hidden", "x..y", "a/.../b", "a/..b", "a/b..", "a/.b/c.d", "....", "a/..../b",
 ];
 
-#[test]
 fn the_addressable_path_validator_refuses_dot_segments() {
     for p in BAD_PATHS {
         assert!(!is_addressable_object_path(p), "{p:?} has a dot segment and must be refused");
@@ -51,7 +50,6 @@ fn the_addressable_path_validator_refuses_dot_segments() {
     assert!(!is_addressable_object_path("a/@b"));
 }
 
-#[test]
 fn the_other_object_path_validators_agree() {
     // Admin re-own grammar (ADR-0111 D3): a `.` or `..` segment is refused like every other object path.
     for p in BAD_PATHS {
@@ -113,7 +111,6 @@ fn assert_refused(n: &str, what: &str, r: &crate::tests::anchored_definitions_te
     assert!(!r.text.contains("secretval"), "[{n}] {what}: leaked stored data: {}", r.text);
 }
 
-#[tokio::test]
 async fn a_dot_segment_on_the_data_plane_is_refused_for_every_method() {
     for b in backends() {
         let n = b.name;
@@ -146,7 +143,6 @@ async fn a_dot_segment_on_the_data_plane_is_refused_for_every_method() {
     }
 }
 
-#[tokio::test]
 async fn dotted_names_on_the_data_plane_stay_valid() {
     for b in backends() {
         let n = b.name;
@@ -164,7 +160,6 @@ async fn dotted_names_on_the_data_plane_stay_valid() {
     }
 }
 
-#[tokio::test]
 async fn a_dot_segment_in_the_listing_prefix_is_refused() {
     for b in backends() {
         let n = b.name;
@@ -202,7 +197,6 @@ async fn deploy_go(st: &Arc<AppState>, t: &str) {
     assert_eq!(r.status, StatusCode::CREATED, "deploy: {}", r.text);
 }
 
-#[tokio::test]
 async fn a_dot_segment_on_an_invoke_route_is_refused() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
@@ -255,7 +249,6 @@ async fn call_probe(st: &Arc<AppState>, t: &str, op: &str, p: &str) -> crate::te
 /// Verb-tier write/query paths with a LITERAL dot segment get the SAME refusal the verb tier
 /// already gives a path it cannot address (probed with an `@` segment, not hard-coded), and the
 /// read paths see nothing even when an object exists at the literal key.
-#[tokio::test]
 async fn the_verb_tier_refuses_literal_dot_segments() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
@@ -307,7 +300,6 @@ async fn the_verb_tier_refuses_literal_dot_segments() {
 
 /// A verb path is never percent-decoded, so `%2e%2e` there is an ordinary name: the verb writes
 /// and reads it back, and it is the same object an HTTP client reaches as `%252e%252e`.
-#[tokio::test]
 async fn a_percent_encoded_dot_name_in_a_verb_path_is_an_ordinary_name() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
@@ -356,7 +348,6 @@ fn native(exec: &WasmtimeExecutor, op: &str, p: &str) -> String {
     String::from_utf8(out).unwrap()
 }
 
-#[test]
 fn native_ctx_refuses_dot_segments() {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
@@ -400,7 +391,6 @@ fn assert_400(n: &str, what: &str, r: &Rsp) {
 const SET_K: &str = r#"function invoke(i){ obj.set("k","v"); return "ran"; }"#;
 
 /// A deploy whose route names a dot-segment object is refused and nothing is deployed.
-#[tokio::test]
 async fn deploying_a_verb_at_a_dot_segment_route_is_refused() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
@@ -421,7 +411,6 @@ async fn deploying_a_verb_at_a_dot_segment_route_is_refused() {
 }
 
 /// The `:verb/<prop>` management routes judge the object part too, ahead of auth and 404.
-#[tokio::test]
 async fn the_management_plane_refuses_a_dot_segment_verb_route() {
     for b in backends() {
         let n = b.name;
@@ -441,7 +430,6 @@ async fn the_management_plane_refuses_a_dot_segment_verb_route() {
 
 /// Compose to a target that names a dot-segment (or `@`) object gets the error compose already
 /// gives a target that does not resolve, and the target verb never runs.
-#[tokio::test]
 async fn compose_refuses_dot_and_at_segment_targets_like_an_unresolved_one() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
@@ -509,7 +497,6 @@ fn register_native_composer(exec: &WasmtimeExecutor) {
     exec.register_native_verb("natcomp/{id}:go", spec, handler);
 }
 
-#[test]
 fn native_compose_refuses_dot_and_at_segment_targets_as_not_found() {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
@@ -533,7 +520,6 @@ fn native_compose_refuses_dot_and_at_segment_targets_as_not_found() {
 
 /// A schedule or subscription target naming a dot-segment object is refused and not registered,
 /// even when a deployed pattern would match it by segment count.
-#[tokio::test]
 async fn schedule_and_subscription_targets_with_a_dot_segment_are_refused() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
@@ -572,7 +558,6 @@ async fn schedule_and_subscription_targets_with_a_dot_segment_are_refused() {
 }
 
 /// restact#766: an `@` segment on the binding / invoke path is refused 400, never run or stored.
-#[tokio::test]
 async fn an_at_segment_on_the_binding_path_is_refused() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
@@ -607,7 +592,6 @@ async fn an_at_segment_on_the_binding_path_is_refused() {
 
 /// The dot-segment refusal precedes authentication: an anonymous or bad-token request is a 400,
 /// not a 401 (and never reveals whether the path exists).
-#[tokio::test]
 async fn a_dot_segment_is_refused_before_authentication() {
     for b in backends() {
         let n = b.name;
@@ -634,7 +618,6 @@ async fn a_dot_segment_is_refused_before_authentication() {
 }
 
 /// The listing refusal names the rule (a `.` or `..` segment) without echoing the prefix.
-#[tokio::test]
 async fn the_listing_prefix_refusal_names_the_dot_segment_rule() {
     for b in backends() {
         let n = b.name;
@@ -648,4 +631,33 @@ async fn the_listing_prefix_refusal_names_the_dot_segment_rule() {
             assert!(!detail.contains(&t), "[{n}] the detail must not echo the prefix: {detail}");
         }
     }
+}
+
+#[test]
+fn dot_segment_validators_and_native_ctx_cases() {
+    the_addressable_path_validator_refuses_dot_segments();
+    the_other_object_path_validators_agree();
+    native_ctx_refuses_dot_segments();
+    native_compose_refuses_dot_and_at_segment_targets_as_not_found();
+}
+
+#[tokio::test]
+async fn dot_segment_data_plane_invoke_and_verb_tier_cases() {
+    a_dot_segment_on_the_data_plane_is_refused_for_every_method().await;
+    dotted_names_on_the_data_plane_stay_valid().await;
+    a_dot_segment_in_the_listing_prefix_is_refused().await;
+    a_dot_segment_on_an_invoke_route_is_refused().await;
+    the_verb_tier_refuses_literal_dot_segments().await;
+    a_percent_encoded_dot_name_in_a_verb_path_is_an_ordinary_name().await;
+}
+
+#[tokio::test]
+async fn dot_segment_deploy_management_compose_and_auth_order_cases() {
+    deploying_a_verb_at_a_dot_segment_route_is_refused().await;
+    the_management_plane_refuses_a_dot_segment_verb_route().await;
+    compose_refuses_dot_and_at_segment_targets_like_an_unresolved_one().await;
+    schedule_and_subscription_targets_with_a_dot_segment_are_refused().await;
+    an_at_segment_on_the_binding_path_is_refused().await;
+    a_dot_segment_is_refused_before_authentication().await;
+    the_listing_prefix_refusal_names_the_dot_segment_rule().await;
 }

@@ -1982,4 +1982,28 @@ def main():
     sys.exit(1 if bad else 0)
 
 
-main()
+if '--check-tmpdir' in sys.argv[1:]:
+    import shutil
+    import tempfile
+    _td = tempfile.mkdtemp(prefix='workflow-structure-tmp.')
+    _prev_tmp = os.environ.get('TMPDIR')
+    os.environ['TMPDIR'] = _td
+    tempfile.tempdir = _td
+    try:
+        try:
+            main()
+        except SystemExit as _e:
+            _left = sorted(os.listdir(_td))
+            if _left:
+                print(f'FAIL workflow-structure-test leaves entries in TMPDIR: {_left[:5]}', file=sys.stderr)
+                sys.exit(1)
+            raise _e
+    finally:
+        if _prev_tmp is None:
+            os.environ.pop('TMPDIR', None)
+        else:
+            os.environ['TMPDIR'] = _prev_tmp
+        tempfile.tempdir = None
+        shutil.rmtree(_td, ignore_errors=True)
+else:
+    main()

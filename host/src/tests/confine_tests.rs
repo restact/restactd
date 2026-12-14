@@ -42,7 +42,6 @@ fn any_grant_covers(plan: &ConfinePlan, p: &Path) -> bool {
 
 // ---- the variable ----
 
-#[test]
 fn mode_parses_the_three_values_and_defaults_by_isolation() {
     assert_eq!(ConfinementMode::parse(Some("off"), true), Ok(ConfinementMode::Off));
     assert_eq!(ConfinementMode::parse(Some("best-effort"), true), Ok(ConfinementMode::BestEffort));
@@ -51,7 +50,6 @@ fn mode_parses_the_three_values_and_defaults_by_isolation() {
     assert_eq!(ConfinementMode::parse(None, true), Ok(ConfinementMode::Required));
 }
 
-#[test]
 fn mode_refuses_junk_naming_the_variable() {
     for junk in ["banana", "", "REQUIRED", "1", "on"] {
         let e = ConfinementMode::parse(Some(junk), true).expect_err(junk);
@@ -61,7 +59,6 @@ fn mode_refuses_junk_naming_the_variable() {
 
 // ---- Fs ----
 
-#[test]
 fn fs_worker_gets_the_store_root_and_no_tcp() {
     let root = PathBuf::from("/srv/data/store");
     let plan = ConfinePlan::for_worker(&inputs(10, StoreInputs::Fs { root: root.clone() }, vec![])).unwrap();
@@ -72,7 +69,6 @@ fn fs_worker_gets_the_store_root_and_no_tcp() {
     assert!(plan.tcp_connect_ports.is_empty(), "an Fs worker may connect to no port");
 }
 
-#[test]
 fn fs_plan_never_grants_the_filesystem_root_proc_or_home() {
     let plan = ConfinePlan::for_worker(&inputs(10, StoreInputs::Fs { root: "/srv/data/store".into() }, vec![])).unwrap();
     for g in &plan.fs {
@@ -88,7 +84,6 @@ fn fs_plan_never_grants_the_filesystem_root_proc_or_home() {
     }
 }
 
-#[test]
 fn fs_root_identity_key_files_are_not_under_any_grant() {
     // The store lives in <data-dir>/store and the identity key files sit beside it, outside every grant.
     let key_files = [PathBuf::from("/srv/data/identity.key"), PathBuf::from("/srv/data/identity.key-id")];
@@ -98,7 +93,6 @@ fn fs_root_identity_key_files_are_not_under_any_grant() {
     }
 }
 
-#[test]
 fn fs_parent_only_data_dir_entries_are_not_under_any_grant() {
     // The data-dir entries a worker must never reach once the store root is `<data-dir>/store`.
     let d = Path::new("/srv/data");
@@ -110,6 +104,15 @@ fn fs_parent_only_data_dir_entries_are_not_under_any_grant() {
 }
 
 #[test]
+fn scenario_group_01_mode_parses_the_three() {
+    mode_parses_the_three_values_and_defaults_by_isolation();
+    mode_refuses_junk_naming_the_variable();
+    fs_worker_gets_the_store_root_and_no_tcp();
+    fs_plan_never_grants_the_filesystem_root_proc_or_home();
+    fs_root_identity_key_files_are_not_under_any_grant();
+    fs_parent_only_data_dir_entries_are_not_under_any_grant();
+}
+
 fn d5_refuses_a_secret_beneath_the_fs_root() {
     let secret = PathBuf::from("/srv/data/secrets/token");
     let e = ConfinePlan::for_worker(&inputs(10, StoreInputs::Fs { root: "/srv/data".into() }, vec![secret.clone()])).expect_err("must refuse");
@@ -122,7 +125,6 @@ fn d5_refuses_a_secret_beneath_the_fs_root() {
     }
 }
 
-#[test]
 fn d5_refuses_the_old_layout_with_the_identity_key_under_the_root() {
     // A store root that is the data directory itself puts the identity key files under the grant, so boot must refuse.
     for name in ["identity.key", "identity.key-id"] {
@@ -131,7 +133,6 @@ fn d5_refuses_the_old_layout_with_the_identity_key_under_the_root() {
     }
 }
 
-#[test]
 fn the_plan_inputs_withhold_the_identity_key_files_on_fs_and_not_on_postgres() {
     let fs = crate::boot::worker_plan_inputs(Some(6), Some("/srv/data"), None, None).unwrap();
     assert!(matches!(&fs.store, StoreInputs::Fs { root } if root == Path::new("/srv/data/store")), "the worker's grant is the store subdirectory");
@@ -145,13 +146,11 @@ fn the_plan_inputs_withhold_the_identity_key_files_on_fs_and_not_on_postgres() {
     }
 }
 
-#[test]
 fn d5_refuses_a_secret_that_is_the_grant_itself() {
     let r = ConfinePlan::for_worker(&inputs(10, StoreInputs::Fs { root: "/srv/data/store".into() }, vec!["/srv/data/store".into()]));
     assert!(matches!(r, Err(PlanError::SecretUnderGrant { .. })));
 }
 
-#[test]
 fn d5_resolves_symlinks_before_comparing() {
     let td = tempfile::tempdir().unwrap();
     let root = td.path().join("store");
@@ -171,12 +170,19 @@ fn d5_resolves_symlinks_before_comparing() {
 }
 
 #[test]
+fn scenario_group_02_d5_refuses_a_secret() {
+    d5_refuses_a_secret_beneath_the_fs_root();
+    d5_refuses_the_old_layout_with_the_identity_key_under_the_root();
+    the_plan_inputs_withhold_the_identity_key_files_on_fs_and_not_on_postgres();
+    d5_refuses_a_secret_that_is_the_grant_itself();
+    d5_resolves_symlinks_before_comparing();
+}
+
 fn d5_is_a_path_prefix_check_not_a_string_prefix_check() {
     let r = ConfinePlan::for_worker(&inputs(10, StoreInputs::Fs { root: "/srv/data/store".into() }, vec!["/srv/data/store-keys/k".into()]));
     assert!(r.is_ok(), "a sibling whose name merely starts with the root's is not beneath it: {r:?}");
 }
 
-#[test]
 fn the_worker_plan_grants_nothing_under_the_compile_cache_root() {
     // A worker never reads or writes the compile cache (the parent answers its component queries), so neither the
     // entries nor the key file beside them are reachable from a worker.
@@ -187,7 +193,6 @@ fn the_worker_plan_grants_nothing_under_the_compile_cache_root() {
     assert!(!any_grant_covers(&plan, Path::new("/var/cache/restactd/key")), "the key file is unreachable");
 }
 
-#[test]
 fn a_compile_cache_root_beneath_a_worker_grant_refuses_the_plan() {
     // The root is withheld: one inside the store grant would hand the key and the entries to every worker.
     let mut i = inputs(10, StoreInputs::Fs { root: "/srv/data/store".into() }, vec![]);
@@ -196,7 +201,6 @@ fn a_compile_cache_root_beneath_a_worker_grant_refuses_the_plan() {
     assert!(matches!(r, Err(PlanError::SecretUnderGrant { .. })), "{r:?}");
 }
 
-#[test]
 fn a_worker_grant_inside_the_compile_cache_root_refuses_the_plan() {
     // The root is a tree of secrets: a PostgreSQL TLS path placed inside it would expose the entries beneath that grant.
     let mut i = inputs(10, StoreInputs::Pg { port: 5432, extra_read: vec!["/var/cache/restactd/tls/ca.pem".into()] }, vec![]);
@@ -207,7 +211,6 @@ fn a_worker_grant_inside_the_compile_cache_root_refuses_the_plan() {
     assert!(msg.contains("RESTACT_COMPILE_CACHE_DIR"), "the refusal names the variable: {msg}");
 }
 
-#[test]
 fn a_grant_that_resolves_through_a_symlink_into_the_compile_cache_root_refuses_the_plan() {
     let td = tempfile::tempdir().unwrap();
     let root = td.path().join("cache");
@@ -223,6 +226,14 @@ fn a_grant_that_resolves_through_a_symlink_into_the_compile_cache_root_refuses_t
 }
 
 #[test]
+fn scenario_group_03_d5_is_a_path() {
+    d5_is_a_path_prefix_check_not_a_string_prefix_check();
+    the_worker_plan_grants_nothing_under_the_compile_cache_root();
+    a_compile_cache_root_beneath_a_worker_grant_refuses_the_plan();
+    a_worker_grant_inside_the_compile_cache_root_refuses_the_plan();
+    a_grant_that_resolves_through_a_symlink_into_the_compile_cache_root_refuses_the_plan();
+}
+
 fn a_relative_compile_cache_dir_reaches_the_plan_absolute() {
     let i = crate::boot::worker_plan_inputs(Some(6), None, None, Some("relative/cache".into())).unwrap();
     let root = i.compile_cache_root.clone().expect("the root is carried");
@@ -230,14 +241,12 @@ fn a_relative_compile_cache_dir_reaches_the_plan_absolute() {
     assert!(ConfinePlan::for_worker(&i).is_ok(), "a relative root no longer fails the plan as `not an absolute path`");
 }
 
-#[test]
 fn a_secret_file_above_a_grant_is_not_refused() {
     // Only the cache root is a tree: a secret file that merely sits above a grant's path stays valid.
     let r = ConfinePlan::for_worker(&inputs(10, StoreInputs::Pg { port: 5432, extra_read: vec!["/srv/pg/ca.pem".into()] }, vec!["/srv".into()]));
     assert!(r.is_ok(), "an ancestor of a grant is refused for the cache root only: {r:?}");
 }
 
-#[test]
 fn the_worker_plan_grants_no_execute_right() {
     // A worker spawns nothing (the parent compiles), so no grant carries execute and the binary is not granted.
     let plan = ConfinePlan::for_worker(&inputs(10, StoreInputs::Mem, vec![])).unwrap();
@@ -247,7 +256,6 @@ fn the_worker_plan_grants_no_execute_right() {
 
 // ---- PG ----
 
-#[test]
 fn pg_worker_connects_only_to_the_url_port_and_reads_etc() {
     let plan = ConfinePlan::for_worker(&inputs(10, StoreInputs::Pg { port: 6543, extra_read: vec![] }, vec![])).unwrap();
     assert!(plan.handles_tcp);
@@ -256,7 +264,6 @@ fn pg_worker_connects_only_to_the_url_port_and_reads_etc() {
     assert!(etc.read && !etc.write);
 }
 
-#[test]
 fn pg_worker_has_no_write_grant_and_reads_the_tls_paths() {
     let tls = PathBuf::from("/run/secrets/pg-ca.pem");
     let plan = ConfinePlan::for_worker(&inputs(10, StoreInputs::Pg { port: 5432, extra_read: vec![tls.clone()] }, vec![])).unwrap();
@@ -266,12 +273,19 @@ fn pg_worker_has_no_write_grant_and_reads_the_tls_paths() {
 }
 
 #[test]
+fn scenario_group_04_a_relative_compile_cache() {
+    a_relative_compile_cache_dir_reaches_the_plan_absolute();
+    a_secret_file_above_a_grant_is_not_refused();
+    the_worker_plan_grants_no_execute_right();
+    pg_worker_connects_only_to_the_url_port_and_reads_etc();
+    pg_worker_has_no_write_grant_and_reads_the_tls_paths();
+}
+
 fn pg_extra_read_path_over_a_secret_is_refused() {
     let r = ConfinePlan::for_worker(&inputs(10, StoreInputs::Pg { port: 5432, extra_read: vec!["/run/secrets".into()] }, vec!["/run/secrets/token".into()]));
     assert!(matches!(r, Err(PlanError::SecretUnderGrant { .. })), "a TLS read grant over a secrets file is the same exposure: {r:?}");
 }
 
-#[test]
 fn a_pg_plan_below_abi_4_has_no_tcp_rules() {
     // The kernel cannot confine TCP before ABI 4; a port rule would make the ruleset refuse to build.
     for abi in [1, 2, 3] {
@@ -283,7 +297,6 @@ fn a_pg_plan_below_abi_4_has_no_tcp_rules() {
     assert_eq!(plan.tcp_connect_ports, vec![5432]);
 }
 
-#[test]
 fn a_pg_plan_grants_no_trust_store() {
     // TLS verifies against bundled roots, so a worker reads no system CA directory.
     let plan = ConfinePlan::for_worker(&inputs(10, StoreInputs::Pg { port: 5432, extra_read: vec![] }, vec![])).unwrap();
@@ -295,7 +308,6 @@ fn a_pg_plan_grants_no_trust_store() {
     }
 }
 
-#[test]
 fn pg_inputs_read_the_default_pgpass_only_without_pgpassfile() {
     let env = |vars: &'static [(&'static str, &'static str)]| move |k: &str| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string());
     let home = || Some(PathBuf::from("/home/svc"));
@@ -313,7 +325,6 @@ fn pg_inputs_read_the_default_pgpass_only_without_pgpassfile() {
     assert!(trust.iter().all(|p| !p.starts_with("/etc/ssl")), "the bundled roots need no trust-store variable: {trust:?}");
 }
 
-#[test]
 fn pg_inputs_grant_no_default_pgpass_when_a_password_is_already_known() {
     let env = |vars: &'static [(&'static str, &'static str)]| move |k: &str| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string());
     let pgpass = PathBuf::from("/home/svc/.pgpass");
@@ -329,6 +340,14 @@ fn pg_inputs_grant_no_default_pgpass_when_a_password_is_already_known() {
 }
 
 #[test]
+fn scenario_group_05_pg_extra_read_path() {
+    pg_extra_read_path_over_a_secret_is_refused();
+    a_pg_plan_below_abi_4_has_no_tcp_rules();
+    a_pg_plan_grants_no_trust_store();
+    pg_inputs_read_the_default_pgpass_only_without_pgpassfile();
+    pg_inputs_grant_no_default_pgpass_when_a_password_is_already_known();
+}
+
 fn pg_inputs_take_the_home_directory_sqlx_finds_not_the_home_variable() {
     let env = |vars: &'static [(&'static str, &'static str)]| move |k: &str| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string());
     for (why, vars) in [("an empty HOME", &[("HOME", "")][..]), ("no HOME", &[][..])] {
@@ -343,7 +362,6 @@ fn pg_inputs_take_the_home_directory_sqlx_finds_not_the_home_variable() {
 
 // ---- the boot wiring ----
 
-#[test]
 fn boot_hands_the_workers_a_plan_with_no_execute_right() {
     if kernel_abi().is_none() {
         eprintln!("SKIP: Landlock is not available on this kernel");
@@ -360,7 +378,6 @@ fn boot_hands_the_workers_a_plan_with_no_execute_right() {
 
 // ---- Mem ----
 
-#[test]
 fn mem_worker_has_no_data_grant_and_no_tcp() {
     let plan = ConfinePlan::for_worker(&inputs(10, StoreInputs::Mem, vec![])).unwrap();
     assert!(plan.fs.iter().all(|g| !g.write), "{:?}", plan.fs);
@@ -369,7 +386,6 @@ fn mem_worker_has_no_data_grant_and_no_tcp() {
 
 // ---- ABI gating ----
 
-#[test]
 fn rights_turn_on_with_the_abi() {
     let fs = |abi| ConfinePlan::for_worker(&inputs(abi, StoreInputs::Fs { root: "/srv/data/store".into() }, vec![])).unwrap();
     let p1 = fs(1);
@@ -386,7 +402,6 @@ fn rights_turn_on_with_the_abi() {
     assert_eq!(fs(10).abi, 10);
 }
 
-#[test]
 fn describe_names_the_enabled_rights_and_only_those() {
     let d10 = ConfinePlan::for_worker(&inputs(10, StoreInputs::Mem, vec![])).unwrap().describe();
     let d1 = ConfinePlan::for_worker(&inputs(1, StoreInputs::Mem, vec![])).unwrap().describe();
@@ -396,6 +411,14 @@ fn describe_names_the_enabled_rights_and_only_those() {
 }
 
 #[test]
+fn scenario_group_06_pg_inputs_take_the() {
+    pg_inputs_take_the_home_directory_sqlx_finds_not_the_home_variable();
+    boot_hands_the_workers_a_plan_with_no_execute_right();
+    mem_worker_has_no_data_grant_and_no_tcp();
+    rights_turn_on_with_the_abi();
+    describe_names_the_enabled_rights_and_only_those();
+}
+
 fn describe_names_what_stays_open() {
     let plan = |abi, store| ConfinePlan::for_worker(&inputs(abi, store, vec![])).unwrap();
     // Without the socket filter the network residuals are Landlock's alone.
@@ -408,7 +431,6 @@ fn describe_names_what_stays_open() {
     assert!(d1.contains("unscoped") && !fs6.contains("unscoped"), "ABI below 6 does not scope signals: {d1} / {fs6}");
 }
 
-#[test]
 fn a_filtered_fs_or_mem_line_claims_no_network_reach_and_never_ends_in_an_empty_list() {
     for abi in [1, 6, 9] {
         for store in [StoreInputs::Mem, StoreInputs::Fs { root: "/srv/data/store".into() }] {
@@ -423,7 +445,6 @@ fn a_filtered_fs_or_mem_line_claims_no_network_reach_and_never_ends_in_an_empty_
     assert!(landlock.starts_with("landlock abi 9 or newer (fs") && landlock.ends_with(')') && !landlock.contains(';'), "ABI 9 leaves nothing open for a socketless worker: {l9}");
 }
 
-#[test]
 fn describe_says_or_newer_at_the_crates_cap() {
     let d = |abi| ConfinePlan::for_worker(&inputs(abi, StoreInputs::Mem, vec![])).unwrap().describe();
     for abi in [9, 10] {
@@ -435,7 +456,6 @@ fn describe_says_or_newer_at_the_crates_cap() {
     assert!(exact.starts_with("landlock abi 6 (fs") && !exact.contains("or newer"), "{exact}");
 }
 
-#[test]
 fn describe_names_pathname_unix_sockets_as_open_below_abi_9() {
     let d = |abi| ConfinePlan::for_worker(&inputs(abi, StoreInputs::Mem, vec![])).unwrap().describe();
     assert!(d(8).contains("pathname unix sockets open"), "{}", d(8));
@@ -456,7 +476,6 @@ fn spawner_alive_accepts_only_the_exact_parent() {
 
 // ---- the wire and the boot probe's decision ----
 
-#[test]
 fn the_wire_decision_round_trips_and_a_missing_one_is_undecided() {
     use crate::confine::WireConfinement;
     let plan = ConfinePlan::for_worker(&inputs(6, StoreInputs::Fs { root: "/srv/data".into() }, vec![])).unwrap();
@@ -469,6 +488,14 @@ fn the_wire_decision_round_trips_and_a_missing_one_is_undecided() {
 }
 
 #[test]
+fn scenario_group_07_describe_names_what_stays() {
+    describe_names_what_stays_open();
+    a_filtered_fs_or_mem_line_claims_no_network_reach_and_never_ends_in_an_empty_list();
+    describe_says_or_newer_at_the_crates_cap();
+    describe_names_pathname_unix_sockets_as_open_below_abi_9();
+    the_wire_decision_round_trips_and_a_missing_one_is_undecided();
+}
+
 fn a_plan_that_does_not_apply_is_decided_by_the_mode() {
     use crate::boot::{decide_after_probe, ConfinementDecision};
     let bad = || Err("the kernel enforced only part of the plan".to_string());
@@ -642,19 +669,16 @@ fn confined_probe(store: &str) {
     }
 }
 
-#[test]
 fn a_confined_fs_child_loses_the_parents_secrets_and_keeps_its_data_dir() {
     confined_probe("fs");
 }
 
-#[test]
 fn a_confined_pg_child_loses_the_parents_secrets_and_reaches_only_the_db_port() {
     confined_probe("pg");
 }
 
 /// A PG-shaped plan clamped to ABI 3 has no TCP rules and so applies; a port rule without the right handled
 /// would be refused by the kernel crate when the ruleset is built.
-#[test]
 fn a_pg_plan_clamped_to_abi_3_applies() {
     let Some(abi) = kernel_abi() else {
         eprintln!("SKIP: Landlock is not available on this kernel");
@@ -672,6 +696,14 @@ fn a_pg_plan_clamped_to_abi_3_applies() {
     let r = run_probe(&format!("{}|{}|5432|{other_port}|pg|3", data.path().display(), canary.display()));
     assert_eq!(r["after:tcp_other"], "allowed", "ABI 3 cannot confine TCP, so a connect still works");
     assert_eq!(r["after:data_write"], "denied", "the filesystem rules still apply at ABI 3");
+}
+
+#[test]
+fn scenario_group_08_a_plan_that_does() {
+    a_plan_that_does_not_apply_is_decided_by_the_mode();
+    a_confined_fs_child_loses_the_parents_secrets_and_keeps_its_data_dir();
+    a_confined_pg_child_loses_the_parents_secrets_and_reaches_only_the_db_port();
+    a_pg_plan_clamped_to_abi_3_applies();
 }
 
 const HOLD_ENV: &str = "RESTACT_CONFINE_HOLD";
@@ -710,7 +742,6 @@ fn peer_child() {
 
 /// Two workers, each in its own domain: neither can read the other's `environ`, so one escaped worker does not
 /// reach a sibling's secrets (the parent's key arrives by environment).
-#[test]
 fn a_confined_worker_cannot_read_a_sibling_workers_environ() {
     use std::io::BufRead;
     if kernel_abi().is_none() {
@@ -890,7 +921,6 @@ mod socket_filter {
         }
     }
 
-    #[test]
     fn the_filter_is_installed_after_the_plan_applies() {
         for store in ["fs", "pg"] {
             let Some(r) = run_socket_probe(store) else { return };
@@ -900,7 +930,6 @@ mod socket_filter {
         }
     }
 
-    #[test]
     fn an_fs_worker_may_create_no_inet_socket_of_any_kind() {
         let Some(r) = run_socket_probe("fs") else { return };
         // The denials below prove the filter only where the sandbox itself still offers the sockets.
@@ -919,6 +948,11 @@ mod socket_filter {
     }
 
     #[test]
+    fn scenario_group_10_socket_probe_child() {
+        the_filter_is_installed_after_the_plan_applies();
+        an_fs_worker_may_create_no_inet_socket_of_any_kind();
+    }
+
     fn a_pg_worker_keeps_tcp_udp_and_unix_sockets() {
         let Some(r) = run_socket_probe("pg") else { return };
         assert_allowed(
@@ -928,7 +962,6 @@ mod socket_filter {
         );
     }
 
-    #[test]
     fn a_pg_worker_is_refused_every_other_protocol_and_family() {
         let Some(r) = run_socket_probe("pg") else { return };
         assert_denied(&r, &["inet_mptcp", "inet6_mptcp", "inet_mptcp_nonblock_cloexec", "inet_sctp", "inet_sctp_seqpacket"], "MPTCP and SCTP slip past Landlock");
@@ -940,15 +973,20 @@ mod socket_filter {
 
     /// Whether glibc's `getaddrinfo` needs a netlink socket is measured here: a PG worker must still resolve
     /// `localhost`, so if it does the filter admits `AF_NETLINK`/`NETLINK_ROUTE` (and only that).
-    #[test]
     fn a_pg_worker_still_resolves_localhost() {
         let Some(r) = run_socket_probe("pg") else { return };
         assert_eq!(r["before:resolve_localhost"], "ok", "baseline: this sandbox resolves localhost");
         assert_eq!(r["after:resolve_localhost"], "ok", "the filter must leave name resolution working");
     }
+
+    #[test]
+    fn scenario_group_11_a_pg_worker_keeps() {
+        a_pg_worker_keeps_tcp_udp_and_unix_sockets();
+        a_pg_worker_is_refused_every_other_protocol_and_family();
+        a_pg_worker_still_resolves_localhost();
+    }
 }
 
-#[test]
 fn the_worker_plan_reads_only_its_own_procfs() {
     // The workers share one plan, and `/proc/self` resolves to whichever worker applies it.
     let plan = ConfinePlan::for_worker(&inputs(10, StoreInputs::Mem, vec![])).unwrap();
@@ -961,7 +999,6 @@ fn the_worker_plan_reads_only_its_own_procfs() {
 /// A rig that points a `ProcessExecutor` at the real binary spawns real workers, and a worker refuses a request with
 /// no confinement decision. So every source that calls `set_exe` also calls `set_confinement`; this names the one
 /// that forgot, where the refusal alone would only fail its cells.
-#[test]
 fn every_rig_that_spawns_the_real_worker_decides_its_confinement() {
     // Built at run time so this file is not itself a match.
     let (exe, conf) = (format!(".set_{}(", "exe"), format!(".set_{}(", "confinement"));
@@ -982,4 +1019,11 @@ fn every_rig_that_spawns_the_real_worker_decides_its_confinement() {
     }
     missing.sort();
     assert!(missing.is_empty(), "these call set_exe but never set_confinement, so their workers refuse to serve; add `pe.set_confinement(None)` (or a plan) next to set_exe: {missing:?}");
+}
+
+#[test]
+fn scenario_group_09_holder_child() {
+    a_confined_worker_cannot_read_a_sibling_workers_environ();
+    the_worker_plan_reads_only_its_own_procfs();
+    every_rig_that_spawns_the_real_worker_decides_its_confinement();
 }

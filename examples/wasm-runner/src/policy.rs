@@ -122,7 +122,7 @@ mod tests {
     }
 
     #[test]
-    fn the_vector_verdicts_hold_for_the_name_rules() {
+    fn import_policy_vectors_http_predicate_pass_order_and_quoting() {
         let doc: serde_json::Value = serde_json::from_str(include_str!("../tests/import-policy.json")).unwrap();
         for e in doc["entries"].as_array().unwrap() {
             let name = e["import"].as_str().unwrap();
@@ -131,19 +131,12 @@ mod tests {
                 "accept" => assert!(got.is_ok(), "{name}"),
                 _ => assert_eq!(got.unwrap_err().code, DISALLOWED_IMPORT, "{name}"),
             }
+            assert_eq!(is_http_interface(name), e.get("host_rule").and_then(|v| v.as_str()) == Some("http"), "{name}");
         }
-    }
 
-    #[test]
-    fn the_http_interfaces_are_accepted_with_and_without_a_version() {
         for n in ["rest-act:plugin/request@0.1.0", "rest-act:plugin/response@0.1.0", "rest-act:plugin/request", "rest-act:plugin/response"] {
             assert!(check_imports(&[imp(n)]).is_ok(), "{n}");
         }
-    }
-
-    /// The `0x01` refusal keys on this predicate, so it must see the names Wasmtime links to the host's `0.1.0`.
-    #[test]
-    fn the_http_predicate_matches_the_interface_without_its_version() {
         for n in [
             "rest-act:plugin/request",
             "rest-act:plugin/response",
@@ -157,39 +150,29 @@ mod tests {
         for n in ["rest-act:plugin/requests@0.1.0", "rest-act:plugin/responsex", "rest-act:plugin/host@0.1.0", "other:plugin/request@0.1.0", "request"] {
             assert!(!is_http_interface(n), "{n}");
         }
-    }
-
-    #[test]
-    fn the_http_predicate_agrees_with_the_vectors_http_marker() {
-        let doc: serde_json::Value = serde_json::from_str(include_str!("../tests/import-policy.json")).unwrap();
-        for e in doc["entries"].as_array().unwrap() {
-            let name = e["import"].as_str().unwrap();
-            assert_eq!(is_http_interface(name), e.get("host_rule").and_then(|v| v.as_str()) == Some("http"), "{name}");
-        }
-    }
-
-    #[test]
-    fn a_look_alike_of_an_http_interface_is_an_undefined_interface() {
         for n in ["rest-act:plugin/requests@0.1.0", "rest-act:plugin/responsex@0.1.0", "rest-act:plugin/requests"] {
             let e = check_imports(&[imp(n)]).unwrap_err();
             assert_eq!((e.code.as_str(), e.message.as_str()), (DISALLOWED_IMPORT, format!("module imports forbidden interface '{n}'").as_str()), "{n}");
         }
-    }
 
-    #[test]
-    fn the_prefix_pass_runs_before_the_undefined_interface_pass() {
+        // Prefix pass precedes undefined-interface pass.
         let e = check_imports(&[imp("rest-act:plugin/secret@0.1.0"), imp("wasi:sockets/tcp@0.2.0")]).unwrap_err();
         assert_eq!(e.message, "module imports forbidden interface 'wasi:sockets/tcp@0.2.0'");
-    }
 
-    #[test]
-    fn a_label_implementing_a_forbidden_interface_is_refused() {
+        // Label implementing a forbidden interface is refused.
         let i = Import { name: "wasi:cli/environment".into(), implements: Some("wasi:sockets/tcp".into()) };
         assert_eq!(check_imports(&[i]).unwrap_err().code, DISALLOWED_IMPORT);
+
+        // Control and bidi characters are scrubbed in refusal messages.
+        let e = check_imports(&[imp("url=<\u{1b}[31m\u{202e}EVIL\n>")]).unwrap_err();
+        assert_eq!(e.code, DISALLOWED_IMPORT);
+        assert!(e.message.contains("EVIL"), "{:?}", e.message);
+        let bad: Vec<char> = e.message.chars().filter(|c| c.is_control() || *c == '\u{202e}').collect();
+        assert!(bad.is_empty(), "{bad:?} in {:?}", e.message);
     }
 
     #[test]
-    fn the_walk_lists_top_level_imports_in_declaration_order_with_versions() {
+    fn component_walk_top_level_imports_and_invalid_bytes() {
         let c = component(
             r#"(import "wasi:random/random@0.2.6" (instance))
                (import "rest-act:plugin/host@0.1.0" (instance))
@@ -198,42 +181,23 @@ mod tests {
         let w = walk(&c).unwrap();
         let names: Vec<&str> = w.imports.iter().map(|i| i.name.as_str()).collect();
         assert_eq!(names, ["wasi:random/random@0.2.6", "rest-act:plugin/host@0.1.0", "wasi:random/random@0.2.6"]);
-    }
 
-    #[test]
-    fn a_bare_type_import_is_not_an_interface_import() {
+        // Bare type import is ignored.
         let c = wat::parse_str(r#"(component (import "payload" (type (sub resource))) (import "wasi:cli/exit@0.2.6" (instance)))"#).unwrap();
         let names: Vec<_> = walk(&c).unwrap().imports.into_iter().map(|i| i.name).collect();
         assert_eq!(names, ["wasi:cli/exit@0.2.6"]);
-    }
 
-    #[test]
-    fn imports_of_a_nested_component_are_not_top_level() {
+        // Nested component imports are not top-level.
         let c = component(r#"(component (import "wasi:sockets/tcp@0.2.0" (instance)))"#);
         assert!(walk(&c).unwrap().imports.is_empty());
-    }
 
-    #[test]
-    fn the_walk_does_not_validate_function_bodies() {
+        // Walk does not validate function bodies.
         let c = component(r#"(import "wasi:cli/exit@0.2.6" (instance)) (core module (func (result i32) i32.add))"#);
         assert_eq!(walk(&c).unwrap().imports.len(), 1);
-    }
 
-    #[test]
-    fn bytes_that_are_not_a_component_are_invalid_component() {
+        // Non-component bytes fail with invalid-component.
         for b in [&b""[..], b"not wasm", b"\0asm\x01\0\0\0", &[0u8; 64]] {
             assert_eq!(walk(b).err().map(|e| e.code), Some(INVALID_COMPONENT.to_string()), "{b:02x?}");
         }
-    }
-
-    /// The parse refuses an extern name with control or bidi characters before the allowlist sees
-    /// it; the allowlist's refusal cleans the name anyway, so its text is safe whatever reaches it.
-    #[test]
-    fn an_import_name_with_control_characters_is_quoted_clean() {
-        let e = check_imports(&[imp("url=<\u{1b}[31m\u{202e}EVIL\n>")]).unwrap_err();
-        assert_eq!(e.code, DISALLOWED_IMPORT);
-        assert!(e.message.contains("EVIL"), "{:?}", e.message);
-        let bad: Vec<char> = e.message.chars().filter(|c| c.is_control() || *c == '\u{202e}').collect();
-        assert!(bad.is_empty(), "{bad:?} in {:?}", e.message);
     }
 }

@@ -291,7 +291,6 @@ fn paths(doc: &Value) -> BTreeSet<String> {
 // ---- check 1: discovery ------------------------------------------------------------------
 
 /// Each principal lists exactly the verbs its policy admits for read or execute, plus its own.
-#[tokio::test]
 async fn discovery_lists_each_principal_only_what_it_may_read_or_invoke() {
     for process in backends() {
         let w = world(process, Cfg::default());
@@ -310,7 +309,6 @@ async fn discovery_lists_each_principal_only_what_it_may_read_or_invoke() {
 }
 
 /// The `service` object is the same for every principal.
-#[tokio::test]
 async fn discovery_service_object_is_identical_across_principals() {
     for process in backends() {
         let w = world(process, Cfg::default());
@@ -324,7 +322,6 @@ async fn discovery_service_object_is_identical_across_principals() {
 
 /// `readers:<path>` is decided per request: admitted while the object's read admits carol, hidden
 /// again the moment it does not.
-#[tokio::test]
 async fn discovery_readers_matcher_follows_the_object_acl_per_request() {
     for process in backends() {
         let w = world(process, Cfg::default());
@@ -340,7 +337,6 @@ async fn discovery_readers_matcher_follows_the_object_acl_per_request() {
 }
 
 /// A bad credential is the identity chain's `401`, never a silent downgrade to anonymous.
-#[tokio::test]
 async fn discovery_and_openapi_refuse_a_bad_credential_with_401() {
     for process in backends() {
         let w = world(process, Cfg::default());
@@ -354,7 +350,6 @@ async fn discovery_and_openapi_refuse_a_bad_credential_with_401() {
 }
 
 /// A path-scoped sub-token reaches no verb route: `verbs` is empty, `service` is intact.
-#[tokio::test]
 async fn a_sub_token_lists_no_verbs_but_keeps_the_service_object() {
     for process in backends() {
         let w = world(process, Cfg::default());
@@ -371,7 +366,6 @@ async fn a_sub_token_lists_no_verbs_but_keeps_the_service_object() {
 }
 
 /// On a host with no auth configured the anonymous principal owns every upload and sees all.
-#[tokio::test]
 async fn an_anonymous_open_host_lists_everything() {
     for process in backends() {
         let w = world(process, Cfg { open: true, ..Default::default() });
@@ -380,7 +374,6 @@ async fn an_anonymous_open_host_lists_everything() {
 }
 
 /// A trusted-identity-header principal sees its own verbs like a bearer principal does.
-#[tokio::test]
 async fn a_trusted_header_principal_lists_its_own_verbs() {
     let trusted = crate::auth::TrustedHeaders { subject_header: Some("x-vis-user".into()), ..Default::default() };
     let w = world(false, Cfg { trusted, ..Default::default() });
@@ -396,8 +389,18 @@ async fn a_trusted_header_principal_lists_its_own_verbs() {
 
 // ---- check 2: /openapi.json --------------------------------------------------------------
 
-/// `/openapi.json` documents the verbs the caller's discovery lists, and only those.
 #[tokio::test]
+async fn check1_discovery_principal_filtering_and_auth() {
+    discovery_lists_each_principal_only_what_it_may_read_or_invoke().await;
+    discovery_service_object_is_identical_across_principals().await;
+    discovery_readers_matcher_follows_the_object_acl_per_request().await;
+    discovery_and_openapi_refuse_a_bad_credential_with_401().await;
+    a_sub_token_lists_no_verbs_but_keeps_the_service_object().await;
+    an_anonymous_open_host_lists_everything().await;
+    a_trusted_header_principal_lists_its_own_verbs().await;
+}
+
+/// `/openapi.json` documents the verbs the caller's discovery lists, and only those.
 async fn openapi_paths_match_the_callers_discovery_routes() {
     for process in backends() {
         let w = world(process, Cfg::default());
@@ -417,7 +420,6 @@ async fn openapi_paths_match_the_callers_discovery_routes() {
 
 /// The strong `ETag` is a hash of the caller's own body, compared after filtering, so a tag from
 /// one view never revalidates another.
-#[tokio::test]
 async fn openapi_etag_is_per_view() {
     for process in backends() {
         let w = world(process, Cfg::default());
@@ -440,7 +442,6 @@ async fn openapi_etag_is_per_view() {
 
 /// Both endpoints answer every `200`, `304` and `401` with `Vary` naming the identity headers, and
 /// mark a non-anonymous response `private`.
-#[tokio::test]
 async fn responses_vary_on_the_identity_headers_and_are_private_for_a_caller() {
     let trusted = crate::auth::TrustedHeaders {
         subject_header: Some("x-vis-user".into()),
@@ -494,7 +495,6 @@ async fn responses_vary_on_the_identity_headers_and_are_private_for_a_caller() {
 
 /// An OIDC token that fails verification (signed by a key the verifier does not trust) is a `401` on
 /// both endpoints, never a degraded anonymous listing; a good one still lists.
-#[tokio::test]
 async fn an_invalid_oidc_token_is_refused_on_discovery_and_openapi() {
     use crate::tests::sec_principal_tests::OidcKey;
     let trusted = OidcKey::generate();
@@ -512,7 +512,6 @@ async fn an_invalid_oidc_token_is_refused_on_discovery_and_openapi() {
 }
 
 /// When the OIDC token comes from its own header, `Vary` names that header as well as `Authorization`.
-#[tokio::test]
 async fn vary_names_a_separate_oidc_header() {
     use crate::tests::sec_principal_tests::OidcKey;
     let key = OidcKey::generate();
@@ -530,6 +529,15 @@ async fn vary_names_a_separate_oidc_header() {
 
 // ---- check 4: the operator base ----------------------------------------------------------
 
+#[tokio::test]
+async fn check2_and_3_openapi_etag_vary_and_oidc() {
+    openapi_paths_match_the_callers_discovery_routes().await;
+    openapi_etag_is_per_view().await;
+    responses_vary_on_the_identity_headers_and_are_private_for_a_caller().await;
+    an_invalid_oidc_token_is_refused_on_discovery_and_openapi().await;
+    vary_names_a_separate_oidc_header().await;
+}
+
 fn base_doc() -> Value {
     json!({
         "openapi": "3.1.0",
@@ -541,7 +549,6 @@ fn base_doc() -> Value {
 
 /// A hidden verb merges as one that is not deployed: its documented path stays exactly as
 /// authored, with no live descriptor; the owner still gets the live `x-restact-verb`.
-#[tokio::test]
 async fn base_merge_treats_a_hidden_verb_as_not_deployed() {
     for process in backends() {
         let w = world(process, Cfg { base: Some(base_doc()), ..Default::default() });
@@ -577,7 +584,6 @@ fn call_body(id: i64, name: &str, args: Value) -> Value {
 
 /// `list_verbs` is the caller's inventory; `tools/list` is the same for everyone; `invoke_verb`
 /// on a hidden verb gets the HTTP plane's refusal.
-#[tokio::test]
 async fn facet_list_verbs_is_the_callers_inventory() {
     for process in backends() {
         let w = world(process, Cfg { mcp: true, ..Default::default() });
@@ -608,7 +614,6 @@ async fn facet_list_verbs_is_the_callers_inventory() {
 // ---- check 6: edges ----------------------------------------------------------------------
 
 /// A public verb's declared edge to a private verb stays in its descriptor, kind included.
-#[tokio::test]
 async fn a_listed_verbs_edge_to_a_hidden_verb_stays_visible() {
     for process in backends() {
         let w = world(process, Cfg::default());
@@ -622,8 +627,14 @@ async fn a_listed_verbs_edge_to_a_hidden_verb_stays_visible() {
 
 // ---- check 8: invocation -----------------------------------------------------------------
 
-/// Hiding a verb from the list never turns its refusal into an absence.
 #[tokio::test]
+async fn check4_to_6_base_merge_facet_and_edges() {
+    base_merge_treats_a_hidden_verb_as_not_deployed().await;
+    facet_list_verbs_is_the_callers_inventory().await;
+    a_listed_verbs_edge_to_a_hidden_verb_stays_visible().await;
+}
+
+/// Hiding a verb from the list never turns its refusal into an absence.
 async fn invoking_a_hidden_verb_is_refused_never_answered_as_absent() {
     for process in backends() {
         let w = world(process, Cfg::default());
@@ -646,7 +657,6 @@ async fn invoking_a_hidden_verb_is_refused_never_answered_as_absent() {
 /// A composed call to a hidden verb fails closed, as a refusal and not as an absent verb, so an
 /// optional-call guard cannot skip it. (The composer is a native verb; native handlers are not
 /// registered in the isolation worker, so this cell is in-process.)
-#[tokio::test]
 async fn a_composed_call_to_a_hidden_verb_is_a_refusal_not_an_absence() {
     let w = world(false, Cfg::default());
     let (s, _, body) = w.call("POST", "/v1/vis-c:run", Some(&tok("bob")), &[], b"").await;
@@ -664,7 +674,6 @@ async fn a_composed_call_to_a_hidden_verb_is_a_refusal_not_an_absence() {
 /// A native and a stored owner-only upload at one route list as one entry, the native (the upload is
 /// dormant): both callers see it as not theirs, and the native answers both, so the upload's owner-only
 /// policy neither hides the route nor refuses bob.
-#[tokio::test]
 async fn a_shadowed_native_and_its_upload_list_as_one_entry() {
     for process in backends() {
         let w = world(process, Cfg { mcp: true, ..Default::default() });
@@ -686,7 +695,6 @@ async fn a_shadowed_native_and_its_upload_list_as_one_entry() {
 }
 
 /// A paused lifecycle hook lists like an unpaused one: pausing changes hook firing, not listing.
-#[tokio::test]
 async fn a_paused_hook_lists_like_an_unpaused_one() {
     for process in backends() {
         let w = world(process, Cfg::default());
@@ -700,7 +708,6 @@ async fn a_paused_hook_lists_like_an_unpaused_one() {
 
 /// `ProcessExecutor::descriptors()` carries the parent registry's policy, so the filter decides the
 /// same on the isolation backend as in-process.
-#[tokio::test]
 async fn the_process_executor_descriptors_carry_the_parents_policy() {
     let (a, b) = (world(false, Cfg::default()), world(true, Cfg::default()));
     for who in [None, Some(tok("bob")), Some(tok("dave")), Some(tok("alice"))] {
@@ -712,10 +719,18 @@ async fn the_process_executor_descriptors_carry_the_parents_policy() {
 
 // ---- delegated tokens and operators ------------------------------------------------------
 
+#[tokio::test]
+async fn check8_to_9_invocation_shadowing_pausing_and_isolation() {
+    invoking_a_hidden_verb_is_refused_never_answered_as_absent().await;
+    a_composed_call_to_a_hidden_verb_is_a_refusal_not_an_absence().await;
+    a_shadowed_native_and_its_upload_list_as_one_entry().await;
+    a_paused_hook_lists_like_an_unpaused_one().await;
+    the_process_executor_descriptors_carry_the_parents_policy().await;
+}
+
 /// A delegated token lists exactly what its grant's subject lists (ADR-0139 D1), read-only or
 /// write: listing is a `GET` that performs no act, so neither the grant's bound nor its surface
 /// narrows it, and the actor sees no more than the subject can reach.
-#[tokio::test]
 async fn a_delegated_token_lists_what_its_subject_lists() {
     use crate::tests::grants_exchange_tests::{ok, xchg, ACCESS_TYPE};
     use crate::tests::grants_tests::create;
@@ -748,7 +763,6 @@ async fn a_delegated_token_lists_what_its_subject_lists() {
 }
 
 /// An operator who does not own a verb gets no bypass: it is not listed, as `meta` is not readable.
-#[tokio::test]
 async fn an_operator_who_is_not_the_owner_does_not_list_an_owner_only_verb() {
     for process in backends() {
         let w = world(process, Cfg { operator: true, ..Default::default() });
@@ -763,6 +777,12 @@ async fn an_operator_who_is_not_the_owner_does_not_list_an_owner_only_verb() {
 }
 
 // ---- the ownership marker (restact#222, feature verb-owned-by-caller) ----------------------
+
+#[tokio::test]
+async fn delegated_tokens_and_operators_visibility() {
+    a_delegated_token_lists_what_its_subject_lists().await;
+    an_operator_who_is_not_the_owner_does_not_list_an_owner_only_verb().await;
+}
 
 const OWNED_TOKEN: &str = "verb-owned-by-caller";
 
@@ -794,7 +814,6 @@ fn deploy_shadow_fixtures(w: &World) {
     put("docs:index", "carol");
 }
 
-#[tokio::test]
 async fn the_owned_by_caller_token_is_advertised_to_every_caller() {
     for process in backends() {
         let w = world(process, Cfg::default());
@@ -808,7 +827,6 @@ async fn the_owned_by_caller_token_is_advertised_to_every_caller() {
 }
 
 /// Honouring `Idempotency-Key` is always on, so the token is in every caller's discovery.
-#[tokio::test]
 async fn the_idempotency_key_token_is_advertised_to_every_caller() {
     for process in backends() {
         let w = world(process, Cfg::default());
@@ -823,7 +841,6 @@ async fn the_idempotency_key_token_is_advertised_to_every_caller() {
 
 /// The marker is the caller's own bit: true on what she deployed, false on what another principal
 /// deployed, whatever the verb's policy lets her do with it.
-#[tokio::test]
 async fn owner_is_true_and_every_other_principal_is_false() {
     for process in backends() {
         let w = world(process, Cfg::default());
@@ -847,7 +864,6 @@ async fn owner_is_true_and_every_other_principal_is_false() {
 }
 
 /// An operator holding the reown policy owns only what it deployed.
-#[tokio::test]
 async fn an_operator_does_not_own_what_it_did_not_deploy() {
     for process in backends() {
         let w = world(process, Cfg { operator: true, ..Default::default() });
@@ -859,7 +875,6 @@ async fn an_operator_does_not_own_what_it_did_not_deploy() {
 
 /// The anonymous principal is shared, so it owns nothing: false under authentication, and false on
 /// an open host where it deployed every verb.
-#[tokio::test]
 async fn anonymous_is_never_an_owner_even_on_an_open_host() {
     for process in backends() {
         let w = world(process, Cfg::default());
@@ -880,7 +895,6 @@ async fn anonymous_is_never_an_owner_even_on_an_open_host() {
 
 /// A delegated token is the grant's subject: alice's grant marks alice's verbs true, bob's marks
 /// them false. A read-only grant does not change the bit, and the actor's own subject is not used.
-#[tokio::test]
 async fn a_delegated_token_reports_the_grants_subject() {
     use crate::tests::grants_exchange_tests::{ok, xchg, ACCESS_TYPE};
     use crate::tests::grants_tests::create;
@@ -920,7 +934,6 @@ async fn a_delegated_token_reports_the_grants_subject() {
 /// alice's template `docs/{id}:render` are two entries, each with its own owner's bit, and the
 /// server lists every definition it would run for the caller (so a client applying resolution
 /// finds the selected one), an ancestor-route verb of a third principal included.
-#[tokio::test]
 async fn a_shadow_and_its_template_each_carry_their_owners_bit() {
     for process in backends() {
         let w = world(process, Cfg::default());
@@ -949,7 +962,6 @@ async fn a_shadow_and_its_template_each_carry_their_owners_bit() {
 
 /// At most one entry per route: with a native and a stored upload at one pattern, discovery and
 /// the facet's `list_verbs` list the native (the definition that runs) once, not owned by the caller.
-#[tokio::test]
 async fn a_route_holding_a_native_and_a_stored_upload_lists_once_as_the_native() {
     for process in backends() {
         let w = world(process, Cfg { mcp: true, ..Default::default() });
@@ -971,7 +983,6 @@ async fn a_route_holding_a_native_and_a_stored_upload_lists_once_as_the_native()
 
 /// An entry the caller may only execute is still listed (the MUST): every public definition is
 /// listed to a caller that owns none of them.
-#[tokio::test]
 async fn every_definition_a_caller_may_run_is_listed_with_a_marker() {
     for process in backends() {
         let w = world(process, Cfg::default());
@@ -985,7 +996,6 @@ async fn every_definition_a_caller_may_run_is_listed_with_a_marker() {
 
 /// The marker is the entry's, not the descriptor's: `meta`, `/openapi.json` and an object
 /// representation never carry it, for the owner or anyone else.
-#[tokio::test]
 async fn meta_openapi_and_object_representations_never_carry_the_marker() {
     for process in backends() {
         let w = world(process, Cfg::default());
@@ -1017,7 +1027,6 @@ async fn meta_openapi_and_object_representations_never_carry_the_marker() {
 
 /// The /mcp facet's `list_verbs` returns the same `verbs` as discovery for the same caller,
 /// markers included, so the two cannot drift.
-#[tokio::test]
 async fn facet_list_verbs_carries_the_marker_like_discovery() {
     for process in backends() {
         let w = world(process, Cfg { mcp: true, ..Default::default() });
@@ -1038,7 +1047,6 @@ async fn facet_list_verbs_carries_the_marker_like_discovery() {
 }
 
 /// An operator's own deployment of a root-scope verb is true for that operator and false for everyone else.
-#[tokio::test]
 async fn an_operators_own_verb_is_true_only_for_that_operator() {
     for process in backends() {
         let w = world(process, Cfg { operator: true, ..Default::default() });
@@ -1055,7 +1063,6 @@ async fn an_operators_own_verb_is_true_only_for_that_operator() {
 
 /// The bit is read from the stored owner at each request, so a reown moves it: the old owner reads
 /// false at once, and the new owner true only once it has written the code, declarations and props itself.
-#[tokio::test]
 async fn the_bit_follows_a_reown() {
     for process in backends() {
         let w = world(process, Cfg::default());
@@ -1083,7 +1090,6 @@ async fn the_bit_follows_a_reown() {
 
 /// A new executor on the same durable store reports the same bits: the marker rests on the stored
 /// owner record, not on anything the first executor held in memory.
-#[tokio::test]
 async fn a_restart_keeps_the_bit() {
     let dir = tempfile::tempdir().expect("tempdir");
     let store = fs_store(dir.path());
@@ -1102,7 +1108,6 @@ async fn a_restart_keeps_the_bit() {
 }
 
 /// An entry is exactly the route, the verb and the marker: no subject, pairwise or real.
-#[tokio::test]
 async fn the_marker_names_no_principal() {
     for process in backends() {
         let w = world(process, Cfg::default());
@@ -1131,6 +1136,33 @@ fn the_schema_declares_the_entry_the_document_and_the_token() {
 
 
 // ---- who put the code and declarations in place (restact#222) ------------------------------
+
+#[tokio::test]
+async fn ownership_marker_features_and_principals() {
+    the_owned_by_caller_token_is_advertised_to_every_caller().await;
+    the_idempotency_key_token_is_advertised_to_every_caller().await;
+    owner_is_true_and_every_other_principal_is_false().await;
+    an_operator_does_not_own_what_it_did_not_deploy().await;
+    anonymous_is_never_an_owner_even_on_an_open_host().await;
+}
+
+#[tokio::test]
+async fn ownership_marker_delegation_shadows_and_surfaces() {
+    a_delegated_token_reports_the_grants_subject().await;
+    a_shadow_and_its_template_each_carry_their_owners_bit().await;
+    a_route_holding_a_native_and_a_stored_upload_lists_once_as_the_native().await;
+    every_definition_a_caller_may_run_is_listed_with_a_marker().await;
+    meta_openapi_and_object_representations_never_carry_the_marker().await;
+    facet_list_verbs_carries_the_marker_like_discovery().await;
+}
+
+#[tokio::test]
+async fn ownership_marker_operator_reown_restart_and_privacy() {
+    an_operators_own_verb_is_true_only_for_that_operator().await;
+    the_bit_follows_a_reown().await;
+    a_restart_keeps_the_bit().await;
+    the_marker_names_no_principal().await;
+}
 //
 // The marker is true only when the caller owns the definition AND the latest write that changed its
 // code, and the latest write that set each of its declarations and props, were the owner's. Every
@@ -1363,56 +1395,20 @@ fn world_on(store: Arc<dyn Store>, backend: &'static str, keep: Keep) -> World {
 }
 
 #[tokio::test]
-async fn a_grantees_code_replacement_turns_the_owners_bit_false() {
+async fn writer_attribution_grantee_writes_rollback_policy_and_reown() {
     for process in backends() {
         let w = world(process, Cfg::default());
         code_replaced_by_a_grantee(&w, &crate::tests::grants_tests::uniq("vo")).await;
-    }
-}
-
-#[tokio::test]
-async fn a_grantees_declaration_with_the_same_code_turns_the_owners_bit_false() {
-    for process in backends() {
         let w = world(process, Cfg::default());
         declarations_set_by_a_grantee(&w, &crate::tests::grants_tests::uniq("vo")).await;
-    }
-}
-
-#[tokio::test]
-async fn a_grantees_props_write_turns_the_owners_bit_false() {
-    for process in backends() {
         let w = world(process, Cfg::default());
         props_written_by_a_grantee(&w, &crate::tests::grants_tests::uniq("vo")).await;
-    }
-}
-
-#[tokio::test]
-async fn a_grantees_unchanged_props_write_turns_the_owners_bit_false() {
-    for process in backends() {
         let w = world(process, Cfg::default());
         props_rewritten_unchanged_by_a_grantee(&w, &crate::tests::grants_tests::uniq("vo")).await;
-    }
-}
-
-#[tokio::test]
-async fn a_rollback_is_a_write_by_the_principal_that_requests_it() {
-    for process in backends() {
         let w = world(process, Cfg::default());
         rollbacks(&w, &crate::tests::grants_tests::uniq("vo")).await;
-    }
-}
-
-#[tokio::test]
-async fn a_policy_write_does_not_change_the_bit() {
-    for process in backends() {
         let w = world(process, Cfg::default());
         policy_writes_do_not_count(&w, &crate::tests::grants_tests::uniq("vo")).await;
-    }
-}
-
-#[tokio::test]
-async fn a_reown_does_not_make_the_new_owner_the_writer() {
-    for process in backends() {
         let w = world(process, Cfg::default());
         reown_is_not_a_write(&w, &crate::tests::grants_tests::uniq("vo")).await;
     }
@@ -1420,7 +1416,6 @@ async fn a_reown_does_not_make_the_new_owner_the_writer() {
 
 /// The same scenarios over every store the host persists to (memory, filesystem, and PostgreSQL
 /// when the feature and database are present), so the new records round-trip on each.
-#[tokio::test]
 async fn the_writer_records_hold_on_every_store() {
     for b in crate::tests::grants_tests::backends() {
         let w = world_on(b.store.clone(), b.name, None);
@@ -1436,7 +1431,6 @@ fn fs_store(dir: &std::path::Path) -> Arc<dyn Store> {
 
 /// A restart keeps the bit either way: a reopened store, not the same Arc, reports true for the owner's
 /// own verb and false for the one bob changed.
-#[tokio::test]
 async fn a_restart_keeps_the_writer_records() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (mine, his, theirs) = ("vorestartmine:act", "vorestartbob:act", "vorestartdecl:act");
@@ -1460,7 +1454,6 @@ async fn a_restart_keeps_the_writer_records() {
 
 /// A record that carries no declarations or props writer (installed by the host itself, or written
 /// before the host kept them) is another principal's work: the owner reads false.
-#[tokio::test]
 async fn a_record_with_no_declarations_or_props_writer_reads_false() {
     // Every field a record had before the writer records existed; anything else is stripped.
     const LEGACY: &[&str] = &[
@@ -1495,7 +1488,6 @@ async fn a_record_with_no_declarations_or_props_writer_reads_false() {
 
 /// A store read that fails on a write path is a refusal, never a creating write: otherwise a policy or
 /// code write by the owner, landing during the fault, would record her as the writer of what a grantee put in place.
-#[tokio::test]
 async fn a_failed_record_read_is_never_a_creating_write() {
     use crate::tests::fault_store_tests::FaultStore;
     for kind in ["policy", "code"] {
@@ -1534,7 +1526,6 @@ async fn delegate_of(w: &World, subject: &str) -> String {
 
 /// A delegated token's write is its subject's: alice's delegate redeploying her verb is alice's write,
 /// and bob's delegate doing the same is bob's.
-#[tokio::test]
 async fn a_delegated_write_is_the_grants_subjects() {
     for process in backends() {
         let w = world(process, Cfg::default());
@@ -1574,7 +1565,6 @@ const JS_B: &str = r#"function invoke(i){ return "b"; }"#;
 /// The script tier records its writers like a component does: a grantee's code replacement turns the
 /// bit false, the owner's policy write leaves it false, her own code write restores it, and a policy
 /// write under a failed record read is refused.
-#[tokio::test]
 async fn a_script_verbs_writers_follow_the_same_rule() {
     use crate::tests::fault_store_tests::FaultStore;
     let Some(runner) = js_runner() else { return };
@@ -1599,4 +1589,18 @@ async fn a_script_verbs_writers_follow_the_same_rule() {
     w.expect_bit("alice", &route, false, "after the refused write").await;
     w.must("alice puts the script back", w.send("PUT", &format!("/v1/{route}/code"), "alice", "text/javascript", JS_A.into()).await).await;
     w.expect_bit("alice", &route, true, "after her own code write").await;
+}
+
+#[tokio::test]
+async fn writer_attribution_stores_restart_legacy_and_faults() {
+    the_writer_records_hold_on_every_store().await;
+    a_restart_keeps_the_writer_records().await;
+    a_record_with_no_declarations_or_props_writer_reads_false().await;
+    a_failed_record_read_is_never_a_creating_write().await;
+}
+
+#[tokio::test]
+async fn writer_attribution_delegated_and_script_verbs() {
+    a_delegated_write_is_the_grants_subjects().await;
+    a_script_verbs_writers_follow_the_same_rule().await;
 }

@@ -129,7 +129,6 @@ macro_rules! each_backend {
 // ---- handle(input): what it returns is the response ---------------------------------------------
 
 /// `{status, headers, body}` is applied through the setters.
-#[tokio::test(flavor = "multi_thread")]
 async fn a_handle_returning_status_headers_and_body_answers_them() {
     let src = "def handle(i):\n    return {'status': 201, 'headers': {'Location': '/x'}, 'body': 'ok'}\n";
     each_backend!("t13a", HTTP_ACTION, src, |st, route, be| {
@@ -141,7 +140,6 @@ async fn a_handle_returning_status_headers_and_body_answers_them() {
 }
 
 /// `handle` receives the request input the way `invoke` does.
-#[tokio::test(flavor = "multi_thread")]
 async fn handle_receives_the_input() {
     let src = "def handle(i):\n    return {'body': 'got:' + i}\n";
     each_backend!("t13b", HTTP_ACTION, src, |st, route, be| {
@@ -151,7 +149,6 @@ async fn handle_receives_the_input() {
 }
 
 /// In frame mode `0x03` a `handle` wins over an `invoke` beside it.
-#[tokio::test(flavor = "multi_thread")]
 async fn an_http_verb_with_both_runs_handle() {
     let src = "def handle(i):\n    return {'body': 'handle'}\n\ndef invoke(i):\n    return 'invoke'\n";
     each_backend!("t13c", HTTP_ACTION, src, |st, route, be| {
@@ -160,7 +157,6 @@ async fn an_http_verb_with_both_runs_handle() {
 }
 
 /// Mode `0x01` never looks for `handle`: a non-HTTP verb with a function of that name runs `invoke`.
-#[tokio::test(flavor = "multi_thread")]
 async fn a_non_http_verb_with_a_function_named_handle_still_runs_invoke() {
     let src = "def handle(i):\n    return 'handle'\n\ndef invoke(i):\n    return 'invoke'\n";
     each_backend!("t13d", "kind=action", src, |st, route, be| {
@@ -169,8 +165,15 @@ async fn a_non_http_verb_with_a_function_named_handle_still_runs_invoke() {
     });
 }
 
-/// `None` counts as `{}`: a `handle` that only calls the setters works.
 #[tokio::test(flavor = "multi_thread")]
+async fn scenario_group_01_a_handle_returning_status() {
+    a_handle_returning_status_headers_and_body_answers_them().await;
+    handle_receives_the_input().await;
+    an_http_verb_with_both_runs_handle().await;
+    a_non_http_verb_with_a_function_named_handle_still_runs_invoke().await;
+}
+
+/// `None` counts as `{}`: a `handle` that only calls the setters works.
 async fn a_handle_returning_none_after_set_status_answers_that_status() {
     let src = "def handle(i):\n    response.set_status(201)\n";
     each_backend!("t13e", HTTP_ACTION, src, |st, route, be| {
@@ -181,7 +184,6 @@ async fn a_handle_returning_none_after_set_status_answers_that_status() {
 }
 
 /// An unknown key is a loud refusal, so a misspelt member never passes silently.
-#[tokio::test(flavor = "multi_thread")]
 async fn a_returned_key_outside_status_headers_body_is_refused_naming_it() {
     let src = "def handle(i):\n    return {'status_code': 201}\n";
     each_backend!("t13f", HTTP_ACTION, src, |st, route, be| {
@@ -191,7 +193,6 @@ async fn a_returned_key_outside_status_headers_body_is_refused_naming_it() {
 }
 
 /// A known key beside an unknown one is refused too: the keys must be a subset.
-#[tokio::test(flavor = "multi_thread")]
 async fn a_valid_key_beside_an_unknown_one_is_refused() {
     let src = "def handle(i):\n    return {'status': 200, 'extra': 1}\n";
     each_backend!("t13g", HTTP_ACTION, src, |st, route, be| {
@@ -201,7 +202,6 @@ async fn a_valid_key_beside_an_unknown_one_is_refused() {
 }
 
 /// A return that is not a dict (and not `None`) is the same refusal, naming its type.
-#[tokio::test(flavor = "multi_thread")]
 async fn a_handle_returning_a_non_dict_is_refused() {
     for (ret, ty) in [("'text'", "str"), ("[1, 2]", "list"), ("7", "int"), ("True", "bool")] {
         let src = format!("def handle(i):\n    return {ret}\n");
@@ -212,10 +212,17 @@ async fn a_handle_returning_a_non_dict_is_refused() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn scenario_group_02_a_handle_returning_none() {
+    a_handle_returning_none_after_set_status_answers_that_status().await;
+    a_returned_key_outside_status_headers_body_is_refused_naming_it().await;
+    a_valid_key_beside_an_unknown_one_is_refused().await;
+    a_handle_returning_a_non_dict_is_refused().await;
+}
+
 // ---- how a return meets the setters -------------------------------------------------------------
 
 /// A returned `status` replaces an earlier `set_status`, as a later setter call does.
-#[tokio::test(flavor = "multi_thread")]
 async fn a_returned_status_replaces_an_earlier_set_status() {
     let src = "def handle(i):\n    response.set_status(202)\n    return {'status': 201}\n";
     each_backend!("t13i", HTTP_ACTION, src, |st, route, be| {
@@ -224,7 +231,6 @@ async fn a_returned_status_replaces_an_earlier_set_status() {
 }
 
 /// An absent member leaves the earlier setter calls in force.
-#[tokio::test(flavor = "multi_thread")]
 async fn an_absent_member_leaves_the_earlier_setter_calls_in_force() {
     let src = "def handle(i):\n    response.set_status(202)\n    response.set_header('Content-Language', 'en')\n    return {'body': 'x'}\n";
     each_backend!("t13j", HTTP_ACTION, src, |st, route, be| {
@@ -236,7 +242,6 @@ async fn an_absent_member_leaves_the_earlier_setter_calls_in_force() {
 }
 
 /// A returned header replaces an earlier setter's value for the same name, matched case-insensitively.
-#[tokio::test(flavor = "multi_thread")]
 async fn a_returned_header_replaces_an_earlier_one_case_insensitively() {
     let src = "def handle(i):\n    response.set_header('Content-Language', 'en')\n    return {'headers': {'CONTENT-LANGUAGE': 'fr'}}\n";
     each_backend!("t13k", HTTP_ACTION, src, |st, route, be| {
@@ -247,7 +252,6 @@ async fn a_returned_header_replaces_an_earlier_one_case_insensitively() {
 }
 
 /// `content-type` in the returned headers goes to the content-type channel, not to a header field.
-#[tokio::test(flavor = "multi_thread")]
 async fn a_returned_content_type_goes_to_the_content_type_channel() {
     let src = "def handle(i):\n    return {'headers': {'Content-Type': 'text/csv'}, 'body': 'a,b'}\n";
     each_backend!("t13l", &format!("{HTTP_ACTION}&http_produces=text/csv"), src, |st, route, be| {
@@ -257,8 +261,15 @@ async fn a_returned_content_type_goes_to_the_content_type_channel() {
     });
 }
 
-/// `body` follows `invoke`'s return rules: a dict is JSON, `None` is empty.
 #[tokio::test(flavor = "multi_thread")]
+async fn scenario_group_03_a_returned_status_replaces() {
+    a_returned_status_replaces_an_earlier_set_status().await;
+    an_absent_member_leaves_the_earlier_setter_calls_in_force().await;
+    a_returned_header_replaces_an_earlier_one_case_insensitively().await;
+    a_returned_content_type_goes_to_the_content_type_channel().await;
+}
+
+/// `body` follows `invoke`'s return rules: a dict is JSON, `None` is empty.
 async fn a_returned_body_follows_invokes_return_rules() {
     let src = "def handle(i):\n    return {'body': {'a': 1}}\n";
     each_backend!("t13m", HTTP_ACTION, src, |st, route, be| {
@@ -275,7 +286,6 @@ async fn a_returned_body_follows_invokes_return_rules() {
 // ---- refusals: a returned member passes the rules of the setter, and a refusal is sticky --------
 
 /// Negative: a script cannot reach a status or header a setter would refuse by returning it.
-#[tokio::test(flavor = "multi_thread")]
 async fn returned_members_a_setter_would_refuse_are_refused() {
     let cases = [
         ("status_401", "{'status': 401}"),
@@ -293,7 +303,6 @@ async fn returned_members_a_setter_would_refuse_are_refused() {
 }
 
 /// A function may not answer 201, from a setter or from a return; an action may (control).
-#[tokio::test(flavor = "multi_thread")]
 async fn a_function_returning_201_is_refused_and_an_action_is_not() {
     let src = "def handle(i):\n    return {'status': 201}\n";
     each_backend!("t13o", HTTP_FUNCTION, src, |st, route, be| {
@@ -304,8 +313,14 @@ async fn a_function_returning_201_is_refused_and_an_action_is_not() {
     });
 }
 
-/// M-8: a refused setter's detail names the call as Python spells it, never the JS or WIT spelling.
 #[tokio::test(flavor = "multi_thread")]
+async fn scenario_group_04_a_returned_body_follows() {
+    a_returned_body_follows_invokes_return_rules().await;
+    returned_members_a_setter_would_refuse_are_refused().await;
+    a_function_returning_201_is_refused_and_an_action_is_not().await;
+}
+
+/// M-8: a refused setter's detail names the call as Python spells it, never the JS or WIT spelling.
 async fn a_refused_setter_names_the_python_spelling() {
     let cases = [
         ("set_status", "response.set_status(401)", "response.set_status", ["response.setStatus", "response.set-status"]),
@@ -330,7 +345,6 @@ async fn a_refused_setter_names_the_python_spelling() {
 }
 
 /// Controls for the cell above: the same setters with admitted values answer normally.
-#[tokio::test(flavor = "multi_thread")]
 async fn admitted_setter_calls_answer_normally() {
     let src = "def handle(i):\n    response.set_status(201)\n    response.set_header('Content-Language', 'en')\n    response.set_content_type('text/csv')\n    return {'body': 'a,b'}\n";
     each_backend!("t13q", &format!("{HTTP_ACTION}&http_produces=text/csv"), src, |st, route, be| {
@@ -342,7 +356,6 @@ async fn admitted_setter_calls_answer_normally() {
 }
 
 /// A refusal is sticky: a script that catches the exception still answers 500.
-#[tokio::test(flavor = "multi_thread")]
 async fn a_caught_refusal_is_still_a_500() {
     let src = "def handle(i):\n    try:\n        response.set_status(401)\n    except Exception:\n        pass\n    return {'body': 'carried on'}\n";
     each_backend!("t13r", HTTP_ACTION, src, |st, route, be| {
@@ -350,9 +363,15 @@ async fn a_caught_refusal_is_still_a_500() {
     });
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn scenario_group_05_a_refused_setter_names() {
+    a_refused_setter_names_the_python_spelling().await;
+    admitted_setter_calls_answer_normally().await;
+    a_caught_refusal_is_still_a_500().await;
+}
+
 /// Any call of `request` or `response` from a verb deployed without `http=true` ends the invocation as a trap,
 /// caught or not. Control: the same verb without the call runs.
-#[tokio::test(flavor = "multi_thread")]
 async fn a_global_call_in_a_non_http_verb_traps() {
     let calls = [
         "request.method()",
@@ -380,7 +399,6 @@ async fn a_global_call_in_a_non_http_verb_traps() {
 }
 
 /// Control: a verb that never touches either global runs.
-#[tokio::test(flavor = "multi_thread")]
 async fn a_non_http_verb_that_touches_neither_global_still_runs() {
     each_backend!("t13s9", "kind=action", "def invoke(i):\n    return 'RAN_OK'\n", |st, route, be| {
         let out = st.exec.invoke(&route, None, &alice(), Vec::new()).unwrap_or_else(|e| panic!("[{be}] {e:?}"));
@@ -391,7 +409,6 @@ async fn a_non_http_verb_that_touches_neither_global_still_runs() {
 // ---- the request global ---------------------------------------------------------------------------
 
 /// `request.method()` is the root frame's method.
-#[tokio::test(flavor = "multi_thread")]
 async fn request_method_is_the_root_frames_method_in_a_python_http_verb() {
     let src = "def handle(i):\n    return {'body': request.method()}\n";
     each_backend!("t13t", HTTP_ACTION, src, |st, route, be| {
@@ -399,8 +416,14 @@ async fn request_method_is_the_root_frames_method_in_a_python_http_verb() {
     });
 }
 
-/// An undeclared header name is `invalid-input` naming `request_headers`, and never a value.
 #[tokio::test(flavor = "multi_thread")]
+async fn scenario_group_06_a_global_call_in() {
+    a_global_call_in_a_non_http_verb_traps().await;
+    a_non_http_verb_that_touches_neither_global_still_runs().await;
+    request_method_is_the_root_frames_method_in_a_python_http_verb().await;
+}
+
+/// An undeclared header name is `invalid-input` naming `request_headers`, and never a value.
 async fn request_header_refuses_an_undeclared_name() {
     let src = "def handle(i):\n    return {'body': str(request.header('x-b'))}\n";
     each_backend!("t13u", &format!("{HTTP_ACTION}&request_headers=x-a"), src, |st, route, be| {
@@ -414,7 +437,6 @@ async fn request_header_refuses_an_undeclared_name() {
 
 /// A module-level assignment shadows the global, in both modes: the script's own value is what it
 /// sees and no host call is made.
-#[tokio::test(flavor = "multi_thread")]
 async fn a_module_level_assignment_shadows_the_global_in_both_modes() {
     let src = "response = 'mine'\nrequest = 'also mine'\n\ndef handle(i):\n    return {'body': response + '/' + request}\n";
     each_backend!("t13w", HTTP_ACTION, src, |st, route, be| {
@@ -433,7 +455,6 @@ async fn a_module_level_assignment_shadows_the_global_in_both_modes() {
 
 /// With no `handle`, `invoke` runs in mode `0x03` and its return keeps its plain meaning: a
 /// response-shaped dict is a JSON body, never read as a response. The setters still work from it.
-#[tokio::test(flavor = "multi_thread")]
 async fn an_http_verb_with_only_invoke_returns_a_body() {
     let src = "def invoke(i):\n    return {'status': 201, 'note': 1}\n";
     each_backend!("t13x", HTTP_ACTION, src, |st, route, be| {
@@ -448,6 +469,13 @@ async fn an_http_verb_with_only_invoke_returns_a_body() {
         assert_eq!(o.status, 201, "[{be}]");
         assert_eq!(body_of(&o), "x", "[{be}]");
     });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scenario_group_07_request_header_refuses_an() {
+    request_header_refuses_an_undeclared_name().await;
+    a_module_level_assignment_shadows_the_global_in_both_modes().await;
+    an_http_verb_with_only_invoke_returns_a_body().await;
 }
 
 // ---- what a client sees ---------------------------------------------------------------------------
@@ -476,7 +504,6 @@ async fn post_route(st: &Arc<AppState>, route: &str) -> Out {
 
 /// Through the router: a `handle` return's status, header and body reach the client, and a bad
 /// return is a 500 problem+json naming `invalid-verb-response`.
-#[tokio::test(flavor = "multi_thread")]
 async fn a_client_sees_the_handle_return_and_a_bad_one_as_a_500() {
     let good = "def handle(i):\n    return {'status': 201, 'headers': {'Location': '/x'}, 'body': 'ok'}\n";
     each_backend!("t13y1", HTTP_ACTION, good, |st, route, be| {
@@ -497,7 +524,6 @@ async fn a_client_sees_the_handle_return_and_a_bad_one_as_a_500() {
 }
 
 /// A key the script chose is echoed only when it is short and plain; a megabyte key is bounded.
-#[tokio::test(flavor = "multi_thread")]
 async fn a_huge_returned_key_is_not_echoed() {
     let src = "def handle(i):\n    return {'k' * 1000000: 1}\n";
     each_backend!("t13z", HTTP_ACTION, src, |st, route, be| {
@@ -510,12 +536,18 @@ async fn a_huge_returned_key_is_not_echoed() {
 // ---- request.header ----------------------------------------------------------------------------------
 
 /// A declared header the request lacks reads `None`.
-#[tokio::test(flavor = "multi_thread")]
 async fn a_declared_request_header_the_request_lacks_reads_none() {
     let src = "def handle(i):\n    return {'body': request.method() + ':' + str(request.header('x-a'))}\n";
     each_backend!("t15a", &format!("{HTTP_ACTION}&request_headers=x-a"), src, |st, route, be| {
         assert_eq!(body_of(&ok(run(&st, &route, "POST", ""), be)), "POST:None", "[{be}]");
     });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scenario_group_08_a_client_sees_the() {
+    a_client_sees_the_handle_return_and_a_bad_one_as_a_500().await;
+    a_huge_returned_key_is_not_echoed().await;
+    a_declared_request_header_the_request_lacks_reads_none().await;
 }
 
 async fn post_headers(st: &Arc<AppState>, route: &str, headers: &[(&str, &str)]) -> Out {
@@ -535,7 +567,6 @@ async fn post_headers(st: &Arc<AppState>, route: &str, headers: &[(&str, &str)])
 }
 
 /// Through the router a declared header is read, and an undeclared name escaping the verb answers 422.
-#[tokio::test(flavor = "multi_thread")]
 async fn a_client_sent_header_is_read_when_declared_and_an_escaped_refusal_is_422() {
     let src = "def handle(i):\n    return {'body': 'v=' + str(request.header('X-A'))}\n";
     each_backend!("t15c", &format!("{HTTP_ACTION}&request_headers=x-a"), src, |st, route, be| {
@@ -552,7 +583,6 @@ async fn a_client_sent_header_is_read_when_declared_and_an_escaped_refusal_is_42
 }
 
 /// A composed child declaring the same name reads none, and the root reads the value (the control).
-#[tokio::test(flavor = "multi_thread")]
 async fn a_composed_child_declaring_the_same_name_reads_none_in_python() {
     for backend in backends() {
         let be = backend.name;
@@ -575,7 +605,6 @@ async fn a_composed_child_declaring_the_same_name_reads_none_in_python() {
 
 /// The callee frame's own declaration decides: a plain function composed from an HTTP root traps on its own
 /// `request.method()`, while an HTTP function composed from a plain root reads its own method.
-#[tokio::test(flavor = "multi_thread")]
 async fn the_callee_frames_own_declaration_decides_the_trap_in_python() {
     for backend in backends() {
         let be = backend.name;
@@ -605,8 +634,14 @@ async fn the_callee_frames_own_declaration_decides_the_trap_in_python() {
     }
 }
 
-/// A hook that a write in a Python HTTP verb fires reads none.
 #[tokio::test(flavor = "multi_thread")]
+async fn scenario_group_09_a_client_sent_header() {
+    a_client_sent_header_is_read_when_declared_and_an_escaped_refusal_is_422().await;
+    a_composed_child_declaring_the_same_name_reads_none_in_python().await;
+    the_callee_frames_own_declaration_decides_the_trap_in_python().await;
+}
+
+/// A hook that a write in a Python HTTP verb fires reads none.
 async fn a_lifecycle_hook_fired_by_a_python_http_verb_reads_none() {
     for backend in backends() {
         let be = backend.name;
@@ -641,7 +676,6 @@ async fn a_lifecycle_hook_fired_by_a_python_http_verb_reads_none() {
 // ---- a trap ends only the trapping verb's invocation -----------------------------------------------------
 
 /// The callee's own `request.method()` traps it; the calling verb catches the `trap` and answers.
-#[tokio::test(flavor = "multi_thread")]
 async fn a_calling_verb_catches_a_callees_trap_in_python() {
     for backend in backends() {
         let be = backend.name;
@@ -666,7 +700,6 @@ async fn a_calling_verb_catches_a_callees_trap_in_python() {
 
 /// The trap discards the callee's frame, never the caller's, at both consistency levels. The control callee makes
 /// the same write without the call, so the missing `k` is the trap's discard.
-#[tokio::test(flavor = "multi_thread")]
 async fn a_caught_callee_trap_keeps_the_callers_writes_in_python() {
     for backend in backends() {
         for atomic in [false, true] {
@@ -705,4 +738,11 @@ async fn a_caught_callee_trap_keeps_the_callers_writes_in_python() {
             }
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scenario_group_10_a_lifecycle_hook_fired() {
+    a_lifecycle_hook_fired_by_a_python_http_verb_reads_none().await;
+    a_calling_verb_catches_a_callees_trap_in_python().await;
+    a_caught_callee_trap_keeps_the_callers_writes_in_python().await;
 }

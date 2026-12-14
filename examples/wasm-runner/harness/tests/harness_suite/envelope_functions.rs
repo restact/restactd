@@ -1,0 +1,153 @@
+//! VALIDATE's envelope names the functions each imported instance declares.
+use std::collections::BTreeSet;
+
+use wasm_runner_harness::fixtures;
+use wasm_runner_harness::frame::Envelope;
+use wasm_runner_harness::Pair;
+
+const OBJECT: &str = "rest-act:plugin/object@0.1.0";
+const RANDOM: &str = "wasi:random/random@0.2.6";
+const BYTE_METHODS: [&str; 4] = ["get-bytes", "get-bytes-at", "set-bytes", "set-bytes-at"];
+
+fn entry(function: &str) -> String {
+    format!("{OBJECT}#{function}")
+}
+
+fn random_import(functions: &[&str]) -> String {
+    let exports: String = functions
+        .iter()
+        .map(|f| match *f {
+            "get-random-u64" => r#"(export "get-random-u64" (func (result u64)))"#,
+            "get-random-bytes" => r#"(export "get-random-bytes" (func (param "len" u64) (result (list u8))))"#,
+            other => panic!("{other}"),
+        })
+        .collect();
+    format!(r#"(import "{RANDOM}" (instance {exports}))"#)
+}
+
+fn declared_by_the_component(wasm: &[u8]) -> BTreeSet<String> {
+    use wasmtime::component::types::ComponentItem;
+    let engine = wasmtime::Engine::default();
+    let component = wasmtime::component::Component::new(&engine, wasm).expect("compiles");
+    let mut out = BTreeSet::new();
+    for (name, item) in component.component_type().imports(&engine) {
+        if let ComponentItem::ComponentInstance(instance) = item.ty {
+            for (f, kind) in instance.exports(&engine) {
+                if matches!(kind.ty, ComponentItem::ComponentFunc(_)) {
+                    out.insert(format!("{name}#{f}"));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn name_with_option(name: &str, option: u8, value: &str) -> Vec<u8> {
+    let s = |x: &str| [&[x.len() as u8][..], x.as_bytes()].concat();
+    let import = [&[0x02u8][..], &s(name), &[0x01, option], &s(value), &[0x05, 0x00]].concat();
+    let mut b = vec![0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
+    b.extend_from_slice(&[0x07, 0x03, 0x01, 0x42, 0x00]);
+    b.push(0x0a);
+    b.push((1 + import.len()) as u8);
+    b.push(0x01);
+    b.extend_from_slice(&import);
+    b
+}
+
+#[test]
+fn envelope_v2_parser_reads_both_lists_and_rejects_truncation() {
+    let mut b = vec![2u8];
+    b.extend_from_slice(&[9u8; 32]);
+    for list in [&["a:b/c@1.0.0", "wasi:cli/exit"][..], &["a:b/c@1.0.0#g", "a:b/c@1.0.0#f", "wasi:cli/exit#exit"][..]] {
+        b.extend_from_slice(&(list.len() as u32).to_le_bytes());
+        for n in list {
+            b.extend_from_slice(&(n.len() as u16).to_le_bytes());
+            b.extend_from_slice(n.as_bytes());
+        }
+    }
+    b.extend_from_slice(b"ARTIFACT");
+    let e = Envelope::parse(&b).unwrap();
+    assert_eq!(e.imports, ["a:b/c@1.0.0", "wasi:cli/exit"]);
+    assert_eq!(e.functions, ["a:b/c@1.0.0#g", "a:b/c@1.0.0#f", "wasi:cli/exit#exit"]);
+    assert_eq!(e.artifact, b"ARTIFACT");
+
+    let mut trunc = vec![2u8];
+    trunc.extend_from_slice(&[9u8; 32]);
+    trunc.extend_from_slice(&0u32.to_le_bytes());
+    trunc.extend_from_slice(&1u32.to_le_bytes());
+    trunc.extend_from_slice(&40u16.to_le_bytes());
+    trunc.extend_from_slice(b"short");
+    assert!(Envelope::parse(&trunc).is_err());
+}
+
+#[test]
+fn envelope_functions_preserve_declaration_order_wasi_and_empty_instances() {
+    let env = Pair::get().validate(&fixtures::object_importing(&["set-bytes"])).expect("valid");
+    assert_eq!(env.imports, [OBJECT]);
+    assert_eq!(env.functions, [entry("set-bytes")]);
+
+    let env = Pair::get().validate(&fixtures::object_importing(&["get"])).expect("valid");
+    assert_eq!(env.functions, [entry("get")]);
+    assert!(!env.functions.iter().any(|f| BYTE_METHODS.iter().any(|m| f.ends_with(&format!("#{m}")))), "{:?}", env.functions);
+
+    let declared = ["set-bytes-at", "get", "get-bytes-at", "set-bytes", "get-bytes"];
+    let env = Pair::get().validate(&fixtures::object_importing(&declared)).expect("valid");
+    assert_eq!(env.functions, declared.map(entry));
+
+    let wasm = fixtures::verb_component(&format!("{}{}", fixtures::object_import(&["get-bytes"]), random_import(&["get-random-u64", "get-random-bytes"])));
+    let env = Pair::get().validate(&wasm).expect("valid");
+    assert_eq!(env.imports, [OBJECT, RANDOM]);
+    assert_eq!(env.functions, [entry("get-bytes"), format!("{RANDOM}#get-random-u64"), format!("{RANDOM}#get-random-bytes")]);
+
+    let wasm = fixtures::verb_component(&format!("{}{}", random_import(&["get-random-u64"]), fixtures::object_import(&["get"])));
+    let env = Pair::get().validate(&wasm).expect("valid");
+    assert_eq!(env.imports, [RANDOM, OBJECT]);
+    assert_eq!(env.functions, [format!("{RANDOM}#get-random-u64"), entry("get")]);
+
+    let env = Pair::get().validate(&fixtures::importing("rest-act:plugin/host@0.1.0")).expect("valid");
+    assert_eq!(env.imports, ["rest-act:plugin/host@0.1.0"]);
+    assert!(env.functions.is_empty(), "{:?}", env.functions);
+
+    let bare = Pair::get().validate(&fixtures::verb_component("")).expect("valid");
+    assert!(bare.imports.is_empty() && bare.functions.is_empty());
+}
+
+#[test]
+fn envelope_functions_match_wasmtime_real_verbs_and_import_grouping() {
+    let probe = Pair::get().validate(&fixtures::probe()).expect("valid");
+    for m in BYTE_METHODS {
+        assert!(probe.functions.contains(&entry(m)), "{m} missing from {:?}", probe.functions);
+    }
+    let owner = |f: &String| probe.imports.iter().position(|i| f.split_once('#').is_some_and(|(n, _)| n == i)).unwrap_or_else(|| panic!("{f} names no import"));
+    let owners: Vec<usize> = probe.functions.iter().map(owner).collect();
+    assert!(owners.windows(2).all(|w| w[0] <= w[1]), "{:?}", probe.functions);
+
+    for (name, wasm) in [("demo", fixtures::demo()), ("word_count", fixtures::word_count()), ("probe", fixtures::probe())] {
+        let want = declared_by_the_component(&wasm);
+        assert!(!want.is_empty(), "{name} imports no functions; the test would prove nothing");
+        let got: BTreeSet<String> = Pair::get().validate(&wasm).expect("valid").functions.into_iter().collect();
+        assert_eq!(got, want, "{name}");
+    }
+
+    let env = Pair::get().validate(&fixtures::object_get()).expect("valid");
+    let object: Vec<&String> = env.functions.iter().filter(|f| f.starts_with("rest-act:plugin/object@")).collect();
+    assert_eq!(object, [&entry("get")]);
+}
+
+#[test]
+fn envelope_name_options_refused_and_duplicate_patch_versions_preserved() {
+    for (what, wasm) in [
+        ("version suffix", name_with_option("rest-act:plugin/host", 0x01, "@0.1.0")),
+        ("implements", name_with_option("rest-act:plugin/host", 0x00, "rest-act:plugin/host@0.1.0")),
+    ] {
+        let e = Pair::get().validate(&wasm).expect_err(what);
+        assert_eq!(e.code, "invalid-component", "{what}: {e:?}");
+        assert!(e.message.contains("the `cm-implements` feature is not active"), "{what}: {e:?}");
+    }
+
+    let at = |version: &str, functions: &[&str]| fixtures::object_import(functions).replace("object@0.1.0", &format!("object@{version}"));
+    let wasm = fixtures::verb_component(&format!("{}{}", at("0.1.0", &["get"]), at("0.1.1", &["get-bytes"])));
+    let env = Pair::get().validate(&wasm).expect("valid");
+    assert_eq!(env.imports, ["rest-act:plugin/object@0.1.0", "rest-act:plugin/object@0.1.1"]);
+    assert_eq!(env.functions, ["rest-act:plugin/object@0.1.0#get", "rest-act:plugin/object@0.1.1#get-bytes"]);
+}

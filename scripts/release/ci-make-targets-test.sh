@@ -18,12 +18,18 @@ targets_of() {
     sed 's/[#;&|].*$//' | tr ' ' '\n' | sed -E '/^$/d; /^-/d; /=/d; /^\$/d'
 }
 
+# Build the set of Makefile targets once (instead of spawning `make -n` per target).
+DEFINED_TARGETS="$(make -qp 2>/dev/null | awk -F: '/^[A-Za-z0-9_.-]+:/ && $1 !~ /^\./ {print $1}' | sort -u)"
+has_target() {
+  printf '%s\n' "$DEFINED_TARGETS" | grep -qxF -- "$1" || make -n "$1" >/dev/null 2>&1
+}
+
 check_dir() { # check_dir DIR : prints one line per missing target
   local f t
   for f in "$1"/*.yml; do
     [ -f "$f" ] || continue
     for t in $(targets_of "$f" | sort -u); do
-      make -n "$t" >/dev/null 2>&1 || printf '%s: make %s\n' "$(basename "$f")" "$t"
+      has_target "$t" || printf '%s: make %s\n' "$(basename "$f")" "$t"
     done
   done
 }

@@ -364,7 +364,6 @@ fn verb(tag: &str, i: usize) -> (String, Vec<u8>) {
 
 // ------------------------------------------------------------------------------- the instance
 
-#[test]
 fn an_isolation_parents_boot_makes_its_instance_and_holds_it_alive() {
     let (r, b) = verb("a", 101);
     let seed = Seed::new(&[(&r, b)]);
@@ -376,7 +375,6 @@ fn an_isolation_parents_boot_makes_its_instance_and_holds_it_alive() {
     assert!(locked(&alive), "the parent holds an exclusive lock on its alive file for its whole life");
 }
 
-#[test]
 fn an_in_process_executor_makes_no_instance_and_an_isolation_parent_does() {
     // The slot files are an isolation mechanism; the in-process scheduler needs none (ADR-0164 D4).
     let (r, b) = verb("a", 102);
@@ -391,7 +389,6 @@ fn an_in_process_executor_makes_no_instance_and_an_isolation_parent_does() {
     assert_eq!(instances(&seed.cache(), "slots").len(), 1, "the isolation parent made its instance");
 }
 
-#[test]
 fn two_parents_on_one_cache_root_get_separate_instances_and_never_contend_for_a_slot() {
     // Two hosts that share a user cache root each run their own pool (ADR-0164 D4): one host's compile never waits on
     // another's, however small the pool.
@@ -451,7 +448,6 @@ fn whole(root: &Path, id: &str) -> bool {
     root.join("slots").join(id).join("alive").is_file() && root.join("slots").join(id).join("compile-0.lock").is_file()
 }
 
-#[test]
 fn a_boot_removes_a_dead_hosts_directories_and_leaves_a_live_or_a_fresh_ones() {
     // Only a host whose owner has exited (its alive lock takes) AND whose alive file is over 60 s old is swept; the
     // age rule covers a host that has opened its alive file but not yet locked it.
@@ -475,7 +471,6 @@ fn a_boot_removes_a_dead_hosts_directories_and_leaves_a_live_or_a_fresh_ones() {
 
 // ------------------------------------------------------------------ the parent's compile for its workers
 
-#[test]
 fn two_workers_on_one_cold_sha_run_one_compile_child_and_both_succeed() {
     // The second worker's ask joins the first's compile, or finds its entry once the slot is free: no second child.
     let (r, b) = verb("a", 131);
@@ -496,7 +491,6 @@ fn two_workers_on_one_cold_sha_run_one_compile_child_and_both_succeed() {
     );
 }
 
-#[test]
 fn a_compile_child_inherits_no_slot_or_liveness_descriptor() {
     // std opens files close-on-exec; a child that kept the pool's descriptors would hold a slot after the parent's compile ended.
     let (r, b) = verb("a", 141);
@@ -510,7 +504,6 @@ fn a_compile_child_inherits_no_slot_or_liveness_descriptor() {
     assert!(!fds.contains("/slots/") && !fds.contains("alive") && !fds.contains("compile-"), "the child holds no pool descriptor:\n{fds}");
 }
 
-#[test]
 fn a_slot_file_held_from_outside_blocks_the_parents_compile_and_a_compile_holds_it() {
     // The parent's scheduler polls the lock files under its instance (ADR-0164 D4). The test stands in for another
     // holder with a lock of its own on the file the parent needs.
@@ -557,7 +550,6 @@ impl Drop for Reaped {
     }
 }
 
-#[test]
 fn a_slot_probe_leaves_the_slot_free_while_a_forked_child_holds_its_descriptor() {
     // A child that inherited the probe's descriptor (another test forking at that moment) must not keep the probe's lock.
     let dir = tempfile::tempdir().unwrap();
@@ -576,7 +568,6 @@ fn a_slot_probe_leaves_the_slot_free_while_a_forked_child_holds_its_descriptor()
         .expect("the slot is free at once although a child still holds the probe's descriptor");
 }
 
-#[test]
 fn a_parents_compile_for_a_worker_ends_at_the_request_deadline() {
     // The compile child parks; the parent ends its wait at the request's 3 s, not at the child's own backstop
     // (2 x 9 s + 1 s here), and the invocation answers as a deadline does (ADR-0164 D4, D6, ADR-0180).
@@ -600,7 +591,6 @@ fn a_parents_compile_for_a_worker_ends_at_the_request_deadline() {
     assert!(timed_out, "a lazy compile cut at the deadline answers as a deadline does (504): {out:?}");
 }
 
-#[test]
 fn the_parents_pool_of_two_runs_two_compiles_for_three_workers_and_the_third_waits() {
     // The worker's own RESTACT_COMPILE_CONCURRENCY=3 is ignored: only the parent's pool of two bounds the compiles.
     let vs: Vec<(String, Vec<u8>)> = (0..3).map(|i| verb("p", 160 + i)).collect();
@@ -632,7 +622,6 @@ fn the_parents_pool_of_two_runs_two_compiles_for_three_workers_and_the_third_wai
     assert_eq!(h.spawned(), 3, "each cold sha was compiled once");
 }
 
-#[test]
 fn a_hand_off_tag_failure_names_both_lengths_and_the_rig_names_both_keys() {
     // The second child is fed the first one's request, so it seals the first module under the first key and the parent,
     // which holds the second key, refuses the tag. The cell pins that a refusal with an intact frame names both lengths.
@@ -691,7 +680,6 @@ fn a_hand_off_tag_failure_names_both_lengths_and_the_rig_names_both_keys() {
 }
 
 /// Two spawns, one after the other, under a `mkdir` that answers success on a lost race, must still get 1 then 2.
-#[test]
 fn the_spawn_number_claim_is_exclusive_even_when_mkdir_reports_success_on_a_lost_race() {
     let tmp = tempfile::tempdir().unwrap();
     let shim = tmp.path().join("shim");
@@ -713,7 +701,6 @@ fn the_spawn_number_claim_is_exclusive_even_when_mkdir_reports_success_on_a_lost
 }
 
 /// 64 shells claiming at once in one directory must each get a distinct number, 1 through 64.
-#[test]
 fn sixty_four_simultaneous_claims_get_sixty_four_distinct_numbers() {
     let tmp = tempfile::tempdir().unwrap();
     let d = tmp.path().join("claims");
@@ -741,7 +728,6 @@ fn sixty_four_simultaneous_claims_get_sixty_four_distinct_numbers() {
     assert_eq!(got, (1..=64).collect::<Vec<usize>>(), "every claim gets its own number");
 }
 
-#[test]
 fn the_report_names_a_spawn_number_that_more_than_one_child_claimed() {
     let tmp = tempfile::tempdir().unwrap();
     std::fs::write(tmp.path().join("READS"), "1 /x/in.1\n1 /x/in.1\n2 /x/in.2\n").unwrap();
@@ -750,7 +736,6 @@ fn the_report_names_a_spawn_number_that_more_than_one_child_claimed() {
     assert!(!report.contains("spawn number 2 was claimed"), "{report}");
 }
 
-#[test]
 fn the_stub_directory_is_kept_with_a_report_when_a_test_panics_and_removed_when_it_does_not() {
     let seed = Seed::new(&[]);
     let mut kept = PathBuf::new();
@@ -769,4 +754,31 @@ fn the_stub_directory_is_kept_with_a_report_when_a_test_panics_and_removed_when_
         h.dir().to_path_buf()
     };
     assert!(!quiet.exists(), "a host that drops without a panic removes its directory");
+}
+
+#[test]
+fn compile_iso_parent_instance_liveness_and_cleanup_cases() {
+    an_isolation_parents_boot_makes_its_instance_and_holds_it_alive();
+    an_in_process_executor_makes_no_instance_and_an_isolation_parent_does();
+    two_parents_on_one_cache_root_get_separate_instances_and_never_contend_for_a_slot();
+    a_boot_removes_a_dead_hosts_directories_and_leaves_a_live_or_a_fresh_ones();
+    two_workers_on_one_cold_sha_run_one_compile_child_and_both_succeed();
+}
+
+#[test]
+fn compile_iso_slot_locking_deadline_and_pool_cases() {
+    a_compile_child_inherits_no_slot_or_liveness_descriptor();
+    a_slot_file_held_from_outside_blocks_the_parents_compile_and_a_compile_holds_it();
+    a_slot_probe_leaves_the_slot_free_while_a_forked_child_holds_its_descriptor();
+    a_parents_compile_for_a_worker_ends_at_the_request_deadline();
+    the_parents_pool_of_two_runs_two_compiles_for_three_workers_and_the_third_waits();
+}
+
+#[test]
+fn compile_iso_handoff_spawn_claims_and_stub_report_cases() {
+    a_hand_off_tag_failure_names_both_lengths_and_the_rig_names_both_keys();
+    the_spawn_number_claim_is_exclusive_even_when_mkdir_reports_success_on_a_lost_race();
+    sixty_four_simultaneous_claims_get_sixty_four_distinct_numbers();
+    the_report_names_a_spawn_number_that_more_than_one_child_claimed();
+    the_stub_directory_is_kept_with_a_report_when_a_test_panics_and_removed_when_it_does_not();
 }

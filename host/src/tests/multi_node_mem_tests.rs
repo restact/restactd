@@ -147,7 +147,6 @@ impl HeldReconcile {
 }
 
 /// Control (green before and after): with no reconcile running both nodes' policy writes succeed.
-#[test]
 fn mn_policy_put_control_without_a_running_reconcile() {
     let (a, b) = pair();
     deploy(&a, "mnc:go");
@@ -159,7 +158,6 @@ fn mn_policy_put_control_without_a_running_reconcile() {
     assert_eq!(send(&a.st, "PUT", &policy_uri("mnc/x:go"), "application/json", PUBLIC.into()).0, StatusCode::NO_CONTENT);
 }
 
-#[test]
 fn mn_policy_put_does_not_wait_for_resync() {
     let (a, b) = pair();
     deploy(&a, "mnp:go");
@@ -174,7 +172,6 @@ fn mn_policy_put_does_not_wait_for_resync() {
     hold.release();
 }
 
-#[test]
 fn mn_instance_write_waiting_on_resync_holds_no_cluster_lock() {
     let (a, b) = pair();
     deploy(&a, "mni/{id}:go");
@@ -193,6 +190,13 @@ fn mn_instance_write_waiting_on_resync_holds_no_cluster_lock() {
     hold.release();
     let (sb, bb) = rx_b.recv_timeout(Duration::from_secs(10)).expect("B's write finishes once the reconcile ends");
     assert!(sb.is_success(), "{sb}: {bb}");
+}
+
+#[test]
+fn scenario_group_01_mn_policy_put_control() {
+    mn_policy_put_control_without_a_running_reconcile();
+    mn_policy_put_does_not_wait_for_resync();
+    mn_instance_write_waiting_on_resync_holds_no_cluster_lock();
 }
 
 // ---- restact#1167: instance-path writes authorize against the store-resolved definition ----
@@ -216,7 +220,6 @@ fn instance_stored(a: &Node, o: &str) -> bool {
 }
 
 /// Control (green before and after): no specific definition anywhere, bob's write on the instance path lands.
-#[test]
 fn mn_instance_write_control() {
     let (a, b) = pair();
     generic_for_bob(&a, &b, "mnk");
@@ -225,7 +228,6 @@ fn mn_instance_write_control() {
     assert!(instance_stored(&a, "mnk"));
 }
 
-#[test]
 fn mn_instance_write_sees_peer_specific_definition() {
     let (a, b) = pair();
     generic_for_bob(&a, &b, "mns");
@@ -239,7 +241,6 @@ fn mn_instance_write_sees_peer_specific_definition() {
 /// Two specific definitions sit between the generic one and the path (`o/{id}/b/{id}` and
 /// `o/{id}/b`, both owner-only); a peer deletes both. Refreshing only the most specific one this
 /// node resolves leaves the second stale and still refuses bob.
-#[test]
 fn mn_instance_write_sees_peer_removed_specific_definition() {
     let (a, b) = pair();
     generic_for_bob(&a, &b, "mnr");
@@ -257,8 +258,14 @@ fn mn_instance_write_sees_peer_removed_specific_definition() {
     assert_eq!(s, StatusCode::NO_CONTENT, "B still enforced a removed specific definition: {body}");
 }
 
-/// A peer deletes the exact key while B's write waits for the cluster lock: B answers 503 and writes nothing.
 #[test]
+fn scenario_group_02_mn_instance_write_control() {
+    mn_instance_write_control();
+    mn_instance_write_sees_peer_specific_definition();
+    mn_instance_write_sees_peer_removed_specific_definition();
+}
+
+/// A peer deletes the exact key while B's write waits for the cluster lock: B answers 503 and writes nothing.
 fn mn_exact_key_deleted_during_wait_is_503() {
     let fs = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
     let store: Arc<dyn Store> = fs.clone();
@@ -291,7 +298,6 @@ fn mn_exact_key_deleted_during_wait_is_503() {
 /// B still holds the exact instance key K that a peer deleted, and the wildcard's policy changed on the peer.
 /// `refresh_definitions` resolves to K itself and does nothing; the section then drops K and must not decide
 /// on a wildcard nobody re-read.
-#[test]
 fn mn_stale_exact_instance_key_falls_back_to_a_fresh_wildcard() {
     let (a, b) = pair();
     generic_for_bob(&a, &b, "mnf");
@@ -332,7 +338,6 @@ fn two_verbs(a: &Node, b: &Node, o: &str) {
     }
 }
 
-#[test]
 fn mn_props_conflict_with_peer_declaration_is_409() {
     let (a, b) = pair();
     two_verbs(&a, &b, "mpc");
@@ -345,6 +350,12 @@ fn mn_props_conflict_with_peer_declaration_is_409() {
 }
 
 #[test]
+fn scenario_group_03_mn_exact_key_deleted() {
+    mn_exact_key_deleted_during_wait_is_503();
+    mn_stale_exact_instance_key_falls_back_to_a_fresh_wildcard();
+    mn_props_conflict_with_peer_declaration_is_409();
+}
+
 fn mn_props_no_false_conflict_after_peer_removed_it() {
     let (a, b) = pair();
     two_verbs(&a, &b, "mpr");
@@ -357,7 +368,6 @@ fn mn_props_no_false_conflict_after_peer_removed_it() {
     assert_eq!(stored_props(&a, "mpr:b"), 1);
 }
 
-#[test]
 fn mn_props_concurrent_declarations_one_wins() {
     let (a, b) = pair();
     for i in 0..8 {
@@ -374,7 +384,6 @@ fn mn_props_concurrent_declarations_one_wins() {
     }
 }
 
-#[test]
 fn mn_props_conflict_store_error_is_503() {
     let fs = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
     let store: Arc<dyn Store> = fs.clone();
@@ -391,10 +400,16 @@ fn mn_props_conflict_store_error_is_503() {
     assert_eq!(stored_props(&a, "mpe:b"), 0, "nothing was written");
 }
 
+#[test]
+fn scenario_group_04_mn_props_no_false() {
+    mn_props_no_false_conflict_after_peer_removed_it();
+    mn_props_concurrent_declarations_one_wins();
+    mn_props_conflict_store_error_is_503();
+}
+
 /// Maintainer ruling (2026-11-07): the props: lock is taken on EVERY backend. One in-memory node, no
 /// peers: A's declaration is parked between its check and its save; B's declaration of the same
 /// name on the sibling verb must wait for the lock and then be refused.
-#[test]
 fn props_declarations_on_one_object_serialize_on_a_single_node() {
     let fs = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
     let store: Arc<dyn Store> = fs.clone();
@@ -430,7 +445,6 @@ fn store_root_scope(a: &Node, route: &str, write: Vec<String>) {
 
 /// A leading-wildcard definition `{id}:go` a peer stored is found by the `{id}` scan prefix: B holds
 /// only the root `:go` (bob may write), the peer's `{id}:go` is owner-only and resolves deeper.
-#[test]
 fn mn_instance_write_sees_peer_leading_wildcard_definition() {
     let (a, b) = pair();
     store_root_scope(&a, ":go", vec!["sub:bob".into()]);
@@ -443,7 +457,6 @@ fn mn_instance_write_sees_peer_leading_wildcard_definition() {
 }
 
 /// A root verb a peer stored is found by the `:` scan prefix: B holds nothing, the peer's `:go` is owner-only.
-#[test]
 fn mn_instance_write_sees_peer_root_definition() {
     let (a, b) = pair();
     store_root_scope(&a, ":go", vec!["owner".into()]);
@@ -453,8 +466,14 @@ fn mn_instance_write_sees_peer_root_definition() {
     assert!(a.st.store.deployment("x:go").expect("store read").is_none(), "a refused write stores nothing");
 }
 
-/// The store scan of an instance write fails: 503 and nothing written.
 #[test]
+fn scenario_group_05_props_declarations_on_one() {
+    props_declarations_on_one_object_serialize_on_a_single_node();
+    mn_instance_write_sees_peer_leading_wildcard_definition();
+    mn_instance_write_sees_peer_root_definition();
+}
+
+/// The store scan of an instance write fails: 503 and nothing written.
 fn mn_instance_write_store_scan_error_is_503() {
     let fs = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
     let store: Arc<dyn Store> = fs.clone();
@@ -472,7 +491,6 @@ fn mn_instance_write_store_scan_error_is_503() {
 
 /// restact#1168 review: a native verb's declaration is never stored, so the store check cannot see
 /// it; the registry (identical on every node for natives) must still refuse a clashing upload.
-#[test]
 fn mn_props_conflict_with_native_declaration_is_409() {
     let (a, b) = pair();
     for n in [&a, &b] {
@@ -497,7 +515,6 @@ fn mn_props_conflict_with_native_declaration_is_409() {
 
 /// restact#1168 review: an instance-path props write with no stored record at the concrete key is
 /// 404 on every backend, before any store check.
-#[test]
 fn mn_props_absent_instance_record_is_404_not_a_conflict() {
     let (a, _b) = pair();
     deploy(&a, "mn3/{id}:b");
@@ -507,11 +524,17 @@ fn mn_props_absent_instance_record_is_404_not_a_conflict() {
     assert_eq!(s, StatusCode::NOT_FOUND, "{body}");
 }
 
+#[test]
+fn scenario_group_06_mn_instance_write_store() {
+    mn_instance_write_store_scan_error_is_503();
+    mn_props_conflict_with_native_declaration_is_409();
+    mn_props_absent_instance_record_is_404_not_a_conflict();
+}
+
 // ---- review fixes ----
 
 /// A candidate that cannot be loaded and could never be chosen (the root `:go`, whose blob is gone)
 /// must not fail a write that the healthy `o/{id}:go` decides.
-#[test]
 fn mn_unloadable_less_specific_candidate_does_not_fail_the_write() {
     let (a, b) = pair();
     store_root_scope(&a, ":go", vec!["owner".into()]);
@@ -524,7 +547,6 @@ fn mn_unloadable_less_specific_candidate_does_not_fail_the_write() {
 }
 
 /// The unloadable candidate IS the more specific one: the write must still fail closed (503).
-#[test]
 fn mn_unloadable_more_specific_candidate_still_fails_the_write() {
     let (a, b) = pair();
     generic_for_bob(&a, &b, "mnv");
@@ -538,7 +560,6 @@ fn mn_unloadable_more_specific_candidate_still_fails_the_write() {
 }
 
 /// The reown error paths hold the cluster lock, so they must not wait on a running reconcile (#1177).
-#[test]
 fn mn_reown_error_path_does_not_wait_for_a_running_reconcile() {
     let fs = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
     let store: Arc<dyn Store> = fs.clone();
@@ -556,8 +577,14 @@ fn mn_reown_error_path_does_not_wait_for_a_running_reconcile() {
     assert!(rx.recv_timeout(Duration::from_secs(3)).expect("reown waited on the reconcile mutex while holding the lock"));
 }
 
-/// A blob READ fault (not an absent blob) is transient: the 503 keeps the retry text.
 #[test]
+fn scenario_group_07_mn_unloadable_less_specific() {
+    mn_unloadable_less_specific_candidate_does_not_fail_the_write();
+    mn_unloadable_more_specific_candidate_still_fails_the_write();
+    mn_reown_error_path_does_not_wait_for_a_running_reconcile();
+}
+
+/// A blob READ fault (not an absent blob) is transient: the 503 keeps the retry text.
 fn mn_blob_read_fault_on_a_candidate_says_retry() {
     let fs = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
     let store: Arc<dyn Store> = fs.clone();
@@ -584,7 +611,6 @@ fn fault_pair() -> (Arc<crate::tests::fault_store_tests::FaultStore>, Node, Node
 
 /// An instance write whose exact key is absent scans the store for definitions; the scan must not run under
 /// this node's reconcile mutex (a LISTEN reload would queue behind it).
-#[test]
 fn mn_scan_does_not_hold_the_reconcile_mutex() {
     let (fs, a, b) = fault_pair();
     generic_for_bob(&a, &b, "mns");
@@ -605,7 +631,6 @@ fn mn_scan_does_not_hold_the_reconcile_mutex() {
 
 /// The local candidates are sampled AFTER the mutex: a definition a reconcile inserts during the scan and
 /// the peer then deletes is absent from the scan, and must still be re-read and dropped.
-#[test]
 fn mn_stale_local_entry_inserted_during_the_scan_is_dropped() {
     let (fs, a, b) = fault_pair();
     generic_for_bob(&a, &b, "mnt");
@@ -619,6 +644,13 @@ fn mn_stale_local_entry_inserted_during_the_scan_is_dropped() {
     park.release();
     let _ = rx.recv_timeout(Duration::from_secs(30));
     assert!(!b.exec.registry().matching_routes("mnt/x/b/y", "go").iter().any(|r| r == k), "the stale local entry survived");
+}
+
+#[test]
+fn scenario_group_08_mn_blob_read_fault() {
+    mn_blob_read_fault_on_a_candidate_says_retry();
+    mn_scan_does_not_hold_the_reconcile_mutex();
+    mn_stale_local_entry_inserted_during_the_scan_is_dropped();
 }
 
 fn send_with(st: &Arc<AppState>, bearer: Option<&str>, method: &str, uri: &str, ctype: &str, body: Vec<u8>) -> Reply {
@@ -636,7 +668,6 @@ fn send_with(st: &Arc<AppState>, bearer: Option<&str>, method: &str, uri: &str, 
 }
 
 /// M3: an anonymous mutation under auth is 401 before any store read or scan.
-#[test]
 fn mn_anonymous_mutation_under_auth_never_scans() {
     let (fs, a, b) = fault_pair();
     generic_for_bob(&a, &b, "mna");
@@ -648,7 +679,6 @@ fn mn_anonymous_mutation_under_auth_never_scans() {
 }
 
 /// A path-scoped sub-token that excludes the route is refused before any store read or scan.
-#[test]
 fn mn_out_of_scope_delegation_never_scans() {
     let (fs, a, b) = fault_pair();
     generic_for_bob(&a, &b, "mnd");
@@ -665,7 +695,6 @@ fn mn_out_of_scope_delegation_never_scans() {
 }
 
 /// restact#1202: a store read error while resolving the verb of a props write is 503, not 404.
-#[test]
 fn props_store_read_error_is_503_not_404() {
     let fs = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
     let store: Arc<dyn Store> = fs.clone();
@@ -679,6 +708,13 @@ fn props_store_read_error_is_503_not_404() {
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "a store read error is not an absent verb: {body}");
     fs.heal();
     assert_eq!(stored_props(&n, "pe:go"), 0, "nothing was written");
+}
+
+#[test]
+fn scenario_group_09_mn_anonymous_mutation_under() {
+    mn_anonymous_mutation_under_auth_never_scans();
+    mn_out_of_scope_delegation_never_scans();
+    props_store_read_error_is_503_not_404();
 }
 
 // ---- restact#204: a management write on a peer that missed an update is decided on the STORED
@@ -760,7 +796,6 @@ const PROPS_BODY: &str = r#"{"dataProperties":[{"name":"note","acl":{"read":["pu
 
 /// Create-only on a stale peer: the owner gets 412, a non-writer 403 (authorization comes first),
 /// and neither touches the stored row.
-#[test]
 fn stale_peer_create_only_is_412_for_the_owner_and_403_for_a_non_writer() {
     let (a, b) = pair();
     let route = "sp1:go";
@@ -776,7 +811,6 @@ fn stale_peer_create_only_is_412_for_the_owner_and_403_for_a_non_writer() {
 
 /// A plain deploy by another subject on a peer that never saw the route cannot take it over, and
 /// the refusal leaves B with the stored owner.
-#[test]
 fn stale_peer_plain_deploy_cannot_hijack_and_heals_the_node() {
     let (a, b) = pair();
     let route = "sp2:go";
@@ -792,7 +826,6 @@ fn stale_peer_plain_deploy_cannot_hijack_and_heals_the_node() {
 }
 
 /// The owner's re-upload on a node that still lists the old policy keeps the policy a peer narrowed.
-#[test]
 fn stale_peer_owner_reupload_keeps_the_narrowed_policy() {
     let (a, b) = pair();
     let route = "sp3:go";
@@ -804,9 +837,15 @@ fn stale_peer_owner_reupload_keeps_the_narrowed_policy() {
     assert_eq!(stored_row(&a, route).unwrap().execute, vec!["owner".to_string()], "the narrowing did not survive the re-upload");
 }
 
+#[test]
+fn scenario_group_10_stale_peer_create_only() {
+    stale_peer_create_only_is_412_for_the_owner_and_403_for_a_non_writer();
+    stale_peer_plain_deploy_cannot_hijack_and_heals_the_node();
+    stale_peer_owner_reupload_keeps_the_narrowed_policy();
+}
+
 /// A writer revoked on A cannot replace the code from B, by `PUT code`, `POST /v1/modules`, or an
 /// instance-path write against the revoked wildcard definition.
-#[test]
 fn stale_peer_revoked_writer_cannot_replace_code() {
     let (a, b) = pair();
     let route = "sp4:go";
@@ -831,7 +870,6 @@ fn stale_peer_revoked_writer_cannot_replace_code() {
 
 /// A stale `If-Match` is 412 and the refusal heals B: its next GET serves the committed tag, which
 /// a retry then matches.
-#[test]
 fn stale_peer_if_match_is_412_heals_and_returns_the_committed_tag() {
     let (a, b) = pair();
     let route = "sp5:go";
@@ -855,7 +893,6 @@ fn stale_peer_if_match_is_412_heals_and_returns_the_committed_tag() {
 }
 
 /// A verb deleted on A is not brought back by a policy, props, rollback or code write on B.
-#[test]
 fn stale_peer_writes_do_not_resurrect_a_deleted_verb() {
     let (a, b) = pair();
     for op in ["policy", "props", "rollback", "code"] {
@@ -882,8 +919,14 @@ fn stale_peer_writes_do_not_resurrect_a_deleted_verb() {
     }
 }
 
-/// After A reowns a verb, its former owner's writes on B are refused and the new owner's succeed.
 #[test]
+fn scenario_group_11_stale_peer_revoked_writer() {
+    stale_peer_revoked_writer_cannot_replace_code();
+    stale_peer_if_match_is_412_heals_and_returns_the_committed_tag();
+    stale_peer_writes_do_not_resurrect_a_deleted_verb();
+}
+
+/// After A reowns a verb, its former owner's writes on B are refused and the new owner's succeed.
 fn stale_peer_former_owner_cannot_undo_a_reown() {
     let (a, b) = pair();
     let route = "sp7:go";
@@ -903,7 +946,6 @@ fn stale_peer_former_owner_cannot_undo_a_reown() {
 
 /// When the stored row cannot be read, every verb write on a peer answers 503 `unavailable` and
 /// writes nothing.
-#[test]
 fn stale_peer_store_read_failure_fails_closed_on_every_verb_write() {
     let (fs, a, b) = fault_pair();
     let route = "sp8:go";
@@ -932,7 +974,6 @@ fn stale_peer_store_read_failure_fails_closed_on_every_verb_write() {
 }
 
 /// A process-isolation node syncs from the store before deciding, like an in-process node.
-#[test]
 fn stale_peer_process_isolation_node_syncs_too() {
     use crate::process_exec::ProcessExecutor;
     let (a, _unused) = pair();
@@ -963,9 +1004,15 @@ fn stale_peer_process_isolation_node_syncs_too() {
     assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["owner"], json!("alice"), "{body}");
 }
 
+#[test]
+fn scenario_group_12_stale_peer_former_owner() {
+    stale_peer_former_owner_cannot_undo_a_reown();
+    stale_peer_store_read_failure_fails_closed_on_every_verb_write();
+    stale_peer_process_isolation_node_syncs_too();
+}
+
 /// A node whose coordinator does not span nodes adds no store read: one `PUT policy` costs exactly
 /// the one `deployment()` read the handler itself makes.
-#[test]
 fn single_node_verb_write_adds_no_store_read() {
     let fs = FaultStore::new(Arc::new(MemStore::new()));
     let store: Arc<dyn Store> = fs.clone();
@@ -991,7 +1038,6 @@ fn make_unloadable(n: &Node, route: &str) {
 /// A write on a peer whose stored row cannot load is refused, not judged on the entry the peer held
 /// before (which lets bob write): 503 telling the operator to repair it. The peer keeps the entry
 /// it could not refresh; only the write is refused.
-#[test]
 fn stale_peer_unloadable_row_refuses_the_write_instead_of_judging_the_old_entry() {
     let (a, b) = pair();
     let route = "sp11:go";
@@ -1025,7 +1071,6 @@ fn messages(layer: &crate::telemetry::test_capture::CaptureLayer) -> Vec<String>
 
 /// The deployment listener's reload of a row that cannot load logs the one skip warning and does
 /// not call it a store read failure.
-#[test]
 fn listener_reload_of_an_unloadable_row_logs_one_skip_warning() {
     let (a, b) = pair();
     let route = "sp12:go";
@@ -1038,4 +1083,11 @@ fn listener_reload_of_an_unloadable_row_logs_one_skip_warning() {
     let all = messages(&layer);
     assert_eq!(all.iter().filter(|m| m.contains("retired core-module")).count(), 1, "one skip warning: {all:?}");
     assert!(!all.iter().any(|m| m.contains("failed to read store")), "a row that cannot load is not a store read failure: {all:?}");
+}
+
+#[test]
+fn scenario_group_13_single_node_verb_write() {
+    single_node_verb_write_adds_no_store_read();
+    stale_peer_unloadable_row_refuses_the_write_instead_of_judging_the_old_entry();
+    listener_reload_of_an_unloadable_row_logs_one_skip_warning();
 }

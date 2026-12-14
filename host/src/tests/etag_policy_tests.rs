@@ -128,7 +128,6 @@ fn quoted_sha(bytes: &[u8]) -> String {
 
 /// Cell 1. A `$policy`-only write changes the tag; the body is byte-identical. Fails today: the
 /// tag is over the readable map, which never holds `$policy`, so it does not move.
-#[tokio::test]
 async fn adr0148_c1_a_policy_write_changes_the_tag_and_not_the_body() {
     for b in backends() {
         let n = b.name;
@@ -147,7 +146,6 @@ async fn adr0148_c1_a_policy_write_changes_the_tag_and_not_the_body() {
 
 /// Cell 2. A stale tag (taken before a `$policy`-only write) is refused on a member PUT, a
 /// `$policy` PUT and a DELETE, each writing nothing; each then succeeds with the current tag.
-#[tokio::test]
 async fn adr0148_c2_a_stale_tag_is_refused_and_nothing_is_written() {
     for b in backends() {
         let n = b.name;
@@ -185,7 +183,6 @@ async fn adr0148_c2_a_stale_tag_is_refused_and_nothing_is_written() {
 
 /// Cell 3. A `$policy: null` removal changes the tag; the same removal with the pre-removal tag
 /// is `412` and the policy remains.
-#[tokio::test]
 async fn adr0148_c3_a_policy_removal_changes_the_tag_and_a_stale_removal_is_refused() {
     for b in backends() {
         let n = b.name;
@@ -211,7 +208,6 @@ async fn adr0148_c3_a_policy_removal_changes_the_tag_and_a_stale_removal_is_refu
 /// Cell 4. Re-`PUT` of the exact stored `$policy` (no member) leaves the tag unchanged. Guard
 /// against a tag that moves on every write; red today only through the setup, so it also pins
 /// that the tag covers the policy at all (a different policy moves it).
-#[tokio::test]
 async fn adr0148_c4_an_identical_policy_rewrite_leaves_the_tag_unchanged() {
     for b in backends() {
         let n = b.name;
@@ -232,7 +228,6 @@ async fn adr0148_c4_an_identical_policy_rewrite_leaves_the_tag_unchanged() {
 
 /// Cell 6. bob (a reader, not a manager) sees the tag change on a `$policy` write while his body
 /// does not, and his `?meta=policy` stays `404`.
-#[tokio::test]
 async fn adr0148_c6_a_reader_sees_the_tag_change_and_nothing_else() {
     for b in backends() {
         let n = b.name;
@@ -258,7 +253,6 @@ fn readable_of(r: &Resp) -> Attrs {
 
 /// Cell 7(a). The served tag equals neither sha256(JCS(readable)) nor the same over readable
 /// plus `$owner` and `$policy`: the key stops offline guessing.
-#[tokio::test]
 async fn adr0148_c7a_the_tag_is_not_a_plain_hash_of_anything_a_reader_can_compute() {
     for b in backends() {
         let n = b.name;
@@ -284,7 +278,6 @@ async fn adr0148_c7a_the_tag_is_not_a_plain_hash_of_anything_a_reader_can_comput
 }
 
 /// Cell 7(b). Two paths with identical members, owner and policy have different tags.
-#[tokio::test]
 async fn adr0148_c7b_the_tag_is_bound_to_the_path() {
     for b in backends() {
         let n = b.name;
@@ -303,7 +296,6 @@ async fn adr0148_c7b_the_tag_is_bound_to_the_path() {
 /// serve the same tag for the same state. The tag is first required to be the keyed form, so
 /// this fails today for the same reason as 7(a) and guards agreement after the change. The cross-node
 /// check on PostgreSQL is `scripts/postgres-test.sh` Phase T.
-#[tokio::test]
 async fn adr0148_c7c_the_server_and_a_worker_key_serve_one_tag() {
     use crate::coordinator::InProcessCoordinator;
     use crate::wasm_exec::StoreRole;
@@ -347,7 +339,6 @@ async fn adr0148_c7c_the_server_and_a_worker_key_serve_one_tag() {
 
 /// Cell 8 (inheritance on). An anchor's `$policy` write changes the anchor's tag and not a
 /// governed descendant's (ADR-0148 D3).
-#[tokio::test]
 async fn adr0148_c8_an_anchors_policy_write_changes_its_tag_and_not_a_descendants() {
     for b in backends() {
         let n = b.name;
@@ -368,7 +359,6 @@ async fn adr0148_c8_an_anchors_policy_write_changes_its_tag_and_not_a_descendant
 // ---- cell 9: binary ------------------------------------------------------------------------
 
 /// Cell 9(a). A binary tag is not the content hash; a `304` repeats it.
-#[tokio::test]
 async fn adr0148_c9a_a_binary_tag_is_not_the_content_hash() {
     for b in backends() {
         let n = b.name;
@@ -387,7 +377,6 @@ async fn adr0148_c9a_a_binary_tag_is_not_the_content_hash() {
 
 /// ADR-0148 D1 (amended 2026-11-07): a JSON member written onto a binary object is part of the
 /// binary tag, so a stale-tag member `PUT` is `412` and writes nothing.
-#[tokio::test]
 async fn adr0148_c9d_a_member_write_on_a_binary_object_stales_the_tag() {
     for b in backends() {
         let n = b.name;
@@ -410,7 +399,6 @@ async fn adr0148_c9d_a_member_write_on_a_binary_object_stales_the_tag() {
 /// with the pre-policy tag are `412`; with the current tag they succeed. (If a host refuses the
 /// JSON `$policy` write on a binary object, the setup assert names it and the cell moves to
 /// reassignment, as in cell 5.)
-#[tokio::test]
 async fn adr0148_c9b_a_policy_write_on_a_binary_object_stales_the_tag() {
     for b in backends() {
         let n = b.name;
@@ -437,7 +425,6 @@ async fn adr0148_c9b_a_policy_write_on_a_binary_object_stales_the_tag() {
 }
 
 /// Cell 9(c). The same bytes under another content type have another tag.
-#[tokio::test]
 async fn adr0148_c9c_the_content_type_is_in_the_binary_tag() {
     for b in backends() {
         let n = b.name;
@@ -456,7 +443,6 @@ async fn adr0148_c9c_the_content_type_is_in_the_binary_tag() {
 /// Cell 10. For a JSON and a binary object that store `$owner` and `$policy`, the tag `GET` serves
 /// satisfies `If-Match` on `PUT` and `DELETE` and refuses `If-None-Match` on `PUT` with `412`.
 /// The last step (a `$policy` write stales the served tag) is what makes it red today.
-#[tokio::test]
 async fn adr0148_c10_the_tag_get_serves_is_the_tag_writes_compare() {
     for b in backends() {
         let n = b.name;
@@ -500,7 +486,6 @@ async fn adr0148_c10_the_tag_get_serves_is_the_tag_writes_compare() {
 
 /// ADR-0148 §Threat model. A caller who may not write gets `403`, never a `412` that would show
 /// whether a tag matched, on the state the new tag now covers (a policy it cannot see).
-#[tokio::test]
 async fn adr0148_neg_a_non_writer_gets_403_not_412_with_a_stale_or_a_current_tag() {
     for b in backends() {
         let n = b.name;
@@ -521,4 +506,31 @@ async fn adr0148_neg_a_non_writer_gets_403_not_412_with_a_stale_or_a_current_tag
         }
         assert!(fx.stored(&o).contains_key("$policy"), "[{n}] nothing changed");
     }
+}
+
+#[tokio::test]
+async fn adr0148_policy_etag_change_stale_and_reader_cases() {
+    adr0148_c1_a_policy_write_changes_the_tag_and_not_the_body().await;
+    adr0148_c2_a_stale_tag_is_refused_and_nothing_is_written().await;
+    adr0148_c3_a_policy_removal_changes_the_tag_and_a_stale_removal_is_refused().await;
+    adr0148_c4_an_identical_policy_rewrite_leaves_the_tag_unchanged().await;
+    adr0148_c6_a_reader_sees_the_tag_change_and_nothing_else().await;
+}
+
+#[tokio::test]
+async fn adr0148_etag_opacity_path_binding_worker_and_anchor_cases() {
+    adr0148_c7a_the_tag_is_not_a_plain_hash_of_anything_a_reader_can_compute().await;
+    adr0148_c7b_the_tag_is_bound_to_the_path().await;
+    adr0148_c7c_the_server_and_a_worker_key_serve_one_tag().await;
+    adr0148_c8_an_anchors_policy_write_changes_its_tag_and_not_a_descendants().await;
+}
+
+#[tokio::test]
+async fn adr0148_binary_etag_comparison_and_non_writer_cases() {
+    adr0148_c9a_a_binary_tag_is_not_the_content_hash().await;
+    adr0148_c9d_a_member_write_on_a_binary_object_stales_the_tag().await;
+    adr0148_c9b_a_policy_write_on_a_binary_object_stales_the_tag().await;
+    adr0148_c9c_the_content_type_is_in_the_binary_tag().await;
+    adr0148_c10_the_tag_get_serves_is_the_tag_writes_compare().await;
+    adr0148_neg_a_non_writer_gets_403_not_412_with_a_stale_or_a_current_tag().await;
 }

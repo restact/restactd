@@ -68,7 +68,6 @@ fn req(from: &str, to: &str, path: &str, subtree: bool, dry: bool) -> ReownReque
 
 // ---- validation: the reason text the HTTP door repeats ----
 
-#[test]
 fn value_rules_give_the_routes_reason_text() {
     let why = |f: &str, t: &str, p: &str| ReownRequest::new(f, t, p, false, false).err().expect("refused");
     assert_eq!(why("bob", "bob", "ws"), "'from' and 'to' must differ");
@@ -85,7 +84,6 @@ fn value_rules_give_the_routes_reason_text() {
 
 // ---- selection ----
 
-#[test]
 fn selection_is_the_literal_prefix_on_a_segment_boundary() {
     assert!(selected("ws/acme", "ws/acme", false));
     assert!(!selected("ws/acme/x", "ws/acme", false));
@@ -94,7 +92,6 @@ fn selection_is_the_literal_prefix_on_a_segment_boundary() {
     assert!(selected("/ws/acme/", "ws/acme", false), "slashes are trimmed");
 }
 
-#[test]
 fn a_definition_is_selected_by_its_anchor() {
     assert!(definition_selected("ws/acme:v", "ws/acme", false));
     assert!(definition_selected("ws/acme/{id}:onCreate", "ws/acme", false), "anchored at the concrete ancestor");
@@ -105,7 +102,6 @@ fn a_definition_is_selected_by_its_anchor() {
 
 // ---- the single object owner write ----
 
-#[test]
 fn move_object_owner_moves_stamps_and_skips_a_changed_owner() {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     let co = InProcessCoordinator::new(store.clone()).expect("coordinator");
@@ -122,7 +118,6 @@ fn move_object_owner_moves_stamps_and_skips_a_changed_owner() {
     assert_eq!(move_object_owner(store.as_ref(), &co, "missing", "bob", "alice", "op", &crate::replay_floor::MarkSource::None), Ok(false));
 }
 
-#[test]
 fn move_object_owner_reports_a_failed_write() {
     let inner: Arc<dyn Store> = Arc::new(MemStore::new());
     let fault = FaultStore::new(inner);
@@ -137,7 +132,6 @@ fn move_object_owner_reports_a_failed_write() {
 
 // ---- reown_verb_record outcomes ----
 
-#[test]
 fn reown_verb_record_outcomes() {
     let store = MemStore::new();
     put_verb(&store, "ws:elev", "bob", true, true);
@@ -165,7 +159,6 @@ fn reown_verb_record_outcomes() {
     assert_eq!(store.deployment("ws:gone").unwrap().unwrap().owner, "bob");
 }
 
-#[test]
 fn a_failed_record_write_is_uncertain() {
     let fault = FaultStore::new(Arc::new(MemStore::new()));
     put_verb(fault.as_ref(), "ws:v", "bob", false, false);
@@ -187,7 +180,6 @@ fn seeded() -> (Arc<dyn Store>, InProcessCoordinator) {
     (store, co)
 }
 
-#[test]
 fn run_orders_verbs_then_objects_skips_slots_and_calls_on_item_after_commit() {
     let (store, co) = seeded();
     let mover = Recording { store: store.as_ref(), calls: RefCell::new(vec![]) };
@@ -218,7 +210,6 @@ fn run_orders_verbs_then_objects_skips_slots_and_calls_on_item_after_commit() {
     assert_eq!(*mover.calls.borrow(), ["ws/a:b", "ws/a:z"]);
 }
 
-#[test]
 fn a_dry_run_counts_and_reports_items_but_moves_nothing_and_calls_no_mover() {
     let (store, co) = seeded();
     let mover = Recording { store: store.as_ref(), calls: RefCell::new(vec![]) };
@@ -236,7 +227,6 @@ fn a_dry_run_counts_and_reports_items_but_moves_nothing_and_calls_no_mover() {
     assert_eq!(body["skipped"]["secretSlots"], 1);
 }
 
-#[test]
 fn a_store_failing_part_way_stops_the_run_and_the_audit_text_says_so() {
     let fault = FaultStore::new(Arc::new(MemStore::new()));
     let store: Arc<dyn Store> = fault.clone();
@@ -264,7 +254,6 @@ fn a_store_failing_part_way_stops_the_run_and_the_audit_text_says_so() {
     assert_eq!((again.verbs.len(), again.objects), (0, 2));
 }
 
-#[test]
 fn the_audit_message_escapes_every_field() {
     let r = req("b ob", "al ice", "ws/x y", false, false);
     let m = Progress::default().audit_message("op\n", &r, false);
@@ -272,7 +261,6 @@ fn the_audit_message_escapes_every_field() {
     assert!(m.contains("'b\\x20ob'") && m.contains("'ws/x\\x20y'"), "{m}");
 }
 
-#[test]
 fn an_on_item_error_stops_the_run_after_the_committed_item() {
     let (store, co) = seeded();
     let mover = Recording { store: store.as_ref(), calls: RefCell::new(vec![]) };
@@ -290,7 +278,6 @@ fn an_on_item_error_stops_the_run_after_the_committed_item() {
     assert_eq!(prog.verbs.len() as u64 + prog.objects, 2, "both offered items had committed");
 }
 
-#[test]
 fn an_on_item_error_on_the_first_object_stops_a_dry_run_and_a_real_move() {
     for dry in [true, false] {
         let (store, co) = seeded();
@@ -318,7 +305,6 @@ fn an_on_item_error_on_the_first_object_stops_a_dry_run_and_a_real_move() {
 
 /// The owner write is the cap-exempt owner move (ADR-0129): it carries the count to an owner already
 /// at the cap, which a plain `put_attrs` would refuse.
-#[test]
 fn move_object_owner_moves_the_count_past_the_cap() {
     let store: Arc<dyn Store> = Arc::new(MemStore::with_object_cap(Some(1)));
     let co = InProcessCoordinator::new(store.clone()).expect("coordinator");
@@ -374,14 +360,12 @@ fn run_while_anchor_held(lock_anchors: bool, until_done: bool) -> (String, Strin
     (during, verb_owner(store.as_ref()), finished)
 }
 
-#[test]
 fn run_takes_the_anchor_lock_when_lock_anchors() {
     let (during, after, _) = run_while_anchor_held(true, false);
     assert_eq!(during, "bob", "the verb moved while another holder had the anchor lock");
     assert_eq!(after, "alice", "the move completes once the anchor is released");
 }
 
-#[test]
 fn run_without_lock_anchors_takes_no_object_lock() {
     let (during, after, finished) = run_while_anchor_held(false, true);
     assert!(finished, "run must complete while the anchor lock is held (it takes no object lock)");
@@ -390,7 +374,6 @@ fn run_without_lock_anchors_takes_no_object_lock() {
 
 /// The offline command on a filesystem store takes its mark from the durable log; a log it cannot read stops
 /// the move rather than commit it unmarked (ADR-0158 D3).
-#[test]
 fn move_object_owner_stops_when_the_durable_log_cannot_be_read() {
     let inner: Arc<dyn Store> = Arc::new(MemStore::new());
     let fault = FaultStore::new(inner);
@@ -406,4 +389,33 @@ fn move_object_owner_stops_when_the_durable_log_cannot_be_read() {
     // Healed, the move records the log's epoch.
     assert_eq!(move_object_owner(store.as_ref(), &co, "a", "bob", "alice", "op", &crate::replay_floor::MarkSource::Durable(store.as_ref())), Ok(true));
     assert!(store.get_attrs("a").unwrap().contains_key("$replay-floor"));
+}
+
+#[test]
+fn reown_rules_selection_and_move_object_owner_cases() {
+    value_rules_give_the_routes_reason_text();
+    selection_is_the_literal_prefix_on_a_segment_boundary();
+    a_definition_is_selected_by_its_anchor();
+    move_object_owner_moves_stamps_and_skips_a_changed_owner();
+    move_object_owner_reports_a_failed_write();
+    reown_verb_record_outcomes();
+    a_failed_record_write_is_uncertain();
+}
+
+#[test]
+fn reown_run_ordering_dry_run_and_error_stopping_cases() {
+    run_orders_verbs_then_objects_skips_slots_and_calls_on_item_after_commit();
+    a_dry_run_counts_and_reports_items_but_moves_nothing_and_calls_no_mover();
+    a_store_failing_part_way_stops_the_run_and_the_audit_text_says_so();
+    the_audit_message_escapes_every_field();
+    an_on_item_error_stops_the_run_after_the_committed_item();
+    an_on_item_error_on_the_first_object_stops_a_dry_run_and_a_real_move();
+}
+
+#[test]
+fn reown_cap_anchor_lock_and_durable_log_cases() {
+    move_object_owner_moves_the_count_past_the_cap();
+    run_takes_the_anchor_lock_when_lock_anchors();
+    run_without_lock_anchors_takes_no_object_lock();
+    move_object_owner_stops_when_the_durable_log_cannot_be_read();
 }

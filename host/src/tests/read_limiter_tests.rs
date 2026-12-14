@@ -187,7 +187,6 @@ async fn until(what: &str, f: impl Fn() -> bool) {
 
 // ---- parse -------------------------------------------------------------------------------------
 
-#[test]
 fn p1_defaults_and_off() {
     assert_eq!(parse_limit(None), Ok(Some(64)));
     assert_eq!(parse_share(None, Some(64)), Ok(Some(32)));
@@ -203,7 +202,6 @@ fn p1_defaults_and_off() {
     assert_eq!(parse_share(Some("100"), Some(2)), Ok(Some(100)), "a share above the limit is accepted");
 }
 
-#[test]
 fn p2_junk_refuses_naming_the_variable_and_the_escaped_value() {
     let junk = ["", " ", "+1", "-1", "64k", "1e3", "OFF", "18446744073709551616", "2305843009213693952", "\u{1b}[31m"];
     for raw in junk {
@@ -219,7 +217,6 @@ fn p2_junk_refuses_naming_the_variable_and_the_escaped_value() {
     }
 }
 
-#[test]
 fn p3_share_follows_the_limit_but_is_still_checked() {
     assert_eq!(parse_share(None, None), Ok(None));
     assert_eq!(parse_share(Some("5"), None), Ok(None), "no limit, no share, whatever the variable says");
@@ -227,9 +224,15 @@ fn p3_share_follows_the_limit_but_is_still_checked() {
     assert!(e.contains("RESTACT_MAX_BLOCKING_READS_ANONYMOUS") && e.ends_with("refusing to start"), "{e}");
 }
 
+#[test]
+fn scenario_group_01_p1_defaults_and_off() {
+    p1_defaults_and_off();
+    p2_junk_refuses_naming_the_variable_and_the_escaped_value();
+    p3_share_follows_the_limit_but_is_still_checked();
+}
+
 // ---- the limiter -------------------------------------------------------------------------------
 
-#[tokio::test]
 async fn l1_a_full_node_answers_503_after_the_wait() {
     let lim = ReadLimiter::new(Some(1), None, WAIT);
     let _held = lim.acquire(false, "").await.expect("first permit");
@@ -246,7 +249,6 @@ async fn l1_a_full_node_answers_503_after_the_wait() {
     assert!(!detail.chars().any(|c| c.is_ascii_digit()), "a refusal names no number: {detail}");
 }
 
-#[tokio::test]
 async fn l2_a_full_share_refuses_at_once_and_leaves_authenticated_callers_alone() {
     let lim = ReadLimiter::new(Some(2), Some(1), Duration::from_secs(5));
     let _anon = lim.acquire(true, "").await.expect("the share's one slot");
@@ -260,7 +262,6 @@ async fn l2_a_full_share_refuses_at_once_and_leaves_authenticated_callers_alone(
     assert!(lim.acquire(false, "").await.is_ok(), "an authenticated read still gets a permit");
 }
 
-#[tokio::test]
 async fn l3_an_abandoned_anonymous_wait_returns_its_share_slot() {
     let lim = Arc::new(ReadLimiter::new(Some(1), Some(1), Duration::from_secs(10)));
     let held = lim.acquire(false, "").await.expect("the node's one permit");
@@ -275,7 +276,6 @@ async fn l3_an_abandoned_anonymous_wait_returns_its_share_slot() {
     assert_eq!(lim.available(), (1, 1));
 }
 
-#[tokio::test]
 async fn l4_off_never_refuses() {
     for lim in [ReadLimiter::off(), ReadLimiter::new(None, Some(5), WAIT)] {
         let mut held = Vec::new();
@@ -283,6 +283,14 @@ async fn l4_off_never_refuses() {
             held.push(lim.acquire(i % 2 == 0, "").await.expect("off never refuses"));
         }
     }
+}
+
+#[tokio::test]
+async fn scenario_group_02_l1_a_full_node() {
+    l1_a_full_node_answers_503_after_the_wait().await;
+    l2_a_full_share_refuses_at_once_and_leaves_authenticated_callers_alone().await;
+    l3_an_abandoned_anonymous_wait_returns_its_share_slot().await;
+    l4_off_never_refuses().await;
 }
 
 // ---- the covered surfaces ----------------------------------------------------------------------
@@ -309,37 +317,38 @@ async fn busy_cell(authed: bool, method: &str, uri: &str, who: Option<&str>, wha
     assert_eq!(after.status, StatusCode::OK, "{what} once the permit is back: {}", after.body);
 }
 
-#[tokio::test]
 async fn s1_listing_get() {
     busy_cell(true, "GET", "/v1", Some("alice"), "GET /v1").await;
 }
 
-#[tokio::test]
 async fn s2_listing_head() {
     busy_cell(true, "HEAD", "/v1", Some("alice"), "HEAD /v1").await;
 }
 
-#[tokio::test]
 async fn s3_meta_facet() {
     busy_cell(true, "GET", "/v1/doc?meta=policy", Some("alice"), "?meta=policy").await;
 }
 
-#[tokio::test]
 async fn s4_discovery() {
     busy_cell(true, "GET", "/.well-known/restact", Some("alice"), "discovery").await;
 }
 
 #[tokio::test]
+async fn scenario_group_03_s1_listing_get() {
+    s1_listing_get().await;
+    s2_listing_head().await;
+    s3_meta_facet().await;
+    s4_discovery().await;
+}
+
 async fn s5_openapi() {
     busy_cell(true, "GET", "/openapi.json", Some("alice"), "openapi").await;
 }
 
-#[tokio::test]
 async fn s6_verb_code_read() {
     busy_cell(true, "GET", "/v1/gate:run/code", Some("alice"), ":verb/code").await;
 }
 
-#[tokio::test]
 async fn s7_verb_policy_read() {
     busy_cell(true, "GET", "/v1/gate:run/policy", Some("alice"), ":verb/policy").await;
 }
@@ -362,17 +371,22 @@ async fn facet_cell(name: &str, free_key: &str) {
     assert!(v["result"]["structuredContent"][free_key].is_array(), "{name} once the permit is back: {v}");
 }
 
-#[tokio::test]
 async fn s8_facet_list_objects() {
     facet_cell("list_objects", "objects").await;
 }
 
 #[tokio::test]
+async fn scenario_group_04_s5_openapi() {
+    s5_openapi().await;
+    s6_verb_code_read().await;
+    s7_verb_policy_read().await;
+    s8_facet_list_objects().await;
+}
+
 async fn s9_facet_list_verbs() {
     facet_cell("list_verbs", "verbs").await;
 }
 
-#[tokio::test]
 async fn s10_uncovered_routes_are_not_held_up() {
     let (st, _store) = built(false, 1, None, WAIT);
     let _held = hold(&st).await;
@@ -402,7 +416,6 @@ async fn subscribe(st: &Arc<AppState>, uri: &str) -> Resp {
 
 /// The subscribe gate's read of the topic's policy must not run on a runtime worker: on PostgreSQL it
 /// parks its thread, so a few concurrent anonymous subscribes would stall every route on the listener.
-#[tokio::test(flavor = "current_thread")]
 async fn s11_subscribe_gate_reads_the_store_off_the_runtime_thread() {
     let (st, store) = built(false, 64, None, WAIT);
     store.record_reads();
@@ -415,7 +428,6 @@ async fn s11_subscribe_gate_reads_the_store_off_the_runtime_thread() {
     assert!(on_rt.is_empty(), "subscribe gate reads ran on the runtime thread: {on_rt:?}");
 }
 
-#[tokio::test]
 async fn s12_subscribe_answers_503_when_the_read_limiter_is_full() {
     let (st, _store) = built(false, 1, None, WAIT);
     let free = subscribe(&st, "/v1/doc").await;
@@ -495,7 +507,6 @@ fn assert_head_reads(probe: &HeadProbe, want: usize, what: &str) {
     assert!(seen.iter().all(|(_, free)| *free == 0), "{what}: a head read ran without the subscribe's read permit: {seen:?}");
 }
 
-#[tokio::test(flavor = "current_thread")]
 async fn s13_subscribe_head_read_runs_on_the_blocking_pool_under_the_permit() {
     let (st, _store) = built(false, 1, None, WAIT);
     let probe = HeadProbe::install(&st);
@@ -504,6 +515,11 @@ async fn s13_subscribe_head_read_runs_on_the_blocking_pool_under_the_permit() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn scenario_group_11_s11_subscribe_gate_reads() {
+    s11_subscribe_gate_reads_the_store_off_the_runtime_thread().await;
+    s13_subscribe_head_read_runs_on_the_blocking_pool_under_the_permit().await;
+}
+
 async fn s14_subtree_subscribe_head_reads_run_on_the_blocking_pool_under_the_permit() {
     let (st, _store) = built(false, 1, None, WAIT);
     let probe = HeadProbe::install(&st);
@@ -512,7 +528,6 @@ async fn s14_subtree_subscribe_head_reads_run_on_the_blocking_pool_under_the_per
     until("the permit to return", || st.read_limiter.available().0 == 1).await;
 }
 
-#[tokio::test(flavor = "current_thread")]
 async fn s15_subtree_subscribe_answers_503_without_a_head_read_when_the_limiter_is_full() {
     let (st, _store) = built(false, 1, None, WAIT);
     let probe = HeadProbe::install(&st);
@@ -525,7 +540,12 @@ async fn s15_subtree_subscribe_answers_503_without_a_head_read_when_the_limiter_
     assert_eq!(subscribe(&st, "/v1/doc?scope=subtree").await.status, StatusCode::OK);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
+async fn scenario_group_12_s14_subtree_subscribe_head() {
+    s14_subtree_subscribe_head_reads_run_on_the_blocking_pool_under_the_permit().await;
+    s15_subtree_subscribe_answers_503_without_a_head_read_when_the_limiter_is_full().await;
+}
+
 async fn s16_host_topic_subscribe_takes_a_read_permit_after_its_auth_check() {
     let (st, _store) = built(true, 1, None, WAIT);
     let free = subscribe_as(&st, "/v1/@host/probe", Some("alice")).await;
@@ -544,6 +564,13 @@ async fn s16_host_topic_subscribe_takes_a_read_permit_after_its_auth_check() {
 }
 
 #[tokio::test]
+async fn scenario_group_05_s9_facet_list_verbs() {
+    s9_facet_list_verbs().await;
+    s10_uncovered_routes_are_not_held_up().await;
+    s12_subscribe_answers_503_when_the_read_limiter_is_full().await;
+    s16_host_topic_subscribe_takes_a_read_permit_after_its_auth_check().await;
+}
+
 async fn s17_a_full_anonymous_share_answers_an_event_subscribe_429() {
     let (st, _store) = built(true, 2, Some(1), Duration::from_secs(10));
     let Ok(share) = st.read_limiter.acquire(true, "").await else { panic!("the share's one slot") };
@@ -567,19 +594,16 @@ async fn facet_share_cell(name: &str) {
     drop(share);
 }
 
-#[tokio::test]
 async fn s18_a_full_anonymous_share_answers_facet_list_objects_429() {
     facet_share_cell("list_objects").await;
 }
 
-#[tokio::test]
 async fn s19_a_full_anonymous_share_answers_facet_list_verbs_429() {
     facet_share_cell("list_verbs").await;
 }
 
 // ---- parked reads: a full limiter refuses, a dropped request keeps its permit, a waiter takes nothing ----
 
-#[tokio::test]
 async fn d1_a_parked_listing_fills_the_limiter_and_the_data_plane_carries_on() {
     let (st, store) = built(false, 1, None, WAIT);
     let park = park_next_query(&store);
@@ -595,6 +619,13 @@ async fn d1_a_parked_listing_fills_the_limiter_and_the_data_plane_carries_on() {
 }
 
 #[tokio::test]
+async fn scenario_group_06_s17_a_full_anonymous() {
+    s17_a_full_anonymous_share_answers_an_event_subscribe_429().await;
+    s18_a_full_anonymous_share_answers_facet_list_objects_429().await;
+    s19_a_full_anonymous_share_answers_facet_list_verbs_429().await;
+    d1_a_parked_listing_fills_the_limiter_and_the_data_plane_carries_on().await;
+}
+
 async fn d2_a_dropped_request_leaves_its_permit_with_the_running_read() {
     let (st, store) = built(false, 1, None, WAIT);
     let park = park_next_query(&store);
@@ -611,7 +642,6 @@ async fn d2_a_dropped_request_leaves_its_permit_with_the_running_read() {
     assert_eq!(send(&st, "GET", "/v1", None).await.status, StatusCode::OK);
 }
 
-#[tokio::test]
 async fn d3_a_request_dropped_while_waiting_holds_and_reads_nothing() {
     let (st, store) = built(false, 1, None, Duration::from_secs(10));
     let held = hold(&st).await;
@@ -631,7 +661,6 @@ async fn d3_a_request_dropped_while_waiting_holds_and_reads_nothing() {
 
 // ---- the anonymous share -----------------------------------------------------------------------
 
-#[tokio::test]
 async fn a1_a_full_anonymous_share_answers_429_and_spares_authenticated_callers() {
     // A wait far longer than the bound below, so a refusal that waited fails the bound on any loaded machine.
     let (st, store) = built(true, 2, Some(1), Duration::from_secs(10));
@@ -649,6 +678,12 @@ async fn a1_a_full_anonymous_share_answers_429_and_spares_authenticated_callers(
 }
 
 #[tokio::test]
+async fn scenario_group_07_d2_a_dropped_request() {
+    d2_a_dropped_request_leaves_its_permit_with_the_running_read().await;
+    d3_a_request_dropped_while_waiting_holds_and_reads_nothing().await;
+    a1_a_full_anonymous_share_answers_429_and_spares_authenticated_callers().await;
+}
+
 async fn a2_a_dropped_anonymous_request_keeps_its_share_slot_until_the_read_ends() {
     let (st, store) = built(true, 2, Some(1), Duration::from_secs(1));
     let park = park_next_query(&store);
@@ -663,7 +698,6 @@ async fn a2_a_dropped_anonymous_request_keeps_its_share_slot_until_the_read_ends
     until("the permit and slot to return", || st.read_limiter.available() == (2, 1)).await;
 }
 
-#[tokio::test]
 async fn a3_an_open_host_has_no_share() {
     let (st, store) = built(false, 2, Some(1), Duration::from_secs(1));
     let park = park_next_query(&store);
@@ -711,7 +745,6 @@ fn doc_reads(store: &FaultStore) -> usize {
     store.recorded_reads().iter().filter(|(op, p, _)| *op == "get_attrs" && p == "doc").count()
 }
 
-#[tokio::test]
 async fn c1_a_cancelled_list_objects_leaves_the_read_queue_and_reads_nothing() {
     let (st, store) = built(false, 1, None, Duration::from_secs(10));
     let held = hold(&st).await;
@@ -725,6 +758,12 @@ async fn c1_a_cancelled_list_objects_leaves_the_read_queue_and_reads_nothing() {
 }
 
 #[tokio::test]
+async fn scenario_group_08_a2_a_dropped_anonymous() {
+    a2_a_dropped_anonymous_request_keeps_its_share_slot_until_the_read_ends().await;
+    a3_an_open_host_has_no_share().await;
+    c1_a_cancelled_list_objects_leaves_the_read_queue_and_reads_nothing().await;
+}
+
 async fn c2_a_cancelled_list_verbs_leaves_the_read_queue() {
     let (st, _store) = built(false, 1, None, Duration::from_secs(10));
     let held = hold(&st).await;
@@ -733,7 +772,6 @@ async fn c2_a_cancelled_list_verbs_leaves_the_read_queue() {
     assert_eq!(st.read_limiter.available().0, 1, "the cancelled call was still queued and took the freed permit");
 }
 
-#[tokio::test]
 async fn c3_a_cancelled_get_object_leaves_the_wasm_queue_and_reads_nothing() {
     let (st, store) = built_with_wasm(1);
     let held = st.wasm_limiter.clone().acquire_owned().await.unwrap();
@@ -747,7 +785,6 @@ async fn c3_a_cancelled_get_object_leaves_the_wasm_queue_and_reads_nothing() {
 }
 
 /// The control for c3: the same call, uncancelled, takes the freed permit and answers.
-#[tokio::test]
 async fn c3b_an_uncancelled_get_object_waits_for_the_wasm_permit_and_answers() {
     let (st, store) = built_with_wasm(1);
     let held = st.wasm_limiter.clone().acquire_owned().await.unwrap();
@@ -762,6 +799,12 @@ async fn c3b_an_uncancelled_get_object_waits_for_the_wasm_permit_and_answers() {
 }
 
 #[tokio::test]
+async fn scenario_group_09_c2_a_cancelled_list() {
+    c2_a_cancelled_list_verbs_leaves_the_read_queue().await;
+    c3_a_cancelled_get_object_leaves_the_wasm_queue_and_reads_nothing().await;
+    c3b_an_uncancelled_get_object_waits_for_the_wasm_permit_and_answers().await;
+}
+
 async fn c4_a_list_objects_cancelled_after_its_permit_runs_to_the_end() {
     let (st, store) = built(false, 1, None, WAIT);
     let park = park_next_query(&store);
@@ -776,7 +819,6 @@ async fn c4_a_list_objects_cancelled_after_its_permit_runs_to_the_end() {
     assert_eq!(query_reads(&store), 1, "the read ran once and was not repeated");
 }
 
-#[tokio::test]
 async fn c5_a_get_object_cancelled_after_its_wasm_permit_runs_to_the_end() {
     let (st, store) = built_with_wasm(1);
     let park = store.park_next_get_attrs("doc");
@@ -795,7 +837,6 @@ async fn c5_a_get_object_cancelled_after_its_wasm_permit_runs_to_the_end() {
 /// `invoke_verb` is never raced, not even at its wasm permit wait: a call dropped while queued stays queued,
 /// takes the permit when it frees and runs its invocation to the end. A race would hand the permit back
 /// (`available_permits() == 1`) and never reach the parked execute check on `gate:run`.
-#[tokio::test]
 async fn c6_an_invoke_verb_dropped_while_queued_still_takes_the_permit_and_runs() {
     let (st, store) = built_with_wasm(1);
     let held = st.wasm_limiter.clone().acquire_owned().await.unwrap();
@@ -814,4 +855,11 @@ async fn c6_an_invoke_verb_dropped_while_queued_still_takes_the_permit_and_runs(
     until("the invocation to finish and the wasm permit to be free", || st.wasm_limiter.available_permits() == 1).await;
     let v = tool(&st, "invoke_verb", json!({"route": "gate:run"})).await;
     assert!(v["result"].is_object(), "the verb answers again after the dropped call: {v}");
+}
+
+#[tokio::test]
+async fn scenario_group_10_c4_a_list_objects() {
+    c4_a_list_objects_cancelled_after_its_permit_runs_to_the_end().await;
+    c5_a_get_object_cancelled_after_its_wasm_permit_runs_to_the_end().await;
+    c6_an_invoke_verb_dropped_while_queued_still_takes_the_permit_and_runs().await;
 }

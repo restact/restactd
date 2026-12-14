@@ -108,7 +108,6 @@ const WASM: &str = "application/wasm";
 // =========================================================================
 
 /// Each request is refused before any deploy side effect.
-#[tokio::test]
 async fn write_rules_char_deploy_refusals() {
     let long_route = format!("{}:v", "r".repeat(70));
     let long_object = format!("{}:v", "o".repeat(1025));
@@ -157,7 +156,6 @@ async fn write_rules_char_deploy_refusals() {
 }
 
 /// Over a ceiling the value is clamped, not refused; the record carries the clamped value.
-#[tokio::test]
 async fn write_rules_char_deploy_clamps_the_limits() {
     for b in backends() {
         let st = state(b.store.clone(), Cfg::INHERIT, None);
@@ -176,7 +174,6 @@ fn runner() -> Option<std::path::PathBuf> {
 }
 
 /// A module over 10 MiB is refused and nothing is registered; a script over 256 KiB likewise.
-#[tokio::test]
 async fn write_rules_char_deploy_size_caps() {
     let r = runner();
     for b in backends() {
@@ -202,7 +199,6 @@ async fn write_rules_char_deploy_size_caps() {
 }
 
 /// An unknown kind value deploys as an action today.
-#[tokio::test]
 async fn write_rules_char_unknown_kind_is_an_action() {
     for b in backends() {
         let st = state(b.store.clone(), Cfg::INHERIT, None);
@@ -214,7 +210,6 @@ async fn write_rules_char_unknown_kind_is_an_action() {
 }
 
 /// A deploy's accepted values land in the record as written.
-#[tokio::test]
 async fn write_rules_char_deploy_accepted_values_are_recorded() {
     for b in backends() {
         let st = state(b.store.clone(), Cfg::INHERIT, None);
@@ -229,7 +224,6 @@ async fn write_rules_char_deploy_accepted_values_are_recorded() {
 }
 
 /// A script verb is granted llm only where the host offers llm-connector.
-#[tokio::test]
 async fn write_rules_char_script_llm_needs_the_connector() {
     let runner = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
     if !runner.exists() {
@@ -249,7 +243,6 @@ async fn write_rules_char_script_llm_needs_the_connector() {
 // PUT /v1/<obj>
 // =========================================================================
 
-#[tokio::test]
 async fn write_rules_char_put_refusals() {
     let deep = format!("{}1{}", "[".repeat(65), "]".repeat(65));
     let ok_depth = format!("{}1{}", "[".repeat(63), "]".repeat(63));
@@ -290,7 +283,6 @@ async fn write_rules_char_put_refusals() {
     assert!(misses.is_empty(), "{}", misses.join("\n"));
 }
 
-#[tokio::test]
 async fn write_rules_char_put_paths() {
     for b in backends() {
         let st = state(b.store.clone(), Cfg::INHERIT, None);
@@ -319,7 +311,6 @@ async fn write_rules_char_put_paths() {
 }
 
 /// An ownership marker in a body is refused (even on create), and null removes a member.
-#[tokio::test]
 async fn write_rules_char_put_owner_and_null() {
     for b in backends() {
         let st = state(b.store.clone(), Cfg::INHERIT, None);
@@ -351,7 +342,6 @@ async fn write_rules_char_put_owner_and_null() {
 }
 
 /// On a secrets mount the host owns version; a value is mediated and never read back.
-#[tokio::test]
 async fn write_rules_char_put_secrets_mount() {
     for b in backends() {
         let st = state(b.store.clone(), Cfg::INHERIT, None);
@@ -393,7 +383,6 @@ type DeployCase = (&'static str, String, Vec<u8>, Want);
 type Want = (u16, &'static str, String, &'static str);
 
 /// Each deploy refusal by its full detail, and, where a request breaks two rules, the one that answers.
-#[tokio::test]
 async fn write_rules_char_deploy_exact_and_precedence() {
     let canonical = "the object path must be canonical: no empty, '.', '..' or '@' segment and no leading or trailing '/'";
     let long_route = format!("{}:v", "r".repeat(70));
@@ -457,7 +446,6 @@ async fn write_rules_char_deploy_exact_and_precedence() {
 
 /// Each member refusal by its full detail. The '$policy' rows send an object, so each reaches its own branch
 /// (a string-valued '$policy' is a bad shape, whatever it holds).
-#[tokio::test]
 async fn write_rules_char_put_members_exact() {
     let shape = "'$policy' must be an object with read/write/delete arrays of subject tokens: ";
     let deep = format!("{}1{}", "[".repeat(65), "]".repeat(65));
@@ -500,7 +488,6 @@ async fn write_rules_char_put_members_exact() {
 }
 
 /// The strict-JSON refusals that run before the member checks, by their detail.
-#[tokio::test]
 async fn write_rules_char_put_strict_json_details() {
     let cases: [(&str, &str, &str); 5] = [
         ("duplicate key", r#"{"a":1,"a":2}"#, "duplicate member name \"a\""),
@@ -527,7 +514,6 @@ async fn write_rules_char_put_strict_json_details() {
 }
 
 /// A valid '$policy' is stored and read back, and a null '$policy' removes it.
-#[tokio::test]
 async fn write_rules_char_put_policy_set_and_null() {
     for b in backends() {
         let st = state(b.store.clone(), Cfg::INHERIT, None);
@@ -545,7 +531,6 @@ async fn write_rules_char_put_policy_set_and_null() {
 }
 
 /// Every data-plane method refuses an unaddressable path alike, and so does ?meta; the detail names no path.
-#[tokio::test]
 async fn write_rules_char_path_refusals_on_every_method() {
     let reserved = "object path is empty or uses the reserved '@' namespace";
     let cap = "object path is longer than 1024 bytes";
@@ -568,4 +553,31 @@ async fn write_rules_char_path_refusals_on_every_method() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn write_rules_char_deploy_cases() {
+    write_rules_char_deploy_refusals().await;
+    write_rules_char_deploy_clamps_the_limits().await;
+    write_rules_char_deploy_size_caps().await;
+    write_rules_char_unknown_kind_is_an_action().await;
+    write_rules_char_deploy_accepted_values_are_recorded().await;
+    write_rules_char_script_llm_needs_the_connector().await;
+    write_rules_char_deploy_exact_and_precedence().await;
+}
+
+#[tokio::test]
+async fn write_rules_char_put_core_cases() {
+    write_rules_char_put_refusals().await;
+    write_rules_char_put_paths().await;
+    write_rules_char_put_owner_and_null().await;
+    write_rules_char_put_secrets_mount().await;
+}
+
+#[tokio::test]
+async fn write_rules_char_put_exact_json_policy_and_methods() {
+    write_rules_char_put_members_exact().await;
+    write_rules_char_put_strict_json_details().await;
+    write_rules_char_put_policy_set_and_null().await;
+    write_rules_char_path_refusals_on_every_method().await;
 }

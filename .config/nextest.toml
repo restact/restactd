@@ -22,9 +22,9 @@ serial = { max-threads = 1 }
 four = { max-threads = 4 }
 
 [[profile.default.overrides]]
-filter = "binary(=adr0109_delegation_nosign) | binary(=adr0100_guestlog_accesslog) | binary(=adr0109_delegation_frames_worker) | binary(=adr0109_actor_native) | binary(=native_identity_real_accessors)"
+filter = "binary(=adr0100_serial) | binary(=serial_delegation_native)"
 test-group = "serial"
 
 [[profile.default.overrides]]
-filter = "binary(=adr0100_b6_c7b_final_sites) | binary(=adr0100_b6_c7a_secrets_bootstrap) | binary(=adr0100_b6_sec_log_hygiene) | binary(=adr0100_b6_c1_registrations_events) | binary(=adr0100_b6_c2_store_pg) | binary(=adr0100_b6_c5_wasm_guest) | binary(=adr0100_b6_c6_lib_boot) | binary(=adr0100_b6_c34_mgmt_invoke_egress_llm) | binary(=adr0100_span_stderr_unchanged) | binary(=adr0100_telemetry_boot)"
+filter = "binary(=adr0100_b6)"
 test-group = "four"

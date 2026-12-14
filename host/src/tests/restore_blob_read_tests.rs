@@ -83,7 +83,6 @@ fn stores() -> Vec<(&'static str, Arc<dyn Store>, Option<tempfile::TempDir>)> {
     vec![("mem", Arc::new(MemStore::new()), None), ("fs", fs, Some(dir))]
 }
 
-#[test]
 fn a_worker_restore_reads_no_component_bodies() {
     for (label, store, _guard) in stores() {
         let deployed = deploy_all(&store);
@@ -102,7 +101,6 @@ fn a_worker_restore_reads_no_component_bodies() {
 }
 
 /// The code a call runs is still fetched and verified on the call's own path, and only that code.
-#[test]
 fn an_invoke_after_a_worker_restore_reads_only_the_blob_it_runs() {
     for (label, store, _guard) in stores() {
         let deployed = deploy_all(&store);
@@ -120,7 +118,6 @@ fn an_invoke_after_a_worker_restore_reads_only_the_blob_it_runs() {
 }
 
 /// A record in today's stored JSON shape, with no `component` field, restores in the worker and runs.
-#[test]
 fn a_record_written_before_any_new_field_restores_in_a_worker_and_runs() {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     let bytes = padded(1);
@@ -140,7 +137,6 @@ fn a_record_written_before_any_new_field_restores_in_a_worker_and_runs() {
 
 /// A record in today's shape over a core module (no kind, no source) is read at restore, as on every node, and
 /// skipped: it resolves as not deployed. Widening the kind-known path to it would answer 503 here instead.
-#[test]
 fn a_legacy_core_module_record_is_read_once_at_restore_and_resolves_as_not_deployed() {
     for (label, store, _guard) in stores() {
         let bytes = wat::parse_str("(module)").unwrap();
@@ -179,7 +175,6 @@ fn invoke(exec: &WasmtimeExecutor, route: &str) -> Result<Vec<u8>, crate::wasm_e
 
 /// A record that claims a component over bytes that are not one fails closed at invoke: the damaged-blob
 /// 503 (`Unavailable`), never a 404 and never a run.
-#[test]
 fn a_component_claim_over_bytes_that_are_not_a_component_answers_unavailable() {
     let core_module = wat::parse_str("(module)").unwrap();
     for (what, bytes) in [("a core module", core_module), ("garbage", b"not wasm at all".to_vec())] {
@@ -197,7 +192,6 @@ fn a_component_claim_over_bytes_that_are_not_a_component_answers_unavailable() {
 }
 
 /// A component claim whose blob is gone still indexes (declarations, resolution) and answers `Unavailable`.
-#[test]
 fn a_component_claim_with_the_blob_deleted_answers_unavailable_not_not_found() {
     for (label, store, _guard) in stores() {
         put_claiming_component(&store, "rb:gone", &sha256_hex(b"never stored"));
@@ -215,7 +209,6 @@ fn component_flag(store: &Arc<dyn Store>, route: &str) -> serde_json::Value {
     serde_json::to_value(store.deployment(route).unwrap().expect("record")).unwrap()["component"].clone()
 }
 
-#[test]
 fn deploy_code_replacement_and_rollback_record_the_component_kind() {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     let exec = build(store.clone(), StoreRole::Server);
@@ -228,7 +221,6 @@ fn deploy_code_replacement_and_rollback_record_the_component_kind() {
 }
 
 /// Every writer of a code-bearing record records the kind, whatever the route's shape.
-#[test]
 fn an_instance_path_definition_records_the_component_kind() {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     build(store.clone(), StoreRole::Server).deploy("rb/{id}:inst", &padded(5), opts()).expect("deploy");
@@ -236,7 +228,6 @@ fn an_instance_path_definition_records_the_component_kind() {
 }
 
 /// A script verb's record names the runner, a component, so a worker indexes it unread.
-#[test]
 fn a_script_verb_records_the_component_kind_of_its_runner() {
     use crate::tests::require_artifact::Artifact;
     let rel = "../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm";
@@ -258,7 +249,6 @@ fn a_script_verb_records_the_component_kind_of_its_runner() {
 /// The scan covers `deploy.rs`, where both live, with the literals' exact indentation; a writer added in
 /// another file is not caught here. It cannot go unnoticed either way: a struct literal names every field,
 /// so a new writer must decide the kind, and `false` (unknown) fails safe, as the worker then reads the blob.
-#[test]
 fn only_the_two_commit_paths_build_a_record_and_both_record_the_kind() {
     let src = include_str!("../wasm_exec/deploy.rs");
     assert_eq!(src.matches("let mut rec = DeploymentRecord {").count(), 2, "a new writer of deployment records needs the kind decided");
@@ -313,7 +303,6 @@ fn seed_tree(store: &Arc<dyn Store>, root: &[u8]) -> (String, String) {
 
 /// A composed call into one verb 50 times reads that verb's blob a constant number of times, not once per call.
 /// Two is the check at invoke plus the compile path's own load; fifty would be a per-frame read.
-#[test]
 fn a_tree_calling_one_verb_fifty_times_does_not_read_its_blob_per_frame() {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     let (root_sha, leaf_sha) = seed_tree(&store, &composing_root(50, false));
@@ -327,7 +316,6 @@ fn a_tree_calling_one_verb_fifty_times_does_not_read_its_blob_per_frame() {
 /// A composed child whose blob is gone is refused at its own frame, as a fenced child is: the root's reply
 /// carries the refusal, the root is not marked as a store fault (the parent answers the root's own outcome),
 /// and a readable child runs under the same root.
-#[test]
 fn a_composed_child_with_its_blob_gone_is_refused_and_the_root_is_not_marked() {
     use crate::registry::CodeFault;
     for (label, store, _guard) in stores() {
@@ -366,7 +354,6 @@ fn a_composed_child_with_its_blob_gone_is_refused_and_the_root_is_not_marked() {
 
 /// A record whose blob is gone keeps its paused flag and HTTP declaration in a worker's registry: the restore
 /// holds the record's declarations whether or not the code can be read.
-#[test]
 fn a_record_with_its_blob_deleted_keeps_its_paused_flag_and_http_declaration_in_a_worker() {
     for (label, store, _guard) in stores() {
         let info = build(store.clone(), StoreRole::Server).deploy("rb:hk", &padded(3), opts()).expect("deploy");
@@ -387,7 +374,6 @@ fn a_record_with_its_blob_deleted_keeps_its_paused_flag_and_http_declaration_in_
 }
 
 /// A read error answers `Busy` with the retry hint, and a missing blob does not.
-#[test]
 fn a_worker_answers_a_read_error_busy_and_marks_the_store_fault_for_the_parent() {
     use crate::registry::CodeFault;
     for (label, store, _guard) in stores() {
@@ -414,7 +400,6 @@ fn a_worker_answers_a_read_error_busy_and_marks_the_store_fault_for_the_parent()
 
 /// A real worker answers a damaged, missing or unreadable blob the way the in-process executor does, and the
 /// parent's detail and `Retry-After` are its own (the worker reports only the typed fault, never the store's text).
-#[test]
 fn a_real_worker_and_the_in_process_executor_answer_a_missing_damaged_or_unreadable_blob_alike() {
     use std::os::unix::fs::PermissionsExt;
     let Some(host) = crate::tests::delegation_stamp_tests::host_binary() else {
@@ -452,4 +437,31 @@ fn a_real_worker_and_the_in_process_executor_answer_a_missing_damaged_or_unreada
             }
         }
     }
+}
+
+#[test]
+fn worker_restore_and_legacy_component_cases() {
+    a_worker_restore_reads_no_component_bodies();
+    an_invoke_after_a_worker_restore_reads_only_the_blob_it_runs();
+    a_record_written_before_any_new_field_restores_in_a_worker_and_runs();
+    a_legacy_core_module_record_is_read_once_at_restore_and_resolves_as_not_deployed();
+    a_component_claim_over_bytes_that_are_not_a_component_answers_unavailable();
+    a_component_claim_with_the_blob_deleted_answers_unavailable_not_not_found();
+}
+
+#[test]
+fn component_kind_recording_across_commit_paths() {
+    deploy_code_replacement_and_rollback_record_the_component_kind();
+    an_instance_path_definition_records_the_component_kind();
+    a_script_verb_records_the_component_kind_of_its_runner();
+    only_the_two_commit_paths_build_a_record_and_both_record_the_kind();
+}
+
+#[test]
+fn worker_blob_caching_deletion_and_read_error_cases() {
+    a_tree_calling_one_verb_fifty_times_does_not_read_its_blob_per_frame();
+    a_composed_child_with_its_blob_gone_is_refused_and_the_root_is_not_marked();
+    a_record_with_its_blob_deleted_keeps_its_paused_flag_and_http_declaration_in_a_worker();
+    a_worker_answers_a_read_error_busy_and_marks_the_store_fault_for_the_parent();
+    a_real_worker_and_the_in_process_executor_answer_a_missing_damaged_or_unreadable_blob_alike();
 }

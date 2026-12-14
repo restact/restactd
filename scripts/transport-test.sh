@@ -186,42 +186,34 @@ cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 [ -f "$PY_RUNNER" ] || { [ "${RESTACT_REQUIRE_PY:-0}" = 1 ] && { echo "RESTACT_REQUIRE_PY=1 but the Python runner is unavailable ($PY_RUNNER)"; exit 2; }; echo "skip: Python runner not built (scripts/build-py-runner.sh)"; exit 0; }
 build_guest component demo || { echo "demo build failed"; exit 2; }
 
+# Host allowlist, CSRF/CORS and source-response headers live in the parent HTTP middleware; no worker IPC difference.
 say "In-process backend"
 start_host || exit 1
 matrix inproc
 stop_host
 
-say "Process-isolation backend"
-start_host RESTACT_ISOLATION=process || exit 1
-matrix isolation
+say "[inproc] a CORS preflight that declares a body announces the close"
+start_host RESTACT_CORS_ALLOW_ORIGIN=http://a.example || exit 1
+h="$(preflight 7)"
+case "$h" in *"connection: close"*) ok "[inproc] preflight with a 7-byte body carries Connection: close" ;; *) bad "[inproc] preflight with a body lacks Connection: close: $h" ;; esac
+h="$(preflight 0)"
+case "$h" in *"access-control-allow-origin"*) ok "[inproc] the control preflight is answered by CORS" ;; *) bad "[inproc] the control preflight was not answered by CORS: $h" ;; esac
+case "$h" in *"connection: close"*) bad "[inproc] a bodiless preflight carries Connection: close" ;; *) ok "[inproc] a bodiless preflight keeps its connection" ;; esac
+h="$(preflight 7 evil.example)"
+case "$h" in "http/1.1 403"*"connection: close"*) ok "[inproc] a forged Host with a 7-byte body is refused 403 and announces the close" ;; *) bad "[inproc] forged Host with a body: wanted 403 + Connection: close, got: $h" ;; esac
 stop_host
 
-for BE in inproc isolation; do
-  say "[$BE] a CORS preflight that declares a body announces the close"
-  if [ "$BE" = isolation ]; then start_host RESTACT_CORS_ALLOW_ORIGIN=http://a.example RESTACT_ISOLATION=process || exit 1; else start_host RESTACT_CORS_ALLOW_ORIGIN=http://a.example || exit 1; fi
-  h="$(preflight 7)"
-  case "$h" in *"connection: close"*) ok "[$BE] preflight with a 7-byte body carries Connection: close" ;; *) bad "[$BE] preflight with a body lacks Connection: close: $h" ;; esac
-  h="$(preflight 0)"
-  case "$h" in *"access-control-allow-origin"*) ok "[$BE] the control preflight is answered by CORS" ;; *) bad "[$BE] the control preflight was not answered by CORS: $h" ;; esac
-  case "$h" in *"connection: close"*) bad "[$BE] a bodiless preflight carries Connection: close" ;; *) ok "[$BE] a bodiless preflight keeps its connection" ;; esac
-  h="$(preflight 7 evil.example)"
-  case "$h" in "http/1.1 403"*"connection: close"*) ok "[$BE] a forged Host with a 7-byte body is refused 403 and announces the close" ;; *) bad "[$BE] forged Host with a body: wanted 403 + Connection: close, got: $h" ;; esac
-  stop_host
-done
+say "[inproc] /mcp (RESTACT_MCP=1)"
+start_host RESTACT_MCP=1 || exit 1
+[ "$(mcp -H 'Host: evil.example')" = 403 ] && ok "[inproc] /mcp forged Host -> 403" || bad "[inproc] /mcp forged Host not 403"
+[ "$(mcp -H 'Origin: http://evil.example')" = 403 ] && ok "[inproc] /mcp foreign Origin -> 403" || bad "[inproc] /mcp foreign Origin not 403"
+[ "$(mcp)" = 200 ] && ok "[inproc] /mcp plain initialize -> 200" || bad "[inproc] /mcp plain initialize not 200"
+stop_host
 
-for BE in inproc isolation; do
-  say "[$BE] /mcp (RESTACT_MCP=1)"
-  if [ "$BE" = isolation ]; then start_host RESTACT_MCP=1 RESTACT_ISOLATION=process || exit 1; else start_host RESTACT_MCP=1 || exit 1; fi
-  [ "$(mcp -H 'Host: evil.example')" = 403 ] && ok "[$BE] /mcp forged Host -> 403" || bad "[$BE] /mcp forged Host not 403"
-  [ "$(mcp -H 'Origin: http://evil.example')" = 403 ] && ok "[$BE] /mcp foreign Origin -> 403" || bad "[$BE] /mcp foreign Origin not 403"
-  [ "$(mcp)" = 200 ] && ok "[$BE] /mcp plain initialize -> 200" || bad "[$BE] /mcp plain initialize not 200"
-  stop_host
-
-  say "[$BE] trusted identity header (the #215(b) cookie-session-proxy exploit)"
-  if [ "$BE" = isolation ]; then start_host RESTACT_TRUSTED_IDENTITY_HEADER=X-User RESTACT_ISOLATION=process || exit 1; else start_host RESTACT_TRUSTED_IDENTITY_HEADER=X-User || exit 1; fi
-  csrf_matrix "$BE+X-User" -H 'X-User: alice'
-  stop_host
-done
+say "[inproc] trusted identity header (the #215(b) cookie-session-proxy exploit)"
+start_host RESTACT_TRUSTED_IDENTITY_HEADER=X-User || exit 1
+csrf_matrix "inproc+X-User" -H 'X-User: alice'
+stop_host
 
 # ---- boot cells ---------------------------------------------------------------------------------
 boot_fail() {  # $1 desc, $2 stderr needle, env assignments...

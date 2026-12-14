@@ -104,6 +104,7 @@ say "Building host + guests"
 # rebuild here would replace the instrumented binary. The example/runner builds below are
 # left intact so the JS/Python checks still run.
 . ./scripts/lib/test-host.sh   # cwd is the repo root here (cd above)
+test_host_seed_default
 . ./scripts/lib/run-dir.sh
 if [ -z "${RESTACT_SKIP_BUILD:-}" ]; then
   cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }

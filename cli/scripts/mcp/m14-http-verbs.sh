@@ -258,7 +258,7 @@ stop_stub() {
   wait "$STUB_PID" 2>/dev/null
   STUB_PID=
 }
-trap 'mcp_stop; stop_host; stop_stub' EXIT
+trap 'mcp_stop; force_stop_host; stop_stub' EXIT
 
 run_provenance_round() {
   say "M14 - provenance: only the verb's own error says 'the verb answered'"

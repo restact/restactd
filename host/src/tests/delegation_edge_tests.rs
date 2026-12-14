@@ -259,7 +259,6 @@ fn forge(sub: &str, actor: &str, grant: &str) -> String {
 /// SUBJECT. Alice's owner-only object reads 200 for the delegated token (GET and
 /// HEAD), and bob's own bearer cannot read it. Kills: no recognition (401), a
 /// principal built as the actor, a principal without the subject.
-#[tokio::test(flavor = "multi_thread")]
 async fn d4_a_delegated_token_acts_as_the_subject() {
     for b in backends() {
         let n = b.name;
@@ -279,7 +278,6 @@ async fn d4_a_delegated_token_acts_as_the_subject() {
 /// M5: the same, for a CLIENT actor (D8): the token's `act.sub` is the client id,
 /// which `GrantRecord::actor_id` must match. Kills: a client-actor id that never
 /// matches (every client-actor delegated token 401).
-#[tokio::test(flavor = "multi_thread")]
 async fn d4_a_client_actor_delegated_token_acts_as_the_subject() {
     let _g = crate::tests::grants_exchange_tests::client_lock().await;
     for b in backends() {
@@ -300,7 +298,6 @@ async fn d4_a_client_actor_delegated_token_acts_as_the_subject() {
 /// DELEG-REVOKE: an unexpired token is `401` on its NEXT request after `DELETE`
 /// of the grant. No cache (reference `revocationLatencySeconds` = 0). Kills: a
 /// token trusted without a grant lookup; a cached live state.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_revoke_makes_the_next_request_401() {
     for b in backends() {
         let n = b.name;
@@ -322,7 +319,6 @@ async fn deleg_revoke_makes_the_next_request_401() {
 
 /// DELEG-EXPIRE: an unexpired token (900 s) is `401` once its GRANT has expired.
 /// Kills: a check of the token's own `exp` only.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_expire_makes_the_next_request_401() {
     for b in backends() {
         let n = b.name;
@@ -339,10 +335,17 @@ async fn deleg_expire_makes_the_next_request_401() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn scenario_group_01_d4_a_delegated_token() {
+    d4_a_delegated_token_acts_as_the_subject().await;
+    d4_a_client_actor_delegated_token_acts_as_the_subject().await;
+    deleg_revoke_makes_the_next_request_401().await;
+    deleg_expire_makes_the_next_request_401().await;
+}
+
 /// D4 step 2: a grant with NO recorded exchange is not
 /// live for authentication. A signed token naming it gets `401`, whatever else
 /// matches (subject, actor, id, `exp`). Kills: removing the `exchanged_at` check.
-#[tokio::test(flavor = "multi_thread")]
 async fn d4_a_grant_with_no_recorded_exchange_is_401() {
     for b in backends() {
         let n = b.name;
@@ -369,7 +372,6 @@ async fn d4_a_grant_with_no_recorded_exchange_is_401() {
 /// request: the real, previously good token is `401`. Kills: a check that trusts
 /// an earlier exchange (or a cached copy), "removing D4's refusal fails a restore
 /// test".
-#[tokio::test(flavor = "multi_thread")]
 async fn d4_restore_without_the_exchange_refuses_a_previously_good_token() {
     for b in backends() {
         let n = b.name;
@@ -396,7 +398,6 @@ async fn d4_restore_without_the_exchange_refuses_a_previously_good_token() {
 /// no `act` / no `grant` / a non-object `act`, and a delegated-looking token signed
 /// with another key. A delegated `aud` must NEVER fall through to an ordinary
 /// bearer for `sub`. Kills: each comparison dropped; any fall-through.
-#[tokio::test(flavor = "multi_thread")]
 async fn d4_each_mismatch_and_malformed_shape_is_401() {
     for b in backends() {
         let n = b.name;
@@ -448,7 +449,6 @@ async fn d4_each_mismatch_and_malformed_shape_is_401() {
 /// issue through D3 (no `aud` of `restact-delegated`) is IGNORED: the token is an
 /// ordinary bearer for `sub`, carries no bound, and the claims are not matchable.
 /// Kills: recognition by `act` rather than by `aud`.
-#[tokio::test(flavor = "multi_thread")]
 async fn d4_an_act_claim_on_any_other_credential_is_ignored() {
     for b in backends() {
         let n = b.name;
@@ -473,6 +473,14 @@ async fn d4_an_act_claim_on_any_other_credential_is_ignored() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn scenario_group_02_d4_a_grant_with() {
+    d4_a_grant_with_no_recorded_exchange_is_401().await;
+    d4_restore_without_the_exchange_refuses_a_previously_good_token().await;
+    d4_each_mismatch_and_malformed_shape_is_401().await;
+    d4_an_act_claim_on_any_other_credential_is_ignored().await;
+}
+
 // =========================================================================
 // D5 - the ceiling, the snapshot, the actor adds nothing
 // =========================================================================
@@ -485,7 +493,6 @@ async fn d4_an_act_claim_on_any_other_credential_is_ignored() {
 /// grant to the groups principal, the same object is refused: the actor's groups
 /// never join the snapshot. Kills: a principal built as the actor, one that unions
 /// actor attributes, one that skips the policy check.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_ceiling_the_actor_adds_nothing() {
     for b in backends() {
         let n = b.name;
@@ -519,7 +526,6 @@ async fn deleg_ceiling_the_actor_adds_nothing() {
 /// and refused for bob's own bearer. Matchers on the envelope (`claim:grant=<id>`,
 /// `claim:aud=restact-delegated`) match nothing. Kills: a principal with empty
 /// attributes; one read from the token's claims; matchable envelope claims.
-#[tokio::test(flavor = "multi_thread")]
 async fn d4_the_principal_comes_from_the_snapshot_and_envelope_claims_are_not_matchable() {
     for b in backends() {
         let n = b.name;
@@ -554,7 +560,6 @@ async fn d4_the_principal_comes_from_the_snapshot_and_envelope_claims_are_not_ma
 /// token's next PUT succeeds, and after `PATCH read_only:true` it is refused again
 /// (the flag is read per request). Kills: the data-plane guard (any method), the
 /// guard running after policy/existence, a flag cached in the token.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_readonly_data_plane() {
     for b in backends() {
         let n = b.name;
@@ -608,7 +613,6 @@ async fn deleg_readonly_data_plane() {
 /// the subject cannot write is refused by ordinary policy (not `delegation-bound`),
 /// and one the subject can write succeeds. Kills: a bound that is also an
 /// allow-widening (a write grant bypassing policy).
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_write_grant_is_still_under_the_ceiling() {
     for b in backends() {
         let n = b.name;
@@ -628,6 +632,14 @@ async fn deleg_write_grant_is_still_under_the_ceiling() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn scenario_group_03_deleg_ceiling_the_actor() {
+    deleg_ceiling_the_actor_adds_nothing().await;
+    d4_the_principal_comes_from_the_snapshot_and_envelope_claims_are_not_matchable().await;
+    deleg_readonly_data_plane().await;
+    deleg_write_grant_is_still_under_the_ceiling().await;
+}
+
 /// The verb arm (`server/dispatch.rs`, `deny_unscoped` site): under a read-only grant a
 /// function `GET` is served; an ACTION invocation and every `:verb/<property>`
 /// write (code, policy, props, rollback) is `403` `delegation-bound`, even
@@ -635,7 +647,6 @@ async fn deleg_write_grant_is_still_under_the_ceiling() {
 /// by `anonymous`, so alice's own write would be a plain `forbidden`: the code
 /// proves the bound came first). Under a WRITE grant the action runs. Kills: the
 /// verb-arm guard; a guard that refuses function GETs; a guard that ignores the flag.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_readonly_verb_arm() {
     for b in backends() {
         let n = b.name;
@@ -674,7 +685,6 @@ async fn deleg_readonly_verb_arm() {
 /// write grant answers the ordinary `404`. Three sites, so three requests: kills
 /// each guard separately (a list or poll that wrongly refuses; a cancel that
 /// doesn't).
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_operations_reads_allowed_cancel_is_a_change() {
     for b in backends() {
         let n = b.name;
@@ -705,7 +715,6 @@ async fn deleg_operations_reads_allowed_cancel_is_a_change() {
 /// write grant is NOT refused with the delegation code (PX-5: starting a schedule
 /// under a write grant is not refused by the host; the ordinary validation answers).
 /// One request per guard: create schedule / create subscription / delete (item).
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_registrations_list_allowed_create_and_delete_are_changes() {
     for b in backends() {
         let n = b.name;
@@ -741,7 +750,6 @@ async fn deleg_registrations_list_allowed_create_and_delete_are_changes() {
 /// write) lists the SUBJECT's readable objects, and the host does not refuse it
 /// (pinned: the sub-token refusal does not extend). Kills: a blanket
 /// `deny_unscoped`-style refusal copied onto the listing site.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_the_object_listing_is_a_read() {
     for b in backends() {
         let n = b.name;
@@ -759,6 +767,14 @@ async fn deleg_the_object_listing_is_a_read() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn scenario_group_04_deleg_readonly_verb_arm() {
+    deleg_readonly_verb_arm().await;
+    deleg_operations_reads_allowed_cancel_is_a_change().await;
+    deleg_registrations_list_allowed_create_and_delete_are_changes().await;
+    deleg_the_object_listing_is_a_read().await;
+}
+
 // =========================================================================
 // D7 - refused surfaces (each: 403 delegation-bound, for a read-only AND a write grant)
 // =========================================================================
@@ -768,7 +784,6 @@ async fn deleg_the_object_listing_is_a_read() {
 /// SSE refusal stops it: `403` `delegation-bound` under both kinds of grant, and no
 /// stream is opened. Control: the subject's own bearer opens the stream (`200`).
 /// Kills: the SSE guard. (Reads status only: an open stream never ends.)
-#[tokio::test(flavor = "multi_thread")]
 async fn d7_sse_subscribe_is_refused() {
     for b in backends() {
         let n = b.name;
@@ -824,7 +839,6 @@ async fn d7_sse_subscribe_is_refused() {
 /// The remote MCP facet admits a delegated token (ADR-0188). `list_verbs` under a
 /// read-only or a write grant is a normal result, equal to the subject's own bearer's:
 /// a delegated token sees the subject's view. Kills: a facet that refuses the surface.
-#[tokio::test(flavor = "multi_thread")]
 async fn d7_mcp_facet_admits_a_delegated_token_with_the_subjects_view() {
     for b in backends() {
         let n = b.name;
@@ -884,7 +898,6 @@ fn structured(r: &Resp) -> &Value {
 /// A read-only delegated token reads through the facet as it does over HTTP (ADR-0188 D2, D4,
 /// D5, D6): `get_object`, `list_objects` and a function through `invoke_verb` are admitted
 /// and answer what the HTTP read answers. Kills: a facet that still refuses the surface.
-#[tokio::test(flavor = "multi_thread")]
 async fn mcp_facet_read_only_token_reads_as_http_does() {
     for b in backends() {
         let n = b.name;
@@ -929,7 +942,6 @@ async fn mcp_facet_read_only_token_reads_as_http_does() {
 /// principal answers `delegation-bound` too, not `forbidden`, because the check precedes the
 /// policy; an undeployed route answers the 404 the subject's own token gets, before the grant is
 /// looked at. Kills: a facet that skips `deny_change`, or runs it after policy or resolution.
-#[tokio::test(flavor = "multi_thread")]
 async fn mcp_facet_read_only_token_cannot_invoke_an_action() {
     for b in backends() {
         let n = b.name;
@@ -967,11 +979,18 @@ async fn mcp_facet_read_only_token_cannot_invoke_an_action() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn scenario_group_05_d7_sse_subscribe_is() {
+    d7_sse_subscribe_is_refused().await;
+    d7_mcp_facet_admits_a_delegated_token_with_the_subjects_view().await;
+    mcp_facet_read_only_token_reads_as_http_does().await;
+    mcp_facet_read_only_token_cannot_invoke_an_action().await;
+}
+
 /// Every facet tool is classified as a read or an invocation (ADR-0188 D9). The names come from
 /// the real `tools/list`, so a new tool fails here until it is classified in this table, and a
 /// read-only delegated token is then held to the class: a read is admitted, an invocation of an
 /// action is refused `delegation-bound`.
-#[tokio::test(flavor = "multi_thread")]
 async fn mcp_facet_every_tool_is_classified_for_a_read_only_token() {
     enum Class {
         Read(Value),
@@ -1017,7 +1036,6 @@ async fn mcp_facet_every_tool_is_classified_for_a_read_only_token() {
 
 /// A sub-token stays refused `forbidden` at the facet on a delegation-recognising router, for
 /// all four tools (ADR-0188 D1: only the delegated-aud refusal is lifted).
-#[tokio::test(flavor = "multi_thread")]
 async fn mcp_facet_sub_token_stays_refused_with_delegation_live() {
     let b = &backends()[0];
     let st = build(b.store.clone(), Cfg { mcp: true, ..Cfg::default() });
@@ -1044,7 +1062,6 @@ async fn mcp_facet_sub_token_stays_refused_with_delegation_live() {
 /// token is an ordinary authentication failure (`unauthorized`), never D7's
 /// `delegation-bound`: that router knows no delegated tokens. Kills: a facet that
 /// recognises delegation whatever its router does.
-#[tokio::test(flavor = "multi_thread")]
 async fn m8_mcp_facet_follows_its_routers_recognition() {
     for b in backends() {
         let n = b.name;
@@ -1072,10 +1089,16 @@ async fn m8_mcp_facet_follows_its_routers_recognition() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn scenario_group_06_mcp_facet_every_tool() {
+    mcp_facet_every_tool_is_classified_for_a_read_only_token().await;
+    mcp_facet_sub_token_stays_refused_with_delegation_live().await;
+    m8_mcp_facet_follows_its_routers_recognition().await;
+}
+
 /// Embedder custom routes (`custom_routes.rs`). The handler never runs under a delegated
 /// token (read-only or write grant): `403` `delegation-bound`. Control: the subject's
 /// own bearer reaches it. Kills: the custom-route guard.
-#[tokio::test(flavor = "multi_thread")]
 async fn d7_embedder_custom_routes_are_refused() {
     for b in backends() {
         let n = b.name;
@@ -1126,7 +1149,6 @@ async fn d7_embedder_custom_routes_are_refused() {
 /// `/admin/reset` (admin.rs:65). Admitted-by-policy (`public`) for any caller, so
 /// only the delegation refusal stops a delegated token: `403` `delegation-bound`,
 /// and NOTHING is wiped (the grant is still stored). Kills: the admin-reset guard.
-#[tokio::test(flavor = "multi_thread")]
 async fn d7_admin_reset_is_refused() {
     // The control wipes the store, which on PostgreSQL is database-wide: hold the
     // backend exclusively so it cannot erase another test's grants mid-flight.
@@ -1150,7 +1172,6 @@ async fn d7_admin_reset_is_refused() {
 /// for any caller, so only the delegation refusal stops a delegated token: `403`
 /// `delegation-bound`, before the body is even parsed (an empty body is also
 /// refused as `delegation-bound`, not `400`). Kills: the admin-reown guard.
-#[tokio::test(flavor = "multi_thread")]
 async fn d7_admin_reown_is_refused() {
     for b in backends() {
         let n = b.name;
@@ -1167,9 +1188,15 @@ async fn d7_admin_reown_is_refused() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn scenario_group_07_d7_embedder_custom_routes() {
+    d7_embedder_custom_routes_are_refused().await;
+    d7_admin_reset_is_refused().await;
+    d7_admin_reown_is_refused().await;
+}
+
 /// `/admin/checkpoint` (checkpoint.rs:201). As above, with its own policy. Kills:
 /// the admin-checkpoint guard.
-#[tokio::test(flavor = "multi_thread")]
 async fn d7_admin_checkpoint_is_refused() {
     for b in backends() {
         let n = b.name;
@@ -1203,7 +1230,6 @@ async fn d7_admin_checkpoint_is_refused() {
 /// read-only or write grant. Nothing changes (the grant it holds stays). One
 /// request per handler, so each handler's guard is killed separately. Kills: the
 /// grants handlers' D7 refusal; sub_tokens.rs:240's.
-#[tokio::test(flavor = "multi_thread")]
 async fn d7_a_delegated_token_cannot_reach_the_grants_api_or_mint() {
     for b in backends() {
         let n = b.name;
@@ -1239,7 +1265,6 @@ async fn d7_a_delegated_token_cannot_reach_the_grants_api_or_mint() {
 /// the reference with metadata and no value is allowed (`204`). Control: the
 /// subject's own bearer writes the value (`204`) and the backend is hit once.
 /// Kills: the D13 guard; a guard that refuses every mount-path write.
-#[tokio::test(flavor = "multi_thread")]
 async fn d13_a_delegated_value_put_is_refused_but_the_reference_may_be_created() {
     for b in backends() {
         let n = b.name;
@@ -1271,6 +1296,13 @@ async fn d13_a_delegated_value_put_is_refused_but_the_reference_may_be_created()
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn scenario_group_08_d7_admin_checkpoint_is() {
+    d7_admin_checkpoint_is_refused().await;
+    d7_a_delegated_token_cannot_reach_the_grants_api_or_mint().await;
+    d13_a_delegated_value_put_is_refused_but_the_reference_may_be_created().await;
+}
+
 // =========================================================================
 // D7 - native verbs: NativeCtx::header withholds Authorization
 // =========================================================================
@@ -1280,7 +1312,6 @@ async fn d13_a_delegated_value_put_is_refused_but_the_reference_may_be_created()
 /// is (control: the harness does deliver the header), under a delegated token
 /// (read-only or write grant) it is NOT, in any letter case. Kills: the header
 /// filter; a filter that withholds it for everyone.
-#[tokio::test(flavor = "multi_thread")]
 async fn d7_native_header_withholds_authorization_under_delegation() {
     for b in backends() {
         let n = b.name;
@@ -1339,7 +1370,6 @@ fn trusted_state(store: &Arc<dyn Store>) -> Arc<AppState> {
 /// header is served; and the same header with an ORDINARY bearer behaves as today
 /// (the header's identity is the principal). Kills: the refusal in
 /// `authenticate_request_inner` (the header branch winning silently).
-#[tokio::test(flavor = "multi_thread")]
 async fn d4_trusted_header_with_a_delegated_bearer_is_401() {
     for b in backends() {
         let n = b.name;
@@ -1388,7 +1418,6 @@ fn d4_principal_carries_no_delegation_field() {
 /// or the verb name is looked at. A write grant is not refused with the code (the
 /// ordinary validation answers). Added later: the original list had no
 /// test for this one site.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_readonly_deployment_is_a_change() {
     for b in backends() {
         let n = b.name;
@@ -1403,4 +1432,11 @@ async fn deleg_readonly_deployment_is_a_change() {
         let r = call(&st, "POST", &uri, Some(&dw), Some(json!({}))).await;
         assert_ne!(code(&r), "delegation-bound", "[{n}] deploy, write grant: {}", r.text);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scenario_group_09_d7_native_header_withholds() {
+    d7_native_header_withholds_authorization_under_delegation().await;
+    d4_trusted_header_with_a_delegated_bearer_is_401().await;
+    deleg_readonly_deployment_is_a_change().await;
 }

@@ -87,13 +87,11 @@ fn assert_verdict(doc: &[u8], what: &str, refused: Option<(usize, &str)>) {
 
 // ---- unit: the value ceiling ---------------------------------------------------------------------
 
-#[test]
 fn json_ceiling_values_at_the_ceiling_pass_and_one_over_is_refused() {
     assert_verdict(&zeros(MAX_JSON_VALUES), "values at the ceiling", None);
     assert_verdict(&zeros(MAX_JSON_VALUES + 1), "values one over", Some((MAX_JSON_VALUES, "values")));
 }
 
-#[test]
 fn json_ceiling_an_empty_object_counts_as_a_value_but_not_as_an_object() {
     // 70000 empty objects are more than the object ceiling and far under the value ceiling: they pass.
     assert_verdict(repeated("{}", 70_000).as_bytes(), "empty objects are not counted objects", None);
@@ -102,7 +100,6 @@ fn json_ceiling_an_empty_object_counts_as_a_value_but_not_as_an_object() {
     assert_verdict(repeated("{}", MAX_JSON_VALUES).as_bytes(), "empty objects one over the value ceiling", Some((MAX_JSON_VALUES, "values")));
 }
 
-#[test]
 fn json_ceiling_scalars_arrays_and_nested_arrays_all_count() {
     // Strings and nested empty arrays count the same as numbers.
     let strings = repeated("\"s\"", MAX_JSON_VALUES);
@@ -113,13 +110,11 @@ fn json_ceiling_scalars_arrays_and_nested_arrays_all_count() {
 
 // ---- unit: the object ceiling ----------------------------------------------------------------------
 
-#[test]
 fn json_ceiling_non_empty_objects_at_the_ceiling_pass_and_one_over_is_refused() {
     assert_verdict(&objects(MAX_JSON_OBJECTS), "objects at the ceiling", None);
     assert_verdict(&objects(MAX_JSON_OBJECTS + 1), "objects one over", Some((MAX_JSON_OBJECTS, "non-empty objects")));
 }
 
-#[test]
 fn json_ceiling_objects_are_counted_at_every_depth() {
     // Half at the top level of an array, half inside members of one wrapping object.
     let half = repeated(r#"{"a":0}"#, MAX_JSON_OBJECTS / 2 + 1);
@@ -135,14 +130,12 @@ fn json_ceiling_objects_are_counted_at_every_depth() {
 
 // ---- unit: documents that are legitimate at the largest storable size -----------------------------------------------------------
 
-#[test]
 fn json_ceiling_a_one_mib_flat_array_of_numbers_is_admitted() {
     let doc = zeros(MAX_OBJECT_BYTES / 2);
     assert!(doc.len() <= MAX_OBJECT_BYTES);
     assert_verdict(&doc, "1 MiB of zeros", None);
 }
 
-#[test]
 fn json_ceiling_a_one_mib_array_of_realistic_records_is_admitted() {
     let rec = r#"{"id":12345,"name":"abcdefgh","tags":["x","y"],"ok":true}"#;
     let n = MAX_OBJECT_BYTES / (rec.len() + 1);
@@ -151,7 +144,6 @@ fn json_ceiling_a_one_mib_array_of_realistic_records_is_admitted() {
     assert_verdict(doc.as_bytes(), "1 MiB of records", None);
 }
 
-#[test]
 fn json_ceiling_still_names_a_repeated_member_first_in_a_small_document() {
     let e = repeat_detail(br#"{"a":1,"a":2}"#).expect("repeat flagged");
     assert!(e.contains("duplicate"), "{e}");
@@ -160,7 +152,6 @@ fn json_ceiling_still_names_a_repeated_member_first_in_a_small_document() {
 
 // ---- unit: the value form (verb tier) ------------------------------------------------------------------
 
-#[test]
 fn json_ceiling_value_in_refuses_a_json_value_over_the_ceiling() {
     use crate::wasm_exec::rest_act::plugin::object::PropertyValue::Json;
     use crate::wasm_exec::value_in;
@@ -184,7 +175,6 @@ fn attrs_of(parts: &[(&str, usize)]) -> crate::store::Attrs {
 
 /// An embedder's `object_put` reaches no body parse, so the merged-object check is what bounds it: each
 /// property is under the ceiling, the properties together are not.
-#[tokio::test(flavor = "multi_thread")]
 async fn json_ceiling_the_write_core_counts_all_property_values_together() {
     use crate::tests::nul_refusal_tests::{principal, Fx};
     for b in backends() {
@@ -255,7 +245,6 @@ fn member(name: &str, n: usize) -> Vec<u8> {
     b
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn json_ceiling_data_plane_put_over_the_ceiling_is_400_and_stores_nothing() {
     for b in backends() {
         let n = b.name;
@@ -279,7 +268,6 @@ async fn json_ceiling_data_plane_put_over_the_ceiling_is_400_and_stores_nothing(
 }
 
 /// A stored object's own body is a document the parsers admit: what the write core accepts reads back and writes back.
-#[tokio::test(flavor = "multi_thread")]
 async fn json_ceiling_a_stored_object_at_the_ceiling_reads_back_and_writes_back() {
     for b in backends() {
         let n = b.name;
@@ -295,7 +283,6 @@ async fn json_ceiling_a_stored_object_at_the_ceiling_reads_back_and_writes_back(
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn json_ceiling_data_plane_writes_cannot_merge_past_the_ceiling() {
     for b in backends() {
         let n = b.name;
@@ -312,7 +299,6 @@ async fn json_ceiling_data_plane_writes_cannot_merge_past_the_ceiling() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn json_ceiling_native_verb_writes_over_the_ceiling_are_refused_and_store_nothing() {
     use crate::tests::nul_refusal_tests::Fx;
     for b in backends() {
@@ -344,4 +330,26 @@ async fn json_ceiling_native_verb_writes_over_the_ceiling_are_refused_and_store_
             assert!(f.attrs(&this).get("okb").is_some(), "[{n}] control value stays stored");
         }
     }
+}
+
+#[test]
+fn json_ceiling_unit_counting_and_validation_cases() {
+    json_ceiling_values_at_the_ceiling_pass_and_one_over_is_refused();
+    json_ceiling_an_empty_object_counts_as_a_value_but_not_as_an_object();
+    json_ceiling_scalars_arrays_and_nested_arrays_all_count();
+    json_ceiling_non_empty_objects_at_the_ceiling_pass_and_one_over_is_refused();
+    json_ceiling_objects_are_counted_at_every_depth();
+    json_ceiling_a_one_mib_flat_array_of_numbers_is_admitted();
+    json_ceiling_a_one_mib_array_of_realistic_records_is_admitted();
+    json_ceiling_still_names_a_repeated_member_first_in_a_small_document();
+    json_ceiling_value_in_refuses_a_json_value_over_the_ceiling();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn json_ceiling_write_core_data_plane_and_native_cases() {
+    json_ceiling_the_write_core_counts_all_property_values_together().await;
+    json_ceiling_data_plane_put_over_the_ceiling_is_400_and_stores_nothing().await;
+    json_ceiling_a_stored_object_at_the_ceiling_reads_back_and_writes_back().await;
+    json_ceiling_data_plane_writes_cannot_merge_past_the_ceiling().await;
+    json_ceiling_native_verb_writes_over_the_ceiling_are_refused_and_store_nothing().await;
 }

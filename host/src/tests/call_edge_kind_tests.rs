@@ -133,7 +133,6 @@ fn edge(verb: &str, kind: &str) -> (String, String) {
 
 // ---- A. the `calls` parse -------------------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn an_encoded_comma_is_one_entry_and_a_raw_comma_splits() {
     for be in backends() {
         let st = open(be.store.clone(), None);
@@ -147,7 +146,6 @@ async fn an_encoded_comma_is_one_entry_and_a_raw_comma_splits() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn two_raw_entries_are_two_edges() {
     // guard
     for be in backends() {
@@ -161,7 +159,6 @@ async fn two_raw_entries_are_two_edges() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn the_slash_colon_spelling_is_recorded_canonical_and_deduplicated() {
     for be in backends() {
         let st = open(be.store.clone(), None);
@@ -177,7 +174,6 @@ async fn the_slash_colon_spelling_is_recorded_canonical_and_deduplicated() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn an_empty_calls_value_declares_none() {
     for be in backends() {
         let st = open(be.store.clone(), None);
@@ -193,6 +189,13 @@ async fn an_empty_calls_value_declares_none() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn scenario_group_01_an_encoded_comma_is() {
+    an_encoded_comma_is_one_entry_and_a_raw_comma_splits().await;
+    two_raw_entries_are_two_edges().await;
+    the_slash_colon_spelling_is_recorded_canonical_and_deduplicated().await;
+    an_empty_calls_value_declares_none().await;
+}
+
 async fn an_entry_that_is_not_utf8_is_400_invalid_input() {
     let st = open(Arc::new(crate::store::MemStore::new()), None);
     let tok = token("alice");
@@ -203,7 +206,6 @@ async fn an_entry_that_is_not_utf8_is_400_invalid_input() {
     assert!(st.store.deployments().expect("deployments").iter().all(|d| d.route != format!("{ns}:a")), "nothing was deployed");
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn the_bounds_apply_to_decoded_entries() {
     let st = open(Arc::new(crate::store::MemStore::new()), None);
     let tok = token("alice");
@@ -226,7 +228,6 @@ async fn the_bounds_apply_to_decoded_entries() {
     assert_eq!(allowed(&st, &route), strs(&[&format!("{ns}{}:v", "A".repeat(400))]));
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_function_declaring_a_pattern_is_still_invalid_call_graph_and_a_placeholder_entry_is_kept() {
     // guard
     let st = open(Arc::new(crate::store::MemStore::new()), None);
@@ -243,7 +244,6 @@ async fn a_function_declaring_a_pattern_is_still_invalid_call_graph_and_a_placeh
 
 /// A pattern in the alias spelling `*/:x` is the pattern `*:x`: a function declaring it is refused, and an
 /// action records and keeps it as `*:x`.
-#[tokio::test(flavor = "multi_thread")]
 async fn a_pattern_in_the_alias_spelling_is_the_pattern() {
     let st = open(Arc::new(crate::store::MemStore::new()), None);
     let tok = token("alice");
@@ -258,9 +258,16 @@ async fn a_pattern_in_the_alias_spelling_is_the_pattern() {
     assert_eq!(action_calls(&st, &route), strs(&["*:x"]));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn scenario_group_02_an_entry_that_is() {
+    an_entry_that_is_not_utf8_is_400_invalid_input().await;
+    the_bounds_apply_to_decoded_entries().await;
+    a_function_declaring_a_pattern_is_still_invalid_call_graph_and_a_placeholder_entry_is_kept().await;
+    a_pattern_in_the_alias_spelling_is_the_pattern().await;
+}
+
 // ---- B. recording -----------------------------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_function_records_no_action_edge_and_an_action_records_the_edges_that_are_not_functions() {
     for be in backends() {
         let st = open(be.store.clone(), None);
@@ -292,7 +299,6 @@ async fn flip(st: &Arc<AppState>, tok: &str, target: &str, kind: &str) {
     assert_eq!(r.status, StatusCode::CREATED, "flip {target} to {kind}: {}", r.text);
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_policy_or_properties_write_keeps_the_kinds_and_a_code_write_records_them_again() {
     for be in backends() {
         let st = open(be.store.clone(), None);
@@ -329,7 +335,6 @@ async fn a_policy_or_properties_write_keeps_the_kinds_and_a_code_write_records_t
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_rollback_records_the_kinds_again() {
     for be in backends() {
         let st = open(be.store.clone(), None);
@@ -361,7 +366,6 @@ fn plant(store: &Arc<dyn Store>, route: &str, edit: impl FnOnce(&mut serde_json:
     open(store.clone(), None)
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_record_without_recorded_kinds_reads_as_all_function_calls() {
     for be in backends() {
         let st = open(be.store.clone(), None);
@@ -379,6 +383,13 @@ async fn a_record_without_recorded_kinds_reads_as_all_function_calls() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn scenario_group_03_a_function_records_no() {
+    a_function_records_no_action_edge_and_an_action_records_the_edges_that_are_not_functions().await;
+    a_policy_or_properties_write_keeps_the_kinds_and_a_code_write_records_them_again().await;
+    a_rollback_records_the_kinds_again().await;
+    a_record_without_recorded_kinds_reads_as_all_function_calls().await;
+}
+
 async fn a_recorded_name_that_is_not_declared_is_ignored_and_a_function_record_loads_empty() {
     for be in backends() {
         let st = open(be.store.clone(), None);
@@ -405,7 +416,6 @@ async fn a_recorded_name_that_is_not_declared_is_ignored_and_a_function_record_l
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_native_verbs_edges_follow_its_own_kind_not_the_registry() {
     use crate::wasm_exec::{NativeHandler, NativeVerbSpec, VerbKind, WasmtimeExecutor};
     let store: Arc<dyn Store> = Arc::new(crate::store::MemStore::new());
@@ -437,7 +447,6 @@ async fn a_native_verbs_edges_follow_its_own_kind_not_the_registry() {
 
 // ---- D. discovery shows the recorded kind -----------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn call_graph_keeps_the_recorded_kind_across_a_flip_until_the_caller_is_written_again() {
     for be in backends() {
         let st = open(be.store.clone(), None);
@@ -461,6 +470,12 @@ async fn call_graph_keeps_the_recorded_kind_across_a_flip_until_the_caller_is_wr
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn scenario_group_04_a_recorded_name_that() {
+    a_recorded_name_that_is_not_declared_is_ignored_and_a_function_record_loads_empty().await;
+    a_native_verbs_edges_follow_its_own_kind_not_the_registry().await;
+    call_graph_keeps_the_recorded_kind_across_a_flip_until_the_caller_is_written_again().await;
+}
+
 async fn a_recorded_action_edge_stays_an_action_when_the_target_becomes_a_function() {
     for be in backends() {
         let st = open(be.store.clone(), None);
@@ -542,7 +557,6 @@ async fn stale(be: &'static str, store: Arc<dyn Store>, js: &str, calls: impl Fn
     rig
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_function_edge_whose_target_became_an_action_is_refused_and_the_target_does_not_run() {
     let Some(js) = runner() else { return };
     for be in backends() {
@@ -557,7 +571,6 @@ async fn a_function_edge_whose_target_became_an_action_is_refused_and_the_target
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_code_write_to_the_caller_records_the_edge_again_and_a_policy_write_does_not() {
     let Some(js) = runner() else { return };
     for be in backends() {
@@ -574,6 +587,12 @@ async fn a_code_write_to_the_caller_records_the_edge_again_and_a_policy_write_do
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn scenario_group_05_a_recorded_action_edge() {
+    a_recorded_action_edge_stays_an_action_when_the_target_becomes_a_function().await;
+    a_function_edge_whose_target_became_an_action_is_refused_and_the_target_does_not_run().await;
+    a_code_write_to_the_caller_records_the_edge_again_and_a_policy_write_does_not().await;
+}
+
 async fn a_rollback_of_the_caller_records_the_edge_again() {
     let Some(js) = runner() else { return };
     for be in backends() {
@@ -589,7 +608,6 @@ async fn a_rollback_of_the_caller_records_the_edge_again() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn an_exact_edge_beats_a_pattern_that_also_matches() {
     let Some(js) = runner() else { return };
     for be in backends() {
@@ -599,7 +617,6 @@ async fn an_exact_edge_beats_a_pattern_that_also_matches() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_pattern_only_edge_reaches_an_action() {
     // guard: the pattern admits actions and the exact-edge rule does not touch it.
     let Some(js) = runner() else { return };
@@ -611,6 +628,12 @@ async fn a_pattern_only_edge_reaches_an_action() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn scenario_group_06_a_rollback_of_the() {
+    a_rollback_of_the_caller_records_the_edge_again().await;
+    an_exact_edge_beats_a_pattern_that_also_matches().await;
+    a_pattern_only_edge_reaches_an_action().await;
+}
+
 async fn an_action_edge_whose_target_became_a_function_is_allowed() {
     let Some(js) = runner() else { return };
     for be in backends() {
@@ -627,7 +650,6 @@ async fn an_action_edge_whose_target_became_a_function_is_allowed() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_record_without_recorded_kinds_refuses_a_call_to_an_action() {
     let Some(js) = runner() else { return };
     for be in backends() {
@@ -646,7 +668,6 @@ async fn a_record_without_recorded_kinds_refuses_a_call_to_an_action() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_reown_keeps_the_recorded_kinds() {
     for be in backends() {
         let st = open(be.store.clone(), None);
@@ -666,6 +687,12 @@ async fn a_reown_keeps_the_recorded_kinds() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn scenario_group_07_an_action_edge_whose() {
+    an_action_edge_whose_target_became_a_function_is_allowed().await;
+    a_record_without_recorded_kinds_refuses_a_call_to_an_action().await;
+    a_reown_keeps_the_recorded_kinds().await;
+}
+
 async fn an_accessors_composed_call_over_a_stale_edge_is_refused_and_bare_path_dispatch_is_not() {
     let Some(js) = runner() else { return };
     for be in backends() {
@@ -695,7 +722,6 @@ async fn an_accessors_composed_call_over_a_stale_edge_is_refused_and_bare_path_d
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_natives_edges_do_not_depend_on_the_registry_it_registers_into() {
     // The parent registers natives after loading the store and every isolation worker does the same
     // against its own registry, so the kinds must not be read from it.
@@ -724,7 +750,6 @@ async fn a_natives_edges_do_not_depend_on_the_registry_it_registers_into() {
 }
 
 /// A scheme-qualified entry names no verb on this host: it is refused whole and nothing is deployed.
-#[tokio::test(flavor = "multi_thread")]
 async fn a_calls_entry_with_a_url_scheme_is_400_invalid_input_and_deploys_nothing() {
     for be in backends() {
         let st = open(be.store.clone(), None);
@@ -745,9 +770,15 @@ async fn a_calls_entry_with_a_url_scheme_is_400_invalid_input_and_deploys_nothin
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn scenario_group_08_an_accessors_composed_call() {
+    an_accessors_composed_call_over_a_stale_edge_is_refused_and_bare_path_dispatch_is_not().await;
+    a_natives_edges_do_not_depend_on_the_registry_it_registers_into().await;
+    a_calls_entry_with_a_url_scheme_is_400_invalid_input_and_deploys_nothing().await;
+}
+
 /// A path that is not valid UTF-8 once decoded is the client's mistake and answers a JSON problem,
 /// never the extractor's plain-text rejection.
-#[tokio::test(flavor = "multi_thread")]
 async fn a_non_utf8_object_path_is_a_400_invalid_input_problem_on_get_and_put() {
     for be in backends() {
         let st = open(be.store.clone(), None);
@@ -762,7 +793,6 @@ async fn a_non_utf8_object_path_is_a_400_invalid_input_problem_on_get_and_put() 
 }
 
 /// The `verb=` route is decoded strictly like `calls`: an invalid byte is refused, not turned into U+FFFD.
-#[tokio::test(flavor = "multi_thread")]
 async fn a_verb_route_that_is_not_utf8_is_400_invalid_input_and_deploys_nothing() {
     for be in backends() {
         let st = open(be.store.clone(), None);
@@ -782,7 +812,6 @@ const SCHEME_FORMS: [&str; 3] = ["https://x/y", "HTTPS://x/y", "hTtP://x/y"];
 
 /// A composition target that begins with a scheme runs nothing, with the verb name it is declared by
 /// (a `*:go` pattern) or without one.
-#[tokio::test(flavor = "multi_thread")]
 async fn a_scheme_qualified_compose_target_is_refused_and_runs_nothing() {
     let Some(js) = runner() else { return };
     for be in backends() {
@@ -810,10 +839,16 @@ async fn a_scheme_qualified_compose_target_is_refused_and_runs_nothing() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn scenario_group_09_a_non_utf8_object() {
+    a_non_utf8_object_path_is_a_400_invalid_input_problem_on_get_and_put().await;
+    a_verb_route_that_is_not_utf8_is_400_invalid_input_and_deploys_nothing().await;
+    a_scheme_qualified_compose_target_is_refused_and_runs_nothing().await;
+}
+
 /// `get-at`, `set-at`, `shape-at` and `query` treat a path that begins with a scheme exactly as they
 /// treat `a//b`, the other path outside the grammar: a read finds nothing, a write is refused, a query
 /// prefix reads no row.
-#[tokio::test(flavor = "multi_thread")]
 async fn a_scheme_qualified_object_path_is_refused_by_the_object_capability() {
     let Some(js) = runner() else { return };
     let src = format!(
@@ -848,7 +883,6 @@ async fn a_scheme_qualified_object_path_is_refused_by_the_object_capability() {
 }
 
 /// A `readers:` matcher whose path begins with a scheme is not a path: the policy write is 400.
-#[tokio::test(flavor = "multi_thread")]
 async fn a_scheme_qualified_readers_matcher_is_400_invalid_input() {
     for form in SCHEME_FORMS {
         assert!(crate::policy::Subject::try_parse_verb(&format!("readers:{form}")).is_none(), "{form} parsed as a readers path");
@@ -869,7 +903,6 @@ async fn a_scheme_qualified_readers_matcher_is_400_invalid_input() {
 }
 
 /// The `verb=` route of a deploy is judged as the other route sites are.
-#[tokio::test(flavor = "multi_thread")]
 async fn a_scheme_qualified_deploy_route_is_refused_and_deploys_nothing() {
     for be in backends() {
         let st = open(be.store.clone(), None);
@@ -884,4 +917,11 @@ async fn a_scheme_qualified_deploy_route_is_refused_and_deploys_nothing() {
             }
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scenario_group_10_a_scheme_qualified_object() {
+    a_scheme_qualified_object_path_is_refused_by_the_object_capability().await;
+    a_scheme_qualified_readers_matcher_is_400_invalid_input().await;
+    a_scheme_qualified_deploy_route_is_refused_and_deploys_nothing().await;
 }

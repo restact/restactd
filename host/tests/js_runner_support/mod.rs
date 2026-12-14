@@ -148,11 +148,33 @@ pub fn shared() -> Option<&'static Shared> {
         cfg.consume_fuel(true);
         cfg.max_wasm_stack(HOST_GUEST_STACK_BYTES);
         let engine = Engine::new(&cfg).unwrap();
-        let component = Component::new(&engine, &wasm).unwrap();
-        let sha256 = {
+        let digest: [u8; 32] = {
             use sha2::{Digest, Sha256};
-            Sha256::digest(&wasm).iter().map(|b| format!("{b:02x}")).collect()
+            Sha256::digest(&wasm).into()
         };
+        let sha256: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        // Disk-cache the compiled runner under target/test-compile-cache so every nextest process
+        // deserializes instead of cold-compiling QuickJS single-threaded.
+        let key = restact_cwasm::CacheKey::from_bytes(&[0x52; 32]).unwrap();
+        let fp = restact_cwasm::Fingerprint::of(&engine);
+        let cache_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/test-compile-cache/js-runner-support");
+        let cache_path = cache_dir.join(format!("{}-{sha256}.cwasm", fp.prefix()));
+        let component = std::fs::read(&cache_path)
+            .ok()
+            .and_then(|entry| restact_cwasm::open(&engine, &key, &fp, &digest, &entry, |_, _| Ok::<(), &str>(())).ok())
+            .map(|(c, _)| c)
+            .unwrap_or_else(|| {
+                let c = Component::new(&engine, &wasm).unwrap();
+                if std::fs::create_dir_all(&cache_dir).is_ok() {
+                    if let Ok(sealed) = restact_cwasm::seal(&key, &fp, &digest, &c, |_| Ok::<Vec<u8>, &str>(Vec::new())) {
+                        let tmp = cache_dir.join(format!(".{}-{sha256}.{}.tmp", fp.prefix(), std::process::id()));
+                        if std::fs::write(&tmp, sealed).is_ok() {
+                            let _ = std::fs::rename(&tmp, &cache_path);
+                        }
+                    }
+                }
+                c
+            });
         Some(Shared { engine, component, sha256 })
     })
     .as_ref()

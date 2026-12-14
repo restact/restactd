@@ -121,18 +121,10 @@ mod names_agree_tests {
     use super::names_agree;
 
     #[test]
-    fn matching_names_agree_and_a_bare_type_import_is_ignored() {
-        assert!(names_agree(&["a", "b"], &["a", "t", "b"], &["a", "b"]));
-    }
-
-    #[test]
-    fn a_walked_import_with_no_typed_counterpart_disagrees() {
-        assert!(!names_agree(&["a", "b;suffix"], &["a", "b"], &["a", "b"]));
-    }
-
-    #[test]
-    fn a_typed_instance_the_walk_did_not_name_disagrees() {
-        assert!(!names_agree(&["a"], &["a", "b"], &["a", "b"]));
+    fn names_agree_matrix() {
+        assert!(names_agree(&["a", "b"], &["a", "t", "b"], &["a", "b"]), "matching names + bare type import");
+        assert!(!names_agree(&["a", "b;suffix"], &["a", "b"], &["a", "b"]), "walked import without typed counterpart");
+        assert!(!names_agree(&["a"], &["a", "b"], &["a", "b"]), "typed instance missing from walk");
     }
 }
 
@@ -142,33 +134,20 @@ mod compile_error_tests {
     use wasmtime::{Error, OutOfMemory};
 
     #[test]
-    fn an_out_of_memory_error_is_restactds_memory_refusal() {
-        let f = compile_error(Error::from(OutOfMemory::new(1 << 20)));
-        assert_eq!((f.code.as_str(), f.message.as_str()), ("invalid-component", COMPILE_MEMORY));
-    }
-
-    #[test]
-    fn an_out_of_memory_error_under_context_is_still_the_memory_refusal() {
-        let f = compile_error(Error::from(OutOfMemory::new(1 << 20)).context("x"));
-        assert_eq!((f.code.as_str(), f.message.as_str()), ("invalid-component", COMPILE_MEMORY));
-    }
-
-    #[test]
-    fn the_link_steps_out_of_memory_is_the_memory_refusal_whatever_its_fallback() {
+    fn compile_and_link_error_mapping() {
+        for (label, err) in [
+            ("bare OOM", Error::from(OutOfMemory::new(1 << 20))),
+            ("OOM with context", Error::from(OutOfMemory::new(1 << 20)).context("x")),
+        ] {
+            let f = compile_error(err);
+            assert_eq!((f.code.as_str(), f.message.as_str()), ("invalid-component", COMPILE_MEMORY), "{label}");
+        }
         for e in [Error::from(OutOfMemory::new(1 << 20)), Error::from(OutOfMemory::new(1 << 20)).context("x")] {
             let f = or_memory(e, |_| forbidden("an import"));
             assert_eq!((f.code.as_str(), f.message.as_str()), ("invalid-component", COMPILE_MEMORY));
         }
-    }
-
-    #[test]
-    fn a_link_error_that_is_not_out_of_memory_keeps_its_own_answer() {
         let f = or_memory(Error::msg("boom"), |_| forbidden("an import"));
         assert_ne!(f.message, COMPILE_MEMORY);
-    }
-
-    #[test]
-    fn any_other_error_keeps_wasmtimes_text() {
         let f = compile_error(Error::msg("boom"));
         assert_eq!((f.code.as_str(), f.message.as_str()), ("invalid-component", "boom"));
     }
@@ -181,7 +160,6 @@ mod count_tests {
     const UNITS_REFUSAL: &str = "component compiles 50001 functions, types and trampolines; the limit is 50000 (RESTACT_MAX_COMPONENT_FUNCTIONS)";
     const INSTANCES_REFUSAL: &str = "component instantiates 2049 nested component instances; the limit is 2048";
 
-    /// One core module of `funcs` empty functions: one function type plus `funcs` units, nothing imported.
     fn funcs_component(funcs: usize) -> String {
         format!("(component (core module (type $t (func)){}))", " (func (type $t))".repeat(funcs))
     }
@@ -191,27 +169,17 @@ mod count_tests {
         assert_eq!((f.code.as_str(), f.message.as_str()), (code, detail));
     }
 
-    /// Not refused by the count; a later check may still refuse it.
     fn not_the_count(got: Result<Vec<u8>, Failure>) {
         if let Err(f) = got {
-            assert!(!f.message.contains("functions, types and trampolines") && !f.message.contains("nested component instances"), "{}: {}", f.code, f.message);
+            assert!(
+                !f.message.contains("functions, types and trampolines") && !f.message.contains("nested component instances"),
+                "{}: {}",
+                f.code,
+                f.message
+            );
         }
     }
 
-    // 1 type + 50,000 functions = 50,001 units.
-    #[test]
-    fn units_over_the_limit_are_refused_with_both_numbers() {
-        refused("invalid-component", UNITS_REFUSAL, validate(&wat::parse_str(funcs_component(50_000)).expect("wat")));
-    }
-
-    // 1 type + 49,999 functions = 50,000 units, the limit itself.
-    #[test]
-    fn units_at_the_limit_pass_the_count() {
-        not_the_count(validate(&wat::parse_str(funcs_component(49_999)).expect("wat")));
-    }
-
-    /// Every level instantiates the one below twice; the leaf has two canonical entries. Depth 10 is the root
-    /// plus 2^11 - 1 instances, which is 2048.
     fn chain(depth: usize, extra_root: &str) -> String {
         let leaf = "(type $r (resource (rep i32))) (core func (canon resource.new $r)) (core func (canon resource.rep $r))";
         let mut w = format!("(component (component $m0 {leaf})");
@@ -221,48 +189,35 @@ mod count_tests {
         w + &format!(" (instance (instantiate $m{depth})){extra_root})")
     }
 
-    // One more instantiation of the leaf at the root makes 2049.
     #[test]
-    fn instances_over_the_cap_are_refused_with_both_numbers() {
-        let wasm = wat::parse_str(chain(10, " (instance (instantiate $m0))")).expect("wat");
-        refused("invalid-component", INSTANCES_REFUSAL, validate(&wasm));
-    }
+    fn unit_instance_and_component_import_limits() {
+        // 1 type + 50,000 functions = 50,001 > 50,000; 49,999 passes the count.
+        refused("invalid-component", UNITS_REFUSAL, validate(&wat::parse_str(funcs_component(50_000)).expect("wat")));
+        not_the_count(validate(&wat::parse_str(funcs_component(49_999)).expect("wat")));
 
-    #[test]
-    fn instances_at_the_cap_pass_the_count() {
+        // Nested component instances: 2049 refused, 2048 passes the count.
+        refused("invalid-component", INSTANCES_REFUSAL, validate(&wat::parse_str(chain(10, " (instance (instantiate $m0))")).expect("wat")));
         not_the_count(validate(&wat::parse_str(chain(10, "")).expect("wat")));
+
+        // Component-typed import & instance export alias of a component.
+        let comp_import = wat::parse_str("(component (import \"c\" (component $c)) (instance (instantiate $c)))").expect("wat");
+        refused("invalid-component", "component declares a component-typed import; define nested components inside the component", validate(&comp_import));
+
+        let alias_import = wat::parse_str("(component (import \"i\" (instance $i (export \"c\" (component)))) (alias export $i \"c\" (component $c)) (instance (instantiate $c)))").expect("wat");
+        refused("invalid-component", "component aliases a component out of an instance; define nested components inside the component", validate(&alias_import));
     }
 
     #[test]
-    fn a_component_typed_import_is_refused_like_restactd() {
-        let wasm = wat::parse_str("(component (import \"c\" (component $c)) (instance (instantiate $c)))").expect("wat");
-        refused("invalid-component", "component declares a component-typed import; define nested components inside the component", validate(&wasm));
-    }
-
-    #[test]
-    fn an_instance_export_alias_of_a_component_is_refused_like_restactd() {
-        let wasm = wat::parse_str("(component (import \"i\" (instance $i (export \"c\" (component)))) (alias export $i \"c\" (component $c)) (instance (instantiate $c)))").expect("wat");
-        refused("invalid-component", "component aliases a component out of an instance; define nested components inside the component", validate(&wasm));
-    }
-
-    // The count runs before the import allowlist.
-    #[test]
-    fn the_count_outranks_a_disallowed_import() {
+    fn size_and_count_precedence_over_imports_and_body_validation() {
+        // Count runs before the import allowlist.
         let w = funcs_component(50_000).replacen("(component ", "(component (import \"wasi:sockets/tcp@0.2.0\" (instance)) ", 1);
         refused("invalid-component", UNITS_REFUSAL, validate(&wat::parse_str(w).expect("wat")));
-    }
 
-    // The count runs before Cranelift: this body parses but does not validate.
-    #[test]
-    fn the_count_outranks_a_body_that_fails_validation() {
-        let w = format!("(component (core module (type $t (func)){} (func (type $t) i32.const 1)))", " (func (type $t))".repeat(49_999));
-        let wasm = wat::parse_str(w).expect("wat");
-        refused("invalid-component", UNITS_REFUSAL, validate(&wasm));
-    }
+        // Count runs before Cranelift / body validation.
+        let bad_body = format!("(component (core module (type $t (func)){} (func (type $t) i32.const 1)))", " (func (type $t))".repeat(49_999));
+        refused("invalid-component", UNITS_REFUSAL, validate(&wat::parse_str(bad_body).expect("wat")));
 
-    // Past the byte limit the size refusal still answers first, even for a component over the count too.
-    #[test]
-    fn the_size_refusal_outranks_the_count() {
+        // Size refusal outranks the count.
         let mut wasm = wat::parse_str(funcs_component(50_000)).expect("wat");
         let pad = MAX_COMPONENT_BYTES + 1;
         let mut section = vec![0x01, b'p'];

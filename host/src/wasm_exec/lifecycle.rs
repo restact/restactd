@@ -142,7 +142,7 @@ impl WasmtimeExecutor {
         wasi_limits: WasiLimits,
         loaded_bound: u64,
     ) -> Result<Self> {
-        Self::build(store, coordinator, quotas, role, compile_cache, page_token_key, identity, wasi_limits, loaded_bound, false, false)
+        Self::build(store, coordinator, quotas, role, compile_cache, page_token_key, identity, wasi_limits, loaded_bound, false, false, false)
     }
 
     /// Tests only: [`new`](Self::new) over an engine whose pooling allocator holds exactly one
@@ -156,7 +156,7 @@ impl WasmtimeExecutor {
         let quotas = Arc::new(Quotas::from_env());
         let key = crate::page_token::server_key(store.as_ref())?;
         let identity = crate::identity::IdentityConfig::for_store(store.as_ref())?;
-        Self::build(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, identity, WasiLimits::default(), component_charge::default_bound(), true, false)
+        Self::build(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, identity, WasiLimits::default(), component_charge::default_bound(), true, false, true)
     }
 
     /// Tests only: [`new`](Self::new) over an engine on the on-demand allocator, the fallback the
@@ -167,7 +167,54 @@ impl WasmtimeExecutor {
         let quotas = Arc::new(Quotas::from_env());
         let key = crate::page_token::server_key(store.as_ref())?;
         let identity = crate::identity::IdentityConfig::for_store(store.as_ref())?;
-        Self::build(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, identity, WasiLimits::default(), component_charge::default_bound(), false, true)
+        Self::build(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, identity, WasiLimits::default(), component_charge::default_bound(), false, true, true)
+    }
+
+    /// Tests only: [`new`](Self::new) with a dedicated engine (bypassing the shared test engine) so
+    /// engine-lifetime tests can observe the pooling allocator and ticker thread dropping with the executor.
+    #[cfg(test)]
+    fn new_fresh_engine(store: Arc<dyn VerbStore>) -> Result<Self> {
+        let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()).expect("coordinator"));
+        let quotas = Arc::new(Quotas::from_env());
+        let key = crate::page_token::server_key(store.as_ref())?;
+        let identity = crate::identity::IdentityConfig::for_store(store.as_ref())?;
+        Self::build(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key, identity, WasiLimits::default(), component_charge::default_bound(), false, false, true)
+    }
+
+    #[cfg(test)]
+    fn test_shared_engine() -> Result<(Engine, Arc<Linker<HostState>>)> {
+        type SharedEngine = std::result::Result<(Engine, Arc<Linker<HostState>>), String>;
+        static SHARED: std::sync::OnceLock<SharedEngine> = std::sync::OnceLock::new();
+        let res = SHARED.get_or_init(|| {
+            let mut config = engine_config();
+            let mut pool = PoolingAllocationConfig::default();
+            pool.total_component_instances(1000);
+            pool.total_core_instances(1000);
+            pool.total_memories(256);
+            pool.total_tables(256);
+            pool.table_elements(WasiLimits::default().table_elements);
+            pool.max_memory_size(DEFAULT_MAX_VERB_MEMORY_BYTES);
+            config.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
+            let engine = match Engine::new(&config) {
+                Ok(e) => e,
+                Err(_) => {
+                    config.allocation_strategy(InstanceAllocationStrategy::OnDemand);
+                    Engine::new(&config).map_err(|e| e.to_string())?
+                }
+            };
+            let weak = engine.weak();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                let Some(e) = weak.upgrade() else { break };
+                e.increment_epoch();
+            });
+            let linker = Arc::new(build_linker(&engine).map_err(|e| e.to_string())?);
+            Ok((engine, linker))
+        });
+        match res {
+            Ok((e, l)) => Ok((e.clone(), Arc::clone(l))),
+            Err(msg) => Err(anyhow::anyhow!("{msg}")),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -183,75 +230,98 @@ impl WasmtimeExecutor {
         loaded_bound: u64,
         #[cfg_attr(not(test), allow(unused_variables))] single_slot: bool,
         #[cfg_attr(not(test), allow(unused_variables))] on_demand: bool,
+        #[cfg_attr(not(test), allow(unused_variables))] fresh_engine: bool,
     ) -> Result<Self> {
         let engine_init = matches!(role, StoreRole::Worker | StoreRole::IsolationWorker).then(|| crate::phase_timing::worker("engine_init"));
-        let mut config = engine_config();
-        // The compiled-component cache is the host's own (ADR-0119): wasmtime's cache is
-        // never configured, so no per-user wasmtime configuration file can feed this engine
-        // native code. `compile_cache` below seals and verifies every entry.
-        // In-process runtime hardening (E-4, ADR-0018). Cross-tenant
-        // address-space isolation (OS process / microVM) is a deferred Executor
-        // backend; this bounds blast radius and resource exhaustion in-process.
-        // Pooling allocator: pre-reserved, bounded instance/memory pools with
-        // guard regions — DoS resistance + deterministic memory. Generous,
-        // tunable limits; falls back to on-demand if the pool can't initialize.
-        let mut pool = PoolingAllocationConfig::default();
-        pool.total_component_instances(1000);
-        pool.total_core_instances(1000);
-        pool.total_memories(256);
-        pool.total_tables(256);
-        // MOD-D2: the pool bounds each slot's elements per table; the ResourceLimiter
-        // caps dynamic growth at the same table-element cap.
-        pool.table_elements(wasi_limits.table_elements);
-        #[cfg(test)]
-        if single_slot {
-            pool.total_component_instances(1);
-            // The memory pool is sharded per thread, so one component slot alone does not
-            // force a shared memory slot; one memory in total does.
-            pool.total_memories(1);
-        }
-        // Per-slot memory reservation = the per-verb memory CEILING (the same
-        // value the management plane clamps `?mem_mb=` to), so every grant the
-        // upload plane can hand out is one the pool can actually back. A slot
-        // below the ceiling let a guest's allocation trap INSIDE its granted
-        // budget (an unaccountable 500 instead of a working verb). Reservation
-        // is virtual address space, not resident memory; an over-large ceiling
-        // that the pool can't reserve falls back to on-demand below.
-        pool.max_memory_size(max_verb_memory_bytes());
-        config.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
-        #[cfg(test)]
-        if on_demand {
-            config.allocation_strategy(InstanceAllocationStrategy::OnDemand);
-        }
-        let engine = match Engine::new(&config) {
-            Ok(e) => e,
-            #[cfg(test)]
-            Err(e) if single_slot => return Err(anyhow::anyhow!("single-slot pooling allocator unavailable: {e}")),
-            Err(e) => {
-                tracing::warn!(
-                    target: crate::telemetry::facade::TARGET_WASM,
-                    "warning: pooling allocator unavailable ({e}); using on-demand"
-                );
-                config.allocation_strategy(InstanceAllocationStrategy::OnDemand);
-                Engine::new(&config)?
-            }
-        };
-
         let tick_ms = 10;
-        {
-            // Weak, so dropping the executor frees the engine and its pool reservation, and the
-            // ticker ends (restact#828).
-            let engine = engine.weak();
-            std::thread::spawn(move || loop {
-                std::thread::sleep(std::time::Duration::from_millis(tick_ms));
-                let Some(engine) = engine.upgrade() else { break };
-                engine.increment_epoch();
-            });
-        }
+        let max_mem = max_verb_memory_bytes();
+        #[cfg(test)]
+        let reuse_shared = !fresh_engine
+            && !single_slot
+            && !on_demand
+            && wasi_limits.table_elements == WasiLimits::default().table_elements
+            && max_mem == DEFAULT_MAX_VERB_MEMORY_BYTES;
+        #[cfg(not(test))]
+        let reuse_shared = false;
 
-        // Build the component linker ONCE (wasi + host + compose + object),
-        // reused for every per-component InstancePre.
-        let linker = Arc::new(build_linker(&engine)?);
+        let (engine, linker) = if reuse_shared {
+            #[cfg(test)]
+            {
+                Self::test_shared_engine()?
+            }
+            #[cfg(not(test))]
+            {
+                unreachable!()
+            }
+        } else {
+            let mut config = engine_config();
+            // The compiled-component cache is the host's own (ADR-0119): wasmtime's cache is
+            // never configured, so no per-user wasmtime configuration file can feed this engine
+            // native code. `compile_cache` below seals and verifies every entry.
+            // In-process runtime hardening (E-4, ADR-0018). Cross-tenant
+            // address-space isolation (OS process / microVM) is a deferred Executor
+            // backend; this bounds blast radius and resource exhaustion in-process.
+            // Pooling allocator: pre-reserved, bounded instance/memory pools with
+            // guard regions — DoS resistance + deterministic memory. Generous,
+            // tunable limits; falls back to on-demand if the pool can't initialize.
+            let mut pool = PoolingAllocationConfig::default();
+            pool.total_component_instances(1000);
+            pool.total_core_instances(1000);
+            pool.total_memories(256);
+            pool.total_tables(256);
+            // MOD-D2: the pool bounds each slot's elements per table; the ResourceLimiter
+            // caps dynamic growth at the same table-element cap.
+            pool.table_elements(wasi_limits.table_elements);
+            #[cfg(test)]
+            if single_slot {
+                pool.total_component_instances(1);
+                // The memory pool is sharded per thread, so one component slot alone does not
+                // force a shared memory slot; one memory in total does.
+                pool.total_memories(1);
+            }
+            // Per-slot memory reservation = the per-verb memory CEILING (the same
+            // value the management plane clamps `?mem_mb=` to), so every grant the
+            // upload plane can hand out is one the pool can actually back. A slot
+            // below the ceiling let a guest's allocation trap INSIDE its granted
+            // budget (an unaccountable 500 instead of a working verb). Reservation
+            // is virtual address space, not resident memory; an over-large ceiling
+            // that the pool can't reserve falls back to on-demand below.
+            pool.max_memory_size(max_mem);
+            config.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
+            #[cfg(test)]
+            if on_demand {
+                config.allocation_strategy(InstanceAllocationStrategy::OnDemand);
+            }
+            let engine = match Engine::new(&config) {
+                Ok(e) => e,
+                #[cfg(test)]
+                Err(e) if single_slot => return Err(anyhow::anyhow!("single-slot pooling allocator unavailable: {e}")),
+                Err(e) => {
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_WASM,
+                        "warning: pooling allocator unavailable ({e}); using on-demand"
+                    );
+                    config.allocation_strategy(InstanceAllocationStrategy::OnDemand);
+                    Engine::new(&config)?
+                }
+            };
+
+            {
+                // Weak, so dropping the executor frees the engine and its pool reservation, and the
+                // ticker ends (restact#828).
+                let engine = engine.weak();
+                std::thread::spawn(move || loop {
+                    std::thread::sleep(std::time::Duration::from_millis(tick_ms));
+                    let Some(engine) = engine.upgrade() else { break };
+                    engine.increment_epoch();
+                });
+            }
+
+            // Build the component linker ONCE (wasi + host + compose + object),
+            // reused for every per-component InstancePre.
+            let linker = Arc::new(build_linker(&engine)?);
+            (engine, linker)
+        };
         let compile_cache = compile_cache.map(|c| Arc::new(crate::compile_cache::CompileCache::for_engine(c, &engine)));
         drop(engine_init);
         let ctx = ExecCtx {
@@ -1554,7 +1624,7 @@ mod tests {
     /// reservation (restact#828).
     #[test]
     fn a_dropped_executor_frees_its_engine() {
-        let exec = WasmtimeExecutor::new(Arc::new(crate::store::MemStore::new())).expect("executor");
+        let exec = WasmtimeExecutor::new_fresh_engine(Arc::new(crate::store::MemStore::new())).expect("executor");
         let weak = exec.ctx.engine.weak();
         drop(exec);
         let start = std::time::Instant::now();

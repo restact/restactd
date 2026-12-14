@@ -90,8 +90,10 @@ mod tests {
     }
 
     #[test]
-    fn the_engine_settings_equal_wasm_runner_json() {
+    fn wasm_runner_json_matches_engine_proposals_limits_and_validate_trap() {
         let j = json();
+
+        // Engine settings.
         let e = j["engine"].as_object().unwrap();
         let want: Vec<(&str, Value)> = vec![
             ("target", TARGET.into()),
@@ -109,29 +111,22 @@ mod tests {
         for (k, v) in &want {
             assert_eq!(&e[*k], v, "engine.{k}");
         }
-        // A setting added to the JSON with no constant here would go unchecked.
         let mut keys: Vec<&str> = e.keys().map(String::as_str).filter(|k| *k != "proposals").collect();
         let mut expect: Vec<&str> = want.iter().map(|(k, _)| *k).collect();
         keys.sort_unstable();
         expect.sort_unstable();
         assert_eq!(keys, expect);
-    }
 
-    #[test]
-    fn the_proposal_table_equals_wasm_runner_json() {
-        let j = json();
-        let got: Vec<(String, bool)> =
+        // Proposals table.
+        let mut got_p: Vec<(String, bool)> =
             j["engine"]["proposals"].as_object().unwrap().iter().map(|(k, v)| (k.clone(), v.as_bool().unwrap())).collect();
-        let mut want: Vec<(String, bool)> = PROPOSALS.iter().map(|(k, v)| (k.to_string(), *v)).collect();
-        let mut got = got;
-        got.sort();
-        want.sort();
-        assert_eq!(got, want);
-    }
+        let mut want_p: Vec<(String, bool)> = PROPOSALS.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        got_p.sort();
+        want_p.sort();
+        assert_eq!(got_p, want_p);
 
-    #[test]
-    fn the_limits_equal_wasm_runner_json() {
-        let l = &json()["limits"];
+        // Limits and store caps.
+        let l = &j["limits"];
         assert_eq!(l["max_inner_fuel"], frame::MAX_INNER_FUEL);
         assert_eq!(l["max_inner_memory"], frame::MAX_INNER_MEMORY);
         assert_eq!(l["min_inner_memory"], frame::MIN_INNER_MEMORY);
@@ -139,6 +134,8 @@ mod tests {
         assert_eq!(l["max_wasm_stack"], MAX_WASM_STACK);
         assert_eq!(l["max_component_functions"], 50_000);
         assert_eq!(l["max_component_instances"], 2048);
+        assert_eq!(l["compiler_max_memory"], 1_073_741_824u64, "the compiler build's maximum is restactd's compile ceiling");
+        assert_eq!(l["runner_max_memory"], 2_214_592_512u64);
         #[cfg(feature = "compiler")]
         {
             use crate::component_count::{DEFAULT_MAX_COMPONENT_FUNCTIONS, MAX_COMPONENT_INSTANCES};
@@ -151,24 +148,12 @@ mod tests {
         assert_eq!(s["total_core_instances"], limits::TOTAL_CORE_INSTANCES);
         assert_eq!(s["total_memories"], limits::TOTAL_MEMORIES);
         assert_eq!(s["total_tables"], limits::TOTAL_TABLES);
-    }
 
-    #[test]
-    fn each_build_declares_its_memory_maximum_in_wasm_runner_json() {
-        let l = &json()["limits"];
-        assert_eq!(l["compiler_max_memory"], 1_073_741_824u64, "the compiler build's maximum is restactd's compile ceiling");
-        assert_eq!(l["runner_max_memory"], 2_214_592_512u64);
-    }
-
-    /// A trapped VALIDATE has no frame to carry a code, so the host maps it by the compiler's stderr; this
-    /// block is the consumer's machine-readable form of that mapping, and its text is restactd's own.
-    #[test]
-    fn the_validate_trap_mapping_is_recorded_in_wasm_runner_json() {
-        let j = json();
+        // validate_trap mapping.
         let t = j["validate_trap"].as_object().expect("wasm-runner.json has a validate_trap object");
-        let mut keys: Vec<&str> = t.keys().map(String::as_str).collect();
-        keys.sort_unstable();
-        assert_eq!(keys, ["markers", "other", "out_of_memory", "recompile", "stderr_capture_bytes"]);
+        let mut tkeys: Vec<&str> = t.keys().map(String::as_str).collect();
+        tkeys.sort_unstable();
+        assert_eq!(tkeys, ["markers", "other", "out_of_memory", "recompile", "stderr_capture_bytes"]);
         assert_eq!(t["stderr_capture_bytes"], 4096);
         assert_eq!(t["markers"], serde_json::json!(["memory allocation of ", "out of memory", "capacity overflow"]));
         let mib = j["limits"]["compiler_max_memory"].as_u64().expect("compiler_max_memory") / (1024 * 1024);
@@ -190,8 +175,11 @@ mod tests {
     }
 
     #[test]
-    fn the_frame_section_equals_the_frame_constants() {
-        let f = &json()["frame"];
+    fn wasm_runner_json_matches_frame_worlds_codes_and_cargo_features() {
+        let j = json();
+
+        // Frame constants including HTTP mode.
+        let f = &j["frame"];
         assert_eq!(f["magic"], serde_json::json!(frame::MAGIC));
         assert_eq!(f["mode_run"], frame::MODE_RUN);
         assert_eq!(f["mode_validate"], frame::MODE_VALIDATE);
@@ -199,12 +187,8 @@ mod tests {
         assert_eq!(f["header_version"], frame::HEADER_VERSION);
         assert_eq!(f["envelope_version"], frame::ENVELOPE_VERSION);
         assert_eq!(f["header_len"], frame::HEADER_LEN);
-    }
 
-    /// The runtime build serves a world of its own, so a consumer finds both its name and its package in
-    /// the JSON and they must be the ones `wit-runner/` declares.
-    #[test]
-    fn the_runtime_world_equals_wit_runner_and_wasm_runner_json() {
+        // Runtime world and wit-runner/fuel.wit.
         let wit = include_str!("../wit-runner/fuel.wit");
         let package = wit
             .lines()
@@ -212,35 +196,21 @@ mod tests {
             .map(|p| p.trim_end_matches(';').trim())
             .expect("wit-runner/fuel.wit declares a package");
         assert!(wit.contains("\nworld runner {"), "wit-runner/fuel.wit declares the runtime world");
-        let j = json();
         assert_eq!(j["runner_wit_package"], package);
         let name = package.split('@').next().expect("a package name");
         assert_eq!(j["worlds"]["runner"], format!("{name}/runner"));
         assert_eq!(j["wit_package"], "rest-act:plugin@0.1.0", "the verbs' package is unchanged");
         assert_eq!(j["worlds"]["compiler"], "plugin", "the compiler build still serves the standard world");
-    }
 
-    #[test]
-    fn the_http_mode_is_recorded_in_wasm_runner_json() {
-        let j = json();
-        assert_eq!(j["frame"]["mode_http"], frame::MODE_HTTP, "0x03 is the script runners' FRAME_HTTP");
-    }
+        // Runner codes.
+        let got_codes: Vec<&str> = j["runner_codes"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        assert_eq!(got_codes, crate::codes::MINTED);
 
-    #[test]
-    fn the_runner_codes_equal_wasm_runner_json() {
-        let j = json();
-        let got: Vec<&str> = j["runner_codes"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
-        assert_eq!(got, crate::codes::MINTED);
-    }
-
-    /// The Cargo features are part of an artifact's compatibility, so the manifest's table and the
-    /// JSON's two lists must agree.
-    #[test]
-    fn the_cargo_features_equal_wasm_runner_json() {
+        // Cargo features match Cargo.toml.
         let manifest: toml::Table = include_str!("../Cargo.toml").parse().unwrap();
         let dep = manifest["dependencies"]["wasmtime"].as_table().unwrap();
         assert_eq!(dep["default-features"].as_bool(), Some(false));
-        let want_version = format!("={}", json()["wasmtime"].as_str().unwrap());
+        let want_version = format!("={}", j["wasmtime"].as_str().unwrap());
         assert_eq!(dep["version"].as_str(), Some(want_version.as_str()));
         let mut runner: Vec<String> = dep["features"].as_array().unwrap().iter().map(|f| f.as_str().unwrap().to_string()).collect();
         assert_eq!(manifest["features"]["compiler"].as_array().unwrap()[0].as_str(), Some("wasmtime/cranelift"));
@@ -249,7 +219,7 @@ mod tests {
         runner.sort();
         compiler.sort();
         let list = |k: &str| -> Vec<String> {
-            let mut v: Vec<String> = json()["features"][k].as_array().unwrap().iter().map(|f| f.as_str().unwrap().to_string()).collect();
+            let mut v: Vec<String> = j["features"][k].as_array().unwrap().iter().map(|f| f.as_str().unwrap().to_string()).collect();
             v.sort();
             v
         };
@@ -260,7 +230,6 @@ mod tests {
 
     #[test]
     fn the_config_builds_an_engine() {
-        // The runtime build has no compiler, so only the compiler build can also compile with it.
         assert!(engine().is_ok());
     }
 

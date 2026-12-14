@@ -287,7 +287,6 @@ const PNG2: &[u8] = &[0xde, 0xad, 0x00, 0xbe, 0xef, 0xff];
 
 /// A binary PUT on an absent object publishes one `onCreate`; each later PUT, identical bytes or
 /// not, publishes one `onChange`. The payload has the shape a JSON write's has.
-#[tokio::test]
 async fn br1_data_plane_binary_put_publishes_create_then_change() {
     let (Some(probe), Some(runner)) = (have_probe(), have_runner()) else { return };
     for b in backends() {
@@ -324,7 +323,6 @@ async fn br1_data_plane_binary_put_publishes_create_then_change() {
 }
 
 /// The hooks fire with the events: `onCreate` once on the create, `onChange` once per overwrite.
-#[tokio::test]
 async fn br2_data_plane_binary_put_fires_the_hooks() {
     let (Some(probe), Some(runner)) = (have_probe(), have_runner()) else { return };
     for b in backends() {
@@ -346,7 +344,6 @@ async fn br2_data_plane_binary_put_fires_the_hooks() {
 /// The registrant read gate is unchanged (ADR-0120 D8): bob's hook does not run for an object bob
 /// cannot read, whatever kind of write it was. The event is still published, and the open object
 /// is the control that the hook runs at all.
-#[tokio::test]
 async fn br3_binary_put_respects_the_registrant_read_gate() {
     let (Some(probe), Some(runner)) = (have_probe(), have_runner()) else { return };
     for b in backends() {
@@ -366,7 +363,6 @@ async fn br3_binary_put_respects_the_registrant_read_gate() {
 }
 
 /// The embedding API's `object_put_blob_origin` is a binary write like the HTTP one.
-#[tokio::test]
 async fn br4_embedding_api_blob_put_publishes_and_fires() {
     let (Some(probe), Some(runner)) = (have_probe(), have_runner()) else { return };
     for b in backends() {
@@ -396,7 +392,6 @@ async fn br4_embedding_api_blob_put_publishes_and_fires() {
 
 /// A JSON PUT onto a binary object and a binary PUT onto a JSON object each fire `onChange` (the
 /// object exists either way).
-#[tokio::test]
 async fn br5_switching_between_json_and_binary_is_a_change() {
     let (Some(probe), Some(runner)) = (have_probe(), have_runner()) else { return };
     for b in backends() {
@@ -420,7 +415,6 @@ async fn br5_switching_between_json_and_binary_is_a_change() {
 }
 
 /// DELETE of a binary object is an ordinary delete: one `onDelete`, one hook run. Pins.
-#[tokio::test]
 async fn br6_delete_of_a_binary_object_is_an_ordinary_delete() {
     let (Some(probe), Some(runner)) = (have_probe(), have_runner()) else { return };
     for b in backends() {
@@ -444,7 +438,6 @@ async fn br6_delete_of_a_binary_object_is_an_ordinary_delete() {
 
 /// A write refused before it commits fires nothing: 415, 413, 403, a failed `If-Match`, and a `null`
 /// `$blob` member (reserved names cannot be removed, ADR-0127). Every refusal also stores nothing.
-#[tokio::test]
 async fn br7_refused_data_plane_binary_writes_fire_nothing() {
     let (Some(probe), Some(runner)) = (have_probe(), have_runner()) else { return };
     for b in backends() {
@@ -486,7 +479,6 @@ async fn br7_refused_data_plane_binary_writes_fire_nothing() {
 // ---------------------------------------------------------------------------------------------
 
 /// A bytes-only commit on the bound object publishes and fires, at both consistency levels.
-#[tokio::test]
 async fn br8_verb_set_bytes_on_the_bound_object_publishes_and_fires() {
     let (Some(probe), Some(runner)) = (have_probe(), have_runner()) else { return };
     for atomic in [false, true] {
@@ -516,7 +508,6 @@ async fn br8_verb_set_bytes_on_the_bound_object_publishes_and_fires() {
 /// One reaction per object per commit: `set` and `set-bytes` on the bound object in one frame fire
 /// once, and a second `set-bytes` in the same frame adds none: the bytes do not add a reaction
 /// beside the JSON member's.
-#[tokio::test]
 async fn br9_a_frame_with_set_and_set_bytes_reacts_once() {
     let (Some(probe), Some(runner)) = (have_probe(), have_runner()) else { return };
     for atomic in [false, true] {
@@ -544,7 +535,6 @@ async fn br9_a_frame_with_set_and_set_bytes_reacts_once() {
 
 /// `set-bytes-at` on another object. `conditional`: committed and published at each call, as
 /// `set-at` is. `atomic-invocation`: buffered, and the object reacts once after the commit.
-#[tokio::test]
 async fn br10_verb_set_bytes_at_reacts_per_consistency_level() {
     let (Some(probe), Some(runner)) = (have_probe(), have_runner()) else { return };
     for atomic in [false, true] {
@@ -572,7 +562,6 @@ async fn br10_verb_set_bytes_at_reacts_per_consistency_level() {
 }
 
 /// `set-bytes-at` on an absent object creates it: `onCreate`, once, at either consistency level.
-#[tokio::test]
 async fn br10b_verb_set_bytes_at_creating_an_object_publishes_on_create() {
     let (Some(probe), Some(runner)) = (have_probe(), have_runner()) else { return };
     for atomic in [false, true] {
@@ -593,7 +582,6 @@ async fn br10b_verb_set_bytes_at_creating_an_object_publishes_on_create() {
 
 /// `atomic-invocation`: bytes to the bound object, and bytes plus JSON to a foreign one, react
 /// exactly once per changed object after the commit; a trapping frame reacts for none.
-#[tokio::test]
 async fn br11_atomic_frame_reacts_once_per_changed_object_and_a_trap_for_none() {
     let (Some(probe), Some(runner)) = (have_probe(), have_runner()) else { return };
     for b in backends() {
@@ -624,7 +612,6 @@ async fn br11_atomic_frame_reacts_once_per_changed_object_and_a_trap_for_none() 
 }
 
 /// A `conditional` frame that traps after a bound `set-bytes` discards it, and so publishes nothing.
-#[tokio::test]
 async fn br12_a_trapped_conditional_frame_publishes_nothing_for_the_bound_object() {
     let (Some(probe), Some(runner)) = (have_probe(), have_runner()) else { return };
     for b in backends() {
@@ -646,7 +633,6 @@ async fn br12_a_trapped_conditional_frame_publishes_nothing_for_the_bound_object
 
 /// Verb writes the host refuses fire nothing: a function's `set-bytes` and `set-bytes-at`
 /// (`forbidden-side-effect`), a JSON content type, and a value over the cap.
-#[tokio::test]
 async fn br13_refused_verb_binary_writes_fire_nothing() {
     let (Some(probe), Some(runner)) = (have_probe(), have_runner()) else { return };
     for atomic in [false, true] {
@@ -703,7 +689,6 @@ impl Fx {
 /// A hook that rewrites its own object's bytes re-enters itself, and `MAX_HOOK_DEPTH` ends the
 /// chain: one binary PUT runs the hook four times and publishes five `onChange` events (the PUT's
 /// and one per run). A JSON write by the same hook has the same bound.
-#[tokio::test]
 async fn br14_a_hook_that_writes_bytes_is_bounded_by_the_hook_depth() {
     let (Some(probe), Some(runner)) = (have_probe(), have_runner()) else { return };
     for b in backends() {
@@ -729,7 +714,6 @@ async fn br14_a_hook_that_writes_bytes_is_bounded_by_the_hook_depth() {
 /// The bytes are held before the reaction runs, so a hook that writes bytes checks the cap
 /// against holdings that already include the write that fired it. Every run uses its own owner,
 /// because the PostgreSQL tally is durable and shared.
-#[tokio::test]
 async fn br15_the_bytes_are_held_before_the_reaction() {
     let (Some(probe), Some(runner)) = (have_probe(), have_runner()) else { return };
     // Control: a cap of exactly 120 holds both writes (a double count of the PUT would not), so the
@@ -775,7 +759,6 @@ async fn br15_the_bytes_are_held_before_the_reaction() {
 
 /// Refusals that precede the write fire nothing for a binary write: the storage quota (`429`, data
 /// plane and verb) and the governed-creation gate.
-#[tokio::test]
 async fn br16_quota_and_governed_creation_refusals_fire_nothing() {
     let (Some(probe), Some(runner)) = (have_probe(), have_runner()) else { return };
     for b in crate::tests::storage_quota_tests::backends(100) {
@@ -809,7 +792,6 @@ async fn br16_quota_and_governed_creation_refusals_fire_nothing() {
 
 /// `RESTACT_LIFECYCLE_HOOKS=off` keeps the events and runs no hook; `RESTACT_DISABLE_EVENTS`
 /// publishes nothing and still runs the hook. A binary write follows both as a JSON write does.
-#[tokio::test]
 async fn br17_the_hook_and_event_switches_apply_to_binary_writes() {
     let (Some(probe), Some(runner)) = (have_probe(), have_runner()) else { return };
     for b in backends() {
@@ -830,4 +812,34 @@ async fn br17_the_hook_and_event_switches_apply_to_binary_writes() {
         assert!(d.events.is_empty(), "[{n}] events off: nothing is published: {:?}", d.names());
         assert_eq!(d.hooks(), (1, 0, 0), "[{n}] events off: the hook still runs");
     }
+}
+
+#[tokio::test]
+async fn br1_to_br7_data_plane_and_embedder_binary_reactions() {
+    br1_data_plane_binary_put_publishes_create_then_change().await;
+    br2_data_plane_binary_put_fires_the_hooks().await;
+    br3_binary_put_respects_the_registrant_read_gate().await;
+    br4_embedding_api_blob_put_publishes_and_fires().await;
+    br5_switching_between_json_and_binary_is_a_change().await;
+    br6_delete_of_a_binary_object_is_an_ordinary_delete().await;
+    br7_refused_data_plane_binary_writes_fire_nothing().await;
+}
+
+#[tokio::test]
+async fn br8_to_br12_verb_set_bytes_and_atomic_reactions() {
+    br8_verb_set_bytes_on_the_bound_object_publishes_and_fires().await;
+    br9_a_frame_with_set_and_set_bytes_reacts_once().await;
+    br10_verb_set_bytes_at_reacts_per_consistency_level().await;
+    br10b_verb_set_bytes_at_creating_an_object_publishes_on_create().await;
+    br11_atomic_frame_reacts_once_per_changed_object_and_a_trap_for_none().await;
+    br12_a_trapped_conditional_frame_publishes_nothing_for_the_bound_object().await;
+}
+
+#[tokio::test]
+async fn br13_to_br17_refusals_hook_depth_ordering_and_switches() {
+    br13_refused_verb_binary_writes_fire_nothing().await;
+    br14_a_hook_that_writes_bytes_is_bounded_by_the_hook_depth().await;
+    br15_the_bytes_are_held_before_the_reaction().await;
+    br16_quota_and_governed_creation_refusals_fire_nothing().await;
+    br17_the_hook_and_event_switches_apply_to_binary_writes().await;
 }

@@ -204,7 +204,6 @@ const READ_ALICE: &str = r#"["sub:alice"]"#;
 /// `onChange`: object `$policy` read `["sub:alice"]`, hook owner bob. The hook does not run, and
 /// exactly one `warn` line names the definition route, `bob` and `reason=not-readable`, and
 /// carries neither the concrete path nor the writer's subject.
-#[tokio::test]
 async fn onchange_hook_is_skipped_when_its_registrant_cannot_read() {
     each_backend!(gx, Opts::default(), {
         let route = format!("{}/{{id}}:onChange", gx.root());
@@ -236,7 +235,6 @@ async fn onchange_hook_is_skipped_when_its_registrant_cannot_read() {
 
 // 14
 /// `onCreate` with the same policy is skipped; with no `$policy` it fires.
-#[tokio::test]
 async fn oncreate_hook_is_skipped_when_its_registrant_cannot_read() {
     each_backend!(gx, Opts::default(), {
         let route = format!("{}/{{id}}:onCreate", gx.root());
@@ -253,7 +251,6 @@ async fn oncreate_hook_is_skipped_when_its_registrant_cannot_read() {
 // 15
 /// `onDelete` is gated on the pre-delete snapshot: a policy that denies the registrant skips; one
 /// that admits fires. (An empty snapshot cannot be produced over HTTP; see the report.)
-#[tokio::test]
 async fn ondelete_hook_is_gated_on_the_pre_delete_policy() {
     each_backend!(gx, Opts::default(), {
         let route = format!("{}/{{id}}:onDelete", gx.root());
@@ -278,7 +275,6 @@ async fn ondelete_hook_is_gated_on_the_pre_delete_policy() {
 // 15 (empty read set)
 /// An `onDelete` whose carried read set admits nobody is refused as `not-readable`, and the hook does
 /// not run.
-#[tokio::test]
 async fn an_empty_pre_delete_read_set_skips_the_hook() {
     each_backend!(gx, Opts::default(), {
         let route = format!("{}/{{id}}:onDelete", gx.root());
@@ -303,7 +299,6 @@ async fn an_empty_pre_delete_read_set_skips_the_hook() {
 // 16
 /// No fall-through: bob's `org/{id}` hook is refused, and alice's ancestor hook (alice can read)
 /// does not run in its place.
-#[tokio::test]
 async fn a_refused_hook_does_not_fall_through_to_an_ancestor_hook() {
     each_backend!(gx, Opts::default(), {
         let near = format!("{}/b/{{id}}:onChange", gx.root());
@@ -333,7 +328,6 @@ async fn a_refused_hook_does_not_fall_through_to_an_ancestor_hook() {
 // 17a
 /// The principal is the registrant, never the writer: the writer (alice) cannot read but bob can,
 /// so the hook FIRES; the mirror case (writer reads, registrant cannot) is skipped in test 13.
-#[tokio::test]
 async fn the_gate_principal_is_the_registrant_not_the_writer() {
     each_backend!(gx, Opts::default(), {
         let route = format!("{}/{{id}}:onChange", gx.root());
@@ -350,7 +344,6 @@ async fn the_gate_principal_is_the_registrant_not_the_writer() {
 /// The gate principal is not the identity of a writing verb that runs as its owner: carol invokes
 /// alice's `runs_as=owner` verb, which writes alice's object. Alice (the verb's identity) can
 /// read, bob (the registrant) cannot: the hook is skipped.
-#[tokio::test]
 async fn a_runs_as_owner_writer_does_not_stand_in_for_the_registrant() {
     each_backend!(gx, Opts::default(), {
         let route = format!("{}/{{id}}:onChange", gx.root());
@@ -383,7 +376,6 @@ async fn deploy_poke(gx: &Gx, name: &str, target: &str) -> Resp {
 // 17c
 /// A registrant who could read the object only through a role, group, scope or claim in its token
 /// is refused: the hook runs as the subject-only principal, as a direct `get-at` by it would.
-#[tokio::test]
 async fn a_role_group_scope_or_claim_only_registrant_is_refused() {
     let Some(runner) = have_runner() else { return };
     let cases: [(&str, Value, &str); 4] = [
@@ -453,22 +445,18 @@ async fn write_path_is_gated(atomic: bool, bound: bool) {
     }
 }
 
-#[tokio::test]
 async fn gate_covers_a_bound_object_set() {
     write_path_is_gated(false, true).await;
 }
 
-#[tokio::test]
 async fn gate_covers_a_foreign_set_at() {
     write_path_is_gated(false, false).await;
 }
 
-#[tokio::test]
 async fn gate_covers_the_atomic_commit() {
     write_path_is_gated(true, false).await;
 }
 
-#[tokio::test]
 async fn gate_covers_the_atomic_commit_of_a_bound_set() {
     write_path_is_gated(true, true).await;
 }
@@ -477,7 +465,6 @@ async fn gate_covers_the_atomic_commit_of_a_bound_set() {
 /// An accessor-mediated write is gated too: a `PATCH` dispatched to a `{id}:update` accessor verb
 /// writes through `object.set`, so the hook fires for an object bob can read and is skipped for
 /// one he cannot.
-#[tokio::test]
 async fn gate_covers_an_accessor_mediated_write() {
     each_backend!(gx, Opts::default(), {
         let route = format!("{}/{{id}}:onChange", gx.root());
@@ -504,7 +491,6 @@ async fn gate_covers_an_accessor_mediated_write() {
 // 19
 /// A skip debits no quota. With a per-principal fuel cap of 1, one FIRED hook run exhausts
 /// bob's quota (control); a skipped one must leave it untouched.
-#[tokio::test]
 async fn a_skipped_hook_debits_no_quota() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
@@ -532,7 +518,6 @@ async fn a_skipped_hook_debits_no_quota() {
 
 // 20
 /// A paused hook on an unreadable object logs the paused line, not the read-gate line.
-#[tokio::test]
 async fn a_paused_hook_on_an_unreadable_object_logs_the_paused_line() {
     each_backend!(gx, Opts::default(), {
         let route = format!("{}/{{id}}:onChange", gx.root());
@@ -561,7 +546,6 @@ fn r4_change_events(gx: &Gx, topic: &str) -> usize {
 /// An empty-body write by a caller with no write authority fires no `onChange` hook and publishes
 /// no change event, whether the caller can read the object or not; the same object's next write by
 /// its owner does both (the intercept is live).
-#[tokio::test]
 async fn r4_empty_put_without_write_authority_fires_no_hook_and_publishes_no_event() {
     each_backend!(gx, Opts::default(), {
         let route = format!("{}/{{id}}:onChange", gx.root());
@@ -588,4 +572,32 @@ async fn r4_empty_put_without_write_authority_fires_no_hook_and_publishes_no_eve
             assert_eq!(r4_change_events(&gx, &obj), events + 1, "{what}: control: the owner's write publishes an event");
         }
     });
+}
+
+#[tokio::test]
+async fn hook_read_gate_lifecycle_pre_delete_and_principal_cases() {
+    onchange_hook_is_skipped_when_its_registrant_cannot_read().await;
+    oncreate_hook_is_skipped_when_its_registrant_cannot_read().await;
+    ondelete_hook_is_gated_on_the_pre_delete_policy().await;
+    an_empty_pre_delete_read_set_skips_the_hook().await;
+    a_refused_hook_does_not_fall_through_to_an_ancestor_hook().await;
+    the_gate_principal_is_the_registrant_not_the_writer().await;
+    a_runs_as_owner_writer_does_not_stand_in_for_the_registrant().await;
+    a_role_group_scope_or_claim_only_registrant_is_refused().await;
+}
+
+#[tokio::test]
+async fn hook_read_gate_verb_sets_atomic_and_accessor_cases() {
+    gate_covers_a_bound_object_set().await;
+    gate_covers_a_foreign_set_at().await;
+    gate_covers_the_atomic_commit().await;
+    gate_covers_the_atomic_commit_of_a_bound_set().await;
+    gate_covers_an_accessor_mediated_write().await;
+}
+
+#[tokio::test]
+async fn hook_read_gate_quota_paused_and_empty_put_cases() {
+    a_skipped_hook_debits_no_quota().await;
+    a_paused_hook_on_an_unreadable_object_logs_the_paused_line().await;
+    r4_empty_put_without_write_authority_fires_no_hook_and_publishes_no_event().await;
 }
