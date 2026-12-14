@@ -221,7 +221,12 @@ fn walk(v: &Value, root: &Value, ptr: &str) -> Result<(), String> {
                 },
                 Kind::Other => {
                     shape(k, x).or_else(bad)?;
-                    if !matches!(k.as_str(), "const" | "default" | "enum" | "examples") {
+                    if k == "dependentRequired" {
+                        // Its member names are property names, like those under `properties`; only the values are scanned.
+                        if let Value::Object(m) = x {
+                            m.iter().try_for_each(|(mk, mv)| identifiers(mv, &format!("{p}/{}", esc(mk))))?;
+                        }
+                    } else if !matches!(k.as_str(), "const" | "default" | "enum" | "examples") {
                         identifiers(x, &p)?;
                     }
                 }
@@ -632,6 +637,17 @@ mod tests {
         refused(json!({"dependentRequired": {"$id": "a"}}), "/dependentRequired");
         refused(json!({"dependentRequired": {"$id": [1]}}), "/dependentRequired");
         refused(json!({"dependentRequired": ["$id"]}), "/dependentRequired");
+    }
+
+    #[test]
+    fn dependent_required_is_a_keyword_only_where_a_schema_keyword_sits() {
+        // Inside an extension value names and keywords are not told apart, so its members are scanned.
+        refused(json!({"x-meta": {"dependentRequired": {"$id": ["a"]}}}), "/x-meta/dependentRequired/$id");
+        refused(json!({"x-meta": [{"dependentRequired": {"$anchor": ["a"]}}]}), "/x-meta/0/dependentRequired/$anchor");
+        // A property named dependentRequired holds a schema, so an identifier keyword in it is refused.
+        refused(json!({"properties": {"dependentRequired": {"$id": "x"}}}), "/properties/dependentRequired/$id");
+        ok(json!({"properties": {"dependentRequired": {"properties": {"$id": {}}}}}));
+        ok(json!({"const": {"dependentRequired": {"$id": 1}}}));
     }
 
     // ---- non-schema values at every schema position (restact#265) ----
