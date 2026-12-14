@@ -20,8 +20,8 @@ test_host_preflight
 # (run_deploy_round, run_deploy_auth_round) cover M9 task 2.
 #
 # Port/kill discipline: this suite runs its host on its OWN port and kills only by the PID lib.sh
-# recorded (`stop_host`) — it deliberately has no by-pattern kill (the older suites' by-path kill
-# lines would take down every other agent's host and bridge on a shared box).
+# recorded (`stop_host`) — it deliberately has no by-pattern kill (a kill by binary path
+# would take down every other agent's host and bridge on a shared box).
 M9_PORT="${M9_PORT:-18192}"
 BASE="http://127.0.0.1:$M9_PORT"
 
@@ -46,7 +46,7 @@ is_tool_error() { printf '%s' "$BODY" | jq -e '.result.isError == true' >/dev/nu
 
 run_default_round() {
   say "M9 — no new flags: every gated tool and argument is absent, reads are present, call-time refusal"
-  start_host "$HOSTENV" || exit 1
+  start_host "$HOSTENV" || { bad "start_host failed to start"; return 0; }
   mcp_start RESTACT_MCP_HOST_URL="$BASE"
 
   mcp_req tools/list '{}'
@@ -125,7 +125,7 @@ run_default_round() {
 run_flags_round() {
   say "M9 — flags set: gated tools and arguments appear; host_features echoes discovery"
   FILE_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/m9-admin.XXXXXX")
-  start_host "$HOSTENV" || exit 1
+  start_host "$HOSTENV" || { bad "start_host failed to start"; return 0; }
   mcp_start RESTACT_MCP_HOST_URL="$BASE" \
     RESTACT_MCP_ALLOW_VERB_ADMIN=1 RESTACT_MCP_ALLOW_REGISTRATIONS=true \
     RESTACT_MCP_FILE_ROOT="$FILE_ROOT" RESTACT_MCP_ALLOW_DATA_WRITES=true
@@ -170,7 +170,7 @@ run_flags_round() {
 
 run_options_round() {
   say "M9 — request options: stale if_match surfaces the host's 412; list filter; compact output"
-  start_host "$HOSTENV" || exit 1
+  start_host "$HOSTENV" || { bad "start_host failed to start"; return 0; }
   mcp_start RESTACT_MCP_HOST_URL="$BASE"
 
   mcp_req tools/call '{"name":"put_object","arguments":{"path":"library/book/1","value":{"title":"Dune","kind":"book"}}}'
@@ -237,7 +237,7 @@ run_options_round() {
 
 run_timeout_round() {
   say "M9 — RESTACT_MCP_REQUEST_TIMEOUT_SECS: a verb that outlives it is a timeout tool error"
-  start_host "$HOSTENV" || exit 1
+  start_host "$HOSTENV" || { bad "start_host failed to start"; return 0; }
   # wall_ms=20000 lifts the verb's own 2 s wall so the HOST never answers first with its own 504,
   # and fuel=100000000000 (the default RESTACT_MAX_VERB_FUEL ceiling) does the same for the 429
   # cpu-budget, whose default 200M a fast CPU burns in under 1 s. The only deadline that can
@@ -264,7 +264,7 @@ run_timeout_round() {
 
 run_ifmatch_scope_round() {
   say "ADR-0108 — if_match on the verb-management writes (verb-conditional-requests): a stale ETag is a 412 and the verb survives"
-  start_host "$HOSTENV" || exit 1
+  start_host "$HOSTENV" || { bad "start_host failed to start"; return 0; }
   RC=$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'content-type: text/javascript' \
     --data-binary 'function invoke(i){return {ok:true}}' "$BASE/v1/modules?verb=demo:keep&kind=function&lang=text/javascript")
   [ "$RC" = "201" ] || bad "seed of demo:keep failed (RC=$RC)"
@@ -330,7 +330,7 @@ policy_of() { curl -gs "$BASE/v1/$1/policy" | jq -S '.'; }
 
 run_deploy_round() {
   say "M9 task 2 — deploy_verb options: create, options redeploy refused, created, D12 echo"
-  start_host "$HOSTENV" || exit 1
+  start_host "$HOSTENV" || { bad "start_host failed to start"; return 0; }
   mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_ALLOW_VERB_ADMIN=1
 
   # --- create with runs_as=owner and invoker, plus a description and a wildcard call edge ---
@@ -493,7 +493,7 @@ run_deploy_round() {
 
 run_noconnector_round() {
   say "restactd#932 — on a connector-less host a script action holds no llm; a bridge options redeploy leaves that unchanged"
-  start_host "$HOSTENV" || exit 1
+  start_host "$HOSTENV" || { bad "start_host failed to start"; return 0; }
   if curl -gs "$BASE/.well-known/restact" | jq -e '.service.features | index("llm-connector") | not' >/dev/null 2>&1; then
     ok "default host does not advertise llm-connector"
   else
@@ -591,7 +591,7 @@ run_withhold_round() {
 
 run_etag_round() {
   say "ADR-0108 B1 — get_verb returns etags; if_match with them succeeds once and a stale one is a 412 (policy, props, rollback)"
-  start_host "$HOSTENV" || exit 1
+  start_host "$HOSTENV" || { bad "start_host failed to start"; return 0; }
   RC=$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'content-type: text/javascript' --data-binary 'function invoke(i){return {v:1}}' \
     "$BASE/v1/modules?verb=demo:et&kind=function&lang=text/javascript")
   [ "$RC" = "201" ] || bad "seed of demo:et failed (RC=$RC)"
@@ -657,7 +657,7 @@ run_deploy_auth_round() {
   local WIZ BOB
   WIZ=$(mint_sub wiz)
   BOB=$(mint_sub bob)
-  start_host "$HOSTENV" RESTACT_JWT_SECRET="$SECRET" || exit 1
+  start_host "$HOSTENV" RESTACT_JWT_SECRET="$SECRET" || { bad "start_host failed to start"; return 0; }
   # This host signs tokens: strict object binding by default (restact#282), so wiz creates the object first.
   req PUT "$BASE/v1/demo" '{"s":"anchor"}' "$WIZ"
   is_2xx || bad "create demo object as wiz ($RC): $BODY"
@@ -690,14 +690,14 @@ call() { mcp_req tools/call "$(jq -nc --arg n "$1" --argjson a "$2" '{name:$n,ar
 # .result is a real object (a JSON-RPC error has none) and is not a tool error.
 tool_ok() { printf '%s' "$BODY" | jq -e '(.result | type) == "object" and .result.isError != true' >/dev/null 2>&1; }
 # a tool error OR a JSON-RPC error: the call did not succeed.
-refused_call() { printf '%s' "$BODY" | jq -e '.result.isError == true' >/dev/null 2>&1; }
+refused_call() { printf '%s' "$BODY" | jq -e '(.result.isError == true) or (.error.code == -32602)' >/dev/null 2>&1; }
 # the policy of a route as sorted JSON with every matcher list normalised to an array.
 npolicy_of() { curl -gs "$BASE/v1/$1/policy" | jq -S '{owner, read: ([.read]|flatten), execute: ([.execute]|flatten), write: ([.write]|flatten)}'; }
 code_of() { curl -gs "$BASE/v1/$1/code"; }
 
 run_verb_admin_round() {
   say "M9 task 3 — verb admin tools: get_verb, verb_history, rollback_verb, set_verb_policy, set_verb_props, get_policy"
-  start_host "$HOSTENV" || exit 1
+  start_host "$HOSTENV" || { bad "start_host failed to start"; return 0; }
   local V1='function invoke(i){return {v:1}}' V2='function invoke(i){return {v:2}}'
   RC=$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'content-type: text/javascript' --data-binary "$V1" \
     "$BASE/v1/modules?verb=demo:adm&kind=function&lang=text/javascript")
@@ -917,7 +917,7 @@ run_verb_admin_round() {
 
 run_literal_route_round() {
   say "M9 task 3 — a literal route (%2F, dot segments, facet-bearing verb) never reaches a DIFFERENT verb"
-  start_host "$HOSTENV" || exit 1
+  start_host "$HOSTENV" || { bad "start_host failed to start"; return 0; }
   # `a%252Fb` in the query decodes to the literal route `a%2Fb:pol`; `a/b:pol` is the verb a raw
   # interpolation of it would hit, `demo:pol` the one `demo/../demo` would collapse to. The host
   # itself refuses a `demo/../demo` deploy, so only the verb it would collapse to is seeded.
@@ -979,7 +979,7 @@ run_literal_route_round() {
 
 run_verb_admin_gates_round() {
   say "M9 task 3 — gates: rollback_verb follows ALLOW_DEPLOY, set_verb_policy/props follow ALLOW_VERB_ADMIN"
-  start_host "$HOSTENV" || exit 1
+  start_host "$HOSTENV" || { bad "start_host failed to start"; return 0; }
   RC=$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'content-type: text/javascript' --data-binary 'function invoke(i){return {v:1}}' \
     "$BASE/v1/modules?verb=demo:gate&kind=function&lang=text/javascript")
   [ "$RC" = "201" ] || bad "seed of demo:gate failed (RC=$RC)"
@@ -1031,7 +1031,7 @@ run_verb_admin_gates_round() {
 
 run_source_bound_round() {
   say "M9 task 3 — get_verb source is bounded by RESTACT_MCP_MAX_SOURCE_BYTES (over the bound is an error, never a truncation)"
-  start_host "$HOSTENV" || exit 1
+  start_host "$HOSTENV" || { bad "start_host failed to start"; return 0; }
   local PAD SRC
   PAD=$(printf 'x%.0s' $(seq 1 200))
   SRC="function invoke(i){ /* $PAD */ return {big:true}; }"
@@ -1098,7 +1098,7 @@ MIN1="RESTACT_SCHEDULE_MIN_INTERVAL_SECS=1"
 
 m9r_call() { mcp_req tools/call "$(jq -nc --arg n "$1" --argjson a "$2" '{name:$n,arguments:$a}')"; }
 m9r_tool_ok() { printf '%s' "$BODY" | jq -e '(.result | type) == "object" and .result.isError != true' >/dev/null 2>&1; }
-m9r_refused_call() { printf '%s' "$BODY" | jq -e '.result.isError == true' >/dev/null 2>&1; }
+m9r_refused_call() { printf '%s' "$BODY" | jq -e '(.result.isError == true) or (.error.code == -32602)' >/dev/null 2>&1; }
 tool_names() { printf '%s' "$BODY" | jq -c '[.result.tools[].name]'; }
 has_tool() { printf '%s' "$BODY" | jq -e --arg t "$1" '[.result.tools[].name] | index($t) != null' >/dev/null 2>&1; }
 
@@ -1130,7 +1130,7 @@ SLOW_JS='function invoke(i) { return { finished: true, answer: 42 }; }'
 
 run_schedule_round() {
   say "M9 task 5 — a 1-second schedule is listed, fires, and is gone after delete_registration"
-  start_host "$HOSTENV" "$MIN1" || exit 1
+  start_host "$HOSTENV" "$MIN1" || { bad "start_host failed to start"; return 0; }
   deploy_js "demo:tick" action "" "" "$TICK_JS"
   is_2xx && ok "seed demo:tick (action that counts its firings in demo.ticks)" || bad "seed demo:tick ($RC): $BODY"
   mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_ALLOW_REGISTRATIONS=true
@@ -1206,7 +1206,7 @@ run_schedule_round() {
 
 run_subscription_round() {
   say "M9 task 5 — a subscription fires on a data-plane write"
-  start_host "$HOSTENV" "$MIN1" || exit 1
+  start_host "$HOSTENV" "$MIN1" || { bad "start_host failed to start"; return 0; }
   deploy_js "demo:react" action "" "" "$REACT_JS"
   is_2xx && ok "seed demo:react (action that sets demo.reacted)" || bad "seed demo:react ($RC): $BODY"
   mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_ALLOW_REGISTRATIONS=true
@@ -1249,7 +1249,7 @@ run_subscription_round() {
 
 run_operation_round() {
   say "M9 task 5 — get_operation returns the status of an async invocation"
-  start_host "$HOSTENV" || exit 1
+  start_host "$HOSTENV" || { bad "start_host failed to start"; return 0; }
   deploy_js "demo:slow" action "" "" "$SLOW_JS"
   is_2xx && ok "seed demo:slow" || bad "seed demo:slow ($RC): $BODY"
   mcp_start RESTACT_MCP_HOST_URL="$BASE"
@@ -1288,7 +1288,7 @@ run_operation_round() {
 
 m9r_run_gating_round() {
   say "M9 task 5 — gating: the flag, and the host's own features"
-  start_host "$HOSTENV" || exit 1
+  start_host "$HOSTENV" || { bad "start_host failed to start"; return 0; }
   mcp_start RESTACT_MCP_HOST_URL="$BASE"
   mcp_req tools/list '{}'
   if ! has_tool create_schedule && ! has_tool create_subscription && ! has_tool delete_registration \
@@ -1306,7 +1306,7 @@ m9r_run_gating_round() {
   stop_host
 
   # a host without `schedules`: no create_schedule, the rest still served
-  start_host "$HOSTENV" RESTACT_DISABLE_SCHEDULES=1 || exit 1
+  start_host "$HOSTENV" RESTACT_DISABLE_SCHEDULES=1 || { bad "start_host failed to start"; return 0; }
   mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_ALLOW_REGISTRATIONS=true
   mcp_req tools/list '{}'
   if ! has_tool create_schedule && has_tool create_subscription && has_tool list_registrations && has_tool delete_registration; then
@@ -1324,7 +1324,7 @@ m9r_run_gating_round() {
   stop_host
 
   # a host without event delivery: no verb-subscriptions token, so no create_subscription
-  start_host "$HOSTENV" RESTACT_DISABLE_EVENTS=1 || exit 1
+  start_host "$HOSTENV" RESTACT_DISABLE_EVENTS=1 || { bad "start_host failed to start"; return 0; }
   mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_ALLOW_REGISTRATIONS=true
   mcp_req tools/list '{}'
   if ! has_tool create_subscription && has_tool create_schedule; then
@@ -1342,4 +1342,6 @@ run_operation_round
 m9r_run_gating_round
 
 force_stop_host
+# Floor on executed rows (ok + bad): a section that silently does not run fails the suite.
+MCP_MIN_ROWS=140
 summary

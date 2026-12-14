@@ -79,7 +79,7 @@ VALIDATION_WHY=""
 
 run_envelope_round() {
   say "M14 - the result envelope: a granted 303, 201, 204, a body that says status, a cross-origin Location"
-  start_host "${HOSTENV[@]}" || exit 1
+  start_host "${HOSTENV[@]}" || { bad "start_host failed to start"; return 0; }
 
   dep hv:see action "http=true&redirects=same-origin&output_schema=$OUTSCHEMA_Q" \
     "function handle(i){ return {status: 303, headers: {Location: '/v1/notes/1'}}; }"
@@ -191,7 +191,7 @@ run_envelope_round() {
 
 run_error_round() {
   say "M14 - a 409 is the verb's own tool error carrying the envelope"
-  start_host "${HOSTENV[@]}" || exit 1
+  start_host "${HOSTENV[@]}" || { bad "start_host failed to start"; return 0; }
   dep hv:clash action "http=true&http_produces=text/plain" \
     "function handle(i){ return {status: 409, headers: {'content-type': 'text/plain'}, body: 'already exists'}; }"
   [ "$RC" = 201 ] || bad "seed hv:clash (RC=$RC)"
@@ -295,14 +295,14 @@ run_ceiling_round() {
   say "M14 - a tool whose header names leave the host's ceiling is annotated 'always 501 on this host'"
   local keep
   keep=$(mktemp -d "${TMPDIR:-/tmp}/m14-ceiling.XXXXXX")
-  start_host "${HOSTENV[@]}" RESTACT_DATA_DIR="$keep" RESTACT_VERB_HTTP_REQUEST_HEADERS=x-tenant,accept || exit 1
+  start_host "${HOSTENV[@]}" RESTACT_DATA_DIR="$keep" RESTACT_VERB_HTTP_REQUEST_HEADERS=x-tenant,accept || { bad "start_host failed to start"; return 0; }
   dep hv:outside action "http=true&request_headers=x-tenant" "function handle(i){ return {status: 200}; }"
   [ "$RC" = 201 ] || bad "seed hv:outside (RC=$RC)"
   dep hv:inside action "http=true&request_headers=accept" "function handle(i){ return {status: 200}; }"
   [ "$RC" = 201 ] || bad "seed hv:inside (RC=$RC)"
   stop_host
   # Restarted without the wider ceiling: the stored verb that names x-tenant now answers 501.
-  start_host "${HOSTENV[@]}" RESTACT_DATA_DIR="$keep" || exit 1
+  start_host "${HOSTENV[@]}" RESTACT_DATA_DIR="$keep" || { bad "start_host failed to start"; return 0; }
   local advertised
   advertised=$(curl -fsS "$BASE/.well-known/restact" | jq -c '.service.httpVerbs.requestHeaders')
   printf '%s' "$advertised" | jq -e 'index("x-tenant") == null and index("accept") != null' >/dev/null 2>&1 \
@@ -331,7 +331,7 @@ meta_of() { curl -gs -H "authorization: Bearer $ALICE" "$BASE/v1/$1/meta" | jq -
 
 run_deploy_round() {
   say "M14 - deploy_verb: HTTP parameters, runs_as behind verb admin, host warnings, options redeploy"
-  start_host "${HOSTENV[@]}" RESTACT_JWT_SECRET="$SECRET" || exit 1
+  start_host "${HOSTENV[@]}" RESTACT_JWT_SECRET="$SECRET" || { bad "start_host failed to start"; return 0; }
   for o in hr adv; do
     RC=$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: application/json' -H "authorization: Bearer $ALICE" -d '{"a":"1"}' "$BASE/v1/$o")
     [ "$RC" = 201 ] || bad "seed object $o (RC=$RC)"

@@ -24,15 +24,13 @@ test_host_preflight
 # tiny python3 stub server, so python3 is required (exit 2 without it). The stub listens on
 # M7_STUB_PORT (default 18197; set it to a free port when running suites side by side).
 
-command -v python3 >/dev/null 2>&1 || { echo "python3 not found (stub discovery server)"; exit 2; }
-
-# Port-scoped (restact#300): only a restactd listening on RESTACT_TEST_PORT; the old
-# the old by-binary-path kill took out every host/bridge on the machine.
+# Port-scoped (restact#300): only a restactd listening on RESTACT_TEST_PORT is touched; a kill by
+# binary path would take out every host and bridge on the machine.
 
 run_data_tools_round() {
   say "M7 — list_objects/get_object/put_object/delete_object: tools/list shape, round-trip, prefix, delete"
 
-  start_host || exit 1
+  start_host || { bad "start_host failed to start"; return 0; }
 
   mcp_start RESTACT_MCP_HOST_URL="$BASE"
 
@@ -215,7 +213,7 @@ run_data_tools_round() {
 run_write_gate_round() {
   say "M7 — RESTACT_MCP_ALLOW_DATA_WRITES=0: put_object/delete_object hidden and rejected, reads still work"
 
-  start_host || exit 1
+  start_host || { bad "start_host failed to start"; return 0; }
 
   mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_ALLOW_DATA_WRITES=0
 
@@ -257,7 +255,7 @@ run_write_gate_round() {
 run_instructions_round() {
   say "M7 — initialize instructions are spec-first: name the spec resource and list_objects"
 
-  start_host || exit 1
+  start_host || { bad "start_host failed to start"; return 0; }
 
   mcp_start RESTACT_MCP_HOST_URL="$BASE"
 
@@ -291,7 +289,7 @@ run_ancestor_claim_round() {
   ALICE_AG=$(mint_sub alice)
   BOB_AG=$(mint_sub bob)
 
-  start_host RESTACT_JWT_SECRET="$SECRET" || exit 1
+  start_host RESTACT_JWT_SECRET="$SECRET" || { bad "start_host failed to start"; return 0; }
 
   mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$ALICE_AG"
   mcp_req tools/call "$(jq -nc '{name:"put_object", arguments:{path:"claim/inner", value:{k:"v"}}}')"
@@ -325,7 +323,7 @@ run_ancestor_claim_round() {
 run_etag_round() {
   say "M7 / restact#201 — get_object returns the ETag that put_object's if_match needs"
 
-  start_host || exit 1
+  start_host || { bad "start_host failed to start"; return 0; }
 
   mcp_start RESTACT_MCP_HOST_URL="$BASE"
 
@@ -571,7 +569,7 @@ HOST_CAP=1048576
 
 call() { mcp_req tools/call "$(jq -nc --arg n "$1" --argjson a "$2" '{name:$n,arguments:$a}')"; }
 tool_ok() { printf '%s' "$BODY" | jq -e '(.result | type) == "object" and .result.isError != true' >/dev/null 2>&1; }
-refused_call() { printf '%s' "$BODY" | jq -e '.result.isError == true' >/dev/null 2>&1; }
+refused_call() { printf '%s' "$BODY" | jq -e '(.result.isError == true) or (.error.code == -32602)' >/dev/null 2>&1; }
 # the host's status for GET /v1/<path>, never following anything
 status_of() { curl -gs -o /dev/null -w '%{http_code}' "$BASE/v1/$1"; }
 
@@ -581,7 +579,7 @@ make_png() { { printf '\x89PNG\r\n\x1a\n\x00\xff\xfe'; head -c "$2" /dev/urandom
 run_roundtrip_round() {
   say "M9 task 4 — a PNG round-trips byte-identically with Content-Type and ETag"
   FILE_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/m9-blobs.XXXXXX")
-  start_host "$HOSTENV" "RESTACT_MAX_BLOB_BYTES=$HOST_CAP" || exit 1
+  start_host "$HOSTENV" "RESTACT_MAX_BLOB_BYTES=$HOST_CAP" || { bad "start_host failed to start"; return 0; }
   make_png "$FILE_ROOT/logo.png" 5000
   mkdir "$FILE_ROOT/dl"
   mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_FILE_ROOT="$FILE_ROOT" RESTACT_MCP_ALLOW_DATA_WRITES=true
@@ -688,7 +686,7 @@ run_roundtrip_round() {
 run_cap_round() {
   say "M9 task 4 — RESTACT_MCP_MAX_BLOB_BYTES refuses locally; the host's 413 surfaces"
   FILE_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/m9-blobs.XXXXXX")
-  start_host "$HOSTENV" "RESTACT_MAX_BLOB_BYTES=$HOST_CAP" || exit 1
+  start_host "$HOSTENV" "RESTACT_MAX_BLOB_BYTES=$HOST_CAP" || { bad "start_host failed to start"; return 0; }
   head -c 500 /dev/urandom >"$FILE_ROOT/ok.bin"
   head -c 2000 /dev/urandom >"$FILE_ROOT/over.bin"
   head -c $((HOST_CAP * 2)) /dev/urandom >"$FILE_ROOT/huge.bin"
@@ -736,7 +734,7 @@ run_confinement_round() {
   say "M9 task 4 — root escapes and facet paths are refused before anything reaches the host"
   FILE_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/m9-blobs.XXXXXX")
   OUTSIDE=$(mktemp -d "${TMPDIR:-/tmp}/m9-blobs.XXXXXX")
-  start_host "$HOSTENV" || exit 1
+  start_host "$HOSTENV" || { bad "start_host failed to start"; return 0; }
   make_png "$FILE_ROOT/logo.png" 200
   echo "secret" >"$OUTSIDE/secret.txt"
   mkdir "$FILE_ROOT/sub"
@@ -783,7 +781,7 @@ run_confinement_round() {
 m9b_run_gating_round() {
   say "M9 task 4 — gates: no root means no blob tools; data writes off means no put_blob"
   FILE_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/m9-blobs.XXXXXX")
-  start_host "$HOSTENV" || exit 1
+  start_host "$HOSTENV" || { bad "start_host failed to start"; return 0; }
   mcp_start RESTACT_MCP_HOST_URL="$BASE"
   mcp_req tools/list '{}'
   if printf '%s' "$BODY" | jq -e '[.result.tools[].name] | (index("put_blob") == null) and (index("get_blob") == null)' >/dev/null 2>&1; then
@@ -812,7 +810,7 @@ m9b_run_gating_round() {
 run_overwrite_gate_round() {
   say "#1012 — get_blob overwrite needs RESTACT_MCP_ALLOW_DATA_WRITES; a replaced file is 0600"
   FILE_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/m9-blobs.XXXXXX")
-  start_host "$HOSTENV" || exit 1
+  start_host "$HOSTENV" || { bad "start_host failed to start"; return 0; }
   # seed the blob straight on the host: put_blob is not listed with data writes off
   printf '\x89PNG\r\n\x1a\n\x00\xff\xfe' >"$FILE_ROOT/seed.png"
   [ "$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: image/png' --data-binary @"$FILE_ROOT/seed.png" "$BASE/v1/art/seed")" = "201" ] \
@@ -882,7 +880,7 @@ run_overwrite_gate_round() {
 run_binary_read_round() {
   say "#1171 — get_object and resources/read return a binary body byte-exact (image block / blob contents)"
   FILE_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/m9-blobs.XXXXXX")
-  start_host "$HOSTENV" || exit 1
+  start_host "$HOSTENV" || { bad "start_host failed to start"; return 0; }
   make_png "$FILE_ROOT/pic.png" 3000
   [ "$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: image/png' --data-binary @"$FILE_ROOT/pic.png" "$BASE/v1/art/pic")" = "201" ] \
     && ok "seeded art/pic on the host" || bad "could not seed art/pic on the host"
@@ -918,4 +916,6 @@ run_overwrite_gate_round
 run_binary_read_round
 
 force_stop_host
+# Floor on executed rows (ok + bad): a section that silently does not run fails the suite.
+MCP_MIN_ROWS=110
 summary

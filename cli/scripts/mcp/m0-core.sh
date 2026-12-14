@@ -7,7 +7,12 @@ cd "$(dirname "$0")" || exit 1
 
 require_jq
 require_host_bin
-require_js_runner
+# Only the rounds that deploy JavaScript need the runner; the M1 resource rounds run without it.
+js_runner_or_fail() {
+  [ -f "$JS_RUNNER_WASM" ] && return 0
+  bad "js-runner wasm not built at $JS_RUNNER_WASM (bash scripts/build-js-runner.sh)"
+  return 1
+}
 [ -x "$VBIN" ] || { echo "restact not built at $VBIN; build: cargo build -p restact"; exit 2; }
 
 test_host_kill_port
@@ -18,8 +23,8 @@ test_host_preflight
 # errors. Needs the restactd build + js-runner (repo root).
 
 
-# Port-scoped (restact#300): only a restactd listening on RESTACT_TEST_PORT; the old
-# the old by-binary-path kill took out every host/bridge on the machine.
+# Port-scoped (restact#300): only a restactd listening on RESTACT_TEST_PORT is touched; a kill by
+# binary path would take out every host and bridge on the machine.
 
 WIZ_JWT=$(mint_sub wiz)
 
@@ -31,9 +36,10 @@ GREET_JS='function invoke(input) {
 }'
 
 m0_run_anonymous_round() {
+  js_runner_or_fail || return 0
   say "M0 — anonymous host: discovery, invoke, action side effect, problem mapping"
 
-  start_host || exit 1
+  start_host || { bad "start_host failed to start"; return 0; }
 
   # -- seed two JS verbs + one that throws (for the problem-mapping assertion below) ----------
 
@@ -158,9 +164,10 @@ m0_run_anonymous_round() {
 }
 
 m0_run_auth_round() {
+  js_runner_or_fail || return 0
   say "M0 — authenticated host: owner execute succeeds, anonymous denied (401), bridge stays up"
 
-  start_host RESTACT_JWT_SECRET="$SECRET" || exit 1
+  start_host RESTACT_JWT_SECRET="$SECRET" || { bad "start_host failed to start"; return 0; }
 
   # This host signs tokens, so it defaults to strict object binding (restact#282): a verb deploys only
   # onto an existing object its subject owns. wiz creates the demo object first.
@@ -251,29 +258,29 @@ m0_run_auth_round
 # workaround.
 
 
-# Port-scoped (restact#300): only a restactd listening on RESTACT_TEST_PORT; the old
-# the old by-binary-path kill took out every host/bridge on the machine.
+# Port-scoped (restact#300): only a restactd listening on RESTACT_TEST_PORT is touched; a kill by
+# binary path would take out every host and bridge on the machine.
 
 WIZ_JWT=$(mint_sub wiz)
 
 m1_run_anonymous_round() {
   say "M1 — anonymous host: object-listing, paging, data-plane read, \$-field pass-through, errors"
 
-  start_host || exit 1
+  start_host || { bad "start_host failed to start"; return 0; }
 
   # -- seed 3 objects via curl (precondition, not an assert — verified with a direct GET below) --
   local n
   for n in 1 2 3; do
     req PUT "$BASE/v1/library/book/$n" "{\"title\":\"Book $n\",\"pages\":\"$((n * 100))\"}"
     if [ "$RC" != 201 ]; then
-      echo "seed library/book/$n failed ($RC): $BODY"
-      exit 1
+      bad "seed library/book/$n failed ($RC): $BODY"
+      return 0
     fi
   done
   req GET "$BASE/v1/library/book/1"
   if ! is_2xx || ! printf '%s' "$BODY" | jq -e '.title == "Book 1"' >/dev/null 2>&1; then
-    echo "seed verification (GET library/book/1) failed ($RC): $BODY"
-    exit 1
+    bad "seed verification (GET library/book/1) failed ($RC): $BODY"
+    return 0
   fi
 
   # -- resources/list: exactly the 3 seeded book resources ---------------------------------------
@@ -398,13 +405,13 @@ m1_run_anonymous_round() {
 m1_run_auth_round() {
   say "M1 — JWT host: owner reads a read-restricted object; anonymous read is denied; bridge stays up"
 
-  start_host RESTACT_JWT_SECRET="$SECRET" || exit 1
+  start_host RESTACT_JWT_SECRET="$SECRET" || { bad "start_host failed to start"; return 0; }
 
   # -- seed as wiz, then restrict the object's read policy to owner-only (precondition) -----------
   req PUT "$BASE/v1/vault/secret" '{"title":"classified"}' "$WIZ_JWT"
   if [ "$RC" != 201 ]; then
-    echo "seed vault/secret as wiz failed ($RC): $BODY"
-    exit 1
+    bad "seed vault/secret as wiz failed ($RC): $BODY"
+    return 0
   fi
   # Default object policy is read:public (http-api.md ADR-0023/0031) — even under
   # RESTACT_JWT_SECRET, an anonymous caller can read an object it didn't write. Restrict read to
@@ -414,8 +421,8 @@ m1_run_auth_round() {
   # shellcheck disable=SC2016
   req PUT "$BASE/v1/vault/secret" '{"$policy":{"read":["owner"]}}' "$WIZ_JWT"
   if ! is_2xx; then
-    echo "restrict vault/secret read policy failed ($RC): $BODY"
-    exit 1
+    bad "restrict vault/secret read policy failed ($RC): $BODY"
+    return 0
   fi
 
   mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_BEARER="$WIZ_JWT"
@@ -481,8 +488,8 @@ m1_run_auth_round
 # (unlike m1-resources.sh) it requires the js-runner, same as m0-bridge.sh.
 
 
-# Port-scoped (restact#300): only a restactd listening on RESTACT_TEST_PORT; the old
-# the old by-binary-path kill took out every host/bridge on the machine.
+# Port-scoped (restact#300): only a restactd listening on RESTACT_TEST_PORT is touched; a kill by
+# binary path would take out every host and bridge on the machine.
 
 # -- JS verb sources (same "parse input, fall back to {}" idiom as m0-bridge.sh's GREET_JS) -------
 
@@ -507,9 +514,10 @@ SHOUT_JS_V2='function invoke(input) {
 BROKEN_JS='function invoke( { return'
 
 run_gated_round() {
+  js_runner_or_fail || return 0
   say "M2 — RESTACT_MCP_ALLOW_DEPLOY=false: deploy_verb/delete_verb hidden from discovery AND rejected at the call layer"
 
-  start_host || exit 1
+  start_host || { bad "start_host failed to start"; return 0; }
 
   mcp_start RESTACT_MCP_HOST_URL="$BASE" RESTACT_MCP_ALLOW_DEPLOY=false
 
@@ -538,9 +546,10 @@ run_gated_round() {
 }
 
 run_forge_loop_round() {
+  js_runner_or_fail || return 0
   say "M2 — the forge loop: deploy, notification, list, call, redeploy, broken source, delete, notification"
 
-  start_host || exit 1
+  start_host || { bad "start_host failed to start"; return 0; }
 
   # One coproc session spans the whole loop — the mid-session notification observation
   # (deploy -> list_changed -> the SAME session sees the new tool) is the point of the design.
@@ -727,8 +736,8 @@ run_forge_loop_round
 # missing something).
 
 
-# Port-scoped (restact#300): only a restactd listening on RESTACT_TEST_PORT; the old
-# the old by-binary-path kill took out every host/bridge on the machine.
+# Port-scoped (restact#300): only a restactd listening on RESTACT_TEST_PORT is touched; a kill by
+# binary path would take out every host and bridge on the machine.
 
 # -- seed_library: idempotent seeder for the M3 forge-loop demo, inlined here.
 # 8 `library/book/<n>` objects, each `{title, pages}` (pages as a numeric STRING —
@@ -807,12 +816,13 @@ TOTAL_PAGES_JS='function invoke(input) {
 }'
 
 run_forge_loop_demo() {
+  js_runner_or_fail || return 0
   say "M3 — the forge loop: no tool for the aggregate -> deploy -> list_changed -> call -> delete"
 
-  start_host || exit 1
+  start_host || { bad "start_host failed to start"; return 0; }
 
   # -- seed the library (seed_library, above) -----------------------------------------
-  seed_library || { echo "seed_library failed"; exit 1; }
+  seed_library || { bad "seed_library failed"; return 0; }
   req GET "$BASE/v1/library/book/1"
   if is_2xx && printf '%s' "$BODY" | jq -e '.title == "Dune" and .pages == "100"' >/dev/null 2>&1; then
     ok "seed_library: library/book/1 reads back {title: Dune, pages: 100}"
@@ -823,16 +833,11 @@ run_forge_loop_demo() {
   # -- idempotency: re-run seed_library a SECOND time, right now, while THIS host is
   # still up and already holds the 8 books just seeded above -------------------------
   #
-  # WHY this assert exists: seed_library must be re-runnable without error against an
-  # already-seeded host (PUT's upsert semantics). But every suite round here goes
-  # through start_host, which hands out a FRESH mktemp data dir every time — so running
-  # this suite (or `make ci`) twice back to back never actually re-seeds a populated
-  # host; each round seeds a virgin one. That made an earlier "verified by running make
-  # ci twice" claim an inference from PUT semantics, not an observation of the real
-  # thing. This is the one place in the repo where the host is genuinely already-seeded
-  # when seed_library runs again — so re-seed it for real and check nothing moved:
-  # second run exits 0, AND the host still has exactly the 8 expected library/book
-  # objects (GET /v1 collection listing, ADR-0028) with book-1's value unchanged.
+  # seed_library must be re-runnable against an already-seeded host (PUT's upsert semantics). A
+  # round that boots a virgin host never re-seeds one, and a reset host is empty again, so this is
+  # the one place a populated host is re-seeded for real: the second run exits 0, AND the host
+  # still has exactly the 8 expected library/book objects (GET /v1 listing, ADR-0028) with
+  # book-1's value unchanged.
   local second_book1_ok=false
   if seed_library; then
     req GET "$BASE/v1/library/book/1"
@@ -990,8 +995,8 @@ run_forge_loop_demo
 # see m6-advertised-openapi.sh for the suite dedicated to the resolution chain itself.
 
 
-# Port-scoped (restact#300): only a restactd listening on RESTACT_TEST_PORT; the old
-# the old by-binary-path kill took out every host/bridge on the machine.
+# Port-scoped (restact#300): only a restactd listening on RESTACT_TEST_PORT is touched; a kill by
+# binary path would take out every host and bridge on the machine.
 
 FIXTURE="fixtures/m5.openapi.yaml"
 
@@ -1073,9 +1078,10 @@ assert_openapi_startup_fails_fast() {
 }
 
 m5_run_suite() {
+  js_runner_or_fail || return 0
   say "M5 — cold-start affordances: OpenAPI enrichment, annotations, guide, templates, instructions, D8/D9"
 
-  start_host || exit 1
+  start_host || { bad "start_host failed to start"; return 0; }
 
   # -- seed: the fixture-described verb, a host-only verb, an action, and one plain data
   # object (so resources/list has a real host object to sit alongside the guide) -------------
@@ -1552,8 +1558,8 @@ m5_run_suite
 # proves the env doc won, not the advertised one.
 
 
-# Port-scoped (restact#300): only a restactd listening on RESTACT_TEST_PORT; the old
-# the old by-binary-path kill took out every host/bridge on the machine.
+# Port-scoped (restact#300): only a restactd listening on RESTACT_TEST_PORT is touched; a kill by
+# binary path would take out every host and bridge on the machine.
 
 FIXTURE="fixtures/m5.openapi.yaml"
 
@@ -1570,12 +1576,13 @@ GREET_JS='function invoke(input) {
 }'
 
 m6_run_suite() {
+  js_runner_or_fail || return 0
   say "M6 — the bridge resolves its OpenAPI enrichment doc from the server itself (ADR-0054)"
 
   ### Round 1 — no RESTACT_MCP_OPENAPI at all: enrichment sourced from the host's own
   ### discovery-advertised /openapi.json ######################################################
 
-  start_host || exit 1
+  start_host || { bad "start_host failed to start"; return 0; }
   deploy_js "demo:greet" function "" "" "$GREET_JS"
   if [ "$RC" = 201 ]; then ok "seed demo:greet (201)"; else bad "seed demo:greet ($RC): $BODY"; fi
 
@@ -1659,7 +1666,7 @@ m6_run_suite() {
   fi
 
   # Now bring the host up (fresh data dir/process — same as any other round) and seed it.
-  start_host || exit 1
+  start_host || { bad "start_host failed to start"; return 0; }
   deploy_js "demo:greet" function "" "" "$GREET_JS"
   if [ "$RC" = 201 ]; then ok "seed demo:greet on the now-up host (201)"; else bad "seed demo:greet ($RC): $BODY"; fi
 
@@ -1685,7 +1692,7 @@ m6_run_suite() {
 
   local owner_jwt
   owner_jwt=$(mint_sub alice)
-  start_host RESTACT_JWT_SECRET="$SECRET" || exit 1
+  start_host RESTACT_JWT_SECRET="$SECRET" || { bad "start_host failed to start"; return 0; }
   req PUT "$BASE/v1/mine" '{"s":"anchor"}' "$owner_jwt"
   is_2xx || bad "create mine object as alice ($RC): $BODY"
   deploy_js "mine:priv" function "" "$owner_jwt" 'function invoke() { return { ok: true }; }'
@@ -1727,8 +1734,8 @@ m6_run_suite
 # (like m2-forge.sh) it requires the js-runner.
 
 
-# Port-scoped (restact#300): only a restactd listening on RESTACT_TEST_PORT; the old
-# the old by-binary-path kill took out every host/bridge on the machine.
+# Port-scoped (restact#300): only a restactd listening on RESTACT_TEST_PORT is touched; a kill by
+# binary path would take out every host and bridge on the machine.
 
 # -- JS verb sources (same "parse input, fall back to {}" idiom as m2-forge.sh) ------------------
 
@@ -1760,9 +1767,10 @@ TALLY_JS='function invoke(input) {
 NO_ENTRY_JS='function notInvoke() { return {}; }'
 
 run_invoke_loop_round() {
+  js_runner_or_fail || return 0
   say "M8 — invoke_verb: static schema, deploy-then-invoke without a re-list, out-of-band routes, action POST, unknown route, problem passthrough"
 
-  start_host || exit 1
+  start_host || { bad "start_host failed to start"; return 0; }
 
   mcp_start RESTACT_MCP_HOST_URL="$BASE"
 
@@ -1854,9 +1862,10 @@ run_invoke_loop_round() {
 }
 
 run_gated_bridge_round() {
+  js_runner_or_fail || return 0
   say "M8 — deploy/data-write gates must NOT touch invoke_verb: still listed, still callable"
 
-  start_host || exit 1
+  start_host || { bad "start_host failed to start"; return 0; }
 
   # Seed before the bridge starts — this round's bridge has no deploy tools at all.
   deploy_js "demo:shout" function "" "" "$SHOUT_JS"
@@ -1891,4 +1900,6 @@ run_invoke_loop_round
 run_gated_bridge_round
 
 force_stop_host
+# Floor on executed rows (ok + bad): a section that silently does not run fails the suite.
+MCP_MIN_ROWS=105
 summary

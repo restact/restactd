@@ -10,6 +10,11 @@ require_host_bin
 require_js_runner
 command -v python3 >/dev/null 2>&1 || { echo "python3 not found"; exit 2; }
 [ -x "$VBIN" ] || { echo "restact not built at $VBIN; build: cargo build -p restact"; exit 2; }
+PROXY_PORT="${PROXY_PORT:-$((RESTACT_TEST_PORT + 1))}"
+if test_host_port_in_use "$PROXY_PORT"; then
+  echo "port $PROXY_PORT (the proxy's) is in use; set PROXY_PORT"
+  exit 2
+fi
 
 test_host_kill_port
 test_host_preflight
@@ -26,8 +31,8 @@ test_host_preflight
 # coproc client rather than HTTP.
 
 
-# Port-scoped (restact#300): only a restactd listening on RESTACT_TEST_PORT; the old
-# the old by-binary-path kill took out every host/bridge on the machine.
+# Port-scoped (restact#300): only a restactd listening on RESTACT_TEST_PORT is touched; a kill by
+# binary path would take out every host and bridge on the machine.
 
 HTTP_PORT="${HTTP_PORT:-18080}"
 WIZ_JWT=$(mint_sub wiz)
@@ -252,7 +257,7 @@ trap 'stop_http_bridge; stop_host2; mcp_stop; force_stop_host' EXIT
 run_stdio_round() {
   say "M4 — stdio unchanged: no RESTACT_MCP_LISTEN -> bridge still answers a stdio initialize"
 
-  start_host || exit 1
+  start_host || { bad "start_host failed to start"; return 0; }
 
   mcp_start RESTACT_MCP_HOST_URL="$BASE"
   if [ "$(printf '%s' "$BODY" | jq -r '.result.serverInfo.name // ""')" = "restact-mcp" ]; then
@@ -273,7 +278,7 @@ run_stdio_round() {
 run_http_basic_round() {
   say "M4 — HTTP basic (single anonymous host): initialize, tools/list, tools/call over Streamable HTTP"
 
-  start_host || exit 1
+  start_host || { bad "start_host failed to start"; return 0; }
 
   local greet_js='function invoke(input) {
     var body = {};
@@ -333,7 +338,7 @@ run_http_basic_round() {
 run_http_auth_round() {
   say "M4 — HTTP auth passthrough (JWT host): per-request bearer overrides env, no leakage, per-request identity on one session"
 
-  start_host RESTACT_JWT_SECRET="$SECRET" || exit 1
+  start_host RESTACT_JWT_SECRET="$SECRET" || { bad "start_host failed to start"; return 0; }
 
   local secret_js='function invoke() { return { secret: "top-secret" }; }'
   # This host signs tokens: strict object binding by default (restact#282), so wiz creates the object first.
@@ -465,8 +470,8 @@ run_http_auth_round() {
 run_multihost_anonymous_round() {
   say "M4 — multi-host (anonymous): tool prefixing, per-host call routing, resources/list merge, deploy_verb host arg"
 
-  start_host || exit 1
-  start_host2 || exit 1
+  start_host || { bad "start_host failed to start"; return 0; }
+  start_host2 || { bad "start_host2 failed to start"; return 0; }
 
   local mh_a_js='function invoke() { return { who: "host-a" }; }'
   local mh_b_js='function invoke() { return { who: "host-b" }; }'
@@ -565,8 +570,8 @@ run_multihost_anonymous_round() {
 run_multihost_bearer_round() {
   say "M4 — multi-host: per-host bearer env resolution (RESTACT_MCP_BEARER_ALPHA, no global RESTACT_MCP_BEARER)"
 
-  start_host RESTACT_JWT_SECRET="$SECRET" || exit 1
-  start_host2 RESTACT_JWT_SECRET="$SECRET" || exit 1
+  start_host RESTACT_JWT_SECRET="$SECRET" || { bad "start_host failed to start"; return 0; }
+  start_host2 RESTACT_JWT_SECRET="$SECRET" || { bad "start_host2 failed to start"; return 0; }
 
   local mh_a_js='function invoke() { return { who: "host-a" }; }'
   local mh_b_js='function invoke() { return { who: "host-b" }; }'
@@ -627,7 +632,7 @@ run_http_catalog_round() {
   alice_jwt=$(mint_sub alice)
   bob_jwt=$(mint_sub bob)
 
-  start_host RESTACT_JWT_SECRET="$SECRET" || exit 1
+  start_host RESTACT_JWT_SECRET="$SECRET" || { bad "start_host failed to start"; return 0; }
 
   # Strict object binding is the default on a host that signs tokens: each owner creates the
   # object first. A verb uploaded through POST /v1/modules is born owner-only for read and execute.
@@ -712,7 +717,7 @@ run_http_catalog_round
 # A 2026-07-28 request is stateless: every request carries `_meta` with the protocol version and the
 # client capabilities, with no initialize handshake. lib.sh's mcp_req/mcp_wait_notification are reused;
 # only the session start and the request metadata are local to this file.
-HTTP_PORT="${HTTP_PORT:-18081}"
+HTTP_PORT="${M12_HTTP_PORT:-18081}"
 
 
 
@@ -779,7 +784,7 @@ wait_ack() {
 
 run_listen_round() {
   say "M12 / restact#268 — 2026-07-28: subscriptions/listen is accepted and carries tools/list_changed"
-  start_host || exit 1
+  start_host || { bad "start_host failed to start"; return 0; }
   mcp26_start RESTACT_MCP_HOST_URL="$BASE"
 
   mcp26_req server/discover '{}'
@@ -878,7 +883,7 @@ run_listen_round() {
 
 run_filter_round() {
   say "M12 / restact#268 — a listen stream that did not ask for tools changes gets none; an unsupported category is not granted"
-  start_host || exit 1
+  start_host || { bad "start_host failed to start"; return 0; }
   mcp26_start RESTACT_MCP_HOST_URL="$BASE"
   mcp26_req server/discover '{}'
 
@@ -924,7 +929,7 @@ run_filter_round() {
 
 run_legacy_round() {
   say "M12 / restact#268 — an initialize-based (2025) session keeps receiving the plain notification"
-  start_host || exit 1
+  start_host || { bad "start_host failed to start"; return 0; }
   mcp_start RESTACT_MCP_HOST_URL="$BASE"   # lib.sh's handshake: initialize + notifications/initialized
   mcp_req tools/call "$(jq -nc --arg src "$SHOUT_JS" \
     '{name:"deploy_verb", arguments:{object:"demo", verb:"shout", kind:"function", source:$src, wall_ms:30000}}')"
@@ -968,7 +973,7 @@ run_legacy_round() {
 # one POST held open, and a deploy made by another POST reaches it.
 run_http_round() {
   say "M12 / restact#268 — Streamable HTTP: a subscriptions/listen POST receives tools/list_changed from a deploy on another POST"
-  start_host || exit 1
+  start_host || { bad "start_host failed to start"; return 0; }
   local port=$((HTTP_PORT)) url sse bridge_log bridge_pid
   url="http://127.0.0.1:$port/mcp"
   sse=$(mktemp "${TMPDIR:-/tmp}/m12-listen.XXXXXX")
@@ -1019,7 +1024,7 @@ run_http_round() {
 # and ends at once; cancelling one stream frees a slot for the next.
 run_capacity_round() {
   say "M12 / restact#268 — the listen stream cap: refused past 256, a cancel frees a slot"
-  start_host || exit 1
+  start_host || { bad "start_host failed to start"; return 0; }
   mcp26_start RESTACT_MCP_HOST_URL="$BASE"
   local n id
   for n in $(seq 1 256); do mcp26_listen '{"toolsListChanged":true}'; done
@@ -1064,7 +1069,7 @@ run_capacity_round() {
 # closed port in the refused case proves the refusal and not a wrong port or a bridge that never ran.
 run_shared_listener_round() {
   say "restact#985 — a listener sharing a file root or fallback bearer refuses to start without RESTACT_MCP_ALLOW_SHARED_LISTENER"
-  start_host || exit 1
+  start_host || { bad "start_host failed to start"; return 0; }
   local port=$((HTTP_PORT)) url root log pid rc _ up
   url="http://127.0.0.1:$port/mcp"
   root=$(mktemp -d "${TMPDIR:-/tmp}/m12-listen.XXXXXX")
@@ -1134,16 +1139,8 @@ run_shared_listener_round
 # a tool call and a resource read all have to work through it, and every request must reach the
 # proxy under the prefix (the proxy answers anything else 404 and logs it as a MISS).
 
-command -v python3 >/dev/null 2>&1 || { echo "python3 not found"; exit 2; }
-
-PROXY_PORT="${PROXY_PORT:-$((RESTACT_TEST_PORT + 1))}"
 PREFIX=/restact
 PBASE="http://127.0.0.1:$PROXY_PORT$PREFIX"
-
-if test_host_port_in_use "$PROXY_PORT"; then
-  echo "port $PROXY_PORT (the proxy's) is in use; set PROXY_PORT"
-  exit 2
-fi
 
 SHOUT_JS='function invoke(input) {
   var body = {};
@@ -1232,13 +1229,13 @@ m13_hit() { grep -qxF "HIT $1" "$PROXY_DIR/hits.log"; }
 run_prefix_round() {
   say "M13 — base URL with a path prefix ($PREFIX): discovery, a tool call and a resource read through a strip-prefix proxy"
 
-  start_host || exit 1
-  start_proxy || exit 1
+  start_host || { bad "start_host failed to start"; return 0; }
+  start_proxy || { bad "start_proxy failed to start"; return 0; }
 
   deploy_js "demo:shout" function "" "" "$SHOUT_JS"
-  is_2xx || { echo "seed deploy failed ($RC): $BODY"; exit 1; }
+  is_2xx || { bad "seed deploy failed ($RC): $BODY"; return 0; }
   req PUT "$BASE/v1/library/book/1" '{"title":"Book 1"}'
-  [ "$RC" = 201 ] || { echo "seed library/book/1 failed ($RC): $BODY"; exit 1; }
+  [ "$RC" = 201 ] || { bad "seed library/book/1 failed ($RC): $BODY"; return 0; }
 
   # The proxy is the only way to the host that the bridge is given; the prefix is its path.
   req GET "$PBASE/.well-known/restact"
@@ -1308,4 +1305,6 @@ run_prefix_round() {
 run_prefix_round
 
 force_stop_host
+# Floor on executed rows (ok + bad): a section that silently does not run fails the suite.
+MCP_MIN_ROWS=65
 summary

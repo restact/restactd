@@ -32,7 +32,7 @@ HOST_PID=""
 DATA_DIR=""
 HOST_ENV_SIG=""
 HOST_RESET_BEARER=""
-HOST_REUSE="${RESTACT_MCP_HOST_REUSE:-1}"
+HOST_REUSE="${RESTACT_MCP_HOST_REUSE:-0}"
 RC=""
 BODY=""
 
@@ -110,6 +110,13 @@ deploy_js() {
 }
 
 # --- host lifecycle (mktemp data dir, background, poll /healthz) -----------------------------
+#
+# Host reuse (RESTACT_MCP_HOST_REUSE=1, off by default): a reusable host is started with
+# RESTACT_ADMIN_RESET (public, or sub:mcp-reset-admin under HS256) and a later start_host with the
+# same env resets it through POST /admin/reset instead of booting. That reset operator and the
+# admin-reset feature are visible to discovery, operator and auth-posture assertions, and the reset
+# keeps the event bus, operation counter, identity key and compile caches, so a section opts in
+# (HOST_REUSE=1 around its rounds) only after checking it cannot observe any of that.
 
 # start_host [ENV=VAL ...] -> launches restactd over a fresh temp data dir, or reuses the
 # running host via POST /admin/reset when HOST_REUSE=1 and the env signature matches.
@@ -122,7 +129,7 @@ start_host() {
     esac
   done
   if [ "$HOST_REUSE" = 1 ] && [ "$reusable" = 1 ] && [ -n "$HOST_PID" ] && kill -0 "$HOST_PID" 2>/dev/null && [ "$HOST_ENV_SIG" = "$sig" ]; then
-    local rargs=(-s -o /dev/null -w '%{http_code}' -X POST "$BASE/admin/reset")
+    local rargs=(-s --max-time 10 -o /dev/null -w '%{http_code}' -X POST "$BASE/admin/reset")
     [ -n "$HOST_RESET_BEARER" ] && rargs+=(-H "authorization: Bearer $HOST_RESET_BEARER")
     if [ "$(curl "${rargs[@]}")" = 200 ]; then
       return 0
@@ -324,8 +331,14 @@ mcp_stop() {
   MCP_STDERR_LOG=""
 }
 
+# summary: MCP_MIN_ROWS is the suite's committed floor on executed rows (ok + bad); a section that
+# silently did not run leaves the count under it and fails the suite.
 summary() {
   printf '\n--- %d passed, %d failed ---\n' "$PASS" "$FAIL"
+  if [ -n "${MCP_MIN_ROWS:-}" ] && [ $((PASS + FAIL)) -lt "$MCP_MIN_ROWS" ]; then
+    printf 'FAIL : only %d rows ran, the suite floor is %d (a section did not run)\n' "$((PASS + FAIL))" "$MCP_MIN_ROWS"
+    return 1
+  fi
   [ "$FAIL" -eq 0 ]
 }
 

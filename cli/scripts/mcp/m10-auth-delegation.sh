@@ -8,8 +8,16 @@ cd "$(dirname "$0")" || exit 1
 require_jq
 require_host_bin
 require_js_runner
-command -v python3 >/dev/null 2>&1 || { echo "python3 not found"; exit 2; }
+command -v python3 >/dev/null 2>&1 || { echo "python3 not found (stub servers, recording sink)"; exit 2; }
 [ -x "$VBIN" ] || { echo "restact not built at $VBIN; build: cargo build -p restact"; exit 2; }
+CLI_BIN="${RESTACT_BIN:-$REPO_ROOT/target/debug/restact}"
+[ -x "$CLI_BIN" ] || { echo "restact binary missing at $CLI_BIN; build: cargo build -p restact"; exit 2; }
+# M11 needs the four ports above RESTACT_TEST_PORT free (sink, dead, listener); checked once up front.
+for pp in $((RESTACT_TEST_PORT + 1)) $((RESTACT_TEST_PORT + 2)) $((RESTACT_TEST_PORT + 3)); do
+  if python3 -I -c 'import socket,sys; s=socket.socket(); s.settimeout(1); sys.exit(0 if s.connect_ex(("127.0.0.1", int(sys.argv[1]))) == 0 else 1)' "$pp"; then
+    echo "m10: port $pp is in use; pick a RESTACT_TEST_PORT whose next three ports are free"; exit 2
+  fi
+done
 
 test_host_kill_port
 test_host_preflight
@@ -28,17 +36,12 @@ test_host_preflight
 # Port/kill discipline: own ports, killed only by the PID recorded (`stop_host`, STUB_PID).
 M10_PORT="${M10_PORT:-18195}"
 M10_STUB_PORT="${M10_STUB_PORT:-18196}"
-BASE="http://127.0.0.1:$M10_PORT"
-
-command -v python3 >/dev/null 2>&1 || { echo "python3 not found (stub discovery server)"; exit 2; }
-
-HOSTENV="RESTACT_BIND=127.0.0.1:$M10_PORT"
 BOUND_WORDING="a delegation refused this call"
 
 m10_call() { mcp_req tools/call "$(jq -nc --arg n "$1" --argjson a "$2" '{name:$n,arguments:$a}')"; }
 m10_tool_ok() { printf '%s' "$BODY" | jq -e '(.result | type) == "object" and .result.isError != true' >/dev/null 2>&1; }
 m10_tool_err() { printf '%s' "$BODY" | jq -e '.result.isError == true' >/dev/null 2>&1; }
-m10_refused_call() { printf '%s' "$BODY" | jq -e '.result.isError == true' >/dev/null 2>&1; }
+m10_refused_call() { printf '%s' "$BODY" | jq -e '(.result.isError == true) or (.error.code == -32602)' >/dev/null 2>&1; }
 m10_has_tool() { printf '%s' "$BODY" | jq -e --arg t "$1" '[.result.tools[].name] | index($t) != null' >/dev/null 2>&1; }
 m10_tool_text() { printf '%s' "$BODY" | jq -r '[.result.content[]?.text] | join(" ")'; }
 form_enc() { jq -rn --arg v "$1" '$v|@uri'; }
@@ -68,7 +71,7 @@ CAROL=$(mint_sub carol)
 
 run_listing_gate_round() {
   say "M10 — get_provenance is listed exactly when the host advertises object-provenance"
-  start_host "$HOSTENV" RESTACT_JWT_SECRET="$SECRET" || exit 1
+  start_host "$HOSTENV" RESTACT_JWT_SECRET="$SECRET" || { bad "host failed to start"; return 0; }
   mcp_start RESTACT_MCP_HOST_URL="$BASE"
   mcp_req tools/list '{}'
   m10_has_tool get_provenance && ok "against the reference host (advertises object-provenance), get_provenance is listed" \
@@ -159,11 +162,21 @@ m10_stop_stub() {
 }
 # lib.sh's EXIT trap does not know the stub: a failed round must not leave serve_forever behind
 # (it would hold the suite's stdout open, and its port).
-trap 'mcp_stop; force_stop_host; m10_stop_stub' EXIT
+# One trap for the whole file: every section's cleanup runs on any exit path, by recorded pid.
+cleanup_all() {
+  mcp_stop
+  force_stop_host
+  m10_stop_stub
+  local fn
+  for fn in cleanup_m15 cleanup_m16 cleanup_m17 cleanup_m11; do
+    declare -F "$fn" >/dev/null && "$fn"
+  done
+}
+trap cleanup_all EXIT
 
 run_provenance_round() {
   say "M10 — a provenance read, a stranger's refusal"
-  start_host "$HOSTENV" RESTACT_JWT_SECRET="$SECRET" || exit 1
+  start_host "$HOSTENV" RESTACT_JWT_SECRET="$SECRET" || { bad "host failed to start"; return 0; }
   # alice creates a private room object, bob is granted write on it; carol is a stranger
   req PUT "$BASE/v1/rooms/lobby" '{"topic":"hello","$policy":{"read":["owner","sub:bob"],"write":["owner","sub:bob"]}}' "$ALICE"
   is_2xx && ok "seed rooms/lobby as alice" || bad "seed rooms/lobby ($RC): $BODY"
@@ -207,7 +220,7 @@ run_provenance_round() {
 
 run_delegation_round() {
   say "M10 — boundVia in get_verb, deployedVia in verb_history, and the delegation-bound wording"
-  start_host "$HOSTENV" RESTACT_JWT_SECRET="$SECRET" || exit 1
+  start_host "$HOSTENV" RESTACT_JWT_SECRET="$SECRET" || { bad "host failed to start"; return 0; }
   req PUT "$BASE/v1/vault/note" '{"s":"v"}' "$ALICE"
   is_2xx || bad "seed vault/note ($RC): $BODY"
   # This host signs tokens: strict object binding by default (restact#282), so alice creates the
@@ -316,9 +329,153 @@ run_delegation_round() {
   stop_host
 }
 
-run_listing_gate_round
-run_provenance_round
-run_delegation_round
+run_m10() {
+  BASE="http://127.0.0.1:$M10_PORT"
+  HOSTENV="RESTACT_BIND=127.0.0.1:$M10_PORT"
+  run_listing_gate_round
+  run_provenance_round
+  run_delegation_round
+  force_stop_host
+}
+run_m10
+BASE="http://127.0.0.1:$RESTACT_TEST_PORT"
+
+# === M15: Bearer Per Host ===
+# M15 - a multi-host listening bridge never hands a client's own Authorization to a host its call
+# does not address. Two recording stub hosts sit behind one bridge: the client sends a token on
+# tools/list, resources/list and a call to host a, and host b's request log must never hold it.
+# Each stub's log is also asserted non-empty, so an unreached stub cannot pass vacuously.
+#
+# Ports: RESTACT_TEST_PORT+1 (stub a), +2 (stub b), +3 (the bridge's HTTP listener).
+M15_PORT_A=$((RESTACT_TEST_PORT + 1))
+M15_PORT_B=$((RESTACT_TEST_PORT + 2))
+M15_LISTEN_PORT=$((RESTACT_TEST_PORT + 3))
+M15_STUB_PID=""
+M15_PID_A=""; M15_PID_B=""; M15_BR_PID=""
+M15_WORK=""
+cleanup_m15() {
+  local p
+  for p in "$M15_BR_PID" "$M15_PID_A" "$M15_PID_B"; do
+    [ -n "$p" ] && { kill "$p" 2>/dev/null; wait "$p" 2>/dev/null; }
+  done
+  [ -n "$M15_WORK" ] && rm -rf "$M15_WORK"
+  M15_BR_PID=""; M15_PID_A=""; M15_PID_B=""; M15_WORK=""
+}
+run_m15() {
+M15_FIXTURE="$REPO_ROOT/cli/tests/fixtures/discovery-real.json"
+M15_WORK="$(mktemp -d "${TMPDIR:-/tmp}/restact-m15.XXXXXX")"
+M15_LOG_A="$M15_WORK/a.log"; M15_LOG_B="$M15_WORK/b.log"
+M15_PID_A=""; M15_PID_B=""; M15_BR_PID=""
+M15_CLIENT_TOK="client-tok-m15"
+
+
+# m15_start_stub <port> <log> -> serves discovery and an empty listing, records "PATH<TAB>AUTH" per request.
+m15_start_stub() {
+  python3 -I -c '
+import http.server, sys
+port, log, fixture = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+disc = open(fixture, "rb").read()
+class H(http.server.BaseHTTPRequestHandler):
+    def _rec(self):
+        with open(log, "a") as f:
+            f.write(self.path + "\t" + (self.headers.get("Authorization") or "-") + "\n")
+        if self.path.startswith("/.well-known/restact"):
+            body = disc
+        elif self.path == "/v1" or self.path.startswith("/v1?"):
+            body = b"{\"objects\":[]}"
+        else:
+            body = b"{\"ok\":true}"
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    do_GET = do_POST = do_PUT = do_DELETE = _rec
+    def log_message(self, *a): pass
+http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+' "$1" "$2" "$M15_FIXTURE" &
+  M15_STUB_PID=$!
+  for _ in $(seq 1 50); do
+    python3 -I -c 'import socket,sys; s=socket.socket(); s.settimeout(1); sys.exit(0 if s.connect_ex(("127.0.0.1", int(sys.argv[1]))) == 0 else 1)' "$1" && return 0
+    sleep 0.1
+  done
+  return 1
+}
+
+M15_LURL="http://127.0.0.1:$M15_LISTEN_PORT/mcp"
+m15_post() { # <json> [sid] -> RC, BODY, HDRS; always sends the client's token
+  local hdr args out
+  hdr=$(mktemp "$M15_WORK/hdr.XXXXXX")
+  args=(-sS -D "$hdr" -X POST "$M15_LURL" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream'
+        -H "Authorization: Bearer $M15_CLIENT_TOK" -w $'\n%{http_code}' --data-binary "$1")
+  [ -n "${2:-}" ] && args+=(-H "mcp-session-id: $2")
+  out=$(curl "${args[@]}"); RC="${out##*$'\n'}"; BODY="${out%$'\n'*}"
+  HDRS=$(tr -d '\r' <"$hdr"); rm -f "$hdr"
+}
+m15_json() { case "$BODY" in "{"*) printf '%s' "$BODY";; *) printf '%s\n' "$BODY" | grep '^data: {' | tail -1 | sed 's/^data: //';; esac; }
+m15_session() {
+  m15_post '{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"restact-mcp-blackbox","version":"0.0.0"}}}'
+  M15_SID=$(printf '%s\n' "$HDRS" | grep -i '^mcp-session-id:' | tail -1 | cut -d: -f2- | sed 's/^[[:space:]]*//')
+  [ -n "$M15_SID" ] || return 1
+  m15_post '{"jsonrpc":"2.0","method":"notifications/initialized"}' "$M15_SID"
+}
+M15_RPC_ID=10
+m15_rpc() { # <method> <params-json> -> BODY is the response envelope
+  M15_RPC_ID=$((M15_RPC_ID + 1))
+  m15_post "$(jq -nc --argjson id "$M15_RPC_ID" --arg m "$1" --argjson p "$2" '{jsonrpc:"2.0",id:$id,method:$m,params:$p}')" "$M15_SID"
+  BODY=$(m15_json)
+}
+
+say "M15 — multi-host listen: a client's Authorization reaches only the host its call addresses"
+
+m15_start_stub "$M15_PORT_A" "$M15_LOG_A"; M15_PID_A=$M15_STUB_PID
+m15_start_stub "$M15_PORT_B" "$M15_LOG_B"; M15_PID_B=$M15_STUB_PID
+[ -n "$M15_PID_A" ] && [ -n "$M15_PID_B" ] && ok "stub hosts a (:$M15_PORT_A) and b (:$M15_PORT_B) listening" || { bad "stubs did not start"; return 0; }
+
+env -u RESTACT_MCP_BEARER -u RESTACT_URL -u RESTACT_CONTEXT -u RESTACT_TOKEN \
+  RESTACT_MCP_HOSTS="a=http://127.0.0.1:$M15_PORT_A,b=http://127.0.0.1:$M15_PORT_B" \
+  RESTACT_MCP_BEARER_A="tok-a-m15" \
+  RESTACT_MCP_LISTEN="127.0.0.1:$M15_LISTEN_PORT" RESTACT_MCP_ALLOW_SHARED_LISTENER=1 \
+  "$VBIN" mcp >"$M15_WORK/br.out" 2>"$M15_WORK/br.err" </dev/null &
+M15_BR_PID=$!
+up=0
+for _ in $(seq 1 150); do
+  curl -sS -o /dev/null "$M15_LURL" >/dev/null 2>&1; [ $? -ne 7 ] && { up=1; break; }
+  kill -0 "$M15_BR_PID" 2>/dev/null || break
+  sleep 0.1
+done
+[ "$up" = 1 ] && ok "multi-host bridge listening on :$M15_LISTEN_PORT" || { bad "bridge did not start: $(head -c 300 "$M15_WORK/br.err")"; return 0; }
+
+if m15_session; then ok "client session opened with its own bearer"; else bad "initialize failed ($RC): $BODY"; return 0; fi
+: >"$M15_LOG_A"; : >"$M15_LOG_B"
+
+m15_rpc tools/list '{}'
+TOOL_A=$(printf '%s' "$BODY" | jq -r '[.result.tools[]?.name | select(startswith("a--") and contains("demo__greet"))][0] // empty')
+[ -n "$TOOL_A" ] && ok "tools/list answered with host a's tools ($TOOL_A)" || bad "tools/list has no a-- demo greet tool: $(printf '%s' "$BODY" | head -c 300)"
+m15_rpc resources/list '{}'
+m15_rpc resources/templates/list '{}'
+m15_rpc resources/read '{"uri":"restact-mcp:guide/authoring"}'
+
+# The intercept: both stubs were reached, so an empty match below means the token was withheld.
+[ -s "$M15_LOG_A" ] && ok "stub a was asked for discovery during the listings" || bad "stub a was never reached"
+[ -s "$M15_LOG_B" ] && ok "stub b was asked for discovery during the listings" || bad "stub b was never reached"
+if grep -q "$M15_CLIENT_TOK" "$M15_LOG_B"; then bad "listing: host b received the client's token: $(grep "$M15_CLIENT_TOK" "$M15_LOG_B" | head -2)"
+else ok "listing: host b never received the client's token"; fi
+if grep -q "$M15_CLIENT_TOK" "$M15_LOG_A"; then bad "listing: host a received the client's token: $(grep "$M15_CLIENT_TOK" "$M15_LOG_A" | head -2)"
+else ok "listing: host a never received the client's token either (it got its own)"; fi
+if grep -q "Bearer tok-a-m15" "$M15_LOG_A"; then ok "listing: host a was asked as its own configured identity"
+else bad "listing: host a never saw RESTACT_MCP_BEARER_A: $(head -3 "$M15_LOG_A")"; fi
+
+: >"$M15_LOG_A"; : >"$M15_LOG_B"
+if [ -n "$TOOL_A" ]; then
+  m15_rpc tools/call "$(jq -nc --arg n "$TOOL_A" '{name:$n,arguments:{}}')"
+  if grep -q "greet.*Bearer $M15_CLIENT_TOK" "$M15_LOG_A"; then ok "a call to host a carries the client's token to host a"
+  else bad "the call did not reach host a with the client's token: $(head -3 "$M15_LOG_A")"; fi
+  if grep -q "$M15_CLIENT_TOK" "$M15_LOG_B"; then bad "a call to host a leaked the client's token to host b"
+  else ok "a call to host a: host b never saw the client's token"; fi
+fi
+
+}
 
 # === M16: Foreign Actions ===
 # M16 - the bridge's gate on another principal's stateful actions (ADR-0190, restactd#1844).
@@ -333,9 +490,8 @@ run_delegation_round
 #
 # Ports: RESTACT_TEST_PORT (the host), +1 (a stub host that never advertises the scope).
 
-command -v python3 >/dev/null 2>&1 || { echo "python3 not found (stub host)"; exit 2; }
-[ -x "$VBIN" ] || { echo "restact not built at $VBIN; build: cargo build -p restact"; exit 2; }
-
+run_m16() {
+BASE="http://127.0.0.1:$RESTACT_TEST_PORT"
 STUB_PORT=$((RESTACT_TEST_PORT + 1))
 HOSTENV="RESTACT_BIND=127.0.0.1:$RESTACT_TEST_PORT"
 VAR=RESTACT_MCP_FOREIGN_ACTIONS
@@ -347,15 +503,15 @@ STUB_PIDS=""
 cleanup_m16() {
   local p
   mcp_stop
-  stop_host
+  force_stop_host
   for p in $STUB_PIDS; do kill "$p" 2>/dev/null; wait "$p" 2>/dev/null; done
   # shellcheck disable=SC2086
   rm -f "$STUB_LOG" $STUB_LOGS
+  STUB_PIDS=""; STUB_LOG=""; STUB_LOGS=""
 }
-trap 'cleanup_m16; m10_stop_stub' EXIT
 
 m16_call() { mcp_req tools/call "$(jq -nc --arg n "$1" --argjson a "$2" '{name:$n,arguments:$a}')"; }
-m16_refused_call() { printf '%s' "$BODY" | jq -e '.result.isError == true' >/dev/null 2>&1; }
+m16_refused_call() { printf '%s' "$BODY" | jq -e '(.result.isError == true) or (.error.code == -32602)' >/dev/null 2>&1; }
 m16_call_text() { printf '%s' "$BODY" | jq -r '[.result.content[]?.text] | join(" ")'; }
 m16_call_msg() { printf '%s' "$BODY" | jq -r '(.error.message // "") + " " + ([.result.content[]?.text] | join(" "))'; }
 list_tools() { mcp_req tools/list '{}'; }
@@ -378,7 +534,7 @@ PING='function invoke(i){ return "pong"; }'
 PEEK='function invoke(i){ return "peeked"; }'
 
 seed() {
-  start_host "$HOSTENV" RESTACT_JWT_SECRET="$SECRET" || exit 1
+  start_host "$HOSTENV" RESTACT_JWT_SECRET="$SECRET" || { bad "host failed to start"; return 0; }
   # Strict object binding: a verb's object exists before the verb is deployed on it.
   put_obj alice "$ALICE"; put_obj bob "$BOB"
   deploy "$ALICE" "alice:poke&kind=action&exec=public&object=allow" "$POKE"
@@ -698,6 +854,7 @@ if gated "the scoped call, a stale list, a shadowed route, a runs_as=owner actio
   hit bob/ro && bad "[runs_as=owner] wrote bob's object" || ok "[runs_as=owner] bob's object unchanged"
   mcp_stop
 fi
+}
 
 # === M17: Delegated Grants ===
 # M17 - `restact mcp` on a grant context. The bridge gets its bearer from the grant
@@ -712,13 +869,12 @@ fi
 
 
 
-CLI_BIN="${RESTACT_BIN:-$REPO_ROOT/target/debug/restact}"
-[ -x "$CLI_BIN" ] || { echo "restact binary missing at $CLI_BIN; build: cargo build -p restact"; exit 2; }
+run_m17() {
+BASE="http://127.0.0.1:$RESTACT_TEST_PORT"
 M17_WORK="$(mktemp -d "${TMPDIR:-/tmp}/restact-m17.XXXXXX")"
 CFGDIR="$M17_WORK/cfg"; CFG="$CFGDIR/config.toml"; HOMED="$M17_WORK/home"
 mkdir -p "$HOMED"
 cleanup_m17() { mcp_stop; force_stop_host; rm -rf "$M17_WORK"; }
-trap 'cleanup_m17; cleanup_m16; m10_stop_stub' EXIT
 
 ALICE=$(mint_sub alice)
 CLEAN=(-u RESTACT_MCP_HOST_URL -u RESTACT_MCP_HOSTS -u RESTACT_MCP_BEARER -u RESTACT_URL -u RESTACT_CONTEXT -u RESTACT_TOKEN)
@@ -730,7 +886,7 @@ m17_cli() {
   printf '%s' "${STDIN_DATA-}" | env -i PATH="$PATH" HOME="$HOMED" RESTACT_CONFIG="$CFG" "$CLI_BIN" "$@" >"$M17_WORK/m17_cli.out" 2>"$M17_WORK/m17_cli.err"
 }
 m17_call() { mcp_req tools/call "$(jq -nc --arg n "$1" --argjson a "$2" '{name:$n,arguments:$a}')"; }
-m17_refused_call() { printf '%s' "$BODY" | jq -e '.result.isError == true' >/dev/null 2>&1; }
+m17_refused_call() { printf '%s' "$BODY" | jq -e '(.result.isError == true) or (.error.code == -32602)' >/dev/null 2>&1; }
 m17_call_msg() { printf '%s' "$BODY" | jq -r '(.error.message // "") + " " + ([.result.content[]?.text] | join(" "))'; }
 m17_whoami_subject() {
   m17_call invoke_verb '{"route":"ctx:whoami"}'
@@ -742,7 +898,7 @@ deploy_pub() { # <route> <kind> <source>
 }
 
 say "M17 - restact mcp on a grant context"
-start_host RESTACT_IDENTITY_DISCLOSE_REAL=1 RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit || exit 1
+start_host RESTACT_IDENTITY_DISCLOSE_REAL=1 RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit || { bad "host failed to start"; return 0; }
 rc=$(deploy_pub ctx:whoami function 'function invoke() { return { subject: caller.isAnonymous() ? "anonymous" : caller.subject() }; }')
 if [ "$rc" = 201 ]; then ok "seed ctx:whoami (201)"; else bad "seed ctx:whoami ($rc)"; fi
 rc=$(deploy_pub ctx:poke action 'function invoke() { return "done"; }')
@@ -794,7 +950,8 @@ else bad "m17_call after grant rm: $BODY"; fi
 mcp_req ping '{}'
 if [ -z "$MCP_ERR" ]; then ok "the bridge is still up"; else bad "the bridge went away: $MCP_ERR"; fi
 mcp_stop
-stop_host
+force_stop_host
+}
 
 # === M11: CLI Context ===
 # M11 — `restact mcp` takes its host and bearer from the selected CLI context (restact#486, design
@@ -818,21 +975,15 @@ stop_host
 # recording sink, section 9b, bound after m11's host has stopped; held by another process it SKIPs,
 # or fails when CI is set).
 
-command -v python3 >/dev/null 2>&1 || { echo "this suite needs python3 for the recording sink"; exit 2; }
-
+run_m11() {
+BASE="http://127.0.0.1:$RESTACT_TEST_PORT"
 
 SINK_PORT=$((RESTACT_TEST_PORT + 1))
 DEAD_PORT=$((RESTACT_TEST_PORT + 2))
 SINK_URL="http://127.0.0.1:$SINK_PORT"
 DEAD_URL="http://127.0.0.1:$DEAD_PORT"
 LISTEN_PORT=$((RESTACT_TEST_PORT + 3))
-for pp in "$SINK_PORT" "$DEAD_PORT" "$LISTEN_PORT"; do
-  if python3 -I -c 'import socket,sys; s=socket.socket(); s.settimeout(1); sys.exit(0 if s.connect_ex(("127.0.0.1", int(sys.argv[1]))) == 0 else 1)' "$pp"; then
-    echo "m11: port $pp is in use; pick a RESTACT_TEST_PORT whose next three ports are free"; exit 2
-  fi
-done
 
-CLI_BIN="${RESTACT_BIN:-$REPO_ROOT/target/debug/restact}"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/restact-m11.XXXXXX")"
 CFGDIR="$WORK/cfg"; CFG="$CFGDIR/config.toml"; CRED="$CFGDIR/credentials.toml"; HOMED="$WORK/home"
 SINK_LOG="$WORK/sink.log"; SINK_PID=""; BR_PID=""
@@ -843,7 +994,6 @@ cleanup_m11() {
   [ -n "$SINK_PID" ] && { kill "$SINK_PID" 2>/dev/null; wait "$SINK_PID" 2>/dev/null; }
   rm -rf "$WORK"
 }
-trap 'cleanup_m11; cleanup_m17; cleanup_m16; m10_stop_stub; mcp_stop; force_stop_host' EXIT
 
 ALICE=$(mint_sub alice)
 BOB=$(mint_sub bob)
@@ -896,12 +1046,10 @@ whoami_subject() {
   printf '%s' "$BODY" | jq -r '.result.structuredContent.subject // "NONE"' 2>/dev/null
 }
 
-[ -x "$CLI_BIN" ] || { echo "restact binary missing at $CLI_BIN; build: cargo build -p restact"; exit 2; }
-
 say "M11 — restact mcp: host and bearer from the selected context"
 
 # Which token was sent is proved by the name the verb reads, so verbs see real identities (ADR-0173 D1).
-start_host RESTACT_IDENTITY_DISCLOSE_REAL=1 RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit || exit 1
+start_host RESTACT_IDENTITY_DISCLOSE_REAL=1 RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit || { bad "host failed to start"; return 0; }
 # exec=public: the verb must run for any caller (anonymous included) so the subject it reports is the
 # only thing that differs between the rows.
 out=$(curl -gs -w $'\n%{http_code}' -X POST -H 'content-type: text/javascript' -H "authorization: Bearer $ROOT_JWT" \
@@ -1329,4 +1477,16 @@ else
 fi
 
 force_stop_host
+}
+
+run_m15
+cleanup_m15
+run_m16
+cleanup_m16
+run_m17
+cleanup_m17
+run_m11
+cleanup_m11
+# Floor on executed rows (ok + bad): a section that silently does not run fails the suite.
+MCP_MIN_ROWS=200
 summary
