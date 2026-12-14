@@ -572,6 +572,17 @@ mode_wording() {
   esac
 }
 
+# accessor_wording <mode> -> the refusal a put_object through another principal's accessor must give:
+# refuse is refused by the bridge; read-only without the scope is refused by the bridge too, saying why;
+# read-only with the scope is sent scoped and the host answers 403 "outside this request's write scope".
+accessor_wording() {
+  case "$1" in
+    refuse) printf "another principal's .update. accessor, and %s=refuse does not run it" "$VAR" ;;
+    *) if [ "$HAS_SCOPE" = 1 ]; then printf "outside this request.s write scope"
+       else printf '%s=read-only does not run it here, because host .* does not advertise' "$VAR"; fi ;;
+  esac
+}
+
 # gated <what> succeeds when the host honours the scope and emits the marker; else it says what skips.
 gated() {
   [ "$HAS_SCOPE" = 1 ] && [ "$HAS_OWNED" = 1 ] && return 0
@@ -659,7 +670,7 @@ mcp_start RESTACT_MCP_HOST_URL="$BASE" "$VAR=refuse"
 list_tools
 [ -n "$(tool_named 'alice.*poke')" ] && ok "[no bearer] alice:poke stays listed under refuse" || bad "[no bearer] alice:poke hidden from an anonymous caller"
 m16_call invoke_verb '{"route":"alice:ping"}'
-m16_call_msg | grep -q "$VAR" && bad "[no bearer] the gate refused an anonymous call: $(m16_call_msg)" || ok "[no bearer] the gate did not act"
+m16_tool_ok && ! m16_call_msg | grep -q "$VAR" && ok "[no bearer] the gate did not act and the action ran" || bad "[no bearer] the anonymous call was refused or errored: $(m16_call_msg)"
 mcp_stop
 
 say "M16 - an accessor reached by put_object is gated like a verb call (a write outside its target)"
@@ -671,10 +682,16 @@ for mode in refuse read-only allow; do
     hit bob/acc && ok "[$mode] control: alice's accessor ran and wrote (the refusals below are not vacuous)" \
       || skip "[$mode] bob may not PUT alice, so the accessor never ran: $(m16_call_msg)"
   elif [ "$mode" = refuse ] || [ "$HAS_SCOPE" != 1 ] || [ "$HAS_OWNED" != 1 ]; then
-    refused_as tool "another principal's .update. accessor.*$(mode_wording "$mode")" && ok "[$mode] put_object on alice's accessor is refused" || bad "[$mode] put_object ran through a foreign accessor: $(m16_call_text)"
+    refused_as tool "$(accessor_wording "$mode")" && ok "[$mode] put_object on alice's accessor is refused" || bad "[$mode] put_object ran through a foreign accessor: $(m16_call_text)"
     REFUSAL=$(m16_call_msg)
     hit bob/acc && bad "[$mode] the accessor wrote bob's object" || ok "[$mode] bob's object is unchanged"
-    printf '%s' "$REFUSAL" | grep -q "$VAR" && ok "[$mode] the refusal names $VAR" || bad "[$mode] the refusal does not name $VAR: $REFUSAL"
+    if [ "$mode" = refuse ] || [ "$HAS_SCOPE" != 1 ]; then
+      printf '%s' "$REFUSAL" | grep -q "Nothing was sent. Set $VAR=allow to write as before" \
+        && ok "[$mode] the bridge refused locally, sent nothing, and names $VAR=allow" || bad "[$mode] not the bridge's local refusal: $REFUSAL"
+    else
+      printf '%s' "$REFUSAL" | grep -qi "write scope" \
+        && ok "[$mode] the call went out scoped and the host refused it by the write scope" || bad "[$mode] not the host's write-scope refusal: $REFUSAL"
+    fi
   fi
   mcp_stop
 done
