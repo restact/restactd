@@ -639,6 +639,10 @@ schedule-test: ## Schedules + topic subscriptions as registered resources, both 
 cas-test: build ## Object plane, both backends: If-Match + obj.setAtIf CAS (ADR-0061), obj.path() self-path (ADR-0080), atomic-invocation (ADR-0046), property removal (ADR-0127), object-capability parity, policy inheritance (ADR-0062), governed creation (ADR-0085), refusal-detail identity scrub
 	./scripts/cas-test.sh
 
+.PHONY: verb-contract-test
+verb-contract-test: build ## Verb boundary, both backends: attested host codes (ADR-0147), invocation write scope (ADR-0187), the http switch off after a restart, fenced records under isolation, the object path cap, queued JS promise work, the playground CORS preset (needs both runners)
+	./scripts/verb-contract-test.sh
+
 .PHONY: query-test
 query-test: build ## Verb-tier object query (obj.query): order/predicate pushdown, cursor paging, per-call limit cap, ACL parity, both backends (ADR-0071)
 	./scripts/query-test.sh
