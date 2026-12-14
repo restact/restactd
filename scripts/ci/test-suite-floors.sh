@@ -66,25 +66,25 @@ if [ "$(count "$T/r-test.sh")" = "$((base - 1))" ]; then pass "removing one help
 mkdir -p "$T/t/scripts/ci"
 cp "$S" "$T/t/scripts/a-test.sh"; cp "$S" "$T/t/scripts/b-test.sh"
 fl="$T/t/scripts/ci/suite-floors.txt"
-printf 'a-test.sh %s\nb-test.sh %s\n' "$base" "$base" >"$fl"
+printf 'a-test.sh %s 0\nb-test.sh %s 0\n' "$base" "$base" >"$fl"
 expect pass "a fixture at its floors" --root "$T/t"
-printf 'a-test.sh %s\nb-test.sh %s\n' "$base" "$((base + 1))" >"$fl"
+printf 'a-test.sh %s 0\nb-test.sh %s 0\n' "$base" "$((base + 1))" >"$fl"
 expect fail "a suite below its floor" --root "$T/t"
-printf 'a-test.sh %s\n' "$base" >"$fl"
+printf 'a-test.sh %s 0\n' "$base" >"$fl"
 out="$(bash "$CHECK" --root "$T/t" 2>&1)"
 case "$out" in *"scripts/b-test.sh has no floor"*"Add the line 'b-test.sh $base'"*) pass "a suite with no floor is refused with the line to add" ;; *) flunk "no-floor message: $out" ;; esac
-printf 'a-test.sh %s\nb-test.sh %s\ngone-test.sh 3\n' "$base" "$base" >"$fl"
+printf 'a-test.sh %s 0\nb-test.sh %s 0\ngone-test.sh 3 0\n' "$base" "$base" >"$fl"
 expect fail "a floor for a suite that no longer exists" --root "$T/t"
-printf 'a-test.sh %s\nb-test.sh lots\n' "$base" >"$fl"
+printf 'a-test.sh %s 0\nb-test.sh lots 0\n' "$base" >"$fl"
 expect fail "a non-numeric floor" --root "$T/t"
 
 # --update raises, adds, and keeps a stale line; --prune drops it
-printf 'a-test.sh 99\ngone-test.sh 3\n' >"$fl"
+printf 'a-test.sh 99 0\ngone-test.sh 3 0\n' >"$fl"
 bash "$CHECK" --update --root "$T/t" >/dev/null 2>&1
-if grep -qx 'a-test.sh 99' "$fl" && grep -qx "b-test.sh $base" "$fl" && grep -qx 'gone-test.sh 3' "$fl"; then pass "--update adds floors, never lowers one and never drops one"
+if grep -qx 'a-test.sh 99 0' "$fl" && grep -qx "b-test.sh $base 0" "$fl" && grep -qx 'gone-test.sh 3 0' "$fl"; then pass "--update adds floors, never lowers one and never drops one"
 else flunk "--update: $(tr '\n' '|' <"$fl")"; fi
 bash "$CHECK" --update --prune --root "$T/t" >/dev/null 2>&1
-if ! grep -q 'gone-test.sh' "$fl" && grep -qx 'a-test.sh 99' "$fl"; then pass "--update --prune drops only a floor whose suite is gone"
+if ! grep -q 'gone-test.sh' "$fl" && grep -qx 'a-test.sh 99 0' "$fl"; then pass "--update --prune drops only a floor whose suite is gone"
 else flunk "--prune: $(tr '\n' '|' <"$fl")"; fi
 
 # a suite with no countable site: --update refuses to write a zero floor
@@ -97,11 +97,11 @@ rm -f "$T/t/scripts/c-test.sh"
 # an empty count (the counter printed nothing) fails the check instead of slipping through the -lt test
 mkdir -p "$T/shim"
 printf '#!/bin/sh\nexit 0\n' >"$T/shim/python3"; chmod +x "$T/shim/python3"
-printf 'a-test.sh %s\nb-test.sh %s\n' "$base" "$base" >"$fl"
+printf 'a-test.sh %s 0\nb-test.sh %s 0\n' "$base" "$base" >"$fl"
 out="$(PATH="$T/shim:$PATH" bash "$CHECK" --root "$T/t" 2>&1)"; rc=$?
 if [ "$rc" -ne 0 ] && case "$out" in *"not a number"*) true ;; *) false ;; esac; then pass "an empty count fails the check"; else flunk "empty count passed (rc=$rc): $out"; fi
 
-# ---- quoting that used to blind the counter: a quote inside a command substitution inside a double-quoted string ----
+# ---- quoting that can blind a hand lexer: a quote inside a command substitution inside a double-quoted string ----
 N="$T/nest-test.sh"
 cat >"$N" <<'SUITE'
 x="$(printf '%s' "$y" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
@@ -153,6 +153,41 @@ for ln in $(grep -nE '^[[:space:]]*(body "|matrix "|\[ -n)' "$D" | cut -d: -f1);
   [ "$got" = "$want" ] || { flunk "deleting line $ln: want $want, got $got"; bad_d=1; }
 done
 [ "$bad_d" = 0 ] && pass "deleting any one call line lowers the count ($dl deletions)"
+
+# ---- more shell forms ----
+M="$T/forms-test.sh"
+printf 'n=$(( 1 << 2 ))\n(( n = 1 << 3 ))\nok "after arithmetic"\ncat <<EOF\nok "in heredoc"\nEOF\nok "last"\n' >"$M"
+if [ "$(count "$M")" = 2 ]; then pass "<< inside arithmetic is not a heredoc"; else flunk "arithmetic heredoc: want 2, got $(count "$M")"; fi
+printf 'function h1 { ok "a"; }\nh2() ( ok "b" )\nh1\nh2\n' >"$M"
+if [ "$(count "$M")" = 4 ]; then pass "function f { } and f() ( ) helpers are derived and their calls counted"; else flunk "function forms: want 4, got $(count "$M")"; fi
+for bad_src in "x=\$'never closes\nok \"a\"\n" 'x=`never closes\nok "a"\n'; do
+  printf "$bad_src" >"$M"
+  if python3 -I -B scripts/ci/suite-sites.py "$M" >/dev/null 2>&1; then flunk "an unclosed \$' or backtick was counted"; else pass "an unclosed \$' or backtick is refused"; fi
+done
+
+# ---- the conformance legs are all rooted ----
+C="scripts/conformance-test.sh"
+full="$(count "$C")"; dl=0; bad_c=0
+for ln in $(grep -nE '^[[:space:]]+(webhook_leg|httpoff_leg|identreal_leg|strict_leg|run_against) +"' "$C" | cut -d: -f1); do
+  sed "${ln}d" "$C" >"$T/conf-test.sh"; dl=$((dl + 1))
+  [ "$(count "$T/conf-test.sh")" -lt "$full" ] || { flunk "deleting $C:$ln did not lower the count"; bad_c=1; }
+done
+[ "$bad_c" = 0 ] && [ "$dl" -ge 6 ] && pass "deleting any leg call line of conformance-test.sh lowers the count ($dl deletions)"
+
+# ---- floors: a floor below the count is reported; the isolation floor holds and is never lowered ----
+R="$T/root"; mkdir -p "$R/scripts/ci"
+printf 'ok() { :; }\nstart RESTACT_ISOLATION=process\nok "a"\nok "b"\nstart RESTACT_ISOLATION=process\n# RESTACT_ISOLATION=process in a comment\n' >"$R/scripts/z-test.sh"
+printf 'z-test.sh 1 2\n' >"$R/scripts/ci/suite-floors.txt"
+out="$(bash "$CHECK" --root "$R" 2>&1)"; rc=$?
+if [ "$rc" = 0 ] && case "$out" in *"note: scripts/z-test.sh holds"*) true ;; *) false ;; esac; then pass "a floor below the count is reported as a note"; else flunk "stale floor not reported (rc=$rc): $out"; fi
+printf 'z-test.sh 2 3\n' >"$R/scripts/ci/suite-floors.txt"
+out="$(bash "$CHECK" --root "$R" 2>&1)"; rc=$?
+if [ "$rc" != 0 ] && case "$out" in *"RESTACT_ISOLATION=process 2 times, its floor is 3"*) true ;; *) false ;; esac; then pass "a backend leg that loses its isolation fails the check"; else flunk "isolation floor not enforced (rc=$rc): $out"; fi
+bash "$CHECK" --update --root "$R" >/dev/null 2>&1
+if grep -qx 'z-test.sh 2 3' "$R/scripts/ci/suite-floors.txt"; then pass "--update never lowers the isolation floor"; else flunk "--update lowered the isolation floor: $(cat "$R/scripts/ci/suite-floors.txt")"; fi
+printf 'z-test.sh 2\n' >"$R/scripts/ci/suite-floors.txt"
+out="$(bash "$CHECK" --root "$R" 2>&1)"; rc=$?
+if [ "$rc" != 0 ] && case "$out" in *"no isolation floor"*) true ;; *) false ;; esac; then pass "a line without an isolation floor is refused"; else flunk "missing isolation floor passed (rc=$rc): $out"; fi
 
 if [ "$fail" -eq 0 ]; then echo "test-suite-floors: all ok"; else echo "test-suite-floors: FAILED"; fi
 exit "$fail"

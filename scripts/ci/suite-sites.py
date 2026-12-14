@@ -16,7 +16,8 @@ SEPS = re.compile(r"&&|\|\||;;|;|\||&|\(|\)|[{}]|\n")
 WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=\S*\s*")
 LEAD = re.compile(r"(?:if|then|do|else|elif|while|until|time|!)(?:\s+|$)")
-DEF = re.compile(r"(?m)^[ \t]*([A-Za-z_][A-Za-z0-9_]*)[ \t]*\(\)[ \t]*")
+DEF = re.compile(r"(?m)^[ \t]*(?:function[ \t]+([A-Za-z_][A-Za-z0-9_]*)(?:[ \t]*\(\))?|([A-Za-z_][A-Za-z0-9_]*)[ \t]*\(\))[ \t]*")
+ISO = re.compile(r"RESTACT_ISOLATION=process")
 HEREDOC = re.compile(r"<<(-?)[ \t]*(?:'([^'\n]*)'|\"([^\"\n]*)\"|\\?([A-Za-z_][A-Za-z0-9_]*))")
 
 
@@ -29,9 +30,11 @@ class Lexer:
         self.s = text
         self.n = len(text)
         self.pending = []  # heredoc tags waiting for the next newline
+        self.skipped = []  # (start, end) of comments and heredoc bodies
 
     def heredocs(self, i):
         """i is just past a newline: skip the bodies of the pending heredocs."""
+        start = i
         for tag, dash in self.pending:
             while i < self.n:
                 j = self.s.find("\n", i)
@@ -41,6 +44,7 @@ class Lexer:
                 if (line.strip() if dash else line) == tag:
                     break
         self.pending = []
+        self.skipped.append((start, i))
         return i
 
     def skip_braces(self, i):
@@ -112,6 +116,8 @@ class Lexer:
                 continue
             out.append(self.s[i])
             i += 1
+        if i >= self.n:
+            raise Unbalanced("a backtick substitution never closes")
         return "".join(out), i + 1
 
     def code(self, i, nested):
@@ -125,7 +131,9 @@ class Lexer:
                 i += 2
             elif c == "#" and (i == 0 or self.s[i - 1] in " \t\n;(&|"):
                 j = self.s.find("\n", i)
-                i = self.n if j < 0 else j
+                j = self.n if j < 0 else j
+                self.skipped.append((i, j))
+                i = j
             elif c == "'":
                 j = self.s.find("'", i + 1)
                 if j < 0:
@@ -139,8 +147,13 @@ class Lexer:
                 i += 2
                 while i < self.n and self.s[i] != "'":
                     i += 2 if self.s[i] == "\\" else 1
+                if i >= self.n:
+                    raise Unbalanced("a $'...' string never closes")
                 i += 1
                 out.append("''")
+            elif self.s.startswith("((", i):
+                i = self.arith(i + 2)
+                out.append(" 0 ")
             elif self.s.startswith("$((", i):
                 i = self.arith(i + 3)
                 out.append(" 0 ")
@@ -204,28 +217,41 @@ def bodies(code):
     out = []
     for m in DEF.finditer(code):
         i = m.end()
-        if i >= len(code) or code[i] != "{":
+        if i >= len(code) or code[i] not in "{(":
             continue
+        op, cl = ("{", "}") if code[i] == "{" else ("(", ")")
         depth, j = 0, i
         while j < len(code):
-            if code[j] == "{":
+            if code[j] == op:
                 depth += 1
-            elif code[j] == "}":
+            elif code[j] == cl:
                 depth -= 1
                 if depth == 0:
                     break
             j += 1
-        out.append((m.group(1), code[i + 1:j]))
+        out.append((m.group(1) or m.group(2), code[i + 1:j]))
     return out
 
 
-def count(path, extra):
+def lex(path):
     with open(path, encoding="utf-8", errors="replace") as f:
         text = f.read()
+    lx = Lexer(text)
     try:
-        code, _ = Lexer(text).code(0, False)
+        code, _ = lx.code(0, False)
     except Unbalanced as e:
         sys.exit(f"{path}: cannot count, the lexer lost the quoting state: {e}")
+    return text, lx, code
+
+
+def iso_count(path):
+    """Occurrences of RESTACT_ISOLATION=process outside comments and heredoc bodies (quotes included)."""
+    text, lx, _ = lex(path)
+    return sum(1 for m in ISO.finditer(text) if not any(a <= m.start() < b for a, b in lx.skipped))
+
+
+def count(path, extra):
+    _, _, code = lex(path)
     helpers = {"ok", "bad"} | set(extra)
     fns = bodies(code)
     changed = True
@@ -240,5 +266,8 @@ def count(path, extra):
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
-        sys.exit("usage: suite-sites.py FILE [EXTRA_ROOT ...]")
+        sys.exit("usage: suite-sites.py [--iso] FILE [EXTRA_ROOT ...]")
+    if sys.argv[1] == "--iso":
+        print(iso_count(sys.argv[2]))
+        sys.exit(0)
     print(count(sys.argv[1], sys.argv[2:]))

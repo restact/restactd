@@ -186,10 +186,16 @@ cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 [ -f "$PY_RUNNER" ] || { [ "${RESTACT_REQUIRE_PY:-0}" = 1 ] && { echo "RESTACT_REQUIRE_PY=1 but the Python runner is unavailable ($PY_RUNNER)"; exit 2; }; echo "skip: Python runner not built (scripts/build-py-runner.sh)"; exit 0; }
 build_guest component demo || { echo "demo build failed"; exit 2; }
 
-# Host allowlist, CSRF/CORS and source-response headers live in the parent HTTP middleware; no worker IPC difference.
+# The Host, CORS, preflight and /mcp cells are parent middleware and run in-process only; the matrix (its CSRF cells
+# invoke a JS action that writes, and its witness check reads that write) and the identity-header case run on both backends.
 say "In-process backend"
 start_host || exit 1
 matrix inproc
+stop_host
+
+say "Process-isolation backend"
+start_host RESTACT_ISOLATION=process || exit 1
+matrix isolation
 stop_host
 
 say "[inproc] a CORS preflight that declares a body announces the close"
@@ -213,6 +219,11 @@ stop_host
 say "[inproc] trusted identity header (the #215(b) cookie-session-proxy exploit)"
 start_host RESTACT_TRUSTED_IDENTITY_HEADER=X-User || exit 1
 csrf_matrix "inproc+X-User" -H 'X-User: alice'
+stop_host
+
+say "[isolation] trusted identity header (the #215(b) cookie-session-proxy exploit)"
+start_host RESTACT_TRUSTED_IDENTITY_HEADER=X-User RESTACT_ISOLATION=process || exit 1
+csrf_matrix "isolation+X-User" -H 'X-User: alice'
 stop_host
 
 # ---- boot cells ---------------------------------------------------------------------------------

@@ -3,6 +3,8 @@
 # sites the script holds, and this check fails when a suite holds fewer, when a suite has no floor, or when a floor
 # names a suite that is gone. Folding suites together keeps every cell only if the cells are still there; a lowered
 # floor is a visible line in review, never a silent drop.
+# A second column counts the backend legs (RESTACT_ISOLATION=process occurrences, see count_iso). A floor below the
+# current count is only a note, so a stale floor is visible.
 #
 # A site is a call of an assertion helper in command position, in any syntactic form. The helpers are derived per
 # suite: ok and bad, plus every function whose body calls a helper, transitively (body, nbody, chk, a cell matrix,
@@ -41,14 +43,21 @@ UNCOUNTED="js-runner-repro-test.sh quickjs-upstream-test.sh"
 extra_roots() {
   case "$1" in
     sdk-http-world-test.sh) echo row ;;
-    conformance-test.sh) echo "run_against core_minimal assert_core_profile strict_leg" ;;
+    conformance-test.sh) echo "run_against core_minimal assert_core_profile strict_leg webhook_leg httpoff_leg identreal_leg" ;;
   esac
 }
 
 count_sites() { # count_sites FILE: the number of helper call sites, or nothing on a read error
   [ -r "$1" ] || return 1
   # shellcheck disable=SC2046  # the roots are plain words
-  python3 -I "$(dirname "$0")/suite-sites.py" "$1" $(extra_roots "$(basename "$1")")
+  python3 -I -B "$(dirname "$0")/suite-sites.py" "$1" $(extra_roots "$(basename "$1")")
+}
+
+# The backend legs: occurrences of RESTACT_ISOLATION=process outside comments and heredocs. A second floor, so a
+# matrix call that loses its isolation argument, or a loop that loses its isolating pass, is seen.
+count_iso() {
+  [ -r "$1" ] || return 1
+  python3 -I -B "$(dirname "$0")/suite-sites.py" --iso "$1"
 }
 
 suites() { # the suites, one basename per line
@@ -66,26 +75,30 @@ numeric() { case "$1" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac; }
 if [ "$mode" = count ]; then count_sites "$target"; exit $?; fi
 
 floor_of() { awk -v s="$1" '$1 == s { print $2 }' "$FLOORS" 2>/dev/null; }
+iso_floor_of() { awk -v s="$1" '$1 == s { print $3 }' "$FLOORS" 2>/dev/null; }
 
 if [ "$mode" = update ]; then
   tmp="$(mktemp "${TMPDIR:-/tmp}/suite-floors.XXXXXX")" || exit 2
   rc=0
   declare -A seen=()
   {
-    echo "# Assertion-site floors per black-box suite (scripts/ci/check-suite-floors.sh): a suite may not hold fewer."
+    echo "# Per black-box suite: assertion sites, then RESTACT_ISOLATION=process occurrences (scripts/ci/check-suite-floors.sh); a suite may not hold fewer."
     echo "# Regenerate with scripts/ci/check-suite-floors.sh --update (raises, never lowers or drops); lower a line only on purpose."
     for s in $(suites); do
       n="$(count_sites "$ROOT/scripts/$s")"; old="$(floor_of "$s")"; seen[$s]=1
+      i="$(count_iso "$ROOT/scripts/$s")"; oldi="$(iso_floor_of "$s")"
+      numeric "$i" || { echo "error: scripts/$s: the isolation count is '$i', not a number" >&2; rc=1; i="$oldi"; }
+      if numeric "$oldi" && numeric "$i" && [ "$oldi" -gt "$i" ]; then i="$oldi"; fi
       if ! numeric "$n" || [ "$n" -eq 0 ]; then echo "error: scripts/$s counted no assertion sites ('$n'); fix the guard or add it to UNCOUNTED" >&2; rc=1; n="$old"; fi
       if numeric "$old" && numeric "$n" && [ "$old" -gt "$n" ]; then n="$old"; fi
-      [ -n "$n" ] && echo "$s $n"
+      [ -n "$n" ] && echo "$s $n ${i:-0}"
     done
     if [ -f "$FLOORS" ]; then
-      while read -r s n; do
+      while read -r s n i; do
         case "$s" in ''|'#'*) continue ;; esac
         [ -n "${seen[$s]:-}" ] && continue
         if [ "$prune" -eq 1 ] && [ ! -f "$ROOT/scripts/$s" ]; then echo "pruned the floor of $s" >&2; continue; fi
-        echo "$s $n"
+        echo "$s $n ${i:-0}"
       done <"$FLOORS"
     fi
   } >"$tmp"
@@ -104,9 +117,15 @@ for s in $(suites); do
     rc=1; continue
   fi
   if ! numeric "$want"; then echo "FAIL: scripts/ci/suite-floors.txt: the floor of $s is '$want', not a number"; rc=1; continue; fi
-  if [ "$got" -lt "$want" ]; then echo "FAIL: scripts/$s holds $got assertion sites, its floor is $want (a consolidation dropped cells)"; rc=1; fi
+  if [ "$got" -lt "$want" ]; then echo "FAIL: scripts/$s holds $got assertion sites, its floor is $want (a consolidation dropped cells)"; rc=1
+  elif [ "$got" -gt "$want" ]; then echo "note: scripts/$s holds $got assertion sites, its floor is only $want (run scripts/ci/check-suite-floors.sh --update to raise it)"; fi
+  gi="$(count_iso "$ROOT/scripts/$s")"; wi="$(iso_floor_of "$s")"
+  if ! numeric "$gi"; then echo "FAIL: scripts/$s: the isolation count is '$gi', not a number"; rc=1; continue; fi
+  if ! numeric "$wi"; then echo "FAIL: scripts/ci/suite-floors.txt: $s has no isolation floor (third column); run scripts/ci/check-suite-floors.sh --update"; rc=1; continue; fi
+  if [ "$gi" -lt "$wi" ]; then echo "FAIL: scripts/$s names RESTACT_ISOLATION=process $gi times, its floor is $wi (a backend leg lost its isolation)"; rc=1
+  elif [ "$gi" -gt "$wi" ]; then echo "note: scripts/$s names RESTACT_ISOLATION=process $gi times, its floor is only $wi (run --update to raise it)"; fi
 done
-while read -r s n; do
+while read -r s n _; do
   case "$s" in ''|'#'*) continue ;; esac
   [ -f "$ROOT/scripts/$s" ] || { echo "FAIL: suite-floors.txt names scripts/$s, which no longer exists (remove its line on purpose, or run --update --prune)"; rc=1; }
 done <"$FLOORS"
