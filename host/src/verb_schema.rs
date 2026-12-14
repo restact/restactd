@@ -631,6 +631,12 @@ mod tests {
     }
 
     #[test]
+    fn accepts_an_identifier_spelling_as_a_dependent_required_member_name_below_the_root() {
+        ok(json!({"$defs": {"X": {"properties": {"$id": {}, "a": {}}, "dependentRequired": {"$id": ["a"]}}}}));
+        ok(json!({"properties": {"x": {"dependentRequired": {"$anchor": ["a"]}}}}));
+    }
+
+    #[test]
     fn dependent_required_values_stay_strings_so_an_identifier_object_in_one_is_refused() {
         refused(json!({"dependentRequired": {"a": [{"$id": "urn:x"}]}}), "/dependentRequired");
         refused(json!({"dependentRequired": {"$id": {"$id": "urn:x"}}}), "/dependentRequired");

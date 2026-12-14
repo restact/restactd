@@ -493,8 +493,8 @@ only at the root and only the 2020-12 URI, no `$id`, `$anchor`, `$dynamicAnchor`
 `dependentSchemas` or `dependentRequired`, `items` after `prefixItems`). Inside the value of a keyword that is
 neither a schema keyword nor one of `const`, `default`, `enum` and `examples` (an `x-` extension, say), no object
 at any depth may have a member named `$id`, `$anchor` or `$dynamicAnchor`; a property named `$id` under
-`properties`, or a member name of `dependentRequired` (its values are still scanned), is fine. Every `$ref` is `#` or a `#/...` JSON Pointer that resolves to a subschema inside the
-document, written with only the characters a URI fragment allows (percent-encode a space, a quote or a
+`properties`, or a member name of `dependentRequired` (its values must still be arrays of unique strings), is
+fine. Every `$ref` is `#` or a `#/...` JSON Pointer that resolves to a subschema inside the document, written with only the characters a URI fragment allows (percent-encode a space, a quote or a
 non-ASCII character) and with no `%2F` (write `~1` for a `/` in a name). The schema is at most 64
 levels deep, with no U+0000, no repeated member name, no member named `$serde_json::private::RawValue`, and every
 standard keyword of the right shape. A number is read as the binary64 its text names. A violation is `400 invalid-input` naming the parameter and
