@@ -6738,21 +6738,23 @@ mod tests {
         );
     }
 
+    /// FsStore keeps grants across a reopen, and a delete is durable too.
     #[test]
-    fn fsstore_grants_persist_cases() {
-        /// FsStore keeps grants across a reopen, and a delete is durable too.
-        fn fsstore_grants_persist_across_reopen_and_delete_is_durable() {
-            let dir = tempfile::tempdir().unwrap();
-            {
-                let s = FsStore::open(dir.path()).unwrap();
-                s.put_grant(&grant_fixture("g1")).unwrap();
-                s.put_grant(&grant_fixture("g2")).unwrap();
-                s.delete_grant("g1").unwrap();
-            }
+    fn fsstore_grants_persist_across_reopen_and_delete_is_durable() {
+        let dir = tempfile::tempdir().unwrap();
+        {
             let s = FsStore::open(dir.path()).unwrap();
-            let ids: Vec<String> = s.grants().unwrap().into_iter().map(|g| g.id).collect();
-            assert_eq!(ids, vec!["g2".to_string()]);
+            s.put_grant(&grant_fixture("g1")).unwrap();
+            s.put_grant(&grant_fixture("g2")).unwrap();
+            s.delete_grant("g1").unwrap();
+        }
+        let s = FsStore::open(dir.path()).unwrap();
+        let ids: Vec<String> = s.grants().unwrap().into_iter().map(|g| g.id).collect();
+        assert_eq!(ids, vec!["g2".to_string()]);
     }
+
+    #[test]
+    fn fsstore_query_resume_cases() {
         /// THE cost claim ADR-0077 exists to fix: a resumed path-ordered page must not
         /// re-read attrs for rows at-or-before the cursor. Before this ADR, `FsStore`
         /// re-visited the WHOLE prefix slice on every page (P pages over N rows cost
@@ -6852,7 +6854,6 @@ mod tests {
             );
     }
         crate::tests::test_support::run_cases!(
-            fsstore_grants_persist_across_reopen_and_delete_is_durable,
             fsstore_query_resume_does_not_reread_attrs_before_the_cursor,
             memstore_query_resume_does_not_reread_attrs_before_the_cursor,
             fsstore_query_descending_resume_does_not_reread_attrs_past_the_cursor,

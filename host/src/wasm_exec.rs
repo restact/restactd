@@ -7687,7 +7687,7 @@ mod llm_seam_tests {
     /// here is the POST-increment count (the function's own doc comment), so
     /// exactly-the-cap (4) is admitted and one-over (5) refuses.
     #[test]
-    fn llm_refusal_precedence_cap_and_capset() {
+    fn llm_refusal_precedence_and_cap() {
         for (label, in_worker, granted, kind, want_code) in [
             ("admitted non-worker granted action", false, true, VerbKind::Action, None),
             ("worker refuses granted action", true, true, VerbKind::Action, Some("typed-call-unavailable-under-isolation")),
@@ -7704,6 +7704,10 @@ mod llm_seam_tests {
         assert!(llm_calls_exceeded(4).is_none(), "exactly the cap (the 4th call) must be admitted");
         let e = llm_calls_exceeded(5).expect("one over the cap must refuse");
         assert_eq!(e.code, crate::llm::LLM_CALLS_EXCEEDED);
+    }
+
+    #[test]
+    fn capset_default_all_grants_llm() {
         // The request root's capability CEILING includes `llm` — attenuation
         // narrows it per-verb from there (E-3 / ADR-0095 D1 rule 2), exactly
         // like `compose`/`data`/`event`.

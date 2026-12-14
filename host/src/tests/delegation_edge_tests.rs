@@ -1244,6 +1244,7 @@ async fn d7_admin_checkpoint_is_refused() {
 /// read-only or write grant. Nothing changes (the grant it holds stays). One
 /// request per handler, so each handler's guard is killed separately. Kills: the
 /// grants handlers' D7 refusal; sub_tokens.rs:240's.
+#[tokio::test(flavor = "multi_thread")]
 async fn d7_a_delegated_token_cannot_reach_the_grants_api_or_mint() {
     for b in backends() {
         let n = b.name;
@@ -1314,7 +1315,6 @@ async fn d13_a_delegated_value_put_is_refused_but_the_reference_may_be_created()
 async fn d7_admin_checkpoint_delegated_value_cases() {
     crate::tests::test_support::run_async_cases!(
         d7_admin_checkpoint_is_refused,
-        d7_a_delegated_token_cannot_reach_the_grants_api_or_mint,
         d13_a_delegated_value_put_is_refused_but_the_reference_may_be_created,
     );
 }

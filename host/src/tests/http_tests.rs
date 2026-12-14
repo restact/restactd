@@ -4129,6 +4129,13 @@ async fn rollback_runs_as_owner_cases() {
         let (s, b) = rollback_as(&st, "/v1/rb:rao/rollback", &alice, &demo_sha, None, None).await;
         assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
 }
+    crate::tests::test_support::run_async_cases!(
+        rollback_runs_as_owner_verb_only_owner_may_roll_back,
+    );
+}
+
+#[tokio::test]
+async fn hook_owner_only_mem_cases() {
     async fn hook_put_code_owner_only_mem() {
         hook_put_code_denied_to_write_grantee(auth_state(), "mem").await;
 }
@@ -4139,7 +4146,6 @@ async fn rollback_runs_as_owner_cases() {
         hook_rollback_denied_to_write_grantee(auth_state(), "mem").await;
 }
     crate::tests::test_support::run_async_cases!(
-        rollback_runs_as_owner_verb_only_owner_may_roll_back,
         hook_put_code_owner_only_mem,
         hook_instance_path_owner_only_mem,
         hook_rollback_owner_only_mem,

@@ -669,6 +669,7 @@ fn the_store_lists_the_definitions_at_or_beneath_an_object_and_not_a_sibling() {
 
 /// restact#1167: `Store::deployment_routes` lists stored routes by byte prefix and optional verb,
 /// from the store itself, on every backend.
+#[test]
 fn the_store_lists_routes_by_prefix_and_verb_on_every_backend() {
     for b in backends() {
         let n = b.name;
@@ -710,7 +711,6 @@ fn ancestor_claim_renders_lists_routes_cases() {
     crate::tests::test_support::run_cases!(
         ancestor_claim_renders_409_in_the_status_table,
         the_store_lists_the_definitions_at_or_beneath_an_object_and_not_a_sibling,
-        the_store_lists_routes_by_prefix_and_verb_on_every_backend,
     );
 }
 

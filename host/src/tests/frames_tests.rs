@@ -1300,6 +1300,7 @@ fn a_grant_moves_the_deadline_to_now_plus_the_grace_and_refuses_when_less_than_t
     assert_eq!(d.at(), at + COMMIT_GRACE_CAP);
 }
 
+#[test]
 fn a_plain_deadline_grants_while_it_has_not_passed_and_moves_nothing() {
     let at = Instant::now() + Duration::from_secs(1);
     let d = ExchangeDeadline::from(at);
@@ -1316,7 +1317,6 @@ fn a_frame_answer_error_over_exactly_cases() {
         an_answer_over_the_cap_is_refused_from_its_header_alone,
         an_answer_exactly_at_the_cap_is_taken,
         a_grant_moves_the_deadline_to_now_plus_the_grace_and_refuses_when_less_than_the_grace_remains,
-        a_plain_deadline_grants_while_it_has_not_passed_and_moves_nothing,
     );
 }
 

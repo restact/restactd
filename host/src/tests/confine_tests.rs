@@ -69,6 +69,7 @@ fn fs_worker_gets_the_store_root_and_no_tcp() {
     assert!(plan.tcp_connect_ports.is_empty(), "an Fs worker may connect to no port");
 }
 
+#[test]
 fn fs_plan_never_grants_the_filesystem_root_proc_or_home() {
     let plan = ConfinePlan::for_worker(&inputs(10, StoreInputs::Fs { root: "/srv/data/store".into() }, vec![])).unwrap();
     for g in &plan.fs {
@@ -104,12 +105,11 @@ fn fs_parent_only_data_dir_entries_are_not_under_any_grant() {
 }
 
 #[test]
-fn mode_parses_three_junk_gets_grants_cases() {
+fn mode_parses_three_junk_gets_store_root_cases() {
     crate::tests::test_support::run_cases!(
         mode_parses_the_three_values_and_defaults_by_isolation,
         mode_refuses_junk_naming_the_variable,
         fs_worker_gets_the_store_root_and_no_tcp,
-        fs_plan_never_grants_the_filesystem_root_proc_or_home,
         fs_root_identity_key_files_are_not_under_any_grant,
         fs_parent_only_data_dir_entries_are_not_under_any_grant,
     );
@@ -187,6 +187,7 @@ fn d5_is_a_path_prefix_check_not_a_string_prefix_check() {
     assert!(r.is_ok(), "a sibling whose name merely starts with the root's is not beneath it: {r:?}");
 }
 
+#[test]
 fn the_worker_plan_grants_nothing_under_the_compile_cache_root() {
     // A worker never reads or writes the compile cache (the parent answers its component queries), so neither the
     // entries nor the key file beside them are reachable from a worker.
@@ -233,7 +234,6 @@ fn a_grant_that_resolves_through_a_symlink_into_the_compile_cache_root_refuses_t
 fn d5_is_path_plan_cache_grant_cases() {
     crate::tests::test_support::run_cases!(
         d5_is_a_path_prefix_check_not_a_string_prefix_check,
-        the_worker_plan_grants_nothing_under_the_compile_cache_root,
         a_compile_cache_root_beneath_a_worker_grant_refuses_the_plan,
         a_worker_grant_inside_the_compile_cache_root_refuses_the_plan,
         a_grant_that_resolves_through_a_symlink_into_the_compile_cache_root_refuses_the_plan,
@@ -253,6 +253,7 @@ fn a_secret_file_above_a_grant_is_not_refused() {
     assert!(r.is_ok(), "an ancestor of a grant is refused for the cache root only: {r:?}");
 }
 
+#[test]
 fn the_worker_plan_grants_no_execute_right() {
     // A worker spawns nothing (the parent compiles), so no grant carries execute and the binary is not granted.
     let plan = ConfinePlan::for_worker(&inputs(10, StoreInputs::Mem, vec![])).unwrap();
@@ -283,7 +284,6 @@ fn a_relative_compile_file_plan_connects_cases() {
     crate::tests::test_support::run_cases!(
         a_relative_compile_cache_dir_reaches_the_plan_absolute,
         a_secret_file_above_a_grant_is_not_refused,
-        the_worker_plan_grants_no_execute_right,
         pg_worker_connects_only_to_the_url_port_and_reads_etc,
         pg_worker_has_no_write_grant_and_reads_the_tls_paths,
     );
@@ -305,6 +305,7 @@ fn a_pg_plan_below_abi_4_has_no_tcp_rules() {
     assert_eq!(plan.tcp_connect_ports, vec![5432]);
 }
 
+#[test]
 fn a_pg_plan_grants_no_trust_store() {
     // TLS verifies against bundled roots, so a worker reads no system CA directory.
     let plan = ConfinePlan::for_worker(&inputs(10, StoreInputs::Pg { port: 5432, extra_read: vec![] }, vec![])).unwrap();
@@ -348,11 +349,10 @@ fn pg_inputs_grant_no_default_pgpass_when_a_password_is_already_known() {
 }
 
 #[test]
-fn pg_extra_read_plan_grants_default_cases() {
+fn pg_extra_read_plan_default_cases() {
     crate::tests::test_support::run_cases!(
         pg_extra_read_path_over_a_secret_is_refused,
         a_pg_plan_below_abi_4_has_no_tcp_rules,
-        a_pg_plan_grants_no_trust_store,
         pg_inputs_read_the_default_pgpass_only_without_pgpassfile,
         pg_inputs_grant_no_default_pgpass_when_a_password_is_already_known,
     );

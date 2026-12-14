@@ -160,6 +160,7 @@ fn an_http_verb_lists_request_and_response_even_when_the_component_imports_neith
     assert!(ifaces.contains(&"rest-act:plugin/response".to_string()), "{ifaces:?}");
 }
 
+#[test]
 fn an_http_script_verb_reports_the_world_its_grants_select() {
     let cases: [(&[&str], &str); 5] = [
         (&[], "plugin-identity"),
@@ -527,7 +528,6 @@ fn http_verb_world_and_interface_reporting_cases() {
         an_http_component_with_no_extending_world_reports_its_base_world_unchanged,
         a_component_importing_request_and_response_lists_each_once,
         an_http_verb_lists_request_and_response_even_when_the_component_imports_neither,
-        an_http_script_verb_reports_the_world_its_grants_select,
         a_verb_that_is_not_an_http_verb_keeps_its_world_and_lists_neither_interface,
     );
 }

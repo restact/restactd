@@ -507,6 +507,7 @@ async fn d12_discovery_and_openapi_over_http_carry_the_advertisement() {
 /// when delegation is advertised: alice creates a grant, bob exchanges it (both
 /// on the stock router), and `redeem` is mounted (a garbage body is refused, not
 /// 404). Red today: every route is the dark 404.
+#[tokio::test(flavor = "multi_thread")]
 async fn stock_mounts_grants_exchange_and_redeem_when_advertised() {
     for b in backends() {
         let n = b.name;
@@ -1267,7 +1268,6 @@ async fn d12_delegation_advertisement_and_schema_cases() {
 #[tokio::test(flavor = "multi_thread")]
 async fn stock_delegation_mounting_and_recognition_cases() {
     crate::tests::test_support::run_async_cases!(
-        stock_mounts_grants_exchange_and_redeem_when_advertised,
         stock_recognises_delegated_tokens_when_advertised,
         a_delegated_token_without_exp_is_401_even_with_a_real_grant,
         stock_switched_off_is_404_and_401_while_the_on_state_serves_the_same_token,

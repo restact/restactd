@@ -905,6 +905,7 @@ async fn anonymous_is_never_an_owner_even_on_an_open_host() {
 
 /// A delegated token is the grant's subject: alice's grant marks alice's verbs true, bob's marks
 /// them false. A read-only grant does not change the bit, and the actor's own subject is not used.
+#[tokio::test]
 async fn a_delegated_token_reports_the_grants_subject() {
     use crate::tests::grants_exchange_tests::{ok, xchg, ACCESS_TYPE};
     use crate::tests::grants_tests::create;
@@ -1161,7 +1162,6 @@ async fn ownership_marker_features_and_principals() {
 #[tokio::test]
 async fn ownership_marker_delegation_shadows_and_surfaces() {
     crate::tests::test_support::run_async_cases!(
-        a_delegated_token_reports_the_grants_subject,
         a_shadow_and_its_template_each_carry_their_owners_bit,
         a_route_holding_a_native_and_a_stored_upload_lists_once_as_the_native,
         every_definition_a_caller_may_run_is_listed_with_a_marker,
@@ -1542,6 +1542,7 @@ async fn delegate_of(w: &World, subject: &str) -> String {
 
 /// A delegated token's write is its subject's: alice's delegate redeploying her verb is alice's write,
 /// and bob's delegate doing the same is bob's.
+#[tokio::test]
 async fn a_delegated_write_is_the_grants_subjects() {
     for process in backends() {
         let w = world(process, Cfg::default());
@@ -1620,7 +1621,6 @@ async fn writer_attribution_stores_restart_legacy_and_faults() {
 #[tokio::test]
 async fn writer_attribution_delegated_and_script_verbs() {
     crate::tests::test_support::run_async_cases!(
-        a_delegated_write_is_the_grants_subjects,
         a_script_verbs_writers_follow_the_same_rule,
     );
 }

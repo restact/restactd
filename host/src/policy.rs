@@ -970,16 +970,12 @@ mod tests {
     ///
     /// an empty list admits no one (default-deny)
     ///
-    /// `manage_action_is_implicit_owner_only_ignoring_write_grants`: ADR-0060 D3: `Manage` is NOT a stored matcher list — it is the implicit
-    /// `[owner]` rule, so opening `write` to a grantee (even `public`) never
-    /// admits them to `Manage`.
-    ///
     /// `anonymous_owner_admits_anonymous_caller`: The open default: an "anonymous"-owned verb treats anonymous callers
     /// as the owner (documented behavior).
     ///
     /// a NAMED caller is not the "anonymous" owner
     #[test]
-    fn policy_allows_owner_execute_manage_and_anonymous_owner() {
+    fn policy_allows_owner_execute_and_anonymous_owner() {
         // Default policy: write=[owner], read/execute=public.
         let pol = Policy::default_for("alice");
         assert!(pol.allows(Action::Write, &principal(Some("alice"), &[], &[], &[]), &NoReadersResolver));
@@ -1004,22 +1000,30 @@ mod tests {
         let denied = Policy { owner: "alice".to_string(), read: vec![], execute: vec![], write: vec![] };
         assert!(!denied.allows(Action::Read, &principal(Some("alice"), &[], &[], &[]), &NoReadersResolver));
 
-        // Manage is implicit [owner] ignoring write grants; anonymous owner admits anon only.
-        let open_write = Policy {
+        // An "anonymous"-owned verb treats anonymous callers as the owner (the open default).
+        let anon_owned = Policy::default_for("anonymous");
+        assert!(anon_owned.allows(Action::Write, &anon(), &NoReadersResolver));
+        assert!(!anon_owned.allows(Action::Write, &principal(Some("alice"), &[], &[], &[]), &NoReadersResolver));
+    }
+
+    #[test]
+    fn manage_action_is_implicit_owner_only_ignoring_write_grants() {
+        // ADR-0060 D3: `Manage` is NOT a stored matcher list — it is the implicit
+        // `[owner]` rule, so opening `write` to a grantee (even `public`) never
+        // admits them to `Manage`.
+        let pol = Policy {
             owner: "alice".to_string(),
             read: vec![Subject::Public],
             execute: vec![Subject::Public],
             write: vec![Subject::Public],
         };
-        assert!(open_write.allows(Action::Manage, &principal(Some("alice"), &[], &[], &[]), &NoReadersResolver));
-        assert!(!open_write.allows(Action::Manage, &principal(Some("bob"), &[], &[], &[]), &NoReadersResolver));
-        assert!(!open_write.allows(Action::Manage, &anon(), &NoReadersResolver));
+        assert!(pol.allows(Action::Manage, &principal(Some("alice"), &[], &[], &[]), &NoReadersResolver));
+        assert!(!pol.allows(Action::Manage, &principal(Some("bob"), &[], &[], &[]), &NoReadersResolver));
+        assert!(!pol.allows(Action::Manage, &anon(), &NoReadersResolver));
         // An anonymous-owned verb still admits an anonymous caller to Manage
         // (mirrors the `Owner` matcher's anonymous-owner special case).
         let anon_owned = Policy::default_for("anonymous");
         assert!(anon_owned.allows(Action::Manage, &anon(), &NoReadersResolver));
-        assert!(anon_owned.allows(Action::Write, &anon(), &NoReadersResolver));
-        assert!(!anon_owned.allows(Action::Write, &principal(Some("alice"), &[], &[], &[]), &NoReadersResolver));
     }
 
     #[test]

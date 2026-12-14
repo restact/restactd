@@ -527,7 +527,7 @@ fn cache_control_and_content_language_rules() {
 // ---- Location -------------------------------------------------------------------------------
 
 #[test]
-fn location_grammar_grants_hazards_and_vectors() {
+fn location_grammar_hazards_and_vectors() {
     // Draft vectors: accept/refuse and accepted rows serialize stably.
     for (value, g, ok) in vectors() {
         for grant in grants_for(g) {
