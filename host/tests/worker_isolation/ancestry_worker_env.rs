@@ -60,6 +60,8 @@ fn a_worker_handed_the_value_gets_past_the_check() {
 
 #[test]
 fn ancestry_worker_env_batch_01() {
-    a_worker_without_the_guard_value_refuses_to_start();
-    a_worker_handed_the_value_gets_past_the_check();
+    batch!(
+        a_worker_without_the_guard_value_refuses_to_start,
+        a_worker_handed_the_value_gets_past_the_check,
+    );
 }

@@ -9,7 +9,7 @@
 //! - `off` over an fs data dir that holds a grant leaves the grant gone once the
 //!   host is healthy; `on` over the same kind of dir keeps it.
 //!
-//! Run with `cargo test -p restactd --test adr0109_delegation_switch_boot`.
+//! Run with `cargo test -p restactd --test boot_config -- adr0109_delegation_switch_boot::`.
 
 use crate::private_tempdir;
 
@@ -179,7 +179,9 @@ fn serve_wires_the_switch_into_discovery_and_the_routes() {
 
 #[test]
 fn adr0109_delegation_switch_boot_batch_01() {
-    an_unrecognised_restact_delegation_refuses_boot();
-    off_revokes_every_stored_grant_before_serving_and_on_keeps_them();
-    serve_wires_the_switch_into_discovery_and_the_routes();
+    batch!(
+        an_unrecognised_restact_delegation_refuses_boot,
+        off_revokes_every_stored_grant_before_serving_and_on_keeps_them,
+        serve_wires_the_switch_into_discovery_and_the_routes,
+    );
 }

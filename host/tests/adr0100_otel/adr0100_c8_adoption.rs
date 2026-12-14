@@ -30,6 +30,7 @@
 //! a custom route's refused credential as authenticated → pin 4; echo
 //! the context → pin 5; read `tracestate` → pin 8.
 
+#![cfg(feature = "otel")]
 use crate::c7a_host;
 use crate::c8_support;
 use crate::otlp_stub;
@@ -566,14 +567,18 @@ fn c8_pin8_inbound_tracestate_and_baggage_reach_no_signal() {
 
 #[test]
 fn adr0100_c8_adoption_batch_01() {
-    c8_pin2_anonymous_inbound_context_is_a_link_never_a_parent();
-    c8_pin3_bearer_inbound_context_becomes_the_remote_parent();
-    c8_pin4_custom_route_valid_bearer_parents_forged_bearer_refused();
-    c8_pin5_no_response_echoes_inbound_context();
+    batch!(
+        c8_pin2_anonymous_inbound_context_is_a_link_never_a_parent,
+        c8_pin3_bearer_inbound_context_becomes_the_remote_parent,
+        c8_pin4_custom_route_valid_bearer_parents_forged_bearer_refused,
+        c8_pin5_no_response_echoes_inbound_context,
+    );
 }
 
 #[test]
 fn adr0100_c8_adoption_batch_02() {
-    c8_pin6_malformed_traceparent_is_neither_parent_nor_link_nor_error();
-    c8_pin8_inbound_tracestate_and_baggage_reach_no_signal();
+    batch!(
+        c8_pin6_malformed_traceparent_is_neither_parent_nor_link_nor_error,
+        c8_pin8_inbound_tracestate_and_baggage_reach_no_signal,
+    );
 }

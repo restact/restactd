@@ -1,4 +1,6 @@
-//! Outer frame and RUN header validation on both builds.
+//! Outer frame and RUN header validation on both builds. The ADR-0024 outer frame is unchanged; the
+//! wasm-runner's script segments are not. Every malformed frame answers `internal`, and each case mutates
+//! one field of a frame that otherwise runs, so the refusal can only be that field.
 use wasm_runner_harness::fixtures::{self, FUEL, MEMORY};
 use wasm_runner_harness::frame::{self, Envelope, RunHeader, MODE_RUN, MODE_VALIDATE};
 use wasm_runner_harness::{Doubles, Env, Pair, Reply};
@@ -25,6 +27,8 @@ fn run_with(h: &RunHeader, env: &Envelope) -> Reply {
     send_run(&frame::run_frame(h, &env.artifact, b"echo hi"))
 }
 
+/// The unmutated frame runs. Every refusal below first proves this, so a runner that refuses every
+/// RUN frame cannot pass for refusing the one field a test breaks.
 fn control(env: &Envelope) {
     let r = run_with(&header(env), env);
     assert_eq!(r.ok(), b"hi", "the unmutated frame must run before a mutation can be blamed");
@@ -38,6 +42,7 @@ fn valid_run_frame_and_ceiling_bounds_succeed() {
     let h = RunHeader { fuel: frame::MAX_INNER_FUEL, memory: frame::MAX_INNER_MEMORY, ..header(&env) };
     assert_eq!(run_with(&h, &env).ok(), b"hi", "fuel and memory at their maxima");
 
+    // A component that needs exactly one page runs under the minimum memory.
     let tiny = fixtures::compiled(&fixtures::verb_component(""));
     let h = RunHeader { expected_sha256: tiny.sha256, memory: frame::MIN_INNER_MEMORY, ..RunHeader::new(&tiny.artifact, FUEL, 0) };
     assert_eq!(send_run(&frame::run_frame(&h, &tiny.artifact, b"")).ok(), b"", "memory at the 64 KiB minimum");
@@ -65,6 +70,7 @@ fn malformed_magic_length_header_version_and_reserved_bytes_are_internal() {
         assert_internal(&send_run(&full[..cut]), &format!("a frame cut to {cut} bytes"));
     }
     let mut oob = full.clone();
+    // The declared script length reaches past the end of the frame.
     oob[3..7].copy_from_slice(&u32::MAX.to_le_bytes());
     assert_internal(&send_run(&oob), "script length past end");
 
@@ -104,6 +110,8 @@ fn frame_mode_routing_http_mode_and_validate_input_refusals() {
     let env = probe();
     control(&env);
 
+    // 0x03 is the runtime build's HTTP RUN, so only the compiler build does not know it; the option bit of the
+    // script runners' frames (0x80) is nobody's here.
     for (build, modes) in [("compiler", &[0x00u8, 0x03, 0x04, 0x81, 0x83, 0xff][..]), ("runner", &[0x00u8, 0x04, 0x81, 0x83, 0xff][..])] {
         for &mode in modes {
             let f = frame::outer(mode, &env.artifact, b"");
@@ -118,6 +126,7 @@ fn frame_mode_routing_http_mode_and_validate_input_refusals() {
     }
 
     // Mode 0x03 is known to the runner and reads the run header.
+    // A script that is no run header is refused as one, so the runner parsed it as a RUN frame rather than refusing the mode.
     let r = send_run(&frame::outer(frame::MODE_HTTP, b"", b""));
     let e = r.err();
     assert_eq!(e.code, "internal");
@@ -138,5 +147,6 @@ fn frame_mode_routing_http_mode_and_validate_input_refusals() {
     let f = frame::outer(MODE_VALIDATE, &fixtures::verb_component(""), b"x");
     let r = Pair::get().compiler_call(&f, &Env::default(), Doubles::default());
     assert_internal(&r, "VALIDATE with an input");
+    // The same component with no input compiles, so the input was the whole reason.
     assert!(Pair::get().validate(&fixtures::verb_component("")).is_ok());
 }

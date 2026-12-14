@@ -40,8 +40,9 @@
 //! every event field as an attribute → pin 2.
 //!
 //! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restactd --features otel
-//! --test adr0100_c7b_p2_exfiltration`.
+//! --test adr0100_otel -- adr0100_c7b_p2_exfiltration::`.
 
+#![cfg(feature = "otel")]
 use crate::c7a_host;
 use crate::otlp_stub;
 
@@ -418,6 +419,8 @@ fn c7b_pin2_log_attributes_are_route_and_subject_only() {
 
 #[test]
 fn adr0100_c7b_p2_exfiltration_batch_01() {
-    c7b_pin1_sentinel_path_never_leaves_while_records_and_allowlisted_body_do();
-    c7b_pin2_log_attributes_are_route_and_subject_only();
+    batch!(
+        c7b_pin1_sentinel_path_never_leaves_while_records_and_allowlisted_body_do,
+        c7b_pin2_log_attributes_are_route_and_subject_only,
+    );
 }

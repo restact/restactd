@@ -699,54 +699,68 @@ fn hand_token(claims: &Value) -> String {
 
 #[test]
 fn cli_token_mint_batch_01() {
-    prints_only_the_token_and_it_is_a_valid_hs256_jwt_for_the_subject();
-    default_ttl_is_one_hour();
-    the_default_environment_caps_the_ttl_at_seven_days();
-    with_the_cap_off_the_ceiling_is_thirty_days();
+    batch!(
+        prints_only_the_token_and_it_is_a_valid_hs256_jwt_for_the_subject,
+        default_ttl_is_one_hour,
+        the_default_environment_caps_the_ttl_at_seven_days,
+        with_the_cap_off_the_ceiling_is_thirty_days,
+    );
 }
 
 #[test]
 fn cli_token_mint_batch_02() {
-    a_configured_cap_is_the_ceiling();
-    a_malformed_cap_refuses_without_minting();
-    ttl_over_the_cap_zero_and_garbage_are_refused();
-    json_output_has_token_and_expires_at_only();
+    batch!(
+        a_configured_cap_is_the_ceiling,
+        a_malformed_cap_refuses_without_minting,
+        ttl_over_the_cap_zero_and_garbage_are_refused,
+        json_output_has_token_and_expires_at_only,
+    );
 }
 
 #[test]
 fn cli_token_mint_batch_03() {
-    roles_groups_scopes_and_claims_land_in_the_payload();
-    malformed_claim_pairs_are_refused();
-    a_claim_cannot_override_the_identity_or_time_claims();
-    hyphen_values_are_allowed_only_on_ttl_so_a_typo_cannot_become_a_subject();
+    batch!(
+        roles_groups_scopes_and_claims_land_in_the_payload,
+        malformed_claim_pairs_are_refused,
+        a_claim_cannot_override_the_identity_or_time_claims,
+        hyphen_values_are_allowed_only_on_ttl_so_a_typo_cannot_become_a_subject,
+    );
 }
 
 #[test]
 fn cli_token_mint_batch_04() {
-    blank_and_edge_whitespace_subjects_are_refused_but_an_inner_space_is_not();
-    a_multibyte_or_overflowing_ttl_is_refused_without_a_panic();
-    refused_subjects_exit_2();
-    missing_subject_is_a_usage_error();
+    batch!(
+        blank_and_edge_whitespace_subjects_are_refused_but_an_inner_space_is_not,
+        a_multibyte_or_overflowing_ttl_is_refused_without_a_panic,
+        refused_subjects_exit_2,
+        missing_subject_is_a_usage_error,
+    );
 }
 
 #[test]
 fn cli_token_mint_batch_05() {
-    no_secret_blank_secret_short_secret_and_non_unicode_secret_all_exit_2();
-    a_trusted_sibling_header_without_the_identity_header_is_refused_like_the_server();
-    the_secret_is_never_accepted_from_argv();
-    the_secret_never_reaches_stdout_or_stderr_on_any_path();
+    batch!(
+        no_secret_blank_secret_short_secret_and_non_unicode_secret_all_exit_2,
+        a_trusted_sibling_header_without_the_identity_header_is_refused_like_the_server,
+        the_secret_is_never_accepted_from_argv,
+        the_secret_never_reaches_stdout_or_stderr_on_any_path,
+    );
 }
 
 #[test]
 fn cli_token_mint_batch_06() {
-    a_minted_token_authenticates_as_its_subject_on_a_live_host();
-    a_token_minted_under_another_secret_is_rejected_by_the_host();
-    roles_groups_scopes_and_claims_arrive_as_policy_matchers_do();
-    the_host_refuses_the_reserved_subject_the_command_refuses_to_mint();
+    batch!(
+        a_minted_token_authenticates_as_its_subject_on_a_live_host,
+        a_token_minted_under_another_secret_is_rejected_by_the_host,
+        roles_groups_scopes_and_claims_arrive_as_policy_matchers_do,
+        the_host_refuses_the_reserved_subject_the_command_refuses_to_mint,
+    );
 }
 
 #[test]
 fn cli_token_mint_batch_07() {
-    ttl_accepts_a_day_unit_up_to_thirty_days();
-    a_token_minted_at_the_default_ceiling_authenticates_on_a_live_host();
+    batch!(
+        ttl_accepts_a_day_unit_up_to_thirty_days,
+        a_token_minted_at_the_default_ceiling_authenticates_on_a_live_host,
+    );
 }

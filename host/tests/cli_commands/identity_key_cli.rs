@@ -6,7 +6,7 @@
 //! key), 6 busy, 2 usage or no store.
 //!
 //! Every refusal first runs a passing control, so a refusal is of the input and not of an unknown subcommand
-//! (which also exits 2). Run: `cargo test -p restactd --test identity_key_cli`.
+//! (which also exits 2). Run: `cargo test -p restactd --test cli_commands -- identity_key_cli::`.
 
 use crate::private_tempdir;
 use crate::bound_port;
@@ -348,32 +348,40 @@ fn identity_key_mode_success_line_names_the_setting_to_run_under() {
 
 #[test]
 fn identity_key_cli_batch_01() {
-    identity_key_create_exits_0_and_creates_a_0600_key_and_its_id_without_printing_the_key();
-    identity_key_create_exits_3_when_a_key_is_present_and_changes_nothing();
-    identity_key_create_exits_1_when_an_id_is_recorded_but_the_key_is_gone_and_creates_nothing();
-    identity_key_create_replace_exits_0_and_changes_the_key_and_its_id();
+    batch!(
+        identity_key_create_exits_0_and_creates_a_0600_key_and_its_id_without_printing_the_key,
+        identity_key_create_exits_3_when_a_key_is_present_and_changes_nothing,
+        identity_key_create_exits_1_when_an_id_is_recorded_but_the_key_is_gone_and_creates_nothing,
+        identity_key_create_replace_exits_0_and_changes_the_key_and_its_id,
+    );
 }
 
 #[test]
 fn identity_key_cli_batch_02() {
-    identity_key_create_replace_also_recovers_a_lost_key();
-    identity_key_create_exits_6_while_a_server_holds_the_data_directory();
-    identity_key_create_exits_2_with_no_store_and_on_a_bad_flag();
-    identity_key_create_exits_1_when_the_lock_cannot_be_taken_and_creates_nothing();
+    batch!(
+        identity_key_create_replace_also_recovers_a_lost_key,
+        identity_key_create_exits_6_while_a_server_holds_the_data_directory,
+        identity_key_create_exits_2_with_no_store_and_on_a_bad_flag,
+        identity_key_create_exits_1_when_the_lock_cannot_be_taken_and_creates_nothing,
+    );
 }
 
 #[test]
 fn identity_key_cli_batch_03() {
-    identity_key_mode_real_switches_a_pairwise_store_and_a_disclosing_boot_then_runs();
-    identity_key_mode_pairwise_switches_a_disclosing_store_back_and_a_pairwise_boot_then_runs();
-    identity_key_mode_exits_3_when_the_store_is_already_that_mode_and_changes_nothing();
-    identity_key_mode_pairwise_exits_1_when_the_store_holds_no_key_and_changes_nothing();
+    batch!(
+        identity_key_mode_real_switches_a_pairwise_store_and_a_disclosing_boot_then_runs,
+        identity_key_mode_pairwise_switches_a_disclosing_store_back_and_a_pairwise_boot_then_runs,
+        identity_key_mode_exits_3_when_the_store_is_already_that_mode_and_changes_nothing,
+        identity_key_mode_pairwise_exits_1_when_the_store_holds_no_key_and_changes_nothing,
+    );
 }
 
 #[test]
 fn identity_key_cli_batch_04() {
-    identity_key_mode_exits_6_while_a_server_holds_the_data_directory();
-    identity_key_mode_exits_2_with_no_store_and_on_a_bad_or_missing_mode();
-    identity_key_mode_repairs_a_malformed_record_that_refuses_boot_and_leaves_an_unreadable_one();
-    identity_key_mode_success_line_names_the_setting_to_run_under();
+    batch!(
+        identity_key_mode_exits_6_while_a_server_holds_the_data_directory,
+        identity_key_mode_exits_2_with_no_store_and_on_a_bad_or_missing_mode,
+        identity_key_mode_repairs_a_malformed_record_that_refuses_boot_and_leaves_an_unreadable_one,
+        identity_key_mode_success_line_names_the_setting_to_run_under,
+    );
 }

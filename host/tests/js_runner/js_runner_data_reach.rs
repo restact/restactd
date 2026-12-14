@@ -112,6 +112,8 @@ fn the_same_verb_on_a_short_input_answers_normally() {
 
 #[test]
 fn js_runner_data_reach_batch_01() {
-    a_long_input_string_used_as_a_key_and_a_symbol_description_reads_only_the_slice();
-    the_same_verb_on_a_short_input_answers_normally();
+    batch!(
+        a_long_input_string_used_as_a_key_and_a_symbol_description_reads_only_the_slice,
+        the_same_verb_on_a_short_input_answers_normally,
+    );
 }

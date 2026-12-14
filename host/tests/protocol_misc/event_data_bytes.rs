@@ -6,7 +6,7 @@
 //! Black-box over the real binary and the JS tier on BOTH executor backends. The in-crate halves are
 //! `events.rs` (ring eviction by bytes) and `publish_integrity_tests.rs` (native verbs).
 //!
-//! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restactd --test event_data_bytes`.
+//! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restactd --test protocol_misc -- event_data_bytes::`.
 
 use crate::c7a_host;
 
@@ -89,9 +89,7 @@ macro_rules! both_backends {
     ($name:ident, $body:ident) => {
         #[test]
         fn $name() {
-            for isolation in [false, true] {
-                $body(isolation);
-            }
+            crate::batch::each(&[false, true], |isolation| $body(isolation));
         }
     };
 }

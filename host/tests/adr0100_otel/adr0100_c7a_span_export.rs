@@ -19,6 +19,7 @@
 //! Mutations this file must catch: re-enable `with_target` or
 //! `with_threads`, or drop the spans-only filter → pin 6 RED.
 
+#![cfg(feature = "otel")]
 use crate::c7a_host;
 use crate::otlp_stub;
 
@@ -340,7 +341,9 @@ fn c7a_pin8_json_trace_id_equals_exported_trace_id() {
 
 #[test]
 fn adr0100_c7a_span_export_batch_01() {
-    c7a_pin5_env_sampler_is_honoured_always_off_records_nothing_always_on_does();
-    c7a_pin6_spans_only_d4_keys_and_event_sentinel_absent();
-    c7a_pin8_json_trace_id_equals_exported_trace_id();
+    batch!(
+        c7a_pin5_env_sampler_is_honoured_always_off_records_nothing_always_on_does,
+        c7a_pin6_spans_only_d4_keys_and_event_sentinel_absent,
+        c7a_pin8_json_trace_id_equals_exported_trace_id,
+    );
 }

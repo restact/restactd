@@ -1,4 +1,5 @@
-//! Artifact integrity hash checks, incompatibility, header guards, zero inner-fuel overhead, and no addrmap.
+//! The runner hashes the artifact on every RUN, before Wasmtime sees a byte of it, and refuses what
+//! it cannot trust or cannot load (ADR-0162 D5).
 use wasm_runner_harness::fixtures::{self, FUEL, MEMORY};
 use wasm_runner_harness::frame::{self, RunHeader};
 use wasm_runner_harness::pulley::{self, Variant};
@@ -21,8 +22,10 @@ fn assert_internal(r: &Reply, what: &str) {
     assert_eq!(e.code, "internal", "{what}: {}", e.message);
 }
 
+/// The fuel direct mode needs for the trivial verb (measured in `harness_selftest`).
 const DIRECT_FUEL: u64 = 4;
 
+/// Smallest header fuel at which `f` succeeds, by bisection over `[1, 10_000_000]`.
 fn smallest_fuel(f: impl Fn(u64) -> bool) -> u64 {
     let (mut lo, mut hi) = (1u64, 10_000_000u64);
     assert!(f(hi), "the verb does not finish even under {hi} fuel");
@@ -39,9 +42,13 @@ fn smallest_fuel(f: impl Fn(u64) -> bool) -> u64 {
 
 #[test]
 fn artifact_integrity_hash_repeat_instance_and_incompatibility_checks() {
+    // This proves the runner refuses Wasmtime's own artifacts that differ in a feature or a tunable,
+    // after the hash matches; it cannot show which difference Wasmtime named, because every refusal
+    // maps to the same fixed message.
     let env = probe();
     assert_eq!(run_with(&header(&env), &env.artifact).ok(), b"hi", "the unmutated artifact must run first");
     let n = env.artifact.len();
+    // Index 4 sits in Wasmtime's own header, so the answer proves the hash runs before Wasmtime's checks.
     for (label, at) in [("header region", 4usize), ("middle", n / 2), ("last byte", n - 1)] {
         let mut bad = env.artifact.clone();
         bad[at] ^= 0x01;
@@ -51,6 +58,7 @@ fn artifact_integrity_hash_repeat_instance_and_incompatibility_checks() {
 
     let demo = fixtures::demo();
     for v in [Variant::Gc, Variant::GuardSize] {
+        // The true hash: only Wasmtime's compatibility refusal can answer.
         let art = pulley::artifact(&demo, v);
         let h = RunHeader::new(&art, FUEL, MEMORY);
         let e = Pair::get().run(&h, &art, b"", Doubles::default()).err().clone();
@@ -93,6 +101,8 @@ fn header_guards_zero_fuel_overhead_and_no_address_map() {
     assert!(large.artifact.len() >= 4 * 1024 * 1024, "the large artifact is {} bytes", large.artifact.len());
     let ok = |e: &Envelope, fuel: u64| Pair::get().run_envelope(e, fuel, MEMORY, b"", Doubles::default()).result.is_ok();
     let f = smallest_fuel(|fuel| ok(&small, fuel));
+    // Direct mode, which has no hash or deserialize, needs 4 fuel for this verb; a fixed charge
+    // would show here even though it lands in both sizes.
     assert_eq!(f, DIRECT_FUEL, "the pair needs {f} fuel for a verb that direct mode runs in {DIRECT_FUEL}");
     assert!(ok(&large, f), "large artifact needs more than {f} fuel");
 

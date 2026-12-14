@@ -117,7 +117,7 @@
 //! [`STDOUT_RESIDUAL_D3`] below. Per the brief they stay `println!` (ADR-0100
 //! D3 residual, recorded at close-out) and are NOT converted. GREEN today.
 //!
-//! Run with `cd host && cargo test --test adr0100_b6_c7b_print_allowlist`.
+//! Run with `cd host && cargo test --test adr0100_otel -- adr0100_b6_c7b_print_allowlist::`.
 
 
 use crate::private_tempdir;
@@ -1172,32 +1172,40 @@ fn cli_478_cli_rs_never_lets_clap_print_or_exit() {
 
 #[test]
 fn adr0100_b6_c7b_print_allowlist_batch_01() {
-    b6c7b_no_stderr_print_outside_the_named_allowlist_anywhere_in_host_src();
-    b6c7b_every_stderr_allowlist_entry_matches_exactly_one_site();
-    b6c7b_no_stdout_print_outside_the_d3_residual_allowlist();
-    b6c7b_every_stdout_residual_entry_matches_exactly_one_site();
+    batch!(
+        b6c7b_no_stderr_print_outside_the_named_allowlist_anywhere_in_host_src,
+        b6c7b_every_stderr_allowlist_entry_matches_exactly_one_site,
+        b6c7b_no_stdout_print_outside_the_d3_residual_allowlist,
+        b6c7b_every_stdout_residual_entry_matches_exactly_one_site,
+    );
 }
 
 #[test]
 fn adr0100_b6_c7b_print_allowlist_batch_02() {
-    b6c7b_scanner_real_tree_excludes_test_files_and_scans_past_inline_test_modules();
-    b6c7b_scanner_skips_inline_test_modules_by_brace_depth_and_keeps_code_below_them();
-    b6c7b_scanner_ignores_comments_and_literals_and_sees_every_macro_spelling();
-    b6c7b_scanner_skips_cfg_test_fns_and_impls_but_not_other_cfg_test_items();
+    batch!(
+        b6c7b_scanner_real_tree_excludes_test_files_and_scans_past_inline_test_modules,
+        b6c7b_scanner_skips_inline_test_modules_by_brace_depth_and_keeps_code_below_them,
+        b6c7b_scanner_ignores_comments_and_literals_and_sees_every_macro_spelling,
+        b6c7b_scanner_skips_cfg_test_fns_and_impls_but_not_other_cfg_test_items,
+    );
 }
 
 #[test]
 fn adr0100_b6_c7b_print_allowlist_batch_03() {
-    b6c7b_scanner_walks_back_over_whitespace_and_a_blanked_comment_before_double_colon();
-    b6c7b_scanner_flags_a_bare_imported_handle_call_but_not_a_dotted_builder_or_field_read();
-    b6c7b_scanner_flags_a_use_as_rename_of_a_print_macro_with_no_bang_following();
-    b6c7b_production_print_sites_scans_a_tests_rs_named_file_not_declared_under_cfg_test();
+    batch!(
+        b6c7b_scanner_walks_back_over_whitespace_and_a_blanked_comment_before_double_colon,
+        b6c7b_scanner_flags_a_bare_imported_handle_call_but_not_a_dotted_builder_or_field_read,
+        b6c7b_scanner_flags_a_use_as_rename_of_a_print_macro_with_no_bang_following,
+        b6c7b_production_print_sites_scans_a_tests_rs_named_file_not_declared_under_cfg_test,
+    );
 }
 
 #[test]
 fn adr0100_b6_c7b_print_allowlist_batch_04() {
-    b6c7b_check_family_flags_a_duplicated_allowlisted_fragment_shared_by_two_sites();
-    b6c7b_check_family_requires_the_entrys_own_file_not_just_a_matching_fragment();
-    b6c7b_stdout_allowlist_matches_the_whole_call_so_a_new_argument_is_not_silently_accepted();
-    cli_478_cli_rs_never_lets_clap_print_or_exit();
+    batch!(
+        b6c7b_check_family_flags_a_duplicated_allowlisted_fragment_shared_by_two_sites,
+        b6c7b_check_family_requires_the_entrys_own_file_not_just_a_matching_fragment,
+        b6c7b_stdout_allowlist_matches_the_whole_call_so_a_new_argument_is_not_silently_accepted,
+        cli_478_cli_rs_never_lets_clap_print_or_exit,
+    );
 }

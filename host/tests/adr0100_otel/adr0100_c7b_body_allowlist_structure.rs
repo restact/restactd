@@ -61,6 +61,7 @@
 //! the rest of C.7b: the list only governs what the otel log signal exports,
 //! and the default-feature suite must stay green while C.7b is RED.
 
+#![cfg(feature = "otel")]
 use crate::site_pin;
 
 use std::path::{Path, PathBuf};
@@ -460,7 +461,9 @@ fn c7b_pin4_every_listed_target_matches_its_site_inventory() {
 
 #[test]
 fn adr0100_c7b_body_allowlist_structure_batch_01() {
-    c7b_pin5_export_body_targets_are_declared_target_consts();
-    c7b_pin5_every_facade_str_const_is_a_plain_literal();
-    c7b_pin4_every_listed_target_matches_its_site_inventory();
+    batch!(
+        c7b_pin5_export_body_targets_are_declared_target_consts,
+        c7b_pin5_every_facade_str_const_is_a_plain_literal,
+        c7b_pin4_every_listed_target_matches_its_site_inventory,
+    );
 }

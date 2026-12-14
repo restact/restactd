@@ -1,4 +1,13 @@
-//! The checks a base URL with a path prefix turns on (`CORE/BASE-01`..`04`).
+//! The checks a base URL with a path prefix turns on (`CORE/BASE-01`..`04`), run through the real
+//! `restact-conformance` binary against a stub server mounted under `/restact`.
+//!
+//! * `CORE/BASE-01`: the discovery document answers at `<base>/.well-known/restact`.
+//! * `CORE/BASE-02`: the async `Location`, `service.openapi`, `$links` and `$verbs` value the runner
+//!   sees resolves (RFC 3986, against the URL of the request that returned it) to a URL with the base's origin and prefix.
+//! * `CORE/BASE-03`: no discovery `route` carries the prefix.
+//! * `CORE/BASE-04`: verb output carries a strict Content-Security-Policy (a MUST under a prefix).
+//!
+//! At the empty prefix none of the four is recorded, so the report is the one a root server gets.
 
 use crate::stub::{self, dummy_fixture, run_conformance, serve, Reply, Req};
 use serde_json::json;
@@ -8,24 +17,37 @@ const BASE_IDS: [&str; 4] = ["CORE/BASE-01", "CORE/BASE-02", "CORE/BASE-03", "CO
 const STRICT_CSP: &str =
     "default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
 
+/// What a stub gets wrong; `Fault::None` is a server that follows every rule.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Fault {
     None,
+    /// `<base>/.well-known/restact` answers 200 with something that is not a discovery document.
     NotDiscovery,
+    /// The `Location` of an async 202 is `/operations/1`: it leaves the base.
     LocationOutsideBase,
+    /// `../../operations/1` from `<base>/v1/conf:run` climbs out of the base once resolved.
     LocationClimbsOut,
     OpenapiOutsideBase,
     LinksOutsideBase,
     VerbsOutsideBase,
+    /// A discovery `route` that names the prefix.
     RouteCarriesPrefix,
     NoCsp,
+    /// A policy that allows script.
     WeakCsp,
+    /// A `Location` on another origin whose path is under the prefix.
     LocationOtherOrigin,
+    /// `default-src 'none' *`: a browser ignores the `'none'`, so script loads from anywhere.
     CspNoneWithSource,
+    /// `default-src 'none'` alone: `form-action` does not fall back to it.
     CspNoFormAction,
+    /// `frame-src *` beside a `default-src 'none'`.
     CspFrameSrcOpen,
+    /// `fenced-frame-src https:` beside otherwise strict directives.
     CspFencedFrameOpen,
+    /// A strict policy that also spells out `script-src 'none'`.
     CspScriptNone,
+    /// `operations/1`, resolved against `<base>/v1/conf:run`, is under the base: not a fault.
     RelativeLocation,
 }
 
@@ -84,6 +106,7 @@ fn stub_for(prefix: &'static str, fault: Fault, log: Arc<Mutex<Vec<String>>>) ->
                     _ => r.with_header("content-security-policy", STRICT_CSP),
                 }
             }
+            // An object read: `$links` and `$verbs` are URI references.
             ("GET", p) if p.starts_with("/v1/") && !p.contains(':') => {
                 let links = if fault == Fault::LinksOutsideBase { "/v1/widgets/w1".to_string() } else { at("/v1/widgets/w1") };
                 let verbs = if fault == Fault::VerbsOutsideBase { "/v1/widgets/w1:greet/meta".to_string() } else { at("/v1/widgets/w1:greet/meta") };
@@ -106,11 +129,13 @@ fn run(prefix: &'static str, fault: Fault) -> (stub::Report, Vec<String>) {
         ("RESTACT_CONFORMANCE_NO_SETUP", "1".to_string()),
     ];
     let env: Vec<(&str, &str)> = fixtures.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    // A trailing slash on the base is how a root URL is often written; a prefixed one gets it too.
     let rep = run_conformance(&format!("{}{prefix}/", srv.base), &env);
     let seen = log.lock().unwrap().clone();
     (rep, seen)
 }
 
+/// The stub saw requests under the prefix, so a pass is not a vacuous one.
 fn assert_reached(rep: &stub::Report, seen: &[String]) {
     assert!(seen.iter().any(|t| t == "GET /restact/.well-known/restact"), "the runner never asked the base for discovery: {seen:?}\n{}", rep.dump());
     assert!(seen.iter().any(|t| t == "GET /restact/v1/conf:wc?input=a%20b"), "no verb call reached the stub, so the CSP check cannot have run: {seen:?}");
@@ -128,6 +153,8 @@ fn assert_only_fails(rep: &stub::Report, failing: &str, seen: &[String]) {
 fn compliant_prefixed_server_and_valid_variants_pass() {
     let (rep, seen) = run("/restact", Fault::None);
     assert_reached(&rep, &seen);
+    // The stub itself is sound: the runner's own prefixed checks pass on it, so a FAIL in a faulted
+    // run below comes from the rule that run breaks and not from the plumbing.
     for id in ["CORE/DISC-01", "OPT/ASYNC-02", "OPT/ASYNC-03", "OPT/OPENAPI-01"] {
         assert_eq!(rep.tag(id), "PASS", "{id}: {}", rep.dump());
     }
@@ -174,6 +201,8 @@ fn base_01_02_03_fault_matrix_and_post_setup_discovery() {
     }
 
     // BASE-03 reads discovery AFTER setup, so a fresh server whose routes appear only after deploy is examined.
+    // A fresh server lists no route until the runner's setup deploys its fixtures; the route check
+    // must read discovery after that, or it examines nothing.
     let deployed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = deployed.clone();
     let srv = serve(move |req: &Req| {
@@ -222,6 +251,8 @@ fn base_04_csp_fault_matrix() {
     }
 }
 
+/// At the empty prefix the four checks are not recorded, whatever the server does, and every other
+/// verdict is the one the same server gets mounted under a prefix.
 #[test]
 fn at_the_empty_prefix_none_of_the_four_checks_runs_and_the_rest_of_the_report_is_unchanged() {
     for fault in [Fault::None, Fault::NoCsp, Fault::LocationOutsideBase, Fault::RouteCarriesPrefix] {

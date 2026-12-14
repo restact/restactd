@@ -33,6 +33,7 @@
 //! 4. the feature ADDS none of the forbidden crates, and no second `rustls`;
 //! 5. `tracing-log` appears nowhere in the `otel` tree.
 
+#![cfg(feature = "otel")]
 use std::collections::BTreeSet;
 use std::process::Command;
 
@@ -198,6 +199,8 @@ fn c7a_pin9_otel_tree_has_rustls_on_ring_only_and_no_tracing_log() {
 
 #[test]
 fn adr0100_c7a_supply_chain_batch_01() {
-    c7a_pin9_default_tree_has_no_opentelemetry();
-    c7a_pin9_otel_tree_has_rustls_on_ring_only_and_no_tracing_log();
+    batch!(
+        c7a_pin9_default_tree_has_no_opentelemetry,
+        c7a_pin9_otel_tree_has_rustls_on_ring_only_and_no_tracing_log,
+    );
 }

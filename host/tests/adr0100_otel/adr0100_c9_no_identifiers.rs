@@ -36,8 +36,9 @@
 //! instrument; the egress refusal arm labelled with `req.connector`.
 //!
 //! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restactd --features otel
-//! --test adr0100_c9_no_identifiers`.
+//! --test adr0100_otel -- adr0100_c9_no_identifiers::`.
 
+#![cfg(feature = "otel")]
 use crate::c7a_host;
 use crate::c9_d5;
 use crate::c9_host;

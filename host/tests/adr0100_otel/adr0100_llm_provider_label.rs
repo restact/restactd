@@ -11,8 +11,9 @@
 //!
 //! RED today: both instruments label only `restact.llm.outcome` / `restact.llm.direction`.
 //!
-//! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restactd --features otel --test adr0100_llm_provider_label`.
+//! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restactd --features otel --test adr0100_otel -- adr0100_llm_provider_label::`.
 
+#![cfg(feature = "otel")]
 use crate::c8_support;
 use crate::c9_host;
 use crate::otlp_stub;

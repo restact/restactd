@@ -1,4 +1,8 @@
-//! Compiler 1024 MiB linear-memory maximum and VALIDATE trap classification.
+//! The compiler build declares a 1024 MiB linear-memory maximum, and a VALIDATE that outgrows it
+//! answers restactd's own memory refusal. The declared maxima are the only memory bound a host
+//! without an outside cap gets, so each build's is read from the built component, not from a script.
+//!
+//! The pair under test is the built one (`WASM_RUNNER_DIR`, else `target/wasm-runner`).
 use sha2::{Digest, Sha256};
 use wasm_runner_harness::calibration_shapes as shapes;
 use wasm_runner_harness::fixtures::repo_root;
@@ -9,6 +13,7 @@ use wasmparser::{Parser, Payload};
 const PAGE: u64 = 65_536;
 const COMPILER_MAX_PAGES: u64 = 1024 * 1024 * 1024 / PAGE;
 const RUNNER_MAX_PAGES: u64 = 2_214_592_512 / PAGE;
+/// restactd's compile-child answer to a memory breach at its default ceiling, byte for byte.
 const COMPILE_MEMORY: &str = "compiling the component needs more memory than this host allows (RESTACT_COMPILE_MAX_MEMORY_MB = 1024)";
 
 fn json() -> serde_json::Value {
@@ -16,6 +21,7 @@ fn json() -> serde_json::Value {
     serde_json::from_str(&std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))).expect("JSON")
 }
 
+/// The maximum of every memory a component defines, across every nested core module.
 fn defined_memory_maxima(file: &str) -> Vec<Option<u64>> {
     let bytes = artifact::load(file).unwrap_or_else(|e| panic!("{e}"));
     let mut out = Vec::new();
@@ -47,8 +53,10 @@ fn declared_memory_maxima_and_harness_trap_mapping() {
     assert_eq!(defined_memory_maxima(artifact::COMPILER_FILE), vec![Some(COMPILER_MAX_PAGES)]);
     assert_eq!(json()["limits"]["compiler_max_memory"].as_u64(), Some(COMPILER_MAX_PAGES * PAGE));
     assert_eq!(defined_memory_maxima(artifact::RUNNER_FILE), vec![Some(RUNNER_MAX_PAGES)]);
+    // Guards the other direction: the two builds' maxima cannot be swapped or merged.
     assert_ne!(RUNNER_MAX_PAGES, COMPILER_MAX_PAGES);
 
+    // The harness's classifier and wasm-runner.json, the consumer's contract, say the same thing.
     let j = json();
     let t = &j["validate_trap"];
     assert_eq!(t["stderr_capture_bytes"].as_u64(), Some(CAPTURE_BYTES as u64));
@@ -61,19 +69,27 @@ fn declared_memory_maxima_and_harness_trap_mapping() {
 
 #[test]
 fn compile_memory_cap_refusals_and_just_under_acceptance() {
+    // 75,216 bytes, under the 10 MiB size cap and the function count, yet it drives Cranelift past
+    // 1.2 GiB: size does not bound the compile peak, so the declared maximum has to.
     let wasm = shapes::nested_br_table_one(15_000);
     assert_eq!(wasm.len(), 75_216, "the fixture changed, so the peak this cell relies on may have too");
     memory_refusal("nested_br_table_one depth 15000", &wasm);
+    // Where the declared maximum and restactd's `RLIMIT_DATA` agree: restactd refuses this one too.
     memory_refusal("tables_hostile x100", &shapes::tables_hostile(100));
 
     let (just_under, _) = shapes::scaled(&shapes::nested_br_table, 65_536);
     let env = Pair::get().validate(&just_under).unwrap_or_else(|e| panic!("refused a component under the maximum: {}: {}", e.code, e.message));
+    // The just-under cell: 984.8 MiB at peak is below the maximum and is accepted, with the digest of
+    // the artifact it returns.
     let sha: [u8; 32] = Sha256::digest(&env.artifact).into();
     assert_eq!(env.sha256, sha);
 }
 
 #[test]
 fn non_memory_trap_and_lower_host_limit_classification() {
+    // A VALIDATE that traps for a reason other than memory is restactd's crash answer: no marker is on
+    // stderr, so the host must not claim a memory breach. A 1 KiB outer wasm stack cannot hold the
+    // compiler's startup chain, so the trap is the stack limit, not the component's depth.
     let wasm = shapes::nested_br_table_one(2);
     let v = Pair::get().validate_traced(&wasm, &Env::default(), ValidateOpts { max_wasm_stack: Some(1024), ..Default::default() });
     let trap = v.trap.as_deref().unwrap_or_else(|| panic!("the outer stack limit did not trap the compile: {:?}", v.result.as_ref().map(|e| e.artifact.len())));
@@ -83,6 +99,8 @@ fn non_memory_trap_and_lower_host_limit_classification() {
     assert_ne!(e.message, COMPILE_MEMORY);
     assert!(!has_marker(&v.capture), "{:?}", String::from_utf8_lossy(&v.capture));
 
+    // A host whose own limiter stops the compile below the declared maximum gets the same fixed text,
+    // which names 1024 though 256 tripped: the documented residual.
     let wasm = shapes::nested_br_table_one(10_000);
     let v = Pair::get().validate_traced(&wasm, &Env::default(), ValidateOpts { memory: Some(256 * 1024 * 1024), ..Default::default() });
     let e = v.result.expect_err("a compile over the host's limit is refused");

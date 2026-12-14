@@ -31,6 +31,7 @@
 //!
 //! RED before C.8: the small control request is not grafted.
 
+#![cfg(feature = "otel")]
 use crate::c8_support;
 use crate::otlp_stub;
 

@@ -218,26 +218,34 @@ fn the_implicit_warning_is_not_repeated_by_worker_processes() {
 
 #[test]
 fn adr0113_object_binding_default_batch_01() {
-    jwt_secret_and_unset_binding_defaults_to_strict();
-    jwt_secret_and_empty_binding_defaults_to_strict();
-    trusted_header_only_defaults_to_strict();
+    batch!(
+        jwt_secret_and_unset_binding_defaults_to_strict,
+        jwt_secret_and_empty_binding_defaults_to_strict,
+        trusted_header_only_defaults_to_strict,
+    );
 }
 
 #[test]
 fn adr0113_object_binding_default_batch_02() {
-    oidc_only_defaults_to_strict();
-    explicit_implicit_on_an_authenticated_host_is_honored_with_a_warning();
-    explicit_strict_on_an_authenticated_host_warns_nothing();
+    batch!(
+        oidc_only_defaults_to_strict,
+        explicit_implicit_on_an_authenticated_host_is_honored_with_a_warning,
+        explicit_strict_on_an_authenticated_host_warns_nothing,
+    );
 }
 
 #[test]
 fn adr0113_object_binding_default_batch_03() {
-    explicit_auto_create_refuses_boot_and_names_strict();
-    unrecognized_binding_on_an_authenticated_host_falls_back_to_strict();
-    anonymous_host_binding_resolution_is_unchanged();
+    batch!(
+        explicit_auto_create_refuses_boot_and_names_strict,
+        unrecognized_binding_on_an_authenticated_host_falls_back_to_strict,
+        anonymous_host_binding_resolution_is_unchanged,
+    );
 }
 
 #[test]
 fn adr0113_object_binding_default_batch_04() {
-    the_implicit_warning_is_not_repeated_by_worker_processes();
+    batch!(
+        the_implicit_warning_is_not_repeated_by_worker_processes,
+    );
 }

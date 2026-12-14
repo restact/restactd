@@ -1190,64 +1190,80 @@ fn b6c7b_facade_still_mints_the_reused_target_constants() {
 
 #[test]
 fn adr0100_b6_c7b_final_sites_batch_01() {
-    b6c7b_quota_window_warning_byte_identical();
-    b6c7b_json_format_quota_window_warning_is_a_warn_event_on_restact_boot();
-    b6c7b_quota_posture_line_byte_identical();
-    b6c7b_json_format_quota_posture_line_is_an_info_event_on_restact_boot();
+    batch!(
+        b6c7b_quota_window_warning_byte_identical,
+        b6c7b_json_format_quota_window_warning_is_a_warn_event_on_restact_boot,
+        b6c7b_quota_posture_line_byte_identical,
+        b6c7b_json_format_quota_posture_line_is_an_info_event_on_restact_boot,
+    );
 }
 
 #[test]
 fn adr0100_b6_c7b_final_sites_batch_02() {
-    b6c7b_admin_matcher_warning_byte_identical_for_both_env_keys();
-    b6c7b_json_format_admin_matcher_warning_is_a_warn_event_on_restact_boot();
-    b6c7b_pooling_allocator_fallback_warning_byte_identical();
-    b6c7b_json_format_pooling_allocator_fallback_is_a_warn_event_on_restact_wasm();
+    batch!(
+        b6c7b_admin_matcher_warning_byte_identical_for_both_env_keys,
+        b6c7b_json_format_admin_matcher_warning_is_a_warn_event_on_restact_boot,
+        b6c7b_pooling_allocator_fallback_warning_byte_identical,
+        b6c7b_json_format_pooling_allocator_fallback_is_a_warn_event_on_restact_wasm,
+    );
 }
 
 #[test]
 fn adr0100_b6_c7b_final_sites_batch_03() {
-    b6c7b_restored_verbs_notice_byte_identical_on_restart();
-    b6c7b_json_format_restored_verbs_notice_is_an_info_event_on_restact_wasm();
-    b6c7b_blob_missing_warning_byte_identical();
-    b6c7b_json_format_blob_missing_is_a_warn_event_on_restact_guest_wasm_and_the_route_never_rides_a_host_target();
+    batch!(
+        b6c7b_restored_verbs_notice_byte_identical_on_restart,
+        b6c7b_json_format_restored_verbs_notice_is_an_info_event_on_restact_wasm,
+        b6c7b_blob_missing_warning_byte_identical,
+        b6c7b_json_format_blob_missing_is_a_warn_event_on_restact_guest_wasm_and_the_route_never_rides_a_host_target,
+    );
 }
 
 #[test]
 fn adr0100_b6_c7b_final_sites_batch_04() {
-    b6c7b_blob_read_failed_warning_byte_identical();
-    b6c7b_json_format_blob_read_failed_is_a_warn_event_on_restact_guest_wasm();
-    b6c7b_index_record_skip_warning_byte_identical();
-    b6c7b_json_format_index_record_skip_is_a_warn_event_on_restact_guest_wasm();
+    batch!(
+        b6c7b_blob_read_failed_warning_byte_identical,
+        b6c7b_json_format_blob_read_failed_is_a_warn_event_on_restact_guest_wasm,
+        b6c7b_index_record_skip_warning_byte_identical,
+        b6c7b_json_format_index_record_skip_is_a_warn_event_on_restact_guest_wasm,
+    );
 }
 
 #[test]
 fn adr0100_b6_c7b_final_sites_batch_05() {
-    b6c7b_query_store_error_on_get_v1_listing_byte_identical();
-    b6c7b_json_format_query_store_error_is_an_error_event_on_restact_guest_wasm();
-    b6c7b_query_store_error_on_the_verb_tier_logs_the_plane_not_the_prefix();
-    b6c7b_json_format_query_store_error_never_carries_the_guest_prefix();
+    batch!(
+        b6c7b_query_store_error_on_get_v1_listing_byte_identical,
+        b6c7b_json_format_query_store_error_is_an_error_event_on_restact_guest_wasm,
+        b6c7b_query_store_error_on_the_verb_tier_logs_the_plane_not_the_prefix,
+        b6c7b_json_format_query_store_error_never_carries_the_guest_prefix,
+    );
 }
 
 #[test]
 fn adr0100_b6_c7b_final_sites_batch_06() {
-    b6c7b_query_scan_cap_hit_on_get_v1_listing_byte_identical();
-    b6c7b_json_format_query_scan_cap_hit_is_a_warn_event_on_restact_guest_wasm();
-    b6c7b_query_scan_cap_hit_on_the_verb_tier_logs_the_plane_not_the_prefix();
-    b6c7b_json_format_query_scan_cap_hit_never_carries_the_guest_prefix();
+    batch!(
+        b6c7b_query_scan_cap_hit_on_get_v1_listing_byte_identical,
+        b6c7b_json_format_query_scan_cap_hit_is_a_warn_event_on_restact_guest_wasm,
+        b6c7b_query_scan_cap_hit_on_the_verb_tier_logs_the_plane_not_the_prefix,
+        b6c7b_json_format_query_scan_cap_hit_never_carries_the_guest_prefix,
+    );
 }
 
 #[test]
 fn adr0100_b6_c7b_final_sites_batch_07() {
-    b6c7b_worker_path_sites_never_reach_worker_stdout_and_do_reach_stderr();
-    b6c7b_json_format_worker_path_sites_are_events_on_restact_wasm();
-    b6c7b_restact_log_warn_hides_the_quota_posture_info_line_but_not_the_window_warning();
-    b6c7b_restact_boot_off_silences_the_quota_and_admin_warnings();
+    batch!(
+        b6c7b_worker_path_sites_never_reach_worker_stdout_and_do_reach_stderr,
+        b6c7b_json_format_worker_path_sites_are_events_on_restact_wasm,
+        b6c7b_restact_log_warn_hides_the_quota_posture_info_line_but_not_the_window_warning,
+        b6c7b_restact_boot_off_silences_the_quota_and_admin_warnings,
+    );
 }
 
 #[test]
 fn adr0100_b6_c7b_final_sites_batch_08() {
-    b6c7b_restact_wasm_off_silences_the_pooling_fallback_warning();
-    b6c7b_restact_guest_wasm_off_silences_the_query_store_error_line();
-    b6c7b_every_site_has_pinned_level_target_and_args();
-    b6c7b_facade_still_mints_the_reused_target_constants();
+    batch!(
+        b6c7b_restact_wasm_off_silences_the_pooling_fallback_warning,
+        b6c7b_restact_guest_wasm_off_silences_the_query_store_error_line,
+        b6c7b_every_site_has_pinned_level_target_and_args,
+        b6c7b_facade_still_mints_the_reused_target_constants,
+    );
 }

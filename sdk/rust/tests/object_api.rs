@@ -3,6 +3,19 @@
 //! `json`).
 //!
 //! Run: `cargo test --features object,json --test object_api`.
+//!
+//! The `set_bytes` contract: content type first, then the bytes (the WIT argument order); `_at` takes the
+//! path first, like `set_at`. The error is `restact_sdk::Error`, the WIT `invocation-error` passed through
+//! unchanged, as `set` and `set_at` do, so a host refusal reaches the verb with its code.
+//!
+//! The conversion contract the `json` tests pin (more may be added, not less):
+//!   * `restact_sdk::object::PropertyValue` is the bindings' variant: `Text(String)` and `Json(String)`.
+//!   * `TryFrom<serde_json::Value> for PropertyValue`: a string is `Text` (raw, unquoted); any other
+//!     value is `Json` carrying canonical (RFC 8785) text; a top-level `Null` is an `invalid-input` error.
+//!   * `TryFrom<PropertyValue> for serde_json::Value`: `Text(s)` is `Value::String(s)`; `Json(t)` is the
+//!     parse of `t`; malformed `t`, or a `Json` that parses to top-level null, is an `invalid-input` error.
+//!     A `Json` that parses to a string is that string (one stored form).
+//!   * The error type is `restact_sdk::Error` (the `invocation-error` record) with code `invalid-input`.
 #![cfg(feature = "object")]
 
 use restact_sdk::object::{self, PropertyValue};

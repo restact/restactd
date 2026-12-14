@@ -5,7 +5,7 @@
 //! The Host allowlist (`RESTACT_ALLOWED_HOSTS`) is set in every case, so the older refusal for a
 //! non-loopback bind without an allowlist never fires first. Every case binds port 0, so no case
 //! needs a fixed port. An IP literal is refused by the early check, before bootstrap; a host name
-//! only by the check after the bind, which one case drives through this machine's host name. Run with `cargo test -p restactd --test unauth_bind_998`.
+//! only by the check after the bind, which one case drives through this machine's host name. Run with `cargo test -p restactd --test boot_config -- unauth_bind_998::`.
 
 use crate::drained;
 use crate::private_tempdir;
@@ -246,22 +246,28 @@ fn a_host_name_bind_is_refused_after_the_bind() {
 
 #[test]
 fn unauth_bind_998_batch_01() {
-    an_unauthenticated_non_loopback_bind_is_refused_and_names_the_override();
-    the_override_boots_an_unauthenticated_non_loopback_bind_with_a_warning();
-    an_override_that_is_not_a_boolean_is_refused();
-    an_override_set_to_false_still_refuses();
+    batch!(
+        an_unauthenticated_non_loopback_bind_is_refused_and_names_the_override,
+        the_override_boots_an_unauthenticated_non_loopback_bind_with_a_warning,
+        an_override_that_is_not_a_boolean_is_refused,
+        an_override_set_to_false_still_refuses,
+    );
 }
 
 #[test]
 fn unauth_bind_998_batch_02() {
-    authentication_on_boots_a_non_loopback_bind_without_the_override();
-    the_jwt_lifetime_cap_alone_is_not_authentication();
-    a_loopback_bind_with_no_authentication_is_unchanged();
-    a_partial_oidc_set_gets_its_own_refusal_not_the_override();
+    batch!(
+        authentication_on_boots_a_non_loopback_bind_without_the_override,
+        the_jwt_lifetime_cap_alone_is_not_authentication,
+        a_loopback_bind_with_no_authentication_is_unchanged,
+        a_partial_oidc_set_gets_its_own_refusal_not_the_override,
+    );
 }
 
 #[test]
 fn unauth_bind_998_batch_03() {
-    an_empty_jwt_secret_gets_its_own_refusal_not_the_override();
-    a_host_name_bind_is_refused_after_the_bind();
+    batch!(
+        an_empty_jwt_secret_gets_its_own_refusal_not_the_override,
+        a_host_name_bind_is_refused_after_the_bind,
+    );
 }

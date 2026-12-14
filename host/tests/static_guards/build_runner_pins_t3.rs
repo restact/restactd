@@ -214,17 +214,21 @@ fn an_ambient_baked_pin_without_the_stamp_is_refused_or_cleared() {
 
 #[test]
 fn build_runner_pins_t3_batch_01() {
-    an_unstamped_build_prints_five_tokens_after_restactd_and_no_pins();
-    empty_values_mean_unset();
-    the_script_re_runs_when_either_variable_changes();
-    a_stamped_build_appends_both_runner_hashes_after_features();
-    a_stamped_release_build_keeps_the_version_and_features_tokens();
-    one_pin_without_the_other_fails_the_build();
+    batch!(
+        an_unstamped_build_prints_five_tokens_after_restactd_and_no_pins,
+        empty_values_mean_unset,
+        the_script_re_runs_when_either_variable_changes,
+        a_stamped_build_appends_both_runner_hashes_after_features,
+        a_stamped_release_build_keeps_the_version_and_features_tokens,
+        one_pin_without_the_other_fails_the_build,
+    );
 }
 
 #[test]
 fn build_runner_pins_t3_batch_02() {
-    a_bad_value_fails_the_build_naming_its_variable();
-    a_refused_stamp_never_prints_a_build_info_line_with_partial_pins();
-    an_ambient_baked_pin_without_the_stamp_is_refused_or_cleared();
+    batch!(
+        a_bad_value_fails_the_build_naming_its_variable,
+        a_refused_stamp_never_prints_a_build_info_line_with_partial_pins,
+        an_ambient_baked_pin_without_the_stamp_is_refused_or_cleared,
+    );
 }

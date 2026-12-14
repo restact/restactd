@@ -21,6 +21,7 @@
 //! LINKED. Both are RED before C.8; the non-D8 absences hold today and are
 //! mutation-checked (state-C8.md).
 
+#![cfg(feature = "otel")]
 use crate::c8_support;
 use crate::otlp_stub;
 

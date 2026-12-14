@@ -18,7 +18,7 @@
 //! -> `delegated` (native: also `real_actor()` is bob). The guest's actor on the delegated row never equals the
 //! subject the same guest reads on the actor's own-bearer row.
 //!
-//! Run with `RESTACT_REQUIRE_JS=1 cargo test -p restactd --test adr0109_actor_native`.
+//! Run with `RESTACT_REQUIRE_JS=1 cargo test -p restactd --test serial_delegation_native -- adr0109_actor_native::`.
 
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
@@ -218,5 +218,7 @@ fn a_native_verbs_actor_is_delegated_and_only_real_actor_names_it() {
 
 #[test]
 fn adr0109_actor_native_batch_01() {
-    a_native_verbs_actor_is_delegated_and_only_real_actor_names_it();
+    batch!(
+        a_native_verbs_actor_is_delegated_and_only_real_actor_names_it,
+    );
 }

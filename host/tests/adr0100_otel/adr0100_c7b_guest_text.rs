@@ -19,8 +19,9 @@
 //! appender layer → the `restact.guest` scope check.
 //!
 //! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restactd --features otel
-//! --test adr0100_c7b_guest_text`.
+//! --test adr0100_otel -- adr0100_c7b_guest_text::`.
 
+#![cfg(feature = "otel")]
 use crate::c7a_host;
 use crate::otlp_stub;
 

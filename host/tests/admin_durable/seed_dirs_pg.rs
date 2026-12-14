@@ -5,8 +5,9 @@
 //! The database comes from `RESTACT_DATABASE_URL` in the test process's environment (the postgres legs
 //! of `scripts/postgres-test.sh` export it); without it the cases skip, and `RESTACT_REQUIRE_PG=1` turns
 //! the skip into a failure. Names carry a per-run suffix so a shared database needs no cleanup.
-//! Needs the JS runner. Run: `cargo test -p restactd --features postgres --test seed_dirs_pg`.
+//! Needs the JS runner. Run: `cargo test -p restactd --features postgres --test admin_durable -- seed_dirs_pg::`.
 
+#![cfg(feature = "postgres")]
 use crate::private_tempdir;
 use crate::require_artifact;
 use crate::shared_compile_cache;
@@ -314,7 +315,9 @@ fn a_seed_racing_a_tenant_deploy_ends_with_the_owner_the_deploys_imply() {
 
 #[test]
 fn seed_dirs_pg_batch_01() {
-    two_nodes_booting_the_same_bundle_at_once_converge();
-    a_seed_racing_a_tenant_deploy_of_the_same_route_ends_with_one_owner();
-    a_seed_racing_a_tenant_deploy_ends_with_the_owner_the_deploys_imply();
+    batch!(
+        two_nodes_booting_the_same_bundle_at_once_converge,
+        a_seed_racing_a_tenant_deploy_of_the_same_route_ends_with_one_owner,
+        a_seed_racing_a_tenant_deploy_ends_with_the_owner_the_deploys_imply,
+    );
 }

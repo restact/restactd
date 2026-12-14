@@ -37,7 +37,8 @@ const SCRUB: &[&str] = &[
     "RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL",
 ];
 
-fn run(mut c: Command, env: &[(&str, &str)]) -> (Option<i32>, String) {
+/// `child` names the re-exec'd test, whose libtest output must show it ran.
+fn run(mut c: Command, env: &[(&str, &str)], child: Option<&str>) -> (Option<i32>, String) {
     for v in SCRUB {
         c.env_remove(v);
     }
@@ -45,17 +46,20 @@ fn run(mut c: Command, env: &[(&str, &str)]) -> (Option<i32>, String) {
         c.env(k, v);
     }
     let out = c.stdin(Stdio::null()).output().unwrap();
+    if let Some(path) = child {
+        crate::fresh_process::assert_ran_one(path, &String::from_utf8_lossy(&out.stdout));
+    }
     (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
 }
 
 fn embedder(env: &[(&str, &str)]) -> (Option<i32>, String) {
     let mut c = Command::new(std::env::current_exe().unwrap());
     c.args(["--exact", "boot_logging_844::embedder_child", "--nocapture", "--test-threads=1"]).env("BOOT_LOG_CHILD", "1");
-    run(c, env)
+    run(c, env, Some("boot_logging_844::embedder_child"))
 }
 
 fn binary(env: &[(&str, &str)]) -> (Option<i32>, String) {
-    run(Command::new(env!("CARGO_BIN_EXE_restactd")), env)
+    run(Command::new(env!("CARGO_BIN_EXE_restactd")), env, None)
 }
 
 fn count(err: &str, text: &str) -> usize {
@@ -129,20 +133,26 @@ fn binary_on_an_occupied_port_prints_one_fatal_line_and_no_error_line() {
 
 #[test]
 fn boot_logging_844_batch_01() {
-    embedder_with_an_occupied_port_gets_one_line_naming_the_failure();
-    worker_refusal_without_the_ancestry_guard_prints_once_in_the_binary();
+    batch!(
+        embedder_with_an_occupied_port_gets_one_line_naming_the_failure,
+        worker_refusal_without_the_ancestry_guard_prints_once_in_the_binary,
+    );
 }
 
 #[test]
 fn boot_logging_844_batch_02() {
-    worker_refusal_without_the_ancestry_guard_prints_once_in_an_embedder();
-    unreadable_openapi_spec_is_one_fatal_line_in_an_embedder();
-    unreadable_openapi_spec_adds_no_error_line_in_the_binary();
+    batch!(
+        worker_refusal_without_the_ancestry_guard_prints_once_in_an_embedder,
+        unreadable_openapi_spec_is_one_fatal_line_in_an_embedder,
+        unreadable_openapi_spec_adds_no_error_line_in_the_binary,
+    );
 }
 
 #[test]
 fn boot_logging_844_batch_03() {
-    junk_per_principal_cap_is_one_fatal_line_in_an_embedder();
-    junk_per_principal_cap_adds_no_error_line_in_the_binary();
-    binary_on_an_occupied_port_prints_one_fatal_line_and_no_error_line();
+    batch!(
+        junk_per_principal_cap_is_one_fatal_line_in_an_embedder,
+        junk_per_principal_cap_adds_no_error_line_in_the_binary,
+        binary_on_an_occupied_port_prints_one_fatal_line_and_no_error_line,
+    );
 }

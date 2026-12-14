@@ -159,6 +159,8 @@ pub fn many_locals(locals: usize) -> Vec<u8> {
 /// A complete binary tree of nested components, `depth` deep, instantiated from the root: stresses
 /// the inliner and translation, with almost no code. `depth = 10` is the 2048 flattened-instance cap.
 pub fn instance_tree(depth: usize) -> Vec<u8> {
+    // Depth 10 is 2048 instances; a second instantiation of the leaf is the 2049th.
+    // The verb's root plus the depth-10 chain below it flatten to exactly 2048 instances, the cap itself.
     let leaf = "(type $r (resource (rep i32))) (core func (canon resource.new $r)) (core func (canon resource.rep $r))";
     let mut w = format!("(component $m0 {leaf})");
     for k in 1..=depth {

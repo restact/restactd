@@ -13,8 +13,9 @@
 //! Mutations this file must catch: dropping the `on_record` carry of either key,
 //! or the `on_event` copy of either key.
 //!
-//! Run: `cargo test -p restactd --features otel --test adr0100_deleg_appender`.
+//! Run: `cargo test -p restactd --features otel --test adr0100_otel -- adr0100_deleg_appender::`.
 
+#![cfg(feature = "otel")]
 use crate::otlp_stub;
 
 use std::time::Duration;

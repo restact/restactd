@@ -195,18 +195,22 @@ fn a_command_that_boots_no_runner_takes_no_lock() {
 
 #[test]
 fn shared_compile_cache_selftest_batch_01() {
-    a_second_taker_waits_while_the_first_holds();
-    a_wedged_holder_is_waited_for_only_up_to_the_bound();
-    an_unusable_cache_dir_or_lock_file_means_no_lock_and_no_marker();
-    a_tiers_marker_is_written_only_when_that_tier_printed_its_registered_line();
-    a_javascript_only_boot_and_a_javascript_python_boot_leave_each_others_marker_warm();
-    a_changed_runner_makes_the_marker_stale();
+    batch!(
+        a_second_taker_waits_while_the_first_holds,
+        a_wedged_holder_is_waited_for_only_up_to_the_bound,
+        an_unusable_cache_dir_or_lock_file_means_no_lock_and_no_marker,
+        a_tiers_marker_is_written_only_when_that_tier_printed_its_registered_line,
+        a_javascript_only_boot_and_a_javascript_python_boot_leave_each_others_marker_warm,
+        a_changed_runner_makes_the_marker_stale,
+    );
 }
 
 #[test]
 fn shared_compile_cache_selftest_batch_02() {
-    a_marker_that_cannot_be_published_leaves_no_temp_file_and_does_not_panic();
-    the_cache_dir_resolves_as_the_host_does();
-    the_runners_a_command_boots_are_the_explicit_files_else_the_checkout_default_and_never_an_off_tier();
-    a_command_that_boots_no_runner_takes_no_lock();
+    batch!(
+        a_marker_that_cannot_be_published_leaves_no_temp_file_and_does_not_panic,
+        the_cache_dir_resolves_as_the_host_does,
+        the_runners_a_command_boots_are_the_explicit_files_else_the_checkout_default_and_never_an_off_tier,
+        a_command_that_boots_no_runner_takes_no_lock,
+    );
 }

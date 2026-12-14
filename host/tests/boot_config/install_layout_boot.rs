@@ -876,47 +876,59 @@ fn audit_installed_mode_never_takes_seeds_from_the_cwd() {
 
 #[test]
 fn install_layout_boot_batch_01() {
-    installed_layout_prints_the_share_dir();
-    checkout_layout_prints_the_working_directory();
-    a_share_path_that_is_a_file_is_not_an_installed_layout();
-    installed_with_no_runners_says_where_it_looked_and_the_tier_is_off();
+    batch!(
+        installed_layout_prints_the_share_dir,
+        checkout_layout_prints_the_working_directory,
+        a_share_path_that_is_a_file_is_not_an_installed_layout,
+        installed_with_no_runners_says_where_it_looked_and_the_tier_is_off,
+    );
 }
 
 #[test]
 fn install_layout_boot_batch_02() {
-    checkout_with_no_runners_reports_the_cwd_relative_default();
-    case9_python_off_omits_the_language_and_refuses_the_media_type();
-    case9_off_is_case_and_padding_insensitive_and_per_tier();
-    case5_installed_javascript_comes_from_the_share_dir_with_an_unrelated_cwd();
+    batch!(
+        checkout_with_no_runners_reports_the_cwd_relative_default,
+        case9_python_off_omits_the_language_and_refuses_the_media_type,
+        case9_off_is_case_and_padding_insensitive_and_per_tier,
+        case5_installed_javascript_comes_from_the_share_dir_with_an_unrelated_cwd,
+    );
 }
 
 #[test]
 fn install_layout_boot_batch_03() {
-    case5_installed_python_comes_from_the_share_dir_with_an_unrelated_cwd();
-    case5_both_tiers_are_listed_together();
-    case6_installed_runner_reaches_the_process_isolation_worker();
-    case7_the_share_copy_wins_over_a_runner_planted_in_the_cwd();
+    batch!(
+        case5_installed_python_comes_from_the_share_dir_with_an_unrelated_cwd,
+        case5_both_tiers_are_listed_together,
+        case6_installed_runner_reaches_the_process_isolation_worker,
+        case7_the_share_copy_wins_over_a_runner_planted_in_the_cwd,
+    );
 }
 
 #[test]
 fn install_layout_boot_batch_04() {
-    case7_security_installed_mode_never_falls_back_to_a_cwd_runner();
-    case7_control_checkout_mode_still_uses_the_cwd_runner();
-    case8_an_explicit_path_overrides_the_share_dir();
-    case8_an_unreadable_explicit_path_warns_and_turns_the_tier_off_without_falling_back();
+    batch!(
+        case7_security_installed_mode_never_falls_back_to_a_cwd_runner,
+        case7_control_checkout_mode_still_uses_the_cwd_runner,
+        case8_an_explicit_path_overrides_the_share_dir,
+        case8_an_unreadable_explicit_path_warns_and_turns_the_tier_off_without_falling_back,
+    );
 }
 
 #[test]
 fn install_layout_boot_batch_05() {
-    case12_a_source_build_whose_runner_file_has_gone_keeps_the_stored_runner();
-    case12_python_a_source_build_whose_runner_file_has_gone_keeps_the_stored_runner();
-    case13_installed_mode_does_not_deploy_example_verbs_found_in_the_cwd();
-    case13_an_explicit_seed_dir_does_deploy_in_installed_mode();
+    batch!(
+        case12_a_source_build_whose_runner_file_has_gone_keeps_the_stored_runner,
+        case12_python_a_source_build_whose_runner_file_has_gone_keeps_the_stored_runner,
+        case13_installed_mode_does_not_deploy_example_verbs_found_in_the_cwd,
+        case13_an_explicit_seed_dir_does_deploy_in_installed_mode,
+    );
 }
 
 #[test]
 fn install_layout_boot_batch_06() {
-    case13_control_checkout_mode_seeds_nothing_unset_and_resolves_a_relative_dir_against_the_cwd();
-    audit_installed_mode_classifies_the_same_seeds_as_the_server();
-    audit_installed_mode_never_takes_seeds_from_the_cwd();
+    batch!(
+        case13_control_checkout_mode_seeds_nothing_unset_and_resolves_a_relative_dir_against_the_cwd,
+        audit_installed_mode_classifies_the_same_seeds_as_the_server,
+        audit_installed_mode_never_takes_seeds_from_the_cwd,
+    );
 }

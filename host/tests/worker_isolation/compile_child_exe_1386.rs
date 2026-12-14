@@ -102,11 +102,15 @@ fn a_missing_or_relative_unresolvable_path_refuses_boot_naming_it() {
 
 #[test]
 fn compile_child_exe_1386_batch_01() {
-    a_named_binary_that_never_answers_the_probe_refuses_boot();
-    the_stock_binary_named_as_the_compile_child_boots();
+    batch!(
+        a_named_binary_that_never_answers_the_probe_refuses_boot,
+        the_stock_binary_named_as_the_compile_child_boots,
+    );
 }
 
 #[test]
 fn compile_child_exe_1386_batch_02() {
-    a_missing_or_relative_unresolvable_path_refuses_boot_naming_it();
+    batch!(
+        a_missing_or_relative_unresolvable_path_refuses_boot_naming_it,
+    );
 }

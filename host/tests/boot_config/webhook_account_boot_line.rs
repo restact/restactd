@@ -119,7 +119,9 @@ fn with_the_switch_off_the_boot_line_has_no_webhook_part() {
 
 #[test]
 fn webhook_account_boot_line_batch_01() {
-    the_boot_line_names_the_accounts_default_caps_and_says_they_are_defaults();
-    the_boot_line_shows_the_operators_values_for_the_account();
-    with_the_switch_off_the_boot_line_has_no_webhook_part();
+    batch!(
+        the_boot_line_names_the_accounts_default_caps_and_says_they_are_defaults,
+        the_boot_line_shows_the_operators_values_for_the_account,
+        with_the_switch_off_the_boot_line_has_no_webhook_part,
+    );
 }

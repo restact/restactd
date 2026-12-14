@@ -433,15 +433,19 @@ fn the_scan_closes_the_gaps_a_second_review_found() {
 
 #[test]
 fn blocking_task_detail_1820_batch_01() {
-    no_failed_blocking_task_text_reaches_a_response();
-    the_scan_flags_the_old_form_and_passes_the_fixed_one();
-    the_scan_follows_the_hop_whatever_the_name_or_the_shape();
-    the_scan_does_not_miss_a_failure_an_unrelated_adapter_sits_beside();
-    the_scan_reads_a_closure_through_comments_and_chained_calls();
-    task_failed_never_names_an_exported_body_target();
+    batch!(
+        no_failed_blocking_task_text_reaches_a_response,
+        the_scan_flags_the_old_form_and_passes_the_fixed_one,
+        the_scan_follows_the_hop_whatever_the_name_or_the_shape,
+        the_scan_does_not_miss_a_failure_an_unrelated_adapter_sits_beside,
+        the_scan_reads_a_closure_through_comments_and_chained_calls,
+        task_failed_never_names_an_exported_body_target,
+    );
 }
 
 #[test]
 fn blocking_task_detail_1820_batch_02() {
-    the_scan_closes_the_gaps_a_second_review_found();
+    batch!(
+        the_scan_closes_the_gaps_a_second_review_found,
+    );
 }

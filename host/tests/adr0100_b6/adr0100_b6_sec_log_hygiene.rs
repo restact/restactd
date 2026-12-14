@@ -2496,32 +2496,40 @@ mod openbao {
 
     #[test]
     fn openbao_sec_batch_01() {
-        sec_p4_cannot_open_fatal_never_carries_the_userinfo_password();
-        sec_p4_json_format_cannot_open_fatal_never_carries_the_userinfo_password();
-        sec_p4_cannot_open_fatal_never_carries_a_user_only_userinfo();
-        sec_r2b1_unknown_scheme_fatal_returns_the_placeholder_for_a_single_slash_scheme();
+        batch!(
+            sec_p4_cannot_open_fatal_never_carries_the_userinfo_password,
+            sec_p4_json_format_cannot_open_fatal_never_carries_the_userinfo_password,
+            sec_p4_cannot_open_fatal_never_carries_a_user_only_userinfo,
+            sec_r2b1_unknown_scheme_fatal_returns_the_placeholder_for_a_single_slash_scheme,
+        );
     }
 
     #[test]
     fn openbao_sec_batch_02() {
-        sec_r2b1_unknown_scheme_fatal_returns_the_placeholder_for_an_unencoded_slash_in_an_s3_password();
-        sec_p4_boot_check_transport_error_never_carries_the_userinfo_password();
-        sec_p4_json_format_boot_check_transport_error_never_carries_the_userinfo_password();
-        sec_p4_boot_check_status_error_never_carries_a_json_error_body();
+        batch!(
+            sec_r2b1_unknown_scheme_fatal_returns_the_placeholder_for_an_unencoded_slash_in_an_s3_password,
+            sec_p4_boot_check_transport_error_never_carries_the_userinfo_password,
+            sec_p4_json_format_boot_check_transport_error_never_carries_the_userinfo_password,
+            sec_p4_boot_check_status_error_never_carries_a_json_error_body,
+        );
     }
 
     #[test]
     fn openbao_sec_batch_03() {
-        sec_p4_json_format_boot_check_status_error_never_carries_a_json_error_body();
-        sec_p4_boot_check_status_error_never_carries_a_plain_text_body();
-        sec_p4_stdout_boot_line_never_carries_the_userinfo_password();
-        sec_p4_stdout_boot_line_never_carries_a_user_only_userinfo();
+        batch!(
+            sec_p4_json_format_boot_check_status_error_never_carries_a_json_error_body,
+            sec_p4_boot_check_status_error_never_carries_a_plain_text_body,
+            sec_p4_stdout_boot_line_never_carries_the_userinfo_password,
+            sec_p4_stdout_boot_line_never_carries_a_user_only_userinfo,
+        );
     }
 
     #[test]
     fn openbao_sec_batch_04() {
-        sec_p4_stdout_boot_line_without_userinfo_byte_identical();
-        sec_p4_runtime_status_error_body_never_reaches_the_http_detail();
+        batch!(
+            sec_p4_stdout_boot_line_without_userinfo_byte_identical,
+            sec_p4_runtime_status_error_body_never_reaches_the_http_detail,
+        );
     }
 }
 
@@ -2867,143 +2875,179 @@ fn sec_identity_key_disclosing_boot_never_prints_the_key() {
 
 #[test]
 fn adr0100_b6_sec_log_hygiene_batch_01() {
-    sec_p1_governed_create_refusal_caller_path_is_refused_at_the_call_and_unlogged();
-    sec_p1_governed_create_refusal_guest_composed_path_is_refused_at_the_call_and_unlogged();
-    sec_p1_governed_create_refusal_ordinary_path_is_refused_at_the_call_with_the_exact_text();
-    sec_b2_governed_tree_admission_denied_anchor_branch_is_refused_at_the_call_and_unlogged();
+    batch!(
+        sec_p1_governed_create_refusal_caller_path_is_refused_at_the_call_and_unlogged,
+        sec_p1_governed_create_refusal_guest_composed_path_is_refused_at_the_call_and_unlogged,
+        sec_p1_governed_create_refusal_ordinary_path_is_refused_at_the_call_with_the_exact_text,
+        sec_b2_governed_tree_admission_denied_anchor_branch_is_refused_at_the_call_and_unlogged,
+    );
 }
 
 #[test]
 fn adr0100_b6_sec_log_hygiene_batch_02() {
-    sec_p1_persist_failed_is_one_escaped_record();
-    sec_p1_persist_failed_ordinary_path_byte_identical();
-    sec_p1_snapshot_read_fault_is_one_escaped_record();
-    sec_p1_snapshot_read_fault_ordinary_path_byte_identical();
+    batch!(
+        sec_p1_persist_failed_is_one_escaped_record,
+        sec_p1_persist_failed_ordinary_path_byte_identical,
+        sec_p1_snapshot_read_fault_is_one_escaped_record,
+        sec_p1_snapshot_read_fault_ordinary_path_byte_identical,
+    );
 }
 
 #[test]
 fn adr0100_b6_sec_log_hygiene_batch_03() {
-    sec_p1_snapshot_read_fault_atomic_is_one_escaped_record();
-    sec_p1_snapshot_read_fault_atomic_ordinary_path_byte_identical();
-    sec_p1_hook_max_depth_is_one_escaped_record();
-    sec_p1_hook_max_depth_ordinary_path_byte_identical();
+    batch!(
+        sec_p1_snapshot_read_fault_atomic_is_one_escaped_record,
+        sec_p1_snapshot_read_fault_atomic_ordinary_path_byte_identical,
+        sec_p1_hook_max_depth_is_one_escaped_record,
+        sec_p1_hook_max_depth_ordinary_path_byte_identical,
+    );
 }
 
 #[test]
 fn adr0100_b6_sec_log_hygiene_batch_04() {
-    sec_p1_hook_over_quota_path_and_owner_are_one_escaped_record();
-    sec_p1_hook_over_quota_ordinary_path_and_owner_byte_identical();
-    sec_p1_hook_not_fired_route_is_one_escaped_record();
-    sec_p1_hook_not_fired_ordinary_route_single_escaped_record();
+    batch!(
+        sec_p1_hook_over_quota_path_and_owner_are_one_escaped_record,
+        sec_p1_hook_over_quota_ordinary_path_and_owner_byte_identical,
+        sec_p1_hook_not_fired_route_is_one_escaped_record,
+        sec_p1_hook_not_fired_ordinary_route_single_escaped_record,
+    );
 }
 
 #[test]
 fn adr0100_b6_sec_log_hygiene_batch_05() {
-    sec_p1_hook_error_message_newline_is_one_escaped_record();
-    sec_p1_schedule_firing_failed_error_message_newline_is_one_escaped_record();
-    sec_p1_f1_blob_missing_route_is_one_escaped_record();
-    sec_p1_f1_blob_read_failed_route_is_one_escaped_record();
+    batch!(
+        sec_p1_hook_error_message_newline_is_one_escaped_record,
+        sec_p1_schedule_firing_failed_error_message_newline_is_one_escaped_record,
+        sec_p1_f1_blob_missing_route_is_one_escaped_record,
+        sec_p1_f1_blob_read_failed_route_is_one_escaped_record,
+    );
 }
 
 #[test]
 fn adr0100_b6_sec_log_hygiene_batch_06() {
-    sec_p1_f1_index_record_skip_route_is_one_escaped_record();
-    r3_m3_mut_m_shape_is_masked_by_a_whole_call_scan_but_caught_by_the_fix();
-    rebound_check_accepts_both_a_bare_trailing_argument_and_a_name_inline_capture();
-    sec_p1_undriven_sites_route_their_value_through_escape_field();
+    batch!(
+        sec_p1_f1_index_record_skip_route_is_one_escaped_record,
+        r3_m3_mut_m_shape_is_masked_by_a_whole_call_scan_but_caught_by_the_fix,
+        rebound_check_accepts_both_a_bare_trailing_argument_and_a_name_inline_capture,
+        sec_p1_undriven_sites_route_their_value_through_escape_field,
+    );
 }
 
 #[test]
 fn adr0100_b6_sec_log_hygiene_batch_07() {
-    sec_p3_insecure_jwks_url_boot_error_never_carries_the_userinfo_password();
-    sec_p3_json_format_insecure_jwks_url_boot_error_never_carries_the_userinfo_password();
-    sec_p3_insecure_jwks_url_boot_error_never_carries_a_user_only_userinfo();
-    sec_m2_insecure_jwks_url_boot_error_never_carries_a_scheme_less_urls_userinfo();
+    batch!(
+        sec_p3_insecure_jwks_url_boot_error_never_carries_the_userinfo_password,
+        sec_p3_json_format_insecure_jwks_url_boot_error_never_carries_the_userinfo_password,
+        sec_p3_insecure_jwks_url_boot_error_never_carries_a_user_only_userinfo,
+        sec_m2_insecure_jwks_url_boot_error_never_carries_a_scheme_less_urls_userinfo,
+    );
 }
 
 #[test]
 fn adr0100_b6_sec_log_hygiene_batch_08() {
-    sec_r2b1_insecure_jwks_url_boot_error_returns_the_placeholder_for_a_missing_scheme_colon();
-    sec_p3_insecure_jwks_url_boot_error_without_userinfo_byte_identical();
-    sec_p3_jwks_fetch_error_never_carries_the_userinfo_password();
-    sec_p3_json_format_jwks_fetch_error_never_carries_the_userinfo_password();
+    batch!(
+        sec_r2b1_insecure_jwks_url_boot_error_returns_the_placeholder_for_a_missing_scheme_colon,
+        sec_p3_insecure_jwks_url_boot_error_without_userinfo_byte_identical,
+        sec_p3_jwks_fetch_error_never_carries_the_userinfo_password,
+        sec_p3_json_format_jwks_fetch_error_never_carries_the_userinfo_password,
+    );
 }
 
 #[test]
 fn adr0100_b6_sec_log_hygiene_batch_09() {
-    sec_b1_jwks_fetch_error_never_carries_a_percent_normalized_equals_sign_password();
-    sec_b1_jwks_fetch_error_never_carries_a_percent_normalized_colon_password();
-    sec_b1_jwks_fetch_error_never_carries_a_percent_normalized_at_sign_password();
-    sec_b1_json_format_jwks_fetch_error_never_carries_a_percent_normalized_equals_sign_password();
+    batch!(
+        sec_b1_jwks_fetch_error_never_carries_a_percent_normalized_equals_sign_password,
+        sec_b1_jwks_fetch_error_never_carries_a_percent_normalized_colon_password,
+        sec_b1_jwks_fetch_error_never_carries_a_percent_normalized_at_sign_password,
+        sec_b1_json_format_jwks_fetch_error_never_carries_a_percent_normalized_equals_sign_password,
+    );
 }
 
 #[test]
 fn adr0100_b6_sec_log_hygiene_batch_10() {
-    sec_p3_jwks_status_error_never_carries_a_user_only_userinfo();
-    sec_p3_jwks_status_error_without_userinfo_byte_identical();
-    sec_p3_oct_jwk_k_never_reaches_stderr();
-    sec_p3_json_format_oct_jwk_k_never_reaches_stderr();
+    batch!(
+        sec_p3_jwks_status_error_never_carries_a_user_only_userinfo,
+        sec_p3_jwks_status_error_without_userinfo_byte_identical,
+        sec_p3_oct_jwk_k_never_reaches_stderr,
+        sec_p3_json_format_oct_jwk_k_never_reaches_stderr,
+    );
 }
 
 #[test]
 fn adr0100_b6_sec_log_hygiene_batch_11() {
-    sec_p3_numeric_jwk_k_never_reaches_stderr();
-    sec_p3_jwks_parse_error_never_quotes_a_body_value();
-    sec_b1_oidc_banner_jwks_url_never_carries_the_userinfo_password();
-    sec_b1_oidc_banner_issuer_never_carries_the_userinfo_password();
+    batch!(
+        sec_p3_numeric_jwk_k_never_reaches_stderr,
+        sec_p3_jwks_parse_error_never_quotes_a_body_value,
+        sec_b1_oidc_banner_jwks_url_never_carries_the_userinfo_password,
+        sec_b1_oidc_banner_issuer_never_carries_the_userinfo_password,
+    );
 }
 
 #[test]
 fn adr0100_b6_sec_log_hygiene_batch_12() {
-    sec_b1_oidc_banner_jwks_url_user_only_userinfo_never_reaches_stdout();
-    sec_m2_insecure_jwks_url_boot_error_never_carries_a_raw_hash_in_the_userinfo();
-    sec_m2_insecure_jwks_url_boot_error_never_carries_a_raw_question_mark_in_the_userinfo();
-    sec_r2b1_insecure_jwks_url_boot_error_never_carries_an_unencoded_slash_in_the_password();
+    batch!(
+        sec_b1_oidc_banner_jwks_url_user_only_userinfo_never_reaches_stdout,
+        sec_m2_insecure_jwks_url_boot_error_never_carries_a_raw_hash_in_the_userinfo,
+        sec_m2_insecure_jwks_url_boot_error_never_carries_a_raw_question_mark_in_the_userinfo,
+        sec_r2b1_insecure_jwks_url_boot_error_never_carries_an_unencoded_slash_in_the_password,
+    );
 }
 
 #[test]
 fn adr0100_b6_sec_log_hygiene_batch_13() {
-    sec_r2b1_oidc_banner_returns_the_placeholder_when_the_at_sign_is_unaccounted_for();
-    sec_m2_oidc_banner_issuer_never_carries_a_raw_hash_in_the_userinfo();
-    sec_b1_oidc_banner_without_userinfo_byte_identical();
-    sec_f2_listing_store_error_never_echoes_a_stored_string();
+    batch!(
+        sec_r2b1_oidc_banner_returns_the_placeholder_when_the_at_sign_is_unaccounted_for,
+        sec_m2_oidc_banner_issuer_never_carries_a_raw_hash_in_the_userinfo,
+        sec_b1_oidc_banner_without_userinfo_byte_identical,
+        sec_f2_listing_store_error_never_echoes_a_stored_string,
+    );
 }
 
 #[test]
 fn adr0100_b6_sec_log_hygiene_batch_14() {
-    sec_f2_json_format_listing_store_error_never_echoes_a_stored_string();
-    sec_f2_listing_store_error_never_echoes_a_stored_number();
-    sec_f2_json_format_listing_store_error_never_echoes_a_stored_number();
-    sec_f2_verb_query_store_error_never_echoes_a_stored_string();
+    batch!(
+        sec_f2_json_format_listing_store_error_never_echoes_a_stored_string,
+        sec_f2_listing_store_error_never_echoes_a_stored_number,
+        sec_f2_json_format_listing_store_error_never_echoes_a_stored_number,
+        sec_f2_verb_query_store_error_never_echoes_a_stored_string,
+    );
 }
 
 #[test]
 fn adr0100_b6_sec_log_hygiene_batch_15() {
-    sec_f2_verb_query_store_error_never_echoes_a_stored_number();
-    sec_f2_verb_snapshot_read_fault_never_echoes_a_stored_string();
-    sec_f2_json_format_verb_snapshot_read_fault_never_echoes_a_stored_string();
-    sec_f2_verb_snapshot_read_fault_never_echoes_a_stored_number();
+    batch!(
+        sec_f2_verb_query_store_error_never_echoes_a_stored_number,
+        sec_f2_verb_snapshot_read_fault_never_echoes_a_stored_string,
+        sec_f2_json_format_verb_snapshot_read_fault_never_echoes_a_stored_string,
+        sec_f2_verb_snapshot_read_fault_never_echoes_a_stored_number,
+    );
 }
 
 #[test]
 fn adr0100_b6_sec_log_hygiene_batch_16() {
-    sec_f2_atomic_commit_snapshot_read_fault_never_echoes_a_stored_string();
-    sec_f2_atomic_commit_snapshot_read_fault_never_echoes_a_stored_number();
-    sec_f2_http_object_read_never_echoes_a_stored_value();
-    oncreate_hook_store_fault_on_a_data_plane_create_is_logged_once();
+    batch!(
+        sec_f2_atomic_commit_snapshot_read_fault_never_echoes_a_stored_string,
+        sec_f2_atomic_commit_snapshot_read_fault_never_echoes_a_stored_number,
+        sec_f2_http_object_read_never_echoes_a_stored_value,
+        oncreate_hook_store_fault_on_a_data_plane_create_is_logged_once,
+    );
 }
 
 #[test]
 fn adr0100_b6_sec_log_hygiene_batch_17() {
-    hook_body_store_fault_fixture_logs_for_a_direct_post();
-    sec_947_isolation_commit_store_failure_answers_unavailable();
-    sec_947_isolation_atomic_commit_store_failure_answers_unavailable();
-    sec_identity_key_fresh_boot_never_prints_the_key();
+    batch!(
+        hook_body_store_fault_fixture_logs_for_a_direct_post,
+        sec_947_isolation_commit_store_failure_answers_unavailable,
+        sec_947_isolation_atomic_commit_store_failure_answers_unavailable,
+        sec_identity_key_fresh_boot_never_prints_the_key,
+    );
 }
 
 #[test]
 fn adr0100_b6_sec_log_hygiene_batch_18() {
-    sec_identity_key_fresh_boot_never_prints_the_key_in_json_logs();
-    sec_identity_key_seeded_boot_never_prints_the_key();
-    sec_identity_key_disclosing_boot_never_prints_the_key();
+    batch!(
+        sec_identity_key_fresh_boot_never_prints_the_key_in_json_logs,
+        sec_identity_key_seeded_boot_never_prints_the_key,
+        sec_identity_key_disclosing_boot_never_prints_the_key,
+    );
 }

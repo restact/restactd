@@ -1,6 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, dead_code)]
 #![allow(clippy::disallowed_methods)] // test code compiles the runner directly (ADR-0119 D1 pins production code)
 
+#[macro_use]
+#[path = "../common/batch.rs"]
+pub(crate) mod batch;
 #[path = "../js_runner_support/mod.rs"]
 mod js_runner_support;
 

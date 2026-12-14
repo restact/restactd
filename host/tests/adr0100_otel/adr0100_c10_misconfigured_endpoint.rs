@@ -31,8 +31,9 @@
 //! state-C10.md §Mutations).
 //!
 //! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restactd --features otel
-//! --test adr0100_c10_misconfigured_endpoint`.
+//! --test adr0100_otel -- adr0100_c10_misconfigured_endpoint::`.
 
+#![cfg(feature = "otel")]
 use crate::c7a_host;
 
 use std::time::{Duration, Instant};

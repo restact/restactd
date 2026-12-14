@@ -42,8 +42,9 @@
 //! copied → M-10 / §6-3; `export_filter()` removed from the appender → D6;
 //! `set_timestamp` removed from `on_event` → m-1.
 //!
-//! Run: `cargo test -p restactd --features otel --test adr0100_c7b_inproc_appender`.
+//! Run: `cargo test -p restactd --features otel --test adr0100_otel -- adr0100_c7b_inproc_appender::`.
 
+#![cfg(feature = "otel")]
 use crate::otlp_stub;
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};

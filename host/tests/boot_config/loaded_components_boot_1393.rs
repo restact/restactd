@@ -1,7 +1,7 @@
 //! A set-but-unusable `RESTACT_LOADED_COMPONENTS_MAX_BYTES` refuses boot and names the variable (ADR-0168).
 //! Spawns the REAL `restactd` binary, so the check is on the process, not on a parser.
 //!
-//! Run with `cargo test -p restactd --test loaded_components_boot_1393`.
+//! Run with `cargo test -p restactd --test boot_config -- loaded_components_boot_1393::`.
 
 use crate::drained;
 use crate::private_tempdir;
@@ -114,7 +114,7 @@ fn boot_line(output: &str) -> Option<&str> {
 }
 
 fn a_default_boot_prints_the_loaded_components_line_with_the_default_bound_and_the_pinned_bytes() {
-    for isolation in [false, true] {
+    crate::batch::each(&[false, true], |isolation| {
         let o = boot_output(None, isolation);
         let line = boot_line(&o).unwrap_or_else(|| panic!("isolation={isolation}: no `loaded components:` boot line; output:\n{o}"));
         let rest = line.split("loaded components: up to 536870912 bytes per process; runners pinned: ").nth(1);
@@ -123,7 +123,7 @@ fn a_default_boot_prints_the_loaded_components_line_with_the_default_bound_and_t
             pinned.is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())),
             "isolation={isolation}: the line names the 512 MiB default and a pinned byte count; got: {line}"
         );
-    }
+    });
 }
 
 fn a_set_loaded_components_bound_is_the_one_the_boot_line_prints() {
@@ -134,8 +134,10 @@ fn a_set_loaded_components_bound_is_the_one_the_boot_line_prints() {
 
 #[test]
 fn loaded_components_boot_1393_batch_01() {
-    an_unusable_loaded_components_bound_refuses_boot_and_names_the_variable();
-    a_loaded_components_bound_below_the_floor_refuses_boot_and_names_the_floor();
-    a_default_boot_prints_the_loaded_components_line_with_the_default_bound_and_the_pinned_bytes();
-    a_set_loaded_components_bound_is_the_one_the_boot_line_prints();
+    batch!(
+        an_unusable_loaded_components_bound_refuses_boot_and_names_the_variable,
+        a_loaded_components_bound_below_the_floor_refuses_boot_and_names_the_floor,
+        a_default_boot_prints_the_loaded_components_line_with_the_default_bound_and_the_pinned_bytes,
+        a_set_loaded_components_bound_is_the_one_the_boot_line_prints,
+    );
 }

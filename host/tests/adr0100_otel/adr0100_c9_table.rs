@@ -25,8 +25,9 @@
 //! no D5 instrument exists, so none of the required instruments is exported.
 //!
 //! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restactd --features otel
-//! --test adr0100_c9_table`.
+//! --test adr0100_otel -- adr0100_c9_table::`.
 
+#![cfg(feature = "otel")]
 use crate::c7a_host;
 use crate::c9_d5;
 use crate::c9_host;
@@ -181,6 +182,8 @@ fn c9_pin3b_exported_instruments_match_their_d5_rows() {
 
 #[test]
 fn adr0100_c9_table_batch_01() {
-    c9_pin3a_every_d5_label_key_is_admitted_by_amended_d4();
-    c9_pin3b_exported_instruments_match_their_d5_rows();
+    batch!(
+        c9_pin3a_every_d5_label_key_is_admitted_by_amended_d4,
+        c9_pin3b_exported_instruments_match_their_d5_rows,
+    );
 }

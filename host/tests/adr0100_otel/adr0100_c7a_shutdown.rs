@@ -34,6 +34,7 @@
 //! inside `block_on` behaves identically. A shutdown that waited out the
 //! exporter's 10 s timeout, or never returned, is what reddens (b).
 
+#![cfg(feature = "otel")]
 use crate::c7a_host;
 use crate::otlp_stub;
 
@@ -131,6 +132,8 @@ fn c7a_pin7b_hung_collector_exit_is_bounded() {
 
 #[test]
 fn adr0100_c7a_shutdown_batch_01() {
-    c7a_pin7a_sigterm_flushes_pending_spans_before_exit();
-    c7a_pin7b_hung_collector_exit_is_bounded();
+    batch!(
+        c7a_pin7a_sigterm_flushes_pending_spans_before_exit,
+        c7a_pin7b_hung_collector_exit_is_bounded,
+    );
 }

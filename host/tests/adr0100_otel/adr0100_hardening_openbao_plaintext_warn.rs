@@ -27,8 +27,9 @@
 //! supersession rationale).
 //!
 //! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restactd --features openbao \
-//! --test adr0100_hardening_openbao_plaintext_warn`.
+//! --test adr0100_otel -- adr0100_hardening_openbao_plaintext_warn::`.
 
+#![cfg(feature = "openbao")]
 use crate::c7a_host;
 use crate::openbao_stub;
 
@@ -480,24 +481,30 @@ fn sec_url_missing_mount_fatal_never_leaks_a_query_token() {
 
 #[test]
 fn adr0100_hardening_openbao_plaintext_warn_batch_01() {
-    sec_url_plaintext_http_to_lan_ip_warns_once_and_still_boots();
-    sec_url_smuggled_fragment_authority_is_refused_because_a_fragment_is_refused_outright();
-    sec_url_query_token_is_refused_at_boot_never_silently_accepted();
-    sec_url_fragment_is_refused_at_boot_never_silently_accepted();
+    batch!(
+        sec_url_plaintext_http_to_lan_ip_warns_once_and_still_boots,
+        sec_url_smuggled_fragment_authority_is_refused_because_a_fragment_is_refused_outright,
+        sec_url_query_token_is_refused_at_boot_never_silently_accepted,
+        sec_url_fragment_is_refused_at_boot_never_silently_accepted,
+    );
 }
 
 #[test]
 fn adr0100_hardening_openbao_plaintext_warn_batch_02() {
-    sec_url_plaintext_http_loopback_ipv4_is_silent();
-    sec_url_plaintext_http_localhost_literal_is_silent();
-    sec_url_plaintext_http_loopback_ipv6_is_silent();
-    sec_url_https_to_nonloopback_host_is_silent();
+    batch!(
+        sec_url_plaintext_http_loopback_ipv4_is_silent,
+        sec_url_plaintext_http_localhost_literal_is_silent,
+        sec_url_plaintext_http_loopback_ipv6_is_silent,
+        sec_url_https_to_nonloopback_host_is_silent,
+    );
 }
 
 #[test]
 fn adr0100_hardening_openbao_plaintext_warn_batch_03() {
-    sec_url_query_and_mount_never_leak_when_a_query_string_is_present();
-    sec_url_userinfo_is_refused_at_boot_never_silently_accepted();
-    sec_url_unknown_scheme_fatal_never_leaks_a_query_token();
-    sec_url_missing_mount_fatal_never_leaks_a_query_token();
+    batch!(
+        sec_url_query_and_mount_never_leak_when_a_query_string_is_present,
+        sec_url_userinfo_is_refused_at_boot_never_silently_accepted,
+        sec_url_unknown_scheme_fatal_never_leaks_a_query_token,
+        sec_url_missing_mount_fatal_never_leaks_a_query_token,
+    );
 }

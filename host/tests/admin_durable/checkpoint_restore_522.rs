@@ -13,7 +13,7 @@
 //!
 //! Needs the JS runner and the word-count Wasm example for the cases that deploy verbs
 //! (`RESTACT_REQUIRE_JS=1` and `RESTACT_REQUIRE_DEMO=1` turn a missing one into a failure). Run:
-//! `cargo test -p restactd --test checkpoint_restore_522`.
+//! `cargo test -p restactd --test admin_durable -- checkpoint_restore_522::`.
 
 use crate::drained;
 use crate::private_tempdir;
@@ -2276,100 +2276,126 @@ fn i2_the_endpoint_names_a_snapshot_only_when_whole_process_isolation() {
 
 #[test]
 fn checkpoint_restore_522_batch_01() {
-    case9_offline_round_trip_in_process();
-    case9_offline_round_trip_process_isolation();
-    case10_live_checkpoint_in_process();
-    case10_live_checkpoint_process_isolation();
+    batch!(
+        case9_offline_round_trip_in_process,
+        case9_offline_round_trip_process_isolation,
+        case10_live_checkpoint_in_process,
+        case10_live_checkpoint_process_isolation,
+    );
 }
 
 #[test]
 fn checkpoint_restore_522_batch_02() {
-    case10_live_checkpoint_with_nothing_listening_is_exit_5();
-    case11_restore_refuses_while_a_host_runs();
-    case12_corrupt_snapshots_are_refused_before_anything_is_replaced();
-    case13_usage_refusals_exit_2();
+    batch!(
+        case10_live_checkpoint_with_nothing_listening_is_exit_5,
+        case11_restore_refuses_while_a_host_runs,
+        case12_corrupt_snapshots_are_refused_before_anything_is_replaced,
+        case13_usage_refusals_exit_2,
+    );
 }
 
 #[test]
 fn checkpoint_restore_522_batch_03() {
-    case14_interrupted_restore_rolls_back_and_finishes();
-    c1_a_restore_cut_off_before_or_during_phase_a_recovers();
-    c1_a_restore_cut_off_during_phase_b_or_after_the_commit_point_recovers();
-    c1_a_rollback_cut_off_at_any_step_runs_again_from_the_same_marker();
+    batch!(
+        case14_interrupted_restore_rolls_back_and_finishes,
+        c1_a_restore_cut_off_before_or_during_phase_a_recovers,
+        c1_a_restore_cut_off_during_phase_b_or_after_the_commit_point_recovers,
+        c1_a_rollback_cut_off_at_any_step_runs_again_from_the_same_marker,
+    );
 }
 
 #[test]
 fn checkpoint_restore_522_batch_04() {
-    c1_a_rollback_cut_off_after_the_originals_are_back_keeps_them();
-    c1_a_rolled_back_restore_can_be_finished_with_a_different_snapshot();
-    i2_paths_in_the_marker_are_ignored();
-    i2_a_ts_outside_the_commands_own_format_makes_the_marker_unreadable();
+    batch!(
+        c1_a_rollback_cut_off_after_the_originals_are_back_keeps_them,
+        c1_a_rolled_back_restore_can_be_finished_with_a_different_snapshot,
+        i2_paths_in_the_marker_are_ignored,
+        i2_a_ts_outside_the_commands_own_format_makes_the_marker_unreadable,
+    );
 }
 
 #[test]
 fn checkpoint_restore_522_batch_05() {
-    i2_a_symlinked_pre_restore_or_staging_directory_is_refused();
-    i2_the_marker_the_command_writes_holds_ts_and_from_only();
-    i2_the_boot_refusal_escapes_from();
-    i3_checkpoint_over_a_restore_marker_is_exit_1_and_creates_nothing();
+    batch!(
+        i2_a_symlinked_pre_restore_or_staging_directory_is_refused,
+        i2_the_marker_the_command_writes_holds_ts_and_from_only,
+        i2_the_boot_refusal_escapes_from,
+        i3_checkpoint_over_a_restore_marker_is_exit_1_and_creates_nothing,
+    );
 }
 
 #[test]
 fn checkpoint_restore_522_batch_06() {
-    i3_checkpoint_of_a_directory_that_is_not_a_store_root_is_exit_2_and_creates_nothing();
-    i3_restore_into_a_directory_that_is_neither_a_store_nor_empty_is_exit_2();
-    i3_restore_creates_a_missing_data_directory();
-    m6_a_staging_directory_no_marker_names_is_removed();
+    batch!(
+        i3_checkpoint_of_a_directory_that_is_not_a_store_root_is_exit_2_and_creates_nothing,
+        i3_restore_into_a_directory_that_is_neither_a_store_nor_empty_is_exit_2,
+        i3_restore_creates_a_missing_data_directory,
+        m6_a_staging_directory_no_marker_names_is_removed,
+    );
 }
 
 #[test]
 fn checkpoint_restore_522_batch_07() {
-    c2_the_live_path_takes_an_ip_literal_bind_only();
-    c2_a_squatter_on_the_other_loopback_family_receives_nothing();
-    i1_the_live_path_is_taken_only_for_a_holder_that_reads_exactly_server();
-    i4_the_live_request_names_localhost_in_its_host_header();
+    batch!(
+        c2_the_live_path_takes_an_ip_literal_bind_only,
+        c2_a_squatter_on_the_other_loopback_family_receives_nothing,
+        i1_the_live_path_is_taken_only_for_a_holder_that_reads_exactly_server,
+        i4_the_live_request_names_localhost_in_its_host_header,
+    );
 }
 
 #[test]
 fn checkpoint_restore_522_batch_08() {
-    m8_a_timeout_is_exit_5();
-    m8_every_server_answer_has_its_exit_code();
-    m8_the_help_text_names_the_timeout_and_the_conflict_exit_codes();
-    m10_the_checkpoint_directory_is_checked_before_it_is_created();
+    batch!(
+        m8_a_timeout_is_exit_5,
+        m8_every_server_answer_has_its_exit_code,
+        m8_the_help_text_names_the_timeout_and_the_conflict_exit_codes,
+        m10_the_checkpoint_directory_is_checked_before_it_is_created,
+    );
 }
 
 #[test]
 fn checkpoint_restore_522_batch_09() {
-    m11_restore_escapes_the_paths_it_prints();
-    m11_checkpoint_escapes_the_paths_it_prints();
-    partial_stale_partial_directories_are_handled_as_d2_says();
-    partial_a_snapshot_is_named_only_when_it_is_whole();
+    batch!(
+        m11_restore_escapes_the_paths_it_prints,
+        m11_checkpoint_escapes_the_paths_it_prints,
+        partial_stale_partial_directories_are_handled_as_d2_says,
+        partial_a_snapshot_is_named_only_when_it_is_whole,
+    );
 }
 
 #[test]
 fn checkpoint_restore_522_batch_10() {
-    m2_restore_treats_a_fifo_or_symlink_marker_as_unreadable_without_hanging();
-    m2_boot_treats_a_fifo_or_symlink_marker_as_unreadable_without_hanging();
-    m5_checkpoint_out_refuses_an_existing_partial_sibling();
-    m6_the_timeout_clock_starts_when_the_request_is_sent();
+    batch!(
+        m2_restore_treats_a_fifo_or_symlink_marker_as_unreadable_without_hanging,
+        m2_boot_treats_a_fifo_or_symlink_marker_as_unreadable_without_hanging,
+        m5_checkpoint_out_refuses_an_existing_partial_sibling,
+        m6_the_timeout_clock_starts_when_the_request_is_sent,
+    );
 }
 
 #[test]
 fn checkpoint_restore_522_batch_11() {
-    i2_boot_removes_a_stale_partial_in_process();
-    i2_boot_removes_a_stale_partial_process_isolation();
-    m3_an_in_memory_host_does_not_sweep_partials();
-    i2_the_endpoint_names_a_snapshot_only_when_whole_in_process();
+    batch!(
+        i2_boot_removes_a_stale_partial_in_process,
+        i2_boot_removes_a_stale_partial_process_isolation,
+        m3_an_in_memory_host_does_not_sweep_partials,
+        i2_the_endpoint_names_a_snapshot_only_when_whole_in_process,
+    );
 }
 
 #[test]
 fn checkpoint_restore_522_batch_12() {
-    i2_the_endpoint_names_a_snapshot_only_when_whole_process_isolation();
+    batch!(
+        i2_the_endpoint_names_a_snapshot_only_when_whole_process_isolation,
+    );
 }
 
 #[cfg(not(feature = "postgres"))]
 #[test]
 fn checkpoint_restore_522_batch_13() {
-    case15_build_without_postgres_refuses_with_the_477_message();
-    m9_the_commands_use_the_servers_477_message();
+    batch!(
+        case15_build_without_postgres_refuses_with_the_477_message,
+        m9_the_commands_use_the_servers_477_message,
+    );
 }

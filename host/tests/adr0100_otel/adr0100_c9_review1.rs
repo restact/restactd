@@ -30,8 +30,9 @@
 //! inside the shared function, so a subscription delivery also counts.
 //!
 //! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restactd --features otel
-//! --test adr0100_c9_review1`.
+//! --test adr0100_otel -- adr0100_c9_review1::`.
 
+#![cfg(feature = "otel")]
 use crate::c7a_host;
 use crate::c9_host;
 use crate::otlp_stub;
@@ -311,7 +312,9 @@ fn c9_reviewb5_schedule_fired_counts_schedule_fires_only() {
 
 #[test]
 fn adr0100_c9_review1_batch_01() {
-    c9_reviewb2_client_abort_releases_active_and_records_no_duration();
-    c9_reviewb4_subscriber_gauge_is_a_real_running_total_not_last_publish();
-    c9_reviewb5_schedule_fired_counts_schedule_fires_only();
+    batch!(
+        c9_reviewb2_client_abort_releases_active_and_records_no_duration,
+        c9_reviewb4_subscriber_gauge_is_a_real_running_total_not_last_publish,
+        c9_reviewb5_schedule_fired_counts_schedule_fires_only,
+    );
 }

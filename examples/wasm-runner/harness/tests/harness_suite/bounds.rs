@@ -1,4 +1,7 @@
-//! Out-of-bounds accesses trap and return no data.
+//! Out-of-bounds accesses trap and return no data. The custom platform's page protection is a
+//! no-op, so the engine configuration is the only thing standing between a bad load and the
+//! runner's own heap; these tests pin that it holds, at the edge of memory, after growth and with a
+//! large static offset.
 use wasm_runner_harness::fixtures::{self, oob, FUEL};
 use wasm_runner_harness::{Doubles, Pair, Reply};
 

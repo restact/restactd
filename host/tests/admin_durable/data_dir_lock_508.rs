@@ -6,7 +6,7 @@
 //! with its parent, so a SIGKILLed parent frees the directory within seconds. Case 8 (the injected lock probe) is `src/datadir_lock/tests.rs`.
 //!
 //! Needs the JS runner for cases 3 and 4 (`RESTACT_REQUIRE_JS=1` turns a missing runner into a
-//! failure). Run: `cargo test -p restactd --test data_dir_lock_508`.
+//! failure). Run: `cargo test -p restactd --test admin_durable -- data_dir_lock_508::`.
 
 use crate::drained;
 use crate::private_tempdir;
@@ -1020,48 +1020,60 @@ fn m4_busy_line_is_one_line_without_control_characters() {
 
 #[test]
 fn data_dir_lock_508_batch_01() {
-    case1_second_host_refused_in_process();
-    case1_second_host_refused_process_isolation();
-    case1_empty_or_garbage_holder_text_still_refuses();
-    case2_lock_released_after_graceful_exit_in_process();
+    batch!(
+        case1_second_host_refused_in_process,
+        case1_second_host_refused_process_isolation,
+        case1_empty_or_garbage_holder_text_still_refuses,
+        case2_lock_released_after_graceful_exit_in_process,
+    );
 }
 
 #[test]
 fn data_dir_lock_508_batch_02() {
-    case2_lock_released_after_graceful_exit_process_isolation();
-    case2_stale_text_after_a_crash_does_not_block_and_is_rewritten();
-    case3_process_isolation_verb_writes_object_and_workers_leave_holder_alone();
-    case4_a_worker_holds_no_descriptor_for_the_data_dir_lock();
+    batch!(
+        case2_lock_released_after_graceful_exit_process_isolation,
+        case2_stale_text_after_a_crash_does_not_block_and_is_rewritten,
+        case3_process_isolation_verb_writes_object_and_workers_leave_holder_alone,
+        case4_a_worker_holds_no_descriptor_for_the_data_dir_lock,
+    );
 }
 
 #[test]
 fn data_dir_lock_508_batch_03() {
-    case4_workers_die_with_a_killed_parent_and_a_new_host_takes_the_directory();
-    case5_in_memory_hosts_take_no_lock();
-    case5_postgres_host_takes_no_lock();
-    case6_reset_keeps_the_lock_in_process();
+    batch!(
+        case4_workers_die_with_a_killed_parent_and_a_new_host_takes_the_directory,
+        case5_in_memory_hosts_take_no_lock,
+        case5_postgres_host_takes_no_lock,
+        case6_reset_keeps_the_lock_in_process,
+    );
 }
 
 #[test]
 fn data_dir_lock_508_batch_04() {
-    case6_reset_keeps_the_lock_process_isolation();
-    case6_checkpoint_snapshot_does_not_contain_locks();
-    case7_restore_in_progress_marker_refuses_boot();
-    c1_lock_is_held_until_the_process_exits_while_a_timed_out_verb_still_runs();
+    batch!(
+        case6_reset_keeps_the_lock_process_isolation,
+        case6_checkpoint_snapshot_does_not_contain_locks,
+        case7_restore_in_progress_marker_refuses_boot,
+        c1_lock_is_held_until_the_process_exits_while_a_timed_out_verb_still_runs,
+    );
 }
 
 #[test]
 fn data_dir_lock_508_batch_05() {
-    c1_lock_is_held_through_a_panic_unwind_while_a_timed_out_verb_still_runs();
-    i1_unopenable_lock_file_is_fatal_not_warn_and_serve();
-    i1_unwritable_data_dir_prints_no_cannot_lock_warning();
-    locks_path_that_is_a_file_is_the_cannot_open_pair_without_isolation();
+    batch!(
+        c1_lock_is_held_through_a_panic_unwind_while_a_timed_out_verb_still_runs,
+        i1_unopenable_lock_file_is_fatal_not_warn_and_serve,
+        i1_unwritable_data_dir_prints_no_cannot_lock_warning,
+        locks_path_that_is_a_file_is_the_cannot_open_pair_without_isolation,
+    );
 }
 
 #[test]
 fn data_dir_lock_508_batch_06() {
-    unwritable_data_dir_under_process_isolation_is_the_cannot_open_pair();
-    m1_symlinked_lock_file_is_refused_and_target_untouched();
-    m2_busy_check_comes_before_the_restore_marker_check();
-    m4_busy_line_is_one_line_without_control_characters();
+    batch!(
+        unwritable_data_dir_under_process_isolation_is_the_cannot_open_pair,
+        m1_symlinked_lock_file_is_refused_and_target_untouched,
+        m2_busy_check_comes_before_the_restore_marker_check,
+        m4_busy_line_is_one_line_without_control_characters,
+    );
 }

@@ -37,21 +37,28 @@ fn heap_bombs_distinct_strings_and_cross_call_isolation() {
     assert_memory_limit(&fail(run(STRINGS, b""), "distinct strings"), "distinct strings");
 
     // Refusal in one call does not convert the next call's unrelated throw.
+    // Each call builds its own runtime, so a refusal recorded by one call never converts the next call's
+    // unrelated throw.
     let e = fail(run(b"function invoke(i){ throw new Error(\"x\"); }", b""), "plain throw after a bomb");
     assert_eq!(e.code, "script-error", "{}", e.message);
 }
 
 #[test]
 fn non_refusal_script_errors_and_forged_tags() {
+    // Guard: doubling a rope passes the string-length limit before it allocates, so no allocation is
+    // refused and the engine's own error stands.
     let e = fail(run(b"function invoke(i){ var s='x'; for(;;){ s += s; } }", b""), "s += s");
     assert_eq!(e.code, "script-error", "{}", e.message);
 
+    // Guard: a script that throws the engine's out-of-memory text, with no refusal, raised nothing.
     for throw in ["new InternalError('out of memory')", "new Error('out of memory')"] {
         let e = fail(run(format!("function invoke(i){{ throw {throw}; }}").as_bytes(), b""), throw);
         assert_eq!(e.code, "script-error", "{throw}: {}", e.message);
         assert!(e.message.contains("out of memory"), "{throw}: {}", e.message);
     }
 
+    // Guard (ADR-0147): a tag the script types for a runner code is the script's own text, so with no refusal in the call it
+    // stays refused, never attested as the host's 507 or 429.
     for code in ["memory-limit", "cpu-budget"] {
         let script = format!("function invoke(i){{ throw new Error('\\x01restact-host-error\\x01{code}\\x01x'); }}");
         let e = fail(run(script.as_bytes(), b""), "forged tag");
@@ -61,10 +68,13 @@ fn non_refusal_script_errors_and_forged_tags() {
 
 #[test]
 fn caught_and_absorbed_bombs_forged_tags_and_cpu_budget_precedence() {
+    // The engine's out-of-memory error is uncatchable, so a catch around the bomb never runs and the script cannot recover
+    // by returning a value afterwards.
     let script = format!("function invoke(i){{ {CAUGHT} return 'recovered'; }}");
     let e = fail(run(script.as_bytes(), b""), "caught bomb then return");
     assert_memory_limit(&e, "caught bomb then return");
     assert_eq!(e.message, "script heap limit exceeded");
+    // The catch clause's own store, read back: the answer above is the memory limit whether or not it ran.
     let traced = format!("var trace = ''; function invoke(i){{ {} return 'recovered'; }}", CAUGHT.replace("catch(e){}", "catch(e){ trace += 'C'; }"));
     assert_eq!(probe(&traced, SCRIPT_HEAP_BYTES, None, false, false), "refused=true tripped=false trace=", "the catch clause ran on a refusal");
 
@@ -73,6 +83,9 @@ fn caught_and_absorbed_bombs_forged_tags_and_cpu_budget_precedence() {
     assert_memory_limit(&e, "caught bomb then throw");
     assert!(!e.message.contains("gave up"), "{}", e.message);
 
+    // Guard: after a refusal the script is stopped before it can throw a forged tag, so the call ends with the host's own
+    // 507 and its fixed text. The forged detail, and a forged tag naming another code, never reach the answer. The first
+    // prelude cannot be caught at all, the second is absorbed by the test absorber (the engine stops the script on its return).
     const ABSORBED: &str = "__absorb(function(){ new ArrayBuffer(64 * 1048576); });";
     for prelude in [CAUGHT, ABSORBED] {
         for code in ["memory-limit", "cpu-budget", "unauthorized"] {
@@ -84,6 +97,8 @@ fn caught_and_absorbed_bombs_forged_tags_and_cpu_budget_precedence() {
     }
 
     // Tripped cpu-budget wins over a later recorded refusal.
+    // Guard: a tripped interrupt bound wins over a recorded refusal. The refusal comes after the trip here: the runner ends a
+    // script at a refusal, so a loop after one is stopped, not tripped (`a_script_stopped_by_a_refusal_never_trips_the_cpu_budget`).
     let script = format!("function invoke(i){{ {} new ArrayBuffer(64 * 1048576); return 'escaped'; }}", super::refusal_backstop_tests::trip());
     let (tx, rx) = std::sync::mpsc::channel();
     let spawned = script.clone();
@@ -98,6 +113,7 @@ fn caught_and_absorbed_bombs_forged_tags_and_cpu_budget_precedence() {
 
 #[test]
 fn large_result_http_mode_floor_compile_and_unset_quickjs_limit() {
+    // A result string the heap cannot hold is the memory limit, not the converter's "unknown error".
     let e = fail(run(b"function invoke(i){ return '\\u0100'.repeat(12 * 1024 * 1024); }", b""), "12M U+0100 result");
     assert_memory_limit(&e, "12M U+0100 result");
 
@@ -105,10 +121,12 @@ fn large_result_http_mode_floor_compile_and_unset_quickjs_limit() {
     let e = fail(run_mode(script, b"", MAX_INTERRUPT_TICKS, SCRIPT_HEAP_BYTES, true), "http bomb");
     assert_memory_limit(&e, "http bomb");
 
+    // Guard: an upload too big to compile at the floor stays a syntax error (ADR-0171 D5).
     let big = format!("var s = '{}'; function invoke(i) {{ return i; }}", "x".repeat(2 * MIB));
     let e = fail(validate_with_heap(big.as_bytes(), MIN_SCRIPT_HEAP_BYTES), "2 MiB literal at the floor");
     assert_eq!(e.code, "syntax-error", "{}", e.message);
 
+    // The allocator owns the cap, so QuickJS's own limit stays at its unset value.
     let rt = new_runtime(MAX_INTERRUPT_TICKS, SCRIPT_HEAP_BYTES).map(|t| t.0).expect("a runtime");
     assert_eq!(rt.memory_usage().malloc_limit, 0, "set_memory_limit refuses first and records nothing");
 }

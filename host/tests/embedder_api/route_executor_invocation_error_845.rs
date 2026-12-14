@@ -119,5 +119,7 @@ fn route_executor_errors_are_matchable_invocation_errors() {
 
 #[test]
 fn route_executor_invocation_error_845_batch_01() {
-    route_executor_errors_are_matchable_invocation_errors();
+    batch!(
+        route_executor_errors_are_matchable_invocation_errors,
+    );
 }

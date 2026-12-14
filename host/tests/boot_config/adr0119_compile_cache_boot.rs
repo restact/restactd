@@ -10,7 +10,7 @@
 //!   never lets `$HOME/.config/wasmtime/config.toml` redirect compiled code (D1);
 //! - the boot sweep (D6) removes a stale foreign fingerprint directory.
 //!
-//! Run with `CARGO_BUILD_JOBS=3 cargo test -p restactd --test adr0119_compile_cache_boot`.
+//! Run with `CARGO_BUILD_JOBS=3 cargo test -p restactd --test boot_config -- adr0119_compile_cache_boot::`.
 
 use crate::drained;
 use crate::private_tempdir;
@@ -210,7 +210,7 @@ fn a_cache_root_failing_the_ownership_or_mode_checks_does_not_stop_the_host() {
 }
 
 fn no_home_or_xdg_warns_in_process_and_refuses_under_isolation() {
-    for isolation in ["inprocess", "process"] {
+    crate::batch::each(&["inprocess", "process"], |isolation| {
         let data = private_tempdir::private_tempdir();
         let mut env: Vec<(&str, &str)> = Vec::new();
         if isolation == "process" {
@@ -235,7 +235,7 @@ fn no_home_or_xdg_warns_in_process_and_refuses_under_isolation() {
             stderr.contains("RESTACT_COMPILE_CACHE_DIR"),
             "[{isolation}] and names the variable that sets it:\n{stderr}"
         );
-    }
+    });
 }
 
 fn a_healthy_boot_writes_sealed_entries_and_ignores_the_wasmtime_config_file() {
@@ -738,28 +738,36 @@ fn concurrent_cold_cache_hosts_each_boot_within_the_harness_bound() {
 
 #[test]
 fn adr0119_compile_cache_boot_batch_01() {
-    a_missing_or_wrong_sized_operator_key_file_refuses_boot();
-    a_valid_operator_key_file_boots_and_no_default_key_is_written();
-    a_cache_root_failing_the_ownership_or_mode_checks_does_not_stop_the_host();
-    no_home_or_xdg_warns_in_process_and_refuses_under_isolation();
+    batch!(
+        a_missing_or_wrong_sized_operator_key_file_refuses_boot,
+        a_valid_operator_key_file_boots_and_no_default_key_is_written,
+        a_cache_root_failing_the_ownership_or_mode_checks_does_not_stop_the_host,
+        no_home_or_xdg_warns_in_process_and_refuses_under_isolation,
+    );
 }
 
 #[test]
 fn adr0119_compile_cache_boot_batch_02() {
-    a_healthy_boot_writes_sealed_entries_and_ignores_the_wasmtime_config_file();
-    the_boot_sweep_removes_a_stale_foreign_fingerprint_directory();
-    a_worker_process_never_sweeps();
-    a_worker_without_a_stripe_seed_fails_closed_and_mints_none();
+    batch!(
+        a_healthy_boot_writes_sealed_entries_and_ignores_the_wasmtime_config_file,
+        the_boot_sweep_removes_a_stale_foreign_fingerprint_directory,
+        a_worker_process_never_sweeps,
+        a_worker_without_a_stripe_seed_fails_closed_and_mints_none,
+    );
 }
 
 #[test]
 fn adr0119_compile_cache_boot_batch_03() {
-    a_symlinked_v1_at_boot_never_deletes_outside_the_root();
-    a_fifo_at_a_cached_components_entry_path_does_not_hang_boot();
-    a_refused_cache_write_is_logged_once_at_warn_level();
+    batch!(
+        a_symlinked_v1_at_boot_never_deletes_outside_the_root,
+        a_fifo_at_a_cached_components_entry_path_does_not_hang_boot,
+        a_refused_cache_write_is_logged_once_at_warn_level,
+    );
 }
 
 #[test]
 fn adr0119_compile_cache_boot_batch_04() {
-    concurrent_cold_cache_hosts_each_boot_within_the_harness_bound();
+    batch!(
+        concurrent_cold_cache_hosts_each_boot_within_the_harness_bound,
+    );
 }

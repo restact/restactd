@@ -168,16 +168,20 @@ fn thousands_of_disposers_before_a_refusal_end_memory_limit_not_the_backstop() {
 
 #[test]
 fn js_runner_refusal_backstop_batch_01() {
-    no_engine_helper_lets_the_script_run_on_after_an_uncatchable_error();
-    a_refusal_in_the_resolution_path_ends_memory_limit_and_the_script_stops();
-    no_script_runs_after_a_refusal_in_an_engine_loop();
-    the_same_callbacks_without_a_refusal_do_make_the_probe();
-    a_loop_after_a_refusal_is_never_reached();
-    a_refusal_requested_after_a_trip_is_never_made();
+    batch!(
+        no_engine_helper_lets_the_script_run_on_after_an_uncatchable_error,
+        a_refusal_in_the_resolution_path_ends_memory_limit_and_the_script_stops,
+        no_script_runs_after_a_refusal_in_an_engine_loop,
+        the_same_callbacks_without_a_refusal_do_make_the_probe,
+        a_loop_after_a_refusal_is_never_reached,
+        a_refusal_requested_after_a_trip_is_never_made,
+    );
 }
 
 #[test]
 fn js_runner_refusal_backstop_batch_02() {
-    a_refusal_requested_after_an_overflow_is_never_made();
-    thousands_of_disposers_before_a_refusal_end_memory_limit_not_the_backstop();
+    batch!(
+        a_refusal_requested_after_an_overflow_is_never_made,
+        thousands_of_disposers_before_a_refusal_end_memory_limit_not_the_backstop,
+    );
 }

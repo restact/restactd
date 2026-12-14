@@ -214,6 +214,7 @@ fn forbidden() -> Failure {
 }
 
 impl Tree {
+    /// `budget` is the root verb's fuel B: the pool every frame of the tree draws from.
     pub fn new(budget: u64, mode: Mode) -> Self {
         Self { routes: Routes::default(), ledger: Arc::new(Mutex::new(Ledger::new(budget, mode))), withheld: false, corrupt_hash: false }
     }
@@ -313,26 +314,36 @@ impl Tree {
 
 /// Who answers for a tree's fuel in a native run. The ledger is one; [`Restactd`] is the other.
 pub trait Fuel: Send + Sync {
+    /// H18 step 2: the frame's grant is `min(pool, verb fuel)`. `None` when that is 0.
     fn start(&self, verb: &str, verb_fuel: u64) -> Option<(FrameId, u64)>;
+    /// H18 step 3a: the frame lends `min(lent, held)` to the tree and holds nothing.
     fn lend(&self, frame: FrameId, store_fuel: u64) -> u64;
+    /// H18 step 3d: the frame resumes with what the pool still holds of its loan.
     fn reclaim(&self, frame: FrameId, loan: u64) -> u64;
+    /// H18 step 4: what the frame did not use goes back to the pool, never more than it holds.
     fn settle(&self, frame: FrameId, left: u64);
+    /// H18 step 6. Whatever a frame held and never settled counts as spent.
     fn consumed(&self) -> u64;
 }
 
 impl Fuel for Mutex<Ledger> {
+    /// H18 step 2: the frame's grant is `min(pool, verb fuel)`. `None` when that is 0.
     fn start(&self, verb: &str, verb_fuel: u64) -> Option<(FrameId, u64)> {
         self.lock().expect("ledger").start(verb, verb_fuel)
     }
+    /// H18 step 3a: the frame lends `min(lent, held)` to the tree and holds nothing.
     fn lend(&self, frame: FrameId, store_fuel: u64) -> u64 {
         self.lock().expect("ledger").lend(frame, store_fuel)
     }
+    /// H18 step 3d: the frame resumes with what the pool still holds of its loan.
     fn reclaim(&self, frame: FrameId, loan: u64) -> u64 {
         self.lock().expect("ledger").reclaim(frame, loan)
     }
+    /// H18 step 4: what the frame did not use goes back to the pool, never more than it holds.
     fn settle(&self, frame: FrameId, left: u64) {
         self.lock().expect("ledger").settle(frame, left);
     }
+    /// H18 step 6. Whatever a frame held and never settled counts as spent.
     fn consumed(&self) -> u64 {
         self.lock().expect("ledger").consumed()
     }
@@ -346,6 +357,7 @@ pub struct Restactd {
 }
 
 impl Restactd {
+    /// `budget` is the root verb's fuel B: the pool every frame of the tree draws from.
     pub fn new(budget: u64) -> Self {
         Self { budget, pool: Mutex::new(budget) }
     }
@@ -361,20 +373,25 @@ impl Restactd {
 }
 
 impl Fuel for Restactd {
+    /// H18 step 2: the frame's grant is `min(pool, verb fuel)`. `None` when that is 0.
     fn start(&self, _verb: &str, verb_fuel: u64) -> Option<(FrameId, u64)> {
         let g = self.reserve(verb_fuel);
         (g > 0).then_some((0, g))
     }
+    /// H18 step 3a: the frame lends `min(lent, held)` to the tree and holds nothing.
     fn lend(&self, _frame: FrameId, store_fuel: u64) -> u64 {
         self.refund(store_fuel);
         store_fuel
     }
+    /// H18 step 3d: the frame resumes with what the pool still holds of its loan.
     fn reclaim(&self, _frame: FrameId, loan: u64) -> u64 {
         self.reserve(loan)
     }
+    /// H18 step 4: what the frame did not use goes back to the pool, never more than it holds.
     fn settle(&self, _frame: FrameId, left: u64) {
         self.refund(left);
     }
+    /// H18 step 6. Whatever a frame held and never settled counts as spent.
     fn consumed(&self) -> u64 {
         self.budget - *self.pool.lock().expect("pool")
     }
@@ -388,10 +405,12 @@ pub struct DirectTree {
 }
 
 impl DirectTree {
+    /// `budget` is the root verb's fuel B: the pool every frame of the tree draws from.
     pub fn new(fuel: Arc<dyn Fuel>) -> Self {
         Self { routes: Routes::default(), fuel }
     }
 
+    /// Make `verb` reach `wasm` under `fuel` and the harness's usual memory.
     pub fn route(mut self, verb: &str, wasm: &[u8], fuel: u64) -> Self {
         let mut routes = (*self.routes.0).clone();
         routes.insert(verb.into(), Route { wasm: Arc::new(wasm.to_vec()), envelope: Arc::new(Envelope { sha256: [0; 32], imports: vec![], functions: vec![], artifact: vec![] }), fuel, memory: fixtures::MEMORY });

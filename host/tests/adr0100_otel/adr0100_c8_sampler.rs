@@ -53,8 +53,9 @@
 //! no "always_off records nothing" pin until that conflict is ruled.
 //!
 //! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restactd --features otel
-//! --test adr0100_c8_sampler`.
+//! --test adr0100_otel -- adr0100_c8_sampler::`.
 
+#![cfg(feature = "otel")]
 /// The test client: 4xx/5xx come back as ordinary responses (ureq 3 would otherwise turn them
 /// into an `Err` that drops the body), and no proxy variable is honoured.
 fn http() -> ureq::Agent {
@@ -337,13 +338,17 @@ fn c8_pin1_e_boot_line_prints_the_effective_ratio_in_f64_debug_form() {
 
 #[test]
 fn adr0100_c8_sampler_batch_01() {
-    c8_pin1_a_sampled_remote_context_never_raises_the_local_ratio();
-    c8_pin1_b_only_always_on_always_off_and_traceidratio_are_accepted();
-    c8_pin1_c_sampler_arg_outside_zero_one_or_unparseable_is_fatal();
-    c8_pin1_d_a_bad_sampler_is_not_refused_when_no_exporter_is_built();
+    batch!(
+        c8_pin1_a_sampled_remote_context_never_raises_the_local_ratio,
+        c8_pin1_b_only_always_on_always_off_and_traceidratio_are_accepted,
+        c8_pin1_c_sampler_arg_outside_zero_one_or_unparseable_is_fatal,
+        c8_pin1_d_a_bad_sampler_is_not_refused_when_no_exporter_is_built,
+    );
 }
 
 #[test]
 fn adr0100_c8_sampler_batch_02() {
-    c8_pin1_e_boot_line_prints_the_effective_ratio_in_f64_debug_form();
+    batch!(
+        c8_pin1_e_boot_line_prints_the_effective_ratio_in_f64_debug_form,
+    );
 }

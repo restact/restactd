@@ -7,7 +7,7 @@
 //! * Drift cells: each page the manifest lists exists as `docs/<stem>.md`, and each literal title is the page's first
 //!   heading plus the title suffix.
 //!
-//! Run: `cargo test -p restactd --test docs_allowlist_423`.
+//! Run: `cargo test -p restactd --test protocol_misc -- docs_allowlist_423::`.
 
 use crate::drained;
 use crate::private_tempdir;
@@ -218,12 +218,16 @@ fn a_host_serves_only_the_pages_its_docs_manifest_lists() {
 
 #[test]
 fn docs_allowlist_423_batch_01() {
-    the_manifest_lists_the_expected_set_of_pages();
-    every_allowlisted_page_exists_under_docs();
-    each_manifest_title_is_the_pages_first_heading_plus_the_suffix();
+    batch!(
+        the_manifest_lists_the_expected_set_of_pages,
+        every_allowlisted_page_exists_under_docs,
+        each_manifest_title_is_the_pages_first_heading_plus_the_suffix,
+    );
 }
 
 #[test]
 fn docs_allowlist_423_batch_02() {
-    a_host_serves_only_the_pages_its_docs_manifest_lists();
+    batch!(
+        a_host_serves_only_the_pages_its_docs_manifest_lists,
+    );
 }

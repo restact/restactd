@@ -22,6 +22,7 @@
 //!
 //! Mutation this file must catch: delete the headers check → pin 3 RED.
 
+#![cfg(feature = "otel")]
 use crate::c7a_host;
 use crate::otlp_stub;
 
@@ -453,30 +454,38 @@ fn followup_bad_scheme_metrics_endpoint_is_refused_even_with_a_valid_general_end
 
 #[test]
 fn adr0100_c7a_endpoint_guards_batch_01() {
-    c7a_pin2_generic_endpoint_appends_v1_traces();
-    c7a_pin2_generic_endpoint_with_trailing_slash_or_base_path();
-    c7a_pin2_per_signal_traces_endpoint_is_verbatim();
-    c7a_pin3_headers_with_endpoint_refuse_boot_naming_the_variable();
+    batch!(
+        c7a_pin2_generic_endpoint_appends_v1_traces,
+        c7a_pin2_generic_endpoint_with_trailing_slash_or_base_path,
+        c7a_pin2_per_signal_traces_endpoint_is_verbatim,
+        c7a_pin3_headers_with_endpoint_refuse_boot_naming_the_variable,
+    );
 }
 
 #[test]
 fn adr0100_c7a_endpoint_guards_batch_02() {
-    c7a_pin3_controls_headers_without_exporter_boot_and_endpoint_alone_exports();
-    c7a_pin4_endpoint_userinfo_is_refused_without_echo();
-    c7a_pin4_control_same_endpoint_without_userinfo_exports();
-    followup_https_endpoint_boots_on_every_variable();
+    batch!(
+        c7a_pin3_controls_headers_without_exporter_boot_and_endpoint_alone_exports,
+        c7a_pin4_endpoint_userinfo_is_refused_without_echo,
+        c7a_pin4_control_same_endpoint_without_userinfo_exports,
+        followup_https_endpoint_boots_on_every_variable,
+    );
 }
 
 #[test]
 fn adr0100_c7a_endpoint_guards_batch_03() {
-    followup_other_schemes_are_refused_naming_the_fix_without_echo();
-    followup_http_endpoint_control_boots_and_exports();
-    followup_no_endpoint_control_boot_line_is_off();
-    followup_leading_space_http_endpoint_boots_and_exports();
+    batch!(
+        followup_other_schemes_are_refused_naming_the_fix_without_echo,
+        followup_http_endpoint_control_boots_and_exports,
+        followup_no_endpoint_control_boot_line_is_off,
+        followup_leading_space_http_endpoint_boots_and_exports,
+    );
 }
 
 #[test]
 fn adr0100_c7a_endpoint_guards_batch_04() {
-    followup_leading_space_https_endpoint_boots();
-    followup_bad_scheme_metrics_endpoint_is_refused_even_with_a_valid_general_endpoint();
+    batch!(
+        followup_leading_space_https_endpoint_boots,
+        followup_bad_scheme_metrics_endpoint_is_refused_even_with_a_valid_general_endpoint,
+    );
 }

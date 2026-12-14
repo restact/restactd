@@ -1,7 +1,7 @@
 //! A set-but-unusable `RESTACT_MAX_COMPONENT_FUNCTIONS` refuses boot and names the variable; a usable
 //! value boots. Spawns the REAL `restactd` binary, so the check is on the process, not on a parser.
 //!
-//! Run with `cargo test -p restactd --test component_function_cap_boot_1354`.
+//! Run with `cargo test -p restactd --test boot_config -- component_function_cap_boot_1354::`.
 
 use crate::drained;
 use crate::private_tempdir;
@@ -91,7 +91,9 @@ fn unset_boots_on_the_default() {
 
 #[test]
 fn component_function_cap_boot_1354_batch_01() {
-    an_unusable_function_cap_refuses_boot_and_names_the_variable();
-    usable_function_caps_boot();
-    unset_boots_on_the_default();
+    batch!(
+        an_unusable_function_cap_refuses_boot_and_names_the_variable,
+        usable_function_caps_boot,
+        unset_boots_on_the_default,
+    );
 }

@@ -1,4 +1,6 @@
-//! The HTTP frame (mode 0x03, ADR-0162 D2, D6, H16, H17).
+//! The HTTP frame (mode 0x03, ADR-0162 D2, D6, H16, H17): an uploaded component that imports `request` and
+//! `response` is accepted by VALIDATE and runs only in a 0x03 RUN, where the runner forwards each call to the host
+//! verbatim and keeps no HTTP state. The reference side is direct mode, restactd's own engine shape with the same doubles.
 use wasm_runner_harness::direct::Direct;
 use wasm_runner_harness::fixtures::{self, FUEL, MEMORY};
 use wasm_runner_harness::frame::{self, forged_sentence, Envelope, RunHeader};
@@ -19,6 +21,7 @@ fn direct(input: &str, d: Doubles) -> Reply {
     Direct::get().run(&fixtures::http_probe(), input.as_bytes(), FUEL, MEMORY, d)
 }
 
+/// A request the doubles answer from: method GET and one declared header.
 fn request() -> Doubles {
     Doubles { method: "GET".into(), request_headers: [("x-a".to_string(), "va".to_string())].into(), ..Doubles::default() }
 }
@@ -27,6 +30,8 @@ fn http_lines(r: &Reply) -> Vec<&str> {
     r.trace.lines().iter().map(String::as_str).filter(|l| l.starts_with("request.") || l.starts_with("response.")).collect()
 }
 
+// 13. The fuel ledger sees an HTTP frame as it sees a plain one: one settle once the store exists,
+// whatever the outcome, and the same answer in both modes.
 fn settled(f: impl FnOnce(Doubles) -> Reply, d: Doubles) -> (Reply, Vec<u64>) {
     let left = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let l = left.clone();
@@ -40,6 +45,7 @@ const FULL: &str = r#"[{"op":"set-status","value":201},{"op":"set-header","name"
 
 #[test]
 fn http_validate_interfaces_shape_and_build_import_split() {
+    // 1. VALIDATE accepts an HTTP verb and reports its imports and functions.
     let env = http_probe();
     for i in [REQUEST, RESPONSE] {
         assert!(env.imports.iter().any(|n| n == i), "{i} missing from {:?}", env.imports);
@@ -63,11 +69,13 @@ fn http_validate_interfaces_shape_and_build_import_split() {
     assert_eq!(r.code, "disallowed-import");
     assert!(r.message.contains(RESPONSE), "{}", r.message);
 
+    // Only the declared shape of the two interfaces is accepted.
     let lookalike = Pair::get().validate(&fixtures::importing("rest-act:plugin/requests@0.1.0")).expect_err("lookalike refused");
     assert_eq!(lookalike.code, "disallowed-import");
     assert_eq!(lookalike.message, frame::disallowed_import_message("rest-act:plugin/requests@0.1.0"));
 
     // Runtime build imports request & response; compiler build does not.
+    // 11. The two builds' own imports.
     let runner = Pair::get().runner_imports();
     for i in [REQUEST, RESPONSE] {
         assert!(runner.iter().any(|n| n == i), "{i} missing from runner imports: {runner:?}");
@@ -78,6 +86,7 @@ fn http_validate_interfaces_shape_and_build_import_split() {
 
 #[test]
 fn http_run_forwarding_and_denied_calls() {
+    // 4. A 0x03 RUN forwards each call verbatim and in order.
     let r = http(FULL, request());
     assert_eq!(r.ok(), b"GETvaok", "{:?}", r.result);
     assert_eq!(
@@ -91,6 +100,7 @@ fn http_run_forwarding_and_denied_calls() {
         ]
     );
 
+    // 5. A refusal reaches the verb verbatim; the runner does not turn it into another code.
     let d = request().denying_function("set-status", "invalid-verb-response", "d");
     let r = http(r#"[{"op":"set-status","value":201},{"op":"body","value":"b"}]"#, d);
     assert_eq!(r.ok(), b"ERR:invalid-verb-response:d;b", "{:?}", r.result);
@@ -103,6 +113,7 @@ fn http_run_forwarding_and_denied_calls() {
 
 #[test]
 fn http_frame_returned_forged_and_handed_in_codes() {
+    // 6. Codes a verb returns in an HTTP frame.
     let r = http(r#"[{"op":"fail","code":"invalid-verb-response","message":"m"}]"#, request());
     assert_eq!((r.err().code.as_str(), r.err().message.as_str()), ("invalid-verb-response", "m"));
     assert!(http_lines(&r).is_empty(), "{:?}", r.trace);
@@ -123,6 +134,7 @@ fn http_frame_returned_forged_and_handed_in_codes() {
 
 #[test]
 fn http_frame_limits_and_direct_mode_parity() {
+    // 7. Limits in an HTTP frame answer as restactd answers the same verb.
     let env = http_probe();
     let wasm = fixtures::http_probe();
     for (code, input, fuel, memory) in [
@@ -136,6 +148,7 @@ fn http_frame_limits_and_direct_mode_parity() {
         assert_eq!(got.result, want.result, "{code}");
     }
 
+    // 12. Direct mode (restactd with the token on and `http=true`) and the pair agree.
     type Case = (&'static str, &'static str, fn() -> Doubles);
     let cases: [Case; 4] = [
         ("every op", FULL, request),
@@ -153,6 +166,7 @@ fn http_frame_limits_and_direct_mode_parity() {
 
 #[test]
 fn plain_run_refuses_http_imports_all_spellings_and_caps_message() {
+    // 8. A 0x01 RUN of an HTTP artifact is refused before anything is linked.
     let env = http_probe();
     let first = env.imports.iter().find(|n| *n == REQUEST || *n == RESPONSE).expect("http-probe imports http");
     let (r, seen) = settled(|d| Pair::get().run_envelope(&env, FUEL, MEMORY, FULL.as_bytes(), d), request());
@@ -160,11 +174,17 @@ fn plain_run_refuses_http_imports_all_spellings_and_caps_message() {
     assert_eq!(e.code, "internal", "{e:?}");
     assert_eq!(e.message, format!("the artifact imports '{first}', which runs only in an HTTP frame (mode 0x03)"));
     assert!(r.trace.lines().is_empty(), "{:?}", r.trace);
+    // The refusal comes before the store, and a frame without a store never settles (ADR-0162 D6).
     assert!(seen.is_empty(), "refused plain RUN settled {seen:?}");
 
     // Same artifact runs in HTTP mode right after plain refusal.
     assert_eq!(Pair::get().run_envelope_http(&env, FUEL, MEMORY, FULL.as_bytes(), request()).ok(), b"GETvaok");
 
+    // Names Wasmtime links to the host's `0.1.0` (and a versionless one, which the version-stripping rule still
+    // matches), and an HTTP import that is not the first entry: the plain frame refuses each, naming the first HTTP
+    // entry as declared, and calls nothing. The HTTP frame running the same artifact shows that it is the refusal, not
+    // the artifact, that stopped the plain one. Per-mode linking, the second lock, is pinned by `run::tests` in the
+    // runner crate.
     let host = r#"(import "rest-act:plugin/host@0.1.0" (instance))"#;
     let imp = |n: &str| format!(r#"(import "{n}" (instance))"#);
     let cases: [(&str, Vec<u8>, &str); 5] = [
@@ -194,6 +214,7 @@ fn plain_run_refuses_http_imports_all_spellings_and_caps_message() {
 #[test]
 fn non_http_parity_header_errors_option_bits_and_http_settlement() {
     for (label, wasm, input) in [
+        // 9. A non-HTTP artifact runs the same in both modes.
         ("probe echo", fixtures::probe(), "echo hi"),
         ("probe compose", fixtures::probe(), "compose other:verb x"),
         ("probe fail", fixtures::probe(), "forge cpu-budget m"),
@@ -207,6 +228,7 @@ fn non_http_parity_header_errors_option_bits_and_http_settlement() {
         assert!(plain.result.is_ok() || plain.err().code == "invalid-input", "{label}");
     }
 
+    // 10. Header and integrity failures read the same in both modes.
     let env = fixtures::compiled(&fixtures::probe());
     let good = RunHeader { expected_sha256: env.sha256, ..RunHeader::new(&env.artifact, FUEL, MEMORY) };
     assert_eq!(Pair::get().run_http(&good, &env.artifact, b"echo hi", Doubles::default()).ok(), b"hi");

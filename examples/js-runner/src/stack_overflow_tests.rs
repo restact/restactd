@@ -36,6 +36,8 @@ fn direct_caught_builtin_overflows_fixed_detail_and_controls() {
         ("try/catch", CAUGHT),
         ("try/catch/finally", FINALLY),
         ("catch that throws a string", RETHROW),
+        // The deep native call after a caught overflow is never reached, so nothing depends on what an engine
+        // does with a call that starts on a full stack.
         ("caught overflow, then JSON.stringify", THEN_DEEP),
         ("getter recursion", "function invoke(i){ var o = { get x(){ return this.x; } }; return o.x; }"),
         ("Array.prototype.map recursion", "function invoke(i){ function r(){ return [1].map(r); } return r(); }"),
@@ -48,6 +50,7 @@ fn direct_caught_builtin_overflows_fixed_detail_and_controls() {
     }
 
     // Detail is a fixed runner string carrying no guest or engine text.
+    // The detail names no guest function and is the same string whatever the script called its functions.
     let a = assert_memory_limit(
         "function invoke(i){ function SECRET_NAME_ALPHA(n){ return SECRET_NAME_ALPHA(n+1) + 1; } return SECRET_NAME_ALPHA(0); }",
         "named alpha",
@@ -63,6 +66,7 @@ fn direct_caught_builtin_overflows_fixed_detail_and_controls() {
     }
 
     // Controls: ordinary recursion depth 100 succeeds; guest-thrown RangeError stays ordinary.
+    // Controls: ordinary depth is unaffected, and a guest cannot forge the outcome by throwing the engine's words.
     let out = run(b"function invoke(i){ function r(n){ return n == 0 ? 0 : 1 + r(n-1); } return String(r(100)); }", b"").expect("depth 100 is fine");
     assert_eq!(out, b"100");
     let out = run(
@@ -123,6 +127,9 @@ mod unwind {
 mod swallowed {
     use super::*;
 
+    // The unwind of a swallowing native call polls at each level on the way out, so the overflow's allowance
+    // before the backstop must cover the deepest recursion: the plain absorber shape polls about 80 times,
+    // and a run that exhausts the allowance would be a wasm trap, not `memory-limit`.
     const ABSORBED: &str = "function invoke(i){ function r(){ __absorb(r); } r(); return 'resumed'; }";
 
     const PROMISE_CTOR: &str = "function invoke(i){ function r(){ new Promise(r); } r(); return 'resumed'; }";
@@ -137,7 +144,11 @@ mod swallowed {
             ("Promise.try", PROMISE_TRY),
             ("absorber", ABSORBED),
             ("throw after swallow", "function invoke(i){ function r(){ __absorb(r); } r(); throw new Error('later'); }"),
+            // After a swallowed overflow the next poll interrupts the script without a trip, so a spin ends
+            // `memory-limit` at once instead of running to the tick cap and answering `cpu-budget`.
             ("spin after swallow", "function invoke(i){ function r(){ __absorb(r); } r(); while(true){} }"),
+            // After a swallowed overflow the next poll interrupts, so a script that tries to keep going (a loop of
+            // swallowing native calls) is stopped at once, as `memory-limit`, long before the backstop.
             ("keeps swallowing", "function invoke(i){ function r(){ __absorb(r); } r(); while(true){ __absorb(()=>{ while(true){} }); } }"),
         ] {
             assert_memory_limit(script, label);
@@ -151,6 +162,8 @@ mod swallowed {
 
     #[test]
     fn guest_range_error_control_and_swallowing_unwind_under_backstop() {
+        // A guest's own `RangeError` with the engine's words, thrown inside the constructor, is an ordinary
+        // rejection, here handled: nothing was overflowed. Left unhandled it fails the call as a `script-error`.
         let out = run(
             b"function invoke(i){ var p = new Promise(function(){ throw new RangeError('Maximum call stack size exceeded'); }); \
               p.catch(function(){}); return 'fine'; }",
@@ -237,11 +250,17 @@ mod no_guest_code {
             ("thenable lookup", "function invoke(i){ function p(){ return Promise.resolve({ get then(){ return p(); } }); } p(); mark(); return 'resumed'; }"),
             ("Promise.try", "function invoke(i){ function p(){ Promise.try(p); } p(); mark(); return 'resumed'; }"),
             ("absorber", "function invoke(i){ function p(){ __absorb(p); } p(); mark(); return 'resumed'; }"),
+            // `build_backtrace` drops the exception of a user `Error.prepareStackTrace` that overflows and restores the
+            // error it was building a trace for.
             ("prepareStackTrace restore", "function invoke(i){ Error.prepareStackTrace = function(){ return r(0); }; try { null.x; } catch (e) { mark(); return 'resumed'; } }"),
+            // `JS_IteratorClose` puts the pending error back when `return()` (or a `return` getter) throws.
             ("iterator return() method", "function invoke(i){ var it = { [Symbol.iterator](){ return { next(){ return { value: 1, done: false }; }, return(){ return r(0); } }; } }; try { for (var x of it) throw 'boom'; } catch (e) { mark(); return 'resumed'; } }"),
             ("iterator return getter", "function invoke(i){ var it = { [Symbol.iterator](){ return { next(){ return { value: 1, done: false }; }, get return(){ return r(0); } }; } }; try { for (var x of it) throw 'boom'; } catch (e) { mark(); return 'resumed'; } }"),
+            // A disposer that overflows while an error is pending becomes the `.error` of a `SuppressedError`.
             ("using disposer", "function invoke(i){ try { using x = { [Symbol.dispose](){ return r(0); } }; throw 'boom'; } catch (e) { mark(); return 'resumed'; } }"),
             ("DisposableStack", "function invoke(i){ try { const s = new DisposableStack(); s.defer(()=>{ r(0); }); s.defer(()=>{ throw 'boom'; }); s.dispose(); } catch (e) { mark(); return 'resumed'; } }"),
+            // The runner's own bridge must not turn the pending overflow into a fresh, catchable error: `llm.complete`
+            // reads the request's fields before any grant check.
             ("llm.complete connector getter", "function invoke(i){ try { llm.complete({ get connector(){ return r(0); } }); } catch (e) { mark(); return 'resumed'; } }"),
             ("llm.complete messages getter", "function invoke(i){ try { llm.complete({ connector: 'c', get messages(){ return r(0); } }); } catch (e) { mark(); return 'resumed'; } }"),
             ("llm.complete message role getter", "function invoke(i){ try { llm.complete({ connector: 'c', messages: [{ get role(){ return r(0); } }] }); } catch (e) { mark(); return 'resumed'; } }"),
@@ -251,6 +270,8 @@ mod no_guest_code {
         }
 
         // Tiny tick cap stays memory-limit, not cpu-budget.
+        // A swallow on a host with a tiny tick cap still answers `memory-limit`: the handler stops the script before
+        // it counts a tick, so the overflow never turns into a trip.
         assert_stopped_with(
             "function invoke(i){ function p(){ __absorb(p); } p(); while(true){ mark(); } }",
             1,
@@ -259,6 +280,9 @@ mod no_guest_code {
         );
 
         // Full heap from absorbed refusals stops before recursion starts.
+        // The script fills the heap by absorbing refusals before it recurses. The first refusal is the first stop, so the call
+        // ends with the heap's text and the recursion never starts (ADR-0179): the overflow's error is never needed, and no
+        // catch clause runs.
         assert_stopped_as(
             "function invoke(i){ var a = []; try { for (;;) a.push(new Array(64)); } catch (e) {} \
              try { for (;;) a.push({}); } catch (e) {} \
@@ -300,6 +324,8 @@ mod no_guest_code {
 
     #[test]
     fn overflow_in_runner_conversions_controls_and_deep_parser_nesting() {
+        // The answer rests on one check after the closure, so every path the runner takes after the script returned
+        // (the return's own conversion, the `handle` members, the lookup of the entry point) answers the same.
         let to_json = format!("{PRE}function invoke(i){{ return {{ toJSON(){{ return r(0); }} }}; }}");
         let deep = format!("{PRE}function invoke(i){{ var a = []; for (var k = 0; k < 100000; k++) a = [a]; return a; }}");
         let invoke_getter = format!("{PRE}Object.defineProperty(globalThis, 'invoke', {{ get(){{ return r(0); }} }});");
@@ -317,11 +343,14 @@ mod no_guest_code {
         }
 
         // Controls: normal run and plain cpu-budget trip unaffected.
+        // Controls: the post-closure check does not touch a call that never overflowed, and a plain trip is still `cpu-budget`.
         assert_eq!(run_with_heap(b"function invoke(i){ return 'fine'; }", b"", SCRIPT_HEAP_BYTES).unwrap(), b"fine");
         let e = fail(run_with_tick_cap(b"function invoke(i){ while(true){} }", b"", 1), "spin");
         assert_eq!(e.code, "cpu-budget");
 
         // Deeply nested parser input is a syntax-error with engine text, not a trap.
+        // A deploy-time compile of a source nested deep enough to overflow the parser answers a `syntax-error`
+        // carrying the engine's text ("Error: Maximum call stack size exceeded"), not a trap.
         let src = format!("function invoke(i){{ return {}1{}; }}", "(".repeat(100_000), ")".repeat(100_000));
         let e = fail(validate(src.as_bytes()), "deeply nested source");
         assert_eq!(e.code, "syntax-error", "{}", e.message);

@@ -113,5 +113,7 @@ fn registered_routes_serve_a_response_with_header_and_an_rfc9457_error() {
 
 #[test]
 fn custom_route_embedding_batch_01() {
-    registered_routes_serve_a_response_with_header_and_an_rfc9457_error();
+    batch!(
+        registered_routes_serve_a_response_with_header_and_an_rfc9457_error,
+    );
 }

@@ -19,8 +19,9 @@
 //! change (this file's `c7b_boot_line_generic_endpoint_names_all_three` is
 //! the authority).
 //!
-//! Run: `cargo test -p restactd --features otel --test adr0100_c7b_boot_line`.
+//! Run: `cargo test -p restactd --features otel --test adr0100_otel -- adr0100_c7b_boot_line::`.
 
+#![cfg(feature = "otel")]
 use crate::c7a_host;
 use crate::otlp_stub;
 
@@ -107,13 +108,17 @@ fn c7b_logs_only_endpoint_is_used_verbatim_and_exports() {
 
 #[test]
 fn adr0100_c7b_boot_line_batch_01() {
-    c7b_boot_line_logs_only_names_logs();
-    c7b_boot_line_traces_only_names_traces();
-    c7b_boot_line_metrics_only_names_metrics();
-    c7b_boot_line_generic_endpoint_names_all_three();
+    batch!(
+        c7b_boot_line_logs_only_names_logs,
+        c7b_boot_line_traces_only_names_traces,
+        c7b_boot_line_metrics_only_names_metrics,
+        c7b_boot_line_generic_endpoint_names_all_three,
+    );
 }
 
 #[test]
 fn adr0100_c7b_boot_line_batch_02() {
-    c7b_logs_only_endpoint_is_used_verbatim_and_exports();
+    batch!(
+        c7b_logs_only_endpoint_is_used_verbatim_and_exports,
+    );
 }

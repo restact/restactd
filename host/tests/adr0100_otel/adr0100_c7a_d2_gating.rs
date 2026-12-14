@@ -21,8 +21,9 @@
 //! this pin, and the implementer's report should say which holds.
 //!
 //! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restactd --features otel
-//! --test adr0100_c7a_d2_gating`.
+//! --test adr0100_otel -- adr0100_c7a_d2_gating::`.
 
+#![cfg(feature = "otel")]
 use crate::c7a_host;
 use crate::otlp_stub;
 
@@ -231,8 +232,10 @@ fn c7a_pin1_iii_worker_with_endpoint_zero_requests() {
 
 #[test]
 fn adr0100_c7a_d2_gating_batch_01() {
-    c7a_pin1_v_server_with_endpoint_exports_json_to_v1_traces();
-    c7a_pin1_i_no_endpoint_zero_requests();
-    c7a_pin1_ii_sdk_disabled_with_endpoint_zero_requests();
-    c7a_pin1_iii_worker_with_endpoint_zero_requests();
+    batch!(
+        c7a_pin1_v_server_with_endpoint_exports_json_to_v1_traces,
+        c7a_pin1_i_no_endpoint_zero_requests,
+        c7a_pin1_ii_sdk_disabled_with_endpoint_zero_requests,
+        c7a_pin1_iii_worker_with_endpoint_zero_requests,
+    );
 }

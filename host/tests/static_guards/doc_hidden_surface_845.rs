@@ -56,6 +56,8 @@ fn worker_root_telemetry_items_are_doc_hidden() {
 
 #[test]
 fn doc_hidden_surface_845_batch_01() {
-    cli_pub_items_are_doc_hidden();
-    worker_root_telemetry_items_are_doc_hidden();
+    batch!(
+        cli_pub_items_are_doc_hidden,
+        worker_root_telemetry_items_are_doc_hidden,
+    );
 }

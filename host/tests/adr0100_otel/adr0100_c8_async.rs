@@ -25,6 +25,7 @@
 //!
 //! Mutation → RED (plan): parent the continuation → 10a/10b.
 
+#![cfg(feature = "otel")]
 use crate::c8_support;
 use crate::otlp_stub;
 
@@ -282,7 +283,9 @@ fn c8_pin10c_a_recorded_kickoff_always_has_a_recorded_continuation_below_ratio_o
 
 #[test]
 fn adr0100_c8_async_batch_01() {
-    c8_pin10a_async_continuation_is_a_linked_new_root_and_the_202_ends_at_response();
-    c8_pin10b_grafted_kickoff_continuation_links_to_the_grafted_trace();
-    c8_pin10c_a_recorded_kickoff_always_has_a_recorded_continuation_below_ratio_one();
+    batch!(
+        c8_pin10a_async_continuation_is_a_linked_new_root_and_the_202_ends_at_response,
+        c8_pin10b_grafted_kickoff_continuation_links_to_the_grafted_trace,
+        c8_pin10c_a_recorded_kickoff_always_has_a_recorded_continuation_below_ratio_one,
+    );
 }

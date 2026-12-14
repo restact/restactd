@@ -3,6 +3,7 @@
 //! `install_default()` succeeds afterwards. ONE test per file (process-global state, and `init`
 //! installs the exporters only once per process).
 
+#![cfg(feature = "otel")]
 use restactd::telemetry::{init, TelemetryConfig};
 
 #[test]

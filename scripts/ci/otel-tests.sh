@@ -2,20 +2,20 @@
 # The `otel` job's test selection (restact#873): run only what `--features otel` adds or changes.
 # Every other test is already run without the feature by host-tests.sh, and clippy --features otel
 # --all-targets compiles every target under it, so a full `cargo test --features otel` re-ran ~2700
-# tests for ~20 new ones. Uses grep, not rg: the CI runner image has no ripgrep.
+# tests for ~20 new ones.
 #
 #   lib tests   the set that exists with the feature and not without it, computed at run time from
 #               two `--lib -- --list` runs (never a committed list, so it cannot go stale), plus the
 #               `telemetry::` and `spans_tests::` modules whole (dual-build tests that behave
 #               differently under the feature). An empty diff FAILS: the feature then gates no test,
 #               or the listing broke.
-#   integration every host/tests binary whose source mentions otel (case-insensitive: OTEL_* env
-#               names count) and every adr0100_* binary by name, as scripts/ci/classify-jobs.sh
-#               does; plus the binaries that use a helper module (a file in a dir with no main.rs,
-#               e.g. support/ or common/) that mentions otel. A selected name that is not a cargo
-#               test target FAILS. Binaries pinned in thread-pins.sh keep their thread count.
+#   integration the explicit table below: whole binaries, and per-binary module filters for the
+#               modules that read the feature in binaries that are otherwise feature-neutral. A
+#               table entry whose binary or module file is gone FAILS, and so does an adr0100_*
+#               binary the table does not name, so a new otel test cannot be left out and a rename
+#               cannot empty the selection. Binaries pinned in thread-pins.sh keep their thread count.
 #
-# Usage: otel-tests.sh [--list-integration]   (the flag prints the selected binaries, builds nothing)
+# Usage: otel-tests.sh [--list-integration]   (the flag prints the selection, builds nothing)
 # TESTS_DIR overrides host/tests (used by the self-test, scripts/ci/test-otel-tests.sh).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -23,45 +23,50 @@ tests="${TESTS_DIR:-host/tests}"
 # shellcheck source=scripts/ci/thread-pins.sh
 . scripts/ci/thread-pins.sh
 
-to_bin() { sed -E "s#^$tests/([^/]+)(\.rs|/.*)\$#\1#"; }
-# A file in a dir under $tests that has no main.rs is a shared helper module, not a test binary.
-is_helper() {
-  local rel="${1#"$tests"/}" d
-  case "$rel" in */*) d="${rel%%/*}"; [ ! -f "$tests/$d/main.rs" ] ;; *) return 1 ;; esac
-}
-# grep that fails only on an error (exit 2+), not on no match (exit 1).
-g() { grep "$@" || [ $? -eq 1 ]; }
+# Binaries run whole under the feature: every ADR-0100 telemetry test.
+WHOLE=(adr0100_b6 adr0100_otel adr0100_serial)
+# "binary module..." : only these modules (host/tests/<binary>/<module>.rs) of a feature-neutral
+# binary read the feature or its OTEL_* environment.
+PARTIAL=(
+  "admin_durable audit_ancestry_392 checkpoint_restore_522 reown_offline_392"
+  "boot_config install_layout_boot jwt_max_ttl_boot unauth_bind_998"
+  "cli_commands cli_478_version_help"
+  "protocol_misc adr0111_reown_log_lines adr0113_object_binding_default adr0120_event_name_validation adr0120_publish_integrity adr0121_reserved_subjects event_data_bytes native_late_success_1407 oss2_discovery_fixes oss2_discovery_truthfulness public_text_425"
+  "static_guards build_info_478"
+)
 
-# Binary names (file stem or dir name) of the integration tests to run, one per line.
+# The selection, one line per `cargo test --test`: "binary" (whole) or "binary module..." (filtered).
 select_integration() {
-  local f u m files users out=""
-  [ -d "$tests" ] || { echo "otel-tests: $tests is not a directory" >&2; return 2; }  # BSD grep exits 1 for a missing dir
-  files=$(g -rliI --include='*.rs' otel "$tests") || return 2
-  while IFS= read -r f; do
-    [ -n "$f" ] || continue
-    if is_helper "$f"; then
-      m="$(basename "$f" .rs)"
-      # the top-level binaries that name the helper module
-      users=$(g -rlwIF --include='*.rs' -e "$m" "$tests") || return 2
-      while IFS= read -r u; do
-        [ -n "$u" ] || continue
-        is_helper "$u" || out+=$'\n'"$(printf '%s\n' "$u" | to_bin)"
-      done <<< "$users"
-    else
-      out+=$'\n'"$(printf '%s\n' "$f" | to_bin)"
-    fi
-  done <<< "$files"
-  for f in "$tests"/adr0100_*.rs "$tests"/adr0100_*/main.rs; do
-    [ -e "$f" ] && out+=$'\n'"$(printf '%s\n' "$f" | to_bin)"
+  [ -d "$tests" ] || { echo "otel-tests: $tests is not a directory" >&2; return 2; }
+  local b e m w known=" ${WHOLE[*]} " rc=0
+  for b in "${WHOLE[@]}"; do
+    [ -f "$tests/$b/main.rs" ] || { echo "otel-tests: $b is in WHOLE but $tests/$b/main.rs is gone" >&2; rc=2; continue; }
+    echo "$b"
   done
-  printf '%s\n' "$out" | sed '/^$/d' | sort -u
+  for e in "${PARTIAL[@]}"; do
+    read -r -a w <<< "$e"
+    b="${w[0]}"
+    known+="$b "
+    [ -f "$tests/$b/main.rs" ] || { echo "otel-tests: $b is in PARTIAL but $tests/$b/main.rs is gone" >&2; rc=2; continue; }
+    for m in "${w[@]:1}"; do
+      [ -f "$tests/$b/$m.rs" ] || { echo "otel-tests: module $b::$m is in PARTIAL but $tests/$b/$m.rs is gone" >&2; rc=2; }
+    done
+    echo "$e"
+  done
+  # a new ADR-0100 binary is a telemetry test: it must be named in WHOLE
+  for f in "$tests"/adr0100_*.rs "$tests"/adr0100_*/main.rs; do
+    [ -e "$f" ] || continue
+    b="$(basename "$f" .rs)"; [ "$b" = main ] && b="$(basename "$(dirname "$f")")"
+    case " ${WHOLE[*]} " in *" $b "*) ;; *) echo "otel-tests: $b is an adr0100_* binary the WHOLE table does not name" >&2; rc=2 ;; esac
+  done
+  return "$rc"
 }
 
 if [ "${1:-}" = --list-integration ]; then select_integration || exit 2; exit 0; fi
 
 export RESTACT_REQUIRE_JS=1
-bins=$(select_integration) || { echo "otel-tests: selecting the integration binaries failed" >&2; exit 2; }
-[ -n "$bins" ] || { echo "otel-tests: no $tests file mentions otel; the selection is broken" >&2; exit 2; }
+sel=$(select_integration) || { echo "otel-tests: the integration selection is stale" >&2; exit 2; }
+[ -n "$sel" ] || { echo "otel-tests: the integration selection is empty" >&2; exit 2; }
 targets=$(cargo metadata --no-deps --format-version 1 | python3 -c '
 import json, sys
 for p in json.load(sys.stdin)["packages"]:
@@ -70,16 +75,18 @@ for p in json.load(sys.stdin)["packages"]:
             if "test" in t["kind"]:
                 print(t["name"])
 ')
-rest=(); ser=(); four=()
-for b in $bins; do
+rest=(); ser=(); four=(); filtered=()
+while IFS= read -r line; do
+  b="${line%% *}"
   case $'\n'"$targets"$'\n' in
     *$'\n'"$b"$'\n'*) ;;
     *) echo "otel-tests: $b is selected but is not a cargo test target" >&2; exit 2 ;;
   esac
+  case "$line" in *" "*) filtered+=("$line"); continue ;; esac
   case " ${SERIAL[*]} " in *" $b "*) ser+=(--test "$b"); continue ;; esac
   case " ${FOUR[*]} " in *" $b "*) four+=(--test "$b"); continue ;; esac
   rest+=(--test "$b")
-done
+done <<< "$sel"
 
 list() { cargo test -p restactd "$@" --lib -- --list | sed -n 's/: test$//p' | sort; }
 off=$(list)
@@ -87,7 +94,7 @@ on=$(list --features otel)
 only=$(comm -13 <(printf '%s\n' "$off") <(printf '%s\n' "$on"))
 [ -n "$only" ] || { echo "otel-tests: no lib test is otel-only; the feature gates nothing or the listing broke" >&2; exit 2; }
 echo "otel-only lib tests: $(echo "$only" | wc -l | tr -d ' ')"
-echo "otel integration binaries: $(echo "$bins" | wc -l | tr -d ' ')"
+echo "otel integration binaries: $(echo "$sel" | wc -l | tr -d ' ')"
 
 rc=0
 run() { echo "==> $*"; "$@" || rc=$?; }
@@ -96,4 +103,11 @@ run cargo test -p restactd --features otel --no-fail-fast --lib -- telemetry:: s
 [ "${#rest[@]}" -eq 0 ] || run cargo test -p restactd --features otel --no-fail-fast "${rest[@]}"
 [ "${#ser[@]}" -eq 0 ] || run cargo test -p restactd --features otel --no-fail-fast "${ser[@]}" -- --test-threads=1
 [ "${#four[@]}" -eq 0 ] || run cargo test -p restactd --features otel --no-fail-fast "${four[@]}" -- --test-threads=4
+# a filter applies to every selected target, so each filtered binary is its own run; `module::` is a
+# path prefix, so a module name that prefixes another's does not select it
+for line in "${filtered[@]}"; do
+  read -r -a w <<< "$line"
+  f=(); for m in "${w[@]:1}"; do f+=("$m::"); done
+  run cargo test -p restactd --features otel --no-fail-fast --test "${w[0]}" -- "${f[@]}"
+done
 exit "$rc"

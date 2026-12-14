@@ -1216,24 +1216,30 @@ fn b6c2_every_converted_site_has_pinned_level_target_and_args() {
 
 #[test]
 fn adr0100_b6_c2_store_pg_batch_01() {
-    b6c2_store_corrupt_objects_index_is_a_fatal_boot_refusal();
-    b6c2_store_unreadable_objects_index_is_a_fatal_boot_refusal();
-    b6c2_store_adopting_prestamp_stderr_byte_identical();
-    b6c2_json_format_corrupt_objects_index_is_an_error_event_on_restact_boot();
+    batch!(
+        b6c2_store_corrupt_objects_index_is_a_fatal_boot_refusal,
+        b6c2_store_unreadable_objects_index_is_a_fatal_boot_refusal,
+        b6c2_store_adopting_prestamp_stderr_byte_identical,
+        b6c2_json_format_corrupt_objects_index_is_an_error_event_on_restact_boot,
+    );
 }
 
 #[test]
 fn adr0100_b6_c2_store_pg_batch_02() {
-    b6c2_json_format_unreadable_objects_index_is_an_error_event_on_restact_boot();
-    b6c2_json_format_adopting_prestamp_is_an_info_event_on_restact_store();
-    b6c2_restact_log_warn_hides_the_info_level_adopting_prestamp_line();
-    b6c2_restact_log_warn_does_not_hide_the_error_level_corrupt_objects_refusal();
+    batch!(
+        b6c2_json_format_unreadable_objects_index_is_an_error_event_on_restact_boot,
+        b6c2_json_format_adopting_prestamp_is_an_info_event_on_restact_store,
+        b6c2_restact_log_warn_hides_the_info_level_adopting_prestamp_line,
+        b6c2_restact_log_warn_does_not_hide_the_error_level_corrupt_objects_refusal,
+    );
 }
 
 #[test]
 fn adr0100_b6_c2_store_pg_batch_03() {
-    b6c2_zero_eprintln_remains_in_store_and_pg_production_code();
-    b6c2_pg_message_text_survives_conversion();
-    b6c2_pg_sites_table_has_the_expected_count_per_file();
-    b6c2_every_converted_site_has_pinned_level_target_and_args();
+    batch!(
+        b6c2_zero_eprintln_remains_in_store_and_pg_production_code,
+        b6c2_pg_message_text_survives_conversion,
+        b6c2_pg_sites_table_has_the_expected_count_per_file,
+        b6c2_every_converted_site_has_pinned_level_target_and_args,
+    );
 }

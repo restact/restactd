@@ -8,7 +8,7 @@
 //! rejects every reserved name, so neither can carry one. Spawns the REAL
 //! `restactd` binary under both executor backends.
 //!
-//! Run with `cargo test -p restactd --test policy_unknown_member_boot`.
+//! Run with `cargo test -p restactd --test boot_config -- policy_unknown_member_boot::`.
 
 use crate::private_tempdir;
 
@@ -239,8 +239,10 @@ fn an_unknown_verb_policy_member_is_refused_and_the_policy_is_unchanged() {
 
 #[test]
 fn policy_unknown_member_boot_batch_01() {
-    an_unknown_policy_member_is_refused_and_nothing_is_stored();
-    known_policy_members_still_round_trip();
-    a_rules_form_policy_is_not_silently_accepted_as_all_defaults();
-    an_unknown_verb_policy_member_is_refused_and_the_policy_is_unchanged();
+    batch!(
+        an_unknown_policy_member_is_refused_and_nothing_is_stored,
+        known_policy_members_still_round_trip,
+        a_rules_form_policy_is_not_silently_accepted_as_all_defaults,
+        an_unknown_verb_policy_member_is_refused_and_the_policy_is_unchanged,
+    );
 }

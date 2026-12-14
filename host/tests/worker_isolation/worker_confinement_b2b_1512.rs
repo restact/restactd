@@ -596,35 +596,45 @@ fn the_boot_probe_child_does_not_inherit_a_descriptor_the_server_was_started_wit
 
 #[test]
 fn worker_confinement_b2b_1512_batch_01() {
-    a_verb_reads_and_writes_its_object_through_a_confined_worker();
-    a_confined_worker_cannot_read_a_canary_or_the_parents_environ_that_an_unconfined_one_can();
-    the_worker_applies_its_plan_while_single_threaded();
+    batch!(
+        a_verb_reads_and_writes_its_object_through_a_confined_worker,
+        a_confined_worker_cannot_read_a_canary_or_the_parents_environ_that_an_unconfined_one_can,
+        the_worker_applies_its_plan_while_single_threaded,
+    );
 }
 
 #[test]
 fn worker_confinement_b2b_1512_batch_02() {
-    a_worker_that_cannot_confine_refuses_to_serve_and_the_verb_does_not_run();
-    a_confined_worker_carries_the_oom_score_adj_preference();
-    a_confined_worker_runs_under_the_socket_filter();
+    batch!(
+        a_worker_that_cannot_confine_refuses_to_serve_and_the_verb_does_not_run,
+        a_confined_worker_carries_the_oom_score_adj_preference,
+        a_confined_worker_runs_under_the_socket_filter,
+    );
 }
 
 #[test]
 fn worker_confinement_b2b_1512_batch_03() {
-    best_effort_without_the_filter_still_confines_the_filesystem();
-    a_confined_worker_holds_only_the_three_standard_descriptors();
-    a_confined_worker_cannot_read_the_compile_cache_key();
+    batch!(
+        best_effort_without_the_filter_still_confines_the_filesystem,
+        a_confined_worker_holds_only_the_three_standard_descriptors,
+        a_confined_worker_cannot_read_the_compile_cache_key,
+    );
 }
 
 #[test]
 fn worker_confinement_b2b_1512_batch_04() {
-    a_demo_verb_runs_under_isolation_over_the_artifact_query();
-    a_confined_worker_cannot_read_the_host_binary();
-    a_worker_does_not_inherit_a_descriptor_the_server_was_started_with();
+    batch!(
+        a_demo_verb_runs_under_isolation_over_the_artifact_query,
+        a_confined_worker_cannot_read_the_host_binary,
+        a_worker_does_not_inherit_a_descriptor_the_server_was_started_with,
+    );
 }
 
 #[test]
 fn worker_confinement_b2b_1512_batch_05() {
-    a_compile_child_does_not_inherit_a_descriptor_the_server_was_started_with_under_isolation();
-    a_compile_child_does_not_inherit_a_descriptor_the_server_was_started_with_in_process();
-    the_boot_probe_child_does_not_inherit_a_descriptor_the_server_was_started_with();
+    batch!(
+        a_compile_child_does_not_inherit_a_descriptor_the_server_was_started_with_under_isolation,
+        a_compile_child_does_not_inherit_a_descriptor_the_server_was_started_with_in_process,
+        the_boot_probe_child_does_not_inherit_a_descriptor_the_server_was_started_with,
+    );
 }

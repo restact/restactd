@@ -6,7 +6,7 @@
 //! so a row whose trigger stops firing (a renamed variable, a changed default) fails loudly
 //! instead of passing because nothing was printed.
 //!
-//! Run with `cargo test -p restactd --test public_text_425`.
+//! Run with `cargo test -p restactd --test protocol_misc -- public_text_425::`.
 
 use crate::drained;
 use crate::private_tempdir;
@@ -572,20 +572,26 @@ fn problem_bodies_carry_no_design_record_id() {
 #[cfg(unix)]
 #[test]
 fn public_text_425_batch_01() {
-    no_boot_mode_prints_a_design_record_id();
-    isolation_process_boot_prints_no_design_record_id();
-    no_fatal_startup_refusal_carries_a_design_record_id();
+    batch!(
+        no_boot_mode_prints_a_design_record_id,
+        isolation_process_boot_prints_no_design_record_id,
+        no_fatal_startup_refusal_carries_a_design_record_id,
+    );
 }
 
 #[cfg(unix)]
 #[test]
 fn public_text_425_batch_02() {
-    problem_bodies_carry_no_design_record_id();
+    batch!(
+        problem_bodies_carry_no_design_record_id,
+    );
 }
 
 #[test]
 fn public_text_425_batch_03() {
-    restactd_help_and_usage_errors_carry_no_design_record_id();
-    audit_ancestry_output_carries_no_design_record_id();
-    restactd_checkpoint_refusal_carries_no_design_record_id();
+    batch!(
+        restactd_help_and_usage_errors_carry_no_design_record_id,
+        audit_ancestry_output_carries_no_design_record_id,
+        restactd_checkpoint_refusal_carries_no_design_record_id,
+    );
 }

@@ -62,7 +62,9 @@ fn egress_allowlist_without_a_secrets_mount() {
 
 #[test]
 fn boot_refusal_binary_844_batch_01() {
-    non_loopback_bind_without_allowed_hosts();
-    unauthenticated_non_loopback_bind();
-    egress_allowlist_without_a_secrets_mount();
+    batch!(
+        non_loopback_bind_without_allowed_hosts,
+        unauthenticated_non_loopback_bind,
+        egress_allowlist_without_a_secrets_mount,
+    );
 }

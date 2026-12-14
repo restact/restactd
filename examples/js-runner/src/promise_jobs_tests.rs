@@ -211,9 +211,11 @@ fn async_entries_returned_promises_and_drain_order() {
         );
     }
     want_ok("async object", &run("async function invoke(i) { var a = await 1; return { a: a }; }", MAX_INTERRUPT_TICKS, false), "{\"a\":1}");
+    // The answer of a synchronous entry is read after the queue ran, so a conversion hook sees the final state.
     let to_json_after_drain = "var seen = ''; function invoke(i) { queueMicrotask(function () { seen += 'm'; }); Promise.resolve().then(function () { seen += 'p'; }); return { toJSON: function () { return seen; } }; }";
     want_ok("toJSON after the drain", &run(to_json_after_drain, MAX_INTERRUPT_TICKS, false), "\"mp\"");
     // Async handle return validation matches sync handle.
+    // ---- an async handle's return goes through the same checks ---------------------------------------------------------------------------
     want_err("a number is no response", &run("async function handle(i) { await null; return 7; }", MAX_INTERRUPT_TICKS, true), "invalid-verb-response");
     want_err("a status out of range", &run("async function handle(i) { await null; return { status: 99999 }; }", MAX_INTERRUPT_TICKS, true), "invalid-verb-response");
     want_ok("a body", &run("async function handle(i) { await null; return { body: 'hb' }; }", MAX_INTERRUPT_TICKS, true), "hb");
@@ -224,6 +226,8 @@ fn async_entries_returned_promises_and_drain_order() {
 
 #[test]
 fn entry_throw_and_microtask_throw_stop_the_drain() {
+    // ---- 2. no drain after a throw -----------------------------------------------------------------------------------------------
+    // ---- jobs that throw end the drain -----------------------------------------------------------------------------------------------
     for e in ENTRIES {
         // A job that ran would spin and answer cpu-budget; the throw answers as it does today.
         for queued in [format!("Promise.resolve().then({SPIN});"), format!("queueMicrotask({SPIN});")] {
@@ -232,6 +236,7 @@ fn entry_throw_and_microtask_throw_stop_the_drain() {
             assert!(got.contains("boom-marker"), "{}: the throw is the answer, got {got}", e.name());
         }
         // A microtask that throws stops later queued jobs from running.
+        // The second microtask would spin (cpu-budget) if the drain went on.
         let got = e.run(&e.sync(&format!("queueMicrotask(function () {{ throw new Error('job-marker'); }}); queueMicrotask({SPIN});")), SPIN_TICKS);
         want_err(e.name(), &got, "script-error");
         assert!(got.contains("job-marker"), "{}: got {got}", e.name());
@@ -243,6 +248,7 @@ fn entry_throw_and_microtask_throw_stop_the_drain() {
 #[test]
 fn unhandled_and_handled_rejections_matrix() {
     let unhandled_cases = [
+        // ---- 3. an unhandled rejection fails the call -----------------------------------------------------------------------------------
         ("a rejected promise nobody handles", "Promise.reject(new Error('unh-marker'));"),
         ("a non-error reason", "Promise.reject(1);"),
         ("an undefined reason", "Promise.reject();"),
@@ -315,8 +321,11 @@ fn pending_entry_promises_fixed_message_and_precedence() {
 
 #[test]
 fn stops_inside_jobs_ping_pong_and_tick_cap_across_jobs() {
+    // The stop wins over pending work and over an entry that returned normally: the first stop's code, whatever the queue holds.
     for e in ENTRIES {
         for place in [Place::Microtask, Place::Then, Place::AfterAwait] {
+            // An entry that swallowed a stop in its own frame and returned: no queued job starts. The job here would spin, and a job that started
+            // after the stop would run script and reach the backstop (`exit:97`).
             for stop in STOPS {
                 let got = e.run(&placed(e, place, stop.stmt()), stop.ticks());
                 stop.check(&format!("{} {place:?} {stop:?}", e.name()), &got);
@@ -327,6 +336,7 @@ fn stops_inside_jobs_ping_pong_and_tick_cap_across_jobs() {
         want_err("two jobs feed each other", &e.run(&e.sync("function a() { queueMicrotask(b); } function b() { Promise.resolve().then(a); } a();"), SPIN_TICKS), "cpu-budget");
     }
     want_err("an async loop that awaits forever", &run("async function invoke(i) { for (;;) { await null; } }", SPIN_TICKS, false), "cpu-budget");
+    // The cap counts across jobs, not per job: many short jobs add up to a trip no single job reaches.
     let many = "var n = 0; function f() { if (++n < 200000) { queueMicrotask(f); } } f();";
     want_err("many short jobs", &run(&format!("function invoke(i) {{ {many} return 'ok'; }}"), SPIN_TICKS, false), "cpu-budget");
     want_ok("the same work under the default cap", &run("function invoke(i) { var n = 0; function f() { if (++n < 200) { queueMicrotask(f); } } f(); return 'ok'; }", MAX_INTERRUPT_TICKS, false), "ok");
@@ -334,6 +344,7 @@ fn stops_inside_jobs_ping_pong_and_tick_cap_across_jobs() {
 
 #[test]
 fn swallowed_stops_entry_stops_and_per_job_stop_check() {
+    // A builtin that swallows the stop inside a job hands the job a value; the answer is still the stop's.
     for stop in STOPS {
         let s = stop.stmt();
         let cases = [
@@ -351,9 +362,13 @@ fn swallowed_stops_entry_stops_and_per_job_stop_check() {
             }
         }
     }
+    // A native cell sees only the answer: a job that caught the refusal and went on still ends memory-limit. That no host call follows
+    // the refusal is the claim of the host cells (`js_runner_promise_jobs`), which record every import.
     let caught_refusal = "function invoke(i) { Promise.resolve().then(function () { try { new ArrayBuffer(64 * 1048576); } catch (e) {} obj.setAt('p/q', 'k', 'after-refusal'); }); return 'ok'; }";
     assert_eq!(run(caught_refusal, MAX_INTERRUPT_TICKS, false), HEAP_ANSWER);
     // Twelve queued microtasks each swallow their own spin; per-job stop check stops before the second starts.
+    // Twelve queued microtasks each swallow their own spin. Only the check before each job keeps the second from running script after the
+    // trip: without it the child ends in the runner's backstop (`exit:97`).
     let jobs = "queueMicrotask(function () { __absorb(function () { for (;;) {} }); });".repeat(12);
     for e in ENTRIES {
         want_err(e.name(), &e.run(&e.sync(&jobs), SPIN_TICKS), "cpu-budget");
@@ -427,8 +442,10 @@ fn audit_disposables_and_finalization_registry() {
 
 // ---- FinalizationRegistry cleanup is an ordinary job -----------------------------------------------------------------------------------
 
+/// A target only the cycle collector can free is collected during the call, and its cleanup runs as a job that sees the held value.
 #[test]
 fn finalization_registry_cleanup_and_cyclic_targets() {
+    // A target the script dropped queues its cleanup, which runs as a job under the same stops: the spinning callback trips the cap.
     for e in ENTRIES {
         let freed = format!("var reg = new FinalizationRegistry({SPIN}); var t = {{}}; reg.register(t, 'held'); t = null;");
         want_err(e.name(), &e.run(&e.sync(&freed), SPIN_TICKS), "cpu-budget");
@@ -451,9 +468,11 @@ fn finalization_registry_cleanup_and_cyclic_targets() {
 
 #[test]
 fn top_level_queued_work_runs_before_entry_and_under_stops() {
+    // Work the script's top level queued runs before the entry (a microtask checkpoint), as in any host that evaluates a script.
     let top = "var ready = 'no'; Promise.resolve().then(function () { ready = 'yes'; }); queueMicrotask(function () { ready += '!'; });";
     want_ok("invoke", &run(&format!("{top} function invoke(i) {{ return ready; }}"), MAX_INTERRUPT_TICKS, false), "yes!");
     want_ok("handle", &run(&format!("{top} function handle(i) {{ return {{ body: ready }}; }}"), MAX_INTERRUPT_TICKS, true), "yes!");
+    // A top-level job fails the call like any other: a spin ends cpu-budget, a throw or an unhandled rejection script-error.
     for e in ENTRIES {
         let entry = e.sync("");
         want_err("a spinning top-level microtask", &e.run(&format!("queueMicrotask({SPIN}); {entry}"), SPIN_TICKS), "cpu-budget");
@@ -470,6 +489,7 @@ fn top_level_queued_work_runs_before_entry_and_under_stops() {
 
 // ---- work queued while the answer is read & rejection tracker cost --------------------------------------------------------------
 
+// ---- the rejection tracker's cost --------------------------------------------------------------------------------------------------
 fn handled_in_order(order: &str) {
     let script = format!(
         "function invoke(i) {{ var ps = []; for (var k = 0; k < 20000; k++) ps.push(Promise.reject(k)); \
@@ -482,6 +502,7 @@ fn handled_in_order(order: &str) {
 #[test]
 fn work_queued_during_answer_read_and_rejection_tracker_cost() {
     let err_cases = [
+        // Reading the answer runs script (a `toJSON`, a getter). Whatever it queues runs before the call answers, under the same stops.
         ("invoke toJSON queues a spin", "function invoke(i) { return { toJSON: function () { queueMicrotask(function () { for (;;) {} }); return 'x'; } }; }", false, "cpu-budget"),
         ("invoke toJSON queues a spinning then", "function invoke(i) { return { toJSON: function () { Promise.resolve().then(function () { for (;;) {} }); return 'x'; } }; }", false, "cpu-budget"),
         ("invoke toJSON leaves a rejection unhandled", "function invoke(i) { return { toJSON: function () { Promise.reject(new Error('read-marker')); return 'x'; } }; }", false, "script-error"),
@@ -502,6 +523,7 @@ fn work_queued_during_answer_read_and_rejection_tracker_cost() {
 
     want_ok(
         "invoke",
+        // The bytes read before the second drain are the answer, and what the read queued has run by then.
         &run("function invoke(i) { return { toJSON: function () { queueMicrotask(function () { var n = 0; for (var k = 0; k < 1000; k++) n += k; }); return 'x'; } }; }", MAX_INTERRUPT_TICKS, false),
         "\"x\"",
     );
@@ -510,12 +532,15 @@ fn work_queued_during_answer_read_and_rejection_tracker_cost() {
         &run("function handle(i) { return { get body() { Promise.resolve().then(function () {}); return 'b'; } }; }", MAX_INTERRUPT_TICKS, true),
         "b",
     );
+    // A rejection the read left behind and a job then handled is no failure.
     want_ok(
         "handled before the queue empties",
         &run("function invoke(i) { return { toJSON: function () { var p = Promise.reject(1); queueMicrotask(function () { p.catch(function () {}); }); return 'x'; } }; }", MAX_INTERRUPT_TICKS, false),
         "\"x\"",
     );
 
+    // A read that throws ends the call as a throw does: what it queued before throwing runs no job, so the failure is its own and not the
+    // spin's.
     let spin = "queueMicrotask(function () { for (;;) {} }); throw new Error('read');";
     for (what, script, http) in [
         ("invoke throw cancels read job", format!("function invoke(i) {{ return {{ toJSON: function () {{ {spin} }} }}; }}"), false),
@@ -524,14 +549,19 @@ fn work_queued_during_answer_read_and_rejection_tracker_cost() {
         want_err(what, &run(&script, SPIN_TICKS, http), "script-error");
     }
 
+    // The bytes the read produced are the answer: a job it queued that changes what the read returned does not change them.
     let read = "var n = 'a'; var o = { toJSON: function () { queueMicrotask(function () { n = 'b'; }); return n; } };";
     want_ok("read not repeated invoke", &run(&format!("{read} function invoke(i) {{ return o; }}"), MAX_INTERRUPT_TICKS, false), "\"a\"");
     want_ok("read not repeated handle", &run(&format!("{read} function handle(i) {{ return {{ body: o }}; }}"), MAX_INTERRUPT_TICKS, true), "\"a\"");
 
     let freed = format!("var reg = new FinalizationRegistry({SPIN}); var t = {{}}; reg.register(t, 'held'); t = null;");
+    // A cleanup the collector queued during the read is a job like any other.
     want_err("cleanup during read invoke", &run(&format!("function invoke(i) {{ return {{ toJSON: function () {{ {freed} return 'x'; }} }}; }}"), SPIN_TICKS, false), "cpu-budget");
     want_err("cleanup during read handle", &run(&format!("function handle(i) {{ return {{ get body() {{ {freed} return 'b'; }} }}; }}"), SPIN_TICKS, true), "cpu-budget");
 
+    // Handling twenty thousand unhandled rejections, oldest first or newest first, compares keys a few times per rejection at most: a
+    // handled rejection is taken off the tracker's list by its key, so a script cannot make the runner's own bookkeeping quadratic.
+    // A scan from either end would compare about n squared over two.
     const N: u64 = 20000;
     let oldest_first = "var h = function () {}; for (var k = 0; k < ps.length; k++) ps[k].catch(h);";
     let newest_first = "var h = function () {}; for (var k = ps.length - 1; k >= 0; k--) ps[k].catch(h);";

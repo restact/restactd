@@ -12,8 +12,9 @@
 //! Negative control: the label set of the D5 viewed instruments is unchanged
 //! by the aggregation (same allowlist, same overflow behaviour).
 //!
-//! Run: `cargo test -p restactd --features otel --test adr0100_followup_histograms`.
+//! Run: `cargo test -p restactd --features otel --test adr0100_otel -- adr0100_followup_histograms::`.
 
+#![cfg(feature = "otel")]
 use restactd::telemetry::metrics_probe::{Kind, MetricsProbe, Point};
 
 const HTTP: &[f64] = &[0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0];
@@ -82,6 +83,8 @@ fn viewed_instruments_keep_their_label_allowlist() {
 
 #[test]
 fn adr0100_followup_histograms_batch_01() {
-    every_histogram_has_its_unit_boundaries_and_the_exact_expected_bucket();
-    viewed_instruments_keep_their_label_allowlist();
+    batch!(
+        every_histogram_has_its_unit_boundaries_and_the_exact_expected_bucket,
+        viewed_instruments_keep_their_label_allowlist,
+    );
 }

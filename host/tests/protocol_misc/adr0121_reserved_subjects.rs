@@ -14,7 +14,7 @@
 //! log/boot-line formatters are left to the implementer's own unit tests (they need
 //! symbols this file cannot name yet); the observable halves are pinned here.
 //!
-//! Run with `umask 022 && cargo test -p restactd --test adr0121_reserved_subjects`.
+//! Run with `umask 022 && cargo test -p restactd --test protocol_misc -- adr0121_reserved_subjects::`.
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -520,21 +520,27 @@ fn rxs_oidc_external_rules() {
 
 #[test]
 fn adr0121_reserved_subjects_batch_01() {
-    rxs_trusted_header_external_rules_and_hs256_exemption();
-    rxs_hs256_refuses_a_control_character_subject();
-    rxs_external_subject_allow_relaxes_only_colon_and_whitespace();
+    batch!(
+        rxs_trusted_header_external_rules_and_hs256_exemption,
+        rxs_hs256_refuses_a_control_character_subject,
+        rxs_external_subject_allow_relaxes_only_colon_and_whitespace,
+    );
 }
 
 #[test]
 fn adr0121_reserved_subjects_batch_02() {
-    rxs_defaults_refuse_colon_and_whitespace_but_reserve_no_prefix();
-    rxs_mcp_facet_refuses_a_reserved_header_subject();
-    rxs_logs_name_the_rule_class_and_never_the_subject();
+    batch!(
+        rxs_defaults_refuse_colon_and_whitespace_but_reserve_no_prefix,
+        rxs_mcp_facet_refuses_a_reserved_header_subject,
+        rxs_logs_name_the_rule_class_and_never_the_subject,
+    );
 }
 
 #[test]
 fn adr0121_reserved_subjects_batch_03() {
-    rxs_bad_reservation_config_is_a_boot_error();
-    rxs_blank_reservation_config_boots();
-    rxs_oidc_external_rules();
+    batch!(
+        rxs_bad_reservation_config_is_a_boot_error,
+        rxs_blank_reservation_config_boots,
+        rxs_oidc_external_rules,
+    );
 }

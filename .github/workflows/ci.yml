@@ -814,9 +814,13 @@ jobs:
       # runs the whole suite without the feature. This step keeps the DB-free tests that exist only
       # under the feature: pg::store::tests (11), pg::tests (4), events::tests::publish_local_fans_out_*
       # spans_tests::export_filter_admits_the_cluster_2_store_pg_target and
-      # the two database_url_bogus tests in host/tests/adr0100_b6_c6_lib_boot.rs.
+      # the two database_url_bogus tests (one batch test) in host/tests/adr0100_b6/adr0100_b6_c6_lib_boot.rs.
+      # Two commands, not one: a filter applies to every selected target, and `pg::` would also match
+      # the host-booting adr0100_b6_c2_store_pg batches of the b6 binary.
       - name: DB-free unit tests that exist only under --features postgres
-        run: 'cargo test -p restactd --features postgres --lib --test adr0100_b6 -- pg:: publish_local_fans_out export_filter_admits_the_cluster_2_store_pg_target database_url_bogus'
+        run: |
+          cargo test -p restactd --features postgres --lib -- pg:: publish_local_fans_out export_filter_admits_the_cluster_2_store_pg_target
+          cargo test -p restactd --features postgres --test adr0100_b6 -- database_url_bogus
       # ADR-0109 U1: the grants tests (host/src/tests/grants_tests.rs) add a PostgreSQL leg when the
       # feature is on AND a database is named; without the URL that leg prints SKIP and passes,
       # leaving the PG store of record untested. REQUIRE_PG turns a missing URL into a failure.
@@ -850,7 +854,8 @@ jobs:
         # `pg_sf_` is the store-read-fault tests (restactd#1082): a FaultStore over PgStore, so the deploy gate and the bound snapshot answer 503, not absent.
         # `pg::shared::tests::pg_` is the shared operations and idempotency tables, e.g. a cancelled op's error shape (restactd#1025).
         # `pg_vcr_` is the two-node create-only / policy-write cells (restactd#204): each node re-reads the route under the cluster verb lock.
-        # `the_store_lists_routes` is `Store::deployment_routes` (prefix + verb route listing) on each store (restactd#1167).
+        # `visibility_tests`, `delegation_edge_tests` and `delegation_advert_tests` are the whole modules that hold the delegated-token cells with a PostgreSQL leg; tests are batched per module, so the names no longer carry `grants`.
+        # `Store::deployment_routes` (prefix + verb route listing, restactd#1167) on each store runs in the provenance step below, under `ancestry_guard_tests`.
         # `put_create` is the 201-on-create / 204-on-replace status of every data-plane PUT on each store.
         # `pg::webhook_replay_tests` is the webhook replay guard on PostgreSQL; each test makes its own scratch database.
         # `pg::blob_gc_tests` is the orphaned-blob reclaim on PostgreSQL (restactd#722); without the URL it SKIPs.
@@ -863,7 +868,7 @@ jobs:
         # `pg_rt_` is a keyed idempotency claim waiting on a row lock and a `respond-async` operation create waiting on its owner's advisory lock, while one runtime worker serves unrelated requests.
         # `storage_quota_tests` runs its PostgreSQL legs (each owner is unique, so a rerun sees an empty tally).
         # `wasm_exec::data::tests` runs the order-by placement cells on PostgreSQL too (each makes its own scratch database), static-column guard included.
-        run: cargo test -p restactd --features postgres --lib -- grants pg_a_ pg_an_ control_pg_ pg_lp_ pg_oc_ pg_ob_ storage_quota_tests pg_sf_ http_tests::hook_ link_at_deploy object_count_tests pg::events::tests::pg_ gap_669 nul_863_ nul_937_ pg::shared::tests::pg_ put_create wasm_exec::data::tests pg_vcr_ the_store_lists_routes pg::blob_gc_tests pg::webhook_replay_tests pg::test_support::tests process_exec::tests::pg_ claim_race_tests store_children_ shape_cost_ pg_reg_cap_ pg_rt_ pg_fr_
+        run: cargo test -p restactd --features postgres --lib -- grants pg_a_ pg_an_ control_pg_ pg_lp_ pg_oc_ pg_ob_ storage_quota_tests pg_sf_ http_tests::hook_ link_at_deploy object_count_tests pg::events::tests::pg_ gap_669 nul_863_ nul_937_ pg::shared::tests::pg_ put_create wasm_exec::data::tests pg_vcr_ visibility_tests delegation_edge_tests delegation_advert_tests pg::blob_gc_tests pg::webhook_replay_tests pg::test_support::tests process_exec::tests::pg_ claim_race_tests store_children_ shape_cost_ pg_reg_cap_ pg_rt_ pg_fr_
       # The webhook durable-store rule on PostgreSQL: a host with the URL and the webhook switch on boots.
       - name: Webhook verification boots on PostgreSQL
         env:

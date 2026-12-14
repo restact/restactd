@@ -243,37 +243,43 @@ fn a_clock_trap_after_a_stack_overflow_ends_the_instance_at_once() {
 
 #[test]
 fn js_runner_clock_trap_batch_01() {
-    trap_in_a_sort_comparator();
-    trap_in_a_getter();
-    trap_in_a_valueof();
-    trap_in_a_tostring_conversion();
-    trap_in_a_proxy_trap();
-    trap_in_to_json();
-    trap_in_a_json_reviver();
-    trap_in_a_replace_function();
+    batch!(
+        trap_in_a_sort_comparator,
+        trap_in_a_getter,
+        trap_in_a_valueof,
+        trap_in_a_tostring_conversion,
+        trap_in_a_proxy_trap,
+        trap_in_to_json,
+        trap_in_a_json_reviver,
+        trap_in_a_replace_function,
+    );
 }
 
 #[test]
 fn js_runner_clock_trap_batch_02() {
-    trap_in_an_array_from_map_function();
-    trap_in_an_iterator_next();
-    trap_in_a_promise_executor();
-    trap_in_a_class_static_block();
-    trap_in_prepare_stack_trace_is_not_catchable();
-    trap_in_prepare_stack_trace_from_a_catch_block();
-    trap_in_prepare_stack_trace_when_the_error_leaves_invoke();
-    trap_in_prepare_stack_trace_from_a_rejected_promise();
+    batch!(
+        trap_in_an_array_from_map_function,
+        trap_in_an_iterator_next,
+        trap_in_a_promise_executor,
+        trap_in_a_class_static_block,
+        trap_in_prepare_stack_trace_is_not_catchable,
+        trap_in_prepare_stack_trace_from_a_catch_block,
+        trap_in_prepare_stack_trace_when_the_error_leaves_invoke,
+        trap_in_prepare_stack_trace_from_a_rejected_promise,
+    );
 }
 
 #[test]
 fn js_runner_clock_trap_batch_03() {
-    trap_in_a_stack_trace_limit_valueof();
-    trap_in_prepare_stack_trace_during_a_finally();
-    trap_in_top_level_code();
-    a_clock_trap_at_the_tripping_poll_ends_the_instance();
-    a_tripped_call_runs_no_script_after_the_trip();
-    a_stack_overflow_in_a_finally_still_ends_the_call();
-    a_clock_trap_after_a_heap_refusal_ends_the_instance_at_once();
-    a_clock_trap_after_a_stack_overflow_ends_the_instance_at_once();
+    batch!(
+        trap_in_a_stack_trace_limit_valueof,
+        trap_in_prepare_stack_trace_during_a_finally,
+        trap_in_top_level_code,
+        a_clock_trap_at_the_tripping_poll_ends_the_instance,
+        a_tripped_call_runs_no_script_after_the_trip,
+        a_stack_overflow_in_a_finally_still_ends_the_call,
+        a_clock_trap_after_a_heap_refusal_ends_the_instance_at_once,
+        a_clock_trap_after_a_stack_overflow_ends_the_instance_at_once,
+    );
 }
 

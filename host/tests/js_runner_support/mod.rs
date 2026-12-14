@@ -117,6 +117,20 @@ pub fn runner_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm")
 }
 
+/// Removes cache entries of any other runner build or engine fingerprint, and temp files a crashed
+/// writer left, so the directory holds one entry however often the runner changes.
+fn prune_stale(dir: &std::path::Path, keep: &std::path::Path) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = e.path();
+        let stale_tmp = path.extension().is_some_and(|x| x == "tmp")
+            && e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > std::time::Duration::from_secs(600));
+        let other_entry = path.extension().is_some_and(|x| x == "cwasm") && path != keep;
+        if stale_tmp || other_entry {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
 pub struct Shared {
     pub engine: Engine,
     pub component: Component,
@@ -157,7 +171,10 @@ pub fn shared() -> Option<&'static Shared> {
         // deserializes instead of cold-compiling QuickJS single-threaded.
         let key = restact_cwasm::CacheKey::from_bytes(&[0x52; 32]).unwrap();
         let fp = restact_cwasm::Fingerprint::of(&engine);
-        let cache_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/test-compile-cache/js-runner-support");
+        // A relative CARGO_TARGET_DIR is relative to where cargo ran, the workspace root; tests run from host/.
+        let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+        let target_dir = std::env::var_os("CARGO_TARGET_DIR").map(|d| workspace.join(d)).unwrap_or_else(|| workspace.join("target"));
+        let cache_dir = target_dir.join("test-compile-cache/js-runner-support");
         let cache_path = cache_dir.join(format!("{}-{sha256}.cwasm", fp.prefix()));
         let component = std::fs::read(&cache_path)
             .ok()
@@ -166,6 +183,7 @@ pub fn shared() -> Option<&'static Shared> {
             .unwrap_or_else(|| {
                 let c = Component::new(&engine, &wasm).unwrap();
                 if std::fs::create_dir_all(&cache_dir).is_ok() {
+                    prune_stale(&cache_dir, &cache_path);
                     if let Ok(sealed) = restact_cwasm::seal(&key, &fp, &digest, &c, |_| Ok::<Vec<u8>, &str>(Vec::new())) {
                         let tmp = cache_dir.join(format!(".{}-{sha256}.{}.tmp", fp.prefix(), std::process::id()));
                         if std::fs::write(&tmp, sealed).is_ok() {

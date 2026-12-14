@@ -15,8 +15,9 @@
 //!   stub. Control: the same endpoints without the query/fragment boot.
 //!
 //! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restactd --features otel
-//! --test adr0100_c7a_boot_line_and_query`.
+//! --test adr0100_otel -- adr0100_c7a_boot_line_and_query::`.
 
+#![cfg(feature = "otel")]
 use crate::c7a_host;
 use crate::otlp_stub;
 
@@ -139,8 +140,10 @@ fn c7a_m2_control_same_endpoints_without_query_boot() {
 
 #[test]
 fn adr0100_c7a_boot_line_and_query_batch_01() {
-    c7a_i1_exporting_host_prints_exactly_the_otlp_boot_line_once();
-    c7a_i1_boot_line_endpoint_goes_through_redact_url();
-    c7a_m2_endpoint_query_or_fragment_is_refused_without_echo();
-    c7a_m2_control_same_endpoints_without_query_boot();
+    batch!(
+        c7a_i1_exporting_host_prints_exactly_the_otlp_boot_line_once,
+        c7a_i1_boot_line_endpoint_goes_through_redact_url,
+        c7a_m2_endpoint_query_or_fragment_is_refused_without_echo,
+        c7a_m2_control_same_endpoints_without_query_boot,
+    );
 }

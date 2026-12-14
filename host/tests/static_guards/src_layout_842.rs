@@ -93,16 +93,35 @@ fn every_file_of_the_support_crates_is_declared_by_a_mod() {
     assert!(problems.is_empty(), "declare each file in its parent module, or delete it:\n{}", problems.join("\n"));
 }
 
+/// A `.rs` file in a dir-module test crate that its `main.rs` never declares compiles into nothing, so the
+/// cases it holds stop running without a failure. Every integration-test dir of the workspace's
+/// host, conformance, sdk and example-harness crates is scanned from its test roots.
+fn every_test_file_is_declared_by_a_mod() {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut dirs = vec![manifest.join("tests"), manifest.join("../conformance/tests"), manifest.join("../sdk/rust/tests")];
+    let examples = manifest.join("../examples");
+    dirs.extend(std::fs::read_dir(&examples).expect("read examples/").filter_map(Result::ok).map(|e| e.path().join("harness/tests")).filter(|p| p.is_dir()));
+    assert!(dirs.iter().all(|d| d.is_dir()) && dirs.len() >= 4, "expected the host, conformance and sdk test dirs and a harness: {dirs:?}");
+    let problems: Vec<String> = dirs
+        .iter()
+        .flat_map(|d| mod_tree::orphans(d, &mod_tree::integration_roots(d)).into_iter().map(move |p| format!("{}: {p}", d.display())))
+        .collect();
+    assert!(problems.is_empty(), "declare each file in its test crate's main.rs, or delete it:\n{}", problems.join("\n"));
+}
+
 fn the_orphan_scan_flags_what_it_should() {
     mod_tree::self_check().expect("fixture io");
 }
 
 #[test]
 fn src_layout_842_batch_01() {
-    no_tests_file_sits_directly_under_src();
-    lib_rs_declares_exactly_one_cfg_test_mod();
-    the_guard_sees_every_shape_of_test_gate();
-    every_src_file_is_declared_by_a_mod();
-    every_file_of_the_support_crates_is_declared_by_a_mod();
-    the_orphan_scan_flags_what_it_should();
+    batch!(
+        no_tests_file_sits_directly_under_src,
+        lib_rs_declares_exactly_one_cfg_test_mod,
+        the_guard_sees_every_shape_of_test_gate,
+        every_src_file_is_declared_by_a_mod,
+        every_file_of_the_support_crates_is_declared_by_a_mod,
+        every_test_file_is_declared_by_a_mod,
+        the_orphan_scan_flags_what_it_should,
+    );
 }

@@ -1,5 +1,13 @@
 //! The conformance runner judges a server only on draft-normative behaviour. These tests run the
-//! real `restact-conformance` binary against stub servers and pin the runner contract.
+//! real `restact-conformance` binary against a stub server and pin how the runner reports:
+//!
+//! * restact#362: an empty `verbs[]` is a compliant discovery document (CORE/DISC-03 passes);
+//!   the check still fails a document with no `verbs` array or a malformed entry.
+//! * restact#241: an unset or unreadable wasm fixture skips the checks that need it (exit is not 2)
+//!   and the rest of the suite still runs.
+//! * restact#240: the conditional verb-description check (OPT/VERB-DESCRIPTION) passes on a server
+//!   that echoes the description verbatim and keeps it across `PUT :code`, skips on a server that
+//!   omits the key, and fails on each mangling (mutation-checked).
 
 use crate::stub::{self, dummy_fixture, run_conformance, run_conformance_args, run_conformance_raw, serve, Reply, Req};
 use serde_json::{json, Value};
@@ -21,15 +29,11 @@ fn bare_server(doc: Value) -> stub::Stub {
     serve(move |req: &Req| {
         if req.path() == "/.well-known/restact" {
             Reply::json(200, doc.clone())
-        } else if req.path().split('/').any(|seg| matches!(stub::percent_decode(seg).split(':').next(), Some(".") | Some(".."))) {
-            Reply {
-                status: 400,
-                content_type: "application/problem+json",
-                body: json!({"title": "bad request", "restact_code": "invalid-input"}).to_string(),
-                location: None,
-                headers: Vec::new(),
-            }
-        } else if req.path().starts_with("/v1/") && stub::percent_decode(req.path()).contains('\u{FFFD}') {
+        // A dot segment, or a path that is not UTF-8 once decoded, is a client error with a problem body.
+        } else if req.path().split('/').any(|seg| matches!(stub::percent_decode(seg).split(':').next(), Some(".") | Some("..")))
+            || (req.path().starts_with("/v1/") && stub::percent_decode(req.path()).contains('\u{FFFD}'))
+        {
+            // A path that is not UTF-8 once decoded is a client error with a problem body.
             Reply {
                 status: 400,
                 content_type: "application/problem+json",
@@ -53,6 +57,7 @@ fn bare_server(doc: Value) -> stub::Stub {
     })
 }
 
+/// Every fixture env set to a throwaway file, so an unrelated fixture exit cannot hide the verdict.
 fn with_all_fixtures(dir: &std::path::Path) -> Vec<(&'static str, String)> {
     vec![
         ("RESTACT_FIX_DEMO", dummy_fixture(dir, "demo.wasm")),
@@ -94,6 +99,8 @@ fn disc_03_discovery_verbs_array_contract() {
 
 // ---- restact#241: missing/unreadable fixtures ---------------------------------------------------
 
+/// With the wasm fixtures unavailable, a check that needs the `conf:*` verbs setup would have
+/// deployed SKIPs; none FAILs.
 fn assert_no_fail(rep: &stub::Report) {
     let failed: Vec<String> = rep.verdicts.iter().filter(|(_, (t, _))| t == "FAIL").map(|(id, _)| id.clone()).collect();
     assert!(failed.is_empty(), "checks that cannot run without the fixtures must SKIP, not FAIL: {failed:?}\n{}", rep.dump());
@@ -103,11 +110,12 @@ fn assert_no_fail(rep: &stub::Report) {
 fn missing_and_unreadable_fixtures_skip_without_blocking_other_checks() {
     // Unset fixtures skip dependent checks without exiting 2, while fixture-free checks pass.
     let srv = bare_server(discovery_doc(json!([])));
+    // No fixture env at all, and setup NOT disabled: a server without the wasm tier.
     let rep = run_conformance(&srv.base, &[]);
     assert_ne!(rep.code, Some(2), "a missing fixture must not abort the run: {}", rep.dump());
-    assert_eq!(rep.tag("CORE/METH-05"), "SKIP", "{}", rep.dump());
-    assert!(rep.detail("CORE/METH-05").contains("RESTACT_FIX_DEMO"), "{}", rep.dump());
-    assert_eq!(rep.tag("CORE/DISC-01"), "PASS", "{}", rep.dump());
+    assert_eq!(rep.tag("CORE/METH-05"), "SKIP", "a check that needs the demo fixture reports SKIP: {}", rep.dump());
+    assert!(rep.detail("CORE/METH-05").contains("RESTACT_FIX_DEMO"), "the skip names the missing fixture variable: {}", rep.dump());
+    assert_eq!(rep.tag("CORE/DISC-01"), "PASS", "the rest of the suite still runs: {}", rep.dump());
     assert_no_fail(&rep);
     for id in ["CORE/ADDR-01", "CORE/ADDR-02", "CORE/ADDR-03", "CORE/ADDR-04", "CORE/ADDR-05", "CORE/ERR-01"] {
         assert_eq!(rep.tag(id), "PASS", "{id} needs no fixture and must still run: {}", rep.dump());
@@ -125,6 +133,9 @@ fn missing_and_unreadable_fixtures_skip_without_blocking_other_checks() {
     assert_no_fail(&rep);
 
     // Self-deploying check still runs when DEMO is set and setup is skipped (WC unset).
+    // ---- restact#362 ----------------------------------------------------------------------------
+    // DEMO set, WC unset: setup is skipped, but a check that deploys its own `conf:*` verb from the
+    // DEMO fixture still runs (it is not blocked behind the skipped setup).
     let dir = tempfile::tempdir().unwrap();
     let mut doc = discovery_doc(json!([]));
     doc["service"]["features"] = json!(["verb-private-default"]);
@@ -147,17 +158,27 @@ fn missing_and_unreadable_fixtures_skip_without_blocking_other_checks() {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Mode {
+    // Echoes the description byte for byte and keeps it across PUT :code.
     Faithful,
+    /// Never emits the key (a server that declines descriptions).
     Omits,
+    /// HTML-escapes angle brackets.
     EscapesMarkup,
+    /// Folds a literal `+` to a space.
     FoldsPlus,
+    /// Normalizes the embedded newline away.
     FlattensNewline,
+    /// Drops every non-ASCII character.
     DropsMultibyte,
+    // Faithful at deploy, but a code-only PUT drops it.
     LosesItOnCodePut,
 }
 
+/// Deployed verbs: route and optional description.
 type Verbs = Vec<(String, Option<String>)>;
 
+/// A stub that remembers deployed verbs and reports them (with the description handled per `mode`)
+/// in discovery.
 fn description_server(mode: Mode) -> stub::Stub {
     let verbs: Arc<Mutex<Verbs>> = Arc::new(Mutex::new(Vec::new()));
     serve(move |req: &Req| {
@@ -229,8 +250,11 @@ fn verb_description_check_matrix() {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum SchemaMode {
     Faithful,
+    /// Clearing leaves `"inputSchema": null` behind.
     NullAfterClear,
+    /// Clearing leaves `"inputSchema": {}` behind.
     EmptyAfterClear,
+    // A code-only PUT drops the declaration.
     LosesItOnCodePut,
 }
 
@@ -333,8 +357,10 @@ fn verb_schemas_check_matrix() {
     }
 }
 
-// ---- T7: fixtures next to the binary ------------------------------------------------------------
+// ---- T7: fixtures next to the binary (release.md 4.2, 16.9) -----------------------------------
 
+/// Run a COPY of the runner placed at `<root>/bin/restact-conformance`, so `<exe>/../share/...` is
+/// under the test's control. Fixtures are the four env vars removed by `run_conformance`'s baseline.
 fn run_installed(base: &str, root: &std::path::Path, env: &[(&str, &str)]) -> stub::Report {
     let bin = root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -348,6 +374,7 @@ fn run_installed(base: &str, root: &std::path::Path, env: &[(&str, &str)]) -> st
     for (k, v) in env {
         cmd.env(k, v);
     }
+    // A parallel test's fork can briefly hold the just-copied file open for writing (ETXTBSY): retry.
     let mut out = cmd.output();
     for _ in 0..50 {
         if !matches!(&out, Err(e) if e.raw_os_error() == Some(26)) {
@@ -398,11 +425,14 @@ fn t7_installed_fixtures_discovery_override_and_fallback() {
     }
 }
 
+/// The write-scope cells find their three probes beside the binary with no variable set, so a release tarball runs them.
+/// Each variable is looked up under its own installed file name; none may report "fixture path env ... is not set".
 #[test]
 fn t7_the_write_scope_probes_are_found_beside_the_binary_when_the_env_is_unset() {
     let root = tempfile::tempdir().unwrap();
     let d = root.path().join("share/restact-conformance/fixtures");
     std::fs::create_dir_all(&d).unwrap();
+    // Distinct contents, so the deploy a cell sends shows which installed file its variable resolved to.
     for f in ["obj_probe_wscope_sdk.wasm", "obj_probe_sdk.wasm", "bytes_sdk.wasm"] {
         std::fs::write(d.join(f), format!("\0asm-{f}")).unwrap();
     }
@@ -410,7 +440,9 @@ fn t7_the_write_scope_probes_are_found_beside_the_binary_when_the_env_is_unset()
     let deploys: Deploys = Arc::new(Mutex::new(Vec::new()));
     let seen = deploys.clone();
     let mut doc = discovery_doc(json!([]));
+    // The publish cell is gated on eventing as well, so a host that advertises only write scope never reaches its deploy.
     doc["service"]["features"] = json!(["invocation-write-scope", "event-subscriptions"]);
+    // Accepts every module deploy and every policy write, like a host that stores the verb.
     let srv = serve(move |req: &Req| match (req.method.as_str(), req.path()) {
         (_, "/.well-known/restact") => Reply::json(200, doc.clone()),
         ("POST", "/v1/modules") => {
@@ -432,6 +464,7 @@ fn t7_the_write_scope_probes_are_found_beside_the_binary_when_the_env_is_unset()
         .env("RESTACT_TOKEN_BOB", "b")
         .env("RESTACT_CONFORMANCE_ONLY", "OPT/WSCOPE")
         .current_dir(root.path());
+    // A parallel test's fork can briefly hold the just-copied file open for writing (ETXTBSY): retry.
     let mut out = cmd.output();
     for _ in 0..50 {
         if !matches!(&out, Err(e) if e.raw_os_error() == Some(26)) {
@@ -451,8 +484,21 @@ fn t7_the_write_scope_probes_are_found_beside_the_binary_when_the_env_is_unset()
     }
 }
 
-// ---- restact#879: timing opt-in and line format -------------------------------------------------
+// ---- restact#879: per-check elapsed time and a slowest-10 footer, opt in -----------------------
+//
+// The default report is parsed by other tools, so it must not change. `RESTACT_CONFORMANCE_TIMING=1`
+// is the opt-in:
+//
+// * every check line gets ` [<N> ms]` appended at the very end (after any `— reason` / `(reason)`);
+// * after the `N passed, ...` summary line, a blank line then `slowest 10 checks:` then up to ten
+//   rows `{N:>6} ms  {id}`, slowest first (ties by the order the checks ran).
+//
 
+//
+//
+//
+// Exit code and the summary line are identical either way.
+/// Fast everywhere except the one path `CORE/ADDR-01` alone posts to.
 fn slow_addr_server() -> stub::Stub {
     let doc = discovery_doc(json!([]));
     serve(move |req: &Req| {
@@ -482,6 +528,7 @@ fn summary_line(rep: &stub::Report) -> &str {
     rep.stdout.lines().find(|l| l.contains(" passed, ") && l.ends_with(" skipped")).unwrap_or("")
 }
 
+/// `Some(n)` when the line ends with ` [<n> ms]`.
 fn trailing_ms(line: &str) -> Option<u64> {
     let inner = line.strip_suffix(" ms]")?;
     let (_, n) = inner.rsplit_once(" [")?;
@@ -502,11 +549,14 @@ fn timing_default_format_opt_in_elapsed_footer_and_summary_invariance() {
     assert!(!plain.stdout.contains(" ms]") && !plain.stdout.to_lowercase().contains("slowest"), "{}", plain.dump());
     assert!(!plain.stderr.to_lowercase().contains("slowest"), "{}", plain.dump());
     let pl = verdict_lines(&plain);
+    // PASS: tag, id padded to 13, draft padded to 22, nothing after.
     let pass = pl.iter().find(|l| l.starts_with("  PASS CORE/ADDR-01")).copied().unwrap_or("MISSING");
     assert_eq!(pass, format!("  PASS {:<13} {:<22}", "CORE/ADDR-01", "core §Addressing"), "{}", plain.dump());
+    // FAIL: ` — <reason>` after the padded draft (the stub has no verbs array to match here).
     let fail = pl.iter().find(|l| l.starts_with("  FAIL ")).copied().expect("the stub fails at least one check");
     let (head, reason) = fail.split_once(" — ").expect("a FAIL line carries ` — reason`");
     assert!(head.len() >= "  FAIL ".len() + 13 + 1 + 22 && !reason.is_empty(), "{fail:?}");
+    // SKIP: ` (<reason>)` after the padded draft.
     let skip = pl.iter().find(|l| l.starts_with("  SKIP AUTHZ/CASCADE-FAILCLOSED")).copied().unwrap_or("MISSING");
     assert_eq!(
         skip,
@@ -514,6 +564,7 @@ fn timing_default_format_opt_in_elapsed_footer_and_summary_invariance() {
         "{}",
         plain.dump()
     );
+    // The summary is the exact shape consumers see.
     let sum = summary_line(&plain);
     let shape = ["passed", "failed", "warned", "skipped"];
     let words: Vec<&str> = sum.split(", ").collect();
@@ -558,10 +609,16 @@ fn timing_default_format_opt_in_elapsed_footer_and_summary_invariance() {
     assert_eq!(sum, summary_line(&timed));
 }
 
-// ---- RD2: `--profile core` & labels -------------------------------------------------------------
+// ---- RD2: `--profile core` & labels (restactd#811, Refs restact#40) --------------------------
 
 #[test]
 fn profile_core_default_labels_missing_token_and_unknown_profile() {
+    // Without the flag every check runs, each gated on discovery as before: the extension checks
+    // are listed (as SKIP, their token not advertised). This anchors the profile test below: the
+    // ids it expects to be absent are present here, so the profile test cannot pass vacuously.
+    // #811: the core requires `query-input`. A server whose discovery omits it fails the core profile
+    // (the token is reported missing and its checks run instead of skipping); the default run still
+    // skips those checks and reports no token failure.
     let dir = tempfile::tempdir().unwrap();
     let srv = bare_server(discovery_doc(json!([])));
     let fixtures = with_all_fixtures(dir.path());
@@ -577,6 +634,7 @@ fn profile_core_default_labels_missing_token_and_unknown_profile() {
     assert!(line("CORE/DISC-03").contains(" core §Discovery"), "{}", default.dump());
     assert!(line("OPT/OBJLIST-01").contains(" objects §Object collection listing"), "{}", default.dump());
     assert!(line("OPT/EVENT-PUBLISH").contains(" events §"), "{}", default.dump());
+    // The `?input=` checks are core rules, so they run whatever the server advertises.
     assert_ne!(default.tag("CORE/QINPUT-01"), "SKIP", "the ?input= checks are not gated: {}", default.dump());
     assert_eq!(default.tag("CORE-TOKEN/query-input"), "MISSING", "{}", default.dump());
     assert!(!default.stdout.lines().any(|l| l.contains("FAIL") && l.contains("query-input")), "{}", default.dump());
@@ -585,10 +643,12 @@ fn profile_core_default_labels_missing_token_and_unknown_profile() {
     let core = run_conformance_args(&srv.base, &env, &["--profile", "core"]);
     assert_eq!(core.tag("CORE/DISC-03"), "PASS", "{}", core.dump());
     assert!(core.verdicts.len() >= 10, "{}", core.dump());
+    // The intercept fired: the same ids are listed by the default run (see above).
     for id in ["OPT/EVENT-PUBLISH", "OPT/OBJLIST-01"] {
         assert!(!core.verdicts.contains_key(id), "{id} must not be listed under --profile core: {}", core.dump());
     }
     for l in core.stdout.lines().filter(|l| matches!(l.split_whitespace().next(), Some("PASS" | "FAIL" | "SKIP" | "WARN"))) {
+        // Every printed label names the core as the defining document.
         assert!(l.contains(" core §"), "a result line outside the core: {l}");
     }
     assert_eq!(core.tag("CORE-TOKEN/query-input"), "FAIL", "{}", core.dump());
@@ -596,6 +656,8 @@ fn profile_core_default_labels_missing_token_and_unknown_profile() {
     assert_eq!(core.code, Some(1), "{}", core.dump());
 
     // Unknown profile exits 2 before contacting the server.
+    // A dead base URL: if the runner tried discovery first it would still exit 2, but its stderr
+    // would say it could not reach the server, not that the profile is unknown.
     let bad = run_conformance_args("http://127.0.0.1:1", &[], &["--profile", "nonsense"]);
     assert_eq!(bad.code, Some(2), "{}", bad.dump());
     assert!(bad.stderr.contains("nonsense"), "{}", bad.stderr);
@@ -604,6 +666,9 @@ fn profile_core_default_labels_missing_token_and_unknown_profile() {
 
 // ---- base URL with a path prefix ----------------------------------------------------------------
 
+/// A server mounted under `/restact` that writes its references with the prefix. The runner must
+/// join the paths it writes to the base once, and follow `Location` and `service.openapi` as
+/// references, so no request leaves the prefix or doubles it.
 #[test]
 fn a_prefixed_base_is_requested_under_the_prefix_once_by_the_async_and_openapi_checks() {
     let seen = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -653,6 +718,9 @@ fn a_prefixed_base_is_requested_under_the_prefix_once_by_the_async_and_openapi_c
 
 #[test]
 fn output_formatting_no_colour_on_pipe_and_json_matches_text() {
+    // Text output to a pipe carries no ANSI escapes, so a harness can read the table as written.
+    // `--format json` prints one JSON object per check and nothing else on stdout; each object agrees
+    // with the text run's verdict, and the exit code is the same.
     let dir = tempfile::tempdir().unwrap();
     let srv = bare_server(discovery_doc(json!([])));
     let env = with_all_fixtures(dir.path());
@@ -663,6 +731,7 @@ fn output_formatting_no_colour_on_pipe_and_json_matches_text() {
     assert!(!raw_stdout.contains('\u{1b}'), "stdout is a pipe, so no colour escapes: {raw_stdout:?}");
     let text = stub::report_from(raw);
 
+    // Timing is on so a footer leaking into the JSON stream would fail the parse below.
     let mut json_env = as_env(&env);
     json_env.push(("RESTACT_CONFORMANCE_TIMING", "1"));
     let out = run_conformance_raw(&srv.base, &json_env, &["--format", "json"]);
@@ -673,6 +742,7 @@ fn output_formatting_no_colour_on_pipe_and_json_matches_text() {
         let id = v["id"].as_str().unwrap_or_else(|| panic!("no string id: {line}")).to_string();
         let result = v["result"].as_str().unwrap_or_else(|| panic!("no string result: {line}")).to_string();
         assert!(["PASS", "FAIL", "WARN", "SKIP"].contains(&result.as_str()), "{line}");
+        // The detail is the bare reason: the table line ends ` — <reason>` or ` (<reason>)` around it.
         let table = text.detail(&id);
         match v["detail"].as_str() {
             None => assert!(result == "PASS" && v["detail"].is_null(), "only a PASS has no detail: {line}"),
@@ -694,6 +764,9 @@ fn output_formatting_no_colour_on_pipe_and_json_matches_text() {
 
 // ---- OPT/JS-COMPOSE-DENY & OPT/PY-COMPOSE-DENY --------------------------------------------------
 
+/// A stub that runs JavaScript and Python and, when `composition` is off, grants a script no `compose`: the
+/// call answers `501`, as the draft's capability rules allow. With it on, the undeclared call is
+/// the `403` `not-declared` the check wants.
 fn script_compose_server(composition: bool) -> stub::Stub {
     let mut features = vec!["source-languages"];
     if composition {
@@ -739,6 +812,8 @@ fn seen_dump(seen: &Seen) -> String {
     seen.lock().unwrap().join("\n")
 }
 
+/// The checks under test authenticate as alice and bob. `only` is a prefix filter, so a run also
+/// includes sibling checks whose ids extend it (`-PY`, `-NO-MINT`).
 fn compose_run(srv: &stub::Stub, only: &str) -> stub::Report {
     let dir = tempfile::tempdir().unwrap();
     let fixtures = with_all_fixtures(dir.path());
@@ -753,6 +828,8 @@ fn compose_doc(composition: bool, extra: &[&str]) -> Value {
     compose_doc_for(composition, extra, &["text/javascript", "text/x-python"])
 }
 
+/// A leg test advertises only the language under test, so the other language's sibling check skips
+/// and cannot satisfy this one's request assertions.
 fn compose_doc_for(composition: bool, extra: &[&str], langs: &[&str]) -> Value {
     let mut features = vec!["source-languages", "delegated-tokens"];
     features.extend_from_slice(extra);
@@ -765,6 +842,9 @@ fn compose_doc_for(composition: bool, extra: &[&str], langs: &[&str]) -> Value {
     doc
 }
 
+// Whole-check gates: the check's composed hops are its subject, so a server without `composition`
+// skips it and sees none of its composing requests.
+/// Accepts every deploy; a non-owner is refused `403` at the composed hop, the owner gets `200`.
 fn chain_server(composition: bool, seen: Seen) -> stub::Stub {
     let doc = compose_doc(composition, &["readers-matchers", "runs-as-owner"]);
     serve(move |req: &Req| {
@@ -781,6 +861,7 @@ fn chain_server(composition: bool, seen: Seen) -> stub::Stub {
     })
 }
 
+/// (check id, a request the check makes once it has started composing, a request every run of it makes).
 const WHOLE_GATED: [(&str, &str, &str); 4] = [
     ("AUTHZ/JS-COMPOSE-CALLER", "jschain:", "verb=jschain:inner"),
     ("AUTHZ/PY-COMPOSE-CALLER", "pychain:", "verb=pychain:inner"),
@@ -816,6 +897,8 @@ fn whole_gated_composition_checks_run_with_composition() {
 
 // ---- leg gates: DELEG-ACTOR(-PY) and IDENT/PAIRWISE(-PY) ----------------------------------------
 
+// Leg gates: only the composed hop needs `composition`. Without it the check still runs and passes,
+// and the hop is neither deployed (a deploy that names `calls=`) nor invoked.
 fn pairwise_id(owner: &str, who: &str) -> String {
     use std::hash::{Hash, Hasher};
     let mut out = String::new();
@@ -827,6 +910,9 @@ fn pairwise_id(owner: &str, who: &str) -> String {
     out
 }
 
+/// A server that reads identity: alice and bob bearers, one delegated token (alice's, with bob as the actor),
+/// verbs owned by whoever deployed their object, and a composed hop only when `composition` is on.
+/// `real` serves names (`identity-real`), else a pairwise identifier per (owner, caller).
 fn identity_server(real: bool, composition: bool, langs: &[&str], seen: Seen) -> stub::Stub {
     let mut extra = vec!["identity-actor"];
     extra.push(if real { "identity-real" } else { "identity-subject-kind" });
@@ -875,6 +961,7 @@ fn identity_server(real: bool, composition: bool, langs: &[&str], seen: Seen) ->
                 let probe = json!({"s": subject, "a": actor});
                 match verb {
                     "hop" => {
+                        // The cross-owner hop: the composed verb belongs to bob.
                         let inner = caller.map(|c| read("bob", c.0)).unwrap_or_else(|| "anon".to_string());
                         Reply::json(200, json!(format!("{}|{inner}", subject.unwrap_or_else(|| "anon".to_string()))))
                     }
@@ -892,6 +979,8 @@ fn identity_server(real: bool, composition: bool, langs: &[&str], seen: Seen) ->
 const JS: &str = "text/javascript";
 const PY: &str = "text/x-python";
 
+/// What a leg-gate test pins: the check, the language it advertises, an invocation the check makes
+/// apart from the hop, and the hop's own invocation.
 struct Leg {
     id: &'static str,
     lang: &'static str,
@@ -907,6 +996,7 @@ const LEGS: [Leg; 4] = [
     Leg { id: "IDENT/PAIRWISE-PY", lang: PY, real: false, non_hop: ":one", hop: ":hop" },
 ];
 
+/// An invocation, not a deploy: a deploy's `verb=` query names the same route.
 fn posted(seen: &Seen, needle: &str) -> bool {
     seen.lock().unwrap().iter().any(|l| l.starts_with("POST /v1/") && !l.starts_with("POST /v1/modules") && l.contains(needle))
 }
@@ -936,8 +1026,12 @@ fn leg_gated_checks_run_hop_with_composition() {
     }
 }
 
-// ---- webhook receivers: runs_as, random keys, narrow grants, teardown ---------------------------
+// ---- webhook receivers: runs_as, random keys, narrow grants, teardown (restactd#1937) --------
 
+/// Advertises HTTP verbs and webhook verification, with or without `runs-as-owner`. Without it, a
+/// deploy naming `runs_as` is refused `400`, as the draft's unrecognized-parameter rule requires. A
+/// deployed receiver answers a non-POST method `405` and every POST `403` `signature-invalid`
+/// `missing-header`.
 fn webhook_server(runs_as_owner: bool, deploys: Arc<Mutex<Vec<String>>>) -> stub::Stub {
     let mut features = vec!["verb-http-handler", "webhook-verification"];
     if runs_as_owner {
@@ -976,13 +1070,19 @@ fn webhook_run(srv: &stub::Stub, only: &str) -> stub::Report {
     run_conformance(&srv.base, &env)
 }
 
+// ---- webhook receivers: random key, narrow grants, teardown --------------------
+/// Every request the webhook stub saw, in order: method, target, body.
 type WhLog = Arc<Mutex<Vec<(String, String, Vec<u8>)>>>;
 
 #[derive(Clone, Copy, PartialEq)]
 enum WhMode {
+    /// A receiver that refuses every POST as unsigned, so each scheme check fails.
     Refuse,
+    /// A GitHub-scheme receiver that verifies the signature with the stored secret's text, so that check passes.
     Verify,
+    /// The deploy is refused after the secret was written.
     DeployRefused,
+    /// The verb's DELETE answers 500; everything else works.
     VerbDeleteFails,
 }
 
@@ -1012,6 +1112,7 @@ fn b64_decode(s: &str) -> Vec<u8> {
     out
 }
 
+/// The key bytes a stored secret value encodes: a hex or base64 text, or `whsec_` plus base64.
 fn secret_key_bytes(value: &str) -> Vec<u8> {
     let v = value.strip_prefix("whsec_").unwrap_or(value);
     if v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -1092,6 +1193,7 @@ const WH_CHECKS: [(&str, &str); 5] = [
     ("OPT/WEBHOOK-METHOD", "confwhmethod"),
 ];
 
+/// The value written to each secret in a run, by secret name.
 fn wh_keys(log: &[(String, String, Vec<u8>)]) -> Vec<(String, String)> {
     log.iter()
         .filter(|(m, t, _)| m == "PUT" && t.starts_with("/v1/confsecrets/"))
@@ -1102,6 +1204,8 @@ fn wh_keys(log: &[(String, String, Vec<u8>)]) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Asserts the verb and the secret were deleted after the check's last request to its receiver route, and
+/// returns the positions of the verb delete and the secret delete.
 fn assert_torn_down(log: &[(String, String, Vec<u8>)], route_name: &str, ctx: &str) -> (usize, usize) {
     let recv = format!("/v1/{route_name}:recv");
     let last_delivery = log
@@ -1125,6 +1229,9 @@ fn webhook_deploy_parameters_runs_as_and_denied_grants() {
         let srv = webhook_server(runs_as_owner, deploys.clone());
         let r = webhook_run(&srv, "OPT/WEBHOOK-");
         assert_eq!(r.tag("OPT/WEBHOOK-METHOD"), "PASS", "runs_as_owner={runs_as_owner}: {}", r.dump());
+        // Each scheme check gets past its deploy and its first refusal; this stub refuses every POST the same way, so the
+        // second refusal is where it stops.
+        // METHOD needs no signature, so against this stub it passes once its deploy is accepted.
         for id in ["OPT/WEBHOOK-GITHUB", "OPT/WEBHOOK-STRIPE", "OPT/WEBHOOK-SLACK", "OPT/WEBHOOK-STANDARD"] {
             assert!(r.detail(id).contains("a signature made with another key"), "{id} stopped early:\n{}", r.dump());
         }
@@ -1178,6 +1285,7 @@ fn webhook_keys_and_standard_message_ids_are_random_and_unleaked() {
             }
         }
     }
+    // The markers and ids a delivery carries stay unique per run and say nothing of the key.
     let mut markers = Vec::new();
     for log in &runs {
         let keys = wh_keys(log);
@@ -1197,6 +1305,8 @@ fn webhook_keys_and_standard_message_ids_are_random_and_unleaked() {
             }
             if let Some(i) = text.find("ran:") {
                 let marker = text[i..].split('"').next().unwrap().to_string();
+                // ran:httpv-<scheme>-<pid>-<nanos>: neither number may show in the stored key. A needle shorter than
+                // seven characters is skipped, since a random 64-character key could hold it by chance.
                 let mut parts = marker.rsplitn(3, '-');
                 let (nanos, pid) = (parts.next().unwrap(), parts.next().unwrap());
                 for num in [nanos.parse::<u128>().unwrap(), pid.parse::<u128>().unwrap()] {
@@ -1284,6 +1394,7 @@ fn webhook_teardown_failure_fails_passing_check_without_masking_failing_check() 
 
 // ---- OPT/WSCOPE-PATCH accessor deploy -----------------------------------------------------------
 
+/// What the stub saw of the PATCH cell: the paths PATCHed, the verbs deployed, and the stored objects.
 #[derive(Default)]
 struct PatchState {
     patches: Vec<String>,
@@ -1291,6 +1402,10 @@ struct PatchState {
     objects: std::collections::HashMap<String, String>,
 }
 
+/// A server that runs JavaScript and advertises write scope; `dispatches_accessors` adds the
+/// `bare-path-accessor-dispatch` token and `accessor_verbs` the `active-properties` token. `accessor_status` is the status of the `:update` accessor deploy (a refusal
+/// is 400 invalid-input as restact-js answers, other deploys always land). The stub reads the scope from the order of
+/// the PATCHes on `wspatch/o1`: the first is outside the scope (403, object untouched), the next is inside it.
 fn patch_server(dispatches_accessors: bool, accessor_verbs: bool, accessor_status: u16) -> (stub::Stub, Arc<Mutex<PatchState>>) {
     let state = Arc::new(Mutex::new(PatchState::default()));
     let s = state.clone();
@@ -1364,6 +1479,7 @@ fn updates_deployed(state: &Arc<Mutex<PatchState>>) -> usize {
 fn wscope_patch_accessor_deploy_matrix() {
     let dir = tempfile::tempdir().unwrap();
     let env = patch_cell_env(dir.path());
+    #[allow(clippy::type_complexity, reason = "a table row; a named struct would only repeat the column list")]
     let cases: &[(&str, bool, bool, u16, &str, Option<&str>, usize, Option<usize>)] = &[
         ("missing bare-path-accessor-dispatch", false, true, 400, "SKIP", Some("bare-path-accessor-dispatch"), 0, Some(0)),
         ("missing active-properties", true, false, 200, "SKIP", Some("active-properties"), 0, Some(0)),
@@ -1384,8 +1500,9 @@ fn wscope_patch_accessor_deploy_matrix() {
     }
 }
 
-// ---- write-scope feature gates ------------------------------------------------------------------
+// ---- write-scope cells skip without the features they use (restactd#1936) -------------------------
 
+/// Advertises the write scope plus `extra`. Deploys answer `201`, a `/props` read answers `props`, anything else `404`.
 fn wscope_server(extra: &[&str], props: u16) -> stub::Stub {
     let mut features = vec!["invocation-write-scope"];
     features.extend_from_slice(extra);
@@ -1413,10 +1530,14 @@ fn wscope_run(srv: &stub::Stub, only: &str) -> stub::Report {
 
 #[test]
 fn wscope_set_bytes_and_shared_feature_gating_matrix() {
+    #[allow(clippy::type_complexity, reason = "a table row; a named struct would only repeat the column list")]
     let skip_cases: &[(&str, &[&str], u16, &str, &[&str], &str)] = &[
         ("set-bytes without object-binary-write", &[], 404, "OPT/WSCOPE-SETBYTES", &["OPT/WSCOPE-SETBYTES", "OPT/WSCOPE-SETBYTESAT"], "object-binary-write"),
+        // The fixture also reads bytes, so the set-bytes cells skip without `object-binary` too.
         ("set-bytes without object-binary", &["object-binary-write"], 404, "OPT/WSCOPE-SETBYTES", &["OPT/WSCOPE-SETBYTES", "OPT/WSCOPE-SETBYTESAT"], "object-binary"),
         ("shared without data-properties", &[], 404, "OPT/WSCOPE-SHARED", &["OPT/WSCOPE-SHARED"], "data-properties"),
+        // As `OPT/DATAPLANE-04` does: a server that declares data properties in its own configuration need not
+        // expose `props`, so the cell that declares through it does not apply.
         ("shared without exposed props", &["data-properties"], 404, "OPT/WSCOPE-SHARED", &["OPT/WSCOPE-SHARED"], "props"),
     ];
     for &(label, extra, props, only, ids, needle) in skip_cases {
@@ -1428,6 +1549,7 @@ fn wscope_set_bytes_and_shared_feature_gating_matrix() {
         }
     }
 
+    // The gates name tokens a server advertises: with them the cells run (and fail here, on the stub's `404` seed).
     let srv = wscope_server(&["object-binary-write", "object-binary", "data-properties"], 200);
     for (only, ids) in [
         ("OPT/WSCOPE-SETBYTES", &["OPT/WSCOPE-SETBYTES", "OPT/WSCOPE-SETBYTESAT"][..]),

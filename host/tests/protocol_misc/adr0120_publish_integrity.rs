@@ -13,7 +13,7 @@
 //! control in the same body that publishes successfully and is read back off the SSE stream, so a
 //! broken harness cannot pass as a refusal.
 //!
-//! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restactd --test adr0120_publish_integrity`.
+//! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restactd --test protocol_misc -- adr0120_publish_integrity::`.
 
 use crate::private_tempdir;
 use crate::c7a_host;
@@ -169,9 +169,7 @@ macro_rules! both_backends {
     ($name:ident, $body:ident) => {
         #[test]
         fn $name() {
-            for isolation in [false, true] {
-                $body(isolation);
-            }
+            crate::batch::each(&[false, true], |isolation| $body(isolation));
         }
     };
 }

@@ -22,6 +22,7 @@
 //! Fourth test: an unknown tool name is never written to the access line — see
 //! `c8_mcp_unknown_tool_name_is_not_logged`.
 
+#![cfg(feature = "otel")]
 use crate::c8_support;
 use crate::otlp_stub;
 
@@ -360,8 +361,10 @@ fn c8_mcp_unknown_tool_name_is_not_logged() {
 
 #[test]
 fn adr0100_c8_mcp_enduser_batch_01() {
-    c8_mcp_authenticated_tool_call_exports_enduser_id();
-    c8_custom_route_authenticated_request_exports_enduser_id();
-    c8_mcp_delegated_tool_call_exports_the_delegation_attributes();
-    c8_mcp_unknown_tool_name_is_not_logged();
+    batch!(
+        c8_mcp_authenticated_tool_call_exports_enduser_id,
+        c8_custom_route_authenticated_request_exports_enduser_id,
+        c8_mcp_delegated_tool_call_exports_the_delegation_attributes,
+        c8_mcp_unknown_tool_name_is_not_logged,
+    );
 }

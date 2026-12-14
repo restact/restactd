@@ -18,7 +18,7 @@
 //!    crossed the wire, not the invoker's);
 //! 5. no grant id appears in the facet.
 //!
-//! Run with `RESTACT_REQUIRE_JS=1 cargo test -p restactd --test adr0109_delegation_frames_worker`.
+//! Run with `RESTACT_REQUIRE_JS=1 cargo test -p restactd --test serial_delegation_native -- adr0109_delegation_frames_worker::`.
 
 use crate::private_tempdir;
 
@@ -228,6 +228,8 @@ fn delegation_record_rides_the_frame_under_process_isolation() {
 
 #[test]
 fn adr0109_delegation_frames_worker_batch_01() {
-    delegation_record_rides_the_frame_in_process();
-    delegation_record_rides_the_frame_under_process_isolation();
+    batch!(
+        delegation_record_rides_the_frame_in_process,
+        delegation_record_rides_the_frame_under_process_isolation,
+    );
 }

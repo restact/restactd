@@ -2,7 +2,7 @@
 //! one-hour floor refuses to start (exit 1, stderr naming the variable), with or without a secret;
 //! `off` boots with a warning when a secret is configured; a valid value boots silently. Black-box
 //! against the real `restactd` binary on a loopback port 0. Run with
-//! `cargo test -p restactd --test jwt_max_ttl_boot`.
+//! `cargo test -p restactd --test boot_config -- jwt_max_ttl_boot::`.
 
 use crate::drained;
 
@@ -161,14 +161,18 @@ fn unset_boots_silently_with_a_secret() {
 
 #[test]
 fn jwt_max_ttl_boot_batch_01() {
-    a_malformed_or_sub_floor_value_refuses_to_boot_and_names_the_variable();
-    the_floor_is_named_in_the_refusal();
-    a_malformed_value_refuses_without_a_secret_too();
-    off_boots_with_a_warning_naming_the_variable();
+    batch!(
+        a_malformed_or_sub_floor_value_refuses_to_boot_and_names_the_variable,
+        the_floor_is_named_in_the_refusal,
+        a_malformed_value_refuses_without_a_secret_too,
+        off_boots_with_a_warning_naming_the_variable,
+    );
 }
 
 #[test]
 fn jwt_max_ttl_boot_batch_02() {
-    a_valid_cap_boots_silently();
-    unset_boots_silently_with_a_secret();
+    batch!(
+        a_valid_cap_boots_silently,
+        unset_boots_silently_with_a_secret,
+    );
 }

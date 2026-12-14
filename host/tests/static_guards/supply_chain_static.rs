@@ -2,7 +2,7 @@
 //!
 //! `unsafe-libyaml` (RUSTSEC-2024-0449, unmaintained) must not be anywhere in the workspace graph:
 //! the YAML parser was swapped for a pure-Rust one.
-//! Run with `cargo test -p restactd --test supply_chain_static`.
+//! Run with `cargo test -p restactd --test static_guards -- supply_chain_static::`.
 
 fn assert_not_in_graph(krate: &str) {
     // `cargo tree -i` exits non-zero with "did not match any packages" when the crate is not in
@@ -33,6 +33,8 @@ fn serde_yaml_ng_is_not_in_the_resolved_dependency_graph() {
 
 #[test]
 fn supply_chain_static_batch_01() {
-    unsafe_libyaml_is_not_in_the_resolved_dependency_graph();
-    serde_yaml_ng_is_not_in_the_resolved_dependency_graph();
+    batch!(
+        unsafe_libyaml_is_not_in_the_resolved_dependency_graph,
+        serde_yaml_ng_is_not_in_the_resolved_dependency_graph,
+    );
 }

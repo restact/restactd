@@ -1022,6 +1022,14 @@ struct PipedHostProc {
 }
 
 impl PipedHostProc {
+    /// Start the real `restactd` binary with a fresh data dir on its own
+    /// ephemeral port, and wait for `/healthz` — mirrors
+    /// `adr0100_telemetry_boot.rs`'s `HostProc::start`, including the
+    /// `Option<&PathBuf>` runner (every site this file drives independently
+    /// is a pure boot/config/byte-cap decision — none of them need the
+    /// js-runner artifact to boot the host itself; only `deploy_js`/
+    /// `post_route` below need it, gated by `require_js_runner!` at each
+    /// call site).
     fn start(runner: &PathBuf, extra_env: &[(&str, &str)]) -> Self {
         let data = private_tempdir::private_tempdir();
         let bin = env!("CARGO_BIN_EXE_restactd");
@@ -1087,6 +1095,8 @@ impl PipedHostProc {
         String::from_utf8_lossy(&self.stderr_buf.lock().expect("log mutex")).into_owned()
     }
 
+    /// Poll until the captured buffer stops growing, instead of guessing a
+    /// fixed sleep (identical rationale to every sibling suite's `settle`).
     fn settle(&self) {
         let mut last = self.stderr_buf.lock().expect("log mutex").len();
         let mut stable = 0;
@@ -1115,6 +1125,12 @@ impl PipedHostProc {
         status_of(req.send(src))
     }
 
+    /// Like `post_route`, but also returns the response BODY — used as a
+    /// "presence control on the same config" (review B6-c34.md m-4's
+    /// pattern): `LOG_PASSTHROUGH`'s only statement before `return "ok"` is
+    /// the `log()` call, so a 200 body of exactly `"ok"` is live proof the
+    /// invocation actually reached `HostState::log`, not merely that the
+    /// HTTP layer answered.
     fn post_routebody(&self, route: &str, body: &str) -> (u16, String) {
         let url = format!("{}/v1/{route}", self.base);
         match http().post(&url).send(body) {
@@ -1227,30 +1243,38 @@ fn b6c5_guest_line_under_in_process_isolation_never_reaches_parent_stdout() {
 
 #[test]
 fn adr0100_b6_c5_wasm_guest_batch_01() {
-    b6c5_guest_line_byte_identical_with_control_byte_escaped();
-    b6c5_drop_marker_byte_identical_single_size_drop();
-    b6c5_env_parse_warning_stderr_byte_identical_at_boot();
-    b6c5_json_format_guest_line_is_an_info_event_on_restact_guest();
+    batch!(
+        b6c5_guest_line_byte_identical_with_control_byte_escaped,
+        b6c5_drop_marker_byte_identical_single_size_drop,
+        b6c5_env_parse_warning_stderr_byte_identical_at_boot,
+        b6c5_json_format_guest_line_is_an_info_event_on_restact_guest,
+    );
 }
 
 #[test]
 fn adr0100_b6_c5_wasm_guest_batch_02() {
-    b6c5_json_format_drop_marker_is_a_warn_event_on_restact_telemetry();
-    b6c5_governed_creation_denial_guest_chosen_path_is_refused_at_the_call_and_logs_nothing();
-    b6c5_default_filter_prints_both_the_guest_line_and_the_drop_marker();
-    b6c5_restact_log_error_hides_the_info_guest_line();
+    batch!(
+        b6c5_json_format_drop_marker_is_a_warn_event_on_restact_telemetry,
+        b6c5_governed_creation_denial_guest_chosen_path_is_refused_at_the_call_and_logs_nothing,
+        b6c5_default_filter_prints_both_the_guest_line_and_the_drop_marker,
+        b6c5_restact_log_error_hides_the_info_guest_line,
+    );
 }
 
 #[test]
 fn adr0100_b6_c5_wasm_guest_batch_03() {
-    b6c5_restact_log_error_hides_the_warn_env_parse_line();
-    b6c5_zero_eprintln_remains_in_wasm_exec_and_guest_log_production_code();
-    b6c5_every_site_has_pinned_level_target_and_args();
-    b6c5_facade_mints_the_new_target_constants();
+    batch!(
+        b6c5_restact_log_error_hides_the_warn_env_parse_line,
+        b6c5_zero_eprintln_remains_in_wasm_exec_and_guest_log_production_code,
+        b6c5_every_site_has_pinned_level_target_and_args,
+        b6c5_facade_mints_the_new_target_constants,
+    );
 }
 
 #[test]
 fn adr0100_b6_c5_wasm_guest_batch_04() {
-    b6c5_guest_line_under_process_isolation_never_reaches_parent_stdout();
-    b6c5_guest_line_under_in_process_isolation_never_reaches_parent_stdout();
+    batch!(
+        b6c5_guest_line_under_process_isolation_never_reaches_parent_stdout,
+        b6c5_guest_line_under_in_process_isolation_never_reaches_parent_stdout,
+    );
 }

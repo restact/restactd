@@ -319,41 +319,53 @@ fn a_worker_whose_recorded_parent_is_not_its_parent_refuses_and_prints_nothing()
 
 #[test]
 fn worker_confinement_1512_batch_01() {
-    a_junk_value_refuses_to_start_naming_the_variable();
-    a_junk_value_refuses_to_start_in_process_too();
-    required_under_process_isolation_boots_and_the_boot_line_lists_the_rights();
+    batch!(
+        a_junk_value_refuses_to_start_naming_the_variable,
+        a_junk_value_refuses_to_start_in_process_too,
+        required_under_process_isolation_boots_and_the_boot_line_lists_the_rights,
+    );
 }
 
 #[test]
 fn worker_confinement_1512_batch_02() {
-    the_default_under_process_isolation_is_required();
-    best_effort_boots_under_process_isolation();
-    required_refuses_when_confinement_is_unavailable();
+    batch!(
+        the_default_under_process_isolation_is_required,
+        best_effort_boots_under_process_isolation,
+        required_refuses_when_confinement_is_unavailable,
+    );
 }
 
 #[test]
 fn worker_confinement_1512_batch_03() {
-    the_default_refuses_when_confinement_is_unavailable();
-    best_effort_and_off_boot_when_confinement_is_unavailable();
-    the_unavailable_seam_does_not_leak_into_in_process_hosts();
+    batch!(
+        the_default_refuses_when_confinement_is_unavailable,
+        best_effort_and_off_boot_when_confinement_is_unavailable,
+        the_unavailable_seam_does_not_leak_into_in_process_hosts,
+    );
 }
 
 #[test]
 fn worker_confinement_1512_batch_04() {
-    a_compile_cache_dir_inside_the_store_grant_refuses_boot_unless_confinement_is_off();
-    required_refuses_when_the_boot_probe_cannot_apply_the_real_plan();
-    best_effort_warns_and_boots_unconfined_when_the_boot_probe_cannot_apply();
+    batch!(
+        a_compile_cache_dir_inside_the_store_grant_refuses_boot_unless_confinement_is_off,
+        required_refuses_when_the_boot_probe_cannot_apply_the_real_plan,
+        best_effort_warns_and_boots_unconfined_when_the_boot_probe_cannot_apply,
+    );
 }
 
 #[test]
 fn worker_confinement_1512_batch_05() {
-    off_skips_the_boot_probe_and_in_process_never_runs_it();
-    required_refuses_when_the_socket_filter_cannot_install();
-    best_effort_warns_about_the_missing_filter_and_boots_and_off_skips_it();
+    batch!(
+        off_skips_the_boot_probe_and_in_process_never_runs_it,
+        required_refuses_when_the_socket_filter_cannot_install,
+        best_effort_warns_about_the_missing_filter_and_boots_and_off_skips_it,
+    );
 }
 
 #[test]
 fn worker_confinement_1512_batch_06() {
-    a_filter_that_installs_is_named_on_the_boot_line();
-    a_worker_whose_recorded_parent_is_not_its_parent_refuses_and_prints_nothing();
+    batch!(
+        a_filter_that_installs_is_named_on_the_boot_line,
+        a_worker_whose_recorded_parent_is_not_its_parent_refuses_and_prints_nothing,
+    );
 }

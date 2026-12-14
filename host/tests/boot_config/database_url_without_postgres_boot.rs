@@ -7,8 +7,9 @@
 //! only when the `postgres` feature is off; the postgres build has its own
 //! connect-failure refusal.
 //!
-//! Run with `cargo test -p restactd --test database_url_without_postgres_boot`.
+//! Run with `cargo test -p restactd --test boot_config -- database_url_without_postgres_boot::`.
 
+#![cfg(not(feature = "postgres"))]
 use crate::private_tempdir;
 
 use std::io::Read;
@@ -103,6 +104,8 @@ fn database_url_wins_over_data_dir_so_it_still_refuses() {
 
 #[test]
 fn database_url_without_postgres_boot_batch_01() {
-    database_url_on_a_build_without_postgres_refuses_boot();
-    database_url_wins_over_data_dir_so_it_still_refuses();
+    batch!(
+        database_url_on_a_build_without_postgres_refuses_boot,
+        database_url_wins_over_data_dir_so_it_still_refuses,
+    );
 }

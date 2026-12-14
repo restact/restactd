@@ -180,16 +180,20 @@ fn bare_restactd_still_serves() {
 
 #[test]
 fn cli_478_version_help_batch_01() {
-    version_flag_prints_the_build_line();
-    source_build_prints_dev_and_a_real_commit();
-    version_and_help_have_no_side_effects();
-    help_flag_prints_usage();
+    batch!(
+        version_flag_prints_the_build_line,
+        source_build_prints_dev_and_a_real_commit,
+        version_and_help_have_no_side_effects,
+        help_flag_prints_usage,
+    );
 }
 
 #[test]
 fn cli_478_version_help_batch_02() {
-    unknown_arguments_are_usage_errors();
-    boot_prints_the_version_line_before_the_banner();
-    boot_prints_the_version_line_before_the_banner_process_isolation();
-    bare_restactd_still_serves();
+    batch!(
+        unknown_arguments_are_usage_errors,
+        boot_prints_the_version_line_before_the_banner,
+        boot_prints_the_version_line_before_the_banner_process_isolation,
+        bare_restactd_still_serves,
+    );
 }

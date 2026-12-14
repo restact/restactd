@@ -1,7 +1,7 @@
 //! The host's header-read deadline doubles as its keep-alive idle close, so the clients' pooled idle
 //! timeout must sit well under it or a client reuses a connection the host is closing. Reads both
 //! constants from source, independent of the host crate's API.
-//! Run with `cargo test -p restactd --test connection_defaults_static`.
+//! Run with `cargo test -p restactd --test static_guards -- connection_defaults_static::`.
 
 use std::path::PathBuf;
 

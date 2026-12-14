@@ -17,7 +17,7 @@
 //! to `CARGO_MANIFEST_DIR`) — every other test here needs no wasm artifact at
 //! all and runs with nothing but the built `restactd` binary.
 //!
-//! Run with `cd host && cargo test --test adr0100_telemetry_boot
+//! Run with `cd host && cargo test --test adr0100_b6 -- adr0100_telemetry_boot::
 //! -- --test-threads=1` (each test spawns its own host on its own ephemeral
 //! port, so `--test-threads=4` like the sibling suite would also be safe, but
 //! the brief pins `--test-threads=1` for this file and that is what CI runs).
@@ -1089,44 +1089,56 @@ fn adr0100_d3_default_filter_still_admits_restact_access() {
 
 #[test]
 fn adr0100_telemetry_boot_batch_01() {
-    adr0100_t1a_no_otel_vars_boot_line_is_off_no_endpoint();
-    adr0100_t1b_sdk_disabled_boot_line_with_and_without_endpoint();
-    adr0100_t2_worker_child_prints_no_telemetry_line_under_process_isolation();
-    adr0100_t3i_access_log_line_is_byte_identical_baseline();
+    batch!(
+        adr0100_t1a_no_otel_vars_boot_line_is_off_no_endpoint,
+        adr0100_t1b_sdk_disabled_boot_line_with_and_without_endpoint,
+        adr0100_t2_worker_child_prints_no_telemetry_line_under_process_isolation,
+        adr0100_t3i_access_log_line_is_byte_identical_baseline,
+    );
 }
 
 #[test]
 fn adr0100_telemetry_boot_batch_02() {
-    adr0100_t3ii_fatal_boot_refusal_line_is_byte_identical_baseline();
-    adr0100_t3iii_guest_log_line_is_byte_identical_baseline();
-    adr0100_i4_invalid_restact_log_filter_is_a_fatal_boot_refusal();
-    adr0100_t4_json_format_every_line_after_boot_parses_and_access_message_matches_text();
+    batch!(
+        adr0100_t3ii_fatal_boot_refusal_line_is_byte_identical_baseline,
+        adr0100_t3iii_guest_log_line_is_byte_identical_baseline,
+        adr0100_i4_invalid_restact_log_filter_is_a_fatal_boot_refusal,
+        adr0100_t4_json_format_every_line_after_boot_parses_and_access_message_matches_text,
+    );
 }
 
 #[test]
 fn adr0100_telemetry_boot_batch_03() {
-    adr0100_t5_restact_log_error_hides_access_but_not_fatal();
-    adr0100_m6_get_sse_access_line_is_logged();
-    adr0100_t6i_telemetry_rs_exists_with_exactly_one_restact_worker_read();
-    adr0100_t6ii_no_otel_literal_outside_telemetry_and_process_exec();
+    batch!(
+        adr0100_t5_restact_log_error_hides_access_but_not_fatal,
+        adr0100_m6_get_sse_access_line_is_logged,
+        adr0100_t6i_telemetry_rs_exists_with_exactly_one_restact_worker_read,
+        adr0100_t6ii_no_otel_literal_outside_telemetry_and_process_exec,
+    );
 }
 
 #[test]
 fn adr0100_telemetry_boot_batch_04() {
-    adr0100_t6iii_worker_spawn_allowlist_keeps_otel_out();
-    adr0100_b5b_json_format_access_line_for_the_object_collection_get_has_a_nonempty_span_id();
-    adr0100_d3_default_filter_hides_third_party_info_events();
-    adr0100_d3_explicit_restact_log_info_still_admits_third_party_events();
+    batch!(
+        adr0100_t6iii_worker_spawn_allowlist_keeps_otel_out,
+        adr0100_b5b_json_format_access_line_for_the_object_collection_get_has_a_nonempty_span_id,
+        adr0100_d3_default_filter_hides_third_party_info_events,
+        adr0100_d3_explicit_restact_log_info_still_admits_third_party_events,
+    );
 }
 
 #[test]
 fn adr0100_telemetry_boot_batch_05() {
-    adr0100_d3_default_filter_still_admits_restact_access();
+    batch!(
+        adr0100_d3_default_filter_still_admits_restact_access,
+    );
 }
 
 #[cfg(not(feature = "otel"))]
 #[test]
 fn adr0100_telemetry_boot_batch_06() {
-    adr0100_t1c_endpoint_set_selects_otel_feature_not_compiled_cell();
-    adr0100_t1d_per_signal_traces_endpoint_alone_counts_as_an_endpoint();
+    batch!(
+        adr0100_t1c_endpoint_set_selects_otel_feature_not_compiled_cell,
+        adr0100_t1d_per_signal_traces_endpoint_alone_counts_as_an_endpoint,
+    );
 }

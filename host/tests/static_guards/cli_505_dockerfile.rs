@@ -72,6 +72,8 @@ fn runtime_image_has_no_curl() {
 
 #[test]
 fn cli_505_dockerfile_batch_01() {
-    runtime_image_healthcheck_runs_restactd_healthcheck();
-    runtime_image_has_no_curl();
+    batch!(
+        runtime_image_healthcheck_runs_restactd_healthcheck,
+        runtime_image_has_no_curl,
+    );
 }

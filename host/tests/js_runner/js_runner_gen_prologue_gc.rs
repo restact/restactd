@@ -104,16 +104,20 @@ fn the_same_collections_over_a_plain_generator_answer_ok() {
 
 #[test]
 fn js_runner_gen_prologue_gc_batch_01() {
-    a_generator_initialiser_closure_over_this_keeps_this_alive_on_the_runner();
-    an_async_generator_initialiser_closure_over_this_keeps_this_alive_on_the_runner();
-    a_generator_initialiser_closure_over_its_own_name_keeps_the_frame_alive_on_the_runner();
-    a_generator_initialiser_closure_over_arguments_keeps_them_alive_on_the_runner();
-    a_mapped_argument_shared_with_a_generator_body_closure_survives_a_collection_on_the_runner();
-    a_mapped_arguments_object_outliving_its_generator_survives_a_collection_on_the_runner();
+    batch!(
+        a_generator_initialiser_closure_over_this_keeps_this_alive_on_the_runner,
+        an_async_generator_initialiser_closure_over_this_keeps_this_alive_on_the_runner,
+        a_generator_initialiser_closure_over_its_own_name_keeps_the_frame_alive_on_the_runner,
+        a_generator_initialiser_closure_over_arguments_keeps_them_alive_on_the_runner,
+        a_mapped_argument_shared_with_a_generator_body_closure_survives_a_collection_on_the_runner,
+        a_mapped_arguments_object_outliving_its_generator_survives_a_collection_on_the_runner,
+    );
 }
 
 #[test]
 fn js_runner_gen_prologue_gc_batch_02() {
-    a_generator_held_only_by_its_own_frame_survives_a_collection_on_the_runner();
-    the_same_collections_over_a_plain_generator_answer_ok();
+    batch!(
+        a_generator_held_only_by_its_own_frame_survives_a_collection_on_the_runner,
+        the_same_collections_over_a_plain_generator_answer_ok,
+    );
 }

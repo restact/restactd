@@ -1,4 +1,6 @@
-//! Which probe each write-scope cell deploys (`RESTACT_FIX_OBJPROBE` vs `RESTACT_FIX_OBJPROBE_EVENT`).
+//! Which probe each write-scope cell deploys. RESTACT_FIX_OBJPROBE is the base-object probe every cell but one sends;
+//! the publish cell needs the event world and reads RESTACT_FIX_OBJPROBE_EVENT, so a server without `event` still
+//! takes the other cells' upload (it would refuse an upload importing `event` or `get-bytes`).
 
 use crate::stub::{self, report_from, serve, Reply, Req};
 use serde_json::json;
@@ -10,6 +12,8 @@ const EVENT_VAR: &str = "RESTACT_FIX_OBJPROBE_EVENT";
 
 type Deploys = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
 
+/// A host that advertises write scope and events, accepts every module deploy and records (verb, body); the cells fail
+/// after their deploy, which is all these tests read.
 fn host() -> (stub::Stub, Deploys) {
     let log = Arc::new(Mutex::new(Vec::new()));
     let seen = log.clone();
@@ -29,6 +33,8 @@ fn host() -> (stub::Stub, Deploys) {
     (srv, log)
 }
 
+/// Runs a copy of the runner at `<root>/bin`, so fixtures installed under `<root>/share` are found, with the three
+/// probe variables cleared and then set from `env`.
 fn run(base: &str, root: &std::path::Path, env: &[(&str, &std::path::Path)]) -> stub::Report {
     let bin = root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -44,6 +50,7 @@ fn run(base: &str, root: &std::path::Path, env: &[(&str, &std::path::Path)]) -> 
         cmd.env(k, v);
     }
     let mut out = cmd.output();
+    // A parallel test's fork can briefly hold the just-copied file open for writing (ETXTBSY): retry.
     for _ in 0..50 {
         if !matches!(&out, Err(e) if e.raw_os_error() == Some(26)) {
             break;

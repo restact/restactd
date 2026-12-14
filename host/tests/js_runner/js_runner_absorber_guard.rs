@@ -30,6 +30,8 @@ fn the_shipped_runner_component_does_not_contain_the_absorbers_name() {
 
 #[test]
 fn js_runner_absorber_guard_batch_01() {
-    a_verb_on_the_shipped_runner_has_no_absorber_global();
-    the_shipped_runner_component_does_not_contain_the_absorbers_name();
+    batch!(
+        a_verb_on_the_shipped_runner_has_no_absorber_global,
+        the_shipped_runner_component_does_not_contain_the_absorbers_name,
+    );
 }

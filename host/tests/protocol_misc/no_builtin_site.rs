@@ -2,7 +2,7 @@
 //! variables, the removed surface is gone from the source and the worker-environment guard, and an
 //! unmatched path gets the one 404 body.
 //!
-//! Run with `cargo test -p restactd --test no_builtin_site`.
+//! Run with `cargo test -p restactd --test protocol_misc -- no_builtin_site::`.
 
 use crate::private_tempdir;
 use crate::bound_port;
@@ -217,13 +217,17 @@ fn the_site_module_file_is_deleted() {
 
 #[test]
 fn no_builtin_site_batch_01() {
-    the_removed_switch_variables_are_ignored_by_the_stock_binary();
-    no_source_names_the_removed_site_surface();
-    the_worker_env_guard_lists_neither_removed_variable();
+    batch!(
+        the_removed_switch_variables_are_ignored_by_the_stock_binary,
+        no_source_names_the_removed_site_surface,
+        the_worker_env_guard_lists_neither_removed_variable,
+    );
 }
 
 #[test]
 fn no_builtin_site_batch_02() {
-    the_configuration_reference_has_no_row_for_a_removed_variable();
-    the_site_module_file_is_deleted();
+    batch!(
+        the_configuration_reference_has_no_row_for_a_removed_variable,
+        the_site_module_file_is_deleted,
+    );
 }

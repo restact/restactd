@@ -26,6 +26,11 @@ fn assert_std_error<E: std::error::Error + Send + Sync + 'static>(_: &E) {}
 
 #[test]
 fn boot_error_carries_the_reason_and_exit_one() {
+    // `refuse` sets process environment, which sibling tests' child hosts would inherit.
+    crate::fresh_process::run_in_fresh_process("boot_error_type_844::boot_error_carries_the_reason_and_exit_one", body);
+}
+
+fn body() {
     let e = refuse(&[("RESTACT_BIND", "0.0.0.0:9794")]);
     assert_std_error(&e);
     assert!(e.to_string().contains("RESTACT_ALLOWED_HOSTS"), "Display: {e}");

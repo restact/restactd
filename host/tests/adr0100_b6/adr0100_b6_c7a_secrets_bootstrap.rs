@@ -168,7 +168,7 @@
 //! Run with `cd host && RESTACT_REQUIRE_JS=1 cargo test --test
 //! adr0100_b6_c7a_secrets_bootstrap -- --test-threads=4` (default features);
 //! the `openbao`-gated tests additionally need `cargo test --features
-//! openbao --test adr0100_b6_c7a_secrets_bootstrap`.
+//! openbao --test adr0100_b6 -- adr0100_b6_c7a_secrets_bootstrap::`.
 
 
 /// The test client: 4xx/5xx come back as ordinary responses (ureq 3 would otherwise turn them
@@ -1061,9 +1061,13 @@ fn b6c7a_json_format_openbao_not_compiled_is_an_error_event_on_restact_secrets()
 
 // ═════════════════════════════════════════════════════════════════════════
 // secrets.rs -- `#[cfg(feature = "openbao")]` process-level byte pins.
-// Run via `cargo test --features openbao --test adr0100_b6_c7a_secrets_bootstrap`.
+// Run via `cargo test --features openbao --test adr0100_b6 -- adr0100_b6_c7a_secrets_bootstrap::`.
 // ═════════════════════════════════════════════════════════════════════════
 
+// ═════════════════════════════════════════════════════════════════════════
+// secrets.rs -- `#[cfg(feature = "openbao")]` process-level byte pins.
+// Run via `cargo test --features openbao --test adr0100_b6_c7a_secrets_bootstrap`.
+// ═════════════════════════════════════════════════════════════════════════
 #[cfg(feature = "openbao")]
 fn openbao_token_file_missing_fatal_line() -> &'static str {
     "fatal: RESTACT_SECRETS_URL selects the OpenBao backend, but RESTACT_SECRETS_TOKEN_FILE is \
@@ -1312,6 +1316,13 @@ struct OpenBaoStub {
 }
 
 impl OpenBaoStub {
+    /// F-PORT (ADR-0100 C.10, the review N-1): hands the child a literal
+    /// `RESTACT_BIND=127.0.0.1:0` -- no port is reserved-and-dropped by this
+    /// harness -- and reads the REAL port the OS chose off the child's own
+    /// post-bind boot line (`bound_port::wait_for_bound_port`), the same
+    /// mechanism `support/c7a_host.rs::start_in` uses. `free_port()` above
+    /// stays, for the deliberately-closed-port controls elsewhere in this
+    /// file (e.g. `:1284`).
     fn start(respond: impl Fn(&str, &str) -> (u16, String) + Send + Sync + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub");
         listener.set_nonblocking(true).expect("nonblocking");
@@ -2420,117 +2431,147 @@ fn b6c7a_zero_eprintln_survives_in_bootstrap_rs_production_code() {
 
 #[test]
 fn adr0100_b6_c7a_secrets_bootstrap_batch_01() {
-    b6c7a_secrets_url_nonexistent_parent_dir_fatal_byte_pinned();
-    b6c7a_json_format_secrets_url_nonexistent_parent_dir_is_an_error_event_on_restact_secrets();
-    b6c7a_secrets_file_fails_boot_check_fatal_byte_identical();
-    b6c7a_json_format_secrets_file_fails_boot_check_is_an_error_event_on_restact_secrets();
+    batch!(
+        b6c7a_secrets_url_nonexistent_parent_dir_fatal_byte_pinned,
+        b6c7a_json_format_secrets_url_nonexistent_parent_dir_is_an_error_event_on_restact_secrets,
+        b6c7a_secrets_file_fails_boot_check_fatal_byte_identical,
+        b6c7a_json_format_secrets_file_fails_boot_check_is_an_error_event_on_restact_secrets,
+    );
 }
 
 #[test]
 fn adr0100_b6_c7a_secrets_bootstrap_batch_02() {
-    b6c7a_secrets_file_type_error_does_not_echo_the_stored_value_on_stderr_text();
-    b6c7a_json_format_secrets_file_type_error_does_not_echo_the_stored_value();
-    b6c7a_secrets_file_numeric_type_error_does_not_echo_the_stored_value_on_stderr_text();
-    b6c7a_json_format_secrets_file_numeric_type_error_does_not_echo_the_stored_value();
+    batch!(
+        b6c7a_secrets_file_type_error_does_not_echo_the_stored_value_on_stderr_text,
+        b6c7a_json_format_secrets_file_type_error_does_not_echo_the_stored_value,
+        b6c7a_secrets_file_numeric_type_error_does_not_echo_the_stored_value_on_stderr_text,
+        b6c7a_json_format_secrets_file_numeric_type_error_does_not_echo_the_stored_value,
+    );
 }
 
 #[test]
 fn adr0100_b6_c7a_secrets_bootstrap_batch_03() {
-    b6c7a_secrets_backend_type_error_over_http_does_not_echo_another_principals_secret_value();
-    b6c7a_secrets_url_without_mount_fatal_byte_identical();
-    b6c7a_json_format_secrets_url_without_mount_is_an_error_event_on_restact_secrets();
-    b6c7a_secrets_url_unknown_scheme_fatal_byte_identical();
+    batch!(
+        b6c7a_secrets_backend_type_error_over_http_does_not_echo_another_principals_secret_value,
+        b6c7a_secrets_url_without_mount_fatal_byte_identical,
+        b6c7a_json_format_secrets_url_without_mount_is_an_error_event_on_restact_secrets,
+        b6c7a_secrets_url_unknown_scheme_fatal_byte_identical,
+    );
 }
 
 #[test]
 fn adr0100_b6_c7a_secrets_bootstrap_batch_04() {
-    b6c7a_json_format_secrets_url_unknown_scheme_is_an_error_event_on_restact_secrets();
-    sec_m2_secrets_url_unknown_scheme_fatal_never_carries_a_scheme_less_urls_userinfo();
-    b6c7a_secrets_audit_line_byte_pinned_for_create_rotate_delete_notfound_and_delete_ok();
-    b6c7a_json_format_secrets_audit_create_is_an_info_event_on_restact_guest_audit_secrets();
+    batch!(
+        b6c7a_json_format_secrets_url_unknown_scheme_is_an_error_event_on_restact_secrets,
+        sec_m2_secrets_url_unknown_scheme_fatal_never_carries_a_scheme_less_urls_userinfo,
+        b6c7a_secrets_audit_line_byte_pinned_for_create_rotate_delete_notfound_and_delete_ok,
+        b6c7a_json_format_secrets_audit_create_is_an_info_event_on_restact_guest_audit_secrets,
+    );
 }
 
 #[test]
 fn adr0100_b6_c7a_secrets_bootstrap_batch_05() {
-    b6c7a_secrets_audit_cannot_be_split_or_forged_by_a_percent_encoded_newline_or_space_in_the_path();
-    b6c7a_secrets_audit_principal_from_a_trusted_identity_header_is_escaped_and_cannot_be_forged();
-    b6c7a_js_runner_sha_mismatch_warning_byte_identical();
-    b6c7a_json_format_js_runner_sha_mismatch_is_a_warn_event_on_restact_boot();
+    batch!(
+        b6c7a_secrets_audit_cannot_be_split_or_forged_by_a_percent_encoded_newline_or_space_in_the_path,
+        b6c7a_secrets_audit_principal_from_a_trusted_identity_header_is_escaped_and_cannot_be_forged,
+        b6c7a_js_runner_sha_mismatch_warning_byte_identical,
+        b6c7a_json_format_js_runner_sha_mismatch_is_a_warn_event_on_restact_boot,
+    );
 }
 
 #[test]
 fn adr0100_b6_c7a_secrets_bootstrap_batch_06() {
-    b6c7a_py_runner_sha_mismatch_warning_byte_identical();
-    b6c7a_json_format_py_runner_sha_mismatch_is_a_warn_event_on_restact_boot();
-    b6c7a_js_runner_registration_failure_warning_byte_identical();
-    b6c7a_json_format_js_runner_registration_failure_is_a_warn_event_on_restact_boot();
+    batch!(
+        b6c7a_py_runner_sha_mismatch_warning_byte_identical,
+        b6c7a_json_format_py_runner_sha_mismatch_is_a_warn_event_on_restact_boot,
+        b6c7a_js_runner_registration_failure_warning_byte_identical,
+        b6c7a_json_format_js_runner_registration_failure_is_a_warn_event_on_restact_boot,
+    );
 }
 
 #[test]
 fn adr0100_b6_c7a_secrets_bootstrap_batch_07() {
-    b6c7a_py_runner_registration_failure_warning_byte_identical();
-    b6c7a_json_format_py_runner_registration_failure_is_a_warn_event_on_restact_boot();
-    b6c7a_js_seed_failure_carries_the_js_interpreters_own_error_text_on_one_line();
-    b6c7a_json_format_js_seed_failure_is_a_warn_event_on_restact_guest_boot();
+    batch!(
+        b6c7a_py_runner_registration_failure_warning_byte_identical,
+        b6c7a_json_format_py_runner_registration_failure_is_a_warn_event_on_restact_boot,
+        b6c7a_js_seed_failure_carries_the_js_interpreters_own_error_text_on_one_line,
+        b6c7a_json_format_js_seed_failure_is_a_warn_event_on_restact_guest_boot,
+    );
 }
 
 #[test]
 fn adr0100_b6_c7a_secrets_bootstrap_batch_08() {
-    b6c7a_json_format_js_seed_failure_sentinel_always_rides_a_guest_prefixed_target();
-    b6c7a_py_seed_failure_carries_the_interpreters_own_error_text_via_the_js_runner();
-    b6c7a_json_format_wasm_seed_validation_failure_is_a_warn_event_on_restact_guest_boot();
-    b6c7a_json_format_wasm_seed_disallowed_import_is_a_warn_event_on_restact_guest_boot();
+    batch!(
+        b6c7a_json_format_js_seed_failure_sentinel_always_rides_a_guest_prefixed_target,
+        b6c7a_py_seed_failure_carries_the_interpreters_own_error_text_via_the_js_runner,
+        b6c7a_json_format_wasm_seed_validation_failure_is_a_warn_event_on_restact_guest_boot,
+        b6c7a_json_format_wasm_seed_disallowed_import_is_a_warn_event_on_restact_guest_boot,
+    );
 }
 
 #[test]
 fn adr0100_b6_c7a_secrets_bootstrap_batch_09() {
-    b6c7a_json_format_object_seed_cap_refusal_is_a_warn_event_on_restact_boot();
-    b6c7a_a_valid_component_entry_seeds_without_a_warning();
-    b6c7a_an_absent_optional_file_is_a_warning_naming_the_entry();
-    b6c7a_json_format_an_absent_optional_file_is_a_warn_event_on_restact_boot();
+    batch!(
+        b6c7a_json_format_object_seed_cap_refusal_is_a_warn_event_on_restact_boot,
+        b6c7a_a_valid_component_entry_seeds_without_a_warning,
+        b6c7a_an_absent_optional_file_is_a_warning_naming_the_entry,
+        b6c7a_json_format_an_absent_optional_file_is_a_warn_event_on_restact_boot,
+    );
 }
 
 #[test]
 fn adr0100_b6_c7a_secrets_bootstrap_batch_10() {
-    b6c7a_restact_log_error_hides_the_bootstrap_warn_but_not_the_secrets_fatal();
-    b6c7a_restact_secrets_off_silences_the_secrets_fatal_line();
-    b6c7a_every_site_has_pinned_level_target_and_args();
-    b6c7a_facade_mints_the_new_target_constants();
+    batch!(
+        b6c7a_restact_log_error_hides_the_bootstrap_warn_but_not_the_secrets_fatal,
+        b6c7a_restact_secrets_off_silences_the_secrets_fatal_line,
+        b6c7a_every_site_has_pinned_level_target_and_args,
+        b6c7a_facade_mints_the_new_target_constants,
+    );
 }
 
 #[test]
 fn adr0100_b6_c7a_secrets_bootstrap_batch_11() {
-    b6c7a_zero_eprintln_survives_in_secrets_rs_production_code();
-    b6c7a_zero_eprintln_survives_in_bootstrap_rs_production_code();
+    batch!(
+        b6c7a_zero_eprintln_survives_in_secrets_rs_production_code,
+        b6c7a_zero_eprintln_survives_in_bootstrap_rs_production_code,
+    );
 }
 
 #[cfg(not(feature = "openbao"))]
 #[test]
 fn adr0100_b6_c7a_secrets_bootstrap_batch_12() {
-    b6c7a_openbao_not_compiled_fatal_byte_identical();
-    b6c7a_json_format_openbao_not_compiled_is_an_error_event_on_restact_secrets();
+    batch!(
+        b6c7a_openbao_not_compiled_fatal_byte_identical,
+        b6c7a_json_format_openbao_not_compiled_is_an_error_event_on_restact_secrets,
+    );
 }
 
 #[cfg(feature = "openbao")]
 #[test]
 fn adr0100_b6_c7a_secrets_bootstrap_batch_13() {
-    b6c7a_openbao_token_file_unset_fatal_byte_identical();
-    b6c7a_json_format_openbao_token_file_unset_is_an_error_event_on_restact_secrets();
-    b6c7a_openbao_url_missing_mount_path_fatal_byte_identical();
-    b6c7a_json_format_openbao_url_missing_mount_path_is_an_error_event_on_restact_secrets();
+    batch!(
+        b6c7a_openbao_token_file_unset_fatal_byte_identical,
+        b6c7a_json_format_openbao_token_file_unset_is_an_error_event_on_restact_secrets,
+        b6c7a_openbao_url_missing_mount_path_fatal_byte_identical,
+        b6c7a_json_format_openbao_url_missing_mount_path_is_an_error_event_on_restact_secrets,
+    );
 }
 
 #[cfg(feature = "openbao")]
 #[test]
 fn adr0100_b6_c7a_secrets_bootstrap_batch_14() {
-    b6c7a_openbao_ping_unreachable_fatal_byte_pinned_os_error_masked();
-    b6c7a_json_format_openbao_ping_unreachable_is_an_error_event_on_restact_secrets();
-    b6c7b_sec_openbao_boot_check_never_leaks_a_percent_normalized_equals_sign_password();
-    sec_b1_openbao_runtime_transport_error_never_leaks_a_percent_normalized_password_in_the_503_detail();
+    batch!(
+        b6c7a_openbao_ping_unreachable_fatal_byte_pinned_os_error_masked,
+        b6c7a_json_format_openbao_ping_unreachable_is_an_error_event_on_restact_secrets,
+        b6c7b_sec_openbao_boot_check_never_leaks_a_percent_normalized_equals_sign_password,
+        sec_b1_openbao_runtime_transport_error_never_leaks_a_percent_normalized_password_in_the_503_detail,
+    );
 }
 
 #[cfg(feature = "openbao")]
 #[test]
 fn adr0100_b6_c7a_secrets_bootstrap_batch_15() {
-    sec_m1_openbao_metadata_parse_arm_never_echoes_the_response_body_into_the_503_detail();
+    batch!(
+        sec_m1_openbao_metadata_parse_arm_never_echoes_the_response_body_into_the_503_detail,
+    );
 }

@@ -327,29 +327,37 @@ fn the_body_cap_with_verification_live_draws_no_warning() {
 
 #[test]
 fn webhook_durable_store_boot_batch_01() {
-    webhook_verification_explicitly_on_the_in_memory_store_refuses_boot();
-    webhook_verification_unset_on_the_in_memory_store_boots_without_the_token_and_warns();
-    webhook_verification_explicitly_off_on_the_in_memory_store_boots_silently();
-    webhook_verification_unset_on_the_filesystem_store_is_offered_without_a_warning();
+    batch!(
+        webhook_verification_explicitly_on_the_in_memory_store_refuses_boot,
+        webhook_verification_unset_on_the_in_memory_store_boots_without_the_token_and_warns,
+        webhook_verification_explicitly_off_on_the_in_memory_store_boots_silently,
+        webhook_verification_unset_on_the_filesystem_store_is_offered_without_a_warning,
+    );
 }
 
 #[test]
 fn webhook_durable_store_boot_batch_02() {
-    webhook_verification_off_on_the_in_memory_store_boots();
-    http_verbs_on_with_the_switch_off_boot_on_the_in_memory_store();
-    the_switch_on_without_a_mount_boots_on_the_in_memory_store_with_the_no_mount_warning();
-    the_switch_on_with_http_verbs_off_boots_on_the_in_memory_store_with_the_inert_warning();
+    batch!(
+        webhook_verification_off_on_the_in_memory_store_boots,
+        http_verbs_on_with_the_switch_off_boot_on_the_in_memory_store,
+        the_switch_on_without_a_mount_boots_on_the_in_memory_store_with_the_no_mount_warning,
+        the_switch_on_with_http_verbs_off_boots_on_the_in_memory_store_with_the_inert_warning,
+    );
 }
 
 #[test]
 fn webhook_durable_store_boot_batch_03() {
-    webhook_verification_on_the_filesystem_store_boots_and_the_caps_take_effect_silently();
-    a_bad_cap_refuses_boot_with_the_switch_off();
-    a_valid_cap_with_the_switch_off_warns_that_it_has_no_effect();
-    caps_warn_when_the_switch_is_on_but_verification_is_not_offered();
+    batch!(
+        webhook_verification_on_the_filesystem_store_boots_and_the_caps_take_effect_silently,
+        a_bad_cap_refuses_boot_with_the_switch_off,
+        a_valid_cap_with_the_switch_off_warns_that_it_has_no_effect,
+        caps_warn_when_the_switch_is_on_but_verification_is_not_offered,
+    );
 }
 
 #[test]
 fn webhook_durable_store_boot_batch_04() {
-    the_body_cap_with_verification_live_draws_no_warning();
+    batch!(
+        the_body_cap_with_verification_live_draws_no_warning,
+    );
 }

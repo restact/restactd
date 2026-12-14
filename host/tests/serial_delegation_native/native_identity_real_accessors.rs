@@ -8,7 +8,7 @@
 //! `real_principal() -> &Principal`, `subject_kind() -> restactd::SubjectForm`, `subject() -> Result<Option<String>,
 //! InvocationError>`, `set_subject(name)` -> `Result<(), InvocationError>`.
 //!
-//! Run with `cargo test -p restactd --test native_identity_real_accessors`.
+//! Run with `cargo test -p restactd --test serial_delegation_native -- native_identity_real_accessors::`.
 
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
@@ -274,11 +274,15 @@ fn set_subject_without_the_consent_scope_is_refused_and_stores_nothing() {
 
 #[test]
 fn native_identity_real_accessors_batch_01() {
-    the_real_accessors_answer_the_real_identity_and_the_defaults_do_not();
+    batch!(
+        the_real_accessors_answer_the_real_identity_and_the_defaults_do_not,
+    );
 }
 
 #[test]
 fn native_identity_real_accessors_batch_02() {
-    set_subject_names_the_caller_for_a_prop_matcher();
-    set_subject_without_the_consent_scope_is_refused_and_stores_nothing();
+    batch!(
+        set_subject_names_the_caller_for_a_prop_matcher,
+        set_subject_without_the_consent_scope_is_refused_and_stores_nothing,
+    );
 }

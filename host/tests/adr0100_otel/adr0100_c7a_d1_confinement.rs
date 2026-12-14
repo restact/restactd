@@ -70,6 +70,8 @@ fn adr0100_c7a_d1_control_telemetry_rs_does_name_the_crates() {
 
 #[test]
 fn adr0100_c7a_d1_confinement_batch_01() {
-    adr0100_c7a_d1_opentelemetry_named_only_in_telemetry_rs();
-    adr0100_c7a_d1_control_telemetry_rs_does_name_the_crates();
+    batch!(
+        adr0100_c7a_d1_opentelemetry_named_only_in_telemetry_rs,
+        adr0100_c7a_d1_control_telemetry_rs_does_name_the_crates,
+    );
 }

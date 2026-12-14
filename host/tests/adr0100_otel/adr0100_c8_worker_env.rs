@@ -28,6 +28,7 @@
 //! fail; the exit-0 and no-error halves hold today and are mutation-checked
 //! (state-C8.md records the mutations).
 
+#![cfg(feature = "otel")]
 use crate::c8_support;
 
 use crate::private_tempdir;

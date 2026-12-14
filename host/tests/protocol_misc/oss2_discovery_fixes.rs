@@ -194,20 +194,26 @@ fn a_non_boolean_disable_events_value_refuses_boot() {
 
 #[test]
 fn oss2_discovery_fixes_batch_01() {
-    js_pinned_runner_that_fails_to_register_withdraws_the_tier();
-    py_pinned_runner_that_fails_to_register_withdraws_the_tier();
-    js_pinned_runner_file_absent_withdraws_the_tier();
+    batch!(
+        js_pinned_runner_that_fails_to_register_withdraws_the_tier,
+        py_pinned_runner_that_fails_to_register_withdraws_the_tier,
+        js_pinned_runner_file_absent_withdraws_the_tier,
+    );
 }
 
 #[test]
 fn oss2_discovery_fixes_batch_02() {
-    py_pinned_runner_file_absent_withdraws_the_tier();
-    js_policy_write_succeeds_on_a_withdrawn_tier_in_process();
-    js_policy_write_succeeds_on_a_withdrawn_tier_under_process_isolation();
+    batch!(
+        py_pinned_runner_file_absent_withdraws_the_tier,
+        js_policy_write_succeeds_on_a_withdrawn_tier_in_process,
+        js_policy_write_succeeds_on_a_withdrawn_tier_under_process_isolation,
+    );
 }
 
 #[test]
 fn oss2_discovery_fixes_batch_03() {
-    py_policy_write_succeeds_on_a_withdrawn_tier_in_process();
-    a_non_boolean_disable_events_value_refuses_boot();
+    batch!(
+        py_policy_write_succeeds_on_a_withdrawn_tier_in_process,
+        a_non_boolean_disable_events_value_refuses_boot,
+    );
 }

@@ -16,7 +16,7 @@
 //!
 //! The scan is deliberately independent of the host crate's API, so it runs rather than failing
 //! to compile.
-//! Run with `cargo test -p restactd --test adr0119_compile_cache_static`.
+//! Run with `cargo test -p restactd --test static_guards -- adr0119_compile_cache_static::`.
 
 use std::path::{Path, PathBuf};
 
@@ -545,7 +545,7 @@ fn closure(name: &str, files: &Files) -> Vec<String> {
     seen
 }
 
-/// Every host spawn of the file is covered by a lock: it includes or imports the helper, takes the lock at least as
+/// Every host spawn of the file is covered by a lock: it includes the helper, takes the lock at least as
 /// often as it has spawn lines, and marks a host warm somewhere.
 fn takes_lock(f: &Facts) -> bool {
     let has_helper = f.code.lines().any(|l| {
@@ -737,39 +737,47 @@ fn the_blob_and_compile_hash_stays_optimized_in_dev_builds() {
 
 #[test]
 fn adr0119_compile_cache_static_batch_01() {
-    wasmtimes_own_cache_is_never_configured();
-    only_compile_cache_rs_compiles_components();
-    the_host_crate_never_deserializes_compiled_code_and_has_no_unsafe();
-    the_host_manifest_still_inherits_the_workspace_lints();
-    the_scanner_keeps_production_code_after_a_test_module_declaration_and_block();
-    the_scan_covers_production_code_below_an_inline_test_module_in_the_real_sse_rs();
+    batch!(
+        wasmtimes_own_cache_is_never_configured,
+        only_compile_cache_rs_compiles_components,
+        the_host_crate_never_deserializes_compiled_code_and_has_no_unsafe,
+        the_host_manifest_still_inherits_the_workspace_lints,
+        the_scanner_keeps_production_code_after_a_test_module_declaration_and_block,
+        the_scan_covers_production_code_below_an_inline_test_module_in_the_real_sse_rs,
+    );
 }
 
 #[test]
 fn adr0119_compile_cache_static_batch_02() {
-    wasmtime_is_built_without_its_cache_feature_in_every_manifest();
-    wasmtimes_cache_crate_is_not_in_the_resolved_dependency_graph();
-    clippy_forbids_every_direct_component_compile_outside_the_one_allowed_site();
-    the_cranelift_compile_path_stays_optimized_in_dev_builds();
-    every_dev_profile_override_names_a_crate_in_cargo_lock();
-    runner_booting_suites_serialize_their_first_compile();
+    batch!(
+        wasmtime_is_built_without_its_cache_feature_in_every_manifest,
+        wasmtimes_cache_crate_is_not_in_the_resolved_dependency_graph,
+        clippy_forbids_every_direct_component_compile_outside_the_one_allowed_site,
+        the_cranelift_compile_path_stays_optimized_in_dev_builds,
+        every_dev_profile_override_names_a_crate_in_cargo_lock,
+        runner_booting_suites_serialize_their_first_compile,
+    );
 }
 
 #[test]
 fn adr0119_compile_cache_static_batch_03() {
-    lock_rule_flags_a_runner_spawner_without_the_lock();
-    lock_rule_passes_a_spawner_that_takes_the_lock();
-    lock_rule_ignores_commented_needles_and_spawners_without_a_runner();
-    lock_rule_accepts_a_suite_whose_spawn_helper_takes_the_lock_and_names_the_unlocked_helper();
-    lock_rule_accepts_an_exempt_suite_and_rejects_a_stale_exemption();
-    lock_rule_flags_a_host_started_in_a_working_directory_though_no_line_names_a_runner();
+    batch!(
+        lock_rule_flags_a_runner_spawner_without_the_lock,
+        lock_rule_passes_a_spawner_that_takes_the_lock,
+        lock_rule_ignores_commented_needles_and_spawners_without_a_runner,
+        lock_rule_accepts_a_suite_whose_spawn_helper_takes_the_lock_and_names_the_unlocked_helper,
+        lock_rule_accepts_an_exempt_suite_and_rejects_a_stale_exemption,
+        lock_rule_flags_a_host_started_in_a_working_directory_though_no_line_names_a_runner,
+    );
 }
 
 #[test]
 fn adr0119_compile_cache_static_batch_04() {
-    lock_rule_wants_a_lock_at_every_spawn_line_of_a_file();
-    lock_rule_wants_a_helper_using_suite_to_lock_its_own_spawns();
-    lock_rule_does_not_count_a_lock_named_in_a_trailing_comment();
-    lock_rule_skips_an_opted_out_spawn_line_and_a_compile_child_naming();
-    the_blob_and_compile_hash_stays_optimized_in_dev_builds();
+    batch!(
+        lock_rule_wants_a_lock_at_every_spawn_line_of_a_file,
+        lock_rule_wants_a_helper_using_suite_to_lock_its_own_spawns,
+        lock_rule_does_not_count_a_lock_named_in_a_trailing_comment,
+        lock_rule_skips_an_opted_out_spawn_line_and_a_compile_child_naming,
+        the_blob_and_compile_hash_stays_optimized_in_dev_builds,
+    );
 }

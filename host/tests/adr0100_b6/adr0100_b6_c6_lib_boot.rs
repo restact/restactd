@@ -1239,6 +1239,11 @@ struct PipedHostProc {
 }
 
 impl PipedHostProc {
+    /// Start the real `restactd` binary with a fresh data dir on its own
+    /// ephemeral port, and wait for `/healthz` -- mirrors every sibling
+    /// cluster's own `HostProc::start`. `extra_env` entries are applied
+    /// AFTER the default `RESTACT_DATA_DIR`, so a caller can override it
+    /// (e.g. to point at a pre-made unwritable directory).
     fn start(extra_env: &[(&str, &str)]) -> Self {
         let data = private_tempdir::private_tempdir();
         let bin = env!("CARGO_BIN_EXE_restactd");
@@ -1303,6 +1308,8 @@ impl PipedHostProc {
         String::from_utf8_lossy(&self.stderr_buf.lock().expect("log mutex")).into_owned()
     }
 
+    /// Poll until the captured buffer stops growing, instead of guessing a
+    /// fixed sleep (identical rationale to every sibling suite's `settle`).
     fn settle(&self) {
         let mut last = self.stderr_buf.lock().expect("log mutex").len();
         let mut stable = 0;
@@ -1893,68 +1900,86 @@ fn b6c6_eprintln_allowlist_is_exactly_p_and_register_route() {
 
 #[test]
 fn adr0100_b6_c6_lib_boot_batch_01() {
-    b6c6_data_dir_unwritable_fatal_byte_pinned_os_error_masked_exits_nonzero();
-    b6c6_data_dir_corrupt_deployments_manifest_fatal_exits_nonzero_no_echo_no_overwrite();
-    b6c6_json_format_data_dir_corrupt_deployments_manifest_fatal_is_an_error_event_on_restact_boot();
-    b6c6_data_dir_corrupt_registrations_manifest_fatal_exits_nonzero_no_echo_no_overwrite();
+    batch!(
+        b6c6_data_dir_unwritable_fatal_byte_pinned_os_error_masked_exits_nonzero,
+        b6c6_data_dir_corrupt_deployments_manifest_fatal_exits_nonzero_no_echo_no_overwrite,
+        b6c6_json_format_data_dir_corrupt_deployments_manifest_fatal_is_an_error_event_on_restact_boot,
+        b6c6_data_dir_corrupt_registrations_manifest_fatal_exits_nonzero_no_echo_no_overwrite,
+    );
 }
 
 #[test]
 fn adr0100_b6_c6_lib_boot_batch_02() {
-    b6c6_data_dir_corrupt_format_json_fatal_exits_nonzero();
-    b6c6_unset_data_dir_still_boots_in_memory_no_fatal();
-    b6c6_object_binding_bad_value_warning_byte_identical();
-    b6c6_trusted_header_plus_oidc_auth_warning_byte_identical();
+    batch!(
+        b6c6_data_dir_corrupt_format_json_fatal_exits_nonzero,
+        b6c6_unset_data_dir_still_boots_in_memory_no_fatal,
+        b6c6_object_binding_bad_value_warning_byte_identical,
+        b6c6_trusted_header_plus_oidc_auth_warning_byte_identical,
+    );
 }
 
 #[test]
 fn adr0100_b6_c6_lib_boot_batch_03() {
-    b6c6_shutdown_signal_notice_byte_identical_on_real_sigterm();
-    b6c6_governed_creation_fatal_byte_identical_and_exits_nonzero();
-    b6c6_lock_establishment_fatal_pair_byte_pinned_and_exits_nonzero();
-    b6c6_stripe_seed_fatal_pair_gives_the_seed_remedy_and_exits_nonzero();
+    batch!(
+        b6c6_shutdown_signal_notice_byte_identical_on_real_sigterm,
+        b6c6_governed_creation_fatal_byte_identical_and_exits_nonzero,
+        b6c6_lock_establishment_fatal_pair_byte_pinned_and_exits_nonzero,
+        b6c6_stripe_seed_fatal_pair_gives_the_seed_remedy_and_exits_nonzero,
+    );
 }
 
 #[test]
 fn adr0100_b6_c6_lib_boot_batch_04() {
-    b6c6_json_format_lock_establishment_fatal_pair_are_error_events_on_restact_boot();
-    b6c6_oidc_jwks_url_not_https_error_byte_identical();
-    b6c6_json_format_oidc_jwks_url_not_https_error_is_an_error_event_on_restact_boot();
-    b6c6_oidc_jwt_header_invalid_error_byte_identical();
+    batch!(
+        b6c6_json_format_lock_establishment_fatal_pair_are_error_events_on_restact_boot,
+        b6c6_oidc_jwks_url_not_https_error_byte_identical,
+        b6c6_json_format_oidc_jwks_url_not_https_error_is_an_error_event_on_restact_boot,
+        b6c6_oidc_jwt_header_invalid_error_byte_identical,
+    );
 }
 
 #[test]
 fn adr0100_b6_c6_lib_boot_batch_05() {
-    b6c6_oidc_partially_configured_warning_byte_identical();
-    b6c6_oidc_rejected_token_never_echoes_the_callers_kid_iss_aud_sub_sentinel();
-    b6c6_json_format_oidc_rejected_token_sentinel_never_echoed_is_a_warn_event_on_restact_auth();
-    b6c6_coordinator_locks_worker_reachable_never_leaks_to_parent_stdout();
+    batch!(
+        b6c6_oidc_partially_configured_warning_byte_identical,
+        b6c6_oidc_rejected_token_never_echoes_the_callers_kid_iss_aud_sub_sentinel,
+        b6c6_json_format_oidc_rejected_token_sentinel_never_echoed_is_a_warn_event_on_restact_auth,
+        b6c6_coordinator_locks_worker_reachable_never_leaks_to_parent_stdout,
+    );
 }
 
 #[test]
 fn adr0100_b6_c6_lib_boot_batch_06() {
-    b6c6_json_format_object_binding_warning_is_a_warn_event_on_restact_boot();
-    b6c6_json_format_trusted_header_oidc_warning_is_a_warn_event_on_restact_boot();
-    b6c6_json_format_governed_creation_fatal_is_an_error_event_on_restact_boot();
-    b6c6_json_format_shutdown_notice_is_an_info_event_on_restact_lifecycle();
+    batch!(
+        b6c6_json_format_object_binding_warning_is_a_warn_event_on_restact_boot,
+        b6c6_json_format_trusted_header_oidc_warning_is_a_warn_event_on_restact_boot,
+        b6c6_json_format_governed_creation_fatal_is_an_error_event_on_restact_boot,
+        b6c6_json_format_shutdown_notice_is_an_info_event_on_restact_lifecycle,
+    );
 }
 
 #[test]
 fn adr0100_b6_c6_lib_boot_batch_07() {
-    b6c6_restact_log_error_hides_the_warn_object_binding_line_but_not_the_governed_creation_fatal();
-    b6c6_restact_boot_off_hides_the_boot_warnings();
-    b6c6_every_site_has_pinned_level_target_and_args();
-    b6c6_facade_mints_the_new_target_constants();
+    batch!(
+        b6c6_restact_log_error_hides_the_warn_object_binding_line_but_not_the_governed_creation_fatal,
+        b6c6_restact_boot_off_hides_the_boot_warnings,
+        b6c6_every_site_has_pinned_level_target_and_args,
+        b6c6_facade_mints_the_new_target_constants,
+    );
 }
 
 #[test]
 fn adr0100_b6_c6_lib_boot_batch_08() {
-    b6c6_eprintln_allowlist_is_exactly_p_and_register_route();
+    batch!(
+        b6c6_eprintln_allowlist_is_exactly_p_and_register_route,
+    );
 }
 
 #[cfg(feature = "postgres")]
 #[test]
 fn b6c6_database_url_bogus_batch_09() {
-    b6c6_database_url_bogus_fatal_with_postgres_feature();
-    b6c6_json_format_database_url_bogus_fatal_is_an_error_event_on_restact_boot_with_postgres_feature();
+    batch!(
+        b6c6_database_url_bogus_fatal_with_postgres_feature,
+        b6c6_json_format_database_url_bogus_fatal_is_an_error_event_on_restact_boot_with_postgres_feature,
+    );
 }

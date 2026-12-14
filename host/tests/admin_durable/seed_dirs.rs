@@ -4,7 +4,7 @@
 //! `RESTACT_SEED_DIRS` can put content in the store.
 //!
 //! Cases that need the JS runner or the demo verb skip without it; `RESTACT_REQUIRE_JS=1` /
-//! `RESTACT_REQUIRE_DEMO=1` turn the skip into a failure. Run: `cargo test -p restactd --test seed_dirs`.
+//! `RESTACT_REQUIRE_DEMO=1` turn the skip into a failure. Run: `cargo test -p restactd --test admin_durable -- seed_dirs::`.
 
 use crate::private_tempdir;
 use crate::require_artifact;
@@ -1130,47 +1130,59 @@ fn in_process_and_process_isolation_store_the_same_state() {
 
 #[test]
 fn seed_dirs_batch_01() {
-    unset_or_empty_variable_seeds_nothing_and_the_tiers_still_register();
-    examples_switch_alone_seeds_nothing();
-    object_entries_are_written_as_anonymous_with_members_text_and_policy_as_written();
-    script_entries_get_the_documented_defaults_and_options();
+    batch!(
+        unset_or_empty_variable_seeds_nothing_and_the_tiers_still_register,
+        examples_switch_alone_seeds_nothing,
+        object_entries_are_written_as_anonymous_with_members_text_and_policy_as_written,
+        script_entries_get_the_documented_defaults_and_options,
+    );
 }
 
 #[test]
 fn seed_dirs_batch_02() {
-    wasm_entries_deploy_with_their_grants_and_calls();
-    a_restart_over_the_same_data_dir_reapplies_without_duplicating();
-    a_route_a_tenant_deployed_first_is_refused_and_keeps_its_owner();
-    strict_binding_refuses_a_seed_on_a_tenant_anchor_and_creates_an_absent_one();
+    batch!(
+        wasm_entries_deploy_with_their_grants_and_calls,
+        a_restart_over_the_same_data_dir_reapplies_without_duplicating,
+        a_route_a_tenant_deployed_first_is_refused_and_keeps_its_owner,
+        strict_binding_refuses_a_seed_on_a_tenant_anchor_and_creates_an_absent_one,
+    );
 }
 
 #[test]
 fn seed_dirs_batch_03() {
-    a_tenant_object_whose_policy_excludes_anonymous_refuses_the_seed();
-    every_plan_error_exits_one_and_writes_nothing();
-    a_refused_plan_under_process_isolation_also_exits_one();
-    a_fifo_named_as_a_module_or_text_file_is_refused_promptly();
+    batch!(
+        a_tenant_object_whose_policy_excludes_anonymous_refuses_the_seed,
+        every_plan_error_exits_one_and_writes_nothing,
+        a_refused_plan_under_process_isolation_also_exits_one,
+        a_fifo_named_as_a_module_or_text_file_is_refused_promptly,
+    );
 }
 
 #[test]
 fn seed_dirs_batch_04() {
-    symlinks_inside_the_root_resolve_including_a_configmap_layout();
-    objects_and_verbs_under_the_secrets_mount_are_refused_at_plan();
-    a_script_over_256_kib_and_a_module_over_10_mib_are_refused_at_plan();
-    optional_entries_with_a_missing_file_or_an_absent_tier_skip_and_the_boot_is_healthy();
+    batch!(
+        symlinks_inside_the_root_resolve_including_a_configmap_layout,
+        objects_and_verbs_under_the_secrets_mount_are_refused_at_plan,
+        a_script_over_256_kib_and_a_module_over_10_mib_are_refused_at_plan,
+        optional_entries_with_a_missing_file_or_an_absent_tier_skip_and_the_boot_is_healthy,
+    );
 }
 
 #[test]
 fn seed_dirs_batch_05() {
-    a_hook_seeded_in_an_earlier_directory_fires_on_an_object_seeded_in_a_later_one();
-    reset_applies_the_seeds_again_and_a_broken_manifest_wipes_nothing();
-    a_required_entry_that_fails_after_the_wipe_answers_500_and_the_host_keeps_serving();
-    audit_counts_seeds_as_host_bootstrap_only_with_the_same_seed_dirs();
+    batch!(
+        a_hook_seeded_in_an_earlier_directory_fires_on_an_object_seeded_in_a_later_one,
+        reset_applies_the_seeds_again_and_a_broken_manifest_wipes_nothing,
+        a_required_entry_that_fails_after_the_wipe_answers_500_and_the_host_keeps_serving,
+        audit_counts_seeds_as_host_bootstrap_only_with_the_same_seed_dirs,
+    );
 }
 
 #[test]
 fn seed_dirs_batch_06() {
-    audit_does_not_count_a_seed_whose_policy_a_tenant_changed_as_host_bootstrap();
-    audit_refuses_a_malformed_route_byte_bound_as_a_configuration_error();
-    in_process_and_process_isolation_store_the_same_state();
+    batch!(
+        audit_does_not_count_a_seed_whose_policy_a_tenant_changed_as_host_bootstrap,
+        audit_refuses_a_malformed_route_byte_bound_as_a_configuration_error,
+        in_process_and_process_isolation_store_the_same_state,
+    );
 }

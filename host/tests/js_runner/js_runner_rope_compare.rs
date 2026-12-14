@@ -124,7 +124,9 @@ fn a_different_value_is_still_allowed() {
 
 #[test]
 fn js_runner_rope_compare_batch_01() {
-    a_banned_value_built_as_a_rope_over_512_characters_is_denied();
-    the_same_check_on_a_flat_string_denies();
-    a_different_value_is_still_allowed();
+    batch!(
+        a_banned_value_built_as_a_rope_over_512_characters_is_denied,
+        the_same_check_on_a_flat_string_denies,
+        a_different_value_is_still_allowed,
+    );
 }

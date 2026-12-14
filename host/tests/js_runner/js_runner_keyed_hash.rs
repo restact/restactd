@@ -350,19 +350,23 @@ fn verb_wasi_ctx_does_not_install_a_secure_random_source() {
 
 #[test]
 fn js_runner_keyed_hash_batch_01() {
-    colliding_string_keys_in_a_map_cost_linear_fuel();
-    colliding_string_keys_as_property_names_cost_linear_fuel();
-    colliding_number_keys_in_a_map_cost_linear_fuel();
-    spread_keys_cost_linear_fuel_in_a_map_and_as_property_names();
-    the_crafted_numbers_share_one_old_hash_and_are_distinct();
-    wide_keys_built_at_run_time_equal_the_literal_ones();
+    batch!(
+        colliding_string_keys_in_a_map_cost_linear_fuel,
+        colliding_string_keys_as_property_names_cost_linear_fuel,
+        colliding_number_keys_in_a_map_cost_linear_fuel,
+        spread_keys_cost_linear_fuel_in_a_map_and_as_property_names,
+        the_crafted_numbers_share_one_old_hash_and_are_distinct,
+        wide_keys_built_at_run_time_equal_the_literal_ones,
+    );
 }
 
 #[test]
 fn js_runner_keyed_hash_batch_02() {
-    math_random_is_equal_across_pinned_instances_and_differs_across_default_ones();
-    the_pinned_seed_has_no_short_cycle();
-    the_runner_draws_56_bytes_per_runtime_and_8_per_context_from_secure_random();
-    the_runner_import_set_is_the_old_one_plus_secure_random();
-    verb_wasi_ctx_does_not_install_a_secure_random_source();
+    batch!(
+        math_random_is_equal_across_pinned_instances_and_differs_across_default_ones,
+        the_pinned_seed_has_no_short_cycle,
+        the_runner_draws_56_bytes_per_runtime_and_8_per_context_from_secure_random,
+        the_runner_import_set_is_the_old_one_plus_secure_random,
+        verb_wasi_ctx_does_not_install_a_secure_random_source,
+    );
 }

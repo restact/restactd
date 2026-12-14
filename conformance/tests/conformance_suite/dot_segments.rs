@@ -1,4 +1,12 @@
-//! Dot segments in the request path (core draft, request-path grammar).
+//! Dot segments in the request path (core draft, request-path grammar). A server that sees the
+//! request-target as the client sent it refuses a `.` or `..` segment, literal or percent-encoded,
+//! with `400 invalid-input`. A server whose platform normalizes first serves the normalized path
+//! and still refuses a dot name that remains (`..:noise`). `RESTACT_CONFORMANCE_NORMALIZED_PATHS=1`
+//! switches the runner to the second rule.
+//!
+//! Each stub below breaks the rule in one way, so a check fails for the rule and not for plumbing.
+//! Every stub records the targets it saw: a test that never reached the wire as dotted would
+//! otherwise pass for a server that normalizes in the client.
 
 use crate::stub::{self, dummy_fixture, percent_decode, run_conformance_args, serve, Reply, Req};
 use serde_json::json;
@@ -8,15 +16,27 @@ const FLAG: &str = "RESTACT_CONFORMANCE_NORMALIZED_PATHS";
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Server {
+    /// Sees the raw target: refuses every dot segment and every remaining dot name.
     Strict,
+    /// Platform-normalized: removes dot segments (encoded ones too), serves the result, and still
+    /// refuses a dot name that remains.
     Normalizing,
+    /// Normalizes like `Normalizing` but serves a remaining dot name.
     NormalizesAndServesRemainder,
+    /// Refuses only dot segments written literally.
     LiteralOnly,
+    /// Refuses nothing and serves the path as sent.
     Lax,
+    /// Keeps whole `.`/`..` segments as ordinary names (no removal) and refuses only a dot name
+    /// before a colon.
     KeepsNames,
+    /// Removes literal dot segments only and refuses a remaining encoded dot with 400.
     PartialNormalizer,
+    /// Normalizes, then checks the remainder undecoded, so `%2E%2E:noise` reaches a name.
     UndecodedRemainder,
+    /// Normalizing, but no fixture verb is ever stored: the clean probe is 404.
     NothingDeployed,
+    /// Normalizes, but a path that held a dot segment answers 2xx with a different body.
     WrongBody,
 }
 
@@ -30,6 +50,7 @@ fn problem(status: u16, code: &str) -> Reply {
     }
 }
 
+/// The segment's name: what precedes the verb colon.
 fn name_is_dot(seg: &str, decode: bool) -> bool {
     let s = if decode { percent_decode(seg) } else { seg.to_string() };
     matches!(s.split(':').next(), Some(".") | Some(".."))
@@ -49,6 +70,7 @@ fn removed(path: &str) -> String {
     format!("/{}", out.join("/"))
 }
 
+/// Routes the runner deployed through `POST /v1/modules?verb=...`, as a stored fixture would be.
 type Deployed = Arc<Mutex<Vec<String>>>;
 
 fn answer(path: &str, deployed: &Deployed) -> Reply {
@@ -59,6 +81,7 @@ fn answer(path: &str, deployed: &Deployed) -> Reply {
     }
 }
 
+/// A literal dot segment removed, an encoded one kept.
 fn removed_literal(path: &str) -> String {
     let mut out: Vec<&str> = Vec::new();
     for seg in path.split('/').skip(1) {
@@ -156,6 +179,7 @@ fn run(kind: Server, normalized: bool, args: &[&str]) -> (stub::Report, Vec<Stri
         ("RESTACT_FIX_WC", dummy_fixture(dir.path(), "wc.wasm")),
         ("RESTACT_FIX_NET", dummy_fixture(dir.path(), "net.wasm")),
     ];
+    // Flag mode probes a verb the runner deployed, so setup runs; default mode needs none.
     if normalized {
         env.push((FLAG, "1".to_string()));
     } else {
@@ -204,6 +228,7 @@ fn default_raw_target_mode_matrix_wire_targets_and_bare_400() {
         let (rep, _) = run(*kind, false, &[]);
         assert_eq!(tags(&rep), want.map(String::from), "{label}: {}", rep.dump());
     }
+    // Default mode is the raw-target rule: serving the normalized path is not refusing.
     let (rep_norm, _) = run(Server::Normalizing, false, &[]);
     assert_eq!(rep_norm.tag("CORE/ADDR-03"), "FAIL", "Normalizing default: {}", rep_norm.dump());
     assert_eq!(rep_norm.tag("CORE/ADDR-04"), "FAIL", "Normalizing default: {}", rep_norm.dump());
@@ -217,6 +242,7 @@ fn default_raw_target_mode_matrix_wire_targets_and_bare_400() {
             );
         }
         if req.path().contains("..") || req.path().contains("/./") || req.path().to_ascii_lowercase().contains("%2e") {
+            // A bare 400 without the problem code is not the draft's refusal.
             return Reply::json(400, json!({"title": "bad request"}));
         }
         answer(req.path(), &Deployed::default())
@@ -236,6 +262,7 @@ fn default_raw_target_mode_matrix_wire_targets_and_bare_400() {
 fn normalized_flag_mode_server_matrix() {
     let exact_cases: &[(&str, Server, [&str; 3])] = &[
         ("Normalizing passes all three", Server::Normalizing, ["PASS", "PASS", "PASS"]),
+        // `..:noise` survives URL parsing; serving it is the one thing the exemption never allows.
         ("NormalizesAndServesRemainder fails ADDR-05", Server::NormalizesAndServesRemainder, ["PASS", "PASS", "FAIL"]),
         ("PartialNormalizer passes all three", Server::PartialNormalizer, ["PASS", "PASS", "PASS"]),
     ];
@@ -244,8 +271,10 @@ fn normalized_flag_mode_server_matrix() {
         assert_eq!(tags(&rep), want.map(String::from), "{label}: {}", rep.dump());
     }
 
+    #[allow(clippy::type_complexity, reason = "a table row; a named struct would only repeat the column list")]
     let partial_cases: &[(&str, Server, &[(&str, &str)])] = &[
         ("Lax still fails ADDR-05", Server::Lax, &[("CORE/ADDR-05", "FAIL")]),
+        // The clean fixture answers 200 and the dotted path 404: the server never removed the segment.
         ("KeepsNames fails ADDR-03 and ADDR-04", Server::KeepsNames, &[("CORE/ADDR-03", "FAIL"), ("CORE/ADDR-04", "FAIL")]),
         ("NothingDeployed skips ADDR-03 and ADDR-04", Server::NothingDeployed, &[("CORE/ADDR-03", "SKIP"), ("CORE/ADDR-04", "SKIP")]),
         ("WrongBody fails ADDR-03 and ADDR-04", Server::WrongBody, &[("CORE/ADDR-03", "FAIL"), ("CORE/ADDR-04", "FAIL")]),

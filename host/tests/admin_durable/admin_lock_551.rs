@@ -19,7 +19,7 @@
 //! copy outlives a client that gave up, a reset whose client went away still reseeds before the lock
 //! frees, and an anonymous caller is refused 401 even while a reset holds the lock.
 //!
-//! Run with `cargo test -p restactd --test admin_lock_551`.
+//! Run with `cargo test -p restactd --test admin_durable -- admin_lock_551::`.
 
 use crate::private_tempdir;
 
@@ -487,24 +487,30 @@ fn anonymous_checkpoint_during_a_reset_is_401_not_409() {
 
 #[test]
 fn admin_lock_551_batch_01() {
-    reset_during_a_checkpoint_is_refused_and_the_snapshot_verifies_inprocess();
-    reset_during_a_checkpoint_is_refused_and_the_snapshot_verifies_process_isolation();
-    control_parked_checkpoint_without_a_reset_verifies();
-    checkpoint_during_a_reset_is_refused_inprocess();
+    batch!(
+        reset_during_a_checkpoint_is_refused_and_the_snapshot_verifies_inprocess,
+        reset_during_a_checkpoint_is_refused_and_the_snapshot_verifies_process_isolation,
+        control_parked_checkpoint_without_a_reset_verifies,
+        checkpoint_during_a_reset_is_refused_inprocess,
+    );
 }
 
 #[test]
 fn admin_lock_551_batch_02() {
-    checkpoint_during_a_reset_is_refused_process_isolation();
-    checkpoint_is_exempt_from_the_request_timeout_inprocess();
-    checkpoint_is_exempt_from_the_request_timeout_process_isolation();
-    checkpoint_survives_a_client_that_gave_up_inprocess();
+    batch!(
+        checkpoint_during_a_reset_is_refused_process_isolation,
+        checkpoint_is_exempt_from_the_request_timeout_inprocess,
+        checkpoint_is_exempt_from_the_request_timeout_process_isolation,
+        checkpoint_survives_a_client_that_gave_up_inprocess,
+    );
 }
 
 #[test]
 fn admin_lock_551_batch_03() {
-    checkpoint_survives_a_client_that_gave_up_process_isolation();
-    reset_whose_client_left_still_reseeds_inprocess();
-    reset_whose_client_left_still_reseeds_process_isolation();
-    anonymous_checkpoint_during_a_reset_is_401_not_409();
+    batch!(
+        checkpoint_survives_a_client_that_gave_up_process_isolation,
+        reset_whose_client_left_still_reseeds_inprocess,
+        reset_whose_client_left_still_reseeds_process_isolation,
+        anonymous_checkpoint_during_a_reset_is_401_not_409,
+    );
 }

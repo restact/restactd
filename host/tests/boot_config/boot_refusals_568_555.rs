@@ -10,7 +10,7 @@
 //!
 //! No case uses a fixed port. A case where the host must bind asks for port 0 and reads the port off
 //! the boot line; a refusal case reserves an OS-assigned port, and the case that needs `[::1]` held
-//! holds an ephemeral listener there. Run with `cargo test -p restactd --test boot_refusals_568_555`.
+//! holds an ephemeral listener there. Run with `cargo test -p restactd --test boot_config -- boot_refusals_568_555::`.
 
 use crate::drained;
 use crate::private_tempdir;
@@ -298,16 +298,20 @@ fn bind_ipv6_literal_boots_when_available() {
 
 #[test]
 fn boot_refusals_568_555_batch_01() {
-    isolation_process_without_a_durable_store_is_refused_at_boot();
-    isolation_process_with_a_data_dir_still_boots();
-    unknown_isolation_value_is_refused_at_boot();
-    empty_isolation_value_is_refused_at_boot();
+    batch!(
+        isolation_process_without_a_durable_store_is_refused_at_boot,
+        isolation_process_with_a_data_dir_still_boots,
+        unknown_isolation_value_is_refused_at_boot,
+        empty_isolation_value_is_refused_at_boot,
+    );
 }
 
 #[test]
 fn boot_refusals_568_555_batch_02() {
-    bind_name_resolving_to_several_addresses_is_refused();
-    bind_name_never_skips_an_address_another_process_holds();
-    bind_ipv4_literal_boots();
-    bind_ipv6_literal_boots_when_available();
+    batch!(
+        bind_name_resolving_to_several_addresses_is_refused,
+        bind_name_never_skips_an_address_another_process_holds,
+        bind_ipv4_literal_boots,
+        bind_ipv6_literal_boots_when_available,
+    );
 }

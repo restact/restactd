@@ -8,8 +8,9 @@ fail-fast = false
 # One per CPU, as cargo test ran each binary. The first ready run's 3 left the
 # 804 integration tests at 303 s, slower than the old sequential run's ~250 s.
 test-threads = "num-cpus"
-# Warn at 120 s; kill after 600 s. The slowest whole binary is audit_ancestry_392 at ~68 s, so no
-# single test comes near it; the cap only stops a hung test from eating the job's 6 h.
+# Warn at 120 s; kill after 600 s. The slowest test is a batch (js_runner_clock_poll_batch_01, ~150 s
+# with the runners built and the machine busy), so nothing comes near it; the cap only stops a hung
+# test from eating the job's 6 h. A batch that nears 300 s is split, not given more time.
 slow-timeout = { period = "120s", terminate-after = 5 }
 
 [profile.ci.junit]

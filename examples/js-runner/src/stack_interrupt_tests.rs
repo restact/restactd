@@ -142,9 +142,15 @@ pub(crate) fn all_answer(cells: &[(&str, String)], heap: usize, ticks: Option<u3
 
 /// 57f61a1, a4727f8, 5dfe7c8, and deep-chain build controls: iterator-helper and `instanceof` bound-function chains
 /// hit the stack limit without crashing, `Reflect.construct` realm walk runs iteratively, and controls pass.
+/// a4727f8: `instanceof` through a chain of bound functions with no prototype (so no `Symbol.hasInstance` to call)
+/// recurses once per link in the engine without a stack check.
+/// Control for a4727f8: short chains answer, and the answer is right.
+/// Control for 5dfe7c8: short chains give the same answer, and a revoked proxy in the chain still throws a TypeError.
 #[test]
 fn stack_recursion_limits_and_controls() {
     // 57f61a1: iterator helper chains
+    // 57f61a1: a chain of iterator helpers steps the one below it through the built-in iterator fast path, which
+    // calls the native step without a stack check, so a long chain recursed until the native stack ended.
     let chain = |step: &str| {
         format!(
             "function invoke(i){{ var it = [1, 2].values(); for (var k = 0; k < 100000; k++) it = {step}; return String(it.next().done); }}"
@@ -185,6 +191,8 @@ fn stack_recursion_limits_and_controls() {
     assert_eq!(answer(short_bound, BIG_HEAP, None), "ok:true,false,false,false", "a4727f8 short bound instanceof");
 
     // 5dfe7c8: Reflect.construct realm walk over long bound/proxy chains + short/revoked proxy control.
+    // 5dfe7c8: `Reflect.construct` with a `newTarget` that is a long chain of bound functions or proxies looks up its realm
+    // recursively. The fix walks the chain in a loop, so a long chain answers instead of ending the call.
     let bound = |n: u32, proxied: bool| {
         format!(
             "function invoke(i){{ var bind = Function.prototype.bind; var f = function () {{}}; \
@@ -194,6 +202,8 @@ fn stack_recursion_limits_and_controls() {
         )
     };
     all_answer(
+        // A plain proxy chain is not a cell: reading `prototype` or `name` through one recurses in the proxy paths, which no patch here changes.
+        // The proxy branch of the realm walk is reached through bound functions that wrap proxies.
         &[("bound chain", bound(300000, false)), ("bound chain through proxies", bound(100000, true))],
         BIG_HEAP,
         None,
@@ -211,6 +221,8 @@ fn stack_recursion_limits_and_controls() {
     // Control: deep chains build and drop without the recursing call.
     let build_cells: Vec<(&str, String)> = [
         (
+            // Control for the deep cells above: each chain builds to the same depth and is dropped without the call that recurses,
+            // so a red cell is the recursion and not the heap or the build.
             "iterator helper chain",
             "function invoke(i){ var it = [1, 2].values(); for (var k = 0; k < 100000; k++) it = it.map(function (x) { return x; }); return 'built'; }",
         ),
@@ -231,8 +243,13 @@ fn stack_recursion_limits_and_controls() {
 }
 
 /// cfb7229: freeing long symbol chains through WeakMap/FinalizationRegistry, runtime teardown, mixed weak records, and short-chain control.
+/// cfb7229, the fork's `mixedRecords` control: a key that is a WeakMap key, a WeakSet member and a registry target at once, and
+/// whose value is a WeakMap key and the registry's held value and token. The key's weak reference clears when the key goes,
+/// and the held value survives for the cleanup callback.
 #[test]
 fn ccfb7229_weak_symbol_chain_release_and_controls() {
+    // cfb7229: freeing a symbol that is the last reference to the next one, through a WeakMap value or a
+    // FinalizationRegistry token, frees them all by recursion, once a link. The fix queues the weak records.
     let map = "function invoke(i){ var map = new WeakMap(); var first = Symbol('first'); var last = first; var middle; \
         for (var k = 0; k < 100000; k++) { var next = Symbol(); map.set(last, next); if (k == 50000) middle = new WeakRef(next); last = next; next = undefined; } \
         var held = typeof middle.deref(); last = undefined; first = undefined; return held + ':' + middle.deref(); }";
@@ -258,6 +275,8 @@ fn ccfb7229_weak_symbol_chain_release_and_controls() {
             "ok:symbol:undefined:symbol",
         ),
         (
+            // cfb7229: a registry's held values are kept for its cleanup callback while it lives, so a chain of them held by the runtime's
+            // globals is freed when the runtime is, which runs past the call's answer.
             "symbol chain freed with runtime",
             "function invoke(i){ var registry = new FinalizationRegistry(function () {}); var first = Symbol('first'); var last = first; \
              for (var k = 0; k < 100000; k++) { var next = Symbol(); registry.register(last, next); last = next; next = undefined; } \
@@ -265,6 +284,7 @@ fn ccfb7229_weak_symbol_chain_release_and_controls() {
             "ok:built",
         ),
         (
+            // Control for cfb7229: a short chain frees and the weak references clear.
             "short symbol chain control",
             "function invoke(i){ var map = new WeakMap(); var first = Symbol('first'); var last = first; var middle; \
              for (var k = 0; k < 100; k++) { var next = Symbol(); map.set(last, next); if (k == 50) middle = new WeakRef(next); last = next; next = undefined; } \
@@ -293,6 +313,8 @@ fn sloppy(body: &str) -> String {
 /// 5fd1959: a taken `OP_with_*` branch polls the interrupt handler, and bounded loops over the same shapes finish.
 #[test]
 fn c5fd1959_with_branch_polling_and_control() {
+    // 5fd1959: a taken `OP_with_*` branch (a `with` object, or a variable the direct eval declared) jumps without
+    // polling the interrupt handler, so a loop whose only backward branch it is runs past the tick cap.
     let cells = [
         ("eval var store", sloppy("eval('for(;;) var x = 0;')")),
         ("eval var store, indexed", sloppy("var a = [{v:1}]; eval('var j = 0; for(;;) var x = a[j++ & 0].v;')")),
@@ -304,6 +326,8 @@ fn c5fd1959_with_branch_polling_and_control() {
     ];
     all_answer(&cells, MIN_SCRIPT_HEAP_BYTES, Some(TICKS), &|a| cpu_budget(a), "error:cpu-budget (the loop polls)");
     let bounded = sloppy(
+        // Control for 5fd1959: the same shapes with a bounded loop finish with their answer under the cap, so the cells above
+        // reach the branches they name.
         "eval('for (var j = 0; j < 1000; j++) var x = j;'); var o = { y: 0 }; with (o) { for (var k = 0; k < 1000; k++) y = k; } return String(x + o.y);",
     );
     assert_eq!(answer(&bounded, MIN_SCRIPT_HEAP_BYTES, Some(TICKS)), "ok:1998", "bounded control");
@@ -391,8 +415,14 @@ fn all_paths_answer(body: &str, wrap: &dyn Fn(&str) -> String, want: &dyn Fn(&st
 /// All swallowing paths under repeated interrupt loops, single tripped answers, held swallowed interrupts, and ordinary-error controls.
 #[test]
 fn swallowing_paths_interrupt_and_ordinary_error_controls() {
+    // A path entered again and again, each entry spinning until the interrupt: wherever the builtin swallows it the loop goes
+    // on, and the call must still end as `cpu-budget`, not through the backstop.
     all_paths_answer("for (;;) {}", &|s| format!("function invoke(i) {{ for (;;) {{ {s} }} }}"), &|a| cpu_budget(a), "error:cpu-budget (no backstop)");
+    // One swallowed trip, then the script answers: a tripped call is `cpu-budget` whatever it returns. A path whose body never
+    // ran would answer `ok:escaped`, so this also shows each cell reaches its spin.
     all_paths_answer("for (;;) {}", &|s| format!("function invoke(i) {{ {s} return 'escaped'; }}"), &cpu_budget, "cpu-budget");
+    // A script that holds the swallowed interrupt (the `error` of a caught `SuppressedError`, the `false` of
+    // `Reflect.defineProperty`) and returns it still ends `cpu-budget`.
     for script in [
         "function invoke(i) { try { using x = { [Symbol.dispose]() { for (;;) {} } }; throw 1; } catch (e) { return String(e.error); } }",
         "function invoke(i) { return String(Reflect.defineProperty(new Uint8Array(1), 0, { value: { valueOf() { for (;;) {} } } })); }",
@@ -400,6 +430,7 @@ fn swallowing_paths_interrupt_and_ordinary_error_controls() {
         let got = answer(script, MIN_SCRIPT_HEAP_BYTES, Some(TICKS));
         assert!(cpu_budget(&got), "want cpu-budget, got {got}\n  {script}");
     }
+    // Control: with an ordinary error each body runs exactly once and the call answers, so every cell reaches its builtin.
     all_paths_answer(
         "ran++; throw new Error('x');",
         &|s| format!("var ran = 0; function invoke(i) {{ {s} return 'answered:' + ran; }}"),
@@ -411,11 +442,17 @@ fn swallowing_paths_interrupt_and_ordinary_error_controls() {
 /// Patch 0085: interrupts in async-generator resumes and thenable jobs end the job queue and call without becoming catchable rejections.
 #[test]
 fn async_generator_and_thenable_job_interrupts() {
+    // Patch 0085: an interrupt in an async-generator resume or a thenable job (the `finally` of an async generator's `return()`,
+    // the `then` of a thenable that a `for await` awaits) comes out of the job, as it does for a plain `then` handler, and the
+    // queue does not run on. These cells drain the queue as an embedder does, without the runner's stop check before each job, so the engine's own handling is what they show.
     let cells = [
         ("async generator return", "var g = (async function*(){ try { yield 1; } finally { for(;;){} } })(); g.next(); g.return(1);"),
         ("for await", "(async function(){ for await (var x of [{ then(){ for(;;){} } }]) {} })();"),
         ("await of a thenable", "(async function(){ await { then(){ for(;;){} } }; })();"),
         ("then handler (control)", "Promise.resolve().then(function(){ for(;;){} });"),
+        // Patch 0085, the thenable half alone: a thenable that `Promise.resolve` resolves with spins in its `then`, and the promise has
+        // a catch handler. Rejecting the promise with the interrupt would hand it to the handler and the queue would empty; the job
+        // must end with the interrupt instead. The cells above reach the same job but end in `jobs-error` either way.
         ("thenable with catch", "Promise.resolve({ then(){ for(;;){} } }).catch(function(e){});"),
     ];
     let bad: Vec<String> = cells
@@ -426,6 +463,8 @@ fn async_generator_and_thenable_job_interrupts() {
         .collect();
     assert!(bad.is_empty(), "want jobs-error tripped=true\n{}", bad.join("\n"));
 
+    // Patch 0085: an async generator that spins in its first run, from `next()`, ends the call as `cpu-budget` itself, not through
+    // the runner's backstop after a promise was rejected with the interrupt for each spin.
     let got = answer("function invoke(i){ for(;;){ (async function*(){ for(;;){} })().next(); } }", MIN_SCRIPT_HEAP_BYTES, Some(TICKS));
     assert!(cpu_budget(&got), "async generator resume loop: want cpu-budget, got {got}");
 }
@@ -491,18 +530,24 @@ fn prepare_stack_trace_stack_trace_limit_and_capture_trap_trips() {
         ),
         ("captureStackTrace", prepare_loop("Error.captureStackTrace({});")),
         ("an engine error", prepare_loop("try { null.x; } catch (e) {}")),
+        // A hook that never returns is stopped by the trip raised inside it, in a loop so that a dropped trip shows as the backstop (a
+        // tripped call answers `cpu-budget` whatever it returns).
         ("spinning hook / new Error", "function invoke(i){ Error.prepareStackTrace = function () { for (;;) {} }; for (;;) new Error('x'); }".to_string()),
         ("spinning hook / throw", "function invoke(i){ Error.prepareStackTrace = function () { for (;;) {} }; for (;;) { try { throw new Error('x'); } catch (e) {} } }".to_string()),
         ("spinning hook / captureStackTrace", "function invoke(i){ Error.prepareStackTrace = function () { for (;;) {} }; for (;;) Error.captureStackTrace({}); }".to_string()),
         ("spinning hook / engine error", "function invoke(i){ Error.prepareStackTrace = function () { for (;;) {} }; for (;;) { try { null.x; } catch (e) {} } }".to_string()),
+        // The same for the limit's own coercion, which also runs script while an error is built.
         ("spinning stackTraceLimit / new Error", "function invoke(i){ Error.stackTraceLimit = { valueOf() { for (;;) {} } }; for (;;) new Error('x'); }".to_string()),
         ("spinning stackTraceLimit / throw", "function invoke(i){ Error.stackTraceLimit = { valueOf() { for (;;) {} } }; for (;;) { try { throw new Error('x'); } catch (e) {} } }".to_string()),
         ("spinning stackTraceLimit / captureStackTrace", "function invoke(i){ Error.stackTraceLimit = { valueOf() { for (;;) {} } }; for (;;) Error.captureStackTrace({}); }".to_string()),
+        // Error.captureStackTrace installs the trace on its target with a define, and a Proxy target runs its defineProperty trap there:
+        // the trip raised in the trap is kept too.
         ("captureStackTrace target defineProperty trap", "function invoke(i){ var p = new Proxy({}, { defineProperty() { for (;;) {} } }); for (;;) Error.captureStackTrace(p); }".to_string()),
     ];
     all_answer(&cells, MIN_SCRIPT_HEAP_BYTES, Some(TICKS), &|a| cpu_budget(a), "error:cpu-budget (the trip is kept)");
 
     // Control: a hook that throws an ordinary error stays catchable.
+    // Control: a hook that throws an ordinary error is still caught, and the error being built is the one the script sees.
     let ordinary = "function invoke(i){ Error.prepareStackTrace = function () { throw new RangeError('hook'); }; \
         try { throw new TypeError('own'); } catch (e) { return e.name + ':' + e.message; } }";
     assert_eq!(answer(ordinary, MIN_SCRIPT_HEAP_BYTES, Some(TICKS)), "ok:TypeError:own", "ordinary hook error control");
@@ -533,6 +578,7 @@ fn all_swallow_cells(cells: &[(String, String)]) {
 #[test]
 fn swallow_site_phase_sweeps_and_ordinary_error_controls() {
     let promise_sites = [
+        // Each Promise and typed-array builtin that catches an error, at sixteen phases each.
         ("Promise.all", "Promise.all([]);"),
         ("Promise.allSettled", "Promise.allSettled([]);"),
         ("Promise.any", "Promise.any([]);"),
@@ -548,6 +594,7 @@ fn swallow_site_phase_sweeps_and_ordinary_error_controls() {
     let phases: Vec<usize> = (0..16).collect();
     all_swallow_cells(&swallow_site_cells(&promise_sites, &phases));
 
+    // The other builtins that caught an error and went on.
     let aip = "Object.getPrototypeOf(Object.getPrototypeOf((async function* () {}).prototype))";
     let async_dispose = format!("{aip}[Symbol.asyncDispose].call({{ return() {{}} }});");
     let other_sites = [
@@ -576,6 +623,8 @@ fn swallow_site_phase_sweeps_and_ordinary_error_controls() {
     all_swallow_cells(&swallow_site_cells(&other_sites, &[0, 3, 7, 11]));
 
     // Control: ordinary errors in swallowing builtins stay rejections seen by catch handlers.
+    // Control: an ordinary error in each of these callees is still caught, and the handler sees it: the handler stores the error in
+    // `__marker`, which `run_jobs` reports after the queue is drained.
     let h = ".catch(function (e) { __marker = 'seen:' + e; });";
     let rejection_controls = [
         ("Promise.try", format!("Promise.try(function () {{ throw 1; }}){h}")),
@@ -602,6 +651,8 @@ fn swallow_site_phase_sweeps_and_ordinary_error_controls() {
     // Control: conversion error of typed-array define, iterator close on throw, and using SuppressedError.
     for (script, want) in [
         (
+            // Control: the conversion error of a typed-array define is still `false`, and the iterator's close keeps the error it was
+            // closing for when `return()` throws.
             "function invoke(i) { return String(Reflect.defineProperty(new Float64Array(1), 0, { value: { valueOf() { throw 1; } } })); }",
             "ok:false",
         ),
@@ -640,10 +691,18 @@ fn arm_once(class: &str) -> String {
 /// Trips in SuppressedError construction and captureStackTrace target defines run no trap/catch/handler, repeat as cpu-budget, and leave non-trip controls catchable.
 #[test]
 fn suppressed_error_and_capture_define_trips_and_controls() {
+    // A SuppressedError is built when a second disposer throws, and building it runs the hook. A trip there is not a
+    // `SuppressedError`: the call ends, and the catch clause never sees the interrupt as the `suppressed` field.
+    // The asynchronous disposal builds its SuppressedError in a job; the trip comes out of the job, and no handler runs.
     let arm = arm_once("SuppressedError");
+    // A trip in the hook while the trace is installed on a Proxy or a revoked Proxy: the define does not run (a trap would run
+    // script, and what it throws would replace the trip), and the trip is what the call ends with.
     let hook = "var armed = false; Error.prepareStackTrace = function (e, s) { if (!armed) { armed = true; for (;;) {} } return 'x'; };";
     let sync_cells = [
         (
+            // The same trips in a loop end `cpu-budget`, never through the backstop.
+            // Controls: with no trip the SuppressedError is built and caught as before, and the define on a Proxy target runs its trap and
+            // answers as before, so the cells above reach the define.
             "using, two throwing disposers",
             format!(
                 "var trace = ''; function invoke(i) {{ {arm} try {{ using a = {{ [Symbol.dispose]() {{ throw 2; }} }}; using b = {{ [Symbol.dispose]() {{ throw 1; }} }}; throw 0; }} catch (e) {{ trace += 'caught:' + (e && e.suppressed && e.suppressed.message); }} return 'r'; }}"
@@ -740,9 +799,19 @@ fn suppressed_error_and_capture_define_trips_and_controls() {
 /// Wrong-receiver TypeErrors, reject calls without hooks, async-generator request resolutions, completed-generator return constructor lookups, and controls.
 #[test]
 fn wrong_receiver_and_async_generator_request_trips_and_controls() {
+    // A TypeError built in a native frame runs the hook, and a trip there is not a rejection or a thrown value: the call ends.
+    // Each of these takes the TypeError of a wrong receiver.
     let arm = arm_once("TypeError");
+    // The reject call of a wrong receiver or of an import() that fails before it queues anything is itself a call, so the tick cap
+    // can trip there with no hook installed; a loop of them must end `cpu-budget`, not at the backstop.
+    // Controls: with no trip a wrong receiver is still a TypeError the script sees (a rejection for the async forms).
     let agp = "var AGP = Object.getPrototypeOf((async function* () {}).prototype);";
+    // A trip raised while a generator's request is resolved (the end of the body, a finished generator) ends the call:
+    // nothing after the statement runs (a yield resolves in a later job, which `invoke` does not wait for). Ordinary errors in the same place stay rejections (`swallowing_paths`, the control cell).
     let spin = "Object.defineProperty(Object.prototype, 'then', { get() { for (;;) {} }, configurable: true });";
+    // `return()` on a finished async generator looks up the `constructor` of a promise it is given; a getter that trips there ends the call, and
+    // the error is no rejection. In a loop it ends `cpu-budget`, so the helper does not leave the error pending for the script to
+    // run on.
     let poisoned = "var p = Promise.resolve(1); Object.defineProperty(p, 'constructor', { get() { for (;;) {} } });";
 
     let no_after_cells = [
@@ -790,6 +859,7 @@ fn wrong_receiver_and_async_generator_request_trips_and_controls() {
 
     let controls = [
         (
+            // The wrong receiver's loop: it ends `cpu-budget`, not at the backstop.
             "an async generator's next",
             format!("var trace = ''; function invoke(i) {{ {agp} AGP.next.call({{}}).catch(function (e) {{ trace += 'r:' + e.name; }}); return 'r'; }}"),
             true,

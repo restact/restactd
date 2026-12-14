@@ -9,7 +9,7 @@
 //! The unit-level legs (every NativeCtx call, a wasm root over a native child) are
 //! `wasm_exec::native_wall_tests` and `wasm_exec::wall_effects_tests`.
 //!
-//! Run: `cargo test -p restactd --test native_late_success_1407`.
+//! Run: `cargo test -p restactd --test protocol_misc -- native_late_success_1407::`.
 
 use crate::c7a_host;
 
@@ -144,9 +144,7 @@ macro_rules! matrix {
     ($name:ident, $body:ident) => {
         #[test]
         fn $name() {
-            for (isolation, atomic) in [(false, false), (false, true), (true, false), (true, true)] {
-                $body(isolation, atomic);
-            }
+            crate::batch::each(&[(false, false), (false, true), (true, false), (true, true)], |(isolation, atomic)| $body(isolation, atomic));
         }
     };
 }

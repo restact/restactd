@@ -23,7 +23,7 @@
 //! Needs the JS runner (`RESTACT_REQUIRE_JS=1` turns a missing one into a failure). Ports: the
 //! hosts bind `127.0.0.1:0`; the PostgreSQL cells use `RESTACT_DATABASE_URL` and are skipped
 //! without it (`RESTACT_TEST_REQUIRE_PG=1` makes that a failure). Run:
-//! `cargo test -p restactd --test reown_offline_392 -- --test-threads=1`
+//! `cargo test -p restactd --test admin_durable -- reown_offline_392:: --test-threads=1`
 //! (PostgreSQL cells: add `--features postgres`).
 
 use crate::drained;
@@ -2044,80 +2044,100 @@ fn pg_an_unreachable_database_is_exit_1() {
 
 #[test]
 fn reown_offline_392_batch_01() {
-    d1_usage_errors_exit_2_with_clap_on_stderr();
-    d1_value_refusals_exit_2_with_the_routes_reason_and_before_the_store_is_opened();
-    d1_from_anonymous_is_allowed();
-    d1_reads_no_authentication_setting_and_not_admin_reown();
+    batch!(
+        d1_usage_errors_exit_2_with_clap_on_stderr,
+        d1_value_refusals_exit_2_with_the_routes_reason_and_before_the_store_is_opened,
+        d1_from_anonymous_is_allowed,
+        d1_reads_no_authentication_setting_and_not_admin_reown,
+    );
 }
 
 #[test]
 fn reown_offline_392_batch_02() {
-    d1_a_real_move_off_a_terminal_without_yes_exits_2_before_the_store_is_opened();
-    d1_the_terminal_prompt_confirms_or_declines();
-    d1_an_empty_selection_and_a_dry_run_never_ask();
-    d1_no_executor_no_verb_runs_and_no_hook_fires();
+    batch!(
+        d1_a_real_move_off_a_terminal_without_yes_exits_2_before_the_store_is_opened,
+        d1_the_terminal_prompt_confirms_or_declines,
+        d1_an_empty_selection_and_a_dry_run_never_ask,
+        d1_no_executor_no_verb_runs_and_no_hook_fires,
+    );
 }
 
 #[test]
 fn reown_offline_392_batch_03() {
-    seeded_hooks_record_a_hit_when_they_fire();
-    http_door_reference_satisfies_the_post_state_assertions();
-    filesystem_move_carries_over_what_the_adr_says_and_names_restactd_reown();
-    d6_a_dry_run_writes_no_audit_line();
+    batch!(
+        seeded_hooks_record_a_hit_when_they_fire,
+        http_door_reference_satisfies_the_post_state_assertions,
+        filesystem_move_carries_over_what_the_adr_says_and_names_restactd_reown,
+        d6_a_dry_run_writes_no_audit_line,
+    );
 }
 
 #[test]
 fn reown_offline_392_batch_04() {
-    d3_a_dry_run_changes_nothing_takes_no_lock_and_prints_what_the_real_run_prints();
-    d3_busy_is_exit_6_and_a_server_holder_gets_the_admin_reown_hint();
-    a_dropped_hold_releases_the_lock_while_a_forked_child_still_holds_a_copy_of_it();
-    d3_the_lock_is_held_through_the_prompt_with_the_holder_reown();
+    batch!(
+        d3_a_dry_run_changes_nothing_takes_no_lock_and_prints_what_the_real_run_prints,
+        d3_busy_is_exit_6_and_a_server_holder_gets_the_admin_reown_hint,
+        a_dropped_hold_releases_the_lock_while_a_forked_child_still_holds_a_copy_of_it,
+        d3_the_lock_is_held_through_the_prompt_with_the_holder_reown,
+    );
 }
 
 #[test]
 fn reown_offline_392_batch_05() {
-    d3_a_filesystem_that_cannot_lock_is_exit_3();
-    d3_a_restore_marker_is_exit_1_and_nothing_is_created();
-    d3_a_directory_that_is_not_a_store_root_is_exit_2_and_left_as_it_was();
-    d3_no_store_configured_is_exit_2();
+    batch!(
+        d3_a_filesystem_that_cannot_lock_is_exit_3,
+        d3_a_restore_marker_is_exit_1_and_nothing_is_created,
+        d3_a_directory_that_is_not_a_store_root_is_exit_2_and_left_as_it_was,
+        d3_no_store_configured_is_exit_2,
+    );
 }
 
 #[test]
 fn reown_offline_392_batch_06() {
-    a_second_run_and_a_misspelled_from_exit_0_with_zero_counts_and_the_note();
-    d7_a_store_failure_part_way_is_exit_1_with_committed_items_and_no_done_line();
-    d7_a_stdout_that_cannot_be_written_is_exit_1_stopped_part_way();
-    d7_a_newline_in_a_path_cannot_forge_a_line();
+    batch!(
+        a_second_run_and_a_misspelled_from_exit_0_with_zero_counts_and_the_note,
+        d7_a_store_failure_part_way_is_exit_1_with_committed_items_and_no_done_line,
+        d7_a_stdout_that_cannot_be_written_is_exit_1_stopped_part_way,
+        d7_a_newline_in_a_path_cannot_forge_a_line,
+    );
 }
 
 #[test]
 fn reown_offline_392_batch_07() {
-    d7_json_prints_one_line_the_http_body();
-    d2_the_command_and_the_http_route_answer_and_write_identically();
-    fs_the_count_follows_the_owner_and_the_move_ignores_the_cap();
-    d5_a_half_pair_or_an_unknown_scheme_exits_2();
+    batch!(
+        d7_json_prints_one_line_the_http_body,
+        d2_the_command_and_the_http_route_answer_and_write_identically,
+        fs_the_count_follows_the_owner_and_the_move_ignores_the_cap,
+        d5_a_half_pair_or_an_unknown_scheme_exits_2,
+    );
 }
 
 #[test]
 fn reown_offline_392_batch_08() {
-    d5_a_full_pair_skips_and_counts_the_slot();
-    d5_neither_variable_and_no_flag_is_exit_2_before_the_store_is_opened();
-    d5_no_secrets_beside_a_set_variable_is_exit_2_naming_it();
+    batch!(
+        d5_a_full_pair_skips_and_counts_the_slot,
+        d5_neither_variable_and_no_flag_is_exit_2_before_the_store_is_opened,
+        d5_no_secrets_beside_a_set_variable_is_exit_2_naming_it,
+    );
 }
 
 #[cfg(feature = "postgres")]
 #[test]
 fn reown_offline_392_batch_09() {
-    the_dump_comparison_ignores_row_order_but_not_rows();
-    pg_the_move_and_parity_with_the_http_route();
-    pg_the_count_follows_the_owner_on_both_doors_and_ignores_the_cap();
-    pg_a_live_node_converges();
+    batch!(
+        the_dump_comparison_ignores_row_order_but_not_rows,
+        pg_the_move_and_parity_with_the_http_route,
+        pg_the_count_follows_the_owner_on_both_doors_and_ignores_the_cap,
+        pg_a_live_node_converges,
+    );
 }
 
 #[cfg(feature = "postgres")]
 #[test]
 fn reown_offline_392_batch_10() {
-    pg_a_future_migration_row_is_exit_2_with_nothing_changed();
-    pg_sslmode_disable_without_the_opt_out_is_exit_2_and_never_prints_the_password();
-    pg_an_unreachable_database_is_exit_1();
+    batch!(
+        pg_a_future_migration_row_is_exit_2_with_nothing_changed,
+        pg_sslmode_disable_without_the_opt_out_is_exit_2_and_never_prints_the_password,
+        pg_an_unreachable_database_is_exit_1,
+    );
 }

@@ -761,23 +761,29 @@ fn b6c34_facade_mints_the_five_new_target_constants() {
 
 #[test]
 fn adr0100_b6_c34_mgmt_invoke_egress_llm_batch_01() {
-    b6c34_egress_fatal_no_secrets_mount_stderr_byte_identical_and_exits_1();
-    b6c34_egress_loopback_warning_stderr_byte_identical();
-    b6c34_json_format_egress_fatal_is_an_error_event_on_restact_egress();
-    b6c34_json_format_egress_loopback_warning_is_a_warn_event_on_restact_egress();
+    batch!(
+        b6c34_egress_fatal_no_secrets_mount_stderr_byte_identical_and_exits_1,
+        b6c34_egress_loopback_warning_stderr_byte_identical,
+        b6c34_json_format_egress_fatal_is_an_error_event_on_restact_egress,
+        b6c34_json_format_egress_loopback_warning_is_a_warn_event_on_restact_egress,
+    );
 }
 
 #[test]
 fn adr0100_b6_c34_mgmt_invoke_egress_llm_batch_02() {
-    b6c34_restact_log_error_hides_the_warn_level_loopback_warning();
-    b6c34_restact_log_error_does_not_hide_the_error_level_egress_fatal_line();
-    b6c34_zero_eprintln_remains_in_mgmt_invoke_egress_llm_production_code();
-    b6c34_not_independently_driven_sites_keep_their_message_text();
+    batch!(
+        b6c34_restact_log_error_hides_the_warn_level_loopback_warning,
+        b6c34_restact_log_error_does_not_hide_the_error_level_egress_fatal_line,
+        b6c34_zero_eprintln_remains_in_mgmt_invoke_egress_llm_production_code,
+        b6c34_not_independently_driven_sites_keep_their_message_text,
+    );
 }
 
 #[test]
 fn adr0100_b6_c34_mgmt_invoke_egress_llm_batch_03() {
-    b6c34_every_non_audit_site_has_pinned_level_target_and_args();
-    b6c34_audit_sites_are_info_level_on_their_guest_audit_targets();
-    b6c34_facade_mints_the_five_new_target_constants();
+    batch!(
+        b6c34_every_non_audit_site_has_pinned_level_target_and_args,
+        b6c34_audit_sites_are_info_level_on_their_guest_audit_targets,
+        b6c34_facade_mints_the_five_new_target_constants,
+    );
 }

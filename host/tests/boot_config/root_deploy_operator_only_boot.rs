@@ -8,7 +8,7 @@
 //!
 //! Spawns the REAL `restactd` binary under both executor backends.
 //!
-//! Run with `cargo test -p restactd --test root_deploy_operator_only_boot`.
+//! Run with `cargo test -p restactd --test boot_config -- root_deploy_operator_only_boot::`.
 
 use crate::private_tempdir;
 
@@ -418,16 +418,20 @@ fn the_refusal_is_fixed_text_that_names_the_rule_and_not_the_caller() {
 
 #[test]
 fn root_deploy_operator_only_boot_batch_01() {
-    a_non_operator_root_deploy_is_refused_on_all_three_routes_in_every_binding_mode();
-    a_non_operator_cannot_replace_or_roll_back_an_operator_root_verb();
-    the_operator_can_deploy_a_root_verb_by_every_route();
-    a_path_scoped_sub_token_is_never_the_operator();
+    batch!(
+        a_non_operator_root_deploy_is_refused_on_all_three_routes_in_every_binding_mode,
+        a_non_operator_cannot_replace_or_roll_back_an_operator_root_verb,
+        the_operator_can_deploy_a_root_verb_by_every_route,
+        a_path_scoped_sub_token_is_never_the_operator,
+    );
 }
 
 #[test]
 fn root_deploy_operator_only_boot_batch_02() {
-    an_open_host_still_accepts_an_anonymous_root_deploy();
-    a_verb_on_an_object_the_caller_owns_is_unaffected();
-    a_leading_wildcard_root_deploy_is_refused_to_a_non_operator();
-    the_refusal_is_fixed_text_that_names_the_rule_and_not_the_caller();
+    batch!(
+        an_open_host_still_accepts_an_anonymous_root_deploy,
+        a_verb_on_an_object_the_caller_owns_is_unaffected,
+        a_leading_wildcard_root_deploy_is_refused_to_a_non_operator,
+        the_refusal_is_fixed_text_that_names_the_rule_and_not_the_caller,
+    );
 }

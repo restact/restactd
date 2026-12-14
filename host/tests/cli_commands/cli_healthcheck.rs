@@ -554,37 +554,47 @@ fn a_redirect_is_reported_not_followed() {
 
 #[test]
 fn cli_healthcheck_batch_01() {
-    healthz_on_a_live_host_exits_0_and_is_silent();
-    localhost_bind_finds_a_host_on_either_loopback_family();
-    ready_flag_probes_readyz_and_exits_0_on_a_live_host();
-    unspecified_ipv4_bind_maps_to_loopback();
+    batch!(
+        healthz_on_a_live_host_exits_0_and_is_silent,
+        localhost_bind_finds_a_host_on_either_loopback_family,
+        ready_flag_probes_readyz_and_exits_0_on_a_live_host,
+        unspecified_ipv4_bind_maps_to_loopback,
+    );
 }
 
 #[test]
 fn cli_healthcheck_batch_02() {
-    closed_port_exits_1_within_the_timeout_with_one_stderr_line();
-    port_zero_is_a_usage_error_exit_2_with_one_stderr_line();
-    bad_timeout_value_is_a_usage_error();
-    a_non_200_answer_exits_1_with_one_stderr_line();
+    batch!(
+        closed_port_exits_1_within_the_timeout_with_one_stderr_line,
+        port_zero_is_a_usage_error_exit_2_with_one_stderr_line,
+        bad_timeout_value_is_a_usage_error,
+        a_non_200_answer_exits_1_with_one_stderr_line,
+    );
 }
 
 #[test]
 fn cli_healthcheck_batch_03() {
-    request_shape_is_get_healthz_then_readyz_with_a_loopback_host_and_no_origin();
-    ready_503_is_exit_1_while_plain_healthz_still_passes();
-    a_hung_server_is_cut_at_the_timeout_with_exit_1();
-    unspecified_ipv6_bind_maps_to_ipv6_loopback();
+    batch!(
+        request_shape_is_get_healthz_then_readyz_with_a_loopback_host_and_no_origin,
+        ready_503_is_exit_1_while_plain_healthz_still_passes,
+        a_hung_server_is_cut_at_the_timeout_with_exit_1,
+        unspecified_ipv6_bind_maps_to_ipv6_loopback,
+    );
 }
 
 #[test]
 fn cli_healthcheck_batch_04() {
-    the_timeout_bounds_the_tcp_connect();
-    a_negative_timeout_is_a_usage_error_with_one_stderr_line();
-    an_overflowing_timeout_is_a_usage_error_not_a_panic();
-    proxy_variables_are_ignored();
+    batch!(
+        the_timeout_bounds_the_tcp_connect,
+        a_negative_timeout_is_a_usage_error_with_one_stderr_line,
+        an_overflowing_timeout_is_a_usage_error_not_a_panic,
+        proxy_variables_are_ignored,
+    );
 }
 
 #[test]
 fn cli_healthcheck_batch_05() {
-    a_redirect_is_reported_not_followed();
+    batch!(
+        a_redirect_is_reported_not_followed,
+    );
 }

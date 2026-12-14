@@ -1,4 +1,5 @@
-//! VALIDATE's envelope names the functions each imported instance declares.
+//! VALIDATE's envelope names the functions each imported instance declares, so a host with no component
+//! parser can tell a verb that calls a separately tokened object method from one that does not.
 use std::collections::BTreeSet;
 
 use wasm_runner_harness::fixtures;
@@ -42,6 +43,8 @@ fn declared_by_the_component(wasm: &[u8]) -> BTreeSet<String> {
     out
 }
 
+/// A component whose only import is an empty instance whose name carries one name option: `0x00` is `implements`, `0x01`
+/// is a version suffix. The `0x02` name form that carries them needs the `cm-implements` or `cm-canon-names` features.
 fn name_with_option(name: &str, option: u8, value: &str) -> Vec<u8> {
     let s = |x: &str| [&[x.len() as u8][..], x.as_bytes()].concat();
     let import = [&[0x02u8][..], &s(name), &[0x01, option], &s(value), &[0x05, 0x00]].concat();
@@ -118,6 +121,7 @@ fn envelope_functions_match_wasmtime_real_verbs_and_import_grouping() {
     for m in BYTE_METHODS {
         assert!(probe.functions.contains(&entry(m)), "{m} missing from {:?}", probe.functions);
     }
+    // Every entry belongs to an imported instance, and entries stay grouped in import order.
     let owner = |f: &String| probe.imports.iter().position(|i| f.split_once('#').is_some_and(|(n, _)| n == i)).unwrap_or_else(|| panic!("{f} names no import"));
     let owners: Vec<usize> = probe.functions.iter().map(owner).collect();
     assert!(owners.windows(2).all(|w| w[0] <= w[1]), "{:?}", probe.functions);
@@ -129,6 +133,7 @@ fn envelope_functions_match_wasmtime_real_verbs_and_import_grouping() {
         assert_eq!(got, want, "{name}");
     }
 
+    // The one a real toolchain builds, not hand-written WAT: wit-component types the object import with only `get`.
     let env = Pair::get().validate(&fixtures::object_get()).expect("valid");
     let object: Vec<&String> = env.functions.iter().filter(|f| f.starts_with("rest-act:plugin/object@")).collect();
     assert_eq!(object, [&entry("get")]);
@@ -136,6 +141,8 @@ fn envelope_functions_match_wasmtime_real_verbs_and_import_grouping() {
 
 #[test]
 fn envelope_name_options_refused_and_duplicate_patch_versions_preserved() {
+    // The runner's import list and Wasmtime's type name an import differently once a name carries an option, so the
+    // compiler must keep refusing these names: an engine that accepted them would need the two lists reconciled first.
     for (what, wasm) in [
         ("version suffix", name_with_option("rest-act:plugin/host", 0x01, "@0.1.0")),
         ("implements", name_with_option("rest-act:plugin/host", 0x00, "rest-act:plugin/host@0.1.0")),
@@ -145,6 +152,8 @@ fn envelope_name_options_refused_and_duplicate_patch_versions_preserved() {
         assert!(e.message.contains("the `cm-implements` feature is not active"), "{what}: {e:?}");
     }
 
+    // Wasmtime links `@0.1.x` to the host's `@0.1.0`, so an interface can appear under another patch version and twice.
+    // The list keeps each name as declared.
     let at = |version: &str, functions: &[&str]| fixtures::object_import(functions).replace("object@0.1.0", &format!("object@{version}"));
     let wasm = fixtures::verb_component(&format!("{}{}", at("0.1.0", &["get"]), at("0.1.1", &["get-bytes"])));
     let env = Pair::get().validate(&wasm).expect("valid");

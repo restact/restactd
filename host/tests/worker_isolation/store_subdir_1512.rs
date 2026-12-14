@@ -5,7 +5,7 @@
 //! Everything but `locks/data-dir.lock`, the parent-only `webhook-replay.log` and the parent-only
 //! `identity.key` belongs under `store/`; the format stamp is `restact-fsstore/2`; a root-level
 //! `format.json` is the old layout and is refused, not migrated. Needs the word-count Wasm example (`RESTACT_REQUIRE_DEMO=1` turns a
-//! missing one into a failure). Run: `cargo test -p restactd --test store_subdir_1512`.
+//! missing one into a failure). Run: `cargo test -p restactd --test worker_isolation -- store_subdir_1512::`.
 
 use crate::drained;
 use crate::private_tempdir;
@@ -590,35 +590,45 @@ fn a_data_dir_set_to_the_store_directory_is_told_so() {
 
 #[test]
 fn store_subdir_1512_batch_01() {
-    layout_in_process();
-    layout_process_isolation_worker_creates_nothing_outside_store();
-    the_webhook_replay_log_stays_at_the_data_dir_root();
+    batch!(
+        layout_in_process,
+        layout_process_isolation_worker_creates_nothing_outside_store,
+        the_webhook_replay_log_stays_at_the_data_dir_root,
+    );
 }
 
 #[test]
 fn store_subdir_1512_batch_02() {
-    an_old_layout_data_dir_is_refused_not_migrated();
-    a_store_stamped_with_the_old_format_is_refused();
-    checkpoint_and_restore_round_trip_in_process();
+    batch!(
+        an_old_layout_data_dir_is_refused_not_migrated,
+        a_store_stamped_with_the_old_format_is_refused,
+        checkpoint_and_restore_round_trip_in_process,
+    );
 }
 
 #[test]
 fn store_subdir_1512_batch_03() {
-    checkpoint_and_restore_round_trip_process_isolation();
-    restoring_an_old_format_snapshot_is_refused_and_changes_nothing();
-    restoring_a_snapshot_whose_store_is_a_symlink_is_refused_and_changes_nothing();
+    batch!(
+        checkpoint_and_restore_round_trip_process_isolation,
+        restoring_an_old_format_snapshot_is_refused_and_changes_nothing,
+        restoring_a_snapshot_whose_store_is_a_symlink_is_refused_and_changes_nothing,
+    );
 }
 
 #[test]
 fn store_subdir_1512_batch_04() {
-    checkpoint_refuses_a_destination_under_the_store_directory();
-    the_server_refuses_a_checkpoint_directory_under_the_store_directory();
-    the_server_refuses_a_checkpoint_directory_under_the_store_directory_under_process_isolation();
+    batch!(
+        checkpoint_refuses_a_destination_under_the_store_directory,
+        the_server_refuses_a_checkpoint_directory_under_the_store_directory,
+        the_server_refuses_a_checkpoint_directory_under_the_store_directory_under_process_isolation,
+    );
 }
 
 #[test]
 fn store_subdir_1512_batch_05() {
-    restore_refuses_a_snapshot_path_under_the_store_directory();
-    any_top_level_store_entry_is_the_old_layout_at_boot();
-    a_data_dir_set_to_the_store_directory_is_told_so();
+    batch!(
+        restore_refuses_a_snapshot_path_under_the_store_directory,
+        any_top_level_store_entry_is_the_old_layout_at_boot,
+        a_data_dir_set_to_the_store_directory_is_told_so,
+    );
 }

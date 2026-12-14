@@ -1,4 +1,6 @@
-//! Only the runner attests its own codes (ADR-0147).
+//! Only the runner attests its own codes (ADR-0147): a verb that raises `cpu-budget`,
+//! `memory-limit`, `trap` or `internal` itself gets `invalid-input`; any other code, and a runner
+//! code a forwarded import handed the verb in the same frame, passes through unchanged.
 use wasm_runner_harness::fixtures;
 use wasm_runner_harness::frame::forged_sentence;
 use wasm_runner_harness::{Doubles, Pair, Reply};
@@ -31,16 +33,19 @@ fn handed_in_runner_code_passes_through_only_as_exact_pair() {
         let r = probe("compose other:verb x", d);
         let e = r.err();
         assert_eq!((e.code.as_str(), e.message.as_str()), (code, "boom"), "{code}");
+        // The compose double was reached, so the pass-through is the minted-code rule and not an
+        // accident of the verb never calling out.
         assert_eq!(r.trace.of("compose."), vec![r#"compose.invoke("other:verb", "x")"#]);
     }
 
+    // The import hands back ("internal", "boom"); the verb then raises ("internal", "other").
     let d = || Doubles::default().with_compose(|_, _| Err(("internal".into(), "boom".into())));
     // Different message is forged.
     let r = probe("compose-forge other:verb internal other", d());
     assert_eq!(r.trace.of("compose.").len(), 1, "the import was reached");
     assert_eq!(r.err().code, "invalid-input");
     assert_eq!(r.err().message, forged_sentence("internal", "other"));
-    // Exact pair is honoured.
+    // The exact pair the import handed over is honoured when the verb raises it itself.
     let r = probe("compose-forge other:verb internal boom", d());
     assert_eq!((r.err().code.as_str(), r.err().message.as_str()), ("internal", "boom"));
     // Different runner code is forged.

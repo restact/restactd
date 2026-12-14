@@ -117,5 +117,7 @@ fn embedder_with_a_data_dir_takes_the_lock_and_a_second_instance_is_refused() {
 
 #[test]
 fn embedder_data_dir_lock_508_batch_01() {
-    embedder_with_a_data_dir_takes_the_lock_and_a_second_instance_is_refused();
+    batch!(
+        embedder_with_a_data_dir_takes_the_lock_and_a_second_instance_is_refused,
+    );
 }

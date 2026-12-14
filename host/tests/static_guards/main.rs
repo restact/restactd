@@ -1,5 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, dead_code)]
 
+#[macro_use]
+#[path = "../common/batch.rs"]
+pub(crate) mod batch;
 #[path = "../../build/buildinfo.rs"]
 pub(crate) mod buildinfo;
 #[path = "../support/mod_tree.rs"]

@@ -38,8 +38,9 @@
 //! call sites → pin 2 RED.
 //!
 //! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restactd --features otel
-//! --test adr0100_c10_export_decouple`.
+//! --test adr0100_otel -- adr0100_c10_export_decouple::`.
 
+#![cfg(feature = "otel")]
 use crate::c7a_host;
 use crate::otlp_stub;
 
@@ -234,8 +235,10 @@ fn c10_pin3_guest_log_excluded_under_debug() {
 
 #[test]
 fn adr0100_c10_export_decouple_batch_01() {
-    c10_pin1_restact_log_warn_does_not_narrow_export();
-    c10_pin2_restact_log_debug_does_not_widen_export();
-    c10_pin3_guest_log_excluded_under_warn();
-    c10_pin3_guest_log_excluded_under_debug();
+    batch!(
+        c10_pin1_restact_log_warn_does_not_narrow_export,
+        c10_pin2_restact_log_debug_does_not_widen_export,
+        c10_pin3_guest_log_excluded_under_warn,
+        c10_pin3_guest_log_excluded_under_debug,
+    );
 }

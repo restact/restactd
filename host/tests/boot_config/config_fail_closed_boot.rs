@@ -7,7 +7,7 @@
 //! Positive control: the full valid OIDC set (https JWKS URL; the JWKS is
 //! fetched lazily, so it need not be reachable) boots and binds.
 //!
-//! Run with `cargo test -p restactd --test config_fail_closed_boot`.
+//! Run with `cargo test -p restactd --test boot_config -- config_fail_closed_boot::`.
 
 use crate::private_tempdir;
 
@@ -358,38 +358,48 @@ fn a_clean_boot_creates_the_page_token_key_and_never_logs_it() {
 
 #[test]
 fn config_fail_closed_boot_batch_01() {
-    a_non_https_oidc_jwks_url_refuses_boot();
-    an_invalid_oidc_jwt_header_refuses_boot();
-    a_partial_oidc_set_refuses_boot();
-    the_full_valid_oidc_set_boots();
+    batch!(
+        a_non_https_oidc_jwks_url_refuses_boot,
+        an_invalid_oidc_jwt_header_refuses_boot,
+        a_partial_oidc_set_refuses_boot,
+        the_full_valid_oidc_set_boots,
+    );
 }
 
 #[test]
 fn config_fail_closed_boot_batch_02() {
-    an_empty_jwt_secret_refuses_boot();
-    a_blank_trusted_identity_header_refuses_boot();
-    a_whitespace_jwt_secret_refuses_boot();
-    an_empty_oidc_trio_refuses_boot();
+    batch!(
+        an_empty_jwt_secret_refuses_boot,
+        a_blank_trusted_identity_header_refuses_boot,
+        a_whitespace_jwt_secret_refuses_boot,
+        an_empty_oidc_trio_refuses_boot,
+    );
 }
 
 #[test]
 fn config_fail_closed_boot_batch_03() {
-    a_lone_oidc_sibling_refuses_boot();
-    a_garbage_oidc_jwks_ttl_refuses_boot();
-    a_trusted_sibling_header_without_the_identity_header_refuses_boot();
-    a_trusted_sibling_header_with_the_identity_header_boots();
+    batch!(
+        a_lone_oidc_sibling_refuses_boot,
+        a_garbage_oidc_jwks_ttl_refuses_boot,
+        a_trusted_sibling_header_without_the_identity_header_refuses_boot,
+        a_trusted_sibling_header_with_the_identity_header_boots,
+    );
 }
 
 #[test]
 fn config_fail_closed_boot_batch_04() {
-    a_garbage_egress_loopback_switch_refuses_boot();
-    a_loose_page_token_key_file_refuses_boot();
-    a_clean_boot_creates_the_page_token_key_and_never_logs_it();
+    batch!(
+        a_garbage_egress_loopback_switch_refuses_boot,
+        a_loose_page_token_key_file_refuses_boot,
+        a_clean_boot_creates_the_page_token_key_and_never_logs_it,
+    );
 }
 
 #[cfg(unix)]
 #[test]
 fn config_fail_closed_boot_batch_05() {
-    a_non_utf8_auth_variable_refuses_boot();
-    a_falsy_egress_loopback_switch_does_not_acknowledge();
+    batch!(
+        a_non_utf8_auth_variable_refuses_boot,
+        a_falsy_egress_loopback_switch_does_not_acknowledge,
+    );
 }

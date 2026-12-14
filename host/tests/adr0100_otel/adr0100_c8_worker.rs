@@ -21,6 +21,7 @@
 //! JSON lines carry `trace_id: ""` (the worker has no trace layer).
 //! Mutation → RED (plan): drop `TRACEPARENT` → this pin.
 
+#![cfg(feature = "otel")]
 use crate::c8_support;
 use crate::otlp_stub;
 

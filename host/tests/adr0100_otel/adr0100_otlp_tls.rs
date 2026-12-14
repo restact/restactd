@@ -21,6 +21,7 @@
 //!   failures never take the host down, D3). This is the "verification is
 //!   on" proof; a skip-verify build would record spans here.
 
+#![cfg(feature = "otel")]
 use crate::c7a_host;
 use crate::otlp_stub;
 
@@ -361,23 +362,29 @@ fn certificate_variables_do_not_refuse_when_no_exporter_is_built() {
 
 #[test]
 fn adr0100_otlp_tls_batch_01() {
-    https_generic_endpoint_exports_spans_when_the_certificate_is_trusted();
-    https_per_signal_traces_endpoint_exports_spans_when_trusted();
-    https_endpoint_with_an_untrusted_certificate_is_rejected_and_the_host_stays_up();
-    http_endpoint_boots_and_exports_with_an_empty_trust_store();
+    batch!(
+        https_generic_endpoint_exports_spans_when_the_certificate_is_trusted,
+        https_per_signal_traces_endpoint_exports_spans_when_trusted,
+        https_endpoint_with_an_untrusted_certificate_is_rejected_and_the_host_stays_up,
+        http_endpoint_boots_and_exports_with_an_empty_trust_store,
+    );
 }
 
 #[test]
 fn adr0100_otlp_tls_batch_02() {
-    https_endpoint_with_an_empty_trust_store_is_refused_naming_the_store();
-    mixed_http_and_https_signals_each_get_the_right_client();
-    unsupported_otlp_certificate_variables_are_refused_naming_the_variable();
-    empty_otlp_certificate_variable_does_not_refuse();
+    batch!(
+        https_endpoint_with_an_empty_trust_store_is_refused_naming_the_store,
+        mixed_http_and_https_signals_each_get_the_right_client,
+        unsupported_otlp_certificate_variables_are_refused_naming_the_variable,
+        empty_otlp_certificate_variable_does_not_refuse,
+    );
 }
 
 #[test]
 fn adr0100_otlp_tls_batch_03() {
-    malformed_https_endpoint_is_not_blamed_on_the_trust_store();
-    http_client_gives_up_on_a_black_hole_collector_within_the_export_timeout();
-    certificate_variables_do_not_refuse_when_no_exporter_is_built();
+    batch!(
+        malformed_https_endpoint_is_not_blamed_on_the_trust_store,
+        http_client_gives_up_on_a_black_hole_collector_within_the_export_timeout,
+        certificate_variables_do_not_refuse_when_no_exporter_is_built,
+    );
 }

@@ -152,18 +152,22 @@ function invoke(i) {
 
 #[test]
 fn js_runner_parser_fixes_batch_01() {
-    a_verb_that_keys_a_weakmap_by_a_live_symbol_answers();
-    a_snippet_with_more_than_65536_scopes_is_refused_as_a_syntax_error();
-    the_scope_limit_is_exact_at_65534_blocks_in_a_snippet();
-    a_snippet_within_the_scope_limit_still_compiles();
-    an_optional_call_through_a_with_scope_runs_in_a_verb();
-    a_plain_call_through_a_with_scope_runs_in_a_verb();
+    batch!(
+        a_verb_that_keys_a_weakmap_by_a_live_symbol_answers,
+        a_snippet_with_more_than_65536_scopes_is_refused_as_a_syntax_error,
+        the_scope_limit_is_exact_at_65534_blocks_in_a_snippet,
+        a_snippet_within_the_scope_limit_still_compiles,
+        an_optional_call_through_a_with_scope_runs_in_a_verb,
+        a_plain_call_through_a_with_scope_runs_in_a_verb,
+    );
 }
 
 #[test]
 fn js_runner_parser_fixes_batch_02() {
-    a_pattern_key_without_a_colon_is_refused_as_a_syntax_error();
-    a_pattern_with_string_numeric_computed_and_keyword_keys_still_compiles();
-    a_generator_that_yields_in_its_first_using_declaration_is_disposed_on_return();
-    a_verb_that_drops_a_weakmap_of_symbol_keys_and_values_answers();
+    batch!(
+        a_pattern_key_without_a_colon_is_refused_as_a_syntax_error,
+        a_pattern_with_string_numeric_computed_and_keyword_keys_still_compiles,
+        a_generator_that_yields_in_its_first_using_declaration_is_disposed_on_return,
+        a_verb_that_drops_a_weakmap_of_symbol_keys_and_values_answers,
+    );
 }

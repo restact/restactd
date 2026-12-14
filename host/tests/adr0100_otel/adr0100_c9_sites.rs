@@ -32,8 +32,9 @@
 //! the drop counter → 6; drop an op arm / count by concrete path → 7.
 //!
 //! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restactd --features otel
-//! --test adr0100_c9_sites`.
+//! --test adr0100_otel -- adr0100_c9_sites::`.
 
+#![cfg(feature = "otel")]
 use crate::c7a_host;
 use crate::c9_host;
 use crate::otlp_stub;
@@ -399,13 +400,17 @@ fn c9_pin7_lifecycle_counts_each_op_under_the_route_pattern() {
 
 #[test]
 fn adr0100_c9_sites_batch_01() {
-    c9_pin5_anonymous_requests_increment_no_auth_decision();
-    c9_pin6_guest_log_dropped_carries_reason_only();
-    c9_pinb1_lifecycle_route_is_the_registered_pattern_never_caller_text();
-    c9_pinb3_data_plane_policy_decisions_are_counted_in_the_facade();
+    batch!(
+        c9_pin5_anonymous_requests_increment_no_auth_decision,
+        c9_pin6_guest_log_dropped_carries_reason_only,
+        c9_pinb1_lifecycle_route_is_the_registered_pattern_never_caller_text,
+        c9_pinb3_data_plane_policy_decisions_are_counted_in_the_facade,
+    );
 }
 
 #[test]
 fn adr0100_c9_sites_batch_02() {
-    c9_pin7_lifecycle_counts_each_op_under_the_route_pattern();
+    batch!(
+        c9_pin7_lifecycle_counts_each_op_under_the_route_pattern,
+    );
 }

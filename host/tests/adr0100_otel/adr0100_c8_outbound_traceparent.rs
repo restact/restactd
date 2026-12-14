@@ -14,6 +14,7 @@
 //!
 //! RED before C.8: the compile-only stub returns `None`.
 
+#![cfg(feature = "otel")]
 use restactd::telemetry::{init, outbound_traceparent, TelemetryConfig};
 
 const INHERITED: &str = "00-c8c8000a000000010000000000000001-5a5a000a00000001-01";

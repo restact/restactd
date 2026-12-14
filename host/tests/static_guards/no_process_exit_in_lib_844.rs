@@ -100,6 +100,8 @@ fn every_allowlist_entry_states_a_reason() {
 
 #[test]
 fn no_process_exit_in_lib_844_batch_01() {
-    no_process_exit_in_host_src_outside_the_binary();
-    every_allowlist_entry_states_a_reason();
+    batch!(
+        no_process_exit_in_host_src_outside_the_binary,
+        every_allowlist_entry_states_a_reason,
+    );
 }

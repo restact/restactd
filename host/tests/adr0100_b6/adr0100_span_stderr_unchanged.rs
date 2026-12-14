@@ -480,8 +480,10 @@ fn adr0100_b5_sse_subscribe_on_the_default_posture_adds_no_stderr_line() {
 
 #[test]
 fn adr0100_span_stderr_unchanged_batch_01() {
-    adr0100_b5_whole_tree_request_stderr_matches_the_known_line_prefix_allowlist_and_never_leaks_restact_dot();
-    adr0100_b5_process_isolation_request_prints_exactly_one_telemetry_line_and_never_leaks_restact_dot();
-    adr0100_b5b_access_log_and_guest_log_lines_stay_byte_exact_under_a_live_span_tree();
-    adr0100_b5_sse_subscribe_on_the_default_posture_adds_no_stderr_line();
+    batch!(
+        adr0100_b5_whole_tree_request_stderr_matches_the_known_line_prefix_allowlist_and_never_leaks_restact_dot,
+        adr0100_b5_process_isolation_request_prints_exactly_one_telemetry_line_and_never_leaks_restact_dot,
+        adr0100_b5b_access_log_and_guest_log_lines_stay_byte_exact_under_a_live_span_tree,
+        adr0100_b5_sse_subscribe_on_the_default_posture_adds_no_stderr_line,
+    );
 }

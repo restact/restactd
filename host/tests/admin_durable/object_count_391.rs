@@ -2,7 +2,7 @@
 //! `RESTACT_QUOTA_OBJECTS` refuses boot, the posture line shows the cap, and an isolation worker
 //! takes the resolved value only from its parent. Spawns the REAL `restactd` binary.
 //!
-//! Run with `cargo test -p restactd --test object_count_391`.
+//! Run with `cargo test -p restactd --test admin_durable -- object_count_391::`.
 
 use crate::drained;
 use crate::private_tempdir;
@@ -174,15 +174,19 @@ fn a_worker_handed_the_value_gets_past_the_check() {
 
 #[test]
 fn object_count_391_batch_01() {
-    an_unusable_cap_refuses_boot_and_names_the_variable();
-    a_usable_cap_boots_and_the_posture_line_shows_it();
-    the_posture_line_stays_absent_when_no_quota_is_set();
-    the_posture_line_says_off_for_objects_when_another_quota_is_set();
+    batch!(
+        an_unusable_cap_refuses_boot_and_names_the_variable,
+        a_usable_cap_boots_and_the_posture_line_shows_it,
+        the_posture_line_stays_absent_when_no_quota_is_set,
+        the_posture_line_says_off_for_objects_when_another_quota_is_set,
+    );
 }
 
 #[test]
 fn object_count_391_batch_02() {
-    a_worker_without_the_cap_value_refuses_to_start();
-    a_worker_with_an_unusable_cap_value_refuses_to_start();
-    a_worker_handed_the_value_gets_past_the_check();
+    batch!(
+        a_worker_without_the_cap_value_refuses_to_start,
+        a_worker_with_an_unusable_cap_value_refuses_to_start,
+        a_worker_handed_the_value_gets_past_the_check,
+    );
 }

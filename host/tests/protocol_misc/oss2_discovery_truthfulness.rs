@@ -345,28 +345,36 @@ fn a_matching_pin_keeps_the_tier_and_withdrawal_is_per_tier() {
 
 #[test]
 fn oss2_discovery_truthfulness_batch_01() {
-    object_binding_token_is_absent_under_implicit_and_present_under_strict();
-    discovery_never_reports_auto_create_for_any_setting();
-    object_binding_token_is_absent_on_an_unconfigured_open_host();
+    batch!(
+        object_binding_token_is_absent_under_implicit_and_present_under_strict,
+        discovery_never_reports_auto_create_for_any_setting,
+        object_binding_token_is_absent_on_an_unconfigured_open_host,
+    );
 }
 
 #[test]
 fn oss2_discovery_truthfulness_batch_02() {
-    disable_events_is_parsed_one_way_and_discovery_follows_it();
-    disable_events_off_values_leave_eventing_advertised();
-    targeted_invalidation_is_truthful_in_process();
+    batch!(
+        disable_events_is_parsed_one_way_and_discovery_follows_it,
+        disable_events_off_values_leave_eventing_advertised,
+        targeted_invalidation_is_truthful_in_process,
+    );
 }
 
 #[test]
 fn oss2_discovery_truthfulness_batch_03() {
-    targeted_invalidation_is_truthful_under_process_isolation();
-    js_pin_mismatch_withdraws_the_tier_in_process();
-    js_pin_mismatch_withdraws_the_tier_under_process_isolation();
+    batch!(
+        targeted_invalidation_is_truthful_under_process_isolation,
+        js_pin_mismatch_withdraws_the_tier_in_process,
+        js_pin_mismatch_withdraws_the_tier_under_process_isolation,
+    );
 }
 
 #[test]
 fn oss2_discovery_truthfulness_batch_04() {
-    py_pin_mismatch_withdraws_the_tier_in_process();
-    py_pin_mismatch_withdraws_the_tier_under_process_isolation();
-    a_matching_pin_keeps_the_tier_and_withdrawal_is_per_tier();
+    batch!(
+        py_pin_mismatch_withdraws_the_tier_in_process,
+        py_pin_mismatch_withdraws_the_tier_under_process_isolation,
+        a_matching_pin_keeps_the_tier_and_withdrawal_is_per_tier,
+    );
 }

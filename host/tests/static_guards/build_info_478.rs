@@ -62,9 +62,9 @@ fn vcs_info_malformed_or_missing_sha_gives_none() {
 }
 
 fn features_are_sorted_lowercase_and_exclude_default() {
-    let v = ["CARGO_FEATURE_POSTGRES", "CARGO_FEATURE_DEFAULT", concat!("CARGO_FEATURE_OT", "EL")]
+    let v = ["CARGO_FEATURE_POSTGRES", "CARGO_FEATURE_DEFAULT", "CARGO_FEATURE_OTEL"]
         .map(String::from);
-    assert_eq!(buildinfo::format_features(v), concat!("ot", "el,postgres"));
+    assert_eq!(buildinfo::format_features(v), "otel,postgres");
     assert_eq!(buildinfo::format_features(["CARGO_FEATURE_FOO_BAR".to_string()]), "foo-bar");
     assert_eq!(buildinfo::format_features(Vec::<String>::new()), "none");
     assert_eq!(buildinfo::format_features(["CARGO_FEATURE_DEFAULT".to_string()]), "none");
@@ -172,26 +172,32 @@ fn resolve_git_path_finds_head_and_branch_ref_in_a_linked_worktree() {
 
 #[test]
 fn build_info_478_batch_01() {
-    override_accepts_7_12_and_40_hex_truncated_to_12();
-    override_keeps_dirty_and_treats_empty_as_unset();
-    override_rejects_bad_values_naming_the_variable();
-    vcs_info_gives_commit_with_and_without_dirty();
-    vcs_info_malformed_or_missing_sha_gives_none();
-    features_are_sorted_lowercase_and_exclude_default();
+    batch!(
+        override_accepts_7_12_and_40_hex_truncated_to_12,
+        override_keeps_dirty_and_treats_empty_as_unset,
+        override_rejects_bad_values_naming_the_variable,
+        vcs_info_gives_commit_with_and_without_dirty,
+        vcs_info_malformed_or_missing_sha_gives_none,
+        features_are_sorted_lowercase_and_exclude_default,
+    );
 }
 
 #[test]
 fn build_info_478_batch_02() {
-    toplevel_guard_requires_the_manifest_parent_to_be_the_toplevel();
-    version_token_is_dev_when_release_unset_or_empty();
-    version_token_is_the_release_value_when_it_matches_the_package();
-    version_token_accepts_a_matching_prerelease();
-    version_token_mismatch_fails_naming_both_values();
-    version_token_rejects_malformed_values();
+    batch!(
+        toplevel_guard_requires_the_manifest_parent_to_be_the_toplevel,
+        version_token_is_dev_when_release_unset_or_empty,
+        version_token_is_the_release_value_when_it_matches_the_package,
+        version_token_accepts_a_matching_prerelease,
+        version_token_mismatch_fails_naming_both_values,
+        version_token_rejects_malformed_values,
+    );
 }
 
 #[test]
 fn build_info_478_batch_03() {
-    resolve_git_path_keeps_absolute_and_joins_relative();
-    resolve_git_path_finds_head_and_branch_ref_in_a_linked_worktree();
+    batch!(
+        resolve_git_path_keeps_absolute_and_joins_relative,
+        resolve_git_path_finds_head_and_branch_ref_in_a_linked_worktree,
+    );
 }

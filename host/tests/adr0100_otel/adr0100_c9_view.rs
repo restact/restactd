@@ -30,8 +30,9 @@
 //! wrong one does); the limit drifted (499/501/2000) → 1; a key dropped from
 //! or added to an allowlist → 2; the exporter building its own provider → 1c.
 //!
-//! Run: `cargo test -p restactd --features otel --test adr0100_c9_view`.
+//! Run: `cargo test -p restactd --features otel --test adr0100_otel -- adr0100_c9_view::`.
 
+#![cfg(feature = "otel")]
 use crate::c9_d5;
 
 use std::collections::BTreeSet;
@@ -196,7 +197,9 @@ fn c9_pin1c_one_meter_provider_builder_serves_probe_and_exporter() {
 
 #[test]
 fn adr0100_c9_view_batch_01() {
-    c9_pin1_route_view_folds_at_500_on_exactly_the_three_instruments();
-    c9_pin2_viewed_instruments_keep_exactly_their_allowed_keys();
-    c9_pin1c_one_meter_provider_builder_serves_probe_and_exporter();
+    batch!(
+        c9_pin1_route_view_folds_at_500_on_exactly_the_three_instruments,
+        c9_pin2_viewed_instruments_keep_exactly_their_allowed_keys,
+        c9_pin1c_one_meter_provider_builder_serves_probe_and_exporter,
+    );
 }

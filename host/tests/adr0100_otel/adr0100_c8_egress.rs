@@ -21,6 +21,7 @@
 //! `js_llm_state` (the `llm` connector, its `budget` and budget state, one
 //! secret, a js verb calling `llm.complete`), driven over HTTP here.
 
+#![cfg(feature = "otel")]
 use crate::c8_support;
 use crate::otlp_stub;
 

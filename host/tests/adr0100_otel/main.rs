@@ -1,5 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, dead_code)]
 
+#[macro_use]
+#[path = "../common/batch.rs"]
+pub(crate) mod batch;
 #[path = "../support/bound_port.rs"]
 pub(crate) mod bound_port;
 #[path = "../support/c7a_host.rs"]
@@ -16,6 +19,8 @@ pub(crate) mod openbao_stub;
 pub(crate) mod otlp_stub;
 #[path = "../common/drained.rs"]
 pub(crate) mod drained;
+#[path = "../common/fresh_process.rs"]
+pub(crate) mod fresh_process;
 #[path = "../common/private_tempdir.rs"]
 pub(crate) mod private_tempdir;
 #[path = "../common/shared_compile_cache.rs"]
@@ -106,26 +111,9 @@ mod adr0799_otel_http_no_global_tls_provider;
 #[cfg(feature = "otel")]
 mod adr0799_otel_https_no_global_tls_provider;
 
-/// Run a test that mutates process-global telemetry or rustls state in a fresh child process,
+/// Runs a test that mutates process-global telemetry or rustls state in a fresh child process,
 /// so `cargo test` (single process) matches `cargo nextest` (one process per test).
 #[cfg(feature = "otel")]
 pub(crate) fn run_in_fresh_process(test_path: &str, body: impl FnOnce()) {
-    if std::env::var_os("RESTACT_INPROC_OTEL_CHILD").is_some() {
-        body();
-        return;
-    }
-    // no-first-compile-lock: re-execs the test binary for process-global telemetry::init isolation
-    let exe = std::env::current_exe().expect("current_exe");
-    let out = std::process::Command::new(exe)
-        .args(["--exact", test_path, "--nocapture"])
-        .env("RESTACT_INPROC_OTEL_CHILD", "1")
-        .output()
-        .expect("re-exec test binary");
-    assert!(
-        out.status.success(),
-        "fresh-process child {test_path} failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
-        out.status,
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr),
-    );
+    fresh_process::run_in_fresh_process(test_path, body);
 }

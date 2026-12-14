@@ -1,4 +1,5 @@
-//! VALIDATE precheck refusals, size caps, world check, import-policy vector, and envelope import order.
+//! VALIDATE refuses by restactd's rules and in its order: size, parse, import allowlist before any
+//! compile, then compile and the world check.
 use wasm_runner_harness::fixtures;
 use wasm_runner_harness::frame::{self, disallowed_import_message};
 use wasm_runner_harness::Pair;
@@ -13,6 +14,7 @@ fn refusal(wasm: &[u8]) -> (String, String) {
 #[test]
 fn disallowed_import_refusals_ordering_and_body_precedence() {
     for name in [
+        // The body below does not validate, so any compile would answer invalid-component first.
         "wasi:sockets/tcp@0.2.0",
         "wasi:sockets/network@0.2.6",
         "wasi:http/types@0.2.0",
@@ -42,6 +44,7 @@ fn disallowed_import_refusals_ordering_and_body_precedence() {
           (core module $m (func (export "f") (result i32) i32.add)))"#,
     );
     assert_eq!(refusal(&bad).0, "disallowed-import");
+    // Control: the same body with only allowed imports is a compile failure.
     let ctrl = fixtures::wat(r#"(component (core module $m (func (export "f") (result i32) i32.add)))"#);
     assert_eq!(refusal(&ctrl).0, "invalid-component");
 }
@@ -57,6 +60,8 @@ fn size_cap_non_component_and_missing_or_wrong_verb_export() {
         assert_eq!(refusal(bytes).0, "invalid-component", "{bytes:02x?}");
     }
 
+    // A component whose `invoke` is missing or of another type does not implement the verb world; the
+    // message says so, as restactd's own world check does.
     const LEAD: &str = "the component does not implement the verb world: ";
     let missing = fixtures::wat(r#"(component (import "rest-act:plugin/host@0.1.0" (instance)))"#);
     let wrong_type = fixtures::wat(
@@ -73,6 +78,8 @@ fn size_cap_non_component_and_missing_or_wrong_verb_export() {
     }
 }
 
+/// The shared vector (`examples/wasm-runner/tests/import-policy.json`) is what keeps the runner's
+/// allowlist and restactd's together: every entry is a verdict the runner must give.
 #[test]
 fn the_runner_gives_every_verdict_in_the_import_policy_vector() {
     let path = fixtures::repo_root().join("examples/wasm-runner/tests/import-policy.json");

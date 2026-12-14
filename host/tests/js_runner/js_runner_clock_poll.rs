@@ -173,7 +173,9 @@ fn the_gap_between_clock_reads_is_bounded() {
 
 #[test]
 fn js_runner_clock_poll_batch_01() {
-    a_deadline_trap_in_the_clock_import_ends_a_runaway_loop();
-    a_clock_that_never_traps_leaves_the_loop_to_its_other_bounds();
-    the_gap_between_clock_reads_is_bounded();
+    batch!(
+        a_deadline_trap_in_the_clock_import_ends_a_runaway_loop,
+        a_clock_that_never_traps_leaves_the_loop_to_its_other_bounds,
+        the_gap_between_clock_reads_is_bounded,
+    );
 }

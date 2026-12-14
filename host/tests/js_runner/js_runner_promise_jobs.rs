@@ -459,46 +459,54 @@ fn a_synchronous_verb_is_unchanged() {
 
 #[test]
 fn js_runner_promise_jobs_batch_01() {
-    a_then_continuations_host_calls_land_and_the_call_answers();
-    a_queue_microtasks_host_calls_land_in_queue_order();
-    an_async_invokes_writes_after_an_await_land_and_its_value_is_the_answer();
-    an_async_handle_sets_its_response_after_an_await();
-    an_async_handle_with_a_bad_status_sets_no_response();
-    a_finalization_registry_cleanup_reaches_the_host();
-    a_throw_from_the_entry_runs_no_queued_job();
-    a_microtask_that_throws_ends_the_drain();
+    batch!(
+        a_then_continuations_host_calls_land_and_the_call_answers,
+        a_queue_microtasks_host_calls_land_in_queue_order,
+        an_async_invokes_writes_after_an_await_land_and_its_value_is_the_answer,
+        an_async_handle_sets_its_response_after_an_await,
+        an_async_handle_with_a_bad_status_sets_no_response,
+        a_finalization_registry_cleanup_reaches_the_host,
+        a_throw_from_the_entry_runs_no_queued_job,
+        a_microtask_that_throws_ends_the_drain,
+    );
 }
 
 #[test]
 fn js_runner_promise_jobs_batch_02() {
-    a_host_error_keeps_its_code_when_it_surfaces_through_a_job();
-    an_unhandled_rejection_fails_the_call_but_its_jobs_effects_stay();
-    an_entry_promise_that_never_settles_fails_with_one_message_and_keeps_its_earlier_effects();
-    a_later_then_does_not_run_after_a_stop_in_a_then();
-    a_catch_does_not_see_a_stop_in_a_then();
-    a_later_microtask_does_not_run_after_a_stop_in_a_microtask();
-    a_catch_clause_does_not_run_after_a_stop_in_an_async_entry();
-    a_second_await_is_not_reached_after_a_stop_between_awaits();
+    batch!(
+        a_host_error_keeps_its_code_when_it_surfaces_through_a_job,
+        an_unhandled_rejection_fails_the_call_but_its_jobs_effects_stay,
+        an_entry_promise_that_never_settles_fails_with_one_message_and_keeps_its_earlier_effects,
+        a_later_then_does_not_run_after_a_stop_in_a_then,
+        a_catch_does_not_see_a_stop_in_a_then,
+        a_later_microtask_does_not_run_after_a_stop_in_a_microtask,
+        a_catch_clause_does_not_run_after_a_stop_in_an_async_entry,
+        a_second_await_is_not_reached_after_a_stop_between_awaits,
+    );
 }
 
 #[test]
 fn js_runner_promise_jobs_batch_03() {
-    a_handle_job_stop_runs_no_later_handle_job();
-    an_async_handle_sets_no_response_after_a_stop();
-    a_getter_after_the_stop_in_a_job_is_not_read();
-    a_job_queued_by_a_tojson_does_not_run_after_a_stop_in_it();
-    a_job_queued_by_a_body_getter_does_not_run_after_a_stop_in_it();
-    work_queued_while_the_answer_is_read_reaches_the_host();
-    work_queued_at_the_top_level_reaches_the_host_before_the_entry();
-    each_host_import_called_after_a_stop_in_a_job_is_refused();
+    batch!(
+        a_handle_job_stop_runs_no_later_handle_job,
+        an_async_handle_sets_no_response_after_a_stop,
+        a_getter_after_the_stop_in_a_job_is_not_read,
+        a_job_queued_by_a_tojson_does_not_run_after_a_stop_in_it,
+        a_job_queued_by_a_body_getter_does_not_run_after_a_stop_in_it,
+        work_queued_while_the_answer_is_read_reaches_the_host,
+        work_queued_at_the_top_level_reaches_the_host_before_the_entry,
+        each_host_import_called_after_a_stop_in_a_job_is_refused,
+    );
 }
 
 #[test]
 fn js_runner_promise_jobs_batch_04() {
-    a_refusal_in_a_then_that_goes_on_to_set_at_makes_no_call();
-    a_job_ping_pong_ends_cpu_budget_not_a_trap();
-    a_stop_inside_an_async_generator_resolution_in_a_job_makes_no_later_call();
-    a_freed_registry_target_whose_cleanup_spins_ends_cpu_budget_with_no_later_call();
-    a_synchronous_verb_is_unchanged();
+    batch!(
+        a_refusal_in_a_then_that_goes_on_to_set_at_makes_no_call,
+        a_job_ping_pong_ends_cpu_budget_not_a_trap,
+        a_stop_inside_an_async_generator_resolution_in_a_job_makes_no_later_call,
+        a_freed_registry_target_whose_cleanup_spins_ends_cpu_budget_with_no_later_call,
+        a_synchronous_verb_is_unchanged,
+    );
 }
 

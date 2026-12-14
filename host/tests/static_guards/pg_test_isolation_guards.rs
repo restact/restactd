@@ -457,9 +457,11 @@ fn every_test_scratch_database_is_created_by_the_shared_helper() {
 
 #[test]
 fn pg_test_isolation_guards_batch_01() {
-    no_test_overwrites_the_plaintext_optout_outside_the_shared_helper();
-    the_plaintext_scan_sees_the_exempt_writes();
-    every_test_opened_postgres_pool_goes_through_the_shared_builder();
-    the_connect_scan_covers_the_known_test_regions();
-    every_test_scratch_database_is_created_by_the_shared_helper();
+    batch!(
+        no_test_overwrites_the_plaintext_optout_outside_the_shared_helper,
+        the_plaintext_scan_sees_the_exempt_writes,
+        every_test_opened_postgres_pool_goes_through_the_shared_builder,
+        the_connect_scan_covers_the_known_test_regions,
+        every_test_scratch_database_is_created_by_the_shared_helper,
+    );
 }

@@ -233,25 +233,31 @@ fn a_trip_inside_a_swallowing_builtin_ends_the_call_as_cpu_budget() {
 
 #[test]
 fn js_runner_stack_interrupt_batch_01() {
-    the_deep_chains_build_and_drop_without_the_recursing_call();
-    c57f61a1_iterator_helper_chain_ends_as_the_stack_limit();
-    ca4727f8_instanceof_through_a_long_bound_chain_ends_as_the_stack_limit();
-    c5dfe7c8_function_realm_of_a_long_chain_is_found_without_recursion();
-    ccfb7229_freeing_a_long_symbol_chain_does_not_overflow_the_stack();
-    ccfb7229_a_held_value_chain_freed_with_the_runtime_does_not_overflow_the_stack();
+    batch!(
+        the_deep_chains_build_and_drop_without_the_recursing_call,
+        c57f61a1_iterator_helper_chain_ends_as_the_stack_limit,
+        ca4727f8_instanceof_through_a_long_bound_chain_ends_as_the_stack_limit,
+        c5dfe7c8_function_realm_of_a_long_chain_is_found_without_recursion,
+        ccfb7229_freeing_a_long_symbol_chain_does_not_overflow_the_stack,
+        ccfb7229_a_held_value_chain_freed_with_the_runtime_does_not_overflow_the_stack,
+    );
 }
 
 #[test]
 fn js_runner_stack_interrupt_batch_02() {
-    ccfb7229_mixed_weak_records_clear_the_key_and_keep_the_held_value();
-    c5fd1959_a_with_branch_loop_reads_the_clock();
-    c5fd1959_a_with_branch_loop_is_stopped_by_the_tick_cap();
-    c5fd1959_bounded_loops_over_the_same_branches_finish();
-    an_interrupt_in_an_async_generator_resume_ends_the_call_as_cpu_budget();
-    a_trip_inside_prepare_stack_trace_ends_the_call_as_cpu_budget();
+    batch!(
+        ccfb7229_mixed_weak_records_clear_the_key_and_keep_the_held_value,
+        c5fd1959_a_with_branch_loop_reads_the_clock,
+        c5fd1959_a_with_branch_loop_is_stopped_by_the_tick_cap,
+        c5fd1959_bounded_loops_over_the_same_branches_finish,
+        an_interrupt_in_an_async_generator_resume_ends_the_call_as_cpu_budget,
+        a_trip_inside_prepare_stack_trace_ends_the_call_as_cpu_budget,
+    );
 }
 
 #[test]
 fn js_runner_stack_interrupt_batch_03() {
-    a_trip_inside_a_swallowing_builtin_ends_the_call_as_cpu_budget();
+    batch!(
+        a_trip_inside_a_swallowing_builtin_ends_the_call_as_cpu_budget,
+    );
 }

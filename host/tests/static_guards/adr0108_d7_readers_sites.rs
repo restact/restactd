@@ -271,10 +271,12 @@ fn production_lines_skips_only_test_items_and_keeps_what_follows() {
 
 #[test]
 fn adr0108_d7_readers_sites_batch_01() {
-    site_inventory_is_exactly_the_pinned_set();
-    every_site_routes_readers_through_the_resolver();
-    the_constant_deny_all_readers_arm_is_gone_from_policy_rs();
-    list_matching_stays_behind_policy_allows();
-    scanner_flags_an_unwired_site_and_accepts_a_wired_one();
-    production_lines_skips_only_test_items_and_keeps_what_follows();
+    batch!(
+        site_inventory_is_exactly_the_pinned_set,
+        every_site_routes_readers_through_the_resolver,
+        the_constant_deny_all_readers_arm_is_gone_from_policy_rs,
+        list_matching_stays_behind_policy_allows,
+        scanner_flags_an_unwired_site_and_accepts_a_wired_one,
+        production_lines_skips_only_test_items_and_keeps_what_follows,
+    );
 }

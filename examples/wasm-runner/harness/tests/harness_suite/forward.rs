@@ -1,5 +1,6 @@
-//! Every function of the six verb-tier plugin interfaces reaches the host double through the runner
-//! identically to direct mode, and errors propagate verbatim.
+//! Every function of the six verb-tier plugin interfaces reaches the host double through the runner exactly
+//! as it does when restactd's engine runs the verb itself: same arguments, same answer, same trace.
+//! An error the double raises reaches the inner verb verbatim.
 use wasm_runner_harness::bindings::rest_act::plugin::identity::SubjectForm;
 use wasm_runner_harness::bindings::rest_act::plugin::object::PropertyValue;
 use wasm_runner_harness::direct::Direct;
@@ -15,6 +16,8 @@ fn paired(input: &str, d: Doubles) -> Reply {
     Pair::get().run_envelope(&env, FUEL, MEMORY, input.as_bytes(), d)
 }
 
+/// Run `input` both ways and require the same answer and the same trace. `call` is the trace
+/// prefix the function must have left, so two empty traces cannot agree by accident.
 fn same(input: &str, call: &str, doubles: impl Fn() -> Doubles) -> Reply {
     let (d, p) = (direct(input, doubles()), paired(input, doubles()));
     assert!(
@@ -31,6 +34,7 @@ fn plain() -> Doubles {
     Doubles::default()
 }
 
+/// Every probe command that reaches a function which can fail, with the call it must leave.
 const FALLIBLE: [(&str, &str); 12] = [
     ("compose other:verb x", "compose.invoke("),
     ("publish t n d", "event.publish("),
@@ -49,6 +53,8 @@ const FALLIBLE: [(&str, &str); 12] = [
 #[test]
 fn forwarded_host_compose_event_llm_and_identity_functions() {
     // host.log, compose.invoke, event.publish, llm.complete
+    // The 30 functions the WIT declares, one test each: host 1, compose 1, event 1, llm 1, identity 9,
+    // object 17.
     same("log warn héllo wörld ✓", "host.log(", plain);
     same("log info ", "host.log(", plain);
 
@@ -123,9 +129,11 @@ fn forwarded_object_interface_functions() {
         d.objects.insert("/p#n".into(), PropertyValue::Text("old".into()));
         d
     };
+    // Expected matches: the write lands. Expected differs: the double's own conflict comes back.
     same("obj-set-at-if /p n old new", "object.set-at-if(", seeded);
     let r = same("obj-set-at-if /p n stale new", "object.set-at-if(", seeded);
     assert_eq!(r.err().code, "conflict");
+    // No expected value: the write succeeds only when the property is absent.
     same("obj-set-at-if /p fresh - first", "object.set-at-if(", plain);
 
     same("obj-remove title", "object.remove(", plain);
@@ -149,8 +157,10 @@ fn forwarded_object_interface_functions() {
 
     let r = same("obj-query /q/ 10", "object.query(", plain);
     assert!(String::from_utf8_lossy(r.ok()).contains("/q/a"));
+    // A limit below the page size, and a cursor handed back in.
     same("obj-query /q/ 1", "object.query(", plain);
     same("obj-query /q/ 5 3 /q/a", "object.query(", plain);
+    // No match: an empty page and no cursor.
     same("obj-query /nothing/ 10", "object.query(", plain);
 }
 
@@ -175,6 +185,7 @@ fn forwarded_fallible_errors_verbatim_runner_codes_and_forgery() {
         assert_eq!((e.code.as_str(), e.message.as_str()), ("not-found", msg));
     }
 
+    // The double raised these codes, so the runner must tell the host's gate they are genuine.
     for (input, call) in FALLIBLE {
         for code in ["cpu-budget", "memory-limit", "trap", "internal"] {
             let r = same(input, call, || plain().denying(code, "from the double"));
@@ -183,6 +194,7 @@ fn forwarded_fallible_errors_verbatim_runner_codes_and_forgery() {
         }
     }
 
+    // The compose double succeeds, so nothing handed the verb `cpu-budget`: raising it is a forgery.
     let r = paired("compose-forge other:verb cpu-budget m", plain());
     assert_eq!(r.trace.of("compose.").len(), 1, "the import was reached");
     assert_eq!(r.err().code, "invalid-input");

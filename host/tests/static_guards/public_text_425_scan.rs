@@ -3,7 +3,7 @@
 //! sources (test code excluded) and refuses a design-record id, an issue number or a bare
 //! decision id such as `D5` or `D7.1`. Ids stay in comments.
 //!
-//! Run with `cargo test -p restactd --test public_text_425_scan`.
+//! Run with `cargo test -p restactd --test static_guards -- public_text_425_scan::`.
 
 use std::path::{Path, PathBuf};
 
@@ -324,9 +324,11 @@ fn a_nested_indented_test_module_skips_only_itself() {
 
 #[test]
 fn public_text_425_scan_batch_01() {
-    no_string_literal_in_the_sources_carries_a_design_record_id();
-    the_scanner_sees_what_it_should();
-    a_bare_decision_id_is_a_hit_and_a_word_containing_one_is_not();
-    a_test_module_is_skipped_and_the_code_after_it_is_scanned();
-    a_nested_indented_test_module_skips_only_itself();
+    batch!(
+        no_string_literal_in_the_sources_carries_a_design_record_id,
+        the_scanner_sees_what_it_should,
+        a_bare_decision_id_is_a_hit_and_a_word_containing_one_is_not,
+        a_test_module_is_skipped_and_the_code_after_it_is_scanned,
+        a_nested_indented_test_module_skips_only_itself,
+    );
 }

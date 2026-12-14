@@ -160,10 +160,12 @@ const SWEEP_I: (usize, usize) = (2_300_000, 3_100_000);
 
 #[test]
 fn js_runner_oom_shape_batch_01() {
-    plain_stores_that_outgrow_the_heap_end_memory_limit();
-    json_parse_that_outgrows_the_heap_ends_memory_limit();
-    the_same_scripts_with_room_to_spare_return_ok();
-    a_refused_atom_table_growth_ends_memory_limit_without_running_the_catch_clause();
-    a_lazy_builtin_that_cannot_load_for_want_of_heap_ends_memory_limit();
-    a_verb_that_parses_its_input_ends_memory_limit_when_the_input_fills_the_heap();
+    batch!(
+        plain_stores_that_outgrow_the_heap_end_memory_limit,
+        json_parse_that_outgrows_the_heap_ends_memory_limit,
+        the_same_scripts_with_room_to_spare_return_ok,
+        a_refused_atom_table_growth_ends_memory_limit_without_running_the_catch_clause,
+        a_lazy_builtin_that_cannot_load_for_want_of_heap_ends_memory_limit,
+        a_verb_that_parses_its_input_ends_memory_limit_when_the_input_fills_the_heap,
+    );
 }

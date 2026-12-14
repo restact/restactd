@@ -1,4 +1,6 @@
-//! `wasm-runner.json` contract against restactd's sources and runner frame constants.
+//! `wasm-runner.json` is the contract for the runner's engine settings, limits and Cargo features.
+//! This file holds the JSON to plan 2.5 and to restactd's sources; tying the runner's
+//! `Config` calls to the JSON is the runner crate's own job.
 use std::collections::BTreeMap;
 
 use wasm_runner_harness::fixtures::repo_root;
@@ -10,6 +12,7 @@ fn json() -> serde_json::Value {
     serde_json::from_str(&text).expect("wasm-runner.json is JSON")
 }
 
+/// Every `config.wasm_*(true|false)` call in restactd's engine setup.
 fn restactd_proposals() -> BTreeMap<String, bool> {
     let src = std::fs::read_to_string(repo_root().join("host/src/wasm_exec/lifecycle.rs")).expect("lifecycle.rs");
     let mut out = BTreeMap::new();
@@ -26,6 +29,7 @@ fn restactd_proposals() -> BTreeMap<String, bool> {
     out
 }
 
+/// `pool.<name>(<n>);` in restactd's engine setup.
 fn restactd_pool(name: &str) -> u64 {
     let src = std::fs::read_to_string(repo_root().join("host/src/wasm_exec/lifecycle.rs")).expect("lifecycle.rs");
     let needle = format!("pool.{name}(");
@@ -34,6 +38,7 @@ fn restactd_pool(name: &str) -> u64 {
     rest[..rest.find(')').expect("a closing paren")].trim().parse().unwrap_or_else(|_| panic!("pool.{name} is not a literal"))
 }
 
+/// `table_elements: N,` in the `Default` impl of restactd's `WasiLimits`.
 fn restactd_default_table_elements() -> u64 {
     let path = repo_root().join("host/src/wasi_limits.rs");
     let src = std::fs::read_to_string(&path).expect("wasi_limits.rs");
@@ -59,6 +64,7 @@ fn wasm_runner_json_engine_proposals_and_limits_match_restactd() {
     assert_eq!(e["memory_init_cow"], false);
     assert_eq!(e["parallel_compilation"], false);
     assert_eq!(e["debug_info"], false);
+    // Wasmtime's compatibility check ignores this setting, so no artifact test can notice it on.
     assert_eq!(e["generate_address_map"], false);
 
     let got: BTreeMap<String, bool> = j["engine"]["proposals"]
@@ -111,6 +117,7 @@ fn wasm_runner_json_features_frame_and_worlds_match_contract() {
     want_compiler.sort();
     assert_eq!(runner, want_runner);
     assert_eq!(compiler, want_compiler);
+    // That feature is what makes compilation parallel; the `parallel_compilation: false` entry rests on its absence.
     assert!(!compiler.iter().chain(&runner).any(|f| f == "parallel-compilation"));
 
     assert_eq!(j["frame"]["envelope_version"], 2);

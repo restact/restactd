@@ -16,7 +16,7 @@
 //! and the refusal text must name the directory, which clap's usage error does not.
 //!
 //! The cases that deploy verbs need the JS runner (`RESTACT_REQUIRE_JS=1` turns a missing one into
-//! a failure). Run: `cargo test -p restactd --test audit_ancestry_392`. PostgreSQL: the host/tests
+//! a failure). Run: `cargo test -p restactd --test admin_durable -- audit_ancestry_392::`. PostgreSQL: the host/tests
 //! tree has no database harness (the PG legs are `scripts/postgres-test.sh`), so there is no PG
 //! cell here.
 
@@ -1386,86 +1386,108 @@ fn with_seed_dirs_a_redeployed_counters_verb_makes_the_claim_counted() {
 
 #[test]
 fn audit_ancestry_392_batch_01() {
-    clean_store_exits_zero_with_the_done_line_and_opens_no_listener();
-    seeded_claim_after_exits_three_and_names_the_ancestor_class_counts_and_remedy();
-    seeded_claim_before_is_classed_before();
-    a_claimed_ancestor_that_hosts_a_verb_says_so();
+    batch!(
+        clean_store_exits_zero_with_the_done_line_and_opens_no_listener,
+        seeded_claim_after_exits_three_and_names_the_ancestor_class_counts_and_remedy,
+        seeded_claim_before_is_classed_before,
+        a_claimed_ancestor_that_hosts_a_verb_says_so,
+    );
 }
 
 #[test]
 fn audit_ancestry_392_batch_02() {
-    an_operator_matched_owner_is_marked_exempt();
-    orphan_definitions_exit_three_and_are_counted();
-    an_orphan_whose_blob_is_missing_is_still_listed();
-    a_crossed_same_level_pair_exits_three_in_either_deploy_order_and_names_all_three_winners();
+    batch!(
+        an_operator_matched_owner_is_marked_exempt,
+        orphan_definitions_exit_three_and_are_counted,
+        an_orphan_whose_blob_is_missing_is_still_listed,
+        a_crossed_same_level_pair_exits_three_in_either_deploy_order_and_names_all_three_winners,
+    );
 }
 
 #[test]
 fn audit_ancestry_392_batch_03() {
-    an_uncrossed_pair_is_no_precedence_change();
-    a_serving_host_prints_the_one_boot_line_only_when_pairs_differ();
-    a_half_restored_store_is_exit_one_and_names_the_directory();
-    a_directory_that_is_not_a_store_root_is_exit_two_with_nothing_on_stdout();
+    batch!(
+        an_uncrossed_pair_is_no_precedence_change,
+        a_serving_host_prints_the_one_boot_line_only_when_pairs_differ,
+        a_half_restored_store_is_exit_one_and_names_the_directory,
+        a_directory_that_is_not_a_store_root_is_exit_two_with_nothing_on_stdout,
+    );
 }
 
 #[test]
 fn audit_ancestry_392_batch_04() {
-    usage_errors_are_exit_two_with_nothing_on_stdout();
-    the_audit_writes_nothing_to_the_store_even_with_findings();
-    the_audit_runs_beside_a_live_server_and_leaves_it_serving();
-    guard_off_by_implicit_binding_lists_and_counts_no_claim_or_orphan_and_says_so();
+    batch!(
+        usage_errors_are_exit_two_with_nothing_on_stdout,
+        the_audit_writes_nothing_to_the_store_even_with_findings,
+        the_audit_runs_beside_a_live_server_and_leaves_it_serving,
+        guard_off_by_implicit_binding_lists_and_counts_no_claim_or_orphan_and_says_so,
+    );
 }
 
 #[test]
 fn audit_ancestry_392_batch_05() {
-    guard_off_without_auth_lists_and_counts_no_claim_or_orphan_and_says_so();
-    guard_off_still_lists_and_counts_precedence_changes();
-    guard_on_by_inheritance_under_implicit_binding_counts_claims_but_not_orphans();
-    guard_on_by_strict_binding_prints_no_note();
+    batch!(
+        guard_off_without_auth_lists_and_counts_no_claim_or_orphan_and_says_so,
+        guard_off_still_lists_and_counts_precedence_changes,
+        guard_on_by_inheritance_under_implicit_binding_counts_claims_but_not_orphans,
+        guard_on_by_strict_binding_prints_no_note,
+    );
 }
 
 #[test]
 fn audit_ancestry_392_batch_06() {
-    the_removed_auto_create_binding_is_refused_as_the_server_refuses_it();
-    without_auth_admin_reown_exempts_nobody_and_is_refused_as_the_server_refuses_it();
-    a_stock_open_host_store_audits_clean_on_both_backends();
-    a_store_without_the_page_token_key_audits_like_any_other();
+    batch!(
+        the_removed_auto_create_binding_is_refused_as_the_server_refuses_it,
+        without_auth_admin_reown_exempts_nobody_and_is_refused_as_the_server_refuses_it,
+        a_stock_open_host_store_audits_clean_on_both_backends,
+        a_store_without_the_page_token_key_audits_like_any_other,
+    );
 }
 
 #[test]
 fn audit_ancestry_392_batch_07() {
-    an_offline_checkpoint_snapshot_audits_and_carries_no_key();
-    the_audit_takes_no_cross_process_lock_whatever_isolation_env_it_inherits();
-    the_audit_creates_neither_blobs_nor_state_on_a_stamped_root_missing_them();
-    thousands_of_crossed_patterns_do_not_hold_up_serving();
+    batch!(
+        an_offline_checkpoint_snapshot_audits_and_carries_no_key,
+        the_audit_takes_no_cross_process_lock_whatever_isolation_env_it_inherits,
+        the_audit_creates_neither_blobs_nor_state_on_a_stamped_root_missing_them,
+        thousands_of_crossed_patterns_do_not_hold_up_serving,
+    );
 }
 
 #[test]
 fn audit_ancestry_392_batch_08() {
-    host_authored_text_is_not_escaped_and_stored_route_values_are();
-    a_stock_hs256_host_audits_clean_and_lists_its_bootstrap_as_host_bootstrap();
-    an_extra_anonymous_docs_object_is_counted();
-    an_edited_bootstrap_doc_is_counted();
+    batch!(
+        host_authored_text_is_not_escaped_and_stored_route_values_are,
+        a_stock_hs256_host_audits_clean_and_lists_its_bootstrap_as_host_bootstrap,
+        an_extra_anonymous_docs_object_is_counted,
+        an_edited_bootstrap_doc_is_counted,
+    );
 }
 
 #[test]
 fn audit_ancestry_392_batch_09() {
-    an_unreadable_docs_dir_is_the_fail_safe_case();
-    a_stop_does_not_wait_for_the_boot_precedence_count();
-    governed_creation_without_inheritance_is_refused_as_the_server_refuses_it();
-    real_bootstrap_verb_records_match_and_a_tampered_one_is_counted();
+    batch!(
+        an_unreadable_docs_dir_is_the_fail_safe_case,
+        a_stop_does_not_wait_for_the_boot_precedence_count,
+        governed_creation_without_inheritance_is_refused_as_the_server_refuses_it,
+        real_bootstrap_verb_records_match_and_a_tampered_one_is_counted,
+    );
 }
 
 #[test]
 fn audit_ancestry_392_batch_10() {
-    with_no_seed_dirs_an_anonymous_counters_with_a_descendant_is_a_counted_claim();
-    with_seed_dirs_an_exact_counters_claim_is_listed_host_bootstrap_not_counted();
-    with_seed_dirs_a_tampered_counters_claim_is_counted();
-    with_seed_dirs_a_deeper_descendant_under_counters_is_counted_and_named();
+    batch!(
+        with_no_seed_dirs_an_anonymous_counters_with_a_descendant_is_a_counted_claim,
+        with_seed_dirs_an_exact_counters_claim_is_listed_host_bootstrap_not_counted,
+        with_seed_dirs_a_tampered_counters_claim_is_counted,
+        with_seed_dirs_a_deeper_descendant_under_counters_is_counted_and_named,
+    );
 }
 
 #[test]
 fn audit_ancestry_392_batch_11() {
-    with_seed_dirs_a_policy_on_counters_makes_the_claim_counted();
-    with_seed_dirs_a_redeployed_counters_verb_makes_the_claim_counted();
+    batch!(
+        with_seed_dirs_a_policy_on_counters_makes_the_claim_counted,
+        with_seed_dirs_a_redeployed_counters_verb_makes_the_claim_counted,
+    );
 }

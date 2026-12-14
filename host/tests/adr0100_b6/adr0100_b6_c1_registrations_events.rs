@@ -1412,37 +1412,47 @@ fn b6c1_read_gate_skip_line_omits_the_causing_principal() {
 
 #[test]
 fn adr0100_b6_c1_registrations_events_batch_01() {
-    b6c1_quota_exceeded_stderr_byte_identical();
-    b6c1_firing_failed_stderr_byte_identical();
-    b6c1_min_gap_drop_stderr_byte_identical();
-    b6c1_durable_persist_failure_stderr_byte_identical();
+    batch!(
+        b6c1_quota_exceeded_stderr_byte_identical,
+        b6c1_firing_failed_stderr_byte_identical,
+        b6c1_min_gap_drop_stderr_byte_identical,
+        b6c1_durable_persist_failure_stderr_byte_identical,
+    );
 }
 
 #[test]
 fn adr0100_b6_c1_registrations_events_batch_02() {
-    b6c1_json_format_quota_exceeded_is_a_warn_event_on_restact_registrations();
-    b6c1_json_format_firing_failed_is_an_error_event_on_restact_guest_registrations();
-    b6c1_json_format_min_gap_drop_is_a_warn_event_on_restact_registrations();
-    b6c1_json_format_durable_persist_failure_is_a_warn_event_on_restact_events();
+    batch!(
+        b6c1_json_format_quota_exceeded_is_a_warn_event_on_restact_registrations,
+        b6c1_json_format_firing_failed_is_an_error_event_on_restact_guest_registrations,
+        b6c1_json_format_min_gap_drop_is_a_warn_event_on_restact_registrations,
+        b6c1_json_format_durable_persist_failure_is_a_warn_event_on_restact_events,
+    );
 }
 
 #[test]
 fn adr0100_b6_c1_registrations_events_batch_03() {
-    b6c1_restact_log_error_hides_the_warn_level_quota_line();
-    b6c1_restact_log_error_does_not_hide_the_error_level_firing_failed_line();
-    b6c1_restact_log_error_hides_the_warn_level_durable_persist_line();
-    b6c1_zero_eprintln_remains_in_registrations_and_events_production_code();
+    batch!(
+        b6c1_restact_log_error_hides_the_warn_level_quota_line,
+        b6c1_restact_log_error_does_not_hide_the_error_level_firing_failed_line,
+        b6c1_restact_log_error_hides_the_warn_level_durable_persist_line,
+        b6c1_zero_eprintln_remains_in_registrations_and_events_production_code,
+    );
 }
 
 #[test]
 fn adr0100_b6_c1_registrations_events_batch_04() {
-    b6c1_not_independently_driven_sites_keep_their_message_text();
-    b6c1_every_converted_site_has_pinned_level_target_and_args();
-    b6c1_read_gate_skip_is_one_content_free_warn_line();
-    b6c1_json_format_read_gate_skip_is_warn_on_restact_registrations();
+    batch!(
+        b6c1_not_independently_driven_sites_keep_their_message_text,
+        b6c1_every_converted_site_has_pinned_level_target_and_args,
+        b6c1_read_gate_skip_is_one_content_free_warn_line,
+        b6c1_json_format_read_gate_skip_is_warn_on_restact_registrations,
+    );
 }
 
 #[test]
 fn adr0100_b6_c1_registrations_events_batch_05() {
-    b6c1_read_gate_skip_line_omits_the_causing_principal();
+    batch!(
+        b6c1_read_gate_skip_line_omits_the_causing_principal,
+    );
 }

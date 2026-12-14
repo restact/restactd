@@ -5,7 +5,7 @@
 //! the parent republishes). Also pins the end-to-end symptom: an open SSE client on the
 //! topic still receives a following good event.
 //!
-//! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restactd --test adr0120_event_name_validation`.
+//! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restactd --test protocol_misc -- adr0120_event_name_validation::`.
 
 /// The test client: 4xx/5xx come back as ordinary responses (ureq 3 would otherwise turn them
 /// into an `Err` that drops the body), and no proxy variable is honoured.
@@ -146,12 +146,16 @@ fn sse_client_still_receives_a_good_event_after_a_poisoned_publish_under_process
 
 #[test]
 fn adr0120_event_name_validation_batch_01() {
-    wasm_publish_refuses_malformed_event_names_in_process();
-    wasm_publish_refuses_malformed_event_names_under_process_isolation();
-    sse_client_still_receives_a_good_event_after_a_poisoned_publish_in_process();
+    batch!(
+        wasm_publish_refuses_malformed_event_names_in_process,
+        wasm_publish_refuses_malformed_event_names_under_process_isolation,
+        sse_client_still_receives_a_good_event_after_a_poisoned_publish_in_process,
+    );
 }
 
 #[test]
 fn adr0120_event_name_validation_batch_02() {
-    sse_client_still_receives_a_good_event_after_a_poisoned_publish_under_process_isolation();
+    batch!(
+        sse_client_still_receives_a_good_event_after_a_poisoned_publish_under_process_isolation,
+    );
 }

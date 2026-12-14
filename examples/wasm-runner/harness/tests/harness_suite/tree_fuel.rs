@@ -1,4 +1,7 @@
-//! Composition tree shared fuel budget (ADR-0162 H18).
+//! A composition tree shares one fuel budget (ADR-0162 H18). The runtime build lends its frame's
+//! fuel to the host through `restactd:wasm-runner/fuel` when its verb composes, takes back what the
+//! host hands it, and reports what it did not use when it ends. The host's ledger turns that into the
+//! rule restactd keeps natively: one pool per tree, every frame under its own verb's fuel.
 use std::sync::{Arc, Mutex, OnceLock};
 
 use wasm_runner_harness::fixtures::{self, FUEL};
@@ -8,13 +11,16 @@ use wasm_runner_harness::Pair;
 
 const N: u64 = 1_000_000;
 const FUEL_IMPORT: &str = "restactd:wasm-runner/fuel@0.1.0";
+/// The WASI release the runtime build's std links; the calibration host binds the same set (calibration/node/lib.mjs).
 const WASI: &str = "0.2.12";
 
+/// What `burn N` costs one frame, measured natively so the tree is sized from a real figure.
 fn k() -> u64 {
     static K: OnceLock<u64> = OnceLock::new();
     *K.get_or_init(|| Tree::cost_of(&fixtures::demo(), &format!("burn {N}")))
 }
 
+/// A little more than the fixed work a frame does around its burn.
 fn slack() -> u64 {
     k() / 100
 }
@@ -24,6 +30,7 @@ fn demo_tree(budget: u64) -> Tree {
     Tree::new(budget, Mode::Tree).route("burn:a", &demo, FUEL).route("burn:b", &demo, FUEL)
 }
 
+/// Fuel never appears from nowhere: what the pool and the frames hold never exceeds the budget.
 fn conserved(l: &Ledger) {
     assert!(l.pool() + l.held_total() <= l.budget(), "fuel appeared from nowhere: {:?}", l.events());
 }
@@ -36,6 +43,7 @@ fn call_then_burn() -> String {
     format!("callburn {N} burn:b burn {N}")
 }
 
+/// Every frame the tree started settled exactly once, whatever it ended with.
 fn assert_settled_once(events: &[Event], what: &str) {
     let frames: Vec<usize> = events.iter().filter_map(|e| if let Event::Grant { frame, .. } = e { Some(*frame) } else { None }).collect();
     assert!(!frames.is_empty(), "{what}: no frame ran");
@@ -50,6 +58,8 @@ fn runtime_imports_pin_fuel_and_verbs_cannot_import_fuel() {
     let imports = Pair::get().runner_imports();
     assert!(imports.iter().any(|i| i == FUEL_IMPORT), "{imports:?}");
     assert!(!imports.iter().any(|i| i.starts_with("rest-act:plugin/compose")), "{imports:?}");
+    // The verb-facing world minus compose, plus `fuel` and the WASI interfaces the runtime build's own
+    // code pulls in: nothing else may appear or go missing, or a verb's world would stop being linkable.
     let want = [
         "rest-act:plugin/event@0.1.0",
         "rest-act:plugin/host@0.1.0",
@@ -80,6 +90,7 @@ fn runtime_imports_pin_fuel_and_verbs_cannot_import_fuel() {
     let e = Pair::get().validate(&component).expect_err("runner must refuse");
     assert_eq!(e.code, "disallowed-import");
     assert_eq!(e.message, frame::disallowed_import_message(FUEL_IMPORT));
+    // restactd's own engine shape refuses it too, so a verb is never run on a host that links it.
     assert_eq!(wasm_runner_harness::direct::Direct::get().precheck(&component).expect_err("direct refuses").code, "disallowed-import");
 }
 
@@ -124,6 +135,7 @@ fn tree_budget_enforcement_charging_and_child_verb_cap() {
     assert_eq!(out.err().code, "cpu-budget", "{:?}", out.events);
     assert_eq!(out.grants().last().map(|g| (g.1.as_str(), g.2)), Some(("burn:c", child_fuel)));
 
+    // The host contract: the parent resumes with its loan less what the child held and spent.
     let mut l = Ledger::new(budget, Mode::Tree);
     let (root, grant) = l.start("burn:a", FUEL).expect("a grant");
     let lent = l.lend(root, grant - 1000);
@@ -137,6 +149,7 @@ fn tree_budget_enforcement_charging_and_child_verb_cap() {
 fn settle_invariants_handed_cpu_budget_and_withheld_compose() {
     let demo = fixtures::demo();
     let small = 1_000_000u64;
+    /// (what, verb, input, fuel, memory, the code it ends with, whether any fuel is left)
     type Case<'a> = (&'a str, Vec<u8>, &'a str, u64, u64, Option<&'a str>, bool);
     let cases: Vec<Case> = vec![
         ("ok", demo.clone(), "echo hi", FUEL, fixtures::MEMORY, None, true),
@@ -160,10 +173,12 @@ fn settle_invariants_handed_cpu_budget_and_withheld_compose() {
         conserved(&tree.ledger());
     }
 
-    // Child cpu-budget settles both frames and passes up unflagged as forgery.
+    // A frame whose child ran out of fuel, and the frame that called it.
     let tree = Tree::new(10 * k(), Mode::Tree).route("burn:a", &demo, FUEL).route("burn:c", &demo, k() / 2);
     let out = tree.run("burn:a", &format!("burncall 1000 burn:c burn {N}"));
     assert_eq!(out.err().code, "cpu-budget", "{:?}", out.events);
+    // The verb returned its child's error as it was handed it; the runner must not read that as the
+    // verb forging a code only the host may raise.
     assert_settled_once(&out.events, "composed child cpu-budget");
 
     // Withheld compose returns full loan.
@@ -172,6 +187,7 @@ fn settle_invariants_handed_cpu_budget_and_withheld_compose() {
     assert_eq!(out.err().code, "forbidden", "{:?}", out.err());
     assert_eq!(out.grants().len(), 1);
 
+    // The host contract, called as the runner would: the whole loan comes back and nothing is spent.
     let tree = Tree::new(1000, Mode::Tree).route("burn:b", &demo, 600).withholding_compose();
     let (frame, grant) = tree.ledger().start("burn:a", 600).expect("a grant");
     let (reply, back) = tree.fuel_compose(frame, "burn:b", b"echo x", 400);
@@ -185,6 +201,7 @@ fn settle_invariants_handed_cpu_budget_and_withheld_compose() {
 fn ledger_clamping_pre_store_failure_spent_tree_and_restactd_parity() {
     // Clamping invariants.
     let mut l = Ledger::new(1000, Mode::Tree);
+    // A loan above what the frame holds is cut to it.
     let (f, grant) = l.start("v", 100).unwrap();
     assert_eq!((grant, l.lend(f, 500)), (100, 100));
     assert_eq!((l.pool(), l.held(f)), (1000, 0));
@@ -192,6 +209,7 @@ fn ledger_clamping_pre_store_failure_spent_tree_and_restactd_parity() {
 
     let mut l = Ledger::new(1000, Mode::Tree);
     let (f, _) = l.start("v", 100).unwrap();
+    // A report above what the frame holds is cut to it, and a second report adds nothing.
     l.settle(f, 999_999);
     assert_eq!(l.pool(), 1000);
     l.settle(f, 999_999);
@@ -200,9 +218,11 @@ fn ledger_clamping_pre_store_failure_spent_tree_and_restactd_parity() {
 
     let mut l = Ledger::new(1000, Mode::Tree);
     let (f, _) = l.start("v", 100).unwrap();
+    // A frame that never settles stays charged.
     assert_eq!((l.pool(), l.held(f), l.consumed()), (900, 100, 100));
     conserved(&l);
 
+    // What a child leaves in the pool is all the parent can take back.
     let mut l = Ledger::new(300, Mode::Tree);
     let (root, g) = l.start("a", 300).unwrap();
     let loan = l.lend(root, g);
@@ -212,12 +232,14 @@ fn ledger_clamping_pre_store_failure_spent_tree_and_restactd_parity() {
     assert_eq!(l.reclaim(root, loan), 0);
     conserved(&l);
 
+    // A spent pool sends no frame.
     let mut l = Ledger::new(100, Mode::Tree);
     assert!(l.start("a", 100).is_some());
     assert!(l.start("b", 100).is_none());
     assert_eq!(l.events().last(), Some(&Event::Refused { verb: "b".into() }));
     assert!(l.start("c", 0).is_none());
 
+    // Without the ledger every frame gets its verb's fuel, and nothing is lent or credited.
     let mut l = Ledger::new(100, Mode::PerFrame);
     assert_eq!(l.start("a", 5000).map(|g| g.1), Some(5000));
     assert_eq!((l.lend(0, 70), l.reclaim(0, 70)), (70, 70));
@@ -232,6 +254,7 @@ fn ledger_clamping_pre_store_failure_spent_tree_and_restactd_parity() {
     assert_eq!(grants.len(), 1);
     assert!(out.settles().is_empty());
     assert_eq!(out.consumed, grants[0].2);
+    // The host charges the grant of a frame that never settles.
     assert_eq!(tree.ledger().held(grants[0].0), grants[0].2);
     conserved(&tree.ledger());
 
@@ -241,9 +264,13 @@ fn ledger_clamping_pre_store_failure_spent_tree_and_restactd_parity() {
     assert_eq!(out.events, [Event::Refused { verb: "burn:a".into() }]);
 
     // Ledger matches restactd's lend/reclaim across 5 trees.
+    // Both sides of the ledger comparison run natively, so it holds the ledger to restactd's algorithm
+    // and says nothing of the runner pair. The pair's own outcome for each tree is held to restactd's
+    // answer too (its fuel is not compared exactly: test 3 bounds how far the two engines drift).
     let demo = fixtures::demo();
     let (b15, b3) = (k() + k() / 2, 3 * k());
     for (what, budget, input, code) in [
+        // (what, budget, input, the code it must end with)
         ("burn then compose, over budget", b15, burn_then_call(), Some("cpu-budget")),
         ("compose then burn, over budget", b15, call_then_burn(), Some("cpu-budget")),
         ("burn then compose, within budget", b3, burn_then_call(), None),

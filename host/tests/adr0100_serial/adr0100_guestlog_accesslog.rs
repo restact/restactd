@@ -1729,56 +1729,72 @@ fn adr0100_fix_t_b4d_tab_in_object_path_is_escaped_not_passed_through_r8() {
 
 #[test]
 fn adr0100_guestlog_accesslog_batch_01() {
-    adr0100_d6_guest_log_escapes_newline_no_forged_notice_line();
-    guest_log_escapes_bidi_and_format_characters_in_the_message();
-    adr0100_d6_guest_log_over_byte_cap_is_dropped_whole_with_marker();
+    batch!(
+        adr0100_d6_guest_log_escapes_newline_no_forged_notice_line,
+        guest_log_escapes_bidi_and_format_characters_in_the_message,
+        adr0100_d6_guest_log_over_byte_cap_is_dropped_whole_with_marker,
+    );
 }
 
 #[test]
 fn adr0100_guestlog_accesslog_batch_02() {
-    adr0100_d6_guest_log_rate_bucket_caps_burst_and_rate_limits_its_own_marker();
-    adr0100_d6_guest_log_process_ceiling_binds_before_the_tenant_bucket();
-    adr0100_d6_elevated_verb_drops_charge_the_invoker_not_the_owner();
+    batch!(
+        adr0100_d6_guest_log_rate_bucket_caps_burst_and_rate_limits_its_own_marker,
+        adr0100_d6_guest_log_process_ceiling_binds_before_the_tenant_bucket,
+        adr0100_d6_elevated_verb_drops_charge_the_invoker_not_the_owner,
+    );
 }
 
 #[test]
 fn adr0100_guestlog_accesslog_batch_03() {
-    adr0100_d6_guest_log_defaults_are_200_20_50_4096();
-    adr0100_d10_access_log_escapes_newline_in_object_path();
-    adr0100_d10_access_log_escapes_newline_in_subject();
+    batch!(
+        adr0100_d6_guest_log_defaults_are_200_20_50_4096,
+        adr0100_d10_access_log_escapes_newline_in_object_path,
+        adr0100_d10_access_log_escapes_newline_in_subject,
+    );
 }
 
 #[test]
 fn adr0100_guestlog_accesslog_batch_04() {
-    adr0100_d10_eight_sites_still_emit_exactly_one_line_each();
-    adr0100_d10_access_log_invocations_switch_gates_the_invocation_branch();
-    adr0100_fix_t_b1_guest_log_names_the_deployed_pattern_and_cannot_forge_an_access_line();
+    batch!(
+        adr0100_d10_eight_sites_still_emit_exactly_one_line_each,
+        adr0100_d10_access_log_invocations_switch_gates_the_invocation_branch,
+        adr0100_fix_t_b1_guest_log_names_the_deployed_pattern_and_cannot_forge_an_access_line,
+    );
 }
 
 #[test]
 fn adr0100_guestlog_accesslog_batch_05() {
-    adr0100_fix_t_b2_marker_is_keyed_on_the_pattern_not_the_concrete_id();
-    adr0100_fix_t_i3_byte_cap_is_measured_on_the_escaped_form();
-    adr0100_fix_t_i4_two_patterns_one_tenant_produce_two_markers_naming_their_own_pattern();
+    batch!(
+        adr0100_fix_t_b2_marker_is_keyed_on_the_pattern_not_the_concrete_id,
+        adr0100_fix_t_i3_byte_cap_is_measured_on_the_escaped_form,
+        adr0100_fix_t_i4_two_patterns_one_tenant_produce_two_markers_naming_their_own_pattern,
+    );
 }
 
 #[test]
 fn adr0100_guestlog_accesslog_batch_06() {
-    adr0100_fix_t_i5_respond_async_invocation_still_logs_one_access_line();
-    an_over_long_idempotency_key_refusal_logs_one_access_line_on_both_arms();
-    adr0100_fix_t_m1_size_and_rate_drops_under_one_key_report_as_two_markers();
+    batch!(
+        adr0100_fix_t_i5_respond_async_invocation_still_logs_one_access_line,
+        an_over_long_idempotency_key_refusal_logs_one_access_line_on_both_arms,
+        adr0100_fix_t_m1_size_and_rate_drops_under_one_key_report_as_two_markers,
+    );
 }
 
 #[test]
 fn adr0100_guestlog_accesslog_batch_07() {
-    adr0100_fix_t_r5_unparseable_or_zero_burst_warns_and_falls_back_to_default();
-    adr0100_fix_t_r6_byte_cap_covers_the_whole_line_prefix_included();
-    adr0100_fix_t_b4a_access_line_path_field_with_embedded_kv_pairs_stays_one_token_r8();
+    batch!(
+        adr0100_fix_t_r5_unparseable_or_zero_burst_warns_and_falls_back_to_default,
+        adr0100_fix_t_r6_byte_cap_covers_the_whole_line_prefix_included,
+        adr0100_fix_t_b4a_access_line_path_field_with_embedded_kv_pairs_stays_one_token_r8,
+    );
 }
 
 #[test]
 fn adr0100_guestlog_accesslog_batch_08() {
-    adr0100_fix_t_b4b_jwt_subject_with_embedded_status_stays_one_token_r8();
-    adr0100_fix_t_b4c_marker_and_guest_line_route_field_stays_one_token_r8();
-    adr0100_fix_t_b4d_tab_in_object_path_is_escaped_not_passed_through_r8();
+    batch!(
+        adr0100_fix_t_b4b_jwt_subject_with_embedded_status_stays_one_token_r8,
+        adr0100_fix_t_b4c_marker_and_guest_line_route_field_stays_one_token_r8,
+        adr0100_fix_t_b4d_tab_in_object_path_is_escaped_not_passed_through_r8,
+    );
 }

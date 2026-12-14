@@ -4,7 +4,7 @@
 //! (a worker without it refuses to start). Spawns the REAL `restactd` binary; the pattern of
 //! `object_count_391.rs`.
 //!
-//! Run with `cargo test -p restactd --test storage_quota_183`.
+//! Run with `cargo test -p restactd --test boot_config -- storage_quota_183::`.
 
 use crate::drained;
 use crate::private_tempdir;
@@ -170,15 +170,19 @@ fn a_worker_handed_the_storage_cap_value_gets_past_the_check() {
 
 #[test]
 fn storage_quota_183_batch_01() {
-    an_unusable_storage_cap_refuses_boot_and_names_the_variable();
-    a_usable_storage_cap_boots_and_the_posture_line_shows_it();
-    a_storage_cap_of_zero_is_a_cap_not_off();
-    the_posture_line_stays_absent_when_no_quota_is_set();
+    batch!(
+        an_unusable_storage_cap_refuses_boot_and_names_the_variable,
+        a_usable_storage_cap_boots_and_the_posture_line_shows_it,
+        a_storage_cap_of_zero_is_a_cap_not_off,
+        the_posture_line_stays_absent_when_no_quota_is_set,
+    );
 }
 
 #[test]
 fn storage_quota_183_batch_02() {
-    a_worker_without_the_storage_cap_value_refuses_to_start();
-    a_worker_with_an_unusable_storage_cap_value_refuses_to_start();
-    a_worker_handed_the_storage_cap_value_gets_past_the_check();
+    batch!(
+        a_worker_without_the_storage_cap_value_refuses_to_start,
+        a_worker_with_an_unusable_storage_cap_value_refuses_to_start,
+        a_worker_handed_the_storage_cap_value_gets_past_the_check,
+    );
 }

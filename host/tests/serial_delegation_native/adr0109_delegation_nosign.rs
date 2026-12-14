@@ -15,7 +15,7 @@
 //! (`RESTACT_DELEGATION=on|off` on the spawn); a worker that re-derived it from
 //! the switch alone would run the stamped code as alice.
 //!
-//! Run with `cargo test -p restactd --test adr0109_delegation_nosign`.
+//! Run with `cargo test -p restactd --test serial_delegation_native -- adr0109_delegation_nosign::`.
 
 use crate::private_tempdir;
 
@@ -142,7 +142,7 @@ fn runner_available() -> bool {
         }
     }
     let msg = "js_runner.wasm is missing - run `scripts/build-js-runner.sh` once before \
-               `cargo test --test adr0109_delegation_nosign`.";
+               `cargo test --test serial_delegation_native -- adr0109_delegation_nosign::`.";
     if std::env::var("RESTACT_REQUIRE_JS").as_deref() == Ok("1") {
         panic!("RESTACT_REQUIRE_JS=1 but {msg}");
     }
@@ -220,6 +220,8 @@ fn a_node_that_cannot_sign_pauses_stamped_code_under_process_isolation() {
 
 #[test]
 fn adr0109_delegation_nosign_batch_01() {
-    a_node_that_cannot_sign_pauses_stamped_code_in_process();
-    a_node_that_cannot_sign_pauses_stamped_code_under_process_isolation();
+    batch!(
+        a_node_that_cannot_sign_pauses_stamped_code_in_process,
+        a_node_that_cannot_sign_pauses_stamped_code_under_process_isolation,
+    );
 }

@@ -12,7 +12,7 @@
 //! downstream embedders and the C.7a harness (`support/c7a_host.rs`) parse this exact
 //! line.
 //!
-//! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restactd --test adr0100_hardening_f_port_bound_addr`.
+//! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restactd --test adr0100_otel -- adr0100_hardening_f_port_bound_addr::`.
 
 use crate::bound_port;
 
@@ -61,6 +61,8 @@ fn f_port_fixed_bind_boot_line_is_byte_identical_to_today() {
 
 #[test]
 fn adr0100_hardening_f_port_bound_addr_batch_01() {
-    f_port_bind_zero_reports_the_real_nonzero_port_and_it_answers_healthz();
-    f_port_fixed_bind_boot_line_is_byte_identical_to_today();
+    batch!(
+        f_port_bind_zero_reports_the_real_nonzero_port_and_it_answers_healthz,
+        f_port_fixed_bind_boot_line_is_byte_identical_to_today,
+    );
 }

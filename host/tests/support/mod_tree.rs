@@ -338,7 +338,7 @@ pub fn orphans(src: &Path, extra_roots: &[PathBuf]) -> Vec<String> {
     problems
 }
 
-/// The integration-test roots under `tests_dir` (`tests/*.rs` and `tests/<dir>/main.rs`), for `orphans`'s `extra_roots`.
+/// The `.rs` files of `tests_dir` (one level), for `orphans`'s `extra_roots`.
 pub fn integration_roots(tests_dir: &Path) -> Vec<PathBuf> {
     let mut v = Vec::new();
     for e in std::fs::read_dir(tests_dir).into_iter().flatten().flatten() {

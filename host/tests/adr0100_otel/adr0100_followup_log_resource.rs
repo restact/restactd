@@ -11,8 +11,9 @@
 //!   graft table and released through the `set_log_sink` closure.
 //!
 //! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restactd --features otel
-//! --test adr0100_followup_log_resource`.
+//! --test adr0100_otel -- adr0100_followup_log_resource::`.
 
+#![cfg(feature = "otel")]
 use crate::c7a_host;
 use crate::otlp_stub;
 
@@ -69,6 +70,8 @@ fn graft_buffered_log_export_carries_service_name() {
 
 #[test]
 fn adr0100_followup_log_resource_batch_01() {
-    direct_path_log_export_carries_service_name();
-    graft_buffered_log_export_carries_service_name();
+    batch!(
+        direct_path_log_export_carries_service_name,
+        graft_buffered_log_export_carries_service_name,
+    );
 }

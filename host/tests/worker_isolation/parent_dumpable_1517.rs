@@ -265,26 +265,34 @@ fn an_inherited_worker_dumpable_value_with_the_opt_out_set_false_does_not_reach_
 
 #[test]
 fn parent_dumpable_1517_batch_01() {
-    process_isolation_parent_environ_is_unreadable_and_it_still_serves();
-    process_isolation_explicit_zero_opt_out_value_keeps_it_non_dumpable();
-    in_process_parent_stays_dumpable();
+    batch!(
+        process_isolation_parent_environ_is_unreadable_and_it_still_serves,
+        process_isolation_explicit_zero_opt_out_value_keeps_it_non_dumpable,
+        in_process_parent_stays_dumpable,
+    );
 }
 
 #[test]
 fn parent_dumpable_1517_batch_02() {
-    dumpable_opt_out_keeps_the_parent_dumpable_and_warns();
-    a_junk_value_refuses_to_start_naming_the_variable();
-    a_junk_value_refuses_to_start_in_process_too();
+    batch!(
+        dumpable_opt_out_keeps_the_parent_dumpable_and_warns,
+        a_junk_value_refuses_to_start_naming_the_variable,
+        a_junk_value_refuses_to_start_in_process_too,
+    );
 }
 
 #[test]
 fn parent_dumpable_1517_batch_03() {
-    a_worker_is_non_dumpable_under_process_isolation();
-    the_dumpable_opt_out_keeps_a_worker_dumpable();
-    an_inherited_worker_dumpable_value_does_not_reach_a_worker();
+    batch!(
+        a_worker_is_non_dumpable_under_process_isolation,
+        the_dumpable_opt_out_keeps_a_worker_dumpable,
+        an_inherited_worker_dumpable_value_does_not_reach_a_worker,
+    );
 }
 
 #[test]
 fn parent_dumpable_1517_batch_04() {
-    an_inherited_worker_dumpable_value_with_the_opt_out_set_false_does_not_reach_a_worker();
+    batch!(
+        an_inherited_worker_dumpable_value_with_the_opt_out_set_false_does_not_reach_a_worker,
+    );
 }

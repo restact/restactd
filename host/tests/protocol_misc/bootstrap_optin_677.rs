@@ -7,7 +7,7 @@
 //!
 //! Needs the JS runner, the demo and render-html example verbs (`RESTACT_REQUIRE_JS=1` /
 //! `RESTACT_REQUIRE_DEMO=1` turn a missing one into a failure). Run:
-//! `cargo test -p restactd --test bootstrap_optin_677`.
+//! `cargo test -p restactd --test protocol_misc -- bootstrap_optin_677::`.
 
 use crate::drained;
 use crate::private_tempdir;
@@ -262,7 +262,9 @@ fn admin_reset_with_nothing_seeded_reseeds_nothing_and_with_bundles_reseeds() {
 
 #[test]
 fn bootstrap_optin_677_batch_01() {
-    unset_seeds_no_content_but_registers_the_runner();
-    an_empty_value_seeds_nothing_and_the_host_starts();
-    admin_reset_with_nothing_seeded_reseeds_nothing_and_with_bundles_reseeds();
+    batch!(
+        unset_seeds_no_content_but_registers_the_runner,
+        an_empty_value_seeds_nothing_and_the_host_starts,
+        admin_reset_with_nothing_seeded_reseeds_nothing_and_with_bundles_reseeds,
+    );
 }

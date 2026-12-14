@@ -363,35 +363,41 @@ refusal_inside_cases! {
 
 #[test]
 fn js_runner_stopped_value_batch_01() {
-    set_at_to_json_after_an_ignored_refusal();
-    set_to_json_after_an_ignored_refusal();
-    query_prefix_after_an_ignored_refusal();
-    llm_content_after_an_ignored_refusal();
-    http_status_after_an_ignored_refusal();
-    set_at_after_a_trip_in_the_resolve_path();
-    set_after_a_trip_in_the_resolve_path();
-    set_at_if_after_a_trip_in_the_resolve_path();
+    batch!(
+        set_at_to_json_after_an_ignored_refusal,
+        set_to_json_after_an_ignored_refusal,
+        query_prefix_after_an_ignored_refusal,
+        llm_content_after_an_ignored_refusal,
+        http_status_after_an_ignored_refusal,
+        set_at_after_a_trip_in_the_resolve_path,
+        set_after_a_trip_in_the_resolve_path,
+        set_at_if_after_a_trip_in_the_resolve_path,
+    );
 }
 
 #[test]
 fn js_runner_stopped_value_batch_02() {
-    publish_after_a_trip_in_the_resolve_path();
-    compose_after_a_trip_in_the_resolve_path();
-    llm_after_a_trip_in_the_resolve_path();
-    log_after_a_trip_in_the_resolve_path();
-    set_status_after_a_trip_in_the_resolve_path();
-    http_status_getter_after_a_trip_in_the_resolve_path();
-    http_header_getter_after_a_trip_in_the_resolve_path();
-    http_content_type_getter_after_a_trip_in_the_resolve_path();
+    batch!(
+        publish_after_a_trip_in_the_resolve_path,
+        compose_after_a_trip_in_the_resolve_path,
+        llm_after_a_trip_in_the_resolve_path,
+        log_after_a_trip_in_the_resolve_path,
+        set_status_after_a_trip_in_the_resolve_path,
+        http_status_getter_after_a_trip_in_the_resolve_path,
+        http_header_getter_after_a_trip_in_the_resolve_path,
+        http_content_type_getter_after_a_trip_in_the_resolve_path,
+    );
 }
 
 #[test]
 fn js_runner_stopped_value_batch_03() {
-    http_proxy_trap_after_a_trip_in_the_resolve_path();
-    a_refusal_in_the_resolve_path_ends_memory_limit_with_no_host_call();
-    http_status_getter_after_an_ignored_refusal_inside_it();
-    http_header_getter_after_an_ignored_refusal_inside_it();
-    http_content_type_getter_after_an_ignored_refusal_inside_it();
-    http_proxy_trap_after_an_ignored_refusal_inside_it();
+    batch!(
+        http_proxy_trap_after_a_trip_in_the_resolve_path,
+        a_refusal_in_the_resolve_path_ends_memory_limit_with_no_host_call,
+        http_status_getter_after_an_ignored_refusal_inside_it,
+        http_header_getter_after_an_ignored_refusal_inside_it,
+        http_content_type_getter_after_an_ignored_refusal_inside_it,
+        http_proxy_trap_after_an_ignored_refusal_inside_it,
+    );
 }
 

@@ -5,7 +5,7 @@
 //! confined to its prefix. An unparseable value refuses boot, like the other
 //! boolean switches. Spawns the REAL `restactd` binary.
 //!
-//! Run with `cargo test -p restactd --test sub_token_switch_boot`.
+//! Run with `cargo test -p restactd --test boot_config -- sub_token_switch_boot::`.
 
 use crate::private_tempdir;
 
@@ -277,14 +277,18 @@ fn off_keeps_the_mint_path_reserved_for_every_method() {
 
 #[test]
 fn sub_token_switch_boot_batch_01() {
-    unset_keeps_the_mint_on_and_advertised();
-    off_unmounts_the_mint_and_withholds_the_token();
-    on_spellings_keep_the_mint();
-    an_unparseable_value_refuses_boot();
+    batch!(
+        unset_keeps_the_mint_on_and_advertised,
+        off_unmounts_the_mint_and_withholds_the_token,
+        on_spellings_keep_the_mint,
+        an_unparseable_value_refuses_boot,
+    );
 }
 
 #[test]
 fn sub_token_switch_boot_batch_02() {
-    off_gates_minting_only_an_issued_sub_token_still_verifies_and_stays_confined();
-    off_keeps_the_mint_path_reserved_for_every_method();
+    batch!(
+        off_gates_minting_only_an_issued_sub_token_still_verifies_and_stays_confined,
+        off_keeps_the_mint_path_reserved_for_every_method,
+    );
 }

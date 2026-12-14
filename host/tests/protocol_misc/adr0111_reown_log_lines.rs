@@ -378,12 +378,16 @@ fn paused_skip_line_is_one_escaped_record() {
 
 #[test]
 fn adr0111_reown_log_lines_batch_01() {
-    reown_boot_line_on();
-    reown_boot_line_off_for_public();
-    reown_audit_line_is_one_escaped_record();
+    batch!(
+        reown_boot_line_on,
+        reown_boot_line_off_for_public,
+        reown_audit_line_is_one_escaped_record,
+    );
 }
 
 #[test]
 fn adr0111_reown_log_lines_batch_02() {
-    paused_skip_line_is_one_escaped_record();
+    batch!(
+        paused_skip_line_is_one_escaped_record,
+    );
 }

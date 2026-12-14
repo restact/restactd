@@ -15,8 +15,9 @@
 //!
 //! It guards against widening the view.
 //!
-//! Run: `cargo test -p restactd --features otel --test adr0100_deleg_attrs_not_metric`.
+//! Run: `cargo test -p restactd --features otel --test adr0100_otel -- adr0100_deleg_attrs_not_metric::`.
 
+#![cfg(feature = "otel")]
 use crate::c9_d5;
 
 use c9_d5::VIEWED;

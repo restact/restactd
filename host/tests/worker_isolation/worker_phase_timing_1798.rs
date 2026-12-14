@@ -307,19 +307,25 @@ fn a_component_verb_reports_the_artifact_phases_on_both_sides() {
 
 #[test]
 fn worker_phase_timing_1798_batch_01() {
-    off_an_isolated_call_writes_no_phase_line();
-    a_value_other_than_one_or_true_is_off();
-    on_each_side_writes_one_parseable_line_per_phase_on_stderr_only_and_the_answer_is_unchanged();
+    batch!(
+        off_an_isolated_call_writes_no_phase_line,
+        a_value_other_than_one_or_true_is_off,
+        on_each_side_writes_one_parseable_line_per_phase_on_stderr_only_and_the_answer_is_unchanged,
+    );
 }
 
 #[test]
 fn worker_phase_timing_1798_batch_02() {
-    in_the_json_log_format_each_phase_is_one_object_whose_message_is_the_line();
-    a_narrower_log_filter_hides_the_lines_unless_it_names_restact_phase();
-    concurrent_isolated_calls_write_whole_lines_and_every_worker_has_every_phase_once();
+    batch!(
+        in_the_json_log_format_each_phase_is_one_object_whose_message_is_the_line,
+        a_narrower_log_filter_hides_the_lines_unless_it_names_restact_phase,
+        concurrent_isolated_calls_write_whole_lines_and_every_worker_has_every_phase_once,
+    );
 }
 
 #[test]
 fn worker_phase_timing_1798_batch_03() {
-    a_component_verb_reports_the_artifact_phases_on_both_sides();
+    batch!(
+        a_component_verb_reports_the_artifact_phases_on_both_sides,
+    );
 }

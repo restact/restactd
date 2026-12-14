@@ -1,10 +1,13 @@
-//! Fixture setup deploys `conf:slow` with a compute limit (`fuel`). A 501 `unsupported-feature`
-//! triggers a retry without `fuel`; any other refusal stays fatal.
+//! Fixture setup deploys `conf:slow` with a compute limit (`fuel`). The core makes that limit
+//! optional: a server that enforces none refuses a deploy declaring one with 501
+//! `unsupported-feature` (the "Unrecognized parameters" paragraph of the deployment section), so
+//! setup must redeploy without it, and any other refusal stays fatal.
 
 use crate::stub::{self, dummy_fixture, run_conformance, serve, Reply, Req};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 
+/// One recorded `POST /v1/modules`: the route id and the declarations it carried.
 #[derive(Clone, Debug)]
 struct Deploy {
     verb: String,
@@ -12,6 +15,7 @@ struct Deploy {
     wall_ms: Option<String>,
 }
 
+/// A host answering every deploy 201 except the ones `refuse` picks, which get its status.
 fn setup_server(refuse: impl Fn(&Deploy) -> Option<u16> + Send + Sync + 'static) -> (stub::Stub, Arc<Mutex<Vec<Deploy>>>) {
     let log = Arc::new(Mutex::new(Vec::new()));
     let seen = log.clone();

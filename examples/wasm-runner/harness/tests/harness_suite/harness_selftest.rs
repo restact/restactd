@@ -1,4 +1,5 @@
-//! The harness's own plumbing, exercised without the runner components.
+//! The harness's own plumbing, exercised without the runner components: these pass today, so a
+//! red result in the other suites means the runner, not the harness.
 use wasm_runner_harness::direct::Direct;
 use wasm_runner_harness::fixtures::{self, oob};
 use wasm_runner_harness::frame::{self, Envelope, RunHeader, ENVELOPE_VERSION};
@@ -8,6 +9,7 @@ const FUEL: u64 = 1_000_000_000;
 const MEM: u64 = 64 * 1024 * 1024;
 const ADDRMAP: &[u8] = b".wasmtime.addrmap";
 
+/// A padded component still compiles: the custom section is well formed.
 fn compiles_as_a_component(bytes: &[u8]) {
     let e = wasmtime::Engine::default();
     wasmtime::component::Component::new(&e, bytes).expect("padded component compiles");
@@ -27,6 +29,8 @@ fn envelope_bytes(version: u8, imports: &[&str], functions: Option<&[&str]>) -> 
     b
 }
 
+// The WASI cells and the probe's WASI commands, run natively: the fixtures are sound, and the
+// interception the wait test relies on fires.
 fn served_directly(wasm: &[u8]) -> u32 {
     let r = Direct::get().run(wasm, b"", FUEL, MEM, Doubles::default());
     u32::from_le_bytes(r.ok().try_into().expect("a four byte answer"))
@@ -78,6 +82,7 @@ fn direct_import_policy_and_vector_parity() {
         }
         let accepted = ours.result.is_ok();
         let gap = e.get("known_gap").is_some();
+        // A known gap is a name restactd accepts and the runner refuses.
         let want = e["runner"] == "accept" || gap;
         assert_eq!(accepted, want, "{name}: {:?}", ours.result.as_ref().err());
         if !accepted {
@@ -196,6 +201,7 @@ fn direct_wasi_fixtures_and_probe_wasi_commands() {
     assert!(!run("random-u64").ok().is_empty());
     assert_eq!(run("insecure-random-u64 2").ok().iter().filter(|b| **b == b',').count(), 1);
     assert_eq!(run("insecure-seed").ok().iter().filter(|b| **b == b':').count(), 1);
+    // The clock double's subscription is traced, so a wait that reaches it can be asserted.
     let r = run("poll 20");
     assert_eq!(r.ok(), b"ok");
     assert_eq!(r.trace.of("clock."), vec!["clock.subscribe-duration(20000000)"]);
@@ -238,6 +244,7 @@ fn direct_denying_double_and_clock_wait_clamping() {
 
     let base = wasm_runner_harness::Env { mono_ns: 10_000_000_000, ..Default::default() };
     let started = std::time::Instant::now();
+    // The unclamped cell's shape, on a 10 s base: about the asked 300 ms, not the base.
     let r = Direct::get().run_in(&fixtures::probe(), b"poll-until 300", FUEL, MEM, &base, Doubles::default());
     let took = started.elapsed();
     assert_eq!(r.ok(), b"ok");

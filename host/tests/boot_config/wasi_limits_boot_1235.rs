@@ -1,7 +1,7 @@
 //! restact#1235: a set-but-unusable WASI allocation or table-element setting refuses boot and names the
 //! variable. Spawns the REAL `restactd` binary.
 //!
-//! Run with `cargo test -p restactd --test wasi_limits_boot_1235`.
+//! Run with `cargo test -p restactd --test boot_config -- wasi_limits_boot_1235::`.
 
 use crate::drained;
 use crate::private_tempdir;
@@ -122,14 +122,18 @@ fn usable_values_boot() {
 
 #[test]
 fn wasi_limits_boot_1235_batch_01() {
-    an_unusable_handle_cap_refuses_boot_and_names_the_variable();
-    a_random_cap_below_256_refuses_boot();
-    a_random_cap_of_256_boots();
-    zero_refuses_boot_for_every_setting();
+    batch!(
+        an_unusable_handle_cap_refuses_boot_and_names_the_variable,
+        a_random_cap_below_256_refuses_boot,
+        a_random_cap_of_256_boots,
+        zero_refuses_boot_for_every_setting,
+    );
 }
 
 #[test]
 fn wasi_limits_boot_1235_batch_02() {
-    a_write_cap_above_its_ceiling_refuses_boot();
-    usable_values_boot();
+    batch!(
+        a_write_cap_above_its_ceiling_refuses_boot,
+        usable_values_boot,
+    );
 }

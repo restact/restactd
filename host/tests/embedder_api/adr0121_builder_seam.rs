@@ -4,7 +4,7 @@
 //! host (the `adr0109_actor_native.rs` pattern): the child runs
 //! `restactd::run(HostBuilder::new().compile_child_exe(env!("CARGO_BIN_EXE_restactd")).reserve_subject_prefix(<env>))`.
 //!
-//! Run with `umask 022 && cargo test -p restactd --test adr0121_builder_seam`.
+//! Run with `umask 022 && cargo test -p restactd --test embedder_api -- adr0121_builder_seam::`.
 
 use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
@@ -172,11 +172,15 @@ fn a_non_unicode_reservation_variable_is_a_boot_error() {
 
 #[test]
 fn adr0121_builder_seam_batch_01() {
-    a_builder_reserved_prefix_is_enforced_by_the_booted_host();
-    an_empty_builder_prefix_is_a_boot_error();
+    batch!(
+        a_builder_reserved_prefix_is_enforced_by_the_booted_host,
+        an_empty_builder_prefix_is_a_boot_error,
+    );
 }
 
 #[test]
 fn adr0121_builder_seam_batch_02() {
-    a_non_unicode_reservation_variable_is_a_boot_error();
+    batch!(
+        a_non_unicode_reservation_variable_is_a_boot_error,
+    );
 }

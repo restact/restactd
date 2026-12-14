@@ -33,6 +33,7 @@
 //! RED before C.8: the bearer request is not grafted, so its access line
 //! carries the local id and no correlation event exists.
 
+#![cfg(feature = "otel")]
 use crate::c7a_host;
 use crate::c8_support;
 use crate::otlp_stub;
@@ -305,6 +306,8 @@ fn c8_correlation_text_always_off_says_not_grafted() {
 
 #[test]
 fn adr0100_c8_stderr_batch_01() {
-    c8_pin11_stderr_trace_id_local_before_grafted_after_and_one_correlation_event();
-    c8_correlation_text_always_off_says_not_grafted();
+    batch!(
+        c8_pin11_stderr_trace_id_local_before_grafted_after_and_one_correlation_event,
+        c8_correlation_text_always_off_says_not_grafted,
+    );
 }

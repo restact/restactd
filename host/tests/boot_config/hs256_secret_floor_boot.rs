@@ -3,7 +3,7 @@
 //! bytes, with a message that names the variable and never prints the secret.
 //! Spawns the REAL `restactd` binary, like `config_fail_closed_boot.rs`.
 //!
-//! Run with `cargo test -p restactd --test hs256_secret_floor_boot`.
+//! Run with `cargo test -p restactd --test boot_config -- hs256_secret_floor_boot::`.
 
 use crate::private_tempdir;
 
@@ -166,15 +166,19 @@ fn a_same_length_random_secret_still_boots() {
 
 #[test]
 fn hs256_secret_floor_boot_batch_01() {
-    a_31_byte_jwt_secret_refuses_boot();
-    a_short_dev_style_jwt_secret_refuses_boot();
-    a_32_byte_jwt_secret_boots();
-    the_floor_counts_bytes_not_characters();
+    batch!(
+        a_31_byte_jwt_secret_refuses_boot,
+        a_short_dev_style_jwt_secret_refuses_boot,
+        a_32_byte_jwt_secret_boots,
+        the_floor_counts_bytes_not_characters,
+    );
 }
 
 #[test]
 fn hs256_secret_floor_boot_batch_02() {
-    the_documented_placeholder_secret_refuses_boot();
-    a_whitespace_padded_placeholder_refuses_boot();
-    a_same_length_random_secret_still_boots();
+    batch!(
+        the_documented_placeholder_secret_refuses_boot,
+        a_whitespace_padded_placeholder_refuses_boot,
+        a_same_length_random_secret_still_boots,
+    );
 }
