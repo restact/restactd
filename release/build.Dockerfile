@@ -12,7 +12,7 @@
 # Build it with scripts/release/build-runners.sh (make release-runners), which passes versions.env
 # as build args and --platform linux/amd64 (the runner wasm is always the x86_64 build; the aarch64 stage builds only host binaries, natively); the ARG defaults below mirror it (scripts/check-toolchain-pin.sh keeps them equal).
 # The Rust image is a literal FROM so check-image-pins, check-toolchain-pin and Dependabot all see it.
-FROM rust:1.100.1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS runners
+FROM rust:1.99.1-trixie@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07 AS runners
 ARG CARGO_COMPONENT_VERSION=0.21.1
 ARG WASI_SDK_VERSION=24.0
 ARG WASI_SDK_SHA256_X86_64=c6c38aab56e5de88adf6c1ebc9c3ae8da72f88ec2b656fb024eda8d4167a0bc5
@@ -48,7 +48,7 @@ FROM scratch AS fixtures-export
 COPY --from=fixtures /fixtures/ /
 
 # The Rust toolchain source for the linux-x86_64 and linux-aarch64 stages: the same pinned image as `runners` (check-toolchain-pin reads the first rust FROM).
-FROM rust:1.100.1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS rust-toolchain
+FROM rust:1.99.1-trixie@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07 AS rust-toolchain
 
 # The WebAssembly runner pair (ADR-0162): cargo on the pinned toolchain, no WASI SDK or cargo-component.
 FROM rust-toolchain AS wasm-runner

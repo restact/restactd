@@ -11,4 +11,4 @@ FROM quay.io/skopeo/stable:v1.25.1-immutable@sha256:497c4983a5dd1bfb85d953edabb5
 # Makefile (STRUCTURIZR_IMAGE, the C4 docs gate)
 FROM structurizr/structurizr:2026.10.26@sha256:8aebde645a7cc8d3b9e1e774cd6d75a84ce45d74ae70eb783876182fe7db31a2 AS structurizr
 # Makefile (PLAYWRIGHT_IMAGE, the docs site's Mermaid render); its version must also equal docs-site/pnpm-lock.yaml's playwright (make check-playwright-image-test)
-FROM mcr.microsoft.com/playwright:v1.66.0-noble@sha256:34fd38488e4367bb217f88795119f8f07eb2822ee8684d7f24d3430945319bbe AS playwright
+FROM mcr.microsoft.com/playwright:v1.65.2-noble@sha256:d25b33f3d4d72b7cdc149823ebe8ced8df5d9cd2ceb543cfc92e1bfac071d2e5 AS playwright
