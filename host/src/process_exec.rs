@@ -4262,10 +4262,9 @@ mod tests {
         /// by the time a write to the child can fail, it has already spawned,
         /// so it falls through to the wait/drain/decode path and is classified
         /// from what it actually did instead. `set_exe` at a nonexistent path
-        /// makes `cmd.spawn()` itself fail (ENOENT) — today that arm (this file,
-        /// the `Err(e) => return (…, WorkerExit::DecodeFailed)` right after
-        /// `cmd.spawn()`) is misclassified as `decode-failed` too. RED until the
-        /// enum and that arm are split.
+        /// makes `cmd.spawn()` itself fail (ENOENT); that arm (this file,
+        /// the `Err(e)` right after `cmd.spawn()`) must classify as
+        /// `spawn-failed`, never `decode-failed`.
         fn worker_span_records_spawn_failed_exit_class_when_the_worker_binary_does_not_exist() {
             let dir = tempfile::tempdir().unwrap();
             let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
@@ -4591,8 +4590,8 @@ mod tests {
         /// `run()` — `examples/js-runner/src/lib.rs` — maps a bare guest throw to
         /// `"script-error"`, distinct from a propagated host-capability code).
         /// Expected: `restact.invoke.outcome == "verb-error"`, matching the
-        /// in-process path's `InvokeError::Guest{..} => "verb-error"` arm. RED
-        /// today: `invoke_outcome` reports `"worker-failed"` for every `Remote`.
+        /// in-process path's `InvokeError::Guest{..} => "verb-error"` arm;
+        /// `invoke_outcome` must not report `"worker-failed"` for every `Remote`.
         fn b1_invoke_outcome_is_verb_error_for_a_guest_exception_under_process_isolation() {
             let js_runner = match js_runner_bytes() {
                 Some(b) => b,
@@ -4650,7 +4649,7 @@ mod tests {
         /// invocation), which `invoke_error_parts` maps to `code:"forbidden"`.
         /// Expected: `restact.invoke.outcome == "policy-denied"`, matching the
         /// in-process path's `InvokeError::Forbidden(_) => "policy-denied"` arm.
-        /// RED today for the same reason as the guest-exception pin above.
+        /// Same classification rule as the guest-exception pin above.
         fn b1_invoke_outcome_is_policy_denied_for_an_execute_refusal_under_process_isolation() {
             let js_runner = match js_runner_bytes() {
                 Some(b) => b,
@@ -4704,7 +4703,7 @@ mod tests {
         /// `invoke_outcome_is_fuel_exhausted_on_a_busy_loop` pins). Expected:
         /// `restact.invoke.outcome == "fuel-exhausted"`, matching the in-process
         /// path's `OutOfFuel | BudgetExhausted | Quota(_) => "fuel-exhausted"`
-        /// arm. RED today for the same reason as the two pins above.
+        /// arm, by the same rule as the two pins above.
         fn b1_invoke_outcome_is_fuel_exhausted_on_a_busy_loop_under_process_isolation() {
             let js_runner = match js_runner_bytes() {
                 Some(b) => b,
@@ -4750,10 +4749,9 @@ mod tests {
         /// exe to `/bin/echo` AFTER a real deploy — `verb_info` still resolves
         /// locally so the invoke stays spanned, but the spawned "worker" emits
         /// unparseable stdout) is the one class `"worker-failed"` legitimately
-        /// covers, both before and after B1's fix. This stays green throughout —
-        /// it exists so a future change that widens `worker-failed` to swallow
-        /// another class again is caught here, not just by the three red pins
-        /// above going green.
+        /// covers. It exists so a future change that widens
+        /// `worker-failed` to swallow another class again is caught here, not just
+        /// by the three pins above.
         fn b1_invoke_outcome_stays_worker_failed_for_a_genuine_host_error() {
             let js_runner = match js_runner_bytes() {
                 Some(b) => b,
@@ -4816,8 +4814,8 @@ mod tests {
         /// The four `b1_invoke_outcome_*` pins above only
         /// exercise a NATIVE class or a plain script-error; none of them can
         /// distinguish "classify natively, on the fully-typed error, before it
-        /// is flattened to `code`" (B-1's real fix) from "re-derive from the
-        /// FLATTENED `code` string" (B-1's original hole) for a code REUSED by
+        /// is flattened to `code`" (the correct design) from "re-derive from the
+        /// FLATTENED `code` string" (the hole that design closes) for a code REUSED by
         /// both a real refusal and a guest forgery — `b1_invoke_outcome_is_
         /// policy_denied_for_an_execute_refusal_under_process_isolation` above
         /// cannot: a GENUINE forbidden also flattens to `code:"forbidden"`, so
@@ -4887,7 +4885,7 @@ mod tests {
         /// that design (a guest could choose either string for its OWN failure
         /// and land on a more favorable classification). Mutation: revert
         /// `run_in_worker_inner`'s no-tag arm to fall back to `code`/`detail`
-        /// (i.e. `None` instead of `Some(WorkerFailed)`) → RED (both codes land
+        /// (i.e. `None` instead of `Some(WorkerFailed)`) → the test fails (both codes land
         /// back on the retired per-code bucket).
         fn b1_no_wire_tag_classifies_worker_failed_regardless_of_code() {
             let demo = match demo_bytes() {

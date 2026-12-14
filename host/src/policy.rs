@@ -1125,11 +1125,11 @@ mod tests {
     /// `readers_token_is_deny_all_in_the_shared_lenient_parser`: D7 "never evaluated outside verb policy": the shared lenient parser stays
     /// ignorant of `readers:`, so a token that reaches an object `$policy` or a
     /// property ACL out of band loads deny-all, never as an evaluable matcher.
-    /// Green today and must stay green: the guard against the shared parser
+    /// Must stay green: the guard against the shared parser
     /// learning `readers:` (recursion + widening on upgrade).
     ///
     /// `readers_token_in_admin_env_keeps_the_feature_off`: D7: `RESTACT_ADMIN_RESET=readers:x` must stay OFF with the warning, not
-    /// enable the admin gate with a context-free matcher. Green today; pins it.
+    /// enable the admin gate with a context-free matcher.
     ///
     /// `an_empty_sub_id_in_an_admin_list_keeps_the_feature_off`: An empty `sub:` id names nobody, so the admin list refuses it as `RESTACT_ADMIN_REOWN`
     /// does; a named subject and `sub:anonymous` (which is excluded later, at root scope) parse.

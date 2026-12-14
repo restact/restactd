@@ -7373,8 +7373,8 @@ mod tests {
             assert_eq!(recs[0].route, "c:d");
             assert_eq!(recs[0].produces.as_deref(), Some("text/html"));
     }
-        /// RED (F-2): opening a store whose `deployments.json` exists but fails to
-        /// parse must error — today it succeeds with zero deployments, which is
+        /// Opening a store whose `deployments.json` exists but fails to
+        /// parse must error: loading it as zero deployments would be
         /// indistinguishable from "no deployments were ever made".
         fn fsstore_open_errors_on_corrupt_present_deployment_manifest() {
             let dir = tempfile::tempdir().unwrap();
@@ -7397,8 +7397,8 @@ mod tests {
         /// deployments from a backup, or move the file aside to start with no deployments") describing a dir it did not
         /// refuse to open. This pin starts
         /// with a dir holding ONLY a corrupt `deployments.json` (no `format.json`,
-        /// no `blobs/`, no `state/` — the exact stampless shape the review
-        /// observed) and asserts the listing is byte-for-byte the same after the
+        /// no `blobs/`, no `state/` — the exact stampless shape that exposes
+        /// it) and asserts the listing is byte-for-byte the same after the
         /// refusal.
         fn fsstore_open_refused_by_a_corrupt_manifest_leaves_the_dir_listing_unchanged() {
             let dir = tempfile::tempdir().unwrap();
@@ -7426,7 +7426,7 @@ mod tests {
                  remediation text"
             );
     }
-        /// RED (F-2): once `open` reports the corruption, its error text must
+        /// Once `open` reports the corruption, its error text must
         /// never echo the manifest's own bytes (mirrors `get_attrs`'s and PG's
         /// `map_deployment_row_err`'s position/kind-only substitution) — a
         /// deployer's own route/policy/subject strings live in this file.
@@ -7457,12 +7457,12 @@ mod tests {
 
     #[test]
     fn fsstore_corrupt_manifest_cases() {
-        /// RED (F-2): the worst consequence — proved, not assumed. Today, a
-        /// corrupt-but-present manifest is read as empty at `open`, and the NEXT
-        /// deploy blindly serializes that (wrongly empty) in-memory map back over
+        /// The worst consequence — proved, not assumed. A
+        /// corrupt-but-present manifest read as empty at `open` would let the NEXT
+        /// deploy blindly serialize that (wrongly empty) in-memory map back over
         /// the file, permanently destroying every pre-corruption deployment
-        /// record with no signal. Once fixed, `open` refuses to load at all, so
-        /// there is no live store to deploy against and the corrupt bytes are
+        /// record with no signal. So `open` refuses to load at all: there is
+        /// no live store to deploy against and the corrupt bytes are
         /// left completely untouched for forensics/manual recovery.
         fn fsstore_corrupt_manifest_then_deploy_history_loss() {
             let dir = tempfile::tempdir().unwrap();
@@ -7508,12 +7508,12 @@ mod tests {
                 }
             }
     }
-        /// RED (F-2): even short of a full re-`open`, a LIVE store handle must
+        /// Even short of a full re-`open`, a LIVE store handle must
         /// never blindly clobber a manifest that was externally corrupted under
         /// it (disk corruption, a manual edit, another process) — "no write path
-        /// may overwrite a manifest it failed to parse". Today `put_deployment`
-        /// never reads the file at all; it just serializes its in-memory map over
-        /// whatever is there, silently erasing the evidence of corruption.
+        /// may overwrite a manifest it failed to parse". `put_deployment`
+        /// must read the file first rather than just serialize its in-memory map over
+        /// whatever is there, which would silently erase the evidence of corruption.
         fn fsstore_put_deployment_refuses_to_overwrite_externally_corrupted_manifest() {
             let dir = tempfile::tempdir().unwrap();
             let s = FsStore::open(dir.path()).unwrap();
@@ -7534,7 +7534,7 @@ mod tests {
                 "a refused write must leave the corrupted manifest byte-for-byte untouched"
             );
     }
-        /// The F-2 amendment (#2) names BOTH `put_deployment` and `delete_deployment` for the
+        /// Both `put_deployment` and `delete_deployment` carry the
         /// read-before-write tripwire — this is `delete_deployment`'s half, mirroring
         /// the `put_deployment` pin above.
         fn fsstore_delete_deployment_refuses_to_overwrite_externally_corrupted_manifest() {
@@ -7565,9 +7565,9 @@ mod tests {
         /// corrupt` on disk while silently drifting the live cache from what a
         /// concurrent reader (or the registry that resolves verbs from it) sees.
         /// This pin — moving the tripwire's placement relative to `map.insert` —
-        /// is exactly what the reviewer's mutation targets (see the sibling
-        /// `#[test]` below this one, run manually against a reverted ordering to
-        /// confirm it goes RED where the byte-unchanged pins above stay green).
+        /// is exactly what a mutation of that ordering would break (see the sibling
+        /// test below this one: with the ordering reverted it fails while the
+        /// byte-unchanged pins above stay green).
         fn fsstore_put_deployment_refused_write_leaves_the_in_memory_cache_untouched() {
             let dir = tempfile::tempdir().unwrap();
             let s = FsStore::open(dir.path()).unwrap();
@@ -7670,8 +7670,8 @@ mod tests {
                 "a refused delete_registration must never remove from the in-memory cache"
             );
     }
-        /// RED (F-2): opening a store whose `registrations.json` exists but fails
-        /// to parse must error — today it succeeds with zero registrations.
+        /// Opening a store whose `registrations.json` exists but fails
+        /// to parse must error, not succeed with zero registrations.
         fn fsstore_open_errors_on_corrupt_present_registration_manifest() {
             let dir = tempfile::tempdir().unwrap();
             {
@@ -7697,7 +7697,7 @@ mod tests {
 
     #[test]
     fn fsstore_open_corrupt_registration_cases() {
-        /// RED (F-2): once `open` reports the corruption, its error text must
+        /// Once `open` reports the corruption, its error text must
         /// never echo the manifest's own bytes.
         fn fsstore_open_corrupt_registration_manifest_error_never_echoes_stored_bytes() {
             let dir = tempfile::tempdir().unwrap();
@@ -7716,7 +7716,7 @@ mod tests {
                 "error text echoes the stored bytes verbatim: {text:?}"
             );
     }
-        /// RED (F-2): a LIVE store handle must refuse a `put_registration` once
+        /// A LIVE store handle must refuse a `put_registration` once
         /// the on-disk file is externally corrupted under it, rather than
         /// blindly clobbering it.
         fn fsstore_put_registration_refuses_to_overwrite_externally_corrupted_manifest() {
@@ -7739,8 +7739,8 @@ mod tests {
                 "a refused write must leave the corrupted manifest byte-for-byte untouched"
             );
     }
-        /// `delete_registration`'s half of the same tripwire (the F-2 amendment (#3): the
-        /// identical two rules as deployments, including the delete path).
+        /// `delete_registration`'s half of the same tripwire (the identical two rules as
+        /// deployments, including the delete path).
         fn fsstore_delete_registration_refuses_to_overwrite_externally_corrupted_manifest() {
             let dir = tempfile::tempdir().unwrap();
             let s = FsStore::open(dir.path()).unwrap();

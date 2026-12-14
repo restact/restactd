@@ -1866,11 +1866,11 @@ mod tests {
 
     #[test]
     fn reconcile_after_fold_applies_cases() {
-        /// C1 (reviewer's reproduction): a reservation that
+        /// A reservation that
         /// has already been folded (its `openReservations` entry removed, its
         /// estimate already banked from reserved to spent) must be reconciled
-        /// exactly ONCE for real money. Before the fix, `reconcile` applied its
-        /// totals deltas unconditionally, so the SAME call was banked twice —
+        /// exactly ONCE for real money. `reconcile` must not apply its
+        /// totals deltas unconditionally, or the SAME call is banked twice —
         /// once by the fold, once by the reconcile that arrives after it.
         fn reconcile_after_fold_applies_only_the_correction_not_a_second_charge() {
             let e = exec();
@@ -1951,10 +1951,8 @@ mod tests {
 
     #[test]
     fn reserve_admits_the_root_cases() {
-        /// the review's Mutation M5 (`> cu` → `>= cu`
-        /// at `budget.rs:334`) SURVIVED all existing tests — only the N+1 case
-        /// (`reserve_refuses_root_usd_ceiling`) was covered. An estimate exactly
-        /// AT the ceiling must be admitted, not refused.
+        /// An estimate exactly AT the root ceiling must be admitted, not refused. The N+1 case
+        /// (`reserve_refuses_root_usd_ceiling`) alone lets a `> cu` → `>= cu` mutation of the check survive.
         fn reserve_admits_the_root_usd_ceiling_exactly_at_the_boundary() {
             let e = exec();
             let mut attrs = BTreeMap::new();
@@ -1973,7 +1971,7 @@ mod tests {
         /// admission check is a SEPARATE defect, dispatched separately — this
         /// test only verifies and pins the host's own half.)
         ///
-        /// n-4: the SAME property, for the SUB-ceiling's
+        /// The SAME property, for the SUB-ceiling's
         /// own `s_reserved` term — a live per-subject reservation must count
         /// against `subCeilings[principal]` too, not just that subject's spend
         /// history. Root headroom is left wide open here so only the sub-ceiling
@@ -1997,7 +1995,7 @@ mod tests {
                 .expect("exactly at the boundary is admitted, not refused");
             assert_eq!(ok.estimate_usd_micros, 100);
 
-            // n-4: the sub-ceiling half — root has ample headroom (10,000,000),
+            // The sub-ceiling half — root has ample headroom (10,000,000),
             // bob's own sub-ceiling is 1,000 and bob already has 900 LIVE
             // reserved (spent: 0), nothing settled yet.
             let mut sub_attrs = BTreeMap::new();
@@ -2520,7 +2518,7 @@ mod tests {
         /// (`release_reservation`) never runs (simulated here by calling the two
         /// halves directly and skipping the second, rather than through
         /// `release()`). The reservation stays open in `openReservations`, so it
-        /// eventually ages into a LATER fold. Before this fix that fold would
+        /// eventually ages into a LATER fold. Without the self-heal that fold would
         /// bank the reservation's stale ESTIMATE as spent — billing a call the
         /// row itself already recorded as free. The self-heal: `fold_expired`
         /// consults the row and, finding it already terminal, banks the row's
@@ -2573,16 +2571,15 @@ mod tests {
 
     #[test]
     fn reconcile_twice_cases() {
-        /// n-1, the reviewer's probe P1 promoted to a
-        /// shipped test: a `reconcile` that ARRIVES A SECOND TIME after the row
+        /// A `reconcile` that ARRIVES A SECOND TIME after the row
         /// is gone — the row write failed, or was never attempted, or the row
         /// was pruned/deleted by something else — must be idempotent on the
         /// SAME totals-committed state a first reconcile with no row at all
-        /// would see. Before this fix, `reconcile`'s absent-`openReservations`
-        /// branch always applied the `actual − estimate` correction, mistaking
-        /// "the row happens to be gone" for "this was folded" — so a second
-        /// reconcile on an already-reconciled-but-rowless reservation re-applied
-        /// the correction and erased the first reconcile's own spend.
+        /// would see. `reconcile`'s absent-`openReservations` branch must not
+        /// always apply the `actual − estimate` correction: that mistakes
+        /// "the row happens to be gone" for "this was folded", so a second
+        /// reconcile on an already-reconciled-but-rowless reservation would re-apply
+        /// the correction and erase the first reconcile's own spend.
         fn reconcile_twice_after_the_row_is_gone_is_idempotent_on_totals() {
             let e = exec();
             seed_state(
@@ -2733,7 +2730,7 @@ mod tests {
 
     #[test]
     fn release_row_first_cases() {
-        /// n-2: [`release`]'s row-FIRST order, pinned by making `release_row`'s
+        /// [`release`]'s row-FIRST order, pinned by making `release_row`'s
         /// own write genuinely fail (a row governed by someone else's `$policy`,
         /// not the budget owner) while `release_reservation`'s totals write would
         /// otherwise succeed cleanly. `totals` and the row are seeded directly —
@@ -2791,7 +2788,7 @@ mod tests {
                 "row-first: release_row's refusal must return before release_reservation ever touches totals"
             );
     }
-        /// n-2's other half: [`reconcile`]'s totals-FIRST order — the opposite of
+        /// [`reconcile`]'s totals-FIRST order — the opposite of
         /// [`release`]'s row-first order above, and deliberately so (the ruling
         /// clause). Same construction (a row governed by someone else's
         /// `$policy`, seeded directly alongside totals standing in for an
@@ -2858,8 +2855,7 @@ mod tests {
                 "totals-first: the actual was already banked before the row's refusal surfaced"
             );
     }
-        /// n-3: the reviewer's probe P2 promoted to a shipped test — releasing
-        /// the SAME reservation twice must never eat an UNRELATED live
+        /// Releasing the SAME reservation twice must never eat an UNRELATED live
         /// reservation's headroom. This is the only test that exercises
         /// `release_reservation`'s `still_open` guard (arm 1's own condition).
         fn release_twice_does_not_eat_an_unrelated_live_reservations_headroom() {
@@ -3100,7 +3096,7 @@ mod tests {
 
     #[test]
     fn reconcile_crash_between_totals_cases() {
-        /// n-2's other half: [`reconcile`]'s own ordering — totals land, THEN the
+        /// [`reconcile`]'s own ordering — totals land, THEN the
         /// row — pinned the same way the fold self-heal test pins `release`'s
         /// order: simulate the crash by calling [`reconcile_totals`] directly
         /// (skipping [`update_row`] entirely), then retry through the REAL
@@ -3237,7 +3233,7 @@ mod tests {
 
     #[test]
     fn release_retry_cases() {
-        /// r-1 + r-2, PR1: after a release whose row write
+        /// After a release whose row write
         /// landed but totals compensation was lost to a concurrent fold (the
         /// fold self-heals by consulting the now-terminal row, banking `0`, not
         /// the held `500`), a caller's retry of the SAME release must be a pure
@@ -3282,12 +3278,11 @@ mod tests {
                 "PR1: unrelated spend must survive intact"
             );
     }
-        /// PR2: the same crash+fold as PR1, but a reconcile arrives instead of a
-        /// release retry. r-2's upfront terminal-row precheck (the row is
-        /// already `released`) makes this a TRUE no-op before any totals CAS —
-        /// so this lands at `1000`, not the review's literal illustrative
-        /// "1200": that number evaluated r-1 in isolation, without r-2's
-        /// precheck also landing in the SAME round. Without the upfront check, the reconcile would run its arm-2
+        /// The same crash+fold as the release-retry case above, but a reconcile arrives instead of a
+        /// release retry. The upfront terminal-row precheck (the row is
+        /// already `released`) makes this a TRUE no-op before any totals CAS,
+        /// so it lands at `1000`; the fold's own self-heal alone would
+        /// leave the reconcile free to correct the totals again. Without the upfront check, the reconcile would run its arm-2
         /// correction against the held estimate, billing `actual − estimate = 200 − 500`, saturating to land at `700`.
         fn reconcile_after_a_release_crash_and_fold_is_a_true_no_op_pr2() {
             let e = exec();
@@ -3329,7 +3324,7 @@ mod tests {
                 "PR2 (combined r-1+r-2): must be a true no-op"
             );
     }
-        /// PR8 (r-2): a released row — no fold ever involved — must never be
+        /// A released row — no fold ever involved — must never be
         /// billed by a later reconcile. Without the upfront check, the reconcile would find `openReservations[seq]` STILL
         /// present (the row-first release write landed but the row's own totals compensation never ran, simulating that
         /// exact crash) and bill the full `200` in arm 1 against a call the row already says never happened.
@@ -3372,7 +3367,7 @@ mod tests {
                 "totals are untouched by the no-op reconcile"
             );
     }
-        /// PR4a: the mirror of PR2/PR8 —
+        /// The mirror of the reconcile-after-release cases above:
         /// release-after-reconcile, no fold involved. A full `reconcile()`
         /// already consumed `openReservations[seq]` (arm 1: `reserved -= 500`,
         /// `spent += 200`) and marked the row `Terminal(200)`; a `release()`
@@ -3428,13 +3423,13 @@ mod tests {
 
     #[test]
     fn release_after_a_reconcile_cases() {
-        /// PR4b: release-after-reconcile AFTER a
+        /// Release-after-reconcile AFTER a
         /// fold banked the estimate first — a fold banks 500 as a placeholder
-        /// spend (r-1), the reconcile's arm 2 corrects it to the real 200
+        /// spend, the reconcile's arm 2 corrects it to the real 200
         /// (`spent -= (banked − actual)` since `actual < banked`) and consumes
         /// `foldedReservations[seq]`, then a `release()` arriving afterward
         /// finds neither map still carrying this seq — the same true no-op as
-        /// PR4a, reached via the fold path instead of the direct-reconcile one.
+        /// release-after-reconcile with no fold, reached via the fold path instead of the direct-reconcile one.
         fn release_after_a_reconcile_that_followed_a_fold_is_a_true_no_op_pr4b() {
             let e = exec();
             seed_state(
@@ -3493,15 +3488,15 @@ mod tests {
                  (bob's own release is arm 3's no-op; carol's fold-triggering reserve is still live)"
             );
     }
-        /// r-3: pin arm-2 entry consumption for reconcile with a NONZERO
+        /// Pins arm-2 entry consumption for reconcile with a NONZERO
         /// correction (held=500, settled=200 — asymmetric, so a re-applied
         /// correction is visible). White-box (direct `reconcile_totals` calls,
-        /// bypassing `update_row`/r-2's row-terminal precheck) because the
-        /// public `reconcile()` API's SECOND call would be intercepted by r-2's
-        /// own upfront check before ever reaching arm 3 — this test exists to
+        /// bypassing `update_row`'s row-terminal precheck) because the
+        /// public `reconcile()` API's SECOND call would be intercepted by that
+        /// upfront check before ever reaching arm 3 — this test exists to
         /// pin `reconcile_totals`'s OWN arm-2-then-arm-3 transition,
-        /// independent of that precheck. Mutation M2a (deleting
-        /// `reconcile_totals`'s `folded_map.remove()`) must make the second
+        /// independent of that precheck. Deleting
+        /// `reconcile_totals`'s `folded_map.remove()` must make the second
         /// call re-apply the correction and this test die.
         fn reconcile_totals_consumes_its_folded_entry_after_a_fold_with_a_nonzero_delta_r3() {
             let e = exec();
@@ -3568,15 +3563,15 @@ mod tests {
                 "r-3: a second arrival must not re-apply the correction"
             );
     }
-        /// r-3: release's twin — pin arm-2 entry consumption with a NONZERO
+        /// Release's twin — pins arm-2 entry consumption with a NONZERO
         /// correction (fold banks 500 as spent; release's arm-2 subtracts it
         /// back out) via the PUBLIC `release()` API called twice. Unlike
         /// reconcile, `release_reservation` carries no upfront row-terminal
         /// precheck (only `release_row`'s own idempotency, which never touches
         /// totals) — the second call's row half is a no-op, but its totals half
         /// still exercises `release_reservation`'s own arm-2 -> arm-3
-        /// transition directly. Mutation M2b (deleting `release_reservation`'s
-        /// `folded_map.remove()`) must make the second call re-subtract 500 and
+        /// transition directly. Deleting `release_reservation`'s
+        /// `folded_map.remove()` must make the second call re-subtract 500 and
         /// this test die.
         fn release_consumes_its_folded_entry_after_a_fold_with_a_nonzero_delta_r3() {
             let e = exec();
@@ -3627,13 +3622,13 @@ mod tests {
                 "r-3: a second release must not re-subtract"
             );
     }
-        /// r-4 (+r-6): `prune_folded_reservations` must run inside EVERY
+        /// `prune_folded_reservations` must run inside EVERY
         /// totals-CAS writer, not just `reserve`'s fold pass — otherwise the
         /// bound is traffic-dependent on reserve() being called again. Three
         /// folded entries age past the horizon; a `reconcile` of an UNRELATED,
         /// still-open reservation is the only totals write that follows — and
-        /// it alone must empty `foldedReservations`. Mutation M3 (no-op the
-        /// prune call) must make this test die.
+        /// it alone must empty `foldedReservations`. Turning the
+        /// prune call into a no-op must make this test die.
         fn prune_runs_inside_reconciles_own_totals_cas_not_only_reserves_r4() {
             let e = exec();
             seed_state(
@@ -4176,7 +4171,7 @@ mod tests {
 
     #[test]
     fn fold_expireds_own_prune_cases() {
-        /// s-1 (re-review 4): the prune call
+        /// The prune call
         /// INSIDE `fold_expired` itself (`budget.rs:765`, reached only through
         /// `reserve`) had zero test surface — the other two writers' prune
         /// calls (`reconcile_totals`, `release_reservation`) are pinned above
@@ -4230,7 +4225,7 @@ mod tests {
     }
         /// STRUCTURAL: 320 deterministically seeded random
         /// sequences (seeds `0..320`), each over 1-6 reservations, exercised
-        /// against the independent oracle above. The r-1 bug (a fold that records only `estimate`) surfaces almost
+        /// against the independent oracle above. A fold that records only `estimate` surfaces almost
         /// immediately.
         fn budget_plane_sequence_property_holds_the_oracle_over_320_random_sequences() {
             const SEEDS: u64 = 320;

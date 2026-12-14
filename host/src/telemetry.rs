@@ -1820,7 +1820,7 @@ mod otlp {
             /// degrades to an unmodified flush plus a link fallback, and is
             /// counted, exactly like the span side.
             ///
-            /// m6: the global budget counter must
+            /// The global budget counter must
             /// return to its starting value — every buffered-then-flushed
             /// record was counted going in and must be uncounted coming
             /// out, or a log-only overflow would leak budget forever.
@@ -1887,7 +1887,7 @@ mod otlp {
                     }
                     assert_eq!(t.drop_count(), 0);
                     // 60 more SPANS: 200 + 60 = 260, past the 256-item budget —
-                    // but a SPANS-ONLY count (the m2 bug) sees only 60 <= 256
+                    // but a SPANS-ONLY count (an undercount) sees only 60 <= 256
                     // and misses it entirely.
                     for i in 0..60u64 {
                         t.on_span_end(fake_span(root, sid(300 + i), sid(0)));
@@ -1986,7 +1986,7 @@ mod otlp {
             /// not hold that slot forever (4,096 such roots would turn adoption off until the host restarts). An assertion
             /// that the slot stays held until the root actually ends would pin exactly that defect.
             ///
-            /// `age_sweep_freeing_the_slot_lets_a_new_root_start`: m5's whole point: freeing the slot at age-out (not at the
+            /// `age_sweep_freeing_the_slot_lets_a_new_root_start`: The point: freeing the slot at age-out (not at the
             /// root's eventual real end, which may never come) lets a NEW
             /// root actually start once the concurrent-root budget would
             /// otherwise be full.

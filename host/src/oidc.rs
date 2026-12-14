@@ -1467,8 +1467,8 @@ mod tests {
         DECODING_KEY_BUILDS.with(|c| c.get())
     }
 
-    /// `a_repeat_verification_with_the_same_kid_builds_no_new_key`: A second verification with the same `kid` must not parse the JWK again. RED today:
-    /// `verify` calls `DecodingKey::from_jwk` on every call.
+    /// `a_repeat_verification_with_the_same_kid_builds_no_new_key`: A second verification with the same `kid` must not parse the JWK again:
+    /// `verify` reuses the parsed key instead of calling `DecodingKey::from_jwk` on every call.
     ///
     /// `a_warm_key_cache_still_refuses_tampered_and_expired_tokens`: Caching the key must not cache the verdict: with a warm cache a tampered signature is
     /// still refused, and an expired token is still refused (the time check runs per call).

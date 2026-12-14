@@ -2050,7 +2050,7 @@ mod tests {
         /// `restact.guest.`-prefixed one (admission is orthogonal to
         /// `export_filter`'s SEPARATE guest exclusion, which governs OTLP export
         /// only, never stderr); (ii) the formatter's `"{}"` passthrough survives
-        /// byte-for-byte (this goes RED if a byte is
+        /// byte-for-byte (the assertion fails if a byte is
         /// inserted anywhere in the format string BEFORE ` ts=`, e.g. doubling
         /// one space, or if a byte is inserted inside the `ts=` digit run
         /// itself); (iii) the one `llm-audit: ` line `capture_audit_line` keeps is
@@ -2370,7 +2370,7 @@ mod tests {
                 "a budget-less llm connector must never reach the network"
             );
     }
-        /// N-3: `record.contains_key("budget")` admits
+        /// `record.contains_key("budget")` admits
         /// `budget: ""` — a present-but-empty value clears llm.rs's OWN
         /// admission gate, which checks presence only. The fixture helper's
         /// `extra` convention (`llm_connector`, an empty override value REMOVES
@@ -3841,13 +3841,13 @@ mod tests {
             result.expect("completes");
             assert!(line.contains(r" invoker=bo\x0allm-audit:\x20connector=forged provider="), "{line:?}");
     }
-        /// I5: a failure BEFORE the first byte of the
+        /// A failure BEFORE the first byte of the
         /// request leaves the socket (here, D4's secret-read gate: the connector
         /// names a secret reference that was never seeded) must RELEASE the
-        /// reservation `dispatch` already opened, never bill it. Before the fix,
-        /// `plane_out` was set immediately after `reserve` — before secret
-        /// resolution — so `complete`'s post-parse reconcile ran for a call that
-        /// never reached the network and billed the full estimate.
+        /// reservation `dispatch` already opened, never bill it.
+        /// `plane_out` must not be set right after `reserve` — before secret
+        /// resolution — or `complete`'s post-parse reconcile runs for a call that
+        /// never reached the network and bills the full estimate.
         fn i5_a_pre_send_secret_resolution_failure_releases_the_reservation_not_bills_it() {
             let listener = Listener::start(ok_reply(
                 r#"{"content":[],"model":"claude-3-5-sonnet","stop_reason":"end_turn","usage":{"input_tokens":0,"output_tokens":0}}"#,
@@ -3901,7 +3901,7 @@ mod tests {
         /// `plane_out` is `Some`, and `complete` already handles a pre-send
         /// failure via `budget::release` itself; `plane_out` staying `None` is
         /// what keeps `complete` from ALSO invoking `reconcile` for the same
-        /// reservation. Pins the reviewer's MP mutation directly, at the source
+        /// reservation. Pins that directly, at the source
         /// — where `plane_out` gets set — rather than only through row/totals
         /// state that a correct idempotency guard makes unobservable
         /// either way once the row is already terminal.

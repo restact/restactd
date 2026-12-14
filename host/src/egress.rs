@@ -7304,8 +7304,8 @@ mod tests {
         /// `escape_field`'s `needs_escape` gates every check on `c.is_ascii()`,
         /// so U+0085 NEL, U+2028 LINE SEPARATOR and U+2029 PARAGRAPH SEPARATOR
         /// -- each a line break to a Unicode-aware line-oriented reader, even
-        /// though none of them is `\n`/`\r` -- pass through completely raw
-        /// today. Escaped the same way as `escape_for_audit`'s sibling fix:
+        /// though none of them is `\n`/`\r` -- must not pass through raw.
+        /// They are escaped the same way as `escape_for_audit` does:
         /// `\xNN` for U+0085 (fits a byte), `\u{XXXX}` for U+2028/U+2029
         /// (above `u8::MAX`). Ordinary non-ASCII (café's é) stays untouched.
         fn escape_field_escapes_nel_and_line_and_paragraph_separators() {
@@ -7321,13 +7321,11 @@ mod tests {
                 "ordinary non-ASCII stays byte-identical"
             );
     }
-        /// `escape_field`'s
-        /// `needs_escape` special-cases only U+0085 NEL from the C1 range
-        /// (U+0080-U+009F), unlike `escape_for_audit`, which escapes the whole
-        /// range. CSI (U+009B) and OSC (U+009D) are both live terminal-control-
-        /// injection vectors (not merely line-forgery, since a terminal, unlike
-        /// a line-oriented reader, acts on them directly) and pass through raw
-        /// today.
+        /// `escape_field` must escape the whole C1 range (U+0080-U+009F), as
+        /// `escape_for_audit` does, not only U+0085 NEL. CSI (U+009B) and OSC
+        /// (U+009D) are both live terminal-control-injection vectors (not merely
+        /// line-forgery, since a terminal, unlike a line-oriented reader, acts on
+        /// them directly) and must not pass through raw.
         fn escape_field_escapes_the_full_c1_range_matching_escape_for_audit() {
             for cp in 0x80u32..=0x9f {
                 let c = char::from_u32(cp).expect("valid C1 code point");
@@ -7429,13 +7427,13 @@ mod tests {
                 "the embedded raw newline is escaped; the space is not"
             );
     }
-        /// The Owned path (`out.push(b as char)` per
-        /// BYTE) treats every non-control BYTE of a multi-byte UTF-8 sequence
+        /// An Owned path that pushed `b as char` per
+        /// BYTE would treat every non-control BYTE of a multi-byte UTF-8 sequence
         /// as its own standalone codepoint once ANY control byte forces that
         /// path -- corrupting every guest error that legitimately mixes a raw
         /// newline (routine: a JS stack trace) with non-ASCII text (a thrown
-        /// message in any language other than English). The fix iterates
-        /// `chars()`, as `escape_field` already does: non-ASCII passes through
+        /// message in any language other than English). The Owned path iterates
+        /// `chars()` instead, as `escape_field` does: non-ASCII passes through
         /// bit-for-bit, whole.
         fn escape_for_audit_leaves_multibyte_utf8_intact_once_a_control_byte_forces_the_owned_path() {
             let input = "\u{9519}\u{8bef}: échec\nnaïve \u{2713}";
@@ -7456,11 +7454,11 @@ mod tests {
 
     #[test]
     fn escape_for_audit_escapes_cases() {
-        /// C0 (e.g. `\n`) and DEL are already escaped
-        /// today (via `u8::is_ascii_control`), but a C1 control (U+0080-U+009F,
+        /// C0 (e.g. `\n`) and DEL are escaped
+        /// (via `u8::is_ascii_control`), but a C1 control (U+0080-U+009F,
         /// e.g. U+0085 NEL) is invisible to that ASCII-only byte check -- a
-        /// string containing ONLY a C1 control and otherwise plain ASCII takes
-        /// the no-op fast path today and returns the raw control byte
+        /// string containing ONLY a C1 control and otherwise plain ASCII must not take
+        /// the no-op fast path and return the raw control byte
         /// unescaped, which a Unicode-aware line-oriented reader treats as a
         /// line terminator (the same forging class C0's `\n` exists to close).
         /// C0, DEL AND C1 must all be escaped by this function specifically, not by a narrower ASCII-only field

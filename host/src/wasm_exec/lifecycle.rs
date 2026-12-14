@@ -1297,8 +1297,8 @@ const POOL_COMPONENT_INSTANCES: u32 = 1000;
 const POOL_CORE_INSTANCES: u32 = 1000;
 const POOL_MEMORIES: u32 = 256;
 const POOL_TABLES: u32 = 256;
-/// Tests only: production pools' worth of slots the tests' shared engine always reserves. Before the shared
-/// engine each test executor owned a full production pool, so no test needs more than one pool's slots, and
+/// Tests only: production pools' worth of slots the tests' shared engine always reserves. No test needs more
+/// than one production pool's slots (each test executor could own a full pool of its own), and
 /// a call tree holds one memory per live frame, so a typical test holds a small fraction of one. The floor
 /// covers this many tests at that worst case at once, far past any real peak.
 #[cfg(test)]
