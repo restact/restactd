@@ -209,6 +209,8 @@ matrix() {
     stop_host
   fi
 
+  # Boot refusals, the operator CLI, checkpoint and reset run in the parent before any worker spawns, so the isolation leg skips them.
+  if [ -z "$ISO" ]; then
   say "($LABEL) boot over data refuses by case, and each remedy works"
   W="$(copy_dir "$SEED")"; rm -f "$W/identity.key" "$W/store/identity.key-id"
   refuses "[$LABEL] never had a key" 'has never had an identity key' "$W"
@@ -301,6 +303,8 @@ matrix() {
   [ ! -e "$W/store" ] && [ ! -e "$W/format.json" ] && ok "[$LABEL] ... and it created nothing there" || bad "[$LABEL] create wrote into a directory that is not a store"
   CTL_OUT="$(env -u RESTACT_DATA_DIR "$BIN" identity-key create 2>&1)"; CTL_RC=$?; want_rc "[$LABEL] create on an in-memory host" 2
 
+  fi
+
   say "($LABEL) a disclosing boot over data with no key"
   W="$(copy_dir "$SEED")"; rm -f "$W/identity.key" "$W/store/identity.key-id" "$W/store/identity.mode"   # a store from before pairwise identity
   runs "[$LABEL] RESTACT_IDENTITY_DISCLOSE_REAL=1 runs keyless" "$W" RESTACT_IDENTITY_DISCLOSE_REAL=1
@@ -312,8 +316,10 @@ matrix() {
   refuses "[$LABEL] RESTACT_IDENTITY_DISCLOSE_REAL=banana refuses boot" 'RESTACT_IDENTITY_DISCLOSE_REAL' "$(copy_dir "$SEED")" RESTACT_IDENTITY_DISCLOSE_REAL=banana
 
   say "($LABEL) RESTACT_IDENTITY_CLAIMS"
+  if [ -z "$ISO" ]; then
   refuses "[$LABEL] an allow-list naming sub refuses boot" 'RESTACT_IDENTITY_CLAIMS' "$(copy_dir "$SEED")" RESTACT_IDENTITY_CLAIMS=tenant,sub
   refuses "[$LABEL] an empty allow-list entry refuses boot" 'RESTACT_IDENTITY_CLAIMS' "$(copy_dir "$SEED")" "RESTACT_IDENTITY_CLAIMS=tenant,"
+  fi
   W="$(copy_dir "$SEED")"
   runs "[$LABEL] an allow-listed claim boots" "$W" RESTACT_IDENTITY_CLAIMS=tenant
   if [ "$HAVE_JS" = 1 ]; then
@@ -324,6 +330,7 @@ matrix() {
   fi
   stop_host
 
+  if [ -z "$ISO" ]; then
   say "($LABEL) a checkpoint carries the key id, not the key; restore then needs the key"
   W="$(copy_dir "$SEED")"
   runs "[$LABEL] host with checkpoints on" "$W" RESTACT_ADMIN_CHECKPOINT=role:wizard
@@ -366,68 +373,11 @@ matrix() {
   R2="$(fresh_dir)"; cp -p "$SEED/identity.key" "$R2/identity.key"
   ctl "$R2" restore --from "$W/snapshots/$SNAP"; want_rc "[$LABEL] control: restore beside the same key" 0
   runs "[$LABEL] control: the post-reset restore beside the same key boots" "$R2"; stop_host
-}
-
-# Under process isolation, only the verb-execution/IPC identity legs differ from in-process; key lifecycle,
-# boot refusals, CLI subcommands, checkpoint/restore and reset run parent-side before any worker spawns.
-process_verb_matrix() {
-  LABEL="process"; ISO=1
-  [ "$HAVE_JS" = 1 ] || return 0
-  say "(process) verb-execution identity parity: pairwise subject, set-subject, native + composed, claims"
-  local W CLAIM_SRC COMP_SRC WANT_A NAT_A got cs mine anon
-  W="$(fresh_dir)"
-  runs "[$LABEL] pairwise host (native + claims)" "$W" RESTACT_DEMO_NATIVE=1 RESTACT_IDENTITY_CLAIMS=tenant || return 1
-  key_forms "$W/identity.key"
-  want_anon() { printf '\0\0\0\0\0%s' "$1" | openssl dgst -sha256 -mac HMAC -macopt "hexkey:$KF_HEX" -binary | b64url; }
-  WANT_A="$(want_anon alice)"
-  nat_subject() { sed -n 's/.*"subject":"\([^"]*\)".*/\1/p'; }
-  [ "$(deploy_js pwid:who '' "$WHO_SRC")" = 201 ] && ok "[$LABEL] whoami deployed" || bad "[$LABEL] whoami deploy failed"
-  ID_A="$(read_as "$ALICE" pwid:who)"; ID_B="$(read_as "$BOB" pwid:who)"
-  pairwise alice "$ID_A" && ok "[$LABEL] alice reads a pairwise identifier" || bad "[$LABEL] alice reads '$ID_A', not a pairwise identifier"
-  pairwise bob "$ID_B" && ok "[$LABEL] bob reads a pairwise identifier" || bad "[$LABEL] bob reads '$ID_B', not a pairwise identifier"
-  [ -n "$ID_A" ] && [ "$ID_A" != "$ID_B" ] && ok "[$LABEL] two callers read different identifiers" || bad "[$LABEL] alice and bob read '$ID_A' / '$ID_B'"
-
-  CLAIM_SRC='function invoke(i){ if (i === "pw") { obj.set("for", caller.subject()); } else { obj.setSubject("for"); } return "ok"; }'
-  [ "$(deploy_js 'pwss/%7Bid%7D:claim' '&object=allow' "$CLAIM_SRC")" = 201 ] && ok "[$LABEL] claim verb deployed" || bad "[$LABEL] claim verb deploy failed"
-  code "[$LABEL] props declared" 204 -X PUT -H "$JA" -H "Authorization: Bearer $ALICE" \
-    --data-binary '{"dataProperties":[{"name":"for","acl":{"read":["public"],"write":["public"]}},{"name":"body","acl":{"read":["prop:for"],"write":["public"]}}]}' "$B/v1/pwss/%7Bid%7D:claim/props"
-  for n in 1 2; do curl -gs -o /dev/null -X PUT -H "$JA" -H "Authorization: Bearer $ALICE" --data-binary '{"body":"private note","$policy":{"read":["public"],"write":["public"]}}' "$B/v1/pwss/$n"; done
-  get_as() { curl -gs -H "Authorization: Bearer $1" "$B/v1/pwss/$2"; }
-  code "[$LABEL] bob's set-subject call succeeds" 200 -X POST -H "Authorization: Bearer $(mint bob '"scope":"identity:disclose"')" --data-binary sv "$B/v1/pwss/1:claim"
-  case "$(get_as "$BOB" 1)" in *'private note'*) ok "[$LABEL] after set-subject the prop:for matcher admits bob";; *) bad "[$LABEL] bob still cannot read after set-subject";; esac
-  case "$(get_as "$ALICE" 1)" in *'private note'*) bad "[$LABEL] alice (not the claimant) reads the gated body";; *) ok "[$LABEL] alice, who is not named, still cannot read it";; esac
-  code "[$LABEL] a verb writing subject() with set succeeds" 200 -X POST -H "Authorization: Bearer $BOB" --data-binary pw "$B/v1/pwss/2:claim"
-  case "$(get_as "$BOB" 2)" in *'private note'*) bad "[$LABEL] a pairwise subject written with set admitted its caller";; *) ok "[$LABEL] a pairwise subject written with set admits nobody";; esac
-  anon="$(curl -gs -w '\n%{http_code}' -X POST --data-binary sv "$B/v1/pwss/2:claim")"
-  case "$anon" in *forbidden*'no subject to write'*403|*'no subject to write'*forbidden*403) ok "[$LABEL] the anonymous caller's set-subject is forbidden";; *) bad "[$LABEL] anonymous set-subject: $anon";; esac
-
-  NAT_A="$(curl -gs -H "Authorization: Bearer $ALICE" "$B/v1/sys:objects" | nat_subject)"
-  [ -n "$NAT_A" ] && [ "$NAT_A" = "$WANT_A" ] && ok "[$LABEL] sys:objects answers alice's identifier over owner anonymous" || bad "[$LABEL] sys:objects subject is '$NAT_A', wanted '$WANT_A'"
-  COMP_SRC='function invoke(i){ return JSON.stringify({mine: caller.subject()||null, got: JSON.parse(compose("sys:objects",""))}); }'
-  [ "$(deploy_js 'pwnat:comp' '&calls=sys:objects' "$COMP_SRC" "$BOB")" = 201 ] && ok "[$LABEL] composer of sys:objects deployed by bob" || bad "[$LABEL] composer deploy failed"
-  got="$(read_as "$ALICE" pwnat:comp)"
-  case "$got" in *'"alice"'*|*alice*) bad "[$LABEL] a composer read the real name through sys:objects: $got";; *) ok "[$LABEL] a composer of sys:objects never reads the real name";; esac
-  cs="$(printf '%s' "$got" | sed -n 's/.*"got":{[^}]*"subject":"\([^"]*\)".*/\1/p')"
-  [ -n "$cs" ] && [ "$cs" = "$WANT_A" ] && ok "[$LABEL] the composed native answers alice's identifier over owner anonymous" || bad "[$LABEL] composed subject '$cs', wanted '$WANT_A': $got"
-  mine="$(printf '%s' "$got" | sed -n 's/.*"mine":"\([^"]*\)".*/\1/p')"
-  [ -n "$mine" ] && [ "$mine" != "$cs" ] && ok "[$LABEL] the composer's own identifier differs from the native's" || bad "[$LABEL] composer mine='$mine' native='$cs'"
-
-  [ "$(deploy_js pwcl:who '' 'function invoke(i){ return JSON.stringify({t: caller.claim("tenant")||null, s: caller.claim("sub")||null}); }')" = 201 ] && ok "[$LABEL] claim probe deployed" || bad "[$LABEL] claim probe deploy failed"
-  got="$(read_as "$TENANT_ALICE" pwcl:who)"
-  case "$got" in *'"t":"acme"'*) ok "[$LABEL] the listed claim reads";; *) bad "[$LABEL] the listed claim did not read: $got";; esac
-  case "$got" in *'"s":null'*) ok "[$LABEL] claim(sub) reads none";; *) bad "[$LABEL] claim(sub) is not withheld: $got";; esac
-  stop_host
-
-  ctl "$W" identity-key mode real; want_rc "[$LABEL] switch copy to real" 0
-  runs "[$LABEL] disclosing host (native + composed)" "$W" RESTACT_DEMO_NATIVE=1 RESTACT_IDENTITY_DISCLOSE_REAL=1 || return 1
-  [ "$(read_as "$ALICE" pwid:who)" = alice ] && ok "[$LABEL] disclosing: verb reads the real subject" || bad "[$LABEL] disclosing: verb did not read alice"
-  case "$(curl -gs -H "Authorization: Bearer $ALICE" "$B/v1/sys:objects")" in *'"subject":"alice"'*) ok "[$LABEL] disclosing: sys:objects answers the real name";; *) bad "[$LABEL] disclosing: sys:objects did not answer alice";; esac
-  case "$(read_as "$ALICE" pwnat:comp)" in *'"subject":"alice"'*) ok "[$LABEL] disclosing: the composed native answers the real name";; *) bad "[$LABEL] disclosing: the composed native did not answer alice";; esac
-  stop_host
+  fi
 }
 
 matrix "in-process" ""
-process_verb_matrix
+matrix "process" 1
 
 # --- consent before set-subject ---------------------------------------------------------------------
 # A verb may store its caller's real subject only when the caller's credential carries identity:disclose; a

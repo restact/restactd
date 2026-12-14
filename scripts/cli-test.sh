@@ -3239,8 +3239,8 @@ assert json.loads(sys.stdin.read()) == json.loads(os.environ["DOC"])'; then ok "
   grant_real "$label" "$@"
 }
 
-# The CLI is a pure HTTP client; worker-IPC parity is covered by conformance/isolation/verb suites.
 host_section in-process
+host_section process RESTACT_ISOLATION=process
 stop_host
 
 echo

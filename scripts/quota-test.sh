@@ -619,9 +619,10 @@ pi_junk() { # pi_junk <var> <value>: the host refuses to start and names the var
   rm -rf "$data"
 }
 
-# Per-principal in-flight semaphore is acquired in the parent before worker dispatch.
 say "Per-principal in-flight cap: in-process backend"
 pi_matrix "pi-inproc"
+say "Per-principal in-flight cap: process isolation"
+pi_matrix "pi-iso" RESTACT_ISOLATION=process
 say "Per-principal in-flight cap: junk values refuse boot"
 pi_junk RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL junk
 pi_junk RESTACT_MAX_WASM_INFLIGHT_ANONYMOUS junk
@@ -741,9 +742,10 @@ idem_matrix() { # idem_matrix <label> [KEY=VAL env...]
   HOST=
   rm -rf "$PI_DATA"
 }
-# Idempotency-Key claim & header validation run parent-side.
 say "Idempotency-Key claim of a dropped request: in-process backend"
 idem_matrix "idem-inproc"
+say "Idempotency-Key claim of a dropped request: process isolation"
+idem_matrix "idem-iso" RESTACT_ISOLATION=process
 
 # --- Per-owner deployed-verb cap (restactd#988) -------------------------------------------
 # RESTACT_QUOTA_VERBS=2 caps the verbs one owner has deployed. A deploy that CREATES a route past
@@ -807,9 +809,10 @@ verbs_matrix() { # verbs_matrix <label> [KEY=VAL env...]
   rm -rf "$VQ_DATA"
 }
 
-# Per-owner verb deploy cap runs parent-side during deploy.
 say "Per-owner verb cap: in-process backend"
 verbs_matrix "verbs-inproc"
+say "Per-owner verb cap: process isolation"
+verbs_matrix "verbs-iso" RESTACT_ISOLATION=process
 say "Per-owner verb cap: junk values refuse boot"
 pi_junk RESTACT_QUOTA_VERBS junk
 pi_junk RESTACT_QUOTA_VERBS -1

@@ -491,15 +491,20 @@ out="$(env RESTACT_DATA_DIR="$DATA" RESTACT_VERB_HTTP_HANDLERS=on RESTACT_TRUSTE
 [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ] && ok "[boot] identity header on ceiling refuses boot (exit $rc)" || bad "[boot] identity header on ceiling must refuse, exit $rc: $out"
 case "$out" in *RESTACT_VERB_HTTP_REQUEST_HEADERS*) ok "[boot] the refusal names RESTACT_VERB_HTTP_REQUEST_HEADERS";; *) bad "[boot] refusal lacks RESTACT_VERB_HTTP_REQUEST_HEADERS: $out";; esac
 
-start_host RESTACT_VERB_HTTP_HANDLERS=0 && {
+http_sdk_off() { # http_sdk_off <label> [KEY=VAL...]
+  local lab="$1"; shift
+start_host RESTACT_VERB_HTTP_HANDLERS=0 "$@" && {
   out="$(deploy_sdk hs:make '')"
-  case "$out" in *' 403') ok "[http-sdk/off] switch off: component refused 403 at deploy";; *) bad "[http-sdk/off] wanted 403, got $out";; esac
-  case "$out" in *disallowed-import*) ok "[http-sdk/off] ... as disallowed-import";; *) bad "[http-sdk/off] refusal not disallowed-import: $out";; esac
-  case "$out" in *rest-act:plugin/request*|*rest-act:plugin/response*) ok "[http-sdk/off] ... naming request/response import";; *) bad "[http-sdk/off] refusal names neither request nor response: $out";; esac
+  case "$out" in *' 403') ok "[http-sdk/off/$lab] switch off: component refused 403 at deploy";; *) bad "[http-sdk/off/$lab] wanted 403, got $out";; esac
+  case "$out" in *disallowed-import*) ok "[http-sdk/off/$lab] ... as disallowed-import";; *) bad "[http-sdk/off/$lab] refusal not disallowed-import: $out";; esac
+  case "$out" in *rest-act:plugin/request*|*rest-act:plugin/response*) ok "[http-sdk/off/$lab] ... naming request/response import";; *) bad "[http-sdk/off/$lab] refusal names neither request nor response: $out";; esac
   out="$(deploy_sdk hs:make '&http=true&produces=text/plain')"
-  case "$out" in *"'http'"*invalid-input*' 400') ok "[http-sdk/off] switch off: http=true refused 400 invalid-input naming 'http'";; *) bad "[http-sdk/off] http=true wanted 400 invalid-input naming 'http', got $out";; esac
+  case "$out" in *"'http'"*invalid-input*' 400') ok "[http-sdk/off/$lab] switch off: http=true refused 400 invalid-input naming 'http'";; *) bad "[http-sdk/off/$lab] http=true wanted 400 invalid-input naming 'http', got $out";; esac
   stop_host
 }
+}
+http_sdk_off in-process
+http_sdk_off process RESTACT_ISOLATION=process
 
 say "Open-host HTTP verbs matrix: in-process"
 open_matrix inproc ""
