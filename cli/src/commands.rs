@@ -1170,13 +1170,15 @@ async fn redeploy_cleared(
 ) -> Option<Vec<&'static str>> {
     let reply = cx.client.request("GET", &format!("{route_path}/meta"), Opts::default()).await.ok()?;
     let body: Value = serde_json::from_slice(&reply.body).ok()?;
+    // /meta resolves up the ancestry, so a reply for another route is not a verb this deploy replaces.
+    if canonical_route(body.get("route")?.as_str()?) != canonical_route(&a.verb) {
+        return None;
+    }
     let verb = body.get("verb")?;
     let caps =
         verb.get("capabilities").filter(|c| c.get("maxComputeUnits").is_some() || c.get("maxMemoryBytes").is_some());
-    // Limits count only when they differ from the server's defaults, which discovery advertises; a
-    // server that does not advertise them leaves the limits out of the warning. Discovery does not expose
-    // the operator's ceilings, so a ceiling below a default (the stored value is then the ceiling) is named
-    // as a change.
+    // Limits count only when they differ from the advertised defaults; none advertised, none named. An
+    // operator ceiling below a default is stored as the ceiling, so it is named.
     let defaults = match caps {
         Some(_) if a.fuel.is_none() || a.mem_mb.is_none() || a.wall_ms.is_none() => {
             if doc.is_none() {
@@ -1187,6 +1189,17 @@ async fn redeploy_cleared(
         _ => None,
     };
     Some(cleared_flags(verb, defaults.as_ref(), a)).filter(|f| !f.is_empty())
+}
+
+/// A route spelled as the host renders it: empty path segments dropped, every `{name}` segment `{id}`.
+fn canonical_route(route: &str) -> String {
+    let (path, verb) = route.rsplit_once(':').unwrap_or((route, ""));
+    let segs: Vec<&str> = path
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(|s| if s.starts_with('{') && s.ends_with('}') { "{id}" } else { s })
+        .collect();
+    format!("{}:{verb}", segs.join("/"))
 }
 
 /// The deploy flags a stored descriptor sets and `a` leaves out (`defaults` is `service.defaultCapabilities`).
@@ -1210,17 +1223,29 @@ fn cleared_flags(verb: &Value, defaults: Option<&Value>, a: &DeployArgs) -> Vec<
         (limit("maxComputeUnits", false), limit("maxMemoryBytes", false), limit("maxDurationSeconds", true));
     // The host's default kind is action, so a stored function is lost without `--kind function`.
     let kind = verb.get("kind").and_then(Value::as_str) == Some("function");
-    // A script verb's interfaces are its granted capabilities, and a deploy grants object, compose and
-    // event unless denied; a native or compiled verb's list is its imports, which says nothing of a grant.
-    let denied = verb.get("sourceMediaType").and_then(Value::as_str).is_some_and(|m| m != "application/wasm")
-        && verb.get("capabilities").and_then(|c| c.get("interfaces")).and_then(Value::as_array).is_some_and(|l| {
+    // A script verb's interfaces are its granted capabilities, and a deploy grants compose, object and
+    // event unless denied; a compiled or native verb's list is its imports, not a grant.
+    let script = verb
+        .get("sourceMediaType")
+        .and_then(Value::as_str)
+        .is_some_and(|m| m == "text/javascript" || m == "text/x-python");
+    let interfaces = verb.get("capabilities").and_then(|c| c.get("interfaces")).and_then(Value::as_array);
+    let denies: Vec<&'static str> = match interfaces {
+        Some(l) if script && l.iter().any(|v| v.as_str() == Some("rest-act:plugin/host")) => {
             let has = |i: &str| l.iter().any(|v| v.as_str() == Some(i));
-            has("rest-act:plugin/host")
-                && ["compose", "object", "event"].iter().any(|c| !has(&format!("rest-act:plugin/{c}")))
-        });
-    let checks: [(bool, bool, &'static str); 16] = [
+            let given = |c: &str| a.deny.iter().any(|d| value_name(d) == c);
+            [("compose", "--deny compose"), ("object", "--deny object"), ("event", "--deny event")]
+                .into_iter()
+                .filter(|(c, _)| !has(&format!("rest-act:plugin/{c}")) && !given(c))
+                .map(|(_, flag)| flag)
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+    // A webhook verify gate keeps the whole stored http declaration across a redeploy.
+    let gated = http.is_some_and(|h| h.get("verify").is_some());
+    let checks: [(bool, bool, &'static str); 15] = [
         (kind, a.kind.is_some(), "--kind"),
-        (denied, !a.deny.is_empty(), "--deny"),
         (non_empty("callGraph"), !a.calls.is_empty(), "--calls"),
         (non_empty("requiresFeatures"), a.requires.is_some(), "--requires"),
         (non_empty("produces"), a.produces.is_some(), "--produces"),
@@ -1231,16 +1256,19 @@ fn cleared_flags(verb: &Value, defaults: Option<&Value>, a: &DeployArgs) -> Vec<
         (differs(fuel.0, fuel.1), a.fuel.is_some(), "--fuel"),
         (differs(mem.0, mem.1), a.mem_mb.is_some(), "--mem-mb"),
         (differs(wall.0, wall.1), a.wall_ms.is_some(), "--wall-ms"),
-        (http.is_some(), a.http, "--http"),
-        (listed("requestHeaders").is_some(), !a.request_header.is_empty(), "--request-header"),
-        (extra_produces, !a.http_produces.is_empty(), "--http-produces"),
+        (!gated && http.is_some(), a.http, "--http"),
+        (!gated && listed("requestHeaders").is_some(), !a.request_header.is_empty(), "--request-header"),
+        (!gated && extra_produces, !a.http_produces.is_empty(), "--http-produces"),
         (
-            http.and_then(|h| h.get("redirects")).and_then(Value::as_str).is_some_and(|r| r != "none"),
+            !gated && http.and_then(|h| h.get("redirects")).and_then(Value::as_str).is_some_and(|r| r != "none"),
             a.redirects.is_some(),
             "--redirects",
         ),
     ];
-    checks.iter().filter(|(set, given, _)| *set && !*given).map(|(_, _, flag)| *flag).collect()
+    let mut flags: Vec<&'static str> =
+        checks.iter().filter(|(set, given, _)| *set && !*given).map(|(_, _, flag)| *flag).collect();
+    flags.extend(denies);
+    flags
 }
 
 /// The host's own deploy `warnings` (a JSON array of strings in the reply body), one line each.

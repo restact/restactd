@@ -311,15 +311,109 @@ fn a_stored_function_names_kind_unless_it_is_passed() {
 fn a_withheld_script_capability_names_deny_unless_it_is_passed() {
     let host_only = json!({"capabilities": {"interfaces": ["rest-act:plugin/host", "rest-act:plugin/identity"]}});
     let line = warned_flags(host_only.clone(), &[]);
-    assert!(line.contains("--deny"), "{line}");
-    let line = warned_flags(host_only, &["--deny", "object"]);
-    assert!(!line.contains("--deny"), "{line}");
+    for flag in ["--deny compose", "--deny object", "--deny event"] {
+        assert!(line.contains(flag), "{flag}: {line}");
+    }
+    let line = warned_flags(host_only.clone(), &["--deny", "object", "--deny", "llm"]);
+    assert!(line.contains("--deny compose") && line.contains("--deny event"), "{line}");
+    assert!(!line.contains("--deny object"), "{line}");
+    let all_three = ["--deny", "compose", "--deny", "object", "--deny", "event"];
+    assert_eq!(warned_flags(host_only, &all_three), "");
     let all = json!({"capabilities": {"interfaces": ["rest-act:plugin/host", "rest-act:plugin/compose",
         "rest-act:plugin/object", "rest-act:plugin/event", "rest-act:plugin/identity"]}});
     assert_eq!(warned_flags(all, &[]), "");
     let compiled = json!({"sourceMediaType": "application/wasm",
         "capabilities": {"interfaces": ["rest-act:plugin/host"]}});
     assert_eq!(warned_flags(compiled, &[]), "", "a compiled verb's interfaces are its imports, not a grant");
+    let native = json!({"sourceMediaType": "application/x-native",
+        "capabilities": {"interfaces": ["rest-act:plugin/host"]}});
+    assert_eq!(warned_flags(native, &[]), "", "a native verb's grants are not a deploy's to repeat");
+    let python = json!({"sourceMediaType": "text/x-python",
+        "capabilities": {"interfaces": ["rest-act:plugin/host"]}});
+    assert!(warned_flags(python, &[]).contains("--deny compose"));
+}
+
+#[test]
+fn a_verify_gated_verb_keeps_its_http_declaration_so_no_http_flag_is_named() {
+    let stored = json!({"produces": "text/html", "httpVerb": {"verify": {"scheme": "github"},
+        "requestHeaders": ["X-A"], "produces": ["text/html", "text/csv"], "redirects": "same-origin"}});
+    let line = warned_flags(stored, &[]);
+    assert!(line.contains("--produces"), "the other options are still named: {line}");
+    for flag in ["--http", "--request-header", "--redirects"] {
+        assert!(!line.contains(flag), "{flag}: {line}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_descriptor_for_another_route_is_not_a_verb_this_deploy_replaces() {
+    // /meta resolves up the ancestry: a deploy at a more specific route shadows the ancestor's verb.
+    for route in ["{id}:v", "x/{id}:v", ":v"] {
+        let w = Work::new("ancestor");
+        let mut d = descriptor();
+        d["route"] = json!(route);
+        let h = host(Some(Reply::Json(d))).await;
+        let out = run(&w, &h.url, &[]);
+        assert_eq!(meta_reads(&h), 1, "{route}");
+        deployed(&out);
+        assert!(warning_lines(&out).is_empty(), "{route}: {}", String::from_utf8_lossy(&out.stderr));
+        let out = run(&w, &h.url, &["--json"]);
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(doc.get("warnings").is_none(), "{route}: {doc}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wildcard_spelling_of_the_same_route_still_warns() {
+    let w = Work::new("canon");
+    let mut d = descriptor();
+    d["route"] = json!("//e2e:v");
+    let h = host(Some(Reply::Json(d))).await;
+    let out = run(&w, &h.url, &[]);
+    assert_eq!(warning_lines(&out).len(), 1, "stderr: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_json_warning_comes_ahead_of_the_hosts_own() {
+    let w = Work::new("order");
+    let h = mock_router(|req| {
+        let path = req.path.split('?').next().unwrap_or("");
+        if path.starts_with("/.well-known/restact") {
+            json_reply(200, &discovery())
+        } else if req.method == "GET" && path == META {
+            json_reply(200, &descriptor())
+        } else {
+            (
+                201,
+                "content-type: application/json\r\nrestact-warning: accessor-read-boundary;verb=get;target=instance\r\n"
+                    .to_string(),
+                b"{}".to_vec(),
+            )
+        }
+    })
+    .await;
+    let out = run(&w, &h.url, &["--json"]);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let list = doc["warnings"].as_array().unwrap();
+    assert_eq!(list.len(), 2, "{doc}");
+    assert_eq!(list[0]["code"], "redeploy-clears-options", "{doc}");
+    assert_eq!(list[1]["code"], "accessor-read-boundary", "{doc}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_request_target_limit_is_inclusive_at_65534_bytes() {
+    let h = host(None).await;
+    let w = Work::new("boundary");
+    let out = run(&w, &h.url, &["--description", "d"]);
+    deployed(&out);
+    let probe = h.requests().iter().find(|r| r.method == "POST").unwrap().path.len();
+    let origin = restact::cmdargs::wire_origin(&h.url).len();
+    let fits = restact::cmdargs::MAX_REQUEST_TARGET - origin - probe + 1;
+    let ok = run(&w, &h.url, &["--description", &"d".repeat(fits)]);
+    deployed(&ok);
+    let over = run(&w, &h.url, &["--description", &"d".repeat(fits + 1)]);
+    assert_eq!(over.status.code(), Some(2), "stderr: {}", String::from_utf8_lossy(&over.stderr));
+    assert_eq!(deploy_posts(&h), 2, "only the two that fit were sent");
 }
 
 #[test]
