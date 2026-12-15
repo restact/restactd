@@ -100,7 +100,7 @@ cat > visit.js <<'EOF'
 function invoke(input) {
   const url = obj.get("url");
   if (!url) throw new Error("this link has no url");
-  const clicks = (obj.get("clicks") ?? 0) + 1;
+  const clicks = Number(obj.get("clicks") ?? 0) + 1;
   obj.set("clicks", clicks);
   return { url, clicks };
 }

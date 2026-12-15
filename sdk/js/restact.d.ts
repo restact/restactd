@@ -9,8 +9,9 @@
 // `declare function atob(data: string): string;`.
 // queueMicrotask exists too; its callbacks run inside the call.
 //
-// Property values and verb input are strings. Pass numbers and objects through String() or
-// JSON.stringify() and read them back with Number() or JSON.parse().
+// Property values are typed: a string, number, boolean, array or object (RestactValue). A string
+// reads back as the same string, so the string "5" is not the number 5; narrow what obj.get returns
+// before you use it. Verb input, compose and publish text, and a query predicate's value are strings.
 //
 // A call the host refuses throws an Error. The refusal's code (for example "forbidden" or
 // "precondition-failed") is in the error message: split the message on "\u0001" and the code is
@@ -56,6 +57,9 @@ declare function compose(verb: string, input: string): string;
 declare function publish(topic: string, name: string): void;
 declare function publish(topic: string, name: string, data: string): void;
 
+/** A property value: a string, or a JSON value. null is allowed inside an array or object, never as the value itself. */
+type RestactValue = string | number | boolean | (RestactValue | null)[] | { [key: string]: RestactValue | null };
+
 /** The names of the properties, children and verbs of one object. */
 interface RestactShape {
   /** Names of the object's stored properties that the caller can read. */
@@ -93,9 +97,9 @@ interface RestactQueryRow {
   /** The object's path. */
   path: string;
   /** The properties the caller can read, by name. */
-  properties: { [name: string]: string };
+  properties: { [name: string]: RestactValue };
   /** The value of the orderBy property for this row. */
-  orderValue: string;
+  orderValue: RestactValue;
 }
 
 /** One page of query results. */
@@ -116,23 +120,23 @@ interface RestactObj {
   /** The concrete path of the object the verb is bound to, or null when it is not bound to one. */
   path(): string | null;
   /** Read a property of the bound object. Returns undefined if it is absent or not readable. */
-  get(name: string): string | undefined;
+  get(name: string): RestactValue | undefined;
   /** Read a property of another object. Returns undefined if it is absent or not readable. */
-  getAt(path: string, name: string): string | undefined;
+  getAt(path: string, name: string): RestactValue | undefined;
   /** Read the bound object's binary value, or undefined when it has none. Throws memory-limit when it is over the script read limit; read it from a compiled verb. */
   getBytes(): RestactBinaryValue | undefined;
   /** Read another object's binary value, or undefined when it has none or is not readable. Throws memory-limit when it is over the script read limit. */
   getBytesAt(path: string): RestactBinaryValue | undefined;
-  /** Write a property of the bound object. Throws if the caller may not write it. */
-  set(name: string, value: string): void;
+  /** Write a property of the bound object. A string is stored as text and anything else as JSON. Throws invalid-input for undefined or null, which are not values; use remove. Throws if the caller may not write it. */
+  set(name: string, value: RestactValue): void;
   /** Remove a property of the bound object. Removing an unset property succeeds. Throws if the caller may not remove it, and throws not-found when the bound object holds no data. */
   remove(name: string): void;
   /** Remove a property of another object. Throws not-found when no object is stored at `path`. Otherwise throws if the caller may not remove it; that error is not-found too when the caller may not read the object. */
   removeAt(path: string, name: string): void;
   /** Write a property of another object. Throws if the caller may not write it. */
-  setAt(path: string, name: string, value: string): void;
+  setAt(path: string, name: string, value: RestactValue): void;
   /** Write a property only if its current value is `expected`. Pass null for "not set yet". Throws precondition-failed otherwise. */
-  setAtIf(path: string, name: string, value: string, expected: string | null | undefined): void;
+  setAtIf(path: string, name: string, value: RestactValue, expected: RestactValue | null | undefined): void;
   /** Write the caller's real subject (not the value `subject()` returns) to a property of the bound object, without returning it. */
   setSubject(name: string): void;
   /** Write the caller's real subject (not the value `subject()` returns) to a property of another object, without returning it. */

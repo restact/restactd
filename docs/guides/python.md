@@ -99,7 +99,8 @@ An entity verb is bound to an object. Inside the script, `obj` reads and writes 
 ```python
 # visit.py
 def invoke(input):
-    n = (obj.get("visits") or 0) + 1
+    v = obj.get("visits")
+    n = (v if isinstance(v, int) else 0) + 1
     obj.set("visits", n)
     log("visit " + str(n))
     return {"visits": n, "properties": obj.shape().properties}
@@ -154,7 +155,7 @@ def invoke(input):
     paths = []
     cursor = None
     while True:
-        page = obj.query(prefix=obj.path() + "/", order_by="title", limit=200, cursor=cursor)
+        page = obj.query(prefix=(obj.path() or "") + "/", order_by="title", limit=200, cursor=cursor)
         for row in page.objects:
             paths.append(row.path)
         cursor = page.cursor

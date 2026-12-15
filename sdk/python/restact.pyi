@@ -4,14 +4,16 @@ The runner is monty, a small Python interpreter, so these names need no import: 
 `log`, `compose`, `publish`, `obj`, `llm`, `caller`, `request` and `response` directly. This stub exists so an editor knows them.
 `__builtins__.pyi` re-exports them as builtins for Pyright and Pylance.
 
-Property values and verb input are strings. Convert numbers and structures with `str()` and
-`json.dumps()`, and read them back with `int()` and `json.loads()`. A call the host refuses raises
-`RuntimeError`.
+Property values are typed (`PropertyValue`): a `str` reads back as the same `str`, so the string "5" is not
+the int 5, and anything else is stored as JSON. Narrow what `obj.get` returns before you use it. Verb
+input, compose and publish text, and a query predicate's value are strings. A call the host refuses
+raises `RuntimeError`.
 
-Most calls take positional arguments only: the runner ignores keyword arguments on them, so
-`compose("x", input="y")` sends an empty input, and a non-string argument becomes "". `obj.query` and
-`obj.set_at_if` also accept their arguments by keyword, and raise a catchable error (code
-`invalid-input`) for one of the wrong type.
+Every call except `log` takes its arguments by position or by keyword, and a non-string where a
+string is expected raises a catchable error (code `invalid-input`) before the host sees the call.
+`log` takes its one argument by position and writes a non-string as JSON text. `llm.complete`
+accepts its one dict by position or as `req=`; the stub declares it by position only, under the
+name `request`.
 
 The script defines the entry point itself: `def invoke(input): ...`, returning a string, bytes,
 None, or a value that is sent as JSON.
@@ -26,17 +28,21 @@ is final, even when the script catches it. A verb not deployed with `http=true` 
 called, so an existing function of that name keeps working.
 """
 
-from typing import Literal, NamedTuple, NotRequired, Optional, TypedDict, Union
+from typing import Literal, Mapping, NamedTuple, NotRequired, Optional, Sequence, TypedDict, Union
+
+PropertyValue = Union[str, int, float, bool, Sequence[Optional["PropertyValue"]], Mapping[str, Optional["PropertyValue"]]]
+"""A property value: a `str`, or a JSON value. The runner refuses None as the value itself, a tuple, a set, bytes,
+a dict with a non-`str` key, nan, inf and an int of 2**53 or more in magnitude. None is allowed inside a list or dict."""
 
 def log(message: str, /) -> None:
     """Write one line to the host log at info level."""
     ...
 
-def compose(verb: str, input: str = "", /) -> str:
+def compose(verb: str, input: str = "") -> str:
     """Call another verb by path and name, such as "docs/a:summarize", and return its output text."""
     ...
 
-def publish(topic: str, name: str, data: str = "", /) -> None:
+def publish(topic: str, name: str, data: str = "") -> None:
     """Publish an event on a topic. The verb needs the event grant."""
     ...
 
@@ -61,9 +67,9 @@ class QueryRow:
 
     path: str
     """Full path of the object."""
-    properties: dict[str, str]
+    properties: dict[str, PropertyValue]
     """The properties the caller can read."""
-    order_value: str
+    order_value: PropertyValue
     """The value the page was ordered by. It is the path when `order_by` was not given."""
 
 class QueryCursor:
@@ -84,53 +90,53 @@ class Obj:
 
     The verb needs the object grant."""
 
-    def get(self, name: str, /) -> Optional[str]:
+    def get(self, name: str) -> Optional[PropertyValue]:
         """Read a property of the bound object. Returns None if it is absent or not readable."""
         ...
 
-    def get_at(self, path: str, name: str, /) -> Optional[str]:
+    def get_at(self, path: str, name: str) -> Optional[PropertyValue]:
         """Read a property of another object. Returns None if it is absent or not readable."""
         ...
 
-    def get_bytes(self, /) -> Optional[BinaryValue]:
+    def get_bytes(self) -> Optional[BinaryValue]:
         """Read the bound object's binary value, or None when it has none. Raises if it is over the script read limit; read it from a compiled verb."""
         ...
 
-    def get_bytes_at(self, path: str, /) -> Optional[BinaryValue]:
+    def get_bytes_at(self, path: str) -> Optional[BinaryValue]:
         """Read another object's binary value, or None when it has none or is not readable. Raises if it is over the script read limit."""
         ...
 
-    def set(self, name: str, value: str, /) -> None:
-        """Write a property of the bound object. Raises if the caller may not write it."""
+    def set(self, name: str, value: PropertyValue) -> None:
+        """Write a property of the bound object. Raises invalid-input for None, which is not a value; use remove. Raises if the caller may not write it."""
         ...
 
-    def remove(self, name: str, /) -> None:
+    def remove(self, name: str) -> None:
         """Remove a property of the bound object. Removing an unset property succeeds. Raises if the caller may not remove it, and raises not-found when the bound object holds no data."""
         ...
 
-    def remove_at(self, path: str, name: str, /) -> None:
+    def remove_at(self, path: str, name: str) -> None:
         """Remove a property of another object. Raises not-found when no object is stored at `path`. Otherwise raises if the caller may not remove it; that error is not-found too when the caller may not read the object."""
         ...
 
-    def set_at(self, path: str, name: str, value: str, /) -> None:
+    def set_at(self, path: str, name: str, value: PropertyValue) -> None:
         """Write a property of another object. Raises if the caller may not write it."""
         ...
 
-    def set_subject(self, name: str, /) -> None:
+    def set_subject(self, name: str) -> None:
         """Write the caller's real subject (not the value `subject()` returns) to a property of the bound object, without returning it."""
         ...
 
-    def set_subject_at(self, path: str, name: str, /) -> None:
+    def set_subject_at(self, path: str, name: str) -> None:
         """Write the caller's real subject (not the value `subject()` returns) to a property of another object, without returning it."""
         ...
 
-    def set_at_if(self, path: str, name: str, value: str, expected: Optional[str] = None) -> None:
+    def set_at_if(self, path: str, name: str, value: PropertyValue, expected: Optional[PropertyValue] = None) -> None:
         """Write a property of an object only if it holds `expected` (None means it must be absent).
 
         Raises, with `precondition-failed` in the message, when it does not."""
         ...
 
-    def path(self, /) -> Optional[str]:
+    def path(self) -> Optional[str]:
         """The concrete path of the bound object, or None when the verb is not bound to one."""
         ...
 
@@ -148,50 +154,50 @@ class Obj:
         A non-empty `prefix` must end in `/`; any other prefix gives an empty page. `predicate` is `{"key": name, "value": text}`. Pass the previous page's `cursor` (or a dict holding both of its members exactly as received) to continue."""
         ...
 
-    def shape(self, /) -> ObjShape:
+    def shape(self) -> ObjShape:
         """List the property, child and verb names of the bound object."""
         ...
 
-    def shape_at(self, path: str, /) -> ObjShape:
+    def shape_at(self, path: str) -> ObjShape:
         """List the property, child and verb names of another object."""
         ...
 
 class Caller:
     """Who is calling. It needs no grant."""
 
-    def subject(self, /) -> Optional[str]:
+    def subject(self) -> Optional[str]:
         """The caller's id, or None when the caller is anonymous."""
         ...
 
-    def is_anonymous(self, /) -> bool:
+    def is_anonymous(self) -> bool:
         """True when the caller has no credential."""
         ...
 
-    def roles(self, /) -> list[str]:
+    def roles(self) -> list[str]:
         """The caller's roles."""
         ...
 
-    def scopes(self, /) -> list[str]:
+    def scopes(self) -> list[str]:
         """The caller's token scopes."""
         ...
 
-    def groups(self, /) -> list[str]:
+    def groups(self) -> list[str]:
         """The caller's groups."""
         ...
 
-    def actor(self, /) -> Optional[str]:
+    def actor(self) -> Optional[str]:
         """`"delegated"` under delegation when the host does not disclose real identifiers, the actor's id on one that does, or None when no delegation applies."""
         ...
 
-    def subject_kind(self, /) -> str:
+    def subject_kind(self) -> str:
         """`"real"` or `"pairwise"`: the form of the subject and invoker this verb reads."""
         ...
 
-    def invoker(self, /) -> Optional[str]:
+    def invoker(self) -> Optional[str]:
         """The subject that invoked the verb when the verb has the invoker grant, else None."""
         ...
 
-    def claim(self, name: str, /) -> Optional[str]:
+    def claim(self, name: str) -> Optional[str]:
         """One scalar claim from the caller's token, or None when it is not there."""
         ...
 
@@ -243,12 +249,12 @@ class Llm:
 class Request:
     """The request that started this run (ADR-0161)."""
 
-    def method(self, /) -> str:
+    def method(self) -> str:
         """The HTTP method. A call that did not come from an HTTP request reports a synthetic one.
         In a verb not deployed with `http=true`, the call ends the invocation as a 500 `trap`."""
         ...
 
-    def header(self, name: str, /) -> Optional[str]:
+    def header(self, name: str) -> Optional[str]:
         """A request header the verb declared in `request_headers`, matched case-insensitively, or None
         when the request lacks it. An undeclared name raises. In a verb not deployed with
         `http=true`, any call of `request` or `response`, `method()` included, ends the invocation as a 500 `trap`."""
@@ -258,15 +264,15 @@ class Response:
     """The verb's own HTTP response. Only a verb deployed with `http=true` may use it (any call otherwise ends the invocation as a 500 `trap`); the host
     refuses a status, header or content type the verb may not answer, and a refusal is final."""
 
-    def set_status(self, status: int, /) -> None:
+    def set_status(self, status: int) -> None:
         """Set the response status."""
         ...
 
-    def set_header(self, name: str, value: str, /) -> None:
+    def set_header(self, name: str, value: str) -> None:
         """Set a response header field from the allowed set."""
         ...
 
-    def set_content_type(self, value: str, /) -> None:
+    def set_content_type(self, value: str) -> None:
         """Set the response content type, which must be one the verb declared."""
         ...
 

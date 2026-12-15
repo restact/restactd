@@ -1,5 +1,5 @@
 {
-  "$comment": "Script-visible surface of the guest-imported WIT interfaces, as the JS (examples/js-runner) and Python (examples/py-runner) runners expose it. Checked by scripts/check-verb-types.py against sdk/js/restact.d.ts, sdk/python/restact.pyi and sdk/python/__builtins__.pyi. A null side needs an exempt entry: an open issue number, or by_design with the reason.",
+  "$comment": "Script-visible surface of the guest-imported WIT interfaces, as the JS (examples/js-runner) and Python (examples/py-runner) runners expose it. Checked by scripts/check-verb-types.py against sdk/js/restact.d.ts, sdk/python/restact.pyi and sdk/python/__builtins__.pyi. A null side needs an exempt entry: an open issue number, or by_design with the reason. A row's value_params and value_return name the parameters and the return the runners carry as a typed property value (feature typed-values), and value_fields names the query-row members that do; both stubs must type those with the tier's value_types alias, never string. Positions absent from these lists (a query predicate value, a cursor, compose and publish text, verb input) are strings.",
   "version": 1,
   "functions": {
     "host.log": {
@@ -60,23 +60,28 @@
     },
     "object.get": {
       "js": "obj.get",
-      "py": "obj.get"
+      "py": "obj.get",
+      "value_return": true
     },
     "object.set": {
       "js": "obj.set",
-      "py": "obj.set"
+      "py": "obj.set",
+      "value_params": ["value"]
     },
     "object.get-at": {
       "js": "obj.getAt",
-      "py": "obj.get_at"
+      "py": "obj.get_at",
+      "value_return": true
     },
     "object.set-at": {
       "js": "obj.setAt",
-      "py": "obj.set_at"
+      "py": "obj.set_at",
+      "value_params": ["value"]
     },
     "object.set-at-if": {
       "js": "obj.setAtIf",
-      "py": "obj.set_at_if"
+      "py": "obj.set_at_if",
+      "value_params": ["value", "expected"]
     },
     "object.set-subject": {
       "js": "obj.setSubject",
@@ -151,6 +156,14 @@
       "py": "response.set_content_type"
     }
   },
+  "value_types": {
+    "js": "RestactValue",
+    "py": "PropertyValue"
+  },
+  "value_fields": [
+    { "js": "RestactQueryRow.properties", "py": "QueryRow.properties" },
+    { "js": "RestactQueryRow.orderValue", "py": "QueryRow.order_value" }
+  ],
   "extras": {
     "js": [
       "console.log"

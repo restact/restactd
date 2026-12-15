@@ -8,7 +8,7 @@ wasm verb. No build step, no imports.
 ```js
 // JavaScript: function invoke(input)
 function invoke(input) {
-  const n = (obj.get("views") ?? 0) + 1;
+  const n = Number(obj.get("views") ?? 0) + 1;
   obj.set("views", n);
   return { views: n };            // objects/arrays are JSON-stringified
 }
@@ -17,7 +17,8 @@ function invoke(input) {
 ```python
 # Python: def invoke(input)
 def invoke(input):
-    n = (obj.get("count") or 0) + 1
+    v = obj.get("count")
+    n = (v if isinstance(v, int) else 0) + 1
     obj.set("count", n)
     return {"count": n}           # dict/list/number are JSON-serialized
 ```
@@ -30,7 +31,7 @@ Deployed with `http=true`, a script defines `handle(input)` instead of
 ```js
 function handle(input) {
   if (input === "") return { status: 422, headers: { "content-type": "text/plain" }, body: "send the text" };
-  const n = (obj.get("count") || 0) + 1;
+  const n = Number(obj.get("count") || 0) + 1;
   obj.set("count", n);
   obj.setAt("demo/notes/" + n, "text", input);          // the new resource is a child object
   const lang = request.header("accept-language");        // null when the request has none
@@ -71,7 +72,9 @@ declared in `request_headers`. An HTTP verb composes functions only and cannot c
   as a value are refused (`invalid-input`; use `obj.remove`). A path, property name or string holding U+0000, or a path over 1024 bytes, is `invalid-input` too. Numbers are I-JSON
   (finite, whole numbers within ±(2^53−1)); put bigger values in strings.
   A property written as a string (`"3"`) reads back as a string, so check the
-  type when a client may have written it. `setAtIf`/`set_at_if` `expected`
+  type when a client may have written it (the editor stubs type a value as
+  `RestactValue` in `restact.d.ts` and `PropertyValue` in `restact.pyi`, so `tsc --checkJs` and
+  Pyright ask for that narrowing before arithmetic). `setAtIf`/`set_at_if` `expected`
   matches the stored form (text vs JSON never match across kinds); `null`/`None`
   expected means absent. A Python tuple, set, bytes, date, class instance or
   non-str-key dict passed to `obj.set`/`set_at`/`set_at_if` is refused with
