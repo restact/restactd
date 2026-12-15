@@ -52,12 +52,14 @@ continuation, `/mcp` `invoke_verb` and a verified delivery to a caller-run verb 
 A frame with lent authority whose verb is neither a switch point nor native runs only when that verb's owner wrote
 its current code with a full-authority credential. Otherwise nothing of it runs:
 
-- the code's recorded writer is not the verb's owner (another principal, or no writer recorded): `503`
-  `unavailable`, detail "a verb in this request would run with lent authority, but its code was not written by its
-  owner; its owner saving the code again ends this";
-- the owner wrote it with a delegated credential: `403` `delegation-bound`, detail "a verb in this request would
-  run with lent authority, but its code was written under a delegation; its owner saving the code again with their
-  own credential ends this".
+- the record does not say that the owner wrote the code with full authority, and does not say that the owner wrote it
+  through a delegated credential (another principal, no writer recorded, a record from before the marks, a verb
+  reowned to its writer): `503` `unavailable`, detail "a verb in this request would run with lent authority, but its
+  code was not written by its owner; its owner saving the code again ends this";
+- the record says explicitly that the owner wrote it through a delegated credential: `403` `delegation-bound`,
+  detail "a verb in this request would run with lent authority, but its code was written under a delegation; its owner
+  saving the code again with their own credential ends this". Only this explicit mark answers `403`; every other case
+  fails closed to `503`.
 
 The check sits in `invoke_core_resolved`, after the `execute` check against the frame's incoming principal, the
 fence, the required features and the verify entry gate, and before the runs-as switch, the native dispatch, the
@@ -65,25 +67,31 @@ cycle and depth checks, the snapshot load and any fuel reservation. It reads onl
 the frame's bit: no store read, and the same answer whoever sent the request. The refusal is host-minted and recorded
 for the tree (ADR-0147), carries no `Retry-After`, and names no route or principal. A composed child's refusal is
 its caller's compose error, which the caller may catch; a firing's root refusal is the firing's outcome (a
-host-minted `delegation-bound` is recorded as `skipped`, an `unavailable` as an `error`, ADR-0146).
+host-minted `delegation-bound` is recorded as `skipped`, an `unavailable` as an `error`, ADR-0146). The skip
+covers every host-minted `delegation-bound` at a firing root, so ADR-0109 D6 c's refusal at a stamped
+`runs_as=owner` target, which a firing in the host process once recorded as an `error`, is a skip there too, as it
+already was under isolation.
 
 ### D3 — The record
 
-`DeploymentRecord` gains `code_full_authority`, written in the same record write as `code_written_by`: `true` only when
-the writer is the verb record's owner at that write and the credential carried no delegation, `false` otherwise (a
-grantee's write, a delegated write, the anonymous principal, a seed apply). Every code write
-sets it (a deployment, `PUT :verb/code`, a rollback, which is the requester's write whoever wrote the version it
-restores); a policy write, a props write, a reown and a restore carry it; a write that finds no record sets it
-`false`. An absent member reads `false`, so a record without it refuses. The registry derives one classification
-per definition (owner with full authority, owner delegated, not the owner) when it indexes a record, beside
-`owner_authored`, in the server and in every isolation worker.
+`DeploymentRecord` gains two members, written in the same record write as `code_written_by`.
+`code_full_authority` is `true` only when the writer is the verb record's owner at that write and the credential
+carried no delegation. `code_written_delegated` is `true` only when the writer is the owner at that write and the
+credential carried a delegation. Both are `false` otherwise (a grantee's write, the anonymous principal, a seed
+apply). Every code write sets both (a deployment, `PUT :verb/code`, a rollback, which is the requester's write whoever
+wrote the version it restores); a policy write, a props write, a reown and a restore carry them; a write that finds no
+record sets them `false`. An absent member reads `false`, so a record from before the marks refuses `503`. The
+registry derives one classification per definition when it indexes a record, beside `owner_authored`, in the server and
+in every isolation worker: owner with full authority (the writer is the owner and `code_full_authority`), owner
+delegated (the writer is the owner and `code_written_delegated`), and not the owner in every other case.
 
 ### D4 — What ends a refusal
 
 The verb owner's own full-authority code write: a re-deployment, `PUT :verb/code` with the same bytes
 (`GET :verb/code` returns them), or a rollback. A policy or props write does not, a delegated write never does, and
-an operator reown does not: `code_written_by` stays the previous owner, so a moved verb is refused under lent
-authority until its new owner writes its code. Re-saving is the owner vouching for that code; the owner reviews it
+an operator reown does not: `code_written_by` stays the previous writer, so a moved verb is refused `503` under lent
+authority until its new owner writes its code, including a verb reowned to the grantee who wrote it, whose marks were
+never set. Re-saving is the owner vouching for that code; the owner reviews it
 first.
 
 ### D5 — Exemptions and non-exemptions
@@ -170,8 +178,11 @@ These are the recommended options of the design review, recorded as made and fla
 - A lending owner trusts every owner whose verbs it composes. A `*:<verb>` pattern (ADR-0043) in a lent frame
   reaches any owner's verb of that name whose `execute` admits the lent principal, and that owner's own code runs
   with the lent authority. This record does not change that.
-- The refusal tells the caller, and the calling verb, one fact about a callee's code: whether its owner wrote it
-  with full authority. The detail names no route.
+- A concrete composed route can resolve to a more specific definition owned by the object's owner (route
+  shadowing), which is the same trust class as a `*:` pattern: the lending owner trusts that owner's code.
+- The refusal tells any caller of a lent verb that is public, and the calling verb, which of three classes a callee's
+  code is in: written by its owner with full authority, written by its owner under a delegation (so the owner used an
+  agent), or not written by its owner. The detail names no route.
 - An owner who re-saves code without reading it vouches for it.
 - Another server without the rule has the hole; the draft does not require the check.
 - A write grantee can still make an owner's lent verb fail, as it could by breaking the code.

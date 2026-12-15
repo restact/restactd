@@ -698,7 +698,7 @@ attested-codes-test: build ## Only the host attests host codes: a verb that retu
 	./scripts/attested-codes-test.sh
 
 .PHONY: lent-authority-test
-lent-authority-test: build ## Lent authority (restactd#2137): below a runs_as=owner switch, a hook root or in a schedule or subscription firing, a verb runs only code its owner wrote with a full-authority credential; 503 unavailable or 403 delegation-bound otherwise, both backends
+lent-authority-test: build ## Lent authority (ADR-0196): below a runs_as=owner switch, a hook root or in a schedule or subscription firing, a verb runs only code its owner wrote with a full-authority credential; 503 unavailable or 403 delegation-bound otherwise, both backends
 	./scripts/lent-authority-test.sh
 
 .PHONY: write-scope-test

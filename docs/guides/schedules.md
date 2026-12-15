@@ -122,7 +122,7 @@ Up to four owners' firings run at once (fewer when `RESTACT_MAX_WASM_INFLIGHT` i
 
 Both kinds of firing run as the person who registered them. They carry that person's subject and nothing else, so a target must be executable by the registrant's subject alone. Registering a target the registrant cannot execute is refused with `403`, because the registration would never fire.
 
-A firing lends the registrant's authority to the target and to everything it composes, so each of those verbs that does not run as its owner runs only when its own owner wrote its current code with their own credential. If a write-share holder replaced the target's code, a firing records `error` with `lastError.code` `unavailable` and does not run it, until the target's owner saves the code again. Code written by the owner's delegated token is `skipped` with `delegation-bound`. See [Lent authority](../http-api.md#lent-authority).
+A firing lends the registrant's authority to the target and to everything it composes, so each of those verbs that does not run as its owner runs only when its own owner wrote its current code with their own credential. If a write-share holder replaced the target's code, a firing records `error` with `lastError.code` `unavailable` and does not run it, until the target's owner saves the code again. Code written by the owner's delegated token is `skipped` with `delegation-bound`, and so is a target that runs as its owner whose delegation has ended, whether or not the registration recorded the grant. See [Lent authority](../http-api.md#lent-authority).
 
 ## Restarts
 

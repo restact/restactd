@@ -856,8 +856,8 @@ Some frames run with authority that the request that reached them did not bring:
 
 | Who wrote the code | Answer |
 |---|---|
-| a principal other than the verb's owner, or no recorded writer (a seeded verb, a holder of a `write` share) | `503` `unavailable`, no `Retry-After` |
-| the verb's owner, with a delegated token | `403` `delegation-bound` |
+| a principal other than the verb's owner, no recorded writer (a seeded verb), a record that does not say who wrote it, or a verb moved to the principal who wrote it (a holder of a `write` share) | `503` `unavailable`, no `Retry-After` |
+| the verb's owner, with a delegated token, as the record says | `403` `delegation-bound` |
 
 The details are fixed sentences that name no route or principal, and the answer is the same for every caller, the owner included. A composed verb may catch the refusal; a request that passes it up gets the host's status. The owner ends a refusal by writing the code again with their own credential: a new `POST /v1/modules`, `PUT :verb/code` with the same bytes (`GET :verb/code` returns them), or a rollback. A policy or props write, a delegated write and an operator reown do not. A call made directly, as its caller, is not affected, so a write-share holder's replacement still runs for the callers who choose it.
 
