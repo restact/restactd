@@ -4,7 +4,7 @@ A verb is close to a request handler: you upload code, call it over HTTP and get
 
 ## One input, not a parameter map
 
-Express handlers read `req.query`, `req.params` and `req.body`, and a FastAPI signature declares its parameters. A verb receives one value, `input`, as a single string: the request body, or `?input=` on a `GET`. A request that carries both is refused `400`, so a response built from a body never sits under a URL keyed by `?input=`. Any other query parameter on a call is ignored, not passed to the verb. To send several values, send JSON as the input and parse it in the verb.
+Express handlers read `req.query`, `req.params` and `req.body`, and a FastAPI signature declares its parameters. A verb receives one value, `input`, as a single string, because every verb, whatever its language, has the same `invoke(input)` entry point: the request body, or `?input=` on a `GET`. A request that carries both is refused `400`, so a response built from a body never sits under a URL keyed by `?input=`. Any other query parameter on a call is ignored, not passed to the verb. To send several values, send JSON as the input and parse it in the verb.
 
 A `{id}` in the route is not passed in either. The verb calls `obj.path()`, which returns the concrete path of the object it is bound to (`notes/n1` for a call to `notes/n1:save`), or `null` for a verb with no object; take the last segment for the id. See [Find the object's own path](../guides/object-data.md#find-the-objects-own-path).
 
@@ -14,7 +14,7 @@ Headers, the status code and redirects are not reachable by default. The `reques
 
 `input_schema` and `output_schema` are documentation for clients and models. The host never validates a call against them, since they exist to describe the verb and not to guard it, so a body that breaks the schema still reaches the verb, and the verb checks its own input. Each schema must be self-contained JSON Schema 2020-12: `$schema` only at the root and only the 2020-12 URI, no `$id` or `$anchor`, and every `$ref` pointing inside the document. Draft-07 spellings such as `definitions` are refused at deploy with `400`, and so is a `$schema` naming another draft.
 
-Zod 4's `z.toJSONSchema` and Pydantic v2's `model_json_schema` write 2020-12 by default. The older `zod-to-json-schema` package writes Draft-07, which the host refuses: use `z.toJSONSchema`, or remove the `$schema` member and rewrite `definitions` as `$defs`. The full rules are in [Deploy a verb](../http-api.md#deploy-a-verb).
+Zod 4's `z.toJSONSchema` and Pydantic v2's `model_json_schema` write 2020-12 by default. The older `zod-to-json-schema` package writes Draft-07, which the host refuses: use `z.toJSONSchema`, or rewrite its output to the rules in [Deploy a verb](../http-api.md#deploy-a-verb): the 2020-12 `$schema` or none, `$defs` for `definitions` with every `$ref` changed to match, and `prefixItems` for a tuple `items`.
 
 ## Output is octet-stream unless you declare a type
 

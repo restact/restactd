@@ -6,7 +6,7 @@ This page is for the author of a web app, served from its own origin, that calls
 
 A page on another origin can call the host only if its origin is in `RESTACT_CORS_ALLOW_ORIGIN`, and a host reached under a name other than `localhost` needs that name in `RESTACT_ALLOWED_HOSTS` ([Configuration](../configuration.md#core)). Send the token as `Authorization: Bearer <token>`; a page on another origin can send only the request headers the host's CORS allows, and the host's responses never allow credentials, so a cookie does not carry the login. Keep the token in a variable rather than `localStorage`, as [Sign in from a browser app](authentication.md#sign-in-from-a-browser-app) explains.
 
-A page running in a sandboxed frame sends `Origin: null`. When `RESTACT_CORS_ALLOW_ORIGIN` is set, the host accepts that origin for a valid sub-token on a plain `GET` or `HEAD`, so such a page can read the object it was handed a token for; with CORS off, the browser blocks the read. See [Hand out a path-scoped sub-token](authentication.md#hand-out-a-path-scoped-sub-token).
+A page in a sandboxed frame sends `Origin: null`; how the host treats it, and what it may read with a sub-token, is in [Hand out a path-scoped sub-token](authentication.md#hand-out-a-path-scoped-sub-token).
 
 ## Show a verb's HTML in your app
 
