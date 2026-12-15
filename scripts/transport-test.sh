@@ -20,7 +20,8 @@
 # fatal within 15 s and never listens, and so is one with the list but no authentication
 # (restactd#998); with the list and a JWT secret it boots, and with the list and
 # RESTACT_ALLOW_UNAUTHENTICATED_BIND it boots with a warning; a bad list entry is fatal;
-# a lone `*` boots with a warning.
+# a lone `*` boots with a warning. RESTACT_PUBLIC_ORIGIN (restactd#1863) names the origin of an MCP resource uri on both backends,
+# widens neither the Host allowlist nor the same-origin set, and a malformed value is fatal at boot.
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -216,6 +217,48 @@ start_host RESTACT_MCP=1 || exit 1
 [ "$(mcp)" = 200 ] && ok "[inproc] /mcp plain initialize -> 200" || bad "[inproc] /mcp plain initialize not 200"
 stop_host
 
+# RESTACT_PUBLIC_ORIGIN (restactd#1863): the origin the MCP facet writes into a resource uri. It is a label: it names
+# no Host the server answers to and is not same-origin. The facet runs in the parent, so both backends are asserted.
+PUBO=https://api.example.com
+BLOBF="${RUN_DIR:?}/blob.bin"; printf '\211\000\377\376\200\303' >"$BLOBF"
+mcp_uri() {  # prints the uri of the blob resource get_object returns for files/raw; extra curl args follow
+  curl -gs -X POST -H "$JA" -H 'Accept: application/json, text/event-stream' -H 'MCP-Protocol-Version: 2025-11-25' \
+    --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_object","arguments":{"path":"files/raw"}}}' "$@" "$B/mcp" \
+    | python3 -I -c 'import sys, json; print(json.load(sys.stdin)["result"]["content"][0]["resource"]["uri"])' 2>/dev/null
+}
+public_origin_matrix() {
+  local p="$1" u
+  code "[$p] blob PUT files/raw" 201 -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$BLOBF" "$B/v1/files/raw"
+  u="$(mcp_uri)"
+  [ "$u" = "$PUBO/v1/files/raw" ] && ok "[$p] get_object resource uri names the public origin, not the request Host" || bad "[$p] resource uri: wanted $PUBO/v1/files/raw, got '$u'"
+  u="$(mcp_uri -H 'X-Forwarded-Host: evil.example' -H 'X-Forwarded-Proto: http' -H 'Forwarded: host=evil.example')"
+  [ "$u" = "$PUBO/v1/files/raw" ] && ok "[$p] forwarding fields do not steer the uri" || bad "[$p] forwarded fields changed the uri: '$u'"
+  code "[$p] Host: api.example.com is still refused on the data plane (allowlist not widened)" 403 -H 'Host: api.example.com' "$B/v1"
+  code "[$p] Host: api.example.com is still refused on /mcp" 403 -X POST -H "$JA" -H 'Host: api.example.com' --data "$MCP_INIT" "$B/mcp"
+  [ "$(mcp -H "Origin: $PUBO")" = 403 ] && ok "[$p] /mcp from the public origin is cross-origin without a CORS entry" || bad "[$p] /mcp from the public origin was not refused"
+  code "[$p] an unsafe data-plane write from the public origin is refused" 403 -X PUT -H "Origin: $PUBO" -H 'Content-Type: text/plain' --data v "$B/v1/x/y"
+  code "[$p] control: the same /mcp call without an Origin" 200 -X POST -H "$JA" -H 'Accept: application/json, text/event-stream' --data "$MCP_INIT" "$B/mcp"
+}
+
+say "[inproc] RESTACT_PUBLIC_ORIGIN"
+start_host RESTACT_MCP=1 RESTACT_PUBLIC_ORIGIN="$PUBO" || exit 1
+public_origin_matrix inproc
+stop_host
+say "[isolation] RESTACT_PUBLIC_ORIGIN"
+start_host RESTACT_MCP=1 RESTACT_PUBLIC_ORIGIN="$PUBO" RESTACT_ISOLATION=process || exit 1
+public_origin_matrix isolation
+stop_host
+say "[inproc] RESTACT_PUBLIC_ORIGIN listed in RESTACT_CORS_ALLOW_ORIGIN"
+start_host RESTACT_MCP=1 RESTACT_PUBLIC_ORIGIN="$PUBO" RESTACT_CORS_ALLOW_ORIGIN="$PUBO" || exit 1
+[ "$(mcp -H "Origin: $PUBO")" = 200 ] && ok "[inproc] /mcp from the listed public origin -> 200" || bad "[inproc] /mcp from the listed public origin not 200"
+stop_host
+say "[inproc] RESTACT_PUBLIC_ORIGIN unset keeps http:// and the request Host"
+start_host RESTACT_MCP=1 || exit 1
+code "[inproc] blob PUT files/raw" 201 -X PUT -H 'Content-Type: application/octet-stream' --data-binary @"$BLOBF" "$B/v1/files/raw"
+u="$(mcp_uri)"
+[ "$u" = "http://$B/v1/files/raw" ] && ok "[inproc] unset: uri is http:// + Host" || bad "[inproc] unset uri: wanted http://$B/v1/files/raw, got '$u'"
+stop_host
+
 say "[inproc] trusted identity header (the #215(b) cookie-session-proxy exploit)"
 start_host RESTACT_TRUSTED_IDENTITY_HEADER=X-User || exit 1
 csrf_matrix "inproc+X-User" -H 'X-User: alice'
@@ -249,6 +292,11 @@ say "Boot cells"
 boot_fail "non-loopback bind without RESTACT_ALLOWED_HOSTS" RESTACT_ALLOWED_HOSTS RESTACT_BIND=0.0.0.0:$PORT
 boot_fail "non-loopback bind with no authentication" RESTACT_ALLOW_UNAUTHENTICATED_BIND RESTACT_BIND=0.0.0.0:$PORT RESTACT_ALLOWED_HOSTS=localhost
 boot_fail "port in an allowlist entry" 'a.example:443' RESTACT_BIND=127.0.0.1:$PORT RESTACT_ALLOWED_HOSTS='a.example:443'
+
+for v in 'https://api.example.com/mcp' 'https://api.example.com/' 'https://api.example.com?x=1' 'https://api.example.com#f' 'https://u@api.example.com' \
+         'https://api.example.com:443' 'http://api.example.com:80' 'ftp://api.example.com' '' 'api.example.com' 'HTTPS://api.example.com' 'https://api.example.com:0'; do
+  boot_fail "RESTACT_PUBLIC_ORIGIN='$v'" RESTACT_PUBLIC_ORIGIN RESTACT_BIND=127.0.0.1:$PORT RESTACT_PUBLIC_ORIGIN="$v"
+done
 
 start_host RESTACT_BIND=0.0.0.0:$PORT RESTACT_ALLOWED_HOSTS=localhost RESTACT_JWT_SECRET=transport-test-secret-padding-to-32-bytes && {
   code "non-loopback bind with a list boots; localhost -> 200" 200 "$B/v1"
