@@ -55,6 +55,7 @@ mk_img() {
   local name="$1" mut="$2" c="$TMP/ctx-$1" tag="$TAGP-$1"
   mkdir -p "$c/runners" "$c/data" "$c/app" "$c/site" "$c/types/js" "$c/types/python"
   printf 'dts\n' > "$c/types/js/restact.d.ts"; printf 'pyi\n' > "$c/types/python/restact.pyi"; printf 'builtins\n' > "$c/types/python/__builtins__.pyi"
+  chmod 0644 "$c/types/js/"* "$c/types/python/"*
   printf 'fake-restactd\n' > "$c/restactd"; chmod 0755 "$c/restactd"
   printf 'js\n' > "$c/runners/js_runner.wasm"; printf 'py\n' > "$c/runners/py_runner.wasm"
   printf 'sums\n' > "$c/runners/SHA256SUMS"; chmod 0644 "$c/runners/"*
@@ -125,7 +126,7 @@ struct_bad runners-dir-0644 'directory /usr/local/share/restactd/runners' "relea
 struct_bad runners-owned  'directory /usr/local/share/restactd/runners must be root-owned' "release mode rejects a runners DIRECTORY owned by the runtime user (named as the directory, not only its files)"
 struct_bad runner-writable 'writable|mode|permission' "release mode rejects a world-writable runner"
 struct_bad no-stub        'restact\.pyi'             "release mode rejects an image that lacks an editor type file"
-struct_bad types-dir-0700 'directory /usr/local/share/restactd/types' "release mode rejects a types directory the runtime user cannot enter (mode 0700)"
+struct_bad types-dir-0700 'directory /usr/local/share/restactd/types is not readable' "release mode rejects a types directory the runtime user cannot enter (mode 0700)"
 struct_bad no-source      'source'                    "release mode rejects an image with no source label"
 struct_bad bad-revision   'revision'                  "release mode rejects a revision label that is not a commit hash"
 # Usage: no image.

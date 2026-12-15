@@ -97,7 +97,7 @@ generated page (never read from disk; counted in the sidebar and as a link targe
 CLI: `node sync-content.mjs [--root DIR] [--manifest FILE] [--out DIR] [--c4-dir DIR] [--c4-missing
 fail|placeholder] [--allow-missing] [--repo-url URL] [--base PATH] [--ref REF]`. Added flag `--base` (default env
 `DOCS_BASE`, else ''): URL prefix for rewritten page links, no trailing slash. Flag `--ref` (default env
-`DOCS_REF`, else `REPO_BRANCH`; the flag wins, empty means the default) is the tag or branch that source links (`blob`/`tree`) point at; the `editUrl` stays on `REPO_BRANCH`. A ref that is not a plausible git name (anything outside `[A-Za-z0-9._/-]`, `..`, a leading `-`) fails the run before any page is written, with a stderr line naming the ref. Defaults: manifest
+`DOCS_REF`, else `REPO_BRANCH`; the flag wins, empty means the default) is the tag or branch that source links (`blob`/`tree`) point at; the `editUrl` stays on `REPO_BRANCH`. A ref must be a plausible git name: each `/`-separated part matches `[A-Za-z0-9_][A-Za-z0-9._-]*` and `..` is refused (so no empty part, no `.` part, no leading `-`, no whitespace or other characters). An empty or unset ref means `REPO_BRANCH`. A ref that fails this fails the run before any page is written, with a stderr line naming the ref. Defaults: manifest
 `<root>/docs-site/content.manifest.json`, out `<root>/docs-site/src/content/docs`, c4-dir
 `<root>/docs-site/build/c4`, c4-missing `fail`, repo-url `REPO_URL` from `docs-site/site.config.mjs` (the branch in links is the ref above, `REPO_BRANCH` when none is given).
 Errors print to stderr and exit 1 (never 0): missing src (unless `--allow-missing`), duplicate slug (message

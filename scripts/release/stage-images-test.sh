@@ -133,12 +133,15 @@ if [ "$RC" -ne 0 ] && [ -z "$OUT" ] && printf '%s' "$ERR" | grep -q 'stage-image
 [ ! -s "$TMP/log" ] && ok "a tarball without the editor stubs is refused before any docker call" || bad "a tarball without the editor stubs is refused before any docker call" "$(head -3 "$TMP/log")"
 sn=0
 # One stub short, or one empty: refused naming that stub, before any docker call.
-for desc in "a tarball missing python/restact.pyi" "a tarball with an empty python/restact.pyi"; do
-  Ns="$TMP/stub-$((++sn))"
-  case "$desc" in *missing*) DROP_STUB=python/restact.pyi setup "$Ns" ;; *) EMPTY_STUB=python/restact.pyi setup "$Ns" ;; esac
-  run "$Ns"
-  if [ "$RC" -ne 0 ] && [ -z "$OUT" ] && printf '%s' "$ERR" | grep -q 'stage-images:' && printf '%s' "$ERR" | grep -q 'restact\.pyi'; then ok "$desc is refused, naming the stub"; else bad "$desc is refused, naming the stub" "rc=$RC out=[$OUT] err=[$ERR]"; fi
-  [ ! -s "$TMP/log" ] && ok "$desc is refused before any docker call" || bad "$desc is refused before any docker call" "$(head -3 "$TMP/log")"
+for stub in js/restact.d.ts python/restact.pyi python/__builtins__.pyi; do
+  for how in missing empty; do
+    desc="a tarball with $how $stub"
+    Ns="$TMP/stub-$((++sn))"
+    case "$how" in missing) DROP_STUB=$stub setup "$Ns" ;; *) EMPTY_STUB=$stub setup "$Ns" ;; esac
+    run "$Ns"
+    if [ "$RC" -ne 0 ] && [ -z "$OUT" ] && printf '%s' "$ERR" | grep -q 'stage-images:' && printf '%s' "$ERR" | grep -qF -- "$stub"; then ok "$desc is refused, naming the stub"; else bad "$desc is refused, naming the stub" "rc=$RC out=[$OUT] err=[$ERR]"; fi
+    [ ! -s "$TMP/log" ] && ok "$desc is refused before any docker call" || bad "$desc is refused before any docker call" "$(head -3 "$TMP/log")"
+  done
 done
 # The staged tree takes the image's modes, not the tarball's.
 Nm="$TMP/oddmodes"; ODD_MODES=1 setup "$Nm"
