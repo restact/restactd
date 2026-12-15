@@ -919,3 +919,7 @@ fn lent_p1_the_firing_flag_is_scoped_to_one_invoke_and_restored_on_a_panic() {
     assert!(panicked.is_err());
     assert!(!in_firing(), "an unwinding firing restores the flag");
 }
+
+// restactd#2156: lent authority reaches only owners its lender chose (child module).
+#[path = "lent_reach_tests.rs"]
+mod reach;
