@@ -466,6 +466,85 @@ async fn firing_pin_persists(w: &W) {
 }
 cell!(lent_reach_a_registrations_pinned_owner_survives_a_reload, firing_pin_persists);
 
+/// A registration to a verb its target route reaches only through the ancestor walk (zed's `{id}` definition under a
+/// concrete child) pins the owner of that resolved definition, so a shadow of the concrete route is refused.
+async fn firing_pin_resolved(w: &W) {
+    let (_a, at) = person("rsal");
+    let (_c, ct) = person("rscar");
+    let (_z, zt) = person("rszed");
+    let (zws, mk) = (uniq("rszws"), uniq("rsmk"));
+    w.obj(&zt, &zws).await;
+    w.obj(&at, &mk).await;
+    let inst = format!("{zws}/1");
+    child_obj(w, &ct, &inst).await;
+    w.must_deploy(&zt, &format!("{zws}/{{id}}:tick"), "kind=action&exec=public", &tick_src(&mk, "zed")).await;
+    let sid = w.schedule(&at, &format!("{inst}:tick")).await;
+    w.sweep().await;
+    assert_eq!(w.text(&at, &mk, "v").await, "zed", "control: the registration to a resolved definition fires it");
+    assert_eq!(record(w, "schedules", &sid, &at).await["lastOutcome"], "ok", "control");
+    w.must_deploy(&ct, &format!("{inst}:tick"), "kind=action&exec=public", &tick_src(&mk, "carol")).await;
+    w.sweep().await;
+    assert_eq!(w.num(&at, &mk, "n").await, 1, "the shadow did not run");
+    assert_eq!(w.text(&at, &mk, "v").await, "zed", "nothing of carol's code ran");
+    let rec = record(w, "schedules", &sid, &at).await;
+    assert_eq!(rec["lastOutcome"], "error", "{rec}");
+    assert_eq!(rec["lastError"]["code"], "unavailable", "{rec}");
+}
+cell!(lent_reach_a_registration_pins_the_owner_of_the_definition_its_target_resolved_to, firing_pin_resolved);
+cell_iso!(lent_reach_a_registration_pins_the_owner_of_the_definition_its_target_resolved_to_under_process_isolation, firing_pin_resolved);
+
+/// The firing's pin is scoped to one invoke and restored when it unwinds.
+#[test]
+fn lent_reach_the_firing_pin_is_scoped_to_one_invoke_and_restored_on_a_panic() {
+    use crate::delegation::{firing_target_owner, with_firing_target_owner};
+    assert_eq!(firing_target_owner(), None, "a thread starts with no pin");
+    with_firing_target_owner(Some("zed".into()), || {
+        assert_eq!(firing_target_owner().as_deref(), Some("zed"), "inside the firing");
+        assert_eq!(with_firing_target_owner(None, firing_target_owner), None, "an invoke with no pin clears it");
+        assert_eq!(firing_target_owner().as_deref(), Some("zed"), "and the pin is restored after it");
+    });
+    assert_eq!(firing_target_owner(), None, "a direct call on the same thread after a firing has none");
+    let panicked = std::panic::catch_unwind(|| with_firing_target_owner(Some("zed".into()), || panic!("boom")));
+    assert!(panicked.is_err());
+    assert_eq!(firing_target_owner(), None, "an unwinding firing restores the pin");
+}
+
+// ---- a component caller's pins -------------------------------------------------------------------------------------
+
+async fn probe_call(w: &W, tok: &str, route: &str, lib: &str) -> Resp {
+    w.raw("POST", &format!("/v1/{route}"), tok, "text/plain", format!("call {lib}").into_bytes()).await
+}
+
+/// A calling verb that is a component (obj-probe) keeps its pins across a policy write, which restates it from the
+/// stored record rather than from the call list: the foreign library still runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn lent_reach_a_policy_write_on_a_component_caller_keeps_its_pins() {
+    let Some(probe) = crate::tests::set_subject_tests::have_probe() else { return };
+    for b in bk() {
+        if !have_runner() {
+            return;
+        }
+        let w = W::new(b.store.clone()).expect("world");
+        let (zed, zt) = person("cpzed");
+        let (_a, at) = person("cpal");
+        let (zl, r) = (uniq("cpzl"), uniq("cpr"));
+        w.obj(&zt, &zl).await;
+        w.obj(&at, &r).await;
+        let (lib, route) = (format!("{zl}:fmt"), format!("{r}:run"));
+        w.must_deploy(&zt, &lib, "kind=action&exec=public", &fn_src("zed-v1")).await;
+        let q = format!("verb={route}&kind=action&runs_as=owner&exec=public&wall_ms=30000&object=allow&calls={lib}");
+        let d = w.raw("POST", &format!("/v1/modules?{q}"), &at, "application/wasm", probe.clone()).await;
+        assert_eq!(d.status, StatusCode::CREATED, "deploy obj-probe: rebuild it with scripts/build-examples.sh ({})", d.text);
+        ran(&probe_call(&w, &at, &route, &lib).await, "zed-v1", "control: the component's exact edge reaches the library");
+        assert_eq!(pins(&w, &route), one(&lib, &zed), "the component's record pins the library's owner");
+        let g = w.req("GET", &format!("/v1/{route}/policy"), Some(&at), None).await;
+        let rp = w.req("PUT", &format!("/v1/{route}/policy"), Some(&at), Some(g.json)).await;
+        assert_eq!(rp.status, StatusCode::NO_CONTENT, "policy write: {}", rp.text);
+        assert_eq!(pins(&w, &route), one(&lib, &zed), "a policy write on a component keeps the pins");
+        ran(&probe_call(&w.reload(), &at, &route, &lib).await, "zed-v1", "and the library still runs (a lost pin would refuse it)");
+    }
+}
+
 // ---- natives and the anonymous principal ---------------------------------------------------------------------------
 
 /// A host-implemented verb reached by a pattern runs: natives are trusted code.

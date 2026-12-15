@@ -831,7 +831,7 @@ async fn lent_p4_a_record_naming_the_owner_but_neither_mark_is_not_owner_written
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn lent_p4_a_verb_reowned_to_its_writer_is_refused_until_the_lender_saves_again() {
+async fn lent_p4_a_reown_is_refused_for_reach_then_for_the_writer_until_the_new_owner_saves() {
     for b in bk() {
         if !have_runner() {
             return;
@@ -854,10 +854,11 @@ async fn lent_p4_a_verb_reowned_to_its_writer_is_refused_until_the_lender_saves_
         // The reown moved the verb to an owner the lender never chose, which is decided before who wrote the code (ADR-0197).
         let reach = |r: Resp, what: &str| refused(&r, StatusCode::SERVICE_UNAVAILABLE, "unavailable", reach::REACH, what);
         reach(run(&w, None, &parent).await, "the verb now belongs to an owner the lender did not choose");
-        put_code(&w, &bt, &child, &fn_src("bob-v3"), "the new owner re-saves").await;
-        reach(run(&w, None, &parent).await, "the new owner's own write does not end it");
+        // Once the lender pins the new owner only the writer check is left, and a reown must not have made the code owner-written.
         resave(&w, &at, &parent).await;
-        ran(&run(&w, None, &parent).await, "bob-v3", "the lender saving again pins the new owner, whose own code runs");
+        not_written_by_owner(&run(&w, None, &parent).await, "the reown does not make bob's earlier code owner-written");
+        put_code(&w, &bt, &child, &fn_src("bob-v3"), "the new owner re-saves").await;
+        ran(&run(&w, None, &parent).await, "bob-v3", "the new owner's own write ends it");
     }
 }
 

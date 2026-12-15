@@ -451,6 +451,29 @@ r5_native_and_library() {
   callv "$CT" "$p-lr:run"; want "[$p] zed replacing his own code keeps running" 200 zed-v2
 }
 
+# R6: a Python runs_as=owner mover reaching another principal's verb through *:accept is refused like the JS one.
+r6_python_reach() {
+  local p="$1"
+  if [ ! -f "$PY_RUNNER" ]; then
+    if [ "${RESTACT_REQUIRE_PY:-0}" = 1 ]; then bad "[$p] R6: Python runner missing but RESTACT_REQUIRE_PY=1 (scripts/build-py-runner.sh)"
+    else say "[$p] R6 skipped: Python runner not built (scripts/build-py-runner.sh)"; fi
+    return 0
+  fi
+  say "[$p] R6 a Python runs_as=owner mover reaching another principal's verb by *:accept"
+  put_obj "$A" "$p-pal"; put_obj "$A" "$p-pad"; put_obj "$CT" "$p-pmd"
+  dep "$A" "$p-pad:accept" "kind=action" "$(fn_src alice-accept)"
+  dep "$CT" "$p-pmd:accept" "kind=action" "$(fn_src carol-accept)"
+  local r
+  for r in ok:pad mv:pmd; do
+    req -H "$(auth "$A")" -X POST -H "$PYC" --data-binary "$(printf 'def invoke(i):\n    return compose("%s", "")' "$p-${r#*:}:accept")" \
+      "$B/v1/modules?verb=$p-pal:${r%%:*}&lang=text/x-python&$WALL&exec=public&kind=action&runs_as=owner&calls=*:accept"
+    [ "$ST" = 201 ] || { bad "[$p] deploy the Python mover ${r%%:*} -> $ST ${BODY:0:200}"; return; }
+  done
+  callv "" "$p-pal:ok"; want "[$p] control: the Python mover reaches the lender's own accept" 200 alice-accept
+  callv "" "$p-pal:mv"; rreach "[$p] the Python mover reaching carol's accept"
+  case "$BODY" in *carol-accept*) bad "[$p] the stranger's verb ran";; *) ok "[$p] nothing of the stranger's verb in the body";; esac
+}
+
 # P6: the check reads the stored record, not the child's language, and the parent's language is no exemption.
 p6_python_parent() {
   local p="$1"
@@ -488,11 +511,11 @@ legs() { # LABEL [KEY=VAL...]
   local p="$1"; shift
   start_host "$@" || return 1
   if [ -n "$PG_ONLY" ]; then
-    c2_grantee "$p"; c6_c7_delegated "$p"; r1_pattern "$p"; r2_shadow "$p"
+    c2_grantee "$p"; c6_c7_delegated "$p"; r1_pattern "$p"; r2_shadow "$p"; r4_firing "$p"
     return 0
   fi
   c1_control "$p"; c2_grantee "$p"; c4_c5_resave "$p"; c6_c7_delegated "$p"; c8_propagation "$p"
-  c14_natives "$p"; c15_accessor "$p"; c16_hooks "$p"; c17_firings "$p"; p6_python_parent "$p"
+  c14_natives "$p"; c15_accessor "$p"; c16_hooks "$p"; c17_firings "$p"; p6_python_parent "$p"; r6_python_reach "$p"
   r1_pattern "$p"; r2_shadow "$p"; r3_hook "$p"; r4_firing "$p"; r5_native_and_library "$p"
   c13_seeded "$p" "$@"
 }
