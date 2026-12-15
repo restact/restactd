@@ -1,6 +1,7 @@
-//! A verb's `query` prefix is empty or ends in `/`, as the object-listing prefix; any other prefix
-//! answers a page with no rows and no cursor and reads no store, on the engine entry an uploaded verb
-//! reaches (`ExecCtx::verb_query`) and on the native entry. Each cell loops [`backends`] and first
+//! A verb's `query` prefix is empty or ends in `/` and can begin an object path, as the object-listing
+//! prefix. Any other prefix fails the call as `invalid-input` with the listing's own text, which never
+//! carries the prefix value, and reads no store. This holds on the engine entry an uploaded verb reaches
+//! (`ExecCtx::verb_query`) and on the native entry. Each cell loops [`backends`] and first
 //! runs a control on the same store (the grammatical prefix finds the seeded rows and does read it),
 //! so a rename or a seeding change breaks it loudly instead of passing on an empty store.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -41,13 +42,28 @@ fn seed(store: &Arc<dyn Store>, root: &str) {
     store.put_attrs_batch(&rows).expect("seed");
 }
 
-/// Prefixes outside the grammar. The first two are well-formed paths without the trailing `/`; they
-/// match seeded rows as a raw string prefix, so a host that does not apply the grammar returns rows.
-/// The rest end in `/` but cannot begin any object path.
-fn outside(root: &str) -> Vec<(&'static str, String)> {
+/// Non-empty prefixes without the trailing `/`. They match seeded rows as a raw string prefix, so a host
+/// that does not refuse them returns rows.
+fn no_slash(root: &str) -> Vec<(&'static str, String)> {
     vec![
         ("no trailing slash", root.to_string()),
         ("object path without a trailing slash", format!("{root}/a")),
+    ]
+}
+
+/// A refusal's text is the listing's rule text and never echoes the (attacker-chosen) prefix.
+fn is_rule_text(msg: &str, prefix: &str) -> bool {
+    msg.contains("prefix") && (msg.contains("'/'") || msg.contains("cannot begin any object path")) && !msg.contains(prefix)
+}
+
+/// Every prefix the listing refuses.
+fn outside(root: &str) -> Vec<(&'static str, String)> {
+    no_slash(root).into_iter().chain(slash_but_unaddressable(root)).collect()
+}
+
+/// Prefixes that end in `/` but cannot begin any object path.
+fn slash_but_unaddressable(root: &str) -> Vec<(&'static str, String)> {
+    vec![
         ("leading slash", format!("/{root}/")),
         ("empty segment", format!("{root}//")),
         ("dot segment", format!("{root}/./")),
@@ -57,10 +73,10 @@ fn outside(root: &str) -> Vec<(&'static str, String)> {
     ]
 }
 
-/// The engine entry an uploaded verb's `object.query` reaches: no rows, no cursor, for every
-/// ungrammatical prefix, on every store.
+/// The engine entry an uploaded verb's `object.query` reaches: every prefix the listing refuses is
+/// refused, for every limit, on every store.
 #[test]
-fn query_prefix_grammar_verb_entry_returns_an_empty_page() {
+fn query_prefix_grammar_verb_entry_refuses_every_prefix_the_listing_refuses() {
     for b in backends() {
         let root = format!("qp{}", tag());
         seed(&b.store, &root);
@@ -78,22 +94,21 @@ fn query_prefix_grammar_verb_entry_returns_an_empty_page() {
 
         for (what, prefix) in outside(&root) {
             for limit in [0u32, 1, 50] {
-                let (rows, cur) = exec
+                let err = exec
                     .ctx()
                     .verb_query(&prefix, None, false, None, limit, None, &alice(), None)
-                    .unwrap_or_else(|e| panic!("[{}] {what}: the page must be empty, not an error: {e:?}", b.name));
-                let got: Vec<&str> = rows.iter().map(|r| r.path.as_str()).collect();
+                    .err()
+                    .unwrap_or_else(|| panic!("[{}] {what} (limit {limit}): must be refused, not paged", b.name));
                 assert!(
-                    got.is_empty(),
-                    "[{}] {what} (limit {limit}): no rows for a prefix outside the grammar, got {got:?}",
-                    b.name
-                );
-                assert!(
-                    cur.is_none(),
-                    "[{}] {what} (limit {limit}): no cursor for a prefix outside the grammar",
+                    is_rule_text(&err.to_string(), &prefix),
+                    "[{}] {what} (limit {limit}): the refusal is the listing's rule text without the value, got: {err}",
                     b.name
                 );
             }
+        }
+        // The listing refuses the same set with the same text.
+        for (what, prefix) in outside(&root) {
+            assert!(crate::object_list::prefix_refusal(&prefix).is_some(), "[{}] {what}: the listing refuses it too", b.name);
         }
     }
 }
@@ -110,15 +125,12 @@ fn query_prefix_grammar_holds_with_order_and_predicate() {
             .verb_query(&format!("{root}/"), Some("v"), true, Some(("v", "x")), 50, None, &alice(), None)
             .expect("control");
         assert_eq!(ctrl.0.len(), 3, "[{}] control", b.name);
-        let (rows, cur) =
-            exec.ctx().verb_query(&root, Some("v"), true, Some(("v", "x")), 50, None, &alice(), None).expect("page");
-        assert!(
-            rows.is_empty() && cur.is_none(),
-            "[{}] order + predicate over '{root}': {} rows, cursor {}",
-            b.name,
-            rows.len(),
-            cur.is_some()
-        );
+        let err = exec
+            .ctx()
+            .verb_query(&root, Some("v"), true, Some(("v", "x")), 50, None, &alice(), None)
+            .err()
+            .unwrap_or_else(|| panic!("[{}] order + predicate over '{root}' must be refused", b.name));
+        assert!(is_rule_text(&err.to_string(), &root), "[{}] the refusal is the rule text: {err}", b.name);
     }
 }
 
@@ -194,10 +206,10 @@ fn query_handler() -> NativeHandler {
     })
 }
 
-/// The native entry (`NativeCtx::query`) applies the same grammar and reads nothing for a prefix
-/// outside it.
+/// The native entry (`NativeCtx::query`) applies the same grammar: `invalid-input` for a prefix without
+/// the trailing `/` or that names no object path, and no read for either.
 #[test]
-fn query_prefix_grammar_native_entry_returns_an_empty_page_and_reads_nothing() {
+fn query_prefix_grammar_native_entry_refuses_every_prefix_the_listing_refuses_and_reads_nothing() {
     for b in backends() {
         let root = format!("qp{}", tag());
         seed(&b.store, &root);
@@ -229,7 +241,11 @@ fn query_prefix_grammar_native_entry_returns_an_empty_page_and_reads_nothing() {
 
         let (q1, g1) = (fault.query_calls(), fault.get_attrs_log().len());
         for (what, prefix) in outside(&root) {
-            assert_eq!(run(&prefix), "OK::false", "[{}] native {what}: an empty page, no cursor", b.name);
+            let got = run(&prefix);
+            let msg = got.strip_prefix("ERR:invalid-input:").unwrap_or_else(|| {
+                panic!("[{}] native {what}: wanted invalid-input, got {got}", b.name)
+            });
+            assert!(is_rule_text(msg, &prefix), "[{}] native {what}: rule text without the value, got {got}", b.name);
             assert_eq!(fault.query_calls(), q1, "[{}] native {what}: a store query ran", b.name);
             // The invocation itself reads its bound object; any other record read is the query's.
             let bound = format!("{root}/a");

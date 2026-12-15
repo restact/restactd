@@ -49,7 +49,7 @@ impl EqFilter {
 
 /// Why `prefix` is outside the listing grammar, or `None` when it is empty or ends in '/' and could
 /// begin some addressable object path. The text never carries the value (attacker-controlled).
-/// `GET /v1` refuses with it and a verb's `query` answers an empty page, so the two planes agree.
+/// `GET /v1` and a verb's `query` both refuse with it, so the two planes agree.
 pub(crate) fn prefix_refusal(prefix: &str) -> Option<&'static str> {
     if prefix.is_empty() {
         return None;
@@ -125,6 +125,9 @@ pub(crate) fn list_objects_op(
     let predicate = eq.as_ref().map(|f| (f.key.as_str(), f.value.as_str()));
     let (rows, next) = match state.exec.query_objects(prefix, None, false, predicate, limit, token, principal) {
         Ok(r) => r,
+        Err(crate::PageTokenError::PrefixRefused(why)) => {
+            return problem(StatusCode::BAD_REQUEST, "invalid-input", why.into(), "");
+        }
         Err(crate::PageTokenError::Refused) => {
             return problem(
                 StatusCode::BAD_REQUEST,

@@ -154,10 +154,15 @@ async fn nul_937_native_query_with_u0000_answers_an_empty_page_on_every_store() 
             ("predicate key", format!("q {pre} - asc co\0lor red")),
             ("predicate value", format!("q {pre} - asc color re\0d")),
             ("order-by and predicate value", format!("q {pre} ra\0nk asc color re\0d")),
-            ("prefix", format!("q {root}\0/ - asc - -")),
         ] {
             assert_eq!(run(line), empty, "[{n}] native query {what}: an empty page, as Mem and Fs answer");
         }
+        // A prefix with U+0000 is outside the listing grammar: refused with the rule text on every store.
+        let refused = run(format!("q {root}\0/ - asc - -"));
+        assert!(
+            refused.starts_with("ERR:invalid-input:prefix cannot begin any object path"),
+            "[{n}] native query prefix: refused as invalid-input, got {refused}"
+        );
         // An order-by key no object holds only orders (it does not filter): Mem and Fs answer the
         // same page as for any other absent key, and so must PostgreSQL.
         let absent = run(format!("q {pre} rankx asc - -"));

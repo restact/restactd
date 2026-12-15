@@ -59,7 +59,7 @@ Anonymous writes are `401` once auth is configured.
 
 - **PUT merges, values are typed.** `{"count": 3}` stores and returns a number
   (I-JSON: finite, whole numbers within ±(2^53−1)); `"3"` stays a string.
-- **A `null` member removes a property; `""` does not.** U+0000 is `400` in a path (`%00`), `?prefix=` or a written value; in `filter=` or a verb query it matches nothing (an empty page).
+- **A `null` member removes a property; `""` does not.** U+0000 is `400` in a path (`%00`), `?prefix=` or a written value; in `filter=` it matches nothing (an empty page), and a verb query refuses it with `invalid-input`.
 - **First-writer-owns.** Whoever writes an object first becomes `$owner`;
   create your objects under your own identity before deploying verbs onto them
   (mandatory under `objectBinding: strict`).

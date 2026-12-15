@@ -206,6 +206,7 @@ pub(crate) fn configure_host() -> HostBuilder {
                         RouteError::new(503, e.to_string())
                     }
                     crate::PageTokenError::ScanBound => RouteError::new(501, e.to_string()),
+                    crate::PageTokenError::PrefixRefused(why) => RouteError::new(400, why),
                     _ => RouteError::new(500, e.to_string()),
                 })?;
             let body = serde_json::json!({

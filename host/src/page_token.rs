@@ -80,6 +80,9 @@ pub enum PageTokenError {
     /// The invocation's wall-clock limit passed while the query ran. Only a verb-tier call carries a
     /// deadline; the host maps this to `timeout`.
     DeadlinePassed,
+    /// A query prefix outside the listing grammar (see `object_list::prefix_refusal`). Carries the
+    /// rule text, never the (attacker-chosen) prefix; the host maps it to `invalid-input`.
+    PrefixRefused(&'static str),
 }
 
 impl std::fmt::Display for PageTokenError {
@@ -94,6 +97,7 @@ impl std::fmt::Display for PageTokenError {
                 f.write_str("the query examines more objects than one call may; narrow the prefix, or order by path")
             }
             PageTokenError::DeadlinePassed => f.write_str("the invocation's wall-clock limit passed during the query"),
+            PageTokenError::PrefixRefused(why) => f.write_str(why),
         }
     }
 }

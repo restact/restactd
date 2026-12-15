@@ -4458,10 +4458,11 @@ impl rest_act::plugin::object::Host for HostState {
         if !self.effective.data {
             return Ok(empty_query_page());
         }
-        // A prefix outside the listing grammar is an empty page whatever the cursor holds, so it is judged
-        // before the cursor is looked at.
-        if crate::object_list::prefix_refusal(&prefix).is_some() {
-            return Ok(empty_query_page());
+        // A prefix the listing refuses fails the call whatever the cursor holds, so it is judged before the
+        // cursor is looked at. It follows the grant check: a verb without the grant gets an empty page for every
+        // argument.
+        if let Some(why) = crate::object_list::prefix_refusal(&prefix) {
+            return Err(wasmtime::Error::new(PageTokenError::PrefixRefused(why)));
         }
         // ADR-0071 A2/A5: the cursor is a SEALED token carried in `order-value`; `path` is
         // always empty on the wire. A cursor with a path, or one this host did not issue for
@@ -5198,6 +5199,9 @@ fn classify_trap_inner(oom: bool, mut err: wasmtime::Error) -> InvokeError {
                 InvokeError::Refused { code: "unsupported-feature".into(), detail: e.to_string() }
             }
             PageTokenError::DeadlinePassed => InvokeError::Timeout,
+            PageTokenError::PrefixRefused(why) => {
+                InvokeError::Refused { code: "invalid-input".into(), detail: (*why).into() }
+            }
             _ => InvokeError::Trap(e.to_string()),
         };
     }
@@ -7822,6 +7826,13 @@ mod page_token_trap_tests {
         match classify_trap_inner(false, wasmtime::Error::new(crate::PageTokenError::ScanBound)) {
             InvokeError::Refused { code, .. } => assert_eq!(code, "unsupported-feature"),
             other => panic!("expected Refused {{ unsupported-feature }}, got {other:?}"),
+        }
+        match classify_trap_inner(false, wasmtime::Error::new(crate::PageTokenError::PrefixRefused("rule text"))) {
+            InvokeError::Refused { code, detail } => {
+                assert_eq!(code, "invalid-input");
+                assert_eq!(detail, "rule text");
+            }
+            other => panic!("expected Refused {{ invalid-input }}, got {other:?}"),
         }
         let got = classify_trap_inner(false, wasmtime::Error::new(crate::PageTokenError::SealFailed));
         assert!(
