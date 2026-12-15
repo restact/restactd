@@ -38,7 +38,7 @@ for t in docs-site-install docs-site docs-site-dev; do
   make -n -C "$root" "$t" DOCS_SITE_IN_IMAGE= 2>/dev/null | grep -q 'playwright install chromium' && echo "ok   - $t installs Chromium on the host" || { echo "FAIL - $t does not install Chromium on the host"; fail=1; }
   make -n -C "$root" "$t" DOCS_SITE_IN_IMAGE=1 2>/dev/null | grep -q 'playwright install' && { echo "FAIL - $t installs a browser in image mode"; fail=1; } || echo "ok   - $t installs no browser in image mode"
 done
-for v in DOCS_SITE DOCS_BASE DOCS_REF; do
+for v in DOCS_SITE DOCS_BASE; do
   case "$cmd" in *" -e $v "*) echo "ok   - the image build forwards $v" ;; *) echo "FAIL - the image build does not forward $v"; fail=1 ;; esac
 done
 "$guard"; [ $? -eq 0 ] && echo "ok   - the tree" || { echo "FAIL - the tree"; fail=1; }

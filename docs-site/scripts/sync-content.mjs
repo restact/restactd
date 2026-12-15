@@ -198,8 +198,9 @@ const SCHEME = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 // git ref so a value from the environment can never alter the URL it is put into.
 export function checkRef(ref) {
   if (ref === undefined || ref === null || ref === '') return REPO_BRANCH;
-  if (typeof ref !== 'string' || !/^[A-Za-z0-9._/-]+$/.test(ref) || ref.includes('..') || ref.startsWith('-')) {
-    throw new Error(`implausible ref ${JSON.stringify(ref)}: want a tag or branch name (letters, digits, . _ / -)`);
+  // Each "/"-separated segment starts with a letter, digit or _, so no empty, ".", ".." or option-like segment gets in.
+  if (typeof ref !== 'string' || !ref.split('/').every((seg) => /^[A-Za-z0-9_][A-Za-z0-9._-]*$/.test(seg)) || ref.includes('..')) {
+    throw new Error(`implausible ref ${JSON.stringify(ref)}: want a tag or branch name (letters, digits, . _ - and / between non-empty parts)`);
   }
   return ref;
 }

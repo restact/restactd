@@ -11,7 +11,7 @@ export const SITE_DESCRIPTION =
   'Documentation for restactd, the reference host for REST:ACT: run sandboxed WebAssembly verbs over plain HTTP, with budgets, capabilities and run-as-caller identity.';
 
 export const REPO_URL = 'https://github.com/restact/restactd';
-/* The branch every source link (blob, tree, edit) points at. */
+/* The default ref for source links (blob, tree; the docs build can name a release tag instead), and the branch every edit link points at. */
 export const REPO_BRANCH = 'main';
 export const SPEC_URL = 'https://github.com/restact/restact';
 /* The project site; the header's REST:ACT wordmark and its "restact.org" link go to it. */

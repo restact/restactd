@@ -422,13 +422,13 @@ test('rewriteLinks: a release ref replaces main in blob and tree links; unset or
   assert.equal(guide('[s](../../sdk/js/restact.d.ts)', { ref: undefined }), `[s](${REPO}/blob/main/sdk/js/restact.d.ts)`);
 });
 
-const BAD_REFS = ['v1 2', 'v1\t2', 'a..b', '../x', '-v1', 'v1;rm', 'v1?x', 'v1#x', 'v1@{0}', 'v\xe9'];
+const BAD_REFS = ['v1 2', 'v1\t2', 'a..b', '../x', '-v1', 'v1;rm', 'v1?x', 'v1#x', 'v1@{0}', 'v\xe9', 'v1/', '/v1', 'a//b', '.', './x', 'a/./b', 'a/-b'];
 
 test('rewriteLinks: a ref that is not a plausible tag or branch name is refused, not put in a URL', () => {
   for (const ref of BAD_REFS) {
     assert.throws(() => guide('[s](../../sdk/js/restact.d.ts)', { ref }), /ref/i, JSON.stringify(ref));
   }
-  for (const ref of ['v1.2.3', 'v1.2.3-rc.1', 'release/v1', 'main', 'a_b']) {
+  for (const ref of ['v1.2.3', 'v1.2.3-rc.1', 'v0.1.0-rc.1', 'release/v1', 'refs/tags/v1', 'main', 'a_b']) {
     assert.doesNotThrow(() => guide('[s](../../sdk/js/restact.d.ts)', { ref }), ref);
   }
 });

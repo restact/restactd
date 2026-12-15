@@ -112,7 +112,8 @@ PY
       for r in js_runner.wasm py_runner.wasm SHA256SUMS; do has "share/restactd/runners/$r" && ok "$p: runners/$r" || bad "$p: runners/$r missing"; done ;;
     restact)
       has "bin/$p" && ok "$p: bin/$p" || bad "$p: bin/$p missing"
-      grep -q '/share/restactd/' <<<"$NAMES" && bad "$p: has a share/restactd tree" || ok "$p: nothing under share/restactd/" ;;
+      sh_files="$(printf '%s\n' "$L" | awk -v n="$name/share/" '$8=="f" && index($1, n)==1 {print substr($1, length(n) + 1)}' | tr '\n' ' ')"
+      [ "$sh_files" = "restact/types/js/restact.d.ts restact/types/python/__builtins__.pyi restact/types/python/restact.pyi " ] && ok "$p: the only files under share/ are the three stubs under share/restact/types/" || bad "$p: files under share/ are not exactly the three stubs: $sh_files" ;;
     restact-conformance)
       has bin/restact-conformance && ok "$p: bin/restact-conformance" || bad "$p: binary missing"
       for f in demo.wasm word_count.wasm netizen.wasm http_probe.wasm obj_probe_wscope_sdk.wasm obj_probe_sdk.wasm bytes_sdk.wasm counter.js; do has "share/restact-conformance/fixtures/$f" && ok "$p: fixtures/$f" || bad "$p: fixtures/$f missing"; done

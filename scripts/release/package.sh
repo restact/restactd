@@ -104,13 +104,13 @@ if product != "restactd-runners":
         if f.startswith("LICENSE") and os.path.isfile(os.path.join(docs, f)):
             files[f] = (os.path.join(docs, f), 0o644)
 files["LICENSE"] = (need(os.path.join(docs, "LICENSE"), "doc LICENSE"), 0o644)
+nname = "restactd-runners.txt" if product == "restactd-runners" else f"{product}-{target}.txt"
+files["THIRD-PARTY-LICENSES.txt"] = (need(os.path.join(notices, nname), "THIRD-PARTY-LICENSES source (--notices) " + nname), 0o644)
 TYPES = {"restactd": "share/restactd/types", "restactd-full": "share/restactd/types", "restact": "share/restact/types"}
 if product in TYPES:
     for src, dst in (("sdk/js/restact.d.ts", "js/restact.d.ts"), ("sdk/python/restact.pyi", "python/restact.pyi"),
                      ("sdk/python/__builtins__.pyi", "python/__builtins__.pyi")):
         files[TYPES[product] + "/" + dst] = (need(os.path.join(docs, src), "editor type stub " + src), 0o644)
-nname = "restactd-runners.txt" if product == "restactd-runners" else f"{product}-{target}.txt"
-files["THIRD-PARTY-LICENSES.txt"] = (need(os.path.join(notices, nname), "THIRD-PARTY-LICENSES source (--notices) " + nname), 0o644)
 dirs = {name}
 for rel in files:
     parts = rel.split("/")[:-1]
