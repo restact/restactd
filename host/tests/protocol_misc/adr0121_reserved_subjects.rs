@@ -113,7 +113,14 @@ impl Host {
     }
 
     /// `(status, body)` of a request with an optional bearer and extra headers.
-    fn req(&self, method: &str, path: &str, bearer: Option<&str>, hs: &[(&str, &str)], body: Option<&str>) -> (u16, String) {
+    fn req(
+        &self,
+        method: &str,
+        path: &str,
+        bearer: Option<&str>,
+        hs: &[(&str, &str)],
+        body: Option<&str>,
+    ) -> (u16, String) {
         let mut r = ureq::http::Request::builder().method(method).uri(format!("{}{path}", self.base));
         if let Some(b) = bearer {
             r = r.header("Authorization", format!("Bearer {b}"));
@@ -219,7 +226,12 @@ fn rxs_trusted_header_external_rules_and_hs256_exemption() {
         assert_header_served(&h, "Agentx", &format!("[{m}] near-miss"));
 
         // HS256 may use the reserved namespace and the shapes the external rules refuse.
-        for (sub, name) in [("agent:ws:slug", "agent"), ("repo:o/r:x", "colon"), ("alice smith", "space"), ("agent\u{FF1A}x", "fullwidth")] {
+        for (sub, name) in [
+            ("agent:ws:slug", "agent"),
+            ("repo:o/r:x", "colon"),
+            ("alice smith", "space"),
+            ("agent\u{FF1A}x", "fullwidth"),
+        ] {
             let tok = mint_hs256(sub);
             let (s, b) = h.put(&format!("/v1/rxs/hs-{name}"), Some(&tok), &[]);
             assert_eq!(s, 201, "[{m}] HS256 {sub:?} must be served: {b}");
@@ -308,9 +320,11 @@ fn rxs_defaults_refuse_colon_and_whitespace_but_reserve_no_prefix() {
 fn rxs_mcp_facet_refuses_a_reserved_header_subject() {
     for iso in modes() {
         let m = label(iso);
-        let h = Host::start(iso, &trusted_env(&[("RESTACT_RESERVED_SUBJECT_PREFIXES", "agent:"), ("RESTACT_MCP", "1")]));
+        let h =
+            Host::start(iso, &trusted_env(&[("RESTACT_RESERVED_SUBJECT_PREFIXES", "agent:"), ("RESTACT_MCP", "1")]));
         let call = |who: &str| {
-            let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_verbs","arguments":{}}}"#;
+            let body =
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_verbs","arguments":{}}}"#;
             let r = http()
                 .post(&format!("{}/mcp", h.base))
                 .header("Content-Type", "application/json")
@@ -346,7 +360,10 @@ fn rxs_logs_name_the_rule_class_and_never_the_subject() {
     // The refusal lines are what the assertions read: wait for all three, then stop the host so the
     // negative check below runs on the whole log.
     let end = Instant::now() + Duration::from_secs(30);
-    while ["reserved-prefix", "colon", "whitespace"].iter().any(|c| !h.stderr().lines().any(|l| l.contains("refused") && l.contains(c))) {
+    while ["reserved-prefix", "colon", "whitespace"]
+        .iter()
+        .any(|c| !h.stderr().lines().any(|l| l.contains("refused") && l.contains(c)))
+    {
         assert!(Instant::now() < end, "the refusal lines never reached stderr:\n{}", h.stderr());
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -395,22 +412,35 @@ fn assert_boot_refused(env: &[(&str, &str)], needle: &str) {
     drained::finish(&mut out_reader, &out, "stdout");
     drained::finish(&mut err_reader, &err, "stderr");
     let (e, o) = (text(&err), text(&out));
-    let st = status.unwrap_or_else(|| panic!("{env:?}: the host booted instead of refusing; stdout:\n{o}\nstderr:\n{e}"));
+    let st =
+        status.unwrap_or_else(|| panic!("{env:?}: the host booted instead of refusing; stdout:\n{o}\nstderr:\n{e}"));
     assert!(!st.success(), "{env:?}: exit status {st}; stderr:\n{e}");
-    assert!(e.lines().any(|l| l.contains("fatal:") && l.contains(needle)), "{env:?}: want a `fatal:` line naming {needle:?}; stderr:\n{e}");
+    assert!(
+        e.lines().any(|l| l.contains("fatal:") && l.contains(needle)),
+        "{env:?}: want a `fatal:` line naming {needle:?}; stderr:\n{e}"
+    );
 }
 
 fn rxs_bad_reservation_config_is_a_boot_error() {
     assert_boot_refused(&[("RESTACT_JWT_SECRET", SECRET), ("RESTACT_RESERVED_SUBJECT_PREFIXES", "agent :")], "agent :");
-    assert_boot_refused(&[("RESTACT_JWT_SECRET", SECRET), ("RESTACT_RESERVED_SUBJECT_PREFIXES", "ok:,ag\u{1}ent:")], "RESTACT_RESERVED_SUBJECT_PREFIXES");
+    assert_boot_refused(
+        &[("RESTACT_JWT_SECRET", SECRET), ("RESTACT_RESERVED_SUBJECT_PREFIXES", "ok:,ag\u{1}ent:")],
+        "RESTACT_RESERVED_SUBJECT_PREFIXES",
+    );
     assert_boot_refused(&[("RESTACT_JWT_SECRET", SECRET), ("RESTACT_EXTERNAL_SUBJECT_ALLOW", "colons")], "colons");
-    assert_boot_refused(&[("RESTACT_JWT_SECRET", SECRET), ("RESTACT_EXTERNAL_SUBJECT_ALLOW", "colon,control")], "control");
+    assert_boot_refused(
+        &[("RESTACT_JWT_SECRET", SECRET), ("RESTACT_EXTERNAL_SUBJECT_ALLOW", "colon,control")],
+        "control",
+    );
     assert_boot_refused(&[("RESTACT_JWT_SECRET", SECRET), ("RESTACT_EXTERNAL_SUBJECT_ALLOW", "*")], "*");
 }
 
 /// Blank values add nothing and are not errors.
 fn rxs_blank_reservation_config_boots() {
-    let h = Host::start(false, &trusted_env(&[("RESTACT_RESERVED_SUBJECT_PREFIXES", " , "), ("RESTACT_EXTERNAL_SUBJECT_ALLOW", "")]));
+    let h = Host::start(
+        false,
+        &trusted_env(&[("RESTACT_RESERVED_SUBJECT_PREFIXES", " , "), ("RESTACT_EXTERNAL_SUBJECT_ALLOW", "")]),
+    );
     assert_header_served(&h, "alice", "blank config");
     assert_header_refused(&h, "agent:ws:slug", "blank config colon");
 }
@@ -504,14 +534,20 @@ fn rxs_oidc_external_rules() {
         assert_eq!(s, 201, "[{m}] HS256 agent: beside OIDC must be served: {b}");
         drop(h);
 
-        let h = Host::start(iso, &oidc_env(&j, &[pre, ("RESTACT_EXTERNAL_SUBJECT_ALLOW", "colon"), ("RESTACT_JWT_SECRET", SECRET)]));
+        let h = Host::start(
+            iso,
+            &oidc_env(&j, &[pre, ("RESTACT_EXTERNAL_SUBJECT_ALLOW", "colon"), ("RESTACT_JWT_SECRET", SECRET)]),
+        );
         serve(&h, "repo:o/r:ref:main", "colon allowed");
         refuse(&h, "agent:ws:slug", "prefix survives colon allow");
         refuse(&h, "alice smith", "whitespace survives colon allow");
         refuse(&h, "al\u{200B}ice", "format survives allow");
         drop(h);
 
-        let h = Host::start(iso, &oidc_env(&j, &[("RESTACT_EXTERNAL_SUBJECT_ALLOW", "colon,whitespace"), ("RESTACT_JWT_SECRET", SECRET)]));
+        let h = Host::start(
+            iso,
+            &oidc_env(&j, &[("RESTACT_EXTERNAL_SUBJECT_ALLOW", "colon,whitespace"), ("RESTACT_JWT_SECRET", SECRET)]),
+        );
         serve(&h, "alice smith", "whitespace allowed");
         refuse(&h, "al\u{200B}ice", "format never relaxed");
         refuse(&h, "al\u{0}ice", "control never relaxed");
@@ -538,9 +574,5 @@ fn adr0121_reserved_subjects_batch_02() {
 
 #[test]
 fn adr0121_reserved_subjects_batch_03() {
-    batch!(
-        rxs_bad_reservation_config_is_a_boot_error,
-        rxs_blank_reservation_config_boots,
-        rxs_oidc_external_rules,
-    );
+    batch!(rxs_bad_reservation_config_is_a_boot_error, rxs_blank_reservation_config_boots, rxs_oidc_external_rules,);
 }

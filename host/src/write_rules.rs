@@ -21,7 +21,12 @@ pub(crate) struct Refusal {
 
 impl Refusal {
     fn invalid(detail: impl Into<String>, instance: &str) -> Self {
-        Refusal { status: StatusCode::BAD_REQUEST, code: "invalid-input", detail: detail.into(), instance: instance.to_string() }
+        Refusal {
+            status: StatusCode::BAD_REQUEST,
+            code: "invalid-input",
+            detail: detail.into(),
+            instance: instance.to_string(),
+        }
     }
 
     pub(crate) fn into_response(self) -> Response {
@@ -97,9 +102,7 @@ pub(crate) fn parse_kind(s: Option<&str>) -> VerbKind {
 pub(crate) fn non_canonical_object_path(route: &str) -> bool {
     let (object_path, _verb) = crate::wasm_exec::split_route(route);
     !object_path.is_empty()
-        && object_path
-            .split('/')
-            .any(|s| s.is_empty() || s == "." || s == ".." || s.starts_with('@'))
+        && object_path.split('/').any(|s| s.is_empty() || s == "." || s == ".." || s.starts_with('@'))
 }
 
 pub(crate) fn check_canonical_route(route: &str) -> Result<(), Refusal> {
@@ -136,7 +139,8 @@ pub(crate) fn canonical_call_entry(e: &str) -> String {
 fn has_uri_scheme(s: &str) -> bool {
     let Some((scheme, _)) = s.split_once("://") else { return false };
     let mut chars = scheme.chars();
-    chars.next().is_some_and(|c| c.is_ascii_alphabetic()) && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
 /// Bound the declared `produces` value; never truncates.
@@ -170,7 +174,12 @@ pub(crate) fn check_produces_media(produces: &str, verb: &str) -> Result<(), Ref
 
 /// Only a function may answer with the presentation media type, by `produces` or any `http_produces` entry
 /// (restact#279). Shared by the deploy handler and the seed plan, which deploy without it.
-pub(crate) fn check_presentation_kind(kind: VerbKind, produces: Option<&str>, http_produces: &[String], verb: &str) -> Result<(), Refusal> {
+pub(crate) fn check_presentation_kind(
+    kind: VerbKind,
+    produces: Option<&str>,
+    http_produces: &[String],
+    verb: &str,
+) -> Result<(), Refusal> {
     if kind != VerbKind::Action {
         return Ok(());
     }
@@ -183,7 +192,10 @@ pub(crate) fn check_presentation_kind(kind: VerbKind, produces: Option<&str>, ht
         return Ok(());
     };
     Err(Refusal::invalid(
-        format!("{param} names {}, which only a function may answer with (kind=function)", crate::discovery::PRESENTATION_MEDIA_TYPE),
+        format!(
+            "{param} names {}, which only a function may answer with (kind=function)",
+            crate::discovery::PRESENTATION_MEDIA_TYPE
+        ),
         verb,
     ))
 }
@@ -213,7 +225,10 @@ pub(crate) fn parse_exec(exec: Option<&str>, verb: &str) -> Result<Option<Subjec
 /// (ADR-0031), `$owner` a restatement (ADR-0111 D1, decided in `check_object_write`), every other `$`/`@` name refused
 /// (ADR-0023), a top-level `null` a removal, every value normalised (ADR-0136 D6). A removal needs the authority that
 /// sets the member, and the authority to set `$policy` is the object's write policy, both enforced in `object_put`.
-pub(crate) fn check_members(obj: &serde_json::Map<String, serde_json::Value>, object_path: &str) -> Result<Members, Refusal> {
+pub(crate) fn check_members(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    object_path: &str,
+) -> Result<Members, Refusal> {
     let mut incoming = BTreeMap::new();
     let mut removals = BTreeSet::new();
     for (k, v) in obj {
@@ -295,7 +310,9 @@ pub(crate) fn check_route_len(max: usize, route: &str) -> Result<(), Refusal> {
     // never addressed again. Counted as the route bound is: the longer of the request spelling and the
     // stored `{id}` form.
     let stored = crate::registry::canonical_route(route);
-    if crate::wasm_exec::split_route(route).0.len().max(crate::wasm_exec::split_route(&stored).0.len()) > MAX_OBJECT_PATH_BYTES {
+    if crate::wasm_exec::split_route(route).0.len().max(crate::wasm_exec::split_route(&stored).0.len())
+        > MAX_OBJECT_PATH_BYTES
+    {
         return Err(Refusal::invalid(path_cap_detail(), ""));
     }
     let n = route_len(route);
@@ -320,7 +337,9 @@ impl WriteRules {
     /// offline, so a script verb keeps the `llm` grant it asks for; the audit tolerates a narrower stored one.
     pub(crate) fn from_env(binding: ObjectBinding) -> Result<Self, String> {
         Ok(WriteRules {
-            max_route_bytes: crate::management::parse_max_route_bytes(std::env::var_os("RESTACT_MAX_ROUTE_BYTES").as_deref())?,
+            max_route_bytes: crate::management::parse_max_route_bytes(
+                std::env::var_os("RESTACT_MAX_ROUTE_BYTES").as_deref(),
+            )?,
             ceiling: verb_limit_ceiling(),
             llm_connector: true,
             secrets_mount: crate::secrets::secrets_mount_pattern_from_env(),
@@ -422,7 +441,13 @@ impl WriteRules {
     /// M1.1: each uploader-requested limit is clamped to the server ceiling, so a malicious upload cannot
     /// self-grant unbounded fuel, memory or wall time. `mem_mb` is attacker-controlled: an overflowing byte
     /// count is refused rather than wrapped (M1.2).
-    pub(crate) fn limits(&self, fuel: Option<u64>, mem_mb: Option<usize>, wall_ms: Option<u64>, verb: &str) -> Result<Limits, Refusal> {
+    pub(crate) fn limits(
+        &self,
+        fuel: Option<u64>,
+        mem_mb: Option<usize>,
+        wall_ms: Option<u64>,
+        verb: &str,
+    ) -> Result<Limits, Refusal> {
         let d = Limits::default();
         let memory_bytes = match mem_mb {
             Some(m) => match m.checked_mul(1024 * 1024) {
@@ -431,7 +456,8 @@ impl WriteRules {
             },
             None => d.memory_bytes,
         };
-        Ok(Limits { fuel: fuel.unwrap_or(d.fuel), memory_bytes, wall_clock_ms: wall_ms.unwrap_or(d.wall_clock_ms) }.clamped_to(&self.ceiling))
+        Ok(Limits { fuel: fuel.unwrap_or(d.fuel), memory_bytes, wall_clock_ms: wall_ms.unwrap_or(d.wall_clock_ms) }
+            .clamped_to(&self.ceiling))
     }
 
     /// Each grant parameter is exactly `allow` or `deny`: a typo must not grant a capability the deployer meant to
@@ -456,7 +482,8 @@ impl WriteRules {
             compose: compose != Some("deny"),
             data: object != Some("deny"),
             event: event != Some("deny"),
-            llm: llm != Some("deny") && (lang.unwrap_or("application/wasm") == "application/wasm" || self.llm_connector),
+            llm: llm != Some("deny")
+                && (lang.unwrap_or("application/wasm") == "application/wasm" || self.llm_connector),
         })
     }
 }
@@ -468,7 +495,9 @@ mod tests {
     /// A pattern written in the alias spelling, `*/:x`, is the pattern `*:x`; the concrete rows are guards.
     #[test]
     fn call_entries_join_the_verb_alias() {
-        for (raw, want) in [("a/:x", "a:x"), ("/a/b/:x", "a/b:x"), ("*/:x", "*:x"), ("*:x", "*:x"), ("a:x", "a:x"), ("x", "x")] {
+        for (raw, want) in
+            [("a/:x", "a:x"), ("/a/b/:x", "a/b:x"), ("*/:x", "*:x"), ("*:x", "*:x"), ("a:x", "a:x"), ("x", "x")]
+        {
             assert_eq!(canonical_call_entry(raw), want, "{raw:?}");
         }
     }

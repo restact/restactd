@@ -134,7 +134,10 @@ pub(crate) fn check_header_field(name: &str, value: &str) -> Result<(), Refusal>
         return refuse(format!("response header field {} is not one a verb may set", printable(name)));
     }
     if !value.bytes().all(|b| b == b'\t' || (0x20..=0x7e).contains(&b)) {
-        return refuse(format!("the value of {} holds a character other than visible ASCII, space or tab", printable(name)));
+        return refuse(format!(
+            "the value of {} holds a character other than visible ASCII, space or tab",
+            printable(name)
+        ));
     }
     Ok(())
 }
@@ -403,7 +406,9 @@ fn check_uri_text(v: &str, host: std::ops::Range<usize>) -> Result<(), Refusal> 
             }
         }
         if !(is_uri_char(b[i]) || (matches!(b[i], b'[' | b']') && host.contains(&i))) {
-            return refuse("Location holds a character that is not allowed (backslash, space, control, bracket or non-ASCII)");
+            return refuse(
+                "Location holds a character that is not allowed (backslash, space, control, bracket or non-ASCII)",
+            );
         }
         i += 1;
     }
@@ -431,7 +436,8 @@ pub(crate) fn check_location(value: &str, grant: RedirectGrant, listed_origins: 
     }
     check_uri_text(value, authority)?;
     // The placeholder origin makes the url crate's check the same one a browser applies (ADR-0161 D11).
-    let base = url::Url::parse(PLACEHOLDER_ORIGIN).map_err(|_| Refusal { detail: "Location cannot be resolved".into() })?;
+    let base =
+        url::Url::parse(PLACEHOLDER_ORIGIN).map_err(|_| Refusal { detail: "Location cannot be resolved".into() })?;
     if value.starts_with('/') {
         if value.as_bytes().get(1) == Some(&b'/') {
             return refuse("Location is a network-path reference (second character is /)");
@@ -449,7 +455,9 @@ pub(crate) fn check_location(value: &str, grant: RedirectGrant, listed_origins: 
                 }
                 // A dot segment can leave a leading `//`, which a client reads as another host.
                 if out.starts_with("//") {
-                    return refuse("Location resolves to a network-path reference (its dot segments leave a leading //)");
+                    return refuse(
+                        "Location resolves to a network-path reference (its dot segments leave a leading //)",
+                    );
                 }
                 serialized_within_limit(out)
             }

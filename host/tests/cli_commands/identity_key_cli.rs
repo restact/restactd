@@ -8,8 +8,8 @@
 //! Every refusal first runs a passing control, so a refusal is of the input and not of an unknown subcommand
 //! (which also exits 2). Run: `cargo test -p restactd --test cli_commands -- identity_key_cli::`.
 
-use crate::private_tempdir;
 use crate::bound_port;
+use crate::private_tempdir;
 
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -66,7 +66,11 @@ fn id_of(dir: &Path) -> Vec<u8> {
 fn assert_no_key(out: &Out, key: &[u8]) {
     let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
     for enc in [hex, STANDARD.encode(key), URL_SAFE_NO_PAD.encode(key)] {
-        assert!(!out.stdout.contains(&enc) && !out.stderr.contains(&enc), "the command must never print the key: {}", out.dump());
+        assert!(
+            !out.stdout.contains(&enc) && !out.stderr.contains(&enc),
+            "the command must never print the key: {}",
+            out.dump()
+        );
     }
 }
 
@@ -147,7 +151,11 @@ fn identity_key_create_exits_2_with_no_store_and_on_a_bad_flag() {
     assert_eq!(create(t.path()).code, 0, "control: a filesystem store works");
     let none = run(&["identity-key", "create"], None);
     assert_eq!(none.code, 2, "{}", none.dump());
-    assert!(none.stderr.contains("RESTACT_DATA_DIR") || none.stderr.contains("in-memory"), "names the cause: {}", none.dump());
+    assert!(
+        none.stderr.contains("RESTACT_DATA_DIR") || none.stderr.contains("in-memory"),
+        "names the cause: {}",
+        none.dump()
+    );
     let bad = run(&["identity-key", "create", "--bogus"], Some(t.path()));
     assert_eq!(bad.code, 2, "{}", bad.dump());
 }
@@ -246,14 +254,21 @@ fn identity_key_mode_real_switches_a_pairwise_store_and_a_disclosing_boot_then_r
 
     let o = mode(t.path(), "real");
     assert_eq!(o.code, 0, "{}", o.dump());
-    assert!(o.stderr.to_lowercase().contains("identifier"), "it says every identifier verbs read changes: {}", o.dump());
+    assert!(
+        o.stderr.to_lowercase().contains("identifier"),
+        "it says every identifier verbs read changes: {}",
+        o.dump()
+    );
     assert_eq!(mode_file(t.path()), "real", "the record holds the new mode");
     assert_eq!(key_of(t.path()), key, "the key is untouched");
     assert_no_key(&o, &key);
 
     try_boot(t.path(), true).expect("after `mode real`, a disclosing boot runs");
     let e = try_boot(t.path(), false).expect_err("after `mode real`, a pairwise boot refuses");
-    assert!(e.contains("RESTACT_IDENTITY_DISCLOSE_REAL") && e.contains("identity-key mode"), "naming the variable and the command: {e}");
+    assert!(
+        e.contains("RESTACT_IDENTITY_DISCLOSE_REAL") && e.contains("identity-key mode"),
+        "naming the variable and the command: {e}"
+    );
 }
 
 fn identity_key_mode_pairwise_switches_a_disclosing_store_back_and_a_pairwise_boot_then_runs() {
@@ -308,8 +323,16 @@ fn identity_key_mode_exits_2_with_no_store_and_on_a_bad_or_missing_mode() {
     assert_eq!(mode(t.path(), "real").code, 0, "control: a valid call on a filesystem store works");
     let none = run(&["identity-key", "mode", "real"], None);
     assert_eq!(none.code, 2, "{}", none.dump());
-    assert!(none.stderr.contains("RESTACT_DATA_DIR") || none.stderr.contains("in-memory"), "names the cause: {}", none.dump());
-    for args in [&["identity-key", "mode", "sideways"][..], &["identity-key", "mode"][..], &["identity-key", "mode", "real", "extra"][..]] {
+    assert!(
+        none.stderr.contains("RESTACT_DATA_DIR") || none.stderr.contains("in-memory"),
+        "names the cause: {}",
+        none.dump()
+    );
+    for args in [
+        &["identity-key", "mode", "sideways"][..],
+        &["identity-key", "mode"][..],
+        &["identity-key", "mode", "real", "extra"][..],
+    ] {
         let o = run(args, Some(t.path()));
         assert_eq!(o.code, 2, "{args:?}: {}", o.dump());
     }
@@ -343,7 +366,11 @@ fn identity_key_mode_success_line_names_the_setting_to_run_under() {
     assert!(o.stderr.contains("RESTACT_IDENTITY_DISCLOSE_REAL=1"), "real: {}", o.dump());
     let o = mode(t.path(), "pairwise");
     assert_eq!(o.code, 0, "{}", o.dump());
-    assert!(o.stderr.contains("RESTACT_IDENTITY_DISCLOSE_REAL") && o.stderr.contains("unset"), "pairwise: {}", o.dump());
+    assert!(
+        o.stderr.contains("RESTACT_IDENTITY_DISCLOSE_REAL") && o.stderr.contains("unset"),
+        "pairwise: {}",
+        o.dump()
+    );
 }
 
 #[test]

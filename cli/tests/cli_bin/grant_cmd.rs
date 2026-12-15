@@ -190,7 +190,13 @@ async fn grant_create_precondition_refusals() {
     let cases: &[(&str, Vec<&str>, &str, i32, &str)] = &[
         ("no-client-actors", vec![], "agent", 3, "delegated-client-actors"),
         ("no-delegated-tokens", vec!["delegated-client-actors"], "agent", 3, "delegated-tokens"),
-        ("invalid-context-name", vec!["delegated-client-actors", "delegated-tokens"], "../evil", 2, "invalid context name"),
+        (
+            "invalid-context-name",
+            vec!["delegated-client-actors", "delegated-tokens"],
+            "../evil",
+            2,
+            "invalid context name",
+        ),
     ];
     for (label, features, name, want_code, want_err) in cases {
         let h = grant_host(900).await;
@@ -233,7 +239,11 @@ async fn grant_create_failure_revoke_and_hostile_id_paths() {
         user_setup(&d, &h.url(), true);
         let o = restact(&d, &[], None, &["--context", "main", "grant", "create", "agent"]);
         assert_ne!(o.code, 0, "omit {field}: {}", o.all());
-        assert_eq!(h.to("DELETE", &format!("/v1/tokens/grants/{id}")).len(), 1, "omit {field}: the grant must be revoked");
+        assert_eq!(
+            h.to("DELETE", &format!("/v1/tokens/grants/{id}")).len(),
+            1,
+            "omit {field}: the grant must be revoked"
+        );
         assert!(!d.grant_file("agent").exists(), "omit {field}");
         assert!(!std::fs::read_to_string(d.config()).unwrap().contains("agent"), "omit {field}");
     }
@@ -595,10 +605,8 @@ async fn context_show_and_rm_lifecycle_and_failure_modes() {
         let creds = d.0.join("credentials.toml");
         std::fs::write(&creds, "this is [not toml").unwrap();
         std::fs::set_permissions(&creds, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let (cfg, rec) = (
-            std::fs::read_to_string(d.config()).unwrap(),
-            std::fs::read_to_string(d.grant_file("agent")).unwrap(),
-        );
+        let (cfg, rec) =
+            (std::fs::read_to_string(d.config()).unwrap(), std::fs::read_to_string(d.grant_file("agent")).unwrap());
         let o = restact(&d, &[], None, &["context", "rm", "agent"]);
         assert_ne!(o.code, 0, "ctxrmcred: {}", o.all());
         assert_eq!(std::fs::read_to_string(d.config()).unwrap(), cfg, "ctxrmcred config");

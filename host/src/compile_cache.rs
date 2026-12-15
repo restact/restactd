@@ -25,12 +25,12 @@ use sha2::{Digest, Sha256};
 use wasmtime::component::Component;
 use wasmtime::Engine;
 
-pub mod sched;
-pub mod slots;
-pub(crate) mod instance;
 pub(crate) mod bound;
 mod charge;
+pub(crate) mod instance;
 pub(crate) mod lazy;
+pub mod sched;
+pub mod slots;
 // Served to workers by the exchange's answer closure (ADR-0180).
 pub(crate) mod artifact;
 
@@ -379,8 +379,7 @@ fn read_operator_key(path: &Path) -> Result<CacheKey, String> {
     file.take(CacheKey::MAX_LEN as u64 + 1)
         .read_to_end(&mut buf)
         .map_err(|e| format!("{name} {}: {e}", path.display()))?;
-    let key = CacheKey::from_bytes(&buf)
-        .map_err(|e| format!("{name} {}: {e}", path.display()))?;
+    let key = CacheKey::from_bytes(&buf).map_err(|e| format!("{name} {}: {e}", path.display()))?;
     if md.mode() & 0o077 != 0 {
         tracing::warn!(
             target: TARGET_BOOT,
@@ -564,9 +563,9 @@ impl CacheHold {
 /// The one place a component is compiled (D1): `bytes` become a [`Component`], through the
 /// verified disk cache when `cache` is set.
 #[allow(clippy::disallowed_methods)] // the one place a component is compiled (ADR-0119 D1)
-// `RLIMIT_DATA` does not count `PROT_NONE` reservations, read-only or shared mappings, or memfd images: the
-// compile child's tripwire (ADR-0164) exits on the last two, and a wasmtime upgrade that starts making them
-// at compile time must fail there.
+                                     // `RLIMIT_DATA` does not count `PROT_NONE` reservations, read-only or shared mappings, or memfd images: the
+                                     // compile child's tripwire (ADR-0164) exits on the last two, and a wasmtime upgrade that starts making them
+                                     // at compile time must fail there.
 pub(crate) fn compile(engine: &Engine, bytes: &[u8]) -> anyhow::Result<Component> {
     Ok(Component::from_binary(engine, bytes)?)
 }
@@ -609,7 +608,12 @@ fn charge_failure(policy: &CensusPolicy, why: &str) -> CompileFailure {
 /// One warn line for a component refused for its charge, from a `deploy` or from the first-use `load`. A child's
 /// charge is its own digits-only report, since the parent never receives the artifact; a child killed after
 /// reporting is not a refusal and logs nothing.
-pub(crate) fn log_charge_refusal(origin: &'static str, ceiling: u64, sha256_hex: impl FnOnce() -> String, f: &CompileFailure) {
+pub(crate) fn log_charge_refusal(
+    origin: &'static str,
+    ceiling: u64,
+    sha256_hex: impl FnOnce() -> String,
+    f: &CompileFailure,
+) {
     if f.class != Class::Refused || f.reason != Some(crate::compile_child::Refusal::Charge) {
         return;
     }
@@ -640,10 +644,17 @@ fn compile_censused(
 ) -> Result<(Component, Census, Option<Vec<u8>>), CompileFailure> {
     policy.note_compile();
     // A deploy shows its uploader the whole cause chain; a lazy load's invoker gets the top-level message only.
-    let component = compile(engine, bytes).map_err(|e| if top_level_only { CompileFailure::in_process(&e.to_string()) } else { CompileFailure::in_process(&e) })?;
+    let component = compile(engine, bytes).map_err(|e| {
+        if top_level_only {
+            CompileFailure::in_process(&e.to_string())
+        } else {
+            CompileFailure::in_process(&e)
+        }
+    })?;
     match cache {
         None => {
-            let artifact = component.serialize().map_err(|e| host_failure(&format!("could not serialize a component: {e}")))?;
+            let artifact =
+                component.serialize().map_err(|e| host_failure(&format!("could not serialize a component: {e}")))?;
             let census = policy.check_artifact(&artifact).map_err(|e| charge_failure(policy, &e))?;
             Ok((component, census, None))
         }
@@ -678,7 +689,18 @@ pub(crate) fn load_component_under(
     let Some(cache) = cache else {
         return match mode {
             CompileMode::InProcess => compile_censused(policy, None, engine, bytes, false).map(|(c, n, _)| (c, n)),
-            CompileMode::Child(cfg) => child_compile(policy, cfg, None, &Fingerprint::of(engine), engine, &digest, bytes, cfg.drive_options(), None, None),
+            CompileMode::Child(cfg) => child_compile(
+                policy,
+                cfg,
+                None,
+                &Fingerprint::of(engine),
+                engine,
+                &digest,
+                bytes,
+                cfg.drive_options(),
+                None,
+                None,
+            ),
         };
     };
     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
@@ -698,13 +720,30 @@ pub(crate) fn load_component_under(
             return Ok((component, census));
         }
     };
-    child_compile(policy, cfg, Some((cache, &path, &hex, seen)), &cache.fp, engine, &digest, bytes, cfg.drive_options(), None, None)
+    child_compile(
+        policy,
+        cfg,
+        Some((cache, &path, &hex, seen)),
+        &cache.fp,
+        engine,
+        &digest,
+        bytes,
+        cfg.drive_options(),
+        None,
+        None,
+    )
 }
 
 /// A verified entry for `digest`, counted and its use recorded (ADR-0172 D1); otherwise what the
 /// caller saw. An unusable entry is counted, logged once and treated as absent, and is never refreshed. An entry
 /// whose census is over the ceiling, or cannot be read, is unusable too: the open refuses it before deserializing.
-pub(crate) fn lookup_entry(policy: &CensusPolicy, cache: &CompileCache, engine: &Engine, digest: &[u8; 32], path: &Path) -> Result<Loaded, Seen> {
+pub(crate) fn lookup_entry(
+    policy: &CensusPolicy,
+    cache: &CompileCache,
+    engine: &Engine,
+    digest: &[u8; 32],
+    path: &Path,
+) -> Result<Loaded, Seen> {
     match read_entry(path, cache.cfg.max_entry_bytes.saturating_add(ENTRY_OVERHEAD)) {
         Ok(Some(found)) => {
             let opened = restact_cwasm::open(engine, &cache.cfg.key, &cache.fp, digest, &found.bytes, |c, n| {
@@ -808,14 +847,26 @@ pub(crate) fn child_compile(
 ) -> Result<Loaded, CompileFailure> {
     let crash = |what: &str| {
         tracing::warn!(target: crate::telemetry::facade::TARGET_WASM, "compile child hand-off failed: {what}");
-        CompileFailure { class: Class::Crash, reason: None, detail: "the host could not compile the component".to_string(), status: None, charge: None, limit: None }
+        CompileFailure {
+            class: Class::Crash,
+            reason: None,
+            detail: "the host could not compile the component".to_string(),
+            status: None,
+            charge: None,
+            limit: None,
+        }
     };
     // The tag verified, so an artifact this engine refuses is the upload's shape (the child's engine does not
     // run the pooling allocator's checks), not a host fault (ADR-0164 D6).
     let opened = |e: restact_cwasm::Error| match e {
-        restact_cwasm::Error::Artifact(detail) => {
-            CompileFailure { class: Class::Refused, reason: Some(crate::compile_child::Refusal::Engine), detail, status: None, charge: None, limit: None }
-        }
+        restact_cwasm::Error::Artifact(detail) => CompileFailure {
+            class: Class::Refused,
+            reason: Some(crate::compile_child::Refusal::Engine),
+            detail,
+            status: None,
+            charge: None,
+            limit: None,
+        },
         // The open's admit refused the sealed census: the parent's own ceiling decides, never the child's.
         restact_cwasm::Error::Refused(why) => charge_failure(policy, &why),
         other => crash(&other.to_string()),
@@ -843,20 +894,26 @@ pub(crate) fn child_compile(
             Some((cache, path, hex, seen)) => {
                 restact_cwasm::reseal(&per_compile, &cache.cfg.key, fp, digest, &mut entry).map_err(|e| {
                     // The lengths say whether the frame is intact when a tag refuses, with no key material in the line.
-                    let census_field = restact_cwasm::census_len(&entry).map_or_else(|| "unparseable".to_string(), |n| format!("{n} bytes"));
+                    let census_field = restact_cwasm::census_len(&entry)
+                        .map_or_else(|| "unparseable".to_string(), |n| format!("{n} bytes"));
                     crash(&format!("{e} (entry {} bytes, census {census_field})", entry.len()))
                 })?;
                 // Opened first, so an artifact this engine refuses never reaches the disk.
-                let (component, sealed) = restact_cwasm::open(engine, &cache.cfg.key, fp, digest, &entry, admit).map_err(opened)?;
+                let (component, sealed) =
+                    restact_cwasm::open(engine, &cache.cfg.key, fp, digest, &entry, admit).map_err(opened)?;
                 census = Some(census_of(sealed)?);
                 match deferred {
-                    Some(slot) => *slot = Some(PendingEntry { path: path.to_path_buf(), hex: hex.to_string(), sealed: entry, seen }),
+                    Some(slot) => {
+                        *slot =
+                            Some(PendingEntry { path: path.to_path_buf(), hex: hex.to_string(), sealed: entry, seen })
+                    }
                     None => cache.store(path, hex, &entry, &StoreCtx::deploy(seen)),
                 }
                 Ok(component)
             }
             None => {
-                let (component, sealed) = restact_cwasm::open(engine, &per_compile, fp, digest, &entry, admit).map_err(opened)?;
+                let (component, sealed) =
+                    restact_cwasm::open(engine, &per_compile, fp, digest, &entry, admit).map_err(opened)?;
                 census = Some(census_of(sealed)?);
                 Ok(component)
             }
@@ -908,7 +965,10 @@ fn private_subdir(parent: &OwnedFd, name: &str) -> std::io::Result<OwnedFd> {
     let fd = open_dir_at(parent, name)?;
     let st = rustix::fs::fstat(&fd)?;
     if st.st_mode & 0o022 != 0 {
-        return Err(std::io::Error::other(format!("{name} is group- or world-writable (mode {:o})", st.st_mode & 0o777)));
+        return Err(std::io::Error::other(format!(
+            "{name} is group- or world-writable (mode {:o})",
+            st.st_mode & 0o777
+        )));
     }
     Ok(fd)
 }
@@ -1107,7 +1167,17 @@ impl DeployCompiler {
         let remembered = self.negative.lock_safe().get(tuple, std::time::Instant::now());
         if let Some(detail) = remembered {
             charge.arm();
-            return (Resolved::Failed(CompileFailure { class: Class::Refused, reason: None, detail, status: None, charge: None, limit: None }), Some(digest));
+            return (
+                Resolved::Failed(CompileFailure {
+                    class: Class::Refused,
+                    reason: None,
+                    detail,
+                    status: None,
+                    charge: None,
+                    limit: None,
+                }),
+                Some(digest),
+            );
         }
         // Measured here and again after the wait, so the hash and lookup hop and the queue both count against it.
         let left = |d: std::time::Instant| d.saturating_duration_since(std::time::Instant::now());
@@ -1194,7 +1264,14 @@ impl DeployCompiler {
 }
 
 fn crash_failure() -> CompileFailure {
-    CompileFailure { class: Class::Crash, reason: None, detail: "the host could not compile the component".to_string(), status: None, charge: None, limit: None }
+    CompileFailure {
+        class: Class::Crash,
+        reason: None,
+        detail: "the host could not compile the component".to_string(),
+        status: None,
+        charge: None,
+        limit: None,
+    }
 }
 
 /// Debug builds only: a script-driven pause in the deploy's cache-hit hop, so a black-box suite can hold

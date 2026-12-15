@@ -53,10 +53,7 @@ fn not_configured() -> Response {
     crate::http_util::not_found_response(ROUTE)
 }
 
-pub(crate) async fn admin_reset(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-) -> Response {
+pub(crate) async fn admin_reset(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     // Gate first (404 when off — deny-by-default, nothing to probe), then
     // authenticate, then the M3 anonymous-mutation rule, then the matcher.
     let Some(policy) = state.reset_policy.clone() else {
@@ -159,7 +156,10 @@ pub(crate) async fn admin_reset(
                 return Err(problem(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "internal",
-                    format!("the reset changed nothing; {}", crate::http_util::task_failed!(crate::telemetry::facade::TARGET_MGMT, "seed plan", ROUTE, join)),
+                    format!(
+                        "the reset changed nothing; {}",
+                        crate::http_util::task_failed!(crate::telemetry::facade::TARGET_MGMT, "seed plan", ROUTE, join)
+                    ),
                     ROUTE,
                 ))
             }
@@ -185,13 +185,14 @@ pub(crate) async fn admin_reset(
                     "internal",
                     "the reset could not be completed".to_string(),
                     ROUTE,
-                ))
+                ));
             }
             Err(join) => {
                 return Err(problem(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "internal",
-                    crate::http_util::task_failed!(crate::telemetry::facade::TARGET_MGMT, "reset", ROUTE, join).to_string(),
+                    crate::http_util::task_failed!(crate::telemetry::facade::TARGET_MGMT, "reset", ROUTE, join)
+                        .to_string(),
                     ROUTE,
                 ))
             }
@@ -219,11 +220,19 @@ pub(crate) async fn admin_reset(
             problem(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal",
-                crate::http_util::task_failed!(crate::telemetry::facade::TARGET_MGMT, "post-reset bootstrap", ROUTE, join).to_string(),
+                crate::http_util::task_failed!(
+                    crate::telemetry::facade::TARGET_MGMT,
+                    "post-reset bootstrap",
+                    ROUTE,
+                    join
+                )
+                .to_string(),
                 ROUTE,
             )
         })?;
-        seeded.map_err(|e| problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("store reset; seeding failed: {e}"), ROUTE))
+        seeded.map_err(|e| {
+            problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("store reset; seeding failed: {e}"), ROUTE)
+        })
     });
     match task.await {
         Ok(Ok(())) => {}

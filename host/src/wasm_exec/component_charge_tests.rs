@@ -2,8 +2,8 @@
 use super::component_charge::{
     census_of, census_of_info, charge, default_bound, exceeds_ceiling, floor, resolve, Census, CEILING, CENSUS_VERSION,
     CHARGE_GRANULE, C_ARGUMENT, C_CANONICAL, C_COMPONENT_IMPORT, C_CORE_EXPORT, C_CORE_IMPORT, C_EXPORT_ITEM,
-    C_EXPORT_NAME, C_FUNCTION, C_GLOBAL, C_INITIALIZER, C_INTERNED_STRING, C_MEMORY_TABLE_TAG, C_MODULE, C_SEGMENT, C_TABLE_SLOT, C_TYPE,
-    C_TYPE_BYTE, C_TYPE_ENTRY, C_VALTYPE, MAX_ARTIFACT_BYTES, VARIABLE,
+    C_EXPORT_NAME, C_FUNCTION, C_GLOBAL, C_INITIALIZER, C_INTERNED_STRING, C_MEMORY_TABLE_TAG, C_MODULE, C_SEGMENT,
+    C_TABLE_SLOT, C_TYPE, C_TYPE_BYTE, C_TYPE_ENTRY, C_VALTYPE, MAX_ARTIFACT_BYTES, VARIABLE,
 };
 use wasmtime::component::Linker;
 use wasmtime::{Config, Engine};
@@ -211,11 +211,7 @@ fn census_serialization_and_pinned_constants() {
 fn bound_env_var_resolution() {
     assert_eq!(resolve(env(None)), Ok(512 * MIB));
     assert_eq!(resolve(env(None)), Ok(default_bound()));
-    for (v, want) in [
-        ("134217728", 128 * MIB),
-        ("134217729", 128 * MIB + 1),
-        ("17179869184", 16 * 1024 * MIB),
-    ] {
+    for (v, want) in [("134217728", 128 * MIB), ("134217729", 128 * MIB + 1), ("17179869184", 16 * 1024 * MIB)] {
         assert_eq!(resolve(env(Some(v))), Ok(want), "{v}");
     }
     for v in ["134217727", "1", "65536"] {
@@ -306,11 +302,8 @@ fn interned_strings_grow_by_one_per_distinct_name() {
     );
     assert_eq!(c.interned_strings, e + 2 * m, "export names plus import module and field names");
     // Two modules in one component add.
-    let two = census(&format!(
-        "(component {} {})",
-        module_names(&["aaa", "bbb"], "name"),
-        module_names(&["ccc"], "name")
-    ));
+    let two =
+        census(&format!("(component {} {})", module_names(&["aaa", "bbb"], "name"), module_names(&["ccc"], "name")));
     assert_eq!(two.interned_strings, 3, "the counts of two modules add");
 }
 
@@ -377,9 +370,7 @@ fn precomputed_slots_run_to_each_segments_top_gaps_included() {
             (elem (i32.const 50) func 0)))"#,
     );
     assert_eq!(c.table_slots, 51, "slots 0..51 of the one table, the gap between the segments counted");
-    let sparse = census(
-        r#"(component (core module (table 5000 funcref) (func) (elem (i32.const 4095) func 0)))"#,
-    );
+    let sparse = census(r#"(component (core module (table 5000 funcref) (func) (elem (i32.const 4095) func 0)))"#);
     assert_eq!(sparse.table_slots, 4096, "a one-entry segment at a high offset is charged for every slot below it");
 }
 
@@ -462,7 +453,11 @@ fn an_export_ascribed_the_empty_instance_type_is_counted_as_wasmtime_records_it(
     let plain = census(&fan_out(3, ""));
     let ascribed = census(&fan_out(3, "(instance)"));
     assert_eq!((plain.export_items, plain.export_names), (40, 40));
-    assert_eq!((ascribed.export_items, ascribed.export_names), (1, 1), "the ascribed type exports nothing below the root");
+    assert_eq!(
+        (ascribed.export_items, ascribed.export_names),
+        (1, 1),
+        "the ascribed type exports nothing below the root"
+    );
 }
 
 fn initializers_and_arguments_count_apart() {
@@ -528,7 +523,8 @@ fn a_component_importing_a_core_module_is_counted_but_can_never_be_kept() {
     let c = census_of(&artifact).expect("the census counts the Import arguments");
     assert!(c.instantiation_args >= 1, "{c:?}");
     let engine = engine();
-    let (component, _) = crate::compile_cache::load_component(None, &engine, &wat::parse_str(wat).expect("wat")).expect("compile");
+    let (component, _) =
+        crate::compile_cache::load_component(None, &engine, &wat::parse_str(wat).expect("wat")).expect("compile");
     let linker: Linker<()> = Linker::new(&engine);
     let kept: Result<_, _> = linker.instantiate_pre(&component);
     assert!(kept.is_err(), "an empty linker cannot satisfy an imported core module");
@@ -604,11 +600,14 @@ fn a_trailing_byte_fails_the_decode() {
 fn one_wasmtime_environ_at_wasmtime_s_version() {
     // Two copies would decode the artifact with a format that is not the one Wasmtime loads.
     let lock = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("workspace root").join("Cargo.lock");
-    let text = std::fs::read_to_string(&lock).unwrap_or_else(|e| panic!("Cargo.lock is unreadable at {}: {e}", lock.display()));
+    let text = std::fs::read_to_string(&lock)
+        .unwrap_or_else(|e| panic!("Cargo.lock is unreadable at {}: {e}", lock.display()));
     let versions = |name: &str| -> Vec<String> {
         text.split("[[package]]")
             .filter(|b| b.lines().any(|l| l.trim() == format!("name = \"{name}\"")))
-            .filter_map(|b| b.lines().find_map(|l| l.trim().strip_prefix("version = ").map(|v| v.trim_matches('"').to_string())))
+            .filter_map(|b| {
+                b.lines().find_map(|l| l.trim().strip_prefix("version = ").map(|v| v.trim_matches('"').to_string()))
+            })
             .collect()
     };
     let (env, wasmtime) = (versions("wasmtime-environ"), versions("wasmtime"));
@@ -624,4 +623,3 @@ fn census_invalid_artifacts_trailing_byte_and_lockfile_version() {
         one_wasmtime_environ_at_wasmtime_s_version,
     );
 }
-

@@ -220,11 +220,8 @@ fn c7b_inproc_appender_rules_inner() {
     // C.7a trace layer legitimately exports with its fields (that is the
     // trace signal's D4 business, not this pin's) — so for these two, only
     // the LOG payloads are searched.
-    let log_reqs: Vec<otlp_stub::Recorded> = reqs
-        .iter()
-        .filter(|r| r.json.as_ref().is_some_and(|j| j.get("resourceLogs").is_some()))
-        .cloned()
-        .collect();
+    let log_reqs: Vec<otlp_stub::Recorded> =
+        reqs.iter().filter(|r| r.json.as_ref().is_some_and(|j| j.get("resourceLogs").is_some())).cloned().collect();
     for s in [ROUTE_SENTINEL, USER_SENTINEL] {
         failures.extend(needle_hits(&log_reqs, s));
     }
@@ -305,7 +302,8 @@ fn c7b_inproc_appender_rules_inner() {
 
     // D6: nothing under the guest namespace.
     for r in &recs {
-        if r.scope == "restact.guest" || r.scope.starts_with("restact.guest.") || r.scope.starts_with("restact.guest_") {
+        if r.scope == "restact.guest" || r.scope.starts_with("restact.guest.") || r.scope.starts_with("restact.guest_")
+        {
             failures.push(format!("D6: a record was exported under the guest target {:?}", r.scope));
         }
     }
@@ -345,7 +343,9 @@ fn c7b_inproc_appender_rules_inner() {
 
     let described: Vec<String> = recs
         .iter()
-        .map(|r| format!("scope={:?} sev={} body={:?} keys={:?}", r.scope, r.severity_number(), r.body(), r.attr_keys()))
+        .map(|r| {
+            format!("scope={:?} sev={} body={:?} keys={:?}", r.scope, r.severity_number(), r.body(), r.attr_keys())
+        })
         .collect();
     assert!(
         failures.is_empty(),

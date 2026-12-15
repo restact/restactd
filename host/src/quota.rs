@@ -31,7 +31,9 @@ use std::time::{Duration, Instant};
 use crate::http_verb::webhook::account::CostAccount;
 use crate::sync::LockExt;
 
-use crate::wasm_exec::{DEFAULT_WEBHOOK_ACCOUNT_CALLS, DEFAULT_WEBHOOK_ACCOUNT_FUEL, DEFAULT_WEBHOOK_ACCOUNT_WINDOW_SECS};
+use crate::wasm_exec::{
+    DEFAULT_WEBHOOK_ACCOUNT_CALLS, DEFAULT_WEBHOOK_ACCOUNT_FUEL, DEFAULT_WEBHOOK_ACCOUNT_WINDOW_SECS,
+};
 
 /// Upper bound on an accepted window (100 years). Anything longer is
 /// indistinguishable from lifetime and would overflow the PostgreSQL interval
@@ -94,7 +96,9 @@ pub(crate) fn object_cap_from_env() -> Result<Option<u64>, String> {
 /// always set. A worker without it is a broken spawn and refuses to start.
 pub(crate) fn cap_for_worker(var: &str, unit: &str, raw: Option<&str>) -> Result<Option<u64>, String> {
     match raw.map(str::trim) {
-        None | Some("") => Err(format!("{var} is not set; a worker takes its cap from its parent and refuses to start without it")),
+        None | Some("") => {
+            Err(format!("{var} is not set; a worker takes its cap from its parent and refuses to start without it"))
+        }
         Some(v) => parse_cap(var, unit, Some(v)),
     }
 }
@@ -443,17 +447,12 @@ impl Quotas {
         self.egress_usage(&account.quota_key())
     }
 
-
     /// The ledger of a process-isolation worker: no caps, no tally, but its hooks are gated on
     /// the parent's `allowance` and their usage is recorded for the parent
     /// ([`Self::take_hook_usage`]).
     pub fn for_worker(allowance: Option<Vec<HookAllowance>>) -> Self {
-        let allowance =
-            allowance.map(|v| v.into_iter().map(|a| (a.owner.clone(), a)).collect());
-        Self {
-            worker_hooks: Some(WorkerHooks { allowance, usage: Mutex::new(Vec::new()) }),
-            ..Self::from_env()
-        }
+        let allowance = allowance.map(|v| v.into_iter().map(|a| (a.owner.clone(), a)).collect());
+        Self { worker_hooks: Some(WorkerHooks { allowance, usage: Mutex::new(Vec::new()) }), ..Self::from_env() }
     }
 
     /// Would a lifecycle hook registered by `owner` be refused for being over quota? In a worker
@@ -610,7 +609,10 @@ impl Quotas {
     /// default for it (ADR-0161 D20); a principal with none is uncapped.
     fn caps_of(&self, webhook: bool) -> (Option<u64>, Option<u64>) {
         if webhook {
-            (Some(self.max_fuel.unwrap_or(DEFAULT_WEBHOOK_ACCOUNT_FUEL)), Some(self.max_calls.unwrap_or(DEFAULT_WEBHOOK_ACCOUNT_CALLS)))
+            (
+                Some(self.max_fuel.unwrap_or(DEFAULT_WEBHOOK_ACCOUNT_FUEL)),
+                Some(self.max_calls.unwrap_or(DEFAULT_WEBHOOK_ACCOUNT_CALLS)),
+            )
         } else {
             (self.max_fuel, self.max_calls)
         }
@@ -756,11 +758,8 @@ impl Quotas {
 
     fn egress_exceeded_key(&self, principal: &str, webhook: bool) -> Option<QuotaHit> {
         let u = self.usage.lock_safe().get(principal).copied().unwrap_or_default();
-        let (calls, bytes, wall) = if self.expired_for(webhook, &u) {
-            (0, 0, 0)
-        } else {
-            (u.egress_calls, u.egress_bytes, u.egress_wall_ms)
-        };
+        let (calls, bytes, wall) =
+            if self.expired_for(webhook, &u) { (0, 0, 0) } else { (u.egress_calls, u.egress_bytes, u.egress_wall_ms) };
         let dimension = if self.max_egress_calls.is_some_and(|m| calls.saturating_add(1) > m) {
             "egress_calls"
         } else if self.max_egress_bytes.is_some_and(|m| bytes >= m) {
@@ -818,12 +817,7 @@ impl Quotas {
 
     /// Test seam: set the three egress caps without process-global env.
     #[cfg(test)]
-    pub(crate) fn set_egress_caps(
-        &mut self,
-        calls: Option<u64>,
-        bytes: Option<u64>,
-        wall_ms: Option<u64>,
-    ) {
+    pub(crate) fn set_egress_caps(&mut self, calls: Option<u64>, bytes: Option<u64>, wall_ms: Option<u64>) {
         self.max_egress_calls = calls;
         self.max_egress_bytes = bytes;
         self.max_egress_wall_ms = wall_ms;
@@ -881,15 +875,9 @@ mod tests {
         assert_eq!(hit.dimension, "egress_calls");
         assert!(hit.detail().contains("egress_calls"), "{}", hit.detail());
         q.set_egress_caps(Some(99), Some(1500), None);
-        assert_eq!(
-            q.egress_exceeded("alice").map(|h| h.dimension),
-            Some("egress_bytes")
-        );
+        assert_eq!(q.egress_exceeded("alice").map(|h| h.dimension), Some("egress_bytes"));
         q.set_egress_caps(Some(99), Some(99_999), Some(50));
-        assert_eq!(
-            q.egress_exceeded("alice").map(|h| h.dimension),
-            Some("egress_wall_ms")
-        );
+        assert_eq!(q.egress_exceeded("alice").map(|h| h.dimension), Some("egress_wall_ms"));
         q.set_egress_caps(Some(99), Some(99_999), Some(99_999));
         assert!(q.egress_exceeded("alice").is_none());
         // The check counts the call about to run (`+1`), the storage precedent:

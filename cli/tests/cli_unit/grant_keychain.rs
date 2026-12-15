@@ -5,8 +5,8 @@
 
 use crate::grant_support::*;
 use restact::grant::{
-    keychain_error, remove, secret_location_warning, FileStore, GrantRecord,
-    GrantSession, GrantStore, KeychainStore, MemoryVault, Secret, SecretStore, StoreKind,
+    keychain_error, remove, secret_location_warning, FileStore, GrantRecord, GrantSession, GrantStore, KeychainStore,
+    MemoryVault, Secret, SecretStore, StoreKind,
 };
 use restact::testing::bounded;
 use std::time::Duration;
@@ -20,8 +20,12 @@ fn rec(url: &str, secret: Option<&str>) -> GrantRecord {
     r
 }
 
-fn store(d: &Dir, v: &MemoryVault) -> KeychainStore<MemoryVault> { KeychainStore::new(&d.config(), v.clone()) }
-fn file_text(d: &Dir) -> String { std::fs::read_to_string(d.grant_file(CTX)).unwrap() }
+fn store(d: &Dir, v: &MemoryVault) -> KeychainStore<MemoryVault> {
+    KeychainStore::new(&d.config(), v.clone())
+}
+fn file_text(d: &Dir) -> String {
+    std::fs::read_to_string(d.grant_file(CTX)).unwrap()
+}
 fn session(d: &Dir, v: &MemoryVault, url: &str) -> GrantSession<KeychainStore<MemoryVault>> {
     let s = store(d, v);
     s.save(CTX, &rec(url, Some(SECRET0))).unwrap();
@@ -37,9 +41,19 @@ fn keychain_save_load_lock_and_reached_tracking() {
     s.save(CTX, &rec("http://127.0.0.1:1", Some(SECRET0))).unwrap();
     assert_eq!(v.peek(GRANT_ID).as_deref(), Some(SECRET0));
     let t = file_text(&d);
-    assert!(!t.contains(SECRET0) && !t.contains("secret") && t.contains("store = \"keychain\"") && t.contains(GRANT_ID) && t.contains(ACTOR), "{t}");
+    assert!(
+        !t.contains(SECRET0)
+            && !t.contains("secret")
+            && t.contains("store = \"keychain\"")
+            && t.contains(GRANT_ID)
+            && t.contains(ACTOR),
+        "{t}"
+    );
     let loaded = s.load(CTX).unwrap().unwrap();
-    assert_eq!((loaded.secret.as_ref().map(Secret::expose), loaded.store, s.load("other").unwrap()), (Some(SECRET0), StoreKind::Keychain, None));
+    assert_eq!(
+        (loaded.secret.as_ref().map(Secret::expose), loaded.store, s.load("other").unwrap()),
+        (Some(SECRET0), StoreKind::Keychain, None)
+    );
 
     let d2 = Dir::new("kc-force");
     let v2 = MemoryVault::new();
@@ -54,7 +68,13 @@ fn keychain_save_load_lock_and_reached_tracking() {
     v3.fail_set(true);
     let mut reached = false;
     let e = store(&d3, &v3).save_noting(CTX, &rec("http://127.0.0.1:1", Some(SECRET0)), &mut reached).unwrap_err();
-    assert!(e.exit_code() == 2 && e.to_string().contains("Keychain") && !e.to_string().contains(SECRET0) && !d3.grant_file(CTX).exists() && !reached);
+    assert!(
+        e.exit_code() == 2
+            && e.to_string().contains("Keychain")
+            && !e.to_string().contains(SECRET0)
+            && !d3.grant_file(CTX).exists()
+            && !reached
+    );
 
     v.fail_get(true);
     let e = s.load(CTX).unwrap_err();
@@ -92,11 +112,19 @@ async fn keychain_exchange_rotation_and_vault_failures() {
     let v = MemoryVault::new();
     let s = session(&d, &v, &h.url());
     bounded(s.token()).await.unwrap();
-    assert_eq!(form(&h.exchange_requests()[0].body).iter().find(|(k, _)| k == "actor_token").map(|(_, v)| v.as_str()), Some(SECRET0));
+    assert_eq!(
+        form(&h.exchange_requests()[0].body).iter().find(|(k, _)| k == "actor_token").map(|(_, v)| v.as_str()),
+        Some(SECRET0)
+    );
     assert_eq!(v.peek(GRANT_ID).as_deref(), Some("grant-secret-1-do-not-leak"));
     bounded(s.refresh()).await.unwrap();
-    assert_eq!(form(&h.exchange_requests()[1].body).iter().find(|(k, _)| k == "actor_token").map(|(_, v)| v.as_str()), Some("grant-secret-1-do-not-leak"));
-    for sec in [SECRET0, "grant-secret-1-do-not-leak", "grant-secret-2-do-not-leak"] { assert!(!file_text(&d).contains(sec)); }
+    assert_eq!(
+        form(&h.exchange_requests()[1].body).iter().find(|(k, _)| k == "actor_token").map(|(_, v)| v.as_str()),
+        Some("grant-secret-1-do-not-leak")
+    );
+    for sec in [SECRET0, "grant-secret-1-do-not-leak", "grant-secret-2-do-not-leak"] {
+        assert!(!file_text(&d).contains(sec));
+    }
     assert_eq!(h.errors(), Vec::<String>::new());
 
     // Vault set failure on rotation -> exit 2 naming Keychain, no secret leaked, old secret stays.
@@ -106,7 +134,12 @@ async fn keychain_exchange_rotation_and_vault_failures() {
     let s = session(&d, &v, &h.url());
     v.fail_set(true);
     let e = bounded(s.token()).await.unwrap_err();
-    assert!(e.exit_code() == 2 && e.to_string().contains("Keychain") && !e.to_string().contains("access-token") && !e.to_string().contains("grant-secret-1"));
+    assert!(
+        e.exit_code() == 2
+            && e.to_string().contains("Keychain")
+            && !e.to_string().contains("access-token")
+            && !e.to_string().contains("grant-secret-1")
+    );
     assert_eq!(v.peek(GRANT_ID).as_deref(), Some(SECRET0));
 
     // Locked keychain on token() -> exit 2 before any request.
@@ -127,7 +160,14 @@ async fn keychain_missing_secret_and_ended_records() {
     FileStore::new(&d.config()).save(CTX, &rec(&h.url(), None)).unwrap();
     let e = bounded(GrantSession::new(store(&d, &v), CTX, &h.url(), false).token()).await.unwrap_err();
     let m = e.to_string();
-    assert!(e.exit_code() == 2 && m.contains("Keychain") && m.contains("grant create agent") && !m.contains("grant file") && h.requests().is_empty(), "{m}");
+    assert!(
+        e.exit_code() == 2
+            && m.contains("Keychain")
+            && m.contains("grant create agent")
+            && !m.contains("grant file")
+            && h.requests().is_empty(),
+        "{m}"
+    );
 
     let d2 = Dir::new("kc-ended");
     let mut r = rec(&h.url(), None);
@@ -186,7 +226,13 @@ async fn keychain_remove_revoke_and_delete_errors() {
     v.fail_delete(true);
     let e = bounded(remove(&s, CTX, USER_TOKEN, false)).await.unwrap_err();
     let t = e.to_string();
-    assert!(e.exit_code() == 2 && t.contains("was revoked") && t.contains(&format!("security delete-generic-password -s restact -a {GRANT_ID}")) && !t.contains(SECRET0), "{t}");
+    assert!(
+        e.exit_code() == 2
+            && t.contains("was revoked")
+            && t.contains(&format!("security delete-generic-password -s restact -a {GRANT_ID}"))
+            && !t.contains(SECRET0),
+        "{t}"
+    );
     assert_eq!(h.to("DELETE", &format!("/v1/tokens/grants/{GRANT_ID}")).len(), 1);
 }
 
@@ -195,16 +241,33 @@ fn keychain_os_error_mapping_and_secret_location_warning() {
     for code in [-25308, -25315, -25307, -25291] {
         let e = keychain_error(code, "User interaction is not allowed.");
         let t = e.to_string();
-        assert!(e.exit_code() == 2 && t.contains("locked or unavailable") && t.contains("security unlock-keychain") && t.contains("User interaction is not allowed."), "{code}: {t}");
+        assert!(
+            e.exit_code() == 2
+                && t.contains("locked or unavailable")
+                && t.contains("security unlock-keychain")
+                && t.contains("User interaction is not allowed."),
+            "{code}: {t}"
+        );
     }
     for code in [-128, -25293] {
         let e = keychain_error(code, "The user name or passphrase you entered is not correct.");
         let t = e.to_string();
-        assert!(e.exit_code() == 2 && t.contains("refused access") && t.contains("denied or cancelled") && !t.contains("locked") && !t.contains("unlock-keychain") && t.contains("The user name or passphrase you entered is not correct."), "{code}: {t}");
+        assert!(
+            e.exit_code() == 2
+                && t.contains("refused access")
+                && t.contains("denied or cancelled")
+                && !t.contains("locked")
+                && !t.contains("unlock-keychain")
+                && t.contains("The user name or passphrase you entered is not correct."),
+            "{code}: {t}"
+        );
     }
     let e = keychain_error(-50, "One or more parameters passed to a function were not valid.");
     let t = e.to_string();
-    assert!(e.exit_code() == 2 && t.starts_with("the login Keychain refused: ") && !t.contains("unlock-keychain"), "{t}");
+    assert!(
+        e.exit_code() == 2 && t.starts_with("the login Keychain refused: ") && !t.contains("unlock-keychain"),
+        "{t}"
+    );
 
     let w = secret_location_warning(StoreKind::File, "/home/u/.config/restact/grants/agent.toml").unwrap();
     assert!(w.contains("may be able to read") && w.contains("/home/u/.config/restact/grants/agent.toml"), "{w}");

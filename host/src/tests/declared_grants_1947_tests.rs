@@ -72,7 +72,9 @@ fn record(store: &Arc<MemStore>, route: &str) -> crate::store::DeploymentRecord 
 }
 
 fn replace(e: &WasmtimeExecutor, route: &str, wasm: &[u8], by: &str) {
-    e.replace_code(route, wasm, Some(by.to_string()), None, None).expect("verb exists").unwrap_or_else(|err| panic!("replace by {by}: {err:?}"));
+    e.replace_code(route, wasm, Some(by.to_string()), None, None)
+        .expect("verb exists")
+        .unwrap_or_else(|err| panic!("replace by {by}: {err:?}"));
 }
 
 #[test]
@@ -89,11 +91,19 @@ fn a_code_only_replacement_that_drops_an_import_and_one_that_restores_it_end_gra
         replace(&e, &route, &bare(), "bob");
         assert!(!(cap.effective)(&info(&e, &route)), "{}: no import, no effective grant", cap.name);
         assert!((cap.declared)(&record(&store, &route)), "{}: the record still holds the declared allow", cap.name);
-        assert!(!info(&e, &route).owner_authored, "{}: bob wrote the code, so ownedByCaller is false for alice", cap.name);
+        assert!(
+            !info(&e, &route).owner_authored,
+            "{}: bob wrote the code, so ownedByCaller is false for alice",
+            cap.name
+        );
 
         // alice restores the import: the declared grant is effective again.
         replace(&e, &route, &importing(cap), "alice");
-        assert!((cap.effective)(&info(&e, &route)), "{}: alice's code-only replacement re-adds the import and the grant returns", cap.name);
+        assert!(
+            (cap.effective)(&info(&e, &route)),
+            "{}: alice's code-only replacement re-adds the import and the grant returns",
+            cap.name
+        );
         assert!(info(&e, &route).owner_authored, "{}: ownedByCaller is true for alice again", cap.name);
     }
 }
@@ -107,7 +117,11 @@ fn a_declared_allow_survives_a_code_only_replacement_that_adds_the_import_later(
         e.deploy(&route, &bare(), options("alice")).expect("deploys without the import");
         assert!(!(cap.effective)(&info(&e, &route)), "{}: nothing declared by the component", cap.name);
         replace(&e, &route, &importing(cap), "alice");
-        assert!((cap.effective)(&info(&e, &route)), "{}: the deployment allowed it and the code now imports it", cap.name);
+        assert!(
+            (cap.effective)(&info(&e, &route)),
+            "{}: the deployment allowed it and the code now imports it",
+            cap.name
+        );
     }
 }
 
@@ -122,8 +136,16 @@ fn a_declared_deny_survives_code_only_replacements_in_both_directions() {
         e.deploy(&route, &bare(), o).expect("deploys");
         for (what, wasm) in [("adds", importing(cap)), ("drops", bare()), ("re-adds", importing(cap))] {
             replace(&e, &route, &wasm, "alice");
-            assert!(!(cap.effective)(&info(&e, &route)), "{}: a replacement that {what} the import never grants what the deployment denied", cap.name);
-            assert!(!(cap.declared)(&record(&store, &route)), "{}: the declared deny stays denied after a replacement that {what} the import", cap.name);
+            assert!(
+                !(cap.effective)(&info(&e, &route)),
+                "{}: a replacement that {what} the import never grants what the deployment denied",
+                cap.name
+            );
+            assert!(
+                !(cap.declared)(&record(&store, &route)),
+                "{}: the declared deny stays denied after a replacement that {what} the import",
+                cap.name
+            );
         }
     }
 }
@@ -161,14 +183,23 @@ fn a_policy_only_write_after_a_dropped_import_keeps_the_declared_grant() {
     replace(&e, route, &bare(), "bob");
     let policy = crate::policy::Policy::default_for("alice");
     e.set_policy(route, policy, Some("alice".to_string()), None).expect("verb exists").expect("policy write");
-    assert!((cap.declared)(&record(&store, route)), "a policy write carries the declared allow, not the effective false");
+    assert!(
+        (cap.declared)(&record(&store, route)),
+        "a policy write carries the declared allow, not the effective false"
+    );
     replace(&e, route, &importing(cap), "alice");
     assert!((cap.effective)(&info(&e, route)), "the grant returns after the policy write");
 }
 
 /// A host with the llm connector configured, so a component may import `llm`.
 fn open_with_llm(store: &Arc<MemStore>) -> WasmtimeExecutor {
-    let cfg = match crate::egress::decide_egress_boot(Some("api.example.com:443"), Some("ws/{ws}/connectors"), false, true, Default::default()) {
+    let cfg = match crate::egress::decide_egress_boot(
+        Some("api.example.com:443"),
+        Some("ws/{ws}/connectors"),
+        false,
+        true,
+        Default::default(),
+    ) {
         crate::egress::EgressBoot::On { config, .. } => config,
         other => panic!("expected the feature to configure, got {other:?}"),
     };
@@ -217,7 +248,11 @@ fn a_rollback_to_code_that_imports_a_capability_grants_it_again() {
             .expect("verb exists")
             .unwrap_or_else(|err| panic!("rollback: {err:?}"));
         assert_eq!(record(&store, &route).sha256, first, "{}: rolled back to A", cap.name);
-        assert!((cap.effective)(&info(&e, &route)), "{}: the declared grant is effective again under A's import", cap.name);
+        assert!(
+            (cap.effective)(&info(&e, &route)),
+            "{}: the declared grant is effective again under A's import",
+            cap.name
+        );
         assert!((cap.declared)(&record(&store, &route)), "{}: the record holds the declared allow", cap.name);
     }
 }
@@ -242,7 +277,8 @@ fn a_rollback_of_a_wasm_llm_verb_grants_llm_again() {
 /// A function-kind script verb is never granted llm, as deployed or as reloaded. The JS runner imports llm.
 #[test]
 fn a_function_kind_script_verb_is_never_granted_llm_deployed_or_reloaded() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
     let Ok(runner) = std::fs::read(&path) else {
         crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js_runner.wasm");
         return;

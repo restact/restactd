@@ -39,8 +39,7 @@ use crate::c8_support;
 use crate::otlp_stub;
 
 use c8_support::{
-    base_env, bearer, collect, hex32_runs, is_trace_id, jstr, json_lines, send, spans_linking_to,
-    start_host, Tp,
+    base_env, bearer, collect, hex32_runs, is_trace_id, json_lines, jstr, send, spans_linking_to, start_host, Tp,
 };
 use otlp_stub::{span_name, spans, trace_id, OtlpStub};
 
@@ -89,12 +88,7 @@ fn c8_pin11_stderr_trace_id_local_before_grafted_after_and_one_correlation_event
     );
     assert!((200..300).contains(&r.status), "bearer PUT: {} {}", r.status, r.body);
     let mark_a = wait_for_access_line(&host, mark_g, "c8pineleven/g");
-    let r = send(
-        "GET",
-        &format!("{}/v1/c8pineleven/g", host.base),
-        &[("traceparent", &anon.header())],
-        None,
-    );
+    let r = send("GET", &format!("{}/v1/c8pineleven/g", host.base), &[("traceparent", &anon.header())], None);
     assert_eq!(r.status, 200, "anonymous GET: {}", r.body);
     // SIGTERM, then the exit joins the stderr reader at EOF: the text read after it holds every line,
     // including the GET's access line, which the negative control below needs to be there.
@@ -162,11 +156,8 @@ fn c8_pin11_stderr_trace_id_local_before_grafted_after_and_one_correlation_event
         // (a post-decision line never has this shape). Any `opentelemetry`-
         // family target never counts, checked explicitly even though the
         // exact-target check above already excludes it.
-        let corr_local_field = g_lines[ci]
-            .get("fields")
-            .and_then(|f| f.get("local_trace_id"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
+        let corr_local_field =
+            g_lines[ci].get("fields").and_then(|f| f.get("local_trace_id")).and_then(|v| v.as_str()).unwrap_or("");
         let is_pre_decision_event = |l: &serde_json::Value| -> bool {
             let target = jstr(l, "target");
             if target.starts_with("opentelemetry") {
@@ -282,9 +273,7 @@ fn c8_correlation_text_always_off_says_not_grafted() {
     let stderr = host.stderr_text();
     let lines = json_lines(&stderr[mark..]);
 
-    let corr = lines
-        .iter()
-        .find(|l| jstr(l, "target") == "restact.graft" && jstr(l, "message").contains(&tp.trace));
+    let corr = lines.iter().find(|l| jstr(l, "target") == "restact.graft" && jstr(l, "message").contains(&tp.trace));
     let Some(corr) = corr else {
         panic!(
             "no restact.graft line names the inbound trace {} under always_off; stderr window:\n{}",

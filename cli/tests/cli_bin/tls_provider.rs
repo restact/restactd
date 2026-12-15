@@ -9,10 +9,7 @@ const CLOSED_PORT: u16 = 1;
 
 fn restact(args: &[&str], env: &[(&str, &str)]) -> (i32, String, String) {
     let mut c = Command::new(env!("CARGO_BIN_EXE_restact"));
-    c.args(args)
-        .env_remove("RESTACT_URL")
-        .env_remove("RESTACT_TOKEN")
-        .stdin(Stdio::null());
+    c.args(args).env_remove("RESTACT_URL").env_remove("RESTACT_TOKEN").stdin(Stdio::null());
     for (k, v) in env {
         c.env(k, v);
     }

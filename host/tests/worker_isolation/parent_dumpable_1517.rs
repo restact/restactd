@@ -57,7 +57,9 @@ fn spawn_with(env: &[(&str, &str)], secret: bool) -> (Child, std::path::PathBuf,
 fn healthz(port: u16) -> bool {
     let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) else { return false };
     s.set_read_timeout(Some(Duration::from_secs(2))).ok();
-    if s.write_all(format!("GET /healthz HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n").as_bytes()).is_err() {
+    if s.write_all(format!("GET /healthz HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n").as_bytes())
+        .is_err()
+    {
         return false;
     }
     let mut out = String::new();
@@ -143,20 +145,27 @@ fn expect_refusal(env: &[(&str, &str)], what: &str) -> String {
 
 fn a_junk_value_refuses_to_start_naming_the_variable() {
     for junk in ["banana", "2", ""] {
-        let text = expect_refusal(&[("RESTACT_ISOLATION", "process"), ("RESTACT_PARENT_DUMPABLE", junk)], &format!("RESTACT_PARENT_DUMPABLE={junk:?}"));
+        let text = expect_refusal(
+            &[("RESTACT_ISOLATION", "process"), ("RESTACT_PARENT_DUMPABLE", junk)],
+            &format!("RESTACT_PARENT_DUMPABLE={junk:?}"),
+        );
         assert!(text.contains("RESTACT_PARENT_DUMPABLE"), "the refusal names the variable for {junk:?}; log: {text}");
     }
 }
 
 fn a_junk_value_refuses_to_start_in_process_too() {
-    let text = expect_refusal(&[("RESTACT_PARENT_DUMPABLE", "banana")], "an in-process host with a bad RESTACT_PARENT_DUMPABLE");
+    let text = expect_refusal(
+        &[("RESTACT_PARENT_DUMPABLE", "banana")],
+        "an in-process host with a bad RESTACT_PARENT_DUMPABLE",
+    );
     assert!(text.contains("RESTACT_PARENT_DUMPABLE"), "the refusal names the variable; log: {text}");
 }
 
 fn js_runner() -> Option<std::path::PathBuf> {
-    let p = std::env::var("RESTACT_JS_RUNNER_WASM")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm"));
+    let p = std::env::var("RESTACT_JS_RUNNER_WASM").map(std::path::PathBuf::from).unwrap_or_else(|_| {
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm")
+    });
     p.exists().then_some(p)
 }
 
@@ -184,7 +193,8 @@ fn spinning_children(parent: u32) -> Vec<u32> {
         }
         let running = std::fs::read_dir(format!("/proc/{pid}/task")).is_ok_and(|t| {
             t.flatten().any(|t| {
-                std::fs::read_to_string(t.path().join("stat")).is_ok_and(|s| s.rsplit_once(')').and_then(|(_, r)| r.trim_start().chars().next()) == Some('R'))
+                std::fs::read_to_string(t.path().join("stat"))
+                    .is_ok_and(|s| s.rsplit_once(')').and_then(|(_, r)| r.trim_start().chars().next()) == Some('R'))
             })
         });
         if running {
@@ -208,7 +218,10 @@ impl Drop for Reap {
 /// worker has been running for a couple of seconds, so the exec-to-prctl window is long past.
 fn spinning_worker(env: &[(&str, &str)]) -> Option<(Host, u32, Reap)> {
     let runner = js_runner().or_else(|| {
-        assert!(std::env::var("RESTACT_REQUIRE_JS").as_deref() != Ok("1"), "RESTACT_REQUIRE_JS=1 but the JS runner is missing");
+        assert!(
+            std::env::var("RESTACT_REQUIRE_JS").as_deref() != Ok("1"),
+            "RESTACT_REQUIRE_JS=1 but the JS runner is missing"
+        );
         eprintln!("SKIP: JS runner is missing; run scripts/build-js-runner.sh or set RESTACT_JS_RUNNER_WASM");
         None
     })?;
@@ -216,7 +229,12 @@ fn spinning_worker(env: &[(&str, &str)]) -> Option<(Host, u32, Reap)> {
     let mut all = vec![("RESTACT_ISOLATION", "process"), ("RESTACT_JS_RUNNER_WASM", runner.as_str())];
     all.extend_from_slice(env);
     let (h, log) = start_with(&all, false);
-    let code = http(h.port, "POST", "/v1/modules?verb=spin/1:burn&kind=action&lang=text/javascript&wall_ms=20000&fuel=100000000000", "function invoke(i){ while(true){} }");
+    let code = http(
+        h.port,
+        "POST",
+        "/v1/modules?verb=spin/1:burn&kind=action&lang=text/javascript&wall_ms=20000&fuel=100000000000",
+        "function invoke(i){ while(true){} }",
+    );
     assert_eq!(code, 201, "deploying the spinning verb");
     let port = h.port;
     std::thread::spawn(move || {
@@ -234,17 +252,31 @@ fn spinning_worker(env: &[(&str, &str)]) -> Option<(Host, u32, Reap)> {
         } else {
             seen_since = None;
         }
-        assert!(Instant::now() < end, "no spinning worker appeared; log: {}", std::fs::read_to_string(&log).unwrap_or_default());
+        assert!(
+            Instant::now() < end,
+            "no spinning worker appeared; log: {}",
+            std::fs::read_to_string(&log).unwrap_or_default()
+        );
         std::thread::sleep(Duration::from_millis(50));
     }
 }
 
 fn a_worker_is_non_dumpable_under_process_isolation() {
     let Some((_h, worker, _reap)) = spinning_worker(&[]) else { return };
-    assert_eq!(read_environ(worker), Err(std::io::ErrorKind::PermissionDenied), "a same-uid read of a worker's /proc/<pid>/environ must be refused");
+    assert_eq!(
+        read_environ(worker),
+        Err(std::io::ErrorKind::PermissionDenied),
+        "a same-uid read of a worker's /proc/<pid>/environ must be refused"
+    );
     // A sibling that escaped its sandbox opens the worker's request and reply descriptors the same way.
-    assert!(std::fs::File::open(format!("/proc/{worker}/fd/0")).is_err(), "a same-uid open of a worker's stdin must be refused");
-    assert!(std::fs::File::open(format!("/proc/{worker}/fd/1")).is_err(), "a same-uid open of a worker's stdout must be refused");
+    assert!(
+        std::fs::File::open(format!("/proc/{worker}/fd/0")).is_err(),
+        "a same-uid open of a worker's stdin must be refused"
+    );
+    assert!(
+        std::fs::File::open(format!("/proc/{worker}/fd/1")).is_err(),
+        "a same-uid open of a worker's stdout must be refused"
+    );
 }
 
 fn the_dumpable_opt_out_keeps_a_worker_dumpable() {
@@ -255,12 +287,24 @@ fn the_dumpable_opt_out_keeps_a_worker_dumpable() {
 // The hand-over comes only from the parent's own decision: an inherited value must not reach a worker.
 fn an_inherited_worker_dumpable_value_does_not_reach_a_worker() {
     let Some((_h, worker, _reap)) = spinning_worker(&[("RESTACT_WORKER_DUMPABLE", "1")]) else { return };
-    assert_eq!(read_environ(worker), Err(std::io::ErrorKind::PermissionDenied), "an inherited RESTACT_WORKER_DUMPABLE=1 must not make a worker dumpable");
+    assert_eq!(
+        read_environ(worker),
+        Err(std::io::ErrorKind::PermissionDenied),
+        "an inherited RESTACT_WORKER_DUMPABLE=1 must not make a worker dumpable"
+    );
 }
 
 fn an_inherited_worker_dumpable_value_with_the_opt_out_set_false_does_not_reach_a_worker() {
-    let Some((_h, worker, _reap)) = spinning_worker(&[("RESTACT_WORKER_DUMPABLE", "1"), ("RESTACT_PARENT_DUMPABLE", "0")]) else { return };
-    assert_eq!(read_environ(worker), Err(std::io::ErrorKind::PermissionDenied), "RESTACT_PARENT_DUMPABLE=0 keeps workers non-dumpable whatever was inherited");
+    let Some((_h, worker, _reap)) =
+        spinning_worker(&[("RESTACT_WORKER_DUMPABLE", "1"), ("RESTACT_PARENT_DUMPABLE", "0")])
+    else {
+        return;
+    };
+    assert_eq!(
+        read_environ(worker),
+        Err(std::io::ErrorKind::PermissionDenied),
+        "RESTACT_PARENT_DUMPABLE=0 keeps workers non-dumpable whatever was inherited"
+    );
 }
 
 #[test]
@@ -292,7 +336,5 @@ fn parent_dumpable_1517_batch_03() {
 
 #[test]
 fn parent_dumpable_1517_batch_04() {
-    batch!(
-        an_inherited_worker_dumpable_value_with_the_opt_out_set_false_does_not_reach_a_worker,
-    );
+    batch!(an_inherited_worker_dumpable_value_with_the_opt_out_set_false_does_not_reach_a_worker,);
 }

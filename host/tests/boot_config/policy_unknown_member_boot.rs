@@ -24,7 +24,8 @@ use bound_port::wait_for_bound_port;
 type Log = Arc<Mutex<Vec<u8>>>;
 
 fn runner_path() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm")
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm")
 }
 
 fn spawn(data: &std::path::Path, isolation: Option<&str>) -> (Child, shared_compile_cache::FirstCompile) {
@@ -133,10 +134,14 @@ fn an_unknown_policy_member_is_refused_and_nothing_is_stored() {
                 let obj = format!("/v1/pol/u{i}");
                 let (s, body) = http(port, "PUT", &obj, &format!(r#"{{"k":"v","$policy":{policy}}}"#));
                 assert_eq!(s, 400, "[{b}] {what}: unknown member must be 400, got {s}: {body}");
-                let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_else(|e| panic!("[{b}] {what}: problem JSON ({e}): {body}"));
+                let v: serde_json::Value =
+                    serde_json::from_str(&body).unwrap_or_else(|e| panic!("[{b}] {what}: problem JSON ({e}): {body}"));
                 assert_eq!(v["restact_code"], "invalid-input", "[{b}] {what}: {body}");
                 let detail = v["detail"].as_str().unwrap_or_default();
-                assert!(!detail.chars().any(char::is_control), "[{b}] {what}: detail must carry no control characters: {detail:?}");
+                assert!(
+                    !detail.chars().any(char::is_control),
+                    "[{b}] {what}: detail must carry no control characters: {detail:?}"
+                );
                 // The refused write must leave no object behind (the intercept: the
                 // control below proves GET reaches stored objects).
                 let (g, gb) = http(port, "GET", &obj, "");
@@ -180,7 +185,10 @@ fn a_rules_form_policy_is_not_silently_accepted_as_all_defaults() {
             "/v1/pol/rules",
             r#"{"k":"v","$policy":{"rules":[{"effect":"deny","subject":"public","action":"read"}]}}"#,
         );
-        assert_eq!(s, 400, "a `rules` policy the host cannot honour must be refused, not stored as defaults: {s} {body}");
+        assert_eq!(
+            s, 400,
+            "a `rules` policy the host cannot honour must be refused, not stored as defaults: {s} {body}"
+        );
     });
 }
 
@@ -221,12 +229,19 @@ fn an_unknown_verb_policy_member_is_refused_and_the_policy_is_unchanged() {
             for (what, body) in bad {
                 let (s, resp) = http(port, "PUT", "/v1/polv:op/policy", body);
                 assert_eq!(s, 400, "[{b}] {what}: {s} {resp}");
-                let v: serde_json::Value = serde_json::from_str(&resp).unwrap_or_else(|e| panic!("[{b}] {what}: problem JSON ({e}): {resp}"));
+                let v: serde_json::Value =
+                    serde_json::from_str(&resp).unwrap_or_else(|e| panic!("[{b}] {what}: problem JSON ({e}): {resp}"));
                 assert_eq!(v["restact_code"], "invalid-input", "[{b}] {what}: {resp}");
                 let detail = v["detail"].as_str().unwrap_or_default();
-                assert!(!detail.chars().any(char::is_control), "[{b}] {what}: detail has control characters: {detail:?}");
+                assert!(
+                    !detail.chars().any(char::is_control),
+                    "[{b}] {what}: detail has control characters: {detail:?}"
+                );
                 let (_, after) = http(port, "GET", "/v1/polv:op/policy", "");
-                assert_eq!(after, before, "[{b}] {what}: a refused body must change nothing (including its known members)");
+                assert_eq!(
+                    after, before,
+                    "[{b}] {what}: a refused body must change nothing (including its known members)"
+                );
             }
             // Known members still apply.
             let (s, resp) = http(port, "PUT", "/v1/polv:op/policy", r#"{"execute":"public"}"#);

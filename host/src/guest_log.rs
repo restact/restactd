@@ -253,9 +253,8 @@ impl GuestLogLimiter {
         }
         let admitted = {
             let mut buckets = self.tenant_buckets.lock_safe();
-            let bucket = buckets
-                .entry(tenant.to_string())
-                .or_insert_with(|| TokenBucket::new(self.rate_per_sec, self.burst));
+            let bucket =
+                buckets.entry(tenant.to_string()).or_insert_with(|| TokenBucket::new(self.rate_per_sec, self.burst));
             bucket.try_consume()
         };
         if admitted {
@@ -285,14 +284,12 @@ impl GuestLogLimiter {
         let now = (self.clock)();
         let window = Duration::from_secs(MARKER_WINDOW_SECS);
         let mut pending = self.pending.lock_safe();
-        let entry = pending
-            .entry((tenant.to_string(), route.to_string(), reason))
-            .or_insert_with(|| PendingDrop {
-                count: 0,
-                window_start: now,
-                opened: false,
-                remainder: None,
-            });
+        let entry = pending.entry((tenant.to_string(), route.to_string(), reason)).or_insert_with(|| PendingDrop {
+            count: 0,
+            window_start: now,
+            opened: false,
+            remainder: None,
+        });
         if now.saturating_duration_since(entry.window_start) >= window {
             if entry.count > 0 {
                 entry.remainder = Some(entry.remainder.unwrap_or(0) + entry.count);
@@ -456,14 +453,9 @@ mod tests {
             pending: Mutex::new(HashMap::new()),
             clock: Arc::new(Instant::now),
         };
-        assert!(matches!(
-            limiter.admit("t", "r", "toolong"),
-            GuestLogAdmit::Dropped
-        ));
+        assert!(matches!(limiter.admit("t", "r", "toolong"), GuestLogAdmit::Dropped));
         let pending = limiter.pending.lock_safe();
-        let entry = pending
-            .get(&("t".to_string(), "r".to_string(), "size"))
-            .unwrap();
+        let entry = pending.get(&("t".to_string(), "r".to_string(), "size")).unwrap();
         assert_eq!(entry.count, 1);
     }
 
@@ -489,45 +481,26 @@ mod tests {
 
         // First invocation: 5 drops, then flush -> opening marker, n=5.
         for _ in 0..5 {
-            assert!(matches!(
-                limiter.admit("t", "r", "x"),
-                GuestLogAdmit::Dropped
-            ));
+            assert!(matches!(limiter.admit("t", "r", "x"), GuestLogAdmit::Dropped));
         }
         limiter.flush_drops();
         {
             let pending = limiter.pending.lock_safe();
-            let entry = pending
-                .get(&("t".to_string(), "r".to_string(), "rate"))
-                .unwrap();
-            assert!(
-                entry.opened,
-                "the opening marker must have been recorded as emitted"
-            );
-            assert_eq!(
-                entry.count, 0,
-                "count resets to 0 right after the opening marker prints"
-            );
+            let entry = pending.get(&("t".to_string(), "r".to_string(), "rate")).unwrap();
+            assert!(entry.opened, "the opening marker must have been recorded as emitted");
+            assert_eq!(entry.count, 0, "count resets to 0 right after the opening marker prints");
         }
 
         // Second invocation, same (short) window: 3 more drops, carried —
         // no marker yet, since the window has not expired.
         for _ in 0..3 {
-            assert!(matches!(
-                limiter.admit("t", "r", "x"),
-                GuestLogAdmit::Dropped
-            ));
+            assert!(matches!(limiter.admit("t", "r", "x"), GuestLogAdmit::Dropped));
         }
         limiter.flush_drops();
         {
             let pending = limiter.pending.lock_safe();
-            let entry = pending
-                .get(&("t".to_string(), "r".to_string(), "rate"))
-                .unwrap();
-            assert_eq!(
-                entry.count, 3,
-                "the 3 further drops must be CARRIED, never discarded"
-            );
+            let entry = pending.get(&("t".to_string(), "r".to_string(), "rate")).unwrap();
+            assert_eq!(entry.count, 3, "the 3 further drops must be CARRIED, never discarded");
         }
 
         // Advance the fake clock past the window and flush again: the
@@ -538,29 +511,19 @@ mod tests {
         {
             let pending = limiter.pending.lock_safe();
             assert!(
-                pending
-                    .get(&("t".to_string(), "r".to_string(), "rate"))
-                    .is_none(),
+                pending.get(&("t".to_string(), "r".to_string(), "rate")).is_none(),
                 "a fully-closed window (opened, expired, remainder reported) must be evicted"
             );
         }
 
         // A brand-new drop after retirement opens a FRESH window
         // immediately (not suppressed by the now-gone prior window).
-        assert!(matches!(
-            limiter.admit("t", "r", "x"),
-            GuestLogAdmit::Dropped
-        ));
+        assert!(matches!(limiter.admit("t", "r", "x"), GuestLogAdmit::Dropped));
         limiter.flush_drops();
         {
             let pending = limiter.pending.lock_safe();
-            let entry = pending
-                .get(&("t".to_string(), "r".to_string(), "rate"))
-                .unwrap();
-            assert!(
-                entry.opened,
-                "the fresh window's own opening marker must have printed"
-            );
+            let entry = pending.get(&("t".to_string(), "r".to_string(), "rate")).unwrap();
+            assert!(entry.opened, "the fresh window's own opening marker must have printed");
             assert_eq!(entry.count, 0);
         }
     }
@@ -581,30 +544,12 @@ mod tests {
             clock: Arc::new(Instant::now),
         };
         // Over the byte cap -> reason=size.
-        assert!(matches!(
-            limiter.admit("t", "r", "toolong"),
-            GuestLogAdmit::Dropped
-        ));
+        assert!(matches!(limiter.admit("t", "r", "toolong"), GuestLogAdmit::Dropped));
         // Under the byte cap but the (zero-capacity) bucket refuses -> reason=rate.
-        assert!(matches!(
-            limiter.admit("t", "r", "hi"),
-            GuestLogAdmit::Dropped
-        ));
+        assert!(matches!(limiter.admit("t", "r", "hi"), GuestLogAdmit::Dropped));
         let pending = limiter.pending.lock_safe();
-        assert_eq!(
-            pending
-                .get(&("t".to_string(), "r".to_string(), "size"))
-                .unwrap()
-                .count,
-            1
-        );
-        assert_eq!(
-            pending
-                .get(&("t".to_string(), "r".to_string(), "rate"))
-                .unwrap()
-                .count,
-            1
-        );
+        assert_eq!(pending.get(&("t".to_string(), "r".to_string(), "size")).unwrap().count, 1);
+        assert_eq!(pending.get(&("t".to_string(), "r".to_string(), "rate")).unwrap().count, 1);
     }
 
     /// Fix round 2, R9 (I1') — a carried remainder is announced on the NEXT
@@ -631,40 +576,24 @@ mod tests {
         // A's own request root: 2 drops, then A's own flush opens the
         // window (matches the doc comment: "Called once per request root").
         for _ in 0..2 {
-            assert!(matches!(
-                limiter.admit("A", "r", "x"),
-                GuestLogAdmit::Dropped
-            ));
+            assert!(matches!(limiter.admit("A", "r", "x"), GuestLogAdmit::Dropped));
         }
         limiter.flush_drops();
         {
             let pending = limiter.pending.lock_safe();
-            let entry = pending
-                .get(&("A".to_string(), "r".to_string(), "rate"))
-                .unwrap();
+            let entry = pending.get(&("A".to_string(), "r".to_string(), "rate")).unwrap();
             assert!(entry.opened, "A's own flush must have opened the window");
-            assert_eq!(
-                entry.count, 0,
-                "count resets to 0 right after the opening marker"
-            );
+            assert_eq!(entry.count, 0, "count resets to 0 right after the opening marker");
         }
 
         // 7 more drops accrue against the SAME open window — the remainder.
         for _ in 0..7 {
-            assert!(matches!(
-                limiter.admit("A", "r", "x"),
-                GuestLogAdmit::Dropped
-            ));
+            assert!(matches!(limiter.admit("A", "r", "x"), GuestLogAdmit::Dropped));
         }
         {
             let pending = limiter.pending.lock_safe();
-            let entry = pending
-                .get(&("A".to_string(), "r".to_string(), "rate"))
-                .unwrap();
-            assert_eq!(
-                entry.count, 7,
-                "sanity: the 7 post-opening drops are carried, not lost"
-            );
+            let entry = pending.get(&("A".to_string(), "r".to_string(), "rate")).unwrap();
+            assert_eq!(entry.count, 7, "sanity: the 7 post-opening drops are carried, not lost");
         }
 
         // A goes quiet: no further request from A, ever. The window expires.
@@ -677,9 +606,7 @@ mod tests {
 
         let pending = limiter.pending.lock_safe();
         assert!(
-            pending
-                .get(&("A".to_string(), "r".to_string(), "rate"))
-                .is_none(),
+            pending.get(&("A".to_string(), "r".to_string(), "rate")).is_none(),
             "R9: tenant B's flush must close out tenant A's expired, already-opened window \
              and retire it — the closing marker (n=7) is A's remainder, surfaced by ANY \
              tenant's next flush, not only a later flush by A itself; the buggy `t == tenant` \
@@ -713,10 +640,7 @@ mod tests {
 
         // 3 drops open the window at t0 (never flushed yet).
         for _ in 0..3 {
-            assert!(matches!(
-                limiter.admit("t", "r", "x"),
-                GuestLogAdmit::Dropped
-            ));
+            assert!(matches!(limiter.admit("t", "r", "x"), GuestLogAdmit::Dropped));
         }
         let t0 = *now.lock().unwrap();
 
@@ -728,10 +652,7 @@ mod tests {
 
         // 2 more drops for the SAME key, recorded strictly after expiry.
         for _ in 0..2 {
-            assert!(matches!(
-                limiter.admit("t", "r", "x"),
-                GuestLogAdmit::Dropped
-            ));
+            assert!(matches!(limiter.admit("t", "r", "x"), GuestLogAdmit::Dropped));
         }
 
         // Important 1 (review-A2A3-r3): before this drops' rollover is ever
@@ -753,10 +674,7 @@ mod tests {
                 "R10: the pre-expiry window's 3 drops must be rolled into `remainder`, not \
                  discarded, when a later drop lands after the window has already expired"
             );
-            assert_eq!(
-                entry.count, 2,
-                "sanity: the fresh window's own count is exactly the 2 post-expiry drops"
-            );
+            assert_eq!(entry.count, 2, "sanity: the fresh window's own count is exactly the 2 post-expiry drops");
         }
 
         limiter.flush_drops();
@@ -777,17 +695,12 @@ mod tests {
             let pending = limiter.pending.lock_safe();
             let entry = pending
                 .get(&("t".to_string(), "r".to_string(), "rate"))
-                .expect(
-                    "R10: the entry must survive its own flush (still inside the fresh window)",
-                );
+                .expect("R10: the entry must survive its own flush (still inside the fresh window)");
             assert_eq!(
                 entry.remainder, None,
                 "R10: the flush must emit the rolled-over closing marker and clear `remainder`"
             );
-            assert!(
-                entry.opened,
-                "R10: the flush must emit the fresh window's opening marker (marking it opened)"
-            );
+            assert!(entry.opened, "R10: the flush must emit the fresh window's opening marker (marking it opened)");
             assert_eq!(
                 entry.count, 0,
                 "R10: the fresh window's count must be reset to 0 once its opening marker, \
@@ -867,13 +780,7 @@ mod tests {
         assert_eq!(limiter.rate_per_sec, 20, "default RESTACT_GUEST_LOG_RATE_PER_SEC");
         assert_eq!(limiter.burst, 50, "default RESTACT_GUEST_LOG_BURST");
         let ceiling = limiter.ceiling.lock_safe();
-        assert_eq!(
-            ceiling.capacity, 200.0,
-            "default RESTACT_GUEST_LOG_CEILING_PER_SEC (bucket capacity)"
-        );
-        assert_eq!(
-            ceiling.rate_per_sec, 200.0,
-            "default RESTACT_GUEST_LOG_CEILING_PER_SEC (bucket refill rate)"
-        );
+        assert_eq!(ceiling.capacity, 200.0, "default RESTACT_GUEST_LOG_CEILING_PER_SEC (bucket capacity)");
+        assert_eq!(ceiling.rate_per_sec, 200.0, "default RESTACT_GUEST_LOG_CEILING_PER_SEC (bucket refill rate)");
     }
 }

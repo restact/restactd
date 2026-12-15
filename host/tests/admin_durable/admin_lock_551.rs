@@ -80,7 +80,8 @@ fn send(base: &str, method: &str, path: &str, ctype: &str, body: &[u8]) -> (u16,
 }
 
 fn send_h(base: &str, method: &str, path: &str, ctype: &str, body: &[u8], headers: &[(&str, &str)]) -> (u16, String) {
-    let mut b = ureq::http::Request::builder().method(method).uri(format!("{base}{path}")).header("Content-Type", ctype);
+    let mut b =
+        ureq::http::Request::builder().method(method).uri(format!("{base}{path}")).header("Content-Type", ctype);
     for (k, v) in headers {
         b = b.header(*k, *v);
     }
@@ -192,7 +193,10 @@ fn reset_during_checkpoint(backend: &[(&str, &str)]) {
     // D5: a reset that finds a checkpoint running is refused, never queued.
     assert_eq!(reset_status, 409, "reset during a checkpoint: {reset_body}");
     assert!(reset_body.contains("conflict"), "problem type `conflict`: {reset_body}");
-    assert!(reset_body.to_lowercase().contains("checkpoint"), "the detail names the operation in progress: {reset_body}");
+    assert!(
+        reset_body.to_lowercase().contains("checkpoint"),
+        "the detail names the operation in progress: {reset_body}"
+    );
 
     assert_eq!(cp_status, 200, "the checkpoint finishes: {cp_body}");
     let snap = only_snapshot(ckpt.path());
@@ -465,10 +469,8 @@ fn anonymous_checkpoint_during_a_reset_is_401_not_409() {
     let rpause = private_tempdir::private_tempdir();
     std::fs::write(pause.path().join("release"), b"").unwrap();
     let rp = rpause.path().to_str().unwrap().to_string();
-    let env: Vec<(&str, &str)> = vec![
-        ("RESTACT_TEST_RESET_PAUSE_DIR", &rp),
-        ("RESTACT_TRUSTED_IDENTITY_HEADER", "x-test-user"),
-    ];
+    let env: Vec<(&str, &str)> =
+        vec![("RESTACT_TEST_RESET_PAUSE_DIR", &rp), ("RESTACT_TRUSTED_IDENTITY_HEADER", "x-test-user")];
     let h = boot(data.path(), ckpt.path(), pause.path(), &env);
     let base = h.base.clone();
     let reset = std::thread::spawn(move || {

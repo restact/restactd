@@ -34,16 +34,11 @@ pub(crate) const DEFAULT_FACET_HINT: &str = "the dedicated verb and policy calls
 fn segment_ok(segment: &str) -> bool {
     segment != "."
         && segment != ".."
-        && segment
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '~' | '-' | '{' | '}'))
+        && segment.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '~' | '-' | '{' | '}'))
 }
 
 fn verb_ok(verb: &str) -> bool {
-    !verb.is_empty()
-        && verb
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    !verb.is_empty() && verb.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
 }
 
 fn unsafe_route(route: &str, why: &str) -> String {
@@ -69,10 +64,7 @@ pub fn check_route(route: &str) -> Result<(), String> {
     }
     for segment in object.split('/').filter(|s| !s.is_empty()) {
         if !segment_ok(segment) {
-            return Err(unsafe_route(
-                route,
-                &format!("the object path segment '{segment}' is not allowed"),
-            ));
+            return Err(unsafe_route(route, &format!("the object path segment '{segment}' is not allowed")));
         }
     }
     Ok(())
@@ -81,11 +73,7 @@ pub fn check_route(route: &str) -> Result<(), String> {
 /// The object path with its empty segments dropped (`demo/`, `/demo`, `demo//` are all
 /// `demo`, as the host's `split_segments` reads them).
 pub fn drop_empty_segments(object: &str) -> String {
-    object
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("/")
+    object.split('/').filter(|s| !s.is_empty()).collect::<Vec<_>>().join("/")
 }
 
 /// A refused route, as a typed error so a caller can answer it as the caller's own input
@@ -123,8 +111,7 @@ pub(crate) fn check_data_url(path_and_query: &str) -> Result<(), UnsafeRoute> {
 /// the message.
 pub fn check_data_path(field: &str, path: &str, hint: &str) -> Result<(), String> {
     let lower = path.to_ascii_lowercase();
-    let facet = path.contains(['?', '#', ':'])
-        || ["%3a", "%3f", "%23"].iter().any(|enc| lower.contains(enc));
+    let facet = path.contains(['?', '#', ':']) || ["%3a", "%3f", "%23"].iter().any(|enc| lower.contains(enc));
     if facet {
         return Err(format!(
             "'{field}' ({path:?}) is not a plain object path: '?', '#' and ':' (even \
@@ -192,10 +179,7 @@ pub enum RouteKind {
     /// Two entries that rank equally (the same exact route, or identically shaped templates)
     /// disagree on kind, so the method is not decidable from discovery. Carries both
     /// entries as `(route text, kind)`.
-    Conflict {
-        first: (String, VerbKind),
-        second: (String, VerbKind),
-    },
+    Conflict { first: (String, VerbKind), second: (String, VerbKind) },
 }
 
 impl RouteKind {
@@ -345,11 +329,7 @@ pub(crate) fn template_outranks(a: &str, b: &str) -> bool {
 /// arguments — both a concrete route and a wildcard template split the same way.
 pub fn route_segments(route: &str) -> (Vec<&str>, &str) {
     let (object, verb) = route.rsplit_once(':').unwrap_or((route, ""));
-    let segments = if object.is_empty() {
-        Vec::new()
-    } else {
-        object.split('/').collect()
-    };
+    let segments = if object.is_empty() { Vec::new() } else { object.split('/').collect() };
     (segments, verb)
 }
 
@@ -375,10 +355,7 @@ pub fn route_matches_template(concrete: &str, candidate: &str) -> bool {
     if concrete_verb != candidate_verb || concrete_segs.len() != candidate_segs.len() {
         return false;
     }
-    concrete_segs
-        .iter()
-        .zip(candidate_segs.iter())
-        .all(|(c, t)| is_param_segment(t) || c == t)
+    concrete_segs.iter().zip(candidate_segs.iter()).all(|(c, t)| is_param_segment(t) || c == t)
 }
 
 #[cfg(test)]
@@ -424,20 +401,11 @@ mod tests {
 
     #[test]
     fn data_path_refuses_facets_and_unsafe_characters() {
-        for p in [
-            "a?b", "a#b", "a:b", "a%3Ab", "a%3fb", "a%23b", "a%2Fb", "a\\b", "a/../b", "a/./b",
-            "a\nb",
-        ] {
-            assert!(
-                check_data_path("path", p, DEFAULT_FACET_HINT).is_err(),
-                "{p}"
-            );
+        for p in ["a?b", "a#b", "a:b", "a%3Ab", "a%3fb", "a%23b", "a%2Fb", "a\\b", "a/../b", "a/./b", "a\nb"] {
+            assert!(check_data_path("path", p, DEFAULT_FACET_HINT).is_err(), "{p}");
         }
         for p in ["ws/a/b", "ws/a.b/c-d_e", "library/book/1", "a", "ws/"] {
-            assert!(
-                check_data_path("path", p, DEFAULT_FACET_HINT).is_ok(),
-                "{p}"
-            );
+            assert!(check_data_path("path", p, DEFAULT_FACET_HINT).is_ok(), "{p}");
         }
     }
 }

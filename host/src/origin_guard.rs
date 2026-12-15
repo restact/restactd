@@ -41,12 +41,7 @@ pub(crate) struct HostAllowlist {
 
 impl HostAllowlist {
     pub(crate) fn parse(raw: Option<&str>) -> Result<Self, String> {
-        let entries: Vec<&str> = raw
-            .unwrap_or("")
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
+        let entries: Vec<&str> = raw.unwrap_or("").split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
         if entries.is_empty() {
             return Ok(Self { configured: false, any: false, extra: Vec::new(), typed: Vec::new() });
         }
@@ -152,10 +147,7 @@ fn validate_entry(e: &str) -> Result<String, String> {
     if lower.starts_with('.') {
         return bad("must not start with a dot (suffix forms are not supported)");
     }
-    if !lower
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.' || b == b'_')
-    {
+    if !lower.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.' || b == b'_') {
         return bad("is not a valid host name");
     }
     Ok(lower)
@@ -185,13 +177,7 @@ impl CorsOrigins {
         if raw == "*" {
             return Self::Any;
         }
-        Self::List(
-            raw.split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .filter_map(|s| s.parse().ok())
-                .collect(),
-        )
+        Self::List(raw.split(',').map(str::trim).filter(|s| !s.is_empty()).filter_map(|s| s.parse().ok()).collect())
     }
 }
 
@@ -273,9 +259,7 @@ pub(crate) async fn host_guard(State(state): State<Arc<AppState>>, req: Request,
     if path == "/healthz" || path == "/readyz" {
         return next.run(req).await;
     }
-    let invalid = |detail: &str| {
-        problem(StatusCode::BAD_REQUEST, "invalid-input", detail.to_string(), "/v1")
-    };
+    let invalid = |detail: &str| problem(StatusCode::BAD_REQUEST, "invalid-input", detail.to_string(), "/v1");
     let mut authorities: Vec<String> = Vec::new();
     let mut hosts = req.headers().get_all(HOST).iter();
     if let Some(first) = hosts.next() {
@@ -342,9 +326,7 @@ fn is_same_origin(req: &Request, cors: &CorsOrigins) -> bool {
     let Ok(origin) = origin.to_str() else {
         return false;
     };
-    let rest = origin
-        .strip_prefix("http://")
-        .or_else(|| origin.strip_prefix("https://"));
+    let rest = origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://"));
     let Some(rest) = rest else {
         return false;
     };
@@ -373,10 +355,7 @@ fn preflight_proven(req: &Request) -> bool {
     };
     let essence = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
     !essence.is_empty()
-        && !matches!(
-            essence.as_str(),
-            "application/x-www-form-urlencoded" | "multipart/form-data" | "text/plain"
-        )
+        && !matches!(essence.as_str(), "application/x-www-form-urlencoded" | "multipart/form-data" | "text/plain")
 }
 
 /// D3: refuse a browser cross-origin unsafe request (and any cross-origin `/mcp` request while the facet is mounted, ADR-0093 D5).

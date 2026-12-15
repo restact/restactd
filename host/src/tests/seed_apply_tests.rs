@@ -78,9 +78,15 @@ struct DepthCoord {
 }
 
 impl Coordinator for DepthCoord {
-    fn lock_for(&self, key: &str) -> Arc<Mutex<()>> { self.inner.lock_for(key) }
-    fn stripe_of(&self, key: &str) -> usize { self.inner.stripe_of(key) }
-    fn spans_nodes(&self) -> bool { true }
+    fn lock_for(&self, key: &str) -> Arc<Mutex<()>> {
+        self.inner.lock_for(key)
+    }
+    fn stripe_of(&self, key: &str) -> usize {
+        self.inner.stripe_of(key)
+    }
+    fn spans_nodes(&self) -> bool {
+        true
+    }
     fn with_locks(&self, keys: &[&str], body: &mut dyn FnMut() -> Result<(), InvokeError>) -> Result<(), InvokeError> {
         let keys: Vec<String> = keys.iter().map(|k| k.to_string()).collect();
         self.inner.with_locks(&keys.iter().map(String::as_str).collect::<Vec<_>>(), &mut || {
@@ -90,10 +96,18 @@ impl Coordinator for DepthCoord {
             r
         })
     }
-    fn claim_schedule(&self, rec: &crate::store::RegistrationRecord, prev: u64) -> std::io::Result<Option<u64>> { self.inner.claim_schedule(rec, prev) }
-    fn claim_subscription_fire(&self, id: &str, seq: u64) -> bool { self.inner.claim_subscription_fire(id, seq) }
-    fn notify_registry_change(&self, route: &str) { self.inner.notify_registry_change(route) }
-    fn notify_registration_change(&self) { self.inner.notify_registration_change() }
+    fn claim_schedule(&self, rec: &crate::store::RegistrationRecord, prev: u64) -> std::io::Result<Option<u64>> {
+        self.inner.claim_schedule(rec, prev)
+    }
+    fn claim_subscription_fire(&self, id: &str, seq: u64) -> bool {
+        self.inner.claim_subscription_fire(id, seq)
+    }
+    fn notify_registry_change(&self, route: &str) {
+        self.inner.notify_registry_change(route)
+    }
+    fn notify_registration_change(&self) {
+        self.inner.notify_registration_change()
+    }
 }
 
 /// A real executor that reports each prepare, commit and object write to the probe.
@@ -103,103 +117,346 @@ struct SpyExec {
 }
 
 impl Executor for SpyExec {
-    fn identity_disclosed(&self) -> bool { self.inner.identity_disclosed() }
-    fn verb_creation_gate(&self, route: &str, owner: &str) -> Result<(), crate::quota::VerbCapRefusal> { self.inner.verb_creation_gate(route, owner) }
-    fn deploy(&self, route: &str, wasm: &[u8], opts: DeployOptions) -> Result<DeployInfo, DeployError> { self.inner.deploy(route, wasm, opts) }
-    fn deploy_source(&self, route: &str, source: &[u8], opts: DeployOptions) -> Result<DeployInfo, DeployError> { self.inner.deploy_source(route, source, opts) }
-    fn withdraw_script_runtime(&self, mt: &str) { self.inner.withdraw_script_runtime(mt) }
-    fn register_script_runtime(&self, mt: &str, wasm: &[u8]) -> Result<String, crate::wasm_exec::RunnerRegisterError> { self.inner.register_script_runtime(mt, wasm) }
-    fn prepare_deploy(&self, route: &str, bytes: &[u8], want_wasm: bool, opts: &DeployOptions) -> Result<crate::wasm_exec::PreparedDeploy, DeployError> {
+    fn identity_disclosed(&self) -> bool {
+        self.inner.identity_disclosed()
+    }
+    fn verb_creation_gate(&self, route: &str, owner: &str) -> Result<(), crate::quota::VerbCapRefusal> {
+        self.inner.verb_creation_gate(route, owner)
+    }
+    fn deploy(&self, route: &str, wasm: &[u8], opts: DeployOptions) -> Result<DeployInfo, DeployError> {
+        self.inner.deploy(route, wasm, opts)
+    }
+    fn deploy_source(&self, route: &str, source: &[u8], opts: DeployOptions) -> Result<DeployInfo, DeployError> {
+        self.inner.deploy_source(route, source, opts)
+    }
+    fn withdraw_script_runtime(&self, mt: &str) {
+        self.inner.withdraw_script_runtime(mt)
+    }
+    fn register_script_runtime(&self, mt: &str, wasm: &[u8]) -> Result<String, crate::wasm_exec::RunnerRegisterError> {
+        self.inner.register_script_runtime(mt, wasm)
+    }
+    fn prepare_deploy(
+        &self,
+        route: &str,
+        bytes: &[u8],
+        want_wasm: bool,
+        opts: &DeployOptions,
+    ) -> Result<crate::wasm_exec::PreparedDeploy, DeployError> {
         self.probe.on_prepare(route);
         let race = self.probe.race.lock().unwrap().take();
         if let Some((r, theirs, by)) = race.filter(|(r, _, _)| r == route) {
             let policy = crate::policy::Policy::default_for(&by);
-            self.inner.deploy(&r, &theirs, DeployOptions { deployed_by: Some(by), policy, ..wait_opts() }).expect("the racing deploy");
+            self.inner
+                .deploy(&r, &theirs, DeployOptions { deployed_by: Some(by), policy, ..wait_opts() })
+                .expect("the racing deploy");
         }
         self.inner.prepare_deploy(route, bytes, want_wasm, opts)
     }
-    fn commit_deploy(&self, route: &str, bytes: &[u8], prepared: crate::wasm_exec::PreparedDeploy, opts: DeployOptions) -> Result<DeployInfo, DeployError> {
+    fn commit_deploy(
+        &self,
+        route: &str,
+        bytes: &[u8],
+        prepared: crate::wasm_exec::PreparedDeploy,
+        opts: DeployOptions,
+    ) -> Result<DeployInfo, DeployError> {
         self.probe.on_commit(route);
         self.inner.commit_deploy(route, bytes, prepared, opts)
     }
-    fn replay_floor(&self, topic: &str) -> Result<u64, InvokeError> { self.inner.replay_floor(topic) }
-    fn invoke(&self, route: &str, required: Option<VerbKind>, principal: &crate::auth::Principal, input: Vec<u8>) -> Result<Vec<u8>, InvokeError> {
+    fn replay_floor(&self, topic: &str) -> Result<u64, InvokeError> {
+        self.inner.replay_floor(topic)
+    }
+    fn invoke(
+        &self,
+        route: &str,
+        required: Option<VerbKind>,
+        principal: &crate::auth::Principal,
+        input: Vec<u8>,
+    ) -> Result<Vec<u8>, InvokeError> {
         self.inner.invoke(route, required, principal, input)
     }
-    fn invoke_http(&self, route: &str, required: Option<VerbKind>, principal: &crate::auth::Principal, input: Vec<u8>, entry: crate::http_verb::frame::HttpEntry) -> Result<crate::http_verb::frame::HttpOutcome, InvokeError> {
+    fn invoke_http(
+        &self,
+        route: &str,
+        required: Option<VerbKind>,
+        principal: &crate::auth::Principal,
+        input: Vec<u8>,
+        entry: crate::http_verb::frame::HttpEntry,
+    ) -> Result<crate::http_verb::frame::HttpOutcome, InvokeError> {
         self.inner.invoke_http(route, required, principal, input, entry)
     }
-    fn descriptors(&self) -> Vec<crate::registry::VerbInfo> { self.inner.descriptors() }
-    fn script_languages(&self) -> Vec<String> { self.inner.script_languages() }
-    fn resolve_kind(&self, route: &str) -> Option<VerbKind> { self.inner.resolve_kind(route) }
-    fn resolve_defining_route(&self, route: &str) -> Option<String> { self.inner.resolve_defining_route(route) }
-    fn verb_policy(&self, route: &str) -> Option<crate::policy::Policy> { self.inner.verb_policy(route) }
-    fn verb_registration_at(&self, route: &str) -> Option<ExactRegistration> { self.inner.verb_registration_at(route) }
-    fn native_write_conflict(&self, route: &str, write: crate::registry::NativeWrite) -> Option<crate::registry::NativeConflict> { self.inner.native_write_conflict(route, write) }
-    fn verb_code(&self, route: &str) -> Option<(Vec<u8>, String)> { self.inner.verb_code(route) }
-    fn verb_source(&self, route: &str) -> Option<(Vec<u8>, String, String)> { self.inner.verb_source(route) }
-    fn verb_info(&self, route: &str) -> Option<crate::registry::VerbInfo> { self.inner.verb_info(route) }
-    fn set_advertised_features(&self, features: std::sync::Arc<std::collections::BTreeSet<String>>) { self.inner.set_advertised_features(features) }
-    fn advertised_features(&self) -> Option<std::sync::Arc<std::collections::BTreeSet<String>>> { self.inner.advertised_features() }
-    fn verb_paused(&self, route: &str) -> bool { self.inner.verb_paused(route) }
-    fn replace_code(&self, route: &str, wasm: &[u8], by: Option<String>, via: Option<crate::store::DelegatedWrite>, hint: Option<crate::wasm_exec::PreparedReplace>) -> Option<Result<DeployInfo, DeployError>> { self.inner.replace_code(route, wasm, by, via, hint) }
-    fn replace_source(&self, route: &str, source: &[u8], mt: &str, by: Option<String>, via: Option<crate::store::DelegatedWrite>, hint: Option<crate::wasm_exec::PreparedReplace>) -> Option<Result<DeployInfo, DeployError>> {
+    fn descriptors(&self) -> Vec<crate::registry::VerbInfo> {
+        self.inner.descriptors()
+    }
+    fn script_languages(&self) -> Vec<String> {
+        self.inner.script_languages()
+    }
+    fn resolve_kind(&self, route: &str) -> Option<VerbKind> {
+        self.inner.resolve_kind(route)
+    }
+    fn resolve_defining_route(&self, route: &str) -> Option<String> {
+        self.inner.resolve_defining_route(route)
+    }
+    fn verb_policy(&self, route: &str) -> Option<crate::policy::Policy> {
+        self.inner.verb_policy(route)
+    }
+    fn verb_registration_at(&self, route: &str) -> Option<ExactRegistration> {
+        self.inner.verb_registration_at(route)
+    }
+    fn native_write_conflict(
+        &self,
+        route: &str,
+        write: crate::registry::NativeWrite,
+    ) -> Option<crate::registry::NativeConflict> {
+        self.inner.native_write_conflict(route, write)
+    }
+    fn verb_code(&self, route: &str) -> Option<(Vec<u8>, String)> {
+        self.inner.verb_code(route)
+    }
+    fn verb_source(&self, route: &str) -> Option<(Vec<u8>, String, String)> {
+        self.inner.verb_source(route)
+    }
+    fn verb_info(&self, route: &str) -> Option<crate::registry::VerbInfo> {
+        self.inner.verb_info(route)
+    }
+    fn set_advertised_features(&self, features: std::sync::Arc<std::collections::BTreeSet<String>>) {
+        self.inner.set_advertised_features(features)
+    }
+    fn advertised_features(&self) -> Option<std::sync::Arc<std::collections::BTreeSet<String>>> {
+        self.inner.advertised_features()
+    }
+    fn verb_paused(&self, route: &str) -> bool {
+        self.inner.verb_paused(route)
+    }
+    fn replace_code(
+        &self,
+        route: &str,
+        wasm: &[u8],
+        by: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
+        hint: Option<crate::wasm_exec::PreparedReplace>,
+    ) -> Option<Result<DeployInfo, DeployError>> {
+        self.inner.replace_code(route, wasm, by, via, hint)
+    }
+    fn replace_source(
+        &self,
+        route: &str,
+        source: &[u8],
+        mt: &str,
+        by: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
+        hint: Option<crate::wasm_exec::PreparedReplace>,
+    ) -> Option<Result<DeployInfo, DeployError>> {
         self.inner.replace_source(route, source, mt, by, via, hint)
     }
-    fn prepare_replace(&self, route: &str, bytes: &[u8], mt: Option<&str>) -> Option<crate::wasm_exec::PreparedReplace> { self.inner.prepare_replace(route, bytes, mt) }
-    fn prepare_rollback(&self, route: &str, sha: &str, src: Option<&str>, mt: Option<&str>) -> Option<crate::wasm_exec::PreparedReplace> { self.inner.prepare_rollback(route, sha, src, mt) }
-    fn set_policy(&self, route: &str, policy: crate::policy::Policy, by: Option<String>, via: Option<crate::store::DelegatedWrite>) -> Option<Result<(), DeployError>> {
+    fn prepare_replace(
+        &self,
+        route: &str,
+        bytes: &[u8],
+        mt: Option<&str>,
+    ) -> Option<crate::wasm_exec::PreparedReplace> {
+        self.inner.prepare_replace(route, bytes, mt)
+    }
+    fn prepare_rollback(
+        &self,
+        route: &str,
+        sha: &str,
+        src: Option<&str>,
+        mt: Option<&str>,
+    ) -> Option<crate::wasm_exec::PreparedReplace> {
+        self.inner.prepare_rollback(route, sha, src, mt)
+    }
+    fn set_policy(
+        &self,
+        route: &str,
+        policy: crate::policy::Policy,
+        by: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
+    ) -> Option<Result<(), DeployError>> {
         self.inner.set_policy(route, policy, by, via)
     }
-    fn verb_props(&self, route: &str) -> Option<Vec<crate::store::PropertyDefRecord>> { self.inner.verb_props(route) }
-    fn set_properties(&self, route: &str, props: Vec<crate::store::PropertyDefRecord>, writer: Option<String>, via: Option<crate::store::DelegatedWrite>) -> Option<Result<(), DeployError>> { self.inner.set_properties(route, props, writer, via) }
-    fn reown(&self, route: &str, from: &str, to: &str) -> Option<Result<ReownVerbOutcome, DeployError>> { self.inner.reown(route, from, to) }
-    fn verb_history(&self, route: &str) -> Option<crate::store::DeploymentRecord> { self.inner.verb_history(route) }
-    fn rollback(&self, route: &str, sha: &str, src: Option<&str>, mt: Option<&str>, by: Option<String>, via: Option<crate::store::DelegatedWrite>, hint: Option<crate::wasm_exec::PreparedReplace>) -> Option<Result<DeployInfo, DeployError>> {
+    fn verb_props(&self, route: &str) -> Option<Vec<crate::store::PropertyDefRecord>> {
+        self.inner.verb_props(route)
+    }
+    fn set_properties(
+        &self,
+        route: &str,
+        props: Vec<crate::store::PropertyDefRecord>,
+        writer: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
+    ) -> Option<Result<(), DeployError>> {
+        self.inner.set_properties(route, props, writer, via)
+    }
+    fn reown(&self, route: &str, from: &str, to: &str) -> Option<Result<ReownVerbOutcome, DeployError>> {
+        self.inner.reown(route, from, to)
+    }
+    fn verb_history(&self, route: &str) -> Option<crate::store::DeploymentRecord> {
+        self.inner.verb_history(route)
+    }
+    fn rollback(
+        &self,
+        route: &str,
+        sha: &str,
+        src: Option<&str>,
+        mt: Option<&str>,
+        by: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
+        hint: Option<crate::wasm_exec::PreparedReplace>,
+    ) -> Option<Result<DeployInfo, DeployError>> {
         self.inner.rollback(route, sha, src, mt, by, via, hint)
     }
-    fn remove(&self, route: &str) -> Option<Result<(), DeployError>> { self.inner.remove(route) }
-    fn reload_route(&self, route: &str) { self.inner.reload_route(route) }
-    fn refresh_held(&self, route: &str) -> std::io::Result<()> { self.inner.refresh_held(route) }
-    fn refresh_definitions(&self, route: &str) -> std::io::Result<()> { self.inner.refresh_definitions(route) }
-    fn reload_all(&self) { self.inner.reload_all() }
-    fn reset(&self) -> Result<(), InvokeError> { self.inner.reset() }
-    fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()> { self.inner.checkpoint(dest) }
-    fn object_get(&self, p: &str, who: &crate::auth::Principal) -> Option<crate::store::Attrs> { self.inner.object_get(p, who) }
-    fn object_put(&self, p: &str, who: &crate::auth::Principal, incoming: crate::store::Attrs, pre: Option<crate::Preconditions>) -> Result<bool, InvokeError> {
+    fn remove(&self, route: &str) -> Option<Result<(), DeployError>> {
+        self.inner.remove(route)
+    }
+    fn reload_route(&self, route: &str) {
+        self.inner.reload_route(route)
+    }
+    fn refresh_held(&self, route: &str) -> std::io::Result<()> {
+        self.inner.refresh_held(route)
+    }
+    fn refresh_definitions(&self, route: &str) -> std::io::Result<()> {
+        self.inner.refresh_definitions(route)
+    }
+    fn reload_all(&self) {
+        self.inner.reload_all()
+    }
+    fn reset(&self) -> Result<(), InvokeError> {
+        self.inner.reset()
+    }
+    fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()> {
+        self.inner.checkpoint(dest)
+    }
+    fn object_get(&self, p: &str, who: &crate::auth::Principal) -> Option<crate::store::Attrs> {
+        self.inner.object_get(p, who)
+    }
+    fn object_put(
+        &self,
+        p: &str,
+        who: &crate::auth::Principal,
+        incoming: crate::store::Attrs,
+        pre: Option<crate::Preconditions>,
+    ) -> Result<bool, InvokeError> {
         self.probe.on_object_put(p);
         self.inner.object_put(p, who, incoming, pre)
     }
-    fn object_put_origin(&self, p: &str, who: &crate::auth::Principal, incoming: crate::store::Attrs, removals: std::collections::BTreeSet<String>, pre: Option<crate::Preconditions>, origin: crate::ancestry_guard::CreateOrigin) -> Result<bool, InvokeError> {
+    fn object_put_origin(
+        &self,
+        p: &str,
+        who: &crate::auth::Principal,
+        incoming: crate::store::Attrs,
+        removals: std::collections::BTreeSet<String>,
+        pre: Option<crate::Preconditions>,
+        origin: crate::ancestry_guard::CreateOrigin,
+    ) -> Result<bool, InvokeError> {
         self.inner.object_put_origin(p, who, incoming, removals, pre, origin)
     }
-    fn query_objects(&self, prefix: &str, order_by: Option<&str>, descending: bool, predicate: Option<(&str, &str)>, limit: usize, token: Option<&str>, who: &crate::auth::Principal)
-        -> Result<(Vec<crate::store::QueryObject>, Option<String>), crate::PageTokenError> {
+    fn query_objects(
+        &self,
+        prefix: &str,
+        order_by: Option<&str>,
+        descending: bool,
+        predicate: Option<(&str, &str)>,
+        limit: usize,
+        token: Option<&str>,
+        who: &crate::auth::Principal,
+    ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), crate::PageTokenError> {
         self.inner.query_objects(prefix, order_by, descending, predicate, limit, token, who)
     }
-    fn object_put_blob_origin(&self, p: &str, who: &crate::auth::Principal, ct: &str, bytes: Vec<u8>, pre: Option<crate::Preconditions>, origin: crate::ancestry_guard::CreateOrigin) -> Result<bool, InvokeError> { self.inner.object_put_blob_origin(p, who, ct, bytes, pre, origin) }
-    fn object_provenance(&self, p: &str, who: &crate::auth::Principal) -> Result<Option<serde_json::Value>, InvokeError> { self.inner.object_provenance(p, who) }
-    fn object_get_blob_checked(&self, p: &str, who: &crate::auth::Principal) -> Result<Option<(String, Vec<u8>)>, InvokeError> { self.inner.object_get_blob_checked(p, who) }
-    fn object_directly_readable(&self, p: &str, who: &crate::auth::Principal) -> bool { self.inner.object_directly_readable(p, who) }
-    fn object_directly_readable_checked(&self, p: &str, who: &crate::auth::Principal) -> Result<bool, InvokeError> { self.inner.object_directly_readable_checked(p, who) }
-    fn object_write_allowed_checked(&self, p: &str, who: &crate::auth::Principal) -> Result<bool, InvokeError> { self.inner.object_write_allowed_checked(p, who) }
-    fn readers_can_read(&self, p: &str, who: &crate::auth::Principal) -> bool { self.inner.readers_can_read(p, who) }
-    fn object_get_repr(&self, p: &str, who: &crate::auth::Principal) -> ObjectRepr { self.inner.object_get_repr(p, who) }
-    fn object_owner(&self, p: &str) -> Result<Option<String>, InvokeError> { self.inner.object_owner(p) }
-    fn object_policy(&self, p: &str, who: &crate::auth::Principal, raw: bool) -> Result<Option<(String, crate::store::ObjectPolicyRecord, Option<String>)>, InvokeError> {
+    fn object_put_blob_origin(
+        &self,
+        p: &str,
+        who: &crate::auth::Principal,
+        ct: &str,
+        bytes: Vec<u8>,
+        pre: Option<crate::Preconditions>,
+        origin: crate::ancestry_guard::CreateOrigin,
+    ) -> Result<bool, InvokeError> {
+        self.inner.object_put_blob_origin(p, who, ct, bytes, pre, origin)
+    }
+    fn object_provenance(
+        &self,
+        p: &str,
+        who: &crate::auth::Principal,
+    ) -> Result<Option<serde_json::Value>, InvokeError> {
+        self.inner.object_provenance(p, who)
+    }
+    fn object_get_blob_checked(
+        &self,
+        p: &str,
+        who: &crate::auth::Principal,
+    ) -> Result<Option<(String, Vec<u8>)>, InvokeError> {
+        self.inner.object_get_blob_checked(p, who)
+    }
+    fn object_directly_readable(&self, p: &str, who: &crate::auth::Principal) -> bool {
+        self.inner.object_directly_readable(p, who)
+    }
+    fn object_directly_readable_checked(&self, p: &str, who: &crate::auth::Principal) -> Result<bool, InvokeError> {
+        self.inner.object_directly_readable_checked(p, who)
+    }
+    fn object_write_allowed_checked(&self, p: &str, who: &crate::auth::Principal) -> Result<bool, InvokeError> {
+        self.inner.object_write_allowed_checked(p, who)
+    }
+    fn readers_can_read(&self, p: &str, who: &crate::auth::Principal) -> bool {
+        self.inner.readers_can_read(p, who)
+    }
+    fn object_get_repr(&self, p: &str, who: &crate::auth::Principal) -> ObjectRepr {
+        self.inner.object_get_repr(p, who)
+    }
+    fn object_owner(&self, p: &str) -> Result<Option<String>, InvokeError> {
+        self.inner.object_owner(p)
+    }
+    fn object_policy(
+        &self,
+        p: &str,
+        who: &crate::auth::Principal,
+        raw: bool,
+    ) -> Result<Option<(String, crate::store::ObjectPolicyRecord, Option<String>)>, InvokeError> {
         self.inner.object_policy(p, who, raw)
     }
-    fn object_own_policy_raw(&self, p: &str) -> Option<String> { self.inner.object_own_policy_raw(p) }
-    fn accessor_read_advisory(&self, r: &str, who: &crate::auth::Principal, anon: bool) -> Option<crate::executors::AccessorAdvisory> { self.inner.accessor_read_advisory(r, who, anon) }
-    fn object_delete(&self, p: &str, who: &crate::auth::Principal, cascade: bool, pre: Option<&crate::Preconditions>) -> Result<(), InvokeError> {
+    fn object_own_policy_raw(&self, p: &str) -> Option<String> {
+        self.inner.object_own_policy_raw(p)
+    }
+    fn accessor_read_advisory(
+        &self,
+        r: &str,
+        who: &crate::auth::Principal,
+        anon: bool,
+    ) -> Option<crate::executors::AccessorAdvisory> {
+        self.inner.accessor_read_advisory(r, who, anon)
+    }
+    fn object_delete(
+        &self,
+        p: &str,
+        who: &crate::auth::Principal,
+        cascade: bool,
+        pre: Option<&crate::Preconditions>,
+    ) -> Result<(), InvokeError> {
         self.inner.object_delete(p, who, cascade, pre)
     }
-    fn quota_exceeded(&self, tenant: &str) -> Option<crate::quota::QuotaHit> { self.inner.quota_exceeded(tenant) }
-    fn quota_debit(&self, tenant: &str, fuel: u64) { self.inner.quota_debit(tenant, fuel) }
-    fn secret_mount_put(&self, p: &str, who: &crate::auth::Principal, value: zeroize::Zeroizing<Vec<u8>>, other: crate::store::Attrs, pre: &crate::Preconditions) -> Result<bool, InvokeError> {
+    fn quota_exceeded(&self, tenant: &str) -> Option<crate::quota::QuotaHit> {
+        self.inner.quota_exceeded(tenant)
+    }
+    fn quota_debit(&self, tenant: &str, fuel: u64) {
+        self.inner.quota_debit(tenant, fuel)
+    }
+    fn secret_mount_put(
+        &self,
+        p: &str,
+        who: &crate::auth::Principal,
+        value: zeroize::Zeroizing<Vec<u8>>,
+        other: crate::store::Attrs,
+        pre: &crate::Preconditions,
+    ) -> Result<bool, InvokeError> {
         self.inner.secret_mount_put(p, who, value, other, pre)
     }
-    fn secret_mount_delete(&self, p: &str, who: &crate::auth::Principal, pre: &crate::Preconditions, cascade: bool) -> Result<(), InvokeError> { self.inner.secret_mount_delete(p, who, pre, cascade) }
+    fn secret_mount_delete(
+        &self,
+        p: &str,
+        who: &crate::auth::Principal,
+        pre: &crate::Preconditions,
+        cascade: bool,
+    ) -> Result<(), InvokeError> {
+        self.inner.secret_mount_delete(p, who, pre, cascade)
+    }
 }
 
 struct Rig {
@@ -222,14 +479,18 @@ fn rig_with(binding: ObjectBinding, setup: impl FnOnce(&WasmtimeExecutor)) -> Ri
     let st = crate::tests::http_tests::mk_state_bound(exec, None, Default::default(), binding);
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.store = store.clone();
-    st.coordinator = Arc::new(DepthCoord { inner: InProcessCoordinator::new(store.clone()).expect("coordinator"), probe: probe.clone() });
+    st.coordinator = Arc::new(DepthCoord {
+        inner: InProcessCoordinator::new(store.clone()).expect("coordinator"),
+        probe: probe.clone(),
+    });
     Rig { st: Arc::new(st), probe, store }
 }
 
 /// A bundle directory: the manifest over `entries` and the files beside it.
 fn bundle(entries: Vec<Value>, files: &[(&str, &[u8])]) -> tempfile::TempDir {
     let d = tempfile::tempdir().expect("tempdir");
-    std::fs::write(d.path().join("restact-seed.json"), json!({ "restact_seed": 1, "entries": entries }).to_string()).expect("manifest");
+    std::fs::write(d.path().join("restact-seed.json"), json!({ "restact_seed": 1, "entries": entries }).to_string())
+        .expect("manifest");
     for (name, bytes) in files {
         let p = d.path().join(name);
         std::fs::create_dir_all(p.parent().unwrap()).expect("mkdir");
@@ -250,13 +511,17 @@ fn apply(r: &Rig, plan: &SeedPlan) -> Result<(), String> {
 /// foreign deploy records the deployer and makes it the policy owner.
 fn deploy_as(r: &Rig, route: &str, wasm: &[u8], by: Option<&str>) {
     let policy = crate::policy::Policy::default_for(by.unwrap_or("anonymous"));
-    r.st.exec.deploy(route, wasm, DeployOptions { deployed_by: by.map(String::from), policy, ..wait_opts() }).expect("setup deploy");
+    r.st.exec
+        .deploy(route, wasm, DeployOptions { deployed_by: by.map(String::from), policy, ..wait_opts() })
+        .expect("setup deploy");
     r.probe.clear();
 }
 
 /// The deployer-only form: the record names `by` as its deployer while the policy still says anonymous.
 fn deploy_recorded_as(r: &Rig, route: &str, wasm: &[u8], by: &str) {
-    r.st.exec.deploy(route, wasm, DeployOptions { deployed_by: Some(by.to_string()), ..wait_opts() }).expect("setup deploy");
+    r.st.exec
+        .deploy(route, wasm, DeployOptions { deployed_by: Some(by.to_string()), ..wait_opts() })
+        .expect("setup deploy");
     r.probe.clear();
 }
 
@@ -281,7 +546,10 @@ fn code_sha(r: &Rig, route: &str) -> Option<String> {
 
 fn capture() -> (CaptureLayer, tracing::subscriber::DefaultGuard) {
     let layer = CaptureLayer::new();
-    let guard = tracing::subscriber::set_default(tracing_subscriber::layer::SubscriberExt::with(tracing_subscriber::registry(), layer.clone()));
+    let guard = tracing::subscriber::set_default(tracing_subscriber::layer::SubscriberExt::with(
+        tracing_subscriber::registry(),
+        layer.clone(),
+    ));
     (layer, guard)
 }
 
@@ -316,7 +584,10 @@ fn the_bytes_deployed_and_written_are_the_bytes_the_plan_hashed() {
     let wasm = wat_unique(901);
     let text = "hello seed";
     let d = bundle(
-        vec![verb("hash/v:run", "v.wasm", false), json!({ "object": "hash/o", "members": { "k": 1 }, "text": { "body": "b.txt" } })],
+        vec![
+            verb("hash/v:run", "v.wasm", false),
+            json!({ "object": "hash/o", "members": { "k": 1 }, "text": { "body": "b.txt" } }),
+        ],
         &[("v.wasm", &wasm), ("b.txt", text.as_bytes())],
     );
     let plan = plan_for(&r, &d);
@@ -354,17 +625,26 @@ fn an_optional_entry_changed_after_the_plan_warns_and_the_rest_apply() {
     assert!(registered(&r, "chg2/b:run"), "the next entry still applies");
     let boot = lines(&layer, TARGET_BOOT);
     let a = plan.dirs[0].entries[0].index;
-    assert!(boot.iter().any(|l| l.contains("changed during seeding") && l.contains(&format!("entry {a} (chg2/a:run)"))), "{boot:?}");
+    assert!(
+        boot.iter().any(|l| l.contains("changed during seeding") && l.contains(&format!("entry {a} (chg2/a:run)"))),
+        "{boot:?}"
+    );
 }
 
 fn a_text_file_changed_after_the_plan_writes_nothing_of_its_object() {
     let r = rig(ObjectBinding::Implicit);
-    let d = bundle(vec![json!({ "object": "chg3/o", "members": { "k": 1 }, "text": { "body": "b.txt" } })], &[("b.txt", b"before")]);
+    let d = bundle(
+        vec![json!({ "object": "chg3/o", "members": { "k": 1 }, "text": { "body": "b.txt" } })],
+        &[("b.txt", b"before")],
+    );
     let plan = plan_for(&r, &d);
     std::fs::write(d.path().join("b.txt"), "after").unwrap();
     let e = apply(&r, &plan).expect_err("a changed file refuses a required entry");
     assert!(e.contains("changed during seeding"), "{e}");
-    assert!(r.st.exec.object_get("chg3/o", &Principal::anonymous()).is_none(), "neither the members nor the text were written");
+    assert!(
+        r.st.exec.object_get("chg3/o", &Principal::anonymous()).is_none(),
+        "neither the members nor the text were written"
+    );
 }
 
 fn a_reboot_redeploys_an_anonymous_owned_verb_with_the_new_bytes() {
@@ -392,7 +672,11 @@ fn a_route_another_principal_owns_is_refused_before_anything_is_compiled() {
     let plan = plan_for(&r, &d);
     let (layer, _g) = capture();
     apply(&r, &plan).expect("an optional refusal does not refuse");
-    assert_eq!(r.probe.prepared_routes(), ["fr/sibling:run"], "the sibling compiled (the spy is live), the foreign route did not");
+    assert_eq!(
+        r.probe.prepared_routes(),
+        ["fr/sibling:run"],
+        "the sibling compiled (the spy is live), the foreign route did not"
+    );
     assert_eq!(code_sha(&r, "fr/foreign:run"), Some(sha256_hex(&theirs)), "the tenant's verb is untouched");
     assert!(registered(&r, "fr/sibling:run"));
     let boot = lines(&layer, TARGET_BOOT);
@@ -407,7 +691,11 @@ fn a_route_recorded_as_deployed_by_another_principal_is_refused_even_with_an_ano
     let plan = plan_for(&r, &d);
     let (layer, _g) = capture();
     apply(&r, &plan).expect("an optional refusal does not refuse");
-    assert!(r.probe.prepared_routes().is_empty(), "nothing compiled for the foreign route: {:?}", r.probe.prepared_routes());
+    assert!(
+        r.probe.prepared_routes().is_empty(),
+        "nothing compiled for the foreign route: {:?}",
+        r.probe.prepared_routes()
+    );
     assert_eq!(code_sha(&r, "fd/foreign:run"), Some(sha256_hex(&theirs)), "the tenant's verb is untouched");
     let boot = lines(&layer, TARGET_BOOT);
     assert!(boot.iter().any(|l| l.contains("held by another owner") && l.contains("fd/foreign:run")), "{boot:?}");
@@ -417,7 +705,8 @@ fn a_route_recorded_as_deployed_by_another_principal_is_refused_even_with_an_ano
 fn native_at(exec: &WasmtimeExecutor, route: &str, allow: bool) {
     use crate::wasm_exec::{NativeCtx, NativeVerbSpec, Shadow};
     let handler: crate::NativeHandler = Arc::new(|_: &mut NativeCtx| Ok(Vec::new()));
-    let spec = NativeVerbSpec::new(VerbKind::Action, crate::policy::Policy::default_for("anonymous")).shadow(if allow { Shadow::Allow } else { Shadow::Deny });
+    let spec = NativeVerbSpec::new(VerbKind::Action, crate::policy::Policy::default_for("anonymous"))
+        .shadow(if allow { Shadow::Allow } else { Shadow::Deny });
     exec.register_native_verb(route, spec, handler);
 }
 
@@ -428,21 +717,43 @@ fn a_verb_entry_at_a_natives_key_or_under_a_shadow_denying_one_is_refused_and_on
         native_at(e, "na/{id}:t", true);
     });
     let d = bundle(
-        vec![verb("nk/{id}:t", "a.wasm", true), verb("nk/7:t", "b.wasm", true), verb("na/7:t", "c.wasm", true), verb("nk/{id}:other", "d.wasm", true)],
-        &[("a.wasm", &wat_unique(940)), ("b.wasm", &wat_unique(941)), ("c.wasm", &wat_unique(942)), ("d.wasm", &wat_unique(943))],
+        vec![
+            verb("nk/{id}:t", "a.wasm", true),
+            verb("nk/7:t", "b.wasm", true),
+            verb("na/7:t", "c.wasm", true),
+            verb("nk/{id}:other", "d.wasm", true),
+        ],
+        &[
+            ("a.wasm", &wat_unique(940)),
+            ("b.wasm", &wat_unique(941)),
+            ("c.wasm", &wat_unique(942)),
+            ("d.wasm", &wat_unique(943)),
+        ],
     );
     let plan = plan_for(&r, &d);
     let (layer, _g) = capture();
     apply(&r, &plan).expect("an optional refusal does not refuse");
     let boot = lines(&layer, TARGET_BOOT);
-    assert!(boot.iter().any(|l| l.contains("nk/{id}:t") && l.contains("cannot be written")), "the native's own key: {boot:?}");
-    assert!(boot.iter().any(|l| l.contains("nk/7:t") && l.contains("covers this route")), "below a shadow-denying native: {boot:?}");
+    assert!(
+        boot.iter().any(|l| l.contains("nk/{id}:t") && l.contains("cannot be written")),
+        "the native's own key: {boot:?}"
+    );
+    assert!(
+        boot.iter().any(|l| l.contains("nk/7:t") && l.contains("covers this route")),
+        "below a shadow-denying native: {boot:?}"
+    );
     assert!(!registered(&r, "nk/7:t") && r.st.exec.verb_code("nk/7:t").is_none());
-    assert!(!r.store.get_attrs("na/7").expect("read").is_empty(), "control: a seeded verb leaves its anchor object, so the next check can fail");
+    assert!(
+        !r.store.get_attrs("na/7").expect("read").is_empty(),
+        "control: a seeded verb leaves its anchor object, so the next check can fail"
+    );
     assert!(r.store.get_attrs("nk/7").expect("read").is_empty(), "a refused verb leaves no anchor object behind");
     assert!(registered(&r, "na/7:t"), "a native that allows shadowing leaves the route to the seed");
     assert!(registered(&r, "nk/{id}:other"), "another verb name on the same object is no conflict");
-    assert!(!r.probe.prepared_routes().iter().any(|p| p.starts_with("nk/") && p.ends_with(":t")), "nothing compiled for a refused route");
+    assert!(
+        !r.probe.prepared_routes().iter().any(|p| p.starts_with("nk/") && p.ends_with(":t")),
+        "nothing compiled for a refused route"
+    );
 }
 
 fn a_required_verb_entry_at_a_natives_key_refuses_the_apply() {
@@ -460,10 +771,17 @@ fn an_owner_who_takes_the_route_between_prepare_and_commit_is_refused_by_the_rec
     let plan = plan_for(&r, &d);
     let (layer, _g) = capture();
     apply(&r, &plan).expect("an optional refusal does not refuse");
-    assert!(r.probe.race.lock().unwrap().is_none(), "the foreign deploy ran between the plan and the commit (the spy is live)");
+    assert!(
+        r.probe.race.lock().unwrap().is_none(),
+        "the foreign deploy ran between the plan and the commit (the spy is live)"
+    );
     assert!(r.probe.committed.lock().unwrap().is_empty(), "the seed never committed over the new owner");
     assert_eq!(code_sha(&r, "rc/raced:run"), Some(sha256_hex(&theirs)), "alice's code is kept");
-    assert_eq!(r.st.exec.verb_policy("rc/raced:run").map(|p| p.owner).as_deref(), Some("alice"), "and alice still owns the route");
+    assert_eq!(
+        r.st.exec.verb_policy("rc/raced:run").map(|p| p.owner).as_deref(),
+        Some("alice"),
+        "and alice still owns the route"
+    );
     let boot = lines(&layer, TARGET_BOOT);
     assert!(boot.iter().any(|l| l.contains("held by another owner") && l.contains("rc/raced:run")), "{boot:?}");
 }
@@ -472,7 +790,11 @@ fn a_required_refusal_stops_the_apply_and_keeps_the_earlier_entries() {
     let r = rig(ObjectBinding::Implicit);
     deploy_as(&r, "stop/b:run", &wat_unique(912), Some("alice"));
     let d = bundle(
-        vec![verb("stop/a:run", "a.wasm", false), verb("stop/b:run", "b.wasm", false), verb("stop/c:run", "c.wasm", false)],
+        vec![
+            verb("stop/a:run", "a.wasm", false),
+            verb("stop/b:run", "b.wasm", false),
+            verb("stop/c:run", "c.wasm", false),
+        ],
         &[("a.wasm", &wat_unique(913)), ("b.wasm", &wat_unique(914)), ("c.wasm", &wat_unique(915))],
     );
     let e = apply(&r, &plan_for(&r, &d)).expect_err("a required refusal refuses");
@@ -484,10 +806,19 @@ fn a_required_refusal_stops_the_apply_and_keeps_the_earlier_entries() {
 fn an_object_another_principal_owns_keeps_its_members_when_its_acl_refuses_anonymous() {
     let r = rig(ObjectBinding::Implicit);
     foreign_object(&r, "acl/o", &[("a", "1")]);
-    let d = bundle(vec![json!({ "object": "acl/mine", "members": { "a": "1" } }), json!({ "object": "acl/o", "members": { "a": "2" } })], &[]);
+    let d = bundle(
+        vec![
+            json!({ "object": "acl/mine", "members": { "a": "1" } }),
+            json!({ "object": "acl/o", "members": { "a": "2" } }),
+        ],
+        &[],
+    );
     let e = apply(&r, &plan_for(&r, &d)).expect_err("the write ACL refuses anonymous");
     assert!(e.contains("acl/o"), "{e}");
-    assert!(r.st.exec.object_get("acl/mine", &Principal::anonymous()).is_some(), "the entry before it was applied, so this refusal is the ACL's");
+    assert!(
+        r.st.exec.object_get("acl/mine", &Principal::anonymous()).is_some(),
+        "the entry before it was applied, so this refusal is the ACL's"
+    );
     assert_eq!(r.store.get_attrs("acl/o").unwrap().get("a"), Some(&Value::from("1")));
 }
 
@@ -501,7 +832,11 @@ fn a_coupled_anchor_another_principal_owns_refuses_the_verb() {
     assert!(r.probe.committed.lock().unwrap().is_empty(), "nothing was committed under another owner's anchor");
     let boot = lines(&layer, TARGET_BOOT);
     assert!(boot.iter().any(|l| l.contains("anchor") && l.contains("anch/things:run")), "{boot:?}");
-    assert_eq!(r.store.get_attrs("anch/things").unwrap().get("$owner"), Some(&Value::from("alice")), "the anchor's owner stays");
+    assert_eq!(
+        r.store.get_attrs("anch/things").unwrap().get("$owner"),
+        Some(&Value::from("alice")),
+        "the anchor's owner stays"
+    );
 }
 
 // ------------------------------------------------------------------------------------------ order
@@ -526,11 +861,22 @@ fn a_coupled_verb_compiles_outside_every_section_and_commits_inside_the_one_hold
     let r = rig(ObjectBinding::Strict);
     let d = bundle(vec![verb("bound/things:run", "v.wasm", false)], &[("v.wasm", &wat_unique(917))]);
     apply(&r, &plan_for(&r, &d)).expect("the bundle applies");
-    assert_eq!(*r.probe.prepared.lock().unwrap(), [("bound/things:run".to_string(), 0)], "no section is open while compiling");
+    assert_eq!(
+        *r.probe.prepared.lock().unwrap(),
+        [("bound/things:run".to_string(), 0)],
+        "no section is open while compiling"
+    );
     let committed = r.probe.committed.lock().unwrap().clone();
     assert_eq!(committed.len(), 1, "one commit (the spy is live)");
-    assert!(committed[0].1.iter().any(|keys| keys.iter().any(|k| k == "bound/things")), "the section holds the anchor: {:?}", committed[0].1);
-    assert!(r.probe.puts.lock().unwrap().iter().any(|(p, n)| p == "bound/things" && *n == 0), "the anchor is created outside the section");
+    assert!(
+        committed[0].1.iter().any(|keys| keys.iter().any(|k| k == "bound/things")),
+        "the section holds the anchor: {:?}",
+        committed[0].1
+    );
+    assert!(
+        r.probe.puts.lock().unwrap().iter().any(|(p, n)| p == "bound/things" && *n == 0),
+        "the anchor is created outside the section"
+    );
 }
 
 fn an_uncoupled_verb_still_commits_inside_a_section_and_compiles_outside() {
@@ -563,10 +909,16 @@ fn a_prepare_failure_logs_on_the_guest_target_and_every_other_failure_on_the_boo
     apply(&r, &plan).expect("optional failures do not refuse");
     let guest = lines(&layer, TARGET_GUEST_BOOT);
     let boot = lines(&layer, TARGET_BOOT);
-    assert!(guest.len() == 1 && guest[0].contains("lg/bad:run") && guest[0].starts_with("warning: seed: "), "{guest:?}");
+    assert!(
+        guest.len() == 1 && guest[0].contains("lg/bad:run") && guest[0].starts_with("warning: seed: "),
+        "{guest:?}"
+    );
     assert!(boot.iter().any(|l| l.contains("lg/foreign:run") && l.contains("held by another owner")), "{boot:?}");
     assert!(boot.iter().any(|l| l.contains("lg/obj")), "{boot:?}");
-    assert!(!boot.iter().any(|l| l.contains("lg/bad:run")), "a prepare failure is never on the exported boot target: {boot:?}");
+    assert!(
+        !boot.iter().any(|l| l.contains("lg/bad:run")),
+        "a prepare failure is never on the exported boot target: {boot:?}"
+    );
     assert!(!guest.iter().any(|l| l.contains("lg/foreign:run") || l.contains("lg/obj")), "{guest:?}");
     for e in layer.events() {
         assert!(!e.fields.values().any(|v| v.contains(MARKER)), "a member value was logged: {:?}", e.fields);
@@ -585,14 +937,20 @@ fn a_required_prepare_failure_refuses_and_still_logs_on_the_guest_target() {
 fn an_absent_script_tier_is_a_boot_target_skip_for_an_optional_entry_and_a_refusal_for_a_required_one() {
     let r = rig(ObjectBinding::Implicit);
     let js: &[u8] = b"function invoke(i){return 'x';}";
-    let d = bundle(vec![verb("tier/opt:run", "x.js", true), verb("tier/ok:run", "v.wasm", true)], &[("x.js", js), ("v.wasm", &wat_unique(921))]);
+    let d = bundle(
+        vec![verb("tier/opt:run", "x.js", true), verb("tier/ok:run", "v.wasm", true)],
+        &[("x.js", js), ("v.wasm", &wat_unique(921))],
+    );
     let (layer, _g) = capture();
     apply(&r, &plan_for(&r, &d)).expect("an optional entry whose tier is absent is skipped");
     assert!(!registered(&r, "tier/opt:run"));
     assert!(registered(&r, "tier/ok:run"), "the next entry still applies");
     assert!(lines(&layer, TARGET_BOOT).iter().any(|l| l.contains("tier/opt:run")));
     assert!(lines(&layer, TARGET_GUEST_BOOT).is_empty(), "an absent tier is not a guest validation failure");
-    let d = bundle(vec![verb("tier/first:run", "v.wasm", false), verb("tier/req:run", "x.js", false)], &[("x.js", js), ("v.wasm", &wat_unique(922))]);
+    let d = bundle(
+        vec![verb("tier/first:run", "v.wasm", false), verb("tier/req:run", "x.js", false)],
+        &[("x.js", js), ("v.wasm", &wat_unique(922))],
+    );
     let e = apply(&r, &plan_for(&r, &d)).expect_err("a required entry whose tier is absent refuses");
     assert!(e.contains("tier/req:run"), "{e}");
     assert!(registered(&r, "tier/first:run"), "the refusal is the tier's, after the entry before it applied");
@@ -608,7 +966,9 @@ fn plan_text(name: &str, size: usize) -> Result<(), String> {
     let mut text = Map::new();
     text.insert(name.to_string(), Value::from("t.txt"));
     let d = bundle(vec![json!({ "object": "sz/o", "text": text })], &[("t.txt", &vec![b'x'; size])]);
-    seed::plan(&WriteRules::for_tests(ObjectBinding::Implicit, None), &[d.path().to_path_buf()]).map(|_| ()).map_err(|e| e.to_string())
+    seed::plan(&WriteRules::for_tests(ObjectBinding::Implicit, None), &[d.path().to_path_buf()])
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 fn the_plans_text_size_check_counts_member_names_and_the_owner_stamp() {
@@ -630,7 +990,10 @@ fn the_plans_running_text_total_ends_the_read_before_a_later_missing_file() {
         vec![json!({ "object": "tot/o", "text": { "a": "a.txt", "b": "b.txt", "c": "absent.txt" } })],
         &[("a.txt", &half), ("b.txt", &half)],
     );
-    let e = seed::plan(&WriteRules::for_tests(ObjectBinding::Implicit, None), &[d.path().to_path_buf()]).err().expect("two halves are over one object's cap").to_string();
+    let e = seed::plan(&WriteRules::for_tests(ObjectBinding::Implicit, None), &[d.path().to_path_buf()])
+        .err()
+        .expect("two halves are over one object's cap")
+        .to_string();
     assert!(e.contains("text members are"), "the running total names the size, not the missing third file: {e}");
     assert!(!e.contains("absent.txt"), "{e}");
 }
@@ -639,10 +1002,13 @@ fn the_plans_member_count_check_counts_the_owner_stamp() {
     let plan_members = |n: usize| {
         let members: Map<String, Value> = (0..n).map(|i| (format!("m{i}"), Value::from("1"))).collect();
         let d = bundle(vec![json!({ "object": "keys/o", "members": members })], &[]);
-        seed::plan(&WriteRules::for_tests(ObjectBinding::Implicit, None), &[d.path().to_path_buf()]).map(|_| ()).map_err(|e| e.to_string())
+        seed::plan(&WriteRules::for_tests(ObjectBinding::Implicit, None), &[d.path().to_path_buf()])
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     };
     plan_members(crate::wasm_exec::MAX_OBJECT_KEYS - 1).expect("1023 members and the owner stamp are 1024 keys");
-    let e = plan_members(crate::wasm_exec::MAX_OBJECT_KEYS).expect_err("1024 members and the owner stamp are one key over");
+    let e =
+        plan_members(crate::wasm_exec::MAX_OBJECT_KEYS).expect_err("1024 members and the owner stamp are one key over");
     assert!(e.contains("1024") || e.contains("propert") || e.contains("limit"), "{e}");
 }
 

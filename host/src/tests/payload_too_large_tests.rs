@@ -33,7 +33,12 @@ impl Wire {
     /// repeated inside it, and the code.
     fn assert_payload_too_large(&self, what: &str) {
         assert_eq!(self.status, StatusCode::PAYLOAD_TOO_LARGE, "{what}: {}", self.text);
-        assert!(self.ctype.starts_with("application/problem+json"), "{what}: content type {:?}, body {}", self.ctype, self.text);
+        assert!(
+            self.ctype.starts_with("application/problem+json"),
+            "{what}: content type {:?}, body {}",
+            self.ctype,
+            self.text
+        );
         assert_eq!(self.json["restact_code"], "payload-too-large", "{what}: {}", self.text);
         assert_eq!(self.json["status"], 413, "{what}: {}", self.text);
     }
@@ -142,7 +147,11 @@ async fn an_embedder_routes_own_413_is_left_alone() {
         "/probe/own413",
         Arc::new(|_rc: crate::RouteContext| Ok(crate::RouteResponse::status(413, "mine"))),
     );
-    let w = send(crate::build_router(state(), builder.take_routes()), Request::builder().method("POST").uri("/probe/own413").body(Body::empty()).expect("request")).await;
+    let w = send(
+        crate::build_router(state(), builder.take_routes()),
+        Request::builder().method("POST").uri("/probe/own413").body(Body::empty()).expect("request"),
+    )
+    .await;
     assert_eq!(w.status, StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(w.text, "mine");
     assert!(!w.ctype.starts_with("application/problem+json"), "{:?}", w.ctype);

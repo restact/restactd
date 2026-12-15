@@ -65,11 +65,7 @@ mod json {
         ];
         for (label, input, expected) in to_pv_text_cases {
             let p = to_pv(input).unwrap();
-            assert!(
-                matches!(p, PropertyValue::Text(ref s) if s == expected),
-                "{label}: got {}",
-                text(&p)
-            );
+            assert!(matches!(p, PropertyValue::Text(ref s) if s == expected), "{label}: got {}", text(&p));
         }
 
         let to_pv_json_cases = [
@@ -83,11 +79,7 @@ mod json {
         ];
         for (label, input, expected) in to_pv_json_cases {
             let p = to_pv(input).unwrap();
-            assert!(
-                matches!(p, PropertyValue::Json(ref t) if t == expected),
-                "{label}: got {}",
-                text(&p)
-            );
+            assert!(matches!(p, PropertyValue::Json(ref t) if t == expected), "{label}: got {}", text(&p));
         }
 
         let e = to_pv(Value::Null).expect_err("top-level null is not a value");
@@ -113,15 +105,9 @@ mod json {
         }
 
         // Round-trip Value -> PropertyValue -> Value.
-        for v in [
-            json!("abc"),
-            json!("5"),
-            json!(5),
-            json!(1.5),
-            json!(false),
-            json!([1, "a"]),
-            json!({"a": {"b": [null]}}),
-        ] {
+        for v in
+            [json!("abc"), json!("5"), json!(5), json!(1.5), json!(false), json!([1, "a"]), json!({"a": {"b": [null]}})]
+        {
             let back = to_value(to_pv(v.clone()).unwrap()).unwrap();
             assert_eq!(back, v, "round-trip for {v}");
         }

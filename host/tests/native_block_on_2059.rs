@@ -12,12 +12,12 @@ use std::time::Duration;
 
 use restactd::{HostBuilder, NativeCtx, NativeVerbSpec, Policy, VerbKind};
 
-#[path = "common/private_tempdir.rs"]
-mod private_tempdir;
 #[path = "support/bound_port.rs"]
 mod bound_port;
 #[path = "support/native_driver.rs"]
 mod native_driver;
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
 
 const CHILD: &str = "NATIVE_BLOCK_ON_CHILD";
 
@@ -39,14 +39,17 @@ fn builder() -> HostBuilder {
                 7
             });
             let worker = std::env::var_os("RESTACT_WORKER").is_some();
-            Ok(serde_json::to_vec(&serde_json::json!({ "plain": plain, "timed": timed, "worker": worker })).unwrap_or_default())
+            Ok(serde_json::to_vec(&serde_json::json!({ "plain": plain, "timed": timed, "worker": worker }))
+                .unwrap_or_default())
         }),
     )
 }
 
 fn main() -> std::process::ExitCode {
     let names: Vec<&'static str> = CELLS.iter().map(|(n, _)| *n).collect();
-    native_driver::drive("native_block_on_2059", CHILD, &names, builder, &|name| probe(CELLS.iter().find(|(n, _)| *n == name).unwrap().1))
+    native_driver::drive("native_block_on_2059", CHILD, &names, builder, &|name| {
+        probe(CELLS.iter().find(|(n, _)| *n == name).unwrap().1)
+    })
 }
 
 /// The verb answers 200, and both futures ran: the bound is on the answer the handler read back, not the status.

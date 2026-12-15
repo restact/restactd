@@ -16,7 +16,6 @@ pub(crate) mod require_artifact;
 #[path = "../common/shared_compile_cache.rs"]
 pub(crate) mod shared_compile_cache;
 
-
 mod adr0111_reown_log_lines;
 mod adr0113_object_binding_default;
 mod adr0120_event_name_validation;

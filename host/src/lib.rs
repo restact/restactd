@@ -30,8 +30,8 @@
 pub use auth::Principal;
 pub use boot_error::BootError;
 pub use egress::{EgressError, EgressMetering, MediatedRequest, MediatedResponse};
-pub use policy::{Policy, PropAcl, PropScope, PropertyDef, Subject};
 pub use page_token::PageTokenError;
+pub use policy::{Policy, PropAcl, PropScope, PropertyDef, Subject};
 pub use preconditions::{EntityTag, EntityTags, InvalidPrecondition, Preconditions};
 pub use store::QueryObject;
 // The struct itself: bindgen's world alias cannot carry a doc comment.
@@ -44,19 +44,19 @@ pub use custom_routes::{RouteContext, RouteError, RouteExecutor, RouteHandler, R
 
 mod admin;
 mod admin_reown;
-mod reown;
-mod replay_floor;
 mod ancestry_audit;
 mod ancestry_guard;
-mod strict_json;
 mod app_state;
 mod auth;
 mod body_budget;
-mod response_budget;
-mod unread_body;
-mod write_scope;
 mod boot_error;
 mod bootstrap;
+mod reown;
+mod replay_floor;
+mod response_budget;
+mod strict_json;
+mod unread_body;
+mod write_scope;
 // ADR-0095 amendment §8: the D6 budget plane over the `<b>/state.totals`
 // envelope — `resolve_budget`/`reserve`/`reconcile`, the two-writer CAS
 // discipline, the fold, and the grid-aligned rollover. Self-contained: wired
@@ -64,12 +64,12 @@ mod bootstrap;
 mod budget;
 mod canonical_json;
 // The UTC cron parser for schedules: only its tests call it until the schedule wiring does.
-#[allow(dead_code)]
-mod cron;
-mod verb_schema;
 mod checkpoint;
 mod claim_limiter;
 mod compile_cache;
+#[allow(dead_code)]
+mod cron;
+mod verb_schema;
 // The serving path installs the child compile mode in the deploy-path change; until then only tests build it.
 #[allow(dead_code)]
 mod compile_child;
@@ -78,18 +78,18 @@ mod coordinator;
 mod data_plane;
 mod datadir_lock;
 mod delegation;
-mod provenance;
 mod discovery;
+mod provenance;
 // ADR-0094: the mediated outbound call — the `RouteContext::mediated_call`
 // surface, connector-record validation, and the D8 boot interlock/config.
 mod egress;
 mod events;
 mod identity;
 // The parent-worker query/answer frame layer; wired in when the worker channel lands.
+mod executors;
 #[cfg_attr(not(test), allow(dead_code))]
 mod frames;
 mod keyfile;
-mod executors;
 // ADR-0109 D1/D2: delegation grants API (`/v1/tokens/grants`).
 mod grants;
 // ADR-0100 D6 (stage A): the guest-log limiter (process ceiling + per-tenant
@@ -107,8 +107,6 @@ mod runner_pin;
 // D4/D5/D6/D7 machinery. Called from `wasm_exec.rs`'s `llm::Host::complete`.
 mod llm;
 mod management;
-mod write_rules;
-mod seed;
 mod mcp_facet;
 mod object_list;
 mod origin_guard;
@@ -118,8 +116,10 @@ mod preconditions;
 /// restact#1026: per-principal in-flight wasm cap.
 mod principal_inflight;
 mod read_limiter;
+mod seed;
 #[cfg(test)]
 mod tests;
+mod write_rules;
 
 mod oidc;
 mod openapi_doc;
@@ -196,9 +196,7 @@ use axum::{
 use serde::Deserialize;
 
 use auth::AuthError;
-use coordinator::{
-    wants_cross_process_locks, Coordinator, FileLockCoordinator, InProcessCoordinator,
-};
+use coordinator::{wants_cross_process_locks, Coordinator, FileLockCoordinator, InProcessCoordinator};
 use events::EventTransport;
 use policy::ObjectBinding;
 use quota::Quotas;
@@ -206,15 +204,16 @@ use registry::VerbInfo;
 use shared_state::{InProcessSharedState, SharedState};
 use store::{FsStore, MemStore, Store};
 use wasm_exec::{
-    is_addressable_object_path, path_cap_detail, MAX_OBJECT_PATH_BYTES, DeployError, DeployOptions, InvokeError, WasmtimeExecutor,
+    is_addressable_object_path, path_cap_detail, DeployError, DeployOptions, InvokeError, WasmtimeExecutor,
+    MAX_OBJECT_PATH_BYTES,
 };
 // `Principal`, `Executor`, `Policy`, `Limits`, `VerbKind` reach this module via the
 // public re-exports near the top (the embedding surface) — not re-imported here.
 
 use bootstrap::bootstrap_all;
 use http_util::{
-    empty_response, etag_response, healthz, invoke_error_parts, invoke_error_to_problem, json_response,
-    not_allowed, not_found, octet_response, options_response, problem, problem_value,
+    empty_response, etag_response, healthz, invoke_error_parts, invoke_error_to_problem, json_response, not_allowed,
+    not_found, octet_response, options_response, problem, problem_value,
 };
 
 // The HTTP handlers now live in the per-concern modules below; `build_router`
@@ -222,9 +221,7 @@ use http_util::{
 use app_state::AppState;
 use data_plane::{data_plane_op, meta_op, options_data_plane};
 use discovery::discovery;
-use invoke::{
-    cancel_operation, get_operation, invoke_action, invoke_op, run_wasm_blocking, start_async,
-};
+use invoke::{cancel_operation, get_operation, invoke_action, invoke_op, run_wasm_blocking, start_async};
 use management::{options_for, property_op, upload_module, with_allow_on_405};
 use object_list::list_objects_op;
 
@@ -234,9 +231,9 @@ use object_list::list_objects_op;
 #[cfg(test)]
 pub(crate) use invoke::operation_json;
 #[cfg(test)]
-pub(crate) use write_rules::parse_kind;
-#[cfg(test)]
 pub(crate) use shared_state::OperationView;
+#[cfg(test)]
+pub(crate) use write_rules::parse_kind;
 
 // Every item in the modules below is reachable as `crate::<name>`; they open with `use crate::*;`.
 pub(crate) use boot::*;
@@ -330,12 +327,7 @@ impl HostBuilder {
     /// router can't dispatch (e.g. `CONNECT`/`TRACE`/an extension method, which have no
     /// `axum` `MethodFilter`) is warned to stderr and the route is **skipped** — never
     /// silently downgraded to another method.
-    pub fn register_route(
-        mut self,
-        method: &str,
-        path: impl Into<String>,
-        handler: RouteHandler,
-    ) -> Self {
+    pub fn register_route(mut self, method: &str, path: impl Into<String>, handler: RouteHandler) -> Self {
         let parsed = match Method::from_bytes(method.to_ascii_uppercase().as_bytes()) {
             Ok(m) => m,
             Err(_) => {
@@ -506,14 +498,13 @@ pub fn run(builder: HostBuilder) -> Result<(), BootError> {
     // returns: a worker that ever built an exporter (D2 forbids it) then
     // flushes it and is caught by D2's worker pin instead of hiding the
     // export.
-    let telemetry_guard =
-        match crate::telemetry::init(crate::telemetry::TelemetryConfig::from_env()) {
-            Ok(guard) => guard,
-            Err(e) => {
-                eprintln!("fatal: telemetry initialization failed: {e}");
-                return Err(BootError::refused(format!("telemetry initialization failed: {e}")));
-            }
-        };
+    let telemetry_guard = match crate::telemetry::init(crate::telemetry::TelemetryConfig::from_env()) {
+        Ok(guard) => guard,
+        Err(e) => {
+            eprintln!("fatal: telemetry initialization failed: {e}");
+            return Err(BootError::refused(format!("telemetry initialization failed: {e}")));
+        }
+    };
     // Worker mode (ADR-0019): a `RESTACT_WORKER` child runs a single invocation in
     // isolation and exits, writing only its response to stdout. Fully synchronous (no
     // reactor); it registers the builder's native verbs into its own executor.

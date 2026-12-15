@@ -126,7 +126,11 @@ fn problem(script: &str, input: Option<&[u8]>, tag: &str) -> Option<String> {
     (a != REFUSED || p != "refused=true tripped=false trace=").then(|| format!("answer {a}; probe {p}"))
 }
 
-fn bad_cases(fillers: impl Iterator<Item = usize>, want: impl Fn(&str) -> bool, make: impl Fn(usize) -> String) -> Vec<String> {
+fn bad_cases(
+    fillers: impl Iterator<Item = usize>,
+    want: impl Fn(&str) -> bool,
+    make: impl Fn(usize) -> String,
+) -> Vec<String> {
     fillers
         .filter_map(|k| {
             let s = make(k);
@@ -153,9 +157,7 @@ fn json_parse_of_200k_keys_at_the_default_heap_ends_memory_limit() {
 fn json_parse_key_count_sweep_never_faults_the_collector() {
     let bad: Vec<String> = (200_000..=240_000)
         .step_by(2_000)
-        .filter_map(|n| {
-            problem(&json_script(n), None, "").map(|p| format!("{n} keys: {p}"))
-        })
+        .filter_map(|n| problem(&json_script(n), None, "").map(|p| format!("{n} keys: {p}")))
         .collect();
     assert!(bad.is_empty(), "every case must end memory-limit, none faulting: {bad:#?}");
 }
@@ -182,10 +184,24 @@ fn a_refused_atom_table_growth_ends_memory_limit_without_running_the_catch_claus
 #[test]
 fn a_lazy_builtin_that_cannot_load_for_want_of_heap_ends_memory_limit() {
     for builtin in ["Iterator.zip([[1]])", "Iterator.zipKeyed({a:[1]})", "Array.fromAsync([1])"] {
-        let seen: Vec<(usize, String)> = (LAZY_SWEEP.0..=LAZY_SWEEP.1).step_by(LAZY_STEP).map(|k| (k, answer(&lazy_builtin_script(k, builtin)))).collect();
-        let bad: Vec<String> = seen.iter().filter(|(_, a)| a != "loaded" && a != REFUSED).map(|(k, a)| format!("filler {k}: {a}")).collect();
+        let seen: Vec<(usize, String)> = (LAZY_SWEEP.0..=LAZY_SWEEP.1)
+            .step_by(LAZY_STEP)
+            .map(|k| (k, answer(&lazy_builtin_script(k, builtin))))
+            .collect();
+        let bad: Vec<String> = seen
+            .iter()
+            .filter(|(_, a)| a != "loaded" && a != REFUSED)
+            .map(|(k, a)| format!("filler {k}: {a}"))
+            .collect();
         assert!(bad.is_empty(), "{builtin} must load or end memory-limit: {bad:#?}");
-        let ran: Vec<usize> = seen.iter().filter(|(_, a)| a == REFUSED).map(|(k, _)| *k).filter(|k| !probe(&lazy_builtin_script(*k, builtin), SCRIPT_HEAP_BYTES, None, false, false).ends_with("trace=")).collect();
+        let ran: Vec<usize> = seen
+            .iter()
+            .filter(|(_, a)| a == REFUSED)
+            .map(|(k, _)| *k)
+            .filter(|k| {
+                !probe(&lazy_builtin_script(*k, builtin), SCRIPT_HEAP_BYTES, None, false, false).ends_with("trace=")
+            })
+            .collect();
         assert!(ran.is_empty(), "{builtin}: the catch clause ran on a refusal at fillers {ran:?}");
         assert!(
             seen.iter().any(|(_, a)| a == REFUSED) && seen.iter().any(|(_, a)| a == "loaded"),
@@ -201,7 +217,8 @@ fn a_verb_that_parses_its_input_ends_memory_limit_when_the_input_fills_the_heap(
     let pads = (0..=300_000).step_by(50_000).chain((800_000..=1_200_000).step_by(50_000));
     let bad: Vec<String> = pads
         .filter_map(|pad| {
-            problem(PARSE_INPUT_SCRIPT, Some(&padded_object_input(pad, 200_000)), &format!("pad{pad}")).map(|p| format!("pad {pad}: {p}"))
+            problem(PARSE_INPUT_SCRIPT, Some(&padded_object_input(pad, 200_000)), &format!("pad{pad}"))
+                .map(|p| format!("pad {pad}: {p}"))
         })
         .collect();
     assert!(bad.is_empty(), "the input must end memory-limit, none faulting: {bad:#?}");

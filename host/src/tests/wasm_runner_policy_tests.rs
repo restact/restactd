@@ -61,12 +61,14 @@ fn gaps(entries: &[Entry], host_interfaces: &[&str], accepts: &dyn Fn(&str) -> b
         let ours = accepts(&e.import);
         match (e.runner_accepts, ours, &e.known_gap) {
             (true, false, _) => out.push(format!("the runner accepts '{}' and restactd refuses it", e.import)),
-            (false, true, None) => {
-                out.push(format!("restactd accepts '{}', the runner refuses it, and the entry names no known_gap", e.import))
-            }
-            (_, _, Some(_)) if e.runner_accepts || !ours => {
-                out.push(format!("'{}' carries a known_gap but is not a case of restactd accepting what the runner refuses", e.import))
-            }
+            (false, true, None) => out.push(format!(
+                "restactd accepts '{}', the runner refuses it, and the entry names no known_gap",
+                e.import
+            )),
+            (_, _, Some(_)) if e.runner_accepts || !ours => out.push(format!(
+                "'{}' carries a known_gap but is not a case of restactd accepting what the runner refuses",
+                e.import
+            )),
             _ => {}
         }
     }
@@ -84,7 +86,12 @@ fn gaps(entries: &[Entry], host_interfaces: &[&str], accepts: &dyn Fn(&str) -> b
 }
 
 fn entry(import: &str, runner_accepts: bool, known_gap: Option<&str>) -> Entry {
-    Entry { import: import.into(), runner_accepts, known_gap: known_gap.map(str::to_string), restactd_invalid_component: false }
+    Entry {
+        import: import.into(),
+        runner_accepts,
+        known_gap: known_gap.map(str::to_string),
+        restactd_invalid_component: false,
+    }
 }
 
 #[test]
@@ -107,7 +114,10 @@ fn the_vector_covers_both_verdicts_and_every_allowed_prefix() {
     }
     // Refusals the runner must give on the names an attacker would try first.
     for name in ["wasi:sockets/", "wasi:http/", "rest-act:plugin/secret", "env"] {
-        assert!(entries.iter().any(|e| e.import.starts_with(name) && !e.runner_accepts), "no refusal entry for '{name}'");
+        assert!(
+            entries.iter().any(|e| e.import.starts_with(name) && !e.runner_accepts),
+            "no refusal entry for '{name}'"
+        );
     }
 }
 
@@ -158,7 +168,9 @@ fn restactds_own_functions_give_the_verdicts_the_vector_assumes() {
 
 #[test]
 fn parse_reads_the_documented_shape() {
-    let e = parse(r#"{"entries":[{"import":"a","runner":"accept"},{"import":"b","runner":"disallowed-import","known_gap":"why"}]}"#);
+    let e = parse(
+        r#"{"entries":[{"import":"a","runner":"accept"},{"import":"b","runner":"disallowed-import","known_gap":"why"}]}"#,
+    );
     assert!(e[0].runner_accepts && e[0].known_gap.is_none());
     assert!(!e[1].runner_accepts && e[1].known_gap.as_deref() == Some("why"));
 }
@@ -183,7 +195,10 @@ fn the_vectors_refusal_text_is_the_one_every_management_site_sends() {
     let refusals = source.matches("DeployError::DisallowedImport(").count();
     assert_eq!(sites, 3, "management.rs has {sites} calls to forbidden_interface_detail, the vector was written against three: check the new site words its refusal through it and that the runner's text still matches, then update this count");
     assert_eq!(refusals, sites, "management.rs maps {refusals} DisallowedImport errors but only {sites} go through forbidden_interface_detail: a site words its refusal by hand");
-    assert!(!source.contains(head), "a management.rs site words the refusal by hand instead of through forbidden_interface_detail");
+    assert!(
+        !source.contains(head),
+        "a management.rs site words the refusal by hand instead of through forbidden_interface_detail"
+    );
 }
 
 /// restactd's allowlist refuses a marked name too, so the marker never hides an accept; at deploy,
@@ -208,11 +223,21 @@ fn the_http_marker_names_exactly_restactds_http_imports() {
     for e in doc["entries"].as_array().unwrap() {
         let name = e["import"].as_str().unwrap();
         let marker = e.get("host_rule");
-        assert!(marker.is_none() || marker.and_then(Value::as_str) == Some("http"), "{name}: host_rule must be absent or the string \"http\"");
-        assert_eq!(marker.is_some(), crate::wasm_exec::is_http_import(name), "{name}: the marker and restactd's HTTP import rule disagree");
+        assert!(
+            marker.is_none() || marker.and_then(Value::as_str) == Some("http"),
+            "{name}: host_rule must be absent or the string \"http\""
+        );
+        assert_eq!(
+            marker.is_some(),
+            crate::wasm_exec::is_http_import(name),
+            "{name}: the marker and restactd's HTTP import rule disagree"
+        );
         if marker.is_some() {
             marked += 1;
-            assert_eq!(e["runner"], "accept", "{name}: the runner must accept an import a host grants by the http rule");
+            assert_eq!(
+                e["runner"], "accept",
+                "{name}: the runner must accept an import a host grants by the http rule"
+            );
             assert!(e.get("known_gap").is_none(), "{name}: an http-rule import is no known gap");
         }
     }

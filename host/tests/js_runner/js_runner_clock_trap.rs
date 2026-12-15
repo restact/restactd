@@ -25,11 +25,24 @@ const FUEL: u64 = 4_000_000_000;
 fn trapped(name: &str, src: &str, opts: Opts, never: &[&str]) {
     let Some(sh) = shared() else { return };
     let r = run(sh, &script(src), &Opts { trap_after_marker: Some(TRAP_AT), fuel: opts.fuel.max(FUEL), ..opts });
-    assert!(r.marker.is_some(), "{name}: the hot marker never fired, so the trap point was not reached ({:?})", r.outcome);
-    assert_eq!(r.outcome, Outcome::ClockTrap, "{name}: the clock trap must end the call ({} reads after the marker)", r.reads_after_marker());
+    assert!(
+        r.marker.is_some(),
+        "{name}: the hot marker never fired, so the trap point was not reached ({:?})",
+        r.outcome
+    );
+    assert_eq!(
+        r.outcome,
+        Outcome::ClockTrap,
+        "{name}: the clock trap must end the call ({} reads after the marker)",
+        r.reads_after_marker()
+    );
     assert!(r.reads_after_marker() as u64 >= TRAP_AT, "{name}: ended before the trap point");
     for m in never {
-        assert!(!r.logged(m), "{name}: script ran on after the trap: {m:?} was logged (logs: {:?})", r.logs.iter().map(|l| &l.0).collect::<Vec<_>>());
+        assert!(
+            !r.logged(m),
+            "{name}: script ran on after the trap: {m:?} was logged (logs: {:?})",
+            r.logs.iter().map(|l| &l.0).collect::<Vec<_>>()
+        );
     }
     assert!(r.reentry_trapped, "{name}: the instance accepted a second call after the trap");
 }
@@ -42,7 +55,11 @@ fn control(src: &str, opts: Opts) -> Option<Run> {
 fn ran_to_completion(name: &str, src: &str, expect: &[&str]) {
     let Some(r) = control(src, Opts { fuel: FUEL, ..Opts::default() }) else { return };
     assert!(r.marker.is_some(), "{name} (control): the hot marker never fired ({:?})", r.outcome);
-    assert!(matches!(r.outcome, Outcome::Returned(_)), "{name} (control): expected the script to finish without a trap, got {:?}", r.outcome);
+    assert!(
+        matches!(r.outcome, Outcome::Returned(_)),
+        "{name} (control): expected the script to finish without a trap, got {:?}",
+        r.outcome
+    );
     for m in expect {
         assert!(r.logged(m), "{name} (control): {m:?} never logged, so the cell does not exercise what it claims");
     }
@@ -86,7 +103,12 @@ const LIMIT: &str = "Error.stackTraceLimit = { valueOf(){ log('hot'); SPIN; log(
 fn trap_in_prepare_stack_trace_is_not_catchable() {
     let src = format!("{PREPARE} function invoke(i){{ try {{ try {{ new Error('x').stack; log('survived'); }} catch (e) {{ log('caught'); }} finally {{ log('finally'); }} }} catch (e) {{ log('outer'); }} log('after'); return 'done'; }}");
     ran_to_completion("prepareStackTrace in try", &src, &["hook-end", "after"]);
-    trapped("prepareStackTrace in try", &src, Opts::default(), &["hook-end", "survived", "caught", "finally", "outer", "after"]);
+    trapped(
+        "prepareStackTrace in try",
+        &src,
+        Opts::default(),
+        &["hook-end", "survived", "caught", "finally", "outer", "after"],
+    );
 }
 
 fn trap_in_prepare_stack_trace_from_a_catch_block() {
@@ -138,13 +160,29 @@ fn a_clock_trap_at_the_tripping_poll_ends_the_instance() {
     let go = |k: Option<u64>| run(sh, src, &Opts { ticks: Some(3), trap_after_marker: k, ..Opts::default() });
     let c = go(None);
     assert!(c.marker.is_some(), "control: the marker never fired ({:?})", c.outcome);
-    assert!(matches!(&c.outcome, Outcome::Returned(s) if s.contains("cpu-budget")), "control: a tripped call returns its cpu-budget error, got {:?}", c.outcome);
-    let last = (1..=64u64).take_while(|k| go(Some(*k)).outcome == Outcome::ClockTrap).last().expect("the first read after the marker did not trap");
+    assert!(
+        matches!(&c.outcome, Outcome::Returned(s) if s.contains("cpu-budget")),
+        "control: a tripped call returns its cpu-budget error, got {:?}",
+        c.outcome
+    );
+    let last = (1..=64u64)
+        .take_while(|k| go(Some(*k)).outcome == Outcome::ClockTrap)
+        .last()
+        .expect("the first read after the marker did not trap");
     let r = go(Some(last));
-    assert_eq!(r.outcome, Outcome::ClockTrap, "a call of the handler at the trip reads the clock ({} reads after the marker)", r.reads_after_marker());
+    assert_eq!(
+        r.outcome,
+        Outcome::ClockTrap,
+        "a call of the handler at the trip reads the clock ({} reads after the marker)",
+        r.reads_after_marker()
+    );
     assert!(r.reentry_trapped);
     let past = go(Some(last + 1));
-    assert!(matches!(&past.outcome, Outcome::Returned(s) if s.contains("cpu-budget")), "the call ended cpu-budget at the trip, with no read after it: {:?}", past.outcome);
+    assert!(
+        matches!(&past.outcome, Outcome::Returned(s) if s.contains("cpu-budget")),
+        "the call ended cpu-budget at the trip, with no read after it: {:?}",
+        past.outcome
+    );
 }
 
 /// A trip ends the call where it is raised: neither a finally block nor the statements after the loop run, so no handler call and
@@ -153,8 +191,16 @@ fn a_tripped_call_runs_no_script_after_the_trip() {
     let src = "function invoke(i){ caller.isAnonymous(); try { for (;;) {} } finally { caller.roles(); for (;;) {} } caller.scopes(); }";
     let Some(c) = control(src, Opts { ticks: Some(3), ..Opts::default() }) else { return };
     assert!(c.logged("hot"), "control: the marker never fired ({:?})", c.outcome);
-    assert!(matches!(&c.outcome, Outcome::Returned(s) if s.contains("cpu-budget")), "want cpu-budget, got {:?}", c.outcome);
-    assert!(!c.logged("end") && !c.logged("after"), "script ran after the trip (logs: {:?})", c.logs.iter().map(|l| &l.0).collect::<Vec<_>>());
+    assert!(
+        matches!(&c.outcome, Outcome::Returned(s) if s.contains("cpu-budget")),
+        "want cpu-budget, got {:?}",
+        c.outcome
+    );
+    assert!(
+        !c.logged("end") && !c.logged("after"),
+        "script ran after the trip (logs: {:?})",
+        c.logs.iter().map(|l| &l.0).collect::<Vec<_>>()
+    );
     assert!(c.fuel_used < 500_000_000, "the trip took {} fuel to end the call", c.fuel_used);
 }
 
@@ -176,17 +222,49 @@ fn a_stack_overflow_in_a_finally_still_ends_the_call() {
 /// refusal gives the number of reads before the script's own next statement; the first read past them is the stop poll.
 fn a_clock_trap_after_a_heap_refusal_ends_the_instance_at_once() {
     let Some(sh) = shared() else { return };
-    let src = |refuse: &str| format!("function invoke(i){{ caller.isAnonymous(); new Promise(function(){{ {refuse} }}); caller.roles(); caller.scopes(); SPIN; return 'done'; }}");
+    let src = |refuse: &str| {
+        format!("function invoke(i){{ caller.isAnonymous(); new Promise(function(){{ {refuse} }}); caller.roles(); caller.scopes(); SPIN; return 'done'; }}")
+    };
     let c = control(&src("0;"), Opts { fuel: FUEL, ..Opts::default() }).unwrap();
-    assert!(c.logged("after") && matches!(c.outcome, Outcome::Returned(_)), "control: the script must run on without a refusal ({:?})", c.outcome);
-    let (m, end) = (c.marker.expect("control: the hot marker never fired"), c.logs.iter().find(|l| l.0 == "end").expect("control: no end log").2);
+    assert!(
+        c.logged("after") && matches!(c.outcome, Outcome::Returned(_)),
+        "control: the script must run on without a refusal ({:?})",
+        c.outcome
+    );
+    let (m, end) = (
+        c.marker.expect("control: the hot marker never fired"),
+        c.logs.iter().find(|l| l.0 == "end").expect("control: no end log").2,
+    );
     let pre = end - m;
     let r = control(&src("new ArrayBuffer(1073741824);"), Opts { fuel: FUEL, ..Opts::default() }).unwrap();
-    assert!(r.marker.is_some() && !r.logged("end") && !r.logged("after"), "the script ran on after the refusal (logs {:?})", r.logs.iter().map(|l| &l.0).collect::<Vec<_>>());
-    assert!(matches!(&r.outcome, Outcome::Returned(s) if s.contains("memory-limit")), "an untrapped refusal ends memory-limit, got {:?}", r.outcome);
-    assert!(r.reads_after_marker() > pre, "the stop poll after the refusal reads the clock: {} reads after the marker, want at least {}", r.reads_after_marker(), pre + 1);
-    let t = run(sh, &script(&src("new ArrayBuffer(1073741824);")), &Opts { trap_after_marker: Some(pre as u64 + 1), fuel: FUEL, ..Opts::default() });
-    assert_eq!(t.outcome, Outcome::ClockTrap, "the first clock read after the refusal ({} after the marker) must end the instance; the call ended {:?}", pre + 1, t.outcome);
+    assert!(
+        r.marker.is_some() && !r.logged("end") && !r.logged("after"),
+        "the script ran on after the refusal (logs {:?})",
+        r.logs.iter().map(|l| &l.0).collect::<Vec<_>>()
+    );
+    assert!(
+        matches!(&r.outcome, Outcome::Returned(s) if s.contains("memory-limit")),
+        "an untrapped refusal ends memory-limit, got {:?}",
+        r.outcome
+    );
+    assert!(
+        r.reads_after_marker() > pre,
+        "the stop poll after the refusal reads the clock: {} reads after the marker, want at least {}",
+        r.reads_after_marker(),
+        pre + 1
+    );
+    let t = run(
+        sh,
+        &script(&src("new ArrayBuffer(1073741824);")),
+        &Opts { trap_after_marker: Some(pre as u64 + 1), fuel: FUEL, ..Opts::default() },
+    );
+    assert_eq!(
+        t.outcome,
+        Outcome::ClockTrap,
+        "the first clock read after the refusal ({} after the marker) must end the instance; the call ended {:?}",
+        pre + 1,
+        t.outcome
+    );
     assert!(!t.logged("end") && !t.logged("after"), "the script ran on after the refusal");
     assert!(t.reentry_trapped, "the instance accepted a second call after the trap");
 }
@@ -199,7 +277,11 @@ const RECURSE: &str = "function f(n){ return n === 0 ? 0 : 1 + f(n - 1); }";
 /// stack. The harness's own re-entry call after the run reads the clock too, so the count stops at an `end` log.
 fn reads_to_depth(n: u64) -> Option<usize> {
     let sh = shared()?;
-    let r = run(sh, &format!("{RECURSE} function invoke(i){{ log('hot'); f({n}); log('end'); return 'ok'; }}"), &Opts::default());
+    let r = run(
+        sh,
+        &format!("{RECURSE} function invoke(i){{ log('hot'); f({n}); log('end'); return 'ok'; }}"),
+        &Opts::default(),
+    );
     match &r.outcome {
         Outcome::Returned(s) if s.starts_with("Result(Ok") => Some(r.logs.iter().find(|l| l.0 == "end")?.2 - r.marker?),
         _ => None,
@@ -282,4 +364,3 @@ fn js_runner_clock_trap_batch_03() {
         a_clock_trap_after_a_stack_overflow_ends_the_instance_at_once,
     );
 }
-

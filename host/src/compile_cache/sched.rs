@@ -141,7 +141,12 @@ impl State {
             return;
         }
         self.items.remove(sha);
-        let keys: Vec<String> = self.queues.iter().filter(|(_, q)| q.iter().any(|e| matches!(e, Entry::Item(s) if s == sha))).map(|(k, _)| k.clone()).collect();
+        let keys: Vec<String> = self
+            .queues
+            .iter()
+            .filter(|(_, q)| q.iter().any(|e| matches!(e, Entry::Item(s) if s == sha)))
+            .map(|(k, _)| k.clone())
+            .collect();
         for k in keys {
             self.unqueue(&k, sha);
         }
@@ -198,7 +203,12 @@ impl Scheduler {
 
     /// A scheduler whose every lease also holds one of `files`' slots (isolation).
     pub fn with_slot_files(slots: usize, cpu_seconds: u32, files: SlotFiles) -> Arc<Self> {
-        Arc::new(Scheduler { slots: slots.max(1), cpu_seconds, state: Mutex::new(State::default()), files: Some(files) })
+        Arc::new(Scheduler {
+            slots: slots.max(1),
+            cpu_seconds,
+            state: Mutex::new(State::default()),
+            files: Some(files),
+        })
     }
 
     /// Finish a grant: take a slot file within what is left of `wait`, or give the grant back.
@@ -291,7 +301,13 @@ impl Scheduler {
     fn pick(st: &mut State, sha: &str, key: &str) -> bool {
         let Some(item) = st.items.get_mut(sha) else { return false };
         loop {
-            let best = item.waiters.iter().enumerate().filter(|(_, w)| w.key == key && !w.late).max_by_key(|(_, w)| (w.until.is_none(), w.until)).map(|(i, _)| i);
+            let best = item
+                .waiters
+                .iter()
+                .enumerate()
+                .filter(|(_, w)| w.key == key && !w.late)
+                .max_by_key(|(_, w)| (w.until.is_none(), w.until))
+                .map(|(i, _)| i);
             let Some(i) = best else { return false };
             let Some(tx) = item.waiters[i].tx.take() else {
                 item.waiters.remove(i);
@@ -326,7 +342,10 @@ impl Scheduler {
     /// deadline. Dropping the returned future leaves the queue.
     pub async fn acquire(self: &Arc<Self>, key: &str, deadline: Option<Duration>) -> Result<Lease, Admission> {
         #[cfg(debug_assertions)]
-        assert!(!reseed_lease_held(), "a compile site asked the scheduler for its own turn while the reseed held the lease");
+        assert!(
+            !reseed_lease_held(),
+            "a compile site asked the scheduler for its own turn while the reseed held the lease"
+        );
         let started = Instant::now();
         let cpu = Duration::from_secs(u64::from(self.cpu_seconds));
         let wait = match deadline {
@@ -339,7 +358,8 @@ impl Scheduler {
                 st.running += 1;
                 None
             } else {
-                let depth = st.queues.get(key).map_or(0, |q| q.iter().filter(|e| matches!(e, Entry::Deploy(_))).count());
+                let depth =
+                    st.queues.get(key).map_or(0, |q| q.iter().filter(|e| matches!(e, Entry::Deploy(_))).count());
                 if depth >= QUEUE_DEPTH {
                     let detail = if key == "anonymous" {
                         "too many compiles are waiting from anonymous callers, who share one queue on this host"
@@ -401,7 +421,10 @@ impl Scheduler {
 
     async fn acquire_priority_within(self: &Arc<Self>, wait: Duration) -> Option<Lease> {
         #[cfg(debug_assertions)]
-        assert!(!reseed_lease_held(), "a compile site asked the scheduler for its own turn while the reseed held the lease");
+        assert!(
+            !reseed_lease_held(),
+            "a compile site asked the scheduler for its own turn while the reseed held the lease"
+        );
         let started = Instant::now();
         let queued = {
             let mut st = self.state.lock_safe();
@@ -484,7 +507,10 @@ impl Run {
                 let own = item.waiters.iter().any(|w| w.key == self.key && !w.late);
                 st.items.insert(self.sha.clone(), item);
                 // A same-key waiter that joined during the run already queued the item.
-                let queued = st.queues.get(&self.key).is_some_and(|q| q.iter().any(|e| matches!(e, Entry::Item(s) if *s == self.sha)));
+                let queued = st
+                    .queues
+                    .get(&self.key)
+                    .is_some_and(|q| q.iter().any(|e| matches!(e, Entry::Item(s) if *s == self.sha)));
                 if own && !queued {
                     st.push(&self.key, Entry::Item(self.sha.clone()));
                 }
@@ -568,10 +594,14 @@ impl Scheduler {
     /// `key`; every other waiter gets an outcome true of the bytes. Past the queue bounds, like the priority class.
     pub(crate) async fn join_reload(self: &Arc<Self>, sha: &str, key: &str, deadline: Option<Instant>) -> Joined {
         #[cfg(debug_assertions)]
-        assert!(!reseed_lease_held(), "a compile site asked the scheduler for its own turn while the reseed held the lease");
+        assert!(
+            !reseed_lease_held(),
+            "a compile site asked the scheduler for its own turn while the reseed held the lease"
+        );
         let started = Instant::now();
         let cpu = Duration::from_secs(u64::from(self.cpu_seconds));
-        let wait = deadline.map_or(cpu, |d| d.saturating_duration_since(started).saturating_sub(cpu).min(self.backstop()));
+        let wait =
+            deadline.map_or(cpu, |d| d.saturating_duration_since(started).saturating_sub(cpu).min(self.backstop()));
         let (tx, rx) = oneshot::channel();
         let id = {
             let mut st = self.state.lock_safe();
@@ -586,7 +616,8 @@ impl Scheduler {
             Self::dispatch(&mut st, self.slots);
             id
         };
-        let mut guard = ItemGuard { sched: self.clone(), sha: sha.to_string(), key: key.to_string(), id, rx, armed: true };
+        let mut guard =
+            ItemGuard { sched: self.clone(), sha: sha.to_string(), key: key.to_string(), id, rx, armed: true };
         let mut msg = match tokio::time::timeout(wait, &mut guard.rx).await {
             Ok(Ok(m)) => Some(m),
             _ => None,
@@ -880,7 +911,9 @@ impl LazyNegativeCache {
                 self.entries.remove(&tuple);
                 None
             }
-            Some((class, t)) => Some(Remembered { class: *class, retry_after: t.saturating_duration_since(now).as_secs().max(1) }),
+            Some((class, t)) => {
+                Some(Remembered { class: *class, retry_after: t.saturating_duration_since(now).as_secs().max(1) })
+            }
             None => None,
         }
     }
@@ -936,7 +969,10 @@ mod tests {
             let t = std::time::Instant::now();
             assert!(sched.acquire_lazy(None).await.is_none(), "the one slot stays held");
             let took = t.elapsed();
-            assert!(took >= Duration::from_millis(900) && took < Duration::from_millis(2000), "gave up at the CPU limit (1 s), not the 3 s backstop: {took:?}");
+            assert!(
+                took >= Duration::from_millis(900) && took < Duration::from_millis(2000),
+                "gave up at the CPU limit (1 s), not the 3 s backstop: {took:?}"
+            );
         });
     }
 
@@ -947,17 +983,27 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
         rt.block_on(async {
             let sched = Scheduler::new(1, 1);
-            let Joined::Run(lease, run) = sched.join_reload("s", "ka", None).await else { panic!("a free slot runs the first waiter") };
+            let Joined::Run(lease, run) = sched.join_reload("s", "ka", None).await else {
+                panic!("a free slot runs the first waiter")
+            };
             let s2 = sched.clone();
             // Its 0.5 s wait (1.5 s deadline less the 1 s CPU limit) lapses while A runs: B goes late.
-            let b = tokio::spawn(async move { s2.join_reload("s", "kb", Some(Instant::now() + Duration::from_millis(1500))).await });
+            let b = tokio::spawn(async move {
+                s2.join_reload("s", "kb", Some(Instant::now() + Duration::from_millis(1500))).await
+            });
             tokio::time::sleep(Duration::from_millis(800)).await;
             drop(lease);
             drop(run);
-            let granted = tokio::time::timeout(Duration::from_millis(300), sched.acquire("kc", Some(Duration::from_secs(2)))).await;
+            let granted =
+                tokio::time::timeout(Duration::from_millis(300), sched.acquire("kc", Some(Duration::from_secs(2))))
+                    .await;
             assert!(matches!(granted, Ok(Ok(_))), "an idle host grants a deploy at once, not after B's deadline");
             drop(granted);
-            let again = tokio::time::timeout(Duration::from_millis(300), sched.join_reload("s", "kb", Some(Instant::now() + Duration::from_secs(10)))).await;
+            let again = tokio::time::timeout(
+                Duration::from_millis(300),
+                sched.join_reload("s", "kb", Some(Instant::now() + Duration::from_secs(10))),
+            )
+            .await;
             assert!(matches!(again, Ok(Joined::Run(..))), "a fresh waiter of B's key runs the compile");
             let b = tokio::time::timeout(Duration::from_millis(300), b).await;
             assert!(matches!(b, Ok(Ok(Joined::Busy))), "the late waiter answers busy at once");
@@ -970,7 +1016,9 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
         rt.block_on(async {
             let sched = Scheduler::new(1, 1);
-            let Joined::Run(lease, run) = sched.join_reload("s", "ka", None).await else { panic!("a free slot runs the first waiter") };
+            let Joined::Run(lease, run) = sched.join_reload("s", "ka", None).await else {
+                panic!("a free slot runs the first waiter")
+            };
             let s2 = sched.clone();
             let a2 = tokio::spawn(async move { s2.join_reload("s", "ka", None).await });
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -991,7 +1039,9 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
         rt.block_on(async {
             let sched = Scheduler::new(1, 1);
-            let Joined::Run(lease, run) = sched.join_reload("s", "ka", None).await else { panic!("a free slot runs the first waiter") };
+            let Joined::Run(lease, run) = sched.join_reload("s", "ka", None).await else {
+                panic!("a free slot runs the first waiter")
+            };
             let s2 = sched.clone();
             let a2 = tokio::spawn(async move { s2.join_reload("s", "ka", None).await });
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -999,7 +1049,12 @@ mod tests {
             drop(run);
             tokio::time::sleep(Duration::from_millis(100)).await;
             // The waiter was picked for the freed slot, which consumed one entry; none may be left over.
-            let left = sched.state.lock_safe().queues.get("ka").map_or(0, |q| q.iter().filter(|e| matches!(e, Entry::Item(s) if s == "s")).count());
+            let left = sched
+                .state
+                .lock_safe()
+                .queues
+                .get("ka")
+                .map_or(0, |q| q.iter().filter(|e| matches!(e, Entry::Item(s) if s == "s")).count());
             assert_eq!(left, 0, "no duplicate entry stays queued");
             drop(a2.await);
         });
@@ -1015,10 +1070,11 @@ mod tests {
             let sched = Scheduler::with_slot_files(2, 1, SlotFiles::new(d.path().to_path_buf(), 1));
             let held = SlotFiles::new(d.path().to_path_buf(), 1).acquire(Duration::from_millis(100)).unwrap();
             // A 2 s deadline less the 1 s CPU limit is a 1 s wait rule; the file frees at 1.5 s, inside the deadline.
-            let (joined, ()) = tokio::join!(sched.join_reload("s", "ka", Some(Instant::now() + Duration::from_secs(2))), async {
-                tokio::time::sleep(Duration::from_millis(1500)).await;
-                drop(held)
-            });
+            let (joined, ()) =
+                tokio::join!(sched.join_reload("s", "ka", Some(Instant::now() + Duration::from_secs(2))), async {
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    drop(held)
+                });
             assert!(matches!(joined, Joined::Run(..)), "a picked waiter runs the compile to its end, not busy");
         });
     }

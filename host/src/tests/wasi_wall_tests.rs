@@ -250,7 +250,8 @@ fn http_blocked_call_answers_504_and_releases_its_inflight_permit() {
     let (s, body) = first.unwrap_or_else(|_| panic!("blocked call never answered within {MARGIN:?}"));
     assert_eq!(s, StatusCode::GATEWAY_TIMEOUT, "{body}");
     assert!(took < MARGIN, "answered after {took:?}");
-    let (s, body) = second.unwrap_or_else(|_| panic!("follow-up never ran: the blocked call kept the only inflight permit"));
+    let (s, body) =
+        second.unwrap_or_else(|_| panic!("follow-up never ran: the blocked call kept the only inflight permit"));
     assert_eq!((s, body.as_str()), (StatusCode::OK, "slept:10"));
 }
 
@@ -268,7 +269,6 @@ fn a_legitimate_short_sleep_is_not_clamped() {
     assert_eq!(r.expect("a 50 ms sleep under a 4 s wall limit succeeds"), b"slept:50");
     assert!(took >= Duration::from_millis(50), "the sleep did not actually sleep: {took:?}");
 }
-
 
 // ---- wat component: subscribe-instant and poll, with no guest work after the wait -----------------
 //
@@ -366,7 +366,8 @@ fn assert_wat_ends_at_wall(what: &'static str, wasm: Vec<u8>) {
     let out = bounded(what, move |_rt| {
         let dir = tempfile::tempdir().unwrap();
         let inproc: Arc<dyn Executor> = Arc::new(WasmtimeExecutor::new(Arc::new(MemStore::new())).unwrap());
-        let inner = WasmtimeExecutor::new(Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap())).unwrap();
+        let inner =
+            WasmtimeExecutor::new(Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap())).unwrap();
         let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         pe.set_confinement(None);
         FsStore::open(crate::store::fs_store_root(dir.path())).unwrap().page_token_key(&[7u8; 32]).unwrap();

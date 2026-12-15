@@ -37,7 +37,8 @@ struct Shared {
 fn shared() -> Option<&'static Shared> {
     static S: OnceLock<Option<Shared>> = OnceLock::new();
     S.get_or_init(|| {
-        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
         let wasm = match std::fs::read(&p) {
             Ok(b) => b,
             Err(_) if std::env::var("RESTACT_REQUIRE_JS").as_deref() != Ok("1") => {
@@ -222,13 +223,21 @@ fn refusal_value(name: &str, mode: u8, stmt: &str, bad: &[&str]) {
         }
     }
     let before = go(lo - 1);
-    assert!(!refuses(&before) && !before.calls.is_empty(), "{name}: control: the call one closure short must finish and reach its import ({:?})", before.answer);
+    assert!(
+        !refuses(&before) && !before.calls.is_empty(),
+        "{name}: control: the call one closure short must finish and reach its import ({:?})",
+        before.answer
+    );
     let mut bad_runs = Vec::new();
     for n in lo..lo + 6 {
         let r = go(n);
         let hit = seen(&r.calls, bad);
         if !refuses(&r) || !hit.is_empty() {
-            bad_runs.push(format!("{n} closures: {} / {}", r.answer.chars().take(100).collect::<String>(), hit.first().map_or("no bad call", String::as_str)));
+            bad_runs.push(format!(
+                "{n} closures: {} / {}",
+                r.answer.chars().take(100).collect::<String>(),
+                hit.first().map_or("no bad call", String::as_str)
+            ));
         }
     }
     assert!(bad_runs.is_empty(), "{name}: want memory-limit and no call with {bad:?}:\n{}", bad_runs.join("\n"));
@@ -264,7 +273,12 @@ fn trip_script(mode: u8, stmt: &str, trip: bool) -> String {
 fn trip_value(name: &str, mode: u8, stmt: &str, bad: &[&str]) {
     let Some(sh) = shared() else { return };
     let c = run(sh, &trip_script(mode, stmt, false), None, mode);
-    assert!(!seen(&c.calls, bad).is_empty(), "{name}: control: no stub call carried {bad:?} ({:?}, calls {:?})", c.answer, c.calls);
+    assert!(
+        !seen(&c.calls, bad).is_empty(),
+        "{name}: control: no stub call carried {bad:?} ({:?}, calls {:?})",
+        c.answer,
+        c.calls
+    );
     let mut bad_runs = Vec::new();
     for ticks in TRIP_CAPS {
         let r = run(sh, &trip_script(mode, stmt, true), Some(ticks), mode);
@@ -313,7 +327,12 @@ fn a_refusal_in_the_resolve_path_ends_memory_limit_with_no_host_call() {
     let c = run(sh, &script(false), None, INVOKE);
     assert!(!seen(&c.calls, &["after-refusal"]).is_empty(), "control: the call was not made ({:?})", c.answer);
     let r = run(sh, &script(true), None, INVOKE);
-    assert!(refuses(&r) && seen(&r.calls, &["after-refusal"]).is_empty(), "want memory-limit and no call: {} / {:?}", r.answer.chars().take(120).collect::<String>(), r.calls);
+    assert!(
+        refuses(&r) && seen(&r.calls, &["after-refusal"]).is_empty(),
+        "want memory-limit and no call: {} / {:?}",
+        r.answer.chars().take(120).collect::<String>(),
+        r.calls
+    );
 }
 
 /// A refusal inside a getter the runner reads while it applies a handle's return: the closure loop sits in the getter, so the
@@ -336,13 +355,21 @@ fn refusal_inside(name: &str, stmt: &str, bad: &[&str]) {
         }
     }
     let before = go(lo - 1);
-    assert!(!refuses(&before) && !before.calls.is_empty(), "{name}: control: the call one closure short must finish and reach its import ({:?})", before.answer);
+    assert!(
+        !refuses(&before) && !before.calls.is_empty(),
+        "{name}: control: the call one closure short must finish and reach its import ({:?})",
+        before.answer
+    );
     let mut bad_runs = Vec::new();
     for n in lo..lo + 6 {
         let r = go(n);
         let hit = seen(&r.calls, bad);
         if !refuses(&r) || !hit.is_empty() {
-            bad_runs.push(format!("{n} closures: {} / {}", r.answer.chars().take(100).collect::<String>(), hit.first().map_or("no bad call", String::as_str)));
+            bad_runs.push(format!(
+                "{n} closures: {} / {}",
+                r.answer.chars().take(100).collect::<String>(),
+                hit.first().map_or("no bad call", String::as_str)
+            ));
         }
     }
     assert!(bad_runs.is_empty(), "{name}: want memory-limit and no call with {bad:?}:\n{}", bad_runs.join("\n"));
@@ -400,4 +427,3 @@ fn js_runner_stopped_value_batch_03() {
         http_proxy_trap_after_an_ignored_refusal_inside_it,
     );
 }
-

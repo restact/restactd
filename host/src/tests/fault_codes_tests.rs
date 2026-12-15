@@ -11,10 +11,10 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 use crate::app_state::AppState;
+use crate::store::{MemStore, Store};
 use crate::tests::fault_store_tests::FaultStore;
 use crate::tests::grants_exchange_tests::{xchg, HookStore, ACCESS_TYPE};
 use crate::tests::grants_tests::{backends, call, state_on, token};
-use crate::store::{Store, MemStore};
 use crate::wasm_exec::{NativeHandler, NativeVerbSpec, VerbKind, WasmtimeExecutor};
 use crate::InvocationError;
 
@@ -89,7 +89,12 @@ async fn a_deploy_whose_store_faults_is_503_unavailable() {
         assert_eq!(w.status, StatusCode::SERVICE_UNAVAILABLE, "[{}] {}", b.name, w.text);
         assert_eq!(w.code(), "unavailable", "[{}] {}", b.name, w.text);
         assert!(w.ctype.starts_with("application/problem+json"), "[{}] {}", b.name, w.ctype);
-        assert!(!w.text.contains("injected put_deployment failure"), "[{}] the store's own text stays out of the body: {}", b.name, w.text);
+        assert!(
+            !w.text.contains("injected put_deployment failure"),
+            "[{}] the store's own text stays out of the body: {}",
+            b.name,
+            w.text
+        );
     }
 }
 
@@ -170,7 +175,12 @@ async fn the_sub_token_mint_without_an_issuer_is_501_unsupported_feature() {
 
 fn open_policy() -> crate::policy::Policy {
     use crate::policy::{Policy, Subject};
-    Policy { owner: "alice".into(), read: vec![Subject::Public], execute: vec![Subject::Public], write: vec![Subject::Owner] }
+    Policy {
+        owner: "alice".into(),
+        read: vec![Subject::Public],
+        execute: vec![Subject::Public],
+        write: vec![Subject::Owner],
+    }
 }
 
 /// A native verb faults with the host's own code and a calling verb returns the error it got.
@@ -178,7 +188,8 @@ fn open_policy() -> crate::policy::Policy {
 #[tokio::test]
 async fn a_native_verbs_fault_passed_on_by_its_caller_is_500_internal() {
     let exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("executor");
-    let fault: NativeHandler = Arc::new(|_| Err(InvocationError { code: "internal".into(), message: "native fault".into() }));
+    let fault: NativeHandler =
+        Arc::new(|_| Err(InvocationError { code: "internal".into(), message: "native fault".into() }));
     let mut callee = NativeVerbSpec::new(VerbKind::Action, open_policy());
     callee.granted_compose = false;
     exec.register_native_verb("r1nv:fault", callee, fault);

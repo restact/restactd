@@ -29,11 +29,7 @@ fn the_lockfile_carries_exactly_one_reqwest_version() {
         }
     }
     assert!(!versions.is_empty(), "the lockfile has no reqwest at all; the parser is wrong");
-    assert_eq!(
-        versions.len(),
-        1,
-        "one reqwest version across the client crates and the host, found {versions:?}"
-    );
+    assert_eq!(versions.len(), 1, "one reqwest version across the client crates and the host, found {versions:?}");
 }
 
 #[test]

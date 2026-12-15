@@ -13,6 +13,7 @@
 //! Targets the `plugin-identity` world: identity is the ONLY host capability it
 //! imports (no object data, no composition), proving a verb can read its caller
 //! without any grant — the capability is ambient, like `host.log`.
+#[rustfmt::skip]
 #[allow(warnings)]
 mod bindings;
 
@@ -42,12 +43,7 @@ impl Guest for Component {
                 identity::SubjectForm::Pairwise => "pairwise".to_string(),
             },
             "claim" => identity::claim(rest).unwrap_or_else(|| "<none>".into()),
-            _ => {
-                return Err(err(
-                    "invalid-input",
-                    "commands: whoami|anon|roles|scopes|groups|claim <name>|kind",
-                ))
-            }
+            _ => return Err(err("invalid-input", "commands: whoami|anon|roles|scopes|groups|claim <name>|kind")),
         };
         Ok(out.into_bytes())
     }

@@ -26,12 +26,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::auth::Principal;
+use crate::compile_cache::sched::Scheduler;
+use crate::compile_cache::CompileCacheConfig;
+use crate::compile_child::{ChildConfig, CompileMode};
 use crate::executors::Executor;
 use crate::process_exec::ProcessExecutor;
 use crate::store::FsStore;
-use crate::compile_child::{ChildConfig, CompileMode};
-use crate::compile_cache::sched::Scheduler;
-use crate::compile_cache::CompileCacheConfig;
 use crate::tests::compile_deploy_tests::{read_lines, script, wat_unique};
 use crate::wasm_exec::{DeployOptions, Limits, VerbKind, WasmtimeExecutor};
 
@@ -41,12 +41,17 @@ const PARENT_CPU_SECONDS: u32 = 9;
 // ------------------------------------------------------------------------------------------ rig
 
 fn deploy_opts() -> DeployOptions {
-    DeployOptions { limits: Limits { wall_clock_ms: 60_000, ..Limits::default() }, ..crate::tests::wasi_wall_tests::wait_opts() }
+    DeployOptions {
+        limits: Limits { wall_clock_ms: 60_000, ..Limits::default() },
+        ..crate::tests::wasi_wall_tests::wait_opts()
+    }
 }
 
 fn cache_cfg(root: &Path) -> CompileCacheConfig {
     let r = root.to_string_lossy().into_owned();
-    CompileCacheConfig::resolve(move |k| (k == "RESTACT_COMPILE_CACHE_DIR").then(|| r.clone())).expect("not fatal").expect("a fresh root enables the cache")
+    CompileCacheConfig::resolve(move |k| (k == "RESTACT_COMPILE_CACHE_DIR").then(|| r.clone()))
+        .expect("not fatal")
+        .expect("a fresh root enables the cache")
 }
 
 /// A create's exit status is not a lock with every coreutils (a uutils mkdir can exit 0 when it loses the race); the
@@ -145,7 +150,11 @@ impl Seed {
         for (_, bytes) in verbs {
             evict(&cache, bytes);
         }
-        Seed { tmp, routes: verbs.iter().map(|(r, _)| (*r).to_string()).collect(), shas: verbs.iter().map(|(_, b)| short_sha(b, 12)).collect() }
+        Seed {
+            tmp,
+            routes: verbs.iter().map(|(r, _)| (*r).to_string()).collect(),
+            shas: verbs.iter().map(|(_, b)| short_sha(b, 12)).collect(),
+        }
     }
 
     fn data(&self) -> PathBuf {
@@ -218,7 +227,8 @@ fn requests(dir: &Path) -> Option<Vec<(usize, String, String)>> {
 /// child), and the module digests the parent expected.
 fn request_report(dir: &Path, expected: &[String]) -> String {
     let Some(rows) = requests(dir) else { return "the request layout is unknown".to_string() };
-    let mut lines: Vec<String> = rows.iter().map(|(n, key, digest)| format!("in.{n}: key id {key}, module sha256 {digest}")).collect();
+    let mut lines: Vec<String> =
+        rows.iter().map(|(n, key, digest)| format!("in.{n}: key id {key}, module sha256 {digest}")).collect();
     let reads = std::fs::read_to_string(dir.join("READS")).unwrap_or_default();
     let mut reads: Vec<(usize, String)> = reads
         .lines()
@@ -248,10 +258,14 @@ fn boot(seed: &Seed, pool: usize, wrap: bool) -> Host {
     let store = Arc::new(FsStore::open(crate::store::fs_store_root(&seed.data())).unwrap());
     let mut inner = WasmtimeExecutor::new_with_compile_cache(store, Some(cache_cfg(&seed.cache()))).expect("executor");
     inner.set_compile_mode(CompileMode::Child(
-        ChildConfig::new(stub.clone()).memory_mb(PARENT_MEMORY_MB).cpu_seconds(PARENT_CPU_SECONDS).deadline(Duration::from_secs(120)),
+        ChildConfig::new(stub.clone())
+            .memory_mb(PARENT_MEMORY_MB)
+            .cpu_seconds(PARENT_CPU_SECONDS)
+            .deadline(Duration::from_secs(120)),
     ));
     inner.set_compile_scheduler(Scheduler::new(pool, PARENT_CPU_SECONDS));
-    let mut pe = ProcessExecutor::new(inner, Some(seed.data().to_string_lossy().into_owned())).expect("isolation parent");
+    let mut pe =
+        ProcessExecutor::new(inner, Some(seed.data().to_string_lossy().into_owned())).expect("isolation parent");
     pe.set_confinement(None);
     pe.set_exe(if wrap { wrapper_exe(dir.path(), &real) } else { real });
     Host { pe: Arc::new(pe), dir: Some(dir), cache: seed.cache(), expected: seed.shas.clone() }
@@ -324,7 +338,12 @@ fn instances(root: &Path, kind: &str) -> BTreeSet<String> {
 /// The one instance directory a single parent made under `<root>/slots/`.
 fn only_instance(root: &Path) -> String {
     let names = instances(root, "slots");
-    assert_eq!(names.len(), 1, "an isolation parent makes one instance directory under {}/slots: {names:?}", root.display());
+    assert_eq!(
+        names.len(),
+        1,
+        "an isolation parent makes one instance directory under {}/slots: {names:?}",
+        root.display()
+    );
     names.into_iter().next().unwrap()
 }
 
@@ -369,7 +388,10 @@ fn an_isolation_parents_boot_makes_its_instance_and_holds_it_alive() {
     let seed = Seed::new(&[(&r, b)]);
     let _h = boot(&seed, 2, false);
     let id = only_instance(&seed.cache());
-    assert!(is_instance_id(&id), "the instance id is 128 random bits in lowercase hex, so no caller text reaches a path: {id}");
+    assert!(
+        is_instance_id(&id),
+        "the instance id is 128 random bits in lowercase hex, so no caller text reaches a path: {id}"
+    );
     let alive = seed.cache().join("slots").join(&id).join("alive");
     assert!(alive.is_file(), "the instance's liveness file: {}", alive.display());
     assert!(locked(&alive), "the parent holds an exclusive lock on its alive file for its whole life");
@@ -409,17 +431,27 @@ fn two_parents_on_one_cache_root_get_separate_instances_and_never_contend_for_a_
         let stub = stub_exe(dir.path(), &real);
         let store = Arc::new(FsStore::open(crate::store::fs_store_root(data)).unwrap());
         let mut inner = WasmtimeExecutor::new_with_compile_cache(store, Some(cache_cfg(&cache))).unwrap();
-        inner.set_compile_mode(CompileMode::Child(ChildConfig::new(stub.clone()).memory_mb(PARENT_MEMORY_MB).cpu_seconds(PARENT_CPU_SECONDS)));
+        inner.set_compile_mode(CompileMode::Child(
+            ChildConfig::new(stub.clone()).memory_mb(PARENT_MEMORY_MB).cpu_seconds(PARENT_CPU_SECONDS),
+        ));
         inner.set_compile_scheduler(Scheduler::new(1, PARENT_CPU_SECONDS));
         let mut pe = ProcessExecutor::new(inner, Some(data.to_string_lossy().into_owned())).unwrap();
         pe.set_confinement(None);
         pe.set_exe(wrapper_exe(dir.path(), &real));
-        Host { pe: Arc::new(pe), dir: Some(dir), cache: cache.clone(), expected: vec![short_sha(&ba, 12), short_sha(&bb, 12)] }
+        Host {
+            pe: Arc::new(pe),
+            dir: Some(dir),
+            cache: cache.clone(),
+            expected: vec![short_sha(&ba, 12), short_sha(&bb, 12)],
+        }
     };
     let (a, b) = (mk(&data_a), mk(&data_b));
     let ids = instances(&cache, "slots");
     assert_eq!(ids.len(), 2, "each parent has its own instance directory: {ids:?}");
-    assert!(ids.iter().all(|i| is_instance_id(i) && locked(&cache.join("slots").join(i).join("alive"))), "both are alive: {ids:?}");
+    assert!(
+        ids.iter().all(|i| is_instance_id(i) && locked(&cache.join("slots").join(i).join("alive"))),
+        "both are alive: {ids:?}"
+    );
 
     a.flag("gate.1");
     let held = a.start(&ra);
@@ -457,13 +489,17 @@ fn a_boot_removes_a_dead_hosts_directories_and_leaves_a_live_or_a_fresh_ones() {
     let (dead, live, fresh) = ("d".repeat(32), "e".repeat(32), "f".repeat(32));
     let _unlocked_old = leftovers(&root, &dead, Duration::from_secs(120));
     let live_alive = leftovers(&root, &live, Duration::from_secs(120));
-    rustix::fs::flock(&live_alive, rustix::fs::FlockOperation::NonBlockingLockExclusive).expect("the test is the live host");
+    rustix::fs::flock(&live_alive, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+        .expect("the test is the live host");
     let _fresh_alive = leftovers(&root, &fresh, Duration::from_secs(5));
 
     let _h = boot(&seed, 1, false);
 
     let all = instances(&root, "slots");
-    assert!(all.iter().any(|i| is_instance_id(i) && ![&dead, &live, &fresh].contains(&i)), "the booting parent made its own instance: {all:?}");
+    assert!(
+        all.iter().any(|i| is_instance_id(i) && ![&dead, &live, &fresh].contains(&i)),
+        "the booting parent made its own instance: {all:?}"
+    );
     assert!(!root.join("slots").join(&dead).exists(), "a dead host's slots directory is removed");
     assert!(whole(&root, &live), "a live host's directories are never touched (its alive lock is held)");
     assert!(whole(&root, &fresh), "a host whose alive file is under 60 s old is left alone, locked or not");
@@ -482,11 +518,20 @@ fn two_workers_on_one_cold_sha_run_one_compile_child_and_both_succeed() {
     let second = h.start(&r);
     h.stays_at(1, 700, "the second worker's ask waits on the first's compile instead of starting another");
     h.flag("go.1");
-    { let r = first.join().unwrap(); assert!(r.is_ok(), "the first worker's invocation succeeds: {r:?}"); }
-    { let r = second.join().unwrap(); assert!(r.is_ok(), "the second worker's invocation succeeds: {r:?}"); }
+    {
+        let r = first.join().unwrap();
+        assert!(r.is_ok(), "the first worker's invocation succeeds: {r:?}");
+    }
+    {
+        let r = second.join().unwrap();
+        assert!(r.is_ok(), "the second worker's invocation succeeds: {r:?}");
+    }
     assert_eq!(h.spawned(), 1, "one child compiled the sha for both workers");
     assert!(
-        std::fs::read_dir(h.cache.join("v1")).unwrap().flatten().any(|d| d.path().join(format!("{}.cwasm", crate::store::sha256_hex(&b))).is_file()),
+        std::fs::read_dir(h.cache.join("v1"))
+            .unwrap()
+            .flatten()
+            .any(|d| d.path().join(format!("{}.cwasm", crate::store::sha256_hex(&b))).is_file()),
         "the child's entry is in the cache"
     );
 }
@@ -501,7 +546,10 @@ fn a_compile_child_inherits_no_slot_or_liveness_descriptor() {
     assert_eq!(h.spawned(), 1, "the parent compiled in a child");
     let fds = std::fs::read_to_string(h.dir().join("fds.1")).unwrap();
     assert!(fds.lines().count() >= 3, "the stub listed its descriptors: {fds}");
-    assert!(!fds.contains("/slots/") && !fds.contains("alive") && !fds.contains("compile-"), "the child holds no pool descriptor:\n{fds}");
+    assert!(
+        !fds.contains("/slots/") && !fds.contains("alive") && !fds.contains("compile-"),
+        "the child holds no pool descriptor:\n{fds}"
+    );
 }
 
 fn a_slot_file_held_from_outside_blocks_the_parents_compile_and_a_compile_holds_it() {
@@ -536,7 +584,10 @@ fn a_slot_file_held_from_outside_blocks_the_parents_compile_and_a_compile_holds_
     h.stays_at(1, 800, "a compile started while an outside holder had the only slot");
     unlock(&holder);
     drop(holder);
-    { let r = second.join().unwrap(); assert!(r.is_ok(), "the invocation proceeds once the slot is freed: {r:?}"); }
+    {
+        let r = second.join().unwrap();
+        assert!(r.is_ok(), "the invocation proceeds once the slot is freed: {r:?}");
+    }
     assert_eq!(h.spawned(), 2);
 }
 
@@ -578,7 +629,8 @@ fn a_parents_compile_for_a_worker_ends_at_the_request_deadline() {
     let h = boot(&seed, 1, true);
     h.flag("gate.1");
     let t = Instant::now();
-    let out = crate::wasm_exec::with_request_deadline(Some(Instant::now() + Duration::from_millis(3000)), || h.invoke(&r));
+    let out =
+        crate::wasm_exec::with_request_deadline(Some(Instant::now() + Duration::from_millis(3000)), || h.invoke(&r));
     let took = t.elapsed();
     h.flag("go.1");
     h.child_spawned(1, "the parent's compile");
@@ -611,7 +663,11 @@ fn the_parents_pool_of_two_runs_two_compiles_for_three_workers_and_the_third_wai
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .filter(|n| n.starts_with("compile-"))
         .collect();
-    assert_eq!(files, BTreeSet::from(["compile-0.lock".to_string(), "compile-1.lock".to_string()]), "a pool of two has two slot files");
+    assert_eq!(
+        files,
+        BTreeSet::from(["compile-0.lock".to_string(), "compile-1.lock".to_string()]),
+        "a pool of two has two slot files"
+    );
     h.flag("go.1");
     h.flag("go.2");
     h.flag("go.3");
@@ -631,9 +687,16 @@ fn a_hand_off_tag_failure_names_both_lengths_and_the_rig_names_both_keys() {
     let stub_dir = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();
     let stub = stub_exe_feeding(stub_dir.path(), &host_bin(), "if [ \"$n\" = 2 ]; then src=\"$d/in.1\"; fi");
-    let mut exec = WasmtimeExecutor::new_with_compile_cache(Arc::new(crate::store::MemStore::new()), Some(cache_cfg(cache.path()))).expect("executor");
+    let mut exec = WasmtimeExecutor::new_with_compile_cache(
+        Arc::new(crate::store::MemStore::new()),
+        Some(cache_cfg(cache.path())),
+    )
+    .expect("executor");
     exec.set_compile_mode(CompileMode::Child(
-        ChildConfig::new(stub).memory_mb(PARENT_MEMORY_MB).cpu_seconds(PARENT_CPU_SECONDS).deadline(Duration::from_secs(120)),
+        ChildConfig::new(stub)
+            .memory_mb(PARENT_MEMORY_MB)
+            .cpu_seconds(PARENT_CPU_SECONDS)
+            .deadline(Duration::from_secs(120)),
     ));
     exec.set_compile_scheduler(Scheduler::new(1, PARENT_CPU_SECONDS));
 
@@ -659,7 +722,11 @@ fn a_hand_off_tag_failure_names_both_lengths_and_the_rig_names_both_keys() {
     let line = &lines[0];
     let number_before = |unit_after: &str| -> usize {
         let at = line.find(unit_after).unwrap_or_else(|| panic!("`{unit_after}` in {line}"));
-        line[..at].rsplit(' ').next().and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("a number before `{unit_after}` in {line}"))
+        line[..at]
+            .rsplit(' ')
+            .next()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("a number before `{unit_after}` in {line}"))
     };
     eprintln!("{line}");
     assert!(line.starts_with("compile child hand-off failed: entry tag does not verify (entry "), "{line}");
@@ -671,11 +738,18 @@ fn a_hand_off_tag_failure_names_both_lengths_and_the_rig_names_both_keys() {
     assert_ne!(rows[0].1, rows[1].1, "the two compiles were sent different keys");
     assert_ne!(rows[0].2, rows[1].2, "the two compiles were sent different modules");
     let expected = [short_sha(&b1, 12), short_sha(&b2, 12)];
-    assert_eq!(rows.iter().map(|r| r.2.clone()).collect::<Vec<_>>(), expected, "each request carried the module the parent deployed");
+    assert_eq!(
+        rows.iter().map(|r| r.2.clone()).collect::<Vec<_>>(),
+        expected,
+        "each request carried the module the parent deployed"
+    );
     let report = request_report(stub_dir.path(), &expected);
     eprintln!("{report}");
     // The stub's own log, not the recorded requests, says the second child read the first one's request.
-    assert!(report.contains("child 1 read in.1") && report.contains("child 2 read in.1"), "the report says what each child read: {report}");
+    assert!(
+        report.contains("child 1 read in.1") && report.contains("child 2 read in.1"),
+        "the report says what each child read: {report}"
+    );
     assert!(report.contains(&format!("the parent expected module sha256 {expected:?}")), "{report}");
 }
 

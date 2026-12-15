@@ -77,10 +77,7 @@ fn run_with(listen: &str, ack: Option<&str>) -> Run {
                     }
                     break;
                 }
-                assert!(
-                    Instant::now() < deadline,
-                    "restact mcp neither served nor exited: {lines:?}"
-                );
+                assert!(Instant::now() < deadline, "restact mcp neither served nor exited: {lines:?}");
             }
         }
     }
@@ -92,31 +89,17 @@ fn run_with(listen: &str, ack: Option<&str>) -> Run {
 }
 
 fn warnings(run: &Run) -> Vec<&String> {
-    run.lines
-        .iter()
-        .filter(|l| l.starts_with("restact mcp: warning:"))
-        .collect()
+    run.lines.iter().filter(|l| l.starts_with("restact mcp: warning:")).collect()
 }
 
 #[test]
 fn non_loopback_listen_without_ack_refuses_to_start() {
     for listen in ["0.0.0.0:0", "[::]:0", "[::ffff:127.0.0.1]:0"] {
         let r = run(listen, false);
-        assert_eq!(
-            r.exited,
-            Some(false),
-            "{listen}: must exit non-zero: {:?}",
-            r.lines
-        );
+        assert_eq!(r.exited, Some(false), "{listen}: must exit non-zero: {:?}", r.lines);
         let all = r.lines.join("\n");
-        assert!(
-            all.contains(ACK),
-            "{listen}: refusal must name {ACK}: {all}"
-        );
-        assert!(
-            !all.contains(SERVING),
-            "{listen}: must never start serving: {all}"
-        );
+        assert!(all.contains(ACK), "{listen}: refusal must name {ACK}: {all}");
+        assert!(!all.contains(SERVING), "{listen}: must never start serving: {all}");
     }
 }
 
@@ -125,33 +108,16 @@ fn non_loopback_listen_with_ack_boots_with_exactly_one_warning_line() {
     let r = run("0.0.0.0:0", true);
     assert_eq!(r.exited, None, "must boot and serve: {:?}", r.lines);
     let w = warnings(&r);
-    assert_eq!(
-        w.len(),
-        1,
-        "exactly one `restact mcp: warning:` line expected: {:?}",
-        r.lines
-    );
-    assert!(
-        w[0].contains(ACK),
-        "the warning must name the override: {}",
-        w[0]
-    );
+    assert_eq!(w.len(), 1, "exactly one `restact mcp: warning:` line expected: {:?}", r.lines);
+    assert!(w[0].contains(ACK), "the warning must name the override: {}", w[0]);
 }
 
 #[test]
 fn loopback_listen_boots_silently_without_ack() {
     for listen in ["127.0.0.1:0", "127.0.0.2:0", "[::1]:0"] {
         let r = run(listen, false);
-        assert_eq!(
-            r.exited, None,
-            "{listen}: must boot and serve: {:?}",
-            r.lines
-        );
-        assert!(
-            warnings(&r).is_empty(),
-            "{listen}: loopback must be silent: {:?}",
-            r.lines
-        );
+        assert_eq!(r.exited, None, "{listen}: must boot and serve: {:?}", r.lines);
+        assert!(warnings(&r).is_empty(), "{listen}: loopback must be silent: {:?}", r.lines);
     }
 }
 

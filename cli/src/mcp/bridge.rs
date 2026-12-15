@@ -4,10 +4,9 @@
 //! express, since they expect a fixed set of Rust-defined tool functions.
 
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, Implementation,
-    ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
-    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, ResourceContents,
-    ResourceTemplate, ServerCapabilities, ServerConfig, SubscriptionFilter,
+    CallToolRequestParams, CallToolResponse, CallToolResult, Implementation, ListResourceTemplatesResult,
+    ListResourcesResult, ListToolsResult, PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse,
+    ReadResourceResult, ResourceContents, ResourceTemplate, ServerCapabilities, ServerConfig, SubscriptionFilter,
 };
 use rmcp::service::{RequestContext, RoleServer, SubscriptionContext};
 use rmcp::ErrorData as McpError;
@@ -17,8 +16,8 @@ use crate::mcp::admin_tools;
 use crate::mcp::forge;
 use crate::mcp::guide;
 use crate::mcp::listen::{self, Listeners};
-use crate::mcp::problem::ProblemExt;
 use crate::mcp::openapi::LoadedDoc;
+use crate::mcp::problem::ProblemExt;
 use crate::mcp::resources;
 use crate::mcp::tools::{self, Catalog, Gates, HostDiscovery};
 
@@ -61,18 +60,12 @@ fn spec_uri(multi_host: bool, host_name: &str) -> String {
 /// any source but an operator-supplied env var existed.
 fn spec_resource(multi_host: bool, host_name: &str, doc: &LoadedDoc) -> rmcp::model::Resource {
     let uri = spec_uri(multi_host, host_name);
-    let name = if multi_host {
-        format!("service-openapi ({host_name})")
-    } else {
-        "service-openapi".to_string()
-    };
-    rmcp::model::Resource::new(uri, name)
-        .with_mime_type(doc.format.mime_type())
-        .with_description(format!(
-            "The OpenAPI document this bridge resolved for host '{host_name}' (env override, \
+    let name = if multi_host { format!("service-openapi ({host_name})") } else { "service-openapi".to_string() };
+    rmcp::model::Resource::new(uri, name).with_mime_type(doc.format.mime_type()).with_description(format!(
+        "The OpenAPI document this bridge resolved for host '{host_name}' (env override, \
              discovery-advertised, or a conventional probe — see openapi::resolve) — served \
              back verbatim, to learn the object/verb landscape before writing a verb."
-        ))
+    ))
 }
 
 /// Render a spec resource's contents: the doc's raw text, verbatim, with its sniffed
@@ -80,8 +73,7 @@ fn spec_resource(multi_host: bool, host_name: &str, doc: &LoadedDoc) -> rmcp::mo
 /// resolved (env-loaded once at startup, or discovery-advertised/probed and cached —
 /// see `openapi::resolve`/`resolve_from_discovery` and the `docs` field's doc comment).
 fn spec_read_result(uri: &str, doc: &LoadedDoc) -> ReadResourceResult {
-    let contents =
-        ResourceContents::text(doc.raw.clone(), uri).with_mime_type(doc.format.mime_type());
+    let contents = ResourceContents::text(doc.raw.clone(), uri).with_mime_type(doc.format.mime_type());
     ReadResourceResult::new(vec![contents])
 }
 
@@ -219,10 +211,7 @@ impl BridgeServer {
     }
 
     /// The bearer for one MCP request; an ended or unreachable grant is a protocol error.
-    async fn request_bearer(
-        &self,
-        extensions: &rmcp::model::Extensions,
-    ) -> Result<Option<String>, McpError> {
+    async fn request_bearer(&self, extensions: &rmcp::model::Extensions) -> Result<Option<String>, McpError> {
         self.bearer_source
             .bearer(crate::mcp::bearer::bearer_override(extensions))
             .await
@@ -242,12 +231,7 @@ impl BridgeServer {
     /// Open the M9 opt-in gates (`RESTACT_MCP_ALLOW_VERB_ADMIN`,
     /// `RESTACT_MCP_ALLOW_REGISTRATIONS`, `RESTACT_MCP_FILE_ROOT`). A builder rather than three
     /// more positional booleans on `new`, so every existing caller keeps every gate closed.
-    pub fn with_opt_in(
-        mut self,
-        allow_verb_admin: bool,
-        allow_registrations: bool,
-        file_root: bool,
-    ) -> BridgeServer {
+    pub fn with_opt_in(mut self, allow_verb_admin: bool, allow_registrations: bool, file_root: bool) -> BridgeServer {
         self.allow_verb_admin = allow_verb_admin;
         self.allow_registrations = allow_registrations;
         self.file_root = file_root;
@@ -278,14 +262,10 @@ impl BridgeServer {
     /// The 2025-11-25 session's own notification; a later protocol version hears it on its
     /// `subscriptions/listen` stream instead.
     async fn notify_peer_tools_changed(&self, context: &RequestContext<RoleServer>, name: &str) {
-        let legacy = context
-            .protocol_version()
-            .is_none_or(|version| version.has_initialize());
+        let legacy = context.protocol_version().is_none_or(|version| version.has_initialize());
         if legacy {
             if let Err(err) = context.peer.notify_tool_list_changed().await {
-                eprintln!(
-                    "restact mcp: tools/list_changed notification after '{name}' failed: {err}"
-                );
+                eprintln!("restact mcp: tools/list_changed notification after '{name}' failed: {err}");
             }
         }
     }
@@ -317,17 +297,12 @@ impl BridgeServer {
 
     /// The caller's `if_match` / `idempotency_key` arguments as request options. A
     /// non-string value is `invalid_params`, never silently ignored.
-    fn request_options(
-        arguments: Option<&rmcp::model::JsonObject>,
-    ) -> Result<RequestOptions, McpError> {
+    fn request_options(arguments: Option<&rmcp::model::JsonObject>) -> Result<RequestOptions, McpError> {
         let read = |key: &str| -> Result<Option<String>, McpError> {
             match arguments.and_then(|args| args.get(key)) {
                 None | Some(serde_json::Value::Null) => Ok(None),
                 Some(serde_json::Value::String(value)) => Ok(Some(value.clone())),
-                Some(_) => Err(McpError::invalid_params(
-                    format!("'{key}' must be a string"),
-                    None,
-                )),
+                Some(_) => Err(McpError::invalid_params(format!("'{key}' must be a string"), None)),
             }
         };
         Ok(RequestOptions {
@@ -375,12 +350,8 @@ impl BridgeServer {
             Ok(doc) => doc,
             Err(timed_out) => return Ok(Some(timed_out)),
         };
-        let tokens =
-            admin_tools::if_match_tokens(tool).unwrap_or(&[restact::host::CONDITIONAL_REQUESTS]);
-        Ok(options
-            .check_advertised(&doc.service.features, tokens)
-            .err()
-            .map(|message| tools::option_refusal(&message)))
+        let tokens = admin_tools::if_match_tokens(tool).unwrap_or(&[restact::host::CONDITIONAL_REQUESTS]);
+        Ok(options.check_advertised(&doc.service.features, tokens).err().map(|message| tools::option_refusal(&message)))
     }
 
     /// Every `restact-mcp:spec/openapi[/name]` resource this server currently has a doc
@@ -393,10 +364,7 @@ impl BridgeServer {
         let docs = self.docs.read().await;
         docs.iter()
             .enumerate()
-            .filter_map(|(idx, doc)| {
-                doc.as_ref()
-                    .map(|d| spec_resource(self.multi_host(), &self.host_names[idx], d))
-            })
+            .filter_map(|(idx, doc)| doc.as_ref().map(|d| spec_resource(self.multi_host(), &self.host_names[idx], d)))
             .collect()
     }
 
@@ -421,14 +389,10 @@ impl BridgeServer {
             }
             0
         } else {
-            let name = uri
-                .strip_prefix(SPEC_URI_BASE)
-                .and_then(|rest| rest.strip_prefix('/'))?;
+            let name = uri.strip_prefix(SPEC_URI_BASE).and_then(|rest| rest.strip_prefix('/'))?;
             if !self.multi_host() {
                 return Some(Err(McpError::invalid_params(
-                    format!(
-                        "'{uri}' is a multi-host spec resource URI, but this bridge is single-host"
-                    ),
+                    format!("'{uri}' is a multi-host spec resource URI, but this bridge is single-host"),
                     None,
                 )));
             }
@@ -449,10 +413,9 @@ impl BridgeServer {
         let docs = self.docs.read().await;
         Some(match docs.get(host_idx).and_then(Option::as_ref) {
             Some(doc) => Ok(spec_read_result(uri, doc)),
-            None => Err(McpError::invalid_params(
-                format!("no OpenAPI document configured for this resource: {uri}"),
-                None,
-            )),
+            None => {
+                Err(McpError::invalid_params(format!("no OpenAPI document configured for this resource: {uri}"), None))
+            }
         })
     }
 
@@ -466,7 +429,11 @@ impl BridgeServer {
     /// header may be meant for only one, so each host answers with its own configured token
     /// (or none); a single host is the addressed host and keeps the client's token.
     fn fanout_bearer<'a>(&self, client: Option<&'a str>) -> Option<&'a str> {
-        if self.hosts.len() > 1 { None } else { client }
+        if self.hosts.len() > 1 {
+            None
+        } else {
+            client
+        }
     }
 
     /// One `tools/call` with the bearer already resolved: every host call it makes uses that same value,
@@ -482,9 +449,7 @@ impl BridgeServer {
         // Reserved names, checked before the discovered-verb catalog lookup below (see
         // `tools::RESERVED_NAMES` and `call_builtin_tool_impl`'s doc comment).
         if name == tools::DEPLOY_VERB_TOOL_NAME || name == tools::DELETE_VERB_TOOL_NAME {
-            let (result, catalog_changed) = self
-                .call_builtin_tool_impl(name, params.arguments, bearer)
-                .await?;
+            let (result, catalog_changed) = self.call_builtin_tool_impl(name, params.arguments, bearer).await?;
             if catalog_changed {
                 // The deploy/delete already happened on the host by this point; the
                 // notification only tells the client to list again.
@@ -494,9 +459,7 @@ impl BridgeServer {
         }
 
         if admin_tools::is_admin_tool(name) {
-            let result = self
-                .call_admin_tool_impl(name, params.arguments, bearer)
-                .await?;
+            let result = self.call_admin_tool_impl(name, params.arguments, bearer).await?;
             // A rollback swaps the verb's version, and with it the tool's schema.
             if name == admin_tools::ROLLBACK_VERB && result.is_error != Some(true) {
                 self.announce_tools_changed(context, name).await;
@@ -512,10 +475,7 @@ impl BridgeServer {
             || name == tools::PUT_OBJECT_TOOL_NAME
             || name == tools::DELETE_OBJECT_TOOL_NAME
         {
-            return self
-                .call_builtin_data_tool_impl(name, params.arguments, bearer)
-                .await
-                .map(Into::into);
+            return self.call_builtin_data_tool_impl(name, params.arguments, bearer).await.map(Into::into);
         }
 
         // M8: the static generic invoker — reserved name, dispatched before the
@@ -524,10 +484,7 @@ impl BridgeServer {
         // INTERNALLY is kind resolution for its own call, not a catalog change to
         // announce).
         if name == tools::INVOKE_VERB_TOOL_NAME {
-            return self
-                .call_invoke_verb_impl(params.arguments, bearer)
-                .await
-                .map(Into::into);
+            return self.call_invoke_verb_impl(params.arguments, bearer).await.map(Into::into);
         }
 
         match self.call_discovered_verb_flagged(name, params.arguments, bearer).await {
@@ -577,9 +534,10 @@ impl BridgeServer {
         targets: &[usize],
         docs_needed: CatalogDocs,
     ) -> Result<Catalog, McpError> {
-        let fetched = self.fetch_discoveries(bearer, targets).await.map_err(|(idx, err)| {
-            McpError::internal_error(tools::discovery_failed_text(&err, Some(idx)), None)
-        })?;
+        let fetched = self
+            .fetch_discoveries(bearer, targets)
+            .await
+            .map_err(|(idx, err)| McpError::internal_error(tools::discovery_failed_text(&err, Some(idx)), None))?;
         Ok(self.build_catalog(bearer, fetched, docs_needed).await)
     }
 
@@ -595,10 +553,7 @@ impl BridgeServer {
             Ok(fetched) => Ok(Ok(self.build_catalog(bearer, fetched, docs_needed).await)),
             Err((idx, err)) => match tools::discovery_tool_error(err) {
                 Ok(result) => Ok(Err(result)),
-                Err(err) => Err(McpError::internal_error(
-                    tools::discovery_failed_text(&err, Some(idx)),
-                    None,
-                )),
+                Err(err) => Err(McpError::internal_error(tools::discovery_failed_text(&err, Some(idx)), None)),
             },
         }
     }
@@ -655,9 +610,7 @@ impl BridgeServer {
         for (idx, discovery_doc) in &fetched {
             let effective = self.hosts[*idx].with_bearer(bearer);
             let mine = match effective.bearer() {
-                Some(token)
-                    if docs_needed != CatalogDocs::None && !self.openapi_env_configured[*idx] =>
-                {
+                Some(token) if docs_needed != CatalogDocs::None && !self.openapi_env_configured[*idx] => {
                     crate::mcp::openapi::fetch_for_caller(
                         self.host_names[*idx].as_str(),
                         self.hosts[*idx].base_url(),
@@ -726,7 +679,11 @@ impl BridgeServer {
             .filter(|(_, name)| tool.starts_with(&format!("{name}--")))
             .map(|(idx, _)| idx)
             .collect();
-        if found.len() > 1 { Vec::new() } else { found }
+        if found.len() > 1 {
+            Vec::new()
+        } else {
+            found
+        }
     }
 
     /// `host.discover()`, mapped to an `McpError` on failure — the discovery call
@@ -756,18 +713,12 @@ impl BridgeServer {
         let Some(requested) = requested.filter(|_| self.multi_host()) else {
             return Ok(0);
         };
-        self.host_names
-            .iter()
-            .position(|name| name == requested)
-            .ok_or_else(|| {
-                McpError::invalid_params(
-                    format!(
-                        "unknown host '{requested}'; valid hosts are: {}",
-                        self.host_names.join(", ")
-                    ),
-                    None,
-                )
-            })
+        self.host_names.iter().position(|name| name == requested).ok_or_else(|| {
+            McpError::invalid_params(
+                format!("unknown host '{requested}'; valid hosts are: {}", self.host_names.join(", ")),
+                None,
+            )
+        })
     }
 
     /// The logic behind `list_resources`, split out from the trait method itself so it
@@ -810,10 +761,7 @@ impl BridgeServer {
         }
 
         if !self.multi_host() {
-            let host = self
-                .hosts
-                .first()
-                .ok_or_else(|| McpError::internal_error("no host configured", None))?;
+            let host = self.hosts.first().ok_or_else(|| McpError::internal_error("no host configured", None))?;
 
             let doc = Self::discover_or_error(host, bearer).await?;
             if !doc.service.has_feature("object-listing") {
@@ -824,25 +772,14 @@ impl BridgeServer {
                 return Ok(ListResourcesResult::with_all_items(leading_resources));
             }
 
-            return match host
-                .with_bearer(bearer)
-                .list_objects(self.page_size, cursor.as_deref())
-                .await
-            {
+            return match host.with_bearer(bearer).list_objects(self.page_size, cursor.as_deref()).await {
                 Ok(Invocation::Ok { body, .. }) => {
-                    let response: resources::ObjectListResponse = serde_json::from_value(body)
-                        .map_err(|err| {
-                            McpError::internal_error(
-                                format!("malformed object listing response: {err}"),
-                                None,
-                            )
-                        })?;
+                    let response: resources::ObjectListResponse = serde_json::from_value(body).map_err(|err| {
+                        McpError::internal_error(format!("malformed object listing response: {err}"), None)
+                    })?;
                     let mut items = leading_resources;
                     items.extend(
-                        response
-                            .objects
-                            .iter()
-                            .map(|entry| resources::object_to_resource(host.base_url(), entry)),
+                        response.objects.iter().map(|entry| resources::object_to_resource(host.base_url(), entry)),
                     );
                     let mut result = ListResourcesResult::with_all_items(items);
                     result.next_cursor = response.next_page_token;
@@ -858,10 +795,9 @@ impl BridgeServer {
                     format!("REST:ACT problem listing objects: {}", problem.summary()),
                     None,
                 )),
-                Err(err) => Err(McpError::internal_error(
-                    format!("host call failed: {}", tools::host_err_text(&err)),
-                    None,
-                )),
+                Err(err) => {
+                    Err(McpError::internal_error(format!("host call failed: {}", tools::host_err_text(&err)), None))
+                }
             };
         }
 
@@ -874,15 +810,12 @@ impl BridgeServer {
             }
             match host.with_bearer(bearer).list_objects(None, None).await {
                 Ok(Invocation::Ok { body, .. }) => {
-                    let response: resources::ObjectListResponse = serde_json::from_value(body)
-                        .map_err(|err| {
-                            McpError::internal_error(
-                                format!(
-                                    "malformed object listing response from host '{host_name}': {err}"
-                                ),
-                                None,
-                            )
-                        })?;
+                    let response: resources::ObjectListResponse = serde_json::from_value(body).map_err(|err| {
+                        McpError::internal_error(
+                            format!("malformed object listing response from host '{host_name}': {err}"),
+                            None,
+                        )
+                    })?;
                     for entry in &response.objects {
                         let mut resource = resources::object_to_resource(host.base_url(), entry);
                         resource.name = format!("{host_name}:{}", resource.name);
@@ -891,10 +824,7 @@ impl BridgeServer {
                 }
                 Ok(Invocation::Problem(problem)) => {
                     return Err(McpError::internal_error(
-                        format!(
-                            "REST:ACT problem listing objects on host '{host_name}': {}",
-                            problem.summary()
-                        ),
+                        format!("REST:ACT problem listing objects on host '{host_name}': {}", problem.summary()),
                         None,
                     ));
                 }
@@ -922,10 +852,7 @@ impl BridgeServer {
                 Err(err) => {
                     eprintln!(
                         "{}",
-                        template_discovery_failure_message(
-                            &self.host_names[idx],
-                            &tools::host_err_text(&err)
-                        )
+                        template_discovery_failure_message(&self.host_names[idx], &tools::host_err_text(&err))
                     );
                     continue;
                 }
@@ -954,25 +881,16 @@ impl BridgeServer {
     /// discovery fails contributes `None` (unknown) rather than failing this read —
     /// the guide must always be readable, even against an unreachable host.
     async fn read_guide_impl(&self, bearer: Option<&str>) -> ReadResourceResult {
-        let mut host_langs: Vec<(String, Option<Vec<String>>)> =
-            Vec::with_capacity(self.hosts.len());
+        let mut host_langs: Vec<(String, Option<Vec<String>>)> = Vec::with_capacity(self.hosts.len());
         for (idx, host) in self.hosts.iter().enumerate() {
-            let langs = host
-                .with_bearer(bearer)
-                .discover()
-                .await
-                .ok()
-                .map(|doc| doc.service.accepted_source_languages);
+            let langs = host.with_bearer(bearer).discover().await.ok().map(|doc| doc.service.accepted_source_languages);
             host_langs.push((self.host_names[idx].clone(), langs));
         }
-        let hosts: Vec<(&str, Option<&[String]>)> = host_langs
-            .iter()
-            .map(|(name, langs)| (name.as_str(), langs.as_deref()))
-            .collect();
+        let hosts: Vec<(&str, Option<&[String]>)> =
+            host_langs.iter().map(|(name, langs)| (name.as_str(), langs.as_deref())).collect();
 
         let text = guide::render(&hosts);
-        let contents =
-            ResourceContents::text(text, guide::GUIDE_URI).with_mime_type("text/markdown");
+        let contents = ResourceContents::text(text, guide::GUIDE_URI).with_mime_type("text/markdown");
         ReadResourceResult::new(vec![contents])
     }
 
@@ -991,11 +909,7 @@ impl BridgeServer {
     /// (which itself returns `None` for anything that isn't that resource's shape) —
     /// only a `restact-mcp:` URI matching neither the guide nor a spec resource falls
     /// through to the generic "unknown restact-mcp resource" `invalid_params`.
-    async fn read_resource_impl(
-        &self,
-        uri: &str,
-        bearer: Option<&str>,
-    ) -> Result<ReadResourceResult, McpError> {
+    async fn read_resource_impl(&self, uri: &str, bearer: Option<&str>) -> Result<ReadResourceResult, McpError> {
         if uri.starts_with("restact-mcp:") {
             if uri == guide::GUIDE_URI {
                 return Ok(self.read_guide_impl(self.fanout_bearer(bearer)).await);
@@ -1003,16 +917,11 @@ impl BridgeServer {
             if let Some(result) = self.read_spec_impl(uri).await {
                 return result;
             }
-            return Err(McpError::invalid_params(
-                format!("unknown restact-mcp resource: {uri}"),
-                None,
-            ));
+            return Err(McpError::invalid_params(format!("unknown restact-mcp resource: {uri}"), None));
         }
 
-        let (host_idx, path_and_query) =
-            resources::parse_uri(&self.hosts, uri).ok_or_else(|| {
-                McpError::invalid_params(format!("not a REST:ACT object resource URI: {uri}"), None)
-            })?;
+        let (host_idx, path_and_query) = resources::parse_uri(&self.hosts, uri)
+            .ok_or_else(|| McpError::invalid_params(format!("not a REST:ACT object resource URI: {uri}"), None))?;
         // `parse_uri` only ever returns indices into `self.hosts`.
         let host = &self.hosts[host_idx];
 
@@ -1030,12 +939,7 @@ impl BridgeServer {
             ));
         }
 
-        match host
-            .with_bearer(bearer)
-            .with_max_body(self.max_blob_bytes)
-            .read_object(&path_and_query)
-            .await
-        {
+        match host.with_bearer(bearer).with_max_body(self.max_blob_bytes).read_object(&path_and_query).await {
             Ok(Invocation::Ok { bytes, content_type, .. }) => {
                 Ok(resources::body_to_read_result(uri, &bytes, content_type.as_deref()))
             }
@@ -1044,15 +948,14 @@ impl BridgeServer {
             // data at /v1/...") never says "404" or "not-found" itself, and a client
             // (and the M1 rounds of `m0-core.sh`) should be able to see WHY the read failed
             // from the message alone.
-            Ok(Invocation::Problem(problem)) if problem.status == Some(404) => Err(
-                McpError::resource_not_found(format!("{uri}: {}", problem.summary()), None),
-            ),
+            Ok(Invocation::Problem(problem)) if problem.status == Some(404) => {
+                Err(McpError::resource_not_found(format!("{uri}: {}", problem.summary()), None))
+            }
             // See `list_resources_impl`'s matching arm: same `Problem::summary` reuse,
             // same "no tool-error channel here" reasoning.
-            Ok(Invocation::Problem(problem)) => Err(McpError::internal_error(
-                format!("REST:ACT problem reading {uri}: {}", problem.summary()),
-                None,
-            )),
+            Ok(Invocation::Problem(problem)) => {
+                Err(McpError::internal_error(format!("REST:ACT problem reading {uri}: {}", problem.summary()), None))
+            }
             Err(err) => Err(McpError::internal_error(
                 format!("host call failed reading {uri}: {}", tools::inline_err_text(&err, true)),
                 None,
@@ -1096,15 +999,9 @@ impl BridgeServer {
         if name == tools::DEPLOY_VERB_TOOL_NAME {
             admin_tools::check_deploy_args(arguments.as_ref(), &self.gates())?;
         }
-        let requested_host = arguments
-            .as_ref()
-            .and_then(|args| args.get("host"))
-            .and_then(serde_json::Value::as_str);
+        let requested_host = arguments.as_ref().and_then(|args| args.get("host")).and_then(serde_json::Value::as_str);
         let host_idx = self.resolve_host(requested_host)?;
-        let host = self
-            .hosts
-            .get(host_idx)
-            .ok_or_else(|| McpError::internal_error("no host configured", None))?;
+        let host = self.hosts.get(host_idx).ok_or_else(|| McpError::internal_error("no host configured", None))?;
         let options = Self::request_options(arguments.as_ref())?;
         if let Some(refused) = Self::refuse_unadvertised(host, bearer, &options, name).await? {
             return Ok((refused, false));
@@ -1140,8 +1037,7 @@ impl BridgeServer {
         arguments: Option<rmcp::model::JsonObject>,
         bearer: Option<&str>,
     ) -> Result<CallToolResult, McpError> {
-        let is_write =
-            name == tools::PUT_OBJECT_TOOL_NAME || name == tools::DELETE_OBJECT_TOOL_NAME;
+        let is_write = name == tools::PUT_OBJECT_TOOL_NAME || name == tools::DELETE_OBJECT_TOOL_NAME;
         if is_write && !self.allow_data_writes {
             return Err(McpError::invalid_params(
                 format!("'{name}' is disabled: RESTACT_MCP_ALLOW_DATA_WRITES=false"),
@@ -1152,15 +1048,9 @@ impl BridgeServer {
             return Ok(refused);
         }
 
-        let requested_host = arguments
-            .as_ref()
-            .and_then(|args| args.get("host"))
-            .and_then(serde_json::Value::as_str);
+        let requested_host = arguments.as_ref().and_then(|args| args.get("host")).and_then(serde_json::Value::as_str);
         let host_idx = self.resolve_host(requested_host)?;
-        let host = self
-            .hosts
-            .get(host_idx)
-            .ok_or_else(|| McpError::internal_error("no host configured", None))?;
+        let host = self.hosts.get(host_idx).ok_or_else(|| McpError::internal_error("no host configured", None))?;
         let options = Self::request_options(arguments.as_ref())?;
         if let Some(refused) = Self::refuse_unadvertised(host, bearer, &options, name).await? {
             return Ok(refused);
@@ -1185,12 +1075,7 @@ impl BridgeServer {
                         return Ok(tools::option_refusal(&message));
                     }
                 }
-                server_prefix = !head.is_empty()
-                    && doc
-                        .service
-                        .features
-                        .iter()
-                        .any(|f| f == "object-listing-prefix");
+                server_prefix = !head.is_empty() && doc.service.features.iter().any(|f| f == "object-listing-prefix");
             }
             tools::list_objects_impl(&call, args, server_prefix).await
         } else if name == tools::GET_OBJECT_TOOL_NAME {
@@ -1269,15 +1154,9 @@ impl BridgeServer {
         if let Some(refused) = admin_tools::if_match_refusal(name, arguments.as_ref()) {
             return Ok(refused);
         }
-        let requested_host = arguments
-            .as_ref()
-            .and_then(|args| args.get("host"))
-            .and_then(serde_json::Value::as_str);
+        let requested_host = arguments.as_ref().and_then(|args| args.get("host")).and_then(serde_json::Value::as_str);
         let host_idx = self.resolve_host(requested_host)?;
-        let host = self
-            .hosts
-            .get(host_idx)
-            .ok_or_else(|| McpError::internal_error("no host configured", None))?;
+        let host = self.hosts.get(host_idx).ok_or_else(|| McpError::internal_error("no host configured", None))?;
         if name == admin_tools::HOST_FEATURES {
             return Ok(match Self::discover_for_tool(host, bearer).await? {
                 Ok(doc) => admin_tools::host_features_result(&doc),
@@ -1350,29 +1229,18 @@ impl BridgeServer {
         arguments: Option<rmcp::model::JsonObject>,
         bearer: Option<&str>,
     ) -> Result<CallToolResult, McpError> {
-        let requested_host = arguments
-            .as_ref()
-            .and_then(|args| args.get("host"))
-            .and_then(serde_json::Value::as_str);
+        let requested_host = arguments.as_ref().and_then(|args| args.get("host")).and_then(serde_json::Value::as_str);
         let host_idx = self.resolve_host(requested_host)?;
-        if let Some(refused) =
-            admin_tools::if_match_refusal(tools::INVOKE_VERB_TOOL_NAME, arguments.as_ref())
-        {
+        if let Some(refused) = admin_tools::if_match_refusal(tools::INVOKE_VERB_TOOL_NAME, arguments.as_ref()) {
             return Ok(refused);
         }
         let raw_arguments = arguments.clone();
         let args = tools::parse_invoke_verb_args(arguments)?;
-        let host = self
-            .hosts
-            .get(host_idx)
-            .ok_or_else(|| McpError::internal_error("no host configured", None))?;
+        let host = self.hosts.get(host_idx).ok_or_else(|| McpError::internal_error("no host configured", None))?;
 
         use restact::route::RouteKind;
         // Kind resolution reads this caller's own discovery, fetched for this call.
-        let catalog = match self
-            .refresh_catalog_for_tool(bearer, &[host_idx], CatalogDocs::None)
-            .await?
-        {
+        let catalog = match self.refresh_catalog_for_tool(bearer, &[host_idx], CatalogDocs::None).await? {
             Ok(catalog) => catalog,
             Err(result) => return Ok(result),
         };
@@ -1380,9 +1248,8 @@ impl BridgeServer {
         let http = catalog.http_verb(host_idx, &args.route);
         // A conflict is final: a refresh would list the same entries again.
         if let Some(why) = found.conflict_message(&args.route) {
-            let mut result = CallToolResult::structured_error(
-                serde_json::json!({"title": "ambiguous route kind", "detail": why}),
-            );
+            let mut result =
+                CallToolResult::structured_error(serde_json::json!({"title": "ambiguous route kind", "detail": why}));
             result.content = vec![rmcp::model::ContentBlock::text(why)];
             return Ok(result);
         }
@@ -1392,9 +1259,8 @@ impl BridgeServer {
                 args.route,
                 tools::SIGNED_DELIVERIES_ONLY
             );
-            let mut result = CallToolResult::structured_error(
-                serde_json::json!({"title": "signed deliveries only", "detail": why}),
-            );
+            let mut result =
+                CallToolResult::structured_error(serde_json::json!({"title": "signed deliveries only", "detail": why}));
             result.content = vec![rmcp::model::ContentBlock::text(why)];
             return Ok(result);
         }
@@ -1461,15 +1327,15 @@ impl BridgeServer {
             Ok(invocation) => {
                 let note = scoped.then(|| crate::mcp::foreign::scope_note(&invocation)).flatten();
                 let mut result = match http {
-                Some(verb) => tools::http_verb_result(verb, &args.route, host.base_url(), invocation),
-                None => match invocation {
-                    Invocation::Ok { bytes, content_type, .. } => {
-                        let uri = resources::build_uri(host.base_url(), &args.route);
-                        tools::body_result(&bytes, content_type.as_deref(), &uri)
-                    }
-                    Invocation::Problem(problem) => tools::redirect_success(&problem, host.base_url())
-                        .unwrap_or_else(|| problem.into_tool_error()),
-                },
+                    Some(verb) => tools::http_verb_result(verb, &args.route, host.base_url(), invocation),
+                    None => match invocation {
+                        Invocation::Ok { bytes, content_type, .. } => {
+                            let uri = resources::build_uri(host.base_url(), &args.route);
+                            tools::body_result(&bytes, content_type.as_deref(), &uri)
+                        }
+                        Invocation::Problem(problem) => tools::redirect_success(&problem, host.base_url())
+                            .unwrap_or_else(|| problem.into_tool_error()),
+                    },
                 };
                 if let Some(note) = note {
                     crate::mcp::foreign::append_note(&mut result, note);
@@ -1490,9 +1356,7 @@ impl BridgeServer {
         arguments: Option<rmcp::model::JsonObject>,
         bearer: Option<&str>,
     ) -> Result<CallToolResult, McpError> {
-        self.call_discovered_verb_flagged(name, arguments, bearer)
-            .await
-            .map_err(|(err, _)| err)
+        self.call_discovered_verb_flagged(name, arguments, bearer).await.map_err(|(err, _)| err)
     }
 
     /// `call_discovered_verb_impl`, with the error's second half true when the name is the plain
@@ -1523,11 +1387,7 @@ impl BridgeServer {
             // The plain name of a route that is listed hashed is a stale name for this caller's
             // own session, which is always told. The shared listen streams are woken at most
             // once a second, because any caller can make this miss.
-            let stale = catalog.is_plain_name_of_a_contested_route(
-                name,
-                &self.host_names,
-                self.multi_host(),
-            );
+            let stale = catalog.is_plain_name_of_a_contested_route(name, &self.host_names, self.multi_host());
             if stale {
                 self.listeners.notify_tools_list_changed_limited();
             }
@@ -1545,9 +1405,7 @@ impl BridgeServer {
         };
 
         let http = catalog.http_verb(entry.host, &entry.route);
-        self.call_dynamic_verb_with(&entry, http, arguments, bearer, &catalog)
-            .await
-            .map_err(|err| (err, false))
+        self.call_dynamic_verb_with(&entry, http, arguments, bearer, &catalog).await.map_err(|err| (err, false))
     }
 
     /// `call_dynamic_verb_with` for a plain verb.
@@ -1587,10 +1445,7 @@ impl BridgeServer {
         catalog: &Catalog,
     ) -> Result<CallToolResult, McpError> {
         let host = self.hosts.get(entry.host).ok_or_else(|| {
-            McpError::internal_error(
-                format!("catalog entry for route '{}' has no such host", entry.route),
-                None,
-            )
+            McpError::internal_error(format!("catalog entry for route '{}' has no such host", entry.route), None)
         })?;
 
         let (route, arguments) = if tools::route_is_templated(&entry.route) {
@@ -1614,7 +1469,11 @@ impl BridgeServer {
             })?;
             if let Some(extra) = args.keys().next() {
                 return Err(McpError::invalid_params(
-                    format!("route '{}' takes only \"input\"; unexpected argument '{}'", entry.route, restact::output::sanitize_line(extra)),
+                    format!(
+                        "route '{}' takes only \"input\"; unexpected argument '{}'",
+                        entry.route,
+                        restact::output::sanitize_line(extra)
+                    ),
                     None,
                 ));
             }
@@ -1639,18 +1498,19 @@ impl BridgeServer {
             Ok(invocation) => {
                 let note = scoped.then(|| crate::mcp::foreign::scope_note(&invocation)).flatten();
                 let mut result = match (http, invocation) {
-                (Some(verb), invocation) => tools::http_verb_result(verb, &route, host.base_url(), invocation),
-                (None, Invocation::Ok { bytes, content_type, .. }) if entry.declared_output_schema => {
-                    tools::object_output_result(&bytes, content_type.as_deref(), &entry.route)
-                }
-                (None, Invocation::Ok { bytes, content_type, .. }) => {
-                    let uri = resources::build_uri(host.base_url(), &route);
-                    tools::body_result(&bytes, content_type.as_deref(), &uri)
-                }
-                // A REST:ACT problem is the tool having run and failed: a tool-level error the
-                // caller should see, not a protocol error (see `ServerHandler::call_tool`).
-                (None, Invocation::Problem(problem)) => tools::redirect_success(&problem, host.base_url())
-                    .unwrap_or_else(|| problem.into_tool_error()),
+                    (Some(verb), invocation) => tools::http_verb_result(verb, &route, host.base_url(), invocation),
+                    (None, Invocation::Ok { bytes, content_type, .. }) if entry.declared_output_schema => {
+                        tools::object_output_result(&bytes, content_type.as_deref(), &entry.route)
+                    }
+                    (None, Invocation::Ok { bytes, content_type, .. }) => {
+                        let uri = resources::build_uri(host.base_url(), &route);
+                        tools::body_result(&bytes, content_type.as_deref(), &uri)
+                    }
+                    // A REST:ACT problem is the tool having run and failed: a tool-level error the
+                    // caller should see, not a protocol error (see `ServerHandler::call_tool`).
+                    (None, Invocation::Problem(problem)) => {
+                        tools::redirect_success(&problem, host.base_url()).unwrap_or_else(|| problem.into_tool_error())
+                    }
                 };
                 if let Some(note) = note {
                     crate::mcp::foreign::append_note(&mut result, note);
@@ -1721,11 +1581,7 @@ impl ServerHandler for BridgeServer {
         }
 
         ServerConfig::new(
-            ServerCapabilities::builder()
-                .enable_tools()
-                .enable_tool_list_changed()
-                .enable_resources()
-                .build(),
+            ServerCapabilities::builder().enable_tools().enable_tool_list_changed().enable_resources().build(),
         )
         .with_server_info(Implementation::new("restact-mcp", env!("CARGO_PKG_VERSION")))
         .with_instructions(instructions)
@@ -1733,10 +1589,7 @@ impl ServerHandler for BridgeServer {
 
     /// `subscriptions/listen` grants `tools/list_changed` only (see `listen::supported_filter`),
     /// and nothing at all once every stream slot is taken.
-    fn accepted_subscription_filter(
-        &self,
-        requested: &SubscriptionFilter,
-    ) -> Option<SubscriptionFilter> {
+    fn accepted_subscription_filter(&self, requested: &SubscriptionFilter) -> Option<SubscriptionFilter> {
         if self.listeners.is_full() {
             return Some(SubscriptionFilter::new());
         }
@@ -1790,12 +1643,8 @@ impl ServerHandler for BridgeServer {
         // since M0 — `refresh_catalog` itself `?`s on the first failure; multi-host
         // just means there's more than one to fail on).
         let bearer = self.request_bearer(&context.extensions).await?;
-        let catalog = self
-            .refresh_catalog(self.fanout_bearer(bearer.as_deref()))
-            .await?;
-        Ok(ListToolsResult::with_all_items(catalog.tools)
-            .with_ttl_ms(CACHE_TTL_MS)
-            .with_cache_scope(CACHE_SCOPE))
+        let catalog = self.refresh_catalog(self.fanout_bearer(bearer.as_deref())).await?;
+        Ok(ListToolsResult::with_all_items(catalog.tools).with_ttl_ms(CACHE_TTL_MS).with_cache_scope(CACHE_SCOPE))
     }
 
     // rmcp 3 widened the `call_tool` return to the `CallToolResponse` ENUM
@@ -1812,17 +1661,11 @@ impl ServerHandler for BridgeServer {
     ) -> Result<CallToolResponse, McpError> {
         let grant_error = |e: restact::grant::GrantError| {
             let text = e.to_string();
-            let mut result = CallToolResult::structured_error(
-                serde_json::json!({"title": "grant", "detail": text}),
-            );
+            let mut result = CallToolResult::structured_error(serde_json::json!({"title": "grant", "detail": text}));
             result.content = vec![rmcp::model::ContentBlock::text(text)];
             Ok(result.into())
         };
-        let bearer = match self
-            .bearer_source
-            .bearer(crate::mcp::bearer::bearer_override(&context.extensions))
-            .await
-        {
+        let bearer = match self.bearer_source.bearer(crate::mcp::bearer::bearer_override(&context.extensions)).await {
             Ok(bearer) => bearer,
             Err(e) => return grant_error(e),
         };
@@ -1853,11 +1696,7 @@ impl ServerHandler for BridgeServer {
         let bearer = self.request_bearer(&context.extensions).await?;
         self.list_resources_impl(cursor, self.fanout_bearer(bearer.as_deref()))
             .await
-            .map(|result| {
-                result
-                    .with_ttl_ms(CACHE_TTL_MS)
-                    .with_cache_scope(CACHE_SCOPE)
-            })
+            .map(|result| result.with_ttl_ms(CACHE_TTL_MS).with_cache_scope(CACHE_SCOPE))
     }
 
     /// M5: one `restact-object` resource template (RFC 6570) per host advertising
@@ -1872,9 +1711,7 @@ impl ServerHandler for BridgeServer {
         context: RequestContext<RoleServer>,
     ) -> Result<ListResourceTemplatesResult, McpError> {
         let bearer = self.request_bearer(&context.extensions).await?;
-        let templates = self
-            .list_resource_templates_impl(self.fanout_bearer(bearer.as_deref()))
-            .await;
+        let templates = self.list_resource_templates_impl(self.fanout_bearer(bearer.as_deref())).await;
         Ok(ListResourceTemplatesResult::with_all_items(templates)
             .with_ttl_ms(CACHE_TTL_MS)
             .with_cache_scope(CACHE_SCOPE))
@@ -1894,12 +1731,7 @@ impl ServerHandler for BridgeServer {
         let bearer = self.request_bearer(&context.extensions).await?;
         self.read_resource_impl(&request.uri, bearer.as_deref())
             .await
-            .map(|result| {
-                result
-                    .with_ttl_ms(CACHE_TTL_MS)
-                    .with_cache_scope(CACHE_SCOPE)
-                    .into()
-            })
+            .map(|result| result.with_ttl_ms(CACHE_TTL_MS).with_cache_scope(CACHE_SCOPE).into())
     }
 }
 
@@ -1935,19 +1767,14 @@ mod tests {
     }
 
     fn the_template_discovery_failure_line_cleans_a_hostile_error() {
-        assert_one_clean_line(&template_discovery_failure_message(
-            "h",
-            "\x1b[31m\nrestact mcp: FORGED",
-        ));
+        assert_one_clean_line(&template_discovery_failure_message("h", "\x1b[31m\nrestact mcp: FORGED"));
     }
 
     const DISCOVERY_NO_FEATURES: &[u8] = br#"{"service": {"features": []}, "verbs": []}"#;
     /// The body of the unauthenticated `OPTIONS` probe's 404 ("nothing deployed there").
     const OPTIONS_404: &[u8] = br#"{"status":404}"#;
-    const DISCOVERY_OBJECT_LISTING: &[u8] =
-        br#"{"service": {"features": ["object-listing"]}, "verbs": []}"#;
-    const DISCOVERY_DATA_PLANE: &[u8] =
-        br#"{"service": {"features": ["data-plane"]}, "verbs": []}"#;
+    const DISCOVERY_OBJECT_LISTING: &[u8] = br#"{"service": {"features": ["object-listing"]}, "verbs": []}"#;
+    const DISCOVERY_DATA_PLANE: &[u8] = br#"{"service": {"features": ["data-plane"]}, "verbs": []}"#;
 
     /// A single-host, non-multi-host `BridgeServer` named "default" — the shape
     /// most tests in this module want (`allow_deploy`/`page_size` are the two knobs
@@ -1958,11 +1785,7 @@ mod tests {
     /// re-resolution would otherwise fire extra (harmlessly failing, since the mock
     /// listener is already gone by then, but noisy) probe requests against the same
     /// mock on every `tools/list`/`resources/list` these tests make.
-    fn single_host_server(
-        host: HostClient,
-        allow_deploy: bool,
-        page_size: Option<u32>,
-    ) -> BridgeServer {
+    fn single_host_server(host: HostClient, allow_deploy: bool, page_size: Option<u32>) -> BridgeServer {
         single_host_server_full(host, allow_deploy, true, page_size)
     }
 
@@ -2011,11 +1834,7 @@ mod tests {
     /// own concern, already covered by `tools.rs`'s tests) paired with `raw`/`format`,
     /// the two fields the spec resource cares about.
     fn fake_doc(raw: &str, format: DocFormat) -> LoadedDoc {
-        LoadedDoc {
-            schemas: SchemaIndex::default(),
-            raw: raw.to_string(),
-            format,
-        }
+        LoadedDoc { schemas: SchemaIndex::default(), raw: raw.to_string(), format }
     }
 
     /// Single-host `BridgeServer` with a configured OpenAPI doc — otherwise
@@ -2062,12 +1881,7 @@ mod tests {
     /// `mock_once` only ever answers one connection, this also proves no `GET /v1`
     /// call was attempted: a second HTTP call would find nothing listening.
     async fn object_listing_not_advertised_returns_guide_only_without_a_data_plane_call() {
-        let (url, _handle) = mock_once(
-            200,
-            "content-type: application/json\r\n",
-            DISCOVERY_NO_FEATURES,
-        )
-        .await;
+        let (url, _handle) = mock_once(200, "content-type: application/json\r\n", DISCOVERY_NO_FEATURES).await;
         let host = HostClient::new(&url, None).unwrap();
         let server = single_host_server(host, true, None);
 
@@ -2079,53 +1893,27 @@ mod tests {
     /// `data-plane` not advertised => `read_resource` is a hard error naming the
     /// missing feature (a read has no useful "empty" degradation, unlike listing).
     async fn read_resource_without_data_plane_feature_names_it_in_the_error() {
-        let (url, _handle) = mock_once(
-            200,
-            "content-type: application/json\r\n",
-            DISCOVERY_NO_FEATURES,
-        )
-        .await;
+        let (url, _handle) = mock_once(200, "content-type: application/json\r\n", DISCOVERY_NO_FEATURES).await;
         let host = HostClient::new(&url, None).unwrap();
         let uri = format!("{url}/v1/docs/architecture");
         let server = single_host_server(host, true, None);
 
         let err = server.read_resource_impl(&uri, None).await.unwrap_err();
-        assert!(
-            err.message.contains("data-plane"),
-            "message was: {}",
-            err.message
-        );
+        assert!(err.message.contains("data-plane"), "message was: {}", err.message);
     }
 
     /// `nextPageToken` from a `GET /v1` response becomes MCP `next_cursor` verbatim;
     /// feeding that cursor back into a second `list_resources` call sends it back as
     /// `pageToken` on the wire, alongside the configured `pageSize`.
     async fn cursor_round_trips_and_page_size_is_forwarded() {
-        let first_page: &'static [u8] =
-            br#"{"objects":[{"path":"docs/a","properties":1}], "nextPageToken":"abc123"}"#;
+        let first_page: &'static [u8] = br#"{"objects":[{"path":"docs/a","properties":1}], "nextPageToken":"abc123"}"#;
         let second_page: &'static [u8] = br#"{"objects":[]}"#;
 
         let (url, handle) = mock_sequence(vec![
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                DISCOVERY_OBJECT_LISTING,
-            ),
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                first_page,
-            ),
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                DISCOVERY_OBJECT_LISTING,
-            ),
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                second_page,
-            ),
+            (200, "content-type: application/json\r\n".to_string(), DISCOVERY_OBJECT_LISTING),
+            (200, "content-type: application/json\r\n".to_string(), first_page),
+            (200, "content-type: application/json\r\n".to_string(), DISCOVERY_OBJECT_LISTING),
+            (200, "content-type: application/json\r\n".to_string(), second_page),
         ])
         .await;
 
@@ -2140,10 +1928,7 @@ mod tests {
         assert_eq!(first.resources[0].uri, crate::mcp::guide::GUIDE_URI);
         assert_eq!(first.resources[1].name, "docs/a");
 
-        let second = server
-            .list_resources_impl(Some("abc123".to_string()), None)
-            .await
-            .unwrap();
+        let second = server.list_resources_impl(Some("abc123".to_string()), None).await.unwrap();
         // Second (non-first) page: no guide re-prepended, and the host itself returned
         // no objects — genuinely empty.
         assert!(second.resources.is_empty());
@@ -2162,16 +1947,8 @@ mod tests {
     async fn read_resource_404_problem_becomes_resource_not_found() {
         let problem_body: &'static [u8] = br#"{"status":404,"detail":"no such object"}"#;
         let (url, _handle) = mock_sequence(vec![
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                DISCOVERY_DATA_PLANE,
-            ),
-            (
-                404,
-                "content-type: application/problem+json\r\n".to_string(),
-                problem_body,
-            ),
+            (200, "content-type: application/json\r\n".to_string(), DISCOVERY_DATA_PLANE),
+            (404, "content-type: application/problem+json\r\n".to_string(), problem_body),
         ])
         .await;
 
@@ -2181,11 +1958,7 @@ mod tests {
 
         let err = server.read_resource_impl(&uri, None).await.unwrap_err();
         assert_eq!(err.code, ErrorCode::RESOURCE_NOT_FOUND);
-        assert!(
-            err.message.contains("no such object"),
-            "message was: {}",
-            err.message
-        );
+        assert!(err.message.contains("no such object"), "message was: {}", err.message);
     }
 
     /// A non-404 problem (403) on `GET /v1` becomes an `McpError` whose message names
@@ -2196,16 +1969,8 @@ mod tests {
         let problem_body: &'static [u8] =
             br#"{"status":403,"restact_code":"forbidden","detail":"caller lacks read scope"}"#;
         let (url, _handle) = mock_sequence(vec![
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                DISCOVERY_OBJECT_LISTING,
-            ),
-            (
-                403,
-                "content-type: application/problem+json\r\n".to_string(),
-                problem_body,
-            ),
+            (200, "content-type: application/json\r\n".to_string(), DISCOVERY_OBJECT_LISTING),
+            (403, "content-type: application/problem+json\r\n".to_string(), problem_body),
         ])
         .await;
 
@@ -2214,21 +1979,9 @@ mod tests {
 
         let err = server.list_resources_impl(None, None).await.unwrap_err();
         assert!(err.message.contains("403"), "message was: {}", err.message);
-        assert!(
-            err.message.contains("forbidden"),
-            "message was: {}",
-            err.message
-        );
-        assert!(
-            err.message.contains("caller lacks read scope"),
-            "message was: {}",
-            err.message
-        );
-        assert!(
-            !err.message.contains("Some("),
-            "message leaked raw Debug formatting: {}",
-            err.message
-        );
+        assert!(err.message.contains("forbidden"), "message was: {}", err.message);
+        assert!(err.message.contains("caller lacks read scope"), "message was: {}", err.message);
+        assert!(!err.message.contains("Some("), "message leaked raw Debug formatting: {}", err.message);
     }
 
     /// Same as above but for `read_resource`'s non-404 problem branch (`GET
@@ -2237,16 +1990,8 @@ mod tests {
         let problem_body: &'static [u8] =
             br#"{"status":403,"restact_code":"forbidden","detail":"caller lacks read scope"}"#;
         let (url, _handle) = mock_sequence(vec![
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                DISCOVERY_DATA_PLANE,
-            ),
-            (
-                403,
-                "content-type: application/problem+json\r\n".to_string(),
-                problem_body,
-            ),
+            (200, "content-type: application/json\r\n".to_string(), DISCOVERY_DATA_PLANE),
+            (403, "content-type: application/problem+json\r\n".to_string(), problem_body),
         ])
         .await;
 
@@ -2256,21 +2001,9 @@ mod tests {
 
         let err = server.read_resource_impl(&uri, None).await.unwrap_err();
         assert!(err.message.contains("403"), "message was: {}", err.message);
-        assert!(
-            err.message.contains("forbidden"),
-            "message was: {}",
-            err.message
-        );
-        assert!(
-            err.message.contains("caller lacks read scope"),
-            "message was: {}",
-            err.message
-        );
-        assert!(
-            !err.message.contains("Some("),
-            "message leaked raw Debug formatting: {}",
-            err.message
-        );
+        assert!(err.message.contains("forbidden"), "message was: {}", err.message);
+        assert!(err.message.contains("caller lacks read scope"), "message was: {}", err.message);
+        assert!(!err.message.contains("Some("), "message leaked raw Debug formatting: {}", err.message);
     }
 
     // --- Forge dispatch: gating layer two + wiring through BridgeServer ----------
@@ -2283,30 +2016,16 @@ mod tests {
         let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
         let server = single_host_server(host, false, None);
 
-        let err = server
-            .call_builtin_tool_impl(tools::DEPLOY_VERB_TOOL_NAME, None, None)
-            .await
-            .unwrap_err();
-        assert!(
-            err.message.contains("RESTACT_MCP_ALLOW_DEPLOY"),
-            "message was: {}",
-            err.message
-        );
+        let err = server.call_builtin_tool_impl(tools::DEPLOY_VERB_TOOL_NAME, None, None).await.unwrap_err();
+        assert!(err.message.contains("RESTACT_MCP_ALLOW_DEPLOY"), "message was: {}", err.message);
     }
 
     async fn delete_verb_rejected_when_allow_deploy_false_names_the_env_var() {
         let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
         let server = single_host_server(host, false, None);
 
-        let err = server
-            .call_builtin_tool_impl(tools::DELETE_VERB_TOOL_NAME, None, None)
-            .await
-            .unwrap_err();
-        assert!(
-            err.message.contains("RESTACT_MCP_ALLOW_DEPLOY"),
-            "message was: {}",
-            err.message
-        );
+        let err = server.call_builtin_tool_impl(tools::DELETE_VERB_TOOL_NAME, None, None).await.unwrap_err();
+        assert!(err.message.contains("RESTACT_MCP_ALLOW_DEPLOY"), "message was: {}", err.message);
     }
 
     // --- M7: data-plane built-in tool dispatch + gating -------------------------------
@@ -2323,15 +2042,9 @@ mod tests {
             serde_json::Value::Object(map) => map,
             _ => unreachable!(),
         };
-        let err = server
-            .call_builtin_data_tool_impl(tools::PUT_OBJECT_TOOL_NAME, Some(arguments), None)
-            .await
-            .unwrap_err();
-        assert!(
-            err.message.contains("RESTACT_MCP_ALLOW_DATA_WRITES"),
-            "message was: {}",
-            err.message
-        );
+        let err =
+            server.call_builtin_data_tool_impl(tools::PUT_OBJECT_TOOL_NAME, Some(arguments), None).await.unwrap_err();
+        assert!(err.message.contains("RESTACT_MCP_ALLOW_DATA_WRITES"), "message was: {}", err.message);
     }
 
     async fn delete_object_rejected_when_allow_data_writes_false_names_the_env_var() {
@@ -2347,11 +2060,7 @@ mod tests {
             .call_builtin_data_tool_impl(tools::DELETE_OBJECT_TOOL_NAME, Some(arguments), None)
             .await
             .unwrap_err();
-        assert!(
-            err.message.contains("RESTACT_MCP_ALLOW_DATA_WRITES"),
-            "message was: {}",
-            err.message
-        );
+        assert!(err.message.contains("RESTACT_MCP_ALLOW_DATA_WRITES"), "message was: {}", err.message);
     }
 
     /// `list_objects`/`get_object` are never gated by `allow_data_writes` — a read must
@@ -2362,10 +2071,7 @@ mod tests {
         let host = HostClient::new(&url, None).unwrap();
         let server = single_host_server_full(host, true, false, None);
 
-        let result = server
-            .call_builtin_data_tool_impl(tools::LIST_OBJECTS_TOOL_NAME, None, None)
-            .await
-            .unwrap();
+        let result = server.call_builtin_data_tool_impl(tools::LIST_OBJECTS_TOOL_NAME, None, None).await.unwrap();
         assert_ne!(result.is_error, Some(true));
     }
 
@@ -2383,10 +2089,8 @@ mod tests {
             serde_json::Value::Object(map) => map,
             _ => unreachable!(),
         };
-        let result = server
-            .call_builtin_data_tool_impl(tools::PUT_OBJECT_TOOL_NAME, Some(arguments), None)
-            .await
-            .unwrap();
+        let result =
+            server.call_builtin_data_tool_impl(tools::PUT_OBJECT_TOOL_NAME, Some(arguments), None).await.unwrap();
         assert_ne!(result.is_error, Some(true));
         let captured = handle.await.unwrap();
         assert_eq!(captured.method, "PUT");
@@ -2404,10 +2108,8 @@ mod tests {
             serde_json::Value::Object(map) => map,
             _ => unreachable!(),
         };
-        let result = server
-            .call_builtin_data_tool_impl(tools::GET_OBJECT_TOOL_NAME, Some(arguments), None)
-            .await
-            .unwrap();
+        let result =
+            server.call_builtin_data_tool_impl(tools::GET_OBJECT_TOOL_NAME, Some(arguments), None).await.unwrap();
         assert_ne!(result.is_error, Some(true));
         let captured = handle.await.unwrap();
         assert_eq!(captured.method, "GET");
@@ -2424,10 +2126,8 @@ mod tests {
             serde_json::Value::Object(map) => map,
             _ => unreachable!(),
         };
-        let result = server
-            .call_builtin_data_tool_impl(tools::DELETE_OBJECT_TOOL_NAME, Some(arguments), None)
-            .await
-            .unwrap();
+        let result =
+            server.call_builtin_data_tool_impl(tools::DELETE_OBJECT_TOOL_NAME, Some(arguments), None).await.unwrap();
         assert_ne!(result.is_error, Some(true));
         let captured = handle.await.unwrap();
         assert_eq!(captured.method, "DELETE");
@@ -2450,16 +2150,8 @@ mod tests {
     async fn deploy_verb_dispatches_through_the_server_when_allow_deploy_true() {
         let discovery_empty: &'static [u8] = br#"{"service": {}, "verbs": []}"#;
         let (url, _handle) = mock_sequence(vec![
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                discovery_empty,
-            ),
-            (
-                404,
-                "content-type: application/problem+json\r\n".to_string(),
-                OPTIONS_404,
-            ),
+            (200, "content-type: application/json\r\n".to_string(), discovery_empty),
+            (404, "content-type: application/problem+json\r\n".to_string(), OPTIONS_404),
             (200, "content-type: application/json\r\n".to_string(), b"{}"),
         ])
         .await;
@@ -2477,10 +2169,8 @@ mod tests {
             _ => unreachable!(),
         };
 
-        let (result, changed) = server
-            .call_builtin_tool_impl(tools::DEPLOY_VERB_TOOL_NAME, Some(arguments), None)
-            .await
-            .unwrap();
+        let (result, changed) =
+            server.call_builtin_tool_impl(tools::DEPLOY_VERB_TOOL_NAME, Some(arguments), None).await.unwrap();
         assert!(changed);
         assert_ne!(result.is_error, Some(true));
     }
@@ -2492,11 +2182,7 @@ mod tests {
     /// `resources/list` result (closing the M1 "first host only" residual).
     async fn multi_host_list_resources_aggregates_both_hosts_with_prefixed_names() {
         let (url_a, handle_a) = mock_sequence(vec![
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                DISCOVERY_OBJECT_LISTING,
-            ),
+            (200, "content-type: application/json\r\n".to_string(), DISCOVERY_OBJECT_LISTING),
             (
                 200,
                 "content-type: application/json\r\n".to_string(),
@@ -2505,11 +2191,7 @@ mod tests {
         ])
         .await;
         let (url_b, handle_b) = mock_sequence(vec![
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                DISCOVERY_OBJECT_LISTING,
-            ),
+            (200, "content-type: application/json\r\n".to_string(), DISCOVERY_OBJECT_LISTING),
             (
                 200,
                 "content-type: application/json\r\n".to_string(),
@@ -2534,11 +2216,7 @@ mod tests {
     /// without failing the whole call (same "degrade, don't fail" gate as single-host).
     async fn multi_host_list_resources_host_without_object_listing_contributes_nothing() {
         let (url_a, handle_a) = mock_sequence(vec![
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                DISCOVERY_OBJECT_LISTING,
-            ),
+            (200, "content-type: application/json\r\n".to_string(), DISCOVERY_OBJECT_LISTING),
             (
                 200,
                 "content-type: application/json\r\n".to_string(),
@@ -2546,12 +2224,8 @@ mod tests {
             ),
         ])
         .await;
-        let (url_b, handle_b) = mock_sequence(vec![(
-            200,
-            "content-type: application/json\r\n".to_string(),
-            DISCOVERY_NO_FEATURES,
-        )])
-        .await;
+        let (url_b, handle_b) =
+            mock_sequence(vec![(200, "content-type: application/json\r\n".to_string(), DISCOVERY_NO_FEATURES)]).await;
         let host_a = HostClient::new(&url_a, None).unwrap();
         let host_b = HostClient::new(&url_b, None).unwrap();
         let server = multi_host_server(host_a, host_b);
@@ -2571,29 +2245,13 @@ mod tests {
     /// full pipeline (discovery + the data-plane read), not just URI parsing alone.
     async fn multi_host_read_resource_resolves_by_uri_across_hosts() {
         let (url_a, handle_a) = mock_sequence(vec![
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                DISCOVERY_DATA_PLANE,
-            ),
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                br#"{"from":"a"}"#,
-            ),
+            (200, "content-type: application/json\r\n".to_string(), DISCOVERY_DATA_PLANE),
+            (200, "content-type: application/json\r\n".to_string(), br#"{"from":"a"}"#),
         ])
         .await;
         let (url_b, handle_b) = mock_sequence(vec![
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                DISCOVERY_DATA_PLANE,
-            ),
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                br#"{"from":"b"}"#,
-            ),
+            (200, "content-type: application/json\r\n".to_string(), DISCOVERY_DATA_PLANE),
+            (200, "content-type: application/json\r\n".to_string(), br#"{"from":"b"}"#),
         ])
         .await;
         let host_a = HostClient::new(&url_a, None).unwrap();
@@ -2633,8 +2291,7 @@ mod tests {
         assert!(instructions.contains(SPEC_URI_BASE));
     }
 
-    async fn get_info_instructions_still_name_the_guide_but_not_the_forge_notification_when_deploy_disabled(
-    ) {
+    async fn get_info_instructions_still_name_the_guide_but_not_the_forge_notification_when_deploy_disabled() {
         let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
         let server = single_host_server(host, false, None);
         let instructions = server.get_info().instructions.unwrap();
@@ -2650,12 +2307,9 @@ mod tests {
         let server = single_host_server(host, true, None);
         let instructions = server.get_info().instructions.unwrap();
 
-        let spec_pos = instructions
-            .find(SPEC_URI_BASE)
-            .expect("instructions must name the spec resource");
-        let list_objects_pos = instructions
-            .find(tools::LIST_OBJECTS_TOOL_NAME)
-            .expect("instructions must name list_objects");
+        let spec_pos = instructions.find(SPEC_URI_BASE).expect("instructions must name the spec resource");
+        let list_objects_pos =
+            instructions.find(tools::LIST_OBJECTS_TOOL_NAME).expect("instructions must name list_objects");
         assert!(
             spec_pos < list_objects_pos,
             "the spec resource must be read FIRST, before list_objects is mentioned: {instructions}"
@@ -2673,10 +2327,7 @@ mod tests {
             tools::PUT_OBJECT_TOOL_NAME,
             tools::DELETE_OBJECT_TOOL_NAME,
         ] {
-            assert!(
-                instructions.contains(name),
-                "instructions should name {name}: {instructions}"
-            );
+            assert!(instructions.contains(name), "instructions should name {name}: {instructions}");
         }
     }
 
@@ -2697,16 +2348,8 @@ mod tests {
     async fn list_resources_single_host_first_page_includes_the_guide_with_the_pinned_shape() {
         // object-listing is advertised, so a real (empty) GET /v1 follows discovery.
         let (url, handle) = mock_sequence(vec![
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                DISCOVERY_OBJECT_LISTING,
-            ),
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                br#"{"objects":[]}"#,
-            ),
+            (200, "content-type: application/json\r\n".to_string(), DISCOVERY_OBJECT_LISTING),
+            (200, "content-type: application/json\r\n".to_string(), br#"{"objects":[]}"#),
         ])
         .await;
         let host = HostClient::new(&url, None).unwrap();
@@ -2725,26 +2368,13 @@ mod tests {
     }
 
     async fn read_resource_dispatches_the_guide_uri_before_parse_uri_and_sets_markdown_mime_type() {
-        let (url, _handle) = mock_once(
-            200,
-            "content-type: application/json\r\n",
-            DISCOVERY_NO_FEATURES,
-        )
-        .await;
+        let (url, _handle) = mock_once(200, "content-type: application/json\r\n", DISCOVERY_NO_FEATURES).await;
         let host = HostClient::new(&url, None).unwrap();
         let server = single_host_server(host, true, None);
 
-        let result = server
-            .read_resource_impl(crate::mcp::guide::GUIDE_URI, None)
-            .await
-            .unwrap();
+        let result = server.read_resource_impl(crate::mcp::guide::GUIDE_URI, None).await.unwrap();
         match &result.contents[0] {
-            rmcp::model::ResourceContents::TextResourceContents {
-                uri,
-                mime_type,
-                text,
-                ..
-            } => {
+            rmcp::model::ResourceContents::TextResourceContents { uri, mime_type, text, .. } => {
                 assert_eq!(uri, crate::mcp::guide::GUIDE_URI);
                 assert_eq!(mime_type.as_deref(), Some("text/markdown"));
                 assert!(text.contains("invoke(input)"));
@@ -2760,10 +2390,7 @@ mod tests {
         let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
         let server = single_host_server(host, true, None);
 
-        let result = server
-            .read_resource_impl(crate::mcp::guide::GUIDE_URI, None)
-            .await
-            .unwrap();
+        let result = server.read_resource_impl(crate::mcp::guide::GUIDE_URI, None).await.unwrap();
         match &result.contents[0] {
             rmcp::model::ResourceContents::TextResourceContents { text, .. } => {
                 assert!(text.contains("could not"));
@@ -2776,10 +2403,7 @@ mod tests {
         let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
         let server = single_host_server(host, true, None);
 
-        let err = server
-            .read_resource_impl("restact-mcp:no/such/resource", None)
-            .await
-            .unwrap_err();
+        let err = server.read_resource_impl("restact-mcp:no/such/resource", None).await.unwrap_err();
         assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
     }
 
@@ -2790,26 +2414,15 @@ mod tests {
     /// of the pinned contract).
     async fn list_resources_single_host_without_a_doc_lists_no_spec_resource() {
         let (url, handle) = mock_sequence(vec![
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                DISCOVERY_OBJECT_LISTING,
-            ),
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                br#"{"objects":[]}"#,
-            ),
+            (200, "content-type: application/json\r\n".to_string(), DISCOVERY_OBJECT_LISTING),
+            (200, "content-type: application/json\r\n".to_string(), br#"{"objects":[]}"#),
         ])
         .await;
         let host = HostClient::new(&url, None).unwrap();
         let server = single_host_server(host, true, None);
 
         let result = server.list_resources_impl(None, None).await.unwrap();
-        assert!(result
-            .resources
-            .iter()
-            .all(|r| r.uri != SPEC_URI_BASE && !r.uri.starts_with("restact-mcp:spec/")));
+        assert!(result.resources.iter().all(|r| r.uri != SPEC_URI_BASE && !r.uri.starts_with("restact-mcp:spec/")));
 
         handle.await.unwrap();
     }
@@ -2819,16 +2432,8 @@ mod tests {
     /// sniffed mime type.
     async fn list_resources_single_host_with_a_doc_lists_the_spec_resource_pinned_shape() {
         let (url, handle) = mock_sequence(vec![
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                DISCOVERY_OBJECT_LISTING,
-            ),
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                br#"{"objects":[]}"#,
-            ),
+            (200, "content-type: application/json\r\n".to_string(), DISCOVERY_OBJECT_LISTING),
+            (200, "content-type: application/json\r\n".to_string(), br#"{"objects":[]}"#),
         ])
         .await;
         let host = HostClient::new(&url, None).unwrap();
@@ -2856,17 +2461,9 @@ mod tests {
         let doc = fake_doc(raw, DocFormat::Yaml);
         let server = single_host_server_with_doc(host, doc);
 
-        let result = server
-            .read_resource_impl(SPEC_URI_BASE, None)
-            .await
-            .unwrap();
+        let result = server.read_resource_impl(SPEC_URI_BASE, None).await.unwrap();
         match &result.contents[0] {
-            rmcp::model::ResourceContents::TextResourceContents {
-                uri,
-                mime_type,
-                text,
-                ..
-            } => {
+            rmcp::model::ResourceContents::TextResourceContents { uri, mime_type, text, .. } => {
                 assert_eq!(uri, SPEC_URI_BASE);
                 assert_eq!(mime_type.as_deref(), Some("application/yaml"));
                 assert_eq!(text, raw);
@@ -2882,10 +2479,7 @@ mod tests {
         let doc = fake_doc(r#"{"openapi":"3.1.0"}"#, DocFormat::Json);
         let server = single_host_server_with_doc(host, doc);
 
-        let result = server
-            .read_resource_impl(SPEC_URI_BASE, None)
-            .await
-            .unwrap();
+        let result = server.read_resource_impl(SPEC_URI_BASE, None).await.unwrap();
         match &result.contents[0] {
             rmcp::model::ResourceContents::TextResourceContents { mime_type, .. } => {
                 assert_eq!(mime_type.as_deref(), Some("application/json"));
@@ -2900,28 +2494,17 @@ mod tests {
         let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
         let server = single_host_server(host, true, None);
 
-        let err = server
-            .read_resource_impl(SPEC_URI_BASE, None)
-            .await
-            .unwrap_err();
+        let err = server.read_resource_impl(SPEC_URI_BASE, None).await.unwrap_err();
         assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
     }
 
     /// Multi-host: only the hosts WITH a configured doc contribute a spec resource,
     /// each named/uri'd with its own host name — the pinned multi-host shapes.
     async fn multi_host_list_resources_only_hosts_with_a_doc_get_a_spec_resource() {
-        let (url_a, handle_a) = mock_sequence(vec![(
-            200,
-            "content-type: application/json\r\n".to_string(),
-            DISCOVERY_NO_FEATURES,
-        )])
-        .await;
-        let (url_b, handle_b) = mock_sequence(vec![(
-            200,
-            "content-type: application/json\r\n".to_string(),
-            DISCOVERY_NO_FEATURES,
-        )])
-        .await;
+        let (url_a, handle_a) =
+            mock_sequence(vec![(200, "content-type: application/json\r\n".to_string(), DISCOVERY_NO_FEATURES)]).await;
+        let (url_b, handle_b) =
+            mock_sequence(vec![(200, "content-type: application/json\r\n".to_string(), DISCOVERY_NO_FEATURES)]).await;
         let host_a = HostClient::new(&url_a, None).unwrap();
         let host_b = HostClient::new(&url_b, None).unwrap();
         let doc_b = fake_doc("openapi: 3.1.0\n", DocFormat::Yaml);
@@ -2935,11 +2518,7 @@ mod tests {
             .map(|r| r.uri.as_str())
             .collect();
         assert_eq!(spec_uris, vec!["restact-mcp:spec/openapi/beta"]);
-        let beta_spec = result
-            .resources
-            .iter()
-            .find(|r| r.uri == "restact-mcp:spec/openapi/beta")
-            .unwrap();
+        let beta_spec = result.resources.iter().find(|r| r.uri == "restact-mcp:spec/openapi/beta").unwrap();
         assert_eq!(beta_spec.name, "service-openapi (beta)");
 
         handle_a.await.unwrap();
@@ -2954,10 +2533,7 @@ mod tests {
         let doc_b = fake_doc("openapi: 3.1.0\n", DocFormat::Yaml);
         let server = multi_host_server_with_docs(host_a, host_b, vec![None, Some(doc_b)]);
 
-        let result = server
-            .read_resource_impl("restact-mcp:spec/openapi/beta", None)
-            .await
-            .unwrap();
+        let result = server.read_resource_impl("restact-mcp:spec/openapi/beta", None).await.unwrap();
         match &result.contents[0] {
             rmcp::model::ResourceContents::TextResourceContents { text, .. } => {
                 assert_eq!(text, "openapi: 3.1.0\n");
@@ -2973,16 +2549,9 @@ mod tests {
         let host_b = HostClient::new("http://127.0.0.1:1", None).unwrap();
         let server = multi_host_server_with_docs(host_a, host_b, vec![None, None]);
 
-        let err = server
-            .read_resource_impl("restact-mcp:spec/openapi/nope", None)
-            .await
-            .unwrap_err();
+        let err = server.read_resource_impl("restact-mcp:spec/openapi/nope", None).await.unwrap_err();
         assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
-        assert!(
-            err.message.contains("alpha"),
-            "message was: {}",
-            err.message
-        );
+        assert!(err.message.contains("alpha"), "message was: {}", err.message);
         assert!(err.message.contains("beta"), "message was: {}", err.message);
     }
 
@@ -2994,10 +2563,7 @@ mod tests {
         let doc_a = fake_doc("openapi: 3.1.0\n", DocFormat::Yaml);
         let server = multi_host_server_with_docs(host_a, host_b, vec![Some(doc_a), None]);
 
-        let err = server
-            .read_resource_impl(SPEC_URI_BASE, None)
-            .await
-            .unwrap_err();
+        let err = server.read_resource_impl(SPEC_URI_BASE, None).await.unwrap_err();
         assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
     }
 
@@ -3008,22 +2574,14 @@ mod tests {
         let doc = fake_doc("openapi: 3.1.0\n", DocFormat::Yaml);
         let server = single_host_server_with_doc(host, doc);
 
-        let err = server
-            .read_resource_impl("restact-mcp:spec/openapi/default", None)
-            .await
-            .unwrap_err();
+        let err = server.read_resource_impl("restact-mcp:spec/openapi/default", None).await.unwrap_err();
         assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
     }
 
     // --- M5: restact-object resource template -----------------------------------------
 
     async fn list_resource_templates_single_host_with_data_plane_emits_the_pinned_template() {
-        let (url, _handle) = mock_once(
-            200,
-            "content-type: application/json\r\n",
-            DISCOVERY_DATA_PLANE,
-        )
-        .await;
+        let (url, _handle) = mock_once(200, "content-type: application/json\r\n", DISCOVERY_DATA_PLANE).await;
         let host = HostClient::new(&url, None).unwrap();
         let server = single_host_server(host, true, None);
 
@@ -3035,12 +2593,7 @@ mod tests {
     }
 
     async fn list_resource_templates_single_host_without_data_plane_is_empty() {
-        let (url, _handle) = mock_once(
-            200,
-            "content-type: application/json\r\n",
-            DISCOVERY_NO_FEATURES,
-        )
-        .await;
+        let (url, _handle) = mock_once(200, "content-type: application/json\r\n", DISCOVERY_NO_FEATURES).await;
         let host = HostClient::new(&url, None).unwrap();
         let server = single_host_server(host, true, None);
 
@@ -3049,18 +2602,8 @@ mod tests {
     }
 
     async fn list_resource_templates_multi_host_only_the_data_plane_host_gets_a_template() {
-        let (url_a, _handle_a) = mock_once(
-            200,
-            "content-type: application/json\r\n",
-            DISCOVERY_DATA_PLANE,
-        )
-        .await;
-        let (url_b, _handle_b) = mock_once(
-            200,
-            "content-type: application/json\r\n",
-            DISCOVERY_NO_FEATURES,
-        )
-        .await;
+        let (url_a, _handle_a) = mock_once(200, "content-type: application/json\r\n", DISCOVERY_DATA_PLANE).await;
+        let (url_b, _handle_b) = mock_once(200, "content-type: application/json\r\n", DISCOVERY_NO_FEATURES).await;
         let host_a = HostClient::new(&url_a, None).unwrap();
         let host_b = HostClient::new(&url_b, None).unwrap();
         let server = multi_host_server(host_a, host_b);
@@ -3100,16 +2643,8 @@ mod tests {
     async fn multi_host_deploy_verb_defaults_to_the_first_configured_host() {
         let discovery_empty: &'static [u8] = br#"{"service": {}, "verbs": []}"#;
         let (url_a, handle_a) = mock_sequence(vec![
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                discovery_empty,
-            ),
-            (
-                404,
-                "content-type: application/problem+json\r\n".to_string(),
-                OPTIONS_404,
-            ),
+            (200, "content-type: application/json\r\n".to_string(), discovery_empty),
+            (404, "content-type: application/problem+json\r\n".to_string(), OPTIONS_404),
             (200, "content-type: application/json\r\n".to_string(), b"{}"),
         ])
         .await;
@@ -3121,10 +2656,8 @@ mod tests {
         let host_b = HostClient::new(&url_b, None).unwrap();
         let server = multi_host_server(host_a, host_b);
 
-        let (result, changed) = server
-            .call_builtin_tool_impl(tools::DEPLOY_VERB_TOOL_NAME, deploy_args_json(None), None)
-            .await
-            .unwrap();
+        let (result, changed) =
+            server.call_builtin_tool_impl(tools::DEPLOY_VERB_TOOL_NAME, deploy_args_json(None), None).await.unwrap();
         assert!(changed);
         assert_ne!(result.is_error, Some(true));
 
@@ -3137,16 +2670,8 @@ mod tests {
         let discovery_empty: &'static [u8] = br#"{"service": {}, "verbs": []}"#;
         let (url_a, handle_a) = mock_sequence(vec![]).await;
         let (url_b, handle_b) = mock_sequence(vec![
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                discovery_empty,
-            ),
-            (
-                404,
-                "content-type: application/problem+json\r\n".to_string(),
-                OPTIONS_404,
-            ),
+            (200, "content-type: application/json\r\n".to_string(), discovery_empty),
+            (404, "content-type: application/problem+json\r\n".to_string(), OPTIONS_404),
             (200, "content-type: application/json\r\n".to_string(), b"{}"),
         ])
         .await;
@@ -3155,11 +2680,7 @@ mod tests {
         let server = multi_host_server(host_a, host_b);
 
         let (result, changed) = server
-            .call_builtin_tool_impl(
-                tools::DEPLOY_VERB_TOOL_NAME,
-                deploy_args_json(Some(("host", "beta"))),
-                None,
-            )
+            .call_builtin_tool_impl(tools::DEPLOY_VERB_TOOL_NAME, deploy_args_json(Some(("host", "beta"))), None)
             .await
             .unwrap();
         assert!(changed);
@@ -3180,16 +2701,8 @@ mod tests {
         let discovery_empty: &'static [u8] = br#"{"service": {}, "verbs": []}"#;
         let (url_a, _handle_a) = mock_sequence(vec![]).await;
         let (url_b, handle_b) = mock_sequence(vec![
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                discovery_empty,
-            ),
-            (
-                404,
-                "content-type: application/problem+json\r\n".to_string(),
-                OPTIONS_404,
-            ),
+            (200, "content-type: application/json\r\n".to_string(), discovery_empty),
+            (404, "content-type: application/problem+json\r\n".to_string(), OPTIONS_404),
             (200, "content-type: application/json\r\n".to_string(), b"{}"),
         ])
         .await;
@@ -3201,10 +2714,8 @@ mod tests {
         args.insert("object".to_string(), serde_json::json!("forge"));
         args.insert("verb".to_string(), serde_json::json!("stamp"));
 
-        let (result, changed) = server
-            .call_builtin_tool_impl(tools::DEPLOY_VERB_TOOL_NAME, Some(args), None)
-            .await
-            .unwrap();
+        let (result, changed) =
+            server.call_builtin_tool_impl(tools::DEPLOY_VERB_TOOL_NAME, Some(args), None).await.unwrap();
         assert!(changed);
         assert_ne!(result.is_error, Some(true));
 
@@ -3230,31 +2741,22 @@ mod tests {
         let server = multi_host_server(host_a, host_b);
 
         let err = server
-            .call_builtin_tool_impl(
-                tools::DEPLOY_VERB_TOOL_NAME,
-                deploy_args_json(Some(("host", "nope"))),
-                None,
-            )
+            .call_builtin_tool_impl(tools::DEPLOY_VERB_TOOL_NAME, deploy_args_json(Some(("host", "nope"))), None)
             .await
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
-        assert!(
-            err.message.contains("alpha"),
-            "message was: {}",
-            err.message
-        );
+        assert!(err.message.contains("alpha"), "message was: {}", err.message);
         assert!(err.message.contains("beta"), "message was: {}", err.message);
     }
 
     // --- M8: invoke_verb (static generic invocation) -----------------------------------
 
-    const DISCOVERY_DEMO_SHOUT_FN: &[u8] = br#"{"service": {}, "verbs": [{"route": "demo:shout", "verb": {"name": "shout", "kind": "function"}}]}"#;
-    const DISCOVERY_DEMO_SAVE_ACTION: &[u8] = br#"{"service": {}, "verbs": [{"route": "demo:save", "verb": {"name": "save", "kind": "action"}}]}"#;
+    const DISCOVERY_DEMO_SHOUT_FN: &[u8] =
+        br#"{"service": {}, "verbs": [{"route": "demo:shout", "verb": {"name": "shout", "kind": "function"}}]}"#;
+    const DISCOVERY_DEMO_SAVE_ACTION: &[u8] =
+        br#"{"service": {}, "verbs": [{"route": "demo:save", "verb": {"name": "save", "kind": "action"}}]}"#;
 
-    fn invoke_args(
-        route: &str,
-        extra: Option<(&str, serde_json::Value)>,
-    ) -> Option<rmcp::model::JsonObject> {
+    fn invoke_args(route: &str, extra: Option<(&str, serde_json::Value)>) -> Option<rmcp::model::JsonObject> {
         let mut map = serde_json::Map::new();
         map.insert("route".to_string(), serde_json::json!(route));
         if let Some((key, value)) = extra {
@@ -3269,16 +2771,8 @@ mod tests {
     /// body, and shapes success exactly like the route's own dynamic tool would.
     async fn invoke_verb_function_route_uses_get_with_input_and_shapes_the_result() {
         let (url, handle) = mock_sequence(vec![
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                DISCOVERY_DEMO_SHOUT_FN,
-            ),
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                br#"{"shout": "FORGE!"}"#,
-            ),
+            (200, "content-type: application/json\r\n".to_string(), DISCOVERY_DEMO_SHOUT_FN),
+            (200, "content-type: application/json\r\n".to_string(), br#"{"shout": "FORGE!"}"#),
         ])
         .await;
         let host = HostClient::new(&url, None).unwrap();
@@ -3286,19 +2780,13 @@ mod tests {
 
         let result = server
             .call_invoke_verb_impl(
-                invoke_args(
-                    "demo:shout",
-                    Some(("input", serde_json::json!({"name": "forge"}))),
-                ),
+                invoke_args("demo:shout", Some(("input", serde_json::json!({"name": "forge"})))),
                 None,
             )
             .await
             .unwrap();
         assert_ne!(result.is_error, Some(true));
-        assert_eq!(
-            result.structured_content,
-            Some(serde_json::json!({"shout": "FORGE!"}))
-        );
+        assert_eq!(result.structured_content, Some(serde_json::json!({"shout": "FORGE!"})));
 
         let captured = handle.await.unwrap();
         assert_eq!(captured[1].method, "GET");
@@ -3344,25 +2832,14 @@ mod tests {
 
     async fn invoke_verb_action_route_uses_post() {
         let (url, handle) = mock_sequence(vec![
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                DISCOVERY_DEMO_SAVE_ACTION,
-            ),
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                br#"{"saved": true}"#,
-            ),
+            (200, "content-type: application/json\r\n".to_string(), DISCOVERY_DEMO_SAVE_ACTION),
+            (200, "content-type: application/json\r\n".to_string(), br#"{"saved": true}"#),
         ])
         .await;
         let host = HostClient::new(&url, None).unwrap();
         let server = single_host_server(host, true, None);
 
-        let result = server
-            .call_invoke_verb_impl(invoke_args("demo:save", None), None)
-            .await
-            .unwrap();
+        let result = server.call_invoke_verb_impl(invoke_args("demo:save", None), None).await.unwrap();
         assert_ne!(result.is_error, Some(true));
 
         let captured = handle.await.unwrap();
@@ -3381,19 +2858,10 @@ mod tests {
     /// that reaches the host carries the CONCRETE path — never the template, never a
     /// percent-encoded `{id}` (that was the second half of the original bug: forwarding
     /// the template verbatim bound the verb to the nonexistent object `ws/{id}`).
-    async fn invoke_verb_concrete_route_resolves_via_wildcard_template_and_forwards_the_concrete_path(
-    ) {
+    async fn invoke_verb_concrete_route_resolves_via_wildcard_template_and_forwards_the_concrete_path() {
         let (url, handle) = mock_sequence(vec![
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                DISCOVERY_WS_ROWCREATE_TEMPLATE,
-            ),
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                br#"{"success": true}"#,
-            ),
+            (200, "content-type: application/json\r\n".to_string(), DISCOVERY_WS_ROWCREATE_TEMPLATE),
+            (200, "content-type: application/json\r\n".to_string(), br#"{"success": true}"#),
         ])
         .await;
         let host = HostClient::new(&url, None).unwrap();
@@ -3401,19 +2869,13 @@ mod tests {
 
         let result = server
             .call_invoke_verb_impl(
-                invoke_args(
-                    "ws/m11fixture:rowCreate",
-                    Some(("input", serde_json::json!({"table": "t1"}))),
-                ),
+                invoke_args("ws/m11fixture:rowCreate", Some(("input", serde_json::json!({"table": "t1"})))),
                 None,
             )
             .await
             .unwrap();
         assert_ne!(result.is_error, Some(true));
-        assert_eq!(
-            result.structured_content,
-            Some(serde_json::json!({"success": true}))
-        );
+        assert_eq!(result.structured_content, Some(serde_json::json!({"success": true})));
 
         let captured = handle.await.unwrap();
         assert_eq!(captured[1].method, "POST");
@@ -3459,36 +2921,17 @@ mod tests {
     async fn invoke_verb_route_matching_no_template_names_the_wildcard_possibility() {
         // One discovery fetch, then the unauthenticated OPTIONS probe, which answers 404.
         let (url, _handle) = mock_sequence(vec![
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                DISCOVERY_WS_ROWCREATE_TEMPLATE,
-            ),
-            (
-                404,
-                "content-type: application/problem+json\r\n".to_string(),
-                OPTIONS_404,
-            ),
+            (200, "content-type: application/json\r\n".to_string(), DISCOVERY_WS_ROWCREATE_TEMPLATE),
+            (404, "content-type: application/problem+json\r\n".to_string(), OPTIONS_404),
         ])
         .await;
         let host = HostClient::new(&url, None).unwrap();
         let server = single_host_server(host, true, None);
 
         // Wrong verb tail: no exact match and no template match either.
-        let err = server
-            .call_invoke_verb_impl(invoke_args("ws/m11fixture:rowDelete", None), None)
-            .await
-            .unwrap_err();
-        assert!(
-            err.message.contains("ws/m11fixture:rowDelete"),
-            "message was: {}",
-            err.message
-        );
-        assert!(
-            err.message.contains("wildcard"),
-            "message was: {}",
-            err.message
-        );
+        let err = server.call_invoke_verb_impl(invoke_args("ws/m11fixture:rowDelete", None), None).await.unwrap_err();
+        assert!(err.message.contains("ws/m11fixture:rowDelete"), "message was: {}", err.message);
+        assert!(err.message.contains("wildcard"), "message was: {}", err.message);
     }
 
     /// A route already in this caller's discovery is invoked with no further probe:
@@ -3496,25 +2939,14 @@ mod tests {
     /// `OPTIONS` probe is never sent).
     async fn invoke_verb_known_route_resolves_from_the_catalog_without_re_discovery() {
         let (url, handle) = mock_sequence(vec![
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                DISCOVERY_DEMO_SHOUT_FN,
-            ),
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                br#"{"shout": "HI!"}"#,
-            ),
+            (200, "content-type: application/json\r\n".to_string(), DISCOVERY_DEMO_SHOUT_FN),
+            (200, "content-type: application/json\r\n".to_string(), br#"{"shout": "HI!"}"#),
         ])
         .await;
         let host = HostClient::new(&url, None).unwrap();
         let server = single_host_server(host, true, None);
 
-        let result = server
-            .call_invoke_verb_impl(invoke_args("demo:shout", None), None)
-            .await
-            .unwrap();
+        let result = server.call_invoke_verb_impl(invoke_args("demo:shout", None), None).await.unwrap();
         assert_ne!(result.is_error, Some(true));
 
         let captured = handle.await.unwrap();
@@ -3528,31 +2960,16 @@ mod tests {
     /// under bob's token.
     async fn the_catalog_is_not_shared_across_callers() {
         let (url, _handle) = mock_sequence(vec![
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                DISCOVERY_DEMO_SHOUT_FN,
-            ),
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                DISCOVERY_NO_FEATURES,
-            ),
-            (
-                404,
-                "content-type: application/problem+json\r\n".to_string(),
-                OPTIONS_404,
-            ),
+            (200, "content-type: application/json\r\n".to_string(), DISCOVERY_DEMO_SHOUT_FN),
+            (200, "content-type: application/json\r\n".to_string(), DISCOVERY_NO_FEATURES),
+            (404, "content-type: application/problem+json\r\n".to_string(), OPTIONS_404),
         ])
         .await;
         let host = HostClient::new(&url, None).unwrap();
         let server = single_host_server(host, true, None);
         let _alice = server.refresh_catalog(Some("alice")).await.unwrap();
 
-        let err = server
-            .call_invoke_verb_impl(invoke_args("demo:shout", None), Some("bob"))
-            .await
-            .unwrap_err();
+        let err = server.call_invoke_verb_impl(invoke_args("demo:shout", None), Some("bob")).await.unwrap_err();
         assert!(err.message.contains("unknown route"), "{}", err.message);
     }
 
@@ -3561,25 +2978,14 @@ mod tests {
     /// call with a guessed method, never a panic. The probe carries no credential.
     async fn invoke_verb_options_404_is_not_deployed() {
         let (url, handle) = mock_sequence(vec![
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                DISCOVERY_NO_FEATURES,
-            ),
-            (
-                404,
-                "content-type: application/problem+json\r\n".to_string(),
-                OPTIONS_404,
-            ),
+            (200, "content-type: application/json\r\n".to_string(), DISCOVERY_NO_FEATURES),
+            (404, "content-type: application/problem+json\r\n".to_string(), OPTIONS_404),
         ])
         .await;
         let host = HostClient::new(&url, Some("env".to_string())).unwrap();
         let server = single_host_server(host, true, None);
 
-        let err = server
-            .call_invoke_verb_impl(invoke_args("demo:missing", None), Some("bob"))
-            .await
-            .unwrap_err();
+        let err = server.call_invoke_verb_impl(invoke_args("demo:missing", None), Some("bob")).await.unwrap_err();
         assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
         assert!(err.message.contains("demo:missing"), "{}", err.message);
         assert!(err.message.contains("no verb is deployed"), "{}", err.message);
@@ -3594,11 +3000,7 @@ mod tests {
     /// and the caller may not see it (ADR-0139), which is never "not deployed".
     async fn invoke_verb_unlisted_route_deployed_per_options_relays_the_hosts_401() {
         let (url, handle) = mock_sequence(vec![
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                DISCOVERY_NO_FEATURES,
-            ),
+            (200, "content-type: application/json\r\n".to_string(), DISCOVERY_NO_FEATURES),
             (200, "allow: POST, OPTIONS\r\n".to_string(), b""),
             (
                 401,
@@ -3610,10 +3012,7 @@ mod tests {
         let host = HostClient::new(&url, None).unwrap();
         let server = single_host_server(host, true, None);
 
-        let result = server
-            .call_invoke_verb_impl(invoke_args("demo:private", None), Some("bob"))
-            .await
-            .unwrap();
+        let result = server.call_invoke_verb_impl(invoke_args("demo:private", None), Some("bob")).await.unwrap();
         assert_eq!(result.is_error, Some(true));
         let text = serde_json::to_string(&result).unwrap();
         assert!(text.contains("401"), "{text}");
@@ -3630,21 +3029,14 @@ mod tests {
     /// neutral, says nothing was sent, and never tells the caller to deploy the verb.
     async fn invoke_verb_options_405_is_a_neutral_refusal() {
         let (url, handle) = mock_sequence(vec![
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                DISCOVERY_NO_FEATURES,
-            ),
+            (200, "content-type: application/json\r\n".to_string(), DISCOVERY_NO_FEATURES),
             (405, String::new(), b""),
         ])
         .await;
         let host = HostClient::new(&url, None).unwrap();
         let server = single_host_server(host, true, None);
 
-        let err = server
-            .call_invoke_verb_impl(invoke_args("demo:missing", None), None)
-            .await
-            .unwrap_err();
+        let err = server.call_invoke_verb_impl(invoke_args("demo:missing", None), None).await.unwrap_err();
         assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
         assert!(err.message.contains("not listed for this caller"), "{}", err.message);
         assert!(err.message.contains("may not exist"), "{}", err.message);
@@ -3656,28 +3048,16 @@ mod tests {
     /// dynamic tool: a tool error (`isError: true`) carrying the problem document as
     /// structured content, with the bridge session staying healthy.
     async fn invoke_verb_problem_response_becomes_tool_error_with_status_and_code() {
-        let problem_body: &'static [u8] =
-            br#"{"status":403,"restact_code":"forbidden","detail":"execute denied"}"#;
+        let problem_body: &'static [u8] = br#"{"status":403,"restact_code":"forbidden","detail":"execute denied"}"#;
         let (url, _handle) = mock_sequence(vec![
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                DISCOVERY_DEMO_SAVE_ACTION,
-            ),
-            (
-                403,
-                "content-type: application/problem+json\r\n".to_string(),
-                problem_body,
-            ),
+            (200, "content-type: application/json\r\n".to_string(), DISCOVERY_DEMO_SAVE_ACTION),
+            (403, "content-type: application/problem+json\r\n".to_string(), problem_body),
         ])
         .await;
         let host = HostClient::new(&url, None).unwrap();
         let server = single_host_server(host, true, None);
 
-        let result = server
-            .call_invoke_verb_impl(invoke_args("demo:save", None), None)
-            .await
-            .unwrap();
+        let result = server.call_invoke_verb_impl(invoke_args("demo:save", None), None).await.unwrap();
         assert_eq!(result.is_error, Some(true));
         let structured = result.structured_content.as_ref().unwrap();
         assert_eq!(structured["status"], 403);
@@ -3689,25 +3069,14 @@ mod tests {
     /// gate has ever gated those.
     async fn invoke_verb_still_dispatches_when_deploy_and_data_writes_disabled() {
         let (url, _handle) = mock_sequence(vec![
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                DISCOVERY_DEMO_SHOUT_FN,
-            ),
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                br#"{"shout": "OPEN!"}"#,
-            ),
+            (200, "content-type: application/json\r\n".to_string(), DISCOVERY_DEMO_SHOUT_FN),
+            (200, "content-type: application/json\r\n".to_string(), br#"{"shout": "OPEN!"}"#),
         ])
         .await;
         let host = HostClient::new(&url, None).unwrap();
         let server = single_host_server_full(host, false, false, None);
 
-        let result = server
-            .call_invoke_verb_impl(invoke_args("demo:shout", None), None)
-            .await
-            .unwrap();
+        let result = server.call_invoke_verb_impl(invoke_args("demo:shout", None), None).await.unwrap();
         assert_ne!(result.is_error, Some(true));
     }
 
@@ -3715,31 +3084,17 @@ mod tests {
     /// dynamic verb tool's call would carry it.
     async fn invoke_verb_forwards_the_configured_bearer_on_the_invocation() {
         let (url, handle) = mock_sequence(vec![
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                DISCOVERY_DEMO_SHOUT_FN,
-            ),
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                br#"{"shout": "HI!"}"#,
-            ),
+            (200, "content-type: application/json\r\n".to_string(), DISCOVERY_DEMO_SHOUT_FN),
+            (200, "content-type: application/json\r\n".to_string(), br#"{"shout": "HI!"}"#),
         ])
         .await;
         let host = HostClient::new(&url, Some("env-token".to_string())).unwrap();
         let server = single_host_server(host, true, None);
 
-        server
-            .call_invoke_verb_impl(invoke_args("demo:shout", None), None)
-            .await
-            .unwrap();
+        server.call_invoke_verb_impl(invoke_args("demo:shout", None), None).await.unwrap();
 
         let captured = handle.await.unwrap();
-        assert_eq!(
-            captured[1].header("authorization"),
-            Some("Bearer env-token")
-        );
+        assert_eq!(captured[1].header("authorization"), Some("Bearer env-token"));
     }
 
     /// Multi-host: the optional `host` argument routes the invocation exactly the way
@@ -3752,16 +3107,8 @@ mod tests {
             format!("http://{}", listener.local_addr().unwrap())
         };
         let (url_b, handle_b) = mock_sequence(vec![
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                DISCOVERY_DEMO_SHOUT_FN,
-            ),
-            (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                br#"{"shout": "B!"}"#,
-            ),
+            (200, "content-type: application/json\r\n".to_string(), DISCOVERY_DEMO_SHOUT_FN),
+            (200, "content-type: application/json\r\n".to_string(), br#"{"shout": "B!"}"#),
         ])
         .await;
         let host_a = HostClient::new(&dead, None).unwrap();
@@ -3769,10 +3116,7 @@ mod tests {
         let server = multi_host_server(host_a, host_b);
 
         let result = server
-            .call_invoke_verb_impl(
-                invoke_args("demo:shout", Some(("host", serde_json::json!("beta")))),
-                None,
-            )
+            .call_invoke_verb_impl(invoke_args("demo:shout", Some(("host", serde_json::json!("beta")))), None)
             .await
             .unwrap();
         assert_ne!(result.is_error, Some(true));
@@ -3793,20 +3137,16 @@ mod tests {
 
     /// A host that lists `demo:greet` and serves `/openapi.json` with the schema only to a
     /// request carrying `Authorization`; an anonymous request gets a document with no paths.
-    async fn per_caller_openapi_host(
-        advertised: &'static str,
-    ) -> restact::testing::MockHost {
+    async fn per_caller_openapi_host(advertised: &'static str) -> restact::testing::MockHost {
         restact::testing::mock_router(move |req| match req.path.as_str() {
             "/.well-known/restact" => restact::testing::json_reply(
                 200,
                 &serde_json::json!({"service": {"openapi": advertised}, "verbs": [
                     {"route": "demo:greet", "verb": {"name": "greet", "kind": "function"}}]}),
             ),
-            "/openapi.json" if req.header("authorization").is_some() => (
-                200,
-                "content-type: application/json\r\n".to_string(),
-                GREETING_OPENAPI.as_bytes().to_vec(),
-            ),
+            "/openapi.json" if req.header("authorization").is_some() => {
+                (200, "content-type: application/json\r\n".to_string(), GREETING_OPENAPI.as_bytes().to_vec())
+            }
             "/openapi.json" => (
                 200,
                 "content-type: application/json\r\n".to_string(),
@@ -3859,19 +3199,12 @@ mod tests {
         // The shared document holds only the anonymous view: it is never the owner's.
         let anonymous = server.refresh_catalog(None).await.unwrap();
         assert_eq!(greet_output_schema(&anonymous), None);
-        let fetches: Vec<_> = host
-            .requests()
-            .into_iter()
-            .filter(|r| r.path == "/openapi.json")
-            .collect();
+        let fetches: Vec<_> = host.requests().into_iter().filter(|r| r.path == "/openapi.json").collect();
         assert!(
             fetches.iter().any(|r| r.header("authorization") == Some("Bearer owner")),
             "the same-origin fetch carries the caller's bearer"
         );
-        assert!(
-            fetches.iter().any(|r| r.header("authorization").is_none()),
-            "the shared anonymous fetch carries none"
-        );
+        assert!(fetches.iter().any(|r| r.header("authorization").is_none()), "the shared anonymous fetch carries none");
         let shared = server.docs.read().await;
         assert!(
             shared[0].as_ref().is_none_or(|d| !d.raw.contains("greeting")),
@@ -3883,8 +3216,7 @@ mod tests {
     /// (here a configured-env flag) is never replaced by the caller's own fetch.
     async fn a_cross_origin_advertised_document_gets_no_bearer() {
         let other = per_caller_openapi_host("/openapi.json").await;
-        let other_url: &'static str =
-            Box::leak(format!("{}/openapi.json", other.url).into_boxed_str());
+        let other_url: &'static str = Box::leak(format!("{}/openapi.json", other.url).into_boxed_str());
         let host = per_caller_openapi_host(other_url).await;
         let client = HostClient::new(&host.url, None).unwrap();
         let server = server_without_override(client);
@@ -3947,7 +3279,10 @@ mod tests {
             let server = server_without_override(client);
             let catalog = server.refresh_catalog(Some("owner")).await.unwrap();
             let fetched: Vec<_> = host.requests().into_iter().filter(|r| r.path.ends_with("/openapi.json")).collect();
-            assert!(!fetched.is_empty(), "{advertised}: the advertised document was requested, so the test is not vacuous");
+            assert!(
+                !fetched.is_empty(),
+                "{advertised}: the advertised document was requested, so the test is not vacuous"
+            );
             for r in &fetched {
                 assert_eq!(r.header("authorization"), None, "{advertised}: {} is outside /restact", r.path);
             }
@@ -3974,18 +3309,11 @@ mod tests {
         let server = multi_host_server(host_a, host_b);
 
         let err = server
-            .call_invoke_verb_impl(
-                invoke_args("demo:shout", Some(("host", serde_json::json!("nope")))),
-                None,
-            )
+            .call_invoke_verb_impl(invoke_args("demo:shout", Some(("host", serde_json::json!("nope")))), None)
             .await
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
-        assert!(
-            err.message.contains("alpha"),
-            "message was: {}",
-            err.message
-        );
+        assert!(err.message.contains("alpha"), "message was: {}", err.message);
         assert!(err.message.contains("beta"), "message was: {}", err.message);
     }
 
@@ -3997,10 +3325,7 @@ mod tests {
             let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
             let server = single_host_server(host, allow_deploy, None);
             let instructions = server.get_info().instructions.unwrap();
-            assert!(
-                instructions.contains(tools::INVOKE_VERB_TOOL_NAME),
-                "allow_deploy={allow_deploy}: {instructions}"
-            );
+            assert!(instructions.contains(tools::INVOKE_VERB_TOOL_NAME), "allow_deploy={allow_deploy}: {instructions}");
         }
     }
 
@@ -4023,12 +3348,7 @@ mod tests {
     /// An EXACT (non-templated) route's dispatch is byte-unchanged: no `__path`
     /// involved, the caller's arguments forward as the verb's input verbatim.
     async fn dynamic_verb_exact_route_forwards_arguments_unchanged() {
-        let (url, handle) = mock_once(
-            200,
-            "content-type: application/json\r\n",
-            br#"{"saved": true}"#,
-        )
-        .await;
+        let (url, handle) = mock_once(200, "content-type: application/json\r\n", br#"{"saved": true}"#).await;
         let host = HostClient::new(&url, None).unwrap();
         let server = single_host_server(host, true, None);
 
@@ -4040,11 +3360,7 @@ mod tests {
             declared_output_schema: false,
         };
         let result = server
-            .call_dynamic_verb_impl(
-                &entry,
-                dynamic_args(&[("note", serde_json::json!("hi"))]),
-                None,
-            )
+            .call_dynamic_verb_impl(&entry, dynamic_args(&[("note", serde_json::json!("hi"))]), None)
             .await
             .unwrap();
         assert_ne!(result.is_error, Some(true));
@@ -4060,12 +3376,7 @@ mod tests {
     /// caller's `__path` into the template to build the CONCRETE route sent to the
     /// host, and strips `__path` so only the verb's own fields reach the request body.
     async fn dynamic_verb_templated_route_substitutes_path_and_strips_it_from_the_body() {
-        let (url, handle) = mock_once(
-            200,
-            "content-type: application/json\r\n",
-            br#"{"success": true}"#,
-        )
-        .await;
+        let (url, handle) = mock_once(200, "content-type: application/json\r\n", br#"{"success": true}"#).await;
         let host = HostClient::new(&url, None).unwrap();
         let server = single_host_server(host, true, None);
 
@@ -4079,10 +3390,7 @@ mod tests {
         let result = server
             .call_dynamic_verb_impl(
                 &entry,
-                dynamic_args(&[
-                    ("__path", serde_json::json!("ws/m11fixture")),
-                    ("table", serde_json::json!("t1")),
-                ]),
+                dynamic_args(&[("__path", serde_json::json!("ws/m11fixture")), ("table", serde_json::json!("t1"))]),
                 None,
             )
             .await
@@ -4099,12 +3407,7 @@ mod tests {
     /// A template with a REPEATED param name substitutes both segments correctly — the
     /// exact shape a per-`{param}`-name property scheme could never represent.
     async fn dynamic_verb_templated_route_with_repeated_param_name_substitutes_both_segments() {
-        let (url, handle) = mock_once(
-            200,
-            "content-type: application/json\r\n",
-            br#"{"ok": true}"#,
-        )
-        .await;
+        let (url, handle) = mock_once(200, "content-type: application/json\r\n", br#"{"ok": true}"#).await;
         let host = HostClient::new(&url, None).unwrap();
         let server = single_host_server(host, true, None);
 
@@ -4116,11 +3419,7 @@ mod tests {
             declared_output_schema: false,
         };
         let result = server
-            .call_dynamic_verb_impl(
-                &entry,
-                dynamic_args(&[("__path", serde_json::json!("ws/acme/tables/t2"))]),
-                None,
-            )
+            .call_dynamic_verb_impl(&entry, dynamic_args(&[("__path", serde_json::json!("ws/acme/tables/t2"))]), None)
             .await
             .unwrap();
         assert_ne!(result.is_error, Some(true));
@@ -4145,11 +3444,7 @@ mod tests {
             declared_output_schema: false,
         };
         let err = server
-            .call_dynamic_verb_impl(
-                &entry,
-                dynamic_args(&[("table", serde_json::json!("t1"))]),
-                None,
-            )
+            .call_dynamic_verb_impl(&entry, dynamic_args(&[("table", serde_json::json!("t1"))]), None)
             .await
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
@@ -4170,11 +3465,7 @@ mod tests {
             declared_output_schema: false,
         };
         let err = server
-            .call_dynamic_verb_impl(
-                &entry,
-                dynamic_args(&[("__path", serde_json::json!("ws/acme/extra"))]),
-                None,
-            )
+            .call_dynamic_verb_impl(&entry, dynamic_args(&[("__path", serde_json::json!("ws/acme/extra"))]), None)
             .await
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
@@ -4242,11 +3533,7 @@ mod tests {
             let (url, handle) = mock_once(200, "content-type: application/json\r\n", b"{}").await;
             let server = single_host_server(HostClient::new(&url, None).unwrap(), true, None);
             server
-                .call_dynamic_verb_impl(
-                    &wrapped_entry("demo:echo"),
-                    dynamic_args(&[("input", value.clone())]),
-                    None,
-                )
+                .call_dynamic_verb_impl(&wrapped_entry("demo:echo"), dynamic_args(&[("input", value.clone())]), None)
                 .await
                 .unwrap();
             let captured = handle.await.unwrap();
@@ -4259,10 +3546,7 @@ mod tests {
     async fn wrapped_tool_without_input_is_invalid_params_and_sends_nothing() {
         let server = single_host_server(HostClient::new("http://127.0.0.1:1", None).unwrap(), true, None);
         for arguments in [None, dynamic_args(&[])] {
-            let err = server
-                .call_dynamic_verb_impl(&wrapped_entry("demo:echo"), arguments, None)
-                .await
-                .unwrap_err();
+            let err = server.call_dynamic_verb_impl(&wrapped_entry("demo:echo"), arguments, None).await.unwrap_err();
             assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
             assert!(err.message.contains("input"), "{}", err.message);
             assert!(err.message.contains("demo:echo"), "{}", err.message);
@@ -4275,10 +3559,7 @@ mod tests {
         let err = server
             .call_dynamic_verb_impl(
                 &wrapped_entry("demo:echo"),
-                dynamic_args(&[
-                    ("input", serde_json::json!("hello")),
-                    ("stray", serde_json::json!(1)),
-                ]),
+                dynamic_args(&[("input", serde_json::json!("hello")), ("stray", serde_json::json!(1))]),
                 None,
             )
             .await
@@ -4295,20 +3576,14 @@ mod tests {
         server
             .call_dynamic_verb_impl(
                 &wrapped_entry("ws/{id}:echo"),
-                dynamic_args(&[
-                    ("__path", serde_json::json!("ws/acme")),
-                    ("input", serde_json::json!("hi")),
-                ]),
+                dynamic_args(&[("__path", serde_json::json!("ws/acme")), ("input", serde_json::json!("hi"))]),
                 None,
             )
             .await
             .unwrap();
         let captured = handle.await.unwrap();
         assert_eq!(captured.path, "/v1/ws/acme:echo");
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&captured.body).unwrap(),
-            serde_json::json!("hi")
-        );
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&captured.body).unwrap(), serde_json::json!("hi"));
 
         let server = single_host_server(HostClient::new("http://127.0.0.1:1", None).unwrap(), true, None);
         let err = server
@@ -4338,10 +3613,7 @@ mod tests {
             wrapped_input: false,
             declared_output_schema: false,
         };
-        server
-            .call_dynamic_verb_impl(&entry, dynamic_args(&[("input", serde_json::json!("x"))]), None)
-            .await
-            .unwrap();
+        server.call_dynamic_verb_impl(&entry, dynamic_args(&[("input", serde_json::json!("x"))]), None).await.unwrap();
         let captured = handle.await.unwrap();
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&captured.body).unwrap(),
@@ -4356,14 +3628,8 @@ mod tests {
     /// `DiscoveryDoc` fixture `invoke_verb`'s wildcard-template tests above use,
     /// without needing `list_tools`'s full `RequestContext`/`Peer`.
     async fn templated_route_tool_schema_and_dispatch_agree_end_to_end() {
-        let doc: restact::discovery::DiscoveryDoc =
-            serde_json::from_slice(DISCOVERY_WS_ROWCREATE_TEMPLATE).unwrap();
-        let docs = vec![tools::HostDiscovery {
-            host: 0,
-            name: "default",
-            doc: &doc,
-            schemas: None,
-        }];
+        let doc: restact::discovery::DiscoveryDoc = serde_json::from_slice(DISCOVERY_WS_ROWCREATE_TEMPLATE).unwrap();
+        let docs = vec![tools::HostDiscovery { host: 0, name: "default", doc: &doc, schemas: None }];
         let catalog = tools::build_catalog(&docs, false, true, true);
         let tool = catalog
             .tools
@@ -4377,12 +3643,7 @@ mod tests {
             .expect("templated tool must have a required array");
         assert!(required.iter().any(|v| v == tools::PATH_PARAM_ARG_NAME));
 
-        let (url, handle) = mock_once(
-            200,
-            "content-type: application/json\r\n",
-            br#"{"success": true}"#,
-        )
-        .await;
+        let (url, handle) = mock_once(200, "content-type: application/json\r\n", br#"{"success": true}"#).await;
         let host = HostClient::new(&url, None).unwrap();
         let server = single_host_server(host, true, None);
 
@@ -4394,11 +3655,7 @@ mod tests {
             declared_output_schema: false,
         };
         let result = server
-            .call_dynamic_verb_impl(
-                &entry,
-                dynamic_args(&[("__path", serde_json::json!("ws/m11fixture"))]),
-                None,
-            )
+            .call_dynamic_verb_impl(&entry, dynamic_args(&[("__path", serde_json::json!("ws/m11fixture"))]), None)
             .await
             .unwrap();
         assert_ne!(result.is_error, Some(true));
@@ -4417,12 +3674,7 @@ mod tests {
     }
 
     fn error_text(result: &CallToolResult) -> String {
-        result
-            .content
-            .iter()
-            .filter_map(|c| c.as_text().map(|t| t.text.clone()))
-            .collect::<Vec<_>>()
-            .join(" ")
+        result.content.iter().filter_map(|c| c.as_text().map(|t| t.text.clone())).collect::<Vec<_>>().join(" ")
     }
 
     const DISCOVERY_CONDITIONAL: &[u8] =
@@ -4435,18 +3687,13 @@ mod tests {
         let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
         let server = single_host_server(host, true, None).with_opt_in(true, true, true);
         for name in [admin_tools::GET_VERB, admin_tools::VERB_HISTORY] {
-            let result = server
-                .call_admin_tool_impl(name, obj(serde_json::json!({"if_match": "\"e\""})), None)
-                .await
-                .unwrap();
+            let result =
+                server.call_admin_tool_impl(name, obj(serde_json::json!({"if_match": "\"e\""})), None).await.unwrap();
             assert_eq!(result.is_error, Some(true), "{name}");
             assert!(error_text(&result).contains("does not enforce"), "{name}");
         }
         let result = server
-            .call_invoke_verb_impl(
-                obj(serde_json::json!({"route": "a:b", "if_match": "\"e\""})),
-                None,
-            )
+            .call_invoke_verb_impl(obj(serde_json::json!({"route": "a:b", "if_match": "\"e\""})), None)
             .await
             .unwrap();
         assert!(error_text(&result).contains("does not enforce"));
@@ -4474,17 +3721,11 @@ mod tests {
         let server = single_host_server(host, true, None);
         let mut args = deploy_args_json(None).unwrap();
         args.insert("if_match".to_string(), serde_json::json!("\"e\""));
-        let (result, changed) = server
-            .call_builtin_tool_impl(tools::DEPLOY_VERB_TOOL_NAME, Some(args), None)
-            .await
-            .unwrap();
+        let (result, changed) =
+            server.call_builtin_tool_impl(tools::DEPLOY_VERB_TOOL_NAME, Some(args), None).await.unwrap();
         assert_eq!(result.is_error, Some(true));
         assert!(!changed);
-        assert!(
-            error_text(&result).contains("does not enforce"),
-            "{}",
-            error_text(&result)
-        );
+        assert!(error_text(&result).contains("does not enforce"), "{}", error_text(&result));
         let captured = restact::testing::bounded(handle).await.unwrap();
         assert!(
             captured.iter().all(|r| r.method == "GET" || r.method == "OPTIONS"),
@@ -4504,10 +3745,7 @@ mod tests {
         let server = single_host_server(host, true, None);
         let mut args = deploy_args_json(None).unwrap();
         args.insert("if_match".to_string(), serde_json::json!("\"e1\""));
-        let (result, _) = server
-            .call_builtin_tool_impl(tools::DEPLOY_VERB_TOOL_NAME, Some(args), None)
-            .await
-            .unwrap();
+        let (result, _) = server.call_builtin_tool_impl(tools::DEPLOY_VERB_TOOL_NAME, Some(args), None).await.unwrap();
         assert_ne!(result.is_error, Some(true), "{}", error_text(&result));
         let captured = restact::testing::bounded(handle).await.unwrap();
         let put = captured.iter().find(|r| r.method == "PUT").unwrap();
@@ -4528,10 +3766,7 @@ mod tests {
             admin_tools::PUT_BLOB,
             admin_tools::GET_BLOB,
         ] {
-            let err = server
-                .call_admin_tool_impl(name, None, None)
-                .await
-                .unwrap_err();
+            let err = server.call_admin_tool_impl(name, None, None).await.unwrap_err();
             assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS, "{name}");
         }
     }
@@ -4539,42 +3774,20 @@ mod tests {
     async fn put_blob_needs_both_data_writes_and_file_root_at_call_time() {
         let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
         // file root set, data writes off -> refused naming the data-writes flag
-        let server = single_host_server_full(host.clone(), true, false, None)
-            .with_opt_in(false, false, true);
-        let err = server
-            .call_admin_tool_impl(admin_tools::PUT_BLOB, None, None)
-            .await
-            .unwrap_err();
-        assert!(
-            err.message.contains("RESTACT_MCP_ALLOW_DATA_WRITES"),
-            "{}",
-            err.message
-        );
+        let server = single_host_server_full(host.clone(), true, false, None).with_opt_in(false, false, true);
+        let err = server.call_admin_tool_impl(admin_tools::PUT_BLOB, None, None).await.unwrap_err();
+        assert!(err.message.contains("RESTACT_MCP_ALLOW_DATA_WRITES"), "{}", err.message);
         // data writes on, no file root -> refused naming the root
         let server = single_host_server_full(host, true, true, None);
-        let err = server
-            .call_admin_tool_impl(admin_tools::PUT_BLOB, None, None)
-            .await
-            .unwrap_err();
-        assert!(
-            err.message.contains("RESTACT_MCP_FILE_ROOT"),
-            "{}",
-            err.message
-        );
+        let err = server.call_admin_tool_impl(admin_tools::PUT_BLOB, None, None).await.unwrap_err();
+        assert!(err.message.contains("RESTACT_MCP_FILE_ROOT"), "{}", err.message);
         // each flag alone opens exactly its own tools
         let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
         let server = single_host_server(host, true, None).with_opt_in(false, true, false);
         // The gate is open, so the call reaches the tool body (which, given no arguments,
         // answers invalid_params about the arguments, never about the gate).
-        let err = server
-            .call_admin_tool_impl(admin_tools::CREATE_SCHEDULE, None, None)
-            .await
-            .unwrap_err();
-        assert!(
-            !err.message.contains("is disabled"),
-            "gate open: reaches the body, not the gate: {}",
-            err.message
-        );
+        let err = server.call_admin_tool_impl(admin_tools::CREATE_SCHEDULE, None, None).await.unwrap_err();
+        assert!(!err.message.contains("is disabled"), "gate open: reaches the body, not the gate: {}", err.message);
     }
 
     /// The bridge, not just `check_advertised`, refuses an option whose feature the host
@@ -4626,19 +3839,11 @@ mod tests {
                 held.push(socket);
             }
         });
-        let host =
-            HostClient::with_timeout(&url, None, std::time::Duration::from_millis(300)).unwrap();
+        let host = HostClient::with_timeout(&url, None, std::time::Duration::from_millis(300)).unwrap();
         let server = single_host_server(host, true, None);
-        let result = server
-            .call_admin_tool_impl(admin_tools::HOST_FEATURES, None, None)
-            .await
-            .unwrap();
+        let result = server.call_admin_tool_impl(admin_tools::HOST_FEATURES, None, None).await.unwrap();
         assert_eq!(result.is_error, Some(true));
-        assert!(
-            error_text(&result).contains("timed out"),
-            "{}",
-            error_text(&result)
-        );
+        assert!(error_text(&result).contains("timed out"), "{}", error_text(&result));
         hold.abort();
     }
 
@@ -4653,8 +3858,7 @@ mod tests {
                 held.push(socket);
             }
         });
-        let host =
-            HostClient::with_timeout(&url, None, std::time::Duration::from_millis(300)).unwrap();
+        let host = HostClient::with_timeout(&url, None, std::time::Duration::from_millis(300)).unwrap();
         let server = single_host_server(host, true, None);
         let route = serde_json::json!({"route": "demo:shout"});
         let route = route.as_object().cloned();
@@ -4678,15 +3882,10 @@ mod tests {
                 held.push(socket);
             }
         });
-        let host =
-            HostClient::with_timeout(&url, None, std::time::Duration::from_millis(300)).unwrap();
+        let host = HostClient::with_timeout(&url, None, std::time::Duration::from_millis(300)).unwrap();
         let server = single_host_server(host, true, None);
         let err = server.refresh_catalog(None).await.unwrap_err();
-        assert!(
-            err.message.contains("RESTACT_MCP_REQUEST_TIMEOUT_SECS"),
-            "{}",
-            err.message
-        );
+        assert!(err.message.contains("RESTACT_MCP_REQUEST_TIMEOUT_SECS"), "{}", err.message);
         hold.abort();
     }
 
@@ -4701,18 +3900,10 @@ mod tests {
                 held.push(socket);
             }
         });
-        let host =
-            HostClient::with_timeout(&url, None, std::time::Duration::from_millis(300)).unwrap();
+        let host = HostClient::with_timeout(&url, None, std::time::Duration::from_millis(300)).unwrap();
         let server = single_host_server(host, true, None);
-        let err = server
-            .read_resource_impl(&format!("{url}/v1/docs/a"), None)
-            .await
-            .unwrap_err();
-        assert!(
-            err.message.contains("RESTACT_MCP_REQUEST_TIMEOUT_SECS"),
-            "{}",
-            err.message
-        );
+        let err = server.read_resource_impl(&format!("{url}/v1/docs/a"), None).await.unwrap_err();
+        assert!(err.message.contains("RESTACT_MCP_REQUEST_TIMEOUT_SECS"), "{}", err.message);
         hold.abort();
     }
 
@@ -4722,10 +3913,7 @@ mod tests {
     async fn deploy_host() -> restact::testing::MockHost {
         restact::testing::mock_router(|req| {
             if req.method == "GET" && req.path.starts_with("/.well-known") {
-                restact::testing::json_reply(
-                    200,
-                    &serde_json::json!({"service": {"features": []}, "verbs": []}),
-                )
+                restact::testing::json_reply(200, &serde_json::json!({"service": {"features": []}, "verbs": []}))
             } else if req.method == "POST" && req.path.starts_with("/v1/modules") {
                 restact::testing::json_reply(201, &serde_json::json!({}))
             } else {
@@ -4735,14 +3923,9 @@ mod tests {
         .await
     }
 
-    fn deploy_query(
-        host: &restact::testing::MockHost,
-    ) -> std::collections::BTreeMap<String, String> {
-        let posts: Vec<_> = host
-            .requests()
-            .into_iter()
-            .filter(|r| r.method == "POST" && r.path.starts_with("/v1/modules"))
-            .collect();
+    fn deploy_query(host: &restact::testing::MockHost) -> std::collections::BTreeMap<String, String> {
+        let posts: Vec<_> =
+            host.requests().into_iter().filter(|r| r.method == "POST" && r.path.starts_with("/v1/modules")).collect();
         assert_eq!(posts.len(), 1, "exactly one module POST");
         reqwest::Url::parse(&format!("http://h{}", posts[0].path))
             .unwrap()
@@ -4777,18 +3960,11 @@ mod tests {
             .unwrap_err();
             assert_eq!(err.code, ErrorCode::INVALID_PARAMS, "{key}={value}");
             assert!(err.message.contains(key), "{key}: {}", err.message);
-            assert!(
-                err.message.contains("RESTACT_MCP_ALLOW_VERB_ADMIN"),
-                "{key}: {}",
-                err.message
-            );
+            assert!(err.message.contains("RESTACT_MCP_ALLOW_VERB_ADMIN"), "{key}: {}", err.message);
             assert!(
                 mock.requests().is_empty(),
                 "{key}={value}: a refused call must send nothing, sent {:?}",
-                mock.requests()
-                    .iter()
-                    .map(|r| r.path.clone())
-                    .collect::<Vec<_>>()
+                mock.requests().iter().map(|r| r.path.clone()).collect::<Vec<_>>()
             );
         }
     }
@@ -4803,26 +3979,17 @@ mod tests {
         args.insert("runs_as".into(), serde_json::json!("owner"));
         args.insert("invoker".into(), serde_json::json!(true));
         args.insert("exec".into(), serde_json::json!("owner"));
-        let (result, changed) = restact::testing::bounded(server.call_builtin_tool_impl(
-            tools::DEPLOY_VERB_TOOL_NAME,
-            Some(args),
-            None,
-        ))
-        .await
-        .unwrap();
+        let (result, changed) =
+            restact::testing::bounded(server.call_builtin_tool_impl(tools::DEPLOY_VERB_TOOL_NAME, Some(args), None))
+                .await
+                .unwrap();
         assert_ne!(result.is_error, Some(true), "{}", error_text(&result));
         assert!(changed);
         let q = deploy_query(&mock);
         assert_eq!(q.get("runs_as").map(String::as_str), Some("owner"), "{q:?}");
         assert_eq!(q.get("invoker").map(String::as_str), Some("1"), "{q:?}");
         assert_eq!(q.get("exec").map(String::as_str), Some("owner"), "{q:?}");
-        assert_eq!(
-            result
-                .structured_content
-                .as_ref()
-                .map(|s| s["created"].clone()),
-            Some(serde_json::json!(true))
-        );
+        assert_eq!(result.structured_content.as_ref().map(|s| s["created"].clone()), Some(serde_json::json!(true)));
     }
 
     /// The non-admin options are never gated: fuel/mem_mb/wall_ms/description and the four
@@ -4844,13 +4011,10 @@ mod tests {
         ] {
             args.insert(k.to_string(), v);
         }
-        let (result, _) = restact::testing::bounded(server.call_builtin_tool_impl(
-            tools::DEPLOY_VERB_TOOL_NAME,
-            Some(args),
-            None,
-        ))
-        .await
-        .unwrap();
+        let (result, _) =
+            restact::testing::bounded(server.call_builtin_tool_impl(tools::DEPLOY_VERB_TOOL_NAME, Some(args), None))
+                .await
+                .unwrap();
         assert_ne!(result.is_error, Some(true), "{}", error_text(&result));
         let q = deploy_query(&mock);
         for (k, v) in [
@@ -4877,17 +4041,11 @@ mod tests {
         args.insert("runs_as".into(), serde_json::json!("owner"));
         // Structural D12: only an ACTION is granted `llm`.
         args.insert("kind".into(), serde_json::json!("action"));
-        args.insert(
-            "source".into(),
-            serde_json::json!("function invoke(i){ return llm.complete({}); }"),
-        );
-        let (result, changed) = restact::testing::bounded(server.call_builtin_tool_impl(
-            tools::DEPLOY_VERB_TOOL_NAME,
-            Some(args),
-            None,
-        ))
-        .await
-        .unwrap();
+        args.insert("source".into(), serde_json::json!("function invoke(i){ return llm.complete({}); }"));
+        let (result, changed) =
+            restact::testing::bounded(server.call_builtin_tool_impl(tools::DEPLOY_VERB_TOOL_NAME, Some(args), None))
+                .await
+                .unwrap();
         assert!(changed);
         assert_ne!(result.is_error, Some(true), "{}", error_text(&result));
         let warnings = result
@@ -4898,11 +4056,7 @@ mod tests {
             .cloned()
             .unwrap_or_default();
         assert_eq!(warnings.len(), 1, "{:?}", result.structured_content);
-        assert!(
-            error_text(&result).to_lowercase().contains("spend"),
-            "{}",
-            error_text(&result)
-        );
+        assert!(error_text(&result).to_lowercase().contains("spend"), "{}", error_text(&result));
     }
 
     #[tokio::test]
@@ -5072,7 +4226,6 @@ mod tests {
         deploy_verb_ungated_options_reach_the_host_with_every_flag_closed().await;
         deploy_verb_echoes_the_d12_warning_through_the_bridge().await;
     }
-
 }
 
 // --- M9 task 3: verb admin tools, get_policy, facet refusal, route addressing ------------
@@ -5157,10 +4310,7 @@ mod m9_verb_admin_tests {
     /// `%3A`/`%7B`/`%7D` are how a correct URL builder may spell `:`/`{`/`}`; the route the
     /// host keys on is the decoded one. NOT `%2F`: a literal `%2F` must never become `/`.
     fn unescape_route_chars(path: &str) -> String {
-        path.replace("%3A", ":")
-            .replace("%3a", ":")
-            .replace("%7B", "{")
-            .replace("%7D", "}")
+        path.replace("%3A", ":").replace("%3a", ":").replace("%7B", "{").replace("%7D", "}")
     }
 
     /// The facet suffix of a verb-plane path, if any: `("demo:shout", "policy")`.
@@ -5183,15 +4333,9 @@ mod m9_verb_admin_tests {
             let path = unescape_route_chars(parts.next().unwrap_or(""));
             let query = parts.next().unwrap_or("").to_string();
             if req.method == "GET" && path == DISCOVERY {
-                let verbs: Vec<Value> = w
-                    .verbs
-                    .iter()
-                    .map(|(r, v)| json!({"route": r, "verb": v.descriptor}))
-                    .collect();
-                return json_reply(
-                    200,
-                    &json!({"service": {"features": w.features}, "verbs": verbs}),
-                );
+                let verbs: Vec<Value> =
+                    w.verbs.iter().map(|(r, v)| json!({"route": r, "verb": v.descriptor})).collect();
+                return json_reply(200, &json!({"service": {"features": w.features}, "verbs": verbs}));
             }
             let Some(rest) = path.strip_prefix("/v1/") else {
                 return problem_reply(404, "outside /v1");
@@ -5206,14 +4350,10 @@ mod m9_verb_admin_tests {
                 };
                 let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
                 return match (req.method.as_str(), facet) {
-                    ("GET", "meta") => {
-                        json_reply(200, &json!({"route": route, "verb": rec.descriptor}))
+                    ("GET", "meta") => json_reply(200, &json!({"route": route, "verb": rec.descriptor})),
+                    ("GET", "code") => {
+                        (200, "content-type: text/javascript\r\n".to_string(), rec.source.clone().into_bytes())
                     }
-                    ("GET", "code") => (
-                        200,
-                        "content-type: text/javascript\r\n".to_string(),
-                        rec.source.clone().into_bytes(),
-                    ),
                     ("GET", "history") => json_reply(
                         200,
                         &json!({"route": route, "kind": "function", "sha256": rec.sha,
@@ -5221,11 +4361,7 @@ mod m9_verb_admin_tests {
                     ),
                     ("POST", "rollback") => {
                         let want = body.get("sha256").and_then(Value::as_str).unwrap_or("");
-                        let Some(i) = rec
-                            .history
-                            .iter()
-                            .position(|e| e["sha256"].as_str() == Some(want))
-                        else {
+                        let Some(i) = rec.history.iter().position(|e| e["sha256"].as_str() == Some(want)) else {
                             return problem_reply(409, "no such history entry");
                         };
                         let target = rec.history.remove(i);
@@ -5249,9 +4385,8 @@ mod m9_verb_admin_tests {
                                 rec.policy[key] = v.clone();
                             }
                         }
-                        let header = policy_put_warning
-                            .map(|v| format!("restact-warning: {v}\r\n"))
-                            .unwrap_or_default();
+                        let header =
+                            policy_put_warning.map(|v| format!("restact-warning: {v}\r\n")).unwrap_or_default();
                         (204, header, Vec::new())
                     }
                     ("PUT", "props") => {
@@ -5289,10 +4424,9 @@ mod m9_verb_admin_tests {
         mock_router(move |req| {
             let path = req.path.split('?').next().unwrap_or("");
             match (req.method.as_str(), path) {
-                ("GET", p) if p == DISCOVERY => json_reply(
-                    200,
-                    &json!({"service": {"features": ALL_FEATURES}, "verbs": listed}),
-                ),
+                ("GET", p) if p == DISCOVERY => {
+                    json_reply(200, &json!({"service": {"features": ALL_FEATURES}, "verbs": listed}))
+                }
                 ("PUT" | "DELETE", _) => (204, String::new(), Vec::new()),
                 ("POST", "/v1/modules") => json_reply(201, &json!({})),
                 _ => json_reply(200, &json!({})),
@@ -5325,12 +4459,7 @@ mod m9_verb_admin_tests {
     }
 
     fn text(result: &CallToolResult) -> String {
-        result
-            .content
-            .iter()
-            .filter_map(|c| c.as_text().map(|t| t.text.clone()))
-            .collect::<Vec<_>>()
-            .join(" ")
+        result.content.iter().filter_map(|c| c.as_text().map(|t| t.text.clone())).collect::<Vec<_>>().join(" ")
     }
 
     fn sc(result: &CallToolResult) -> Value {
@@ -5338,10 +4467,7 @@ mod m9_verb_admin_tests {
     }
 
     fn sent(host: &MockHost) -> Vec<String> {
-        host.requests()
-            .iter()
-            .map(|r| format!("{} {}", r.method, r.path))
-            .collect()
+        host.requests().iter().map(|r| format!("{} {}", r.method, r.path)).collect()
     }
 
     /// Every request except the discovery fetch and the unauthenticated `OPTIONS` probe
@@ -5353,15 +4479,10 @@ mod m9_verb_admin_tests {
             .collect()
     }
 
-    fn request_to(
-        host: &MockHost,
-        method: &str,
-        path: &str,
-    ) -> Option<restact::testing::CapturedRequest> {
-        host.requests().into_iter().find(|r| {
-            r.method == method
-                && unescape_route_chars(r.path.split('?').next().unwrap_or("")) == path
-        })
+    fn request_to(host: &MockHost, method: &str, path: &str) -> Option<restact::testing::CapturedRequest> {
+        host.requests()
+            .into_iter()
+            .find(|r| r.method == method && unescape_route_chars(r.path.split('?').next().unwrap_or("")) == path)
     }
 
     fn refused(result: &Result<CallToolResult, McpError>) -> bool {
@@ -5396,10 +4517,7 @@ mod m9_verb_admin_tests {
     fn addresses_literally(req: &restact::testing::CapturedRequest, route: &str) -> bool {
         let path = pct_decode(req.path.split('?').next().unwrap_or(""));
         let base = format!("/v1/{route}");
-        path == base
-            || path
-                .strip_prefix(&base)
-                .is_some_and(|rest| split_facet(&format!("x{rest}")).is_some())
+        path == base || path.strip_prefix(&base).is_some_and(|rest| split_facet(&format!("x{rest}")).is_some())
     }
 
     // =====================================================================================
@@ -5420,15 +4538,8 @@ mod m9_verb_admin_tests {
         let body = sc(&result);
         assert_eq!(body["verb"]["name"], json!("shout"), "{body}");
         assert_eq!(body["route"], json!(ROUTE), "{body}");
-        assert!(
-            body.get("source").is_none(),
-            "no source unless asked: {body}"
-        );
-        assert!(
-            request_to(&host, "GET", "/v1/demo:shout/meta").is_some(),
-            "{:?}",
-            sent(&host)
-        );
+        assert!(body.get("source").is_none(), "no source unless asked: {body}");
+        assert!(request_to(&host, "GET", "/v1/demo:shout/meta").is_some(), "{:?}", sent(&host));
         assert!(
             request_to(&host, "GET", "/v1/demo:shout/code").is_none(),
             "code must not be fetched without source:true: {:?}",
@@ -5436,10 +4547,7 @@ mod m9_verb_admin_tests {
         );
         // compact output (D22): ONE text block, the minified structured body
         assert_eq!(result.content.len(), 1);
-        assert_eq!(
-            serde_json::from_str::<Value>(&text(&result)).ok(),
-            Some(body)
-        );
+        assert_eq!(serde_json::from_str::<Value>(&text(&result)).ok(), Some(body));
     }
 
     /// `get_verb` also returns the policy (owner plus the
@@ -5460,11 +4568,7 @@ mod m9_verb_admin_tests {
         let want = world.lock().unwrap().verbs[ROUTE].policy.clone();
         assert_eq!(body["policy"], want, "owner, read, execute, write: {body}");
         assert_eq!(body["verb"]["name"], json!("shout"));
-        assert!(
-            request_to(&host, "GET", "/v1/demo:shout/policy").is_some(),
-            "{:?}",
-            sent(&host)
-        );
+        assert!(request_to(&host, "GET", "/v1/demo:shout/policy").is_some(), "{:?}", sent(&host));
         assert_eq!(result.content.len(), 1, "still one compact text block");
     }
 
@@ -5485,24 +4589,14 @@ mod m9_verb_admin_tests {
             .unwrap();
             assert_ne!(result.is_error, Some(true), "{status}: {}", text(&result));
             let body = sc(&result);
-            assert_eq!(
-                body["verb"]["name"],
-                json!("shout"),
-                "{status}: meta kept: {body}"
-            );
-            assert!(
-                body.get("policy").is_none_or(|p| p.is_null()),
-                "{status}: no policy to show: {body}"
-            );
+            assert_eq!(body["verb"]["name"], json!("shout"), "{status}: meta kept: {body}");
+            assert!(body.get("policy").is_none_or(|p| p.is_null()), "{status}: no policy to show: {body}");
             assert!(
                 text(&result).to_lowercase().contains("not readable"),
                 "{status}: must state the policy was not readable: {}",
                 text(&result)
             );
-            assert!(
-                body.get("source").is_some(),
-                "{status}: source still returned"
-            );
+            assert!(body.get("source").is_some(), "{status}: source still returned");
         }
     }
 
@@ -5548,16 +4642,8 @@ mod m9_verb_admin_tests {
         .unwrap();
         assert_ne!(result.is_error, Some(true), "{}", text(&result));
         let body = sc(&result);
-        assert_eq!(
-            body["source"],
-            json!("function invoke(i){ return {v:2}; }"),
-            "{body}"
-        );
-        assert_eq!(
-            body["verb"]["name"],
-            json!("shout"),
-            "the descriptor is still there"
-        );
+        assert_eq!(body["source"], json!("function invoke(i){ return {v:2}; }"), "{body}");
+        assert_eq!(body["verb"]["name"], json!("shout"), "the descriptor is still there");
     }
 
     /// A source that is itself valid JSON must come back as the TEXT it is, never as the
@@ -5624,10 +4710,7 @@ mod m9_verb_admin_tests {
         .await
         .unwrap();
         assert_ne!(result.is_error, Some(true), "the bound is inclusive");
-        assert_eq!(
-            sc(&result)["source"].as_str().map(str::len),
-            Some(exact.len())
-        );
+        assert_eq!(sc(&result)["source"].as_str().map(str::len), Some(exact.len()));
     }
 
     /// The bound counts BYTES, not characters: 100k three-byte characters is 300k bytes.
@@ -5664,25 +4747,13 @@ mod m9_verb_admin_tests {
         .unwrap();
         assert_ne!(result.is_error, Some(true), "{}", text(&result));
         let body = sc(&result);
-        assert_eq!(
-            body["sha256"],
-            json!("sha-v2"),
-            "the current hash rides along: {body}"
-        );
+        assert_eq!(body["sha256"], json!("sha-v2"), "the current hash rides along: {body}");
         let shas: Vec<&str> = body["history"]
             .as_array()
             .map(|a| a.iter().filter_map(|e| e["sha256"].as_str()).collect())
             .unwrap_or_default();
-        assert_eq!(
-            shas,
-            vec!["sha-v1", "sha-v0"],
-            "newest first, unreordered: {body}"
-        );
-        assert_eq!(
-            body["history"][0]["sourceSha256"],
-            json!("src-v1"),
-            "rollback needs the triple"
-        );
+        assert_eq!(shas, vec!["sha-v1", "sha-v0"], "newest first, unreordered: {body}");
+        assert_eq!(body["history"][0]["sourceSha256"], json!("src-v1"), "rollback needs the triple");
         assert_eq!(result.content.len(), 1, "compact: one text block");
     }
 
@@ -5695,32 +4766,20 @@ mod m9_verb_admin_tests {
         let srv = server(&host.url, true, false);
         let result = bounded(srv.call_admin_tool_impl(
             admin_tools::ROLLBACK_VERB,
-            args(
-                json!({"object": "demo", "verb": "shout", "sha256": "sha-v1",
-                        "sourceSha256": "src-v1", "sourceMediaType": "text/javascript"}),
-            ),
+            args(json!({"object": "demo", "verb": "shout", "sha256": "sha-v1",
+                        "sourceSha256": "src-v1", "sourceMediaType": "text/javascript"})),
             None,
         ))
         .await
         .unwrap();
         assert_ne!(result.is_error, Some(true), "{}", text(&result));
-        assert!(
-            text(&result).contains(ROUTE),
-            "names the route: {}",
-            text(&result)
-        );
+        assert!(text(&result).contains(ROUTE), "names the route: {}", text(&result));
         let post = request_to(&host, "POST", "/v1/demo:shout/rollback")
             .unwrap_or_else(|| panic!("no rollback POST: {:?}", sent(&host)));
         let body: Value = serde_json::from_slice(&post.body).unwrap_or(Value::Null);
-        assert_eq!(
-            body,
-            json!({"sha256": "sha-v1", "sourceSha256": "src-v1", "sourceMediaType": "text/javascript"})
-        );
+        assert_eq!(body, json!({"sha256": "sha-v1", "sourceSha256": "src-v1", "sourceMediaType": "text/javascript"}));
         let w = world.lock().unwrap();
-        assert_eq!(
-            w.verbs[ROUTE].sha, "sha-v1",
-            "the host now serves the prior hash"
-        );
+        assert_eq!(w.verbs[ROUTE].sha, "sha-v1", "the host now serves the prior hash");
     }
 
     /// Only what the caller named is sent: an absent optional is OMITTED, never `null`.
@@ -5751,16 +4810,8 @@ mod m9_verb_admin_tests {
         .await
         .unwrap();
         assert_eq!(result.is_error, Some(true));
-        assert_eq!(
-            sc(&result)["status"],
-            json!(409),
-            "the host's problem rides through"
-        );
-        assert_eq!(
-            world.lock().unwrap().verbs[ROUTE].sha,
-            "sha-v2",
-            "nothing changed"
-        );
+        assert_eq!(sc(&result)["status"], json!(409), "the host's problem rides through");
+        assert_eq!(world.lock().unwrap().verbs[ROUTE].sha, "sha-v2", "nothing changed");
     }
 
     async fn rollback_verb_requires_sha256() {
@@ -5807,10 +4858,7 @@ mod m9_verb_admin_tests {
         let after = world.lock().unwrap().verbs[ROUTE].policy.clone();
         assert_eq!(after["execute"], json!(["owner"]));
         assert_eq!(after["read"], before["read"], "read unchanged");
-        assert_eq!(
-            after["write"], before["write"],
-            "write unchanged, grants included"
-        );
+        assert_eq!(after["write"], before["write"], "write unchanged, grants included");
     }
 
     async fn set_policy_with_warning(warning: Option<&str>) -> CallToolResult {
@@ -5831,13 +4879,10 @@ mod m9_verb_admin_tests {
         let plain = set_policy_with_warning(None).await;
         assert!(sc(&plain).get("warnings").is_none(), "{:?}", sc(&plain));
 
-        let warned =
-            set_policy_with_warning(Some("accessor-read-boundary;verb=list;target=object")).await;
+        let warned = set_policy_with_warning(Some("accessor-read-boundary;verb=list;target=object")).await;
         assert_ne!(warned.is_error, Some(true), "{}", text(&warned));
         assert!(
-            sc(&warned)["warnings"]
-                .as_array()
-                .is_some_and(|w| w.iter().any(|x| x == "accessor-read-boundary")),
+            sc(&warned)["warnings"].as_array().is_some_and(|w| w.iter().any(|x| x == "accessor-read-boundary")),
             "{:?}",
             sc(&warned)
         );
@@ -5929,13 +4974,9 @@ mod m9_verb_admin_tests {
     async fn get_policy_reads_the_meta_policy_facet() {
         let (host, _) = admin_host(AdminWorld::new()).await;
         let srv = server(&host.url, true, false);
-        let result = bounded(srv.call_admin_tool_impl(
-            admin_tools::GET_POLICY,
-            args(json!({"path": "ws/a/b"})),
-            None,
-        ))
-        .await
-        .unwrap();
+        let result = bounded(srv.call_admin_tool_impl(admin_tools::GET_POLICY, args(json!({"path": "ws/a/b"})), None))
+            .await
+            .unwrap();
         assert_ne!(result.is_error, Some(true), "{}", text(&result));
         assert_eq!(sc(&result)["owner"], json!("sub:wiz"), "{}", text(&result));
         let req = host
@@ -5944,11 +4985,7 @@ mod m9_verb_admin_tests {
             .find(|r| r.method == "GET" && r.path.starts_with("/v1/ws/a/b?"))
             .unwrap_or_else(|| panic!("no policy GET: {:?}", sent(&host)));
         assert!(req.path.contains("meta=policy"), "{}", req.path);
-        assert!(
-            !req.path.contains("raw"),
-            "raw only when asked: {}",
-            req.path
-        );
+        assert!(!req.path.contains("raw"), "raw only when asked: {}", req.path);
     }
 
     async fn get_policy_raw_true_adds_raw_1_and_false_adds_nothing() {
@@ -5968,11 +5005,7 @@ mod m9_verb_admin_tests {
                 .into_iter()
                 .find(|r| r.path.starts_with("/v1/ws/a/b?"))
                 .unwrap_or_else(|| panic!("raw={raw}: {:?}", sent(&host)));
-            let pairs: Vec<&str> = req
-                .path
-                .split_once('?')
-                .map(|(_, q)| q.split('&').collect())
-                .unwrap_or_default();
+            let pairs: Vec<&str> = req.path.split_once('?').map(|(_, q)| q.split('&').collect()).unwrap_or_default();
             assert!(pairs.contains(&"meta=policy"), "{pairs:?}");
             assert_eq!(pairs.contains(&"raw=1"), want, "raw={raw}: {pairs:?}");
         }
@@ -5983,24 +5016,12 @@ mod m9_verb_admin_tests {
         world.features = vec!["conditional-requests"];
         let (host, _) = admin_host(world).await;
         let srv = server(&host.url, true, false);
-        let result = bounded(srv.call_admin_tool_impl(
-            admin_tools::GET_POLICY,
-            args(json!({"path": "ws/a/b"})),
-            None,
-        ))
-        .await
-        .unwrap();
+        let result = bounded(srv.call_admin_tool_impl(admin_tools::GET_POLICY, args(json!({"path": "ws/a/b"})), None))
+            .await
+            .unwrap();
         assert_eq!(result.is_error, Some(true), "{}", text(&result));
-        assert!(
-            text(&result).contains("object-policy-read"),
-            "{}",
-            text(&result)
-        );
-        assert!(
-            non_discovery(&host).is_empty(),
-            "nothing but discovery: {:?}",
-            sent(&host)
-        );
+        assert!(text(&result).contains("object-policy-read"), "{}", text(&result));
+        assert!(non_discovery(&host).is_empty(), "nothing but discovery: {:?}", sent(&host));
     }
 
     // =====================================================================================
@@ -6011,18 +5032,9 @@ mod m9_verb_admin_tests {
     /// names, and the tool reports it.
     async fn admin_tools_resolve_alias_spellings_to_the_discovery_route() {
         let cases: [(&str, Value); 4] = [
-            (
-                admin_tools::SET_VERB_POLICY,
-                json!({"verb": "shout", "policy": {"execute": ["owner"]}}),
-            ),
-            (
-                admin_tools::ROLLBACK_VERB,
-                json!({"verb": "shout", "sha256": "sha-v1"}),
-            ),
-            (
-                admin_tools::SET_VERB_PROPS,
-                json!({"verb": "shout", "dataProperties": []}),
-            ),
+            (admin_tools::SET_VERB_POLICY, json!({"verb": "shout", "policy": {"execute": ["owner"]}})),
+            (admin_tools::ROLLBACK_VERB, json!({"verb": "shout", "sha256": "sha-v1"})),
+            (admin_tools::SET_VERB_PROPS, json!({"verb": "shout", "dataProperties": []})),
             (admin_tools::GET_VERB, json!({"verb": "shout"})),
         ];
         for (tool, extra) in cases {
@@ -6031,15 +5043,8 @@ mod m9_verb_admin_tests {
                 let srv = server(&host.url, true, true);
                 let mut a = extra.clone();
                 a["object"] = json!(alias);
-                let result = bounded(srv.call_admin_tool_impl(tool, args(a), None))
-                    .await
-                    .unwrap();
-                assert_ne!(
-                    result.is_error,
-                    Some(true),
-                    "{tool} {alias}: {}",
-                    text(&result)
-                );
+                let result = bounded(srv.call_admin_tool_impl(tool, args(a), None)).await.unwrap();
+                assert_ne!(result.is_error, Some(true), "{tool} {alias}: {}", text(&result));
                 let writes: Vec<String> = non_discovery(&host)
                     .iter()
                     .map(|r| format!("{} {}", r.method, unescape_route_chars(&r.path)))
@@ -6062,19 +5067,13 @@ mod m9_verb_admin_tests {
         let srv = server(&host.url, true, true);
         let result = bounded(srv.call_admin_tool_impl(
             admin_tools::SET_VERB_POLICY,
-            args(
-                json!({"object": "things/{wsid}", "verb": "inc", "policy": {"execute": ["owner"]}}),
-            ),
+            args(json!({"object": "things/{wsid}", "verb": "inc", "policy": {"execute": ["owner"]}})),
             None,
         ))
         .await
         .unwrap();
         assert_ne!(result.is_error, Some(true), "{}", text(&result));
-        assert!(
-            request_to(&host, "PUT", "/v1/things/{id}:inc/policy").is_some(),
-            "{:?}",
-            sent(&host)
-        );
+        assert!(request_to(&host, "PUT", "/v1/things/{id}:inc/policy").is_some(), "{:?}", sent(&host));
     }
 
     /// A route discovery does not list is an error, and nothing but the discovery fetch is
@@ -6084,21 +5083,14 @@ mod m9_verb_admin_tests {
             (admin_tools::GET_VERB, json!({})),
             (admin_tools::VERB_HISTORY, json!({})),
             (admin_tools::ROLLBACK_VERB, json!({"sha256": "sha-v1"})),
-            (
-                admin_tools::SET_VERB_POLICY,
-                json!({"policy": {"execute": ["owner"]}}),
-            ),
+            (admin_tools::SET_VERB_POLICY, json!({"policy": {"execute": ["owner"]}})),
             (admin_tools::SET_VERB_PROPS, json!({"dataProperties": []})),
             (admin_tools::GET_VERB, json!({"source": true})),
         ];
         for (tool, extra) in cases {
-            for (object, verb) in [
-                ("demo", "ghost"),
-                ("nope", "shout"),
-                ("demo", "Shout"),
-                ("DEMO", "shout"),
-                ("demo", "shout "),
-            ] {
+            for (object, verb) in
+                [("demo", "ghost"), ("nope", "shout"), ("demo", "Shout"), ("DEMO", "shout"), ("demo", "shout ")]
+            {
                 let (host, world) = admin_host(AdminWorld::new()).await;
                 let srv = server(&host.url, true, true);
                 let mut a = extra.clone();
@@ -6166,13 +5158,7 @@ mod m9_verb_admin_tests {
 
     /// A verb name carrying a facet or query ("shout/policy") must not be addressed.
     async fn admin_tools_refuse_a_verb_name_that_smuggles_a_facet() {
-        for verb in [
-            "shout/policy",
-            "shout/code",
-            "shout?meta=policy",
-            "shout#x",
-            "shout:policy",
-        ] {
+        for verb in ["shout/policy", "shout/code", "shout?meta=policy", "shout#x", "shout:policy"] {
             let (host, _) = admin_host(AdminWorld::new()).await;
             let srv = server(&host.url, true, true);
             let result = bounded(srv.call_admin_tool_impl(
@@ -6193,13 +5179,8 @@ mod m9_verb_admin_tests {
     /// Routes whose literal text a raw URL interpolation turns into another verb's address,
     /// but that a correct builder COULD still address by percent-encoding (a refusal is
     /// preferred: the host's canonical form has none of these characters). (object, verb)
-    const ENCODABLE_LITERAL_ROUTES: [(&str, &str); 5] = [
-        ("a%2Fb", "pol"),
-        ("a%2fb", "pol"),
-        ("a\\b", "pol"),
-        ("a?b", "pol"),
-        ("a#b", "pol"),
-    ];
+    const ENCODABLE_LITERAL_ROUTES: [(&str, &str); 5] =
+        [("a%2Fb", "pol"), ("a%2fb", "pol"), ("a\\b", "pol"), ("a?b", "pol"), ("a#b", "pol")];
 
     /// Routes NO encoding can address safely, so the builder must REFUSE them: the URL layer
     /// collapses dot segments even when percent-encoded (`%2e%2e`), and a verb name never
@@ -6229,23 +5210,11 @@ mod m9_verb_admin_tests {
         vec![
             (admin_tools::GET_VERB, base(json!({"source": true}))),
             (admin_tools::VERB_HISTORY, base(json!({}))),
-            (
-                admin_tools::ROLLBACK_VERB,
-                base(json!({"sha256": "sha-v1"})),
-            ),
-            (
-                admin_tools::SET_VERB_POLICY,
-                base(json!({"policy": {"execute": ["owner"]}})),
-            ),
-            (
-                admin_tools::SET_VERB_PROPS,
-                base(json!({"dataProperties": []})),
-            ),
+            (admin_tools::ROLLBACK_VERB, base(json!({"sha256": "sha-v1"}))),
+            (admin_tools::SET_VERB_POLICY, base(json!({"policy": {"execute": ["owner"]}}))),
+            (admin_tools::SET_VERB_PROPS, base(json!({"dataProperties": []}))),
             (tools::DELETE_VERB_TOOL_NAME, base(json!({}))),
-            (
-                tools::DEPLOY_VERB_TOOL_NAME,
-                base(json!({"kind": "function", "source": "return 1;"})),
-            ),
+            (tools::DEPLOY_VERB_TOOL_NAME, base(json!({"kind": "function", "source": "return 1;"}))),
         ]
     }
 
@@ -6255,9 +5224,7 @@ mod m9_verb_admin_tests {
         arguments: Value,
     ) -> Result<CallToolResult, McpError> {
         if tool == tools::DELETE_VERB_TOOL_NAME || tool == tools::DEPLOY_VERB_TOOL_NAME {
-            bounded(srv.call_builtin_tool_impl(tool, args(arguments), None))
-                .await
-                .map(|(r, _)| r)
+            bounded(srv.call_builtin_tool_impl(tool, args(arguments), None)).await.map(|(r, _)| r)
         } else {
             bounded(srv.call_admin_tool_impl(tool, args(arguments), None)).await
         }
@@ -6301,11 +5268,7 @@ mod m9_verb_admin_tests {
                 let host = permissive_host(&[&literal, "demo:pol"]).await;
                 let srv = server(&host.url, true, true);
                 let outcome = run_object_verb_tool(&srv, tool, arguments).await;
-                assert!(
-                    refused(&outcome),
-                    "{tool} {literal:?}: must be refused, got {:?}",
-                    outcome.as_ref().map(text)
-                );
+                assert!(refused(&outcome), "{tool} {literal:?}: must be refused, got {:?}", outcome.as_ref().map(text));
                 assert!(
                     non_discovery(&host).is_empty(),
                     "{tool} {literal:?}: a refused route sends nothing, sent {:?}",
@@ -6320,8 +5283,7 @@ mod m9_verb_admin_tests {
             let literal = format!("{object}:{verb}");
             let host = permissive_host(&[&literal, "demo:pol"]).await;
             let srv = server(&host.url, true, true);
-            let outcome =
-                bounded(srv.call_invoke_verb_impl(args(json!({"route": literal})), None)).await;
+            let outcome = bounded(srv.call_invoke_verb_impl(args(json!({"route": literal})), None)).await;
             for req in non_discovery(&host) {
                 assert!(
                     addresses_literally(&req, &literal),
@@ -6339,28 +5301,15 @@ mod m9_verb_admin_tests {
             let literal = format!("{object}:{verb}");
             let host = permissive_host(&[&literal, "demo:pol"]).await;
             let srv = server(&host.url, true, true);
-            let outcome =
-                bounded(srv.call_invoke_verb_impl(args(json!({"route": literal})), None)).await;
-            assert!(
-                refused(&outcome),
-                "invoke_verb {literal:?}: {:?}",
-                outcome.as_ref().map(text)
-            );
-            assert!(
-                non_discovery(&host).is_empty(),
-                "invoke_verb {literal:?}: sent {:?}",
-                sent(&host)
-            );
+            let outcome = bounded(srv.call_invoke_verb_impl(args(json!({"route": literal})), None)).await;
+            assert!(refused(&outcome), "invoke_verb {literal:?}: {:?}", outcome.as_ref().map(text));
+            assert!(non_discovery(&host).is_empty(), "invoke_verb {literal:?}: sent {:?}", sent(&host));
         }
     }
 
     /// Ordinary routes must keep working: a dot INSIDE a segment, a hyphen, an underscore.
     async fn the_url_builder_does_not_over_refuse_ordinary_routes() {
-        for (object, verb) in [
-            ("ws/a.b", "rowCreate"),
-            ("my-app/x_y", "doIt"),
-            ("a/b/c", "v1"),
-        ] {
+        for (object, verb) in [("ws/a.b", "rowCreate"), ("my-app/x_y", "doIt"), ("a/b/c", "v1")] {
             let literal = format!("{object}:{verb}");
             let host = permissive_host(&[&literal]).await;
             let srv = server(&host.url, true, true);
@@ -6373,9 +5322,7 @@ mod m9_verb_admin_tests {
             .unwrap();
             assert_ne!(result.is_error, Some(true), "{literal}: {}", text(&result));
             assert!(
-                non_discovery(&host)
-                    .iter()
-                    .all(|r| addresses_literally(r, &literal)),
+                non_discovery(&host).iter().all(|r| addresses_literally(r, &literal)),
                 "{literal}: {:?}",
                 sent(&host)
             );
@@ -6409,9 +5356,7 @@ mod m9_verb_admin_tests {
         ] {
             let (host, world) = admin_host(AdminWorld::new()).await;
             let srv = server(&host.url, false, false);
-            let err = bounded(srv.call_admin_tool_impl(tool, valid_args(tool), None))
-                .await
-                .unwrap_err();
+            let err = bounded(srv.call_admin_tool_impl(tool, valid_args(tool), None)).await.unwrap_err();
             assert_eq!(err.code, ErrorCode::INVALID_PARAMS, "{tool}");
             assert!(err.message.contains(flag), "{tool}: {}", err.message);
             assert!(host.requests().is_empty(), "{tool}: {:?}", sent(&host));
@@ -6424,45 +5369,27 @@ mod m9_verb_admin_tests {
         // deploy on, verb-admin off: rollback works, the two admin tools do not
         let (host, _) = admin_host(AdminWorld::new()).await;
         let srv = server(&host.url, true, false);
-        let ok = bounded(srv.call_admin_tool_impl(
-            admin_tools::ROLLBACK_VERB,
-            valid_args(admin_tools::ROLLBACK_VERB),
-            None,
-        ))
-        .await
-        .unwrap();
+        let ok =
+            bounded(srv.call_admin_tool_impl(admin_tools::ROLLBACK_VERB, valid_args(admin_tools::ROLLBACK_VERB), None))
+                .await
+                .unwrap();
         assert_ne!(ok.is_error, Some(true), "{}", text(&ok));
         for tool in [admin_tools::SET_VERB_POLICY, admin_tools::SET_VERB_PROPS] {
-            let err = bounded(srv.call_admin_tool_impl(tool, valid_args(tool), None))
-                .await
-                .unwrap_err();
-            assert!(
-                err.message.contains("RESTACT_MCP_ALLOW_VERB_ADMIN"),
-                "{tool}: {}",
-                err.message
-            );
+            let err = bounded(srv.call_admin_tool_impl(tool, valid_args(tool), None)).await.unwrap_err();
+            assert!(err.message.contains("RESTACT_MCP_ALLOW_VERB_ADMIN"), "{tool}: {}", err.message);
         }
         // deploy off, verb-admin on: the admin tools work, rollback does not
         let (host, _) = admin_host(AdminWorld::new()).await;
         let srv = server(&host.url, false, true);
         for tool in [admin_tools::SET_VERB_POLICY, admin_tools::SET_VERB_PROPS] {
-            let ok = bounded(srv.call_admin_tool_impl(tool, valid_args(tool), None))
-                .await
-                .unwrap();
+            let ok = bounded(srv.call_admin_tool_impl(tool, valid_args(tool), None)).await.unwrap();
             assert_ne!(ok.is_error, Some(true), "{tool}: {}", text(&ok));
         }
-        let err = bounded(srv.call_admin_tool_impl(
-            admin_tools::ROLLBACK_VERB,
-            valid_args(admin_tools::ROLLBACK_VERB),
-            None,
-        ))
-        .await
-        .unwrap_err();
-        assert!(
-            err.message.contains("RESTACT_MCP_ALLOW_DEPLOY"),
-            "{}",
-            err.message
-        );
+        let err =
+            bounded(srv.call_admin_tool_impl(admin_tools::ROLLBACK_VERB, valid_args(admin_tools::ROLLBACK_VERB), None))
+                .await
+                .unwrap_err();
+        assert!(err.message.contains("RESTACT_MCP_ALLOW_DEPLOY"), "{}", err.message);
         assert!(
             request_to(&host, "POST", "/v1/demo:shout/rollback").is_none(),
             "the refused rollback sent nothing: {:?}",
@@ -6474,20 +5401,14 @@ mod m9_verb_admin_tests {
         for tool in [admin_tools::GET_VERB, admin_tools::VERB_HISTORY] {
             let (host, _) = admin_host(AdminWorld::new()).await;
             let srv = server(&host.url, false, false);
-            let result = bounded(srv.call_admin_tool_impl(tool, valid_args(tool), None))
-                .await
-                .unwrap();
+            let result = bounded(srv.call_admin_tool_impl(tool, valid_args(tool), None)).await.unwrap();
             assert_ne!(result.is_error, Some(true), "{tool}: {}", text(&result));
         }
         let (host, _) = admin_host(AdminWorld::new()).await;
         let srv = server(&host.url, false, false);
-        let result = bounded(srv.call_admin_tool_impl(
-            admin_tools::GET_POLICY,
-            args(json!({"path": "ws/a"})),
-            None,
-        ))
-        .await
-        .unwrap();
+        let result = bounded(srv.call_admin_tool_impl(admin_tools::GET_POLICY, args(json!({"path": "ws/a"})), None))
+            .await
+            .unwrap();
         assert_ne!(result.is_error, Some(true), "{}", text(&result));
     }
 
@@ -6503,24 +5424,14 @@ mod m9_verb_admin_tests {
             let mut a = valid_args(tool).unwrap_or_default();
             a.insert("if_match".to_string(), json!("\"sha-v2\""));
             let result = if tool == tools::DELETE_VERB_TOOL_NAME {
-                bounded(srv.call_builtin_tool_impl(tool, Some(a), None))
-                    .await
-                    .map(|(r, _)| r)
+                bounded(srv.call_builtin_tool_impl(tool, Some(a), None)).await.map(|(r, _)| r)
             } else {
                 bounded(srv.call_admin_tool_impl(tool, Some(a), None)).await
             }
             .unwrap();
             assert_eq!(result.is_error, Some(true), "{tool}");
-            assert!(
-                text(&result).contains("does not enforce"),
-                "{tool}: {}",
-                text(&result)
-            );
-            assert!(
-                host.requests().is_empty(),
-                "{tool}: nothing may be sent: {:?}",
-                sent(&host)
-            );
+            assert!(text(&result).contains("does not enforce"), "{tool}: {}", text(&result));
+            assert!(host.requests().is_empty(), "{tool}: nothing may be sent: {:?}", sent(&host));
             assert!(world.lock().unwrap().verbs.contains_key(ROUTE));
         }
     }
@@ -6569,14 +5480,9 @@ mod m9_verb_admin_tests {
         FACET_TOOLS.iter().any(|t| message.contains(t))
     }
 
-    async fn get_put_delete_object_refuse_a_facet_path_naming_the_dedicated_tool_and_send_nothing()
-    {
+    async fn get_put_delete_object_refuse_a_facet_path_naming_the_dedicated_tool_and_send_nothing() {
         for path in FACET_PATHS {
-            for tool in [
-                tools::GET_OBJECT_TOOL_NAME,
-                tools::PUT_OBJECT_TOOL_NAME,
-                tools::DELETE_OBJECT_TOOL_NAME,
-            ] {
+            for tool in [tools::GET_OBJECT_TOOL_NAME, tools::PUT_OBJECT_TOOL_NAME, tools::DELETE_OBJECT_TOOL_NAME] {
                 let host = permissive_host(&[ROUTE]).await;
                 let srv = server(&host.url, true, true);
                 let a = if tool == tools::PUT_OBJECT_TOOL_NAME {
@@ -6596,11 +5502,7 @@ mod m9_verb_admin_tests {
                     }
                     Ok(r) => panic!("{tool} {path}: expected invalid_params, got {r:?}"),
                 }
-                assert!(
-                    host.requests().is_empty(),
-                    "{tool} {path}: sent {:?}",
-                    sent(&host)
-                );
+                assert!(host.requests().is_empty(), "{tool} {path}: sent {:?}", sent(&host));
             }
         }
     }
@@ -6616,11 +5518,7 @@ mod m9_verb_admin_tests {
             ))
             .await
             .unwrap_err();
-            assert!(
-                err.message.contains("get_policy"),
-                "{path}: {}",
-                err.message
-            );
+            assert!(err.message.contains("get_policy"), "{path}: {}", err.message);
         }
     }
 
@@ -6628,18 +5526,10 @@ mod m9_verb_admin_tests {
         for path in FACET_PATHS {
             let (host, _) = admin_host(AdminWorld::new()).await;
             let srv = server(&host.url, true, false);
-            let result = bounded(srv.call_admin_tool_impl(
-                admin_tools::GET_POLICY,
-                args(json!({"path": path})),
-                None,
-            ))
-            .await;
+            let result =
+                bounded(srv.call_admin_tool_impl(admin_tools::GET_POLICY, args(json!({"path": path})), None)).await;
             assert!(refused(&result), "get_policy {path}: {result:?}");
-            assert!(
-                non_discovery(&host).is_empty(),
-                "get_policy {path}: {:?}",
-                sent(&host)
-            );
+            assert!(non_discovery(&host).is_empty(), "get_policy {path}: {:?}", sent(&host));
         }
     }
 
@@ -6655,11 +5545,7 @@ mod m9_verb_admin_tests {
             .await
             .unwrap();
             assert_ne!(r.is_error, Some(true), "{path}: {}", text(&r));
-            assert!(
-                request_to(&host, "GET", &format!("/v1/{path}")).is_some(),
-                "{path}: {:?}",
-                sent(&host)
-            );
+            assert!(request_to(&host, "GET", &format!("/v1/{path}")).is_some(), "{path}: {:?}", sent(&host));
 
             let r = bounded(srv.call_builtin_data_tool_impl(
                 tools::PUT_OBJECT_TOOL_NAME,
@@ -6669,11 +5555,7 @@ mod m9_verb_admin_tests {
             .await
             .unwrap();
             assert_ne!(r.is_error, Some(true), "{path}: {}", text(&r));
-            assert!(
-                request_to(&host, "PUT", &format!("/v1/{path}")).is_some(),
-                "{path}: {:?}",
-                sent(&host)
-            );
+            assert!(request_to(&host, "PUT", &format!("/v1/{path}")).is_some(), "{path}: {:?}", sent(&host));
 
             let r = bounded(srv.call_builtin_data_tool_impl(
                 tools::DELETE_OBJECT_TOOL_NAME,
@@ -6683,11 +5565,7 @@ mod m9_verb_admin_tests {
             .await
             .unwrap();
             assert_ne!(r.is_error, Some(true), "{path}: {}", text(&r));
-            assert!(
-                request_to(&host, "DELETE", &format!("/v1/{path}")).is_some(),
-                "{path}: {:?}",
-                sent(&host)
-            );
+            assert!(request_to(&host, "DELETE", &format!("/v1/{path}")).is_some(), "{path}: {:?}", sent(&host));
         }
     }
 
@@ -6698,8 +5576,7 @@ mod m9_verb_admin_tests {
             let route = format!("demo:shout/{facet}");
             let host = permissive_host(&[ROUTE]).await;
             let srv = server(&host.url, true, true);
-            let result =
-                bounded(srv.call_invoke_verb_impl(args(json!({"route": route})), None)).await;
+            let result = bounded(srv.call_invoke_verb_impl(args(json!({"route": route})), None)).await;
             match result {
                 Err(e) => {
                     assert_eq!(e.code, ErrorCode::INVALID_PARAMS, "{route}");
@@ -6716,26 +5593,16 @@ mod m9_verb_admin_tests {
                 }
                 Ok(r) => panic!("{route}: expected invalid_params, got {r:?}"),
             }
-            assert!(
-                non_discovery(&host).is_empty(),
-                "{route}: {:?}",
-                sent(&host)
-            );
+            assert!(non_discovery(&host).is_empty(), "{route}: {:?}", sent(&host));
         }
     }
 
     async fn invoke_verb_still_invokes_a_plain_route() {
         let host = permissive_host(&[ROUTE]).await;
         let srv = server(&host.url, true, true);
-        let r = bounded(srv.call_invoke_verb_impl(args(json!({"route": ROUTE})), None))
-            .await
-            .unwrap();
+        let r = bounded(srv.call_invoke_verb_impl(args(json!({"route": ROUTE})), None)).await.unwrap();
         assert_ne!(r.is_error, Some(true), "{}", text(&r));
-        assert!(
-            request_to(&host, "GET", "/v1/demo:shout").is_some(),
-            "{:?}",
-            sent(&host)
-        );
+        assert!(request_to(&host, "GET", "/v1/demo:shout").is_some(), "{:?}", sent(&host));
     }
     // =====================================================================================
     // get_verb's policy fields and the other behaviours pinned below
@@ -6745,9 +5612,7 @@ mod m9_verb_admin_tests {
     /// applies: a route the builder cannot address safely is never created either (it would
     /// be an unaddressable verb, and for `..` segments a different verb's neighbour).
     async fn deploy_verb_create_of_a_literal_unsafe_route_is_refused_and_sends_nothing() {
-        let unsafe_routes = ENCODABLE_LITERAL_ROUTES
-            .iter()
-            .chain(MUST_REFUSE_ROUTES.iter());
+        let unsafe_routes = ENCODABLE_LITERAL_ROUTES.iter().chain(MUST_REFUSE_ROUTES.iter());
         for (object, verb) in unsafe_routes {
             let host = permissive_host(&[]).await;
             let srv = server(&host.url, true, true);
@@ -6757,15 +5622,9 @@ mod m9_verb_admin_tests {
                 json!({"object": object, "verb": verb, "kind": "function", "source": "return 1;"}),
             )
             .await;
+            assert!(refused(&outcome), "{object}:{verb}: {:?}", outcome.as_ref().map(text));
             assert!(
-                refused(&outcome),
-                "{object}:{verb}: {:?}",
-                outcome.as_ref().map(text)
-            );
-            assert!(
-                host.requests()
-                    .iter()
-                    .all(|r| r.method == "GET" && r.path == DISCOVERY),
+                host.requests().iter().all(|r| r.method == "GET" && r.path == DISCOVERY),
                 "{object}:{verb}: nothing may be created, sent {:?}",
                 sent(&host)
             );
@@ -6787,11 +5646,7 @@ mod m9_verb_admin_tests {
             ))
             .await;
             assert!(refused(&result), "prefix {prefix:?}: {result:?}");
-            assert!(
-                host.requests().is_empty(),
-                "prefix {prefix:?}: {:?}",
-                sent(&host)
-            );
+            assert!(host.requests().is_empty(), "prefix {prefix:?}: {:?}", sent(&host));
         }
         for ok in ["ws/a", "ws/", "library/book/1", "ws/a.b"] {
             let host = permissive_host(&[]).await;
@@ -6803,12 +5658,7 @@ mod m9_verb_admin_tests {
             ))
             .await
             .unwrap();
-            assert_ne!(
-                result.is_error,
-                Some(true),
-                "prefix {ok:?}: {}",
-                text(&result)
-            );
+            assert_ne!(result.is_error, Some(true), "prefix {ok:?}: {}", text(&result));
         }
     }
 
@@ -6821,10 +5671,7 @@ mod m9_verb_admin_tests {
                     json_reply(200, &json!({"service": {"features": features}, "verbs": []}))
                 }
                 ("GET", "/v1") => {
-                    let objects: Vec<Value> = paths
-                        .iter()
-                        .map(|p| json!({"path": p, "properties": 1}))
-                        .collect();
+                    let objects: Vec<Value> = paths.iter().map(|p| json!({"path": p, "properties": 1})).collect();
                     json_reply(200, &json!({"objects": objects}))
                 }
                 _ => json_reply(200, &json!({})),
@@ -6853,10 +5700,7 @@ mod m9_verb_admin_tests {
     }
 
     fn discovery_fetches(host: &MockHost) -> usize {
-        host.requests()
-            .iter()
-            .filter(|r| r.method == "GET" && r.path == DISCOVERY)
-            .count()
+        host.requests().iter().filter(|r| r.method == "GET" && r.path == DISCOVERY).count()
     }
 
     const LISTING_ADVERTISED: &[&str] = &["object-listing", "object-query", "object-listing-prefix"];
@@ -6932,13 +5776,9 @@ mod m9_verb_admin_tests {
     async fn list_objects_without_prefix_does_not_discover() {
         let host = listing_host(LISTING_ADVERTISED, &["ws/a", "zz/b"]).await;
         let srv = server(&host.url, true, true);
-        let result = bounded(srv.call_builtin_data_tool_impl(
-            tools::LIST_OBJECTS_TOOL_NAME,
-            args(json!({})),
-            None,
-        ))
-        .await
-        .unwrap();
+        let result = bounded(srv.call_builtin_data_tool_impl(tools::LIST_OBJECTS_TOOL_NAME, args(json!({})), None))
+            .await
+            .unwrap();
         assert_eq!(discovery_fetches(&host), 0, "{:?}", sent(&host));
         let req = list_request(&host);
         assert!(!req.path.contains("prefix="), "path was {}", req.path);
@@ -7018,9 +5858,7 @@ mod m9_verb_admin_tests {
                 Err(e) => e.message.to_string(),
             };
             assert!(
-                message.contains("read")
-                    && message.contains("execute")
-                    && message.contains("write"),
+                message.contains("read") && message.contains("execute") && message.contains("write"),
                 "{bad}: name the three keys: {message}"
             );
             assert!(non_discovery(&host).is_empty(), "{bad}: {:?}", sent(&host));
@@ -7038,10 +5876,7 @@ mod m9_verb_admin_tests {
             Ok(r) => text(r),
             Err(e) => e.message.to_string(),
         };
-        assert!(
-            message.contains("did you mean 'execute'"),
-            "exec hint: {message}"
-        );
+        assert!(message.contains("did you mean 'execute'"), "exec hint: {message}");
         // all three real keys together are fine
         let ok = bounded(srv.call_admin_tool_impl(
             admin_tools::SET_VERB_POLICY,
@@ -7058,11 +5893,7 @@ mod m9_verb_admin_tests {
     /// ending in a space reached the object without it. Refused on every object tool.
     async fn object_tools_refuse_a_path_with_leading_or_trailing_whitespace() {
         for path in ["ws/a ", " ws/a", "ws/a\t", "ws/a  "] {
-            for tool in [
-                tools::GET_OBJECT_TOOL_NAME,
-                tools::PUT_OBJECT_TOOL_NAME,
-                tools::DELETE_OBJECT_TOOL_NAME,
-            ] {
+            for tool in [tools::GET_OBJECT_TOOL_NAME, tools::PUT_OBJECT_TOOL_NAME, tools::DELETE_OBJECT_TOOL_NAME] {
                 let host = permissive_host(&[]).await;
                 let srv = server(&host.url, true, true);
                 let a = if tool == tools::PUT_OBJECT_TOOL_NAME {
@@ -7072,11 +5903,7 @@ mod m9_verb_admin_tests {
                 };
                 let result = bounded(srv.call_builtin_data_tool_impl(tool, args(a), None)).await;
                 assert!(refused(&result), "{tool} {path:?}: {result:?}");
-                assert!(
-                    host.requests().is_empty(),
-                    "{tool} {path:?}: {:?}",
-                    sent(&host)
-                );
+                assert!(host.requests().is_empty(), "{tool} {path:?}: {:?}", sent(&host));
             }
         }
         // an interior space is addressable and stays allowed
@@ -7094,14 +5921,7 @@ mod m9_verb_admin_tests {
 
     /// M2: a templated dynamic tool refuses a hostile `__path` and sends nothing.
     async fn templated_dynamic_tool_refuses_a_hostile_path_and_sends_nothing() {
-        for path in [
-            "things/..",
-            "things/%2e%2e",
-            "things/a%2Fb",
-            "things/a?x",
-            "things/a#x",
-            "things/a\\b",
-        ] {
+        for path in ["things/..", "things/%2e%2e", "things/a%2Fb", "things/a?x", "things/a#x", "things/a\\b"] {
             let host = permissive_host(&[]).await;
             let srv = server(&host.url, true, true);
             let entry = CatalogEntry {
@@ -7111,9 +5931,7 @@ mod m9_verb_admin_tests {
                 wrapped_input: false,
                 declared_output_schema: false,
             };
-            let result =
-                bounded(srv.call_dynamic_verb_impl(&entry, args(json!({"__path": path})), None))
-                    .await;
+            let result = bounded(srv.call_dynamic_verb_impl(&entry, args(json!({"__path": path})), None)).await;
             assert!(refused(&result), "{path}: {result:?}");
             assert!(host.requests().is_empty(), "{path}: {:?}", sent(&host));
         }
@@ -7136,19 +5954,11 @@ mod m9_verb_admin_tests {
             match result {
                 Ok(r) => {
                     assert_eq!(r.is_error, Some(true), "{route}");
-                    assert!(
-                        text(&r).contains("not addressable"),
-                        "{route}: {}",
-                        text(&r)
-                    );
+                    assert!(text(&r).contains("not addressable"), "{route}: {}", text(&r));
                 }
                 Err(e) => panic!("{route}: must be a tool error, got {e:?}"),
             }
-            assert!(
-                non_discovery(&host).is_empty(),
-                "{route}: {:?}",
-                sent(&host)
-            );
+            assert!(non_discovery(&host).is_empty(), "{route}: {:?}", sent(&host));
         }
     }
 
@@ -7248,7 +6058,6 @@ mod m9_verb_admin_tests {
         templated_dynamic_tool_refuses_a_hostile_path_and_sends_nothing().await;
         a_literal_unsafe_dynamic_route_is_a_tool_error_not_an_internal_error().await;
     }
-
 }
 
 // --- M9 task 4: put_blob / get_blob tools (D26) ------------------------------------------
@@ -7268,9 +6077,7 @@ mod m9_blob_tests {
     use restact::testing::{bounded, json_reply, mock_router, problem_reply, MockHost};
 
     const DISCOVERY: &str = "/.well-known/restact";
-    const PNGISH: [u8; 12] = [
-        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff, 0xfe, 0x80,
-    ];
+    const PNGISH: [u8; 12] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff, 0xfe, 0x80];
 
     static N: AtomicUsize = AtomicUsize::new(0);
 
@@ -7291,11 +6098,7 @@ mod m9_blob_tests {
             let outside = base.join("outside");
             std::fs::create_dir_all(&root).unwrap();
             std::fs::create_dir_all(&outside).unwrap();
-            Scratch {
-                base,
-                root,
-                outside,
-            }
+            Scratch { base, root, outside }
         }
     }
 
@@ -7313,12 +6116,7 @@ mod m9_blob_tests {
     }
 
     fn text(result: &CallToolResult) -> String {
-        result
-            .content
-            .iter()
-            .filter_map(|c| c.as_text().map(|t| t.text.clone()))
-            .collect::<Vec<_>>()
-            .join(" ")
+        result.content.iter().filter_map(|c| c.as_text().map(|t| t.text.clone())).collect::<Vec<_>>().join(" ")
     }
 
     fn sc(result: &CallToolResult) -> Value {
@@ -7338,10 +6136,7 @@ mod m9_blob_tests {
 
     /// Requests other than the discovery fetch.
     fn data_requests(host: &MockHost) -> Vec<restact::testing::CapturedRequest> {
-        host.requests()
-            .into_iter()
-            .filter(|r| !(r.method == "GET" && r.path == DISCOVERY))
-            .collect()
+        host.requests().into_iter().filter(|r| !(r.method == "GET" && r.path == DISCOVERY)).collect()
     }
 
     /// A host advertising `features`: stores PUTs to `/v1/art/*` (201), serves
@@ -7349,23 +6144,16 @@ mod m9_blob_tests {
     async fn host_with(features: &'static [&'static str]) -> MockHost {
         mock_router(move |req| {
             if req.method == "GET" && req.path == DISCOVERY {
-                return json_reply(
-                    200,
-                    &json!({"service": {"features": features}, "verbs": []}),
-                );
+                return json_reply(200, &json!({"service": {"features": features}, "verbs": []}));
             }
             match (req.method.as_str(), req.path.as_str()) {
                 ("PUT", p) if p.starts_with("/v1/art/") => (201, String::new(), Vec::new()),
-                ("GET", "/v1/art/logo") => (
-                    200,
-                    "content-type: image/png\r\netag: \"e1\"\r\n".to_string(),
-                    PNGISH.to_vec(),
-                ),
-                ("GET", "/v1/art/big") => (
-                    200,
-                    "content-type: application/octet-stream\r\netag: \"e2\"\r\n".to_string(),
-                    vec![7u8; 70_000],
-                ),
+                ("GET", "/v1/art/logo") => {
+                    (200, "content-type: image/png\r\netag: \"e1\"\r\n".to_string(), PNGISH.to_vec())
+                }
+                ("GET", "/v1/art/big") => {
+                    (200, "content-type: application/octet-stream\r\netag: \"e2\"\r\n".to_string(), vec![7u8; 70_000])
+                }
                 _ => problem_reply(404, "no such object"),
             }
         })
@@ -7390,11 +6178,7 @@ mod m9_blob_tests {
         .with_file_root(root.to_path_buf())
     }
 
-    async fn call(
-        srv: &BridgeServer,
-        name: &str,
-        args: Value,
-    ) -> Result<CallToolResult, McpError> {
+    async fn call(srv: &BridgeServer, name: &str, args: Value) -> Result<CallToolResult, McpError> {
         bounded(srv.call_admin_tool_impl(name, obj(args), None)).await
     }
 
@@ -7405,20 +6189,11 @@ mod m9_blob_tests {
         std::fs::write(fs.root.join("logo.png"), PNGISH).unwrap();
         let host = host_with(BLOB_FEATURES).await;
         let srv = server(&host, &fs.root);
-        let result = call(
-            &srv,
-            "put_blob",
-            json!({"path": "art/logo", "file": "logo.png", "content_type": "image/png"}),
-        )
-        .await;
+        let result =
+            call(&srv, "put_blob", json!({"path": "art/logo", "file": "logo.png", "content_type": "image/png"})).await;
         assert!(succeeded(&result), "{result:?}");
         let sent = data_requests(&host);
-        assert_eq!(
-            sent.len(),
-            1,
-            "one PUT: {:?}",
-            sent.iter().map(|r| &r.path).collect::<Vec<_>>()
-        );
+        assert_eq!(sent.len(), 1, "one PUT: {:?}", sent.iter().map(|r| &r.path).collect::<Vec<_>>());
         assert_eq!(sent[0].method, "PUT");
         assert_eq!(sent[0].path, "/v1/art/logo");
         assert_eq!(sent[0].header("content-type"), Some("image/png"));
@@ -7450,15 +6225,8 @@ mod m9_blob_tests {
             Ok(r) => text(r),
             Err(e) => e.message.to_string(),
         };
-        assert!(
-            msg.contains("RESTACT_MCP_MAX_BLOB_BYTES"),
-            "names the knob: {msg}"
-        );
-        assert_eq!(
-            data_requests(&host).len(),
-            before,
-            "nothing sent for the oversize file"
-        );
+        assert!(msg.contains("RESTACT_MCP_MAX_BLOB_BYTES"), "names the knob: {msg}");
+        assert_eq!(data_requests(&host).len(), before, "nothing sent for the oversize file");
     }
 
     async fn put_blob_refuses_json_family_types_and_empty_files_and_sends_nothing() {
@@ -7477,12 +6245,8 @@ mod m9_blob_tests {
             "application/vnd.api+JSON ; v=1",
             " application/json",
         ] {
-            let r = call(
-                &srv,
-                "put_blob",
-                json!({"path": "art/page", "file": "settings.json", "content_type": ct}),
-            )
-            .await;
+            let r =
+                call(&srv, "put_blob", json!({"path": "art/page", "file": "settings.json", "content_type": ct})).await;
             assert!(refused(&r), "{ct}: {r:?}");
             let msg = match &r {
                 Ok(r) => text(r),
@@ -7528,20 +6292,12 @@ mod m9_blob_tests {
         })
         .await;
         let srv = server(&host, &fs.root);
-        let ok = call(
-            &srv,
-            "put_blob",
-            json!({"path": "art/ok", "file": "logo.png", "content_type": "image/png"}),
-        )
-        .await;
+        let ok =
+            call(&srv, "put_blob", json!({"path": "art/ok", "file": "logo.png", "content_type": "image/png"})).await;
         assert!(succeeded(&ok), "{ok:?}");
-        let r = call(
-            &srv,
-            "put_blob",
-            json!({"path": "art/toobig", "file": "logo.png", "content_type": "image/png"}),
-        )
-        .await
-        .expect("a host 413 is a tool error, not a protocol error");
+        let r = call(&srv, "put_blob", json!({"path": "art/toobig", "file": "logo.png", "content_type": "image/png"}))
+            .await
+            .expect("a host 413 is a tool error, not a protocol error");
         assert_eq!(r.is_error, Some(true));
         assert_eq!(sc(&r)["status"], 413, "{r:?}");
     }
@@ -7551,12 +6307,8 @@ mod m9_blob_tests {
         std::fs::write(fs.root.join("logo.png"), PNGISH).unwrap();
         let host = host_with(BLOB_FEATURES).await;
         let srv = server(&host, &fs.root);
-        let ok = call(
-            &srv,
-            "put_blob",
-            json!({"path": "art/ok", "file": "logo.png", "content_type": "image/png"}),
-        )
-        .await;
+        let ok =
+            call(&srv, "put_blob", json!({"path": "art/ok", "file": "logo.png", "content_type": "image/png"})).await;
         assert!(succeeded(&ok), "control: {ok:?}");
         let before = data_requests(&host).len();
         for p in [
@@ -7571,19 +6323,10 @@ mod m9_blob_tests {
             "art/x\\y",
             "art/\u{e9}",
         ] {
-            let r = call(
-                &srv,
-                "put_blob",
-                json!({"path": p, "file": "logo.png", "content_type": "image/png"}),
-            )
-            .await;
+            let r = call(&srv, "put_blob", json!({"path": p, "file": "logo.png", "content_type": "image/png"})).await;
             assert!(refused(&r), "{p:?} must be refused: {r:?}");
         }
-        assert_eq!(
-            data_requests(&host).len(),
-            before,
-            "no refused path reached the host"
-        );
+        assert_eq!(data_requests(&host).len(), before, "no refused path reached the host");
     }
 
     async fn put_blob_refuses_files_outside_the_root_and_sends_nothing() {
@@ -7595,12 +6338,8 @@ mod m9_blob_tests {
         symlink(&fs.outside, fs.root.join("portal")).unwrap();
         let host = host_with(BLOB_FEATURES).await;
         let srv = server(&host, &fs.root);
-        let ok = call(
-            &srv,
-            "put_blob",
-            json!({"path": "art/ok", "file": "logo.png", "content_type": "image/png"}),
-        )
-        .await;
+        let ok =
+            call(&srv, "put_blob", json!({"path": "art/ok", "file": "logo.png", "content_type": "image/png"})).await;
         assert!(succeeded(&ok), "control: {ok:?}");
         let before = data_requests(&host).len();
         let abs = fs.outside.join("secret.txt");
@@ -7617,12 +6356,7 @@ mod m9_blob_tests {
             "logo.png\u{0}",
             "missing.png",
         ] {
-            let r = call(
-                &srv,
-                "put_blob",
-                json!({"path": "art/x", "file": f, "content_type": "text/plain"}),
-            )
-            .await;
+            let r = call(&srv, "put_blob", json!({"path": "art/x", "file": f, "content_type": "text/plain"})).await;
             assert!(refused(&r), "{f:?} must be refused: {r:?}");
         }
         assert_eq!(data_requests(&host).len(), before, "nothing was sent");
@@ -7647,10 +6381,7 @@ mod m9_blob_tests {
         )
         .await;
         assert!(refused(&r), "{r:?}");
-        assert!(
-            data_requests(&without).is_empty(),
-            "no PUT without the feature"
-        );
+        assert!(data_requests(&without).is_empty(), "no PUT without the feature");
     }
 
     // --- get_blob -------------------------------------------------------------------
@@ -7660,18 +6391,9 @@ mod m9_blob_tests {
         std::fs::create_dir_all(fs.root.join("dl")).unwrap();
         let host = host_with(BLOB_FEATURES).await;
         let srv = server(&host, &fs.root);
-        let r = call(
-            &srv,
-            "get_blob",
-            json!({"path": "art/logo", "file": "dl/logo.png"}),
-        )
-        .await
-        .unwrap();
+        let r = call(&srv, "get_blob", json!({"path": "art/logo", "file": "dl/logo.png"})).await.unwrap();
         assert_ne!(r.is_error, Some(true), "{}", text(&r));
-        assert_eq!(
-            std::fs::read(fs.root.join("dl/logo.png")).unwrap(),
-            PNGISH.to_vec()
-        );
+        assert_eq!(std::fs::read(fs.root.join("dl/logo.png")).unwrap(), PNGISH.to_vec());
         let out = sc(&r);
         assert_eq!(out["bytes"], PNGISH.len());
         assert_eq!(out["contentType"], "image/png");
@@ -7683,12 +6405,7 @@ mod m9_blob_tests {
         std::fs::write(fs.root.join("keep.png"), b"precious").unwrap();
         let host = host_with(BLOB_FEATURES).await;
         let srv = server(&host, &fs.root);
-        let ok = call(
-            &srv,
-            "get_blob",
-            json!({"path": "art/logo", "file": "fresh.png"}),
-        )
-        .await;
+        let ok = call(&srv, "get_blob", json!({"path": "art/logo", "file": "fresh.png"})).await;
         assert!(succeeded(&ok), "control: {ok:?}");
         for args in [
             json!({"path": "art/logo", "file": "keep.png"}),
@@ -7702,17 +6419,9 @@ mod m9_blob_tests {
                 "the existing file stays byte-identical"
             );
         }
-        let r = call(
-            &srv,
-            "get_blob",
-            json!({"path": "art/logo", "file": "keep.png", "overwrite": true}),
-        )
-        .await;
+        let r = call(&srv, "get_blob", json!({"path": "art/logo", "file": "keep.png", "overwrite": true})).await;
         assert!(succeeded(&r), "{r:?}");
-        assert_eq!(
-            std::fs::read(fs.root.join("keep.png")).unwrap(),
-            PNGISH.to_vec()
-        );
+        assert_eq!(std::fs::read(fs.root.join("keep.png")).unwrap(), PNGISH.to_vec());
     }
 
     /// Same as `server` but `RESTACT_MCP_ALLOW_DATA_WRITES=false` (#1012).
@@ -7740,25 +6449,12 @@ mod m9_blob_tests {
         std::fs::set_permissions(&keep, std::fs::Permissions::from_mode(0o755)).unwrap();
         let host = host_with(BLOB_FEATURES).await;
         let srv = server_no_data_writes(&host, &fs.root);
-        let r = call(
-            &srv,
-            "get_blob",
-            json!({"path": "art/logo", "file": "keep.png", "overwrite": true}),
-        )
-        .await;
+        let r = call(&srv, "get_blob", json!({"path": "art/logo", "file": "keep.png", "overwrite": true})).await;
         let err = r.expect_err("overwrite:true must be a protocol error, not a tool result");
         assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
-        assert!(
-            err.message.contains("RESTACT_MCP_ALLOW_DATA_WRITES"),
-            "{}",
-            err.message
-        );
+        assert!(err.message.contains("RESTACT_MCP_ALLOW_DATA_WRITES"), "{}", err.message);
         assert_eq!(std::fs::read(&keep).unwrap(), b"precious");
-        assert_eq!(
-            std::fs::metadata(&keep).unwrap().permissions().mode() & 0o777,
-            0o755,
-            "mode unchanged"
-        );
+        assert_eq!(std::fs::metadata(&keep).unwrap().permissions().mode() & 0o777, 0o755, "mode unchanged");
         assert!(
             host.requests().is_empty(),
             "refused before anything reached the host: {:?}",
@@ -7779,13 +6475,7 @@ mod m9_blob_tests {
         }
         assert_eq!(std::fs::read(fs.root.join("fresh.png")).unwrap(), PNGISH.to_vec());
         assert_eq!(std::fs::read(fs.root.join("fresh2.png")).unwrap(), PNGISH.to_vec());
-        let r = call(
-            &srv,
-            "get_blob",
-            json!({"path": "art/logo", "file": "x.png", "inline": true}),
-        )
-        .await
-        .unwrap();
+        let r = call(&srv, "get_blob", json!({"path": "art/logo", "file": "x.png", "inline": true})).await.unwrap();
         assert_ne!(r.is_error, Some(true), "{}", text(&r));
         assert!(sc(&r)["base64"].is_string(), "{:?}", sc(&r));
         // an existing file is still refused without overwrite (unchanged)
@@ -7805,18 +6495,10 @@ mod m9_blob_tests {
         std::fs::set_permissions(&keep, std::fs::Permissions::from_mode(0o755)).unwrap();
         let host = host_with(BLOB_FEATURES).await;
         let srv = server(&host, &fs.root);
-        let r = call(
-            &srv,
-            "get_blob",
-            json!({"path": "art/logo", "file": "keep.png", "overwrite": true}),
-        )
-        .await;
+        let r = call(&srv, "get_blob", json!({"path": "art/logo", "file": "keep.png", "overwrite": true})).await;
         assert!(succeeded(&r), "{r:?}");
         assert_eq!(std::fs::read(&keep).unwrap(), PNGISH.to_vec());
-        assert_eq!(
-            std::fs::metadata(&keep).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        assert_eq!(std::fs::metadata(&keep).unwrap().permissions().mode() & 0o777, 0o600);
     }
 
     async fn get_blob_never_creates_directories_or_escapes_the_root() {
@@ -7827,12 +6509,7 @@ mod m9_blob_tests {
         symlink(fs.outside.join("not-yet.txt"), fs.root.join("to-dangling")).unwrap();
         let host = host_with(BLOB_FEATURES).await;
         let srv = server(&host, &fs.root);
-        let ok = call(
-            &srv,
-            "get_blob",
-            json!({"path": "art/logo", "file": "fresh.png"}),
-        )
-        .await;
+        let ok = call(&srv, "get_blob", json!({"path": "art/logo", "file": "fresh.png"})).await;
         assert!(succeeded(&ok), "control: {ok:?}");
         let abs = fs.outside.join("abs.png");
         for (f, overwrite) in [
@@ -7846,24 +6523,13 @@ mod m9_blob_tests {
             ("x.png/", true),
             ("x\u{0}.png", true),
         ] {
-            let r = call(
-                &srv,
-                "get_blob",
-                json!({"path": "art/logo", "file": f, "overwrite": overwrite}),
-            )
-            .await;
+            let r = call(&srv, "get_blob", json!({"path": "art/logo", "file": f, "overwrite": overwrite})).await;
             assert!(refused(&r), "{f:?} must be refused: {r:?}");
         }
         assert!(!fs.root.join("nope").exists(), "no directory was created");
-        assert_eq!(
-            std::fs::read(fs.outside.join("secret.txt")).unwrap(),
-            b"secret"
-        );
+        assert_eq!(std::fs::read(fs.outside.join("secret.txt")).unwrap(), b"secret");
         for leaked in ["x.png", "not-yet.txt", "abs.png"] {
-            assert!(
-                !fs.outside.join(leaked).exists(),
-                "{leaked} written outside the root"
-            );
+            assert!(!fs.outside.join(leaked).exists(), "{leaked} written outside the root");
         }
     }
 
@@ -7871,21 +6537,10 @@ mod m9_blob_tests {
         let fs = Scratch::new();
         let host = host_with(BLOB_FEATURES).await;
         let srv = server(&host, &fs.root);
-        let ok = call(
-            &srv,
-            "get_blob",
-            json!({"path": "art/logo", "file": "fresh.png"}),
-        )
-        .await;
+        let ok = call(&srv, "get_blob", json!({"path": "art/logo", "file": "fresh.png"})).await;
         assert!(succeeded(&ok), "control: {ok:?}");
         let before = data_requests(&host).len();
-        for p in [
-            "art/logo?meta=policy",
-            "art/logo#f",
-            "art/logo:x",
-            "art/../logo",
-            "art/a%2Fb",
-        ] {
+        for p in ["art/logo?meta=policy", "art/logo#f", "art/logo:x", "art/../logo", "art/a%2Fb"] {
             let r = call(&srv, "get_blob", json!({"path": p, "file": "other.png"})).await;
             assert!(refused(&r), "{p:?} must be refused: {r:?}");
         }
@@ -7897,45 +6552,23 @@ mod m9_blob_tests {
         let fs = Scratch::new();
         let host = host_with(BLOB_FEATURES).await;
         let srv = server(&host, &fs.root);
-        let ok = call(
-            &srv,
-            "get_blob",
-            json!({"path": "art/logo", "file": "fresh.png"}),
-        )
-        .await;
+        let ok = call(&srv, "get_blob", json!({"path": "art/logo", "file": "fresh.png"})).await;
         assert!(succeeded(&ok), "control: {ok:?}");
-        let r = call(
-            &srv,
-            "get_blob",
-            json!({"path": "art/missing", "file": "gone.png"}),
-        )
-        .await
-        .expect("a host 404 is a tool error");
+        let r = call(&srv, "get_blob", json!({"path": "art/missing", "file": "gone.png"}))
+            .await
+            .expect("a host 404 is a tool error");
         assert_eq!(r.is_error, Some(true));
         assert_eq!(sc(&r)["status"], 404);
-        assert!(
-            !fs.root.join("gone.png").exists(),
-            "no empty file left behind"
-        );
+        assert!(!fs.root.join("gone.png").exists(), "no empty file left behind");
     }
 
     async fn get_blob_against_a_host_without_binary_values_is_refused() {
         let fs = Scratch::new();
         let with = host_with(BLOB_FEATURES).await;
-        let ok = call(
-            &server(&with, &fs.root),
-            "get_blob",
-            json!({"path": "art/logo", "file": "fresh.png"}),
-        )
-        .await;
+        let ok = call(&server(&with, &fs.root), "get_blob", json!({"path": "art/logo", "file": "fresh.png"})).await;
         assert!(succeeded(&ok), "control: {ok:?}");
         let without = host_with(&["data-plane"]).await;
-        let r = call(
-            &server(&without, &fs.root),
-            "get_blob",
-            json!({"path": "art/logo", "file": "second.png"}),
-        )
-        .await;
+        let r = call(&server(&without, &fs.root), "get_blob", json!({"path": "art/logo", "file": "second.png"})).await;
         assert!(refused(&r), "{r:?}");
         assert!(data_requests(&without).is_empty());
         assert!(!fs.root.join("second.png").exists());
@@ -7946,13 +6579,8 @@ mod m9_blob_tests {
         let host = host_with(BLOB_FEATURES).await;
         let srv = server(&host, &fs.root);
         // PNGISH is 12 bytes; its standard base64 (with padding):
-        let r = call(
-            &srv,
-            "get_blob",
-            json!({"path": "art/logo", "file": "inline.png", "inline": true}),
-        )
-        .await
-        .unwrap();
+        let r =
+            call(&srv, "get_blob", json!({"path": "art/logo", "file": "inline.png", "inline": true})).await.unwrap();
         assert_ne!(r.is_error, Some(true), "{}", text(&r));
         let out = sc(&r);
         assert_eq!(out["base64"], "iVBORw0KGgoA//6A", "{out}");
@@ -7960,34 +6588,18 @@ mod m9_blob_tests {
         assert_eq!(out["contentType"], "image/png");
         assert_eq!(out["etag"], "\"e1\"");
         // 70000 bytes is over 64 KiB (65536): refused, naming the cap, nothing written
-        let big = call(
-            &srv,
-            "get_blob",
-            json!({"path": "art/big", "file": "big.bin", "inline": true}),
-        )
-        .await;
+        let big = call(&srv, "get_blob", json!({"path": "art/big", "file": "big.bin", "inline": true})).await;
         assert!(refused(&big), "{big:?}");
         let msg = match &big {
             Ok(r) => text(r),
             Err(e) => e.message.to_string(),
         };
-        assert!(
-            msg.contains("65536") || msg.contains("64 KiB"),
-            "names the cap: {msg}"
-        );
+        assert!(msg.contains("65536") || msg.contains("64 KiB"), "names the cap: {msg}");
         assert!(!fs.root.join("big.bin").exists());
         // the same blob is fine when written to a file instead
-        let to_file = call(
-            &srv,
-            "get_blob",
-            json!({"path": "art/big", "file": "big.bin"}),
-        )
-        .await;
+        let to_file = call(&srv, "get_blob", json!({"path": "art/big", "file": "big.bin"})).await;
         assert!(succeeded(&to_file), "{to_file:?}");
-        assert_eq!(
-            std::fs::read(fs.root.join("big.bin")).unwrap().len(),
-            70_000
-        );
+        assert_eq!(std::fs::read(fs.root.join("big.bin")).unwrap().len(), 70_000);
     }
 
     #[tokio::test]
@@ -8018,7 +6630,6 @@ mod m9_blob_tests {
         get_blob_against_a_host_without_binary_values_is_refused().await;
         get_blob_inline_returns_base64_and_is_capped_at_64_kib().await;
     }
-
 }
 
 // --- M9 task 5: registrations and operations tools (D27) ---------------------------------
@@ -8066,12 +6677,7 @@ mod m9_registration_tests {
     }
 
     fn text(result: &CallToolResult) -> String {
-        result
-            .content
-            .iter()
-            .filter_map(|c| c.as_text().map(|t| t.text.clone()))
-            .collect::<Vec<_>>()
-            .join(" ")
+        result.content.iter().filter_map(|c| c.as_text().map(|t| t.text.clone())).collect::<Vec<_>>().join(" ")
     }
 
     fn sc(result: &CallToolResult) -> Value {
@@ -8090,10 +6696,7 @@ mod m9_registration_tests {
     }
 
     fn data_requests(host: &MockHost) -> Vec<restact::testing::CapturedRequest> {
-        host.requests()
-            .into_iter()
-            .filter(|r| !(r.method == "GET" && r.path == DISCOVERY))
-            .collect()
+        host.requests().into_iter().filter(|r| !(r.method == "GET" && r.path == DISCOVERY)).collect()
     }
 
     /// A host advertising `features` with a tiny registrations + operations API.
@@ -8151,11 +6754,7 @@ mod m9_registration_tests {
         .with_opt_in(false, allow_registrations, false)
     }
 
-    async fn call(
-        srv: &BridgeServer,
-        name: &str,
-        args: Value,
-    ) -> Result<CallToolResult, McpError> {
+    async fn call(srv: &BridgeServer, name: &str, args: Value) -> Result<CallToolResult, McpError> {
         bounded(srv.call_admin_tool_impl(name, obj(args), None)).await
     }
 
@@ -8168,55 +6767,27 @@ mod m9_registration_tests {
     async fn create_schedule_posts_target_and_interval_and_returns_the_id() {
         let host = host_with(ALL).await;
         let srv = server(&host, true);
-        let result = call(
-            &srv,
-            "create_schedule",
-            json!({"target": "npc:tick", "intervalSeconds": 60}),
-        )
-        .await;
+        let result = call(&srv, "create_schedule", json!({"target": "npc:tick", "intervalSeconds": 60})).await;
         assert!(succeeded(&result), "{result:?}");
         let sent = data_requests(&host);
-        assert_eq!(
-            sent.len(),
-            1,
-            "exactly one request after discovery: {:?}",
-            sent.len()
-        );
+        assert_eq!(sent.len(), 1, "exactly one request after discovery: {:?}", sent.len());
         assert_eq!(sent[0].method, "POST");
         assert_eq!(sent[0].path, "/v1/schedules");
-        assert_eq!(
-            body_of(&sent[0]),
-            json!({"target": "npc:tick", "intervalSeconds": 60})
-        );
+        assert_eq!(body_of(&sent[0]), json!({"target": "npc:tick", "intervalSeconds": 60}));
         assert!(
-            sent[0]
-                .header("content-type")
-                .is_some_and(|c| c.starts_with("application/json")),
+            sent[0].header("content-type").is_some_and(|c| c.starts_with("application/json")),
             "{:?}",
             sent[0].header("content-type")
         );
         let r = result.unwrap();
-        assert_eq!(
-            sc(&r)["id"],
-            json!("sch-1-abc"),
-            "the id is in structuredContent"
-        );
-        assert!(
-            text(&r).contains("sch-1-abc"),
-            "the id is in the text: {}",
-            text(&r)
-        );
+        assert_eq!(sc(&r)["id"], json!("sch-1-abc"), "the id is in structuredContent");
+        assert!(text(&r).contains("sch-1-abc"), "the id is in the text: {}", text(&r));
     }
 
     async fn create_schedule_refuses_a_bad_interval_or_target_and_sends_nothing() {
         let host = host_with(ALL).await;
         let srv = server(&host, true);
-        let control = call(
-            &srv,
-            "create_schedule",
-            json!({"target": "npc:tick", "intervalSeconds": 60}),
-        )
-        .await;
+        let control = call(&srv, "create_schedule", json!({"target": "npc:tick", "intervalSeconds": 60})).await;
         assert!(succeeded(&control), "control: {control:?}");
         let before = data_requests(&host).len();
         for args in [
@@ -8243,21 +6814,13 @@ mod m9_registration_tests {
     async fn create_schedule_surfaces_the_hosts_problem_as_a_tool_error() {
         let host = mock_router(|req| {
             if req.path == DISCOVERY {
-                return json_reply(
-                    200,
-                    &json!({"service": {"features": ["schedules"]}, "verbs": []}),
-                );
+                return json_reply(200, &json!({"service": {"features": ["schedules"]}, "verbs": []}));
             }
             problem_reply(400, "intervalSeconds below the floor")
         })
         .await;
         let srv = server(&host, true);
-        let r = call(
-            &srv,
-            "create_schedule",
-            json!({"target": "npc:tick", "intervalSeconds": 1}),
-        )
-        .await;
+        let r = call(&srv, "create_schedule", json!({"target": "npc:tick", "intervalSeconds": 1})).await;
         match &r {
             Ok(res) => {
                 assert_eq!(res.is_error, Some(true), "{res:?}");
@@ -8280,42 +6843,22 @@ mod m9_registration_tests {
         )
         .await;
         assert!(succeeded(&with_event), "{with_event:?}");
-        let without = call(
-            &srv,
-            "create_subscription",
-            json!({"topic": "@host/checkpoint", "target": "npc:react"}),
-        )
-        .await;
-        assert!(
-            succeeded(&without),
-            "a reserved host topic is allowed: {without:?}"
-        );
+        let without =
+            call(&srv, "create_subscription", json!({"topic": "@host/checkpoint", "target": "npc:react"})).await;
+        assert!(succeeded(&without), "a reserved host topic is allowed: {without:?}");
         let sent = data_requests(&host);
         assert_eq!(sent.len(), 2);
-        assert!(sent
-            .iter()
-            .all(|r| r.method == "POST" && r.path == "/v1/subscriptions"));
-        assert_eq!(
-            body_of(&sent[0]),
-            json!({"topic": "rooms/lobby", "target": "npc:react", "event": "change"})
-        );
+        assert!(sent.iter().all(|r| r.method == "POST" && r.path == "/v1/subscriptions"));
+        assert_eq!(body_of(&sent[0]), json!({"topic": "rooms/lobby", "target": "npc:react", "event": "change"}));
         // an absent event is OMITTED, never sent as null or ""
-        assert_eq!(
-            body_of(&sent[1]),
-            json!({"topic": "@host/checkpoint", "target": "npc:react"})
-        );
+        assert_eq!(body_of(&sent[1]), json!({"topic": "@host/checkpoint", "target": "npc:react"}));
         assert_eq!(sc(&with_event.unwrap())["id"], json!("sub-2-def"));
     }
 
     async fn create_subscription_refuses_unsafe_topics_targets_and_events_and_sends_nothing() {
         let host = host_with(ALL).await;
         let srv = server(&host, true);
-        let control = call(
-            &srv,
-            "create_subscription",
-            json!({"topic": "rooms/lobby", "target": "npc:react"}),
-        )
-        .await;
+        let control = call(&srv, "create_subscription", json!({"topic": "rooms/lobby", "target": "npc:react"})).await;
         assert!(succeeded(&control), "control: {control:?}");
         let before = data_requests(&host).len();
         for args in [
@@ -8345,15 +6888,9 @@ mod m9_registration_tests {
         let r = call(&srv, "list_registrations", json!({})).await;
         assert!(succeeded(&r), "{r:?}");
         let sent = data_requests(&host);
-        let mut paths: Vec<_> = sent
-            .iter()
-            .map(|r| (r.method.as_str(), r.path.as_str()))
-            .collect();
+        let mut paths: Vec<_> = sent.iter().map(|r| (r.method.as_str(), r.path.as_str())).collect();
         paths.sort();
-        assert_eq!(
-            paths,
-            vec![("GET", "/v1/schedules"), ("GET", "/v1/subscriptions")]
-        );
+        assert_eq!(paths, vec![("GET", "/v1/schedules"), ("GET", "/v1/subscriptions")]);
         let v = sc(&r.unwrap());
         assert_eq!(v["schedules"][0]["id"], json!("sch-1-abc"), "{v}");
         assert_eq!(v["subscriptions"][0]["id"], json!("sub-2-def"), "{v}");
@@ -8390,14 +6927,8 @@ mod m9_registration_tests {
         let host = host_with(ALL).await;
         let srv = server(&host, true);
         for (args, want) in [
-            (
-                json!({"id": "x-1-abc", "kind": "schedule"}),
-                "/v1/schedules/x-1-abc",
-            ),
-            (
-                json!({"id": "x-2-abc", "kind": "subscription"}),
-                "/v1/subscriptions/x-2-abc",
-            ),
+            (json!({"id": "x-1-abc", "kind": "schedule"}), "/v1/schedules/x-1-abc"),
+            (json!({"id": "x-2-abc", "kind": "subscription"}), "/v1/subscriptions/x-2-abc"),
         ] {
             let before = data_requests(&host).len();
             let r = call(&srv, "delete_registration", args.clone()).await;
@@ -8414,11 +6945,7 @@ mod m9_registration_tests {
             let r = call(&srv, "delete_registration", json!({"id": id})).await;
             match &r {
                 Err(e) => {
-                    assert_eq!(
-                        e.code,
-                        rmcp::model::ErrorCode::INVALID_PARAMS,
-                        "{id}: {e:?}"
-                    );
+                    assert_eq!(e.code, rmcp::model::ErrorCode::INVALID_PARAMS, "{id}: {e:?}");
                     assert!(e.message.contains("kind"), "{id}: {}", e.message);
                 }
                 Ok(res) => panic!("{id} without kind must be invalid_params, got {res:?}"),
@@ -8430,12 +6957,7 @@ mod m9_registration_tests {
     async fn delete_registration_refuses_unsafe_or_unclassifiable_ids_and_sends_nothing() {
         let host = host_with(ALL).await;
         let srv = server(&host, true);
-        let control = call(
-            &srv,
-            "delete_registration",
-            json!({"id": "sch-1-abc", "kind": "schedule"}),
-        )
-        .await;
+        let control = call(&srv, "delete_registration", json!({"id": "sch-1-abc", "kind": "schedule"})).await;
         assert!(succeeded(&control), "control: {control:?}");
         let before = data_requests(&host).len();
         for args in [
@@ -8462,28 +6984,17 @@ mod m9_registration_tests {
     async fn delete_registration_surfaces_a_404_as_a_tool_error() {
         let host = mock_router(|req| {
             if req.path == DISCOVERY {
-                return json_reply(
-                    200,
-                    &json!({"service": {"features": ["schedules"]}, "verbs": []}),
-                );
+                return json_reply(200, &json!({"service": {"features": ["schedules"]}, "verbs": []}));
             }
             problem_reply(404, "no such registration")
         })
         .await;
-        let r = call(
-            &server(&host, true),
-            "delete_registration",
-            json!({"id": "sch-7-nope", "kind": "schedule"}),
-        )
-        .await;
+        let r =
+            call(&server(&host, true), "delete_registration", json!({"id": "sch-7-nope", "kind": "schedule"})).await;
         match &r {
             Ok(res) => {
                 assert_eq!(res.is_error, Some(true), "{res:?}");
-                assert_eq!(
-                    sc(res)["status"],
-                    json!(404),
-                    "the host's status surfaces: {res:?}"
-                );
+                assert_eq!(sc(res)["status"], json!(404), "the host's status surfaces: {res:?}");
             }
             Err(e) => panic!("a host 404 is a tool error: {e:?}"),
         }
@@ -8498,10 +7009,7 @@ mod m9_registration_tests {
         assert!(succeeded(&r), "{r:?}");
         let sent = data_requests(&host);
         assert_eq!(sent.len(), 1);
-        assert_eq!(
-            (sent[0].method.as_str(), sent[0].path.as_str()),
-            ("GET", "/operations/op-9-xyz")
-        );
+        assert_eq!((sent[0].method.as_str(), sent[0].path.as_str()), ("GET", "/operations/op-9-xyz"));
         let v = sc(&r.unwrap());
         assert_eq!(v["done"], json!(true), "{v}");
         assert_eq!(v["result"], json!({"ok": 1}), "{v}");
@@ -8513,52 +7021,25 @@ mod m9_registration_tests {
         let control = call(&srv, "get_operation", json!({"id": "op-9-xyz"})).await;
         assert!(succeeded(&control), "control: {control:?}");
         let before = data_requests(&host).len();
-        for id in [
-            "",
-            ".",
-            "..",
-            "a/b",
-            "../v1/schedules",
-            "op-9-xyz?x=1",
-            "op-9#x",
-            "%2e%2e",
-            "op 9",
-        ] {
+        for id in ["", ".", "..", "a/b", "../v1/schedules", "op-9-xyz?x=1", "op-9#x", "%2e%2e", "op 9"] {
             let r = call(&srv, "get_operation", json!({"id": id})).await;
             assert!(refused(&r), "id {id:?} must be refused: {r:?}");
         }
         assert_eq!(data_requests(&host).len(), before, "nothing was sent");
 
         let without = host_with(&["data-plane", "schedules"]).await;
-        let r = call(
-            &server(&without, false),
-            "get_operation",
-            json!({"id": "op-9-xyz"}),
-        )
-        .await;
+        let r = call(&server(&without, false), "get_operation", json!({"id": "op-9-xyz"})).await;
         assert!(refused(&r), "{r:?}");
-        assert!(
-            data_requests(&without).is_empty(),
-            "no GET /operations without the feature"
-        );
+        assert!(data_requests(&without).is_empty(), "no GET /operations without the feature");
     }
 
     async fn get_operation_surfaces_a_404_as_a_tool_error() {
         let host = host_with(ALL).await;
-        let r = call(
-            &server(&host, false),
-            "get_operation",
-            json!({"id": "op-1-gone"}),
-        )
-        .await;
+        let r = call(&server(&host, false), "get_operation", json!({"id": "op-1-gone"})).await;
         match &r {
             Ok(res) => {
                 assert_eq!(res.is_error, Some(true), "{res:?}");
-                assert_eq!(
-                    sc(res)["status"],
-                    json!(404),
-                    "the host's status surfaces: {res:?}"
-                );
+                assert_eq!(sc(res)["status"], json!(404), "the host's status surfaces: {res:?}");
             }
             Err(e) => panic!("a host 404 is a tool error: {e:?}"),
         }
@@ -8571,18 +7052,9 @@ mod m9_registration_tests {
         // control: the same calls succeed with the gate open
         let open = server(&host, true);
         for (name, args) in [
-            (
-                "create_schedule",
-                json!({"target": "npc:tick", "intervalSeconds": 60}),
-            ),
-            (
-                "create_subscription",
-                json!({"topic": "rooms/lobby", "target": "npc:react"}),
-            ),
-            (
-                "delete_registration",
-                json!({"id": "sch-1-abc", "kind": "schedule"}),
-            ),
+            ("create_schedule", json!({"target": "npc:tick", "intervalSeconds": 60})),
+            ("create_subscription", json!({"topic": "rooms/lobby", "target": "npc:react"})),
+            ("delete_registration", json!({"id": "sch-1-abc", "kind": "schedule"})),
         ] {
             let r = call(&open, name, args).await;
             assert!(succeeded(&r), "control {name}: {r:?}");
@@ -8590,82 +7062,39 @@ mod m9_registration_tests {
         let before = data_requests(&host).len();
         let closed = server(&host, false);
         for (name, args) in [
-            (
-                "create_schedule",
-                json!({"target": "npc:tick", "intervalSeconds": 60}),
-            ),
-            (
-                "create_subscription",
-                json!({"topic": "rooms/lobby", "target": "npc:react"}),
-            ),
-            (
-                "delete_registration",
-                json!({"id": "sch-1-abc", "kind": "schedule"}),
-            ),
+            ("create_schedule", json!({"target": "npc:tick", "intervalSeconds": 60})),
+            ("create_subscription", json!({"topic": "rooms/lobby", "target": "npc:react"})),
+            ("delete_registration", json!({"id": "sch-1-abc", "kind": "schedule"})),
         ] {
             let r = call(&closed, name, args).await;
             match &r {
-                Err(e) => assert_eq!(
-                    e.code,
-                    rmcp::model::ErrorCode::INVALID_PARAMS,
-                    "{name}: {e:?}"
-                ),
+                Err(e) => assert_eq!(e.code, rmcp::model::ErrorCode::INVALID_PARAMS, "{name}: {e:?}"),
                 Ok(res) => panic!("{name} must be invalid_params without the gate, got {res:?}"),
             }
             let msg = r.unwrap_err().message.to_string();
-            assert!(
-                msg.contains("RESTACT_MCP_ALLOW_REGISTRATIONS"),
-                "{name}: {msg}"
-            );
+            assert!(msg.contains("RESTACT_MCP_ALLOW_REGISTRATIONS"), "{name}: {msg}");
         }
-        assert_eq!(
-            data_requests(&host).len(),
-            before,
-            "no write reached the host"
-        );
+        assert_eq!(data_requests(&host).len(), before, "no write reached the host");
     }
 
     async fn each_write_tool_needs_its_own_host_feature_at_call_time() {
         // schedules only: a subscription cannot be created, and the SSE token does not stand in
         let sched = host_with(&["schedules", "event-subscriptions"]).await;
         let srv = server(&sched, true);
-        let ok = call(
-            &srv,
-            "create_schedule",
-            json!({"target": "npc:tick", "intervalSeconds": 60}),
-        )
-        .await;
+        let ok = call(&srv, "create_schedule", json!({"target": "npc:tick", "intervalSeconds": 60})).await;
         assert!(succeeded(&ok), "control: {ok:?}");
         let before = data_requests(&sched).len();
-        let r = call(
-            &srv,
-            "create_subscription",
-            json!({"topic": "rooms/lobby", "target": "npc:react"}),
-        )
-        .await;
-        assert!(
-            refused(&r),
-            "event-subscriptions is the SSE token, not registrations: {r:?}"
-        );
+        let r = call(&srv, "create_subscription", json!({"topic": "rooms/lobby", "target": "npc:react"})).await;
+        assert!(refused(&r), "event-subscriptions is the SSE token, not registrations: {r:?}");
         assert_eq!(data_requests(&sched).len(), before);
 
         // verb-subscriptions only: a schedule cannot be created
         let subs = host_with(&["verb-subscriptions"]).await;
         let srv = server(&subs, true);
-        let ok = call(
-            &srv,
-            "create_subscription",
-            json!({"topic": "rooms/lobby", "target": "npc:react"}),
-        )
-        .await;
+        let ok = call(&srv, "create_subscription", json!({"topic": "rooms/lobby", "target": "npc:react"})).await;
         assert!(succeeded(&ok), "control: {ok:?}");
         let before = data_requests(&subs).len();
-        let r = call(
-            &srv,
-            "create_schedule",
-            json!({"target": "npc:tick", "intervalSeconds": 60}),
-        )
-        .await;
+        let r = call(&srv, "create_schedule", json!({"target": "npc:tick", "intervalSeconds": 60})).await;
         assert!(refused(&r), "{r:?}");
         assert_eq!(data_requests(&subs).len(), before);
 
@@ -8673,34 +7102,19 @@ mod m9_registration_tests {
         let sched_only = host_with(&["schedules"]).await;
         let srv = server(&sched_only, true);
         let before = data_requests(&sched_only).len();
-        let r = call(
-            &srv,
-            "delete_registration",
-            json!({"id": "sub-1-abc", "kind": "subscription"}),
-        )
-        .await;
+        let r = call(&srv, "delete_registration", json!({"id": "sub-1-abc", "kind": "subscription"})).await;
         assert!(refused(&r), "{r:?}");
         assert_eq!(data_requests(&sched_only).len(), before, "nothing sent");
         let subs_only = host_with(&["verb-subscriptions"]).await;
         let srv = server(&subs_only, true);
         let before = data_requests(&subs_only).len();
-        let r = call(
-            &srv,
-            "delete_registration",
-            json!({"id": "sch-1-abc", "kind": "schedule"}),
-        )
-        .await;
+        let r = call(&srv, "delete_registration", json!({"id": "sch-1-abc", "kind": "schedule"})).await;
         assert!(refused(&r), "{r:?}");
         assert_eq!(data_requests(&subs_only).len(), before, "nothing sent");
 
         // neither: delete is refused too
         let none = host_with(&["data-plane"]).await;
-        let r = call(
-            &server(&none, true),
-            "delete_registration",
-            json!({"id": "sch-1-abc", "kind": "schedule"}),
-        )
-        .await;
+        let r = call(&server(&none, true), "delete_registration", json!({"id": "sch-1-abc", "kind": "schedule"})).await;
         assert!(refused(&r), "{r:?}");
         assert!(data_requests(&none).is_empty());
     }
@@ -8735,7 +7149,6 @@ mod m9_registration_tests {
         writes_are_refused_at_call_time_without_allow_registrations().await;
         each_write_tool_needs_its_own_host_feature_at_call_time().await;
     }
-
 }
 
 // ADR-0108 D8-D12: `if_match` on the verb-management writes and `if_none_match`
@@ -8811,23 +7224,13 @@ mod verb_conditional_tests {
     }
 
     fn text(result: &CallToolResult) -> String {
-        result
-            .content
-            .iter()
-            .filter_map(|c| c.as_text().map(|t| t.text.clone()))
-            .collect::<Vec<_>>()
-            .join(" ")
+        result.content.iter().filter_map(|c| c.as_text().map(|t| t.text.clone())).collect::<Vec<_>>().join(" ")
     }
 
     /// (tool name, arguments without if_match, the write it makes).
     fn cases() -> Vec<(&'static str, Value, &'static str, &'static str)> {
         vec![
-            (
-                tools::DELETE_VERB_TOOL_NAME,
-                json!({"object": "demo", "verb": "shout"}),
-                "DELETE",
-                "/v1/demo:shout/code",
-            ),
+            (tools::DELETE_VERB_TOOL_NAME, json!({"object": "demo", "verb": "shout"}), "DELETE", "/v1/demo:shout/code"),
             (
                 admin_tools::ROLLBACK_VERB,
                 json!({"object": "demo", "verb": "shout", "sha256": "sha-v1"}),
@@ -8851,14 +7254,9 @@ mod verb_conditional_tests {
 
     async fn call(srv: &BridgeServer, name: &str, a: Value) -> CallToolResult {
         if name == tools::DELETE_VERB_TOOL_NAME {
-            bounded(srv.call_builtin_tool_impl(name, args(a), None))
-                .await
-                .map(|(r, _)| r)
-                .unwrap()
+            bounded(srv.call_builtin_tool_impl(name, args(a), None)).await.map(|(r, _)| r).unwrap()
         } else {
-            bounded(srv.call_admin_tool_impl(name, args(a), None))
-                .await
-                .unwrap()
+            bounded(srv.call_admin_tool_impl(name, args(a), None)).await.unwrap()
         }
     }
 
@@ -8867,10 +7265,7 @@ mod verb_conditional_tests {
     }
 
     fn writes(host: &MockHost) -> Vec<restact::testing::CapturedRequest> {
-        host.requests()
-            .into_iter()
-            .filter(|r| r.method != "GET" && r.method != "OPTIONS")
-            .collect()
+        host.requests().into_iter().filter(|r| r.method != "GET" && r.method != "OPTIONS").collect()
     }
 
     async fn if_match_is_sent_as_if_match_on_every_verb_management_write() {
@@ -8964,17 +7359,12 @@ mod verb_conditional_tests {
         let mut a = deploy_args(json!({"if_none_match": "*"})).unwrap();
         a.insert("verb".to_string(), json!("shout"));
         let (result, changed) =
-            bounded(srv.call_builtin_tool_impl(tools::DEPLOY_VERB_TOOL_NAME, Some(a), None))
-                .await
-                .unwrap();
+            bounded(srv.call_builtin_tool_impl(tools::DEPLOY_VERB_TOOL_NAME, Some(a), None)).await.unwrap();
         assert_eq!(result.is_error, Some(true));
         assert!(!changed);
         let sc = result.structured_content.clone().unwrap_or(Value::Null);
         assert_eq!(sc["status"], json!(412), "{sc}");
-        assert!(
-            writes(&host).iter().all(|r| r.method == "POST"),
-            "never a PUT :code"
-        );
+        assert!(writes(&host).iter().all(|r| r.method == "POST"), "never a PUT :code");
     }
 
     async fn deploy_verb_if_none_match_without_the_token_is_refused_and_nothing_is_written() {
@@ -9045,10 +7435,7 @@ mod verb_conditional_tests {
     // --- B1: get_verb returns the ETags if_match needs ---------------------------------------
 
     /// A host whose verb facets carry ETags; `props_etag: None` serves GET :props without one.
-    async fn etag_host(
-        features: &'static [&'static str],
-        props_etag: Option<&'static str>,
-    ) -> MockHost {
+    async fn etag_host(features: &'static [&'static str], props_etag: Option<&'static str>) -> MockHost {
         mock_router(move |req| {
             let path = req.path.split('?').next().unwrap_or("").to_string();
             let with = |etag: Option<&str>, body: Value| {
@@ -9066,10 +7453,9 @@ mod verb_conditional_tests {
                                                   "sourceMediaType": "text/javascript"}}]}),
                 ),
                 ("GET", "/v1/demo:shout/meta") => with(None, json!({"verb": {"name": "shout"}})),
-                ("GET", "/v1/demo:shout/policy") => with(
-                    Some("\"pol-1\""),
-                    json!({"owner": "o", "execute": ["owner"]}),
-                ),
+                ("GET", "/v1/demo:shout/policy") => {
+                    with(Some("\"pol-1\""), json!({"owner": "o", "execute": ["owner"]}))
+                }
                 ("GET", "/v1/demo:shout/props") => with(props_etag, json!({"dataProperties": []})),
                 ("GET", "/v1/demo:shout/code") => (
                     200,
@@ -9084,13 +7470,9 @@ mod verb_conditional_tests {
 
     async fn get_verb_result(host: &MockHost) -> CallToolResult {
         let srv = server(&host.url);
-        bounded(srv.call_admin_tool_impl(
-            admin_tools::GET_VERB,
-            args(json!({"object": "demo", "verb": "shout"})),
-            None,
-        ))
-        .await
-        .unwrap()
+        bounded(srv.call_admin_tool_impl(admin_tools::GET_VERB, args(json!({"object": "demo", "verb": "shout"})), None))
+            .await
+            .unwrap()
     }
 
     async fn get_verb_returns_the_facet_etags_under_the_token() {
@@ -9098,19 +7480,12 @@ mod verb_conditional_tests {
         let result = get_verb_result(&host).await;
         assert_ne!(result.is_error, Some(true), "{}", text(&result));
         let sc = result.structured_content.clone().unwrap_or(Value::Null);
-        assert_eq!(
-            sc["etags"],
-            json!({"code": "\"code-1\"", "policy": "\"pol-1\"", "props": "\"props-1\""}),
-            "{sc}"
-        );
+        assert_eq!(sc["etags"], json!({"code": "\"code-1\"", "policy": "\"pol-1\"", "props": "\"props-1\""}), "{sc}");
     }
 
     async fn get_verb_omits_a_facet_whose_get_returned_no_etag() {
         let host = etag_host(&[TOKEN], None).await;
-        let sc = get_verb_result(&host)
-            .await
-            .structured_content
-            .unwrap_or(Value::Null);
+        let sc = get_verb_result(&host).await.structured_content.unwrap_or(Value::Null);
         assert!(sc["etags"].get("props").is_none(), "{sc}");
         assert_eq!(sc["etags"]["policy"], json!("\"pol-1\""), "{sc}");
     }
@@ -9118,23 +7493,14 @@ mod verb_conditional_tests {
     /// No token: no `etags` key and no extra request (props is never read).
     async fn get_verb_without_the_token_has_no_etags_and_reads_no_props() {
         let host = etag_host(&["conditional-requests"], Some("\"props-1\"")).await;
-        let sc = get_verb_result(&host)
-            .await
-            .structured_content
-            .unwrap_or(Value::Null);
+        let sc = get_verb_result(&host).await.structured_content.unwrap_or(Value::Null);
         assert!(sc.get("etags").is_none(), "{sc}");
         assert!(
             !host.requests().iter().any(|r| r.path.contains("/props")),
             "{:?}",
-            host.requests()
-                .iter()
-                .map(|r| r.path.clone())
-                .collect::<Vec<_>>()
+            host.requests().iter().map(|r| r.path.clone()).collect::<Vec<_>>()
         );
-        assert!(
-            !host.requests().iter().any(|r| r.path.ends_with("/code")),
-            "source is not read unless asked"
-        );
+        assert!(!host.requests().iter().any(|r| r.path.ends_with("/code")), "source is not read unless asked");
     }
 
     /// The `source: true` path returns the code ETag from the source read itself.
@@ -9178,7 +7544,6 @@ mod verb_conditional_tests {
         get_verb_without_the_token_has_no_etags_and_reads_no_props().await;
         get_verb_with_source_true_returns_etags_code().await;
     }
-
 }
 
 /// ADR-0109 D10: `get_provenance`, the pass-through of the delegation stamps
@@ -9220,12 +7585,7 @@ mod m10_provenance_tests {
     }
 
     fn text(result: &CallToolResult) -> String {
-        result
-            .content
-            .iter()
-            .filter_map(|c| c.as_text().map(|t| t.text.clone()))
-            .collect::<Vec<_>>()
-            .join(" ")
+        result.content.iter().filter_map(|c| c.as_text().map(|t| t.text.clone())).collect::<Vec<_>>().join(" ")
     }
 
     fn problem(status: u16, code: Option<&str>, detail: &str) -> restact::testing::Reply {
@@ -9233,11 +7593,7 @@ mod m10_provenance_tests {
         if let Some(c) = code {
             body["restact_code"] = json!(c);
         }
-        (
-            status,
-            "content-type: application/problem+json\r\n".to_string(),
-            body.to_string().into_bytes(),
-        )
+        (status, "content-type: application/problem+json\r\n".to_string(), body.to_string().into_bytes())
     }
 
     const PROV: &str = "/v1/rooms/lobby";
@@ -9262,11 +7618,7 @@ mod m10_provenance_tests {
                     }),
                 ),
                 ("GET", "/v1/rooms/secret") => problem(403, None, "may not read this object"),
-                ("PUT" | "DELETE", _) => problem(
-                    403,
-                    Some("delegation-bound"),
-                    "this token's grant is read-only",
-                ),
+                ("PUT" | "DELETE", _) => problem(403, Some("delegation-bound"), "this token's grant is read-only"),
                 _ => problem(404, None, "no such object in the mock"),
             }
         })
@@ -9276,13 +7628,9 @@ mod m10_provenance_tests {
     async fn get_provenance_reads_the_facet_and_returns_the_body_verbatim() {
         let host = prov_host(&["data-plane", "object-provenance"]).await;
         let srv = server(&host.url);
-        let result = bounded(srv.call_admin_tool_impl(
-            "get_provenance",
-            args(json!({"path": "rooms/lobby"})),
-            None,
-        ))
-        .await
-        .unwrap();
+        let result = bounded(srv.call_admin_tool_impl("get_provenance", args(json!({"path": "rooms/lobby"})), None))
+            .await
+            .unwrap();
         assert_ne!(result.is_error, Some(true), "{}", text(&result));
         let body = result.structured_content.clone().unwrap_or(Value::Null);
         assert_eq!(body["created"]["subject"], json!("sub:wiz"), "{body}");
@@ -9298,12 +7646,8 @@ mod m10_provenance_tests {
     async fn get_provenance_is_refused_at_call_time_without_the_token_and_sends_nothing() {
         let host = prov_host(&["data-plane"]).await;
         let srv = server(&host.url);
-        let result = bounded(srv.call_admin_tool_impl(
-            "get_provenance",
-            args(json!({"path": "rooms/lobby"})),
-            None,
-        ))
-        .await;
+        let result =
+            bounded(srv.call_admin_tool_impl("get_provenance", args(json!({"path": "rooms/lobby"})), None)).await;
         let refused = match &result {
             Err(_) => true,
             Ok(r) => r.is_error == Some(true),
@@ -9313,10 +7657,7 @@ mod m10_provenance_tests {
             Err(e) => e.message.to_string(),
             Ok(r) => text(r),
         };
-        assert!(
-            said.contains("object-provenance"),
-            "the refusal must name the missing feature token: {said}"
-        );
+        assert!(said.contains("object-provenance"), "the refusal must name the missing feature token: {said}");
         assert!(
             host.requests().iter().all(|r| !r.path.contains("meta=provenance")),
             "no provenance request may be sent to a host that does not advertise it"
@@ -9326,13 +7667,9 @@ mod m10_provenance_tests {
     async fn get_provenance_for_a_stranger_is_the_hosts_refusal_as_a_tool_error() {
         let host = prov_host(&["data-plane", "object-provenance"]).await;
         let srv = server(&host.url);
-        let result = bounded(srv.call_admin_tool_impl(
-            "get_provenance",
-            args(json!({"path": "rooms/secret"})),
-            None,
-        ))
-        .await
-        .unwrap();
+        let result = bounded(srv.call_admin_tool_impl("get_provenance", args(json!({"path": "rooms/secret"})), None))
+            .await
+            .unwrap();
         assert_eq!(result.is_error, Some(true));
         assert!(
             text(&result).contains("may not read this object"),
@@ -9362,12 +7699,7 @@ mod m10_provenance_tests {
         for path in ["rooms/../lobby", "rooms/lobby?meta=policy", "rooms/%2e%2e/x", "", " rooms/lobby"] {
             let host = prov_host(&["data-plane", "object-provenance"]).await;
             let srv = server(&host.url);
-            let result = bounded(srv.call_admin_tool_impl(
-                "get_provenance",
-                args(json!({"path": path})),
-                None,
-            ))
-            .await;
+            let result = bounded(srv.call_admin_tool_impl("get_provenance", args(json!({"path": path})), None)).await;
             let refused = match &result {
                 Err(_) => true,
                 Ok(r) => r.is_error == Some(true),
@@ -9389,9 +7721,7 @@ mod m10_provenance_tests {
             (tools::PUT_OBJECT_TOOL_NAME, json!({"path": "rooms/lobby", "value": {"k": "v"}})),
             (tools::DELETE_OBJECT_TOOL_NAME, json!({"path": "rooms/lobby"})),
         ] {
-            let result = bounded(srv.call_builtin_data_tool_impl(tool, args(a), None))
-                .await
-                .unwrap();
+            let result = bounded(srv.call_builtin_data_tool_impl(tool, args(a), None)).await.unwrap();
             assert_eq!(result.is_error, Some(true), "{tool}");
             let said = text(&result).to_lowercase();
             assert!(said.contains(BOUND_WORDING), "{tool}: {said}");
@@ -9539,7 +7869,6 @@ mod m10_provenance_tests {
         get_verb_passes_bound_via_through_verbatim().await;
         verb_history_passes_deployed_via_through_per_entry().await;
     }
-
 }
 
 /// restact/restactd#460: an HTTP ANSWER from discovery inside a tool call (any status the
@@ -9576,12 +7905,7 @@ mod discovery_http_failure_tests {
     }
 
     fn text(result: &CallToolResult) -> String {
-        result
-            .content
-            .iter()
-            .filter_map(|c| c.as_text().map(|t| t.text.clone()))
-            .collect::<Vec<_>>()
-            .join(" ")
+        result.content.iter().filter_map(|c| c.as_text().map(|t| t.text.clone())).collect::<Vec<_>>().join(" ")
     }
 
     /// A host whose discovery answers `reply` and which answers any other route 200 `{}`.
@@ -9632,10 +7956,7 @@ mod discovery_http_failure_tests {
                 ))
                 .await,
             ),
-            (
-                "host_features",
-                bounded(srv.call_admin_tool_impl(admin_tools::HOST_FEATURES, None, None)).await,
-            ),
+            ("host_features", bounded(srv.call_admin_tool_impl(admin_tools::HOST_FEATURES, None, None)).await),
             (
                 "deploy_verb",
                 bounded(srv.call_builtin_tool_impl(
@@ -9647,15 +7968,8 @@ mod discovery_http_failure_tests {
                 .await
                 .map(|(result, _changed)| result),
             ),
-            (
-                "invoke_verb",
-                bounded(srv.call_invoke_verb_impl(args(json!({"route": "demo:shout"})), None))
-                    .await,
-            ),
-            (
-                "discovered-verb tool",
-                bounded(srv.call_discovered_verb_impl("demo--shout", None, None)).await,
-            ),
+            ("invoke_verb", bounded(srv.call_invoke_verb_impl(args(json!({"route": "demo:shout"})), None)).await),
+            ("discovered-verb tool", bounded(srv.call_discovered_verb_impl("demo--shout", None, None)).await),
         ]
     }
 
@@ -9671,10 +7985,7 @@ mod discovery_http_failure_tests {
             assert_eq!(sc["restact_code"], json!("unauthenticated"), "{label}: {sc}");
         }
         // positive control: the intercept fired (discovery was asked every time)
-        assert!(
-            host.requests().iter().any(|r| r.path == "/.well-known/restact"),
-            "discovery must have been requested"
-        );
+        assert!(host.requests().iter().any(|r| r.path == "/.well-known/restact"), "discovery must have been requested");
     }
 
     async fn a_non_problem_http_failure_from_discovery_is_a_plain_tool_error_naming_the_status() {
@@ -9682,8 +7993,7 @@ mod discovery_http_failure_tests {
             let host = host_with_discovery(plain(status, "upstream melted")).await;
             let srv = server(&host.url);
             for (label, result) in run_all(&srv).await {
-                let result =
-                    result.unwrap_or_else(|e| panic!("{status} {label}: protocol error {e:?}"));
+                let result = result.unwrap_or_else(|e| panic!("{status} {label}: protocol error {e:?}"));
                 assert_eq!(result.is_error, Some(true), "{status} {label}");
                 let said = text(&result);
                 assert!(said.contains(&status.to_string()), "{status} {label}: {said}");
@@ -9729,12 +8039,7 @@ mod discovery_http_failure_tests {
     async fn a_too_large_discovery_document_stays_a_protocol_error() {
         let mut body = br#"{"x":""#.to_vec();
         body.resize(restact::host::DISCOVERY_BODY_CAP + 1, b'a');
-        let host = host_with_discovery((
-            200,
-            "content-type: application/json\r\n".to_string(),
-            body,
-        ))
-        .await;
+        let host = host_with_discovery((200, "content-type: application/json\r\n".to_string(), body)).await;
         let srv = server(&host.url);
         for (label, result) in run_all(&srv).await {
             let err = result.expect_err(label);
@@ -9754,7 +8059,6 @@ mod discovery_http_failure_tests {
         a_refused_discovery_connection_stays_a_protocol_error().await;
         a_too_large_discovery_document_stays_a_protocol_error().await;
     }
-
 }
 
 // A 2xx body is bounded by `RESTACT_MCP_MAX_BLOB_BYTES` on every inline result path
@@ -9835,40 +8139,30 @@ mod success_body_cap_tests {
         let get_object = tool(
             tokio::time::timeout(
                 PROMPT,
-                srv.call_builtin_data_tool_impl(
-                    tools::GET_OBJECT_TOOL_NAME,
-                    args(json!({"path": "art/thing"})),
-                    None,
-                ),
+                srv.call_builtin_data_tool_impl(tools::GET_OBJECT_TOOL_NAME, args(json!({"path": "art/thing"})), None),
             )
             .await
             .expect("get_object did not return: the body was read past the cap"),
         );
-        let resource = match tokio::time::timeout(
-            PROMPT,
-            srv.read_resource_impl(&format!("{url}/v1/art/thing"), None),
-        )
-        .await
-        .expect("resources/read did not return: the body was read past the cap")
+        let resource = match tokio::time::timeout(PROMPT, srv.read_resource_impl(&format!("{url}/v1/art/thing"), None))
+            .await
+            .expect("resources/read did not return: the body was read past the cap")
         {
             Ok(r) => Ok(serde_json::to_string(&r).unwrap()),
             Err(e) => Err(e.message.to_string()),
         };
         let verb = tool(
-            tokio::time::timeout(
-                PROMPT,
-                srv.call_invoke_verb_impl(args(json!({"route": "demo:shout"})), None),
-            )
-            .await
-            .expect("invoke_verb did not return: the body was read past the cap"),
+            tokio::time::timeout(PROMPT, srv.call_invoke_verb_impl(args(json!({"route": "demo:shout"})), None))
+                .await
+                .expect("invoke_verb did not return: the body was read past the cap"),
         );
         let discovered = tool(
             tokio::time::timeout(
                 PROMPT,
                 srv.call_discovered_verb_impl(&tools::tool_name_for_route("demo:shout"), None, None),
             )
-                .await
-                .expect("the discovered verb tool did not return: the body was read past the cap"),
+            .await
+            .expect("the discovered verb tool did not return: the body was read past the cap"),
         );
         vec![
             ("get_object", get_object),
@@ -9892,10 +8186,7 @@ mod success_body_cap_tests {
         let encoded = restact::cmdargs::base64_encode(&octets(CAP + 1));
         for (name, r) in paths(&srv, &host.url).await {
             assert_refused_naming_the_knob(name, &r);
-            assert!(
-                !r.as_ref().unwrap_err().contains(&encoded[..64]),
-                "{name}: the refusal must not carry the body"
-            );
+            assert!(!r.as_ref().unwrap_err().contains(&encoded[..64]), "{name}: the refusal must not carry the body");
         }
         let hit_object = host.requests().iter().any(|q| q.path == "/v1/art/thing");
         assert!(hit_object, "the object was requested, so the cap was exercised");
@@ -9942,9 +8233,7 @@ mod success_body_cap_tests {
                     } else {
                         ("application/octet-stream", vec![0xabu8; 1024 * 1024])
                     };
-                    let head = format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: {ctype}\r\nconnection: close\r\n\r\n"
-                    );
+                    let head = format!("HTTP/1.1 200 OK\r\ncontent-type: {ctype}\r\nconnection: close\r\n\r\n");
                     if sock.write_all(head.as_bytes()).await.is_err() {
                         return;
                     }
@@ -9969,7 +8258,6 @@ mod success_body_cap_tests {
         a_json_body_over_the_cap_is_refused_too().await;
         a_binary_body_at_the_cap_still_returns_inline_and_unchanged().await;
     }
-
 }
 
 /// How an HTTP verb's tool renders what the host answered (ADR-0161 Channel reach): the result
@@ -10002,7 +8290,13 @@ mod http_verb_result_tests {
 
     /// A host listing `demo:go` (an HTTP verb of `kind` granting `redirects`, answering the types in
     /// `produces`) and `demo:plain` (no `httpVerb`); every verb call answers `reply`.
-    async fn host(kind: &str, redirects: &str, produces: &[&str], output_schema: Option<Value>, reply: Reply) -> MockHost {
+    async fn host(
+        kind: &str,
+        redirects: &str,
+        produces: &[&str],
+        output_schema: Option<Value>,
+        reply: Reply,
+    ) -> MockHost {
         let http_verb = json!({"requestHeaders": [], "produces": produces, "redirects": redirects});
         let mut go = json!({"name": "go", "kind": kind, "httpVerb": http_verb});
         if let Some(s) = output_schema {
@@ -10062,7 +8356,10 @@ mod http_verb_result_tests {
         assert_eq!(sc(&r), json!({"status": 303, "location": "/v1/notes/1"}), "no contentType member, no body");
         assert_leads_with(&r, "the verb answered 303; Location: /v1/notes/1");
         assert!(!texts(&r)[0].contains("cross-origin"), "{:?}", texts(&r));
-        assert!(h.requests().iter().any(|q| q.method == "POST" && q.path == "/v1/demo:go"), "the 303 came from the verb route");
+        assert!(
+            h.requests().iter().any(|q| q.method == "POST" && q.path == "/v1/demo:go"),
+            "the 303 came from the verb route"
+        );
     }
 
     async fn a_granted_302_from_a_function_is_the_same_envelope() {
@@ -10075,7 +8372,8 @@ mod http_verb_result_tests {
 
     async fn a_cross_origin_location_is_marked_not_followed_in_the_text_and_kept_whole_in_the_envelope() {
         let target = "https://elsewhere.example/landing";
-        let h = host("action", "listed-origins", &PRODUCES, None, reply(303, &format!("location: {target}\r\n"), b"")).await;
+        let h = host("action", "listed-origins", &PRODUCES, None, reply(303, &format!("location: {target}\r\n"), b""))
+            .await;
         let r = call_tool(&h, "demo:go").await;
         assert_ne!(r.is_error, Some(true));
         assert_eq!(sc(&r), json!({"status": 303, "location": target}));
@@ -10086,7 +8384,14 @@ mod http_verb_result_tests {
     // ---- the success cases ----
 
     async fn a_201_with_a_location_and_no_body_is_status_and_location() {
-        let h = host("action", "none", &PRODUCES, Some(json!({"type": "object"})), reply(201, "location: /v1/notes/3\r\n", b"")).await;
+        let h = host(
+            "action",
+            "none",
+            &PRODUCES,
+            Some(json!({"type": "object"})),
+            reply(201, "location: /v1/notes/3\r\n", b""),
+        )
+        .await;
         let r = call_tool(&h, "demo:go").await;
         assert_ne!(r.is_error, Some(true), "{:?}", texts(&r));
         assert_eq!(sc(&r), json!({"status": 201, "location": "/v1/notes/3"}));
@@ -10095,7 +8400,14 @@ mod http_verb_result_tests {
 
     async fn a_204_and_a_bodiless_202_are_a_status_only_success() {
         for status in [204u16, 202] {
-            let h = host("action", "none", &PRODUCES, Some(json!({"type": "object", "properties": {"k": {"type": "string"}}})), reply(status, "", b"")).await;
+            let h = host(
+                "action",
+                "none",
+                &PRODUCES,
+                Some(json!({"type": "object", "properties": {"k": {"type": "string"}}})),
+                reply(status, "", b""),
+            )
+            .await;
             let r = call_tool(&h, "demo:go").await;
             assert_ne!(r.is_error, Some(true), "{status}: {:?}", texts(&r));
             assert_eq!(sc(&r), json!({"status": status}), "{status}");
@@ -10104,7 +8416,14 @@ mod http_verb_result_tests {
     }
 
     async fn the_status_is_the_one_received_never_a_member_of_the_body() {
-        let h = host("function", "none", &PRODUCES, None, reply(200, "content-type: application/json\r\n", br#"{"status": 404}"#)).await;
+        let h = host(
+            "function",
+            "none",
+            &PRODUCES,
+            None,
+            reply(200, "content-type: application/json\r\n", br#"{"status": 404}"#),
+        )
+        .await;
         let r = call_tool(&h, "demo:go").await;
         assert_ne!(r.is_error, Some(true));
         assert_eq!(sc(&r), json!({"status": 200, "body": {"status": 404}}));
@@ -10113,7 +8432,14 @@ mod http_verb_result_tests {
     }
 
     async fn a_text_body_is_the_body_member_and_follows_the_lead_in_the_text() {
-        let h = host("function", "none", &PRODUCES, None, reply(200, "content-type: text/plain; charset=utf-8\r\n", b"hello")).await;
+        let h = host(
+            "function",
+            "none",
+            &PRODUCES,
+            None,
+            reply(200, "content-type: text/plain; charset=utf-8\r\n", b"hello"),
+        )
+        .await;
         let r = call_tool(&h, "demo:go").await;
         assert_eq!(sc(&r), json!({"status": 200, "body": "hello"}));
         assert_leads_with(&r, "the verb answered 200");
@@ -10131,7 +8457,8 @@ mod http_verb_result_tests {
     }
 
     async fn an_array_body_is_the_body_member_when_no_object_output_is_declared() {
-        let h = host("function", "none", &PRODUCES, None, reply(200, "content-type: application/json\r\n", b"[1,2]")).await;
+        let h =
+            host("function", "none", &PRODUCES, None, reply(200, "content-type: application/json\r\n", b"[1,2]")).await;
         let r = call_tool(&h, "demo:go").await;
         assert_ne!(r.is_error, Some(true));
         assert_eq!(sc(&r), json!({"status": 200, "body": [1, 2]}));
@@ -10141,7 +8468,14 @@ mod http_verb_result_tests {
     /// `Location` the agent needs and carries no `body` member.
     async fn a_non_object_body_against_a_declared_object_keeps_the_envelope_in_the_error() {
         let declared = Some(json!({"type": "object", "properties": {"n": {"type": "integer"}}}));
-        let h = host("action", "none", &PRODUCES, declared, reply(201, "location: /v1/orders/42\r\ncontent-type: text/plain\r\n", b"created")).await;
+        let h = host(
+            "action",
+            "none",
+            &PRODUCES,
+            declared,
+            reply(201, "location: /v1/orders/42\r\ncontent-type: text/plain\r\n", b"created"),
+        )
+        .await;
         let r = call_tool(&h, "demo:go").await;
         assert_eq!(r.is_error, Some(true), "{:?}", texts(&r));
         assert_eq!(sc(&r), json!({"status": 201, "location": "/v1/orders/42"}));
@@ -10157,12 +8491,26 @@ mod http_verb_result_tests {
     /// a tool error naming the schema, and an object body passes.
     async fn a_declared_object_output_makes_a_non_object_body_a_tool_error() {
         let declared = Some(json!({"type": "object", "properties": {"n": {"type": "integer"}}}));
-        let h = host("function", "none", &PRODUCES, declared.clone(), reply(200, "content-type: application/json\r\n", b"[1,2]")).await;
+        let h = host(
+            "function",
+            "none",
+            &PRODUCES,
+            declared.clone(),
+            reply(200, "content-type: application/json\r\n", b"[1,2]"),
+        )
+        .await;
         let r = call_tool(&h, "demo:go").await;
         assert_eq!(r.is_error, Some(true), "{:?}", sc(&r));
         assert!(texts(&r).join("\n").contains("outputSchema"), "{:?}", texts(&r));
 
-        let h = host("function", "none", &PRODUCES, declared, reply(200, "content-type: application/json\r\n", br#"{"n": 3}"#)).await;
+        let h = host(
+            "function",
+            "none",
+            &PRODUCES,
+            declared,
+            reply(200, "content-type: application/json\r\n", br#"{"n": 3}"#),
+        )
+        .await;
         let r = call_tool(&h, "demo:go").await;
         assert_ne!(r.is_error, Some(true), "control: an object body passes: {:?}", texts(&r));
         assert_eq!(sc(&r), json!({"status": 200, "body": {"n": 3}}));
@@ -10171,7 +8519,8 @@ mod http_verb_result_tests {
     // ---- the verb's own error, and whose error it is ----
 
     async fn a_409_in_a_produced_type_is_a_tool_error_carrying_the_envelope() {
-        let h = host("action", "none", &PRODUCES, None, reply(409, "content-type: text/plain\r\n", b"already exists")).await;
+        let h = host("action", "none", &PRODUCES, None, reply(409, "content-type: text/plain\r\n", b"already exists"))
+            .await;
         let r = call_tool(&h, "demo:go").await;
         assert_eq!(r.is_error, Some(true));
         assert_eq!(sc(&r), json!({"status": 409, "body": "already exists"}));
@@ -10184,7 +8533,11 @@ mod http_verb_result_tests {
         let h = host("action", "none", &PRODUCES, None, reply(409, "content-type: text/plain\r\n", &big)).await;
         let r = call_tool(&h, "demo:go").await;
         assert_eq!(r.is_error, Some(true));
-        assert!(texts(&r).iter().any(|t| t.contains("truncated at 64 KiB")), "{:?}", texts(&r).iter().map(|t| t.len()).collect::<Vec<_>>());
+        assert!(
+            texts(&r).iter().any(|t| t.contains("truncated at 64 KiB")),
+            "{:?}",
+            texts(&r).iter().map(|t| t.len()).collect::<Vec<_>>()
+        );
         assert_eq!(meta(&r)["truncated"], true);
         let small = host("action", "none", &PRODUCES, None, reply(409, "content-type: text/plain\r\n", b"short")).await;
         assert!(meta(&call_tool(&small, "demo:go").await).get("truncated").is_none());
@@ -10192,7 +8545,14 @@ mod http_verb_result_tests {
 
     async fn every_status_a_verb_may_answer_at_400_or_more_is_its_own_when_produced() {
         for status in [400u16, 403, 404, 409, 410, 415, 422] {
-            let h = host("action", "none", &PRODUCES, None, reply(status, "content-type: application/json\r\n", br#"{"why":"x"}"#)).await;
+            let h = host(
+                "action",
+                "none",
+                &PRODUCES,
+                None,
+                reply(status, "content-type: application/json\r\n", br#"{"why":"x"}"#),
+            )
+            .await;
             let r = call_tool(&h, "demo:go").await;
             assert_eq!(r.is_error, Some(true), "{status}");
             assert_leads_with(&r, &format!("the verb answered {status}"));
@@ -10211,7 +8571,9 @@ mod http_verb_result_tests {
         ];
         for (label, status, ct, produces) in cases {
             let headers = if ct.is_empty() { String::new() } else { format!("content-type: {ct}\r\n") };
-            let h = host("action", "none", produces, None, reply(status, &headers, b"Failed to parse the request body")).await;
+            let h =
+                host("action", "none", produces, None, reply(status, &headers, b"Failed to parse the request body"))
+                    .await;
             let r = call_tool(&h, "demo:go").await;
             assert_eq!(r.is_error, Some(true), "{label}");
             let all = texts(&r).join("\n");
@@ -10221,7 +8583,8 @@ mod http_verb_result_tests {
     }
 
     async fn a_plain_verbs_error_is_never_the_verbs_own_even_in_a_produced_looking_type() {
-        let h = host("action", "none", &PRODUCES, None, reply(409, "content-type: text/plain\r\n", b"already exists")).await;
+        let h = host("action", "none", &PRODUCES, None, reply(409, "content-type: text/plain\r\n", b"already exists"))
+            .await;
         let r = call_tool(&h, "demo:plain").await;
         assert_eq!(r.is_error, Some(true));
         let all = texts(&r).join("\n");
@@ -10232,7 +8595,8 @@ mod http_verb_result_tests {
     /// problem shape and its host-attested code.
     async fn a_server_refusal_keeps_its_problem_shape() {
         let body = br#"{"status":429,"restact_code":"cpu-budget","detail":"over budget"}"#;
-        let h = host("action", "none", &PRODUCES, None, reply(429, "content-type: application/problem+json\r\n", body)).await;
+        let h = host("action", "none", &PRODUCES, None, reply(429, "content-type: application/problem+json\r\n", body))
+            .await;
         let r = call_tool(&h, "demo:go").await;
         assert_eq!(r.is_error, Some(true));
         assert_eq!(sc(&r)["restact_code"], "cpu-budget", "{:?}", sc(&r));
@@ -10248,7 +8612,9 @@ mod http_verb_result_tests {
         assert_eq!(m["status"], 303, "{m}");
         assert_eq!(m["location"], "/v1/notes/1", "{m}");
 
-        let h = host("function", "none", &PRODUCES, None, reply(200, "content-type: text/plain; charset=utf-8\r\n", b"hi")).await;
+        let h =
+            host("function", "none", &PRODUCES, None, reply(200, "content-type: text/plain; charset=utf-8\r\n", b"hi"))
+                .await;
         let r = call_tool(&h, "demo:go").await;
         let m = meta(&r);
         assert_eq!(m["status"], 200, "{m}");
@@ -10257,18 +8623,31 @@ mod http_verb_result_tests {
     }
 
     async fn a_plain_verbs_result_keeps_the_d8_shape() {
-        let h = host("function", "none", &PRODUCES, None, reply(200, "content-type: application/json\r\n", br#"{"shout":"HI!"}"#)).await;
+        let h = host(
+            "function",
+            "none",
+            &PRODUCES,
+            None,
+            reply(200, "content-type: application/json\r\n", br#"{"shout":"HI!"}"#),
+        )
+        .await;
         let r = call_tool(&h, "demo:plain").await;
         assert_ne!(r.is_error, Some(true));
         assert_eq!(sc(&r), json!({"shout": "HI!"}), "the body itself, no envelope");
         assert_eq!(texts(&r), vec![r#"{"shout":"HI!"}"#.to_string()]);
-        assert!(serde_json::to_value(&r).unwrap().get("_meta").is_none_or(|m| m.get("restact/http-response").is_none()));
+        assert!(serde_json::to_value(&r)
+            .unwrap()
+            .get("_meta")
+            .is_none_or(|m| m.get("restact/http-response").is_none()));
     }
 
     async fn invoke_verb_renders_an_http_verb_the_same_way() {
         let h = host("action", "same-origin", &PRODUCES, None, reply(303, "location: /v1/notes/1\r\n", b"")).await;
         let srv = server(&h.url);
-        let args = match json!({"route": "demo:go"}) { Value::Object(m) => Some(m), _ => None };
+        let args = match json!({"route": "demo:go"}) {
+            Value::Object(m) => Some(m),
+            _ => None,
+        };
         let r = bounded(srv.call_invoke_verb_impl(args, None)).await.expect("a result");
         assert_ne!(r.is_error, Some(true));
         assert_eq!(sc(&r), json!({"status": 303, "location": "/v1/notes/1"}));
@@ -10309,7 +8688,6 @@ mod http_verb_result_tests {
         a_plain_verbs_result_keeps_the_d8_shape().await;
         invoke_verb_renders_an_http_verb_the_same_way().await;
     }
-
 }
 
 /// A verify-gated receiver is reachable only by a signed delivery (ADR-0161 D22, Channel reach):
@@ -10325,7 +8703,17 @@ mod webhook_verb_tests {
 
     fn server(url: &str) -> BridgeServer {
         let host = HostClient::new(url, None).unwrap();
-        BridgeServer::new(vec![host], vec!["default".to_string()], false, true, true, None, vec![None], vec![true], crate::mcp::foreign::ForeignActions::Allow)
+        BridgeServer::new(
+            vec![host],
+            vec!["default".to_string()],
+            false,
+            true,
+            true,
+            None,
+            vec![None],
+            vec![true],
+            crate::mcp::foreign::ForeignActions::Allow,
+        )
     }
 
     fn hook_descriptor() -> Value {
@@ -10343,9 +8731,17 @@ mod webhook_verb_tests {
             let path = req.path.split('?').next().unwrap_or("");
             match (req.method.as_str(), path) {
                 ("GET", "/.well-known/restact") => json_reply(200, &doc),
-                ("GET", "/v1/demo:hook/meta") => json_reply(200, &json!({"route": "demo:hook", "verb": hook_descriptor()})),
-                ("GET", "/v1/demo:hook/policy") => json_reply(200, &json!({"owner": "alice", "read": "public", "execute": "public", "write": "owner"})),
-                _ => (403, "content-type: application/problem+json\r\n".to_string(), br#"{"title":"signature-invalid","status":403}"#.to_vec()),
+                ("GET", "/v1/demo:hook/meta") => {
+                    json_reply(200, &json!({"route": "demo:hook", "verb": hook_descriptor()}))
+                }
+                ("GET", "/v1/demo:hook/policy") => {
+                    json_reply(200, &json!({"owner": "alice", "read": "public", "execute": "public", "write": "owner"}))
+                }
+                _ => (
+                    403,
+                    "content-type: application/problem+json\r\n".to_string(),
+                    br#"{"title":"signature-invalid","status":403}"#.to_vec(),
+                ),
             }
         })
         .await
@@ -10359,7 +8755,10 @@ mod webhook_verb_tests {
     /// verb: an unsigned call could only ever be refused, and the bridge holds no key to sign one.
     async fn invoke_verb_offers_no_recipe_for_a_verify_gated_verb() {
         let h = host().await;
-        let args = match json!({"route": "demo:hook"}) { Value::Object(m) => Some(m), _ => None };
+        let args = match json!({"route": "demo:hook"}) {
+            Value::Object(m) => Some(m),
+            _ => None,
+        };
         let r = bounded(server(&h.url).call_invoke_verb_impl(args, None)).await;
         let refused = match &r {
             Err(e) => e.message.to_string(),
@@ -10379,13 +8778,21 @@ mod webhook_verb_tests {
     /// The verb's own descriptor read says it is reachable only by a signed delivery.
     async fn get_verb_says_a_verify_gated_verb_is_reachable_by_signed_deliveries_only() {
         let h = host().await;
-        let args = match json!({"object": "demo", "verb": "hook"}) { Value::Object(m) => Some(m), _ => None };
-        let r = bounded(server(&h.url).call_admin_tool_impl(admin_tools::GET_VERB, args, None)).await.expect("a result");
+        let args = match json!({"object": "demo", "verb": "hook"}) {
+            Value::Object(m) => Some(m),
+            _ => None,
+        };
+        let r =
+            bounded(server(&h.url).call_admin_tool_impl(admin_tools::GET_VERB, args, None)).await.expect("a result");
         assert_ne!(r.is_error, Some(true), "{}", texts(&r));
         let sc = r.structured_content.clone().unwrap_or(Value::Null);
         assert_eq!(sc["reachable"], json!(SIGNED_ONLY), "{sc}");
         assert!(texts(&r).contains(SIGNED_ONLY), "{}", texts(&r));
-        assert_eq!(sc["verb"]["httpVerb"]["verify"], json!({"scheme": "github"}), "the descriptor is still there: {sc}");
+        assert_eq!(
+            sc["verb"]["httpVerb"]["verify"],
+            json!({"scheme": "github"}),
+            "the descriptor is still there: {sc}"
+        );
     }
 
     #[tokio::test]
@@ -10393,7 +8800,6 @@ mod webhook_verb_tests {
         invoke_verb_offers_no_recipe_for_a_verify_gated_verb().await;
         get_verb_says_a_verify_gated_verb_is_reachable_by_signed_deliveries_only().await;
     }
-
 }
 
 #[cfg(test)]
@@ -10479,10 +8885,8 @@ mod tool_name_pin_tests {
         mock_router(move |req| {
             let path = req.path.split('?').next().unwrap_or("");
             if req.method == "GET" && path == DISCOVERY {
-                let verbs: Vec<_> = routes
-                    .iter()
-                    .map(|r| json!({"route": r, "verb": {"name": "run", "kind": "function"}}))
-                    .collect();
+                let verbs: Vec<_> =
+                    routes.iter().map(|r| json!({"route": r, "verb": {"name": "run", "kind": "function"}})).collect();
                 return json_reply(200, &json!({"service": {}, "verbs": verbs}));
             }
             json_reply(200, &json!({}))
@@ -10509,10 +8913,9 @@ mod tool_name_pin_tests {
     async fn the_bare_name_of_a_newly_contested_route_wakes_a_listen_stream_at_most_once_a_second() {
         let host = host_listing(&[VICTIM, SQUATTER]).await;
         // A window no test outlasts: the second wake is refused whatever the machine's speed.
-        let srv = server_for(&host.url)
-            .with_listeners(std::sync::Arc::new(crate::mcp::listen::Listeners::with_wake_window(
-                std::time::Duration::from_secs(3600),
-            )));
+        let srv = server_for(&host.url).with_listeners(std::sync::Arc::new(
+            crate::mcp::listen::Listeners::with_wake_window(std::time::Duration::from_secs(3600)),
+        ));
         let mut slot = srv.listeners.acquire().expect("slot");
         let bare = tools::tool_name_for_route(VICTIM);
         let result = bounded(srv.call_discovered_verb_impl(&bare, None, None)).await;
@@ -10556,7 +8959,6 @@ mod tool_name_pin_tests {
             the_bare_name_of_a_newly_contested_route_wakes_a_listen_stream_at_most_once_a_second(),
         );
     }
-
 }
 
 #[cfg(test)]
@@ -10602,10 +9004,7 @@ mod foreign_action_tests {
             let path = req.path.split('?').next().unwrap_or("");
             if req.method == "GET" && path == DISCOVERY {
                 let auth = req.header("authorization").map(str::to_owned);
-                return json_reply(
-                    200,
-                    &json!({"service": {"features": features}, "verbs": verbs(auth.as_deref())}),
-                );
+                return json_reply(200, &json!({"service": {"features": features}, "verbs": verbs(auth.as_deref())}));
             }
             if req.method == "OPTIONS" {
                 return (204, "allow: POST, OPTIONS\r\n".to_string(), Vec::new());
@@ -10670,12 +9069,7 @@ mod foreign_action_tests {
     fn said(r: &Result<CallToolResult, McpError>) -> String {
         match r {
             Err(e) => e.message.to_string(),
-            Ok(r) => r
-                .content
-                .iter()
-                .filter_map(|c| c.as_text().map(|t| t.text.clone()))
-                .collect::<Vec<_>>()
-                .join(" "),
+            Ok(r) => r.content.iter().filter_map(|c| c.as_text().map(|t| t.text.clone())).collect::<Vec<_>>().join(" "),
         }
     }
 
@@ -10773,13 +9167,21 @@ mod foreign_action_tests {
         let srv = server(&host, ForeignActions::ReadOnly, None);
         call_route(&srv, "docs/{id}:render", json!({"__path": "docs/a1"}), Some("bob")).await.unwrap();
         call_route(&srv, "docs/{id}:render", json!({"__path": "docs/b1"}), Some("bob")).await.unwrap();
-        assert_eq!(scope_sent(&host), vec![Some("none".to_string()), None], "the shadowed path is scoped, the other is not");
+        assert_eq!(
+            scope_sent(&host),
+            vec![Some("none".to_string()), None],
+            "the shadowed path is scoped, the other is not"
+        );
         // And the other way round: the caller's exact entry over a foreign template.
         let host = host_of(WITH_SCOPE, both(true)).await;
         let srv = server(&host, ForeignActions::ReadOnly, None);
         call_route(&srv, "docs/{id}:render", json!({"__path": "docs/a1"}), Some("bob")).await.unwrap();
         call_route(&srv, "docs/{id}:render", json!({"__path": "docs/b1"}), Some("bob")).await.unwrap();
-        assert_eq!(scope_sent(&host), vec![None, Some("none".to_string())], "the marker of the matched entry decides, not the template's");
+        assert_eq!(
+            scope_sent(&host),
+            vec![None, Some("none".to_string())],
+            "the marker of the matched entry decides, not the template's"
+        );
     }
 
     async fn a_route_in_no_listing_entry_is_foreign() {
@@ -10823,7 +9225,11 @@ mod foreign_action_tests {
                     let srv = server(&host, mode, None);
                     let r = call_route(&srv, route, json!({}), Some("bob")).await;
                     assert!(!refused(&r), "{mode:?} {route}: {}", said(&r));
-                    assert_eq!(scope_sent(&host), unscoped(), "{mode:?} {route}: no header, a scope does nothing for these");
+                    assert_eq!(
+                        scope_sent(&host),
+                        unscoped(),
+                        "{mode:?} {route}: no header, a scope does nothing for these"
+                    );
                 }
             }
         }
@@ -11045,10 +9451,7 @@ mod foreign_action_tests {
         let with = host_of(WITH_SCOPE, verbs.clone()).await;
         let without = host_of(NO_SCOPE, verbs).await;
         let srv = BridgeServer::new(
-            vec![
-                HostClient::new(&with.url, None).unwrap(),
-                HostClient::new(&without.url, None).unwrap(),
-            ],
+            vec![HostClient::new(&with.url, None).unwrap(), HostClient::new(&without.url, None).unwrap()],
             vec!["a".to_string(), "b".to_string()],
             true,
             true,
@@ -11069,7 +9472,8 @@ mod foreign_action_tests {
     // ---- the data tools: accessor dispatch ----
 
     async fn put(srv: &BridgeServer, path: &str, bearer: Option<&str>) -> Result<CallToolResult, McpError> {
-        bounded(srv.call_builtin_data_tool_impl("put_object", obj(json!({"path": path, "value": {"a": 1}})), bearer)).await
+        bounded(srv.call_builtin_data_tool_impl("put_object", obj(json!({"path": path, "value": {"a": 1}})), bearer))
+            .await
     }
 
     async fn delete(srv: &BridgeServer, path: &str, bearer: Option<&str>) -> Result<CallToolResult, McpError> {
@@ -11103,7 +9507,11 @@ mod foreign_action_tests {
         put(&srv, "docs/a1", Some("bob")).await.unwrap();
         delete(&srv, "docs/a1", Some("bob")).await.unwrap();
         let own = Some("\"docs/a1\"".to_string());
-        assert_eq!(scope_sent(&host), vec![own.clone(), own], "a data request names no verb, so the listing never lifts the scope");
+        assert_eq!(
+            scope_sent(&host),
+            vec![own.clone(), own],
+            "a data request names no verb, so the listing never lifts the scope"
+        );
     }
 
     async fn allow_and_no_bearer_leave_object_writes_unscoped() {
@@ -11138,7 +9546,11 @@ mod foreign_action_tests {
 
     // ---- registrations ----
 
-    async fn create_schedule(srv: &BridgeServer, target: &str, bearer: Option<&str>) -> Result<CallToolResult, McpError> {
+    async fn create_schedule(
+        srv: &BridgeServer,
+        target: &str,
+        bearer: Option<&str>,
+    ) -> Result<CallToolResult, McpError> {
         bounded(srv.call_admin_tool_impl(
             "create_schedule",
             obj(json!({"target": target, "intervalSeconds": 60})),
@@ -11147,7 +9559,11 @@ mod foreign_action_tests {
         .await
     }
 
-    async fn create_subscription(srv: &BridgeServer, target: &str, bearer: Option<&str>) -> Result<CallToolResult, McpError> {
+    async fn create_subscription(
+        srv: &BridgeServer,
+        target: &str,
+        bearer: Option<&str>,
+    ) -> Result<CallToolResult, McpError> {
         bounded(srv.call_admin_tool_impl(
             "create_subscription",
             obj(json!({"target": target, "topic": "rooms/lobby"})),
@@ -11236,7 +9652,13 @@ mod foreign_action_tests {
         for route in ["notes/:go", "/notes:go", "docs//a1:go", "/:go"] {
             let r = invoke(&srv, route, Some("bob")).await;
             if !refused(&r) {
-                assert_eq!(scope_sent(&host).last(), Some(&Some("none".to_string())), "{route}: sent unscoped: {} {:?}", said(&r), host.requests());
+                assert_eq!(
+                    scope_sent(&host).last(),
+                    Some(&Some("none".to_string())),
+                    "{route}: sent unscoped: {} {:?}",
+                    said(&r),
+                    host.requests()
+                );
             }
         }
         assert!(
@@ -11388,5 +9810,4 @@ mod foreign_action_tests {
         invoke_verb_appends_the_missing_echo_warning_too().await;
         a_403_under_the_scope_carries_the_note().await;
     }
-
 }

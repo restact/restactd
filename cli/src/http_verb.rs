@@ -10,11 +10,7 @@ const VERB_STATUSES: [u16; 7] = [400, 403, 404, 409, 410, 415, 422];
 /// Whether an error answer is the verb's own: its discovery entry carries `httpVerb`, the status is
 /// one a verb may answer at 400 or more, and the content type is one `httpVerb.produces` lists.
 /// Anything else may have come from the server or a proxy in front of it, so it is only "HTTP NNN".
-pub fn is_verbs_own_error(
-    verb: Option<&VerbDescriptor>,
-    status: u16,
-    content_type: Option<&str>,
-) -> bool {
+pub fn is_verbs_own_error(verb: Option<&VerbDescriptor>, status: u16, content_type: Option<&str>) -> bool {
     let Some(http) = verb.and_then(|v| v.http_verb.as_ref()) else {
         return false;
     };
@@ -38,10 +34,7 @@ pub fn redirect_admitted(verb: &VerbDescriptor, status: u16) -> bool {
     if h.redirects.as_deref().is_none_or(|r| r == "none") {
         return false;
     }
-    matches!(
-        (status, verb.kind),
-        (302, VerbKind::Function) | (303, VerbKind::Action)
-    )
+    matches!((status, verb.kind), (302, VerbKind::Function) | (303, VerbKind::Action))
 }
 
 /// The media type before any `;` parameter, lowercased.
@@ -55,10 +48,7 @@ pub fn find_verb<'a>(doc: &'a DiscoveryDoc, route: &str) -> Option<&'a VerbDescr
 }
 
 /// [`find_verb`] over any listing of `(route text, value)` pairs.
-pub fn find_in<'a, T>(
-    entries: impl IntoIterator<Item = (&'a str, T)>,
-    route: &str,
-) -> Option<T> {
+pub fn find_in<'a, T>(entries: impl IntoIterator<Item = (&'a str, T)>, route: &str) -> Option<T> {
     let mut best: Option<(&str, T)> = None;
     for (text, value) in entries {
         if text == route {

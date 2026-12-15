@@ -82,8 +82,8 @@
 //! GREEN, attack A25):
 //! - **STDERR_ALLOWLIST**: the fragment is a SUBSTRING of the site's own raw
 //!   source text (the macro call, or a bare handle's source line).
-//! - **STDOUT_RESIDUAL_D3**: the fragment is matched by WHITESPACE-NORMALIZED
-//!   EQUALITY against the site's whole raw source text -- literal plus every
+//! - **STDOUT_RESIDUAL_D3**: the fragment is matched by TOKEN-NORMALIZED
+//!   EQUALITY (layout and trailing commas ignored, literals kept byte for byte) against the site's whole raw source text -- literal plus every
 //!   argument, so a call spelled with the same literal but a changed,
 //!   dropped or added argument list is a new, unlisted offender rather than
 //!   a silent match.
@@ -118,7 +118,6 @@
 //! D3 residual, recorded at close-out) and are NOT converted. GREEN today.
 //!
 //! Run with `cd host && cargo test --test adr0100_otel -- adr0100_b6_c7b_print_allowlist::`.
-
 
 use crate::private_tempdir;
 
@@ -173,7 +172,7 @@ const STDERR_ALLOWLIST: &[Entry] = &[
     ("src/worker.rs", r#"eprintln!("restactd worker: the artifact channel failed; exiting")"#, "a worker whose query exchange broke ends before the guest can see an error and write; stderr is its diagnostic channel and stdout stays frames (ADR-0180 D4)"),
     ("src/worker.rs", r#"eprintln!("{msg}")"#, "a worker refusing to run unconfined or orphaned must say so on stderr whatever RESTACT_LOG filters, and stdout stays the response's (ADR-0177)"),
     ("src/worker.rs", r#"eprintln!("{P} threads="#, "debug-builds-only worker self-description for the confinement tests, stderr (ADR-0177)"),
-    ("src/worker.rs", r#"eprintln!("{P} oom_score_adj="#, "debug-builds-only worker self-description for the confinement tests, stderr (ADR-0177)"),
+    ("src/worker.rs", r#""{P} oom_score_adj="#, "debug-builds-only worker self-description for the confinement tests, stderr (ADR-0177)"),
     ("src/worker.rs", r#"eprintln!("{P} seccomp="#, "debug-builds-only worker self-description for the confinement tests, stderr (ADR-0177)"),
     ("src/worker.rs", r#"eprintln!("{P} fds="#, "debug-builds-only worker self-description for the confinement tests, stderr (ADR-0177)"),
     ("src/worker.rs", r#"eprintln!("{P} read {path}: "#, "debug-builds-only worker self-description for the confinement tests, stderr (ADR-0177)"),
@@ -723,7 +722,12 @@ fn scan_source(file: &str, src: &str) -> (Vec<PrintSite>, Vec<String>) {
                 // place the real macro name is still visible.
                 let before = skip_ws_back(b, start);
                 if before >= 2 && &b[before - 2..before] == b"::" {
-                    sites.push(PrintSite { file: file.to_string(), line: line_of(start), family, text: whole_line(start) });
+                    sites.push(PrintSite {
+                        file: file.to_string(),
+                        line: line_of(start),
+                        family,
+                        text: whole_line(start),
+                    });
                 }
             }
             continue;
@@ -823,11 +827,7 @@ fn production_print_sites_in(src_dir: &Path, base: &Path) -> (Vec<PrintSite>, BT
         }
         scanned.push((f.clone(), sites));
     }
-    let sites = scanned
-        .into_iter()
-        .filter(|(f, _)| !excluded.contains(f))
-        .flat_map(|(_, s)| s)
-        .collect();
+    let sites = scanned.into_iter().filter(|(f, _)| !excluded.contains(f)).flat_map(|(_, s)| s).collect();
     (sites, excluded)
 }
 
@@ -835,19 +835,66 @@ fn production_print_sites() -> (Vec<PrintSite>, BTreeSet<PathBuf>) {
     production_print_sites_in(&host_dir().join("src"), &host_dir())
 }
 
-/// Sites of `family` not matched by any `allow` entry, plus every entry
-/// that does not match EXACTLY one site of that family.
-/// Collapse every run of whitespace to a single space, so a multi-line
-/// call's own source layout never matters to an equality check.
+/// Reduce a call's source text to its tokens, so rustfmt's layout never matters to an equality
+/// check: outside a string or char literal, whitespace is dropped (kept as one space only
+/// between two identifier characters) and a trailing comma before a closing delimiter is
+/// dropped. Inside a literal every byte is kept, so a changed message, a changed argument or
+/// changed spacing inside the message is still a difference.
 fn normalize_ws(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    let b = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i = 0;
+    let mut pending_space = false;
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_whitespace() {
+            pending_space = true;
+            i += 1;
+            continue;
+        }
+        // A trailing comma directly before `)`, `]` or `}` is layout (rustfmt adds and removes it).
+        if matches!(c, b')' | b']' | b'}') && out.last() == Some(&b',') {
+            out.pop();
+        }
+        if pending_space && out.last().is_some_and(|&p| is_ident_byte(p)) && is_ident_byte(c) {
+            out.push(b' ');
+        }
+        pending_space = false;
+        // A string literal, or a char literal holding a quote or an escape, is copied verbatim.
+        let lit_end = match c {
+            b'"' => {
+                let mut j = i + 1;
+                while j < b.len() && b[j] != b'"' {
+                    j += if b[j] == b'\\' { 2 } else { 1 };
+                }
+                Some((j + 1).min(b.len()))
+            }
+            b'\'' if b.get(i + 1) == Some(&b'\\') => {
+                // Skip the escaped byte (so `'\''` ends at its closing quote), then scan to it.
+                let mut j = i + 3;
+                while j < b.len() && b[j] != b'\'' {
+                    j += 1;
+                }
+                Some((j + 1).min(b.len()))
+            }
+            b'\'' if b.get(i + 2) == Some(&b'\'') => Some(i + 3),
+            _ => None,
+        };
+        let end = lit_end.unwrap_or(i + 1);
+        out.extend_from_slice(&b[i..end]);
+        i = end;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Sites of `family` not matched by any `allow` entry, plus every entry
+/// that does not match EXACTLY one site of that family.
+///
 /// (m-5) The two lists match differently. STDERR_ALLOWLIST
 /// matches a fragment as a SUBSTRING of the site's raw text (some stderr
 /// entries are deliberately partial: a bare handle reference, or a
 /// `\`-continued literal's first line). STDOUT_RESIDUAL_D3 matches by
-/// WHITESPACE-NORMALIZED EQUALITY against the site's WHOLE call text, literal
+/// TOKEN-NORMALIZED EQUALITY (layout and trailing commas ignored) against the site's WHOLE call text, literal
 /// plus every argument, so a call that keeps its literal but gains, drops or
 /// changes an argument (attack A25: a secret env var appended as a second
 /// argument) is a new, unlisted offender rather than a silent match.
@@ -949,7 +996,10 @@ fn b6c7b_scanner_real_tree_excludes_test_files_and_scans_past_inline_test_module
     let mw = std::fs::read_to_string(src.join("server/middleware.rs")).expect("read server/middleware.rs");
     let mw_items = find_test_items(&blank_comments_and_literals(&mw));
     let cors = mw.find("mod cors_tests {").expect("server/middleware.rs's cors_tests");
-    assert!(mw_items.regions.iter().any(|&(s, e)| s <= cors && cors < e), "cors_tests must be recognized as a test region");
+    assert!(
+        mw_items.regions.iter().any(|&(s, e)| s <= cors && cors < e),
+        "cors_tests must be recognized as a test region"
+    );
 
     // secrets.rs's `#[cfg(test)] pub(crate) mod conformance {` (the review
     // n-7: the column-0 convention missed it).
@@ -1094,8 +1144,18 @@ fn b6c7b_check_family_flags_a_duplicated_allowlisted_fragment_shared_by_two_site
     // accepted.
     let allow: &[Entry] = &[("a.rs", r#"eprintln!("dup")"#, "test entry")];
     let sites = vec![
-        PrintSite { file: "a.rs".to_string(), line: 1, family: Family::Stderr, text: r#"eprintln!("dup")"#.to_string() },
-        PrintSite { file: "a.rs".to_string(), line: 2, family: Family::Stderr, text: r#"eprintln!("dup")"#.to_string() },
+        PrintSite {
+            file: "a.rs".to_string(),
+            line: 1,
+            family: Family::Stderr,
+            text: r#"eprintln!("dup")"#.to_string(),
+        },
+        PrintSite {
+            file: "a.rs".to_string(),
+            line: 2,
+            family: Family::Stderr,
+            text: r#"eprintln!("dup")"#.to_string(),
+        },
     ];
     let (offenders, bad) = check_family(&sites, Family::Stderr, allow);
     assert!(offenders.is_empty(), "both sites match the allowlist fragment, so neither is an offender: {offenders:?}");
@@ -1142,11 +1202,36 @@ fn b6c7b_stdout_allowlist_matches_the_whole_call_so_a_new_argument_is_not_silent
         file: "a.rs".to_string(),
         line: 2,
         family: Family::Stdout,
-        text: r#"println!("object binding: {}", posture, std::env::var("SENTINEL").unwrap_or_default())"#
-            .to_string(),
+        text: r#"println!("object binding: {}", posture, std::env::var("SENTINEL").unwrap_or_default())"#.to_string(),
     };
     let (offenders2, _) = check_family(&[leaked], Family::Stdout, allow);
-    assert_eq!(offenders2.len(), 1, "a call with a new argument must be an offender, not silently matched: {offenders2:?}");
+    assert_eq!(
+        offenders2.len(),
+        1,
+        "a call with a new argument must be an offender, not silently matched: {offenders2:?}"
+    );
+}
+
+#[test]
+fn b6c7b_stdout_allowlist_ignores_rustfmt_layout_but_not_the_message_or_arguments() {
+    // A quote char literal must not open a string: the text after it is still compared.
+    assert_ne!(normalize_ws(r#"println!("{}", '\'')"#), normalize_ws(r#"println!("{}", '\'' , x)"#));
+    assert_eq!(normalize_ws("println!(\"{}\", '\\'' )"), normalize_ws("println!(\"{}\",'\\'',)"));
+    // A space and a tab char literal right after an escaped quote stay distinct.
+    assert_ne!(normalize_ws("println!(\"{}{}\", ('\\'',' '))"), normalize_ws("println!(\"{}{}\", ('\\'','\t'))"));
+    let entry =
+        "println!(\n            \"accessor dispatch: {}\",\n            if on { \"on\" } else { \"off\" }\n        )";
+    let formatted = r#"println!("accessor dispatch: {}", if on { "on" } else { "off" })"#;
+    assert_eq!(normalize_ws(entry), normalize_ws(formatted), "layout alone must not matter");
+    for changed in [
+        r#"println!("accessor dispatch: {}", if on { "on" } else { "off" }, secret)"#,
+        r#"println!("accessor  dispatch: {}", if on { "on" } else { "off" })"#,
+        r#"println!("accessor dispatch: {}", if on { "on" } else { "of f" })"#,
+        r#"println!("accessor dispatch: {}", if on { "on" } else { "off" }) ; x"#,
+        r#"println!("accessor dispatch: {}", ifon { "on" } else { "off" })"#,
+    ] {
+        assert_ne!(normalize_ws(entry), normalize_ws(changed), "a real change must still differ: {changed}");
+    }
 }
 
 /// restact#478: clap must never print by itself (its `.exit()`, `.print()`, `parse()` and
@@ -1154,8 +1239,8 @@ fn b6c7b_stdout_allowlist_matches_the_whole_call_so_a_new_argument_is_not_silent
 /// explicitly. Fails while `host/src/cli.rs` does not exist.
 fn cli_478_cli_rs_never_lets_clap_print_or_exit() {
     let path = host_dir().join("src").join("cli.rs");
-    let src = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("host/src/cli.rs must exist (restact#478): {e}"));
+    let src =
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("host/src/cli.rs must exist (restact#478): {e}"));
     // The try_ forms return the error instead of printing or exiting; drop them before matching.
     let code = blank_comments_and_literals(&src)
         .replace("try_parse_from(", "")
@@ -1163,8 +1248,16 @@ fn cli_478_cli_rs_never_lets_clap_print_or_exit() {
         .replace("try_get_matches(", "")
         .replace("try_update_from(", "");
     for banned in [
-        ".exit()", ".print()", "::parse()", "get_matches(", "parse_from(", "get_matches_from(",
-        "update_from(", "print_help(", "print_long_help(", "get_matches_mut(",
+        ".exit()",
+        ".print()",
+        "::parse()",
+        "get_matches(",
+        "parse_from(",
+        "get_matches_from(",
+        "update_from(",
+        "print_help(",
+        "print_long_help(",
+        "get_matches_mut(",
     ] {
         assert!(!code.contains(banned), "host/src/cli.rs must not contain {banned}");
     }

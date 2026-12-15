@@ -52,10 +52,7 @@ impl fmt::Debug for Secret {
 
 /// URL-safe base64 without padding (RFC 4648 section 5).
 fn b64url(data: &[u8]) -> String {
-    crate::cmdargs::base64_encode(data)
-        .trim_end_matches('=')
-        .replace('+', "-")
-        .replace('/', "_")
+    crate::cmdargs::base64_encode(data).trim_end_matches('=').replace('+', "-").replace('/', "_")
 }
 
 /// A PKCE (RFC 7636) pair: a 43-character verifier and its S256 challenge.
@@ -73,10 +70,7 @@ impl Pkce {
         Ok(Pkce::from_verifier(&b64url(&raw)))
     }
     pub fn from_verifier(verifier: &str) -> Pkce {
-        Pkce {
-            verifier: Secret::new(verifier),
-            challenge: s256_challenge(verifier),
-        }
+        Pkce { verifier: Secret::new(verifier), challenge: s256_challenge(verifier) }
     }
 }
 
@@ -115,7 +109,8 @@ pub struct GrantRecord {
 /// A grant id a route can carry; the host's ids are of this shape, and a record or argument outside it is refused.
 pub fn valid_grant_id(id: &str) -> bool {
     // "." and ".." are URL dot segments: a route built from one names a different resource.
-    !matches!(id, "" | "." | "..") && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'~'))
+    !matches!(id, "" | "." | "..")
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'~'))
 }
 
 impl GrantRecord {
@@ -125,8 +120,8 @@ impl GrantRecord {
     }
     pub fn parse(text: &str) -> anyhow::Result<GrantRecord> {
         // Only the parser's message: its Display quotes the offending source line, which may be the secret.
-        let r: GrantRecord = toml::from_str(text)
-            .map_err(|e| anyhow::anyhow!("invalid grant record: {}", e.message()))?;
+        let r: GrantRecord =
+            toml::from_str(text).map_err(|e| anyhow::anyhow!("invalid grant record: {}", e.message()))?;
         if r.format != GRANT_FORMAT {
             anyhow::bail!("unsupported grant record format {}", r.format);
         }
@@ -140,17 +135,31 @@ impl GrantRecord {
 
 #[derive(Debug)]
 pub enum GrantError {
-    Ended { context: String },
-    RateLimited { retry_after_secs: Option<u64> },
-    Server { status: u16 },
+    Ended {
+        context: String,
+    },
+    RateLimited {
+        retry_after_secs: Option<u64>,
+    },
+    Server {
+        status: u16,
+    },
     /// The host's own error code, when it sent a short one; never its free text, which could echo a secret.
-    Refused { status: u16, detail: String },
-    Unsupported { feature: String },
+    Refused {
+        status: u16,
+        detail: String,
+    },
+    Unsupported {
+        feature: String,
+    },
     SubjectMismatch,
     Transport(String),
     Plaintext(String),
     Store(String),
-    LockTimeout { context: String, path: String },
+    LockTimeout {
+        context: String,
+        path: String,
+    },
     /// The host revoked the grant but its local copy could not be removed.
     RevokedKept(String),
     Usage(String),
@@ -160,9 +169,7 @@ impl GrantError {
     pub fn exit_code(&self) -> u8 {
         match self {
             GrantError::Ended { .. } => exit::AUTH,
-            GrantError::RateLimited { .. }
-            | GrantError::Server { .. }
-            | GrantError::SubjectMismatch => exit::FAILED,
+            GrantError::RateLimited { .. } | GrantError::Server { .. } | GrantError::SubjectMismatch => exit::FAILED,
             GrantError::Refused { status, .. } => exit::for_http_status(*status),
             GrantError::Unsupported { .. } => exit::UNSUPPORTED,
             GrantError::Transport(_) => exit::TRANSPORT,
@@ -272,9 +279,7 @@ pub struct FileStore {
 
 fn valid_name(name: &str) -> bool {
     (1..=MAX_NAME_LEN).contains(&name.len())
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 fn store_err(path: &Path, e: impl fmt::Display) -> GrantError {
@@ -284,9 +289,7 @@ fn store_err(path: &Path, e: impl fmt::Display) -> GrantError {
 impl FileStore {
     /// `config` is the path of `config.toml`; the store sits beside it.
     pub fn new(config: &Path) -> FileStore {
-        FileStore {
-            dir: config.parent().unwrap_or_else(|| Path::new("")).join("grants"),
-        }
+        FileStore { dir: config.parent().unwrap_or_else(|| Path::new("")).join("grants") }
     }
     pub fn dir(&self) -> &Path {
         &self.dir
@@ -325,8 +328,8 @@ impl FileStore {
 impl SecretStore for FileStore {
     fn load(&self, context: &str) -> Result<Option<GrantRecord>, GrantError> {
         let path = self.path(context)?;
-        let Some(o) = config::open_checked(&path, "grant file", true)
-            .map_err(|e| GrantError::Store(format!("{e:#}")))?
+        let Some(o) =
+            config::open_checked(&path, "grant file", true).map_err(|e| GrantError::Store(format!("{e:#}")))?
         else {
             return Ok(None);
         };
@@ -344,8 +347,7 @@ impl SecretStore for FileStore {
 
     fn save(&self, context: &str, record: &GrantRecord) -> Result<(), GrantError> {
         let path = self.path(context)?;
-        config::write_atomic(&path, record.to_toml().as_bytes())
-            .map_err(|e| GrantError::Store(format!("{e:#}")))
+        config::write_atomic(&path, record.to_toml().as_bytes()).map_err(|e| GrantError::Store(format!("{e:#}")))
     }
 
     fn save_visible(&self, context: &str, record: &GrantRecord) -> Result<Pending, GrantError> {
@@ -368,8 +370,7 @@ impl SecretStore for FileStore {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600)
-                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+            opts.mode(0o600).custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
         }
         let file = opts.open(&path).map_err(|e| store_err(&path, e))?;
         let deadline = Instant::now() + wait;
@@ -458,10 +459,8 @@ impl<V: SecretVault> SecretStore for KeychainStore<V> {
         };
         // A record that keeps its secret in the file (or has none left) never asks the Keychain.
         if rec.store == StoreKind::Keychain && !rec.ended {
-            rec.secret = self
-                .vault
-                .get(&rec.grant_id)
-                .map_err(|e| Self::vault_err("read", &format!("context {context}"), e))?;
+            rec.secret =
+                self.vault.get(&rec.grant_id).map_err(|e| Self::vault_err("read", &format!("context {context}"), e))?;
         }
         Ok(Some(rec))
     }
@@ -541,11 +540,14 @@ impl<V: SecretVault> GrantStore for KeychainStore<V> {
         self.files.delete_held(context, held)
     }
     fn forget_secret(&self, grant_id: &str) -> Result<(), GrantError> {
-        self.vault
-            .delete(grant_id)
-            .map_err(|e| Self::delete_err(&format!("grant {grant_id}"), grant_id, e))
+        self.vault.delete(grant_id).map_err(|e| Self::delete_err(&format!("grant {grant_id}"), grant_id, e))
     }
-    fn save_noting(&self, context: &str, record: &GrantRecord, reached_secret_store: &mut bool) -> Result<(), GrantError> {
+    fn save_noting(
+        &self,
+        context: &str,
+        record: &GrantRecord,
+        reached_secret_store: &mut bool,
+    ) -> Result<(), GrantError> {
         self.files.save(context, &self.vault_first(context, record, reached_secret_store)?)
     }
 }
@@ -561,9 +563,7 @@ pub fn keychain_error(code: i32, os_text: &str) -> GrantError {
             "the login Keychain is locked or unavailable: {os_text}; run `security unlock-keychain`"
         ))
     } else if DENIED.contains(&code) {
-        GrantError::Store(format!(
-            "the login Keychain refused access, a dialog was denied or cancelled: {os_text}"
-        ))
+        GrantError::Store(format!("the login Keychain refused access, a dialog was denied or cancelled: {os_text}"))
     } else {
         GrantError::Store(format!("the login Keychain refused: {os_text}"))
     }
@@ -590,12 +590,8 @@ impl SecretVault for KeychainSecrets {
         }
     }
     fn set(&self, account: &str, secret: &Secret) -> Result<(), GrantError> {
-        security_framework::passwords::set_generic_password(
-            KEYCHAIN_SERVICE,
-            account,
-            secret.expose().as_bytes(),
-        )
-        .map_err(|e| keychain_error(e.code(), &e.to_string()))
+        security_framework::passwords::set_generic_password(KEYCHAIN_SERVICE, account, secret.expose().as_bytes())
+            .map_err(|e| keychain_error(e.code(), &e.to_string()))
     }
     fn delete(&self, account: &str) -> Result<(), GrantError> {
         match security_framework::passwords::delete_generic_password(KEYCHAIN_SERVICE, account) {
@@ -802,10 +798,7 @@ pub struct GrantSession<S: SecretStore> {
 
 impl<S: SecretStore> fmt::Debug for GrantSession<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("GrantSession")
-            .field("context", &self.context)
-            .field("url", &self.url)
-            .finish_non_exhaustive()
+        f.debug_struct("GrantSession").field("context", &self.context).field("url", &self.url).finish_non_exhaustive()
     }
 }
 
@@ -816,8 +809,7 @@ fn trim_url(u: &str) -> &str {
 /// Parse the URL and refuse a plain-http non-loopback origin unless allowed, before anything is sent.
 fn check_url(url: &str, allow_plaintext: bool) -> Result<(), GrantError> {
     config::parse_server_url(url).map_err(|e| GrantError::Usage(format!("{e:#}")))?;
-    config::check_plaintext(url, true, allow_plaintext, true)
-        .map_err(|e| GrantError::Plaintext(format!("{e:#}")))
+    config::check_plaintext(url, true, allow_plaintext, true).map_err(|e| GrantError::Plaintext(format!("{e:#}")))
 }
 
 impl<S: SecretStore> GrantSession<S> {
@@ -983,16 +975,9 @@ impl<S: SecretStore> GrantSession<S> {
             self.set_cache(None);
             return Err(unreadable());
         };
-        let expires_in = v
-            .get("expires_in")
-            .and_then(Value::as_u64)
-            .unwrap_or(TOKEN_CAP_SECS)
-            .min(TOKEN_CAP_SECS);
+        let expires_in = v.get("expires_in").and_then(Value::as_u64).unwrap_or(TOKEN_CAP_SECS).min(TOKEN_CAP_SECS);
         let value = Secret::new(access);
-        self.set_cache(Some(Cached {
-            value: value.clone(),
-            until: Instant::now() + Duration::from_secs(expires_in),
-        }));
+        self.set_cache(Some(Cached { value: value.clone(), until: Instant::now() + Duration::from_secs(expires_in) }));
         Ok(Token { value, expires_in })
     }
 
@@ -1103,12 +1088,9 @@ pub async fn create_and_redeem(
             "the host returned an unusable grant id, so a grant it made cannot be revoked from here".into(),
         ));
     }
-    let (Some(subject), Some(code), Some(expires_at), Some(id)) = (
-        text("subject"),
-        text("code"),
-        g.get("expires_at").and_then(Value::as_u64),
-        id.clone(),
-    ) else {
+    let (Some(subject), Some(code), Some(expires_at), Some(id)) =
+        (text("subject"), text("code"), g.get("expires_at").and_then(Value::as_u64), id.clone())
+    else {
         // The host made a grant nobody can redeem, so it is revoked when its id is known.
         if let Some(id) = id {
             revoke_reporting(base, bearer, &id, allow_plaintext).await;
@@ -1175,11 +1157,7 @@ async fn redeem(
     let v: Value = serde_json::from_slice(&a.body)
         .map_err(|_| GrantError::Transport("the redeem reply was not understood".into()))?;
     let field = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
-    match (
-        field(&v, "grant_id"),
-        v.get("actor").and_then(|a| field(a, "id")),
-        field(&v, "grant_secret"),
-    ) {
+    match (field(&v, "grant_id"), v.get("actor").and_then(|a| field(a, "id")), field(&v, "grant_secret")) {
         (Some(id), Some(_), Some(_)) if !valid_grant_id(&id) => {
             Err(GrantError::Transport("the redeem reply carried an unusable grant id".into()))
         }
@@ -1195,12 +1173,7 @@ pub enum Revoked {
 }
 
 /// `DELETE /v1/tokens/grants/{id}` with the user's bearer: 204 is `Deleted`, 404 `AlreadyGone`.
-pub async fn revoke(
-    url: &str,
-    bearer: &str,
-    grant_id: &str,
-    allow_plaintext: bool,
-) -> Result<Revoked, GrantError> {
+pub async fn revoke(url: &str, bearer: &str, grant_id: &str, allow_plaintext: bool) -> Result<Revoked, GrantError> {
     check_url(url, allow_plaintext)?;
     if !valid_grant_id(grant_id) {
         return Err(GrantError::Usage("the grant id has characters a route cannot carry".into()));
@@ -1230,9 +1203,9 @@ pub async fn remove(
     bearer: &str,
     allow_plaintext: bool,
 ) -> Result<Revoked, GrantError> {
-    let rec = store.load_meta(context)?.ok_or_else(|| {
-        GrantError::Usage(format!("no grant is stored for context {context}"))
-    })?;
+    let rec = store
+        .load_meta(context)?
+        .ok_or_else(|| GrantError::Usage(format!("no grant is stored for context {context}")))?;
     let r = revoke(&rec.url, bearer, &rec.grant_id, allow_plaintext).await?;
     store.delete(context).map_err(|e| {
         GrantError::RevokedKept(format!(
@@ -1261,10 +1234,8 @@ impl Fail {
     fn into_error(self, origin: &str) -> GrantError {
         match self {
             Fail::Lost(kind) => {
-                let host = reqwest::Url::parse(origin)
-                    .ok()
-                    .and_then(|u| u.host_str().map(str::to_string))
-                    .unwrap_or_default();
+                let host =
+                    reqwest::Url::parse(origin).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
                 GrantError::Transport(format!("cannot reach the host at {host}: {kind}"))
             }
             Fail::Other(e) => e,
@@ -1287,8 +1258,7 @@ fn lost(e: &reqwest::Error) -> Fail {
 
 /// A client that follows no redirect, so a bearer or a secret never reaches a second origin.
 fn http_client(base: &str) -> Result<reqwest::Client, GrantError> {
-    crate::host::http_client_no_redirect(Some(base), REQUEST_TIMEOUT)
-        .map_err(|e| GrantError::Usage(e.to_string()))
+    crate::host::http_client_no_redirect(Some(base), REQUEST_TIMEOUT).map_err(|e| GrantError::Usage(e.to_string()))
 }
 
 async fn send(
@@ -1307,17 +1277,12 @@ async fn send(
     }
     let mut resp = req.send().await.map_err(|e| lost(&e))?;
     let status = resp.status().as_u16();
-    let retry_after = resp
-        .headers()
-        .get("retry-after")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.trim().parse().ok());
+    let retry_after =
+        resp.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse().ok());
     let mut body = Vec::new();
     while let Some(chunk) = resp.chunk().await.map_err(|e| lost(&e))? {
         if body.len() + chunk.len() > MAX_REPLY_BYTES {
-            return Err(Fail::Other(GrantError::Transport(
-                "the host's answer is larger than 1 MiB".into(),
-            )));
+            return Err(Fail::Other(GrantError::Transport("the host's answer is larger than 1 MiB".into())));
         }
         body.extend_from_slice(&chunk);
     }
@@ -1338,11 +1303,7 @@ fn form_body(pairs: &[(&str, &str)]) -> String {
         }
         out
     };
-    pairs
-        .iter()
-        .map(|(k, v)| format!("{}={}", enc(k), enc(v)))
-        .collect::<Vec<_>>()
-        .join("&")
+    pairs.iter().map(|(k, v)| format!("{}={}", enc(k), enc(v))).collect::<Vec<_>>().join("&")
 }
 
 /// The host's short error code (`error` or `restact_code`), when it looks like one.

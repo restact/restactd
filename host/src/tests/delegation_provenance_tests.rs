@@ -89,11 +89,13 @@ impl Pw {
             return None;
         };
         let dir = tempfile::tempdir().expect("tempdir");
-        let store: Arc<dyn Store> = Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("FsStore"));
+        let store: Arc<dyn Store> =
+            Arc::new(crate::store::FsStore::open(crate::store::fs_store_root(dir.path())).expect("FsStore"));
         let inner = WasmtimeExecutor::new(store.clone()).expect("executor");
         let bus = inner.event_bus();
-        let mut pe = crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().expect("utf8").to_string()))
-            .expect("process executor");
+        let mut pe =
+            crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().expect("utf8").to_string()))
+                .expect("process executor");
         pe.set_confinement(None);
         pe.with_test_compile_child();
         pe.set_exe(host);
@@ -143,14 +145,26 @@ fn stamp(p: &Value, member: &str, subject: &str, actor: Option<&str>, what: &str
         .and_then(Value::as_object)
         .unwrap_or_else(|| panic!("{what}: provenance has no `{member}` object: {p}"));
     for k in m.keys() {
-        assert!(matches!(k.as_str(), "subject" | "actor" | "at"), "{what}: `{member}` carries `{k}` (only subject, actor, at are allowed): {p}");
+        assert!(
+            matches!(k.as_str(), "subject" | "actor" | "at"),
+            "{what}: `{member}` carries `{k}` (only subject, actor, at are allowed): {p}"
+        );
     }
     assert_eq!(m.get("subject").and_then(Value::as_str), Some(subject), "{what}: `{member}.subject`: {p}");
-    assert_eq!(m.get("actor").and_then(Value::as_str), actor, "{what}: `{member}.actor` (None = the member must be absent): {p}");
+    assert_eq!(
+        m.get("actor").and_then(Value::as_str),
+        actor,
+        "{what}: `{member}.actor` (None = the member must be absent): {p}"
+    );
     let at = m.get("at").and_then(Value::as_str).unwrap_or_else(|| panic!("{what}: `{member}.at` missing: {p}"));
     let b = at.as_bytes();
     let shaped = b.len() == 20
-        && b[4] == b'-' && b[7] == b'-' && b[10] == b'T' && b[13] == b':' && b[16] == b':' && b[19] == b'Z'
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[10] == b'T'
+        && b[13] == b':'
+        && b[16] == b':'
+        && b[19] == b'Z'
         && b.iter().enumerate().all(|(i, c)| matches!(i, 4 | 7 | 10 | 13 | 16 | 19) || c.is_ascii_digit());
     assert!(shaped, "{what}: `{member}.at` must be RFC 3339 UTC seconds (YYYY-MM-DDTHH:MM:SSZ), got {at:?}");
 }
@@ -266,7 +280,13 @@ async fn prov_records_every_committed_mutation_kind() {
         w.obj(&at, &sw).await;
         w.must_deploy(&at, &format!("{sw}:run"), "kind=action&runs_as=owner&exec=public", &writer_src(&swt)).await;
         is_ok(&w.hit(&bt, &format!("{sw}:run")).await, "bob invokes alice's elevated writer");
-        stamp(&prov(&w, &at, &swt).await, "updated", &alice, None, &format!("[{n}] switched frame: subject is the owner, never the invoker"));
+        stamp(
+            &prov(&w, &at, &swt).await,
+            "updated",
+            &alice,
+            None,
+            &format!("[{n}] switched frame: subject is the owner, never the invoker"),
+        );
 
         // blob write: created and updated both recorded at creation.
         let blob = uniq("blob");
@@ -294,7 +314,14 @@ async fn prov_delegated_write_records_the_actor_and_never_a_grant_id() {
         let o = uniq("pd");
 
         // Control (passes today): the delegated token creates and writes as alice.
-        let r = w.req("PUT", &format!("/v1/{o}"), Some(&dt), Some(json!({"k": "1", "$policy": pol("public", &format!("sub:{bob}"))}))).await;
+        let r = w
+            .req(
+                "PUT",
+                &format!("/v1/{o}"),
+                Some(&dt),
+                Some(json!({"k": "1", "$policy": pol("public", &format!("sub:{bob}"))})),
+            )
+            .await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] delegated create: {}", r.text);
 
         let r = facet(&w, Some(&at), &o).await;
@@ -338,7 +365,9 @@ async fn prov_delegated_write_records_the_actor_and_never_a_grant_id() {
         assert!(!r.text.contains(&gid), "[{n}] grant id in {}", r.text);
 
         // Delegated `$policy` write by a read-write grant.
-        let r = w.req("PUT", &format!("/v1/{o}"), Some(&dt), Some(json!({"$policy": pol("public", &format!("sub:{bob}"))}))).await;
+        let r = w
+            .req("PUT", &format!("/v1/{o}"), Some(&dt), Some(json!({"$policy": pol("public", &format!("sub:{bob}"))})))
+            .await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.text);
         stamp(&prov(&w, &at, &o).await, "updated", &alice, Some(&bob), &format!("[{n}] delegated $policy write"));
     }
@@ -365,7 +394,10 @@ async fn prov_a_pre_feature_object_has_no_members_until_it_is_written() {
         // Control (passes today): the object is readable.
         assert_eq!(w.req("GET", &format!("/v1/{o}"), Some(&at), None).await.status, StatusCode::OK);
         let p = prov(&w, &at, &o).await;
-        assert!(p.get("created").is_none() && p.get("updated").is_none(), "[{n}] a legacy object has no provenance members: {p}");
+        assert!(
+            p.get("created").is_none() && p.get("updated").is_none(),
+            "[{n}] a legacy object has no provenance members: {p}"
+        );
         let r = w.req("PUT", &format!("/v1/{o}"), Some(&at), Some(json!({"k": "w"}))).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.text);
         stamp(&prov(&w, &at, &o).await, "updated", &alice, None, &format!("[{n}] after a first post-feature write"));
@@ -389,11 +421,21 @@ async fn prov_facet_is_read_gated_exactly_like_get() {
         // private: read owner + bob; open: read public, write owner only.
         let r = w.req("PUT", &format!("/v1/{private}"), Some(&at), Some(json!({"k": "1", "$policy": {"read": ["owner", format!("sub:{bob}")], "write": ["owner"], "delete": ["owner"]}}))).await;
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
-        let r = w.req("PUT", &format!("/v1/{open}"), Some(&at), Some(json!({"k": "1", "$policy": {"read": ["public"], "write": ["owner"], "delete": ["owner"]}}))).await;
+        let r = w
+            .req(
+                "PUT",
+                &format!("/v1/{open}"),
+                Some(&at),
+                Some(json!({"k": "1", "$policy": {"read": ["public"], "write": ["owner"], "delete": ["owner"]}})),
+            )
+            .await;
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
 
         // Controls (pass today): the unknown facet is 400, the policy facet works for the owner.
-        assert_eq!(w.req("GET", &format!("/v1/{private}?meta=nonsense"), Some(&at), None).await.status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            w.req("GET", &format!("/v1/{private}?meta=nonsense"), Some(&at), None).await.status,
+            StatusCode::BAD_REQUEST
+        );
         assert_eq!(w.req("GET", &format!("/v1/{private}?meta=policy"), Some(&at), None).await.status, StatusCode::OK);
 
         // Readers get the facet -- including a reader who cannot WRITE (so not manage-gated).
@@ -447,7 +489,11 @@ async fn prov_a_failed_write_leaves_no_provenance_change() {
         stamp(&before, "updated", &bob, None, &format!("[{n}] baseline"));
 
         // 412: a stale precondition.
-        assert_eq!(put_if(&w, &at, &o, Some("\"nope\""), r#"{"k":"3"}"#).await, StatusCode::PRECONDITION_FAILED, "[{n}] control: the precondition fails");
+        assert_eq!(
+            put_if(&w, &at, &o, Some("\"nope\""), r#"{"k":"3"}"#).await,
+            StatusCode::PRECONDITION_FAILED,
+            "[{n}] control: the precondition fails"
+        );
         assert_eq!(prov(&w, &at, &o).await, before, "[{n}] a 412 changed provenance");
         // Refusal: a stranger may not write.
         let s = put_if(&w, &ct, &o, None, r#"{"k":"4"}"#).await;
@@ -462,12 +508,22 @@ async fn prov_a_failed_write_leaves_no_provenance_change() {
         let v = uniq("boom");
         w.obj(&at, &v).await;
         let pv = prov(&w, &at, &v).await;
-        w.must_deploy(&at, &format!("{v}:run"), "kind=action&exec=public", r#"function invoke(i){ obj.set("k","x"); throw new Error("boom"); }"#).await;
+        w.must_deploy(
+            &at,
+            &format!("{v}:run"),
+            "kind=action&exec=public",
+            r#"function invoke(i){ obj.set("k","x"); throw new Error("boom"); }"#,
+        )
+        .await;
         let r = w.hit(&at, &format!("{v}:run")).await;
         assert!(!r.status.is_success(), "[{n}] control: the verb fails: {}", r.text);
         let data_moved = w.text(&at, &v, "k").await == "x";
         let after = prov(&w, &at, &v).await;
-        assert_eq!(after != pv, data_moved, "[{n}] provenance must move exactly when the write committed (data moved: {data_moved}): {pv} -> {after}");
+        assert_eq!(
+            after != pv,
+            data_moved,
+            "[{n}] provenance must move exactly when the write committed (data moved: {data_moved}): {pv} -> {after}"
+        );
     }
 }
 
@@ -503,7 +559,11 @@ async fn core_plain_frame(p: &Pw, n: &str) {
     let ev = p.writes_after(&tgt, before);
     assert_eq!(ev.len(), 1, "[{n}] one event for the frame's write: {ev:?}");
     assert_eq!(ev[0]["subject"], alice.as_str(), "[{n}] subject keeps its meaning: {ev:?}");
-    assert_eq!(ev[0]["actor"], bob.as_str(), "[{n}] D9: a write inside a frame the delegated request caused carries the actor: {ev:?}");
+    assert_eq!(
+        ev[0]["actor"],
+        bob.as_str(),
+        "[{n}] D9: a write inside a frame the delegated request caused carries the actor: {ev:?}"
+    );
     let pv = prov(w, &at, &tgt).await;
     stamp(&pv, "updated", &alice, Some(&bob), &format!("[{n}] frame write"));
 }
@@ -659,8 +719,20 @@ async fn prov_hooks_and_hook_chains_carry_the_actor() {
         let (c, q, rec) = (uniq("hc"), uniq("hq"), uniq("hrec"));
         w.obj(&at, &q).await;
         w.obj(&at, &rec).await;
-        w.must_deploy(&at, &format!("{c}/{{id}}:onCreate"), "kind=action", &format!(r#"function invoke(i){{ obj.setAt("{q}","k",obj.path()); return "ok"; }}"#)).await;
-        w.must_deploy(&at, &format!("{q}:onChange"), "kind=action", &format!(r#"function invoke(i){{ obj.setAt("{rec}","k",String(i)); return "ok"; }}"#)).await;
+        w.must_deploy(
+            &at,
+            &format!("{c}/{{id}}:onCreate"),
+            "kind=action",
+            &format!(r#"function invoke(i){{ obj.setAt("{q}","k",obj.path()); return "ok"; }}"#),
+        )
+        .await;
+        w.must_deploy(
+            &at,
+            &format!("{q}:onChange"),
+            "kind=action",
+            &format!(r#"function invoke(i){{ obj.setAt("{rec}","k",String(i)); return "ok"; }}"#),
+        )
+        .await;
         let (_g, dt) = w.grant(&at, &bob, false).await;
 
         // Control: alice's own write fires the chain; no actor on either hop.
@@ -891,7 +963,12 @@ async fn prov_a_client_cannot_write_the_record() {
         let o = uniq("cw");
         w.obj(&at, &o).await;
         let r = w
-            .req("PUT", &format!("/v1/{o}"), Some(&at), Some(json!({"$provenance": "{\"updated\":{\"subject\":\"mallory\"}}"})))
+            .req(
+                "PUT",
+                &format!("/v1/{o}"),
+                Some(&at),
+                Some(json!({"$provenance": "{\"updated\":{\"subject\":\"mallory\"}}"})),
+            )
             .await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{n}] {}", r.text);
         stamp(&prov(w, &at, &o).await, "updated", &alice, None, &format!("[{n}] unmoved"));
@@ -1026,7 +1103,12 @@ async fn prov_an_object_at_the_key_cap_stays_writable() {
             at_key_cap_n(w, &at, &pol, 1022).await;
             for k in 0..3 {
                 let r = w
-                    .req("PUT", &format!("/v1/{pol}"), Some(&at), Some(json!({"$policy": {"write": ["owner"], "read": ["owner"]}, "p1": format!("{k}")})))
+                    .req(
+                        "PUT",
+                        &format!("/v1/{pol}"),
+                        Some(&at),
+                        Some(json!({"$policy": {"write": ["owner"], "read": ["owner"]}, "p1": format!("{k}")})),
+                    )
                     .await;
                 assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] $policy write {k} at the cap: {}", r.text);
             }
@@ -1053,8 +1135,15 @@ async fn prov_an_object_at_the_byte_cap_stays_writable() {
         let used = "$owner".len() + alice.len() + "small".len() + 1 + "big".len();
         let big = "x".repeat(1024 * 1024 - 20 - used);
         for k in 0..2 {
-            let r = w.req("PUT", &format!("/v1/{o}"), Some(&at), Some(json!({"big": big.clone(), "small": format!("{k}")}))).await;
-            assert_eq!(r.status, if k == 0 { StatusCode::CREATED } else { StatusCode::NO_CONTENT }, "[{n}] write {k} just under the byte cap: {}", r.text);
+            let r = w
+                .req("PUT", &format!("/v1/{o}"), Some(&at), Some(json!({"big": big.clone(), "small": format!("{k}")})))
+                .await;
+            assert_eq!(
+                r.status,
+                if k == 0 { StatusCode::CREATED } else { StatusCode::NO_CONTENT },
+                "[{n}] write {k} just under the byte cap: {}",
+                r.text
+            );
         }
     }
 }
@@ -1157,7 +1246,11 @@ async fn prov_a_firing_never_runs_without_its_actor() {
         hs.fail.store(true, O::SeqCst);
         w.sweep().await;
         hs.fail.store(false, O::SeqCst);
-        assert_eq!(p.write_count(&t), before, "[{n}] an unreadable grant: the firing is skipped, not run without its actor");
+        assert_eq!(
+            p.write_count(&t),
+            before,
+            "[{n}] an unreadable grant: the firing is skipped, not run without its actor"
+        );
         w.sweep().await;
         let evs = p.writes_after(&t, before);
         assert!(!evs.is_empty(), "[{n}] readable again: it fires");
@@ -1193,12 +1286,19 @@ async fn prov_a_frames_actor_is_restored_after_a_stamped_hop_and_never_leaks() {
                 w.obj(&at, o).await;
             }
             // The stamped elevated verb: deployed under delegation (actor bob).
-            w.must_deploy(&dt, &format!("{door}:run"), "kind=action&runs_as=owner&exec=public", &writer_src(&door_t)).await;
+            w.must_deploy(&dt, &format!("{door}:run"), "kind=action&runs_as=owner&exec=public", &writer_src(&door_t))
+                .await;
             // Alice's own verb: compose the stamped one, THEN write its own target.
             let outer_src = format!(
                 r#"function invoke(i){{ compose("{door}:run",""); obj.setAt("{outer_t}","k","after"); return "ok"; }}"#
             );
-            w.must_deploy(&at, &format!("{outer}:run"), &format!("kind=action&exec=public&calls={door}:run"), &outer_src).await;
+            w.must_deploy(
+                &at,
+                &format!("{outer}:run"),
+                &format!("kind=action&exec=public&calls={door}:run"),
+                &outer_src,
+            )
+            .await;
             w.must_deploy(&at, &format!("{dgv}:run"), "kind=action&exec=public", &writer_src(&dg_t)).await;
             w.must_deploy(&at, &format!("{ownv}:run"), "kind=action&exec=public", &writer_src(&own_t)).await;
             let (c0, c1, c2) = (p.write_count(&outer_t), p.write_count(&dg_t), p.write_count(&own_t));
@@ -1211,7 +1311,10 @@ async fn prov_a_frames_actor_is_restored_after_a_stamped_hop_and_never_leaks() {
             let ev = p.writes_after(&outer_t, c0);
             assert!(!ev.is_empty(), "[{n}] round {round}: outer wrote");
             for e in &ev {
-                assert!(e.get("actor").is_none(), "[{n}] round {round}: the outer frame inherited the inner hop's actor: {e}");
+                assert!(
+                    e.get("actor").is_none(),
+                    "[{n}] round {round}: the outer frame inherited the inner hop's actor: {e}"
+                );
             }
             stamp(&prov(w, &at, &outer_t).await, "updated", &alice, None, &format!("[{n}] round {round} outer"));
             // The stamped hop itself carried bob.

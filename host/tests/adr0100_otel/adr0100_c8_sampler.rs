@@ -71,9 +71,7 @@ use crate::private_tempdir;
 use std::time::Duration;
 
 use c7a_host::{fatal_lines, spawn_expect_exit, HostProc};
-use c8_support::{
-    base_env, bearer, collect, dump, flags, run_worker, seed_js_verb, start_host, Tp, FLAG_IS_REMOTE,
-};
+use c8_support::{base_env, bearer, collect, dump, flags, run_worker, seed_js_verb, start_host, Tp, FLAG_IS_REMOTE};
 use otlp_stub::{span_name, spans, trace_id, OtlpStub};
 
 const N: u32 = 2000;
@@ -92,9 +90,7 @@ fn c8_pin1_a_sampled_remote_context_never_raises_the_local_ratio() {
     for i in 0..N {
         let tp = Tp::new(1, i);
         remote_ids.insert(tp.trace.clone());
-        let mut req = agent
-            .get(&format!("{}/v1/c8pinone/o{i}", host.base))
-            .header("traceparent", &tp.header());
+        let mut req = agent.get(&format!("{}/v1/c8pinone/o{i}", host.base)).header("traceparent", &tp.header());
         if i % 2 == 0 {
             req = req.header("Authorization", &format!("Bearer {tok}"));
         }
@@ -102,10 +98,7 @@ fn c8_pin1_a_sampled_remote_context_never_raises_the_local_ratio() {
             Ok(r) => r.status().as_u16(),
             Err(e) => panic!("request {i} failed to get a status: {e}"),
         };
-        assert!(
-            status < 500,
-            "request {i} (a GET of an absent object) must not be a server error; got {status}"
-        );
+        assert!(status < 500, "request {i} (a GET of an absent object) must not be a server error; got {status}");
     }
     let reqs = collect(&stub, &mut host);
     let all = spans(&reqs);
@@ -114,11 +107,7 @@ fn c8_pin1_a_sampled_remote_context_never_raises_the_local_ratio() {
     let roots: Vec<&serde_json::Value> = all
         .iter()
         .filter(|s| span_name(s) == "http.server")
-        .filter(|s| {
-            !c8_support::attr_str(s, "http.route")
-                .unwrap_or_default()
-                .contains("healthz")
-        })
+        .filter(|s| !c8_support::attr_str(s, "http.route").unwrap_or_default().contains("healthz"))
         .collect();
     let remote_rooted = roots.iter().filter(|s| remote_ids.contains(&trace_id(s))).count();
     let remote_parented = roots.iter().filter(|s| flags(s) & FLAG_IS_REMOTE != 0).count();
@@ -137,7 +126,10 @@ fn c8_pin1_a_sampled_remote_context_never_raises_the_local_ratio() {
 
 /// Fatal-boot probe: spawn an exporting host with `extra` and report
 /// `(label, stderr, exit status or None if it kept running)`.
-fn probe(label: String, extra: Vec<(&'static str, String)>) -> std::thread::JoinHandle<(String, String, Option<std::process::ExitStatus>)> {
+fn probe(
+    label: String,
+    extra: Vec<(&'static str, String)>,
+) -> std::thread::JoinHandle<(String, String, Option<std::process::ExitStatus>)> {
     std::thread::spawn(move || {
         let stub = OtlpStub::start();
         let url = stub.base_url();
@@ -150,7 +142,11 @@ fn probe(label: String, extra: Vec<(&'static str, String)>) -> std::thread::Join
 
 /// Collect a refusal verdict: the host must EXIT non-zero with a `fatal:`
 /// line naming `var`.
-fn expect_refused(h: std::thread::JoinHandle<(String, String, Option<std::process::ExitStatus>)>, var: &str, failures: &mut Vec<String>) {
+fn expect_refused(
+    h: std::thread::JoinHandle<(String, String, Option<std::process::ExitStatus>)>,
+    var: &str,
+    failures: &mut Vec<String>,
+) {
     let (label, stderr, status) = h.join().expect("probe thread");
     let fatal = fatal_lines(&stderr);
     let names_var = fatal.iter().any(|l| l.contains(var));
@@ -227,7 +223,10 @@ fn c8_pin1_c_sampler_arg_outside_zero_one_or_unparseable_is_fatal() {
         .map(|a| {
             probe(
                 format!("traceidratio + OTEL_TRACES_SAMPLER_ARG={a}"),
-                vec![("OTEL_TRACES_SAMPLER", "traceidratio".to_string()), ("OTEL_TRACES_SAMPLER_ARG", (*a).to_string())],
+                vec![
+                    ("OTEL_TRACES_SAMPLER", "traceidratio".to_string()),
+                    ("OTEL_TRACES_SAMPLER_ARG", (*a).to_string()),
+                ],
             )
         })
         .collect();
@@ -250,8 +249,10 @@ fn c8_pin1_c_sampler_arg_outside_zero_one_or_unparseable_is_fatal() {
 /// a bad ARG are not refused (the headers rule's shape). Positive control in
 /// the same test: the same values ARE refused by an exporting host.
 fn c8_pin1_d_a_bad_sampler_is_not_refused_when_no_exporter_is_built() {
-    const BAD: [(&str, &str); 2] = [("OTEL_TRACES_SAMPLER", "parentbased_always_on"), ("OTEL_TRACES_SAMPLER_ARG", "1.5")];
-    let bad_sampler = probe("exporting + bad sampler".into(), vec![("OTEL_TRACES_SAMPLER", "parentbased_always_on".into())]);
+    const BAD: [(&str, &str); 2] =
+        [("OTEL_TRACES_SAMPLER", "parentbased_always_on"), ("OTEL_TRACES_SAMPLER_ARG", "1.5")];
+    let bad_sampler =
+        probe("exporting + bad sampler".into(), vec![("OTEL_TRACES_SAMPLER", "parentbased_always_on".into())]);
     let bad_arg = probe(
         "exporting + bad ARG".into(),
         vec![("OTEL_TRACES_SAMPLER", "traceidratio".into()), ("OTEL_TRACES_SAMPLER_ARG", "1.5".into())],
@@ -262,10 +263,18 @@ fn c8_pin1_d_a_bad_sampler_is_not_refused_when_no_exporter_is_built() {
     for (label, env) in [
         ("no endpoint + bad sampler", vec![BAD[0]]),
         ("no endpoint + traceidratio + bad ARG", vec![("OTEL_TRACES_SAMPLER", "traceidratio"), BAD[1]]),
-        ("OTEL_SDK_DISABLED=true + bad sampler", vec![("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:9"), ("OTEL_SDK_DISABLED", "true"), BAD[0]]),
+        (
+            "OTEL_SDK_DISABLED=true + bad sampler",
+            vec![("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:9"), ("OTEL_SDK_DISABLED", "true"), BAD[0]],
+        ),
         (
             "OTEL_SDK_DISABLED=true + bad ARG",
-            vec![("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:9"), ("OTEL_SDK_DISABLED", "true"), ("OTEL_TRACES_SAMPLER", "traceidratio"), BAD[1]],
+            vec![
+                ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:9"),
+                ("OTEL_SDK_DISABLED", "true"),
+                ("OTEL_TRACES_SAMPLER", "traceidratio"),
+                BAD[1],
+            ],
         ),
     ] {
         let (stderr, status) = spawn_expect_exit(&env, Duration::from_secs(6));
@@ -317,16 +326,22 @@ fn c8_pin1_e_boot_line_prints_the_effective_ratio_in_f64_debug_form() {
         ("unset", vec![], "1.0"),
         ("always_on", vec![("OTEL_TRACES_SAMPLER", "always_on")], "1.0"),
         ("always_off", vec![("OTEL_TRACES_SAMPLER", "always_off")], "0.0"),
-        ("traceidratio 0.01", vec![("OTEL_TRACES_SAMPLER", "traceidratio"), ("OTEL_TRACES_SAMPLER_ARG", "0.01")], "0.01"),
+        (
+            "traceidratio 0.01",
+            vec![("OTEL_TRACES_SAMPLER", "traceidratio"), ("OTEL_TRACES_SAMPLER_ARG", "0.01")],
+            "0.01",
+        ),
         ("traceidratio 0", vec![("OTEL_TRACES_SAMPLER", "traceidratio"), ("OTEL_TRACES_SAMPLER_ARG", "0")], "0.0"),
         ("traceidratio 1", vec![("OTEL_TRACES_SAMPLER", "traceidratio"), ("OTEL_TRACES_SAMPLER_ARG", "1")], "1.0"),
-        ("traceidratio 0.25", vec![("OTEL_TRACES_SAMPLER", "traceidratio"), ("OTEL_TRACES_SAMPLER_ARG", "0.25")], "0.25"),
+        (
+            "traceidratio 0.25",
+            vec![("OTEL_TRACES_SAMPLER", "traceidratio"), ("OTEL_TRACES_SAMPLER_ARG", "0.25")],
+            "0.25",
+        ),
     ] {
         let lines = boots_exporting(label, &extra, &mut failures);
-        let got: Vec<&str> = lines
-            .iter()
-            .filter_map(|l| l.split_whitespace().find_map(|w| w.strip_prefix("sampler=")))
-            .collect();
+        let got: Vec<&str> =
+            lines.iter().filter_map(|l| l.split_whitespace().find_map(|w| w.strip_prefix("sampler="))).collect();
         if got != vec![want] {
             failures.push(format!(
                 "[{label}] the boot line must carry exactly `sampler={want}`; telemetry lines: {lines:?}"
@@ -348,7 +363,5 @@ fn adr0100_c8_sampler_batch_01() {
 
 #[test]
 fn adr0100_c8_sampler_batch_02() {
-    batch!(
-        c8_pin1_e_boot_line_prints_the_effective_ratio_in_f64_debug_form,
-    );
+    batch!(c8_pin1_e_boot_line_prints_the_effective_ratio_in_f64_debug_form,);
 }

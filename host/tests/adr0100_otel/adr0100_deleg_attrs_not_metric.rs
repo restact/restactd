@@ -23,10 +23,8 @@ use crate::c9_d5;
 use c9_d5::VIEWED;
 use restactd::telemetry::metrics_probe::{Kind, MetricsProbe};
 
-const NEW: &[(&str, &str)] = &[
-    ("restact.auth.actor", "deleg-actor-sentinel"),
-    ("restact.auth.grant_id", "deleg-grant-sentinel"),
-];
+const NEW: &[(&str, &str)] =
+    &[("restact.auth.actor", "deleg-actor-sentinel"), ("restact.auth.grant_id", "deleg-grant-sentinel")];
 
 fn kind_of(name: &str) -> Kind {
     match name {
@@ -38,18 +36,13 @@ fn kind_of(name: &str) -> Kind {
 }
 
 #[test]
-fn the_two_delegation_attributes_never_reach_a_viewed_metric_and_delegated_is_a_plain_label_value()
-{
+fn the_two_delegation_attributes_never_reach_a_viewed_metric_and_delegated_is_a_plain_label_value() {
     let probe = MetricsProbe::new();
     let set_for = |allowed: &[&str]| -> Vec<(String, String)> {
         allowed
             .iter()
             .map(|k| {
-                let v = if *k == "restact.caller.kind" {
-                    "delegated".to_string()
-                } else {
-                    format!("v-{k}")
-                };
+                let v = if *k == "restact.caller.kind" { "delegated".to_string() } else { format!("v-{k}") };
                 (k.to_string(), v)
             })
             .chain(NEW.iter().map(|(k, v)| (k.to_string(), v.to_string())))
@@ -62,17 +55,10 @@ fn the_two_delegation_attributes_never_reach_a_viewed_metric_and_delegated_is_a_
     let points = probe.collect();
 
     // Control: the unviewed instrument keeps both keys, so the absence below is the view.
-    let ctl: Vec<_> = points
-        .iter()
-        .filter(|p| p.instrument == "c9.unviewed.histogram")
-        .collect();
+    let ctl: Vec<_> = points.iter().filter(|p| p.instrument == "c9.unviewed.histogram").collect();
     assert_eq!(ctl.len(), 1, "control point exported");
     for (k, _) in NEW {
-        assert!(
-            ctl[0].attrs.contains_key(*k),
-            "control: an unviewed instrument keeps `{k}`: {:?}",
-            ctl[0].attrs
-        );
+        assert!(ctl[0].attrs.contains_key(*k), "control: an unviewed instrument keeps `{k}`: {:?}", ctl[0].attrs);
     }
     for (name, allowed) in VIEWED {
         let ps: Vec<_> = points.iter().filter(|p| p.instrument == *name).collect();
@@ -90,11 +76,7 @@ fn the_two_delegation_attributes_never_reach_a_viewed_metric_and_delegated_is_a_
             );
         }
         for k in *allowed {
-            assert!(
-                ps[0].attrs.contains_key(*k),
-                "{name}: allowed key `{k}` survives: {:?}",
-                ps[0].attrs
-            );
+            assert!(ps[0].attrs.contains_key(*k), "{name}: allowed key `{k}` survives: {:?}", ps[0].attrs);
         }
         if allowed.contains(&"restact.caller.kind") {
             assert_eq!(

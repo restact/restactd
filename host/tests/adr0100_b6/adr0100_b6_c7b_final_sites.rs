@@ -181,7 +181,6 @@
 //! Run with `cd host && RESTACT_REQUIRE_JS=1 cargo test --test
 //! adr0100_b6_c7b_final_sites -- --test-threads=4`.
 
-
 /// The test client: 4xx/5xx come back as ordinary responses (ureq 3 would otherwise turn them
 /// into an `Err` that drops the body), and no proxy variable is honoured.
 fn http() -> ureq::Agent {
@@ -392,7 +391,8 @@ impl HostProc {
 
     fn deploy_js(&self, route: &str, src: &str) -> u16 {
         let url = format!("{}/v1/modules", self.base);
-        let req = http().post(&url)
+        let req = http()
+            .post(&url)
             .header("Content-Type", "text/javascript")
             .query("verb", route)
             .query("kind", "action")
@@ -438,10 +438,7 @@ fn body_of(r: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> (u16, St
 /// `expected` (never a substring match -- the review n-4).
 fn assert_line_count(stderr: &str, expected: &str, n: usize) {
     let hits = stderr.lines().filter(|l| *l == expected).count();
-    assert_eq!(
-        hits, n,
-        "expected exactly {n} stderr line(s) byte-equal to {expected:?}; full stderr:\n{stderr}"
-    );
+    assert_eq!(hits, n, "expected exactly {n} stderr line(s) byte-equal to {expected:?}; full stderr:\n{stderr}");
 }
 
 fn json_lines(stderr: &str) -> Vec<serde_json::Value> {
@@ -489,7 +486,8 @@ fn assert_sentinel_only_on_guest_targets(stderr: &str, sentinel: &str) {
 fn js_runner() -> Option<PathBuf> {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let default = manifest.join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
-    let runner = std::env::var("RESTACT_JS_RUNNER_WASM").ok().map(PathBuf::from).filter(|p| p.exists()).unwrap_or(default);
+    let runner =
+        std::env::var("RESTACT_JS_RUNNER_WASM").ok().map(PathBuf::from).filter(|p| p.exists()).unwrap_or(default);
     if runner.exists() {
         return Some(runner);
     }
@@ -603,9 +601,10 @@ fn store_with_one_js_verb(runner: &Path, route: &str) -> (tempfile::TempDir, Str
 }
 
 fn deployment_record(dir: &Path, route: &str) -> serde_json::Value {
-    let man: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(dir.join("store").join("deployments.json")).expect("read deployments.json"))
-            .expect("deployments.json is JSON");
+    let man: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(dir.join("store").join("deployments.json")).expect("read deployments.json"),
+    )
+    .expect("deployments.json is JSON");
     man.as_array()
         .expect("deployments.json is an array of records")
         .iter()
@@ -706,12 +705,7 @@ fn make_record_a_retired_core_module(dir: &Path, route: &str) {
     let path = dir.join("store").join("deployments.json");
     let mut man: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).expect("read deployments.json")).expect("json");
-    let rec = man
-        .as_array_mut()
-        .expect("array")
-        .iter_mut()
-        .find(|r| r["route"] == route)
-        .expect("record for route");
+    let rec = man.as_array_mut().expect("array").iter_mut().find(|r| r["route"] == route).expect("record for route");
     rec["sha256"] = serde_json::Value::String(h);
     rec["source_sha256"] = serde_json::Value::Null;
     std::fs::write(&path, serde_json::to_vec(&man).expect("serialize")).expect("write deployments.json");
@@ -758,16 +752,26 @@ fn seeded_store(paths: &[String], corrupt: &[&str]) -> tempfile::TempDir {
     let dir = private_tempdir::private_tempdir();
     std::fs::create_dir_all(dir.path().join("store").join("state")).expect("mkdir state");
     std::fs::create_dir_all(dir.path().join("store").join("blobs")).expect("mkdir blobs");
-    std::fs::write(dir.path().join("store").join("format.json"), br#"{"format":"restact-fsstore/2"}"#).expect("format.json");
-    std::fs::write(dir.path().join("store").join("objects.json"), serde_json::to_vec(paths).expect("json")).expect("objects.json");
+    std::fs::write(dir.path().join("store").join("format.json"), br#"{"format":"restact-fsstore/2"}"#)
+        .expect("format.json");
+    std::fs::write(dir.path().join("store").join("objects.json"), serde_json::to_vec(paths).expect("json"))
+        .expect("objects.json");
     for p in corrupt {
-        std::fs::write(dir.path().join("store").join("state").join(format!("{}.json", sha256_hex(p.as_bytes()))), b"c7b-not-json")
-            .expect("corrupt state file");
+        std::fs::write(
+            dir.path().join("store").join("state").join(format!("{}.json", sha256_hex(p.as_bytes()))),
+            b"c7b-not-json",
+        )
+        .expect("corrupt state file");
     }
     // A store with data boots only with its identity key (ADR-0173 D3).
     {
         use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(dir.path().join("identity.key")).expect("identity.key");
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dir.path().join("identity.key"))
+            .expect("identity.key");
         std::io::Write::write_all(&mut f, &[0x42u8; 32]).expect("write identity.key");
     }
     dir

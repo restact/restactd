@@ -67,7 +67,6 @@
 //! postgres --all-targets` must also succeed — this file imports no `sqlx`/pg
 //! type, so it compiles identically with or without the feature.
 
-
 use crate::site_pin;
 
 use crate::private_tempdir;
@@ -86,8 +85,7 @@ fn js_runner_path() -> Option<PathBuf> {
         }
     }
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let default =
-        manifest.join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+    let default = manifest.join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
     if default.exists() {
         Some(default)
     } else {
@@ -301,11 +299,7 @@ fn write_valid_format_stamp(dir: &std::path::Path) {
 /// Run `restactd` against a prepared data dir that is expected to refuse
 /// to start. Returns the exit code, stdout and stderr. `RESTACT_BIND` is a
 /// literal `:0` that is never bound on this pre-bind refusal path.
-fn run_to_exit(
-    data: &std::path::Path,
-    runner: &PathBuf,
-    extra_env: &[(&str, &str)],
-) -> (Option<i32>, String, String) {
+fn run_to_exit(data: &std::path::Path, runner: &PathBuf, extra_env: &[(&str, &str)]) -> (Option<i32>, String, String) {
     let bin = env!("CARGO_BIN_EXE_restactd");
     let mut cmd = Command::new(bin);
     cmd.env("RESTACT_BIND", "127.0.0.1:0")
@@ -467,8 +461,7 @@ fn b6c2_store_adopting_prestamp_stderr_byte_identical() {
     std::fs::create_dir_all(data.path().join("store")).expect("mkdir store");
     std::fs::write(data.path().join("store").join("objects.json"), b"[]").expect("write objects.json");
     let root_display = data.path().join("store").display().to_string();
-    let expected =
-        format!("restact: adopting pre-stamp state store at {root_display} (writing format.json)");
+    let expected = format!("restact: adopting pre-stamp state store at {root_display} (writing format.json)");
 
     let host = HostProc::start_with_data(data, &runner, &[]);
     let stderr = host.wait_for(Duration::from_secs(10), |t| t.contains(&expected));
@@ -508,12 +501,7 @@ fn assert_json_line(stderr: &str, expected_message: &str, expected_target: &str,
 /// Find the FIRST JSON line whose `message` field STARTS WITH
 /// `expected_prefix` — for the two sites whose message embeds an `{e}` whose
 /// Display text is engine/OS-dependent.
-fn assert_json_line_prefix(
-    stderr: &str,
-    expected_prefix: &str,
-    expected_target: &str,
-    expected_level: &str,
-) {
+fn assert_json_line_prefix(stderr: &str, expected_prefix: &str, expected_target: &str, expected_level: &str) {
     let mut found = None;
     for line in stderr.lines() {
         if line.starts_with("telemetry:") {
@@ -522,10 +510,7 @@ fn assert_json_line_prefix(
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
-        if v.get("message")
-            .and_then(|m| m.as_str())
-            .is_some_and(|m| m.starts_with(expected_prefix))
-        {
+        if v.get("message").and_then(|m| m.as_str()).is_some_and(|m| m.starts_with(expected_prefix)) {
             found = Some(v);
             break;
         }
@@ -548,8 +533,7 @@ fn b6c2_json_format_corrupt_objects_index_is_an_error_event_on_restact_boot() {
         "fatal: cannot open RESTACT_DATA_DIR={dir}: refusing to open the store: {} is corrupt (",
         objects_path.display()
     );
-    let (code, _stdout, stderr) =
-        run_to_exit(data.path(), &runner, &[("RESTACT_LOG_FORMAT", "json")]);
+    let (code, _stdout, stderr) = run_to_exit(data.path(), &runner, &[("RESTACT_LOG_FORMAT", "json")]);
     assert_eq!(code, Some(1), "stderr:\n{stderr}");
     assert_json_line_prefix(&stderr, &expected_prefix, "restact.boot", "ERROR");
 }
@@ -566,8 +550,7 @@ fn b6c2_json_format_unreadable_objects_index_is_an_error_event_on_restact_boot()
         "fatal: cannot open RESTACT_DATA_DIR={dir}: refusing to open the store: {} cannot be read (",
         objects_path.display()
     );
-    let (code, _stdout, stderr) =
-        run_to_exit(data.path(), &runner, &[("RESTACT_LOG_FORMAT", "json")]);
+    let (code, _stdout, stderr) = run_to_exit(data.path(), &runner, &[("RESTACT_LOG_FORMAT", "json")]);
     restore_index_mode(&objects_path);
     assert_eq!(code, Some(1), "stderr:\n{stderr}");
     assert_json_line_prefix(&stderr, &expected_prefix, "restact.boot", "ERROR");
@@ -579,8 +562,7 @@ fn b6c2_json_format_adopting_prestamp_is_an_info_event_on_restact_store() {
     std::fs::create_dir_all(data.path().join("store")).expect("mkdir store");
     std::fs::write(data.path().join("store").join("objects.json"), b"[]").expect("write objects.json");
     let root_display = data.path().join("store").display().to_string();
-    let expected_msg =
-        format!("restact: adopting pre-stamp state store at {root_display} (writing format.json)");
+    let expected_msg = format!("restact: adopting pre-stamp state store at {root_display} (writing format.json)");
 
     let host = HostProc::start_with_data(data, &runner, &[("RESTACT_LOG_FORMAT", "json")]);
     let stderr = host.wait_for(Duration::from_secs(10), |t| t.contains(&expected_msg));
@@ -600,8 +582,7 @@ fn b6c2_restact_log_warn_hides_the_info_level_adopting_prestamp_line() {
     std::fs::create_dir_all(data.path().join("store")).expect("mkdir store");
     std::fs::write(data.path().join("store").join("objects.json"), b"[]").expect("write objects.json");
     let root_display = data.path().join("store").display().to_string();
-    let expected =
-        format!("restact: adopting pre-stamp state store at {root_display} (writing format.json)");
+    let expected = format!("restact: adopting pre-stamp state store at {root_display} (writing format.json)");
 
     let host = HostProc::start_with_data(data, &runner, &[("RESTACT_LOG", "warn")]);
     host.settle();
@@ -653,9 +634,8 @@ fn count_production_eprintln(rel: &str) -> Vec<String> {
             }
             continue;
         }
-        let next_is_inline_mod = lines
-            .get(lineno + 1)
-            .is_some_and(|n| n.starts_with("mod ") && n.trim_end().ends_with('{'));
+        let next_is_inline_mod =
+            lines.get(lineno + 1).is_some_and(|n| n.starts_with("mod ") && n.trim_end().ends_with('{'));
         if *line == "#[cfg(test)]" && next_is_inline_mod {
             in_test_mod = true;
             continue;
@@ -669,12 +649,7 @@ fn count_production_eprintln(rel: &str) -> Vec<String> {
 
 fn b6c2_zero_eprintln_remains_in_store_and_pg_production_code() {
     let mut offenders = count_production_eprintln("src/store.rs");
-    for f in [
-        "src/pg/coordinator.rs",
-        "src/pg/events.rs",
-        "src/pg/mod.rs",
-        "src/pg/shared.rs",
-    ] {
+    for f in ["src/pg/coordinator.rs", "src/pg/events.rs", "src/pg/mod.rs", "src/pg/shared.rs"] {
         offenders.extend(count_production_eprintln(f));
     }
     assert!(

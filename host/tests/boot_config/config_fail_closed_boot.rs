@@ -45,17 +45,11 @@ fn spawn<V: AsRef<std::ffi::OsStr>>(data: &std::path::Path, env: &[(&str, V)]) -
     for v in AUTH_VARS {
         c.env_remove(v);
     }
-    c.env("RESTACT_BIND", "127.0.0.1:0")
-        .env("RESTACT_DATA_DIR", data)
-        .env_remove("RESTACT_DATABASE_URL");
+    c.env("RESTACT_BIND", "127.0.0.1:0").env("RESTACT_DATA_DIR", data).env_remove("RESTACT_DATABASE_URL");
     for (k, v) in env {
         c.env(k, v);
     }
-    c.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn restactd")
+    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn restactd")
 }
 
 fn drain(mut stream: impl Read + Send + 'static) -> (Log, std::thread::JoinHandle<()>) {
@@ -210,11 +204,7 @@ fn a_garbage_oidc_jwks_ttl_refuses_boot() {
 /// A trusted roles/scopes/groups header does nothing without the subject header;
 /// set alone it would leave the operator believing a proxy gate is on.
 fn a_trusted_sibling_header_without_the_identity_header_refuses_boot() {
-    for var in [
-        "RESTACT_TRUSTED_ROLES_HEADER",
-        "RESTACT_TRUSTED_SCOPES_HEADER",
-        "RESTACT_TRUSTED_GROUPS_HEADER",
-    ] {
+    for var in ["RESTACT_TRUSTED_ROLES_HEADER", "RESTACT_TRUSTED_SCOPES_HEADER", "RESTACT_TRUSTED_GROUPS_HEADER"] {
         assert_refuses_boot(&[(var, "X-Forwarded-Roles")], var);
         assert_refuses_boot(&[(var, "")], var);
     }
@@ -398,8 +388,5 @@ fn config_fail_closed_boot_batch_04() {
 #[cfg(unix)]
 #[test]
 fn config_fail_closed_boot_batch_05() {
-    batch!(
-        a_non_utf8_auth_variable_refuses_boot,
-        a_falsy_egress_loopback_switch_does_not_acknowledge,
-    );
+    batch!(a_non_utf8_auth_variable_refuses_boot, a_falsy_egress_loopback_switch_does_not_acknowledge,);
 }

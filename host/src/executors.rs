@@ -33,7 +33,9 @@ impl ReownVerbOutcome {
     }
 }
 
-use crate::wasm_exec::{DeployError, DeployInfo, DeployOptions, InvokeError, PreparedDeploy, PreparedReplace, RunnerRegisterError, VerbKind};
+use crate::wasm_exec::{
+    DeployError, DeployInfo, DeployOptions, InvokeError, PreparedDeploy, PreparedReplace, RunnerRegisterError, VerbKind,
+};
 
 /// The fixed client message for a `$blob` reference that is dangling or corrupt (restact#999).
 pub const DAMAGED_VALUE: &str = "the stored value is damaged";
@@ -96,24 +98,14 @@ pub(crate) trait Executor: Send + Sync {
     /// the import allow-list, persist (content-addressed), and index it. The server deploys through
     /// `prepare_deploy` and `commit_deploy`; this one-call form is for tests.
     #[cfg(test)]
-    fn deploy(
-        &self,
-        route: &str,
-        wasm: &[u8],
-        opts: DeployOptions,
-    ) -> Result<DeployInfo, DeployError>;
+    fn deploy(&self, route: &str, wasm: &[u8], opts: DeployOptions) -> Result<DeployInfo, DeployError>;
 
     /// Deploy a verb from SOURCE authored in a language interpreted by a shared
     /// runtime (ADR-0024): store the source and bind it to the runtime — no
     /// per-upload compilation. `opts.source_media_type` selects the runtime;
     /// `UnsupportedLanguage` if none is registered. Tests only, like [`Self::deploy`].
     #[cfg(test)]
-    fn deploy_source(
-        &self,
-        route: &str,
-        source: &[u8],
-        opts: DeployOptions,
-    ) -> Result<DeployInfo, DeployError>;
+    fn deploy_source(&self, route: &str, source: &[u8], opts: DeployOptions) -> Result<DeployInfo, DeployError>;
 
     /// The slow, lock-free half of a deploy: compile and validate `bytes` (a wasm
     /// component when `want_wasm`, else source), touching neither the store nor the
@@ -129,7 +121,12 @@ pub(crate) trait Executor: Send + Sync {
     /// [`Self::prepare_deploy`] for source a seed directory ships (ADR-0193): the source check runs under the fixed
     /// `SEED_SOURCE_VALIDATE_WALL_MS` backstop, not the operator's upload window, which bounds untrusted uploads
     /// (ADR-0123). Default: the ordinary source preparation.
-    fn prepare_source_trusted(&self, route: &str, source: &[u8], opts: &DeployOptions) -> Result<PreparedDeploy, DeployError> {
+    fn prepare_source_trusted(
+        &self,
+        route: &str,
+        source: &[u8],
+        opts: &DeployOptions,
+    ) -> Result<PreparedDeploy, DeployError> {
         self.prepare_deploy(route, source, false, opts)
     }
 
@@ -175,8 +172,7 @@ pub(crate) trait Executor: Send + Sync {
 
     /// Register the shared interpreter runtime for a source media type
     /// (ADR-0024). Returns the runner component's content hash.
-    fn register_script_runtime(&self, media_type: &str, wasm: &[u8])
-        -> Result<String, RunnerRegisterError>;
+    fn register_script_runtime(&self, media_type: &str, wasm: &[u8]) -> Result<String, RunnerRegisterError>;
 
     /// Withdraw a source media type's interpreter tier from new deploys and discovery
     /// (a runner pin the file did not match). Verbs already deployed keep their runner.
@@ -438,11 +434,7 @@ pub(crate) trait Executor: Send + Sync {
 
     /// Read a bare object's instance data (the noun), filtered to what
     /// `principal` may read. `None` → the object has no stored data (ADR-0023).
-    fn object_get(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-    ) -> Option<crate::store::Attrs>;
+    fn object_get(&self, object_path: &str, principal: &Principal) -> Option<crate::store::Attrs>;
 
     /// Merge a JSON object's fields into a bare object's instance data, honoring
     /// per-property write ACL and `final` (ADR-0023). Returns whether the object was
@@ -618,12 +610,8 @@ pub(crate) trait Executor: Send + Sync {
     /// any fault or refused gate is `None`. `anonymous_only` is true on a host with no authentication.
     /// Required, with no default: a default `None` would silently drop the advisory under an executor
     /// that forgot to delegate.
-    fn accessor_read_advisory(
-        &self,
-        route: &str,
-        caller: &Principal,
-        anonymous_only: bool,
-    ) -> Option<AccessorAdvisory>;
+    fn accessor_read_advisory(&self, route: &str, caller: &Principal, anonymous_only: bool)
+        -> Option<AccessorAdvisory>;
 
     /// ADR-0109 D10: the provenance record of `object_path` for
     /// `GET /v1/<obj>?meta=provenance` (`object-provenance`), or `None` when the
@@ -634,8 +622,11 @@ pub(crate) trait Executor: Send + Sync {
     ///
     /// `Err` is a store fault (`Unavailable`), never the `None` of an absent or denied object.
     /// Required, with no default.
-    fn object_provenance(&self, object_path: &str, principal: &Principal)
-        -> std::result::Result<Option<serde_json::Value>, InvokeError>;
+    fn object_provenance(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<Option<serde_json::Value>, InvokeError>;
 
     /// ADR-0094 D1 rule 1 / A3: the object's OWN stored `$policy`, verbatim, or
     /// `None` when it has none of its own. **Never** an inherited or default

@@ -23,10 +23,7 @@ pub enum SseError {
 
 /// True when `content_type` names `text/event-stream` (parameters and case ignored).
 pub fn is_event_stream(content_type: &str) -> bool {
-    content_type
-        .split(';')
-        .next()
-        .is_some_and(|m| m.trim().eq_ignore_ascii_case("text/event-stream"))
+    content_type.split(';').next().is_some_and(|m| m.trim().eq_ignore_ascii_case("text/event-stream"))
 }
 
 pub struct SseParser {
@@ -147,15 +144,7 @@ impl SseParser {
         let event = std::mem::take(&mut self.event);
         let data = std::mem::take(&mut self.data);
         if std::mem::take(&mut self.have_data) {
-            out.push(SseEvent {
-                id,
-                event: if event.is_empty() {
-                    "message".into()
-                } else {
-                    event
-                },
-                data,
-            });
+            out.push(SseEvent { id, event: if event.is_empty() { "message".into() } else { event }, data });
         }
     }
 }

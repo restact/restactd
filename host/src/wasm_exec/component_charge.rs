@@ -1,22 +1,24 @@
 //! What one loaded component is charged against `RESTACT_LOADED_COMPONENTS_MAX_BYTES` (ADR-0168).
-use wasmtime::component::Component;
 use std::ops::Range;
+use wasmtime::component::Component;
 use wasmtime_environ::collections::{TryIndexMap, TryPrimaryMap, TryString, TryVec};
 use wasmtime_environ::component::{
-    CanonicalOptions, CanonicalOptionsDataModel, ComponentTypes, CompiledComponentInfo, Component as ComponentInfo, ComponentArtifacts,
-    ComponentExtern, ComponentExternData, CoreDef, CoreExport, DefinedResourceIndex, Export, ExportIndex, ExportItem,
-    ExtractCallback, ExtractMemory, ExtractPostReturn, ExtractRealloc, ExtractTable, GlobalInitializer, ImportIndex,
-    InstantiateModule, LinearMemoryOptions, NameMap, OptionsIndex, Resource, ResourceIndex, RuntimeComponentInstanceIndex,
-    RuntimeImportIndex, StringEncoding, TrampolineIndex, TypeDef, UnsafeIntrinsic,
+    CanonicalOptions, CanonicalOptionsDataModel, CompiledComponentInfo, Component as ComponentInfo, ComponentArtifacts,
+    ComponentExtern, ComponentExternData, ComponentTypes, CoreDef, CoreExport, DefinedResourceIndex, Export,
+    ExportIndex, ExportItem, ExtractCallback, ExtractMemory, ExtractPostReturn, ExtractRealloc, ExtractTable,
+    GlobalInitializer, ImportIndex, InstantiateModule, LinearMemoryOptions, NameMap, OptionsIndex, Resource,
+    ResourceIndex, RuntimeComponentInstanceIndex, RuntimeImportIndex, StringEncoding, TrampolineIndex, TypeDef,
+    UnsafeIntrinsic,
 };
 use wasmtime_environ::object::elf::FileHeader64;
 use wasmtime_environ::object::read::elf::{FileHeader, SectionHeader};
 use wasmtime_environ::object::Endianness;
 use wasmtime_environ::{
-    Atom, CompiledFunctionsTable, CompiledModuleInfo, ModuleTypes, WasmChecksum, WasmFieldType, DefinedGlobalIndex, DefinedTableIndex, EngineOrModuleTypeIndex, EntityIndex, FuncIndex,
-    FunctionName, FunctionType, Global, GlobalConstValue, GlobalIndex, Initializer, Memory, MemoryIndex, MemoryInitialization, Metadata,
-    Module, ModuleInternedTypeIndex, ModuleStartup, PassiveElemIndex, RuntimeDataIndex, StaticModuleIndex, StringPool, Table,
-    TableIndex, Tag, TagIndex, TypeIndex, WasmCompositeInnerType, WasmCompositeType, WasmRefType, WasmSubType, WasmValType,
+    Atom, CompiledFunctionsTable, CompiledModuleInfo, DefinedGlobalIndex, DefinedTableIndex, EngineOrModuleTypeIndex,
+    EntityIndex, FuncIndex, FunctionName, FunctionType, Global, GlobalConstValue, GlobalIndex, Initializer, Memory,
+    MemoryIndex, MemoryInitialization, Metadata, Module, ModuleInternedTypeIndex, ModuleStartup, ModuleTypes,
+    PassiveElemIndex, RuntimeDataIndex, StaticModuleIndex, StringPool, Table, TableIndex, Tag, TagIndex, TypeIndex,
+    WasmChecksum, WasmCompositeInnerType, WasmCompositeType, WasmFieldType, WasmRefType, WasmSubType, WasmValType,
 };
 
 /// The charge is a multiple of this, and every charge includes one.

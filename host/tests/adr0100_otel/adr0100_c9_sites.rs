@@ -87,7 +87,8 @@ fn c9_pin5_anonymous_requests_increment_no_auth_decision() {
     let mut failures = Vec::new();
     // Host A control: its traffic was metered.
     if named(&pa, "http.server.request.duration").is_empty() {
-        failures.push("host A: `http.server.request.duration` not exported — the absence check below is vacuous".into());
+        failures
+            .push("host A: `http.server.request.duration` not exported — the absence check below is vacuous".into());
     }
     let a_auth = sum_where(&pa, AUTH, |_| true);
     if a_auth != 0.0 {
@@ -127,10 +128,8 @@ fn c9_pin6_guest_log_dropped_carries_reason_only() {
     let Some(runner) = require_js_runner() else { return };
     let runner_s = runner.to_str().expect("utf8 runner path").to_string();
     let stub = OtlpStub::start();
-    let mut host = HostProc::start(&[
-        ("OTEL_EXPORTER_OTLP_ENDPOINT", &stub.base_url()),
-        ("RESTACT_JS_RUNNER_WASM", &runner_s),
-    ]);
+    let mut host =
+        HostProc::start(&[("OTEL_EXPORTER_OTLP_ENDPOINT", &stub.base_url()), ("RESTACT_JS_RUNNER_WASM", &runner_s)]);
     // One line over D6's 4096-byte cap (`size`), then 300 lines in one
     // invocation — past the burst of 50 (`rate`).
     let flood = r#"function invoke(i){ log("x".repeat(5000)); for (let n = 0; n < 300; n++) { log("c9 flood " + n); } return "ok"; }"#;
@@ -249,9 +248,7 @@ fn c9_pinb1_lifecycle_route_is_the_registered_pattern_never_caller_text() {
             && p.attrs.get("restact.verb.lifecycle.op").map(String::as_str) == Some("code")
     });
     if concrete_pattern_count < 1.0 {
-        failures.push(format!(
-            "expected a lifecycle point for op=code route={ROUTE:?} (the concrete op's PATTERN)"
-        ));
+        failures.push(format!("expected a lifecycle point for op=code route={ROUTE:?} (the concrete op's PATTERN)"));
     }
     // No overflow: ~22 refused/unresolved ops must collapse to ONE sentinel
     // set, never each consuming its own.
@@ -305,8 +302,10 @@ fn c9_pinb3_data_plane_policy_decisions_are_counted_in_the_facade() {
 
     let (_, points) = stop_and_collect(&mut host, &stub);
     const POLICY: &str = "restact.policy.decisions";
-    let allow = sum_where(&points, POLICY, |p| p.attrs.get("restact.policy.decision").map(String::as_str) == Some("allow"));
-    let deny = sum_where(&points, POLICY, |p| p.attrs.get("restact.policy.decision").map(String::as_str) == Some("deny"));
+    let allow =
+        sum_where(&points, POLICY, |p| p.attrs.get("restact.policy.decision").map(String::as_str) == Some("allow"));
+    let deny =
+        sum_where(&points, POLICY, |p| p.attrs.get("restact.policy.decision").map(String::as_str) == Some("deny"));
     let mut failures = Vec::new();
     if allow != 1.0 {
         failures.push(format!("expected exactly one allow point, got {allow}"));
@@ -372,7 +371,9 @@ fn c9_pin7_lifecycle_counts_each_op_under_the_route_pattern() {
     let (_, points) = stop_and_collect(&mut host, &stub);
     let life = named(&points, "restact.verb.lifecycle");
     let mut failures = Vec::new();
-    for (op, want) in [("upload", 2.0), ("code", 1.0), ("policy", 1.0), ("props", 1.0), ("rollback", 1.0), ("delete", 1.0)] {
+    for (op, want) in
+        [("upload", 2.0), ("code", 1.0), ("policy", 1.0), ("props", 1.0), ("rollback", 1.0), ("delete", 1.0)]
+    {
         let got = sum_where(&points, "restact.verb.lifecycle", |p| {
             p.attrs.get("restact.verb.lifecycle.op").map(String::as_str) == Some(op)
         });
@@ -382,7 +383,8 @@ fn c9_pin7_lifecycle_counts_each_op_under_the_route_pattern() {
     }
     for p in &life {
         if p.attrs.get("restact.verb.route").map(String::as_str) != Some(ROUTE) {
-            failures.push(format!("lifecycle point must carry restact.verb.route={ROUTE:?} (the pattern): {:?}", p.attrs));
+            failures
+                .push(format!("lifecycle point must carry restact.verb.route={ROUTE:?} (the pattern): {:?}", p.attrs));
         }
         if !p.attrs.contains_key("restact.verb.lifecycle.outcome") {
             failures.push(format!("lifecycle point lacks an outcome: {:?}", p.attrs));
@@ -410,7 +412,5 @@ fn adr0100_c9_sites_batch_01() {
 
 #[test]
 fn adr0100_c9_sites_batch_02() {
-    batch!(
-        c9_pin7_lifecycle_counts_each_op_under_the_route_pattern,
-    );
+    batch!(c9_pin7_lifecycle_counts_each_op_under_the_route_pattern,);
 }

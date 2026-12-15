@@ -5,11 +5,7 @@
 use std::process::Command;
 
 fn run(args: &[&str]) -> (i32, String, String) {
-    let o = Command::new(env!("CARGO_BIN_EXE_restact"))
-        .args(args)
-        .env_remove("RESTACT_URL")
-        .output()
-        .unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_restact")).args(args).env_remove("RESTACT_URL").output().unwrap();
     (
         o.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&o.stdout).into_owned(),
@@ -42,10 +38,7 @@ fn json_call_without_a_route_names_the_missing_argument() {
     let msg = message_of(&out);
     // Which argument is missing is on the line AFTER "the following required arguments were not
     // provided:", so the first line alone fails this.
-    assert!(
-        msg.to_uppercase().contains("ROUTE"),
-        "the message must name the missing argument, got: {msg:?}"
-    );
+    assert!(msg.to_uppercase().contains("ROUTE"), "the message must name the missing argument, got: {msg:?}");
 }
 
 #[test]

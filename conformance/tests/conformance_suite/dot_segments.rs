@@ -253,7 +253,8 @@ fn default_raw_target_mode_matrix_wire_targets_and_bare_400() {
         ("RESTACT_FIX_WC", dummy_fixture(dir.path(), "wc.wasm")),
         ("RESTACT_FIX_NET", dummy_fixture(dir.path(), "net.wasm")),
     ];
-    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).chain([("RESTACT_CONFORMANCE_NO_SETUP", "1")]).collect();
+    let env: Vec<(&str, &str)> =
+        env.iter().map(|(k, v)| (*k, v.as_str())).chain([("RESTACT_CONFORMANCE_NO_SETUP", "1")]).collect();
     let rep = run_conformance_args(&bare_400.base, &env, &[]);
     assert_eq!(tags(&rep), ["FAIL", "FAIL", "FAIL"].map(String::from), "bare 400: {}", rep.dump());
 }
@@ -275,9 +276,21 @@ fn normalized_flag_mode_server_matrix() {
     let partial_cases: &[(&str, Server, &[(&str, &str)])] = &[
         ("Lax still fails ADDR-05", Server::Lax, &[("CORE/ADDR-05", "FAIL")]),
         // The clean fixture answers 200 and the dotted path 404: the server never removed the segment.
-        ("KeepsNames fails ADDR-03 and ADDR-04", Server::KeepsNames, &[("CORE/ADDR-03", "FAIL"), ("CORE/ADDR-04", "FAIL")]),
-        ("NothingDeployed skips ADDR-03 and ADDR-04", Server::NothingDeployed, &[("CORE/ADDR-03", "SKIP"), ("CORE/ADDR-04", "SKIP")]),
-        ("WrongBody fails ADDR-03 and ADDR-04", Server::WrongBody, &[("CORE/ADDR-03", "FAIL"), ("CORE/ADDR-04", "FAIL")]),
+        (
+            "KeepsNames fails ADDR-03 and ADDR-04",
+            Server::KeepsNames,
+            &[("CORE/ADDR-03", "FAIL"), ("CORE/ADDR-04", "FAIL")],
+        ),
+        (
+            "NothingDeployed skips ADDR-03 and ADDR-04",
+            Server::NothingDeployed,
+            &[("CORE/ADDR-03", "SKIP"), ("CORE/ADDR-04", "SKIP")],
+        ),
+        (
+            "WrongBody fails ADDR-03 and ADDR-04",
+            Server::WrongBody,
+            &[("CORE/ADDR-03", "FAIL"), ("CORE/ADDR-04", "FAIL")],
+        ),
         ("UndecodedRemainder fails ADDR-05", Server::UndecodedRemainder, &[("CORE/ADDR-05", "FAIL")]),
     ];
     for (label, kind, checks) in partial_cases {

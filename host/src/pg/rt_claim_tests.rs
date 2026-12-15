@@ -70,13 +70,21 @@ fn pg_rt_a_claim_waiting_on_a_row_lock_leaves_the_runtime_serving() {
     let exec = crate::wasm_exec::WasmtimeExecutor::new(Arc::new(crate::store::MemStore::new())).expect("executor");
     let runs = Arc::new(AtomicUsize::new(0));
     let c = runs.clone();
-    let spec = crate::wasm_exec::NativeVerbSpec::new(crate::wasm_exec::VerbKind::Action, crate::policy::Policy::default_for("anonymous"));
-    let h: crate::wasm_exec::NativeHandler = Arc::new(move |_| Ok(format!("run-{}", c.fetch_add(1, Ordering::SeqCst)).into_bytes()));
+    let spec = crate::wasm_exec::NativeVerbSpec::new(
+        crate::wasm_exec::VerbKind::Action,
+        crate::policy::Policy::default_for("anonymous"),
+    );
+    let h: crate::wasm_exec::NativeHandler =
+        Arc::new(move |_| Ok(format!("run-{}", c.fetch_add(1, Ordering::SeqCst)).into_bytes()));
     exec.register_native_verb(ROUTE, spec, h);
     let mut st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
     Arc::get_mut(&mut st).expect("sole owner").shared = pg.shared.clone();
 
-    let tag = format!("{}x{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+    let tag = format!(
+        "{}x{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
+    );
     let mut monitor = aux.block_on(crate::pg::test_support::raw_connect(&url)).expect("monitor connection");
     let mut locker = aux.block_on(crate::pg::test_support::raw_connect(&url)).expect("locker connection");
 
@@ -85,7 +93,11 @@ fn pg_rt_a_claim_waiting_on_a_row_lock_leaves_the_runtime_serving() {
     let (s, b) = rt.block_on(send(st.clone(), request("POST", &format!("/v1/{ROUTE}"), Some(&ctl), true)));
     assert_eq!((s, b.as_str()), (StatusCode::OK, "run-0"), "control keyed call: {b}");
     let rows: i64 = aux
-        .block_on(sqlx::query_scalar("SELECT count(*) FROM idempotency WHERE ck = $1").bind(row_key(&ctl)).fetch_one(&mut monitor))
+        .block_on(
+            sqlx::query_scalar("SELECT count(*) FROM idempotency WHERE ck = $1")
+                .bind(row_key(&ctl))
+                .fetch_one(&mut monitor),
+        )
         .expect("count control row");
     assert_eq!(rows, 1, "the claim's row key is sha256 of principal, route and key");
 
@@ -100,7 +112,8 @@ fn pg_rt_a_claim_waiting_on_a_row_lock_leaves_the_runtime_serving() {
             .await
             .expect("hold the row");
     });
-    let locker_pid: i32 = aux.block_on(sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut locker)).expect("locker pid");
+    let locker_pid: i32 =
+        aux.block_on(sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut locker)).expect("locker pid");
     let rollback = |locker: &mut sqlx::PgConnection| {
         aux.block_on(sqlx::query("ROLLBACK").execute(locker)).expect("release the held row");
     };
@@ -149,12 +162,17 @@ fn pg_rt_a_claim_waiting_on_a_row_lock_leaves_the_runtime_serving() {
     let data = probe(request("GET", "/v1/pgrt/obj", None, true));
     rollback(&mut locker);
 
-    let (hs, _) = health.unwrap_or_else(|_| panic!("GET /healthz did not answer within {PROBE:?} while a claim waited on a row lock"));
+    let (hs, _) = health
+        .unwrap_or_else(|_| panic!("GET /healthz did not answer within {PROBE:?} while a claim waited on a row lock"));
     assert_eq!(hs, StatusCode::OK);
-    let (ds, db) = data.unwrap_or_else(|_| panic!("a data-plane GET did not answer within {PROBE:?} while a claim waited on a row lock"));
+    let (ds, db) = data.unwrap_or_else(|_| {
+        panic!("a data-plane GET did not answer within {PROBE:?} while a claim waited on a row lock")
+    });
     assert!(ds.as_u16() < 500, "the data-plane GET failed: {ds} {db}");
 
-    let (s, b) = post_rx.recv_timeout(Duration::from_secs(10)).expect("the keyed POST never answered after the row was released");
+    let (s, b) = post_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the keyed POST never answered after the row was released");
     assert_eq!((s, b.as_str()), (StatusCode::OK, "run-1"), "the keyed call answers once the lock is gone: {b}");
     drop(_enter);
     rt.shutdown_timeout(Duration::from_secs(5));
@@ -164,7 +182,9 @@ fn pg_rt_a_claim_waiting_on_a_row_lock_leaves_the_runtime_serving() {
 /// `respond-async` start still answers 202 and settles once the lock is gone.
 #[test]
 fn pg_rt_an_operation_create_waiting_on_the_owner_lock_leaves_the_runtime_serving() {
-    let Some(url) = url("pg_rt_an_operation_create_waiting_on_the_owner_lock_leaves_the_runtime_serving") else { return };
+    let Some(url) = url("pg_rt_an_operation_create_waiting_on_the_owner_lock_leaves_the_runtime_serving") else {
+        return;
+    };
     let _scope = crate::pg::test_support::scope_for(1, 2);
     let pg = crate::pg::test_support::connect(&url).expect("connect postgres");
 
@@ -173,7 +193,10 @@ fn pg_rt_an_operation_create_waiting_on_the_owner_lock_leaves_the_runtime_servin
     let _enter = rt.enter();
 
     let exec = crate::wasm_exec::WasmtimeExecutor::new(Arc::new(crate::store::MemStore::new())).expect("executor");
-    let spec = crate::wasm_exec::NativeVerbSpec::new(crate::wasm_exec::VerbKind::Action, crate::policy::Policy::default_for("anonymous"));
+    let spec = crate::wasm_exec::NativeVerbSpec::new(
+        crate::wasm_exec::VerbKind::Action,
+        crate::policy::Policy::default_for("anonymous"),
+    );
     let h: crate::wasm_exec::NativeHandler = Arc::new(move |_| Ok(b"ran".to_vec()));
     exec.register_native_verb(ROUTE, spec, h);
     let mut st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
@@ -192,7 +215,8 @@ fn pg_rt_an_operation_create_waiting_on_the_owner_lock_leaves_the_runtime_servin
             .await
             .expect("hold the owner's create lock");
     });
-    let locker_pid: i32 = aux.block_on(sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut locker)).expect("locker pid");
+    let locker_pid: i32 =
+        aux.block_on(sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut locker)).expect("locker pid");
     let rollback = |locker: &mut sqlx::PgConnection| {
         aux.block_on(sqlx::query("ROLLBACK").execute(locker)).expect("release the owner lock");
     };
@@ -239,12 +263,17 @@ fn pg_rt_an_operation_create_waiting_on_the_owner_lock_leaves_the_runtime_servin
     let data = probe(request("GET", "/v1/pgrt/obj", None, true));
     rollback(&mut locker);
 
-    let (hs, _) = health.unwrap_or_else(|_| panic!("GET /healthz did not answer within {PROBE:?} while an operation create waited on the owner lock"));
+    let (hs, _) = health.unwrap_or_else(|_| {
+        panic!("GET /healthz did not answer within {PROBE:?} while an operation create waited on the owner lock")
+    });
     assert_eq!(hs, StatusCode::OK);
-    let (ds, db) = data.unwrap_or_else(|_| panic!("a data-plane GET did not answer within {PROBE:?} while an operation create waited on the owner lock"));
+    let (ds, db) = data.unwrap_or_else(|_| {
+        panic!("a data-plane GET did not answer within {PROBE:?} while an operation create waited on the owner lock")
+    });
     assert!(ds.as_u16() < 500, "the data-plane GET failed: {ds} {db}");
 
-    let (s, b) = post_rx.recv_timeout(Duration::from_secs(10)).expect("the start never answered after the lock was released");
+    let (s, b) =
+        post_rx.recv_timeout(Duration::from_secs(10)).expect("the start never answered after the lock was released");
     assert_eq!(s, StatusCode::ACCEPTED, "the start answers 202 once the lock is gone: {b}");
     let v: serde_json::Value = serde_json::from_str(&b).expect("a 202 body is JSON");
     let name = v["name"].as_str().expect("the 202 body names its operation").to_string();

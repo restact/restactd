@@ -41,11 +41,16 @@ fn handler() -> NativeHandler {
                     ctx.block_on(async {
                         POLLED_IN_FUTURE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     })
-                    .ok_or_else(|| InvocationError { code: "unavailable".to_string(), message: "block_on refused".to_string() })
+                    .ok_or_else(|| InvocationError {
+                        code: "unavailable".to_string(),
+                        message: "block_on refused".to_string(),
+                    })
                 }
-                "block_on_slow" => ctx
-                    .block_on(async { tokio::time::sleep(Duration::from_secs(5)).await })
-                    .ok_or_else(|| InvocationError { code: "unavailable".to_string(), message: "block_on cut".to_string() }),
+                "block_on_slow" => {
+                    ctx.block_on(async { tokio::time::sleep(Duration::from_secs(5)).await }).ok_or_else(|| {
+                        InvocationError { code: "unavailable".to_string(), message: "block_on cut".to_string() }
+                    })
+                }
                 _ => Ok(()),
             }
         };
@@ -276,7 +281,11 @@ fn a_late_forged_quota_is_a_timeout() {
         input["code"] = json!("quota");
         let l = run(atomic, input);
         assert!(timed_out(&l.result), "atomic={atomic}: a late forged quota must be a timeout, got {:?}", l.result);
-        assert_eq!(l.title.as_deref(), Some("old"), "atomic={atomic}: a late forged quota committed its buffered write");
+        assert_eq!(
+            l.title.as_deref(),
+            Some("old"),
+            "atomic={atomic}: a late forged quota committed its buffered write"
+        );
     }
 }
 
@@ -294,7 +303,10 @@ fn an_in_time_foreign_write_before_a_late_return_follows_the_consistency_level()
 
 /// A wasm root (deployed under the 500 ms wall) composes the native child `wl/{id}:d`, which sleeps `child_ms`, then writes
 /// `wf/title` and returns Ok. Returns the root's result and `wf/title` afterwards.
-fn wasm_root_native_child(atomic: bool, child_ms: u64) -> (Result<Vec<u8>, InvokeError>, Option<String>, Option<String>) {
+fn wasm_root_native_child(
+    atomic: bool,
+    child_ms: u64,
+) -> (Result<Vec<u8>, InvokeError>, Option<String>, Option<String>) {
     let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
     let mut e = WasmtimeExecutor::new(store).expect("executor");
     e.set_atomic_invocation(atomic);
@@ -336,8 +348,16 @@ fn a_native_child_returning_past_the_tree_deadline_commits_nothing() {
         assert_eq!(bound.as_deref(), Some("bound"), "control (atomic={atomic}): the in-time bound write must land");
         let (r, title, bound) = wasm_root_native_child(atomic, LATE_MS);
         assert!(timed_out(&r), "atomic={atomic}: want a timeout, got {r:?}");
-        assert_eq!(title.as_deref(), Some("old"), "atomic={atomic}: a native child past the tree deadline committed its write");
-        assert_eq!(bound.as_deref(), Some("old"), "atomic={atomic}: a native child past the tree deadline committed its bound write");
+        assert_eq!(
+            title.as_deref(),
+            Some("old"),
+            "atomic={atomic}: a native child past the tree deadline committed its write"
+        );
+        assert_eq!(
+            bound.as_deref(),
+            Some("old"),
+            "atomic={atomic}: a native child past the tree deadline committed its bound write"
+        );
     }
 }
 
@@ -362,8 +382,16 @@ fn block_on_is_bounded_by_the_wall() {
 
         let t = std::time::Instant::now();
         let l = run(atomic, in_time("block_on_slow"));
-        assert!(timed_out(&l.result), "atomic={atomic}: a future cut at the wall must end as a timeout, got {:?}", l.result);
-        assert!(t.elapsed() < Duration::from_secs(3), "atomic={atomic}: the future ran past its wall ({:?})", t.elapsed());
+        assert!(
+            timed_out(&l.result),
+            "atomic={atomic}: a future cut at the wall must end as a timeout, got {:?}",
+            l.result
+        );
+        assert!(
+            t.elapsed() < Duration::from_secs(3),
+            "atomic={atomic}: the future ran past its wall ({:?})",
+            t.elapsed()
+        );
     }
 }
 

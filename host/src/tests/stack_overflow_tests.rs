@@ -12,8 +12,8 @@ use std::sync::Arc;
 
 use axum::http::StatusCode;
 
-use crate::executors::Executor;
 use crate::auth::Principal;
+use crate::executors::Executor;
 use crate::policy::Policy;
 use crate::process_exec::ProcessExecutor;
 use crate::store::{FsStore, MemStore, Store};
@@ -92,7 +92,10 @@ fn a_guest_stack_overflow_is_a_resource_limit_not_a_500_trap() {
             assert_eq!(code, "memory-limit", "{backend}/{kind:?}: the wasm stack is bounded guest memory: {detail}");
             assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE, "{backend}/{kind:?}");
             // The host is unharmed: the same verb answers the same way again.
-            assert!(exec.invoke("so:recurse", Some(kind), &Principal::anonymous(), Vec::new()).is_err(), "{backend}/{kind:?}: second call");
+            assert!(
+                exec.invoke("so:recurse", Some(kind), &Principal::anonymous(), Vec::new()).is_err(),
+                "{backend}/{kind:?}: second call"
+            );
         }
     }
 }

@@ -100,18 +100,13 @@ pub fn auth_configured(jwt_secret: bool, oidc: bool, trusted_header: bool) -> bo
 /// `implicit` is honored (the caller warns when authenticated); `strict` as given
 /// ([`removed_binding_value`] refuses the removed `auto-create` first); an unrecognized value
 /// -> `strict` when authenticated (a typo is not an explicit choice), else `implicit`.
-pub fn resolve_object_binding(
-    raw: Option<&str>,
-    auth_configured: bool,
-) -> (ObjectBinding, BindingReason) {
+pub fn resolve_object_binding(raw: Option<&str>, auth_configured: bool) -> (ObjectBinding, BindingReason) {
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
         None if auth_configured => (ObjectBinding::Strict, BindingReason::UnsetAuthenticated),
         None => (ObjectBinding::Implicit, BindingReason::UnsetAnonymous),
         Some("implicit") => (ObjectBinding::Implicit, BindingReason::Explicit),
         Some("strict") => (ObjectBinding::Strict, BindingReason::Explicit),
-        Some(_) if auth_configured => {
-            (ObjectBinding::Strict, BindingReason::UnrecognizedAuthenticated)
-        }
+        Some(_) if auth_configured => (ObjectBinding::Strict, BindingReason::UnrecognizedAuthenticated),
         Some(_) => (ObjectBinding::Implicit, BindingReason::UnrecognizedAnonymous),
     }
 }
@@ -188,10 +183,7 @@ impl Policy {
     pub(crate) fn allows(&self, action: Action, p: &Principal, readers: &dyn ReadersResolver) -> bool {
         match action {
             Action::Manage => Subject::Owner.matches(p, &self.owner),
-            _ => self
-                .list(action)
-                .iter()
-                .any(|s| s.matches_verb(p, &self.owner, readers)),
+            _ => self.list(action).iter().any(|s| s.matches_verb(p, &self.owner, readers)),
         }
     }
 
@@ -201,7 +193,9 @@ impl Policy {
         if p.sub_scope.is_some() {
             return false;
         }
-        self.allows(Action::Read, p, readers) || self.allows(Action::Execute, p, readers) || self.allows(Action::Manage, p, readers)
+        self.allows(Action::Read, p, readers)
+            || self.allows(Action::Execute, p, readers)
+            || self.allows(Action::Manage, p, readers)
     }
 }
 
@@ -387,12 +381,7 @@ impl Subject {
     /// equals the instance's stored value for `<name>` — exact match, single
     /// value. Missing attribute, anonymous principal, or no instance context
     /// (`attrs: None`) → no match (fail closed).
-    pub fn matches_ctx(
-        &self,
-        p: &Principal,
-        owner: &str,
-        attrs: Option<&crate::store::Attrs>,
-    ) -> bool {
+    pub fn matches_ctx(&self, p: &Principal, owner: &str, attrs: Option<&crate::store::Attrs>) -> bool {
         match self {
             Subject::Public => true,
             Subject::Owner => match &p.subject {
@@ -463,11 +452,12 @@ pub(crate) fn parse_admin_matchers(env_key: &str) -> Option<Vec<Subject>> {
 
 /// [`parse_admin_matchers`] over an already-read value; `env_key` only names it in the warning.
 pub(crate) fn parse_admin_value(env_key: &str, raw: &str) -> Option<Vec<Subject>> {
-    let tokens: Vec<String> =
-        raw.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    let tokens: Vec<String> = raw.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
     let subs = parse_subjects(&tokens);
-    let unsupported =
-        subs.iter().any(|s| matches!(s, Subject::Never | Subject::Owner | Subject::Prop(_)) || matches!(s, Subject::Sub(id) if id.is_empty()));
+    let unsupported = subs.iter().any(|s| {
+        matches!(s, Subject::Never | Subject::Owner | Subject::Prop(_))
+            || matches!(s, Subject::Sub(id) if id.is_empty())
+    });
     if subs.is_empty() || unsupported {
         // Flattened onto one line (ADR-0100 B.6 site_pin.rs's raw-source
         // layout constraint) — the runtime bytes are unchanged, since a
@@ -573,22 +563,12 @@ impl PropAcl {
     }
     /// The concrete object's instance attrs let a `prop:` matcher resolve
     /// (ADR-0042); pass `None` where no instance exists (`prop:` then denies).
-    pub fn allows_read_ctx(
-        &self,
-        p: &Principal,
-        owner: &str,
-        attrs: Option<&crate::store::Attrs>,
-    ) -> bool {
+    pub fn allows_read_ctx(&self, p: &Principal, owner: &str, attrs: Option<&crate::store::Attrs>) -> bool {
         self.read.iter().any(|s| s.matches_ctx(p, owner, attrs))
     }
     /// Whether the write ACL admits `p`; `attrs` and `owner` resolve `prop:` and `owner`
     /// matchers as for reads.
-    pub fn allows_write_ctx(
-        &self,
-        p: &Principal,
-        owner: &str,
-        attrs: Option<&crate::store::Attrs>,
-    ) -> bool {
+    pub fn allows_write_ctx(&self, p: &Principal, owner: &str, attrs: Option<&crate::store::Attrs>) -> bool {
         self.write.iter().any(|s| s.matches_ctx(p, owner, attrs))
     }
 }
@@ -657,11 +637,7 @@ impl Default for ObjectPolicy {
     /// default, the object-level gate is transparent (public read passes everyone;
     /// owner write/delete reproduces the first-writer-owns rule against `$owner`).
     fn default() -> Self {
-        Self {
-            read: vec![Subject::Public],
-            write: vec![Subject::Owner],
-            delete: vec![Subject::Owner],
-        }
+        Self { read: vec![Subject::Public], write: vec![Subject::Owner], delete: vec![Subject::Owner] }
     }
 }
 
@@ -670,28 +646,13 @@ impl ObjectPolicy {
     /// may use a per-instance `prop:` matcher; pass `None` where no instance
     /// exists (`prop:` then denies). The attrs MUST be the same map
     /// `$policy`/`$owner` were read from.
-    pub fn allows_read_ctx(
-        &self,
-        p: &Principal,
-        owner: &str,
-        attrs: Option<&crate::store::Attrs>,
-    ) -> bool {
+    pub fn allows_read_ctx(&self, p: &Principal, owner: &str, attrs: Option<&crate::store::Attrs>) -> bool {
         self.read.iter().any(|s| s.matches_ctx(p, owner, attrs))
     }
-    pub fn allows_write_ctx(
-        &self,
-        p: &Principal,
-        owner: &str,
-        attrs: Option<&crate::store::Attrs>,
-    ) -> bool {
+    pub fn allows_write_ctx(&self, p: &Principal, owner: &str, attrs: Option<&crate::store::Attrs>) -> bool {
         self.write.iter().any(|s| s.matches_ctx(p, owner, attrs))
     }
-    pub fn allows_delete_ctx(
-        &self,
-        p: &Principal,
-        owner: &str,
-        attrs: Option<&crate::store::Attrs>,
-    ) -> bool {
+    pub fn allows_delete_ctx(&self, p: &Principal, owner: &str, attrs: Option<&crate::store::Attrs>) -> bool {
         self.delete.iter().any(|s| s.matches_ctx(p, owner, attrs))
     }
 }
@@ -712,11 +673,7 @@ pub(crate) enum ReadAtom {
 /// Normalize a matcher list to atoms. `readers:` and `never` match no one here, `owner` is the
 /// anonymous principal only for the anonymous owner (as `matches_ctx`), and `prop:` resolves
 /// against `attrs` to a named subject, or nothing.
-pub(crate) fn read_atoms(
-    subjects: &[Subject],
-    owner: &str,
-    attrs: Option<&crate::store::Attrs>,
-) -> Vec<ReadAtom> {
+pub(crate) fn read_atoms(subjects: &[Subject], owner: &str, attrs: Option<&crate::store::Attrs>) -> Vec<ReadAtom> {
     subjects
         .iter()
         .filter_map(|s| match s {
@@ -891,7 +848,10 @@ mod tests {
         };
         let bob = principal(Some("bob"), &[], &[], &[]);
         assert!(def(PropScope::Instance, Subject::Public).statically_admits_member_read(&bob));
-        assert!(!def(PropScope::Shared, Subject::Public).statically_admits_member_read(&bob), "shared is never instance-visible");
+        assert!(
+            !def(PropScope::Shared, Subject::Public).statically_admits_member_read(&bob),
+            "shared is never instance-visible"
+        );
         assert!(!def(PropScope::Instance, Subject::Owner).statically_admits_member_read(&bob), "owner needs the row");
         assert!(!def(PropScope::Shared, Subject::Owner).statically_admits_member_read(&bob));
         assert!(!def(PropScope::Instance, Subject::Never).statically_admits_member_read(&bob));
@@ -920,9 +880,7 @@ mod tests {
         for bad in ["private", "claim:nodelim", "never", ""] {
             assert_eq!(Subject::try_parse(bad), None, "try_parse({bad:?})");
         }
-        for tok in
-            ["public", "owner", "sub:alice", "role:editor", "group:admins", "scope:write", "claim:dept=eng"]
-        {
+        for tok in ["public", "owner", "sub:alice", "role:editor", "group:admins", "scope:write", "claim:dept=eng"] {
             assert_eq!(Subject::parse(tok).as_token(), tok, "round-trip {tok}");
         }
         // claim: without '=' fails closed
@@ -995,7 +953,11 @@ mod tests {
         assert!(role_pol.allows(Action::Execute, &principal(Some("bob"), &["editor"], &[], &[]), &NoReadersResolver));
         assert!(role_pol.allows(Action::Execute, &principal(Some("carol"), &["admin"], &[], &[]), &NoReadersResolver));
         assert!(!role_pol.allows(Action::Execute, &principal(Some("alice"), &[], &[], &[]), &NoReadersResolver));
-        assert!(role_pol.allows(Action::Write, &principal_with_groups(Some("dave"), &["platform"]), &NoReadersResolver));
+        assert!(role_pol.allows(
+            Action::Write,
+            &principal_with_groups(Some("dave"), &["platform"]),
+            &NoReadersResolver
+        ));
         assert!(!role_pol.allows(Action::Write, &principal_with_groups(Some("dave"), &["other"]), &NoReadersResolver));
         let denied = Policy { owner: "alice".to_string(), read: vec![], execute: vec![], write: vec![] };
         assert!(!denied.allows(Action::Read, &principal(Some("alice"), &[], &[], &[]), &NoReadersResolver));
@@ -1294,7 +1256,9 @@ mod read_gap_tests {
         ] {
             assert!(read_gap(std::slice::from_ref(&r), std::slice::from_ref(&e), false), "{r:?} over {e:?} must warn");
         }
-        for a in [Everyone, Anon, Sub(s("alice")), Role(s("staff")), Group(s("g")), Scope(s("x")), Claim(s("k"), s("v"))] {
+        for a in
+            [Everyone, Anon, Sub(s("alice")), Role(s("staff")), Group(s("g")), Scope(s("x")), Claim(s("k"), s("v"))]
+        {
             assert!(!read_gap(std::slice::from_ref(&a), std::slice::from_ref(&a), false), "{a:?} covers itself");
         }
         let r = [Everyone, Sub(s("bob")), Role(s("staff")), Anon];
@@ -1384,7 +1348,10 @@ mod pre_delete_read_tests {
         assert!(set(Group(s("g"))).admits(&with) && !set(Group(s("g"))).admits(&alice));
         assert!(set(Scope(s("sc"))).admits(&with) && !set(Scope(s("sc"))).admits(&alice));
         assert!(set(Claim(s("k"), s("v"))).admits(&with) && !set(Claim(s("k"), s("w"))).admits(&with));
-        assert!(!PreDeleteRead::deny_all().admits(&anon) && !PreDeleteRead::deny_all().admits(&alice), "the empty set admits no one");
+        assert!(
+            !PreDeleteRead::deny_all().admits(&anon) && !PreDeleteRead::deny_all().admits(&alice),
+            "the empty set admits no one"
+        );
         assert!(
             PreDeleteRead::from_atoms(vec![Sub(s("zed")), Role(s("r"))]).admits(&with),
             "some atom admitting is enough"
@@ -1402,7 +1369,11 @@ mod pre_delete_read_tests {
         }
         let mixed = PreDeleteRead::from_atoms(every_kind().into_iter().filter(|a| *a != Everyone).collect());
         assert_eq!(PreDeleteRead::decode(mixed.encode()), Some(mixed.clone()), "a mixed set round-trips");
-        assert_eq!(mixed.encode(), PreDeleteRead::from_atoms(mixed.atoms().iter().rev().cloned().collect()).encode(), "the encoding is canonical");
+        assert_eq!(
+            mixed.encode(),
+            PreDeleteRead::from_atoms(mixed.atoms().iter().rev().cloned().collect()).encode(),
+            "the encoding is canonical"
+        );
 
         let valid = PreDeleteRead::from_atoms(vec![Sub(s("alice"))]).encode().to_string();
         assert!(PreDeleteRead::decode(&valid).is_some(), "control: a valid encoding decodes");
@@ -1413,7 +1384,19 @@ mod pre_delete_read_tests {
         );
         assert!(PreDeleteRead::decode(&valid[..valid.len() - 1]).is_none(), "truncated JSON");
         assert!(PreDeleteRead::decode(&format!("{valid}x")).is_none(), "trailing garbage");
-        for bad in ["", "not json", "{}", "null", "42", "\"x\"", "[1]", "[null]", "[{}]", r#"[{"t":"bogus"}]"#, r#"[{"t":"bogus","v":"x"}]"#] {
+        for bad in [
+            "",
+            "not json",
+            "{}",
+            "null",
+            "42",
+            "\"x\"",
+            "[1]",
+            "[null]",
+            "[{}]",
+            r#"[{"t":"bogus"}]"#,
+            r#"[{"t":"bogus","v":"x"}]"#,
+        ] {
             assert!(PreDeleteRead::decode(bad).is_none(), "{bad:?} must not decode");
         }
     }

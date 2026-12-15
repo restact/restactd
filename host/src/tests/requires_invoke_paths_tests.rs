@@ -155,7 +155,8 @@ async fn rq_async_start_settles_with_the_refusal() {
         fx.go(false);
         let r = fx.req("POST", &format!("/v1/{route}"), &[("prefer", "respond-async")], "application/json", "{}").await;
         assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text);
-        let id = r.json["name"].as_str().expect("name").strip_prefix("operations/").expect("operations/ prefix").to_string();
+        let id =
+            r.json["name"].as_str().expect("name").strip_prefix("operations/").expect("operations/ prefix").to_string();
         let mut done = Value::Null;
         for _ in 0..300 {
             let o = fx.req("GET", &format!("/operations/{id}"), &[], "application/json", "").await;
@@ -216,7 +217,15 @@ async fn rq_schedule_firing_is_refused() {
         let route = fx.route("s");
         fx.deploy(&route, "sched", true, "").await;
         fx.go(false);
-        let c = fx.req("POST", "/v1/schedules", &[], "application/json", &json!({"target": route, "intervalSeconds": 10}).to_string()).await;
+        let c = fx
+            .req(
+                "POST",
+                "/v1/schedules",
+                &[],
+                "application/json",
+                &json!({"target": route, "intervalSeconds": 10}).to_string(),
+            )
+            .await;
         assert_eq!(c.status, StatusCode::CREATED, "{}", c.text);
         let id = c.json["id"].as_str().expect("id").to_string();
         let t0 = crate::store::now_unix();

@@ -204,7 +204,10 @@ fn pty_cmdline(args: &[&str]) -> String {
 /// terminal merges stdout and stderr: everything lands in `Out::stdout`, CR removed.
 fn spawn_pty(args: &[&str], dir: &Path, env: &[(&str, &str)]) -> Child {
     let mut c = Command::new("script");
-    c.args(["-qefc", &pty_cmdline(args), "/dev/null"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    c.args(["-qefc", &pty_cmdline(args), "/dev/null"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     for k in CLEARED {
         c.env_remove(k);
     }
@@ -247,7 +250,12 @@ struct Host {
 }
 
 fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(60))).http_status_as_error(false).proxy(None).build().into()
+    ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(60)))
+        .http_status_as_error(false)
+        .proxy(None)
+        .build()
+        .into()
 }
 
 impl Host {
@@ -432,9 +440,7 @@ fn scrub_updated(s: &str) -> String {
 }
 
 fn scrubbed(t: &Tree) -> BTreeMap<String, Option<String>> {
-    t.iter()
-        .map(|(k, v)| (k.clone(), v.as_ref().map(|b| scrub_updated(&String::from_utf8_lossy(b)))))
-        .collect()
+    t.iter().map(|(k, v)| (k.clone(), v.as_ref().map(|b| scrub_updated(&String::from_utf8_lossy(b))))).collect()
 }
 
 /// Blank the replay-floor mark's value. The two doors take it from different sources by design (ADR-0158
@@ -558,11 +564,7 @@ const SUBTREE_OBJECTS: u64 = 4; // ws/acme, ws/acme/x, ws/acme/deep/y, ws/acme/s
 
 fn counts(done: &str) -> (u64, u64, u64) {
     let f = |k: &str| -> u64 {
-        done.split(' ')
-            .find_map(|t| t.strip_prefix(k))
-            .unwrap_or_else(|| panic!("no {k} in {done:?}"))
-            .parse()
-            .unwrap()
+        done.split(' ').find_map(|t| t.strip_prefix(k)).unwrap_or_else(|| panic!("no {k} in {done:?}")).parse().unwrap()
     };
     (f("verbs="), f("objects="), f("secret-slots-skipped="))
 }
@@ -593,15 +595,28 @@ fn d1_usage_errors_exit_2_with_clap_on_stderr() {
         ("no --from", &["reown", "--to", "alice", "--path", "ws/acme", "--yes", "--no-secrets"]),
         ("no --to", &["reown", "--from", "bob", "--path", "ws/acme", "--yes", "--no-secrets"]),
         ("no --path", &["reown", "--from", "bob", "--to", "alice", "--yes", "--no-secrets"]),
-        ("unknown flag", &["reown", "--from", "bob", "--to", "alice", "--path", "ws/acme", "--bogus", "--yes", "--no-secrets"]),
-        ("a value that begins with -", &["reown", "--from", "-x", "--to", "alice", "--path", "ws/acme", "--yes", "--no-secrets"]),
-        ("a positional", &["reown", "--from", "bob", "--to", "alice", "--path", "ws/acme", "extra", "--yes", "--no-secrets"]),
+        (
+            "unknown flag",
+            &["reown", "--from", "bob", "--to", "alice", "--path", "ws/acme", "--bogus", "--yes", "--no-secrets"],
+        ),
+        (
+            "a value that begins with -",
+            &["reown", "--from", "-x", "--to", "alice", "--path", "ws/acme", "--yes", "--no-secrets"],
+        ),
+        (
+            "a positional",
+            &["reown", "--from", "bob", "--to", "alice", "--path", "ws/acme", "extra", "--yes", "--no-secrets"],
+        ),
     ];
     for (what, args) in cases {
         let o = run(args, Some(d.path()), &[]);
         assert_eq!(o.code, 2, "[{what}] {}", o.dump());
         assert_eq!(o.stdout, "", "[{what}] {}", o.dump());
-        assert!(o.stderr.contains("--") || o.stderr.to_lowercase().contains("usage"), "[{what}] clap's message: {}", o.dump());
+        assert!(
+            o.stderr.contains("--") || o.stderr.to_lowercase().contains("usage"),
+            "[{what}] clap's message: {}",
+            o.dump()
+        );
         assert_eq!(tree(d.path(), false), before, "[{what}] a usage error touches nothing");
     }
     // A value that begins with `-` is accepted in the `--from=-x` form only.
@@ -685,8 +700,17 @@ fn d1_reads_no_authentication_setting_and_not_admin_reown() {
         ],
     );
     assert_eq!(o.code, 0, "{}", o.dump());
-    assert_eq!(counts(o.done().unwrap()).0 + counts(o.done().unwrap()).1, 2, "ws/acme0 and ws/acme0:v moved: {}", o.dump());
-    assert!(!o.stderr.contains("RESTACT_ADMIN_REOWN"), "the route's setting is never read or warned about: {}", o.dump());
+    assert_eq!(
+        counts(o.done().unwrap()).0 + counts(o.done().unwrap()).1,
+        2,
+        "ws/acme0 and ws/acme0:v moved: {}",
+        o.dump()
+    );
+    assert!(
+        !o.stderr.contains("RESTACT_ADMIN_REOWN"),
+        "the route's setting is never read or warned about: {}",
+        o.dump()
+    );
 }
 
 /// ADR-0131 D1 "off a terminal without `--yes`, exit 2 before opening the store, with the message
@@ -698,10 +722,21 @@ fn d1_a_real_move_off_a_terminal_without_yes_exits_2_before_the_store_is_opened(
     assert_eq!(dry.code, 0, "control: a dry run needs no --yes: {}", dry.dump());
     let before = tree(d.path(), false);
     let o = go(d.path(), "bob", "alice", "ws/acme", &["--no-secrets"], &[]);
-    refused(&o, 2, "refusing to move ownership from bob to alice without confirmation", d.path(), &before, "stdin null");
+    refused(
+        &o,
+        2,
+        "refusing to move ownership from bob to alice without confirmation",
+        d.path(),
+        &before,
+        "stdin null",
+    );
     assert!(o.stderr.contains("--yes"), "the message says how to proceed: {}", o.dump());
     // Piped input is still not a terminal: an answer on stdin is not read.
-    let mut c = base_cmd(&["reown", "--from", "bob", "--to", "alice", "--path", "ws/acme", "--no-secrets"], Some(d.path()), &[]);
+    let mut c = base_cmd(
+        &["reown", "--from", "bob", "--to", "alice", "--path", "ws/acme", "--no-secrets"],
+        Some(d.path()),
+        &[],
+    );
     c.stdin(Stdio::piped());
     let mut child = c.spawn().unwrap();
     // reown never reads it, so it may exit before the write lands; a broken pipe is that, not a failure.
@@ -733,7 +768,11 @@ fn d1_the_terminal_prompt_confirms_or_declines() {
         assert!(r.stdout.contains(&prompt), "[{answer:?}] the prompt: {}", r.dump());
         assert!(r.stdout.contains("done from=bob to=alice"), "[{answer:?}] it moved: {}", r.dump());
         let again = gogo(d.path(), "bob", "alice", "ws/acme", &["--subtree", "--dry-run"]);
-        assert_eq!(counts(again.done().unwrap()).0 + counts(again.done().unwrap()).1, 0, "[{answer:?}] nothing left to move");
+        assert_eq!(
+            counts(again.done().unwrap()).0 + counts(again.done().unwrap()).1,
+            0,
+            "[{answer:?}] nothing left to move"
+        );
     }
     for answer in ["n\n", "no\n", "\n", "maybe\n", ""] {
         let d = fresh(&plain_base());
@@ -769,7 +808,12 @@ fn d1_an_empty_selection_and_a_dry_run_never_ask() {
     assert_eq!(dry.code, 0, "{}", dry.dump());
     assert!(!dry.stdout.contains("[y/N]"), "a dry run never asks: {}", dry.dump());
     // Control: the same terminal and arguments without --dry-run does ask.
-    let real = run_pty(&["reown", "--from", "bob", "--to", "alice", "--path", "ws/acme", "--no-secrets"], d.path(), &[], "n\n");
+    let real = run_pty(
+        &["reown", "--from", "bob", "--to", "alice", "--path", "ws/acme", "--no-secrets"],
+        d.path(),
+        &[],
+        "n\n",
+    );
     assert_eq!(real.code, 2, "{}", real.dump());
     assert!(real.stdout.contains("[y/N]"), "control: it asks: {}", real.dump());
 }
@@ -792,7 +836,11 @@ fn d1_no_executor_no_verb_runs_and_no_hook_fires() {
         &[("RESTACT_JS_RUNNER_WASM", runner.as_str()), ("RESTACT_ISOLATION", "process")],
     );
     assert_eq!(o.code, 0, "{}", o.dump());
-    assert!(o.items("object").iter().any(|l| l.ends_with("ws/acme/deep/y")), "setup: the object under carol's hooks moved: {}", o.dump());
+    assert!(
+        o.items("object").iter().any(|l| l.ends_with("ws/acme/deep/y")),
+        "setup: the object under carol's hooks moved: {}",
+        o.dump()
+    );
     let h = boot(d.path(), &auth_env(INPROC, &[]));
     let carol = mint("carol");
     std::thread::sleep(Duration::from_millis(500));
@@ -935,7 +983,11 @@ fn filesystem_move_carries_over_what_the_adr_says_and_names_restactd_reown() {
         let lines = out.lines();
         assert_eq!(lines.len() as u64, v + o + 1, "[{name}] one line per item and the done line: {}", out.dump());
         assert!(lines[..v as usize].iter().all(|l| l.starts_with("verb ")), "[{name}] verbs first: {}", out.dump());
-        assert!(lines[v as usize..(v + o) as usize].iter().all(|l| l.starts_with("object ")), "[{name}] then objects: {}", out.dump());
+        assert!(
+            lines[v as usize..(v + o) as usize].iter().all(|l| l.starts_with("object ")),
+            "[{name}] then objects: {}",
+            out.dump()
+        );
         let verb_routes: Vec<&str> = out.items("verb").iter().map(|l| l.split(' ').nth(1).unwrap()).collect();
         let mut sorted = verb_routes.clone();
         sorted.sort();
@@ -974,7 +1026,9 @@ fn filesystem_move_carries_over_what_the_adr_says_and_names_restactd_reown() {
         assert!(out.stderr.lines().any(|l| l == audit), "[{name}] the audit line {audit:?}: {}", out.dump());
         // D5: --no-secrets alone runs and says so.
         assert!(
-            out.stderr.lines().any(|l| l.starts_with("restactd reown: ") && l.contains("--no-secrets") && l.contains("mount")),
+            out.stderr
+                .lines()
+                .any(|l| l.starts_with("restactd reown: ") && l.contains("--no-secrets") && l.contains("mount")),
             "[{name}] a stderr line says --no-secrets declared no mount: {}",
             out.dump()
         );
@@ -1031,7 +1085,11 @@ fn d3_busy_is_exit_6_and_a_server_holder_gets_the_admin_reown_hint() {
     let before = tree(d.path(), false);
     let o = gogo(d.path(), "bob", "alice", "ws/acme", &["--subtree"]);
     refused(&o, 6, "restact admin reown", d.path(), &before, "a running server");
-    assert!(o.stderr.contains("server") || o.stderr.contains(&h.child.id().to_string()), "names the holder: {}", o.dump());
+    assert!(
+        o.stderr.contains("server") || o.stderr.contains(&h.child.id().to_string()),
+        "names the holder: {}",
+        o.dump()
+    );
     assert_eq!(h.get(None, "/healthz").0, 200, "the server keeps answering /healthz");
     let (c, _) = h.get(Some(&mint("bob")), "/v1/ws/acme?meta=policy");
     assert_eq!(c, 200);
@@ -1046,7 +1104,11 @@ fn d3_busy_is_exit_6_and_a_server_holder_gets_the_admin_reown_hint() {
         refused(&o, 6, "restore", e.path(), &before, "another command's lock");
         assert!(!o.stderr.contains("restact admin reown"), "the hint is for a server holder only: {}", o.dump());
         // Holder text that is not the server's does not earn the hint either.
-        for (what, t) in [("torn", &b"{\"holder\":\"serv"[..]), ("not json", b"not json"), ("another name", br#"{"holder":"servers","pid":1,"since":1,"build":"t"}"#)] {
+        for (what, t) in [
+            ("torn", &b"{\"holder\":\"serv"[..]),
+            ("not json", b"not json"),
+            ("another name", br#"{"holder":"servers","pid":1,"since":1,"build":"t"}"#),
+        ] {
             std::fs::write(e.path().join("locks/data-dir.lock"), t).unwrap();
             let o = gogo(e.path(), "bob", "alice", "ws/acme", &["--subtree"]);
             assert_eq!(o.code, 6, "[{what}] {}", o.dump());
@@ -1160,7 +1222,9 @@ fn d3_a_restore_marker_is_exit_1_and_nothing_is_created() {
     require_js!();
     let ok = fresh(&plain_base());
     assert_eq!(gogo(ok.path(), "bob", "alice", "ws/acme", &["--dry-run"]).code, 0, "control");
-    for (what, content) in [("valid", r#"{"ts":"1000000000","from":"/x"}"#), ("garbage", "\u{0}\u{1}not json"), ("empty", "")] {
+    for (what, content) in
+        [("valid", r#"{"ts":"1000000000","from":"/x"}"#), ("garbage", "\u{0}\u{1}not json"), ("empty", "")]
+    {
         for extra in [&[][..], &["--dry-run"][..]] {
             let d = fresh(&plain_base());
             std::fs::write(d.path().join(MARKER), content).unwrap();
@@ -1191,7 +1255,8 @@ fn d3_a_directory_that_is_not_a_store_root_is_exit_2_and_left_as_it_was() {
     std::fs::write(nofmt.join("store").join("objects.json"), "[]").unwrap();
     let foreign = parent.path().join("foreign-format");
     std::fs::create_dir_all(foreign.join("store")).unwrap();
-    std::fs::write(foreign.join("store").join("format.json"), r#"{"format":"restact-fsstore/999","createdAt":1}"#).unwrap();
+    std::fs::write(foreign.join("store").join("format.json"), r#"{"format":"restact-fsstore/999","createdAt":1}"#)
+        .unwrap();
     // A format.json at the data dir's top level, not under store/, is refused.
     let old_layout = parent.path().join("old-layout");
     std::fs::create_dir(&old_layout).unwrap();
@@ -1203,7 +1268,15 @@ fn d3_a_directory_that_is_not_a_store_root_is_exit_2_and_left_as_it_was() {
     let stamped = parent.path().join("stamped-incomplete");
     std::fs::create_dir_all(stamped.join("store")).unwrap();
     std::fs::copy(ok.path().join("store").join("format.json"), stamped.join("store").join("format.json")).unwrap();
-    for (what, dir) in [("missing", &missing), ("empty", &empty), ("no format.json", &nofmt), ("unknown format", &foreign), ("old layout", &old_layout), ("a file", &afile), ("no blobs/state", &stamped)] {
+    for (what, dir) in [
+        ("missing", &missing),
+        ("empty", &empty),
+        ("no format.json", &nofmt),
+        ("unknown format", &foreign),
+        ("old layout", &old_layout),
+        ("a file", &afile),
+        ("no blobs/state", &stamped),
+    ] {
         for extra in [&[][..], &["--dry-run"][..]] {
             let before = if dir.is_dir() { Some(tree(dir, false)) } else { None };
             let o = gogo(dir, "bob", "alice", "ws/acme", extra);
@@ -1221,8 +1294,14 @@ fn d3_a_directory_that_is_not_a_store_root_is_exit_2_and_left_as_it_was() {
         }
     }
     assert!(!missing.exists(), "the missing directory was created");
-    assert!(!empty.join("store").exists() && !empty.join("format.json").exists(), "a store was stamped into the empty directory");
-    assert!(!stamped.join("store").join("blobs").exists() && !stamped.join("store").join("state").exists(), "the store was completed");
+    assert!(
+        !empty.join("store").exists() && !empty.join("format.json").exists(),
+        "a store was stamped into the empty directory"
+    );
+    assert!(
+        !stamped.join("store").join("blobs").exists() && !stamped.join("store").join("state").exists(),
+        "the store was completed"
+    );
 }
 
 /// ADR-0131 D3 step 1 / D8: no `RESTACT_DATA_DIR` and no database URL is exit 2.
@@ -1232,7 +1311,11 @@ fn d3_no_store_configured_is_exit_2() {
     assert_eq!(o.stdout, "", "{}", o.dump());
     assert!(o.stderr.contains("RESTACT_DATA_DIR"), "names the variable: {}", o.dump());
     let ctl = run(&["reown", "--from", "bob", "--to", "bob", "--path", "ws/acme", "--yes", "--no-secrets"], None, &[]);
-    assert!(ctl.stderr.contains("must differ"), "control: a value refusal is the route's reason, not this one: {}", ctl.dump());
+    assert!(
+        ctl.stderr.contains("must differ"),
+        "control: a value refusal is the route's reason, not this one: {}",
+        ctl.dump()
+    );
 }
 
 /// ADR-0131 D3 step 1 / D4: a database URL on a build without PostgreSQL is exit 2, and the
@@ -1269,7 +1352,10 @@ fn a_second_run_and_a_misspelled_from_exit_0_with_zero_counts_and_the_note() {
         again.dump()
     );
     assert!(
-        again.stderr.lines().any(|l| l == "restactd reown: nothing matched: no verb or object under ws/acme is owned by bob"),
+        again
+            .stderr
+            .lines()
+            .any(|l| l == "restactd reown: nothing matched: no verb or object under ws/acme is owned by bob"),
         "{}",
         again.dump()
     );
@@ -1278,7 +1364,11 @@ fn a_second_run_and_a_misspelled_from_exit_0_with_zero_counts_and_the_note() {
     let typo = gogo(e.path(), "bobb", "alice", "ws/acme", &["--subtree"]);
     assert_eq!(typo.code, 0, "{}", typo.dump());
     assert_eq!(counts(typo.done().unwrap()), (0, 0, 0), "{}", typo.dump());
-    assert!(typo.stderr.contains("restactd reown: nothing matched: no verb or object under ws/acme is owned by bobb"), "{}", typo.dump());
+    assert!(
+        typo.stderr.contains("restactd reown: nothing matched: no verb or object under ws/acme is owned by bobb"),
+        "{}",
+        typo.dump()
+    );
     assert_eq!(tree(e.path(), true), before, "a misspelled from changes nothing");
 }
 
@@ -1294,7 +1384,11 @@ fn d7_a_store_failure_part_way_is_exit_1_with_committed_items_and_no_done_line()
         return;
     }
     let ro = |d: &Path, on: bool| {
-        std::fs::set_permissions(d.join("store").join("state"), std::fs::Permissions::from_mode(if on { 0o555 } else { 0o755 })).unwrap();
+        std::fs::set_permissions(
+            d.join("store").join("state"),
+            std::fs::Permissions::from_mode(if on { 0o555 } else { 0o755 }),
+        )
+        .unwrap();
     };
     for json in [false, true] {
         let d = fresh(&plain_base());
@@ -1302,12 +1396,15 @@ fn d7_a_store_failure_part_way_is_exit_1_with_committed_items_and_no_done_line()
         assert_eq!(ctl.code, 0, "control: {}", ctl.dump());
         let (v, o, _) = counts(ctl.done().unwrap());
         ro(d.path(), true);
-        let out = gogo(d.path(), "bob", "alice", "ws/acme", if json { &["--subtree", "--json"] } else { &["--subtree"] });
+        let out =
+            gogo(d.path(), "bob", "alice", "ws/acme", if json { &["--subtree", "--json"] } else { &["--subtree"] });
         ro(d.path(), false);
         assert_eq!(out.code, 1, "[json={json}] {}", out.dump());
         assert!(out.done().is_none(), "[json={json}] no done line after a failure: {}", out.dump());
         assert!(
-            out.stderr.lines().any(|l| l.starts_with("warning: admin reown by 'restactd:reown':") && l.ends_with("(stopped part-way)")),
+            out.stderr.lines().any(
+                |l| l.starts_with("warning: admin reown by 'restactd:reown':") && l.ends_with("(stopped part-way)")
+            ),
             "[json={json}] the audit line ends (stopped part-way): {}",
             out.dump()
         );
@@ -1319,7 +1416,12 @@ fn d7_a_store_failure_part_way_is_exit_1_with_committed_items_and_no_done_line()
         }
         let retry = gogo(d.path(), "bob", "alice", "ws/acme", &["--subtree"]);
         assert_eq!(retry.code, 0, "[json={json}] a re-run finishes the move: {}", retry.dump());
-        assert_eq!(counts(retry.done().unwrap()), (0, o, 0), "[json={json}] the verbs were already moved: {}", retry.dump());
+        assert_eq!(
+            counts(retry.done().unwrap()),
+            (0, o, 0),
+            "[json={json}] the verbs were already moved: {}",
+            retry.dump()
+        );
     }
 }
 
@@ -1355,7 +1457,9 @@ fn d7_a_stdout_that_cannot_be_written_is_exit_1_stopped_part_way() {
     assert!(real.stderr.contains("cannot write to stdout"), "{}", real.dump());
     assert!(!real.stderr.contains("panicked"), "{}", real.dump());
     assert!(
-        real.stderr.lines().any(|l| l.starts_with("warning: admin reown by 'restactd:reown':") && l.ends_with("(stopped part-way)")),
+        real.stderr
+            .lines()
+            .any(|l| l.starts_with("warning: admin reown by 'restactd:reown':") && l.ends_with("(stopped part-way)")),
         "the audit line ends (stopped part-way): {}",
         real.dump()
     );
@@ -1380,7 +1484,11 @@ fn d7_a_newline_in_a_path_cannot_forge_a_line() {
     let d = fresh(&plain_base());
     {
         let h = boot(d.path(), &auth_env(INPROC, &[]));
-        assert_eq!(h.put(Some(&mint("bob")), "things/x%0Adone%20c7sforged%20verbs=9") / 100, 2, "the object with a newline in its path");
+        assert_eq!(
+            h.put(Some(&mint("bob")), "things/x%0Adone%20c7sforged%20verbs=9") / 100,
+            2,
+            "the object with a newline in its path"
+        );
         h.stop();
     }
     let forged = "things/x\ndone c7sforged verbs=9";
@@ -1397,8 +1505,17 @@ fn d7_a_newline_in_a_path_cannot_forge_a_line() {
         o.dump()
     );
     assert!(o.stdout.lines().all(|l| !l.starts_with("done c7sforged")), "{}", o.dump());
-    assert!(o.done().unwrap().contains(&format!("path={esc} ")), "the done line carries the path escaped: {}", o.dump());
-    assert_eq!(o.stdout.lines().filter(|l| l.contains("c7sforged")).count(), 2, "only the object line and the done line carry it: {}", o.dump());
+    assert!(
+        o.done().unwrap().contains(&format!("path={esc} ")),
+        "the done line carries the path escaped: {}",
+        o.dump()
+    );
+    assert_eq!(
+        o.stdout.lines().filter(|l| l.contains("c7sforged")).count(),
+        2,
+        "only the object line and the done line carry it: {}",
+        o.dump()
+    );
     assert_eq!(
         o.stderr.lines().filter(|l| l.contains("c7sforged")).count(),
         1,
@@ -1501,9 +1618,13 @@ fn d2_the_command_and_the_http_route_answer_and_write_identically() {
             }
             // The stamp's subject is the one legitimate difference.
             if !*dry && sel["objects"].as_u64().unwrap() > 0 {
-                let has = |t: &Tree, needle: &str| t.values().flatten().any(|b| String::from_utf8_lossy(b).contains(needle));
+                let has =
+                    |t: &Tree, needle: &str| t.values().flatten().any(|b| String::from_utf8_lossy(b).contains(needle));
                 assert!(has(&tree(b.path(), true), "restactd:reown"), "{tag}: no stamp names restactd:reown");
-                assert!(!has(&tree(a.path(), true), "restactd:reown"), "{tag}: the HTTP door stamped the offline actor");
+                assert!(
+                    !has(&tree(a.path(), true), "restactd:reown"),
+                    "{tag}: the HTTP door stamped the offline actor"
+                );
             }
         }
     }
@@ -1536,9 +1657,15 @@ fn fs_the_count_follows_the_owner_and_the_move_ignores_the_cap() {
         assert_eq!(o.code, 0, "{tag} {}", o.dump());
         assert!(o.stdout.contains(&format!("\"objects\":{SUBTREE_OBJECTS}")), "{tag} {}", o.dump());
         let tallies: BTreeMap<String, serde_json::Value> =
-            serde_json::from_slice(&std::fs::read(moved.path().join("store").join("object-counts.json")).unwrap()).unwrap();
-        let counts: BTreeMap<&str, u64> = tallies.iter().filter_map(|(o, t)| Some((o.as_str(), t["n"].as_u64()?))).collect();
-        assert_eq!((counts.get("alice"), counts.get("bob")), (Some(&4), Some(&1)), "{tag} counts after the move: {counts:?}");
+            serde_json::from_slice(&std::fs::read(moved.path().join("store").join("object-counts.json")).unwrap())
+                .unwrap();
+        let counts: BTreeMap<&str, u64> =
+            tallies.iter().filter_map(|(o, t)| Some((o.as_str(), t["n"].as_u64()?))).collect();
+        assert_eq!(
+            (counts.get("alice"), counts.get("bob")),
+            (Some(&4), Some(&1)),
+            "{tag} counts after the move: {counts:?}"
+        );
         let h = boot(moved.path(), &auth_env(be, CAP));
         assert_eq!(h.put(Some(&mint("alice")), "ws/new-alice"), 429, "{tag} alice is over the cap after the move");
         assert_eq!(h.put(Some(&mint("bob")), "ws/new-bob") / 100, 2, "{tag} bob's count dropped with the move");
@@ -1564,14 +1691,25 @@ const MOUNT: &str = "ws/{ws}/secrets/{name}";
 fn d5_a_half_pair_or_an_unknown_scheme_exits_2() {
     require_js!();
     let d = fresh(&plain_base());
-    let ok = go(d.path(), "bob", "alice", "ws/acme", &["--subtree", "--dry-run"], &[("RESTACT_SECRETS_URL", "file:/nonexistent/s.json"), ("RESTACT_SECRETS_MOUNT", MOUNT)]);
+    let ok = go(
+        d.path(),
+        "bob",
+        "alice",
+        "ws/acme",
+        &["--subtree", "--dry-run"],
+        &[("RESTACT_SECRETS_URL", "file:/nonexistent/s.json"), ("RESTACT_SECRETS_MOUNT", MOUNT)],
+    );
     assert_eq!(ok.code, 0, "control: a full pair runs: {}", ok.dump());
     let before = tree(d.path(), false);
     type SecretCase<'a> = (&'a str, Vec<(&'a str, &'a str)>, &'a str);
     let cases: Vec<SecretCase> = vec![
         ("url only", vec![("RESTACT_SECRETS_URL", "file:/nonexistent/s.json")], "RESTACT_SECRETS_MOUNT"),
         ("mount only", vec![("RESTACT_SECRETS_MOUNT", MOUNT)], "RESTACT_SECRETS_URL"),
-        ("unknown scheme", vec![("RESTACT_SECRETS_URL", "s3://bucket/key"), ("RESTACT_SECRETS_MOUNT", MOUNT)], "RESTACT_SECRETS_URL"),
+        (
+            "unknown scheme",
+            vec![("RESTACT_SECRETS_URL", "s3://bucket/key"), ("RESTACT_SECRETS_MOUNT", MOUNT)],
+            "RESTACT_SECRETS_URL",
+        ),
     ];
     for (what, env, needle) in cases {
         for extra in [&["--yes"][..], &["--dry-run"][..]] {
@@ -1599,7 +1737,12 @@ fn d5_a_full_pair_skips_and_counts_the_slot() {
         }
         let o = go(d.path(), "bob", "alice", "ws/acme", &a, &env);
         assert_eq!(o.code, 0, "[dry={dry}] {}", o.dump());
-        assert_eq!(counts(o.done().unwrap()), (5, SUBTREE_OBJECTS - 1, 1), "[dry={dry}] the slot is counted, not moved: {}", o.dump());
+        assert_eq!(
+            counts(o.done().unwrap()),
+            (5, SUBTREE_OBJECTS - 1, 1),
+            "[dry={dry}] the slot is counted, not moved: {}",
+            o.dump()
+        );
         assert!(!o.stdout.contains("secrets/k"), "[dry={dry}] the slot is not listed: {}", o.dump());
         assert!(!file.exists(), "[dry={dry}] the command opened the secrets backend");
         assert!(
@@ -1722,7 +1865,10 @@ mod pg {
     }
 
     pub fn psql(url: &str, sql: &str) -> String {
-        let o = Command::new("psql").args(["-X", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-c", sql, url]).output().expect("psql on PATH");
+        let o = Command::new("psql")
+            .args(["-X", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-c", sql, url])
+            .output()
+            .expect("psql on PATH");
         assert!(o.status.success(), "psql {sql}: {}", String::from_utf8_lossy(&o.stderr));
         String::from_utf8_lossy(&o.stdout).trim().to_string()
     }
@@ -1737,8 +1883,14 @@ mod pg {
         pub fn create(base: &str, template: Option<&Db>) -> Db {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             // The pid and counter are unique in this process; the clock keeps a leftover from an earlier run apart.
-            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-            let name = format!("reown392_{}_{}_{}", std::process::id(), nanos % 10u128.pow(19), N.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
+            let nanos =
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+            let name = format!(
+                "reown392_{}_{}_{}",
+                std::process::id(),
+                nanos % 10u128.pow(19),
+                N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            );
             let sql = match template {
                 Some(t) => format!("CREATE DATABASE {name} TEMPLATE {}", t.name),
                 None => format!("CREATE DATABASE {name}"),
@@ -1761,14 +1913,31 @@ mod pg {
         /// The data of the tables that hold the store (not queues, logs or quota counters).
         pub fn store_dump(&self) -> String {
             let o = Command::new("pg_dump")
-                .args(["--data-only", "--no-owner", "-t", "deployments", "-t", "object_attrs", "-t", "blobs", "-t", "grants", "-t", "registrations", &self.url])
+                .args([
+                    "--data-only",
+                    "--no-owner",
+                    "-t",
+                    "deployments",
+                    "-t",
+                    "object_attrs",
+                    "-t",
+                    "blobs",
+                    "-t",
+                    "grants",
+                    "-t",
+                    "registrations",
+                    &self.url,
+                ])
                 .output()
                 .expect("pg_dump on PATH");
             assert!(o.status.success(), "pg_dump: {}", String::from_utf8_lossy(&o.stderr));
             normalize_dump(&String::from_utf8_lossy(&o.stdout))
         }
         pub fn dump(&self) -> String {
-            let o = Command::new("pg_dump").args(["--data-only", "--no-owner", &self.url]).output().expect("pg_dump on PATH");
+            let o = Command::new("pg_dump")
+                .args(["--data-only", "--no-owner", &self.url])
+                .output()
+                .expect("pg_dump on PATH");
             assert!(o.status.success(), "pg_dump: {}", String::from_utf8_lossy(&o.stderr));
             normalize_dump(&String::from_utf8_lossy(&o.stdout))
         }
@@ -1809,13 +1978,16 @@ mod pg {
 
     impl Drop for Db {
         fn drop(&mut self) {
-            let _ = Command::new("psql").args(["-X", "-c", &format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", self.name), &self.admin]).output();
+            let _ = Command::new("psql")
+                .args(["-X", "-c", &format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", self.name), &self.admin])
+                .output();
         }
     }
 
     /// The (env slice, owned) pair a call needs: backend variables plus the database's.
     pub fn envs<'a>(db: &'a Db, extra: &'a [(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
-        let mut v: Vec<(&str, &str)> = vec![("RESTACT_DATABASE_URL", db.url.as_str()), ("RESTACT_PG_ALLOW_PLAINTEXT", "1")];
+        let mut v: Vec<(&str, &str)> =
+            vec![("RESTACT_DATABASE_URL", db.url.as_str()), ("RESTACT_PG_ALLOW_PLAINTEXT", "1")];
         v.extend_from_slice(extra);
         v
     }
@@ -1872,7 +2044,10 @@ fn pg_the_move_and_parity_with_the_http_route() {
         let o = pg::go_pg(&b, "bob", "alice", "ws/acme", &["--subtree", "--yes", "--json"]);
         assert_eq!(o.code, 0, "{tag} {}", o.dump());
         assert_eq!(o.stdout, format!("{http_body}\n"), "{tag} the bodies differ");
-        assert!(serde_json::from_str::<serde_json::Value>(&http_body).unwrap()["objects"].as_u64().unwrap() > 0, "{tag} vacuous");
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&http_body).unwrap()["objects"].as_u64().unwrap() > 0,
+            "{tag} vacuous"
+        );
         // Equal stores, seen by the read-only sweeps from each owner.
         let (sa, sb) = (pg::sweep(&a), pg::sweep(&b));
         assert_eq!(sa, sb, "{tag} the two databases differ");
@@ -1901,7 +2076,12 @@ fn pg_the_move_and_parity_with_the_http_route() {
 fn pg_the_count_follows_the_owner_on_both_doors_and_ignores_the_cap() {
     require_js!();
     let Some(base) = pg::url() else { return };
-    let table = |db: &pg::Db| pg::psql(&db.url, "SELECT owner || '=' || n FROM object_counts WHERE owner IN ('alice','bob','carol') ORDER BY owner");
+    let table = |db: &pg::Db| {
+        pg::psql(
+            &db.url,
+            "SELECT owner || '=' || n FROM object_counts WHERE owner IN ('alice','bob','carol') ORDER BY owner",
+        )
+    };
     for (bname, be) in BACKENDS.iter() {
         let tag = format!("[{bname}]");
         let seed_db = pg::Db::create(&base, None);
@@ -1911,7 +2091,11 @@ fn pg_the_count_follows_the_owner_on_both_doors_and_ignores_the_cap() {
             seed(None, &e);
         }
         assert_eq!(table(&seed_db), "bob=5\ncarol=2", "{tag} the seeded counts");
-        let (a, b, c) = (pg::Db::create(&base, Some(&seed_db)), pg::Db::create(&base, Some(&seed_db)), pg::Db::create(&base, Some(&seed_db)));
+        let (a, b, c) = (
+            pg::Db::create(&base, Some(&seed_db)),
+            pg::Db::create(&base, Some(&seed_db)),
+            pg::Db::create(&base, Some(&seed_db)),
+        );
         // A dry run changes no count.
         let o = pg::go_pg(&c, "bob", "alice", "ws/acme", &["--subtree", "--dry-run"]);
         assert_eq!(o.code, 0, "{tag} {}", o.dump());
@@ -1929,7 +2113,11 @@ fn pg_the_count_follows_the_owner_on_both_doors_and_ignores_the_cap() {
         h.stop();
         // The command on B, with the same cap in its environment.
         let ev = pg::envs(&b, &[("RESTACT_QUOTA_OBJECTS", "3")]);
-        let o = run(&["reown", "--from", "bob", "--to", "alice", "--path", "ws/acme", "--subtree", "--yes", "--no-secrets"], None, &ev);
+        let o = run(
+            &["reown", "--from", "bob", "--to", "alice", "--path", "ws/acme", "--subtree", "--yes", "--no-secrets"],
+            None,
+            &ev,
+        );
         assert_eq!(o.code, 0, "{tag} {}", o.dump());
         let want = format!("alice={SUBTREE_OBJECTS}\nbob={}\ncarol=2", 5 - SUBTREE_OBJECTS);
         assert_eq!(table(&a), want, "{tag} the HTTP door's counts");
@@ -2024,7 +2212,11 @@ fn pg_sslmode_disable_without_the_opt_out_is_exit_2_and_never_prints_the_passwor
     assert_eq!(o.stdout, "", "{}", o.dump());
     assert!(o.stderr.contains("RESTACT_PG_ALLOW_PLAINTEXT"), "the server's message: {}", o.dump());
     for x in [&o, &ctl] {
-        assert!(!x.stderr.contains("s3cr3tpw") && !x.stdout.contains("s3cr3tpw"), "the password is printed: {}", x.dump());
+        assert!(
+            !x.stderr.contains("s3cr3tpw") && !x.stdout.contains("s3cr3tpw"),
+            "the password is printed: {}",
+            x.dump()
+        );
     }
 }
 

@@ -72,9 +72,7 @@ fn malformed(m: impl Into<String>) -> HistoryError {
 fn hash(v: &Value, key: &str, required: bool) -> Result<Option<String>, HistoryError> {
     match v.get(key) {
         None | Some(Value::Null) if !required => Ok(None),
-        Some(Value::String(s)) if s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) => {
-            Ok(Some(s.clone()))
-        }
+        Some(Value::String(s)) if s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) => Ok(Some(s.clone())),
         _ => Err(malformed(format!("{key} is not a 64-digit hex hash"))),
     }
 }
@@ -117,10 +115,7 @@ impl History {
                 return Err(malformed("a history entry is not an object"));
             }
             // Sent back in the rollback body, so never truncated.
-            if e.get("sourceMediaType")
-                .and_then(Value::as_str)
-                .is_some_and(|m| m.chars().count() > MAX_TEXT)
-            {
+            if e.get("sourceMediaType").and_then(Value::as_str).is_some_and(|m| m.chars().count() > MAX_TEXT) {
                 return Err(malformed("sourceMediaType is not a short string"));
             }
             let source_media_type = match text(e, "sourceMediaType")? {
@@ -150,9 +145,7 @@ impl History {
 
     /// The hash shown for the current version.
     pub fn current_display_hash(&self) -> &str {
-        self.current_source_sha256
-            .as_deref()
-            .unwrap_or(&self.current_sha256)
+        self.current_source_sha256.as_deref().unwrap_or(&self.current_sha256)
     }
 
     /// Resolve `--to`: 1-3 digits is a 1-based row of [`History::entries`]; anything else is a hex
@@ -160,21 +153,14 @@ impl History {
     pub fn resolve(&self, to: &str) -> Result<&Entry, TargetError> {
         if (1..=3).contains(&to.len()) && to.bytes().all(|b| b.is_ascii_digit()) {
             let n: usize = to.parse().map_err(|_| TargetError::OutOfRange)?;
-            return n
-                .checked_sub(1)
-                .and_then(|i| self.entries.get(i))
-                .ok_or(TargetError::OutOfRange);
+            return n.checked_sub(1).and_then(|i| self.entries.get(i)).ok_or(TargetError::OutOfRange);
         }
         if to.len() < 4 || !to.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(TargetError::Unknown);
         }
         let p = to.to_ascii_lowercase();
         let starts = |h: &str| h.to_ascii_lowercase().starts_with(&p);
-        let hits: Vec<&Entry> = self
-            .entries
-            .iter()
-            .filter(|e| starts(e.display_hash()))
-            .collect();
+        let hits: Vec<&Entry> = self.entries.iter().filter(|e| starts(e.display_hash())).collect();
         let current = starts(self.current_display_hash());
         match (hits.len(), current) {
             (0, false) => Err(TargetError::Unknown),

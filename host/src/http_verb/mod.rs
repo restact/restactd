@@ -163,7 +163,11 @@ impl Default for WebhookConfig {
 impl WebhookConfig {
     fn new(max_body_bytes: usize) -> Self {
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-        Self { max_body_bytes, mac: webhook::verify::MacGate::new(webhook::verify::mac_permits_for(cores)), audit: webhook::verify::default_audit_limiter() }
+        Self {
+            max_body_bytes,
+            mac: webhook::verify::MacGate::new(webhook::verify::mac_permits_for(cores)),
+            audit: webhook::verify::default_audit_limiter(),
+        }
     }
 }
 
@@ -177,7 +181,9 @@ fn parse_max_body(raw: Option<&str>) -> Result<Option<usize>, String> {
     }
     match v.parse::<usize>() {
         Ok(n) if (1..=WEBHOOK_BODY_CEILING).contains(&n) => Ok(Some(n)),
-        _ => Err(format!("{ENV_WEBHOOK_MAX_BODY} must be between 1 and {WEBHOOK_BODY_CEILING} (12 MiB), got '{shown}'")),
+        _ => {
+            Err(format!("{ENV_WEBHOOK_MAX_BODY} must be between 1 and {WEBHOOK_BODY_CEILING} (12 MiB), got '{shown}'"))
+        }
     }
 }
 
@@ -197,9 +203,19 @@ impl HttpVerbsConfig {
 /// The reference host's default ceiling (draft, "Reference-host defaults"): the fields a webhook
 /// receiver reads. `RESTACT_VERB_HTTP_REQUEST_HEADERS` adds to it (ADR-0161 D12).
 const DEFAULT_CEILING: [&str; 14] = [
-    "accept", "accept-language", "content-type", "x-hub-signature-256", "x-github-event",
-    "x-github-delivery", "x-github-hook-id", "stripe-signature", "x-slack-signature",
-    "x-slack-request-timestamp", "x-slack-retry-num", "webhook-id", "webhook-timestamp",
+    "accept",
+    "accept-language",
+    "content-type",
+    "x-hub-signature-256",
+    "x-github-event",
+    "x-github-delivery",
+    "x-github-hook-id",
+    "stripe-signature",
+    "x-slack-signature",
+    "x-slack-request-timestamp",
+    "x-slack-retry-num",
+    "webhook-id",
+    "webhook-timestamp",
     "webhook-signature",
 ];
 
@@ -216,12 +232,27 @@ pub(crate) const NOT_ALLOWED_DETAIL: &str = "not in this server's request-header
 /// Fields no deployment may declare and no ceiling may hold (ADR-0161 D12): the draft's
 /// credential and proxy-assertion list, plus the connection-specific fields (RFC 9110, 7.6.1).
 const FIXED_DENY: &[&str] = &[
-    "authorization", "proxy-authorization", "cookie", "cookie2",
-    "x-forwarded-access-token", "x-auth-request-access-token", "x-pomerium-jwt-assertion",
-    "cf-access-jwt-assertion", "x-amzn-oidc-accesstoken", "x-amzn-oidc-data",
-    "x-goog-iap-jwt-assertion", "x-ms-token-aad-access-token", "x-forwarded-client-cert",
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "cookie2",
+    "x-forwarded-access-token",
+    "x-auth-request-access-token",
+    "x-pomerium-jwt-assertion",
+    "cf-access-jwt-assertion",
+    "x-amzn-oidc-accesstoken",
+    "x-amzn-oidc-data",
+    "x-goog-iap-jwt-assertion",
+    "x-ms-token-aad-access-token",
+    "x-forwarded-client-cert",
     "x-client-cert",
-    "connection", "keep-alive", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade",
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
 ];
 
 /// The fixed deny: the built-in names plus every header this server reads identity from.
@@ -235,18 +266,23 @@ pub(crate) fn fixed_deny(identity: &[IdentityHeader]) -> BTreeSet<String> {
 
 /// RFC 9110 `token`, minus `*`: a ceiling holds exact names, never a pattern.
 fn is_field_name(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || (b"!#$%&'+-.^_`|~".contains(&b))
-        })
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || (b"!#$%&'+-.^_`|~".contains(&b)))
 }
 
 /// The defaults, less any a configured identity header now names, then the operator's names.
-fn parse_ceiling(raw: &str, deny: &BTreeSet<String>, identity: &[IdentityHeader], log: bool) -> Result<Vec<String>, String> {
+fn parse_ceiling(
+    raw: &str,
+    deny: &BTreeSet<String>,
+    identity: &[IdentityHeader],
+    log: bool,
+) -> Result<Vec<String>, String> {
     let mut out: Vec<String> = Vec::new();
     for d in DEFAULT_CEILING {
         if deny.contains(d) {
-            let var = identity.iter().find(|i| i.name.trim().eq_ignore_ascii_case(d)).map_or("the authentication configuration", |i| i.source);
+            let var = identity
+                .iter()
+                .find(|i| i.name.trim().eq_ignore_ascii_case(d))
+                .map_or("the authentication configuration", |i| i.source);
             if log {
                 tracing::warn!(
                     target: crate::telemetry::facade::TARGET_BOOT,
@@ -371,7 +407,10 @@ pub(crate) struct IdentityHeader {
 /// The headers the server reads the caller's identity from, taken from the resolved
 /// authentication configuration. Both destructurings are exhaustive, so a header that auth
 /// starts reading fails to compile here until it is classed (ADR-0161 D12).
-pub(crate) fn identity_headers(trusted: &crate::auth::TrustedHeaders, oidc: Option<&crate::oidc::OidcConfig>) -> Vec<IdentityHeader> {
+pub(crate) fn identity_headers(
+    trusted: &crate::auth::TrustedHeaders,
+    oidc: Option<&crate::oidc::OidcConfig>,
+) -> Vec<IdentityHeader> {
     let crate::auth::TrustedHeaders { subject_header, roles_header, scopes_header, groups_header } = trusted;
     let mut out: Vec<IdentityHeader> = [
         (subject_header, "RESTACT_TRUSTED_IDENTITY_HEADER"),
@@ -380,9 +419,19 @@ pub(crate) fn identity_headers(trusted: &crate::auth::TrustedHeaders, oidc: Opti
         (groups_header, "RESTACT_TRUSTED_GROUPS_HEADER"),
     ]
     .into_iter()
-    .filter_map(|(h, source)| h.as_ref().filter(|h| !h.trim().is_empty()).map(|h| IdentityHeader { name: h.clone(), source }))
+    .filter_map(|(h, source)| {
+        h.as_ref().filter(|h| !h.trim().is_empty()).map(|h| IdentityHeader { name: h.clone(), source })
+    })
     .collect();
-    if let Some(crate::oidc::OidcConfig { header, issuer: _, jwks_url: _, audience: _, subject_claim: _, ttl_secs: _ }) = oidc {
+    if let Some(crate::oidc::OidcConfig {
+        header,
+        issuer: _,
+        jwks_url: _,
+        audience: _,
+        subject_claim: _,
+        ttl_secs: _,
+    }) = oidc
+    {
         out.push(IdentityHeader { name: header.clone(), source: "RESTACT_OIDC_JWT_HEADER" });
     }
     out
@@ -391,7 +440,10 @@ pub(crate) fn identity_headers(trusted: &crate::auth::TrustedHeaders, oidc: Opti
 /// Read the switches and lists from the environment. A bad value is a boot refusal naming the
 /// variable. `secrets_mount` is whether the boot-verified secrets backend is open, and
 /// `identity_headers` the names [`identity_headers`] resolved.
-pub(crate) fn config_from_env(secrets_mount: bool, identity_headers: Vec<IdentityHeader>) -> Result<Option<HttpVerbsConfig>, String> {
+pub(crate) fn config_from_env(
+    secrets_mount: bool,
+    identity_headers: Vec<IdentityHeader>,
+) -> Result<Option<HttpVerbsConfig>, String> {
     let get = |k: &str| crate::env_set(k);
     let (handlers, webhook) = (get(ENV_HANDLERS)?, get(ENV_WEBHOOK)?);
     let (request_headers, redirect_origins) = (get(ENV_REQUEST_HEADERS)?, get(ENV_REDIRECT_ORIGINS)?);
@@ -429,7 +481,9 @@ pub(crate) fn declaration(p: &DeclParams, cfg: &HttpVerbsConfig, route: &str) ->
         Some(_) => return Err("http must be 'true' or 'false'".into()),
     };
     if !is_http {
-        for (name, v) in [("request_headers", &p.request_headers), ("http_produces", &p.http_produces), ("redirects", &p.redirects)] {
+        for (name, v) in
+            [("request_headers", &p.request_headers), ("http_produces", &p.http_produces), ("redirects", &p.redirects)]
+        {
             if v.is_some() {
                 return Err(format!("{name} is present without http=true"));
             }
@@ -508,7 +562,10 @@ pub(crate) enum VerifyParam {
     Absent,
     /// `verify=none`.
     Clear,
-    Set { scheme: String, secret: String },
+    Set {
+        scheme: String,
+        secret: String,
+    },
 }
 
 /// Parse `verify` and `verify_secret`. `Err` is the `400` detail.
@@ -565,7 +622,10 @@ pub(crate) fn check_record(
         return Err("verify needs redirects=none".into());
     }
     if !execute.iter().any(|s| matches!(s, crate::policy::Subject::Public)) {
-        return Err("a webhook sender calls anonymously; deploy with exec=public (the signature check is its authentication)".into());
+        return Err(
+            "a webhook sender calls anonymously; deploy with exec=public (the signature check is its authentication)"
+                .into(),
+        );
     }
     if owner == "anonymous" {
         return Err("an anonymous owner may not verify: the webhook account is the owner's, and the subject 'anonymous' has none".into());

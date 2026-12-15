@@ -292,10 +292,7 @@ impl Client {
     fn rpc(&mut self, method: &str, params: Value) -> Value {
         let id = self.next;
         self.next += 1;
-        let (_, body) = self.post(
-            &json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}),
-            true,
-        );
+        let (_, body) = self.post(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}), true);
         let json_text = if body.trim_start().starts_with('{') {
             body.clone()
         } else {
@@ -405,7 +402,11 @@ fn a_tool_call_addressing_one_host_sends_the_client_token_to_that_host_only() {
         .into_iter()
         .find(|(p, _)| p.contains("greet"))
         .unwrap_or_else(|| panic!("host a never saw the call: {:?}", a.requests()));
-    assert_eq!(invoked.1.as_deref(), Some(&*format!("Bearer {CLIENT}")), "the call must carry the client's token to its host");
+    assert_eq!(
+        invoked.1.as_deref(),
+        Some(&*format!("Bearer {CLIENT}")),
+        "the call must carry the client's token to its host"
+    );
     assert!(!b.saw_client_token(), "host b received the client's token on a call to a: {:?}", b.requests());
     assert_b_got_only_its_own(&b, Some("tok-b"));
 }
@@ -506,10 +507,7 @@ fn startup_says_which_source_each_hosts_token_comes_from_and_never_a_value() {
         (vec![("RESTACT_MCP_BEARER", "global-secret"), ("RESTACT_MCP_SHARED_BEARER", "1")], "own", "shared"),
         (vec![], "own", "none"),
     ] {
-        let mut envs = vec![
-            ("RESTACT_MCP_HOSTS", hosts),
-            ("RESTACT_MCP_BEARER_ALPHA", "alpha-secret"),
-        ];
+        let mut envs = vec![("RESTACT_MCP_HOSTS", hosts), ("RESTACT_MCP_BEARER_ALPHA", "alpha-secret")];
         envs.extend(extra);
         let bridge = Bridge::spawn(&envs, Stdio::piped());
         bridge.wait_for_stderr("serving MCP over stdio");

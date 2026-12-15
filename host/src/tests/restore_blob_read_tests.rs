@@ -62,7 +62,8 @@ pub(crate) fn padded(i: usize) -> Vec<u8> {
 
 pub(crate) fn build(store: Arc<dyn Store>, role: StoreRole) -> WasmtimeExecutor {
     let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()).expect("coordinator"));
-    WasmtimeExecutor::with_backends(store, coordinator, Arc::new(crate::quota::Quotas::from_env()), role).expect("executor")
+    WasmtimeExecutor::with_backends(store, coordinator, Arc::new(crate::quota::Quotas::from_env()), role)
+        .expect("executor")
 }
 
 /// Deploy `N` distinct components into `store`; return each route with its blob sha.
@@ -147,13 +148,18 @@ fn a_legacy_core_module_record_is_read_once_at_restore_and_resolves_as_not_deplo
                 "allowed_calls":[],"imports":[],"source_media_type":"application/wasm","created_at_unix":42,"owner":"anonymous",
                 "read":"public","execute":"public","write":"owner","data_properties":[]}}"#
         );
-        store.put_deployment(&serde_json::from_str::<DeploymentRecord>(&json).expect("today's record shape parses")).unwrap();
+        store
+            .put_deployment(&serde_json::from_str::<DeploymentRecord>(&json).expect("today's record shape parses"))
+            .unwrap();
         let counting = CountingStore::new(store);
         let exec = build(counting.clone(), StoreRole::IsolationWorker);
         assert_eq!(counting.reads_of(&sha), 1, "{label}: the restore reads a record that states no kind, once");
         assert!(exec.verb_info("rb:core").is_none(), "{label}: a core module is skipped, never indexed");
         assert!(
-            matches!(invoke(&exec, "rb:core"), Err(crate::wasm_exec::InvokeError::VerbNotDeployed | crate::wasm_exec::InvokeError::NotFound)),
+            matches!(
+                invoke(&exec, "rb:core"),
+                Err(crate::wasm_exec::InvokeError::VerbNotDeployed | crate::wasm_exec::InvokeError::NotFound)
+            ),
             "{label}: it answers not deployed, not a store fault"
         );
     }
@@ -251,7 +257,11 @@ fn a_script_verb_records_the_component_kind_of_its_runner() {
 /// so a new writer must decide the kind, and `false` (unknown) fails safe, as the worker then reads the blob.
 fn only_the_two_commit_paths_build_a_record_and_both_record_the_kind() {
     let src = include_str!("../wasm_exec/deploy.rs");
-    assert_eq!(src.matches("let mut rec = DeploymentRecord {").count(), 2, "a new writer of deployment records needs the kind decided");
+    assert_eq!(
+        src.matches("let mut rec = DeploymentRecord {").count(),
+        2,
+        "a new writer of deployment records needs the kind decided"
+    );
     assert_eq!(src.matches("            component: true,\n").count(), 2, "both writers record the kind");
 }
 
@@ -296,7 +306,8 @@ fn seed_tree(store: &Arc<dyn Store>, root: &[u8]) -> (String, String) {
     let seed = build(store.clone(), StoreRole::Server);
     let leaf = crate::tests::tree_deadline_tests::chain_component(0, 1, None, false);
     let leaf_sha = seed.deploy("rb:leaf", &leaf, opts()).expect("leaf").sha256;
-    let root_opts = DeployOptions { grant_compose: true, allowed_calls: ["rb:leaf".to_string()].into_iter().collect(), ..opts() };
+    let root_opts =
+        DeployOptions { grant_compose: true, allowed_calls: ["rb:leaf".to_string()].into_iter().collect(), ..opts() };
     let root_sha = seed.deploy("rb:root", root, root_opts).expect("root").sha256;
     (root_sha, leaf_sha)
 }
@@ -309,8 +320,16 @@ fn a_tree_calling_one_verb_fifty_times_does_not_read_its_blob_per_frame() {
     let counting = CountingStore::new(store);
     let exec = build(counting.clone(), StoreRole::IsolationWorker);
     invoke(&exec, "rb:root").expect("the tree runs");
-    assert!(counting.reads_of(&leaf_sha) <= 2, "the leaf's blob was read {} times for one invocation", counting.reads_of(&leaf_sha));
-    assert!(counting.reads_of(&root_sha) <= 2, "the root's blob was read {} times for one invocation", counting.reads_of(&root_sha));
+    assert!(
+        counting.reads_of(&leaf_sha) <= 2,
+        "the leaf's blob was read {} times for one invocation",
+        counting.reads_of(&leaf_sha)
+    );
+    assert!(
+        counting.reads_of(&root_sha) <= 2,
+        "the root's blob was read {} times for one invocation",
+        counting.reads_of(&root_sha)
+    );
 }
 
 /// A composed child whose blob is gone is refused at its own frame, as a fenced child is: the root's reply
@@ -321,7 +340,9 @@ fn a_composed_child_with_its_blob_gone_is_refused_and_the_root_is_not_marked() {
     for (label, store, _guard) in stores() {
         let (_, leaf_sha) = seed_tree(&store, &composing_root(1, true));
         let ctx = Arc::new(crate::request::RequestContext::new("POST", Vec::new()));
-        let healthy = crate::request::with_request(ctx.clone(), || invoke(&build(store.clone(), StoreRole::IsolationWorker), "rb:root"));
+        let healthy = crate::request::with_request(ctx.clone(), || {
+            invoke(&build(store.clone(), StoreRole::IsolationWorker), "rb:root")
+        });
         assert!(healthy.is_ok(), "{label}: control: with the child readable the root answers its result: {healthy:?}");
         assert_eq!(ctx.store_fault(), None, "{label}: control: nothing marked");
 
@@ -336,17 +357,28 @@ fn a_composed_child_with_its_blob_gone_is_refused_and_the_root_is_not_marked() {
             let res = crate::request::with_request(ctx.clone(), || invoke(&exec, "rb:root"));
             assert!(res.is_err(), "{label} {fault_kind:?}: the refused child reaches the root's reply: {res:?}");
             assert!(
-                !matches!(res, Err(crate::wasm_exec::InvokeError::Unavailable(_) | crate::wasm_exec::InvokeError::Busy { .. })),
+                !matches!(
+                    res,
+                    Err(crate::wasm_exec::InvokeError::Unavailable(_) | crate::wasm_exec::InvokeError::Busy { .. })
+                ),
                 "{label} {fault_kind:?}: the root's own outcome is answered, not the child's store fault: {res:?}"
             );
             assert_eq!(ctx.store_fault(), None, "{label} {fault_kind:?}: only a root's fault is marked for the parent");
             // The child is refused by the code check, not by a raw store error surfacing as a trap.
             match &res {
                 Err(crate::wasm_exec::InvokeError::Guest { code, message }) => {
-                    assert_eq!(code, "unavailable", "{label} {fault_kind:?}: the child's refusal is the fenced answer: {res:?}");
-                    assert!(!message.contains(&leaf_sha), "{label} {fault_kind:?}: no blob digest reaches the caller: {res:?}");
+                    assert_eq!(
+                        code, "unavailable",
+                        "{label} {fault_kind:?}: the child's refusal is the fenced answer: {res:?}"
+                    );
+                    assert!(
+                        !message.contains(&leaf_sha),
+                        "{label} {fault_kind:?}: no blob digest reaches the caller: {res:?}"
+                    );
                 }
-                other => panic!("{label} {fault_kind:?}: expected the root to fail with the child's refusal: {other:?}"),
+                other => {
+                    panic!("{label} {fault_kind:?}: expected the root to fail with the child's refusal: {other:?}")
+                }
             }
         }
     }
@@ -365,7 +397,10 @@ fn a_record_with_its_blob_deleted_keeps_its_paused_flag_and_http_declaration_in_
         fault.hide_blob(&info.sha256);
         let exec = build(fault, StoreRole::IsolationWorker);
         assert!(exec.verb_paused("rb:hk"), "{label}: the paused flag survives the restore");
-        assert!(exec.verb_info("rb:hk").expect("indexed").http.is_some(), "{label}: the HTTP declaration survives the restore");
+        assert!(
+            exec.verb_info("rb:hk").expect("indexed").http.is_some(),
+            "{label}: the HTTP declaration survives the restore"
+        );
         match invoke(&exec, "rb:hk") {
             Err(crate::wasm_exec::InvokeError::Unavailable(_)) => {}
             other => panic!("{label}: expected Unavailable, got {other:?}"),
@@ -393,7 +428,11 @@ fn a_worker_answers_a_read_error_busy_and_marks_the_store_fault_for_the_parent()
                 (Err(crate::wasm_exec::InvokeError::Unavailable(_)), false) => {}
                 other => panic!("{label} {fault_kind:?}: unexpected answer {other:?}"),
             }
-            assert_eq!(marked, Some(("rb:flaky".to_string(), fault_kind)), "{label} {fault_kind:?}: the worker's only report is the marked store fault");
+            assert_eq!(
+                marked,
+                Some(("rb:flaky".to_string(), fault_kind)),
+                "{label} {fault_kind:?}: the worker's only report is the marked store fault"
+            );
         }
     }
 }
@@ -411,7 +450,8 @@ fn a_real_worker_and_the_in_process_executor_answer_a_missing_damaged_or_unreada
         let root = crate::store::fs_store_root(dir.path());
         let store: Arc<dyn Store> = Arc::new(FsStore::open(root.clone()).unwrap());
         let inner = WasmtimeExecutor::new(store.clone()).unwrap();
-        let mut pe = crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        let mut pe =
+            crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         pe.set_confinement(None);
         pe.with_test_compile_child();
         pe.set_exe(host.clone());
@@ -429,10 +469,26 @@ fn a_real_worker_and_the_in_process_executor_answer_a_missing_damaged_or_unreada
         }
         let inproc = build(store, StoreRole::Worker);
         let want_busy = damage == "unreadable";
-        for (who, answer) in [("worker", crate::executors::Executor::invoke(&pe, "rb:real", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())), ("in-process", invoke(&inproc, "rb:real"))] {
+        for (who, answer) in [
+            (
+                "worker",
+                crate::executors::Executor::invoke(
+                    &pe,
+                    "rb:real",
+                    Some(VerbKind::Action),
+                    &Principal::anonymous(),
+                    Vec::new(),
+                ),
+            ),
+            ("in-process", invoke(&inproc, "rb:real")),
+        ] {
             match (&answer, want_busy) {
-                (Err(crate::wasm_exec::InvokeError::Busy { retry_after_secs: 1, detail }), true) => assert!(!detail.contains(sha.as_str()), "{damage} {who}: the detail names the blob"),
-                (Err(crate::wasm_exec::InvokeError::Unavailable(detail)), false) => assert!(!detail.contains(sha.as_str()), "{damage} {who}: the detail names the blob"),
+                (Err(crate::wasm_exec::InvokeError::Busy { retry_after_secs: 1, detail }), true) => {
+                    assert!(!detail.contains(sha.as_str()), "{damage} {who}: the detail names the blob")
+                }
+                (Err(crate::wasm_exec::InvokeError::Unavailable(detail)), false) => {
+                    assert!(!detail.contains(sha.as_str()), "{damage} {who}: the detail names the blob")
+                }
                 other => panic!("{damage} {who}: unexpected answer {other:?}"),
             }
         }

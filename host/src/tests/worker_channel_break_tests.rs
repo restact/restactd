@@ -17,7 +17,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-
 use crate::auth::Principal;
 use crate::compile_cache::sched::Scheduler;
 use crate::compile_cache::CompileCacheConfig;
@@ -115,7 +114,10 @@ fn skip(reason: &str) {
 }
 
 fn js_runner() -> Option<Vec<u8>> {
-    std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm")).ok()
+    std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm"),
+    )
+    .ok()
 }
 
 fn opts(js: bool, child: Option<&str>, data: bool) -> DeployOptions {
@@ -171,7 +173,9 @@ impl Rig {
         }
         let store = Arc::new(FsStore::open(fs_store_root(dir.path())).unwrap());
         let root = dir.path().join("cc").to_string_lossy().into_owned();
-        let cfg = CompileCacheConfig::resolve(move |k| (k == "RESTACT_COMPILE_CACHE_DIR").then(|| root.clone())).expect("not fatal").expect("enabled");
+        let cfg = CompileCacheConfig::resolve(move |k| (k == "RESTACT_COMPILE_CACHE_DIR").then(|| root.clone()))
+            .expect("not fatal")
+            .expect("enabled");
         let mut inner = WasmtimeExecutor::new_with_compile_cache(store.clone() as Arc<dyn Store>, Some(cfg)).unwrap();
         // A compile child makes the parent serve artifacts, so the worker is handed a channel and no cache key.
         let child = ChildConfig::new(host.clone()).memory_mb(512).cpu_seconds(60).deadline(Duration::from_secs(120));
@@ -187,7 +191,9 @@ impl Rig {
         let tag = crate::tests::grants_tests::uniq("cb").replace('-', "");
         let (child, parent, mark) = (format!("{tag}c:run"), format!("{tag}p:run"), format!("{tag}m"));
         pe.deploy(&child, &wat_unique(7000), opts(false, None, false)).expect("deploy the child");
-        let src = format!(r#"function invoke(i){{ var r = "composed"; try {{ compose("{child}", ""); }} catch (e) {{ r = "caught"; }} obj.setAt("{mark}", "seen", r); return r; }}"#);
+        let src = format!(
+            r#"function invoke(i){{ var r = "composed"; try {{ compose("{child}", ""); }} catch (e) {{ r = "caught"; }} obj.setAt("{mark}", "seen", r); return r; }}"#
+        );
         pe.deploy_source(&parent, src.as_bytes(), opts(true, Some(&child), true)).expect("deploy the parent");
         Some(Rig { _dir: dir, out, store, pe, parent, mark })
     }
@@ -202,7 +208,11 @@ impl Rig {
 
     /// The type byte of every frame the worker sent, in order.
     fn types(&self) -> Vec<u8> {
-        std::fs::read_to_string(self.out.join("types.log")).unwrap_or_default().lines().map(|l| l.trim().parse().unwrap()).collect()
+        std::fs::read_to_string(self.out.join("types.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| l.trim().parse().unwrap())
+            .collect()
     }
 
     fn exit_status(&self) -> Option<i32> {
@@ -220,7 +230,8 @@ impl Rig {
 }
 
 fn is_internal(e: &InvokeError) -> bool {
-    matches!(e, InvokeError::Internal(_)) || matches!(e, InvokeError::Remote { status: 500, code, .. } if code == "internal")
+    matches!(e, InvokeError::Internal(_))
+        || matches!(e, InvokeError::Remote { status: 500, code, .. } if code == "internal")
 }
 
 #[test]
@@ -229,7 +240,11 @@ fn control_an_unbroken_channel_composes_and_writes() {
     let out = r.invoke().unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(String::from_utf8_lossy(&out), "composed");
     assert_eq!(r.seen().as_deref(), Some("composed"), "control: the verb's write lands");
-    assert_eq!(r.types().iter().filter(|t| **t == 1).count(), 2, "control: the worker asked for the runner and the child");
+    assert_eq!(
+        r.types().iter().filter(|t| **t == 1).count(),
+        2,
+        "control: the worker asked for the runner and the child"
+    );
     assert_eq!(r.types().last(), Some(&3), "control: the worker replied");
 }
 
@@ -240,7 +255,10 @@ fn a_broken_channel_during_a_compose_ends_the_tree_before_any_later_write() {
     for what in ["id", "big"] {
         let Some(r) = Rig::new(Some(&format!("{what}:2"))) else { return };
         let err = r.invoke().expect_err("the invocation fails");
-        assert!(std::fs::read_to_string(r.out.join("tampered")).is_ok_and(|t| t == what), "[{what}] the proxy broke the second answer (the intercept fired)");
+        assert!(
+            std::fs::read_to_string(r.out.join("tampered")).is_ok_and(|t| t == what),
+            "[{what}] the proxy broke the second answer (the intercept fired)"
+        );
         assert!(is_internal(&err), "[{what}] the caller gets internal: {err:?}");
         assert_eq!(r.seen(), None, "[{what}] a write after the failed fetch must not commit");
     }

@@ -113,31 +113,19 @@ pub struct TrustedHeaders {
 /// when the configured subject header is absent or empty on this request (e.g. a
 /// service-token request that should authenticate via bearer instead). This NEVER
 /// returns an anonymous principal: a `Some` always carries a subject.
-pub fn principal_from_trusted_headers(
-    headers: &HeaderMap,
-    cfg: &TrustedHeaders,
-) -> Option<Principal> {
+pub fn principal_from_trusted_headers(headers: &HeaderMap, cfg: &TrustedHeaders) -> Option<Principal> {
     // Off unless the operator configured a subject header.
     let subject_header = cfg.subject_header.as_deref()?;
     // Absent / non-UTF-8 / empty → fall through to the bearer path.
-    let subject = headers
-        .get(subject_header)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?
-        .to_string();
+    let subject =
+        headers.get(subject_header).and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty())?.to_string();
     // Roles: comma- and/or whitespace-separated (proxies differ); drop empties.
     let roles = cfg
         .roles_header
         .as_deref()
         .and_then(|name| headers.get(name))
         .and_then(|v| v.to_str().ok())
-        .map(|s| {
-            s.split(|c: char| c == ',' || c.is_whitespace())
-                .filter(|t| !t.is_empty())
-                .map(String::from)
-                .collect()
-        })
+        .map(|s| s.split(|c: char| c == ',' || c.is_whitespace()).filter(|t| !t.is_empty()).map(String::from).collect())
         .unwrap_or_default();
     // Scopes: whitespace-separated, mirroring the `scope` claim split below.
     let scopes = cfg
@@ -153,21 +141,9 @@ pub fn principal_from_trusted_headers(
         .as_deref()
         .and_then(|name| headers.get(name))
         .and_then(|v| v.to_str().ok())
-        .map(|s| {
-            s.split(|c: char| c == ',' || c.is_whitespace())
-                .filter(|t| !t.is_empty())
-                .map(String::from)
-                .collect()
-        })
+        .map(|s| s.split(|c: char| c == ',' || c.is_whitespace()).filter(|t| !t.is_empty()).map(String::from).collect())
         .unwrap_or_default();
-    Some(Principal {
-        subject: Some(subject),
-        scopes,
-        roles,
-        groups,
-        claims: BTreeMap::new(),
-        sub_scope: None,
-    })
+    Some(Principal { subject: Some(subject), scopes, roles, groups, claims: BTreeMap::new(), sub_scope: None })
 }
 
 #[derive(Debug)]
@@ -272,16 +248,11 @@ pub fn authenticate(
     // principal is built, so a delegated token can never be served as its
     // subject's ordinary bearer.
     if claims.aud.as_ref().is_some_and(|a| a.contains(DELEGATED_AUD)) {
-        return Err(AuthError::InvalidToken(
-            "delegated tokens are not accepted by this server".into(),
-        ));
+        return Err(AuthError::InvalidToken("delegated tokens are not accepted by this server".into()));
     }
     Ok(Principal {
         subject: claims.sub,
-        scopes: claims
-            .scope
-            .map(|s| s.split_whitespace().map(String::from).collect())
-            .unwrap_or_default(),
+        scopes: claims.scope.map(|s| s.split_whitespace().map(String::from).collect()).unwrap_or_default(),
         roles: claims.roles.unwrap_or_default(),
         groups: claims.groups.unwrap_or_default(),
         claims: extra,
@@ -322,12 +293,7 @@ pub(crate) fn verified_delegated_claims(
     }
     Some(DelegatedClaims {
         sub: c.sub,
-        act_sub: c
-            .act
-            .as_ref()
-            .and_then(|a| a.get("sub"))
-            .and_then(|s| s.as_str())
-            .map(String::from),
+        act_sub: c.act.as_ref().and_then(|a| a.get("sub")).and_then(|s| s.as_str()).map(String::from),
         grant: c.grant.and_then(|g| g.as_str().map(String::from)),
     })
 }
@@ -377,9 +343,7 @@ pub(crate) fn aud_names_delegated(claims: &serde_json::Value) -> bool {
 /// even though the minter could read it directly — narrower than "exactly the
 /// minting principal's matchers", never wider.
 fn sub_token_principal(claims: Claims) -> Result<Principal, AuthError> {
-    let prefix = claims
-        .prefix
-        .ok_or_else(|| AuthError::InvalidToken("sub-token missing 'prefix' claim".into()))?;
+    let prefix = claims.prefix.ok_or_else(|| AuthError::InvalidToken("sub-token missing 'prefix' claim".into()))?;
     Ok(Principal {
         subject: claims.sub,
         scopes: Vec::new(),
@@ -793,10 +757,7 @@ mod tests {
         let mut mac = HmacSha256::new_from_slice(b"Jefe").unwrap();
         mac.update(b"what do ya want for nothing?");
         let hex: String = mac.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(
-            hex,
-            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
-        );
+        assert_eq!(hex, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
     }
 
     /// Mint an HS256 token over the given header + payload JSON with `secret`.
@@ -903,15 +864,19 @@ mod tests {
         assert!(authenticate(Some(&sub_ok), Some(SECRET), 1000, None).is_ok(), "control: a sub-token with exp");
 
         let deleg = |exp: &str| {
-            hs256(&format!(
-                r#"{{"sub":"alice","aud":"{DELEGATED_AUD}","act":{{"sub":"bob"}},"grant":"g1"{exp}}}"#
-            ))
+            hs256(&format!(r#"{{"sub":"alice","aud":"{DELEGATED_AUD}","act":{{"sub":"bob"}},"grant":"g1"{exp}}}"#))
         };
         let no_exp = deleg("");
-        assert!(verified_delegated_claims(&no_exp, SECRET, 1000, None).is_none(), "claims of an exp-less delegated token");
+        assert!(
+            verified_delegated_claims(&no_exp, SECRET, 1000, None).is_none(),
+            "claims of an exp-less delegated token"
+        );
         assert!(!is_verified_delegated(&no_exp, SECRET, 1000, None), "an exp-less delegated token is not verified");
         let with_exp = deleg(r#","exp":9999999999"#);
-        assert!(verified_delegated_claims(&with_exp, SECRET, 1000, None).is_some(), "control: delegated token with exp");
+        assert!(
+            verified_delegated_claims(&with_exp, SECRET, 1000, None).is_some(),
+            "control: delegated token with exp"
+        );
         assert!(is_verified_delegated(&with_exp, SECRET, 1000, None), "control: delegated token with exp");
     }
 
@@ -944,9 +909,7 @@ mod tests {
         assert!(verify_hs256(&max_t, SECRET, now, Some(u64::MAX)).is_ok(), "cap u64::MAX saturates");
 
         // Cap reaches authenticate, sub-tokens, and delegated entry points.
-        let over = |extra: &str| {
-            hs256(&format!(r#"{{"sub":"alice","exp":{}{extra}}}"#, now + WEEK + 61))
-        };
+        let over = |extra: &str| hs256(&format!(r#"{{"sub":"alice","exp":{}{extra}}}"#, now + WEEK + 61));
         assert!(authenticate(Some(&over("")), Some(SECRET), now, Some(WEEK)).is_err());
         assert!(authenticate(Some(&over("")), Some(SECRET), now, None).is_ok());
         let sub = over(&format!(r#","aud":"{SUBTOKEN_AUD}","prefix":"ws/1""#));
@@ -1018,9 +981,13 @@ mod tests {
         assert!(authenticate(Some(&token), Some(SECRET), 4600, None).is_err(), "expires at now + ttl");
         // An extra claim never displaces sub, exp, aud, prefix, act or grant.
         let c = mint_cli_claims(
-            "bob", &[], &[], &[],
+            "bob",
+            &[],
+            &[],
+            &[],
             &[("sub".into(), "root".into()), ("exp".into(), "9999999999".into()), ("aud".into(), SUBTOKEN_AUD.into())],
-            1000, 60,
+            1000,
+            60,
         );
         assert_eq!(c["sub"], "bob");
         assert_eq!(c["exp"], serde_json::json!(1060));
@@ -1099,7 +1066,9 @@ mod tests {
             scopes_header: Some("X-Scopes".into()),
             groups_header: None,
         };
-        assert!(principal_from_trusted_headers(&headers(&[("X-Roles", "admin"), ("X-Scopes", "read")]), &partial).is_none());
+        assert!(
+            principal_from_trusted_headers(&headers(&[("X-Roles", "admin"), ("X-Scopes", "read")]), &partial).is_none()
+        );
 
         // Roles, scopes, and groups parsed with mixed comma/whitespace separators.
         let full = TrustedHeaders {
@@ -1183,7 +1152,11 @@ mod tests {
     fn aud_claim_scalar_and_array_wire_shapes() {
         for (label, payload, want_prefix) in [
             ("array aud ordinary", r#"{"sub":"alice","exp":9999999999,"aud":["api","other-service"]}"#, None),
-            ("array aud subtoken", r#"{"sub":"alice","exp":9999999999,"aud":["restact-subtoken"],"prefix":"ws/1"}"#, Some("ws/1")),
+            (
+                "array aud subtoken",
+                r#"{"sub":"alice","exp":9999999999,"aud":["restact-subtoken"],"prefix":"ws/1"}"#,
+                Some("ws/1"),
+            ),
             ("scalar aud ordinary", r#"{"sub":"alice","exp":9999999999,"aud":"api"}"#, None),
         ] {
             let t = hs256(payload);

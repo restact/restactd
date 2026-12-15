@@ -30,7 +30,9 @@ use crate::auth::Principal;
 use crate::compile_cache::{load_component, load_component_deferred, load_component_with, CompileCache};
 use crate::compile_child::{ChildConfig, Class, CompileMode, Refusal};
 use crate::store::{FsStore, MemStore};
-use crate::tests::compile_charge_ceiling_tests::{cache_in, cwasm_files, d8_detail, deploy, deploy_opts, padded_verb, real_exe, rig_with, write_script, PAD_UNDER};
+use crate::tests::compile_charge_ceiling_tests::{
+    cache_in, cwasm_files, d8_detail, deploy, deploy_opts, padded_verb, real_exe, rig_with, write_script, PAD_UNDER,
+};
 use crate::tests::component_charge_w1_tests::{run_cell, Outcome, Shape};
 use crate::tests::require_artifact::{missing, Artifact};
 use crate::wasm_exec::component_charge::{census_of, component_charge, Census, CEILING};
@@ -69,8 +71,15 @@ async fn k1_a_census_that_cannot_be_decoded_refuses_the_deploy_like_a_charge_ove
         let r = rig_with(child, |e| e.set_census_decode_fault(true));
         let reply = deploy(&r.st, "k1fault:run", &padded_verb(0)).await;
         assert_eq!(reply.status, StatusCode::BAD_REQUEST, "child={child}: {}", reply.text);
-        assert!(reply.text.contains("invalid-component") && reply.text.contains(&d8_detail()), "child={child}: {}", reply.text);
-        assert!(cwasm_files(&r.dir.path().join("cc")).is_empty(), "child={child}: a component the host cannot count stores nothing");
+        assert!(
+            reply.text.contains("invalid-component") && reply.text.contains(&d8_detail()),
+            "child={child}: {}",
+            reply.text
+        );
+        assert!(
+            cwasm_files(&r.dir.path().join("cc")).is_empty(),
+            "child={child}: a component the host cannot count stores nothing"
+        );
     }
 }
 
@@ -80,7 +89,8 @@ fn k1_a_charge_frame_is_the_refused_class_with_the_charge_reason() {
     let exe = tmp.path().join("frame.sh");
     write_script(&exe, "#!/bin/sh\nprintf 'RACR1\\n\\002\\006\\001\\000x'\n");
     let engine = parent_engine();
-    let f = load_component_with(&CompileMode::Child(ChildConfig::new(exe)), None, &engine, &tiny()).expect_err("refused");
+    let f =
+        load_component_with(&CompileMode::Child(ChildConfig::new(exe)), None, &engine, &tiny()).expect_err("refused");
     assert_eq!((f.class, f.reason), (Class::Refused, Some(Refusal::Charge)), "{f:?}");
 }
 
@@ -93,7 +103,10 @@ fn c3_an_entry_with_another_census_version_is_rejected_and_recompiled() {
     let tmp = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
     let cfg = cache_in(tmp.path());
-    let mk = || WasmtimeExecutor::new_with_compile_cache(Arc::new(FsStore::open(data.path()).unwrap()), Some(cfg.clone())).unwrap();
+    let mk = || {
+        WasmtimeExecutor::new_with_compile_cache(Arc::new(FsStore::open(data.path()).unwrap()), Some(cfg.clone()))
+            .unwrap()
+    };
     let e1 = mk();
     e1.deploy("c3:ver", &wasm, deploy_opts()).expect("deploy");
     let path = cwasm_files(cfg.root())[0].clone();
@@ -101,7 +114,10 @@ fn c3_an_entry_with_another_census_version_is_rejected_and_recompiled() {
     let digest: [u8; 32] = Sha256::digest(&wasm).into();
     let mut census = census_of(&comp.serialize().unwrap()).unwrap().encode();
     census[0] = census[0].wrapping_add(1);
-    let sealed = restact_cwasm::seal(cfg.key(), &Fingerprint::of(comp.engine()), &digest, &comp, |_| Ok::<_, String>(census.clone())).unwrap();
+    let sealed = restact_cwasm::seal(cfg.key(), &Fingerprint::of(comp.engine()), &digest, &comp, |_| {
+        Ok::<_, String>(census.clone())
+    })
+    .unwrap();
     std::fs::write(&path, &sealed).unwrap();
 
     let e2 = mk();
@@ -125,7 +141,8 @@ fn k2_a_component_stored_under_a_higher_ceiling_answers_the_stored_component_500
     let wasm = padded_verb(PAD_UNDER + 1);
     let data = tempfile::tempdir().unwrap();
     let mk = |higher: bool| {
-        let mut e = WasmtimeExecutor::new_with_compile_cache(Arc::new(FsStore::open(data.path()).unwrap()), None).unwrap();
+        let mut e =
+            WasmtimeExecutor::new_with_compile_cache(Arc::new(FsStore::open(data.path()).unwrap()), None).unwrap();
         if higher {
             e.set_charge_ceiling(4 * CEILING);
         }
@@ -147,7 +164,9 @@ fn k2_an_entry_sealed_under_the_higher_ceiling_is_rejected_at_the_open_and_the_r
     let (tmp, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let cfg = cache_in(tmp.path());
     let mk = |higher: bool| {
-        let mut e = WasmtimeExecutor::new_with_compile_cache(Arc::new(FsStore::open(data.path()).unwrap()), Some(cfg.clone())).unwrap();
+        let mut e =
+            WasmtimeExecutor::new_with_compile_cache(Arc::new(FsStore::open(data.path()).unwrap()), Some(cfg.clone()))
+                .unwrap();
         if higher {
             e.set_charge_ceiling(4 * CEILING);
         }
@@ -185,7 +204,9 @@ fn k3_the_real_artifacts_are_charged_at_most_half_the_ceiling_and_within_their_c
             }
         }
     }
-    for (class, what) in [(Artifact::Js, "js_runner.wasm"), (Artifact::Py, "py_runner.wasm"), (Artifact::Demo, "an example verb")] {
+    for (class, what) in
+        [(Artifact::Js, "js_runner.wasm"), (Artifact::Py, "py_runner.wasm"), (Artifact::Demo, "an example verb")]
+    {
         if !found.iter().any(|(_, c, _)| std::mem::discriminant(c) == std::mem::discriminant(&class)) {
             missing(class, what);
         }
@@ -218,8 +239,14 @@ fn k4_load_component_returns_the_same_census_on_every_path() {
     let engine = parent_engine();
     let wasm = tiny();
     let (_, want) = load_component(None, &engine, &wasm).expect("the cache off, in this process");
-    assert_eq!(want, census_of(&engine_serialized(&engine, &wasm)).unwrap(), "and it is the census of the component's own artifact");
-    let in_child = |cache: Option<&CompileCache>| load_component_with(&child_mode(), cache, &engine, &wasm).unwrap_or_else(|f| panic!("{f:?}")).1;
+    assert_eq!(
+        want,
+        census_of(&engine_serialized(&engine, &wasm)).unwrap(),
+        "and it is the census of the component's own artifact"
+    );
+    let in_child = |cache: Option<&CompileCache>| {
+        load_component_with(&child_mode(), cache, &engine, &wasm).unwrap_or_else(|f| panic!("{f:?}")).1
+    };
     assert_eq!(in_child(None), want, "the child's frame, the cache off");
 
     for (label, mode) in [("in process", CompileMode::InProcess), ("in a child", child_mode())] {

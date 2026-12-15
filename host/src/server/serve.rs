@@ -48,13 +48,14 @@ pub(crate) async fn serve(
     // (before bootstrap and the runner compile) so a misconfigured host fails fast;
     // parent-only, like every fatal check here (a worker returns through `run_worker`
     // before `serve`). The authoritative check on the bound address follows the bind.
-    let host_allowlist = match origin_guard::HostAllowlist::parse(std::env::var("RESTACT_ALLOWED_HOSTS").ok().as_deref()) {
-        Ok(l) => l,
-        Err(e) => {
-            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
-            return Err(BootError::refused(e));
-        }
-    };
+    let host_allowlist =
+        match origin_guard::HostAllowlist::parse(std::env::var("RESTACT_ALLOWED_HOSTS").ok().as_deref()) {
+            Ok(l) => l,
+            Err(e) => {
+                tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+                return Err(BootError::refused(e));
+            }
+        };
     if host_allowlist.is_any() {
         tracing::warn!(target: telemetry::facade::TARGET_BOOT, "warning: RESTACT_ALLOWED_HOSTS=* turns the Host check off; this host is open to DNS rebinding");
     }
@@ -89,14 +90,17 @@ pub(crate) async fn serve(
         tracing::warn!(target: telemetry::facade::TARGET_BOOT, "warning: RESTACT_CORS_ALLOW_ORIGIN lists \"null\"; the opaque origin is never treated as listed by the cross-origin check");
     }
     // restactd#862: the route length bound; a bad value refuses boot before the store opens.
-    let max_route_bytes = match crate::management::parse_max_route_bytes(std::env::var_os("RESTACT_MAX_ROUTE_BYTES").as_deref()) {
-        Ok(n) => n,
-        Err(e) => {
-            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
-            return Err(BootError::refused(e));
-        }
-    };
-    let max_component_functions = match crate::wasm_exec::parse_max_component_functions(std::env::var_os("RESTACT_MAX_COMPONENT_FUNCTIONS").as_deref()) {
+    let max_route_bytes =
+        match crate::management::parse_max_route_bytes(std::env::var_os("RESTACT_MAX_ROUTE_BYTES").as_deref()) {
+            Ok(n) => n,
+            Err(e) => {
+                tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+                return Err(BootError::refused(e));
+            }
+        };
+    let max_component_functions = match crate::wasm_exec::parse_max_component_functions(
+        std::env::var_os("RESTACT_MAX_COMPONENT_FUNCTIONS").as_deref(),
+    ) {
         Ok(n) => n,
         Err(e) => {
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
@@ -174,21 +178,10 @@ pub(crate) async fn serve(
             return Err(BootError::refused(e));
         }
     };
-    let data_dir = std::env::var("RESTACT_DATA_DIR")
-        .ok()
-        .filter(|s| !s.is_empty());
-    let pg_url = std::env::var("RESTACT_DATABASE_URL")
-        .ok()
-        .filter(|s| !s.is_empty());
-    let Backends {
-        store,
-        coordinator,
-        shared,
-        quotas,
-        event_transport,
-        listeners,
-        data_dir_lock,
-    } = open_backends(pg_url.as_deref(), data_dir.as_deref(), object_cap, storage_cap)?;
+    let data_dir = std::env::var("RESTACT_DATA_DIR").ok().filter(|s| !s.is_empty());
+    let pg_url = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty());
+    let Backends { store, coordinator, shared, quotas, event_transport, listeners, data_dir_lock } =
+        open_backends(pg_url.as_deref(), data_dir.as_deref(), object_cap, storage_cap)?;
     // Handed to `run` at once, so every exit from here on (an early `?` included) leaves the
     // directory locked until the runtime is gone.
     lock_out.clone_from(&data_dir_lock);
@@ -221,7 +214,9 @@ pub(crate) async fn serve(
         );
     }
     // restact#186: the sub-token mint switch; unset is on, a bad value refuses boot.
-    let sub_tokens_enabled = match env_set("RESTACT_SUB_TOKENS").and_then(|v| v.map_or(Ok(true), |v| parse_switch("RESTACT_SUB_TOKENS", &v))) {
+    let sub_tokens_enabled = match env_set("RESTACT_SUB_TOKENS")
+        .and_then(|v| v.map_or(Ok(true), |v| parse_switch("RESTACT_SUB_TOKENS", &v)))
+    {
         Ok(on) => on,
         Err(e) => {
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
@@ -284,13 +279,14 @@ pub(crate) async fn serve(
         }
     };
     // ADR-0168: the loaded-component bound, resolved once; an unusable value refuses boot.
-    let loaded_bound = match wasm_exec::component_charge::resolve(|k| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned())) {
-        Ok(b) => b,
-        Err(e) => {
-            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
-            return Err(BootError::refused(e));
-        }
-    };
+    let loaded_bound =
+        match wasm_exec::component_charge::resolve(|k| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned())) {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+                return Err(BootError::refused(e));
+            }
+        };
     // ADR-0071 A4: the page-token key is created (insert-if-absent) HERE, once, at server boot,
     // before the executor is built; a bad key file is a fatal refusal, like a bad cache key.
     let page_token_key = match page_token::server_key(store.as_ref()) {
@@ -329,13 +325,9 @@ pub(crate) async fn serve(
     // ADR-0113: ONE auth predicate (shared with `AppState::auth_configured` and the
     // reown parse) decides the posture default; the resolver returns the mode AND
     // why, so the boot lines below key on the reason, never on the raw string.
-    let auth_configured = policy::auth_configured(
-        jwt_secret.is_some(),
-        oidc_cfg.is_some(),
-        trusted_headers.subject_header.is_some(),
-    );
-    let (object_binding, binding_reason) =
-        policy::resolve_object_binding(raw_binding.as_deref(), auth_configured);
+    let auth_configured =
+        policy::auth_configured(jwt_secret.is_some(), oidc_cfg.is_some(), trusted_headers.subject_header.is_some());
+    let (object_binding, binding_reason) = policy::resolve_object_binding(raw_binding.as_deref(), auth_configured);
     // The ancestor-creation guard (restact#292): computed once, here, and handed to the
     // executor (and, through it, to every isolation worker).
     let ancestry_guard = ancestry_guard::AncestryGuard::from_config(
@@ -343,7 +335,17 @@ pub(crate) async fn serve(
         object_binding.is_coupled(),
         wasm_exec::policy_inheritance_from_env(),
     );
-    let mut wexec = WasmtimeExecutor::with_backends_and_cache(store.clone(), coordinator.clone(), quotas.clone(), wasm_exec::StoreRole::Server, compile_cache, page_token_key, identity, wasi_limits, loaded_bound)?;
+    let mut wexec = WasmtimeExecutor::with_backends_and_cache(
+        store.clone(),
+        coordinator.clone(),
+        quotas.clone(),
+        wasm_exec::StoreRole::Server,
+        compile_cache,
+        page_token_key,
+        identity,
+        wasi_limits,
+        loaded_bound,
+    )?;
     let compile_hold = wexec.hold_compile_cache();
     wexec.set_loaded_auth(auth_configured);
     let pinned_bytes = wexec.pinned_bytes_reader();
@@ -376,7 +378,10 @@ pub(crate) async fn serve(
     // fatal check in `serve` (a worker returns through `run_worker` first).
     let egress = crate::egress::egress_from_env(secrets_backend.is_some())?;
     // HTTP-verb switches (ADR-0161 D1): a bad value refuses boot, like the egress interlock above.
-    let http_verbs = match crate::http_verb::config_from_env(secrets_backend.is_some(), crate::http_verb::identity_headers(&trusted_headers, oidc_cfg.as_ref())) {
+    let http_verbs = match crate::http_verb::config_from_env(
+        secrets_backend.is_some(),
+        crate::http_verb::identity_headers(&trusted_headers, oidc_cfg.as_ref()),
+    ) {
         Ok(c) => c,
         Err(e) => {
             let line = format!("fatal: {e}");
@@ -387,7 +392,10 @@ pub(crate) async fn serve(
     // ADR-0161 D1: the replay guard must outlive a restart, so verification is offered only on a store that keeps identities.
     // An operator's explicit `on` is refused; the unset default is not their setting, so the token is left out with one line.
     let mut http_verbs = http_verbs;
-    if http_verbs.as_ref().is_some_and(|c| c.webhooks.is_some()) && data_dir.is_none() && !(cfg!(feature = "postgres") && pg_url.is_some()) {
+    if http_verbs.as_ref().is_some_and(|c| c.webhooks.is_some())
+        && data_dir.is_none()
+        && !(cfg!(feature = "postgres") && pg_url.is_some())
+    {
         if crate::env_set(crate::http_verb::ENV_WEBHOOK).map_err(BootError::refused)?.is_some() {
             let msg = format!(
                 "{} needs a durable store to keep accepted deliveries across restarts: set {}=off, or set RESTACT_DATA_DIR or RESTACT_DATABASE_URL (PostgreSQL)",
@@ -410,7 +418,11 @@ pub(crate) async fn serve(
     // unusable RESTACT_QUOTA_WINDOW_SECS (which would otherwise silently mean
     // "lifetime", the lockout the operator set it to escape) — ADR-0057.
     // The webhook account's caps are part of the line, so it is logged once verification is known (ADR-0161 D20).
-    quotas.log_config(store.storage_cap(), store.object_cap(), http_verbs.as_ref().is_some_and(|c| c.webhooks.is_some()));
+    quotas.log_config(
+        store.storage_cap(),
+        store.object_cap(),
+        http_verbs.as_ref().is_some_and(|c| c.webhooks.is_some()),
+    );
     // ADR-0095: wire the SAME `EgressConfig` into the engine so
     // `host::llm::complete` can reach `egress::send` (D5/D6/D7) from inside a
     // verb invocation — a worker's own executor never gets this (mirrors
@@ -451,21 +463,27 @@ pub(crate) async fn serve(
                 target: telemetry::facade::TARGET_BOOT,
                 "fatal: RESTACT_ISOLATION is set but empty; set it to `process`, or unset it to run in-process"
             );
-            return Err(BootError::refused("RESTACT_ISOLATION is set but empty; set it to `process`, or unset it to run in-process"));
+            return Err(BootError::refused(
+                "RESTACT_ISOLATION is set but empty; set it to `process`, or unset it to run in-process",
+            ));
         }
         Ok(v) => {
             tracing::error!(
                 target: telemetry::facade::TARGET_BOOT,
                 "fatal: RESTACT_ISOLATION={v} is not a known value; set it to `process`, or unset it to run in-process"
             );
-            return Err(BootError::refused(format!("RESTACT_ISOLATION={v} is not a known value; set it to `process`, or unset it to run in-process")));
+            return Err(BootError::refused(format!(
+                "RESTACT_ISOLATION={v} is not a known value; set it to `process`, or unset it to run in-process"
+            )));
         }
         Err(std::env::VarError::NotUnicode(_)) => {
             tracing::error!(
                 target: telemetry::facade::TARGET_BOOT,
                 "fatal: RESTACT_ISOLATION is not valid UTF-8; set it to `process`, or unset it to run in-process"
             );
-            return Err(BootError::refused("RESTACT_ISOLATION is not valid UTF-8; set it to `process`, or unset it to run in-process"));
+            return Err(BootError::refused(
+                "RESTACT_ISOLATION is not valid UTF-8; set it to `process`, or unset it to run in-process",
+            ));
         }
     };
     if isolate && data_dir.is_none() && !pg_active {
@@ -487,10 +505,7 @@ pub(crate) async fn serve(
         BootError::refused(e)
     })?;
     let exec: Arc<dyn Executor> = if process_isolation {
-        println!(
-            "isolation: per-request worker process{}",
-            if pg_active { ", postgresql-backed" } else { "" }
-        );
+        println!("isolation: per-request worker process{}", if pg_active { ", postgresql-backed" } else { "" });
         telemetry::facade::set_isolation_posture("process");
         // Boot decides here; each worker applies the plan to itself before it runs anything (`worker.rs`).
         let plan = boot::plan_worker_confinement(
@@ -514,11 +529,7 @@ pub(crate) async fn serve(
     // the host is anonymous-only (open), preserving the spike's behavior.
     println!(
         "auth: {}",
-        if jwt_secret.is_some() {
-            "HS256 bearer tokens"
-        } else {
-            "anonymous-only (set RESTACT_JWT_SECRET)"
-        }
+        if jwt_secret.is_some() { "HS256 bearer tokens" } else { "anonymous-only (set RESTACT_JWT_SECRET)" }
     );
     // Trusted forwarded identity (ADR-0026, Phase 1): a perimeter proxy that has
     // already authenticated the user forwards the identity in a header, consulted
@@ -569,7 +580,8 @@ pub(crate) async fn serve(
     let subject_rules = {
         let rules = env_set("RESTACT_RESERVED_SUBJECT_PREFIXES")
             .and_then(|raw| {
-                auth::parse_reserved_prefixes(raw.as_deref()).map_err(|e| format!("RESTACT_RESERVED_SUBJECT_PREFIXES: {e}"))
+                auth::parse_reserved_prefixes(raw.as_deref())
+                    .map_err(|e| format!("RESTACT_RESERVED_SUBJECT_PREFIXES: {e}"))
             })
             .and_then(|env| auth::merge_reserved_prefixes(&builder.reserved_prefixes, env))
             .and_then(|prefixes| {
@@ -593,10 +605,7 @@ pub(crate) async fn serve(
     // and advertises the `mcp-facet` discovery token (`discovery.rs`) — both
     // read this SAME captured value so they can't drift from each other.
     let mcp_enabled = mcp_facet::enabled_from_env();
-    println!(
-        "mcp facet: {}",
-        if mcp_enabled { "on at /mcp" } else { "off (set RESTACT_MCP=1 to enable)" }
-    );
+    println!("mcp facet: {}", if mcp_enabled { "on at /mcp" } else { "off (set RESTACT_MCP=1 to enable)" });
     // Object-binding policy (ADR-0030): whether deploying a verb on a not-yet-
     // existing object is a no-op (`implicit`) or is refused (`strict`).
     // Advertised in discovery; drives the deploy gate + DELETE cascade.
@@ -629,17 +638,9 @@ pub(crate) async fn serve(
     // defined accessor verb. On by default; `RESTACT_ACCESSOR_DISPATCH=off|0|false`
     // forces stored-data serving even when an accessor is deployed.
     let accessor_dispatch = env_opt("RESTACT_ACCESSOR_DISPATCH")
-        .map(|v| {
-            !matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "off" | "0" | "false" | "no"
-            )
-        })
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "no"))
         .unwrap_or(true);
-    println!(
-        "accessor dispatch: {}",
-        if accessor_dispatch { "on" } else { "off" }
-    );
+    println!("accessor dispatch: {}", if accessor_dispatch { "on" } else { "off" });
     // Lifecycle hooks (ADR-0035/0039): a successful bare-object data-plane mutation
     // fires the object's `on{Create,Change,Delete}` hook verb (if deployed) under
     // registrant authority (the hook verb's owner, not the triggering caller) and
@@ -647,17 +648,9 @@ pub(crate) async fn serve(
     // depth-capped. On by default (inert until a hook is deployed);
     // `RESTACT_LIFECYCLE_HOOKS=off|0|false` disables server-initiated invocation.
     let lifecycle_hooks = env_opt("RESTACT_LIFECYCLE_HOOKS")
-        .map(|v| {
-            !matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "off" | "0" | "false" | "no"
-            )
-        })
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "no"))
         .unwrap_or(true);
-    println!(
-        "lifecycle hooks: {}",
-        if lifecycle_hooks { "on" } else { "off" }
-    );
+    println!("lifecycle hooks: {}", if lifecycle_hooks { "on" } else { "off" });
     // Operator clean-reset (ADR-0047): OFF unless RESTACT_ADMIN_RESET names the
     // subject matchers admitted to POST /admin/reset. Reuses the one canonical
     // matcher vocabulary; `owner`/`prop:` have no meaning here (there is no
@@ -666,10 +659,7 @@ pub(crate) async fn serve(
     let reset_policy = policy::parse_admin_matchers("RESTACT_ADMIN_RESET");
     match &reset_policy {
         Some(subs) => {
-            println!(
-                "admin reset: on for [{}] (POST /admin/reset)",
-                policy::render_subjects(subs).join(", ")
-            );
+            println!("admin reset: on for [{}] (POST /admin/reset)", policy::render_subjects(subs).join(", "));
             // Only `sub:` entries hold host-wide (root-scope) authority; any other matcher
             // admits /admin/reset alone.
             if let Some(line) = crate::management::root_scope_operator_line(subs, auth_configured) {
@@ -719,10 +709,7 @@ pub(crate) async fn serve(
     } else if !auth_configured {
         println!("ancestor-creation guard: off (no authentication configured)");
     } else {
-        println!(
-            "ancestor-creation guard: off ({} binding, policy inheritance off)",
-            object_binding.as_str()
-        );
+        println!("ancestor-creation guard: off ({} binding, policy inheritance off)", object_binding.as_str());
     }
     // Durable checkpoints (ADR-0048): the manual endpoint is gated like reset
     // (same matcher vocabulary, fail-closed); snapshots default to
@@ -820,7 +807,8 @@ pub(crate) async fn serve(
         n => usize::try_from(n).unwrap_or(usize::MAX),
     };
     let probe_addr = listen::probe_bind_from_env(&bind_setting).map_err(boot_fatal)?;
-    let conn_limits = listen::limits_from_env(process_isolation, wasm_permits, max_inflight, sse_streams, probe_addr).map_err(boot_fatal)?;
+    let conn_limits = listen::limits_from_env(process_isolation, wasm_permits, max_inflight, sse_streams, probe_addr)
+        .map_err(boot_fatal)?;
     let probe_send_buffer = conn_limits.send_buffer;
     let claim_capacity = shared.claim_capacity();
     let state = Arc::new(AppState {
@@ -861,12 +849,10 @@ pub(crate) async fn serve(
         admin_lock: crate::app_state::AdminLock::default(),
         openapi_base,
         // M5: bound concurrent SSE subscriptions (default 256; 0 → unbounded).
-        sse_limiter: Arc::new(tokio::sync::Semaphore::new(
-            match env_u64("RESTACT_MAX_SSE_STREAMS", 256) as usize {
-                0 => tokio::sync::Semaphore::MAX_PERMITS,
-                n => n,
-            },
-        )),
+        sse_limiter: Arc::new(tokio::sync::Semaphore::new(match env_u64("RESTACT_MAX_SSE_STREAMS", 256) as usize {
+            0 => tokio::sync::Semaphore::MAX_PERMITS,
+            n => n,
+        })),
         object_binding,
         accessor_dispatch,
         lifecycle_hooks,
@@ -888,7 +874,10 @@ pub(crate) async fn serve(
         // Schedules/subscriptions (ADR-0045): registry reloaded from the SAME
         // store the executor persists to (`registrations.json` beside
         // `deployments.json`), bounds from env.
-        regs: Arc::new(registrations::RegState::from_env(store.clone(), wasm_permits as u64).with_write_cap(registration_write_cap)),
+        regs: Arc::new(
+            registrations::RegState::from_env(store.clone(), wasm_permits as u64)
+                .with_write_cap(registration_write_cap),
+        ),
         sub_token_mint_rate: sub_tokens::MintRateLimiter::new(),
         sub_tokens_enabled,
         mcp_enabled,
@@ -1010,7 +999,8 @@ pub(crate) async fn serve(
     let slot_state = state.clone();
     log_anonymous_shares(state_auth_configured, anonymous_slots, max_inflight, slot_state.body_budget.as_deref());
     log_read_limit(state_auth_configured, read_limit, read_share, wasm_permits);
-    let probe_app = probe_addr.map(|_| crate::server::router::build_probe_router(state.clone(), std::time::Duration::from_secs(5)));
+    let probe_app =
+        probe_addr.map(|_| crate::server::router::build_probe_router(state.clone(), std::time::Duration::from_secs(5)));
     let app = build_router_with(state, custom_routes);
 
     // Cross-Origin Resource Sharing (ADR-0041). OFF by default: with no
@@ -1025,11 +1015,7 @@ pub(crate) async fn serve(
     // page read the response). `*` therefore stays legal.
     let cors = cors_layer(&cors_origins, cors_jwt_secret, cors_trusted_headers, cors_jwt_max_ttl);
     let cors_on = cors.is_some();
-    let app = if let Some(cors) = cors {
-        app.layer(cors)
-    } else {
-        app
-    };
+    let app = if let Some(cors) = cors { app.layer(cors) } else { app };
 
     // Outer hardening layers (env-tunable; 0 disables). The concurrency cap is
     // applied outside the timeout so excess requests queue before any work; the timeout
@@ -1062,14 +1048,12 @@ pub(crate) async fn serve(
                     let body_cut = body_cut.clone();
                     move |b| {
                         use http_body_util::BodyExt;
-                        axum::body::Body::new(
-                            tower_http::timeout::DeadlineBody::new(dur, b).map_err(move |e| {
-                                if e.is::<tower_http::timeout::TimeoutError>() {
-                                    body_cut.store(true, std::sync::atomic::Ordering::Relaxed);
-                                }
-                                e
-                            }),
-                        )
+                        axum::body::Body::new(tower_http::timeout::DeadlineBody::new(dur, b).map_err(move |e| {
+                            if e.is::<tower_http::timeout::TimeoutError>() {
+                                body_cut.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            e
+                        }))
                     }
                 });
                 // ADR-0125 D5: a checkpoint's copy can outlast the deadline, and the caller
@@ -1163,7 +1147,11 @@ pub(crate) async fn serve(
         return Err(BootError::refused(line));
     }
     // restactd#998, authoritative: the address bound and the authentication the host parsed.
-    if origin_guard::unauthenticated_bind_refused(&listener.local_addr()?, state_auth_configured, allow_unauthenticated_bind) {
+    if origin_guard::unauthenticated_bind_refused(
+        &listener.local_addr()?,
+        state_auth_configured,
+        allow_unauthenticated_bind,
+    ) {
         let line = origin_guard::unauthenticated_bind_refusal(&addr);
         tracing::error!(target: telemetry::facade::TARGET_BOOT, "{line}");
         return Err(BootError::refused(line));
@@ -1261,7 +1249,10 @@ pub(crate) fn host_child_config(
     cpu_seconds: u32,
     get: impl Fn(&str) -> Option<String>,
 ) -> crate::compile_child::ChildConfig {
-    crate::compile_child::ChildConfig::new(exe).memory_mb(memory_mb).cpu_seconds(cpu_seconds).domain(compile_child_domain(get))
+    crate::compile_child::ChildConfig::new(exe)
+        .memory_mb(memory_mb)
+        .cpu_seconds(cpu_seconds)
+        .domain(compile_child_domain(get))
 }
 
 /// The domain of the compile child this host spawns itself (ADR-0177): the isolation and confinement variables
@@ -1273,7 +1264,10 @@ pub(crate) fn compile_child_domain(get: impl Fn(&str) -> Option<String>) -> crat
 
 /// ADR-0164 D2/D5: read the compile limits, probe the compile child, log the ceiling, and compile uploads in a
 /// child under a scheduler from here on. Returns the switch that lets boot's own compiles use the child's threads.
-fn install_compile_ceiling(wexec: &mut WasmtimeExecutor, child_exe: Option<std::path::PathBuf>) -> Result<Arc<std::sync::atomic::AtomicBool>, BootError> {
+fn install_compile_ceiling(
+    wexec: &mut WasmtimeExecutor,
+    child_exe: Option<std::path::PathBuf>,
+) -> Result<Arc<std::sync::atomic::AtomicBool>, BootError> {
     use crate::compile_child::{probe, ChildConfig, CompileMode, ProbeMode};
     const TARGET: &str = telemetry::facade::TARGET_BOOT;
     let limits = match wasm_exec::CompileLimits::parse(|k| std::env::var(k).ok()) {
@@ -1298,7 +1292,13 @@ fn install_compile_ceiling(wexec: &mut WasmtimeExecutor, child_exe: Option<std::
     let (loose, tight) = boot::bend_probes(probe(&exe, ProbeMode::Loose), probe(&exe, ProbeMode::Tight));
     let report = loose.clone().ok();
     let platform = boot::Platform::current();
-    let memory = match boot::decide_compile_probe(loose, tight, limits.allow_unenforced, platform, &wexec.engine_fingerprint()) {
+    let memory = match boot::decide_compile_probe(
+        loose,
+        tight,
+        limits.allow_unenforced,
+        platform,
+        &wexec.engine_fingerprint(),
+    ) {
         boot::ProbeDecision::Refuse { text, .. } => {
             tracing::error!(target: TARGET, "fatal: {text}");
             return Err(BootError::refused(text));
@@ -1311,12 +1311,17 @@ fn install_compile_ceiling(wexec: &mut WasmtimeExecutor, child_exe: Option<std::
             if let Some(n) = &note {
                 tracing::info!(target: TARGET, "compile ceiling: {n}");
             }
-            if platform == boot::Platform::MacOs { "not enforced on this platform".to_string() } else { "enforced".to_string() }
+            if platform == boot::Platform::MacOs {
+                "not enforced on this platform".to_string()
+            } else {
+                "enforced".to_string()
+            }
         }
     };
     let cfg = host_child_config(exe, limits.memory_mb, limits.cpu_seconds, |k| std::env::var(k).ok());
     let domain = crate::compile_child::describe_domain(cfg.domain_mode(), confine::kernel_abi());
-    let (baseline_mb, oom_applied) = report.map_or((0, false), |r| (r.baseline_kib.div_ceil(1024), r.oom_score_adj == 1000));
+    let (baseline_mb, oom_applied) =
+        report.map_or((0, false), |r| (r.baseline_kib.div_ceil(1024), r.oom_score_adj == 1000));
     tracing::info!(
         target: TARGET,
         "compile ceiling: memory={} MiB ({memory}) cpu={} s concurrency={} baseline={baseline_mb} MiB oom_score_adj={} child domain={domain}",
@@ -1420,7 +1425,12 @@ fn log_read_limit(authenticated: bool, limit: Option<usize>, share: Option<usize
 }
 
 /// The `anonymous shares:` boot line: each share against its parent, or `off` / `inactive`.
-fn log_anonymous_shares(authenticated: bool, slots: Option<usize>, permits: usize, budget: Option<&body_budget::BodyBudget>) {
+fn log_anonymous_shares(
+    authenticated: bool,
+    slots: Option<usize>,
+    permits: usize,
+    budget: Option<&body_budget::BodyBudget>,
+) {
     let line = if !authenticated {
         "anonymous shares: inactive (no authentication configured)".to_string()
     } else {

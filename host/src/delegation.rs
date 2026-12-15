@@ -32,39 +32,22 @@ pub(crate) struct Delegation {
 
 /// The one `403 delegation-bound` answer.
 pub(crate) fn bound(route_for_problem: &str, detail: &str) -> Response {
-    problem(
-        StatusCode::FORBIDDEN,
-        "delegation-bound",
-        detail.into(),
-        route_for_problem,
-    )
+    problem(StatusCode::FORBIDDEN, "delegation-bound", detail.into(), route_for_problem)
 }
 
 /// A surface refused under delegation outright (D7): SSE, embedder custom
 /// routes, the administrative routes, the grants API and the sub-token mint.
 /// `None` for a request that is not delegated.
 pub(crate) fn deny_surface(d: &Option<Delegation>, route_for_problem: &str) -> Option<Response> {
-    d.as_ref().map(|_| {
-        bound(
-            route_for_problem,
-            "a delegated token may not use this surface",
-        )
-    })
+    d.as_ref().map(|_| bound(route_for_problem, "a delegated token may not use this surface"))
 }
 
 /// A change refused to a read-only grant (D5): everything except `GET` (and
 /// `HEAD`, which every dispatcher normalizes to `GET` or admits explicitly).
-pub(crate) fn deny_change(
-    d: &Option<Delegation>,
-    method: &Method,
-    route_for_problem: &str,
-) -> Option<Response> {
+pub(crate) fn deny_change(d: &Option<Delegation>, method: &Method, route_for_problem: &str) -> Option<Response> {
     let d = d.as_ref()?;
     if d.read_only && !matches!(*method, Method::GET | Method::HEAD) {
-        return Some(bound(
-            route_for_problem,
-            "this delegation grant is read-only",
-        ));
+        return Some(bound(route_for_problem, "this delegation grant is read-only"));
     }
     None
 }
@@ -92,11 +75,7 @@ pub(crate) enum GrantState {
     Write,
 }
 
-pub(crate) fn grant_state(
-    node_live: bool,
-    store: &dyn crate::store::Store,
-    grant: &str,
-) -> GrantState {
+pub(crate) fn grant_state(node_live: bool, store: &dyn crate::store::Store, grant: &str) -> GrantState {
     grant_state_and_actor(node_live, store, grant).0
 }
 
@@ -139,12 +118,7 @@ pub(crate) fn grant_state_and_actor(
 /// Is code that follows `grant` paused right now? A dead grant pauses everything;
 /// a read-only grant pauses actions (hooks and registration firings are actions)
 /// and lets a function run (D6 b/c: read-only blocks changes only).
-pub(crate) fn paused(
-    node_live: bool,
-    store: &dyn crate::store::Store,
-    grant: &str,
-    is_action: bool,
-) -> bool {
+pub(crate) fn paused(node_live: bool, store: &dyn crate::store::Store, grant: &str, is_action: bool) -> bool {
     match grant_state(node_live, store, grant) {
         GrantState::Dead => true,
         GrantState::ReadOnly => is_action,

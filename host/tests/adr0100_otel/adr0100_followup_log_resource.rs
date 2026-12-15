@@ -62,7 +62,11 @@ fn direct_path_log_export_carries_service_name() {
 fn graft_buffered_log_export_carries_service_name() {
     let recs = run();
     let buffered: Vec<&LogRec> = recs.iter().filter(|r| !is_traceless(r)).collect();
-    assert!(!buffered.is_empty(), "control: a trace-carrying record (graft-buffered path) must export; got {} records", recs.len());
+    assert!(
+        !buffered.is_empty(),
+        "control: a trace-carrying record (graft-buffered path) must export; got {} records",
+        recs.len()
+    );
     for r in &buffered {
         assert_eq!(r.resource_attr_str("service.name").as_deref(), Some(NAME), "buffered path: {:?}", r.rec);
     }
@@ -70,8 +74,5 @@ fn graft_buffered_log_export_carries_service_name() {
 
 #[test]
 fn adr0100_followup_log_resource_batch_01() {
-    batch!(
-        direct_path_log_export_carries_service_name,
-        graft_buffered_log_export_carries_service_name,
-    );
+    batch!(direct_path_log_export_carries_service_name, graft_buffered_log_export_carries_service_name,);
 }

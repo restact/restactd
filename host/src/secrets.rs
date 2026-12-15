@@ -181,11 +181,7 @@ struct StoredSecret {
 
 impl From<&StoredSecret> for SecretMeta {
     fn from(s: &StoredSecret) -> Self {
-        SecretMeta {
-            version: s.version,
-            created_at_unix: s.created_at_unix,
-            updated_at_unix: s.updated_at_unix,
-        }
+        SecretMeta { version: s.version, created_at_unix: s.created_at_unix, updated_at_unix: s.updated_at_unix }
     }
 }
 
@@ -246,11 +242,7 @@ impl FileSecretsBackend {
             // `serde_json`'s own `Display` unchanged -- every existing byte pin
             // for an empty/malformed-syntax file stays byte-identical.
             if e.classify() == serde_json::error::Category::Data {
-                io::Error::other(format!(
-                    "invalid secrets-file record at line {} column {}",
-                    e.line(),
-                    e.column()
-                ))
+                io::Error::other(format!("invalid secrets-file record at line {} column {}", e.line(), e.column()))
             } else {
                 io::Error::other(e)
             }
@@ -273,12 +265,8 @@ impl SecretsBackend for FileSecretsBackend {
         let mut value_b64 = Zeroizing::new(base64_encode(value));
         let version = map.get(key).map(|s| s.version + 1).unwrap_or(1);
         let created_at_unix = map.get(key).map(|s| s.created_at_unix).unwrap_or(now);
-        let rec = StoredSecret {
-            version,
-            created_at_unix,
-            updated_at_unix: now,
-            value_b64: std::mem::take(&mut *value_b64),
-        };
+        let rec =
+            StoredSecret { version, created_at_unix, updated_at_unix: now, value_b64: std::mem::take(&mut *value_b64) };
         let meta = SecretMeta::from(&rec);
         map.insert(key.to_string(), rec);
         let result = self.write_map(&map);
@@ -313,9 +301,7 @@ impl SecretsBackend for FileSecretsBackend {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut map = self.read_map()?;
         let out = match map.get(key) {
-            Some(s) => Some(Zeroizing::new(
-                base64_decode(&s.value_b64).map_err(io::Error::other)?,
-            )),
+            Some(s) => Some(Zeroizing::new(base64_decode(&s.value_b64).map_err(io::Error::other)?)),
             None => None,
         };
         zeroize_map(&mut map);
@@ -358,10 +344,7 @@ fn set_owner_only_permissions(path: &Path) -> io::Result<()> {
 
 #[cfg(not(unix))]
 fn set_owner_only_permissions(_path: &Path) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "the secrets file backend requires unix filesystem permissions",
-    ))
+    Err(io::Error::new(io::ErrorKind::Unsupported, "the secrets file backend requires unix filesystem permissions"))
 }
 
 /// Refuse (D3: the caller treats this as fatal) if `path`, or its containing
@@ -407,10 +390,7 @@ pub(crate) fn check_secure_permissions(path: &Path) -> io::Result<()> {
 
 #[cfg(not(unix))]
 pub(crate) fn check_secure_permissions(_path: &Path) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "the secrets file backend requires unix filesystem permissions",
-    ))
+    Err(io::Error::new(io::ErrorKind::Unsupported, "the secrets file backend requires unix filesystem permissions"))
 }
 
 /// Monotonic per-process counter making each temp filename unique — the
@@ -429,21 +409,13 @@ fn write_atomic_secure(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
 
     let stem = path.file_name().and_then(|s| s.to_str()).unwrap_or("restact-secrets");
-    let tmp_name = format!(
-        "{stem}.{}.{}.tmp",
-        std::process::id(),
-        SECRETS_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-    );
+    let tmp_name = format!("{stem}.{}.{}.tmp", std::process::id(), SECRETS_TMP_SEQ.fetch_add(1, Ordering::Relaxed));
     let tmp = match path.parent().filter(|d| !d.as_os_str().is_empty()) {
         Some(dir) => dir.join(tmp_name),
         None => PathBuf::from(tmp_name),
     };
     let staged = (|| -> io::Result<()> {
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
+        let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()
     })();
@@ -465,10 +437,7 @@ fn write_atomic_secure(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 #[cfg(not(unix))]
 fn write_atomic_secure(_path: &Path, _bytes: &[u8]) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "the secrets file backend requires unix filesystem permissions",
-    ))
+    Err(io::Error::new(io::ErrorKind::Unsupported, "the secrets file backend requires unix filesystem permissions"))
 }
 
 // ---------------------------------------------------------------------------
@@ -570,7 +539,9 @@ pub(crate) fn open_secrets_backend_from_env() -> Result<Option<Arc<dyn SecretsBa
                 target: crate::telemetry::facade::TARGET_SECRETS,
                 "fatal: RESTACT_SECRETS_URL and RESTACT_SECRETS_MOUNT must be set together — set both, or neither"
             );
-            Err(BootError::refused("RESTACT_SECRETS_URL and RESTACT_SECRETS_MOUNT must be set together — set both, or neither"))
+            Err(BootError::refused(
+                "RESTACT_SECRETS_URL and RESTACT_SECRETS_MOUNT must be set together — set both, or neither",
+            ))
         }
         Selection::OpenBao(url) => open_openbao_backend(url),
         Selection::FatalOpenBaoNotCompiled => {
@@ -594,7 +565,9 @@ pub(crate) fn open_secrets_backend_from_env() -> Result<Option<Arc<dyn SecretsBa
                 target: crate::telemetry::facade::TARGET_SECRETS,
                 "fatal: RESTACT_SECRETS_URL='{u}' has an unrecognized scheme (expected file: or http(s)://)"
             );
-            Err(BootError::refused(format!("RESTACT_SECRETS_URL='{u}' has an unrecognized scheme (expected file: or http(s)://)")))
+            Err(BootError::refused(format!(
+                "RESTACT_SECRETS_URL='{u}' has an unrecognized scheme (expected file: or http(s)://)"
+            )))
         }
     }
 }
@@ -745,9 +718,7 @@ fn open_openbao_backend(url: String) -> Result<Option<Arc<dyn SecretsBackend>>, 
 /// shape or the compiler catches drift.
 #[cfg(not(feature = "openbao"))]
 fn open_openbao_backend(_url: String) -> Result<Option<Arc<dyn SecretsBackend>>, BootError> {
-    unreachable!(
-        "Selection::OpenBao is only constructed when the `openbao` feature is compiled"
-    )
+    unreachable!("Selection::OpenBao is only constructed when the `openbao` feature is compiled")
 }
 
 // ---------------------------------------------------------------------------
@@ -830,25 +801,16 @@ fn is_wild_segment(seg: &str) -> bool {
 /// refusal is defined once and reads identically on every executor backend.
 /// `mount_pattern: None` (the feature not configured) makes this always
 /// `false` — byte-identical to before this ADR.
-pub(crate) fn is_mount_reserved_member(
-    mount_pattern: Option<&str>,
-    object_path: &str,
-    name: &str,
-) -> bool {
+pub(crate) fn is_mount_reserved_member(mount_pattern: Option<&str>, object_path: &str, name: &str) -> bool {
     (name == "value" || name == "version")
-        && mount_pattern
-            .map(|pattern| mount_matches(pattern, object_path))
-            .unwrap_or(false)
+        && mount_pattern.map(|pattern| mount_matches(pattern, object_path)).unwrap_or(false)
 }
 
 /// Is `object_path` under the host's configured secrets mount? The one answer the
 /// HTTP layer asks (accessor dispatch, `OPTIONS`/`Allow`, the data plane's mediated
 /// branch), so those sites cannot drift apart. Always `false` with no mount configured.
 pub(crate) fn is_mount_path(state: &crate::app_state::AppState, object_path: &str) -> bool {
-    state
-        .secrets_mount
-        .as_deref()
-        .is_some_and(|pattern| mount_matches(pattern, object_path))
+    state.secrets_mount.as_deref().is_some_and(|pattern| mount_matches(pattern, object_path))
 }
 
 /// Is `name` the `value` member of an object under the configured mount? A slot's value
@@ -1162,10 +1124,7 @@ mod tests {
 
     #[test]
     fn decide_is_fatal_when_exactly_one_env_var_is_set() {
-        assert_eq!(
-            decide(Some("file:/tmp/x.json"), None, false),
-            Selection::FatalPartialConfig
-        );
+        assert_eq!(decide(Some("file:/tmp/x.json"), None, false), Selection::FatalPartialConfig);
         assert_eq!(decide(None, Some("ws/{ws}/secrets/{name}"), false), Selection::FatalPartialConfig);
     }
 

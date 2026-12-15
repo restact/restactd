@@ -113,7 +113,10 @@ impl http_body::Body for ChargedBody {
     type Data = Bytes;
     type Error = axum::Error;
 
-    fn poll_frame(self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<http_body::Frame<Bytes>, axum::Error>>> {
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, axum::Error>>> {
         let this = self.get_mut();
         match std::pin::Pin::new(&mut this.inner).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
@@ -155,7 +158,11 @@ pub(crate) async fn layer(
     let method = req.method().clone();
     let resp = next.run(req).await;
     let status = resp.status();
-    if method == axum::http::Method::HEAD || status.is_informational() || status == StatusCode::NO_CONTENT || status == StatusCode::NOT_MODIFIED {
+    if method == axum::http::Method::HEAD
+        || status.is_informational()
+        || status == StatusCode::NO_CONTENT
+        || status == StatusCode::NOT_MODIFIED
+    {
         return resp;
     }
     use http_body::Body as _;
@@ -163,7 +170,9 @@ pub(crate) async fn layer(
         if resp.extensions().get::<SelfCharged>().is_none() {
             static LOGGED: AtomicBool = AtomicBool::new(false);
             if !LOGGED.swap(true, Ordering::Relaxed) {
-                tracing::error!("a response body of unknown size reached the response budget unclassified; it is not charged");
+                tracing::error!(
+                    "a response body of unknown size reached the response budget unclassified; it is not charged"
+                );
             }
             debug_assert!(false, "a streamed response body must be classified for the response budget");
         }
@@ -207,7 +216,10 @@ pub(crate) fn parse(raw: Option<&str>) -> Result<Option<usize>, String> {
             return Ok(Some(n));
         }
     }
-    Err(format!("{VAR}='{}' is not a whole number of bytes, `0` or `off`; refusing to start", crate::egress::escape_field(raw)))
+    Err(format!(
+        "{VAR}='{}' is not a whole number of bytes, `0` or `off`; refusing to start",
+        crate::egress::escape_field(raw)
+    ))
 }
 
 /// `RESTACT_SEND_BUFFER_BYTES`: unset is the default, `off` or `0` leaves the kernel to autotune.

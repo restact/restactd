@@ -14,7 +14,6 @@ pub(crate) mod require_artifact;
 #[path = "../common/shared_compile_cache.rs"]
 pub(crate) mod shared_compile_cache;
 
-
 mod adr0109_delegation_switch_boot;
 mod adr0119_compile_cache_boot;
 mod boot_refusals_568_555;

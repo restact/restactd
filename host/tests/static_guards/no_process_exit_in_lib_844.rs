@@ -11,7 +11,11 @@ use std::path::{Path, PathBuf};
 const ALLOWED: &[(&str, &str, &str)] = &[
     // The compile child is a re-exec entry like the RESTACT_WORKER path: it is its own process and reports
     // to its parent through an exit code the parent classifies (ADR-0164 D1), so there is no caller to return to.
-    ("compile_child.rs", "std::process::exit(0)", "the child's panic hook: an out-of-memory panic answered as a refusal"),
+    (
+        "compile_child.rs",
+        "std::process::exit(0)",
+        "the child's panic hook: an out-of-memory panic answered as a refusal",
+    ),
     ("compile_child.rs", "std::process::exit(EXIT_PANIC)", "the child's panic hook: any other panic"),
     ("compile_child.rs", "std::process::exit(code)", "child_main: the code run_child chose"),
     ("compile_child.rs", "std::process::exit(EXIT_WATCHDOG)", "the child's wall watchdog thread"),
@@ -20,7 +24,11 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ("confine.rs", "std::process::exit(0)", "the boot probe child: the plan applied and was reported"),
     ("confine.rs", "std::process::exit(1)", "the boot probe child: the plan could not be applied"),
     // A worker is a re-exec entry too. A returned error would reach the guest, which could catch it and write.
-    ("worker.rs", "std::process::exit(1)", "the artifact ask: a broken exchange ends the worker before the guest sees it (ADR-0180 D4)"),
+    (
+        "worker.rs",
+        "std::process::exit(1)",
+        "the artifact ask: a broken exchange ends the worker before the guest sees it (ADR-0180 D4)",
+    ),
 ];
 
 fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -100,8 +108,5 @@ fn every_allowlist_entry_states_a_reason() {
 
 #[test]
 fn no_process_exit_in_lib_844_batch_01() {
-    batch!(
-        no_process_exit_in_host_src_outside_the_binary,
-        every_allowlist_entry_states_a_reason,
-    );
+    batch!(no_process_exit_in_host_src_outside_the_binary, every_allowlist_entry_states_a_reason,);
 }

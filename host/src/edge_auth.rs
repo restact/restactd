@@ -43,9 +43,7 @@ pub(crate) async fn authenticate_request(
             telemetry::facade::record_auth_success(&span, principal, *mechanism, deleg.as_ref());
             // D4/D8 (orchestrator ruling): `restact.agent.turn_id` from
             // `X-Restact-Turn-Id`, non-anonymous principals only.
-            let raw = headers
-                .get(telemetry::facade::TURN_ID_HEADER)
-                .and_then(|v| v.to_str().ok());
+            let raw = headers.get(telemetry::facade::TURN_ID_HEADER).and_then(|v| v.to_str().ok());
             telemetry::facade::record_turn_id(&span, principal, raw);
             // `restact.auth.decisions` (D5, §6-5): ONLY when a credential was
             // actually presented — an anonymous request never increments
@@ -87,9 +85,7 @@ pub(crate) async fn authenticate_in_span(
 ) -> Result<(Principal, Option<delegation::Delegation>), Response> {
     use tracing::Instrument as _;
     let auth_span = telemetry::facade::auth_span();
-    async { authenticate_request(state, headers).await }
-        .instrument(auth_span)
-        .await
+    async { authenticate_request(state, headers).await }.instrument(auth_span).await
 }
 
 /// [`budget_class`] mirrors this order for the anonymous shares; a new mechanism or a new refusal
@@ -122,7 +118,8 @@ pub(crate) async fn authenticate_request_inner(
                 "",
             ));
         }
-        return reserve_subject(state, p, "trusted-header", D8_DETAIL_TRUSTED_HEADER).map(|p| (p, Some("trusted-header"), None));
+        return reserve_subject(state, p, "trusted-header", D8_DETAIL_TRUSTED_HEADER)
+            .map(|p| (p, Some("trusted-header"), None));
     }
     if let Some(verifier) = &state.oidc {
         if let Some(token) = verifier.extract_bearer(headers) {
@@ -196,12 +193,9 @@ pub(crate) async fn authenticate_request_inner(
     }
     match auth::authenticate(token, state.jwt_secret.as_deref(), store::now_unix(), state.jwt_max_ttl) {
         Ok(p) => reserve_subject(state, p, "hs256", D8_DETAIL_HS256).map(|p| (p, mechanism, None)),
-        Err(AuthError::InvalidToken(m)) => Err(problem(
-            StatusCode::UNAUTHORIZED,
-            "unauthorized",
-            format!("invalid bearer token: {m}"),
-            "",
-        )),
+        Err(AuthError::InvalidToken(m)) => {
+            Err(problem(StatusCode::UNAUTHORIZED, "unauthorized", format!("invalid bearer token: {m}"), ""))
+        }
     }
 }
 
@@ -215,7 +209,12 @@ pub(crate) async fn authenticate_request_inner(
 /// grant's; `anonymous` is (see `delegated_principal`). A refusal is the ordinary
 /// invalid-credential problem and does not say why, so no rule is an oracle.
 #[allow(clippy::result_large_err)] // the Err is a ready-to-return axum Response
-fn reserve_subject(state: &AppState, p: Principal, mechanism: &'static str, detail: &str) -> Result<Principal, Response> {
+fn reserve_subject(
+    state: &AppState,
+    p: Principal,
+    mechanism: &'static str,
+    detail: &str,
+) -> Result<Principal, Response> {
     let Some(sub) = p.subject.as_deref() else { return Ok(p) };
     if let Some(class) = state.subject_rules.classify(sub, mechanism, client_subjects_reserved()) {
         // One operator-visible line naming the mechanism and the rule class, never the
@@ -250,13 +249,10 @@ fn client_subjects_reserved() -> bool {
 /// The bearer token of an `Authorization` header (MIN-5: the `Bearer` auth-scheme
 /// is case-insensitive, RFC 9110 §11.1).
 pub(crate) fn bearer_token(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| {
-            let (scheme, rest) = s.split_once(' ')?;
-            scheme.eq_ignore_ascii_case("bearer").then_some(rest)
-        })
+    headers.get(axum::http::header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|s| {
+        let (scheme, rest) = s.split_once(' ')?;
+        scheme.eq_ignore_ascii_case("bearer").then_some(rest)
+    })
 }
 
 /// ADR-0109 D4, per request: load the grant the verified delegated token names,
@@ -295,19 +291,18 @@ async fn delegated_principal(
         })?
         .map_err(|e| {
             tracing::warn!(target: telemetry::facade::TARGET_STORE, "delegation: grant read: {e}");
-            problem(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "unavailable",
-                "grant store unavailable".into(),
-                "",
-            )
+            problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "grant store unavailable".into(), "")
         })?;
     let Some(g) = loaded else {
         return Err(unauthorized());
     };
     // restact#276: a grant whose subject is the reserved `anonymous` (e.g. a legacy or
     // directly stored record) never yields a delegated principal either.
-    if !g.binds_its_actor(store::now_unix()) || g.subject != sub || g.actor_id() != act || g.subject == ANONYMOUS_SUBJECT {
+    if !g.binds_its_actor(store::now_unix())
+        || g.subject != sub
+        || g.actor_id() != act
+        || g.subject == ANONYMOUS_SUBJECT
+    {
         return Err(unauthorized());
     }
     let principal = Principal {
@@ -318,11 +313,7 @@ async fn delegated_principal(
         claims: g.snapshot.claims.clone(),
         sub_scope: None,
     };
-    let d = delegation::Delegation {
-        actor: act,
-        grant: g.id.clone(),
-        read_only: g.read_only,
-    };
+    let d = delegation::Delegation { actor: act, grant: g.id.clone(), read_only: g.read_only };
     Ok((principal, d))
 }
 
@@ -335,15 +326,8 @@ async fn delegated_principal(
 /// are always allowed, and with no auth configured the deployment is intentionally
 /// open so anonymous may write. Apply right after `authenticate_request` on every
 /// mutating path (`handle_v1`'s data-plane and verb branches, module upload).
-pub(crate) fn deny_anonymous_mutation(
-    state: &AppState,
-    principal: &Principal,
-    method: &Method,
-) -> Option<Response> {
-    let mutating = matches!(
-        *method,
-        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
-    );
+pub(crate) fn deny_anonymous_mutation(state: &AppState, principal: &Principal, method: &Method) -> Option<Response> {
+    let mutating = matches!(*method, Method::POST | Method::PUT | Method::PATCH | Method::DELETE);
     if mutating && state.is_anonymous_under_auth(principal) {
         return Some(problem(
             StatusCode::UNAUTHORIZED,

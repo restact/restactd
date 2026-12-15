@@ -99,9 +99,7 @@ fn session_env(extra: &[(&str, &str)], handshake: Vec<Value>, requests: Vec<Valu
     };
     let recv = |id: u64| -> Value {
         loop {
-            let v = rx
-                .recv_timeout(Duration::from_secs(30))
-                .unwrap_or_else(|_| panic!("no response for id {id}"));
+            let v = rx.recv_timeout(Duration::from_secs(30)).unwrap_or_else(|_| panic!("no response for id {id}"));
             if v.get("id").and_then(Value::as_u64) == Some(id) {
                 return v;
             }
@@ -166,10 +164,7 @@ fn the_http_to_https_redirect_refusal_names_no_design_record() {
 fn tool_descriptions_and_the_authoring_guide_name_no_design_record() {
     let out = session(
         vec![],
-        vec![
-            req(1, "tools/list", json!({})),
-            req(2, "resources/read", json!({"uri": "restact-mcp:guide/authoring"})),
-        ],
+        vec![req(1, "tools/list", json!({})), req(2, "resources/read", json!({"uri": "restact-mcp:guide/authoring"}))],
     );
     let tools = out[0]["result"]["tools"].as_array().expect("tools array");
     let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();

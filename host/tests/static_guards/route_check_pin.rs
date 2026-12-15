@@ -15,6 +15,8 @@ fn serve_checks_registered_routes_before_taking_them() {
     let take = body.find("builder.take_routes()").expect("serve() takes the routes");
     assert!(check < take, "check_routes() must run before take_routes() in serve()");
     let after = &body[check..check + 400];
-    assert!(after.contains("fatal:") && after.contains("return Err(BootError::refused"),
-        "a failed check must be a logged refusal returned as an error: {after}");
+    assert!(
+        after.contains("fatal:") && after.contains("return Err(BootError::refused"),
+        "a failed check must be a logged refusal returned as an error: {after}"
+    );
 }

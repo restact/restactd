@@ -9,8 +9,8 @@
 
 use super::*;
 use crate::store::MemStore;
-use wasmtime_wasi::p2::bindings::cli::environment::Host as _;
 use wasmtime_wasi::cli::WasiCliCtxView;
+use wasmtime_wasi::p2::bindings::cli::environment::Host as _;
 
 /// A script that costs the runner about 200 interrupt ticks, nowhere near the host's fuel.
 const BUSY: &str = "function invoke(i){ var s = 0; for (var k = 0; k < 1000000; k++) s += k; return s; }";
@@ -85,7 +85,11 @@ fn the_built_runner_honours_the_wasi_environment_cap() {
 #[test]
 fn a_js_verb_runs_at_the_smallest_accepted_random_cap() {
     let at_floor = crate::wasi_limits::WasiLimits { random_bytes: 256, ..limits() };
-    let Some(r) = run_runner(clocks::verb_wasi_ctx(&at_floor), "function invoke(i){ return String(Math.random() < 1); }") else { return };
+    let Some(r) =
+        run_runner(clocks::verb_wasi_ctx(&at_floor), "function invoke(i){ return String(Math.random() < 1); }")
+    else {
+        return;
+    };
     assert_eq!(r.expect("a JS call must run at a random cap of 256"), b"true");
 }
 
@@ -95,7 +99,11 @@ fn production_instances_draw_different_math_random_values() {
     let src = "function invoke(i){ return String(Math.random()); }";
     let Some(a) = run_runner(clocks::verb_wasi_ctx(&limits()), src) else { return };
     let b = run_runner(clocks::verb_wasi_ctx(&limits()), src).expect("second run");
-    assert_ne!(a.expect("first call"), b.expect("second call"), "two production instances must not share a Math.random seed");
+    assert_ne!(
+        a.expect("first call"),
+        b.expect("second call"),
+        "two production instances must not share a Math.random seed"
+    );
 }
 
 /// A malformed value fails the frame closed under the real wasm runner, never falling back.

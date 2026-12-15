@@ -38,10 +38,8 @@ pub(crate) fn configure_host() -> HostBuilder {
             let body = serde_json::json!({ "objects": objects, "subject": ctx.subject()? });
             Ok(serde_json::to_vec(&body).unwrap_or_default())
         });
-        let mut spec = wasm_exec::NativeVerbSpec::new(
-            wasm_exec::VerbKind::Function,
-            policy::Policy::default_for("anonymous"),
-        );
+        let mut spec =
+            wasm_exec::NativeVerbSpec::new(wasm_exec::VerbKind::Function, policy::Policy::default_for("anonymous"));
         spec.produces = Some("application/json".to_string());
         b = b.register_native_verb("sys:objects", spec, handler);
 
@@ -89,25 +87,15 @@ pub(crate) fn configure_host() -> HostBuilder {
                 (Some(k), Some(v)) => Some((k, v)),
                 _ => None,
             };
-            let (rows, next) = ctx.query(
-                &s.prefix,
-                s.order_by.as_deref(),
-                s.descending,
-                predicate,
-                s.limit,
-                s.cursor.as_deref(),
-            )?;
-            let out: Vec<_> = rows
-                .iter()
-                .map(|r| serde_json::json!({ "path": r.path, "order": r.order_value }))
-                .collect();
+            let (rows, next) =
+                ctx.query(&s.prefix, s.order_by.as_deref(), s.descending, predicate, s.limit, s.cursor.as_deref())?;
+            let out: Vec<_> =
+                rows.iter().map(|r| serde_json::json!({ "path": r.path, "order": r.order_value })).collect();
             let body = serde_json::json!({ "rows": out, "next": next });
             Ok(serde_json::to_vec(&body).unwrap_or_default())
         });
-        let mut qspec = wasm_exec::NativeVerbSpec::new(
-            wasm_exec::VerbKind::Function,
-            policy::Policy::default_for("anonymous"),
-        );
+        let mut qspec =
+            wasm_exec::NativeVerbSpec::new(wasm_exec::VerbKind::Function, policy::Policy::default_for("anonymous"));
         qspec.produces = Some("application/json".to_string());
         b = b.register_native_verb("sys:query", qspec, q);
 
@@ -119,10 +107,8 @@ pub(crate) fn configure_host() -> HostBuilder {
             let body = serde_json::json!({ "path": ctx.object_path(), "kind": "note" });
             Ok(serde_json::to_vec(&body).unwrap_or_default())
         });
-        let mut aspec = wasm_exec::NativeVerbSpec::new(
-            wasm_exec::VerbKind::Function,
-            policy::Policy::default_for("anonymous"),
-        );
+        let mut aspec =
+            wasm_exec::NativeVerbSpec::new(wasm_exec::VerbKind::Function, policy::Policy::default_for("anonymous"));
         aspec.produces = Some("application/json".to_string());
         b = b.register_native_verb("notes/{id}:get", aspec, acc);
 
@@ -135,10 +121,8 @@ pub(crate) fn configure_host() -> HostBuilder {
             ctx.set("count", &(n + 1).to_string())?;
             Ok(serde_json::to_vec(&serde_json::json!({ "count": n + 1 })).unwrap_or_default())
         });
-        let mut cspec = wasm_exec::NativeVerbSpec::new(
-            wasm_exec::VerbKind::Action,
-            policy::Policy::default_for("anonymous"),
-        );
+        let mut cspec =
+            wasm_exec::NativeVerbSpec::new(wasm_exec::VerbKind::Action, policy::Policy::default_for("anonymous"));
         cspec.granted_data = true;
         // Black-box suites deploy their own verbs at `ctr/1:bump` to run over this native.
         cspec.shadow = wasm_exec::Shadow::Allow;
@@ -177,11 +161,15 @@ pub(crate) fn configure_host() -> HostBuilder {
                 }
             }
             if a["err"].as_bool() == Some(true) {
-                return Err(InvocationError { code: "invalid-input".to_string(), message: "late handler error".to_string() });
+                return Err(InvocationError {
+                    code: "invalid-input".to_string(),
+                    message: "late handler error".to_string(),
+                });
             }
             Ok(b"{\"done\":true}".to_vec())
         });
-        let mut lspec = wasm_exec::NativeVerbSpec::new(wasm_exec::VerbKind::Action, policy::Policy::default_for("anonymous"));
+        let mut lspec =
+            wasm_exec::NativeVerbSpec::new(wasm_exec::VerbKind::Action, policy::Policy::default_for("anonymous"));
         lspec.granted_data = true;
         lspec.granted_event = true;
         lspec.granted_compose = true;
@@ -192,7 +180,8 @@ pub(crate) fn configure_host() -> HostBuilder {
             ctx.set("marker", "child")?;
             Ok(b"{}".to_vec())
         });
-        let mut mspec = wasm_exec::NativeVerbSpec::new(wasm_exec::VerbKind::Action, policy::Policy::default_for("anonymous"));
+        let mut mspec =
+            wasm_exec::NativeVerbSpec::new(wasm_exec::VerbKind::Action, policy::Policy::default_for("anonymous"));
         mspec.granted_data = true;
         b = b.register_native_verb("late/{id}:mark", mspec, mark);
 
@@ -202,12 +191,7 @@ pub(crate) fn configure_host() -> HostBuilder {
         // object count via the Executor — proving the route sees the request AND can
         // reach the host's data plane.
         let wf: RouteHandler = Arc::new(|rc: RouteContext| {
-            let resource = rc
-                .query
-                .split('&')
-                .find_map(|kv| kv.strip_prefix("resource="))
-                .unwrap_or("")
-                .to_string();
+            let resource = rc.query.split('&').find_map(|kv| kv.strip_prefix("resource=")).unwrap_or("").to_string();
             // A missing `resource=` is a client error — modeled as a RouteError so the
             // demo also shows the `?`/Err path mapping to RFC 9457 (it's an exemplar).
             if resource.is_empty() {
@@ -218,7 +202,9 @@ pub(crate) fn configure_host() -> HostBuilder {
                 .query_objects("", None, false, None, 1000, None, &Principal::anonymous())
                 .map_err(|e| match e {
                     // No deadline is passed here, so DeadlinePassed cannot occur; it reads as unavailable.
-                    crate::PageTokenError::StoreUnavailable | crate::PageTokenError::DeadlinePassed => RouteError::new(503, e.to_string()),
+                    crate::PageTokenError::StoreUnavailable | crate::PageTokenError::DeadlinePassed => {
+                        RouteError::new(503, e.to_string())
+                    }
                     crate::PageTokenError::ScanBound => RouteError::new(501, e.to_string()),
                     _ => RouteError::new(500, e.to_string()),
                 })?;
@@ -228,10 +214,7 @@ pub(crate) fn configure_host() -> HostBuilder {
                 "ua": rc.header("user-agent").unwrap_or(""),
                 "method": rc.method,
             });
-            Ok(RouteResponse::ok(
-                "application/jrd+json",
-                serde_json::to_vec(&body).unwrap_or_default(),
-            ))
+            Ok(RouteResponse::ok("application/jrd+json", serde_json::to_vec(&body).unwrap_or_default()))
         });
         b = b.register_route("GET", "/.well-known/demo-webfinger", wf);
 
@@ -252,8 +235,7 @@ pub(crate) fn configure_host() -> HostBuilder {
                     .find_map(|kv| kv.strip_prefix(&format!("{k}=")))
                     .map(|v| v.replace("%2F", "/").replace("%3F", "?"))
             };
-            let connector = param("connector")
-                .ok_or_else(|| RouteError::new(400, "?connector= is required"))?;
+            let connector = param("connector").ok_or_else(|| RouteError::new(400, "?connector= is required"))?;
             let target = param("target").unwrap_or_else(|| "/".to_string());
             let method = param("method").unwrap_or_else(|| "GET".to_string());
             let mut req = MediatedRequest::new(connector, method, target);

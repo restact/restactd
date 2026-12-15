@@ -38,7 +38,8 @@ pub(super) fn run() -> Result<Done, Failure> {
     if crate::governed_creation_refused() {
         return Err(fail(2, "the server would refuse this environment"));
     }
-    let (auth_configured, guard, binding) = crate::audit_guard_env().map_err(|e| fail(2, format!("the server would refuse this environment: {e}")))?;
+    let (auth_configured, guard, binding) =
+        crate::audit_guard_env().map_err(|e| fail(2, format!("the server would refuse this environment: {e}")))?;
     // The operator matchers, as the server reads them; a refused value leaves the exemption off.
     let raw = crate::env_opt("RESTACT_ADMIN_REOWN");
     let operators = match crate::policy::parse_reown_matchers(raw.as_deref(), auth_configured) {
@@ -54,10 +55,15 @@ pub(super) fn run() -> Result<Done, Failure> {
         // A store this binary does not recognise (a database never migrated) is a usage error,
         // like a directory that is not a store root.
         match e.downcast_ref::<std::io::Error>() {
-            Some(io) if io.kind() == std::io::ErrorKind::InvalidInput && crate::env_opt("RESTACT_DATABASE_URL").is_some() => {
+            Some(io)
+                if io.kind() == std::io::ErrorKind::InvalidInput
+                    && crate::env_opt("RESTACT_DATABASE_URL").is_some() =>
+            {
                 fail(2, format!("RESTACT_DATABASE_URL is refused: {io}"))
             }
-            Some(io) if io.kind() == std::io::ErrorKind::InvalidData && crate::env_opt("RESTACT_DATABASE_URL").is_some() => {
+            Some(io)
+                if io.kind() == std::io::ErrorKind::InvalidData && crate::env_opt("RESTACT_DATABASE_URL").is_some() =>
+            {
                 fail(2, format!("RESTACT_DATABASE_URL is not a restact database: {io}"))
             }
             _ => fail(1, format!("cannot open the store: {e}")),
@@ -72,12 +78,14 @@ pub(super) fn run() -> Result<Done, Failure> {
     // What this host's startup seeding would write: the plan the server makes from the same variable, never applied
     // (ADR-0193 D7). A plan error is the one the server would refuse to boot on.
     // A malformed rule variable is a configuration error (2), unlike a plan the server would refuse (1).
-    crate::management::parse_max_route_bytes(std::env::var_os("RESTACT_MAX_ROUTE_BYTES").as_deref()).map_err(|e| fail(2, e))?;
+    crate::management::parse_max_route_bytes(std::env::var_os("RESTACT_MAX_ROUTE_BYTES").as_deref())
+        .map_err(|e| fail(2, e))?;
     let seeds = crate::seed::seeds_from_env(binding).map_err(|e| fail(1, e))?;
     let stdout = std::io::stdout();
     let mut out = std::io::BufWriter::new(stdout.lock());
-    let summary = crate::ancestry_audit::audit(exec.store().as_ref(), exec.registry(), &operators, guard, &seeds, &mut out)
-        .map_err(|e| fail(1, format!("the audit could not read the store: {e}")))?;
+    let summary =
+        crate::ancestry_audit::audit(exec.store().as_ref(), exec.registry(), &operators, guard, &seeds, &mut out)
+            .map_err(|e| fail(1, format!("the audit could not read the store: {e}")))?;
     std::io::Write::flush(&mut out).map_err(|e| fail(1, format!("cannot write the audit: {e}")))?;
     Ok(Done { findings: summary.has_findings() })
 }

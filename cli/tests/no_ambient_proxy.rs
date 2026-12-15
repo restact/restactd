@@ -15,13 +15,7 @@ static ENV_LOCK: Mutex<()> = Mutex::new(());
 const VARS: [&str; 4] = ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"];
 
 async fn host_that_answers_discovery() -> MockHost {
-    mock_router(|_| {
-        json_reply(
-            200,
-            &json!({"service": {"version": "1", "features": []}, "verbs": []}),
-        )
-    })
-    .await
+    mock_router(|_| json_reply(200, &json!({"service": {"version": "1", "features": []}, "verbs": []}))).await
 }
 
 #[allow(clippy::await_holding_lock)] // the env is process-wide: the lock must span the request
@@ -46,10 +40,7 @@ async fn discover_through_spelling(var: &str, spell: fn(&str) -> String) {
     for v in VARS {
         std::env::remove_var(v);
     }
-    assert!(
-        result.is_ok(),
-        "the direct request must succeed: {result:?}"
-    );
+    assert!(result.is_ok(), "the direct request must succeed: {result:?}");
     assert_eq!(
         proxy.requests().len(),
         0,
@@ -57,10 +48,7 @@ async fn discover_through_spelling(var: &str, spell: fn(&str) -> String) {
         proxy
             .requests()
             .iter()
-            .map(|r| (
-                r.path.clone(),
-                r.header("authorization").map(str::to_string)
-            ))
+            .map(|r| (r.path.clone(), r.header("authorization").map(str::to_string)))
             .collect::<Vec<_>>()
     );
     assert_eq!(
@@ -117,11 +105,7 @@ async fn upper_case_scheme_ignores_the_proxy() {
 #[test]
 fn only_a_parsed_https_url_keeps_the_proxy() {
     use restact::host::bypasses_ambient_proxy as bypass;
-    for keeps in [
-        "https://h.example",
-        "HTTPS://h.example:8443/base",
-        "https:/h.example",
-    ] {
+    for keeps in ["https://h.example", "HTTPS://h.example:8443/base", "https:/h.example"] {
         assert!(!bypass(keeps), "{keeps:?} must keep the proxy");
     }
     for bypasses in [

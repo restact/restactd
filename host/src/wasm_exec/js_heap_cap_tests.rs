@@ -69,7 +69,10 @@ fn run_frames_flagged(max_memory: usize, payloads: Vec<Vec<u8>>) -> Option<Vec<(
         state.max_memory = max_memory;
         let (r, store, _) = instantiate_and_call(&ctx.engine, &pre, state, deadline, ctx.tick_ms, fuel, payload);
         let left = store.get_fuel().unwrap_or(0);
-        assert!(left > fuel / 2, "the script must cost a small part of the fuel, so only the runner can trip: {left} left");
+        assert!(
+            left > fuel / 2,
+            "the script must cost a small part of the fuel, so only the runner can trip: {left} left"
+        );
         out.push((r, store.data().oom));
     }
     Some(out)
@@ -299,10 +302,12 @@ fn the_worst_measured_input_fits_a_quarter_under_the_maximum() {
     };
     // A refused grow at the store limit can surface as QuickJS's own out-of-memory `script-error`, so the
     // store's flag, not the outcome, says which bound was hit.
-    let check = |what: &str, (r, oom): &(Outcome, bool), want: &[u8]| match r {
+    let check = |what: &str, (r, oom): &(Outcome, bool), want: &[u8]| {
+        match r {
         Ok(v) => assert_eq!(v, want, "{what}"),
         Err(e) if *oom => panic!("{what}: the store limit refused a grow, so the linear peak passed 128 MiB; re-measure the declared maximum ({e:?})"),
         Err(e) => panic!("{what}: failed with no grow refused, so the heap baseline moved; lower the input ({e:?})"),
+    }
     };
     check("latin-1 46 MiB", &r[0], b"24117248");
     check("invalid utf-8", &r[1], b"12320768");
@@ -314,7 +319,8 @@ fn the_worst_measured_input_fits_a_quarter_under_the_maximum() {
 /// cheaper per array, or a cap that moves, shows here rather than leaving the guard passing with room to spare.
 #[test]
 fn the_fill_the_guard_uses_is_near_the_heap_cap() {
-    let fill = "function invoke(i){ var k = []; for (var n = 0; n < 256; n++) k.push(new Uint8Array(65536)); return i; }";
+    let fill =
+        "function invoke(i){ var k = []; for (var n = 0; n < 256; n++) k.push(new Uint8Array(65536)); return i; }";
     let cjk = repeat_char('\u{4e00}', 4 * MIB);
     let Some(r) = run_frames_in(128 * MIB, vec![frame::frame(frame::FRAME_RUN, fill.as_bytes(), &cjk)]) else {
         return;
@@ -356,7 +362,9 @@ fn a_store_limit_under_the_heap_cap_is_a_memory_limit_with_oom_set() {
 #[test]
 fn a_forged_out_of_memory_text_stays_a_script_error() {
     let script = "function invoke(i) { throw new Error('out of memory'); }";
-    let Some(r) = run_frames(vec![uncapped_frame(frame::FRAME_RUN, script), capped_frame(frame::FRAME_RUN, FLOOR, script, b"")]) else {
+    let Some(r) =
+        run_frames(vec![uncapped_frame(frame::FRAME_RUN, script), capped_frame(frame::FRAME_RUN, FLOOR, script, b"")])
+    else {
         return;
     };
     for out in &r {
@@ -420,7 +428,9 @@ fn a_second_call_on_one_runner_instance_is_refused_and_a_fresh_instance_serves()
     assert_eq!(code, "internal", "a VALIDATE after a call on one instance: {message}");
     assert_eq!(message, "a runner instance serves one call");
 
-    let Some(fresh) = run_frames(vec![uncapped_frame(frame::FRAME_RUN, TRIVIAL), uncapped_frame(frame::FRAME_RUN, TRIVIAL)]) else {
+    let Some(fresh) =
+        run_frames(vec![uncapped_frame(frame::FRAME_RUN, TRIVIAL), uncapped_frame(frame::FRAME_RUN, TRIVIAL)])
+    else {
         return;
     };
     assert!(fresh.iter().all(Result::is_ok), "a fresh instance serves its call again: {fresh:?}");

@@ -27,10 +27,7 @@ fn lock_file(dir: &Path) -> std::path::PathBuf {
 
 fn holder(dir: &Path) -> String {
     let t = std::fs::read_to_string(lock_file(dir)).unwrap();
-    serde_json::from_str::<serde_json::Value>(t.trim()).unwrap()["holder"]
-        .as_str()
-        .unwrap()
-        .to_string()
+    serde_json::from_str::<serde_json::Value>(t.trim()).unwrap()["holder"].as_str().unwrap().to_string()
 }
 
 #[test]
@@ -39,15 +36,9 @@ fn server_serves_unlocked_with_one_warning_when_the_filesystem_cannot_lock() {
     match acquire_server(d.path(), &Unsupported) {
         Ok(ServerLock::Unlocked { warning }) => {
             // The integration tests look for this literal; keep the two in step.
-            assert!(
-                warning.starts_with("cannot lock data directory "),
-                "warning keeps its stable prefix: {warning}"
-            );
+            assert!(warning.starts_with("cannot lock data directory "), "warning keeps its stable prefix: {warning}");
             assert!(warning.starts_with(super::CANNOT_LOCK_PREFIX));
-            assert!(
-                warning.contains(&d.path().display().to_string()),
-                "warning names the directory: {warning}"
-            );
+            assert!(warning.contains(&d.path().display().to_string()), "warning names the directory: {warning}");
         }
         Ok(ServerLock::Held(_)) => panic!("a probe that cannot lock must not report Held"),
         Err(e) => panic!("the server must warn and serve, not refuse: {e}"),
@@ -58,23 +49,15 @@ fn server_serves_unlocked_with_one_warning_when_the_filesystem_cannot_lock() {
 fn offline_command_exits_3_when_the_filesystem_cannot_lock() {
     let d = tempfile::tempdir().unwrap();
     for cmd in ["checkpoint", "restore", "reown"] {
-        let e = acquire_offline(d.path(), cmd, &Unsupported)
-            .err()
-            .expect("must refuse");
-        assert_eq!(
-            e.exit_code(),
-            3,
-            "{cmd}: cannot prove the directory is free"
-        );
+        let e = acquire_offline(d.path(), cmd, &Unsupported).err().expect("must refuse");
+        assert_eq!(e.exit_code(), 3, "{cmd}: cannot prove the directory is free");
     }
 }
 
 #[test]
 fn offline_command_exits_6_when_the_directory_is_busy() {
     let d = tempfile::tempdir().unwrap();
-    let e = acquire_offline(d.path(), "restore", &Busy)
-        .err()
-        .expect("must refuse");
+    let e = acquire_offline(d.path(), "restore", &Busy).err().expect("must refuse");
     assert_eq!(e.exit_code(), 6);
 }
 
@@ -88,20 +71,10 @@ fn busy_server_boot_names_the_directory_and_the_recorded_holder() {
     )
     .unwrap();
     let before = std::fs::read(lock_file(d.path())).unwrap();
-    let msg = acquire_server(d.path(), &Busy)
-        .err()
-        .expect("busy must refuse")
-        .to_string();
+    let msg = acquire_server(d.path(), &Busy).err().expect("busy must refuse").to_string();
     assert!(msg.contains(&d.path().display().to_string()), "{msg}");
-    assert!(
-        msg.contains("restore") && msg.contains("812") && msg.contains("1792512000"),
-        "{msg}"
-    );
-    assert_eq!(
-        std::fs::read(lock_file(d.path())).unwrap(),
-        before,
-        "a refused process leaves the holder text alone"
-    );
+    assert!(msg.contains("restore") && msg.contains("812") && msg.contains("1792512000"), "{msg}");
+    assert_eq!(std::fs::read(lock_file(d.path())).unwrap(), before, "a refused process leaves the holder text alone");
 }
 
 #[test]
@@ -110,15 +83,9 @@ fn unreadable_or_empty_holder_text_is_still_a_busy_directory_and_never_reads_as_
         let d = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(d.path().join("locks")).unwrap();
         std::fs::write(lock_file(d.path()), content).unwrap();
-        let msg = acquire_server(d.path(), &Busy)
-            .err()
-            .expect("flock decides: busy")
-            .to_string();
+        let msg = acquire_server(d.path(), &Busy).err().expect("flock decides: busy").to_string();
         assert!(msg.contains(&d.path().display().to_string()), "{msg}");
-        assert!(
-            !msg.contains("(server"),
-            "text that cannot be parsed must not be reported as `server`: {msg}"
-        );
+        assert!(!msg.contains("(server"), "text that cannot be parsed must not be reported as `server`: {msg}");
     }
 }
 
@@ -145,23 +112,12 @@ fn holder_text_walks_starting_server_stopping_in_place_through_the_locked_descri
 fn real_flock_excludes_a_second_holder_until_the_first_drops() {
     let d = tempfile::tempdir().unwrap();
     let first = acquire_server(d.path(), &FlockProbe).ok().unwrap();
-    assert!(
-        acquire_server(d.path(), &FlockProbe).is_err(),
-        "second server refused"
-    );
-    let off = acquire_offline(d.path(), "checkpoint", &FlockProbe)
-        .err()
-        .expect("offline command refused");
+    assert!(acquire_server(d.path(), &FlockProbe).is_err(), "second server refused");
+    let off = acquire_offline(d.path(), "checkpoint", &FlockProbe).err().expect("offline command refused");
     assert_eq!(off.exit_code(), 6);
     drop(first);
-    let lock = acquire_offline(d.path(), "restore", &FlockProbe)
-        .ok()
-        .expect("free once the holder dropped");
-    assert_eq!(
-        holder(d.path()),
-        "restore",
-        "an offline command writes its own name"
-    );
+    let lock = acquire_offline(d.path(), "restore", &FlockProbe).ok().expect("free once the holder dropped");
+    assert_eq!(holder(d.path()), "restore", "an offline command writes its own name");
     drop(lock);
 }
 
@@ -196,10 +152,7 @@ fn busy_line_is_one_line_with_no_control_characters_whatever_the_holder_text_say
     });
     std::fs::write(lock_file(d.path()), format!("{text}\n")).unwrap();
     let msg = acquire_server(d.path(), &Busy).err().expect("busy").to_string();
-    assert!(
-        !msg.chars().any(char::is_control),
-        "the busy line must hold no control character: {msg:?}"
-    );
+    assert!(!msg.chars().any(char::is_control), "the busy line must hold no control character: {msg:?}");
     let off = acquire_offline(d.path(), "restore", &Busy).err().expect("busy").to_string();
     assert!(!off.chars().any(char::is_control), "offline busy line too: {off:?}");
 }

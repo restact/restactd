@@ -227,7 +227,8 @@ impl HostProc {
 
     fn put_json(&self, path: &str, token: &str, body: &serde_json::Value) -> u16 {
         let url = format!("{}/v1/{path}", self.base);
-        let r = http().put(&url)
+        let r = http()
+            .put(&url)
             .header("Authorization", &format!("Bearer {token}"))
             .header("Content-Type", "application/json")
             .send(&body.to_string());
@@ -291,7 +292,10 @@ fn a_connector_spliced_secret_never_reaches_stderr_under_restact_log_debug() {
 
     let token = mint_hs256(
         r#"{"alg":"HS256","typ":"JWT"}"#,
-        &format!(r#"{{"sub":"logbridge-tester","exp":{}}}"#, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 86_400),
+        &format!(
+            r#"{{"sub":"logbridge-tester","exp":{}}}"#,
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 86_400
+        ),
         jwt_secret.as_bytes(),
     );
 
@@ -299,7 +303,8 @@ fn a_connector_spliced_secret_never_reaches_stderr_under_restact_log_debug() {
     // rule 3), one declared secret reference, spliced into a header ureq
     // does NOT redact (unlike `Authorization`/`Cookie`) — exactly the
     // `x-api-key` shape the defect report names for the `llm` connector.
-    let destination = serde_json::json!({"host": "localhost", "port": stub_port.to_string(), "tls": "required"}).to_string();
+    let destination =
+        serde_json::json!({"host": "localhost", "port": stub_port.to_string(), "tls": "required"}).to_string();
     let secret_refs = serde_json::json!(["ws/1/secrets/key"]).to_string();
     let splice = serde_json::json!({"headers": {"x-canary-secret": "${secret:ws/1/secrets/key}"}}).to_string();
     let connector_body = serde_json::json!({

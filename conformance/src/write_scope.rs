@@ -18,19 +18,50 @@ const TOKEN: &str = "invocation-write-scope";
 const NO_AUTH: &str = "no auth tokens (set RESTACT_TOKEN_ALICE/BOB)";
 
 const IDS: &[&str] = &[
-    "OPT/WSCOPE-ROWS", "OPT/WSCOPE-INSIDE", "OPT/WSCOPE-SAME-ANSWER", "OPT/WSCOPE-SET", "OPT/WSCOPE-SETAT",
-    "OPT/WSCOPE-SETATIF", "OPT/WSCOPE-REMOVE", "OPT/WSCOPE-REMOVEAT", "OPT/WSCOPE-SETBYTES", "OPT/WSCOPE-SETBYTESAT",
-    "OPT/WSCOPE-SETSUBJECT", "OPT/WSCOPE-SETSUBJECTAT", "OPT/WSCOPE-CREATE", "OPT/WSCOPE-SHARED", "OPT/WSCOPE-PUBLISH",
-    "OPT/WSCOPE-PUT", "OPT/WSCOPE-PATCH", "OPT/WSCOPE-DELETE", "OPT/WSCOPE-400-SYNTAX", "OPT/WSCOPE-400-EMPTY",
-    "OPT/WSCOPE-400-TOO-MANY", "OPT/WSCOPE-400-ADDRESSABLE", "OPT/WSCOPE-400-ROUTE", "OPT/WSCOPE-NONE",
-    "OPT/WSCOPE-FUNCTION", "OPT/WSCOPE-COMPOSED", "OPT/WSCOPE-RUNS-AS-OWN", "OPT/WSCOPE-RUNS-AS-OTHER",
-    "OPT/WSCOPE-RUNS-AS-OTHER-COMPOSED", "OPT/WSCOPE-ECHO",
+    "OPT/WSCOPE-ROWS",
+    "OPT/WSCOPE-INSIDE",
+    "OPT/WSCOPE-SAME-ANSWER",
+    "OPT/WSCOPE-SET",
+    "OPT/WSCOPE-SETAT",
+    "OPT/WSCOPE-SETATIF",
+    "OPT/WSCOPE-REMOVE",
+    "OPT/WSCOPE-REMOVEAT",
+    "OPT/WSCOPE-SETBYTES",
+    "OPT/WSCOPE-SETBYTESAT",
+    "OPT/WSCOPE-SETSUBJECT",
+    "OPT/WSCOPE-SETSUBJECTAT",
+    "OPT/WSCOPE-CREATE",
+    "OPT/WSCOPE-SHARED",
+    "OPT/WSCOPE-PUBLISH",
+    "OPT/WSCOPE-PUT",
+    "OPT/WSCOPE-PATCH",
+    "OPT/WSCOPE-DELETE",
+    "OPT/WSCOPE-400-SYNTAX",
+    "OPT/WSCOPE-400-EMPTY",
+    "OPT/WSCOPE-400-TOO-MANY",
+    "OPT/WSCOPE-400-ADDRESSABLE",
+    "OPT/WSCOPE-400-ROUTE",
+    "OPT/WSCOPE-NONE",
+    "OPT/WSCOPE-FUNCTION",
+    "OPT/WSCOPE-COMPOSED",
+    "OPT/WSCOPE-RUNS-AS-OWN",
+    "OPT/WSCOPE-RUNS-AS-OTHER",
+    "OPT/WSCOPE-RUNS-AS-OTHER-COMPOSED",
+    "OPT/WSCOPE-ECHO",
 ];
 
 // ---- helpers ----------------------------------------------------------------------------------------------
 
 /// A request as `auth`, with the scope field when `scope` is given (the value is sent as written).
-fn call(c: &Client, auth: &str, method: &str, path: &str, scope: Option<&str>, ctype: Option<&str>, body: Option<&[u8]>) -> Result<Resp, String> {
+fn call(
+    c: &Client,
+    auth: &str,
+    method: &str,
+    path: &str,
+    scope: Option<&str>,
+    ctype: Option<&str>,
+    body: Option<&[u8]>,
+) -> Result<Resp, String> {
     let mut h: Vec<(&str, &str)> = vec![("authorization", auth)];
     if let Some(s) = scope {
         h.push((FIELD, s));
@@ -123,7 +154,9 @@ fn deploy_wasm(c: &Client, auth: &str, verb: &str, kind: &str, wasm: &[u8], extr
 
 fn deploy_js(c: &Client, auth: &str, verb: &str, kind: &str, src: &str, extra: &str) -> Result<(), String> {
     let h = [("authorization", auth), ("content-type", "text/javascript")];
-    let q = format!("/v1/modules?verb={verb}&kind={kind}&lang=text/javascript&exec=public&object=allow&wall_ms=30000{extra}");
+    let q = format!(
+        "/v1/modules?verb={verb}&kind={kind}&lang=text/javascript&exec=public&object=allow&wall_ms=30000{extra}"
+    );
     deploy_replaced(&c.send("POST", &q, &h, Some(src.as_bytes()))?)
 }
 
@@ -209,8 +242,18 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
         deploy_wasm(c, &b, "wsrow:act", "action", &probe, "")?;
         seed(c, &a, "wsrow/a-own", r#"{"k":"orig"}"#)?;
         seed(c, &b, "wsrow/b-default", r#"{"k":"orig"}"#)?;
-        seed(c, &b, "wsrow/b-private", r#"{"k":"orig","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#)?;
-        seed(c, &b, "wsrow/b-open", r#"{"k":"orig","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}"#)?;
+        seed(
+            c,
+            &b,
+            "wsrow/b-private",
+            r#"{"k":"orig","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#,
+        )?;
+        seed(
+            c,
+            &b,
+            "wsrow/b-open",
+            r#"{"k":"orig","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}"#,
+        )?;
         wipe(c, &a, "wsrow/new-by-a")?;
         let scope = list(&["wsrow-elsewhere/x"]);
         let rows = [
@@ -266,7 +309,15 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
         }
         for w in seen.windows(2) {
             if w[0].1 != w[1].1 || w[0].2 != w[1].2 {
-                return Err(format!("the refusal for {} ({} {}) differs from the one for {} ({} {})", w[0].0, w[0].1, truncate(&w[0].2), w[1].0, w[1].1, truncate(&w[1].2)));
+                return Err(format!(
+                    "the refusal for {} ({} {}) differs from the one for {} ({} {})",
+                    w[0].0,
+                    w[0].1,
+                    truncate(&w[0].2),
+                    w[1].0,
+                    w[1].1,
+                    truncate(&w[1].2)
+                ));
             }
         }
         Ok(())
@@ -277,15 +328,31 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
         let probe = fixture("RESTACT_FIX_OBJPROBE")?;
         deploy_wasm(c, &b, "wsset/%7Bid%7D:act", "action", &probe, "")?;
         seed(c, &a, "wsset/o1", r#"{"seed":"1"}"#)?;
-        deny_then_allow(c, &a, "wsset/o1:act", "set k v1", "wsset-elsewhere", "wsset/o1",
-            || lacks(c, &a, "wsset/o1", r#""k":"v1""#, "set"), || has(c, &a, "wsset/o1", r#""k":"v1""#, "set"))
+        deny_then_allow(
+            c,
+            &a,
+            "wsset/o1:act",
+            "set k v1",
+            "wsset-elsewhere",
+            "wsset/o1",
+            || lacks(c, &a, "wsset/o1", r#""k":"v1""#, "set"),
+            || has(c, &a, "wsset/o1", r#""k":"v1""#, "set"),
+        )
     });
     r.run("OPT/WSCOPE-SETAT", opt, |c| {
         let probe = fixture("RESTACT_FIX_OBJPROBE")?;
         deploy_wasm(c, &b, "wssetat:act", "action", &probe, "")?;
         seed(c, &a, "wssetat/t", r#"{"seed":"1"}"#)?;
-        deny_then_allow(c, &a, "wssetat:act", "setat wssetat/t k v1", "wssetat-elsewhere", "wssetat/t",
-            || lacks(c, &a, "wssetat/t", r#""k":"v1""#, "set-at"), || has(c, &a, "wssetat/t", r#""k":"v1""#, "set-at"))
+        deny_then_allow(
+            c,
+            &a,
+            "wssetat:act",
+            "setat wssetat/t k v1",
+            "wssetat-elsewhere",
+            "wssetat/t",
+            || lacks(c, &a, "wssetat/t", r#""k":"v1""#, "set-at"),
+            || has(c, &a, "wssetat/t", r#""k":"v1""#, "set-at"),
+        )
     });
     if !object_cas {
         r.absent("OPT/WSCOPE-SETATIF", "object-cas");
@@ -293,8 +360,16 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
         r.run("OPT/WSCOPE-SETATIF", opt, |c| {
             deploy_js(c, &b, "wssetatif:act", "action", JS_PROBE, "")?;
             seed(c, &a, "wssetatif/t", r#"{"seed":"1"}"#)?;
-            deny_then_allow(c, &a, "wssetatif:act", "setatif wssetatif/t k v1", "wssetatif-elsewhere", "wssetatif/t",
-                || lacks(c, &a, "wssetatif/t", r#""k":"v1""#, "set-at-if"), || has(c, &a, "wssetatif/t", r#""k":"v1""#, "set-at-if"))
+            deny_then_allow(
+                c,
+                &a,
+                "wssetatif:act",
+                "setatif wssetatif/t k v1",
+                "wssetatif-elsewhere",
+                "wssetatif/t",
+                || lacks(c, &a, "wssetatif/t", r#""k":"v1""#, "set-at-if"),
+                || has(c, &a, "wssetatif/t", r#""k":"v1""#, "set-at-if"),
+            )
         });
     }
     if !object_remove {
@@ -305,16 +380,32 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
             r.run("OPT/WSCOPE-REMOVE", opt, |c| {
                 deploy_js(c, &b, "wsrm/%7Bid%7D:act", "action", JS_PROBE, "")?;
                 seed(c, &a, "wsrm/o1", r#"{"k":"1","other":"2"}"#)?;
-                deny_then_allow(c, &a, "wsrm/o1:act", "rm k", "wsrm-elsewhere", "wsrm/o1",
-                    || has(c, &a, "wsrm/o1", r#""k":"1""#, "remove"), || lacks(c, &a, "wsrm/o1", r#""k":"1""#, "remove"))
+                deny_then_allow(
+                    c,
+                    &a,
+                    "wsrm/o1:act",
+                    "rm k",
+                    "wsrm-elsewhere",
+                    "wsrm/o1",
+                    || has(c, &a, "wsrm/o1", r#""k":"1""#, "remove"),
+                    || lacks(c, &a, "wsrm/o1", r#""k":"1""#, "remove"),
+                )
             });
         }
         if gate_js(r, has_js, "OPT/WSCOPE-REMOVEAT") {
             r.run("OPT/WSCOPE-REMOVEAT", opt, |c| {
                 deploy_js(c, &b, "wsrmat:act", "action", JS_PROBE, "")?;
                 seed(c, &a, "wsrmat/t", r#"{"k":"1","other":"2"}"#)?;
-                deny_then_allow(c, &a, "wsrmat:act", "rmat wsrmat/t k", "wsrmat-elsewhere", "wsrmat/t",
-                    || has(c, &a, "wsrmat/t", r#""k":"1""#, "remove-at"), || lacks(c, &a, "wsrmat/t", r#""k":"1""#, "remove-at"))
+                deny_then_allow(
+                    c,
+                    &a,
+                    "wsrmat:act",
+                    "rmat wsrmat/t k",
+                    "wsrmat-elsewhere",
+                    "wsrmat/t",
+                    || has(c, &a, "wsrmat/t", r#""k":"1""#, "remove-at"),
+                    || lacks(c, &a, "wsrmat/t", r#""k":"1""#, "remove-at"),
+                )
             });
         }
     }
@@ -328,10 +419,22 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
             let blob = |what: &'static str, want: bool| -> Result<(), String> {
                 let g = read(c, &a, "wssetbytes/o1")?;
                 let is_blob = g.status == 200 && g.body.contains("hello-bytes");
-                if is_blob == want { Ok(()) } else { Err(format!("{what}: GET wssetbytes/o1 answered {} {}", g.status, truncate(&g.body))) }
+                if is_blob == want {
+                    Ok(())
+                } else {
+                    Err(format!("{what}: GET wssetbytes/o1 answered {} {}", g.status, truncate(&g.body)))
+                }
             };
-            deny_then_allow(c, &a, "wssetbytes/o1:act", "set text/plain hello-bytes", "wssetbytes-elsewhere", "wssetbytes/o1",
-                || blob("set-bytes refused", false), || blob("set-bytes permitted", true))
+            deny_then_allow(
+                c,
+                &a,
+                "wssetbytes/o1:act",
+                "set text/plain hello-bytes",
+                "wssetbytes-elsewhere",
+                "wssetbytes/o1",
+                || blob("set-bytes refused", false),
+                || blob("set-bytes permitted", true),
+            )
         });
     }
     if gate(r, "OPT/WSCOPE-SETBYTESAT", "object-binary-write") && gate(r, "OPT/WSCOPE-SETBYTESAT", "object-binary") {
@@ -342,10 +445,22 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
             let blob = |what: &'static str, want: bool| -> Result<(), String> {
                 let g = read(c, &a, "wssetbytesat/t")?;
                 let is_blob = g.status == 200 && g.body.contains("hello-bytes");
-                if is_blob == want { Ok(()) } else { Err(format!("{what}: GET wssetbytesat/t answered {} {}", g.status, truncate(&g.body))) }
+                if is_blob == want {
+                    Ok(())
+                } else {
+                    Err(format!("{what}: GET wssetbytesat/t answered {} {}", g.status, truncate(&g.body)))
+                }
             };
-            deny_then_allow(c, &a, "wssetbytesat:act", "setat wssetbytesat/t text/plain hello-bytes", "wssetbytesat-elsewhere", "wssetbytesat/t",
-                || blob("set-bytes-at refused", false), || blob("set-bytes-at permitted", true))
+            deny_then_allow(
+                c,
+                &a,
+                "wssetbytesat:act",
+                "setat wssetbytesat/t text/plain hello-bytes",
+                "wssetbytesat-elsewhere",
+                "wssetbytesat/t",
+                || blob("set-bytes-at refused", false),
+                || blob("set-bytes-at permitted", true),
+            )
         });
     }
     if !set_subject {
@@ -356,16 +471,32 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
             r.run("OPT/WSCOPE-SETSUBJECT", opt, |c| {
                 deploy_js(c, &b, "wssubj/%7Bid%7D:act", "action", JS_PROBE, "")?;
                 seed(c, &a, "wssubj/o1", r#"{"seed":"1"}"#)?;
-                deny_then_allow(c, &a, "wssubj/o1:act", "subj who", "wssubj-elsewhere", "wssubj/o1",
-                    || lacks(c, &a, "wssubj/o1", r#""who""#, "set-subject"), || has(c, &a, "wssubj/o1", r#""who""#, "set-subject"))
+                deny_then_allow(
+                    c,
+                    &a,
+                    "wssubj/o1:act",
+                    "subj who",
+                    "wssubj-elsewhere",
+                    "wssubj/o1",
+                    || lacks(c, &a, "wssubj/o1", r#""who""#, "set-subject"),
+                    || has(c, &a, "wssubj/o1", r#""who""#, "set-subject"),
+                )
             });
         }
         if gate_js(r, has_js, "OPT/WSCOPE-SETSUBJECTAT") {
             r.run("OPT/WSCOPE-SETSUBJECTAT", opt, |c| {
                 deploy_js(c, &b, "wssubjat:act", "action", JS_PROBE, "")?;
                 seed(c, &a, "wssubjat/t", r#"{"seed":"1"}"#)?;
-                deny_then_allow(c, &a, "wssubjat:act", "subjat wssubjat/t who", "wssubjat-elsewhere", "wssubjat/t",
-                    || lacks(c, &a, "wssubjat/t", r#""who""#, "set-subject-at"), || has(c, &a, "wssubjat/t", r#""who""#, "set-subject-at"))
+                deny_then_allow(
+                    c,
+                    &a,
+                    "wssubjat:act",
+                    "subjat wssubjat/t who",
+                    "wssubjat-elsewhere",
+                    "wssubjat/t",
+                    || lacks(c, &a, "wssubjat/t", r#""who""#, "set-subject-at"),
+                    || has(c, &a, "wssubjat/t", r#""who""#, "set-subject-at"),
+                )
             });
         }
     }
@@ -374,8 +505,16 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
         let probe = fixture("RESTACT_FIX_OBJPROBE")?;
         deploy_wasm(c, &b, "wscreate:act", "action", &probe, "")?;
         wipe(c, &a, "wscreate/fresh")?;
-        deny_then_allow(c, &a, "wscreate:act", "setat wscreate/fresh k v1", "wscreate-elsewhere", "wscreate/fresh",
-            || absent_obj(c, &a, "wscreate/fresh", "creation"), || has(c, &a, "wscreate/fresh", r#""k":"v1""#, "creation"))
+        deny_then_allow(
+            c,
+            &a,
+            "wscreate:act",
+            "setat wscreate/fresh k v1",
+            "wscreate-elsewhere",
+            "wscreate/fresh",
+            || absent_obj(c, &a, "wscreate/fresh", "creation"),
+            || has(c, &a, "wscreate/fresh", r#""k":"v1""#, "creation"),
+        )
     });
     // A shared-scoped property lives on the definition, so its target is the object that declares it.
     // It declares the property through `props`, so it needs data properties and a server that exposes `props`.
@@ -384,7 +523,8 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
             let probe = fixture("RESTACT_FIX_OBJPROBE")?;
             deploy_wasm(c, &b, "wssh/%7Bid%7D:act", "action", &probe, "")?;
             props_owned(c, &b, "wssh/%7Bid%7D:act")?;
-            let decl = r#"{"dataProperties":[{"name":"g","scope":"shared","acl":{"read":["public"],"write":["public"]}}]}"#;
+            let decl =
+                r#"{"dataProperties":[{"name":"g","scope":"shared","acl":{"read":["public"],"write":["public"]}}]}"#;
             let h = [("authorization", b.as_str()), ("content-type", "application/json")];
             status(&c.send("PUT", "/v1/wssh/%7Bid%7D:act/props", &h, Some(decl.as_bytes()))?, 204)?;
             seed(c, &a, "wssh/1", r#"{"seed":"1"}"#)?;
@@ -404,7 +544,11 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
             let r2 = act(c, &a, "wssh/1:act", "set g sharedval", Some(&list(&["wssh"])))?;
             ok2xx(&r2, "a shared-scoped set inside a scope that holds the declaring object")?;
             let v = shared()?;
-            if v.contains("sharedval") { Ok(()) } else { Err(format!("the permitted shared-scoped set did not land: {v}")) }
+            if v.contains("sharedval") {
+                Ok(())
+            } else {
+                Err(format!("the permitted shared-scoped set did not land: {v}"))
+            }
         });
     }
     // A publish is a write whose target is the topic; a refused one is neither retained nor delivered.
@@ -415,12 +559,34 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
         deploy_wasm(c, &b, "wspub:act", "action", &probe, "")?;
         seed(c, &a, "wspub/t", r#"{"seed":"1"}"#)?;
         let answers: RefCell<Vec<Result<Resp, String>>> = RefCell::new(Vec::new());
-        let frames = c.sse_frames("/v1/wspub/t", &[("authorization", a.as_str())], Duration::from_secs(20), || {
-            answers.borrow_mut().push(act(c, &a, "wspub:act", "publish wspub/t wsdenied {}", Some(&list(&["wspub-elsewhere"]))));
-            answers.borrow_mut().push(act(c, &a, "wspub:act", "publish wspub/t wsallowed {}", Some(&list(&["wspub/t"]))));
-        }, |fs| fs.iter().any(|f| f.event == "wsallowed"))?;
+        let frames = c.sse_frames(
+            "/v1/wspub/t",
+            &[("authorization", a.as_str())],
+            Duration::from_secs(20),
+            || {
+                answers.borrow_mut().push(act(
+                    c,
+                    &a,
+                    "wspub:act",
+                    "publish wspub/t wsdenied {}",
+                    Some(&list(&["wspub-elsewhere"])),
+                ));
+                answers.borrow_mut().push(act(
+                    c,
+                    &a,
+                    "wspub:act",
+                    "publish wspub/t wsallowed {}",
+                    Some(&list(&["wspub/t"])),
+                ));
+            },
+            |fs| fs.iter().any(|f| f.event == "wsallowed"),
+        )?;
         let answers = answers.into_inner();
-        let denied = answers.first().ok_or("the intercept did not fire: no publish was attempted")?.as_ref().map_err(|e| e.clone())?;
+        let denied = answers
+            .first()
+            .ok_or("the intercept did not fire: no publish was attempted")?
+            .as_ref()
+            .map_err(|e| e.clone())?;
         refused(denied, "a publish outside the scope")?;
         let allowed = answers.get(1).ok_or("the allowed publish was not attempted")?.as_ref().map_err(|e| e.clone())?;
         ok2xx(allowed, "a publish inside the scope")?;
@@ -441,7 +607,8 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
         refused(&r1, "a PUT that would create, outside the scope")?;
         absent_obj(c, &a, "wsput/fresh", "the refused PUT")?;
         seed(c, &a, "wsput/held", r#"{"k":"orig"}"#)?;
-        let r2 = call(c, &a, "PUT", "/v1/wsput/held", Some(&list(&["wsput-elsewhere"])), json, Some(br#"{"k":"new"}"#))?;
+        let r2 =
+            call(c, &a, "PUT", "/v1/wsput/held", Some(&list(&["wsput-elsewhere"])), json, Some(br#"{"k":"new"}"#))?;
         refused(&r2, "a PUT that would replace, outside the scope")?;
         has(c, &a, "wsput/held", r#""k":"orig""#, "the object the refused PUT named")?;
         let r3 = call(c, &a, "PUT", "/v1/wsput/held", Some(&list(&["wsput"])), json, Some(br#"{"k":"new"}"#))?;
@@ -454,26 +621,35 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
     } else if !accessor_dispatch {
         r.absent("OPT/WSCOPE-PATCH", "bare-path-accessor-dispatch");
     } else if gate_js(r, has_js, "OPT/WSCOPE-PATCH") {
-    r.run("OPT/WSCOPE-PATCH", opt, |c| {
-        // Seeded before the accessor exists: with dispatch on, a PUT after the deploy would run it and write k itself.
-        // A rerun drops the accessor an earlier run left (404 when there is none).
-        call(c, &a, "DELETE", "/v1/wspatch/%7Bid%7D:update/code", None, None, None)?;
-        seed(c, &a, "wspatch/o1", r#"{"seed":"1"}"#)?;
-        seed(c, &a, "wspatch/ctl", r#"{"seed":"1"}"#)?;
-        deploy_js(c, &a, "wspatch/%7Bid%7D:update", "action", r#"function invoke(i){ obj.set("k", "v1"); return "ok"; }"#, "")?;
-        let tx = Some("text/plain");
-        let control = call(c, &a, "PATCH", "/v1/wspatch/ctl", None, tx, Some(b"x"))?;
-        if control.status == 405 {
-            return Err(format!("{UNAVAILABLE}the server answers 405 to a PATCH on an object with an :update accessor deployed"));
-        }
-        ok2xx(&control, "the control PATCH with no scope")?;
-        let r1 = call(c, &a, "PATCH", "/v1/wspatch/o1", Some(&list(&["wspatch-elsewhere"])), tx, Some(b"x"))?;
-        refused(&r1, "a PATCH outside the scope")?;
-        lacks(c, &a, "wspatch/o1", r#""k":"v1""#, "the refused PATCH")?;
-        let r2 = call(c, &a, "PATCH", "/v1/wspatch/o1", Some(&list(&["wspatch/o1"])), tx, Some(b"x"))?;
-        ok2xx(&r2, "a PATCH inside the scope")?;
-        has(c, &a, "wspatch/o1", r#""k":"v1""#, "the permitted PATCH")
-    });
+        r.run("OPT/WSCOPE-PATCH", opt, |c| {
+            // Seeded before the accessor exists: with dispatch on, a PUT after the deploy would run it and write k itself.
+            // A rerun drops the accessor an earlier run left (404 when there is none).
+            call(c, &a, "DELETE", "/v1/wspatch/%7Bid%7D:update/code", None, None, None)?;
+            seed(c, &a, "wspatch/o1", r#"{"seed":"1"}"#)?;
+            seed(c, &a, "wspatch/ctl", r#"{"seed":"1"}"#)?;
+            deploy_js(
+                c,
+                &a,
+                "wspatch/%7Bid%7D:update",
+                "action",
+                r#"function invoke(i){ obj.set("k", "v1"); return "ok"; }"#,
+                "",
+            )?;
+            let tx = Some("text/plain");
+            let control = call(c, &a, "PATCH", "/v1/wspatch/ctl", None, tx, Some(b"x"))?;
+            if control.status == 405 {
+                return Err(format!(
+                    "{UNAVAILABLE}the server answers 405 to a PATCH on an object with an :update accessor deployed"
+                ));
+            }
+            ok2xx(&control, "the control PATCH with no scope")?;
+            let r1 = call(c, &a, "PATCH", "/v1/wspatch/o1", Some(&list(&["wspatch-elsewhere"])), tx, Some(b"x"))?;
+            refused(&r1, "a PATCH outside the scope")?;
+            lacks(c, &a, "wspatch/o1", r#""k":"v1""#, "the refused PATCH")?;
+            let r2 = call(c, &a, "PATCH", "/v1/wspatch/o1", Some(&list(&["wspatch/o1"])), tx, Some(b"x"))?;
+            ok2xx(&r2, "a PATCH inside the scope")?;
+            has(c, &a, "wspatch/o1", r#""k":"v1""#, "the permitted PATCH")
+        });
     }
     r.run("OPT/WSCOPE-DELETE", opt, |c| {
         seed(c, &a, "wsdel/o1", r#"{"k":"1"}"#)?;
@@ -494,7 +670,8 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
         if !r.header_values(FIELD).is_empty() {
             return Err(format!("{what}: the 400 carries {FIELD}"));
         }
-        let p = call(c, &a, "PUT", &format!("/v1/{target}"), Some(value), Some("application/json"), Some(br#"{"k":"v"}"#))?;
+        let p =
+            call(c, &a, "PUT", &format!("/v1/{target}"), Some(value), Some("application/json"), Some(br#"{"k":"v"}"#))?;
         vnd_problem(&p, 400, "invalid-input").map_err(|e| format!("{what} ({value:?}) on an object PUT: {e}"))?;
         absent_obj(c, &a, target, &format!("{what} ({value:?})"))
     };
@@ -505,7 +682,18 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
     r.run("OPT/WSCOPE-400-SYNTAX", opt, |c| {
         deploy400(c)?;
         for v in [
-            r#""a" "b""#, "ws400", r#"none, "a""#, r#""a", none"#, r#""a";x=1"#, "none;x=1", r#"("a" "b")"#, r#""a","#, r#""unterminated"#, "none none", "1", "?1",
+            r#""a" "b""#,
+            "ws400",
+            r#"none, "a""#,
+            r#""a", none"#,
+            r#""a";x=1"#,
+            "none;x=1",
+            r#"("a" "b")"#,
+            r#""a","#,
+            r#""unterminated"#,
+            "none none",
+            "1",
+            "?1",
         ] {
             bad_value(c, "ws400/syntax", "a malformed list", v)?;
         }
@@ -529,7 +717,17 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
     });
     r.run("OPT/WSCOPE-400-ADDRESSABLE", opt, |c| {
         deploy400(c)?;
-        for v in ["/ws400/adr", "ws400/adr:act", "ws400/{id}", "ws400/*", "ws400/../x", "ws400/./x", "", "ws400//adr", ":act"] {
+        for v in [
+            "/ws400/adr",
+            "ws400/adr:act",
+            "ws400/{id}",
+            "ws400/*",
+            "ws400/../x",
+            "ws400/./x",
+            "",
+            "ws400//adr",
+            ":act",
+        ] {
             bad_value(c, "ws400/adr", "a member a client cannot address", &format!("\"{v}\""))?;
         }
         Ok(())
@@ -562,12 +760,17 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
         let r1 = act(c, &a, "wsnone:act", "setat wsnone/own k changed", Some("none"))?;
         refused(&r1, "a write to the caller's own object under none")?;
         has(c, &a, "wsnone/own", r#""k":"orig""#, "the caller's own object")?;
-        let r2 = call(c, &a, "PUT", "/v1/wsnone/own", Some("none"), Some("application/json"), Some(br#"{"k":"changed"}"#))?;
+        let r2 =
+            call(c, &a, "PUT", "/v1/wsnone/own", Some("none"), Some("application/json"), Some(br#"{"k":"changed"}"#))?;
         refused(&r2, "the request's own PUT under none")?;
         let r3 = act(c, &a, "wsnone:act", "getat wsnone/own k", Some("none"))?;
         ok2xx(&r3, "a read under none")?;
         let echo = r3.header_values(FIELD).join(", ");
-        if echo.trim() == "none" { Ok(()) } else { Err(format!("a scope of none was echoed as {echo:?}")) }
+        if echo.trim() == "none" {
+            Ok(())
+        } else {
+            Err(format!("a scope of none was echoed as {echo:?}"))
+        }
     });
     // A function writes nothing: it accepts the field, changes nothing and echoes it.
     r.run("OPT/WSCOPE-FUNCTION", opt, |c| {
@@ -579,7 +782,11 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
         status(&r, 200)?;
         contains(&r.body, "false")?;
         let echo = r.header_values(FIELD).join(", ");
-        if echo.replace(' ', "") == scope.replace(' ', "") { Ok(()) } else { Err(format!("a function's response echoed {echo:?}, wanted {scope}")) }
+        if echo.replace(' ', "") == scope.replace(' ', "") {
+            Ok(())
+        } else {
+            Err(format!("a function's response echoed {echo:?}, wanted {scope}"))
+        }
     });
 
     // A composed frame has the caller's authority, so it is bound too.
@@ -591,8 +798,16 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
             deploy_wasm(c, &b, "wscomp:leaf", "action", &probe, "")?;
             deploy_js(c, &b, "wscomp:go", "action", JS_COMPOSER, "&calls=wscomp:leaf")?;
             seed(c, &a, "wscomp/t", r#"{"seed":"1"}"#)?;
-            deny_then_allow(c, &a, "wscomp:go", "wscomp:leaf setat wscomp/t k v1", "wscomp-elsewhere", "wscomp/t",
-                || lacks(c, &a, "wscomp/t", r#""k":"v1""#, "a composed set-at"), || has(c, &a, "wscomp/t", r#""k":"v1""#, "a composed set-at"))
+            deny_then_allow(
+                c,
+                &a,
+                "wscomp:go",
+                "wscomp:leaf setat wscomp/t k v1",
+                "wscomp-elsewhere",
+                "wscomp/t",
+                || lacks(c, &a, "wscomp/t", r#""k":"v1""#, "a composed set-at"),
+                || has(c, &a, "wscomp/t", r#""k":"v1""#, "a composed set-at"),
+            )
         });
     }
 
@@ -602,9 +817,16 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
             let probe = fixture("RESTACT_FIX_OBJPROBE")?;
             deploy_wasm(c, &a, "wsraown:act", "action", &probe, "&runs_as=owner")?;
             seed(c, &a, "wsra/mine", r#"{"seed":"1"}"#)?;
-            deny_then_allow(c, &a, "wsraown:act", "setat wsra/mine k v1", "wsra-elsewhere", "wsra/mine",
+            deny_then_allow(
+                c,
+                &a,
+                "wsraown:act",
+                "setat wsra/mine k v1",
+                "wsra-elsewhere",
+                "wsra/mine",
                 || lacks(c, &a, "wsra/mine", r#""k":"v1""#, "an owner frame whose owner is the caller"),
-                || has(c, &a, "wsra/mine", r#""k":"v1""#, "an owner frame whose owner is the caller"))
+                || has(c, &a, "wsra/mine", r#""k":"v1""#, "an owner frame whose owner is the caller"),
+            )
         });
         r.run("OPT/WSCOPE-RUNS-AS-OTHER", opt, |c| {
             let probe = fixture("RESTACT_FIX_OBJPROBE")?;
@@ -630,7 +852,8 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
                 let control = act(c, &a, "wsrago:go", "wsrabc:leaf setat wsrabc/theirs ctl 1", None)?;
                 ok2xx(&control, "the control composed call with no scope")?;
                 has(c, &b, "wsrabc/theirs", r#""ctl":"1""#, "the control write")?;
-                let r1 = act(c, &a, "wsrago:go", "wsrabc:leaf setat wsrabc/theirs k1 v", Some(&list(&["wsrabc/theirs"])))?;
+                let r1 =
+                    act(c, &a, "wsrago:go", "wsrabc:leaf setat wsrabc/theirs k1 v", Some(&list(&["wsrabc/theirs"])))?;
                 refused(&r1, "composing another owner's runs_as=owner verb")?;
                 lacks(c, &b, "wsrabc/theirs", r#""k1""#, "the refused entry")
             });
@@ -650,11 +873,18 @@ pub fn checks(r: &mut Runner, alice: Option<String>, bob: Option<String>, has_js
         let norm = |s: &str| s.replace(' ', "");
         let echoed = |r: &Resp, what: &str| -> Result<(), String> {
             let got = r.header_values(FIELD).join(",");
-            if norm(&got) == norm(&scope) { Ok(()) } else { Err(format!("{what} (status {}) carries {FIELD}: {got:?}, wanted {scope}", r.status)) }
+            if norm(&got) == norm(&scope) {
+                Ok(())
+            } else {
+                Err(format!("{what} (status {}) carries {FIELD}: {got:?}, wanted {scope}", r.status))
+            }
         };
         echoed(&act(c, &a, "wsecho:act", "getat wsecho/own k", Some(&scope))?, "a verb answer")?;
         echoed(&call(c, &a, "GET", "/v1/wsecho/own", Some(&scope), None, None)?, "an object GET")?;
-        echoed(&call(c, &a, "PUT", "/v1/wsecho/own", Some(&scope), Some("application/json"), Some(br#"{"k":"2"}"#))?, "an object PUT")?;
+        echoed(
+            &call(c, &a, "PUT", "/v1/wsecho/own", Some(&scope), Some("application/json"), Some(br#"{"k":"2"}"#))?,
+            "an object PUT",
+        )?;
         echoed(&call(c, &a, "GET", "/v1/wsecho/never", Some(&scope), None, None)?, "a 404")?;
         let refusal = act(c, &a, "wsecho:act", "setat wsecho/else k v", Some(&scope))?;
         refused(&refusal, "a write outside the scope")?;

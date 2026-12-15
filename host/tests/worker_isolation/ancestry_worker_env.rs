@@ -2,7 +2,6 @@
 //! (restact#292). A worker started without `RESTACT_ANCESTRY_GUARD` is a broken spawn: it
 //! refuses to start with one stderr line and writes nothing to stdout.
 
-
 use std::io::Write;
 use std::process::{Command, Stdio};
 
@@ -18,7 +17,8 @@ const WASI_CAP_ENV: [(&str, &str); 6] = [
 ];
 
 fn worker(guard: Option<&str>) -> std::process::Output {
-    let dir = std::env::temp_dir().join(format!("restact-anc-worker-{}-{}", std::process::id(), guard.unwrap_or("none")));
+    let dir =
+        std::env::temp_dir().join(format!("restact-anc-worker-{}-{}", std::process::id(), guard.unwrap_or("none")));
     std::fs::create_dir_all(&dir).expect("data dir");
     let mut c = Command::new(env!("CARGO_BIN_EXE_restactd"));
     c.env("RESTACT_WORKER", "1")
@@ -31,7 +31,8 @@ fn worker(guard: Option<&str>) -> std::process::Output {
     if let Some(g) = guard {
         c.env("RESTACT_ANCESTRY_GUARD", g);
     }
-    let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn worker");
+    let mut child =
+        c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn worker");
     // A worker that refuses at start exits before it reads its request, so a broken pipe is not a failure; the
     // exit status and stderr below decide the cell.
     if let Err(e) = child.stdin.take().expect("stdin").write_all(b"not a request") {
@@ -60,8 +61,5 @@ fn a_worker_handed_the_value_gets_past_the_check() {
 
 #[test]
 fn ancestry_worker_env_batch_01() {
-    batch!(
-        a_worker_without_the_guard_value_refuses_to_start,
-        a_worker_handed_the_value_gets_past_the_check,
-    );
+    batch!(a_worker_without_the_guard_value_refuses_to_start, a_worker_handed_the_value_gets_past_the_check,);
 }

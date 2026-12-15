@@ -65,10 +65,7 @@ fn make_token_file() -> (tempfile::TempDir, String) {
 /// mistaken for, or paper over the absence of, the OpenBao plaintext
 /// warning under test.
 fn warning_lines(stderr: &str) -> Vec<&str> {
-    stderr
-        .lines()
-        .filter(|l| l.starts_with("warning:") && l.contains("RESTACT_SECRETS_URL"))
-        .collect()
+    stderr.lines().filter(|l| l.starts_with("warning:") && l.contains("RESTACT_SECRETS_URL")).collect()
 }
 
 /// Positive case: a REAL, reachable OpenBao stub, dialed over plain `http://`
@@ -132,18 +129,14 @@ fn sec_url_smuggled_fragment_authority_is_refused_because_a_fragment_is_refused_
         ],
         BOUNDED_WAIT,
     );
-    assert!(
-        status.is_some_and(|s| !s.success()),
-        "a fragment must refuse boot outright (I-1); stderr:\n{stderr}"
-    );
+    assert!(status.is_some_and(|s| !s.success()), "a fragment must refuse boot outright (I-1); stderr:\n{stderr}");
     assert!(
         warning_lines(&stderr).is_empty(),
         "I-1's refusal must fire before A1's loopback warning check ever runs; stderr:\n{stderr}"
     );
     let fatals = fatal_lines(&stderr);
     assert!(
-        fatals.iter().any(|l| l.contains("RESTACT_SECRETS_URL")
-            && l.contains("query string or fragment")),
+        fatals.iter().any(|l| l.contains("RESTACT_SECRETS_URL") && l.contains("query string or fragment")),
         "no fatal: line names the query/fragment refusal; fatal lines were {fatals:?}; full \
          stderr:\n{stderr}"
     );
@@ -239,10 +232,7 @@ fn sec_url_plaintext_http_loopback_ipv4_is_silent() {
         ],
         BOUNDED_WAIT,
     );
-    assert!(
-        warning_lines(&stderr).is_empty(),
-        "a loopback http OpenBao URL must never warn; stderr:\n{stderr}"
-    );
+    assert!(warning_lines(&stderr).is_empty(), "a loopback http OpenBao URL must never warn; stderr:\n{stderr}");
     // Presence control (hardening fix round 1, m-6, 2026-09-28): prove the
     // OpenBao path actually ran PAST A1's decision point (not merely that
     // some unrelated early exit happened to leave no warning either).
@@ -266,10 +256,7 @@ fn sec_url_plaintext_http_localhost_literal_is_silent() {
         ],
         BOUNDED_WAIT,
     );
-    assert!(
-        warning_lines(&stderr).is_empty(),
-        "http://localhost must never warn; stderr:\n{stderr}"
-    );
+    assert!(warning_lines(&stderr).is_empty(), "http://localhost must never warn; stderr:\n{stderr}");
     // Presence control (m-6): same rationale as the ipv4 sibling above.
     assert!(
         fatal_lines(&stderr).iter().any(|l| l.contains("OpenBao backend failed its boot check")),
@@ -290,10 +277,7 @@ fn sec_url_plaintext_http_loopback_ipv6_is_silent() {
         ],
         BOUNDED_WAIT,
     );
-    assert!(
-        warning_lines(&stderr).is_empty(),
-        "http://[::1] must never warn; stderr:\n{stderr}"
-    );
+    assert!(warning_lines(&stderr).is_empty(), "http://[::1] must never warn; stderr:\n{stderr}");
     // Presence control (m-6): same rationale as the ipv4 sibling above.
     assert!(
         fatal_lines(&stderr).iter().any(|l| l.contains("OpenBao backend failed its boot check")),
@@ -316,10 +300,7 @@ fn sec_url_https_to_nonloopback_host_is_silent() {
         ],
         BOUNDED_WAIT,
     );
-    assert!(
-        warning_lines(&stderr).is_empty(),
-        "https:// must never warn, regardless of host; stderr:\n{stderr}"
-    );
+    assert!(warning_lines(&stderr).is_empty(), "https:// must never warn, regardless of host; stderr:\n{stderr}");
     // Presence control (m-6): same rationale as the ipv4 sibling above.
     assert!(
         fatal_lines(&stderr).iter().any(|l| l.contains("OpenBao backend failed its boot check")),
@@ -357,10 +338,7 @@ fn sec_url_query_and_mount_never_leak_when_a_query_string_is_present() {
     let (_dir, token_file) = make_token_file();
     let (stderr, status) = spawn_expect_exit(
         &[
-            (
-                "RESTACT_SECRETS_URL",
-                &format!("http://{ip}:{port}/OPENBAOMOUNTSENTINEL?tok=OPENBAOQSENTINEL"),
-            ),
+            ("RESTACT_SECRETS_URL", &format!("http://{ip}:{port}/OPENBAOMOUNTSENTINEL?tok=OPENBAOQSENTINEL")),
             ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
             ("RESTACT_SECRETS_TOKEN_FILE", &token_file),
         ],
@@ -380,10 +358,7 @@ fn sec_url_query_and_mount_never_leak_when_a_query_string_is_present() {
         fatals.iter().any(|l| l.contains("RESTACT_SECRETS_URL")),
         "no fatal: line names RESTACT_SECRETS_URL; fatal lines were {fatals:?}; full stderr:\n{stderr}"
     );
-    assert!(
-        !stderr.contains("OPENBAOQSENTINEL"),
-        "the query string must never echo anywhere in stderr: {stderr:?}"
-    );
+    assert!(!stderr.contains("OPENBAOQSENTINEL"), "the query string must never echo anywhere in stderr: {stderr:?}");
     assert!(
         !stderr.contains("OPENBAOMOUNTSENTINEL"),
         "the KV v2 mount path must never echo anywhere in stderr: {stderr:?}"
@@ -403,10 +378,7 @@ fn sec_url_userinfo_is_refused_at_boot_never_silently_accepted() {
     let (_dir, token_file) = make_token_file();
     let (stderr, status) = spawn_expect_exit(
         &[
-            (
-                "RESTACT_SECRETS_URL",
-                &format!("http://HARDENUSER:HARDENPASS@127.0.0.1:{port}/secret"),
-            ),
+            ("RESTACT_SECRETS_URL", &format!("http://HARDENUSER:HARDENPASS@127.0.0.1:{port}/secret")),
             ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
             ("RESTACT_SECRETS_TOKEN_FILE", &token_file),
         ],
@@ -449,10 +421,7 @@ fn sec_url_unknown_scheme_fatal_never_leaks_a_query_token() {
         fatal_lines(&stderr).iter().any(|l| l.contains("RESTACT_SECRETS_URL")),
         "no fatal: line names RESTACT_SECRETS_URL; full stderr:\n{stderr}"
     );
-    assert!(
-        !stderr.contains("OPENBAOQSENTINEL"),
-        "the query token must never reach stderr; full stderr:\n{stderr}"
-    );
+    assert!(!stderr.contains("OPENBAOQSENTINEL"), "the query token must never reach stderr; full stderr:\n{stderr}");
 }
 
 /// `parse_openbao_url`'s "must include a host and mount path" fatal
@@ -473,10 +442,7 @@ fn sec_url_missing_mount_fatal_never_leaks_a_query_token() {
         fatal_lines(&stderr).iter().any(|l| l.contains("RESTACT_SECRETS_URL")),
         "no fatal: line names RESTACT_SECRETS_URL; full stderr:\n{stderr}"
     );
-    assert!(
-        !stderr.contains("OPENBAOQSENTINEL"),
-        "the query token must never reach stderr; full stderr:\n{stderr}"
-    );
+    assert!(!stderr.contains("OPENBAOQSENTINEL"), "the query token must never reach stderr; full stderr:\n{stderr}");
 }
 
 #[test]

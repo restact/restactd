@@ -3,8 +3,8 @@
 //! database is shared and the tests run in parallel, so every cell derives its bytes and paths from a
 //! unique tag; the one cell that resets the store runs in a scratch database of its own.
 
-use crate::tests::blob_gc_tests::sc;
 use crate::store::{Attrs, Store};
+use crate::tests::blob_gc_tests::sc;
 use sqlx::{Executor, Row};
 use std::sync::Arc;
 
@@ -24,10 +24,7 @@ fn tag(kind: &str) -> String {
     format!(
         "{kind}{}x{}",
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
     )
 }
 
@@ -99,7 +96,8 @@ async fn pg_u14_wipe_all_clears_reference_counts_and_pins() {
     let Some(base) = url("pg_u14_wipe_all_clears_reference_counts_and_pins") else { return };
     let _scope = scope(3);
     let mut admin = raw(&base).await;
-    let db = crate::pg::test_support::create_scratch_database(&mut admin, "u14_").await.expect("create scratch database");
+    let db =
+        crate::pg::test_support::create_scratch_database(&mut admin, "u14_").await.expect("create scratch database");
     let scratch = url_with_db(&base, &db);
     let outcome = async {
         let t = tag("u14");
@@ -155,8 +153,7 @@ async fn pg_u15_migration_backfills_refs_and_code_from_existing_rows() {
         files.iter().filter(|(n, _)| *n < 14).map(|(_, p)| std::fs::read_to_string(p).unwrap()).collect();
 
     let t = tag("u15");
-    let (h1, h2, h3, h4) =
-        (sc::blob(&t, "h1"), sc::blob(&t, "h2"), sc::blob(&t, "h3"), sc::blob(&t, "h4"));
+    let (h1, h2, h3, h4) = (sc::blob(&t, "h1"), sc::blob(&t, "h2"), sc::blob(&t, "h3"), sc::blob(&t, "h4"));
     let schema = format!("u15_{}", t.to_lowercase());
     let mut conn = raw(&url).await;
     conn.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}; SET search_path TO {schema};"))))
@@ -192,8 +189,7 @@ async fn pg_u15_migration_backfills_refs_and_code_from_existing_rows() {
             .fetch_all(&mut conn)
             .await
             .map_err(|e| format!("reading blob_refs: {e}"))?;
-        let got: Vec<(String, i64, bool)> =
-            rows.iter().map(|r| (r.get(0), r.get(1), r.get(2))).collect();
+        let got: Vec<(String, i64, bool)> = rows.iter().map(|r| (r.get(0), r.get(1), r.get(2))).collect();
         Ok::<_, String>(got)
     }
     .await;
@@ -223,12 +219,14 @@ async fn pg_u16_trigger_moves_references_for_raw_sql_writers() {
     assert!(stored(&mut conn, &h1.sha).await, "setup: H1 is stored");
 
     // An old node moves p from H1 to H2 with plain SQL.
-    sqlx::query("UPDATE object_attrs SET attrs = jsonb_set(attrs, '{$blob}', to_jsonb($2::text)) WHERE object_path = $1")
-        .bind(&p)
-        .bind(&h2.sha)
-        .execute(&mut conn)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE object_attrs SET attrs = jsonb_set(attrs, '{$blob}', to_jsonb($2::text)) WHERE object_path = $1",
+    )
+    .bind(&p)
+    .bind(&h2.sha)
+    .execute(&mut conn)
+    .await
+    .unwrap();
     assert!(!stored(&mut conn, &h1.sha).await, "the trigger reclaimed H1 when its last reference moved");
     let refs: i64 = sqlx::query_scalar("SELECT refs FROM blob_refs WHERE sha256 = $1")
         .bind(&h2.sha)
@@ -238,12 +236,13 @@ async fn pg_u16_trigger_moves_references_for_raw_sql_writers() {
     assert_eq!(refs, 2, "p and q now name H2");
 
     // A row naming bytes that are not stored is refused by the database.
-    let e = sqlx::query("INSERT INTO object_attrs (object_path, attrs) VALUES ($1, jsonb_build_object('$blob', $2::text))")
-        .bind(&r)
-        .bind(&absent.sha)
-        .execute(&mut conn)
-        .await
-        .expect_err("a raw insert naming an absent blob must raise");
+    let e =
+        sqlx::query("INSERT INTO object_attrs (object_path, attrs) VALUES ($1, jsonb_build_object('$blob', $2::text))")
+            .bind(&r)
+            .bind(&absent.sha)
+            .execute(&mut conn)
+            .await
+            .expect_err("a raw insert naming an absent blob must raise");
     let code = e.as_database_error().and_then(|d| d.code().map(|c| c.to_string()));
     assert_eq!(code.as_deref(), Some("RB722"), "the trigger's error code: {e}");
 
@@ -348,8 +347,7 @@ async fn pg_r5_batches_swapping_two_blobs_in_opposite_order_never_deadlock() {
 /// rounds. The lock order (rows, owner counts, blob refs) means neither is ever a deadlock victim.
 #[tokio::test(flavor = "multi_thread")]
 async fn pg_d1_delete_against_a_batch_write_on_one_owner_and_one_blob_never_deadlocks() {
-    let Some(url) = url("pg_d1_delete_against_a_batch_write_on_one_owner_and_one_blob_never_deadlocks")
-    else {
+    let Some(url) = url("pg_d1_delete_against_a_batch_write_on_one_owner_and_one_blob_never_deadlocks") else {
         return;
     };
     let _scope = scope(2);
@@ -360,8 +358,7 @@ async fn pg_d1_delete_against_a_batch_write_on_one_owner_and_one_blob_never_dead
     let (p, q) = (sc::p(&t, "p"), sc::p(&t, "q"));
     a.put_data_blob(&h.sha, &h.bytes, &sc::pin(&t, "hold")).unwrap();
     for round in 0..500 {
-        a.put_attrs_batch(&[(p.clone(), sc::owned_row(&h, &owner)), (q.clone(), sc::owned_row(&h, &owner))])
-            .unwrap();
+        a.put_attrs_batch(&[(p.clone(), sc::owned_row(&h, &owner)), (q.clone(), sc::owned_row(&h, &owner))]).unwrap();
         let mut stamped = sc::owned_row(&h, &owner);
         stamped.insert("round".to_string(), round.into());
         let writes = if round % 2 == 0 {
@@ -426,7 +423,12 @@ fn worker_store(url: &str) -> Arc<super::store::PgStore> {
 
 /// Terminate backend `pid` from `killer`, a connection that is not it, and record that it was.
 /// The closures that call this run inside the store's runtime, so the kill runs on a thread of its own.
-fn terminate(rt: tokio::runtime::Handle, mut killer: sqlx::PgConnection, pid: i32, killed: Arc<std::sync::atomic::AtomicBool>) {
+fn terminate(
+    rt: tokio::runtime::Handle,
+    mut killer: sqlx::PgConnection,
+    pid: i32,
+    killed: Arc<std::sync::atomic::AtomicBool>,
+) {
     std::thread::spawn(move || {
         let ok: bool = rt
             .block_on(sqlx::query_scalar("SELECT pg_terminate_backend($1)").bind(pid).fetch_one(&mut killer))
@@ -478,9 +480,7 @@ async fn pg_killed_release_leaves(point: super::store::ReleaseKillPoint, kind: &
 /// rolls back with it, so the pin is still there for the parent's release to reclaim by.
 #[tokio::test(flavor = "multi_thread")]
 async fn pg_a_release_killed_after_its_pins_are_deleted_leaves_no_blob_after_the_parents_release() {
-    let Some(left) =
-        pg_killed_release_leaves(super::store::ReleaseKillPoint::AfterPinDelete, "k1pg").await
-    else {
+    let Some(left) = pg_killed_release_leaves(super::store::ReleaseKillPoint::AfterPinDelete, "k1pg").await else {
         return;
     };
     assert_eq!(left, (0, 0, 0), "rows left for the blob after the parent's release: (blobs, blob_refs, blob_pins)");
@@ -489,9 +489,7 @@ async fn pg_a_release_killed_after_its_pins_are_deleted_leaves_no_blob_after_the
 /// A kill before the pin deletion changes nothing, and the pin it leaves is the parent's to release.
 #[tokio::test(flavor = "multi_thread")]
 async fn pg_a_release_killed_before_its_pins_are_deleted_is_cleaned_up_by_the_parents_release() {
-    let Some(left) =
-        pg_killed_release_leaves(super::store::ReleaseKillPoint::BeforePinDelete, "k2pg").await
-    else {
+    let Some(left) = pg_killed_release_leaves(super::store::ReleaseKillPoint::BeforePinDelete, "k2pg").await else {
         return;
     };
     assert_eq!(left, (0, 0, 0), "rows left for the blob after the parent's release: (blobs, blob_refs, blob_pins)");
@@ -501,8 +499,7 @@ async fn pg_a_release_killed_before_its_pins_are_deleted_is_cleaned_up_by_the_pa
 /// release does the work.
 #[tokio::test(flavor = "multi_thread")]
 async fn pg_a_release_killed_after_its_reclaim_leaves_no_blob() {
-    let Some(left) = pg_killed_release_leaves(super::store::ReleaseKillPoint::AfterReclaim, "k3pg").await
-    else {
+    let Some(left) = pg_killed_release_leaves(super::store::ReleaseKillPoint::AfterReclaim, "k3pg").await else {
         return;
     };
     assert_eq!(left, (0, 0, 0), "rows left for the blob after the parent's release: (blobs, blob_refs, blob_pins)");
@@ -525,7 +522,12 @@ async fn pg_a_prune_killed_after_deleting_expired_pins_leaves_no_blob() {
     // Stamped 30 minutes old and pruned at 15: the R6 cell's cutoff (an hour) cannot reach it, and fresh
     // pins of other cells are not expired. Another cell's expiry of this pin would fail the check below.
     let (stamp, cutoff) = (crate::store::now_unix() as i64 - 1800, crate::store::now_unix() as i64 - 900);
-    sqlx::query("UPDATE blob_pins SET pinned_at = $2 WHERE sha256 = $1").bind(&b.sha).bind(stamp).execute(&mut check).await.unwrap();
+    sqlx::query("UPDATE blob_pins SET pinned_at = $2 WHERE sha256 = $1")
+        .bind(&b.sha)
+        .bind(stamp)
+        .execute(&mut check)
+        .await
+        .unwrap();
     assert_eq!(rows_for(&mut check, &b.sha).await, (1, 1, 1), "setup: stored, counted, pinned");
 
     let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut pruner).await.unwrap();

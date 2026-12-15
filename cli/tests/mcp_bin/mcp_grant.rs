@@ -183,10 +183,7 @@ fn n_of(auth: &str) -> u32 {
 }
 
 fn greets(h: &GrantHost) -> Vec<String> {
-    h.to("GET", "/v1/demo:greet")
-        .iter()
-        .map(|r| r.header("authorization").unwrap_or("-").to_string())
-        .collect()
+    h.to("GET", "/v1/demo:greet").iter().map(|r| r.header("authorization").unwrap_or("-").to_string()).collect()
 }
 
 fn no_secret(text: &str, what: &str) {
@@ -301,7 +298,9 @@ async fn concurrent_tool_calls_share_one_exchange() {
     let h = bridge_host(900).await;
     let d = setup(&h);
     let mut b = Bridge::start(&d, &[]);
-    let ids: Vec<u64> = (0..8).map(|_| b.send("tools/call", json!({"name": "invoke_verb", "arguments": {"route": "demo:greet"}}))).collect();
+    let ids: Vec<u64> = (0..8)
+        .map(|_| b.send("tools/call", json!({"name": "invoke_verb", "arguments": {"route": "demo:greet"}})))
+        .collect();
     for id in ids {
         assert_ok(&b.wait(id), "a concurrent call");
     }
@@ -334,7 +333,9 @@ async fn concurrent_calls_on_short_lived_tokens_never_present_a_retired_secret()
     let h = bridge_host(2).await;
     let d = setup(&h);
     let mut b = Bridge::start(&d, &[]);
-    let ids: Vec<u64> = (0..6).map(|_| b.send("tools/call", json!({"name": "invoke_verb", "arguments": {"route": "demo:greet"}}))).collect();
+    let ids: Vec<u64> = (0..6)
+        .map(|_| b.send("tools/call", json!({"name": "invoke_verb", "arguments": {"route": "demo:greet"}})))
+        .collect();
     for id in ids {
         assert_ok(&b.wait(id), "a concurrent call");
     }
@@ -494,7 +495,8 @@ async fn a_listening_bridge_takes_the_url_only_and_never_exchanges() {
         std::thread::sleep(Duration::from_millis(100));
     };
     http_post(port, "client-tok", Some(&sid), &json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
-    let (_, body) = http_post(port, "client-tok", Some(&sid), &json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}));
+    let (_, body) =
+        http_post(port, "client-tok", Some(&sid), &json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}));
     assert!(body.contains("invoke_verb"), "{body}");
 
     let said: Vec<String> = b.stderr().lines().filter(|l| l.contains("grant")).map(str::to_string).collect();
@@ -508,7 +510,11 @@ async fn a_listening_bridge_takes_the_url_only_and_never_exchanges() {
     let sent: Vec<_> = disco.iter().filter(|r| r.header("authorization").is_some()).collect();
     assert!(!sent.is_empty(), "the client's listing carried no bearer: {disco:?}");
     for r in sent {
-        assert_eq!(r.header("authorization"), Some("Bearer client-tok"), "only the HTTP client's own bearer goes to the host");
+        assert_eq!(
+            r.header("authorization"),
+            Some("Bearer client-tok"),
+            "only the HTTP client's own bearer goes to the host"
+        );
     }
     assert!(std::fs::read_to_string(d.grant_file("agent")).unwrap().contains(SECRET0), "the secret must be untouched");
 }

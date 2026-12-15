@@ -21,9 +21,12 @@ const INHERITED: &str = "00-c8c8000a000000010000000000000001-5a5a000a00000001-01
 
 #[test]
 fn c8_outbound_traceparent_in_a_worker_returns_the_inherited_carrier() {
-    crate::run_in_fresh_process("adr0100_c8_outbound_traceparent::c8_outbound_traceparent_in_a_worker_returns_the_inherited_carrier", || {
-        c8_outbound_traceparent_in_a_worker_returns_the_inherited_carrier_inner();
-    });
+    crate::run_in_fresh_process(
+        "adr0100_c8_outbound_traceparent::c8_outbound_traceparent_in_a_worker_returns_the_inherited_carrier",
+        || {
+            c8_outbound_traceparent_in_a_worker_returns_the_inherited_carrier_inner();
+        },
+    );
 }
 
 fn c8_outbound_traceparent_in_a_worker_returns_the_inherited_carrier_inner() {

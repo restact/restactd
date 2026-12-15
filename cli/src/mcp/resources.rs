@@ -67,10 +67,7 @@ pub fn object_to_resource(host_base: &str, entry: &ObjectSummary) -> Resource {
     let uri = build_uri(host_base, &entry.path);
     Resource::new(uri, entry.path.clone())
         .with_mime_type("application/json")
-        .with_description(format!(
-            "REST:ACT object ({} caller-readable properties)",
-            entry.properties
-        ))
+        .with_description(format!("REST:ACT object ({} caller-readable properties)", entry.properties))
 }
 
 /// Map a successful `GET /v1/<path>` read to the MCP `ReadResourceResult` by the same media-type
@@ -96,9 +93,7 @@ mod tests {
     use super::*;
 
     fn hosts(urls: &[&str]) -> Vec<HostClient> {
-        urls.iter()
-            .map(|url| HostClient::new(url, None).unwrap())
-            .collect()
+        urls.iter().map(|url| HostClient::new(url, None).unwrap()).collect()
     }
 
     #[test]
@@ -175,18 +170,12 @@ mod tests {
 
     #[test]
     fn object_to_resource_maps_uri_name_mime_and_description() {
-        let entry = ObjectSummary {
-            path: "docs/architecture".to_string(),
-            properties: 2,
-        };
+        let entry = ObjectSummary { path: "docs/architecture".to_string(), properties: 2 };
         let resource = object_to_resource("http://127.0.0.1:8080", &entry);
         assert_eq!(resource.uri, "http://127.0.0.1:8080/v1/docs/architecture");
         assert_eq!(resource.name, "docs/architecture");
         assert_eq!(resource.mime_type.as_deref(), Some("application/json"));
-        assert_eq!(
-            resource.description.as_deref(),
-            Some("REST:ACT object (2 caller-readable properties)")
-        );
+        assert_eq!(resource.description.as_deref(), Some("REST:ACT object (2 caller-readable properties)"));
     }
 
     #[test]
@@ -214,12 +203,7 @@ mod tests {
         );
         assert_eq!(result.contents.len(), 1);
         match &result.contents[0] {
-            ResourceContents::TextResourceContents {
-                uri,
-                mime_type,
-                text,
-                ..
-            } => {
+            ResourceContents::TextResourceContents { uri, mime_type, text, .. } => {
                 assert_eq!(uri, "http://127.0.0.1:8080/v1/docs/architecture");
                 assert_eq!(mime_type.as_deref(), Some("application/json"));
                 let round_tripped: serde_json::Value = serde_json::from_str(text).unwrap();

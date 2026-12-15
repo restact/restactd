@@ -209,7 +209,11 @@ async fn done<T>(h: tokio::task::JoinHandle<T>) -> T {
     tokio::time::timeout(secs(10), h).await.expect("task finished").expect("task joined")
 }
 
-fn spawn_lookup(c: &Arc<KeyCache>, o: OwnerTag, r: &'static str) -> tokio::task::JoinHandle<Result<ResolvedKey, KeyRefusal>> {
+fn spawn_lookup(
+    c: &Arc<KeyCache>,
+    o: OwnerTag,
+    r: &'static str,
+) -> tokio::task::JoinHandle<Result<ResolvedKey, KeyRefusal>> {
     let c = c.clone();
     tokio::spawn(async move { c.lookup(o, r).await })
 }
@@ -314,7 +318,8 @@ async fn single_flight_lifetimes_and_negative_caching() {
 // ---- one resolve per owner -----------------------------------------------------------------------------
 
 async fn a_second_resolve_for_one_owner_is_refused_at_once_and_holds_no_permit() {
-    let (be, _clk, cache) = fixture(&[("r1", "key-r1-0123456789ab"), ("r2", "key-r2-0123456789ab"), ("r3", "key-r3-0123456789ab")]);
+    let (be, _clk, cache) =
+        fixture(&[("r1", "key-r1-0123456789ab"), ("r2", "key-r2-0123456789ab"), ("r3", "key-r3-0123456789ab")]);
     assert_eq!(cache.free_permits(), 4);
     let l1 = be.hold("r1");
     let first = spawn_lookup(&cache, A, "r1");
@@ -328,7 +333,8 @@ async fn a_second_resolve_for_one_owner_is_refused_at_once_and_holds_no_permit()
     assert_eq!(cache.free_permits(), 3, "no permit taken");
 
     let sharer = spawn_lookup(&cache, A, "r1");
-    let other_owner = tokio::time::timeout(secs(5), cache.lookup(B, "r3")).await.expect("B resolves in parallel").expect("B's key");
+    let other_owner =
+        tokio::time::timeout(secs(5), cache.lookup(B, "r3")).await.expect("B resolves in parallel").expect("B's key");
     assert_eq!(bytes(&other_owner), b"key-r3-0123456789ab");
 
     l1.release();
@@ -417,7 +423,11 @@ async fn failed_refresh_is_a_mismatch_and_spends_the_five_second_window(make_bad
     let flood = cache.refresh(A, "r", old.resolved_at).await;
     assert!(matches!(flood, RefreshOutcome::Mismatch), "got {flood:?}");
     assert_eq!(be.resolves(), 2, "a refresh inside 5 s of the failed attempt makes no call");
-    assert_eq!(bytes(&cache.lookup(A, "r").await.expect("still cached")), b"old-key-0123456789ab", "the cached key serves out its 30 s");
+    assert_eq!(
+        bytes(&cache.lookup(A, "r").await.expect("still cached")),
+        b"old-key-0123456789ab",
+        "the cached key serves out its 30 s"
+    );
     assert_eq!(be.resolves(), 2);
     clk.advance(2 * MS);
     be.heal("r");
@@ -438,7 +448,8 @@ async fn a_refresh_whose_resolve_is_empty_is_a_mismatch_and_counts_for_the_windo
 }
 
 async fn a_refresh_with_every_permit_held_is_refused_rate_limited_and_makes_no_call() {
-    let (be, clk, cache) = fixture(&[("r", "old-key-0123456789ab"), ("h0", "x"), ("h1", "x"), ("h2", "x"), ("h3", "x")]);
+    let (be, clk, cache) =
+        fixture(&[("r", "old-key-0123456789ab"), ("h0", "x"), ("h1", "x"), ("h2", "x"), ("h3", "x")]);
     let k = cache.lookup(A, "r").await.expect("resolved");
     clk.advance(ms(5_001));
     let hs = ["h0", "h1", "h2", "h3"];
@@ -577,7 +588,8 @@ async fn a_refresh_for_an_owner_with_a_resolve_in_flight_is_refused_at_once() {
     let held = spawn_lookup(&cache, A, "r2");
     l2.entered().await;
     assert_eq!(cache.free_permits(), 3);
-    let out = tokio::time::timeout(secs(5), cache.refresh(A, "r1", old.resolved_at)).await.expect("refused, not queued");
+    let out =
+        tokio::time::timeout(secs(5), cache.refresh(A, "r1", old.resolved_at)).await.expect("refused, not queued");
     assert!(matches!(out, RefreshOutcome::RateLimited), "got {out:?}");
     assert_eq!(be.resolves_of("r1"), 1, "no call");
     assert_eq!(cache.free_permits(), 3, "no permit taken");
@@ -626,7 +638,10 @@ async fn invalidate_clears_a_failed_refreshs_window() {
     be.heal("r");
     be.set("r", b"rotated-key-0123456789");
     cache.invalidate("r");
-    assert!(matches!(cache.refresh(A, "r", old.resolved_at).await, RefreshOutcome::Refreshed(_)), "the write reopened the refresh");
+    assert!(
+        matches!(cache.refresh(A, "r", old.resolved_at).await, RefreshOutcome::Refreshed(_)),
+        "the write reopened the refresh"
+    );
     assert_eq!(be.resolves(), 3);
 }
 
@@ -730,11 +745,18 @@ async fn the_mounts_put_and_delete_invalidate_through_the_boot_wrapping() {
         let st = st.clone();
         let tok = tok.clone();
         async move {
-            let mut b = Request::builder().method(method).uri(format!("/v1/{REF}")).header(header::HOST, "localhost").header(header::AUTHORIZATION, format!("Bearer {tok}"));
+            let mut b = Request::builder()
+                .method(method)
+                .uri(format!("/v1/{REF}"))
+                .header(header::HOST, "localhost")
+                .header(header::AUTHORIZATION, format!("Bearer {tok}"));
             if body.is_some() {
                 b = b.header(header::CONTENT_TYPE, "application/json");
             }
-            let resp = crate::build_router(st, Vec::new()).oneshot(b.body(Body::from(body.unwrap_or(""))).expect("request")).await.expect("response");
+            let resp = crate::build_router(st, Vec::new())
+                .oneshot(b.body(Body::from(body.unwrap_or(""))).expect("request"))
+                .await
+                .expect("response");
             resp.status()
         }
     };

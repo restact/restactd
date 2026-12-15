@@ -26,7 +26,10 @@
 use crate::c8_support;
 use crate::otlp_stub;
 
-use c8_support::{attr_str, base_env, bearer, bearer_for, collect, deploy_js, dump, jstr, json_lines, parent_span_id, send, span_id, start_js_host, SUBJECT};
+use c8_support::{
+    attr_str, base_env, bearer, bearer_for, collect, deploy_js, dump, json_lines, jstr, parent_span_id, send, span_id,
+    start_js_host, SUBJECT,
+};
 use otlp_stub::{log_records, span_name, spans, trace_id, OtlpStub};
 
 fn mcp_call(base: &str, bearer: Option<&str>, id: i64, route: &str) -> (u16, String) {
@@ -74,11 +77,8 @@ fn c8_mcp_authenticated_tool_call_exports_enduser_id() {
     let reqs = collect(&stub, &mut host);
 
     let all = spans(&reqs);
-    let mcp_traces: Vec<String> = all
-        .iter()
-        .filter(|s| span_name(s) == "restact.mcp.call_tool")
-        .map(trace_id)
-        .collect();
+    let mcp_traces: Vec<String> =
+        all.iter().filter(|s| span_name(s) == "restact.mcp.call_tool").map(trace_id).collect();
     assert_eq!(
         mcp_traces.len(),
         2,
@@ -86,16 +86,12 @@ fn c8_mcp_authenticated_tool_call_exports_enduser_id() {
         dump(&all)
     );
     let carries = |tid: &str| -> Vec<String> {
-        all.iter()
-            .filter(|s| trace_id(s) == tid)
-            .filter_map(|s| attr_str(s, "enduser.id"))
-            .collect()
+        all.iter().filter(|s| trace_id(s) == tid).filter_map(|s| attr_str(s, "enduser.id")).collect()
     };
     let mut failures = Vec::new();
     // Positive control.
-    let v1_ok = all.iter().any(|s| {
-        span_name(s) == "restact.auth" && attr_str(s, "enduser.id").as_deref() == Some(SUBJECT)
-    });
+    let v1_ok =
+        all.iter().any(|s| span_name(s) == "restact.auth" && attr_str(s, "enduser.id").as_deref() == Some(SUBJECT));
     if !v1_ok {
         failures.push(format!("control: the /v1 bearer PUT's `restact.auth` must carry enduser.id={SUBJECT:?}"));
     }
@@ -103,10 +99,7 @@ fn c8_mcp_authenticated_tool_call_exports_enduser_id() {
     // `user` caller kind; the anonymous one's did not.
     let (mut authed, mut anon) = (None, None);
     for t in &mcp_traces {
-        let kind = all
-            .iter()
-            .filter(|s| trace_id(s) == *t)
-            .find_map(|s| attr_str(s, "restact.caller.kind"));
+        let kind = all.iter().filter(|s| trace_id(s) == *t).find_map(|s| attr_str(s, "restact.caller.kind"));
         match kind.as_deref() {
             Some("anonymous") | None => anon = Some(t.clone()),
             Some(_) => authed = Some(t.clone()),
@@ -141,7 +134,8 @@ fn c8_mcp_authenticated_tool_call_exports_enduser_id() {
             }
             let leaked = carries(n);
             if !leaked.is_empty() {
-                failures.push(format!("negative control: the ANONYMOUS MCP call's trace carries enduser.id {leaked:?}"));
+                failures
+                    .push(format!("negative control: the ANONYMOUS MCP call's trace carries enduser.id {leaked:?}"));
             }
         }
         _ => failures.push(format!(
@@ -194,8 +188,7 @@ fn c8_custom_route_authenticated_request_exports_enduser_id() {
     let wf_traces: Vec<String> = all
         .iter()
         .filter(|s| {
-            span_name(s) == "http.server"
-                && attr_str(s, "http.route").as_deref() == Some("/.well-known/demo-webfinger")
+            span_name(s) == "http.server" && attr_str(s, "http.route").as_deref() == Some("/.well-known/demo-webfinger")
         })
         .map(trace_id)
         .collect();
@@ -255,7 +248,10 @@ fn c8_mcp_delegated_tool_call_exports_the_delegation_attributes() {
         Some(&form),
     );
     assert_eq!(x.status, 200, "harness: exchange: {}", x.body);
-    let dt = serde_json::from_str::<serde_json::Value>(&x.body).unwrap()["access_token"].as_str().expect("access_token").to_string();
+    let dt = serde_json::from_str::<serde_json::Value>(&x.body).unwrap()["access_token"]
+        .as_str()
+        .expect("access_token")
+        .to_string();
 
     // A data-plane write emits an access record under a delegated token (the control the facet is held to).
     let v1 = send(
@@ -264,7 +260,12 @@ fn c8_mcp_delegated_tool_call_exports_the_delegation_attributes() {
         &[("Authorization", &format!("Bearer {dt}")), ("Content-Type", "application/json")],
         Some(r#"{"k":"v"}"#),
     );
-    assert!((200..300).contains(&v1.status), "harness: the delegated /v1 write must succeed: {} {}", v1.status, v1.body);
+    assert!(
+        (200..300).contains(&v1.status),
+        "harness: the delegated /v1 write must succeed: {} {}",
+        v1.status,
+        v1.body
+    );
     let (st, body) = mcp_call(&host.base, Some(&dt), 1, "c8dg/b:hello");
     assert_eq!(st, 200, "harness: the delegated MCP call must be admitted; body: {body}");
     let reqs = collect(&stub, &mut host);
@@ -275,7 +276,11 @@ fn c8_mcp_delegated_tool_call_exports_the_delegation_attributes() {
     let tid = trace_id(calls[0]);
     let v1_auth: Vec<_> = all
         .iter()
-        .filter(|s| trace_id(s) != tid && span_name(s) == "restact.auth" && attr_str(s, "restact.caller.kind").as_deref() == Some("delegated"))
+        .filter(|s| {
+            trace_id(s) != tid
+                && span_name(s) == "restact.auth"
+                && attr_str(s, "restact.caller.kind").as_deref() == Some("delegated")
+        })
         .collect();
     assert_eq!(v1_auth.len(), 1, "harness: the delegated /v1 call's restact.auth span:\n{}", dump(&all));
     let v1_tid = trace_id(v1_auth[0]);
@@ -289,14 +294,13 @@ fn c8_mcp_delegated_tool_call_exports_the_delegation_attributes() {
         );
     }
     assert!(body.contains("hello"), "the delegated MCP call must be admitted and reach the verb; body: {body}");
-    let facet_auth: Vec<_> = all
-        .iter()
-        .filter(|s| trace_id(s) == tid && span_name(s) == "restact.auth")
-        .collect();
+    let facet_auth: Vec<_> = all.iter().filter(|s| trace_id(s) == tid && span_name(s) == "restact.auth").collect();
     assert_eq!(facet_auth.len(), 1, "exactly one restact.auth span in the facet call's trace:\n{}", dump(&all));
     let fa = facet_auth[0];
     assert_eq!(parent_span_id(fa), span_id(calls[0]), "restact.auth is a child of restact.mcp.call_tool");
-    for key in ["enduser.id", "restact.auth.mechanism", "restact.caller.kind", "restact.auth.actor", "restact.auth.grant_id"] {
+    for key in
+        ["enduser.id", "restact.auth.mechanism", "restact.caller.kind", "restact.auth.actor", "restact.auth.grant_id"]
+    {
         assert!(attr_str(fa, key).is_some(), "the facet's restact.auth span lacks {key}:\n{}", dump(&[(*fa).clone()]));
         assert_eq!(attr_str(fa, key), attr_str(v1_auth[0], key), "{key} must equal the same token's /v1 call");
     }
@@ -308,7 +312,12 @@ fn c8_mcp_delegated_tool_call_exports_the_delegation_attributes() {
     let recs: Vec<_> = log_records(&reqs).into_iter().filter(|r| r.trace_id() == tid).collect();
     assert!(!recs.is_empty(), "non-vacuity: the delegated facet call's trace must hold an exported log record");
     for rec in &recs {
-        assert_eq!(rec.attr_str("enduser.id").as_deref(), Some(SUBJECT), "a log record ({}) of the delegated MCP call lacks enduser.id", rec.scope);
+        assert_eq!(
+            rec.attr_str("enduser.id").as_deref(),
+            Some(SUBJECT),
+            "a log record ({}) of the delegated MCP call lacks enduser.id",
+            rec.scope
+        );
     }
     for key in &keys[1..] {
         let want = v1_recs.iter().find_map(|r| r.attr_str(key));

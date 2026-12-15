@@ -50,14 +50,12 @@ fn cli_pub_items_are_doc_hidden() {
 
 fn worker_root_telemetry_items_are_doc_hidden() {
     let lines = read("src/telemetry.rs");
-    let bad = missing(&lines, |l| l.starts_with("pub struct WorkerRootGuard") || l.starts_with("pub fn enter_worker_root"));
+    let bad =
+        missing(&lines, |l| l.starts_with("pub struct WorkerRootGuard") || l.starts_with("pub fn enter_worker_root"));
     assert!(bad.is_empty(), "telemetry items lack #[doc(hidden)]: {bad:?}");
 }
 
 #[test]
 fn doc_hidden_surface_845_batch_01() {
-    batch!(
-        cli_pub_items_are_doc_hidden,
-        worker_root_telemetry_items_are_doc_hidden,
-    );
+    batch!(cli_pub_items_are_doc_hidden, worker_root_telemetry_items_are_doc_hidden,);
 }

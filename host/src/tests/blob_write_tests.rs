@@ -35,13 +35,13 @@ use tracing_subscriber::layer::SubscriberExt as _;
 
 use crate::app_state::AppState;
 use crate::auth::Principal;
-use crate::tests::fault_store_tests::FaultStore;
-use crate::tests::grants_tests::{backends, token, uniq, SECRET};
 use crate::store::{
-    Cursor, DeploymentRecord, GrantPatch, GrantRecord, MemStore, Query, QueryRow, RegistrationRecord,
-    SecretRotation, Store,
+    Cursor, DeploymentRecord, GrantPatch, GrantRecord, MemStore, Query, QueryRow, RegistrationRecord, SecretRotation,
+    Store,
 };
 use crate::telemetry::test_capture::CaptureLayer;
+use crate::tests::fault_store_tests::FaultStore;
+use crate::tests::grants_tests::{backends, token, uniq, SECRET};
 use crate::wasm_exec::{InvokeError, VerbKind, WasmtimeExecutor};
 
 const PROBE_REL: &str = "../examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm";
@@ -105,7 +105,16 @@ struct CountingStore {
 
 impl CountingStore {
     fn new(inner: Arc<dyn Store>) -> Arc<Self> {
-        Arc::new(Self { inner, puts: Mutex::new(Vec::new()), writes: Mutex::new(HashMap::new()), on_get_blob: Mutex::new(None), hidden: Mutex::new(Default::default()), reclaim_before_commit: Default::default(), releases: Default::default(), before_row_write: Mutex::new(None) })
+        Arc::new(Self {
+            inner,
+            puts: Mutex::new(Vec::new()),
+            writes: Mutex::new(HashMap::new()),
+            on_get_blob: Mutex::new(None),
+            hidden: Mutex::new(Default::default()),
+            reclaim_before_commit: Default::default(),
+            releases: Default::default(),
+            before_row_write: Mutex::new(None),
+        })
     }
     fn reclaim_before_next_commit(&self) {
         self.reclaim_before_commit.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -155,13 +164,23 @@ impl Store for CountingStore {
         self.releases.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.inner.release_blob_pins(scope, tree)
     }
-    fn discard_writer_temp(&self, pid: u32) -> io::Result<()> { self.inner.discard_writer_temp(pid) }
-    fn recount_blob_refs(&self) -> io::Result<()> { self.inner.recount_blob_refs() }
-    fn reclaim_unreferenced_blobs(&self) -> io::Result<crate::store::Reclaimed> { self.inner.reclaim_unreferenced_blobs() }
+    fn discard_writer_temp(&self, pid: u32) -> io::Result<()> {
+        self.inner.discard_writer_temp(pid)
+    }
+    fn recount_blob_refs(&self) -> io::Result<()> {
+        self.inner.recount_blob_refs()
+    }
+    fn reclaim_unreferenced_blobs(&self) -> io::Result<crate::store::Reclaimed> {
+        self.inner.reclaim_unreferenced_blobs()
+    }
     fn get_blob_bounded(&self, a: &str, max: u64) -> io::Result<crate::store::BlobRead> {
         let hook = {
             let mut g = self.on_get_blob.lock().unwrap();
-            if g.as_ref().is_some_and(|(s, _)| s == a) { g.take() } else { None }
+            if g.as_ref().is_some_and(|(s, _)| s == a) {
+                g.take()
+            } else {
+                None
+            }
         };
         if let Some((_, f)) = hook {
             f();
@@ -171,13 +190,27 @@ impl Store for CountingStore {
         }
         self.inner.get_blob_bounded(a, max)
     }
-    fn put_deployment(&self, r: &DeploymentRecord) -> io::Result<()> { self.inner.put_deployment(r) }
-    fn deployments(&self) -> io::Result<Vec<DeploymentRecord>> { self.inner.deployments() }
-    fn deployment(&self, route: &str) -> io::Result<Option<DeploymentRecord>> { self.inner.deployment(route) }
-    fn delete_deployment(&self, r: &str) -> io::Result<()> { self.inner.delete_deployment(r) }
-    fn label(&self) -> &'static str { self.inner.label() }
-    fn backend_tag(&self) -> &'static str { self.inner.backend_tag() }
-    fn get_attrs(&self, p: &str) -> io::Result<crate::store::Attrs> { self.inner.get_attrs(p) }
+    fn put_deployment(&self, r: &DeploymentRecord) -> io::Result<()> {
+        self.inner.put_deployment(r)
+    }
+    fn deployments(&self) -> io::Result<Vec<DeploymentRecord>> {
+        self.inner.deployments()
+    }
+    fn deployment(&self, route: &str) -> io::Result<Option<DeploymentRecord>> {
+        self.inner.deployment(route)
+    }
+    fn delete_deployment(&self, r: &str) -> io::Result<()> {
+        self.inner.delete_deployment(r)
+    }
+    fn label(&self) -> &'static str {
+        self.inner.label()
+    }
+    fn backend_tag(&self) -> &'static str {
+        self.inner.backend_tag()
+    }
+    fn get_attrs(&self, p: &str) -> io::Result<crate::store::Attrs> {
+        self.inner.get_attrs(p)
+    }
     fn put_attrs(&self, p: &str, a: &crate::store::Attrs) -> io::Result<()> {
         self.run_row_write_hooks();
         self.bump(p);
@@ -190,55 +223,131 @@ impl Store for CountingStore {
         }
         self.inner.put_attrs_batch(w)
     }
-    fn delete_attrs(&self, p: &str) -> io::Result<()> { self.inner.delete_attrs(p) }
-    fn object_cap(&self) -> Option<u64> { self.inner.object_cap() }
-    fn owner_object_count(&self, o: &str) -> io::Result<u64> { self.inner.owner_object_count(o) }
-    fn storage_cap(&self) -> Option<u64> { self.inner.storage_cap() }
-    fn owner_stored_bytes(&self, o: &str) -> std::io::Result<u64> { self.inner.owner_stored_bytes(o) }
+    fn delete_attrs(&self, p: &str) -> io::Result<()> {
+        self.inner.delete_attrs(p)
+    }
+    fn object_cap(&self) -> Option<u64> {
+        self.inner.object_cap()
+    }
+    fn owner_object_count(&self, o: &str) -> io::Result<u64> {
+        self.inner.owner_object_count(o)
+    }
+    fn storage_cap(&self) -> Option<u64> {
+        self.inner.storage_cap()
+    }
+    fn owner_stored_bytes(&self, o: &str) -> std::io::Result<u64> {
+        self.inner.owner_stored_bytes(o)
+    }
     fn put_attrs_owner_move(&self, p: &str, a: &crate::store::Attrs) -> io::Result<()> {
         self.bump(p);
         self.inner.put_attrs_owner_move(p, a)
     }
-    fn recount_owner_objects(&self) -> io::Result<()> { self.inner.recount_owner_objects() }
-    fn list_objects(&self) -> io::Result<Vec<String>> { self.inner.list_objects() }
-    fn object_children(&self, parent: &str, after: Option<&str>, limit: usize) -> std::io::Result<(Vec<String>, Option<String>)> { self.inner.object_children(parent, after, limit) }
-    fn probe_foreign_descendant(&self, prefix: &str, owner: Option<&str>, bound: usize) -> io::Result<crate::store::Probe> {
+    fn recount_owner_objects(&self) -> io::Result<()> {
+        self.inner.recount_owner_objects()
+    }
+    fn list_objects(&self) -> io::Result<Vec<String>> {
+        self.inner.list_objects()
+    }
+    fn object_children(
+        &self,
+        parent: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> std::io::Result<(Vec<String>, Option<String>)> {
+        self.inner.object_children(parent, after, limit)
+    }
+    fn probe_foreign_descendant(
+        &self,
+        prefix: &str,
+        owner: Option<&str>,
+        bound: usize,
+    ) -> io::Result<crate::store::Probe> {
         self.inner.probe_foreign_descendant(prefix, owner, bound)
     }
-    fn ordered_query_scans_prefix(&self) -> bool { self.inner.ordered_query_scans_prefix() }
-    fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> { self.inner.query(q) }
-    fn put_registration(&self, r: &RegistrationRecord) -> io::Result<()> { self.inner.put_registration(r) }
-    fn create_registration(&self, r: &RegistrationRecord, cap: usize) -> io::Result<bool> { self.inner.create_registration(r, cap) }
-    fn registrations(&self) -> io::Result<Vec<RegistrationRecord>> { self.inner.registrations() }
-    fn registration_present_shared(&self, id: &str) -> io::Result<Option<bool>> { self.inner.registration_present_shared(id) }
-    fn delete_registration(&self, id: &str) -> io::Result<()> { self.inner.delete_registration(id) }
-    fn put_grant(&self, r: &GrantRecord) -> io::Result<()> { self.inner.put_grant(r) }
+    fn ordered_query_scans_prefix(&self) -> bool {
+        self.inner.ordered_query_scans_prefix()
+    }
+    fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
+        self.inner.query(q)
+    }
+    fn put_registration(&self, r: &RegistrationRecord) -> io::Result<()> {
+        self.inner.put_registration(r)
+    }
+    fn create_registration(&self, r: &RegistrationRecord, cap: usize) -> io::Result<bool> {
+        self.inner.create_registration(r, cap)
+    }
+    fn registrations(&self) -> io::Result<Vec<RegistrationRecord>> {
+        self.inner.registrations()
+    }
+    fn registration_present_shared(&self, id: &str) -> io::Result<Option<bool>> {
+        self.inner.registration_present_shared(id)
+    }
+    fn delete_registration(&self, id: &str) -> io::Result<()> {
+        self.inner.delete_registration(id)
+    }
+    fn put_grant(&self, r: &GrantRecord) -> io::Result<()> {
+        self.inner.put_grant(r)
+    }
     fn create_grant_record(&self, r: &GrantRecord, now: u64, prune: usize, cap: usize) -> io::Result<Option<usize>> {
         self.inner.create_grant_record(r, now, prune, cap)
     }
     fn record_exchange(&self, id: &str, now: u64, r: Option<&SecretRotation>) -> io::Result<Option<GrantRecord>> {
         self.inner.record_exchange(id, now, r)
     }
-    fn consume_client_code(&self, h: &str) -> io::Result<Option<GrantRecord>> { self.inner.consume_client_code(h) }
-    fn set_initial_secret(&self, id: &str, now: u64, h: &str) -> io::Result<bool> { self.inner.set_initial_secret(id, now, h) }
+    fn consume_client_code(&self, h: &str) -> io::Result<Option<GrantRecord>> {
+        self.inner.consume_client_code(h)
+    }
+    fn set_initial_secret(&self, id: &str, now: u64, h: &str) -> io::Result<bool> {
+        self.inner.set_initial_secret(id, now, h)
+    }
     fn patch_grant_fields(&self, id: &str, subject: &str, now: u64, p: &GrantPatch) -> io::Result<Option<GrantRecord>> {
         self.inner.patch_grant_fields(id, subject, now, p)
     }
-    fn grants(&self) -> io::Result<Vec<GrantRecord>> { self.inner.grants() }
-    fn delete_grant(&self, id: &str) -> io::Result<()> { self.inner.delete_grant(id) }
-    fn grants_of_subject(&self, s: &str) -> io::Result<Vec<GrantRecord>> { self.inner.grants_of_subject(s) }
-    fn exchanged_grants_for_actor(&self, a: &str) -> io::Result<Vec<GrantRecord>> { self.inner.exchanged_grants_for_actor(a) }
-    fn grants_for_actor(&self, a: &str) -> io::Result<Vec<GrantRecord>> { self.inner.grants_for_actor(a) }
-    fn wipe_all(&self) -> io::Result<()> { self.inner.wipe_all() }
-    fn page_token_key(&self, fresh: &[u8; 32]) -> io::Result<zeroize::Zeroizing<[u8; 32]>> { self.inner.page_token_key(fresh) }
-    fn load_page_token_key(&self) -> io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> { self.inner.load_page_token_key() }
-    fn load_identity_key(&self) -> std::io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> { self.inner.load_identity_key() }
-    fn put_identity_key(&self, key: &[u8; 32], replace: bool) -> std::io::Result<zeroize::Zeroizing<[u8; 32]>> { self.inner.put_identity_key(key, replace) }
-    fn identity_key_id(&self) -> std::io::Result<Option<[u8; 32]>> { self.inner.identity_key_id() }
-    fn put_identity_key_id(&self, id: &[u8; 32]) -> std::io::Result<()> { self.inner.put_identity_key_id(id) }
-    fn identity_mode(&self) -> std::io::Result<Option<crate::identity::IdentityMode>> { self.inner.identity_mode() }
-    fn put_identity_mode(&self, mode: crate::identity::IdentityMode) -> std::io::Result<()> { self.inner.put_identity_mode(mode) }
-    fn checkpoint(&self, dest: &std::path::Path) -> io::Result<()> { self.inner.checkpoint(dest) }
+    fn grants(&self) -> io::Result<Vec<GrantRecord>> {
+        self.inner.grants()
+    }
+    fn delete_grant(&self, id: &str) -> io::Result<()> {
+        self.inner.delete_grant(id)
+    }
+    fn grants_of_subject(&self, s: &str) -> io::Result<Vec<GrantRecord>> {
+        self.inner.grants_of_subject(s)
+    }
+    fn exchanged_grants_for_actor(&self, a: &str) -> io::Result<Vec<GrantRecord>> {
+        self.inner.exchanged_grants_for_actor(a)
+    }
+    fn grants_for_actor(&self, a: &str) -> io::Result<Vec<GrantRecord>> {
+        self.inner.grants_for_actor(a)
+    }
+    fn wipe_all(&self) -> io::Result<()> {
+        self.inner.wipe_all()
+    }
+    fn page_token_key(&self, fresh: &[u8; 32]) -> io::Result<zeroize::Zeroizing<[u8; 32]>> {
+        self.inner.page_token_key(fresh)
+    }
+    fn load_page_token_key(&self) -> io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
+        self.inner.load_page_token_key()
+    }
+    fn load_identity_key(&self) -> std::io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
+        self.inner.load_identity_key()
+    }
+    fn put_identity_key(&self, key: &[u8; 32], replace: bool) -> std::io::Result<zeroize::Zeroizing<[u8; 32]>> {
+        self.inner.put_identity_key(key, replace)
+    }
+    fn identity_key_id(&self) -> std::io::Result<Option<[u8; 32]>> {
+        self.inner.identity_key_id()
+    }
+    fn put_identity_key_id(&self, id: &[u8; 32]) -> std::io::Result<()> {
+        self.inner.put_identity_key_id(id)
+    }
+    fn identity_mode(&self) -> std::io::Result<Option<crate::identity::IdentityMode>> {
+        self.inner.identity_mode()
+    }
+    fn put_identity_mode(&self, mode: crate::identity::IdentityMode) -> std::io::Result<()> {
+        self.inner.put_identity_mode(mode)
+    }
+    fn checkpoint(&self, dest: &std::path::Path) -> io::Result<()> {
+        self.inner.checkpoint(dest)
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -308,7 +417,15 @@ impl Fx {
         }
         let st = Arc::new(st);
         let tag: String = uniq("bw").chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase();
-        let fx = Fx { st, exec, fault, store: counting, root: format!("bw{tag}"), alice: token(o.subjects.map_or("alice", |s| s.0)), bob: token(o.subjects.map_or("bob", |s| s.1)) };
+        let fx = Fx {
+            st,
+            exec,
+            fault,
+            store: counting,
+            root: format!("bw{tag}"),
+            alice: token(o.subjects.map_or("alice", |s| s.0)),
+            bob: token(o.subjects.map_or("bob", |s| s.1)),
+        };
         fx.deploy(wasm, "run", "action", "&object=allow").await;
         fx.deploy(wasm, "frun", "function", "&object=allow").await;
         fx.deploy(wasm, "nogrant", "action", "&object=deny").await;
@@ -368,7 +485,10 @@ impl Fx {
         if let Some(c) = ctype {
             b = b.header(header::CONTENT_TYPE, c);
         }
-        let resp = crate::grants::test_router(&self.st).oneshot(b.body(Body::from(body)).expect("request")).await.expect("response");
+        let resp = crate::grants::test_router(&self.st)
+            .oneshot(b.body(Body::from(body)).expect("request"))
+            .await
+            .expect("response");
         let status = resp.status();
         let headers = resp.headers().clone();
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body").to_vec();
@@ -379,7 +499,12 @@ impl Fx {
     }
     async fn must_put_json(&self, who: &str, path: &str, body: &str) {
         let r = self.put_json(who, path, body).await;
-        assert!(matches!(r.status, StatusCode::CREATED | StatusCode::NO_CONTENT), "setup PUT {path}: {} {}", r.status, String::from_utf8_lossy(&r.body));
+        assert!(
+            matches!(r.status, StatusCode::CREATED | StatusCode::NO_CONTENT),
+            "setup PUT {path}: {} {}",
+            r.status,
+            String::from_utf8_lossy(&r.body)
+        );
     }
     /// A binary PUT, the data plane's side of every comparison.
     async fn put_bin(&self, who: &str, path: &str, ct: &str, bytes: &[u8]) -> Resp {
@@ -479,9 +604,19 @@ async fn sb1_refusals_carry_their_code_and_never_reach_put_blob() {
             ("comma list".into(), "run", "setbytes text/plain,text/html x".into(), "invalid-input"),
             ("no slash".into(), "run", "setbytes plain x".into(), "invalid-input"),
             ("non-ASCII parameter".into(), "run", "setbytes image/png;x=%C3%A9 x".into(), "invalid-input"),
-            ("non-ASCII parameter at".into(), "run", format!("setbytesat {other} image/png;x=%C3%A9 x"), "invalid-input"),
+            (
+                "non-ASCII parameter at".into(),
+                "run",
+                format!("setbytesat {other} image/png;x=%C3%A9 x"),
+                "invalid-input",
+            ),
             ("json".into(), "run", "setbytes application/json x".into(), "invalid-input"),
-            ("json with a parameter".into(), "run", "setbytes application/json;charset=utf-8 x".into(), "invalid-input"),
+            (
+                "json with a parameter".into(),
+                "run",
+                "setbytes application/json;charset=utf-8 x".into(),
+                "invalid-input",
+            ),
             ("json, any case".into(), "run", "setbytes Application/JSON x".into(), "invalid-input"),
             ("+json".into(), "run", "setbytes application/vnd.api+json x".into(), "invalid-input"),
             ("+json at".into(), "run", format!("setbytesat {other} application/ld+json x"), "invalid-input"),
@@ -506,7 +641,11 @@ async fn sb1_refusals_carry_their_code_and_never_reach_put_blob() {
         let puts = fx.store.blob_puts();
         let out = fx.run("bob", "run", &home, "setatj @shared/x k 1\nsetbytesat @shared/x text/plain x");
         assert_ne!(out[0], "ok", "[{n}] control: set-at refuses the @ namespace: {out:?}");
-        assert_eq!(out[1], out[0].replace("set-at", "set-bytes-at"), "[{n}] set-bytes-at answers as set-at does: {out:?}");
+        assert_eq!(
+            out[1],
+            out[0].replace("set-at", "set-bytes-at"),
+            "[{n}] set-bytes-at answers as set-at does: {out:?}"
+        );
         assert_eq!(fx.store.blob_puts(), puts, "[{n}] the @ refusal did not reach put_blob");
     }
 }
@@ -541,15 +680,29 @@ async fn sb1_the_storage_quota_refuses_before_put_blob() {
     let out = fx.run("bob", "run", &home, &format!("setbytes text/plain {sixty}"));
     assert_eq!(out, ["ok"], "control: the first 60 bytes fit under the 100-byte cap");
     let puts = fx.store.blob_puts();
-    let out = fx.run("bob", "run", &home, &format!("setbytes text/plain {}\nsetbytesat {other} text/plain {}", "b".repeat(101), "c".repeat(41)));
+    let out = fx.run(
+        "bob",
+        "run",
+        &home,
+        &format!("setbytes text/plain {}\nsetbytesat {other} text/plain {}", "b".repeat(101), "c".repeat(41)),
+    );
     assert_eq!(code(&out[0]), "quota", "bound: {out:?}");
     assert_eq!(code(&out[1]), "quota", "at: {out:?}");
     assert_eq!(fx.store.blob_puts(), puts, "a quota refusal must not reach put_blob");
     assert!(fx.blob_ref(&other).is_none(), "nothing was written to the other object");
-    assert_eq!(fx.st.store.owner_stored_bytes("alice").unwrap(), 60, "residency: the 60 held bytes are the row owner's, refused writes add nothing");
+    assert_eq!(
+        fx.st.store.owner_stored_bytes("alice").unwrap(),
+        60,
+        "residency: the 60 held bytes are the row owner's, refused writes add nothing"
+    );
     // Residency, not a lifetime meter: rewriting the same object never trips, however often.
     for i in 0..5u8 {
-        let out = fx.run("bob", "run", &home, &format!("setbytes text/plain {}", char::from(b'a' + i).to_string().repeat(60)));
+        let out = fx.run(
+            "bob",
+            "run",
+            &home,
+            &format!("setbytes text/plain {}", char::from(b'a' + i).to_string().repeat(60)),
+        );
         assert_eq!(out, ["ok"], "overwrite {i} of a 60-byte object under a 100-byte cap");
     }
 }
@@ -564,7 +717,11 @@ async fn sb1_an_owner_over_the_cap_may_shrink_and_rewrite_at_the_same_size() {
     fx.seed(&home, json!({"a":"1"}), OPEN).await;
     let out = fx.run("bob", "run", &home, &format!("setbytes text/plain {}", "a".repeat(60)));
     assert_eq!(out, ["ok"], "control: alice's row holds 60 bytes");
-    assert_eq!(fx.put_bin(&fx.bob, &moved, "text/plain", &[b'm'; 80]).await.status, StatusCode::CREATED, "control: bob's own 80 bytes");
+    assert_eq!(
+        fx.put_bin(&fx.bob, &moved, "text/plain", &[b'm'; 80]).await.status,
+        StatusCode::CREATED,
+        "control: bob's own 80 bytes"
+    );
     let mut a = fx.attrs(&moved);
     a.insert("$owner".to_string(), "alice".into());
     a.insert("$policy".to_string(), fx.attrs(&home)["$policy"].clone());
@@ -575,7 +732,12 @@ async fn sb1_an_owner_over_the_cap_may_shrink_and_rewrite_at_the_same_size() {
     assert_eq!(out, ["ok"], "bound: a shrink is admitted over the cap: {out:?}");
     let out = fx.run("bob", "run", &home, &format!("setbytes text/plain {}", "c".repeat(50)));
     assert_eq!(out, ["ok"], "bound: a same-size rewrite is admitted over the cap: {out:?}");
-    let out = fx.run("bob", "run", &home, &format!("setbytesat {moved} text/plain {}\nsetbytesat {moved} text/plain {}", "d".repeat(50), "e".repeat(50)));
+    let out = fx.run(
+        "bob",
+        "run",
+        &home,
+        &format!("setbytesat {moved} text/plain {}\nsetbytesat {moved} text/plain {}", "d".repeat(50), "e".repeat(50)),
+    );
     assert_eq!(out, ["ok", "ok"], "at: a shrink and then a same-size rewrite are admitted over the cap: {out:?}");
     let out = fx.run("bob", "run", &home, &format!("setbytes text/plain {}", "f".repeat(51)));
     assert_eq!(code(&out[0]), "quota", "growth over the cap is still refused: {out:?}");
@@ -606,39 +768,73 @@ async fn sb2_the_stored_reference_equals_a_binary_puts() {
         let (reference, existing, created, empty) = (fx.p("ref"), fx.p("existing"), fx.p("created"), fx.p("empty"));
         let text = format!("set-bytes-{}", uniq("t"));
         // Control: the data plane's binary PUT of the same bytes.
-        assert_eq!(fx.put_bin(&fx.alice, &reference, "image/png", text.as_bytes()).await.status, StatusCode::CREATED, "[{n}] control PUT");
+        assert_eq!(
+            fx.put_bin(&fx.alice, &reference, "image/png", text.as_bytes()).await.status,
+            StatusCode::CREATED,
+            "[{n}] control PUT"
+        );
         let (psha, pct_, psize) = fx.blob_ref(&reference).expect("[control] a binary PUT stores a reference");
         assert_eq!(psha, sha256(text.as_bytes()), "[{n}] control: the reference is the content hash");
 
         fx.seed(&existing, json!({"a":"1"}), OPEN).await;
         let owner_before = fx.attrs(&existing).get("$owner").cloned();
-        let out = fx.run("bob", "run", &existing, &format!("setbytes image/png {text}\nsetbytesat {created} image/png {text}\nsetbytesat {empty} - {text}"));
+        let out = fx.run(
+            "bob",
+            "run",
+            &existing,
+            &format!("setbytes image/png {text}\nsetbytesat {created} image/png {text}\nsetbytesat {empty} - {text}"),
+        );
         assert_eq!(out, ["ok", "ok", "ok"], "[{n}] {out:?}");
         for path in [&existing, &created] {
             let (sha, ct, size) = fx.blob_ref(path).unwrap_or_else(|| panic!("[{n}] {path}: no $blob stored"));
-            assert_eq!((sha, ct, size), (psha.clone(), pct_.clone(), psize.clone()), "[{n}] {path}: the reference equals a binary PUT's");
+            assert_eq!(
+                (sha, ct, size),
+                (psha.clone(), pct_.clone(), psize.clone()),
+                "[{n}] {path}: the reference equals a binary PUT's"
+            );
             let r = fx.get("alice", path).await;
             assert_eq!(r.status, StatusCode::OK, "[{n}]");
             assert_eq!(r.body, text.as_bytes(), "[{n}] {path}: the GET serves the bytes");
-            assert_eq!(r.headers.get(header::CONTENT_TYPE).map(|v| v.to_str().unwrap()), Some("image/png"), "[{n}] {path}");
+            assert_eq!(
+                r.headers.get(header::CONTENT_TYPE).map(|v| v.to_str().unwrap()),
+                Some("image/png"),
+                "[{n}] {path}"
+            );
             // ADR-0148 (restactd#252): a tag is keyed and bound to its path, so it is no longer the
             // content hash and cannot be compared across paths. At ONE path, a verb write and a
             // binary PUT of the same bytes and type (same owner, same policy) leave one tag.
             let verb_tag = r.headers.get(header::ETAG).cloned().unwrap_or_else(|| panic!("[{n}] {path}: no ETag"));
-            assert_eq!(fx.put_bin(&fx.bob, path, "image/png", text.as_bytes()).await.status.as_u16() / 100, 2, "[{n}] {path}: control PUT");
-            assert_eq!(fx.get("alice", path).await.headers.get(header::ETAG), Some(&verb_tag), "[{n}] {path}: the verb's write and a PUT of the same bytes and type leave one tag");
+            assert_eq!(
+                fx.put_bin(&fx.bob, path, "image/png", text.as_bytes()).await.status.as_u16() / 100,
+                2,
+                "[{n}] {path}: control PUT"
+            );
+            assert_eq!(
+                fx.get("alice", path).await.headers.get(header::ETAG),
+                Some(&verb_tag),
+                "[{n}] {path}: the verb's write and a PUT of the same bytes and type leave one tag"
+            );
         }
-        assert_eq!(fx.blob_ref(&empty).expect("empty-type write").1, "application/octet-stream", "[{n}] the empty type is stored as octet-stream");
+        assert_eq!(
+            fx.blob_ref(&empty).expect("empty-type write").1,
+            "application/octet-stream",
+            "[{n}] the empty type is stored as octet-stream"
+        );
         // JSON properties survive; ownership is recorded on create only.
         assert_eq!(fx.attrs(&existing).get("a"), Some(&json!("1")), "[{n}] the JSON property survives");
-        assert_eq!(fx.attrs(&existing).get("$owner"), owner_before.as_ref(), "[{n}] the owner of an existing object is unchanged");
+        assert_eq!(
+            fx.attrs(&existing).get("$owner"),
+            owner_before.as_ref(),
+            "[{n}] the owner of an existing object is unchanged"
+        );
         assert_eq!(fx.attrs(&created).get("$owner"), Some(&json!("bob")), "[{n}] a create stamps the writer as owner");
         // Provenance is stamped on a create.
         let prov = fx.get("alice", &format!("{created}?meta=provenance")).await;
         assert_eq!(prov.status, StatusCode::OK, "[{n}]");
         let prov: Value = serde_json::from_slice(&prov.body).expect("provenance json");
         assert!(!prov["updated"].is_null(), "[{n}] provenance is stamped: {prov}");
-        let control_prov: Value = serde_json::from_slice(&fx.get("alice", &format!("{reference}?meta=provenance")).await.body).expect("json");
+        let control_prov: Value =
+            serde_json::from_slice(&fx.get("alice", &format!("{reference}?meta=provenance")).await.body).expect("json");
         assert!(!control_prov["updated"].is_null(), "[{n}] control: a binary PUT stamps provenance");
     }
 }
@@ -678,7 +874,11 @@ async fn sb3_the_verb_decides_as_a_binary_put_by_the_caller_does() {
             let tok = if *who == "alice" { fx.alice.clone() } else { fx.bob.clone() };
             put_codes.push(code_of_status(fx.put_bin(&tok, &target, "image/png", b"matrix").await.status));
         }
-        assert_eq!(put_codes[..3], ["ok", "ok", "forbidden"], "[{n}] control: the data plane's first rows: {put_codes:?}");
+        assert_eq!(
+            put_codes[..3],
+            ["ok", "ok", "forbidden"],
+            "[{n}] control: the data plane's first rows: {put_codes:?}"
+        );
         assert_eq!(put_codes[4..], ["ok", "ok", "ok"], "[{n}] control: and its last rows: {put_codes:?}");
         assert!(put_codes[3] != "ok", "[{n}] control: the data plane refuses a non-reader: {put_codes:?}");
         let mut refusals = 0;
@@ -796,7 +996,12 @@ async fn sb1_a_worker_under_a_storage_cap_enforces_it_with_no_503() {
     let out = fx.run("bob", "run", &home, &format!("setbytes text/plain {}", "a".repeat(60)));
     assert_eq!(out, ["ok"], "under the cap a worker's write is stored, not refused as unavailable");
     let puts = fx.store.blob_puts();
-    let out = fx.run("bob", "run", &home, &format!("setbytes text/plain {}\nsetbytesat {other} text/plain {}", "b".repeat(101), "c".repeat(41)));
+    let out = fx.run(
+        "bob",
+        "run",
+        &home,
+        &format!("setbytes text/plain {}\nsetbytesat {other} text/plain {}", "b".repeat(101), "c".repeat(41)),
+    );
     assert_eq!(out.len(), 2, "{out:?}");
     assert!(out.iter().all(|l| code(l) == "quota"), "both entries are refused with quota, not unavailable: {out:?}");
     assert_eq!(fx.store.blob_puts(), puts, "a refusal does not reach put_blob");
@@ -831,7 +1036,8 @@ async fn sb3_the_governed_creation_gate_applies() {
         let want_free = code_of_status(fx.put_bin(&fx.bob, &free, "image/png", b"g").await.status);
         assert_eq!((want_legacy, want_free), ("forbidden", "forbidden"), "[{n}] control: the data plane refuses both");
         let puts = fx.store.blob_puts();
-        let out = fx.run("bob", "run", &home, &format!("setbytesat {legacy} image/png g\nsetbytesat {free} image/png g"));
+        let out =
+            fx.run("bob", "run", &home, &format!("setbytesat {legacy} image/png g\nsetbytesat {free} image/png g"));
         assert_eq!(line_code(&out[0]), want_legacy, "[{n}] legacy: {out:?}");
         assert_eq!(line_code(&out[1]), want_free, "[{n}] free: {out:?}");
         assert_eq!(fx.store.blob_puts(), puts, "[{n}] a gate refusal does not reach put_blob");
@@ -847,7 +1053,11 @@ async fn sb3_the_connector_birth_rule_applies() {
     let (home, conn, plain) = (fx.p("c-home"), "ws/1/connectors/new".to_string(), fx.p("c-plain"));
     fx.seed(&home, json!({"k":"0"}), OPEN).await;
     let r = fx.put_bin(&fx.alice, &conn, "image/png", b"c").await;
-    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "control: the data plane refuses a binary birth under the connector prefix");
+    assert_eq!(
+        r.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "control: the data plane refuses a binary birth under the connector prefix"
+    );
     let want = "connector-birth-ungoverned";
     assert!(String::from_utf8_lossy(&r.body).contains(want), "control: the PUT's problem code is {want}");
     let puts = fx.store.blob_puts();
@@ -889,7 +1099,8 @@ async fn sb3_the_object_count_cap_applies_to_a_creating_write() {
     let carol = token("carol");
     let mut put_codes = Vec::new();
     for i in 0..4 {
-        put_codes.push(code_of_status(fx.put_bin(&carol, &fx.p(&format!("o-put{i}")), "text/plain", b"x").await.status));
+        put_codes
+            .push(code_of_status(fx.put_bin(&carol, &fx.p(&format!("o-put{i}")), "text/plain", b"x").await.status));
     }
     assert_eq!(put_codes, ["ok", "ok", "ok", "quota"], "control: the data plane refuses a create over the cap");
     // Bob creates through the verb: three fit, the fourth is over his cap.
@@ -957,12 +1168,22 @@ async fn sb4_a_trap_discards_the_reference_and_the_blob() {
             let puts = fx.store.blob_puts();
             let r = fx.try_run("bob", "run", &home, &format!("setbytes-trap text/plain {text}"));
             match r {
-                Err(InvokeError::Guest { code, .. }) => assert_eq!(code, "probe-trap", "[{n}] the invocation ended in the probe's trap, not in a refusal of set-bytes"),
+                Err(InvokeError::Guest { code, .. }) => assert_eq!(
+                    code, "probe-trap",
+                    "[{n}] the invocation ended in the probe's trap, not in a refusal of set-bytes"
+                ),
                 other => panic!("[{n}] expected the probe-trap guest error, got {other:?}"),
             }
-            assert_eq!(fx.store.blob_puts(), puts + 1, "[{n}] the write-through reached the store, so the absence below is a reclaim");
+            assert_eq!(
+                fx.store.blob_puts(),
+                puts + 1,
+                "[{n}] the write-through reached the store, so the absence below is a reclaim"
+            );
             assert_eq!(fx.attrs(&home), before, "[{n}] the trap discarded the reference");
-            assert!(!fx.blob_present(&sha256(text.as_bytes())), "[{n}] the invocation's end reclaimed the trapped write's bytes");
+            assert!(
+                !fx.blob_present(&sha256(text.as_bytes())),
+                "[{n}] the invocation's end reclaimed the trapped write's bytes"
+            );
         }
     }
 }
@@ -980,9 +1201,17 @@ async fn sb4_set_and_set_bytes_on_one_object_are_one_commit() {
             let out = fx.run("bob", "run", &home, "set a 2\nsetbytes text/plain both\nset b 3");
             assert_eq!(out, ["ok", "ok", "ok"], "[{n}] {out:?}");
             let a = fx.attrs(&home);
-            assert_eq!((a.get("a"), a.get("b")), (Some(&json!("2")), Some(&json!("3"))), "[{n}] the JSON writes landed: {a:?}");
+            assert_eq!(
+                (a.get("a"), a.get("b")),
+                (Some(&json!("2")), Some(&json!("3"))),
+                "[{n}] the JSON writes landed: {a:?}"
+            );
             assert_eq!(fx.blob_ref(&home).map(|r| r.0), Some(sha256(b"both")), "[{n}] and the reference");
-            assert_eq!(fx.store.attr_writes(&home) - writes, 1, "[{n}] one commit carries the JSON writes and the reference");
+            assert_eq!(
+                fx.store.attr_writes(&home) - writes,
+                1,
+                "[{n}] one commit carries the JSON writes and the reference"
+            );
         }
     }
 }
@@ -1002,7 +1231,11 @@ async fn sb4_a_policy_change_between_call_and_commit_drops_the_write() {
         let park = fx.fault.park_next_get_attrs(&fx.gate());
         let exec = fx.exec.clone();
         let route = format!("{home}:run");
-        let payload = format!("multi\nset b 9\nsetbytes text/plain raced\nsetbytesat {other} text/plain raced\ngetat {} x", fx.gate()).into_bytes();
+        let payload = format!(
+            "multi\nset b 9\nsetbytes text/plain raced\nsetbytesat {other} text/plain raced\ngetat {} x",
+            fx.gate()
+        )
+        .into_bytes();
         let layer = CaptureLayer::new();
         let l2 = layer.clone();
         let th = std::thread::spawn(move || {
@@ -1026,13 +1259,23 @@ async fn sb4_a_policy_change_between_call_and_commit_drops_the_write() {
             assert_eq!(&lines[..3], ["ok", "ok", "ok"], "[{n}] the calls themselves succeeded: {res:?}");
         }
         assert!(fx.blob_ref(&home).is_none(), "[{n}] the commit-time refusal dropped the bound reference");
-        assert!(!fx.attrs(&home).contains_key("b"), "[{n}] and, being denied, the commit wrote nothing of this invocation to the bound object");
+        assert!(
+            !fx.attrs(&home).contains_key("b"),
+            "[{n}] and, being denied, the commit wrote nothing of this invocation to the bound object"
+        );
         if atomic {
-            assert!(fx.blob_ref(&other).is_none(), "[{n}] atomic discards the whole write set, the foreign reference too");
+            assert!(
+                fx.blob_ref(&other).is_none(),
+                "[{n}] atomic discards the whole write set, the foreign reference too"
+            );
             assert!(!fx.blob_present(&sha256(b"raced")), "[{n}] E2: the discarded set's bytes were reclaimed");
         } else {
             // The foreign write committed synchronously at the call, before the policy changed.
-            assert_eq!(fx.blob_ref(&other).map(|r| r.0), Some(sha256(b"raced")), "[{n}] the synchronous foreign write had already committed");
+            assert_eq!(
+                fx.blob_ref(&other).map(|r| r.0),
+                Some(sha256(b"raced")),
+                "[{n}] the synchronous foreign write had already committed"
+            );
             let warned = layer.events().into_iter().any(|e| e.level == "WARN");
             assert!(warned, "[{n}] a dropped commit is logged at WARN");
         }
@@ -1065,14 +1308,24 @@ async fn sb4_a_foreign_write_commits_at_the_call_or_is_discarded_by_a_trap() {
             let foreign = format!("foreign-{}", uniq("f"));
             let r = fx.try_run("bob", "run", &home, &format!("setbytesat-trap {other} text/plain {foreign}"));
             match r {
-                Err(InvokeError::Guest { code, .. }) => assert_eq!(code, "probe-trap", "[{n}] the trap came from the probe: it was not a refused set-bytes-at"),
+                Err(InvokeError::Guest { code, .. }) => assert_eq!(
+                    code, "probe-trap",
+                    "[{n}] the trap came from the probe: it was not a refused set-bytes-at"
+                ),
                 other => panic!("[{n}] expected the probe-trap guest error, got {other:?}"),
             }
             if atomic {
                 assert_eq!(fx.attrs(&other), before, "[{n}] the buffered foreign write was discarded");
-                assert!(!fx.blob_present(&sha256(foreign.as_bytes())), "[{n}] E2: and its bytes were reclaimed at the invocation's end");
+                assert!(
+                    !fx.blob_present(&sha256(foreign.as_bytes())),
+                    "[{n}] E2: and its bytes were reclaimed at the invocation's end"
+                );
             } else {
-                assert_eq!(fx.blob_ref(&other).map(|r| r.0), Some(sha256(foreign.as_bytes())), "[{n}] the synchronous foreign write survived the trap");
+                assert_eq!(
+                    fx.blob_ref(&other).map(|r| r.0),
+                    Some(sha256(foreign.as_bytes())),
+                    "[{n}] the synchronous foreign write survived the trap"
+                );
                 assert!(fx.blob_present(&sha256(foreign.as_bytes())), "[{n}] and so did its bytes");
             }
         }
@@ -1090,7 +1343,11 @@ async fn sb4_atomic_foreign_set_bytes_counts_toward_the_32_path_cap() {
     let ops: Vec<String> = (0..33).map(|i| format!("setbytesat {} text/plain n{i}", fx.p(&format!("n-{i}")))).collect();
     let out = fx.run("bob", "run", &home, &ops.join("\n"));
     assert!(out[..32].iter().all(|l| l == "ok"), "the first 32 distinct paths are buffered: {out:?}");
-    assert_eq!(code(&out[32]), "object-too-large", "the 33rd distinct foreign object is refused (as set-at refuses it): {out:?}");
+    assert_eq!(
+        code(&out[32]),
+        "object-too-large",
+        "the 33rd distinct foreign object is refused (as set-at refuses it): {out:?}"
+    );
     for i in 0..32 {
         assert!(fx.blob_ref(&fx.p(&format!("n-{i}"))).is_some(), "path {i} committed with the invocation");
     }
@@ -1144,7 +1401,14 @@ async fn sb5_the_read_gate_applies_to_the_read_back() {
         let (home, other) = (fx.p("rg-home"), fx.p("rg-other"));
         fx.seed(&home, json!({"a":"1"}), WRITE_ONLY).await;
         fx.seed(&other, json!({"a":"1"}), WRITE_ONLY).await;
-        let out = fx.run("bob", "run", &home, &format!("setbytes text/plain secret\nbytestext\nsetbytesat {other} text/plain secret\nbytesattext {other}"));
+        let out = fx.run(
+            "bob",
+            "run",
+            &home,
+            &format!(
+                "setbytes text/plain secret\nbytestext\nsetbytesat {other} text/plain secret\nbytesattext {other}"
+            ),
+        );
         assert_eq!(out, ["ok", "<none>", "ok", "<none>"], "[{n}] bob wrote but may not read: {out:?}");
         assert!(fx.blob_ref(&home).is_some(), "[{n}] control: the write itself was stored");
     }
@@ -1182,8 +1446,16 @@ async fn sb6_stored_bytes_are_charged_to_the_rows_owner_and_a_runs_as_owner_crea
     // Bob's runs_as=owner verb creates a NEW object: the verb owner (alice) owns and pays for it.
     assert!(fx.attrs(&made).is_empty(), "control: the target does not exist yet");
     assert_eq!(fx.run("bob", "owner", &owned, &format!("setbytesat {made} text/plain {}", "b".repeat(30))), ["ok"]);
-    assert_eq!(fx.attrs(&made).get("$owner").and_then(|v| v.as_str()), Some("alice"), "created under the verb owner's authority");
-    assert_eq!((held("alice"), held("bob")), (90, 0), "the runs-as-owner create is charged to the owner, not the caller");
+    assert_eq!(
+        fx.attrs(&made).get("$owner").and_then(|v| v.as_str()),
+        Some("alice"),
+        "created under the verb owner's authority"
+    );
+    assert_eq!(
+        (held("alice"), held("bob")),
+        (90, 0),
+        "the runs-as-owner create is charged to the owner, not the caller"
+    );
     // Alice is at 90: 41 more bytes (30 -> 71 total on that row) is refused, charged to her though bob invoked it.
     let out = fx.run("bob", "owner", &owned, &format!("setbytesat {made} text/plain {}", "c".repeat(71)));
     assert_eq!(code(&out[0]), "quota", "alice's residency cap refuses the write: {out:?}");
@@ -1191,7 +1463,11 @@ async fn sb6_stored_bytes_are_charged_to_the_rows_owner_and_a_runs_as_owner_crea
     // Shrinking frees room: replacing 30 with 5 leaves 65 held, so a 40-byte row fits (100 = the cap).
     assert_eq!(fx.run("bob", "owner", &owned, &format!("setbytesat {made} text/plain {}", "d".repeat(5))), ["ok"]);
     assert_eq!(held("alice"), 65);
-    assert_eq!(fx.run("bob", "owner", &owned, &format!("setbytesat {made} text/plain {}", "e".repeat(40))), ["ok"], "60 + 40 is exactly the cap");
+    assert_eq!(
+        fx.run("bob", "owner", &owned, &format!("setbytesat {made} text/plain {}", "e".repeat(40))),
+        ["ok"],
+        "60 + 40 is exactly the cap"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1208,7 +1484,11 @@ async fn sb7_a_verb_still_cannot_write_the_blob_reference_properties() {
             let fx = Fx::new(&wasm, b.store.clone(), Opts { atomic, ..Opts::default() }).await;
             let (home, other) = (fx.p("b5-home"), fx.p("b5-other"));
             fx.seed(&home, json!({"a":"1"}), OPEN).await;
-            assert_eq!(fx.put_bin(&fx.alice, &other, "image/png", b"real").await.status, StatusCode::CREATED, "[{n}] setup");
+            assert_eq!(
+                fx.put_bin(&fx.alice, &other, "image/png", b"real").await.status,
+                StatusCode::CREATED,
+                "[{n}] setup"
+            );
             let before = fx.attrs(&other);
             let fake = "e".repeat(64);
             let ops = format!(
@@ -1216,7 +1496,10 @@ async fn sb7_a_verb_still_cannot_write_the_blob_reference_properties() {
             );
             let out = fx.run("bob", "run", &home, &ops);
             assert_eq!(out.len(), 6, "[{n}] {out:?}");
-            assert!(out.iter().all(|l| code(l) == "forbidden"), "[{n}] every write of a $blob* name is refused with forbidden: {out:?}");
+            assert!(
+                out.iter().all(|l| code(l) == "forbidden"),
+                "[{n}] every write of a $blob* name is refused with forbidden: {out:?}"
+            );
             assert_eq!(fx.attrs(&other), before, "[{n}] the stored reference is untouched");
             assert!(!fx.attrs(&home).contains_key("$blob"), "[{n}] and none was minted on the bound object");
         }
@@ -1237,7 +1520,8 @@ async fn sb8_discovery_advertises_object_binary_write() {
         let resp = crate::grants::test_router(&fx.st).oneshot(req).await.unwrap();
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         let doc: Value = serde_json::from_slice(&bytes).expect("discovery json");
-        let features: Vec<&str> = doc["service"]["features"].as_array().expect("features").iter().filter_map(|v| v.as_str()).collect();
+        let features: Vec<&str> =
+            doc["service"]["features"].as_array().expect("features").iter().filter_map(|v| v.as_str()).collect();
         assert!(features.contains(&"object-binary"), "atomic={atomic}: fixture sanity: {features:?}");
         assert!(features.contains(&"object-binary-write"), "atomic={atomic}: features: {features:?}");
     }
@@ -1245,7 +1529,8 @@ async fn sb8_discovery_advertises_object_binary_write() {
 
 #[test]
 fn sb8_schema_declares_object_binary_write() {
-    let schema: Value = serde_json::from_str(include_str!("../../../openapi/x-restact-extension.schema.json")).expect("schema");
+    let schema: Value =
+        serde_json::from_str(include_str!("../../../openapi/x-restact-extension.schema.json")).expect("schema");
     let tokens = schema["$defs"]["featureToken"]["enum"].as_array().expect("featureToken enum");
     assert!(tokens.iter().any(|t| t == "object-binary-write"), "featureToken lacks object-binary-write");
 }
@@ -1274,8 +1559,16 @@ async fn gc_e1_repeated_set_bytes_in_one_invocation_leaves_only_the_last_blob() 
                 &format!("setbytes text/plain {b1}\nsetbytes text/plain {b2}\nsetbytesat {other} text/plain {f1}\nsetbytesat {other} text/plain {f2}"),
             );
             assert_eq!(out, ["ok", "ok", "ok", "ok"], "[{n}] {out:?}");
-            assert_eq!(fx.blob_ref(&home).map(|r| r.0), Some(sha256(b2.as_bytes())), "[{n}] the last bound write is the reference");
-            assert_eq!(fx.blob_ref(&other).map(|r| r.0), Some(sha256(f2.as_bytes())), "[{n}] the last foreign write is the reference");
+            assert_eq!(
+                fx.blob_ref(&home).map(|r| r.0),
+                Some(sha256(b2.as_bytes())),
+                "[{n}] the last bound write is the reference"
+            );
+            assert_eq!(
+                fx.blob_ref(&other).map(|r| r.0),
+                Some(sha256(f2.as_bytes())),
+                "[{n}] the last foreign write is the reference"
+            );
             for (what, gone) in [("the first bound write", &b1), ("the first foreign write", &f1)] {
                 assert!(!fx.blob_present(&sha256(gone.as_bytes())), "[{n}] {what} was reclaimed");
             }
@@ -1312,12 +1605,23 @@ async fn gc_e3_a_committed_child_keeps_its_blob_when_the_parent_traps() {
             fx.deploy(&wasm, "caller", "action", &format!("&object=allow&calls={other}:run")).await;
             let t = uniq("e3");
             let (child, parent) = (format!("child-{t}"), format!("parent-{t}"));
-            let r = fx.try_run("bob", "caller", &home, &format!("call {other}:run setbytes text/plain {child}\nsetbytes text/plain {parent}\ntrap"));
+            let r = fx.try_run(
+                "bob",
+                "caller",
+                &home,
+                &format!("call {other}:run setbytes text/plain {child}\nsetbytes text/plain {parent}\ntrap"),
+            );
             match r {
-                Err(InvokeError::Guest { code, .. }) => assert_eq!(code, "probe-trap", "[{n}] the parent ended in the probe's trap"),
+                Err(InvokeError::Guest { code, .. }) => {
+                    assert_eq!(code, "probe-trap", "[{n}] the parent ended in the probe's trap")
+                }
                 other => panic!("[{n}] expected the probe-trap guest error, got {other:?}"),
             }
-            assert_eq!(fx.blob_ref(&other).map(|r| r.0), Some(sha256(child.as_bytes())), "[{n}] control: the child's reference committed");
+            assert_eq!(
+                fx.blob_ref(&other).map(|r| r.0),
+                Some(sha256(child.as_bytes())),
+                "[{n}] control: the child's reference committed"
+            );
             assert!(fx.blob_present(&sha256(child.as_bytes())), "[{n}] the committed child's blob stays");
             assert_eq!(fx.get("alice", &other).await.body, child.as_bytes(), "[{n}] and is served");
             assert!(fx.blob_ref(&home).is_none(), "[{n}] control: the parent's own write was discarded");
@@ -1352,9 +1656,19 @@ async fn gc_e4_a_hook_that_ends_first_does_not_release_its_callers_pins() {
             Some(sha256(h2.as_bytes())),
             "[{n}] the hook fired and committed its write (without this the case is vacuous)"
         );
-        assert!(!fx.blob_present(&sha256(h1.as_bytes())), "[{n}] the hook's superseded write was reclaimed when the hook ended");
-        assert_eq!(fx.blob_ref(&home).map(|r| r.0), Some(sha256(caller.as_bytes())), "[{n}] the caller's write committed");
-        assert!(fx.blob_present(&sha256(caller.as_bytes())), "[{n}] the hook's end did not reclaim the caller's pending bytes");
+        assert!(
+            !fx.blob_present(&sha256(h1.as_bytes())),
+            "[{n}] the hook's superseded write was reclaimed when the hook ended"
+        );
+        assert_eq!(
+            fx.blob_ref(&home).map(|r| r.0),
+            Some(sha256(caller.as_bytes())),
+            "[{n}] the caller's write committed"
+        );
+        assert!(
+            fx.blob_present(&sha256(caller.as_bytes())),
+            "[{n}] the hook's end did not reclaim the caller's pending bytes"
+        );
         assert_eq!(fx.get("alice", &home).await.body, caller.as_bytes(), "[{n}] and the caller's value is served");
     }
 }
@@ -1371,7 +1685,11 @@ async fn gc_e6_a_read_racing_an_overwrite_re_resolves() {
         let t = uniq("e6");
         let (old, new) = (format!("old-{t}"), format!("new-{t}"));
         let old_sha = sha256(old.as_bytes());
-        assert_eq!(fx.put_bin(&fx.alice, &path, "text/plain", old.as_bytes()).await.status, StatusCode::CREATED, "[{n}] setup PUT");
+        assert_eq!(
+            fx.put_bin(&fx.alice, &path, "text/plain", old.as_bytes()).await.status,
+            StatusCode::CREATED,
+            "[{n}] setup PUT"
+        );
         let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (base, p2, fired2, newb) = (b.store.clone(), path.clone(), fired.clone(), new.clone());
         fx.store.before_get_blob(&old_sha, move || {
@@ -1387,21 +1705,41 @@ async fn gc_e6_a_read_racing_an_overwrite_re_resolves() {
             base.release_blob_pins(&pin.scope, Some(&pin.tree)).expect("release the writer's pin");
         });
         let r = fx.get("alice", &path).await;
-        assert!(fired.load(std::sync::atomic::Ordering::SeqCst), "[{n}] the GET never read the old blob, so the race was not staged");
-        assert_eq!(r.status, StatusCode::OK, "[{n}] a re-resolved read, not a 500: {}", String::from_utf8_lossy(&r.body));
+        assert!(
+            fired.load(std::sync::atomic::Ordering::SeqCst),
+            "[{n}] the GET never read the old blob, so the race was not staged"
+        );
+        assert_eq!(
+            r.status,
+            StatusCode::OK,
+            "[{n}] a re-resolved read, not a 500: {}",
+            String::from_utf8_lossy(&r.body)
+        );
         assert_eq!(r.body, new.as_bytes(), "[{n}] the GET serves the new bytes");
-        assert_eq!(r.headers.get(header::CONTENT_TYPE).map(|v| v.to_str().unwrap()), Some("image/png"), "[{n}] with the new type");
+        assert_eq!(
+            r.headers.get(header::CONTENT_TYPE).map(|v| v.to_str().unwrap()),
+            Some("image/png"),
+            "[{n}] with the new type"
+        );
         // ADR-0148: the tag is keyed, not the sha; a plain GET after the race tags the new value.
         let settled = fx.get("alice", &path).await;
         assert!(r.headers.get(header::ETAG).is_some(), "[{n}] the re-resolved read carries a tag");
-        assert_eq!(r.headers.get(header::ETAG), settled.headers.get(header::ETAG), "[{n}] and it is the new value's tag");
+        assert_eq!(
+            r.headers.get(header::ETAG),
+            settled.headers.get(header::ETAG),
+            "[{n}] and it is the new value's tag"
+        );
 
         // A dangling reference that no overwrite explains: the attributes do not change, so it is a 500.
         // The bytes are lost out of band (hidden by the wrapper), not by a store write: Rule C (U6) refuses
         // a commit that names absent bytes, so the store itself can never plant one.
         let dangling = fx.p("e6-dangling");
         let real = format!("real-{t}");
-        assert_eq!(fx.put_bin(&fx.alice, &dangling, "text/plain", real.as_bytes()).await.status, StatusCode::CREATED, "[{n}] setup PUT");
+        assert_eq!(
+            fx.put_bin(&fx.alice, &dangling, "text/plain", real.as_bytes()).await.status,
+            StatusCode::CREATED,
+            "[{n}] setup PUT"
+        );
         fx.store.hide_blob(&sha256(real.as_bytes()));
         let r = fx.get("alice", &dangling).await;
         assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "[{n}] a genuinely dangling reference is still a 500");
@@ -1428,10 +1766,21 @@ async fn gc_e6_a_read_that_keeps_losing_the_race_answers_503() {
         let path = fx.p("e6-bound");
         let t = uniq("e6b");
         let vals: Vec<String> = (0..5).map(|i| format!("v{i}-{t}")).collect();
-        assert_eq!(fx.put_bin(&fx.alice, &path, "text/plain", vals[0].as_bytes()).await.status, StatusCode::CREATED, "[{n}] setup PUT");
+        assert_eq!(
+            fx.put_bin(&fx.alice, &path, "text/plain", vals[0].as_bytes()).await.status,
+            StatusCode::CREATED,
+            "[{n}] setup PUT"
+        );
         // Each blob read first overwrites the object with the next value, which reclaims the one being read,
         // and arms the same overwrite for the value it just wrote.
-        fn arm(store: Arc<CountingStore>, base: Arc<dyn Store>, path: String, vals: Vec<String>, i: usize, reads: Arc<std::sync::atomic::AtomicUsize>) {
+        fn arm(
+            store: Arc<CountingStore>,
+            base: Arc<dyn Store>,
+            path: String,
+            vals: Vec<String>,
+            i: usize,
+            reads: Arc<std::sync::atomic::AtomicUsize>,
+        ) {
             if i + 1 >= vals.len() {
                 return;
             }
@@ -1452,7 +1801,12 @@ async fn gc_e6_a_read_that_keeps_losing_the_race_answers_503() {
         let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         arm(fx.store.clone(), b.store.clone(), path.clone(), vals.clone(), 0, reads.clone());
         let r = fx.get("alice", &path).await;
-        assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "[{n}] three lost races answer 503: {}", String::from_utf8_lossy(&r.body));
+        assert_eq!(
+            r.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "[{n}] three lost races answer 503: {}",
+            String::from_utf8_lossy(&r.body)
+        );
         assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 3, "[{n}] exactly three attempts");
     }
 }
@@ -1471,7 +1825,12 @@ async fn gc_a_commit_refused_for_a_reclaimed_blob_answers_503() {
             let bytes = format!("put-{t}");
             fx.store.reclaim_before_next_commit();
             let r = fx.put_bin(&fx.alice, &put, "text/plain", bytes.as_bytes()).await;
-            assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "[{n}] the binary PUT: {}", String::from_utf8_lossy(&r.body));
+            assert_eq!(
+                r.status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "[{n}] the binary PUT: {}",
+                String::from_utf8_lossy(&r.body)
+            );
             assert!(fx.blob_ref(&put).is_none(), "[{n}] no reference was committed by the refused PUT");
             assert!(!fx.blob_present(&sha256(bytes.as_bytes())), "[{n}] and no blob is left behind");
 
@@ -1501,7 +1860,12 @@ async fn gc_a_tree_that_pinned_nothing_does_not_release() {
         fx.run("bob", "run", &home, &format!("setat {home} k 1\nget {home}"));
         assert_eq!(fx.store.pin_releases(), before, "[{}] a JSON-only invocation makes no release call", b.name);
         fx.run("bob", "run", &home, "setbytes text/plain rel-bytes");
-        assert_eq!(fx.store.pin_releases(), before + 1, "[{}] an invocation that wrote bytes releases its tree once", b.name);
+        assert_eq!(
+            fx.store.pin_releases(),
+            before + 1,
+            "[{}] an invocation that wrote bytes releases its tree once",
+            b.name
+        );
     }
 }
 

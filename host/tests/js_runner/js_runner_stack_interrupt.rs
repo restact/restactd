@@ -67,7 +67,11 @@ fn c57f61a1_iterator_helper_chain_ends_as_the_stack_limit() {
 
 /// a4727f8: `instanceof` through a long bound chain with no `Symbol.hasInstance` recurses once per link.
 fn ca4727f8_instanceof_through_a_long_bound_chain_ends_as_the_stack_limit() {
-    check("instanceof", &format!("function invoke(i){{ {} return String({{}} instanceof f); }}", CHAINS[1].1), STACK_LIMIT);
+    check(
+        "instanceof",
+        &format!("function invoke(i){{ {} return String({{}} instanceof f); }}", CHAINS[1].1),
+        STACK_LIMIT,
+    );
 }
 
 /// 5dfe7c8: the realm of a long bound or proxy chain is found by recursion; the fix walks it in a loop, so the
@@ -102,7 +106,11 @@ fn ccfb7229_freeing_a_long_symbol_chain_does_not_overflow_the_stack() {
         .filter_map(|(name, script)| {
             let r = call(script, Opts::default())?;
             let a = answer(&r);
-            let ok = if name == "WeakMap value chain" { a == "ok:symbol:undefined" } else { a == "ok:symbol:undefined" && r.logged("value:symbol:undefined") };
+            let ok = if name == "WeakMap value chain" {
+                a == "ok:symbol:undefined"
+            } else {
+                a == "ok:symbol:undefined" && r.logged("value:symbol:undefined")
+            };
             (!ok).then(|| format!("{name}: the call ended as {a} (fuel used {}, logs {:?})", r.fuel_used, r.logs))
         })
         .collect();
@@ -129,7 +137,12 @@ fn ccfb7229_mixed_weak_records_clear_the_key_and_keep_the_held_value() {
         var v = before + ':' + typeof ref.deref() + ':' + typeof valueRef.deref(); log('value:' + v); return v; }";
     let Some(r) = call(script, Opts::default()) else { return };
     let a = answer(&r);
-    assert!(a == "ok:symbol:undefined:symbol" && r.logged("value:symbol:undefined:symbol"), "mixed records: the call ended as {a} (fuel used {}, logs {:?})", r.fuel_used, r.logs);
+    assert!(
+        a == "ok:symbol:undefined:symbol" && r.logged("value:symbol:undefined:symbol"),
+        "mixed records: the call ended as {a} (fuel used {}, logs {:?})",
+        r.fuel_used,
+        r.logs
+    );
 }
 
 /// Sloppy code (a `with` object, a variable a direct eval declares) is reachable through the `Function` constructor.
@@ -141,7 +154,10 @@ fn sloppy(body: &str) -> String {
 /// cannot end it by trapping in the clock import.
 fn c5fd1959_a_with_branch_loop_reads_the_clock() {
     let script = sloppy("eval('for(;;) var x = 0;')");
-    let Some(r) = call(&script, Opts { trap_after_marker: Some(TRAP_AT), fuel: 1_500_000_000, ..Opts::default() }) else { return };
+    let Some(r) = call(&script, Opts { trap_after_marker: Some(TRAP_AT), fuel: 1_500_000_000, ..Opts::default() })
+    else {
+        return;
+    };
     assert!(r.marker.is_some(), "the hot marker never fired ({:?})", r.outcome);
     assert_eq!(
         r.outcome,
@@ -257,7 +273,5 @@ fn js_runner_stack_interrupt_batch_02() {
 
 #[test]
 fn js_runner_stack_interrupt_batch_03() {
-    batch!(
-        a_trip_inside_a_swallowing_builtin_ends_the_call_as_cpu_budget,
-    );
+    batch!(a_trip_inside_a_swallowing_builtin_ends_the_call_as_cpu_budget,);
 }

@@ -28,9 +28,9 @@ use crate::compile_child::ChildConfig;
 use crate::executors::Executor;
 use crate::process_exec::ProcessExecutor;
 use crate::store::{fs_store_root, FsStore, Store};
-use crate::tests::fault_store_tests::FaultStore;
 use crate::tests::compile_deploy_tests::{read_lines, script, wat_unique};
 use crate::tests::compile_lazy_tests::stub_exe;
+use crate::tests::fault_store_tests::FaultStore;
 use crate::wasm_exec::{VerbKind, WasmtimeExecutor};
 
 const STORED_DETAIL: &str = "the stored component could not be compiled within this host's compile limits";
@@ -87,7 +87,9 @@ struct Rig {
 
 fn cache_cfg(dir: &Path) -> CompileCacheConfig {
     let root = dir.join("cc").to_string_lossy().into_owned();
-    CompileCacheConfig::resolve(move |k| (k == "RESTACT_COMPILE_CACHE_DIR").then(|| root.clone())).expect("not fatal").expect("enabled")
+    CompileCacheConfig::resolve(move |k| (k == "RESTACT_COMPILE_CACHE_DIR").then(|| root.clone()))
+        .expect("not fatal")
+        .expect("enabled")
 }
 
 impl Rig {
@@ -116,7 +118,10 @@ impl Rig {
             None => store.clone(),
         };
         let mut inner = WasmtimeExecutor::new_with_compile_cache(seen, cache.then(|| cache_cfg(dir.path()))).unwrap();
-        let child = ChildConfig::new(stub_exe(child_dir.path())).memory_mb(128).cpu_seconds(2).deadline(Duration::from_secs(120));
+        let child = ChildConfig::new(stub_exe(child_dir.path()))
+            .memory_mb(128)
+            .cpu_seconds(2)
+            .deadline(Duration::from_secs(120));
         inner.set_compile_mode(crate::compile_child::CompileMode::Child(child));
         inner.set_compile_scheduler(crate::compile_cache::sched::Scheduler::new(slots, 2));
         if let Some(c) = ceiling {
@@ -204,7 +209,8 @@ impl Rig {
 
     /// The K_b the request frame handed the worker.
     fn boot_key(&self) -> Vec<u8> {
-        let b64 = self.request()["artifact_key_b64"].as_str().expect("the request carries `artifact_key_b64`").to_string();
+        let b64 =
+            self.request()["artifact_key_b64"].as_str().expect("the request carries `artifact_key_b64`").to_string();
         base64::engine::general_purpose::STANDARD.decode(b64).unwrap()
     }
 }
@@ -271,7 +277,11 @@ fn an_artifact_ask_is_answered_with_boot_key_bytes_the_worker_can_open() {
         assert_eq!(ans["fields"]["outcome"], json!("entry"), "ask {i}: {ans}");
         assert!(ans["tail_len"].as_u64().unwrap() > 0, "ask {i} carries the entry as its tail: {ans}");
         let entry = r.tail(i + 1);
-        assert_eq!(r.opens(&r.boot_key(), &bytes, &entry), Ok(()), "ask {i}: the entry opens under the K_b the request carried");
+        assert_eq!(
+            r.opens(&r.boot_key(), &bytes, &entry),
+            Ok(()),
+            "ask {i}: the entry opens under the K_b the request carried"
+        );
         assert_eq!(r.opens(&r.k(), &bytes, &entry), Err(Error::Tag), "ask {i}: and never under K");
     }
     assert_eq!(r.spawned(), 1, "one compile for two asks: the second is a hit");
@@ -303,10 +313,15 @@ fn a_malformed_query_is_a_protocol_fault_decided_before_any_compile() {
         ("a fp that is not the parent's", q(json!(&sha), json!(wrong_fp))),
     ];
     let n = bad.len();
-    r.sends(bad.into_iter().enumerate().map(|(i, (_, mut q))| {
-        q["id"] = json!(i + 1);
-        q
-    }).collect());
+    r.sends(
+        bad.into_iter()
+            .enumerate()
+            .map(|(i, (_, mut q))| {
+                q["id"] = json!(i + 1);
+                q
+            })
+            .collect(),
+    );
     r.invoke("alice").expect("a fault is an answer, the exchange goes on");
     let a = r.answers();
     assert_eq!(a.len(), n, "every query was answered: {a:?}");
@@ -331,7 +346,11 @@ fn a_fingerprint_mismatch_fails_internal_and_logs_both_prints() {
     let _g = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
     r.invoke("alice").unwrap();
     let a = r.answers();
-    assert_eq!((a[0]["fields"]["ok"].clone(), a[0]["fields"]["code"].clone()), (json!(false), json!("internal")), "{a:?}");
+    assert_eq!(
+        (a[0]["fields"]["ok"].clone(), a[0]["fields"]["code"].clone()),
+        (json!(false), json!("internal")),
+        "{a:?}"
+    );
     let (mine, theirs8) = (r.fp.prefix(), &theirs[..16]);
     let logged = layer.events().into_iter().any(|e| {
         let all = e.fields.values().cloned().collect::<Vec<_>>().join(" ");
@@ -350,7 +369,11 @@ fn a_missing_blob_answers_missing_not_failed_and_compiles_nothing() {
     r.invoke("alice").unwrap();
     let a = r.answers();
     assert_eq!(a.len(), 1, "{a:?}");
-    assert_eq!((a[0]["fields"]["ok"].clone(), a[0]["fields"]["outcome"].clone()), (json!(true), json!("missing")), "{a:?}");
+    assert_eq!(
+        (a[0]["fields"]["ok"].clone(), a[0]["fields"]["outcome"].clone()),
+        (json!(true), json!("missing")),
+        "{a:?}"
+    );
     assert_eq!(a[0]["tail_len"], json!(0));
     assert_eq!(r.spawned(), 0);
 }
@@ -419,7 +442,11 @@ fn a_charge_refusal_is_remembered_so_a_second_ask_spawns_no_child() {
     for (i, ans) in a.iter().enumerate() {
         assert!(is_failed(ans), "ask {i}: {ans}");
         assert_eq!(ans["fields"]["class"], json!("refused"), "ask {i}");
-        assert_eq!(ans["fields"]["charge"], json!(true), "ask {i}: the worker can tell a charge refusal from a compile limit");
+        assert_eq!(
+            ans["fields"]["charge"],
+            json!(true),
+            "ask {i}: the worker can tell a charge refusal from a compile limit"
+        );
         assert_eq!(
             ans["fields"]["detail"].as_str().unwrap_or_default(),
             crate::wasm_exec::component_charge::ceiling_detail(1),
@@ -482,8 +509,15 @@ fn a_second_ask_in_one_exchange_is_a_reload() {
 }
 
 fn a_reload_takes_the_requests_principals_ring_turn_whatever_the_query_names() {
-    let queued = second_ask_queues_as(json!({"principal": "mallory", "subject": "mallory", "ring_key": "mallory", "key": "mallory"}), "alice");
-    assert_eq!(queued, vec!["alice".to_string()], "the ring key is `pre_cache::ring_key(load_key_of(principal))`, never a member of the query");
+    let queued = second_ask_queues_as(
+        json!({"principal": "mallory", "subject": "mallory", "ring_key": "mallory", "key": "mallory"}),
+        "alice",
+    );
+    assert_eq!(
+        queued,
+        vec!["alice".to_string()],
+        "the ring key is `pre_cache::ring_key(load_key_of(principal))`, never a member of the query"
+    );
 }
 
 fn a_first_ask_cannot_claim_the_reload_class() {
@@ -509,7 +543,11 @@ fn a_first_ask_cannot_claim_the_reload_class() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(sched.priority_waiters(), 1);
-    assert!(sched.queued_keys().is_empty(), "a first ask takes its own turn, not a ring turn: {:?}", sched.queued_keys());
+    assert!(
+        sched.queued_keys().is_empty(),
+        "a first ask takes its own turn, not a ring turn: {:?}",
+        sched.queued_keys()
+    );
     drop(lease);
     run.join().unwrap().expect("the first ask compiles once the slot frees");
     assert_eq!(rr.answers().len(), 1);
@@ -524,7 +562,10 @@ fn the_257th_artifact_query_fails_internal_and_reaps_the_worker() {
     r.sends(qs);
     let t = Instant::now();
     let err = r.invoke("alice").expect_err("the 257th query ends the exchange");
-    assert!(matches!(&err, crate::wasm_exec::InvokeError::Remote { status: 500, code, .. } if code == "internal"), "{err:?}");
+    assert!(
+        matches!(&err, crate::wasm_exec::InvokeError::Remote { status: 500, code, .. } if code == "internal"),
+        "{err:?}"
+    );
     assert_eq!(r.answers().len(), 256, "256 queries were answered, the 257th was not");
     assert!(t.elapsed() < Duration::from_secs(30), "{:?}", t.elapsed());
     let pid: u32 = std::fs::read_to_string(r.out.join("pid")).unwrap().trim().parse().unwrap();
@@ -587,7 +628,12 @@ fn padded_to(base: &[u8], total: usize) -> Vec<u8> {
     let size = total - base.len() - 5;
     let mut out = base.to_vec();
     out.push(0);
-    out.extend([0x80 | (size & 0x7f) as u8, 0x80 | ((size >> 7) & 0x7f) as u8, 0x80 | ((size >> 14) & 0x7f) as u8, ((size >> 21) & 0x7f) as u8]);
+    out.extend([
+        0x80 | (size & 0x7f) as u8,
+        0x80 | ((size >> 7) & 0x7f) as u8,
+        0x80 | ((size >> 14) & 0x7f) as u8,
+        ((size >> 21) & 0x7f) as u8,
+    ]);
     out.extend([1, b'x']);
     out.resize(total, 0);
     assert_eq!(out.len(), total);
@@ -607,7 +653,10 @@ fn an_oversized_blob_is_refused_before_it_is_read() {
     let f = std::fs::File::create(&path).unwrap();
     f.set_len(1 << 30).unwrap();
     drop(f);
-    assert!(std::fs::metadata(&path).unwrap().len() > cap as u64, "the planted blob is over the cap (the blob path is the store's)");
+    assert!(
+        std::fs::metadata(&path).unwrap().len() > cap as u64,
+        "the planted blob is over the cap (the blob path is the store's)"
+    );
     r.sends(vec![r.query(1, &sha)]);
     let t = Instant::now();
     r.invoke("alice").unwrap();
@@ -616,7 +665,10 @@ fn an_oversized_blob_is_refused_before_it_is_read() {
     assert!(is_failed(&a[0]), "ok:true with outcome failed: {a:?}");
     assert_eq!(a[0]["fields"]["class"], json!("refused"), "{a:?}");
     let detail = a[0]["fields"]["detail"].as_str().unwrap_or_default();
-    assert!(!detail.is_empty() && !detail.contains("alice") && !detail.contains(&sha), "a fixed detail naming no principal or path: {detail:?}");
+    assert!(
+        !detail.is_empty() && !detail.contains("alice") && !detail.contains(&sha),
+        "a fixed detail naming no principal or path: {detail:?}"
+    );
     assert_eq!(a[0]["tail_len"], json!(0));
     assert_eq!(r.spawned(), 0, "no compile child");
     assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
@@ -630,7 +682,12 @@ fn a_blob_exactly_at_the_cap_is_still_compiled_and_served() {
     r.sends(vec![r.query(1, &sha)]);
     r.invoke("alice").unwrap();
     let a = r.answers();
-    assert_eq!(a[0]["fields"]["outcome"], json!("entry"), "a blob of exactly {cap} bytes is served: {}", a[0]["fields"]);
+    assert_eq!(
+        a[0]["fields"]["outcome"],
+        json!("entry"),
+        "a blob of exactly {cap} bytes is served: {}",
+        a[0]["fields"]
+    );
     assert_eq!(r.opens(&r.boot_key(), &bytes, &r.tail(1)), Ok(()));
     assert_eq!(r.spawned(), 1);
 }
@@ -651,7 +708,11 @@ fn a_blob_read_error_answers_missing_and_logs_one_warn() {
     assert!(fault.injected() > 0, "the armed read error fired, so this cell is not vacuous");
     let a = r.answers();
     assert_eq!(a.len(), 1, "{a:?}");
-    assert_eq!((a[0]["fields"]["ok"].clone(), a[0]["fields"]["outcome"].clone()), (json!(true), json!("missing")), "{a:?}");
+    assert_eq!(
+        (a[0]["fields"]["ok"].clone(), a[0]["fields"]["outcome"].clone()),
+        (json!(true), json!("missing")),
+        "{a:?}"
+    );
     assert_eq!(a[0]["tail_len"], json!(0));
     assert_eq!(r.spawned(), 0, "nothing compiled");
     assert!(!r.entry_path(&sha).exists(), "nothing stored");

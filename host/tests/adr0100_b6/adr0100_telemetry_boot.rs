@@ -59,8 +59,7 @@ fn js_runner_path() -> Option<PathBuf> {
         }
     }
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let default =
-        manifest.join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+    let default = manifest.join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
     if default.exists() {
         Some(default)
     } else {
@@ -224,7 +223,8 @@ impl HostProc {
 
     fn deploy_js(&self, route: &str, kind: &str, src: &str) -> u16 {
         let url = format!("{}/v1/modules", self.base);
-        let req = http().post(&url)
+        let req = http()
+            .post(&url)
             .header("Content-Type", "text/javascript")
             .query("verb", route)
             .query("kind", kind)
@@ -412,10 +412,7 @@ fn adr0100_t1b_sdk_disabled_boot_line_with_and_without_endpoint() {
     {
         let host = HostProc::start(
             None,
-            &[
-                ("OTEL_SDK_DISABLED", "true"),
-                ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:9"),
-            ],
+            &[("OTEL_SDK_DISABLED", "true"), ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:9")],
         );
         host.settle();
         let stderr = host.stderr_text();
@@ -472,8 +469,7 @@ fn adr0100_t1c_endpoint_set_selects_otel_feature_not_compiled_cell() {
 // (the `adr0100_c7a_*` pins cover that side).
 #[cfg(not(feature = "otel"))]
 fn adr0100_t1d_per_signal_traces_endpoint_alone_counts_as_an_endpoint() {
-    let host =
-        HostProc::start(None, &[("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://127.0.0.1:9")]);
+    let host = HostProc::start(None, &[("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://127.0.0.1:9")]);
     host.settle();
     let stderr = host.stderr_text();
     let telemetry_lines = lines_starting_with(&stderr, "telemetry:");
@@ -548,15 +544,9 @@ fn adr0100_t3i_access_log_line_is_byte_identical_baseline() {
     // formatter prepended a target or span prefix (`restact.access: access …`),
     // which is exactly the regression this gate exists to catch (ADR-0100 D3,
     // RA6). The line must START with the grammar and end with `status=200`.
-    let access_lines: Vec<&str> = stderr
-        .lines()
-        .filter(|l| l.contains("access method=GET path=/v1 subject="))
-        .collect();
-    assert_eq!(
-        access_lines.len(),
-        1,
-        "exactly one access line expected; full stderr:\n{stderr}"
-    );
+    let access_lines: Vec<&str> =
+        stderr.lines().filter(|l| l.contains("access method=GET path=/v1 subject=")).collect();
+    assert_eq!(access_lines.len(), 1, "exactly one access line expected; full stderr:\n{stderr}");
     let line = access_lines[0];
     assert!(
         line.starts_with("access method=GET path=/v1 subject=") && line.ends_with(" status=200"),
@@ -588,9 +578,9 @@ fn adr0100_t3ii_fatal_boot_refusal_line_is_byte_identical_baseline() {
     // check would still pass if the formatter prepended `restactd: `
     // or a target/span prefix, exactly the regression T3 exists to catch.
     assert!(
-        stderr.lines().any(|l| l.starts_with(
-            "fatal: RESTACT_GOVERNED_CREATION=1 requires RESTACT_POLICY_INHERITANCE=1"
-        )),
+        stderr
+            .lines()
+            .any(|l| l.starts_with("fatal: RESTACT_GOVERNED_CREATION=1 requires RESTACT_POLICY_INHERITANCE=1")),
         "the fatal: line's text must be unchanged by the telemetry conversion; full stderr:\n{stderr}"
     );
 }
@@ -630,15 +620,9 @@ fn adr0100_t3iii_guest_log_line_is_byte_identical_baseline() {
 
 fn adr0100_i4_invalid_restact_log_filter_is_a_fatal_boot_refusal() {
     let (stderr, status) = spawn_expect_fast_exit(&[("RESTACT_LOG", "=debug")]);
-    assert_eq!(
-        status.code(),
-        Some(1),
-        "an invalid RESTACT_LOG filter must refuse to boot; full stderr:\n{stderr}"
-    );
+    assert_eq!(status.code(), Some(1), "an invalid RESTACT_LOG filter must refuse to boot; full stderr:\n{stderr}");
     assert!(
-        stderr
-            .lines()
-            .any(|l| l.starts_with("fatal: telemetry initialization failed:")),
+        stderr.lines().any(|l| l.starts_with("fatal: telemetry initialization failed:")),
         "expected a `fatal: telemetry initialization failed: …` line; full stderr:\n{stderr}"
     );
     assert!(
@@ -678,15 +662,11 @@ fn adr0100_t4_json_format_every_line_after_boot_parses_and_access_message_matche
         // is an ordinary JSON event like every other converted line, and
         // tolerating it here would hide a real regression if it (or any
         // other line) ever reverted to plain `eprintln!` text.
-        let v: serde_json::Value = serde_json::from_str(line).unwrap_or_else(|e| {
-            panic!("RESTACT_LOG_FORMAT=json: line did not parse as JSON ({e}): {line:?}")
-        });
+        let v: serde_json::Value = serde_json::from_str(line)
+            .unwrap_or_else(|e| panic!("RESTACT_LOG_FORMAT=json: line did not parse as JSON ({e}): {line:?}"));
         let obj = v.as_object().unwrap_or_else(|| panic!("expected a JSON object, got: {line}"));
         for field in ["level", "target", "message"] {
-            assert!(
-                obj.contains_key(field),
-                "JSON line missing required field `{field}`: {line}"
-            );
+            assert!(obj.contains_key(field), "JSON line missing required field `{field}`: {line}");
         }
         if let Some(msg) = obj.get("message").and_then(|m| m.as_str()) {
             if msg.starts_with("access method=GET path=/v1 subject=") {
@@ -726,15 +706,14 @@ fn adr0100_t5_restact_log_error_hides_access_but_not_fatal() {
     // hidden by the same filter. Already true today (fatal is unconditional,
     // unaffected by an as-yet-nonexistent filter); must stay true.
     {
-        let (stderr, status) =
-            spawn_expect_fast_exit(&[("RESTACT_LOG", "error"), ("RESTACT_GOVERNED_CREATION", "1")]);
+        let (stderr, status) = spawn_expect_fast_exit(&[("RESTACT_LOG", "error"), ("RESTACT_GOVERNED_CREATION", "1")]);
         assert_eq!(status.code(), Some(1), "the boot refusal must still occur; stderr:\n{stderr}");
         // R-B4-8 (review M5): same anchored form as T3(ii) — line-anchored,
         // not a substring.
         assert!(
-            stderr.lines().any(|l| l.starts_with(
-                "fatal: RESTACT_GOVERNED_CREATION=1 requires RESTACT_POLICY_INHERITANCE=1"
-            )),
+            stderr
+                .lines()
+                .any(|l| l.starts_with("fatal: RESTACT_GOVERNED_CREATION=1 requires RESTACT_POLICY_INHERITANCE=1")),
             "RESTACT_LOG=error must not hide a fatal: line; full stderr:\n{stderr}"
         );
     }
@@ -751,11 +730,7 @@ fn adr0100_t5_restact_log_error_hides_access_but_not_fatal() {
 
 fn adr0100_m6_get_sse_access_line_is_logged() {
     let host = HostProc::start(None, &[("RESTACT_ACCESS_LOG", "1")]);
-    assert_eq!(
-        host.put_url("/v1/m6sse/1", r#"{"v":"1"}"#),
-        201,
-        "seed object PUT should succeed"
-    );
+    assert_eq!(host.put_url("/v1/m6sse/1", r#"{"v":"1"}"#), 201, "seed object PUT should succeed");
     assert_eq!(
         host.get_sse_url("/v1/m6sse/1"),
         200,
@@ -764,11 +739,7 @@ fn adr0100_m6_get_sse_access_line_is_logged() {
     host.settle();
     let stderr = host.stderr_text();
     let sse_lines = lines_starting_with(&stderr, "access method=GET-SSE path=");
-    assert_eq!(
-        sse_lines.len(),
-        1,
-        "exactly one `access method=GET-SSE path=…` line expected; full stderr:\n{stderr}"
-    );
+    assert_eq!(sse_lines.len(), 1, "exactly one `access method=GET-SSE path=…` line expected; full stderr:\n{stderr}");
 }
 
 // ═════════════════════════════════════════════════════════════════════════
@@ -779,8 +750,7 @@ fn adr0100_m6_get_sse_access_line_is_logged() {
 
 fn read_src(rel: &str) -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel);
-    std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()))
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()))
 }
 
 /// T6(i) — RED today via `telemetry.rs`'s EXISTENCE assertion (the one
@@ -819,10 +789,7 @@ fn adr0100_t6i_telemetry_rs_exists_with_exactly_one_restact_worker_read() {
     let egress_count = read_src("src/egress.rs").matches("\"RESTACT_WORKER\"").count();
     assert_eq!(lib_count, 1, "lib.rs's `run` keeps one RESTACT_WORKER read");
     assert_eq!(boot_count, 1, "boot.rs's `env_wants_cross_process_locks` carries the other RESTACT_WORKER read");
-    assert_eq!(
-        wasm_exec_count, 1,
-        "wasm_exec.rs's pre-existing RESTACT_WORKER read must stay at 1"
-    );
+    assert_eq!(wasm_exec_count, 1, "wasm_exec.rs's pre-existing RESTACT_WORKER read must stay at 1");
     assert_eq!(egress_count, 1, "egress.rs's pre-existing RESTACT_WORKER read must stay at 1");
 }
 
@@ -836,9 +803,7 @@ fn process_exec_test_only_windows(text: &str) -> Vec<(usize, usize)> {
         .expect("process_exec.rs must keep a #[cfg(test)] WORKER_NEVER list");
     let never_end = never + text[never..].find("\n];").expect("WORKER_NEVER has no end") + 3;
     windows.push((never, never_end));
-    let tests = text
-        .find("#[cfg(test)]\nmod tests {")
-        .expect("process_exec.rs must keep its #[cfg(test)] mod tests");
+    let tests = text.find("#[cfg(test)]\nmod tests {").expect("process_exec.rs must keep its #[cfg(test)] mod tests");
     let tests_end = tests + text[tests..].find("\n}\n").expect("mod tests has no closing brace") + 3;
     windows.push((tests, tests_end));
     windows
@@ -891,9 +856,7 @@ fn adr0100_t6iii_worker_spawn_allowlist_keeps_otel_out() {
         text.contains("#[test]\n    fn no_otel_spelling_the_parent_holds_reaches_a_worker()"),
         "the process_exec.rs unit test that proves no OTEL spelling reaches a worker is gone"
     );
-    let start = text
-        .find("fn worker_command_from(")
-        .expect("process_exec.rs must keep `worker_command_from`");
+    let start = text.find("fn worker_command_from(").expect("process_exec.rs must keep `worker_command_from`");
     let body: String = text[start..(start + 3000).min(text.len())]
         .lines()
         .filter(|l| !l.trim_start().starts_with("//"))
@@ -972,11 +935,10 @@ fn adr0100_b5b_json_format_access_line_for_the_object_collection_get_has_a_nonem
             access_trace_id = v.get("trace_id").and_then(|s| s.as_str()).map(str::to_string);
         }
     }
-    let access_span_id = access_span_id
-        .unwrap_or_else(|| panic!("expected a JSON access line for GET /v1; full stderr:\n{stderr}"));
+    let access_span_id =
+        access_span_id.unwrap_or_else(|| panic!("expected a JSON access line for GET /v1; full stderr:\n{stderr}"));
     assert!(
-        !access_span_id.is_empty()
-            && access_span_id.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+        !access_span_id.is_empty() && access_span_id.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
         "GET /v1's access line must carry a non-empty LOWERCASE-hex span_id once the request is \
          wrapped in a span (ADR-0100 B.5b — router-wide http.server, B3); got {access_span_id:?}; \
          full stderr:\n{stderr}"
@@ -1023,7 +985,8 @@ fn mcp_initialize(host: &HostProc) -> u16 {
             "clientInfo": {"name": "adr0100-d3-test", "version": "0.0.0"}
         }
     });
-    let resp = http().post(&url)
+    let resp = http()
+        .post(&url)
         .header("Content-Type", "application/json")
         .header("Accept", "application/json, text/event-stream")
         .header("mcp-protocol-version", "2025-11-25")
@@ -1038,11 +1001,7 @@ fn mcp_initialize(host: &HostProc) -> u16 {
 /// targets.
 fn adr0100_d3_default_filter_hides_third_party_info_events() {
     let host = HostProc::start(None, &[("RESTACT_MCP", "1")]);
-    assert_eq!(
-        mcp_initialize(&host),
-        200,
-        "the initialize call itself must succeed"
-    );
+    assert_eq!(mcp_initialize(&host), 200, "the initialize call itself must succeed");
     host.settle();
     let stderr = host.stderr_text();
     assert!(
@@ -1058,11 +1017,7 @@ fn adr0100_d3_default_filter_hides_third_party_info_events() {
 /// event DOES reach stderr once an operator asks for `info` by name.
 fn adr0100_d3_explicit_restact_log_info_still_admits_third_party_events() {
     let host = HostProc::start(None, &[("RESTACT_MCP", "1"), ("RESTACT_LOG", "info")]);
-    assert_eq!(
-        mcp_initialize(&host),
-        200,
-        "the initialize call itself must succeed"
-    );
+    assert_eq!(mcp_initialize(&host), 200, "the initialize call itself must succeed");
     host.settle();
     let stderr = host.stderr_text();
     assert!(
@@ -1129,9 +1084,7 @@ fn adr0100_telemetry_boot_batch_04() {
 
 #[test]
 fn adr0100_telemetry_boot_batch_05() {
-    batch!(
-        adr0100_d3_default_filter_still_admits_restact_access,
-    );
+    batch!(adr0100_d3_default_filter_still_admits_restact_access,);
 }
 
 #[cfg(not(feature = "otel"))]
