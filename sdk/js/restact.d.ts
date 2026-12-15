@@ -49,7 +49,8 @@
  * Write one line to the host log at info level. Takes any number of values of any type, joined with a space:
  * a string as itself, an Error as its name, message and stack, a function as [Function: name], a symbol as
  * Symbol(description), any other object as its JSON, anything else as String(value). A value that cannot be
- * formatted (an object with a cycle, a toJSON that throws) throws, and nothing is written.
+ * formatted (an object with a cycle, a toJSON that throws) throws, and nothing is written. A line is cut at 64 KiB,
+ * and the host drops a line over its own cap (4096 bytes by default) whole.
  */
 declare function log(...data: unknown[]): void;
 

@@ -3,10 +3,13 @@
 //! double below, which records each line; the release component never compiles this file.
 use std::cell::RefCell;
 
-use super::{run, LogLevel};
+use super::{run, run_with_tick_cap, LogLevel, LOG_LINE_MAX_BYTES};
+
+/// The lines a thread logged, each with its level.
+type Lines = Vec<(&'static str, String)>;
 
 thread_local! {
-    static LINES: RefCell<Vec<(&'static str, String)>> = const { RefCell::new(Vec::new()) };
+    static LINES: RefCell<Lines> = const { RefCell::new(Vec::new()) };
 }
 
 /// Stands in for the `host.log` import in native tests.
@@ -21,19 +24,19 @@ pub(crate) fn log(level: LogLevel, message: &str) {
     LINES.with(|l| l.borrow_mut().push((level, message.to_string())));
 }
 
-fn take() -> Vec<(&'static str, String)> {
+fn take() -> Lines {
     LINES.with(|l| std::mem::take(&mut *l.borrow_mut()))
 }
 
 /// Runs `body` as the body of `invoke` and returns its result and the lines it logged.
-fn logged(body: &str) -> (String, Vec<(&'static str, String)>) {
+fn logged(body: &str) -> (String, Lines) {
     take();
     let script = format!("function invoke(i) {{ {body} }}");
     let out = run(script.as_bytes(), b"").unwrap_or_else(|e| panic!("{body}: {}: {}", e.code, e.message));
     (String::from_utf8(out).unwrap(), take())
 }
 
-fn lines(v: &[(&'static str, &str)]) -> Vec<(&'static str, String)> {
+fn lines(v: &[(&'static str, &str)]) -> Lines {
     v.iter().map(|(l, m)| (*l, m.to_string())).collect()
 }
 
@@ -96,4 +99,53 @@ fn a_value_that_cannot_be_formatted_throws_and_logs_nothing() {
     );
     assert_eq!(out, r#"[true,"nope"]"#);
     assert!(got.is_empty(), "{got:?}");
+}
+
+#[test]
+fn a_long_line_is_cut_at_the_bound_and_later_arguments_are_still_formatted() {
+    let (_, got) = logged("var s = 'x'.repeat(40000); log(s, s, s, 'tail'); log('\u{e9}'.repeat(40000)); return 'ok';");
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_eq!(got[0].1.len(), LOG_LINE_MAX_BYTES);
+    assert!(got[0].1.starts_with(&format!("{} x", "x".repeat(40000))), "the second argument follows a space");
+    // A two-byte character is never split: the cut lands on the boundary below the bound.
+    assert_eq!(got[1].1.len(), LOG_LINE_MAX_BYTES);
+    assert!(got[1].1.chars().all(|c| c == '\u{e9}'));
+    // An argument past the bound that cannot be formatted still throws, and nothing is written.
+    let (out, got) = logged(
+        "var o = {}; o.self = o; try { log('x'.repeat(70000), o); return 'no-error'; } catch (e) { return String(e instanceof TypeError); }",
+    );
+    assert_eq!(out, "true");
+    assert!(got.is_empty(), "{got:?}");
+}
+
+/// Runs `script` under a small interrupt cap on a watchdog thread and returns the result and the lines that thread logged.
+fn stopped(script: &'static str) -> (Result<Vec<u8>, super::InvocationError>, Lines) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        take();
+        let r = run_with_tick_cap(script.as_bytes(), b"", 20);
+        let _ = tx.send((r, take()));
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the script must be cut off, not run forever")
+}
+
+#[test]
+fn a_stopped_call_writes_no_line() {
+    // A trip the script absorbed: the log after it reaches no host call.
+    let (r, got) = stopped("function invoke(i) { __absorb(() => { while (true) {} }); console.log('after'); return 'ok'; }");
+    assert_eq!(r.expect_err("stopped").code, "cpu-budget");
+    assert!(got.is_empty(), "{got:?}");
+    // A trip inside formatting (a toJSON that spins).
+    let (r, got) = stopped("function invoke(i) { console.log('before', {toJSON() { while (true) {} }}); return 'ok'; }");
+    assert_eq!(r.expect_err("stopped").code, "cpu-budget");
+    assert!(got.is_empty(), "{got:?}");
+    // A toJSON that runs the heap out.
+    take();
+    let e = run(
+        b"function invoke(i) { console.error({toJSON() { var a = []; for (;;) a.push('x'.repeat(1 << 20) + a.length); }}); return 'ok'; }",
+        b"",
+    )
+    .expect_err("out of heap");
+    assert_eq!(e.code, "memory-limit");
+    assert!(take().is_empty());
 }

@@ -737,19 +737,30 @@ fn host_error_from(caught: &CaughtError) -> Option<(String, String)> {
     Some((code.to_string(), message.to_string()))
 }
 
-/// Install the host-capability globals a script may call. The lifetime `'js` is
-/// named (not elided) so the `caller.*` closures can return `'js`-branded JS
-/// values (arrays) tied to the runtime, the same shape rquickjs uses internally.
+/// The most of a log line the runner hands the host. The host drops a line over its own, smaller cap whole; this bound
+/// keeps a line built from many arguments, which lives outside the script heap, from growing past it.
+const LOG_LINE_MAX_BYTES: usize = 64 * 1024;
+
 /// A logging global: any number of arguments of any type, each formatted by [`log_text`] and joined with a space,
-/// written at `level`.
+/// written at `level`. Every argument is formatted, past the line bound too, so one that cannot be still throws.
 fn log_fn<'js>(ctx: &Ctx<'js>, level: LogLevel) -> rquickjs::Result<Function<'js>> {
     Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> rquickjs::Result<()> {
         let mut line = String::new();
         for (i, v) in args.0.into_iter().enumerate() {
-            if i > 0 {
-                line.push(' ');
+            let text = log_text(&ctx, v)?;
+            if line.len() < LOG_LINE_MAX_BYTES {
+                if i > 0 {
+                    line.push(' ');
+                }
+                line.push_str(&text);
+                if line.len() > LOG_LINE_MAX_BYTES {
+                    let mut end = LOG_LINE_MAX_BYTES;
+                    while !line.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    line.truncate(end);
+                }
             }
-            line.push_str(&log_text(&ctx, v)?);
         }
         live(&ctx)?;
         log(level, &line);
@@ -796,6 +807,9 @@ fn log_text<'js>(ctx: &Ctx<'js>, v: Value<'js>) -> rquickjs::Result<String> {
     Ok(Coerced::<String>::from_js(ctx, v)?.0)
 }
 
+/// Install the host-capability globals a script may call. The lifetime `'js` is
+/// named (not elided) so the `caller.*` closures can return `'js`-branded JS
+/// values (arrays) tied to the runtime, the same shape rquickjs uses internally.
 fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     let g = ctx.globals();
 
