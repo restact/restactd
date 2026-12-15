@@ -7,7 +7,7 @@ package rest-act:plugin@0.1.0;
 /// manifest. At runtime the host enforces the declared call graph,
 /// depth/fan-out/cycle limits, a single shared per-request resource budget, and
 /// capability attenuation (the callee receives a SUBSET of the caller's
-/// authority — never more). See https://github.com/stackumi/restact/blob/main/concepts.md §8 and the core draft §Composition.
+/// authority — never more). See https://github.com/restact/restact/blob/main/concepts.md §8 and the core draft §Composition.
 interface compose {
     use types.{payload, invocation-error};
 
