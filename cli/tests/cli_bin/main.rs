@@ -6,11 +6,13 @@ mod grant_support;
 
 mod accessor_warning;
 mod bare_status_lines;
+mod call_function_input;
 mod call_kind_conflict;
 mod call_unlisted_probe;
 mod client_core;
 mod deploy_calls_encoding;
 mod deploy_lib;
+mod deploy_redeploy_warning;
 mod deploy_requires;
 mod deploy_schemas;
 mod deploy_target_limit;
