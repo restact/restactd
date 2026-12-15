@@ -11,7 +11,7 @@ exclude = ["sdk", "examples"]
 [workspace.package]
 # The one lockstep version of restactd, restact-cwasm, restact-conformance and restact. Change it
 # with scripts/release/bump-version.sh (docs/project/releasing.md), never by hand.
-version = "0.0.0"
+version = "0.1.0-rc.1"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/restact/restactd"
@@ -20,7 +20,7 @@ rust-version = "1.100"
 # Exact requirements on the lockstep crates, so a published crate can only build against the
 # same release of its siblings. bump-version.sh keeps them equal to the workspace version.
 [workspace.dependencies]
-restact-cwasm = { path = "host/cwasm", version = "=0.0.0" }
+restact-cwasm = { path = "host/cwasm", version = "=0.1.0-rc.1" }
 
 # The host has no `unsafe` and no panicking calls on request paths; these lints keep it so.
 # Tests may still `unwrap`/`expect` (clippy.toml).

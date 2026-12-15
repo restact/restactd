@@ -35,7 +35,7 @@ The host comes in two flavours. `restactd` is the default: it keeps data in memo
 Download the archives you want and `checksums.txt` into one directory, then check them:
 
 ```sh
-VERSION=0.1.0
+VERSION=0.1.0-rc.1
 TARGET=x86_64-unknown-linux-gnu
 base=https://github.com/restact/restactd/releases/download/v$VERSION
 curl -fLO $base/restactd-v$VERSION-$TARGET.tar.gz
