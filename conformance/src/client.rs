@@ -546,38 +546,31 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn parser_reads_id_event_and_multiline_data() {
+    fn sse_parser_frames_line_endings_and_errors() {
         let f = parse("id: 7\nevent: ping\ndata: {\"a\":1}\n\n: keepalive\n\ndata: x\ndata: y\n\n");
         assert_eq!(f.len(), 2);
         assert_eq!(f[0], SseFrame { id: Some("7".into()), event: "ping".into(), data: "{\"a\":1}".into() });
         assert_eq!(f[1], SseFrame { id: None, event: "message".into(), data: "x\ny".into() });
-    }
 
-    #[test]
-    fn parser_drops_a_block_without_data() {
-        assert!(parse("event: ping\n\n").is_empty());
-    }
+        assert!(parse("event: ping\n\n").is_empty(), "block without data is dropped");
 
-    #[test]
-    fn parser_handles_crlf_bare_cr_and_a_bom() {
         let want = SseFrame { id: None, event: "a".into(), data: "b".into() };
-        assert_eq!(parse("event: a\r\ndata: b\r\n\r\n"), vec![want.clone()]);
-        assert_eq!(parse("event: a\rdata: b\r\rid"), vec![want.clone()]);
-        assert_eq!(parse("\u{feff}event: a\ndata: b\n\n"), vec![want]);
-    }
+        for (label, raw) in [
+            ("crlf", "event: a\r\ndata: b\r\n\r\n"),
+            ("bare cr", "event: a\rdata: b\r\rid"),
+            ("bom", "\u{feff}event: a\ndata: b\n\n"),
+        ] {
+            assert_eq!(parse(raw), vec![want.clone()], "{label}");
+        }
 
-    #[test]
-    fn parser_joins_a_crlf_split_across_feeds() {
         let mut p = SseParser::default();
         assert!(p.feed(b"event: a\r").unwrap().is_empty());
         assert!(p.feed(b"\ndata: b\r").unwrap().is_empty());
         assert_eq!(p.feed(b"\n\r\n").unwrap().len(), 1);
-    }
 
-    #[test]
-    fn parser_empty_event_is_message_and_a_field_without_colon_is_empty() {
         assert_eq!(parse("event:\ndata: x\n\n")[0].event, "message");
         assert_eq!(parse("data\n\n"), vec![SseFrame { id: None, event: "message".into(), data: String::new() }]);
+        assert!(SseParser::default().feed(b"data: \xff\n\n").is_err(), "invalid utf8");
     }
 
     /// The tests that set the process-wide anchoring flags take this, so they cannot interleave.
@@ -607,51 +600,40 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_deploy_sends_an_anchor_request_only_while_anchoring_is_on_and_puts_only_after_a_404() {
+    fn deploy_anchoring_and_setup_route_matching() {
         let _g = FLAGS.lock().unwrap_or_else(|e| e.into_inner());
         let deploy = "/v1/modules?verb=conf/%7Bid%7D:item&kind=function";
-        // Implicit or absent objectBinding leaves the flag off: the deploy is the only request.
         ANCHOR_DEPLOYS.store(false, Ordering::Relaxed);
         let (addr, seen) = recorder(404);
         Client::new(format!("http://{addr}"), None).send("POST", deploy, &[], Some(b"x")).expect("send");
         assert_eq!(*seen.lock().expect("lock"), vec![format!("POST {deploy}")]);
-        // On: an absent anchor (404) is read, then created create-only, then the deploy goes.
         ANCHOR_DEPLOYS.store(true, Ordering::Relaxed);
         let (addr, seen) = recorder(404);
         Client::new(format!("http://{addr}"), None).send("POST", deploy, &[], Some(b"x")).expect("send");
         assert_eq!(*seen.lock().expect("lock"), vec!["GET /v1/conf".to_string(), "PUT /v1/conf".to_string(), format!("POST {deploy}")]);
-        // An anchor that exists is left alone.
         let (addr, seen) = recorder(200);
         Client::new(format!("http://{addr}"), None).send("POST", deploy, &[], Some(b"x")).expect("send");
         assert_eq!(*seen.lock().expect("lock"), vec!["GET /v1/conf".to_string(), format!("POST {deploy}")]);
         ANCHOR_DEPLOYS.store(false, Ordering::Relaxed);
-    }
 
-    #[test]
-    fn deploy_anchor_is_the_concrete_ancestor_of_the_route() {
-        let a = |m, p| deploy_anchor(m, p);
-        assert_eq!(a("POST", "/v1/modules?verb=conf:run&calls=conf:other").as_deref(), Some("conf"));
-        assert_eq!(a("POST", "/v1/modules?kind=action&verb=conf/%7Bid%7D:item").as_deref(), Some("conf"));
-        assert_eq!(a("POST", "/v1/modules?verb=conf/1/%7Bid%7D:crossa").as_deref(), Some("conf/1"));
-        assert_eq!(a("POST", "/v1/modules?verb=conf/%7Bid%7D/p:crossa").as_deref(), Some("conf"));
-        assert_eq!(a("PUT", "/v1/confdesc:v/code").as_deref(), Some("confdesc"));
-        assert_eq!(a("PUT", "/v1/confhk/%7Bid%7D:onChange/code").as_deref(), Some("confhk"));
-        // Unbound, leading-wildcard and non-deploy requests have no anchor.
-        assert_eq!(a("POST", "/v1/modules?verb=:rootping"), None);
-        assert_eq!(a("POST", "/v1/modules?verb=%7Bid%7D:objlead"), None);
-        assert_eq!(a("PUT", "/v1/:confrootr/code"), None);
-        assert_eq!(a("GET", "/v1/modules?verb=conf:run"), None);
-        assert_eq!(a("PUT", "/v1/conf/policy"), None);
-        assert_eq!(a("POST", "/v1/conf:run"), None);
-    }
+        let anchor_cases: &[(&str, &str, Option<&str>)] = &[
+            ("POST", "/v1/modules?verb=conf:run&calls=conf:other", Some("conf")),
+            ("POST", "/v1/modules?kind=action&verb=conf/%7Bid%7D:item", Some("conf")),
+            ("POST", "/v1/modules?verb=conf/1/%7Bid%7D:crossa", Some("conf/1")),
+            ("POST", "/v1/modules?verb=conf/%7Bid%7D/p:crossa", Some("conf")),
+            ("PUT", "/v1/confdesc:v/code", Some("confdesc")),
+            ("PUT", "/v1/confhk/%7Bid%7D:onChange/code", Some("confhk")),
+            ("POST", "/v1/modules?verb=:rootping", None),
+            ("POST", "/v1/modules?verb=%7Bid%7D:objlead", None),
+            ("PUT", "/v1/:confrootr/code", None),
+            ("GET", "/v1/modules?verb=conf:run", None),
+            ("PUT", "/v1/conf/policy", None),
+            ("POST", "/v1/conf:run", None),
+        ];
+        for (method, path, want) in anchor_cases {
+            assert_eq!(deploy_anchor(method, path).as_deref(), *want, "{method} {path}");
+        }
 
-    #[test]
-    fn parser_rejects_invalid_utf8() {
-        assert!(SseParser::default().feed(b"data: \xff\n\n").is_err());
-    }
-
-    #[test]
-    fn every_setup_route_is_blocked_and_look_alikes_are_not() {
         for r in SETUP_ROUTES {
             for suffix in ["", "/policy", "/meta", "?x=1"] {
                 assert!(is_setup_route(&format!("/v1/{r}{suffix}")), "{r}{suffix} must be a setup route");
@@ -664,40 +646,80 @@ pub(crate) mod tests {
         }
     }
 
-    // A base URL may carry a path prefix. Paths the runner writes are joined to it as text;
-    // a URI reference the server returned (`Location`, `service.openapi`) resolves against the
-    // URL of the request that returned it. Resolving a path as a reference drops the prefix.
-
     #[test]
-    fn join_base_appends_the_path_to_a_prefixed_base_as_text() {
-        assert_eq!(join_base("http://h/restact", "/v1/a"), "http://h/restact/v1/a");
-        assert_eq!(join_base("http://h", "/v1/a"), "http://h/v1/a");
-        assert_eq!(join_base("http://h/restact", "/.well-known/restact"), "http://h/restact/.well-known/restact");
-    }
+    fn join_base_resolve_ref_and_location_id() {
+        for (base, path, want) in [
+            ("http://h/restact", "/v1/a", "http://h/restact/v1/a"),
+            ("http://h", "/v1/a", "http://h/v1/a"),
+            ("http://h/restact", "/.well-known/restact", "http://h/restact/.well-known/restact"),
+            ("http://h/restact/", "/v1/a", "http://h/restact/v1/a"),
+            ("http://h/", "/v1/a", "http://h/v1/a"),
+        ] {
+            assert_eq!(join_base(base, path), want, "join_base({base:?}, {path:?})");
+        }
 
-    #[test]
-    fn join_base_trims_a_trailing_slash_from_the_base() {
-        assert_eq!(join_base("http://h/restact/", "/v1/a"), "http://h/restact/v1/a");
-        assert_eq!(join_base("http://h/", "/v1/a"), "http://h/v1/a");
-    }
+        for (req, reference, want) in [
+            ("http://h/restact/v1/a:act", "/restact/operations/1", "http://h/restact/operations/1"),
+            ("http://h/v1/a:act", "/operations/1", "http://h/operations/1"),
+            ("http://h/restact/v1/a", "http://other/x/y", "http://other/x/y"),
+            ("http://h/restact/v1/a:act", "op/1", "http://h/restact/v1/op/1"),
+            ("http://h/restact/v1/a:act?x=1", "../operations/1", "http://h/restact/operations/1"),
+            ("http://h/restact/v1/a:act?x=1", "./g", "http://h/restact/v1/g"),
+            ("http://h/restact/v1/a:act?x=1", "?y", "http://h/restact/v1/a:act?y"),
+            ("http://h/restact/v1/a:act?x=1", "", "http://h/restact/v1/a:act?x=1"),
+            ("http://h/restact/v1/a:act?x=1", "/restact/./g", "http://h/restact/g"),
+            ("http://h/restact/v1/a:act?x=1", "g/../h", "http://h/restact/v1/h"),
+        ] {
+            assert_eq!(resolve_ref(req, reference), want, "resolve_ref({req:?}, {reference:?})");
+        }
 
-    #[test]
-    fn resolve_ref_does_not_double_the_prefix_of_an_absolute_path_reference() {
-        assert_eq!(
-            resolve_ref("http://h/restact/v1/a:act", "/restact/operations/1"),
-            "http://h/restact/operations/1"
-        );
-        assert_eq!(resolve_ref("http://h/v1/a:act", "/operations/1"), "http://h/operations/1");
-    }
+        // RFC 3986 section 5.4, against both a root and a prefixed request URL.
+        let table: &[(&str, &str)] = &[
+            ("g:h", "g:h"), ("g", "/b/c/g"), ("./g", "/b/c/g"), ("g/", "/b/c/g/"), ("/g", "/g"),
+            ("//g", "//g"), ("?y", "/b/c/d;p?y"), ("g?y", "/b/c/g?y"), ("#s", "/b/c/d;p?q#s"),
+            ("g#s", "/b/c/g#s"), ("g?y#s", "/b/c/g?y#s"), (";x", "/b/c/;x"), ("g;x", "/b/c/g;x"),
+            ("g;x?y#s", "/b/c/g;x?y#s"), ("", "/b/c/d;p?q"), (".", "/b/c/"), ("./", "/b/c/"),
+            ("..", "/b/"), ("../", "/b/"), ("../g", "/b/g"), ("../..", "/"), ("../../", "/"),
+            ("../../g", "/g"), ("../../../g", "/g"), ("../../../../g", "/g"), ("/./g", "/g"),
+            ("/../g", "/g"), ("g.", "/b/c/g."), (".g", "/b/c/.g"), ("g..", "/b/c/g.."),
+            ("..g", "/b/c/..g"), ("./../g", "/b/g"), ("./g/.", "/b/c/g/"), ("g/./h", "/b/c/g/h"),
+            ("g/../h", "/b/c/h"), ("g;x=1/./y", "/b/c/g;x=1/y"), ("g;x=1/../y", "/b/c/y"),
+            ("g?y/./x", "/b/c/g?y/./x"), ("g?y/../x", "/b/c/g?y/../x"), ("g#s/./x", "/b/c/g#s/./x"),
+            ("g#s/../x", "/b/c/g#s/../x"),
+        ];
+        for prefix in ["", "/restact"] {
+            let req = format!("http://a{prefix}/b/c/d;p?q");
+            for (r, want) in table {
+                let got = resolve_ref(&req, r);
+                let want = if r.starts_with("g:") {
+                    (*want).to_string()
+                } else if want.starts_with("//") {
+                    format!("http:{want}/")
+                } else if r.starts_with('/') {
+                    format!("http://a{want}")
+                } else {
+                    if r.matches("../").count() >= 3 { continue }
+                    format!("http://a{prefix}{want}")
+                };
+                assert_eq!(got, want, "{r:?} against {req}");
+            }
+        }
 
-    #[test]
-    fn resolve_ref_passes_an_absolute_url_through_and_resolves_a_relative_one() {
-        assert_eq!(resolve_ref("http://h/restact/v1/a", "http://other/x/y"), "http://other/x/y");
-        assert_eq!(resolve_ref("http://h/restact/v1/a:act", "op/1"), "http://h/restact/v1/op/1");
+        let req = "http://h/restact/v1/conf:run";
+        for (reference, want) in [
+            ("/restact/operations/7/", Some("7")),
+            ("/restact/operations/7?x=1#f", Some("7")),
+            ("http://h/restact/operations/7", Some("7")),
+            ("../operations/7", Some("7")),
+            ("http://h/", None),
+            ("//", None),
+        ] {
+            assert_eq!(location_id(req, reference).as_deref(), want, "location_id({reference:?})");
+        }
     }
 
     /// A one-connection-per-request stub that records each request target and answers 202 with
-    /// `Location` for a POST and 200 otherwise. Returns its address and the recorded targets.
+    /// `Location` for a POST and 200 otherwise.
     fn stub(location: &'static str) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -726,16 +748,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_base_with_a_path_and_a_trailing_slash_is_requested_without_a_doubled_slash() {
+    fn prefixed_base_trailing_slash_and_async_location_follow() {
         let (addr, seen) = stub("/restact/operations/1");
         let c = Client::new(format!("http://{addr}/restact/"), None);
         let r = c.send("GET", "/v1/a", &[], None).expect("send");
         assert_eq!(r.status, 200);
         assert_eq!(*seen.lock().expect("lock"), vec!["/restact/v1/a".to_string()]);
-    }
 
-    #[test]
-    fn an_async_location_from_a_prefixed_server_is_requested_under_the_prefix_once() {
         let (addr, seen) = stub("/restact/operations/1");
         let c = Client::new(format!("http://{addr}/restact"), None);
         let r = c.send("POST", "/v1/a:act", &[], Some(b"{}")).expect("send");
@@ -743,95 +762,10 @@ pub(crate) mod tests {
         let loc = r.location.expect("the stub sent a Location");
         let r2 = c.send_ref("GET", &loc, "/v1/a:act", &[], None).expect("follow");
         assert_eq!(r2.status, 200);
-        // The intercept fired (two requests) and the second one carries the prefix exactly once.
         assert_eq!(
             *seen.lock().expect("lock"),
             vec!["/restact/v1/a:act".to_string(), "/restact/operations/1".to_string()]
         );
-    }
-
-    #[test]
-    fn resolve_ref_follows_the_rfc_3986_examples() {
-        // RFC 3986 section 5.4, against both a root and a prefixed request URL.
-        let table: &[(&str, &str)] = &[
-            ("g:h", "g:h"), ("g", "/b/c/g"), ("./g", "/b/c/g"), ("g/", "/b/c/g/"), ("/g", "/g"),
-            ("//g", "//g"), ("?y", "/b/c/d;p?y"), ("g?y", "/b/c/g?y"), ("#s", "/b/c/d;p?q#s"),
-            ("g#s", "/b/c/g#s"), ("g?y#s", "/b/c/g?y#s"), (";x", "/b/c/;x"), ("g;x", "/b/c/g;x"),
-            ("g;x?y#s", "/b/c/g;x?y#s"), ("", "/b/c/d;p?q"), (".", "/b/c/"), ("./", "/b/c/"),
-            ("..", "/b/"), ("../", "/b/"), ("../g", "/b/g"), ("../..", "/"), ("../../", "/"),
-            ("../../g", "/g"), ("../../../g", "/g"), ("../../../../g", "/g"), ("/./g", "/g"),
-            ("/../g", "/g"), ("g.", "/b/c/g."), (".g", "/b/c/.g"), ("g..", "/b/c/g.."),
-            ("..g", "/b/c/..g"), ("./../g", "/b/g"), ("./g/.", "/b/c/g/"), ("g/./h", "/b/c/g/h"),
-            ("g/../h", "/b/c/h"), ("g;x=1/./y", "/b/c/g;x=1/y"), ("g;x=1/../y", "/b/c/y"),
-            ("g?y/./x", "/b/c/g?y/./x"), ("g?y/../x", "/b/c/g?y/../x"), ("g#s/./x", "/b/c/g#s/./x"),
-            ("g#s/../x", "/b/c/g#s/../x"),
-        ];
-        for prefix in ["", "/restact"] {
-            let req = format!("http://a{prefix}/b/c/d;p?q");
-            for (r, want) in table {
-                let got = resolve_ref(&req, r);
-                let want = if r.starts_with("g:") {
-                    (*want).to_string()
-                } else if want.starts_with("//") {
-                    format!("http:{want}/")
-                } else if r.starts_with('/') {
-                    format!("http://a{want}")
-                } else {
-                    // Three climbs leave the prefix; fewer stay under it.
-                    if r.matches("../").count() >= 3 { continue }
-                    format!("http://a{prefix}{want}")
-                };
-                assert_eq!(got, want, "{r:?} against {req}");
-            }
-        }
-    }
-
-    #[test]
-    fn resolve_ref_keeps_the_prefix_for_dot_segments_and_query_only_references() {
-        let req = "http://h/restact/v1/a:act?x=1";
-        assert_eq!(resolve_ref(req, "../operations/1"), "http://h/restact/operations/1");
-        assert_eq!(resolve_ref(req, "./g"), "http://h/restact/v1/g");
-        assert_eq!(resolve_ref(req, "?y"), "http://h/restact/v1/a:act?y");
-        assert_eq!(resolve_ref(req, ""), "http://h/restact/v1/a:act?x=1");
-        assert_eq!(resolve_ref(req, "/restact/./g"), "http://h/restact/g");
-        assert_eq!(resolve_ref(req, "g/../h"), "http://h/restact/v1/h");
-    }
-
-    #[test]
-    fn location_id_is_the_last_non_empty_path_segment() {
-        let req = "http://h/restact/v1/conf:run";
-        assert_eq!(location_id(req, "/restact/operations/7/").as_deref(), Some("7"));
-        assert_eq!(location_id(req, "/restact/operations/7?x=1#f").as_deref(), Some("7"));
-        assert_eq!(location_id(req, "http://h/restact/operations/7").as_deref(), Some("7"));
-        assert_eq!(location_id(req, "../operations/7").as_deref(), Some("7"));
-        assert_eq!(location_id(req, "http://h/").as_deref(), None);
-        assert_eq!(location_id(req, "//").as_deref(), None);
-    }
-
-    #[test]
-    fn an_off_origin_reference_carries_no_authorization_header() {
-        use std::io::{Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        let head = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-        let sink = head.clone();
-        std::thread::spawn(move || {
-            if let Ok((mut s, _)) = listener.accept() {
-                let mut buf = [0u8; 4096];
-                let n = s.read(&mut buf).unwrap_or(0);
-                *sink.lock().expect("lock") = String::from_utf8_lossy(&buf[..n]).to_lowercase();
-                let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
-            }
-        });
-        let c = Client::new("http://127.0.0.1:1/restact".into(), Some("secret-token".into()));
-        let r = c
-            .send_ref("GET", &format!("http://{addr}/x"), "/v1/a", &[("Authorization", "Bearer alice"), ("x-keep", "1")], None)
-            .expect("send");
-        assert_eq!(r.status, 200);
-        let head = head.lock().expect("lock");
-        assert!(head.starts_with("get /x "), "{head}");
-        assert!(!head.contains("authorization") && !head.contains("secret-token") && !head.contains("alice"), "{head}");
-        assert!(head.contains("x-keep: 1"), "{head}");
     }
 
     /// A server that answers every request on every connection, recording each request head.
@@ -856,25 +790,36 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_reference_under_the_base_prefix_carries_the_credentials() {
+    fn reference_credential_scoping_across_origin_and_prefix() {
+        // Off-origin reference carries no authorization header.
+        let (other_origin, other_heads) = recording_server();
+        let off = Client::new("http://127.0.0.1:1/restact".into(), Some("secret-token".into()));
+        let r = off
+            .send_ref("GET", &format!("{other_origin}/x"), "/v1/a", &[("Authorization", "Bearer alice"), ("x-keep", "1")], None)
+            .expect("send");
+        assert_eq!(r.status, 200);
+        let head = &other_heads.lock().expect("lock")[0];
+        assert!(head.starts_with("get /x "), "{head}");
+        assert!(!head.contains("authorization") && !head.contains("secret-token") && !head.contains("alice"), "{head}");
+        assert!(head.contains("x-keep: 1"), "{head}");
+
+        // Same-origin under base prefix keeps credentials.
         let (origin, heads) = recording_server();
         let c = Client::new(format!("{origin}/restact"), Some("secret-token".into()));
         for reference in ["/restact", "/restact/operations/7", "../operations/7"] {
             let r = c.send_ref("GET", reference, "/v1/a:act", &[], None).expect("send");
             assert_eq!(r.status, 200);
         }
-        let heads = heads.lock().expect("lock");
-        assert_eq!(heads.len(), 3);
-        for h in heads.iter() {
-            assert!(h.contains("authorization: bearer secret-token"), "{h}");
+        {
+            let seen = heads.lock().expect("lock");
+            assert_eq!(seen.len(), 3);
+            for h in seen.iter() {
+                assert!(h.contains("authorization: bearer secret-token"), "{h}");
+            }
         }
-    }
 
-    #[test]
-    fn a_same_origin_reference_outside_the_base_prefix_carries_no_credentials() {
-        let (origin, heads) = recording_server();
-        let c = Client::new(format!("{origin}/restact"), Some("secret-token".into()));
-        let cases = [
+        // Same-origin outside base prefix strips credentials while preserving other headers.
+        let outside_cases = [
             "/other-app/collect",
             "/restactx/operations/7",
             "/restact/../other-app/collect",
@@ -886,7 +831,7 @@ pub(crate) mod tests {
             "/restact%2F..%2Fother-app/collect",
             "/restact/..%5Cother-app/collect",
         ];
-        for reference in cases {
+        for reference in outside_cases {
             let before = heads.lock().expect("lock").len();
             let r = c
                 .send_ref("GET", reference, "/v1/a:act", &[("Authorization", "Bearer alice"), ("x-keep", "1")], None)
@@ -901,22 +846,16 @@ pub(crate) mod tests {
             );
             assert!(head.contains("x-keep: 1"), "{head}");
         }
+
+        // With no base prefix, same-origin reference keeps credentials.
+        let before = heads.lock().expect("lock").len();
+        let root = Client::new(origin, Some("secret-token".into()));
+        root.send_ref("GET", "/anything/at/all", "/v1/a:act", &[], None).expect("send");
+        let seen = heads.lock().expect("lock");
+        assert_eq!(seen.len(), before + 1);
+        assert!(seen[before].contains("authorization: bearer secret-token"), "{}", seen[before]);
     }
 
-    #[test]
-    fn with_no_base_prefix_a_same_origin_reference_keeps_the_credentials() {
-        let (origin, heads) = recording_server();
-        let c = Client::new(origin, Some("secret-token".into()));
-        c.send_ref("GET", "/anything/at/all", "/v1/a:act", &[], None).expect("send");
-        let heads = heads.lock().expect("lock");
-        assert_eq!(heads.len(), 1);
-        assert!(heads[0].contains("authorization: bearer secret-token"), "{}", heads[0]);
-    }
-
-    /// A server that reads only the request head, answers `status` with `Connection: close` and closes
-    /// while the client is still writing a body it never reads (RFC 9112 allows this early final response).
-    /// Closing with unread data makes the kernel reset the connection, the hardest interleaving for a
-    /// client that must still read the answer.
     fn early_responder(status_line: &'static str) -> String {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -933,7 +872,6 @@ pub(crate) mod tests {
                         }
                     }
                     let _ = s.write_all(status_line.as_bytes());
-                    // Dropping the stream closes it with the body still unread.
                 });
             }
         });
@@ -942,42 +880,37 @@ pub(crate) mod tests {
 
     const BIG_BODY: usize = 32 * 1024 * 1024;
     const REFUSED: &str = "HTTP/1.1 413 Payload Too Large\r\nconnection: close\r\ncontent-type: application/problem+json\r\ncontent-length: 28\r\n\r\n{\"restact_code\":\"too-large\"}";
-
-    #[test]
-    fn an_early_final_response_is_read_when_the_body_write_fails() {
-        let base = early_responder(REFUSED);
-        let body = vec![b'x'; BIG_BODY];
-        for round in 0..5 {
-            let c = Client::new(base.clone(), None);
-            let r = c.send("POST", "/v1/modules", &[("content-type", "application/octet-stream")], Some(&body));
-            let r = r.unwrap_or_else(|e| panic!("round {round}: the 413 on the wire went unread: {e}"));
-            assert_eq!(r.status, 413, "round {round}");
-            assert!(r.body.contains("too-large") && r.body.ends_with('}'), "round {round}: {}", r.body);
-        }
-    }
-
-    /// An early response whose body has no length and no chunking ends at connection close.
     const REFUSED_BY_CLOSE: &str =
         "HTTP/1.1 413 Payload Too Large\r\nconnection: close\r\ncontent-type: application/problem+json\r\n\r\n{\"restact_code\":\"too-large\"}";
 
     #[test]
-    fn an_early_response_ended_by_close_is_read_whole() {
-        let base = early_responder(REFUSED_BY_CLOSE);
+    fn early_final_responses_and_body_write_failure() {
         let body = vec![b'x'; BIG_BODY];
+
+        // Content-length early 413 read cleanly across rounds.
+        let base_len = early_responder(REFUSED);
         for round in 0..5 {
-            let c = Client::new(base.clone(), None);
-            let r = c.send("POST", "/v1/modules", &[], Some(&body)).unwrap_or_else(|e| panic!("round {round}: {e}"));
+            let c = Client::new(base_len.clone(), None);
+            let r = c
+                .send("POST", "/v1/modules", &[("content-type", "application/octet-stream")], Some(&body))
+                .unwrap_or_else(|e| panic!("content-length round {round}: the 413 on the wire went unread: {e}"));
+            assert_eq!(r.status, 413, "round {round}");
+            assert!(r.body.contains("too-large") && r.body.ends_with('}'), "round {round}: {}", r.body);
+        }
+
+        // Close-delimited early 413 read whole.
+        let base_close = early_responder(REFUSED_BY_CLOSE);
+        for round in 0..5 {
+            let c = Client::new(base_close.clone(), None);
+            let r = c.send("POST", "/v1/modules", &[], Some(&body)).unwrap_or_else(|e| panic!("close round {round}: {e}"));
             assert_eq!(r.status, 413, "round {round}");
             assert_eq!(r.body, "{\"restact_code\":\"too-large\"}", "round {round}");
         }
-    }
 
-    #[test]
-    fn a_body_write_failure_with_no_response_is_a_transport_error_not_a_hang() {
-        let base = early_responder("");
-        let body = vec![b'x'; BIG_BODY];
+        // Write failure with no response is a prompt transport error, not a hang.
+        let base_empty = early_responder("");
         let start = std::time::Instant::now();
-        let c = Client::new(base, None);
+        let c = Client::new(base_empty, None);
         let e = match c.send("POST", "/v1/modules", &[], Some(&body)) {
             Ok(r) => panic!("no response was sent, got {}", r.status),
             Err(e) => e,

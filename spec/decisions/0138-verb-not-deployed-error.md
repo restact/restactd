@@ -336,7 +336,7 @@ For the restact-specs PR (draft `draft-byrd-restact-protocol-00.md` at 5f55f4d):
   `docs/guides/javascript.md`, `docs/guides/python.md`, `CHANGELOG.md`.
 - **Host `/mcp` facet**: `invoke_verb` matches HTTP (D7).
 - **`restact mcp` bridge**: forwards the host's problem, and `Problem::summary()` names the code; no
-  code change. `m2-forge.sh` accepts a `404`. `cli/src/mcp/guide/authoring-js.md` gets the rule.
+  code change. `cli/scripts/mcp/m0-core.sh` accepts a `404`. `cli/src/mcp/guide/authoring-js.md` gets the rule.
 - **`plugins/`**: `restact-http-basics/references/error-codes.md`,
   `restact-publish-verbs/references/script-verb-contract.md` (the `compose` row),
   `restact-rust-verb-sdk/references/sdk-cheatsheet.md`; then `make plugins-sync`, the re-bless

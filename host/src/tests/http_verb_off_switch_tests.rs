@@ -11,7 +11,7 @@
 //! A "restart" is a second state over the same store: its executor reloads the records, and the
 //! switch is whatever `AppState.http_verbs` says. The composition and accessor-dispatch cells live
 //! in this file; the end-to-end run on a durable data directory is
-//! `scripts/http-verb-off-switch-test.sh`.
+//! `scripts/verb-contract-test.sh`.
 
 use std::sync::Arc;
 
@@ -120,7 +120,6 @@ fn assert_stamped(st: &Arc<AppState>, route: &str, be: &str, path: &str) {
     assert_eq!(requires_of(st, route), [HTTP_TOKEN], "[{be}] {path}: the stored requires holds the shape's token");
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn stamp_deploy() {
     for be in backends() {
         let st = open(be.store.clone(), true);
@@ -140,7 +139,6 @@ async fn stamp_deploy() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_deployer_cannot_remove_the_stamp() {
     for be in backends() {
         let st = open(be.store.clone(), true);
@@ -155,7 +153,6 @@ async fn a_deployer_cannot_remove_the_stamp() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_verb_that_is_not_http_carries_no_stamp() {
     for be in backends() {
         let st = open(be.store.clone(), true);
@@ -178,7 +175,6 @@ async fn a_verb_that_is_not_http_carries_no_stamp() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn stamp_profile_redeploy() {
     for be in backends() {
         let tok = token("alice");
@@ -190,7 +186,6 @@ async fn stamp_profile_redeploy() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn stamp_options_redeploy() {
     for be in backends() {
         let tok = token("alice");
@@ -202,7 +197,6 @@ async fn stamp_options_redeploy() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn stamp_profile_write() {
     for be in backends() {
         let tok = token("alice");
@@ -213,7 +207,6 @@ async fn stamp_profile_write() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn stamp_policy_write() {
     for be in backends() {
         let tok = token("alice");
@@ -224,7 +217,6 @@ async fn stamp_policy_write() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn stamp_code_replacement() {
     for be in backends() {
         let tok = token("alice");
@@ -235,7 +227,6 @@ async fn stamp_code_replacement() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn stamp_rollback() {
     for be in backends() {
         let tok = token("alice");
@@ -252,6 +243,21 @@ async fn stamp_rollback() {
         assert_eq!(record(&st, &route).expect("record").sha256, first, "[{}] rolled back", be.name);
         assert_stamped(&st, &route, be.name, "rollback");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stamp_write_paths_preserve_and_merge_http_token() {
+    crate::tests::test_support::run_async_cases!(
+        stamp_deploy,
+        a_deployer_cannot_remove_the_stamp,
+        a_verb_that_is_not_http_carries_no_stamp,
+        stamp_profile_redeploy,
+        stamp_options_redeploy,
+        stamp_profile_write,
+        stamp_policy_write,
+        stamp_code_replacement,
+        stamp_rollback,
+    );
 }
 
 // ---- the off switch ---------------------------------------------------------------------------
@@ -276,7 +282,6 @@ async fn pair(store: Arc<dyn Store>) -> Pair {
     Pair { store, tok, func, action }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn the_switch_is_advertised_exactly_when_it_is_on() {
     let store: Arc<dyn Store> = Arc::new(crate::store::MemStore::new());
     for (switch, want) in [(true, true), (false, false)] {
@@ -288,7 +293,6 @@ async fn the_switch_is_advertised_exactly_when_it_is_on() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_stored_http_verb_answers_501_through_the_verb_route_when_the_switch_is_off() {
     for be in backends() {
         let p = pair(be.store.clone()).await;
@@ -313,7 +317,6 @@ async fn a_stored_http_verb_answers_501_through_the_verb_route_when_the_switch_i
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn an_async_start_settles_with_the_refusal_when_the_switch_is_off() {
     for be in backends() {
         let p = pair(be.store.clone()).await;
@@ -336,7 +339,6 @@ async fn an_async_start_settles_with_the_refusal_when_the_switch_is_off() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_schedule_firing_a_stored_http_verb_fails_when_the_switch_is_off() {
     for be in backends() {
         let p = pair(be.store.clone()).await;
@@ -371,7 +373,6 @@ async fn facet_call(st: &Arc<AppState>, tok: &str, name: &str, args: Value) -> (
     (r.json["result"]["isError"] == true, r.json["result"].to_string())
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn the_mcp_facet_reports_the_refusal_and_does_not_list_the_verb_when_the_switch_is_off() {
     for be in backends() {
         let p = pair(be.store.clone()).await;
@@ -401,7 +402,6 @@ async fn surfaces(st: &Arc<AppState>, tok: &str) -> (Vec<String>, String) {
     (routes, oa.text)
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn discovery_and_openapi_leave_the_verb_out_while_the_switch_is_off_and_list_it_after_a_restart_with_it_on() {
     for be in backends() {
         let p = pair(be.store.clone()).await;
@@ -425,7 +425,6 @@ async fn discovery_and_openapi_leave_the_verb_out_while_the_switch_is_off_and_li
 
 /// The stamp is the server's addition, and it is shown: `requiresFeatures` on discovery and
 /// `/openapi.json` holds the derived token, merged with the deployer's own without a duplicate.
-#[tokio::test(flavor = "multi_thread")]
 async fn the_stamp_appears_in_requires_features_merged_with_the_declared_tokens() {
     for be in backends() {
         let st = open(be.store.clone(), true);
@@ -459,7 +458,6 @@ async fn the_stamp_appears_in_requires_features_merged_with_the_declared_tokens(
 
 /// The union: a record whose stored `requires` lacks the stamp, but whose shape declares `http`, is
 /// refused and hidden exactly as a stamped one, and runs again when the switch is on.
-#[tokio::test(flavor = "multi_thread")]
 async fn a_record_planted_without_the_stamp_is_refused_and_hidden_the_same() {
     for be in backends() {
         let tok = token("alice");
@@ -477,6 +475,20 @@ async fn a_record_planted_without_the_stamp_is_refused_and_hidden_the_same() {
         assert!(!routes.contains(&route), "[{}] hidden from discovery", be.name);
         assert!(!oa.contains(route.as_str()), "[{}] hidden from /openapi.json", be.name);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn off_switch_refuses_and_hides_http_verbs() {
+    crate::tests::test_support::run_async_cases!(
+        the_switch_is_advertised_exactly_when_it_is_on,
+        a_stored_http_verb_answers_501_through_the_verb_route_when_the_switch_is_off,
+        an_async_start_settles_with_the_refusal_when_the_switch_is_off,
+        a_schedule_firing_a_stored_http_verb_fails_when_the_switch_is_off,
+        the_mcp_facet_reports_the_refusal_and_does_not_list_the_verb_when_the_switch_is_off,
+        discovery_and_openapi_leave_the_verb_out_while_the_switch_is_off_and_list_it_after_a_restart_with_it_on,
+        the_stamp_appears_in_requires_features_merged_with_the_declared_tokens,
+        a_record_planted_without_the_stamp_is_refused_and_hidden_the_same,
+    );
 }
 
 // ---- composition, accessor dispatch and the source-verb stamp -----------------------------------
@@ -514,7 +526,6 @@ async fn deploy_src(st: &Arc<AppState>, tok: &str, query: &str, ct: &str, src: &
     send(st, "POST", &format!("/v1/modules?{query}&wall_ms=30000"), tok, ct, src.as_bytes().to_vec(), &[]).await
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_plain_verb_composing_a_stored_http_verb_gets_the_mapped_501_when_the_switch_is_off() {
     let Some(js) = runner_path(RUNNER_REL, "RESTACT_REQUIRE_JS") else { return };
     for be in backends() {
@@ -541,7 +552,6 @@ async fn a_plain_verb_composing_a_stored_http_verb_gets_the_mapped_501_when_the_
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn an_accessor_dispatched_to_a_stored_http_verb_answers_501_when_the_switch_is_off() {
     let Some(js) = runner_path(RUNNER_REL, "RESTACT_REQUIRE_JS") else { return };
     for be in backends() {
@@ -570,7 +580,6 @@ async fn an_accessor_dispatched_to_a_stored_http_verb_answers_501_when_the_switc
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_source_verb_deployed_as_http_is_stamped_in_the_stored_record() {
     let Some(js) = runner_path(RUNNER_REL, "RESTACT_REQUIRE_JS") else { return };
     let py = runner_path(PY_RUNNER_REL, "RESTACT_REQUIRE_PY");
@@ -601,7 +610,6 @@ async fn a_source_verb_deployed_as_http_is_stamped_in_the_stored_record() {
 
 /// The stored record is read straight from the store, so a stamp applied only when the registry
 /// loads it would not satisfy this.
-#[tokio::test(flavor = "multi_thread")]
 async fn a_wasm_verb_deployed_as_http_is_stamped_in_the_stored_record() {
     for be in backends() {
         let st = open(be.store.clone(), true);
@@ -619,7 +627,6 @@ async fn a_wasm_verb_deployed_as_http_is_stamped_in_the_stored_record() {
 
 /// An HTTP script verb that returns from `invoke` answers through the runner whatever mode the
 /// host frames the call in. It fails if the host sends a mode a runner does not know.
-#[tokio::test(flavor = "multi_thread")]
 async fn a_script_http_verb_that_returns_a_string_still_answers_200_through_the_runner() {
     let Some(js) = runner_path(RUNNER_REL, "RESTACT_REQUIRE_JS") else { return };
     let py = runner_path(PY_RUNNER_REL, "RESTACT_REQUIRE_PY");
@@ -641,6 +648,17 @@ async fn a_script_http_verb_that_returns_a_string_still_answers_200_through_the_
             assert_eq!(r.text.trim_matches('"'), "A", "[{}] {tag}", be.name);
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn composition_accessor_and_source_http_verbs() {
+    crate::tests::test_support::run_async_cases!(
+        a_plain_verb_composing_a_stored_http_verb_gets_the_mapped_501_when_the_switch_is_off,
+        an_accessor_dispatched_to_a_stored_http_verb_answers_501_when_the_switch_is_off,
+        a_source_verb_deployed_as_http_is_stamped_in_the_stored_record,
+        a_wasm_verb_deployed_as_http_is_stamped_in_the_stored_record,
+        a_script_http_verb_that_returns_a_string_still_answers_200_through_the_runner,
+    );
 }
 
 // ---- boot lines ---------------------------------------------------------------------------------
@@ -665,7 +683,6 @@ fn has_warning(lines: &[(String, String)], text: &str) -> bool {
     lines.iter().any(|(level, m)| level == "WARN" && m == text)
 }
 
-#[test]
 fn webhook_verification_on_without_a_secrets_mount_warns_that_it_is_not_offered() {
     let (cfg, lines) = logged(|| {
         config_from_values(&EnvValues { handlers: Some("1"), webhook: Some("1"), secrets_mount: false, ..Default::default() })
@@ -682,7 +699,6 @@ fn webhook_verification_on_without_a_secrets_mount_warns_that_it_is_not_offered(
     assert!(!lines.iter().any(|(_, m)| m.contains("no secrets mount")), "{lines:?}");
 }
 
-#[test]
 fn a_default_ceiling_name_that_carries_identity_leaves_the_ceiling_with_the_exact_warning() {
     let identity = vec![crate::http_verb::IdentityHeader { name: "Webhook-Id".to_string(), source: "RESTACT_TRUSTED_IDENTITY_HEADER" }];
     let (cfg, lines) = logged(|| config_from_values(&EnvValues { handlers: Some("1"), identity, ..Default::default() }).expect("boots"));
@@ -692,7 +708,6 @@ fn a_default_ceiling_name_that_carries_identity_leaves_the_ceiling_with_the_exac
 }
 
 /// The webhook switch's default is not an operator's setting, so nothing names it whatever the constant says.
-#[test]
 fn an_unset_webhook_switch_draws_no_warning_that_names_it() {
     for handlers in [None, Some("1")] {
         for secrets_mount in [false, true] {
@@ -702,7 +717,6 @@ fn an_unset_webhook_switch_draws_no_warning_that_names_it() {
     }
 }
 
-#[test]
 fn an_inert_dependent_variable_warns_with_the_exact_text_and_an_invalid_one_refuses_boot_whatever_the_switch_says() {
     // Valid values with the first switch off: no effect, said once each.
     let (cfg, lines) = logged(|| {
@@ -733,4 +747,14 @@ fn an_inert_dependent_variable_warns_with_the_exact_text_and_an_invalid_one_refu
     assert!(e.contains("RESTACT_VERB_HTTP_REQUEST_HEADERS"), "{e}");
     let e = config_from_values(&EnvValues { handlers: Some("0"), redirect_origins: Some("http://a.example"), ..Default::default() }).expect_err("refuses");
     assert!(e.contains("RESTACT_VERB_HTTP_REDIRECT_ORIGINS"), "{e}");
+}
+
+#[test]
+fn boot_warnings_and_inert_variables() {
+    crate::tests::test_support::run_cases!(
+        webhook_verification_on_without_a_secrets_mount_warns_that_it_is_not_offered,
+        a_default_ceiling_name_that_carries_identity_leaves_the_ceiling_with_the_exact_warning,
+        an_unset_webhook_switch_draws_no_warning_that_names_it,
+        an_inert_dependent_variable_warns_with_the_exact_text_and_an_invalid_one_refuses_boot_whatever_the_switch_says,
+    );
 }

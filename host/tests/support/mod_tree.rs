@@ -345,6 +345,11 @@ pub fn integration_roots(tests_dir: &Path) -> Vec<PathBuf> {
         let p = e.path();
         if p.is_file() && p.extension().is_some_and(|x| x == "rs") {
             v.push(p);
+        } else if p.is_dir() {
+            let main = p.join("main.rs");
+            if main.is_file() {
+                v.push(main);
+            }
         }
     }
     v

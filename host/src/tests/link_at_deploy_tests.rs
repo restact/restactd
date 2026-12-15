@@ -95,7 +95,6 @@ const SECOND_IMPORT_UNPROVIDED: &str = r#"(component
   (import "rest-act:plugin/host@0.1.0" (instance))
   (import "rest-act:plugin/identity@0.1.0" (instance (export "no-such-fn" (func)))))"#;
 
-#[test]
 fn the_refusal_names_the_import_the_linker_rejected_not_an_earlier_one() {
     let bytes = wasm(SECOND_IMPORT_UNPROVIDED);
     for (backend, exec, _keep) in executors(Arc::new(MemStore::new())) {
@@ -216,7 +215,6 @@ fn assert_names(detail: &str, needle: &str, ctx: &str) {
 
 // ---- executor level, both backends ----------------------------------------------------------
 
-#[test]
 fn deploy_refuses_a_component_that_does_not_link_and_stores_and_indexes_nothing() {
     for (case, bytes, names) in unlinkable() {
         let store: Arc<dyn Store> = Arc::new(MemStore::new());
@@ -233,7 +231,6 @@ fn deploy_refuses_a_component_that_does_not_link_and_stores_and_indexes_nothing(
     }
 }
 
-#[test]
 fn deploy_refuses_a_component_without_the_world_export_and_stores_and_indexes_nothing() {
     for (case, bytes, names) in missing_export() {
         let store: Arc<dyn Store> = Arc::new(MemStore::new());
@@ -249,7 +246,6 @@ fn deploy_refuses_a_component_without_the_world_export_and_stores_and_indexes_no
     }
 }
 
-#[test]
 fn deploy_accepts_well_formed_components_of_every_world() {
     for (world, open, grant_compose, grant_data) in [
         ("plugin", WELL_FORMED_BASE, false, false),
@@ -273,7 +269,6 @@ fn js_runner_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm")
 }
 
-#[test]
 fn runner_registration_refuses_a_component_that_does_not_link() {
     for (case, bytes, names) in unlinkable() {
         let store: Arc<dyn Store> = Arc::new(MemStore::new());
@@ -290,7 +285,6 @@ fn runner_registration_refuses_a_component_that_does_not_link() {
     }
 }
 
-#[test]
 fn runner_registration_refuses_a_component_without_the_world_export() {
     for (case, bytes, names) in missing_export() {
         let store: Arc<dyn Store> = Arc::new(MemStore::new());
@@ -302,7 +296,6 @@ fn runner_registration_refuses_a_component_without_the_world_export() {
     }
 }
 
-#[test]
 fn runner_registration_still_accepts_the_real_js_runner() {
     let path = js_runner_path();
     if !path.exists() {
@@ -320,7 +313,6 @@ fn runner_registration_still_accepts_the_real_js_runner() {
 
 /// `HOST_INTERFACES` is the set of interfaces the host defines under `rest-act:plugin/`; it must
 /// be exactly the interfaces the WIT package declares.
-#[test]
 fn host_interfaces_match_the_wit_package() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("wit");
     let mut declared: Vec<String> = Vec::new();
@@ -391,7 +383,6 @@ fn recorded(store: &Arc<dyn Store>, route: &str) -> Vec<crate::store::Deployment
     store.deployments().unwrap().into_iter().filter(|r| r.route == route).collect()
 }
 
-#[tokio::test]
 async fn http_deploy_refuses_a_component_that_does_not_link_with_disallowed_import() {
     let alice = token("alice");
     for (ctx0, st, store, _keep) in states() {
@@ -417,7 +408,6 @@ async fn http_deploy_refuses_a_component_that_does_not_link_with_disallowed_impo
     }
 }
 
-#[tokio::test]
 async fn http_deploy_refuses_a_component_without_the_world_export_with_invalid_component() {
     let alice = token("alice");
     for (ctx0, st, store, _keep) in states() {
@@ -437,7 +427,6 @@ async fn http_deploy_refuses_a_component_without_the_world_export_with_invalid_c
     }
 }
 
-#[tokio::test]
 async fn http_code_replace_refuses_a_component_that_does_not_link_and_keeps_the_deployed_code() {
     let alice = token("alice");
     let good = with_invoke(WELL_FORMED_BASE);
@@ -482,7 +471,6 @@ fn assert_detail_is_clean(body: &Value, ctx: &str) {
     assert!(detail.contains("EVIL"), "{ctx}: the import name stays readable: {detail:?}");
 }
 
-#[tokio::test]
 async fn http_deploy_refusal_of_a_hostile_import_name_is_clean_text() {
     let alice = token("alice");
     let bytes = wasm(HOSTILE_IMPORT);
@@ -496,7 +484,6 @@ async fn http_deploy_refusal_of_a_hostile_import_name_is_clean_text() {
     }
 }
 
-#[tokio::test]
 async fn http_code_replace_refusal_of_a_hostile_import_name_is_clean_text() {
     let alice = token("alice");
     let good = with_invoke(WELL_FORMED_BASE);
@@ -513,7 +500,6 @@ async fn http_code_replace_refusal_of_a_hostile_import_name_is_clean_text() {
     }
 }
 
-#[tokio::test]
 async fn http_deploy_still_accepts_well_formed_components_of_every_world() {
     let alice = token("alice");
     for (ctx0, st, _store, _keep) in states() {
@@ -593,7 +579,6 @@ fn missing_function_cases() -> Vec<(&'static str, Vec<u8>, &'static str, &'stati
     ]
 }
 
-#[test]
 fn a_missing_function_is_named_with_its_import_and_the_first_one_declared_wins() {
     for (backend, exec, _keep) in executors(Arc::new(MemStore::new())) {
         for (case, bytes, want, _) in missing_function_cases() {
@@ -606,7 +591,6 @@ fn a_missing_function_is_named_with_its_import_and_the_first_one_declared_wins()
     }
 }
 
-#[tokio::test]
 async fn http_deploy_of_a_missing_function_answers_403_disallowed_import_with_the_function_form() {
     let alice = token("alice");
     for (ctx0, st, store, _keep) in states() {
@@ -621,4 +605,33 @@ async fn http_deploy_of_a_missing_function_answers_403_disallowed_import_with_th
             assert!(recorded(&store, &route).is_empty(), "{ctx}: nothing stored");
         }
     }
+}
+
+#[test]
+fn link_at_deploy_unit_and_runner_registration_cases() {
+    crate::tests::test_support::run_cases!(
+        the_refusal_names_the_import_the_linker_rejected_not_an_earlier_one,
+        deploy_refuses_a_component_that_does_not_link_and_stores_and_indexes_nothing,
+        deploy_refuses_a_component_without_the_world_export_and_stores_and_indexes_nothing,
+        deploy_accepts_well_formed_components_of_every_world,
+        runner_registration_refuses_a_component_that_does_not_link,
+        runner_registration_refuses_a_component_without_the_world_export,
+        runner_registration_still_accepts_the_real_js_runner,
+        host_interfaces_match_the_wit_package,
+        a_missing_function_is_named_with_its_import_and_the_first_one_declared_wins,
+    );
+}
+
+#[test]
+fn link_at_deploy_http_deploy_and_code_replace_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        http_deploy_refuses_a_component_that_does_not_link_with_disallowed_import,
+        http_deploy_refuses_a_component_without_the_world_export_with_invalid_component,
+        http_code_replace_refuses_a_component_that_does_not_link_and_keeps_the_deployed_code,
+        http_deploy_refusal_of_a_hostile_import_name_is_clean_text,
+        http_code_replace_refusal_of_a_hostile_import_name_is_clean_text,
+        http_deploy_still_accepts_well_formed_components_of_every_world,
+        http_deploy_of_a_missing_function_answers_403_disallowed_import_with_the_function_form,
+    );
 }

@@ -1,4 +1,25 @@
 #!/usr/bin/env bash
+# Consolidated MCP Transport Suite: M4 transport/multi-host, M12 listen, M13 prefix.
+set -u
+cd "$(dirname "$0")" || exit 1
+# shellcheck source=SCRIPTDIR/lib.sh
+. ./lib.sh
+
+require_jq
+require_host_bin
+require_js_runner
+command -v python3 >/dev/null 2>&1 || { echo "python3 not found"; exit 2; }
+[ -x "$VBIN" ] || { echo "restact not built at $VBIN; build: cargo build -p restact"; exit 2; }
+PROXY_PORT="${PROXY_PORT:-$((RESTACT_TEST_PORT + 1))}"
+if test_host_port_in_use "$PROXY_PORT"; then
+  echo "port $PROXY_PORT (the proxy's) is in use; set PROXY_PORT"
+  exit 2
+fi
+
+test_host_kill_port
+test_host_preflight
+
+# === M4: Transport & Multi-Host ===
 # M4 — transport, auth passthrough, multi-host. Round 1 proves stdio is untouched by M4 (the
 # existing coproc client, no RESTACT_MCP_LISTEN). Rounds 2-3 drive the bridge's NEW Streamable HTTP
 # transport directly with curl (there is no coproc client for it — see the http_* helpers below,
@@ -8,19 +29,10 @@
 # multi-host (RESTACT_MCP_HOSTS): tool-name prefixing, per-host call routing, resources/list merging,
 # and the deploy_verb `host` arg — all transport-orthogonal, so it runs over the existing stdio
 # coproc client rather than HTTP.
-set -u
-cd "$(dirname "$0")" || exit 1
-# shellcheck source=SCRIPTDIR/lib.sh
-. ./lib.sh
 
-require_jq
-require_host_bin
-require_js_runner
 
-# Port-scoped (restact#300): only a restactd listening on RESTACT_TEST_PORT; the old
-# the old by-binary-path kill took out every host/bridge on the machine.
-test_host_kill_port
-test_host_preflight
+# Port-scoped (restact#300): only a restactd listening on RESTACT_TEST_PORT is touched; a kill by
+# binary path would take out every host and bridge on the machine.
 
 HTTP_PORT="${HTTP_PORT:-18080}"
 WIZ_JWT=$(mint_sub wiz)
@@ -235,7 +247,7 @@ stop_http_bridge() {
 
 # Extend lib.sh's own `trap ... EXIT` (mcp_stop; stop_host) rather than losing it: every round
 # below may start an HTTP bridge and/or a second host on top of what lib.sh already tracks.
-trap 'stop_http_bridge; stop_host2; mcp_stop; stop_host' EXIT
+trap 'stop_http_bridge; stop_host2; mcp_stop; force_stop_host' EXIT
 
 # =================================================================================================
 # Round 1 — stdio regression: a bridge started WITHOUT RESTACT_MCP_LISTEN still answers a stdio
@@ -245,7 +257,7 @@ trap 'stop_http_bridge; stop_host2; mcp_stop; stop_host' EXIT
 run_stdio_round() {
   say "M4 — stdio unchanged: no RESTACT_MCP_LISTEN -> bridge still answers a stdio initialize"
 
-  start_host || exit 1
+  start_host || { bad "start_host failed to start"; return 0; }
 
   mcp_start RESTACT_MCP_HOST_URL="$BASE"
   if [ "$(printf '%s' "$BODY" | jq -r '.result.serverInfo.name // ""')" = "restact-mcp" ]; then
@@ -256,6 +268,7 @@ run_stdio_round() {
 
   mcp_stop
   stop_host
+  section_done run_stdio_round
 }
 
 # =================================================================================================
@@ -266,7 +279,7 @@ run_stdio_round() {
 run_http_basic_round() {
   say "M4 — HTTP basic (single anonymous host): initialize, tools/list, tools/call over Streamable HTTP"
 
-  start_host || exit 1
+  start_host || { bad "start_host failed to start"; return 0; }
 
   local greet_js='function invoke(input) {
     var body = {};
@@ -315,6 +328,7 @@ run_http_basic_round() {
 
   stop_http_bridge
   stop_host
+  section_done run_http_basic_round
 }
 
 # =================================================================================================
@@ -326,7 +340,7 @@ run_http_basic_round() {
 run_http_auth_round() {
   say "M4 — HTTP auth passthrough (JWT host): per-request bearer overrides env, no leakage, per-request identity on one session"
 
-  start_host RESTACT_JWT_SECRET="$SECRET" || exit 1
+  start_host RESTACT_JWT_SECRET="$SECRET" || { bad "start_host failed to start"; return 0; }
 
   local secret_js='function invoke() { return { secret: "top-secret" }; }'
   # This host signs tokens: strict object binding by default (restact#282), so wiz creates the object first.
@@ -447,6 +461,7 @@ run_http_auth_round() {
 
   stop_http_bridge
   stop_host
+  section_done run_http_auth_round
 }
 
 # =================================================================================================
@@ -458,8 +473,8 @@ run_http_auth_round() {
 run_multihost_anonymous_round() {
   say "M4 — multi-host (anonymous): tool prefixing, per-host call routing, resources/list merge, deploy_verb host arg"
 
-  start_host || exit 1
-  start_host2 || exit 1
+  start_host || { bad "start_host failed to start"; return 0; }
+  start_host2 || { bad "start_host2 failed to start"; return 0; }
 
   local mh_a_js='function invoke() { return { who: "host-a" }; }'
   local mh_b_js='function invoke() { return { who: "host-b" }; }'
@@ -553,13 +568,14 @@ run_multihost_anonymous_round() {
   mcp_stop
   stop_host2
   stop_host
+  section_done run_multihost_anonymous_round
 }
 
 run_multihost_bearer_round() {
   say "M4 — multi-host: per-host bearer env resolution (RESTACT_MCP_BEARER_ALPHA, no global RESTACT_MCP_BEARER)"
 
-  start_host RESTACT_JWT_SECRET="$SECRET" || exit 1
-  start_host2 RESTACT_JWT_SECRET="$SECRET" || exit 1
+  start_host RESTACT_JWT_SECRET="$SECRET" || { bad "start_host failed to start"; return 0; }
+  start_host2 RESTACT_JWT_SECRET="$SECRET" || { bad "start_host2 failed to start"; return 0; }
 
   local mh_a_js='function invoke() { return { who: "host-a" }; }'
   local mh_b_js='function invoke() { return { who: "host-b" }; }'
@@ -605,6 +621,7 @@ run_multihost_bearer_round() {
   mcp_stop
   stop_host2
   stop_host
+  section_done run_multihost_bearer_round
 }
 
 # =================================================================================================
@@ -620,7 +637,7 @@ run_http_catalog_round() {
   alice_jwt=$(mint_sub alice)
   bob_jwt=$(mint_sub bob)
 
-  start_host RESTACT_JWT_SECRET="$SECRET" || exit 1
+  start_host RESTACT_JWT_SECRET="$SECRET" || { bad "start_host failed to start"; return 0; }
 
   # Strict object binding is the default on a host that signs tokens: each owner creates the
   # object first. A verb uploaded through POST /v1/modules is born owner-only for read and execute.
@@ -686,6 +703,7 @@ run_http_catalog_round() {
 
   stop_http_bridge
   stop_host
+  section_done run_http_catalog_round
 }
 
 run_stdio_round
@@ -695,4 +713,611 @@ run_multihost_anonymous_round
 run_multihost_bearer_round
 run_http_catalog_round
 
+# === M12: Listen Subscriptions ===
+# M12 (restact#268) — `subscriptions/listen` on a 2026-07-28 session. The bridge advertises
+# `tools.listChanged`, and its guide tells agents to wait for notifications/tools/list_changed after
+# deploy_verb; on a 2026-07-28 connection that notification is only delivered on a
+# `subscriptions/listen` stream, which the bridge must therefore accept. A 2025-11-25 session keeps
+# receiving the plain notification.
+#
+# A 2026-07-28 request is stateless: every request carries `_meta` with the protocol version and the
+# client capabilities, with no initialize handshake. lib.sh's mcp_req/mcp_wait_notification are reused;
+# only the session start and the request metadata are local to this file.
+HTTP_PORT="${M12_HTTP_PORT:-18081}"
+
+
+
+META26='{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"restact-mcp-blackbox","version":"0.0.0"}}'
+
+SHOUT_JS='function invoke(input) { return { shout: "A!" }; }'
+SHOUT_JS_V2='function invoke(input) { return { shout: "B!" }; }'
+
+# mcp26_start [ENV=VAL ...] -> a bridge session with no initialize handshake.
+mcp26_start() {
+  MCP_STDERR_LOG=$(mktemp "${TMPDIR:-/tmp}/m12-listen.XXXXXX")
+  MCP_ID=0
+  NOTIFS=()
+  coproc MCP { env "$@" "$VBIN" mcp ${MCP_ARGS[@]+"${MCP_ARGS[@]}"} 2>>"$MCP_STDERR_LOG"; }
+}
+
+# mcp26_req <method> <params-json> -> mcp_req with the 2026-07-28 request metadata merged in.
+mcp26_req() {
+  mcp_req "$1" "$(jq -nc --argjson p "$2" --argjson m "$META26" '$p + {_meta: ($m + ($p._meta // {}))}')"
+}
+
+# mcp26_listen <filter-json> -> sends a subscriptions/listen request and does NOT wait for a response
+# (the stream stays open). Sets LISTEN_ID. The caller observes the acknowledgement and the
+# notifications through mcp_wait_notification.
+LISTEN_ID=""
+mcp26_listen() {
+  MCP_ID=$((MCP_ID + 1))
+  LISTEN_ID="$MCP_ID"
+  jq -nc --argjson id "$MCP_ID" --argjson f "$1" --argjson m "$META26" \
+    '{jsonrpc:"2.0",id:$id,method:"subscriptions/listen",params:{_meta:$m,notifications:$f}}' >&"${MCP[1]}"
+}
+
+# notif_for <method> -> the first queued notification with that method, tagged for the listen id.
+listen_notif_count() {
+  local n=0 line
+  for line in "${NOTIFS[@]}"; do
+    printf '%s' "$line" | jq -e --arg m "$1" --argjson id "$LISTEN_ID" '
+      .method == $m and (.params._meta["io.modelcontextprotocol/subscriptionId"] == $id)' >/dev/null 2>&1 && n=$((n + 1))
+  done
+  echo "$n"
+}
+
+# drain [secs] -> read whatever else arrives into NOTIFS for a short window (to prove an ABSENCE).
+drain() {
+  local deadline=$(( $(mono_s) + ${1:-2})) line
+  while [ "$(mono_s)" -lt "$deadline" ]; do
+    if read -r -t 1 -u "${MCP[0]}" line; then NOTIFS+=("$line"); fi
+  done
+}
+
+# wait_ack <subscription-id> [secs] -> read into NOTIFS until the acknowledgement tagged with that
+# subscription id has arrived (an earlier stream's acknowledgement does not count).
+wait_ack() {
+  local deadline=$(( $(mono_s) + ${2:-5})) line
+  while [ "$(mono_s)" -lt "$deadline" ]; do
+    if printf '%s\n' "${NOTIFS[@]-}" | jq -e --argjson id "$1" 'select(.method=="notifications/subscriptions/acknowledged")
+        | select(.params._meta["io.modelcontextprotocol/subscriptionId"] == $id)' >/dev/null 2>&1; then
+      return 0
+    fi
+    if read -r -t 1 -u "${MCP[0]}" line; then NOTIFS+=("$line"); fi
+  done
+  return 1
+}
+
+run_listen_round() {
+  say "M12 / restact#268 — 2026-07-28: subscriptions/listen is accepted and carries tools/list_changed"
+  start_host || { bad "start_host failed to start"; return 0; }
+  mcp26_start RESTACT_MCP_HOST_URL="$BASE"
+
+  mcp26_req server/discover '{}'
+  if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '.result.capabilities.tools.listChanged == true' >/dev/null 2>&1; then
+    ok "server/discover on a 2026-07-28 request advertises tools.listChanged"
+  else
+    bad "server/discover should advertise tools.listChanged ($BODY; stderr: $(head -c 200 "$MCP_STDERR_LOG"))"
+  fi
+
+  # The stream is accepted: an acknowledgement naming toolsListChanged arrives, tagged with the
+  # listen request id, and no error response (-32601) is sent for it.
+  mcp26_listen '{"toolsListChanged":true}'
+  if mcp_wait_notification notifications/subscriptions/acknowledged 5; then
+    if [ "$(listen_notif_count notifications/subscriptions/acknowledged)" -ge 1 ] \
+       && printf '%s\n' "${NOTIFS[@]}" | jq -e 'select(.method=="notifications/subscriptions/acknowledged") | .params.notifications.toolsListChanged == true' >/dev/null 2>&1; then
+      ok "subscriptions/listen {toolsListChanged:true}: acknowledged with toolsListChanged true, tagged with the request id"
+    else
+      bad "acknowledgement should grant toolsListChanged and carry the subscriptionId (${NOTIFS[*]})"
+    fi
+  else
+    bad "subscriptions/listen was not acknowledged (no notifications/subscriptions/acknowledged) (${NOTIFS[*]-none}); stderr: $(head -c 200 "$MCP_STDERR_LOG")"
+  fi
+  if printf '%s\n' "${NOTIFS[@]-}" | jq -e 'select(.id == '"$LISTEN_ID"' and has("error"))' >/dev/null 2>&1; then
+    bad "subscriptions/listen answered with an error: ${NOTIFS[*]}"
+  else
+    ok "subscriptions/listen was not refused with an error response"
+  fi
+
+  # deploy_verb -> the stream gets tools/list_changed, tagged with the listen id.
+  mcp26_req tools/call "$(jq -nc --arg src "$SHOUT_JS" \
+    '{name:"deploy_verb", arguments:{object:"demo", verb:"shout", kind:"function", source:$src, wall_ms:30000}}')"
+  if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '.result.isError != true' >/dev/null 2>&1; then
+    ok "deploy_verb demo:shout on the 2026-07-28 session: success"
+  else
+    bad "deploy_verb demo:shout ($BODY)"
+  fi
+  mcp_wait_notification notifications/tools/list_changed 5
+  drain 1
+  if [ "$(listen_notif_count notifications/tools/list_changed)" -ge 1 ]; then
+    ok "after deploy_verb the listening subscription received notifications/tools/list_changed (subscriptionId = listen id)"
+  else
+    bad "no tools/list_changed on the listen stream after deploy_verb (${NOTIFS[*]-none})"
+  fi
+
+  # A redeploy of the same route, then rollback_verb: the stream hears about the rollback too.
+  NOTIFS=()
+  mcp26_req tools/call "$(jq -nc --arg src "$SHOUT_JS_V2" \
+    '{name:"deploy_verb", arguments:{object:"demo", verb:"shout", kind:"function", source:$src, wall_ms:30000}}')"
+  # Delivery is asynchronous: take the redeploy's own notification before the reset below, or it
+  # could arrive late and satisfy the rollback cell.
+  mcp_wait_notification notifications/tools/list_changed 5
+  drain 1
+  local HIST SHA SSHA SMT CODE_ETAG
+  HIST=$(curl -gs "$BASE/v1/demo:shout/history" | jq -cS '.history')
+  # History lists superseded versions only: entry 0 is the first deploy.
+  SHA=$(printf '%s' "$HIST" | jq -r '.[0].sha256 // empty')
+  SSHA=$(printf '%s' "$HIST" | jq -r '.[0].sourceSha256 // empty')
+  SMT=$(printf '%s' "$HIST" | jq -r '.[0].sourceMediaType // empty')
+  CODE_ETAG=$(curl -gsI "$BASE/v1/demo:shout/code" | tr -d '\r' | awk -F': ' 'tolower($1)=="etag"{print $2}')
+  if [ -z "$SHA" ]; then bad "setup: the host kept no earlier history entry for demo:shout ($HIST)"; fi
+  NOTIFS=()   # the redeploy's own notification must not satisfy the rollback cell
+  mcp26_req tools/call "$(jq -nc --arg s "$SHA" --arg ss "$SSHA" --arg m "$SMT" --arg e "$CODE_ETAG" \
+    '{name:"rollback_verb", arguments:{object:"demo",verb:"shout",sha256:$s,sourceSha256:$ss,sourceMediaType:$m,if_match:$e}}')"
+  if printf '%s' "$BODY" | jq -e '.result.isError != true' >/dev/null 2>&1; then
+    ok "rollback_verb demo:shout: success"
+  else
+    bad "rollback_verb demo:shout ($BODY)"
+  fi
+  mcp_wait_notification notifications/tools/list_changed 5
+  drain 1
+  if [ "$(listen_notif_count notifications/tools/list_changed)" -ge 1 ]; then
+    ok "after rollback_verb the listening subscription received notifications/tools/list_changed"
+  else
+    bad "no tools/list_changed on the listen stream after rollback_verb (${NOTIFS[*]-none})"
+  fi
+
+  # delete_verb -> the stream hears about it.
+  NOTIFS=()
+  mcp26_req tools/call '{"name":"delete_verb","arguments":{"object":"demo","verb":"shout"}}'
+  if printf '%s' "$BODY" | jq -e '.result.isError != true' >/dev/null 2>&1; then
+    ok "delete_verb demo:shout: success"
+  else
+    bad "delete_verb demo:shout ($BODY)"
+  fi
+  mcp_wait_notification notifications/tools/list_changed 5
+  drain 1
+  if [ "$(listen_notif_count notifications/tools/list_changed)" -ge 1 ]; then
+    ok "after delete_verb the listening subscription received notifications/tools/list_changed"
+  else
+    bad "no tools/list_changed on the listen stream after delete_verb (${NOTIFS[*]-none})"
+  fi
+
+  mcp_stop
+  stop_host
+  section_done run_listen_round
+}
+
+run_filter_round() {
+  say "M12 / restact#268 — a listen stream that did not ask for tools changes gets none; an unsupported category is not granted"
+  start_host || { bad "start_host failed to start"; return 0; }
+  mcp26_start RESTACT_MCP_HOST_URL="$BASE"
+  mcp26_req server/discover '{}'
+
+  # Only resources changes requested: the bridge must not deliver tools/list_changed on this stream.
+  mcp26_listen '{"resourcesListChanged":true}'
+  mcp_wait_notification notifications/subscriptions/acknowledged 5 \
+    && ok "listen {resourcesListChanged:true}: acknowledged" \
+    || bad "listen {resourcesListChanged:true} was not acknowledged (${NOTIFS[*]-none})"
+  if printf '%s\n' "${NOTIFS[@]-}" | jq -e 'select(.method=="notifications/subscriptions/acknowledged") | .params.notifications.toolsListChanged == true' >/dev/null 2>&1; then
+    bad "an acknowledgement granted toolsListChanged to a stream that did not ask for it"
+  else
+    ok "the acknowledgement does not grant toolsListChanged to a stream that did not ask"
+  fi
+  # Categories the bridge does not offer (it advertises no prompts) are not granted either.
+  mcp26_listen '{"toolsListChanged":true,"promptsListChanged":true}'
+  wait_ack "$LISTEN_ID" 5 >/dev/null
+  drain 1
+  if printf '%s\n' "${NOTIFS[@]-}" | jq -e 'select(.method=="notifications/subscriptions/acknowledged") | select(.params._meta["io.modelcontextprotocol/subscriptionId"] == '"$LISTEN_ID"') | .params.notifications | (.toolsListChanged == true) and (.promptsListChanged != true)' >/dev/null 2>&1; then
+    ok "listen {tools,prompts}: tools granted, prompts (not advertised) not granted"
+  else
+    bad "ack for {tools,prompts} should grant tools only (${NOTIFS[*]-none})"
+  fi
+
+  NOTIFS=()
+  mcp26_req tools/call "$(jq -nc --arg src "$SHOUT_JS" \
+    '{name:"deploy_verb", arguments:{object:"demo", verb:"shout", kind:"function", source:$src, wall_ms:30000}}')"
+  drain 2
+  # The first stream (resources only) must have heard nothing about tools; the second (id LISTEN_ID) did.
+  if printf '%s\n' "${NOTIFS[@]-}" | jq -e 'select(.method=="notifications/tools/list_changed") | select(.params._meta["io.modelcontextprotocol/subscriptionId"] == '"$((LISTEN_ID - 1))"')' >/dev/null 2>&1; then
+    bad "tools/list_changed leaked onto a stream that asked only for resources changes"
+  else
+    ok "no tools/list_changed on the resources-only stream"
+  fi
+  if [ "$(listen_notif_count notifications/tools/list_changed)" -ge 1 ]; then
+    ok "the stream that asked for tools changes got tools/list_changed"
+  else
+    bad "the tools stream should have received tools/list_changed (${NOTIFS[*]-none})"
+  fi
+
+  mcp_stop
+  stop_host
+  section_done run_filter_round
+}
+
+run_legacy_round() {
+  say "M12 / restact#268 — an initialize-based (2025) session keeps receiving the plain notification"
+  start_host || { bad "start_host failed to start"; return 0; }
+  mcp_start RESTACT_MCP_HOST_URL="$BASE"   # lib.sh's handshake: initialize + notifications/initialized
+  mcp_req tools/call "$(jq -nc --arg src "$SHOUT_JS" \
+    '{name:"deploy_verb", arguments:{object:"demo", verb:"shout", kind:"function", source:$src, wall_ms:30000}}')"
+  if mcp_wait_notification notifications/tools/list_changed 5; then
+    ok "initialize-based session: plain notifications/tools/list_changed after deploy_verb"
+  else
+    bad "the initialize-based session lost its tools/list_changed notification"
+  fi
+  # A rollback changes the tool list too, so a 2025 session hears about it.
+  NOTIFS=()
+  mcp_req tools/call "$(jq -nc --arg src "$SHOUT_JS_V2" \
+    '{name:"deploy_verb", arguments:{object:"demo", verb:"shout", kind:"function", source:$src, wall_ms:30000}}')"
+  mcp_wait_notification notifications/tools/list_changed 5
+  drain 1
+  local HIST SHA SSHA SMT CODE_ETAG
+  HIST=$(curl -gs "$BASE/v1/demo:shout/history" | jq -cS '.history')
+  SHA=$(printf '%s' "$HIST" | jq -r '.[0].sha256 // empty')
+  SSHA=$(printf '%s' "$HIST" | jq -r '.[0].sourceSha256 // empty')
+  SMT=$(printf '%s' "$HIST" | jq -r '.[0].sourceMediaType // empty')
+  CODE_ETAG=$(curl -gsI "$BASE/v1/demo:shout/code" | tr -d '\r' | awk -F': ' 'tolower($1)=="etag"{print $2}')
+  NOTIFS=()
+  mcp_req tools/call "$(jq -nc --arg s "$SHA" --arg ss "$SSHA" --arg m "$SMT" --arg e "$CODE_ETAG" \
+    '{name:"rollback_verb", arguments:{object:"demo",verb:"shout",sha256:$s,sourceSha256:$ss,sourceMediaType:$m,if_match:$e}}')"
+  if printf '%s' "$BODY" | jq -e '.result.isError != true' >/dev/null 2>&1 \
+     && mcp_wait_notification notifications/tools/list_changed 5; then
+    ok "initialize-based session: notifications/tools/list_changed after rollback_verb"
+  else
+    bad "no tools/list_changed on the initialize-based session after rollback_verb ($BODY; ${NOTIFS[*]-none})"
+  fi
+  # The plain notification is not a subscription notification.
+  if printf '%s\n' "${NOTIFS[@]-}" | jq -e 'select(.method=="notifications/tools/list_changed") | select(.params._meta["io.modelcontextprotocol/subscriptionId"] != null)' >/dev/null 2>&1; then
+    bad "the plain notification should carry no subscriptionId"
+  else
+    ok "the plain notification carries no subscriptionId"
+  fi
+  mcp_stop
+  stop_host
+  section_done run_legacy_round
+}
+
+# Streamable HTTP carries 2026-07-28 requests statelessly, each on its own POST: a listen stream is
+# one POST held open, and a deploy made by another POST reaches it.
+run_http_round() {
+  say "M12 / restact#268 — Streamable HTTP: a subscriptions/listen POST receives tools/list_changed from a deploy on another POST"
+  start_host || { bad "start_host failed to start"; return 0; }
+  local port=$((HTTP_PORT)) url sse bridge_log bridge_pid
+  url="http://127.0.0.1:$port/mcp"
+  sse=$(mktemp "${TMPDIR:-/tmp}/m12-listen.XXXXXX")
+  bridge_log=$(mktemp "${TMPDIR:-/tmp}/m12-listen.XXXXXX")
+  test_host_kill_port "$port" 'restact'
+  env RESTACT_MCP_LISTEN="127.0.0.1:$port" RESTACT_MCP_HOST_URL="$BASE" "$VBIN" mcp >"$bridge_log" 2>&1 &
+  bridge_pid=$!
+  local up=0 _
+  for _ in $(seq 1 100); do
+    kill -0 "$bridge_pid" 2>/dev/null || break   # the bridge died at startup
+    curl -sS -o /dev/null "$url" >/dev/null 2>&1; [ $? -ne 7 ] && { up=1; break; }
+    sleep 0.1
+  done
+  if [ "$up" != 1 ]; then bad "HTTP bridge did not start on $port: $(head -c 300 "$bridge_log")"; stop_host; return; fi
+
+  curl -sN --max-time 20 -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+    -H 'MCP-Protocol-Version: 2026-07-28' -H 'Mcp-Method: subscriptions/listen' "$url" \
+    -d "$(jq -nc --argjson m "$META26" '{jsonrpc:"2.0",id:7,method:"subscriptions/listen",params:{_meta:$m,notifications:{toolsListChanged:true}}}')" \
+    >"$sse" 2>&1 &
+  local listen_pid=$!
+  for _ in $(seq 1 50); do grep -q 'subscriptions/acknowledged' "$sse" && break; sleep 0.2; done
+  if grep -q 'subscriptions/acknowledged' "$sse"; then
+    ok "HTTP: subscriptions/listen is acknowledged on its POST stream"
+  else
+    bad "HTTP: subscriptions/listen was not acknowledged ($(head -c 300 "$sse"))"
+  fi
+
+  curl -s -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+    -H 'MCP-Protocol-Version: 2026-07-28' -H 'Mcp-Method: tools/call' -H 'Mcp-Name: deploy_verb' "$url" \
+    -d "$(jq -nc --argjson m "$META26" --arg src "$SHOUT_JS" \
+      '{jsonrpc:"2.0",id:8,method:"tools/call",params:{_meta:$m,name:"deploy_verb",arguments:{object:"demo",verb:"shout",kind:"function",source:$src,wall_ms:30000}}}')" \
+    >/dev/null
+  for _ in $(seq 1 50); do grep -q 'tools/list_changed' "$sse" && break; sleep 0.2; done
+  if grep 'tools/list_changed' "$sse" | grep -q '"io.modelcontextprotocol/subscriptionId":7'; then
+    ok "HTTP: a deploy_verb on another POST reached the listen stream, tagged with its subscriptionId"
+  else
+    bad "HTTP: no tagged tools/list_changed on the listen stream ($(head -c 400 "$sse"))"
+  fi
+
+  kill "$listen_pid" 2>/dev/null
+  kill "$bridge_pid" 2>/dev/null
+  wait "$bridge_pid" 2>/dev/null
+  rm -f "$sse" "$bridge_log"
+  stop_host
+  section_done run_http_round
+}
+
+# 256 listen streams are the cap, one pool for the process. The 257th is acknowledged with no grant
+# and ends at once; cancelling one stream frees a slot for the next.
+run_capacity_round() {
+  say "M12 / restact#268 — the listen stream cap: refused past 256, a cancel frees a slot"
+  start_host || { bad "start_host failed to start"; return 0; }
+  mcp26_start RESTACT_MCP_HOST_URL="$BASE"
+  local n id
+  for n in $(seq 1 256); do mcp26_listen '{"toolsListChanged":true}'; done
+  local first_id=1 granted=0 line deadline=$(( $(mono_s) + 60))
+  while [ "$granted" -lt 256 ] && [ "$(mono_s)" -lt "$deadline" ]; do
+    if read -r -t 2 -u "${MCP[0]}" line; then
+      case "$line" in *'"toolsListChanged":true'*) granted=$((granted + 1));; esac
+    fi
+  done
+  if [ "$granted" -eq 256 ]; then ok "256 listen streams were each granted toolsListChanged"; else bad "only $granted of 256 listen streams were acknowledged"; fi
+
+  mcp26_listen '{"toolsListChanged":true}'
+  id="$LISTEN_ID"
+  NOTIFS=()
+  wait_ack "$id" 5
+  if printf '%s\n' "${NOTIFS[@]-}" | jq -e --argjson id "$id" 'select(.method=="notifications/subscriptions/acknowledged")
+      | select(.params._meta["io.modelcontextprotocol/subscriptionId"] == $id) | .params.notifications.toolsListChanged != true' >/dev/null 2>&1; then
+    ok "the 257th listen stream is acknowledged with no toolsListChanged grant"
+  else
+    bad "the 257th stream should be granted nothing (${NOTIFS[*]-none})"
+  fi
+
+  printf '%s\n' "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":$first_id}}" >&"${MCP[1]}"
+  sleep 1
+  mcp26_listen '{"toolsListChanged":true}'
+  id="$LISTEN_ID"
+  NOTIFS=()
+  wait_ack "$id" 5
+  if printf '%s\n' "${NOTIFS[@]-}" | jq -e --argjson id "$id" 'select(.method=="notifications/subscriptions/acknowledged")
+      | select(.params._meta["io.modelcontextprotocol/subscriptionId"] == $id) | .params.notifications.toolsListChanged == true' >/dev/null 2>&1; then
+    ok "after cancelling one stream, the next listen is admitted"
+  else
+    bad "a freed slot should admit a new listen (${NOTIFS[*]-none})"
+  fi
+  mcp_stop
+  stop_host
+  section_done run_capacity_round
+}
+
+# A listening bridge shares its file root and fallback bearer with every local process, loopback
+# included, so it refuses to start with either unless RESTACT_MCP_ALLOW_SHARED_LISTENER acknowledges it.
+# The refusal is black-boxed against its own control: the acknowledged bridge DOES open the port, so a
+# closed port in the refused case proves the refusal and not a wrong port or a bridge that never ran.
+run_shared_listener_round() {
+  say "restact#985 — a listener sharing a file root or fallback bearer refuses to start without RESTACT_MCP_ALLOW_SHARED_LISTENER"
+  start_host || { bad "start_host failed to start"; return 0; }
+  local port=$((HTTP_PORT)) url root log pid rc _ up
+  url="http://127.0.0.1:$port/mcp"
+  root=$(mktemp -d "${TMPDIR:-/tmp}/m12-listen.XXXXXX")
+  local part
+  for part in "RESTACT_MCP_FILE_ROOT=$root" "RESTACT_MCP_BEARER=shared-fallback-token"; do
+    test_host_kill_port "$port" 'restact'
+    log=$(mktemp "${TMPDIR:-/tmp}/m12-listen.XXXXXX")
+    env RESTACT_MCP_LISTEN="127.0.0.1:$port" RESTACT_MCP_HOST_URL="$BASE" "$part" "$VBIN" mcp >"$log" 2>&1 &
+    pid=$!
+    up=0
+    for _ in $(seq 1 50); do
+      kill -0 "$pid" 2>/dev/null || break
+      curl -sS -o /dev/null "$url" >/dev/null 2>&1; [ $? -ne 7 ] && { up=1; break; }
+      sleep 0.1
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+      kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+      bad "${part%%=*} + LISTEN with no acknowledgement: the bridge stayed up (port open: $up)"
+    else
+      wait "$pid"; rc=$?
+      if [ "$rc" -ne 0 ] && [ "$up" = 0 ] && grep -q 'RESTACT_MCP_ALLOW_SHARED_LISTENER' "$log"; then
+        if grep -q 'shared-fallback-token' "$log"; then
+          bad "${part%%=*} refusal echoed the bearer value"
+        else
+          ok "${part%%=*} + LISTEN with no acknowledgement: exit $rc, port never opened, message names RESTACT_MCP_ALLOW_SHARED_LISTENER"
+        fi
+      else
+        bad "${part%%=*} + LISTEN with no acknowledgement: exit $rc, port open $up, log: $(head -c 300 "$log")"
+      fi
+    fi
+    rm -f "$log"
+
+    # Control: the same configuration acknowledged opens the port (the intercept above is the refusal).
+    test_host_kill_port "$port" 'restact'
+    log=$(mktemp "${TMPDIR:-/tmp}/m12-listen.XXXXXX")
+    env RESTACT_MCP_LISTEN="127.0.0.1:$port" RESTACT_MCP_HOST_URL="$BASE" "$part" \
+      RESTACT_MCP_ALLOW_SHARED_LISTENER=1 "$VBIN" mcp >"$log" 2>&1 &
+    pid=$!
+    up=0
+    for _ in $(seq 1 100); do
+      kill -0 "$pid" 2>/dev/null || break
+      curl -sS -o /dev/null "$url" >/dev/null 2>&1; [ $? -ne 7 ] && { up=1; break; }
+      sleep 0.1
+    done
+    if [ "$up" = 1 ]; then ok "${part%%=*} + LISTEN + RESTACT_MCP_ALLOW_SHARED_LISTENER=1: the port opens"
+    else bad "${part%%=*} + LISTEN acknowledged: the port never opened: $(head -c 300 "$log")"; fi
+    if grep -q 'restact mcp: warning: this listener shares' "$log" && ! grep -q 'shared-fallback-token' "$log"; then
+      ok "${part%%=*} acknowledged: startup warns that the listener is shared, with no value echoed"
+    else bad "${part%%=*} acknowledged: no shared-listener warning (or a value echoed): $(head -c 300 "$log")"; fi
+    kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+    rm -f "$log"
+  done
+  rm -rf "$root"
+  stop_host
+  section_done run_shared_listener_round
+}
+
+run_listen_round
+run_filter_round
+run_legacy_round
+run_http_round
+run_capacity_round
+run_shared_listener_round
+
+# === M13: Path Prefix ===
+# M13 — a base URL with a path prefix. The bridge is given `http://127.0.0.1:<port>/restact` and a
+# strip-prefix reverse proxy in front of a real restactd answers only under that prefix: discovery,
+# a tool call and a resource read all have to work through it, and every request must reach the
+# proxy under the prefix (the proxy answers anything else 404 and logs it as a MISS).
+
+PREFIX=/restact
+PBASE="http://127.0.0.1:$PROXY_PORT$PREFIX"
+
+SHOUT_JS='function invoke(input) {
+  var body = {};
+  try { body = JSON.parse(input || "{}"); } catch (e) { body = {}; }
+  return { shout: (((body && body.name) || "world") + "!").toUpperCase() };
+}'
+
+PROXY_DIR=""
+PROXY_PID=""
+
+# A strip-prefix proxy: `<prefix>/x` is forwarded as `/x`; anything else is a 404 and a MISS line.
+start_proxy() {
+  PROXY_DIR=$(mktemp -d "${TMPDIR:-/tmp}/m13-prefix.XXXXXX")
+  cat >"$PROXY_DIR/proxy.py" <<'PY'
+import http.client, json, sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+listen, upstream, prefix, log = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4]
+HOP = {"connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrade", "proxy-authorization", "proxy-authenticate", "host", "content-length"}
+
+class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.0"
+    def note(self, tag):
+        with open(log, "a") as f:
+            f.write(f"{tag} {self.command} {self.path}\n")
+    def handle_any(self):
+        if not (self.path == prefix or self.path.startswith(prefix + "/") or self.path.startswith(prefix + "?")):
+            self.note("MISS")
+            self.send_response(404)
+            self.send_header("content-length", "0")
+            self.end_headers()
+            return
+        self.note("HIT")
+        n = int(self.headers.get("content-length") or 0)
+        body = self.rfile.read(n) if n else None
+        conn = http.client.HTTPConnection("127.0.0.1", upstream, timeout=30)
+        hdrs = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
+        conn.request(self.command, self.path[len(prefix):] or "/", body=body, headers=hdrs)
+        r = conn.getresponse()
+        data = r.read()
+        # restactd writes root-relative references; a server mounted under a prefix writes them with it.
+        if self.path.startswith(prefix + "/.well-known/restact") and r.status == 200:
+            doc = json.loads(data)
+            ref = doc.get("service", {}).get("openapi")
+            if isinstance(ref, str) and ref.startswith("/"):
+                doc["service"]["openapi"] = prefix + ref
+            data = json.dumps(doc).encode()
+        self.send_response(r.status)
+        for k, v in r.getheaders():
+            if k.lower() in HOP:
+                continue
+            if k.lower() == "location" and v.startswith("/"):
+                v = prefix + v
+            self.send_header(k, v)
+        self.send_header("content-length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+    do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = do_HEAD = handle_any
+    def log_message(self, *a):
+        pass
+
+ThreadingHTTPServer(("127.0.0.1", listen), H).serve_forever()
+PY
+  : >"$PROXY_DIR/hits.log"
+  python3 "$PROXY_DIR/proxy.py" "$PROXY_PORT" "$RESTACT_TEST_PORT" "$PREFIX" "$PROXY_DIR/hits.log" >"$PROXY_DIR/proxy.out" 2>&1 &
+  PROXY_PID=$!
+  for _ in $(seq 1 50); do
+    curl -fsS "$PBASE/healthz" >/dev/null 2>&1 && return 0
+    sleep 0.1
+  done
+  echo "proxy failed to start:"; cat "$PROXY_DIR/proxy.out"
+  return 1
+}
+
+stop_proxy() {
+  [ -n "$PROXY_PID" ] && kill "$PROXY_PID" 2>/dev/null
+  [ -n "$PROXY_PID" ] && wait "$PROXY_PID" 2>/dev/null
+  PROXY_PID=""
+  [ -n "$PROXY_DIR" ] && rm -rf "$PROXY_DIR"
+  PROXY_DIR=""
+}
+trap 'stop_http_bridge; stop_host2; mcp_stop; force_stop_host; stop_proxy' EXIT
+
+m13_hit() { grep -qxF "HIT $1" "$PROXY_DIR/hits.log"; }
+
+run_prefix_round() {
+  say "M13 — base URL with a path prefix ($PREFIX): discovery, a tool call and a resource read through a strip-prefix proxy"
+
+  start_host || { bad "start_host failed to start"; return 0; }
+  start_proxy || { bad "start_proxy failed to start"; return 0; }
+
+  deploy_js "demo:shout" function "" "" "$SHOUT_JS"
+  is_2xx || { bad "seed deploy failed ($RC): $BODY"; return 0; }
+  req PUT "$BASE/v1/library/book/1" '{"title":"Book 1"}'
+  [ "$RC" = 201 ] || { bad "seed library/book/1 failed ($RC): $BODY"; return 0; }
+
+  # The proxy is the only way to the host that the bridge is given; the prefix is its path.
+  req GET "$PBASE/.well-known/restact"
+  if is_2xx && printf '%s' "$BODY" | jq -e '.service.features | length > 0' >/dev/null 2>&1; then
+    ok "precondition: the proxy serves discovery at <base>/.well-known/restact"
+  else
+    bad "precondition: discovery through the proxy ($RC): $BODY"
+  fi
+  req GET "http://127.0.0.1:$PROXY_PORT/.well-known/restact"
+  if [ "$RC" = 404 ]; then
+    ok "precondition: the proxy answers nothing outside the prefix (the origin's root is 404)"
+  else
+    bad "precondition: the origin root must be 404 through the proxy, got $RC"
+  fi
+  : >"$PROXY_DIR/hits.log"
+
+  mcp_start RESTACT_MCP_HOST_URL="$PBASE"
+
+  mcp_req tools/list '{}'
+  if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '[.result.tools[].name] | index("invoke_verb") != null' >/dev/null 2>&1 \
+      && m13_hit "GET $PREFIX/.well-known/restact"; then
+    ok "discovery: tools/list is built from <base>/.well-known/restact"
+  else
+    bad "discovery through the prefixed base ($MCP_ERR / $BODY) hits: $(tr '\n' ';' <"$PROXY_DIR/hits.log")"
+  fi
+
+  mcp_req tools/call '{"name":"invoke_verb","arguments":{"route":"demo:shout","input":{"name":"prefix"}}}'
+  if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '.result.isError != true and .result.structuredContent.shout == "PREFIX!"' >/dev/null 2>&1 \
+      && m13_hit "GET $PREFIX/v1/demo:shout"; then
+    ok "tool call: invoke_verb reaches <base>/v1/demo:shout and returns the verb's output"
+  else
+    bad "tool call through the prefixed base ($MCP_ERR / $BODY) hits: $(tr '\n' ';' <"$PROXY_DIR/hits.log")"
+  fi
+
+  mcp_req resources/list '{}'
+  if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e --arg u "$PBASE/v1/library/book/1" '[.result.resources[].uri] | index($u) != null' >/dev/null 2>&1; then
+    ok "resources/list: the object's URI carries the prefix ($PBASE/v1/library/book/1)"
+  else
+    bad "resources/list under the prefixed base ($MCP_ERR / $BODY)"
+  fi
+
+  mcp_req resources/read "$(jq -nc --arg uri "$PBASE/v1/library/book/1" '{uri: $uri}')"
+  if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '.result.contents[0].text | fromjson | .title == "Book 1"' >/dev/null 2>&1 \
+      && m13_hit "GET $PREFIX/v1/library/book/1"; then
+    ok "resource read: <base>/v1/library/book/1 returns the object"
+  else
+    bad "resource read through the prefixed base ($MCP_ERR / $BODY) hits: $(tr '\n' ';' <"$PROXY_DIR/hits.log")"
+  fi
+
+  if m13_hit "GET $PREFIX/openapi.json"; then
+    ok "the advertised OpenAPI document (service.openapi, a reference) is fetched under the prefix"
+  else
+    bad "service.openapi was not requested under the prefix: $(tr '\n' ';' <"$PROXY_DIR/hits.log")"
+  fi
+
+  if grep -q '^MISS ' "$PROXY_DIR/hits.log"; then
+    bad "a request left the prefix: $(grep '^MISS ' "$PROXY_DIR/hits.log" | tr '\n' ';')"
+  else
+    ok "no request left the prefix (the proxy logged no MISS)"
+  fi
+
+  mcp_stop
+  stop_host
+  stop_proxy
+  section_done run_prefix_round
+}
+
+run_prefix_round
+
+force_stop_host
+MCP_SECTIONS="run_stdio_round run_http_basic_round run_http_auth_round run_multihost_anonymous_round run_multihost_bearer_round run_http_catalog_round run_listen_round run_filter_round run_legacy_round run_http_round run_capacity_round run_shared_listener_round run_prefix_round"
+MCP_EXPECT_ROWS=74
 summary

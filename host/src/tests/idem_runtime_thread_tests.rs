@@ -367,7 +367,6 @@ fn alice() -> Principal {
 }
 
 /// T1: a claim held at a gate leaves the node serving, and the keyed call still answers once released.
-#[tokio::test(flavor = "current_thread")]
 async fn a_held_claim_leaves_the_runtime_serving_unrelated_requests() {
     for leg in LEGS {
         let fx = host(leg, None, 256);
@@ -399,7 +398,6 @@ async fn a_held_claim_leaves_the_runtime_serving_unrelated_requests() {
 }
 
 /// T2, sync keyed action: claim and commit both run off the runtime thread.
-#[tokio::test(flavor = "current_thread")]
 async fn a_sync_keyed_action_makes_no_store_call_on_the_runtime_thread() {
     let rt = std::thread::current().id();
     for leg in LEGS {
@@ -411,7 +409,6 @@ async fn a_sync_keyed_action_makes_no_store_call_on_the_runtime_thread() {
 }
 
 /// T2, refused at the per-principal cap: the released claim is off the runtime thread and the key runs afterwards.
-#[tokio::test(flavor = "current_thread")]
 async fn a_keyed_call_refused_at_the_principal_cap_releases_off_the_runtime_thread() {
     let rt = std::thread::current().id();
     for leg in LEGS {
@@ -430,7 +427,6 @@ async fn a_keyed_call_refused_at_the_principal_cap_releases_off_the_runtime_thre
 }
 
 /// T2, keyed `respond-async`: the claim, the operation's create and settle and the commit are all off the runtime thread.
-#[tokio::test(flavor = "current_thread")]
 async fn a_keyed_async_start_makes_no_store_call_on_the_runtime_thread() {
     let rt = std::thread::current().id();
     for leg in LEGS {
@@ -443,7 +439,6 @@ async fn a_keyed_async_start_makes_no_store_call_on_the_runtime_thread() {
 }
 
 /// T2, aborted while waiting for the wasm permit: the abandoned claim is released off the runtime thread.
-#[tokio::test(flavor = "current_thread")]
 async fn a_keyed_call_aborted_waiting_for_a_wasm_permit_releases_off_the_runtime_thread() {
     let rt = std::thread::current().id();
     for leg in LEGS {
@@ -466,7 +461,6 @@ async fn a_keyed_call_aborted_waiting_for_a_wasm_permit_releases_off_the_runtime
 }
 
 /// T2, aborted mid-claim: the key is not left claimed, and its release is off the runtime thread.
-#[tokio::test(flavor = "current_thread")]
 async fn a_keyed_call_aborted_mid_claim_leaves_its_key_free() {
     let rt = std::thread::current().id();
     for leg in LEGS {
@@ -530,7 +524,6 @@ async fn hold_claims(fx: &Fx, prefix: &str, n: usize, tag: &str) -> Vec<tokio::t
 }
 
 /// T6: the limiter bounds claims in flight, orphaned ones included, and refuses the next with 503.
-#[tokio::test(flavor = "current_thread")]
 async fn the_claim_limiter_bounds_claims_in_flight_and_refuses_the_next_with_503() {
     let fx = host("mem", None, 256);
     let _free = ReleaseOnDrop(fx.rec.clone());
@@ -570,7 +563,6 @@ async fn the_claim_limiter_bounds_claims_in_flight_and_refuses_the_next_with_503
 }
 
 /// T7: a principal past its share waits about 1 s on its own slots and gets 429; others are unaffected; a healthy burst is served.
-#[tokio::test(flavor = "current_thread")]
 async fn a_principal_past_its_claim_share_gets_429_and_others_are_unaffected() {
     let fx = host("mem", None, 256);
     let _free = ReleaseOnDrop(fx.rec.clone());
@@ -629,7 +621,6 @@ async fn wait_op_done(st: &Arc<AppState>, who: &str, accepted_body: &str, what: 
 }
 
 /// (e) An unkeyed `respond-async` start's operation create and settle run off the runtime thread.
-#[tokio::test(flavor = "current_thread")]
 async fn an_unkeyed_async_start_makes_no_operation_store_call_on_the_runtime_thread() {
     let rt = std::thread::current().id();
     for leg in LEGS {
@@ -643,7 +634,6 @@ async fn an_unkeyed_async_start_makes_no_operation_store_call_on_the_runtime_thr
 }
 
 /// (f) A parked operation create leaves the node serving, and the start still answers 202 and settles.
-#[tokio::test(flavor = "current_thread")]
 async fn a_parked_operation_create_leaves_the_runtime_serving() {
     for leg in LEGS {
         let fx = host(leg, None, 256);
@@ -676,7 +666,6 @@ async fn a_parked_operation_create_leaves_the_runtime_serving() {
 
 /// (g) A keyed start aborted at its operation create never strands an operation or its key: either nothing was
 /// created and the resend is a fresh 202, or the operation ran and the resend replays its 202.
-#[tokio::test(flavor = "current_thread")]
 async fn a_start_aborted_at_its_operation_create_strands_neither_operation_nor_key() {
     for leg in LEGS {
         let fx = host(leg, None, 256);
@@ -718,7 +707,6 @@ async fn a_start_aborted_at_its_operation_create_strands_neither_operation_nor_k
 
 /// (h) The per-principal share covers the start: A's slots held at the operation create make A's next start 429,
 /// and another principal's start is served.
-#[tokio::test(flavor = "current_thread")]
 async fn a_principal_past_its_share_of_held_async_starts_gets_429_and_others_are_served() {
     let fx = host("mem", None, 256);
     let _free = ReleaseOnDrop(fx.rec.clone());
@@ -748,7 +736,6 @@ async fn a_principal_past_its_share_of_held_async_starts_gets_429_and_others_are
 
 /// A keyed start refused at its start hop's permit, after its claim hop succeeded, releases its key and waits for
 /// that release before it answers 503, so a retry never meets the caller's own stale claim (ADR-0183 D5).
-#[tokio::test(flavor = "current_thread")]
 async fn a_keyed_start_refused_at_its_start_permit_releases_its_key_before_the_503() {
     let mut fx = host("mem", None, 256);
     let _free = ReleaseOnDrop(fx.rec.clone());
@@ -842,7 +829,6 @@ fn assert_wh_refused(r: &R, status: StatusCode, code: &str, what: &str) {
 }
 
 /// A verified delivery's replay claim, start and accept make no store call on the runtime thread.
-#[tokio::test(flavor = "current_thread")]
 async fn a_verified_delivery_makes_no_webhook_store_call_on_the_runtime_thread() {
     let rt = std::thread::current().id();
     for be in [Be::InProc, Be::Proc] {
@@ -856,7 +842,6 @@ async fn a_verified_delivery_makes_no_webhook_store_call_on_the_runtime_thread()
 
 /// A delivery dropped while its claim hop is parked leaves the identity claimable: the guard built in the hop
 /// releases when its result is dropped.
-#[tokio::test(flavor = "current_thread")]
 async fn a_delivery_aborted_mid_claim_leaves_its_identity_claimable() {
     let rt = std::thread::current().id();
     for be in [Be::InProc, Be::Proc] {
@@ -884,7 +869,6 @@ async fn a_delivery_aborted_mid_claim_leaves_its_identity_claimable() {
 
 /// A delivery past its owner account's claim share is refused 429 `quota`, and one that holds its share but finds
 /// the limiter full 503 `unavailable`, each with `Retry-After: 1` and nothing claimed.
-#[tokio::test(flavor = "current_thread")]
 async fn a_delivery_the_claim_limiter_cannot_admit_is_refused_and_claims_nothing() {
     for be in [Be::InProc, Be::Proc] {
         let Some((rig, rec, g)) = wh_host(be, None).await else { return };
@@ -922,7 +906,6 @@ async fn a_delivery_the_claim_limiter_cannot_admit_is_refused_and_claims_nothing
 }
 
 /// A refusal at step 8, after the claim, releases before it answers, so an immediate resend is not 409.
-#[tokio::test(flavor = "current_thread")]
 async fn a_delivery_refused_after_its_claim_has_released_it_before_it_answers() {
     for be in [Be::InProc, Be::Proc] {
         let Some((rig, rec, g)) = wh_host(be, Some(1)).await else { return };
@@ -938,4 +921,42 @@ async fn a_delivery_refused_after_its_claim_has_released_it_before_it_answers() 
         assert_eq!(r.status, StatusCode::OK, "[{be:?}] an immediate resend must run, not answer 409: {}", r.text);
         assert!(r.text.contains("ran:1"), "[{be:?}] {}", r.text);
     }
+}
+
+#[test]
+fn keyed_action_and_claim_limiter_off_runtime_thread_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        a_held_claim_leaves_the_runtime_serving_unrelated_requests,
+        a_sync_keyed_action_makes_no_store_call_on_the_runtime_thread,
+        a_keyed_call_refused_at_the_principal_cap_releases_off_the_runtime_thread,
+        a_keyed_async_start_makes_no_store_call_on_the_runtime_thread,
+        a_keyed_call_aborted_waiting_for_a_wasm_permit_releases_off_the_runtime_thread,
+        a_keyed_call_aborted_mid_claim_leaves_its_key_free,
+        the_claim_limiter_bounds_claims_in_flight_and_refuses_the_next_with_503,
+        a_principal_past_its_claim_share_gets_429_and_others_are_unaffected,
+    );
+}
+
+#[test]
+fn async_start_and_operation_create_off_runtime_thread_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        an_unkeyed_async_start_makes_no_operation_store_call_on_the_runtime_thread,
+        a_parked_operation_create_leaves_the_runtime_serving,
+        a_start_aborted_at_its_operation_create_strands_neither_operation_nor_key,
+        a_principal_past_its_share_of_held_async_starts_gets_429_and_others_are_served,
+        a_keyed_start_refused_at_its_start_permit_releases_its_key_before_the_503,
+    );
+}
+
+#[test]
+fn webhook_delivery_off_runtime_thread_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        a_verified_delivery_makes_no_webhook_store_call_on_the_runtime_thread,
+        a_delivery_aborted_mid_claim_leaves_its_identity_claimable,
+        a_delivery_the_claim_limiter_cannot_admit_is_refused_and_claims_nothing,
+        a_delivery_refused_after_its_claim_has_released_it_before_it_answers,
+    );
 }

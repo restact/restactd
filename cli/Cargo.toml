@@ -25,35 +25,7 @@ path = "src/main.rs"
 required-features = ["cli"]
 
 [[test]]
-name = "mcp_bearer_per_host"
-required-features = ["mcp"]
-
-[[test]]
-name = "mcp_debug_log_leak"
-required-features = ["mcp"]
-
-[[test]]
-name = "mcp_grant"
-required-features = ["mcp"]
-
-[[test]]
-name = "mcp_list_cache_fields"
-required-features = ["mcp"]
-
-[[test]]
-name = "mcp_listen_guard"
-required-features = ["mcp"]
-
-[[test]]
-name = "mcp_openapi_no_ambient_proxy"
-required-features = ["mcp"]
-
-[[test]]
-name = "mcp_target_token"
-required-features = ["mcp"]
-
-[[test]]
-name = "public_text_425"
+name = "mcp_bin"
 required-features = ["mcp"]
 
 [features]

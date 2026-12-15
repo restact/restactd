@@ -10,7 +10,7 @@
 # `object-self-path`), `obj.query()` (`verb-object-query`), `obj.set_at_if()`
 # (`object-cas`), `caller.invoker()` (`identity-invoker`) or `caller.actor()`
 # (`identity-actor`): calling one raised a NameError-shaped 422. The cells below are the Python
-# twins of `self-path-test.sh`, `query-test.sh` and `cas-test.sh`, and of the invoker/actor
+# twins of the self-path and CAS cells of `cas-test.sh` and of `query-test.sh`, and of the invoker/actor
 # checks in the conformance runner, and assert the same observable results:
 #   (1) path: the CONCRETE invoked object, never the route pattern; `None` exactly when there
 #       is no bound object (unbound, `object=deny`), each with a positive control; a real
