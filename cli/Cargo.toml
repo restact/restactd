@@ -3,8 +3,7 @@
 # default). A library user takes `default-features = false`, so clap, toml, rustix and the MCP
 # stack stay out of its graph.
 #
-# The licence is inherited from the workspace (Apache-2.0); `publish = false` until the release
-# task decides the crates.io question (#476).
+# The licence is inherited from the workspace (Apache-2.0).
 [package]
 name = "restact"
 version.workspace = true
@@ -16,7 +15,6 @@ readme = "README.md"
 keywords = ["rest", "webassembly", "cli", "mcp", "http"]
 categories = ["command-line-utilities", "web-programming::http-client"]
 include = ["src/**", "build/**", "build.rs", "tests/fixtures/**", "Cargo.toml", "/README.md"]
-publish = false
 description = "The REST:ACT command line and client core: HostClient, discovery, RFC 9457 problems, the safe route builder"
 
 [[bin]]

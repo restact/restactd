@@ -1,7 +1,7 @@
 //! Build info for the `--version` line of the restactd and restact binaries (restact#478): commit, target, profile, features.
 //! Emits `RESTACTD_BUILD_INFO`. Never fails the build over git; a bad `RESTACT_BUILD_COMMIT`, a malformed or half-set `RESTACT_BUILD_{JS,PY}_RUNNER_SHA`
 //! or a `RESTACT_RELEASE_VERSION` that is malformed or differs from the crate version does fail it
-//! (restact#523). Without the release variable the version token is `dev`.
+//! (restact#523). Without the release variable the version token is `dev`, unless the crate was unpacked from `cargo package` output (ADR-0124).
 #[path = "build/buildinfo.rs"]
 mod buildinfo;
 
@@ -48,6 +48,15 @@ fn git_commit(manifest: &Path) -> Option<String> {
     Some(if dirty { format!("{sha}-dirty") } else { sha })
 }
 
+fn manifest_dir() -> PathBuf {
+    PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default())
+}
+
+// `cargo package` writes this file and nothing else does, so its presence marks a crate unpacked from a release.
+fn vcs_info_file() -> PathBuf {
+    manifest_dir().join(".cargo_vcs_info.json")
+}
+
 fn commit() -> String {
     println!("cargo:rerun-if-env-changed=RESTACT_BUILD_COMMIT");
     let raw = std::env::var("RESTACT_BUILD_COMMIT").unwrap_or_default();
@@ -60,15 +69,13 @@ fn commit() -> String {
             std::process::exit(1);
         }
     }
-    let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
-    let vcs = manifest.join(".cargo_vcs_info.json");
+    let vcs = vcs_info_file();
     if vcs.exists() {
-        println!("cargo:rerun-if-changed={}", vcs.display());
         if let Some(c) = std::fs::read_to_string(&vcs).ok().and_then(|s| buildinfo::parse_vcs_info(&s)) {
             return c;
         }
     }
-    if let Some(c) = git_commit(&manifest) {
+    if let Some(c) = git_commit(&manifest_dir()) {
         return c;
     }
     "unknown".to_string()
@@ -77,6 +84,12 @@ fn commit() -> String {
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=build");
+    // Only an existing file is watched: cargo treats a missing watched path as always stale, which would rebuild every source build.
+    let vcs = vcs_info_file();
+    let packaged = vcs.exists();
+    if packaged {
+        println!("cargo:rerun-if-changed={}", vcs.display());
+    }
     let commit = commit();
     let target = std::env::var("TARGET").unwrap_or_else(|_| "unknown".into());
     let profile = std::env::var("PROFILE").unwrap_or_else(|_| "unknown".into());
@@ -86,7 +99,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=RESTACT_RELEASE_VERSION");
     let pkg = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
     let release = std::env::var("RESTACT_RELEASE_VERSION").ok();
-    let version = match buildinfo::version_token(release.as_deref(), &pkg) {
+    let version = match buildinfo::version_token(release.as_deref(), &pkg, packaged) {
         Ok(v) => v,
         Err(e) => {
             println!("cargo:warning={e}");

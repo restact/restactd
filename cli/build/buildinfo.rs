@@ -90,8 +90,18 @@ fn is_release_shape(s: &str) -> bool {
 /// The version token for `--version` (restact#478, restact#523). `release` is
 /// `RESTACT_RELEASE_VERSION`: unset or empty gives `dev`; a well-formed value equal to the
 /// package version gives that version; anything else is an error naming the variable.
-pub fn version_token(release: Option<&str>, pkg: &str) -> Result<String, String> {
+/// `packaged` is a crate built from `cargo package` output (it carries `.cargo_vcs_info.json`): published
+/// only from a release tag, so it reports the package version even with the variable unset (ADR-0124 D2).
+pub fn version_token(release: Option<&str>, pkg: &str, packaged: bool) -> Result<String, String> {
     let rel = match release {
+        None | Some("") if packaged => {
+            if !is_release_shape(pkg) {
+                return Err(format!(
+                    "the packaged crate version {pkg:?} must be MAJOR.MINOR.PATCH with an optional -prerelease, no leading v"
+                ));
+            }
+            return Ok(pkg.to_string());
+        }
         None | Some("") => return Ok("dev".to_string()),
         Some(r) => r,
     };
