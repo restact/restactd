@@ -102,7 +102,8 @@ restactd <version> commit=<commit> target=<triple> profile=<profile> features=<f
   cannot ship a binary that reports another version (the build-time half of restact#523).
 - A packaged crate, one with the `.cargo_vcs_info.json` that only `cargo package` writes, is a
   release build too and reports the crate version, since a crate is published only from a release
-  tag. Not built yet; it is needed before the first crates.io publish.
+  tag. The crate version must have the same shape as a release value, and a `RESTACT_RELEASE_VERSION`
+  that is set still has to equal it. `host/build/buildinfo.rs` decides this for both `restactd` and `restact`.
 - Every other build prints `dev`. Between releases the crate version stays at the last release, so
   `dev` with a commit says more than a stale number would.
 - `<commit>` is 7 to 12 lowercase hex digits, optionally followed by `-dirty`, or the literal

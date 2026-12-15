@@ -8,7 +8,7 @@ The lockstep crates (`restactd`, `restact-cwasm`, `restact-conformance` and `res
 
 `restact-sdk` has its own version in `sdk/rust/Cargo.toml`, with its own changelog at `sdk/rust/CHANGELOG.md`. Its entry in `sdk/rust/Cargo.lock` and in the lockfiles of the seven SDK examples (`word-count-sdk`, `summarize-sdk`, `clock-probe-sdk`, `obj-probe-wscope-sdk`, `obj-probe-sdk`, `bytes-sdk`, `http-sdk`) must match it.
 
-A tag `vX.Y.Z` must equal the workspace version. A binary built with `RESTACT_RELEASE_VERSION=X.Y.Z` fails to build if the crate version differs, and a build without the variable prints `dev` as its version.
+A tag `vX.Y.Z` must equal the workspace version. A binary built with `RESTACT_RELEASE_VERSION=X.Y.Z` fails to build if the crate version differs, and a build without the variable prints `dev` as its version, unless the crate came from `cargo package` (a crates.io install), which prints the crate version.
 
 ## Bump
 
@@ -127,19 +127,22 @@ Two tag rulesets cover `refs/tags/v*`: only the maintainers can create a `v*` ta
 
 ## Publishing the crates
 
-A maintainer publishes the crates to crates.io by hand; the release workflow does not. Do it after `publish` has created the GitHub release, from a clean checkout of the tag, logged in with `cargo login`:
+A maintainer publishes the crates to crates.io by hand; the release workflow does not. Do it after `publish` has created the GitHub release, from a clean checkout of the tag, logged in with `cargo login`. Use a short-lived crates.io token scoped to `publish-new` and `publish-update` for the five crate names, revoke it once the last crate is up, and add the other maintainer as an owner of each crate after the first publish (`cargo owner --add`).
 
 ```sh
-make package-check sdk-package-check                  # sdk-package-check only when the SDK is published
+cargo fetch --locked                                   # package-check runs --offline, so fill the cache first
+make package-check sdk-package-check                  # sdk-package-check only when the SDK's version changed
 cargo publish --workspace --dry-run --locked           # packages and builds each crate; uploads nothing
 cargo publish -p restact-cwasm --locked
 cargo publish -p restactd --locked
 cargo publish -p restact --locked
 cargo publish -p restact-conformance --locked
-cargo publish --manifest-path sdk/rust/Cargo.toml --locked   # only when the SDK's version changed
+cargo publish --manifest-path sdk/rust/Cargo.toml --locked --target wasm32-wasip2   # only when the SDK's version changed; the target is the one sdk-package-check rehearses
 ```
 
 `restactd` depends on `restact-cwasm` at the exact lockstep version, so `restact-cwasm` goes first: crates.io refuses `restactd` until that version is on the index. The other three depend on none of the five and can go in any order. The dry run resolves `restact-cwasm` from its own overlay, so it passes before that crate is on the index. A published version cannot be replaced, only yanked.
+
+A crate unpacked from `cargo package` output carries `.cargo_vcs_info.json`, so `cargo install restactd` and `cargo install restact` report the crate version in `--version`, not `dev`, even though no `RESTACT_RELEASE_VERSION` is set. The commit in that line comes from the same file.
 
 A prerelease (`X.Y.Z-rc.N`) is published the same way. Cargo selects a prerelease only when the requirement names it: `restactd = "0.1.0-rc.1"` or `cargo install restact --locked --version 0.1.0-rc.1`. A requirement such as `"0.1"`, or a bare `cargo install restact`, skips it.
 

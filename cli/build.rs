@@ -1,7 +1,7 @@
 //! Build info for the `--version` line of the restactd and restact binaries (restact#478): commit, target, profile, features.
 //! Emits `RESTACTD_BUILD_INFO`. Never fails the build over git; a bad `RESTACT_BUILD_COMMIT`
 //! or a `RESTACT_RELEASE_VERSION` that is malformed or differs from the crate version does fail it
-//! (restact#523). Without the release variable the version token is `dev`.
+//! (restact#523). Without the release variable the version token is `dev`, unless the crate was unpacked from `cargo package` output (ADR-0124).
 #[path = "build/buildinfo.rs"]
 mod buildinfo;
 
@@ -86,7 +86,9 @@ fn main() {
     println!("cargo:rerun-if-env-changed=RESTACT_RELEASE_VERSION");
     let pkg = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
     let release = std::env::var("RESTACT_RELEASE_VERSION").ok();
-    let version = match buildinfo::version_token(release.as_deref(), &pkg) {
+    // `cargo package` writes this file and nothing else does, so its presence marks a crate unpacked from a release.
+    let packaged = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default()).join(".cargo_vcs_info.json").exists();
+    let version = match buildinfo::version_token(release.as_deref(), &pkg, packaged) {
         Ok(v) => v,
         Err(e) => {
             println!("cargo:warning={e}");
