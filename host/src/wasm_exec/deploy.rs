@@ -498,11 +498,8 @@ impl WasmtimeExecutor {
         }
     }
 
-    /// What a record write stores for its declared edges, from one resolve of each. The edges recorded as action calls
-    /// (ADR-0043): a function's are all function calls, and an action's is a function call only when its route resolves
-    /// to a function now (an action, nothing or a `*:` pattern is an action call). The owner each exact edge reaches,
-    /// which lent authority later reaches (ADR-0197): a pattern or an unresolved edge pins none. `Keep` carries both
-    /// stored values forward.
+    /// The action-call set (ADR-0043) and the owner each exact edge reaches (ADR-0197), from one resolve per edge; a
+    /// pattern or an unresolved edge pins no one, and `Keep` carries both stored values forward.
     fn edge_records(&self, kind: VerbKind, allowed_calls: &HashSet<String>, edges: EdgeKinds) -> (HashSet<String>, std::collections::BTreeMap<String, String>) {
         match edges {
             EdgeKinds::Keep(kept, owners) => (

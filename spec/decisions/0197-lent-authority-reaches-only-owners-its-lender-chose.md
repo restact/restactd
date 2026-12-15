@@ -130,7 +130,7 @@ Approved by Chris Byrd, 2026-12-14.
 ## Alternatives considered
 
 - **Refuse or warn at deploy a switching verb, hook or registration that declares `*:`.** Breaks legitimate shapes
-  (a lender dispatching to destinations that switch, stackumi's apply verbs, the ADR-0043 and 0044 compositions),
+  (a lender dispatching to destinations that switch, a consumer's apply verbs, the ADR-0043 and 0044 compositions),
   closes only the switching verb itself and nothing transitive, and cannot see a shadow created later. A warning
   secures nothing.
 - **Allow only pattern- and shadow-resolved targets that the lender owns or that switch.** "Shadow-resolved" needs a
