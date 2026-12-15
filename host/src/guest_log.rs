@@ -265,6 +265,17 @@ impl GuestLogLimiter {
         }
     }
 
+    /// Drops a line whose unescaped length already exceeds the byte cap, before the caller escapes and builds it:
+    /// escaping never shrinks text, so that line would be dropped anyway, and building it would copy a guest-sized
+    /// message several times over. Returns whether it dropped.
+    pub(crate) fn drop_oversize(&self, tenant: &str, route: &str, unescaped_len: usize) -> bool {
+        if unescaped_len <= self.max_bytes {
+            return false;
+        }
+        self.record_drop(tenant, route, "size");
+        true
+    }
+
     /// Test seam: the keys that hold a per-tenant bucket.
     #[cfg(test)]
     pub(crate) fn bucket_keys(&self) -> Vec<String> {
@@ -454,9 +465,12 @@ mod tests {
             clock: Arc::new(Instant::now),
         };
         assert!(matches!(limiter.admit("t", "r", "toolong"), GuestLogAdmit::Dropped));
+        // The pre-escape check drops on the raw length alone and counts the same reason.
+        assert!(!limiter.drop_oversize("t", "r", 4));
+        assert!(limiter.drop_oversize("t", "r", 5));
         let pending = limiter.pending.lock_safe();
         let entry = pending.get(&("t".to_string(), "r".to_string(), "size")).unwrap();
-        assert_eq!(entry.count, 1);
+        assert_eq!(entry.count, 2);
     }
 
     /// Fix round R3/R7 (Minor 5): replaces the vacuous
