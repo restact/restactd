@@ -102,8 +102,9 @@ headless machines, CI and containers, which would fall back to the file anyway.
 
 Each `restact` command and `restact mcp` on a grant context exchanges for itself when it holds no token or the
 token has under 60 seconds left. The order is fixed: take the lock, read the current secret from the store,
-exchange, check the reply, save the new secret durably (D5), release the lock, then use the token. The token
-lives only in that process's memory. One exchange runs at a time per process; concurrent tool calls share it.
+exchange, check the reply, save the new secret where other processes see it (D5), release the lock, make the save
+durable, then use the token. The token lives only in that process's memory. One exchange runs at a time per
+process; concurrent tool calls share it.
 
 - **Reply checks.** The reply's `subject` must equal the subject recorded at creation (the ADR-0109 D3 MUST). On
   a mismatch the token is never used and the grant context is marked ended. A token is kept no longer than 900
@@ -149,9 +150,20 @@ pays one extra round trip and rotates the secret each run, which the host's fail
   10 seconds, then exits 2 naming the lock file. It re-reads the secret inside the lock and never keeps it in
   memory across a release. Removing a grant takes the same lock, and the lock file is never unlinked, so a
   refresh in flight cannot recreate a removed record.
-- **Save before use.** The file store writes a temporary file, syncs it, renames it over the old one and syncs
-  the directory; the Keychain store updates the item. If saving fails, the token is dropped and the command
-  fails. The grant is then stranded and the next exchange revokes it, the trade D8 accepts.
+- **Save before use.** Under the lock, the file store writes a temporary file and renames it over the old one;
+  the Keychain store updates the item. After the lock is released, the file store syncs the file and the
+  directory, and only then is the token used. A sync can take seconds on a busy disk, so keeping it outside the
+  lock makes parallel commands queue only on exchanges. If saving fails, the token is dropped and the command
+  fails. The grant is then stranded and the next exchange revokes it, the trade D8 accepts. If only the sync
+  fails, the token is dropped too, but the saved secret stays in use.
+  - The next command takes the lock as soon as the rename is done and reads the new secret from the page cache,
+    so it never presents the retired one. A late sync from the first command leaves the newer record in place.
+  - A process that dies between the release and its sync leaves the renamed record, which every later reader
+    sees.
+  - Only a machine crash in that window can lose the save. A crash before the sync finishes lost the grant
+    before this order too, since the host had already retired the old secret; the file may now be empty or
+    partial instead of stale, and either way the next command on the context fails and the grant is created
+    again.
 
 ### D6. The user's own token beside the grant
 
@@ -331,6 +343,12 @@ Four PRs, each opened with test-engineer's failing tests, then the implementer, 
   target.
 - **A user who can sign in only through a browser** (behind an authenticating proxy) cannot use the direct flow
   until restact/restact#245 lands.
+
+## Amendment (2026-12-15, restactd#2168): the save's syncs run after the lock is released
+
+Approved by Christopher Byrd. A refresh releases the lock after the rename and syncs the grant file afterwards,
+still before it uses the token (D4, D5). With the syncs under the lock, twelve parallel commands on a busy btrfs
+disk queued past the 10-second lock wait.
 
 ## References
 

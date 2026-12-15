@@ -5,12 +5,12 @@
 use crate::grant_support::*;
 use restact::grant::{
     create_and_redeem, refuse_env_token, remove, revoke, CreateOpts, FileStore, GrantError,
-    GrantRecord, GrantSession, Lock, Revoked, Secret, SecretStore, StoreKind, TOKEN_CAP_SECS,
+    GrantRecord, GrantSession, Lock, Pending, Revoked, Secret, SecretStore, StoreKind, TOKEN_CAP_SECS,
 };
 use restact::testing::bounded;
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 fn rec(url: &str) -> GrantRecord { GrantRecord::parse(&record_toml(url, SECRET0)).unwrap() }
@@ -34,6 +34,31 @@ impl SecretStore for FailingSave {
     fn lock(&self, c: &str, w: Duration) -> Result<Lock, GrantError> { self.inner.lock(c, w) }
 }
 
+/// Records whether the context's lock is free while a save's syncs run, and can fail them.
+struct ProbeSync { inner: FileStore, lock_free: Arc<Mutex<Option<bool>>>, fail: bool }
+impl SecretStore for ProbeSync {
+    fn load(&self, c: &str) -> Result<Option<GrantRecord>, GrantError> { self.inner.load(c) }
+    fn save(&self, c: &str, r: &GrantRecord) -> Result<(), GrantError> { self.inner.save(c, r) }
+    fn save_visible(&self, c: &str, r: &GrantRecord) -> Result<Pending, GrantError> {
+        let pending = self.inner.save_visible(c, r)?;
+        let (probe, ctx, lock_free, fail) = (self.inner.clone(), c.to_string(), self.lock_free.clone(), self.fail);
+        Ok(Pending::new(move || {
+            *lock_free.lock().unwrap() = Some(probe.lock(&ctx, Duration::ZERO).is_ok());
+            if fail { return Err(GrantError::Store("fsync: input/output error".into())); }
+            pending.finish()
+        }))
+    }
+    fn delete(&self, c: &str) -> Result<(), GrantError> { self.inner.delete(c) }
+    fn lock(&self, c: &str, w: Duration) -> Result<Lock, GrantError> { self.inner.lock(c, w) }
+}
+
+fn probe_session(d: &Dir, url: &str, fail: bool) -> (GrantSession<ProbeSync>, Arc<Mutex<Option<bool>>>) {
+    let inner = FileStore::new(&d.config());
+    inner.save("agent", &rec(url)).unwrap();
+    let lock_free = Arc::new(Mutex::new(None));
+    (GrantSession::new(ProbeSync { inner, lock_free: lock_free.clone(), fail }, "agent", url, false), lock_free)
+}
+
 struct SlowSave { inner: FileStore }
 impl SecretStore for SlowSave {
     fn load(&self, c: &str) -> Result<Option<GrantRecord>, GrantError> { self.inner.load(c) }
@@ -43,6 +68,32 @@ impl SecretStore for SlowSave {
     }
     fn delete(&self, c: &str) -> Result<(), GrantError> { self.inner.delete(c) }
     fn lock(&self, c: &str, w: Duration) -> Result<Lock, GrantError> { self.inner.lock(c, w) }
+}
+
+#[tokio::test]
+async fn the_syncs_of_a_rotated_secret_run_after_the_lock_is_released() {
+    // A sync can take seconds on a busy disk; under the lock it would queue every parallel command behind it.
+    let h = grant_host(900).await;
+    let d = Dir::new("syncfree");
+    let (s, lock_free) = probe_session(&d, &h.url(), false);
+    let t = bounded(s.token()).await.unwrap();
+    assert_eq!(t.value.expose(), "access-token-1-do-not-leak");
+    assert_eq!(*lock_free.lock().unwrap(), Some(true), "the syncs ran while the lock was held");
+    assert_eq!(on_disk(&d).secret.unwrap().expose(), "grant-secret-1-do-not-leak");
+}
+
+#[tokio::test]
+async fn a_failed_sync_drops_the_token_and_keeps_the_saved_secret() {
+    let h = grant_host(900).await;
+    let d = Dir::new("syncfail");
+    let (s, _) = probe_session(&d, &h.url(), true);
+    let e = bounded(s.token()).await.unwrap_err();
+    let m = e.to_string();
+    assert!(m.contains("input/output error") && m.contains("saved but not synced"), "{m}");
+    assert!(!m.contains("do-not-leak"), "{m}");
+    // The rotated secret is the one on disk, so the next command uses it rather than the retired one.
+    assert_eq!(on_disk(&d).secret.unwrap().expose(), "grant-secret-1-do-not-leak");
+    assert_eq!(h.exchange_requests().len(), 1);
 }
 
 #[tokio::test]
