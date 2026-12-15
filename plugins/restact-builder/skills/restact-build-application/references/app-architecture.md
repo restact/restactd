@@ -78,7 +78,7 @@ object grant too (or an owner-run verb); an undeclared property is governed by t
   authority no matter who triggers it. Use for a **curated mutation any caller may trigger but only
   the owner may perform**: a global counter advance whose backing object stays owner-only-writable, a
   moderation hook, a veto that must read owner-gated state. Caveat: a runs-as-owner frame carries the
-  owner's SUBJECT only (no groups) — a matcher that needs the *caller's* groups must run as the caller.
+  owner's SUBJECT only (no groups) — a matcher that needs the *caller's* groups must run as the caller. Everything such a verb composes (and everything a hook or a schedule or subscription firing composes) must be code its own owner wrote with their own credential: after a write-share holder or an agent replaces a helper, the call fails (`503` `unavailable`, or `403` `delegation-bound`) until its owner saves the code again, and a policy write does not end it.
 
 ## Role & group token design
 

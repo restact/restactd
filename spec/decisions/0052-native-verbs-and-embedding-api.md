@@ -6,6 +6,8 @@ summary: >-
 ---
 # ADR-0052 — Native (host-implemented) verbs + the host embedding API (the extension SDK)
 
+Amended by [ADR-0196](0196-lent-authority-runs-only-owner-written-code.md): a native verb is exempt from the lent-authority writer check; an upload that shadows one is not.
+
 
 ## Context
 

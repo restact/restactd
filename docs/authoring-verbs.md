@@ -303,6 +303,15 @@ an uploaded feed-ranking or search verb reaches ordered queries: it calls a plat
 any other verb. If you are building the platform, registering those primitives and embedding the
 host, see [Embed restactd in a Rust app](building-applications.md).
 
+### Composing under lent authority
+
+A `runs_as=owner` verb lends its owner's authority to every verb it composes. So do a lifecycle hook (to what it composes) and a schedule or subscription firing (to its target and what that composes). A composed verb in such a tree that does not run as its owner runs only if its own owner wrote its current code with their own full credential:
+
+- If someone else wrote it (a holder of a `write` share, or no recorded writer), the call is `503` `unavailable`.
+- If its owner's delegated token wrote it, the call is `403` `delegation-bound`.
+
+The verb does not start, nothing of it is charged, and the answer is the same whoever sent the request. The error text names no route. Your own `runs_as=owner` verb composing your own helpers works as long as you wrote the helpers' code yourself; after anyone else replaces a helper, or an agent working under your grant writes one, save the code again with your own credential (`GET :verb/code`, then `PUT :verb/code` with the same bytes, or deploy it again). A policy or props write does not end it. A helper another owner shares as a library runs when that owner wrote it. Native verbs are exempt; a verb that itself runs as its owner starts its own lending for what it composes. A call made directly, as its caller, is not affected.
+
 ## JavaScript (server-side, no toolchain)
 
 You can author a verb in plain JavaScript and upload it as source, with no `cargo-component` and no
