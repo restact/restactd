@@ -508,7 +508,8 @@ clients check `service.features` first.
 `fuel` is the verb's per-invocation compute, clamped to the operator ceiling. A JavaScript or Python
 verb is parsed on every call out of that fuel, so a large source (roughly 73 KB of Python or 185 KB
 of JavaScript, depending on the source) can exhaust the default and answer `429` unless it is
-deployed with a higher `fuel`.
+deployed with a higher `fuel`. A `POST /v1/modules` of a JavaScript source over 163,840 bytes or a
+Python source over 65,536 bytes with no `fuel` says so in its `warnings`; those lines hold at the default 200 million fuel, and an operator ceiling below it lowers them in proportion.
 
 `produces` declares the verb's **output media type** (e.g. `text/html`), which the invocation
 response carries; absent → `application/octet-stream`. It must be exactly one ASCII media type of at most 256 bytes, parameters included
@@ -549,9 +550,12 @@ restores it end granted, and a declared `deny` stays denied.
 
 The host validates the upload, checks the import allow-list (rejecting disallowed imports with
 `403 disallowed-import`), content-addresses and persists it, and registers the route. Returns
-`201 Created` with a `Location` of `/v1/<verb>` and a body of `verb`, `kind`, `sha256`, `imports` and `warnings` (an array of strings, empty when the deploy drew none).
+`201 Created` with a `Location` of `/v1/<verb>` and a body of `verb`, `kind`, `sha256`, `imports` and `warnings` (an array of strings, empty when the deploy drew none). A create and a replacement both draw these warnings; `PUT …/code` answers `204` with no body and carries none of them, nor any `Restact-Warning` member for them, so they are `POST /v1/modules` only:
 
-**`Restact-Warning`.** Deploying a verb named `get` or `list` with accessor dispatch on, and a `PUT …/policy` that changes such a verb's policy, can answer with a `Restact-Warning` header (a list of tokens with parameters) when the verb's `execute` policy is narrower than the read it fronts:
+- A JavaScript source over 163,840 bytes or a Python source over 65,536 bytes, deployed without `fuel`, gets one entry naming the size, the tier, the default run fuel and the `?fuel=` remedy. The source is parsed again on each call out of the run fuel, so a source this large may use up the default and answer `429` `cpu-budget`. The two limits sit a little under the measured ones, about 185 KB and 73 KB.
+- A verb named `get`, `list`, `create`, `update`, `set` or `delete`, with accessor dispatch on, gets one entry saying the name is an accessor, which method and path it now serves on its object, and that it is not a read or write boundary: the object's `$policy` is. It also carries the `Restact-Warning` member `accessor-name;verb=<name>`.
+
+**`Restact-Warning`.** A `POST /v1/modules` of a verb under an accessor name, with accessor dispatch on, carries the member `accessor-name;verb=<name>` (see the warnings above), beside the member below when that applies. Deploying a verb named `get` or `list` with accessor dispatch on, and a `PUT …/policy` that changes such a verb's policy, can answer with a `Restact-Warning` header (a list of tokens with parameters) when the verb's `execute` policy is narrower than the read it fronts:
 
 ```
 Restact-Warning: accessor-read-boundary;verb=get;target=object
@@ -666,7 +670,7 @@ ownership with [`POST /admin/reown`](#operator-ownership-recovery-post-adminreow
 
 **History and rollback (feature `verb-history`).** `GET …:verb/history` returns the verb's current
 hash triple, owner and timestamps plus a bounded, newest-first list of superseded deployments (never the
-code bytes); it needs `write` on the verb. `POST …:verb/rollback`, naming a history entry by its full
+code bytes); it needs `write` on the verb. The current code, and each entry whose code was written through a delegated credential, carries `deployedVia`, the delegation's actor, beside `deployedBy`. `POST …:verb/rollback`, naming a history entry by its full
 hash triple, rebinds the verb's code to that version and changes nothing else (owner and policy are
 kept). It is gated like `PUT …/code`. A component's code replace, a rollback to a component and a policy write on one compile under the same compile scheduler as a deploy, before any lock and holding no wasm permit while they wait; one that finds the verb changed between that compile and its commit is `503` "the verb changed while this write was being prepared; retry" (`Retry-After: 1`) and changes nothing.
 
@@ -862,7 +866,9 @@ Some frames run with authority that the request that reached them did not bring:
 
 The details are fixed sentences that name no route or principal, and the answer is the same for every caller, the owner included. A composed verb may catch the refusal; a request that passes it up gets the host's status. The owner ends a refusal by writing the code again with their own credential: a new `POST /v1/modules`, `PUT :verb/code` with the same bytes (`GET :verb/code` returns them), or a rollback. A policy or props write, a delegated write and an operator reown do not. A call made directly, as its caller, is not affected, so a write-share holder's replacement still runs for the callers who choose it.
 
-A lent frame also starts such a verb only when it reaches an owner the lender chose. The verb's owner must be the principal whose authority is lent, or the owner that the calling verb recorded for the exact call when its own owner last wrote its code or declarations. Saving a verb records, for each exact route in its `calls`, the owner of the definition that route reaches at that moment; a `*:<verb>` pattern, a route that reaches nothing yet, and any call a native verb makes record none. A schedule or subscription records the owner of its target the same way when it is created. So a pattern that lands on another principal's verb, or an object's owner who defines a more specific verb at a route the caller declared, is refused with `503` `unavailable`, no `Retry-After` and a fixed detail that names no route or principal. A verb that runs as its owner is not refused, since it runs with its own owner's authority and carries nothing of the lender's. The calling verb's owner ends the refusal at an exact route by writing the calling verb again (a new `POST /v1/modules`, `PUT :verb/code` or a rollback), which records whatever owner the route reaches then; a policy, props or reown write keeps what was recorded. A verb saved by an older host records nothing, so it refuses other principals' verbs until it is written again. A registration is deleted and created again. The refusal is checked after `execute`, so a caller who may not run the verb learns nothing from it.
+The detail says which condition applies and how long it lasts, not which verb it is. To find the verb, look at the verbs the request reaches. A verb the owner owns that shows `ownedByCaller` `false` in discovery is one sign that the owner did not write all of its latest save; discovery has no owner filter, and `false` also shows on other principals' verbs. `GET <route>/history` shows `deployedBy` and `deployedVia` for each save. Neither sign is complete: a verb reowned to its writer, and an agent that saves unchanged bytes again, show neither. So when in doubt, the owner saves again, with their own credential, each verb they own that the request reaches. Saving a verb records the owner of the verb each of its exact routes reaches now, so check who owns each one first: a verb another principal put at a more specific route is a shadow, and saving would lend it the owner's authority.
+
+A lent frame also starts such a verb only when it reaches an owner the lender chose. The verb's owner must be the principal whose authority is lent, or the owner that the calling verb recorded for the exact call when its own owner last wrote its code or declarations. Saving a verb records, for each exact route in its `calls`, the owner of the definition that route reaches at that moment; a `*:<verb>` pattern, a route that reaches nothing yet, and any call a native verb makes record none. A schedule or subscription records the owner of its target the same way when it is created. So a pattern that lands on another principal's verb, or an object's owner who defines a more specific verb at a route the caller declared, is refused with `503` `unavailable`, no `Retry-After` and a fixed detail that names no route or principal. A verb that runs as its owner is not refused, since it runs with its own owner's authority and carries nothing of the lender's. The calling verb's owner ends the refusal at an exact route by choosing the verb it reaches, which is writing the calling verb again (a new `POST /v1/modules`, `PUT :verb/code` or a rollback) after checking who owns that verb, or by changing the route so that it stops reaching it; a write records whatever owner the route reaches then; a policy, props or reown write keeps what was recorded. A verb saved by an older host records nothing, so it refuses other principals' verbs until it is written again. A registration is deleted and created again. The calling verb's owner first finds who owns the verb the route reaches. If it is a verb another principal deployed at a more specific route (a shadow), naming it in the declared `calls` would lend it the owner's authority, so the fix is the route, not the calls. Only when the owner chose that other principal's verb is the fix to save the calling verb again with the callee named exactly in its `calls`, since a `*:<verb>` pattern records no owner. The refusal is checked after `execute`, so a caller who may not run the verb learns nothing from it.
 
 ### Errors — RFC 9457 Problem Details
 
@@ -894,7 +900,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `507` | memory limit exceeded (including the wasm stack) |
 | `508` | composition cycle / depth / fan-out exceeded |
 
-A `503` `unavailable` or `403` `delegation-bound` can also mean that a verb below a lent frame was not written by its owner with their own credential, or, for the `503`, that it belongs to an owner the lender did not choose; see [Lent authority](#lent-authority).
+A `503` `unavailable` or `403` `delegation-bound` can also mean that a verb below a lent frame was not written by its owner with their own credential, or, for the `503`, that it belongs to an owner the lender did not choose; the detail says how long it lasts, and [Lent authority](#lent-authority) says how to find the verb and what to do.
 
 A `403 forbidden` detail names the refused action and path (`may not write 'links/x'`), never a principal: a verb that
 composes or writes sees the same text, so a refusal cannot be used to read the caller's, an owner's or a delegation
@@ -1136,7 +1142,7 @@ when its owner wrote its current code with their own credential, and only when i
 lender chose (see [Lent authority](#lent-authority)); the target's own owner is the one recorded when the registration was created.
 Another principal's code, and a target another owner has shadowed since, is an `error` with `lastError.code` `unavailable`; code
 its owner wrote under a delegation is `skipped` with `delegation-bound`. The owner saving the code again with their own credential
-ends the first; creating the registration again ends the shadow case.
+ends the first; the shadow case ends when the registrant deletes the registration and creates it again after checking who owns the verb the target's route reaches, or with a different route (creating it records that owner and lends it the registrant's authority). To find the code another principal wrote, see [Lent authority](#lent-authority).
 
 `lastError.code` is a registered `restact_code` (such as `trap`, `timeout`, `cpu-budget` or
 `forbidden`) kept as it is, `application-error` for a failure that arose in the verb with a code of

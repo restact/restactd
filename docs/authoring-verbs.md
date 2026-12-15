@@ -310,9 +310,9 @@ A `runs_as=owner` verb lends its owner's authority to every verb it composes. So
 - If someone else wrote it (a holder of a `write` share, or no recorded writer), the call is `503` `unavailable`.
 - If its owner's delegated token wrote it, the call is `403` `delegation-bound`.
 
-The verb does not start, nothing of it is charged, and the answer is the same whoever sent the request. The error text names no route. Your own `runs_as=owner` verb composing your own helpers works as long as you wrote the helpers' code yourself; after anyone else replaces a helper, or an agent working under your grant writes one, save the code again with your own credential (`GET :verb/code`, then `PUT :verb/code` with the same bytes, or deploy it again). A policy or props write does not end it. A helper another owner shares as a library runs when that owner wrote it. Native verbs are exempt; a verb that itself runs as its owner starts its own lending for what it composes. A call made directly, as its caller, is not affected.
+The verb does not start, nothing of it is charged, and the answer is the same whoever sent the request. The error text names no route, so to find the verb, look at the verbs the call reaches. `ownedByCaller` `false` in discovery on a verb you own is one sign that you did not write all of it (discovery has no owner filter, and it shows `false` on other principals' verbs too), and `GET <route>/history` shows `deployedBy` and `deployedVia` for each save. Neither is complete, since a verb reowned to its writer and an agent that saves unchanged bytes again show neither, so when in doubt save again, with your own credential, each verb you own that the call reaches. Saving a verb records the owner of the verb each of its exact routes reaches now, so check who owns each one first: a verb another principal put at a more specific route is a shadow, and saving would lend it your authority. Your own `runs_as=owner` verb composing your own helpers works as long as you wrote the helpers' code yourself; after anyone else replaces a helper, or an agent working under your grant writes one, save the code again with your own credential (`GET :verb/code`, then `PUT :verb/code` with the same bytes, or deploy it again). A policy or props write does not end it. A helper another owner shares as a library runs when that owner wrote it. Native verbs are exempt; a verb that itself runs as its owner starts its own lending for what it composes. A call made directly, as its caller, is not affected.
 
-The verb must also belong to an owner the lender chose. In such a tree a composed verb that does not run as its owner starts only when its owner is you (the principal whose authority is lent) or the owner that the calling verb recorded for that exact call when you last wrote it. Writing a verb records, for each route in its `calls` that has no `*`, the owner of the definition the route reaches at that moment. A `*:name` pattern records nothing, so it reaches only your own verbs, and a shared library you reach that way is held to the same rule: its own `*:name` calls reach only your verbs, not its owner's. Another principal's verb, whether a pattern found it or the owner of an object defined a more specific one at a route you declared, is refused with `503` `unavailable`. To reach another principal's helper, declare its exact route and write the calling verb after the helper exists, or have the helper run as its owner. Writing the calling verb again records the owners its routes reach then, so first check what they reach. A policy or props write keeps the old record, and a verb written before this rule records nothing until it is written again. A schedule or subscription records its target's owner when it is created.
+The verb must also belong to an owner the lender chose. In such a tree a composed verb that does not run as its owner starts only when its owner is you (the principal whose authority is lent) or the owner that the calling verb recorded for that exact call when you last wrote it. Writing a verb records, for each route in its `calls` that has no `*`, the owner of the definition the route reaches at that moment. A `*:name` pattern records nothing, so it reaches only your own verbs, and a shared library you reach that way is held to the same rule: its own `*:name` calls reach only your verbs, not its owner's. Another principal's verb, whether a pattern found it or the owner of an object defined a more specific one at a route you declared, is refused with `503` `unavailable`. To reach another principal's helper, declare its exact route and write the calling verb after the helper exists, or have the helper run as its owner. Writing the calling verb again records the owners its routes reach then, so first check who owns the verb each route reaches: if another principal deployed a verb at a more specific route (a shadow), naming it would lend it your authority, so change the route instead, which also ends the refusal. A policy or props write keeps the old record, and a verb written before this rule records nothing until it is written again. A schedule or subscription records its target's owner when it is created.
 
 ## JavaScript (server-side, no toolchain)
 
@@ -334,12 +334,16 @@ function invoke(input) {
 }
 ```
 
+`obj.get` returns a property as the type it was written with, so a string `"5"` stays a string: narrow it
+before arithmetic. The editor stubs (`sdk/js/restact.d.ts`, `sdk/python/restact.pyi`) type a value as
+`RestactValue` and `PropertyValue`, so `tsc --checkJs` and Pyright ask for that narrowing.
+
 The host capabilities are available as globals (each bridges to the matching WIT import; per-verb
 authority is still gated by `allowed_calls` + the property ACLs + grants + policy):
 
 | Global | Maps to | Notes |
 |---|---|---|
-| `log(msg)`, `console.log(msg)` | `host.log` | structured logging |
+| `log(...)`, `console.log(...)`, `console.info`/`debug`/`warn`/`error` | `host.log` | structured logging at the method's level; any number of values of any type, joined with a space (an object as its JSON, an `Error` with its stack; a value that cannot be formatted, such as a cycle or a BigInt inside an object, throws and writes nothing); a line is cut at 64 KiB, and the host drops one over `RESTACT_GUEST_LOG_MAX_BYTES` (4096 bytes, prefix included) |
 | `compose(verb, input?)` | `compose.invoke` | returns the callee's output string; throws on a compose error |
 | `obj.get(name)` | `object.get` | reads `this`'s property (or `undefined` if absent / read-denied) |
 | `obj.set(name, value)` | `object.set` | writes it; throws at the call for a write-ACL denial or a `final` property, and for a refused creation (the anchor's write policy, the governed-creation gate, a secrets-mount or connector path); on an existing object the caller may not read, it throws what the same `set` throws on an absent object: the creation refusal, else `not-found` |
@@ -505,9 +509,10 @@ Write a single file defining `def invoke(input)`:
 
 ```python
 def invoke(input):
-    n = int(obj.get("count") or 0) + 1   # read this.count
-    obj.set("count", str(n))             # write it back
-    return {"count": n}                  # dict body; JSON-serialized
+    v = obj.get("count")                     # read this.count
+    n = (v if isinstance(v, int) else 0) + 1
+    obj.set("count", n)                      # write it back
+    return {"count": n}                      # dict body; JSON-serialized
 ```
 
 The host capabilities are available (each bridges to the matching WIT import; per-verb authority is
@@ -674,7 +679,7 @@ the same as `{}`, so a `handle` that only calls the setters works. A verb deploy
 `handle` called, and the `request` and `response` globals exist in both modes, but only an `http=true` verb may call any of them; in a verb deployed without `http=true`, a call of `request.method()`, `request.header` or a setter ends the call `500` `trap`. The globals are `request.method()`,
 `request.header(name)`, and `response.setStatus(n)`, `setHeader(name, value)`, `setContentType(type)` (Python:
 `set_status`, `set_header`, `set_content_type`). The editor stubs are `sdk/js/restact.d.ts` and
-`sdk/python/restact.pyi`. In JavaScript `handle` and `invoke` may be `async`: queued promise jobs run to completion inside the call, and the resolved value of an `async` `handle` is checked and applied like a synchronous return. Queued work that fails the call (an unhandled rejection, a job that throws, an entry promise that never settles) ends it `422` `script-error`, and writes made before the failure are kept or discarded exactly as for a thrown error. Python entry points are synchronous.
+`sdk/python/restact.pyi`. In JavaScript `handle` and `invoke` may be `async`: queued promise jobs run to completion inside the call, and the resolved value of an `async` `handle` is checked and applied like a synchronous return. Queued work that fails the call (an unhandled rejection, a job that throws, an entry promise that never settles) ends it `422` `script-error`, and writes made before the failure are kept or discarded exactly as for a thrown error. Python entry points are synchronous. An `async def invoke` that is the script's last top-level binding of `invoke` is refused at upload (`422` `invalid-source`) when the script has no usable `handle`, and an `async def handle` likewise when it binds no `invoke`; a decorated one is left to the call. An entry point that returns a coroutine anyway (one bound another way, or the `async def handle` of an HTTP verb) fails the call with `422` `script-error`, and so does one that returns `asyncio.gather(...)`. Drive coroutines with `asyncio.run(...)` inside a plain `def`.
 
 ### JavaScript example: create a note and answer `201`
 
@@ -684,7 +689,7 @@ function handle(input) {
   if (input === "") {
     return { status: 422, headers: { "content-type": "text/plain" }, body: "send the note text" };
   }
-  const n = (obj.get("count") || 0) + 1;                  // numbers each note
+  const n = Number(obj.get("count") || 0) + 1;            // numbers each note
   obj.set("count", n);
   obj.setAt("demo/notes/" + n, "text", input);            // the new resource is a child object
   const lang = request.header("accept-language");        // null when the request has none
@@ -836,7 +841,7 @@ which source languages a host accepts; an unsupported one returns `415`.
   matching data-plane requests on their object instead of being ordinary verbs. An accessor is not a
   read boundary: its `execute` policy governs only the method it serves, and every other read of the
   object stays under its `$policy`. A `get` or `list` deploy whose `execute` is narrower than that read
-  answers with a `Restact-Warning` header ([HTTP API](http-api.md#deploy-a-verb)).
+  answers with a `Restact-Warning` header ([HTTP API](http-api.md#deploy-a-verb)). Every deploy under one of these names, with accessor dispatch on, also says so in the `warnings` of its answer and in an `accessor-name` member of that header.
 - Delete a `{id}` verb with `DELETE /v1/<pattern-with-{id}>:verb/code`, using `curl -g` so the braces
   survive.
 

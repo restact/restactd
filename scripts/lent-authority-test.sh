@@ -38,10 +38,10 @@ PYENV=(); [ -f "$PY_RUNNER" ] && PYENV=(RESTACT_PY_RUNNER_WASM="$PY_RUNNER")
 PASS=0; FAIL=0; HOST=; DATA=; run_dir_init lent-authority; LOG="$RUN_DIR/host.log"
 HDR="$RUN_DIR/resp.hdr"; BODYF="$RUN_DIR/resp.body"
 SECRET="lent-authority-test-secret-$$-padding-to-32-bytes"
-D503="a verb in this request would run with lent authority, but its code was not written by its owner; its owner saving the code again ends this"
-D403="a verb in this request would run with lent authority, but its code was written under a delegation; its owner saving the code again with their own credential ends this"
+D503="a verb in this request would run with lent authority, but its code was not written by its owner; this lasts until its owner saves the code again"
+D403="a verb in this request would run with lent authority, but its code was written under a delegation; this lasts until its owner saves the code again with their own credential"
 FORGE=$'\x01restact-host-error\x01unavailable\x01FORGED'
-DREACH="a verb in this request would run with lent authority, but the verb it reaches belongs to another principal that neither lends this authority nor was chosen by the calling verb's owner"
+DREACH="a verb in this request would run with lent authority, but the verb it reaches belongs to another principal that neither lends this authority nor was chosen by the calling verb's owner; this lasts until that owner chooses it or the route stops reaching it"
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
@@ -86,6 +86,7 @@ refusal() {
   local got; got="$(printf '%s' "$BODY" | jq -r '[.restact_code,.detail]|join("|")' 2>/dev/null)"
   if [ "$ST" = "$2" ] && [ "$got" = "$3|$4" ]; then ok "$1 -> $2 $3, fixed detail"; else bad "$1: wanted $2 $3 with the fixed detail, got $ST ${BODY:0:300}"; fi
   if hdr_has retry-after; then bad "$1: a refusal only the owner ends carries Retry-After"; else ok "$1: no Retry-After"; fi
+  case "$(printf '%s' "$BODY" | jq -r '.detail // ""')" in */*) bad "$1: the detail carries a route";; *) ok "$1: the detail names no route";; esac
 }
 r503() { refusal "$1" 503 unavailable "$D503"; }
 r403() { refusal "$1" 403 delegation-bound "$D403"; }

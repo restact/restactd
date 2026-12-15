@@ -2968,8 +2968,6 @@ impl rest_act::plugin::types::Host for HostState {}
 // request root) by `guest_log_limiter::flush_drops`.
 impl rest_act::plugin::host::Host for HostState {
     fn log(&mut self, level: LogLevel, message: String) {
-        let escaped_message = crate::egress::escape_for_audit(&message);
-        let escaped_route = crate::egress::escape_field(&self.route_pattern);
         // The WIT enum's own names, lowercase, not Rust's `{:?}` form.
         let level = match level {
             LogLevel::Trace => "trace",
@@ -2978,14 +2976,40 @@ impl rest_act::plugin::host::Host for HostState {
             LogLevel::Warn => "warn",
             LogLevel::Error => "error",
         };
-        let line = format!("[guest {escaped_route} log {level}] {escaped_message}");
         let tenant = self.call_stack.billing(&self.invoker).quota_key();
+        // A line already over the cap unescaped is dropped before it is escaped and built.
+        let unescaped = guest_log_line_len(&self.route_pattern, level, &message);
+        if self.ctx.guest_log_limiter.drop_oversize(&tenant, &self.route_pattern, unescaped) {
+            return;
+        }
+        let escaped_message = crate::egress::escape_for_audit(&message);
+        let escaped_route = crate::egress::escape_field(&self.route_pattern);
+        let line = guest_log_line(&escaped_route, level, &escaped_message);
         match self.ctx.guest_log_limiter.admit(&tenant, &self.route_pattern, &line) {
             crate::guest_log::GuestLogAdmit::Admitted => {
                 tracing::info!(target: crate::telemetry::facade::TARGET_GUEST, "{line}");
             }
             crate::guest_log::GuestLogAdmit::Dropped => {}
         }
+    }
+}
+
+/// The guest log line `HostState::log` writes.
+fn guest_log_line(route: &str, level: &str, message: &str) -> String {
+    format!("[guest {route} log {level}] {message}")
+}
+
+/// The length of [`guest_log_line`] before escaping, which escaping only grows.
+fn guest_log_line_len(route: &str, level: &str, message: &str) -> usize {
+    "[guest  log ] ".len() + route.len() + level.len() + message.len()
+}
+
+#[cfg(test)]
+#[test]
+fn guest_log_line_len_is_the_built_line_length() {
+    for (route, level, message) in [("docs/{id}:run", "info", "hello"), ("", "error", ""), ("a:b", "warn", "caf\u{e9}")]
+    {
+        assert_eq!(guest_log_line_len(route, level, message), guest_log_line(route, level, message).len());
     }
 }
 
@@ -5717,9 +5741,9 @@ enum TreeOrigin {
 }
 
 /// Fixed sentences, with no route and no principal: on a composition hop the route is the guest's own string.
-const LENT_NOT_OWNER_DETAIL: &str = "a verb in this request would run with lent authority, but its code was not written by its owner; its owner saving the code again ends this";
-const LENT_DELEGATED_DETAIL: &str = "a verb in this request would run with lent authority, but its code was written under a delegation; its owner saving the code again with their own credential ends this";
-const LENT_REACH_DETAIL: &str = "a verb in this request would run with lent authority, but the verb it reaches belongs to another principal that neither lends this authority nor was chosen by the calling verb's owner";
+const LENT_NOT_OWNER_DETAIL: &str = "a verb in this request would run with lent authority, but its code was not written by its owner; this lasts until its owner saves the code again";
+const LENT_DELEGATED_DETAIL: &str = "a verb in this request would run with lent authority, but its code was written under a delegation; this lasts until its owner saves the code again with their own credential";
+const LENT_REACH_DETAIL: &str = "a verb in this request would run with lent authority, but the verb it reaches belongs to another principal that neither lends this authority nor was chosen by the calling verb's owner; this lasts until that owner chooses it or the route stops reaching it";
 
 /// The declared edge a composed call travels, with the route of the verb that declared it.
 #[derive(Clone)]

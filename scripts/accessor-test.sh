@@ -468,7 +468,7 @@ WARN_OBJECT_GET='accessor-read-boundary;verb=get;target=object'
 # call_warn <args...> -> "STATUS=<code>" then the advisory header values, one per line.
 call_warn() {
   curl -gs -o /dev/null -D - -w 'STATUS=%{http_code}\n' "$@" | tr -d '\r' \
-    | awk -v h="$WARN_HDR" 'BEGIN{IGNORECASE=1} /^STATUS=/ {print; next} { i=index($0,":"); if (i>0 && tolower(substr($0,1,i-1))==h) { v=substr($0,i+1); sub(/^ +/,"",v); print "W=" v } }'
+    | awk -v h="$WARN_HDR" 'BEGIN{IGNORECASE=1} /^STATUS=/ {print; next} { i=index($0,":"); if (i>0 && tolower(substr($0,1,i-1))==h) { v=substr($0,i+1); n=split(v,m,","); for (k=1;k<=n;k++) { sub(/^ +/,"",m[k]); if (index(m[k],"accessor-read-boundary")==1) print "W=" m[k] } } }'
 }
 # warns <desc> <want-status> <want-warning> <curl args...>
 warns() {
@@ -538,11 +538,44 @@ suite_advisory_inherit() {
   nowarn "[$m] wildcard before the last segment is silent"  201 "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=adz/{w}/pages/{p}:get&kind=function&$WALL"
 }
 
+# An accessor name takes over a data-plane request, so every deploy under one of the six names says so, whatever
+# the verb's own policy: a body "warnings" entry and a Restact-Warning member. The policy of the object, not the
+# accessor's execute, is the read and write boundary.
+# name_cell <desc> <expect yes|no> <curl args...>: one deploy, headers and body from the same response.
+name_cell() {
+  local d="$1" want="$2"; shift 2; local out hdr bodyt
+  out="$(curl -gs -D - "$@" | tr -d '\r')"
+  case "$out" in HTTP/*" 201"*) ;; *) bad "$d: wanted HTTP 201, got: ${out:0:200}"; return;; esac
+  hdr="$(printf '%s\n' "$out" | tr 'A-Z' 'a-z' | grep '^restact-warning:')"
+  bodyt="$(printf '%s\n' "$out" | grep '"warnings"')"
+  if [ "$want" = yes ]; then
+    case "$hdr" in *accessor-name*) ;; *) bad "$d: no accessor-name member in Restact-Warning: '$hdr'"; return;; esac
+    case "$bodyt" in *accessor*'$policy'*) ok "$d (header member and warnings entry)";; *) bad "$d: the warnings entry must say accessor and name \$policy: '$bodyt'";; esac
+  else
+    case "$hdr$bodyt" in *accessor-name*|*'$policy'*) bad "$d: unexpected accessor warning: '$hdr' '$bodyt'";; *) ok "$d (201, no accessor-name warning)";; esac
+  fi
+}
+suite_accessor_name() {
+  local m="$1" n k
+  local A=(-H "Authorization: Bearer $(mint alice)")
+  local MOD="$B/v1/modules"
+  say "[$m] A deploy under an accessor name warns that it takes over the data-plane request"
+  for n in get list create update set delete; do
+    case "$n" in get|list) k=function;; *) k=action;; esac
+    name_cell "[$m] $n accessor deploy warns"        yes "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=an/{id}:$n&kind=$k&exec=public&$WALL"
+    name_cell "[$m] $n accessor replace warns again" yes "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=an/{id}:$n&kind=$k&exec=public&$WALL"
+  done
+  name_cell "[$m] an ordinary name carries none"     no  "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=an/{id}:summarize&kind=function&exec=public&$WALL"
+  # A born-private get carries the read-boundary member as well as the name one.
+  local both; both="$(curl -gs -o /dev/null -D - "${A[@]}" -X POST --data-binary @"$WC" "$MOD?verb=anb/{id}:get&kind=function&$WALL" | tr -d '\r' | tr 'A-Z' 'a-z' | grep '^restact-warning:')"
+  case "$both" in *accessor-read-boundary*accessor-name*|*accessor-name*accessor-read-boundary*) ok "[$m] a narrow get carries both members";; *) bad "[$m] a narrow get must carry both members, got '$both'";; esac
+}
+
 if command -v openssl >/dev/null 2>&1; then
   say "Accessor advisory, in-process (HS256)"
-  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit && suite_advisory "in-process+advisory"
+  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit && suite_advisory "in-process+advisory" && suite_accessor_name "in-process+name"
   say "Accessor advisory, process isolation (HS256)"
-  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_ISOLATION=process && suite_advisory "process+advisory"
+  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_ISOLATION=process && suite_advisory "process+advisory" && suite_accessor_name "process+name"
   say "Accessor advisory, inheritance on (HS256)"
   start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_POLICY_INHERITANCE=1 && suite_advisory_inherit "inherit+advisory"
   say "Accessor advisory, RESTACT_ACCESSOR_DISPATCH=off (HS256)"
@@ -550,6 +583,10 @@ if command -v openssl >/dev/null 2>&1; then
     AOFF=(-H "Authorization: Bearer $(mint alice)")
     nowarn "[dispatch-off] born-private get deploys quiet"  201 "${AOFF[@]}" -X POST --data-binary @"$WC" "$B/v1/modules?verb=adoff/{id}:get&kind=function&$WALL"
     nowarn "[dispatch-off] policy write is quiet"           204 "${AOFF[@]}" -X PUT -H "$JA" -d '{"execute":"owner"}' "$B/v1/adoff/{id}:get/policy"
+    for n in get list create update set delete; do
+      case "$n" in get|list) k=function;; *) k=action;; esac
+      name_cell "[dispatch-off] $n deploys without the accessor warning" no "${AOFF[@]}" -X POST --data-binary @"$WC" "$B/v1/modules?verb=adoffn/{id}:$n&kind=$k&exec=public&$WALL"
+    done
   fi
 else
   echo "skip: advisory legs need openssl to mint JWTs"
