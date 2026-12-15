@@ -2,8 +2,8 @@
 //! `RESTACT_ALLOW_UNAUTHENTICATED_BIND` turns the refusal off. Black-box against the real
 //! `restactd` binary, in-process and with process isolation.
 //!
-//! The Host allowlist (`RESTACT_ALLOWED_HOSTS`) is set in every case, so the older refusal for a
-//! non-loopback bind without an allowlist never fires first. Every case binds port 0, so no case
+//! The Host allowlist (`RESTACT_ALLOWED_HOSTS`) is set in every case but the one that tests the
+//! allowlist refusal after the bind, so elsewhere that older refusal never fires first. Every case binds port 0, so no case
 //! needs a fixed port. An IP literal is refused by the early check, before bootstrap; a host name
 //! only by the check after the bind, which one case drives through this machine's host name. Run with `cargo test -p restactd --test boot_config -- unauth_bind_998::`.
 
