@@ -592,7 +592,6 @@ async fn reg_follows_its_grant(w: &W) {
     let _ = alice;
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_registration_follows_its_grant() {
     for b in bk() {
         let Some(w) = W::new(b.store.clone()) else {
@@ -607,7 +606,6 @@ async fn deleg_registration_follows_its_grant() {
 /// whole state from the same store and the skip still applies. Control: the
 /// reloaded registration fires while the grant is live. Kills: a grant id held
 /// only in the in-memory live map (a reloaded record then fires forever).
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_registration_grant_survives_a_reload() {
     for b in bk() {
         let n = b.name;
@@ -646,7 +644,6 @@ async fn deleg_registration_grant_survives_a_reload() {
 /// when its target is stamped (D6 c). Against an unstamped target nothing is
 /// recorded, so its firings never depend on any grant. Kills: recording a grant
 /// for every registration of an actor (which would pause ordinary work).
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_actor_registration_on_an_unstamped_target_records_no_grant() {
     for b in bk() {
         let n = b.name;
@@ -959,7 +956,6 @@ async fn elevated_door(w: &W) {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_elevated_door() {
     for b in bk() {
         let Some(w) = W::new(b.store.clone()) else {
@@ -971,6 +967,15 @@ async fn deleg_elevated_door() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn deleg_registration_follows_grant_unstamped_door_cases() {
+    crate::tests::test_support::run_async_cases!(
+        deleg_registration_follows_its_grant,
+        deleg_registration_grant_survives_a_reload,
+        deleg_actor_registration_on_an_unstamped_target_records_no_grant,
+        deleg_elevated_door,
+    );
+}
+
 async fn deleg_elevated_door_under_process_isolation() {
     let Some(w) = W::process_isolated() else {
         return;
@@ -1017,7 +1022,6 @@ async fn site_switch(w: &W) {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_stamp_site_switch() {
     for b in bk() {
         let Some(w) = W::new(b.store.clone()) else {
@@ -1111,7 +1115,6 @@ async fn site_hook(w: &W) {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_stamp_site_hook_firing() {
     for b in bk() {
         let Some(w) = W::new(b.store.clone()) else {
@@ -1122,12 +1125,21 @@ async fn deleg_stamp_site_hook_firing() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_stamp_site_hook_firing_under_process_isolation() {
     let Some(w) = W::process_isolated() else {
         return;
     };
     site_hook(&w).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_elevated_door_site_hook_firing_cases() {
+    crate::tests::test_support::run_async_cases!(
+        deleg_elevated_door_under_process_isolation,
+        deleg_stamp_site_switch,
+        deleg_stamp_site_hook_firing,
+        deleg_stamp_site_hook_firing_under_process_isolation,
+    );
 }
 
 /// SITE 3, registration firing. The actor's own schedule on a stamped target
@@ -1198,7 +1210,6 @@ async fn site_registration(w: &W) {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_stamp_site_registration_firing() {
     for b in bk() {
         let Some(w) = W::new(b.store.clone()) else {
@@ -1209,7 +1220,6 @@ async fn deleg_stamp_site_registration_firing() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_stamp_site_registration_firing_under_process_isolation() {
     let Some(w) = W::process_isolated() else {
         return;
@@ -1310,7 +1320,6 @@ async fn function_and_hop(w: &W) {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_stamped_functions_pause_only_on_a_dead_grant() {
     for b in bk() {
         let Some(w) = W::new(b.store.clone()) else {
@@ -1321,12 +1330,21 @@ async fn deleg_stamped_functions_pause_only_on_a_dead_grant() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_stamped_functions_pause_only_on_a_dead_grant_under_process_isolation() {
     let Some(w) = W::process_isolated() else {
         return;
     };
     function_and_hop(&w).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_stamp_site_registration_functions_pause_cases() {
+    crate::tests::test_support::run_async_cases!(
+        deleg_stamp_site_registration_firing,
+        deleg_stamp_site_registration_firing_under_process_isolation,
+        deleg_stamped_functions_pause_only_on_a_dead_grant,
+        deleg_stamped_functions_pause_only_on_a_dead_grant_under_process_isolation,
+    );
 }
 
 // ---- DELEG-ELEVATED-DOOR-POLICY ------------------------------------------------
@@ -1440,7 +1458,6 @@ async fn elevated_door_policy(w: &W) {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_elevated_door_policy() {
     for b in bk() {
         let Some(w) = W::new(b.store.clone()) else {
@@ -1451,7 +1468,6 @@ async fn deleg_elevated_door_policy() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_elevated_door_policy_under_process_isolation() {
     let Some(w) = W::process_isolated() else {
         return;
@@ -1648,7 +1664,6 @@ async fn rollback_restamp(w: &W) {
     let _ = alice;
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_rollback_restamp() {
     for b in bk() {
         let Some(w) = W::new(b.store.clone()) else {
@@ -1659,7 +1674,6 @@ async fn deleg_rollback_restamp() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_rollback_restamp_under_process_isolation() {
     let Some(w) = W::process_isolated() else {
         return;
@@ -1667,10 +1681,19 @@ async fn deleg_rollback_restamp_under_process_isolation() {
     rollback_restamp(&w).await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_elevated_door_policy_restamp_cases() {
+    crate::tests::test_support::run_async_cases!(
+        deleg_elevated_door_policy,
+        deleg_elevated_door_policy_under_process_isolation,
+        deleg_rollback_restamp,
+        deleg_rollback_restamp_under_process_isolation,
+    );
+}
+
 /// The exception: a rollback made with a non-delegated credential of THE GRANT'S
 /// SUBJECT is her "keep this" and re-stamps nothing, even to an entry deployed
 /// under that grant. (This one pins the rule: nothing stamps there.)
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_rollback_by_the_subject_does_not_restamp() {
     for b in bk() {
         let n = b.name;
@@ -1727,7 +1750,6 @@ async fn deleg_rollback_by_the_subject_does_not_restamp() {
 /// re-save clears the stamp, even though the grant is dead. (While stamped and
 /// dead the switch refuses every caller, so only the post-re-save firing tells
 /// "recorded the grant" from "did not".)
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_a_third_principals_registration_on_a_stamped_target_records_no_grant() {
     for b in bk() {
         let n = b.name;
@@ -1774,7 +1796,6 @@ async fn deleg_a_third_principals_registration_on_a_stamped_target_records_no_gr
 
 /// A delegated write that leaves the verb NOT elevated keeps the earlier stamp
 /// (a delegated write never clears; it only replaces the stamp when it stamps).
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_a_delegated_non_elevating_write_keeps_the_stamp() {
     for b in bk() {
         let n = b.name;
@@ -1804,7 +1825,6 @@ async fn deleg_a_delegated_non_elevating_write_keeps_the_stamp() {
 /// A non-delegated rollback to an entry deployed under a grant stamps ONLY when
 /// the result is elevated or a hook: rolling back to a plain version of a plain
 /// verb leaves it unstamped.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_rollback_to_a_non_elevated_version_does_not_restamp() {
     for b in bk() {
         let n = b.name;
@@ -1848,9 +1868,18 @@ async fn deleg_rollback_to_a_non_elevated_version_does_not_restamp() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_rollback_subject_third_delegated_elevated_cases() {
+    crate::tests::test_support::run_async_cases!(
+        deleg_rollback_by_the_subject_does_not_restamp,
+        deleg_a_third_principals_registration_on_a_stamped_target_records_no_grant,
+        deleg_a_delegated_non_elevating_write_keeps_the_stamp,
+        deleg_rollback_to_a_non_elevated_version_does_not_restamp,
+    );
+}
+
 /// A delegated write that leaves the code unchanged (an unchanged policy
 /// re-save) does not claim the code: `deployedVia` stays absent.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_an_unchanged_delegated_policy_write_does_not_claim_the_code() {
     for b in bk() {
         let n = b.name;
@@ -1911,7 +1940,6 @@ async fn carol_may_write(w: &W, at: &str, route: &str, carol: &str) {
 /// verb, carol (the grant's subject) has write; bob's delegated version 2 is
 /// plain, alice's version 3 is plain, alice (not the subject) rolls back to
 /// version 2: still plain, so NO stamp.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_nonsubject_owner_rollback_of_a_plain_verb_does_not_restamp() {
     for b in bk() {
         let n = b.name;
@@ -1950,7 +1978,6 @@ async fn deleg_nonsubject_owner_rollback_of_a_plain_verb_does_not_restamp() {
 }
 
 /// M-2. A delegated wasm-bytes `PUT :code` on a `runs_as=owner` verb stamps it.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_stamp_is_set_by_a_wasm_code_replacement() {
     for b in bk() {
         let n = b.name;
@@ -2011,7 +2038,6 @@ async fn deleg_stamp_is_set_by_a_wasm_code_replacement() {
 
 /// M-3. A delegated `PUT :props` on a hook the OWNER deployed herself stamps it
 /// (a hook is elevated by being a hook), so it stops firing once the grant dies.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_a_delegated_props_write_on_an_owner_hook_stamps_it() {
     for b in bk() {
         let n = b.name;
@@ -2055,9 +2081,18 @@ async fn deleg_a_delegated_props_write_on_an_owner_hook_stamps_it() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_an_unchanged_owner_wasm_delegated_cases() {
+    crate::tests::test_support::run_async_cases!(
+        deleg_an_unchanged_delegated_policy_write_does_not_claim_the_code,
+        deleg_nonsubject_owner_rollback_of_a_plain_verb_does_not_restamp,
+        deleg_stamp_is_set_by_a_wasm_code_replacement,
+        deleg_a_delegated_props_write_on_an_owner_hook_stamps_it,
+    );
+}
+
 /// M-4. A grant that cannot be READ is dead: the switch is refused
 /// `403 delegation-bound` and a recorded registration's firing is skipped.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_an_unreadable_grant_fails_closed() {
     use crate::tests::grants_exchange_tests::HookStore;
     use std::sync::atomic::Ordering as O;
@@ -2114,7 +2149,6 @@ async fn deleg_an_unreadable_grant_fails_closed() {
 /// (D1), so the give-away is refused with the stamp left in place, and alice's
 /// UNCHANGED re-save (the path that still exists) clears it. A delegated write
 /// never clears (control, in `deleg_a_delegated_write_never_clears_the_stamp`).
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_a_refused_give_away_leaves_the_stamp_until_the_owner_resaves() {
     for b in bk() {
         let n = b.name;
@@ -2183,7 +2217,6 @@ async fn deleg_a_refused_give_away_leaves_the_stamp_until_the_owner_resaves() {
 /// the stamp would bind authority the verb no longer lends, and `boundVia` would
 /// name the old owner's delegate on the new owner's verb. Kills: `reown` leaving
 /// `rec.delegation.stamp` in place.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_an_operator_reown_clears_the_stamp() {
     for b in bk() {
         let n = b.name;
@@ -2238,7 +2271,6 @@ fn reown_world(store: &Arc<dyn Store>, op: &str) -> W {
 /// bound by the grant that resumed it, and pauses again when that grant ends. Kills: a
 /// delegated code act that leaves `paused` set; one that resumes the hook without stamping it
 /// (the hook would then outlive the grant that resumed it).
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_a_delegated_code_act_resumes_a_paused_hook_and_stamps_it() {
     for b in bk() {
         let n = b.name;
@@ -2301,13 +2333,22 @@ async fn deleg_a_delegated_code_act_resumes_a_paused_hook_and_stamps_it() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_an_unreadable_refused_operator_delegated_cases() {
+    crate::tests::test_support::run_async_cases!(
+        deleg_an_unreadable_grant_fails_closed,
+        deleg_a_refused_give_away_leaves_the_stamp_until_the_owner_resaves,
+        deleg_an_operator_reown_clears_the_stamp,
+        deleg_a_delegated_code_act_resumes_a_paused_hook_and_stamps_it,
+    );
+}
+
 /// ADR-0111 D8 item 5, rollback half (restact#288 m3). After `admin-reown` moves a stamped
 /// verb, the new owner's rollback to a history entry that was deployed under the OLD owner's
 /// grant must not bring `boundVia` back: the reown turned `runs_as` off, a rollback re-stamps
 /// only an elevated result, and a `boundVia` naming `from`'s actor on `to`'s verb is exactly
 /// what the reown's clearing exists to prevent. Kills: a rollback re-stamp that ignores the
 /// post-reown record (re-applying the old grant to the new owner's verb).
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_a_rollback_after_a_reown_does_not_restamp() {
     for b in bk() {
         let n = b.name;
@@ -2440,14 +2481,12 @@ async fn owner_swap_end_state(resave: bool) {
 
 /// B1, the five-request sequence: install, give to bob, bob re-saves, bob hands
 /// back, revoke.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_an_owner_swap_does_not_launder_the_stamp() {
     owner_swap_end_state(true).await;
 }
 
 /// B1, the four-request variant, without bob's re-save. Ownership is fixed
 /// (ADR-0111), so the give-away at step 2 is already refused.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_an_owner_swap_without_a_resave_does_not_launder_the_stamp() {
     owner_swap_end_state(false).await;
 }
@@ -2458,7 +2497,6 @@ async fn deleg_an_owner_swap_without_a_resave_does_not_launder_the_stamp() {
 /// the registrant and `actor` = the delegated request's actor. Kills: the actor cleared
 /// around `fire_hook` (the thread-local scope; the frame-carried record replaces
 /// it). The depth-two chain and the provenance side are in `prov_hooks_and_hook_chains_*`.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_a_hooks_own_writes_carry_the_actor() {
     for b in bk() {
         let n = b.name;
@@ -2529,13 +2567,22 @@ async fn deleg_a_hooks_own_writes_carry_the_actor() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_a_rollback_owner_swap_hooks_cases() {
+    crate::tests::test_support::run_async_cases!(
+        deleg_a_rollback_after_a_reown_does_not_restamp,
+        deleg_an_owner_swap_does_not_launder_the_stamp,
+        deleg_an_owner_swap_without_a_resave_does_not_launder_the_stamp,
+        deleg_a_hooks_own_writes_carry_the_actor,
+    );
+}
+
 // ---- one stamp-setting test per write kind ---------------------------------
 
 /// Write kind: a DEPLOYMENT. A delegated deploy that leaves the verb
 /// `runs_as=owner` stamps it; one that touches a lifecycle hook stamps it; an
 /// ordinary action (neither) is NOT stamped and keeps working for bob after the
 /// grant ends. Control: alice's own deploys of the same shapes stamp nothing.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_stamp_is_set_by_a_deployment() {
     for b in bk() {
         let n = b.name;
@@ -2671,7 +2718,6 @@ async fn deleg_stamp_is_set_by_a_deployment() {
 /// Write kind: a CODE REPLACEMENT (`PUT :verb/code`). A delegated replacement of
 /// alice's `runs_as=owner` verb stamps it. Control: alice's own replacement of a
 /// sibling does not.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_stamp_is_set_by_a_code_replacement() {
     for b in bk() {
         let n = b.name;
@@ -2724,7 +2770,6 @@ async fn deleg_stamp_is_set_by_a_code_replacement() {
 
 /// Write kind: a ROLLBACK. A delegated rollback of a `runs_as=owner` verb stamps
 /// it (the rollback is itself a delegated write). Control: alice's own rollback.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_stamp_is_set_by_a_rollback() {
     for b in bk() {
         let n = b.name;
@@ -2799,7 +2844,6 @@ async fn deleg_stamp_is_set_by_a_rollback() {
 /// Write kind: a `policy` write (also pinned in DELEG-ELEVATED-DOOR-POLICY, which
 /// is the ADR's case). Here the OTHER direction: a delegated policy write that
 /// changes nothing still stamps (the stamp follows the write, not the change).
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_stamp_is_set_by_an_unchanged_policy_write() {
     for b in bk() {
         let n = b.name;
@@ -2857,9 +2901,18 @@ async fn deleg_stamp_is_set_by_an_unchanged_policy_write() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_stamp_is_set_deployment_code_rollback_unchanged_cases() {
+    crate::tests::test_support::run_async_cases!(
+        deleg_stamp_is_set_by_a_deployment,
+        deleg_stamp_is_set_by_a_code_replacement,
+        deleg_stamp_is_set_by_a_rollback,
+        deleg_stamp_is_set_by_an_unchanged_policy_write,
+    );
+}
+
 /// Write kind: an OTHER verb-property write (`PUT :verb/props`). Stamps an
 /// elevated verb; an ordinary verb is not stamped. Control: alice's own.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_stamp_is_set_by_a_property_write() {
     for b in bk() {
         let n = b.name;
@@ -2939,7 +2992,6 @@ async fn deleg_stamp_is_set_by_a_property_write() {
 /// The RE-STAMP: a stamp replaces any earlier stamp (D6 c). Two grants from alice
 /// to bob; g1 stamps, then a delegated write under g2 replaces it. Ending g1 now
 /// pauses nothing; ending g2 pauses. Kills: keeping the first stamp.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_a_later_delegated_write_replaces_the_stamp() {
     for b in bk() {
         let n = b.name;
@@ -3019,7 +3071,6 @@ async fn deleg_a_later_delegated_write_replaces_the_stamp() {
 /// The stamp is durable store state: rebuild everything from the same store and a
 /// dead grant still pauses the verb (and a re-save still clears it). Kills: a
 /// stamp held only in the in-memory registry.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_stamp_survives_a_reload() {
     for b in bk() {
         let n = b.name;
@@ -3061,7 +3112,6 @@ async fn deleg_stamp_survives_a_reload() {
 /// bob (a props write: `write` is enough) stamps. Clearing: only a non-delegated
 /// stamping write by the SUBJECT (carol) or the OWNER (alice) clears; dave's
 /// own props write does not. Each leg is a fresh verb.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_only_the_subject_or_the_owner_clears_the_stamp() {
     for b in bk() {
         let n = b.name;
@@ -3176,11 +3226,20 @@ async fn deleg_only_the_subject_or_the_owner_clears_the_stamp() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_stamp_property_later_survives_subject_cases() {
+    crate::tests::test_support::run_async_cases!(
+        deleg_stamp_is_set_by_a_property_write,
+        deleg_a_later_delegated_write_replaces_the_stamp,
+        deleg_stamp_survives_a_reload,
+        deleg_only_the_subject_or_the_owner_clears_the_stamp,
+    );
+}
+
 /// A DELEGATED write never clears: an unchanged policy re-save presented through
 /// the very grant that stamped the verb leaves it stamped (and the grant's end
 /// still pauses it), even though the principal is the subject and the owner.
 /// Control: the same re-save with alice's own bearer clears (first).
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_a_delegated_write_never_clears_the_stamp() {
     for b in bk() {
         let n = b.name;
@@ -3260,7 +3319,6 @@ async fn deleg_a_delegated_write_never_clears_the_stamp() {
 /// worker that has its OWN store handle: a grant ended through the parent is dead
 /// there on the very next invocation (no cached liveness in the worker). Control:
 /// the invocation succeeds in the worker while the grant lives.
-#[tokio::test(flavor = "multi_thread")]
 async fn deleg_stamp_check_reads_liveness_in_a_worker_per_invocation() {
     let Some(w) = W::process_isolated() else {
         return;
@@ -3352,7 +3410,6 @@ fn off_node(store: &Arc<dyn Store>) -> W {
 
 /// Site 1: the authority switch into a stamped `runs_as=owner` verb. The
 /// stamp's grant is live in the shared store, written by node B.
-#[tokio::test(flavor = "multi_thread")]
 async fn b1_an_off_node_refuses_the_authority_switch_for_a_peers_live_grant() {
     for b in bk() {
         let Some(w) = W::new(b.store.clone()) else {
@@ -3381,7 +3438,6 @@ async fn b1_an_off_node_refuses_the_authority_switch_for_a_peers_live_grant() {
 }
 
 /// Site 3: a registration firing.
-#[tokio::test(flavor = "multi_thread")]
 async fn b1_an_off_node_skips_a_peers_live_registration() {
     for b in bk() {
         let Some(w) = W::new(b.store.clone()) else {
@@ -3391,7 +3447,7 @@ async fn b1_an_off_node_skips_a_peers_live_registration() {
         let sw = uniq("sw");
         w.obj(&at, &sw).await;
         let (_g, dt) = w.grant(&at, &bob, false).await;
-        w.must_deploy(&dt, &format!("{sw}:act"), "kind=action&exec=public", COUNT)
+        w.must_deploy(&at, &format!("{sw}:act"), "kind=action&exec=public", COUNT)
             .await;
         let _sid = w.schedule(&dt, &format!("{sw}:act")).await;
         let a = off_node(&w.store);
@@ -3413,8 +3469,17 @@ async fn b1_an_off_node_skips_a_peers_live_registration() {
     }
 }
 
-/// Site 2: a stamped hook firing.
 #[tokio::test(flavor = "multi_thread")]
+async fn deleg_a_delegated_check_node_skips_cases() {
+    crate::tests::test_support::run_async_cases!(
+        deleg_a_delegated_write_never_clears_the_stamp,
+        deleg_stamp_check_reads_liveness_in_a_worker_per_invocation,
+        b1_an_off_node_refuses_the_authority_switch_for_a_peers_live_grant,
+        b1_an_off_node_skips_a_peers_live_registration,
+    );
+}
+
+/// Site 2: a stamped hook firing.
 async fn b1_an_off_node_does_not_fire_a_peers_stamped_hook() {
     for b in bk() {
         let Some(w) = W::new(b.store.clone()) else {
@@ -3458,8 +3523,7 @@ async fn b1_an_off_node_does_not_fire_a_peers_stamped_hook() {
 }
 
 // =========================================================================
-// Fix round 1: M1 (the actor restore guard), M3 (auto-create), M4 (invoke-level
-// `restact.caller.kind`).
+// M1 (the actor restore guard) and M4 (invoke-level `restact.caller.kind`).
 // =========================================================================
 
 /// M1: a FAILED delegated write must not leave its actor on the blocking thread
@@ -3510,41 +3574,9 @@ async fn m1_verb_frame_writes_never_inherit_a_failed_delegated_writes_actor() {
     }
 }
 
-/// M3: the `onCreate` of an object a delegated deploy auto-creates carries the
-/// request's actor like any other write the delegated request makes (D9).
-#[tokio::test(flavor = "multi_thread")]
-async fn m3_an_auto_created_object_of_a_delegated_deploy_publishes_the_actor() {
-    let store: Arc<dyn Store> = Arc::new(crate::store::MemStore::new());
-    if !have_runner() {
-        return;
-    }
-    let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
-    let bus = exec.event_bus();
-    let st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
-    let st = finish(st, &store);
-    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("shared"));
-    st.object_binding = crate::policy::ObjectBinding::AutoCreate;
-    let w = W::from(Arc::new(st), store.clone(), None);
-    let (alice, at, bob, _bt) = pair();
-    let (_g, dt) = w.grant(&at, &bob, false).await;
-    let ac = uniq("ac");
-    let r = w.deploy(&dt, &format!("{ac}:act"), "kind=action", PLAIN).await;
-    assert!(r.status.is_success(), "{} {}", r.status, r.text);
-    let (replay, _rx) = bus.subscribe(&ac, 0);
-    let creates: Vec<Value> = replay
-        .iter()
-        .filter_map(|e| serde_json::from_str::<Value>(&e.data).ok())
-        .filter(|p| p["event"] == "onCreate")
-        .collect();
-    assert_eq!(creates.len(), 1, "one onCreate for the auto-created object: {creates:?}");
-    assert_eq!(creates[0]["subject"], alice.as_str(), "{creates:?}");
-    assert_eq!(creates[0]["actor"], bob.as_str(), "D9: the actor rides the create: {creates:?}");
-}
-
 /// M4: `restact.caller.kind` is `delegated` on the INVOKE span of a delegated
 /// request (and, since span and duration metric share one label, on the metric),
 /// `user` for the same call on an ordinary bearer. Never an id.
-#[tokio::test(flavor = "multi_thread")]
 async fn m4_the_invoke_span_of_a_delegated_request_is_labelled_delegated() {
     for b in bk() {
         let Some(w) = W::new(b.store.clone()) else {
@@ -3579,7 +3611,6 @@ async fn m4_the_invoke_span_of_a_delegated_request_is_labelled_delegated() {
 /// switch is not off AND signing is possible". Site 1 and 2 read the executor's
 /// flag, which `serve()` sets from the same computed value; the real-binary pin
 /// is `host/tests/adr0109_delegation_nosign.rs`.
-#[tokio::test(flavor = "multi_thread")]
 async fn n1_a_node_without_a_signing_secret_skips_a_peers_live_registration() {
     for b in bk() {
         let Some(w) = W::new(b.store.clone()) else {
@@ -3589,7 +3620,7 @@ async fn n1_a_node_without_a_signing_secret_skips_a_peers_live_registration() {
         let sw = uniq("sw");
         w.obj(&at, &sw).await;
         let (_g, dt) = w.grant(&at, &bob, false).await;
-        w.must_deploy(&dt, &format!("{sw}:act"), "kind=action&exec=public", COUNT)
+        w.must_deploy(&at, &format!("{sw}:act"), "kind=action&exec=public", COUNT)
             .await;
         let _sid = w.schedule(&dt, &format!("{sw}:act")).await;
         let exec = WasmtimeExecutor::new(w.store.clone()).expect("executor");
@@ -3678,7 +3709,6 @@ async fn m4_a_composed_hop_of_a_delegated_request_is_labelled_delegated() {
 
 /// Minor 2 / G13: a deploy under delegation records the lifecycle metric with
 /// `delegated`; an ordinary deploy records `user`.
-#[tokio::test(flavor = "multi_thread")]
 async fn m4_a_delegated_deploy_records_the_lifecycle_metric_as_delegated() {
     let store: Arc<dyn Store> = Arc::new(crate::store::MemStore::new());
     let Some(w) = W::new(store) else {
@@ -3708,6 +3738,16 @@ async fn m4_a_delegated_deploy_records_the_lifecycle_metric_as_delegated() {
     assert_eq!(kinds(&format!("{o}:b")), vec!["delegated", "delegated"], "property-op lifecycle site");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn b1_an_node_invoke_without_delegated_cases() {
+    crate::tests::test_support::run_async_cases!(
+        b1_an_off_node_does_not_fire_a_peers_stamped_hook,
+        m4_the_invoke_span_of_a_delegated_request_is_labelled_delegated,
+        n1_a_node_without_a_signing_secret_skips_a_peers_live_registration,
+        m4_a_delegated_deploy_records_the_lifecycle_metric_as_delegated,
+    );
+}
+
 // ADR-0109 D6 a / D9 frames / D10 provenance tests (child module).
 #[path = "delegation_provenance_tests.rs"]
 mod prov;
@@ -3727,6 +3767,14 @@ mod rdt;
 // restact#266: a guest-returned `delegation-bound` needs a host-recorded refusal.
 #[path = "delegation_bound_gate_tests.rs"]
 mod d266;
+
+// ADR-0188: the MCP facet admits a delegated token (child module).
+#[path = "delegation_mcp_tests.rs"]
+mod mcpd;
+
+// restactd#2137: lent authority runs only code its owner wrote (child module).
+#[path = "lent_authority_tests.rs"]
+mod lent;
 
 // restactd#737: a route that resolves to no verb answers `verb-not-deployed`; a verb that ran never passes it up.
 #[path = "verb_not_deployed_tests.rs"]

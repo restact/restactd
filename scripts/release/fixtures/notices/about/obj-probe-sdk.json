@@ -1,0 +1,59 @@
+{
+ "crates": [
+  {
+   "license": "Apache-2.0",
+   "package": {
+    "id": "path+file://@ROOT@/examples/obj-probe-sdk#fx-obj-probe-sdk@0.1.0",
+    "license": "Apache-2.0",
+    "manifest_path": "@ROOT@/examples/obj-probe-sdk/Cargo.toml",
+    "name": "fx-obj-probe-sdk",
+    "source": null,
+    "version": "0.1.0"
+   }
+  },
+  {
+   "license": "Apache-2.0",
+   "package": {
+    "id": "registry+https://github.com/rust-lang/crates.io-index#wit-bindgen-rt@0.39.0",
+    "license": "MIT OR Apache-2.0 WITH LLVM-exception",
+    "manifest_path": "@REG@/wit-bindgen-rt-0.39.0/Cargo.toml",
+    "name": "wit-bindgen-rt",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "version": "0.39.0"
+   }
+  }
+ ],
+ "licenses": [
+  {
+   "first_of_kind": true,
+   "id": "Apache-2.0",
+   "name": "Apache-2.0",
+   "source_path": "@REG@/wit-bindgen-rt-0.39.0/LICENSE",
+   "text": "Copyright wit-bindgen-rt authors\nWBRT-APACHE-FIXTURE\n",
+   "used_by": [
+    {
+     "crate": {
+      "id": "registry+https://github.com/rust-lang/crates.io-index#wit-bindgen-rt@0.39.0",
+      "license": "MIT OR Apache-2.0 WITH LLVM-exception",
+      "manifest_path": "@REG@/wit-bindgen-rt-0.39.0/Cargo.toml",
+      "name": "wit-bindgen-rt",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.39.0"
+     },
+     "path": null
+    }
+   ]
+  }
+ ],
+ "overview": [
+  {
+   "count": 1,
+   "id": "fixture",
+   "indices": [
+    0
+   ],
+   "name": "fixture",
+   "text": "Copyright wit-bindgen-rt authors\nWBRT-APACHE-FIXTURE\n"
+  }
+ ]
+}

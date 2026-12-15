@@ -12,6 +12,10 @@ cd "$(dirname "$0")" || exit 1
 # shellcheck source=SCRIPTDIR/lib.sh
 . ./lib.sh
 
+# These cells test HTTP-verb result shapes; the reference host sends no ownership marker, so the
+# bridge's default would hide and refuse the actions before the host sees them.
+export RESTACT_MCP_FOREIGN_ACTIONS=allow
+
 require_jq
 require_host_bin
 require_js_runner
@@ -75,7 +79,7 @@ VALIDATION_WHY=""
 
 run_envelope_round() {
   say "M14 - the result envelope: a granted 303, 201, 204, a body that says status, a cross-origin Location"
-  start_host "${HOSTENV[@]}" || exit 1
+  start_host "${HOSTENV[@]}" || { bad "start_host failed to start"; return 0; }
 
   dep hv:see action "http=true&redirects=same-origin&output_schema=$OUTSCHEMA_Q" \
     "function handle(i){ return {status: 303, headers: {Location: '/v1/notes/1'}}; }"
@@ -181,13 +185,14 @@ run_envelope_round() {
 
   mcp_stop
   stop_host
+  section_done run_envelope_round
 }
 
 # ---- round 2: the verb's own error -----------------------------------------------------------
 
 run_error_round() {
   say "M14 - a 409 is the verb's own tool error carrying the envelope"
-  start_host "${HOSTENV[@]}" || exit 1
+  start_host "${HOSTENV[@]}" || { bad "start_host failed to start"; return 0; }
   dep hv:clash action "http=true&http_produces=text/plain" \
     "function handle(i){ return {status: 409, headers: {'content-type': 'text/plain'}, body: 'already exists'}; }"
   [ "$RC" = 201 ] || bad "seed hv:clash (RC=$RC)"
@@ -205,6 +210,7 @@ run_error_round() {
   validates hv__clash && ok "...and the error validates against the declared outputSchema too" || bad "the 409 envelope does not validate: $VALIDATION_WHY"
   mcp_stop
   stop_host
+  section_done run_error_round
 }
 
 # ---- round 3: provenance, a stub that is not the verb ---------------------------------------
@@ -254,7 +260,7 @@ stop_stub() {
   wait "$STUB_PID" 2>/dev/null
   STUB_PID=
 }
-trap 'mcp_stop; stop_host; stop_stub' EXIT
+trap 'mcp_stop; force_stop_host; stop_stub' EXIT
 
 run_provenance_round() {
   say "M14 - provenance: only the verb's own error says 'the verb answered'"
@@ -283,6 +289,7 @@ run_provenance_round() {
   fi
   mcp_stop
   stop_stub
+  section_done run_provenance_round
 }
 
 # ---- round 4: the header ceiling ---------------------------------------------------------------
@@ -291,14 +298,14 @@ run_ceiling_round() {
   say "M14 - a tool whose header names leave the host's ceiling is annotated 'always 501 on this host'"
   local keep
   keep=$(mktemp -d "${TMPDIR:-/tmp}/m14-ceiling.XXXXXX")
-  start_host "${HOSTENV[@]}" RESTACT_DATA_DIR="$keep" RESTACT_VERB_HTTP_REQUEST_HEADERS=x-tenant,accept || exit 1
+  start_host "${HOSTENV[@]}" RESTACT_DATA_DIR="$keep" RESTACT_VERB_HTTP_REQUEST_HEADERS=x-tenant,accept || { bad "start_host failed to start"; return 0; }
   dep hv:outside action "http=true&request_headers=x-tenant" "function handle(i){ return {status: 200}; }"
   [ "$RC" = 201 ] || bad "seed hv:outside (RC=$RC)"
   dep hv:inside action "http=true&request_headers=accept" "function handle(i){ return {status: 200}; }"
   [ "$RC" = 201 ] || bad "seed hv:inside (RC=$RC)"
   stop_host
   # Restarted without the wider ceiling: the stored verb that names x-tenant now answers 501.
-  start_host "${HOSTENV[@]}" RESTACT_DATA_DIR="$keep" || exit 1
+  start_host "${HOSTENV[@]}" RESTACT_DATA_DIR="$keep" || { bad "start_host failed to start"; return 0; }
   local advertised
   advertised=$(curl -fsS "$BASE/.well-known/restact" | jq -c '.service.httpVerbs.requestHeaders')
   printf '%s' "$advertised" | jq -e 'index("x-tenant") == null and index("accept") != null' >/dev/null 2>&1 \
@@ -318,6 +325,7 @@ run_ceiling_round() {
   mcp_stop
   stop_host
   rm -rf "$keep"
+  section_done run_ceiling_round
 }
 
 # ---- round 5: deploy_verb -----------------------------------------------------------------
@@ -327,7 +335,7 @@ meta_of() { curl -gs -H "authorization: Bearer $ALICE" "$BASE/v1/$1/meta" | jq -
 
 run_deploy_round() {
   say "M14 - deploy_verb: HTTP parameters, runs_as behind verb admin, host warnings, options redeploy"
-  start_host "${HOSTENV[@]}" RESTACT_JWT_SECRET="$SECRET" || exit 1
+  start_host "${HOSTENV[@]}" RESTACT_JWT_SECRET="$SECRET" || { bad "start_host failed to start"; return 0; }
   for o in hr adv; do
     RC=$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: application/json' -H "authorization: Bearer $ALICE" -d '{"a":"1"}' "$BASE/v1/$o")
     [ "$RC" = 201 ] || bad "seed object $o (RC=$RC)"
@@ -410,6 +418,7 @@ run_deploy_round() {
     && ok "...and in the text" || bad "the host's warning is not in the text: $(texts)"
   mcp_stop
   stop_host
+  section_done run_deploy_round
 }
 
 sc_is_created() { printf '%s' "$BODY" | jq -e '.result.structuredContent.created == true' >/dev/null 2>&1; }
@@ -518,6 +527,7 @@ run_webhook_round() {
   mcp_stop
   stop_host
   rm -rf "$sec"
+  section_done run_webhook_round
 }
 
 sc_created_with_reachable() {
@@ -531,4 +541,6 @@ run_ceiling_round
 run_deploy_round
 run_webhook_round
 
+MCP_SECTIONS="run_envelope_round run_error_round run_provenance_round run_ceiling_round run_deploy_round run_webhook_round"
+MCP_EXPECT_ROWS=50
 summary

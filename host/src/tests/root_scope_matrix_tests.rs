@@ -4,7 +4,7 @@
 //! configured only the operator (the `RESTACT_ADMIN_RESET` matcher list) may define,
 //! replace, roll back or declare data properties there; anyone else is `403`.
 //! The table below is the single source of truth for every observed answer,
-//! including which gate answers first in the coupled modes on a leading wildcard.
+//! including which gate answers first under `strict` on a leading wildcard.
 //!
 //! Needs the JS runner (skips loudly without it, panics under `RESTACT_REQUIRE_JS=1`).
 
@@ -36,9 +36,8 @@ fn have_runner() -> bool {
     false
 }
 
-const BINDINGS: [(ObjectBinding, &str); 3] = [
+const BINDINGS: [(ObjectBinding, &str); 2] = [
     (ObjectBinding::Implicit, "implicit"),
-    (ObjectBinding::AutoCreate, "auto-create"),
     (ObjectBinding::Strict, "strict"),
 ];
 
@@ -207,7 +206,6 @@ async fn seeded(store: Arc<dyn crate::store::Store>, binding: ObjectBinding, aut
 /// A server with an operator: everyone else, the operator's path-scoped sub-token and the
 /// operator's delegated request included, is refused `403` on every route in every mode; the
 /// refusal comes before the Objects draft's `409`, so a non-operator learns nothing of the binding.
-#[tokio::test(flavor = "multi_thread")]
 async fn root_scope_is_operator_only_in_every_binding_mode() {
     if !have_runner() {
         return;
@@ -249,28 +247,25 @@ async fn root_scope_is_operator_only_in_every_binding_mode() {
 /// gate's `403 forbidden`, not the binding gate's `409 object-binding`, and nothing is
 /// registered. The operator on the same routes gets the `409`, which shows the binding gate
 /// is live there and the `403` is the gate answering first.
-#[tokio::test(flavor = "multi_thread")]
-async fn root_scope_refusal_comes_before_the_coupled_modes_wildcard_conflict() {
+async fn root_scope_refusal_comes_before_the_strict_wildcard_conflict() {
     if !have_runner() {
         return;
     }
-    for (binding, bname) in [(ObjectBinding::AutoCreate, "auto-create"), (ObjectBinding::Strict, "strict")] {
-        let (_, store, _g) = fresh_stores().remove(0);
-        let st = build(store, binding, Auth::On(Some(&["sub:ops"])));
-        for (_, enc) in &ROUTES[1..] {
-            let carol = run(&st, Op::Define, enc, Some(&token("carol"))).await;
-            assert_eq!(carol, (403, "forbidden".to_string()), "{bname} {enc}: non-operator define");
-            let ops = run(&st, Op::Define, enc, Some(&token("ops"))).await;
-            assert_eq!(ops, (409, "object-binding".to_string()), "{bname} {enc}: operator define reaches the binding gate");
-        }
-        let leaked: Vec<String> = st.store.deployments().expect("deployments").into_iter().map(|d| d.route).filter(|r| r.ends_with(":d")).collect();
-        assert!(leaked.is_empty(), "{bname}: a refused or conflicting define registered {leaked:?}");
+    let binding = ObjectBinding::Strict;
+    let (_, store, _g) = fresh_stores().remove(0);
+    let st = build(store, binding, Auth::On(Some(&["sub:ops"])));
+    for (_, enc) in &ROUTES[1..] {
+        let carol = run(&st, Op::Define, enc, Some(&token("carol"))).await;
+        assert_eq!(carol, (403, "forbidden".to_string()), "{enc}: non-operator define");
+        let ops = run(&st, Op::Define, enc, Some(&token("ops"))).await;
+        assert_eq!(ops, (409, "object-binding".to_string()), "{enc}: operator define reaches the binding gate");
     }
+    let leaked: Vec<String> = st.store.deployments().expect("deployments").into_iter().map(|d| d.route).filter(|r| r.ends_with(":d")).collect();
+    assert!(leaked.is_empty(), "a refused or conflicting define registered {leaked:?}");
 }
 
 /// With no operator configured nobody may: the would-be operator's subject is refused like
 /// any other, and the anonymous caller is `401`.
-#[tokio::test(flavor = "multi_thread")]
 async fn root_scope_with_no_operator_configured_refuses_everyone() {
     if !have_runner() {
         return;
@@ -306,7 +301,6 @@ async fn root_scope_with_no_operator_configured_refuses_everyone() {
 /// A host with no authentication is unchanged: the one anonymous caller defines, replaces and
 /// declares at the unbound root, and under `implicit` at a leading wildcard; a leading
 /// wildcard under a coupled mode is the Objects draft's `409` as ever.
-#[tokio::test(flavor = "multi_thread")]
 async fn root_scope_without_authentication_is_unchanged() {
     if !have_runner() {
         return;
@@ -332,7 +326,6 @@ async fn root_scope_without_authentication_is_unchanged() {
 
 /// An operator list that names the anonymous subject confers nothing: `anonymous` is `401`
 /// and an ordinary caller `403`.
-#[tokio::test(flavor = "multi_thread")]
 async fn root_scope_operator_list_naming_anonymous_confers_nothing() {
     if !have_runner() {
         return;
@@ -348,7 +341,6 @@ async fn root_scope_operator_list_naming_anonymous_confers_nothing() {
 
 /// Only an operator named by subject is an operator at root scope: never through a role,
 /// group, scope or claim matcher. The `sub:` control shows each red is the matcher kind.
-#[tokio::test(flavor = "multi_thread")]
 async fn root_scope_operator_is_never_conferred_by_a_role_group_scope_or_claim_matcher() {
     if !have_runner() {
         return;
@@ -384,7 +376,6 @@ async fn root_scope_operator_is_never_conferred_by_a_role_group_scope_or_claim_m
 
 /// `public` and `owner` name no operator. Whether the boot refuses them or the gate does, an
 /// ordinary authenticated caller must not define, replace or declare at root scope.
-#[tokio::test(flavor = "multi_thread")]
 async fn root_scope_operator_is_never_conferred_by_the_public_or_owner_matcher() {
     if !have_runner() {
         return;
@@ -446,7 +437,6 @@ fn seed_with_policy(st: &Arc<AppState>, route: &str, owner: &str, src: &str, pol
 /// Passing the root-scope gate is not enough to replace a root verb another principal owns:
 /// the operator also needs the verb's own `write` action, which an owner-only policy withholds.
 /// The operator's DELETE is the one cleanup that skips it.
-#[tokio::test(flavor = "multi_thread")]
 async fn root_scope_operator_still_needs_write_on_a_verb_another_principal_owns() {
     if !have_runner() {
         return;
@@ -471,7 +461,6 @@ async fn root_scope_operator_still_needs_write_on_a_verb_another_principal_owns(
 
 /// Control for the cell above: an operator whom the verb's policy grants `write` replaces a root
 /// verb another principal owns, so the `403` there is the policy and the root-scope gate cleared.
-#[tokio::test(flavor = "multi_thread")]
 async fn root_scope_operator_who_holds_write_replaces_a_root_verb_another_principal_owns() {
     if !have_runner() {
         return;
@@ -502,7 +491,6 @@ async fn root_scope_operator_who_holds_write_replaces_a_root_verb_another_princi
 /// The root-scope refusal of a rollback does not depend on what the history holds: a stale
 /// expected-echo (the source digest names no recorded entry) is `403`, not the `409` a caller
 /// who cleared the gate gets.
-#[tokio::test(flavor = "multi_thread")]
 async fn root_scope_rollback_refusal_ignores_a_stale_expected_echo() {
     if !have_runner() {
         return;
@@ -522,7 +510,6 @@ async fn root_scope_rollback_refusal_ignores_a_stale_expected_echo() {
 
 /// The operator removes a root verb another principal deployed, in every mode and on every
 /// route, skipping the verb's own write check: the only cleanup of a planted root verb.
-#[tokio::test(flavor = "multi_thread")]
 async fn root_scope_operator_can_delete_a_root_verb_another_principal_owns() {
     if !have_runner() {
         return;
@@ -547,7 +534,6 @@ async fn root_scope_operator_can_delete_a_root_verb_another_principal_owns() {
 /// A root `PUT :verb/props` is refused for a non-operator whether or not a verb is defined at
 /// the route: the refusal depends on the route and the credential, never on stored state. The
 /// operator, who clears the gate, gets the host's own `404` for the absent verb.
-#[tokio::test(flavor = "multi_thread")]
 async fn root_scope_props_refusal_does_not_depend_on_a_verb_being_defined() {
     if !have_runner() {
         return;
@@ -572,7 +558,6 @@ async fn root_scope_props_refusal_does_not_depend_on_a_verb_being_defined() {
 /// The upload's root-scope refusal comes before any check that reads the stored verb: a
 /// non-operator granted `write` on a root verb who also sends `exec=` is `403 forbidden`, not
 /// the replacement's `400 invalid-input`.
-#[tokio::test(flavor = "multi_thread")]
 async fn root_scope_upload_refusal_comes_before_the_replacement_checks() {
     if !have_runner() {
         return;
@@ -600,7 +585,6 @@ async fn root_scope_upload_refusal_comes_before_the_replacement_checks() {
 /// The operator's DELETE bypass is the operator's alone: a holder of a role, group, scope, claim
 /// or `public` entry of the list, the operator's path-scoped sub-token and the operator's
 /// delegated request cannot use it, and the verb is still registered afterwards.
-#[tokio::test(flavor = "multi_thread")]
 async fn root_scope_operator_delete_is_refused_for_everyone_else() {
     if !have_runner() {
         return;
@@ -635,4 +619,30 @@ async fn root_scope_operator_delete_is_refused_for_everyone_else() {
         }
     }
     assert!(fails.is_empty(), "{} cells wrong:\n{}", fails.len(), fails.join("\n"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn root_scope_operator_auth_and_matcher_refusal_cases() {
+    crate::tests::test_support::run_async_cases!(
+        root_scope_is_operator_only_in_every_binding_mode,
+        root_scope_refusal_comes_before_the_strict_wildcard_conflict,
+        root_scope_with_no_operator_configured_refuses_everyone,
+        root_scope_without_authentication_is_unchanged,
+        root_scope_operator_list_naming_anonymous_confers_nothing,
+        root_scope_operator_is_never_conferred_by_a_role_group_scope_or_claim_matcher,
+        root_scope_operator_is_never_conferred_by_the_public_or_owner_matcher,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn root_scope_operator_write_replace_rollback_delete_and_props_cases() {
+    crate::tests::test_support::run_async_cases!(
+        root_scope_operator_still_needs_write_on_a_verb_another_principal_owns,
+        root_scope_operator_who_holds_write_replaces_a_root_verb_another_principal_owns,
+        root_scope_rollback_refusal_ignores_a_stale_expected_echo,
+        root_scope_operator_can_delete_a_root_verb_another_principal_owns,
+        root_scope_props_refusal_does_not_depend_on_a_verb_being_defined,
+        root_scope_upload_refusal_comes_before_the_replacement_checks,
+        root_scope_operator_delete_is_refused_for_everyone_else,
+    );
 }

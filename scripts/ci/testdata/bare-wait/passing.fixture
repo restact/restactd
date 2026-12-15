@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# wait
+# a bare wait in a comment is prose
+echo "wait for it"
+echo 'wait'
+wait_x=1; wait_x=$((wait_x + 1))
+waiting=1
+./wait.sh
+my-wait arg
+sleep 1 & pid=$!
+wait "$pid"
+wait "$pid" 2>/dev/null
+rc=0; wait "$pid" || rc=$?
+sleep 1 & wait $!
+sleep 1 &
+wait "${pids[@]}"
+wait $pids
+wait -n "$a" "$b"
+sleep 5 &
+true && wait "$pid"
+if true; then wait "$pid"; fi
+f() {
+  wait "$1"
+}
+x="$(sleep 1 & p=$!; wait "$p")"
+x="$(
+  sleep 1 &
+  p=$!
+  echo hi
+  wait "$p"
+)"
+y="$(cd /tmp && ls 2>&1 >/dev/null)"
+z="$(cmd &>/dev/null; cmd >&2; cmd 2>&1 || true)"
+cat <<EOF
+wait
+sleep 9 &
+EOF
+cat <<-'EOF'
+	wait
+	EOF
+cat <<"EOF" | cat
+wait
+EOF
+x=$(( 1 << n )); (( y = x << 2 )); echo "$(( x << 1 ))"
+wait -n -p id "$pid"
+command wait "$pid"
+command -v wait

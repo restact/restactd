@@ -17,7 +17,7 @@ for n in sorted(want):
     p = pk.get(n)
     if not p: bad(n + ": not a workspace member"); continue
     errs = []
-    if p.get("repository") != "https://github.com/stackumi/restactd": errs.append("repository must be https://github.com/stackumi/restactd (inherited from [workspace.package]), got %r" % p.get("repository"))
+    if p.get("repository") != "https://github.com/restact/restactd": errs.append("repository must be https://github.com/restact/restactd (inherited from [workspace.package]), got %r" % p.get("repository"))
     if not p.get("description"): errs.append("description missing")
     if not p.get("license"): errs.append("license missing")
     kw = p.get("keywords") or []

@@ -51,7 +51,7 @@ fn run_runner_in_mode(wasi: WasiCtx, script: &str, mode: u8) -> Option<std::resu
     state.pool = Arc::new(AtomicU64::new(fuel));
     let payload = frame::frame(mode, script.as_bytes(), b"");
     let deadline = (30_000 / ctx.tick_ms).max(1);
-    let (r, store) = instantiate_and_call(&ctx.engine, &pre, state, deadline, ctx.tick_ms, fuel, payload);
+    let (r, store, _) = instantiate_and_call(&ctx.engine, &pre, state, deadline, ctx.tick_ms, fuel, payload);
     let left = store.get_fuel().unwrap_or(0);
     assert!(left > fuel / 2, "the script must cost a small part of the fuel, so only the runner can trip: {left} left");
     Some(r)
@@ -78,6 +78,24 @@ fn the_built_runner_honours_the_wasi_environment_cap() {
         }
         other => panic!("RESTACT_JS_MAX_TICKS=20 must trip the runner's own cpu-budget, got {other:?}"),
     }
+}
+
+/// A JS verb runs under the smallest random cap boot accepts (256 bytes, getentropy's chunk): the runner's
+/// per-runtime and per-context draws must fit it on both backends, which build their context here.
+#[test]
+fn a_js_verb_runs_at_the_smallest_accepted_random_cap() {
+    let at_floor = crate::wasi_limits::WasiLimits { random_bytes: 256, ..limits() };
+    let Some(r) = run_runner(clocks::verb_wasi_ctx(&at_floor), "function invoke(i){ return String(Math.random() < 1); }") else { return };
+    assert_eq!(r.expect("a JS call must run at a random cap of 256"), b"true");
+}
+
+/// Two instances under the production context draw different first Math.random values: the seed is fresh per call.
+#[test]
+fn production_instances_draw_different_math_random_values() {
+    let src = "function invoke(i){ return String(Math.random()); }";
+    let Some(a) = run_runner(clocks::verb_wasi_ctx(&limits()), src) else { return };
+    let b = run_runner(clocks::verb_wasi_ctx(&limits()), src).expect("second run");
+    assert_ne!(a.expect("first call"), b.expect("second call"), "two production instances must not share a Math.random seed");
 }
 
 /// A malformed value fails the frame closed under the real wasm runner, never falling back.

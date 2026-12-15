@@ -29,10 +29,10 @@ License: MIT
  1 file changed, 17 insertions(+), 5 deletions(-)
 
 diff --git a/quickjs.c b/quickjs.c
-index 1912f93..7a69c3a 100644
+index 2c448f9..70a050a 100644
 --- a/quickjs.c
 +++ b/quickjs.c
-@@ -1873,9 +1873,21 @@ static void js_arena_free(JSRuntime *rt, void *ptr)
+@@ -1899,9 +1899,21 @@ static void js_arena_free(JSRuntime *rt, void *ptr)
                       &rt->arena_state.free_arena_list[block_size_idx]);
          ar->n_used_blocks--;
          if (unlikely(ar->n_used_blocks == 0)) {
@@ -57,7 +57,7 @@ index 1912f93..7a69c3a 100644
          }
      }
  }
-@@ -1966,8 +1978,8 @@ static void *js_arena_calloc(JSRuntime *rt, size_t count, size_t size)
+@@ -1992,8 +2004,8 @@ static void *js_arena_calloc(JSRuntime *rt, size_t count, size_t size)
      return arena_calloc_large(rt, n);
  }
  
@@ -69,5 +69,4 @@ index 1912f93..7a69c3a 100644
  {
      JSArenaState *s = &rt->arena_state;
 -- 
-2.56.0
-
+2.56.1

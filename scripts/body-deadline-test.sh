@@ -69,8 +69,8 @@ h = f"{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nAccept: {accept}\r\nCon
 if mode == "trickle":
     h += "Content-Type: text/plain\r\nContent-Length: 1000000\r\n"
 s.sendall((h + "\r\n").encode())
-t0 = time.time(); seen = b""
-while time.time() - t0 < max_wait:
+t0 = time.monotonic(); seen = b""
+while time.monotonic() - t0 < max_wait:
     r, _, _ = select.select([s], [], [], 0.25)
     if r:
         try:
@@ -78,20 +78,20 @@ while time.time() - t0 < max_wait:
         except OSError:
             d = b""
         if d == b"":
-            print(f"CUT {time.time()-t0:.1f} EOF {seen[:40]!r}"); sys.exit(0)
+            print(f"CUT {time.monotonic()-t0:.1f} EOF {seen[:40]!r}"); sys.exit(0)
         seen += d
         if mode == "trickle" or b"\r\n\r\n" not in seen:
             # a response while the body is still incomplete is the server giving up on us
             if mode == "trickle":
                 closing = int(b"connection: close" in seen.lower().split(b"\r\n\r\n")[0])
-                print(f"CUT {time.time()-t0:.1f} {seen.split(chr(13).encode())[0][:60]!r} close={closing}"); sys.exit(0)
+                print(f"CUT {time.monotonic()-t0:.1f} {seen.split(chr(13).encode())[0][:60]!r} close={closing}"); sys.exit(0)
         continue
     if mode == "trickle":
         try:
             s.sendall(b"x")
         except OSError:
-            print(f"CUT {time.time()-t0:.1f} EPIPE"); sys.exit(0)
-print(f"OPEN {time.time()-t0:.1f} {seen[:80]!r}")
+            print(f"CUT {time.monotonic()-t0:.1f} EPIPE"); sys.exit(0)
+print(f"OPEN {time.monotonic()-t0:.1f} {seen[:80]!r}")
 PY
 PERMITS="$(mktemp "${TMPDIR:-/tmp}/permits.XXXXXX.py")"
 trap '[ "$FAIL" -gt 0 ] && { echo "--- host log (tail) ---"; grep -niE "fail|error|panic" "$LOG" | tail -40; tail -20 "$LOG"; }; rm -f "$PROBE" "$PERMITS" "$LOG"; cleanup' EXIT

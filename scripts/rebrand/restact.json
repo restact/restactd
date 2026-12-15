@@ -31,7 +31,7 @@
     "specpaths": {
       "rules": [
         {"from": "(?<![/!])(?:\\.\\./)*spec/(draft-byrd-restact-protocol-00\\.md|concepts\\.md|presentation-verbs\\.md|registries/|README\\.md)",
-         "to": "https://github.com/stackumi/restact/blob/main/\\1"}
+         "to": "https://github.com/restact/restact/blob/main/\\1"}
       ],
       "exclude": ["spec/*", "docs/design/*"],
       "near_miss": "spec/(draft|concepts|presentation|registries|spike)"

@@ -215,7 +215,6 @@ fn is_failed(a: &Value) -> bool {
 
 // ------------------------------------------------------------------------------------------ K_b on the wire
 
-#[test]
 fn the_request_hands_the_worker_the_boot_key_and_never_the_cache_key() {
     let r = Rig::new(1);
     r.scenario(vec![]);
@@ -236,7 +235,6 @@ fn the_request_hands_the_worker_the_boot_key_and_never_the_cache_key() {
     assert_eq!(r.boot_key(), first, "K_b is drawn once per boot");
 }
 
-#[test]
 fn the_request_carries_the_artifact_answer_cap() {
     let r = Rig::new(1);
     r.scenario(vec![]);
@@ -249,7 +247,6 @@ fn the_request_carries_the_artifact_answer_cap() {
     assert_eq!(cap, want, "the cap is max entry + entry overhead + answer head");
 }
 
-#[test]
 fn without_a_compile_cache_a_worker_is_handed_no_boot_key() {
     let r = Rig::build(1, false, None);
     r.scenario(vec![]);
@@ -261,7 +258,6 @@ fn without_a_compile_cache_a_worker_is_handed_no_boot_key() {
 
 // ------------------------------------------------------------------------------------------ hit and miss
 
-#[test]
 fn an_artifact_ask_is_answered_with_boot_key_bytes_the_worker_can_open() {
     let r = Rig::new(2);
     let bytes = wat_unique(300);
@@ -285,7 +281,6 @@ fn an_artifact_ask_is_answered_with_boot_key_bytes_the_worker_can_open() {
 
 // ------------------------------------------------------------------------------------------ protocol faults
 
-#[test]
 fn a_malformed_query_is_a_protocol_fault_decided_before_any_compile() {
     let r = Rig::new(1);
     let bytes = wat_unique(301);
@@ -324,7 +319,6 @@ fn a_malformed_query_is_a_protocol_fault_decided_before_any_compile() {
     assert!(!r.entry_path(&sha).exists(), "and none stored an entry");
 }
 
-#[test]
 fn a_fingerprint_mismatch_fails_internal_and_logs_both_prints() {
     use tracing_subscriber::layer::SubscriberExt as _;
     let r = Rig::new(1);
@@ -349,7 +343,6 @@ fn a_fingerprint_mismatch_fails_internal_and_logs_both_prints() {
 
 // ------------------------------------------------------------------------------------------ outcomes
 
-#[test]
 fn a_missing_blob_answers_missing_not_failed_and_compiles_nothing() {
     let r = Rig::new(1);
     let sha = crate::store::sha256_hex(&wat_unique(303));
@@ -364,7 +357,6 @@ fn a_missing_blob_answers_missing_not_failed_and_compiles_nothing() {
 
 /// One cell per compile outcome that produces no component: ok:true, outcome failed, the class, the parent's own
 /// detail (naming no principal) and `retry_after`, no entry, no tail.
-#[test]
 fn a_failed_compile_answers_with_the_in_process_status() {
     // (stub child mode, class name, detail check, retry_after check)
     type Cell = (&'static str, &'static str, fn(&str) -> bool, fn(u64) -> bool);
@@ -397,7 +389,6 @@ fn a_failed_compile_answers_with_the_in_process_status() {
     }
 }
 
-#[test]
 fn a_compile_past_the_request_deadline_answers_failed_deadline() {
     let r = Rig::new(1);
     // The child waits for a go file that never comes, so only the request deadline ends the compile.
@@ -415,7 +406,6 @@ fn a_compile_past_the_request_deadline_answers_failed_deadline() {
     assert!(t.elapsed() < Duration::from_secs(30), "cut at the request deadline, not the worker's: {:?}", t.elapsed());
 }
 
-#[test]
 fn a_charge_refusal_is_remembered_so_a_second_ask_spawns_no_child() {
     // A ceiling under any component's charge: the child compiles, the parent refuses the compiled form.
     let r = Rig::build(1, true, Some(1));
@@ -485,20 +475,17 @@ fn second_ask_queues_as(claims: Value, subject: &str) -> Vec<String> {
     queued
 }
 
-#[test]
 fn a_second_ask_in_one_exchange_is_a_reload() {
     // The worker claims a first load; the parent derived the class from the exchange, so it queues in the ring.
     let queued = second_ask_queues_as(json!({"class": "first", "reload": false}), "alice");
     assert_eq!(queued, vec!["alice".to_string()]);
 }
 
-#[test]
 fn a_reload_takes_the_requests_principals_ring_turn_whatever_the_query_names() {
     let queued = second_ask_queues_as(json!({"principal": "mallory", "subject": "mallory", "ring_key": "mallory", "key": "mallory"}), "alice");
     assert_eq!(queued, vec!["alice".to_string()], "the ring key is `pre_cache::ring_key(load_key_of(principal))`, never a member of the query");
 }
 
-#[test]
 fn a_first_ask_cannot_claim_the_reload_class() {
     // One ask, entry absent, slot held: a first load waits for the slot outside the ring even if it claims a reload.
     let r = Rig::new(1);
@@ -530,7 +517,6 @@ fn a_first_ask_cannot_claim_the_reload_class() {
 
 // ------------------------------------------------------------------------------------------ the count
 
-#[test]
 fn the_257th_artifact_query_fails_internal_and_reaps_the_worker() {
     let r = Rig::new(1);
     // A fault each: cheap to answer, and every one is charged to the per-kind count.
@@ -551,7 +537,6 @@ fn the_257th_artifact_query_fails_internal_and_reaps_the_worker() {
 
 // ------------------------------------------------------------------------------------------ the memo
 
-#[test]
 fn a_pinned_runner_is_served_from_the_memo_after_its_file_is_gone() {
     let r = Rig::new(1);
     let bytes = wat_unique(350);
@@ -574,7 +559,6 @@ fn a_pinned_runner_is_served_from_the_memo_after_its_file_is_gone() {
     assert_eq!(r.spawned(), 1, "only the first ask compiled: the memo served the last with the file gone");
 }
 
-#[test]
 fn a_hung_compile_without_a_request_deadline_ends_at_the_exchange_deadline() {
     let mut r = Rig::new(1);
     r.pe.set_worker_timeout_ms(3_000);
@@ -612,7 +596,6 @@ fn padded_to(base: &[u8], total: usize) -> Vec<u8> {
 
 /// The parent's miss-path blob read is bounded by the cap a component upload is held to (`MAX_MODULE_BYTES`,
 /// lib.rs, enforced at deploy in management.rs): a larger blob is refused from its size, before it is read.
-#[test]
 fn an_oversized_blob_is_refused_before_it_is_read() {
     let cap = crate::MAX_MODULE_BYTES;
     let r = Rig::new(1);
@@ -639,7 +622,6 @@ fn an_oversized_blob_is_refused_before_it_is_read() {
     assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
 }
 
-#[test]
 fn a_blob_exactly_at_the_cap_is_still_compiled_and_served() {
     let cap = crate::MAX_MODULE_BYTES;
     let r = Rig::new(1);
@@ -655,7 +637,6 @@ fn a_blob_exactly_at_the_cap_is_still_compiled_and_served() {
 
 /// A store whose blob read fails answers `missing` (the worker maps it like the in-process `Trap` for an unreadable
 /// blob), compiles nothing, and the operator sees one warn.
-#[test]
 fn a_blob_read_error_answers_missing_and_logs_one_warn() {
     use tracing_subscriber::layer::SubscriberExt as _;
     let r = Rig::faulty();
@@ -681,4 +662,47 @@ fn a_blob_read_error_answers_missing_and_logs_one_warn() {
         .collect();
     assert_eq!(warns.len(), 1, "one warn names the unreadable blob: {:?}", layer.events());
     assert!(!warns[0].fields.values().any(|v| v.contains("alice")), "and names no principal: {warns:?}");
+}
+
+#[test]
+fn process_artifact_boot_key_cap_and_query_protocol_cases() {
+    crate::tests::test_support::run_cases!(
+        the_request_hands_the_worker_the_boot_key_and_never_the_cache_key,
+        the_request_carries_the_artifact_answer_cap,
+        without_a_compile_cache_a_worker_is_handed_no_boot_key,
+        an_artifact_ask_is_answered_with_boot_key_bytes_the_worker_can_open,
+        a_malformed_query_is_a_protocol_fault_decided_before_any_compile,
+        a_fingerprint_mismatch_fails_internal_and_logs_both_prints,
+    );
+}
+
+#[test]
+fn process_artifact_missing_compile_deadline_and_charge_cases() {
+    crate::tests::test_support::run_cases!(
+        a_missing_blob_answers_missing_not_failed_and_compiles_nothing,
+        a_failed_compile_answers_with_the_in_process_status,
+        a_compile_past_the_request_deadline_answers_failed_deadline,
+        a_charge_refusal_is_remembered_so_a_second_ask_spawns_no_child,
+    );
+}
+
+#[test]
+fn process_artifact_reload_ring_and_query_limit_cases() {
+    crate::tests::test_support::run_cases!(
+        a_second_ask_in_one_exchange_is_a_reload,
+        a_reload_takes_the_requests_principals_ring_turn_whatever_the_query_names,
+        a_first_ask_cannot_claim_the_reload_class,
+        the_257th_artifact_query_fails_internal_and_reaps_the_worker,
+        a_pinned_runner_is_served_from_the_memo_after_its_file_is_gone,
+    );
+}
+
+#[test]
+fn process_artifact_exchange_deadline_and_blob_bounds_cases() {
+    crate::tests::test_support::run_cases!(
+        a_hung_compile_without_a_request_deadline_ends_at_the_exchange_deadline,
+        an_oversized_blob_is_refused_before_it_is_read,
+        a_blob_exactly_at_the_cap_is_still_compiled_and_served,
+        a_blob_read_error_answers_missing_and_logs_one_warn,
+    );
 }

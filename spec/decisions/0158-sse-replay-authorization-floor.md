@@ -14,7 +14,7 @@ Amended by [ADR-0161](0161-http-shaped-verbs-in-the-reference-host.md): its floo
 No gap carries `missed`: not a live lag gap, the PostgreSQL trim gap or the open-time replay gap, on any backend, for the same reason. Accepted 2026-11-18 by Chris Byrd; see ADR-0169 "A lag gap carries no count". Wherever this ADR describes a counted replay gap, read it as count-less.
 
 Accepted 2026-11-10 by Chris Byrd, with Q1 (`prop:` matchers move the floor, D11) and Q2 (tombstones, D4) decided as recommended. On 2026-11-10 he also accepted two amendments: a mark of another epoch withholds every event retained from before the boot, up to `boot_seq` (D2), and the per-path sweep rule (D4). On 2026-11-11 he accepted a third: the isolation republish dates a run by a sequence value reserved at its dispatch on both backends, and a run's own `pending` commit holds back its events like any other change during the run (D7, D10). On 2026-11-18 he accepted a fourth, with verb subscriptions in the same change and the gate's added store reads and the two residual behaviours recorded below: every delivery gate holds an event to the floor, not only one drained from the shared log, and reads the floor itself after its read check, so an event published before a change and judged after it is withheld on every store and both backends (D7, D8, D10). From the design for restactd#1278. He approved the behaviour on 2026-11-10
-(stackumi/restact#78: an authorization floor at every server-visible change, a gap without `missed`,
+(restact/restact#78: an authorization floor at every server-visible change, a gap without `missed`,
 and replay decided at open). Amends:
 
 - ADR-0143: replay also stops at an authorization change, and the gap rule changes;
@@ -25,7 +25,7 @@ and replay decided at open). Amends:
   to the same floor;
 - ADR-0175: an open stream's per-event gate also reads the floor of an event its read check admits.
 
-The draft text is stackumi/restact#112, which needs a maintainer's approval like any change to the
+The draft text is restact/restact#112, which needs a maintainer's approval like any change to the
 standard. It composes with ADR-0156, the deletion floor of restactd#1020, which is in flight. **No
 feature token and no `wit/`, x-restact schema or discovery change.**
 
@@ -310,7 +310,7 @@ is also no off-switch, since this is an authorization fix. `RESTACT_DISABLE_EVEN
 eventing off.
 
 A host without the floor replays across authorization changes, as before. The conformance check is
-gated on `event-subscriptions` and `object-policy`. Until stackumi/restact#112 merges, it maps to the
+gated on `event-subscriptions` and `object-policy`. Until restact/restact#112 merges, it maps to the
 reference host's own behaviour (`Doc::Restactd`).
 
 ### D10. Parity
@@ -492,5 +492,5 @@ committed write that changes such a property is an authorization change under D1
 
 ## References
 
-restactd#1278, #1020, #1259, #983; stackumi/restact#78, #112; ADR-0039, ADR-0050, ADR-0062, ADR-0083,
+restactd#1278, #1020, #1259, #983; restact/restact#78, #112; ADR-0039, ADR-0050, ADR-0062, ADR-0083,
 ADR-0096, ADR-0109, ADR-0110, ADR-0111, ADR-0120, ADR-0131, ADR-0143, ADR-0148, ADR-0156, ADR-0169, ADR-0175.

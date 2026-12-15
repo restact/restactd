@@ -15,7 +15,7 @@ This guide covers the first path. The demo embedder route `POST /demo/egress` ex
 
 - A restactd binary built from source (see [Install](../start/install.md)).
 - `curl`, `openssl` and `python3`.
-- A shell variable `SECRET` holding the signing secret for test tokens. Authentication is required, because a connector is owned by the person who created it. [Add authentication](authentication.md) explains the token you mint here.
+- A signing secret for test tokens in a shell variable: run `SECRET=$(openssl rand -base64 48); echo "$SECRET"` in the terminal that starts the host, and run `SECRET='<the value it printed>'` in the terminal you use for the later steps. Authentication is required, because a connector is owned by the person who created it. [Add authentication](authentication.md) explains the token you mint here.
 
 ## 1. Start a local origin
 
@@ -108,8 +108,7 @@ The third case matters in production as well as in tests. Private and loopback a
 For this guide the origin is on loopback, so the acknowledgement is set:
 
 ```sh
-export SECRET=replace-with-at-least-32-random-bytes
-RESTACT_JWT_SECRET=$SECRET \
+RESTACT_JWT_SECRET="$SECRET" \
 RESTACT_DATA_DIR=./data \
 RESTACT_DEMO_NATIVE=1 \
 RESTACT_SECRETS_URL=file:$PWD/secrets/secrets.json \
@@ -135,7 +134,7 @@ Discovery now lists `mediated-egress` and `secrets-management` under `service.fe
 Mint a token for `alice` (see [Add authentication](authentication.md#mint-a-test-token)) and write the credential to the secrets mount. The secret lists the connectors allowed to use it, and the connector lists the secrets it uses; a secret travels only where both agree. A second write binds the secret to the connector:
 
 ```sh
-export RESTACT_JWT_SECRET=replace-with-at-least-32-random-bytes     # the value the host was started with
+export RESTACT_JWT_SECRET="$SECRET"     # the value the host was started with
 TOKEN=$(cargo run -q -p restactd -- token mint --sub alice)
 curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{"value":"sk-live-EXAMPLE-0123456789abcdef"}' \
@@ -158,6 +157,8 @@ curl -H "Authorization: Bearer $TOKEN" http://localhost:8080/v1/ws/1/secrets/key
 
 No request returns the value. Another user asking for the same path gets `404`.
 
+A reference is born owner-only. A creating write at the mount, with or without `value`, may carry its own `$policy` only if `read`, `write` and `delete` each admit just `owner`; an omitted or empty `read` list falls back to the public default, so it counts as broader; an `inherit` mark is not judged. A broader policy is `400` `invalid-input` and nothing is created. A create with no `$policy` gets the owner-only one, and the owner can widen it afterwards with an ordinary `$policy` write.
+
 ## 5. Create a connector
 
 A connector is an object under the connector prefix that names a destination, the secrets it may use, how to place them in the request, and which paths may be called. Save this as `connector.json`:
@@ -175,7 +176,7 @@ curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json
   -d @connector.json http://localhost:8080/v1/ws/1/connectors/api
 ```
 
-The `${secret:…}` placeholder in `splice` is the only place the host substitutes a value. The connector must carry its own `$policy` that limits `write` and `delete` to the owner. A create under the prefix without one is refused, because holding `read` on a connector lets someone use its owner's credential:
+The `${secret:…}` placeholder in `splice` is the only place the host substitutes a value. `splice.headers` may not name `restact-hop-limit`, `restact-budget` or `restact-deadline`, which the protocol reserves, and the host sends none of them. The connector must carry its own `$policy` that limits `write` and `delete` to the owner. A create under the prefix without one is refused, because holding `read` on a connector lets someone use its owner's credential:
 
 ```json
 {"detail":"\"ws/1/connectors/bad\" is created under the declared connector prefix … so it must be born governed …","restact_code":"connector-birth-ungoverned","status":422,…}

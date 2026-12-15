@@ -41,8 +41,8 @@ test('embargo: any spec/decisions/ path is a leak', () => {
 });
 
 test('embargo: cross-repository references and ADR spellings', () => {
-  for (const t of ['restact-specs#13', 'restact-specs#130', 'stackumi#6870', 'stackumi#687', 'github.com/stackumi/restact-specs/issues/13', 'restact-specs/pull/13',
-    'github.com/stackumi/restactd/issues/687', 'stackumi/pull/687', 'ADR 0120', 'adr-121', 'ADR0121']) {
+  for (const t of ['restact-specs#13', 'restact-specs#130', 'stackumi#6870', 'stackumi#687', 'github.com/restact/restact/issues/13', 'restact-specs/pull/13',
+    'github.com/restact/restactd/issues/687', 'stackumi/pull/687', 'ADR 0120', 'adr-121', 'ADR0121']) {
     assert.ok(hits(t).length > 0, t);
   }
   for (const t of ['the known gaps', 'a known gap']) assert.deepEqual(hits(t), [], t);

@@ -4,7 +4,7 @@
 //! comparing `expected` with a stored value. Spec: the objects draft, "Object Data Access".
 //!
 //! The decision lives in `ExecCtx::object_set_at_if`, which every verb tier (Wasm, JavaScript,
-//! Python) reaches through the same import; `scripts/object-parity-test.sh` and
+//! Python) reaches through the same import; `scripts/cas-test.sh` and
 //! `scripts/py-parity-test.sh` drive the three tiers end to end on both executor backends.
 //! Each negative case has a positive control: a principal who may read keeps the old behaviour.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -40,6 +40,9 @@ fn declare(exec: &WasmtimeExecutor, route: &str, name: &str, final_: bool, read:
 
 fn declare_with(exec: &WasmtimeExecutor, route: &str, name: &str, final_: bool, inherit: bool, read: Subject, write: Subject) {
     let dv = DeployedVerb {
+        declared: Default::default(),
+        owner_authored: false,
+        code_writer: crate::registry::CodeWriter::NotOwner,
         sha256: "deadbeef".into(),
         kind: VerbKind::Function,
         limits: Limits::default(),

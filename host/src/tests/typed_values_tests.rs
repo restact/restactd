@@ -32,7 +32,6 @@ fn f(bits: u64) -> Value {
 
 // ---- 1. canonicalizer: RFC 8785 ------------------------------------------------------------
 
-#[test]
 fn jcs_appendix_b_number_vectors() {
     // (IEEE-754 bits, RFC 8785 Appendix B text; every text checked against ECMAScript's own output)
     let cases: [(u64, &str); 17] = [
@@ -59,7 +58,6 @@ fn jcs_appendix_b_number_vectors() {
     }
 }
 
-#[test]
 fn jcs_number_formatting_table() {
     // (value, canonical text)
     let cases: Vec<(Value, &str)> = vec![
@@ -84,7 +82,6 @@ fn jcs_number_formatting_table() {
     }
 }
 
-#[test]
 #[allow(clippy::excessive_precision)]
 fn jcs_rfc_section_3_2_2_example() {
     let v = json!({
@@ -99,7 +96,6 @@ fn jcs_rfc_section_3_2_2_example() {
     );
 }
 
-#[test]
 fn jcs_sorts_keys_by_utf16_code_units() {
     // RFC 8785 section 3.2.3: U+10000 (surrogates D800 DC00) sorts BEFORE U+E000..U+FFFF, the
     // reverse of code-point order. Also CR < "1" < U+0080 < U+00F6 < U+20AC < U+FB33.
@@ -117,13 +113,11 @@ fn jcs_sorts_keys_by_utf16_code_units() {
     assert_eq!(cj(&Value::Object(m)), "{\"\u{10000}\":\"a\",\"\u{e000}\":\"b\"}");
 }
 
-#[test]
 fn jcs_nested_sort_and_no_whitespace() {
     let v: Value = serde_json::from_str(r#" { "b" : [ 3 , { "z":1, "a" : [ ] } ] , "a" : { "y" : null , "x" : true } } "#).unwrap();
     assert_eq!(cj(&v), r#"{"a":{"x":true,"y":null},"b":[3,{"a":[],"z":1}]}"#);
 }
 
-#[test]
 fn jcs_string_escaping() {
     let cases = [
         ("\u{8}\u{c}\n\r\t", r#""\b\f\n\r\t""#),
@@ -136,7 +130,6 @@ fn jcs_string_escaping() {
     }
 }
 
-#[test]
 fn normalize_folds_integral_doubles_and_negative_zero() {
     let n = normalize_value(json!(3.0)).unwrap();
     assert_eq!(n.as_i64(), Some(3), "3.0 is stored as the integer 3: {n:?}");
@@ -148,7 +141,6 @@ fn normalize_folds_integral_doubles_and_negative_zero() {
     assert_eq!(normalize_value(json!("s")).unwrap(), json!("s"));
 }
 
-#[test]
 fn normalize_integer_boundary_is_2_pow_53_minus_1() {
     let max = 9_007_199_254_740_991_i64;
     for ok in [json!(max), json!(-max), json!([max, -max]), json!({"k": max})] {
@@ -168,7 +160,6 @@ fn normalize_integer_boundary_is_2_pow_53_minus_1() {
     }
 }
 
-#[test]
 fn normalize_refuses_top_level_null_only() {
     assert!(normalize_value(Value::Null).is_err(), "json(\"null\") is refused");
     assert!(normalize_value(json!([null])).is_ok());
@@ -183,7 +174,6 @@ fn typed(m: &BTreeMap<String, String>) -> Attrs {
 
 /// ADR-0148 (restactd#252): the tag is now keyed and path-bound, so this pin is on the CANONICAL
 /// BYTES the tag's basis is hashed over: for an all-string map they are serde_json's bytes.
-#[test]
 fn canonical_bytes_of_all_string_maps_are_unchanged() {
     let s = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
         pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
@@ -210,7 +200,6 @@ fn canonical_bytes_of_all_string_maps_are_unchanged() {
 
 /// ADR-0148: asserted on the canonical bytes the tag's basis is hashed over (the tag itself is
 /// keyed, so a test cannot recompute it).
-#[test]
 fn canonical_bytes_distinguish_a_typed_value_from_its_string_and_follow_jcs_key_order() {
     let a: Attrs = BTreeMap::from([("n".to_string(), json!(3))]);
     let b: Attrs = BTreeMap::from([("n".to_string(), json!("3"))]);
@@ -353,26 +342,15 @@ fn each_local_store(f: impl Fn(&dyn Store, &str)) {
 }
 
 #[test]
-fn typed_attrs_round_trip_on_mem_and_fs() {
+fn local_stores_typed_round_trip_filter_order_and_reopen() {
     each_local_store(check_round_trip);
-}
-
-#[test]
-fn fs_typed_attrs_survive_a_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let m: Attrs = BTreeMap::from([("n".to_string(), json!(7)), ("o".to_string(), json!({"a": [null]})), ("s".to_string(), json!("x"))]);
     FsStore::open(dir.path()).unwrap().put_attrs("r/1", &m).unwrap();
     assert_eq!(FsStore::open(dir.path()).unwrap().get_attrs("r/1").unwrap(), m);
-}
-
-#[test]
-fn typed_filter_on_mem_and_fs() {
     each_local_store(|s, p| check_filter(s, &format!("{p}f/")));
-}
-
-#[test]
-fn typed_order_and_paging_on_mem_and_fs() {
     each_local_store(|s, p| check_order(s, &format!("{p}o/")));
+    fs_store_reopens_with_a_depth_64_default_and_object_value();
 }
 
 #[cfg(feature = "postgres")]
@@ -402,17 +380,9 @@ mod pg {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn pg_typed_attrs_round_trip() {
+    async fn pg_typed_attrs_filter_order_and_paging() {
         with_pg("pg_typed_attrs_round_trip", check_round_trip);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn pg_typed_filter() {
         with_pg("pg_typed_filter", |s, p| check_filter(s, &format!("{p}f/")));
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn pg_typed_order_and_paging() {
         with_pg("pg_typed_order_and_paging", |s, p| check_order(s, &format!("{p}o/")));
     }
 }
@@ -420,7 +390,7 @@ mod pg {
 // ---- 6. page-token compatibility -----------------------------------------------------------
 
 fn id() -> QueryIdentity<'static> {
-    QueryIdentity { prefix: "p/", order_by: Some("m"), descending: false, predicate: None, subject: Some("alice") }
+    QueryIdentity { prefix: "p/", order_by: Some("m"), descending: false, predicate: None, subject: Some("alice"), placed: None }
 }
 
 fn lp(out: &mut Vec<u8>, b: &[u8]) {
@@ -455,7 +425,6 @@ fn mint_v1(key: &[u8; 32], order_value: &str, path: &str) -> String {
     URL_SAFE_NO_PAD.encode(raw)
 }
 
-#[test]
 fn a_v1_page_token_still_resumes_with_a_string_order_value() {
     let key = PageTokenKey::from_bytes(&[5; 32]);
     let tok = mint_v1(&[5; 32], "some-string", "p/9");
@@ -466,7 +435,6 @@ fn a_v1_page_token_still_resumes_with_a_string_order_value() {
     assert!(key.open(TokenPlane::Listing, &id(), &URL_SAFE_NO_PAD.encode(raw)).is_err());
 }
 
-#[test]
 fn a_new_page_token_is_version_2_and_round_trips_a_canonical_order_value() {
     let key = PageTokenKey::from_bytes(&[5; 32]);
     for (identity, ov) in [(id(), "10"), (id(), "{\"a\":1}"), (QueryIdentity { order_by: None, ..id() }, "p/1")] {
@@ -476,7 +444,6 @@ fn a_new_page_token_is_version_2_and_round_trips_a_canonical_order_value() {
     }
 }
 
-#[test]
 fn page_tokens_round_trip_ranks_2_to_5_and_refuse_0_and_6() {
     let key = PageTokenKey::from_bytes(&[5; 32]);
     for rank in 2..=5u8 {
@@ -490,7 +457,6 @@ fn page_tokens_round_trip_ranks_2_to_5_and_refuse_0_and_6() {
     }
 }
 
-#[test]
 fn canonical_json_is_total_over_out_of_range_integers() {
     assert_eq!(cj(&json!(u64::MAX)), "18446744073709551615");
     assert_eq!(cj(&json!(i64::MIN)), "-9223372036854775808");
@@ -500,7 +466,6 @@ fn canonical_json_is_total_over_out_of_range_integers() {
 
 // ---- 7. D6: readers fail closed on a non-string `$` member ---------------------------------
 
-#[test]
 fn object_policy_from_attrs_denies_on_a_non_string_policy() {
     let garbage = [json!(7), json!(true), json!({"read": ["public"]}), json!(["public"]), json!(null)];
     for g in garbage {
@@ -518,7 +483,6 @@ fn object_policy_from_attrs_denies_on_a_non_string_policy() {
 
 // ---- 8. #816: the WIT boundary and typed defaults -------------------------------------------
 
-#[test]
 fn property_value_boundary_follows_d1() {
     use crate::wasm_exec::rest_act::plugin::object::PropertyValue::{Json, Text};
     use crate::wasm_exec::{value_in, value_out};
@@ -537,7 +501,6 @@ fn property_value_boundary_follows_d1() {
     }
 }
 
-#[test]
 fn a_non_string_default_is_admitted_and_normalized() {
     let ps = crate::management::parse_props_body(br#"{"dataProperties":[{"name":"c","default":0},{"name":"d","default":5.0},{"name":"e","default":{"a":[1]}}]}"#).unwrap();
     assert_eq!(ps.iter().map(|p| p.default.clone().unwrap()).collect::<Vec<_>>(), [json!(0), json!(5), json!({"a": [1]})]);
@@ -554,7 +517,6 @@ fn nest(arr: bool, depth: usize) -> Value {
     if arr { json!([v]) } else { json!({ "k": v }) }
 }
 
-#[test]
 fn normalize_value_bounds_depth_at_64() {
     for arr in [true, false] {
         assert!(normalize_value(nest(arr, 64)).is_ok(), "depth 64 admitted (array={arr})");
@@ -563,7 +525,6 @@ fn normalize_value_bounds_depth_at_64() {
     }
 }
 
-#[test]
 fn fs_store_reopens_with_a_depth_64_default_and_object_value() {
     let dir = tempfile::tempdir().unwrap();
     let deep = normalize_value(nest(true, 64)).unwrap();
@@ -585,7 +546,6 @@ fn fs_store_reopens_with_a_depth_64_default_and_object_value() {
     s.put_deployment(&rec).expect("a later deploy still works");
 }
 
-#[test]
 fn value_in_parses_json_strictly() {
     use crate::wasm_exec::rest_act::plugin::object::PropertyValue as P;
     match crate::wasm_exec::value_in(P::Json(r#"{"a":1,"a":2}"#.into())) {
@@ -593,4 +553,54 @@ fn value_in_parses_json_strictly() {
         other => panic!("expected invalid-input, got {other:?}"),
     }
     assert!(crate::wasm_exec::value_in(P::Json(serde_json::to_string(&nest(true, 65)).unwrap())).is_err(), "depth 65");
+}
+
+#[test]
+fn jcs_canonicalization_vectors_key_order_and_escaping() {
+    crate::tests::test_support::run_cases!(
+        jcs_appendix_b_number_vectors,
+        jcs_number_formatting_table,
+        jcs_rfc_section_3_2_2_example,
+        jcs_sorts_keys_by_utf16_code_units,
+        jcs_nested_sort_and_no_whitespace,
+        jcs_string_escaping,
+        canonical_json_is_total_over_out_of_range_integers,
+    );
+}
+
+#[test]
+fn normalize_value_rules_and_depth_bound() {
+    crate::tests::test_support::run_cases!(
+        normalize_folds_integral_doubles_and_negative_zero,
+        normalize_integer_boundary_is_2_pow_53_minus_1,
+        normalize_refuses_top_level_null_only,
+        normalize_value_bounds_depth_at_64,
+    );
+}
+
+#[test]
+fn canonical_bytes_etag_compatibility() {
+    crate::tests::test_support::run_cases!(
+        canonical_bytes_of_all_string_maps_are_unchanged,
+        canonical_bytes_distinguish_a_typed_value_from_its_string_and_follow_jcs_key_order,
+    );
+}
+
+#[test]
+fn page_token_v1_v2_and_ranks() {
+    crate::tests::test_support::run_cases!(
+        a_v1_page_token_still_resumes_with_a_string_order_value,
+        a_new_page_token_is_version_2_and_round_trips_a_canonical_order_value,
+        page_tokens_round_trip_ranks_2_to_5_and_refuse_0_and_6,
+    );
+}
+
+#[test]
+fn policy_fail_closed_and_wit_property_value_boundary() {
+    crate::tests::test_support::run_cases!(
+        object_policy_from_attrs_denies_on_a_non_string_policy,
+        property_value_boundary_follows_d1,
+        a_non_string_default_is_admitted_and_normalized,
+        value_in_parses_json_strictly,
+    );
 }

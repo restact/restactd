@@ -35,16 +35,12 @@ pub enum Action {
 /// - `Implicit` (default): verbs and object data are independent planes — deploy
 ///   neither requires nor creates the object (today's behavior, the FaaS-style
 ///   model the protocol has always allowed).
-/// - `AutoCreate`: the object is the primary entity that owns its verbs; deploying
-///   a verb on a not-yet-existing object *materializes* an empty, caller-owned
-///   object record.
-/// - `Strict`: same coupling, but deploying a verb on a missing object is *refused*.
-///
-/// In both coupled modes deleting the object cascades to the verbs bound to it.
+/// - `Strict`: the object is the primary entity that owns its verbs; deploying a
+///   verb on a missing object is *refused*, and deleting the object cascades to the
+///   verbs bound to it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ObjectBinding {
     Implicit,
-    AutoCreate,
     Strict,
 }
 
@@ -55,7 +51,6 @@ impl ObjectBinding {
     #[cfg(test)]
     pub fn from_env_str(s: Option<&str>) -> Self {
         match s.map(str::trim) {
-            Some("auto-create") => ObjectBinding::AutoCreate,
             Some("strict") => ObjectBinding::Strict,
             _ => ObjectBinding::Implicit,
         }
@@ -64,14 +59,13 @@ impl ObjectBinding {
     pub fn as_str(self) -> &'static str {
         match self {
             ObjectBinding::Implicit => "implicit",
-            ObjectBinding::AutoCreate => "auto-create",
             ObjectBinding::Strict => "strict",
         }
     }
-    /// Coupled modes treat the object as the entity that owns its verbs: the
+    /// The coupled mode treats the object as the entity that owns its verbs: the
     /// deploy-time gate applies and object DELETE cascades to bound verbs.
     pub fn is_coupled(self) -> bool {
-        matches!(self, ObjectBinding::AutoCreate | ObjectBinding::Strict)
+        matches!(self, ObjectBinding::Strict)
     }
 }
 
@@ -103,9 +97,9 @@ pub fn auth_configured(jwt_secret: bool, oidc: bool, trusted_header: bool) -> bo
 /// Resolve `RESTACT_OBJECT_BINDING` (read once at boot, server process only) against
 /// whether authentication is configured (restact#282):
 /// unset/empty -> `strict` when authenticated, else `implicit`; an explicit
-/// `implicit` is honored (the caller warns when authenticated); `auto-create` and
-/// `strict` as given; an unrecognized value -> `strict` when authenticated (a typo is
-/// not an explicit choice), else `implicit`.
+/// `implicit` is honored (the caller warns when authenticated); `strict` as given
+/// ([`removed_binding_value`] refuses the removed `auto-create` first); an unrecognized value
+/// -> `strict` when authenticated (a typo is not an explicit choice), else `implicit`.
 pub fn resolve_object_binding(
     raw: Option<&str>,
     auth_configured: bool,
@@ -114,12 +108,22 @@ pub fn resolve_object_binding(
         None if auth_configured => (ObjectBinding::Strict, BindingReason::UnsetAuthenticated),
         None => (ObjectBinding::Implicit, BindingReason::UnsetAnonymous),
         Some("implicit") => (ObjectBinding::Implicit, BindingReason::Explicit),
-        Some("auto-create") => (ObjectBinding::AutoCreate, BindingReason::Explicit),
         Some("strict") => (ObjectBinding::Strict, BindingReason::Explicit),
         Some(_) if auth_configured => {
             (ObjectBinding::Strict, BindingReason::UnrecognizedAuthenticated)
         }
         Some(_) => (ObjectBinding::Implicit, BindingReason::UnrecognizedAnonymous),
+    }
+}
+
+/// The refusal for `RESTACT_OBJECT_BINDING=auto-create`, a removed mode: mapping it to a fallback
+/// would silently uncouple a host whose operator asked for coupling (ADR-0189).
+pub fn removed_binding_value(raw: Option<&str>) -> Option<&'static str> {
+    match raw.map(str::trim) {
+        Some("auto-create") => Some(
+            "RESTACT_OBJECT_BINDING=auto-create was removed; use strict (create the object, then deploy) or implicit",
+        ),
+        _ => None,
     }
 }
 
@@ -180,7 +184,7 @@ impl Policy {
     /// matcher — never stored, never parsed from a policy body.
     ///
     /// `readers` resolves the verb-only `readers:<path>` matcher (ADR-0108 D7)
-    /// against the live object store, fresh on every call (no cache).
+    /// against the live object store; a request-scoped resolver may answer a repeat from the same request.
     pub(crate) fn allows(&self, action: Action, p: &Principal, readers: &dyn ReadersResolver) -> bool {
         match action {
             Action::Manage => Subject::Owner.matches(p, &self.owner),
@@ -248,7 +252,7 @@ pub enum Subject {
 
 /// Answers "can THIS principal read the object at `path` right now?" for the
 /// verb-only `readers:<path>` matcher (ADR-0108 D7). Implementations must read
-/// the live store on every call (no cache) and fail closed: an absent object,
+/// the live store per request, or per call where no request is live, and fail closed: an absent object,
 /// a store error or a read the principal does not hold all answer `false`.
 /// The principal is passed exactly as being checked (sub-token confinement and
 /// registrant attenuation included), never widened.
@@ -556,6 +560,13 @@ impl PropAcl {
             other => other.matches_ctx(principal, "", None),
         })
     }
+    /// Whether the read ACL refuses `principal` on every object the property could sit on: no
+    /// matcher needs the row (`owner`, `prop:`, `readers:`) and none admits the caller. The
+    /// complement of both [`Self::statically_admits_read`] and a row-dependent answer.
+    pub fn statically_denies_read(&self, principal: &Principal) -> bool {
+        !self.read.iter().any(|s| matches!(s, Subject::Owner | Subject::Prop(_) | Subject::Readers(_)))
+            && !self.statically_admits_read(principal)
+    }
     /// Default: world-readable, owner-writable (mirrors the MOO verb default).
     pub fn default_acl() -> Self {
         Self { read: vec![Subject::Public], write: vec![Subject::Owner] }
@@ -618,6 +629,12 @@ impl PropertyDef {
     /// statically admits the caller. A column that fails this orders as absent.
     pub fn statically_admits_member_read(&self, principal: &Principal) -> bool {
         self.in_instance_representation() && self.acl.statically_admits_read(principal)
+    }
+    /// Whether no row could show this member to `principal`: `shared` scope, or a read ACL that
+    /// refuses the caller without consulting the row. Narrower than failing
+    /// [`Self::statically_admits_member_read`], which also holds for a row-dependent ACL.
+    pub fn statically_denies_member_read(&self, principal: &Principal) -> bool {
+        !self.in_instance_representation() || self.acl.statically_denies_read(principal)
     }
 }
 
@@ -836,44 +853,6 @@ pub(crate) fn read_gap(r: &[ReadAtom], e: &[ReadAtom], anonymous_only: bool) -> 
 
 #[cfg(test)]
 mod tests {
-    /// The one predicate behind both the ordering gate and the row filter's scope clause.
-    #[test]
-    fn statically_admits_member_read_truth_table() {
-        let def = |scope, read| PropertyDef {
-            name: "m".into(),
-            scope,
-            final_: false,
-            ty: None,
-            default: None,
-            inherit: false,
-            acl: PropAcl { read: vec![read], write: vec![Subject::Owner] },
-        };
-        let bob = principal(Some("bob"), &[], &[], &[]);
-        assert!(def(PropScope::Instance, Subject::Public).statically_admits_member_read(&bob));
-        assert!(!def(PropScope::Shared, Subject::Public).statically_admits_member_read(&bob), "shared is never instance-visible");
-        assert!(!def(PropScope::Instance, Subject::Owner).statically_admits_member_read(&bob), "owner needs the row");
-        assert!(!def(PropScope::Shared, Subject::Owner).statically_admits_member_read(&bob));
-        assert!(!def(PropScope::Instance, Subject::Never).statically_admits_member_read(&bob));
-        assert!(def(PropScope::Instance, Subject::Public).statically_admits_member_read(&anon()));
-    }
-
-    #[test]
-    fn readers_matches_nobody_without_a_resolver() {
-        let s = Subject::Readers("ws/a".to_string());
-        let alice = principal(Some("alice"), &[], &[], &[]);
-        assert!(!s.matches(&alice, "alice"), "even the owner: no resolver, no match");
-        assert!(!s.matches_ctx(&alice, "alice", None));
-        assert!(!s.matches(&anon(), "alice"));
-        assert!(!s.matches_verb(&alice, "alice", &NoReadersResolver));
-        let pol = Policy {
-            owner: "alice".into(),
-            read: vec![s.clone()],
-            execute: vec![s.clone()],
-            write: vec![s],
-        };
-        assert!(!pol.allows(Action::Execute, &alice, &NoReadersResolver));
-    }
-
     use super::*;
 
     fn principal(sub: Option<&str>, roles: &[&str], scopes: &[&str], claims: &[(&str, &str)]) -> Principal {
@@ -898,58 +877,133 @@ mod tests {
         Principal::anonymous()
     }
 
-    // ---- Subject::try_parse (strict management-path parse) ----------------
-
+    /// The one predicate behind both the ordering gate and the row filter's scope clause.
     #[test]
-    fn subject_try_parse_is_strict() {
+    fn statically_admits_member_read_truth_table() {
+        let def = |scope, read| PropertyDef {
+            name: "m".into(),
+            scope,
+            final_: false,
+            ty: None,
+            default: None,
+            inherit: false,
+            acl: PropAcl { read: vec![read], write: vec![Subject::Owner] },
+        };
+        let bob = principal(Some("bob"), &[], &[], &[]);
+        assert!(def(PropScope::Instance, Subject::Public).statically_admits_member_read(&bob));
+        assert!(!def(PropScope::Shared, Subject::Public).statically_admits_member_read(&bob), "shared is never instance-visible");
+        assert!(!def(PropScope::Instance, Subject::Owner).statically_admits_member_read(&bob), "owner needs the row");
+        assert!(!def(PropScope::Shared, Subject::Owner).statically_admits_member_read(&bob));
+        assert!(!def(PropScope::Instance, Subject::Never).statically_admits_member_read(&bob));
+        assert!(def(PropScope::Instance, Subject::Public).statically_admits_member_read(&anon()));
+        // A refusal that never needs the row; a row-dependent ACL is neither admitted nor denied here.
+        assert!(def(PropScope::Instance, Subject::Sub("alice".into())).statically_denies_member_read(&bob));
+        assert!(def(PropScope::Instance, Subject::Never).statically_denies_member_read(&bob));
+        assert!(def(PropScope::Shared, Subject::Public).statically_denies_member_read(&bob));
+        assert!(def(PropScope::Shared, Subject::Owner).statically_denies_member_read(&bob));
+        assert!(!def(PropScope::Instance, Subject::Owner).statically_denies_member_read(&bob));
+        assert!(!def(PropScope::Instance, Subject::Prop("p".into())).statically_denies_member_read(&bob));
+        assert!(!def(PropScope::Instance, Subject::Public).statically_denies_member_read(&bob));
+    }
+
+    // ---- Subject::try_parse (strict management-path parse) ----------------
+    /// `subject_parse_round_trip_and_fail_closed`: unknown prefixes fail closed
+    ///
+    /// `subject_matches_allow_and_deny_per_variant`: deny path
+    #[test]
+    fn subject_parsing_and_matching_matrix() {
         // Recognized matchers parse; unknown/malformed ones are rejected (None)
         // so the management path returns a 400 rather than storing a deny-all.
         for tok in ["public", "owner", "sub:a", "role:r", "group:g", "scope:s", "claim:k=v"] {
             assert!(Subject::try_parse(tok).is_some(), "{tok} should parse");
         }
-        assert_eq!(Subject::try_parse("private"), None);
-        assert_eq!(Subject::try_parse("claim:nodelim"), None);
-        assert_eq!(Subject::try_parse("never"), None);
-        assert_eq!(Subject::try_parse(""), None);
+        for bad in ["private", "claim:nodelim", "never", ""] {
+            assert_eq!(Subject::try_parse(bad), None, "try_parse({bad:?})");
+        }
+        for tok in
+            ["public", "owner", "sub:alice", "role:editor", "group:admins", "scope:write", "claim:dept=eng"]
+        {
+            assert_eq!(Subject::parse(tok).as_token(), tok, "round-trip {tok}");
+        }
+        // claim: without '=' fails closed
+        for bad in ["claim:dept", "team:admins", "garbage"] {
+            assert_eq!(Subject::parse(bad), Subject::Never, "fail-closed {bad}");
+        }
+
+        let owner = "alice";
+        let p = principal(Some("bob"), &["editor"], &["write"], &[("dept", "eng")]);
+        // public admits anyone; never admits no one
+        assert!(Subject::Public.matches(&p, owner));
+        assert!(!Subject::Never.matches(&p, owner));
+        // owner matcher compares against the resource owner
+        assert!(!Subject::Owner.matches(&p, owner));
+        assert!(Subject::Owner.matches(&principal(Some("alice"), &[], &[], &[]), owner));
+        // sub / role / scope / claim — allow path
+        assert!(Subject::Owner.matches(&anon(), "anonymous"));
+        assert!(!Subject::Owner.matches(&anon(), "alice"));
+
+        for (tok, expected) in [
+            ("sub:bob", true),
+            ("role:editor", true),
+            ("scope:write", true),
+            ("claim:dept=eng", true),
+            ("sub:carol", false),
+            ("role:admin", false),
+            ("scope:read", false),
+            ("claim:dept=sales", false),
+            ("group:platform", false),
+        ] {
+            assert_eq!(Subject::parse(tok).matches(&p, owner), expected, "matcher {tok}");
+        }
+        // group — matches against Principal.groups
+        let g = principal_with_groups(Some("dave"), &["platform", "oncall"]);
+        assert!(Subject::parse("group:platform").matches(&g, owner));
+        assert!(!Subject::parse("group:secops").matches(&g, owner));
     }
 
     // ---- Policy.allows (canonical matchers) -------------------------------
-
+    /// `policy_execute_matcher_list_is_or_and_empty_denies`: execute admits role:editor OR role:admin; write admits a group.
+    ///
+    /// owner without the role is NOT admitted (the policy chose role-based execute)
+    ///
+    /// write:group:platform admits a caller carrying the group
+    ///
+    /// an empty list admits no one (default-deny)
+    ///
+    /// `anonymous_owner_admits_anonymous_caller`: The open default: an "anonymous"-owned verb treats anonymous callers
+    /// as the owner (documented behavior).
+    ///
+    /// a NAMED caller is not the "anonymous" owner
     #[test]
-    fn policy_owner_action_is_owner_only() {
-        let pol = Policy::default_for("alice"); // write = [owner]
+    fn policy_allows_owner_execute_and_anonymous_owner() {
+        // Default policy: write=[owner], read/execute=public.
+        let pol = Policy::default_for("alice");
         assert!(pol.allows(Action::Write, &principal(Some("alice"), &[], &[], &[]), &NoReadersResolver));
         assert!(!pol.allows(Action::Write, &principal(Some("bob"), &[], &[], &[]), &NoReadersResolver));
         assert!(!pol.allows(Action::Write, &anon(), &NoReadersResolver));
         // read/execute are public
         assert!(pol.allows(Action::Read, &anon(), &NoReadersResolver));
         assert!(pol.allows(Action::Execute, &principal(Some("bob"), &[], &[], &[]), &NoReadersResolver));
-    }
 
-    #[test]
-    fn policy_execute_matcher_list_is_or_and_empty_denies() {
-        // execute admits role:editor OR role:admin; write admits a group.
-        let pol = Policy {
+        // Execute OR list, group write, and empty default-deny.
+        let role_pol = Policy {
             owner: "alice".to_string(),
             read: vec![Subject::Public],
             execute: vec![Subject::parse("role:editor"), Subject::parse("role:admin")],
             write: vec![Subject::parse("group:platform")],
         };
-        assert!(pol.allows(Action::Execute, &principal(Some("bob"), &["editor"], &[], &[]), &NoReadersResolver));
-        assert!(pol.allows(Action::Execute, &principal(Some("carol"), &["admin"], &[], &[]), &NoReadersResolver));
-        // owner without the role is NOT admitted (the policy chose role-based execute)
-        assert!(!pol.allows(Action::Execute, &principal(Some("alice"), &[], &[], &[]), &NoReadersResolver));
-        // write:group:platform admits a caller carrying the group
-        assert!(pol.allows(Action::Write, &principal_with_groups(Some("dave"), &["platform"]), &NoReadersResolver));
-        assert!(!pol.allows(Action::Write, &principal_with_groups(Some("dave"), &["other"]), &NoReadersResolver));
-        // an empty list admits no one (default-deny)
-        let denied = Policy {
-            owner: "alice".to_string(),
-            read: vec![],
-            execute: vec![],
-            write: vec![],
-        };
+        assert!(role_pol.allows(Action::Execute, &principal(Some("bob"), &["editor"], &[], &[]), &NoReadersResolver));
+        assert!(role_pol.allows(Action::Execute, &principal(Some("carol"), &["admin"], &[], &[]), &NoReadersResolver));
+        assert!(!role_pol.allows(Action::Execute, &principal(Some("alice"), &[], &[], &[]), &NoReadersResolver));
+        assert!(role_pol.allows(Action::Write, &principal_with_groups(Some("dave"), &["platform"]), &NoReadersResolver));
+        assert!(!role_pol.allows(Action::Write, &principal_with_groups(Some("dave"), &["other"]), &NoReadersResolver));
+        let denied = Policy { owner: "alice".to_string(), read: vec![], execute: vec![], write: vec![] };
         assert!(!denied.allows(Action::Read, &principal(Some("alice"), &[], &[], &[]), &NoReadersResolver));
+
+        // An "anonymous"-owned verb treats anonymous callers as the owner (the open default).
+        let anon_owned = Policy::default_for("anonymous");
+        assert!(anon_owned.allows(Action::Write, &anon(), &NoReadersResolver));
+        assert!(!anon_owned.allows(Action::Write, &principal(Some("alice"), &[], &[], &[]), &NoReadersResolver));
     }
 
     #[test]
@@ -973,90 +1027,26 @@ mod tests {
     }
 
     #[test]
-    fn anonymous_owner_admits_anonymous_caller() {
-        // The open default: an "anonymous"-owned verb treats anonymous callers
-        // as the owner (documented SEC-L4 behavior).
-        let pol = Policy::default_for("anonymous");
-        assert!(pol.allows(Action::Write, &anon(), &NoReadersResolver));
-        // a NAMED caller is not the "anonymous" owner
-        assert!(!pol.allows(Action::Write, &principal(Some("alice"), &[], &[], &[]), &NoReadersResolver));
-    }
-
-    // ---- Subject matchers (canonical, ADR-0007) ---------------------------
-
-    #[test]
-    fn subject_parse_round_trip_and_fail_closed() {
-        for tok in
-            ["public", "owner", "sub:alice", "role:editor", "group:admins", "scope:write", "claim:dept=eng"]
-        {
-            assert_eq!(Subject::parse(tok).as_token(), tok);
-        }
-        // claim: without '=' fails closed
-        assert_eq!(Subject::parse("claim:dept"), Subject::Never);
-        // unknown prefixes fail closed
-        assert_eq!(Subject::parse("team:admins"), Subject::Never);
-        assert_eq!(Subject::parse("garbage"), Subject::Never);
-    }
-
-    #[test]
-    fn subject_matches_allow_and_deny_per_variant() {
-        let owner = "alice";
-        let p = principal(Some("bob"), &["editor"], &["write"], &[("dept", "eng")]);
-        // public admits anyone; never admits no one
-        assert!(Subject::Public.matches(&p, owner));
-        assert!(!Subject::Never.matches(&p, owner));
-        // owner matcher compares against the resource owner
-        assert!(!Subject::Owner.matches(&p, owner));
-        assert!(Subject::Owner.matches(&principal(Some("alice"), &[], &[], &[]), owner));
-        // sub / role / scope / claim — allow path
-        assert!(Subject::parse("sub:bob").matches(&p, owner));
-        assert!(Subject::parse("role:editor").matches(&p, owner));
-        assert!(Subject::parse("scope:write").matches(&p, owner));
-        assert!(Subject::parse("claim:dept=eng").matches(&p, owner));
-        // deny path
-        assert!(!Subject::parse("sub:carol").matches(&p, owner));
-        assert!(!Subject::parse("role:admin").matches(&p, owner));
-        assert!(!Subject::parse("scope:read").matches(&p, owner));
-        assert!(!Subject::parse("claim:dept=sales").matches(&p, owner));
-        // group — matches against Principal.groups
-        let g = principal_with_groups(Some("dave"), &["platform", "oncall"]);
-        assert!(Subject::parse("group:platform").matches(&g, owner));
-        assert!(!Subject::parse("group:secops").matches(&g, owner));
-        assert!(!Subject::parse("group:platform").matches(&p, owner)); // p has no groups
-    }
-
-    #[test]
-    fn owner_matcher_treats_anonymous_owner() {
-        assert!(Subject::Owner.matches(&anon(), "anonymous"));
-        assert!(!Subject::Owner.matches(&anon(), "alice"));
-    }
-
-    // ---- prop: per-instance matcher (ADR-0042) -----------------------------
-
-    #[test]
-    fn prop_matcher_parses_and_round_trips() {
+    fn prop_matcher_parsing_context_and_acls() {
+        use std::collections::BTreeMap;
         assert_eq!(Subject::parse("prop:for"), Subject::Prop("for".to_string()));
         assert_eq!(Subject::parse("prop:for").as_token(), "prop:for");
         assert_eq!(Subject::parse("prop:owner-name_2"), Subject::Prop("owner-name_2".to_string()));
         assert!(Subject::try_parse("prop:for").is_some());
         // Reserved/system names and malformed arguments are unrepresentable.
-        assert_eq!(Subject::parse("prop:$owner"), Subject::Never);
-        assert_eq!(Subject::parse("prop:"), Subject::Never);
-        assert_eq!(Subject::parse("prop:1abc"), Subject::Never);
-        assert_eq!(Subject::parse("prop:a b"), Subject::Never);
+        for bad in ["prop:$owner", "prop:", "prop:1abc", "prop:a b"] {
+            assert_eq!(Subject::parse(bad), Subject::Never, "bad prop {bad}");
+        }
         assert_eq!(Subject::try_parse("prop:$owner"), None);
-    }
 
-    #[test]
-    fn prop_matcher_matches_only_with_instance_context() {
-        use std::collections::BTreeMap;
         let m = Subject::parse("prop:for");
         let bob = principal(Some("bob"), &[], &[], &[]);
+        let carol = principal(Some("carol"), &[], &[], &[]);
         let mut attrs = BTreeMap::new();
         attrs.insert("for".to_string(), serde_json::Value::from("bob".to_string()));
         // The named subject matches; others (and anonymous) do not.
         assert!(m.matches_ctx(&bob, "alice", Some(&attrs)));
-        assert!(!m.matches_ctx(&principal(Some("carol"), &[], &[], &[]), "alice", Some(&attrs)));
+        assert!(!m.matches_ctx(&carol, "alice", Some(&attrs)));
         assert!(!m.matches_ctx(&anon(), "alice", Some(&attrs)));
         // Missing attribute → no match (fail closed).
         assert!(!m.matches_ctx(&bob, "alice", Some(&BTreeMap::new())));
@@ -1066,15 +1056,7 @@ mod tests {
         let mut multi = BTreeMap::new();
         multi.insert("for".to_string(), serde_json::Value::from("bob,carol".to_string()));
         assert!(!m.matches_ctx(&bob, "alice", Some(&multi)));
-    }
 
-    #[test]
-    fn prop_matcher_in_prop_acl_and_object_policy() {
-        use std::collections::BTreeMap;
-        let mut attrs = BTreeMap::new();
-        attrs.insert("for".to_string(), serde_json::Value::from("bob".to_string()));
-        let bob = principal(Some("bob"), &[], &[], &[]);
-        let carol = principal(Some("carol"), &[], &[], &[]);
         let acl = PropAcl { read: vec![Subject::parse("prop:for")], write: vec![Subject::Owner] };
         assert!(acl.allows_read_ctx(&bob, "alice", Some(&attrs)));
         assert!(!acl.allows_read_ctx(&carol, "alice", Some(&attrs)));
@@ -1090,162 +1072,167 @@ mod tests {
         assert!(pol.allows_read_ctx(&principal(Some("alice"), &[], &[], &[]), "alice", Some(&attrs)));
     }
 
-    // ---- PropAcl ----------------------------------------------------------
-
+    /// `object_policy_default_reproduces_todays_behavior`: Default = public read, owner write, owner delete — so the object-level
+    /// gate is transparent until someone sets a restrictive $policy.
+    ///
+    /// read: anyone (incl. anonymous)
+    ///
+    /// write/delete: only the owner
+    ///
+    /// `object_policy_restrictive_read_and_role_write`: read:owner — owner sees it, others (incl. anon) do not
+    ///
+    /// write:role:editor — admits any caller carrying the role
+    ///
+    /// delete:public — anyone may delete
     #[test]
-    fn prop_acl_default_is_world_read_owner_write() {
-        let acl = PropAcl::default_acl();
-        assert!(acl.allows_read_ctx(&anon(), "alice", None));
-        assert!(acl.allows_write_ctx(&principal(Some("alice"), &[], &[], &[]), "alice", None));
-        assert!(!acl.allows_write_ctx(&principal(Some("bob"), &[], &[], &[]), "alice", None));
-    }
-
-    #[test]
-    fn prop_acl_empty_list_denies() {
-        let acl = PropAcl { read: vec![], write: vec![] };
-        assert!(!acl.allows_read_ctx(&principal(Some("alice"), &[], &[], &[]), "alice", None));
-        assert!(!acl.allows_write_ctx(&principal(Some("alice"), &[], &[], &[]), "alice", None));
-    }
-
-    // ---- ObjectBinding (ADR-0030) ----------------------------------------
-
-    #[test]
-    fn object_binding_parse_defaults_to_implicit_and_round_trips() {
-        // The three recognized tokens.
-        assert_eq!(ObjectBinding::from_env_str(Some("implicit")), ObjectBinding::Implicit);
-        assert_eq!(ObjectBinding::from_env_str(Some("auto-create")), ObjectBinding::AutoCreate);
-        assert_eq!(ObjectBinding::from_env_str(Some("strict")), ObjectBinding::Strict);
-        // Surrounding whitespace is tolerated.
-        assert_eq!(ObjectBinding::from_env_str(Some("  strict ")), ObjectBinding::Strict);
-        // Unset, empty, or unrecognized → the backward-compatible default.
-        assert_eq!(ObjectBinding::from_env_str(None), ObjectBinding::Implicit);
-        assert_eq!(ObjectBinding::from_env_str(Some("")), ObjectBinding::Implicit);
-        assert_eq!(ObjectBinding::from_env_str(Some("Strict")), ObjectBinding::Implicit);
-        assert_eq!(ObjectBinding::from_env_str(Some("garbage")), ObjectBinding::Implicit);
-        // Token round-trips for the discovery advert.
-        for m in [ObjectBinding::Implicit, ObjectBinding::AutoCreate, ObjectBinding::Strict] {
-            assert_eq!(ObjectBinding::from_env_str(Some(m.as_str())), m);
-        }
-        // Only the two coupled modes gate deploy / cascade DELETE.
-        assert!(!ObjectBinding::Implicit.is_coupled());
-        assert!(ObjectBinding::AutoCreate.is_coupled());
-        assert!(ObjectBinding::Strict.is_coupled());
-    }
-
-    // ---- ObjectPolicy (ADR-0031) -----------------------------------------
-
-    #[test]
-    fn object_policy_default_reproduces_todays_behavior() {
-        // Default = public read, owner write, owner delete — so the object-level
-        // gate is transparent until someone sets a restrictive $policy.
-        let pol = ObjectPolicy::default();
+    fn prop_acl_and_object_policy_rules() {
         let alice = principal(Some("alice"), &[], &[], &[]);
         let bob = principal(Some("bob"), &[], &[], &[]);
-        // read: anyone (incl. anonymous)
-        assert!(pol.allows_read_ctx(&anon(), "alice", None));
-        assert!(pol.allows_read_ctx(&bob, "alice", None));
-        // write/delete: only the owner
-        assert!(pol.allows_write_ctx(&alice, "alice", None));
-        assert!(!pol.allows_write_ctx(&bob, "alice", None));
-        assert!(pol.allows_delete_ctx(&alice, "alice", None));
-        assert!(!pol.allows_delete_ctx(&anon(), "alice", None));
-    }
 
-    #[test]
-    fn object_policy_restrictive_read_and_role_write() {
-        let pol = ObjectPolicy {
+        // PropAcl: default, empty deny, role-scoped write.
+        let default_acl = PropAcl::default_acl();
+        assert!(default_acl.allows_read_ctx(&anon(), "alice", None));
+        assert!(default_acl.allows_write_ctx(&alice, "alice", None));
+        assert!(!default_acl.allows_write_ctx(&bob, "alice", None));
+        let empty_acl = PropAcl { read: vec![], write: vec![] };
+        assert!(!empty_acl.allows_read_ctx(&alice, "alice", None));
+        assert!(!empty_acl.allows_write_ctx(&alice, "alice", None));
+        let role_acl = PropAcl { read: vec![Subject::Public], write: vec![Subject::parse("role:editor")] };
+        assert!(role_acl.allows_write_ctx(&principal(Some("bob"), &["editor"], &[], &[]), "alice", None));
+        assert!(!role_acl.allows_write_ctx(&principal(Some("bob"), &["viewer"], &[], &[]), "alice", None));
+
+        // ObjectPolicy: default & restrictive.
+        let def_pol = ObjectPolicy::default();
+        assert!(def_pol.allows_read_ctx(&anon(), "alice", None));
+        assert!(def_pol.allows_read_ctx(&bob, "alice", None));
+        assert!(def_pol.allows_write_ctx(&alice, "alice", None));
+        assert!(!def_pol.allows_write_ctx(&bob, "alice", None));
+        assert!(def_pol.allows_delete_ctx(&alice, "alice", None));
+        assert!(!def_pol.allows_delete_ctx(&anon(), "alice", None));
+
+        let res_pol = ObjectPolicy {
             read: vec![Subject::Owner],
             write: vec![Subject::parse("role:editor")],
             delete: vec![Subject::Public],
         };
-        let alice = principal(Some("alice"), &[], &[], &[]);
-        // read:owner — owner sees it, others (incl. anon) do not
-        assert!(pol.allows_read_ctx(&alice, "alice", None));
-        assert!(!pol.allows_read_ctx(&anon(), "alice", None));
-        // write:role:editor — admits any caller carrying the role
-        assert!(pol.allows_write_ctx(&principal(Some("bob"), &["editor"], &[], &[]), "alice", None));
-        assert!(!pol.allows_write_ctx(&principal(Some("bob"), &["viewer"], &[], &[]), "alice", None));
-        // delete:public — anyone may delete
-        assert!(pol.allows_delete_ctx(&anon(), "alice", None));
+        assert!(res_pol.allows_read_ctx(&alice, "alice", None));
+        assert!(!res_pol.allows_read_ctx(&anon(), "alice", None));
+        assert!(res_pol.allows_write_ctx(&principal(Some("bob"), &["editor"], &[], &[]), "alice", None));
+        assert!(!res_pol.allows_write_ctx(&principal(Some("bob"), &["viewer"], &[], &[]), "alice", None));
+        assert!(res_pol.allows_delete_ctx(&anon(), "alice", None));
     }
 
-    #[test]
-    fn prop_acl_role_scoped_write() {
-        let acl = PropAcl {
-            read: vec![Subject::Public],
-            write: vec![Subject::parse("role:editor")],
-        };
-        assert!(acl.allows_write_ctx(&principal(Some("bob"), &["editor"], &[], &[]), "alice", None));
-        assert!(!acl.allows_write_ctx(&principal(Some("bob"), &["viewer"], &[], &[]), "alice", None));
-    }
-
-    // ---- readers: verb-policy matcher (ADR-0108 D7) ----------------
-
-    /// D7 "never evaluated outside verb policy": the shared lenient parser stays
+    /// `readers_token_is_deny_all_in_the_shared_lenient_parser`: D7 "never evaluated outside verb policy": the shared lenient parser stays
     /// ignorant of `readers:`, so a token that reaches an object `$policy` or a
     /// property ACL out of band loads deny-all, never as an evaluable matcher.
-    /// Green today and must stay green: the guard against the shared parser
+    /// Must stay green: the guard against the shared parser
     /// learning `readers:` (recursion + widening on upgrade).
+    ///
+    /// `readers_token_in_admin_env_keeps_the_feature_off`: D7: `RESTACT_ADMIN_RESET=readers:x` must stay OFF with the warning, not
+    /// enable the admin gate with a context-free matcher.
+    ///
+    /// `an_empty_sub_id_in_an_admin_list_keeps_the_feature_off`: An empty `sub:` id names nobody, so the admin list refuses it as `RESTACT_ADMIN_REOWN`
+    /// does; a named subject and `sub:anonymous` (which is excluded later, at root scope) parse.
     #[test]
-    fn readers_token_is_deny_all_in_the_shared_lenient_parser() {
+    fn readers_and_admin_list_fail_closed_rules() {
+        let s = Subject::Readers("ws/a".to_string());
+        let alice = principal(Some("alice"), &[], &[], &[]);
+        assert!(!s.matches(&alice, "alice"), "even the owner: no resolver, no match");
+        assert!(!s.matches_ctx(&alice, "alice", None));
+        assert!(!s.matches(&anon(), "alice"));
+        assert!(!s.matches_verb(&alice, "alice", &NoReadersResolver));
+        let pol = Policy { owner: "alice".into(), read: vec![s.clone()], execute: vec![s.clone()], write: vec![s] };
+        assert!(!pol.allows(Action::Execute, &alice, &NoReadersResolver));
+
         assert_eq!(Subject::parse("readers:ws/a"), Subject::Never);
         assert_eq!(Subject::try_parse("readers:ws/a"), None);
         let subs = parse_subjects(&["readers:ws/a".to_string(), "owner".to_string()]);
         assert_eq!(subs[0], Subject::Never);
-        assert!(!subs[0].matches(&principal(Some("alice"), &[], &[], &[]), "alice"));
+        assert!(!subs[0].matches(&alice, "alice"));
         assert!(!subs[0].matches(&anon(), "alice"));
-    }
 
-    /// D7: `RESTACT_ADMIN_RESET=readers:x` must stay OFF with the warning, not
-    /// enable the admin gate with a context-free matcher. Green today; pins it.
-    #[test]
-    fn readers_token_in_admin_env_keeps_the_feature_off() {
-        // crate is edition 2021, so `set_var`/`remove_var` are safe.
+        // The value form, so no environment write; `parse_admin_matchers_reads_its_variable_and_fails_closed` covers the reader.
         const VAR: &str = "RESTACT_T9_READERS_ADMIN";
-        std::env::set_var(VAR, "readers:x");
-        assert!(parse_admin_matchers(VAR).is_none());
-        std::env::set_var(VAR, "sub:alice,readers:x");
-        assert!(parse_admin_matchers(VAR).is_none());
-        std::env::remove_var(VAR);
-    }
-
-    /// An empty `sub:` id names nobody, so the admin list refuses it as `RESTACT_ADMIN_REOWN`
-    /// does; a named subject and `sub:anonymous` (which is excluded later, at root scope) parse.
-    #[test]
-    fn an_empty_sub_id_in_an_admin_list_keeps_the_feature_off() {
+        assert!(parse_admin_value(VAR, "readers:x").is_none());
+        assert!(parse_admin_value(VAR, "sub:alice,readers:x").is_none());
         assert!(parse_admin_value("X", "sub:").is_none());
         assert!(parse_admin_value("X", "sub:ops,sub:").is_none());
         assert!(parse_admin_value("X", "sub:ops").is_some());
         assert!(parse_admin_value("X", "role:admin,sub:ops").is_some());
     }
 
+    /// `parse_admin_matchers` is what the boot path calls for each `RESTACT_ADMIN_*` variable: unset or empty
+    /// leaves the feature off, a context-free or malformed matcher keeps it off, a valid list turns it on.
+    /// The variable is written under the shared test env lock.
     #[test]
-    fn auth_predicate_is_any_of_the_three_inputs() {
+    fn parse_admin_matchers_reads_its_variable_and_fails_closed() {
+        let _g = crate::tests::test_support::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const VAR: &str = "RESTACT_T9_READERS_ADMIN";
+        std::env::remove_var(VAR);
+        assert!(parse_admin_matchers(VAR).is_none(), "unset");
+        std::env::set_var(VAR, "");
+        assert!(parse_admin_matchers(VAR).is_none(), "empty");
+        std::env::set_var(VAR, "readers:x");
+        assert!(parse_admin_matchers(VAR).is_none(), "a readers matcher has no context here");
+        std::env::set_var(VAR, "sub:alice,readers:x");
+        assert!(parse_admin_matchers(VAR).is_none(), "one bad token disables the whole list");
+        std::env::set_var(VAR, "sub:alice,role:ops");
+        assert_eq!(parse_admin_matchers(VAR).map(|v| v.len()), Some(2), "a valid list parses");
+        std::env::remove_var(VAR);
+    }
+
+    /// `object_binding_parse_defaults_to_implicit_and_round_trips`: The two recognized tokens.
+    ///
+    /// `auto-create` is not a mode: it parses as any other unrecognized value.
+    ///
+    /// Surrounding whitespace is tolerated.
+    ///
+    /// Unset, empty, or unrecognized → the backward-compatible default.
+    #[test]
+    fn object_binding_and_auth_configured_resolution() {
+        use BindingReason::*;
+        use ObjectBinding::*;
+        for (input, want) in [
+            (Some("implicit"), Implicit),
+            (Some("auto-create"), Implicit),
+            (Some("strict"), Strict),
+            (Some("  strict "), Strict),
+            (None, Implicit),
+            (Some(""), Implicit),
+            (Some("Strict"), Implicit),
+            (Some("garbage"), Implicit),
+        ] {
+            assert_eq!(ObjectBinding::from_env_str(input), want, "from_env_str({input:?})");
+        }
+        // Token round-trips for the discovery advert.
+        for m in [Implicit, Strict] {
+            assert_eq!(ObjectBinding::from_env_str(Some(m.as_str())), m);
+        }
+        // Only `strict` gates deploy / cascade DELETE.
+        assert!(!Implicit.is_coupled());
+        assert!(Strict.is_coupled());
+
         assert!(!auth_configured(false, false, false));
         assert!(auth_configured(true, false, false));
         assert!(auth_configured(false, true, false));
         assert!(auth_configured(false, false, true));
-    }
 
-    #[test]
-    fn object_binding_resolver_follows_the_adr0113_table() {
-        use BindingReason::*;
-        use ObjectBinding::*;
-        let r = resolve_object_binding;
-        assert_eq!(r(None, false), (Implicit, UnsetAnonymous));
-        assert_eq!(r(Some(""), false), (Implicit, UnsetAnonymous));
-        assert_eq!(r(Some("  "), false), (Implicit, UnsetAnonymous));
-        assert_eq!(r(None, true), (Strict, UnsetAuthenticated));
-        assert_eq!(r(Some(""), true), (Strict, UnsetAuthenticated));
-        assert_eq!(r(Some("implicit"), false), (Implicit, Explicit));
-        assert_eq!(r(Some(" implicit "), true), (Implicit, Explicit));
-        assert_eq!(r(Some("auto-create"), true), (AutoCreate, Explicit));
-        assert_eq!(r(Some("auto-create"), false), (AutoCreate, Explicit));
-        assert_eq!(r(Some("strict"), false), (Strict, Explicit));
-        assert_eq!(r(Some("strict"), true), (Strict, Explicit));
-        assert_eq!(r(Some("Implicit"), false), (Implicit, UnrecognizedAnonymous));
-        assert_eq!(r(Some("bogus"), true), (Strict, UnrecognizedAuthenticated));
-        assert_eq!(r(Some("IMPLICIT"), true), (Strict, UnrecognizedAuthenticated));
+        for (raw, auth, want) in [
+            (None, false, (Implicit, UnsetAnonymous)),
+            (Some(""), false, (Implicit, UnsetAnonymous)),
+            (Some("  "), false, (Implicit, UnsetAnonymous)),
+            (None, true, (Strict, UnsetAuthenticated)),
+            (Some(""), true, (Strict, UnsetAuthenticated)),
+            (Some("implicit"), false, (Implicit, Explicit)),
+            (Some(" implicit "), true, (Implicit, Explicit)),
+            (Some("strict"), false, (Strict, Explicit)),
+            (Some("strict"), true, (Strict, Explicit)),
+            (Some("Implicit"), false, (Implicit, UnrecognizedAnonymous)),
+            (Some("bogus"), true, (Strict, UnrecognizedAuthenticated)),
+            (Some("IMPLICIT"), true, (Strict, UnrecognizedAuthenticated)),
+        ] {
+            assert_eq!(resolve_object_binding(raw, auth), want, "resolve({raw:?}, {auth})");
+        }
     }
 }
 
@@ -1266,7 +1253,7 @@ mod read_gap_tests {
     }
 
     #[test]
-    fn normalization_maps_each_matcher_kind() {
+    fn read_atoms_normalization_matrix() {
         let all = [
             Subject::Public,
             Subject::Sub(s("a")),
@@ -1279,21 +1266,10 @@ mod read_gap_tests {
             atoms(&all, "alice"),
             vec![Everyone, Sub(s("a")), Role(s("r")), Group(s("g")), Scope(s("sc")), Claim(s("k"), s("v"))]
         );
-    }
-
-    #[test]
-    fn owner_is_anon_for_the_anonymous_owner_else_the_named_subject() {
         assert_eq!(atoms(&[Subject::Owner], "anonymous"), vec![Anon]);
         assert_eq!(atoms(&[Subject::Owner], "alice"), vec![Sub(s("alice"))]);
-    }
-
-    #[test]
-    fn never_and_readers_are_dropped() {
         assert!(atoms(&[Subject::Never, Subject::Readers(s("docs/1"))], "alice").is_empty());
-    }
 
-    #[test]
-    fn prop_resolves_a_string_attribute_and_drops_the_rest() {
         let p = [Subject::Prop(s("author"))];
         let a = attrs(&[("author", serde_json::json!("bob"))]);
         assert_eq!(read_atoms(&p, "alice", Some(&a)), vec![Sub(s("bob"))]);
@@ -1306,8 +1282,8 @@ mod read_gap_tests {
     }
 
     #[test]
-    fn authenticated_universe_each_uncovered_atom_is_a_gap() {
-        let cases: Vec<(ReadAtom, ReadAtom)> = vec![
+    fn read_gap_authenticated_universe_matrix() {
+        for (r, e) in [
             (Everyone, Sub(s("alice"))),
             (Sub(s("bob")), Sub(s("alice"))),
             (Role(s("staff")), Sub(s("alice"))),
@@ -1315,46 +1291,29 @@ mod read_gap_tests {
             (Scope(s("x")), Sub(s("x"))),
             (Claim(s("k"), s("v")), Claim(s("k"), s("w"))),
             (Anon, Sub(s("alice"))),
-        ];
-        for (r, e) in cases {
+        ] {
             assert!(read_gap(std::slice::from_ref(&r), std::slice::from_ref(&e), false), "{r:?} over {e:?} must warn");
         }
-    }
-
-    #[test]
-    fn authenticated_universe_covered_atoms_are_quiet() {
-        for a in [
-            Everyone,
-            Anon,
-            Sub(s("alice")),
-            Role(s("staff")),
-            Group(s("g")),
-            Scope(s("x")),
-            Claim(s("k"), s("v")),
-        ] {
+        for a in [Everyone, Anon, Sub(s("alice")), Role(s("staff")), Group(s("g")), Scope(s("x")), Claim(s("k"), s("v"))] {
             assert!(!read_gap(std::slice::from_ref(&a), std::slice::from_ref(&a), false), "{a:?} covers itself");
         }
-    }
-
-    #[test]
-    fn everyone_in_execute_covers_all_reads() {
         let r = [Everyone, Sub(s("bob")), Role(s("staff")), Anon];
         assert!(!read_gap(&r, &[Everyone], false));
         assert!(!read_gap(&r, &[Sub(s("alice")), Everyone], false));
-    }
 
-    #[test]
-    fn one_uncovered_atom_among_covered_ones_warns() {
-        let r = [Sub(s("alice")), Role(s("staff"))];
-        assert!(read_gap(&r, &[Sub(s("alice"))], false));
-        assert!(!read_gap(&r, &[Sub(s("alice")), Role(s("staff"))], false));
-    }
+        let r2 = [Sub(s("alice")), Role(s("staff"))];
+        assert!(read_gap(&r2, &[Sub(s("alice"))], false));
+        assert!(!read_gap(&r2, &[Sub(s("alice")), Role(s("staff"))], false));
 
-    #[test]
-    fn empty_sides() {
         assert!(!read_gap(&[], &[Sub(s("alice"))], false), "an unreadable object has nothing to leak");
         assert!(!read_gap(&[], &[], false));
         assert!(read_gap(&[Everyone], &[], false), "a never-executable accessor over a public read warns");
+
+        // Claim aliasing over-warns by design.
+        // E names claim:sub=alice while R names sub:alice: the same principal on a real IdP,
+        // but the comparison is attribute-independent, so it warns. Pinned so a change is seen.
+        assert!(read_gap(&[Sub(s("alice"))], &[Claim(s("sub"), s("alice"))], false));
+        assert!(read_gap(&[Scope(s("x"))], &[Claim(s("scope"), s("x"))], false));
     }
 
     #[test]
@@ -1369,14 +1328,6 @@ mod read_gap_tests {
         // An object read no anonymous caller can satisfy leaks nothing to the anonymous universe.
         assert!(!read_gap(&[Sub(s("bob"))], &[Role(s("x"))], true));
         assert!(!read_gap(&[Role(s("staff"))], &[Anon], true));
-    }
-
-    #[test]
-    fn claim_aliasing_over_warns_by_design() {
-        // E names claim:sub=alice while R names sub:alice: the same principal on a real IdP,
-        // but the comparison is attribute-independent, so it warns. Pinned so a change is seen.
-        assert!(read_gap(&[Sub(s("alice"))], &[Claim(s("sub"), s("alice"))], false));
-        assert!(read_gap(&[Scope(s("x"))], &[Claim(s("scope"), s("x"))], false));
     }
 }
 
@@ -1406,7 +1357,7 @@ mod pre_delete_read_tests {
     }
 
     #[test]
-    fn a_set_collapses_dedups_and_orders_its_atoms() {
+    fn set_normalization_and_admits() {
         let a = PreDeleteRead::from_atoms(vec![Sub(s("bob")), Role(s("r")), Sub(s("alice")), Sub(s("bob"))]);
         let b = PreDeleteRead::from_atoms(vec![Role(s("r")), Sub(s("alice")), Sub(s("bob"))]);
         assert_eq!(a, b, "order and duplicates do not matter");
@@ -1414,10 +1365,7 @@ mod pre_delete_read_tests {
         let all = PreDeleteRead::from_atoms(vec![Sub(s("bob")), Everyone, Role(s("r"))]);
         assert_eq!(all.atoms(), [Everyone], "any Everyone collapses the set");
         assert!(PreDeleteRead::deny_all().atoms().is_empty());
-    }
 
-    #[test]
-    fn admits_follows_each_atom_kind() {
         let alice = who(Some("alice"));
         let with = Principal {
             subject: Some("dana".into()),
@@ -1443,9 +1391,11 @@ mod pre_delete_read_tests {
         );
     }
 
-    /// Every atom kind survives the column encoding.
+    /// `encode_decode_round_trips_every_atom_kind`: Every atom kind survives the column encoding.
+    ///
+    /// `decode_is_strict`: The decoder is strict: anything it cannot place is `None`, which the gate withholds.
     #[test]
-    fn encode_decode_round_trips_every_atom_kind() {
+    fn encode_decode_round_trip_and_strictness() {
         for atom in every_kind() {
             let set = PreDeleteRead::from_atoms(vec![atom.clone()]);
             assert_eq!(PreDeleteRead::decode(set.encode()), Some(set), "{atom:?} must survive the column");
@@ -1453,11 +1403,7 @@ mod pre_delete_read_tests {
         let mixed = PreDeleteRead::from_atoms(every_kind().into_iter().filter(|a| *a != Everyone).collect());
         assert_eq!(PreDeleteRead::decode(mixed.encode()), Some(mixed.clone()), "a mixed set round-trips");
         assert_eq!(mixed.encode(), PreDeleteRead::from_atoms(mixed.atoms().iter().rev().cloned().collect()).encode(), "the encoding is canonical");
-    }
 
-    /// The decoder is strict: anything it cannot place is `None`, which the gate withholds.
-    #[test]
-    fn decode_is_strict() {
         let valid = PreDeleteRead::from_atoms(vec![Sub(s("alice"))]).encode().to_string();
         assert!(PreDeleteRead::decode(&valid).is_some(), "control: a valid encoding decodes");
         assert_eq!(

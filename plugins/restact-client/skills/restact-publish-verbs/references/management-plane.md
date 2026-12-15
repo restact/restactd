@@ -14,7 +14,7 @@ curl -is -X OPTIONS "$BASE/v1/docs:summarize/code"   # the Allow set for a prope
 |---|---|---|
 | Read | `GET …/code` (`Accept: text/javascript` etc. negotiates source vs wasm) | the stored source / component; `ETag` = its sha256 |
 | Replace | `PUT …/code` with `Content-Type` = the language (optional `If-Match`) | `204` + new `ETag`; wrong type → `415`, oversized → `413`, parse failure → `422`, stale `If-Match` → `412` |
-| Remove | `DELETE …/code` (optional `If-Match`†) | `204` — un-deploys; on a shadowed native verb this re-exposes the native default |
+| Remove | `DELETE …/code` (optional `If-Match`†) | `204` — un-deploys; on a shadowed native verb this re-exposes the native default. A native verb's own route takes no write (`403`), and a route that would override a native is `403` unless the host opted it in |
 
 Read-back before replace is the safe iteration loop: `GET` the current source,
 edit, `PUT` it back with `If-Match: <the ETag you read>` — and keep a local copy
@@ -80,7 +80,7 @@ plane and in-verb `obj.get`/`obj.set`.
 `POST /v1/modules` on a route you own **replaces** the verb — safe to re-run in
 seed scripts. With `verb-private-default` the re-run keeps the policy you set
 (`exec` overrides `execute` only); add `If-None-Match: *` (feature
-`verb-conditional-requests`) when a re-run must never overwrite an existing verb. To tear down: `DELETE …/code`. In coupled object-binding modes,
+`verb-conditional-requests`) when a re-run must never overwrite an existing verb. To tear down: `DELETE …/code`. Under `strict` object binding,
 deleting the *object* (`DELETE /v1/<obj>`) cascades to every verb anchored at it.
 
 **Lifecycle hooks.** `PUT …/code`, `POST …/rollback` and a `POST /v1/modules` redeploy on a

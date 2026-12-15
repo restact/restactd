@@ -189,6 +189,13 @@
     "label": "Storage and scaling"
   },
   {
+    "src": "docs/seeding.md",
+    "slug": "operate/seeding",
+    "group": "Operate",
+    "order": 25,
+    "label": "Seed content at startup"
+  },
+  {
     "src": "docs/operate/observability.md",
     "slug": "operate/observability",
     "group": "Operate",

@@ -18,4 +18,4 @@ restactd. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.
 
 - The crate is licensed under Apache-2.0 only (`license = "Apache-2.0"`), replacing the provisional dual licence.
 - BREAKING: `object::get`, `set`, `get_at`, `set_at` and `set_at_if` take and return `PropertyValue` instead of `String`/`&str`; query rows carry it too.
-- The bindings are generated in `build.rs` with `wit-bindgen-rust` 0.63 instead of `wit_bindgen::generate!` on a pinned 0.44. The built components' imports and exports are unchanged, the public API is unchanged, and `rust-version` is 1.88 (#233).
+- The bindings are generated in `build.rs` with `wit-bindgen-rust` 0.64 instead of `wit_bindgen::generate!` on a pinned 0.44. The built components' imports and exports are unchanged, the public API is unchanged, and `rust-version` is 1.88 (#233).

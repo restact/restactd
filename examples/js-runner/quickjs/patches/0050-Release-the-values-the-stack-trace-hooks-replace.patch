@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Preston <johnprestonmail@gmail.com>
+Date: Thu, 12 Nov 2026 21:41:56 +0400
+Subject: [PATCH] Release the values that Error.stackTraceLimit and
+ Error.prepareStackTrace hold
+
+js_error_set_stackTraceLimit() stored a new reference over the old value
+without releasing it, and build_backtrace() took a reference to a
+non-callable Error.prepareStackTrace and released it only on the path that
+calls it. Each assignment or backtrace leaked one reference at no cost in
+memory; reference counts are 32-bit, so after 2^31 of them (about a
+minute of CPU) the count wraps and the next release frees an object the
+script and the context still refer to.
+
+The setter now stores the value with set_value(), which releases the
+previous one, and build_backtrace() releases the hook at once when it is
+not a function.
+
+Backported from TelegramMessenger/quickjs 624540d and ea1d0f5 (quickjs-ng#1917), adapted: one context line rebased: this tree tests uncatchable before error_ctor in build_backtrace().
+Upstream: https://github.com/TelegramMessenger/quickjs/commit/624540d602c627da3eb6f17e9127e92b7863c89c
+Upstream: https://github.com/TelegramMessenger/quickjs/commit/ea1d0f59db296aef86fee8d2ac9001b8c096a014
+License: MIT
+---
+ quickjs.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/quickjs.c b/quickjs.c
+index 41ed974..a4ab979 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -8885,6 +8885,8 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
+     if (!uncatchable && !JS_IsNull(ctx->error_ctor)) {
+         prepare = js_dup(ctx->error_prepare_stack);
+         has_prepare = JS_IsFunction(ctx, prepare);
++        if (!has_prepare)
++            JS_FreeValue(ctx, prepare);
+     }
+ 
+     if (has_prepare) {
+@@ -44981,7 +44983,7 @@ static JSValue js_error_set_stackTraceLimit(JSContext *ctx, JSValueConst this_va
+ {
+     if (JS_IsUndefined(this_val) || JS_IsNull(this_val))
+         return JS_ThrowTypeErrorNotAnObject(ctx);
+-    ctx->error_stack_trace_limit = js_dup(value);
++    set_value(ctx, &ctx->error_stack_trace_limit, js_dup(value));
+     return JS_UNDEFINED;
+ }
+ 
+-- 
+2.56.1

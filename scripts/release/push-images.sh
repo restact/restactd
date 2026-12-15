@@ -24,7 +24,7 @@ esac
 [[ "$ACTOR" =~ ^[]A-Za-z0-9_.[-]+$ ]] || die "ACTOR is not a login"
 # The -immutable tag is never overwritten upstream; a plain version tag is rebuilt daily and its old digest stops resolving.
 SKOPEO=quay.io/skopeo/stable:v1.25.1-immutable@sha256:497c4983a5dd1bfb85d953edabb534f6d34ddee7db19871d45a3f8eff0173281
-REPO=ghcr.io/stackumi/restactd
+REPO=ghcr.io/restact/restactd
 DIR="$(cd "$DIR" 2>/dev/null && pwd)" || die "the images directory does not exist"
 for f in a-slim.tar a-full.tar; do [ -f "$DIR/$f" ] || die "$DIR/$f is missing"; done
 

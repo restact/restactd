@@ -1,6 +1,6 @@
 # restact
 
-The command line and client library for [REST:ACT](https://github.com/stackumi/restactd) hosts.
+The command line and client library for [REST:ACT](https://github.com/restact/restactd) hosts.
 
 - `restact` talks to any compliant host over HTTP: discovery, deploying and invoking verbs, reading
   and writing object data.
@@ -10,4 +10,4 @@ The command line and client library for [REST:ACT](https://github.com/stackumi/r
   segments from escaping their place.
 
 Install with `cargo install restact`. Usage and the full command list are in
-[docs/cli.md](https://github.com/stackumi/restactd/blob/main/docs/cli.md).
+[docs/cli.md](https://github.com/restact/restactd/blob/main/docs/cli.md).

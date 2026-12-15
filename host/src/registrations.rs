@@ -845,7 +845,7 @@ async fn create_registration(
         Ok(true)
     })
     .await
-    .unwrap_or_else(|e| Err(std::io::Error::other(format!("the registration task failed: {e}"))));
+    .unwrap_or_else(|e| Err(std::io::Error::other(crate::http_util::task_failed!(crate::telemetry::facade::TARGET_REGISTRATIONS, "registration", e))));
     match done {
         Ok(true) => {}
         Ok(false) => return cap_reached_problem(cap, noun),
@@ -1013,7 +1013,7 @@ async fn registration_item(
                 Ok(())
             })
             .await
-            .unwrap_or_else(|e| Err(std::io::Error::other(format!("the registration task failed: {e}"))));
+            .unwrap_or_else(|e| Err(std::io::Error::other(crate::http_util::task_failed!(crate::telemetry::facade::TARGET_REGISTRATIONS, "registration", e))));
             // Same generic-body treatment as the create path above.
             if let Err(e) = done {
                 return crate::management::store_error_problem(
@@ -1199,7 +1199,7 @@ async fn fire(state: &Arc<AppState>, rec: &RegistrationRecord, input: Vec<u8>) -
             }
         }
         Ran::Done(crate::delegation::with_invoke_actor(actor, || {
-            exec.invoke(&route, Some(VerbKind::Action), &registrant, input)
+            crate::delegation::with_firing(true, || exec.invoke(&route, Some(VerbKind::Action), &registrant, input))
         }))
     })
     .await;
@@ -1223,14 +1223,14 @@ enum Ran {
 
 /// `skipped` is the server refusing the firing BEFORE the target ran: the parent-side quota gate
 /// (`QuotaHit::pre_run`, identical in-process and under isolation) or a `delegation-bound` the
-/// executor honours only when the host really refused (`gate_guest_delegation_bound`, applied in
-/// the worker too). A quota met while running (object caps) and a `quota` the target returns are
+/// host itself minted (`InvokeError::Refused`, or a guest's code the tree's refusal record confirms via
+/// `gate_guest_codes`, in the worker too). A quota met while running (object caps) and a `quota` the target returns are
 /// errors with that registered code, so a verb cannot keep its failures out of the count.
 fn outcome_of_error(err: crate::wasm_exec::InvokeError) -> (&'static str, &'static str) {
     use crate::wasm_exec::InvokeError as E;
     let host_refusal = match &err {
         E::Quota(hit) if hit.pre_run => Some("quota"),
-        E::Guest { code, .. } | E::Remote { code, .. } if code == "delegation-bound" => Some("delegation-bound"),
+        E::Guest { code, .. } | E::Remote { code, .. } | E::Refused { code, .. } if code == "delegation-bound" => Some("delegation-bound"),
         _ => None,
     };
     let code = crate::http_util::registration_error_code(err);

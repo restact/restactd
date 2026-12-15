@@ -26,6 +26,6 @@ The diagrams are Mermaid fences drawn to SVG at build time by `rehype-mermaid`. 
 | `scripts/check-no-innerhtml.mjs` | No raw-HTML sink in the site's own code. |
 | `scripts/check-docs-anchors.mjs` | Every `file.md#anchor` link in a published page matches a heading that exists. |
 | `scripts/check-public-leaks.mjs` | The built site contains nothing on the embargo list (`scripts/embargo.json`). |
-| `scripts/check-site-build.mjs` | Every page in the manifest was built, the build log has no error, and no page rendered as a bare title. |
+| `scripts/check-site-build.mjs` | Every page in the manifest was built, the build log has no error, no page rendered as a bare title, and each copied page's Edit link names the source file it was copied from. |
 
 `pnpm contrast` prints the contrast ratio of the theme's colour pairs.

@@ -322,6 +322,10 @@ pub(crate) async fn serve(
         }
     };
     let raw_binding = env_opt("RESTACT_OBJECT_BINDING");
+    if let Some(msg) = policy::removed_binding_value(raw_binding.as_deref()) {
+        tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {msg}");
+        return Err(BootError::refused(msg));
+    }
     // ADR-0113: ONE auth predicate (shared with `AppState::auth_configured` and the
     // reown parse) decides the posture default; the resolver returns the mode AND
     // why, so the boot lines below key on the reason, never on the raw string.
@@ -419,10 +423,6 @@ pub(crate) async fn serve(
     // into the `Executor` arc — the same builder the worker uses. The custom HTTP
     // routes are taken out here for the parent's router (the worker serves no HTTP).
     let custom_routes = builder.take_routes();
-    // ADR-0106 D7: read before `builder` is otherwise consumed; the only site of
-    // this call in the whole binary (D6 — the field never travels through
-    // `AppState`, and `run_worker` never reaches this function at all).
-    let builtin_site = builder.builtin_site();
     builder.apply(&wexec);
     // ADR-0118 D11: the registry the boot line counts, taken here, before the executor moves.
     let precedence_registry = wexec.registry().clone();
@@ -598,9 +598,8 @@ pub(crate) async fn serve(
         if mcp_enabled { "on at /mcp" } else { "off (set RESTACT_MCP=1 to enable)" }
     );
     // Object-binding policy (ADR-0030): whether deploying a verb on a not-yet-
-    // existing object is a no-op (`implicit`, the backward-compatible default),
-    // creates an empty caller-owned object (`auto-create`), or is refused
-    // (`strict`). Advertised in discovery; drives the deploy gate + DELETE cascade.
+    // existing object is a no-op (`implicit`) or is refused (`strict`).
+    // Advertised in discovery; drives the deploy gate + DELETE cascade.
     match binding_reason {
         policy::BindingReason::Explicit if object_binding == ObjectBinding::Implicit && auth_configured => {
             // Stderr via tracing (worker stdout is sacred; this block is server-only).
@@ -614,12 +613,12 @@ pub(crate) async fn serve(
             if binding_reason == policy::BindingReason::UnrecognizedAuthenticated {
                 tracing::warn!(
                     target: telemetry::facade::TARGET_BOOT,
-                    "warning: RESTACT_OBJECT_BINDING='{raw}' is not recognized (expected implicit|auto-create|strict); using strict (the default for an authenticated host)"
+                    "warning: RESTACT_OBJECT_BINDING='{raw}' is not recognized (expected implicit|strict); using strict (the default for an authenticated host)"
                 );
             } else {
                 tracing::warn!(
                     target: telemetry::facade::TARGET_BOOT,
-                    "warning: RESTACT_OBJECT_BINDING='{raw}' is not recognized (expected implicit|auto-create|strict); using implicit"
+                    "warning: RESTACT_OBJECT_BINDING='{raw}' is not recognized (expected implicit|strict); using implicit"
                 );
             }
         }
@@ -777,7 +776,7 @@ pub(crate) async fn serve(
     };
     let boot_u64 = |key: &str, default: u64| env_u64_strict(key, default).map_err(boot_fatal);
     let boot_count = |key: &str, default: u64| env_count_strict(key, default).map_err(boot_fatal);
-    // 0 = unbounded — the reset quiesce skips permit acquisition.
+    // 0 = unbounded; a cap of 0 or above u32::MAX makes `POST /admin/reset` refuse, since it cannot hold the budget.
     let wasm_permits = boot_count("RESTACT_MAX_WASM_INFLIGHT", 256)?;
     let request_timeout_ms = boot_u64("RESTACT_REQUEST_TIMEOUT_MS", 60_000)?;
     let max_inflight = boot_count("RESTACT_MAX_INFLIGHT", 256)?;
@@ -912,7 +911,7 @@ pub(crate) async fn serve(
     });
 
     // The install layout (release.md 5.1) is fixed for the process; say which one this is before
-    // the bootstrap reads it through `BootPaths::from_env`.
+    // the startup wiring reads it through `BootPaths::from_env`.
     match install_layout::layout() {
         install_layout::Layout::Installed { share } => println!("layout: installed (share {})", share.display()),
         install_layout::Layout::Checkout { cwd, why } => {
@@ -923,10 +922,13 @@ pub(crate) async fn serve(
         }
     }
 
-    // Bootstrap (demo verbs, JS/Python runners + examples, rendered docs) — the
+    // Startup wiring (the JS/Python runners, then the `RESTACT_SEED_DIRS` seeds): the
     // whole sequence lives in `bootstrap_all` so the operator clean-reset
     // (ADR-0047) re-runs exactly what startup ran.
-    bootstrap_all(&state, bootstrap::CompileTurn::Boot);
+    if let Err(e) = bootstrap_all(&state, bootstrap::CompileTurn::Boot) {
+        tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+        return Err(BootError::refused(e));
+    }
     if let Some(cfg) = &state.http_verbs {
         crate::http_verb::request::warn_lowered_ceiling(&state.exec.descriptors(), &cfg.ceiling, &cfg.deny);
     }
@@ -1009,13 +1011,13 @@ pub(crate) async fn serve(
     log_anonymous_shares(state_auth_configured, anonymous_slots, max_inflight, slot_state.body_budget.as_deref());
     log_read_limit(state_auth_configured, read_limit, read_share, wasm_permits);
     let probe_app = probe_addr.map(|_| crate::server::router::build_probe_router(state.clone(), std::time::Duration::from_secs(5)));
-    let app = build_router_with(state, custom_routes, builtin_site);
+    let app = build_router_with(state, custom_routes);
 
     // Cross-Origin Resource Sharing (ADR-0041). OFF by default: with no
     // `RESTACT_CORS_ALLOW_ORIGIN` the host emits no CORS headers, preserving the
-    // same-origin-only posture (the bundled site + playground call the API
-    // same-origin, so they never need it). Enable it ONLY when a browser client
-    // served from another origin must call the API directly. Safe to enable
+    // same-origin-only posture. Enable it ONLY when a browser client served from
+    // another origin must call the API directly: the playground (examples/playground)
+    // is one, so `make run` sets RESTACT_CORS_ALLOW_ORIGIN to its origins. Safe to enable
     // because the host authenticates with bearer tokens, not ambient cookies: we
     // never set `allow_credentials`, so no credentials are reflected and CORS
     // grants no new authority (an attacker page could already make these requests
@@ -1135,6 +1137,9 @@ pub(crate) async fn serve(
     // ADR-0165 D11: outermost, so a response the layers above build themselves (the body-deadline
     // 408, the outer 504, a CORS preflight) announces the close of an unread body too.
     let app = app.layer(axum::middleware::from_fn(crate::unread_body::layer));
+    // ADR-0187: outside the deadline and slot layers too, so a 504 built there after dispatch applied the scope still echoes it;
+    // a 408 or a refusal before dispatch has applied none and carries none.
+    let app = app.layer(axum::middleware::from_fn(crate::write_scope::echo_layer));
 
     // Bind address is configurable (default localhost-only, preserving the safe
     // default); set RESTACT_BIND=0.0.0.0:8080 to expose beyond localhost.

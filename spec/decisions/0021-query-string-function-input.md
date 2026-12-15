@@ -62,7 +62,7 @@ delivers the URL-decoded value of `v` to the verb as its input bytes, exactly as
   `scripts/spike-smoke.sh` and a token-gated conformance check, on both executor backends (sourcing
   happens in the protocol layer, ahead of the `Executor` seam).
 
-## Amendment (2026-11-05, stackumi/restact#64): query input is required
+## Amendment (2026-11-05, restact/restact#64): query input is required
 
 The "Optional + advertised" rule above is superseded. The core draft's "Verb invocation (the bare
 verb)" now makes `?input=` a MUST: a server accepts a function's input there, MAY also accept it in

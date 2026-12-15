@@ -840,16 +840,16 @@ d = json.loads(sys.stdin.read())
 e = d["error"]
 assert e["exit"] == 4 and e["status"] == 401 and isinstance(e["message"], str)'; then ok "--json failure: {error:{exit:4,status:401,message}} on stdout"; else bad "--json failure envelope wrong: $OUT"; fi
 fmode garbage; cli discover; rc_is "an unreadable (non-JSON) discovery body is exit 5" 5
-fmode stall; t0=$(date +%s); cli --timeout 2 discover; t1=$(date +%s)
+fmode stall; t0=$(mono_s); cli --timeout 2 discover; t1=$(mono_s)
 rc_is "a stalled server is exit 5 at --timeout" 5
 [ $((t1-t0)) -le 15 ] && ok "the timeout fired promptly (${t1}-${t0}s)" || bad "the timeout took $((t1-t0))s"
 fmode ok
 cli --url "http://127.0.0.1:$DEAD" discover; rc_is "connection refused is exit 5" 5
 
 say "hostile server: the response body is capped"
-fmode huge; : > "$FLOG"; t0=$(date +%s)
+fmode huge; : > "$FLOG"; t0=$(mono_s)
 cli --max-bytes 4096 discover
-t1=$(date +%s)
+t1=$(mono_s)
 rc_is "a body over --max-bytes is exit 5" 5
 [ $((t1-t0)) -le 30 ] && ok "the cap stopped the read promptly" || bad "reading took $((t1-t0))s"
 sent=; for _ in $(seq 1 50); do sent="$(grep '^SENT ' "$FLOG" | tail -1 | cut -d' ' -f2)"; [ -n "$sent" ] && break; sleep 0.1; done
@@ -858,9 +858,9 @@ elif [ "$sent" -lt $((32<<20)) ]; then ok "the server was cut off after $sent by
 else bad "the client read $sent bytes against a 4096-byte cap"; fi
 # A body with no Content-Length (chunked, or ended by the connection closing) is capped as it streams.
 for m in chunked close; do
-  fmode "$m"; : > "$FLOG"; t0=$(date +%s)
+  fmode "$m"; : > "$FLOG"; t0=$(mono_s)
   cli --max-bytes 4096 discover
-  t1=$(date +%s)
+  t1=$(mono_s)
   rc_is "[$m, no Content-Length] a body over --max-bytes is exit 5" 5
   [ $((t1-t0)) -le 30 ] && ok "[$m] the cap stopped the read promptly" || bad "[$m] reading took $((t1-t0))s"
   sent=; for _ in $(seq 1 50); do sent="$(grep '^SENT ' "$FLOG" | tail -1 | cut -d' ' -f2)"; [ -n "$sent" ] && break; sleep 0.1; done
@@ -868,9 +868,9 @@ for m in chunked close; do
   elif [ "$sent" -lt $((32<<20)) ]; then ok "[$m] the server was cut off after $sent bytes, far below the 256 MiB it offered"
   else bad "[$m] the client read $sent bytes against a 4096-byte cap"; fi
 done
-fmode trickle; : > "$FLOG"; t0=$(date +%s)
+fmode trickle; : > "$FLOG"; t0=$(mono_s)
 cli --timeout 2 discover
-t1=$(date +%s)
+t1=$(mono_s)
 [ "$(hits $P1)" = 1 ] && ok "[trickle] the fixture saw the request (the intercept fired)" || bad "[trickle] fixture saw $(hits $P1) requests"
 rc_is "[trickle] a body trickled past --timeout is exit 5" 5
 [ $((t1-t0)) -le 4 ] && ok "[trickle] the deadline covered the body (${t1}-${t0}s)" || bad "[trickle] gave up after $((t1-t0))s, wanted about 2"
@@ -1173,8 +1173,8 @@ try:
     os.write(fd, inp.encode())
 except OSError:
     pass
-out, end = b"", time.time() + 30
-while time.time() < end:
+out, end = b"", time.monotonic() + 30
+while time.monotonic() < end:
     r, _, _ = select.select([fd], [], [], 1)
     if r:
         try:
@@ -1210,8 +1210,8 @@ if sin == "pipe":
         pass
 else:
     os.write(master, inp.encode())
-out, end = b"", time.time() + 30
-while time.time() < end:
+out, end = b"", time.monotonic() + 30
+while time.monotonic() < end:
     r, _, _ = select.select([master], [], [], 1)
     if r:
         try:
@@ -1804,8 +1804,8 @@ base, marker, count, tmo, env, cli = sys.argv[1:7]
 count = int(count); tmo = float(tmo); env = json.loads(env)
 fo = open(base + ".out", "wb"); fe = open(base + ".err", "wb")
 p = subprocess.Popen([cli] + sys.argv[7:], env=env, stdin=subprocess.DEVNULL, stdout=fo, stderr=fe)
-end = time.time() + tmo; hit = False
-while time.time() < end and p.poll() is None:
+end = time.monotonic() + tmo; hit = False
+while time.monotonic() < end and p.poll() is None:
     try:
         n = open(base + ".out", "rb").read().count(marker.encode())
     except OSError:
@@ -2204,21 +2204,22 @@ eq "M1: the requests go code, history, rollback (a change after the tag read is 
 
 say "T8 round 1 (M2): a stream of comments and empty lines is not a healthy connection"
 fmode sse-storm; : > "$RLOG"
-start=$SECONDS; start_ms=$(date +%s%3N)
+start=$(mono_s); start_ms=$(mono_ms)
 CLI_TMO=25 cli events tail docs/room
-took_ms=$(( $(date +%s%3N) - start_ms ))
+took_ms=$(( $(mono_ms) - start_ms ))
 rc_is "M2: retry 0 plus a comment, closed again and again, ends in exit 5" 5
-[ $((SECONDS - start)) -le 20 ] && ok "M2: ...within seconds ($((SECONDS - start)) s)" || bad "M2: took $((SECONDS - start)) s"
+[ $(($(mono_s) - start)) -le 20 ] && ok "M2: ...within seconds ($(($(mono_s) - start)) s)" || bad "M2: took $(($(mono_s) - start)) s"
 [ "$took_ms" -ge 1500 ] && ok "M2: ...with a growing delay between connects ($took_ms ms)" || bad "M2: retry 0 gave no backoff ($took_ms ms, wanted at least 1500)"
 n="$(rcount GET /v1/docs/room)"
 [ "$n" -ge 2 ] && [ "$n" -le 12 ] && ok "M2: a bounded number of connects ($n)" || bad "M2: $n connects (wanted 2 to 12)"
 
 say "T8 round 2: a stream of bare id lines is not a healthy connection"
 fmode sse-idstorm; : > "$RLOG"
-start=$SECONDS
+start=$(mono_s)
 CLI_TMO=25 cli events tail docs/room
 rc_is "R2: retry 0 plus an id-only frame, closed again and again, ends in exit 5" 5
-[ $((SECONDS - start)) -le 20 ] && ok "R2: ...within seconds ($((SECONDS - start)) s)" || bad "R2: took $((SECONDS - start)) s"
+took=$(( $(mono_s) - start ))
+[ "$took" -le 20 ] && ok "R2: ...within seconds ($took s)" || bad "R2: took $took s"
 n="$(rcount GET /v1/docs/room)"
 [ "$n" -ge 2 ] && [ "$n" -le 12 ] && ok "R2: a bounded number of connects ($n)" || bad "R2: $n connects (wanted 2 to 12)"
 fmode ok
@@ -3054,6 +3055,142 @@ assert v["redirects"] == "same-origin", v'; then ok "[$L] discovery reports the 
   err_has "[$L] ...listing the declared name" x-event-type
 }
 
+# ---- 4d. invocation write scope (restact#1847, feature invocation-write-scope) -------------------
+# --write-scope / --write-scope-none on call, put and rm against restactd: an out-of-scope write is the host's 403 (exit 4)
+# and leaves nothing behind, an in-scope write lands, the segment boundary holds, local refusals send nothing, and the token-less host refusal (exit 3) is covered by the cargo mock-host test.
+t1847_real() {
+  local L="$1" doc
+  # A usage error from clap's own argument parsing would pass a usage-error cell for the wrong reason: it must be the option's validation.
+  known_opt() { case "$ERR" in *"unexpected argument"*) bad "$1: refused by clap's argument parsing, not the option's validation" ;; *) ok "$1: refused by the option's own validation" ;; esac; }
+  local REFUSAL="outside this request's write scope"
+  say "[$L] write scope: --write-scope / --write-scope-none on restactd"
+  start_host "${@:2}" || return
+  doc="$(curl -s "localhost:$P/.well-known/restact")"
+  case "$doc" in *invocation-write-scope*) ok "[$L] the host advertises invocation-write-scope" ;; *) bad "[$L] invocation-write-scope is not advertised (every cell below is vacuous)"; return ;; esac
+  cli --context real put --write-scope t1847/a t1847/a/doc "$T7/data.json"
+  rc_is "[$L] put inside the scope" 0
+  cli --context real get t1847/a/doc
+  rc_is "[$L] ...the object was written" 0
+  cli --context real put --write-scope t1847/a t1847/b "$T7/data.json"
+  rc_is "[$L] put outside the scope is the host's 403 (exit 4)" 4
+  err_has "[$L] ...with the host's refusal detail" "$REFUSAL"
+  cli --context real get t1847/b
+  rc_is "[$L] ...and nothing was stored" 1
+  cli --context real put --write-scope t1847/a t1847/a0 "$T7/data.json"
+  rc_is "[$L] a sibling that only shares the prefix text is outside (segment boundary)" 4
+  cli --context real put --write-scope-none t1847/a/doc2 "$T7/data.json"
+  rc_is "[$L] --write-scope-none refuses a put" 4
+  err_has "[$L] ...with the host's refusal detail" "$REFUSAL"
+  cli --context real rm --yes --write-scope-none t1847/a/doc
+  rc_is "[$L] --write-scope-none refuses an rm" 4
+  cli --context real get t1847/a/doc
+  rc_is "[$L] ...the object is still there" 0
+  cli --context real rm --yes --write-scope t1847/b t1847/a/doc
+  rc_is "[$L] rm outside the scope is exit 4" 4
+  err_has "[$L] ...with the host's refusal detail" "$REFUSAL"
+  cli --context real rm --yes --write-scope t1847/a t1847/a/doc
+  rc_is "[$L] rm inside the scope" 0
+  cli --context real put --write-scope t1847/x --write-scope t1847/a t1847/a/doc3 "$T7/data.json"
+  rc_is "[$L] a two-member scope holds the second member" 0
+  cli --context real put --write-scope /t1847/a t1847/a/doc4 "$T7/data.json"
+  rc_is "[$L] a leading slash is refused locally" 2
+  known_opt "[$L] leading slash"
+  cli --context real get t1847/a/doc4
+  rc_is "[$L] ...and nothing was sent" 1
+  cli --context real put --write-scope t1847/a/ t1847/a/doc4 "$T7/data.json"
+  rc_is "[$L] a trailing slash is refused locally, not widened" 2
+  known_opt "[$L] trailing slash"
+  err_has "[$L] ...naming the form without the slash" '"t1847/a"'
+  cli --context real put --write-scope 't1847/my docs' 't1847/my docs/d1' "$T7/data.json"
+  rc_is "[$L] a member with a space is sent encoded and holds its object" 0
+  cli --context real put --write-scope 't1847/my docs' 't1847/my docs2' "$T7/data.json"
+  rc_is "[$L] ...and the segment boundary holds for it" 4
+  cli --context real put --write-scope t1847/a --write-scope-none t1847/a/doc4 "$T7/data.json"
+  rc_is "[$L] --write-scope with --write-scope-none is a usage error" 2
+  known_opt "[$L] exclusivity"
+  if [ -n "$JS_RUNNER" ]; then
+    printf 'function invoke(i){ return "x"; }\n' > "$T7/ws.js"
+    cli --context real put t1847a "$T7/data.json" # strict binding: the verb's object must exist
+    cli --context real deploy "$T7/ws.js" --verb t1847a:fn --kind function --exec public
+    cli --context real call --write-scope t1847a --write-scope t1847b t1847a:fn
+    rc_is "[$L] a scoped call of a function succeeds" 0
+    case "$ERR" in *Restact-Write-Scope*|*restact-write-scope*) bad "[$L] a host that echoes drew an echo warning: $ERR" ;; *) [ "$RC" = 0 ] && ok "[$L] ...and the echo was present (no warning)" || bad "[$L] ...no echo check without a successful scoped call" ;; esac
+  else need_art "$JS_RUNNER" "JavaScript runner" RESTACT_REQUIRE_JS; fi
+
+}
+
+# ---- 4e. grant contexts against restactd, both backends -----------------------------------------------
+# A grant context is a read-only (or --write) delegation held by a client actor: `grant create` makes and
+# redeems the grant with the user's own token, and every later command exchanges the stored secret for a
+# short-lived token under a file lock.
+sec_of() { sed -n 's/^secret = "\(.*\)"/\1/p' "$CFGDIR/grants/$1.toml" 2>/dev/null; }
+gid_of() { sed -n 's/^grant_id = "\(.*\)"/\1/p' "$CFGDIR/grants/$1.toml" 2>/dev/null; }
+grant_real() {
+  local L="$1" tok base="http://127.0.0.1:$P" sec gid i pids=() n bad_runs=0 prov
+  tok="$(mint alice)"
+  say "[$L] grant contexts: create, a read-only grant refuses a write, --write, parallel runs, rm"
+  start_host "${@:2}" || return
+  printf '{"n":1}' > "$T7/gdata.json"
+  cli --context real put gdemo "$T7/gdata.json"
+  rc_is "[$L] grant: the user writes the object" 0
+  cli --context real grant create agent --label cli-test
+  rc_is "[$L] grant create (read-only by default)" 0
+  err_has "[$L] grant create: the storage warning is on stderr" "may be able to read"
+  sec="$(sec_of agent)"; gid="$(gid_of agent)"
+  [ -n "$sec" ] && [ -n "$gid" ] && ok "[$L] the secret and grant id are in grants/agent.toml" || bad "[$L] grants/agent.toml lacks the secret or the grant id"
+  case "$ALL" in *"$sec"*) bad "[$L] grant create printed the secret" ;; *) ok "[$L] grant create prints no secret" ;; esac
+  mode_is "[$L] the grant file" "$CFGDIR/grants/agent.toml" 600
+  mode_is "[$L] the grants directory" "$CFGDIR/grants" 700
+  file_hasnt "[$L] config.toml holds no secret" "$CFG" "$sec"
+  file_has "[$L] config.toml has the ordinary context" "$CFG" "[contexts.agent]"
+
+  cli --context agent get gdemo
+  rc_is "[$L] a read under the grant works" 0
+  cli --context agent put gdemo "$T7/gdata.json"
+  rc_is "[$L] a write under a read-only grant is refused" 4
+  [ "$(sec_of agent)" != "$sec" ] && ok "[$L] the secret rotated on use" || bad "[$L] the secret did not rotate"
+  cli --context agent context show agent
+  case "$OUT" in *"$gid"*) ok "[$L] context show names the grant" ;; *) bad "[$L] context show lacks the grant id: $OUT" ;; esac
+  case "$ALL" in *"$(sec_of agent)"*) bad "[$L] context show printed the secret" ;; *) ok "[$L] context show prints no secret" ;; esac
+
+  cli --context real grant create agentw --write
+  rc_is "[$L] grant create --write" 0
+  cli --context agentw put gdemo "$T7/gdata.json"
+  rc_is "[$L] a write under a --write grant works" 0
+  prov="$(curl_auth "$tok" "$base/v1/gdemo?meta=provenance")"
+  case "$prov" in *client:*) ok "[$L] provenance shows the client actor" ;; *) bad "[$L] provenance lacks client: $prov" ;; esac
+
+  for i in $(seq 1 20); do
+    env -i PATH="$PATH" HOME="$HOMED" RESTACT_CONFIG="$CFG" "$CLI" --context agent get gdemo >/dev/null 2>"$TMP/par.$i" &
+    pids+=($!)
+  done
+  for i in "${!pids[@]}"; do wait "${pids[$i]}" || { bad_runs=$((bad_runs+1)); head -c 200 "$TMP/par.$((i+1))" >&2; }; done
+  eq "[$L] 20 parallel runs on one grant context all succeed" 0 "$bad_runs"
+  cli --context agent get gdemo
+  rc_is "[$L] the grant is still live after the parallel runs" 0
+  cli --context real grant ls
+  out_has "[$L] grant ls lists the grant" "$gid"
+
+  sec="$(sec_of agent)"
+  cli --context real grant rm agent --yes
+  rc_is "[$L] grant rm" 0
+  [ ! -e "$CFGDIR/grants/agent.toml" ] && ok "[$L] grant rm drops the local secret" || bad "[$L] grants/agent.toml survived grant rm"
+  cli --context agent get gdemo
+  rc_is "[$L] after grant rm the next call fails locally" 2
+  local code
+  code="$(curl -s -o /dev/null -w '%{http_code}' -X POST "$base/v1/tokens/exchange" \
+    --data-urlencode "grant_type=urn:ietf:params:oauth:grant-type:token-exchange" --data-urlencode "subject_token=$gid" \
+    --data-urlencode "subject_token_type=urn:restact:params:oauth:token-type:grant" --data-urlencode "actor_token=$sec" \
+    --data-urlencode "actor_token_type=urn:restact:params:oauth:token-type:grant-secret")"
+  eq "[$L] the host revoked the grant (the old secret no longer exchanges)" 401 "$code"
+
+  say "[$L] grant create on a host with delegation off is exit 3"
+  start_host RESTACT_DELEGATION=off "${@:2}" || return
+  cli --context real grant create agentoff
+  rc_is "[$L] grant create with delegation off" 3
+  [ ! -e "$CFGDIR/grants/agentoff.toml" ] && ok "[$L] nothing was stored" || bad "[$L] a grant file exists for the refused create"
+}
+
 host_section() { # host_section LABEL [extra env...]
   local label="$1"; shift
   say "restactd [$label]: HS256 auth on, strict binding"
@@ -3098,6 +3235,8 @@ assert json.loads(sys.stdin.read()) == json.loads(os.environ["DOC"])'; then ok "
   t7_real "$label"
   t8_real "$label" "$@"
   t27_real "$label" "$@"
+  t1847_real "$label" "$@"
+  grant_real "$label" "$@"
 }
 
 host_section in-process

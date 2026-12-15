@@ -4,6 +4,10 @@
 
 use serde_json::{Number, Value};
 
+/// The member name serde_json's `raw_value` machinery reserves: deserializing into `Value` re-parses the string
+/// under it, so no stored value or property name may carry it.
+pub(crate) const RAW_VALUE_KEY: &str = "$serde_json::private::RawValue";
+
 /// Largest integer magnitude a property value may carry: 2^53 - 1 (ADR-0136 D2).
 const MAX_SAFE: i64 = 9_007_199_254_740_991;
 
@@ -21,8 +25,8 @@ fn err<T>(m: &str) -> Result<T, CanonicalError> {
 }
 
 /// Fold `3.0` to `3` and `-0` to `0`; refuse an integer outside ±(2^53-1) anywhere in the tree, a
-/// top-level `null` (a nested `null` is data), and any string or member name holding U+0000 (#863:
-/// PostgreSQL text/jsonb cannot store it, so no store may).
+/// top-level `null` (a nested `null` is data), any string or member name holding U+0000 (#863:
+/// PostgreSQL text/jsonb cannot store it, so no store may), and the member name [`RAW_VALUE_KEY`].
 pub(crate) fn normalize_value(v: Value) -> Result<Value, CanonicalError> {
     if v.is_null() {
         return err("a property value may not be null");
@@ -56,6 +60,9 @@ fn norm(v: Value, depth: usize) -> Result<Value, CanonicalError> {
                 .map(|(k, v)| {
                     if k.contains('\0') {
                         return err("a member name contains U+0000, which is not allowed");
+                    }
+                    if k == RAW_VALUE_KEY {
+                        return err(&format!("reserved member name \"{RAW_VALUE_KEY}\""));
                     }
                     Ok((k, norm(v, depth + 1)?))
                 })

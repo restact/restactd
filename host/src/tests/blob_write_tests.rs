@@ -457,7 +457,6 @@ fn sha256(b: &[u8]) -> String {
 // ---------------------------------------------------------------------------------------------
 
 /// Every refusal answers its documented code and never reaches `put_blob`.
-#[tokio::test]
 async fn sb1_refusals_carry_their_code_and_never_reach_put_blob() {
     let Some(wasm) = have_probe() else { return };
     for b in backends() {
@@ -479,6 +478,8 @@ async fn sb1_refusals_carry_their_code_and_never_reach_put_blob() {
             ("tab in the type".into(), "run", "setbytes text/plain%09x x".into(), "invalid-input"),
             ("comma list".into(), "run", "setbytes text/plain,text/html x".into(), "invalid-input"),
             ("no slash".into(), "run", "setbytes plain x".into(), "invalid-input"),
+            ("non-ASCII parameter".into(), "run", "setbytes image/png;x=%C3%A9 x".into(), "invalid-input"),
+            ("non-ASCII parameter at".into(), "run", format!("setbytesat {other} image/png;x=%C3%A9 x"), "invalid-input"),
             ("json".into(), "run", "setbytes application/json x".into(), "invalid-input"),
             ("json with a parameter".into(), "run", "setbytes application/json;charset=utf-8 x".into(), "invalid-input"),
             ("json, any case".into(), "run", "setbytes Application/JSON x".into(), "invalid-input"),
@@ -511,7 +512,6 @@ async fn sb1_refusals_carry_their_code_and_never_reach_put_blob() {
 }
 
 /// Exactly the cap succeeds and is stored byte-identical; control for the refusal above.
-#[tokio::test]
 async fn sb1_exactly_the_cap_is_stored() {
     let Some(wasm) = have_probe() else { return };
     let b = backends().into_iter().next().unwrap();
@@ -530,7 +530,6 @@ async fn sb1_exactly_the_cap_is_stored() {
 
 /// The residency storage quota (ADR-0152, the store's cap) refuses before the write (`quota`, no
 /// put_blob), and the bytes a refused write would have added are never charged.
-#[tokio::test]
 async fn sb1_the_storage_quota_refuses_before_put_blob() {
     let Some(wasm) = have_probe() else { return };
     let store: Arc<dyn Store> = Arc::new(MemStore::with_caps(None, Some(100)));
@@ -557,7 +556,6 @@ async fn sb1_the_storage_quota_refuses_before_put_blob() {
 
 /// ADR-0152 D2: an owner over its cap (here by a reown) can always shrink or rewrite at the same
 /// size through a verb; only growth is refused.
-#[tokio::test]
 async fn sb1_an_owner_over_the_cap_may_shrink_and_rewrite_at_the_same_size() {
     let Some(wasm) = have_probe() else { return };
     let store: Arc<dyn Store> = Arc::new(MemStore::with_caps(None, Some(100)));
@@ -583,13 +581,23 @@ async fn sb1_an_owner_over_the_cap_may_shrink_and_rewrite_at_the_same_size() {
     assert_eq!(code(&out[0]), "quota", "growth over the cap is still refused: {out:?}");
 }
 
+#[test]
+fn sb1_refusals_carry_stored_storage_owner_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        sb1_refusals_carry_their_code_and_never_reach_put_blob,
+        sb1_exactly_the_cap_is_stored,
+        sb1_the_storage_quota_refuses_before_put_blob,
+        sb1_an_owner_over_the_cap_may_shrink_and_rewrite_at_the_same_size,
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 // 2. What is stored
 // ---------------------------------------------------------------------------------------------
 
 /// The reference a verb writes is the one a binary PUT of the same bytes writes; the empty type
 /// is `application/octet-stream`; `$owner` is stamped on a create only; JSON properties survive.
-#[tokio::test]
 async fn sb2_the_stored_reference_equals_a_binary_puts() {
     let Some(wasm) = have_probe() else { return };
     for b in backends() {
@@ -642,7 +650,6 @@ async fn sb2_the_stored_reference_equals_a_binary_puts() {
 /// Each row is run as a binary PUT by the caller and as `set-bytes-at` by the caller; the verb's
 /// code must be the PUT's status, a refused row writes nothing, and a refused row never reaches
 /// `put_blob`.
-#[tokio::test]
 async fn sb3_the_verb_decides_as_a_binary_put_by_the_caller_does() {
     let Some(wasm) = have_probe() else { return };
     // (label, policy of the target or None for a free path, caller)
@@ -711,7 +718,6 @@ async fn sb3_the_verb_decides_as_a_binary_put_by_the_caller_does() {
 /// answers as the caller's binary PUT does; a refusal changes no attrs, makes no `put_blob` call
 /// and leaves no reference; an allowed write is stored. Guards the bound gate in
 /// `stage_bound_blob` and the foreign policy gate in `buffer_foreign_blob`.
-#[tokio::test]
 async fn sb3_the_matrix_holds_at_both_levels_for_the_bound_and_the_at_entry() {
     let Some(wasm) = have_probe() else { return };
     let rows: [(&str, Option<&str>, &str); 7] = [
@@ -779,7 +785,6 @@ async fn sb3_the_matrix_holds_at_both_levels_for_the_bound_and_the_at_entry() {
 /// A process-isolation worker (its store opened `open_for_worker` with the cap handed over)
 /// enforces the residency cap itself: `set-bytes` and `set-bytes-at` answer `quota` past the cap and
 /// never `unavailable` (the #227 fail-closed 503 is gone), and a write under the cap is stored.
-#[tokio::test]
 async fn sb1_a_worker_under_a_storage_cap_enforces_it_with_no_503() {
     let Some(wasm) = have_probe() else { return };
     let dir = tempfile::tempdir().unwrap();
@@ -798,9 +803,19 @@ async fn sb1_a_worker_under_a_storage_cap_enforces_it_with_no_503() {
     assert!(fx.blob_ref(&other).is_none(), "nothing was written to the other object");
 }
 
+#[test]
+fn sb2_the_stored_verb_matrix_worker_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        sb2_the_stored_reference_equals_a_binary_puts,
+        sb3_the_verb_decides_as_a_binary_put_by_the_caller_does,
+        sb3_the_matrix_holds_at_both_levels_for_the_bound_and_the_at_entry,
+        sb1_a_worker_under_a_storage_cap_enforces_it_with_no_503,
+    );
+}
+
 /// Governed creation: an ownerless legacy object, and a free path under no governing anchor, are
 /// refused exactly as the binary PUT refuses them, at the call.
-#[tokio::test]
 async fn sb3_the_governed_creation_gate_applies() {
     let Some(wasm) = have_probe() else { return };
     for atomic in [false, true] {
@@ -825,7 +840,6 @@ async fn sb3_the_governed_creation_gate_applies() {
 }
 
 /// ADR-0094: an object under the connector prefix is born governed, which a blob write cannot be.
-#[tokio::test]
 async fn sb3_the_connector_birth_rule_applies() {
     let Some(wasm) = have_probe() else { return };
     let b = backends().into_iter().next().unwrap();
@@ -846,7 +860,6 @@ async fn sb3_the_connector_birth_rule_applies() {
 
 /// The ancestor-creation guard: creating a path whose descendants another owner holds is an
 /// ancestor claim, as for the binary PUT.
-#[tokio::test]
 async fn sb3_the_ancestor_claim_guard_applies() {
     let Some(wasm) = have_probe() else { return };
     let b = backends().into_iter().next().unwrap();
@@ -865,7 +878,6 @@ async fn sb3_the_ancestor_claim_guard_applies() {
 }
 
 /// RESTACT_QUOTA_OBJECTS / the store's object cap: a creating write over the cap is `quota`.
-#[tokio::test]
 async fn sb3_the_object_count_cap_applies_to_a_creating_write() {
     let Some(wasm) = have_probe() else { return };
     // Mem only: the cap is a property of the store the test opens.
@@ -890,9 +902,19 @@ async fn sb3_the_object_count_cap_applies_to_a_creating_write() {
     assert!(fx.blob_ref(&fx.p("o-new3")).is_none(), "the refused create stored nothing");
 }
 
+#[test]
+fn sb3_the_governed_connector_ancestor_object_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        sb3_the_governed_creation_gate_applies,
+        sb3_the_connector_birth_rule_applies,
+        sb3_the_ancestor_claim_guard_applies,
+        sb3_the_object_count_cap_applies_to_a_creating_write,
+    );
+}
+
 /// A composed child that lacks the `object` grant cannot write, even though its caller can
 /// (attenuation down composition).
-#[tokio::test]
 async fn sb3_a_composed_child_without_the_data_bit_cannot_write() {
     let Some(wasm) = have_probe() else { return };
     for b in backends() {
@@ -922,7 +944,6 @@ async fn sb3_a_composed_child_without_the_data_bit_cannot_write() {
 
 /// E2: a trap after a bound set-bytes leaves the attributes unchanged, and the bytes it wrote through
 /// are reclaimed when the invocation ends (#722).
-#[tokio::test]
 async fn sb4_a_trap_discards_the_reference_and_the_blob() {
     let Some(wasm) = have_probe() else { return };
     for atomic in [false, true] {
@@ -947,7 +968,6 @@ async fn sb4_a_trap_discards_the_reference_and_the_blob() {
 }
 
 /// `set` and `set-bytes` on one object commit together, in one write.
-#[tokio::test]
 async fn sb4_set_and_set_bytes_on_one_object_are_one_commit() {
     let Some(wasm) = have_probe() else { return };
     for atomic in [false, true] {
@@ -970,7 +990,6 @@ async fn sb4_set_and_set_bytes_on_one_object_are_one_commit() {
 /// Park the invocation at its gate read (after its set-bytes call, before its commit) while the
 /// object's policy changes under it. The commit re-runs the decision: at `conditional` the write
 /// is dropped with a warning, at `atomic-invocation` the whole write set is discarded.
-#[tokio::test]
 async fn sb4_a_policy_change_between_call_and_commit_drops_the_write() {
     let Some(wasm) = have_probe() else { return };
     for atomic in [false, true] {
@@ -1020,9 +1039,19 @@ async fn sb4_a_policy_change_between_call_and_commit_drops_the_write() {
     }
 }
 
+#[test]
+fn sb3_a_composed_trap_bytes_policy_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        sb3_a_composed_child_without_the_data_bit_cannot_write,
+        sb4_a_trap_discards_the_reference_and_the_blob,
+        sb4_set_and_set_bytes_on_one_object_are_one_commit,
+        sb4_a_policy_change_between_call_and_commit_drops_the_write,
+    );
+}
+
 /// At `conditional`, a foreign `set-bytes-at` commits at the call and survives a later trap; at
 /// `atomic-invocation` it is buffered and discarded by the trap.
-#[tokio::test]
 async fn sb4_a_foreign_write_commits_at_the_call_or_is_discarded_by_a_trap() {
     let Some(wasm) = have_probe() else { return };
     for atomic in [false, true] {
@@ -1052,7 +1081,6 @@ async fn sb4_a_foreign_write_commits_at_the_call_or_is_discarded_by_a_trap() {
 
 /// Under `atomic-invocation` a foreign `set-bytes-at` counts toward the 32 distinct foreign
 /// objects one invocation may write; the 33rd is refused.
-#[tokio::test]
 async fn sb4_atomic_foreign_set_bytes_counts_toward_the_32_path_cap() {
     let Some(wasm) = have_probe() else { return };
     let b = backends().into_iter().next().unwrap();
@@ -1074,7 +1102,6 @@ async fn sb4_atomic_foreign_set_bytes_counts_toward_the_32_path_cap() {
 
 /// `get-bytes` / `get-bytes-at` later in the same invocation read what the invocation wrote, at
 /// both levels, for the bound object, the bound object by path, and another object.
-#[tokio::test]
 async fn sb5_a_later_read_in_the_same_invocation_sees_the_write() {
     let Some(wasm) = have_probe() else { return };
     for atomic in [false, true] {
@@ -1108,7 +1135,6 @@ async fn sb5_a_later_read_in_the_same_invocation_sees_the_write() {
 }
 
 /// The read gate still applies to the read-back: a caller who may write but not read gets `none`.
-#[tokio::test]
 async fn sb5_the_read_gate_applies_to_the_read_back() {
     let Some(wasm) = have_probe() else { return };
     for atomic in [false, true] {
@@ -1124,6 +1150,17 @@ async fn sb5_the_read_gate_applies_to_the_read_back() {
     }
 }
 
+#[test]
+fn sb4_a_foreign_bytes_later_read_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        sb4_a_foreign_write_commits_at_the_call_or_is_discarded_by_a_trap,
+        sb4_atomic_foreign_set_bytes_counts_toward_the_32_path_cap,
+        sb5_a_later_read_in_the_same_invocation_sees_the_write,
+        sb5_the_read_gate_applies_to_the_read_back,
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 // 6. Storage quota (the in-process half)
 // ---------------------------------------------------------------------------------------------
@@ -1131,7 +1168,6 @@ async fn sb5_the_read_gate_applies_to_the_read_back() {
 /// Residency (ADR-0152): the bytes a verb stores are charged to the row's `$owner`, never to the
 /// caller as such. A verb run by bob on alice's object charges alice; a `runs_as=owner` verb
 /// creating a new object charges the verb owner (alice) and not its caller (bob).
-#[tokio::test]
 async fn sb6_stored_bytes_are_charged_to_the_rows_owner_and_a_runs_as_owner_create_charges_the_verb_owner() {
     let Some(wasm) = have_probe() else { return };
     let store: Arc<dyn Store> = Arc::new(MemStore::with_caps(None, Some(100)));
@@ -1164,7 +1200,6 @@ async fn sb6_stored_bytes_are_charged_to_the_rows_owner_and_a_runs_as_owner_crea
 
 /// Already holds - pins it. `set`/`set-at` of a `$blob*` name stay refused, and the reference an
 /// object holds is untouched.
-#[tokio::test]
 async fn sb7_a_verb_still_cannot_write_the_blob_reference_properties() {
     let Some(wasm) = have_probe() else { return };
     for atomic in [false, true] {
@@ -1193,7 +1228,6 @@ async fn sb7_a_verb_still_cannot_write_the_blob_reference_properties() {
 // ---------------------------------------------------------------------------------------------
 
 /// The token is advertised at both consistency levels, beside `object-binary`.
-#[tokio::test]
 async fn sb8_discovery_advertises_object_binary_write() {
     let Some(wasm) = have_probe() else { return };
     let b = backends().into_iter().next().unwrap();
@@ -1222,7 +1256,6 @@ fn sb8_schema_declares_object_binary_write() {
 
 /// E1: two set-bytes in one invocation commit the last one only; the first one's bytes are
 /// reclaimed when the invocation ends. Bound and foreign entries, at both consistency levels.
-#[tokio::test]
 async fn gc_e1_repeated_set_bytes_in_one_invocation_leaves_only_the_last_blob() {
     let Some(wasm) = have_probe() else { return };
     for atomic in [false, true] {
@@ -1254,9 +1287,19 @@ async fn gc_e1_repeated_set_bytes_in_one_invocation_leaves_only_the_last_blob() 
     }
 }
 
+#[test]
+fn sb6_stored_bytes_verb_advertises_repeated_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        sb6_stored_bytes_are_charged_to_the_rows_owner_and_a_runs_as_owner_create_charges_the_verb_owner,
+        sb7_a_verb_still_cannot_write_the_blob_reference_properties,
+        sb8_discovery_advertises_object_binary_write,
+        gc_e1_repeated_set_bytes_in_one_invocation_leaves_only_the_last_blob,
+    );
+}
+
 /// E3: a composed child commits at its own success (ADR-0046); a later trap in its parent drops
 /// only the parent's own write. The child's blob stays, the parent's is reclaimed.
-#[tokio::test]
 async fn gc_e3_a_committed_child_keeps_its_blob_when_the_parent_traps() {
     let Some(wasm) = have_probe() else { return };
     for atomic in [false, true] {
@@ -1286,7 +1329,6 @@ async fn gc_e3_a_committed_child_keeps_its_blob_when_the_parent_traps() {
 /// E4: a lifecycle hook is its own tree. The hook writes and ends while its caller is still
 /// running; ending it reclaims the hook's own superseded write and leaves the caller's pending
 /// write alone, which then commits and is served.
-#[tokio::test]
 async fn gc_e4_a_hook_that_ends_first_does_not_release_its_callers_pins() {
     let Some(wasm) = have_probe() else { return };
     for b in backends() {
@@ -1320,7 +1362,6 @@ async fn gc_e4_a_hook_that_ends_first_does_not_release_its_callers_pins() {
 /// E6: a data-plane GET whose bytes were reclaimed between its attribute read and its blob read
 /// re-resolves and serves the new value with the new type and ETag, never a 500. A reference
 /// that no overwrite explains is still a 500.
-#[tokio::test]
 async fn gc_e6_a_read_racing_an_overwrite_re_resolves() {
     let Some(wasm) = have_probe() else { return };
     for b in backends() {
@@ -1367,9 +1408,18 @@ async fn gc_e6_a_read_racing_an_overwrite_re_resolves() {
     }
 }
 
+#[test]
+fn gc_e3_committed_hook_read_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        gc_e3_a_committed_child_keeps_its_blob_when_the_parent_traps,
+        gc_e4_a_hook_that_ends_first_does_not_release_its_callers_pins,
+        gc_e6_a_read_racing_an_overwrite_re_resolves,
+    );
+}
+
 /// ADR-0151 D4: a read that loses its race on every attempt gives up after three re-resolves and answers 503,
 /// not a 500 and not a fourth try.
-#[tokio::test]
 async fn gc_e6_a_read_that_keeps_losing_the_race_answers_503() {
     let Some(wasm) = have_probe() else { return };
     for b in backends() {
@@ -1409,7 +1459,6 @@ async fn gc_e6_a_read_that_keeps_losing_the_race_answers_503() {
 
 /// #722 OQ-2: a binary PUT whose bytes were reclaimed before its row committed answers 503, writes no
 /// reference and leaves no blob. The same for `set-bytes` at its commit, at both consistency levels.
-#[tokio::test]
 async fn gc_a_commit_refused_for_a_reclaimed_blob_answers_503() {
     let Some(wasm) = have_probe() else { return };
     for atomic in [false, true] {
@@ -1442,7 +1491,6 @@ async fn gc_a_commit_refused_for_a_reclaimed_blob_answers_503() {
 
 /// A tree that wrote no bytes takes no pin, so its end makes no `release_blob_pins` call (a store round
 /// trip on PostgreSQL); a tree that did write bytes releases once.
-#[tokio::test]
 async fn gc_a_tree_that_pinned_nothing_does_not_release() {
     let Some(wasm) = have_probe() else { return };
     for b in backends() {
@@ -1457,9 +1505,18 @@ async fn gc_a_tree_that_pinned_nothing_does_not_release() {
     }
 }
 
+#[test]
+fn gc_e6_read_commit_tree_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        gc_e6_a_read_that_keeps_losing_the_race_answers_503,
+        gc_a_commit_refused_for_a_reclaimed_blob_answers_503,
+        gc_a_tree_that_pinned_nothing_does_not_release,
+    );
+}
+
 /// A read-back of a staged `set-bytes` whose blob was reclaimed (its pin expired) is retryable: 503, not
 /// the damaged-value 500.
-#[tokio::test]
 async fn gc_a_staged_read_of_a_reclaimed_blob_answers_503() {
     let Some(wasm) = have_probe() else { return };
     for b in backends() {
@@ -1509,7 +1566,6 @@ fn corrupt(fx: &Fx, path: &str, shape: &str) {
 /// `$policy` is unparseable, or which has no `$owner` and an unparseable own `$policy`, answer
 /// `unavailable` to the owner and to a stranger at both consistency levels. Nothing lands and
 /// `put_blob` is never reached; a JSON PUT on the same object is the control.
-#[tokio::test]
 async fn set_bytes_on_an_unresolvable_policy_is_unavailable() {
     let Some(wasm) = have_probe() else { return };
     for atomic in [false, true] {
@@ -1541,7 +1597,6 @@ async fn set_bytes_on_an_unresolvable_policy_is_unavailable() {
 
 /// The reserved delegation paths refuse `set-bytes-at` at both consistency levels, whether or not
 /// the record at the path is corrupt, and nothing is created.
-#[tokio::test]
 async fn set_bytes_at_on_a_reserved_delegation_path_is_forbidden() {
     let Some(wasm) = have_probe() else { return };
     for atomic in [false, true] {
@@ -1559,4 +1614,14 @@ async fn set_bytes_at_on_a_reserved_delegation_path_is_forbidden() {
             }
         }
     }
+}
+
+#[test]
+fn gc_a_staged_unresolvable_reserved_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        gc_a_staged_read_of_a_reclaimed_blob_answers_503,
+        set_bytes_on_an_unresolvable_policy_is_unavailable,
+        set_bytes_at_on_a_reserved_delegation_path_is_forbidden,
+    );
 }

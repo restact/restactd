@@ -109,8 +109,10 @@ say "[process] the lock cleanup needs the flock, not just a pid in the file"
 start_host RESTACT_ISOLATION=process || exit 1
 LOCKPID=$HOST
 # A stale lock names a live restactd that does not hold the flock: it must be left alone.
-mkdir -p "$RUN_DIR/stale/locks"; STALE_BIN="$RUN_DIR/stale/restactd"; cp "$(command -v sleep)" "$STALE_BIN"
-"$STALE_BIN" 120 & STALE=$!
+# A copy of bash blocked on a FIFO, not of sleep: a multi-call coreutils refuses to run under another name.
+mkdir -p "$RUN_DIR/stale/locks"; STALE_BIN="$RUN_DIR/stale/restactd"; cp "$(command -v bash)" "$STALE_BIN"; mkfifo "$RUN_DIR/stale/hold"
+# shellcheck disable=SC2016 # $0 is the child's
+"$STALE_BIN" -c 'read -t 120 <>"$0"' "$RUN_DIR/stale/hold" & STALE=$!
 printf '{"holder":"server","pid":%s,"since":0,"build":"x"}\n' "$STALE" >"$RUN_DIR/stale/locks/data-dir.lock"
 NOTE="$(RESTACT_DATA_DIR="$RUN_DIR/stale" test_host_kill_locked 2>&1)"
 case "$NOTE" in *"does not show that pid holding the lock"*) ok "the stale lock is declined with a note saying why" ;; *) bad "the stale lock was declined without a reason: '$NOTE'" ;; esac

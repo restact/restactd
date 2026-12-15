@@ -29,8 +29,15 @@ required. The bridge picks its host in this order:
 Whatever the chosen host, a set `RESTACT_MCP_BEARER` is the token. Under `RESTACT_MCP_HOSTS`, give each
 host its own, `RESTACT_MCP_BEARER_<NAME>`; a global `RESTACT_MCP_BEARER` beside a host with no token of
 its own refuses to start, over stdio and under `RESTACT_MCP_LISTEN`, unless `RESTACT_MCP_SHARED_BEARER=1` shares it. The bridge prints
-one stderr line per host naming the token source (own, shared or none). `RESTACT_TOKEN` applies in step 2. Under `RESTACT_MCP_LISTEN` a
+one stderr line per host naming the token source (own, shared or none). `RESTACT_TOKEN` applies in step 2. A grant context chosen in step 2 (`RESTACT_CONTEXT=AGENT`) gives a stdio bridge its own exchanged token, and `RESTACT_MCP_BEARER` or `RESTACT_TOKEN` beside it exits 2. Under `RESTACT_MCP_LISTEN` a
 context supplies the URL only, and `RESTACT_MCP_BEARER` is the one token the bridge itself holds. Under `RESTACT_MCP_LISTEN`, `RESTACT_MCP_BEARER` (and `RESTACT_MCP_FILE_ROOT`) also need `RESTACT_MCP_ALLOW_SHARED_LISTENER=1` (with several hosts and a shared token, `RESTACT_MCP_SHARED_BEARER=1` too), because every local process can reach a listener. `RESTACT_MCP_LISTEN` needs a chosen server (`RESTACT_URL`, `RESTACT_MCP_HOST_URL`, `--url` or a context); with none the bridge exits 2.
+
+With a token, the bridge gates another principal's stateful actions: `RESTACT_MCP_FOREIGN_ACTIONS` is `refuse`, `read-only`
+(the default) or `allow`. Only an action the host marks as yours (`ownedByCaller`, feature `verb-owned-by-caller`) and that does not
+compose runs as it is; any other stateful action runs with `Restact-Write-Scope: none` on a host that advertises
+`invocation-write-scope`, and is hidden and refused on one that does not. A host that sends no marker therefore makes every
+stateful action read-only or refused, your own included, until you set `RESTACT_MCP_FOREIGN_ACTIONS=allow`. Anonymous calls and
+functions are never gated.
 
 Anonymous, the bridge can deploy verbs and write object data only on a host with no auth configured (the
 local quickstart). A host with auth configured refuses those with `401`, but still serves its reads and
@@ -52,6 +59,8 @@ binary keeps building in the background and the *next* `/mcp` reconnect (or
 tool call) picks up the now-cached binary instantly. Raise the client-side
 timeout while a cold build is expected by setting `MCP_TIMEOUT` (milliseconds)
 in Claude Code's environment before launching.
+
+To run the bridge as a read-only agent, you create a grant in your own terminal (`restact grant create AGENT`; add `--write` only when the agent must change things) and launch Claude Code with `RESTACT_CONTEXT=AGENT` in the environment the MCP server starts in. The agent never runs `restact grant` commands. `.mcp.json` names no context, because a fixed name would break every user who named theirs differently. Without a context the bridge uses the current context's stored token, which is your own full authority, so check that a write tool such as `put_object` fails with `403` `delegation-bound` on a read-only grant. A grant restrains the agent only if its shell cannot read `~/.config/restact`; see [Keep your own token away from the agent](../../docs/guides/ai-agents.md#keep-your-own-token-away-from-the-agent), which also covers Codex and Cursor.
 
 | Skill | Covers |
 |---|---|

@@ -82,7 +82,10 @@ unauthenticated caller resolves to the anonymous principal exactly as it would o
 
 - On an anonymous-open host, the facet is anonymous-open too — the same posture, one more
   door. Operators gate the facet with the same perimeter they gate the HTTP plane with.
-- **Delegated tokens ([ADR-0109] D7) are refused at the facet too**, as are the sub-tokens below.
+- **A delegated token is admitted while delegation is on, and bound as over HTTP; sub-tokens are refused, below.**
+  *Amended 2026-12-01 ([ADR-0188](0188-mcp-facet-admits-delegated-tokens.md)): this bullet said the facet refused
+  delegated tokens. Where `mcp-delegated-tokens` is advertised the facet authenticates one on each call and each
+  tool has the outcome of the equivalent HTTP request made with it; with delegation off it is `401`, as over HTTP.*
 - **Path-scoped sub-tokens ([ADR-0092], v1-narrowed) are refused at the facet.** A
   sub-token's entire v1 authority is exactly one operation — a direct `GET`/`HEAD` read of
   an in-scope stored representation — and the central deny gate already refuses

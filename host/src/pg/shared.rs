@@ -1144,14 +1144,9 @@ mod tests {
         let (base, query) =
             url.split_once('?').map(|(a, b)| (a.to_string(), format!("?{b}"))).unwrap_or((url.clone(), String::new()));
         let slash = base.rfind('/').expect("database url has a database name");
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        let name = format!("pglk{}x{nanos}", std::process::id());
-        let scratch_url = format!("{}/{name}{query}", &base[..slash]);
         let mut admin = crate::pg::test_support::raw_connect(&url).await.expect("admin connection");
-        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
-            .execute(&mut admin)
-            .await
-            .expect("create scratch database");
+        let name = crate::pg::test_support::create_scratch_database(&mut admin, "pglk").await.expect("create scratch database");
+        let scratch_url = format!("{}/{name}{query}", &base[..slash]);
         if let Some(a) = alter {
             sqlx::query(sqlx::AssertSqlSafe(format!("ALTER DATABASE {name} SET {a}")))
                 .execute(&mut admin)

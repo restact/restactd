@@ -56,14 +56,14 @@ mint_claims() { # mint_claims <extra-json> -> HS256 JWT with {sub:"svc",exp,<ext
 
 start_host() {
   # ADR-0113: an authenticated host defaults to strict; this script's fixtures deploy onto absent objects, so pin implicit (measured: 409 on every deploy otherwise)
-  RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" \
+  RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" \
     ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && return 0; sleep 0.1; done
   return 1
 }
 start_host_trusted() { # like start_host, plus a trusted forwarded-identity header (ADR-0026)
-  RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" \
+  RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" \
     RESTACT_TRUSTED_IDENTITY_HEADER="X-Forwarded-User" \
     ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
@@ -72,7 +72,7 @@ start_host_trusted() { # like start_host, plus a trusted forwarded-identity head
 }
 start_host_strict_binding() { # like start_host, plus strict object-binding (ADR-0030) — for the
   # ADR-0089 amendment (2026-08-12): rollback's ancestor-ownership exemption.
-  RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" \
+  RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" \
     RESTACT_OBJECT_BINDING=strict \
     ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
@@ -345,7 +345,7 @@ stop_host
 # everywhere; a bad value of either variable stops the host at boot. Run in-process
 # and under process isolation.
 start_host_rxs() { # start_host_rxs <extra VAR=val ...>
-  env RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" \
+  env RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" \
     RESTACT_TRUSTED_IDENTITY_HEADER="X-Forwarded-User" "$@" \
     ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
@@ -433,13 +433,13 @@ disc_wait() { # disc_wait -> 0 once the host answers /healthz, 1 if it exits fir
 }
 start_host_disc() { # start_host_disc [VAR=val ...] -> an HS256 host on a fresh data dir, the base merged
   DISC_DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-auth-disc.XXXXXX")"
-  env RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DISC_DATA" RESTACT_DEMO_WASM="$DEMO" \
-    RESTACT_EXAMPLES=0 RESTACT_OPENAPI_SPEC="$DISC_BASE" "$@" ./target/debug/restactd >"$LOG" 2>&1 &
+  env RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DISC_DATA" \
+    RESTACT_SEED_DIRS= RESTACT_OPENAPI_SPEC="$DISC_BASE" "$@" ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!; disc_wait
 }
 start_host_open() { # a host with no authentication configured
   DISC_DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-auth-disc.XXXXXX")"
-  env RESTACT_DATA_DIR="$DISC_DATA" RESTACT_DEMO_WASM="$DEMO" RESTACT_EXAMPLES=0 ./target/debug/restactd >"$LOG" 2>&1 &
+  env RESTACT_DATA_DIR="$DISC_DATA" RESTACT_SEED_DIRS= ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!; disc_wait
 }
 
@@ -538,6 +538,47 @@ disc_block() { # disc_block <label> [VAR=val ...]
   SANON="$(curl -gs "$B/.well-known/restact" | jq -S -c '.service')"; SA="$(curl -gs "${AH[@]}" "$B/.well-known/restact" | jq -S -c '.service')"; SB="$(curl -gs "${BH[@]}" "$B/.well-known/restact" | jq -S -c '.service')"
   if [ -n "$SANON" ] && [ "$SANON" != null ] && [ "$SANON" = "$SA" ] && [ "$SA" = "$SB" ]; then ok "[$lbl] the service object is identical for anonymous, alice and bob"; else bad "[$lbl] the service object differs between callers"; fi
 
+  say "[$lbl] The discovery ownership marker (verb-owned-by-caller)"
+  code "[$lbl] deploy own/{id}:render (alice, execute public)" 201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=own/{id}:render&kind=action&exec=public&$WALL"
+  code "[$lbl] bob creates own/b1"                            201 "${BH[@]}" -X PUT -H 'Content-Type: application/json' --data-binary '{"k":"v"}' "$B/v1/own/b1"
+  code "[$lbl] deploy own/b1:render (bob's shadow, execute public)" 201 "${BH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=own/b1:render&kind=action&exec=public&$WALL"
+  local who
+  for who in alice bob anonymous; do
+    local WH=(); case "$who" in alice) WH=("${AH[@]}");; bob) WH=("${BH[@]}");; esac
+    if [ "$(curl -gs "${WH[@]}" "$B/.well-known/restact" | jq -r '.service.features | index("verb-owned-by-caller") != null')" = true ]; then ok "[$lbl] $who: the token is advertised"; else bad "[$lbl] $who: verb-owned-by-caller not advertised"; fi
+    if [ "$(curl -gs "${WH[@]}" "$B/.well-known/restact" | jq -r '[.verbs[] | select(.ownedByCaller | type != "boolean")] | length')" = 0 ] \
+       && [ "$(curl -gs "${WH[@]}" "$B/.well-known/restact" | jq -r '.verbs | length > 0')" = true ]; then ok "[$lbl] $who: every entry carries a boolean ownedByCaller"; else bad "[$lbl] $who: an entry lacks a boolean ownedByCaller"; fi
+  done
+  owned_of() { local r="$1"; shift; curl -gs "$@" "$B/.well-known/restact" | jq -r --arg r "$r" '[.verbs[] | select(.route == $r)] | if length == 1 then (.[0].ownedByCaller | tostring) else "entries:\(length)" end'; }
+  owned_is() { local d="$1" want="$2" r="$3" got; shift 3; got="$(owned_of "$r" "$@")"; if [ "$got" = "$want" ]; then ok "$d"; else bad "$d: ownedByCaller for $r is '$got', wanted $want"; fi; }
+  owned_is "[$lbl] alice owns her template"                 true  'own/{id}:render' "${AH[@]}"
+  owned_is "[$lbl] alice does not own bob's shadow"         false 'own/b1:render'   "${AH[@]}"
+  owned_is "[$lbl] bob does not own alice's template"       false 'own/{id}:render' "${BH[@]}"
+  owned_is "[$lbl] bob owns his shadow"                     true  'own/b1:render'   "${BH[@]}"
+  owned_is "[$lbl] anonymous owns neither (template)"       false 'own/{id}:render'
+  owned_is "[$lbl] anonymous owns neither (shadow)"         false 'own/b1:render'
+  owned_is "[$lbl] bob: alice's public verb dpub:op is not his"   false dpub:op "${BH[@]}"
+  owned_is "[$lbl] dave (execute only) does not own dexec:op"      false dexec:op "${DH[@]}"
+  owned_is "[$lbl] erin (read only) does not own dread:op"         false dread:op "${EH[@]}"
+  owned_is "[$lbl] forwarded alice owns dpriv:op"           true  dpriv:op -H "X-Forwarded-User: alice"
+  owned_is "[$lbl] forwarded bob lists dpub:op as not his"  false dpub:op -H "X-Forwarded-User: bob"
+  # The marker is the entry's: meta and openapi never carry it.
+  case "$(curl -gs "${AH[@]}" "$B/v1/dpub:op/meta")" in *ownedByCaller*) bad "[$lbl] :verb/meta carries ownedByCaller";; *) ok "[$lbl] :verb/meta does not carry ownedByCaller";; esac
+  case "$(curl -gs "${AH[@]}" "$B/openapi.json")" in *ownedByCaller*) bad "[$lbl] /openapi.json carries ownedByCaller";; *) ok "[$lbl] /openapi.json does not carry ownedByCaller";; esac
+  # A delegated or forged marker cannot be injected through a request: the member is server-computed.
+  owned_is "[$lbl] a request header cannot set the marker" false dpub:op -H "X-Owned-By-Caller: true" "${BH[@]}"
+
+  # The marker needs the owner's own code in place: a write grantee's replacement turns it false, and only
+  # the owner's own deployment turns it back (implicit binding lets the grantee act on this unbound route).
+  code "[$lbl] deploy ownw:op (alice)"                  201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ownw:op&exec=public&$WALL"
+  code "[$lbl] alice opens write to sub:bob"            204 "${AH[@]}" -X PUT -H 'Content-Type: application/json' --data-binary '{"write":["owner","sub:bob"]}' "$B/v1/ownw:op/policy"
+  owned_is "[$lbl] alice owns ownw:op before bob writes" true ownw:op "${AH[@]}"
+  code "[$lbl] bob PUT code on ownw:op (write grantee)" 204 "${BH[@]}" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$IDENT" "$B/v1/ownw:op/code"
+  owned_is "[$lbl] alice reads false after bob replaced the code" false ownw:op "${AH[@]}"
+  owned_is "[$lbl] bob does not own it either"            false ownw:op "${BH[@]}"
+  code "[$lbl] alice redeploys ownw:op"                 201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ownw:op&$WALL"
+  owned_is "[$lbl] alice reads true after her own redeploy" true ownw:op "${AH[@]}"
+
   say "[$lbl] A credential that fails is refused, never read as anonymous (check 1)"
   code "[$lbl] discovery, bad signature -> 401"  401 "${BADH[@]}" "$B/.well-known/restact"
   code "[$lbl] discovery, expired token -> 401"  401 "${EXH[@]}"  "$B/.well-known/restact"
@@ -627,6 +668,7 @@ code "open: deploy dpub:op (execute public)" 201 -X POST --data-binary @"$DEMO" 
 code "open: deploy dpriv:op (born private)"  201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=dpriv:op&$WALL"
 disc_lists "open: anonymous sees the public verb"  dpub:op
 disc_lists "open: anonymous sees the born-private verb it owns" dpriv:op
+if [ "$(curl -gs "$B/.well-known/restact" | jq -r '[.verbs[] | .ownedByCaller] | (length > 0) and all(. == false)')" = true ]; then ok "open: the anonymous principal reads ownedByCaller false even on the verbs it deployed"; else bad "open: ownedByCaller is not false on every entry for the anonymous principal"; fi
 oapi_lists "open: openapi lists the born-private verb" dpriv:op
 stop_host; disc_data_rm
 
@@ -637,7 +679,7 @@ stop_host; disc_data_rm
 # GET /operations is empty; anonymous GET /operations/{id} is 404; anonymous DELETE is 401
 # before the id is looked up. An authenticated caller's flow and an auth-less host are unchanged.
 start_host_env() { # start_host_env <VAR=val ...> -- HS256 host, implicit binding
-  env RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" "$@" \
+  env RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" "$@" \
     ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && return 0; kill -0 "$HOST" 2>/dev/null || return 1; sleep 0.1; done
@@ -677,7 +719,7 @@ anonops_block() { # anonops_block <label> <extra VAR=val ...>
 
   say "Anonymous respond-async on a host with NO auth stays accepted ($lbl)"
   local OPEN; OPEN="$(mktemp -d "${TMPDIR:-/tmp}/restact-auth-anonops.XXXXXX")"
-  env RESTACT_DATA_DIR="$OPEN" RESTACT_DEMO_WASM="$DEMO" RESTACT_EXAMPLES=0 "$@" ./target/debug/restactd >"$LOG" 2>&1 &
+  env RESTACT_DATA_DIR="$OPEN" RESTACT_SEED_DIRS= "$@" ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
   local up=0
   for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && { up=1; break; }; kill -0 "$HOST" 2>/dev/null || break; sleep 0.1; done
@@ -701,7 +743,7 @@ mint_exp() { # mint_exp <sub> <exp-claim-json-or-empty> -> HS256 JWT; an empty <
 exp_block() { # exp_block <label> <extra VAR=val ...>
   local lbl="$1"; shift
   local now week good over none
-  now=$(date +%s); week=604800
+  now=$(date +%s); week=604800  # wallclock-ok: a token exp is built from the wall clock
   good="$(mint_exp expalice $((now + week)))"
   over="$(mint_exp expalice $((now + week + 3600)))"
   none="$(mint_exp expalice '')"

@@ -246,7 +246,7 @@ The check only refuses, so the capability never exceeds the caller's authority.
 - **`plugins/`.** The config cheat-sheet's storage row (no longer per node), the `429` row of
   `error-codes.md`, and the quota note in `objects.md`; then `make plugins-sync` and
   `make plugins-check`.
-- **Downstream.** stackumi's docs describe the variable as a meter and need a wording update.
+- **Downstream.** Embedder docs that describe the variable as a meter need a wording update.
 
 ## Residual risk
 

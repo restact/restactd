@@ -97,7 +97,8 @@ resuming the script.
   exceptions with the measured figures, the precedent of `ab_resize`. For the unpatched engine the script appends a
   stub for `JS_HasStackOverflowed` that returns false. Christopher Byrd approved three limit changes on 2026-11-24, recorded in ADR-0182's Approval section:
   `map_has_short_keys/2047` and `/2049` from 3.4 to 4.1, `ab_resize/2047` and `/2049` from 2.2 to 2.4, and
-  `ta_copywithin/2047` and `/2049`, new at 2.3.
+  `ta_copywithin/2047` and `/2049`, new at 2.3. The differential gates each row on the median over eight heap offsets
+  (ADR-0182): `ab_resize`, `ta_copywithin` and `map_has_short_keys` are within the default budget under it and carry no limit.
 
 ## Alternatives considered
 
@@ -137,6 +138,10 @@ The Python tier is unchanged: monty bounds its own recursion and ADR-0179 D7 sti
 - Past 4096 overflow polls the call ends in a wasm trap (`500` `trap`), not `memory-limit`; 4096 is an empirical
   allowance.
 - The cost exceptions in D8 are layout noise measured on one machine and one compiler.
+- On wasm, a long proxy chain walked by `has`, `deleteProperty`, `construct`, `getPrototypeOf`, `ownKeys`,
+  `defineProperty`, `isExtensible`, `preventExtensions` or `setPrototypeOf`, and `new` through a bound chain, still
+  reaches the host's stack trap before the engine's catchable limit. The host contains them (`507` `memory-limit`,
+  instance discarded); charging the stack there is tracked in restactd#1889.
 
 ## References
 

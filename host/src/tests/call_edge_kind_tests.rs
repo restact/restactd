@@ -133,7 +133,6 @@ fn edge(verb: &str, kind: &str) -> (String, String) {
 
 // ---- A. the `calls` parse -------------------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn an_encoded_comma_is_one_entry_and_a_raw_comma_splits() {
     for be in backends() {
         let st = open(be.store.clone(), None);
@@ -147,7 +146,6 @@ async fn an_encoded_comma_is_one_entry_and_a_raw_comma_splits() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn two_raw_entries_are_two_edges() {
     // guard
     for be in backends() {
@@ -161,7 +159,6 @@ async fn two_raw_entries_are_two_edges() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn the_slash_colon_spelling_is_recorded_canonical_and_deduplicated() {
     for be in backends() {
         let st = open(be.store.clone(), None);
@@ -177,7 +174,6 @@ async fn the_slash_colon_spelling_is_recorded_canonical_and_deduplicated() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn an_empty_calls_value_declares_none() {
     for be in backends() {
         let st = open(be.store.clone(), None);
@@ -193,6 +189,15 @@ async fn an_empty_calls_value_declares_none() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_encoded_comma_entries_colon_calls_cases() {
+    crate::tests::test_support::run_async_cases!(
+        an_encoded_comma_is_one_entry_and_a_raw_comma_splits,
+        two_raw_entries_are_two_edges,
+        the_slash_colon_spelling_is_recorded_canonical_and_deduplicated,
+        an_empty_calls_value_declares_none,
+    );
+}
+
 async fn an_entry_that_is_not_utf8_is_400_invalid_input() {
     let st = open(Arc::new(crate::store::MemStore::new()), None);
     let tok = token("alice");
@@ -203,7 +208,6 @@ async fn an_entry_that_is_not_utf8_is_400_invalid_input() {
     assert!(st.store.deployments().expect("deployments").iter().all(|d| d.route != format!("{ns}:a")), "nothing was deployed");
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn the_bounds_apply_to_decoded_entries() {
     let st = open(Arc::new(crate::store::MemStore::new()), None);
     let tok = token("alice");
@@ -226,7 +230,6 @@ async fn the_bounds_apply_to_decoded_entries() {
     assert_eq!(allowed(&st, &route), strs(&[&format!("{ns}{}:v", "A".repeat(400))]));
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_function_declaring_a_pattern_is_still_invalid_call_graph_and_a_placeholder_entry_is_kept() {
     // guard
     let st = open(Arc::new(crate::store::MemStore::new()), None);
@@ -243,7 +246,6 @@ async fn a_function_declaring_a_pattern_is_still_invalid_call_graph_and_a_placeh
 
 /// A pattern in the alias spelling `*/:x` is the pattern `*:x`: a function declaring it is refused, and an
 /// action records and keeps it as `*:x`.
-#[tokio::test(flavor = "multi_thread")]
 async fn a_pattern_in_the_alias_spelling_is_the_pattern() {
     let st = open(Arc::new(crate::store::MemStore::new()), None);
     let tok = token("alice");
@@ -258,9 +260,18 @@ async fn a_pattern_in_the_alias_spelling_is_the_pattern() {
     assert_eq!(action_calls(&st, &route), strs(&["*:x"]));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn an_entry_utf8_apply_declaring_alias_cases() {
+    crate::tests::test_support::run_async_cases!(
+        an_entry_that_is_not_utf8_is_400_invalid_input,
+        the_bounds_apply_to_decoded_entries,
+        a_function_declaring_a_pattern_is_still_invalid_call_graph_and_a_placeholder_entry_is_kept,
+        a_pattern_in_the_alias_spelling_is_the_pattern,
+    );
+}
+
 // ---- B. recording -----------------------------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_function_records_no_action_edge_and_an_action_records_the_edges_that_are_not_functions() {
     for be in backends() {
         let st = open(be.store.clone(), None);
@@ -292,7 +303,6 @@ async fn flip(st: &Arc<AppState>, tok: &str, target: &str, kind: &str) {
     assert_eq!(r.status, StatusCode::CREATED, "flip {target} to {kind}: {}", r.text);
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_policy_or_properties_write_keeps_the_kinds_and_a_code_write_records_them_again() {
     for be in backends() {
         let st = open(be.store.clone(), None);
@@ -329,7 +339,6 @@ async fn a_policy_or_properties_write_keeps_the_kinds_and_a_code_write_records_t
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_rollback_records_the_kinds_again() {
     for be in backends() {
         let st = open(be.store.clone(), None);
@@ -361,7 +370,6 @@ fn plant(store: &Arc<dyn Store>, route: &str, edit: impl FnOnce(&mut serde_json:
     open(store.clone(), None)
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_record_without_recorded_kinds_reads_as_all_function_calls() {
     for be in backends() {
         let st = open(be.store.clone(), None);
@@ -379,6 +387,15 @@ async fn a_record_without_recorded_kinds_reads_as_all_function_calls() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_function_records_properties_kinds_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_function_records_no_action_edge_and_an_action_records_the_edges_that_are_not_functions,
+        a_policy_or_properties_write_keeps_the_kinds_and_a_code_write_records_them_again,
+        a_rollback_records_the_kinds_again,
+        a_record_without_recorded_kinds_reads_as_all_function_calls,
+    );
+}
+
 async fn a_recorded_name_that_is_not_declared_is_ignored_and_a_function_record_loads_empty() {
     for be in backends() {
         let st = open(be.store.clone(), None);
@@ -405,7 +422,6 @@ async fn a_recorded_name_that_is_not_declared_is_ignored_and_a_function_record_l
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_native_verbs_edges_follow_its_own_kind_not_the_registry() {
     use crate::wasm_exec::{NativeHandler, NativeVerbSpec, VerbKind, WasmtimeExecutor};
     let store: Arc<dyn Store> = Arc::new(crate::store::MemStore::new());
@@ -437,7 +453,6 @@ async fn a_native_verbs_edges_follow_its_own_kind_not_the_registry() {
 
 // ---- D. discovery shows the recorded kind -----------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn call_graph_keeps_the_recorded_kind_across_a_flip_until_the_caller_is_written_again() {
     for be in backends() {
         let st = open(be.store.clone(), None);
@@ -461,6 +476,14 @@ async fn call_graph_keeps_the_recorded_kind_across_a_flip_until_the_caller_is_wr
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_recorded_name_verbs_keeps_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_recorded_name_that_is_not_declared_is_ignored_and_a_function_record_loads_empty,
+        a_native_verbs_edges_follow_its_own_kind_not_the_registry,
+        call_graph_keeps_the_recorded_kind_across_a_flip_until_the_caller_is_written_again,
+    );
+}
+
 async fn a_recorded_action_edge_stays_an_action_when_the_target_becomes_a_function() {
     for be in backends() {
         let st = open(be.store.clone(), None);
@@ -542,7 +565,6 @@ async fn stale(be: &'static str, store: Arc<dyn Store>, js: &str, calls: impl Fn
     rig
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_function_edge_whose_target_became_an_action_is_refused_and_the_target_does_not_run() {
     let Some(js) = runner() else { return };
     for be in backends() {
@@ -557,7 +579,6 @@ async fn a_function_edge_whose_target_became_an_action_is_refused_and_the_target
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_code_write_to_the_caller_records_the_edge_again_and_a_policy_write_does_not() {
     let Some(js) = runner() else { return };
     for be in backends() {
@@ -574,6 +595,14 @@ async fn a_code_write_to_the_caller_records_the_edge_again_and_a_policy_write_do
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_recorded_action_edge_write_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_recorded_action_edge_stays_an_action_when_the_target_becomes_a_function,
+        a_function_edge_whose_target_became_an_action_is_refused_and_the_target_does_not_run,
+        a_code_write_to_the_caller_records_the_edge_again_and_a_policy_write_does_not,
+    );
+}
+
 async fn a_rollback_of_the_caller_records_the_edge_again() {
     let Some(js) = runner() else { return };
     for be in backends() {
@@ -589,7 +618,6 @@ async fn a_rollback_of_the_caller_records_the_edge_again() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn an_exact_edge_beats_a_pattern_that_also_matches() {
     let Some(js) = runner() else { return };
     for be in backends() {
@@ -599,7 +627,6 @@ async fn an_exact_edge_beats_a_pattern_that_also_matches() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_pattern_only_edge_reaches_an_action() {
     // guard: the pattern admits actions and the exact-edge rule does not touch it.
     let Some(js) = runner() else { return };
@@ -611,6 +638,14 @@ async fn a_pattern_only_edge_reaches_an_action() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_caller_edge_reaches_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_rollback_of_the_caller_records_the_edge_again,
+        an_exact_edge_beats_a_pattern_that_also_matches,
+        a_pattern_only_edge_reaches_an_action,
+    );
+}
+
 async fn an_action_edge_whose_target_became_a_function_is_allowed() {
     let Some(js) = runner() else { return };
     for be in backends() {
@@ -627,7 +662,6 @@ async fn an_action_edge_whose_target_became_a_function_is_allowed() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_record_without_recorded_kinds_refuses_a_call_to_an_action() {
     let Some(js) = runner() else { return };
     for be in backends() {
@@ -646,7 +680,6 @@ async fn a_record_without_recorded_kinds_refuses_a_call_to_an_action() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_reown_keeps_the_recorded_kinds() {
     for be in backends() {
         let st = open(be.store.clone(), None);
@@ -666,6 +699,14 @@ async fn a_reown_keeps_the_recorded_kinds() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_action_edge_without_keeps_cases() {
+    crate::tests::test_support::run_async_cases!(
+        an_action_edge_whose_target_became_a_function_is_allowed,
+        a_record_without_recorded_kinds_refuses_a_call_to_an_action,
+        a_reown_keeps_the_recorded_kinds,
+    );
+}
+
 async fn an_accessors_composed_call_over_a_stale_edge_is_refused_and_bare_path_dispatch_is_not() {
     let Some(js) = runner() else { return };
     for be in backends() {
@@ -695,7 +736,6 @@ async fn an_accessors_composed_call_over_a_stale_edge_is_refused_and_bare_path_d
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_natives_edges_do_not_depend_on_the_registry_it_registers_into() {
     // The parent registers natives after loading the store and every isolation worker does the same
     // against its own registry, so the kinds must not be read from it.
@@ -721,4 +761,187 @@ async fn a_natives_edges_do_not_depend_on_the_registry_it_registers_into() {
     }
     assert_eq!(graphs[0], graphs[1], "the same edge kind whatever the target was when the native registered");
     assert_eq!(graphs[0], vec![edge(&format!("{t}nv:target"), "action")]);
+}
+
+/// A scheme-qualified entry names no verb on this host: it is refused whole and nothing is deployed.
+async fn a_calls_entry_with_a_url_scheme_is_400_invalid_input_and_deploys_nothing() {
+    for be in backends() {
+        let st = open(be.store.clone(), None);
+        let tok = token("alice");
+        let ns = ns();
+        for (i, entry) in ["https://other.example/v1/a:b", "http://other.example/a:b", "ftp://h/a:b"].into_iter().enumerate() {
+            let route = format!("{ns}u{i}:a");
+            let before = st.store.deployments().expect("deployments").len();
+            let r = deploy(&st, &tok, &format!("verb={route}&kind=action&calls={entry}")).await;
+            assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{}] calls={entry}: {}", be.name, r.text);
+            assert_eq!(r.json["restact_code"], "invalid-input", "[{}] calls={entry}: {}", be.name, r.text);
+            assert_eq!(st.store.deployments().expect("deployments").len(), before, "[{}] calls={entry} deployed nothing", be.name);
+        }
+        // Guard: the scheme refusal is about `://`, so an ordinary entry beside it still deploys.
+        let route = format!("{ns}ok:a");
+        let r = deploy(&st, &tok, &format!("verb={route}&kind=action&calls={ns}x:y")).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{}] {}", be.name, r.text);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_accessors_composed_edges_entry_cases() {
+    crate::tests::test_support::run_async_cases!(
+        an_accessors_composed_call_over_a_stale_edge_is_refused_and_bare_path_dispatch_is_not,
+        a_natives_edges_do_not_depend_on_the_registry_it_registers_into,
+        a_calls_entry_with_a_url_scheme_is_400_invalid_input_and_deploys_nothing,
+    );
+}
+
+/// A path that is not valid UTF-8 once decoded is the client's mistake and answers a JSON problem,
+/// never the extractor's plain-text rejection.
+async fn a_non_utf8_object_path_is_a_400_invalid_input_problem_on_get_and_put() {
+    for be in backends() {
+        let st = open(be.store.clone(), None);
+        let tok = token("alice");
+        let n = ns();
+        for (method, body) in [("GET", Vec::new()), ("PUT", b"{\"k\":\"v\"}".to_vec())] {
+            let r = send(&st, method, &format!("/v1/{n}%FF"), &tok, "application/json", body).await;
+            assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{}] {method}: {}", be.name, r.text);
+            assert_eq!(r.json["restact_code"], "invalid-input", "[{}] {method} answers a problem body, got: {}", be.name, r.text);
+        }
+    }
+}
+
+/// The `verb=` route is decoded strictly like `calls`: an invalid byte is refused, not turned into U+FFFD.
+async fn a_verb_route_that_is_not_utf8_is_400_invalid_input_and_deploys_nothing() {
+    for be in backends() {
+        let st = open(be.store.clone(), None);
+        let tok = token("alice");
+        let n = ns();
+        let before = st.store.deployments().expect("deployments").len();
+        let r = deploy(&st, &tok, &format!("verb={n}%FF:x&kind=action")).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{}] {}", be.name, r.text);
+        assert_eq!(r.json["restact_code"], "invalid-input", "[{}] {}", be.name, r.text);
+        assert_eq!(st.store.deployments().expect("deployments").len(), before, "[{}] deployed nothing", be.name);
+    }
+}
+
+// ---- E. a scheme-qualified route or path is outside the grammar wherever it appears ------------------------
+
+const SCHEME_FORMS: [&str; 3] = ["https://x/y", "HTTPS://x/y", "hTtP://x/y"];
+
+/// A composition target that begins with a scheme runs nothing, with the verb name it is declared by
+/// (a `*:go` pattern) or without one.
+async fn a_scheme_qualified_compose_target_is_refused_and_runs_nothing() {
+    let Some(js) = runner() else { return };
+    for be in backends() {
+        let st = open(be.store.clone(), Some(&js));
+        let tok = token("alice");
+        let ns = ns();
+        let t = format!("{ns}t:go");
+        let r = deploy_js(&st, &tok, &t, "function", "", T_FN).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{}] setup T: {}", be.name, r.text);
+        let a = format!("{ns}a:run");
+        let r = deploy_js(&st, &tok, &a, "action", "*:go", &caller_src(&t)).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{}] setup A: {}", be.name, r.text);
+        let r = send(&st, "POST", &format!("/v1/{a}"), &tok, "application/json", b"{}".to_vec()).await;
+        assert!(r.status.is_success() && r.text.contains("t-fn-ran"), "[{}] control: the pattern admits a real target: {} {}", be.name, r.status, r.text);
+        for form in SCHEME_FORMS {
+            for target in [format!("{form}:go"), form.to_string()] {
+                let b = format!("{ns}b:run");
+                let r = deploy_js(&st, &tok, &b, "action", "*:go", &caller_src(&target)).await;
+                assert_eq!(r.status, StatusCode::CREATED, "[{}] setup B: {}", be.name, r.text);
+                let r = send(&st, "POST", &format!("/v1/{b}"), &tok, "application/json", b"{}".to_vec()).await;
+                assert!(!r.status.is_success(), "[{}] compose({target}) was admitted: {} {}", be.name, r.status, r.text);
+                assert!(!r.text.contains("t-fn-ran"), "[{}] compose({target}) ran a verb: {}", be.name, r.text);
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_non_utf8_route_qualified_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_non_utf8_object_path_is_a_400_invalid_input_problem_on_get_and_put,
+        a_verb_route_that_is_not_utf8_is_400_invalid_input_and_deploys_nothing,
+        a_scheme_qualified_compose_target_is_refused_and_runs_nothing,
+    );
+}
+
+/// `get-at`, `set-at`, `shape-at` and `query` treat a path that begins with a scheme exactly as they
+/// treat `a//b`, the other path outside the grammar: a read finds nothing, a write is refused, a query
+/// prefix reads no row.
+async fn a_scheme_qualified_object_path_is_refused_by_the_object_capability() {
+    let Some(js) = runner() else { return };
+    let src = format!(
+        r#"function invoke(i){{
+            var out = {{}};
+            var forms = {};
+            forms.forEach(function(p){{
+                var t = function(f){{ try {{ return JSON.stringify(f()) || "none"; }} catch(e) {{ return "refused"; }} }};
+                out[p] = [t(function(){{ return obj.getAt(p, "k"); }}), t(function(){{ return obj.setAt(p, "k", "v"); }}), t(function(){{ return obj.shapeAt(p); }})];
+                var page = obj.query({{prefix: p + "/"}});
+                out[p + "/"] = [page.objects.length, page.cursor === null];
+            }});
+            return JSON.stringify(out);
+        }}"#,
+        serde_json::to_string(&[SCHEME_FORMS.as_slice(), &["a//b"]].concat()).expect("forms")
+    );
+    for be in backends() {
+        let st = open(be.store.clone(), Some(&js));
+        let tok = token("alice");
+        let probe = format!("{}p:probe", ns());
+        let r = deploy_js(&st, &tok, &probe, "action", "", &src).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{}] {}", be.name, r.text);
+        let r = send(&st, "POST", &format!("/v1/{probe}"), &tok, "application/json", b"{}".to_vec()).await;
+        assert!(r.status.is_success(), "[{}] {} {}", be.name, r.status, r.text);
+        let got: Value = serde_json::from_str(r.json.as_str().unwrap_or(&r.text)).unwrap_or_else(|_| panic!("[{}] probe answer: {}", be.name, r.text));
+        assert_eq!(got["a//b"][1], "refused", "[{}] control: a write outside the grammar is refused: {got}", be.name);
+        for form in SCHEME_FORMS {
+            assert_eq!(got[form], got["a//b"], "[{}] {form} differs from the out-of-grammar control: {got}", be.name);
+            assert_eq!(got[format!("{form}/")], json!([0, true]), "[{}] query prefix {form}/: {got}", be.name);
+        }
+    }
+}
+
+/// A `readers:` matcher whose path begins with a scheme is not a path: the policy write is 400.
+async fn a_scheme_qualified_readers_matcher_is_400_invalid_input() {
+    for form in SCHEME_FORMS {
+        assert!(crate::policy::Subject::try_parse_verb(&format!("readers:{form}")).is_none(), "{form} parsed as a readers path");
+    }
+    for be in backends() {
+        let st = open(be.store.clone(), None);
+        let tok = token("alice");
+        let route = format!("{}r:run", ns());
+        let r = deploy(&st, &tok, &format!("verb={route}&kind=action")).await;
+        assert_eq!(r.status, StatusCode::CREATED, "[{}] {}", be.name, r.text);
+        for form in SCHEME_FORMS {
+            let body = json!({"execute": [format!("readers:{form}")]}).to_string().into_bytes();
+            let r = send(&st, "PUT", &format!("/v1/{route}/policy"), &tok, "application/json", body).await;
+            assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{}] readers:{form}: {}", be.name, r.text);
+            assert_eq!(r.json["restact_code"], "invalid-input", "[{}] readers:{form}: {}", be.name, r.text);
+        }
+    }
+}
+
+/// The `verb=` route of a deploy is judged as the other route sites are.
+async fn a_scheme_qualified_deploy_route_is_refused_and_deploys_nothing() {
+    for be in backends() {
+        let st = open(be.store.clone(), None);
+        let tok = token("alice");
+        for form in SCHEME_FORMS {
+            for route in [format!("{form}:go"), form.to_string()] {
+                let before = st.store.deployments().expect("deployments").len();
+                let r = deploy(&st, &tok, &format!("verb={route}&kind=action")).await;
+                assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{}] verb={route}: {}", be.name, r.text);
+                assert_eq!(r.json["restact_code"], "invalid-input", "[{}] verb={route}: {}", be.name, r.text);
+                assert_eq!(st.store.deployments().expect("deployments").len(), before, "[{}] verb={route} deployed something", be.name);
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scheme_qualified_object_readers_deploy_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_scheme_qualified_object_path_is_refused_by_the_object_capability,
+        a_scheme_qualified_readers_matcher_is_400_invalid_input,
+        a_scheme_qualified_deploy_route_is_refused_and_deploys_nothing,
+    );
 }

@@ -132,12 +132,17 @@ fn v2() -> Vec<u8> {
     verb_component("(core module)")
 }
 
+/// A component no other test deploys. Blobs are content-addressed and the database is shared, so a test that removes
+/// its verb's blob must not use `v1()`: that sha is the code of every verb the other tests deploy from it.
+fn unique_component() -> Vec<u8> {
+    verb_component(&format!("(@custom \"fixture\" \"{}\")", obj()))
+}
+
 async fn policy_put(n: &Node, route: &str, tok: &str, if_match: Option<&str>, body: serde_json::Value) -> StatusCode {
     let im: Vec<(&str, &str)> = if_match.map(|e| vec![("if-match", e)]).unwrap_or_default();
     send(n, "PUT", &format!("/v1/{route}/policy"), tok, Some("application/json"), &im, body.to_string().into_bytes()).await.0
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pg_vcr_create_only_sequential() {
     let Some((_g, a, b)) = two_nodes(None) else { return };
     let (route, alice) = (route(), token("alice"));
@@ -148,7 +153,6 @@ async fn pg_vcr_create_only_sequential() {
     assert_eq!(stored(&a, &route).sha256, sha_of(&ba), "the refused create-only must change nothing");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pg_vcr_create_only_concurrent() {
     let Some((_g, a, b)) = two_nodes(None) else { return };
     let alice = token("alice");
@@ -163,7 +167,6 @@ async fn pg_vcr_create_only_concurrent() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pg_vcr_policy_put_keeps_peer_reupload() {
     let Some((_g, a, b)) = two_nodes(None) else { return };
     let (route, alice) = (route(), token("alice"));
@@ -177,7 +180,6 @@ async fn pg_vcr_policy_put_keeps_peer_reupload() {
     assert!(rec.execute.iter().any(|e| e == "public"), "the policy write itself applied: {:?}", rec.execute);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pg_vcr_reupload_keeps_peer_policy() {
     let Some((_g, a, b)) = two_nodes(None) else { return };
     let (route, alice) = (route(), token("alice"));
@@ -191,7 +193,6 @@ async fn pg_vcr_reupload_keeps_peer_policy() {
     assert!(rec.execute.iter().any(|e| e == "public"), "A kept the policy it last saw and dropped B's write: {:?}", rec.execute);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pg_vcr_stale_if_match_refused() {
     let Some((_g, a, b)) = two_nodes(None) else { return };
     let (route, alice) = (route(), token("alice"));
@@ -205,7 +206,6 @@ async fn pg_vcr_stale_if_match_refused() {
     assert_eq!(s, StatusCode::PRECONDITION_FAILED, "B compared If-Match with its stale local policy tag");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pg_vcr_plain_post_cannot_take_peer_route() {
     let Some((_g, a, b)) = two_nodes(None) else { return };
     let (route, alice, bob) = (route(), token("alice"), token("bob"));
@@ -215,25 +215,25 @@ async fn pg_vcr_plain_post_cannot_take_peer_route() {
     assert_eq!(stored(&a, &route).owner, "alice", "the stored owner must stay alice");
 }
 
-/// Control (green before and after): a native default is never dropped by the route refresh.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+/// A native default is never dropped by the route refresh, and its key takes no write.
 async fn pg_vcr_native_default_survives_refresh() {
     let r = route();
     let Some((_g, _a, b)) = two_nodes(Some((&r, "alice"))) else { return };
     let alice = token("alice");
     let (s, body) = deploy(&b, &r, &alice, true, v1()).await;
-    assert_eq!(s, StatusCode::PRECONDITION_FAILED, "a native default counts as existing: {body}");
+    assert_eq!(s, StatusCode::FORBIDDEN, "a native's key takes no write: {body}");
+    assert!(body.contains("provided by the server"), "the native-key refusal: {body}");
     let (s, _, t) = send(&b, "GET", &format!("/v1/{r}"), &alice, None, &[], vec![]).await;
     assert_eq!(s, StatusCode::OK, "the native default must still resolve: {t}");
 }
 
 /// Coupled binding: the deploy takes the anchor's object lock AND the verb key in one `with_locks`
-/// call on PgCoordinator; one create-only wins and the backing object is made once.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn pg_vcr_create_only_auto_create_two_keys() {
-    let Some((_g, a, b)) = two_nodes_bound(None, crate::policy::ObjectBinding::AutoCreate) else { return };
+/// call on PgCoordinator; one create-only wins and the backing object is untouched.
+async fn pg_vcr_strict_create_only_two_keys() {
+    let Some((_g, a, b)) = two_nodes_bound(None, crate::policy::ObjectBinding::Strict) else { return };
     let alice = token("alice");
     let o = obj();
+    put_json(&a, &o, "alice").await;
     let r = format!("{o}:go");
     let ((sa, ba), (sb, bb)) = tokio::join!(deploy(&a, &r, &alice, true, v1()), deploy(&b, &r, &alice, true, v2()));
     let mut got = [sa, sb];
@@ -241,12 +241,11 @@ async fn pg_vcr_create_only_auto_create_two_keys() {
     assert_eq!(got, [StatusCode::CREATED, StatusCode::PRECONDITION_FAILED], "exactly one 201 and one 412 ({ba} / {bb})");
     assert!(
         a.store.list_objects().expect("list objects").iter().any(|p| p.trim_matches('/') == o),
-        "the winner's backing object exists"
+        "the backing object still exists"
     );
 }
 
 /// #1169: under a coupled binding reown takes the anchor's cluster lock, like every other management write.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pg_vcr_reown_waits_for_the_anchor_lock() {
     use crate::reown::{reown_verb_record, Env, MoveVerb, Progress, RecordMove, ReownRequest};
     struct Mover<'a>(&'a dyn Store);
@@ -300,7 +299,6 @@ async fn pg_vcr_reown_waits_for_the_anchor_lock() {
 }
 
 /// #1167: an instance-path write authorizes against the definition the STORE resolves, not this node's stale registry.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pg_vcr_instance_write_sees_peer_specific_definition() {
     let Some((_g, a, b)) = two_nodes(None) else { return };
     let (o, alice, bob) = (obj(), token("alice"), token("bob"));
@@ -334,7 +332,6 @@ fn declared(n: &Node, o: &str) -> usize {
     ["a", "b"].iter().map(|v| stored(n, &format!("{o}:{v}")).data_properties.len()).sum()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pg_vcr_props_conflict_across_nodes() {
     let Some((_g, a, b)) = two_nodes(None) else { return };
     let alice = token("alice");
@@ -385,7 +382,6 @@ async fn put_json(n: &Node, path: &str, who: &str) {
 }
 
 /// A verb deleted on A is not brought back by a policy, props, rollback or code write on B.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pg_vcr_stale_peer_writes_do_not_resurrect_a_deleted_verb() {
     let Some((_g, a, b)) = two_nodes(None) else { return };
     let alice = token("alice");
@@ -409,7 +405,6 @@ async fn pg_vcr_stale_peer_writes_do_not_resurrect_a_deleted_verb() {
 }
 
 /// After A reowns a verb, its former owner's writes on B are refused; the new owner's succeed.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pg_vcr_stale_peer_former_owner_cannot_undo_a_reown() {
     let Some((_g, a, b)) = two_nodes(None) else { return };
     let (route, alice, carol) = (route(), token("alice"), token("carol"));
@@ -427,7 +422,6 @@ async fn pg_vcr_stale_peer_former_owner_cannot_undo_a_reown() {
 
 /// A policy write on B after a peer's change keeps the peer's change, and the PUT's ETag is the
 /// committed row's.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pg_vcr_policy_etag_is_the_committed_rows_and_keeps_the_peer_change() {
     let Some((_g, a, b, mut spare)) = two_nodes_spare(None, crate::policy::ObjectBinding::Implicit, 1) else { return };
     let (route, alice) = (route(), token("alice"));
@@ -452,7 +446,6 @@ const RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// A management write waits for the verb's cluster lock (every spelling of a wildcard route shares
 /// the canonical key), and an unrelated advisory-lock key does not block it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pg_vcr_verb_lock_is_cluster_wide() {
     let Some((_g, a, _scope)) = one_node_with_lockers(crate::policy::ObjectBinding::Implicit, 1) else { return };
     let (alice, o) = (token("alice"), obj());
@@ -488,7 +481,6 @@ async fn pg_vcr_verb_lock_is_cluster_wide() {
 
 /// Under a coupled mode a management write waits for its anchor object's lock, so it cannot
 /// interleave with a DELETE of that object.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pg_vcr_strict_management_write_waits_for_its_anchor() {
     let Some((_g, a, _scope)) = one_node_with_lockers(crate::policy::ObjectBinding::Strict, 1) else { return };
     let (alice, tag) = (token("alice"), obj());
@@ -523,7 +515,6 @@ async fn pg_vcr_strict_management_write_waits_for_its_anchor() {
 
 /// A create-only deploy racing a DELETE of its anchor object, from two nodes: both finish, and a
 /// definition never outlives the object it hangs from.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pg_vcr_strict_create_only_races_a_delete_of_the_anchor() {
     let Some((_g, a, b)) = two_nodes_bound(None, crate::policy::ObjectBinding::Strict) else { return };
     let (a, b, alice) = (Arc::new(a), Arc::new(b), token("alice"));
@@ -544,7 +535,6 @@ async fn pg_vcr_strict_create_only_races_a_delete_of_the_anchor() {
 
 /// Under strict, a writer revoked on A cannot roll back from a stale B: rollback skips the
 /// ancestor-ownership check, so only the stored policy can refuse it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pg_vcr_strict_stale_peer_revoked_writer_rollback_refused() {
     let Some((_g, a, b)) = two_nodes_bound(None, crate::policy::ObjectBinding::Strict) else { return };
     let (alice, bob, tag) = (token("alice"), token("bob"), obj());
@@ -569,8 +559,12 @@ async fn pg_vcr_strict_stale_peer_revoked_writer_rollback_refused() {
 
 // ---- a verb whose stored code is gone (ADR-0016) ----------------------------------------------------
 
-/// Remove a code blob from the shared database, as a lost backup or a manual cleanup would.
+/// Remove a code blob from the shared database, as a lost backup or a manual cleanup would ([`unique_component`]).
 fn drop_blob(n: &Node, sha: &str) {
+    assert!(
+        sha != crate::store::sha256_hex(&v1()) && sha != crate::store::sha256_hex(&v2()),
+        "drop_blob on a shared fixture blob takes other tests' code (#1876)"
+    );
     let pool = n.backend.pool();
     let sha = sha.to_string();
     n.backend
@@ -582,18 +576,30 @@ fn drop_blob(n: &Node, sha: &str) {
 }
 
 /// Deploy `route` as alice on `a`, remove its blob, and let `b` learn the record: a reconcile fences it.
-async fn fenced_on(a: &Node, b: &Node, route: &str) -> String {
-    let (s, body) = deploy(a, route, &token("alice"), false, v1()).await;
+/// Returns the removed blob's sha and bytes.
+async fn fenced_on(a: &Node, b: &Node, route: &str) -> (String, Vec<u8>) {
+    let code = unique_component();
+    let (s, body) = deploy(a, route, &token("alice"), false, code.clone()).await;
     assert_eq!(s, StatusCode::CREATED, "{body}");
     let sha = sha_of(&body);
     drop_blob(a, &sha);
     crate::executors::Executor::reload_all(b.st.exec.as_ref());
     let (s, _, t) = send(b, "POST", &format!("/v1/{route}"), &token("alice"), None, &[], Vec::new()).await;
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "control: the verb whose code is gone answers 503: {t}");
-    sha
+    (sha, code)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+/// A verb deployed beforehand still takes a props write after a peer fixture fences its own verb (#1876).
+async fn pg_vcr_a_fixture_removing_its_blob_leaves_another_verbs_props_write_alone() {
+    let Some((_g, a, b)) = two_nodes(None) else { return };
+    let alice = token("alice");
+    let bystander = format!("{}:a", obj());
+    assert_eq!(deploy(&a, &bystander, &alice, false, v1()).await.0, StatusCode::CREATED);
+    fenced_on(&a, &b, &route()).await;
+    let (s, body) = props_put(&a, &bystander, &alice).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "a props write on a verb whose own code was never removed: {body}");
+}
+
 async fn pg_vcr_fenced_verb_can_be_deleted_only_by_its_owner() {
     let Some((_g, a, b)) = two_nodes(None) else { return };
     let (route, alice, bob) = (route(), token("alice"), token("bob"));
@@ -606,11 +612,10 @@ async fn pg_vcr_fenced_verb_can_be_deleted_only_by_its_owner() {
     assert!(a.store.deployment(&route).unwrap().is_none(), "the record survived the owner's delete");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pg_vcr_fenced_verb_can_be_redeployed_only_by_its_owner() {
     let Some((_g, a, b)) = two_nodes(None) else { return };
     let (route, alice, bob) = (route(), token("alice"), token("bob"));
-    let sha = fenced_on(&a, &b, &route).await;
+    let (sha, _) = fenced_on(&a, &b, &route).await;
     let (s, t) = deploy(&b, &route, &bob, false, v2()).await;
     assert!(!s.is_success(), "a non-owner redeployed over a fenced verb: {s} {t}");
     assert_eq!(stored(&a, &route).sha256, sha, "a refused redeploy changed the record");
@@ -621,24 +626,22 @@ async fn pg_vcr_fenced_verb_can_be_redeployed_only_by_its_owner() {
 }
 
 /// A fenced verb on a reconcile once its code is readable again: the fence lifts with no redeploy.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pg_vcr_fenced_verb_runs_again_when_the_next_reconcile_reads_its_code() {
     let Some((_g, a, b)) = two_nodes(None) else { return };
     let (route, alice) = (route(), token("alice"));
-    let sha = fenced_on(&a, &b, &route).await;
-    a.store.put_blob(&sha, &v1()).expect("restore the blob");
+    let (sha, code) = fenced_on(&a, &b, &route).await;
+    a.store.put_blob(&sha, &code).expect("restore the blob");
     crate::executors::Executor::reload_all(b.st.exec.as_ref());
     let (s, _, t) = send(&b, "POST", &format!("/v1/{route}"), &alice, None, &[], Vec::new()).await;
     assert!(s.is_success(), "the reconcile did not lift the fence: {s} {t}");
 }
 
 /// A server that restarts while a blob is gone still applies the verb's declared property ACLs.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pg_vcr_restarted_server_hides_a_declared_property_when_the_declaring_blob_is_gone() {
     let Some((_g, a, _b, mut budget)) = two_nodes_spare(None, crate::policy::ObjectBinding::Implicit, 1) else { return };
     let (alice, bob, tag) = (token("alice"), token("bob"), obj());
     let route = format!("{tag}/%7Bid%7D:open");
-    let (s, body) = deploy(&a, &route, &alice, false, v1()).await;
+    let (s, body) = deploy(&a, &route, &alice, false, unique_component()).await;
     assert_eq!(s, StatusCode::CREATED, "{body}");
     let props = json!({"dataProperties": [{"name": "secret", "acl": {"read": ["owner"], "write": ["owner"]}}]});
     let (s, _, t) = send(&a, "PUT", &format!("/v1/{route}/props"), &alice, Some("application/json"), &[], props.to_string().into_bytes()).await;
@@ -654,4 +657,51 @@ async fn pg_vcr_restarted_server_hides_a_declared_property_when_the_declaring_bl
     assert!(!t.contains("S3CRET-1769"), "a restarted server served an owner-only property after the declaring blob went missing: {t}");
     let (_, _, own) = send(&restarted, "GET", &format!("/v1/{tag}/1"), &alice, None, &[], Vec::new()).await;
     assert!(own.contains("S3CRET-1769"), "control: the owner still reads it: {own}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_vcr_create_only_and_policy_merge_cases() {
+    crate::tests::test_support::run_async_cases!(
+        pg_vcr_create_only_sequential,
+        pg_vcr_create_only_concurrent,
+        pg_vcr_policy_put_keeps_peer_reupload,
+        pg_vcr_reupload_keeps_peer_policy,
+        pg_vcr_stale_if_match_refused,
+        pg_vcr_plain_post_cannot_take_peer_route,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_vcr_refresh_strict_keys_and_reown_cases() {
+    crate::tests::test_support::run_async_cases!(
+        pg_vcr_native_default_survives_refresh,
+        pg_vcr_strict_create_only_two_keys,
+        pg_vcr_reown_waits_for_the_anchor_lock,
+        pg_vcr_instance_write_sees_peer_specific_definition,
+        pg_vcr_props_conflict_across_nodes,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_vcr_stale_peer_and_cluster_lock_cases() {
+    crate::tests::test_support::run_async_cases!(
+        pg_vcr_stale_peer_writes_do_not_resurrect_a_deleted_verb,
+        pg_vcr_stale_peer_former_owner_cannot_undo_a_reown,
+        pg_vcr_policy_etag_is_the_committed_rows_and_keeps_the_peer_change,
+        pg_vcr_verb_lock_is_cluster_wide,
+        pg_vcr_strict_management_write_waits_for_its_anchor,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_vcr_strict_races_and_fenced_verb_cases() {
+    crate::tests::test_support::run_async_cases!(
+        pg_vcr_strict_create_only_races_a_delete_of_the_anchor,
+        pg_vcr_strict_stale_peer_revoked_writer_rollback_refused,
+        pg_vcr_a_fixture_removing_its_blob_leaves_another_verbs_props_write_alone,
+        pg_vcr_fenced_verb_can_be_deleted_only_by_its_owner,
+        pg_vcr_fenced_verb_can_be_redeployed_only_by_its_owner,
+        pg_vcr_fenced_verb_runs_again_when_the_next_reconcile_reads_its_code,
+        pg_vcr_restarted_server_hides_a_declared_property_when_the_declaring_blob_is_gone,
+    );
 }

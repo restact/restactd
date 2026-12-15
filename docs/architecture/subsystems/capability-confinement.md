@@ -16,10 +16,12 @@ sources:
   - path: spec/decisions/0022-review-hardening-decisions.md
   - path: spec/decisions/0023-object-data-capability.md
   - path: spec/decisions/0044-runs-as-owner.md
+  - path: spec/decisions/0196-lent-authority-runs-only-owner-written-code.md
   - path: spec/decisions/0046-atomic-invocation-consistency.md
   - path: scripts/spike-smoke.sh
   - path: scripts/auth-test.sh
   - path: host/src/identity.rs
+  - path: host/src/write_scope.rs
   - path: spec/decisions/0173-pairwise-caller-identity.md
 ---
 
@@ -29,7 +31,7 @@ The threat model is **untrusted, possibly malicious uploads** (ADR-0003). A verb
 (ADR-0008): effective authority is the caller's authority intersected with the verb's declared
 capabilities and the object/verb policy. The one deliberate exception is `?runs_as=owner`
 (ADR-0044), which switches to the owner's subject-only principal (`registrant_principal` in
-`host/src/wasm_exec.rs`) only AFTER the execute check has passed against the real caller.
+`host/src/wasm_exec.rs`) only AFTER the execute check has passed against the real caller. That narrows C1 for what the switched frame composes: a frame whose authority is lent (below a `runs_as=owner` switch or a hook's root, or in a schedule or subscription firing) runs a verb that does not switch itself only when `DeployedVerb.code_writer` shows its owner wrote the current code with a full-authority credential (ADR-0196; the check is in `invoke_core_resolved`, before the switch).
 
 **C1 — the `object` capability never exceeds the caller.** The bound `get`/`set`/`remove` and
 `get-at`/`remove-at` resolve through `ExecCtx::buffered_prop_read_checked` / `buffered_prop_write_check` / `object_get_at_checked` in
@@ -40,6 +42,7 @@ property's ACL registry-wide against the object's `$owner` — identical to the 
 `check_object_write` / `check_object_size` (data.rs), shared verbatim by the data plane, the
 buffered capability checks, and the ADR-0046 atomic commit (`persist_atomic` in wasm_exec.rs).
 A change to authorization belongs in that shared core, never in one caller of it.
+One rule is deliberately applied at every call site instead, through one helper: the invocation write scope (ADR-0187). It is not authorization of the caller, it is a deny-only bound the caller sets on one request, and it must also cover writes the shared core never sees (`event.publish`, the `runs_as` switch, a typed connector call). `write_scope_refusal`, beside `write_stateless_refusal` in `data.rs`, is the single predicate for a write by path: every write import and `publish` ask it. The `runs_as` switch in `invoke_core` and the connector call ask `TreeWriteScope::admits_owner` instead, since they decide on the owner of the verb or connector, not a path. The commit re-asks `write_scope_refusal` for each written object as a backstop. A new write function added without the call is unscoped, so the per-function cells in `scripts/verb-contract-test.sh` are its guard.
 Property values are typed JSON (ADR-0136): every writer (data plane, verb `set`/`set-at`/`set-at-if`, native `set_value`, lifecycle) passes `canonical_json::normalize_value` in `host/src/canonical_json.rs`, the single admission point for the I-JSON number rule and the `MAX_VALUE_DEPTH` bound (64 levels, a constant, not an environment variable); typed values grant no authority.
 
 **C2 — function purity.** Each frame carries its verb kind; a `function` may not mutate observable
