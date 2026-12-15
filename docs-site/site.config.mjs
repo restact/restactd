@@ -1,8 +1,9 @@
 /* Site-wide configuration for the restactd documentation site.
  *
- * INDEXABLE is the single switch for search-engine visibility, mirroring restact-site. When it
- * is false, astro.config.mjs adds `<meta name="robots" content="noindex, nofollow">` to every page
- * and the build writes a disallow-all dist/robots.txt (the inline integration in astro.config.mjs). */
+ * INDEXABLE is the switch for search-engine visibility, mirroring restact-site. It applies only to
+ * a build for https://restact.org (DOCS_SITE). Otherwise, or when it is false, astro.config.mjs adds
+ * `<meta name="robots" content="noindex, nofollow">` to every page and the build writes a
+ * disallow-all dist/robots.txt (the inline integration in astro.config.mjs). */
 export const INDEXABLE = true;
 
 export const SITE_TITLE = 'restactd';

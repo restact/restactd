@@ -25,6 +25,9 @@ import {
    actions/configure-pages. The defaults are that same deployed shape, so a local build matches. */
 const site = process.env.DOCS_SITE ?? 'https://restact.github.io';
 const base = process.env.DOCS_BASE ?? '/restactd';
+/* Only the restact.org build is indexable; the GitHub Pages mirror of main stays out of search, so
+   the two copies never compete. */
+const indexable = INDEXABLE && site === 'https://restact.org';
 
 const manifest = JSON.parse(
   readFileSync(fileURLToPath(new URL('./content.manifest.json', import.meta.url)), 'utf8'),
@@ -83,7 +86,7 @@ const robotsTxt = {
   name: 'restactd:robots',
   hooks: {
     'astro:build:done': (/** @type {{ dir: URL }} */ { dir }) => {
-      const body = INDEXABLE ? 'User-agent: *\nAllow: /\n' : 'User-agent: *\nDisallow: /\n';
+      const body = indexable ? 'User-agent: *\nAllow: /\n' : 'User-agent: *\nDisallow: /\n';
       writeFileSync(new URL('robots.txt', dir), body);
     },
   },
@@ -170,7 +173,7 @@ export default defineConfig({
         // Adds the deployment base to the hero action links (see the component).
         Hero: './src/components/Hero.astro',
       },
-      head: INDEXABLE
+      head: indexable
         ? []
         : [{ tag: 'meta', attrs: { name: 'robots', content: 'noindex, nofollow' } }],
       sidebar: buildSidebar(manifest),
