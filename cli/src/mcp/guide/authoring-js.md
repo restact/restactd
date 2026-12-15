@@ -71,7 +71,7 @@ way (declared `calls`, property ACLs, grants, policy) regardless of language:
 
 ### Examples
 
-**Hello (string echo):**
+**Hello (string echo; deploy with `produces: "text/plain"`, since a verb deployed without `produces` declares `application/json` and a bare string is not JSON):**
 
 ```js
 function invoke(input) {
