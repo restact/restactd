@@ -635,9 +635,9 @@ async fn t1b_u12_a_waiting_deploy_holds_no_wasm_permit() {
     let (s1, s2) = (r.st.clone(), r.st.clone());
     let a =
         tokio::spawn(async move { deploy(&s1, "alice", &wat_unique(5), Some(Duration::from_secs(30))).await.status });
-    until("the slot is held", Duration::from_secs(5), || !pids(r.dir.path()).is_empty()).await;
+    until("the first child is counted", CHILD_WAIT, || read_lines(&r.dir.path().join("COUNT")) == 1).await;
     let b = tokio::spawn(async move { deploy(&s2, "bob", &wat_unique(6), Some(Duration::from_secs(30))).await.status });
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    until("the second deploy is queued", CHILD_WAIT, || r.sched.waiting() == 1).await;
     assert_eq!(
         read_lines(&r.dir.path().join("COUNT")),
         1,
