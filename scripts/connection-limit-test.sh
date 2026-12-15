@@ -558,6 +558,7 @@ boot_b() {
   HOST=
 }
 
+# An isolating host also plans fd headroom for its workers, which moves the open-file plan and the cap A1/A6/A7 assert.
 for backend in inproc isolation; do
   extra=()
   [ "$backend" = isolation ] && extra=(RESTACT_ISOLATION=process)
@@ -590,14 +591,10 @@ refusal() {  # refusal VAR VALUE [ALSO_NAMED_VAR]
   ok "$var=$(printf %q "$val") is refused at boot (exit $rc)"
 }
 
-say "boot refusals"
-for v in '' '-1' '1k' 'OFF' '99999999999999999999' $'\x1b[31m'; do refusal RESTACT_MAX_CONNECTIONS "$v"; done
-for v in '' '-1' '1k' 'OFF' '99999999999999999999' $'\x1b[31m'; do refusal RESTACT_MAX_CONNECTIONS_PER_SOURCE "$v"; done
+say "boot refusals (representative smoke checks; Rust unit tests cover every malformed value)"
+refusal RESTACT_MAX_CONNECTIONS $'\x1b[31m'
 refusal RESTACT_MAX_CONNECTIONS_PER_SOURCE 1025 RESTACT_MAX_CONNECTIONS
-for var in RESTACT_HEADER_READ_TIMEOUT_MS RESTACT_SEND_TIMEOUT_MS; do
-  for v in 999 86400001 75s; do refusal "$var" "$v"; done
-done
-for v in "0.0.0.0:$PPORT" "127.0.0.1:0" "localhost:$PPORT"; do refusal RESTACT_PROBE_BIND "$v"; done
+for var in RESTACT_HEADER_READ_TIMEOUT_MS RESTACT_SEND_TIMEOUT_MS; do refusal "$var" 999; done
 refusal RESTACT_PROBE_BIND "127.0.0.1:$PORT" RESTACT_BIND
 
 say "RESTACT_PROBE_BIND=off starts and the boot line says so"

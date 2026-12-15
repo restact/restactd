@@ -90,10 +90,12 @@ pub(super) fn case_with_stack(test: &str, script: String, big_stack: bool) {
         .envs(big_stack.then_some((BIG_STACK, "1")))
         .output()
         .expect("spawn the child");
-    if out.status.success() {
+    // A filter that matches no test exits 0, so the child must report its one test ran and passed.
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if out.status.success() && stdout.lines().any(|l| l.trim() == "running 1 test") && stdout.contains("1 passed; 0 failed") {
         return;
     }
-    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let text = format!("{}{}", stdout, String::from_utf8_lossy(&out.stderr));
     let tail: Vec<&str> = text.lines().rev().take(6).collect();
     let tail = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
     match out.status.signal() {

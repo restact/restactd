@@ -16,7 +16,7 @@
 //!
 //! Every behaviour test loops [`backends`] (Mem, Fs and, under `--features postgres` with
 //! `RESTACT_DATABASE_URL`, PostgreSQL). Tests that count lifecycle hooks need the JS runner and print a
-//! SKIP without it. Process isolation is covered black-box by `scripts/remove-test.sh`.
+//! SKIP without it. Process isolation is covered black-box by `scripts/cas-test.sh`.
 //!
 //! A bounded credential (a path-scoped sub-token) cannot reach `remove-at`: sub-tokens may not
 //! invoke verbs and delegated grants carry no path bounds. So there is no verb-tier test that a
@@ -428,7 +428,6 @@ impl Fx {
 // Discovery
 // ---------------------------------------------------------------------------------------------
 
-#[tokio::test]
 async fn vr_discovery_advertises_object_remove() {
     for b in backends() {
         let fx = Fx::new(b.store.clone(), false, None).await;
@@ -454,7 +453,6 @@ fn vr_schema_declares_object_remove() {
 // D1: the order of checks
 // ---------------------------------------------------------------------------------------------
 
-#[tokio::test]
 async fn vr_remove_unsets_a_bound_property_and_leaves_the_rest() {
     for b in backends() {
         let n = b.name;
@@ -469,7 +467,6 @@ async fn vr_remove_unsets_a_bound_property_and_leaves_the_rest() {
 }
 
 /// A removal of a property that is not set succeeds and changes nothing: no stamp, no event, no new ETag.
-#[tokio::test]
 async fn vr_removing_an_unset_property_succeeds_and_leaves_no_trace() {
     for b in backends() {
         let n = b.name;
@@ -487,7 +484,6 @@ async fn vr_removing_an_unset_property_succeeds_and_leaves_no_trace() {
 }
 
 /// D1 step 1: a verb without the `object` grant gets `forbidden`, as `set` does.
-#[tokio::test]
 async fn vr_without_the_object_grant_remove_is_forbidden() {
     for b in backends() {
         let n = b.name;
@@ -505,7 +501,6 @@ async fn vr_without_the_object_grant_remove_is_forbidden() {
 }
 
 /// D1 step 2: a `function` verb gets `forbidden-side-effect`, and nothing is buffered or written.
-#[tokio::test]
 async fn vr_a_function_verb_gets_forbidden_side_effect() {
     for b in backends() {
         let n = b.name;
@@ -524,9 +519,20 @@ async fn vr_a_function_verb_gets_forbidden_side_effect() {
     }
 }
 
+#[test]
+fn vr_discovery_advertises_unsets_unset_object_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        vr_discovery_advertises_object_remove,
+        vr_remove_unsets_a_bound_property_and_leaves_the_rest,
+        vr_removing_an_unset_property_succeeds_and_leaves_no_trace,
+        vr_without_the_object_grant_remove_is_forbidden,
+        vr_a_function_verb_gets_forbidden_side_effect,
+    );
+}
+
 /// D1 step 3: reserved and unaddressable names are refused exactly as `set` and `set-at` refuse them,
 /// and no verb removes `$policy`.
-#[tokio::test]
 async fn vr_reserved_names_and_bad_paths_are_forbidden() {
     for b in backends() {
         let n = b.name;
@@ -558,7 +564,6 @@ async fn vr_reserved_names_and_bad_paths_are_forbidden() {
 }
 
 /// D1 step 4: a removal never creates an object; the answer is `not-found`.
-#[tokio::test]
 async fn vr_remove_on_a_free_path_is_not_found_and_creates_nothing() {
     for b in backends() {
         let n = b.name;
@@ -578,7 +583,6 @@ async fn vr_remove_on_a_free_path_is_not_found_and_creates_nothing() {
 
 /// D1 step 4 reads the invocation's view: a `set` earlier in the same invocation makes the object exist
 /// for the removal, yet the whole is a no-op that creates no object (D5).
-#[tokio::test]
 async fn vr_set_then_remove_on_a_fresh_object_creates_nothing() {
     for atomic in [false, true] {
         for b in backends() {
@@ -605,7 +609,6 @@ async fn vr_set_then_remove_on_a_fresh_object_creates_nothing() {
 // ---------------------------------------------------------------------------------------------
 
 /// Bound path: `set n`, `remove n`, then a removal of another name answers `not-found`.
-#[tokio::test]
 async fn vr1487_a_bound_set_then_remove_leaves_no_object_in_view() {
     for atomic in [false, true] {
         for b in backends() {
@@ -625,8 +628,18 @@ async fn vr1487_a_bound_set_then_remove_leaves_no_object_in_view() {
     }
 }
 
+#[test]
+fn vr_reserved_names_free_remove_bound_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        vr_reserved_names_and_bad_paths_are_forbidden,
+        vr_remove_on_a_free_path_is_not_found_and_creates_nothing,
+        vr_set_then_remove_on_a_fresh_object_creates_nothing,
+        vr1487_a_bound_set_then_remove_leaves_no_object_in_view,
+    );
+}
+
 /// Every buffered property cancelled, in either order of removal: still no object in view, none created.
-#[tokio::test]
 async fn vr1487_a_bound_set_set_remove_remove_leaves_no_object_in_view_and_creates_none() {
     for atomic in [false, true] {
         for b in backends() {
@@ -646,7 +659,6 @@ async fn vr1487_a_bound_set_set_remove_remove_leaves_no_object_in_view_and_creat
 }
 
 /// Guard: a property that is still set keeps the object in view and the commit creates it.
-#[tokio::test]
 async fn vr1487_a_bound_object_with_a_property_left_set_stays_in_view_and_is_created() {
     for atomic in [false, true] {
         for b in backends() {
@@ -661,7 +673,6 @@ async fn vr1487_a_bound_object_with_a_property_left_set_stays_in_view_and_is_cre
 }
 
 /// A foreign free path under atomic-invocation: the same rule through `set-at` / `remove-at`.
-#[tokio::test]
 async fn vr1487_atomic_a_foreign_set_at_then_remove_at_leaves_no_object_in_view() {
     for b in backends() {
         let n = b.name;
@@ -681,7 +692,6 @@ async fn vr1487_atomic_a_foreign_set_at_then_remove_at_leaves_no_object_in_view(
 
 /// Guard and negative at a foreign path: a property left set keeps it in view and the commit creates it;
 /// with every property removed the commit creates none and the last removal is `not-found`.
-#[tokio::test]
 async fn vr1487_atomic_a_foreign_path_follows_its_remaining_properties() {
     for b in backends() {
         let n = b.name;
@@ -699,6 +709,17 @@ async fn vr1487_atomic_a_foreign_path_follows_its_remaining_properties() {
     }
 }
 
+#[test]
+fn vr1487_a_bound_object_foreign_path_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        vr1487_a_bound_set_set_remove_remove_leaves_no_object_in_view_and_creates_none,
+        vr1487_a_bound_object_with_a_property_left_set_stays_in_view_and_is_created,
+        vr1487_atomic_a_foreign_set_at_then_remove_at_leaves_no_object_in_view,
+        vr1487_atomic_a_foreign_path_follows_its_remaining_properties,
+    );
+}
+
 /// The per-owner object-count cap counts only paths that commit as an object. Bob's cap is one, so a
 /// cancelled path must not use it up.
 fn capped_one() -> Arc<dyn Store> {
@@ -707,7 +728,6 @@ fn capped_one() -> Arc<dyn Store> {
 
 /// Control for the cap cells: two real creations against a cap of one are refused, so the cells below
 /// fail for the miscount and not because the cap is not enforced.
-#[tokio::test]
 async fn vr1487_cap_control_two_real_creations_exceed_a_cap_of_one() {
     for atomic in [false, true] {
         let n = format!("atomic={atomic}");
@@ -720,7 +740,6 @@ async fn vr1487_cap_control_two_real_creations_exceed_a_cap_of_one() {
 }
 
 /// A bound `set` then `remove` is not a pending create for the foreign write that follows.
-#[tokio::test]
 async fn vr1487_cap_a_cancelled_bound_path_is_not_a_pending_create() {
     for atomic in [false, true] {
         let n = format!("atomic={atomic}");
@@ -735,7 +754,6 @@ async fn vr1487_cap_a_cancelled_bound_path_is_not_a_pending_create() {
 }
 
 /// A cancelled foreign path is not a pending create for a later foreign creation.
-#[tokio::test]
 async fn vr1487_atomic_cap_a_cancelled_foreign_path_is_not_a_pending_create() {
     let fx = Fx::new(capped_one(), true, None).await;
     let (home, p, q) = (fx.p("c2-home"), fx.p("c2-cancelled"), fx.p("c2-real"));
@@ -747,7 +765,6 @@ async fn vr1487_atomic_cap_a_cancelled_foreign_path_is_not_a_pending_create() {
 }
 
 /// The same cancelled foreign path, then the bound creation.
-#[tokio::test]
 async fn vr1487_atomic_cap_a_cancelled_foreign_path_does_not_block_the_bound_creation() {
     let fx = Fx::new(capped_one(), true, None).await;
     let (bound, p) = (fx.p("c3-bound"), fx.p("c3-cancelled"));
@@ -757,10 +774,20 @@ async fn vr1487_atomic_cap_a_cancelled_foreign_path_does_not_block_the_bound_cre
     assert_eq!(fx.members(&bound).await, json!({"a":"1"}));
 }
 
+#[test]
+fn vr1487_cap_control_cancelled_foreign_path_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        vr1487_cap_control_two_real_creations_exceed_a_cap_of_one,
+        vr1487_cap_a_cancelled_bound_path_is_not_a_pending_create,
+        vr1487_atomic_cap_a_cancelled_foreign_path_is_not_a_pending_create,
+        vr1487_atomic_cap_a_cancelled_foreign_path_does_not_block_the_bound_creation,
+    );
+}
+
 /// Guard: after a cancelled `set`/`remove`, the invocation's other reads answer as at an untouched free
 /// path. The foreign half is atomic-invocation only: at `conditional` a `set-at` commits at the call, so
 /// there is no buffered path to cancel.
-#[tokio::test]
 async fn vr1487_reads_after_a_cancelled_set_and_remove_match_an_untouched_free_path() {
     for atomic in [false, true] {
         for b in backends() {
@@ -785,7 +812,6 @@ async fn vr1487_reads_after_a_cancelled_set_and_remove_match_an_untouched_free_p
 /// A cancelled path's cached creation admission is forgotten: re-creating it re-runs the owner-count
 /// check, so with a cap of one the second real creation is refused at the call, as if the cancelled pair
 /// never ran, and the other creation still commits.
-#[tokio::test]
 async fn vr1487_cap_a_recreated_bound_path_is_counted_again() {
     for atomic in [false, true] {
         let n = format!("atomic={atomic}");
@@ -799,7 +825,6 @@ async fn vr1487_cap_a_recreated_bound_path_is_counted_again() {
     }
 }
 
-#[tokio::test]
 async fn vr1487_atomic_cap_a_recreated_foreign_path_is_counted_again_after_a_bound_creation() {
     let fx = Fx::new(capped_one(), true, None).await;
     let (bound, p) = (fx.p("c5-bound"), fx.p("c5-cancelled"));
@@ -810,7 +835,6 @@ async fn vr1487_atomic_cap_a_recreated_foreign_path_is_counted_again_after_a_bou
     assert_eq!(fx.get(Some(&fx.alice), &p).await.status, StatusCode::NOT_FOUND);
 }
 
-#[tokio::test]
 async fn vr1487_atomic_cap_a_recreated_foreign_path_is_counted_again_after_another_foreign_creation() {
     let fx = Fx::new(capped_one(), true, None).await;
     let (home, p, q) = (fx.p("c6-home"), fx.p("c6-cancelled"), fx.p("c6-real"));
@@ -821,9 +845,19 @@ async fn vr1487_atomic_cap_a_recreated_foreign_path_is_counted_again_after_anoth
     assert_eq!(fx.get(Some(&fx.alice), &p).await.status, StatusCode::NOT_FOUND);
 }
 
+#[test]
+fn vr1487_reads_after_recreated_foreign_path_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        vr1487_reads_after_a_cancelled_set_and_remove_match_an_untouched_free_path,
+        vr1487_cap_a_recreated_bound_path_is_counted_again,
+        vr1487_atomic_cap_a_recreated_foreign_path_is_counted_again_after_a_bound_creation,
+        vr1487_atomic_cap_a_recreated_foreign_path_is_counted_again_after_another_foreign_creation,
+    );
+}
+
 /// D1 step 4: a bound `remove` of a `shared` name skips the existence check, and clears the verb's
 /// shared state, which is keyed on the definition and not on `this`.
-#[tokio::test]
 async fn vr_bound_remove_of_a_shared_name_clears_the_shared_state() {
     for b in backends() {
         let n = b.name;
@@ -845,7 +879,6 @@ async fn vr_bound_remove_of_a_shared_name_clears_the_shared_state() {
 
 /// D1 step 3 and 5: a foreign `remove-at` refuses a `shared` name, and a shared name's own write ACL
 /// decides a bound `remove`.
-#[tokio::test]
 async fn vr_shared_names_follow_set() {
     for b in backends() {
         let n = b.name;
@@ -865,7 +898,6 @@ async fn vr_shared_names_follow_set() {
 }
 
 /// D1 step 5: a reader without write gets `forbidden`; a non-reader gets the answer of a free path.
-#[tokio::test]
 async fn vr_a_non_reader_gets_the_free_path_answer_and_a_reader_gets_forbidden() {
     for b in backends() {
         let n = b.name;
@@ -897,7 +929,6 @@ async fn vr_a_non_reader_gets_the_free_path_answer_and_a_reader_gets_forbidden()
 
 /// A bound removal by a non-reader never reveals that the object exists: every refusal at an
 /// existing hidden object is the free path's `not-found`, whatever the declared write ACL says.
-#[tokio::test]
 async fn vr_a_bound_removal_by_a_non_reader_is_the_free_path_answer_for_every_refusal() {
     for atomic in [false, true] {
         for b in backends() {
@@ -919,10 +950,20 @@ async fn vr_a_bound_removal_by_a_non_reader_is_the_free_path_answer_for_every_re
     }
 }
 
+#[test]
+fn vr_bound_remove_names_reader_removal_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        vr_bound_remove_of_a_shared_name_clears_the_shared_state,
+        vr_shared_names_follow_set,
+        vr_a_non_reader_gets_the_free_path_answer_and_a_reader_gets_forbidden,
+        vr_a_bound_removal_by_a_non_reader_is_the_free_path_answer_for_every_refusal,
+    );
+}
+
 /// Under atomic invocation a foreign `remove-at` runs the creation gate at the call, as `set-at`
 /// does: an ownerless legacy object under no governing anchor is refused at the call with the
 /// same answer, not accepted and then lost when the commit gate discards the write set.
-#[tokio::test]
 async fn vr_atomic_remove_at_runs_the_creation_gate_at_the_call_like_set_at() {
     for b in backends() {
         let n = b.name;
@@ -941,7 +982,6 @@ async fn vr_atomic_remove_at_runs_the_creation_gate_at_the_call_like_set_at() {
 
 /// Authority is decided before `final` and before presence: a caller without authority learns nothing
 /// about what is stored.
-#[tokio::test]
 async fn vr_authority_is_decided_before_final_and_presence() {
     for b in backends() {
         let n = b.name;
@@ -959,7 +999,6 @@ async fn vr_authority_is_decided_before_final_and_presence() {
 }
 
 /// D1 step 5: a declared write ACL refuses a removal as it refuses a set.
-#[tokio::test]
 async fn vr_a_declared_write_acl_refuses_removal() {
     for b in backends() {
         let n = b.name;
@@ -979,7 +1018,6 @@ async fn vr_a_declared_write_acl_refuses_removal() {
 
 /// D1 step 6: a `final` property that is set gives `property-final`; an unset one is a no-op that
 /// leaves the write-once slot open.
-#[tokio::test]
 async fn vr_a_set_final_property_gives_property_final_and_an_unset_one_is_a_no_op() {
     for b in backends() {
         let n = b.name;
@@ -1001,11 +1039,21 @@ async fn vr_a_set_final_property_gives_property_final_and_an_unset_one_is_a_no_o
     }
 }
 
+#[test]
+fn vr_atomic_remove_decided_declared_final_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        vr_atomic_remove_at_runs_the_creation_gate_at_the_call_like_set_at,
+        vr_authority_is_decided_before_final_and_presence,
+        vr_a_declared_write_acl_refuses_removal,
+        vr_a_set_final_property_gives_property_final_and_an_unset_one_is_a_no_op,
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 // D5: consistency, default level
 // ---------------------------------------------------------------------------------------------
 
-#[tokio::test]
 async fn vr_default_level_a_buffered_remove_is_discarded_on_a_trap_and_a_foreign_one_survives() {
     for b in backends() {
         let n = b.name;
@@ -1028,7 +1076,6 @@ async fn vr_default_level_a_buffered_remove_is_discarded_on_a_trap_and_a_foreign
     }
 }
 
-#[tokio::test]
 async fn vr_last_call_wins_and_reads_see_the_removal() {
     for b in backends() {
         let n = b.name;
@@ -1047,7 +1094,6 @@ async fn vr_last_call_wins_and_reads_see_the_removal() {
 }
 
 /// After a removal an `inherit` property reads as the inherited value, then as its default.
-#[tokio::test]
 async fn vr_a_removed_inherit_property_reads_as_the_inherited_value_then_the_default() {
     for b in backends() {
         let n = b.name;
@@ -1064,7 +1110,6 @@ async fn vr_a_removed_inherit_property_reads_as_the_inherited_value_then_the_def
 }
 
 /// A racing protection change drops the one removal it refuses, with a warning, and the other names commit.
-#[tokio::test]
 async fn vr_default_level_a_racing_final_drops_one_removal_with_a_warning() {
     for b in backends() {
         let n = b.name;
@@ -1097,8 +1142,18 @@ async fn vr_default_level_a_racing_final_drops_one_removal_with_a_warning() {
     }
 }
 
+#[test]
+fn vr_default_level_call_removed_racing_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        vr_default_level_a_buffered_remove_is_discarded_on_a_trap_and_a_foreign_one_survives,
+        vr_last_call_wins_and_reads_see_the_removal,
+        vr_a_removed_inherit_property_reads_as_the_inherited_value_then_the_default,
+        vr_default_level_a_racing_final_drops_one_removal_with_a_warning,
+    );
+}
+
 /// When every name in a commit is dropped, nothing is stored, stamped, published or hooked.
-#[tokio::test]
 async fn vr_a_commit_whose_every_removal_was_refused_leaves_no_trace() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
@@ -1135,7 +1190,6 @@ async fn vr_a_commit_whose_every_removal_was_refused_leaves_no_trace() {
 
 /// A removal of a property that another writer removed first has no effect at commit: no stamp by the
 /// verb, no extra event, no extra hook.
-#[tokio::test]
 async fn vr_a_removal_that_finds_the_property_already_gone_has_no_effect() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
@@ -1165,7 +1219,6 @@ async fn vr_a_removal_that_finds_the_property_already_gone_has_no_effect() {
 // D5: atomic-invocation
 // ---------------------------------------------------------------------------------------------
 
-#[tokio::test]
 async fn vr_atomic_bound_and_foreign_removals_commit_together_or_not_at_all() {
     for b in backends() {
         let n = b.name;
@@ -1184,7 +1237,6 @@ async fn vr_atomic_bound_and_foreign_removals_commit_together_or_not_at_all() {
     }
 }
 
-#[tokio::test]
 async fn vr_atomic_get_at_sees_a_buffered_foreign_removal_before_it_commits() {
     for b in backends() {
         let n = b.name;
@@ -1198,8 +1250,18 @@ async fn vr_atomic_get_at_sees_a_buffered_foreign_removal_before_it_commits() {
     }
 }
 
+#[test]
+fn vr_a_commit_removal_bound_sees_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        vr_a_commit_whose_every_removal_was_refused_leaves_no_trace,
+        vr_a_removal_that_finds_the_property_already_gone_has_no_effect,
+        vr_atomic_bound_and_foreign_removals_commit_together_or_not_at_all,
+        vr_atomic_get_at_sees_a_buffered_foreign_removal_before_it_commits,
+    );
+}
+
 /// A foreign removal counts toward the 32-path cap with a foreign set, once per path.
-#[tokio::test]
 async fn vr_atomic_removals_count_toward_the_32_path_cap() {
     for b in backends() {
         let n = b.name;
@@ -1229,7 +1291,6 @@ async fn vr_atomic_removals_count_toward_the_32_path_cap() {
 
 /// The 33-path cap is the same kind of limit as the per-object cap, so it carries the same
 /// code, `object-too-large`, and the 413 that goes with it.
-#[tokio::test]
 async fn vr_atomic_path_cap_refusal_is_object_too_large() {
     for b in backends() {
         let n = b.name;
@@ -1247,7 +1308,6 @@ async fn vr_atomic_path_cap_refusal_is_object_too_large() {
 }
 
 /// A removal the commit refuses discards the whole write set, as a refused `set-at` does.
-#[tokio::test]
 async fn vr_atomic_a_removal_refused_at_commit_discards_everything() {
     for b in backends() {
         let n = b.name;
@@ -1278,7 +1338,6 @@ async fn vr_atomic_a_removal_refused_at_commit_discards_everything() {
 }
 
 /// An object deleted while the verb ran is not a refusal: its removals simply have no effect.
-#[tokio::test]
 async fn vr_atomic_an_object_deleted_meanwhile_is_not_a_refusal() {
     for b in backends() {
         let n = b.name;
@@ -1299,11 +1358,21 @@ async fn vr_atomic_an_object_deleted_meanwhile_is_not_a_refusal() {
     }
 }
 
+#[test]
+fn vr_atomic_removals_path_removal_object_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        vr_atomic_removals_count_toward_the_32_path_cap,
+        vr_atomic_path_cap_refusal_is_object_too_large,
+        vr_atomic_a_removal_refused_at_commit_discards_everything,
+        vr_atomic_an_object_deleted_meanwhile_is_not_a_refusal,
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 // D5: shape and query
 // ---------------------------------------------------------------------------------------------
 
-#[tokio::test]
 async fn vr_query_reads_committed_state_so_a_buffered_removal_and_a_buffered_set_are_both_invisible() {
     for atomic in [false, true] {
         for b in backends() {
@@ -1326,7 +1395,6 @@ async fn vr_query_reads_committed_state_so_a_buffered_removal_and_a_buffered_set
 // D6: hooks, events and provenance
 // ---------------------------------------------------------------------------------------------
 
-#[tokio::test]
 async fn vr_an_effective_removal_fires_on_change_only_stamps_and_moves_the_etag() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
@@ -1354,7 +1422,6 @@ async fn vr_an_effective_removal_fires_on_change_only_stamps_and_moves_the_etag(
     }
 }
 
-#[tokio::test]
 async fn vr_a_set_plus_a_removal_is_one_stamp_one_event_one_hook() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
@@ -1373,7 +1440,6 @@ async fn vr_a_set_plus_a_removal_is_one_stamp_one_event_one_hook() {
 }
 
 /// A verb-tier removal that changes nothing records nothing at all (unlike the data plane, where a PUT is recorded).
-#[tokio::test]
 async fn vr_a_removal_with_no_effect_fires_no_hook_and_publishes_nothing() {
     let Some(runner) = have_runner() else { return };
     for b in backends() {
@@ -1388,8 +1454,18 @@ async fn vr_a_removal_with_no_effect_fires_no_hook_and_publishes_nothing() {
     }
 }
 
+#[test]
+fn vr_query_reads_effective_plus_removal_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        vr_query_reads_committed_state_so_a_buffered_removal_and_a_buffered_set_are_both_invisible,
+        vr_an_effective_removal_fires_on_change_only_stamps_and_moves_the_etag,
+        vr_a_set_plus_a_removal_is_one_stamp_one_event_one_hook,
+        vr_a_removal_with_no_effect_fires_no_hook_and_publishes_nothing,
+    );
+}
+
 /// Removing the last data member leaves the object, and it is listed only to its owner.
-#[tokio::test]
 async fn vr_removing_the_last_member_keeps_the_object_and_lists_it_only_to_its_owner() {
     for b in backends() {
         let n = b.name;
@@ -1418,7 +1494,6 @@ async fn vr_removing_the_last_member_keeps_the_object_and_lists_it_only_to_its_o
 // Persistence and cross-state visibility
 // ---------------------------------------------------------------------------------------------
 
-#[tokio::test]
 async fn vr_a_removal_is_seen_by_a_second_state_on_the_same_store() {
     for b in backends() {
         let n = b.name;
@@ -1433,7 +1508,6 @@ async fn vr_a_removal_is_seen_by_a_second_state_on_the_same_store() {
     }
 }
 
-#[tokio::test]
 async fn vr_a_removal_survives_a_restart_on_the_filesystem_store() {
     let dir = tempfile::tempdir().expect("tempdir");
     let o;
@@ -1495,7 +1569,6 @@ const PROBE_CHILD_PROPS: &str = r#"{"dataProperties":[{"name":"inh","inherit":tr
 
 /// A guest component links against the new imports and removes a property of its bound object
 /// and of another object, seeing the refusals the WIT contract names.
-#[tokio::test]
 async fn vrw_a_wasm_verb_removes_through_the_wit_imports() {
     let Some(wasm) = have_probe() else { return };
     for b in backends() {
@@ -1520,7 +1593,17 @@ async fn vrw_a_wasm_verb_removes_through_the_wit_imports() {
     }
 }
 
-#[tokio::test]
+#[test]
+fn vr_removing_last_removal_survives_wasm_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        vr_removing_the_last_member_keeps_the_object_and_lists_it_only_to_its_owner,
+        vr_a_removal_is_seen_by_a_second_state_on_the_same_store,
+        vr_a_removal_survives_a_restart_on_the_filesystem_store,
+        vrw_a_wasm_verb_removes_through_the_wit_imports,
+    );
+}
+
 async fn vrw_a_wasm_function_verb_is_refused_and_a_non_reader_gets_the_free_path_answer() {
     let Some(wasm) = have_probe() else { return };
     for b in backends() {
@@ -1543,7 +1626,6 @@ async fn vrw_a_wasm_function_verb_is_refused_and_a_non_reader_gets_the_free_path
     }
 }
 
-#[tokio::test]
 async fn vrw_a_wasm_verb_commits_and_discards_removals_per_level() {
     let Some(wasm) = have_probe() else { return };
     for atomic in [false, true] {
@@ -1565,7 +1647,6 @@ async fn vrw_a_wasm_verb_commits_and_discards_removals_per_level() {
 
 /// `set-at-if` compares `expected` with what `get-at` returns, so after a removal `expected = none` succeeds
 /// and an `expected` holding the removed value is a precondition failure.
-#[tokio::test]
 async fn vrw_set_at_if_compares_against_the_state_after_a_removal() {
     let Some(wasm) = have_probe() else { return };
     for b in backends() {
@@ -1597,7 +1678,6 @@ async fn vrw_set_at_if_compares_against_the_state_after_a_removal() {
     }
 }
 
-#[tokio::test]
 async fn vrw_shape_reads_committed_state_so_a_buffered_removal_and_a_buffered_set_are_both_invisible() {
     let Some(wasm) = have_probe() else { return };
     for b in backends() {
@@ -1611,6 +1691,17 @@ async fn vrw_shape_reads_committed_state_so_a_buffered_removal_and_a_buffered_se
         assert_eq!(out[0], out[3], "[{n}] shape is unchanged by a buffered set and a buffered removal: {out:?}");
         assert!(!out[3].contains('c'), "[{n}] the buffered set is invisible: {out:?}");
     }
+}
+
+#[test]
+fn vrw_a_wasm_verb_compares_reads_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        vrw_a_wasm_function_verb_is_refused_and_a_non_reader_gets_the_free_path_answer,
+        vrw_a_wasm_verb_commits_and_discards_removals_per_level,
+        vrw_set_at_if_compares_against_the_state_after_a_removal,
+        vrw_shape_reads_committed_state_so_a_buffered_removal_and_a_buffered_set_are_both_invisible,
+    );
 }
 
 // ---- restact#784: the shared write core refuses a verb's removal of a reserved name ----
@@ -1650,7 +1741,6 @@ fn assert_reserved_namespace_refusal(r: Result<bool, InvokeError>, name: &str, c
 
 /// A verb removal of `$policy` / `$owner` is refused by the core, the object is untouched, and an absent
 /// object answers the same (the refusal precedes any store read).
-#[tokio::test]
 async fn vr784_core_refuses_a_verb_removal_of_policy_and_owner() {
     for b in backends() {
         let n = b.name;
@@ -1670,7 +1760,6 @@ async fn vr784_core_refuses_a_verb_removal_of_policy_and_owner() {
 }
 
 /// Every other `$`- or `@`-prefixed name is refused the same way.
-#[tokio::test]
 async fn vr784_core_refuses_a_verb_removal_of_any_reserved_prefix() {
     for b in backends() {
         let n = b.name;
@@ -1686,7 +1775,6 @@ async fn vr784_core_refuses_a_verb_removal_of_any_reserved_prefix() {
 }
 
 /// Control: an ordinary name is removed by the same entry, so the refusal is by name, not by entry.
-#[tokio::test]
 async fn vr784_core_still_removes_an_ordinary_name_for_a_verb() {
     for b in backends() {
         let n = b.name;
@@ -1699,7 +1787,6 @@ async fn vr784_core_still_removes_an_ordinary_name_for_a_verb() {
 }
 
 /// The data plane's `"$policy": null` (`verb_remove = false`) still removes the policy.
-#[tokio::test]
 async fn vr784_data_plane_policy_null_still_removes_the_policy() {
     for b in backends() {
         let n = b.name;
@@ -1728,6 +1815,17 @@ async fn vr784_data_plane_policy_null_still_removes_the_policy() {
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.body);
         assert!(!fx.stored(&o2).expect("stored").contains_key("$policy"), "[{n}] PUT null removes the policy");
     }
+}
+
+#[test]
+fn vr784_core_refuses_verb_still_plane_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        vr784_core_refuses_a_verb_removal_of_policy_and_owner,
+        vr784_core_refuses_a_verb_removal_of_any_reserved_prefix,
+        vr784_core_still_removes_an_ordinary_name_for_a_verb,
+        vr784_data_plane_policy_null_still_removes_the_policy,
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1837,7 +1935,6 @@ mod snapshot_stripes_955 {
         }
     }
 
-    #[test]
     fn snapshot_with_two_keys_on_one_stripe_returns_in_process() {
         let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
         let c = Arc::new(InProcessCoordinator::new(store).expect("coordinator"));
@@ -1848,7 +1945,6 @@ mod snapshot_stripes_955 {
     /// The coordinator an isolation worker runs under delegates `lock_for` to the same in-process
     /// stripes, so the same collision applies. Covered at the executor seam, not by spawning a
     /// worker subprocess (the worker runs this same function over this same coordinator type).
-    #[test]
     fn snapshot_with_two_keys_on_one_stripe_returns_under_file_lock_coordinator() {
         let dir = tempfile::tempdir().unwrap();
         let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
@@ -1861,7 +1957,6 @@ mod snapshot_stripes_955 {
     /// follow the same order, whatever the keys' string order is, or two requests can each hold the
     /// stripe the other wants. Here the shared key sorts first as a string (`@` precedes letters) but
     /// has the higher stripe index.
-    #[test]
     fn snapshot_takes_stripes_in_the_order_with_locks_does() {
         let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
         let tap = Tap::over(Arc::new(InProcessCoordinator::new(store).expect("coordinator")));
@@ -1875,6 +1970,15 @@ mod snapshot_stripes_955 {
             taken,
             vec![stripe(&object), stripe(&format!("@shared/{root}/{{id}}"))],
             "the snapshot must take the instance stripe then the (higher) shared stripe, ascending as with_locks does"
+        );
+    }
+
+    #[test]
+    fn snapshot_with_keys_stripe_stripes_cases() {
+        crate::tests::test_support::run_cases!(
+            snapshot_with_two_keys_on_one_stripe_returns_in_process,
+            snapshot_with_two_keys_on_one_stripe_returns_under_file_lock_coordinator,
+            snapshot_takes_stripes_in_the_order_with_locks_does,
         );
     }
 }

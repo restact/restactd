@@ -8,7 +8,7 @@
 //! only) and `RESTACT_FIX_BYTES` (examples/bytes-sdk); the publish cell needs `RESTACT_FIX_OBJPROBE_EVENT`
 //! (examples/obj-probe-sdk, which imports `event`); the composed, PATCH, remove, set-at-if and set-subject cells need the
 //! JavaScript tier. A typed connector call is not driven here: it needs a connector with a stored owner, which
-//! `scripts/write-scope-test.sh` sets up.
+//! `scripts/verb-contract-test.sh` sets up.
 
 use super::*;
 use std::cell::RefCell;

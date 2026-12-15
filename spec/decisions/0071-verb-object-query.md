@@ -151,9 +151,9 @@ performance capability.
   predicate, no ranges, no boolean composition, no numeric or collation-aware ordering). A verb that
   ignores the cursor sees at most 1000 rows, intentionally.
 - Coverage: `scripts/query-test.sh` (both backends, including ACL parity and no-oracle predicate
-  checks under HS256 auth) and the unit tests `verb_query_clamps_the_per_call_limit`,
+  checks under HS256 auth) and the unit cases `verb_query_clamps_the_per_call_limit`,
   `verb_query_acl_filters_for_a_non_owner_caller` and `verb_query_predicate_and_cursor_paginate` in
-  `wasm_exec/data.rs`. There is no conformance item: exercising the binding requires deploying a
+  `wasm_exec/data.rs`, run by `verb_query_acl_filters_cases` (and `set_at_if_retry_cases` for the retry cases). There is no conformance item: exercising the binding requires deploying a
   verb, and the suite cannot assume a scripting tier.
 
 ## Alternatives considered

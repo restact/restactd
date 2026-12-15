@@ -24,7 +24,7 @@ WR_HARNESS_MANIFEST := examples/wasm-runner/harness/Cargo.toml
 SDK_MANIFEST := sdk/rust/Cargo.toml
 # The `restact mcp` bridge's black-box milestone suites (cli/scripts/mcp/m<N>-*.sh, one per
 # landed milestone).
-MCP_SUITES := m0-bridge m1-resources m2-forge m3-demo m4-transport m5-affordances m6-advertised-openapi m7-data-tools m8-invoke m9-admin m9-blobs m9-registrations m10-provenance m11-context m12-listen m13-prefix m14-http-verbs m15-bearer-per-host m16-foreign-actions m17-delegated
+MCP_SUITES := m0-core m4-transport m7-data-blobs m9-admin-reg m10-auth-delegation m14-http-verbs
 
 .DEFAULT_GOAL := help
 SHELL := /usr/bin/env bash
@@ -352,8 +352,10 @@ otel-tests-test: ## Self-test of scripts/ci/otel-tests.sh's integration-binary s
 	./scripts/ci/test-otel-tests.sh
 
 .PHONY: check-lanes
-check-lanes: ## Self-test of the suite-lane manifest scripts/ci/lanes.txt: every black-box suite placed once, fixed-port and shared-binary suites in lane C, port blocks disjoint
+check-lanes: ## Self-test of the suite-lane manifest scripts/ci/lanes.txt (every black-box suite placed once, every listed script exists, fixed-port and shared-binary suites in lane C, port blocks disjoint) and the per-suite assertion floors (scripts/ci/suite-floors.txt)
 	./scripts/ci/test-lanes.sh
+	./scripts/ci/test-suite-floors.sh
+	./scripts/ci/check-suite-floors.sh
 
 .PHONY: cpu-probe-test
 cpu-probe-test: ## Self-test of scripts/ci/cpu-probe.sh on a VM (fake /proc): CPU model, steal, iowait, load, image and tool versions, and the memory counters
@@ -581,10 +583,6 @@ auth-test: ## Auth + authorization (HS256 bearer, canonical policy matchers, run
 oidc-test: ## Generic OIDC/JWKS verification over a live local JWKS server (ADR-0026 Phase 2; needs node)
 	./scripts/oidc-test.sh
 
-.PHONY: persistence-test
-persistence-test: ## Durable store: an uploaded verb survives a host restart
-	./scripts/persistence-test.sh
-
 .PHONY: quota-test
 quota-test: ## Per-tenant invocation/compute quotas, fail-closed
 	./scripts/quota-test.sh
@@ -614,7 +612,7 @@ object-binding-test: ## Object-binding modes (implicit/strict) + DELETE cascade,
 	./scripts/object-binding-test.sh
 
 .PHONY: http-verbs-test
-http-verbs-test: ## HTTP verbs in composition, registrations and accessors, both backends (ADR-0161; needs the py runner)
+http-verbs-test: ## HTTP verbs in composition, registrations and accessors, the SDK world, the http switch off after a restart, Idempotency-Key claim fate, both backends (ADR-0161; needs the py runner)
 	./scripts/http-verbs-test.sh
 
 .PHONY: webhook-test
@@ -624,14 +622,6 @@ webhook-test: ## Webhook verification (ADR-0161): signed deliveries, replay, cla
 .PHONY: accessor-test
 accessor-test: ## Object policy ($policy) + property inheritance + accessor-verb dispatch, both backends (ADR-0031)
 	./scripts/accessor-test.sh
-
-.PHONY: policy-inheritance-test
-policy-inheritance-test: build ## Prefix-inherited object policy (marked anchors govern descendants), both backends + flag-off parity (ADR-0062)
-	./scripts/policy-inheritance-test.sh
-
-.PHONY: governed-creation-test
-governed-creation-test: build ## Governed creation gate (an ungoverned create needs a $policy of its own), both backends + gate-off parity + the boot interlock (ADR-0085)
-	./scripts/governed-creation-test.sh
 
 .PHONY: source-validate-test
 source-validate-test: build ## Deploy-time source validation budget: a ~250 KiB valid JS/Python source deploys, a timeout is 503 + Retry-After, a bad RESTACT_SOURCE_VALIDATE_WALL_MS refuses boot, both backends
@@ -645,13 +635,13 @@ lifecycle-test: ## Lifecycle hooks (onCreate/onChange/onDelete) on data-plane PU
 schedule-test: ## Schedules + topic subscriptions as registered resources, both backends (ADR-0045)
 	./scripts/schedule-test.sh
 
-.PHONY: atomic-test
-atomic-test: ## Atomic-invocation consistency (RESTACT_CONSISTENCY): whole-write-set commit/discard, both backends (ADR-0046)
-	./scripts/atomic-test.sh
-
 .PHONY: cas-test
-cas-test: build ## Atomic conditional writes (If-Match) + verb-tier compare-and-swap (obj.setAtIf), both backends (ADR-0061)
+cas-test: build ## Object plane, both backends: If-Match + obj.setAtIf CAS (ADR-0061), obj.path() self-path (ADR-0080), atomic-invocation (ADR-0046), property removal (ADR-0127), object-capability parity, policy inheritance (ADR-0062), governed creation (ADR-0085), refusal-detail identity scrub
 	./scripts/cas-test.sh
+
+.PHONY: verb-contract-test
+verb-contract-test: build ## Verb boundary, both backends: attested host codes (ADR-0147), invocation write scope (ADR-0187), the http switch off after a restart, fenced records under isolation, the object path cap, queued JS promise work, the playground CORS preset (needs both runners)
+	./scripts/verb-contract-test.sh
 
 .PHONY: query-test
 query-test: build ## Verb-tier object query (obj.query): order/predicate pushdown, cursor paging, per-call limit cap, ACL parity, both backends (ADR-0071)
@@ -661,49 +651,14 @@ query-test: build ## Verb-tier object query (obj.query): order/predicate pushdow
 transport-test: build ## Host allowlist + cross-origin checks + non-loopback bind interlock, both backends (ADR-0117)
 	./scripts/transport-test.sh
 
-.PHONY: playground-cors-test
-playground-cors-test: build ## The playground's CORS origins (make run's preset): preflight, deploy, invoke admitted; an unlisted origin 403; Allow not exposed, both backends (ADR-0194)
-	./scripts/playground-cors-test.sh
-
-.PHONY: self-path-test
-self-path-test: build ## Verb self-path (obj.path()): concrete-not-pattern, unbound/deny none, composition/runs-as-owner/accessor/hook corner cases, both backends (ADR-0080)
-	./scripts/self-path-test.sh
-
-.PHONY: identity-scrub-test
-identity-scrub-test: build ## Refusal details a verb can read name no principal: JS and Python probes plus the data-plane bodies, both backends
-	./scripts/identity-scrub-test.sh
-
 .PHONY: replay-floor-test
 replay-floor-test: build ## Event replay stops at an authorization change: policy, ancestor policy (changed or deleted) and reown (online and offline), the gap rule, durable restart, both backends (ADR-0158)
 	./scripts/replay-floor-test.sh
-
-.PHONY: remove-test
-remove-test: build ## Removing an object property: a null PUT member and the verb tier remove/remove-at (Wasm, JS, Python) (authority, final, $policy, restart), both backends (ADR-0127)
-	./scripts/remove-test.sh
-
-.PHONY: path-cap-test
-path-cap-test: build ## Object path cap: over 1024 bytes is 400 invalid-input on the data plane, bound verb routes and the verb tier; exactly 1024 lives a full life, both backends
-	./scripts/path-cap-test.sh
 
 .PHONY: seed-test
 seed-test: build ## Startup seeding (RESTACT_SEED_DIRS): records, restart, tenant protection, plan errors, optional skips, reset, the repository bundles, both backends (ADR-0193)
 	./scripts/seed-test.sh
 
-.PHONY: js-pending-jobs-test
-js-pending-jobs-test: build build-js-runner ## Queued promise work in a JS verb runs inside the call: a job's write lands, an unhandled rejection or a never-settling entry ends 422 script-error, a stop in a job ends with its own status; a pre-failure write lands under conditional and is discarded under atomic-invocation and for HTTP verbs; in-process and under process isolation
-	./scripts/js-pending-jobs-test.sh
-
-.PHONY: attested-codes-test
-attested-codes-test: build ## Only the host attests host codes: a verb that returns or forges a reserved code gets no host status or header (Wasm, JS, Python), the host's own 401/429 keep theirs, both backends
-	./scripts/attested-codes-test.sh
-
-.PHONY: write-scope-test
-write-scope-test: build ## Invocation write scope (Restact-Write-Scope): a caller bounds what one request writes; every write outside is 403 forbidden, on both backends and both consistency levels (ADR-0187)
-	./scripts/write-scope-test.sh
-
-.PHONY: object-parity-test
-object-parity-test: build ## Object-capability parity with the data plane and the commit: call-time prop: check, inherited bound get, read-set holder, both backends and both consistency levels
-	./scripts/object-parity-test.sh
 .PHONY: py-parity-test
 py-parity-test: build ## Python-tier parity with JS: obj.path/query/set_at_if + caller.invoker/actor, both backends
 	./scripts/py-parity-test.sh
@@ -728,16 +683,12 @@ read-limit-test: build ## Blocking-read limiter (RESTACT_MAX_BLOCKING_READS): 50
 response-budget-test: build ## Per-node response byte budget (RESTACT_MAX_INFLIGHT_RESPONSE_BYTES): 503 for a safe response that does not fit, unsafe waits, SSE replay charged, off switch, boot refusal, both backends
 	./scripts/response-budget-test.sh
 
-.PHONY: reset-test
-reset-test: ## Operator clean-reset (POST /admin/reset): gating, wipe + reseed, both backends (ADR-0047)
-	./scripts/reset-test.sh
-
 .PHONY: pairwise-identity-test
 pairwise-identity-test: ## Pairwise caller identity: key lifecycle, refusals, identity-key create, restore, set-subject, both backends (ADR-0173)
 	./scripts/pairwise-identity-test.sh
 
 .PHONY: checkpoint-test
-checkpoint-test: ## Durable checkpoints (POST /admin/checkpoint): gating, @host events, restore drill, both backends (ADR-0048)
+checkpoint-test: ## Durable store: restart persistence (ADR-0016), checkpoints (POST /admin/checkpoint, ADR-0048) and clean-reset (POST /admin/reset, ADR-0047): gating, @host events, restore drill, wipe + reseed, both backends
 	./scripts/checkpoint-test.sh
 
 .PHONY: postgres-test
@@ -770,7 +721,7 @@ binary-test: build ## Binary/blob object values + object.get-bytes, both backend
 	./scripts/binary-test.sh
 
 .PHONY: mcp-black-box
-mcp-black-box: build ## `restact mcp` bridge black-box suites (cli/scripts/mcp/m0-bridge.sh … m17-delegated.sh); needs the JS runner (make build-js-runner)
+mcp-black-box: build ## `restact mcp` bridge black-box suites (cli/scripts/mcp/m0-core.sh, m4-transport.sh, m7-data-blobs.sh, m9-admin-reg.sh, m10-auth-delegation.sh, m14-http-verbs.sh); needs the JS runner (make build-js-runner)
 	cargo build -p restact
 	$(MAKE) mcp-black-box-run
 

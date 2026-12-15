@@ -151,7 +151,6 @@ fn native_shadow_defaults_to_deny() {
 
 /// Every write that names the native key is refused, for the native's owner and a stranger alike, whether the
 /// native allows shadowing or not, before the media type and the body, and without a store read.
-#[tokio::test(flavor = "multi_thread")]
 async fn native_shadow_a_write_at_a_native_key_is_refused_whatever_the_opt_in() {
     for key in [DENY, ALLOW, MIX] {
         let rg = rig();
@@ -187,7 +186,6 @@ async fn native_shadow_a_write_at_a_native_key_is_refused_whatever_the_opt_in() 
 }
 
 /// The anonymous refusal keeps its place ahead of the native-key one.
-#[tokio::test(flavor = "multi_thread")]
 async fn native_shadow_anonymous_write_at_a_native_key_is_401_not_403() {
     let rg = rig();
     let r = call(&rg.st, "POST", &upload_path(DENY), None, Some("application/wasm"), b"junk".to_vec()).await;
@@ -211,7 +209,6 @@ fn shadowing() -> Vec<(&'static str, &'static str, &'static str)> {
     ]
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn native_shadow_a_more_specific_definition_under_a_deny_native_is_refused() {
     for (native, route, what) in shadowing() {
         let rg = rig();
@@ -237,7 +234,6 @@ async fn native_shadow_a_more_specific_definition_under_a_deny_native_is_refused
 }
 
 /// The refusal does not depend on who asks.
-#[tokio::test(flavor = "multi_thread")]
 async fn native_shadow_the_refusal_does_not_depend_on_who_asks() {
     let rg = rig();
     for who in [token("alice"), token("bob"), token("host")] {
@@ -249,7 +245,6 @@ async fn native_shadow_the_refusal_does_not_depend_on_who_asks() {
 /// A removal or an edit of an existing definition is never refused as a shadowing: whatever a delete or a props
 /// write at a shadowing route answers (the route holds no definition here), it is not the shadowing refusal.
 /// Removing a stored shadowing definition is pinned below.
-#[tokio::test(flavor = "multi_thread")]
 async fn native_shadow_a_removal_at_a_shadowing_route_is_not_refused_as_shadowing() {
     let rg = rig();
     let r = call(&rg.st, "DELETE", &format!("/v1/{}/code", enc("feed/7:tally")), Some(&token("alice")), None, Vec::new()).await;
@@ -261,7 +256,6 @@ async fn native_shadow_a_removal_at_a_shadowing_route_is_not_refused_as_shadowin
 
 // ---- a definition that is not more specific, or not related, is unaffected -----------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn native_shadow_a_less_specific_or_unrelated_definition_is_admitted_and_the_native_still_wins() {
     let Some(w) = wc() else { return };
     // (route, a path that must still reach the native, a path that reaches the upload)
@@ -289,7 +283,6 @@ async fn native_shadow_a_less_specific_or_unrelated_definition_is_admitted_and_t
 
 // ---- an allow native admits a more specific definition and it wins ---------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn native_shadow_an_allow_native_admits_a_more_specific_definition_and_it_wins() {
     let Some(w) = wc() else { return };
     for (route, wins_on, native_on) in [
@@ -316,7 +309,6 @@ async fn native_shadow_an_allow_native_admits_a_more_specific_definition_and_it_
 }
 
 /// The opt-in is per native: an allow native beside a deny one does not open the deny one.
-#[tokio::test(flavor = "multi_thread")]
 async fn native_shadow_the_opt_in_is_per_native() {
     let Some(w) = wc() else { return };
     let rg = rig();
@@ -331,7 +323,6 @@ async fn native_shadow_the_opt_in_is_per_native() {
 /// A host restarted over a store that holds a definition shadowing a deny native keeps resolving it, lets its
 /// owner remove it and refuses to replace it. The exact-key record is the same story at the native's own key,
 /// where even the removal is a write at a native key and is refused.
-#[tokio::test(flavor = "multi_thread")]
 async fn native_shadow_a_stored_shadowing_definition_keeps_winning_can_be_removed_and_cannot_be_replaced() {
     let Some(w) = wc() else { return };
     for route in ["feed/7:tally", "feed/{id}/sub:tally"] {
@@ -363,7 +354,6 @@ async fn native_shadow_a_stored_shadowing_definition_keeps_winning_can_be_remove
 }
 
 /// A policy write at an allow native's more specific route is not refused as a shadowing (the allow opt-in).
-#[tokio::test(flavor = "multi_thread")]
 async fn native_shadow_an_allow_native_admits_a_policy_write_at_a_more_specific_route() {
     let rg = rig();
     let r = call(&rg.st, "PUT", &format!("/v1/{}/policy", enc("open/7:tally")), Some(&token("alice")), Some("application/json"), br#"{"execute":["public"]}"#.to_vec()).await;
@@ -373,7 +363,6 @@ async fn native_shadow_an_allow_native_admits_a_policy_write_at_a_more_specific_
 /// An exact-key record stored before the native was registered is dormant. The native answers at that key,
 /// discovery lists the route once and as the native, no write path reaches the record, and it answers again once
 /// the native is no longer registered.
-#[tokio::test(flavor = "multi_thread")]
 async fn native_shadow_a_stored_exact_key_definition_is_dormant_and_takes_no_write() {
     let Some(w) = wc() else { return };
     let mem: Arc<dyn Store> = Arc::new(MemStore::new());
@@ -434,7 +423,6 @@ async fn native_shadow_a_stored_exact_key_definition_is_dormant_and_takes_no_wri
 
 /// A property the dormant record declared owner-only stays declared after the native registers: a sibling verb's
 /// props write naming it gets the same refusal as before.
-#[tokio::test(flavor = "multi_thread")]
 async fn native_shadow_a_dormant_records_property_declaration_still_conflicts() {
     let Some(w) = wc() else { return };
     let mem: Arc<dyn Store> = Arc::new(MemStore::new());
@@ -456,7 +444,6 @@ async fn native_shadow_a_dormant_records_property_declaration_still_conflicts() 
 }
 
 /// An operator reset wipes every stored definition but not the natives, so their keys stay closed to a deployment.
-#[tokio::test(flavor = "multi_thread")]
 async fn native_shadow_a_reset_keeps_the_natives_and_their_refusals() {
     let rg = rig();
     rg.st.exec.reset().expect("reset");
@@ -470,7 +457,6 @@ async fn native_shadow_a_reset_keeps_the_natives_and_their_refusals() {
 
 /// The property-plane refusal runs before the per-principal slot and the wasm permit: with both exhausted a write
 /// at a native route is still 403, not 429 or 503, while the same write elsewhere meets the cap.
-#[tokio::test(flavor = "multi_thread")]
 async fn native_shadow_the_property_plane_refusal_takes_no_slot_or_permit() {
     let mut rg = rig();
     {
@@ -498,7 +484,6 @@ async fn native_shadow_the_property_plane_refusal_takes_no_slot_or_permit() {
 }
 
 /// A malformed body at a native route is the native refusal, not a body error: the refusal precedes the body checks.
-#[tokio::test(flavor = "multi_thread")]
 async fn native_shadow_the_refusal_precedes_the_body_checks() {
     let rg = rig();
     let e = enc(DENY);
@@ -514,7 +499,6 @@ async fn native_shadow_the_refusal_precedes_the_body_checks() {
 
 /// The early refusal yields to the credential's own refusals: a path-scoped sub-token and a read-only delegated
 /// token get their own codes at a native route, not the native's.
-#[tokio::test(flavor = "multi_thread")]
 async fn native_shadow_a_sub_token_or_a_read_only_grant_keeps_its_own_refusal() {
     use crate::tests::grants_tests::{create, SECRET};
     let rg = rig();
@@ -534,4 +518,32 @@ async fn native_shadow_a_sub_token_or_a_read_only_grant_keeps_its_own_refusal() 
     let r = call(&rg.st, "PUT", &format!("/v1/{}/code", enc(DENY)), Some(&delegated), Some("application/wasm"), b"junk".to_vec()).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "read-only grant PUT code: {}", r.text);
     assert_eq!(r.json["restact_code"], "delegation-bound", "the grant's own refusal, not the native's: {}", r.text);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_shadow_deny_opt_in_and_specificity_cases() {
+    crate::tests::test_support::run_async_cases!(
+        native_shadow_a_write_at_a_native_key_is_refused_whatever_the_opt_in,
+        native_shadow_anonymous_write_at_a_native_key_is_401_not_403,
+        native_shadow_a_more_specific_definition_under_a_deny_native_is_refused,
+        native_shadow_the_refusal_does_not_depend_on_who_asks,
+        native_shadow_a_removal_at_a_shadowing_route_is_not_refused_as_shadowing,
+        native_shadow_a_less_specific_or_unrelated_definition_is_admitted_and_the_native_still_wins,
+        native_shadow_an_allow_native_admits_a_more_specific_definition_and_it_wins,
+        native_shadow_the_opt_in_is_per_native,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_shadow_stored_dormant_reset_and_precedence_cases() {
+    crate::tests::test_support::run_async_cases!(
+        native_shadow_a_stored_shadowing_definition_keeps_winning_can_be_removed_and_cannot_be_replaced,
+        native_shadow_an_allow_native_admits_a_policy_write_at_a_more_specific_route,
+        native_shadow_a_stored_exact_key_definition_is_dormant_and_takes_no_write,
+        native_shadow_a_dormant_records_property_declaration_still_conflicts,
+        native_shadow_a_reset_keeps_the_natives_and_their_refusals,
+        native_shadow_the_property_plane_refusal_takes_no_slot_or_permit,
+        native_shadow_the_refusal_precedes_the_body_checks,
+        native_shadow_a_sub_token_or_a_read_only_grant_keeps_its_own_refusal,
+    );
 }

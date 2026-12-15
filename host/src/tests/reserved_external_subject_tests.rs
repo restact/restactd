@@ -41,7 +41,6 @@ fn rules(prefixes: &str, allow: &str) -> SubjectRules {
     SubjectRules { prefixes: auth::parse_reserved_prefixes(Some(prefixes)).unwrap(), allow: auth::parse_external_allow(Some(allow)).unwrap() }
 }
 
-#[test]
 fn rxs_classifier_orders_and_scopes_the_rules() {
     let r = rules("agent:", "");
     let c = |s: &str, m: &str| r.classify(s, m, true);
@@ -80,7 +79,6 @@ fn rxs_classifier_orders_and_scopes_the_rules() {
 
 // ---- parsers -------------------------------------------------------------------------
 
-#[test]
 fn rxs_parse_prefixes() {
     assert_eq!(auth::parse_reserved_prefixes(Some("agent:, svc-")).unwrap(), ["agent:", "svc-"]);
     for blank in [None, Some(""), Some(" , ")] {
@@ -92,7 +90,6 @@ fn rxs_parse_prefixes() {
     assert!(e.contains("ag"), "{e}");
 }
 
-#[test]
 fn rxs_parse_allow() {
     for (raw, colon, ws) in [("colon", true, false), ("whitespace", false, true), ("colon,whitespace", true, true), (" colon , whitespace ", true, true), ("", false, false)] {
         let a = auth::parse_external_allow(Some(raw)).unwrap();
@@ -105,7 +102,6 @@ fn rxs_parse_allow() {
     }
 }
 
-#[test]
 fn rxs_builder_and_env_union() {
     let env = auth::parse_reserved_prefixes(Some("svc-")).unwrap();
     let all = auth::merge_reserved_prefixes(&["agent:".to_string()], env).unwrap();
@@ -117,7 +113,6 @@ fn rxs_builder_and_env_union() {
     assert!(auth::merge_reserved_prefixes(&["a b".to_string()], vec![]).is_err());
 }
 
-#[test]
 fn rxs_boot_line_states_the_rules() {
     let on = rules("agent:", "").boot_line(true).unwrap();
     assert!(on.contains("agent:") && on.contains("colon rule on") && on.contains("whitespace rule on"), "{on}");
@@ -128,7 +123,6 @@ fn rxs_boot_line_states_the_rules() {
     assert!(rules("", "").boot_line(false).is_none());
 }
 
-#[test]
 fn rxs_log_text_names_mechanism_and_class_only() {
     let l = SubjectRules::refusal_log("oidc", SubjectRefusal::ReservedPrefix);
     assert!(l.contains("oidc") && l.contains("reserved-prefix") && !l.contains("RESTACT_EXTERNAL_SUBJECT_ALLOW"), "{l}");
@@ -140,7 +134,6 @@ fn rxs_log_text_names_mechanism_and_class_only() {
 
 // ---- per-path behaviour --------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn rxs_oidc_reserved_prefix_and_colon_are_refused() {
     let key = OidcKey::generate();
     for b in backends() {
@@ -154,7 +147,6 @@ async fn rxs_oidc_reserved_prefix_and_colon_are_refused() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn rxs_trusted_header_reserved_prefix_is_refused() {
     for b in backends() {
         let n = b.name;
@@ -167,7 +159,6 @@ async fn rxs_trusted_header_reserved_prefix_is_refused() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn rxs_hs256_keeps_only_the_control_rule() {
     for b in backends() {
         let n = b.name;
@@ -186,7 +177,6 @@ async fn rxs_hs256_keeps_only_the_control_rule() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn rxs_hs256_served_beside_oidc_and_as_sub_token() {
     let key = OidcKey::generate();
     for b in backends() {
@@ -205,7 +195,6 @@ async fn rxs_hs256_served_beside_oidc_and_as_sub_token() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn rxs_character_rules_and_their_opt_outs() {
     let key = OidcKey::generate();
     for b in backends() {
@@ -235,7 +224,6 @@ async fn rxs_character_rules_and_their_opt_outs() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn rxs_refusal_bodies_are_byte_identical_and_name_nothing() {
     let key = OidcKey::generate();
     for b in backends() {
@@ -261,7 +249,6 @@ async fn rxs_refusal_bodies_are_byte_identical_and_name_nothing() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn rxs_refused_write_creates_nothing() {
     let key = OidcKey::generate();
     for b in backends() {
@@ -275,7 +262,6 @@ async fn rxs_refused_write_creates_nothing() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn rxs_external_rules_hold_outside_the_router_task_local() {
     use axum::http::HeaderMap;
     let key = OidcKey::generate();
@@ -288,7 +274,6 @@ async fn rxs_external_rules_hold_outside_the_router_task_local() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn rxs_delegation_off_client_subject() {
     let key = OidcKey::generate();
     for b in backends() {
@@ -302,7 +287,6 @@ async fn rxs_delegation_off_client_subject() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn rxs_builtin_reservations_unchanged() {
     let key = OidcKey::generate();
     for b in backends() {
@@ -335,7 +319,6 @@ async fn mcp_call(st: &std::sync::Arc<crate::app_state::AppState>, tok: String) 
     (text, json)
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn rxs_mcp_facet_reserved_prefix() {
     let key = OidcKey::generate();
     for b in backends() {
@@ -349,7 +332,6 @@ async fn rxs_mcp_facet_reserved_prefix() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn rxs_exchange_actor_token_reserved_prefix() {
     let key = OidcKey::generate();
     for b in backends() {
@@ -426,7 +408,6 @@ async fn rxs_refusal_log_names_class_not_subject() {
 
 /// The format-character table is pinned: 170 code points, with the boundaries of each range
 /// in and the neighbours out. A change to the table must change this test.
-#[test]
 fn rxs_format_character_table_is_pinned() {
     let n = (0..=0x10FFFFu32).filter_map(char::from_u32).filter(|c| auth::is_format_char(*c)).count();
     assert_eq!(n, 170);
@@ -439,7 +420,6 @@ fn rxs_format_character_table_is_pinned() {
     }
 }
 
-#[test]
 fn rxs_builder_entry_errors_name_the_builder_method() {
     let e = auth::merge_reserved_prefixes(&[String::new()], vec![]).unwrap_err();
     assert!(e.contains("HostBuilder::reserve_subject_prefix"), "{e}");
@@ -455,7 +435,6 @@ fn rxs_builder_entry_errors_name_the_builder_method() {
 /// The webhook account's key begins with U+0001. Every identity path refuses a control character in a
 /// subject, so no credential yields a principal whose label equals a webhook account's key. A header
 /// value can not even carry the byte, so the trusted-header path is pinned by the classifier it uses.
-#[tokio::test(flavor = "multi_thread")]
 async fn no_identity_path_admits_a_subject_equal_to_a_webhook_account_key() {
     let key = crate::http_verb::webhook::account::CostAccount::webhook("alice").quota_key();
     assert!(key.starts_with('\u{1}'), "the key starts with a control character: {key:?}");
@@ -473,4 +452,43 @@ async fn no_identity_path_admits_a_subject_equal_to_a_webhook_account_key() {
         // Control: the owner's own subject, which the key embeds, is an ordinary principal.
         assert_probe_served(&st, Some(&token("alice")), &[], "alice", &format!("[{n}] hs256 alice")).await;
     }
+}
+
+#[test]
+fn rxs_classifier_parsing_and_formatting_rules() {
+    crate::tests::test_support::run_cases!(
+        rxs_classifier_orders_and_scopes_the_rules,
+        rxs_parse_prefixes,
+        rxs_parse_allow,
+        rxs_builder_and_env_union,
+        rxs_boot_line_states_the_rules,
+        rxs_log_text_names_mechanism_and_class_only,
+        rxs_format_character_table_is_pinned,
+        rxs_builder_entry_errors_name_the_builder_method,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rxs_oidc_trusted_header_and_hs256_rules() {
+    crate::tests::test_support::run_async_cases!(
+        rxs_oidc_reserved_prefix_and_colon_are_refused,
+        rxs_trusted_header_reserved_prefix_is_refused,
+        rxs_hs256_keeps_only_the_control_rule,
+        rxs_hs256_served_beside_oidc_and_as_sub_token,
+        rxs_character_rules_and_their_opt_outs,
+        rxs_refusal_bodies_are_byte_identical_and_name_nothing,
+        rxs_refused_write_creates_nothing,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rxs_builtin_mcp_exchange_and_webhook_rules() {
+    crate::tests::test_support::run_async_cases!(
+        rxs_external_rules_hold_outside_the_router_task_local,
+        rxs_delegation_off_client_subject,
+        rxs_builtin_reservations_unchanged,
+        rxs_mcp_facet_reserved_prefix,
+        rxs_exchange_actor_token_reserved_prefix,
+        no_identity_path_admits_a_subject_equal_to_a_webhook_account_key,
+    );
 }

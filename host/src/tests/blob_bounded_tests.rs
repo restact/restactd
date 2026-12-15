@@ -54,12 +54,10 @@ fn s1_edges(store: &dyn Store, root_fs_blob: Option<Plant<'_>>) {
     }
 }
 
-#[test]
 fn s1_mem_store_bounded_read_edges() {
     s1_edges(&MemStore::new(), None);
 }
 
-#[test]
 fn s1_fs_store_bounded_read_edges() {
     let dir = tempfile::tempdir().unwrap();
     let fs = FsStore::open(dir.path()).unwrap();
@@ -109,7 +107,6 @@ fn s2_child() {
 
 /// A read-then-check store cannot allocate the gibibyte under the child's address-space limit, so it answers an
 /// error where the bounded one answers `TooLarge` from the file's length alone.
-#[test]
 fn s2_an_oversize_fs_blob_is_refused_without_reading_it() {
     if !cfg!(target_os = "linux") {
         return;
@@ -135,7 +132,6 @@ fn s2_an_oversize_fs_blob_is_refused_without_reading_it() {
 
 // ---- A link or a special file at the blob name is damage, never followed ---------------------
 
-#[test]
 fn s3_a_symlink_or_fifo_at_the_blob_name_is_an_integrity_fault() {
     let dir = tempfile::tempdir().unwrap();
     let fs = FsStore::open(dir.path()).unwrap();
@@ -163,7 +159,6 @@ fn s3_a_symlink_or_fifo_at_the_blob_name_is_an_integrity_fault() {
 
 // ---- classes and the helper ----------------------------------------------------------------------
 
-#[test]
 fn the_class_ceilings_are_the_write_caps() {
     assert_eq!(BlobClass::Component.ceiling(), crate::MAX_MODULE_BYTES as u64);
     assert_eq!(BlobClass::Source.ceiling(), MAX_SOURCE_BYTES);
@@ -174,7 +169,6 @@ fn the_class_ceilings_are_the_write_caps() {
 
 /// An oversize blob reads as damage at every caller through `read_blob`: an integrity fault the existing arms
 /// handle, marked oversize with the length, and whose text never names the length (it can reach a client).
-#[test]
 fn read_blob_maps_oversize_to_an_integrity_fault_that_hides_the_length() {
     let store = MemStore::new();
     let over = vec![7u8; BlobClass::Source.ceiling() as usize + 1];
@@ -335,7 +329,6 @@ fn assert_no_uncapped(rec: &RecordingStore, what: &str) {
 
 /// The component sites: loading the index, `verb_code` (GET :verb/code), and the stored read for the compile
 /// cache all read with the component ceiling.
-#[test]
 fn c1_component_sites_read_with_the_component_ceiling() {
     let mem = Arc::new(MemStore::new());
     let comp = crate::tests::link_at_deploy_tests::verb_component(r#"(core module (func (export "f")))"#);
@@ -359,7 +352,6 @@ fn c1_component_sites_read_with_the_component_ceiling() {
 }
 
 /// The source sites read a script with the source ceiling, and its runner (a component) with the component one.
-#[test]
 fn c1_source_sites_read_with_the_source_ceiling() {
     let Some(runner) = runner_or_skip() else { return };
     let mem = Arc::new(MemStore::new());
@@ -383,7 +375,6 @@ fn c1_source_sites_read_with_the_source_ceiling() {
 }
 
 /// The data sites: the data-plane GET and the checked binary read both read with the data ceiling.
-#[test]
 fn c1_data_sites_read_with_the_data_ceiling() {
     let rec = RecordingStore::new(Arc::new(MemStore::new()));
     let exec = WasmtimeExecutor::new(rec.clone()).unwrap();
@@ -405,7 +396,6 @@ fn c1_data_sites_read_with_the_data_ceiling() {
 
 /// A stored value over the data ceiling is the damaged-value 500 at the data plane and for a verb's read, and an
 /// attacker-written `$blob-size` does not change that.
-#[test]
 fn c1_an_oversize_data_value_is_damage_at_every_data_reader() {
     let mem = Arc::new(MemStore::new());
     let exec = WasmtimeExecutor::new(mem.clone()).unwrap();
@@ -431,7 +421,6 @@ fn c1_an_oversize_data_value_is_damage_at_every_data_reader() {
 
 /// The management sites: a policy write, a property write and a rollback each read the code blob with the
 /// component ceiling.
-#[test]
 fn c1_management_sites_read_with_the_component_ceiling() {
     let mem = Arc::new(MemStore::new());
     let comp1 = crate::tests::link_at_deploy_tests::verb_component(r#"(core module (func (export "f1")))"#);
@@ -457,7 +446,6 @@ fn c1_management_sites_read_with_the_component_ceiling() {
 }
 
 /// The management paths that re-read a script verb's source (a policy change and a rollback) use the source ceiling.
-#[test]
 fn c1_source_management_sites_read_with_the_source_ceiling() {
     let Some(runner) = runner_or_skip() else { return };
     let mem = Arc::new(MemStore::new());
@@ -498,7 +486,6 @@ fn c1_source_management_sites_read_with_the_source_ceiling() {
 
 /// Re-owning a verb record reads its code blob with the component ceiling, and the cell fails if the call never
 /// reaches the read.
-#[test]
 fn c1_reown_reads_with_the_component_ceiling() {
     let mem = Arc::new(MemStore::new());
     let comp = crate::tests::link_at_deploy_tests::verb_component(r#"(core module (func (export "f")))"#);
@@ -518,7 +505,6 @@ fn c1_reown_reads_with_the_component_ceiling() {
 }
 
 /// The compile cache's stored read (a rollback or deploy planned by digest) reads with the component ceiling.
-#[test]
 fn c1_the_compile_cache_stored_read_uses_the_component_ceiling() {
     let mem = Arc::new(MemStore::new());
     let comp1 = crate::tests::link_at_deploy_tests::verb_component(r#"(core module (func (export "s1")))"#);
@@ -539,7 +525,6 @@ fn c1_the_compile_cache_stored_read_uses_the_component_ceiling() {
 }
 
 /// A stored component over the ceiling is not served as code: `verb_code` answers `None`, the same as for a corrupt one.
-#[test]
 fn c1_an_oversize_component_is_not_served_as_code() {
     let mem = Arc::new(MemStore::new());
     let comp = crate::tests::link_at_deploy_tests::verb_component(r#"(core module (func (export "f")))"#);
@@ -555,4 +540,37 @@ fn c1_an_oversize_component_is_not_served_as_code() {
     mem.put_deployment(&rec).unwrap();
     let exec = WasmtimeExecutor::new(mem).unwrap();
     assert!(exec.verb_code("blob:big").is_none(), "a component over MAX_MODULE_BYTES is damage, not code to serve");
+}
+
+#[test]
+fn s1_to_s3_store_bounded_read_and_ceiling_cases() {
+    crate::tests::test_support::run_cases!(
+        s1_mem_store_bounded_read_edges,
+        s1_fs_store_bounded_read_edges,
+        s2_an_oversize_fs_blob_is_refused_without_reading_it,
+        s3_a_symlink_or_fifo_at_the_blob_name_is_an_integrity_fault,
+        the_class_ceilings_are_the_write_caps,
+        read_blob_maps_oversize_to_an_integrity_fault_that_hides_the_length,
+    );
+}
+
+#[test]
+fn c1_component_source_and_data_ceiling_cases() {
+    crate::tests::test_support::run_cases!(
+        c1_component_sites_read_with_the_component_ceiling,
+        c1_source_sites_read_with_the_source_ceiling,
+        c1_data_sites_read_with_the_data_ceiling,
+        c1_an_oversize_data_value_is_damage_at_every_data_reader,
+        c1_management_sites_read_with_the_component_ceiling,
+    );
+}
+
+#[test]
+fn c1_management_reown_and_compile_cache_ceiling_cases() {
+    crate::tests::test_support::run_cases!(
+        c1_source_management_sites_read_with_the_source_ceiling,
+        c1_reown_reads_with_the_component_ceiling,
+        c1_the_compile_cache_stored_read_uses_the_component_ceiling,
+        c1_an_oversize_component_is_not_served_as_code,
+    );
 }

@@ -263,7 +263,6 @@ fn ok(r: &Reply) -> bool {
 
 // ------------------------------------------------------------------ the compile leaves the parent
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stored_components_first_use_compiles_in_a_child_once() {
     let a = route("a");
     let seed = Seed::new(false, &[(&a, wat_unique(1), None)]);
@@ -276,7 +275,6 @@ async fn a_stored_components_first_use_compiles_in_a_child_once() {
     assert_eq!(h.spawned(), 1, "the second use runs from memory and spawns nothing");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stored_components_first_use_never_falls_back_to_compiling_in_the_parent() {
     // Every failing child must end the call: a parent that compiled the bytes itself would answer 200.
     for mode in ["busy", "abrt", "xcpu", "refused"] {
@@ -290,7 +288,6 @@ async fn a_stored_components_first_use_never_falls_back_to_compiling_in_the_pare
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stored_component_the_child_refuses_answers_500_internal_with_the_stored_detail_and_stores_nothing() {
     let a = route("a");
     let bytes = wat_unique(3);
@@ -306,7 +303,6 @@ async fn a_stored_component_the_child_refuses_answers_500_internal_with_the_stor
     assert!(!h.seed.entry_exists(&bytes), "a refused compile writes no cache entry");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stored_component_over_the_memory_ceiling_answers_500_internal_with_the_stored_detail() {
     let a = route("a");
     let seed = Seed::new(false, &[(&a, wat_unique(4), None)]);
@@ -318,6 +314,15 @@ async fn a_stored_component_over_the_memory_ceiling_answers_500_internal_with_th
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stored_components_first_component_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_stored_components_first_use_compiles_in_a_child_once,
+        a_stored_components_first_use_never_falls_back_to_compiling_in_the_parent,
+        a_stored_component_the_child_refuses_answers_500_internal_with_the_stored_detail_and_stores_nothing,
+        a_stored_component_over_the_memory_ceiling_answers_500_internal_with_the_stored_detail,
+    );
+}
+
 async fn a_stored_component_over_the_cpu_limit_answers_503_unavailable_with_retry_after() {
     let a = route("a");
     let seed = Seed::new(false, &[(&a, wat_unique(5), None)]);
@@ -329,7 +334,6 @@ async fn a_stored_component_over_the_cpu_limit_answers_503_unavailable_with_retr
     assert!(r.headers.contains_key(header::RETRY_AFTER), "a cpu refusal tells the caller when to retry");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_busy_child_answers_503_with_retry_after_and_a_later_use_compiles_again() {
     let a = route("a");
     let seed = Seed::new(false, &[(&a, wat_unique(6), None)]);
@@ -346,7 +350,6 @@ async fn a_busy_child_answers_503_with_retry_after_and_a_later_use_compiles_agai
 
 // ------------------------------------------------------------------------------------ the deadline
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_request_deadline_kills_a_stored_components_compile_child() {
     let a = route("a");
     let seed = Seed::new(false, &[(&a, wat_unique(7), None)]);
@@ -362,7 +365,6 @@ async fn the_request_deadline_kills_a_stored_components_compile_child() {
     until("the child gone after the deadline", Duration::from_secs(1), || gone(pid)).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_composed_calls_lazy_compile_ends_at_the_roots_deadline() {
     let (root, leaf) = (route("root"), route("leaf"));
     let (root_bytes, leaf_bytes) = (chain_component(0, 1, Some(&leaf), false), chain_component(0, 1, None, false));
@@ -381,9 +383,18 @@ async fn a_composed_calls_lazy_compile_ends_at_the_roots_deadline() {
     until("the leaf's child gone after the root's deadline", Duration::from_secs(1), || gone(pid)).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stored_component_child_deadline_calls_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_stored_component_over_the_cpu_limit_answers_503_unavailable_with_retry_after,
+        a_busy_child_answers_503_with_retry_after_and_a_later_use_compiles_again,
+        the_request_deadline_kills_a_stored_components_compile_child,
+        a_composed_calls_lazy_compile_ends_at_the_roots_deadline,
+    );
+}
+
 // -------------------------------------------------------------------------------- single-flight
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cached_shas_first_use_returns_while_another_shas_compile_is_blocked() {
     let (a, b) = (route("a"), route("b"));
     let (a_bytes, b_bytes) = (wat_unique(11), wat_unique(12));
@@ -404,7 +415,6 @@ async fn a_cached_shas_first_use_returns_while_another_shas_compile_is_blocked()
     assert!(ok(&a_reply), "{} {}", a_reply.status, a_reply.text);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_concurrent_first_uses_of_one_sha_run_one_child() {
     let a = route("a");
     let seed = Seed::new(false, &[(&a, wat_unique(13), None)]);
@@ -424,7 +434,6 @@ async fn two_concurrent_first_uses_of_one_sha_run_one_child() {
     assert_eq!(h.spawned(), 1, "one child served both");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_follower_shares_a_leaders_refused_memory_or_cpu_outcome() {
     for (mode, status) in [("refused", 500), ("abrt", 500), ("xcpu", 503)] {
         let a = route("a");
@@ -446,6 +455,14 @@ async fn a_follower_shares_a_leaders_refused_memory_or_cpu_outcome() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cached_shas_first_shares_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_cached_shas_first_use_returns_while_another_shas_compile_is_blocked,
+        two_concurrent_first_uses_of_one_sha_run_one_child,
+        a_follower_shares_a_leaders_refused_memory_or_cpu_outcome,
+    );
+}
+
 async fn a_follower_whose_leader_ended_busy_compiles_for_itself() {
     let a = route("a");
     let seed = Seed::new(false, &[(&a, wat_unique(15), None)]);
@@ -464,7 +481,6 @@ async fn a_follower_whose_leader_ended_busy_compiles_for_itself() {
     assert_eq!(h.spawned(), 2, "the follower ran its own child");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_follower_whose_leader_hit_its_own_deadline_compiles_within_its_own() {
     let a = route("a");
     let seed = Seed::new(false, &[(&a, wat_unique(16), None)]);
@@ -483,7 +499,6 @@ async fn a_follower_whose_leader_hit_its_own_deadline_compiles_within_its_own() 
 
 // ----------------------------------------------------------------------- the lazy negative cache
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_or_memory_capped_stored_sha_costs_one_compile_and_other_shas_are_unaffected() {
     for mode in ["refused", "abrt"] {
         let (a, b) = (route("a"), route("b"));
@@ -504,6 +519,14 @@ async fn a_refused_or_memory_capped_stored_sha_costs_one_compile_and_other_shas_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_follower_whose_leader_memory_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_follower_whose_leader_ended_busy_compiles_for_itself,
+        a_follower_whose_leader_hit_its_own_deadline_compiles_within_its_own,
+        a_refused_or_memory_capped_stored_sha_costs_one_compile_and_other_shas_are_unaffected,
+    );
+}
+
 async fn a_cpu_refusal_is_remembered_only_after_two_in_a_row_and_then_for_at_most_a_minute() {
     let a = route("a");
     let seed = Seed::new(false, &[(&a, wat_unique(23), None)]);
@@ -525,7 +548,6 @@ async fn a_cpu_refusal_is_remembered_only_after_two_in_a_row_and_then_for_at_mos
     assert!((1..=60).contains(&secs), "Retry-After is the entry's remaining life, at most 60 s: {secs}");
 }
 
-#[test]
 fn lazy_negative_cache_keeps_refused_and_memory_ten_minutes() {
     let t0 = Instant::now();
     for class in [Class::Refused, Class::Memory] {
@@ -538,7 +560,6 @@ fn lazy_negative_cache_keeps_refused_and_memory_ten_minutes() {
     }
 }
 
-#[test]
 fn lazy_negative_cache_stores_cpu_only_after_two_in_a_row_for_a_minute() {
     let t0 = Instant::now();
     let k = [9u8; 32];
@@ -552,7 +573,6 @@ fn lazy_negative_cache_stores_cpu_only_after_two_in_a_row_for_a_minute() {
     assert!(!c.lookup(k, t1 + Duration::from_secs(61)), "and no longer");
 }
 
-#[test]
 fn lazy_negative_cache_cpu_streak_resets_on_a_success_and_is_per_tuple() {
     let t0 = Instant::now();
     let (x, y) = ([1u8; 32], [2u8; 32]);
@@ -566,7 +586,6 @@ fn lazy_negative_cache_cpu_streak_resets_on_a_success_and_is_per_tuple() {
     assert!(!c.lookup(y, t0), "another tuple's refusal does not extend x's streak");
 }
 
-#[test]
 fn lazy_negative_cache_cpu_streak_survives_load_outcomes() {
     let t0 = Instant::now();
     for between in [Class::Busy, Class::Deadline, Class::OomKilled, Class::Crash] {
@@ -581,6 +600,15 @@ fn lazy_negative_cache_cpu_streak_survives_load_outcomes() {
 }
 
 #[test]
+fn lazy_negative_cache_keeps_stores_streak_survives_cases() {
+    crate::tests::test_support::run_cases!(
+        lazy_negative_cache_keeps_refused_and_memory_ten_minutes,
+        lazy_negative_cache_stores_cpu_only_after_two_in_a_row_for_a_minute,
+        lazy_negative_cache_cpu_streak_resets_on_a_success_and_is_per_tuple,
+        lazy_negative_cache_cpu_streak_survives_load_outcomes,
+    );
+}
+
 fn lazy_negative_cache_cpu_streak_ends_on_a_refused_or_memory_entry() {
     let t0 = Instant::now();
     for between in [Class::Refused, Class::Memory] {
@@ -595,7 +623,6 @@ fn lazy_negative_cache_cpu_streak_ends_on_a_refused_or_memory_entry() {
     }
 }
 
-#[test]
 fn lazy_negative_cache_needs_a_fresh_streak_after_a_cpu_entry_expires() {
     let t0 = Instant::now();
     let k = [4u8; 32];
@@ -611,7 +638,6 @@ fn lazy_negative_cache_needs_a_fresh_streak_after_a_cpu_entry_expires() {
     assert!(c.lookup(k, later), "two in a row are");
 }
 
-#[test]
 fn lazy_negative_cache_never_stores_a_busy_deadline_oom_or_crash() {
     let t0 = Instant::now();
     let mut c = LazyNegativeCache::new();
@@ -623,9 +649,17 @@ fn lazy_negative_cache_never_stores_a_busy_deadline_oom_or_crash() {
     }
 }
 
+#[test]
+fn lazy_negative_cache_streak_needs_stores_cases() {
+    crate::tests::test_support::run_cases!(
+        lazy_negative_cache_cpu_streak_ends_on_a_refused_or_memory_entry,
+        lazy_negative_cache_needs_a_fresh_streak_after_a_cpu_entry_expires,
+        lazy_negative_cache_never_stores_a_busy_deadline_oom_or_crash,
+    );
+}
+
 // ------------------------------------------------------------------------ deadlines, the log line, the negative cache's edges
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_mcp_tool_calls_lazy_compile_ends_at_the_request_deadline() {
     let a = route("a");
     let seed = Seed::new(false, &[(&a, wat_unique(41), None)]);
@@ -643,7 +677,6 @@ async fn a_mcp_tool_calls_lazy_compile_ends_at_the_request_deadline() {
     until("the /mcp call's child gone after the deadline", Duration::from_secs(2), || gone(pid)).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_hook_fired_by_a_data_plane_write_compiles_within_the_requests_deadline() {
     let hook = format!("lzhk{}/{{id}}:onCreate", uniq("v").replace('-', ""));
     let object = hook.split('/').next().unwrap().to_string();
@@ -668,6 +701,14 @@ async fn a_hook_fired_by_a_data_plane_write_compiles_within_the_requests_deadlin
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cpu_refusal_tool_fired_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_cpu_refusal_is_remembered_only_after_two_in_a_row_and_then_for_at_most_a_minute,
+        a_mcp_tool_calls_lazy_compile_ends_at_the_request_deadline,
+        a_hook_fired_by_a_data_plane_write_compiles_within_the_requests_deadline,
+    );
+}
+
 async fn a_refused_and_an_aborted_compile_each_log_one_line_with_the_status_and_no_caller_bytes() {
     use crate::telemetry::test_capture::CaptureLayer;
     use tracing_subscriber::layer::SubscriberExt;
@@ -703,7 +744,6 @@ async fn a_refused_and_an_aborted_compile_each_log_one_line_with_the_status_and_
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_remembered_refusal_does_no_blob_read() {
     let a = route("a");
     let fs = crate::tests::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
@@ -722,7 +762,6 @@ async fn a_remembered_refusal_does_no_blob_read() {
 
 // ---------------------------------------------------------------------------------- the priority
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lazy_compile_is_served_before_a_deploy_that_queued_earlier() {
     let lazy = route("lazy");
     let (lazy_bytes, deploy_bytes, blocker_bytes) = (wat_unique(31), wat_unique(33), wat_unique(32));
@@ -754,10 +793,18 @@ async fn a_lazy_compile_is_served_before_a_deploy_that_queued_earlier() {
     assert!(ok(&l), "{} {}", l.status, l.text);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_aborted_refusal_compile_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_refused_and_an_aborted_compile_each_log_one_line_with_the_status_and_no_caller_bytes,
+        a_remembered_refusal_does_no_blob_read,
+        a_lazy_compile_is_served_before_a_deploy_that_queued_earlier,
+    );
+}
+
 // ------------------------------------------------------------------------------ the stub itself
 
 /// The deploy path already compiles in the child, so it shows the stub's modes mean what the cells above assume.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_stub_child_modes_classify_as_the_cells_expect() {
     let h = restart(Seed::new(false, &[]), false);
     for (i, (mode, status)) in [("real", 201), ("refused", 400), ("abrt", 400), ("xcpu", 400), ("busy", 503)].into_iter().enumerate() {
@@ -772,7 +819,6 @@ async fn the_stub_child_modes_classify_as_the_cells_expect() {
 
 /// The request deadline reaches the compile of an HTTP-shaped verb (ADR-0164 D4): the `:verb` POST and GET, a `/mcp`
 /// action call and a data-plane PUT to an accessor. The accessor GET and the `/mcp` function call pass it the same way.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_http_actions_lazy_compile_ends_at_the_request_deadline() {
     let a = route("a");
     let seed = seed_http(Arc::new(MemStore::new()), &[(&a, wat_unique(51), VerbKind::Action)]);
@@ -790,7 +836,6 @@ async fn an_http_actions_lazy_compile_ends_at_the_request_deadline() {
     until("the child gone after the deadline", Duration::from_secs(1), || gone(pid)).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_http_functions_lazy_compile_ends_at_the_request_deadline() {
     let a = route("f");
     let seed = seed_http(Arc::new(MemStore::new()), &[(&a, wat_unique(52), VerbKind::Function)]);
@@ -811,6 +856,14 @@ async fn an_http_functions_lazy_compile_ends_at_the_request_deadline() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_stub_child_actions_functions_cases() {
+    crate::tests::test_support::run_async_cases!(
+        the_stub_child_modes_classify_as_the_cells_expect,
+        an_http_actions_lazy_compile_ends_at_the_request_deadline,
+        an_http_functions_lazy_compile_ends_at_the_request_deadline,
+    );
+}
+
 async fn a_mcp_tool_calls_http_verb_lazy_compile_ends_at_the_request_deadline() {
     let a = route("a");
     let seed = seed_http(Arc::new(MemStore::new()), &[(&a, wat_unique(53), VerbKind::Action)]);
@@ -829,7 +882,6 @@ async fn a_mcp_tool_calls_http_verb_lazy_compile_ends_at_the_request_deadline() 
     until("the /mcp call's child gone after the deadline", Duration::from_secs(2), || gone(pid)).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_put_dispatched_to_an_http_accessors_lazy_compile_ends_at_the_request_deadline() {
     let obj = format!("lzac{}", uniq("v").replace('-', ""));
     let accessor = format!("{obj}:update");
@@ -857,7 +909,6 @@ async fn a_put_dispatched_to_an_http_accessors_lazy_compile_ends_at_the_request_
 
 // ------------------------------------------------------------------ the charge ceiling covers a first use
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_first_use_over_the_charge_ceiling_is_refused_with_the_charge_detail_and_remembered() {
     use crate::tests::compile_charge_ceiling_tests::{d8_detail, padded_verb, PAD_UNDER};
     let a = route("a");
@@ -876,4 +927,13 @@ async fn a_first_use_over_the_charge_ceiling_is_refused_with_the_charge_detail_a
     let again = h.invoke(&a, Some(Duration::from_secs(60))).await;
     assert_eq!((again.status, again.text.contains(&d8_detail())), (first.status, true));
     assert_eq!(h.spawned(), 1, "the refusal is remembered: no second compile");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mcp_tool_dispatched_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_mcp_tool_calls_http_verb_lazy_compile_ends_at_the_request_deadline,
+        a_put_dispatched_to_an_http_accessors_lazy_compile_ends_at_the_request_deadline,
+        a_first_use_over_the_charge_ceiling_is_refused_with_the_charge_detail_and_remembered,
+    );
 }

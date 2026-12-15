@@ -27,7 +27,6 @@ fn bad(v: &str) {
     assert!(WriteScope::parse_value(v).is_err(), "{v:?} must be refused");
 }
 
-#[test]
 fn a_list_of_strings_parses_and_echoes_as_received() {
     assert_eq!(echo_of(r#""a""#), r#""a""#);
     assert_eq!(echo_of(r#""ws/1", "ws/2""#), r#""ws/1", "ws/2""#);
@@ -42,7 +41,6 @@ fn a_list_of_strings_parses_and_echoes_as_received() {
     assert_eq!(echo_of(&sixteen), sixteen);
 }
 
-#[test]
 fn the_token_none_is_the_only_bare_item() {
     for v in ["none", " none", "none ", "none\t", "  none \t"] {
         let ws = WriteScope::parse_value(v).unwrap_or_else(|e| panic!("{v:?}: {e}"));
@@ -52,7 +50,6 @@ fn the_token_none_is_the_only_bare_item() {
     }
 }
 
-#[test]
 fn everything_else_is_refused() {
     for v in [
         "", " ", "\t", "\tnone", "\t\"a\"", r#""a" "b""#, "ws400", "None", "NONE", r#"none, "a""#, r#""a", none"#, r#""a";x=1"#, "none;x=1", r#"("a" "b")"#,
@@ -65,7 +62,6 @@ fn everything_else_is_refused() {
     }
 }
 
-#[test]
 fn seventeen_members_are_refused_sixteen_are_not() {
     let n = |k: usize| (0..k).map(|i| format!("\"m{i}\"")).collect::<Vec<_>>().join(", ");
     assert!(WriteScope::parse_value(&n(MAX_MEMBERS)).is_ok());
@@ -73,7 +69,6 @@ fn seventeen_members_are_refused_sixteen_are_not() {
     assert!(WriteScope::parse_value(&n(200)).is_err());
 }
 
-#[test]
 fn a_member_is_a_concrete_object_path_as_written_after_v1() {
     for ok in ["ws", "ws/1", "a.b/c", "x@y", "a~b", "a,b", "a;b", "ws%2F1", "ws/%7E", "...", "a/.../b"] {
         assert!(WriteScope::parse_value(&format!("\"{ok}\"")).is_ok(), "{ok:?} names an object");
@@ -94,7 +89,6 @@ fn a_member_is_a_concrete_object_path_as_written_after_v1() {
     assert!(WriteScope::parse_value(&format!("\"{too_long}\"")).is_err());
 }
 
-#[test]
 fn contains_matches_on_a_segment_boundary() {
     let ws = WriteScope::parse_value(r#""ws/1", "other""#).unwrap();
     for yes in ["ws/1", "ws/1/a", "ws/1/a/b", "other", "other/x"] {
@@ -117,7 +111,6 @@ fn headers(lines: &[&str]) -> HeaderMap {
     h
 }
 
-#[test]
 fn field_lines_are_combined_before_parsing() {
     assert!(matches!(parse_headers(&HeaderMap::new()), Parsed::Absent));
     let Parsed::Valid(ws) = parse_headers(&headers(&[r#""a""#, r#""b/c""#])) else { panic!("two lines are one list") };
@@ -135,7 +128,6 @@ fn field_lines_are_combined_before_parsing() {
     assert!(matches!(parse_headers(&h), Parsed::Malformed(_)), "a value that is not visible ASCII");
 }
 
-#[test]
 fn the_dispatcher_and_the_scope_check_classify_a_tail_alike() {
     for (tail, want) in [
         ("o/1", V1Shape::Data),
@@ -206,7 +198,6 @@ fn forbidden(o: &Out, what: &str) {
     assert_eq!(o.code(), "forbidden", "{what}: {}", o.text);
 }
 
-#[tokio::test]
 async fn a_route_that_does_not_read_the_field_refuses_it() {
     let st = state(Arc::new(crate::store::MemStore::new()), Cfg::INHERIT, None);
     let tok = token("alice");
@@ -237,7 +228,6 @@ async fn a_route_that_does_not_read_the_field_refuses_it() {
     }
 }
 
-#[tokio::test]
 async fn a_verb_property_route_refuses_the_field_for_every_method() {
     let st = state(Arc::new(crate::store::MemStore::new()), Cfg::INHERIT, None);
     let tok = token("alice");
@@ -254,7 +244,6 @@ async fn a_verb_property_route_refuses_the_field_for_every_method() {
     assert_ne!(c.status, StatusCode::BAD_REQUEST, "{}", c.text);
 }
 
-#[tokio::test]
 async fn a_malformed_field_on_a_reading_route_is_a_400_that_runs_nothing() {
     let st = state(Arc::new(crate::store::MemStore::new()), Cfg::INHERIT, None);
     let tok = token("alice");
@@ -279,7 +268,6 @@ async fn a_malformed_field_on_a_reading_route_is_a_400_that_runs_nothing() {
     assert_eq!(g.status, StatusCode::NOT_FOUND, "nothing was created: {}", g.text);
 }
 
-#[tokio::test]
 async fn an_applied_scope_is_echoed_on_every_answer_but_the_400() {
     let st = state(Arc::new(crate::store::MemStore::new()), Cfg::INHERIT, None);
     let tok = token("alice");
@@ -312,7 +300,6 @@ async fn an_applied_scope_is_echoed_on_every_answer_but_the_400() {
     assert!(!plain.vary().contains(FIELD), "{}", plain.vary());
 }
 
-#[tokio::test]
 async fn a_cacheable_read_that_carries_the_field_varies_on_it() {
     let st = state(Arc::new(crate::store::MemStore::new()), Cfg::INHERIT, None);
     let tok = token("alice");
@@ -349,7 +336,6 @@ async fn a_cacheable_read_that_carries_the_field_varies_on_it() {
     assert!(!put.vary().contains(FIELD), "{}", put.vary());
 }
 
-#[test]
 fn vary_keeps_what_is_listed_and_defers_to_a_star_or_no_store() {
     use crate::write_scope::{echo_layer, gate_layer, RequestWriteScope};
     async fn answer(vary: Vec<&'static str>, cache: Option<&'static str>) -> HeaderMap {
@@ -387,7 +373,6 @@ fn vary_keeps_what_is_listed_and_defers_to_a_star_or_no_store() {
     assert!(h.contains_key(FIELD), "no-store still echoes");
 }
 
-#[test]
 fn the_cors_layer_lists_the_field_both_ways() {
     let layer = crate::cors_layer(&crate::origin_guard::CorsOrigins::parse(Some("http://localhost:8090")), None, crate::auth::TrustedHeaders::default(), None).expect("CORS on");
     let app = axum::Router::new().route("/v1", axum::routing::get(|| async { "ok" })).layer(layer);
@@ -437,7 +422,6 @@ fn stored_k(st: &Arc<AppState>, path: &str) -> Option<String> {
 
 const PRIVATE: &str = r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#;
 
-#[tokio::test]
 async fn an_own_write_outside_the_scope_is_refused_whatever_is_at_the_target() {
     for b in backends() {
         let n = b.name;
@@ -479,7 +463,6 @@ async fn an_own_write_outside_the_scope_is_refused_whatever_is_at_the_target() {
     }
 }
 
-#[tokio::test]
 async fn an_own_write_inside_the_scope_behaves_as_it_does_with_none() {
     for b in backends() {
         let n = b.name;
@@ -505,7 +488,6 @@ async fn an_own_write_inside_the_scope_behaves_as_it_does_with_none() {
     }
 }
 
-#[tokio::test]
 async fn none_refuses_every_own_write_and_admits_a_read() {
     let st = state(Arc::new(crate::store::MemStore::new()), Cfg::INHERIT, None);
     let t = tag();
@@ -521,7 +503,6 @@ async fn none_refuses_every_own_write_and_admits_a_read() {
     assert_eq!(get.status, StatusCode::OK, "{}", get.text);
 }
 
-#[tokio::test]
 async fn the_scope_does_not_replace_authentication_or_the_policy_gate() {
     let st = state(Arc::new(crate::store::MemStore::new()), Cfg::INHERIT, None);
     let t = tag();
@@ -541,7 +522,6 @@ async fn the_scope_does_not_replace_authentication_or_the_policy_gate() {
     assert_eq!(anon.status, StatusCode::UNAUTHORIZED, "{}", anon.text);
 }
 
-#[tokio::test]
 async fn the_facet_route_passes_the_field_through_the_gate() {
     // /mcp decides per message (ADR-0187), so the gate neither refuses nor applies the field there; a malformed value is the
     // facet's to judge. Stand-in routes on the facet's real paths, behind the real gate.
@@ -565,7 +545,6 @@ async fn the_facet_route_passes_the_field_through_the_gate() {
 
 /// The probe listener has no `/v1` route, so the field is refused there as on any other route, and an ordinary probe
 /// is unchanged.
-#[tokio::test]
 async fn the_probe_router_refuses_the_field_and_answers_a_plain_probe() {
     let exec = crate::wasm_exec::WasmtimeExecutor::new(Arc::new(crate::store::MemStore::new())).expect("exec");
     let st = crate::tests::http_tests::mk_state(Arc::new(exec), None, Default::default());
@@ -577,4 +556,45 @@ async fn the_probe_router_refuses_the_field_and_answers_a_plain_probe() {
     }
     let req = Request::builder().uri("/healthz").body(Body::empty()).expect("request");
     assert_eq!(app.oneshot(req).await.expect("response").status(), StatusCode::OK);
+}
+
+#[test]
+fn write_scope_parsing_matching_vary_and_cors_cases() {
+    crate::tests::test_support::run_cases!(
+        a_list_of_strings_parses_and_echoes_as_received,
+        the_token_none_is_the_only_bare_item,
+        everything_else_is_refused,
+        seventeen_members_are_refused_sixteen_are_not,
+        a_member_is_a_concrete_object_path_as_written_after_v1,
+        contains_matches_on_a_segment_boundary,
+        field_lines_are_combined_before_parsing,
+        the_dispatcher_and_the_scope_check_classify_a_tail_alike,
+        vary_keeps_what_is_listed_and_defers_to_a_star_or_no_store,
+        the_cors_layer_lists_the_field_both_ways,
+    );
+}
+
+#[test]
+fn write_scope_route_gating_echo_and_vary_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        a_route_that_does_not_read_the_field_refuses_it,
+        a_verb_property_route_refuses_the_field_for_every_method,
+        a_malformed_field_on_a_reading_route_is_a_400_that_runs_nothing,
+        an_applied_scope_is_echoed_on_every_answer_but_the_400,
+        a_cacheable_read_that_carries_the_field_varies_on_it,
+    );
+}
+
+#[test]
+fn write_scope_enforcement_auth_facet_and_probe_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        an_own_write_outside_the_scope_is_refused_whatever_is_at_the_target,
+        an_own_write_inside_the_scope_behaves_as_it_does_with_none,
+        none_refuses_every_own_write_and_admits_a_read,
+        the_scope_does_not_replace_authentication_or_the_policy_gate,
+        the_facet_route_passes_the_field_through_the_gate,
+        the_probe_router_refuses_the_field_and_answers_a_plain_probe,
+    );
 }

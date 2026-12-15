@@ -34,14 +34,14 @@ their target URL to the same port). The shared helper is [`lib/test-host.sh`](li
   `cli/scripts/mcp/m4-transport.sh` host 2 = `RESTACT_TEST_PORT+1` (override `RESTACT_TEST_PORT_2`);
   `spike-smoke.sh`'s delegation host = `RESTACT_TEST_PORT+1` (override `RESTACT_SPIKE_DELEG_PORT`);
   `egress-test.sh` (OS-chosen),
-  `checkpoint-test.sh` (8085), `reset-test.sh` (`RESTACT_TEST_PORT`, default 8085) and the `m9*`/`m10` suites keep their dedicated ports.
+  `checkpoint-test.sh` (`RESTACT_TEST_PORT`, default 8085) and the `m9-admin-reg`/`m10-auth-delegation` suites keep their dedicated ports.
 - Per-run files (host log, capture files, the origin stub) live in one private directory from
   [`lib/run-dir.sh`](lib/run-dir.sh): `run_dir_init <suite>` makes `$RUN_DIR`, and the suite's EXIT trap
   calls `run_dir_finish "$rc"` after the host stops. It is removed on success and kept, with its path printed,
   on failure, an interrupt or a timeout. `make check-suite-run-dirs` rejects a fixed `/tmp` path.
 - [`lib/mono.sh`](lib/mono.sh): `mono_ms` and `mono_s`, a monotonic clock for elapsed-time assertions (a wall-clock step must not change a measured interval); `test-host.sh` sources it, and `make check-wallclock-elapsed` (in `make ci-static`) lints against `$SECONDS`, `date +%s` and `time.time()` bounds. On Linux it reads `/proc/uptime` with no exec. Time a single curl call with its own `-w '%{time_total}'` instead.
 - `make kill` is port-scoped the same way: it uses the port of `RESTACT_BIND` (default 8080), so a host started on another port needs `make kill RESTACT_BIND=127.0.0.1:<port>`. For an isolating host, which lsof cannot see, also pass `RESTACT_DATA_DIR`: the pid comes from the directory's lock, and is signalled only when the port is still bound and the process is a restactd.
-- `cli/scripts/mcp/m4-transport.sh` also needs `HTTP_PORT` (18080) free, and `m12-listen.sh` needs `HTTP_PORT` (18081); each reaps a stale `restact mcp` bridge there.
+- `cli/scripts/mcp/m4-transport.sh` also needs `HTTP_PORT` (18080) free, and its M12 section needs `M12_HTTP_PORT` (default 18081); each reaps a stale `restact mcp` bridge there.
 
 ## Setup & build
 
@@ -61,10 +61,23 @@ their target URL to the same port). The shared helper is [`lib/test-host.sh`](li
 | `conformance-test.sh` | The full black-box [conformance suite](../conformance/) (47 checks) run against **both** the in-process and process-isolation backends. |
 | `cli-test.sh` | The `restact` command line ([#486](https://github.com/restact/restactd/issues/486)): contexts, discover, exit codes, `--version`, and a hostile-server fixture (no redirect, no ambient proxy for `http://`, escapes and line injection cleaned, body capped, trickled body cut, credentials checked on the open handle), both backends. Uses `RESTACT_TEST_PORT` and the three ports after it (default run: pick a free base such as 9300). |
 | `auth-test.sh` | Authentication + authorization: HS256 bearer tokens, MOO `public`/`owner` policy, runs-as-caller ([ADR-0017](../spec/decisions/0017-auth-depth-reference-host.md)). |
-| `persistence-test.sh` | Durable content-addressed store: an uploaded verb + its module survive a host restart ([ADR-0016](../spec/decisions/0016-persistence-content-addressed-store.md)). |
+| `checkpoint-test.sh` | Durable store lifecycle: an uploaded verb + its module survive a host restart ([ADR-0016](../spec/decisions/0016-persistence-content-addressed-store.md)), checkpoints ([ADR-0048](../spec/decisions/0048-durable-checkpoints-and-host-events.md)) and clean-reset ([ADR-0047](../spec/decisions/0047-admin-clean-reset.md)), both backends. |
+| `cas-test.sh` | Object plane, both backends: If-Match and `obj.setAtIf` CAS, `obj.path()` self-path, atomic-invocation, property removal, object-capability parity, policy inheritance, governed creation and the refusal-detail identity scrub (`make cas-test`). |
+| `verb-contract-test.sh` | Verb boundary, both backends (needs both runners): attested host codes, invocation write scope, the http switch off after a restart, fenced records under isolation, the object path cap, queued JS promise work and the playground CORS preset (`make verb-contract-test`). |
+| `http-verbs-test.sh` | HTTP-shaped verbs ([ADR-0161](../spec/decisions/0161-http-shaped-verbs-in-the-reference-host.md)): the request-header ceiling, composition, registrations and accessors, the SDK world, `Idempotency-Key` claim fate, both backends (`make http-verbs-test`; needs the py runner). |
 | `quota-test.sh` | Per-tenant invocation/compute quotas, fail-closed ([ADR-0016](../spec/decisions/0016-persistence-content-addressed-store.md)). |
 | `isolation-test.sh` | The per-request process-isolation backend (`RESTACT_ISOLATION=process`, [ADR-0019](../spec/decisions/0019-process-isolation-backend.md)). |
 | `bench-invoke.sh` | Informational benchmark of latency, cold start and memory per language tier (`oha`). **Not** pass/fail. |
+
+### Assertion floors
+
+`make check-lanes` also runs `scripts/ci/check-suite-floors.sh`, which keeps a floor per suite in
+[`ci/suite-floors.txt`](ci/suite-floors.txt): the assertion sites the script holds, and its `RESTACT_ISOLATION=process`
+legs. A suite that holds fewer, has no floor, or whose floor names a deleted script fails, so folding suites together
+cannot drop a cell unseen. `scripts/ci/suite-sites.py` counts the sites (a lexer, no host or build needed).
+`check-suite-floors.sh --update` raises floors and adds a new suite's; `--update --prune` also drops a deleted suite's
+line; lowering a floor is a hand edit that shows in review. A new suite needs a `scripts/ci/lanes.txt` entry and a floors
+line. `scripts/ci/test-suite-floors.sh` self-tests the checker.
 
 The conformance suite is the executable definition of "compliant"; the others target the reference
 host specifically. Extend `spike-smoke.sh` (fast, local) and the conformance suite whenever observable
