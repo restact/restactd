@@ -505,9 +505,9 @@ Write a single file defining `def invoke(input)`:
 
 ```python
 def invoke(input):
-    n = int(obj.get("count") or 0) + 1   # read this.count
-    obj.set("count", str(n))             # write it back
-    return {"count": n}                  # dict body; JSON-serialized
+    n = int(str(obj.get("count") or 0)) + 1   # read this.count
+    obj.set("count", str(n))                 # write it back
+    return {"count": n}                      # dict body; JSON-serialized
 ```
 
 The host capabilities are available (each bridges to the matching WIT import; per-verb authority is
@@ -684,7 +684,7 @@ function handle(input) {
   if (input === "") {
     return { status: 422, headers: { "content-type": "text/plain" }, body: "send the note text" };
   }
-  const n = (obj.get("count") || 0) + 1;                  // numbers each note
+  const n = Number(obj.get("count") || 0) + 1;            // numbers each note
   obj.set("count", n);
   obj.setAt("demo/notes/" + n, "text", input);            // the new resource is a child object
   const lang = request.header("accept-language");        // null when the request has none

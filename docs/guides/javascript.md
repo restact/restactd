@@ -109,7 +109,7 @@ An entity verb is bound to an object: the route `pages/{id}:view` runs against `
 ```js
 // view.js
 function invoke(input) {
-  const n = (obj.get("views") ?? 0) + 1;
+  const n = Number(obj.get("views") ?? 0) + 1;
   obj.set("views", n);
   log("page viewed " + n + " times");
   return { views: n, path: obj.path() };
