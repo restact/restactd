@@ -11,7 +11,7 @@ written as Internet-Drafts and not yet submitted to the IETF.
 | Page | Read it when you want to |
 |---|---|
 | [Introduction](start/introduction.md) | See what restactd is and how the pieces fit. |
-| [Install](start/install.md) | Build the host from source or as a Docker image. |
+| [Install](start/install.md) | Install a release archive or a container image, or build the host from source. |
 | [Quickstart](start/quickstart.md) | Deploy and call your first verb. |
 | [Coming from Express, FastAPI or Workers](start/coming-from-frameworks.md) | Learn where a verb differs from the request handler you know. |
 | [Tutorial](start/tutorial.md) | Build a small application end to end. |
@@ -36,7 +36,19 @@ across all languages is covered in [authoring verbs](authoring-verbs.md).
 
 [Production checklist](operate/production.md), [Docker](operate/docker.md),
 [storage](operate/storage.md), [seeding content at startup](seeding.md), [observability](operate/observability.md), [performance](operate/performance.md) and
-[troubleshooting](operate/troubleshooting.md).
+[troubleshooting](operate/troubleshooting.md). Before a host takes outside traffic, read the [security](#security) section below.
+
+## Security
+
+| Page | Read it when you want to |
+|---|---|
+| [Security model](architecture/security-model.md) | See the threat model, the layers, the known limitations and what the operator is responsible for. |
+| [Limits](project/limits.md) | Check what the sandbox does not cover, what process isolation buys and the default ceilings. |
+| [Capabilities and budgets](concepts/capabilities-and-budgets.md) | See what a verb can reach and how fuel, time and memory are metered. |
+| [Identity and authority](concepts/identity-and-authority.md) | See whose authority a call runs under. |
+| [Configuration: security](configuration.md#security) | Find the defenses and their settings. |
+| [Production checklist](operate/production.md) | Work through the settings before a host takes outside traffic. |
+| [SECURITY.md](../SECURITY.md) | Report a vulnerability privately. |
 
 ## Reference
 
@@ -57,6 +69,14 @@ across all languages is covered in [authoring verbs](authoring-verbs.md).
 [security model](architecture/security-model.md), [request lifecycle](architecture/request-lifecycle.md)
 and C4 views ([context](architecture/c4-context.md), [containers](architecture/c4-containers.md),
 [components](architecture/c4-components.md), [deployment](architecture/c4-deployment.md)) go deeper.
+The notes under [`architecture/subsystems/`](architecture/subsystems/) describe one concern each:
+[capability confinement](architecture/subsystems/capability-confinement.md),
+[executor backends](architecture/subsystems/executor-backends.md),
+[HTTP surface](architecture/subsystems/http-surface.md), [HTTP verbs](architecture/subsystems/http-verbs.md),
+[discovery-gated features](architecture/subsystems/discovery-gated-features.md),
+[execution engine](architecture/subsystems/restact-execution-engine.md),
+[compile cache](architecture/subsystems/compile-cache.md),
+[MCP bridge](architecture/subsystems/mcp-bridge.md) and [wasm-runner](architecture/subsystems/wasm-runner.md).
 
 ## Project
 

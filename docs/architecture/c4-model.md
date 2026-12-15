@@ -45,6 +45,7 @@ make check-c4                          # fails if the committed file is stale
 make c4-local                          # serves the Structurizr views for browsing
 make docs-site-dev C4_EXPORT=skip      # site dev server with placeholders, no Docker
 make docs-site-dev                     # dev server with real diagrams (needs Docker)
+make docs-site-preview                 # build with real diagrams and serve the built site (needs Docker)
 make docs-site-check                   # the full gate
 ```
 
