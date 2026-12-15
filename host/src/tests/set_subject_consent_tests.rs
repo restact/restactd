@@ -22,6 +22,18 @@ use crate::tests::set_subject_tests::{have_probe, have_runner, lanes, root_path,
 /// The refusal a verb author reads: fixed, naming no principal.
 const CONSENT: &str = "set-subject needs the caller's consent to store their identity: the caller's credential must carry the identity:disclose scope (a delegated credential cannot give it); a verb deployed with runs_as=owner stores its owner's subject instead";
 
+/// The refusal a lent frame gets for a verb of an owner its lender did not choose (restactd#2156): fixed, naming no principal.
+const REACH: &str = "a verb in this request would run with lent authority, but the verb it reaches belongs to another principal that neither lends this authority nor was chosen by the calling verb's owner";
+
+fn assert_reach_refusal(line: &str, fx: &Fx, label: &str) {
+    let (code, msg) = split(line);
+    assert_eq!(code, "unavailable", "{label}: {line}");
+    assert_eq!(msg, REACH, "{label}: the fixed reach message");
+    for who in [&fx.alice_s, &fx.bob_s, &fx.carol_s, &fx.eve_s, &fx.fay_s] {
+        assert!(!msg.contains(who.as_str()), "{label}: the message names a principal");
+    }
+}
+
 fn assert_consent_refusal(line: &str, fx: &Fx, label: &str) {
     let (code, msg) = split(line);
     assert_eq!(code, "forbidden", "{label}: {line}");
@@ -268,8 +280,8 @@ async fn deploy_probe_as(fx: &Fx, who: &str, verb: &str, extra: &str) {
     assert_eq!(r.status, StatusCode::CREATED, "deploy {verb}: {}", r.text);
 }
 
-/// An owner frame stores the owner's subject below it for the owner's own verb, and is refused for a third party's
-/// verb (the synthesized principal holds no scope).
+/// An owner frame stores the owner's subject below it for the owner's own verb, and a third party's verb reached
+/// by a *:bobrun pattern is refused before it runs (its owner is neither the lender nor chosen by her record).
 async fn owner_frame_composing_verbs(fx: &Fx, n: &str) {
     deploy_probe_as(fx, &fx.alice, "ownerx", "&runs_as=owner&calls=*:run,*:bobrun").await;
     deploy_probe_as(fx, &fx.bob, "bobrun", "").await;
@@ -280,10 +292,22 @@ async fn owner_frame_composing_verbs(fx: &Fx, n: &str) {
     let out = fx.run(Some(&fx.eve), "ownerx", &third, &format!("call {third}:bobrun setsubject for\ncall {third}:bobrun setsubjectat {own} for")).await;
     assert_eq!(out.len(), 2, "[{n}] {out:?}");
     for l in &out {
-        assert_consent_refusal(l, fx, &format!("[{n}] a third party's verb below an owner frame"));
+        assert_reach_refusal(l, fx, &format!("[{n}] a third party's verb reached by a pattern below an owner frame"));
     }
     assert!(fx.for_of(&third).await.is_none(), "[{n}] nothing stored for the third party's verb");
     assert_eq!(fx.for_of(&own).await.unwrap_or_default(), fx.alice_s, "[{n}] and the foreign write did not overwrite");
+}
+
+/// The same third-party verb reached by an exact edge alice's record named (pinned at her write) runs, so the
+/// consent check still decides: a frame running another owner's verb needs the scope even below an owner frame.
+async fn pinned_edge_keeps_consent(fx: &Fx, n: &str) {
+    deploy_probe_as(fx, &fx.bob, "bobrun", "").await;
+    let third = seeded(fx, "pe-third", ANON_RW).await;
+    deploy_probe_as(fx, &fx.alice, "ownerp", &format!("&runs_as=owner&calls={third}:bobrun")).await;
+    let out = fx.run(Some(&fx.eve), "ownerp", &third, &format!("call {third}:bobrun setsubject for")).await;
+    assert_eq!(out.len(), 1, "[{n}] {out:?}");
+    assert_consent_refusal(&out[0], fx, &format!("[{n}] a pinned third-party verb below an owner frame (it ran: else the cell is vacuous)"));
+    assert!(fx.for_of(&third).await.is_none(), "[{n}] nothing stored for the third party's verb");
 }
 
 /// After composing a runs_as=owner verb, the caller's own frame is still the unscoped caller.
@@ -364,6 +388,7 @@ async fn exemption(process: bool, cell: &str) {
                 "own" => own_verb_needs_no_consent(&fx, &n).await,
                 "steer" => third_party_steers_owner_verb(&fx, &n).await,
                 "chain" => owner_chain_stores(&fx, &n).await,
+                "pinned" => pinned_edge_keeps_consent(&fx, &n).await,
                 "deleg_runs_as_owner" => delegated_runs_as_owner(&fx, &n).await,
                 "deleg_root_own" => delegated_root_own_verb(&fx, &n).await,
                 _ => owner_frame_composing_verbs(&fx, &n).await,
@@ -377,6 +402,7 @@ const EXEMPTION_CELLS: &[&str] = &[
     "compose",
     "own",
     "owner_frame",
+    "pinned",
     "steer",
     "chain",
     "deleg_runs_as_owner",

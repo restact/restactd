@@ -61,6 +61,7 @@ fn put(e: &WasmtimeExecutor, object: &str, verb: &str, kind: VerbKind, http: Opt
         object,
         verb,
         DeployedVerb {
+            call_owners: Default::default(),
             declared: Default::default(),
             owner_authored: false,
             code_writer: crate::registry::CodeWriter::NotOwner,

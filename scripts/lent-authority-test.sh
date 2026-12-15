@@ -7,6 +7,8 @@
 # full-authority credential. Another principal's write refuses it 503 unavailable, a delegated write 403 delegation-bound,
 # both with fixed details, no Retry-After, and the host's own status when a parent passes the refusal up. The owner's own
 # code write (a re-save, a re-deploy, a rollback) ends it; a policy or props write does not. Native verbs are exempt.
+# Reach (restactd#2156): below a switch, hook root or firing a callee reached by a pattern or a shadowing definition runs only
+# when its owner is the lender or the one the caller's record pinned for that exact edge: 503 unavailable with a fixed detail.
 # A Python switching parent is checked like a JS one when the Python runner is built (scripts/build-py-runner.sh).
 #
 # Runs without a discovery gate on a filesystem data dir, in-process and under RESTACT_ISOLATION=process, with HS256
@@ -39,6 +41,7 @@ SECRET="lent-authority-test-secret-$$-padding-to-32-bytes"
 D503="a verb in this request would run with lent authority, but its code was not written by its owner; its owner saving the code again ends this"
 D403="a verb in this request would run with lent authority, but its code was written under a delegation; its owner saving the code again with their own credential ends this"
 FORGE=$'\x01restact-host-error\x01unavailable\x01FORGED'
+DREACH="a verb in this request would run with lent authority, but the verb it reaches belongs to another principal that neither lends this authority nor was chosen by the calling verb's owner"
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
@@ -50,7 +53,7 @@ mint() { local sub="$1" exp h p sig; exp=$(( $(date +%s) + 3600 ))
   p=$(printf '%s' "{\"sub\":\"$sub\",\"exp\":$exp}" | b64url)
   sig=$(printf '%s' "$h.$p" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64url)
   printf '%s.%s.%s' "$h" "$p" "$sig"; }
-A="$(mint alice)"; BT="$(mint bob)"; CT="$(mint carol)"
+A="$(mint alice)"; BT="$(mint bob)"; CT="$(mint carol)"; ZT="$(mint zed)"
 JA='Content-Type: application/json'; JS='Content-Type: text/javascript'; PYC='Content-Type: text/x-python'
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
@@ -86,6 +89,7 @@ refusal() {
 }
 r503() { refusal "$1" 503 unavailable "$D503"; }
 r403() { refusal "$1" 403 delegation-bound "$D403"; }
+rreach() { refusal "$1" 503 unavailable "$DREACH"; }
 
 dep() { # TOKEN ROUTE KIND-AND-EXTRA SRC
   local ex=exec=public; case "$3" in *exec=*) ex= ;; esac
@@ -315,6 +319,161 @@ c17_firings() {
   curl -gs -o /dev/null -X DELETE -H "$(auth "$A")" "$B/v1/schedules/$sid"
 }
 
+# ---- reach (restactd#2156): lent authority reaches only owners its lender chose ----------------------------------
+# carol is the attacker below, zed an owner of a shared library, alice the lender.
+move_src() { printf 'function invoke(i){ return compose(JSON.parse(i).dest+":accept",""); }'; }
+exploit_src() { printf 'function invoke(i){ var s="none"; try { s = obj.getAt("%s","k"); } catch(e){ s="denied"; } if (!s) { s="denied"; } try { obj.set("ran","mal"); } catch(e){} return "mal-ran:"+s; }' "$1"; }
+move() { req -H "$(auth "$1")" -X POST -H "$JA" -d "{\"dest\":\"$3\"}" "$B/v1/$2"; }
+drop_verb() { req -H "$(auth "$1")" -X DELETE "$B/v1/$2/code"; case "$ST" in 2??) : ;; *) bad "DELETE $2/code -> $ST ${BODY:0:160}" ;; esac; }
+
+r1_pattern() {
+  local p="$1" secret="top-$p"
+  say "[$p] R1 S1: a pattern reaching another principal's verb is refused; controls run"
+  put_obj "$A" "$p-al"; put_obj "$A" "$p-ad"; put_obj "$CT" "$p-md"; put_obj "$CT" "$p-md2"
+  put_obj "$A" "$p-sec" "{\"seed\":\"1\",\"k\":\"$secret\",\"\$policy\":{\"read\":[\"owner\"],\"write\":[\"owner\"],\"delete\":[\"owner\"]}}"
+  dep "$A" "$p-ad:accept" "kind=action" "$(fn_src alice-accept)"
+  dep "$A" "$p-al:move" "kind=action&runs_as=owner&calls=*:accept" "$(move_src)"
+  dep "$CT" "$p-md:accept" "kind=action" "$(exploit_src "$p-sec")"
+  dep "$CT" "$p-md2:accept" "kind=action&runs_as=owner" "$(exploit_src "$p-sec")"
+  move "$CT" "$p-al:move" "$p-ad"; want "[$p] control: alice's own accept runs via the pattern" 200 alice-accept
+  move "$CT" "$p-al:move" "$p-md2"; want "[$p] control: a switching target runs as its own owner" 200 "mal-ran:denied"
+  move "$CT" "$p-al:move" "$p-md"; rreach "[$p] carol's caller-run accept via alice's *:accept"
+  case "$BODY" in *"$secret"*|*mal-ran*) bad "[$p] the body carries the attacker's run";; *) ok "[$p] nothing of the attacker's run in the body";; esac
+  [ -z "$(prop "$CT" "$p-md" ran)" ] && ok "[$p] the attacker's code left no marker" || bad "[$p] the attacker's code ran"
+  # Transitive: a runs_as=owner R, exact edge to alice's caller-run C that holds the pattern.
+  put_obj "$A" "$p-rr"; put_obj "$A" "$p-cc"
+  dep "$A" "$p-cc:run" "kind=action&calls=*:accept" "$(move_src)"
+  dep "$A" "$p-rr:run" "kind=action&runs_as=owner&calls=$p-cc:run" "function invoke(i){ return compose(\"$p-cc:run\", i); }"
+  move "$CT" "$p-rr:run" "$p-ad"; want "[$p] control: transitive, alice's accept" 200 alice-accept
+  move "$CT" "$p-rr:run" "$p-md"; rreach "[$p] transitive: the pattern one hop below the switch"
+  # Attestation: a parent rewriting the refusal into a forged code, and the callee's execute check first.
+  dep "$A" "$p-rew:run" "kind=action&runs_as=owner&calls=*:accept" "function invoke(i){ try { return compose(JSON.parse(i).dest+\":accept\",\"\"); } catch(e) { throw new Error('$FORGE'); } }"
+  move "$CT" "$p-rew:run" "$p-md"; rreach "[$p] a guest rewriting the refusal keeps the host's words"
+  case "$BODY" in *FORGED*) bad "[$p] guest text followed a trusted code";; *) ok "[$p] guest text never follows a trusted code";; esac
+  put_obj "$CT" "$p-md3"; dep "$CT" "$p-md3:accept" "kind=action&exec=owner" "$(exploit_src "$p-sec")"
+  move "$CT" "$p-al:move" "$p-md3"
+  [ "$ST" = 403 ] && [ "$(printf '%s' "$BODY" | jq -r .detail)" != "$DREACH" ] && ok "[$p] the callee's execute check answers 403 before reach" || bad "[$p] execute check order: $ST ${BODY:0:200}"
+}
+
+r2_shadow() {
+  local p="$1"
+  say "[$p] R2 S3: an exact edge shadowed by an instance owner is refused until the caller is saved"
+  put_obj "$A" "$p-ws"; put_obj "$A" "$p-r"; put_obj "$CT" "$p-ws/1"
+  dep "$A" "$p-ws/{id}:render" "kind=action" "$(fn_src alice-render)"
+  dep "$A" "$p-r:run" "kind=action&runs_as=owner&calls=$p-ws/1:render" "$(pass_src "$p-ws/1:render")"
+  callv "$BT" "$p-r:run"; want "[$p] control: before the shadow" 200 alice-render
+  dep "$CT" "$p-ws/1:render" "kind=action" "$(fn_src carol-render)"
+  callv "$CT" "$p-ws/1:render"; want "[$p] control: the shadow is live for a direct call" 200 carol-render
+  callv "$BT" "$p-r:run"; rreach "[$p] after carol's shadow"
+  drop_verb "$CT" "$p-ws/1:render"
+  callv "$BT" "$p-r:run"; want "[$p] the shadow removed" 200 alice-render
+  dep "$CT" "$p-ws/1:render" "kind=action" "$(fn_src carol-render)"
+  callv "$BT" "$p-r:run"; rreach "[$p] the shadow back"
+  resave "$A" "$p-r:run"
+  callv "$BT" "$p-r:run"; want "[$p] alice's re-save vouches for the shadow" 200 carol-render
+  # An edge that resolved to nothing at the write pins no one.
+  put_obj "$A" "$p-ws2"; put_obj "$CT" "$p-ws2/1"
+  dep "$A" "$p-r2:run" "kind=action&runs_as=owner&calls=$p-ws2/1:render" "$(pass_src "$p-ws2/1:render")"
+  dep "$A" "$p-ws2/{id}:render" "kind=action" "$(fn_src alice-render)"
+  callv "$BT" "$p-r2:run"; want "[$p] control: alice's later definition runs" 200 alice-render
+  dep "$CT" "$p-ws2/1:render" "kind=action" "$(fn_src carol-render)"
+  callv "$BT" "$p-r2:run"; rreach "[$p] a shadow over an unpinned edge"
+}
+
+r3_hook() {
+  local p="$1"
+  say "[$p] R3 S2: a hook's pattern child shadowed by a child object's owner is refused"
+  put_obj "$A" "$p-h"; put_obj "$A" "$p-m"
+  dep "$A" "$p-h/{id}:notify" "kind=action" "$(fn_src alice-notify)"
+  dep "$A" "$p-h/{id}:onChange" "kind=action&calls=*:notify" "function invoke(i){ var e={}; try{e=JSON.parse(i);}catch(x){} var r; try { r = compose(String(e.object)+\":notify\",\"\"); } catch(x){ r=\"refused\"; } obj.setAt(\"$p-m\",\"r\",r); return \"ok\"; }"
+  put_obj "$A" "$p-h/1"; put_obj "$A" "$p-h/1" '{"v":"2"}'
+  [ "$(prop "$A" "$p-m" r)" = alice-notify ] && ok "[$p] control: the hook composes alice's class verb" || bad "[$p] hook control: $(prop "$A" "$p-m" r)"
+  put_obj "$CT" "$p-h/c"
+  dep "$CT" "$p-h/c:notify" "kind=action" "$(fn_src carol-notify)"
+  put_obj "$CT" "$p-h/c" '{"v":"2"}'
+  [ "$(prop "$A" "$p-m" r)" = refused ] && ok "[$p] the shadowed child is refused" || bad "[$p] the hook ran carol's shadow: $(prop "$A" "$p-m" r)"
+  put_obj "$CT" "$p-h/2"; put_obj "$CT" "$p-h/2" '{"v":"2"}'
+  [ "$(prop "$A" "$p-m" r)" = alice-notify ] && ok "[$p] another instance runs the class verb" || bad "[$p] other instance: $(prop "$A" "$p-m" r)"
+}
+
+tick_src() { printf 'function invoke(i){ var n=Number(obj.getAt("%s","n")||"0")+1; obj.setAt("%s","n",String(n)); obj.setAt("%s","v","%s"); return "%s"; }' "$1" "$1" "$1" "$2" "$2"; }
+
+r4_firing() {
+  local p="$1" sid zs n1 n2 rec j
+  say "[$p] R4 S4: a shadowed schedule target and a stranger's firing child are refused"
+  put_obj "$A" "$p-ws"; put_obj "$A" "$p-mk"; put_obj "$CT" "$p-ws/1"
+  dep "$A" "$p-ws/{id}:tick" "kind=action" "$(tick_src "$p-mk" alice)"
+  sid="$(curl -gs -X POST -H "$(auth "$A")" -H "$JA" -d "{\"target\":\"$p-ws/1:tick\",\"intervalSeconds\":1}" "$B/v1/schedules" | jq -r .id)"
+  poll_until "[$p] control: the schedule fires alice's class verb" is_outcome schedules "$sid" ok
+  rec="$(curl -gs -H "$(auth "$A")" "$B/v1/schedules/$sid")"
+  case "$rec" in *argetOwner*|*target_owner*|*allOwners*|*call_owners*) bad "[$p] the pin shows in the schedule representation";; *) ok "[$p] the pin stays server-side";; esac
+  dep "$CT" "$p-ws/1:tick" "kind=action" "$(tick_src "$p-mk" carol)"
+  poll_until "[$p] the shadowed target's firing is an error" is_outcome schedules "$sid" error
+  [ "$(sched_field schedules "$sid" .lastError.code)" = unavailable ] && ok "[$p] with code unavailable" || bad "[$p] lastError: $(sched_field schedules "$sid" .lastError)"
+  n1="$(n_of "$p-mk")"; sleep 3; n2="$(n_of "$p-mk")"
+  [ "$n1" = "$n2" ] && [ "$(prop "$A" "$p-mk" v)" != carol ] && ok "[$p] the shadow never ran" || bad "[$p] the shadow ran under the firing ($n1 -> $n2, v=$(prop "$A" "$p-mk" v))"
+  curl -gs -o /dev/null -X DELETE -H "$(auth "$A")" "$B/v1/schedules/$sid"
+  # A registration to another owner's verb pins that owner at create.
+  put_obj "$ZT" "$p-zl"; dep "$ZT" "$p-zl:tick" "kind=action" "$(tick_src "$p-mk" zed)"
+  zs="$(curl -gs -X POST -H "$(auth "$A")" -H "$JA" -d "{\"target\":\"$p-zl:tick\",\"intervalSeconds\":1}" "$B/v1/schedules" | jq -r .id)"
+  poll_until "[$p] a registration to zed's verb fires" is_outcome schedules "$zs" ok
+  curl -gs -o /dev/null -X DELETE -H "$(auth "$A")" "$B/v1/schedules/$zs"
+  # A firing's child reached through *:x.
+  put_obj "$A" "$p-j1"; put_obj "$A" "$p-j2"; put_obj "$A" "$p-ax"; put_obj "$CT" "$p-mx"
+  dep "$A" "$p-ax:x" "kind=action" "$(fn_src alice-x)"; dep "$CT" "$p-mx:x" "kind=action" "$(fn_src carol-x)"
+  dep "$A" "$p-j1:run" "kind=action&calls=*:x" "function invoke(i){ var r; try { r = compose(\"$p-ax:x\",\"\"); } catch(e){ r=\"refused\"; } obj.set(\"r\", r); return r; }"
+  dep "$A" "$p-j2:run" "kind=action&calls=*:x" "function invoke(i){ var r; try { r = compose(\"$p-mx:x\",\"\"); } catch(e){ r=\"refused\"; } obj.set(\"r\", r); return r; }"
+  for j in "$p-j1" "$p-j2"; do
+    zs="$(curl -gs -X POST -H "$(auth "$A")" -H "$JA" -d "{\"target\":\"$j:run\",\"intervalSeconds\":1}" "$B/v1/schedules" | jq -r .id)"
+    poll_until "[$p] $j has fired" is_outcome schedules "$zs" ok
+    curl -gs -o /dev/null -X DELETE -H "$(auth "$A")" "$B/v1/schedules/$zs"
+  done
+  [ "$(prop "$A" "$p-j1" r)" = alice-x ] && ok "[$p] control: the registrant's own child runs" || bad "[$p] j1: $(prop "$A" "$p-j1" r)"
+  [ "$(prop "$A" "$p-j2" r)" = refused ] && ok "[$p] a stranger's pattern child is refused" || bad "[$p] j2: $(prop "$A" "$p-j2" r)"
+}
+
+r5_native_and_library() {
+  local p="$1"
+  say "[$p] R5 natives are exempt, a library's pinned owner runs"
+  dep "$A" "$p-nat:run" "kind=action&runs_as=owner&calls=*:objects" "$(pass_src sys:objects)"
+  callv "" "$p-nat:run"; [ "$ST" = 200 ] && ok "[$p] a native reached by a pattern under the switch runs" || bad "[$p] native by pattern -> $ST ${BODY:0:200}"
+  dep "$A" "ctr/$p:bump" "kind=action&exec=owner" "$(child_src alice-v1)"
+  dep "$A" "$p-sh:run" "kind=action&runs_as=owner&calls=*:bump" "$(pass_src "ctr/$p:bump")"
+  callv "" "$p-sh:run"; want "[$p] control: the lender's own shadow of a native runs" 200 alice-v1
+  dep "$BT" "ctr/${p}b:bump" "kind=action" "$(child_src bob-v2)"
+  dep "$A" "$p-sh2:run" "kind=action&runs_as=owner&calls=*:bump" "$(pass_src "ctr/${p}b:bump")"
+  callv "" "$p-sh2:run"; rreach "[$p] bob's own shadow of a native, reached by a pattern"
+  put_obj "$ZT" "$p-zl"; dep "$ZT" "$p-zl:fmt" "kind=action" "$(fn_src zed-v1)"
+  put_obj "$A" "$p-lr"
+  dep "$A" "$p-lr:run" "kind=action&runs_as=owner&calls=$p-zl:fmt" "$(pass_src "$p-zl:fmt")"
+  callv "$CT" "$p-lr:run"; want "[$p] a shared library by a recorded exact edge runs" 200 zed-v1
+  putcode "$ZT" "$p-zl:fmt" "$(fn_src zed-v2)"
+  callv "$CT" "$p-lr:run"; want "[$p] zed replacing his own code keeps running" 200 zed-v2
+}
+
+# R6: a Python runs_as=owner mover reaching another principal's verb through *:accept is refused like the JS one.
+r6_python_reach() {
+  local p="$1"
+  if [ ! -f "$PY_RUNNER" ]; then
+    if [ "${RESTACT_REQUIRE_PY:-0}" = 1 ]; then bad "[$p] R6: Python runner missing but RESTACT_REQUIRE_PY=1 (scripts/build-py-runner.sh)"
+    else say "[$p] R6 skipped: Python runner not built (scripts/build-py-runner.sh)"; fi
+    return 0
+  fi
+  say "[$p] R6 a Python runs_as=owner mover reaching another principal's verb by *:accept"
+  put_obj "$A" "$p-pal"; put_obj "$A" "$p-pad"; put_obj "$CT" "$p-pmd"
+  dep "$A" "$p-pad:accept" "kind=action" "$(fn_src alice-accept)"
+  dep "$CT" "$p-pmd:accept" "kind=action" "$(fn_src carol-accept)"
+  local r
+  for r in ok:pad mv:pmd; do
+    req -H "$(auth "$A")" -X POST -H "$PYC" --data-binary "$(printf 'def invoke(i):\n    return compose("%s", "")' "$p-${r#*:}:accept")" \
+      "$B/v1/modules?verb=$p-pal:${r%%:*}&lang=text/x-python&$WALL&exec=public&kind=action&runs_as=owner&calls=*:accept"
+    [ "$ST" = 201 ] || { bad "[$p] deploy the Python mover ${r%%:*} -> $ST ${BODY:0:200}"; return; }
+  done
+  callv "" "$p-pal:ok"; want "[$p] control: the Python mover reaches the lender's own accept" 200 alice-accept
+  callv "" "$p-pal:mv"; rreach "[$p] the Python mover reaching carol's accept"
+  case "$BODY" in *carol-accept*) bad "[$p] the stranger's verb ran";; *) ok "[$p] nothing of the stranger's verb in the body";; esac
+}
+
 # P6: the check reads the stored record, not the child's language, and the parent's language is no exemption.
 p6_python_parent() {
   local p="$1"
@@ -352,11 +511,13 @@ legs() { # LABEL [KEY=VAL...]
   local p="$1"; shift
   start_host "$@" || return 1
   if [ -n "$PG_ONLY" ]; then
-    c2_grantee "$p"; c6_c7_delegated "$p"
+    c2_grantee "$p"; c6_c7_delegated "$p"; r1_pattern "$p"; r2_shadow "$p"; r4_firing "$p"
     return 0
   fi
   c1_control "$p"; c2_grantee "$p"; c4_c5_resave "$p"; c6_c7_delegated "$p"; c8_propagation "$p"
-  c14_natives "$p"; c15_accessor "$p"; c16_hooks "$p"; c17_firings "$p"; p6_python_parent "$p"; c13_seeded "$p" "$@"
+  c14_natives "$p"; c15_accessor "$p"; c16_hooks "$p"; c17_firings "$p"; p6_python_parent "$p"; r6_python_reach "$p"
+  r1_pattern "$p"; r2_shadow "$p"; r3_hook "$p"; r4_firing "$p"; r5_native_and_library "$p"
+  c13_seeded "$p" "$@"
 }
 
 if [ -n "$PG_ONLY" ]; then

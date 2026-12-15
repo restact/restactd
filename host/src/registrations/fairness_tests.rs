@@ -135,6 +135,7 @@ impl Fx {
     fn add(&mut self, kind: &str, owner: &str, target: &str, topic: Option<&str>) -> String {
         self.n += 1;
         let rec = RegistrationRecord {
+            target_owner: None,
             id: format!("{}-{}-{owner}", if kind == "schedule" { "sch" } else { "sub" }, self.n),
             kind: kind.to_string(),
             owner: owner.to_string(),
