@@ -1548,7 +1548,7 @@ async fn a_runs_as_owner_receiver_refuses_a_composed_function_its_owner_did_not_
         assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "[{be:?}] the replaced function is refused: {}", r.text);
         assert_eq!(r.code(), "unavailable", "[{be:?}] {}", r.text);
         assert!(
-            r.detail().contains("code was not written by its owner"),
+            r.detail().contains("ownedByCaller false"),
             "[{be:?}] the host's own sentence: {}",
             r.detail()
         );
