@@ -697,6 +697,10 @@ js-pending-jobs-test: build build-js-runner ## Queued promise work in a JS verb 
 attested-codes-test: build ## Only the host attests host codes: a verb that returns or forges a reserved code gets no host status or header (Wasm, JS, Python), the host's own 401/429 keep theirs, both backends
 	./scripts/attested-codes-test.sh
 
+.PHONY: lent-authority-test
+lent-authority-test: build ## Lent authority (restactd#2137): below a runs_as=owner switch, a hook root or in a schedule or subscription firing, a verb runs only code its owner wrote with a full-authority credential; 503 unavailable or 403 delegation-bound otherwise, both backends
+	./scripts/lent-authority-test.sh
+
 .PHONY: write-scope-test
 write-scope-test: build ## Invocation write scope (Restact-Write-Scope): a caller bounds what one request writes; every write outside is 403 forbidden, on both backends and both consistency levels (ADR-0187)
 	./scripts/write-scope-test.sh

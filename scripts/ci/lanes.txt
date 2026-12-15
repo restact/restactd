@@ -34,6 +34,7 @@ A|seed|RESTACT_REQUIRE_JS=1 ./scripts/seed-test.sh
 A|js-pending-jobs|RESTACT_REQUIRE_JS=1 ./scripts/js-pending-jobs-test.sh
 A|attested-codes|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/attested-codes-test.sh
 A|write-scope|RESTACT_REQUIRE_JS=1 ./scripts/write-scope-test.sh
+A|lent-authority|RESTACT_REQUIRE_JS=1 ./scripts/lent-authority-test.sh
 A|reset|./scripts/reset-test.sh
 A|checkpoint|./scripts/checkpoint-test.sh
 A|pairwise-identity|RESTACT_REQUIRE_JS=1 ./scripts/pairwise-identity-test.sh

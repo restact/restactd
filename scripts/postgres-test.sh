@@ -2481,5 +2481,16 @@ else
 fi
 
 # ============================================================================
+# Lent authority (restactd#2137): the grantee-replacement and delegated-write cells against this database, in both modes.
+say "Phase: lent authority against this database (lent-authority-test.sh)"
+truncate_all
+stop_hosts
+if RESTACT_LENT_PG_ONLY=1 RESTACT_REQUIRE_JS=1 RESTACT_DATABASE_URL="$RESTACT_DATABASE_URL" RESTACT_TEST_PORT="$PORT_A" ./scripts/lent-authority-test.sh; then
+  ok "lent authority on PostgreSQL"
+else
+  bad "lent authority on PostgreSQL (see its output above)"
+fi
+
+# ============================================================================
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

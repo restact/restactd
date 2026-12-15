@@ -3700,6 +3700,10 @@ mod d266;
 #[path = "delegation_mcp_tests.rs"]
 mod mcpd;
 
+// restactd#2137: lent authority runs only code its owner wrote (child module).
+#[path = "lent_authority_tests.rs"]
+mod lent;
+
 // restactd#737: a route that resolves to no verb answers `verb-not-deployed`; a verb that ran never passes it up.
 #[path = "verb_not_deployed_tests.rs"]
 mod vnd;

@@ -1,0 +1,716 @@
+//! restactd#2137: a frame that runs with lent authority runs only code its owner wrote with a
+//! full-authority credential (a `runs_as=owner` switch, a lifecycle hook's root, a schedule or
+//! subscription firing). Child of [`super`] (`delegation_stamp_tests`), reusing its world.
+//! Every test name starts with `lent_`: `cargo test -p restactd --lib lent_`.
+//!
+//! Every cell asserts a control that passes today (the owner-written code runs, the grantee's
+//! replacement is accepted and runs for a direct caller) BEFORE the step the rule changes, so a red
+//! run names the missing refusal and not a broken harness. Observation is over HTTP, the two
+//! registration sweep seams and the stored record's JSON (`code_full_authority`), never a Rust field.
+//!
+//! Cells ending in `_under_process_isolation` run the same core with a worker process:
+//! `cargo test -p restactd --lib process_isolation` selects them with the other isolation copies.
+
+use super::*;
+
+const D503: &str = "a verb in this request would run with lent authority, but its code was not written by its owner; its owner saving the code again ends this";
+const D403: &str = "a verb in this request would run with lent authority, but its code was written under a delegation; its owner saving the code again with their own credential ends this";
+
+macro_rules! cell {
+    ($name:ident, $core:ident) => {
+        #[tokio::test(flavor = "multi_thread")]
+        async fn $name() {
+            for b in bk() {
+                let Some(w) = W::new(b.store.clone()) else {
+                    return;
+                };
+                eprintln!("[{}]", b.name);
+                $core(&w).await;
+            }
+        }
+    };
+}
+
+macro_rules! cell_iso {
+    ($name:ident, $core:ident) => {
+        #[tokio::test(flavor = "multi_thread")]
+        async fn $name() {
+            let Some(w) = W::process_isolated() else {
+                return;
+            };
+            $core(&w).await;
+        }
+    };
+}
+
+// ---- fixture ----------------------------------------------------------------
+
+/// The child writes its label on its own bound object, so a run is observable beyond the response.
+fn child_src(label: &str) -> String {
+    format!(r#"function invoke(i){{ obj.set("ran","{label}"); return "{label}"; }}"#)
+}
+
+/// A function child: no writes, only a label.
+fn fn_src(label: &str) -> String {
+    format!(r#"function invoke(i){{ return "{label}"; }}"#)
+}
+
+/// Composes `route` and passes its result, or its refusal, up.
+fn pass_src(route: &str) -> String {
+    format!(r#"function invoke(i){{ return compose("{route}",""); }}"#)
+}
+
+/// A subject and its bearer.
+fn person(prefix: &str) -> (String, String) {
+    let s = uniq(prefix);
+    let t = token(&s);
+    (s, t)
+}
+
+struct L {
+    at: String,
+    bob: String,
+    bt: String,
+    /// alice's `runs_as=owner` parent `<p>:run` composes her caller-run child `<c>:run`.
+    p: String,
+    c: String,
+}
+
+impl L {
+    fn parent(&self) -> String {
+        format!("{}:run", self.p)
+    }
+    fn child(&self) -> String {
+        format!("{}:run", self.c)
+    }
+}
+
+/// alice's `write`-share on `route` to `sub` (the policy read back and rewritten, so nothing else changes).
+async fn share_write(w: &W, at: &str, route: &str, sub: &str) {
+    let g = w.req("GET", &format!("/v1/{route}/policy"), Some(at), None).await;
+    assert_eq!(g.status, StatusCode::OK, "policy {route}: {}", g.text);
+    let mut pol = g.json.clone();
+    pol["write"] = json!(["owner", format!("sub:{sub}")]);
+    let r = w.req("PUT", &format!("/v1/{route}/policy"), Some(at), Some(pol)).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "share {route}: {}", r.text);
+}
+
+/// alice, bob, the parent and the child; the child written by alice. bob holds `write` on it when `share`.
+async fn world(w: &W, share: bool) -> L {
+    let (_alice, at, bob, bt) = pair();
+    let (p, c) = (uniq("lp"), uniq("lc"));
+    w.obj(&at, &p).await;
+    w.obj(&at, &c).await;
+    w.must_deploy(&at, &format!("{c}:run"), "kind=action&exec=owner", &child_src("alice-v1")).await;
+    w.must_deploy(
+        &at,
+        &format!("{p}:run"),
+        &format!("kind=action&runs_as=owner&exec=public&calls={c}:run"),
+        &pass_src(&format!("{c}:run")),
+    )
+    .await;
+    if share {
+        share_write(w, &at, &format!("{c}:run"), &bob).await;
+    }
+    L { at, bob, bt, p, c }
+}
+
+/// A `PUT :verb/code` by `tok`, asserted accepted: the replacement itself stays allowed.
+async fn put_code(w: &W, tok: &str, route: &str, src: &str, what: &str) {
+    let r = w.src("PUT", &format!("/v1/{route}/code"), tok, src).await;
+    assert!(r.status.is_success(), "{what}: PUT {route}/code: {} {}", r.status, r.text);
+}
+
+/// The owner saves the current code again with her own bearer: the bytes are read back and written unchanged.
+async fn resave(w: &W, at: &str, route: &str) {
+    let g = w.req("GET", &format!("/v1/{route}/code"), Some(at), None).await;
+    assert_eq!(g.status, StatusCode::OK, "GET {route}/code: {}", g.text);
+    assert!(g.text.contains("function invoke"), "the code body: {}", g.text);
+    put_code(w, at, route, &g.text, "re-save").await;
+}
+
+async fn run(w: &W, tok: Option<&str>, route: &str) -> Resp {
+    w.req("POST", &format!("/v1/{route}"), tok, Some(json!({}))).await
+}
+
+fn body_of(r: &Resp) -> String {
+    r.text.trim().trim_matches('"').to_string()
+}
+
+fn ran(r: &Resp, label: &str, what: &str) {
+    assert_eq!(r.status, StatusCode::OK, "{what}: {} {}", r.status, r.text);
+    assert!(r.text.contains(label), "{what}: want {label}, got {}", r.text);
+}
+
+/// A refusal minted by the host: status, code, the fixed sentence (it names no route or principal), no `Retry-After`.
+fn refused(r: &Resp, status: StatusCode, want: &str, detail: &str, what: &str) {
+    assert_eq!(r.status, status, "{what}: want {status} {want}, got {}: {}", r.status, r.text);
+    assert_eq!(code(r), want, "{what}: {}", r.text);
+    assert_eq!(r.json["detail"].as_str(), Some(detail), "{what}: the fixed detail: {}", r.text);
+    assert!(!r.headers.contains_key("retry-after"), "{what}: a refusal that only the owner ends has no Retry-After");
+}
+
+fn not_written_by_owner(r: &Resp, what: &str) {
+    refused(r, StatusCode::SERVICE_UNAVAILABLE, "unavailable", D503, what);
+}
+
+fn written_under_delegation(r: &Resp, what: &str) {
+    refused(r, StatusCode::FORBIDDEN, "delegation-bound", D403, what);
+}
+
+async fn marker(w: &W, l: &L) -> String {
+    w.text(&l.at, &l.c, "ran").await
+}
+
+// ---- C1 control ---------------------------------------------------------------
+
+async fn control(w: &W) {
+    let l = world(w, true).await;
+    let carol = token(&uniq("carol"));
+    for (who, tok) in [("carol", Some(carol.as_str())), ("bob", Some(l.bt.as_str())), ("alice", Some(l.at.as_str())), ("anonymous", None)] {
+        ran(&run(w, tok, &l.parent()).await, "alice-v1", &format!("control: {who} calls the parent"));
+    }
+    assert_eq!(marker(w, &l).await, "alice-v1", "control: the child ran with alice's authority");
+}
+cell!(lent_c1_an_owner_written_child_runs_under_the_switch, control);
+cell_iso!(lent_c1_an_owner_written_child_runs_under_the_switch_under_process_isolation, control);
+
+// ---- C2 / C19 / C20 a write grantee's replacement ----------------------------------
+
+async fn grantee_replacement(w: &W) {
+    let l = world(w, true).await;
+    ran(&run(w, Some(&l.bt), &l.parent()).await, "alice-v1", "control: before the replacement");
+    put_code(w, &l.bt, &l.child(), &child_src("bob-v2"), "bob's replacement (his share allows it)").await;
+    // Control: the replacement is live for a direct run by the one principal the child admits.
+    assert_eq!(body_of(&run(w, Some(&l.at), &l.child()).await), "bob-v2", "control: alice runs the new code directly");
+    let carol = token(&uniq("carol"));
+    let before = marker(w, &l).await;
+    for (who, tok) in [("carol", Some(carol.as_str())), ("bob", Some(l.bt.as_str())), ("alice", Some(l.at.as_str())), ("anonymous", None)] {
+        let r = run(w, tok, &l.parent()).await;
+        not_written_by_owner(&r, &format!("{who} calls the parent over bob's code"));
+    }
+    assert_eq!(marker(w, &l).await, before, "the replaced child did not run: nothing of it executed under the lent switch");
+}
+cell!(lent_c2_a_write_grantees_replacement_is_refused_under_the_switch, grantee_replacement);
+cell_iso!(lent_c2_a_write_grantees_replacement_is_refused_under_the_switch_under_process_isolation, grantee_replacement);
+
+// ---- C3 a direct call is unchanged -------------------------------------------------
+
+async fn direct_unchanged(w: &W) {
+    let l = world(w, true).await;
+    put_code(w, &l.bt, &l.child(), &child_src("bob-v2"), "bob's replacement").await;
+    not_written_by_owner(&run(w, Some(&l.at), &l.parent()).await, "the parent is refused (the rule fires)");
+    assert_eq!(body_of(&run(w, Some(&l.at), &l.child()).await), "bob-v2", "alice's own direct call runs the code she chose to call");
+    let carol = token(&uniq("carol"));
+    assert_eq!(run(w, Some(&carol), &l.child()).await.status, StatusCode::FORBIDDEN, "exec=owner still refuses a stranger directly");
+}
+cell!(lent_c3_a_direct_call_of_the_replaced_child_is_unchanged, direct_unchanged);
+
+// ---- C4 what ends the refusal ---------------------------------------------------------
+
+async fn resave_ends(w: &W) {
+    let l = world(w, true).await;
+    put_code(w, &l.bt, &l.child(), &child_src("bob-v2"), "bob").await;
+    // The history lists superseded versions: alice's first is its only entry now.
+    let (first_entry, _) = head_entry(w, &l.at, &l.child(), 0).await;
+    not_written_by_owner(&run(w, Some(&l.at), &l.parent()).await, "after bob");
+    // (i) the same bytes, saved again by the owner.
+    resave(w, &l.at, &l.child()).await;
+    ran(&run(w, Some(&l.bt), &l.parent()).await, "bob-v2", "owner re-saved the bytes");
+
+    // (ii) a re-deployment through POST /v1/modules.
+    share_write(w, &l.at, &l.child(), &l.bob).await;
+    put_code(w, &l.bt, &l.child(), &child_src("bob-v3"), "bob again").await;
+    not_written_by_owner(&run(w, Some(&l.at), &l.parent()).await, "bob's second replacement re-arms it");
+    w.must_deploy(&l.at, &l.child(), "kind=action&exec=owner", &child_src("alice-v3")).await;
+    ran(&run(w, Some(&l.bt), &l.parent()).await, "alice-v3", "owner re-deployed");
+
+    // (iii) a rollback to her own earlier version.
+    share_write(w, &l.at, &l.child(), &l.bob).await;
+    put_code(w, &l.bt, &l.child(), &child_src("bob-v4"), "bob a third time").await;
+    not_written_by_owner(&run(w, Some(&l.at), &l.parent()).await, "bob's third replacement");
+    let r = w.req("POST", &format!("/v1/{}/rollback", l.child()), Some(&l.at), Some(first_entry)).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "rollback: {}", r.text);
+    ran(&run(w, Some(&l.bt), &l.parent()).await, "alice-v1", "owner rolled back");
+}
+cell!(lent_c4_the_owners_own_code_write_ends_the_refusal, resave_ends);
+cell_iso!(lent_c4_the_owners_own_code_write_ends_the_refusal_under_process_isolation, resave_ends);
+
+// ---- C5 a policy or props write is not a re-save ------------------------------------
+
+async fn not_a_resave(w: &W) {
+    let l = world(w, true).await;
+    put_code(w, &l.bt, &l.child(), &child_src("bob-v2"), "bob").await;
+    not_written_by_owner(&run(w, Some(&l.at), &l.parent()).await, "control: refused");
+    let route = l.child();
+    let g = w.req("GET", &format!("/v1/{route}/policy"), Some(&l.at), None).await;
+    let r = w.req("PUT", &format!("/v1/{route}/policy"), Some(&l.at), Some(g.json)).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "unchanged policy write: {}", r.text);
+    not_written_by_owner(&run(w, Some(&l.at), &l.parent()).await, "after alice's unchanged policy write");
+    let props = json!({"dataProperties": [{"name": "note", "acl": {"read": ["public"], "write": ["owner"]}}]});
+    let r = w.req("PUT", &format!("/v1/{route}/props"), Some(&l.at), Some(props)).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "props write: {}", r.text);
+    not_written_by_owner(&run(w, Some(&l.at), &l.parent()).await, "after alice's props write");
+    // The grantee cannot end it himself, with the same bytes or any others.
+    put_code(w, &l.bt, &l.child(), &child_src("bob-v2"), "bob again").await;
+    not_written_by_owner(&run(w, Some(&l.at), &l.parent()).await, "after bob re-saved his own bytes");
+}
+cell!(lent_c5_a_policy_or_props_write_does_not_end_the_refusal, not_a_resave);
+
+// ---- C6 a delegated write ------------------------------------------------------------
+
+async fn delegated_write(w: &W) {
+    let l = world(w, false).await;
+    ran(&run(w, Some(&l.bt), &l.parent()).await, "alice-v1", "control");
+    let (g, dt) = w.grant(&l.at, &l.bob, false).await;
+    put_code(w, &dt, &l.child(), &child_src("agent-v2"), "the agent writes under alice's grant").await;
+    assert_eq!(body_of(&run(w, Some(&l.at), &l.child()).await), "agent-v2", "control: a direct run takes the new code");
+    written_under_delegation(&run(w, Some(&l.bt), &l.parent()).await, "grant live");
+    // A delegated re-save is not the owner's own write.
+    let cur = w.req("GET", &format!("/v1/{}/code", l.child()), Some(&l.at), None).await;
+    put_code(w, &dt, &l.child(), &cur.text, "delegated re-save").await;
+    written_under_delegation(&run(w, Some(&l.bt), &l.parent()).await, "after a delegated re-save");
+    w.kill(&l.at, &g).await;
+    written_under_delegation(&run(w, Some(&l.bt), &l.parent()).await, "grant revoked: still refused");
+    resave(w, &l.at, &l.child()).await;
+    ran(&run(w, Some(&l.bt), &l.parent()).await, "agent-v2", "alice re-saved with her own bearer");
+    assert_eq!(marker(w, &l).await, "agent-v2");
+}
+cell!(lent_c6_a_delegated_write_is_refused_until_the_owner_resaves, delegated_write);
+cell_iso!(lent_c6_a_delegated_write_is_refused_until_the_owner_resaves_under_process_isolation, delegated_write);
+
+// ---- C7 a delegated deploy and rollback --------------------------------------------------
+
+async fn delegated_deploy_and_rollback(w: &W) {
+    let l = world(w, false).await;
+    let (_g, dt) = w.grant(&l.at, &l.bob, false).await;
+    // The agent creates a new helper under alice's name; her parent composes it.
+    let (np, nc) = (uniq("lp"), uniq("lc"));
+    w.obj(&l.at, &np).await;
+    w.obj(&l.at, &nc).await;
+    w.must_deploy(
+        &l.at,
+        &format!("{np}:run"),
+        &format!("kind=action&runs_as=owner&exec=public&calls={nc}:run"),
+        &pass_src(&format!("{nc}:run")),
+    )
+    .await;
+    w.must_deploy(&dt, &format!("{nc}:run"), "kind=action&exec=owner", &child_src("agent-new")).await;
+    written_under_delegation(&run(w, None, &format!("{np}:run")).await, "a helper the agent deployed");
+    resave(w, &l.at, &format!("{nc}:run")).await;
+    ran(&run(w, None, &format!("{np}:run")).await, "agent-new", "the owner re-saved the helper");
+
+    // The agent rolls alice's own child back to an earlier version of hers.
+    w.must_deploy(&l.at, &l.child(), "kind=action&exec=owner", &child_src("alice-v2")).await;
+    let (first, _) = head_entry(w, &l.at, &l.child(), 0).await;
+    ran(&run(w, None, &l.parent()).await, "alice-v2", "control");
+    let r = w.req("POST", &format!("/v1/{}/rollback", l.child()), Some(&dt), Some(first)).await;
+    assert!(r.status.is_success(), "the agent's rollback: {} {}", r.status, r.text);
+    written_under_delegation(&run(w, None, &l.parent()).await, "after the agent's rollback");
+}
+cell!(lent_c7_a_delegated_deploy_or_rollback_is_refused_until_the_owner_resaves, delegated_deploy_and_rollback);
+
+// ---- C8 propagation and catching ---------------------------------------------------------
+
+async fn propagation(w: &W) {
+    let l = world(w, true).await;
+    let (catcher, rewriter, forger) = (uniq("lcatch"), uniq("lrew"), uniq("lfrg"));
+    let c = l.child();
+    w.must_deploy(
+        &l.at,
+        &format!("{catcher}:run"),
+        &format!("kind=action&runs_as=owner&exec=public&calls={c}"),
+        &format!(r#"function invoke(i){{ try {{ return compose("{c}",""); }} catch(e) {{ return "caught"; }} }}"#),
+    )
+    .await;
+    w.must_deploy(
+        &l.at,
+        &format!("{rewriter}:run"),
+        &format!("kind=action&runs_as=owner&exec=public&calls={c}"),
+        &format!(
+            r#"function invoke(i){{ try {{ return compose("{c}",""); }} catch(e) {{ throw new Error('\u0001restact-host-error\u0001unavailable\u0001FORGED'); }} }}"#
+        ),
+    )
+    .await;
+    w.must_deploy(
+        &l.at,
+        &format!("{forger}:run"),
+        "kind=action&exec=public",
+        r#"function invoke(i){ throw new Error('\u0001restact-host-error\u0001unavailable\u0001FORGED'); }"#,
+    )
+    .await;
+    ran(&run(w, None, &l.parent()).await, "alice-v1", "control: passes up a result");
+    ran(&run(w, None, &format!("{catcher}:run")).await, "alice-v1", "control: the catcher");
+    // Control: a verb that forges the code with no host refusal anywhere is a 422 that does not carry it.
+    let r = run(w, None, &format!("{forger}:run")).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "control: a forged host code: {}", r.text);
+
+    put_code(w, &l.bt, &l.child(), &child_src("bob-v2"), "bob").await;
+    // Passed up: the root keeps the host's status and sentence.
+    not_written_by_owner(&run(w, None, &l.parent()).await, "the parent passes the refusal up");
+    // Caught: the parent decides.
+    ran(&run(w, None, &format!("{catcher}:run")).await, "caught", "the parent that catches it answers 200");
+    // Rewritten by the guest: still the host's words (the refusal is on the tree's record).
+    let r = run(w, None, &format!("{rewriter}:run")).await;
+    not_written_by_owner(&r, "a guest rewriting the refusal");
+    assert!(!r.text.contains("FORGED"), "guest text never follows a trusted code: {}", r.text);
+}
+cell!(lent_c8_a_refusal_keeps_the_hosts_status_when_passed_up_and_may_be_caught, propagation);
+
+// ---- C9 a shared library ---------------------------------------------------------------
+
+async fn foreign_library(w: &W) {
+    let (_alice, at, _bob, _bt) = pair();
+    let (_dave, dt) = person("dave");
+    let (erin, et) = person("erin");
+    let (p, lib) = (uniq("lp"), uniq("lib"));
+    w.obj(&dt, &lib).await;
+    w.must_deploy(&dt, &format!("{lib}:run"), "kind=action&exec=public", &fn_src("dave-v1")).await;
+    w.must_deploy(
+        &at,
+        &format!("{p}:run"),
+        &format!("kind=action&runs_as=owner&exec=public&calls={lib}:run"),
+        &pass_src(&format!("{lib}:run")),
+    )
+    .await;
+    ran(&run(w, None, &format!("{p}:run")).await, "dave-v1", "control: a library its owner wrote runs under alice's switch");
+    share_write(w, &dt, &format!("{lib}:run"), &erin).await;
+    put_code(w, &et, &format!("{lib}:run"), &fn_src("erin-v2"), "erin").await;
+    not_written_by_owner(&run(w, None, &format!("{p}:run")).await, "erin's replacement of dave's library");
+    resave(w, &dt, &format!("{lib}:run")).await;
+    ran(&run(w, None, &format!("{p}:run")).await, "erin-v2", "dave re-saved");
+}
+cell!(lent_c9_a_shared_library_runs_when_its_own_owner_wrote_it, foreign_library);
+
+// ---- C10 a switching child is exempt, its own children are not --------------------------------
+
+async fn switching_child(w: &W) {
+    let (_alice, at, _bob, _bt) = pair();
+    let (_dave, dt) = person("dave");
+    let (erin, et) = person("erin");
+    let (p, own, leaf) = (uniq("lp"), uniq("lown"), uniq("lleaf"));
+    w.obj(&dt, &leaf).await;
+    w.must_deploy(&dt, &format!("{leaf}:run"), "kind=action&exec=public", &fn_src("leaf-ok")).await;
+    share_write(w, &dt, &format!("{leaf}:run"), &erin).await;
+    w.must_deploy(
+        &dt,
+        &format!("{own}:run"),
+        &format!("kind=action&runs_as=owner&exec=public&calls={leaf}:run"),
+        &format!(r#"function invoke(i){{ try {{ return "own-ran:" + compose("{leaf}:run",""); }} catch(e) {{ return "own-ran:leaf-refused"; }} }}"#),
+    )
+    .await;
+    w.must_deploy(
+        &at,
+        &format!("{p}:run"),
+        &format!("kind=action&runs_as=owner&exec=public&calls={own}:run"),
+        &pass_src(&format!("{own}:run")),
+    )
+    .await;
+    ran(&run(w, None, &format!("{p}:run")).await, "own-ran:leaf-ok", "control: everything runs");
+    put_code(w, &et, &format!("{leaf}:run"), &fn_src("erin-leaf"), "erin replaces the leaf").await;
+    let r = run(w, None, &format!("{p}:run")).await;
+    ran(&r, "own-ran:leaf-refused", "the switching child runs (exempt); its leaf is checked against dave's own switch");
+}
+cell!(lent_c10_a_switching_child_is_exempt_and_lends_to_its_own_children, switching_child);
+
+// ---- C11 nesting ---------------------------------------------------------------------
+
+async fn nesting(w: &W) {
+    let (_alice, at, _bob, _bt) = pair();
+    let (_dave, dt) = person("dave");
+    let (erin, et) = person("erin");
+    let (r, l, m) = (uniq("lr"), uniq("ll"), uniq("lm"));
+    w.obj(&dt, &m).await;
+    w.obj(&dt, &l).await;
+    w.must_deploy(&dt, &format!("{m}:run"), "kind=action&exec=public", &fn_src("m-v1")).await;
+    share_write(w, &dt, &format!("{m}:run"), &erin).await;
+    w.must_deploy(&dt, &format!("{l}:run"), &format!("kind=action&exec=public&calls={m}:run"), &pass_src(&format!("{m}:run"))).await;
+    w.must_deploy(&at, &format!("{r}:run"), &format!("kind=action&runs_as=owner&exec=public&calls={l}:run"), &pass_src(&format!("{l}:run"))).await;
+    ran(&run(w, None, &format!("{r}:run")).await, "m-v1", "control");
+    put_code(w, &et, &format!("{m}:run"), &fn_src("m-erin"), "erin").await;
+    not_written_by_owner(&run(w, None, &format!("{r}:run")).await, "two hops below the switch");
+    resave(w, &dt, &format!("{m}:run")).await;
+    ran(&run(w, None, &format!("{r}:run")).await, "m-erin", "dave re-saved the inner child");
+}
+cell!(lent_c11_lending_persists_through_nested_frames, nesting);
+
+// ---- C12 a switch to the anonymous principal lends nothing ------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lent_c12_a_switch_to_the_anonymous_principal_lends_nothing() {
+    for b in bk() {
+        if !have_runner() {
+            return;
+        }
+        let store = b.store.clone();
+        let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
+        let st = crate::tests::http_tests::mk_state(Arc::new(exec), None, Default::default());
+        let w = W::from(finish(st, &store), store, None);
+        eprintln!("[{}]", b.name);
+        let open = |m: &'static str, uri: String, body: String| {
+            let w = &w;
+            async move {
+                let rq = Request::builder()
+                    .method(m)
+                    .uri(uri)
+                    .header(header::CONTENT_TYPE, "text/javascript")
+                    .body(Body::from(body))
+                    .expect("request");
+                let resp = crate::grants::test_router(&w.st).oneshot(rq).await.expect("response");
+                let status = resp.status();
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+                (status, String::from_utf8_lossy(&bytes).to_string())
+            }
+        };
+        let (p, c) = (uniq("lp"), uniq("lc"));
+        for (route, extra, src) in [
+            (format!("{c}:run"), "kind=action&exec=public".to_string(), child_src("v1")),
+            (format!("{p}:run"), format!("kind=action&runs_as=owner&exec=public&calls={c}:run"), pass_src(&format!("{c}:run"))),
+        ] {
+            let (s, t) = open("POST", format!("/v1/modules?verb={route}&lang=text/javascript&wall_ms=30000&{extra}"), src).await;
+            assert_eq!(s, StatusCode::CREATED, "deploy {route}: {t}");
+        }
+        let (s, t) = open("PUT", format!("/v1/{c}:run/code"), child_src("v2")).await;
+        assert!(s.is_success(), "replace: {s} {t}");
+        let (s, t) = open("POST", format!("/v1/{p}:run"), "{}".to_string()).await;
+        assert_eq!(s, StatusCode::OK, "an open host has no one to lend to: {t}");
+        assert!(t.contains("v2"), "{t}");
+    }
+}
+
+// ---- C13 an unrecorded writer is refused ------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lent_c13_a_child_with_no_recorded_writer_is_refused() {
+    for b in bk() {
+        let Some(w) = W::new(b.store.clone()) else {
+            return;
+        };
+        eprintln!("[{}]", b.name);
+        let l = world(&w, false).await;
+        ran(&run(&w, None, &l.parent()).await, "alice-v1", "control");
+        // The shape of a seeded record: nothing records who wrote its code (ADR-0191, ADR-0193).
+        let mut rec = w.store.deployments().expect("records").into_iter().find(|r| r.route == l.child()).expect("child record");
+        rec.code_written_by = None;
+        w.store.put_deployment(&rec).expect("put");
+        let w2 = w.reload();
+        not_written_by_owner(&run(&w2, None, &l.parent()).await, "a record with no code writer (fail closed)");
+    }
+}
+
+// ---- C15 accessor dispatch -----------------------------------------------------------------
+
+async fn accessor(w: &W) {
+    let (_alice, at, bob, bt) = pair();
+    let (d, d2, cf) = (uniq("lacc"), uniq("lacc"), uniq("lcf"));
+    w.obj(&at, &cf).await;
+    w.must_deploy(&at, &format!("{cf}:run"), "kind=function&exec=owner", &fn_src("alice-v1")).await;
+    share_write(w, &at, &format!("{cf}:run"), &bob).await;
+    for (root, extra) in [(&d, "runs_as=owner&"), (&d2, "")] {
+        w.must_deploy(
+            &at,
+            &format!("{root}/{{id}}:get"),
+            &format!("kind=function&{extra}exec=public&calls={cf}:run"),
+            &format!(r#"function invoke(i){{ return compose("{cf}:run",""); }}"#),
+        )
+        .await;
+        let r = w.req("PUT", &format!("/v1/{root}/1"), Some(&at), Some(json!({"v": "1"}))).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+    }
+    let get = |root: &String| {
+        let at = at.clone();
+        let root = root.clone();
+        async move { w.req("GET", &format!("/v1/{root}/1"), Some(&at), None).await }
+    };
+    assert!(get(&d).await.text.contains("alice-v1"), "control: the switching accessor");
+    put_code(w, &bt, &format!("{cf}:run"), &fn_src("bob-v2"), "bob").await;
+    let r = get(&d2).await;
+    assert!(r.status == StatusCode::OK && r.text.contains("bob-v2"), "a caller-run accessor is not lent: {} {}", r.status, r.text);
+    let r = get(&d).await;
+    not_written_by_owner(&r, "the data-plane GET through a runs_as=owner accessor");
+    resave(w, &at, &format!("{cf}:run")).await;
+    let r = get(&d).await;
+    assert!(r.status == StatusCode::OK && r.text.contains("bob-v2"), "re-saved: {} {}", r.status, r.text);
+}
+cell!(lent_c15_accessor_dispatch_under_runs_as_owner, accessor);
+cell_iso!(lent_c15_accessor_dispatch_under_runs_as_owner_under_process_isolation, accessor);
+
+// ---- C16 lifecycle hooks -----------------------------------------------------------------------
+
+async fn hooks(w: &W) {
+    let l = world(w, true).await;
+    let (h, m, mk) = (uniq("lhk"), uniq("lhm"), uniq("lmk"));
+    w.obj(&l.at, &m).await;
+    let c = l.child();
+    let hook = format!(
+        r#"function invoke(i){{ var r; try {{ r = compose("{c}",""); }} catch(e) {{ r = "refused"; }} obj.setAt("{m}","r",r); return "ok"; }}"#
+    );
+    w.must_deploy(&l.at, &format!("{h}/{{id}}:onCreate"), &format!("kind=action&calls={c}"), &hook).await;
+    // A verb of alice's that creates an object in the hooked collection from inside its own frame.
+    w.must_deploy(
+        &l.at,
+        &format!("{mk}:go"),
+        "kind=action&runs_as=owner&exec=public",
+        &format!(r#"function invoke(i){{ obj.setAt("{h}/3","v","1"); return "ok"; }}"#),
+    )
+    .await;
+    let put = |n: u32| {
+        let at = l.at.clone();
+        let h = h.clone();
+        async move {
+            let r = w.req("PUT", &format!("/v1/{h}/{n}"), Some(&at), Some(json!({"v": "1"}))).await;
+            assert_eq!(r.status, StatusCode::CREATED, "create {h}/{n} is not blocked by the hook's refusal: {}", r.text);
+        }
+    };
+    put(1).await;
+    assert_eq!(w.text(&l.at, &m, "r").await, "alice-v1", "control: the hook composes alice's child");
+    put_code(w, &l.bt, &c, &child_src("bob-v2"), "bob").await;
+    put(2).await;
+    assert_eq!(w.text(&l.at, &m, "r").await, "refused", "the hook's composed child is refused under the hook owner's authority");
+    let r = w.req("POST", &format!("/v1/{mk}:go"), Some(&l.at), Some(json!({}))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(w.text(&l.at, &m, "r").await, "refused", "the same through a write made by a runs_as=owner verb");
+    resave(w, &l.at, &c).await;
+    put(4).await;
+    assert_eq!(w.text(&l.at, &m, "r").await, "bob-v2", "re-saved: the hook composes it again");
+}
+cell!(lent_c16_lifecycle_hook_children_are_lent, hooks);
+cell_iso!(lent_c16_lifecycle_hook_children_are_lent_under_process_isolation, hooks);
+
+/// A hook written under a live grant still fires (its root is governed by the elevated-code stamp,
+/// not by this rule) and its owner-written child runs.
+async fn delegated_hook_control(w: &W) {
+    let l = world(w, false).await;
+    let (h, m) = (uniq("lhk"), uniq("lhm"));
+    w.obj(&l.at, &m).await;
+    let (_g, dt) = w.grant(&l.at, &l.bob, false).await;
+    let c = l.child();
+    let hook = format!(r#"function invoke(i){{ obj.setAt("{m}","r",compose("{c}","")); return "ok"; }}"#);
+    w.must_deploy(&dt, &format!("{h}/{{id}}:onCreate"), &format!("kind=action&calls={c}"), &hook).await;
+    let r = w.req("PUT", &format!("/v1/{h}/1"), Some(&l.at), Some(json!({"v": "1"}))).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+    assert_eq!(w.text(&l.at, &m, "r").await, "alice-v1", "a delegated hook root fires and its owner-written child runs");
+}
+cell!(lent_c16b_a_delegated_hook_root_is_not_checked_only_its_children, delegated_hook_control);
+
+// ---- C17 schedule and subscription firings --------------------------------------------------------
+
+fn job_src(label: &str) -> String {
+    format!(r#"function invoke(i){{ var n=Number(obj.get("n")||"0")+1; obj.set("n",String(n)); obj.set("v","{label}"); return "{label}"; }}"#)
+}
+
+async fn record(w: &W, kind: &str, id: &str, tok: &str) -> Value {
+    let r = w.req("GET", &format!("/v1/{kind}/{id}"), Some(tok), None).await;
+    assert_eq!(r.status, StatusCode::OK, "{kind} {id}: {}", r.text);
+    r.json
+}
+
+async fn firings(w: &W) {
+    let (_alice, at, bob, bt) = pair();
+    // Schedule on a caller-run target a write grantee can replace.
+    let j = uniq("ljob");
+    w.obj(&at, &j).await;
+    w.must_deploy(&at, &format!("{j}:run"), "kind=action&exec=owner", &job_src("alice-v1")).await;
+    share_write(w, &at, &format!("{j}:run"), &bob).await;
+    let sid = w.schedule(&at, &format!("{j}:run")).await;
+    w.sweep().await;
+    assert_eq!(w.num(&at, &j, "n").await, 1, "control: the schedule fires");
+    assert_eq!(record(w, "schedules", &sid, &at).await["lastOutcome"], "ok", "control");
+    put_code(w, &bt, &format!("{j}:run"), &job_src("bob-v2"), "bob").await;
+    w.sweep().await;
+    assert_eq!(w.num(&at, &j, "n").await, 1, "the replaced target did not run");
+    let rec = record(w, "schedules", &sid, &at).await;
+    assert_eq!(rec["lastOutcome"], "error", "{rec}");
+    assert_eq!(rec["lastError"]["code"], "unavailable", "{rec}");
+    resave(w, &at, &format!("{j}:run")).await;
+    w.sweep().await;
+    assert_eq!(w.num(&at, &j, "n").await, 2, "re-saved: it fires");
+    assert_eq!(record(w, "schedules", &sid, &at).await["lastOutcome"], "ok");
+
+    // Subscription: bob replaces the target, then publishes.
+    let (j2, topic) = (uniq("ljob"), uniq("ltopic"));
+    w.obj(&at, &j2).await;
+    w.obj(&at, &topic).await;
+    w.must_deploy(&at, &format!("{j2}:run"), "kind=action&exec=owner", &job_src("alice-v1")).await;
+    share_write(w, &at, &format!("{j2}:run"), &bob).await;
+    let uid = w.subscription(&at, &topic, &format!("{j2}:run")).await;
+    w.deliver(&topic).await;
+    assert_eq!(w.num(&at, &j2, "n").await, 1, "control: the subscription fires");
+    put_code(w, &bt, &format!("{j2}:run"), &job_src("bob-v2"), "bob").await;
+    w.deliver(&topic).await;
+    assert_eq!(w.num(&at, &j2, "n").await, 1, "the replaced target did not run for the publish");
+    let rec = record(w, "subscriptions", &uid, &at).await;
+    assert_eq!(rec["lastOutcome"], "error", "{rec}");
+    assert_eq!(rec["lastError"]["code"], "unavailable", "{rec}");
+
+    // A delegated write of the target: the firing is skipped as delegation-bound.
+    let j3 = uniq("ljob");
+    let (_g, dt) = w.grant(&at, &bob, false).await;
+    w.obj(&at, &j3).await;
+    w.must_deploy(&at, &format!("{j3}:run"), "kind=action&exec=owner", &job_src("alice-v1")).await;
+    let s3 = w.schedule(&at, &format!("{j3}:run")).await;
+    w.sweep().await;
+    assert_eq!(w.num(&at, &j3, "n").await, 1, "control");
+    put_code(w, &dt, &format!("{j3}:run"), &job_src("agent-v2"), "the agent").await;
+    w.sweep().await;
+    assert_eq!(w.num(&at, &j3, "n").await, 1, "the delegated target did not run");
+    assert_eq!(record(w, "schedules", &s3, &at).await["lastOutcome"], "skipped");
+
+    // A target that runs as its owner is a switch point: exempt, whoever wrote it.
+    let (_dave, dtok) = person("dave");
+    let j4 = uniq("ljob");
+    w.obj(&dtok, &j4).await;
+    w.must_deploy(&dtok, &format!("{j4}:run"), "kind=action&runs_as=owner&exec=public", &job_src("dave")).await;
+    let s4 = w.schedule(&at, &format!("{j4}:run")).await;
+    w.sweep().await;
+    assert_eq!(record(w, "schedules", &s4, &at).await["lastOutcome"], "ok", "a switching target is exempt");
+}
+cell!(lent_c17_registration_firings_run_only_owner_written_targets, firings);
+cell_iso!(lent_c17_registration_firings_run_only_owner_written_targets_under_process_isolation, firings);
+
+// ---- the record --------------------------------------------------------------------------------
+
+fn full_authority(w: &W, route: &str) -> bool {
+    let rec = w.store.deployments().expect("records").into_iter().find(|r| r.route == route).expect("record");
+    serde_json::to_value(&rec).expect("json")["code_full_authority"].as_bool().unwrap_or(false)
+}
+
+async fn record_member(w: &W) {
+    let l = world(w, true).await;
+    let c = l.child();
+    assert!(full_authority(w, &c), "a deployment by the owner's own credential records full authority");
+    put_code(w, &l.bt, &c, &child_src("bob-v2"), "bob").await;
+    assert!(!full_authority(w, &c), "another principal's code write clears it");
+    let g = w.req("GET", &format!("/v1/{c}/policy"), Some(&l.at), None).await;
+    w.req("PUT", &format!("/v1/{c}/policy"), Some(&l.at), Some(g.json)).await;
+    assert!(!full_authority(w, &c), "a policy write carries it");
+    resave(w, &l.at, &c).await;
+    assert!(full_authority(w, &c), "the owner's re-save sets it");
+    let (_g, dt) = w.grant(&l.at, &l.bob, false).await;
+    put_code(w, &dt, &c, &child_src("agent"), "agent").await;
+    assert!(!full_authority(w, &c), "a delegated write by the owner's subject clears it");
+}
+cell!(lent_record_code_full_authority_follows_the_credential_of_each_code_write, record_member);
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lent_record_member_round_trips_through_the_stored_json() {
+    for b in bk() {
+        let Some(w) = W::new(b.store.clone()) else {
+            return;
+        };
+        let l = world(&w, false).await;
+        let rec = w.store.deployments().expect("records").into_iter().find(|r| r.route == l.child()).expect("record");
+        let mut v = serde_json::to_value(&rec).expect("json");
+        v["code_full_authority"] = json!(true);
+        let back: crate::store::DeploymentRecord = serde_json::from_value(v).expect("deserialize");
+        assert_eq!(
+            serde_json::to_value(&back).expect("json")["code_full_authority"],
+            json!(true),
+            "the member survives a serde round trip (an absent member reads false)"
+        );
+        let mut v = serde_json::to_value(&rec).expect("json");
+        v.as_object_mut().expect("object").remove("code_full_authority");
+        let back: crate::store::DeploymentRecord = serde_json::from_value(v).expect("a record without the member");
+        assert!(serde_json::to_value(&back).expect("json").get("code_full_authority").is_none(), "absent reads false");
+    }
+}
