@@ -63,8 +63,7 @@ A `*:<verb>` edge, an edge that reached nothing at that write, and every edge of
 only the lender qualifies. Otherwise nothing of the callee runs and nothing is charged: `503` `unavailable`, no
 `Retry-After`, one fixed detail that names no route or principal ("a verb in this request would run with lent
 authority, but the verb it reaches belongs to another principal that neither lends this authority nor was chosen by
-the calling verb's owner; this lasts until that owner names it in the calling verb's declared calls, so check who owns
-the verb the route reaches first"), recorded for the tree (ADR-0147). A composed child's refusal is its caller's compose error,
+the calling verb's owner; this lasts until that owner chooses it or the route stops reaching it"), recorded for the tree (ADR-0147). A composed child's refusal is its caller's compose error,
 which the caller may catch; a firing root's is the firing's outcome, `error` with `lastError.code` `unavailable`.
 
 ### D2 — The pin record

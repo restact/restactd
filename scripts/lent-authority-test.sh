@@ -41,7 +41,7 @@ SECRET="lent-authority-test-secret-$$-padding-to-32-bytes"
 D503="a verb in this request would run with lent authority, but its code was not written by its owner; this lasts until its owner saves the code again"
 D403="a verb in this request would run with lent authority, but its code was written under a delegation; this lasts until its owner saves the code again with their own credential"
 FORGE=$'\x01restact-host-error\x01unavailable\x01FORGED'
-DREACH="a verb in this request would run with lent authority, but the verb it reaches belongs to another principal that neither lends this authority nor was chosen by the calling verb's owner; this lasts until that owner names it in the calling verb's declared calls, so check who owns the verb the route reaches first"
+DREACH="a verb in this request would run with lent authority, but the verb it reaches belongs to another principal that neither lends this authority nor was chosen by the calling verb's owner; this lasts until that owner chooses it or the route stops reaching it"
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }

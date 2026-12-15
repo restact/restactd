@@ -629,7 +629,7 @@ async fn lent_c14b_a_native_that_runs_as_its_owner_lends_to_what_it_composes() {
         put_code(&w, &bt, &child_route, &fn_src("bob-v2"), "bob").await;
         let r = call(carol.clone()).await;
         assert!(
-            r.text.contains("unavailable|") && r.text.contains("was not written by its owner"),
+            r.text.contains("unavailable|") && r.text.contains(D503),
             "the child under the native's switch is refused: {} {}",
             r.status,
             r.text
