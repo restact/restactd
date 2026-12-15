@@ -478,4 +478,5 @@ see a live native verb (`sys:objects`), a native query verb (`sys:query`), and a
 
 - [Authoring Verbs](authoring-verbs.md): the other side, writing the uploaded verbs your users deploy.
 - [HTTP API](http-api.md): the wire surface your native verbs and routes sit beside.
+- [Call a host from a browser app](guides/browser-apps.md): CORS, tokens and showing a verb's HTML in a sandboxed frame.
 - [Architecture](architecture.md): where native verbs, the embedding seam, the query primitive, and blobs live in the code.
