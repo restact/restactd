@@ -11,9 +11,16 @@ exists, so every feature and bugfix starts from a failing test.
 ## Scope
 
 - Rust unit tests colocated in `host/src/**` (`#[cfg(test)]` modules, and the `*_tests.rs` files under `host/src/tests/`) and
-  integration tests in `host/tests/**`; `cli/src/mcp/**` and `cli/tests/mcp_*` for the bridge.
+  integration tests in `host/tests/**`; `cli/src/mcp/**` and `cli/tests/mcp_bin/` for the bridge. Integration
+  tests are grouped into a few crates, each a directory with a `main.rs` that declares one `mod` per file
+  (`host/tests/<group>/`, `cli/tests/<group>/`, `conformance/tests/conformance_suite/`). Add a test to the group
+  that fits; a new top-level `tests/*.rs` file is one more binary to link, so add one only when the test needs
+  its own process (a global it sets, a serial env).
 - Black-box suites: `scripts/spike-smoke.sh` (the fast security spine), the per-feature
-  `scripts/*-test.sh` suites, `cli/scripts/mcp/m*.sh`.
+  `scripts/*-test.sh` suites, `cli/scripts/mcp/m*.sh`. A suite's host seeds nothing unless the suite calls
+  `test_host_seed_default` after sourcing `scripts/lib/test-host.sh`. `scripts/ci/check-suite-floors.sh` (in `make check-lanes`)
+  fails when a suite holds fewer assertion sites than its floor in `scripts/ci/suite-floors.txt`, or has no floor:
+  a new suite gets one with `check-suite-floors.sh --update`, which also raises floors after you add cells.
 - The conformance runner (`conformance/`) — checks gated on the discovery features they need.
 
 Out of scope: production code in `host/src/`, `cli/src/mcp/`, `sdk/`, `examples/` — you write tests
