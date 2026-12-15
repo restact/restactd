@@ -26,6 +26,119 @@ const FORWARD: &[&str] = &[
     "RESTACT_REQUIRE_SDK",
 ];
 
+type IsolatedCase = (&'static str, fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>);
+
+/// A case's panic payload as text.
+fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
+    p.downcast_ref::<&str>().map(|s| (*s).to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "(non-string panic)".to_string())
+}
+
+fn report_failures(total: usize, failed: Vec<(&'static str, String)>) {
+    if failed.is_empty() {
+        return;
+    }
+    let mut msg = format!("{} of {total} cases failed:\n", failed.len());
+    for (name, why) in &failed {
+        msg.push_str(&format!("  - {name}: {why}\n"));
+    }
+    panic!("{msg}");
+}
+
+/// Runs every case in order, each on a fresh thread named after it, so no thread-local counter, override or armed
+/// seam one case leaves behind reaches the next; process-wide state (environment, statics) still carries over
+/// from case to case. Fails once at the end naming each case that panicked, instead of stopping at the first and
+/// hiding the rest. Use `run_cases!`.
+pub(crate) fn run_each(cases: &[(&'static str, fn())]) {
+    let mut failed = Vec::new();
+    for (name, case) in cases {
+        let case = *case;
+        let joined = std::thread::Builder::new().name((*name).to_string()).spawn(case).expect("a thread for the case").join();
+        if let Err(p) = joined {
+            failed.push((*name, panic_text(&*p)));
+        }
+    }
+    report_failures(cases.len(), failed);
+}
+
+pub(crate) type LocalCase<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>>;
+
+/// The async twin of [`run_each`] for a multi-thread runtime, where a task hops threads and thread-locals mean nothing: the
+/// cases run one after another in the caller's runtime and task. A case that needs a runtime of its own uses
+/// `run_isolated_async_cases!`. Use `run_async_cases!`.
+pub(crate) async fn run_each_async(cases: Vec<(&'static str, LocalCase<'_>)>) {
+    let total = cases.len();
+    let mut failed = Vec::new();
+    for (name, mut case) in cases {
+        let outcome = std::future::poll_fn(|cx| {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| case.as_mut().poll(cx))) {
+                Ok(std::task::Poll::Pending) => std::task::Poll::Pending,
+                Ok(std::task::Poll::Ready(())) => std::task::Poll::Ready(Ok(())),
+                Err(p) => std::task::Poll::Ready(Err(p)),
+            }
+        })
+        .await;
+        if let Err(p) = outcome {
+            failed.push((name, panic_text(&*p)));
+        }
+    }
+    report_failures(total, failed);
+}
+
+/// `run_cases!(a, b, c)`: calls each `fn a()` in order and reports every one that panics, by name.
+macro_rules! run_cases {
+    ($($f:path),+ $(,)?) => {
+        $crate::tests::test_support::run_each(&[$((stringify!($f), (|| $f()) as fn())),+])
+    };
+}
+pub(crate) use run_cases;
+
+/// `run_async_cases!(a, b, c)`: awaits each `async fn a()` in order and reports every one that panics, by name.
+macro_rules! run_async_cases {
+    ($($f:path),+ $(,)?) => {
+        $crate::tests::test_support::run_each_async(vec![$((
+            stringify!($f),
+            ::std::boxed::Box::pin($f()) as ::std::pin::Pin<::std::boxed::Box<dyn ::std::future::Future<Output = ()> + '_>>,
+        )),+])
+        .await
+    };
+}
+pub(crate) use run_async_cases;
+
+/// Runs each case on its own thread, on a fresh current-thread runtime (clock paused when `start_paused`), so no
+/// case sees a sibling's timers, paused-clock advances or spawned tasks, and reports every failing case by name.
+/// For cases whose invariants assume a runtime of their own. Use `run_isolated_async_cases!`.
+pub(crate) fn run_each_isolated(start_paused: bool, cases: &[IsolatedCase]) {
+    let mut failed = Vec::new();
+    for (name, case) in cases {
+        let case = *case;
+        let joined = std::thread::Builder::new()
+            .name((*name).to_string())
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(start_paused).build().expect("a test runtime");
+                rt.block_on(case());
+            })
+            .expect("a thread for the case")
+            .join();
+        if let Err(p) = joined {
+            failed.push((*name, panic_text(&*p)));
+        }
+    }
+    report_failures(cases.len(), failed);
+}
+
+/// `run_isolated_async_cases!(paused; a, b)` (or `unpaused`): each `async fn` on its own runtime, by name on failure.
+macro_rules! run_isolated_async_cases {
+    (paused; $($f:path),+ $(,)?) => { $crate::tests::test_support::run_isolated_async_cases!(@ true; $($f),+) };
+    (unpaused; $($f:path),+ $(,)?) => { $crate::tests::test_support::run_isolated_async_cases!(@ false; $($f),+) };
+    (@ $paused:literal; $($f:path),+) => {
+        $crate::tests::test_support::run_each_isolated($paused, &[$((
+            stringify!($f),
+            (|| ::std::boxed::Box::pin($f()) as ::std::pin::Pin<::std::boxed::Box<dyn ::std::future::Future<Output = ()>>>) as fn() -> ::std::pin::Pin<::std::boxed::Box<dyn ::std::future::Future<Output = ()>>>,
+        )),+])
+    };
+}
+pub(crate) use run_isolated_async_cases;
+
 /// Seed the repository bundles `rels` (paths under the repository root) the way boot does: plan every manifest, then
 /// apply (ADR-0193). A refused plan or a failed required entry panics; an optional entry that does not apply only warns,
 /// so a caller asserts the state it needs afterwards.
@@ -217,7 +330,7 @@ impl Drop for LoopbackServer {
     }
 }
 
-static PROXY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 const PROXY_KEYS: [&str; 6] = ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy"];
 const NO_PROXY_KEYS: [&str; 2] = ["NO_PROXY", "no_proxy"];
 
@@ -231,7 +344,7 @@ pub(crate) struct ProxyEnv {
 
 impl ProxyEnv {
     pub(crate) fn route_all_to(proxy_url: &str) -> Self {
-        let _lock = PROXY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let saved = PROXY_KEYS.iter().chain(NO_PROXY_KEYS.iter()).map(|k| (*k, std::env::var_os(k))).collect();
         for k in PROXY_KEYS {
             std::env::set_var(k, proxy_url);

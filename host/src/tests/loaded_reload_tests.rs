@@ -156,7 +156,6 @@ fn ok(r: &Reply) -> bool {
 // ------------------------------------------------------------------------------------------ a reload from disk
 
 /// A reload from the disk cache opens the entry: no compile, no slot, however busy the compile slot is.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn w3_a_reload_from_disk_compiles_nothing_and_takes_no_slot() {
     let (a1, a2) = (wat_unique(301), wat_unique(302));
     let (ra1, ra2) = (route("a1"), route("a2"));
@@ -188,7 +187,6 @@ async fn w3_a_reload_from_disk_compiles_nothing_and_takes_no_slot() {
 }
 
 /// Concurrent reloads of one evicted sha open its disk entry once: the open stays single-flighted (ADR-0168 D6).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn w3_concurrent_reloads_of_an_evicted_sha_open_the_disk_entry_once() {
     let (a1, a2) = (wat_unique(321), wat_unique(322));
     let (ra1, ra2) = (route("a1"), route("a2"));
@@ -249,7 +247,6 @@ async fn reload_fixture(seed_base: usize) -> Reload {
 
 /// With the slot held, B's deploy queues, then A's reload, then C's first use. The slot frees: C goes first
 /// (a first use is served ahead of the ring), then B (the ring said B was next), then A's reload.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn w4_a_reload_compile_takes_a_ring_turn_behind_a_queued_deploy_and_a_first_use_goes_ahead() {
     let Reload { h, ra1, rc, a1, b, c, n0 } = reload_fixture(401).await;
     let loads = probe::load_stats(&h.exec);
@@ -281,7 +278,6 @@ async fn w4_a_reload_compile_takes_a_ring_turn_behind_a_queued_deploy_and_a_firs
 }
 
 /// The ring wait follows the wait rule: A's reload, behind B's deploy, runs out of time and answers the busy 503.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn w4_a_reload_that_waits_behind_a_queued_deploy_past_its_wait_answers_busy() {
     let Reload { h, ra1, a1, b, n0, .. } = reload_fixture(411).await;
     h.flag(&format!("gate.{}", n0 + 1));
@@ -307,6 +303,15 @@ async fn w4_a_reload_that_waits_behind_a_queued_deploy_past_its_wait_answers_bus
     assert!(r.text.contains(BUSY), "the existing busy detail: {}", r.text);
     assert_eq!(h.spawned(), n0 + 1, "A's reload never compiled");
     assert!(ok(&b_reply), "{} {}", b_reply.status, b_reply.text);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn w3_a_reload_compile_waits_cases() {
+    crate::tests::test_support::run_async_cases!(
+        w3_a_reload_from_disk_compiles_nothing_and_takes_no_slot,
+        w4_a_reload_compile_takes_a_ring_turn_behind_a_queued_deploy_and_a_first_use_goes_ahead,
+        w4_a_reload_that_waits_behind_a_queued_deploy_past_its_wait_answers_busy,
+    );
 }
 
 // ------------------------------------------------------------------------------------------ a key cycling its verbs
@@ -367,7 +372,6 @@ impl Storm {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn w5_a_key_cycling_its_verbs_does_not_starve_another_keys_deploy() {
     let s = storm(501).await;
     assert!(s.h.spawned() > 3, "the storm is running: A's reloads compile in the child");
@@ -388,7 +392,6 @@ async fn w5_a_key_cycling_its_verbs_does_not_starve_another_keys_deploy() {
     let _ = h_;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn w5_a_first_call_of_its_own_verb_is_served_ahead_of_another_keys_reloads() {
     let s = storm(521).await;
     let n = s.h.spawned();
@@ -436,7 +439,6 @@ fn charged_to(e: &WasmtimeExecutor, sha: &str, want: &str, what: &str) {
     assert_eq!(probe::key_of(e, sha).as_deref(), Some(want), "{what}");
 }
 
-#[test]
 fn w8_a_deploy_charges_the_deployers_key() {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     let e = WasmtimeExecutor::new_with_compile_cache(store, None).unwrap();
@@ -446,7 +448,6 @@ fn w8_a_deploy_charges_the_deployers_key() {
 }
 
 /// On an open host every caller is the one anonymous key; the deploy must not fall to the host's own key.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn w8_an_anonymous_deploy_on_an_open_host_charges_the_anonymous_key() {
     let (st, exec) = world(Arc::new(MemStore::new()), false);
     let bytes = wat_unique(802);
@@ -456,7 +457,6 @@ async fn w8_an_anonymous_deploy_on_an_open_host_charges_the_anonymous_key() {
 }
 
 /// A rollback and a policy write re-run the stored code's load: on an open host each charges the anonymous key.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn w8_an_anonymous_rollback_and_policy_write_charge_the_anonymous_key() {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     let seeder = WasmtimeExecutor::new_with_compile_cache(store.clone(), None).unwrap();
@@ -476,7 +476,6 @@ async fn w8_an_anonymous_rollback_and_policy_write_charge_the_anonymous_key() {
 }
 
 /// A deploy by a named caller still charges that caller over the same HTTP path (the control for the case above).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn w8_a_deploy_by_a_named_caller_over_http_charges_that_caller() {
     let (st, exec) = world(Arc::new(MemStore::new()), true);
     let bytes = wat_unique(803);
@@ -485,8 +484,16 @@ async fn w8_a_deploy_by_a_named_caller_over_http_charges_that_caller() {
     charged_to(&exec, &sha256_hex(&bytes), "principal:alice", "a deploy by alice over HTTP");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn w8_an_anonymous_rollback_deploy_cases() {
+    crate::tests::test_support::run_async_cases!(
+        w8_an_anonymous_deploy_on_an_open_host_charges_the_anonymous_key,
+        w8_an_anonymous_rollback_and_policy_write_charge_the_anonymous_key,
+        w8_a_deploy_by_a_named_caller_over_http_charges_that_caller,
+    );
+}
+
 /// The root caller pays for the first call, also for a composed callee another principal deployed.
-#[test]
 fn w8_a_first_call_charges_the_root_caller_also_for_a_composed_callee() {
     let (callee_route, root_route) = (route("callee"), route("root"));
     let (callee, root) = (chain_component(0, 1, None, false), chain_component(0, 1, Some(&callee_route), false));
@@ -503,7 +510,6 @@ fn w8_a_first_call_charges_the_root_caller_also_for_a_composed_callee() {
 }
 
 /// A hit by another key leaves the entry where it is.
-#[test]
 fn w8_a_hit_by_another_key_leaves_the_key_unchanged() {
     let bytes = wat_unique(805);
     let r = route("hit");
@@ -511,6 +517,15 @@ fn w8_a_hit_by_another_key_leaves_the_key_unchanged() {
     e.deploy(&r, &bytes, opts(Some("bob"))).expect("deploy");
     e.invoke(&r, None, &principal("carol"), Vec::new()).expect("carol's call is a hit");
     charged_to(&e, &sha256_hex(&bytes), "principal:bob", "an entry bob loaded, hit by carol");
+}
+
+#[test]
+fn w8_a_deploy_first_another_cases() {
+    crate::tests::test_support::run_cases!(
+        w8_a_deploy_charges_the_deployers_key,
+        w8_a_first_call_charges_the_root_caller_also_for_a_composed_callee,
+        w8_a_hit_by_another_key_leaves_the_key_unchanged,
+    );
 }
 
 /// Two hooks per event, because the first write to an object is its create: whichever the host fires is the one
@@ -540,7 +555,6 @@ fn root_tag() -> String {
 }
 
 /// A data-plane write that fires a hook another principal registered charges the writer, never the registrant.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn w8_a_put_firing_a_hook_registered_by_someone_else_charges_the_writer() {
     let root = root_tag();
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
@@ -555,7 +569,6 @@ async fn w8_a_put_firing_a_hook_registered_by_someone_else_charges_the_writer() 
 }
 
 /// The same for a DELETE and its `onDelete` hook (a separate call site).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn w8_a_delete_firing_a_hook_registered_by_someone_else_charges_the_deleter() {
     let root = root_tag();
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
@@ -570,8 +583,15 @@ async fn w8_a_delete_firing_a_hook_registered_by_someone_else_charges_the_delete
     hooks_charged_to(&exec, &shas, "principal:carol", "the onDelete hook bob registered, fired by carol's DELETE");
 }
 
-/// A capability write inside a verb that fires a hook charges the tree's root caller.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn w8_a_firing_delete_cases() {
+    crate::tests::test_support::run_async_cases!(
+        w8_a_put_firing_a_hook_registered_by_someone_else_charges_the_writer,
+        w8_a_delete_firing_a_hook_registered_by_someone_else_charges_the_deleter,
+    );
+}
+
+/// A capability write inside a verb that fires a hook charges the tree's root caller.
 async fn w8_a_capability_write_firing_a_hook_charges_the_root_caller() {
     let root = root_tag();
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
@@ -588,7 +608,6 @@ async fn w8_a_capability_write_firing_a_hook_charges_the_root_caller() {
 }
 
 /// A schedule has no request: its call charges the principal who registered it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn w8_a_schedules_call_charges_its_registrant() {
     let target = route("tick");
     let bytes = wat_unique(840);
@@ -610,8 +629,15 @@ async fn w8_a_schedules_call_charges_its_registrant() {
     charged_to(&exec, &sha, "principal:carol", "a schedule carol registered");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn w8_a_capability_schedules_cases() {
+    crate::tests::test_support::run_async_cases!(
+        w8_a_capability_write_firing_a_hook_charges_the_root_caller,
+        w8_a_schedules_call_charges_its_registrant,
+    );
+}
+
 /// Seeded content is host-initiated work: the host key, which is not a subject.
-#[test]
 fn w8_seeded_examples_charge_the_host_key() {
     let demo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("examples/demo/target/wasm32-wasip1/release/demo.wasm");
     let Ok(bytes) = std::fs::read(&demo) else {
@@ -670,7 +696,6 @@ async fn reply_of(t: tokio::task::JoinHandle<Reply>, what: &str) -> Reply {
 
 const LONG: Duration = Duration::from_secs(60);
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn w9_two_keys_missing_the_same_evicted_sha_share_one_compile() {
     let Shared { h, r, b, n0 } = shared_fixture(901, 1).await;
     let loads = probe::load_stats(&h.exec);
@@ -687,8 +712,17 @@ async fn w9_two_keys_missing_the_same_evicted_sha_share_one_compile() {
     assert_eq!(probe::load_stats(&h.exec).reload_compiles, loads.reload_compiles + 1, "the stats count one reload compile");
 }
 
-/// The attack: A queues five reloads of its own, then calls V's evicted verb S (behind the five in A's FIFO); V calls S.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn w3_concurrent_reloads_cycling_first_keys_cases() {
+    crate::tests::test_support::run_async_cases!(
+        w3_concurrent_reloads_of_an_evicted_sha_open_the_disk_entry_once,
+        w5_a_key_cycling_its_verbs_does_not_starve_another_keys_deploy,
+        w5_a_first_call_of_its_own_verb_is_served_ahead_of_another_keys_reloads,
+        w9_two_keys_missing_the_same_evicted_sha_share_one_compile,
+    );
+}
+
+/// The attack: A queues five reloads of its own, then calls V's evicted verb S (behind the five in A's FIFO); V calls S.
 async fn w9_a_victim_reload_joined_by_a_long_queue_is_served_in_the_victims_own_next_turn() {
     let Shared { h, r, b, n0 } = shared_fixture(911, 6).await;
     let s = 5;
@@ -722,7 +756,6 @@ async fn w9_a_victim_reload_joined_by_a_long_queue_is_served_in_the_victims_own_
 }
 
 /// The reverse: A's turn reaches the item first, so S is A's, and V's turn goes to V's next queued item.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn w9_when_the_other_keys_turn_reaches_the_item_first_the_waiters_turn_is_not_spent() {
     let Shared { h, r, b, n0 } = shared_fixture(921, 2).await;
     let (s, x) = (0, 1);
@@ -751,7 +784,6 @@ async fn w9_when_the_other_keys_turn_reaches_the_item_first_the_waiters_turn_is_
 }
 
 /// One waiter giving up by the wait rule leaves the item for the others.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn w9_a_waiter_that_gives_up_leaves_the_item_for_the_others() {
     let Shared { h, r, n0, .. } = shared_fixture(931, 1).await;
     let slot = h.sched.acquire("sub:holder", None).await.expect("the one slot");
@@ -767,8 +799,16 @@ async fn w9_a_waiter_that_gives_up_leaves_the_item_for_the_others() {
     assert_eq!(h.spawned(), n0 + 1);
 }
 
-/// When every waiter of a key has given up, that key's FIFO no longer holds the item: A's turn goes to A's next item.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn w9_a_victim_other_waiter_cases() {
+    crate::tests::test_support::run_async_cases!(
+        w9_a_victim_reload_joined_by_a_long_queue_is_served_in_the_victims_own_next_turn,
+        w9_when_the_other_keys_turn_reaches_the_item_first_the_waiters_turn_is_not_spent,
+        w9_a_waiter_that_gives_up_leaves_the_item_for_the_others,
+    );
+}
+
+/// When every waiter of a key has given up, that key's FIFO no longer holds the item: A's turn goes to A's next item.
 async fn w9_a_key_whose_every_waiter_gave_up_no_longer_queues_the_item() {
     let Shared { h, r, b, n0 } = shared_fixture(941, 2).await;
     let (s, y) = (0, 1);
@@ -789,7 +829,6 @@ async fn w9_a_key_whose_every_waiter_gave_up_no_longer_queues_the_item() {
 }
 
 /// Rule 1: a waiter picked to run the compile is not removed when its wait-rule time passes during the compile.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn w9_a_picked_waiter_outlives_its_wait_time_and_the_others_get_the_outcome() {
     let Shared { h, r, b, n0 } = shared_fixture(951, 1).await;
     h.flag(&format!("gate.{}", n0 + 1));
@@ -813,7 +852,6 @@ async fn w9_a_picked_waiter_outlives_its_wait_time_and_the_others_get_the_outcom
 
 /// Rule 1 at the race: a hook holds the pick while the waiter's wait time passes. Exactly one wins, and nothing
 /// is half done: the waiter either left (busy, no compile) or was picked (200, one compile).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn w9_a_pick_and_a_leave_at_the_same_moment_have_exactly_one_winner() {
     let Shared { h, r, n0, .. } = shared_fixture(961, 1).await;
     let fired = Arc::new(AtomicBool::new(false));
@@ -836,9 +874,17 @@ async fn w9_a_pick_and_a_leave_at_the_same_moment_have_exactly_one_winner() {
     until("the scheduler is idle", Duration::from_secs(10), || h.sched.running() == 0 && h.sched.waiting() == 0).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn w9_a_whose_picked_pick_cases() {
+    crate::tests::test_support::run_async_cases!(
+        w9_a_key_whose_every_waiter_gave_up_no_longer_queues_the_item,
+        w9_a_picked_waiter_outlives_its_wait_time_and_the_others_get_the_outcome,
+        w9_a_pick_and_a_leave_at_the_same_moment_have_exactly_one_winner,
+    );
+}
+
 /// Rule 2: of one key's waiters, the one with more time left runs the compile, so the compile is not cut at the
 /// shorter waiter's deadline.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn w9_the_waiter_with_more_time_left_runs_the_compile() {
     let Shared { h, r, n0, .. } = shared_fixture(971, 1).await;
     h.flag(&format!("gate.{}", n0 + 1));
@@ -901,21 +947,27 @@ async fn failed_turn(seed_base: usize, mode: &str) {
     assert!(ok(&reply_of(a_other, "A's own").await));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn w9_a_crash_in_a_turn_shares_no_outcome_and_keeps_the_victims_place() {
     failed_turn(981, "crash").await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn w9_a_deadline_end_of_the_runner_shares_no_outcome_and_keeps_the_victims_place() {
     failed_turn(991, "deadline").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn w9_the_waiter_crash_deadline_cases() {
+    crate::tests::test_support::run_async_cases!(
+        w9_the_waiter_with_more_time_left_runs_the_compile,
+        w9_a_crash_in_a_turn_shares_no_outcome_and_keeps_the_victims_place,
+        w9_a_deadline_end_of_the_runner_shares_no_outcome_and_keeps_the_victims_place,
+    );
 }
 
 // ------------------------------------------------------------------------------------------ a worker bound below the floor
 
 /// A worker's executor takes the bound from the wire request as given, with no floor, and a tree of three
 /// components that together exceed it still answers right: the loads evict and reopen from the disk cache.
-#[test]
 fn x3_a_worker_bound_below_the_floor_evicts_and_reopens_but_answers_right() {
     let (leaf_r, mid_r, root_r) = (route("leaf"), route("mid"), route("root"));
     let leaf = chain_component(0, 1, None, false);
@@ -953,4 +1005,12 @@ fn x3_a_worker_bound_below_the_floor_evicts_and_reopens_but_answers_right() {
     assert!(s.evictions > 0, "three components do not fit one bound: {s:?}");
     assert!(s.reload_opens > 0, "an evicted component is reopened from the disk cache: {s:?}");
     assert_eq!(s.reload_compiles, 0, "never recompiled: {s:?}");
+}
+
+#[test]
+fn w8_seeded_examples_worker_cases() {
+    crate::tests::test_support::run_cases!(
+        w8_seeded_examples_charge_the_host_key,
+        x3_a_worker_bound_below_the_floor_evicts_and_reopens_but_answers_right,
+    );
 }

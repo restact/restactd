@@ -258,7 +258,6 @@ async fn direct(w: &W) {
     assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED, "H5 POST on a function: {}", r.text);
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn vnd_h4_an_absent_route_answers_verb_not_deployed_for_every_caller() {
     for b in bk() {
         let Some(w) = W::new(b.store.clone()) else { return };
@@ -266,7 +265,6 @@ async fn vnd_h4_an_absent_route_answers_verb_not_deployed_for_every_caller() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn vnd_h4_an_absent_route_answers_verb_not_deployed_under_process_isolation() {
     let Some(w) = W::process_isolated() else { return };
     direct(&w).await;
@@ -305,7 +303,6 @@ async fn credential_refusals(w: &W) {
     let _ = bt;
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn vnd_h2_credential_refusals_do_not_depend_on_whether_a_verb_resolves() {
     for b in bk() {
         let Some(w) = W::new(b.store.clone()) else { return };
@@ -313,7 +310,6 @@ async fn vnd_h2_credential_refusals_do_not_depend_on_whether_a_verb_resolves() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn vnd_h2_credential_refusals_do_not_depend_on_whether_a_verb_resolves_under_process_isolation() {
     let Some(w) = W::process_isolated() else { return };
     credential_refusals(&w).await;
@@ -341,7 +337,6 @@ async fn execute_denied(w: &W) {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn vnd_h7_an_execute_denial_is_never_verb_not_deployed() {
     for b in bk() {
         let Some(w) = W::new(b.store.clone()) else { return };
@@ -385,7 +380,6 @@ async fn forged_and_passed_up(w: &W) {
     assert_ne!(rc(&r), "verb-not-deployed");
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn vnd_h10_a_verb_that_ran_never_passes_the_code_to_its_caller() {
     for b in bk() {
         let Some(w) = W::new(b.store.clone()) else { return };
@@ -393,7 +387,6 @@ async fn vnd_h10_a_verb_that_ran_never_passes_the_code_to_its_caller() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn vnd_h10_a_verb_that_ran_never_passes_the_code_to_its_caller_under_process_isolation() {
     let Some(w) = W::process_isolated() else { return };
     forged_and_passed_up(&w).await;
@@ -427,7 +420,6 @@ async fn async_absent(w: &W) {
     assert_eq!(op["error"]["restact_code"], "verb-not-deployed", "H11: the operation's error carries the code: {op}");
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn vnd_h11_an_async_invocation_of_an_absent_route_carries_the_code() {
     for b in bk() {
         let Some(w) = W::new(b.store.clone()) else { return };
@@ -435,7 +427,6 @@ async fn vnd_h11_an_async_invocation_of_an_absent_route_carries_the_code() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn vnd_h11_an_async_invocation_of_an_absent_route_carries_the_code_under_process_isolation() {
     let Some(w) = W::process_isolated() else { return };
     async_absent(&w).await;
@@ -472,7 +463,6 @@ async fn no_oracle(w: &W) {
     vnd(&a, "D4 bob at alice's private object");
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn vnd_d4_the_answer_does_not_depend_on_the_object_or_who_may_read_it() {
     for b in bk() {
         let Some(w) = W::new(b.store.clone()) else { return };
@@ -593,7 +583,6 @@ async fn composition(w: &W) {
     assert_eq!((r.status, r.text.as_str()), (StatusCode::OK, "caught:verb-not-deployed"), "C5 before C6: a function composer's absent target");
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn vnd_c_composition_from_javascript() {
     for b in bk() {
         let Some(w) = W::new(b.store.clone()) else { return };
@@ -601,14 +590,12 @@ async fn vnd_c_composition_from_javascript() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn vnd_c_composition_from_javascript_under_process_isolation() {
     let Some(w) = W::process_isolated() else { return };
     composition(&w).await;
 }
 
 /// The same code in Python: absent, a pass-up and a forgery.
-#[tokio::test(flavor = "multi_thread")]
 async fn vnd_c_composition_from_python() {
     for b in bk() {
         let Some(w) = W::new(b.store.clone()) else { return };
@@ -701,7 +688,6 @@ async fn soh_forgery(w: &W, py: bool) {
     assert!(!r.text.contains('\u{1}') && !r.text.contains("\\u0001"), "{}", r.text);
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn vnd_soh_suffixed_code_is_replaced_at_the_frame_from_javascript() {
     for b in bk() {
         let Some(w) = W::new(b.store.clone()) else { return };
@@ -709,13 +695,11 @@ async fn vnd_soh_suffixed_code_is_replaced_at_the_frame_from_javascript() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn vnd_soh_suffixed_code_is_replaced_at_the_frame_under_process_isolation() {
     let Some(w) = W::process_isolated() else { return };
     soh_forgery(&w, false).await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn vnd_soh_suffixed_code_is_replaced_at_the_frame_from_python() {
     for b in bk() {
         let Some(w) = W::new(b.store.clone()) else { return };
@@ -771,7 +755,6 @@ async fn accessors(w: &W) {
     not_found(&r, "H10 a forged tag from a resolving accessor, explicit route");
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn vnd_a_accessor_plane() {
     for b in bk() {
         let Some(w) = W::new(b.store.clone()) else { return };
@@ -779,8 +762,49 @@ async fn vnd_a_accessor_plane() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn vnd_a_accessor_plane_under_process_isolation() {
     let Some(w) = W::process_isolated() else { return };
     accessors(&w).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vnd_http_absent_auth_denial_and_async_in_process() {
+    crate::tests::test_support::run_async_cases!(
+        vnd_h4_an_absent_route_answers_verb_not_deployed_for_every_caller,
+        vnd_h2_credential_refusals_do_not_depend_on_whether_a_verb_resolves,
+        vnd_h7_an_execute_denial_is_never_verb_not_deployed,
+        vnd_h10_a_verb_that_ran_never_passes_the_code_to_its_caller,
+        vnd_h11_an_async_invocation_of_an_absent_route_carries_the_code,
+        vnd_d4_the_answer_does_not_depend_on_the_object_or_who_may_read_it,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vnd_http_absent_auth_async_and_accessor_under_process_isolation() {
+    crate::tests::test_support::run_async_cases!(
+        vnd_h4_an_absent_route_answers_verb_not_deployed_under_process_isolation,
+        vnd_h2_credential_refusals_do_not_depend_on_whether_a_verb_resolves_under_process_isolation,
+        vnd_h10_a_verb_that_ran_never_passes_the_code_to_its_caller_under_process_isolation,
+        vnd_h11_an_async_invocation_of_an_absent_route_carries_the_code_under_process_isolation,
+        vnd_a_accessor_plane_under_process_isolation,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vnd_composition_and_soh_in_process() {
+    crate::tests::test_support::run_async_cases!(
+        vnd_c_composition_from_javascript,
+        vnd_c_composition_from_python,
+        vnd_soh_suffixed_code_is_replaced_at_the_frame_from_javascript,
+        vnd_soh_suffixed_code_is_replaced_at_the_frame_from_python,
+        vnd_a_accessor_plane,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vnd_composition_and_soh_under_process_isolation() {
+    crate::tests::test_support::run_async_cases!(
+        vnd_c_composition_from_javascript_under_process_isolation,
+        vnd_soh_suffixed_code_is_replaced_at_the_frame_under_process_isolation,
+    );
 }

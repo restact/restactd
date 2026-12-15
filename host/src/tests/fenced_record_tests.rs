@@ -8,7 +8,7 @@
 //! The rig seeds one store through a healthy server executor, arms a [`FaultStore`] over it, and builds a
 //! fresh executor (`Worker` role, as an isolation worker restores, and `Server` role, as a restart does).
 //! Every reader of the declarations is one test, on each store backend, for a missing blob and for a read
-//! error. Process isolation is driven by `scripts/fenced-record-test.sh` and the PostgreSQL worker cells in
+//! error. Process isolation is driven by `scripts/verb-contract-test.sh` and the PostgreSQL worker cells in
 //! `pg/fenced_record_tests.rs`.
 //!
 //! Not testable here: an event payload carries no declared property value (only the writer's subject), so
@@ -216,7 +216,6 @@ macro_rules! each {
 
 // ---- 1: the data plane ----------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fenced_anonymous_get_hides_an_owner_only_property() {
     each!(b, w, fault, role, st, label, {
         let r = call(&st, "GET", &w.obj(), None, None, Vec::new()).await;
@@ -232,7 +231,6 @@ async fn fenced_anonymous_get_hides_an_owner_only_property() {
 
 // ---- 2: another owner's verb, get-at and get -------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fenced_another_owners_verb_cannot_read_the_property() {
     each!(b, w, fault, role, st, label, {
         let r = w.probe(&st, &format!("getat {}/1 secret", w.root)).await;
@@ -248,7 +246,6 @@ async fn fenced_another_owners_verb_cannot_read_the_property() {
 
 // ---- 3: query and listing --------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fenced_query_and_listing_do_not_expose_the_property() {
     each!(b, w, fault, role, st, label, {
         let r = w.probe(&st, &format!("qry {}/ secret 0 10", w.root)).await;
@@ -269,7 +266,6 @@ async fn fenced_query_and_listing_do_not_expose_the_property() {
 
 // ---- 5: shape --------------------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fenced_shape_does_not_name_the_property() {
     each!(b, w, fault, role, st, label, {
         let r = w.probe(&st, &format!("shapeat {}/1", w.root)).await;
@@ -279,9 +275,18 @@ async fn fenced_shape_does_not_name_the_property() {
     });
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fenced_anonymous_hides_owners_listing_name_cases() {
+    crate::tests::test_support::run_async_cases!(
+        fenced_anonymous_get_hides_an_owner_only_property,
+        fenced_another_owners_verb_cannot_read_the_property,
+        fenced_query_and_listing_do_not_expose_the_property,
+        fenced_shape_does_not_name_the_property,
+    );
+}
+
 // ---- 6: writes and final ---------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fenced_declared_writes_and_final_still_refuse_a_non_owner() {
     each!(b, w, fault, role, st, label, {
         let r = call(&st, "PUT", &w.obj(), Some(&w.bob), Some("application/json"), br#"{"secret":"hacked"}"#.to_vec()).await;
@@ -300,7 +305,6 @@ async fn fenced_declared_writes_and_final_still_refuse_a_non_owner() {
 
 // ---- the verb itself: 503 ---------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fenced_verb_answers_unavailable_and_indexed_routes_still_run() {
     each!(b, w, fault, role, st, label, {
         let r = call(&st, "POST", &format!("/v1/{}/1:open", w.root), Some(&w.bob), None, b"a b c".to_vec()).await;
@@ -317,7 +321,6 @@ async fn fenced_verb_answers_unavailable_and_indexed_routes_still_run() {
 
 // ---- a property write on a fenced verb is refused whole ---------------------------------------
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_property_write_on_a_fenced_verb_is_refused_and_stores_nothing() {
     each!(b, w, fault, role, st, label, {
         let route = format!("{}/{{id}}:open", w.root);
@@ -334,7 +337,6 @@ async fn a_property_write_on_a_fenced_verb_is_refused_and_stores_nothing() {
 
 // ---- 8: shadowing ----------------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fenced_record_still_shadows_a_less_specific_verb() {
     let Some(b) = bytes() else { return };
     for backend in backends() {
@@ -356,8 +358,17 @@ async fn fenced_record_still_shadows_a_less_specific_verb() {
     }
 }
 
-/// An accessor verb is the host's default for its key: a fenced `:get` still answers in its place.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fenced_declared_writes_answers_write_still_cases() {
+    crate::tests::test_support::run_async_cases!(
+        fenced_declared_writes_and_final_still_refuse_a_non_owner,
+        fenced_verb_answers_unavailable_and_indexed_routes_still_run,
+        a_property_write_on_a_fenced_verb_is_refused_and_stores_nothing,
+        fenced_record_still_shadows_a_less_specific_verb,
+    );
+}
+
+/// An accessor verb is the host's default for its key: a fenced `:get` still answers in its place.
 async fn fenced_accessor_still_shadows_the_native_default() {
     let Some(b) = bytes() else { return };
     for backend in backends() {
@@ -407,7 +418,6 @@ async fn owner_heals(w: &World, st: &Arc<AppState>, label: &str) {
     assert_eq!(gone.status, StatusCode::NOT_FOUND, "{label} a deleted verb is gone: {}", gone.text);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fenced_verb_can_be_redeployed_and_deleted_only_by_its_owner() {
     each!(b, w, fault, role, st, label, {
         owner_heals(&w, &st, &label).await;
@@ -416,7 +426,6 @@ async fn fenced_verb_can_be_redeployed_and_deleted_only_by_its_owner() {
 
 /// The same on a store that spans nodes, where a management write re-reads the stored record under the cluster
 /// lock before it decides.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fenced_verb_can_be_healed_by_its_owner_on_a_store_that_spans_nodes() {
     let Some(b) = bytes() else { return };
     for backend in backends() {
@@ -432,7 +441,6 @@ async fn fenced_verb_can_be_healed_by_its_owner_on_a_store_that_spans_nodes() {
 }
 
 /// A deleted fenced verb leaves no record behind on a store that spans nodes either.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_owner_can_delete_a_fenced_verb_on_a_store_that_spans_nodes() {
     let Some(b) = bytes() else { return };
     for backend in backends() {
@@ -449,9 +457,18 @@ async fn the_owner_can_delete_a_fenced_verb_on_a_store_that_spans_nodes() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fenced_accessor_still_redeployed_healed_delete_cases() {
+    crate::tests::test_support::run_async_cases!(
+        fenced_accessor_still_shadows_the_native_default,
+        fenced_verb_can_be_redeployed_and_deleted_only_by_its_owner,
+        fenced_verb_can_be_healed_by_its_owner_on_a_store_that_spans_nodes,
+        the_owner_can_delete_a_fenced_verb_on_a_store_that_spans_nodes,
+    );
+}
+
 // ---- 10: the fence lifts ---------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fenced_verb_runs_again_after_the_store_heals_and_the_node_reloads() {
     let Some(b) = bytes() else { return };
     for backend in backends() {
@@ -476,7 +493,6 @@ async fn fenced_verb_runs_again_after_the_store_heals_and_the_node_reloads() {
 
 // ---- 11: the whole list fails ----------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_worker_that_cannot_list_deployments_answers_busy_to_every_request() {
     let Some(b) = bytes() else { return };
     for backend in backends() {
@@ -513,7 +529,6 @@ fn a_server_that_cannot_list_deployments_refuses_to_start() {
 
 // ---- 12: the reload tick keeps what it has ---------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_reload_on_a_transient_read_error_keeps_the_registry() {
     let Some(b) = bytes() else { return };
     for backend in backends() {
@@ -580,12 +595,20 @@ async fn script_amplifier(rel: &str, lang: &str, src: &str, boot: fn(&AppState, 
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fenced_javascript_runner_blob_does_not_drop_any_script_verbs_declarations() {
     script_amplifier(JS_REL, "text/javascript", r#"function invoke(i){ return "ok"; }"#, crate::bootstrap::bootstrap_js_runner).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fenced_verb_runs_cannot_transient_runner_cases() {
+    crate::tests::test_support::run_async_cases!(
+        fenced_verb_runs_again_after_the_store_heals_and_the_node_reloads,
+        a_worker_that_cannot_list_deployments_answers_busy_to_every_request,
+        a_reload_on_a_transient_read_error_keeps_the_registry,
+        fenced_javascript_runner_blob_does_not_drop_any_script_verbs_declarations,
+    );
+}
+
 async fn fenced_python_runner_blob_does_not_drop_any_script_verbs_declarations() {
     script_amplifier(PY_REL, "text/x-python", "def invoke(i):\n    return 'ok'\n", crate::bootstrap::bootstrap_py_runner).await;
 }
@@ -594,7 +617,6 @@ async fn fenced_python_runner_blob_does_not_drop_any_script_verbs_declarations()
 
 /// A fenced, more specific hook still stops resolution: the ancestor's hook must not run in its place
 /// (a hook can be paused by its owner, and the ancestor's owner never consented to run for this object).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fenced_hook_still_shadows_the_ancestors_hook() {
     use crate::tests::require_artifact::Artifact;
     let Some(b) = bytes() else { return };
@@ -638,7 +660,6 @@ async fn fenced_hook_still_shadows_the_ancestors_hook() {
 
 /// A reset whose wipe fails leaves the store as it was, so the registry must still describe it: an
 /// anonymous GET keeps hiding the owner-only property and the verbs still run.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_reset_keeps_every_declaration() {
     let Some(b) = bytes() else { return };
     for backend in backends() {
@@ -664,7 +685,6 @@ async fn a_failed_reset_keeps_every_declaration() {
 
 /// The wipe got as far as the code blobs (the filesystem store removes them first) and then failed: the record
 /// comes back fenced, so its declarations still apply and the verb answers 503.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_reset_that_lost_the_code_blob_fences_the_verb() {
     let Some(b) = bytes() else { return };
     for backend in backends() {
@@ -681,9 +701,18 @@ async fn a_failed_reset_that_lost_the_code_blob_fences_the_verb() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fenced_python_runner_still_reset_lost_cases() {
+    crate::tests::test_support::run_async_cases!(
+        fenced_python_runner_blob_does_not_drop_any_script_verbs_declarations,
+        fenced_hook_still_shadows_the_ancestors_hook,
+        a_failed_reset_keeps_every_declaration,
+        a_failed_reset_that_lost_the_code_blob_fences_the_verb,
+    );
+}
+
 /// A failed wipe and a failed list read together: the node cannot say what it holds, so every request is
 /// refused until a reconcile reads the store again.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_reset_that_cannot_list_deployments_refuses_until_a_reconcile() {
     let Some(b) = bytes() else { return };
     for backend in backends() {
@@ -732,7 +761,6 @@ fn with_mcp(exec: Arc<WasmtimeExecutor>, store: Arc<dyn Store>) -> Arc<AppState>
 
 /// While the registry may not describe the store, every request that reads or writes object data or a
 /// deployment is refused with one `503`, whatever door it comes through.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_node_that_cannot_say_what_it_holds_refuses_every_reader_and_writer() {
     let Some(b) = bytes() else { return };
     for backend in backends() {
@@ -814,7 +842,6 @@ async fn a_node_that_cannot_say_what_it_holds_refuses_every_reader_and_writer() 
 
 /// The operator's retry is a way out: a reset whose wipe succeeds leaves store and registry both empty, so
 /// the refusal lifts without waiting for a reconcile (a filesystem store has none).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_reset_that_succeeds_lifts_the_refusal() {
     let Some(b) = bytes() else { return };
     for backend in backends() {
@@ -833,7 +860,6 @@ async fn a_reset_that_succeeds_lifts_the_refusal() {
 }
 
 /// The executor's own object primitives refuse too, for a caller that is not an HTTP request.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_object_primitives_refuse_while_the_registry_is_unknown() {
     use crate::executors::{Executor, ObjectRepr};
     let Some(b) = bytes() else { return };
@@ -855,8 +881,17 @@ async fn the_object_primitives_refuse_while_the_registry_is_unknown() {
     }
 }
 
-/// Under `RESTACT_ISOLATION=process` the parent answers the data plane itself, so it must refuse too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_reset_cannot_succeeds_primitives_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_failed_reset_that_cannot_list_deployments_refuses_until_a_reconcile,
+        a_node_that_cannot_say_what_it_holds_refuses_every_reader_and_writer,
+        a_reset_that_succeeds_lifts_the_refusal,
+        the_object_primitives_refuse_while_the_registry_is_unknown,
+    );
+}
+
+/// Under `RESTACT_ISOLATION=process` the parent answers the data plane itself, so it must refuse too.
 async fn an_isolating_parent_refuses_while_the_registry_is_unknown() {
     use crate::executors::Executor;
     let Some(b) = bytes() else { return };
@@ -891,7 +926,6 @@ async fn an_isolating_parent_refuses_while_the_registry_is_unknown() {
 
 /// A peer redeploys the verb with new code and narrows a property to owner-only. This node holds the old
 /// runnable entry and cannot read the new blob: the narrowed declaration must apply at once.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_redeploy_that_narrows_a_property_applies_when_the_new_code_cannot_be_read() {
     let Some(b) = bytes() else { return };
     for backend in backends() {
@@ -928,7 +962,6 @@ async fn a_redeploy_that_narrows_a_property_applies_when_the_new_code_cannot_be_
 // ---- a damaged blob is a permanent fault -------------------------------------------------------
 
 /// Bytes that fail content-address verification do not heal on a retry: 503 with no `Retry-After`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_damaged_code_blob_answers_unavailable_without_a_retry_hint() {
     let Some(b) = bytes() else { return };
     for backend in backends() {
@@ -944,4 +977,13 @@ async fn a_damaged_code_blob_answers_unavailable_without_a_retry_hint() {
             assert!(!names_secret(&g.text), "{label} the declarations still apply: {}", g.text);
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_isolating_parent_narrows_code_cases() {
+    crate::tests::test_support::run_async_cases!(
+        an_isolating_parent_refuses_while_the_registry_is_unknown,
+        a_redeploy_that_narrows_a_property_applies_when_the_new_code_cannot_be_read,
+        a_damaged_code_blob_answers_unavailable_without_a_retry_hint,
+    );
 }

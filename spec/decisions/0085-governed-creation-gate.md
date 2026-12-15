@@ -184,7 +184,7 @@ govern what exists; an operator writes policies on strays deliberately, with `?m
   parameter), the boot check (D2), the discovery push (D4), `AppState.governed_creation`, and a
   `governed-creation` entry in the x-restact `feature` enum.
 - Tests are the source of truth: unit tests on the executor in `wasm_exec/data.rs`, HTTP tests in
-  `http_tests.rs` (HS256), and `scripts/governed-creation-test.sh` (both executor backends and the
+  `http_tests.rs` (HS256), and `scripts/cas-test.sh` (both executor backends and the
   boot-interlock refusal).
 
 ## References

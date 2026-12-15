@@ -68,7 +68,6 @@ fn assert_fixed(what: &str, o: &Out, store: &FaultStore, detail: &str) {
 
 // ---- discovery and openapi -------------------------------------------------------------------
 
-#[tokio::test(flavor = "current_thread")]
 async fn discovery_task_failure_carries_no_failure_text() {
     let (st, store) = host(false);
     store.panic_on_faults();
@@ -77,7 +76,6 @@ async fn discovery_task_failure_carries_no_failure_text() {
     assert_fixed("discovery", &o, &store, "the discovery task failed");
 }
 
-#[tokio::test(flavor = "current_thread")]
 async fn openapi_task_failure_carries_no_failure_text() {
     let (st, store) = host(false);
     store.panic_on_faults();
@@ -88,7 +86,6 @@ async fn openapi_task_failure_carries_no_failure_text() {
 
 // ---- dispatch and the data plane -------------------------------------------------------------
 
-#[tokio::test(flavor = "current_thread")]
 async fn object_listing_task_failure_carries_no_failure_text() {
     let (st, store) = host(false);
     store.panic_on_faults();
@@ -97,7 +94,6 @@ async fn object_listing_task_failure_carries_no_failure_text() {
     assert_fixed("GET /v1", &o, &store, "the object-listing task failed");
 }
 
-#[tokio::test(flavor = "current_thread")]
 async fn meta_task_failure_carries_no_failure_text() {
     let (st, store) = host(false);
     store.panic_on_faults();
@@ -106,7 +102,6 @@ async fn meta_task_failure_carries_no_failure_text() {
     assert_fixed("?meta", &o, &store, "the meta task failed");
 }
 
-#[tokio::test(flavor = "current_thread")]
 async fn data_plane_task_failure_carries_no_failure_text() {
     let (st, store) = host(true);
     store.panic_on_faults();
@@ -115,7 +110,6 @@ async fn data_plane_task_failure_carries_no_failure_text() {
     assert_fixed("data-plane PUT", &o, &store, "the data-plane task failed");
 }
 
-#[tokio::test(flavor = "current_thread")]
 async fn management_task_failure_carries_no_failure_text() {
     let (st, store) = host(true);
     store.panic_on_faults();
@@ -126,7 +120,6 @@ async fn management_task_failure_carries_no_failure_text() {
 
 // ---- management deploy -----------------------------------------------------------------------
 
-#[tokio::test(flavor = "current_thread")]
 async fn deploy_task_failure_carries_no_failure_text() {
     let (st, store) = host(true);
     store.panic_on_faults();
@@ -186,7 +179,6 @@ fn assert_tool_failed_without_text(what: &str, store: &FaultStore, (status, body
     );
 }
 
-#[tokio::test(flavor = "current_thread")]
 async fn mcp_list_verbs_task_failure_carries_no_failure_text() {
     let (st, store) = host(false);
     store.panic_on_faults();
@@ -195,7 +187,6 @@ async fn mcp_list_verbs_task_failure_carries_no_failure_text() {
     assert_tool_failed_without_text("list_verbs", &store, &r, "the verb-listing task failed");
 }
 
-#[tokio::test(flavor = "current_thread")]
 async fn mcp_list_objects_task_failure_carries_no_failure_text() {
     let (st, store) = host(false);
     store.panic_on_faults();
@@ -204,7 +195,6 @@ async fn mcp_list_objects_task_failure_carries_no_failure_text() {
     assert_tool_failed_without_text("list_objects", &store, &r, "the object-listing task failed");
 }
 
-#[tokio::test(flavor = "current_thread")]
 async fn mcp_get_object_task_failure_carries_no_failure_text() {
     let (st, store) = host(false);
     store.panic_on_faults();
@@ -232,7 +222,6 @@ async fn subscribe(st: &Arc<AppState>) -> Out {
     Out { status, body: String::from_utf8_lossy(&bytes).to_string() }
 }
 
-#[tokio::test(flavor = "current_thread")]
 async fn sse_subscribe_gate_task_failure_carries_no_failure_text() {
     let (st, store) = host(false);
     store.panic_on_faults();
@@ -243,7 +232,6 @@ async fn sse_subscribe_gate_task_failure_carries_no_failure_text() {
 
 /// The floor hop's own read is the second read of `doc`; the first (the open gate) passes, and the
 /// fixed text names the floor, so a fault that landed on the gate would fail the detail check.
-#[tokio::test(flavor = "current_thread")]
 async fn sse_subscribe_floor_task_failure_carries_no_failure_text() {
     let (st, store) = host(false);
     store.panic_on_faults();
@@ -264,7 +252,6 @@ fn assert_bus_fixed(what: &str, o: &Out, bus: &crate::events::EventBus, detail: 
     assert_eq!(v["detail"], detail, "{what}: the detail is the site's own fixed text: {}", o.body);
 }
 
-#[tokio::test(flavor = "current_thread")]
 async fn sse_subscribe_hop_task_failure_carries_no_failure_text() {
     let (st, _store) = host(false);
     st.event_bus.panic_next_subscribe_live();
@@ -272,7 +259,6 @@ async fn sse_subscribe_hop_task_failure_carries_no_failure_text() {
     assert_bus_fixed("subscribe_live", &o, &st.event_bus, "the subscribe task failed");
 }
 
-#[tokio::test(flavor = "current_thread")]
 async fn sse_subtree_hop_task_failure_carries_no_failure_text() {
     let (st, _store) = host(false);
     st.event_bus.panic_next_subscribe_subtree_live();
@@ -292,7 +278,6 @@ async fn sse_subtree_hop_task_failure_carries_no_failure_text() {
 
 // ---- admin -----------------------------------------------------------------------------------
 
-#[tokio::test(flavor = "current_thread")]
 async fn admin_reset_task_failure_carries_no_failure_text() {
     let (st, store) = host(true);
     let mut inner = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
@@ -305,7 +290,6 @@ async fn admin_reset_task_failure_carries_no_failure_text() {
 }
 
 /// A store error in the wipe (not a panic) names nothing either.
-#[tokio::test(flavor = "current_thread")]
 async fn admin_reset_store_error_carries_no_failure_text() {
     let (st, store) = host(true);
     let mut inner = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
@@ -318,7 +302,6 @@ async fn admin_reset_store_error_carries_no_failure_text() {
 }
 
 /// `admin_reown` audits a panic in the move and resumes it, so the hop's `JoinError` carries the store's panic text.
-#[tokio::test(flavor = "current_thread")]
 async fn admin_reown_task_failure_carries_no_failure_text() {
     let (st, store) = host(true);
     let mut inner = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
@@ -334,7 +317,6 @@ async fn admin_reown_task_failure_carries_no_failure_text() {
 
 // ---- registrations ---------------------------------------------------------------------------
 
-#[tokio::test(flavor = "current_thread")]
 async fn registration_create_task_failure_carries_no_failure_text() {
     let (st, store) = host(true);
     store.panic_on_faults();
@@ -347,7 +329,6 @@ async fn registration_create_task_failure_carries_no_failure_text() {
     assert!(o.status.is_server_error(), "registration create keeps its server-error status: {} {}", o.status, o.body);
 }
 
-#[tokio::test(flavor = "current_thread")]
 async fn registration_delete_task_failure_carries_no_failure_text() {
     let (st, store) = host(true);
     let made = send(&st, "POST", "/v1/schedules", Some("alice"), Some("application/json"), &json!({"target": "gate:run", "intervalSeconds": 10}).to_string()).await;
@@ -379,7 +360,6 @@ impl crate::oidc::JwksProvider for PanickingJwks {
     }
 }
 
-#[tokio::test(flavor = "current_thread")]
 async fn edge_auth_oidc_task_failure_carries_no_failure_text() {
     let (st, _store) = host(true);
     let mut inner = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
@@ -416,7 +396,6 @@ async fn edge_auth_oidc_task_failure_carries_no_failure_text() {
 
 /// The delegated path reads the grant on a blocking task; a token with the delegated shape reaches it
 /// before any grant is looked up, so the fault needs no stored grant.
-#[tokio::test(flavor = "current_thread")]
 async fn edge_auth_delegated_grant_task_failure_carries_no_failure_text() {
     let (st, store) = host(true);
     store.panic_on_faults();
@@ -479,12 +458,57 @@ async fn checkpoint_failure_names_nothing(panics: bool, detail: &str) {
     }
 }
 
-#[tokio::test(flavor = "current_thread")]
 async fn checkpoint_task_failure_carries_no_failure_text() {
     checkpoint_failure_names_nothing(true, "the checkpoint copy task failed").await;
 }
 
-#[tokio::test(flavor = "current_thread")]
 async fn checkpoint_store_error_carries_no_failure_text() {
     checkpoint_failure_names_nothing(false, "the snapshot could not be written").await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn core_http_endpoints_task_failure_carries_no_failure_text() {
+    crate::tests::test_support::run_async_cases!(
+        discovery_task_failure_carries_no_failure_text,
+        openapi_task_failure_carries_no_failure_text,
+        object_listing_task_failure_carries_no_failure_text,
+        meta_task_failure_carries_no_failure_text,
+        data_plane_task_failure_carries_no_failure_text,
+        management_task_failure_carries_no_failure_text,
+        deploy_task_failure_carries_no_failure_text,
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn mcp_and_sse_task_failure_carries_no_failure_text() {
+    crate::tests::test_support::run_async_cases!(
+        mcp_list_verbs_task_failure_carries_no_failure_text,
+        mcp_list_objects_task_failure_carries_no_failure_text,
+        mcp_get_object_task_failure_carries_no_failure_text,
+        sse_subscribe_gate_task_failure_carries_no_failure_text,
+        sse_subscribe_floor_task_failure_carries_no_failure_text,
+        sse_subscribe_hop_task_failure_carries_no_failure_text,
+        sse_subtree_hop_task_failure_carries_no_failure_text,
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn admin_and_registrations_task_failure_carries_no_failure_text() {
+    crate::tests::test_support::run_async_cases!(
+        admin_reset_task_failure_carries_no_failure_text,
+        admin_reset_store_error_carries_no_failure_text,
+        admin_reown_task_failure_carries_no_failure_text,
+        registration_create_task_failure_carries_no_failure_text,
+        registration_delete_task_failure_carries_no_failure_text,
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn edge_auth_and_checkpoint_task_failure_carries_no_failure_text() {
+    crate::tests::test_support::run_async_cases!(
+        edge_auth_oidc_task_failure_carries_no_failure_text,
+        edge_auth_delegated_grant_task_failure_carries_no_failure_text,
+        checkpoint_task_failure_carries_no_failure_text,
+        checkpoint_store_error_carries_no_failure_text,
+    );
 }

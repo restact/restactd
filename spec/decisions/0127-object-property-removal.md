@@ -430,7 +430,7 @@ the store and cross-node cases.
   object. An effective removal fires `onChange` only and changes the `ETag`; removing the last data
   member leaves the object readable. A removal survives a restart on Fs and PostgreSQL and is seen
   on another PostgreSQL node.
-- **Where.** Unit tests beside the object-capability tests; a new `scripts/remove-test.sh` (HS256
+- **Where.** Unit tests beside the object-capability tests; a new black-box group in `scripts/cas-test.sh` (HS256
   auth, JS and Python probes); `spike-smoke.sh` assertions for `null`; conformance checks gated on
   each token (JS probes `SKIP` without a source tier, as `CORE/METH-06` does); one `mcp/scripts`
   check; `make check-verb-types check-sdk-wit check-bindings`.

@@ -291,7 +291,7 @@ no per-prefix exception for an external source.
 
 ## Test plan
 
-New unit file `host/src/tests/reserved_external_subject_tests.rs`, tests prefixed `rxs_`. Its helpers come
+New unit file `host/src/tests/reserved_external_subject_tests.rs`, tests prefixed `rxs_`. The file runs the cells below as cases under three `#[test]` entry points, `rxs_classifier_parsing_and_formatting_rules`, `rxs_oidc_trusted_header_and_hs256_rules` and `rxs_builtin_mcp_exchange_and_webhook_rules`; a case's name is its function in that file, which may differ from the row name below. Its helpers come
 from `sec_principal_tests.rs` (the `Cfg { oidc: Option<String> }` with `build`, `stock`,
 `trusted_x_user`, `assert_probe_refused`, `assert_probe_served`, and `OidcKey`, a runtime ES256 key
 with `token(sub)`), moved into a shared `pub(crate)` test-support module. `Cfg` gains

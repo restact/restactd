@@ -222,12 +222,10 @@ off_matrix() {
   { [ "$(wait_code p1 20)" = 200 ] && [ "$(wait_code p2 20)" = 200 ]; } && ok "B6 both answer 200 after release" || bad "B6 wanted 200/200, got '$(code_of p1)' '$(code_of p2)'"
 }
 
+# Blocking-read permits are acquired in the parent HTTP layer; no worker IPC difference.
 matrix inproc
-matrix isolation RESTACT_ISOLATION=process
 anon_matrix inproc
-anon_matrix isolation RESTACT_ISOLATION=process
 off_matrix inproc
-off_matrix isolation RESTACT_ISOLATION=process
 
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ] || exit 1

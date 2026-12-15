@@ -27,6 +27,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT" || exit 1
 
 . ./scripts/lib/test-host.sh   # cwd is the repo root here (cd above)
+test_host_seed_default   # verify-discovery must validate a populated discovery document, not an empty host's
 test_host_preflight
 B="${RESTACT_BASE:-http://127.0.0.1:$RESTACT_TEST_PORT}"
 RESTACT="$ROOT/target/debug/restact"
@@ -237,7 +238,7 @@ if read -r -t 10 -u "${MCP[0]}" tools_line; then
   # (ADR-0054, M6, no RESTACT_MCP_OPENAPI override here) rather than the bare
   # unenriched fallback: build_catalog only ever sets outputSchema when SOME
   # document described a response for the route at all (see
-  # cli/scripts/mcp/m6-advertised-openapi.sh for the same reasoning against a live
+  # cli/scripts/mcp/m0-core.sh's M6 section for the same reasoning against a live
   # host).
   if printf '%s' "$tools_line" | jq -e '(.result.tools[] | select(.name=="e2e__hello")) | .outputSchema != null' >/dev/null 2>&1; then
     ok "bootstrap: e2e__hello tool schema is enriched from the host's advertised /openapi.json (outputSchema present)"

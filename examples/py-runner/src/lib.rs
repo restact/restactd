@@ -1289,49 +1289,70 @@ mod tests {
     }
 
     #[test]
-    fn parse_frame_roundtrips_run_and_validate() {
-        let run = frame(FRAME_RUN, b"code", b"in");
-        let (mode, script, input) = parse_frame(&run).unwrap();
-        assert_eq!(mode, FRAME_RUN);
-        assert_eq!(script, b"code");
-        assert_eq!(input, b"in");
+    fn frame_parsing_modes_and_runner_tag_forgery() {
+        // #1088: a payload the host would never build is a host fault, so the runner answers
+        // `internal` (the detail keeps saying which part failed), never a runner-private code.
+        // A frame in HTTP mode (0x03) runs `invoke(input)` like a plain run. The runner reads no
+        // `handle`, so the mode is accepted and behaves as a run.
+        // Only 0x01, 0x02 and 0x03 are modes; the next byte stays refused.
+        use super::{Component, Guest};
 
-        let val = frame(FRAME_VALIDATE, b"code", b"");
-        let (mode, script, input) = parse_frame(&val).unwrap();
+        // Roundtrip valid frames.
+        let run_f = frame(FRAME_RUN, b"code", b"in");
+        let (mode, script, input) = parse_frame(&run_f).unwrap();
+        assert_eq!((mode, script, input), (FRAME_RUN, b"code".as_slice(), b"in".as_slice()));
+
+        let val_f = frame(FRAME_VALIDATE, b"code", b"");
+        let (mode, script, input) = parse_frame(&val_f).unwrap();
         assert_eq!(mode, FRAME_VALIDATE);
         assert_eq!(script, b"code");
         assert!(input.is_empty());
 
-        let empty = frame(FRAME_RUN, b"", b"");
-        let (_, script, input) = parse_frame(&empty).unwrap();
+        let empty_f = frame(FRAME_RUN, b"", b"");
+        let (_, script, input) = parse_frame(&empty_f).unwrap();
         assert!(script.is_empty() && input.is_empty());
-    }
 
-    /// #1088: a payload the host would never build is a host fault, so the runner answers
-    /// `internal` (the detail keeps saying which part failed), never a runner-private code.
-    #[test]
-    fn a_malformed_frame_answers_internal() {
-        use super::{Component, Guest};
+        // `parse_frame` fails closed on bad input.
         let mut oob = vec![0x52, 0x41, FRAME_RUN];
         oob.extend_from_slice(&100u32.to_le_bytes());
         oob.extend_from_slice(b"short");
-        let cases: [(&str, Vec<u8>); 4] = [
+        for (label, raw) in [
+            ("empty", b"".as_slice()),
+            ("6 bytes", b"RA\x01\x00\x00\x00".as_slice()),
+            ("wrong magic", b"XX\x01\x00\x00\x00\x00".as_slice()),
+            ("length oob", oob.as_slice()),
+        ] {
+            assert!(parse_frame(raw).is_err(), "parse_frame must fail on {label}");
+        }
+
+        // #1088: malformed frames answer `internal`, never a runner-private code.
+        let bad_frames: [(&str, Vec<u8>); 4] = [
             ("empty", Vec::new()),
             ("wrong magic", b"XX\x01\x00\x00\x00\x00".to_vec()),
             ("length out of bounds", oob),
             ("unknown mode", frame(0x7f, b"code", b"")),
         ];
-        for (label, payload) in cases {
+        for (label, payload) in bad_frames {
             let e = <Component as Guest>::invoke(payload).expect_err(label);
             assert_eq!(e.code, "internal", "{label}");
             assert!(!e.message.is_empty(), "{label}: the message names the fault");
         }
-    }
 
-    /// A script that types the host-error tag for a runner-minted code is refused, so only the
-    /// runner itself can raise one (ADR-0147).
-    #[test]
-    fn a_hand_built_tag_for_a_runner_code_is_a_forgery() {
+        // Mode 0x04 is still unknown; mode 0x03 runs `invoke` like 0x01 when no `handle` exists.
+        let e = <Component as Guest>::invoke(frame(0x04, b"def invoke(i):\n    return 1\n", b"")).expect_err("0x04 is no mode");
+        assert_eq!(e.code, "internal");
+        assert!(e.message.contains("unknown script frame mode"), "{}", e.message);
+
+        let script = b"def invoke(i):\n    return 'A' + i\n";
+        let plain = <Component as Guest>::invoke(frame(0x01, script, b"x")).expect("mode 0x01 runs");
+        let http = <Component as Guest>::invoke(frame(0x03, script, b"x"))
+            .unwrap_or_else(|e| panic!("mode 0x03 must run invoke: {}: {}", e.code, e.message));
+        assert_eq!(http, plain, "0x03 answers what 0x01 answers");
+        assert!(String::from_utf8_lossy(&http).contains('A'), "control: the script ran");
+
+        // ADR-0147: hand-built host-error tag for a runner-minted code is refused as forgery.
+        // A script that types the host-error tag for a runner-minted code is refused, so only the
+        // runner itself can raise one (ADR-0147).
         for code in ["cpu-budget", "invalid-verb-response"] {
             let script = format!("def invoke(i):\n    raise RuntimeError('\\x01restact-host-error\\x01{code}\\x01x')\n");
             let e = run(script.as_bytes(), b"").expect_err("a forged tag is an error");
@@ -1340,54 +1361,22 @@ mod tests {
         }
     }
 
-    /// A frame in HTTP mode (0x03) runs `invoke(input)` like a plain run. The runner reads no
-    /// `handle`, so the mode is accepted and behaves as a run.
+    /// restact#198, #382, #558, #752: external names, verb-visible builtins/globals, dispatch
+    /// method names, receiver guards, and editor stub documentation are pinned together.
     #[test]
-    fn an_http_mode_frame_runs_invoke_like_a_plain_run() {
-        use super::{Component, Guest};
-        let script = b"def invoke(i):\n    return 'A' + i\n";
-        let plain = <Component as Guest>::invoke(frame(0x01, script, b"x")).expect("mode 0x01 runs");
-        let http = <Component as Guest>::invoke(frame(0x03, script, b"x"))
-            .unwrap_or_else(|e| panic!("mode 0x03 must run invoke: {}: {}", e.code, e.message));
-        assert_eq!(http, plain, "0x03 answers what 0x01 answers");
-        assert!(String::from_utf8_lossy(&http).contains('A'), "control: the script ran");
-    }
-
-    /// Only 0x01, 0x02 and 0x03 are modes; the next byte stays refused.
-    #[test]
-    fn mode_0x04_is_still_an_unknown_script_frame_mode() {
-        use super::{Component, Guest};
-        let e = <Component as Guest>::invoke(frame(0x04, b"def invoke(i):\n    return 1\n", b"")).expect_err("0x04 is no mode");
-        assert_eq!(e.code, "internal");
-        assert!(e.message.contains("unknown script frame mode"), "{}", e.message);
-    }
-
-    #[test]
-    fn parse_frame_fails_closed_on_bad_input() {
-        assert!(parse_frame(b"").is_err());
-        assert!(parse_frame(b"RA\x01\x00\x00\x00").is_err()); // 6 bytes
-        assert!(parse_frame(b"XX\x01\x00\x00\x00\x00").is_err()); // wrong magic
-        let mut oob = vec![0x52, 0x41, FRAME_RUN];
-        oob.extend_from_slice(&100u32.to_le_bytes());
-        oob.extend_from_slice(b"short");
-        assert!(parse_frame(&oob).is_err());
-    }
-
-    /// restact#198: the names a Python verb can resolve are exactly the externals plus the
-    /// `obj`/`caller` dataclasses (see `run`'s NameLookup arm). Adding one is a TCB change.
-    #[test]
-    fn external_names_are_pinned() {
+    fn verb_surface_dispatch_guards_and_stubs_are_pinned() {
+        // restact#198: the names a Python verb can resolve are exactly the externals plus the
+        // `obj`/`caller` dataclasses (see `run`'s NameLookup arm). Adding one is a TCB change.
         assert_eq!(EXTERNALS, &["log", "compose", "publish"]);
-    }
+        // restact#558: `llm` resolves as a global, like `obj` and `caller`.
+        assert_eq!(run(b"def invoke(i):\n    x = llm\n    return 'ok'\n", b"").unwrap(), b"ok");
 
-    /// restact#382: the names a Python verb can resolve, as a whole. `EXTERNALS` above is checked
-    /// against itself; this probes the real set from the outside. monty's builtins module is
-    /// private, so each CPython builtin name (and a few likely extras) is run through the runner
-    /// and the ones that resolve without a `NameError` are pinned exactly. A monty bump that adds
-    /// or drops a name fails here, and the reviewer then decides whether the new name is safe
-    /// (an I/O or reflection builtin would widen what an untrusted verb can reach).
-    #[test]
-    fn verb_visible_names_are_exactly_the_pinned_set() {
+        // restact#382: the names a Python verb can resolve, as a whole. `EXTERNALS` above is checked
+        // against itself; this probes the real set from the outside. monty's builtins module is
+        // private, so each CPython builtin name (and a few likely extras) is run through the runner
+        // and the ones that resolve without a `NameError` are pinned exactly. A monty bump that adds
+        // or drops a name fails here, and the reviewer then decides whether the new name is safe
+        // (an I/O or reflection builtin would widen what an untrusted verb can reach).
         const PROBED: &[&str] = &[
             "ArithmeticError", "AssertionError", "AttributeError", "BaseException", "BaseExceptionGroup",
             "BlockingIOError", "BrokenPipeError", "BufferError", "BytesWarning", "ChildProcessError",
@@ -1444,32 +1433,14 @@ mod tests {
             assert!(PINNED_NAMES.contains(n), "{n} must be pinned");
         }
         assert!(PINNED_NAMES.contains(&"llm"), "the py-runner binds the llm global");
-    }
 
-    /// monty 1.1.0 builtins and exception types that resolve for a verb, plus the runner's
-    /// `log`/`compose`/`publish` and the `obj`/`caller`/`llm` host dataclasses.
-    const PINNED_NAMES: &[&str] = &[
-        "ArithmeticError", "AssertionError", "AttributeError", "BaseException", "Ellipsis", "Exception",
-        "False", "FileExistsError", "FileNotFoundError", "ImportError", "IndexError", "IsADirectoryError",
-        "KeyError", "KeyboardInterrupt", "LookupError", "MemoryError", "ModuleNotFoundError", "NameError",
-        "None", "NotADirectoryError", "NotImplemented", "NotImplementedError", "OSError", "OverflowError",
-        "PermissionError", "RecursionError", "RuntimeError", "StopIteration", "SyntaxError", "SystemExit",
-        "TimeoutError", "True", "TypeError", "UnboundLocalError", "UnicodeDecodeError",
-        "UnicodeEncodeError", "ValueError", "ZeroDivisionError", "__debug__", "__doc__", "__file__", "__name__",
-        "__package__", "__spec__", "abs", "all", "any", "bin", "bool", "bytes", "chr", "complex", "dict",
-        "divmod", "enumerate", "eval", "exec", "filter", "float", "format", "frozenset", "getattr",
-        "hasattr", "hash", "hex", "id", "int", "isinstance", "iter", "len", "list", "locals", "map", "max",
-        "min", "next", "object", "oct", "open", "ord", "pow", "print", "property", "range", "repr",
-        "reversed", "round", "set", "setattr", "slice", "sorted", "str", "sum", "tuple", "type", "zip",
-        "obj", "caller", "llm", "log", "compose", "publish", "request", "response",
-    ];
-
-    /// restact#382: the methods `obj` and `caller` expose. `dispatch` is the one place a method
-    /// call reaches a host import; the pin reads its method arms from the source, so adding a
-    /// method means editing this list in the same change. `obj`, `caller` and `llm` share `dispatch`; the pin is their union, and
-    /// `dispatch_arm_receivers_are_pinned` pins which receiver each method answers to.
-    #[test]
-    fn dataclass_method_names_are_exactly_the_pinned_set() {
+        // Pin dispatch method names and receiver guards.
+        // restact#382: the methods `obj` and `caller` expose. `dispatch` is the one place a method
+        // call reaches a host import; the pin reads its method arms from the source, so adding a
+        // method means editing this list in the same change. `obj`, `caller` and `llm` share `dispatch`; the pin is their union, and
+        // `dispatch_arm_receivers_are_pinned` pins which receiver each method answers to.
+        // restact#752: each method arm names the one receiver it answers to. Widening a guard (or
+        // dropping it) would let a method run on another host object, so the pairs are pinned.
         const SRC: &str = include_str!("lib.rs");
         let body = SRC.split("fn dispatch(").nth(1).expect("dispatch");
         let body = body.split("\n}\n").next().expect("dispatch body");
@@ -1489,25 +1460,17 @@ mod tests {
             })
             .collect();
         names.sort();
-        let mut expected: Vec<String> = ["actor", "claim", "complete", "get", "get_at", "get_bytes", "get_bytes_at", "groups", "header", "invoker", "is_anonymous", "method", "path", "query", "remove", "remove_at", "roles", "scopes", "set", "set_at", "set_at_if", "set_content_type", "set_header", "set_status", "set_subject", "set_subject_at", "shape", "shape_at", "subject", "subject_kind"]
+        let mut expected_names: Vec<String> = ["actor", "claim", "complete", "get", "get_at", "get_bytes", "get_bytes_at", "groups", "header", "invoker", "is_anonymous", "method", "path", "query", "remove", "remove_at", "roles", "scopes", "set", "set_at", "set_at_if", "set_content_type", "set_header", "set_status", "set_subject", "set_subject_at", "shape", "shape_at", "subject", "subject_kind"]
             .iter()
             .chain(EXTERNALS.iter())
             .map(|s| s.to_string())
             .collect();
-        expected.sort();
+        expected_names.sort();
         assert_eq!(
-            names, expected,
+            names, expected_names,
             "the dispatch arm set changed: review the new name's authority, then update this pin"
         );
-    }
 
-    /// restact#752: each method arm names the one receiver it answers to. Widening a guard (or
-    /// dropping it) would let a method run on another host object, so the pairs are pinned.
-    #[test]
-    fn dispatch_arm_receivers_are_pinned() {
-        const SRC: &str = include_str!("lib.rs");
-        let body = SRC.split("fn dispatch(").nth(1).expect("dispatch");
-        let body = body.split("\n}\n").next().expect("dispatch body");
         let mut pairs: Vec<(String, String)> = body
             .lines()
             .map(str::trim_start)
@@ -1519,7 +1482,7 @@ mod tests {
             })
             .collect();
         pairs.sort();
-        let mut expected: Vec<(String, String)> = [
+        let mut expected_pairs: Vec<(String, String)> = [
             ("actor", "on(CALLER_INSTANCE)"),
             ("claim", "on(CALLER_INSTANCE)"),
             ("complete", "on(LLM_INSTANCE)"),
@@ -1557,24 +1520,51 @@ mod tests {
         .iter()
         .map(|(a, b)| (a.to_string(), b.to_string()))
         .collect();
-        expected.sort();
-        assert_eq!(pairs, expected, "a dispatch arm's receiver guard changed: review it, then update this pin");
+        expected_pairs.sort();
+        assert_eq!(pairs, expected_pairs, "a dispatch arm's receiver guard changed: review it, then update this pin");
+
+        // Editor stubs document `handle`, its three keys and the globals.
+        const PYI: &str = include_str!("../../../sdk/python/restact.pyi");
+        const BUILTINS: &str = include_str!("../../../sdk/python/__builtins__.pyi");
+        for needle in ["def handle", "status", "headers", "body", "set_status", "set_header", "set_content_type", "def method", "def header"] {
+            assert!(PYI.contains(needle), "restact.pyi lacks {needle}");
+        }
+        for g in ["request", "response"] {
+            assert!(BUILTINS.contains(g), "__builtins__.pyi lacks the global {g}");
+        }
     }
 
+    /// monty 1.1.0 builtins and exception types that resolve for a verb, plus the runner's
+    /// `log`/`compose`/`publish` and the `obj`/`caller`/`llm` host dataclasses.
+    const PINNED_NAMES: &[&str] = &[
+        "ArithmeticError", "AssertionError", "AttributeError", "BaseException", "Ellipsis", "Exception",
+        "False", "FileExistsError", "FileNotFoundError", "ImportError", "IndexError", "IsADirectoryError",
+        "KeyError", "KeyboardInterrupt", "LookupError", "MemoryError", "ModuleNotFoundError", "NameError",
+        "None", "NotADirectoryError", "NotImplemented", "NotImplementedError", "OSError", "OverflowError",
+        "PermissionError", "RecursionError", "RuntimeError", "StopIteration", "SyntaxError", "SystemExit",
+        "TimeoutError", "True", "TypeError", "UnboundLocalError", "UnicodeDecodeError",
+        "UnicodeEncodeError", "ValueError", "ZeroDivisionError", "__debug__", "__doc__", "__file__", "__name__",
+        "__package__", "__spec__", "abs", "all", "any", "bin", "bool", "bytes", "chr", "complex", "dict",
+        "divmod", "enumerate", "eval", "exec", "filter", "float", "format", "frozenset", "getattr",
+        "hasattr", "hash", "hex", "id", "int", "isinstance", "iter", "len", "list", "locals", "map", "max",
+        "min", "next", "object", "oct", "open", "ord", "pow", "print", "property", "range", "repr",
+        "reversed", "round", "set", "setattr", "slice", "sorted", "str", "sum", "tuple", "type", "zip",
+        "obj", "caller", "llm", "log", "compose", "publish", "request", "response",
+    ];
+
     /// The trusted runner validates `obj.query` / `obj.set_at_if` arguments itself, and a
-    /// malformed call is a catchable `invalid-input` raised BEFORE any host import. Under
-    /// `cfg(test)` the imports are a recording double, so "before any import" is an assertion
-    /// that its call log is empty, and the valid rows assert the exact call that reached it.
+    /// malformed call is a catchable `invalid-input` raised BEFORE any host import. Also pins
+    /// `check_pv` node budgeting.
     #[test]
-    fn check_pv_charges_one_budget_unit_per_node() {
+    fn check_pv_and_malformed_object_calls() {
+        // malformed call is a catchable `invalid-input` raised BEFORE any host import. Under
+        // `cfg(test)` the imports are a recording double, so "before any import" is an assertion
+        // that its call log is empty, and the valid rows assert the exact call that reached it.
         let v = MontyObject::list((0..4).map(MontyObject::int));
         assert!(check_pv(v.as_ref(), 0, &mut 5).is_ok());
         let err = check_pv(v.as_ref(), 0, &mut 4).unwrap_err();
         assert_eq!(err, "value is too large");
-    }
 
-    #[test]
-    fn malformed_object_calls_raise_invalid_input_before_any_import() {
         let cases: &[(&str, &str)] = &[
             ("limit_neg", "obj.query(limit=-1)"),
             ("limit_huge", "obj.query(limit=2**40)"),
@@ -1803,27 +1793,28 @@ mod tests {
         }
     }
 
-    /// The double's canned values reach the script, so a valid call's result is checked too.
+    /// Host double canned values/errors and typed `json` property-value parsing/round-trip (#859).
     #[test]
-    fn the_host_double_returns_its_canned_values_and_errors() {
-        use super::test_host::{set_error, set_text};
+    fn host_double_and_json_property_values() {
+        use super::test_host::{set_error, set_json, set_text};
+        // restact#859: `query_page_to_monty` converts both row property-values and the row's
+        // order-value (both `property-value` in wit/object.wit); an unparsable `json` in either is
+        // `invalid-input`, not a `str`. The cursor's order_value is a plain string, so it is exempt.
+        use super::{object, query_page_to_monty};
+
+        // Canned values from host double.
+        // The double's canned values reach the script, so a valid call's result is checked too.
         set_text(Some("hello"));
         let out = run(b"def invoke(i):\n    return obj.get('k') + caller.claim('c')\n", b"").unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "hellohello");
         assert_eq!(take_calls(), vec![call("object::get", &["k"]), call("identity::claim", &["c"])]);
-        set_error("forbidden", "no");
-        let e = run(b"def invoke(i):\n    obj.set('k', 'v')\n", b"").unwrap_err();
-        assert_eq!(e.code, "forbidden", "{e:?}");
-        assert_eq!(take_calls(), vec![call("object::set", &["k", "v"])]);
-    }
+        set_text(None);
 
-    /// restact#859: a `json` property-value the runner cannot parse is `invalid-input` (the JS
-    /// runner also raises, but untagged, so it surfaces as `script-error`), never a plain `str`
-    /// (which a read-modify-write would store back as a string). The host never emits one today,
-    /// so the double supplies it verbatim.
-    #[test]
-    fn an_unparsable_json_property_value_raises_invalid_input() {
-        use super::test_host::set_json;
+        // #859: unparsable `json` property-value raises invalid-input (uncaught and caught).
+        // restact#859: a `json` property-value the runner cannot parse is `invalid-input` (the JS
+        // runner also raises, but untagged, so it surfaces as `script-error`), never a plain `str`
+        // (which a read-modify-write would store back as a string). The host never emits one today,
+        // so the double supplies it verbatim.
         for (label, bad) in [("truncated", "{\"a\":"), ("garbage", "not json"), ("empty", "")] {
             for read in ["obj.get('k')", "obj.get_at('p', 'k')"] {
                 set_json(Some(bad));
@@ -1840,14 +1831,10 @@ mod tests {
                 assert!(out.starts_with("caught:") && out.contains("invalid-input"), "{label} {read}: {out}");
             }
         }
-        set_json(None);
-    }
 
-    /// restact#859: reading an unparsable `json` value and writing it back must fail before any
-    /// `set`, so the JSON text is never stored back as a string.
-    #[test]
-    fn a_read_modify_write_of_an_unparsable_json_value_never_writes() {
-        use super::test_host::set_json;
+        // #859: read-modify-write of unparsable json never reaches `object::set`.
+        // restact#859: reading an unparsable `json` value and writing it back must fail before any
+        // `set`, so the JSON text is never stored back as a string.
         set_json(Some("{\"a\":"));
         take_calls();
         let e = run(b"def invoke(i):\n    obj.set('k', obj.get('k'))\n", b"").expect_err("wrote back instead of failing");
@@ -1855,14 +1842,8 @@ mod tests {
         let calls = take_calls();
         assert!(calls.iter().all(|c| c.func != "object::set"), "an object::set was reached: {calls:?}");
         set_json(None);
-    }
 
-    /// restact#859: `query_page_to_monty` converts both row property-values and the row's
-    /// order-value (both `property-value` in wit/object.wit); an unparsable `json` in either is
-    /// `invalid-input`, not a `str`. The cursor's order_value is a plain string, so it is exempt.
-    #[test]
-    fn a_query_page_with_an_unparsable_json_value_raises_invalid_input() {
-        use super::{object, query_page_to_monty};
+        // #859: query_page_to_monty rejects unparsable json in row properties and order-value.
         let page = |props: &str, order: &str| object::QueryPage {
             objects: vec![crate::bindings::rest_act::plugin::object::QueryObject {
                 path: "p/1".into(),
@@ -1879,13 +1860,10 @@ mod tests {
         }
         // Control: valid json in both converts.
         assert!(query_page_to_monty(page("{\"a\":1}", "2")).is_ok());
-    }
 
-    /// Control: a valid `json` value is parsed as before (int stays int, object is a dict) and a
-    /// `text` value stays a `str`.
-    #[test]
-    fn a_valid_json_property_value_still_round_trips() {
-        use super::test_host::{set_json, set_text};
+        // Valid json and text round-trip.
+        // Control: a valid `json` value is parsed as before (int stays int, object is a dict) and a
+        // `text` value stays a `str`.
         set_json(Some("{\"b\":true,\"l\":[1,2],\"n\":5}"));
         take_calls();
         let out = run(b"def invoke(i):\n    v = obj.get('k')\n    return [type(v['n']) is int, v['b'] is True, len(v['l'])]\n", b"").unwrap();
@@ -1899,6 +1877,13 @@ mod tests {
         let out = run(b"def invoke(i):\n    return obj.get('k')\n", b"").unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "plain");
         set_text(None);
+
+        // Canned error propagation (kept last since `set_error` is sticky on this thread).
+        take_calls();
+        set_error("forbidden", "no");
+        let e = run(b"def invoke(i):\n    obj.set('k', 'v')\n", b"").unwrap_err();
+        assert_eq!(e.code, "forbidden", "{e:?}");
+        assert_eq!(take_calls(), vec![call("object::set", &["k", "v"])]);
     }
 
     /// restact#752: a method call runs an import only on its own receiver. `get` on `caller`,
@@ -1941,6 +1926,21 @@ mod tests {
             ("caller_dot_obj", "caller.obj"),
             ("obj_dot_caller", "obj.caller"),
             ("caller_dot_compose", "caller.compose('v')"),
+            // Each method answers only on its own receiver. Negative: another host object cannot be made
+            // to call the setters, and `request`/`response` expose nothing else.
+            ("obj_set_status", "obj.set_status(201)"),
+            ("caller_set_header", "caller.set_header('a', 'b')"),
+            ("llm_set_content_type", "llm.set_content_type('a')"),
+            ("request_set_status", "request.set_status(201)"),
+            ("response_method", "response.method()"),
+            ("response_header", "response.header('a')"),
+            ("request_set_header", "request.set_header('a', 'b')"),
+            ("request_get", "request.get('a')"),
+            ("response_set", "response.set('a', 'b')"),
+            ("obj_method", "obj.method()"),
+            ("caller_header", "caller.header('a')"),
+            ("request_dot_response", "request.response"),
+            ("response_dot_request", "response.request"),
         ];
         for (label, call) in cases {
             take_calls();
@@ -1955,6 +1955,11 @@ mod tests {
             assert!(e.message.contains("AttributeError"), "{label}: {e:?}");
             assert_eq!(take_calls(), vec![], "{label}: an import was reached");
         }
+        // `scan` is the host-call name behind `os.scandir`, not a Python Path method.
+        let e = run_body("from pathlib import Path\nreturn Path('/').scan()").expect_err("no such method");
+        assert_eq!(e.code, "script-error", "{e:?}");
+        assert!(e.message.contains("AttributeError"), "{e:?}");
+
         // The same methods on their own receiver do reach the import.
         let valid: &[(&str, &str, Call)] = &[
             ("obj_get", "obj.get('a')", call("object::get", &["a"])),
@@ -1970,9 +1975,12 @@ mod tests {
         }
     }
 
-    /// restact#198: ambient-authority builtins and imports are refused (never reach the host).
+    /// restact#198: ambient-authority builtins, exec clock/random, OS/fs calls (including monty 1.4
+    /// additions) are refused as uncatchable aborts; unknown module imports raise a catchable
+    /// `ModuleNotFoundError`.
     #[test]
-    fn ambient_authority_names_and_imports_are_refused() {
+    fn sandbox_os_and_import_refusals() {
+        // restact#198: ambient-authority builtins and imports are refused (never reach the host).
         for body in [
             "return open('/etc/passwd').read()",
             "return __import__('os')",
@@ -2002,84 +2010,10 @@ mod tests {
         assert!(e.message.contains("NameError"), "{e:?}");
         // Positive control: the same entry shape works when the script is benign.
         assert_eq!(run(b"def invoke(i):\n    return 'ok'\n", b"").unwrap(), b"ok");
-    }
 
-    /// The memory limit reads monty-alloc's live-byte count (the `#[global_allocator]`
-    /// above). The one-shot case is also caught by monty's own pre-allocation size check,
-    /// so it passes without the allocator; the gradual case below only trips when the
-    /// allocator feeds the live-byte count.
-    #[test]
-    fn memory_limit_is_enforced() {
-        let e = run(b"def invoke(i):\n    x = [0] * 50000000\n    return str(len(x))\n", b"")
-            .expect_err("a 50M-element list is over the 24 MiB heap cap");
-        assert_eq!(e.code, "script-error", "{e:?}");
-        assert!(e.message.contains("MemoryError"), "{e:?}");
-
-        let e = run(
-            b"def invoke(i):\n    xs = []\n    for n in range(40000):\n        xs.append('x' * 1024 + str(n))\n    return str(len(xs))\n",
-            b"",
-        )
-        .expect_err("40,000 1 KB strings are over the 24 MiB heap cap");
-        assert_eq!(e.code, "script-error", "{e:?}");
-        assert!(e.message.contains("MemoryError"), "{e:?}");
-    }
-
-    /// The natural-form JSON rendering of a returned value: every shape the former
-    /// `JsonMontyObject` mapping produced.
-    #[test]
-    fn return_values_render_as_natural_json() {
-        let j = |pre: &str, body: &str| {
-            let script = format!("{pre}\ndef invoke(i):\n    return {body}\n");
-            String::from_utf8(run(script.as_bytes(), b"").unwrap()).unwrap()
-        };
-        let p = |body: &str| j("", body);
-        let dt = "import datetime";
-        assert_eq!(p("{'b': [1, 2.5, True, None], 'a': 'x'}"), r#"{"b":[1,2.5,true,null],"a":"x"}"#);
-        assert_eq!(p("(1, 2)"), r#"{"$tuple":[1,2]}"#);
-        assert_eq!(p("{1: 'a'}"), r#"{"$dict":[[1,"a"]]}"#);
-        assert_eq!(p("{1, 2}"), r#"{"$set":[1,2]}"#);
-        assert_eq!(p("frozenset([1])"), r#"{"$frozenset":[1]}"#);
-        assert_eq!(p("float('nan')"), r#"{"$float":"nan"}"#);
-        assert_eq!(p("float('-inf')"), r#"{"$float":"-inf"}"#);
-        assert_eq!(p("b'hi'"), "hi");
-        assert_eq!(p("[b'hi']"), r#"[{"$bytes":[104,105]}]"#);
-        assert_eq!(p("2 ** 70"), "1180591620717411303424");
-        assert_eq!(p("...") , r#"{"$ellipsis":"..."}"#);
-        assert_eq!(j(dt, "datetime.date(2024, 1, 2)"), r#"{"year":2024,"month":1,"day":2}"#);
-        assert_eq!(
-            j(dt, "{'d': datetime.date(2024, 1, 2)}"),
-            r#"{"d":{"year":2024,"month":1,"day":2}}"#
-        );
-        assert_eq!(
-            j(dt, "datetime.datetime(2024, 1, 2, 3, 4, 5, 6)"),
-            r#"{"year":2024,"month":1,"day":2,"hour":3,"minute":4,"second":5,"microsecond":6,"offset_seconds":null,"timezone_name":null}"#
-        );
-        assert_eq!(
-            j(dt, "datetime.timedelta(days=1, seconds=2, microseconds=3)"),
-            r#"{"days":1,"seconds":2,"microseconds":3}"#
-        );
-        assert_eq!(
-            j(dt, "datetime.timezone(datetime.timedelta(hours=1))"),
-            r#"{"offset_seconds":3600,"name":null}"#
-        );
-        assert_eq!(p("ValueError('bad')"), r#"{"$exception":{"type":"ValueError","arg":"bad"}}"#);
-        assert_eq!(p("int"), r#"{"$type":"int"}"#);
-        assert_eq!(p("len"), r#"{"$builtin":"len"}"#);
-        assert_eq!(p("log"), r#"{"$function":"log"}"#);
-        assert_eq!(
-            j("from collections import namedtuple\nPt = namedtuple('Pt', ['x', 'y'])", "Pt(1, 2)"),
-            r#"{"$namedtuple":{"x":1,"y":2},"name":"Pt"}"#
-        );
-        assert_eq!(j("a = []\na.append(a)", "a"), r#"[{"$cycle":"[...]"}]"#);
-        // `$repr` is the plain repr text, not a wrapped one (docs/guides/python.md).
-        let out = run(b"async def invoke(i):\n    return 1\n", b"").unwrap();
-        assert_eq!(String::from_utf8(out).unwrap(), r#"{"$repr":"<coroutine object invoke>"}"#);
-    }
-
-    /// A clock, sleep or unseeded random read inside `exec` with a dict namespace is refused
-    /// by the OS policy (a real refusal, not a NameError), while an explicit seed works.
-    #[test]
-    fn exec_clock_and_unseeded_random_are_refused() {
+        // Clock, sleep and unseeded random inside `exec` with a dict namespace are refused; seeded works.
+        // A clock, sleep or unseeded random read inside `exec` with a dict namespace is refused
+        // by the OS policy (a real refusal, not a NameError), while an explicit seed works.
         for snippet in [
             "import time\\nr = str(time.time())",
             "import time\\ntime.sleep(0)",
@@ -2093,20 +2027,211 @@ mod tests {
         }
         let seeded = b"def invoke(i):\n    d = {}\n    exec('import random\\nrandom.seed(1)\\nr = str(random.random())', d)\n    return d['r']\n";
         assert_eq!(run(seeded, b"").unwrap(), b"0.13436424411240122");
+
+        // Filesystem, env, entropy and monty 1.4 OS calls are refused as uncatchable aborts.
+        // The OS-shaped operations monty 1.4 adds (scandir/walk/glob, the os.path stat family,
+        // expanduser/expandvars, open's newline, tomllib.load) are refused the same way.
+        assert_refused_as_uncatchable_abort(&[
+            "return open('/etc/passwd').read()",
+            "from pathlib import Path\nreturn Path('/etc/passwd').read_text()",
+            "import os\nreturn str(os.listdir('/'))",
+            "from pathlib import Path\nreturn str(list(Path('/').iterdir()))",
+            "import os\nreturn str(os.getenv('HOME'))",
+            "import os\nreturn str(os.environ)",
+            "import os\nreturn str(os.urandom(8))",
+            "import json\nreturn str(json.load(open('/x')))",
+            "return open('/etc/passwd', newline='').read()",
+            "import os\nreturn str(os.scandir('/'))",
+            "import os\nreturn str(list(os.walk('/')))",
+            "from pathlib import Path\nreturn str(list(Path('/').glob('*')))",
+            "from pathlib import Path\nreturn str(list(Path('/').rglob('*')))",
+            "from pathlib import Path\nreturn str(list(Path('/').walk()))",
+            "import os\nreturn str(os.path.exists('/etc/passwd'))",
+            "import os\nreturn str(os.path.isfile('/etc/passwd'))",
+            "import os\nreturn str(os.path.isdir('/etc/passwd'))",
+            "import os\nreturn str(os.path.islink('/etc/passwd'))",
+            "import os\nreturn str(os.path.getsize('/etc/passwd'))",
+            "import os\nreturn os.path.realpath('/etc/../etc')",
+            "import os\nreturn os.path.expanduser('~')",
+            "import os\nreturn os.path.expandvars('$HOME')",
+            "import tomllib\nreturn str(tomllib.load(open('/x', 'rb')))",
+        ]);
+
+        // Unknown module imports raise a catchable `ModuleNotFoundError`; built-in modules still import.
+        // An unknown module is a catchable `ModuleNotFoundError` (the only OS call the runner
+        // answers), so the optional-import idiom works. Importing never yields a module.
+        for module in ["socket", "importlib", "subprocess"] {
+            let e = run_body(&format!("import {module}\nreturn 'x'")).expect_err(module);
+            assert_eq!(e.code, "script-error", "{module}: {e:?}");
+            assert!(
+                e.message.contains(&format!("ModuleNotFoundError: No module named '{module}'")),
+                "{module}: {e:?}"
+            );
+            let caught = format!("try:\n    import {module}\nexcept ImportError:\n    return 'caught'\nreturn 'imported'");
+            assert_eq!(run_body(&caught).unwrap(), b"caught", "{module}");
+        }
+        let e = run_body("exec('import socket')\nreturn 'x'").expect_err("exec import");
+        assert!(e.message.contains("ModuleNotFoundError: No module named 'socket'"), "{e:?}");
+        assert_eq!(
+            run_body("try:\n    exec('import socket')\nexcept ImportError:\n    return 'caught'\nreturn 'imported'")
+                .unwrap(),
+            b"caught"
+        );
+        let e = run_body("from numpy import x\nreturn 'x'").expect_err("from-import");
+        assert!(e.message.contains("ModuleNotFoundError: No module named 'numpy'"), "{e:?}");
+        assert_eq!(
+            run_body("try:\n    from numpy import x\nexcept ImportError:\n    return 'caught'\nreturn 'imported'")
+                .unwrap(),
+            b"caught"
+        );
+        // The built-in modules still import (positive control).
+        assert_eq!(run_body("import json\nreturn json.dumps([1])").unwrap(), b"[1]");
     }
 
-    /// restact#558: `llm` resolves as a global, like `obj` and `caller`.
+    /// Memory limits (list one-shot, gradual string growth, `json.dumps` past heap cap, and
+    /// `decimal` precision bound) raise catchable `MemoryError`s.
     #[test]
-    fn llm_global_resolves() {
-        assert_eq!(run(b"def invoke(i):\n    x = llm\n    return 'ok'\n", b"").unwrap(), b"ok");
+    fn memory_and_resource_limits_are_enforced() {
+        // The memory limit reads monty-alloc's live-byte count (the `#[global_allocator]`
+        // above). The one-shot case is also caught by monty's own pre-allocation size check,
+        // so it passes without the allocator; the gradual case below only trips when the
+        // allocator feeds the live-byte count.
+        let e = run(b"def invoke(i):\n    x = [0] * 50000000\n    return str(len(x))\n", b"")
+            .expect_err("a 50M-element list is over the 24 MiB heap cap");
+        assert_eq!(e.code, "script-error", "{e:?}");
+        assert!(e.message.contains("MemoryError"), "{e:?}");
+
+        let e = run(
+            b"def invoke(i):\n    xs = []\n    for n in range(40000):\n        xs.append('x' * 1024 + str(n))\n    return str(len(xs))\n",
+            b"",
+        )
+        .expect_err("40,000 1 KB strings are over the 24 MiB heap cap");
+        assert_eq!(e.code, "script-error", "{e:?}");
+        assert!(e.message.contains("MemoryError"), "{e:?}");
+
+        // A ~60 MB `json.dumps` structure exceeds the 24 MiB heap cap: it must raise `MemoryError` (as
+        // `[0] * 10**9` does) instead of building the string.
+        // json.dumps past heap cap (#454).
+        // Root cause (fixed in monty 1.4): 1.1.0 json.dumps never checks the allocation tracker, and the string is freed before the next checkpoint.
+        let small = run(
+            b"import json\ndef invoke(i):\n    return len(json.dumps([[0] * 10] * 10))\n",
+            b"",
+        )
+        .expect("control: a small json.dumps must work");
+        assert_eq!(String::from_utf8(small).unwrap(), "320");
+        let msg = catchable_error(
+            "import json\ndef invoke(i):\n    return len(json.dumps([[0] * 1000] * 20000))\n",
+        );
+        assert!(msg.contains("MemoryError"), "wanted a MemoryError, got: {msg}");
+
+        // decimal arithmetic, $repr rendering, and memory bound.
+        // decimal (monty 1.4): arithmetic works, a returned Decimal renders as `$repr`, and a
+        // precision past the heap cap raises `MemoryError` rather than allocating.
+        let out = run_body("import decimal\nreturn decimal.Decimal(1) / decimal.Decimal(3)").unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.starts_with(r#"{"$repr":"Decimal('0.3333"#), "{out}");
+        let e = run_body("import decimal\ndecimal.getcontext().prec = 10**9\nreturn str(decimal.Decimal(2).sqrt())")
+            .expect_err("a 10**9-digit sqrt is over the heap cap");
+        assert_eq!(e.code, "script-error", "{e:?}");
+        assert!(e.message.contains("MemoryError"), "{e:?}");
     }
 
-    /// restact#558: `llm.complete`'s argument reader refuses a malformed request with the
-    /// `invalid-input` code and names the field, before any host call (the host
-    /// double records any call that gets through, so its log must stay empty). Same rules
-    /// as the JavaScript binding's `read_completion_request`.
+    /// Natural-form JSON return rendering, pure Python stdlib surface, validate rules, and dataclasses.
     #[test]
-    fn llm_complete_refuses_a_malformed_request_before_any_host_call() {
+    fn return_rendering_validation_and_pure_python_surface() {
+        let j = |pre: &str, body: &str| {
+            let script = format!("{pre}\ndef invoke(i):\n    return {body}\n");
+            String::from_utf8(run(script.as_bytes(), b"").unwrap()).unwrap()
+        };
+        let p = |body: &str| j("", body);
+        let dt = "import datetime";
+        let cases: &[(&str, &str, &str)] = &[
+            ("", "{'b': [1, 2.5, True, None], 'a': 'x'}", r#"{"b":[1,2.5,true,null],"a":"x"}"#),
+            ("", "(1, 2)", r#"{"$tuple":[1,2]}"#),
+            ("", "{1: 'a'}", r#"{"$dict":[[1,"a"]]}"#),
+            ("", "{1, 2}", r#"{"$set":[1,2]}"#),
+            ("", "frozenset([1])", r#"{"$frozenset":[1]}"#),
+            ("", "float('nan')", r#"{"$float":"nan"}"#),
+            ("", "float('-inf')", r#"{"$float":"-inf"}"#),
+            ("", "b'hi'", "hi"),
+            ("", "[b'hi']", r#"[{"$bytes":[104,105]}]"#),
+            ("", "2 ** 70", "1180591620717411303424"),
+            ("", "...", r#"{"$ellipsis":"..."}"#),
+            (dt, "datetime.date(2024, 1, 2)", r#"{"year":2024,"month":1,"day":2}"#),
+            (dt, "{'d': datetime.date(2024, 1, 2)}", r#"{"d":{"year":2024,"month":1,"day":2}}"#),
+            (
+                dt,
+                "datetime.datetime(2024, 1, 2, 3, 4, 5, 6)",
+                // The natural-form JSON rendering of a returned value: every shape the former
+                // `JsonMontyObject` mapping produced.
+                r#"{"year":2024,"month":1,"day":2,"hour":3,"minute":4,"second":5,"microsecond":6,"offset_seconds":null,"timezone_name":null}"#,
+            ),
+            (
+                dt,
+                "datetime.timedelta(days=1, seconds=2, microseconds=3)",
+                r#"{"days":1,"seconds":2,"microseconds":3}"#,
+            ),
+            (
+                dt,
+                "datetime.timezone(datetime.timedelta(hours=1))",
+                r#"{"offset_seconds":3600,"name":null}"#,
+            ),
+            ("", "ValueError('bad')", r#"{"$exception":{"type":"ValueError","arg":"bad"}}"#),
+            ("", "int", r#"{"$type":"int"}"#),
+            ("", "len", r#"{"$builtin":"len"}"#),
+            ("", "log", r#"{"$function":"log"}"#),
+            ("from collections import namedtuple\nPt = namedtuple('Pt', ['x', 'y'])", "Pt(1, 2)", r#"{"$namedtuple":{"x":1,"y":2},"name":"Pt"}"#),
+            ("a = []\na.append(a)", "a", r#"[{"$cycle":"[...]"}]"#),
+        ];
+        for (pre, body, want) in cases {
+            let got = if pre.is_empty() { p(body) } else { j(pre, body) };
+            assert_eq!(got, *want, "{body}");
+        }
+        // `$repr` is the plain repr text, not a wrapped one (docs/guides/python.md).
+        let out = run(b"async def invoke(i):\n    return 1\n", b"").unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), r#"{"$repr":"<coroutine object invoke>"}"#);
+
+        // validate accepts class and match, refuses yield.
+        // `match` compiles (monty 1.4); generators (`yield`) are still refused at upload; classes compile.
+        assert!(validate(b"class A:\n    pass\ndef invoke(i):\n    return 1\n").is_ok());
+        assert!(validate(b"def invoke(i):\n    match 1:\n        case 1:\n            return 2\n").is_ok());
+        let y = validate(b"def invoke(i):\n    yield 1\n").expect_err("yield");
+        assert_eq!(y.code, "syntax-error");
+
+        // Pure stdlib surface (monty 1.4).
+        let out = |body: &str| String::from_utf8(run_body(body).unwrap()).unwrap();
+        assert_eq!(
+            out("import hashlib\nreturn hashlib.sha256(b'abc').hexdigest()"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        for absent in ["file_digest", "scrypt"] {
+            let e = run_body(&format!("import hashlib\nreturn str(hashlib.{absent})")).expect_err(absent);
+            assert!(e.message.contains("AttributeError"), "{absent}: {e:?}");
+        }
+        assert_eq!(out("import csv\nreturn str(list(csv.reader(['a,b', 'c,d'])))"), "[['a', 'b'], ['c', 'd']]");
+        assert_eq!(out("import bisect\nreturn str(bisect.bisect_left([1, 3, 5], 3))"), "1");
+        assert_eq!(out("import tomllib\nreturn str(tomllib.loads('a = 1')['a'])"), "1");
+        assert_eq!(out("match 2:\n    case 1:\n        return 'one'\n    case 2:\n        return 'two'"), "two");
+        assert_eq!(out("import os\nreturn os.path.join('a', 'b')"), "a/b");
+        assert_eq!(out("import os\nreturn os.getcwd()"), "/");
+
+        // Dataclass field default and default_factory.
+        // A script may define its own dataclass with `field(default=...)` and
+        // `field(default_factory=list)`; each instance gets its own factory-made list.
+        let d = b"from dataclasses import dataclass, field\n@dataclass\nclass P:\n    x: int = field(default=5)\ndef invoke(i):\n    return str(P().x)\n";
+        assert_eq!(run(d, b"").unwrap(), b"5");
+        let f = b"from dataclasses import dataclass, field\n@dataclass\nclass P:\n    x: list = field(default_factory=list)\ndef invoke(i):\n    p = P()\n    p.x.append(1)\n    return str(P().x) + str(p.x)\n";
+        assert_eq!(run(f, b"").unwrap(), b"[][1]");
+    }
+
+    /// restact#558: `llm.complete` argument validation (malformed fields, None optionals, non-dict/arity)
+    /// and valid dispatch forms.
+    #[test]
+    fn llm_complete_argument_validation_and_dispatch() {
+        // restact#558: `llm.complete`'s argument reader refuses a malformed request with the
+        // `invalid-input` code and names the field, before any host call (the host
+        // double records any call that gets through, so its log must stay empty). Same rules
+        // as the JavaScript binding's `read_completion_request`.
         let good = r#"[{"role": "user", "content": "hi"}]"#;
         let c = r#""connector": "ws/1/connectors/c""#;
         for (req, field) in [
@@ -2127,6 +2252,10 @@ mod tests {
             (format!(r#"{{{c}, "messages": {good}, "max_output_tokens": "x"}}"#), "max_output_tokens"),
             (format!(r#"{{{c}, "messages": {good}, "max_output_tokens": -1}}"#), "max_output_tokens"),
             (format!(r#"{{{c}, "messages": {good}, "temperature": "hot"}}"#), "temperature"),
+            // `None` counts as left out, so a request whose optional members are all `None` fails on the first
+            // genuinely missing member (the reader checks `connector`, then the optionals, then `messages`), not on a
+            // type complaint about a `None`.
+            (r#"{"connector": "ws/1/connectors/c", "system": None, "model": None, "max_output_tokens": None, "temperature": None}"#.to_string(), "messages"),
         ] {
             let script = format!("def invoke(i):\n    return llm.complete({req})\n");
             let e = run(script.as_bytes(), b"").expect_err(&format!("must be refused: {req}"));
@@ -2134,25 +2263,10 @@ mod tests {
             assert!(e.message.contains(field), "{req}: the detail must name `{field}`: {e:?}");
             assert_eq!(take_calls(), vec![], "{req}: reached the host");
         }
-    }
 
-    /// restact#558: `None` counts as left out, so a request whose optional members are all
-    /// `None` fails on the first genuinely missing member, not on a type complaint about a
-    /// `None` (the reader checks `connector`, then the optionals, then `messages`).
-    #[test]
-    fn llm_complete_treats_none_as_left_out() {
-        let script = "def invoke(i):\n    return llm.complete({\"connector\": \"ws/1/connectors/c\", \"system\": None, \"model\": None, \"max_output_tokens\": None, \"temperature\": None})\n";
-        let e = run(script.as_bytes(), b"").expect_err("messages is still required");
-        assert_eq!(e.code, "invalid-input", "{e:?}");
-        assert!(e.message.contains("messages"), "{e:?}");
-        assert_eq!(take_calls(), vec![], "reached the host");
-    }
-
-    /// restact#558: a call that is not one dict argument never reaches the host either, and an
-    /// extra positional, an unknown keyword or the argument given twice is refused too. The
-    /// keyword is the WIT name, `req`.
-    #[test]
-    fn llm_complete_refuses_a_non_dict_argument() {
+        // restact#558: a call that is not one dict argument never reaches the host either, and an
+        // extra positional, an unknown keyword or the argument given twice is refused too. The
+        // keyword is the WIT name, `req`.
         let ok = r#"{"connector": "ws/1/connectors/c", "messages": [{"role": "user", "content": "hi"}]}"#;
         for src in [
             "llm.complete()".to_string(),
@@ -2180,16 +2294,18 @@ mod tests {
         }
     }
 
+    /// ADR-0126: `binary_result` maps Some -> BinaryValue, None -> None, prefix tag -> catchable
+    /// memory-limit refusal, non-prefix tag -> plain value.
     /// ADR-0126: the detail the host writes into a `memory-limit` refusal (host constants only).
     const DETAIL: &str = "binary value is over the 6291456-byte read limit for script verbs \
         (a quarter of the 24 MiB script heap); read it from a compiled verb";
     const TAG: &str = "\u{1}restact-host-error\u{1}";
 
-    /// A value crosses as `BinaryValue(content_type, data)`: a named tuple of a `str` and `bytes`,
-    /// so `ct, data = obj.get_bytes()` unpacks. (This drives `binary_result`, the seam
-    /// `get_bytes`/`get_bytes_at` return through, directly rather than through the host double.)
     #[test]
-    fn a_binary_value_becomes_a_binaryvalue_named_tuple() {
+    fn binary_result_mapping_and_tagged_refusal() {
+        // A value crosses as `BinaryValue(content_type, data)`: a named tuple of a `str` and `bytes`,
+        // so `ct, data = obj.get_bytes()` unpacks. (This drives `binary_result`, the seam
+        // `get_bytes`/`get_bytes_at` return through, directly rather than through the host double.)
         let bytes = vec![0x89, b'P', b'N', b'G', 0, 255];
         match super::binary_result(Some(("image/png".to_string(), bytes.clone()))) {
             super::ExtFunctionResult::Return(v) => {
@@ -2207,20 +2323,12 @@ mod tests {
             super::ExtFunctionResult::Return(v) => assert_ne!(v, MontyObject::none()),
             _ => panic!("an empty value must be returned"),
         }
-    }
-
-    #[test]
-    fn no_value_is_none() {
         match super::binary_result(None) {
             super::ExtFunctionResult::Return(v) => assert_eq!(v, MontyObject::none()),
             _ => panic!("none must be returned as None"),
         }
-    }
-
-    /// A refusal (a content type that starts with the host-error tag) is raised, catchably, with
-    /// the code and detail the tag carries; it is never returned as a value.
-    #[test]
-    fn a_tagged_refusal_is_raised_as_a_memory_limit_error() {
+        // A refusal (a content type that starts with the host-error tag) is raised, catchably, with
+        // the code and detail the tag carries; it is never returned as a value.
         match super::binary_result(Some((format!("{TAG}memory-limit\u{1}{DETAIL}"), vec![]))) {
             super::ExtFunctionResult::Error(e) => {
                 // The message carries the tag, so a script can test `"memory-limit" in str(e)` ...
@@ -2233,26 +2341,12 @@ mod tests {
             }
             _ => panic!("a refusal must be raised, not returned"),
         }
-    }
-
-    /// The tag is recognised at the START of the content type only.
-    #[test]
-    fn the_tag_is_recognised_only_as_a_prefix() {
+        // The tag is recognised at the START of the content type only.
         let ct = format!("image/png; note={TAG}memory-limit\u{1}x");
         match super::binary_result(Some((ct, vec![1, 2]))) {
             super::ExtFunctionResult::Return(v) => assert_ne!(v, MontyObject::none()),
             _ => panic!("a value that merely mentions the tag is a value"),
         }
-    }
-
-    /// `match` compiles (monty 1.4); generators (`yield`) are still refused at upload; classes compile.
-    #[test]
-    fn validate_accepts_match_and_class_but_refuses_yield() {
-        let ok = |src: &str| validate(src.as_bytes());
-        assert!(ok("class A:\n    pass\ndef invoke(i):\n    return 1\n").is_ok());
-        assert!(ok("def invoke(i):\n    match 1:\n        case 1:\n            return 2\n").is_ok());
-        let y = ok("def invoke(i):\n    yield 1\n").expect_err("yield");
-        assert_eq!(y.code, "syntax-error");
     }
 
     /// Run `body` as the whole of `invoke(i)`, indented.
@@ -2282,121 +2376,10 @@ mod tests {
         assert!(bad.is_empty(), "{} snippet(s) not refused as an abort:\n{}", bad.len(), bad.join("\n"));
     }
 
-    /// Filesystem, environment and entropy reads monty already suspends on are refused.
-    #[test]
-    fn filesystem_env_and_entropy_are_refused_as_an_uncatchable_abort() {
-        assert_refused_as_uncatchable_abort(&[
-            "return open('/etc/passwd').read()",
-            "from pathlib import Path\nreturn Path('/etc/passwd').read_text()",
-            "import os\nreturn str(os.listdir('/'))",
-            "from pathlib import Path\nreturn str(list(Path('/').iterdir()))",
-            "import os\nreturn str(os.getenv('HOME'))",
-            "import os\nreturn str(os.environ)",
-            "import os\nreturn str(os.urandom(8))",
-            "import json\nreturn str(json.load(open('/x')))",
-        ]);
-    }
-
-    /// The OS-shaped operations monty 1.4 adds (scandir/walk/glob, the os.path stat family,
-    /// expanduser/expandvars, open's newline, tomllib.load) are refused the same way.
-    #[test]
-    fn the_os_calls_added_in_monty_1_4_are_refused_as_an_uncatchable_abort() {
-        assert_refused_as_uncatchable_abort(&[
-            "return open('/etc/passwd', newline='').read()",
-            "import os\nreturn str(os.scandir('/'))",
-            "import os\nreturn str(list(os.walk('/')))",
-            "from pathlib import Path\nreturn str(list(Path('/').glob('*')))",
-            "from pathlib import Path\nreturn str(list(Path('/').rglob('*')))",
-            "from pathlib import Path\nreturn str(list(Path('/').walk()))",
-            "import os\nreturn str(os.path.exists('/etc/passwd'))",
-            "import os\nreturn str(os.path.isfile('/etc/passwd'))",
-            "import os\nreturn str(os.path.isdir('/etc/passwd'))",
-            "import os\nreturn str(os.path.islink('/etc/passwd'))",
-            "import os\nreturn str(os.path.getsize('/etc/passwd'))",
-            "import os\nreturn os.path.realpath('/etc/../etc')",
-            "import os\nreturn os.path.expanduser('~')",
-            "import os\nreturn os.path.expandvars('$HOME')",
-            "import tomllib\nreturn str(tomllib.load(open('/x', 'rb')))",
-        ]);
-    }
-
-    /// `scan` is the host-call name behind `os.scandir`, not a Python method.
-    #[test]
-    fn path_has_no_scan_method() {
-        let e = run_body("from pathlib import Path\nreturn Path('/').scan()").expect_err("no such method");
-        assert_eq!(e.code, "script-error", "{e:?}");
-        assert!(e.message.contains("AttributeError"), "{e:?}");
-    }
-
-    /// An unknown module is a catchable `ModuleNotFoundError` (the only OS call the runner
-    /// answers), so the optional-import idiom works. Importing never yields a module.
-    #[test]
-    fn unknown_imports_raise_a_catchable_module_not_found_error() {
-        for module in ["socket", "importlib", "subprocess"] {
-            let e = run_body(&format!("import {module}\nreturn 'x'")).expect_err(module);
-            assert_eq!(e.code, "script-error", "{module}: {e:?}");
-            assert!(
-                e.message.contains(&format!("ModuleNotFoundError: No module named '{module}'")),
-                "{module}: {e:?}"
-            );
-            let caught = format!("try:\n    import {module}\nexcept ImportError:\n    return 'caught'\nreturn 'imported'");
-            assert_eq!(run_body(&caught).unwrap(), b"caught", "{module}");
-        }
-        let e = run_body("exec('import socket')\nreturn 'x'").expect_err("exec import");
-        assert!(e.message.contains("ModuleNotFoundError: No module named 'socket'"), "{e:?}");
-        assert_eq!(
-            run_body("try:\n    exec('import socket')\nexcept ImportError:\n    return 'caught'\nreturn 'imported'")
-                .unwrap(),
-            b"caught"
-        );
-        let e = run_body("from numpy import x\nreturn 'x'").expect_err("from-import");
-        assert!(e.message.contains("ModuleNotFoundError: No module named 'numpy'"), "{e:?}");
-        assert_eq!(
-            run_body("try:\n    from numpy import x\nexcept ImportError:\n    return 'caught'\nreturn 'imported'")
-                .unwrap(),
-            b"caught"
-        );
-        // The built-in modules still import (positive control).
-        assert_eq!(run_body("import json\nreturn json.dumps([1])").unwrap(), b"[1]");
-    }
-
-    /// The accepted pure surface of monty 1.4.
-    #[test]
-    fn the_wider_pure_surface_is_available() {
-        let out = |body: &str| String::from_utf8(run_body(body).unwrap()).unwrap();
-        assert_eq!(
-            out("import hashlib\nreturn hashlib.sha256(b'abc').hexdigest()"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        for absent in ["file_digest", "scrypt"] {
-            let e = run_body(&format!("import hashlib\nreturn str(hashlib.{absent})")).expect_err(absent);
-            assert!(e.message.contains("AttributeError"), "{absent}: {e:?}");
-        }
-        assert_eq!(out("import csv\nreturn str(list(csv.reader(['a,b', 'c,d'])))"), "[['a', 'b'], ['c', 'd']]");
-        assert_eq!(out("import bisect\nreturn str(bisect.bisect_left([1, 3, 5], 3))"), "1");
-        assert_eq!(out("import tomllib\nreturn str(tomllib.loads('a = 1')['a'])"), "1");
-        assert_eq!(out("match 2:\n    case 1:\n        return 'one'\n    case 2:\n        return 'two'"), "two");
-        assert_eq!(out("import os\nreturn os.path.join('a', 'b')"), "a/b");
-        assert_eq!(out("import os\nreturn os.getcwd()"), "/");
-    }
-
-    /// decimal (monty 1.4): arithmetic works, a returned Decimal renders as `$repr`, and a
-    /// precision past the heap cap raises `MemoryError` rather than allocating.
-    #[test]
-    fn decimal_works_renders_as_repr_and_is_memory_bounded() {
-        let out = run_body("import decimal\nreturn decimal.Decimal(1) / decimal.Decimal(3)").unwrap();
-        let out = String::from_utf8(out).unwrap();
-        assert!(out.starts_with(r#"{"$repr":"Decimal('0.3333"#), "{out}");
-        let e = run_body("import decimal\ndecimal.getcontext().prec = 10**9\nreturn str(decimal.Decimal(2).sqrt())")
-            .expect_err("a 10**9-digit sqrt is over the heap cap");
-        assert_eq!(e.code, "script-error", "{e:?}");
-        assert!(e.message.contains("MemoryError"), "{e:?}");
-    }
-
     // restact#454: the runner's own limits must stop these two on a native build, where there is
     // no wasm Store limiter or stack guard behind them. Under wasm the outer limits trap both;
     // these pin that the runner reports a catchable Python error instead of relying on them.
-
+    /// The error text of a run that must fail.
     /// The error text of a run that must fail, with the controls that make the failure mean
     /// something: the same shape of script with small inputs succeeds.
     fn catchable_error(script: &str) -> String {
@@ -2409,28 +2392,11 @@ mod tests {
         }
     }
 
-    /// `json.dumps` of a ~60 MB structure exceeds the 24 MiB heap cap: it must raise
-    /// `MemoryError` (as `[0] * 10**9` does) instead of building the string.
-    #[test]
-    // Root cause (fixed in monty 1.4): 1.1.0 json.dumps never checks the allocation tracker, and the string is freed before the next checkpoint.
-    fn json_dumps_past_the_heap_cap_raises_memory_error() {
-        let small = run(
-            b"import json\ndef invoke(i):\n    return len(json.dumps([[0] * 10] * 10))\n",
-            b"",
-        )
-        .expect("control: a small json.dumps must work");
-        assert_eq!(String::from_utf8(small).unwrap(), "320");
-        let msg = catchable_error(
-            "import json\ndef invoke(i):\n    return len(json.dumps([[0] * 1000] * 20000))\n",
-        );
-        assert!(msg.contains("MemoryError"), "wanted a MemoryError, got: {msg}");
-    }
-
     /// `eval` of a 6 MB source must fail with a catchable error (a `RecursionError`, `MemoryError`
     /// or `SyntaxError`), not overflow the native stack in the parser.
+    // Cause seen on 1.1.0: left-leaning binary chains are not bounded, so dropping the deep AST overflows the native stack.
     #[test]
     #[ignore = "first seen on monty 1.1.0 (restact#454); not re-run on 1.4.0 because the run aborts with a stack overflow"]
-    // Cause seen on 1.1.0: left-leaning binary chains are not bounded, so dropping the deep AST overflows the native stack.
     fn eval_of_a_six_megabyte_source_is_a_catchable_error() {
         let small = run(b"def invoke(i):\n    return eval('1+1')\n", b"").expect("control: a small eval must work");
         assert_eq!(String::from_utf8(small).unwrap(), "2");
@@ -2441,16 +2407,6 @@ mod tests {
             ["RecursionError", "MemoryError", "SyntaxError"].iter().any(|k| msg.contains(k)),
             "wanted a RecursionError, MemoryError or SyntaxError, got: {msg}"
         );
-    }
-
-    /// A script may define its own dataclass with `field(default=...)` and
-    /// `field(default_factory=list)`; each instance gets its own factory-made list.
-    #[test]
-    fn dataclass_field_default_and_default_factory_work() {
-        let d = b"from dataclasses import dataclass, field\n@dataclass\nclass P:\n    x: int = field(default=5)\ndef invoke(i):\n    return str(P().x)\n";
-        assert_eq!(run(d, b"").unwrap(), b"5");
-        let f = b"from dataclasses import dataclass, field\n@dataclass\nclass P:\n    x: list = field(default_factory=list)\ndef invoke(i):\n    p = P()\n    p.x.append(1)\n    return str(P().x) + str(p.x)\n";
-        assert_eq!(run(f, b"").unwrap(), b"[][1]");
     }
 
     // ---- HTTP-shaped verbs: frame mode 0x03, `handle`, `request` and `response` (ADR-0161 D16) ----
@@ -2490,10 +2446,13 @@ mod tests {
         (func.to_string(), args.iter().map(|s| s.to_string()).collect())
     }
 
-    /// The lead cell: the returned members reach the host's setters and the body is the payload.
-    /// `content-type` goes to the content-type setter, never to `set_header`.
+    /// HTTP `handle` dispatch, mode 0x01/0x03 selection, setter application, case-insensitive
+    /// headers, absent/`None` members, and body rendering.
     #[test]
-    fn handle_return_is_applied_through_the_setters() {
+    fn http_handle_dispatch_and_response_application() {
+        // Lead cell: status + Location + Content-Type + body.
+        // The lead cell: the returned members reach the host's setters and the body is the payload.
+        // `content-type` goes to the content-type setter, never to `set_header`.
         let out = http(
             "def handle(i):\n    return {'status': 201, 'headers': {'Location': '/x', 'Content-Type': 'text/csv'}, 'body': 'ok'}\n",
         )
@@ -2501,100 +2460,123 @@ mod tests {
         assert_eq!(out, b"ok");
         assert_eq!(
             applied(),
-            vec![pair("response::set_content_type", &["text/csv"]), pair("response::set_header", &["location", "/x"]), pair("response::set_status", &["201"])]
+            vec![
+                pair("response::set_content_type", &["text/csv"]),
+                pair("response::set_header", &["location", "/x"]),
+                pair("response::set_status", &["201"]),
+            ]
         );
-    }
 
-    /// Header names match case-insensitively: `CONTENT-TYPE` is the content type too.
-    #[test]
-    fn returned_header_names_match_case_insensitively() {
+        // Case-insensitive CONTENT-TYPE header.
+        // Header names match case-insensitively: `CONTENT-TYPE` is the content type too.
         http("def handle(i):\n    return {'headers': {'CONTENT-TYPE': 'text/csv'}}\n").unwrap();
         assert_eq!(applied(), vec![pair("response::set_content_type", &["text/csv"])]);
-    }
 
-    /// `handle` gets the request input, and `invoke` is not called in this mode.
-    #[test]
-    fn handle_runs_in_mode_3_and_gets_the_input_while_invoke_does_not() {
-        let s = "def handle(i):\n    return {'body': 'h:' + i}\n\ndef invoke(i):\n    return 'invoke'\n";
-        assert_eq!(framed(FRAME_HTTP, s, "in").unwrap(), b"h:in");
-    }
+        // `handle` gets the request input, and `invoke` is not called in this mode.
+        // Mode 0x03 runs `handle` with input, not `invoke`.
+        let both = "def handle(i):\n    return {'body': 'h:' + i}\n\ndef invoke(i):\n    return 'invoke'\n";
+        assert_eq!(framed(FRAME_HTTP, both, "in").unwrap(), b"h:in");
 
-    /// Mode `0x01` never looks for `handle`.
-    #[test]
-    fn mode_1_never_calls_handle() {
-        let s = "def handle(i):\n    return 'handle'\n\ndef invoke(i):\n    return 'invoke'\n";
-        assert_eq!(framed(super::FRAME_RUN, s, "").unwrap(), b"invoke");
+        // Mode 0x01 never calls `handle`.
+        let both_plain = "def handle(i):\n    return 'handle'\n\ndef invoke(i):\n    return 'invoke'\n";
+        assert_eq!(framed(super::FRAME_RUN, both_plain, "").unwrap(), b"invoke");
+        // Mode `0x01` never looks for `handle`.
         let e = framed(super::FRAME_RUN, "def handle(i):\n    return 'x'\n", "").unwrap_err();
         assert_eq!(e.code, "script-error", "a handle alone is not an entry point in mode 1: {e:?}");
-    }
 
-    /// `None` counts as `{}`, with or without an explicit return: only the setter calls apply.
-    #[test]
-    fn a_handle_returning_none_applies_only_its_setter_calls() {
-        for s in ["def handle(i):\n    response.set_status(201)\n", "def handle(i):\n    response.set_status(201)\n    return None\n"] {
+        // Implicit/explicit None applies only prior setter calls.
+        for s in [
+            "def handle(i):\n    response.set_status(201)\n",
+            "def handle(i):\n    response.set_status(201)\n    return None\n",
+        ] {
+            // `None` counts as `{}`, with or without an explicit return: only the setter calls apply.
             let out = http(s).unwrap();
             assert!(out.is_empty());
             assert_eq!(applied(), vec![pair("response::set_status", &["201"])]);
         }
-    }
 
-    /// An absent member applies nothing of its own, so an earlier setter call stays in force.
-    #[test]
-    fn an_absent_member_applies_nothing() {
-        let out = http("def handle(i):\n    response.set_status(202)\n    return {'body': 'x'}\n").unwrap();
-        assert_eq!(out, b"x");
-        assert_eq!(applied(), vec![pair("response::set_status", &["202"])]);
-    }
-
-    /// An unknown key is `invalid-verb-response` with D16's text, before any setter is applied.
-    #[test]
-    fn an_unknown_returned_key_is_refused_before_any_setter_runs() {
-        let e = http("def handle(i):\n    return {'status': 201, 'status_code': 201}\n").unwrap_err();
-        assert_eq!(e.code, "invalid-verb-response", "{e:?}");
-        assert!(e.message.contains("handle returned 'status_code'; its keys are status, headers, body"), "{}", e.message);
-        assert_eq!(applied(), vec![], "a refused return applies none of its members");
-    }
-
-    /// A return that is not a dict and not `None` is refused, naming its type.
-    #[test]
-    fn a_non_dict_return_is_refused_naming_its_type() {
-        for (ret, ty) in [("'text'", "str"), ("[1]", "list"), ("7", "int"), ("True", "bool"), ("1.5", "float")] {
-            let e = http(&format!("def handle(i):\n    return {ret}\n")).unwrap_err();
-            assert_eq!(e.code, "invalid-verb-response", "{ret}: {e:?}");
-            assert!(e.message.contains("handle returned a") && e.message.contains(ty) && e.message.contains("return {status, headers, body}"), "{ret}: {}", e.message);
+        // Absent or None members leave prior setter calls in force.
+        for s in [
+            "def handle(i):\n    response.set_status(202)\n    return {'body': 'x'}\n",
+            "def handle(i):\n    response.set_status(202)\n    return {'status': None, 'headers': None, 'body': 'x'}\n",
+        ] {
+            let out = http(s).unwrap();
+            // An absent member applies nothing of its own, so an earlier setter call stays in force.
+            // A member that is `None` is absent (D16 reads `None` as `undefined`), so an earlier setter stays.
+            assert_eq!(out, b"x");
+            assert_eq!(applied(), vec![pair("response::set_status", &["202"])]);
         }
-    }
 
-    /// `body` follows `invoke`'s return rules.
-    #[test]
-    fn a_returned_body_is_rendered_as_invoke_renders_a_return() {
+        // Returned `body` follows `invoke`'s rendering rules.
         assert_eq!(http("def handle(i):\n    return {'body': 'text'}\n").unwrap(), b"text");
         assert_eq!(http("def handle(i):\n    return {'body': b'raw'}\n").unwrap(), b"raw");
         assert_eq!(http("def handle(i):\n    return {'body': None}\n").unwrap(), b"");
         let v: serde_json::Value = serde_json::from_slice(&http("def handle(i):\n    return {'body': {'a': 1}}\n").unwrap()).unwrap();
         assert_eq!(v, serde_json::json!({"a": 1}));
+
+        // With no `handle`, `invoke` in mode 0x03 returns a plain JSON body, running no setters.
+        // With no `handle`, `invoke` runs in mode 0x03 and a response-shaped dict is only a JSON body.
+        let out = http("def invoke(i):\n    return {'status': 201, 'note': 1}\n").unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v, serde_json::json!({"status": 201, "note": 1}));
+        assert_eq!(applied(), vec![], "no setter ran");
     }
 
-    /// A refused setter reaches the caller with its own code and the host's detail verbatim, so the
-    /// spelling the host chose (`response.set_status`) is what the caller sees (M-8).
+    /// HTTP `handle` return validation: unknown keys, non-dict returns, key sanitization, and
+    /// grammatical wording.
     #[test]
-    fn a_refused_setter_propagates_its_code_and_detail() {
-        use super::test_host::set_error;
-        set_error("invalid-verb-response", "response.set_status(401): not allowed");
-        let e = http("def handle(i):\n    response.set_status(401)\n    return {'body': 'x'}\n").unwrap_err();
-        assert_eq!(e.code, "invalid-verb-response");
-        assert_eq!(e.message, "response.set_status(401): not allowed");
-        // The same refusal through a returned member.
-        let e = http("def handle(i):\n    return {'status': 401}\n").unwrap_err();
+    fn http_handle_return_validation_and_wording() {
+        // Unknown key refused before any setter runs.
+        // An unknown key is `invalid-verb-response` with D16's text, before any setter is applied.
+        let e = http("def handle(i):\n    return {'status': 201, 'status_code': 201}\n").unwrap_err();
         assert_eq!(e.code, "invalid-verb-response", "{e:?}");
-        assert_eq!(e.message, "response.set_status(401): not allowed");
+        assert!(e.message.contains("handle returned 'status_code'; its keys are status, headers, body"), "{}", e.message);
+        assert_eq!(applied(), vec![], "a refused return applies none of its members");
+
+        // Non-dict return refused naming its type.
+        for (ret, ty) in [("'text'", "str"), ("[1]", "list"), ("7", "int"), ("True", "bool"), ("1.5", "float")] {
+            let e = http(&format!("def handle(i):\n    return {ret}\n")).unwrap_err();
+            assert_eq!(e.code, "invalid-verb-response", "{ret}: {e:?}");
+            assert!(
+                e.message.contains("handle returned a")
+                    && e.message.contains(ty)
+                    && e.message.contains("return {status, headers, body}"),
+                "{ret}: {}",
+                e.message
+            );
+        }
+
+        // Key echoing sanitized for oversized / control-char keys; plain token echoed verbatim.
+        // A key the script chose is echoed only when it is a short token: a megabyte key, or one with
+        // a newline or control character, reads "(unprintable key)", while a plain one is verbatim.
+        let e = http("def handle(i):\n    return {'k' * 1000000: 1}\n").unwrap_err();
+        assert_eq!(e.code, "invalid-verb-response");
+        assert!(e.message.len() < 200, "{} bytes", e.message.len());
+        assert!(e.message.contains("(unprintable key)"), "{}", e.message);
+        let e = http("def handle(i):\n    return {'a\\'b\\n\\x01': 1}\n").unwrap_err();
+        assert!(e.message.contains("(unprintable key)") && !e.message.contains('\u{1}') && !e.message.contains('\n'), "{:?}", e.message);
+        let e = http("def handle(i):\n    return {'statusCode': 1}\n").unwrap_err();
+        assert!(e.message.contains("handle returned 'statusCode'; its keys are status, headers, body"), "{}", e.message);
+
+        // Grammatical articles and out-of-range big-int status wording.
+        // The type word carries its article, and an out-of-range big int status is not called a non-int.
+        let e = http("def handle(i):\n    return 7\n").unwrap_err();
+        assert!(e.message.contains("handle returned an int; return {status, headers, body}"), "{}", e.message);
+        let e = http("def handle(i):\n    return {'status': 2**70}\n").unwrap_err();
+        assert!(e.message.contains("outside 0..=65535") && !e.message.contains("not an int"), "{}", e.message);
+        let e = http("def handle(i):\n    return {'status': 'x'}\n").unwrap_err();
+        assert!(e.message.contains("not an int"), "{}", e.message);
     }
 
-    /// Both globals exist in both modes and make exactly the call written.
+    /// `request`/`response` globals: reach host in both modes, shadowing, strict argument checks,
+    /// and host error propagation.
     #[test]
-    fn request_and_response_calls_reach_the_host_in_both_modes() {
-        use super::test_host::set_text;
+    fn http_request_and_response_globals_and_errors() {
+        use super::test_host::{set_error, set_text};
+
+        // Both globals exist in both modes and make exactly the call written.
         set_text(Some("PATCH"));
+        // A module-level assignment shadows the global in both modes, and no host call is made.
         for mode in [super::FRAME_RUN, FRAME_HTTP] {
             let s = "def invoke(i):\n    response.set_status(201)\n    response.set_header('Location', '/x')\n    response.set_content_type('text/csv')\n    return request.method() + '/' + str(request.header('x-a'))\n\ndef handle(i):\n    return {'body': invoke(i)}\n";
             let out = framed(mode, s, "").unwrap_or_else(|e| panic!("mode {mode}: {e:?}"));
@@ -2611,23 +2593,19 @@ mod tests {
                 "mode {mode}"
             );
         }
-    }
+        set_text(None);
 
-    /// A module-level assignment shadows the global in both modes, and no host call is made.
-    #[test]
-    fn a_module_level_assignment_shadows_request_and_response() {
+        // Module-level assignment shadows globals in both modes without hitting host.
         for mode in [super::FRAME_RUN, FRAME_HTTP] {
             let s = "response = 'mine'\nrequest = 'also'\n\ndef invoke(i):\n    return response + request\n\ndef handle(i):\n    return {'body': response + request}\n";
             assert_eq!(framed(mode, s, "").unwrap(), b"minealso", "mode {mode}");
             assert_eq!(take_calls(), vec![], "mode {mode}");
         }
-    }
 
-    /// Arguments are read as strictly as every other host method: a wrong call raises
-    /// `invalid-input` before any import is reached.
-    #[test]
-    fn malformed_request_and_response_calls_raise_before_any_import() {
-        let cases = [
+        // Strict argument checks raise `invalid-input` before any import.
+        for (label, call_src) in [
+            // Arguments are read as strictly as every other host method: a wrong call raises
+            // `invalid-input` before any import is reached.
             ("status_str", "response.set_status('201')"),
             ("status_none", "response.set_status(None)"),
             ("status_negative", "response.set_status(-1)"),
@@ -2641,104 +2619,29 @@ mod tests {
             ("req_header_none", "request.header()"),
             ("req_header_int", "request.header(1)"),
             ("req_method_arg", "request.method(1)"),
-        ];
-        for (label, call) in cases {
+        ] {
             take_calls();
-            let e = run(format!("def invoke(i):\n    {call}\n    return 'ok'\n").as_bytes(), b"").expect_err(label);
+            let e = run(format!("def invoke(i):\n    {call_src}\n    return 'ok'\n").as_bytes(), b"").expect_err(label);
             assert_eq!(e.code, "invalid-input", "{label}: {e:?}");
             assert_eq!(take_calls(), vec![], "{label}: no import was reached");
         }
-    }
 
-    /// Each method answers only on its own receiver. Negative: another host object cannot be made
-    /// to call the setters, and `request`/`response` expose nothing else.
-    #[test]
-    fn request_and_response_methods_answer_only_on_their_own_receiver() {
-        let cases = [
-            "obj.set_status(201)",
-            "caller.set_header('a', 'b')",
-            "llm.set_content_type('a')",
-            "request.set_status(201)",
-            "response.method()",
-            "response.header('a')",
-            "request.set_header('a', 'b')",
-            "request.get('a')",
-            "response.set('a', 'b')",
-            "obj.method()",
-            "caller.header('a')",
-            "request.response",
-            "response.request",
-        ];
-        for call in cases {
-            take_calls();
-            let e = run(format!("def invoke(i):\n    {call}\n    return 'ok'\n").as_bytes(), b"").expect_err(call);
-            assert!(e.message.contains("AttributeError"), "{call}: {e:?}");
-            assert_eq!(take_calls(), vec![], "{call}: no import was reached");
-        }
-    }
+        // Host error propagation for setters and request.header (kept last since `set_error` is sticky).
+        // A refused setter reaches the caller with its own code and the host's detail verbatim, so the
+        // spelling the host chose (`response.set_status`) is what the caller sees (M-8).
+        set_error("invalid-verb-response", "response.set_status(401): not allowed");
+        let e = http("def handle(i):\n    response.set_status(401)\n    return {'body': 'x'}\n").unwrap_err();
+        assert_eq!(e.code, "invalid-verb-response");
+        assert_eq!(e.message, "response.set_status(401): not allowed");
+        // The same refusal through a returned member.
+        let e = http("def handle(i):\n    return {'status': 401}\n").unwrap_err();
+        assert_eq!(e.code, "invalid-verb-response", "{e:?}");
+        assert_eq!(e.message, "response.set_status(401): not allowed");
 
-    /// An error from `request.header` (an undeclared name) reaches the caller with its code.
-    #[test]
-    fn a_refused_request_header_propagates_its_error() {
-        use super::test_host::set_error;
+        // An error from `request.header` (an undeclared name) reaches the caller with its code.
         set_error("invalid-input", "request.header('x-b') needs request_headers");
         let e = run(b"def invoke(i):\n    return request.header('x-b')\n", b"").unwrap_err();
         assert_eq!(e.code, "invalid-input");
         assert_eq!(e.message, "request.header('x-b') needs request_headers");
-    }
-
-    /// The editor stub documents `handle`, its three keys and the globals.
-    #[test]
-    fn the_python_stubs_document_handle_and_the_globals() {
-        const PYI: &str = include_str!("../../../sdk/python/restact.pyi");
-        const BUILTINS: &str = include_str!("../../../sdk/python/__builtins__.pyi");
-        for needle in ["def handle", "status", "headers", "body", "set_status", "set_header", "set_content_type", "def method", "def header"] {
-            assert!(PYI.contains(needle), "restact.pyi lacks {needle}");
-        }
-        for g in ["request", "response"] {
-            assert!(BUILTINS.contains(g), "__builtins__.pyi lacks the global {g}");
-        }
-    }
-
-    /// A key the script chose is echoed only when it is a short token: a megabyte key, or one with
-    /// a newline or control character, reads "(unprintable key)", while a plain one is verbatim.
-    #[test]
-    fn a_returned_key_is_echoed_only_when_it_is_a_short_token() {
-        let e = http("def handle(i):\n    return {'k' * 1000000: 1}\n").unwrap_err();
-        assert_eq!(e.code, "invalid-verb-response");
-        assert!(e.message.len() < 200, "{} bytes", e.message.len());
-        assert!(e.message.contains("(unprintable key)"), "{}", e.message);
-        let e = http("def handle(i):\n    return {'a\\'b\\n\\x01': 1}\n").unwrap_err();
-        assert!(e.message.contains("(unprintable key)") && !e.message.contains('\u{1}') && !e.message.contains('\n'), "{:?}", e.message);
-        let e = http("def handle(i):\n    return {'statusCode': 1}\n").unwrap_err();
-        assert!(e.message.contains("handle returned 'statusCode'; its keys are status, headers, body"), "{}", e.message);
-    }
-
-    /// The type word carries its article, and an out-of-range big int status is not called a non-int.
-    #[test]
-    fn the_refusal_wording_is_grammatical() {
-        let e = http("def handle(i):\n    return 7\n").unwrap_err();
-        assert!(e.message.contains("handle returned an int; return {status, headers, body}"), "{}", e.message);
-        let e = http("def handle(i):\n    return {'status': 2**70}\n").unwrap_err();
-        assert!(e.message.contains("outside 0..=65535") && !e.message.contains("not an int"), "{}", e.message);
-        let e = http("def handle(i):\n    return {'status': 'x'}\n").unwrap_err();
-        assert!(e.message.contains("not an int"), "{}", e.message);
-    }
-
-    /// A member that is `None` is absent (D16 reads `None` as `undefined`), so an earlier setter stays.
-    #[test]
-    fn a_none_member_leaves_earlier_setter_calls_in_force() {
-        let out = http("def handle(i):\n    response.set_status(202)\n    return {'status': None, 'headers': None, 'body': 'x'}\n").unwrap();
-        assert_eq!(out, b"x");
-        assert_eq!(applied(), vec![pair("response::set_status", &["202"])]);
-    }
-
-    /// With no `handle`, `invoke` runs in mode 0x03 and a response-shaped dict is only a JSON body.
-    #[test]
-    fn an_invoke_return_in_mode_3_is_a_body_not_a_response() {
-        let out = http("def invoke(i):\n    return {'status': 201, 'note': 1}\n").unwrap();
-        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
-        assert_eq!(v, serde_json::json!({"status": 201, "note": 1}));
-        assert_eq!(applied(), vec![], "no setter ran");
     }
 }

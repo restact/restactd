@@ -84,7 +84,7 @@ process, delete the durable state, start the process"** — without restarting:
   without those tiers, exactly as a restart would.
 - Coverage: in-crate unit + HTTP tests (gating matrix, wipe semantics on MemStore and FsStore,
   seq preservation, durable-log clearing, registration clearing, idempotency forgetting),
-  `scripts/reset-test.sh` black-box on both executor backends (wired into `make suites` + CI),
+  `scripts/checkpoint-test.sh` black-box on both executor backends (wired into `make suites` + CI),
   and conformance `OPT/ADMIN-RESET-01` (skips when not advertised; runs late because a `public`
   host really resets).
 
