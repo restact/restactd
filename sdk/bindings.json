@@ -153,7 +153,11 @@
   },
   "extras": {
     "js": [
-      "console.log"
+      "console.debug",
+      "console.error",
+      "console.info",
+      "console.log",
+      "console.warn"
     ],
     "py": []
   }
