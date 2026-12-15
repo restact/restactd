@@ -221,7 +221,12 @@ fn walk(v: &Value, root: &Value, ptr: &str) -> Result<(), String> {
                 },
                 Kind::Other => {
                     shape(k, x).or_else(bad)?;
-                    if !matches!(k.as_str(), "const" | "default" | "enum" | "examples") {
+                    if k == "dependentRequired" {
+                        // Its member names are property names, like those under `properties`; only the values are scanned.
+                        if let Value::Object(m) = x {
+                            m.iter().try_for_each(|(mk, mv)| identifiers(mv, &format!("{p}/{}", esc(mk))))?;
+                        }
+                    } else if !matches!(k.as_str(), "const" | "default" | "enum" | "examples") {
                         identifiers(x, &p)?;
                     }
                 }
@@ -612,5 +617,39 @@ mod tests {
             refused(json!({ k: 5 }), &format!("/{k}"));
             assert_eq!(relocate_refs(&json!({ k: [{"$ref": "#"}] }), "/p"), json!({ k: [{"$ref": "#/p"}] }));
         }
+    }
+
+    // ---- dependentRequired member names are property names (restact#284) ----
+
+    #[test]
+    fn accepts_an_identifier_spelling_as_a_dependent_required_member_name() {
+        ok(json!({"type": "object", "properties": {"$id": {"type": "string"}, "a": {}}, "dependentRequired": {"$id": ["a"]}}));
+        ok(json!({"dependentRequired": {"$anchor": ["a"], "$dynamicAnchor": ["b"], "plain": ["$id"], "c": []}}));
+    }
+
+    #[test]
+    fn accepts_an_identifier_spelling_as_a_dependent_required_member_name_below_the_root() {
+        ok(json!({"$defs": {"X": {"properties": {"$id": {}, "a": {}}, "dependentRequired": {"$id": ["a"]}}}}));
+        ok(json!({"properties": {"x": {"dependentRequired": {"$anchor": ["a"]}}}}));
+    }
+
+    #[test]
+    fn dependent_required_values_stay_strings_so_an_identifier_object_in_one_is_refused() {
+        refused(json!({"dependentRequired": {"a": [{"$id": "urn:x"}]}}), "/dependentRequired");
+        refused(json!({"dependentRequired": {"$id": {"$id": "urn:x"}}}), "/dependentRequired");
+        refused(json!({"dependentRequired": {"$id": "a"}}), "/dependentRequired");
+        refused(json!({"dependentRequired": {"$id": [1]}}), "/dependentRequired");
+        refused(json!({"dependentRequired": ["$id"]}), "/dependentRequired");
+    }
+
+    #[test]
+    fn dependent_required_is_a_keyword_only_where_a_schema_keyword_sits() {
+        // Inside an extension value names and keywords are not told apart, so its members are scanned.
+        refused(json!({"x-meta": {"dependentRequired": {"$id": ["a"]}}}), "/x-meta/dependentRequired/$id");
+        refused(json!({"x-meta": [{"dependentRequired": {"$anchor": ["a"]}}]}), "/x-meta/0/dependentRequired/$anchor");
+        // A property named dependentRequired holds a schema, so an identifier keyword in it is refused.
+        refused(json!({"properties": {"dependentRequired": {"$id": "x"}}}), "/properties/dependentRequired/$id");
+        ok(json!({"properties": {"dependentRequired": {"properties": {"$id": {}}}}}));
+        ok(json!({"const": {"dependentRequired": {"$id": 1}}}));
     }
 }
