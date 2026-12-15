@@ -137,10 +137,10 @@ Approved by Chris Byrd, 2026-12-14.
   record of what the writer saw, which is this decision.
 - **Pattern calls in a lent frame reach only verbs that switch.** Cheapest, but it refuses the lender's own per-instance
   class verbs and does nothing for exact-edge shadows (scenarios 3 and 4).
-- **Admit the calling verb's own owner on pattern edges (open choice, not ruled on).** A pinned library could then
-  dispatch by `*:` to its own owner's verbs. It is sound by induction, since every running non-native lent frame's
-  owner is already the lender or a chosen owner, provided natives are excluded. It is not adopted; it waits on a
-  maintainer's ruling.
+- **Admit the calling verb's own owner on pattern edges.** A pinned library could then dispatch by `*:` to its own
+  owner's verbs. It is sound by induction, since every running non-native lent frame's owner is already the lender or
+  a chosen owner, provided natives are excluded. Rejected for now so the rule fails closed (Chris Byrd, 2026-12-14);
+  it can be adopted if a real library needs it.
 - **Run a foreign pattern target as the request caller.** There is no request caller in a firing or a hook, and it
   changes a veto's authority silently.
 - **The lender names trusted principals** (a policy action or deploy parameter). A new policy vocabulary, so a draft and
