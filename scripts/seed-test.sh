@@ -272,6 +272,9 @@ for d in dirs:
                     bad.append("%s: %s=%s but capabilities are %s" % (route, opt, e.get(opt, "deny"), caps))
             if e.get("produces") and v.get("produces") != e["produces"]:
                 bad.append("%s: produces %s" % (route, v.get("produces")))
+            elif not e.get("produces") and e["module"].endswith((".js", ".py")) and v.get("produces") != "application/json":
+                # A script entry that names none is declared JSON, as a deploy over HTTP declares it.
+                bad.append("%s: a script entry with no produces is %s, not application/json" % (route, v.get("produces")))
             pol = get("/v1/%s/policy" % route)
             ex = pol.get("execute")
             ex = [ex] if isinstance(ex, str) else ex

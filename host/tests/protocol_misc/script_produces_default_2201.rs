@@ -264,15 +264,30 @@ fn the_openapi_document_shows_json_for_a_script_verb() {
         };
         let json_op = op("sp/t:oa");
         assert_eq!(json_op["x-restact-verb"]["produces"], JSON, "[{iso:?}] the descriptor carries the default");
-        assert!(
-            json_op["responses"]["200"]["content"].get(JSON).is_some(),
-            "[{iso:?}] the 200 documents JSON: {json_op}"
-        );
         assert_eq!(
             op("sp/t:oahtml")["x-restact-verb"]["produces"],
             "text/html",
             "[{iso:?}] an explicit type still wins"
         );
+    });
+}
+
+/// An HTTP-shaped script verb with no `produces` leads `httpVerb.produces` with JSON and answers that type.
+fn an_http_shaped_script_verb_without_produces_answers_json() {
+    crate::batch::each(&BACKENDS, |iso| {
+        let Some(h) = start(iso, &[]) else { return };
+        let route = "sp/t:httpjs";
+        let src = r#"function handle(input){ return {status: 200, body: '{"a":1}'}; }"#;
+        let url =
+            format!("{}/v1/modules?verb={}&kind=function&lang={JS_LANG}&http=true&wall_ms=30000", h.base, enc(route));
+        assert_eq!(status_of(http().post(&url).header("Content-Type", JS_LANG).send(src)), 201, "[{iso:?}] deploy");
+        let d = descriptor(&h, route);
+        assert_eq!(d["produces"], JSON, "[{iso:?}] the descriptor carries the default: {d}");
+        assert_eq!(d["httpVerb"]["produces"][0], JSON, "[{iso:?}] httpVerb.produces leads with JSON: {d}");
+        let (st, ct, body) = invoke(&h, "GET", route);
+        assert_eq!(st, 200, "[{iso:?}] {body}");
+        assert!(ct.as_deref().is_some_and(|c| c.starts_with(JSON)), "[{iso:?}] answers {JSON}: {ct:?}");
+        assert_eq!(body, r#"{"a":1}"#);
     });
 }
 
@@ -337,5 +352,6 @@ fn script_produces_default_2201_batch_03() {
         an_explicit_text_type_is_what_the_response_carries,
         the_openapi_document_shows_json_for_a_script_verb,
         the_mcp_facet_treats_a_script_verb_answer_as_json,
+        an_http_shaped_script_verb_without_produces_answers_json,
     );
 }

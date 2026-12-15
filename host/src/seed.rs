@@ -1189,6 +1189,11 @@ mod tests {
             "every grant defaults to deny"
         );
         assert_eq!(a.opts.kind, VerbKind::Action);
+        assert_eq!(
+            a.opts.produces.as_deref(),
+            Some("application/json"),
+            "a script entry that names none is declared JSON"
+        );
         assert!(a.opts.deployed_by.is_none());
         let Body::Verb(b) = &p.dirs[0].entries[1].body else { panic!("verb") };
         assert_eq!(b.opts.policy.execute, vec![Subject::Role("editor".into())]);

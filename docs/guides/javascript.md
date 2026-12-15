@@ -71,7 +71,7 @@ What just happened: `greet:hello` is a route with no object in front of it (a co
 
 ## Return structured data
 
-A string passes through unchanged, so it needs `produces=text/plain`. An object or array is serialized with `JSON.stringify` and answers `application/json`, the default for a script verb. `null` and `undefined` give an empty body. The input is always text. A `Uint8Array` or `ArrayBuffer` return value is sent as raw bytes. To accept binary input, use a [Rust verb](rust.md).
+A string passes through unchanged, so it needs `produces=text/plain`. An object or array is serialized with `JSON.stringify` and answers `application/json`, the default for a script verb. `null` and `undefined` give an empty body. The input is always text. A `Uint8Array` or `ArrayBuffer` return value is sent as raw bytes, labelled with the verb's `produces` type, so a verb that returns bytes deploys with its own type (`application/octet-stream` if it has no better one). To accept binary input, use a [Rust verb](rust.md).
 
 Replace the source. A `PUT …/code` keeps the verb's declared `produces`, so this change deploys again with `POST` and no `produces`, which puts the script default, `application/json`, back:
 
