@@ -227,15 +227,20 @@ impl Drop for Lock {
 
 /// A saved record whose syncs are still to run.
 #[must_use = "the record is not durable until `finish` runs"]
-pub struct Pending(Option<config::Unsynced>);
+pub struct Pending(Option<Box<dyn FnOnce() -> Result<(), GrantError> + Send>>);
 
 impl Pending {
+    /// A save that is already durable.
+    pub fn done() -> Pending {
+        Pending(None)
+    }
+    /// A save that `sync` makes durable.
+    pub fn new(sync: impl FnOnce() -> Result<(), GrantError> + Send + 'static) -> Pending {
+        Pending(Some(Box::new(sync)))
+    }
     /// Make the save durable.
     pub fn finish(self) -> Result<(), GrantError> {
-        match self.0 {
-            Some(u) => u.sync().map_err(|e| GrantError::Store(format!("{e:#}"))),
-            None => Ok(()),
-        }
+        self.0.map_or(Ok(()), |sync| sync())
     }
 }
 
@@ -251,7 +256,7 @@ pub trait SecretStore: Send + Sync {
     /// [`SecretStore::save`] that other processes see at once but that is durable only after
     /// [`Pending::finish`], so a refresh can release the lock before the syncs (ADR-0192).
     fn save_visible(&self, context: &str, record: &GrantRecord) -> Result<Pending, GrantError> {
-        self.save(context, record).map(|()| Pending(None))
+        self.save(context, record).map(|()| Pending::done())
     }
     /// Takes the context's lock, so it waits for a refresh in flight; the lock file stays.
     fn delete(&self, context: &str) -> Result<(), GrantError>;
@@ -347,7 +352,7 @@ impl SecretStore for FileStore {
         let path = self.path(context)?;
         let u = config::write_visible(&path, record.to_toml().as_bytes())
             .map_err(|e| GrantError::Store(format!("{e:#}")))?;
-        Ok(Pending(Some(u)))
+        Ok(Pending::new(move || u.sync().map_err(|e| GrantError::Store(format!("{e:#}")))))
     }
 
     fn delete(&self, context: &str) -> Result<(), GrantError> {
@@ -961,9 +966,8 @@ impl<S: SecretStore> GrantSession<S> {
             let _ = self.store.save(&self.context, &rec);
             return Err(GrantError::SubjectMismatch);
         }
-        // The old secret is retired, so a rotated one is saved before anything else is checked.
-        // Other processes see it at once; the syncs run after the lock is released, so parallel
-        // commands queue only on exchanges, and the token is used only once the save is durable.
+        // The old secret is retired, so a rotated one is saved before anything else is checked. Its
+        // syncs run after the release, so parallel commands queue only on exchanges (ADR-0192 D5).
         let pending = match rotated {
             Some(r) => {
                 rec.secret = Some(Secret::new(r));
@@ -973,7 +977,7 @@ impl<S: SecretStore> GrantSession<S> {
         };
         drop(lock);
         if let Some(p) = pending {
-            self.saved_rotated(p.finish())?;
+            p.finish().map_err(|e| self.unsynced(e))?;
         }
         let (Some(access), Some(_)) = (v.get("access_token").and_then(Value::as_str), rotated) else {
             self.set_cache(None);
@@ -995,6 +999,17 @@ impl<S: SecretStore> GrantSession<S> {
     fn save_rotated(&self, rec: &GrantRecord) -> Result<Pending, GrantError> {
         let r = self.store.save_visible(&self.context, rec);
         self.saved_rotated(r)
+    }
+
+    /// The rotated secret is in place and in use, but a crash before the disk catches up loses it.
+    fn unsynced(&self, e: GrantError) -> GrantError {
+        self.set_cache(None);
+        match e {
+            GrantError::Store(m) => GrantError::Store(format!(
+                "{m}; the host rotated the grant secret and it was saved but not synced to disk, so a crash now would lose the grant"
+            )),
+            other => other,
+        }
     }
 
     fn saved_rotated<T>(&self, r: Result<T, GrantError>) -> Result<T, GrantError> {

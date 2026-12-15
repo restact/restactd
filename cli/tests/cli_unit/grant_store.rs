@@ -123,6 +123,16 @@ fn a_visible_save_is_read_before_its_sync_and_a_late_or_missing_sync_keeps_the_n
         .collect();
     names.sort();
     assert_eq!(names, ["agent.lock", "agent.toml"]);
+
+    // A rename that fails leaves the old record and no temporary file.
+    std::fs::create_dir_all(d.grants().join("busy.toml").join("x")).unwrap();
+    assert!(s.save_visible("busy", &record("s4")).is_err());
+    let left: Vec<String> = std::fs::read_dir(d.grants())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".tmp"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
 }
 
 #[test]
