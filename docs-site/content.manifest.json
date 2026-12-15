@@ -21,6 +21,13 @@
     "label": "Quickstart"
   },
   {
+    "src": "docs/start/coming-from-frameworks.md",
+    "slug": "start/coming-from-frameworks",
+    "group": "Get started",
+    "order": 35,
+    "label": "Coming from Express, FastAPI or Workers"
+  },
+  {
     "src": "docs/start/tutorial.md",
     "slug": "start/tutorial",
     "group": "Get started",
@@ -145,6 +152,13 @@
     "group": "Guides",
     "order": 100,
     "label": "Add authentication"
+  },
+  {
+    "src": "docs/guides/browser-apps.md",
+    "slug": "guides/browser-apps",
+    "group": "Guides",
+    "order": 105,
+    "label": "Call a host from a browser app"
   },
   {
     "src": "docs/guides/ai-agents.md",

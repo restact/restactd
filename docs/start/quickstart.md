@@ -237,6 +237,7 @@ Stop the server with Ctrl-C. Because the data lived in memory, nothing remains. 
 ## Next steps
 
 - Build a multi-user app with object data, queries, authentication and a lifecycle hook: [Tutorial: build a small app](tutorial.md).
+- Know where a verb differs from a request handler in Express, FastAPI or Workers: [Coming from Express, FastAPI or Workers](coming-from-frameworks.md).
 - Understand the pieces: [The model in one page](../concepts/overview.md).
 - Write verbs in depth: [JavaScript](../guides/javascript.md), [Python](../guides/python.md), [Rust](../guides/rust.md).
 - Control a verb's status, headers and redirects: [HTTP verbs](../authoring-verbs.md#http-verbs-status-header-fields-and-redirects).

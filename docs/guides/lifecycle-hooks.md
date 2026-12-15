@@ -114,6 +114,8 @@ curl http://localhost:8080/v1/audit
 
 A direct write by Bob to `audit` is refused with `403`, because only Alice may write there. A hook can never do more than its owner could do.
 
+A verb the hook composes runs on the hook owner's lent authority, so it starts only when its own owner wrote its current code with their own credential and it belongs to an owner the hook's owner chose. A refusal for that reason (`503` `unavailable` or `403` `delegation-bound`) goes to the hook's compose call, never to the write. A hook that does not handle it fails, and the host log's hook-failure line records that, as [Failure behaviour](#failure-behaviour) describes. The detail says how long it lasts but not which verb it was; [Lent authority](../http-api.md#lent-authority) says how to find the verb and what to do, including the case where the verb belongs to another principal.
+
 A hook runs the definition its authority was checked against. The host looks the hook up once and uses that one definition for its owner, pause state, delegation, read check, quota and fuel, and for the run itself. A more specific hook deployed while a firing is in flight does not run in that firing; it runs on the next write, under its own owner.
 
 ## Objects the hook's owner cannot read
