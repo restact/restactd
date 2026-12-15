@@ -65,11 +65,15 @@ fn boot(switch: &str, extra: &[(&str, &str)]) -> String {
     for v in SCRUB {
         c.env_remove(v);
     }
-    c.env("RESTACT_BIND", "127.0.0.1:0").env("RESTACT_DATA_DIR", &data).env("RESTACT_VERB_HTTP_HANDLERS", "1").env(SWITCH, switch);
+    c.env("RESTACT_BIND", "127.0.0.1:0")
+        .env("RESTACT_DATA_DIR", &data)
+        .env("RESTACT_VERB_HTTP_HANDLERS", "1")
+        .env(SWITCH, switch);
     for (k, v) in secrets(dir.path()).iter().map(|(k, v)| (k.as_str(), v.as_str())).chain(extra.iter().copied()) {
         c.env(k, v);
     }
-    let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn restactd");
+    let mut child =
+        c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn restactd");
     let (out, _out_reader) = drained::spawn_reader(child.stdout.take().unwrap());
     let (err, mut err_reader) = drained::spawn_reader(child.stderr.take().unwrap());
     bound_port::wait_for_bound_port(&mut child, &out, &err, Duration::from_secs(60));
@@ -101,7 +105,10 @@ fn the_boot_line_shows_the_operators_values_for_the_account() {
     let webhook = &line[line.find("webhook:").unwrap_or_else(|| panic!("no webhook part: {line}"))..];
     assert!(webhook.contains("calls=5"), "{line}");
     assert!(webhook.contains("window=60s"), "{line}");
-    assert!(!webhook.contains("calls=5 (default)") && !webhook.contains("window=60s (default)"), "an operator's value is not a default: {line}");
+    assert!(
+        !webhook.contains("calls=5 (default)") && !webhook.contains("window=60s (default)"),
+        "an operator's value is not a default: {line}"
+    );
     assert!(webhook.contains("fuel=13107200000000 (default)"), "the unset fuel keeps its default and says so: {line}");
     assert!(!webhook.contains("calls=65536") && !webhook.contains("window=86400s"), "{line}");
     assert!(line.contains("calls=5"), "the principal part still shows the operator's cap: {line}");

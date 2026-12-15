@@ -14,11 +14,11 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::{Arc, Mutex};
 
-use crate::store::{
-    Cursor, DeploymentRecord, GrantPatch, GrantRecord, MemStore, Query, QueryRow, RegistrationRecord,
-    SecretRotation, Store,
-};
 use crate::policy::Policy;
+use crate::store::{
+    Cursor, DeploymentRecord, GrantPatch, GrantRecord, MemStore, Query, QueryRow, RegistrationRecord, SecretRotation,
+    Store,
+};
 use crate::wasm_exec::{DeployOptions, Limits, VerbKind, WasmtimeExecutor};
 
 /// Wraps a store and counts `get_blob` calls per sha256.
@@ -49,12 +49,24 @@ impl CountingStore {
 }
 
 impl Store for CountingStore {
-    fn put_blob(&self, a: &str, b: &[u8]) -> io::Result<()> { self.inner.put_blob(a, b) }
-    fn put_data_blob(&self, a: &str, b: &[u8], pin: &crate::store::BlobPin) -> io::Result<()> { self.inner.put_data_blob(a, b, pin) }
-    fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> io::Result<crate::store::Reclaimed> { self.inner.release_blob_pins(scope, tree) }
-    fn discard_writer_temp(&self, pid: u32) -> io::Result<()> { self.inner.discard_writer_temp(pid) }
-    fn recount_blob_refs(&self) -> io::Result<()> { self.inner.recount_blob_refs() }
-    fn reclaim_unreferenced_blobs(&self) -> io::Result<crate::store::Reclaimed> { self.inner.reclaim_unreferenced_blobs() }
+    fn put_blob(&self, a: &str, b: &[u8]) -> io::Result<()> {
+        self.inner.put_blob(a, b)
+    }
+    fn put_data_blob(&self, a: &str, b: &[u8], pin: &crate::store::BlobPin) -> io::Result<()> {
+        self.inner.put_data_blob(a, b, pin)
+    }
+    fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> io::Result<crate::store::Reclaimed> {
+        self.inner.release_blob_pins(scope, tree)
+    }
+    fn discard_writer_temp(&self, pid: u32) -> io::Result<()> {
+        self.inner.discard_writer_temp(pid)
+    }
+    fn recount_blob_refs(&self) -> io::Result<()> {
+        self.inner.recount_blob_refs()
+    }
+    fn reclaim_unreferenced_blobs(&self) -> io::Result<crate::store::Reclaimed> {
+        self.inner.reclaim_unreferenced_blobs()
+    }
     fn get_blob_bounded(&self, a: &str, max: u64) -> io::Result<crate::store::BlobRead> {
         *self.reads.lock().unwrap().entry(a.to_string()).or_insert(0) += 1;
         let r = self.inner.get_blob_bounded(a, max)?;
@@ -63,59 +75,157 @@ impl Store for CountingStore {
         }
         Ok(r)
     }
-    fn put_deployment(&self, r: &DeploymentRecord) -> io::Result<()> { self.inner.put_deployment(r) }
-    fn deployments(&self) -> io::Result<Vec<DeploymentRecord>> { self.inner.deployments() }
-    fn deployment(&self, route: &str) -> io::Result<Option<DeploymentRecord>> { self.inner.deployment(route) }
-    fn delete_deployment(&self, r: &str) -> io::Result<()> { self.inner.delete_deployment(r) }
-    fn label(&self) -> &'static str { self.inner.label() }
-    fn backend_tag(&self) -> &'static str { self.inner.backend_tag() }
-    fn get_attrs(&self, p: &str) -> io::Result<crate::store::Attrs> { self.inner.get_attrs(p) }
-    fn put_attrs(&self, p: &str, a: &crate::store::Attrs) -> io::Result<()> { self.inner.put_attrs(p, a) }
-    fn put_attrs_batch(&self, w: &[(String, crate::store::Attrs)]) -> io::Result<()> { self.inner.put_attrs_batch(w) }
-    fn delete_attrs(&self, p: &str) -> io::Result<()> { self.inner.delete_attrs(p) }
-    fn object_cap(&self) -> Option<u64> { self.inner.object_cap() }
-    fn owner_object_count(&self, o: &str) -> std::io::Result<u64> { self.inner.owner_object_count(o) }
-    fn storage_cap(&self) -> Option<u64> { self.inner.storage_cap() }
-    fn owner_stored_bytes(&self, o: &str) -> std::io::Result<u64> { self.inner.owner_stored_bytes(o) }
-    fn put_attrs_owner_move(&self, p: &str, a: &crate::store::Attrs) -> std::io::Result<()> { self.inner.put_attrs_owner_move(p, a) }
-    fn recount_owner_objects(&self) -> std::io::Result<()> { self.inner.recount_owner_objects() }
-    fn list_objects(&self) -> io::Result<Vec<String>> { self.inner.list_objects() }
-    fn object_children(&self, parent: &str, after: Option<&str>, limit: usize) -> std::io::Result<(Vec<String>, Option<String>)> { self.inner.object_children(parent, after, limit) }
-    fn probe_foreign_descendant(&self, prefix: &str, owner: Option<&str>, bound: usize) -> std::io::Result<crate::store::Probe> { self.inner.probe_foreign_descendant(prefix, owner, bound) }
-    fn ordered_query_scans_prefix(&self) -> bool { self.inner.ordered_query_scans_prefix() }
-    fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> { self.inner.query(q) }
-    fn put_registration(&self, r: &RegistrationRecord) -> io::Result<()> { self.inner.put_registration(r) }
-    fn create_registration(&self, r: &RegistrationRecord, cap: usize) -> io::Result<bool> { self.inner.create_registration(r, cap) }
-    fn registrations(&self) -> io::Result<Vec<RegistrationRecord>> { self.inner.registrations() }
-    fn registration_present_shared(&self, id: &str) -> io::Result<Option<bool>> { self.inner.registration_present_shared(id) }
-    fn delete_registration(&self, id: &str) -> io::Result<()> { self.inner.delete_registration(id) }
-    fn put_grant(&self, r: &GrantRecord) -> io::Result<()> { self.inner.put_grant(r) }
+    fn put_deployment(&self, r: &DeploymentRecord) -> io::Result<()> {
+        self.inner.put_deployment(r)
+    }
+    fn deployments(&self) -> io::Result<Vec<DeploymentRecord>> {
+        self.inner.deployments()
+    }
+    fn deployment(&self, route: &str) -> io::Result<Option<DeploymentRecord>> {
+        self.inner.deployment(route)
+    }
+    fn delete_deployment(&self, r: &str) -> io::Result<()> {
+        self.inner.delete_deployment(r)
+    }
+    fn label(&self) -> &'static str {
+        self.inner.label()
+    }
+    fn backend_tag(&self) -> &'static str {
+        self.inner.backend_tag()
+    }
+    fn get_attrs(&self, p: &str) -> io::Result<crate::store::Attrs> {
+        self.inner.get_attrs(p)
+    }
+    fn put_attrs(&self, p: &str, a: &crate::store::Attrs) -> io::Result<()> {
+        self.inner.put_attrs(p, a)
+    }
+    fn put_attrs_batch(&self, w: &[(String, crate::store::Attrs)]) -> io::Result<()> {
+        self.inner.put_attrs_batch(w)
+    }
+    fn delete_attrs(&self, p: &str) -> io::Result<()> {
+        self.inner.delete_attrs(p)
+    }
+    fn object_cap(&self) -> Option<u64> {
+        self.inner.object_cap()
+    }
+    fn owner_object_count(&self, o: &str) -> std::io::Result<u64> {
+        self.inner.owner_object_count(o)
+    }
+    fn storage_cap(&self) -> Option<u64> {
+        self.inner.storage_cap()
+    }
+    fn owner_stored_bytes(&self, o: &str) -> std::io::Result<u64> {
+        self.inner.owner_stored_bytes(o)
+    }
+    fn put_attrs_owner_move(&self, p: &str, a: &crate::store::Attrs) -> std::io::Result<()> {
+        self.inner.put_attrs_owner_move(p, a)
+    }
+    fn recount_owner_objects(&self) -> std::io::Result<()> {
+        self.inner.recount_owner_objects()
+    }
+    fn list_objects(&self) -> io::Result<Vec<String>> {
+        self.inner.list_objects()
+    }
+    fn object_children(
+        &self,
+        parent: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> std::io::Result<(Vec<String>, Option<String>)> {
+        self.inner.object_children(parent, after, limit)
+    }
+    fn probe_foreign_descendant(
+        &self,
+        prefix: &str,
+        owner: Option<&str>,
+        bound: usize,
+    ) -> std::io::Result<crate::store::Probe> {
+        self.inner.probe_foreign_descendant(prefix, owner, bound)
+    }
+    fn ordered_query_scans_prefix(&self) -> bool {
+        self.inner.ordered_query_scans_prefix()
+    }
+    fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
+        self.inner.query(q)
+    }
+    fn put_registration(&self, r: &RegistrationRecord) -> io::Result<()> {
+        self.inner.put_registration(r)
+    }
+    fn create_registration(&self, r: &RegistrationRecord, cap: usize) -> io::Result<bool> {
+        self.inner.create_registration(r, cap)
+    }
+    fn registrations(&self) -> io::Result<Vec<RegistrationRecord>> {
+        self.inner.registrations()
+    }
+    fn registration_present_shared(&self, id: &str) -> io::Result<Option<bool>> {
+        self.inner.registration_present_shared(id)
+    }
+    fn delete_registration(&self, id: &str) -> io::Result<()> {
+        self.inner.delete_registration(id)
+    }
+    fn put_grant(&self, r: &GrantRecord) -> io::Result<()> {
+        self.inner.put_grant(r)
+    }
     fn create_grant_record(&self, r: &GrantRecord, now: u64, prune: usize, cap: usize) -> io::Result<Option<usize>> {
         self.inner.create_grant_record(r, now, prune, cap)
     }
     fn record_exchange(&self, id: &str, now: u64, r: Option<&SecretRotation>) -> io::Result<Option<GrantRecord>> {
         self.inner.record_exchange(id, now, r)
     }
-    fn consume_client_code(&self, h: &str) -> io::Result<Option<GrantRecord>> { self.inner.consume_client_code(h) }
-    fn set_initial_secret(&self, id: &str, now: u64, h: &str) -> io::Result<bool> { self.inner.set_initial_secret(id, now, h) }
+    fn consume_client_code(&self, h: &str) -> io::Result<Option<GrantRecord>> {
+        self.inner.consume_client_code(h)
+    }
+    fn set_initial_secret(&self, id: &str, now: u64, h: &str) -> io::Result<bool> {
+        self.inner.set_initial_secret(id, now, h)
+    }
     fn patch_grant_fields(&self, id: &str, subject: &str, now: u64, p: &GrantPatch) -> io::Result<Option<GrantRecord>> {
         self.inner.patch_grant_fields(id, subject, now, p)
     }
-    fn grants(&self) -> io::Result<Vec<GrantRecord>> { self.inner.grants() }
-    fn delete_grant(&self, id: &str) -> io::Result<()> { self.inner.delete_grant(id) }
-    fn grants_of_subject(&self, s: &str) -> io::Result<Vec<GrantRecord>> { self.inner.grants_of_subject(s) }
-    fn exchanged_grants_for_actor(&self, a: &str) -> io::Result<Vec<GrantRecord>> { self.inner.exchanged_grants_for_actor(a) }
-    fn grants_for_actor(&self, a: &str) -> io::Result<Vec<GrantRecord>> { self.inner.grants_for_actor(a) }
-    fn wipe_all(&self) -> io::Result<()> { self.inner.wipe_all() }
-    fn page_token_key(&self, fresh: &[u8; 32]) -> io::Result<zeroize::Zeroizing<[u8; 32]>> { self.inner.page_token_key(fresh) }
-    fn load_page_token_key(&self) -> io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> { self.inner.load_page_token_key() }
-    fn load_identity_key(&self) -> std::io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> { self.inner.load_identity_key() }
-    fn put_identity_key(&self, key: &[u8; 32], replace: bool) -> std::io::Result<zeroize::Zeroizing<[u8; 32]>> { self.inner.put_identity_key(key, replace) }
-    fn identity_key_id(&self) -> std::io::Result<Option<[u8; 32]>> { self.inner.identity_key_id() }
-    fn put_identity_key_id(&self, id: &[u8; 32]) -> std::io::Result<()> { self.inner.put_identity_key_id(id) }
-    fn identity_mode(&self) -> std::io::Result<Option<crate::identity::IdentityMode>> { self.inner.identity_mode() }
-    fn put_identity_mode(&self, mode: crate::identity::IdentityMode) -> std::io::Result<()> { self.inner.put_identity_mode(mode) }
-    fn checkpoint(&self, dest: &std::path::Path) -> io::Result<()> { self.inner.checkpoint(dest) }
+    fn grants(&self) -> io::Result<Vec<GrantRecord>> {
+        self.inner.grants()
+    }
+    fn delete_grant(&self, id: &str) -> io::Result<()> {
+        self.inner.delete_grant(id)
+    }
+    fn grants_of_subject(&self, s: &str) -> io::Result<Vec<GrantRecord>> {
+        self.inner.grants_of_subject(s)
+    }
+    fn exchanged_grants_for_actor(&self, a: &str) -> io::Result<Vec<GrantRecord>> {
+        self.inner.exchanged_grants_for_actor(a)
+    }
+    fn grants_for_actor(&self, a: &str) -> io::Result<Vec<GrantRecord>> {
+        self.inner.grants_for_actor(a)
+    }
+    fn wipe_all(&self) -> io::Result<()> {
+        self.inner.wipe_all()
+    }
+    fn page_token_key(&self, fresh: &[u8; 32]) -> io::Result<zeroize::Zeroizing<[u8; 32]>> {
+        self.inner.page_token_key(fresh)
+    }
+    fn load_page_token_key(&self) -> io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
+        self.inner.load_page_token_key()
+    }
+    fn load_identity_key(&self) -> std::io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
+        self.inner.load_identity_key()
+    }
+    fn put_identity_key(&self, key: &[u8; 32], replace: bool) -> std::io::Result<zeroize::Zeroizing<[u8; 32]>> {
+        self.inner.put_identity_key(key, replace)
+    }
+    fn identity_key_id(&self) -> std::io::Result<Option<[u8; 32]>> {
+        self.inner.identity_key_id()
+    }
+    fn put_identity_key_id(&self, id: &[u8; 32]) -> std::io::Result<()> {
+        self.inner.put_identity_key_id(id)
+    }
+    fn identity_mode(&self) -> std::io::Result<Option<crate::identity::IdentityMode>> {
+        self.inner.identity_mode()
+    }
+    fn put_identity_mode(&self, mode: crate::identity::IdentityMode) -> std::io::Result<()> {
+        self.inner.put_identity_mode(mode)
+    }
+    fn checkpoint(&self, dest: &std::path::Path) -> io::Result<()> {
+        self.inner.checkpoint(dest)
+    }
 }
 
 fn opts(media: &str) -> DeployOptions {
@@ -168,8 +278,12 @@ fn store_with_script_verbs(runner: &[u8], n: usize) -> (Arc<MemStore>, String) {
     let exec = WasmtimeExecutor::new(store.clone()).unwrap();
     let runner_sha = exec.register_script_runtime("text/javascript", runner).unwrap();
     for i in 0..n {
-        exec.deploy_source(&format!("blob:s{i}"), format!("function invoke(x){{ return \"{i}\"; }}").as_bytes(), opts("text/javascript"))
-            .unwrap();
+        exec.deploy_source(
+            &format!("blob:s{i}"),
+            format!("function invoke(x){{ return \"{i}\"; }}").as_bytes(),
+            opts("text/javascript"),
+        )
+        .unwrap();
     }
     (store, runner_sha)
 }
@@ -369,10 +483,18 @@ fn blob_read_total_reads_per_load_do_not_grow_with_script_verbs() {
         let js_sha = exec.register_script_runtime("text/javascript", &js).unwrap();
         let py_sha = exec.register_script_runtime("text/x-python", &py).unwrap();
         for i in 0..n {
-            exec.deploy_source(&format!("blob:js{i}"), format!("function invoke(x){{ return \"{i}\"; }}").as_bytes(), opts("text/javascript"))
-                .unwrap();
-            exec.deploy_source(&format!("blob:py{i}"), format!("def invoke(x):\n    return \"{i}\"\n").as_bytes(), opts("text/x-python"))
-                .unwrap();
+            exec.deploy_source(
+                &format!("blob:js{i}"),
+                format!("function invoke(x){{ return \"{i}\"; }}").as_bytes(),
+                opts("text/javascript"),
+            )
+            .unwrap();
+            exec.deploy_source(
+                &format!("blob:py{i}"),
+                format!("def invoke(x):\n    return \"{i}\"\n").as_bytes(),
+                opts("text/x-python"),
+            )
+            .unwrap();
         }
         for i in 0..2 {
             exec.deploy(&format!("blob:rs{i}"), &component(i), opts("application/wasm")).unwrap();
@@ -384,7 +506,10 @@ fn blob_read_total_reads_per_load_do_not_grow_with_script_verbs() {
         assert!(exec.verb_info(&format!("blob:js{}", n - 1)).is_some(), "n={n}: a JS verb is indexed");
         assert!(exec.verb_info(&format!("blob:py{}", n - 1)).is_some(), "n={n}: a Python verb is indexed");
         assert!(exec.verb_info("blob:rs1").is_some(), "n={n}: a Rust verb is indexed");
-        assert!(counting.reads_of(&js_sha) <= 1 && counting.reads_of(&py_sha) <= 1, "n={n}: each runner is read at most once");
+        assert!(
+            counting.reads_of(&js_sha) <= 1 && counting.reads_of(&py_sha) <= 1,
+            "n={n}: each runner is read at most once"
+        );
         assert_each_blob_read_at_most_once(&counting, &format!("load with {n} script verbs per tier"));
         totals.push(counting.snapshot().values().sum::<usize>());
     }
@@ -440,12 +565,18 @@ fn refresh_route_with_pattern_does_not_self_deadlock() {
     std::thread::spawn(move || {
         let _ = tx.send(bb.refresh_definitions("wild/7:go"));
     });
-    let r = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("refresh_definitions hung (reconcile guard re-entered)");
+    let r = rx
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("refresh_definitions hung (reconcile guard re-entered)");
     r.unwrap();
     // A peer redeploys the pattern; only a pattern-refreshing re-read of the INSTANCE path sees it.
     a.deploy("wild/{id}:go", &component(3), opts("application/wasm")).unwrap();
     b.refresh_held("wild/7:go").unwrap();
-    assert_ne!(b.verb_code("wild/{id}:go").unwrap().0, component(3), "an exact-only refresh must not touch the pattern");
+    assert_ne!(
+        b.verb_code("wild/{id}:go").unwrap().0,
+        component(3),
+        "an exact-only refresh must not touch the pattern"
+    );
     b.refresh_definitions("wild/7:go").unwrap();
     assert_eq!(b.verb_code("wild/{id}:go").unwrap().0, component(3), "the defining pattern was refreshed");
 }
@@ -479,7 +610,8 @@ fn refresh_held_within(b: &Arc<WasmtimeExecutor>, route: &str, within: std::time
     std::thread::spawn(move || {
         let _ = tx.send(bb.refresh_held(&r));
     });
-    rx.recv_timeout(within).expect("refresh_held waited on the reconcile mutex held by a running reconcile (restact#1177)")
+    rx.recv_timeout(within)
+        .expect("refresh_held waited on the reconcile mutex held by a running reconcile (restact#1177)")
 }
 
 /// A peer node's registry (`b`) starts stale; `a` deploys `route` as `component(i)`.

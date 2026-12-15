@@ -60,8 +60,7 @@ fn validate_accessor_kind(route: &str, kind: VerbKind) -> std::result::Result<()
 fn validate_verb_name(route: &str) -> std::result::Result<(), DeployError> {
     let (_object_path, verb) = split_route(route);
     let mut chars = verb.chars();
-    let ok = matches!(chars.next(), Some(c) if c.is_ascii_lowercase())
-        && chars.all(|c| c.is_ascii_alphanumeric());
+    let ok = matches!(chars.next(), Some(c) if c.is_ascii_lowercase()) && chars.all(|c| c.is_ascii_alphanumeric());
     if !ok {
         return Err(DeployError::InvalidAccessor(format!(
             "verb name '{verb}' is not a valid identifier (camelCase: [a-z][a-zA-Z0-9]*)"
@@ -159,10 +158,7 @@ fn validate_http_calls(
 /// (403) half — `llm_refusal`'s purity arm, ordered ahead of the grant check
 /// — is the sole D4.1 producer for a source-language `function`/`view`
 /// instead.
-fn validate_function_llm_purity(
-    kind: VerbKind,
-    imports: &[String],
-) -> std::result::Result<(), DeployError> {
+fn validate_function_llm_purity(kind: VerbKind, imports: &[String]) -> std::result::Result<(), DeployError> {
     if kind == VerbKind::Function && declares_llm(imports) {
         return Err(DeployError::FunctionEffectfulImport(
             "a function may not import the effectful rest-act:plugin/llm typed-connector \
@@ -185,10 +181,7 @@ pub(crate) fn effective_llm_grant(kind: VerbKind, imports: &[String], grant_llm:
 /// a dynamic edge can't be statically checked by `validate_function_call_edges`,
 /// so the purity contradiction (C2) is rejected up front rather than left to
 /// the runtime function→action refusal alone.
-fn validate_call_patterns(
-    kind: VerbKind,
-    allowed_calls: &HashSet<String>,
-) -> std::result::Result<(), DeployError> {
+fn validate_call_patterns(kind: VerbKind, allowed_calls: &HashSet<String>) -> std::result::Result<(), DeployError> {
     for callee in allowed_calls {
         // Any token CONTAINING a `*` is held to the pattern grammar — a partial
         // glob like `rooms/*:accept` would otherwise be stored as a dead literal
@@ -286,7 +279,10 @@ pub(crate) const WRITE_RACE_DETAIL: &str = "the verb changed while this write wa
 
 impl PreparedReplace {
     /// A component compiled (or refused) under the scheduler from the bytes whose sha256 is `sha256`.
-    pub(crate) fn compiled(sha256: String, outcome: std::result::Result<crate::compile_cache::Loaded, DeployError>) -> Self {
+    pub(crate) fn compiled(
+        sha256: String,
+        outcome: std::result::Result<crate::compile_cache::Loaded, DeployError>,
+    ) -> Self {
         PreparedReplace(ReplaceKind::Compiled { sha256, outcome })
     }
 
@@ -401,14 +397,20 @@ impl WasmtimeExecutor {
         hint: Option<PreparedReplace>,
     ) -> std::result::Result<PreparedDeploy, DeployError> {
         match hint {
-            Some(PreparedReplace(ReplaceKind::Prepared { key, result })) if key == ReplaceKey::new(want_wasm, bytes, opts) => result,
+            Some(PreparedReplace(ReplaceKind::Prepared { key, result }))
+                if key == ReplaceKey::new(want_wasm, bytes, opts) =>
+            {
+                result
+            }
             Some(PreparedReplace(ReplaceKind::Compiled { sha256, outcome })) if want_wasm => {
                 if sha256 != sha256_hex(bytes) {
                     return Err(DeployError::Busy(WRITE_RACE_DETAIL.to_string()));
                 }
                 self.prepare_wasm_with(route, bytes, opts, Some(outcome?))
             }
-            Some(PreparedReplace(ReplaceKind::NoPlan | ReplaceKind::Unplanned | ReplaceKind::Recheck { .. })) if want_wasm => {
+            Some(PreparedReplace(ReplaceKind::NoPlan | ReplaceKind::Unplanned | ReplaceKind::Recheck { .. }))
+                if want_wasm =>
+            {
                 Err(DeployError::Busy(WRITE_RACE_DETAIL.to_string()))
             }
             _ => self.prepare_deploy(route, bytes, want_wasm, opts),
@@ -492,18 +494,25 @@ impl WasmtimeExecutor {
             PreparedDeploy(Prepared::Wasm { pre, imports, charge }) => {
                 self.commit_wasm(route, sha256_hex(bytes), Some(bytes), pre, charge, imports, opts, edges)
             }
-            PreparedDeploy(Prepared::Source { runtime }) => {
-                self.commit_source(route, bytes, runtime, opts, edges)
-            }
+            PreparedDeploy(Prepared::Source { runtime }) => self.commit_source(route, bytes, runtime, opts, edges),
         }
     }
 
     /// The action-call set (ADR-0043) and the owner each exact edge reaches (ADR-0197), from one resolve per edge; a
     /// pattern or an unresolved edge pins no one, and `Keep` carries both stored values forward.
-    fn edge_records(&self, kind: VerbKind, allowed_calls: &HashSet<String>, edges: EdgeKinds) -> (HashSet<String>, std::collections::BTreeMap<String, String>) {
+    fn edge_records(
+        &self,
+        kind: VerbKind,
+        allowed_calls: &HashSet<String>,
+        edges: EdgeKinds,
+    ) -> (HashSet<String>, std::collections::BTreeMap<String, String>) {
         match edges {
             EdgeKinds::Keep(kept, owners) => (
-                if kind == VerbKind::Action { kept.into_iter().filter(|c| allowed_calls.contains(c)).collect() } else { HashSet::new() },
+                if kind == VerbKind::Action {
+                    kept.into_iter().filter(|c| allowed_calls.contains(c)).collect()
+                } else {
+                    HashSet::new()
+                },
                 owners.into_iter().filter(|(c, _)| allowed_calls.contains(c)).collect(),
             ),
             EdgeKinds::Record => {
@@ -599,9 +608,7 @@ impl WasmtimeExecutor {
         // amendment item 9's precedent). Ahead of the D4 function-purity
         // check below: on a token-less host EVERY kind is refused for this
         // import, not just `function`.
-        if declares_llm(&imports)
-            && !crate::egress::llm_connector_available(self.ctx.egress_config())
-        {
+        if declares_llm(&imports) && !crate::egress::llm_connector_available(self.ctx.egress_config()) {
             let bad = imports
                 .iter()
                 .find(|i| i.starts_with("rest-act:plugin/llm"))
@@ -618,7 +625,9 @@ impl WasmtimeExecutor {
             }
             // The imports do not make a verb an HTTP one; its deployment does.
             if opts.http.is_none() {
-                return Err(DeployError::InvalidInput(format!("the component imports {bad} but is deployed without the http parameter (http=true)")));
+                return Err(DeployError::InvalidInput(format!(
+                    "the component imports {bad} but is deployed without the http parameter (http=true)"
+                )));
             }
         }
         // D4 (ADR-0095): a function may not even DECLARE the effectful `llm`
@@ -640,7 +649,11 @@ impl WasmtimeExecutor {
     /// (`disallowed-import`, naming it), and so is a component that links but lacks the world's
     /// `invoke` export (`invalid-component`). On success the pre-instantiation is returned so the
     /// caller can warm the cache without linking twice.
-    fn link_check(&self, component: &Component, imports: &[String]) -> std::result::Result<Option<VerbPre>, DeployError> {
+    fn link_check(
+        &self,
+        component: &Component,
+        imports: &[String],
+    ) -> std::result::Result<Option<VerbPre>, DeployError> {
         // The linker accepts an import whose instance type is empty even when the host defines
         // nothing under that name, so an unknown host interface is refused here by name.
         if let Some(i) = undefined_host_interface(imports) {
@@ -671,7 +684,9 @@ impl WasmtimeExecutor {
             PreparedDeploy(Prepared::Wasm { pre, imports, charge }) => {
                 self.commit_wasm(route, sha256.to_string(), None, pre, charge, imports, opts, edges)
             }
-            PreparedDeploy(Prepared::Source { .. }) => Err(DeployError::Internal("a stored-code commit takes a component".into())),
+            PreparedDeploy(Prepared::Source { .. }) => {
+                Err(DeployError::Internal("a stored-code commit takes a component".into()))
+            }
         }
     }
 
@@ -723,8 +738,16 @@ impl WasmtimeExecutor {
         let granted_data = declares_data(&imports) && grant_data;
         let granted_event = declares_event(&imports) && grant_event;
         let granted_llm = effective_llm_grant(kind, &imports, grant_llm);
-        crate::http_verb::check_record(route, matches!(kind, VerbKind::Action), http.as_ref(), &requires, &policy.execute, &policy.owner, granted_llm && http.as_ref().is_some_and(|h| h.verify.is_some()))
-            .map_err(DeployError::InvalidInput)?;
+        crate::http_verb::check_record(
+            route,
+            matches!(kind, VerbKind::Action),
+            http.as_ref(),
+            &requires,
+            &policy.execute,
+            &policy.owner,
+            granted_llm && http.as_ref().is_some_and(|h| h.verify.is_some()),
+        )
+        .map_err(DeployError::InvalidInput)?;
 
         // The record previously stored at THIS exact route, if any (ADR-0089's
         // extension of the pre-existing `prior_props` hook — the one cross-deploy
@@ -740,17 +763,22 @@ impl WasmtimeExecutor {
             Ok(r) => r,
             Err(e) => {
                 tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "deploy: the verb's record could not be read: {e}");
-                return Err(DeployError::Unavailable("the verb's record could not be read from the store; retry".into()));
+                return Err(DeployError::Unavailable(
+                    "the verb's record could not be read from the store; retry".into(),
+                ));
             }
         };
-        let prior_props: Vec<PropertyDefRecord> =
-            prior_rec
-                .as_ref()
-                .map(|r| {
-                    // ADR-0111 F5: a legacy stored `$`- or `@`-named declaration stays inert across redeploys.
-                    r.data_properties.iter().filter(|p| !crate::wasm_exec::props::is_reserved_property(&p.name)).cloned().collect()
-                })
-                .unwrap_or_default();
+        let prior_props: Vec<PropertyDefRecord> = prior_rec
+            .as_ref()
+            .map(|r| {
+                // ADR-0111 F5: a legacy stored `$`- or `@`-named declaration stays inert across redeploys.
+                r.data_properties
+                    .iter()
+                    .filter(|p| !crate::wasm_exec::props::is_reserved_property(&p.name))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
 
         // Persist: content-addressed blob + deployment record.
         let mut calls: Vec<String> = allowed_calls.iter().cloned().collect();
@@ -845,7 +873,12 @@ impl WasmtimeExecutor {
                 granted_data,
                 granted_event,
                 granted_llm,
-                declared: DeclaredGrants { compose: grant_compose, data: grant_data, event: grant_event, llm: grant_llm },
+                declared: DeclaredGrants {
+                    compose: grant_compose,
+                    data: grant_data,
+                    event: grant_event,
+                    llm: grant_llm,
+                },
                 source_media_type: source_media_type.to_string(),
                 source_sha256: None,
                 produces,
@@ -926,7 +959,8 @@ impl WasmtimeExecutor {
             data: None,
             request: None,
         };
-        let (r, store, _) = instantiate_and_call(&self.ctx.engine, &pre, state, deadline, self.ctx.tick_ms, limits.fuel, payload);
+        let (r, store, _) =
+            instantiate_and_call(&self.ctx.engine, &pre, state, deadline, self.ctx.tick_ms, limits.fuel, payload);
         // The trusted runner calls constantly, so a trap's stale gap is small and the flat deploy cost absorbs it.
         let consumed = limits.fuel.saturating_sub(store.get_fuel().unwrap_or(0));
         #[cfg(test)]
@@ -1098,8 +1132,16 @@ impl WasmtimeExecutor {
         // grant is declared (the upload handler, bootstrap seeding), so a policy or code re-save
         // carries the stored declaration through.
         let granted_llm = effective_llm_grant(kind, &runtime.imports, grant_llm);
-        crate::http_verb::check_record(route, matches!(kind, VerbKind::Action), http.as_ref(), &requires, &policy.execute, &policy.owner, granted_llm && http.as_ref().is_some_and(|h| h.verify.is_some()))
-            .map_err(DeployError::InvalidInput)?;
+        crate::http_verb::check_record(
+            route,
+            matches!(kind, VerbKind::Action),
+            http.as_ref(),
+            &requires,
+            &policy.execute,
+            &policy.owner,
+            granted_llm && http.as_ref().is_some_and(|h| h.verify.is_some()),
+        )
+        .map_err(DeployError::InvalidInput)?;
 
         // Store the source (content-addressed) only once the record is accepted; the
         // executable is the shared runner, already in the blob store + pre-cache.
@@ -1118,17 +1160,22 @@ impl WasmtimeExecutor {
             Ok(r) => r,
             Err(e) => {
                 tracing::error!(target: crate::telemetry::facade::TARGET_MGMT, "deploy: the verb's record could not be read: {e}");
-                return Err(DeployError::Unavailable("the verb's record could not be read from the store; retry".into()));
+                return Err(DeployError::Unavailable(
+                    "the verb's record could not be read from the store; retry".into(),
+                ));
             }
         };
-        let prior_props: Vec<PropertyDefRecord> =
-            prior_rec
-                .as_ref()
-                .map(|r| {
-                    // ADR-0111 F5: a legacy stored `$`- or `@`-named declaration stays inert across redeploys.
-                    r.data_properties.iter().filter(|p| !crate::wasm_exec::props::is_reserved_property(&p.name)).cloned().collect()
-                })
-                .unwrap_or_default();
+        let prior_props: Vec<PropertyDefRecord> = prior_rec
+            .as_ref()
+            .map(|r| {
+                // ADR-0111 F5: a legacy stored `$`- or `@`-named declaration stays inert across redeploys.
+                r.data_properties
+                    .iter()
+                    .filter(|p| !crate::wasm_exec::props::is_reserved_property(&p.name))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
 
         let mut calls: Vec<String> = allowed_calls.iter().cloned().collect();
         calls.sort();
@@ -1211,7 +1258,12 @@ impl WasmtimeExecutor {
                 granted_data,
                 granted_event,
                 granted_llm,
-                declared: DeclaredGrants { compose: grant_compose, data: grant_data, event: grant_event, llm: grant_llm },
+                declared: DeclaredGrants {
+                    compose: grant_compose,
+                    data: grant_data,
+                    event: grant_event,
+                    llm: grant_llm,
+                },
                 source_media_type: source_media_type.clone(),
                 produces,
                 description,
@@ -1384,13 +1436,18 @@ mod tests {
         }))
         .unwrap();
         let layer = crate::telemetry::test_capture::CaptureLayer::new();
-        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer.clone()), || drop_unstored_history(&store, &mut rec));
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer.clone()), || {
+            drop_unstored_history(&store, &mut rec)
+        });
         assert_eq!(rec.history.len(), 1, "only the entry whose code is stored stays");
-        let lines: Vec<String> = layer.events().into_iter().map(|e| e.fields.get("message").cloned().unwrap_or_default()).collect();
+        let lines: Vec<String> =
+            layer.events().into_iter().map(|e| e.fields.get("message").cloned().unwrap_or_default()).collect();
         assert_eq!(lines, ["warning: dropped 2 history entries of 'o/{id}:v' whose code is no longer stored"]);
         let mut again = rec.clone();
         let quiet = crate::telemetry::test_capture::CaptureLayer::new();
-        tracing::subscriber::with_default(tracing_subscriber::registry().with(quiet.clone()), || drop_unstored_history(&store, &mut again));
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(quiet.clone()), || {
+            drop_unstored_history(&store, &mut again)
+        });
         assert!(quiet.events().is_empty(), "nothing dropped, nothing logged");
     }
 
@@ -1432,12 +1489,9 @@ mod tests {
         assert!(validate_function_llm_purity(VerbKind::Action, &without_llm).is_ok());
         assert!(validate_function_llm_purity(VerbKind::Function, &without_llm).is_ok());
 
-        let err = validate_function_llm_purity(VerbKind::Function, &with_llm)
-            .expect_err("function + llm import must refuse");
-        assert!(
-            matches!(&err, DeployError::FunctionEffectfulImport(m) if m.contains("typed-connector")),
-            "{err}"
-        );
+        let err =
+            validate_function_llm_purity(VerbKind::Function, &with_llm).expect_err("function + llm import must refuse");
+        assert!(matches!(&err, DeployError::FunctionEffectfulImport(m) if m.contains("typed-connector")), "{err}");
     }
 
     #[test]
@@ -1476,8 +1530,7 @@ mod tests {
 
         // The SAME component deployed as an action succeeds — the refusal is
         // about the DECLARED import + KIND, not the bytes.
-        exec.deploy("d4:probe", &wasm, opts(VerbKind::Action, true))
-            .expect("action importing llm must deploy");
+        exec.deploy("d4:probe", &wasm, opts(VerbKind::Action, true)).expect("action importing llm must deploy");
     }
 
     #[test]
@@ -1491,9 +1544,7 @@ mod tests {
         // (persistence across a restart), so configure it out of the way.
         exec1.set_egress_config(configured_egress());
         let wasm = component_importing("rest-act:plugin/llm@0.1.0");
-        exec1
-            .deploy("restart:probe", &wasm, opts(VerbKind::Action, true))
-            .expect("deploy with llm granted");
+        exec1.deploy("restart:probe", &wasm, opts(VerbKind::Action, true)).expect("deploy with llm granted");
         let before = exec1.verb_info("restart:probe").expect("deployed");
         assert!(before.granted_llm, "freshly deployed grant must be true");
 
@@ -1519,15 +1570,10 @@ mod tests {
         let wasm = component_importing("rest-act:plugin/llm@0.1.0");
         match exec.deploy("d8:probe", &wasm, opts(VerbKind::Action, true)) {
             Err(DeployError::DisallowedImport(bad)) => {
-                assert!(
-                    bad.starts_with("rest-act:plugin/llm"),
-                    "the refused import must be named, got {bad:?}"
-                );
+                assert!(bad.starts_with("rest-act:plugin/llm"), "the refused import must be named, got {bad:?}");
             }
             Err(other) => panic!("expected DisallowedImport, got {other:?}"),
-            Ok(_) => panic!(
-                "a component importing llm must be refused at upload on a token-less host"
-            ),
+            Ok(_) => panic!("a component importing llm must be refused at upload on a token-less host"),
         }
     }
 
@@ -1575,8 +1621,7 @@ mod tests {
             // `granted_llm` deliberately ABSENT — the exact shape a record
             // persisted before ADR-0095 existed has.
         });
-        let rec: DeploymentRecord =
-            serde_json::from_value(json).expect("a pre-ADR-0095 record must still deserialize");
+        let rec: DeploymentRecord = serde_json::from_value(json).expect("a pre-ADR-0095 record must still deserialize");
         assert!(
             !rec.granted_llm,
             "an absent granted_llm must default to false, never true — a spend-bearing \
@@ -1599,17 +1644,13 @@ mod tests {
             "wall_clock_ms": 1,
             // `description` deliberately ABSENT.
         });
-        let rec: DeploymentRecord = serde_json::from_value(json)
-            .expect("a pre-ADR-0102 record must still deserialize");
+        let rec: DeploymentRecord = serde_json::from_value(json).expect("a pre-ADR-0102 record must still deserialize");
         assert_eq!(
             rec.description, None,
             "an absent description must reload as none, as a pre-grant record reloads as \
              not granted"
         );
-        assert!(
-            rec.input_schema.is_none() && rec.output_schema.is_none(),
-            "absent schemas must reload as none"
-        );
+        assert!(rec.input_schema.is_none() && rec.output_schema.is_none(), "absent schemas must reload as none");
     }
 
     /// ADR-0102 T6 (persistence, half 2): a description survives a durable
@@ -1642,9 +1683,7 @@ mod tests {
         let store_b: Arc<dyn VerbStore> =
             Arc::new(crate::store::FsStore::open(dir.path()).expect("reopen FsStore (node B)"));
         let node_b = WasmtimeExecutor::new(store_b).expect("node B (simulated restart)");
-        let info = node_b
-            .verb_info("persist:desc")
-            .expect("persist:desc reloaded on node B");
+        let info = node_b.verb_info("persist:desc").expect("persist:desc reloaded on node B");
         assert_eq!(
             info.description.as_deref(),
             Some("Counts the words."),
@@ -1673,16 +1712,12 @@ mod tests {
     #[test]
     fn description_survives_a_reload_for_a_source_backed_verb_too() {
         let repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
-        let runner_path =
-            repo_root.join("examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+        let runner_path = repo_root.join("examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
         let runner_bytes = match std::fs::read(&runner_path) {
             Ok(b) => b,
             Err(_) => {
                 if std::env::var("RESTACT_REQUIRE_JS").as_deref() == Ok("1") {
-                    panic!(
-                        "RESTACT_REQUIRE_JS=1 but js-runner unavailable at {}",
-                        runner_path.display()
-                    );
+                    panic!("RESTACT_REQUIRE_JS=1 but js-runner unavailable at {}", runner_path.display());
                 }
                 eprintln!("  (skip) js-runner unavailable");
                 return;
@@ -1693,16 +1728,12 @@ mod tests {
         let store_a: Arc<dyn VerbStore> =
             Arc::new(crate::store::FsStore::open(dir.path()).expect("open FsStore (node A)"));
         let node_a = WasmtimeExecutor::new(store_a).expect("node A");
-        node_a
-            .register_script_runtime("text/javascript", &runner_bytes)
-            .expect("register js runtime");
+        node_a.register_script_runtime("text/javascript", &runner_bytes).expect("register js runtime");
         let mut o = opts(VerbKind::Action, false);
         o.source_media_type = "text/javascript".to_string();
         o.description = Some("Counts the words (source).".to_string());
         let src = br#"function invoke(i){ return "ok"; }"#;
-        node_a
-            .deploy_source("persist:jsdesc", src, o)
-            .expect("deploy_source with description");
+        node_a.deploy_source("persist:jsdesc", src, o).expect("deploy_source with description");
         drop(node_a);
 
         // A source verb's runtime is re-affirmed from the persisted record
@@ -1712,9 +1743,7 @@ mod tests {
         let store_b: Arc<dyn VerbStore> =
             Arc::new(crate::store::FsStore::open(dir.path()).expect("reopen FsStore (node B)"));
         let node_b = WasmtimeExecutor::new(store_b).expect("node B (simulated restart)");
-        let info = node_b
-            .verb_info("persist:jsdesc")
-            .expect("persist:jsdesc reloaded on node B");
+        let info = node_b.verb_info("persist:jsdesc").expect("persist:jsdesc reloaded on node B");
         assert_eq!(
             info.description.as_deref(),
             Some("Counts the words (source)."),
@@ -1759,8 +1788,16 @@ mod tests {
         assert!(matches!(r, Err(DeployError::InvalidSource(_))), "{:?}", r.as_ref().err());
         let big_spent = take_validation_spend().expect("ran validation");
         assert!(big_spent > crate::DEPLOY_FUEL, "a large failing source must exceed the flat cost, got {big_spent}");
-        assert_eq!(crate::management::validation_charge(big_spent), big_spent, "the debit is the consumed fuel when it exceeds the floor");
-        assert_eq!(crate::management::validation_charge(spent), crate::DEPLOY_FUEL, "a small source is charged the floor");
+        assert_eq!(
+            crate::management::validation_charge(big_spent),
+            big_spent,
+            "the debit is the consumed fuel when it exceeds the floor"
+        );
+        assert_eq!(
+            crate::management::validation_charge(spent),
+            crate::DEPLOY_FUEL,
+            "a small source is charged the floor"
+        );
 
         // Two preparations in one request (a hint that is re-prepared) pay for both. Each run's fuel differs by a few steps
         // with the instance's random seed, so the amounts are checked against the run that produced them: the ledger holds

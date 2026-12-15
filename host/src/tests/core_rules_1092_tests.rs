@@ -19,9 +19,9 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 use crate::app_state::AppState;
+use crate::store::{MemStore, Store};
 use crate::tests::grants_tests::{backends, token, uniq, SECRET};
 use crate::tests::sec_principal_tests::{build, rq, stock, trusted_x_user, Cfg, OidcKey};
-use crate::store::{MemStore, Store};
 use crate::wasm_exec::WasmtimeExecutor;
 
 // =========================================================================
@@ -29,7 +29,8 @@ use crate::wasm_exec::WasmtimeExecutor;
 // =========================================================================
 
 fn runner_path() -> std::path::PathBuf {
-    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm")
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm")
 }
 
 fn have_runner() -> bool {
@@ -71,7 +72,10 @@ fn native(
     kind: crate::wasm_exec::VerbKind,
     produces: Option<&str>,
     granted_data: bool,
-    h: impl Fn(&mut crate::wasm_exec::NativeCtx) -> Result<Vec<u8>, crate::wasm_exec::InvocationError> + Send + Sync + 'static,
+    h: impl Fn(&mut crate::wasm_exec::NativeCtx) -> Result<Vec<u8>, crate::wasm_exec::InvocationError>
+        + Send
+        + Sync
+        + 'static,
 ) {
     let mut spec = crate::wasm_exec::NativeVerbSpec::new(kind, crate::policy::Policy::default_for("anonymous"));
     spec.granted_data = granted_data;
@@ -92,11 +96,18 @@ fn read_set_state(events: bool, isolation: bool) -> Arc<AppState> {
         store.put_attrs(p, &attrs).unwrap();
     }
     let exec = WasmtimeExecutor::new(store).expect("executor");
-    native(&exec, "probe:view", crate::wasm_exec::VerbKind::Function, Some(crate::discovery::PRESENTATION_MEDIA_TYPE), true, |ctx| {
-        let _ = ctx.get_at("pub/1", "k");
-        let _ = ctx.get_at("pub/2", "k");
-        Ok(b"{}".to_vec())
-    });
+    native(
+        &exec,
+        "probe:view",
+        crate::wasm_exec::VerbKind::Function,
+        Some(crate::discovery::PRESENTATION_MEDIA_TYPE),
+        true,
+        |ctx| {
+            let _ = ctx.get_at("pub/1", "k");
+            let _ = ctx.get_at("pub/2", "k");
+            Ok(b"{}".to_vec())
+        },
+    );
     state_with(exec, events, isolation)
 }
 
@@ -126,7 +137,10 @@ async fn c1092_read_set_headers_absent_when_eventing_is_off() {
     let st = read_set_state(false, false);
     assert!(!advertises_targeted_invalidation(&st).await, "control: eventing off withholds the token");
     let (exact, coarse) = read_set_headers(&st).await;
-    assert!(!exact && !coarse, "no Restact-Read-Set(-Coarse) without the advertisement (exact={exact}, coarse={coarse})");
+    assert!(
+        !exact && !coarse,
+        "no Restact-Read-Set(-Coarse) without the advertisement (exact={exact}, coarse={coarse})"
+    );
 }
 
 /// RED: under process isolation the token is withheld (the worker's reads never reach the parent),
@@ -135,7 +149,10 @@ async fn c1092_read_set_headers_absent_under_process_isolation() {
     let st = read_set_state(true, true);
     assert!(!advertises_targeted_invalidation(&st).await, "control: process isolation withholds the token");
     let (exact, coarse) = read_set_headers(&st).await;
-    assert!(!exact && !coarse, "no Restact-Read-Set(-Coarse) without the advertisement (exact={exact}, coarse={coarse})");
+    assert!(
+        !exact && !coarse,
+        "no Restact-Read-Set(-Coarse) without the advertisement (exact={exact}, coarse={coarse})"
+    );
 }
 
 /// Already holds - pins it: eventing on, in-process: advertised AND emitted, with the exact value.
@@ -175,18 +192,31 @@ async fn c1092_coarse_read_set_header_absent_when_eventing_is_off() {
             store.put_attrs(&format!("wide/{i}"), &attrs).unwrap();
         }
         let exec = WasmtimeExecutor::new(store).expect("executor");
-        native(&exec, "probe:view", crate::wasm_exec::VerbKind::Function, Some(crate::discovery::PRESENTATION_MEDIA_TYPE), true, |ctx| {
-            for i in 0..40 {
-                let _ = ctx.get_at(&format!("wide/{i}"), "k");
-            }
-            Ok(b"{}".to_vec())
-        });
+        native(
+            &exec,
+            "probe:view",
+            crate::wasm_exec::VerbKind::Function,
+            Some(crate::discovery::PRESENTATION_MEDIA_TYPE),
+            true,
+            |ctx| {
+                for i in 0..40 {
+                    let _ = ctx.get_at(&format!("wide/{i}"), "k");
+                }
+                Ok(b"{}".to_vec())
+            },
+        );
         let st = state_with(exec, events, false);
         let (exact, coarse) = read_set_headers(&st).await;
         if events {
-            assert!(coarse && !exact, "control (eventing on): overflow answers the coarse header (exact={exact}, coarse={coarse})");
+            assert!(
+                coarse && !exact,
+                "control (eventing on): overflow answers the coarse header (exact={exact}, coarse={coarse})"
+            );
         } else {
-            assert!(!exact && !coarse, "eventing off: no read-set header of either form (exact={exact}, coarse={coarse})");
+            assert!(
+                !exact && !coarse,
+                "eventing off: no read-set header of either form (exact={exact}, coarse={coarse})"
+            );
         }
     }
 }
@@ -252,18 +282,28 @@ async fn c1092_oidc_delegated_aud_is_401_when_delegation_is_off() {
     for b in backends() {
         let n = b.name;
         let st = build(b.store.clone(), Cfg { oidc: Some(key.jwks.clone()), off: true, ..Cfg::default() });
-        let ok = stock(&st, "GET", &format!("/v1/{}", uniq("c1092")), Some(&key.token("alice@example.com")), &[], None).await;
+        let ok = stock(&st, "GET", &format!("/v1/{}", uniq("c1092")), Some(&key.token("alice@example.com")), &[], None)
+            .await;
         assert_ne!(ok.status, StatusCode::UNAUTHORIZED, "[{n}] control: an ordinary OIDC token is served: {}", ok.text);
         for (what, extra) in [
             ("[configured, delegated]", json!(["restact-test", crate::auth::DELEGATED_AUD])),
             ("[delegated, configured]", json!([crate::auth::DELEGATED_AUD, "restact-test"])),
             ("[configured, other, delegated]", json!(["restact-test", "other", crate::auth::DELEGATED_AUD])),
         ] {
-            let r = stock(&st, "GET", &format!("/v1/{}", uniq("c1092")), Some(&oidc_delegated(&key, extra)), &[], None).await;
+            let r = stock(&st, "GET", &format!("/v1/{}", uniq("c1092")), Some(&oidc_delegated(&key, extra)), &[], None)
+                .await;
             assert_401(&r, &format!("[{n}] oidc {what}"));
         }
         // Not the configured audience at all: refused for that reason today (already holds).
-        let r = stock(&st, "GET", &format!("/v1/{}", uniq("c1092")), Some(&oidc_delegated(&key, json!(crate::auth::DELEGATED_AUD))), &[], None).await;
+        let r = stock(
+            &st,
+            "GET",
+            &format!("/v1/{}", uniq("c1092")),
+            Some(&oidc_delegated(&key, json!(crate::auth::DELEGATED_AUD))),
+            &[],
+            None,
+        )
+        .await;
         assert_401(&r, &format!("[{n}] oidc string delegated aud only"));
     }
 }
@@ -276,7 +316,15 @@ async fn c1092_oidc_delegated_aud_is_401_when_delegation_is_live_too() {
         let n = b.name;
         let st = build(b.store.clone(), Cfg { oidc: Some(key.jwks.clone()), ..Cfg::default() });
         assert!(crate::tests::sec_principal_tests::grants_mounted(&st), "[{n}] control: delegation is live");
-        let r = stock(&st, "GET", &format!("/v1/{}", uniq("c1092")), Some(&oidc_delegated(&key, json!(["restact-test", crate::auth::DELEGATED_AUD]))), &[], None).await;
+        let r = stock(
+            &st,
+            "GET",
+            &format!("/v1/{}", uniq("c1092")),
+            Some(&oidc_delegated(&key, json!(["restact-test", crate::auth::DELEGATED_AUD]))),
+            &[],
+            None,
+        )
+        .await;
         assert_401(&r, &format!("[{n}] oidc, delegation live"));
     }
 }
@@ -292,7 +340,8 @@ async fn c1092_trusted_header_with_a_delegated_bearer_is_401_when_delegation_is_
         let ok = stock(&st, "GET", &uri, Some(&token("alice")), &[("X-Forwarded-User", "proxy-user")], None).await;
         assert_ne!(ok.status, StatusCode::UNAUTHORIZED, "[{n}] control: header + ordinary bearer: {}", ok.text);
         for (what, aud) in delegated_audiences().into_iter().chain([("string", json!(crate::auth::DELEGATED_AUD))]) {
-            let r = stock(&st, "GET", &uri, Some(&hs256_delegated(aud)), &[("X-Forwarded-User", "proxy-user")], None).await;
+            let r =
+                stock(&st, "GET", &uri, Some(&hs256_delegated(aud)), &[("X-Forwarded-User", "proxy-user")], None).await;
             assert_401(&r, &format!("[{n}] header + hs256 delegated {what}"));
         }
     }
@@ -315,7 +364,12 @@ async fn c1092_custom_route_refuses_a_delegated_bearer_when_delegation_is_off() 
         let mut hb = crate::HostBuilder::new().register_route("GET", "/c1092/ping", handler);
         let app = crate::build_router(st.clone(), hb.take_routes());
         let ok = rq(app.clone(), "GET", "/c1092/ping", Some(&key.token("alice@example.com")), &[], None, "").await;
-        assert_eq!(ok.status, StatusCode::OK, "[{n}] control: an ordinary OIDC bearer reaches the handler: {}", ok.text);
+        assert_eq!(
+            ok.status,
+            StatusCode::OK,
+            "[{n}] control: an ordinary OIDC bearer reaches the handler: {}",
+            ok.text
+        );
         assert_eq!(hits.load(Ordering::SeqCst), 1, "[{n}] control: the handler ran");
         for (what, tok) in [
             ("hs256", hs256_delegated(json!(crate::auth::DELEGATED_AUD))),
@@ -364,7 +418,11 @@ async fn c1092_mcp_refuses_a_delegated_bearer_when_delegation_is_off() {
         ] {
             let (t, r) = mcp(tok).await;
             assert_eq!(r["result"]["isError"], json!(true), "[{n}] mcp {what}: {t}");
-            assert_eq!(r["result"]["structuredContent"]["restact_code"], json!("unauthorized"), "[{n}] mcp {what}: {t}");
+            assert_eq!(
+                r["result"]["structuredContent"]["restact_code"],
+                json!("unauthorized"),
+                "[{n}] mcp {what}: {t}"
+            );
         }
     }
 }
@@ -418,8 +476,17 @@ fn js_state(store: Arc<dyn Store>) -> Option<Arc<AppState>> {
     Some(st)
 }
 
-async fn deploy_js(st: &Arc<AppState>, tok: &str, verb: &str, kind: &str, src: &str) -> crate::tests::grants_tests::Resp {
-    let q = format!("/v1/modules?verb={}&kind={kind}&lang=text/javascript&exec=public", verb.replace('{', "%7B").replace('}', "%7D"));
+async fn deploy_js(
+    st: &Arc<AppState>,
+    tok: &str,
+    verb: &str,
+    kind: &str,
+    src: &str,
+) -> crate::tests::grants_tests::Resp {
+    let q = format!(
+        "/v1/modules?verb={}&kind={kind}&lang=text/javascript&exec=public",
+        verb.replace('{', "%7B").replace('}', "%7D")
+    );
     rq(crate::build_router(st.clone(), Vec::new()), "POST", &q, Some(tok), &[], Some("text/javascript"), src).await
 }
 
@@ -523,7 +590,9 @@ async fn c1092_an_undefined_hook_name_is_not_fired_by_a_put() {
         assert_eq!(r.status, StatusCode::CREATED, "{name}: {}", r.text);
     }
     let app = || crate::build_router(st.clone(), Vec::new());
-    let put = rq(app(), "PUT", &format!("/v1/{obj}/1"), Some(&alice), &[], Some("application/json"), r#"{"color":"red"}"#).await;
+    let put =
+        rq(app(), "PUT", &format!("/v1/{obj}/1"), Some(&alice), &[], Some("application/json"), r#"{"color":"red"}"#)
+            .await;
     assert_eq!(put.status, StatusCode::CREATED, "{}", put.text);
     let mut control = None;
     for _ in 0..50 {
@@ -547,9 +616,20 @@ async fn c1092_an_undefined_hook_name_runs_as_its_caller_without_elevation() {
     let (alice, bob) = (token("alice"), token("bob"));
     let (guarded, v) = (uniq("guarded"), uniq("v1092"));
     let app = || crate::build_router(st.clone(), Vec::new());
-    let put = rq(app(), "PUT", &format!("/v1/{guarded}"), Some(&alice), &[], Some("application/json"), r#"{"k":"alice","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#).await;
+    let put = rq(
+        app(),
+        "PUT",
+        &format!("/v1/{guarded}"),
+        Some(&alice),
+        &[],
+        Some("application/json"),
+        r#"{"k":"alice","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#,
+    )
+    .await;
     assert_eq!(put.status, StatusCode::CREATED, "{}", put.text);
-    let src = format!(r#"function invoke(i){{ obj.setAt("{guarded}","k","pwned-by-"+caller.subject()); return caller.subject(); }}"#);
+    let src = format!(
+        r#"function invoke(i){{ obj.setAt("{guarded}","k","pwned-by-"+caller.subject()); return caller.subject(); }}"#
+    );
     // Control: a plain action named `bump` is unprivileged; `onFoo`, called by bob, must be the same. (Host-fired
     // elevation of the defined hooks is probed by `c1092_an_undefined_hook_name_is_not_fired_by_a_put`.)
     // Neither, called by bob, has authority over alice's object.
@@ -558,7 +638,14 @@ async fn c1092_an_undefined_hook_name_runs_as_its_caller_without_elevation() {
         assert_eq!(r.status, StatusCode::CREATED, "{name}: {}", r.text);
         let call = rq(app(), "POST", &format!("/v1/{v}:{name}"), Some(&bob), &[], Some("text/plain"), "").await;
         let seen = rq(app(), "GET", &format!("/v1/{guarded}"), Some(&alice), &[], None, "").await;
-        assert_eq!(seen.json["k"], json!("alice"), "{name}: bob's call wrote alice's guarded object (call: {} {}): {}", call.status, call.text, seen.text);
+        assert_eq!(
+            seen.json["k"],
+            json!("alice"),
+            "{name}: bob's call wrote alice's guarded object (call: {} {}): {}",
+            call.status,
+            call.text,
+            seen.text
+        );
     }
 }
 
@@ -576,7 +663,11 @@ async fn c1092_an_onfoo_action_gets_none_of_the_three_hooks_gates() {
     let (alice, bob) = (token("alice"), token("bob"));
     let obj = uniq("g1092");
     let app = || crate::build_router(st.clone(), Vec::new());
-    let routes: Vec<(String, bool)> = vec![(format!("{obj}/{{id}}:onCreate"), true), (format!("{obj}/{{id}}:onFoo"), false), (format!("{obj}/{{id}}:bump"), false)];
+    let routes: Vec<(String, bool)> = vec![
+        (format!("{obj}/{{id}}:onCreate"), true),
+        (format!("{obj}/{{id}}:onFoo"), false),
+        (format!("{obj}/{{id}}:bump"), false),
+    ];
     for (route, _) in &routes {
         let r = deploy_js(&st, &alice, route, "action", SRC_OK).await;
         assert_eq!(r.status, StatusCode::CREATED, "{route}: {}", r.text);
@@ -586,21 +677,53 @@ async fn c1092_an_onfoo_action_gets_none_of_the_three_hooks_gates() {
         assert_eq!(got.status, StatusCode::OK, "{route}: {}", got.text);
         let mut pol = got.json.clone();
         pol["write"] = json!(["public"]);
-        let put = rq(app(), "PUT", &format!("/v1/{enc}/policy"), Some(&alice), &[], Some("application/json"), &pol.to_string()).await;
+        let put = rq(
+            app(),
+            "PUT",
+            &format!("/v1/{enc}/policy"),
+            Some(&alice),
+            &[],
+            Some("application/json"),
+            &pol.to_string(),
+        )
+        .await;
         assert!(put.status.is_success(), "{route}: widen write: {} {}", put.status, put.text);
     }
     for (route, is_hook) in &routes {
         let enc = route.replace('{', "%7B").replace('}', "%7D");
         // (a) bob replaces the code.
-        let r = rq(app(), "PUT", &format!("/v1/{enc}/code"), Some(&bob), &[], Some("text/javascript"), r#"function invoke(i){ return "bob"; }"#).await;
+        let r = rq(
+            app(),
+            "PUT",
+            &format!("/v1/{enc}/code"),
+            Some(&bob),
+            &[],
+            Some("text/javascript"),
+            r#"function invoke(i){ return "bob"; }"#,
+        )
+        .await;
         if *is_hook {
-            assert_eq!(r.status, StatusCode::FORBIDDEN, "(a) {route}: a non-owner may not replace hook code: {}", r.text);
+            assert_eq!(
+                r.status,
+                StatusCode::FORBIDDEN,
+                "(a) {route}: a non-owner may not replace hook code: {}",
+                r.text
+            );
         } else {
-            assert!(r.status.is_success(), "(a) {route}: a write-grantee replaces ordinary code, got {}: {}", r.status, r.text);
+            assert!(
+                r.status.is_success(),
+                "(a) {route}: a write-grantee replaces ordinary code, got {}: {}",
+                r.status,
+                r.text
+            );
         }
         // (b) + (c) from the stored record.
         let rec = st.store.deployment(route).expect("store read").expect("record");
-        assert_eq!(crate::executors::ReownVerbOutcome::for_record(&rec).paused, *is_hook, "(b) {route}: reown pauses only the three hooks");
+        assert_eq!(
+            crate::executors::ReownVerbOutcome::for_record(&rec).paused,
+            *is_hook,
+            "(b) {route}: reown pauses only the three hooks"
+        );
     }
 }
 
@@ -644,7 +767,9 @@ async fn c1092_input_query_feeds_the_verb_get_path() {
 /// Already holds - pins it: the bare-path accessor GET (`:get` on the object, bound and unbound, and `:list`).
 async fn c1092_input_query_feeds_the_accessor_get_paths() {
     let st = echo_state();
-    for (uri, want) in [("/v1/qa?input=acc", "acc"), ("/v1/qa/9?input=bound-acc", "bound-acc"), ("/v1/ql?input=lst", "lst")] {
+    for (uri, want) in
+        [("/v1/qa?input=acc", "acc"), ("/v1/qa/9?input=bound-acc", "bound-acc"), ("/v1/ql?input=lst", "lst")]
+    {
         let (s, _, b) = get(&st, uri, "").await;
         assert_eq!((s, b.as_str()), (StatusCode::OK, want), "{uri}");
     }
@@ -687,7 +812,9 @@ async fn c1092_discovery_tags_every_hook_name_lifecycle_hook() {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     let exec = WasmtimeExecutor::new(store).expect("executor");
     for name in ["onFoo", "onCreate", "online", "onboardUser"] {
-        native(&exec, &format!("d1092/{{id}}:{name}"), crate::wasm_exec::VerbKind::Action, None, false, |_| Ok(b"{}".to_vec()));
+        native(&exec, &format!("d1092/{{id}}:{name}"), crate::wasm_exec::VerbKind::Action, None, false, |_| {
+            Ok(b"{}".to_vec())
+        });
     }
     let st = state_with(exec, false, false);
     let (s, _, b) = get(&st, "/.well-known/restact", "").await;
@@ -696,7 +823,9 @@ async fn c1092_discovery_tags_every_hook_name_lifecycle_hook() {
     let verbs = doc["verbs"].as_array().expect("verbs");
     let role = |name: &str| -> Value {
         let route = format!("d1092/{{id}}:{name}");
-        verbs.iter().find(|e| e["route"] == route.as_str()).unwrap_or_else(|| panic!("{route} in discovery: {b}"))["verb"]["role"].clone()
+        verbs.iter().find(|e| e["route"] == route.as_str()).unwrap_or_else(|| panic!("{route} in discovery: {b}"))
+            ["verb"]["role"]
+            .clone()
     };
     assert_eq!(role("onFoo"), json!("lifecycle-hook"));
     assert_eq!(role("onCreate"), json!("lifecycle-hook"));
@@ -718,7 +847,13 @@ async fn c1092_a_hook_named_function_is_not_tagged_lifecycle_hook() {
     let doc: Value = serde_json::from_str(&b).expect("discovery json");
     let find = |name: &str| -> Value {
         let route = format!("f1092/{{id}}:{name}");
-        doc["verbs"].as_array().expect("verbs").iter().find(|e| e["route"] == route.as_str()).unwrap_or_else(|| panic!("{route}: {b}"))["verb"].clone()
+        doc["verbs"]
+            .as_array()
+            .expect("verbs")
+            .iter()
+            .find(|e| e["route"] == route.as_str())
+            .unwrap_or_else(|| panic!("{route}: {b}"))["verb"]
+            .clone()
     };
     let f = find("onFoo");
     assert_eq!(f["kind"], json!("function"));

@@ -78,7 +78,9 @@ fn cost(engine: &Engine, component: &Component, setup: &str, call: &str, base: &
 fn builtin_cases(n: usize) -> Vec<(String, String, String, String)> {
     let arr = format!("var a = Array({n}).fill(1);");
     // The base is what the call is measured against: what the loop does besides the call.
-    let c = |name: &str, setup: &str, call: &str| (format!("{name}/{n}"), setup.to_string(), call.to_string(), "0".to_string());
+    let c = |name: &str, setup: &str, call: &str| {
+        (format!("{name}/{n}"), setup.to_string(), call.to_string(), "0".to_string())
+    };
     // Two equal-length strings that differ in the last character; join builds a flat string, `+` a rope.
     let two = format!("var x = 'a'.repeat({n}), a = [x, 'c'].join(''), b = [x, 'b'].join('');");
     let two_ropes = format!("var x = 'a'.repeat({n}), a = x + 'c', b = x + 'b';");
@@ -256,15 +258,22 @@ fn builtin_cases(n: usize) -> Vec<(String, String, String, String)> {
 /// iterations (the cost at 2N minus the cost at N, which cancels start-up and heap layout) must not change at all.
 const CONTROLS: [(&str, &str); 3] = [
     ("control_arithmetic", "var x = 0; for (var i = 0; i < N; i++) x = (x * 31 + i) | 0;"),
-    ("control_property_calls", "var o = { n: 0, inc: function () { this.n++; } }; for (var i = 0; i < N; i++) o.inc();"),
-    ("control_array_index", "var a = []; for (var i = 0; i < N; i++) a[i] = i; var s = 0; for (var j = 0; j < N; j++) s += a[j];"),
+    (
+        "control_property_calls",
+        "var o = { n: 0, inc: function () { this.n++; } }; for (var i = 0; i < N; i++) o.inc();",
+    ),
+    (
+        "control_array_index",
+        "var a = []; for (var i = 0; i < N; i++) a[i] = i; var s = 0; for (var j = 0; j < N; j++) s += a[j];",
+    ),
 ];
 
 #[test]
 fn print_the_fuel_table() {
     let Some(out) = std::env::var_os("QUICKJS_COST_OUT").map(PathBuf::from) else { return };
     let wasm_path = std::env::var_os("QUICKJS_DIFFERENTIAL_WASM").map(PathBuf::from).unwrap_or_else(|| {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm")
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm")
     });
     let wasm = std::fs::read(&wasm_path).unwrap_or_else(|e| panic!("no runner at {}: {e}", wasm_path.display()));
     let mut cfg = Config::new();

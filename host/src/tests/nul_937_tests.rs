@@ -18,8 +18,8 @@ use tower::ServiceExt;
 
 use crate::app_state::AppState;
 use crate::auth::Principal;
-use crate::tests::grants_tests::{backends, call, state_on, token, uniq};
 use crate::store::Store;
+use crate::tests::grants_tests::{backends, call, state_on, token, uniq};
 use crate::wasm_exec::{NativeCtx, NativeHandler, NativeVerbSpec, VerbKind, WasmtimeExecutor};
 use crate::InvocationError;
 
@@ -44,7 +44,10 @@ async fn put(st: &Arc<AppState>, tok: &str, path: &str, body: Value) {
 }
 
 fn paths(j: &Value) -> Vec<String> {
-    j["objects"].as_array().map(|a| a.iter().filter_map(|o| o["path"].as_str().map(String::from)).collect()).unwrap_or_default()
+    j["objects"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|o| o["path"].as_str().map(String::from)).collect())
+        .unwrap_or_default()
 }
 
 // ---- GET /v1?filter= ------------------------------------------------------------------------
@@ -72,7 +75,13 @@ async fn nul_937_filter_with_u0000_answers_an_empty_page_on_every_store() {
             ("value only, empty rest", "color=%00"),
         ] {
             let r = call(&st, "GET", &format!("/v1?prefix={t}/&filter={f}"), Some(&alice), None).await;
-            assert_eq!(r.status, StatusCode::OK, "[{n}] filter {what}: expected an empty 200 page, got {}: {}", r.status, r.text);
+            assert_eq!(
+                r.status,
+                StatusCode::OK,
+                "[{n}] filter {what}: expected an empty 200 page, got {}: {}",
+                r.status,
+                r.text
+            );
             assert!(paths(&r.json).is_empty(), "[{n}] filter {what}: a NUL parameter matches nothing: {}", r.text);
             assert!(r.json.get("nextPageToken").is_none(), "[{n}] filter {what}: no continuation: {}", r.text);
         }
@@ -95,7 +104,9 @@ fn query_handler() -> NativeHandler {
         let order = (a(2) != "-").then(|| a(2));
         let pred = (a(4) != "-").then(|| (a(4), a(5)));
         let line = match ctx.query(a(1), order, a(3) == "desc", pred, 50, None) {
-            Ok((objs, next)) => format!("OK:{}:{}", objs.iter().map(|o| o.path.clone()).collect::<Vec<_>>().join(","), next.is_some()),
+            Ok((objs, next)) => {
+                format!("OK:{}:{}", objs.iter().map(|o| o.path.clone()).collect::<Vec<_>>().join(","), next.is_some())
+            }
             Err(InvocationError { code, message }) => format!("ERR:{code}:{message}"),
         };
         Ok(line.into_bytes())
@@ -113,7 +124,11 @@ async fn nul_937_native_query_with_u0000_answers_an_empty_page_on_every_store() 
         s.granted_data = true;
         exec.register_native_verb(&format!("{root}/{{id}}:find"), s, query_handler());
         let exec = Arc::new(exec);
-        let st = crate::tests::http_tests::mk_state(exec.clone(), Some(crate::tests::grants_tests::SECRET.to_vec()), Default::default());
+        let st = crate::tests::http_tests::mk_state(
+            exec.clone(),
+            Some(crate::tests::grants_tests::SECRET.to_vec()),
+            Default::default(),
+        );
         let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
         st.store = store.clone();
         let st = Arc::new(st);
@@ -151,7 +166,11 @@ async fn nul_937_native_query_with_u0000_answers_an_empty_page_on_every_store() 
             ("order-by", format!("q {pre} ra\0nk asc - -")),
             ("order-by descending", format!("q {pre} ra\0nk desc - -")),
         ] {
-            assert_eq!(run(line), absent, "[{n}] native query {what}: answers as an absent order key, as Mem and Fs do");
+            assert_eq!(
+                run(line),
+                absent,
+                "[{n}] native query {what}: answers as an absent order key, as Mem and Fs do"
+            );
         }
     }
 }
@@ -179,7 +198,8 @@ async fn exchange(st: &Arc<AppState>, subject_token: &str, actor_tok: &str, n: u
         .body(Body::from(body))
         .expect("request");
     // A source address unique to this call keeps the per-source failure limiter out of the picture.
-    req.extensions_mut().insert(axum::extract::ConnectInfo(std::net::SocketAddr::from(([10, 93, 7, n as u8], 41_000 + n as u16))));
+    req.extensions_mut()
+        .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from(([10, 93, 7, n as u8], 41_000 + n as u16))));
     let resp = crate::grants::test_router(st).oneshot(req).await.expect("response");
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
@@ -217,7 +237,11 @@ async fn nul_937_exchange_subject_token_with_u0000_is_an_unknown_grant_on_every_
         .enumerate()
         {
             let (s, j, t) = exchange(&st, sub, &bob_tok, 10 + i as u32).await;
-            assert_eq!((s, &j["error"]), (us, &uj["error"]), "[{n}] {what}: must answer as an unknown grant (invalid_grant), got {s}: {t}");
+            assert_eq!(
+                (s, &j["error"]),
+                (us, &uj["error"]),
+                "[{n}] {what}: must answer as an unknown grant (invalid_grant), got {s}: {t}"
+            );
             assert!(!t.contains('\0'), "[{n}] {what}: never echo the value: {t:?}");
         }
     }

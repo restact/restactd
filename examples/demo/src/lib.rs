@@ -18,6 +18,7 @@
 //! `call`-ing your own route exercises cycle detection; `call`-ing a partner
 //! route exercises depth / shared-budget propagation; `fanout` exceeds the
 //! per-invocation fan-out bound.
+#[rustfmt::skip]
 #[allow(warnings)]
 mod bindings;
 
@@ -110,7 +111,7 @@ impl Guest for Component {
                 let n = mb * 1024 * 1024;
                 let mut buf = vec![0u8; n];
                 buf[n - 1] = 1; // touch the last page to defeat lazy allocation
-                // black_box: nothing else reads buf, and an allocation the optimizer deletes proves no limit.
+                                // black_box: nothing else reads buf, and an allocation the optimizer deletes proves no limit.
                 let buf = core::hint::black_box(buf);
                 Ok(buf.len().to_string().into_bytes())
             }

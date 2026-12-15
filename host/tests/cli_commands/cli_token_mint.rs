@@ -4,8 +4,8 @@
 //! Every refusal test runs a passing control with the same secret first, so a refusal here is a
 //! refusal of the input and not of an unknown subcommand (which would also exit 2).
 
-use crate::private_tempdir;
 use crate::bound_port;
+use crate::private_tempdir;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -49,10 +49,7 @@ fn mint_env_cap(args: &[&str], secret: Option<&str>, cap: Option<&str>) -> Outpu
         c.env(CAP, v);
     }
     let o = c.output().expect("spawn restactd");
-    assert!(
-        !d.path().join("must-not-exist").exists(),
-        "token mint must not create a data dir"
-    );
+    assert!(!d.path().join("must-not-exist").exists(), "token mint must not create a data dir");
     o
 }
 
@@ -90,13 +87,7 @@ fn err(o: &Output) -> String {
 
 /// The token a successful mint printed: exactly one line, nothing else on either stream.
 fn token_of(o: &Output) -> String {
-    assert_eq!(
-        o.status.code(),
-        Some(0),
-        "mint exit 0; stdout {:?} stderr {:?}",
-        out(o),
-        err(o)
-    );
+    assert_eq!(o.status.code(), Some(0), "mint exit 0; stdout {:?} stderr {:?}", out(o), err(o));
     assert_eq!(err(o), "", "stderr silent on success");
     let s = out(o);
     assert!(s.ends_with('\n'), "newline-terminated: {s:?}");
@@ -106,10 +97,7 @@ fn token_of(o: &Output) -> String {
     assert_eq!(segs.len(), 3, "a JWT has three segments: {t:?}");
     for seg in &segs {
         assert!(
-            !seg.is_empty()
-                && seg
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+            !seg.is_empty() && seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
             "base64url segment: {seg:?}"
         );
     }
@@ -122,32 +110,16 @@ fn payload(token: &str) -> Value {
 }
 
 fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
 }
 
 fn assert_refused(args: &[&str], what: &str) {
     let o = mint(args);
-    assert_eq!(
-        o.status.code(),
-        Some(2),
-        "{what}: exit 2; stdout {:?} stderr {:?}",
-        out(&o),
-        err(&o)
-    );
-    assert_eq!(
-        out(&o),
-        "",
-        "{what}: nothing on stdout, so no token to misuse"
-    );
+    assert_eq!(o.status.code(), Some(2), "{what}: exit 2; stdout {:?} stderr {:?}", out(&o), err(&o));
+    assert_eq!(out(&o), "", "{what}: nothing on stdout, so no token to misuse");
     let e = err(&o);
     assert_eq!(e.lines().count(), 1, "{what}: one stderr line: {e:?}");
-    assert!(
-        !e.contains(SECRET),
-        "{what}: the secret never appears in output"
-    );
+    assert!(!e.contains(SECRET), "{what}: the secret never appears in output");
 }
 
 fn control_mint_works() {
@@ -156,12 +128,7 @@ fn control_mint_works() {
 
 fn prints_only_the_token_and_it_is_a_valid_hs256_jwt_for_the_subject() {
     let t = token_of(&mint(&["--sub", "alice"]));
-    let hdr: Value = serde_json::from_slice(
-        &URL_SAFE_NO_PAD
-            .decode(t.split('.').next().unwrap())
-            .unwrap(),
-    )
-    .unwrap();
+    let hdr: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(t.split('.').next().unwrap()).unwrap()).unwrap();
     assert_eq!(hdr["alg"], "HS256");
     assert_eq!(payload(&t)["sub"], "alice");
     assert!(!t.contains(SECRET));
@@ -243,12 +210,7 @@ fn json_output_has_token_and_expires_at_only() {
     let o = mint(&["--sub", "alice", "--json"]);
     assert_eq!(o.status.code(), Some(0), "stderr {:?}", err(&o));
     assert_eq!(err(&o), "");
-    assert_eq!(
-        out(&o).lines().count(),
-        1,
-        "one JSON object on one line: {:?}",
-        out(&o)
-    );
+    assert_eq!(out(&o).lines().count(), 1, "one JSON object on one line: {:?}", out(&o));
     let v: Value = serde_json::from_str(out(&o).trim()).expect("stdout is JSON");
     let keys: Vec<&String> = v.as_object().unwrap().keys().collect();
     assert_eq!(keys.len(), 2, "exactly token and expiresAt: {keys:?}");
@@ -256,11 +218,7 @@ fn json_output_has_token_and_expires_at_only() {
     assert_eq!(payload(t)["sub"], "alice");
     let exp = payload(t)["exp"].as_u64().unwrap();
     match &v["expiresAt"] {
-        Value::Number(n) => assert_eq!(
-            n.as_u64(),
-            Some(exp),
-            "numeric expiresAt equals the token's exp"
-        ),
+        Value::Number(n) => assert_eq!(n.as_u64(), Some(exp), "numeric expiresAt equals the token's exp"),
         Value::String(s) => {
             let b = s.as_bytes();
             assert!(
@@ -274,53 +232,32 @@ fn json_output_has_token_and_expires_at_only() {
 
 fn roles_groups_scopes_and_claims_land_in_the_payload() {
     let t = token_of(&mint(&[
-        "--sub", "bob", "--role", "editor", "--role", "admin", "--group", "eng", "--group",
-        "oncall", "--scope", "docs", "--scope", "read", "--claim", "dept=eng", "--claim",
-        "level=7",
+        "--sub", "bob", "--role", "editor", "--role", "admin", "--group", "eng", "--group", "oncall", "--scope",
+        "docs", "--scope", "read", "--claim", "dept=eng", "--claim", "level=7",
     ]));
     let p = payload(&t);
     assert_eq!(p["sub"], "bob");
     assert_eq!(p["roles"], json!(["editor", "admin"]));
     assert_eq!(p["groups"], json!(["eng", "oncall"]));
-    assert_eq!(
-        p["scope"], "docs read",
-        "scopes use the OAuth space-joined `scope` claim the verifier reads"
-    );
+    assert_eq!(p["scope"], "docs read", "scopes use the OAuth space-joined `scope` claim the verifier reads");
     assert_eq!(p["dept"], "eng");
     assert_eq!(p["level"], "7");
 }
 
 fn malformed_claim_pairs_are_refused() {
     control_mint_works();
-    assert_refused(
-        &["--sub", "alice", "--claim", "nokeyvalue"],
-        "claim without =",
-    );
+    assert_refused(&["--sub", "alice", "--claim", "nokeyvalue"], "claim without =");
     assert_refused(&["--sub", "alice", "--claim", "=v"], "claim with empty key");
 }
 
 fn a_claim_cannot_override_the_identity_or_time_claims() {
     control_mint_works();
-    for k in [
-        "sub", "exp", "iat", "nbf", "aud", "iss", "prefix", "act", "grant", "roles", "groups",
-        "scope",
-    ] {
+    for k in ["sub", "exp", "iat", "nbf", "aud", "iss", "prefix", "act", "grant", "roles", "groups", "scope"] {
         let kv = format!("{k}=x");
         let o = mint(&["--sub", "alice", "--claim", &kv]);
-        assert_eq!(
-            o.status.code(),
-            Some(2),
-            "{k}: refused with exit 2; stdout {:?} stderr {:?}",
-            out(&o),
-            err(&o)
-        );
+        assert_eq!(o.status.code(), Some(2), "{k}: refused with exit 2; stdout {:?} stderr {:?}", out(&o), err(&o));
         assert_eq!(out(&o), "", "{k}: a refusal prints no token");
-        assert_eq!(
-            err(&o).lines().count(),
-            1,
-            "{k}: one stderr line: {:?}",
-            err(&o)
-        );
+        assert_eq!(err(&o).lines().count(), 1, "{k}: one stderr line: {:?}", err(&o));
     }
 }
 
@@ -332,13 +269,7 @@ fn hyphen_values_are_allowed_only_on_ttl_so_a_typo_cannot_become_a_subject() {
         &["--sub", "alice", "--role", "--json"][..],
     ] {
         let o = mint(args);
-        assert_eq!(
-            o.status.code(),
-            Some(2),
-            "{args:?}: exit 2; stdout {:?} stderr {:?}",
-            out(&o),
-            err(&o)
-        );
+        assert_eq!(o.status.code(), Some(2), "{args:?}: exit 2; stdout {:?} stderr {:?}", out(&o), err(&o));
         assert_eq!(out(&o), "", "{args:?}: no token printed");
     }
 }
@@ -357,11 +288,7 @@ fn a_multibyte_or_overflowing_ttl_is_refused_without_a_panic() {
     for bad in ["5\u{e9}", "18446744073709551615s"] {
         assert_refused(&["--sub", "alice", "--ttl", bad], &format!("--ttl {bad:?}"));
         let o = mint(&["--sub", "alice", "--ttl", bad]);
-        assert!(
-            !err(&o).contains("panicked"),
-            "--ttl {bad:?}: no panic text: {:?}",
-            err(&o)
-        );
+        assert!(!err(&o).contains("panicked"), "--ttl {bad:?}: no panic text: {:?}", err(&o));
     }
 }
 
@@ -369,23 +296,14 @@ fn refused_subjects_exit_2() {
     control_mint_works();
     assert_refused(&["--sub", ""], "empty subject");
     assert_refused(&["--sub", "anonymous"], "reserved subject `anonymous`");
-    assert_refused(
-        &["--sub", "client:x"],
-        "delegated-client namespace `client:x`",
-    );
+    assert_refused(&["--sub", "client:x"], "delegated-client namespace `client:x`");
     assert_refused(&["--sub", "client:"], "bare `client:` prefix");
     assert_refused(&["--sub", "ali\nce"], "newline in subject");
     assert_refused(&["--sub", "ali\tce"], "tab in subject");
     assert_refused(&["--sub", "ali\u{7f}ce"], "DEL in subject");
     assert_refused(&["--sub", "ali\u{1b}[31mce"], "ESC in subject");
-    assert_refused(
-        &["--sub", "ali\u{200b}ce"],
-        "zero-width space (format char) in subject",
-    );
-    assert_refused(
-        &["--sub", "ali\u{202e}ce"],
-        "right-to-left override (format char) in subject",
-    );
+    assert_refused(&["--sub", "ali\u{200b}ce"], "zero-width space (format char) in subject");
+    assert_refused(&["--sub", "ali\u{202e}ce"], "right-to-left override (format char) in subject");
 }
 
 fn missing_subject_is_a_usage_error() {
@@ -404,18 +322,9 @@ fn no_secret_blank_secret_short_secret_and_non_unicode_secret_all_exit_2() {
         ("padded placeholder", mint_env(&["--sub", "alice"], Some(&format!("  {PLACEHOLDER_SECRET}\n")))),
     ];
     for (what, o) in cases {
-        assert_eq!(
-            o.status.code(),
-            Some(2),
-            "{what}: exit 2; stderr {:?}",
-            err(&o)
-        );
+        assert_eq!(o.status.code(), Some(2), "{what}: exit 2; stderr {:?}", err(&o));
         assert_eq!(out(&o), "", "{what}: no token");
-        assert!(
-            err(&o).contains("RESTACT_JWT_SECRET"),
-            "{what}: names the variable: {:?}",
-            err(&o)
-        );
+        assert!(err(&o).contains("RESTACT_JWT_SECRET"), "{what}: names the variable: {:?}", err(&o));
         assert_eq!(err(&o).lines().count(), 1, "{what}: one stderr line");
     }
     #[cfg(unix)]
@@ -423,9 +332,8 @@ fn no_secret_blank_secret_short_secret_and_non_unicode_secret_all_exit_2() {
         use std::os::unix::ffi::OsStrExt;
         let d = private_tempdir::private_tempdir();
         let bad = OsStr::from_bytes(&[
-            0xff, 0xfe, b'a', b'b', b'c', b'd', b'e', b'f', b'g', b'h', b'i', b'j', b'k', b'l',
-            b'm', b'n', b'o', b'p', b'q', b'r', b's', b't', b'u', b'v', b'w', b'x', b'y', b'z',
-            b'0', b'1', b'2', b'3', b'4', b'5',
+            0xff, 0xfe, b'a', b'b', b'c', b'd', b'e', b'f', b'g', b'h', b'i', b'j', b'k', b'l', b'm', b'n', b'o', b'p',
+            b'q', b'r', b's', b't', b'u', b'v', b'w', b'x', b'y', b'z', b'0', b'1', b'2', b'3', b'4', b'5',
         ]);
         let o = Command::new(env!("CARGO_BIN_EXE_restactd"))
             .args(["token", "mint", "--sub", "alice"])
@@ -434,12 +342,7 @@ fn no_secret_blank_secret_short_secret_and_non_unicode_secret_all_exit_2() {
             .stdin(Stdio::null())
             .output()
             .unwrap();
-        assert_eq!(
-            o.status.code(),
-            Some(2),
-            "non-Unicode secret refused like the server: stderr {:?}",
-            err(&o)
-        );
+        assert_eq!(o.status.code(), Some(2), "non-Unicode secret refused like the server: stderr {:?}", err(&o));
         assert_eq!(out(&o), "");
     }
 }
@@ -456,35 +359,18 @@ fn a_trusted_sibling_header_without_the_identity_header_is_refused_like_the_serv
         .stdin(Stdio::null())
         .output()
         .unwrap();
-    assert_eq!(
-        o.status.code(),
-        Some(2),
-        "the server's check_auth_env refusal applies: stderr {:?}",
-        err(&o)
-    );
+    assert_eq!(o.status.code(), Some(2), "the server's check_auth_env refusal applies: stderr {:?}", err(&o));
     assert_eq!(out(&o), "");
-    assert!(
-        err(&o).contains("RESTACT_TRUSTED_ROLES_HEADER"),
-        "{:?}",
-        err(&o)
-    );
+    assert!(err(&o).contains("RESTACT_TRUSTED_ROLES_HEADER"), "{:?}", err(&o));
 }
 
 fn the_secret_is_never_accepted_from_argv() {
     control_mint_works();
     for flag in ["--secret", "--jwt-secret", "--key", "--hs256-secret"] {
         let o = mint_env(&["--sub", "alice", flag, OTHER_SECRET], Some(SECRET));
-        assert_eq!(
-            o.status.code(),
-            Some(2),
-            "{flag}: unknown option is a usage error; stderr {:?}",
-            err(&o)
-        );
+        assert_eq!(o.status.code(), Some(2), "{flag}: unknown option is a usage error; stderr {:?}", err(&o));
         assert_eq!(out(&o), "", "{flag}: no token");
-        assert!(
-            !err(&o).contains(OTHER_SECRET),
-            "{flag}: an argv secret is not echoed back"
-        );
+        assert!(!err(&o).contains(OTHER_SECRET), "{flag}: an argv secret is not echoed back");
     }
     // With no env secret, an argv secret does not rescue the run.
     let o = mint_env(&["--sub", "alice", "--secret", SECRET], None);
@@ -500,10 +386,7 @@ fn the_secret_never_reaches_stdout_or_stderr_on_any_path() {
         vec!["--sub", "alice", "--ttl", "0s"],
     ] {
         let o = mint(&args);
-        assert!(
-            !out(&o).contains(SECRET) && !err(&o).contains(SECRET),
-            "{args:?}"
-        );
+        assert!(!out(&o).contains(SECRET) && !err(&o).contains(SECRET), "{args:?}");
     }
     let _ = token_of(&mint(&["--sub", "alice"]));
 }
@@ -517,10 +400,7 @@ fn host() -> (tempfile::TempDir, BoundHost, String) {
     let data = private_tempdir::private_tempdir();
     let h = BoundHost::start(
         "127.0.0.1:0",
-        &[
-            ("RESTACT_JWT_SECRET", SECRET),
-            ("RESTACT_DATA_DIR", data.path().to_str().unwrap()),
-        ],
+        &[("RESTACT_JWT_SECRET", SECRET), ("RESTACT_DATA_DIR", data.path().to_str().unwrap())],
     );
     let base = format!("http://127.0.0.1:{}", h.port.unwrap());
     (data, h, base)
@@ -545,59 +425,25 @@ fn call(method: &str, url: &str, bearer: Option<&str>, body: Option<&str>) -> (u
 fn a_minted_token_authenticates_as_its_subject_on_a_live_host() {
     let (_data, _h, base) = host();
     // The host really enforces auth: an anonymous write is 401 (M3), so a 2xx below is the token's doing.
-    let (st, _) = call(
-        "PUT",
-        &format!("{base}/v1/mint/anon"),
-        None,
-        Some(r#"{"v":"1"}"#),
-    );
-    assert_eq!(
-        st, 401,
-        "premise: anonymous mutation is refused under HS256 auth"
-    );
+    let (st, _) = call("PUT", &format!("{base}/v1/mint/anon"), None, Some(r#"{"v":"1"}"#));
+    assert_eq!(st, 401, "premise: anonymous mutation is refused under HS256 auth");
 
     let t = token_of(&mint(&["--sub", "alice"]));
-    let (st, body) = call(
-        "PUT",
-        &format!("{base}/v1/mint/doc"),
-        Some(&t),
-        Some(r#"{"v":"1"}"#),
-    );
+    let (st, body) = call("PUT", &format!("{base}/v1/mint/doc"), Some(&t), Some(r#"{"v":"1"}"#));
     assert!((200..300).contains(&st), "PUT as alice: {st} {body}");
-    let (st, body) = call(
-        "GET",
-        &format!("{base}/v1/mint/doc?meta=provenance"),
-        Some(&t),
-        None,
-    );
+    let (st, body) = call("GET", &format!("{base}/v1/mint/doc?meta=provenance"), Some(&t), None);
     assert_eq!(st, 200, "{body}");
     let v: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(
-        v["created"]["subject"], "alice",
-        "the host sees the minted subject: {body}"
-    );
+    assert_eq!(v["created"]["subject"], "alice", "the host sees the minted subject: {body}");
 }
 
 fn a_token_minted_under_another_secret_is_rejected_by_the_host() {
     let (_data, _h, base) = host();
     let good = token_of(&mint(&["--sub", "alice"]));
-    let (st, _) = call(
-        "PUT",
-        &format!("{base}/v1/mint/ctl"),
-        Some(&good),
-        Some(r#"{"v":"1"}"#),
-    );
-    assert!(
-        (200..300).contains(&st),
-        "control: the right secret is admitted: {st}"
-    );
+    let (st, _) = call("PUT", &format!("{base}/v1/mint/ctl"), Some(&good), Some(r#"{"v":"1"}"#));
+    assert!((200..300).contains(&st), "control: the right secret is admitted: {st}");
     let bad = token_of(&mint_env(&["--sub", "alice"], Some(OTHER_SECRET)));
-    let (st, _) = call(
-        "PUT",
-        &format!("{base}/v1/mint/bad"),
-        Some(&bad),
-        Some(r#"{"v":"1"}"#),
-    );
+    let (st, _) = call("PUT", &format!("{base}/v1/mint/bad"), Some(&bad), Some(r#"{"v":"1"}"#));
     assert_eq!(st, 401, "a different secret does not verify");
 }
 
@@ -605,32 +451,22 @@ fn roles_groups_scopes_and_claims_arrive_as_policy_matchers_do() {
     let (_data, _h, base) = host();
     let alice = token_of(&mint(&["--sub", "alice"]));
     let bob = token_of(&mint(&[
-        "--sub", "bob", "--role", "editor", "--group", "eng", "--scope", "docs", "--claim",
-        "dept=eng",
+        "--sub", "bob", "--role", "editor", "--group", "eng", "--scope", "docs", "--claim", "dept=eng",
     ]));
     let carol = token_of(&mint(&["--sub", "carol"]));
-    for (name, matcher) in [
-        ("role", "role:editor"),
-        ("group", "group:eng"),
-        ("scope", "scope:docs"),
-        ("claim", "claim:dept=eng"),
-    ] {
+    for (name, matcher) in
+        [("role", "role:editor"), ("group", "group:eng"), ("scope", "scope:docs"), ("claim", "claim:dept=eng")]
+    {
         let url = format!("{base}/v1/mint/{name}");
         let body = json!({"v": "x", "$policy": {"read": ["owner", matcher]}}).to_string();
         let (st, b) = call("PUT", &url, Some(&alice), Some(&body));
-        assert!(
-            (200..300).contains(&st),
-            "{name}: alice creates the object: {st} {b}"
-        );
+        assert!((200..300).contains(&st), "{name}: alice creates the object: {st} {b}");
         let (st, _) = call("GET", &url, Some(&alice), None);
         assert_eq!(st, 200, "{name}: the owner reads it");
         let (st, b) = call("GET", &url, Some(&bob), None);
         assert_eq!(st, 200, "{name}: bob's minted {matcher} admits him: {b}");
         let (st, _) = call("GET", &url, Some(&carol), None);
-        assert!(
-            st == 403 || st == 404,
-            "{name}: carol, minted without it, is refused: {st}"
-        );
+        assert!(st == 403 || st == 404, "{name}: carol, minted without it, is refused: {st}");
     }
 }
 
@@ -646,21 +482,10 @@ fn the_host_refuses_the_reserved_subject_the_command_refuses_to_mint() {
         use hmac::{Hmac, KeyInit, Mac};
         let mut mac = Hmac::<sha2::Sha256>::new_from_slice(SECRET.as_bytes()).unwrap();
         mac.update(format!("{hdr}.{p}").as_bytes());
-        format!(
-            "{hdr}.{p}.{}",
-            URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
-        )
+        format!("{hdr}.{p}.{}", URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes()))
     };
-    let (st, _) = call(
-        "PUT",
-        &format!("{base}/v1/mint/reserved"),
-        Some(&hand),
-        Some(r#"{"v":"1"}"#),
-    );
-    assert!(
-        st == 401 || st == 403,
-        "premise: a credential naming {sub} is refused by the host: {st}"
-    );
+    let (st, _) = call("PUT", &format!("{base}/v1/mint/reserved"), Some(&hand), Some(r#"{"v":"1"}"#));
+    assert!(st == 401 || st == 403, "premise: a credential naming {sub} is refused by the host: {st}");
 }
 
 fn ttl_accepts_a_day_unit_up_to_thirty_days() {

@@ -14,8 +14,8 @@ use std::sync::Arc;
 use axum::http::StatusCode;
 use serde_json::json;
 
-use crate::tests::anchored_definitions_tests::{raw, R};
 use crate::app_state::AppState;
+use crate::tests::anchored_definitions_tests::{raw, R};
 use crate::tests::grants_tests::{backends, state_on, token};
 use crate::wasm_exec::is_addressable_object_path;
 
@@ -89,7 +89,11 @@ fn assert_cap_refusal(n: &str, what: &str, r: &R) {
 /// The state of `state_on` plus its executor, whose bus carries the lifecycle events.
 fn state_and_exec(store: Arc<dyn crate::store::Store>) -> (Arc<AppState>, Arc<crate::wasm_exec::WasmtimeExecutor>) {
     let exec = Arc::new(crate::wasm_exec::WasmtimeExecutor::new(store.clone()).expect("executor"));
-    let st = crate::tests::http_tests::mk_state(exec.clone(), Some(crate::tests::grants_tests::SECRET.to_vec()), Default::default());
+    let st = crate::tests::http_tests::mk_state(
+        exec.clone(),
+        Some(crate::tests::grants_tests::SECRET.to_vec()),
+        Default::default(),
+    );
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.store = store;
     (Arc::new(st), exec)
@@ -125,7 +129,11 @@ async fn a_path_over_the_cap_is_refused_for_every_data_plane_method() {
         }
         // A refused DELETE publishes no lifecycle event (no spurious onDelete per attempt).
         let (replay, _rx) = exec.event_bus().subscribe(&long, 0);
-        assert!(replay.is_empty(), "[{n}] a refused request published events: {:?}", replay.iter().map(|e| e.name.clone()).collect::<Vec<_>>());
+        assert!(
+            replay.is_empty(),
+            "[{n}] a refused request published events: {:?}",
+            replay.iter().map(|e| e.name.clone()).collect::<Vec<_>>()
+        );
         let after = st.store.get_attrs(&long).expect("attrs");
         assert_eq!(after.get("k").and_then(|v| v.as_str()), Some("secretval"), "[{n}] the seeded row is untouched");
         st.store.delete_attrs(&long).ok();
@@ -274,7 +282,9 @@ async fn the_verb_tier_refuses_a_path_over_the_cap() {
         let t = tag();
         deploy_probe(&st, &wasm, &t).await;
         let home = format!("{t}/home");
-        let r = raw(&st, "PUT", &format!("/v1/{home}"), Some(&token("alice")), Some("application/json"), r#"{"k":"1"}"#).await;
+        let r =
+            raw(&st, "PUT", &format!("/v1/{home}"), Some(&token("alice")), Some("application/json"), r#"{"k":"1"}"#)
+                .await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] seed home: {}", r.text);
 
         let over = path_of(&format!("{t}o"), CAP + 1);

@@ -47,7 +47,8 @@ fn builder() -> HostBuilder {
         spec,
         Arc::new(|ctx: &mut NativeCtx| {
             let one = |a: Option<String>| a.unwrap_or_else(|| "none".to_string());
-            Ok(serde_json::to_vec(&serde_json::json!({ "a": one(ctx.actor()), "ra": one(ctx.real_actor()) })).unwrap_or_default())
+            Ok(serde_json::to_vec(&serde_json::json!({ "a": one(ctx.actor()), "ra": one(ctx.real_actor()) }))
+                .unwrap_or_default())
         }),
     )
 }
@@ -62,7 +63,8 @@ fn host_child() {
 }
 
 fn have_runner() -> bool {
-    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
     if p.exists() {
         return true;
     }
@@ -105,7 +107,10 @@ fn drain(mut s: impl Read + Send + 'static) -> (Log, std::thread::JoinHandle<()>
 fn req(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> (u16, String) {
     let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
     s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
-    let mut head = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n", body.len());
+    let mut head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
     for (k, v) in headers {
         head.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -117,7 +122,10 @@ fn req(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: &str
 }
 
 fn json_get(body: &str, key: &str) -> String {
-    serde_json::from_str::<serde_json::Value>(body).unwrap()[key].as_str().unwrap_or_else(|| panic!("{key} in {body}")).to_string()
+    serde_json::from_str::<serde_json::Value>(body).unwrap()[key]
+        .as_str()
+        .unwrap_or_else(|| panic!("{key} in {body}"))
+        .to_string()
 }
 
 fn a_native_verbs_actor_is_delegated_and_only_real_actor_names_it() {
@@ -148,20 +156,38 @@ fn a_native_verbs_actor_is_delegated_and_only_real_actor_names_it() {
     let u = std::process::id();
     let (alice, bob) = (format!("alice{u}"), format!("bob{u}"));
     let (at, bt) = (mint(&alice), mint(&bob));
-    let jh = |t: &str| vec![("Authorization".to_string(), format!("Bearer {t}")), ("Content-Type".to_string(), "application/json".to_string())];
+    let jh = |t: &str| {
+        vec![
+            ("Authorization".to_string(), format!("Bearer {t}")),
+            ("Content-Type".to_string(), "application/json".to_string()),
+        ]
+    };
     let call = |m: &str, path: &str, hdr: &[(String, String)], body: &str| -> (u16, String) {
         let h: Vec<(&str, &str)> = hdr.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         req(port, m, path, &h, body)
     };
     // The objects both verbs bind to, and the guest verb.
     for o in ["natactor", "guestactor"] {
-        let (s, b) = call("PUT", &format!("/v1/{o}"), &jh(&at), r#"{"seed":"1","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#);
+        let (s, b) = call(
+            "PUT",
+            &format!("/v1/{o}"),
+            &jh(&at),
+            r#"{"seed":"1","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}"#,
+        );
         assert!(s == 201 || s == 204 || s == 200, "create {o}: {s} {b}");
     }
-    let js = vec![("Authorization".to_string(), format!("Bearer {at}")), ("Content-Type".to_string(), "text/javascript".to_string())];
+    let js = vec![
+        ("Authorization".to_string(), format!("Bearer {at}")),
+        ("Content-Type".to_string(), "text/javascript".to_string()),
+    ];
     let guest = r#"function invoke(i){ return JSON.stringify({s: caller.subject() || "none", a: (typeof caller.actor === "function" ? (caller.actor() || "none") : "NOAPI")}); }"#;
     // restact#342: not a timing test; the 2 s default 504s on a loaded runner.
-    let (s, b) = call("POST", &format!("/v1/modules?verb={GUEST_ROUTE}&lang=text/javascript&wall_ms=30000&kind=action&exec=public"), &js, guest);
+    let (s, b) = call(
+        "POST",
+        &format!("/v1/modules?verb={GUEST_ROUTE}&lang=text/javascript&wall_ms=30000&kind=action&exec=public"),
+        &js,
+        guest,
+    );
     assert!(s == 200 || s == 201, "deploy guest verb: {s} {b}");
 
     // A grant alice -> bob, exchanged.
@@ -171,7 +197,8 @@ fn a_native_verbs_actor_is_delegated_and_only_real_actor_names_it() {
     let form = format!(
         "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&subject_token={gid}&subject_token_type=urn%3Arestact%3Aparams%3Aoauth%3Atoken-type%3Agrant&actor_token={bt}&actor_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token"
     );
-    let (s, x) = req(port, "POST", "/v1/tokens/exchange", &[("Content-Type", "application/x-www-form-urlencoded")], &form);
+    let (s, x) =
+        req(port, "POST", "/v1/tokens/exchange", &[("Content-Type", "application/x-www-form-urlencoded")], &form);
     assert_eq!(s, 200, "exchange: {x}");
     let dt = json_get(&x, "access_token");
 
@@ -196,7 +223,11 @@ fn a_native_verbs_actor_is_delegated_and_only_real_actor_names_it() {
         // A guest and a native verb both read the fixed string `delegated`; only `real_actor()` names the actor (D9).
         // NOAPI may equal "none" only on the none rows.
         let ga = json_get(&gb, "a");
-        let guest_ok = if want == "none" { ga == "none" || ga == "NOAPI" } else { ga == "delegated" && ga != bob_as_read && ga != *want };
+        let guest_ok = if want == "none" {
+            ga == "none" || ga == "NOAPI"
+        } else {
+            ga == "delegated" && ga != bob_as_read && ga != *want
+        };
         if !guest_ok {
             failures.push(format!("{label}: guest caller.actor() = {ga:?}, want none or \"delegated\", never {bob_as_read:?} (what the guest reads of bob) or {want:?}"));
         }
@@ -218,7 +249,5 @@ fn a_native_verbs_actor_is_delegated_and_only_real_actor_names_it() {
 
 #[test]
 fn adr0109_actor_native_batch_01() {
-    batch!(
-        a_native_verbs_actor_is_delegated_and_only_real_actor_names_it,
-    );
+    batch!(a_native_verbs_actor_is_delegated_and_only_real_actor_names_it,);
 }

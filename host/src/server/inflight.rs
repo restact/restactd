@@ -63,7 +63,13 @@ pub(crate) fn layer(state: Arc<crate::AppState>, limits: InflightLimits, grants_
     // The share needs authentication: on an open host everyone is anonymous.
     let slots = limits.anonymous.filter(|_| state.auth_configured()).map(|n| Arc::new(Semaphore::new(n)));
     InflightLayer {
-        shared: Arc::new(Shared { permits: Arc::new(Semaphore::new(limits.permits)), slots, state, cors: limits.cors, grants_live }),
+        shared: Arc::new(Shared {
+            permits: Arc::new(Semaphore::new(limits.permits)),
+            slots,
+            state,
+            cors: limits.cors,
+            grants_live,
+        }),
     }
 }
 
@@ -123,7 +129,11 @@ async fn admit(shared: &Shared, req: &mut Request) -> Result<Held, Response> {
     if shared.cors && req.method() == axum::http::Method::OPTIONS {
         return Ok(Held { _slot: None, _permit: permit(shared).await });
     }
-    let class = crate::with_delegation_recognised(shared.grants_live, crate::edge_auth::budget_class(&shared.state, req.headers())).await;
+    let class = crate::with_delegation_recognised(
+        shared.grants_live,
+        crate::edge_auth::budget_class(&shared.state, req.headers()),
+    )
+    .await;
     let anonymous = class.is_none();
     req.extensions_mut().insert(CallerClass(class));
     let slot = if anonymous {

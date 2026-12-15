@@ -162,7 +162,9 @@ fn a_missing_or_wrong_sized_operator_key_file_refuses_boot() {
                 );
             }
             Outcome::Served(stderr) => {
-                panic!("{label}: a bad operator key must refuse boot, not fall back to the default key; stderr:\n{stderr}")
+                panic!(
+                    "{label}: a bad operator key must refuse boot, not fall back to the default key; stderr:\n{stderr}"
+                )
             }
         }
     }
@@ -194,17 +196,10 @@ fn a_cache_root_failing_the_ownership_or_mode_checks_does_not_stop_the_host() {
     std::fs::create_dir(&root).unwrap();
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777)).unwrap();
     let data = private_tempdir::private_tempdir();
-    let o = boot(
-        data.path(),
-        &[("RESTACT_COMPILE_CACHE_DIR", root.to_str().unwrap())],
-        &[],
-        Duration::from_millis(200),
-    );
+    let o =
+        boot(data.path(), &[("RESTACT_COMPILE_CACHE_DIR", root.to_str().unwrap())], &[], Duration::from_millis(200));
     let Outcome::Served(stderr) = o else { panic!("a planted bad directory must not be able to stop the host") };
-    assert!(
-        stderr.to_lowercase().contains("compile cache"),
-        "the host says the disk cache is off and why:\n{stderr}"
-    );
+    assert!(stderr.to_lowercase().contains("compile cache"), "the host says the disk cache is off and why:\n{stderr}");
     assert!(!root.join("key").exists(), "no key is created inside an untrusted directory");
     assert!(cwasm_entries(&root).is_empty(), "and nothing is written there");
 }
@@ -226,7 +221,9 @@ fn no_home_or_xdg_warns_in_process_and_refuses_under_isolation() {
             }
             ("process", Outcome::Served(stderr)) => panic!("[process] no cache directory must refuse boot:\n{stderr}"),
             (_, Outcome::Served(stderr)) => stderr,
-            (_, Outcome::Exited(_, stderr)) => panic!("[{isolation}] no cache directory must not stop the host:\n{stderr}"),
+            (_, Outcome::Exited(_, stderr)) => {
+                panic!("[{isolation}] no cache directory must not stop the host:\n{stderr}")
+            }
         };
         let lc = stderr.to_lowercase();
         let n = lc.matches("compile cache").count();
@@ -297,7 +294,8 @@ fn the_boot_sweep_removes_a_stale_foreign_fingerprint_directory() {
     std::fs::write(&fresh_entry, b"recent").unwrap();
 
     let data = private_tempdir::private_tempdir();
-    let o = boot(data.path(), &[("RESTACT_COMPILE_CACHE_DIR", root.to_str().unwrap())], &[], Duration::from_millis(300));
+    let o =
+        boot(data.path(), &[("RESTACT_COMPILE_CACHE_DIR", root.to_str().unwrap())], &[], Duration::from_millis(300));
     assert!(matches!(o, Outcome::Served(_)), "boots");
     assert!(!stale.exists(), "the server process sweeps at boot (D6)");
     assert!(fresh_entry.exists(), "a recent foreign directory stays");
@@ -363,7 +361,12 @@ fn a_worker_process_never_sweeps() {
     drained::finish(&mut r2, &stderr, "stderr");
     // stdout is one `reply` frame (type byte 3): a 4-byte length, the type, then the response.
     let raw = stdout.lock().expect("log").clone();
-    assert!(raw.len() > 5 && raw[4] == 3, "the worker answered with a reply frame, proving it ran past parsing; stdout {:?}; stderr:\n{}", text(&stdout), text(&stderr));
+    assert!(
+        raw.len() > 5 && raw[4] == 3,
+        "the worker answered with a reply frame, proving it ran past parsing; stdout {:?}; stderr:\n{}",
+        text(&stdout),
+        text(&stderr)
+    );
     let resp: serde_json::Value = serde_json::from_slice(&raw[5..])
         .unwrap_or_else(|e| panic!("the reply frame holds a response ({e}); stderr:\n{}", text(&stderr)));
     assert!(resp.get("ok").is_some(), "a WireResponse: {resp}");
@@ -511,7 +514,10 @@ fn a_symlinked_v1_at_boot_never_deletes_outside_the_root() {
     let r = serve_and_probe(data.path(), &[("RESTACT_COMPILE_CACHE_DIR", root.to_str().unwrap())], || {});
     r.unwrap_or_else(|e| panic!("a planted v1 link must not stop the host: {e}"));
     // The sweep runs before the boot line, so by now it has had its chance.
-    assert!(olddir.is_dir() && old_file.is_file(), "the old directory behind the v1 link was deleted by the boot sweep");
+    assert!(
+        olddir.is_dir() && old_file.is_file(),
+        "the old directory behind the v1 link was deleted by the boot sweep"
+    );
     assert!(fresh.is_file(), "the fresh file behind the v1 link survives");
 }
 
@@ -531,7 +537,10 @@ fn demo_bundle(parent: &Path, demo: &Path) -> PathBuf {
 
 fn a_fifo_at_a_cached_components_entry_path_does_not_hang_boot() {
     use sha2::{Digest, Sha256};
-    let demo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("examples/demo/target/wasm32-wasip1/release/demo.wasm");
+    let demo = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("examples/demo/target/wasm32-wasip1/release/demo.wasm");
     let Ok(bytes) = std::fs::read(&demo) else {
         require_artifact::missing(require_artifact::Artifact::Demo, "demo.wasm");
         return;
@@ -552,7 +561,9 @@ fn a_fifo_at_a_cached_components_entry_path_does_not_hang_boot() {
     let hex1 = hex.clone();
     serve_and_probe(data1.path(), &env, move || {
         let until = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < until && !cwasm_entries(&root1).iter().any(|e| e.file_name().is_some_and(|n| *n == *format!("{hex1}.cwasm"))) {
+        while Instant::now() < until
+            && !cwasm_entries(&root1).iter().any(|e| e.file_name().is_some_and(|n| *n == *format!("{hex1}.cwasm")))
+        {
             std::thread::sleep(Duration::from_millis(100));
         }
     })
@@ -654,7 +665,10 @@ fn a_refused_cache_write_is_logged_once_at_warn_level() {
     // The in-process tests pin the refusal with the `refused_writes` counter; the log level is
     // pinned here, where stderr belongs to a separate process (capturing it in the test binary is
     // racy). A symlinked v1 refuses the demo component's write.
-    let demo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("examples/demo/target/wasm32-wasip1/release/demo.wasm");
+    let demo = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("examples/demo/target/wasm32-wasip1/release/demo.wasm");
     if !demo.exists() {
         require_artifact::missing(require_artifact::Artifact::Demo, "demo.wasm");
         return;
@@ -678,7 +692,11 @@ fn a_refused_cache_write_is_logged_once_at_warn_level() {
     assert_eq!(lines.len(), 1, "exactly one 'not cached' line for the demo component:\n{stderr}");
     // The host's stderr format carries no level name; its warn convention is the "warning: " message
     // prefix (the info line is plain "compile cache: <root>"), and a debug line would not show at all.
-    assert!(lines[0].starts_with("warning: compile cache entry "), "a warn-convention line naming the cache: {}", lines[0]);
+    assert!(
+        lines[0].starts_with("warning: compile cache entry "),
+        "a warn-convention line naming the cache: {}",
+        lines[0]
+    );
     assert_eq!(std::fs::read_dir(&victim).unwrap().count(), 0, "nothing was created behind the link");
 }
 
@@ -732,7 +750,10 @@ fn concurrent_cold_cache_hosts_each_boot_within_the_harness_bound() {
         if let Outcome::Exited(status, stderr) = &outcome {
             panic!("a cold-cache host exited ({status}) before serving:\n{stderr}");
         }
-        assert!(took < Duration::from_secs(25), "a cold-cache boot took {took:?} with {HOSTS} at once; the harnesses wait 30s");
+        assert!(
+            took < Duration::from_secs(25),
+            "a cold-cache boot took {took:?} with {HOSTS} at once; the harnesses wait 30s"
+        );
     }
 }
 
@@ -767,7 +788,5 @@ fn adr0119_compile_cache_boot_batch_03() {
 
 #[test]
 fn adr0119_compile_cache_boot_batch_04() {
-    batch!(
-        concurrent_cold_cache_hosts_each_boot_within_the_harness_bound,
-    );
+    batch!(concurrent_cold_cache_hosts_each_boot_within_the_harness_bound,);
 }

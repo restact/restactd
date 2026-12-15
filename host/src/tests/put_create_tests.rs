@@ -9,11 +9,18 @@ use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use tower::ServiceExt;
 
-use crate::tests::ancestry_guard_tests::{state, tag, Cfg};
 use crate::app_state::AppState;
+use crate::tests::ancestry_guard_tests::{state, tag, Cfg};
 use crate::tests::grants_tests::{backends, token};
 
-async fn put(st: &Arc<AppState>, who: &str, uri: &str, ctype: &str, body: &str, extra: &[(&str, &str)]) -> (StatusCode, String) {
+async fn put(
+    st: &Arc<AppState>,
+    who: &str,
+    uri: &str,
+    ctype: &str,
+    body: &str,
+    extra: &[(&str, &str)],
+) -> (StatusCode, String) {
     let mut b = Request::builder()
         .method("PUT")
         .uri(uri)
@@ -84,7 +91,8 @@ async fn each_new_path_is_its_own_create() {
             let (s, body) = put(&st, "alice", &format!("/v1/{t}/{p}"), "application/json", r#"{"k":"v"}"#, &[]).await;
             assert_eq!(s, StatusCode::CREATED, "[{n}] {p}: {body}");
         }
-        let (s, body) = put(&st, "alice", &format!("/v1/{t}/parent/child"), "application/json", r#"{"k":"w"}"#, &[]).await;
+        let (s, body) =
+            put(&st, "alice", &format!("/v1/{t}/parent/child"), "application/json", r#"{"k":"w"}"#, &[]).await;
         assert_eq!(s, StatusCode::NO_CONTENT, "[{n}] child replace: {body}");
     }
 }
@@ -131,7 +139,11 @@ async fn switching_between_json_and_blob_on_an_existing_object_is_a_replace() {
         let st = state(b.store.clone(), Cfg::INHERIT, None);
         let t = tag();
         let uri = format!("/v1/{t}/morph");
-        assert_eq!(put(&st, "alice", &uri, "application/json", r#"{"k":"v"}"#, &[]).await.0, StatusCode::CREATED, "[{n}]");
+        assert_eq!(
+            put(&st, "alice", &uri, "application/json", r#"{"k":"v"}"#, &[]).await.0,
+            StatusCode::CREATED,
+            "[{n}]"
+        );
         let (s, body) = put(&st, "alice", &uri, "application/octet-stream", "raw", &[]).await;
         assert_eq!(s, StatusCode::NO_CONTENT, "[{n}] blob over json: {body}");
         let (s, body) = put(&st, "alice", &uri, "application/json", r#"{"k":"v2"}"#, &[]).await;
@@ -171,11 +183,18 @@ async fn a_refused_put_is_never_201() {
         let st = state(b.store.clone(), Cfg::INHERIT, None);
         let t = tag();
         let uri = format!("/v1/{t}/mine");
-        assert_eq!(put(&st, "alice", &uri, "application/json", r#"{"k":"v"}"#, &[]).await.0, StatusCode::CREATED, "[{n}] seed");
+        assert_eq!(
+            put(&st, "alice", &uri, "application/json", r#"{"k":"v"}"#, &[]).await.0,
+            StatusCode::CREATED,
+            "[{n}] seed"
+        );
         let (s, body) = put(&st, "bob", &uri, "application/json", r#"{"k":"theft"}"#, &[]).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "[{n}] a non-owner's overwrite is refused, not 201/204: {body}");
         let stored = get(&st, "alice", &uri).await;
-        assert!(stored.contains(r#""k":"v""#) && !stored.contains("theft"), "[{n}] alice's value is unchanged: {stored}");
+        assert!(
+            stored.contains(r#""k":"v""#) && !stored.contains("theft"),
+            "[{n}] alice's value is unchanged: {stored}"
+        );
         let (s, body) = put(&st, "alice", &format!("/v1/{t}/bad"), "application/json", r#""not an object""#, &[]).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "[{n}] {body}");
         let (s, _) = put(&st, "alice", &format!("/v1/{t}/bad"), "application/json", r#"{"k":"v"}"#, &[]).await;

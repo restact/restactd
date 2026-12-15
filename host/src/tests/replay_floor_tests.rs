@@ -16,9 +16,9 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 use crate::app_state::AppState;
+use crate::store::{Attrs, Store};
 use crate::tests::fault_store_tests::FaultStore;
 use crate::tests::grants_tests::{backends, token, uniq, SECRET};
-use crate::store::{Attrs, Store};
 use crate::wasm_exec::WasmtimeExecutor;
 
 pub(crate) const FLOOR: &str = "$replay-floor";
@@ -125,7 +125,12 @@ impl Fx {
     }
 
     /// A fixture over an already-built executor (a `ProcessExecutor` for the isolation cells) and its parent bus.
-    pub(crate) fn over(store: Arc<dyn Store>, exec: Arc<dyn crate::executors::Executor>, bus: Arc<crate::events::EventBus>, inherit: bool) -> Fx {
+    pub(crate) fn over(
+        store: Arc<dyn Store>,
+        exec: Arc<dyn crate::executors::Executor>,
+        bus: Arc<crate::events::EventBus>,
+        inherit: bool,
+    ) -> Fx {
         let st = crate::tests::http_tests::mk_state(exec, Some(SECRET.to_vec()), Default::default());
         let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
         st.store = store;
@@ -168,7 +173,12 @@ impl Fx {
 
     pub(crate) async fn must_put(&self, who: &str, path: &str, body: &str) {
         let r = self.put(who, path, body).await;
-        assert!(matches!(r.status, StatusCode::CREATED | StatusCode::NO_CONTENT), "setup PUT {path}: {} {}", r.status, r.text());
+        assert!(
+            matches!(r.status, StatusCode::CREATED | StatusCode::NO_CONTENT),
+            "setup PUT {path}: {} {}",
+            r.status,
+            r.text()
+        );
     }
 
     async fn delete(&self, who: &str, path: &str) {
@@ -210,7 +220,9 @@ impl Fx {
     }
 
     pub(crate) fn mark(&self, path: &str) -> Option<(String, u64)> {
-        self.stored(path).get(FLOOR).map(|v| parse_mark(v.as_str().unwrap_or_else(|| panic!("{FLOOR} is a string, got {v}"))))
+        self.stored(path)
+            .get(FLOOR)
+            .map(|v| parse_mark(v.as_str().unwrap_or_else(|| panic!("{FLOOR} is a string, got {v}"))))
     }
 
     /// Subscribe to `topic` as `who` and read until a frame whose data holds `until` (empty: do not wait),
@@ -232,7 +244,9 @@ impl Fx {
         let resp = crate::grants::test_router(&self.st).oneshot(b.body(Body::empty()).unwrap()).await.unwrap();
         let status = resp.status();
         if status != StatusCode::OK {
-            let text = String::from_utf8_lossy(&axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body")).to_string();
+            let text =
+                String::from_utf8_lossy(&axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body"))
+                    .to_string();
             return Stream { status, frames: parse_frames(&text), text };
         }
         let mut stream = resp.into_body().into_data_stream();
@@ -244,7 +258,8 @@ impl Fx {
                 _ => break,
             }
         }
-        while let Ok(Some(Ok(chunk))) = tokio::time::timeout(std::time::Duration::from_millis(200), stream.next()).await {
+        while let Ok(Some(Ok(chunk))) = tokio::time::timeout(std::time::Duration::from_millis(200), stream.next()).await
+        {
             text.push_str(&String::from_utf8_lossy(&chunk));
         }
         Stream { status, frames: parse_frames(&text), text }
@@ -257,16 +272,28 @@ pub(crate) fn assert_resume_withholds(n: &str, s: &Stream, secrets: &[&str], sen
     assert_eq!(s.status, StatusCode::OK, "[{n}] bob subscribes: {}", s.text);
     assert!(s.has(sentinel), "[{n}] the event after the change is delivered (the stream is live): {}", s.text);
     for m in secrets {
-        assert!(!s.has(m), "[{n}] ADR-0158 D1: an event published before the authorization change ({m}) must not be replayed: {}", s.text);
+        assert!(
+            !s.has(m),
+            "[{n}] ADR-0158 D1: an event published before the authorization change ({m}) must not be replayed: {}",
+            s.text
+        );
     }
     if let Some(min) = s.frames.iter().filter(|f| f.event != "gap").filter_map(|f| f.id).min() {
-        assert!(min > floor_seq, "[{n}] no replayed frame may be at or below the floor ({min} <= {floor_seq}): {}", s.text);
+        assert!(
+            min > floor_seq,
+            "[{n}] no replayed frame may be at or below the floor ({min} <= {floor_seq}): {}",
+            s.text
+        );
     }
     let gaps = s.gaps();
     assert_eq!(gaps.len(), 1, "[{n}] ADR-0158 D6: one gap frame for a cursor resume the floor cut: {}", s.text);
     assert_eq!(s.frames[0].event, "gap", "[{n}] the gap comes ahead of the replay: {}", s.text);
     let v: Value = serde_json::from_str(&gaps[0].data).expect("gap data is JSON");
-    assert!(v.get("missed").is_none(), "[{n}] the gap names no count (withheld events must not be counted): {}", gaps[0].data);
+    assert!(
+        v.get("missed").is_none(),
+        "[{n}] the gap names no count (withheld events must not be counted): {}",
+        gaps[0].data
+    );
 }
 
 // ---- the mark ---------------------------------------------------------------------------------
@@ -288,13 +315,19 @@ async fn a_policy_write_stamps_the_bus_high_water() {
         }
         let head = fx.publish(&fx.p("noise"), "probe0");
         fx.must_put(&fx.alice, &o, &format!(r#"{{"k":"v",{}"#, &policy(&["owner", "sub:bob"], false)[1..])).await;
-        let (epoch, seq) = fx.mark(&o).unwrap_or_else(|| panic!("[{n}] ADR-0158 D3: creating an object with a `$policy` stamps `$replay-floor`"));
+        let (epoch, seq) = fx
+            .mark(&o)
+            .unwrap_or_else(|| panic!("[{n}] ADR-0158 D3: creating an object with a `$policy` stamps `$replay-floor`"));
         assert_eq!(seq, head, "[{n}] the mark is the bus high-water at the write, read before the write's own events");
         assert!(!epoch.is_empty(), "[{n}] the mark names an epoch");
 
         let head = fx.publish(&fx.p("noise"), "probe1");
         fx.must_put(&fx.alice, &o, &policy(&["owner"], false)).await;
-        assert_eq!(fx.mark(&o), Some((epoch.clone(), head)), "[{n}] a changed `$policy` moves the mark to the new high-water, same epoch");
+        assert_eq!(
+            fx.mark(&o),
+            Some((epoch.clone(), head)),
+            "[{n}] a changed `$policy` moves the mark to the new high-water, same epoch"
+        );
 
         let before = fx.mark(&o);
         fx.publish(&fx.p("noise"), "probe2");
@@ -305,7 +338,11 @@ async fn a_policy_write_stamps_the_bus_high_water() {
 
         let head = fx.publish(&fx.p("noise"), "probe3");
         fx.must_put(&fx.alice, &o, r#"{"$policy":null}"#).await;
-        assert_eq!(fx.mark(&o), Some((epoch.clone(), head)), "[{n}] removing the `$policy` (null) is a change: the mark moves and stays");
+        assert_eq!(
+            fx.mark(&o),
+            Some((epoch.clone(), head)),
+            "[{n}] removing the `$policy` (null) is a change: the mark moves and stays"
+        );
     }
 }
 
@@ -355,7 +392,11 @@ async fn the_mark_is_invisible_unwritable_and_outside_the_etag() {
         let mut attrs = fx.stored(&o);
         attrs.insert(FLOOR.to_string(), json!(format!("planted:{}", seq + 1000)));
         fx.st.store.put_attrs(&o, &attrs).expect("plant");
-        assert_eq!(tag(&fx.get(&fx.alice, &format!("/v1/{o}")).await), t0, "[{n}] ADR-0158 D3: the mark is outside the ETag basis");
+        assert_eq!(
+            tag(&fx.get(&fx.alice, &format!("/v1/{o}")).await),
+            t0,
+            "[{n}] ADR-0158 D3: the mark is outside the ETag basis"
+        );
     }
 }
 
@@ -476,7 +517,11 @@ async fn a_resume_gap_after_a_narrow_and_restore_names_no_count() {
         let gaps = s.gaps();
         assert_eq!(gaps.len(), 1, "[{n}] control: the resume past evicted events gets one gap: {:.300}", s.text);
         let v: Value = serde_json::from_str(&gaps[0].data).expect("gap data is JSON");
-        assert!(v.get("missed").is_none(), "[{n}] the gap counts events evicted while bob could not read t: {}", gaps[0].data);
+        assert!(
+            v.get("missed").is_none(),
+            "[{n}] the gap counts events evicted while bob could not read t: {}",
+            gaps[0].data
+        );
     }
 }
 
@@ -510,7 +555,11 @@ async fn a_held_boundary_above_the_floor_sends_no_gap() {
         fx.publish(&o, "reborn");
         let s = fx.sse(&fx.bob, &o, Cur::Header(cursor), "reborn").await;
         assert!(s.has("reborn"), "[{n}] {}", s.text);
-        assert!(s.frames.iter().any(|f| f.event == "onCreate"), "[{n}] the replay holds the new incarnation's onCreate: {}", s.text);
+        assert!(
+            s.frames.iter().any(|f| f.event == "onCreate"),
+            "[{n}] the replay holds the new incarnation's onCreate: {}",
+            s.text
+        );
         assert!(s.gaps().is_empty(), "[{n}] no gap when a boundary is held: {}", s.text);
         assert!(!s.has("bulk"), "[{n}] nothing of the earlier incarnation: {}", s.text);
     }
@@ -595,7 +644,10 @@ async fn reowning_the_governing_anchor_withholds_a_descendants_earlier_events() 
         let e0 = fx.publish(&x, "R0");
         let e1 = fx.publish(&x, "R1-secret");
         fx.reown("alice", "carol", &a).await;
-        assert!(fx.mark(&a) > before && fx.mark(&a).is_some_and(|m| m.1 >= e1), "[{n}] ADR-0158 D3: reown stamps the anchor with the high-water");
+        assert!(
+            fx.mark(&a) > before && fx.mark(&a).is_some_and(|m| m.1 >= e1),
+            "[{n}] ADR-0158 D3: reown stamps the anchor with the high-water"
+        );
         fx.publish(&x, "R3-after");
         let s = fx.sse(&fx.bob, &x, Cur::Header(e0), "R3-after").await;
         assert_resume_withholds(n, &s, &["R1-secret"], "R3-after", e1);
@@ -651,7 +703,11 @@ async fn a_change_the_object_does_not_depend_on_withholds_nothing() {
         fx.publish(&own, "W2");
         // `x` lost its governing anchor's old state, so it IS cut by the change to `a`; `own` and the unrelated `other` are not.
         let s = fx.sse(&fx.bob, &own, Cur::Header(co), "W2").await;
-        assert!(s.has("W1-kept") && s.has("W2"), "[{n}] an object with its own policy keeps its history across an ancestor's change: {}", s.text);
+        assert!(
+            s.has("W1-kept") && s.has("W2"),
+            "[{n}] an object with its own policy keeps its history across an ancestor's change: {}",
+            s.text
+        );
         assert!(s.gaps().is_empty(), "[{n}] and gets no gap: {}", s.text);
         let _ = cx;
 
@@ -665,7 +721,11 @@ async fn a_change_the_object_does_not_depend_on_withholds_nothing() {
         off.must_put(&off.alice, &oa, &policy(&["owner", "sub:bob", "sub:carol"], true)).await;
         off.publish(&ox, "Y2");
         let s = off.sse(&off.bob, &ox, Cur::Header(c), "Y2").await;
-        assert!(s.has("Y1-kept") && s.has("Y2"), "[{n}] inheritance off: only the object's own mark counts: {}", s.text);
+        assert!(
+            s.has("Y1-kept") && s.has("Y2"),
+            "[{n}] inheritance off: only the object's own mark counts: {}",
+            s.text
+        );
         assert!(s.gaps().is_empty(), "[{n}] {}", s.text);
     }
 }
@@ -691,7 +751,11 @@ async fn a_mark_counts_only_in_its_own_epoch() {
         plant(format!("{epoch}-from-another-boot:{}", high + 1_000_000));
         fx.publish(&o, "P3-after");
         let s = fx.sse(&fx.bob, &o, Cur::Header(e0), "P3-after").await;
-        assert!(s.has("P1-old") && s.has("P3-after") && s.gaps().is_empty(), "[{n}] ADR-0158 D2: a mark from another epoch is ignored: {}", s.text);
+        assert!(
+            s.has("P1-old") && s.has("P3-after") && s.gaps().is_empty(),
+            "[{n}] ADR-0158 D2: a mark from another epoch is ignored: {}",
+            s.text
+        );
 
         plant(format!("{epoch}:{high}"));
         let s = fx.sse(&fx.bob, &o, Cur::Header(e0), "P3-after").await;
@@ -727,7 +791,11 @@ async fn a_store_fault_while_reading_the_floor_never_opens_a_stream() {
         fx.must_put(&fx.alice, &x, r#"{"k":"v"}"#).await;
         let e0 = fx.publish(&x, "F0");
         fx.publish(&x, "F1");
-        assert_eq!(fx.sse(&fx.bob, &x, Cur::Header(e0), "F1").await.status, StatusCode::OK, "[{n}] control: no fault, the subscribe opens");
+        assert_eq!(
+            fx.sse(&fx.bob, &x, Cur::Header(e0), "F1").await.status,
+            StatusCode::OK,
+            "[{n}] control: no fault, the subscribe opens"
+        );
         let mut fired = 0;
         for nth in 1..=12 {
             let before = faulty.injected();
@@ -735,13 +803,23 @@ async fn a_store_fault_while_reading_the_floor_never_opens_a_stream() {
             let s = fx.sse(&fx.bob, &x, Cur::Header(e0), "").await;
             if faulty.injected() > before {
                 fired += 1;
-                assert_ne!(s.status, StatusCode::OK, "[{n}] a fault on read #{nth} of the anchor opened a stream: {}", s.text);
+                assert_ne!(
+                    s.status,
+                    StatusCode::OK,
+                    "[{n}] a fault on read #{nth} of the anchor opened a stream: {}",
+                    s.text
+                );
             }
         }
         assert!(fired >= 1, "[{n}] the fault must have fired, or this proves nothing");
         faulty.fail_get_attrs(&a);
         let s = fx.sse(&fx.bob, &x, Cur::Header(e0), "").await;
-        assert_eq!(s.status, StatusCode::SERVICE_UNAVAILABLE, "[{n}] a dead anchor read answers 503, not 404: {}", s.text);
+        assert_eq!(
+            s.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "[{n}] a dead anchor read answers 503, not 404: {}",
+            s.text
+        );
         assert!(s.text.contains("unavailable"), "[{n}] {}", s.text);
     }
 }
@@ -835,15 +913,30 @@ async fn deleting_a_marked_anchor_withholds_the_descendants_earlier_events() {
         fx.must_put(&fx.alice, &x, r#"{"k":"v"}"#).await;
         let e0 = fx.publish(&x, "T0");
         let e1 = fx.publish(&x, "T1-secret");
-        assert_ne!(fx.sse(&fx.carol(), &x, Cur::Fresh, "").await.status, StatusCode::OK, "[{n}] control: carol cannot read under the anchor");
+        assert_ne!(
+            fx.sse(&fx.carol(), &x, Cur::Fresh, "").await.status,
+            StatusCode::OK,
+            "[{n}] control: carol cannot read under the anchor"
+        );
         fx.delete(&fx.alice, &a).await;
-        let t = fx.tomb(&a).unwrap_or_else(|| panic!("[{n}] ADR-0158 D4: deleting a marked anchor stores @replay-floor/{a}"));
+        let t = fx
+            .tomb(&a)
+            .unwrap_or_else(|| panic!("[{n}] ADR-0158 D4: deleting a marked anchor stores @replay-floor/{a}"));
         assert!(t.1 >= e1, "[{n}] the tombstone holds the high-water at the deletion ({t:?} vs {e1})");
         fx.publish(&x, "T3-after");
         let c = fx.sse(&fx.carol(), &x, Cur::Fresh, "T3-after").await;
-        assert_eq!(c.status, StatusCode::OK, "[{n}] with the anchor gone the default policy lets carol read: {}", c.text);
+        assert_eq!(
+            c.status,
+            StatusCode::OK,
+            "[{n}] with the anchor gone the default policy lets carol read: {}",
+            c.text
+        );
         assert!(c.has("T3-after"), "[{n}] the event after the deletion is delivered: {}", c.text);
-        assert!(!c.has("T1-secret") && !c.has("T0"), "[{n}] ADR-0158 D4: carol replays nothing from before the deletion: {}", c.text);
+        assert!(
+            !c.has("T1-secret") && !c.has("T0"),
+            "[{n}] ADR-0158 D4: carol replays nothing from before the deletion: {}",
+            c.text
+        );
         assert!(c.gaps().is_empty(), "[{n}] a cursorless subscribe gets no gap: {}", c.text);
         let s = fx.sse(&fx.bob, &x, Cur::Header(e0), "T3-after").await;
         assert_resume_withholds(n, &s, &["T1-secret"], "T3-after", e1);
@@ -882,7 +975,11 @@ async fn re_creating_the_anchor_does_not_lift_the_tombstone() {
             let s = fx.sse(&fx.alice, &x, Cur::Header(e0), "T3-after").await;
             assert_resume_withholds(&n, &s, &["T1-secret"], "T3-after", e1);
             if new_a.is_none() {
-                assert!(s.has("T2-between"), "[{n}] an event above the tombstone (seq {mid}) still replays: {}", s.text);
+                assert!(
+                    s.has("T2-between"),
+                    "[{n}] an event above the tombstone (seq {mid}) still replays: {}",
+                    s.text
+                );
             }
         }
     }
@@ -903,7 +1000,10 @@ async fn deleting_an_unmarked_policy_or_a_plain_object_leaves_no_tombstone() {
         fx.publish(&ux, "U1-kept");
         fx.delete(&fx.alice, &u).await;
         fx.delete(&fx.alice, &plain).await;
-        assert!(fx.tomb(&u).is_none(), "[{n}] ADR-0158 D4: an unmarked policy governs no descendant, so its deletion leaves nothing");
+        assert!(
+            fx.tomb(&u).is_none(),
+            "[{n}] ADR-0158 D4: an unmarked policy governs no descendant, so its deletion leaves nothing"
+        );
         assert!(fx.tomb(&plain).is_none(), "[{n}] a plain object leaves nothing");
         fx.publish(&ux, "U2");
         let s = fx.sse(&fx.alice, &ux, Cur::Header(e0), "U2").await;
@@ -936,7 +1036,11 @@ async fn the_tombstone_is_written_with_inheritance_off_and_cuts_nothing_while_it
         assert!(fx.tomb(&a).is_some(), "[{n}] ADR-0158 D4: the tombstone is written with inheritance off");
         fx.publish(&x, "H2");
         let s = fx.sse(&fx.bob, &x, Cur::Header(e0), "H2").await;
-        assert!(s.has("H1-kept") && s.has("H2") && s.gaps().is_empty(), "[{n}] inheritance off: the anchor never governed x, so nothing is cut: {}", s.text);
+        assert!(
+            s.has("H1-kept") && s.has("H2") && s.gaps().is_empty(),
+            "[{n}] inheritance off: the anchor never governed x, so nothing is cut: {}",
+            s.text
+        );
     }
 }
 
@@ -963,16 +1067,28 @@ async fn a_tombstone_reaches_exactly_the_descendants_whose_walk_crosses_it() {
         fx.delete(&fx.alice, &a).await;
         fx.publish(&mx, "M2");
         let s = fx.sse(&fx.alice, &mx, Cur::Header(m0), "M2").await;
-        assert!(s.has("M1-secret") && s.has("M2") && s.gaps().is_empty(), "[{n}] `m` still governs a/m/x, so a's tombstone is not on its walk: {}", s.text);
+        assert!(
+            s.has("M1-secret") && s.has("M2") && s.gaps().is_empty(),
+            "[{n}] `m` still governs a/m/x, so a's tombstone is not on its walk: {}",
+            s.text
+        );
         // An unrelated anchor's deletion cuts nobody.
         fx.delete(&fx.alice, &other).await;
         let m3 = fx.publish(&mx, "M3");
         let s = fx.sse(&fx.alice, &mx, Cur::Header(m0), "M3").await;
-        assert!(s.has("M1-secret") && s.has("M3") && s.gaps().is_empty(), "[{n}] an unrelated deletion cuts nothing: {}", s.text);
+        assert!(
+            s.has("M1-secret") && s.has("M3") && s.gaps().is_empty(),
+            "[{n}] an unrelated deletion cuts nothing: {}",
+            s.text
+        );
         // The deleted anchor cuts what it governed.
         fx.publish(&ox, "Y2-after");
         let s = fx.sse(&fx.alice, &ox, Cur::Header(y0), "Y2-after").await;
-        assert!(!s.has("Y1-secret") && s.has("Y2-after"), "[{n}] ADR-0158 D5: a/y was governed by the deleted anchor: {}", s.text);
+        assert!(
+            !s.has("Y1-secret") && s.has("Y2-after"),
+            "[{n}] ADR-0158 D5: a/y was governed by the deleted anchor: {}",
+            s.text
+        );
         assert_eq!(s.gaps().len(), 1, "[{n}] one gap: {}", s.text);
         // Deleting the marked intermediate cuts what it governed.
         fx.delete(&fx.alice, &m).await;
@@ -1026,11 +1142,24 @@ async fn a_tombstone_that_cannot_be_written_refuses_the_delete_with_503() {
         let injected = faulty.injected();
         faulty.fail_put_attrs(&format!("@replay-floor/{a}"));
         let r = fx.try_delete(&fx.alice, &a).await;
-        assert!(faulty.injected() > injected, "[{n}] the tombstone write was never attempted, so nothing was proven (DELETE answered {})", r.status);
-        assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "[{n}] ADR-0158 D4: an unwritable tombstone refuses the delete: {}", r.text());
+        assert!(
+            faulty.injected() > injected,
+            "[{n}] the tombstone write was never attempted, so nothing was proven (DELETE answered {})",
+            r.status
+        );
+        assert_eq!(
+            r.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "[{n}] ADR-0158 D4: an unwritable tombstone refuses the delete: {}",
+            r.text()
+        );
         assert!(r.text().contains("unavailable"), "[{n}] {}", r.text());
         assert_eq!(fx.stored(&a), before, "[{n}] nothing was deleted");
-        assert_eq!(fx.get(&fx.alice, &format!("/v1/{a}")).await.status, StatusCode::OK, "[{n}] the anchor is still readable");
+        assert_eq!(
+            fx.get(&fx.alice, &format!("/v1/{a}")).await.status,
+            StatusCode::OK,
+            "[{n}] the anchor is still readable"
+        );
         assert!(fx.tomb(&a).is_none(), "[{n}] no tombstone from the refused delete");
         faulty.heal();
         let r = fx.try_delete(&fx.alice, &a).await;
@@ -1088,20 +1217,37 @@ async fn an_unreadable_tombstone_on_the_walk_answers_503() {
         fx.must_put(&fx.alice, &mx, r#"{"k":"v"}"#).await;
         let e0 = fx.publish(&mx, "Z0");
         fx.publish(&mx, "Z1");
-        assert_eq!(fx.sse(&fx.bob, &mx, Cur::Header(e0), "Z1").await.status, StatusCode::OK, "[{n}] control: no fault, the subscribe opens");
+        assert_eq!(
+            fx.sse(&fx.bob, &mx, Cur::Header(e0), "Z1").await.status,
+            StatusCode::OK,
+            "[{n}] control: no fault, the subscribe opens"
+        );
         for tomb_of in [a.clone(), fx.p("a/m")] {
             let before = faulty.injected();
             faulty.fail_get_attrs(&format!("@replay-floor/{tomb_of}"));
             let s = fx.sse(&fx.bob, &mx, Cur::Header(e0), "").await;
-            assert!(faulty.injected() > before, "[{n}] the tombstone read of {tomb_of} never happened, so the floor ignores it (status {})", s.status);
-            assert_eq!(s.status, StatusCode::SERVICE_UNAVAILABLE, "[{n}] ADR-0158 D5: an unreadable tombstone at {tomb_of} refuses: {}", s.text);
+            assert!(
+                faulty.injected() > before,
+                "[{n}] the tombstone read of {tomb_of} never happened, so the floor ignores it (status {})",
+                s.status
+            );
+            assert_eq!(
+                s.status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "[{n}] ADR-0158 D5: an unreadable tombstone at {tomb_of} refuses: {}",
+                s.text
+            );
             assert!(s.text.contains("unavailable"), "[{n}] {}", s.text);
             faulty.heal();
         }
         let before = faulty.injected();
         faulty.fail_get_attrs(&format!("@replay-floor/{}", fx.root));
         let s = fx.sse(&fx.bob, &mx, Cur::Header(e0), "Z1").await;
-        assert_eq!(faulty.injected(), before, "[{n}] the walk stops at the marked anchor: a tombstone above it is never read");
+        assert_eq!(
+            faulty.injected(),
+            before,
+            "[{n}] the walk stops at the marked anchor: a tombstone above it is never read"
+        );
         assert_eq!(s.status, StatusCode::OK, "[{n}] {}", s.text);
     }
 }
@@ -1132,31 +1278,57 @@ async fn a_tombstone_is_invisible_unwritable_uncounted_and_checkpointed() {
         fx.must_put(&fx.alice, &x, r#"{"k":"v"}"#).await;
         fx.publish(&x, "V0");
         fx.delete(&fx.alice, &a).await;
-        let mark = fx.tomb(&a).unwrap_or_else(|| panic!("[{n}] precondition: deleting the marked anchor stored a tombstone"));
+        let mark =
+            fx.tomb(&a).unwrap_or_else(|| panic!("[{n}] precondition: deleting the marked anchor stored a tombstone"));
         let key = format!("@replay-floor/{a}");
         for method in ["GET", "PUT", "PATCH", "DELETE"] {
             let ct = (method != "GET" && method != "DELETE").then_some("application/json");
             let r = fx.call(method, &format!("/v1/{key}"), &fx.alice, ct, br#"{"k":"v"}"#).await;
             assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{n}] {method} on the reserved key: {}", r.text());
-            assert!(!r.text().contains("$replay-floor") && !r.text().contains(&mark.0), "[{n}] {method} body shows the mark: {}", r.text());
+            assert!(
+                !r.text().contains("$replay-floor") && !r.text().contains(&mark.0),
+                "[{n}] {method} body shows the mark: {}",
+                r.text()
+            );
         }
         assert_eq!(fx.tomb(&a), Some(mark.clone()), "[{n}] the refused requests changed nothing");
         let s = fx.sse(&fx.alice, &key, Cur::Fresh, "").await;
         assert_ne!(s.status, StatusCode::OK, "[{n}] an event subscription on the reserved key: {}", s.text);
-        for uri in ["/v1".to_string(), "/v1?prefix=@replay-floor/".to_string(), format!("/v1?prefix={}/", fx.root), "/v1?prefix=%40replay".to_string()] {
+        for uri in [
+            "/v1".to_string(),
+            "/v1?prefix=@replay-floor/".to_string(),
+            format!("/v1?prefix={}/", fx.root),
+            "/v1?prefix=%40replay".to_string(),
+        ] {
             let r = fx.get(&fx.alice, &uri).await;
-            assert!(!r.text().contains("replay-floor") && !r.text().contains(&mark.0), "[{n}] GET {uri} names the tombstone: {}", r.text());
+            assert!(
+                !r.text().contains("replay-floor") && !r.text().contains(&mark.0),
+                "[{n}] GET {uri} names the tombstone: {}",
+                r.text()
+            );
         }
         let listed = fx.get(&fx.alice, &format!("/v1?prefix={}/", fx.root)).await;
-        assert!(listed.text().contains(&x), "[{n}] control: the listing shows the surviving descendant: {}", listed.text());
-        assert_eq!(fx.st.store.owner_object_count(&owner).expect("count"), 1, "[{n}] a tombstone is not one of the owner's objects (only {x} is)");
+        assert!(
+            listed.text().contains(&x),
+            "[{n}] control: the listing shows the surviving descendant: {}",
+            listed.text()
+        );
+        assert_eq!(
+            fx.st.store.owner_object_count(&owner).expect("count"),
+            1,
+            "[{n}] a tombstone is not one of the owner's objects (only {x} is)"
+        );
         let dir = tempfile::tempdir().expect("tempdir");
         match fx.st.store.supports_checkpoint() {
             false => assert_eq!(n, "postgres", "[{n}] only PostgreSQL has no file checkpoint"),
             true => {
                 fx.st.store.checkpoint(dir.path()).expect("checkpoint");
                 let carried = match n {
-                    "fs" => crate::store::FsStore::open(dir.path().join(crate::store::STORE_SUBDIR)).expect("open the snapshot").get_attrs(&key).expect("read").contains_key(FLOOR),
+                    "fs" => crate::store::FsStore::open(dir.path().join(crate::store::STORE_SUBDIR))
+                        .expect("open the snapshot")
+                        .get_attrs(&key)
+                        .expect("read")
+                        .contains_key(FLOOR),
                     _ => std::fs::read_to_string(dir.path().join("memstore.json")).expect("dump").contains(&key),
                 };
                 assert!(carried, "[{n}] a checkpoint carries the tombstone");
@@ -1199,7 +1371,8 @@ fn src(epoch: Option<&str>, events: &[(&str, u64)]) -> crate::events::RetainedSo
 
 /// The durable log record as a store holds it: the epoch and the events as JSON.
 fn put_log(s: &dyn Store, epoch: Option<&str>, events: &[(&str, u64)]) {
-    let log: Vec<Value> = events.iter().map(|(t, q)| json!({"seq": q, "topic": t, "name": "n", "data": "{}"})).collect();
+    let log: Vec<Value> =
+        events.iter().map(|(t, q)| json!({"seq": q, "topic": t, "name": "n", "data": "{}"})).collect();
     let mut a = Attrs::new();
     a.insert("log".to_string(), json!(serde_json::to_string(&log).expect("log")));
     if let Some(e) = epoch {
@@ -1235,14 +1408,33 @@ async fn the_sweep_removes_only_tombstones_that_withhold_no_retained_event() {
         assert!(!kept(&**s, "@replay-floor/sw/gone"), "[{n}] nothing retained under it: removed");
         assert!(kept(&**s, "@replay-floor/sw/live"), "[{n}] an event below its mark is retained under it: kept");
         assert!(!kept(&**s, "@replay-floor/sw/above"), "[{n}] the only event under it is above its mark: removed");
-        assert!(!kept(&**s, "@replay-floor/sw/sib"), "[{n}] events only under a sibling path that shares its prefix: removed");
-        assert!(kept(&**s, "@replay-floor/sw/foreign"), "[{n}] another epoch's tombstone is kept while any event is retained under it");
+        assert!(
+            !kept(&**s, "@replay-floor/sw/sib"),
+            "[{n}] events only under a sibling path that shares its prefix: removed"
+        );
+        assert!(
+            kept(&**s, "@replay-floor/sw/foreign"),
+            "[{n}] another epoch's tombstone is kept while any event is retained under it"
+        );
         assert!(!kept(&**s, "@replay-floor/sw/foreign-none"), "[{n}] ...and removed when none is");
         assert!(kept(&**s, "@replay-floor/sw/corrupt"), "[{n}] a mark that cannot be read withholds everything");
-        assert!(kept(&**s, "@shared/sw-def") && kept(&**s, "sw/object"), "[{n}] nothing but tombstones is touched (an object's own mark included)");
+        assert!(
+            kept(&**s, "@shared/sw-def") && kept(&**s, "sw/object"),
+            "[{n}] nothing but tombstones is touched (an object's own mark included)"
+        );
         assert_eq!(removed, 4, "[{n}] the sweep reports what it removed");
-        assert_eq!(sweep_tombstones_locked(&**s, &fixed(r.clone()), &no_lock).expect("second sweep"), 0, "[{n}] idempotent");
-        for k in ["@replay-floor/sw/live", "@replay-floor/sw/foreign", "@replay-floor/sw/corrupt", "@shared/sw-def", "sw/object"] {
+        assert_eq!(
+            sweep_tombstones_locked(&**s, &fixed(r.clone()), &no_lock).expect("second sweep"),
+            0,
+            "[{n}] idempotent"
+        );
+        for k in [
+            "@replay-floor/sw/live",
+            "@replay-floor/sw/foreign",
+            "@replay-floor/sw/corrupt",
+            "@shared/sw-def",
+            "sw/object",
+        ] {
             s.delete_attrs(k).expect("cleanup");
         }
     }
@@ -1256,11 +1448,23 @@ async fn a_tombstone_is_kept_while_any_source_holds_an_event_it_withholds() {
         let n = b.name;
         let s = &b.store;
         let cells: [(&str, Vec<crate::events::RetainedSource>, bool); 5] = [
-            ("a log of another epoch holds an event under the path", vec![src(Some("cur"), &[]), src(Some("elsewhere"), &[("fe/t/x", 40)])], true),
-            ("a log of the tombstone's epoch holds one below its seq", vec![src(Some("logged"), &[("fe/t/x", 7)])], true),
+            (
+                "a log of another epoch holds an event under the path",
+                vec![src(Some("cur"), &[]), src(Some("elsewhere"), &[("fe/t/x", 40)])],
+                true,
+            ),
+            (
+                "a log of the tombstone's epoch holds one below its seq",
+                vec![src(Some("logged"), &[("fe/t/x", 7)])],
+                true,
+            ),
             ("...and one above its seq", vec![src(Some("logged"), &[("fe/t/x", 8)])], false),
             ("a log of an unrecorded epoch holds one", vec![src(None, &[("fe/t", 99)])], true),
-            ("every source holds events elsewhere only", vec![src(Some("cur"), &[("fe/u", 1)]), src(Some("logged"), &[("fe/tt/x", 1)])], false),
+            (
+                "every source holds events elsewhere only",
+                vec![src(Some("cur"), &[("fe/u", 1)]), src(Some("logged"), &[("fe/tt/x", 1)])],
+                false,
+            ),
         ];
         for (what, sources, keeps) in cells {
             seed(&**s, "@replay-floor/fe/t", Some("logged:7"));
@@ -1315,10 +1519,14 @@ async fn the_sweep_pages_through_a_prefix_query() {
         seed(&*faulty, "pg-object", Some("gone:1"));
         faulty.fail_list_objects();
         let r = crate::events::Retained::new(vec![]);
-        let removed = sweep_tombstones_locked(&*faulty, &fixed(r), &no_lock).expect("the sweep does not list every object");
+        let removed =
+            sweep_tombstones_locked(&*faulty, &fixed(r), &no_lock).expect("the sweep does not list every object");
         assert!(removed >= 450, "[{n}] removed {removed}");
         faulty.heal();
-        assert!((0..450).all(|i| !kept(&*faulty, &format!("@replay-floor/pg/{i:04}"))), "[{n}] every tombstone, past the first page, is gone");
+        assert!(
+            (0..450).all(|i| !kept(&*faulty, &format!("@replay-floor/pg/{i:04}"))),
+            "[{n}] every tombstone, past the first page, is gone"
+        );
         assert!(kept(&*faulty, "pg-object"), "[{n}] an object outside the prefix is untouched");
         faulty.delete_attrs("pg-object").expect("cleanup");
     }
@@ -1349,23 +1557,36 @@ async fn a_boot_without_a_log_keeps_what_the_stored_log_still_serves() {
         seed_all();
         crate::replay_floor::sweep_once(&*store, &bus, &coord);
         assert!(!kept(&*store, "@replay-floor/so/own"), "[{n}] nothing retained under this boot's own tombstone");
-        assert!(kept(&*store, "@replay-floor/so/a"), "[{n}] a tombstone of another epoch stays while the log holds an event under it");
+        assert!(
+            kept(&*store, "@replay-floor/so/a"),
+            "[{n}] a tombstone of another epoch stays while the log holds an event under it"
+        );
         assert!(!kept(&*store, "@replay-floor/so/z"), "[{n}] the log's only event under so/z is above the mark");
         assert!(!kept(&*store, "@replay-floor/so/zz"), "[{n}] so/z is a sibling of so/zz, not under it");
         assert!(!kept(&*store, "@replay-floor/so/q"), "[{n}] nothing under so/q anywhere");
         assert!(kept(&*store, "@replay-floor/so/s"), "[{n}] the log's event at the mark's seq is withheld");
-        assert_eq!(store.get_attrs("@events/log").expect("read").get("epoch"), Some(&json!("logged-epoch")), "[{n}] the sweep never writes the log");
+        assert_eq!(
+            store.get_attrs("@events/log").expect("read").get("epoch"),
+            Some(&json!("logged-epoch")),
+            "[{n}] the sweep never writes the log"
+        );
         seed_all();
         faulty.fail_get_attrs("@events/log");
         crate::replay_floor::sweep_once(&*store, &bus, &coord);
         faulty.heal();
-        assert!(kept(&*store, "@replay-floor/so/q") && kept(&*store, "@replay-floor/so/own"), "[{n}] a log that cannot be read keeps every tombstone");
+        assert!(
+            kept(&*store, "@replay-floor/so/q") && kept(&*store, "@replay-floor/so/own"),
+            "[{n}] a log that cannot be read keeps every tombstone"
+        );
         seed_all();
         let mut bad = Attrs::new();
         bad.insert("log".to_string(), json!("not json"));
         store.put_attrs("@events/log", &bad).expect("corrupt record");
         crate::replay_floor::sweep_once(&*store, &bus, &coord);
-        assert!(kept(&*store, "@replay-floor/so/q") && kept(&*store, "@replay-floor/so/own"), "[{n}] a log that cannot be parsed keeps every tombstone");
+        assert!(
+            kept(&*store, "@replay-floor/so/q") && kept(&*store, "@replay-floor/so/own"),
+            "[{n}] a log that cannot be parsed keeps every tombstone"
+        );
         for k in ["own", "a", "z", "zz", "q", "s"] {
             store.delete_attrs(&format!("@replay-floor/so/{k}")).expect("cleanup");
         }
@@ -1397,7 +1618,10 @@ async fn with_events_off_a_delete_cycle_leaves_no_tombstone_after_a_sweep() {
             seed(&*store, &format!("@replay-floor/off/{i}"), Some(&format!("{epoch}:0")));
         }
         crate::replay_floor::sweep_once(&*store, &bus, &coord);
-        assert!((0..60).all(|i| !kept(&*store, &format!("@replay-floor/off/{i}"))), "[{n}] no tombstone survives a sweep with no event retained");
+        assert!(
+            (0..60).all(|i| !kept(&*store, &format!("@replay-floor/off/{i}"))),
+            "[{n}] no tombstone survives a sweep with no event retained"
+        );
     }
 }
 
@@ -1449,8 +1673,14 @@ async fn a_tombstone_written_while_the_sweep_pages_is_kept() {
         );
         let coord = crate::coordinator::InProcessCoordinator::new(store.clone()).expect("coordinator");
         crate::replay_floor::sweep_once(&*store, &bus, &coord);
-        assert!(kept(&*store, "@replay-floor/zz/a"), "[{n}] the event under zz/a is still retained and its mark covers it");
-        assert!((0..250).all(|i| !kept(&*store, &format!("@replay-floor/aa/{i:04}"))), "[{n}] the removable tombstones went");
+        assert!(
+            kept(&*store, "@replay-floor/zz/a"),
+            "[{n}] the event under zz/a is still retained and its mark covers it"
+        );
+        assert!(
+            (0..250).all(|i| !kept(&*store, &format!("@replay-floor/aa/{i:04}"))),
+            "[{n}] the removable tombstones went"
+        );
         store.delete_attrs("@replay-floor/zz/a").expect("cleanup");
     }
 }

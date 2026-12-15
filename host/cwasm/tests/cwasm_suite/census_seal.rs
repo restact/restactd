@@ -182,7 +182,12 @@ fn c3_legacy_v1_header_forgeries_and_census_bound() {
         forged.extend_from_slice(&(census.len() as u16).to_le_bytes());
         forged.extend_from_slice(census);
         forged.extend_from_slice(&artifact);
-        assert_eq!(open(&f.engine, &f.key, &f.fp, &DIGEST, &forged, accept).err(), Some(Error::Tag), "census of {} bytes", census.len());
+        assert_eq!(
+            open(&f.engine, &f.key, &f.fp, &DIGEST, &forged, accept).err(),
+            Some(Error::Tag),
+            "census of {} bytes",
+            census.len()
+        );
     }
 
     // v1 entry with only version byte rewritten (out-of-bound and in-bound lengths) fails Tag and never reaches admit.
@@ -199,7 +204,10 @@ fn c3_legacy_v1_header_forgeries_and_census_bound() {
         if label.starts_with("out-of-bound") {
             assert!(art.len() > 17_793, "{label}: the artifact must be longer than the length it reads as");
         } else {
-            assert!(u16::from_le_bytes(lead) as usize <= 1024, "{label}: the length the artifact reads as is inside the bound");
+            assert!(
+                u16::from_le_bytes(lead) as usize <= 1024,
+                "{label}: the length the artifact reads as is inside the bound"
+            );
         }
         let mut forged = old_entry(&f.key, &f.fp, &art);
         assert_eq!(forged[6], b'1', "{label}");
@@ -273,7 +281,10 @@ fn c5_closure_artifact_refusal_public_surface_and_census_len() {
         .map(|rest| rest.split(['(', '<']).next().unwrap().to_string())
         .collect();
     names.sort();
-    assert_eq!(names, ["as_bytes", "as_bytes", "census_len", "from_bytes", "from_bytes", "of", "open", "prefix", "reseal", "seal"]);
+    assert_eq!(
+        names,
+        ["as_bytes", "as_bytes", "census_len", "from_bytes", "from_bytes", "of", "open", "prefix", "reseal", "seal"]
+    );
 
     // census_len frame validation matrix.
     let fixed = HEADER_LEN + TAG_LEN + 2;
@@ -307,7 +318,8 @@ fn c6_admit_runs_before_deserialize_and_returns_component_with_census() {
     let control = open(&other, &f.key, &f.fp, &DIGEST, &f.entry, accept);
     assert!(matches!(control.err(), Some(Error::Artifact(_))), "this engine could not deserialize the artifact");
 
-    let refused = open(&other, &f.key, &f.fp, &DIGEST, &f.entry, |_, _| Err::<(), _>("charged over the ceiling".to_string()));
+    let refused =
+        open(&other, &f.key, &f.fp, &DIGEST, &f.entry, |_, _| Err::<(), _>("charged over the ceiling".to_string()));
     assert_eq!(
         refused.err(),
         Some(Error::Refused("charged over the ceiling".to_string())),

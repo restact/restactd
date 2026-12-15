@@ -56,7 +56,9 @@ fn native_publish_refuses_reserved_names_and_non_object_data() {
     for name in ["onCreate", "onChange", "onDelete", "gap"] {
         assert_eq!(native_publish(&exec, "pubn/1:go", "pubn/t", name, "{}"), "forbidden", "{name}");
     }
-    for data in ["[]", "\"x\"", "1", "null", "hi", "{} x", r#"{"$publisher":1}"#, r#"{"$x":1}"#, r#"{"\u0024publisher":1}"#] {
+    for data in
+        ["[]", "\"x\"", "1", "null", "hi", "{} x", r#"{"$publisher":1}"#, r#"{"$x":1}"#, r#"{"\u0024publisher":1}"#]
+    {
         assert_eq!(native_publish(&exec, "pubn/1:go", "pubn/t", "ping", data), "invalid-input", "{data:?}");
     }
     let (replay, _rx) = exec.event_bus().subscribe("pubn/t", 0);
@@ -72,8 +74,7 @@ fn native_publish_stamps_the_route_pattern() {
     let (replay, _rx) = exec.event_bus().subscribe("pubn/t", 0);
     assert_eq!(replay.len(), 1, "{replay:?}");
     assert_eq!(
-        replay[0].data,
-        r#"{"$publisher":{"kind":"verb","verb":"pubn/{id}:go"},"a":1}"#,
+        replay[0].data, r#"{"$publisher":{"kind":"verb","verb":"pubn/{id}:go"},"a":1}"#,
         "the pattern, never the concrete route pubn/42:go"
     );
 }
@@ -84,7 +85,12 @@ async fn data_plane_writes_publish_host_stamped_lifecycle_events() {
     let exec = exec();
     let st = crate::tests::http_tests::mk_state(exec.clone(), None, Default::default());
     let req = |m: &str, body: &str| {
-        Request::builder().method(m).uri("/v1/lc311/o").header(header::CONTENT_TYPE, "application/json").body(Body::from(body.to_string())).unwrap()
+        Request::builder()
+            .method(m)
+            .uri("/v1/lc311/o")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
     };
     for (m, body) in [("PUT", r#"{"k":"1"}"#), ("PUT", r#"{"k":"2"}"#), ("DELETE", "")] {
         let r = crate::grants::test_router(&st).oneshot(req(m, body)).await.unwrap();
@@ -134,7 +140,13 @@ async fn wire(ev: Result<axum::response::sse::Event, std::convert::Infallible>) 
 #[tokio::test]
 async fn sse_frames_carry_stamped_data_unchanged_and_skip_unframeable_names() {
     let data = r#"{"$publisher":{"kind":"verb","verb":"w/{id}:go"},"n":12345678901234567890,"a":1}"#;
-    let ev = |name: &str| crate::events::Event { seq: 9, topic: "w/1".into(), name: name.into(), data: data.into(), ..Default::default() };
+    let ev = |name: &str| crate::events::Event {
+        seq: 9,
+        topic: "w/1".into(),
+        name: name.into(),
+        data: data.into(),
+        ..Default::default()
+    };
     let with_id = wire(crate::event_to_sse(ev("ping")).unwrap()).await;
     assert!(with_id.contains(&format!("data: {data}")), "{with_id:?}");
     assert!(with_id.contains("id: 9"), "{with_id:?}");
@@ -150,9 +162,19 @@ async fn the_gap_frame_carries_the_host_stamp_and_no_missed_count() {
     use tokio_stream::StreamExt;
     let exec = exec();
     let st = crate::tests::http_tests::mk_state(exec, None, Default::default());
-    let put = Request::builder().method("PUT").uri("/v1/gap311/t").header(header::CONTENT_TYPE, "application/json").body(Body::from(r#"{"k":"v"}"#)).unwrap();
+    let put = Request::builder()
+        .method("PUT")
+        .uri("/v1/gap311/t")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"k":"v"}"#))
+        .unwrap();
     assert_eq!(crate::grants::test_router(&st).oneshot(put).await.unwrap().status(), StatusCode::CREATED);
-    let req = Request::builder().method("GET").uri("/v1/gap311/t").header(header::ACCEPT, "text/event-stream").body(Body::empty()).unwrap();
+    let req = Request::builder()
+        .method("GET")
+        .uri("/v1/gap311/t")
+        .header(header::ACCEPT, "text/event-stream")
+        .body(Body::empty())
+        .unwrap();
     let resp = crate::grants::test_router(&st).oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let mut body = resp.into_body().into_data_stream();
@@ -170,10 +192,18 @@ async fn the_gap_frame_carries_the_host_stamp_and_no_missed_count() {
             _ => break,
         }
     }
-    assert!(text.contains("after-gap"), "the stream is live and drained past the flood: {}", &text[..text.len().min(400)]);
-    let gap = text.split("\n\n").find(|f| f.contains("event: gap")).unwrap_or_else(|| panic!("no gap frame: {}", &text[..text.len().min(400)]));
+    assert!(
+        text.contains("after-gap"),
+        "the stream is live and drained past the flood: {}",
+        &text[..text.len().min(400)]
+    );
+    let gap = text
+        .split("\n\n")
+        .find(|f| f.contains("event: gap"))
+        .unwrap_or_else(|| panic!("no gap frame: {}", &text[..text.len().min(400)]));
     let data = gap.lines().find_map(|l| l.strip_prefix("data:")).map(str::trim).unwrap();
-    let v: Value = serde_json::from_str(data).unwrap_or_else(|e| panic!("gap data is not a JSON object ({e}): {data:?}"));
+    let v: Value =
+        serde_json::from_str(data).unwrap_or_else(|e| panic!("gap data is not a JSON object ({e}): {data:?}"));
     assert_eq!(v["$publisher"], json!({"kind":"host"}), "{data}");
     assert!(v.get("missed").is_none(), "a lag gap names no count: {data}");
 }
@@ -259,7 +289,12 @@ fn native_publish_refuses_once_the_invocation_total_is_crossed() {
     exec.register_native_verb("pubn/{id}:many", spec, handler);
     let run = |k: u32| -> String {
         let out = exec
-            .invoke("pubn/1:many", Some(VerbKind::Action), &crate::auth::Principal::anonymous(), json!({ "k": k }).to_string().into_bytes())
+            .invoke(
+                "pubn/1:many",
+                Some(VerbKind::Action),
+                &crate::auth::Principal::anonymous(),
+                json!({ "k": k }).to_string().into_bytes(),
+            )
             .expect("the native verb itself runs");
         String::from_utf8(out).unwrap()
     };
@@ -309,13 +344,27 @@ impl crate::events::EventTransport for HeadDown {
 async fn a_stream_is_refused_when_the_head_read_fails() {
     let exec = exec();
     let st = crate::tests::http_tests::mk_state(exec, None, Default::default());
-    let put = Request::builder().method("PUT").uri("/v1/head503/t").header(header::CONTENT_TYPE, "application/json").body(Body::from(r#"{"k":"v"}"#)).unwrap();
+    let put = Request::builder()
+        .method("PUT")
+        .uri("/v1/head503/t")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"k":"v"}"#))
+        .unwrap();
     assert_eq!(crate::grants::test_router(&st).oneshot(put).await.unwrap().status(), StatusCode::CREATED);
     let open = |st: &Arc<crate::AppState>, uri: &str| {
-        let req = Request::builder().method("GET").uri(uri.to_string()).header(header::ACCEPT, "text/event-stream").body(Body::empty()).unwrap();
+        let req = Request::builder()
+            .method("GET")
+            .uri(uri.to_string())
+            .header(header::ACCEPT, "text/event-stream")
+            .body(Body::empty())
+            .unwrap();
         crate::grants::test_router(st).oneshot(req)
     };
-    assert_eq!(open(&st, "/v1/head503/t").await.unwrap().status(), StatusCode::OK, "control: a readable head opens the stream");
+    assert_eq!(
+        open(&st, "/v1/head503/t").await.unwrap().status(),
+        StatusCode::OK,
+        "control: a readable head opens the stream"
+    );
     let down = Arc::new(HeadDown { good: Default::default() });
     st.event_bus.set_transport(down.clone());
     for (uri, good) in [("/v1/head503/t", 0), ("/v1/head503/t?scope=subtree", 1)] {

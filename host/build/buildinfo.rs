@@ -57,7 +57,11 @@ pub fn format_features<I: IntoIterator<Item = String>>(env_names: I) -> String {
         .collect();
     v.sort();
     v.dedup();
-    if v.is_empty() { "none".to_string() } else { v.join(",") }
+    if v.is_empty() {
+        "none".to_string()
+    } else {
+        v.join(",")
+    }
 }
 
 /// True when git's toplevel is the directory above the manifest (canonicalized), which keeps
@@ -84,7 +88,10 @@ fn is_release_shape(s: &str) -> bool {
     if nums.len() != 3 || !nums.iter().all(|n| is_numeric_id(n)) {
         return false;
     }
-    pre.is_none_or(|p| !p.is_empty() && p.split('.').all(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')))
+    pre.is_none_or(|p| {
+        !p.is_empty()
+            && p.split('.').all(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+    })
 }
 
 /// The version token for `--version` (restact#478, restact#523). `release` is
@@ -122,7 +129,11 @@ pub fn version_token(release: Option<&str>, pkg: &str, packaged: bool) -> Result
 /// the directory it ran in unless the path lives elsewhere (a linked worktree's common dir).
 pub fn resolve_git_path(dir: &Path, git_output: &str) -> PathBuf {
     let p = PathBuf::from(git_output.trim());
-    if p.is_absolute() { p } else { dir.join(p) }
+    if p.is_absolute() {
+        p
+    } else {
+        dir.join(p)
+    }
 }
 
 /// `RESTACT_BUILD_{JS,PY}_RUNNER_SHA` (design release.md 5.2): the runner hashes a release build bakes in.
@@ -139,7 +150,11 @@ pub fn parse_runner_pins(js: &str, py: &str) -> Result<Option<(String, String)>,
     match (js.is_empty(), py.is_empty()) {
         (true, true) => Ok(None),
         (false, false) => Ok(Some((js.to_string(), py.to_string()))),
-        (false, true) => Err(format!("{PY} must be set together with {JS}: a release build bakes both runner hashes or neither")),
-        (true, false) => Err(format!("{JS} must be set together with {PY}: a release build bakes both runner hashes or neither")),
+        (false, true) => {
+            Err(format!("{PY} must be set together with {JS}: a release build bakes both runner hashes or neither"))
+        }
+        (true, false) => {
+            Err(format!("{JS} must be set together with {PY}: a release build bakes both runner hashes or neither"))
+        }
     }
 }

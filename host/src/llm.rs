@@ -74,11 +74,9 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::auth::Principal;
-use crate::http_verb::webhook::account::CostAccount;
 use crate::budget;
-use crate::egress::{
-    self, EgressConfig, EgressError, MediatedResponse, Prepared, Scrubber, SplicedRequest,
-};
+use crate::egress::{self, EgressConfig, EgressError, MediatedResponse, Prepared, Scrubber, SplicedRequest};
+use crate::http_verb::webhook::account::CostAccount;
 use crate::wasm_exec::{ExecCtx, InvokeError};
 
 /// D8's error shape (`code` + `detail`, mapped to an HTTP status through the
@@ -221,7 +219,16 @@ pub(crate) fn complete(
     verb: &str,
     req: CompletionRequest,
 ) -> Result<CompletionResponse, LlmError> {
-    complete_for(ctx, principal, billed_principal, &CostAccount::principal(billed_principal.label()), verb, req, None, None)
+    complete_for(
+        ctx,
+        principal,
+        billed_principal,
+        &CostAccount::principal(billed_principal.label()),
+        verb,
+        req,
+        None,
+        None,
+    )
 }
 
 /// [`complete`] with the tree's cost account, which pays the call's egress tallies; the budget
@@ -268,8 +275,7 @@ pub(crate) fn complete_for(
     );
     meter(ctx, account, &outcome);
     crate::telemetry::facade::record_llm_call(provider, crate::telemetry::facade::egress_outcome(&outcome));
-    let mut result =
-        outcome.and_then(|resp| parse_anthropic_response(resp, requested_model.as_deref()));
+    let mut result = outcome.and_then(|resp| parse_anthropic_response(resp, requested_model.as_deref()));
     // ADR-0095 amendment §8: reconcile the reservation `dispatch`
     // opened, if any — see the module doc's budget-plane note for why this
     // runs exactly once, here, after the parse.
@@ -339,16 +345,10 @@ struct BudgetPlane {
 fn reconcile_outcome(plane: &BudgetPlane, usage: &Usage) -> (budget::ReconcileOutcome, Option<u64>) {
     match plane.meter_tier {
         0 => (budget::ReconcileOutcome::Tier0, None),
-        1 => (
-            budget::ReconcileOutcome::Tier1,
-            u64::try_from(plane.estimate_usd_micros).ok(),
-        ),
+        1 => (budget::ReconcileOutcome::Tier1, u64::try_from(plane.estimate_usd_micros).ok()),
         _ => {
             if !usage.has_usage_block {
-                (
-                    budget::ReconcileOutcome::Tier2NoUsage,
-                    u64::try_from(plane.estimate_usd_micros).ok(),
-                )
+                (budget::ReconcileOutcome::Tier2NoUsage, u64::try_from(plane.estimate_usd_micros).ok())
             } else {
                 let usd_micros = plane
                     .pricing
@@ -405,10 +405,7 @@ fn budget_err(e: InvokeError) -> LlmError {
             EgressError::new(static_code, detail)
         }
         InvokeError::Unavailable(m) => EgressError::new("unavailable", m),
-        other => EgressError::new(
-            "internal",
-            format!("the budget plane faulted unexpectedly: {other:?}"),
-        ),
+        other => EgressError::new("internal", format!("the budget plane faulted unexpectedly: {other:?}")),
     }
 }
 
@@ -480,8 +477,7 @@ fn dispatch(
     if principal.is_anonymous() {
         return Err(EgressError::new(
             egress::EGRESS_DENIED,
-            "a typed connector call requires an authenticated principal; rule anonymous"
-                .to_string(),
+            "a typed connector call requires an authenticated principal; rule anonymous".to_string(),
         ));
     }
     // D2.1 / the ADR-0093 D3 precedent: a path-scoped sub-token's v1
@@ -497,28 +493,27 @@ fn dispatch(
     if !egress::valid_object_path(&req.connector) {
         return Err(EgressError::new(
             egress::EGRESS_CONNECTOR_INVALID,
-            format!(
-                "connector path {:?} is not an object path; rule connector-path",
-                req.connector
-            ),
+            format!("connector path {:?} is not an object path; rule connector-path", req.connector),
         ));
     }
     // D3: the use-grant is `read` on the connector, evaluated under THIS
     // principal through the host's ordinary object read path (D1 rule 3).
-    let record = ctx.read_object_checked(&req.connector, principal).map_err(|_| {
-        EgressError::new("unavailable", "the connector's record could not be read from the object store".to_string())
-    })?.ok_or_else(|| {
-        EgressError::new(
-            egress::EGRESS_DENIED,
-            format!(
-                "no connector readable at {:?} for this principal; rule connector-read",
-                req.connector
-            ),
-        )
-    })?;
+    let record = ctx
+        .read_object_checked(&req.connector, principal)
+        .map_err(|_| {
+            EgressError::new(
+                "unavailable",
+                "the connector's record could not be read from the object store".to_string(),
+            )
+        })?
+        .ok_or_else(|| {
+            EgressError::new(
+                egress::EGRESS_DENIED,
+                format!("no connector readable at {:?} for this principal; rule connector-read", req.connector),
+            )
+        })?;
     // D1 rules 1 + 3 (reused verbatim by D2).
-    let policy =
-        egress::connector_policy(ctx.object_own_policy_raw(&req.connector), &req.connector)?;
+    let policy = egress::connector_policy(ctx.object_own_policy_raw(&req.connector), &req.connector)?;
     if policy.read.is_empty() {
         return Err(EgressError::new(
             egress::EGRESS_DENIED,
@@ -553,10 +548,7 @@ fn dispatch(
     if req.messages.len() > MAX_MESSAGES {
         return Err(EgressError::new(
             LLM_REQUEST_TOO_LARGE,
-            format!(
-                "{} messages exceeds the {MAX_MESSAGES}-message cap; rule max-messages",
-                req.messages.len()
-            ),
+            format!("{} messages exceeds the {MAX_MESSAGES}-message cap; rule max-messages", req.messages.len()),
         ));
     }
     let model = resolve_model(&req.connector, &parsed, req.model.as_deref())?;
@@ -566,10 +558,7 @@ fn dispatch(
     // request value defaults to the CEILING itself. Deliberate: every call
     // is still D3-bounded either way, and a connector wanting a lower
     // default must say so per-request until a connector-level default lands.
-    let max_output_tokens = req
-        .max_output_tokens
-        .unwrap_or(MAX_OUTPUT_TOKENS)
-        .min(MAX_OUTPUT_TOKENS);
+    let max_output_tokens = req.max_output_tokens.unwrap_or(MAX_OUTPUT_TOKENS).min(MAX_OUTPUT_TOKENS);
     let body = build_anthropic_request(&model, req, max_output_tokens)?;
     if body.len() > MAX_REQUEST_BYTES {
         return Err(EgressError::new(
@@ -602,10 +591,7 @@ fn dispatch(
     // D6: the caller's own egress quota, checked BEFORE the call — the SAME
     // ledger a mediated HTTP call debits (Tier 0, ADR-0095 D5's table).
     if let Some(hit) = ctx.quotas().egress_exceeded_account(account) {
-        return Err(EgressError::new(
-            egress::QUOTA,
-            format!("{}; rule quota", hit.detail()),
-        ));
+        return Err(EgressError::new(egress::QUOTA, format!("{}; rule quota", hit.detail())));
     }
     // D6: the process-wide in-flight bound, held for the whole round-trip.
     let _slot = cfg.try_acquire_slot().ok_or_else(|| {
@@ -629,29 +615,19 @@ fn dispatch(
         Some(owner) => owner,
         None => ctx.object_owner(&req.connector).map_err(|_| owner_unreadable())?,
     };
-    let connector_owner = stored_owner
-        .filter(|o| o != crate::store::UNMATCHABLE_OWNER)
-        .ok_or_else(|| {
+    let connector_owner = stored_owner.filter(|o| o != crate::store::UNMATCHABLE_OWNER).ok_or_else(|| {
         EgressError::new(
             budget::BUDGET_UNCONFIGURED,
-            format!(
-                "connector {:?} carries no `$owner`; rule budget-unconfigured",
-                req.connector
-            ),
+            format!("connector {:?} carries no `$owner`; rule budget-unconfigured", req.connector),
         )
     })?;
-    let budget_ref = budget::resolve_budget(ctx, parsed.budget.as_deref(), &connector_owner)
-        .map_err(budget_err)?;
+    let budget_ref = budget::resolve_budget(ctx, parsed.budget.as_deref(), &connector_owner).map_err(budget_err)?;
     let wall_budget = Duration::from_millis(cfg.ceilings.max_wall_ms);
     let fold_after_ms = u128::from(cfg.ceilings.max_wall_ms) * FOLD_HORIZON_WALL_MULTIPLIER;
     // Zero at tier 0 (D5's table: "never records a usd figure"); the
     // connector's own conservative per-call reservation at tier ≥ 1
     // (required and parsed by `validate_llm_record`).
-    let estimate_usd_micros = if parsed.meter_tier == 0 {
-        0
-    } else {
-        parsed.estimate_usd_micros_per_call.unwrap_or(0)
-    };
+    let estimate_usd_micros = if parsed.meter_tier == 0 { 0 } else { parsed.estimate_usd_micros_per_call.unwrap_or(0) };
     let reservation = budget::reserve(
         ctx,
         &budget_ref,
@@ -670,11 +646,7 @@ fn dispatch(
     )
     .map_err(budget_err)?;
     out.reserved = Some((
-        budget_ref
-            .state_path
-            .strip_suffix("/state")
-            .unwrap_or(&budget_ref.state_path)
-            .to_string(),
+        budget_ref.state_path.strip_suffix("/state").unwrap_or(&budget_ref.state_path).to_string(),
         reservation.seq,
     ));
     // I5: `plane_out` is NOT set yet — everything from
@@ -731,10 +703,7 @@ fn dispatch(
         // missing/non-UTF-8 value here would mean `resolve_secret_refs`'s
         // own invariant broke; refused rather than `expect`ed (the host's
         // own zero-panic-on-request-paths rule).
-        let credential_str = match values
-            .get(parsed.secret_ref.as_str())
-            .and_then(|v| v.expose_str())
-        {
+        let credential_str = match values.get(parsed.secret_ref.as_str()).and_then(|v| v.expose_str()) {
             Some(s) => s,
             None => {
                 let _ = budget::release(
@@ -759,18 +728,9 @@ fn dispatch(
             method: "POST".to_string(),
             path_and_query: format!("{}{ANTHROPIC_PATH}", parsed.path_prefix),
             headers: vec![
-                (
-                    ANTHROPIC_CREDENTIAL_HEADER.to_string(),
-                    zeroize::Zeroizing::new(credential_str.to_string()),
-                ),
-                (
-                    "content-type".to_string(),
-                    zeroize::Zeroizing::new("application/json".to_string()),
-                ),
-                (
-                    ANTHROPIC_VERSION_HEADER.to_string(),
-                    zeroize::Zeroizing::new(ANTHROPIC_VERSION.to_string()),
-                ),
+                (ANTHROPIC_CREDENTIAL_HEADER.to_string(), zeroize::Zeroizing::new(credential_str.to_string())),
+                ("content-type".to_string(), zeroize::Zeroizing::new("application/json".to_string())),
+                (ANTHROPIC_VERSION_HEADER.to_string(), zeroize::Zeroizing::new(ANTHROPIC_VERSION.to_string())),
             ],
             body: zeroize::Zeroizing::new(body),
         };
@@ -794,7 +754,8 @@ fn dispatch(
         // are behind us. `send` resolves the destination before ureq's clock starts, so a slow lookup is
         // not covered.
         if let Some(deadline) = deadline {
-            let left = u64::try_from(deadline.saturating_duration_since(std::time::Instant::now()).as_millis()).unwrap_or(u64::MAX);
+            let left = u64::try_from(deadline.saturating_duration_since(std::time::Instant::now()).as_millis())
+                .unwrap_or(u64::MAX);
             prepared.limits.timeout_ms = prepared.limits.timeout_ms.min(left.max(1));
         }
         egress::send(cfg, &prepared, &spliced)
@@ -831,9 +792,9 @@ fn dispatch(
 /// neither a key nor disclosure fails closed rather than keying by the real subject.
 fn budget_key(ctx: &ExecCtx, owner: &str, billed: &Principal) -> Result<String, LlmError> {
     let Some(real) = &billed.subject else { return Ok(billed.label().to_string()) };
-    ctx.identity().visible_subject(owner, real).ok_or_else(|| {
-        EgressError::new("internal", "the host holds no identity key".to_string())
-    })
+    ctx.identity()
+        .visible_subject(owner, real)
+        .ok_or_else(|| EgressError::new("internal", "the host holds no identity key".to_string()))
 }
 
 /// D9's Tier-0 metering (ADR-0094 D6's dimensions, reused): debits the SAME
@@ -845,11 +806,7 @@ fn meter(ctx: &ExecCtx, account: &CostAccount, outcome: &Result<MediatedResponse
         Ok(r) => r.metering.clone(),
         Err(e) => e.metering.clone(),
     };
-    ctx.quotas().debit_egress_account(
-        account,
-        m.bytes_in.saturating_add(m.bytes_out),
-        m.wall_ms,
-    );
+    ctx.quotas().debit_egress_account(account, m.bytes_in.saturating_add(m.bytes_out), m.wall_ms);
 }
 
 /// D9's audit record, on the host's standard logging surface (stderr) — never
@@ -901,12 +858,8 @@ fn audit_line(
         egress::escape_field(connector),
         egress::escape_field(principal.label()),
         egress::escape_field(billed.label()),
-        requested_model
-            .map(egress::escape_field)
-            .unwrap_or(std::borrow::Cow::Borrowed("-")),
-        reservation
-            .map(|(b, _)| egress::escape_field(b))
-            .unwrap_or(std::borrow::Cow::Borrowed("-")),
+        requested_model.map(egress::escape_field).unwrap_or(std::borrow::Cow::Borrowed("-")),
+        reservation.map(|(b, _)| egress::escape_field(b)).unwrap_or(std::borrow::Cow::Borrowed("-")),
         reservation.map_or_else(|| "-".to_string(), |(_, n)| n.to_string()),
         crate::store::now_unix(),
     )
@@ -941,15 +894,9 @@ fn llm_path_prefix_ok(path: &str) -> Result<(), &'static str> {
 /// with NO `splice` present (a typed connector MUST NOT carry one), and an
 /// optional `models`/`pathPrefixes`. Every host-read member fails closed on a
 /// non-string stored value (never read as absent).
-fn validate_llm_record(
-    connector: &str,
-    record: &crate::store::Attrs,
-) -> Result<LlmConnectorRecord, LlmError> {
+fn validate_llm_record(connector: &str, record: &crate::store::Attrs) -> Result<LlmConnectorRecord, LlmError> {
     let invalid = |rule: &str, why: String| {
-        EgressError::new(
-            egress::EGRESS_CONNECTOR_INVALID,
-            format!("connector {connector:?}: {why}; rule {rule}"),
-        )
+        EgressError::new(egress::EGRESS_CONNECTOR_INVALID, format!("connector {connector:?}: {why}; rule {rule}"))
     };
     let member = |key: &str, rule: &str| str_member(&invalid, record, key, rule);
     match member("kind", "connector-kind")? {
@@ -974,8 +921,7 @@ fn validate_llm_record(
         }
     }
     let destination = egress::parse_destination(connector, record)?;
-    let provider = member("provider", "provider")?
-        .ok_or_else(|| invalid("provider", "no `provider` member".into()))?;
+    let provider = member("provider", "provider")?.ok_or_else(|| invalid("provider", "no `provider` member".into()))?;
     // Fix round 1 (I-3): D2's table and the LLM Providers registry's
     // own Notes (added by THIS commit) draw a two-arm distinction —
     // unregistered/unversioned ⇒ `egress-connector-invalid`,
@@ -1040,10 +986,7 @@ fn validate_llm_record(
     if secret_refs.len() != 1 {
         return Err(invalid(
             "secret-refs",
-            format!(
-                "an `llm` connector must declare exactly ONE `secretRefs` entry; found {}",
-                secret_refs.len()
-            ),
+            format!("an `llm` connector must declare exactly ONE `secretRefs` entry; found {}", secret_refs.len()),
         ));
     }
     let (models_default, models_allowed) = match member("models", "models")? {
@@ -1089,8 +1032,8 @@ fn validate_llm_record(
     let path_prefix = match member("pathPrefixes", "path-prefixes")? {
         None => String::new(),
         Some(raw) => {
-            let v: Value = serde_json::from_str(raw)
-                .map_err(|_| invalid("path-prefixes", "`pathPrefixes` is not JSON".into()))?;
+            let v: Value =
+                serde_json::from_str(raw).map_err(|_| invalid("path-prefixes", "`pathPrefixes` is not JSON".into()))?;
             let bad = |why: &str| invalid("path-prefixes", why.into());
             let arr = v.as_array().ok_or_else(|| bad("`pathPrefixes` is not a JSON array"))?;
             let first = arr.first().ok_or_else(|| bad("`pathPrefixes` is an empty array"))?;
@@ -1109,10 +1052,7 @@ fn validate_llm_record(
         }
     }
     let secret_ref = secret_refs.into_iter().next().ok_or_else(|| {
-        invalid(
-            "secret-refs",
-            "internal: secretRefs length was checked == 1 but is now empty".into(),
-        )
+        invalid("secret-refs", "internal: secretRefs length was checked == 1 but is now empty".into())
     })?;
 
     // ADR-0095 amendment §8: `budget`/`meterTier`/`pricing`/
@@ -1120,18 +1060,13 @@ fn validate_llm_record(
     // (`budget.rs`) checks the root's state exists, its owner and its policy, not the
     // path's shape; this validator only rejects a MALFORMED member, never resolves
     // anything against the store.
-    let budget = member("budget", "budget")?
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let budget = member("budget", "budget")?.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let meter_tier: u8 = match member("meterTier", "meter-tier")? {
         None | Some("0") => 0,
         Some("1") => 1,
         Some("2") => 2,
         Some(other) => {
-            return Err(invalid(
-                "meter-tier",
-                format!("`meterTier` must be \"0\", \"1\", or \"2\"; found {other:?}"),
-            ))
+            return Err(invalid("meter-tier", format!("`meterTier` must be \"0\", \"1\", or \"2\"; found {other:?}")))
         }
     };
     let estimate_usd_micros_per_call = match member("estimateUsdMicrosPerCall", "estimate-usd-micros-per-call")? {
@@ -1139,43 +1074,25 @@ fn validate_llm_record(
         None => {
             return Err(invalid(
                 "estimate-usd-micros-per-call",
-                format!(
-                    "`estimateUsdMicrosPerCall` is required when `meterTier` is {meter_tier}"
-                ),
+                format!("`estimateUsdMicrosPerCall` is required when `meterTier` is {meter_tier}"),
             ))
         }
         Some(raw) => Some(crate::budget::parse_dec(raw).ok_or_else(|| {
             invalid(
                 "estimate-usd-micros-per-call",
-                format!(
-                    "`estimateUsdMicrosPerCall` {raw:?} is not a usable decimal-integer string"
-                ),
+                format!("`estimateUsdMicrosPerCall` {raw:?} is not a usable decimal-integer string"),
             )
         })?),
     };
     let pricing = match member("pricing", "pricing")? {
         None if meter_tier < 2 => None,
-        None => {
-            return Err(invalid(
-                "pricing",
-                "`pricing` is required when `meterTier` is \"2\"".into(),
-            ))
-        }
+        None => return Err(invalid("pricing", "`pricing` is required when `meterTier` is \"2\"".into())),
         Some(raw) => {
-            let v: Value = serde_json::from_str(raw)
-                .map_err(|_| invalid("pricing", "`pricing` is not JSON".into()))?;
+            let v: Value = serde_json::from_str(raw).map_err(|_| invalid("pricing", "`pricing` is not JSON".into()))?;
             let member = |name: &'static str| -> Result<u128, LlmError> {
-                v.get(name)
-                    .and_then(Value::as_str)
-                    .and_then(crate::budget::parse_dec)
-                    .ok_or_else(|| {
-                        invalid(
-                            "pricing",
-                            format!(
-                                "`pricing.{name}` is missing or not a usable decimal-integer string"
-                            ),
-                        )
-                    })
+                v.get(name).and_then(Value::as_str).and_then(crate::budget::parse_dec).ok_or_else(|| {
+                    invalid("pricing", format!("`pricing.{name}` is missing or not a usable decimal-integer string"))
+                })
             };
             Some(Pricing {
                 input_per_mtok: member("inputPerMTok")?,
@@ -1220,21 +1137,16 @@ fn parse_secret_refs(
     match str_member(invalid, record, "secretRefs", "secret-refs")? {
         None => Ok(Vec::new()),
         Some(raw) => {
-            let v: Value = serde_json::from_str(raw)
-                .map_err(|_| invalid("secret-refs", "`secretRefs` is not JSON".into()))?;
-            let arr = v
-                .as_array()
-                .ok_or_else(|| invalid("secret-refs", "`secretRefs` is not a JSON array".into()))?;
+            let v: Value =
+                serde_json::from_str(raw).map_err(|_| invalid("secret-refs", "`secretRefs` is not JSON".into()))?;
+            let arr = v.as_array().ok_or_else(|| invalid("secret-refs", "`secretRefs` is not a JSON array".into()))?;
             let mut out = Vec::new();
             for item in arr {
-                let p = item.as_str().ok_or_else(|| {
-                    invalid("secret-refs", "a `secretRefs` entry is not a string".into())
-                })?;
+                let p = item
+                    .as_str()
+                    .ok_or_else(|| invalid("secret-refs", "a `secretRefs` entry is not a string".into()))?;
                 if !egress::valid_object_path(p) {
-                    return Err(invalid(
-                        "secret-refs",
-                        format!("`secretRefs` entry {p:?} is not an object path"),
-                    ));
+                    return Err(invalid("secret-refs", format!("`secretRefs` entry {p:?} is not an object path")));
                 }
                 out.push(p.to_string());
             }
@@ -1247,11 +1159,7 @@ fn parse_secret_refs(
 /// `models.default`; no default and no request model ⇒ refused. All three
 /// refusal shapes take `llm-model-not-allowed` (D8 names no other code for
 /// this dimension).
-fn resolve_model(
-    connector: &str,
-    parsed: &LlmConnectorRecord,
-    requested: Option<&str>,
-) -> Result<String, LlmError> {
+fn resolve_model(connector: &str, parsed: &LlmConnectorRecord, requested: Option<&str>) -> Result<String, LlmError> {
     if let Some(m) = requested {
         if let Some(allowed) = &parsed.models_allowed {
             if !allowed.iter().any(|a| a == m) {
@@ -1279,17 +1187,10 @@ fn resolve_model(
 
 /// Build the `anthropic-messages/v1` request body (the LLM Providers registry):
 /// `{model, system?, messages[{role, content}], max_tokens, temperature?}`.
-fn build_anthropic_request(
-    model: &str,
-    req: &CompletionRequest,
-    max_output_tokens: u32,
-) -> Result<Vec<u8>, LlmError> {
+fn build_anthropic_request(model: &str, req: &CompletionRequest, max_output_tokens: u32) -> Result<Vec<u8>, LlmError> {
     if let Some(t) = req.temperature {
         if !t.is_finite() {
-            return Err(EgressError::new(
-                "invalid-input",
-                "temperature must be a finite number".to_string(),
-            ));
+            return Err(EgressError::new("invalid-input", "temperature must be a finite number".to_string()));
         }
     }
     for (i, m) in req.messages.iter().enumerate() {
@@ -1300,11 +1201,7 @@ fn build_anthropic_request(
             ));
         }
     }
-    let messages: Vec<Value> = req
-        .messages
-        .iter()
-        .map(|m| json!({"role": m.role, "content": m.content}))
-        .collect();
+    let messages: Vec<Value> = req.messages.iter().map(|m| json!({"role": m.role, "content": m.content})).collect();
     let mut body = json!({
         "model": model,
         "messages": messages,
@@ -1316,12 +1213,8 @@ fn build_anthropic_request(
     if let Some(t) = req.temperature {
         body["temperature"] = json!(t);
     }
-    serde_json::to_vec(&body).map_err(|e| {
-        EgressError::new(
-            "invalid-input",
-            format!("could not serialize the request: {e}"),
-        )
-    })
+    serde_json::to_vec(&body)
+        .map_err(|e| EgressError::new("invalid-input", format!("could not serialize the request: {e}")))
 }
 
 /// Parse the `anthropic-messages/v1` response (the LLM Providers registry):
@@ -1335,16 +1228,11 @@ fn parse_anthropic_response(
     model_requested: Option<&str>,
 ) -> Result<CompletionResponse, LlmError> {
     const EXCERPT_LEN: usize = 512;
-    let excerpt =
-        || String::from_utf8_lossy(&resp.body[..resp.body.len().min(EXCERPT_LEN)]).to_string();
+    let excerpt = || String::from_utf8_lossy(&resp.body[..resp.body.len().min(EXCERPT_LEN)]).to_string();
     if !(200..300).contains(&resp.status) {
         return Err(EgressError::new(
             LLM_UPSTREAM_ERROR,
-            format!(
-                "the provider responded {} to a completion request: {}",
-                resp.status,
-                excerpt()
-            ),
+            format!("the provider responded {} to a completion request: {}", resp.status, excerpt()),
         )
         .with_metering(resp.metering));
     }
@@ -1358,11 +1246,8 @@ fn parse_anthropic_response(
         .with_metering(resp.metering));
     }
     let v: Value = serde_json::from_slice(&resp.body).map_err(|_| {
-        EgressError::new(
-            LLM_UPSTREAM_ERROR,
-            format!("the provider's response was not valid JSON: {}", excerpt()),
-        )
-        .with_metering(resp.metering.clone())
+        EgressError::new(LLM_UPSTREAM_ERROR, format!("the provider's response was not valid JSON: {}", excerpt()))
+            .with_metering(resp.metering.clone())
     })?;
     let text = v
         .get("content")
@@ -1391,12 +1276,7 @@ fn parse_anthropic_response(
     }
     .to_string();
     let usage_v = v.get("usage");
-    let get_u64 = |member: &str| {
-        usage_v
-            .and_then(|u| u.get(member))
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
-    };
+    let get_u64 = |member: &str| usage_v.and_then(|u| u.get(member)).and_then(Value::as_u64).unwrap_or(0);
     Ok(CompletionResponse {
         text,
         stop_reason,
@@ -1441,20 +1321,14 @@ mod tests {
     const TEST_VERB: &str = "ws/1:doThing";
 
     fn alice() -> Principal {
-        Principal {
-            subject: Some("alice".into()),
-            ..Default::default()
-        }
+        Principal { subject: Some("alice".into()), ..Default::default() }
     }
 
     /// D6.5's "real caller": distinct from `alice` (the connector's owner,
     /// who always holds the use-grant on an owner-only connector) — used to
     /// prove billing lands on the BILLED principal, never the acting one.
     fn bob() -> Principal {
-        Principal {
-            subject: Some("bob".into()),
-            ..Default::default()
-        }
+        Principal { subject: Some("bob".into()), ..Default::default() }
     }
 
     // ---- a tiny loopback stub (its own handler: egress.rs's `Listener` is test-private
@@ -1516,10 +1390,7 @@ mod tests {
                             let body_start = header_end + 4;
                             let len: usize = text
                                 .lines()
-                                .find_map(|l| {
-                                    l.strip_prefix("Content-Length:")
-                                        .or(l.strip_prefix("content-length:"))
-                                })
+                                .find_map(|l| l.strip_prefix("Content-Length:").or(l.strip_prefix("content-length:")))
                                 .and_then(|v| v.trim().parse().ok())
                                 .unwrap_or(0);
                             body_start + len
@@ -1562,11 +1433,8 @@ mod tests {
     }
 
     fn ok_reply(body: &str) -> Vec<u8> {
-        format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        )
-        .into_bytes()
+        format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+            .into_bytes()
     }
 
     fn status_reply(status: u16, reason: &str, body: &str) -> Vec<u8> {
@@ -1628,8 +1496,10 @@ mod tests {
         m.insert("secretRefs".to_string(), serde_json::Value::from(format!(r#"["{SECRET}"]"#)));
         m.insert(
             "models".to_string(),
-            serde_json::Value::from(r#"{"default":"claude-3-5-sonnet","allowed":["claude-3-5-sonnet","claude-3-opus"]}"#
-                .to_string()),);
+            serde_json::Value::from(
+                r#"{"default":"claude-3-5-sonnet","allowed":["claude-3-5-sonnet","claude-3-opus"]}"#.to_string(),
+            ),
+        );
         // I-4: D2 requires SOME `budget` member present (an
         // object PATH). The real budget plane reads PAST presence —
         // reserve/reconcile/release resolve this path's state — so the
@@ -1665,18 +1535,14 @@ mod tests {
         m.insert("$policy".to_string(), serde_json::Value::from(OWNER_ONLY.to_string()));
         m.insert(
             "totals".to_string(),
-            serde_json::Value::from(r#"{"periodStart":"0","nextLedgerSeq":"1"}"#.to_string()),);
+            serde_json::Value::from(r#"{"periodStart":"0","nextLedgerSeq":"1"}"#.to_string()),
+        );
         m
     }
 
     fn egress_config() -> EgressConfig {
         EgressConfig {
-            allow: vec![AllowEntry {
-                host: "localhost".into(),
-                wildcard: false,
-                port: None,
-                loopback: true,
-            }],
+            allow: vec![AllowEntry { host: "localhost".into(), wildcard: false, port: None, loopback: true }],
             allow_loopback: true,
             connector_prefix: "ws/{ws}/connectors".to_string(),
             ceilings: EgressCeilings::default(),
@@ -1736,9 +1602,7 @@ mod tests {
                 budget.insert((*k).to_string(), serde_json::Value::from((*v).to_string()));
             }
         }
-        store
-            .put_attrs(&format!("{BUDGET}/state"), &budget)
-            .expect("seed budget state");
+        store.put_attrs(&format!("{BUDGET}/state"), &budget).expect("seed budget state");
     }
 
     /// The identity key every executor over `store` runs with (the same one on each ask).
@@ -1812,10 +1676,7 @@ mod tests {
     }
 
     fn one_message() -> Vec<Message> {
-        vec![Message {
-            role: "user".to_string(),
-            content: "hi".to_string(),
-        }]
+        vec![Message { role: "user".to_string(), content: "hi".to_string() }]
     }
 
     #[test]
@@ -1839,7 +1700,7 @@ mod tests {
             }
             let err = std::net::TcpListener::bind(addr).expect_err("the port must still be held");
             assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
-    }
+        }
         /// A store fault while reading the connector's owner refuses the call as 503 `unavailable`,
         /// never an unowned-connector answer and never a retired code.
         fn a_store_fault_reading_the_connector_owner_is_503_unavailable() {
@@ -1849,12 +1710,13 @@ mod tests {
             let exec = executor_on(store.clone(), llm_connector(listener.port(), &[]), &[]);
             // The owner read is the third read of the connector's record.
             store.fail_get_attrs_nth(CONN, 3);
-            let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect_err("store fault refuses");
+            let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message()))
+                .expect_err("store fault refuses");
             assert!(store.injected() >= 1, "the fault fired");
             assert_eq!((err.code, err.status()), ("unavailable", 503u16), "{}", err.detail);
             assert!(err.detail.contains("could not be read"), "{}", err.detail);
             assert!(listener.requests().is_empty(), "nothing was sent");
-    }
+        }
         /// A store fault on any early read of the connector record is `unavailable`, never the
         /// "no connector readable" denial that an absent record gets.
         fn a_store_fault_reading_the_connector_record_is_503_unavailable_not_denied() {
@@ -1865,7 +1727,8 @@ mod tests {
                 let store = FaultStore::new(Arc::new(MemStore::new()));
                 let exec = executor_on(store.clone(), llm_connector(listener.port(), &[]), &[]);
                 store.fail_get_attrs_nth(CONN, n);
-                let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect_err("fault refuses");
+                let err =
+                    complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect_err("fault refuses");
                 if store.injected() >= 1 {
                     // The own-policy lookup has no error channel and fails closed as ungoverned.
                     if err.code == "unavailable" {
@@ -1876,8 +1739,11 @@ mod tests {
                     }
                 }
             }
-            assert!(unavailable >= 2, "the record read and the owner read must both answer unavailable, got {unavailable}");
-    }
+            assert!(
+                unavailable >= 2,
+                "the record read and the owner read must both answer unavailable, got {unavailable}"
+            );
+        }
         fn a_granted_action_completes_and_the_stub_saw_the_spliced_credential() {
             let listener = Listener::start(ok_reply(
                 r#"{"content":[{"type":"text","text":"hello there"}],"model":"claude-3-5-sonnet",
@@ -1898,15 +1764,14 @@ mod tests {
             let sent = &requests[0];
             assert!(sent.starts_with("POST /v1/messages"), "{sent}");
             assert!(
-                sent.to_ascii_lowercase()
-                    .contains(&format!("x-api-key: {CREDENTIAL}").to_lowercase()),
+                sent.to_ascii_lowercase().contains(&format!("x-api-key: {CREDENTIAL}").to_lowercase()),
                 "the spliced credential header must reach the stub verbatim: {sent}"
             );
             assert!(sent.contains("anthropic-version: 2023-06-01"), "{sent}");
             // The credential never appears in the parsed response (it never could
             // — the response body came from the stub, which never echoes it).
             assert!(!resp.text.contains(CREDENTIAL));
-    }
+        }
         crate::tests::test_support::run_cases!(
             a_served_listener_keeps_its_port_bound_until_drop,
             a_store_fault_reading_the_connector_owner_is_503_unavailable,
@@ -1941,7 +1806,7 @@ mod tests {
                  provider's own body: {}",
                 err.detail
             );
-    }
+        }
         /// `resolve_secret_refs` can itself refuse AFTER it
         /// has already called `scrubber.learn(value)` — its own `SECRET_NOT_UTF8`
         /// arm (`egress.rs`), the one shape a typed connector's exactly-one-
@@ -1963,23 +1828,16 @@ mod tests {
             let mut connector = llm_connector(listener.port(), &[]);
             connector.insert("secretRefs".to_string(), serde_json::Value::from(format!(r#"["{secret_path}"]"#)));
             store.put_attrs(CONN, &connector).expect("seed connector");
-            store
-                .put_attrs(&secret_path, &secret_obj())
-                .expect("seed secret");
+            store.put_attrs(&secret_path, &secret_obj()).expect("seed secret");
             // This test builds its own store rather
             // than going through `executor_with`, so it must seed budget state
             // itself too, exactly like `executor_with_budget` does — the
             // resolve now reads PAST presence into the real `<budget>/state`.
-            store
-                .put_attrs(&format!("{BUDGET}/state"), &budget_state())
-                .expect("seed budget state");
+            store.put_attrs(&format!("{BUDGET}/state"), &budget_state()).expect("seed budget state");
             let mut exec = WasmtimeExecutor::new(store).expect("build executor");
             exec.set_egress_config(Arc::new(egress_config()));
             exec.set_secrets_mount_pattern(Some(MOUNT.to_string()));
-            exec.set_secrets_backend(Arc::new(FakeSecretsBackend {
-                key: secret_path,
-                value: non_utf8,
-            }));
+            exec.set_secrets_backend(Arc::new(FakeSecretsBackend { key: secret_path, value: non_utf8 }));
             let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message()))
                 .expect_err("a non-UTF-8 resolved credential refuses");
             assert_eq!(err.code, egress::SECRET_NOT_UTF8, "{err}");
@@ -1989,11 +1847,8 @@ mod tests {
                  fires, must be scrubbed exactly like a send() refusal: {}",
                 err.detail
             );
-            assert!(
-                listener.requests().is_empty(),
-                "a resolve-time refusal must never reach the network"
-            );
-    }
+            assert!(listener.requests().is_empty(), "a resolve-time refusal must never reach the network");
+        }
         /// ADR-0100 B.6 cluster 4: `egress.rs`'s own `#[cfg(test)] mod tests`
         /// has a shape/field test for its `egress-audit:` line
         /// (`audit_line_for_prepared`'s test); this file had none for
@@ -2030,7 +1885,7 @@ mod tests {
             assert!(line.contains("outcome=llm-upstream-error"), "{line}");
             assert!(line.contains("model=- budget=- seq=- outcome="), "{line}");
             assert!(!line.contains("detail never logged"), "{line}");
-    }
+        }
         /// an IN-CRATE runtime pin through the REAL
         /// stderr path, chosen over a process-level test because `audit()` is
         /// reachable directly (it needs no network round trip, unlike a full
@@ -2065,15 +1920,12 @@ mod tests {
             let exec = executor_with(listener.port(), &[]);
             let mut request = req(one_message());
             request.model = Some("claude-3-5-sonnet".to_string());
-            let (result, line) = capture_audit_line(|| {
-                complete(exec.ctx(), &alice(), &alice(), TEST_VERB, request)
-            });
+            let (result, line) = capture_audit_line(|| complete(exec.ctx(), &alice(), &alice(), TEST_VERB, request));
             result.expect("the call completes");
             // Mask ONLY the `ts=` value's digits; `rsplit_once`
             // keeps a byte appended after the digit run in `ts_tail`, so it is not masked away.
-            let (head, ts_tail) = line
-                .rsplit_once(" ts=")
-                .unwrap_or_else(|| panic!("expected \" ts=\" in the captured line: {line:?}"));
+            let (head, ts_tail) =
+                line.rsplit_once(" ts=").unwrap_or_else(|| panic!("expected \" ts=\" in the captured line: {line:?}"));
             assert!(
                 !ts_tail.is_empty() && ts_tail.bytes().all(|b| b.is_ascii_digit()),
                 "the ts= value must be one or more ASCII digits and nothing else (no trailing byte, \
@@ -2089,7 +1941,7 @@ mod tests {
                 "the llm-audit: line must survive the default RESTACT_LOG filter and the real \
                  stderr formatter byte-for-byte (ts masked); got: {line:?}"
             );
-    }
+        }
         crate::tests::test_support::run_cases!(
             the_credential_never_appears_in_the_error_detail_on_a_provider_error,
             a_post_learn_secret_refusal_is_scrubbed,
@@ -2106,8 +1958,7 @@ mod tests {
             let ok = Ok(MediatedResponse {
                 status: 200,
                 headers: vec![],
-                body: format!(r#"{{"text":"irrelevant, contains {CREDENTIAL} on purpose"}}"#)
-                    .into_bytes(),
+                body: format!(r#"{{"text":"irrelevant, contains {CREDENTIAL} on purpose"}}"#).into_bytes(),
                 truncated: false,
                 metering: Default::default(),
             });
@@ -2118,17 +1969,14 @@ mod tests {
                  does: {line}"
             );
 
-            let err = Err(EgressError::new(
-                LLM_UPSTREAM_ERROR,
-                format!("provider said: {CREDENTIAL}"),
-            ));
+            let err = Err(EgressError::new(LLM_UPSTREAM_ERROR, format!("provider said: {CREDENTIAL}")));
             let line = audit_line(CONN, &alice(), &alice(), Some("claude-3-5-sonnet"), None, &err);
             assert!(
                 !line.contains(CREDENTIAL),
                 "the audit line must never carry the credential from an error's own detail either: \
                  {line}"
             );
-    }
+        }
         // ---- (1b) the RUNTIME posture on a token-less host -----------
         //
         // `deploy_source` never gates a JS-source verb's `llm` grant on egress
@@ -2151,17 +1999,12 @@ mod tests {
             let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message()))
                 .expect_err("no egress configured must refuse, never dispatch");
             assert_eq!(
-                err.code,
-                "unsupported-feature",
+                err.code, "unsupported-feature",
                 "must be the named unsupported-feature code, not a generic/script-error \
                  refusal: {err}"
             );
-            assert_eq!(
-                err.status(),
-                501,
-                "the caller sees a stable, non-500 problem+json status: {err}"
-            );
-    }
+            assert_eq!(err.status(), 501, "the caller sees a stable, non-500 problem+json status: {err}");
+        }
         /// A stored llm verb that runs after egress was switched off gets the core's answer for a
         /// feature the server does not have: 501 `unsupported-feature`. It carries no 404 and no llm-specific code.
         fn complete_without_egress_is_501_unsupported_feature() {
@@ -2171,7 +2014,7 @@ mod tests {
                 .expect_err("no egress configured must refuse, never dispatch");
             assert_eq!(err.code, "unsupported-feature", "{err}");
             assert_eq!(err.status(), 501, "{err}");
-    }
+        }
         /// The budget plane's own faults. A store fault is `unavailable` (503), anything else the plane
         /// was not expected to do is `internal` (500). Neither is the unregistered code that fell to 422.
         fn a_budget_plane_fault_is_internal_or_unavailable_never_a_422() {
@@ -2186,7 +2029,7 @@ mod tests {
             }
             let got = budget_err(InvokeError::Unavailable("store".into()));
             assert_eq!((got.code, got.status()), ("unavailable", 503), "a store fault: {got}");
-    }
+        }
         crate::tests::test_support::run_cases!(
             the_credential_never_appears_in_the_audit_line,
             complete_refuses_unsupported_feature_on_a_token_less_host,
@@ -2203,38 +2046,27 @@ mod tests {
             let got = budget_err(InvokeError::Refused { code: "unavailable".into(), detail: "ledger busy".into() });
             assert_eq!((got.code, got.status()), ("unavailable", 503), "{got}");
             assert!(got.detail.contains("ledger busy"), "the detail says which capacity: {got}");
-    }
+        }
         fn message_count_at_the_cap_is_admitted_one_over_is_refused() {
             let listener = Listener::start(ok_reply(
                 r#"{"content":[{"type":"text","text":"ok"}],"model":"claude-3-5-sonnet",
                     "stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#,
             ));
             let exec = executor_with(listener.port(), &[]);
-            let at_cap: Vec<Message> = (0..MAX_MESSAGES)
-                .map(|_| Message {
-                    role: "user".to_string(),
-                    content: "hi".to_string(),
-                })
-                .collect();
+            let at_cap: Vec<Message> =
+                (0..MAX_MESSAGES).map(|_| Message { role: "user".to_string(), content: "hi".to_string() }).collect();
             assert_eq!(at_cap.len(), MAX_MESSAGES);
             complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(at_cap)).expect("exactly the cap is admitted");
 
             let listener2 = Listener::start(ok_reply(r#"{}"#));
             let exec2 = executor_with(listener2.port(), &[]);
-            let over_cap: Vec<Message> = (0..=MAX_MESSAGES)
-                .map(|_| Message {
-                    role: "user".to_string(),
-                    content: "hi".to_string(),
-                })
-                .collect();
+            let over_cap: Vec<Message> =
+                (0..=MAX_MESSAGES).map(|_| Message { role: "user".to_string(), content: "hi".to_string() }).collect();
             assert_eq!(over_cap.len(), MAX_MESSAGES + 1);
             let err = complete(exec2.ctx(), &alice(), &alice(), TEST_VERB, req(over_cap)).expect_err("cap+1 refuses");
             assert_eq!(err.code, LLM_REQUEST_TOO_LARGE);
-            assert!(
-                listener2.requests().is_empty(),
-                "a message-count refusal must never reach the network"
-            );
-    }
+            assert!(listener2.requests().is_empty(), "a message-count refusal must never reach the network");
+        }
         fn request_bytes_at_the_cap_is_admitted_one_over_is_refused() {
             // One message whose serialized JSON request lands EXACTLY at the D3
             // byte cap, and one built to land one byte over — both via the SAME
@@ -2242,18 +2074,12 @@ mod tests {
             // is measured the identical way production measures it.
             let base = build_anthropic_request(
                 "claude-3-5-sonnet",
-                &req(vec![Message {
-                    role: "user".to_string(),
-                    content: String::new(),
-                }]),
+                &req(vec![Message { role: "user".to_string(), content: String::new() }]),
                 MAX_OUTPUT_TOKENS,
             )
             .expect("serializes")
             .len();
-            assert!(
-                base < MAX_REQUEST_BYTES,
-                "the empty-content baseline must fit under the cap"
-            );
+            assert!(base < MAX_REQUEST_BYTES, "the empty-content baseline must fit under the cap");
             let pad_to_cap = MAX_REQUEST_BYTES - base;
 
             let listener = Listener::start(ok_reply(
@@ -2261,32 +2087,19 @@ mod tests {
                     "stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#,
             ));
             let exec = executor_with(listener.port(), &[]);
-            let at_cap = req(vec![Message {
-                role: "user".to_string(),
-                content: "x".repeat(pad_to_cap),
-            }]);
-            let body_len = build_anthropic_request("claude-3-5-sonnet", &at_cap, MAX_OUTPUT_TOKENS)
-                .expect("serializes")
-                .len();
-            assert_eq!(
-                body_len, MAX_REQUEST_BYTES,
-                "the fixture must land exactly at the cap"
-            );
+            let at_cap = req(vec![Message { role: "user".to_string(), content: "x".repeat(pad_to_cap) }]);
+            let body_len =
+                build_anthropic_request("claude-3-5-sonnet", &at_cap, MAX_OUTPUT_TOKENS).expect("serializes").len();
+            assert_eq!(body_len, MAX_REQUEST_BYTES, "the fixture must land exactly at the cap");
             complete(exec.ctx(), &alice(), &alice(), TEST_VERB, at_cap).expect("exactly the cap is admitted");
 
             let listener2 = Listener::start(ok_reply(r#"{}"#));
             let exec2 = executor_with(listener2.port(), &[]);
-            let over_cap = req(vec![Message {
-                role: "user".to_string(),
-                content: "x".repeat(pad_to_cap + 1),
-            }]);
+            let over_cap = req(vec![Message { role: "user".to_string(), content: "x".repeat(pad_to_cap + 1) }]);
             let err = complete(exec2.ctx(), &alice(), &alice(), TEST_VERB, over_cap).expect_err("cap+1 refuses");
             assert_eq!(err.code, LLM_REQUEST_TOO_LARGE);
-            assert!(
-                listener2.requests().is_empty(),
-                "a byte-cap refusal must never reach the network"
-            );
-    }
+            assert!(listener2.requests().is_empty(), "a byte-cap refusal must never reach the network");
+        }
         fn max_output_tokens_is_clamped_to_the_cap_never_raised() {
             let listener = Listener::start(ok_reply(
                 r#"{"content":[{"type":"text","text":"ok"}],"model":"claude-3-5-sonnet",
@@ -2301,7 +2114,7 @@ mod tests {
                 sent.contains(&format!("\"max_tokens\":{MAX_OUTPUT_TOKENS}")),
                 "max_output_tokens must be clamped to the cap, never raised past it: {sent}"
             );
-    }
+        }
         crate::tests::test_support::run_cases!(
             ledger_contention_reaches_the_verb_as_unavailable,
             message_count_at_the_cap_is_admitted_one_over_is_refused,
@@ -2322,14 +2135,14 @@ mod tests {
             let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, r).expect_err("must refuse");
             assert_eq!(err.code, LLM_MODEL_NOT_ALLOWED);
             assert!(listener.requests().is_empty());
-    }
+        }
         fn no_model_requested_and_no_default_is_refused() {
             let listener = Listener::start(ok_reply(r#"{}"#));
             let exec = executor_with(listener.port(), &[("models", "")]);
             let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect_err("must refuse");
             assert_eq!(err.code, LLM_MODEL_NOT_ALLOWED);
             assert!(listener.requests().is_empty());
-    }
+        }
         /// Refs restactd#825: an ABSENT `kind` keeps the mismatch code; only a
         /// non-string one takes the invalid-record code.
         fn a_connector_with_no_kind_is_a_kind_mismatch() {
@@ -2338,14 +2151,14 @@ mod tests {
             let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect_err("must refuse");
             assert_eq!(err.code, CONNECTOR_KIND_MISMATCH);
             assert!(listener.requests().is_empty());
-    }
+        }
         fn a_connector_of_the_wrong_kind_is_refused() {
             let listener = Listener::start(ok_reply(r#"{}"#));
             let exec = executor_with(listener.port(), &[("kind", "http")]);
             let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect_err("must refuse");
             assert_eq!(err.code, CONNECTOR_KIND_MISMATCH);
             assert!(listener.requests().is_empty());
-    }
+        }
         crate::tests::test_support::run_cases!(
             a_model_not_in_allowed_is_refused_before_any_send,
             no_model_requested_and_no_default_is_refused,
@@ -2365,11 +2178,8 @@ mod tests {
             let exec = executor_with(listener.port(), &[("budget", "")]);
             let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect_err("must refuse");
             assert_eq!(err.code, BUDGET_UNCONFIGURED);
-            assert!(
-                listener.requests().is_empty(),
-                "a budget-less llm connector must never reach the network"
-            );
-    }
+            assert!(listener.requests().is_empty(), "a budget-less llm connector must never reach the network");
+        }
         /// `record.contains_key("budget")` admits
         /// `budget: ""` — a present-but-empty value clears llm.rs's OWN
         /// admission gate, which checks presence only. The fixture helper's
@@ -2400,11 +2210,8 @@ mod tests {
             }));
             let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect_err("must refuse");
             assert_eq!(err.code, budget::BUDGET_UNCONFIGURED);
-            assert!(
-                listener.requests().is_empty(),
-                "an empty-string budget value must never reach the network"
-            );
-    }
+            assert!(listener.requests().is_empty(), "an empty-string budget value must never reach the network");
+        }
         fn an_unregistered_provider_is_refused() {
             // Fix round 1 (I-3): `openai-chat/v1` is not a row in
             // the LLM Providers registry at all — UNREGISTERED, not
@@ -2429,7 +2236,7 @@ mod tests {
             // the registry-membership check in `validate_llm_record`) rather
             // than a synthetic test against a `const` that cannot be varied
             // per-test — see I-3's own fix note.
-    }
+        }
         /// `pathPrefixes[0]`'s SHAPE is validated with the
         /// local `llm_path_prefix_ok` — a value that isn't `/`-rooted, or carries
         /// a `?`, a `#`, or a control byte, must never be spliced ahead of the
@@ -2439,22 +2246,14 @@ mod tests {
         /// rather than being rejected earlier as malformed JSON.
         fn a_malformed_path_prefix_is_refused_before_any_send() {
             let listener = Listener::start(ok_reply(r#"{}"#));
-            for bad_json in [
-                r#"["v1/messages"]"#,
-                r#"["/v1?x=1"]"#,
-                r#"["/v1#frag"]"#,
-                r#"["/v1/\u0007bell"]"#,
-            ] {
+            for bad_json in [r#"["v1/messages"]"#, r#"["/v1?x=1"]"#, r#"["/v1#frag"]"#, r#"["/v1/\u0007bell"]"#] {
                 let exec = executor_with(listener.port(), &[("pathPrefixes", bad_json)]);
                 let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message()))
                     .expect_err(&format!("{bad_json} must refuse"));
                 assert_eq!(err.code, egress::EGRESS_CONNECTOR_INVALID, "for {bad_json}");
             }
-            assert!(
-                listener.requests().is_empty(),
-                "a malformed pathPrefixes[0] must never reach the network"
-            );
-    }
+            assert!(listener.requests().is_empty(), "a malformed pathPrefixes[0] must never reach the network");
+        }
         crate::tests::test_support::run_cases!(
             a_connector_with_no_budget_is_budget_unconfigured,
             a_connector_with_an_empty_budget_value_is_budget_unconfigured,
@@ -2492,30 +2291,25 @@ mod tests {
                 sent.starts_with("POST /proxy/v1/v1/messages"),
                 "the prefix must still be spliced ahead of the fixed path: {sent}"
             );
-    }
+        }
         fn a_typed_connector_carrying_splice_is_refused() {
             let listener = Listener::start(ok_reply(r#"{}"#));
             let exec = executor_with(
                 listener.port(),
-                &[(
-                    "splice",
-                    r#"{"headers":{"x-api-key":"${secret:ws/1/secrets/key}"}}"#,
-                )],
+                &[("splice", r#"{"headers":{"x-api-key":"${secret:ws/1/secrets/key}"}}"#)],
             );
             let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect_err("must refuse");
             assert_eq!(err.code, egress::EGRESS_CONNECTOR_INVALID);
             assert!(listener.requests().is_empty());
-    }
+        }
         fn a_connector_with_two_secret_refs_is_refused() {
             let listener = Listener::start(ok_reply(r#"{}"#));
-            let exec = executor_with(
-                listener.port(),
-                &[("secretRefs", r#"["ws/1/secrets/key","ws/1/secrets/other"]"#)],
-            );
+            let exec =
+                executor_with(listener.port(), &[("secretRefs", r#"["ws/1/secrets/key","ws/1/secrets/other"]"#)]);
             let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect_err("must refuse");
             assert_eq!(err.code, egress::EGRESS_CONNECTOR_INVALID);
             assert!(listener.requests().is_empty());
-    }
+        }
         /// A non-string `pathPrefixes` fails closed instead of reading as "no prefix".
         /// Refs restactd#825
         fn a_non_string_path_prefixes_member_is_refused() {
@@ -2525,7 +2319,7 @@ mod tests {
                 assert!(err.detail.contains("`pathPrefixes` is not a string"), "for {v}: {}", err.detail);
                 assert!(err.detail.contains("; rule path-prefixes"), "for {v}: {}", err.detail);
             }
-    }
+        }
         crate::tests::test_support::run_cases!(
             a_well_formed_path_prefix_is_still_honored,
             a_typed_connector_carrying_splice_is_refused,
@@ -2545,22 +2339,27 @@ mod tests {
             assert_eq!(err.code, egress::EGRESS_CONNECTOR_INVALID);
             assert!(err.detail.contains("`pathPrefixes` is not JSON"), "{}", err.detail);
             assert!(listener.requests().is_empty());
-    }
+        }
         /// Every record member the host reads refuses a non-string stored value.
         /// Refs restactd#825
         fn a_non_string_record_member_is_refused() {
-            for key in ["models", "budget", "meterTier", "estimateUsdMicrosPerCall", "pricing", "secretRefs", "provider", "kind"] {
+            for key in [
+                "models",
+                "budget",
+                "meterTier",
+                "estimateUsdMicrosPerCall",
+                "pricing",
+                "secretRefs",
+                "provider",
+                "kind",
+            ] {
                 for v in [serde_json::json!(1), serde_json::json!({})] {
                     let err = refusal_for_member(key, v.clone());
                     assert_eq!(err.code, egress::EGRESS_CONNECTOR_INVALID, "`{key}` = {v}: {}", err.detail);
-                    assert!(
-                        err.detail.contains(&format!("`{key}` is not a string")),
-                        "`{key}` = {v}: {}",
-                        err.detail
-                    );
+                    assert!(err.detail.contains(&format!("`{key}` is not a string")), "`{key}` = {v}: {}", err.detail);
                 }
             }
-    }
+        }
         /// `models` that parses but is not an object, `allowed` that is not an
         /// array, and a non-string `allowed`/`default` entry all refuse instead of
         /// reading as absent or silently dropping the entry.
@@ -2582,7 +2381,7 @@ mod tests {
                 assert!(err.detail.contains("; rule models"), "{raw}: {}", err.detail);
                 assert!(err.detail.contains("not a"), "{raw}: {}", err.detail);
             }
-    }
+        }
         /// `allowed` as a bare string must not read as "no allow-list" (any model):
         /// a request for a model outside the intended list is refused.
         /// Refs restactd#832
@@ -2595,7 +2394,7 @@ mod tests {
             assert_eq!(err.code, egress::EGRESS_CONNECTOR_INVALID, "{}", err.detail);
             assert!(err.detail.contains("; rule models"), "{}", err.detail);
             assert!(listener.requests().is_empty());
-    }
+        }
         crate::tests::test_support::run_cases!(
             an_unparseable_path_prefixes_member_is_refused,
             a_non_string_record_member_is_refused,
@@ -2624,7 +2423,7 @@ mod tests {
                 assert!(err.detail.contains("; rule path-prefixes"), "{raw}: {}", err.detail);
                 assert!(err.detail.contains(why), "{raw}: {}", err.detail);
             }
-    }
+        }
         /// Control for #832: well-shaped `models` and `pathPrefixes` still complete.
         /// Refs restactd#832
         fn well_shaped_models_and_path_prefixes_still_validate() {
@@ -2634,7 +2433,7 @@ mod tests {
             let exec = executor_with(listener.port(), &[("pathPrefixes", r#"["/base"]"#)]);
             let resp = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect("must complete");
             assert_eq!(resp.text, "hi");
-    }
+        }
         /// A non-string `destination` is refused as such, not as "no `destination`
         /// member" (shared `parse_destination`, reached by the typed connector).
         /// Refs restactd#833
@@ -2644,7 +2443,7 @@ mod tests {
                 assert_eq!(err.code, egress::EGRESS_CONNECTOR_INVALID, "for {v}");
                 assert!(err.detail.contains("`destination` is not a string"), "for {v}: {}", err.detail);
             }
-    }
+        }
         /// Control: the unmodified all-string fixture still completes, so the
         /// refusals above are about the member's type and nothing else.
         /// Refs restactd#825
@@ -2655,7 +2454,7 @@ mod tests {
             let exec = executor_with(listener.port(), &[]);
             let resp = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect("must complete");
             assert_eq!(resp.text, "hi");
-    }
+        }
         crate::tests::test_support::run_cases!(
             a_wrongly_shaped_path_prefixes_member_is_refused,
             well_shaped_models_and_path_prefixes_still_validate,
@@ -2695,9 +2494,13 @@ mod tests {
             assert_eq!((err.code, err.detail.as_str()), ("forbidden", crate::write_scope::CONNECTOR_REFUSAL));
             assert!(!err.detail.contains("bob"), "the refusal names no stored value: {}", err.detail);
             assert!(listener.requests().is_empty(), "nothing was sent to the destination");
-            assert_eq!(budget_totals(&exec).get("nextLedgerSeq").and_then(Value::as_str), Some("1"), "no reservation was opened");
+            assert_eq!(
+                budget_totals(&exec).get("nextLedgerSeq").and_then(Value::as_str),
+                Some("1"),
+                "no reservation was opened"
+            );
             assert!(exec.object_get(&format!("{BUDGET}/ledger/1"), &alice()).is_none(), "no ledger row was written");
-    }
+        }
         /// A connector the scoping caller owns is called as without a scope.
         fn a_scoped_call_through_the_callers_own_connector_proceeds() {
             let listener = Listener::start(ok_reply(OK_BODY));
@@ -2706,14 +2509,14 @@ mod tests {
             let resp = complete_scoped(&exec, &alice(), Some(&scope)).expect("the caller's own connector is admitted");
             assert_eq!(resp.text, "hi");
             assert_eq!(listener.requests().len(), 1, "the call reached the destination");
-    }
+        }
         /// Without a scope the gate is absent: another owner's connector is not refused by it.
         fn an_unscoped_call_through_another_owners_connector_is_not_refused_by_the_gate() {
             let listener = Listener::start(ok_reply(OK_BODY));
             let exec = executor_with(listener.port(), &[("$owner", "bob"), ("$policy", PUBLIC_READ)]);
             let r = complete_scoped(&exec, &alice(), None);
             assert!(!matches!(&r, Err(e) if e.detail == crate::write_scope::CONNECTOR_REFUSAL), "{r:?}");
-    }
+        }
         /// A caller who may not read the connector gets the connector-read refusal, scoped or not, so the scope
         /// reveals no owner to a non-reader.
         fn a_scoped_non_reader_gets_the_connector_read_refusal_not_an_owner_answer() {
@@ -2726,7 +2529,7 @@ mod tests {
             assert!(scoped.detail.contains("connector-read"), "{}", scoped.detail);
             assert_eq!((scoped.code, &scoped.detail), (unscoped.code, &unscoped.detail));
             assert!(listener.requests().is_empty());
-    }
+        }
         crate::tests::test_support::run_cases!(
             a_scoped_call_through_another_owners_connector_is_forbidden_before_any_send_or_reservation,
             a_scoped_call_through_the_callers_own_connector_proceeds,
@@ -2745,7 +2548,7 @@ mod tests {
             let scope = tree_scope(&anon);
             let err = complete_scoped(&exec, &anon, Some(&scope)).expect_err("anonymous is refused");
             assert!(err.detail.contains("rule anonymous"), "{}", err.detail);
-    }
+        }
         fn a_provider_5xx_is_llm_upstream_error_with_a_bounded_excerpt() {
             // M-1: the fixture must actually EXCEED `parse_anthropic_response`'s
             // `EXCERPT_LEN` (512) for this test to tell a bounded excerpt apart
@@ -2753,14 +2556,9 @@ mod tests {
             // can't, since it fits under the cap either way (mutation M6,
             // `EXCERPT_LEN` -> `usize::MAX`, left it green).
             let padding = "x".repeat(600);
-            let body = format!(
-                r#"{{"error":{{"type":"api_error","message":"overloaded {padding} TAIL-MARKER-END"}}}}"#
-            );
-            assert!(
-                body.len() > 512,
-                "fixture must exceed the excerpt bound to test it: {}",
-                body.len()
-            );
+            let body =
+                format!(r#"{{"error":{{"type":"api_error","message":"overloaded {padding} TAIL-MARKER-END"}}}}"#);
+            assert!(body.len() > 512, "fixture must exceed the excerpt bound to test it: {}", body.len());
             let listener = Listener::start(status_reply(500, "Internal Server Error", &body));
             let exec = executor_with(listener.port(), &[]);
             let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect_err("5xx refuses");
@@ -2780,7 +2578,7 @@ mod tests {
                 err.detail.len(),
                 body.len()
             );
-    }
+        }
         fn a_provider_4xx_is_llm_upstream_error() {
             let listener = Listener::start(status_reply(
                 429,
@@ -2790,16 +2588,16 @@ mod tests {
             let exec = executor_with(listener.port(), &[]);
             let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect_err("4xx refuses");
             assert_eq!(err.code, LLM_UPSTREAM_ERROR);
-    }
+        }
         fn a_non_json_response_body_is_llm_upstream_error() {
             let listener = Listener::start(
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 9\r\n\r\nnot json!"
-                    .to_vec(),
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 9\r\n\r\nnot json!".to_vec(),
             );
             let exec = executor_with(listener.port(), &[]);
-            let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect_err("bad JSON refuses");
+            let err =
+                complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect_err("bad JSON refuses");
             assert_eq!(err.code, LLM_UPSTREAM_ERROR, "{err:?}");
-    }
+        }
         crate::tests::test_support::run_cases!(
             a_scoped_anonymous_call_keeps_the_anonymous_refusal,
             a_provider_5xx_is_llm_upstream_error_with_a_bounded_excerpt,
@@ -2819,13 +2617,9 @@ mod tests {
             );
             let listener = Listener::start(ok_reply(&body));
             let store = Arc::new(MemStore::new());
-            store
-                .put_attrs(CONN, &llm_connector(listener.port(), &[]))
-                .expect("seed connector");
+            store.put_attrs(CONN, &llm_connector(listener.port(), &[])).expect("seed connector");
             store.put_attrs(SECRET, &secret_obj()).expect("seed secret");
-            store
-                .put_attrs(&format!("{BUDGET}/state"), &budget_state())
-                .expect("seed budget state");
+            store.put_attrs(&format!("{BUDGET}/state"), &budget_state()).expect("seed budget state");
             let mut exec = WasmtimeExecutor::new(store).expect("build executor");
             let mut cfg = egress_config();
             // A ceiling far below the reply's actual size, so D6's bound is what
@@ -2852,7 +2646,7 @@ mod tests {
                 "must be D6's dedicated truncation arm, not the non-JSON fallback: {}",
                 err.detail
             );
-    }
+        }
         fn stop_reason_and_usage_and_text_block_filtering() {
             let body = br#"{"content":[{"type":"text","text":"a"},{"type":"tool_use","id":"x"},
                 {"type":"text","text":"b"}],"model":"claude-3-5-sonnet","stop_reason":"max_tokens",
@@ -2870,10 +2664,9 @@ mod tests {
             assert_eq!(out.usage.input_tokens, 5);
             assert_eq!(out.usage.output_tokens, 7);
             assert_eq!(out.usage.cache_read_tokens, 2);
-    }
+        }
         fn cache_read_tokens_absent_defaults_to_zero() {
-            let body =
-                br#"{"content":[{"type":"text","text":"x"}],"model":"m","stop_reason":"end_turn",
+            let body = br#"{"content":[{"type":"text","text":"x"}],"model":"m","stop_reason":"end_turn",
                 "usage":{"input_tokens":1,"output_tokens":1}}"#;
             let resp = MediatedResponse {
                 status: 200,
@@ -2884,9 +2677,10 @@ mod tests {
             };
             let out = parse_anthropic_response(resp, None).expect("parses");
             assert_eq!(out.usage.cache_read_tokens, 0);
-    }
+        }
         fn unrecognized_stop_reason_maps_to_other() {
-            let body = br#"{"content":[],"model":"m","stop_reason":"tool_use","usage":{"input_tokens":0,"output_tokens":0}}"#;
+            let body =
+                br#"{"content":[],"model":"m","stop_reason":"tool_use","usage":{"input_tokens":0,"output_tokens":0}}"#;
             let resp = MediatedResponse {
                 status: 200,
                 headers: vec![],
@@ -2896,7 +2690,7 @@ mod tests {
             };
             let out = parse_anthropic_response(resp, None).expect("parses");
             assert_eq!(out.stop_reason, "other");
-    }
+        }
         crate::tests::test_support::run_cases!(
             a_response_over_the_response_byte_ceiling_is_truncated_and_refused,
             stop_reason_and_usage_and_text_block_filtering,
@@ -2931,8 +2725,7 @@ mod tests {
             let buf = buf.clone();
             move || CaptureWriter(buf.clone())
         };
-        let filter = EnvFilter::try_new(crate::telemetry::DEFAULT_LOG_FILTER)
-            .expect("DEFAULT_LOG_FILTER must parse");
+        let filter = EnvFilter::try_new(crate::telemetry::DEFAULT_LOG_FILTER).expect("DEFAULT_LOG_FILTER must parse");
         let layer = tracing_subscriber::fmt::layer()
             .event_format(crate::telemetry::StderrFormat { json: false })
             .with_writer(make_writer);
@@ -2962,7 +2755,7 @@ mod tests {
             r.temperature = Some(f32::NAN);
             let err = build_anthropic_request("m", &r, MAX_OUTPUT_TOKENS).expect_err("NaN refuses");
             assert_eq!(err.code, "invalid-input");
-    }
+        }
         fn a_role_other_than_user_or_assistant_is_refused_before_any_send() {
             let listener = Listener::start(ok_reply(r#"{}"#));
             let exec = executor_with(listener.port(), &[]);
@@ -2977,7 +2770,7 @@ mod tests {
             let mut r = req(one_message());
             r.messages[0].role = "assistant".to_string();
             assert!(build_anthropic_request("m", &r, MAX_OUTPUT_TOKENS).is_ok());
-    }
+        }
         /// A budgeted, completed call names the budget root and the seq of the ledger row it
         /// wrote, so an operator joins `<budget>/ledger/<seq>` to the line that carries the
         /// real principal. Two calls prove the seq is the call's own, not a constant.
@@ -2985,9 +2778,8 @@ mod tests {
             let listener = Listener::start_n(ok_reply(OK_BODY), 2);
             let exec = executor_with(listener.port(), &[]);
             for expected_seq in 1..=2u128 {
-                let (result, line) = capture_audit_line(|| {
-                    complete(exec.ctx(), &alice(), &bob(), TEST_VERB, req(one_message()))
-                });
+                let (result, line) =
+                    capture_audit_line(|| complete(exec.ctx(), &alice(), &bob(), TEST_VERB, req(one_message())));
                 result.expect("the call completes");
                 assert_eq!(listener.requests().len() as u128, expected_seq, "the call reached the stub");
                 let row = budget_row(&exec, expected_seq);
@@ -3001,8 +2793,7 @@ mod tests {
                 assert!(line.contains(&format!(" seq={expected_seq} ")), "{line}");
                 // The new fields are additive: the existing ones keep their names and order,
                 // and `ts=` stays last.
-                let names: Vec<&str> =
-                    audit_fields(&line).iter().map(|t| t.split('=').next().unwrap_or("")).collect();
+                let names: Vec<&str> = audit_fields(&line).iter().map(|t| t.split('=').next().unwrap_or("")).collect();
                 let pos = |n: &str| names.iter().position(|x| *x == n).unwrap_or(usize::MAX);
                 assert!(
                     pos("connector") < pos("principal")
@@ -3023,7 +2814,7 @@ mod tests {
                 assert_eq!(line.lines().count(), 1, "one line: {line:?}");
                 assert!(!line.contains(CREDENTIAL), "{line}");
             }
-    }
+        }
         /// A call that reserved and then failed before the first byte was sent (the secret
         /// does not resolve) RELEASES its reservation; the line is still written and still
         /// names the budget and the released reservation's seq.
@@ -3032,9 +2823,8 @@ mod tests {
             // The connector names a secret the backend does not hold, so resolution fails
             // AFTER the reservation was taken.
             let exec = executor_with(listener.port(), &[("secretRefs", r#"["ws/1/secrets/absent"]"#)]);
-            let (result, line) = capture_audit_line(|| {
-                complete(exec.ctx(), &alice(), &bob(), TEST_VERB, req(one_message()))
-            });
+            let (result, line) =
+                capture_audit_line(|| complete(exec.ctx(), &alice(), &bob(), TEST_VERB, req(one_message())));
             let err = result.expect_err("an unresolvable secret refuses");
             assert!(listener.requests().is_empty(), "nothing reached the network: {err}");
             // The intercept fired: a reservation existed and was released, so a ledger row
@@ -3048,7 +2838,7 @@ mod tests {
             assert!(line.contains(&format!(" budget={BUDGET} ")), "{line}");
             assert!(line.contains(" seq=1 "), "{line}");
             assert!(line.contains(&format!(" outcome={} ", err.code)), "{line}");
-    }
+        }
         crate::tests::test_support::run_cases!(
             a_nan_temperature_is_refused_before_serialization,
             a_role_other_than_user_or_assistant_is_refused_before_any_send,
@@ -3064,18 +2854,16 @@ mod tests {
             // (a) the connector carries no budget.
             let listener = Listener::start(ok_reply(OK_BODY));
             let exec = executor_with(listener.port(), &[("budget", "")]);
-            let (result, line) = capture_audit_line(|| {
-                complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message()))
-            });
+            let (result, line) =
+                capture_audit_line(|| complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())));
             assert_eq!(result.expect_err("no budget").code, budget::BUDGET_UNCONFIGURED);
             assert!(line.contains(" budget=- seq=- "), "{line}");
 
             // (b) the budget is configured but its state is owned by someone else, so the
             // resolve fails before a reservation exists.
             let exec = executor_with_budget(listener.port(), &[], &[("$owner", "bob")]);
-            let (result, line) = capture_audit_line(|| {
-                complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message()))
-            });
+            let (result, line) =
+                capture_audit_line(|| complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())));
             assert_eq!(result.expect_err("owner mismatch").code, budget::BUDGET_UNCONFIGURED);
             assert!(line.contains(" budget=- seq=- "), "{line}");
 
@@ -3083,13 +2871,12 @@ mod tests {
             let exec = executor_with_budget(listener.port(), &[], &[("ceilingCalls", "1")]);
             complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message()))
                 .expect("the first call is admitted");
-            let (result, line) = capture_audit_line(|| {
-                complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message()))
-            });
+            let (result, line) =
+                capture_audit_line(|| complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())));
             assert_eq!(result.expect_err("over the ceiling").code, budget::BUDGET_EXHAUSTED);
             assert!(line.contains(" budget=- seq=- "), "{line}");
             assert_eq!(listener.requests().len(), 1, "only the first call of (c) reached the stub");
-    }
+        }
         /// The budget path is the connector record's own string, and nothing stored checks
         /// it for control bytes, so `budget=` is escaped like `connector=`: a newline inside
         /// it must not split or forge a record.
@@ -3109,16 +2896,15 @@ mod tests {
                 key: SECRET.to_string(),
                 value: CREDENTIAL.as_bytes().to_vec(),
             }));
-            let (result, line) = capture_audit_line(|| {
-                complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message()))
-            });
+            let (result, line) =
+                capture_audit_line(|| complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())));
             result.expect("the call completes against the oddly named budget");
             assert!(
                 line.contains(r" budget=ws/1/bud\x0aforged seq=1 "),
                 "the newline is hex-escaped and the line stays one line: {line:?}"
             );
             assert!(!line.contains('\n'), "{line:?}");
-    }
+        }
         /// The budget root is an owner-written record value and a path may hold a space, which
         /// `escape_for_audit` passes through: it must not be able to open a second `seq=` or
         /// `outcome=` token on the line.
@@ -3138,9 +2924,8 @@ mod tests {
                 key: SECRET.to_string(),
                 value: CREDENTIAL.as_bytes().to_vec(),
             }));
-            let (result, line) = capture_audit_line(|| {
-                complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message()))
-            });
+            let (result, line) =
+                capture_audit_line(|| complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())));
             result.expect("the call completes against the oddly named budget");
             assert_eq!(token_count(&line, "seq="), 1, "one seq= token: {line}");
             assert_eq!(token_count(&line, "outcome="), 1, "one outcome= token: {line}");
@@ -3148,7 +2933,7 @@ mod tests {
                 line.contains(r" budget=ws/1/b\x20seq=9\x20outcome=ok seq=1 outcome=ok "),
                 "the path appears escaped, then the real fields: {line}"
             );
-    }
+        }
         /// A connector path the call refuses (it is not an object path) is still audited, and
         /// the caller chose its bytes: a space in it must not open a second `principal=` token.
         fn audit_line_refused_connector_path_with_spaces_cannot_forge_a_field() {
@@ -3156,9 +2941,7 @@ mod tests {
             let exec = executor_with(listener.port(), &[]);
             let mut request = req(one_message());
             request.connector = "ws/1/c principal=x".to_string();
-            let (result, line) = capture_audit_line(|| {
-                complete(exec.ctx(), &alice(), &alice(), TEST_VERB, request)
-            });
+            let (result, line) = capture_audit_line(|| complete(exec.ctx(), &alice(), &alice(), TEST_VERB, request));
             let err = result.expect_err("a connector path with a space is refused");
             assert_eq!(err.code, egress::EGRESS_CONNECTOR_INVALID, "{err}");
             assert_eq!(token_count(&line, "principal="), 1, "one principal= token: {line}");
@@ -3166,7 +2949,7 @@ mod tests {
                 line.contains(r" connector=ws/1/c\x20principal=x principal=alice "),
                 "the connector appears escaped: {line}"
             );
-    }
+        }
         crate::tests::test_support::run_cases!(
             audit_line_reads_dash_for_budget_and_seq_when_no_reservation_was_made,
             audit_line_escapes_a_control_byte_in_the_budget_path,
@@ -3192,9 +2975,7 @@ mod tests {
             let exec = executor_with(listener.port(), &[]);
             let mut request = req(one_message());
             request.model = Some(FORGING_MODEL.to_string());
-            let (result, line) = capture_audit_line(|| {
-                complete(exec.ctx(), &alice(), &alice(), TEST_VERB, request)
-            });
+            let (result, line) = capture_audit_line(|| complete(exec.ctx(), &alice(), &alice(), TEST_VERB, request));
             assert_eq!(result.expect_err("the model is not allowed").code, LLM_MODEL_NOT_ALLOWED);
             for key in ["budget=", "seq=", "outcome=", "status="] {
                 assert_eq!(token_count(&line, key), 1, "one {key} token: {line}");
@@ -3203,7 +2984,7 @@ mod tests {
                 line.contains(r" model=m\x20budget=ws/9/victim\x20seq=42\x20outcome=ok\x20status=200 "),
                 "the model appears escaped: {line}"
             );
-    }
+        }
         /// Without `models.allowed` the forging model reaches a real, reserved call, and must not
         /// shadow that call's own `budget=` and `seq=`.
         fn audit_line_model_with_spaces_cannot_forge_a_field_on_a_real_call() {
@@ -3211,24 +2992,20 @@ mod tests {
             let exec = executor_with(listener.port(), &[("models", r#"{"default":"claude-3-5-sonnet"}"#)]);
             let mut request = req(one_message());
             request.model = Some(FORGING_MODEL.to_string());
-            let (result, line) = capture_audit_line(|| {
-                complete(exec.ctx(), &alice(), &alice(), TEST_VERB, request)
-            });
+            let (result, line) = capture_audit_line(|| complete(exec.ctx(), &alice(), &alice(), TEST_VERB, request));
             result.expect("the call completes");
             for key in ["budget=", "seq=", "outcome=", "status="] {
                 assert_eq!(token_count(&line, key), 1, "one {key} token: {line}");
             }
             assert!(line.contains(&format!(" budget={BUDGET} seq=1 outcome=ok status=200 ")), "{line}");
-    }
+        }
         /// A subject may hold a space (an HS256 subject is exempt from the external-subject
         /// rules), and `principal=` precedes `budget=`/`seq=`: it must not open a second token.
         fn audit_line_principal_with_a_space_cannot_forge_a_field() {
             let listener = Listener::start(ok_reply(OK_BODY));
             let exec = executor_with(listener.port(), &[]);
             let odd = Principal { subject: Some("al seq=9 outcome=ok".into()), ..Default::default() };
-            let (result, line) = capture_audit_line(|| {
-                complete(exec.ctx(), &odd, &odd, TEST_VERB, req(one_message()))
-            });
+            let (result, line) = capture_audit_line(|| complete(exec.ctx(), &odd, &odd, TEST_VERB, req(one_message())));
             assert!(result.is_err(), "the subject holds no use-grant on the owner-only connector");
             for key in ["principal=", "seq=", "outcome="] {
                 assert_eq!(token_count(&line, key), 1, "one {key} token: {line}");
@@ -3237,19 +3014,18 @@ mod tests {
                 line.contains(r" principal=al\x20seq=9\x20outcome=ok invoker=al\x20seq=9\x20outcome=ok provider="),
                 "the principal appears escaped: {line}"
             );
-    }
+        }
         /// A failure after the send still prints the budget and the seq of the reservation the
         /// call held.
         fn audit_line_names_the_budget_and_seq_of_a_call_that_failed_after_the_send() {
             let listener = Listener::start(status_reply(500, "Internal Server Error", "{}"));
             let exec = executor_with(listener.port(), &[]);
-            let (result, line) = capture_audit_line(|| {
-                complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message()))
-            });
+            let (result, line) =
+                capture_audit_line(|| complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())));
             assert!(result.is_err(), "the provider answered 500");
             assert_eq!(listener.requests().len(), 1, "the request left the host");
             assert!(line.contains(&format!(" budget={BUDGET} seq=1 ")), "{line}");
-    }
+        }
         crate::tests::test_support::run_cases!(
             audit_line_model_with_spaces_cannot_forge_a_field_on_a_refused_call,
             audit_line_model_with_spaces_cannot_forge_a_field_on_a_real_call,
@@ -3262,14 +3038,11 @@ mod tests {
     // ---- (ADR-0095 amendment §8) -----------------------------------
 
     fn budget_row(exec: &WasmtimeExecutor, seq: u128) -> crate::store::Attrs {
-        exec.object_get(&format!("{BUDGET}/ledger/{seq}"), &alice())
-            .expect("ledger row exists")
+        exec.object_get(&format!("{BUDGET}/ledger/{seq}"), &alice()).expect("ledger row exists")
     }
 
     fn budget_totals(exec: &WasmtimeExecutor) -> Value {
-        let attrs = exec
-            .object_get(&format!("{BUDGET}/state"), &alice())
-            .expect("state readable");
+        let attrs = exec.object_get(&format!("{BUDGET}/state"), &alice()).expect("state readable");
         serde_json::from_str(attrs.str_of("totals").expect("totals present")).expect("totals parses")
     }
 
@@ -3286,7 +3059,7 @@ mod tests {
                 .expect_err("no budget configured");
             assert_eq!(err.code, budget::BUDGET_UNCONFIGURED);
             assert!(listener.requests().is_empty(), "the stub was never contacted");
-    }
+        }
         /// The root's `ceilingCalls` refuses the SECOND call once the first has
         /// landed — the refusal itself never reaches the network.
         fn d6_root_call_ceiling_refuses_the_second_call() {
@@ -3300,7 +3073,7 @@ mod tests {
                 .expect_err("the second call exceeds ceilingCalls");
             assert_eq!(err.code, budget::BUDGET_EXHAUSTED);
             assert_eq!(listener.requests().len(), 1, "only the first call ever reached the network");
-    }
+        }
         /// A root already within `estimate` of `ceilingUsdMicros` refuses BEFORE
         /// dispatch — proven with the ceiling pre-exhausted so no network call is
         /// even attempted, and the stub confirms it was never contacted.
@@ -3313,17 +3086,14 @@ mod tests {
                 &[("meterTier", "1"), ("estimateUsdMicrosPerCall", "200")],
                 &[
                     ("ceilingUsdMicros", "1000"),
-                    (
-                        "totals",
-                        r#"{"periodStart":"0","nextLedgerSeq":"1","spentUsdMicros":"900"}"#,
-                    ),
+                    ("totals", r#"{"periodStart":"0","nextLedgerSeq":"1","spentUsdMicros":"900"}"#),
                 ],
             );
-            let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message()))
-                .expect_err("900 + 200 > 1000");
+            let err =
+                complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect_err("900 + 200 > 1000");
             assert_eq!(err.code, budget::BUDGET_EXHAUSTED);
             assert!(listener.requests().is_empty(), "the stub was never contacted");
-    }
+        }
         /// A per-subject `subCeilings` entry refuses the SUBJECT's own call while
         /// the root has ample headroom — and demonstrates D6.5 in the same test:
         /// the connector is read (the use-grant) as `alice` (its owner), but the
@@ -3346,7 +3116,7 @@ mod tests {
                 .expect_err("bob's own sub-ceiling (500) refuses a 600 estimate");
             assert_eq!(err.code, budget::BUDGET_EXHAUSTED);
             assert!(listener.requests().is_empty(), "the stub was never contacted");
-    }
+        }
         crate::tests::test_support::run_cases!(
             d6_budget_unconfigured_never_touches_the_credential,
             d6_root_call_ceiling_refuses_the_second_call,
@@ -3360,9 +3130,7 @@ mod tests {
     /// [`executor_with`] with ADR-0094 D6 egress-call cap `cap` installed.
     fn executor_with_egress_cap(port: u16, cap: u64) -> Arc<WasmtimeExecutor> {
         let mut exec = executor_with(port, &[]);
-        Arc::get_mut(&mut exec)
-            .expect("sole owner of the fresh executor")
-            .set_egress_quota_caps(Some(cap), None, None);
+        Arc::get_mut(&mut exec).expect("sole owner of the fresh executor").set_egress_quota_caps(Some(cap), None, None);
         exec
     }
 
@@ -3389,8 +3157,11 @@ mod tests {
                 "bob (the billed principal) was charged under his id for the owner: {by_subject:?}"
             );
             assert!(!by_subject.contains_key(&alice_id), "alice (the acting principal) was never charged");
-            assert!(!by_subject.contains_key("alice") && !by_subject.contains_key("bob"), "no raw subject: {by_subject:?}");
-    }
+            assert!(
+                !by_subject.contains_key("alice") && !by_subject.contains_key("bob"),
+                "no raw subject: {by_subject:?}"
+            );
+        }
         /// Billing rule (ADR-0044 rule 4, ADR-0095 D6.5): under a switched frame
         /// (acting = owner `alice`, billed = real caller `bob`) the egress ledger
         /// debit lands on `bob`, never on the owner.
@@ -3402,7 +3173,7 @@ mod tests {
             let q = exec.ctx().quotas();
             assert_eq!(q.egress_usage("bob").0, 1, "the billed caller was debited");
             assert_eq!(q.egress_usage("alice"), (0, 0, 0), "the acting owner's ledger is untouched");
-    }
+        }
         /// A caller already at their own egress cap is refused (`quota`) before
         /// dispatch even though the acting owner is far under it.
         fn egress_cap_gate_refuses_a_caller_over_cap_while_the_owner_is_under() {
@@ -3414,7 +3185,7 @@ mod tests {
             assert_eq!(err.code, egress::QUOTA);
             assert!(err.detail.contains("rule quota"), "got {}", err.detail);
             assert!(listener.requests().is_empty(), "the refusal never reached the provider");
-    }
+        }
         /// An owner over the egress cap must NOT block a caller who is under it
         /// (the owner's ledger is not the caller's).
         fn egress_cap_gate_ignores_an_owner_over_cap_when_the_caller_is_under() {
@@ -3425,7 +3196,7 @@ mod tests {
                 .expect("bob is under his own cap; alice's usage is irrelevant");
             assert_eq!(listener.requests().len(), 1);
             assert_eq!(exec.ctx().quotas().egress_usage("bob").0, 1);
-    }
+        }
         crate::tests::test_support::run_cases!(
             d6_5_billed_principal_is_the_real_caller_not_the_acting_one,
             egress_debit_lands_on_the_billed_caller_not_the_acting_owner,
@@ -3447,7 +3218,7 @@ mod tests {
                 .expect_err("alice is now at her cap");
             assert_eq!(err.code, egress::QUOTA);
             assert_eq!(listener.requests().len(), 1, "the second call never reached the provider");
-    }
+        }
         /// The tier ladder's Tier-0 rung: `Usage.meter_tier == 0` and
         /// `estimated_usd_micros` stays `None` — never a usd figure — and the
         /// ledger row reconciles at zero.
@@ -3461,24 +3232,21 @@ mod tests {
             assert!(resp.usage.estimated_usd_micros.is_none());
             let row = budget_row(&exec, 1);
             assert_eq!(row.str_of("usdMicros"), Some("0"));
-    }
+        }
         /// Tier 1: the response reports the connector's own conservative
         /// estimate, and the ledger row reconciles at exactly that figure.
         fn d6_tier1_reports_and_bills_the_estimate() {
             let listener = Listener::start(ok_reply(
                 r#"{"content":[{"type":"text","text":"hi"}],"model":"claude-3-5-sonnet","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#,
             ));
-            let exec = executor_with(
-                listener.port(),
-                &[("meterTier", "1"), ("estimateUsdMicrosPerCall", "777")],
-            );
+            let exec = executor_with(listener.port(), &[("meterTier", "1"), ("estimateUsdMicrosPerCall", "777")]);
             let resp = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect("completes");
             assert_eq!(resp.usage.meter_tier, 1);
             assert_eq!(resp.usage.estimated_usd_micros, Some(777));
             let row = budget_row(&exec, 1);
             assert_eq!(row.str_of("usdMicros"), Some("777"));
             assert_eq!(row.str_of("estimate"), Some("true"));
-    }
+        }
         /// Tier 2 with a real usage block: the response reports the RECONCILED
         /// figure — `pricing` applied to the provider's own reported tokens
         /// (`budget::tier2_usd_micros`, the SAME arithmetic `budget::tests`
@@ -3510,7 +3278,7 @@ mod tests {
             assert_eq!(row.str_of("estimate"), Some("false"));
             assert_eq!(row.str_of("cacheState"), Some("warm"));
             assert_eq!(row.str_of("inputTokens"), Some("100"));
-    }
+        }
         crate::tests::test_support::run_cases!(
             egress_quota_unswitched_frame_gates_and_debits_the_one_principal,
             d6_tier0_never_reports_a_usd_figure,
@@ -3566,18 +3334,14 @@ mod tests {
             let row = budget_row(&exec, 1);
             assert_eq!(row.str_of("usdMicros"), Some("555"));
             assert_eq!(row.str_of("estimate"), Some("true"));
-    }
+        }
         /// A post-send failure (an upstream error status) still reconciles — at
         /// the estimate, conservative, never zero (D6 point 3) — so the
         /// reservation never lingers to be rediscovered only by the fold.
         fn d6_a_post_send_failure_still_reconciles_at_the_estimate() {
             let listener = Listener::start(status_reply(500, "Internal Server Error", "{}"));
-            let exec = executor_with(
-                listener.port(),
-                &[("meterTier", "1"), ("estimateUsdMicrosPerCall", "321")],
-            );
-            let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message()))
-                .expect_err("5xx refuses");
+            let exec = executor_with(listener.port(), &[("meterTier", "1"), ("estimateUsdMicrosPerCall", "321")]);
+            let err = complete(exec.ctx(), &alice(), &alice(), TEST_VERB, req(one_message())).expect_err("5xx refuses");
             assert_eq!(err.code, LLM_UPSTREAM_ERROR);
             let row = budget_row(&exec, 1);
             assert_eq!(row.str_of("usdMicros"), Some("321"));
@@ -3588,7 +3352,7 @@ mod tests {
                 Some("0"),
                 "reserved was released back to zero by the reconcile"
             );
-    }
+        }
         /// I2: a host that discloses real identities keys `bySubject` by the raw invoker
         /// `sub`, never a synthesized name.
         /// A downstream embedder's agent principal IS that raw sub —
@@ -3602,10 +3366,7 @@ mod tests {
             ));
             // Raw keys are what a host that discloses real identities writes.
             let exec = executor_disclosing(llm_connector(listener.port(), &[]), &[]);
-            let agent = Principal {
-                subject: Some("agent:ws1:slug".into()),
-                ..Default::default()
-            };
+            let agent = Principal { subject: Some("agent:ws1:slug".into()), ..Default::default() };
             complete(exec.ctx(), &alice(), &agent, TEST_VERB, req(one_message())).expect("completes");
             let totals = budget_totals(&exec);
             let by_subject = totals.get("bySubject").and_then(Value::as_object).expect("bySubject");
@@ -3613,7 +3374,7 @@ mod tests {
                 by_subject.contains_key("agent:ws1:slug"),
                 "the bySubject key must equal the invoker sub verbatim: {by_subject:?}"
             );
-    }
+        }
         /// A caller who spends is recorded under the id the budget owner's own verb reads from `subject()`, in
         /// all three copies (`bySubject`, the open reservation, the ledger row), and the real subject is in none.
         fn every_copy_of_the_callers_key_is_the_owners_pairwise_id_never_the_subject() {
@@ -3634,7 +3395,11 @@ mod tests {
             complete(exec.ctx(), &alice(), &marker(), TEST_VERB, req(one_message())).expect("completes");
 
             // The intercept fired: the stub saw the call with its reservation open.
-            let mid = in_flight.lock().unwrap_or_else(|e| e.into_inner()).clone().expect("the stub read the state mid-flight");
+            let mid = in_flight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .expect("the stub read the state mid-flight");
             let mid: Value = serde_json::from_str(&mid).expect("totals parses");
             let open = mid.get("openReservations").and_then(Value::as_object).expect("an open reservation mid-flight");
             assert_eq!(open.len(), 1, "{mid}");
@@ -3648,7 +3413,7 @@ mod tests {
             assert_eq!(budget_row(&exec, 1).str_of("principal"), Some(id.as_str()), "ledger row");
             let dump = budget_dump(&exec, 1);
             assert!(!dump.contains(MARKER), "the subject appears nowhere in the budget's records: {dump}");
-    }
+        }
         crate::tests::test_support::run_cases!(
             d6_tier2_no_usage_block_bills_the_estimate,
             d6_a_post_send_failure_still_reconciles_at_the_estimate,
@@ -3665,13 +3430,14 @@ mod tests {
             let listener = Listener::start(ok_reply(OK_BODY));
             let exec = executor_with(listener.port(), &[("secretRefs", r#"["ws/1/secrets/absent"]"#)]);
             let id = exec_pw(&exec, "alice", MARKER);
-            let err = complete(exec.ctx(), &alice(), &marker(), TEST_VERB, req(one_message())).expect_err("the secret is absent");
+            let err = complete(exec.ctx(), &alice(), &marker(), TEST_VERB, req(one_message()))
+                .expect_err("the secret is absent");
             assert!(listener.requests().is_empty(), "nothing reached the network: {err}");
             assert_eq!(budget_row(&exec, 1).str_of("principal"), Some(id.as_str()), "the released row");
             assert_eq!(by_subject_keys(&budget_totals(&exec)), vec![id], "the entry a release keeps");
             let dump = budget_dump(&exec, 1);
             assert!(!dump.contains(MARKER), "the subject appears nowhere after a release: {dump}");
-    }
+        }
         /// One caller, two budgets with different owners: two different keys, each the one that owner's own verb
         /// reads from `identity.subject()` (`pairwise` over the owner, as `visible_subject` computes it).
         fn two_budgets_with_different_owners_key_one_caller_differently() {
@@ -3699,7 +3465,7 @@ mod tests {
             assert_eq!(key_a, pw(&key, "alice", "bob"));
             assert_eq!(key_c, pw(&key, "carol", "bob"));
             assert_ne!(key_a, key_c, "the owners must not be able to match bob across budgets");
-    }
+        }
         /// Ids are pairwise, so a ceiling under the real subject names nobody.
         fn a_sub_ceiling_under_the_real_subject_does_not_bind_a_pairwise_host() {
             let listener = Listener::start(ok_reply(OK_BODY));
@@ -3711,7 +3477,7 @@ mod tests {
             complete(exec.ctx(), &alice(), &bob(), TEST_VERB, req(one_message()))
                 .expect("a ceiling keyed by the raw subject must not bind the pairwise key");
             assert_eq!(listener.requests().len(), 1, "the call reached the stub");
-    }
+        }
         /// With disclosure on, keys are real subjects: a raw-subject ceiling binds and the rows name the subject.
         fn with_disclosure_on_the_keys_are_the_real_subject() {
             let listener = Listener::start_n(ok_reply(OK_BODY), 2);
@@ -3727,7 +3493,7 @@ mod tests {
             let err = complete(exec.ctx(), &alice(), &bob(), TEST_VERB, req(one_message()))
                 .expect_err("bob's raw-subject ceiling binds under disclosure");
             assert_eq!(err.code, budget::BUDGET_EXHAUSTED);
-    }
+        }
         crate::tests::test_support::run_cases!(
             a_pre_send_release_leaves_only_the_pairwise_id,
             two_budgets_with_different_owners_key_one_caller_differently,
@@ -3768,18 +3534,26 @@ mod tests {
 
             complete(exec.ctx(), &carol, &carol, TEST_VERB, req(one_message())).expect("carol completes");
 
-            let mid = in_flight.lock().unwrap_or_else(|e| e.into_inner()).clone().expect("the stub read the state mid-flight");
+            let mid = in_flight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .expect("the stub read the state mid-flight");
             let mid: Value = serde_json::from_str(&mid).expect("totals parses");
             let open = mid.get("openReservations").and_then(Value::as_object).expect("an open reservation mid-flight");
             assert_eq!(open.len(), 1, "{mid}");
             for e in open.values() {
-                assert_eq!(e.get("principal").and_then(Value::as_str), Some(for_owner.as_str()), "open reservation: {mid}");
+                assert_eq!(
+                    e.get("principal").and_then(Value::as_str),
+                    Some(for_owner.as_str()),
+                    "open reservation: {mid}"
+                );
             }
             assert_eq!(by_subject_keys(&budget_totals(&exec)), vec![for_owner.clone()], "bySubject");
             assert_eq!(budget_row(&exec, 1).str_of("principal"), Some(for_owner.as_str()), "ledger row");
             let dump = format!("{mid}{}", budget_dump(&exec, 1));
             assert!(!dump.contains(&for_herself), "carol's own id is in no record: {dump}");
-    }
+        }
         /// A host with neither a key nor disclosure has no id to give the budget, so the call fails with `internal`
         /// before it reserves anything.
         fn a_host_with_no_identity_key_refuses_before_it_reserves() {
@@ -3789,12 +3563,13 @@ mod tests {
                 i.disclose_real = false;
             });
             let before = budget_totals(&exec);
-            let err = complete(exec.ctx(), &alice(), &bob(), TEST_VERB, req(one_message())).expect_err("no key to key by");
+            let err =
+                complete(exec.ctx(), &alice(), &bob(), TEST_VERB, req(one_message())).expect_err("no key to key by");
             assert_eq!(err.code, "internal");
             assert!(listener.requests().is_empty(), "nothing reached the network");
             assert_eq!(budget_totals(&exec), before, "the budget state is untouched");
             assert!(exec.object_get(&format!("{BUDGET}/ledger/1"), &alice()).is_none(), "no ledger row was written");
-    }
+        }
         /// An anonymous billed principal (a `runs_as=owner` verb called anonymously) keeps its label as the key.
         fn an_anonymous_billed_principal_keeps_the_anonymous_key() {
             let listener = Listener::start(ok_reply(OK_BODY));
@@ -3802,17 +3577,21 @@ mod tests {
             complete(exec.ctx(), &alice(), &Principal::default(), TEST_VERB, req(one_message())).expect("completes");
             assert_eq!(budget_row(&exec, 1).str_of("principal"), Some("anonymous"));
             assert_eq!(by_subject_keys(&budget_totals(&exec)), vec!["anonymous".to_string()]);
-    }
+        }
         /// The line names the real billed principal (not its id) next to the acting one, so an operator can still
         /// attribute a row now that the row holds only an id.
         fn the_audit_line_names_the_real_billed_principal_as_invoker() {
             let listener = Listener::start(ok_reply(OK_BODY));
             let exec = executor_with(listener.port(), &[]);
-            let (result, line) = capture_audit_line(|| complete(exec.ctx(), &alice(), &marker(), TEST_VERB, req(one_message())));
+            let (result, line) =
+                capture_audit_line(|| complete(exec.ctx(), &alice(), &marker(), TEST_VERB, req(one_message())));
             result.expect("completes");
             assert!(line.contains(&format!(" principal=alice invoker={MARKER} provider=")), "{line}");
-            assert!(!line.contains(&exec_pw(&exec, "alice", MARKER)), "the line carries the real subject, not the id: {line}");
-    }
+            assert!(
+                !line.contains(&exec_pw(&exec, "alice", MARKER)),
+                "the line carries the real subject, not the id: {line}"
+            );
+        }
         crate::tests::test_support::run_cases!(
             a_caller_who_is_not_the_budgets_owner_is_keyed_for_that_owner,
             a_host_with_no_identity_key_refuses_before_it_reserves,
@@ -3828,19 +3607,24 @@ mod tests {
             let listener = Listener::start_n(ok_reply(OK_BODY), 2);
             let exec = executor_with(listener.port(), &[]);
             let spaced = Principal { subject: Some("bo seq=9 outcome=ok".into()), ..Default::default() };
-            let (result, line) = capture_audit_line(|| complete(exec.ctx(), &alice(), &spaced, TEST_VERB, req(one_message())));
+            let (result, line) =
+                capture_audit_line(|| complete(exec.ctx(), &alice(), &spaced, TEST_VERB, req(one_message())));
             result.expect("completes");
             for key in ["invoker=", "principal=", "seq=", "outcome="] {
                 assert_eq!(token_count(&line, key), 1, "one {key} token: {line}");
             }
-            assert!(line.contains(r" invoker=bo\x20seq=9\x20outcome=ok provider="), "the invoker appears escaped: {line}");
+            assert!(
+                line.contains(r" invoker=bo\x20seq=9\x20outcome=ok provider="),
+                "the invoker appears escaped: {line}"
+            );
 
             let exec = executor_with(listener.port(), &[]);
             let broken = Principal { subject: Some("bo\nllm-audit: connector=forged".into()), ..Default::default() };
-            let (result, line) = capture_audit_line(|| complete(exec.ctx(), &alice(), &broken, TEST_VERB, req(one_message())));
+            let (result, line) =
+                capture_audit_line(|| complete(exec.ctx(), &alice(), &broken, TEST_VERB, req(one_message())));
             result.expect("completes");
             assert!(line.contains(r" invoker=bo\x0allm-audit:\x20connector=forged provider="), "{line:?}");
-    }
+        }
         /// A failure BEFORE the first byte of the
         /// request leaves the socket (here, D4's secret-read gate: the connector
         /// names a secret reference that was never seeded) must RELEASE the
@@ -3893,7 +3677,7 @@ mod tests {
             // `releasedAt`, distinct from a real reconcile's `reconciledAt`.
             assert!(row.contains_key("releasedAt"), "the row is written terminal, not left open for the fold");
             assert!(!row.contains_key("reconciledAt"), "a release is not a reconcile");
-    }
+        }
         /// `dispatch` must
         /// leave `plane_out` at `None` for a failure strictly BEFORE the first
         /// byte of the request leaves the socket (D4 secret resolution here) —
@@ -3922,8 +3706,19 @@ mod tests {
             );
             let cfg = exec.ctx().egress_config().expect("egress configured").clone();
             let mut out = DispatchOut::default();
-            let err = dispatch(exec.ctx(), &cfg, &alice(), &alice(), &CostAccount::principal("alice"), TEST_VERB, &req(one_message()), None, None, &mut out)
-                .expect_err("the secret reference is never seeded, so D4's read gate refuses");
+            let err = dispatch(
+                exec.ctx(),
+                &cfg,
+                &alice(),
+                &alice(),
+                &CostAccount::principal("alice"),
+                TEST_VERB,
+                &req(one_message()),
+                None,
+                None,
+                &mut out,
+            )
+            .expect_err("the secret reference is never seeded, so D4's read gate refuses");
             // n-8: assert the error CODE, not merely that
             // dispatch failed — the same strengthening `i5_…` already applies,
             // so a future regression that fails EARLIER for an unrelated reason
@@ -3934,7 +3729,7 @@ mod tests {
                 "m-1: plane_out must stay None on a pre-send failure — otherwise complete's post-parse \
                  reconcile ALSO runs for a reservation `dispatch` already released"
             );
-    }
+        }
         crate::tests::test_support::run_cases!(
             a_forging_invoker_cannot_add_a_field_or_a_record,
             i5_a_pre_send_secret_resolution_failure_releases_the_reservation_not_bills_it,

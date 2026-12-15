@@ -87,7 +87,10 @@ fn secrets_mount(no_secrets: bool) -> Result<Option<String>, Failure> {
         if !set.is_empty() {
             return Err(fail(
                 2,
-                format!("--no-secrets declares that the server runs without a secrets mount, but {} is set", set.join(" and ")),
+                format!(
+                    "--no-secrets declares that the server runs without a secrets mount, but {} is set",
+                    set.join(" and ")
+                ),
             ));
         }
         note("--no-secrets declared that the server runs without a secrets mount; no secret slot is skipped");
@@ -139,14 +142,19 @@ fn open_store(dry_run: bool) -> Result<Opened, Failure> {
         };
         // A restore may have started between the first check and the lock.
         if restore_marker_present(&dir) {
-            return Err(fail(1, format!("{} holds an interrupted restore; finish it with `restactd restore`", shown(&dir))));
+            return Err(fail(
+                1,
+                format!("{} holds an interrupted restore; finish it with `restactd restore`", shown(&dir)),
+            ));
         }
         Some(lock)
     };
     let store: Arc<dyn Store> = Arc::new(
-        FsStore::open(crate::store::fs_store_root(&dir)).map_err(|e| fail(1, format!("cannot open the store at {}: {}", shown(&dir), one_line(&e.to_string()))))?,
+        FsStore::open(crate::store::fs_store_root(&dir))
+            .map_err(|e| fail(1, format!("cannot open the store at {}: {}", shown(&dir), one_line(&e.to_string()))))?,
     );
-    let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()).map_err(|e| fail(1, e.to_string()))?);
+    let coordinator: Arc<dyn Coordinator> =
+        Arc::new(InProcessCoordinator::new(store.clone()).map_err(|e| fail(1, e.to_string()))?);
     Ok(Opened { store, coordinator, sequence: None, _lock: lock })
 }
 
@@ -200,7 +208,8 @@ fn item_line(i: &Item<'_>) -> String {
 }
 
 fn execute(args: &Args) -> Result<(), Failure> {
-    let req = ReownRequest::new(&args.from, &args.to, &args.path, args.subtree, args.dry_run).map_err(|m| fail(2, m))?;
+    let req =
+        ReownRequest::new(&args.from, &args.to, &args.path, args.subtree, args.dry_run).map_err(|m| fail(2, m))?;
     let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
     if !args.dry_run && !args.yes && !interactive {
         return Err(fail(

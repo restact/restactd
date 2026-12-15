@@ -28,11 +28,7 @@ pub(crate) struct BoundedMap<V> {
 
 impl<V> BoundedMap<V> {
     pub(crate) fn new(cap: usize) -> Self {
-        Self {
-            cap,
-            map: HashMap::new(),
-            order: VecDeque::new(),
-        }
+        Self { cap, map: HashMap::new(), order: VecDeque::new() }
     }
     pub(crate) fn get(&self, k: &str) -> Option<&V> {
         self.map.get(k)
@@ -75,10 +71,7 @@ impl<V> BoundedMap<V> {
                         held.entry(owner(kk, v0)).or_insert((0, pos)).0 += 1;
                     }
                 }
-                let Some(pos) = held
-                    .values()
-                    .max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)))
-                    .map(|&(_, pos)| pos)
+                let Some(pos) = held.values().max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1))).map(|&(_, pos)| pos)
                 else {
                     return;
                 };
@@ -105,9 +98,7 @@ impl<V> BoundedMap<V> {
     /// Insertion-ordered iteration (oldest first) — the operations listing
     /// (ADR-0049). Skips keys already evicted from the map.
     pub(crate) fn entries(&self) -> impl Iterator<Item = (&String, &V)> {
-        self.order
-            .iter()
-            .filter_map(move |k| self.map.get(k).map(|v| (k, v)))
+        self.order.iter().filter_map(move |k| self.map.get(k).map(|v| (k, v)))
     }
 }
 
@@ -319,7 +310,8 @@ pub(crate) struct AppState {
 /// that failed to run.
 pub(crate) struct ReadyPing {
     pub(crate) done: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    pub(crate) result: futures_util::future::Shared<futures_util::future::BoxFuture<'static, Result<(), Option<String>>>>,
+    pub(crate) result:
+        futures_util::future::Shared<futures_util::future::BoxFuture<'static, Result<(), Option<String>>>>,
 }
 
 impl AppState {
@@ -401,15 +393,8 @@ mod tests {
         m.insert_evicting_fair("running".into(), false, |&done| done, one); // oldest, NOT evictable
         m.insert_evicting_fair("done1".into(), true, |&done| done, one);
         m.insert_evicting_fair("done2".into(), true, |&done| done, one); // over cap → evict done1, not running
-        assert_eq!(
-            m.get("running"),
-            Some(&false),
-            "a running entry is never evicted"
-        );
-        assert!(
-            m.get("done1").is_none(),
-            "the oldest settled entry was evicted"
-        );
+        assert_eq!(m.get("running"), Some(&false), "a running entry is never evicted");
+        assert!(m.get("done1").is_none(), "the oldest settled entry was evicted");
         assert_eq!(m.get("done2"), Some(&true));
     }
 
@@ -475,11 +460,7 @@ mod tests {
         m.insert_evicting_fair("a".into(), false, |&done| done, one); // in-flight
         m.insert_evicting_fair("b".into(), false, |&done| done, one); // in-flight
         m.insert_evicting_fair("c".into(), true, |&done| done, one); // settled
-        assert_eq!(
-            m.count_non_evictable(|&done| done),
-            2,
-            "two in-flight ops counted"
-        );
+        assert_eq!(m.count_non_evictable(|&done| done), 2, "two in-flight ops counted");
         // Settling an entry drops it from the non-evictable count.
         *m.get_mut("a").unwrap() = true;
         assert_eq!(m.count_non_evictable(|&done| done), 1);

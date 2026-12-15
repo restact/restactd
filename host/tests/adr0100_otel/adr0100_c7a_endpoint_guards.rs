@@ -44,11 +44,7 @@ fn wait_for_trace_export(stub: &OtlpStub) -> bool {
 
 /// Every request path the stub saw that carried spans.
 fn span_paths(stub: &OtlpStub) -> Vec<String> {
-    stub.requests()
-        .into_iter()
-        .filter(|r| !spans(std::slice::from_ref(r)).is_empty())
-        .map(|r| r.path)
-        .collect()
+    stub.requests().into_iter().filter(|r| !spans(std::slice::from_ref(r)).is_empty()).map(|r| r.path).collect()
 }
 
 /// A PER-SIGNAL traces endpoint (`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` alone,
@@ -96,10 +92,7 @@ fn assert_generic_endpoint_also_exports_logs(stub: &OtlpStub) {
 /// The generic endpoint is a BASE URL: the host appends `/v1/traces`.
 fn c7a_pin2_generic_endpoint_appends_v1_traces() {
     let stub = OtlpStub::start();
-    let host = HostProc::start(&[
-        ("OTEL_EXPORTER_OTLP_ENDPOINT", &stub.base_url()),
-        ("RESTACT_ACCESS_LOG", "1"),
-    ]);
+    let host = HostProc::start(&[("OTEL_EXPORTER_OTLP_ENDPOINT", &stub.base_url()), ("RESTACT_ACCESS_LOG", "1")]);
     host.drive_traffic("pin2a");
     assert!(
         wait_for_trace_export(&stub),
@@ -182,10 +175,8 @@ fn c7a_pin3_headers_with_endpoint_refuse_boot_naming_the_variable() {
         let stub = OtlpStub::start();
         let sentinel = format!("C7AHDRSENTINEL{i}q");
         let value = format!("x-c7a-auth={sentinel}");
-        let (stderr, status) = spawn_expect_exit(
-            &[("OTEL_EXPORTER_OTLP_ENDPOINT", &stub.base_url()), (var, &value)],
-            REFUSAL_WAIT,
-        );
+        let (stderr, status) =
+            spawn_expect_exit(&[("OTEL_EXPORTER_OTLP_ENDPOINT", &stub.base_url()), (var, &value)], REFUSAL_WAIT);
         let Some(status) = status else {
             failures.push(format!(
                 "{var}: the host BOOTED (still running after {REFUSAL_WAIT:?}) with {var} and an \
@@ -198,9 +189,7 @@ fn c7a_pin3_headers_with_endpoint_refuse_boot_naming_the_variable() {
         }
         let fatals = fatal_lines(&stderr);
         if !fatals.iter().any(|l| l.contains(var)) {
-            failures.push(format!(
-                "{var}: no `fatal:` line names {var}; fatal lines were {fatals:?}"
-            ));
+            failures.push(format!("{var}: no `fatal:` line names {var}; fatal lines were {fatals:?}"));
         }
         if stderr.contains(&sentinel) || stderr.contains("x-c7a-auth") {
             failures.push(format!(
@@ -445,7 +434,8 @@ fn followup_bad_scheme_metrics_endpoint_is_refused_even_with_a_valid_general_end
         ],
         REFUSAL_WAIT,
     );
-    let status = status.unwrap_or_else(|| panic!("the host BOOTED with a bad-scheme metrics endpoint. stderr:\n{stderr}"));
+    let status =
+        status.unwrap_or_else(|| panic!("the host BOOTED with a bad-scheme metrics endpoint. stderr:\n{stderr}"));
     assert!(!status.success(), "exit must be non-zero");
     let fatals = fatal_lines(&stderr);
     assert!(fatals.iter().any(|l| l.contains("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT")), "{fatals:?}");

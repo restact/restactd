@@ -17,5 +17,9 @@ fn every_src_file_is_declared_by_a_mod() {
 fn every_test_file_is_declared_by_a_mod() {
     let tests = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests");
     let problems = mod_tree::orphans(&tests, &mod_tree::integration_roots(&tests));
-    assert!(problems.is_empty(), "declare each file in its test crate's main.rs, or delete it:\n{}", problems.join("\n"));
+    assert!(
+        problems.is_empty(),
+        "declare each file in its test crate's main.rs, or delete it:\n{}",
+        problems.join("\n")
+    );
 }

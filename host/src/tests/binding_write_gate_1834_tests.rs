@@ -40,7 +40,8 @@ async fn req(st: &Arc<AppState>, method: &str, uri: &str, tok: &str, ct: Option<
     if let Some(ct) = ct {
         b = b.header(header::CONTENT_TYPE, ct);
     }
-    let resp = crate::grants::test_router(st).oneshot(b.body(Body::from(body)).expect("request")).await.expect("response");
+    let resp =
+        crate::grants::test_router(st).oneshot(b.body(Body::from(body)).expect("request")).await.expect("response");
     let status = resp.status();
     let headers = resp.headers().clone();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
@@ -68,8 +69,16 @@ async fn mutate_every_way(st: &Arc<AppState>, obj: &str, tok: &str) -> Vec<(&'st
     vec![
         ("POST /v1/modules (replace)", deploy(st, obj, tok).await),
         ("PUT :v/code", req(st, "PUT", &format!("{u}/code"), tok, Some("application/wasm"), wasm()).await),
-        ("PUT :v/policy", req(st, "PUT", &format!("{u}/policy"), tok, Some("application/json"), br#"{"read":"public"}"#.to_vec()).await),
-        ("PUT :v/props", req(st, "PUT", &format!("{u}/props"), tok, Some("application/json"), br#"{"dataProperties":[]}"#.to_vec()).await),
+        (
+            "PUT :v/policy",
+            req(st, "PUT", &format!("{u}/policy"), tok, Some("application/json"), br#"{"read":"public"}"#.to_vec())
+                .await,
+        ),
+        (
+            "PUT :v/props",
+            req(st, "PUT", &format!("{u}/props"), tok, Some("application/json"), br#"{"dataProperties":[]}"#.to_vec())
+                .await,
+        ),
         ("DELETE :v/code", req(st, "DELETE", &format!("{u}/code"), tok, None, Vec::new()).await),
     ]
 }
@@ -118,7 +127,10 @@ async fn a_fresh_verb_on_an_object_the_owner_may_not_write_is_refused() {
     let st = state(ObjectBinding::Strict);
     let tok = token(&uniq("alice"));
     let obj = uniq("fresh");
-    assert_eq!(put_obj(&st, &obj, &tok, json!({"k": "v", "$policy": {"write": ["role:editor"]}})).await.status, StatusCode::CREATED);
+    assert_eq!(
+        put_obj(&st, &obj, &tok, json!({"k": "v", "$policy": {"write": ["role:editor"]}})).await.status,
+        StatusCode::CREATED
+    );
     let d = deploy(&st, &obj, &tok).await;
     refused_to_owner("first verb on a write-closed object", &d, &[]);
     assert_eq!(meta(&st, &obj, &tok).await.status, StatusCode::NOT_FOUND, "nothing was deployed");
@@ -151,12 +163,20 @@ async fn an_owner_the_object_write_policy_admits_still_manages_its_verbs() {
 async fn a_non_owner_with_object_write_may_not_define_a_verb_on_it() {
     let st = state(ObjectBinding::Strict);
     let (alice, bob) = (uniq("alice"), uniq("bob"));
-    let (a, b) = (token(&alice), crate::auth::mint_hs256(
-        &json!({"sub": bob, "roles": ["editor"], "exp": crate::store::now_unix() + 3600}),
-        SECRET,
-    ));
+    let (a, b) = (
+        token(&alice),
+        crate::auth::mint_hs256(
+            &json!({"sub": bob, "roles": ["editor"], "exp": crate::store::now_unix() + 3600}),
+            SECRET,
+        ),
+    );
     let obj = uniq("shared");
-    assert_eq!(put_obj(&st, &obj, &a, json!({"k": "v", "$policy": {"read": ["public"], "write": ["owner", "role:editor"]}})).await.status, StatusCode::CREATED);
+    assert_eq!(
+        put_obj(&st, &obj, &a, json!({"k": "v", "$policy": {"read": ["public"], "write": ["owner", "role:editor"]}}))
+            .await
+            .status,
+        StatusCode::CREATED
+    );
     assert_eq!(deploy(&st, &obj, &a).await.status, StatusCode::CREATED);
     // Control: bob really may write the object's data.
     assert!(put_obj(&st, &obj, &b, json!({"k": "bob"})).await.status.is_success(), "premise: bob may write the object");
@@ -182,7 +202,10 @@ async fn a_write_delegation_for_an_owner_left_out_is_refused_and_one_for_an_admi
     let a = token(&alice);
     let g = create(&st, &a, &actor, json!({"read_only": false})).await;
     let id = g["id"].as_str().expect("grant id").to_string();
-    let dt = ok(xchg(&st, &id, &token(&actor), ACCESS_TYPE).await).json["access_token"].as_str().expect("access_token").to_string();
+    let dt = ok(xchg(&st, &id, &token(&actor), ACCESS_TYPE).await).json["access_token"]
+        .as_str()
+        .expect("access_token")
+        .to_string();
 
     let closed = owner_left_out(&st, &a).await;
     let before = meta(&st, &closed, &a).await;
@@ -214,7 +237,10 @@ async fn a_path_scoped_sub_token_and_a_read_only_delegation_define_no_verb() {
     let sub = m.json["token"].as_str().expect("sub-token").to_string();
     let g = create(&st, &a, &actor, json!({"read_only": true})).await;
     let id = g["id"].as_str().expect("grant id").to_string();
-    let ro = ok(xchg(&st, &id, &token(&actor), ACCESS_TYPE).await).json["access_token"].as_str().expect("access_token").to_string();
+    let ro = ok(xchg(&st, &id, &token(&actor), ACCESS_TYPE).await).json["access_token"]
+        .as_str()
+        .expect("access_token")
+        .to_string();
     // Control: the sub-token reads in its prefix, so a 403 below is the write refusal.
     assert_eq!(req(&st, "GET", &format!("/v1/{obj}"), &sub, None, Vec::new()).await.status, StatusCode::OK);
     let before = meta(&st, &obj, &a).await;
@@ -241,7 +267,10 @@ async fn the_gate_refuses_a_path_confined_principal_even_for_the_owner() {
         ..Default::default()
     };
     // Control: the unconfined owner proceeds.
-    assert!(matches!(object_binding_gate(ObjectBinding::Strict, &exec, &alice, "gate/one:v", true), GateDecision::Proceed));
+    assert!(matches!(
+        object_binding_gate(ObjectBinding::Strict, &exec, &alice, "gate/one:v", true),
+        GateDecision::Proceed
+    ));
     match object_binding_gate(ObjectBinding::Strict, &exec, &confined, "gate/one:v", true) {
         GateDecision::Reject { status, code, detail } => {
             assert_eq!((status, code), (StatusCode::FORBIDDEN, "forbidden"));
@@ -270,7 +299,10 @@ async fn the_gate_refuses_an_owner_left_out_of_write_but_rollback_stays_exempt()
         other => panic!("an owner outside $policy.write passed the gate: {other:?}"),
     }
     assert!(
-        matches!(object_binding_gate(ObjectBinding::Strict, &exec, &alice, "gate/closed:v", false), GateDecision::Proceed),
+        matches!(
+            object_binding_gate(ObjectBinding::Strict, &exec, &alice, "gate/closed:v", false),
+            GateDecision::Proceed
+        ),
         "rollback keeps its exemption"
     );
 }

@@ -52,8 +52,7 @@ pub(crate) fn invoke_route(route: &str) -> Result<String, McpError> {
 /// channel, so the refusal names the tool that reaches it; `%`, `\\`, control characters and
 /// dot segments are refused as unaddressable. `field` names the argument in the message.
 pub(crate) fn data_path(field: &str, path: &str) -> Result<(), McpError> {
-    check_data_path(field, path, DEDICATED_TOOLS)
-        .map_err(|message| McpError::invalid_params(message, None))
+    check_data_path(field, path, DEDICATED_TOOLS).map_err(|message| McpError::invalid_params(message, None))
 }
 
 /// The object path a blob tool may address: everything `data_path` refuses, plus any non-ASCII
@@ -68,10 +67,7 @@ mod tests {
 
     #[test]
     fn verb_route_drops_empty_segments_and_refuses_a_colon_in_the_object() {
-        assert_eq!(
-            verb_route("/demo//x/", "v").ok().as_deref(),
-            Some("demo/x:v")
-        );
+        assert_eq!(verb_route("/demo//x/", "v").ok().as_deref(), Some("demo/x:v"));
         assert!(verb_route("a:b", "v").is_err());
         assert!(verb_route("demo", "v/policy").is_err());
     }
@@ -89,10 +85,7 @@ mod tests {
 
     #[test]
     fn data_path_refuses_facets_and_unsafe_characters() {
-        for p in [
-            "a?b", "a#b", "a:b", "a%3Ab", "a%3fb", "a%23b", "a%2Fb", "a\\b", "a/../b", "a/./b",
-            "a\nb",
-        ] {
+        for p in ["a?b", "a#b", "a:b", "a%3Ab", "a%3fb", "a%23b", "a%2Fb", "a\\b", "a/../b", "a/./b", "a\nb"] {
             assert!(data_path("path", p).is_err(), "{p}");
         }
         for p in ["ws/a/b", "ws/a.b/c-d_e", "library/book/1", "a", "ws/"] {

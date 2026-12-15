@@ -10,7 +10,6 @@
 //! is not atomic. A store error part-way stops the run with the counts already done in
 //! [`Progress`], and a retry finishes the move (the `from` filter skips what already moved).
 
-
 use serde_json::{json, Value};
 
 use crate::coordinator::Coordinator;
@@ -313,8 +312,14 @@ pub(crate) fn run(
             // The same per-verb critical section as `POST /v1/modules` and every verb-management
             // write (ADR-0108 D11): the coupled anchor object's lock first (as deploy does), then the verb key (#1169).
             let anchor = crate::registry::concrete_ancestor(&rec.route).filter(|_| env.lock_anchors);
-            let moved = crate::management::verb_section(env.coordinator, None, anchor.as_deref().as_slice(), &rec.route, || env.verbs.move_verb(&rec.route, &req.from, &req.to))
-                .map_err(|e| format!("verb '{}' lock unavailable: {e:?}", escape_field(&rec.route)))?;
+            let moved = crate::management::verb_section(
+                env.coordinator,
+                None,
+                anchor.as_deref().as_slice(),
+                &rec.route,
+                || env.verbs.move_verb(&rec.route, &req.from, &req.to),
+            )
+            .map_err(|e| format!("verb '{}' lock unavailable: {e:?}", escape_field(&rec.route)))?;
             match moved {
                 None => continue,
                 Some(Ok(o)) => o,

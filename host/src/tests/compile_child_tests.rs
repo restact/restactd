@@ -62,8 +62,8 @@ use wasmtime::Engine;
 use crate::boot::{decide_compile_probe, Platform, ProbeCheck, ProbeDecision};
 use crate::compile_cache::{load_component_with, CompileCache, CompileCacheConfig};
 use crate::compile_child::{
-    classify, drive, uncounted_mapping, write_ok_header, ChildConfig, Class, CompileFailure, CompileMode, DriveOptions,
-    parse_vm_data_kib, FrameState, KillReason, ProbeError, ProbeReport, Refusal, PROBE_PROVEN_KIB,
+    classify, drive, parse_vm_data_kib, uncounted_mapping, write_ok_header, ChildConfig, Class, CompileFailure,
+    CompileMode, DriveOptions, FrameState, KillReason, ProbeError, ProbeReport, Refusal, PROBE_PROVEN_KIB,
 };
 use crate::store::MemStore;
 use crate::wasm_exec::{CompileLimits, WasmtimeExecutor};
@@ -336,7 +336,11 @@ fn framing_stub(declared: u64, payload: u64) -> Command {
 fn compile_child_driver_kills_and_reaps_a_child_at_its_deadline() {
     let start = Instant::now();
     let d = drive(sleeper(), b"input", opts(200));
-    assert!(start.elapsed() < Duration::from_secs(1), "killed at the deadline, not at the sleep's end: {:?}", start.elapsed());
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "killed at the deadline, not at the sleep's end: {:?}",
+        start.elapsed()
+    );
     assert_eq!(d.kill, Some(KillReason::Deadline));
     assert_eq!(d.class(), Class::Deadline);
     let pid = d.pid.expect("the stub was spawned");
@@ -354,7 +358,8 @@ fn compile_child_request_watchdog_is_the_backstop_plus_five_seconds() {
     let derived = ChildConfig::new(PathBuf::from("/nonexistent")).cpu_seconds(7);
     assert_eq!(derived.backstop(), Duration::from_secs(15), "twice the CPU limit plus a second");
     assert_eq!(u128::from(wall_ms(&derived)), (derived.backstop() + Duration::from_secs(5)).as_millis());
-    let overridden = ChildConfig::new(PathBuf::from("/nonexistent")).cpu_seconds(7).wall_backstop(Duration::from_millis(1500));
+    let overridden =
+        ChildConfig::new(PathBuf::from("/nonexistent")).cpu_seconds(7).wall_backstop(Duration::from_millis(1500));
     assert_eq!(u64::from(wall_ms(&overridden)), 6500, "the override moves the watchdog with it");
     let req = crate::compile_child::compile_request(&derived, &[0u8; 32], b"");
     assert_eq!(u32::from_le_bytes(req[15..19].try_into().unwrap()), 7, "the request carries the CPU limit");
@@ -430,7 +435,11 @@ fn compile_child_driver_reads_a_frame_that_fills_the_pipe_while_it_polls() {
     o.artifact_cap = 4 * MIB;
     let start = Instant::now();
     let d = drive(framing_stub(MIB, MIB), b"", o);
-    assert!(start.elapsed() < Duration::from_secs(5), "a 1 MiB frame must not stall the poll loop: {:?}", start.elapsed());
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "a 1 MiB frame must not stall the poll loop: {:?}",
+        start.elapsed()
+    );
     match &d.frame {
         FrameState::Ok(bytes) => assert_eq!(bytes.len() as u64, MIB),
         other => panic!("expected the whole frame, got {other:?}"),
@@ -570,10 +579,15 @@ fn compile_child_the_guard_signals_through_the_child_handle_never_a_raw_pid() {
     }
     assert!(!files.is_empty(), "host/src/compile_child.rs (or compile_child/) does not exist");
     let text: String = files.iter().map(|f| std::fs::read_to_string(f).unwrap()).collect::<Vec<_>>().join("\n");
-    for raw in ["kill_process", "kill_process_group", "libc::kill", "process::kill", "signal::kill", "Command::new(\"kill\")"] {
+    for raw in
+        ["kill_process", "kill_process_group", "libc::kill", "process::kill", "signal::kill", "Command::new(\"kill\")"]
+    {
         assert!(!text.contains(raw), "a raw-pid signal ({raw}) can hit a reused pid after the reap; use Child::kill");
     }
-    assert!(text.contains(".kill()") && text.contains(".wait()"), "the driver kills and reaps through the Child handle");
+    assert!(
+        text.contains(".kill()") && text.contains(".wait()"),
+        "the driver kills and reaps through the Child handle"
+    );
 }
 
 // --------------------------------------------------------- U5: real child, memory
@@ -646,7 +660,8 @@ fn compile_child_a_compile_past_the_cpu_limit_is_classed_cpu() {
     let cache = CompileCache::for_engine(cfg.clone(), &engine);
     // The derived 3 s wall stop can fire before a starved child has burned 1 CPU-second, so the
     // wall stop is set past the CPU limit and the class depends on the CPU limit alone.
-    let mode = child_mode(|c| c.cpu_seconds(1).deadline(Duration::from_secs(60)).wall_backstop(Duration::from_secs(60)));
+    let mode =
+        child_mode(|c| c.cpu_seconds(1).deadline(Duration::from_secs(60)).wall_backstop(Duration::from_secs(60)));
 
     // About 4 CPU-seconds uncapped: well past the 1 s limit, well under the 30 s default, so a dropped limit fails.
     let wasm = live_values(5_000, 20_000);
@@ -710,7 +725,11 @@ mod probe_real_child {
         assert_eq!(r.oom_score_adj, 1000, "{r:?}");
         assert_eq!(r.rlimit_core, 1, "{r:?}");
         assert!(r.baseline_kib > 0, "{r:?}");
-        assert_eq!(r.fingerprint, Some(Fingerprint::of(&parent_engine())), "the real binary's child engine matches the parent's");
+        assert_eq!(
+            r.fingerprint,
+            Some(Fingerprint::of(&parent_engine())),
+            "the real binary's child engine matches the parent's"
+        );
     }
 
     /// The probe proves each allocation by VmData growth, so an allocation the optimizer deleted
@@ -723,7 +742,10 @@ mod probe_real_child {
             ("main thread chunks", r.main_thread_growth_kib),
             ("second thread chunks", r.second_thread_growth_kib),
         ] {
-            assert!(grew >= PROBE_PROVEN_KIB, "{what} grew VmData by {grew} KiB, the proof is {PROBE_PROVEN_KIB}: {r:?}");
+            assert!(
+                grew >= PROBE_PROVEN_KIB,
+                "{what} grew VmData by {grew} KiB, the proof is {PROBE_PROVEN_KIB}: {r:?}"
+            );
         }
     }
 
@@ -832,7 +854,10 @@ mod probe_real_child {
     /// A healthy child reports neither.
     fn compile_child_probe_of_a_healthy_child_reports_no_platform_fault() {
         let r = probe(&child_exe(), ProbeMode::Loose).expect("the child answers");
-        assert!(!r.measurement_unavailable && !r.second_thread_spawn_failed && r.second_thread_spawn_errno == 0, "{r:?}");
+        assert!(
+            !r.measurement_unavailable && !r.second_thread_spawn_failed && r.second_thread_spawn_errno == 0,
+            "{r:?}"
+        );
     }
 
     /// A binary that cannot be re-executed as the child fails here, not at the first deploy.
@@ -894,7 +919,12 @@ fn other_fp() -> Fingerprint {
 
 const VAR: &str = "RESTACT_COMPILE_ALLOW_UNENFORCED";
 
-fn decide(loose: Result<ProbeReport, ProbeError>, tight: Result<ProbeReport, ProbeError>, allow: bool, p: Platform) -> ProbeDecision {
+fn decide(
+    loose: Result<ProbeReport, ProbeError>,
+    tight: Result<ProbeReport, ProbeError>,
+    allow: bool,
+    p: Platform,
+) -> ProbeDecision {
     decide_compile_probe(loose, tight, allow, p, &Fingerprint::of(&parent_engine()))
 }
 
@@ -947,17 +977,16 @@ fn compile_child_a_tight_success_without_vmdata_growth_is_a_broken_probe_the_ove
 }
 
 fn compile_child_a_loose_success_without_vmdata_growth_is_a_broken_probe_not_a_pass() {
-    let unproven: [fn(&mut ProbeReport); 3] = [
-        |r| r.reserve_growth_kib = 0,
-        |r| r.main_thread_growth_kib = 0,
-        |r| r.second_thread_growth_kib = 0,
-    ];
+    let unproven: [fn(&mut ProbeReport); 3] =
+        [|r| r.reserve_growth_kib = 0, |r| r.main_thread_growth_kib = 0, |r| r.second_thread_growth_kib = 0];
     for (i, set) in unproven.into_iter().enumerate() {
         let mut loose = pass_loose(&fp());
         set(&mut loose);
         for allow in [false, true] {
             match decide(Ok(loose.clone()), Ok(pass_tight()), allow, Platform::Linux) {
-                ProbeDecision::Refuse { check, .. } => assert_eq!(check, ProbeCheck::BrokenProbe, "case {i}, allow={allow}"),
+                ProbeDecision::Refuse { check, .. } => {
+                    assert_eq!(check, ProbeCheck::BrokenProbe, "case {i}, allow={allow}")
+                }
                 other => panic!("case {i}, allow={allow}: a claim of commit with no growth must refuse, got {other:?}"),
             }
         }
@@ -1008,7 +1037,10 @@ fn compile_child_the_proof_threshold_is_exact() {
         ProbeDecision::Refuse { check, .. } => assert_eq!(check, ProbeCheck::BrokenProbe),
         other => panic!("one KiB under the proof must refuse, got {other:?}"),
     }
-    assert!(matches!(decide(Ok(pass_loose(&fp())), Ok(pass_tight()), false, Platform::Linux), ProbeDecision::Boot { .. }));
+    assert!(matches!(
+        decide(Ok(pass_loose(&fp())), Ok(pass_tight()), false, Platform::Linux),
+        ProbeDecision::Boot { .. }
+    ));
 }
 
 /// A child that could not read its own VmData measured nothing, so it proved nothing. The refusal says so,
@@ -1036,7 +1068,9 @@ fn compile_child_a_probe_that_could_not_measure_is_a_broken_probe_that_says_so()
                         assert!(text.contains(VAR) && text.contains("does not cover"), "{text}");
                     }
                 }
-                other => panic!("loose_side={loose_side}, allow={allow}: an unmeasured probe must refuse, got {other:?}"),
+                other => {
+                    panic!("loose_side={loose_side}, allow={allow}: an unmeasured probe must refuse, got {other:?}")
+                }
             }
         }
     }
@@ -1091,8 +1125,16 @@ fn compile_child_boot_refuses_when_the_ceiling_is_not_enforced_unless_overridden
     match decide(Ok(pass_loose(&fp())), Ok(tight_allocated()), true, Platform::Linux) {
         ProbeDecision::BootUnenforced { check, warning, boot_line } => {
             assert_eq!(check, ProbeCheck::NotEnforced);
-            assert!(warning.contains("NOT ENFORCED") && warning.contains("not enforced") && warning.contains(VAR), "{warning}");
-            assert!(boot_line.contains("NOT ENFORCED") && boot_line.contains("not enforced") && boot_line.contains("override"), "{boot_line}");
+            assert!(
+                warning.contains("NOT ENFORCED") && warning.contains("not enforced") && warning.contains(VAR),
+                "{warning}"
+            );
+            assert!(
+                boot_line.contains("NOT ENFORCED")
+                    && boot_line.contains("not enforced")
+                    && boot_line.contains("override"),
+                "{boot_line}"
+            );
         }
         other => panic!("expected boot-with-warning, got {other:?}"),
     }
@@ -1212,8 +1254,15 @@ fn compile_child_a_child_compile_opens_with_the_same_imports_and_writes_an_entry
     assert_eq!(std::fs::metadata(&entries[0]).unwrap().permissions().mode() & 0o777, 0o600);
     // Re-tagged under the long-lived key, so it opens under it.
     let digest: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&wasm).into();
-    restact_cwasm::open(&engine, cfg.key(), &Fingerprint::of(&engine), &digest, &std::fs::read(&entries[0]).unwrap(), |_, _| Ok::<_, String>(()))
-        .expect("the entry the child's artifact became opens under the cache key");
+    restact_cwasm::open(
+        &engine,
+        cfg.key(),
+        &Fingerprint::of(&engine),
+        &digest,
+        &std::fs::read(&entries[0]).unwrap(),
+        |_, _| Ok::<_, String>(()),
+    )
+    .expect("the entry the child's artifact became opens under the cache key");
 
     // The next boot: a fresh cache over the same root takes the entry and compiles nothing.
     let next = CompileCache::for_engine(cfg.clone(), &engine);
@@ -1296,8 +1345,15 @@ fn compile_child_the_count_and_construct_refusals_come_from_the_child_with_the_s
     .expect("wat");
     let f = failure(load_component_with(&child_mode(|c| c.count_limit(Some(3))), None, &engine, &four));
     assert_eq!((f.class, f.reason), (Class::Refused, Some(Refusal::Count)), "{f:?}");
-    assert!(f.detail.contains("compiles 4 ") && f.detail.contains("limit is 3") && f.detail.contains("RESTACT_MAX_COMPONENT_FUNCTIONS"), "{}", f.detail);
-    load_component_with(&child_mode(|c| c.count_limit(Some(4))), None, &engine, &four).unwrap_or_else(|f| panic!("{f:?}"));
+    assert!(
+        f.detail.contains("compiles 4 ")
+            && f.detail.contains("limit is 3")
+            && f.detail.contains("RESTACT_MAX_COMPONENT_FUNCTIONS"),
+        "{}",
+        f.detail
+    );
+    load_component_with(&child_mode(|c| c.count_limit(Some(4))), None, &engine, &four)
+        .unwrap_or_else(|f| panic!("{f:?}"));
 
     let imported = wat::parse_str("(component (import \"c\" (component)))").expect("wat");
     let f = failure(load_component_with(&child_mode(|c| c.count_limit(Some(50_000))), None, &engine, &imported));
@@ -1328,8 +1384,12 @@ fn compile_child_the_mapping_tripwire_flags_shared_writable_and_memfd_mappings_o
     assert!(uncounted_mapping(&shared).is_some_and(|l| l.contains("rw-s")), "a shared writable mapping is flagged");
 
     let memfd = format!("{clean}7f1e5c000000-7f1e5c100000 r--s 00000000 00:01 125 /memfd:wasmtime-image (deleted)\n");
-    assert!(uncounted_mapping(&memfd).is_some_and(|l| l.contains("/memfd:")), "a memfd mapping is flagged even read-only");
-    let memfd_private = format!("{clean}7f1e5c000000-7f1e5c100000 rw-p 00000000 00:01 126 /memfd:wasmtime-image (deleted)\n");
+    assert!(
+        uncounted_mapping(&memfd).is_some_and(|l| l.contains("/memfd:")),
+        "a memfd mapping is flagged even read-only"
+    );
+    let memfd_private =
+        format!("{clean}7f1e5c000000-7f1e5c100000 rw-p 00000000 00:01 126 /memfd:wasmtime-image (deleted)\n");
     assert!(uncounted_mapping(&memfd_private).is_some());
 }
 

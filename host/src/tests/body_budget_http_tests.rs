@@ -79,7 +79,10 @@ fn assert_unavailable(r: &Resp, what: &str) {
     assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{what}: {}", r.body);
     assert!(r.body.contains("\"restact_code\":\"unavailable\""), "{what}: {}", r.body);
     assert_eq!(
-        r.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(|s| s.starts_with("application/problem+json")),
+        r.headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.starts_with("application/problem+json")),
         Some(true),
         "{what}: content type"
     );
@@ -114,7 +117,8 @@ async fn a_refused_write_changes_nothing() {
     let b = budget(&st);
     let held = b.charge();
     assert!(held.try_add(60 * KIB));
-    let r = collect(call(&st, req("PUT", "/v1/bb-obj", Some("application/json"), streamed(32 * KIB, b'a'))).await).await;
+    let r =
+        collect(call(&st, req("PUT", "/v1/bb-obj", Some("application/json"), streamed(32 * KIB, b'a'))).await).await;
     assert_unavailable(&r, "a PUT refused part-way");
     let g = collect(call(&st, req("GET", "/v1/bb-obj", None, Body::empty())).await).await;
     assert_eq!(g.status, StatusCode::NOT_FOUND, "the refused PUT must not have created the object: {}", g.body);
@@ -170,7 +174,10 @@ async fn bodiless_requests_are_served_at_a_full_budget() {
     let sse = get("/v1/bb-obj", Some("text/event-stream")).await;
     assert_eq!(sse.status(), StatusCode::OK, "bodiless SSE subscribe");
     assert!(
-        sse.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|c| c.contains("text/event-stream")),
+        sse.headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|c| c.contains("text/event-stream")),
         "the subscribe is a stream"
     );
     assert_eq!(b.used(), CAP, "bodiless requests charge nothing and release nothing");
@@ -195,10 +202,12 @@ async fn the_charge_is_returned_when_the_response_head_is_ready() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_async_operations_input_stays_charged_until_the_operation_ends() {
-    let Some(wasm) = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(DEMO)).ok().or_else(|| {
-        crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, DEMO);
-        None
-    }) else {
+    let Some(wasm) =
+        std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(DEMO)).ok().or_else(|| {
+            crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, DEMO);
+            None
+        })
+    else {
         return;
     };
     // Large enough to deploy the demo module, small enough that two 5 MiB inputs cannot coexist.
@@ -206,7 +215,19 @@ async fn an_async_operations_input_stays_charged_until_the_operation_ends() {
     let input = 5 * 1024 * KIB;
     let st = state(Some(cap));
     let b = budget(&st);
-    let dep = collect(call(&st, req("POST", "/v1/modules?verb=bb:spin&kind=action&fuel=100000000000000&wall_ms=1500", Some("application/wasm"), Body::from(wasm))).await).await;
+    let dep = collect(
+        call(
+            &st,
+            req(
+                "POST",
+                "/v1/modules?verb=bb:spin&kind=action&fuel=100000000000000&wall_ms=1500",
+                Some("application/wasm"),
+                Body::from(wasm),
+            ),
+        )
+        .await,
+    )
+    .await;
     assert_eq!(dep.status, StatusCode::CREATED, "deploy: {}", dep.body);
     assert_eq!(settled_used(&b, 0).await, 0, "the deploy returned its charge");
 
@@ -257,7 +278,14 @@ async fn a_body_read_error_that_is_not_the_budgets_keeps_its_4xx() {
     let b = budget(&st);
     let frames: Vec<Result<Bytes, std::io::Error>> =
         vec![Ok(Bytes::from_static(b"{\"a\":")), Err(std::io::Error::other("client went away"))];
-    let r = collect(call(&st, req("PUT", "/v1/bb-err", Some("application/json"), Body::from_stream(futures_util::stream::iter(frames)))).await).await;
+    let r = collect(
+        call(
+            &st,
+            req("PUT", "/v1/bb-err", Some("application/json"), Body::from_stream(futures_util::stream::iter(frames))),
+        )
+        .await,
+    )
+    .await;
     assert!(r.status.is_client_error(), "{} {}", r.status, r.body);
     assert_ne!(r.status, StatusCode::SERVICE_UNAVAILABLE, "an error the budget did not raise is not rewritten");
     assert!(!r.body.contains("unavailable"), "{}", r.body);

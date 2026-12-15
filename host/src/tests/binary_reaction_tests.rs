@@ -26,8 +26,8 @@ use tower::ServiceExt;
 
 use crate::app_state::AppState;
 use crate::auth::Principal;
-use crate::tests::grants_tests::{backends, token, uniq, SECRET};
 use crate::store::Store;
+use crate::tests::grants_tests::{backends, token, uniq, SECRET};
 use crate::wasm_exec::{VerbKind, WasmtimeExecutor};
 
 const PROBE_REL: &str = "../examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm";
@@ -132,12 +132,23 @@ impl Fx {
     /// The stored length of a binary object, or `None` when it does not exist.
     fn get_bytes_len(&self, path: &str) -> Option<usize> {
         let attrs = self.st.store.get_attrs(path).expect("get_attrs");
-        if attrs.is_empty() { return None; }
-        attrs.get("$blob-size").and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))).map(|n| n as usize)
+        if attrs.is_empty() {
+            return None;
+        }
+        attrs
+            .get("$blob-size")
+            .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+            .map(|n| n as usize)
     }
 
     /// [`Fx::new`] with a hook to configure the executor before it is shared.
-    async fn new_with(store: Arc<dyn Store>, probe: &[u8], runner: &str, atomic: bool, cfg: impl FnOnce(&mut WasmtimeExecutor)) -> Fx {
+    async fn new_with(
+        store: Arc<dyn Store>,
+        probe: &[u8],
+        runner: &str,
+        atomic: bool,
+        cfg: impl FnOnce(&mut WasmtimeExecutor),
+    ) -> Fx {
         let mut exec = WasmtimeExecutor::new(store.clone()).expect("executor");
         exec.set_atomic_invocation(atomic);
         cfg(&mut exec);
@@ -151,8 +162,15 @@ impl Fx {
         let fx = Fx { st, exec, root: format!("br{tag}"), alice: token("alice"), bob: token("bob") };
         for (verb, kind) in [("run", "action"), ("frun", "function")] {
             let q = format!("verb={}/{{id}}:{verb}&kind={kind}&exec=public&wall_ms=30000&object=allow", fx.root);
-            let r = fx.call("POST", &format!("modules?{q}"), Some(&fx.alice), Some("application/wasm"), probe.to_vec(), &[]).await;
-            assert_eq!(r.status, StatusCode::CREATED, "deploy obj-probe as {verb}: rebuild it with scripts/build-examples.sh ({})", r.body);
+            let r = fx
+                .call("POST", &format!("modules?{q}"), Some(&fx.alice), Some("application/wasm"), probe.to_vec(), &[])
+                .await;
+            assert_eq!(
+                r.status,
+                StatusCode::CREATED,
+                "deploy obj-probe as {verb}: rebuild it with scripts/build-examples.sh ({})",
+                r.body
+            );
         }
         fx.hooks().await;
         fx
@@ -168,7 +186,15 @@ impl Fx {
         format!("{}log/runs", self.root)
     }
 
-    async fn call(&self, method: &str, path: &str, who: Option<&str>, ctype: Option<&str>, body: Vec<u8>, extra: &[(&str, &str)]) -> Resp {
+    async fn call(
+        &self,
+        method: &str,
+        path: &str,
+        who: Option<&str>,
+        ctype: Option<&str>,
+        body: Vec<u8>,
+        extra: &[(&str, &str)],
+    ) -> Resp {
         let mut b = Request::builder().method(method).uri(format!("/v1/{path}"));
         if let Some(t) = who {
             b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
@@ -179,7 +205,10 @@ impl Fx {
         for (k, v) in extra {
             b = b.header(*k, *v);
         }
-        let resp = crate::grants::test_router(&self.st).oneshot(b.body(Body::from(body)).expect("request")).await.expect("response");
+        let resp = crate::grants::test_router(&self.st)
+            .oneshot(b.body(Body::from(body)).expect("request"))
+            .await
+            .expect("response");
         let status = resp.status();
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
         Resp { status, body: String::from_utf8_lossy(&bytes).to_string() }
@@ -195,12 +224,22 @@ impl Fx {
 
     async fn must_put_json(&self, who: &str, path: &str, body: &str) {
         let r = self.put_json(who, path, body).await;
-        assert!(matches!(r.status, StatusCode::CREATED | StatusCode::NO_CONTENT), "setup PUT {path}: {} {}", r.status, r.body);
+        assert!(
+            matches!(r.status, StatusCode::CREATED | StatusCode::NO_CONTENT),
+            "setup PUT {path}: {} {}",
+            r.status,
+            r.body
+        );
     }
 
     async fn must_put_bin(&self, who: &str, path: &str, bytes: &[u8]) {
         let r = self.put_bin(who, path, "image/png", bytes).await;
-        assert!(matches!(r.status, StatusCode::CREATED | StatusCode::NO_CONTENT), "setup binary PUT {path}: {} {}", r.status, r.body);
+        assert!(
+            matches!(r.status, StatusCode::CREATED | StatusCode::NO_CONTENT),
+            "setup binary PUT {path}: {} {}",
+            r.status,
+            r.body
+        );
     }
 
     /// An object alice owns, JSON members and this policy.
@@ -213,13 +252,23 @@ impl Fx {
     /// log object.
     async fn hooks(&self) {
         let log = self.log();
-        self.must_put_json(&self.alice, &log, r#"{"x":"1","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}"#).await;
+        self.must_put_json(
+            &self.alice,
+            &log,
+            r#"{"x":"1","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}"#,
+        )
+        .await;
         for (hook, prefix) in [("onCreate", "c_"), ("onChange", "h_"), ("onDelete", "d_")] {
             let src = format!(
                 r#"function invoke(i){{ var e={{}}; try{{e=JSON.parse(i);}}catch(x){{}} var k="{prefix}"+String(e.object||"direct").replace(/[^A-Za-z0-9]/g,"_"); var n=Number(obj.getAt("{log}",k)||"0")+1; obj.setAt("{log}",k,String(n)); return "ran"; }}"#
             );
-            let q = format!("verb={}/{{id}}:{hook}&kind=action&exec=public&object=allow&lang=text/javascript&wall_ms=30000", self.root);
-            let r = self.call("POST", &format!("modules?{q}"), Some(&self.bob), Some("text/javascript"), src.into_bytes(), &[]).await;
+            let q = format!(
+                "verb={}/{{id}}:{hook}&kind=action&exec=public&object=allow&lang=text/javascript&wall_ms=30000",
+                self.root
+            );
+            let r = self
+                .call("POST", &format!("modules?{q}"), Some(&self.bob), Some("text/javascript"), src.into_bytes(), &[])
+                .await;
             assert_eq!(r.status, StatusCode::CREATED, "deploy {hook}: {}", r.body);
         }
     }
@@ -252,9 +301,20 @@ impl Fx {
         }
     }
 
-    fn try_run(&self, who: &str, verb: &str, path: &str, ops: &str) -> Result<Vec<String>, crate::wasm_exec::InvokeError> {
+    fn try_run(
+        &self,
+        who: &str,
+        verb: &str,
+        path: &str,
+        ops: &str,
+    ) -> Result<Vec<String>, crate::wasm_exec::InvokeError> {
         let kind = if verb == "frun" { VerbKind::Function } else { VerbKind::Action };
-        let out = self.exec.invoke(&format!("{path}:{verb}"), Some(kind), &principal(who), format!("multi\n{ops}").into_bytes())?;
+        let out = self.exec.invoke(
+            &format!("{path}:{verb}"),
+            Some(kind),
+            &principal(who),
+            format!("multi\n{ops}").into_bytes(),
+        )?;
         Ok(String::from_utf8_lossy(&out).lines().map(String::from).collect())
     }
 
@@ -358,7 +418,11 @@ async fn br3_binary_put_respects_the_registrant_read_gate() {
         let (d_open, d_closed) = (fx.since(&open, &mo).await, fx.since(&closed, &mc).await);
         assert_eq!(d_open.hooks(), (0, 1, 0), "[{n}] control: the open object's binary write fires bob's hook");
         assert_eq!(d_closed.hooks(), (0, 0, 0), "[{n}] bob cannot read the closed object: no hook run");
-        assert_eq!(d_closed.names(), ["onChange"], "[{n}] the event is published regardless: delivery is read-gated per subscriber");
+        assert_eq!(
+            d_closed.names(),
+            ["onChange"],
+            "[{n}] the event is published regardless: delivery is read-gated per subscriber"
+        );
     }
 }
 
@@ -372,7 +436,14 @@ async fn br4_embedding_api_blob_put_publishes_and_fires() {
         let m = fx.mark(&o).await;
         let created = fx
             .exec
-            .object_put_blob_origin(&o, &principal("alice"), "image/png", PNG.to_vec(), None, crate::ancestry_guard::CreateOrigin::REQUEST)
+            .object_put_blob_origin(
+                &o,
+                &principal("alice"),
+                "image/png",
+                PNG.to_vec(),
+                None,
+                crate::ancestry_guard::CreateOrigin::REQUEST,
+            )
             .expect("create");
         assert!(created, "[{n}] the first write created the object");
         let d = fx.since(&o, &m).await;
@@ -381,7 +452,14 @@ async fn br4_embedding_api_blob_put_publishes_and_fires() {
         let m = fx.mark(&o).await;
         let created = fx
             .exec
-            .object_put_blob_origin(&o, &principal("alice"), "image/png", PNG2.to_vec(), None, crate::ancestry_guard::CreateOrigin::REQUEST)
+            .object_put_blob_origin(
+                &o,
+                &principal("alice"),
+                "image/png",
+                PNG2.to_vec(),
+                None,
+                crate::ancestry_guard::CreateOrigin::REQUEST,
+            )
             .expect("overwrite");
         assert!(!created, "[{n}] the second write did not create");
         let d = fx.since(&o, &m).await;
@@ -449,7 +527,11 @@ async fn br7_refused_data_plane_binary_writes_fire_nothing() {
         // empty delta below cannot mean the harness never saw an event.
         let m = fx.mark(&o).await;
         fx.must_put_bin(&fx.alice, &o, PNG).await;
-        assert_eq!(fx.since(&o, &m).await.names(), ["onChange"], "[{n}] control: the owner's binary write is published");
+        assert_eq!(
+            fx.since(&o, &m).await.names(),
+            ["onChange"],
+            "[{n}] control: the owner's binary write is published"
+        );
 
         let before = fx.st.store.get_attrs(&o).unwrap();
         let m = fx.mark(&o).await;
@@ -460,7 +542,18 @@ async fn br7_refused_data_plane_binary_writes_fire_nothing() {
             ("no Content-Type", fx.call("PUT", &o, Some(&fx.alice), None, PNG.to_vec(), &[]).await),
             ("over the cap", fx.put_bin(&fx.alice, &o, "image/png", &big).await),
             ("not permitted to write", fx.put_bin(&fx.bob, &o, "image/png", PNG2).await),
-            ("a failed If-Match", fx.call("PUT", &o, Some(&fx.alice), Some("image/png"), PNG2.to_vec(), &[("if-match", "\"not-the-tag\"")]).await),
+            (
+                "a failed If-Match",
+                fx.call(
+                    "PUT",
+                    &o,
+                    Some(&fx.alice),
+                    Some("image/png"),
+                    PNG2.to_vec(),
+                    &[("if-match", "\"not-the-tag\"")],
+                )
+                .await,
+            ),
             ("a null $blob member", fx.put_json(&fx.alice, &o, r#"{"$blob":null}"#).await),
             ("a null $blob-type member", fx.put_json(&fx.alice, &o, r#"{"$blob-type":null}"#).await),
         ];
@@ -591,7 +684,8 @@ async fn br11_atomic_frame_reacts_once_per_changed_object_and_a_trap_for_none() 
         fx.seed(&home, OPEN).await;
         fx.seed(&other, OPEN).await;
         let (mh, mo) = (fx.mark(&home).await, fx.mark(&other).await);
-        let ops = format!("setbytes image/png b1\nsetbytesat {other} image/png b2\nsetat {other} k v\nsetbytes image/png b3");
+        let ops =
+            format!("setbytes image/png b1\nsetbytesat {other} image/png b2\nsetat {other} k v\nsetbytes image/png b3");
         assert_eq!(fx.run("bob", "run", &home, &ops), ["ok", "ok", "ok", "ok"], "[{n}]");
         let (dh, d_o) = (fx.since(&home, &mh).await, fx.since(&other, &mo).await);
         assert_eq!(dh.names(), ["onChange"], "[{n}] the bound object reacts once");
@@ -603,11 +697,21 @@ async fn br11_atomic_frame_reacts_once_per_changed_object_and_a_trap_for_none() 
         let before = (fx.st.store.get_attrs(&home).unwrap(), fx.st.store.get_attrs(&other).unwrap());
         let ops = format!("setbytes image/png t1\nsetbytesat {other} image/png t2\ntrap");
         assert!(fx.try_run("bob", "run", &home, &ops).is_err(), "[{n}] the frame traps");
-        assert!(fx.since(&home, &mh).await.events.is_empty(), "[{n}] a trapped frame publishes nothing for the bound object");
-        assert!(fx.since(&other, &mo).await.events.is_empty(), "[{n}] a trapped frame publishes nothing for the foreign object");
+        assert!(
+            fx.since(&home, &mh).await.events.is_empty(),
+            "[{n}] a trapped frame publishes nothing for the bound object"
+        );
+        assert!(
+            fx.since(&other, &mo).await.events.is_empty(),
+            "[{n}] a trapped frame publishes nothing for the foreign object"
+        );
         assert_eq!(fx.since(&home, &mh).await.hooks(), (0, 0, 0), "[{n}]");
         assert_eq!(fx.since(&other, &mo).await.hooks(), (0, 0, 0), "[{n}]");
-        assert_eq!((fx.st.store.get_attrs(&home).unwrap(), fx.st.store.get_attrs(&other).unwrap()), before, "[{n}] nothing was stored");
+        assert_eq!(
+            (fx.st.store.get_attrs(&home).unwrap(), fx.st.store.get_attrs(&other).unwrap()),
+            before,
+            "[{n}] nothing was stored"
+        );
     }
 }
 
@@ -658,7 +762,10 @@ async fn br13_refused_verb_binary_writes_fire_nothing() {
             let out = fx.run("bob", "frun", &home, &ops);
             assert!(out.iter().all(|l| l.starts_with("ERR:")), "[{n}] a function's writes are refused: {out:?}");
             let out = fx.run("bob", "run", &home, &ops.lines().skip(2).collect::<Vec<_>>().join("\n"));
-            assert!(out.iter().all(|l| l.starts_with("ERR:")), "[{n}] a JSON type and an oversize value are refused: {out:?}");
+            assert!(
+                out.iter().all(|l| l.starts_with("ERR:")),
+                "[{n}] a JSON type and an oversize value are refused: {out:?}"
+            );
             for (path, m) in [(&home, &mh), (&other, &mo)] {
                 let d = fx.since(path, m).await;
                 assert!(d.events.is_empty(), "[{n}] {path}: refused verb writes publish nothing: {:?}", d.names());
@@ -680,7 +787,8 @@ impl Fx {
         let pattern = format!("{}d", self.root);
         let q = format!("verb={pattern}/{{id}}:onChange&kind=action&exec=public&object=allow&wall_ms=30000");
         let t = if who == "alice" { &self.alice } else { &self.bob };
-        let r = self.call("POST", &format!("modules?{q}"), Some(t), Some("application/wasm"), probe.to_vec(), &[]).await;
+        let r =
+            self.call("POST", &format!("modules?{q}"), Some(t), Some("application/wasm"), probe.to_vec(), &[]).await;
         assert_eq!(r.status, StatusCode::CREATED, "deploy the probe hook: {}", r.body);
         pattern
     }
@@ -703,7 +811,8 @@ async fn br14_a_hook_that_writes_bytes_is_bounded_by_the_hook_depth() {
         let (mb, mj) = (fx.events(&bin).len(), fx.events(&json).len());
         let r = fx.put_bin(&fx.alice, &bin, "image/png", PNG).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.body);
-        fx.must_put_json(&fx.alice, &json, &format!(r#"{{"hook-ops":"set k again","k":"first","$policy":{OPEN}}}"#)).await;
+        fx.must_put_json(&fx.alice, &json, &format!(r#"{{"hook-ops":"set k again","k":"first","$policy":{OPEN}}}"#))
+            .await;
         let eb: Vec<String> = fx.events(&bin).split_off(mb).into_iter().map(|e| e.0).collect();
         let ej: Vec<String> = fx.events(&json).split_off(mj).into_iter().map(|e| e.0).collect();
         assert_eq!(eb, ["onChange"; 5], "[{n}] one PUT, four hook runs, five events");
@@ -729,7 +838,11 @@ async fn br15_the_bytes_are_held_before_the_reaction() {
         let r = fx.put_bin(&fx.alice, &o, "image/png", &[7u8; 60]).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.body);
         let q2 = format!("{pattern}/q2");
-        assert_eq!(fx.get_bytes_len(&q2), Some(60), "[{n}] control: under a cap that fits both, the hook's write lands");
+        assert_eq!(
+            fx.get_bytes_len(&q2),
+            Some(60),
+            "[{n}] control: under a cap that fits both, the hook's write lands"
+        );
         assert_eq!(b.store.owner_stored_bytes(&who).expect("held"), 120, "[{n}] control: both writes are held");
     }
     for b in crate::tests::storage_quota_tests::backends(100) {
@@ -747,13 +860,19 @@ async fn br15_the_bytes_are_held_before_the_reaction() {
         let names: Vec<String> = fx.events(&o).split_off(m).into_iter().map(|e| e.0).collect();
         assert_eq!(names, ["onChange"], "[{n}] the PUT publishes its event");
         let q2 = format!("{pattern}/q2");
-        assert!(b.store.get_attrs(&q2).expect("get_attrs").is_empty(), "[{n}] the hook's 60 bytes do not fit beside the PUT's 60, so its write is refused");
+        assert!(
+            b.store.get_attrs(&q2).expect("get_attrs").is_empty(),
+            "[{n}] the hook's 60 bytes do not fit beside the PUT's 60, so its write is refused"
+        );
         assert_eq!(b.store.owner_stored_bytes(&who).expect("held"), 60, "[{n}] the PUT's 60 bytes are held, once");
         // The hook's own operation, made directly as the owner, is refused for the storage quota, so
         // that is why the hook's was; the detail tells the storage cap from the call and object caps.
         let op = format!("setbytesat {q2} text/plain {sixty}");
         let out = fx.run(&who, "run", &fx.p("direct"), &op);
-        assert!(out[0].starts_with("ERR:quota") && out[0].contains("storage quota"), "[{n}] the refusal is the storage quota: {out:?}");
+        assert!(
+            out[0].starts_with("ERR:quota") && out[0].contains("storage quota"),
+            "[{n}] the refusal is the storage quota: {out:?}"
+        );
     }
 }
 
@@ -784,9 +903,18 @@ async fn br16_quota_and_governed_creation_refusals_fire_nothing() {
         let free = fx.p("free");
         let m = fx.mark(&free).await;
         let r = fx.put_bin(&fx.bob, &free, "image/png", PNG).await;
-        assert_eq!(r.status, StatusCode::FORBIDDEN, "[{n}] a binary write cannot create under governed creation: {}", r.body);
+        assert_eq!(
+            r.status,
+            StatusCode::FORBIDDEN,
+            "[{n}] a binary write cannot create under governed creation: {}",
+            r.body
+        );
         let d = fx.since(&free, &m).await;
-        assert!(d.events.is_empty() && d.hooks() == (0, 0, 0), "[{n}] a governed-creation refusal fires nothing: {:?}", d.names());
+        assert!(
+            d.events.is_empty() && d.hooks() == (0, 0, 0),
+            "[{n}] a governed-creation refusal fires nothing: {:?}",
+            d.names()
+        );
     }
 }
 

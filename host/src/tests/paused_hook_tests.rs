@@ -26,8 +26,8 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 use crate::app_state::AppState;
-use crate::tests::grants_tests::{backends, state_on, token, uniq};
 use crate::store::{DeploymentRecord, Store};
+use crate::tests::grants_tests::{backends, state_on, token, uniq};
 
 const RUNNER_REL: &str = "../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm";
 
@@ -146,9 +146,7 @@ impl Fx {
 
     /// Alice creates the object at `path`.
     async fn create(&self, path: &str) -> StatusCode {
-        raw(&self.st, "PUT", &format!("/v1/{path}"), &self.alice, Some("application/json"), r#"{"k":"v"}"#)
-            .await
-            .status
+        raw(&self.st, "PUT", &format!("/v1/{path}"), &self.alice, Some("application/json"), r#"{"k":"v"}"#).await.status
     }
 
     /// The marker object's text as bob (empty when nothing has fired yet).
@@ -234,7 +232,11 @@ async fn paused_hook_does_not_fall_through_to_an_ancestor_hook() {
         fx.seed_paused(&near);
         let p2 = format!("{}/b/2", fx.root("pa"));
         fx.assert_paused(&near, "near", &p2).await;
-        assert!(!fx.fired("far", &p2).await, "a paused hook must not fall through to the ancestor hook: {}", fx.hits().await);
+        assert!(
+            !fx.fired("far", &p2).await,
+            "a paused hook must not fall through to the ancestor hook: {}",
+            fx.hits().await
+        );
     });
 }
 
@@ -243,15 +245,26 @@ async fn paused_hook_direct_invocation_runs_as_caller() {
     each_backend!(fx, {
         let route = format!("{}/{{id}}:onCreate", fx.root("pw"));
         fx.deploy_ok(&route, &marker(&fx.tag, "h", 1)).await;
-        let pol = raw(&fx.st, "PUT", &format!("/v1/{}/policy", enc(&route)), &fx.bob, Some("application/json"),
-            r#"{"execute":["owner","sub:carol"]}"#).await;
+        let pol = raw(
+            &fx.st,
+            "PUT",
+            &format!("/v1/{}/policy", enc(&route)),
+            &fx.bob,
+            Some("application/json"),
+            r#"{"execute":["owner","sub:carol"]}"#,
+        )
+        .await;
         assert_eq!(pol.status, StatusCode::NO_CONTENT, "{}", pol.text);
         fx.seed_paused(&route);
         let p1 = format!("{}/1", fx.root("pw"));
         fx.assert_paused(&route, "h", &p1).await;
         let r = raw(&fx.st, "POST", &format!("/v1/{}/9:onCreate", fx.root("pw")), &token("carol"), None, "").await;
         assert_eq!(r.status, StatusCode::OK, "a direct invocation still works: {}", r.text);
-        assert!(r.text.contains(&fx.pw("bob", "carol")), "and runs as the caller (as bob's hook names carol): {}", r.text);
+        assert!(
+            r.text.contains(&fx.pw("bob", "carol")),
+            "and runs as the caller (as bob's hook names carol): {}",
+            r.text
+        );
     });
 }
 
@@ -263,13 +276,24 @@ async fn paused_hook_scheduled_invocation_unaffected() {
         fx.seed_paused(&route);
         fx.assert_paused(&route, "h", &format!("{}/1", fx.root("pw"))).await;
         let target = format!("{}/5:onCreate", fx.root("pw"));
-        let r = raw(&fx.st, "POST", "/v1/schedules", &fx.bob, Some("application/json"),
-            &json!({"target": target, "intervalSeconds": 10}).to_string()).await;
+        let r = raw(
+            &fx.st,
+            "POST",
+            "/v1/schedules",
+            &fx.bob,
+            Some("application/json"),
+            &json!({"target": target, "intervalSeconds": 10}).to_string(),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::CREATED, "register the schedule: {}", r.text);
         let t0 = crate::store::now_unix();
         assert_eq!(crate::registrations::fire_due_schedules(&fx.st, t0 + 10).await, 1);
         fx.st.regs.firings_idle().await;
-        assert!(fx.fired("h", &target).await, "the schedule ran the paused hook as its registrant: {}", fx.hits().await);
+        assert!(
+            fx.fired("h", &target).await,
+            "the schedule ran the paused hook as its registrant: {}",
+            fx.hits().await
+        );
         assert!(fx.hits().await.contains(&fx.pw("bob", "bob")), "as bob: {}", fx.hits().await);
     });
 }
@@ -287,7 +311,11 @@ async fn paused_hook_composed_invocation_unaffected() {
         fx.assert_paused(&route, "h", &format!("{}/1", fx.root("pw"))).await;
         let r = raw(&fx.st, "POST", &format!("/v1/cp{}:wrap", fx.tag), &fx.bob, None, "").await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-        assert!(r.text.contains(&format!("ran:{}", fx.pw("bob", "bob"))), "composition gets the paused hook's result: {}", r.text);
+        assert!(
+            r.text.contains(&format!("ran:{}", fx.pw("bob", "bob"))),
+            "composition gets the paused hook's result: {}",
+            r.text
+        );
     });
 }
 
@@ -337,8 +365,17 @@ async fn resume_by(act: &str) {
                     .as_array()
                     .and_then(|a| a.iter().find(|e| e["sourceSha256"] == json!(v1_sha)).cloned())
                     .unwrap_or_else(|| panic!("v1 in the history ring: {}", h.text));
-                let body = json!({"sha256": entry["sha256"], "sourceSha256": v1_sha, "sourceMediaType": "text/javascript"});
-                let r = raw(&fx.st, "POST", &format!("/v1/{}/rollback", enc(&route)), &fx.bob, Some("application/json"), &body.to_string()).await;
+                let body =
+                    json!({"sha256": entry["sha256"], "sourceSha256": v1_sha, "sourceMediaType": "text/javascript"});
+                let r = raw(
+                    &fx.st,
+                    "POST",
+                    &format!("/v1/{}/rollback", enc(&route)),
+                    &fx.bob,
+                    Some("application/json"),
+                    &body.to_string(),
+                )
+                .await;
                 assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text);
             }
             _ => {
@@ -377,13 +414,25 @@ async fn carried_by(act: &str) {
         fx.assert_paused(&route, "h", &format!("{}/1", fx.root("pw"))).await;
         let url = |what: &str| format!("/v1/{}/{what}", enc(&route));
         let r = match act {
-            "policy" => raw(&fx.st, "PUT", &url("policy"), &fx.bob, Some("application/json"), r#"{"execute":"public"}"#).await,
+            "policy" => {
+                raw(&fx.st, "PUT", &url("policy"), &fx.bob, Some("application/json"), r#"{"execute":"public"}"#).await
+            }
             "resave" => {
                 let g = raw(&fx.st, "GET", &url("policy"), &fx.bob, None, "").await;
                 assert_eq!(g.status, StatusCode::OK, "{}", g.text);
                 raw(&fx.st, "PUT", &url("policy"), &fx.bob, Some("application/json"), &g.text).await
             }
-            _ => raw(&fx.st, "PUT", &url("props"), &fx.bob, Some("application/json"), r#"{"dataProperties":[{"name":"count","scope":"shared"}]}"#).await,
+            _ => {
+                raw(
+                    &fx.st,
+                    "PUT",
+                    &url("props"),
+                    &fx.bob,
+                    Some("application/json"),
+                    r#"{"dataProperties":[{"name":"count","scope":"shared"}]}"#,
+                )
+                .await
+            }
         };
         assert_eq!(r.status, StatusCode::NO_CONTENT, "the {act} write: {}", r.text);
         let meta = fx.meta(&route).await;
@@ -422,7 +471,15 @@ async fn paused_inherited_by_an_instance_path_policy_shadow() {
         fx.deploy_ok(&route, &marker(&fx.tag, "h", 1)).await;
         fx.seed_paused(&route);
         let inst = format!("{}/7:onCreate", fx.root("pw"));
-        let r = raw(&fx.st, "PUT", &format!("/v1/{}/policy", enc(&inst)), &fx.bob, Some("application/json"), r#"{"execute":"public"}"#).await;
+        let r = raw(
+            &fx.st,
+            "PUT",
+            &format!("/v1/{}/policy", enc(&inst)),
+            &fx.bob,
+            Some("application/json"),
+            r#"{"execute":"public"}"#,
+        )
+        .await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "instance policy write: {}", r.text);
         let rec = fx.st.store.deployment(&inst).expect("read record").expect("the shadow has its own record");
         assert!(rec.paused, "the shadow record is born paused");

@@ -30,7 +30,13 @@ const VALUE_FLAGS: [&str; 7] = ["--test-threads", "--format", "--skip", "--color
 
 /// Run the target: as a host (`builder()`) under a re-exec marker, else as the driver that runs `run(cell)` for each
 /// selected cell name. `child` is the marker the driver's own host child carries.
-pub fn drive(label: &str, child: &'static str, cells: &[&'static str], builder: fn() -> HostBuilder, run: &dyn Fn(&'static str)) -> std::process::ExitCode {
+pub fn drive(
+    label: &str,
+    child: &'static str,
+    cells: &[&'static str],
+    builder: fn() -> HostBuilder,
+    run: &dyn Fn(&'static str),
+) -> std::process::ExitCode {
     if std::env::var_os(child).is_some() || HOST_MARKERS.iter().any(|m| std::env::var_os(m).is_some()) {
         return match restactd::run(builder()) {
             Ok(()) => std::process::ExitCode::SUCCESS,
@@ -59,14 +65,21 @@ pub fn drive(label: &str, child: &'static str, cells: &[&'static str], builder: 
         .filter(|(i, a)| !a.starts_with('-') && !(*i > 0 && VALUE_FLAGS.contains(&args[i - 1].as_str())))
         .map(|(_, a)| a)
         .collect();
-    let selected = |name: &str| filters.is_empty() || filters.iter().any(|f| if flag("--exact") { f.as_str() == name } else { name.contains(f.as_str()) });
+    let selected = |name: &str| {
+        filters.is_empty()
+            || filters.iter().any(|f| if flag("--exact") { f.as_str() == name } else { name.contains(f.as_str()) })
+    };
     let mut failed = 0;
     for name in cells.iter().copied().filter(|n| selected(n)) {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(name))) {
             Ok(()) => println!("test {name} ... ok"),
             Err(e) => {
                 failed += 1;
-                let why = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
+                let why = e
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+                    .unwrap_or_default();
                 println!("test {name} ... FAILED\n{why}");
             }
         }
@@ -127,6 +140,7 @@ pub fn post(port: u16, path: &str) -> (u16, Option<String>, String) {
     let _ = s.read_to_string(&mut raw);
     let status = raw.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
     let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
-    let retry = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("retry-after:").map(|v| v.trim().to_string()));
+    let retry =
+        head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("retry-after:").map(|v| v.trim().to_string()));
     (status, retry, body.to_string())
 }

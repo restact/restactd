@@ -72,7 +72,12 @@ fn refused(o: &Outcome) -> bool {
     matches!(o, Outcome::Returned(s) if s.contains("memory-limit") && s.contains("script heap limit exceeded"))
 }
 
-fn assert_clean(name: &str, fillers: impl Iterator<Item = usize>, make: impl Fn(usize) -> String, input: impl Fn(usize) -> Vec<u8>) {
+fn assert_clean(
+    name: &str,
+    fillers: impl Iterator<Item = usize>,
+    make: impl Fn(usize) -> String,
+    input: impl Fn(usize) -> Vec<u8>,
+) {
     let Some(sh) = shared() else { return };
     let bad: Vec<String> = fillers
         .filter_map(|k| {
@@ -112,7 +117,11 @@ fn the_same_scripts_with_room_to_spare_return_ok() {
         ("lazy builtin", lazy_builtin("Iterator.zip([[1]])", 0).replace("400000", "1000")),
     ] {
         let r = run(sh, &s, &opts);
-        assert!(matches!(&r.outcome, Outcome::Returned(o) if o.contains("U8(111), U8(107)")), "{name}: {:?}", r.outcome);
+        assert!(
+            matches!(&r.outcome, Outcome::Returned(o) if o.contains("U8(111), U8(107)")),
+            "{name}: {:?}",
+            r.outcome
+        );
     }
 }
 
@@ -141,14 +150,22 @@ fn a_lazy_builtin_that_cannot_load_for_want_of_heap_ends_memory_limit() {
             .collect();
         let bad: Vec<_> = seen.iter().filter(|(_, r, l)| !r && !l).collect();
         assert!(bad.is_empty(), "{builtin} must load or end memory-limit: {bad:?}");
-        assert!(seen.iter().any(|s| s.1) && seen.iter().any(|s| s.2), "{builtin}: the sweep must cross the cap: {seen:?}");
+        assert!(
+            seen.iter().any(|s| s.1) && seen.iter().any(|s| s.2),
+            "{builtin}: the sweep must cross the cap: {seen:?}"
+        );
     }
 }
 
 /// The caller's input alone reaches both the shape fault (padding of 2.4 to 2.6 MB) and the atom growth (2.95 to 3.05 MB)
 /// in a verb that only parses it.
 fn a_verb_that_parses_its_input_ends_memory_limit_when_the_input_fills_the_heap() {
-    assert_clean("parse input", (SWEEP_I.0..=SWEEP_I.1).step_by(50_000), |_| PARSE_INPUT.to_string(), padded_object_input);
+    assert_clean(
+        "parse input",
+        (SWEEP_I.0..=SWEEP_I.1).step_by(50_000),
+        |_| PARSE_INPUT.to_string(),
+        padded_object_input,
+    );
 }
 
 const SWEEP_A: usize = 1_300_000;

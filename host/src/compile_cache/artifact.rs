@@ -14,7 +14,7 @@ use std::time::Instant;
 use restact_cwasm::CacheKey;
 use sha2::{Digest, Sha256};
 
-use super::lazy::{Flights, Lead, LazyCompiler, LazyFailure, Reloaded, Role, Shared};
+use super::lazy::{Flights, LazyCompiler, LazyFailure, Lead, Reloaded, Role, Shared};
 use super::{read_entry, CompileCache, ENTRY_OVERHEAD};
 use crate::compile_child::Class;
 use crate::sync::LockExt;
@@ -117,7 +117,10 @@ impl ArtifactServer {
         let mut raw = zeroize::Zeroizing::new([0u8; 32]);
         getrandom::fill(&mut raw[..]).map_err(|e| format!("random source: {e}"))?;
         let boot = CacheKey::from_bytes(&raw[..]).map_err(|e| e.to_string())?;
-        Ok(Self { lazy, boot, flights: Arc::default(),
+        Ok(Self {
+            lazy,
+            boot,
+            flights: Arc::default(),
             memo: Mutex::new(HashMap::new()),
             counters: Counters::default(),
             warned_no_cache: AtomicBool::new(false),
@@ -203,19 +206,22 @@ impl ArtifactServer {
                 Role::Follower(_) => {}
                 Role::Leader(lead) => {
                     let mut lead = Some(lead);
-                    let (answer, shared) = match self.lead(&mut lead, cache, sha, &digest, class, ring_key, deadline, load_blob) {
-                        Led::Done(a, s) => (a, s),
-                        // The entry another run built is gone again: ask again while there is time.
-                        Led::Again if deadline.is_some_and(|d| d <= Instant::now()) => (Answer::Failed(deadline_failure()), None),
-                        Led::Again => {
-                            drop(lead);
-                            again += 1;
-                            if again > AGAIN_MAX {
-                                break Answer::Failed(LazyFailure::busy());
+                    let (answer, shared) =
+                        match self.lead(&mut lead, cache, sha, &digest, class, ring_key, deadline, load_blob) {
+                            Led::Done(a, s) => (a, s),
+                            // The entry another run built is gone again: ask again while there is time.
+                            Led::Again if deadline.is_some_and(|d| d <= Instant::now()) => {
+                                (Answer::Failed(deadline_failure()), None)
                             }
-                            continue;
-                        }
-                    };
+                            Led::Again => {
+                                drop(lead);
+                                again += 1;
+                                if again > AGAIN_MAX {
+                                    break Answer::Failed(LazyFailure::busy());
+                                }
+                                continue;
+                            }
+                        };
                     if let Some(l) = lead {
                         l.finish(shared);
                     }

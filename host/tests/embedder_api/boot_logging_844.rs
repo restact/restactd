@@ -54,7 +54,8 @@ fn run(mut c: Command, env: &[(&str, &str)], child: Option<&str>) -> (Option<i32
 
 fn embedder(env: &[(&str, &str)]) -> (Option<i32>, String) {
     let mut c = Command::new(std::env::current_exe().unwrap());
-    c.args(["--exact", "boot_logging_844::embedder_child", "--nocapture", "--test-threads=1"]).env("BOOT_LOG_CHILD", "1");
+    c.args(["--exact", "boot_logging_844::embedder_child", "--nocapture", "--test-threads=1"])
+        .env("BOOT_LOG_CHILD", "1");
     run(c, env, Some("boot_logging_844::embedder_child"))
 }
 
@@ -109,7 +110,8 @@ fn unreadable_openapi_spec_adds_no_error_line_in_the_binary() {
 fn junk_per_principal_cap_is_one_fatal_line_in_an_embedder() {
     let (code, err) = embedder(&[("RESTACT_BIND", "127.0.0.1:0"), ("RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL", "junk")]);
     assert_eq!(code, Some(1), "exit code; stderr: {err}");
-    let fatal = err.lines().filter(|l| l.contains("fatal:") && l.contains("RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL")).count();
+    let fatal =
+        err.lines().filter(|l| l.contains("fatal:") && l.contains("RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL")).count();
     assert_eq!(fatal, 1, "one fatal line naming the setting; stderr: {err}");
 }
 

@@ -78,10 +78,15 @@ fn component(imports: &str, lowers: &str, core_imports: &str, body: &str, inst: 
 
 /// Calls `get-random-bytes(len)` (or the insecure twin) and returns the length of the list it got back.
 fn random_wasm(len: u64, insecure: bool) -> Vec<u8> {
-    let (iface, func) = if insecure { ("insecure", "get-insecure-random-bytes") } else { ("random", "get-random-bytes") };
+    let (iface, func) =
+        if insecure { ("insecure", "get-insecure-random-bytes") } else { ("random", "get-random-bytes") };
     component(
-        &format!(r#"(import "wasi:random/{iface}@0.2.0" (instance $r (export "{func}" (func (param "len" u64) (result (list u8))))))"#),
-        &format!(r#"(core func $g (canon lower (func $r "{func}") (memory (core memory $libc "memory")) (realloc (core func $libc "realloc"))))"#),
+        &format!(
+            r#"(import "wasi:random/{iface}@0.2.0" (instance $r (export "{func}" (func (param "len" u64) (result (list u8))))))"#
+        ),
+        &format!(
+            r#"(core func $g (canon lower (func $r "{func}") (memory (core memory $libc "memory")) (realloc (core func $libc "realloc"))))"#
+        ),
         r#"(import "h" "g" (func $g (param i64 i32)))"#,
         // The list result lands at 64 (ptr) / 68 (len); report the len.
         &format!("i64.const {len} i32.const 64 call $g i32.const 68 i32.load local.set $h"),
@@ -163,7 +168,11 @@ fn worker_executor_with(limits: WasiLimits) -> Option<(Arc<dyn Executor>, tempfi
         return None;
     };
     let dir = tempfile::tempdir().unwrap();
-    let inner = WasmtimeExecutor::new_with_wasi_limits(Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap()), limits).unwrap();
+    let inner = WasmtimeExecutor::new_with_wasi_limits(
+        Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap()),
+        limits,
+    )
+    .unwrap();
     let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
     pe.set_confinement(None);
     FsStore::open(crate::store::fs_store_root(dir.path())).unwrap().page_token_key(&[7u8; 32]).unwrap();
@@ -314,7 +323,10 @@ fn lowered_zero_fill_caps_are_served_at_the_limit_and_refused_above() {
         l.stream_write_bytes = 1000;
         l.blocking_write_bytes = 100;
     });
-    assert_eq!(served_len(invoke(&exec, &write_zeroes_wasm("write-zeroes", 1000)), "write-zeroes of 1000 at a cap of 1000"), 0);
+    assert_eq!(
+        served_len(invoke(&exec, &write_zeroes_wasm("write-zeroes", 1000)), "write-zeroes of 1000 at a cap of 1000"),
+        0
+    );
     assert_refused(invoke(&exec, &write_zeroes_wasm("write-zeroes", 1001)), "write-zeroes of 1001 at a cap of 1000");
     let m = "blocking-write-zeroes-and-flush";
     assert_eq!(served_len(invoke(&exec, &write_zeroes_wasm(m, 100)), "blocking zero-fill of 100 at a cap of 100"), 0);
@@ -333,7 +345,11 @@ fn output_stream_write_is_served_at_the_permit_and_refused_above() {
     assert_eq!(disc, 0, "a write of exactly the permit is accepted");
     match invoke(&exec, &write_wasm(65_537)) {
         Err(InvokeError::Trap(_)) => {}
-        Ok(b) => assert_ne!(u32::from_le_bytes(b.as_slice().try_into().unwrap()), 0, "a write beyond the permit must be refused, not accepted"),
+        Ok(b) => assert_ne!(
+            u32::from_le_bytes(b.as_slice().try_into().unwrap()),
+            0,
+            "a write beyond the permit must be refused, not accepted"
+        ),
         other => panic!("write of permit+1: unexpected {other:?}"),
     }
 }
@@ -481,7 +497,8 @@ fn lowered_poll_cap_is_served_at_the_limit_and_refused_above() {
 fn a_lowered_poll_cap_leaves_the_handle_cap_and_a_lowered_handle_cap_bounds_a_borrow_list() {
     // Lower the poll cap only: live handles still reach the default handle cap.
     let exec = limited(|l| l.poll_list = 100);
-    let _ = served_len(invoke(&exec, &own_resources_wasm(HANDLES_SERVED)), "default handle cap with a lowered poll cap");
+    let _ =
+        served_len(invoke(&exec, &own_resources_wasm(HANDLES_SERVED)), "default handle cap with a lowered poll cap");
     assert_refused(invoke(&exec, &own_resources_wasm(HANDLE_CAP + 1)), "handles above the default cap");
     // Lower the handle cap only: every lent copy of the borrow counts against it, so a list under the
     // default poll cap is refused once the copies and the live handles pass the handle cap.
@@ -497,11 +514,19 @@ fn lowered_stream_write_cap_is_served_at_the_limit_and_refused_above() {
     assert_eq!(served_len(invoke(&exec, &write_wasm(1000)), "write of 1000 at a cap of 1000"), 0);
     match invoke(&exec, &write_wasm(1001)) {
         Err(InvokeError::Trap(_)) => {}
-        Ok(b) => assert_ne!(u32::from_le_bytes(b.as_slice().try_into().unwrap()), 0, "a write of 1001 at a cap of 1000 must be refused"),
+        Ok(b) => assert_ne!(
+            u32::from_le_bytes(b.as_slice().try_into().unwrap()),
+            0,
+            "a write of 1001 at a cap of 1000 must be refused"
+        ),
         other => panic!("write of 1001: unexpected {other:?}"),
     }
     // The advertised permit follows the setting, so a well-behaved guest never exceeds it.
-    assert_eq!(served_len(invoke(&exec, &check_write_wasm()), "check-write"), 1000, "the permit must equal the write bound");
+    assert_eq!(
+        served_len(invoke(&exec, &check_write_wasm()), "check-write"),
+        1000,
+        "the permit must equal the write bound"
+    );
 }
 
 fn lowered_blocking_write_cap_is_served_at_the_limit_and_refused_above() {
@@ -520,7 +545,10 @@ fn lowered_table_cap_is_served_below_and_refused_above() {
     invoke(&exec, &table_verb(1, 998)).expect("a 999-element table fits a cap of 1000");
     assert!(invoke(&exec, &table_verb(1, 1100)).is_err(), "a 1101-element table must be refused at a cap of 1000");
     // The cap is per store across tables: two tables of 601 are 1202 together.
-    assert!(invoke(&exec, &table_verb(2, 600)).is_err(), "1202 elements across two tables must be refused at a cap of 1000");
+    assert!(
+        invoke(&exec, &table_verb(2, 600)).is_err(),
+        "1202 elements across two tables must be refused at a cap of 1000"
+    );
     // The same growth is fine at the default, so the setting is what refused it.
     let dflt = in_process();
     invoke(&dflt, &table_verb(1, 1100)).expect("1101 elements fit the default cap");
@@ -551,7 +579,10 @@ fn lowered_caps_hold_under_process_isolation() {
     assert_refused(invoke(&exec, &write_method_wasm(method, 101)), "worker blocking write of 101 at a cap of 100");
     use crate::tests::invocation_memory_tests::table_verb;
     invoke(&exec, &table_verb(1, 998)).expect("worker: a 999-element table fits a cap of 1000");
-    assert!(invoke(&exec, &table_verb(1, 1100)).is_err(), "worker: a 1101-element table must be refused at a cap of 1000");
+    assert!(
+        invoke(&exec, &table_verb(1, 1100)).is_err(),
+        "worker: a 1101-element table must be refused at a cap of 1000"
+    );
 }
 
 /// A worker spawned without one of the six variables is a broken spawn: it exits non-zero naming the
@@ -575,10 +606,7 @@ fn a_worker_without_a_cap_variable_refuses_to_start() {
                 cmd.env(k, v);
             }
         }
-        let out = cmd
-            .stdin(std::process::Stdio::null())
-            .output()
-            .unwrap();
+        let out = cmd.stdin(std::process::Stdio::null()).output().unwrap();
         assert!(!out.status.success(), "{missing} missing: the worker must refuse to start");
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(err.contains(missing), "{missing} missing: stderr must name it: {err}");

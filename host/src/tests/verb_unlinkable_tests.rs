@@ -28,9 +28,9 @@ use tower::ServiceExt;
 
 use crate::auth::Principal;
 use crate::executors::Executor;
-use crate::tests::grants_tests::{backends, state_on, uniq};
 use crate::process_exec::ProcessExecutor;
 use crate::store::{sha256_hex, FsStore, Store};
+use crate::tests::grants_tests::{backends, state_on, uniq};
 use crate::wasm_exec::{Limits, WasmtimeExecutor};
 use crate::AppState;
 
@@ -54,7 +54,9 @@ fn cases() -> Vec<Case> {
         Case {
             label: "removed interface",
             import: REMOVED_IMPORT,
-            wasm: crate::tests::link_at_deploy_tests::verb_component(&format!(r#"(import "{REMOVED_IMPORT}" (instance (export "gone" (func))))"#)),
+            wasm: crate::tests::link_at_deploy_tests::verb_component(&format!(
+                r#"(import "{REMOVED_IMPORT}" (instance (export "gone" (func))))"#
+            )),
             known_at_boot: true,
         },
         Case {
@@ -102,7 +104,11 @@ fn assert_unlinkable(got: &(u16, String, String), route: &str, case: &Case, ctx:
     let (status, code, detail) = got;
     assert_eq!((*status, code.as_str()), (500, "verb-unlinkable"), "{ctx}: {code}: {detail}");
     assert!(detail.contains(route), "{ctx}: the detail names the verb route `{route}`: {detail}");
-    assert!(detail.contains(case.import.split('@').next().unwrap()), "{ctx}: the detail names the import `{}`: {detail}", case.import);
+    assert!(
+        detail.contains(case.import.split('@').next().unwrap()),
+        "{ctx}: the detail names the import `{}`: {detail}",
+        case.import
+    );
     assert!(!detail.to_lowercase().contains("trapped"), "{ctx}: the guest never ran, so it did not trap: {detail}");
 }
 
@@ -117,10 +123,7 @@ fn each_inprocess_backend(case: &Case, mut f: impl FnMut(&str, &str, Arc<dyn Sto
 
 /// An Fs data directory and the process-isolation executor over it (the worker opens the same
 /// directory as its own store). Returns (store, in-process executor, process executor, keep-alive).
-fn process_over_fs(
-    case: &Case,
-    route: &str,
-) -> (Arc<dyn Store>, Arc<dyn Executor>, tempfile::TempDir) {
+fn process_over_fs(case: &Case, route: &str) -> (Arc<dyn Store>, Arc<dyn Executor>, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let fs = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
     fs.page_token_key(&[7u8; 32]).expect("page-token key");
@@ -187,7 +190,10 @@ fn a_link_failure_is_remembered_so_later_calls_load_nothing_more() {
         assert_unlinkable(&first, &route, &case, ctx);
         let after_first = loads(&exec);
         if !case.known_at_boot {
-            assert!(after_first >= 1, "{ctx}: linking a changed signature must load the component once (the probe is live)");
+            assert!(
+                after_first >= 1,
+                "{ctx}: linking a changed signature must load the component once (the probe is live)"
+            );
         }
         for n in 2..=3 {
             let again = call(&exec, &route);
@@ -201,11 +207,23 @@ fn a_link_failure_is_remembered_so_later_calls_load_nothing_more() {
 
 /// What discovery shows for `route`: everything but the limits object, which has no equality.
 fn descriptor(exec: &dyn Executor, route: &str) -> String {
-    let d = exec.descriptors().into_iter().find(|d| d.route == route).unwrap_or_else(|| panic!("{route} is not in discovery"));
+    let d = exec
+        .descriptors()
+        .into_iter()
+        .find(|d| d.route == route)
+        .unwrap_or_else(|| panic!("{route} is not in discovery"));
     format!(
         "{} {} {:?} {:?} {:?} {} {}{}{}{}",
-        d.route, d.name, d.kind, d.imports, d.allowed_calls, d.source_media_type,
-        d.granted_compose as u8, d.granted_data as u8, d.granted_event as u8, d.granted_llm as u8
+        d.route,
+        d.name,
+        d.kind,
+        d.imports,
+        d.allowed_calls,
+        d.source_media_type,
+        d.granted_compose as u8,
+        d.granted_data as u8,
+        d.granted_event as u8,
+        d.granted_llm as u8
     )
 }
 
@@ -223,7 +241,12 @@ fn an_unlinkable_verb_stays_listed_with_its_descriptor_unchanged() {
 }
 
 async fn http(st: &Arc<AppState>, uri: &str) -> (StatusCode, Value, String) {
-    let r = Request::builder().method("GET").uri(uri).header(header::ACCEPT, "application/json").body(Body::empty()).unwrap();
+    let r = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .header(header::ACCEPT, "application/json")
+        .body(Body::empty())
+        .unwrap();
     let resp = crate::grants::test_router(st).oneshot(r).await.expect("response");
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
@@ -278,11 +301,18 @@ fn each_unlinkable_verb_is_logged_once_at_boot_or_on_its_first_failed_link_never
             let (exec, boot) = logged(|| WasmtimeExecutor::new(store).unwrap());
             let at_boot = lines_for(&boot, route);
             if case.known_at_boot {
-                assert_eq!(at_boot.len(), 1, "{ctx}: the stored import names show it cannot link, so boot logs it once: {boot}");
+                assert_eq!(
+                    at_boot.len(),
+                    1,
+                    "{ctx}: the stored import names show it cannot link, so boot logs it once: {boot}"
+                );
                 let l = at_boot[0];
                 assert!(l.contains(case.import.split('@').next().unwrap()), "{ctx}: the line names the import: {l}");
             } else {
-                assert!(at_boot.is_empty(), "{ctx}: the host does not link at boot, so a changed signature is not yet logged: {boot}");
+                assert!(
+                    at_boot.is_empty(),
+                    "{ctx}: the host does not link at boot, so a changed signature is not yet logged: {boot}"
+                );
             }
             let (_, calls) = logged(|| {
                 for _ in 0..3 {
@@ -291,7 +321,11 @@ fn each_unlinkable_verb_is_logged_once_at_boot_or_on_its_first_failed_link_never
             });
             let in_calls = lines_for(&calls, route);
             let expected = if case.known_at_boot { 0 } else { 1 };
-            assert_eq!(in_calls.len(), expected, "{ctx}: three calls log {expected} line(s) in total, not one per call: {calls}");
+            assert_eq!(
+                in_calls.len(),
+                expected,
+                "{ctx}: three calls log {expected} line(s) in total, not one per call: {calls}"
+            );
             if let Some(l) = in_calls.first() {
                 assert!(l.contains(case.import.split('@').next().unwrap()), "{ctx}: the line names the import: {l}");
             }
@@ -319,8 +353,11 @@ impl Host {
     fn start(dir: &std::path::Path, isolated: bool, secret: Option<&str>) -> Host {
         let errlog = dir.join("host.stderr");
         let outlog = dir.join("host.stdout");
-        let js = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
-        let mut cmd = crate::tests::test_support::host_command(crate::tests::delegation_stamp_tests::host_binary().expect("restactd binary"));
+        let js = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+        let mut cmd = crate::tests::test_support::host_command(
+            crate::tests::delegation_stamp_tests::host_binary().expect("restactd binary"),
+        );
         cmd.env("RESTACT_BIND", "127.0.0.1:0")
             .env("RESTACT_DATA_DIR", dir)
             .env("RESTACT_JS_RUNNER_WASM", js)
@@ -345,7 +382,11 @@ impl Host {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
         loop {
             let out = std::fs::read_to_string(&outlog).unwrap_or_default();
-            if let Some(port) = out.lines().find_map(|l| l.strip_prefix("REST:ACT host on http://")).and_then(|a| a.trim().rsplit(':').next()?.parse::<u16>().ok()) {
+            if let Some(port) = out
+                .lines()
+                .find_map(|l| l.strip_prefix("REST:ACT host on http://"))
+                .and_then(|a| a.trim().rsplit(':').next()?.parse::<u16>().ok())
+            {
                 host.port = port;
                 break;
             }
@@ -353,7 +394,11 @@ impl Host {
                 let log = std::fs::read_to_string(&host.errlog).unwrap_or_default();
                 let tail: Vec<&str> = log.lines().rev().take(40).collect();
                 let tail: Vec<&str> = tail.into_iter().rev().collect();
-                panic!("the host never printed its address (exited: {:?}); stderr tail:\n{}", host.child.try_wait(), tail.join("\n"));
+                panic!(
+                    "the host never printed its address (exited: {:?}); stderr tail:\n{}",
+                    host.child.try_wait(),
+                    tail.join("\n")
+                );
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
@@ -366,7 +411,11 @@ impl Host {
                 let log = std::fs::read_to_string(&host.errlog).unwrap_or_default();
                 let tail: Vec<&str> = log.lines().rev().take(40).collect();
                 let tail: Vec<&str> = tail.into_iter().rev().collect();
-                panic!("the host never became healthy (exited: {:?}); stderr tail:\n{}", host.child.try_wait(), tail.join("\n"));
+                panic!(
+                    "the host never became healthy (exited: {:?}); stderr tail:\n{}",
+                    host.child.try_wait(),
+                    tail.join("\n")
+                );
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
@@ -404,7 +453,12 @@ impl Host {
         if let Some(a) = &auth {
             h.push(("Authorization", a));
         }
-        let (s, b) = self.request("POST", &format!("/v1/modules?verb={route}&kind=function&lang=text/javascript&wall_ms=30000&calls={calls}"), &h, src);
+        let (s, b) = self.request(
+            "POST",
+            &format!("/v1/modules?verb={route}&kind=function&lang=text/javascript&wall_ms=30000&calls={calls}"),
+            &h,
+            src,
+        );
         assert!(s == 200 || s == 201, "deploy {route}: {s} {b}");
     }
 
@@ -417,7 +471,8 @@ impl Host {
 fn seeded_dir(f: impl FnOnce(&FsStore)) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     // The key goes where the server looks for it, beside `store/`.
-    let fs = FsStore::open(crate::store::fs_store_root(dir.path())).unwrap().with_identity_key_dir(dir.path().to_path_buf());
+    let fs =
+        FsStore::open(crate::store::fs_store_root(dir.path())).unwrap().with_identity_key_dir(dir.path().to_path_buf());
     fs.page_token_key(&[7u8; 32]).expect("page-token key");
     // A store with data boots only with its identity key (ADR-0173 D3).
     crate::identity::IdentityConfig::for_store(&fs).expect("identity key");
@@ -443,7 +498,10 @@ fn seed_with(store: &dyn Store, route: &str, case: &Case, extra: Value) {
 
 /// The `restact_code` of a problem body.
 fn code_of(body: &str) -> String {
-    serde_json::from_str::<Value>(body).ok().and_then(|v| v["restact_code"].as_str().map(str::to_string)).unwrap_or_default()
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| v["restact_code"].as_str().map(str::to_string))
+        .unwrap_or_default()
 }
 
 /// A process-isolated host logs each unlinkable verb once across several calls, however many
@@ -459,14 +517,24 @@ fn a_process_isolated_host_logs_each_unlinkable_verb_once_across_calls() {
             assert_eq!(code_of(&body), "verb-unlinkable", "{} call {n}: {body}", case.label);
         }
         let text = host.stderr();
-        assert_eq!(lines_for(&text, &route).len(), 1, "{}: one line for the verb across four calls: {text}", case.label);
+        assert_eq!(
+            lines_for(&text, &route).len(),
+            1,
+            "{}: one line for the verb across four calls: {text}",
+            case.label
+        );
     }
 }
 
 /// A verb cannot return the host's `verb-unlinkable` code as its own error, and calling a verb
 /// that tries leaves another verb's component alone, with or without process isolation.
 fn a_verb_returning_the_reserved_unlinkable_code_is_an_application_error_and_marks_nothing() {
-    let healthy = Case { label: "healthy", import: "rest-act:plugin/host@0.1.0", wasm: crate::tests::link_at_deploy_tests::verb_component(""), known_at_boot: false };
+    let healthy = Case {
+        label: "healthy",
+        import: "rest-act:plugin/host@0.1.0",
+        wasm: crate::tests::link_at_deploy_tests::verb_component(""),
+        known_at_boot: false,
+    };
     for isolated in [false, true] {
         let ctx = format!("isolated={isolated}");
         let target = format!("{}:healthy", tag());
@@ -502,7 +570,9 @@ fn a_known_unlinkable_verb_keeps_its_execute_policy_and_method_checks_under_proc
     let token = |sub: &str| crate::auth::mint_hs256(&json!({"sub": sub, "exp": exp}), SECRET.as_bytes());
     let case = &cases()[0];
     let route = format!("{}:probe", tag());
-    let dir = seeded_dir(|fs| seed_with(fs, &route, case, json!({"owner": "alice", "execute": ["owner"], "read": ["public"]})));
+    let dir = seeded_dir(|fs| {
+        seed_with(fs, &route, case, json!({"owner": "alice", "execute": ["owner"], "read": ["public"]}))
+    });
     let host = Host::start(dir.path(), true, Some(SECRET));
     let bearer = |t: &str| format!("Bearer {t}");
     let (alice, bob) = (bearer(&token("alice")), bearer(&token("bob")));
@@ -541,7 +611,9 @@ fn a_redeploy_to_a_different_unlinkable_component_is_logged_again() {
     let b = &Case {
         label: "another removed interface",
         import: other,
-        wasm: crate::tests::link_at_deploy_tests::verb_component(&format!(r#"(import "{other}" (instance (export "gone" (func))))"#)),
+        wasm: crate::tests::link_at_deploy_tests::verb_component(&format!(
+            r#"(import "{other}" (instance (export "gone" (func))))"#
+        )),
         known_at_boot: true,
     };
     let be = &backends()[1];
@@ -593,7 +665,12 @@ fn a_child_link_failure_passed_on_keeps_its_code_and_a_forgery_does_not() {
             let dir = seeded_dir(|fs| seed(fs, &child, &case));
             let host = Host::start(dir.path(), isolated, None);
             let root = format!("{}:root", tag());
-            host.deploy_js_calling(&root, None, &child, &format!(r#"function invoke(i){{ return compose("{child}", ""); }}"#));
+            host.deploy_js_calling(
+                &root,
+                None,
+                &child,
+                &format!(r#"function invoke(i){{ return compose("{child}", ""); }}"#),
+            );
             let (s, body) = host.get(&format!("/v1/{root}"));
             assert_eq!((s, code_of(&body).as_str()), (500, "verb-unlinkable"), "{ctx}: {body}");
             assert!(body.contains(&child), "{ctx}: the detail is the host's, naming the child: {body}");

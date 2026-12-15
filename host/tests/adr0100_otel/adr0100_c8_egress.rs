@@ -100,10 +100,7 @@ fn http_reply(content_type: &str, body: &str) -> String {
 /// The request-head header NAMES (lowercased) of one raw request.
 fn header_names(raw: &str) -> Vec<String> {
     let head = raw.split("\r\n\r\n").next().unwrap_or("");
-    head.lines()
-        .skip(1)
-        .filter_map(|l| l.split_once(':').map(|(k, _)| k.trim().to_ascii_lowercase()))
-        .collect()
+    head.lines().skip(1).filter_map(|l| l.split_once(':').map(|(k, _)| k.trim().to_ascii_lowercase())).collect()
 }
 
 const FORBIDDEN: &[&str] = &["traceparent", "tracestate", "baggage"];
@@ -155,36 +152,61 @@ fn c8_pin7_egress_and_llm_requests_carry_no_trace_context() {
     let base = host.base.clone();
 
     // ── the mediated-egress connector (ADR-0094) ──
-    put_json(&base, &tok, "ws/1/connectors/api", &serde_json::json!({
-        "$policy": owner_only(),
-        "destination": serde_json::json!({"host": "localhost", "port": egress_up.port.to_string(), "tls": "required"}).to_string(),
-        "secretRefs": serde_json::json!(["ws/1/secrets/apikey"]).to_string(),
-        "splice": serde_json::json!({"headers": {"x-c8-splice": "${secret:ws/1/secrets/apikey}"}}).to_string(),
-    }));
-    put_json(&base, &tok, "ws/1/secrets/apikey", &serde_json::json!({
-        "$policy": owner_only(),
-        "connectors": serde_json::json!(["ws/1/connectors/api"]).to_string(),
-    }));
+    put_json(
+        &base,
+        &tok,
+        "ws/1/connectors/api",
+        &serde_json::json!({
+            "$policy": owner_only(),
+            "destination": serde_json::json!({"host": "localhost", "port": egress_up.port.to_string(), "tls": "required"}).to_string(),
+            "secretRefs": serde_json::json!(["ws/1/secrets/apikey"]).to_string(),
+            "splice": serde_json::json!({"headers": {"x-c8-splice": "${secret:ws/1/secrets/apikey}"}}).to_string(),
+        }),
+    );
+    put_json(
+        &base,
+        &tok,
+        "ws/1/secrets/apikey",
+        &serde_json::json!({
+            "$policy": owner_only(),
+            "connectors": serde_json::json!(["ws/1/connectors/api"]).to_string(),
+        }),
+    );
     put_json(&base, &tok, "ws/1/secrets/apikey", &serde_json::json!({"value": EGRESS_CANARY}));
 
     // ── the `llm` typed connector (ADR-0095) + its budget ──
-    put_json(&base, &tok, "ws/1/budget/state", &serde_json::json!({
-        "$policy": owner_only(),
-        "totals": r#"{"periodStart":"0","nextLedgerSeq":"1"}"#,
-    }));
-    put_json(&base, &tok, "ws/1/connectors/llm", &serde_json::json!({
-        "$policy": owner_only(),
-        "kind": "llm",
-        "provider": "anthropic-messages/v1",
-        "destination": serde_json::json!({"host": "localhost", "port": llm_up.port.to_string(), "tls": "required"}).to_string(),
-        "secretRefs": serde_json::json!(["ws/1/secrets/llmkey"]).to_string(),
-        "models": r#"{"default":"claude-3-5-sonnet","allowed":["claude-3-5-sonnet"]}"#,
-        "budget": "ws/1/budget",
-    }));
-    put_json(&base, &tok, "ws/1/secrets/llmkey", &serde_json::json!({
-        "$policy": owner_only(),
-        "connectors": serde_json::json!(["ws/1/connectors/llm"]).to_string(),
-    }));
+    put_json(
+        &base,
+        &tok,
+        "ws/1/budget/state",
+        &serde_json::json!({
+            "$policy": owner_only(),
+            "totals": r#"{"periodStart":"0","nextLedgerSeq":"1"}"#,
+        }),
+    );
+    put_json(
+        &base,
+        &tok,
+        "ws/1/connectors/llm",
+        &serde_json::json!({
+            "$policy": owner_only(),
+            "kind": "llm",
+            "provider": "anthropic-messages/v1",
+            "destination": serde_json::json!({"host": "localhost", "port": llm_up.port.to_string(), "tls": "required"}).to_string(),
+            "secretRefs": serde_json::json!(["ws/1/secrets/llmkey"]).to_string(),
+            "models": r#"{"default":"claude-3-5-sonnet","allowed":["claude-3-5-sonnet"]}"#,
+            "budget": "ws/1/budget",
+        }),
+    );
+    put_json(
+        &base,
+        &tok,
+        "ws/1/secrets/llmkey",
+        &serde_json::json!({
+            "$policy": owner_only(),
+            "connectors": serde_json::json!(["ws/1/connectors/llm"]).to_string(),
+        }),
+    );
     put_json(&base, &tok, "ws/1/secrets/llmkey", &serde_json::json!({"value": LLM_KEY}));
     deploy_js(
         &base,
@@ -214,10 +236,9 @@ fn c8_pin7_egress_and_llm_requests_carry_no_trace_context() {
     assert!(r.body.contains("hello c8"), "harness: the llm reply must come from the stub; body: {}", r.body);
 
     let mut failures = Vec::new();
-    for (label, up, control_header) in [
-        ("egress dispatch", &egress_up, "x-c8-splice"),
-        ("llm dispatch", &llm_up, "x-api-key"),
-    ] {
+    for (label, up, control_header) in
+        [("egress dispatch", &egress_up, "x-c8-splice"), ("llm dispatch", &llm_up, "x-api-key")]
+    {
         let reqs = up.requests();
         if reqs.len() != 1 {
             failures.push(format!("[{label}] harness: the upstream must see exactly one request; saw {}", reqs.len()));
@@ -232,7 +253,9 @@ fn c8_pin7_egress_and_llm_requests_carry_no_trace_context() {
         }
         for f in FORBIDDEN {
             if names.iter().any(|n| n == f) {
-                failures.push(format!("[{label}] the outbound request carries `{f}` (D7: never injected); headers: {names:?}"));
+                failures.push(format!(
+                    "[{label}] the outbound request carries `{f}` (D7: never injected); headers: {names:?}"
+                ));
             }
         }
         for tp in [&eg_tp, &llm_tp] {

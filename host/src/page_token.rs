@@ -85,7 +85,9 @@ pub enum PageTokenError {
 impl std::fmt::Display for PageTokenError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            PageTokenError::Refused => f.write_str("page token is not one this server issued for this query and caller"),
+            PageTokenError::Refused => {
+                f.write_str("page token is not one this server issued for this query and caller")
+            }
             PageTokenError::SealFailed => f.write_str("page token could not be sealed"),
             PageTokenError::StoreUnavailable => f.write_str("the object store could not be read"),
             PageTokenError::ScanBound => {
@@ -191,7 +193,8 @@ fn padded_len(n: usize) -> usize {
 impl PageTokenKey {
     pub(crate) fn from_bytes(bytes: &[u8; 32]) -> Self {
         let host = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, bytes);
-        let k_tag = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, ring::hmac::sign(&host, b"restact object-etag v1").as_ref());
+        let k_tag =
+            ring::hmac::Key::new(ring::hmac::HMAC_SHA256, ring::hmac::sign(&host, b"restact object-etag v1").as_ref());
         Self { key: UnboundKey::new(&CHACHA20_POLY1305, bytes).ok().map(LessSafeKey::new), k_tag }
     }
 
@@ -212,7 +215,12 @@ impl PageTokenKey {
     }
 
     /// Seal `pos` for `plane` and `id`. Under path order the order value is not carried.
-    pub(crate) fn seal(&self, plane: TokenPlane, id: &QueryIdentity<'_>, pos: &Cursor) -> Result<String, PageTokenError> {
+    pub(crate) fn seal(
+        &self,
+        plane: TokenPlane,
+        id: &QueryIdentity<'_>,
+        pos: &Cursor,
+    ) -> Result<String, PageTokenError> {
         let key = self.key.as_ref().ok_or(PageTokenError::SealFailed)?;
         let ov: &[u8] = if id.order_by.is_some() { pos.order_value.as_bytes() } else { b"" };
         let mut plain = Vec::with_capacity(padded_len(9 + ov.len() + pos.path.len()) + TAG_LEN);
@@ -222,8 +230,12 @@ impl PageTokenKey {
         plain.resize(padded_len(plain.len()), 0);
         let mut nonce = [0u8; NONCE_LEN];
         getrandom::fill(&mut nonce).map_err(|_| PageTokenError::SealFailed)?;
-        key.seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::from(aad(VERSION, plane, id)), &mut plain)
-            .map_err(|_| PageTokenError::SealFailed)?;
+        key.seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(aad(VERSION, plane, id)),
+            &mut plain,
+        )
+        .map_err(|_| PageTokenError::SealFailed)?;
         let mut raw = Vec::with_capacity(1 + NONCE_LEN + plain.len());
         raw.push(VERSION);
         raw.extend_from_slice(&nonce);
@@ -232,7 +244,12 @@ impl PageTokenKey {
     }
 
     /// Open a token presented for `plane` and `id`; any failure is `Refused`.
-    pub(crate) fn open(&self, plane: TokenPlane, id: &QueryIdentity<'_>, token: &str) -> Result<Cursor, PageTokenError> {
+    pub(crate) fn open(
+        &self,
+        plane: TokenPlane,
+        id: &QueryIdentity<'_>,
+        token: &str,
+    ) -> Result<Cursor, PageTokenError> {
         let key = self.key.as_ref().ok_or(PageTokenError::Refused)?;
         let raw = URL_SAFE_NO_PAD.decode(token).map_err(|_| PageTokenError::Refused)?;
         if raw.len() < 1 + NONCE_LEN + TAG_LEN || !matches!(raw[0], VERSION | VERSION_V1) {
@@ -323,6 +340,10 @@ mod object_tag_kat {
         let want = format!("\"{}\"", c.sign().as_ref().iter().map(|b| format!("{b:02x}")).collect::<String>());
         let got = PageTokenKey::from_bytes(&k).object_tag("a/b/c", b"{\"x\":\"1\"}");
         assert_eq!(got, want);
-        assert_ne!(got, PageTokenKey::from_bytes(&k).object_tag("a/b", b"/c{\"x\":\"1\"}"), "the length prefix separates path from body");
+        assert_ne!(
+            got,
+            PageTokenKey::from_bytes(&k).object_tag("a/b", b"/c{\"x\":\"1\"}"),
+            "the length prefix separates path from body"
+        );
     }
 }

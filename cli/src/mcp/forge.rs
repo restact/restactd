@@ -140,9 +140,8 @@ pub(crate) fn deserialize_args<T: serde::de::DeserializeOwned>(
     tool_name: &str,
 ) -> Result<T, McpError> {
     let value = Value::Object(arguments.unwrap_or_default());
-    serde_json::from_value(value).map_err(|err| {
-        McpError::invalid_params(format!("invalid {tool_name} arguments: {err}"), None)
-    })
+    serde_json::from_value(value)
+        .map_err(|err| McpError::invalid_params(format!("invalid {tool_name} arguments: {err}"), None))
 }
 
 /// Parse a `deploy_verb` `tools/call` argument object. Missing/mistyped fields (a
@@ -170,12 +169,9 @@ pub fn parse_deploy_args(arguments: Option<JsonObject>) -> Result<DeployArgs, Mc
     }
     require_closed("redirects", args.redirects.as_deref(), &["none", "same-origin", "listed-origins"])?;
     require_closed("exec", args.exec.as_deref(), &["public", "owner"])?;
-    for (name, value) in [
-        ("compose", &args.compose),
-        ("object_data", &args.object_data),
-        ("event", &args.event),
-        ("llm", &args.llm),
-    ] {
+    for (name, value) in
+        [("compose", &args.compose), ("object_data", &args.object_data), ("event", &args.event), ("llm", &args.llm)]
+    {
         require_closed(name, value.as_deref(), &["deny"])?;
     }
     Ok(args)
@@ -185,10 +181,9 @@ pub fn parse_deploy_args(arguments: Option<JsonObject>) -> Result<DeployArgs, Mc
 /// never passed on (the host reads an unknown value as "unset").
 fn require_closed(field: &str, value: Option<&str>, allowed: &[&str]) -> Result<(), McpError> {
     match value {
-        Some(v) if !allowed.contains(&v) => Err(McpError::invalid_params(
-            format!("'{field}' must be one of {allowed:?}, got {v:?}"),
-            None,
-        )),
+        Some(v) if !allowed.contains(&v) => {
+            Err(McpError::invalid_params(format!("'{field}' must be one of {allowed:?}, got {v:?}"), None))
+        }
         _ => Ok(()),
     }
 }
@@ -205,10 +200,7 @@ pub fn parse_delete_args(arguments: Option<JsonObject>) -> Result<DeleteArgs, Mc
 /// `path`/`object`/`verb`-shaped required-string-field checks.
 pub(crate) fn require_non_empty(field: &str, value: &str) -> Result<(), McpError> {
     if value.trim().is_empty() {
-        return Err(McpError::invalid_params(
-            format!("'{field}' must not be empty"),
-            None,
-        ));
+        return Err(McpError::invalid_params(format!("'{field}' must not be empty"), None));
     }
     Ok(())
 }
@@ -217,10 +209,7 @@ pub(crate) fn require_non_empty(field: &str, value: &str) -> Result<(), McpError
 /// entirely (not sent as `calls=`) when absent or empty: an empty list and no list mean
 /// the same thing.
 fn calls_csv(calls: &Option<Vec<String>>) -> Option<String> {
-    calls
-        .as_ref()
-        .filter(|list| !list.is_empty())
-        .map(restact::host::encode_calls)
+    calls.as_ref().filter(|list| !list.is_empty()).map(restact::host::encode_calls)
 }
 
 /// The logic behind `deploy_verb`: fetch discovery fresh (host-is-authoritative, same
@@ -291,10 +280,7 @@ pub async fn deploy_impl(
     // address the verb by the route discovery names (never the caller's spelling): an alias
     // of an existing route must not reach the create path, whose POST replaces the verb.
     let wanted = canonical_route(&route);
-    let existing = doc
-        .verbs
-        .iter()
-        .find(|entry| canonical_route(&entry.route) == wanted);
+    let existing = doc.verbs.iter().find(|entry| canonical_route(&entry.route) == wanted);
     let route = existing.map_or(route, |entry| entry.route.clone());
     let create_only = host.if_none_match_set();
     // Whether the route is an existing verb is decided exactly, never by what `OPTIONS` says
@@ -317,12 +303,8 @@ pub async fn deploy_impl(
         }
     };
     let born_private = doc.service.has_feature(restact::host::VERB_PRIVATE_DEFAULT);
-    let verb_conditional = doc
-        .service
-        .has_feature(restact::host::VERB_CONDITIONAL_REQUESTS);
-    let advertised_reference = doc
-        .service
-        .has_feature(restact::host::VERB_REFERENCE_DEPLOYMENT);
+    let verb_conditional = doc.service.has_feature(restact::host::VERB_CONDITIONAL_REQUESTS);
+    let advertised_reference = doc.service.has_feature(restact::host::VERB_REFERENCE_DEPLOYMENT);
     let options_redeploy = route_exists && !create_only && has_option_arguments(&args);
     // `If-None-Match: *` is create-only and `If-Match` is a conditional replacement, which
     // `POST /v1/modules` refuses (ADR-0108 D10): they contradict each other, so naming both
@@ -343,10 +325,7 @@ pub async fn deploy_impl(
     // send an option the host will not honour (D22).
     if host.if_match_set() {
         if !route_exists {
-            return Ok((
-                crate::mcp::admin_tools::if_match_unenforced("deploy_verb creating a NEW route"),
-                false,
-            ));
+            return Ok((crate::mcp::admin_tools::if_match_unenforced("deploy_verb creating a NEW route"), false));
         }
         if options_redeploy {
             return Ok((
@@ -386,11 +365,9 @@ pub async fn deploy_impl(
         // a verb another caller made in between (or one this caller cannot see): with the
         // token the host makes that atomic (D10), so the bridge always asks for it.
         let invocation = if sent_create_only {
-            host.post_module_params_create_only(&params, &args.language_or_default(), &args.source)
-                .await
+            host.post_module_params_create_only(&params, &args.language_or_default(), &args.source).await
         } else {
-            host.post_module_params(&params, &args.language_or_default(), &args.source)
-                .await
+            host.post_module_params(&params, &args.language_or_default(), &args.source).await
         };
         // A new verb is granted `llm` unless it withholds it; the host never grants a function
         // `llm` (the D12 criterion is structural, not a source scan).
@@ -413,18 +390,14 @@ pub async fn deploy_impl(
             Err(refused) => return Ok((refused, false)),
         };
         let language = args.language.clone().unwrap_or_else(|| {
-            existing
-                .and_then(|e| e.verb.source_media_type.clone())
-                .unwrap_or_else(default_language)
+            existing.and_then(|e| e.verb.source_media_type.clone()).unwrap_or_else(default_language)
         });
         let params = module_params(&route, kind, &language, &args, Some(&descriptor));
         if let Err(e) = host.check_module_target(&params) {
             return Ok((target_too_long(&e), false));
         }
         let owner = params.iter().any(|(k, v)| k == "runs_as" && v == "owner");
-        let invocation = host
-            .post_module_params(&params, &language, &args.source)
-            .await;
+        let invocation = host.post_module_params(&params, &language, &args.source).await;
         let llm = kind == "action" && !params.iter().any(|(k, v)| k == "llm" && v == "deny");
         (invocation, false, owner, llm)
     } else {
@@ -432,9 +405,7 @@ pub async fn deploy_impl(
         // A plain code redeploy keeps the verb's own media type unless the caller named one.
         let owner = existing.and_then(|e| e.verb.runs_as.as_deref()) == Some("owner");
         let language = args.language.clone().unwrap_or_else(|| {
-            existing
-                .and_then(|e| e.verb.source_media_type.clone())
-                .unwrap_or_else(default_language)
+            existing.and_then(|e| e.verb.source_media_type.clone()).unwrap_or_else(default_language)
         });
         let invocation = host.put_code(&route, &language, &args.source).await;
         // Source-only: the verb keeps its grants, so read `llm` off its own descriptor (an
@@ -465,9 +436,9 @@ pub async fn deploy_impl(
             // line each and bounded, since they reach the model as text.
             if let Some(list) = body.get("warnings").and_then(Value::as_array) {
                 warnings.extend(
-                    list.iter()
-                        .filter_map(Value::as_str)
-                        .map(|w| restact::output::sanitize_line(w).chars().take(HOST_WARNING_LIMIT).collect::<String>()),
+                    list.iter().filter_map(Value::as_str).map(|w| {
+                        restact::output::sanitize_line(w).chars().take(HOST_WARNING_LIMIT).collect::<String>()
+                    }),
                 );
             }
             // The host's recorded declaration decides; a body that carries none falls back to what
@@ -480,15 +451,8 @@ pub async fn deploy_impl(
                     None => host_gated,
                 },
             };
-            let result = deploy_success_result(
-                &route,
-                tool_name.as_deref(),
-                body,
-                created,
-                &warnings,
-                &host_warnings,
-                gated,
-            );
+            let result =
+                deploy_success_result(&route, tool_name.as_deref(), body, created, &warnings, &host_warnings, gated);
             Ok((result, true))
         }
         // A REST:ACT problem is the deploy attempt having run and failed at the host
@@ -505,8 +469,7 @@ pub async fn deploy_impl(
             // rewrite of the error itself.
             // restact#491: a 503 `unavailable` (validation timed out) is not a verdict on
             // the source, so it never points at the guide; it says to retry instead.
-            let is_unavailable = problem.status == Some(503)
-                || problem.restact_code.as_deref() == Some("unavailable");
+            let is_unavailable = problem.status == Some(503) || problem.restact_code.as_deref() == Some("unavailable");
             let is_invalid_source = !is_unavailable
                 && (problem.restact_code.as_deref() == Some("invalid-source") || problem.status == Some(422));
             let problem_status = problem.status;
@@ -554,13 +517,7 @@ pub(crate) fn canonical_route(route: &str) -> String {
     let segments: Vec<&str> = path
         .split('/')
         .filter(|s| !s.is_empty())
-        .map(|s| {
-            if s.starts_with('{') && s.ends_with('}') {
-                "{id}"
-            } else {
-                s
-            }
-        })
+        .map(|s| if s.starts_with('{') && s.ends_with('}') { "{id}" } else { s })
         .collect();
     format!("{}:{verb}", segments.join("/"))
 }
@@ -572,23 +529,15 @@ pub(crate) fn canonical_route(route: &str) -> String {
 pub(crate) fn covered_by_listing(doc: &DiscoveryDoc, route: &str) -> bool {
     fn split(route: &str) -> (Vec<String>, String) {
         let canonical = canonical_route(route);
-        let (path, verb) = canonical
-            .rsplit_once(':')
-            .map_or(("", canonical.as_str()), |(p, v)| (p, v));
-        (
-            path.split('/').filter(|s| !s.is_empty()).map(str::to_string).collect(),
-            verb.to_string(),
-        )
+        let (path, verb) = canonical.rsplit_once(':').map_or(("", canonical.as_str()), |(p, v)| (p, v));
+        (path.split('/').filter(|s| !s.is_empty()).map(str::to_string).collect(), verb.to_string())
     }
     let (segs, verb) = split(route);
     doc.verbs.iter().any(|entry| {
         let (pattern, entry_verb) = split(&entry.route);
         entry_verb == verb
             && pattern.len() <= segs.len()
-            && pattern
-                .iter()
-                .zip(&segs)
-                .all(|(p, c)| p == "{id}" || p == c)
+            && pattern.iter().zip(&segs).all(|(p, c)| p == "{id}" || p == c)
     })
 }
 
@@ -666,43 +615,23 @@ fn module_params(
             }
         }
         if let Some(graph) = d.get("callGraph").and_then(Value::as_array) {
-            let verbs: Vec<&str> = graph
-                .iter()
-                .filter_map(|e| e.get("verb").and_then(Value::as_str))
-                .collect();
+            let verbs: Vec<&str> = graph.iter().filter_map(|e| e.get("verb").and_then(Value::as_str)).collect();
             if !verbs.is_empty() {
                 p.insert("calls", restact::host::encode_calls(&verbs));
             }
         }
-        if let Some(fuel) = caps
-            .and_then(|c| c.get("maxComputeUnits"))
-            .and_then(Value::as_u64)
-        {
+        if let Some(fuel) = caps.and_then(|c| c.get("maxComputeUnits")).and_then(Value::as_u64) {
             p.insert("fuel", fuel.to_string());
         }
-        if let Some(bytes) = caps
-            .and_then(|c| c.get("maxMemoryBytes"))
-            .and_then(Value::as_u64)
-        {
+        if let Some(bytes) = caps.and_then(|c| c.get("maxMemoryBytes")).and_then(Value::as_u64) {
             p.insert("mem_mb", bytes.div_ceil(1024 * 1024).to_string());
         }
-        if let Some(secs) = caps
-            .and_then(|c| c.get("maxDurationSeconds"))
-            .and_then(Value::as_f64)
-        {
+        if let Some(secs) = caps.and_then(|c| c.get("maxDurationSeconds")).and_then(Value::as_f64) {
             p.insert("wall_ms", format!("{}", (secs * 1000.0).round() as u64));
         }
-        if let Some(interfaces) = caps
-            .and_then(|c| c.get("interfaces"))
-            .and_then(Value::as_array)
-        {
+        if let Some(interfaces) = caps.and_then(|c| c.get("interfaces")).and_then(Value::as_array) {
             let was_function = d.get("kind").and_then(Value::as_str) == Some("function");
-            for (param, name) in [
-                ("compose", "compose"),
-                ("object", "object"),
-                ("event", "event"),
-                ("llm", "llm"),
-            ] {
+            for (param, name) in [("compose", "compose"), ("object", "object"), ("event", "event"), ("llm", "llm")] {
                 if name == "llm" && was_function {
                     continue;
                 }
@@ -749,7 +678,9 @@ fn module_params(
                     .unwrap_or_default();
                 let names: Vec<&str> = names
                     .into_iter()
-                    .filter(|n| param != "http_produces" || own.as_deref() != Some(restact::http_verb::media_base(n).as_str()))
+                    .filter(|n| {
+                        param != "http_produces" || own.as_deref() != Some(restact::http_verb::media_base(n).as_str())
+                    })
                     .collect();
                 if !names.is_empty() {
                     p.insert(param, names.join(","));
@@ -987,11 +918,8 @@ pub async fn delete_impl(
     match invocation {
         Invocation::Ok { .. } => {
             // A failed discovery fetch leaves the tool out rather than guessing a name.
-            let tool_name = host
-                .discover()
-                .await
-                .ok()
-                .and_then(|doc| tools::listed_tool_name(&doc, host_name, &route, multi_host));
+            let tool_name =
+                host.discover().await.ok().and_then(|doc| tools::listed_tool_name(&doc, host_name, &route, multi_host));
             Ok((delete_success_result(&route, tool_name.as_deref()), true))
         }
         Invocation::Problem(problem) => Ok((problem.into_tool_error(), false)),
@@ -1010,11 +938,7 @@ fn meaningful_host_body(body: &Value) -> Option<Value> {
         Value::Null => None,
         Value::String(s) if s.is_empty() => None,
         Value::Object(map) if map.is_empty() => None,
-        Value::Object(map)
-            if map.len() == 1 && map.get("$raw") == Some(&Value::String(String::new())) =>
-        {
-            None
-        }
+        Value::Object(map) if map.len() == 1 && map.get("$raw") == Some(&Value::String(String::new())) => None,
         other => Some(other.clone()),
     }
 }
@@ -1081,11 +1005,7 @@ fn deploy_success_result(
     }
     if !warnings.is_empty() || !host_warnings.is_empty() {
         let codes = host_warnings.iter().map(|_| restact::warning::AccessorReadBoundary::CODE);
-        structured["warnings"] = json!(warnings
-            .iter()
-            .map(String::as_str)
-            .chain(codes)
-            .collect::<Vec<_>>());
+        structured["warnings"] = json!(warnings.iter().map(String::as_str).chain(codes).collect::<Vec<_>>());
     }
     if let Some(host) = meaningful_host_body(&host_body) {
         structured["host"] = host;
@@ -1156,7 +1076,8 @@ mod tests {
             (200, "content-type: application/json\r\n".into(), DISCOVERY_EMPTY.as_bytes()),
             (404, "content-type: application/problem+json\r\n".into(), OPTIONS_404),
             (201, format!("content-type: application/json\r\n{warning_header}"), b"{}"),
-        ]).await;
+        ])
+        .await;
         let host = HostClient::new(&url, None).unwrap();
         let mut args = base_deploy_args();
         args.verb = "get".into();
@@ -1184,11 +1105,22 @@ mod tests {
 
     #[test]
     fn arg_deserialization_calls_csv_and_meaningful_host_body() {
-        let args = parse_deploy_args(args_map(json!({"object": "demo", "verb": "shout", "kind": "function", "source": "return 1;"}))).unwrap();
+        let args = parse_deploy_args(args_map(
+            json!({"object": "demo", "verb": "shout", "kind": "function", "source": "return 1;"}),
+        ))
+        .unwrap();
         assert_eq!(args.language_or_default(), "text/javascript");
 
-        assert_eq!(parse_deploy_args(args_map(json!({"object": "demo", "kind": "function", "source": "return 1;"}))).unwrap_err().code, ErrorCode::INVALID_PARAMS);
-        let empty_obj = parse_deploy_args(args_map(json!({"object": "", "verb": "shout", "kind": "function", "source": "return 1;"}))).unwrap_err();
+        assert_eq!(
+            parse_deploy_args(args_map(json!({"object": "demo", "kind": "function", "source": "return 1;"})))
+                .unwrap_err()
+                .code,
+            ErrorCode::INVALID_PARAMS
+        );
+        let empty_obj = parse_deploy_args(args_map(
+            json!({"object": "", "verb": "shout", "kind": "function", "source": "return 1;"}),
+        ))
+        .unwrap_err();
         assert_eq!(empty_obj.code, ErrorCode::INVALID_PARAMS);
         assert!(empty_obj.message.contains("object"));
         assert_eq!(parse_deploy_args(None).unwrap_err().code, ErrorCode::INVALID_PARAMS);
@@ -1197,7 +1129,10 @@ mod tests {
         assert_eq!(empty_verb.code, ErrorCode::INVALID_PARAMS);
         assert!(empty_verb.message.contains("verb"));
 
-        assert_eq!(calls_csv(&Some(vec!["demo:greet".into(), "demo:wave".into()])).as_deref(), Some("demo%3Agreet,demo%3Awave"));
+        assert_eq!(
+            calls_csv(&Some(vec!["demo:greet".into(), "demo:wave".into()])).as_deref(),
+            Some("demo%3Agreet,demo%3Awave")
+        );
         assert_eq!(calls_csv(&Some(Vec::new())), None);
         assert_eq!(calls_csv(&None), None);
 
@@ -1213,33 +1148,53 @@ mod tests {
         let (url, h) = mock_sequence(vec![
             (200, "content-type: application/json\r\n".into(), DISCOVERY_WITH_DEMO_SHOUT.as_bytes()),
             (200, "content-type: application/json\r\n".into(), b"{}"),
-        ]).await;
-        let (_, changed) = deploy_impl(&HostClient::new(&url, None).unwrap().with_bearer(None), base_deploy_args(), "default", false).await.unwrap();
+        ])
+        .await;
+        let (_, changed) =
+            deploy_impl(&HostClient::new(&url, None).unwrap().with_bearer(None), base_deploy_args(), "default", false)
+                .await
+                .unwrap();
         assert!(changed);
         let cap = h.await.unwrap();
-        assert_eq!((cap[1].method.as_str(), cap[1].path.as_str(), cap[1].header("content-type")), ("PUT", "/v1/demo:shout/code", Some("text/javascript")));
+        assert_eq!(
+            (cap[1].method.as_str(), cap[1].path.as_str(), cap[1].header("content-type")),
+            ("PUT", "/v1/demo:shout/code", Some("text/javascript"))
+        );
 
         // Missing route -> POST /v1/modules? with query params & calls/produces.
         let (url, h) = mock_sequence(vec![
             (200, "content-type: application/json\r\n".into(), DISCOVERY_EMPTY.as_bytes()),
             (404, "content-type: application/problem+json\r\n".into(), OPTIONS_404),
             (200, "content-type: application/json\r\n".into(), b"{}"),
-        ]).await;
+        ])
+        .await;
         let mut args = base_deploy_args();
         args.kind = VerbKind::Action;
         args.calls = Some(vec!["demo:greet".into(), "demo:wave".into()]);
         args.produces = Some("text/plain".into());
-        let (_, changed) = deploy_impl(&HostClient::new(&url, None).unwrap().with_bearer(None), args, "default", false).await.unwrap();
+        let (_, changed) =
+            deploy_impl(&HostClient::new(&url, None).unwrap().with_bearer(None), args, "default", false).await.unwrap();
         assert!(changed);
         let p = &h.await.unwrap()[2];
-        assert!(p.method == "POST" && p.path.starts_with("/v1/modules?") && p.path.contains("verb=demo%3Ashout") && p.path.contains("kind=action") && p.path.contains("lang=text%2Fjavascript") && p.path.contains("calls=demo%3Agreet,demo%3Awave") && p.path.contains("produces=text%2Fplain"), "{}", p.path);
+        assert!(
+            p.method == "POST"
+                && p.path.starts_with("/v1/modules?")
+                && p.path.contains("verb=demo%3Ashout")
+                && p.path.contains("kind=action")
+                && p.path.contains("lang=text%2Fjavascript")
+                && p.path.contains("calls=demo%3Agreet,demo%3Awave")
+                && p.path.contains("produces=text%2Fplain"),
+            "{}",
+            p.path
+        );
 
         // Comma inside a calls entry is percent-encoded (%2C); separator stays raw comma.
         let (url, h) = mock_sequence(vec![
             (200, "content-type: application/json\r\n".into(), DISCOVERY_EMPTY.as_bytes()),
             (404, "content-type: application/problem+json\r\n".into(), OPTIONS_404),
             (201, "content-type: application/json\r\n".into(), b"{}"),
-        ]).await;
+        ])
+        .await;
         let mut args = base_deploy_args();
         args.kind = VerbKind::Action;
         args.calls = Some(vec!["w,z:fn".into(), "demo:wave".into()]);
@@ -1251,10 +1206,12 @@ mod tests {
             (200, "content-type: application/json\r\n".into(), DISCOVERY_EMPTY.as_bytes()),
             (404, "content-type: application/problem+json\r\n".into(), OPTIONS_404),
             (414, String::new(), b""),
-        ]).await;
+        ])
+        .await;
         let mut args = base_deploy_args();
         args.kind = VerbKind::Action;
-        let (res, _) = deploy_impl(&HostClient::new(&url, None).unwrap().with_bearer(None), args, "default", false).await.unwrap();
+        let (res, _) =
+            deploy_impl(&HostClient::new(&url, None).unwrap().with_bearer(None), args, "default", false).await.unwrap();
         let text = hint_text(&res);
         assert!(text.contains("query string") && text.contains("server or a proxy in front of it"), "{text}");
     }
@@ -1267,71 +1224,109 @@ mod tests {
 
         let warned = deploy_creating("restact-warning: accessor-read-boundary;verb=get;target=instance\r\n").await;
         assert_ne!(warned.is_error, Some(true));
-        assert!(warned.structured_content.as_ref().unwrap()["warnings"].as_array().is_some_and(|w| w.iter().any(|x| x == "accessor-read-boundary")));
+        assert!(warned.structured_content.as_ref().unwrap()["warnings"]
+            .as_array()
+            .is_some_and(|w| w.iter().any(|x| x == "accessor-read-boundary")));
         let blocks = text_blocks(&warned);
         assert!(blocks.len() > 1 && blocks.iter().any(|b| b.contains("accessor") && b.contains("read")), "{blocks:?}");
 
-        for value in [
-            "pwned-unknown;verb=get",
-            "\"pwned-quoted\"",
-            "accessor-read-boundary;verb=pwned-verb;target=object",
-        ] {
+        for value in
+            ["pwned-unknown;verb=get", "\"pwned-quoted\"", "accessor-read-boundary;verb=pwned-verb;target=object"]
+        {
             let res = deploy_creating(&format!("restact-warning: {value}\r\n")).await;
             let all = format!("{} {:?}", text_blocks(&res).join(" "), res.structured_content);
-            assert!(!all.contains("pwned") && res.structured_content.unwrap().get("warnings").is_none(), "{value}: {all}");
+            assert!(
+                !all.contains("pwned") && res.structured_content.unwrap().get("warnings").is_none(),
+                "{value}: {all}"
+            );
         }
-        let long = deploy_creating(&format!("restact-warning: accessor-read-boundary;verb=get;target={}\r\n", "A".repeat(2048))).await;
+        let long = deploy_creating(&format!(
+            "restact-warning: accessor-read-boundary;verb=get;target={}\r\n",
+            "A".repeat(2048)
+        ))
+        .await;
         assert!(!format!("{} {:?}", text_blocks(&long).join(" "), long.structured_content).contains("AAAAAAAA"));
     }
 
     #[tokio::test]
     async fn unlisted_and_covered_route_probe_rules() {
         // Unlisted but deployed route redeploys via PUT after unauthenticated OPTIONS (both per-call and env bearer).
-        for (env_b, call_b, want_put_auth) in [(None, Some("bob"), Some("Bearer bob")), (Some("env"), None, Some("Bearer env"))] {
+        for (env_b, call_b, want_put_auth) in
+            [(None, Some("bob"), Some("Bearer bob")), (Some("env"), None, Some("Bearer env"))]
+        {
             let (url, h) = mock_sequence(vec![
                 (200, "content-type: application/json\r\n".into(), DISCOVERY_EMPTY.as_bytes()),
                 (200, "allow: GET, OPTIONS\r\n".into(), b""),
                 (200, "content-type: application/json\r\n".into(), b"{}"),
-            ]).await;
+            ])
+            .await;
             let host = HostClient::new(&url, env_b.map(str::to_string)).unwrap();
-            let (_, changed) = deploy_impl(&host.with_bearer(call_b), base_deploy_args(), "default", false).await.unwrap();
+            let (_, changed) =
+                deploy_impl(&host.with_bearer(call_b), base_deploy_args(), "default", false).await.unwrap();
             assert!(changed);
             let cap = h.await.unwrap();
             assert_eq!((cap[1].method.as_str(), cap[1].header("authorization")), ("OPTIONS", None));
-            assert_eq!((cap[2].method.as_str(), cap[2].path.as_str(), cap[2].header("authorization")), ("PUT", "/v1/demo:shout/code", want_put_auth));
+            assert_eq!(
+                (cap[2].method.as_str(), cap[2].path.as_str(), cap[2].header("authorization")),
+                ("PUT", "/v1/demo:shout/code", want_put_auth)
+            );
         }
 
         // Unlisted deployed route with options needs read on /meta.
         let (url, h) = mock_sequence(vec![
-            (200, "content-type: application/json\r\n".into(), br#"{"service": {"features": ["verb-private-default"]}, "verbs": []}"#),
+            (
+                200,
+                "content-type: application/json\r\n".into(),
+                br#"{"service": {"features": ["verb-private-default"]}, "verbs": []}"#,
+            ),
             (200, "allow: POST, OPTIONS\r\n".into(), b""),
             (403, "content-type: application/problem+json\r\n".into(), br#"{"status":403,"detail":"read denied"}"#),
-        ]).await;
+        ])
+        .await;
         let mut args = base_deploy_args();
         args.kind = VerbKind::Action;
         args.produces = Some("text/plain".into());
-        let (res, changed) = deploy_impl(&HostClient::new(&url, None).unwrap().with_bearer(Some("bob")), args, "default", false).await.unwrap();
+        let (res, changed) =
+            deploy_impl(&HostClient::new(&url, None).unwrap().with_bearer(Some("bob")), args, "default", false)
+                .await
+                .unwrap();
         assert!(!changed && res.is_error == Some(true));
         let cap = h.await.unwrap();
         assert_eq!((cap.len(), cap[2].path.as_str()), (3, "/v1/demo:shout/meta"));
 
         // Route covered by listed ancestor or wildcard template is a create without OPTIONS probe.
-        for (listed, deploy_object, deploy_verb) in [("demo:shout", "demo/sub", "shout"), ("ws/{id}:rowCreate", "ws/m1", "rowCreate")] {
+        for (listed, deploy_object, deploy_verb) in
+            [("demo:shout", "demo/sub", "shout"), ("ws/{id}:rowCreate", "ws/m1", "rowCreate")]
+        {
             let route = listed.to_string();
             let host = restact::testing::mock_router(move |req| {
                 if req.method == "GET" && req.path == "/.well-known/restact" {
-                    return restact::testing::json_reply(200, &json!({"service": {}, "verbs": [{"route": route, "verb": {"name": "x", "kind": "function"}}]}));
+                    return restact::testing::json_reply(
+                        200,
+                        &json!({"service": {}, "verbs": [{"route": route, "verb": {"name": "x", "kind": "function"}}]}),
+                    );
                 }
-                if req.method == "OPTIONS" { return (200, "allow: GET, OPTIONS\r\n".into(), Vec::new()); }
+                if req.method == "OPTIONS" {
+                    return (200, "allow: GET, OPTIONS\r\n".into(), Vec::new());
+                }
                 (200, "content-type: application/json\r\n".into(), b"{}".to_vec())
-            }).await;
+            })
+            .await;
             let mut args = base_deploy_args();
             args.object = deploy_object.into();
             args.verb = deploy_verb.into();
-            let (_, changed) = deploy_impl(&HostClient::new(&host.url, None).unwrap().with_bearer(None), args, "default", false).await.unwrap();
+            let (_, changed) =
+                deploy_impl(&HostClient::new(&host.url, None).unwrap().with_bearer(None), args, "default", false)
+                    .await
+                    .unwrap();
             assert!(changed, "{listed}");
             let seen = host.requests();
-            assert!(seen.last().unwrap().method == "POST" && seen.last().unwrap().path.starts_with("/v1/modules?") && seen.iter().all(|r| r.method != "OPTIONS"), "{listed}");
+            assert!(
+                seen.last().unwrap().method == "POST"
+                    && seen.last().unwrap().path.starts_with("/v1/modules?")
+                    && seen.iter().all(|r| r.method != "OPTIONS"),
+                "{listed}"
+            );
         }
 
         // Failed probe at transport level is surfaced, never turned into a create.
@@ -1339,12 +1334,22 @@ mod tests {
             "GET" => restact::testing::json_reply(200, &json!({"service": {}, "verbs": []})),
             "OPTIONS" => (200, "not a header line\r\n".into(), Vec::new()),
             _ => (201, "content-type: application/json\r\n".into(), b"{}".to_vec()),
-        }).await;
-        if let Ok((res, changed)) = deploy_impl(&HostClient::new(&host.url, None).unwrap().with_bearer(None), base_deploy_args(), "default", false).await {
+        })
+        .await;
+        if let Ok((res, changed)) = deploy_impl(
+            &HostClient::new(&host.url, None).unwrap().with_bearer(None),
+            base_deploy_args(),
+            "default",
+            false,
+        )
+        .await
+        {
             assert!(!changed && res.is_error == Some(true));
         }
         let seen = host.requests();
-        assert!(seen.iter().any(|r| r.method == "OPTIONS") && seen.iter().all(|r| r.method != "POST" && r.method != "PUT"));
+        assert!(
+            seen.iter().any(|r| r.method == "OPTIONS") && seen.iter().all(|r| r.method != "POST" && r.method != "PUT")
+        );
     }
 
     #[tokio::test]
@@ -1354,20 +1359,31 @@ mod tests {
             (200, "content-type: application/json\r\n".into(), DISCOVERY_EMPTY.as_bytes()),
             (404, "content-type: application/problem+json\r\n".into(), OPTIONS_404),
             (200, "content-type: application/json\r\n".into(), br#"{"id": "mod-123"}"#),
-        ]).await;
-        let (res, changed) = deploy_impl(&HostClient::new(&url, None).unwrap().with_bearer(None), base_deploy_args(), "default", false).await.unwrap();
+        ])
+        .await;
+        let (res, changed) =
+            deploy_impl(&HostClient::new(&url, None).unwrap().with_bearer(None), base_deploy_args(), "default", false)
+                .await
+                .unwrap();
         assert!(changed && res.is_error != Some(true));
         let txt = hint_text(&res);
         assert!(txt.contains("demo:shout") && txt.contains("demo__shout") && txt.contains("invoke_verb"), "{txt}");
         let sc = res.structured_content.unwrap();
-        assert_eq!((&sc["route"], &sc["tool"], &sc["host"]), (&json!("demo:shout"), &json!("demo__shout"), &json!({"id": "mod-123"})));
+        assert_eq!(
+            (&sc["route"], &sc["tool"], &sc["host"]),
+            (&json!("demo:shout"), &json!("demo__shout"), &json!({"id": "mod-123"}))
+        );
 
         // PUT 204 redeploy omits host key.
         let (url, _h) = mock_sequence(vec![
             (200, "content-type: application/json\r\n".into(), DISCOVERY_WITH_DEMO_SHOUT.as_bytes()),
             (204, String::new(), b""),
-        ]).await;
-        let (res, changed) = deploy_impl(&HostClient::new(&url, None).unwrap().with_bearer(None), base_deploy_args(), "default", false).await.unwrap();
+        ])
+        .await;
+        let (res, changed) =
+            deploy_impl(&HostClient::new(&url, None).unwrap().with_bearer(None), base_deploy_args(), "default", false)
+                .await
+                .unwrap();
         assert!(changed);
         let sc = res.structured_content.unwrap();
         assert_eq!((&sc["route"], &sc["tool"], sc.get("host")), (&json!("demo:shout"), &json!("demo__shout"), None));
@@ -1377,31 +1393,77 @@ mod tests {
         let mut args = base_deploy_args();
         args.object = "team-x/y".into();
         args.verb = "run".into();
-        let (res, changed) = deploy_impl(&HostClient::new(&h1.url, None).unwrap().with_bearer(None), args, "default", false).await.unwrap();
+        let (res, changed) =
+            deploy_impl(&HostClient::new(&h1.url, None).unwrap().with_bearer(None), args, "default", false)
+                .await
+                .unwrap();
         assert!(changed && res.is_error != Some(true));
         assert_eq!(res.structured_content.unwrap()["tool"], "team-x_y__run_9a6b6cc39d78b367");
 
         let h2 = host_listing(&["team.x/y:run", "team-x/y:run"]).await;
-        let (res, changed) = delete_impl(&HostClient::new(&h2.url, None).unwrap().with_bearer(None), DeleteArgs { object: "team-x/y".into(), verb: "run".into() }, "default", false).await.unwrap();
+        let (res, changed) = delete_impl(
+            &HostClient::new(&h2.url, None).unwrap().with_bearer(None),
+            DeleteArgs { object: "team-x/y".into(), verb: "run".into() },
+            "default",
+            false,
+        )
+        .await
+        .unwrap();
         assert!(changed && res.structured_content.unwrap()["tool"] == "team-x_y__run_9a6b6cc39d78b367");
 
         // Delete success, delete without discovery, delete 404.
         let (url, h) = mock_sequence(vec![
             (204, String::new(), b""),
             (200, "content-type: application/json\r\n".into(), br#"{"service": {}, "verbs": []}"#),
-        ]).await;
-        let (res, changed) = delete_impl(&HostClient::new(&url, None).unwrap().with_bearer(None), DeleteArgs { object: "demo".into(), verb: "shout".into() }, "default", false).await.unwrap();
-        assert!(changed && res.is_error != Some(true) && hint_text(&res).contains("demo:shout") && hint_text(&res).contains("demo__shout"));
+        ])
+        .await;
+        let (res, changed) = delete_impl(
+            &HostClient::new(&url, None).unwrap().with_bearer(None),
+            DeleteArgs { object: "demo".into(), verb: "shout".into() },
+            "default",
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(
+            changed
+                && res.is_error != Some(true)
+                && hint_text(&res).contains("demo:shout")
+                && hint_text(&res).contains("demo__shout")
+        );
         assert_eq!((h.await.unwrap()[0].method.as_str(), "/v1/demo:shout/code"), ("DELETE", "/v1/demo:shout/code"));
 
-        let (url, _h) = mock_sequence(vec![(204, String::new(), b""), (500, "content-type: application/json\r\n".into(), b"{}")]).await;
-        let (res, changed) = delete_impl(&HostClient::new(&url, None).unwrap().with_bearer(None), DeleteArgs { object: "demo".into(), verb: "shout".into() }, "default", false).await.unwrap();
-        assert!(changed && res.is_error != Some(true) && res.structured_content.as_ref().unwrap().get("tool").is_none());
+        let (url, _h) =
+            mock_sequence(vec![(204, String::new(), b""), (500, "content-type: application/json\r\n".into(), b"{}")])
+                .await;
+        let (res, changed) = delete_impl(
+            &HostClient::new(&url, None).unwrap().with_bearer(None),
+            DeleteArgs { object: "demo".into(), verb: "shout".into() },
+            "default",
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(
+            changed && res.is_error != Some(true) && res.structured_content.as_ref().unwrap().get("tool").is_none()
+        );
         let dump = format!("{:?}", res.content);
         assert!(!dump.contains("MCP tool") && !dump.contains("demo__shout"));
 
-        let (url, _h) = mock_sequence(vec![(404, "content-type: application/problem+json\r\n".into(), br#"{"status":404,"detail":"no such route"}"#)]).await;
-        let (res, changed) = delete_impl(&HostClient::new(&url, None).unwrap().with_bearer(None), DeleteArgs { object: "demo".into(), verb: "missing".into() }, "default", false).await.unwrap();
+        let (url, _h) = mock_sequence(vec![(
+            404,
+            "content-type: application/problem+json\r\n".into(),
+            br#"{"status":404,"detail":"no such route"}"#,
+        )])
+        .await;
+        let (res, changed) = delete_impl(
+            &HostClient::new(&url, None).unwrap().with_bearer(None),
+            DeleteArgs { object: "demo".into(), verb: "missing".into() },
+            "default",
+            false,
+        )
+        .await
+        .unwrap();
         assert!(!changed && res.is_error == Some(true));
     }
 
@@ -1409,20 +1471,56 @@ mod tests {
     async fn deploy_error_hints_422_403_and_503() {
         #[allow(clippy::type_complexity)]
         let cases: &[(&str, u16, &str, &[u8], bool, Option<&str>, Option<&str>)] = &[
-            ("422 invalid-source", 422, "content-type: application/problem+json\r\n", br#"{"status":422,"restact_code":"invalid-source","detail":"syntax error"}"#, true, Some("invalid-source"), None),
-            ("422 no restact_code", 422, "content-type: application/problem+json\r\n", br#"{"status":422,"detail":"unprocessable"}"#, true, None, None),
-            ("403 forbidden", 403, "content-type: application/problem+json\r\n", br#"{"status":403,"detail":"forbidden"}"#, false, None, None),
-            ("503 unavailable", 503, "content-type: application/problem+json\r\nretry-after: 2\r\n", br#"{"status":503,"restact_code":"unavailable","detail":"source validation timed out"}"#, false, Some("unavailable"), Some("retry")),
+            (
+                "422 invalid-source",
+                422,
+                "content-type: application/problem+json\r\n",
+                br#"{"status":422,"restact_code":"invalid-source","detail":"syntax error"}"#,
+                true,
+                Some("invalid-source"),
+                None,
+            ),
+            (
+                "422 no restact_code",
+                422,
+                "content-type: application/problem+json\r\n",
+                br#"{"status":422,"detail":"unprocessable"}"#,
+                true,
+                None,
+                None,
+            ),
+            (
+                "403 forbidden",
+                403,
+                "content-type: application/problem+json\r\n",
+                br#"{"status":403,"detail":"forbidden"}"#,
+                false,
+                None,
+                None,
+            ),
+            (
+                "503 unavailable",
+                503,
+                "content-type: application/problem+json\r\nretry-after: 2\r\n",
+                br#"{"status":503,"restact_code":"unavailable","detail":"source validation timed out"}"#,
+                false,
+                Some("unavailable"),
+                Some("retry"),
+            ),
         ];
         for (label, status, headers, body, want_guide, want_code, want_word) in cases {
             let (url, _h) = mock_sequence(vec![
                 (200, "content-type: application/json\r\n".into(), DISCOVERY_EMPTY.as_bytes()),
                 (404, "content-type: application/problem+json\r\n".into(), OPTIONS_404),
                 (*status, (*headers).into(), *body),
-            ]).await;
+            ])
+            .await;
             let mut args = base_deploy_args();
             args.source = "not valid js".into();
-            let (res, changed) = deploy_impl(&HostClient::new(&url, None).unwrap().with_bearer(None), args, "default", false).await.unwrap();
+            let (res, changed) =
+                deploy_impl(&HostClient::new(&url, None).unwrap().with_bearer(None), args, "default", false)
+                    .await
+                    .unwrap();
             assert!(!changed && res.is_error == Some(true), "{label}");
             let txt = hint_text(&res);
             assert_eq!(txt.contains(crate::mcp::guide::GUIDE_URI), *want_guide, "{label}: {txt}");
@@ -1514,22 +1612,45 @@ mod m9_deploy_tests {
     impl World {
         fn absent() -> World {
             World {
-                descriptor: None, policy: default_policy(), post_resets_policy: false, meta_status: 200,
-                put_policy_status: 204, post_reply: None, post_ok: None, features: vec!["conditional-requests"],
+                descriptor: None,
+                policy: default_policy(),
+                post_resets_policy: false,
+                meta_status: 200,
+                put_policy_status: 204,
+                post_reply: None,
+                post_ok: None,
+                features: vec!["conditional-requests"],
             }
         }
         fn born_private(mut self) -> World {
             self.features = vec!["conditional-requests", "verb-private-default", "verb-conditional-requests"];
             self
         }
-        fn with(descriptor: Value) -> World { World { descriptor: Some(descriptor), ..World::absent() } }
+        fn with(descriptor: Value) -> World {
+            World { descriptor: Some(descriptor), ..World::absent() }
+        }
     }
 
-    fn schema_world(mut w: World) -> World { w.features.push("verb-schemas"); w }
-    fn http_world(d: Value) -> World { let mut w = World::with(d).born_private(); w.features.push("verb-http-handler"); w }
-    fn webhook_features(mut w: World) -> World { w.features.push("verb-http-handler"); w.features.push("webhook-verification"); w }
-    fn in_schema() -> Value { json!({"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]}) }
-    fn out_schema() -> Value { json!({"type": "object", "properties": {"n": {"type": "integer"}}}) }
+    fn schema_world(mut w: World) -> World {
+        w.features.push("verb-schemas");
+        w
+    }
+    fn http_world(d: Value) -> World {
+        let mut w = World::with(d).born_private();
+        w.features.push("verb-http-handler");
+        w
+    }
+    fn webhook_features(mut w: World) -> World {
+        w.features.push("verb-http-handler");
+        w.features.push("webhook-verification");
+        w
+    }
+    fn in_schema() -> Value {
+        json!({"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]})
+    }
+    fn out_schema() -> Value {
+        json!({"type": "object", "properties": {"n": {"type": "integer"}}})
+    }
 
     async fn host_for(mut world: World) -> MockHost {
         mock_router(move |req| {
@@ -1539,7 +1660,8 @@ mod m9_deploy_tests {
             let code = format!("/v1/{ROUTE}/code");
             match (req.method.as_str(), path.as_str()) {
                 ("GET", "/.well-known/restact") => {
-                    let verbs: Vec<Value> = world.descriptor.iter().map(|d| json!({"route": ROUTE, "verb": d})).collect();
+                    let verbs: Vec<Value> =
+                        world.descriptor.iter().map(|d| json!({"route": ROUTE, "verb": d})).collect();
                     json_reply(200, &json!({"service": {"features": world.features}, "verbs": verbs}))
                 }
                 ("GET", p) if p == meta => match (&world.descriptor, world.meta_status) {
@@ -1551,29 +1673,42 @@ mod m9_deploy_tests {
                     if world.put_policy_status == 204 {
                         if let Ok(body) = serde_json::from_slice::<Value>(&req.body) {
                             for key in ["read", "execute", "write"] {
-                                if let Some(v) = body.get(key) { world.policy[key] = v.clone(); }
+                                if let Some(v) = body.get(key) {
+                                    world.policy[key] = v.clone();
+                                }
                             }
                         }
                         (204, String::new(), Vec::new())
-                    } else { problem_reply(world.put_policy_status, "policy") }
+                    } else {
+                        problem_reply(world.put_policy_status, "policy")
+                    }
                 }
                 ("PUT", p) if p == code => (204, String::new(), Vec::new()),
                 ("POST", "/v1/modules") => {
                     if let Some((status, body)) = &world.post_reply {
-                        return (*status, "content-type: application/problem+json\r\n".into(), body.clone().into_bytes());
+                        return (
+                            *status,
+                            "content-type: application/problem+json\r\n".into(),
+                            body.clone().into_bytes(),
+                        );
                     }
-                    if world.post_resets_policy { world.policy = default_policy(); }
+                    if world.post_resets_policy {
+                        world.policy = default_policy();
+                    }
                     json_reply(201, &world.post_ok.clone().unwrap_or(json!({})))
                 }
                 _ => problem_reply(404, "no such route in the mock"),
             }
-        }).await
+        })
+        .await
     }
 
     fn dargs(extra: Value) -> DeployArgs {
         let mut base = json!({"object": "demo", "verb": "shout", "kind": "function", "source": "return 1;"});
         if let (Some(b), Some(e)) = (base.as_object_mut(), extra.as_object()) {
-            for (k, v) in e { b.insert(k.clone(), v.clone()); }
+            for (k, v) in e {
+                b.insert(k.clone(), v.clone());
+            }
         }
         parse_deploy_args(base.as_object().cloned()).expect("valid args")
     }
@@ -1590,13 +1725,23 @@ mod m9_deploy_tests {
         deploy_with(host, restact::host::RequestOptions::default(), extra).await
     }
 
-    async fn deploy_with(host: &MockHost, options: restact::host::RequestOptions, extra: Value) -> (CallToolResult, bool) {
+    async fn deploy_with(
+        host: &MockHost,
+        options: restact::host::RequestOptions,
+        extra: Value,
+    ) -> (CallToolResult, bool) {
         let client = HostClient::new(&host.url, None).unwrap();
-        bounded(deploy_impl(&client.with_bearer(None).with_options(options), dargs(extra), "default", false)).await.expect("deploy_impl ok")
+        bounded(deploy_impl(&client.with_bearer(None).with_options(options), dargs(extra), "default", false))
+            .await
+            .expect("deploy_impl ok")
     }
 
     fn query(req: &restact::testing::CapturedRequest) -> BTreeMap<String, String> {
-        reqwest::Url::parse(&format!("http://h{}", req.path)).unwrap().query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect()
+        reqwest::Url::parse(&format!("http://h{}", req.path))
+            .unwrap()
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect()
     }
 
     fn module_posts(host: &MockHost) -> Vec<restact::testing::CapturedRequest> {
@@ -1605,19 +1750,30 @@ mod m9_deploy_tests {
 
     fn one_post(host: &MockHost) -> restact::testing::CapturedRequest {
         let mut posts = module_posts(host);
-        assert_eq!(posts.len(), 1, "expected 1 POST /v1/modules, got {:?}", host.requests().iter().map(|r| format!("{} {}", r.method, r.path)).collect::<Vec<_>>());
+        assert_eq!(
+            posts.len(),
+            1,
+            "expected 1 POST /v1/modules, got {:?}",
+            host.requests().iter().map(|r| format!("{} {}", r.method, r.path)).collect::<Vec<_>>()
+        );
         posts.remove(0)
     }
 
     fn requests_except_discovery(host: &MockHost) -> Vec<String> {
-        host.requests().iter().filter(|r| !r.path.starts_with("/.well-known")).map(|r| format!("{} {}", r.method, r.path.split('?').next().unwrap_or(""))).collect()
+        host.requests()
+            .iter()
+            .filter(|r| !r.path.starts_with("/.well-known"))
+            .map(|r| format!("{} {}", r.method, r.path.split('?').next().unwrap_or("")))
+            .collect()
     }
 
     fn all_text(result: &CallToolResult) -> String {
         result.content.iter().filter_map(|b| b.as_text().map(|t| t.text.clone())).collect::<Vec<_>>().join("\n")
     }
 
-    fn structured(result: &CallToolResult) -> Value { result.structured_content.clone().unwrap_or(Value::Null) }
+    fn structured(result: &CallToolResult) -> Value {
+        result.structured_content.clone().unwrap_or(Value::Null)
+    }
 
     fn pairs(items: &[(&str, &str)]) -> BTreeMap<String, String> {
         items.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect()
@@ -1632,15 +1788,20 @@ mod m9_deploy_tests {
     }
 
     fn d12_warnings(result: &CallToolResult) -> Vec<String> {
-        structured(result).get("warnings").and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(|w| w.as_str().map(str::to_string)).collect()).unwrap_or_default()
+        structured(result)
+            .get("warnings")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(|w| w.as_str().map(str::to_string)).collect())
+            .unwrap_or_default()
     }
 
     fn assert_d12_warning(result: &CallToolResult) {
         let warnings = d12_warnings(result);
         assert_eq!(warnings.len(), 1, "expected 1 D12 warning: {warnings:?}");
         let w = warnings[0].to_lowercase();
-        for needle in ["llm", "execute", "spend", "connector"] { assert!(w.contains(needle), "{needle}: {w}"); }
+        for needle in ["llm", "execute", "spend", "connector"] {
+            assert!(w.contains(needle), "{needle}: {w}");
+        }
         assert!(all_text(result).to_lowercase().contains("spend") && result.is_error != Some(true));
     }
 
@@ -1655,32 +1816,58 @@ mod m9_deploy_tests {
         let (res, changed) = deploy(&host, json!({"runs_as": "owner", "invoker": true})).await;
         assert!(res.is_error != Some(true) && changed && structured(&res)["created"] == json!(true));
         let q = query(&one_post(&host));
-        assert_eq!((q.get("runs_as").map(String::as_str), q.get("invoker").map(String::as_str)), (Some("owner"), Some("1")));
+        assert_eq!(
+            (q.get("runs_as").map(String::as_str), q.get("invoker").map(String::as_str)),
+            (Some("owner"), Some("1"))
+        );
 
         let host = host_for(World::absent()).await;
-        let (res, _) = deploy(&host, json!({
-            "fuel": 123456, "mem_mb": 32, "wall_ms": 9000, "description": "Says it loud.",
-            "compose": "deny", "object_data": "deny", "event": "deny", "llm": "deny",
-            "exec": "owner", "runs_as": "owner", "invoker": true
-        })).await;
+        let (res, _) = deploy(
+            &host,
+            json!({
+                "fuel": 123456, "mem_mb": 32, "wall_ms": 9000, "description": "Says it loud.",
+                "compose": "deny", "object_data": "deny", "event": "deny", "llm": "deny",
+                "exec": "owner", "runs_as": "owner", "invoker": true
+            }),
+        )
+        .await;
         assert_ne!(res.is_error, Some(true));
-        assert_eq!(query(&one_post(&host)), pairs(&[
-            ("verb", ROUTE), ("kind", "function"), ("lang", "text/javascript"),
-            ("fuel", "123456"), ("mem_mb", "32"), ("wall_ms", "9000"), ("description", "Says it loud."),
-            ("compose", "deny"), ("object", "deny"), ("event", "deny"), ("llm", "deny"),
-            ("exec", "owner"), ("runs_as", "owner"), ("invoker", "1"),
-        ]));
+        assert_eq!(
+            query(&one_post(&host)),
+            pairs(&[
+                ("verb", ROUTE),
+                ("kind", "function"),
+                ("lang", "text/javascript"),
+                ("fuel", "123456"),
+                ("mem_mb", "32"),
+                ("wall_ms", "9000"),
+                ("description", "Says it loud."),
+                ("compose", "deny"),
+                ("object", "deny"),
+                ("event", "deny"),
+                ("llm", "deny"),
+                ("exec", "owner"),
+                ("runs_as", "owner"),
+                ("invoker", "1"),
+            ])
+        );
 
         // invoker=false omitted; no meta/policy reads; default & custom language.
         let host = host_for(World::absent()).await;
         deploy(&host, json!({"invoker": false})).await;
-        assert_eq!(query(&one_post(&host)), pairs(&[("verb", ROUTE), ("kind", "function"), ("lang", "text/javascript")]));
+        assert_eq!(
+            query(&one_post(&host)),
+            pairs(&[("verb", ROUTE), ("kind", "function"), ("lang", "text/javascript")])
+        );
         assert!(host.requests().iter().all(|r| !r.path.ends_with("/meta") && !r.path.ends_with("/policy")));
 
         let host = host_for(World::absent()).await;
         deploy(&host, json!({"language": "text/x-custom"})).await;
         let post = one_post(&host);
-        assert_eq!((query(&post).get("lang").map(String::as_str), post.header("content-type")), (Some("text/x-custom"), Some("text/x-custom")));
+        assert_eq!(
+            (query(&post).get("lang").map(String::as_str), post.header("content-type")),
+            (Some("text/x-custom"), Some("text/x-custom"))
+        );
     }
 
     #[tokio::test]
@@ -1695,18 +1882,35 @@ mod m9_deploy_tests {
         desc["sourceMediaType"] = json!("text/x-custom");
         let h1 = host_for(World::with(desc.clone())).await;
         deploy(&h1, json!({})).await;
-        assert_eq!(h1.requests().into_iter().find(|r| r.method == "PUT").unwrap().header("content-type"), Some("text/x-custom"));
+        assert_eq!(
+            h1.requests().into_iter().find(|r| r.method == "PUT").unwrap().header("content-type"),
+            Some("text/x-custom")
+        );
         let h2 = host_for(World::with(desc)).await;
         deploy(&h2, json!({"language": "text/javascript"})).await;
-        assert_eq!(h2.requests().into_iter().find(|r| r.method == "PUT").unwrap().header("content-type"), Some("text/javascript"));
+        assert_eq!(
+            h2.requests().into_iter().find(|r| r.method == "PUT").unwrap().header("content-type"),
+            Some("text/javascript")
+        );
 
         // Every option on existing route without verb-private-default is refused, nothing sent.
         for extra in [
-            json!({"runs_as": "owner"}), json!({"invoker": true}), json!({"invoker": false}),
-            json!({"exec": "owner"}), json!({"exec": "public"}), json!({"fuel": 1000}),
-            json!({"mem_mb": 16}), json!({"wall_ms": 20000}), json!({"description": "Louder."}),
-            json!({"compose": "deny"}), json!({"object_data": "deny"}), json!({"event": "deny"}),
-            json!({"llm": "deny"}), json!({"calls": ["demo:wave"]}), json!({"calls": []}), json!({"produces": "text/html"}),
+            json!({"runs_as": "owner"}),
+            json!({"invoker": true}),
+            json!({"invoker": false}),
+            json!({"exec": "owner"}),
+            json!({"exec": "public"}),
+            json!({"fuel": 1000}),
+            json!({"mem_mb": 16}),
+            json!({"wall_ms": 20000}),
+            json!({"description": "Louder."}),
+            json!({"compose": "deny"}),
+            json!({"object_data": "deny"}),
+            json!({"event": "deny"}),
+            json!({"llm": "deny"}),
+            json!({"calls": ["demo:wave"]}),
+            json!({"calls": []}),
+            json!({"produces": "text/html"}),
         ] {
             let host = host_for(World::with(full_descriptor())).await;
             let (res, changed) = deploy(&host, extra.clone()).await;
@@ -1721,11 +1925,21 @@ mod m9_deploy_tests {
         world.features = vec!["conditional-requests", "verb-conditional-requests"];
         let host = host_for(world).await;
         let (res, changed) = deploy(&host, json!({"wall_ms": 20000})).await;
-        assert!(res.is_error == Some(true) && !changed && all_text(&res).contains("verb-private-default") && requests_except_discovery(&host).is_empty());
+        assert!(
+            res.is_error == Some(true)
+                && !changed
+                && all_text(&res).contains("verb-private-default")
+                && requests_except_discovery(&host).is_empty()
+        );
 
         // Options redeploy with If-Match refused, nothing written.
         let host = host_for(World::with(full_descriptor())).await;
-        let (res, changed) = deploy_with(&host, restact::host::RequestOptions { if_match: Some("\"e1\"".into()), ..Default::default() }, json!({"wall_ms": 20000})).await;
+        let (res, changed) = deploy_with(
+            &host,
+            restact::host::RequestOptions { if_match: Some("\"e1\"".into()), ..Default::default() },
+            json!({"wall_ms": 20000}),
+        )
+        .await;
         assert!(res.is_error == Some(true) && !changed && all_text(&res).contains("does not enforce"));
         assert!(host.requests().iter().all(|r| r.method == "GET"));
     }
@@ -1733,13 +1947,22 @@ mod m9_deploy_tests {
     #[tokio::test]
     async fn canonical_route_and_alias_template_spellings() {
         for (raw, want) in [
-            ("a:b:c", "a:b:c"), (":bulk", ":bulk"), ("noColon", ":noColon"),
-            ("//a//b/:v", "a/b:v"), ("demo/:shout", "demo:shout"),
-            ("t/{wsid}/x/{y}:v", "t/{id}/x/{id}:v"), ("t/a{b}:v", "t/a{b}:v"),
-            ("a:x//y:v", "a:x/y:v"), ("/c:d//e/:v", "c:d/e:v"),
-            ("t/{b:v", "t/{b:v"), ("t/b}:v", "t/b}:v"),
-            ("a:v ", "a:v "), ("a:Shout", "a:Shout"), ("A/b:v", "A/b:v"),
-            ("demo/../demo:v", "demo/../demo:v"), ("demo/./demo:v", "demo/./demo:v"),
+            ("a:b:c", "a:b:c"),
+            (":bulk", ":bulk"),
+            ("noColon", ":noColon"),
+            ("//a//b/:v", "a/b:v"),
+            ("demo/:shout", "demo:shout"),
+            ("t/{wsid}/x/{y}:v", "t/{id}/x/{id}:v"),
+            ("t/a{b}:v", "t/a{b}:v"),
+            ("a:x//y:v", "a:x/y:v"),
+            ("/c:d//e/:v", "c:d/e:v"),
+            ("t/{b:v", "t/{b:v"),
+            ("t/b}:v", "t/b}:v"),
+            ("a:v ", "a:v "),
+            ("a:Shout", "a:Shout"),
+            ("A/b:v", "A/b:v"),
+            ("demo/../demo:v", "demo/../demo:v"),
+            ("demo/./demo:v", "demo/./demo:v"),
         ] {
             assert_eq!(canonical_route(raw), want, "{raw}");
         }
@@ -1758,8 +1981,17 @@ mod m9_deploy_tests {
             assert!(r1.is_error == Some(true) && !c1 && module_posts(&h1).is_empty(), "{alias}");
             let h2 = host_for(World::with(full_descriptor())).await;
             let (r2, c2) = deploy(&h2, json!({"object": alias})).await;
-            assert!(r2.is_error != Some(true) && c2 && module_posts(&h2).is_empty() && structured(&r2)["created"] == json!(false), "{alias}");
-            assert!(h2.requests().iter().any(|r| r.method == "PUT" && r.path == format!("/v1/{ROUTE}/code")), "{alias}");
+            assert!(
+                r2.is_error != Some(true)
+                    && c2
+                    && module_posts(&h2).is_empty()
+                    && structured(&r2)["created"] == json!(false),
+                "{alias}"
+            );
+            assert!(
+                h2.requests().iter().any(|r| r.method == "PUT" && r.path == format!("/v1/{ROUTE}/code")),
+                "{alias}"
+            );
         }
 
         for alias in ["things/{wsid}", "things/{id}/", "/things/{id}", "things//{x}"] {
@@ -1775,41 +2007,94 @@ mod m9_deploy_tests {
             let client = HostClient::new(&host.url, None).unwrap();
             let mk = |extra: Value| {
                 let mut m = json!({"object": alias, "verb": "inc", "kind": "function", "source": "return 1;"});
-                if let (Some(b), Some(e)) = (m.as_object_mut(), extra.as_object()) { b.extend(e.clone()); }
+                if let (Some(b), Some(e)) = (m.as_object_mut(), extra.as_object()) {
+                    b.extend(e.clone());
+                }
                 parse_deploy_args(m.as_object().cloned()).unwrap()
             };
-            assert_eq!(bounded(deploy_impl(&client.with_bearer(None), mk(json!({"wall_ms": 9})), "default", false)).await.unwrap().0.is_error, Some(true), "{alias}");
-            assert_ne!(bounded(deploy_impl(&client.with_bearer(None), mk(json!({})), "default", false)).await.unwrap().0.is_error, Some(true), "{alias}");
-            assert!(module_posts(&host).is_empty() && host.requests().iter().any(|q| q.method == "PUT" && q.path.replace("%7B", "{").replace("%7D", "}") == "/v1/things/{id}:inc/code"), "{alias}");
+            assert_eq!(
+                bounded(deploy_impl(&client.with_bearer(None), mk(json!({"wall_ms": 9})), "default", false))
+                    .await
+                    .unwrap()
+                    .0
+                    .is_error,
+                Some(true),
+                "{alias}"
+            );
+            assert_ne!(
+                bounded(deploy_impl(&client.with_bearer(None), mk(json!({})), "default", false))
+                    .await
+                    .unwrap()
+                    .0
+                    .is_error,
+                Some(true),
+                "{alias}"
+            );
+            assert!(
+                module_posts(&host).is_empty()
+                    && host.requests().iter().any(|q| q.method == "PUT"
+                        && q.path.replace("%7B", "{").replace("%7D", "}") == "/v1/things/{id}:inc/code"),
+                "{alias}"
+            );
         }
     }
 
     #[test]
     fn option_http_and_verify_argument_parsing() {
         for ok in [
-            json!({"runs_as": "caller"}), json!({"runs_as": "owner"}), json!({"http": true}), json!({"http": false}),
+            json!({"runs_as": "caller"}),
+            json!({"runs_as": "owner"}),
+            json!({"http": true}),
+            json!({"http": false}),
             json!({"http": true, "request_headers": ["x-a", "accept"], "http_produces": ["text/plain"], "redirects": "same-origin"}),
-            json!({"redirects": "none"}), json!({"redirects": "listed-origins"}), json!({"request_headers": []}),
+            json!({"redirects": "none"}),
+            json!({"redirects": "listed-origins"}),
+            json!({"request_headers": []}),
             json!({"verify": "github", "verify_secret": SECRET_REF}),
         ] {
             parse(ok.clone()).unwrap_or_else(|e| panic!("{ok}: {e:?}"));
         }
         for bad in [
-            json!({"runs_as": "root"}), json!({"exec": "everyone"}), json!({"invoker": "yes"}),
-            json!({"compose": "allow"}), json!({"object_data": "grant"}), json!({"event": ""}), json!({"llm": true}),
-            json!({"fuel": -1}), json!({"mem_mb": "big"}), json!({"wall_ms": 1.5}), json!({"description": 7}),
-            json!({"http": "yes"}), json!({"redirects": "any-origin"}), json!({"redirects": true}),
-            json!({"request_headers": "x-a"}), json!({"request_headers": [1]}), json!({"http_produces": "text/plain"}),
-            json!({"verify": 1}), json!({"verify_secret": ["a"]}),
+            json!({"runs_as": "root"}),
+            json!({"exec": "everyone"}),
+            json!({"invoker": "yes"}),
+            json!({"compose": "allow"}),
+            json!({"object_data": "grant"}),
+            json!({"event": ""}),
+            json!({"llm": true}),
+            json!({"fuel": -1}),
+            json!({"mem_mb": "big"}),
+            json!({"wall_ms": 1.5}),
+            json!({"description": 7}),
+            json!({"http": "yes"}),
+            json!({"redirects": "any-origin"}),
+            json!({"redirects": true}),
+            json!({"request_headers": "x-a"}),
+            json!({"request_headers": [1]}),
+            json!({"http_produces": "text/plain"}),
+            json!({"verify": 1}),
+            json!({"verify_secret": ["a"]}),
         ] {
-            assert_eq!(parse(bad.clone()).map(|_| ()).expect_err(&format!("{bad}")).code, ErrorCode::INVALID_PARAMS, "{bad}");
+            assert_eq!(
+                parse(bad.clone()).map(|_| ()).expect_err(&format!("{bad}")).code,
+                ErrorCode::INVALID_PARAMS,
+                "{bad}"
+            );
         }
-        for other in [json!({"request_headers": ["x-a"]}), json!({"http_produces": ["text/plain"]}), json!({"redirects": "none"})] {
+        for other in [
+            json!({"request_headers": ["x-a"]}),
+            json!({"http_produces": ["text/plain"]}),
+            json!({"redirects": "none"}),
+        ] {
             let mut args = other.as_object().cloned().unwrap_or_default();
             args.insert("http".into(), json!(false));
             let err = parse(Value::Object(args)).map(|_| ()).expect_err("contradiction");
             let k = other.as_object().unwrap().keys().next().unwrap();
-            assert!(err.code == ErrorCode::INVALID_PARAMS && err.message.contains("http") && err.message.contains(k), "{}", err.message);
+            assert!(
+                err.code == ErrorCode::INVALID_PARAMS && err.message.contains("http") && err.message.contains(k),
+                "{}",
+                err.message
+            );
         }
     }
 
@@ -1822,7 +2107,10 @@ mod m9_deploy_tests {
             assert_d12_warning(&res);
         }
         for (label, extra) in [
-            ("owner action denies llm", json!({"kind": "action", "runs_as": "owner", "llm": "deny", "source": LLM_SOURCE})),
+            (
+                "owner action denies llm",
+                json!({"kind": "action", "runs_as": "owner", "llm": "deny", "source": LLM_SOURCE}),
+            ),
             ("owner function", json!({"runs_as": "owner", "source": LLM_SOURCE})),
             ("caller action", json!({"kind": "action", "source": LLM_SOURCE})),
         ] {
@@ -1838,7 +2126,10 @@ mod m9_deploy_tests {
         assert_d12_warning(&r);
 
         let mut no_llm = full_descriptor();
-        no_llm["capabilities"]["interfaces"].as_array_mut().unwrap().retain(|v| v.as_str() != Some("rest-act:plugin/llm"));
+        no_llm["capabilities"]["interfaces"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|v| v.as_str() != Some("rest-act:plugin/llm"));
         let h = host_for(World::with(no_llm.clone())).await;
         assert_no_warning(&deploy(&h, json!({"source": LLM_SOURCE})).await.0);
 
@@ -1861,27 +2152,53 @@ mod m9_deploy_tests {
         // One replacing POST, never touches policy; carries every unnamed declaration.
         let host = host_for(World::with(full_descriptor()).born_private()).await;
         let (res, changed) = deploy(&host, json!({"description": "Louder."})).await;
-        assert!(res.is_error != Some(true) && changed && structured(&res)["created"] == json!(false) && structured(&res)["policyRestored"] != json!(true));
+        assert!(
+            res.is_error != Some(true)
+                && changed
+                && structured(&res)["created"] == json!(false)
+                && structured(&res)["policyRestored"] != json!(true)
+        );
         assert_eq!(requests_except_discovery(&host), vec![format!("GET /v1/{ROUTE}/meta"), "POST /v1/modules".into()]);
-        assert_eq!(query(&one_post(&host)), pairs(&[
-            ("verb", ROUTE), ("kind", "function"), ("lang", "text/javascript"), ("calls", "*:accept,demo:greet"),
-            ("fuel", "5000000"), ("mem_mb", "64"), ("wall_ms", "2000"), ("description", "Louder."),
-            ("produces", "text/plain"), ("runs_as", "owner"), ("invoker", "1"),
-        ]));
+        assert_eq!(
+            query(&one_post(&host)),
+            pairs(&[
+                ("verb", ROUTE),
+                ("kind", "function"),
+                ("lang", "text/javascript"),
+                ("calls", "*:accept,demo:greet"),
+                ("fuel", "5000000"),
+                ("mem_mb", "64"),
+                ("wall_ms", "2000"),
+                ("description", "Louder."),
+                ("produces", "text/plain"),
+                ("runs_as", "owner"),
+                ("invoker", "1"),
+            ])
+        );
 
         // Explicit withholds carried (compose/object, action llm), but fn->action does not invent llm=deny.
         let mut d1 = plain_descriptor();
         d1["kind"] = json!("action");
-        d1["capabilities"]["interfaces"] = json!(["rest-act:plugin/host", "rest-act:plugin/event", "rest-act:plugin/llm", "rest-act:plugin/identity"]);
+        d1["capabilities"]["interfaces"] =
+            json!(["rest-act:plugin/host", "rest-act:plugin/event", "rest-act:plugin/llm", "rest-act:plugin/identity"]);
         let h = host_for(World::with(d1).born_private()).await;
         deploy(&h, json!({"kind": "action", "wall_ms": 3000})).await;
         let q = query(&one_post(&h));
-        assert_eq!((q.get("compose").map(String::as_str), q.get("object").map(String::as_str)), (Some("deny"), Some("deny")));
+        assert_eq!(
+            (q.get("compose").map(String::as_str), q.get("object").map(String::as_str)),
+            (Some("deny"), Some("deny"))
+        );
         assert!(!q.contains_key("event") && !q.contains_key("llm"));
 
         let mut d2 = plain_descriptor();
         d2["kind"] = json!("action");
-        d2["capabilities"]["interfaces"] = json!(["rest-act:plugin/host", "rest-act:plugin/compose", "rest-act:plugin/object", "rest-act:plugin/event", "rest-act:plugin/identity"]);
+        d2["capabilities"]["interfaces"] = json!([
+            "rest-act:plugin/host",
+            "rest-act:plugin/compose",
+            "rest-act:plugin/object",
+            "rest-act:plugin/event",
+            "rest-act:plugin/identity"
+        ]);
         let h = host_for(World::with(d2.clone()).born_private()).await;
         deploy(&h, json!({"kind": "action", "wall_ms": 3000})).await;
         assert_eq!(query(&one_post(&h)).get("llm").map(String::as_str), Some("deny"));
@@ -1899,7 +2216,14 @@ mod m9_deploy_tests {
         let (res, _) = deploy(&h, json!({"exec": "public"})).await;
         assert_ne!(res.is_error, Some(true));
         let post = one_post(&h);
-        assert_eq!((post.header("content-type"), query(&post).get("lang").map(String::as_str), query(&post).get("exec").map(String::as_str)), (Some("text/x-custom"), Some("text/x-custom"), Some("public")));
+        assert_eq!(
+            (
+                post.header("content-type"),
+                query(&post).get("lang").map(String::as_str),
+                query(&post).get("exec").map(String::as_str)
+            ),
+            (Some("text/x-custom"), Some("text/x-custom"), Some("public"))
+        );
         assert!(requests_except_discovery(&h).iter().all(|r| !r.ends_with("/policy")));
 
         // Unreadable meta (403) refuses before POST; host 400 refusal relays verbatim.
@@ -1907,13 +2231,26 @@ mod m9_deploy_tests {
         w403.meta_status = 403;
         let h = host_for(w403).await;
         let (res, changed) = deploy(&h, json!({"wall_ms": 20000})).await;
-        assert!(res.is_error == Some(true) && !changed && all_text(&res).contains("an options redeploy needs read on the verb") && module_posts(&h).is_empty());
+        assert!(
+            res.is_error == Some(true)
+                && !changed
+                && all_text(&res).contains("an options redeploy needs read on the verb")
+                && module_posts(&h).is_empty()
+        );
 
         let mut w400 = World::with(full_descriptor()).born_private();
-        w400.post_reply = Some((400, r#"{"type":"about:blank","title":"invalid","status":400,"detail":"exec is owner-only"}"#.into()));
+        w400.post_reply = Some((
+            400,
+            r#"{"type":"about:blank","title":"invalid","status":400,"detail":"exec is owner-only"}"#.into(),
+        ));
         let h = host_for(w400).await;
         let (res, changed) = deploy(&h, json!({"exec": "public"})).await;
-        assert!(res.is_error == Some(true) && !changed && query(&one_post(&h)).get("exec").map(String::as_str) == Some("public") && all_text(&res).contains("exec is owner-only"));
+        assert!(
+            res.is_error == Some(true)
+                && !changed
+                && query(&one_post(&h)).get("exec").map(String::as_str) == Some("public")
+                && all_text(&res).contains("exec is owner-only")
+        );
     }
 
     #[tokio::test]
@@ -1923,19 +2260,38 @@ mod m9_deploy_tests {
         // Explicit create-only on new route, existing route (412, never PUT), and conflict with If-Match.
         let h = host_for(World::absent().born_private()).await;
         let (res, changed) = deploy_with(&h, create_only(), json!({})).await;
-        assert!(res.is_error != Some(true) && changed && one_post(&h).header("if-none-match") == Some("*") && structured(&res)["created"] == json!(true));
+        assert!(
+            res.is_error != Some(true)
+                && changed
+                && one_post(&h).header("if-none-match") == Some("*")
+                && structured(&res)["created"] == json!(true)
+        );
 
         let mut w412 = World::with(plain_descriptor()).born_private();
-        w412.post_reply = Some((412, r#"{"type":"about:blank","title":"precondition failed","status":412,"restact_code":"precondition-failed"}"#.into()));
+        w412.post_reply = Some((
+            412,
+            r#"{"type":"about:blank","title":"precondition failed","status":412,"restact_code":"precondition-failed"}"#
+                .into(),
+        ));
         let h = host_for(w412).await;
         let (res, changed) = deploy_with(&h, create_only(), json!({})).await;
         assert!(res.is_error == Some(true) && !changed && one_post(&h).header("if-none-match") == Some("*"));
         assert!(h.requests().iter().all(|r| !(r.method == "PUT" && r.path.ends_with("/code"))));
 
         let h = host_for(World::absent().born_private()).await;
-        let both = restact::host::RequestOptions { if_match: Some("\"e1\"".into()), if_none_match: Some("*".into()), ..Default::default() };
+        let both = restact::host::RequestOptions {
+            if_match: Some("\"e1\"".into()),
+            if_none_match: Some("*".into()),
+            ..Default::default()
+        };
         let (res, changed) = deploy_with(&h, both, json!({})).await;
-        assert!(res.is_error == Some(true) && !changed && requests_except_discovery(&h).is_empty() && all_text(&res).contains("if_match") && all_text(&res).contains("if_none_match"));
+        assert!(
+            res.is_error == Some(true)
+                && !changed
+                && requests_except_discovery(&h).is_empty()
+                && all_text(&res).contains("if_match")
+                && all_text(&res).contains("if_none_match")
+        );
 
         // Implicit create-only follows verb-conditional-requests token; lost race 412 says nothing was replaced.
         let h = host_for(World::absent().born_private()).await;
@@ -1958,7 +2314,13 @@ mod m9_deploy_tests {
             let h = host_for(w).await;
             let (res, changed) = deploy(&h, json!({})).await;
             let t = all_text(&res);
-            assert!(res.is_error == Some(true) && !changed && t.contains("verb-reference-deployment") && t.to_lowercase().contains("not retry"), "{status}: {t}");
+            assert!(
+                res.is_error == Some(true)
+                    && !changed
+                    && t.contains("verb-reference-deployment")
+                    && t.to_lowercase().contains("not retry"),
+                "{status}: {t}"
+            );
         }
         let mut w403 = World::absent();
         w403.post_reply = Some((403, r#"{"type":"about:blank","title":"forbidden","status":403}"#.into()));
@@ -1983,18 +2345,31 @@ mod m9_deploy_tests {
         assert_eq!(query(&one_post(&h)).get("input_schema").map(String::as_str), Some(r#"{"type":"string"}"#));
 
         // Without verb-schemas token: refused & nothing sent; null or absent needs no token.
-        for extra in [json!({"input_schema": in_schema()}), json!({"output_schema": out_schema()}), json!({"input_schema": in_schema(), "output_schema": out_schema()})] {
+        for extra in [
+            json!({"input_schema": in_schema()}),
+            json!({"output_schema": out_schema()}),
+            json!({"input_schema": in_schema(), "output_schema": out_schema()}),
+        ] {
             for world in [World::absent(), World::with(plain_descriptor()).born_private()] {
                 let h = host_for(world).await;
                 let (res, changed) = deploy(&h, extra.clone()).await;
-                assert!(res.is_error == Some(true) && !changed && all_text(&res).contains("verb-schemas") && requests_except_discovery(&h).is_empty(), "{extra}");
+                assert!(
+                    res.is_error == Some(true)
+                        && !changed
+                        && all_text(&res).contains("verb-schemas")
+                        && requests_except_discovery(&h).is_empty(),
+                    "{extra}"
+                );
             }
         }
         for extra in [json!({"input_schema": null}), json!({})] {
             let h = host_for(World::absent()).await;
             let (res, _) = deploy(&h, extra.clone()).await;
             let q = query(&one_post(&h));
-            assert!(res.is_error != Some(true) && !q.contains_key("input_schema") && !q.contains_key("output_schema"), "{extra}");
+            assert!(
+                res.is_error != Some(true) && !q.contains_key("input_schema") && !q.contains_key("output_schema"),
+                "{extra}"
+            );
         }
 
         // Options redeploy carries, clears with null, overrides one half, or sends none for undeclared.
@@ -2005,22 +2380,33 @@ mod m9_deploy_tests {
         let h = host_for(schema_world(World::with(d.clone()).born_private())).await;
         deploy(&h, json!({"description": "Louder."})).await;
         let q = query(&one_post(&h));
-        assert_eq!((q.get("input_schema"), q.get("output_schema")), (Some(&serde_json::to_string(&in_schema()).unwrap()), Some(&serde_json::to_string(&out_schema()).unwrap())));
+        assert_eq!(
+            (q.get("input_schema"), q.get("output_schema")),
+            (Some(&serde_json::to_string(&in_schema()).unwrap()), Some(&serde_json::to_string(&out_schema()).unwrap()))
+        );
 
         let h = host_for(schema_world(World::with(d.clone()).born_private())).await;
         deploy(&h, json!({"input_schema": null})).await;
         let q = query(&one_post(&h));
-        assert!(!q.contains_key("input_schema") && q.get("output_schema") == Some(&serde_json::to_string(&out_schema()).unwrap()));
+        assert!(
+            !q.contains_key("input_schema")
+                && q.get("output_schema") == Some(&serde_json::to_string(&out_schema()).unwrap())
+        );
 
         let h = host_for(schema_world(World::with(d.clone()).born_private())).await;
         deploy(&h, json!({"input_schema": {"type": "string"}})).await;
         let q = query(&one_post(&h));
-        assert_eq!((q.get("input_schema").map(String::as_str), q.get("output_schema")), (Some(r#"{"type":"string"}"#), Some(&serde_json::to_string(&out_schema()).unwrap())));
+        assert_eq!(
+            (q.get("input_schema").map(String::as_str), q.get("output_schema")),
+            (Some(r#"{"type":"string"}"#), Some(&serde_json::to_string(&out_schema()).unwrap()))
+        );
 
         // Source-only stays bare PUT; undeclared stays empty; input_schema alone triggers options redeploy (or refusal without born-private).
         let h = host_for(schema_world(World::with(d).born_private())).await;
         deploy(&h, json!({})).await;
-        assert!(module_posts(&h).is_empty() && h.requests().iter().any(|r| r.method == "PUT" && r.path.ends_with("/code")));
+        assert!(
+            module_posts(&h).is_empty() && h.requests().iter().any(|r| r.method == "PUT" && r.path.ends_with("/code"))
+        );
 
         let h = host_for(schema_world(World::with(full_descriptor()).born_private())).await;
         deploy(&h, json!({"description": "Louder."})).await;
@@ -2029,11 +2415,20 @@ mod m9_deploy_tests {
 
         let h = host_for(schema_world(World::with(full_descriptor()).born_private())).await;
         let (res, changed) = deploy(&h, json!({"input_schema": in_schema()})).await;
-        assert!(res.is_error != Some(true) && changed && requests_except_discovery(&h) == vec![format!("GET /v1/{ROUTE}/meta"), "POST /v1/modules".into()]);
+        assert!(
+            res.is_error != Some(true)
+                && changed
+                && requests_except_discovery(&h) == vec![format!("GET /v1/{ROUTE}/meta"), "POST /v1/modules".into()]
+        );
 
         let h = host_for(schema_world(World::with(full_descriptor()))).await;
         let (res, changed) = deploy(&h, json!({"input_schema": in_schema()})).await;
-        assert!(res.is_error == Some(true) && !changed && all_text(&res).contains("input_schema") && requests_except_discovery(&h).is_empty());
+        assert!(
+            res.is_error == Some(true)
+                && !changed
+                && all_text(&res).contains("input_schema")
+                && requests_except_discovery(&h).is_empty()
+        );
     }
 
     #[test]
@@ -2056,10 +2451,20 @@ mod m9_deploy_tests {
         assert_eq!(reqs(&query_of(json!({"wall_ms": 1500}), Some(&base))), vec!["object-data-access"]);
         assert_eq!(reqs(&query_of(json!({"requires": []}), Some(&base))), vec![""]);
 
-        let parsed = parse_deploy_args(json!({"object": "demo", "verb": "v", "kind": "function", "source": "x", "requires": ["verb-schemas"]}).as_object().cloned()).unwrap();
+        let parsed = parse_deploy_args(
+            json!({"object": "demo", "verb": "v", "kind": "function", "source": "x", "requires": ["verb-schemas"]})
+                .as_object()
+                .cloned(),
+        )
+        .unwrap();
         assert!(has_option_arguments(&parsed));
 
-        let err = parse_deploy_args(json!({"object": "demo", "verb": "v", "kind": "function", "source": "x", "requires": "verb-schemas"}).as_object().cloned()).unwrap_err();
+        let err = parse_deploy_args(
+            json!({"object": "demo", "verb": "v", "kind": "function", "source": "x", "requires": "verb-schemas"})
+                .as_object()
+                .cloned(),
+        )
+        .unwrap_err();
         assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
     }
 
@@ -2076,10 +2481,19 @@ mod m9_deploy_tests {
             (result, host)
         };
 
-        for (label, f) in [("over 65534", (|_| 65_535) as fn(usize) -> usize), ("origin+path over 65534", |origin| 65_534 - origin + 1)] {
+        for (label, f) in [
+            ("over 65534", (|_| 65_535) as fn(usize) -> usize),
+            ("origin+path over 65534", |origin| 65_534 - origin + 1),
+        ] {
             let (res, host) = deploy_target_at(f).await;
             let t = all_text(&res);
-            assert!(res.is_error == Some(true) && (t.contains("65534") || t.contains("65,534")) && t.contains("input_schema") && module_posts(&host).len() == 1, "{label}: {t}");
+            assert!(
+                res.is_error == Some(true)
+                    && (t.contains("65534") || t.contains("65,534"))
+                    && t.contains("input_schema")
+                    && module_posts(&host).len() == 1,
+                "{label}: {t}"
+            );
         }
 
         // Exact largest sendable target succeeds.
@@ -2091,11 +2505,20 @@ mod m9_deploy_tests {
         // Tilde-heavy refused (~ = 3 bytes); space-heavy sent (space = 1 byte).
         let h1 = host_for(schema_world(World::absent())).await;
         let (r1, _) = deploy(&h1, json!({"input_schema": {"p": "~".repeat(22_000)}})).await;
-        assert!(r1.is_error == Some(true) && all_text(&r1).contains("65534") && all_text(&r1).contains("input_schema") && module_posts(&h1).is_empty());
+        assert!(
+            r1.is_error == Some(true)
+                && all_text(&r1).contains("65534")
+                && all_text(&r1).contains("input_schema")
+                && module_posts(&h1).is_empty()
+        );
 
         let h2 = host_for(schema_world(World::absent())).await;
         let (r2, _) = deploy(&h2, json!({"input_schema": {"p": " ".repeat(25_000)}})).await;
-        assert!(r2.is_error != Some(true) && module_posts(&h2).len() == 1 && module_posts(&h2)[0].path.len() + h2.url.len() <= 65_534);
+        assert!(
+            r2.is_error != Some(true)
+                && module_posts(&h2).len() == 1
+                && module_posts(&h2)[0].path.len() + h2.url.len() <= 65_534
+        );
     }
 
     #[tokio::test]
@@ -2106,7 +2529,15 @@ mod m9_deploy_tests {
         let (res, changed) = deploy(&h, json!({"kind": "action", "http": true, "request_headers": ["x-a", "accept"], "http_produces": ["text/plain", "application/json"], "redirects": "same-origin", "runs_as": "caller"})).await;
         assert!(res.is_error != Some(true) && changed);
         let q = query(&one_post(&h));
-        assert_eq!(http_query(&q), pairs(&[("http", "true"), ("request_headers", "x-a,accept"), ("http_produces", "text/plain,application/json"), ("redirects", "same-origin")]));
+        assert_eq!(
+            http_query(&q),
+            pairs(&[
+                ("http", "true"),
+                ("request_headers", "x-a,accept"),
+                ("http_produces", "text/plain,application/json"),
+                ("redirects", "same-origin")
+            ])
+        );
         assert_eq!(q.get("runs_as").map(String::as_str), Some("caller"));
 
         let mut w = World::absent();
@@ -2119,14 +2550,49 @@ mod m9_deploy_tests {
         let h = host_for(http_world(http_descriptor())).await;
         deploy(&h, json!({"kind": "action", "description": "Louder."})).await;
         let q = query(&one_post(&h));
-        assert_eq!(http_query(&q), pairs(&[("http", "true"), ("request_headers", "x-a,x-b"), ("http_produces", "application/json"), ("redirects", "same-origin")]));
+        assert_eq!(
+            http_query(&q),
+            pairs(&[
+                ("http", "true"),
+                ("request_headers", "x-a,x-b"),
+                ("http_produces", "application/json"),
+                ("redirects", "same-origin")
+            ])
+        );
         assert_eq!(q.get("description").map(String::as_str), Some("Louder."));
 
         for (extra, want) in [
-            (json!({"request_headers": ["x-c"]}), pairs(&[("http", "true"), ("request_headers", "x-c"), ("http_produces", "application/json"), ("redirects", "same-origin")])),
-            (json!({"redirects": "none"}), pairs(&[("http", "true"), ("request_headers", "x-a,x-b"), ("http_produces", "application/json"), ("redirects", "none")])),
-            (json!({"http_produces": ["application/json"]}), pairs(&[("http", "true"), ("request_headers", "x-a,x-b"), ("http_produces", "application/json"), ("redirects", "same-origin")])),
-            (json!({"request_headers": []}), pairs(&[("http", "true"), ("http_produces", "application/json"), ("redirects", "same-origin")])),
+            (
+                json!({"request_headers": ["x-c"]}),
+                pairs(&[
+                    ("http", "true"),
+                    ("request_headers", "x-c"),
+                    ("http_produces", "application/json"),
+                    ("redirects", "same-origin"),
+                ]),
+            ),
+            (
+                json!({"redirects": "none"}),
+                pairs(&[
+                    ("http", "true"),
+                    ("request_headers", "x-a,x-b"),
+                    ("http_produces", "application/json"),
+                    ("redirects", "none"),
+                ]),
+            ),
+            (
+                json!({"http_produces": ["application/json"]}),
+                pairs(&[
+                    ("http", "true"),
+                    ("request_headers", "x-a,x-b"),
+                    ("http_produces", "application/json"),
+                    ("redirects", "same-origin"),
+                ]),
+            ),
+            (
+                json!({"request_headers": []}),
+                pairs(&[("http", "true"), ("http_produces", "application/json"), ("redirects", "same-origin")]),
+            ),
         ] {
             let h = host_for(http_world(http_descriptor())).await;
             let mut m = extra.as_object().cloned().unwrap_or_default();
@@ -2155,12 +2621,18 @@ mod m9_deploy_tests {
         let h = host_for(http_world(d16)).await;
         deploy(&h, json!({"kind": "action", "description": "Louder."})).await;
         let q = query(&one_post(&h));
-        assert_eq!((q.get("http_produces").map(String::as_str), q.get("produces").map(String::as_str)), (Some(many.join(",").as_str()), Some("text/plain")));
+        assert_eq!(
+            (q.get("http_produces").map(String::as_str), q.get("produces").map(String::as_str)),
+            (Some(many.join(",").as_str()), Some("text/plain"))
+        );
 
         let h = host_for(http_world(http_descriptor())).await;
         deploy(&h, json!({"kind": "action", "produces": "text/html"})).await;
         let q = query(&one_post(&h));
-        assert_eq!((q.get("produces").map(String::as_str), q.get("http_produces").map(String::as_str)), (Some("text/html"), Some("application/json")));
+        assert_eq!(
+            (q.get("produces").map(String::as_str), q.get("http_produces").map(String::as_str)),
+            (Some("text/html"), Some("application/json"))
+        );
 
         let mut d_only = http_descriptor();
         d_only["httpVerb"]["produces"] = json!(["text/plain"]);
@@ -2175,9 +2647,13 @@ mod m9_deploy_tests {
             ("POST", "/v1/modules") => (201, "content-type: application/json\r\nrestact-warning: accessor-read-boundary;verb=get;target=instance\r\n".into(), b"{}".to_vec()),
             _ => problem_reply(404, "mock"),
         }).await;
-        let (res, _) = deploy(&h, json!({"kind": "action", "http": true, "runs_as": "owner", "source": LLM_SOURCE})).await;
+        let (res, _) =
+            deploy(&h, json!({"kind": "action", "http": true, "runs_as": "owner", "source": LLM_SOURCE})).await;
         let ws = structured(&res)["warnings"].as_array().cloned().unwrap_or_default();
-        assert!(ws.iter().any(|w| w == "accessor-read-boundary") && ws.iter().any(|w| w.as_str().is_some_and(|s| s.to_lowercase().contains("owner"))));
+        assert!(
+            ws.iter().any(|w| w == "accessor-read-boundary")
+                && ws.iter().any(|w| w.as_str().is_some_and(|s| s.to_lowercase().contains("owner")))
+        );
         assert!(all_text(&res).contains("accessor") && all_text(&res).to_lowercase().contains("owner"));
 
         let h = mock_router(|req| match (req.method.as_str(), req.path.split('?').next().unwrap_or("")) {
@@ -2189,7 +2665,10 @@ mod m9_deploy_tests {
         let w = structured(&res)["warnings"].as_array().cloned().unwrap_or_default();
         assert!(w.iter().any(|x| x.as_str().is_some_and(|s| s.contains("removes the http declaration"))));
         assert!(all_text(&res).contains("removes the http declaration"));
-        assert!(w.iter().all(Value::is_string) && w.iter().all(|x| !x.as_str().unwrap().contains('\n') && x.as_str().unwrap().chars().count() <= 512));
+        assert!(
+            w.iter().all(Value::is_string)
+                && w.iter().all(|x| !x.as_str().unwrap().contains('\n') && x.as_str().unwrap().chars().count() <= 512)
+        );
         assert!(w.iter().any(|x| x.as_str().is_some_and(|s| s.starts_with("line one") && s.contains("line two"))));
         assert!(w.iter().any(|x| x.as_str().is_some_and(|s| s.starts_with("xxx"))));
     }
@@ -2198,16 +2677,22 @@ mod m9_deploy_tests {
     async fn webhook_verify_gate_deploy_defaults_clearing_and_reachable() {
         // Verify-gated create sets exec=public, llm=deny, reports signed deliveries only & omits tool/invoke_verb.
         let h = host_for(webhook_features(World::absent())).await;
-        let (res, changed) = deploy(&h, json!({"kind": "action", "http": true, "verify": "github", "verify_secret": SECRET_REF})).await;
+        let (res, changed) =
+            deploy(&h, json!({"kind": "action", "http": true, "verify": "github", "verify_secret": SECRET_REF})).await;
         assert!(res.is_error != Some(true) && changed);
         let q = query(&one_post(&h));
         assert_eq!(verify_query(&q), pairs(&[("verify", "github"), ("verify_secret", SECRET_REF)]));
-        assert_eq!((q.get("exec").map(String::as_str), q.get("llm").map(String::as_str)), (Some("public"), Some("deny")));
+        assert_eq!(
+            (q.get("exec").map(String::as_str), q.get("llm").map(String::as_str)),
+            (Some("public"), Some("deny"))
+        );
         assert_eq!(structured(&res)["reachable"], json!(SIGNED_ONLY));
         assert!(!all_text(&res).contains("invoke_verb") && structured(&res).get("tool").is_none());
 
         // Ungated keeps recipe; no scheme -> no implicit exec/llm; explicit exec beats default.
-        for extra in [json!({"kind": "action", "http": true}), json!({"kind": "action", "http": true, "verify": "none"})] {
+        for extra in
+            [json!({"kind": "action", "http": true}), json!({"kind": "action", "http": true, "verify": "none"})]
+        {
             let h = host_for(webhook_features(World::absent())).await;
             let (res, _) = deploy(&h, extra.clone()).await;
             let q = query(&one_post(&h));
@@ -2215,19 +2700,34 @@ mod m9_deploy_tests {
             assert!(structured(&res).get("reachable").is_none() && all_text(&res).contains("invoke_verb"), "{extra}");
         }
         let h = host_for(webhook_features(World::absent())).await;
-        deploy(&h, json!({"kind": "action", "http": true, "verify": "github", "verify_secret": SECRET_REF, "exec": "owner"})).await;
+        deploy(
+            &h,
+            json!({"kind": "action", "http": true, "verify": "github", "verify_secret": SECRET_REF, "exec": "owner"}),
+        )
+        .await;
         let q = query(&one_post(&h));
-        assert_eq!((q.get("exec").map(String::as_str), q.get("llm").map(String::as_str)), (Some("owner"), Some("deny")));
+        assert_eq!(
+            (q.get("exec").map(String::as_str), q.get("llm").map(String::as_str)),
+            (Some("owner"), Some("deny"))
+        );
 
         // Code redeploy & options redeploy of gated verb.
         let h = host_for(webhook_features(World::with(gated_descriptor()).born_private())).await;
         let (res, _) = deploy(&h, json!({"kind": "action"})).await;
-        assert!(h.requests().iter().any(|r| r.method == "PUT" && r.path.ends_with("/code")) && structured(&res)["reachable"] == json!(SIGNED_ONLY) && !all_text(&res).contains("invoke_verb"));
+        assert!(
+            h.requests().iter().any(|r| r.method == "PUT" && r.path.ends_with("/code"))
+                && structured(&res)["reachable"] == json!(SIGNED_ONLY)
+                && !all_text(&res).contains("invoke_verb")
+        );
 
         let h = host_for(webhook_features(World::with(gated_descriptor()).born_private())).await;
         let (res, _) = deploy(&h, json!({"kind": "action", "description": "Louder."})).await;
         let q = query(&one_post(&h));
-        assert!(verify_query(&q).is_empty() && q.get("http").map(String::as_str) == Some("true") && structured(&res)["reachable"] == json!(SIGNED_ONLY));
+        assert!(
+            verify_query(&q).is_empty()
+                && q.get("http").map(String::as_str) == Some("true")
+                && structured(&res)["reachable"] == json!(SIGNED_ONLY)
+        );
 
         // Options redeploy sends no implicit exec/llm.
         for (desc, extra) in [
@@ -2250,7 +2750,13 @@ mod m9_deploy_tests {
             w.features.push("verb-http-handler");
             let h = host_for(w).await;
             let (res, changed) = deploy(&h, extra.clone()).await;
-            assert!(res.is_error == Some(true) && !changed && all_text(&res).contains("webhook-verification") && module_posts(&h).is_empty(), "{extra}");
+            assert!(
+                res.is_error == Some(true)
+                    && !changed
+                    && all_text(&res).contains("webhook-verification")
+                    && module_posts(&h).is_empty(),
+                "{extra}"
+            );
         }
 
         // Clearing verify on owner-run verb does NOT carry runs_as=owner over; host 400 passes through; stated runs_as & scheme keep runs_as.
@@ -2261,9 +2767,17 @@ mod m9_deploy_tests {
         let (res, changed) = deploy(&h, json!({"kind": "action", "verify": "none"})).await;
         let q = query(&one_post(&h));
         assert!(q.get("verify").map(String::as_str) == Some("none") && !q.contains_key("runs_as"));
-        assert!(res.is_error == Some(true) && !changed && all_text(&res).contains(detail) && structured(&res).get("reachable").is_none());
+        assert!(
+            res.is_error == Some(true)
+                && !changed
+                && all_text(&res).contains(detail)
+                && structured(&res).get("reachable").is_none()
+        );
 
-        for extra in [json!({"kind": "action", "verify": "none", "runs_as": "owner"}), json!({"kind": "action", "verify": "github", "verify_secret": SECRET_REF})] {
+        for extra in [
+            json!({"kind": "action", "verify": "none", "runs_as": "owner"}),
+            json!({"kind": "action", "verify": "github", "verify_secret": SECRET_REF}),
+        ] {
             let h = host_for(webhook_features(World::with(owner_gated_descriptor()).born_private())).await;
             deploy(&h, extra.clone()).await;
             assert_eq!(query(&one_post(&h)).get("runs_as").map(String::as_str), Some("owner"), "{extra}");
@@ -2271,19 +2785,30 @@ mod m9_deploy_tests {
 
         // Answer redacts secret & accepted_by; reachable follows host's answer.
         let mut w = webhook_features(World::absent());
-        w.post_ok = Some(json!({"http": {"verify": {"scheme": "github", "secret": SECRET_REF, "accepted_by": "alice"}}}));
+        w.post_ok =
+            Some(json!({"http": {"verify": {"scheme": "github", "secret": SECRET_REF, "accepted_by": "alice"}}}));
         let h = host_for(w).await;
-        let (res, _) = deploy(&h, json!({"kind": "action", "http": true, "verify": "github", "verify_secret": SECRET_REF})).await;
+        let (res, _) =
+            deploy(&h, json!({"kind": "action", "http": true, "verify": "github", "verify_secret": SECRET_REF})).await;
         assert_eq!(structured(&res)["host"]["http"]["verify"], json!({"scheme": "github"}));
         assert!(!structured(&res).to_string().contains(SECRET_REF));
 
         let mut w1 = webhook_features(World::absent());
         w1.post_ok = Some(json!({"http": {"requestHeaders": []}}));
         let h1 = host_for(w1).await;
-        assert!(structured(&deploy(&h1, json!({"kind": "action", "http": true, "verify": "github", "verify_secret": SECRET_REF})).await.0).get("reachable").is_none());
+        assert!(structured(
+            &deploy(&h1, json!({"kind": "action", "http": true, "verify": "github", "verify_secret": SECRET_REF}))
+                .await
+                .0
+        )
+        .get("reachable")
+        .is_none());
         let mut w2 = webhook_features(World::absent());
         w2.post_ok = Some(json!({"http": {"verify": {"scheme": "github"}}}));
         let h2 = host_for(w2).await;
-        assert_eq!(structured(&deploy(&h2, json!({"kind": "action", "http": true, "verify": "none"})).await.0)["reachable"], json!(SIGNED_ONLY));
+        assert_eq!(
+            structured(&deploy(&h2, json!({"kind": "action", "http": true, "verify": "none"})).await.0)["reachable"],
+            json!(SIGNED_ONLY)
+        );
     }
 }

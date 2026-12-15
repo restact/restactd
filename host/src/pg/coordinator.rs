@@ -209,11 +209,7 @@ impl Coordinator for PgCoordinator {
         self.locks.stripe_index(key)
     }
 
-    fn with_locks(
-        &self,
-        keys: &[&str],
-        body: &mut dyn FnMut() -> Result<(), InvokeError>,
-    ) -> Result<(), InvokeError> {
+    fn with_locks(&self, keys: &[&str], body: &mut dyn FnMut() -> Result<(), InvokeError>) -> Result<(), InvokeError> {
         // Sorted + deduped: the deadlock-free acquisition order.
         let mut sorted: Vec<String> = keys.iter().map(|k| (*k).to_string()).collect();
         sorted.sort_unstable();
@@ -240,10 +236,8 @@ impl Coordinator for PgCoordinator {
             // Take a session advisory lock per key, in sorted order. `hashtextextended`
             // maps the path text to the stable bigint the lock is keyed on.
             for k in &sorted {
-                if let Err(e) = sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))")
-                    .bind(k)
-                    .execute(&mut *conn)
-                    .await
+                if let Err(e) =
+                    sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))").bind(k).execute(&mut *conn).await
                 {
                     // Release whatever we took before bailing.
                     let _ = sqlx::query("SELECT pg_advisory_unlock_all()").execute(&mut *conn).await;
@@ -268,9 +262,7 @@ impl Coordinator for PgCoordinator {
         // holder task unlocks and returns its connection if/when its acquire completes.
         match locked_rx.recv_timeout(self.backend.op_timeout()) {
             Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                return Err(InvokeError::Trap(format!("advisory lock acquire failed: {e}")))
-            }
+            Ok(Err(e)) => return Err(InvokeError::Trap(format!("advisory lock acquire failed: {e}"))),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 return Err(InvokeError::Trap("advisory lock acquire timed out".into()))
             }
@@ -346,11 +338,12 @@ impl Coordinator for PgCoordinator {
             if won.is_some() {
                 return Ok(true);
             }
-            let present: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM subscription_cursors WHERE sub_id = $1)")
-                .bind(&sub)
-                .fetch_one(&pool)
-                .await
-                .map_err(to_io)?;
+            let present: bool =
+                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM subscription_cursors WHERE sub_id = $1)")
+                    .bind(&sub)
+                    .fetch_one(&pool)
+                    .await
+                    .map_err(to_io)?;
             if present {
                 // The cursor exists but the UPDATE didn't move it: either it is at or past `seq`,
                 // or a peer's insert arm created it between the UPDATE and this check. Either
@@ -358,11 +351,12 @@ impl Coordinator for PgCoordinator {
                 return Ok(false);
             }
             let mut tx = pool.begin().await.map_err(to_io)?;
-            let live: Option<String> = sqlx::query_scalar("SELECT id FROM registrations WHERE id = $1 AND kind = 'subscription'")
-                .bind(&sub)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(to_io)?;
+            let live: Option<String> =
+                sqlx::query_scalar("SELECT id FROM registrations WHERE id = $1 AND kind = 'subscription'")
+                    .bind(&sub)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(to_io)?;
             if live.is_none() {
                 return Ok(false);
             }
@@ -433,10 +427,7 @@ impl Coordinator for PgCoordinator {
     fn notify_registration_change(&self) {
         let pool = self.backend.pool();
         let r: io::Result<()> = self.backend.block(async move {
-            sqlx::query("SELECT pg_notify('restact_registrations', '')")
-                .execute(&pool)
-                .await
-                .map_err(to_io)?;
+            sqlx::query("SELECT pg_notify('restact_registrations', '')").execute(&pool).await.map_err(to_io)?;
             Ok(())
         });
         if let Err(e) = r {

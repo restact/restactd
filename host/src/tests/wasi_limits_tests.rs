@@ -27,7 +27,8 @@ const TABLE: &str = "RESTACT_WASM_MAX_TABLE_ELEMENTS";
 
 /// Text that is never a plain positive decimal integer. Whitespace is refused like
 /// `RESTACT_MAX_ROUTE_BYTES` does.
-const MALFORMED: [&str; 11] = ["", "abc", "-1", "+5", " 5", "5 ", "1.5", "1e4", "10k", "0x10", "99999999999999999999999999"];
+const MALFORMED: [&str; 11] =
+    ["", "abc", "-1", "+5", " 5", "5 ", "1.5", "1e4", "10k", "0x10", "99999999999999999999999999"];
 
 fn assert_refused(var: &str, v: &str, bound: Option<&str>) {
     let e = parse(&[(var, v)]).expect_err(&format!("{var}={v:?} must be refused"));
@@ -48,12 +49,16 @@ fn unset_gives_todays_values() {
     assert_eq!(d.table_elements, 100_000);
     let def = WasiLimits::default();
     assert_eq!((def.random_bytes, def.handles, def.poll_list), (d.random_bytes, d.handles, d.poll_list));
-    assert_eq!((def.stream_write_bytes, def.blocking_write_bytes, def.table_elements), (d.stream_write_bytes, d.blocking_write_bytes, d.table_elements));
+    assert_eq!(
+        (def.stream_write_bytes, def.blocking_write_bytes, def.table_elements),
+        (d.stream_write_bytes, d.blocking_write_bytes, d.table_elements)
+    );
 }
 
 #[test]
 fn each_setting_sets_only_its_own_field() {
-    let l = parse(&[(RANDOM, "256"), (HANDLES, "22"), (POLL, "33"), (STREAM, "44"), (BLOCKING, "55"), (TABLE, "66")]).unwrap();
+    let l = parse(&[(RANDOM, "256"), (HANDLES, "22"), (POLL, "33"), (STREAM, "44"), (BLOCKING, "55"), (TABLE, "66")])
+        .unwrap();
     assert_eq!((l.random_bytes, l.handles, l.poll_list), (256, 22, 33));
     assert_eq!((l.stream_write_bytes, l.blocking_write_bytes, l.table_elements), (44, 55, 66));
     // The poll list is its own setting: lowering the handle cap leaves it at the default, and back.

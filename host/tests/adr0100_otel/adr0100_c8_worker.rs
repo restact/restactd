@@ -31,8 +31,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use c8_support::{
-    base_env, bearer, collect, deploy_js, dump, is_trace_id, jstr, json_lines, send, span_id,
-    spans_in, start_js_host, Tp,
+    base_env, bearer, collect, deploy_js, dump, is_trace_id, json_lines, jstr, send, span_id, spans_in, start_js_host,
+    Tp,
 };
 use otlp_stub::{span_name, spans, trace_id, OtlpStub};
 
@@ -100,7 +100,13 @@ fn c8_pin9_worker_traceparent_is_graft_aware_and_no_exporter_var_reaches_the_chi
     env.push(("RESTACT_WORKER_TIMEOUT_MS".into(), "180000".into()));
     let Some(mut host) = start_js_host(env) else { return };
     let tok = bearer();
-    deploy_js(&host.base, &tok, "c8pinnine/{id}:log", "action", r#"function invoke(i){ log("c8w-marker-" + i); return "ok"; }"#);
+    deploy_js(
+        &host.base,
+        &tok,
+        "c8pinnine/{id}:log",
+        "action",
+        r#"function invoke(i){ log("c8w-marker-" + i); return "ok"; }"#,
+    );
 
     // Watch the host's children for the whole traffic window.
     let host_pid = host.pid();
@@ -156,17 +162,15 @@ fn c8_pin9_worker_traceparent_is_graft_aware_and_no_exporter_var_reaches_the_chi
         if !wenv.contains_key("RESTACT_DATA_DIR") {
             failures.push(format!("worker {i}: env-reader control — RESTACT_DATA_DIR (set by the Command) is missing"));
         }
-        let leaked: Vec<&String> = wenv.keys().filter(|k| k.starts_with("OTEL_EXPORTER_OTLP") || *k == "OTEL_SDK_DISABLED").collect();
+        let leaked: Vec<&String> =
+            wenv.keys().filter(|k| k.starts_with("OTEL_EXPORTER_OTLP") || *k == "OTEL_SDK_DISABLED").collect();
         if !leaked.is_empty() {
             failures.push(format!("worker {i}: exporter variable(s) reached the child (D9): {leaked:?}"));
         }
     }
     let lines = json_lines(&stderr);
     let line_tid = |marker: &str| {
-        lines
-            .iter()
-            .find(|l| jstr(l, "message").contains(marker))
-            .map(|l| jstr(l, "trace_id").to_string())
+        lines.iter().find(|l| jstr(l, "message").contains(marker)).map(|l| jstr(l, "trace_id").to_string())
     };
 
     // Worker 0 = the grafted request.
@@ -176,7 +180,9 @@ fn c8_pin9_worker_traceparent_is_graft_aware_and_no_exporter_var_reaches_the_chi
              the graft-aware carrier); worker env keys: {:?}",
             workers[0].1.keys().collect::<Vec<_>>()
         )),
-        Some((raw, None)) => failures.push(format!("grafted request: TRACEPARENT {raw:?} is not a strict W3C `00` value")),
+        Some((raw, None)) => {
+            failures.push(format!("grafted request: TRACEPARENT {raw:?} is not a strict W3C `00` value"))
+        }
         Some((raw, Some((t, s)))) => {
             if t != grafted.trace {
                 failures.push(format!(
@@ -218,7 +224,8 @@ fn c8_pin9_worker_traceparent_is_graft_aware_and_no_exporter_var_reaches_the_chi
                 Some(sp) if trace_id(&sp) == t && t != grafted.trace => {
                     let tree = spans_in(&reqs, &t);
                     if !tree.iter().any(|x| span_name(x) == "http.server") {
-                        failures.push(format!("plain request: TRACEPARENT's trace {t} holds no exported `http.server`"));
+                        failures
+                            .push(format!("plain request: TRACEPARENT's trace {t} holds no exported `http.server`"));
                     }
                     match line_tid("c8w-marker-plain") {
                         Some(tid) if tid == t => {}

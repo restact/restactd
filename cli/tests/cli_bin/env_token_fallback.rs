@@ -65,10 +65,7 @@ impl Sink {
                             }
                         }
                         let head_text = String::from_utf8_lossy(&buf).into_owned();
-                        let is_discovery = head_text
-                            .lines()
-                            .next()
-                            .is_some_and(|l| l.contains("/.well-known/restact"));
+                        let is_discovery = head_text.lines().next().is_some_and(|l| l.contains("/.well-known/restact"));
                         h.lock().unwrap().push(head_text);
                         let served = *d.lock().unwrap();
                         let (status, body): (&str, &[u8]) = match (served, is_discovery) {
@@ -104,9 +101,7 @@ impl Drop for Sink {
 }
 
 fn has_authorization(heads: &[String]) -> bool {
-    heads
-        .iter()
-        .any(|h| h.to_ascii_lowercase().contains("\r\nauthorization:") || h.contains(ENV_TOKEN))
+    heads.iter().any(|h| h.to_ascii_lowercase().contains("\r\nauthorization:") || h.contains(ENV_TOKEN))
 }
 
 fn discover(envs: &[(&str, &str)]) -> (String, String) {
@@ -320,10 +315,7 @@ fn bridge_fallback_holds_back_env_tokens_and_allows_chosen_host() {
             let before = sink.heads().len();
             let (lines, stderr) = run_bridge(&[(var, ENV_TOKEN)]);
             let heads = sink.heads();
-            assert!(
-                heads.len() > before,
-                "{var}: the fallback sink was not contacted (stderr: {stderr})"
-            );
+            assert!(heads.len() > before, "{var}: the fallback sink was not contacted (stderr: {stderr})");
             assert!(!has_authorization(&heads[before..]), "{var} reached the fallback: {:?}", &heads[before..]);
             assert!(!stderr.contains(ENV_TOKEN), "{var}: the token value must never be printed: {stderr}");
             let hint = stderr
@@ -353,7 +345,11 @@ fn free_port() -> u16 {
 }
 
 #[cfg(feature = "mcp")]
-fn run_listening(args: &[&str], envs: &[(&str, &str)], setup: impl Fn(&std::path::Path)) -> (Option<i32>, String, String) {
+fn run_listening(
+    args: &[&str],
+    envs: &[(&str, &str)],
+    setup: impl Fn(&std::path::Path),
+) -> (Option<i32>, String, String) {
     let mut attempts = 1;
     loop {
         let r = run_listening_once(args, envs, &setup);
@@ -399,11 +395,7 @@ fn run_listening_once(
     }
     let _ = child.kill();
     let out = child.wait_with_output().unwrap();
-    (
-        code,
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
-    )
+    (code, String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
 }
 
 #[cfg(feature = "mcp")]
@@ -414,8 +406,9 @@ fn listen_without_chosen_host_is_refused() {
     assert_eq!(code, Some(2), "no bearer: wanted exit 2; stderr: {stderr}");
     assert!(stdout.is_empty(), "no bearer: nothing may reach stdout: {stdout}");
     assert!(
-        stderr.lines().any(|l| l.starts_with("restact mcp: ")
-            && (l.contains("RESTACT_URL") || l.contains("RESTACT_MCP_HOST_URL"))),
+        stderr.lines().any(
+            |l| l.starts_with("restact mcp: ") && (l.contains("RESTACT_URL") || l.contains("RESTACT_MCP_HOST_URL"))
+        ),
         "no bearer: a `restact mcp:` refusal naming RESTACT_URL: {stderr}"
     );
 

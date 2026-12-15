@@ -26,8 +26,8 @@ use tower::ServiceExt;
 
 use crate::app_state::AppState;
 use crate::auth::Principal;
-use crate::tests::grants_tests::{backends, call, state_on, stored, token, token_with, uniq, Resp, SECRET};
 use crate::store::Store;
+use crate::tests::grants_tests::{backends, call, state_on, stored, token, token_with, uniq, Resp, SECRET};
 use crate::wasm_exec::{NativeCtx, NativeHandler, NativeVerbSpec, VerbKind, WasmtimeExecutor};
 use crate::InvocationError;
 
@@ -51,7 +51,15 @@ impl Raw {
     }
 }
 
-async fn rq(st: &Arc<AppState>, method: &str, uri: &str, tok: Option<&str>, ctype: Option<&str>, extra: &[(&str, &str)], body: Vec<u8>) -> Raw {
+async fn rq(
+    st: &Arc<AppState>,
+    method: &str,
+    uri: &str,
+    tok: Option<&str>,
+    ctype: Option<&str>,
+    extra: &[(&str, &str)],
+    body: Vec<u8>,
+) -> Raw {
     let mut b = Request::builder().method(method).uri(uri);
     if let Some(t) = tok {
         b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
@@ -62,7 +70,8 @@ async fn rq(st: &Arc<AppState>, method: &str, uri: &str, tok: Option<&str>, ctyp
     for (k, v) in extra {
         b = b.header(*k, *v);
     }
-    let resp = crate::grants::test_router(st).oneshot(b.body(Body::from(body)).expect("request")).await.expect("response");
+    let resp =
+        crate::grants::test_router(st).oneshot(b.body(Body::from(body)).expect("request")).await.expect("response");
     let status = resp.status();
     let headers = resp.headers().clone();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body").to_vec();
@@ -76,7 +85,10 @@ fn assert_nul_refused(status: StatusCode, j: &Value, text: &str, what: &str) {
     assert_eq!(j["restact_code"], "invalid-input", "{what}: {text}");
     let d = j["detail"].as_str().unwrap_or("");
     assert!(d.contains("U+0000"), "{what}: the detail must name the U+0000 rule, got {d:?}");
-    assert!(!d.chars().any(char::is_control), "{what}: the detail must carry no control character (never echo the value): {d:?}");
+    assert!(
+        !d.chars().any(char::is_control),
+        "{what}: the detail must carry no control character (never echo the value): {d:?}"
+    );
 }
 
 fn refused(r: &Raw, what: &str) {
@@ -132,20 +144,27 @@ fn nul_863_normalize_value_still_accepts_other_controls_and_the_escape_text() {
 // ---- 2. unit: the body rule (C2) ------------------------------------------------------------
 
 fn nul_863_strict_json_refuses_u0000_in_strings_and_member_names() {
-    for body in [r#""\u0000""#, r#"{"a":"x\u0000"}"#, r#"{"a\u0000":1}"#, r#"[["\u0000"]]"#, r#"{"a":{"b":["\u0000x"]}}"#] {
+    for body in
+        [r#""\u0000""#, r#"{"a":"x\u0000"}"#, r#"{"a\u0000":1}"#, r#"[["\u0000"]]"#, r#"{"a":{"b":["\u0000x"]}}"#]
+    {
         let e = crate::strict_json::from_slice(body.as_bytes()).expect_err(&format!("{body} must be refused"));
         let m = e.to_string();
         assert!(m.contains("U+0000"), "{body}: the error names the rule: {m:?}");
         assert!(!m.contains('\0'), "{body}: {m:?}");
     }
     // typed_from_slice on a shape that WOULD accept the string must still refuse the NUL.
-    assert!(crate::strict_json::typed_from_slice::<std::collections::BTreeMap<String, String>>(br#"{"a":"x\u0000"}"#).is_err());
-    assert!(crate::strict_json::typed_from_slice::<std::collections::BTreeMap<String, String>>(br#"{"a\u0000":"x"}"#).is_err());
+    assert!(crate::strict_json::typed_from_slice::<std::collections::BTreeMap<String, String>>(br#"{"a":"x\u0000"}"#)
+        .is_err());
+    assert!(crate::strict_json::typed_from_slice::<std::collections::BTreeMap<String, String>>(br#"{"a\u0000":"x"}"#)
+        .is_err());
 }
 
 fn nul_863_strict_json_accepts_the_escape_text_and_other_controls() {
     assert_eq!(crate::strict_json::from_slice(br#""\\u0000""#).expect("backslash-u0000 text"), json!("\\u0000"));
-    assert_eq!(crate::strict_json::from_slice(br#"{"a":"x\u0001y\u001f"}"#).expect("other controls"), json!({"a": "x\u{1}y\u{1f}"}));
+    assert_eq!(
+        crate::strict_json::from_slice(br#"{"a":"x\u0001y\u001f"}"#).expect("other controls"),
+        json!({"a": "x\u{1}y\u{1f}"})
+    );
 }
 
 /// Verb input travels through the early repeat check and `/mcp` (`mcp_facet`): that pre-check must NOT
@@ -209,17 +228,33 @@ async fn nul_863_data_plane_put_refuses_u0000_and_stores_nothing() {
         ];
         for (i, (what, body)) in cases.iter().enumerate() {
             let path = format!("{t}/d{i}");
-            let r = rq(&st, "PUT", &put_json(&path), Some(&alice), Some("application/json"), &[], body.as_bytes().to_vec()).await;
+            let r =
+                rq(&st, "PUT", &put_json(&path), Some(&alice), Some("application/json"), &[], body.as_bytes().to_vec())
+                    .await;
             refused(&r, &format!("[{n}] PUT {what}"));
             let g = rq(&st, "GET", &put_json(&path), Some(&alice), None, &[], vec![]).await;
             assert_eq!(g.status, StatusCode::NOT_FOUND, "[{n}] {what}: a refused PUT stores nothing: {}", g.text());
-            assert!(st.store.get_attrs(&path).map(|m| m.is_empty()).unwrap_or(true), "[{n}] {what}: the store holds the refused write");
+            assert!(
+                st.store.get_attrs(&path).map(|m| m.is_empty()).unwrap_or(true),
+                "[{n}] {what}: the store holds the refused write"
+            );
         }
         // The refusal must not depend on the object existing: an existing object is unchanged.
         let path = format!("{t}/exists");
-        let ok = rq(&st, "PUT", &put_json(&path), Some(&alice), Some("application/json"), &[], br#"{"k":"keep"}"#.to_vec()).await;
+        let ok =
+            rq(&st, "PUT", &put_json(&path), Some(&alice), Some("application/json"), &[], br#"{"k":"keep"}"#.to_vec())
+                .await;
         assert_eq!(ok.status, StatusCode::CREATED, "[{n}] control PUT: {}", ok.text());
-        let r = rq(&st, "PUT", &put_json(&path), Some(&alice), Some("application/json"), &[], br#"{"k":"a\u0000b","other":"2"}"#.to_vec()).await;
+        let r = rq(
+            &st,
+            "PUT",
+            &put_json(&path),
+            Some(&alice),
+            Some("application/json"),
+            &[],
+            br#"{"k":"a\u0000b","other":"2"}"#.to_vec(),
+        )
+        .await;
         refused(&r, &format!("[{n}] PUT over an existing object"));
         let g = rq(&st, "GET", &put_json(&path), Some(&alice), None, &[], vec![]).await;
         assert_eq!(g.json["k"], "keep", "[{n}] a refused PUT changes nothing: {}", g.text());
@@ -232,7 +267,16 @@ async fn nul_863_anonymous_mutation_is_still_401_not_400() {
     for b in backends() {
         let st = state_on(b.store.clone());
         let t = tag();
-        let r = rq(&st, "PUT", &put_json(&format!("{t}/anon")), None, Some("application/json"), &[], br#"{"k":"a\u0000b"}"#.to_vec()).await;
+        let r = rq(
+            &st,
+            "PUT",
+            &put_json(&format!("{t}/anon")),
+            None,
+            Some("application/json"),
+            &[],
+            br#"{"k":"a\u0000b"}"#.to_vec(),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED, "[{}] {}", b.name, r.text());
     }
 }
@@ -259,10 +303,18 @@ async fn nul_863_url_path_with_percent_00_is_400_on_every_method() {
         ];
         for uri in uris.iter().filter(|u| u.contains("%00")) {
             for method in ["GET", "PUT", "DELETE", "OPTIONS", "POST", "PATCH"] {
-                let body = if method == "PUT" || method == "POST" || method == "PATCH" { br#"{"k":"v"}"#.to_vec() } else { vec![] };
+                let body = if method == "PUT" || method == "POST" || method == "PATCH" {
+                    br#"{"k":"v"}"#.to_vec()
+                } else {
+                    vec![]
+                };
                 let r = rq(&st, method, uri, Some(&alice), Some("application/json"), &[], body).await;
                 refused(&r, &format!("[{n}] {method} {uri}"));
-                assert!(!r.text().contains("%00") && !r.text().contains('\0'), "[{n}] {method} {uri}: the path is never echoed: {}", r.text());
+                assert!(
+                    !r.text().contains("%00") && !r.text().contains('\0'),
+                    "[{n}] {method} {uri}: the path is never echoed: {}",
+                    r.text()
+                );
             }
             // Before authentication, like the dot-segment rule: an anonymous caller learns the same.
             let r = rq(&st, "GET", uri, None, None, &[], vec![]).await;
@@ -293,14 +345,25 @@ async fn nul_863_deploy_refuses_u0000_in_upload_parameters() {
             ("verb verb part", format!("verb={t}/1:a%00b&kind=function&exec=public&lang=text/javascript")),
         ];
         for (what, q) in &cases {
-            let r = rq(&st, "POST", &format!("/v1/modules?{q}"), Some(&alice), Some("text/javascript"), &[], src.clone()).await;
+            let r =
+                rq(&st, "POST", &format!("/v1/modules?{q}"), Some(&alice), Some("text/javascript"), &[], src.clone())
+                    .await;
             refused(&r, &format!("[{n}] deploy {what}"));
         }
         let d = rq(&st, "GET", "/.well-known/restact", Some(&alice), None, &[], vec![]).await;
         assert_eq!(d.status, StatusCode::OK, "[{n}] discovery: {}", d.text());
         assert!(!d.text().contains(&t), "[{n}] a refused deploy left its verb in discovery");
         // Control: the same upload without U+0000 is not refused for that reason (it is 201, or 415 with no JS runner).
-        let r = rq(&st, "POST", &format!("/v1/modules?{base}&description=ok"), Some(&alice), Some("text/javascript"), &[], src.clone()).await;
+        let r = rq(
+            &st,
+            "POST",
+            &format!("/v1/modules?{base}&description=ok"),
+            Some(&alice),
+            Some("text/javascript"),
+            &[],
+            src.clone(),
+        )
+        .await;
         assert!(
             !r.text().contains("U+0000") && matches!(r.status.as_u16(), 201 | 415),
             "[{n}] control deploy: {} {}",
@@ -308,7 +371,16 @@ async fn nul_863_deploy_refuses_u0000_in_upload_parameters() {
             r.text()
         );
         // Ordering: the M3 401 precedes the parameter check.
-        let r = rq(&st, "POST", &format!("/v1/modules?{base}&description=a%00b"), None, Some("text/javascript"), &[], src.clone()).await;
+        let r = rq(
+            &st,
+            "POST",
+            &format!("/v1/modules?{base}&description=a%00b"),
+            None,
+            Some("text/javascript"),
+            &[],
+            src.clone(),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED, "[{n}] anonymous deploy: {}", r.text());
     }
 }
@@ -329,10 +401,28 @@ async fn nul_863_verb_policy_and_props_bodies_refuse_u0000() {
             ("props default", "props", r#"{"dataProperties":[{"name":"p","default":"a\u0000"}]}"#),
         ];
         for (what, leaf, body) in cases {
-            let r = rq(&st, "PUT", &format!("/v1/{t}/1:v/{leaf}"), Some(&alice), Some("application/json"), &[], body.as_bytes().to_vec()).await;
+            let r = rq(
+                &st,
+                "PUT",
+                &format!("/v1/{t}/1:v/{leaf}"),
+                Some(&alice),
+                Some("application/json"),
+                &[],
+                body.as_bytes().to_vec(),
+            )
+            .await;
             refused(&r, &format!("[{n}] {what}"));
         }
-        let r = rq(&st, "POST", &format!("/v1/{t}/1:v/rollback"), Some(&alice), Some("application/json"), &[], br#"{"sha256":"a\u0000"}"#.to_vec()).await;
+        let r = rq(
+            &st,
+            "POST",
+            &format!("/v1/{t}/1:v/rollback"),
+            Some(&alice),
+            Some("application/json"),
+            &[],
+            br#"{"sha256":"a\u0000"}"#.to_vec(),
+        )
+        .await;
         refused(&r, &format!("[{n}] rollback body"));
     }
 }
@@ -356,13 +446,28 @@ async fn nul_863_registrations_refuse_u0000() {
             let r = call(&st, "POST", "/v1/subscriptions", Some(&alice), Some(body)).await;
             refused_g(&r, &format!("[{n}] {what}"));
         }
-        let r = call(&st, "POST", "/v1/schedules", Some(&alice), Some(json!({"target": format!("{t}\u{0}/1:act"), "intervalSeconds": 10}))).await;
+        let r = call(
+            &st,
+            "POST",
+            "/v1/schedules",
+            Some(&alice),
+            Some(json!({"target": format!("{t}\u{0}/1:act"), "intervalSeconds": 10})),
+        )
+        .await;
         refused_g(&r, &format!("[{n}] schedule target"));
         // Nothing was recorded.
         let sl = call(&st, "GET", "/v1/schedules", Some(&alice), None).await;
-        assert!(!sl.text.contains("\\u0000") && !sl.text.contains(&t), "[{n}] a refused schedule is not listed: {}", sl.text);
+        assert!(
+            !sl.text.contains("\\u0000") && !sl.text.contains(&t),
+            "[{n}] a refused schedule is not listed: {}",
+            sl.text
+        );
         let l = call(&st, "GET", "/v1/subscriptions", Some(&alice), None).await;
-        assert!(!l.text.contains("\\u0000") && !l.text.contains(&t), "[{n}] a refused registration is not listed: {}", l.text);
+        assert!(
+            !l.text.contains("\\u0000") && !l.text.contains(&t),
+            "[{n}] a refused registration is not listed: {}",
+            l.text
+        );
     }
 }
 
@@ -375,7 +480,8 @@ async fn nul_863_grant_create_refuses_u0000_in_label_actor_and_snapshot() {
         let (alice, bob) = (uniq("alice"), uniq("bob"));
         let at = token(&alice);
 
-        let r = call(&st, "POST", "/v1/tokens/grants", Some(&at), Some(json!({"actor": bob, "label": "a\u{0}b"}))).await;
+        let r =
+            call(&st, "POST", "/v1/tokens/grants", Some(&at), Some(json!({"actor": bob, "label": "a\u{0}b"}))).await;
         refused_g(&r, &format!("[{n}] label"));
         let r = call(&st, "POST", "/v1/tokens/grants", Some(&at), Some(json!({"actor": format!("{bob}\u{0}")}))).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{n}] actor: {}", r.text);
@@ -403,7 +509,8 @@ async fn nul_863_grant_create_refuses_u0000_in_label_actor_and_snapshot() {
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] control create: {}", r.text);
         let id = r.json["id"].as_str().expect("grant id").to_string();
         let dirty = token_with(&alice, json!({"roles": ["user", "a\u{0}"]}));
-        let r = call(&st, "PATCH", &format!("/v1/tokens/grants/{id}"), Some(&dirty), Some(json!({"label": "renewed"}))).await;
+        let r = call(&st, "PATCH", &format!("/v1/tokens/grants/{id}"), Some(&dirty), Some(json!({"label": "renewed"})))
+            .await;
         refused_g(&r, &format!("[{n}] snapshot on renew"));
         let s = stored(&b.store, &id).expect("the grant is still stored");
         assert_eq!(s.snapshot.roles, vec!["user"], "[{n}] a refused renewal keeps the old snapshot");
@@ -455,7 +562,12 @@ fn interpreter() -> NativeHandler {
                 "rm" => line_of(ctx.remove(a(1))),
                 "rmat" => line_of(ctx.remove_at(a(1), a(2))),
                 "pub" => line_of(ctx.publish(a(1), a(2), a(3))),
-                "fail" => return Err(InvocationError { code: "probe-failed".into(), message: line["fail ".len().min(line.len())..].to_string() }),
+                "fail" => {
+                    return Err(InvocationError {
+                        code: "probe-failed".into(),
+                        message: line["fail ".len().min(line.len())..].to_string(),
+                    })
+                }
                 other => format!("ERR:invalid-input:unknown command {other}"),
             };
             out.push(res);
@@ -514,7 +626,12 @@ impl Fx {
     pub(super) fn run(&self, leaf: &str, script: &str) -> Vec<String> {
         let out = self
             .exec
-            .invoke(&format!("{}:run", self.path(leaf)), Some(VerbKind::Action), &principal("alice"), script.as_bytes().to_vec())
+            .invoke(
+                &format!("{}:run", self.path(leaf)),
+                Some(VerbKind::Action),
+                &principal("alice"),
+                script.as_bytes().to_vec(),
+            )
             .unwrap_or_else(|e| panic!("invoke failed: {e:?}\nscript: {script:?}"));
         String::from_utf8_lossy(&out).lines().map(String::from).collect()
     }
@@ -526,7 +643,9 @@ impl Fx {
 }
 
 fn assert_invalid_input_line(line: &str, what: &str) {
-    let rest = line.strip_prefix("ERR:invalid-input:").unwrap_or_else(|| panic!("{what}: expected an invalid-input refusal, got {line:?}"));
+    let rest = line
+        .strip_prefix("ERR:invalid-input:")
+        .unwrap_or_else(|| panic!("{what}: expected an invalid-input refusal, got {line:?}"));
     assert!(!rest.contains('\0'), "{what}: the message never echoes the value: {rest:?}");
 }
 
@@ -594,7 +713,10 @@ async fn nul_863_native_publish_refuses_a_nul_topic_but_allows_nul_in_event_data
             let out = f.run("o1", &format!("pub {topic} evt {{\"s\":\"a\\u0000b\"}}"));
             assert_eq!(out, vec!["ok"], "[{n}] event data with U+0000 is allowed");
             let (replay, _rx) = f.exec.event_bus().subscribe(&topic, 0);
-            assert!(replay.iter().any(|e| e.data.contains("a\\u0000b")), "[{n}] the event with U+0000 data was not published: {replay:?}");
+            assert!(
+                replay.iter().any(|e| e.data.contains("a\\u0000b")),
+                "[{n}] the event with U+0000 data was not published: {replay:?}"
+            );
         }
     }
 }
@@ -614,9 +736,14 @@ async fn nul_863_embedder_object_put_refuses_a_nul_property_name() {
             }
             other => panic!("[{n}] expected invalid-input, got {other:?}"),
         }
-        assert!(f.store.get_attrs(&path).map(|m| m.is_empty()).unwrap_or(true), "[{n}] a refused object_put stored something");
+        assert!(
+            f.store.get_attrs(&path).map(|m| m.is_empty()).unwrap_or(true),
+            "[{n}] a refused object_put stored something"
+        );
         // Control (the intercept): an ordinary name is written.
-        f.exec.object_put(&path, &principal("alice"), attrs("fine"), None).unwrap_or_else(|e| panic!("[{n}] control put: {e:?}"));
+        f.exec
+            .object_put(&path, &principal("alice"), attrs("fine"), None)
+            .unwrap_or_else(|e| panic!("[{n}] control put: {e:?}"));
         assert_eq!(f.attrs(&path)["fine"], "1", "[{n}]");
     }
 }
@@ -644,11 +771,29 @@ async fn nul_863_async_operation_error_settles_with_u0000_replaced() {
         with_pg_shared(&mut f.st, n, &mut spare);
         f.seed("o1").await;
         let route = format!("/v1/{}:run", f.path("o1"));
-        let r = rq(&f.st, "POST", &route, Some(&f.alice), Some("text/plain"), &[("prefer", "respond-async")], "fail a\0b".as_bytes().to_vec()).await;
+        let r = rq(
+            &f.st,
+            "POST",
+            &route,
+            Some(&f.alice),
+            Some("text/plain"),
+            &[("prefer", "respond-async")],
+            "fail a\0b".as_bytes().to_vec(),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::ACCEPTED, "[{n}] start: {}", r.text());
-        let id = r.json["name"].as_str().expect("name").strip_prefix("operations/").expect("operations/ prefix").to_string();
-        assert_eq!(r.json, serde_json::json!({"name": format!("operations/{id}"), "done": false}), "[{n}] the 202 body is the operation resource");
-        assert_eq!(r.headers.get("location").and_then(|v| v.to_str().ok()), Some(format!("/operations/{id}").as_str()), "[{n}] Location names the same id");
+        let id =
+            r.json["name"].as_str().expect("name").strip_prefix("operations/").expect("operations/ prefix").to_string();
+        assert_eq!(
+            r.json,
+            serde_json::json!({"name": format!("operations/{id}"), "done": false}),
+            "[{n}] the 202 body is the operation resource"
+        );
+        assert_eq!(
+            r.headers.get("location").and_then(|v| v.to_str().ok()),
+            Some(format!("/operations/{id}").as_str()),
+            "[{n}] Location names the same id"
+        );
         let mut done = Value::Null;
         for _ in 0..200 {
             let p = rq(&f.st, "GET", &format!("/operations/{id}"), Some(&f.alice), None, &[], vec![]).await;
@@ -658,7 +803,10 @@ async fn nul_863_async_operation_error_settles_with_u0000_replaced() {
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        assert!(done["done"] == true, "[{n}] the operation never settled (on PostgreSQL a U+0000 in the error left it running forever)");
+        assert!(
+            done["done"] == true,
+            "[{n}] the operation never settled (on PostgreSQL a U+0000 in the error left it running forever)"
+        );
         let text = done.to_string();
         assert!(!text.contains("\\u0000"), "[{n}] the recorded error still holds U+0000: {text}");
         assert!(text.contains('\u{fffd}'), "[{n}] U+0000 becomes U+FFFD in the recorded error: {text}");
@@ -675,7 +823,16 @@ async fn nul_863_control_other_controls_and_escape_text_round_trip() {
         let alice = token(&uniq("alice"));
         let path = format!("{}/ctl", tag());
         let body = json!({"a": "x\u{1}y", "b": "p\u{1f}q", "c": "m\nn\to", "t": "\\u0000", "nested": {"k": ["\\u0000", "\u{7f}"]}});
-        let r = rq(&st, "PUT", &put_json(&path), Some(&alice), Some("application/json"), &[], body.to_string().into_bytes()).await;
+        let r = rq(
+            &st,
+            "PUT",
+            &put_json(&path),
+            Some(&alice),
+            Some("application/json"),
+            &[],
+            body.to_string().into_bytes(),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text());
         let g = rq(&st, "GET", &put_json(&path), Some(&alice), None, &[], vec![]).await;
         assert_eq!(g.status, StatusCode::OK, "[{n}] {}", g.text());
@@ -692,7 +849,8 @@ async fn nul_863_control_blob_bytes_with_a_zero_byte_round_trip() {
         let alice = token(&uniq("alice"));
         let path = format!("{}/blob", tag());
         let bytes = vec![0x61u8, 0x00, 0x62, 0x00];
-        let r = rq(&st, "PUT", &put_json(&path), Some(&alice), Some("application/octet-stream"), &[], bytes.clone()).await;
+        let r =
+            rq(&st, "PUT", &put_json(&path), Some(&alice), Some("application/octet-stream"), &[], bytes.clone()).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] a blob PUT with a 0x00 byte: {}", r.text());
         let g = rq(&st, "GET", &put_json(&path), Some(&alice), None, &[], vec![]).await;
         assert_eq!(g.status, StatusCode::OK, "[{n}]");
@@ -709,7 +867,16 @@ async fn nul_863_control_verb_input_with_u0000_reaches_the_verb() {
         // A function with `?input=%00` (the query is verb input, never refused) and an action whose body holds the escape.
         let r = rq(&f.st, "GET", &format!("/v1/{o}:frun?input=%00"), Some(&f.alice), None, &[], vec![]).await;
         assert_eq!(r.status, StatusCode::OK, "[{n}] function ?input=%00: {}", r.text());
-        let r = rq(&f.st, "POST", &format!("/v1/{o}:run"), Some(&f.alice), Some("application/json"), &[], br#"{"x":"\u0000"}"#.to_vec()).await;
+        let r = rq(
+            &f.st,
+            "POST",
+            &format!("/v1/{o}:run"),
+            Some(&f.alice),
+            Some("application/json"),
+            &[],
+            br#"{"x":"\u0000"}"#.to_vec(),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::OK, "[{n}] action body with U+0000: {}", r.text());
         // The verb actually ran (the interpreter answers its unknown-command line), so 200 is not a shortcut.
         assert!(r.text().contains("unknown command"), "[{n}] the verb did not receive the input: {}", r.text());
@@ -734,8 +901,15 @@ async fn nul_863_control_legacy_stored_u0000_still_loads_and_does_not_block_othe
         let g = rq(&st, "GET", &put_json(&path), Some(&alice), None, &[], vec![]).await;
         assert_eq!(g.status, StatusCode::OK, "[{n}] a legacy object still loads: {}", g.text());
         assert_eq!(g.json["old"], "a\u{0}b", "[{n}] the legacy value reads back");
-        let r = rq(&st, "PUT", &put_json(&path), Some(&alice), Some("application/json"), &[], br#"{"fresh":"1"}"#.to_vec()).await;
-        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] a write of another member is not re-validated against stored data: {}", r.text());
+        let r =
+            rq(&st, "PUT", &put_json(&path), Some(&alice), Some("application/json"), &[], br#"{"fresh":"1"}"#.to_vec())
+                .await;
+        assert_eq!(
+            r.status,
+            StatusCode::NO_CONTENT,
+            "[{n}] a write of another member is not re-validated against stored data: {}",
+            r.text()
+        );
         let g = rq(&st, "GET", &put_json(&path), Some(&alice), None, &[], vec![]).await;
         assert_eq!(g.json["fresh"], "1", "[{n}]");
         assert_eq!(g.json["old"], "a\u{0}b", "[{n}] the legacy member survives the merge");

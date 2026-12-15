@@ -146,7 +146,8 @@ fn zero_or_garbage_event_bounds_refuse_boot() {
     for var in ["RESTACT_EVENT_MAX_DATA_BYTES", "RESTACT_EVENT_RING_MAX_BYTES"] {
         for bad in ["0", "abc", "-1", "1.5", ""] {
             let (stderr, status) = c7a_host::spawn_expect_exit(&[(var, bad)], Duration::from_secs(20));
-            let status = status.unwrap_or_else(|| panic!("{var}={bad:?} must refuse boot, not serve; stderr:\n{stderr}"));
+            let status =
+                status.unwrap_or_else(|| panic!("{var}={bad:?} must refuse boot, not serve; stderr:\n{stderr}"));
             assert!(!status.success(), "{var}={bad:?} must exit non-zero; stderr:\n{stderr}");
             assert!(stderr.contains(var), "{var}={bad:?}: stderr must name the variable:\n{stderr}");
         }
@@ -190,7 +191,9 @@ fn gap_on_resume(isolation: bool) {
         }
         text
     };
-    let names = |t: &str| -> Vec<String> { t.lines().filter_map(|l| l.strip_prefix("event:")).map(|s| s.trim().to_string()).collect() };
+    let names = |t: &str| -> Vec<String> {
+        t.lines().filter_map(|l| l.strip_prefix("event:")).map(|s| s.trim().to_string()).collect()
+    };
     let fresh = sse(None);
     assert!(!names(&fresh).contains(&"gap".to_string()), "a fresh subscriber gets no gap: {:?}", names(&fresh));
     let first_id: String = fresh.lines().find_map(|l| l.strip_prefix("id:")).unwrap().trim().to_string();
@@ -243,7 +246,11 @@ fn invocation_total(isolation: bool) {
     let (code, rc) = run_loop(&host, TOPIC, 3000, 60 * 1024);
     assert_eq!((code, rc.as_str()), (413, "payload-too-large"), "isolation={isolation}");
     let names = replay_names(&host);
-    assert!(names.len() <= 4, "the topic retains at most its ring budget: {} events (isolation={isolation})", names.len());
+    assert!(
+        names.len() <= 4,
+        "the topic retains at most its ring budget: {} events (isolation={isolation})",
+        names.len()
+    );
 }
 both_backends!(an_invocations_published_total_is_bounded, invocation_total);
 
@@ -252,7 +259,11 @@ fn long_topic(isolation: bool) {
     setup(&host);
     setup_loop(&host);
     let ok = format!("evt645/{}", "t".repeat(1024 - "evt645/".len()));
-    assert_eq!(run_loop(&host, &ok, 1, 8), (200, String::new()), "a 1024-byte topic is accepted (isolation={isolation})");
+    assert_eq!(
+        run_loop(&host, &ok, 1, 8),
+        (200, String::new()),
+        "a 1024-byte topic is accepted (isolation={isolation})"
+    );
     let over = format!("{ok}t");
     assert_eq!(run_loop(&host, &over, 1, 8), (422, "invalid-input".to_string()), "isolation={isolation}");
 }
@@ -261,7 +272,8 @@ both_backends!(a_topic_over_1024_bytes_is_refused, long_topic);
 #[test]
 fn zero_or_garbage_total_bound_refuses_boot() {
     for bad in ["0", "abc", "-1", "1.5", ""] {
-        let (stderr, status) = c7a_host::spawn_expect_exit(&[("RESTACT_EVENT_TOTAL_MAX_BYTES", bad)], Duration::from_secs(20));
+        let (stderr, status) =
+            c7a_host::spawn_expect_exit(&[("RESTACT_EVENT_TOTAL_MAX_BYTES", bad)], Duration::from_secs(20));
         let status = status.unwrap_or_else(|| panic!("{bad:?} must refuse boot; stderr:\n{stderr}"));
         assert!(!status.success());
         assert!(stderr.contains("RESTACT_EVENT_TOTAL_MAX_BYTES"), "{bad:?}: {stderr}");
@@ -299,7 +311,10 @@ fn hook_shares_the_total(isolation: bool) {
     let verb = names.iter().filter(|n| n.starts_with('v')).count();
     let hook = names.iter().filter(|n| n.starts_with('h')).count();
     assert_eq!(verb, 3, "the verb's own events fit the total: {names:?} (isolation={isolation})");
-    assert!(hook <= 1, "the hook shares the verb's total, so most of its events are refused: {names:?} (isolation={isolation})");
+    assert!(
+        hook <= 1,
+        "the hook shares the verb's total, so most of its events are refused: {names:?} (isolation={isolation})"
+    );
 }
 both_backends!(a_hook_shares_its_invocations_published_total, hook_shares_the_total);
 
@@ -308,13 +323,20 @@ const FILL_THEN_WRITE: &str = r#"function invoke(i){ var sizes = [4096, 1024, 25
 /// The host's own lifecycle events are not the verb's to spend: a verb that has used its whole publish
 /// total still has its object write announced, on both backends.
 fn lifecycle_event_survives_a_full_total(isolation: bool) {
-    let Some(host) = start(isolation, &[("RESTACT_EVENT_RING_MAX_BYTES", "65536"), ("RESTACT_EVENT_MAX_DATA_BYTES", "32768")]) else { return };
+    let Some(host) =
+        start(isolation, &[("RESTACT_EVENT_RING_MAX_BYTES", "65536"), ("RESTACT_EVENT_MAX_DATA_BYTES", "32768")])
+    else {
+        return;
+    };
     setup(&host);
     deploy(&host, "evt645/t:fill", FILL_THEN_WRITE);
     let r = http().post(&format!("{}/v1/evt645/t:fill", host.base)).send("{}");
     assert_eq!(c7a_host::status_of(r), 200, "isolation={isolation}");
     let names = replay_names(&host);
-    assert!(names.iter().any(|n| n == "onChange"), "the write's onChange is on the stream: {names:?} (isolation={isolation})");
+    assert!(
+        names.iter().any(|n| n == "onChange"),
+        "the write's onChange is on the stream: {names:?} (isolation={isolation})"
+    );
 }
 both_backends!(a_full_publish_total_does_not_swallow_the_lifecycle_event, lifecycle_event_survives_a_full_total);
 

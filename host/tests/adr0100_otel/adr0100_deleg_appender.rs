@@ -48,9 +48,12 @@ fn request(actor: Option<(&str, &str)>, marker: &str) {
 
 #[test]
 fn the_log_appender_carries_the_delegated_actor_and_grant_id() {
-    crate::run_in_fresh_process("adr0100_deleg_appender::the_log_appender_carries_the_delegated_actor_and_grant_id", || {
-        the_log_appender_carries_the_delegated_actor_and_grant_id_inner();
-    });
+    crate::run_in_fresh_process(
+        "adr0100_deleg_appender::the_log_appender_carries_the_delegated_actor_and_grant_id",
+        || {
+            the_log_appender_carries_the_delegated_actor_and_grant_id_inner();
+        },
+    );
 }
 
 fn the_log_appender_carries_the_delegated_actor_and_grant_id_inner() {

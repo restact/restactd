@@ -31,8 +31,18 @@ fn rc(r: &R) -> &str {
 /// The alias answers exactly what the canonical spelling does: the status, the problem code, and a success
 /// body byte for byte. (A problem body's `instance` may legitimately differ, so it is not compared.)
 fn same(n: &str, what: &str, canonical: &R, alias: &R) {
-    assert_eq!(alias.status, canonical.status, "[{n}] {what}: status\n  canonical: {}\n  alias: {}", canonical.text, alias.text);
-    assert_eq!(rc(alias), rc(canonical), "[{n}] {what}: restact_code\n  canonical: {}\n  alias: {}", canonical.text, alias.text);
+    assert_eq!(
+        alias.status, canonical.status,
+        "[{n}] {what}: status\n  canonical: {}\n  alias: {}",
+        canonical.text, alias.text
+    );
+    assert_eq!(
+        rc(alias),
+        rc(canonical),
+        "[{n}] {what}: restact_code\n  canonical: {}\n  alias: {}",
+        canonical.text,
+        alias.text
+    );
     if canonical.status.is_success() {
         assert_eq!(alias.text, canonical.text, "[{n}] {what}: body");
     }
@@ -79,15 +89,35 @@ async fn va1482_the_alias_invokes_a_function_and_an_action_like_the_canonical_sp
         deploy(&st, "alice", &format!("{t}:ax"), "kind=action&exec=public", &returns("act-out")).await;
         for who in [Some("alice"), Some("bob"), None] {
             let c = req(&st, "GET", &format!("{t}:fx"), who).await;
-            assert_eq!((c.status, c.text.as_str()), (StatusCode::OK, "fn-out"), "[{n}] control GET {who:?}: {}", c.text);
+            assert_eq!(
+                (c.status, c.text.as_str()),
+                (StatusCode::OK, "fn-out"),
+                "[{n}] control GET {who:?}: {}",
+                c.text
+            );
             same(n, &format!("GET {who:?}"), &c, &req(&st, "GET", &format!("{t}/:fx"), who).await);
             let c = req(&st, "POST", &format!("{t}:ax"), who).await;
-            assert_eq!((c.status, c.text.as_str()), (StatusCode::OK, "act-out"), "[{n}] control POST {who:?}: {}", c.text);
+            assert_eq!(
+                (c.status, c.text.as_str()),
+                (StatusCode::OK, "act-out"),
+                "[{n}] control POST {who:?}: {}",
+                c.text
+            );
             same(n, &format!("POST {who:?}"), &c, &req(&st, "POST", &format!("{t}/:ax"), who).await);
         }
         // A wrong method is refused the same way on both spellings.
-        same(n, "POST on a function", &req(&st, "POST", &format!("{t}:fx"), Some("alice")).await, &req(&st, "POST", &format!("{t}/:fx"), Some("alice")).await);
-        same(n, "GET on an action", &req(&st, "GET", &format!("{t}:ax"), Some("alice")).await, &req(&st, "GET", &format!("{t}/:ax"), Some("alice")).await);
+        same(
+            n,
+            "POST on a function",
+            &req(&st, "POST", &format!("{t}:fx"), Some("alice")).await,
+            &req(&st, "POST", &format!("{t}/:fx"), Some("alice")).await,
+        );
+        same(
+            n,
+            "GET on an action",
+            &req(&st, "GET", &format!("{t}:ax"), Some("alice")).await,
+            &req(&st, "GET", &format!("{t}/:ax"), Some("alice")).await,
+        );
     });
 }
 
@@ -95,7 +125,9 @@ async fn va1482_the_alias_on_an_id_bound_route_names_the_same_object() {
     each_backend!(n, st, t, {
         let src = r#"function invoke(i){ return JSON.stringify({p: obj.path(), k: obj.get("k")}); }"#;
         deploy(&st, "alice", &format!("{t}/{{id}}:x"), "kind=action&exec=public&object=allow", src).await;
-        let r = raw(&st, "PUT", &format!("/v1/{t}/7"), Some(&token("alice")), Some("application/json"), r#"{"k":"seven"}"#).await;
+        let r =
+            raw(&st, "PUT", &format!("/v1/{t}/7"), Some(&token("alice")), Some("application/json"), r#"{"k":"seven"}"#)
+                .await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] seed: {}", r.text);
         let c = req(&st, "POST", &format!("{t}/7:x"), Some("alice")).await;
         assert_eq!(c.status, StatusCode::OK, "[{n}] control: {}", c.text);
@@ -103,7 +135,12 @@ async fn va1482_the_alias_on_an_id_bound_route_names_the_same_object() {
         assert_eq!(c.json["k"], "seven", "[{n}] control: the bound object's data: {}", c.text);
         let a = req(&st, "POST", &format!("{t}/7/:x"), Some("alice")).await;
         same(n, "id-bound alias", &c, &a);
-        assert_eq!(a.json["p"], format!("{t}/7"), "[{n}] the alias binds the concrete object, not `{t}/7/`: {}", a.text);
+        assert_eq!(
+            a.json["p"],
+            format!("{t}/7"),
+            "[{n}] the alias binds the concrete object, not `{t}/7/`: {}",
+            a.text
+        );
     });
 }
 
@@ -131,13 +168,28 @@ async fn va1482_a_deploy_through_the_alias_creates_the_canonical_route_and_a_sec
             let t = t.to_string();
             async move {
                 let d = raw(&st, "GET", "/.well-known/restact", Some(&token("alice")), None, "").await;
-                d.json["verbs"].as_array().expect("verbs").iter().filter_map(|v| v["route"].as_str()).filter(|r| r.starts_with(&t)).map(String::from).collect::<Vec<_>>()
+                d.json["verbs"]
+                    .as_array()
+                    .expect("verbs")
+                    .iter()
+                    .filter_map(|v| v["route"].as_str())
+                    .filter(|r| r.starts_with(&t))
+                    .map(String::from)
+                    .collect::<Vec<_>>()
             }
         };
         let modules = |route: String, src: String| {
             let (st, alice) = (st.clone(), alice.clone());
             async move {
-                raw(&st, "POST", &format!("/v1/modules?verb={route}&kind=action&exec=public&lang=text/javascript&wall_ms=30000"), Some(&alice), Some(JS), &src).await
+                raw(
+                    &st,
+                    "POST",
+                    &format!("/v1/modules?verb={route}&kind=action&exec=public&lang=text/javascript&wall_ms=30000"),
+                    Some(&alice),
+                    Some(JS),
+                    &src,
+                )
+                .await
             }
         };
         // `POST /v1/modules?verb=` through the alias creates the canonical route.
@@ -145,13 +197,22 @@ async fn va1482_a_deploy_through_the_alias_creates_the_canonical_route_and_a_sec
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] deploy through the alias: {}", r.text);
         assert_eq!(routes(&st, &t).await, vec![format!("{t}:pv")], "[{n}] discovery lists one canonical route");
         let c = req(&st, "POST", &format!("{t}:pv"), Some("alice")).await;
-        assert_eq!((c.status, c.text.as_str()), (StatusCode::OK, "one"), "[{n}] the canonical spelling reaches it: {}", c.text);
+        assert_eq!(
+            (c.status, c.text.as_str()),
+            (StatusCode::OK, "one"),
+            "[{n}] the canonical spelling reaches it: {}",
+            c.text
+        );
         // A repeat deploy through the canonical spelling is answered as a repeat through the alias would be.
         let again = modules(format!("{t}:pv"), returns("two")).await;
         assert!(again.status.is_success(), "[{n}] a second deploy through the canonical spelling: {}", again.text);
         assert_eq!(routes(&st, &t).await, vec![format!("{t}:pv")], "[{n}] still one route after the second deploy");
         let r = modules(format!("{t}/:pv"), returns("three")).await;
-        assert_eq!(r.status, again.status, "[{n}] a repeat deploy through the alias is answered like one through the canonical spelling: {}", r.text);
+        assert_eq!(
+            r.status, again.status,
+            "[{n}] a repeat deploy through the alias is answered like one through the canonical spelling: {}",
+            r.text
+        );
         assert_eq!(routes(&st, &t).await, vec![format!("{t}:pv")], "[{n}] no twin route after an alias deploy");
         // `PUT :verb/code` replaces through either spelling.
         let r = raw(&st, "PUT", &format!("/v1/{t}/:pv/code"), Some(&alice), Some(JS), &returns("four")).await;
@@ -171,11 +232,28 @@ async fn va1482_delete_and_policy_writes_through_the_alias_hit_the_canonical_rou
         let alice = token("alice");
         deploy(&st, "alice", &format!("{t}:dv"), "kind=function&exec=owner", &returns("x")).await;
         // Bob is refused until the policy opens, and the alias spelling of the policy write opens it.
-        assert_ne!(req(&st, "GET", &format!("{t}:dv"), Some("bob")).await.status, StatusCode::OK, "[{n}] control: bob is refused");
-        let r = req_tok(&st, "PUT", &format!("{t}/:dv/policy"), Some(&alice), Some("application/json"), r#"{"execute":"public"}"#).await;
+        assert_ne!(
+            req(&st, "GET", &format!("{t}:dv"), Some("bob")).await.status,
+            StatusCode::OK,
+            "[{n}] control: bob is refused"
+        );
+        let r = req_tok(
+            &st,
+            "PUT",
+            &format!("{t}/:dv/policy"),
+            Some(&alice),
+            Some("application/json"),
+            r#"{"execute":"public"}"#,
+        )
+        .await;
         assert!(r.status.is_success(), "[{n}] policy through the alias: {}", r.text);
         let c = req(&st, "GET", &format!("{t}:dv"), Some("bob")).await;
-        assert_eq!((c.status, c.text.as_str()), (StatusCode::OK, "x"), "[{n}] the policy landed on the canonical route: {}", c.text);
+        assert_eq!(
+            (c.status, c.text.as_str()),
+            (StatusCode::OK, "x"),
+            "[{n}] the policy landed on the canonical route: {}",
+            c.text
+        );
         let r = req_tok(&st, "DELETE", &format!("{t}/:dv/code"), Some(&alice), None, "").await;
         assert!(r.status.is_success(), "[{n}] DELETE through the alias: {}", r.text);
         let c = req(&st, "GET", &format!("{t}:dv"), Some("alice")).await;
@@ -194,7 +272,11 @@ async fn va1482_a_verb_policy_decides_the_alias_as_it_decides_the_canonical_spel
             let a = req(&st, "POST", &format!("{t}/:pv"), who).await;
             same(n, &format!("execute={who:?}"), &c, &a);
             if !allowed {
-                assert!(!a.text.contains("secret-out"), "[{n}] the alias ran a verb the canonical spelling refuses {who:?}: {}", a.text);
+                assert!(
+                    !a.text.contains("secret-out"),
+                    "[{n}] the alias ran a verb the canonical spelling refuses {who:?}: {}",
+                    a.text
+                );
             }
         }
     });
@@ -204,7 +286,9 @@ async fn va1482_an_object_policy_decides_an_alias_on_a_bound_verb_as_it_decides_
     each_backend!(n, st, t, {
         let src = r#"function invoke(i){ return "got:" + String(obj.get("k")); }"#;
         deploy(&st, "alice", &format!("{t}/{{id}}:peek"), "kind=action&exec=public&object=allow", src).await;
-        let pol: Value = serde_json::from_str(r#"{"read":["owner"],"write":["owner"],"delete":["owner"],"inherit":false}"#).expect("policy");
+        let pol: Value =
+            serde_json::from_str(r#"{"read":["owner"],"write":["owner"],"delete":["owner"],"inherit":false}"#)
+                .expect("policy");
         let body = json!({"k": "topsecret", "$policy": pol}).to_string();
         let r = raw(&st, "PUT", &format!("/v1/{t}/7"), Some(&token("alice")), Some("application/json"), &body).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] seed: {}", r.text);
@@ -214,7 +298,11 @@ async fn va1482_an_object_policy_decides_an_alias_on_a_bound_verb_as_it_decides_
             let c = req(&st, "POST", &format!("{t}/7:peek"), who).await;
             assert!(!c.text.contains("topsecret"), "[{n}] control: {who:?} must not read it: {}", c.text);
             let a = req(&st, "POST", &format!("{t}/7/:peek"), who).await;
-            assert!(!a.text.contains("topsecret"), "[{n}] BYPASS: the alias read an owner-only object for {who:?}: {}", a.text);
+            assert!(
+                !a.text.contains("topsecret"),
+                "[{n}] BYPASS: the alias read an owner-only object for {who:?}: {}",
+                a.text
+            );
             same(n, &format!("object read policy, {who:?}"), &c, &a);
         }
         same(n, "owner", &c0, &req(&st, "POST", &format!("{t}/7/:peek"), Some("alice")).await);
@@ -230,7 +318,15 @@ async fn va1482_a_readers_matcher_gates_the_alias_as_it_gates_the_canonical_spel
         let put = |p: String, pol: &'static str| {
             let st = st.clone();
             async move {
-                let r = raw(&st, "PUT", &format!("/v1/{p}"), Some(&token("alice")), Some("application/json"), &format!(r#"{{"k":"v","$policy":{pol}}}"#)).await;
+                let r = raw(
+                    &st,
+                    "PUT",
+                    &format!("/v1/{p}"),
+                    Some(&token("alice")),
+                    Some("application/json"),
+                    &format!(r#"{{"k":"v","$policy":{pol}}}"#),
+                )
+                .await;
                 assert_eq!(r.status, StatusCode::CREATED, "seed {p}: {}", r.text);
             }
         };
@@ -242,7 +338,15 @@ async fn va1482_a_readers_matcher_gates_the_alias_as_it_gates_the_canonical_spel
             let pol = req(&st, "GET", &format!("{route}/policy"), Some("alice")).await;
             let mut body = pol.json.clone();
             body["execute"] = json!([format!("readers:{obj}")]);
-            let r = req_tok(&st, "PUT", &format!("{route}/policy"), Some(&token("alice")), Some("application/json"), &body.to_string()).await;
+            let r = req_tok(
+                &st,
+                "PUT",
+                &format!("{route}/policy"),
+                Some(&token("alice")),
+                Some("application/json"),
+                &body.to_string(),
+            )
+            .await;
             assert!(r.status.is_success(), "[{n}] readers policy setup: {}", r.text);
             let c = req(&st, "POST", &format!("{t}{name}:rv"), Some("bob")).await;
             assert_eq!(c.status == StatusCode::OK, bob_ok, "[{n}] control readers:{obj}: {}", c.text);
@@ -280,7 +384,9 @@ async fn va1482_a_path_scoped_sub_token_gets_nothing_more_through_the_alias() {
         let alice = token("alice");
         deploy(&st, "alice", &format!("{t}:fx"), "kind=function&exec=public", &returns("fn-out")).await;
         deploy(&st, "alice", &format!("{t}:ax"), "kind=action&exec=public", &returns("act-out")).await;
-        let r = raw(&st, "PUT", &format!("/v1/{t}"), Some(&alice), Some("application/json"), r#"{"seed":"objectdata"}"#).await;
+        let r =
+            raw(&st, "PUT", &format!("/v1/{t}"), Some(&alice), Some("application/json"), r#"{"seed":"objectdata"}"#)
+                .await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] seed: {}", r.text);
         let m = call(&st, "POST", "/v1/tokens/sub", Some(&alice), Some(json!({"prefix": t}))).await;
         assert_eq!(m.status, StatusCode::OK, "[{n}] mint: {}", m.text);
@@ -300,7 +406,11 @@ async fn va1482_a_path_scoped_sub_token_gets_nothing_more_through_the_alias() {
             assert_eq!(c.status, StatusCode::FORBIDDEN, "[{n}] control {m} {canon}: {}", c.text);
             let a = req_tok(&st, m, &alias, Some(&sub), ctype, &returns("evil")).await;
             same(n, &format!("sub-token {m} {alias}"), &c, &a);
-            assert!(!a.text.contains("objectdata") && !a.text.contains("fn-out") && !a.text.contains("act-out"), "[{n}] {m} {alias} leaked: {}", a.text);
+            assert!(
+                !a.text.contains("objectdata") && !a.text.contains("fn-out") && !a.text.contains("act-out"),
+                "[{n}] {m} {alias} leaked: {}",
+                a.text
+            );
         }
         let g = req(&st, "GET", &format!("{t}:new"), Some("alice")).await;
         assert_ne!(g.status, StatusCode::OK, "[{n}] the sub-token deployed nothing: {}", g.text);
@@ -314,9 +424,17 @@ async fn va1482_a_read_only_delegation_admits_the_alias_exactly_as_it_admits_the
         deploy(&st, "alice", &format!("{t}:ax"), "kind=action&exec=public", &returns("act-out")).await;
         let g = create(&st, &alice, "bob", json!({"read_only": true})).await;
         let id = g["id"].as_str().expect("grant id").to_string();
-        let dt = ok(xchg(&st, &id, &token("bob"), ACCESS_TYPE).await).json["access_token"].as_str().expect("access_token").to_string();
+        let dt = ok(xchg(&st, &id, &token("bob"), ACCESS_TYPE).await).json["access_token"]
+            .as_str()
+            .expect("access_token")
+            .to_string();
         let c = req_tok(&st, "GET", &format!("{t}:fx"), Some(&dt), None, "").await;
-        assert_eq!((c.status, c.text.as_str()), (StatusCode::OK, "fn-out"), "[{n}] control: a read-only grant may read a function: {}", c.text);
+        assert_eq!(
+            (c.status, c.text.as_str()),
+            (StatusCode::OK, "fn-out"),
+            "[{n}] control: a read-only grant may read a function: {}",
+            c.text
+        );
         same(n, "delegated GET", &c, &req_tok(&st, "GET", &format!("{t}/:fx"), Some(&dt), None, "").await);
         for (m, canon, alias, ctype) in [
             ("POST", format!("{t}:ax"), format!("{t}/:ax"), None),
@@ -326,7 +444,12 @@ async fn va1482_a_read_only_delegation_admits_the_alias_exactly_as_it_admits_the
         ] {
             let body = if ctype == Some(JS) { returns("evil") } else { r#"{"execute":"public"}"#.to_string() };
             let c = req_tok(&st, m, &canon, Some(&dt), ctype, &body).await;
-            assert_eq!((c.status, rc(&c)), (StatusCode::FORBIDDEN, "delegation-bound"), "[{n}] control {m} {canon}: {}", c.text);
+            assert_eq!(
+                (c.status, rc(&c)),
+                (StatusCode::FORBIDDEN, "delegation-bound"),
+                "[{n}] control {m} {canon}: {}",
+                c.text
+            );
             let a = req_tok(&st, m, &alias, Some(&dt), ctype, &body).await;
             same(n, &format!("delegated {m} {alias}"), &c, &a);
         }
@@ -339,7 +462,12 @@ async fn va1482_a_read_only_delegation_admits_the_alias_exactly_as_it_admits_the
 /// reach the same gate.
 fn strict_state(store: Arc<dyn Store>, runner: &str) -> Arc<AppState> {
     let exec = crate::wasm_exec::WasmtimeExecutor::new(store.clone()).expect("executor");
-    let st = crate::tests::http_tests::mk_state_bound(Arc::new(exec), Some(SECRET.to_vec()), Default::default(), ObjectBinding::Strict);
+    let st = crate::tests::http_tests::mk_state_bound(
+        Arc::new(exec),
+        Some(SECRET.to_vec()),
+        Default::default(),
+        ObjectBinding::Strict,
+    );
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.store = store;
     let st = Arc::new(st);
@@ -353,12 +481,29 @@ async fn va1482_the_object_binding_gate_sees_the_canonical_object_for_an_alias_d
         let n = b.name;
         let st = strict_state(b.store.clone(), &runner);
         let t = tag();
-        let r = raw(&st, "PUT", &format!("/v1/{t}"), Some(&token("alice")), Some("application/json"), r#"{"k":"v"}"#).await;
+        let r =
+            raw(&st, "PUT", &format!("/v1/{t}"), Some(&token("alice")), Some("application/json"), r#"{"k":"v"}"#).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] alice's object: {}", r.text);
         let bob = token("bob");
-        let c = raw(&st, "POST", &format!("/v1/modules?verb={t}:zy&kind=function&lang=text/javascript"), Some(&bob), Some(JS), &returns("evil")).await;
+        let c = raw(
+            &st,
+            "POST",
+            &format!("/v1/modules?verb={t}:zy&kind=function&lang=text/javascript"),
+            Some(&bob),
+            Some(JS),
+            &returns("evil"),
+        )
+        .await;
         assert!(!c.status.is_success(), "[{n}] control: bob may not define a verb on alice's object: {}", c.text);
-        let a = raw(&st, "POST", &format!("/v1/modules?verb={t}/:zy&kind=function&lang=text/javascript"), Some(&bob), Some(JS), &returns("evil")).await;
+        let a = raw(
+            &st,
+            "POST",
+            &format!("/v1/modules?verb={t}/:zy&kind=function&lang=text/javascript"),
+            Some(&bob),
+            Some(JS),
+            &returns("evil"),
+        )
+        .await;
         same(n, "strict-binding POST modules by a non-owner", &c, &a);
         for z in ["zy"] {
             let g = req(&st, "GET", &format!("{t}:{z}"), Some("alice")).await;
@@ -375,8 +520,19 @@ async fn va1482_a_second_verb_segment_is_501_for_every_method_and_before_authent
         let good = token("alice");
         // Control: authentication still runs on a well-formed path, so the 501s below are the order of refusals.
         let c = req_tok(&st, "GET", &format!("{t}:x"), Some("not-a-jwt"), None, "").await;
-        assert_eq!(c.status, StatusCode::UNAUTHORIZED, "[{n}] control: a bad credential is 401 on a single-verb path: {}", c.text);
-        for tail in [format!("{t}:x/:y"), format!("{t}:x/meta/:y"), format!("{t}/:x/:y"), format!("{t}:x:y"), format!("{t}:x/code/:y")] {
+        assert_eq!(
+            c.status,
+            StatusCode::UNAUTHORIZED,
+            "[{n}] control: a bad credential is 401 on a single-verb path: {}",
+            c.text
+        );
+        for tail in [
+            format!("{t}:x/:y"),
+            format!("{t}:x/meta/:y"),
+            format!("{t}/:x/:y"),
+            format!("{t}:x:y"),
+            format!("{t}:x/code/:y"),
+        ] {
             for m in ["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"] {
                 for (cred, tok) in [("none", None), ("bad", Some("not-a-jwt")), ("good", Some(good.as_str()))] {
                     let ctype = matches!(m, "PUT" | "POST" | "PATCH").then_some("application/json");
@@ -418,7 +574,12 @@ async fn va1482_a_path_whose_first_segment_is_a_verb_is_an_unbound_verb_on_the_r
         let name = format!("rt{t}");
         deploy(&st, "op", &format!(":{name}"), "kind=action&exec=public", &returns("root-out")).await;
         let c = req(&st, "POST", &format!(":{name}"), Some("alice")).await;
-        assert_eq!((c.status, c.text.as_str()), (StatusCode::OK, "root-out"), "[{n}] `/v1/:{name}` is the root verb: {}", c.text);
+        assert_eq!(
+            (c.status, c.text.as_str()),
+            (StatusCode::OK, "root-out"),
+            "[{n}] `/v1/:{name}` is the root verb: {}",
+            c.text
+        );
         let m = req(&st, "GET", &format!(":{name}/meta"), Some("op")).await;
         assert_eq!(m.status, StatusCode::OK, "[{n}] its meta: {}", m.text);
         // A second verb after it is refused like any other.
@@ -433,7 +594,11 @@ async fn va1482_a_path_whose_first_segment_is_a_verb_is_an_unbound_verb_on_the_r
 fn va1482_a_declared_call_to_one_spelling_admits_the_other() {
     use crate::wasm_exec::call_allowed;
     // `calls=` entries are stored canonical (the deploy joins the alias), so a declared spelling is joined here too.
-    let set = |s: &[&str]| s.iter().map(|x| crate::registry::join_verb_alias(x).into_owned()).collect::<std::collections::HashSet<String>>();
+    let set = |s: &[&str]| {
+        s.iter()
+            .map(|x| crate::registry::join_verb_alias(x).into_owned())
+            .collect::<std::collections::HashSet<String>>()
+    };
     for (declared, target) in [
         ("a:x", "a/:x"),
         ("a/:x", "a:x"),
@@ -455,7 +620,11 @@ async fn va1482_compose_reaches_a_route_through_either_spelling_when_the_other_i
     each_backend!(n, st, t, {
         deploy(&st, "alice", &format!("{t}:cx"), "kind=function&exec=public", &returns("callee")).await;
         deploy(&st, "alice", &format!("{t}:other"), "kind=function&exec=public", &returns("other")).await;
-        let composer = |target: &str| format!(r#"function invoke(i){{ try {{ return "ok:" + compose("{target}", ""); }} catch(e) {{ return "err:" + String(e.message).split("\u0001").pop(); }} }}"#);
+        let composer = |target: &str| {
+            format!(
+                r#"function invoke(i){{ try {{ return "ok:" + compose("{target}", ""); }} catch(e) {{ return "err:" + String(e.message).split("\u0001").pop(); }} }}"#
+            )
+        };
         // (declared, composed): all four pairings of the two spellings, plus a negative.
         let cases = [
             (format!("{t}:cx"), format!("{t}:cx"), true),
@@ -467,10 +636,22 @@ async fn va1482_compose_reaches_a_route_through_either_spelling_when_the_other_i
         for (i, (declared, composed, want)) in cases.iter().enumerate() {
             let hop = format!("{t}h{i}");
             // `calls=` is a deploy parameter; the deploy stores it canonical.
-            deploy(&st, "alice", &format!("{hop}:go"), &format!("kind=action&exec=public&calls={declared}"), &composer(composed)).await;
+            deploy(
+                &st,
+                "alice",
+                &format!("{hop}:go"),
+                &format!("kind=action&exec=public&calls={declared}"),
+                &composer(composed),
+            )
+            .await;
             let r = req(&st, "POST", &format!("{hop}:go"), Some("alice")).await;
             assert_eq!(r.status, StatusCode::OK, "[{n}] {declared} -> {composed}: {}", r.text);
-            assert_eq!(r.text.starts_with("ok:callee"), *want, "[{n}] declared {declared:?}, composed {composed:?}: {}", r.text);
+            assert_eq!(
+                r.text.starts_with("ok:callee"),
+                *want,
+                "[{n}] declared {declared:?}, composed {composed:?}: {}",
+                r.text
+            );
         }
     });
 }
@@ -482,14 +663,17 @@ async fn va1482_an_alias_cannot_plant_a_root_scope_verb_for_a_non_operator() {
     each_backend!(n, st, t, {
         let bob = token("bob");
         let mut seen = Vec::new();
-        for route in ["{id}/:get".to_string(), "{id}:get".to_string(), format!("{{id}}/{t}/:get"), "{id}/:onCreate".to_string()] {
+        for route in
+            ["{id}/:get".to_string(), "{id}:get".to_string(), format!("{{id}}/{t}/:get"), "{id}/:onCreate".to_string()]
+        {
             let q = format!("/v1/modules?verb={route}&kind=function&exec=public&lang=text/javascript&wall_ms=30000");
             let r = raw(&st, "POST", &q, Some(&bob), Some(JS), &returns("HIJACKED")).await;
             assert_eq!(r.status, StatusCode::FORBIDDEN, "[{n}] POST modules verb={route}: {}", r.text);
             seen.push(route);
         }
         let d = raw(&st, "GET", "/.well-known/restact", Some(&token("alice")), None, "").await;
-        let routes: Vec<&str> = d.json["verbs"].as_array().expect("verbs").iter().filter_map(|v| v["route"].as_str()).collect();
+        let routes: Vec<&str> =
+            d.json["verbs"].as_array().expect("verbs").iter().filter_map(|v| v["route"].as_str()).collect();
         assert!(!routes.iter().any(|r| r.starts_with("{id}")), "[{n}] nothing was stored for {seen:?}: {routes:?}");
         let r = req(&st, "GET", &format!("{t}x:get"), Some("alice")).await;
         assert!(!r.text.contains("HIJACKED"), "[{n}] no root accessor runs: {}", r.text);
@@ -505,10 +689,21 @@ async fn va1482_empty_segment_spellings_run_nothing_the_canonical_spelling_refus
     each_backend!(n, st, t, {
         deploy(&st, "alice", &format!("{t}:pv"), "kind=action&exec=owner", &returns("secret-out")).await;
         let mut seen = Vec::new();
-        for tail in [format!("{t}//:pv"), format!("{t}/:pv/"), format!("/{t}/:pv"), "/:pv".to_string(), format!("{t}//:pv/code"), format!("{t}/:pv//code")] {
+        for tail in [
+            format!("{t}//:pv"),
+            format!("{t}/:pv/"),
+            format!("/{t}/:pv"),
+            "/:pv".to_string(),
+            format!("{t}//:pv/code"),
+            format!("{t}/:pv//code"),
+        ] {
             for who in [Some("bob"), None] {
                 let r = req(&st, "POST", &tail, who).await;
-                assert!(!r.text.contains("secret-out"), "[{n}] POST /v1/{tail} ran an owner-only verb for {who:?}: {}", r.text);
+                assert!(
+                    !r.text.contains("secret-out"),
+                    "[{n}] POST /v1/{tail} ran an owner-only verb for {who:?}: {}",
+                    r.text
+                );
                 if who == Some("bob") {
                     seen.push(format!("{tail} -> {} {}", r.status, rc(&r)));
                 }

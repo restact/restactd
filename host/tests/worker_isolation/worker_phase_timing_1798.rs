@@ -52,7 +52,10 @@ fn request(port: u16, method: &str, path: &str, content_type: &str, body: &[u8])
     let mut s = TcpStream::connect(("127.0.0.1", port)).ok()?;
     s.set_read_timeout(Some(Duration::from_secs(60))).ok()?;
     let ct = if content_type.is_empty() { String::new() } else { format!("Content-Type: {content_type}\r\n") };
-    let head = format!("{method} {path} HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n{ct}Content-Length: {}\r\n\r\n", body.len());
+    let head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n{ct}Content-Length: {}\r\n\r\n",
+        body.len()
+    );
     s.write_all(head.as_bytes()).ok()?;
     s.write_all(body).ok()?;
     let mut raw = Vec::new();
@@ -91,7 +94,12 @@ fn start_with(timing: Option<&str>, extra: &[(&str, &str)]) -> Host {
     let mut child = cmd.spawn().expect("spawn restactd");
     // The port is the one the OS bound, read off the boot line; the drain also keeps stdout for the tests that assert on it.
     let (stdout, reader) = bound_port::spawn_reader(child.stdout.take().unwrap());
-    let port = bound_port::wait_for_bound_port_logged(&mut child, &stdout, &dir.path().join("host.err"), Duration::from_secs(60));
+    let port = bound_port::wait_for_bound_port_logged(
+        &mut child,
+        &stdout,
+        &dir.path().join("host.err"),
+        Duration::from_secs(60),
+    );
     let mut host = Host { child, port, dir, stdout, stdout_reader: Some(reader) };
     let end = Instant::now() + Duration::from_secs(60);
     loop {
@@ -130,13 +138,23 @@ fn parse(text: &str) -> (Vec<Line>, Vec<String>) {
         let kv: Option<BTreeMap<String, String>> =
             l.split(' ').skip(1).map(|p| p.split_once('=').map(|(k, v)| (k.to_string(), v.to_string()))).collect();
         match (ok, kv) {
-            (true, Some(kv)) if ["side", "worker", "phase", "at_us", "dur_us"].iter().all(|k| kv.get(*k).is_some_and(|v| v.parse::<u64>().is_ok() || *k == "side" || *k == "phase")) => {
+            (true, Some(kv))
+                if ["side", "worker", "phase", "at_us", "dur_us"]
+                    .iter()
+                    .all(|k| kv.get(*k).is_some_and(|v| v.parse::<u64>().is_ok() || *k == "side" || *k == "phase")) =>
+            {
                 let num = |k: &str| kv[k].parse::<u64>().unwrap_or(0);
                 let mut extra = kv.clone();
                 for k in ["side", "worker", "phase", "at_us", "dur_us"] {
                     extra.remove(k);
                 }
-                lines.push(Line { side: kv["side"].clone(), worker: num("worker") as u32, phase: kv["phase"].clone(), at_us: num("at_us"), extra });
+                lines.push(Line {
+                    side: kv["side"].clone(),
+                    worker: num("worker") as u32,
+                    phase: kv["phase"].clone(),
+                    at_us: num("at_us"),
+                    extra,
+                });
             }
             _ => bad.push(l.to_string()),
         }
@@ -144,10 +162,23 @@ fn parse(text: &str) -> (Vec<Line>, Vec<String>) {
     (lines, bad)
 }
 
-const PARENT_PHASES: &[&str] = &["prepare", "command", "spawn", "request_write", "exchange", "exit_wait", "reap", "settle"];
+const PARENT_PHASES: &[&str] =
+    &["prepare", "command", "spawn", "request_write", "exchange", "exit_wait", "reap", "settle"];
 const WORKER_PHASES: &[&str] = &[
-    "total", "read_request", "confine", "store_open", "store_manifests", "store_index", "engine_init", "registry_list",
-    "registry_restore", "registry_blob_read", "executor_build", "invoke", "code_check_read", "reply",
+    "total",
+    "read_request",
+    "confine",
+    "store_open",
+    "store_manifests",
+    "store_index",
+    "engine_init",
+    "registry_list",
+    "registry_restore",
+    "registry_blob_read",
+    "executor_build",
+    "invoke",
+    "code_check_read",
+    "reply",
 ];
 
 /// Every worker pid in the log has each listed phase once on its side.
@@ -201,7 +232,11 @@ fn on_each_side_writes_one_parseable_line_per_phase_on_stderr_only_and_the_answe
     let restore = mine.iter().find(|l| l.phase == "registry_blob_read").unwrap();
     assert!(restore.extra.contains_key("n") && restore.extra.contains_key("bytes"), "{:?}", restore.extra);
     let total = mine.iter().find(|l| l.side == "worker" && l.phase == "total").unwrap();
-    assert!(total.extra.get("peak_rss_kb").is_some_and(|v| v.parse::<u64>().is_ok_and(|kb| kb > 0)), "{:?}", total.extra);
+    assert!(
+        total.extra.get("peak_rss_kb").is_some_and(|v| v.parse::<u64>().is_ok_and(|kb| kb > 0)),
+        "{:?}",
+        total.extra
+    );
     // The parent starts its spawn before the worker reads its request.
     let spawn = mine.iter().find(|l| l.side == "parent" && l.phase == "spawn").unwrap();
     let read = mine.iter().find(|l| l.side == "worker" && l.phase == "read_request").unwrap();
@@ -216,7 +251,8 @@ fn in_the_json_log_format_each_phase_is_one_object_whose_message_is_the_line() {
     assert!(!out.contains("restact-phase"), "a phase line reached stdout:\n{out}");
     let mut messages = Vec::new();
     for l in err.lines().filter(|l| l.contains("restact-phase")) {
-        let ev: serde_json::Value = serde_json::from_str(l).unwrap_or_else(|e| panic!("not one JSON object ({e}): {l}"));
+        let ev: serde_json::Value =
+            serde_json::from_str(l).unwrap_or_else(|e| panic!("not one JSON object ({e}): {l}"));
         assert_eq!(ev["target"], "restact.phase", "{l}");
         assert_eq!(ev["level"], "INFO", "{l}");
         messages.push(ev["message"].as_str().unwrap_or_else(|| panic!("no message: {l}")).to_string());
@@ -266,13 +302,15 @@ fn concurrent_isolated_calls_write_whole_lines_and_every_worker_has_every_phase_
 
 /// The component path the benchmark measures: a deployed Wasm verb asks the parent for its artifact.
 fn a_component_verb_reports_the_artifact_phases_on_both_sides() {
-    let wasm = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/word-count-sdk/target/wasm32-wasip2/release/word_count_sdk.wasm");
+    let wasm = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../examples/word-count-sdk/target/wasm32-wasip2/release/word_count_sdk.wasm");
     let Ok(bytes) = std::fs::read(&wasm) else {
         eprintln!("skipped: {} is not built", wasm.display());
         return;
     };
     let host = start(Some("1"));
-    let (status, body) = request(host.port, "POST", "/v1/modules?verb=bench:a&kind=action", "application/wasm", &bytes).expect("deploy answers");
+    let (status, body) = request(host.port, "POST", "/v1/modules?verb=bench:a&kind=action", "application/wasm", &bytes)
+        .expect("deploy answers");
     assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
     let mut answer = Vec::new();
     for _ in 0..2 {
@@ -325,7 +363,5 @@ fn worker_phase_timing_1798_batch_02() {
 
 #[test]
 fn worker_phase_timing_1798_batch_03() {
-    batch!(
-        a_component_verb_reports_the_artifact_phases_on_both_sides,
-    );
+    batch!(a_component_verb_reports_the_artifact_phases_on_both_sides,);
 }

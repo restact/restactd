@@ -247,7 +247,14 @@ impl HostProc {
         // Own the child from here on (restact#544): a panic below unwinds through this
         // struct's `Drop`, which kills and reaps exactly this pid, so a boot that times out
         // leaves no orphan holding the descriptors (a `flock`, say) it inherited.
-        let mut h = Self { child, base: String::new(), log, reader: Some(reader), stdout_reader: Some(stdout_reader), data: None };
+        let mut h = Self {
+            child,
+            base: String::new(),
+            log,
+            reader: Some(reader),
+            stdout_reader: Some(stdout_reader),
+            data: None,
+        };
         let port = bound_port::wait_for_bound_port(&mut h.child, &stdout_log, &h.log, Duration::from_secs(45));
         h.base = format!("http://127.0.0.1:{port}");
         let deadline = Instant::now() + Duration::from_secs(45);
@@ -279,11 +286,7 @@ impl HostProc {
 
     /// `kill -TERM <pid>` — by PID, never by name (never `pkill`).
     pub fn sigterm(&self) {
-        let st = Command::new("kill")
-            .arg("-TERM")
-            .arg(self.pid().to_string())
-            .status()
-            .expect("run kill -TERM");
+        let st = Command::new("kill").arg("-TERM").arg(self.pid().to_string()).status().expect("run kill -TERM");
         assert!(st.success(), "kill -TERM {} failed: {st}", self.pid());
     }
 
@@ -304,11 +307,7 @@ impl HostProc {
     }
 
     pub fn put(&self, path: &str, body: &str) -> u16 {
-        status_of(
-            http().put(&format!("{}{path}", self.base))
-                .header("Content-Type", "application/json")
-                .send(body),
-        )
+        status_of(http().put(&format!("{}{path}", self.base)).header("Content-Type", "application/json").send(body))
     }
 
     pub fn get(&self, path: &str) -> u16 {
@@ -320,7 +319,8 @@ impl HostProc {
     }
 
     pub fn deploy_js(&self, route: &str, kind: &str, src: &str) -> u16 {
-        let req = http().post(&format!("{}/v1/modules", self.base))
+        let req = http()
+            .post(&format!("{}/v1/modules", self.base))
             .header("Content-Type", "text/javascript")
             .query("verb", route)
             .query("kind", kind)
@@ -414,8 +414,7 @@ pub fn js_runner_path() -> Option<PathBuf> {
         }
     }
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let default =
-        manifest.join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+    let default = manifest.join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
     default.exists().then_some(default)
 }
 
@@ -438,12 +437,7 @@ pub fn require_js_runner() -> Option<PathBuf> {
 
 /// The 1-minute load average, or `None` if unreadable.
 pub fn loadavg1() -> Option<f64> {
-    std::fs::read_to_string("/proc/loadavg")
-        .ok()?
-        .split_whitespace()
-        .next()?
-        .parse()
-        .ok()
+    std::fs::read_to_string("/proc/loadavg").ok()?.split_whitespace().next()?.parse().ok()
 }
 
 /// Every `fatal:`-opened line.

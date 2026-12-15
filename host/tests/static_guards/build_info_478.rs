@@ -21,10 +21,7 @@ fn override_accepts_7_12_and_40_hex_truncated_to_12() {
 }
 
 fn override_keeps_dirty_and_treats_empty_as_unset() {
-    assert_eq!(
-        buildinfo::parse_override(&format!("{SHA}-dirty")).unwrap(),
-        Some(format!("{}-dirty", &SHA[..12]))
-    );
+    assert_eq!(buildinfo::parse_override(&format!("{SHA}-dirty")).unwrap(), Some(format!("{}-dirty", &SHA[..12])));
     assert_eq!(buildinfo::parse_override("").unwrap(), None);
 }
 
@@ -62,8 +59,7 @@ fn vcs_info_malformed_or_missing_sha_gives_none() {
 }
 
 fn features_are_sorted_lowercase_and_exclude_default() {
-    let v = ["CARGO_FEATURE_POSTGRES", "CARGO_FEATURE_DEFAULT", "CARGO_FEATURE_OTEL"]
-        .map(String::from);
+    let v = ["CARGO_FEATURE_POSTGRES", "CARGO_FEATURE_DEFAULT", "CARGO_FEATURE_OTEL"].map(String::from);
     assert_eq!(buildinfo::format_features(v), "otel,postgres");
     assert_eq!(buildinfo::format_features(["CARGO_FEATURE_FOO_BAR".to_string()]), "foo-bar");
     assert_eq!(buildinfo::format_features(Vec::<String>::new()), "none");
@@ -115,7 +111,20 @@ fn version_token_mismatch_fails_naming_both_values() {
 }
 
 fn version_token_rejects_malformed_values() {
-    for bad in ["v0.1.0", "0.1", "1", "0.1.0.0", "0.1.x", "01.2.3", " 0.1.0", "0.1.0\n", "0.1.0-", "latest", "dev", "0.1.0+build"] {
+    for bad in [
+        "v0.1.0",
+        "0.1",
+        "1",
+        "0.1.0.0",
+        "0.1.x",
+        "01.2.3",
+        " 0.1.0",
+        "0.1.0\n",
+        "0.1.0-",
+        "latest",
+        "dev",
+        "0.1.0+build",
+    ] {
         // pkg equal to the value, so only the shape check can reject it.
         let e = buildinfo::version_token(Some(bad), bad, false).expect_err(&format!("{bad:?} must be rejected"));
         assert!(e.contains("RESTACT_RELEASE_VERSION"), "{bad:?}: error names the variable: {e}");

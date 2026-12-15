@@ -12,9 +12,9 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 use crate::app_state::AppState;
-use crate::tests::grants_tests::{token, uniq};
 use crate::http_verb::{HttpDecl, HttpVerbsConfig, Redirects};
 use crate::registry::VerbInfo;
+use crate::tests::grants_tests::{token, uniq};
 use crate::tests::sec_principal_tests::{build, Cfg};
 
 fn schema() -> Value {
@@ -31,7 +31,11 @@ fn state_with(cfg: Option<HttpVerbsConfig>) -> Arc<AppState> {
 }
 
 fn names(v: &Value) -> Vec<String> {
-    v.as_array().unwrap_or_else(|| panic!("expected an array, got {v}")).iter().map(|s| s.as_str().expect("string").to_string()).collect()
+    v.as_array()
+        .unwrap_or_else(|| panic!("expected an array, got {v}"))
+        .iter()
+        .map(|s| s.as_str().expect("string").to_string())
+        .collect()
 }
 
 fn decl(headers: &[&str], produces: &[&str], redirects: Redirects) -> HttpDecl {
@@ -88,10 +92,7 @@ fn http() -> Option<HttpDecl> {
 }
 
 fn world_and_interfaces(vi: &VerbInfo) -> (String, Vec<String>) {
-    let both = [
-        crate::discovery::verb_descriptor_json(vi),
-        crate::discovery::verb_descriptor_redacted(vi),
-    ];
+    let both = [crate::discovery::verb_descriptor_json(vi), crate::discovery::verb_descriptor_redacted(vi)];
     let first = &both[0]["capabilities"];
     assert_eq!(first["world"], both[1]["capabilities"]["world"], "full and redacted renderings agree");
     let ifaces = names(&first["interfaces"]);
@@ -200,14 +201,21 @@ fn a_verb_that_is_not_an_http_verb_keeps_its_world_and_lists_neither_interface()
 // ---- the descriptor's httpVerb --------------------------------------------------------------
 
 fn the_descriptor_carries_the_declaration_with_the_produces_type_first() {
-    let mut vi = script_verb(&[], Some(decl(&["x-b", "x-a"], &["text/csv", "text/html", "application/xml"], Redirects::SameOrigin)));
+    let mut vi = script_verb(
+        &[],
+        Some(decl(&["x-b", "x-a"], &["text/csv", "text/html", "application/xml"], Redirects::SameOrigin)),
+    );
     vi.produces = Some("text/html".to_string());
     for d in [crate::discovery::verb_descriptor_json(&vi), crate::discovery::verb_descriptor_redacted(&vi)] {
         let h = &d["httpVerb"];
         let mut headers = names(&h["requestHeaders"]);
         headers.sort();
         assert_eq!(headers, ["x-a", "x-b"], "{d}");
-        assert_eq!(names(&h["produces"]), ["text/html", "text/csv", "application/xml"], "the produces type first, once: {d}");
+        assert_eq!(
+            names(&h["produces"]),
+            ["text/html", "text/csv", "application/xml"],
+            "the produces type first, once: {d}"
+        );
         assert_eq!(h["redirects"], "same-origin", "{d}");
         assert!(h.get("verify").is_none(), "an unverified verb has no verify member: {d}");
     }
@@ -255,7 +263,10 @@ fn an_http_verb_descriptor_satisfies_the_x_restact_schema() {
     assert_eq!(hv["additionalProperties"], json!(false), "the pin needs a strict httpVerb");
     let worlds = names(&schema["$defs"]["world"]["enum"]);
     let verbs = [
-        wasm_verb(&["host", "identity", "object", "request", "response"], Some(decl(&["x-a"], &["text/csv"], Redirects::ListedOrigins))),
+        wasm_verb(
+            &["host", "identity", "object", "request", "response"],
+            Some(decl(&["x-a"], &["text/csv"], Redirects::ListedOrigins)),
+        ),
         script_verb(&["object", "compose", "event"], Some(decl(&["x-a", "x-b"], &[], Redirects::SameOrigin))),
         script_verb(&[], http()),
     ];
@@ -277,7 +288,9 @@ fn an_http_verb_descriptor_satisfies_the_x_restact_schema() {
             assert!(headers.len() <= 16, "{d}");
             for n in &headers {
                 assert!(
-                    !n.is_empty() && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "!#$%&'*+.^_`|~-".contains(c)),
+                    !n.is_empty()
+                        && n.chars()
+                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "!#$%&'*+.^_`|~-".contains(c)),
                     "header name `{n}` breaks the schema pattern: {d}"
                 );
             }
@@ -334,11 +347,19 @@ fn the_advertised_ceiling_never_lists_a_header_the_server_reads_identity_from() 
     let identity = ["X-Auth-Subject", "Accept-Language"]
         .map(|n| IdentityHeader { name: n.to_string(), source: "RESTACT_TRUSTED_IDENTITY_HEADER" })
         .to_vec();
-    let vals = crate::http_verb::EnvValues { handlers: Some("1"), request_headers: Some("x-ok"), identity, ..Default::default() };
+    let vals = crate::http_verb::EnvValues {
+        handlers: Some("1"),
+        request_headers: Some("x-ok"),
+        identity,
+        ..Default::default()
+    };
     let cfg = crate::http_verb::config_from_values(&vals).expect("parses").expect("on");
     let st = state_with(Some(cfg));
     let ceiling = names(&crate::discovery::service_config_json(&st)["httpVerbs"]["requestHeaders"]);
-    assert!(ceiling.contains(&"x-ok".to_string()) && ceiling.contains(&"accept".to_string()), "control: the rest is listed: {ceiling:?}");
+    assert!(
+        ceiling.contains(&"x-ok".to_string()) && ceiling.contains(&"accept".to_string()),
+        "control: the rest is listed: {ceiling:?}"
+    );
     for id in ["x-auth-subject", "accept-language"] {
         assert!(!ceiling.contains(&id.to_string()), "{id} carries identity here and is never advertised: {ceiling:?}");
     }
@@ -453,7 +474,8 @@ async fn declared_request_headers_are_header_parameters_and_undeclared_ones_are_
     let p = uniq("t11");
     let op = operation(&st, &format!("{p}:hdrs"), "kind=function&http=true&request_headers=x-a").await;
     let params = op["parameters"].as_array().expect("parameters");
-    let headers: Vec<&str> = params.iter().filter(|x| x["in"] == "header").map(|x| x["name"].as_str().expect("name")).collect();
+    let headers: Vec<&str> =
+        params.iter().filter(|x| x["in"] == "header").map(|x| x["name"].as_str().expect("name")).collect();
     assert_eq!(headers, ["x-a"], "only the declared field is a header parameter: {params:?}");
     let hp = params.iter().find(|x| x["name"] == "x-a").expect("x-a");
     assert_eq!(hp["required"], json!(false), "a header a verb may read is optional: {hp}");
@@ -486,11 +508,18 @@ async fn an_accessor_operation_lists_only_the_statuses_its_name_admits() {
     for (name, kind, created, no_content) in cases {
         let s = statuses(&operation(&st, &format!("{p}/%7Bid%7D:{name}"), &format!("kind={kind}&http=true")).await);
         assert_eq!(s.contains(&"201".to_string()), created, "{name}: 201 is listed only for create: {s:?}");
-        assert_eq!(s.contains(&"204".to_string()), no_content, "{name}: 204 is listed only for create, update, set and delete: {s:?}");
+        assert_eq!(
+            s.contains(&"204".to_string()),
+            no_content,
+            "{name}: 204 is listed only for create, update, set and delete: {s:?}"
+        );
         for ok in ["200", "400", "403", "404", "409", "410", "415", "422"] {
             assert!(s.contains(&ok.to_string()), "{name}: baseline {ok} is listed: {s:?}");
         }
-        assert!(!s.contains(&"302".to_string()) && !s.contains(&"303".to_string()), "{name}: an accessor never redirects: {s:?}");
+        assert!(
+            !s.contains(&"302".to_string()) && !s.contains(&"303".to_string()),
+            "{name}: an accessor never redirects: {s:?}"
+        );
     }
 }
 
@@ -499,7 +528,9 @@ async fn an_accessor_operation_lists_only_the_statuses_its_name_admits() {
 async fn accept_and_content_type_are_not_header_parameters() {
     let st = state_with(Some(HttpVerbsConfig::for_test(&["accept", "content-type", "x-a"], &[], false)));
     let p = uniq("t11");
-    let op = operation(&st, &format!("{p}:mediahdrs"), "kind=function&http=true&request_headers=accept,content-type,x-a").await;
+    let op =
+        operation(&st, &format!("{p}:mediahdrs"), "kind=function&http=true&request_headers=accept,content-type,x-a")
+            .await;
     let headers: Vec<String> = op["parameters"]
         .as_array()
         .expect("parameters")
@@ -516,7 +547,9 @@ async fn a_redirect_response_declares_a_location_header() {
     let p = uniq("t11");
     for (verb, kind, code) in [("fnloc", "function", "302"), ("actloc", "action", "303")] {
         let op = operation(&st, &format!("{p}:{verb}"), &format!("kind={kind}&http=true&redirects=same-origin")).await;
-        let h = op["responses"][code]["headers"].as_object().unwrap_or_else(|| panic!("{code} declares `headers`: {}", op["responses"][code]));
+        let h = op["responses"][code]["headers"]
+            .as_object()
+            .unwrap_or_else(|| panic!("{code} declares `headers`: {}", op["responses"][code]));
         assert!(h.keys().any(|k| k.eq_ignore_ascii_case("location")), "{code} declares Location: {h:?}");
     }
 }

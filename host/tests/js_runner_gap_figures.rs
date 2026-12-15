@@ -125,7 +125,8 @@ struct Row {
 
 fn measure(c: &'static Class) -> Row {
     let sh = shared().expect("RESTACT_REQUIRE_JS=1 and a built runner");
-    let src = format!("function invoke(i){{ {} log('hot'); {} {TAIL} log('end'); return 'done'; }}", c.setup, c.hot).replace("WIDE", WIDE);
+    let src = format!("function invoke(i){{ {} log('hot'); {} {TAIL} log('end'); return 'done'; }}", c.setup, c.hot)
+        .replace("WIDE", WIDE);
     let r: Run = run(sh, &src, &Opts { fuel: FUEL, ..Opts::default() });
     let Some(hot) = r.logs.iter().find(|l| l.0 == "hot") else {
         return Row { c, gap: 0, lower_bound: true, reads: 0, note: format!("operands not built: {:?}", r.outcome) };
@@ -181,10 +182,21 @@ fn table(rows: &[Row], sha: &str) -> String {
         civil_date()
     );
     for r in rows {
-        let cell = if r.lower_bound { format!("at least {} (no read closes the stretch)", fmt_m(r.gap)) } else { fmt_m(r.gap) };
+        let cell = if r.lower_bound {
+            format!("at least {} (no read closes the stretch)", fmt_m(r.gap))
+        } else {
+            fmt_m(r.gap)
+        };
         let cf = human(r.gap as f64 * CF_NS_PER_FUEL);
         let cf = if r.lower_bound { format!("at least {cf}") } else { cf };
-        s.push_str(&format!("| {} | {} | {} | {} | {} |\n", r.c.class, r.c.issue, r.c.workload.replace('|', "\\|"), cell, cf));
+        s.push_str(&format!(
+            "| {} | {} | {} | {} | {} |\n",
+            r.c.class,
+            r.c.issue,
+            r.c.workload.replace('|', "\\|"),
+            cell,
+            cf
+        ));
     }
     s.push_str("\nThe Cloudflare column assumes the issue's scale: one tick costs about 90 us there and the empty loop makes a tick every 0.5M fuel. It is an estimate, not a measurement on Cloudflare.\n");
     s
@@ -197,7 +209,10 @@ fn gap_figures() {
     let sh = shared().expect("a built runner (scripts/build-js-runner.sh)");
     let rows: Vec<Row> = CLASSES.iter().map(measure).collect();
     for r in &rows {
-        eprintln!("gap {:>11} fuel, {} reads, lower_bound {}, {} | {} {} {}", r.gap, r.reads, r.lower_bound, r.note, r.c.issue, r.c.class, r.c.workload);
+        eprintln!(
+            "gap {:>11} fuel, {} reads, lower_bound {}, {} | {} {} {}",
+            r.gap, r.reads, r.lower_bound, r.note, r.c.issue, r.c.class, r.c.workload
+        );
     }
     let md = table(&rows, &sh.sha256);
     if let Ok(p) = std::env::var("RESTACT_JS_GAP_REPORT") {
@@ -205,7 +220,8 @@ fn gap_figures() {
     }
     if let Ok(p) = std::env::var("RESTACT_JS_GAP_README") {
         let text = std::fs::read_to_string(&p).unwrap();
-        let (a, b) = (text.find(BEGIN).expect("begin marker in the README"), text.find(END).expect("end marker in the README"));
+        let (a, b) =
+            (text.find(BEGIN).expect("begin marker in the README"), text.find(END).expect("end marker in the README"));
         assert!(a < b, "markers out of order");
         let out = format!("{}{BEGIN}\n{md}{}", &text[..a], &text[b..]);
         std::fs::write(&p, out).unwrap();

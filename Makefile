@@ -134,7 +134,7 @@ coverage-functional: ## FUNCTIONAL (black-box) line coverage — instruments the
 	./scripts/coverage-functional.sh
 
 .PHONY: clippy
-clippy: ## Clippy across the workspace (warnings are errors) — the enforced style gate
+clippy: ## Clippy across the workspace (warnings are errors); with fmt-check, one of the two style gates
 	cargo clippy --workspace --all-targets -- -D warnings
 
 .PHONY: clippy-openbao clippy-postgres
@@ -275,6 +275,26 @@ check-loopback-publish: ## Fail when a compose file or a container command in th
 check-loopback-publish-selftest: ## Selftest of check-loopback-publish: each open publish fires; a loopback publish or one with authentication passes
 	./scripts/check-loopback-publish-selftest.sh
 
+.PHONY: fmt fmt-check
+# The crates outside the Cargo workspace; the one list that fmt and fmt-check share. The wasm-runner pair's
+# calibrated inputs stay unformatted until its next calibration (#1743); check-fmt-skips-pair guards that.
+FMT_MANIFESTS = sdk/rust/Cargo.toml $(filter-out examples/wasm-runner/Cargo.toml,$(wildcard examples/*/Cargo.toml))
+
+fmt: ## Format every Rust crate with rustfmt: the workspace, sdk/rust and every examples/* crate but the wasm-runner pair's inputs
+	cargo fmt --all
+	@for m in $(FMT_MANIFESTS); do cargo fmt --manifest-path "$$m" || exit 1; done
+
+fmt-check: ## Fail if any Rust source is not rustfmt-formatted: the workspace, sdk/rust and every examples/* crate but the wasm-runner pair's inputs
+	cargo fmt --all --check
+	@for m in $(FMT_MANIFESTS); do cargo fmt --check --manifest-path "$$m" || exit 1; done
+
+.PHONY: check-fmt-skips-pair check-fmt-skips-pair-selftest
+check-fmt-skips-pair: ## Fail when make fmt would reformat a wasm-runner pair input, which would void its calibration
+	FMT_MANIFESTS="$(FMT_MANIFESTS)" ./scripts/ci/check-fmt-skips-pair.sh
+
+check-fmt-skips-pair-selftest: ## Self-test of check-fmt-skips-pair: a manifest list that includes the wasm-runner crate is refused
+	FMT_MANIFESTS="$(FMT_MANIFESTS)" ./scripts/ci/test-fmt-skips-pair.sh
+
 .PHONY: check-wallclock-elapsed check-wallclock-elapsed-selftest check-suite-run-dirs check-suite-run-dirs-selftest run-dir-selftest
 check-suite-run-dirs: ## Fail when a black-box suite names a fixed path under /tmp or ${TMPDIR:-/tmp} instead of keeping per-run files in one mktemp -d directory
 	./scripts/ci/check-suite-run-dirs.sh
@@ -393,7 +413,7 @@ image-release-mode-test: ## Release mode of the image scripts: scratch fixture i
 
 # The static gates, shared by ci-static and ci so the two lists cannot drift. adr-check stays out:
 # both targets run it LAST, so an ADR typo never hides clippy or test results.
-STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test check-lanes otel-tests-test bootstrap-test image-check-test quickjs-watch-selftest check-quickjs-vendor check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-image-pins-resolve-test check-playwright-image-test check-no-apt-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test workflow-lint check-runner-routing check-static-gates release-static check-host-wit check-host-wit-selftest check-seeded-docs check-seeded-docs-selftest check-playground-bundle check-playground-bundle-selftest check-internal-refs check-internal-refs-selftest check-make-help check-mktemp check-mktemp-selftest check-tmp-leaks check-bare-wait check-bare-wait-selftest cpu-probe-test check-loopback-publish check-loopback-publish-selftest check-release-gate check-calibration-inputs check-calibration-inputs-selftest check-suite-run-dirs check-suite-run-dirs-selftest run-dir-selftest check-wallclock-elapsed check-wallclock-elapsed-selftest check-confinement-default check-confinement-default-selftest
+STATIC_GATES := check-toolchain-pin check-version check-cargo-manifests check-verb-types check-old-name check-old-name-selftest check-bin-name check-sdk-wit check-wit-contract check-bindings openapi-validate js-test ci-classify-test check-lanes otel-tests-test bootstrap-test image-check-test quickjs-watch-selftest check-quickjs-vendor check-cli-buildinfo check-env-namespaces check-env-namespaces-selftest check-actions-pinned-test check-image-pins-test check-image-pins-resolve-test check-playwright-image-test check-no-apt-test check-toolchain-pin-selftest check-pins-current-test update-pins-issue-test workflow-lint check-runner-routing check-static-gates release-static check-host-wit check-host-wit-selftest check-seeded-docs check-seeded-docs-selftest check-playground-bundle check-playground-bundle-selftest check-internal-refs check-internal-refs-selftest check-make-help check-mktemp check-mktemp-selftest check-tmp-leaks check-bare-wait check-bare-wait-selftest cpu-probe-test check-loopback-publish check-loopback-publish-selftest check-release-gate check-calibration-inputs check-calibration-inputs-selftest check-suite-run-dirs check-suite-run-dirs-selftest run-dir-selftest check-wallclock-elapsed check-wallclock-elapsed-selftest check-confinement-default check-confinement-default-selftest fmt-check check-fmt-skips-pair check-fmt-skips-pair-selftest
 
 .PHONY: workflow-lint check-runner-routing check-static-gates
 check-runner-routing: ## Self-test of the runner-routing guard, then the guard: every job runs on a pinned GitHub-hosted label and has a timeout-minutes

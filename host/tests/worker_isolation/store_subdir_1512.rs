@@ -121,8 +121,11 @@ impl Host {
             r = r.header("Authorization", format!("Bearer {t}"));
         }
         let r = r.header("Content-Type", ctype).body(body).unwrap();
-        let agent: ureq::Agent =
-            ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(60))).http_status_as_error(false).build().into();
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(60)))
+            .http_status_as_error(false)
+            .build()
+            .into();
         status_body(agent.run(r))
     }
     fn get(&self, path: &str) -> (u16, String) {
@@ -256,7 +259,8 @@ fn seed(wasm: &[u8], dir: &Path, value: &str, env: &[(&str, &str)]) {
     assert_eq!(h.put_json("/v1/things/a", &format!("{{\"v\":\"{value}\"}}")) / 100, 2, "json put");
     let (c, _) = h.call("PUT", "/v1/blobs/b", "application/octet-stream", format!("binary-{value}").as_bytes());
     assert_eq!(c / 100, 2, "binary put");
-    let (c, b) = h.call("POST", "/v1/schedules", "application/json", br#"{"target":"tally:count","intervalSeconds":3600}"#);
+    let (c, b) =
+        h.call("POST", "/v1/schedules", "application/json", br#"{"target":"tally:count","intervalSeconds":3600}"#);
     assert_eq!(c, 201, "register a schedule: {b}");
     let (c, b) = h.call("POST", "/v1/tokens/grants", "application/json", br#"{"actor":"bob"}"#);
     assert_eq!(c, 201, "create a grant: {b}");
@@ -274,15 +278,30 @@ fn assert_layout(d: &Path, isolated: bool) {
         .iter()
         .filter(|p| {
             // `pre-restore-<ts>/` is the replaced directory a restore keeps for the operator (ADR-0125 D3).
-            !(p.starts_with("pre-restore-") || p.starts_with("store/") || p.as_str() == "store/" || p.as_str() == "locks/" || p.as_str() == "locks/data-dir.lock" || p.as_str() == "webhook-replay.log" || p.as_str() == "identity.key")
+            !(p.starts_with("pre-restore-")
+                || p.starts_with("store/")
+                || p.as_str() == "store/"
+                || p.as_str() == "locks/"
+                || p.as_str() == "locks/data-dir.lock"
+                || p.as_str() == "webhook-replay.log"
+                || p.as_str() == "identity.key")
         })
         .collect();
     assert!(stray.is_empty(), "files outside store/ (only locks/data-dir.lock, webhook-replay.log and identity.key may be): {stray:?}\nall: {all:?}");
     let locks: Vec<&String> = all.iter().filter(|p| p.starts_with("locks/")).collect();
-    assert!(locks.iter().all(|p| p.as_str() == "locks/" || p.as_str() == "locks/data-dir.lock"), "locks/ holds only the data-dir lock: {locks:?}");
+    assert!(
+        locks.iter().all(|p| p.as_str() == "locks/" || p.as_str() == "locks/data-dir.lock"),
+        "locks/ holds only the data-dir lock: {locks:?}"
+    );
     let stamp = read_json(&d.join("store/format.json"));
     assert_eq!(stamp["format"], NEW_FORMAT, "store/format.json names the new layout: {stamp}");
-    for f in ["store/deployments.json", "store/objects.json", "store/grants.json", "store/registrations.json", "store/page-token.key"] {
+    for f in [
+        "store/deployments.json",
+        "store/objects.json",
+        "store/grants.json",
+        "store/registrations.json",
+        "store/page-token.key",
+    ] {
         assert!(all.iter().any(|p| p == f), "{f} exists: {all:?}");
     }
     for dname in ["store/state/", "store/blobs/", "store/locks/"] {
@@ -291,7 +310,10 @@ fn assert_layout(d: &Path, isolated: bool) {
     if isolated {
         assert!(all.iter().any(|p| p == "store/locks/stripe.key"), "the stripe seed lives under store/locks/: {all:?}");
     }
-    assert!(!all.iter().any(|p| p == "store/webhook-replay.log"), "the replay log is parent-only, not in store/: {all:?}");
+    assert!(
+        !all.iter().any(|p| p == "store/webhook-replay.log"),
+        "the replay log is parent-only, not in store/: {all:?}"
+    );
     assert!(!all.iter().any(|p| p == "store/identity.key"), "the identity key is parent-only, not in store/: {all:?}");
 }
 
@@ -323,7 +345,11 @@ fn the_webhook_replay_log_stays_at_the_data_dir_root() {
     std::fs::write(d.path().join("webhook-replay.log"), &rec).unwrap();
     let h = boot(d.path(), INPROC);
     h.stop();
-    assert_eq!(std::fs::read(d.path().join("webhook-replay.log")).unwrap(), rec, "the unexpired record is kept at the root");
+    assert_eq!(
+        std::fs::read(d.path().join("webhook-replay.log")).unwrap(),
+        rec,
+        "the unexpired record is kept at the root"
+    );
     assert!(d.path().join("store").join("format.json").is_file(), "the store lives in store/");
     assert!(!d.path().join("store").join("webhook-replay.log").exists(), "the log is not a store file");
     assert!(!d.path().join("format.json").exists(), "and nothing of the store is at the root");
@@ -349,7 +375,10 @@ fn an_old_layout_data_dir_is_refused_not_migrated() {
     std::fs::write(d.path().join("deployments.json"), "[]").unwrap();
     let before = walk(d.path());
     let err = refused_boot(d.path(), "old layout");
-    let line = err.lines().find(|l| l.to_lowercase().contains("layout")).unwrap_or_else(|| panic!("a line names the old layout:\n{err}"));
+    let line = err
+        .lines()
+        .find(|l| l.to_lowercase().contains("layout"))
+        .unwrap_or_else(|| panic!("a line names the old layout:\n{err}"));
     assert!(line.to_lowercase().contains("migrat"), "the line says nothing migrates it: {line}");
     assert!(!d.path().join("store").exists(), "nothing is created under store/");
     let after: Vec<String> = walk(d.path()).into_iter().filter(|p| !p.starts_with("locks")).collect();
@@ -364,14 +393,21 @@ fn a_store_stamped_with_the_old_format_is_refused() {
     std::fs::create_dir(&store).unwrap();
     std::fs::write(store.join("format.json"), r#"{"format":"restact-fsstore/1","createdAt":1}"#).unwrap();
     let err = refused_boot(d.path(), "a /1 stamp under store/");
-    assert!(err.lines().any(|l| l.contains(NEW_FORMAT) && l.contains("restact-fsstore/1")), "a line names the stamp it found and the format it reads:\n{err}");
+    assert!(
+        err.lines().any(|l| l.contains(NEW_FORMAT) && l.contains("restact-fsstore/1")),
+        "a line names the stamp it found and the format it reads:\n{err}"
+    );
     assert_eq!(read_json(&store.join("format.json"))["format"], "restact-fsstore/1", "the stamp is not rewritten");
 }
 
 // ---- 5: checkpoint and restore on the new layout --------------------------------------------------
 
 fn files_named(root: &Path, name: &str) -> Vec<PathBuf> {
-    walk(root).into_iter().filter(|p| !p.ends_with('/') && Path::new(p).file_name().is_some_and(|n| n == name)).map(|p| root.join(p)).collect()
+    walk(root)
+        .into_iter()
+        .filter(|p| !p.ends_with('/') && Path::new(p).file_name().is_some_and(|n| n == name))
+        .map(|p| root.join(p))
+        .collect()
 }
 
 fn round_trip(env: &[(&str, &str)]) {
@@ -387,7 +423,11 @@ fn round_trip(env: &[(&str, &str)]) {
 
     let cp = run(&["checkpoint", "--out", s.to_str().unwrap()], Some(d.path()), &[]);
     assert_eq!(cp.code, 0, "offline checkpoint: {}", cp.dump());
-    assert!(files_named(&s, "page-token.key").is_empty(), "a snapshot never carries the page-token key: {:?}", walk(&s));
+    assert!(
+        files_named(&s, "page-token.key").is_empty(),
+        "a snapshot never carries the page-token key: {:?}",
+        walk(&s)
+    );
     let stamps = files_named(&s, "format.json");
     assert_eq!(stamps.len(), 1, "one store stamp in the snapshot: {:?}", walk(&s));
     assert_eq!(read_json(&stamps[0])["format"], NEW_FORMAT);
@@ -407,7 +447,11 @@ fn round_trip(env: &[(&str, &str)]) {
 
     let rs = run(&["restore", "--from", s.to_str().unwrap()], Some(d.path()), &[]);
     assert_eq!(rs.code, 0, "restore: {}", rs.dump());
-    assert_eq!(std::fs::read(d.path().join("webhook-replay.log")).unwrap(), rec, "the replay log is restored at the root");
+    assert_eq!(
+        std::fs::read(d.path().join("webhook-replay.log")).unwrap(),
+        rec,
+        "the replay log is restored at the root"
+    );
     assert!(!d.path().join("store/webhook-replay.log").exists(), "and not into store/");
     assert!(!d.path().join("format.json").exists(), "no store file at the data-dir root after a restore");
     assert_eq!(read_json(&d.path().join("store/format.json"))["format"], NEW_FORMAT);
@@ -421,11 +465,28 @@ fn round_trip(env: &[(&str, &str)]) {
         .collect();
     assert_eq!(pre.len(), 1, "one pre-restore directory: {:?}", walk(d.path()));
     let kept = &pre[0];
-    assert_eq!(read_json(&kept.join("store/format.json"))["format"], NEW_FORMAT, "the old stamp is kept under store/: {:?}", walk(kept));
+    assert_eq!(
+        read_json(&kept.join("store/format.json"))["format"],
+        NEW_FORMAT,
+        "the old stamp is kept under store/: {:?}",
+        walk(kept)
+    );
     assert!(kept.join("store/state").is_dir(), "the old state/ is kept under store/: {:?}", walk(kept));
-    assert_eq!(std::fs::read(kept.join("store/page-token.key")).unwrap(), key, "the old page-token key is kept under store/");
-    assert!(!kept.join("format.json").exists() && !kept.join("state").exists(), "nothing of the store sits at the top of pre-restore: {:?}", walk(kept));
-    assert_eq!(std::fs::read(kept.join("webhook-replay.log")).unwrap(), replaced_log, "the replaced replay log is kept at the top of pre-restore, beside store/");
+    assert_eq!(
+        std::fs::read(kept.join("store/page-token.key")).unwrap(),
+        key,
+        "the old page-token key is kept under store/"
+    );
+    assert!(
+        !kept.join("format.json").exists() && !kept.join("state").exists(),
+        "nothing of the store sits at the top of pre-restore: {:?}",
+        walk(kept)
+    );
+    assert_eq!(
+        std::fs::read(kept.join("webhook-replay.log")).unwrap(),
+        replaced_log,
+        "the replaced replay log is kept at the top of pre-restore, beside store/"
+    );
     assert!(!kept.join("store/webhook-replay.log").exists(), "and not inside its store/");
 
     let h = boot(d.path(), env);
@@ -493,7 +554,11 @@ fn restoring_a_snapshot_whose_store_is_a_symlink_is_refused_and_changes_nothing(
     assert_eq!(rs.code, 1, "a linked store/ is refused: {}", rs.dump());
     assert!(rs.stderr.contains("symbolic link"), "the message says store/ is a link: {}", rs.dump());
     assert!(!target.path().join("store").exists(), "nothing was installed: {:?}", walk(target.path()));
-    assert!(walk(target.path()).iter().all(|p| p.starts_with("locks")), "nothing but the lock was created: {:?}", walk(target.path()));
+    assert!(
+        walk(target.path()).iter().all(|p| p.starts_with("locks")),
+        "nothing but the lock was created: {:?}",
+        walk(target.path())
+    );
 }
 
 fn checkpoint_refuses_a_destination_under_the_store_directory() {
@@ -536,7 +601,10 @@ fn server_refuses_checkpoint_dir_under_store(env: &[(&str, &str)]) {
     match spawn(d.path(), &env, None) {
         Outcome::Exited { code, stderr } => {
             assert_eq!(code, Some(1), "boot refuses: {stderr}");
-            assert!(stderr.contains("RESTACT_CHECKPOINT_DIR") && stderr.contains("store directory"), "names the variable and the store directory: {stderr}");
+            assert!(
+                stderr.contains("RESTACT_CHECKPOINT_DIR") && stderr.contains("store directory"),
+                "names the variable and the store directory: {stderr}"
+            );
         }
         Outcome::Booted(_) => panic!("the host booted with its checkpoint directory under store/"),
     }
@@ -563,7 +631,11 @@ fn restore_refuses_a_snapshot_path_under_the_store_directory() {
     let rs = run(&["restore", "--from", under.to_str().unwrap()], Some(d.path()), &[]);
     assert_eq!(rs.code, 2, "--from under store/: {}", rs.dump());
     assert!(rs.stderr.contains("store directory"), "names the store directory: {}", rs.dump());
-    assert_eq!(walk(d.path()).into_iter().filter(|p| !p.starts_with("locks")).collect::<Vec<_>>(), before.into_iter().filter(|p| !p.starts_with("locks")).collect::<Vec<_>>(), "the data directory is unchanged");
+    assert_eq!(
+        walk(d.path()).into_iter().filter(|p| !p.starts_with("locks")).collect::<Vec<_>>(),
+        before.into_iter().filter(|p| !p.starts_with("locks")).collect::<Vec<_>>(),
+        "the data directory is unchanged"
+    );
 }
 
 fn any_top_level_store_entry_is_the_old_layout_at_boot() {
@@ -584,7 +656,10 @@ fn any_top_level_store_entry_is_the_old_layout_at_boot() {
 fn a_data_dir_set_to_the_store_directory_is_told_so() {
     let d = empty_store_data_dir(INPROC);
     let err = refused_boot(&d.path().join("store"), "the store directory as the data dir");
-    assert!(err.contains("store directory") && err.contains("parent"), "says it is the store directory and the data dir is its parent:\n{err}");
+    assert!(
+        err.contains("store directory") && err.contains("parent"),
+        "says it is the store directory and the data dir is its parent:\n{err}"
+    );
     assert!(!err.to_lowercase().contains("migrat"), "it is not described as the old layout:\n{err}");
 }
 

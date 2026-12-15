@@ -42,10 +42,10 @@ pub(crate) mod facade;
 /// exporter" already covers that case, so this module never re-checks it);
 /// the non-`otel` build is a set of empty no-ops with the same signatures.
 pub(crate) mod metrics {
-    #[cfg(feature = "otel")]
-    pub(crate) use otel_impl::*;
     #[cfg(not(feature = "otel"))]
     pub(crate) use noop_impl::*;
+    #[cfg(feature = "otel")]
+    pub(crate) use otel_impl::*;
 
     #[cfg(feature = "otel")]
     mod otel_impl {
@@ -215,9 +215,7 @@ fn splice_userinfo(s: &str) -> Option<String> {
     if authority_start > s.len() {
         return None;
     }
-    let authority_end = s[authority_start..]
-        .find(['/', '?', '#'])
-        .map_or(s.len(), |i| authority_start + i);
+    let authority_end = s[authority_start..].find(['/', '?', '#']).map_or(s.len(), |i| authority_start + i);
     let authority = &s[authority_start..authority_end];
     let at = authority.rfind('@')?;
     let cut_end = authority_start + at + 1;
@@ -324,8 +322,7 @@ pub(crate) fn redact_secrets_url_in(text: &str, raw_url: &str) -> String {
         // as one unbroken token inside a longer sentence, never followed by
         // `/`, so unlike `redact_url_in`'s authority-only scan, this must
         // also cover the path to find a query/fragment appended after it.
-        let word_end =
-            s[authority_start..].find(char::is_whitespace).map_or(s.len(), |i| authority_start + i);
+        let word_end = s[authority_start..].find(char::is_whitespace).map_or(s.len(), |i| authority_start + i);
         if let Some(qi) = s[authority_start..word_end].find(['?', '#']) {
             cuts.push((authority_start + qi, word_end));
         }
@@ -501,8 +498,7 @@ pub const DEFAULT_LOG_FILTER: &str = "warn,restactd=info,restact.=info";
 impl TelemetryConfig {
     /// Read every ADR-0100 telemetry knob from the process environment.
     pub fn from_env() -> Self {
-        let log_filter =
-            env_nonempty("RESTACT_LOG").unwrap_or_else(|| DEFAULT_LOG_FILTER.to_string());
+        let log_filter = env_nonempty("RESTACT_LOG").unwrap_or_else(|| DEFAULT_LOG_FILTER.to_string());
         // M8: trimmed like `RESTACT_LOG` and the endpoint vars (`env_nonempty`)
         // — `"json "` (a trailing-space typo) must still select JSON, not
         // silently fall back to text with no diagnostic.
@@ -514,16 +510,8 @@ impl TelemetryConfig {
             .or_else(|| env_nonempty("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"))
             .or_else(|| env_nonempty("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"))
             .or_else(|| env_nonempty("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"));
-        let sdk_disabled = std::env::var("OTEL_SDK_DISABLED")
-            .ok()
-            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-        Self {
-            log_filter,
-            format,
-            endpoint,
-            sdk_disabled,
-            is_worker: is_worker(),
-        }
+        let sdk_disabled = std::env::var("OTEL_SDK_DISABLED").ok().is_some_and(|v| v.eq_ignore_ascii_case("true"));
+        Self { log_filter, format, endpoint, sdk_disabled, is_worker: is_worker() }
     }
 }
 
@@ -671,10 +659,9 @@ impl std::fmt::Display for TelemetryError {
                  certificate against the system CA store; http:// is plaintext, for a collector \
                  on a trusted network)"
             ),
-            TelemetryError::Exporter { signal, var } => write!(
-                f,
-                "could not build the OTLP {signal} exporter from {var} (is it an http:// or https:// URL?)"
-            ),
+            TelemetryError::Exporter { signal, var } => {
+                write!(f, "could not build the OTLP {signal} exporter from {var} (is it an http:// or https:// URL?)")
+            }
             TelemetryError::TrustStore { signal, var } => write!(
                 f,
                 "could not build the OTLP {signal} exporter from {var}: an https:// endpoint \
@@ -696,10 +683,9 @@ impl std::fmt::Display for TelemetryError {
                  (parentbased_*/jaeger_remote/xray and any other value are refused — this host \
                  decides sampling locally)"
             ),
-            TelemetryError::SamplerArg => write!(
-                f,
-                "OTEL_TRACES_SAMPLER_ARG must be a finite number between 0 and 1 (or unset)"
-            ),
+            TelemetryError::SamplerArg => {
+                write!(f, "OTEL_TRACES_SAMPLER_ARG must be a finite number between 0 and 1 (or unset)")
+            }
         }
     }
 }
@@ -806,11 +792,7 @@ pub(crate) fn parse_traceparent(value: &str) -> Option<InboundTraceparent> {
         return None;
     }
     let flags = u8::from_str_radix(flags, 16).ok()?;
-    Some(InboundTraceparent {
-        trace_id: trace_id.to_string(),
-        span_id: span_id.to_string(),
-        flags,
-    })
+    Some(InboundTraceparent { trace_id: trace_id.to_string(), span_id: span_id.to_string(), flags })
 }
 
 /// ADR-0100 C.8 — D8's per-site decision, called ONLY from the four deciding
@@ -858,9 +840,7 @@ pub(crate) fn stderr_layer<S>(json: bool) -> impl tracing_subscriber::Layer<S>
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
-    tracing_subscriber::fmt::layer()
-        .event_format(StderrFormat { json })
-        .with_writer(std::io::stderr)
+    tracing_subscriber::fmt::layer().event_format(StderrFormat { json }).with_writer(std::io::stderr)
 }
 
 /// The real subscriber install: `EnvFilter` parse, then the stderr layer,
@@ -876,11 +856,9 @@ fn install_subscriber(config: &TelemetryConfig) -> Result<Installed, TelemetryEr
     // checked here, BEFORE any SDK builder's `.build()` runs (D2/RA7: the
     // crate's env resolvers run during `.build()`, so "no endpoint, no SDK"
     // is this check's property, never the SDK's).
-    let otel_export_admitted =
-        config.endpoint.is_some() && !config.sdk_disabled && !config.is_worker;
+    let otel_export_admitted = config.endpoint.is_some() && !config.sdk_disabled && !config.is_worker;
 
-    let filter = EnvFilter::try_new(&config.log_filter)
-        .map_err(|e| TelemetryError::Filter(e.to_string()))?;
+    let filter = EnvFilter::try_new(&config.log_filter).map_err(|e| TelemetryError::Filter(e.to_string()))?;
     let layer = stderr_layer(config.format == LogFormat::Json);
 
     #[cfg(not(feature = "otel"))]
@@ -898,22 +876,14 @@ fn install_subscriber(config: &TelemetryConfig) -> Result<Installed, TelemetryEr
     {
         // The boot refusals and the providers, BEFORE the subscriber: a
         // refused boot installs nothing and builds nothing.
-        let exporting = if otel_export_admitted {
-            Some(otlp::Exporting::build(config)?)
-        } else {
-            None
-        };
+        let exporting = if otel_export_admitted { Some(otlp::Exporting::build(config)?) } else { None };
         // ADR-0100 C.8 (D9): a `RESTACT_WORKER` child builds no exporter, but
         // still gets a REAL (unexported) tracer purely so its spans are
         // assigned real trace/span ids — stderr JSON correlation (D9) has
         // nothing to read otherwise. `graft::worker_tracer` attaches no
         // processor at all (nothing to export to, nothing retained).
         let worker_tracer = (config.is_worker && exporting.is_none()).then(otlp::graft::worker_tracer);
-        let trace_layer = exporting
-            .as_ref()
-            .and_then(otlp::Exporting::tracer)
-            .or(worker_tracer)
-            .map(otlp::trace_layer);
+        let trace_layer = exporting.as_ref().and_then(otlp::Exporting::tracer).or(worker_tracer).map(otlp::trace_layer);
         // ADR-0100 D6: the hand-written log appender, gated by
         // the SAME `export_filter()` D6 gives the trace layer above (applied
         // inside `otlp::log_layer` itself, alongside D6's guest exclusion).
@@ -936,10 +906,7 @@ fn install_subscriber(config: &TelemetryConfig) -> Result<Installed, TelemetryEr
         // and `log_layer` see spans/events on `export_filter()`'s OWN fixed
         // INFO ceiling, wholly independent of whatever `RESTACT_LOG` says.
         let dispatch = tracing::Dispatch::new(
-            tracing_subscriber::registry()
-                .with(layer.with_filter(filter))
-                .with(trace_layer)
-                .with(log_layer),
+            tracing_subscriber::registry().with(layer.with_filter(filter)).with(trace_layer).with(log_layer),
         );
         if let Err(e) = tracing::dispatcher::set_global_default(dispatch.clone()) {
             if let Some(exporting) = exporting {
@@ -1076,9 +1043,7 @@ mod otlp {
     use std::sync::{mpsc, OnceLock};
     use std::time::{Duration, Instant};
 
-    use opentelemetry::logs::{
-        LogRecord as _, Logger as _, LoggerProvider as _, Severity as LogSeverity,
-    };
+    use opentelemetry::logs::{LogRecord as _, Logger as _, LoggerProvider as _, Severity as LogSeverity};
     use opentelemetry::trace::{TraceContextExt as _, TracerProvider as _};
     use opentelemetry::Key;
     use opentelemetry_otlp::{Protocol, WithExportConfig as _};
@@ -1117,8 +1082,8 @@ mod otlp {
         use opentelemetry::{Context, InstrumentationScope, KeyValue};
         use opentelemetry_sdk::logs::{LogProcessor, SdkLogRecord};
         use opentelemetry_sdk::trace::{
-            Sampler, SamplingDecision, SamplingResult, SdkTracer, SdkTracerProvider, ShouldSample,
-            Span as SdkSpan, SpanData, SpanProcessor,
+            Sampler, SamplingDecision, SamplingResult, SdkTracer, SdkTracerProvider, ShouldSample, Span as SdkSpan,
+            SpanData, SpanProcessor,
         };
         use opentelemetry_sdk::Resource;
 
@@ -1414,8 +1379,13 @@ mod otlp {
 
             fn rewrite_span_trace_id(sd: &mut SpanData, new_trace: TraceId) {
                 let sc = &sd.span_context;
-                sd.span_context =
-                    SpanContext::new(new_trace, sc.span_id(), sc.trace_flags(), sc.is_remote(), sc.trace_state().clone());
+                sd.span_context = SpanContext::new(
+                    new_trace,
+                    sc.span_id(),
+                    sc.trace_flags(),
+                    sc.is_remote(),
+                    sc.trace_state().clone(),
+                );
             }
 
             /// Rewrites every link of `sd` whose target trace is already
@@ -1476,10 +1446,8 @@ mod otlp {
                     if root.overflowed != Some(OverflowReason::Aged) {
                         self.roots.fetch_sub(1, Ordering::Relaxed);
                     }
-                    self.global_items.fetch_sub(
-                        root.buffered_spans.len() + root.buffered_logs.len(),
-                        Ordering::Relaxed,
-                    );
+                    self.global_items
+                        .fetch_sub(root.buffered_spans.len() + root.buffered_logs.len(), Ordering::Relaxed);
                     return self.finalize_root(tid, root, sd);
                 }
                 let Some(root) = shard.pending.get_mut(&tid) else {
@@ -1627,10 +1595,7 @@ mod otlp {
                         let flushed_spans = std::mem::take(&mut root.buffered_spans);
                         let flushed_logs = std::mem::take(&mut root.buffered_logs);
                         drop(g);
-                        self.global_items.fetch_sub(
-                            flushed_spans.len() + flushed_logs.len(),
-                            Ordering::Relaxed,
-                        );
+                        self.global_items.fetch_sub(flushed_spans.len() + flushed_logs.len(), Ordering::Relaxed);
                         self.drops.fetch_add(1, Ordering::Relaxed);
                         if !flushed_spans.is_empty() {
                             let mut q = self.aged_span_flush.lock().unwrap_or_else(Self::poisoned);
@@ -1840,7 +1805,10 @@ mod otlp {
                     let t = test_table_with_limits(4, 1_000, 100, 100);
                     let root = tid(1);
                     assert!(t.start_root(root));
-                    t.decide(root, Decision::Remote { trace_id: tid(99), span_id: sid(99), flags: TraceFlags::SAMPLED });
+                    t.decide(
+                        root,
+                        Decision::Remote { trace_id: tid(99), span_id: sid(99), flags: TraceFlags::SAMPLED },
+                    );
                     let mut released = Vec::new();
                     for i in 0..6 {
                         released.extend(t.on_span_end(fake_span(root, sid(i + 1), sid(0))));
@@ -1848,7 +1816,11 @@ mod otlp {
                     assert_eq!(t.drop_count(), 1, "exactly one overflow must be counted");
                     assert!(released.len() >= 4, "the buffered items must be flushed, not lost");
                     for s in &released {
-                        assert_eq!(s.span_context.trace_id(), root, "an overflowed root's children stay LOCAL, unmodified");
+                        assert_eq!(
+                            s.span_context.trace_id(),
+                            root,
+                            "an overflowed root's children stay LOCAL, unmodified"
+                        );
                     }
                     let out = t.on_span_end(fake_root(root, sid(999)));
                     assert!(out.iter().any(|s| !s.links.links.is_empty()), "overflow must downgrade Remote to LINK");
@@ -1914,9 +1886,15 @@ mod otlp {
                     assert_eq!(t.drop_count(), 1);
                     assert_eq!(forwarded, 1);
                     assert_eq!(t.global_item_count(), 0, "global item counter must return to 0 after flush");
-                    t.decide(root, Decision::Remote { trace_id: tid(99), span_id: sid(99), flags: TraceFlags::SAMPLED });
+                    t.decide(
+                        root,
+                        Decision::Remote { trace_id: tid(99), span_id: sid(99), flags: TraceFlags::SAMPLED },
+                    );
                     let out = t.on_span_end(fake_root(root, sid(999)));
-                    assert!(out.iter().any(|s| !s.links.links.is_empty()), "log overflow downgrades later Remote to LINK");
+                    assert!(
+                        out.iter().any(|s| !s.links.links.is_empty()),
+                        "log overflow downgrades later Remote to LINK"
+                    );
                 }
             }
 
@@ -1951,14 +1929,19 @@ mod otlp {
                         if i % 2 == 0 {
                             t.decide(
                                 *r,
-                                Decision::Remote { trace_id: tid(9000 + i as u128), span_id: sid(9000 + i as u64), flags: TraceFlags::SAMPLED },
+                                Decision::Remote {
+                                    trace_id: tid(9000 + i as u128),
+                                    span_id: sid(9000 + i as u64),
+                                    flags: TraceFlags::SAMPLED,
+                                },
                             );
                         }
                     }
                     for (i, r) in roots.iter().enumerate() {
                         let root_span_id = sid(9990 + i as u64);
                         let out = t.on_span_end(fake_root(*r, root_span_id));
-                        let root_span = out.iter().find(|s| s.span_context.span_id() == root_span_id).expect("root present");
+                        let root_span =
+                            out.iter().find(|s| s.span_context.span_id() == root_span_id).expect("root present");
                         if i % 2 == 0 {
                             assert_eq!(root_span.span_context.trace_id(), tid(9000 + i as u128));
                             assert!(root_span.parent_span_is_remote);
@@ -2007,7 +1990,10 @@ mod otlp {
                     let t = test_table_with_limits(1_000, 1_000, 100, 100);
                     let root = tid(1);
                     assert!(t.start_root(root));
-                    t.decide(root, Decision::Remote { trace_id: tid(99), span_id: sid(99), flags: TraceFlags::SAMPLED });
+                    t.decide(
+                        root,
+                        Decision::Remote { trace_id: tid(99), span_id: sid(99), flags: TraceFlags::SAMPLED },
+                    );
                     t.on_span_end(fake_span(root, sid(1), sid(0)));
                     assert_eq!(t.pending_root_count(), 1);
                     std::thread::sleep(Duration::from_millis(5));
@@ -2111,7 +2097,12 @@ mod otlp {
         /// still be downgraded LATER, after this line is written, by a
         /// post-decision overflow in `on_span_end`/`on_log_emit` — this
         /// function never claims otherwise.
-        fn correlation_text(local: TraceId, remote: TraceId, outcome: Option<Decision>, reason: Option<OverflowReason>) -> String {
+        fn correlation_text(
+            local: TraceId,
+            remote: TraceId,
+            outcome: Option<Decision>,
+            reason: Option<OverflowReason>,
+        ) -> String {
             match outcome {
                 Some(Decision::Remote { .. }) => format!(
                     "trace {local} granted adoption under inbound trace {remote} (export falls back to a \
@@ -2169,7 +2160,12 @@ mod otlp {
                         Some(Decision::Link { trace_id: tid(R), span_id: sid(1), flags: TraceFlags::SAMPLED }),
                         reason,
                     );
-                    assert!(msg.contains("not adopted") && msg.contains("per-root/global budget") && !msg.contains("aged out"), "reason={reason:?}: {msg:?}");
+                    assert!(
+                        msg.contains("not adopted")
+                            && msg.contains("per-root/global budget")
+                            && !msg.contains("aged out"),
+                        "reason={reason:?}: {msg:?}"
+                    );
                 }
 
                 let aged = correlation_text(
@@ -2178,10 +2174,19 @@ mod otlp {
                     Some(Decision::Link { trace_id: tid(R), span_id: sid(1), flags: TraceFlags::SAMPLED }),
                     Some(OverflowReason::Aged),
                 );
-                assert!(aged.contains("not adopted") && aged.contains("aged out") && aged.contains(&ROOT_MAX_AGE.as_secs().to_string()) && !aged.contains("budget"), "aged: {aged:?}");
+                assert!(
+                    aged.contains("not adopted")
+                        && aged.contains("aged out")
+                        && aged.contains(&ROOT_MAX_AGE.as_secs().to_string())
+                        && !aged.contains("budget"),
+                    "aged: {aged:?}"
+                );
 
                 let untracked = correlation_text(tid(L), tid(R), None, None);
-                assert!(untracked.contains("not grafted") && untracked.contains("not tracked"), "untracked: {untracked:?}");
+                assert!(
+                    untracked.contains("not grafted") && untracked.contains("not tracked"),
+                    "untracked: {untracked:?}"
+                );
             }
         }
 
@@ -2435,9 +2440,18 @@ mod otlp {
                     // Setting twice on the same span replaces rather than panics.
                     {
                         let span = tracing::info_span!("fake_span");
-                        set_route_subject_ext(&span, RouteSubjectExt { http_route: Some("/v1/first".to_string()), ..Default::default() });
-                        set_route_subject_ext(&span, RouteSubjectExt { http_route: Some("/v1/second".to_string()), ..Default::default() });
-                        assert_eq!(route_subject_ext_of(&span).expect("value").http_route.as_deref(), Some("/v1/second"));
+                        set_route_subject_ext(
+                            &span,
+                            RouteSubjectExt { http_route: Some("/v1/first".to_string()), ..Default::default() },
+                        );
+                        set_route_subject_ext(
+                            &span,
+                            RouteSubjectExt { http_route: Some("/v1/second".to_string()), ..Default::default() },
+                        );
+                        assert_eq!(
+                            route_subject_ext_of(&span).expect("value").http_route.as_deref(),
+                            Some("/v1/second")
+                        );
                     }
                 });
             }
@@ -2475,9 +2489,8 @@ mod otlp {
                 attributes: &[KeyValue],
                 links: &[Link],
             ) -> SamplingResult {
-                let local_sampled_link = links
-                    .iter()
-                    .any(|l| !l.span_context.is_remote() && l.span_context.is_sampled());
+                let local_sampled_link =
+                    links.iter().any(|l| !l.span_context.is_remote() && l.span_context.is_sampled());
                 if local_sampled_link {
                     return SamplingResult {
                         decision: SamplingDecision::RecordAndSample,
@@ -2671,10 +2684,7 @@ mod otlp {
         /// stderr correlation.
         pub(crate) fn worker_tracer() -> SdkTracer {
             use opentelemetry::trace::TracerProvider as _;
-            SdkTracerProvider::builder()
-                .with_sampler(Sampler::AlwaysOn)
-                .build()
-                .tracer("restactd")
+            SdkTracerProvider::builder().with_sampler(Sampler::AlwaysOn).build().tracer("restactd")
         }
 
         /// The `TRACEPARENT` a `RESTACT_WORKER` child inherited, parsed
@@ -2816,8 +2826,7 @@ mod otlp {
     where
         S: Subscriber + for<'a> LookupSpan<'a>,
     {
-        let spans_only =
-            tracing_subscriber::filter::filter_fn(|meta: &tracing::Metadata<'_>| meta.is_span());
+        let spans_only = tracing_subscriber::filter::filter_fn(|meta: &tracing::Metadata<'_>| meta.is_span());
         tracing_opentelemetry::layer()
             .with_tracer(tracer)
             .with_location(false)
@@ -2843,10 +2852,7 @@ mod otlp {
     /// signal path is appended HERE to the generic base URL, as a path
     /// segment (no `//`, a base path kept); a per-signal variable is used
     /// verbatim. Returns the endpoint and the variable it came from.
-    fn signal_endpoint(
-        per_signal_var: &'static str,
-        path: &str,
-    ) -> Option<(String, &'static str)> {
+    fn signal_endpoint(per_signal_var: &'static str, path: &str) -> Option<(String, &'static str)> {
         if let Some(v) = super::env_nonempty(per_signal_var) {
             return Some((v.trim().to_string(), per_signal_var));
         }
@@ -3107,10 +3113,8 @@ mod otlp {
                     // (never re-stamped once already flushed, so a record
                     // made before the decision stays local — C.8a's own
                     // constraint).
-                    let graft_log_processor = graft::GraftLogProcessor::new(
-                        BatchLogProcessor::builder(exporter).build(),
-                        &resource,
-                    );
+                    let graft_log_processor =
+                        graft::GraftLogProcessor::new(BatchLogProcessor::builder(exporter).build(), &resource);
                     let provider = SdkLoggerProvider::builder()
                         .with_log_processor(graft_log_processor)
                         .with_resource(resource)
@@ -3151,26 +3155,17 @@ mod otlp {
                 "telemetry: otlp {} {signals} sampler={ratio:?} enduser=raw export={export}",
                 redact_url(shown)
             );
-            Ok(Self {
-                tracer_provider,
-                meter_provider,
-                log_provider,
-                boot_line,
-            })
+            Ok(Self { tracer_provider, meter_provider, log_provider, boot_line })
         }
 
         pub(super) fn tracer(&self) -> Option<SdkTracer> {
-            self.tracer_provider
-                .as_ref()
-                .map(|p| p.tracer("restactd"))
+            self.tracer_provider.as_ref().map(|p| p.tracer("restactd"))
         }
 
         /// ADR-0100 D6: the `SdkLogger` [`log_layer`] emits
         /// through — one per process, mirroring [`Self::tracer`]'s pattern.
         pub(super) fn logger(&self) -> Option<SdkLogger> {
-            self.log_provider
-                .as_ref()
-                .map(|p| p.logger("restactd"))
+            self.log_provider.as_ref().map(|p| p.logger("restactd"))
         }
 
         pub(super) fn boot_line(&self) -> &str {
@@ -3341,8 +3336,7 @@ mod otlp {
     where
         S: for<'lt> LookupSpan<'lt>,
     {
-        span.scope()
-            .find(|s| s.metadata().target() == FACADE_TARGET && s.metadata().name() == facade::SPAN_HTTP_SERVER)
+        span.scope().find(|s| s.metadata().target() == FACADE_TARGET && s.metadata().name() == facade::SPAN_HTTP_SERVER)
     }
 
     /// `tracing::Level` → OTel `Severity`, the base value of each range
@@ -3394,12 +3388,7 @@ mod otlp {
     where
         S: Subscriber + for<'lt> LookupSpan<'lt>,
     {
-        fn on_new_span(
-            &self,
-            attrs: &tracing::span::Attributes<'_>,
-            id: &tracing::span::Id,
-            ctx: LayerContext<'_, S>,
-        ) {
+        fn on_new_span(&self, attrs: &tracing::span::Attributes<'_>, id: &tracing::span::Id, ctx: LayerContext<'_, S>) {
             // `restact.verb.route` is set ONLY at `invoke_span` creation
             // (never re-recorded afterward), so it is captured here, from
             // the span's OWN creation attributes, and stored on ITS OWN
@@ -3418,19 +3407,11 @@ mod otlp {
             if let Some(rs) = ext.get_mut::<RouteSubjectExt>() {
                 rs.verb_route = Some(value);
             } else {
-                ext.insert(RouteSubjectExt {
-                    verb_route: Some(value),
-                    ..Default::default()
-                });
+                ext.insert(RouteSubjectExt { verb_route: Some(value), ..Default::default() });
             }
         }
 
-        fn on_record(
-            &self,
-            id: &tracing::span::Id,
-            values: &tracing::span::Record<'_>,
-            ctx: LayerContext<'_, S>,
-        ) {
+        fn on_record(&self, id: &tracing::span::Id, values: &tracing::span::Record<'_>, ctx: LayerContext<'_, S>) {
             let Some(span) = ctx.span(id) else { return };
             // Facade-minted spans only (see `on_new_span`'s matching gate) —
             // a non-facade span sharing one of these NAMES (impossible today,
@@ -3452,10 +3433,7 @@ mod otlp {
                     if let Some(rs) = ext.get_mut::<RouteSubjectExt>() {
                         rs.http_route = Some(value);
                     } else {
-                        ext.insert(RouteSubjectExt {
-                            http_route: Some(value),
-                            ..Default::default()
-                        });
+                        ext.insert(RouteSubjectExt { http_route: Some(value), ..Default::default() });
                     }
                 }
             }
@@ -3473,10 +3451,7 @@ mod otlp {
                         if let Some(rs) = ext.get_mut::<RouteSubjectExt>() {
                             rs.enduser_id = Some(value);
                         } else {
-                            ext.insert(RouteSubjectExt {
-                                enduser_id: Some(value),
-                                ..Default::default()
-                            });
+                            ext.insert(RouteSubjectExt { enduser_id: Some(value), ..Default::default() });
                         }
                     }
                 }
@@ -3680,20 +3655,20 @@ pub mod metrics_probe {
 
     fn flatten(metrics: &ResourceMetrics) -> Vec<Point> {
         fn attrs<'a>(it: impl Iterator<Item = &'a KeyValue>) -> BTreeMap<String, String> {
-            it.map(|kv| (kv.key.as_str().to_string(), kv.value.as_str().into_owned()))
-                .collect()
+            it.map(|kv| (kv.key.as_str().to_string(), kv.value.as_str().into_owned())).collect()
         }
         fn points<T: AsF64>(name: &str, unit: &str, data: &MetricData<T>, out: &mut Vec<Point>) {
-            let mut push = |a: BTreeMap<String, String>, bounds: Vec<f64>, bucket_counts: Vec<u64>, value: Option<f64>| {
-                out.push(Point {
-                    instrument: name.to_string(),
-                    attrs: a,
-                    unit: unit.to_string(),
-                    bounds,
-                    bucket_counts,
-                    value,
-                });
-            };
+            let mut push =
+                |a: BTreeMap<String, String>, bounds: Vec<f64>, bucket_counts: Vec<u64>, value: Option<f64>| {
+                    out.push(Point {
+                        instrument: name.to_string(),
+                        attrs: a,
+                        unit: unit.to_string(),
+                        bounds,
+                        bucket_counts,
+                        value,
+                    });
+                };
             match data {
                 MetricData::Histogram(h) => h.data_points().for_each(|p| {
                     push(attrs(p.attributes()), p.bounds().collect(), p.bucket_counts().collect(), None);
@@ -3705,8 +3680,7 @@ pub mod metrics_probe {
                     push(attrs(p.attributes()), Vec::new(), Vec::new(), Some(p.value().as_f64()));
                 }),
                 MetricData::ExponentialHistogram(h) => {
-                    h.data_points()
-                        .for_each(|p| push(attrs(p.attributes()), Vec::new(), Vec::new(), None));
+                    h.data_points().for_each(|p| push(attrs(p.attributes()), Vec::new(), Vec::new(), None));
                 }
             }
         }
@@ -3757,9 +3731,7 @@ pub mod metrics_probe {
         pub fn new() -> Self {
             let sink = Sink::default();
             // A reader that exports only when `collect` flushes it.
-            let reader = PeriodicReader::builder(sink.clone())
-                .with_interval(Duration::from_secs(3600))
-                .build();
+            let reader = PeriodicReader::builder(sink.clone()).with_interval(Duration::from_secs(3600)).build();
             let provider = super::otlp::meter_provider_builder().with_reader(reader).build();
             Self { provider, sink }
         }
@@ -3827,13 +3799,9 @@ fn init_with<I: Into<Installed>>(
     config: TelemetryConfig,
     install: impl FnOnce(&TelemetryConfig) -> Result<I, TelemetryError>,
 ) -> Result<TelemetryGuard, TelemetryError> {
-    let mut claimed = state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut claimed = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if *claimed {
-        return Ok(TelemetryGuard {
-            installed: Installed::default(),
-        });
+        return Ok(TelemetryGuard { installed: Installed::default() });
     }
 
     let installed: Installed = install(&config)?.into();
@@ -3852,10 +3820,7 @@ fn init_with<I: Into<Installed>>(
     // print site, so still exactly one line.
     if !config.is_worker {
         #[cfg(feature = "otel")]
-        let line = installed
-            .otlp
-            .as_ref()
-            .map_or_else(|| boot_line(&config), |e| e.boot_line().to_string());
+        let line = installed.otlp.as_ref().map_or_else(|| boot_line(&config), |e| e.boot_line().to_string());
         #[cfg(not(feature = "otel"))]
         let line = boot_line(&config);
         eprintln!("{line}");
@@ -3900,10 +3865,7 @@ impl Visit for FieldVisitor {
         if field.name() == "message" {
             self.message = rendered;
         } else {
-            self.fields.insert(
-                field.name().to_string(),
-                serde_json::Value::String(rendered),
-            );
+            self.fields.insert(field.name().to_string(), serde_json::Value::String(rendered));
         }
     }
 
@@ -3911,32 +3873,25 @@ impl Visit for FieldVisitor {
         if field.name() == "message" {
             self.message = value.to_string();
         } else {
-            self.fields.insert(
-                field.name().to_string(),
-                serde_json::Value::String(value.to_string()),
-            );
+            self.fields.insert(field.name().to_string(), serde_json::Value::String(value.to_string()));
         }
     }
 
     fn record_i64(&mut self, field: &Field, value: i64) {
-        self.fields
-            .insert(field.name().to_string(), serde_json::Value::from(value));
+        self.fields.insert(field.name().to_string(), serde_json::Value::from(value));
     }
 
     fn record_u64(&mut self, field: &Field, value: u64) {
-        self.fields
-            .insert(field.name().to_string(), serde_json::Value::from(value));
+        self.fields.insert(field.name().to_string(), serde_json::Value::from(value));
     }
 
     fn record_bool(&mut self, field: &Field, value: bool) {
-        self.fields
-            .insert(field.name().to_string(), serde_json::Value::from(value));
+        self.fields.insert(field.name().to_string(), serde_json::Value::from(value));
     }
 
     fn record_f64(&mut self, field: &Field, value: f64) {
         if let Some(n) = serde_json::Number::from_f64(value) {
-            self.fields
-                .insert(field.name().to_string(), serde_json::Value::Number(n));
+            self.fields.insert(field.name().to_string(), serde_json::Value::Number(n));
         }
     }
 }
@@ -3976,12 +3931,7 @@ where
     S: Subscriber + for<'a> LookupSpan<'a>,
     N: for<'a> FormatFields<'a> + 'static,
 {
-    fn format_event(
-        &self,
-        ctx: &FmtContext<'_, S, N>,
-        mut writer: Writer<'_>,
-        event: &Event<'_>,
-    ) -> std::fmt::Result {
+    fn format_event(&self, ctx: &FmtContext<'_, S, N>, mut writer: Writer<'_>, event: &Event<'_>) -> std::fmt::Result {
         let mut visitor = FieldVisitor::default();
         event.record(&mut visitor);
 
@@ -3996,14 +3946,8 @@ where
             // the top-level `target` this layer itself sets).
             let mut obj = serde_json::Map::new();
             obj.insert("ts".to_string(), serde_json::Value::String(now_rfc3339()));
-            obj.insert(
-                "level".to_string(),
-                serde_json::Value::String(event.metadata().level().to_string()),
-            );
-            obj.insert(
-                "target".to_string(),
-                serde_json::Value::String(event.metadata().target().to_string()),
-            );
+            obj.insert("level".to_string(), serde_json::Value::String(event.metadata().level().to_string()));
+            obj.insert("target".to_string(), serde_json::Value::String(event.metadata().target().to_string()));
             // `trace_id` is always present, so a consumer's schema never has
             // to branch on whether the key exists. It is the OTel trace id of
             // the event's current span (32 lowercase hex, the SAME id that
@@ -4016,31 +3960,15 @@ where
             // `Id::into_u64()`, never an OTel-format id — and stays empty
             // outside any span.
             #[cfg(feature = "otel")]
-            let trace_id = ctx
-                .lookup_current()
-                .and_then(|span| otlp::trace_id_of(&span.id()))
-                .unwrap_or_default();
+            let trace_id = ctx.lookup_current().and_then(|span| otlp::trace_id_of(&span.id())).unwrap_or_default();
             #[cfg(not(feature = "otel"))]
             let trace_id = String::new();
-            obj.insert(
-                "trace_id".to_string(),
-                serde_json::Value::String(trace_id),
-            );
-            let span_id = ctx
-                .lookup_current()
-                .map(|span| format!("{:x}", span.id().into_u64()))
-                .unwrap_or_default();
+            obj.insert("trace_id".to_string(), serde_json::Value::String(trace_id));
+            let span_id = ctx.lookup_current().map(|span| format!("{:x}", span.id().into_u64())).unwrap_or_default();
             obj.insert("span_id".to_string(), serde_json::Value::String(span_id));
-            obj.insert(
-                "message".to_string(),
-                serde_json::Value::String(visitor.message),
-            );
-            obj.insert(
-                "fields".to_string(),
-                serde_json::Value::Object(visitor.fields),
-            );
-            let line = serde_json::to_string(&serde_json::Value::Object(obj))
-                .unwrap_or_else(|_| "{}".to_string());
+            obj.insert("message".to_string(), serde_json::Value::String(visitor.message));
+            obj.insert("fields".to_string(), serde_json::Value::Object(visitor.fields));
+            let line = serde_json::to_string(&serde_json::Value::Object(obj)).unwrap_or_else(|_| "{}".to_string());
             write!(writer, "{line}")?;
         } else if !visitor.message.is_empty() {
             // Exactly the message field, nothing else (D3, RA6) — unchanged
@@ -4056,11 +3984,8 @@ where
             // `key=value` pairs instead (alphabetical — `serde_json::Map`
             // without the `preserve_order` feature is a `BTreeMap`, so this
             // is deterministic).
-            let rendered: Vec<String> = visitor
-                .fields
-                .iter()
-                .map(|(k, v)| format!("{k}={}", field_value_as_text(v)))
-                .collect();
+            let rendered: Vec<String> =
+                visitor.fields.iter().map(|(k, v)| format!("{k}={}", field_value_as_text(v))).collect();
             write!(writer, "{}", rendered.join(" "))?;
         }
         // A truly field-less, message-less event writes nothing before the
@@ -4076,9 +4001,7 @@ where
 /// `serde_json` (already an unconditional host dependency) has no clock. The
 /// calendar arithmetic is Howard Hinnant's well-known `civil_from_days`.
 fn now_rfc3339() -> String {
-    let dur = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
+    let dur = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     let secs = dur.as_secs() as i64;
     let millis = dur.subsec_millis();
 
@@ -4158,19 +4081,12 @@ mod tests {
             is_worker: true,
         };
         let first = init(cfg("info"));
-        assert!(
-            first.is_ok(),
-            "first init() call must succeed: {first:?}",
-            first = first.err()
-        );
+        assert!(first.is_ok(), "first init() call must succeed: {first:?}", first = first.err());
         // A second call — even with a different filter directive — must
         // still succeed (idempotent no-op), never error and never install a
         // second subscriber.
         let second = init(cfg("debug"));
-        assert!(
-            second.is_ok(),
-            "second init() call must be an idempotent no-op, not an error"
-        );
+        assert!(second.is_ok(), "second init() call must be an idempotent no-op, not an error");
     }
 
     /// `format_event_text_mode_is_byte_exact_inside_an_entered_span_with_fields`: D3/RA6: the stderr text formatter writes EXACTLY the message field
@@ -4189,9 +4105,8 @@ mod tests {
                 let buf = buf.clone();
                 move || BufWriter(buf.clone())
             };
-            let layer = tracing_subscriber::fmt::layer()
-                .event_format(StderrFormat { json: false })
-                .with_writer(make_writer);
+            let layer =
+                tracing_subscriber::fmt::layer().event_format(StderrFormat { json: false }).with_writer(make_writer);
             let subscriber = tracing_subscriber::registry().with(layer);
             tracing::subscriber::with_default(subscriber, || {
                 let span = tracing::info_span!("myspan", span_field = "sf");
@@ -4208,9 +4123,8 @@ mod tests {
                 let buf = buf.clone();
                 move || BufWriter(buf.clone())
             };
-            let layer = tracing_subscriber::fmt::layer()
-                .event_format(StderrFormat { json: false })
-                .with_writer(make_writer);
+            let layer =
+                tracing_subscriber::fmt::layer().event_format(StderrFormat { json: false }).with_writer(make_writer);
             let subscriber = tracing_subscriber::registry().with(layer);
             tracing::subscriber::with_default(subscriber, || {
                 tracing::info!(a = 1, b = "two");
@@ -4239,9 +4153,8 @@ mod tests {
                 let buf = buf.clone();
                 move || BufWriter(buf.clone())
             };
-            let layer = tracing_subscriber::fmt::layer()
-                .event_format(StderrFormat { json: true })
-                .with_writer(make_writer);
+            let layer =
+                tracing_subscriber::fmt::layer().event_format(StderrFormat { json: true }).with_writer(make_writer);
             let subscriber = tracing_subscriber::registry().with(layer);
             tracing::subscriber::with_default(subscriber, || {
                 tracing::info!(answer = 42, "hello world");
@@ -4267,9 +4180,8 @@ mod tests {
                 let buf = buf.clone();
                 move || BufWriter(buf.clone())
             };
-            let layer = tracing_subscriber::fmt::layer()
-                .event_format(StderrFormat { json: true })
-                .with_writer(make_writer);
+            let layer =
+                tracing_subscriber::fmt::layer().event_format(StderrFormat { json: true }).with_writer(make_writer);
             let subscriber = tracing_subscriber::registry().with(layer);
             tracing::subscriber::with_default(subscriber, || {
                 tracing::info!(
@@ -4322,28 +4234,16 @@ mod tests {
             *calls_for_first.lock().expect("calls mutex") += 1;
             Err::<(), _>(TelemetryError::SubscriberInit("boom".to_string()))
         });
-        assert!(
-            first.is_err(),
-            "a failing install must surface its error: {first:?}"
-        );
-        assert!(
-            !*state.lock().expect("state mutex"),
-            "a failed install must leave the latch UNCLAIMED"
-        );
+        assert!(first.is_err(), "a failing install must surface its error: {first:?}");
+        assert!(!*state.lock().expect("state mutex"), "a failed install must leave the latch UNCLAIMED");
 
         let calls_for_second = calls.clone();
         let second = init_with(&state, cfg(), move |_| {
             *calls_for_second.lock().expect("calls mutex") += 1;
             Ok(())
         });
-        assert!(
-            second.is_ok(),
-            "the call after a failed one must get a REAL install attempt: {second:?}"
-        );
-        assert!(
-            *state.lock().expect("state mutex"),
-            "a succeeded install must claim the latch"
-        );
+        assert!(second.is_ok(), "the call after a failed one must get a REAL install attempt: {second:?}");
+        assert!(*state.lock().expect("state mutex"), "a succeeded install must claim the latch");
         assert_eq!(
             *calls.lock().expect("calls mutex"),
             2,
@@ -4388,15 +4288,9 @@ mod tests {
                 })
             })
             .collect();
-        let results: Vec<_> = handles
-            .into_iter()
-            .map(|h| h.join().expect("thread join"))
-            .collect();
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().expect("thread join")).collect();
 
-        assert!(
-            results.iter().all(|r| r.is_ok()),
-            "every racing first call must succeed: {results:?}"
-        );
+        assert!(results.iter().all(|r| r.is_ok()), "every racing first call must succeed: {results:?}");
         assert_eq!(
             install_count.load(std::sync::atomic::Ordering::SeqCst),
             1,
@@ -4434,9 +4328,8 @@ mod tests {
             move || BufWriter(buf.clone())
         };
         let filter = EnvFilter::try_new(DEFAULT_LOG_FILTER).expect("DEFAULT_LOG_FILTER must parse");
-        let layer = tracing_subscriber::fmt::layer()
-            .event_format(StderrFormat { json: false })
-            .with_writer(make_writer);
+        let layer =
+            tracing_subscriber::fmt::layer().event_format(StderrFormat { json: false }).with_writer(make_writer);
         let subscriber = tracing_subscriber::registry().with(filter).with(layer);
         tracing::subscriber::with_default(subscriber, || {
             tracing::info!(target: "restact.access", "dot-prefixed-access-admitted");
@@ -4521,7 +4414,11 @@ mod tests {
             ("user+pass", "https://u:p@host.example:8443/a/b?q=1#f", "https://host.example:8443/a/b?q=1#f"),
             ("user-only", "http://tok@127.0.0.1/x", "http://127.0.0.1/x"),
             ("password with @", "https://u:p@ss@host.example/x", "https://host.example/x"),
-            ("preserves case and dot segments", "https://u:p@Host.Example:8443/a/../keys", "https://Host.Example:8443/a/../keys"),
+            (
+                "preserves case and dot segments",
+                "https://u:p@Host.Example:8443/a/../keys",
+                "https://Host.Example:8443/a/../keys",
+            ),
         ] {
             assert_eq!(redact_url(input), want, "case: {label}");
         }
@@ -4634,7 +4531,11 @@ mod tests {
     #[test]
     fn redact_secrets_url_cases() {
         for (label, input, want) in [
-            ("userinfo+query+fragment", "http://u:SENTINELPW@host.example:8200/secret?tok=SENTINELQ#SENTINELF", "http://host.example:8200/secret"),
+            (
+                "userinfo+query+fragment",
+                "http://u:SENTINELPW@host.example:8200/secret?tok=SENTINELQ#SENTINELF",
+                "http://host.example:8200/secret",
+            ),
             ("query only", "http://127.0.0.1:8200/secret?tok=SENTINELQ", "http://127.0.0.1:8200/secret"),
             ("fragment only", "http://127.0.0.1:8200/secret#SENTINELF", "http://127.0.0.1:8200/secret"),
             ("no-op clean url", "http://127.0.0.1:8200/secret", "http://127.0.0.1:8200/secret"),
@@ -4673,11 +4574,22 @@ mod tests {
         assert!(!out.contains("SENTINEL") && out.contains("127.0.0.1:1/secret"), "{out:?}");
 
         // Generic percent-encoded userinfo stripped even when raw_url differs.
-        let out_pct = redact_url_in("fetch: http://user%3Aname%40x:p%3Dss@127.0.0.1:1/secret: refused", "http://tok@127.0.0.1:1/secret");
-        assert!(!out_pct.contains("user%3Aname%40x") && !out_pct.contains("p%3Dss") && out_pct.contains("127.0.0.1:1/secret"), "{out_pct:?}");
+        let out_pct = redact_url_in(
+            "fetch: http://user%3Aname%40x:p%3Dss@127.0.0.1:1/secret: refused",
+            "http://tok@127.0.0.1:1/secret",
+        );
+        assert!(
+            !out_pct.contains("user%3Aname%40x")
+                && !out_pct.contains("p%3Dss")
+                && out_pct.contains("127.0.0.1:1/secret"),
+            "{out_pct:?}"
+        );
 
         // Two differently spelled URLs in one text both scrubbed.
-        let out_two = redact_url_in("first http://a:SECRET1@host-one/x then http://SECRET2@host-two/y", "http://ignored@example.invalid/unused");
+        let out_two = redact_url_in(
+            "first http://a:SECRET1@host-one/x then http://SECRET2@host-two/y",
+            "http://ignored@example.invalid/unused",
+        );
         assert!(!out_two.contains("SECRET1") && !out_two.contains("SECRET2"), "{out_two:?}");
         assert!(out_two.contains("host-one/x") && out_two.contains("host-two/y"), "{out_two:?}");
 
@@ -4685,7 +4597,11 @@ mod tests {
         for (label, text, raw_u) in [
             ("no userinfo", "fetch: http://127.0.0.1:1/secret: connection refused", "http://127.0.0.1:1/secret"),
             ("@ past authority", "fetch: http://h/p?a=b@c: refused", "http://h/p?a=b@c"),
-            ("no scheme separator", "fetch failed: connection refused, no URL in this message", "http://tok@127.0.0.1:1/secret"),
+            (
+                "no scheme separator",
+                "fetch failed: connection refused, no URL in this message",
+                "http://tok@127.0.0.1:1/secret",
+            ),
         ] {
             let out = redact_url_in(text, raw_u);
             assert!(matches!(out, std::borrow::Cow::Borrowed(_)), "case {label}: must borrow");

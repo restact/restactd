@@ -22,7 +22,11 @@ fn a_root_frame_sees_the_entrys_method_and_no_header_fields() {
     for m in ["GET", "POST", "PUT", "PATCH", "DELETE"] {
         let f = HttpFrame::root(&entry(m));
         assert_eq!(f.method(), m);
-        assert_eq!(f.header("content-type"), None, "{m}: a verb sees header fields only through its declared list (ADR-0161 D12)");
+        assert_eq!(
+            f.header("content-type"),
+            None,
+            "{m}: a verb sees header fields only through its declared list (ADR-0161 D12)"
+        );
     }
 }
 
@@ -115,9 +119,30 @@ fn the_first_refusal_is_kept_and_a_later_one_does_not_replace_it() {
 /// JavaScript, snake_case in Python. `request.header` reads the same in all three.
 fn spellings() -> [(Spelling, [&'static str; 5]); 3] {
     [
-        (Spelling::Component, ["request.method", "response.set-status", "response.set-header", "response.set-content-type", "request.header"]),
-        (Spelling::JavaScript, ["request.method", "response.setStatus", "response.setHeader", "response.setContentType", "request.header"]),
-        (Spelling::Python, ["request.method", "response.set_status", "response.set_header", "response.set_content_type", "request.header"]),
+        (
+            Spelling::Component,
+            [
+                "request.method",
+                "response.set-status",
+                "response.set-header",
+                "response.set-content-type",
+                "request.header",
+            ],
+        ),
+        (
+            Spelling::JavaScript,
+            ["request.method", "response.setStatus", "response.setHeader", "response.setContentType", "request.header"],
+        ),
+        (
+            Spelling::Python,
+            [
+                "request.method",
+                "response.set_status",
+                "response.set_header",
+                "response.set_content_type",
+                "request.header",
+            ],
+        ),
     ]
 }
 
@@ -137,13 +162,25 @@ fn each_callers_spelling_of_every_call_is_the_one_it_wrote() {
 #[test]
 fn a_setter_refusal_detail_names_the_callers_spelling() {
     use crate::http_verb::response::RedirectGrant;
-    let rules = || FrameRules { kind: VerbKind::Action, verb_name: None, grant: RedirectGrant::None, listed_origins: Vec::new(), declared_types: Vec::new(), request_headers: Vec::new() };
+    let rules = || FrameRules {
+        kind: VerbKind::Action,
+        verb_name: None,
+        grant: RedirectGrant::None,
+        listed_origins: Vec::new(),
+        declared_types: Vec::new(),
+        request_headers: Vec::new(),
+    };
     for (sp, [_, status, header, ctype, _]) in spellings() {
-        let others: Vec<&str> = spellings().iter().filter(|(o, _)| *o != sp).flat_map(|(_, n)| n[1..4].to_vec()).collect();
+        let others: Vec<&str> =
+            spellings().iter().filter(|(o, _)| *o != sp).flat_map(|(_, n)| n[1..4].to_vec()).collect();
 
         // No declaration: every setter is refused naming the declaration it needs.
         let mut f = HttpFrame::synthetic(VerbKind::Action).with_spelling(sp);
-        for (call, want) in [(f.call_set_status(201), status), (f.call_set_header("content-language", "en"), header), (f.call_set_content_type("text/csv"), ctype)] {
+        for (call, want) in [
+            (f.call_set_status(201), status),
+            (f.call_set_header("content-language", "en"), header),
+            (f.call_set_content_type("text/csv"), ctype),
+        ] {
             let d = call.expect_err("a plain verb's setter is refused");
             assert!(d.contains(want) && d.contains("http=true"), "{sp:?}: {d}");
             for o in &others {
@@ -157,8 +194,15 @@ fn a_setter_refusal_detail_names_the_callers_spelling() {
         assert!(d.contains(status) && d.contains("99"), "{sp:?}: {d}");
         let d = f.call_set_header("x-foo", "1").expect_err("x-foo is not settable");
         assert!(d.contains(header) && d.contains("x-foo"), "{sp:?}: {d}");
-        assert!(f.refusal().is_some_and(|r| r.contains(status)), "{sp:?}: the sticky detail is the first call's, spelled the same");
-        let d = HttpFrame::synthetic(VerbKind::Action).with_rules(Some(rules())).with_spelling(sp).call_set_content_type("text/x-undeclared").expect_err("undeclared type");
+        assert!(
+            f.refusal().is_some_and(|r| r.contains(status)),
+            "{sp:?}: the sticky detail is the first call's, spelled the same"
+        );
+        let d = HttpFrame::synthetic(VerbKind::Action)
+            .with_rules(Some(rules()))
+            .with_spelling(sp)
+            .call_set_content_type("text/x-undeclared")
+            .expect_err("undeclared type");
         assert!(d.contains(ctype), "{sp:?}: {d}");
     }
 }
@@ -177,7 +221,8 @@ fn code_and_detail(r: Result<Vec<u8>, InvokeError>) -> (String, String) {
 fn a_refusal_replaces_a_success_and_a_guest_error() {
     let mut f = HttpFrame::root(&entry("POST"));
     assert_eq!(f.settle(Ok(b"body".to_vec())).unwrap(), b"body", "control: no refusal, no change");
-    let (c, _) = code_and_detail(f.settle(Err(InvokeError::Guest { code: "invalid-input".into(), message: "m".into() })));
+    let (c, _) =
+        code_and_detail(f.settle(Err(InvokeError::Guest { code: "invalid-input".into(), message: "m".into() })));
     assert_eq!(c, "invalid-input", "control: no refusal leaves a guest error alone");
 
     f.refuse("first");
@@ -236,7 +281,12 @@ fn a_synthetic_frame_never_writes_the_content_type_channel() {
 
 #[test]
 fn an_outcome_carries_status_headers_content_type_and_body() {
-    let o = HttpOutcome { status: 201, headers: vec![("location".into(), "/v1/x".into())], content_type: Some("text/plain".into()), body: b"b".to_vec() };
+    let o = HttpOutcome {
+        status: 201,
+        headers: vec![("location".into(), "/v1/x".into())],
+        content_type: Some("text/plain".into()),
+        body: b"b".to_vec(),
+    };
     assert_eq!((o.status, o.content_type.as_deref(), o.body.as_slice()), (201, Some("text/plain"), &b"b"[..]));
     assert_eq!(o.headers.len(), 1);
 }

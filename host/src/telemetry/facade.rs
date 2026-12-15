@@ -152,10 +152,7 @@ pub(crate) fn caller_kind(principal: &Principal) -> &'static str {
 /// [`caller_kind`] for an authenticated request: `delegated` (ADR-0109 D9,
 /// amending ADR-0100 D4's closed list) when the request ran under a delegation
 /// record, else the principal's shape. Derived from the record, never the id.
-pub(crate) fn caller_kind_for(
-    principal: &Principal,
-    deleg: Option<&crate::delegation::Delegation>,
-) -> &'static str {
+pub(crate) fn caller_kind_for(principal: &Principal, deleg: Option<&crate::delegation::Delegation>) -> &'static str {
     if deleg.is_some() {
         "delegated"
     } else {
@@ -235,12 +232,12 @@ pub(crate) fn invoke_outcome(result: &Result<Vec<u8>, InvokeError>) -> InvokeOut
         Ok(_) => InvokeOutcome::Ok,
         Err(InvokeError::Timeout) => InvokeOutcome::Timeout,
         Err(InvokeError::OutOfMemory) => InvokeOutcome::Memory,
-        Err(InvokeError::OutOfFuel)
-        | Err(InvokeError::BudgetExhausted)
-        | Err(InvokeError::Quota(_)) => InvokeOutcome::FuelExhausted,
-        Err(InvokeError::Unauthorized)
-        | Err(InvokeError::Forbidden(_))
-        | Err(InvokeError::FunctionSideEffect(_)) => InvokeOutcome::PolicyDenied,
+        Err(InvokeError::OutOfFuel) | Err(InvokeError::BudgetExhausted) | Err(InvokeError::Quota(_)) => {
+            InvokeOutcome::FuelExhausted
+        }
+        Err(InvokeError::Unauthorized) | Err(InvokeError::Forbidden(_)) | Err(InvokeError::FunctionSideEffect(_)) => {
+            InvokeOutcome::PolicyDenied
+        }
         Err(InvokeError::PreconditionFailed(_)) => InvokeOutcome::PreconditionFailed,
         // `Remote{code,..}` (returned by a process-isolated worker,
         // `process_exec.rs`) is reachable ONLY through `host_err`'s
@@ -588,9 +585,7 @@ pub(crate) fn record_turn_id(span: &tracing::Span, principal: &Principal, raw_va
 }
 
 fn is_valid_turn_id(v: &str) -> bool {
-    !v.is_empty()
-        && v.len() <= 64
-        && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    !v.is_empty() && v.len() <= 64 && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 /// The `restact.invoke` span (D4): created at the `Executor::invoke` seam
@@ -1005,8 +1000,10 @@ pub(crate) fn histogram_spec(instrument_name: &str) -> Option<(&'static str, &'s
     // microseconds) or a Postgres round trip (milliseconds up to the
     // 30 s default `RESTACT_PG_STATEMENT_TIMEOUT_MS`; the 10 s figure is the
     // pool-ACQUIRE timeout), so the scale starts at 100 us and stops at 60 s.
-    const STORE_SECONDS: &[f64] =
-        &[0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0];
+    const STORE_SECONDS: &[f64] = &[
+        0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
+        60.0,
+    ];
     // Not semconv: wasm fuel spans a trivial verb (thousands) to the default
     // `RESTACT_MAX_VERB_FUEL` ceiling (100 G). Decades from 1e3 to 1e11, with
     // an extra 3x step across 1e5-1e8 where typical script verbs sit.
@@ -1323,8 +1320,7 @@ pub(crate) fn record_lifecycle(op: LifecycleOp, outcome_ok: bool, caller_kind: &
 /// property op records on a blocking thread, so this is not thread-local). A test
 /// filters by its own unique route.
 #[cfg(test)]
-pub(crate) static LIFECYCLE_CALLERS: std::sync::Mutex<Vec<(String, &'static str)>> =
-    std::sync::Mutex::new(Vec::new());
+pub(crate) static LIFECYCLE_CALLERS: std::sync::Mutex<Vec<(String, &'static str)>> = std::sync::Mutex::new(Vec::new());
 
 /// `restact.egress.calls`/`.duration` (`restact.connector` REMOVED from
 /// both — 2026-09 orchestrator ruling: it is a caller-mintable object path,
@@ -1363,7 +1359,12 @@ pub(crate) fn record_llm_call(provider: Option<&'static str>, outcome: EgressOut
     crate::telemetry::metrics::add_counter(M_LLM_CALLS, 1, &a);
 }
 
-pub(crate) fn record_llm_tokens(provider: Option<&'static str>, outcome: EgressOutcome, direction: &'static str, n: u64) {
+pub(crate) fn record_llm_tokens(
+    provider: Option<&'static str>,
+    outcome: EgressOutcome,
+    direction: &'static str,
+    n: u64,
+) {
     if n == 0 {
         return;
     }
@@ -1879,7 +1880,13 @@ mod tests {
     /// the same closed set.
     #[test]
     fn verb_tier_is_a_closed_set_for_any_input() {
-        for mt in ["", "text/plain", "text/x-python; charset=utf-8", "TEXT/X-PYTHON", "application/x-anything-an-attacker-picks"] {
+        for mt in [
+            "",
+            "text/plain",
+            "text/x-python; charset=utf-8",
+            "TEXT/X-PYTHON",
+            "application/x-anything-an-attacker-picks",
+        ] {
             assert!(["wasm", "js", "py"].contains(&verb_tier(mt)), "{mt:?} -> {:?}", verb_tier(mt));
         }
     }
@@ -1887,17 +1894,11 @@ mod tests {
     #[test]
     fn caller_kind_covers_the_three_shapes() {
         assert_eq!(caller_kind(&Principal::anonymous()), "anonymous");
-        let user = Principal {
-            subject: Some("alice".to_string()),
-            ..Default::default()
-        };
+        let user = Principal { subject: Some("alice".to_string()), ..Default::default() };
         assert_eq!(caller_kind(&user), "user");
         let sub = Principal {
             subject: Some("alice".to_string()),
-            sub_scope: Some(crate::auth::SubScope {
-                prefix: "ws/1".to_string(),
-                read_only: true,
-            }),
+            sub_scope: Some(crate::auth::SubScope { prefix: "ws/1".to_string(), read_only: true }),
             ..Default::default()
         };
         assert_eq!(caller_kind(&sub), "sub-token");
@@ -1906,10 +1907,7 @@ mod tests {
     #[test]
     fn enduser_id_is_none_for_anonymous_and_raw_subject_otherwise() {
         assert_eq!(enduser_id(&Principal::anonymous()), None);
-        let user = Principal {
-            subject: Some("alice".to_string()),
-            ..Default::default()
-        };
+        let user = Principal { subject: Some("alice".to_string()), ..Default::default() };
         assert_eq!(enduser_id(&user), Some("alice"));
     }
 
@@ -1933,12 +1931,8 @@ mod tests {
     #[test]
     fn remote_always_classifies_worker_failed_regardless_of_code() {
         for code in ["forbidden", "cpu-budget", "quota", "internal", "script-error", ""] {
-            let err = InvokeError::Remote {
-                status: 500,
-                code: code.to_string(),
-                detail: String::new(),
-                over_limit: false,
-            };
+            let err =
+                InvokeError::Remote { status: 500, code: code.to_string(), detail: String::new(), over_limit: false };
             assert_eq!(
                 invoke_outcome(&Err(err)),
                 InvokeOutcome::WorkerFailed,
@@ -2032,10 +2026,8 @@ mod tests {
             "forbidden-side-effect",
         ];
         for code in guest_reserved_codes {
-            let guest_err = || InvokeError::Guest {
-                code: code.to_string(),
-                message: "guest chose this reserved code".to_string(),
-            };
+            let guest_err =
+                || InvokeError::Guest { code: code.to_string(), message: "guest chose this reserved code".to_string() };
             let in_process = invoke_outcome(&Err(guest_err()));
             assert_eq!(
                 in_process,
@@ -2082,22 +2074,15 @@ mod tests {
         let probe = MetricsProbe::new();
         // The real callback (`subscribers_now`) on the probe's own provider,
         // not the process-global one other lib tests share.
-        let _gauge = crate::telemetry::metrics::observe_gauge_on(
-            &probe.meter(),
-            M_EVENTS_SUBSCRIBERS,
-            subscribers_now,
-        );
+        let _gauge = crate::telemetry::metrics::observe_gauge_on(&probe.meter(), M_EVENTS_SUBSCRIBERS, subscribers_now);
         let read = |what: &str| -> f64 {
-            let pts: Vec<_> = probe
-                .collect()
-                .into_iter()
-                .filter(|p| p.instrument == "restact.events.subscribers")
-                .collect();
+            let pts: Vec<_> =
+                probe.collect().into_iter().filter(|p| p.instrument == "restact.events.subscribers").collect();
             assert_eq!(pts.len(), 1, "{what}: exactly one label-free series, got {pts:?}");
             assert!(pts[0].attrs.is_empty(), "D5: no label");
             pts[0].value.expect("gauge value")
         };
-        
+
         // Churn: many connect/drop pairs racing across threads. A stale
         // value persists only until the next record, so each round is its
         // own independent chance to observe one.

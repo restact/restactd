@@ -41,7 +41,9 @@ fn tick_src(mk: &str, label: &str) -> String {
 
 /// Composes one fixed route and stores what came back, or "refused", on its own bound object.
 fn store_src(target: &str) -> String {
-    format!(r#"function invoke(i){{ var r; try {{ r = compose("{target}",""); }} catch(e){{ r="refused"; }} obj.set("r", r); return r; }}"#)
+    format!(
+        r#"function invoke(i){{ var r; try {{ r = compose("{target}",""); }} catch(e){{ r="refused"; }} obj.set("r", r); return r; }}"#
+    )
 }
 
 async fn mv(w: &W, tok: &str, route: &str, dest: &str) -> Resp {
@@ -99,7 +101,8 @@ async fn reach_world(w: &W) -> S {
     let r = w.req("PUT", &format!("/v1/{sec}"), Some(&at), Some(json!({"seed": "1", "k": secret.clone(), "$policy": {"read": ["owner"], "write": ["owner"], "delete": ["owner"]}}))).await;
     assert_eq!(r.status, StatusCode::CREATED, "setup secret: {}", r.text);
     w.must_deploy(&at, &format!("{ad}:accept"), "kind=action&exec=public", &fn_src("alice-accept")).await;
-    w.must_deploy(&at, &format!("{al}:move"), "kind=action&runs_as=owner&exec=public&calls=*:accept", &move_src()).await;
+    w.must_deploy(&at, &format!("{al}:move"), "kind=action&runs_as=owner&exec=public&calls=*:accept", &move_src())
+        .await;
     w.must_deploy(&mt, &format!("{md}:accept"), "kind=action&exec=public", &exploit_src(&sec)).await;
     S { at, mt, al, ad, md, sec, secret }
 }
@@ -121,7 +124,11 @@ async fn s1(w: &W) {
     assert!(!r.text.contains(&x.secret), "control: a switched frame reads nothing of alice's: {}", r.text);
     let r = mv(w, &x.mt, &mover, &x.md).await;
     reach_refused(&r, "mallory's caller-run accept reached through alice's *:accept");
-    assert!(!r.text.contains(&x.secret) && !r.text.contains("mal-ran"), "the body carries nothing of the attacker's run: {}", r.text);
+    assert!(
+        !r.text.contains(&x.secret) && !r.text.contains("mal-ran"),
+        "the body carries nothing of the attacker's run: {}",
+        r.text
+    );
     assert_eq!(w.text(&x.mt, &x.md, "ran").await, "", "the attacker's code left no marker");
     let r = mv(w, &x.mt, &mover, &x.ad).await;
     ran(&r, "alice-accept", "the refusal is per target: alice's own accept still runs");
@@ -148,13 +155,23 @@ async fn transitive(w: &W) {
     )
     .await;
     let route = format!("{rr}:run");
-    ran(&mv(w, &x.mt, &route, &x.ad).await, "alice-accept", "control: alice's accept under the exact edge then the pattern");
+    ran(
+        &mv(w, &x.mt, &route, &x.ad).await,
+        "alice-accept",
+        "control: alice's accept under the exact edge then the pattern",
+    );
     reach_refused(&mv(w, &x.mt, &route, &x.md).await, "the pattern one hop below the switch");
     assert_eq!(w.text(&x.mt, &x.md, "ran").await, "", "the attacker's code did not run");
 }
 cell!(lent_reach_transitive_a_pattern_below_an_exact_edge_is_checked_against_its_own_caller, transitive);
-cell_iso!(lent_reach_transitive_a_pattern_below_an_exact_edge_is_checked_against_its_own_caller_under_process_isolation, transitive);
-cell_atomic!(lent_reach_transitive_a_pattern_below_an_exact_edge_is_checked_against_its_own_caller_under_atomic_invocation, transitive);
+cell_iso!(
+    lent_reach_transitive_a_pattern_below_an_exact_edge_is_checked_against_its_own_caller_under_process_isolation,
+    transitive
+);
+cell_atomic!(
+    lent_reach_transitive_a_pattern_below_an_exact_edge_is_checked_against_its_own_caller_under_atomic_invocation,
+    transitive
+);
 
 // ---- S3 an exact edge shadowed by an instance owner ---------------------------------------------------
 
@@ -171,10 +188,20 @@ async fn shadow(w: &W) {
     child_obj(w, &ct, &inst).await;
     w.must_deploy(&at, &format!("{ws}/{{id}}:render"), "kind=action&exec=public", &fn_src("alice-render")).await;
     let route = format!("{r}:run");
-    w.must_deploy(&at, &route, &format!("kind=action&runs_as=owner&exec=public&calls={inst}:render"), &pass_src(&format!("{inst}:render"))).await;
+    w.must_deploy(
+        &at,
+        &route,
+        &format!("kind=action&runs_as=owner&exec=public&calls={inst}:render"),
+        &pass_src(&format!("{inst}:render")),
+    )
+    .await;
     ran(&run(w, Some(&bt), &route).await, "alice-render", "control: before the shadow");
     w.must_deploy(&ct, &format!("{inst}:render"), "kind=action&exec=public", &fn_src("carol-render")).await;
-    assert_eq!(body_of(&run(w, Some(&ct), &format!("{inst}:render")).await), "carol-render", "control: the shadow is live for a direct call");
+    assert_eq!(
+        body_of(&run(w, Some(&ct), &format!("{inst}:render")).await),
+        "carol-render",
+        "control: the shadow is live for a direct call"
+    );
     reach_refused(&run(w, Some(&bt), &route).await, "after carol's shadow");
     drop_verb(w, &ct, &format!("{inst}:render")).await;
     ran(&run(w, Some(&bt), &route).await, "alice-render", "the shadow removed: the edge resolves to alice's again");
@@ -200,7 +227,13 @@ async fn unpinned_edge(w: &W) {
     let inst = format!("{ws}/1");
     child_obj(w, &ct, &inst).await;
     let route = format!("{r}:run");
-    w.must_deploy(&at, &route, &format!("kind=action&runs_as=owner&exec=public&calls={inst}:render"), &pass_src(&format!("{inst}:render"))).await;
+    w.must_deploy(
+        &at,
+        &route,
+        &format!("kind=action&runs_as=owner&exec=public&calls={inst}:render"),
+        &pass_src(&format!("{inst}:render")),
+    )
+    .await;
     assert_eq!(pins(w, &route), json!({}), "an edge that resolved to nothing records no owner");
     w.must_deploy(&at, &format!("{ws}/{{id}}:render"), "kind=action&exec=public", &fn_src("alice-render")).await;
     ran(&run(w, Some(&bt), &route).await, "alice-render", "control: alice's later definition runs");
@@ -230,15 +263,20 @@ async fn lent_reach_a_pinned_library_owner_runs_and_a_reown_is_refused_before_th
         w.obj(&at, &r).await;
         let (lib, route) = (format!("{zl}:fmt"), format!("{r}:run"));
         w.must_deploy(&zt, &lib, "kind=action&exec=public", &fn_src("zed-v1")).await;
-        w.must_deploy(&at, &route, &format!("kind=action&runs_as=owner&exec=public&calls={lib}"), &pass_src(&lib)).await;
+        w.must_deploy(&at, &route, &format!("kind=action&runs_as=owner&exec=public&calls={lib}"), &pass_src(&lib))
+            .await;
         ran(&run(&w, Some(&bt), &route).await, "zed-v1", "control: a shared library reached by a recorded exact edge");
         assert_eq!(pins(&w, &route), one(&lib, &zed), "the pin names the library's owner");
         put_code(&w, &zt, &lib, &fn_src("zed-v2"), "zed replaces his own code").await;
         ran(&run(&w, Some(&bt), &route).await, "zed-v2", "control: the pin is the owner, not the definition");
-        let rr = w.req("POST", "/admin/reown", Some(&token(&op)), Some(json!({"from": zed, "to": bob, "path": zl}))).await;
+        let rr =
+            w.req("POST", "/admin/reown", Some(&token(&op)), Some(json!({"from": zed, "to": bob, "path": zl}))).await;
         assert_eq!(rr.status, StatusCode::OK, "reown: {}", rr.text);
         assert_eq!(pins(&w, &route), one(&lib, &zed), "a reown keeps the record's pins");
-        reach_refused(&run(&w, Some(&bt), &route).await, "the library now belongs to a principal nobody chose (reach before the writer check)");
+        reach_refused(
+            &run(&w, Some(&bt), &route).await,
+            "the library now belongs to a principal nobody chose (reach before the writer check)",
+        );
     }
 }
 
@@ -255,14 +293,18 @@ async fn absent_member(w: &W) {
     let (lib, mine, route) = (format!("{zl}:fmt"), format!("{own}:run"), format!("{r}:run"));
     w.must_deploy(&zt, &lib, "kind=action&exec=public", &fn_src("zed-v1")).await;
     w.must_deploy(&at, &mine, "kind=action&exec=public", &fn_src("alice-own")).await;
-    let both = format!(r#"function invoke(i){{ var a=compose("{lib}",""); var b=compose("{mine}",""); return a+"+"+b; }}"#);
+    let both =
+        format!(r#"function invoke(i){{ var a=compose("{lib}",""); var b=compose("{mine}",""); return a+"+"+b; }}"#);
     w.must_deploy(&at, &route, &format!("kind=action&runs_as=owner&exec=public&calls={lib},{mine}"), &both).await;
     ran(&run(w, Some(&bt), &route).await, "zed-v1+alice-own", "control: both edges run");
     edit_record(w, &route, |m| {
         m.remove("call_owners");
     });
     let w2 = w.reload();
-    reach_refused(&run(&w2, Some(&bt), &route).await, "an absent member reads empty, so the foreign library is refused (fail closed)");
+    reach_refused(
+        &run(&w2, Some(&bt), &route).await,
+        "an absent member reads empty, so the foreign library is refused (fail closed)",
+    );
     let solo = format!("{own}:solo");
     w2.must_deploy(&at, &solo, &format!("kind=action&runs_as=owner&exec=public&calls={mine}"), &pass_src(&mine)).await;
     ran(&run(&w2, Some(&bt), &solo).await, "alice-own", "the lender's own verb needs no pin");
@@ -279,7 +321,13 @@ async fn pin_round_trip(w: &W) {
     w.obj(&at, &r).await;
     let route = format!("{r}:run");
     w.must_deploy(&at, &format!("{zl}:fmt"), "kind=action&exec=public", &fn_src("v")).await;
-    w.must_deploy(&at, &route, &format!("kind=action&runs_as=owner&exec=public&calls={zl}:fmt"), &pass_src(&format!("{zl}:fmt"))).await;
+    w.must_deploy(
+        &at,
+        &route,
+        &format!("kind=action&runs_as=owner&exec=public&calls={zl}:fmt"),
+        &pass_src(&format!("{zl}:fmt")),
+    )
+    .await;
     edit_record(w, &route, |m| {
         m.insert("call_owners".to_string(), one("x/1:v", "some-owner"));
     });
@@ -294,7 +342,8 @@ cell!(lent_reach_the_pin_member_round_trips_through_the_store, pin_round_trip);
 // ---- the record: when pins are written and kept ----------------------------------------------------------------
 
 async fn deploy_caller(w: &W, at: &str, route: &str, edge: &str) {
-    w.must_deploy(at, route, &format!("kind=action&runs_as=owner&exec=public&calls={edge},*:accept"), &pass_src(edge)).await;
+    w.must_deploy(at, route, &format!("kind=action&runs_as=owner&exec=public&calls={edge},*:accept"), &pass_src(edge))
+        .await;
 }
 
 /// Exact edges only; re-recorded by a deploy, a code replacement and a rollback from the registry at that moment;
@@ -310,7 +359,11 @@ async fn pin_record(w: &W) {
     child_obj(w, &ct, &inst).await;
     w.must_deploy(&at, &format!("{ws}/{{id}}:render"), "kind=action&exec=public", &fn_src("alice-render")).await;
     deploy_caller(w, &at, &route, &edge).await;
-    assert_eq!(pins(w, &route), one(&edge, &alice), "exact edges only (the *:accept pattern has none), to the owner it resolved to");
+    assert_eq!(
+        pins(w, &route),
+        one(&edge, &alice),
+        "exact edges only (the *:accept pattern has none), to the owner it resolved to"
+    );
     w.must_deploy(&ct, &edge, "kind=action&exec=public", &fn_src("carol-render")).await;
     assert_eq!(pins(w, &route), one(&edge, &alice), "a later shadow changes nothing in the record");
     let g = w.req("GET", &format!("/v1/{route}/policy"), Some(&at), None).await;
@@ -328,7 +381,11 @@ async fn pin_record(w: &W) {
     assert_eq!(pins(w, &route), one(&edge, &alice), "a deploy records them again");
     // A different version, so the history holds the one to roll back to (a same-bytes save adds no entry).
     put_code(w, &at, &route, &format!("{} // v2", pass_src(&edge)), "v2").await;
-    assert_eq!(pins(w, &route), one(&edge, &alice), "a code replacement with no shadow pins the owner of the definition");
+    assert_eq!(
+        pins(w, &route),
+        one(&edge, &alice),
+        "a code replacement with no shadow pins the owner of the definition"
+    );
     w.must_deploy(&ct, &edge, "kind=action&exec=public", &fn_src("carol-render")).await;
     assert_eq!(pins(w, &route), one(&edge, &alice), "kept while the shadow stands");
     let (first, _) = head_entry(w, &at, &route, 0).await;
@@ -362,20 +419,42 @@ async fn hooks(w: &W) {
     };
     put(at.clone(), "1").await;
     put(at.clone(), "1").await;
-    assert_eq!(w.text(&at, &m, "r").await, "alice-notify", "control: the hook composes alice's class verb for her own instance");
+    assert_eq!(
+        w.text(&at, &m, "r").await,
+        "alice-notify",
+        "control: the hook composes alice's class verb for her own instance"
+    );
     put(ct.clone(), "c").await;
     put(ct.clone(), "2").await;
     put(ct.clone(), "2").await;
-    assert_eq!(w.text(&at, &m, "r").await, "alice-notify", "control: carol's instance with no shadow runs alice's class verb");
+    assert_eq!(
+        w.text(&at, &m, "r").await,
+        "alice-notify",
+        "control: carol's instance with no shadow runs alice's class verb"
+    );
     w.must_deploy(&ct, &format!("{h}/c:notify"), "kind=action&exec=public", &fn_src("carol-notify")).await;
     put(ct.clone(), "c").await;
-    assert_eq!(w.text(&at, &m, "r").await, "refused", "the hook's pattern child shadowed by the child's owner is refused");
+    assert_eq!(
+        w.text(&at, &m, "r").await,
+        "refused",
+        "the hook's pattern child shadowed by the child's owner is refused"
+    );
     put(ct.clone(), "2").await;
-    assert_eq!(w.text(&at, &m, "r").await, "alice-notify", "the refusal is per target: another instance runs the class verb");
+    assert_eq!(
+        w.text(&at, &m, "r").await,
+        "alice-notify",
+        "the refusal is per target: another instance runs the class verb"
+    );
 }
 cell!(lent_reach_s2_a_hooks_pattern_child_shadowed_by_a_child_objects_owner_is_refused, hooks);
-cell_iso!(lent_reach_s2_a_hooks_pattern_child_shadowed_by_a_child_objects_owner_is_refused_under_process_isolation, hooks);
-cell_atomic!(lent_reach_s2_a_hooks_pattern_child_shadowed_by_a_child_objects_owner_is_refused_under_atomic_invocation, hooks);
+cell_iso!(
+    lent_reach_s2_a_hooks_pattern_child_shadowed_by_a_child_objects_owner_is_refused_under_process_isolation,
+    hooks
+);
+cell_atomic!(
+    lent_reach_s2_a_hooks_pattern_child_shadowed_by_a_child_objects_owner_is_refused_under_atomic_invocation,
+    hooks
+);
 
 // ---- S4 registration targets -----------------------------------------------------------------------------------
 
@@ -442,10 +521,17 @@ async fn firings(w: &W) {
     w.schedule(&at, &format!("{j2}:run")).await;
     w.sweep().await;
     assert_eq!(w.text(&at, &j1, "r").await, "alice-x", "control: a firing's child that is the registrant's own runs");
-    assert_eq!(w.text(&at, &j2, "r").await, "refused", "a firing's pattern child that belongs to a stranger is refused");
+    assert_eq!(
+        w.text(&at, &j2, "r").await,
+        "refused",
+        "a firing's pattern child that belongs to a stranger is refused"
+    );
 }
 cell!(lent_reach_s4_a_shadowed_registration_target_and_a_strangers_firing_child_are_refused, firings);
-cell_iso!(lent_reach_s4_a_shadowed_registration_target_and_a_strangers_firing_child_are_refused_under_process_isolation, firings);
+cell_iso!(
+    lent_reach_s4_a_shadowed_registration_target_and_a_strangers_firing_child_are_refused_under_process_isolation,
+    firings
+);
 
 /// The owner a registration pinned at create is durable: a state rebuilt from the same store still refuses the shadow.
 async fn firing_pin_persists(w: &W) {
@@ -491,7 +577,10 @@ async fn firing_pin_resolved(w: &W) {
     assert_eq!(rec["lastError"]["code"], "unavailable", "{rec}");
 }
 cell!(lent_reach_a_registration_pins_the_owner_of_the_definition_its_target_resolved_to, firing_pin_resolved);
-cell_iso!(lent_reach_a_registration_pins_the_owner_of_the_definition_its_target_resolved_to_under_process_isolation, firing_pin_resolved);
+cell_iso!(
+    lent_reach_a_registration_pins_the_owner_of_the_definition_its_target_resolved_to_under_process_isolation,
+    firing_pin_resolved
+);
 
 /// The firing's pin is scoped to one invoke and restored when it unwinds.
 #[test]
@@ -534,14 +623,27 @@ async fn lent_reach_a_policy_write_on_a_component_caller_keeps_its_pins() {
         w.must_deploy(&zt, &lib, "kind=action&exec=public", &fn_src("zed-v1")).await;
         let q = format!("verb={route}&kind=action&runs_as=owner&exec=public&wall_ms=30000&object=allow&calls={lib}");
         let d = w.raw("POST", &format!("/v1/modules?{q}"), &at, "application/wasm", probe.clone()).await;
-        assert_eq!(d.status, StatusCode::CREATED, "deploy obj-probe: rebuild it with scripts/build-examples.sh ({})", d.text);
-        ran(&probe_call(&w, &at, &route, &lib).await, "zed-v1", "control: the component's exact edge reaches the library");
+        assert_eq!(
+            d.status,
+            StatusCode::CREATED,
+            "deploy obj-probe: rebuild it with scripts/build-examples.sh ({})",
+            d.text
+        );
+        ran(
+            &probe_call(&w, &at, &route, &lib).await,
+            "zed-v1",
+            "control: the component's exact edge reaches the library",
+        );
         assert_eq!(pins(&w, &route), one(&lib, &zed), "the component's record pins the library's owner");
         let g = w.req("GET", &format!("/v1/{route}/policy"), Some(&at), None).await;
         let rp = w.req("PUT", &format!("/v1/{route}/policy"), Some(&at), Some(g.json)).await;
         assert_eq!(rp.status, StatusCode::NO_CONTENT, "policy write: {}", rp.text);
         assert_eq!(pins(&w, &route), one(&lib, &zed), "a policy write on a component keeps the pins");
-        ran(&probe_call(&w.reload(), &at, &route, &lib).await, "zed-v1", "and the library still runs (a lost pin would refuse it)");
+        ran(
+            &probe_call(&w.reload(), &at, &route, &lib).await,
+            "zed-v1",
+            "and the library still runs (a lost pin would refuse it)",
+        );
     }
 }
 
@@ -559,7 +661,8 @@ async fn lent_reach_a_native_reached_by_a_pattern_runs() {
         let (_c, ct) = person("rnc");
         let store = b.store.clone();
         let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
-        let handler: crate::wasm_exec::NativeHandler = Arc::new(|_ctx: &mut crate::wasm_exec::NativeCtx| Ok(b"native-ran".to_vec()));
+        let handler: crate::wasm_exec::NativeHandler =
+            Arc::new(|_ctx: &mut crate::wasm_exec::NativeCtx| Ok(b"native-ran".to_vec()));
         let spec = crate::wasm_exec::NativeVerbSpec::new(
             crate::wasm_exec::VerbKind::Action,
             crate::policy::Policy {
@@ -574,7 +677,13 @@ async fn lent_reach_a_native_reached_by_a_pattern_runs() {
         let w = W::from(finish(st, &store), store, None);
         let r = uniq("rn");
         w.obj(&at, &r).await;
-        w.must_deploy(&at, &format!("{r}:run"), "kind=action&runs_as=owner&exec=public&calls=*:nat", &pass_src("rnat/1:nat")).await;
+        w.must_deploy(
+            &at,
+            &format!("{r}:run"),
+            "kind=action&runs_as=owner&exec=public&calls=*:nat",
+            &pass_src("rnat/1:nat"),
+        )
+        .await;
         let out = run(&w, Some(&ct), &format!("{r}:run")).await;
         ran(&out, "native-ran", "a native owned by another principal, reached by *:nat under a switch");
     }
@@ -610,9 +719,14 @@ async fn lent_reach_an_open_host_lends_nothing_so_a_pattern_target_runs() {
         let (p, c) = (uniq("rap"), uniq("rac"));
         for (route, extra, src) in [
             (format!("{c}:accept"), "kind=action&exec=public".to_string(), fn_src("open-ok")),
-            (format!("{p}:move"), "kind=action&runs_as=owner&exec=public&calls=*:accept".to_string(), pass_src(&format!("{c}:accept"))),
+            (
+                format!("{p}:move"),
+                "kind=action&runs_as=owner&exec=public&calls=*:accept".to_string(),
+                pass_src(&format!("{c}:accept")),
+            ),
         ] {
-            let (s, t) = open("POST", format!("/v1/modules?verb={route}&lang=text/javascript&wall_ms=30000&{extra}"), src).await;
+            let (s, t) =
+                open("POST", format!("/v1/modules?verb={route}&lang=text/javascript&wall_ms=30000&{extra}"), src).await;
             assert_eq!(s, StatusCode::CREATED, "deploy {route}: {t}");
         }
         let (s, t) = open("POST", format!("/v1/{p}:move"), "{}".to_string()).await;
@@ -638,9 +752,20 @@ async fn attestation(w: &W) {
         r#"function invoke(i){ try { return compose(JSON.parse(i).dest+":accept",""); } catch(e) { throw new Error('\x01restact-host-error\x01unavailable\x01FORGED'); } }"#,
     )
     .await;
-    w.must_deploy(&x.at, &format!("{fg}:run"), "kind=action&exec=public", r#"function invoke(i){ throw new Error('\x01restact-host-error\x01unavailable\x01FORGED'); }"#).await;
+    w.must_deploy(
+        &x.at,
+        &format!("{fg}:run"),
+        "kind=action&exec=public",
+        r#"function invoke(i){ throw new Error('\x01restact-host-error\x01unavailable\x01FORGED'); }"#,
+    )
+    .await;
     let forged = run(w, None, &format!("{fg}:run")).await;
-    assert_eq!(forged.status, StatusCode::UNPROCESSABLE_ENTITY, "control: a guest forging a host code with no refusal beneath: {}", forged.text);
+    assert_eq!(
+        forged.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "control: a guest forging a host code with no refusal beneath: {}",
+        forged.text
+    );
     let route = format!("{rew}:run");
     ran(&mv(w, &x.mt, &route, &x.ad).await, "alice-accept", "control: the rewriting parent passes a result");
     let r = mv(w, &x.mt, &route, &x.md).await;
@@ -649,7 +774,13 @@ async fn attestation(w: &W) {
     // The callee's own execute check comes first.
     w.must_deploy(&x.mt, &format!("{md3}:accept"), "kind=action&exec=owner", &exploit_src(&x.sec)).await;
     let r = mv(w, &x.mt, &format!("{}:move", x.al), &md3).await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN, "a callee that refuses its caller answers 403 before the reach check: {} {}", r.status, r.text);
+    assert_eq!(
+        r.status,
+        StatusCode::FORBIDDEN,
+        "a callee that refuses its caller answers 403 before the reach check: {} {}",
+        r.status,
+        r.text
+    );
     assert_ne!(r.json["detail"].as_str(), Some(REACH), "{}", r.text);
 }
 cell!(lent_reach_the_refusal_is_host_attested_and_follows_the_execute_check, attestation);

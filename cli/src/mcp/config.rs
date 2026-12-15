@@ -189,9 +189,7 @@ const DEFAULT_HOST_URL: &str = "http://127.0.0.1:8080";
 fn is_valid_host_name(name: &str) -> bool {
     !name.is_empty()
         && name.chars().count() <= 32
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 impl Config {
@@ -258,17 +256,13 @@ impl Config {
         let allow_data_writes = switch("RESTACT_MCP_ALLOW_DATA_WRITES", true)?;
         let allow_verb_admin = switch("RESTACT_MCP_ALLOW_VERB_ADMIN", false)?;
         let allow_registrations = switch("RESTACT_MCP_ALLOW_REGISTRATIONS", false)?;
-        let file_root = get("RESTACT_MCP_FILE_ROOT")
-            .filter(|raw| !raw.trim().is_empty())
-            .map(std::path::PathBuf::from);
+        let file_root = get("RESTACT_MCP_FILE_ROOT").filter(|raw| !raw.trim().is_empty()).map(std::path::PathBuf::from);
         let request_timeout_secs = match get("RESTACT_MCP_REQUEST_TIMEOUT_SECS") {
             None => None,
             Some(raw) if raw.is_empty() => None,
             Some(raw) => match raw.parse::<u64>() {
                 Ok(secs) if secs > 0 => Some(secs),
-                _ => anyhow::bail!(
-                    "RESTACT_MCP_REQUEST_TIMEOUT_SECS must be a positive integer, got '{raw}'"
-                ),
+                _ => anyhow::bail!("RESTACT_MCP_REQUEST_TIMEOUT_SECS must be a positive integer, got '{raw}'"),
             },
         };
         let foreign_actions = match get(crate::mcp::foreign::VARIABLE) {
@@ -280,9 +274,7 @@ impl Config {
             Some(raw) if raw.is_empty() => crate::mcp::verb_admin::DEFAULT_MAX_SOURCE_BYTES,
             Some(raw) => match raw.parse::<usize>() {
                 Ok(bytes) if bytes > 0 => bytes,
-                _ => anyhow::bail!(
-                    "RESTACT_MCP_MAX_SOURCE_BYTES must be a positive integer, got '{raw}'"
-                ),
+                _ => anyhow::bail!("RESTACT_MCP_MAX_SOURCE_BYTES must be a positive integer, got '{raw}'"),
             },
         };
         let max_blob_bytes = match get("RESTACT_MCP_MAX_BLOB_BYTES") {
@@ -290,9 +282,7 @@ impl Config {
             Some(raw) if raw.is_empty() => crate::mcp::blobs::DEFAULT_MAX_BLOB_BYTES,
             Some(raw) => match raw.parse::<usize>() {
                 Ok(bytes) if bytes > 0 => bytes,
-                _ => anyhow::bail!(
-                    "RESTACT_MCP_MAX_BLOB_BYTES must be a positive integer, got '{raw}'"
-                ),
+                _ => anyhow::bail!("RESTACT_MCP_MAX_BLOB_BYTES must be a positive integer, got '{raw}'"),
             },
         };
         // Unset or empty => host default (None). Anything else must be a positive
@@ -302,9 +292,9 @@ impl Config {
             None => None,
             Some(raw) if raw.is_empty() => None,
             Some(raw) => {
-                let size: u32 = raw.parse().map_err(|_| {
-                    anyhow::anyhow!("RESTACT_MCP_PAGE_SIZE must be a positive integer, got '{raw}'")
-                })?;
+                let size: u32 = raw
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("RESTACT_MCP_PAGE_SIZE must be a positive integer, got '{raw}'"))?;
                 if size == 0 {
                     anyhow::bail!("RESTACT_MCP_PAGE_SIZE must be a positive integer, got '0'");
                 }
@@ -324,11 +314,9 @@ impl Config {
             None => None,
             Some(raw) if raw.trim().is_empty() => None,
             Some(raw) => {
-                let addr: std::net::SocketAddr = raw.parse().map_err(|_| {
-                    anyhow::anyhow!(
-                        "RESTACT_MCP_LISTEN must be a host:port socket address"
-                    )
-                })?;
+                let addr: std::net::SocketAddr = raw
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("RESTACT_MCP_LISTEN must be a host:port socket address"))?;
                 if !is_loopback(&addr) && !allow_nonloopback {
                     anyhow::bail!(
                         "RESTACT_MCP_LISTEN '{raw}' is off loopback: the bridge has no \
@@ -499,9 +487,7 @@ fn parse_hosts(
         // override — a clash worth failing startup over even though the two names are
         // technically distinct strings.
         if !seen_names.insert(name.to_ascii_lowercase()) {
-            anyhow::bail!(
-                "RESTACT_MCP_HOSTS has a duplicate host name (case-insensitive): '{name}'"
-            );
+            anyhow::bail!("RESTACT_MCP_HOSTS has a duplicate host name (case-insensitive): '{name}'");
         }
 
         let bearer_key = format!("RESTACT_MCP_BEARER_{}", name.to_ascii_uppercase());
@@ -542,12 +528,7 @@ mod tests {
     use super::*;
 
     fn vars(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
-        move |key| {
-            pairs
-                .iter()
-                .find(|(k, _)| *k == key)
-                .map(|(_, v)| v.to_string())
-        }
+        move |key| pairs.iter().find(|(k, _)| *k == key).map(|(_, v)| v.to_string())
     }
 
     fn vars_owned(pairs: Vec<(String, String)>) -> impl Fn(&str) -> Option<String> {
@@ -584,11 +565,7 @@ mod tests {
     const SHARED: &str = "RESTACT_MCP_ALLOW_SHARED_LISTENER";
     const LISTEN_LOOPBACK: (&str, &str) = ("RESTACT_MCP_LISTEN", "127.0.0.1:9310");
 
-    type SharedCase = (
-        &'static str,
-        Vec<(&'static str, &'static str)>,
-        Option<ContextDefault>,
-    );
+    type SharedCase = (&'static str, Vec<(&'static str, &'static str)>, Option<ContextDefault>);
 
     fn listen_result(addr: &str, ack: bool) -> anyhow::Result<Option<std::net::SocketAddr>> {
         let mut pairs = vec![
@@ -610,23 +587,14 @@ mod tests {
         .map(|c| c.listen)
     }
 
-    fn shared_cfg(
-        extra: &[(&str, &str)],
-        default: Option<ContextDefault>,
-    ) -> anyhow::Result<Config> {
-        let mut pairs: Vec<(String, String)> = vec![(
-            LISTEN_LOOPBACK.0.to_string(),
-            LISTEN_LOOPBACK.1.to_string(),
-        )];
+    fn shared_cfg(extra: &[(&str, &str)], default: Option<ContextDefault>) -> anyhow::Result<Config> {
+        let mut pairs: Vec<(String, String)> = vec![(LISTEN_LOOPBACK.0.to_string(), LISTEN_LOOPBACK.1.to_string())];
         pairs.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
         Config::from_vars_with_default(&vars_owned(pairs), default)
     }
 
     fn shared_cfg_owned(extra: Vec<(String, String)>) -> anyhow::Result<Config> {
-        let mut pairs: Vec<(String, String)> = vec![(
-            LISTEN_LOOPBACK.0.to_string(),
-            LISTEN_LOOPBACK.1.to_string(),
-        )];
+        let mut pairs: Vec<(String, String)> = vec![(LISTEN_LOOPBACK.0.to_string(), LISTEN_LOOPBACK.1.to_string())];
         pairs.extend(extra);
         Config::from_vars_with_default(&vars_owned(pairs), None)
     }
@@ -635,55 +603,101 @@ mod tests {
         vec![
             (
                 "file root",
-                vec![
-                    ("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"),
-                    ("RESTACT_MCP_FILE_ROOT", "/srv/files"),
-                ],
+                vec![("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"), ("RESTACT_MCP_FILE_ROOT", "/srv/files")],
                 None,
             ),
             (
                 "global bearer",
-                vec![
-                    ("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"),
-                    ("RESTACT_MCP_BEARER", "tok"),
-                ],
+                vec![("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"), ("RESTACT_MCP_BEARER", "tok")],
                 None,
             ),
             (
                 "per-host bearer",
-                vec![
-                    ("RESTACT_MCP_HOSTS", "alpha=http://127.0.0.1:8080"),
-                    ("RESTACT_MCP_BEARER_ALPHA", "tok"),
-                ],
+                vec![("RESTACT_MCP_HOSTS", "alpha=http://127.0.0.1:8080"), ("RESTACT_MCP_BEARER_ALPHA", "tok")],
                 None,
             ),
-            (
-                "context default bearer",
-                vec![],
-                ctx("http://127.0.0.1:8080", Some("tok")),
-            ),
+            ("context default bearer", vec![], ctx("http://127.0.0.1:8080", Some("tok"))),
         ]
     }
 
     #[test]
     fn target_and_context_default_precedence() {
-        let built_in_default = Some(ContextDefault {
-            url: DEFAULT_HOST_URL.to_string(),
-            bearer: None,
-            is_default: true,
-            grant: None,
-        });
+        let built_in_default =
+            Some(ContextDefault { url: DEFAULT_HOST_URL.to_string(), bearer: None, is_default: true, grant: None });
         #[allow(clippy::type_complexity)]
         let cases: &[(&str, &[(&str, &str)], Option<ContextDefault>, &str, Option<&str>, Option<&str>)] = &[
-            ("built-in default drops MCP bearer", &[("RESTACT_MCP_BEARER", "tok")], built_in_default, DEFAULT_HOST_URL, None, None),
-            ("no host chosen drops MCP bearer", &[("RESTACT_MCP_BEARER", "secret-token")], None, DEFAULT_HOST_URL, None, None),
-            ("context supplies url and bearer", &[], ctx("https://ctx.example", Some("tok")), "https://ctx.example", Some("tok"), Some("tok")),
-            ("explicit bearer beats context token", &[("RESTACT_MCP_BEARER", "env")], ctx("https://ctx.example", Some("tok")), "https://ctx.example", Some("env"), Some("env")),
-            ("explicit HOST_URL ignores context", &[("RESTACT_MCP_HOST_URL", "http://env:1")], ctx("https://ctx.example", Some("tok")), "http://env:1", None, None),
-            ("explicit HOSTS ignores context", &[("RESTACT_MCP_HOSTS", "a=http://a:1")], ctx("https://ctx.example", Some("tok")), "http://a:1", None, None),
-            ("custom HOST_URL", &[("RESTACT_MCP_HOST_URL", "https://host.example:9090")], None, "https://host.example:9090", None, None),
-            ("chosen HOST_URL gets global bearer", &[("RESTACT_MCP_HOST_URL", "https://host.example:9090"), ("RESTACT_MCP_BEARER", "secret-token")], None, "https://host.example:9090", Some("secret-token"), Some("secret-token")),
-            ("loopback HOST_URL gets global bearer", &[("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"), ("RESTACT_MCP_BEARER", "global-token")], None, "http://127.0.0.1:8080", Some("global-token"), Some("global-token")),
+            (
+                "built-in default drops MCP bearer",
+                &[("RESTACT_MCP_BEARER", "tok")],
+                built_in_default,
+                DEFAULT_HOST_URL,
+                None,
+                None,
+            ),
+            (
+                "no host chosen drops MCP bearer",
+                &[("RESTACT_MCP_BEARER", "secret-token")],
+                None,
+                DEFAULT_HOST_URL,
+                None,
+                None,
+            ),
+            (
+                "context supplies url and bearer",
+                &[],
+                ctx("https://ctx.example", Some("tok")),
+                "https://ctx.example",
+                Some("tok"),
+                Some("tok"),
+            ),
+            (
+                "explicit bearer beats context token",
+                &[("RESTACT_MCP_BEARER", "env")],
+                ctx("https://ctx.example", Some("tok")),
+                "https://ctx.example",
+                Some("env"),
+                Some("env"),
+            ),
+            (
+                "explicit HOST_URL ignores context",
+                &[("RESTACT_MCP_HOST_URL", "http://env:1")],
+                ctx("https://ctx.example", Some("tok")),
+                "http://env:1",
+                None,
+                None,
+            ),
+            (
+                "explicit HOSTS ignores context",
+                &[("RESTACT_MCP_HOSTS", "a=http://a:1")],
+                ctx("https://ctx.example", Some("tok")),
+                "http://a:1",
+                None,
+                None,
+            ),
+            (
+                "custom HOST_URL",
+                &[("RESTACT_MCP_HOST_URL", "https://host.example:9090")],
+                None,
+                "https://host.example:9090",
+                None,
+                None,
+            ),
+            (
+                "chosen HOST_URL gets global bearer",
+                &[("RESTACT_MCP_HOST_URL", "https://host.example:9090"), ("RESTACT_MCP_BEARER", "secret-token")],
+                None,
+                "https://host.example:9090",
+                Some("secret-token"),
+                Some("secret-token"),
+            ),
+            (
+                "loopback HOST_URL gets global bearer",
+                &[("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"), ("RESTACT_MCP_BEARER", "global-token")],
+                None,
+                "http://127.0.0.1:8080",
+                Some("global-token"),
+                Some("global-token"),
+            ),
         ];
         for (label, env, default, want_url, want_host_bearer, want_cfg_bearer) in cases {
             let pairs = env.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect();
@@ -724,8 +738,16 @@ mod tests {
         }
         #[allow(clippy::type_complexity)]
         let combos: &[(&str, &[(&str, &str)], (bool, bool, bool, bool))] = &[
-            ("deploy off only", &[("RESTACT_MCP_ALLOW_DEPLOY", "false"), ("RESTACT_MCP_ALLOW_DATA_WRITES", "true")], (false, true, false, false)),
-            ("data_writes off only", &[("RESTACT_MCP_ALLOW_DEPLOY", "true"), ("RESTACT_MCP_ALLOW_DATA_WRITES", "false")], (true, false, false, false)),
+            (
+                "deploy off only",
+                &[("RESTACT_MCP_ALLOW_DEPLOY", "false"), ("RESTACT_MCP_ALLOW_DATA_WRITES", "true")],
+                (false, true, false, false),
+            ),
+            (
+                "data_writes off only",
+                &[("RESTACT_MCP_ALLOW_DEPLOY", "true"), ("RESTACT_MCP_ALLOW_DATA_WRITES", "false")],
+                (true, false, false, false),
+            ),
             ("verb_admin on only", &[("RESTACT_MCP_ALLOW_VERB_ADMIN", "1")], (true, true, true, false)),
             ("registrations on only", &[("RESTACT_MCP_ALLOW_REGISTRATIONS", "true")], (true, true, false, true)),
         ];
@@ -776,23 +798,32 @@ mod tests {
         assert_eq!(Config::from_vars(&vars(&[("RESTACT_MCP_FILE_ROOT", "")])).unwrap().file_root, None);
 
         assert_eq!(Config::from_vars(&vars(&[])).unwrap().max_blob_bytes, 25 * 1024 * 1024);
-        assert_eq!(Config::from_vars(&vars(&[("RESTACT_MCP_MAX_BLOB_BYTES", "")])).unwrap().max_blob_bytes, 25 * 1024 * 1024);
+        assert_eq!(
+            Config::from_vars(&vars(&[("RESTACT_MCP_MAX_BLOB_BYTES", "")])).unwrap().max_blob_bytes,
+            25 * 1024 * 1024
+        );
         assert_eq!(Config::from_vars(&vars(&[("RESTACT_MCP_MAX_BLOB_BYTES", "2048")])).unwrap().max_blob_bytes, 2048);
         for bad in ["0", "-1", "lots", "1.5"] {
-            let err = Config::from_vars(&vars_owned(vec![("RESTACT_MCP_MAX_BLOB_BYTES".into(), bad.into())])).expect_err(bad);
+            let err =
+                Config::from_vars(&vars_owned(vec![("RESTACT_MCP_MAX_BLOB_BYTES".into(), bad.into())])).expect_err(bad);
             assert!(err.to_string().contains("RESTACT_MCP_MAX_BLOB_BYTES"), "{bad}: {err}");
         }
 
         assert_eq!(Config::from_vars(&vars(&[])).unwrap().max_source_bytes, 256 * 1024);
         assert_eq!(Config::from_vars(&vars(&[("RESTACT_MCP_MAX_SOURCE_BYTES", "64")])).unwrap().max_source_bytes, 64);
         for bad in ["0", "-1", "lots"] {
-            let err = Config::from_vars(&vars_owned(vec![("RESTACT_MCP_MAX_SOURCE_BYTES".into(), bad.into())])).expect_err(bad);
+            let err = Config::from_vars(&vars_owned(vec![("RESTACT_MCP_MAX_SOURCE_BYTES".into(), bad.into())]))
+                .expect_err(bad);
             assert!(err.to_string().contains("RESTACT_MCP_MAX_SOURCE_BYTES"), "{bad}: {err}");
         }
 
-        assert_eq!(Config::from_vars(&vars(&[("RESTACT_MCP_REQUEST_TIMEOUT_SECS", "7")])).unwrap().request_timeout_secs, Some(7));
+        assert_eq!(
+            Config::from_vars(&vars(&[("RESTACT_MCP_REQUEST_TIMEOUT_SECS", "7")])).unwrap().request_timeout_secs,
+            Some(7)
+        );
         for bad in ["0", "x", "-3", "1.5"] {
-            let err = Config::from_vars(&vars_owned(vec![("RESTACT_MCP_REQUEST_TIMEOUT_SECS".into(), bad.into())])).unwrap_err();
+            let err = Config::from_vars(&vars_owned(vec![("RESTACT_MCP_REQUEST_TIMEOUT_SECS".into(), bad.into())]))
+                .unwrap_err();
             assert!(err.to_string().contains("RESTACT_MCP_REQUEST_TIMEOUT_SECS"), "{bad:?}: {err}");
         }
     }
@@ -822,7 +853,11 @@ mod tests {
             ("invalid chars", "al pha=http://a:8080", &["RESTACT_MCP_HOSTS"]),
             ("name over 32 chars", &long, &["RESTACT_MCP_HOSTS"]),
             ("duplicate exact", "alpha=http://a:8080,alpha=http://b:8080", &["duplicate"]),
-            ("duplicate case-insensitive", "alpha=http://a:8080,Alpha=http://b:8080", &["duplicate", "case-insensitive"]),
+            (
+                "duplicate case-insensitive",
+                "alpha=http://a:8080,Alpha=http://b:8080",
+                &["duplicate", "case-insensitive"],
+            ),
             ("empty url", "alpha=", &["RESTACT_MCP_HOSTS"]),
             ("empty name", "=http://a:8080", &["RESTACT_MCP_HOSTS"]),
             ("ambiguous double dash", "a=http://a:1,a--b=http://b:1", &["a--b", "--"]),
@@ -860,15 +895,18 @@ mod tests {
         assert_eq!(cfg.hosts[0].bearer.as_deref(), Some("alpha-token"));
         assert_eq!(cfg.hosts[1].bearer.as_deref(), Some("beta-token"));
 
-        let cfg = Config::from_vars(&vars(&[
-            ("RESTACT_MCP_HOSTS", TWO_HOSTS),
-            ("RESTACT_MCP_BEARER_ALPHA", "alpha-token"),
-        ]))
-        .unwrap();
+        let cfg =
+            Config::from_vars(&vars(&[("RESTACT_MCP_HOSTS", TWO_HOSTS), ("RESTACT_MCP_BEARER_ALPHA", "alpha-token")]))
+                .unwrap();
         assert_eq!(cfg.hosts[1].bearer, None);
 
-        let a = Config::from_vars(&vars(&[("RESTACT_MCP_HOSTS", "alpha=http://a:8080"), ("RESTACT_MCP_BEARER", "global-token")])).unwrap();
-        let b = Config::from_vars(&vars(&[("RESTACT_MCP_HOST_URL", "http://a:1"), ("RESTACT_MCP_BEARER", "g")])).unwrap();
+        let a = Config::from_vars(&vars(&[
+            ("RESTACT_MCP_HOSTS", "alpha=http://a:8080"),
+            ("RESTACT_MCP_BEARER", "global-token"),
+        ]))
+        .unwrap();
+        let b =
+            Config::from_vars(&vars(&[("RESTACT_MCP_HOST_URL", "http://a:1"), ("RESTACT_MCP_BEARER", "g")])).unwrap();
         assert_eq!(a.hosts[0].bearer.as_deref(), Some("global-token"));
         assert_eq!(a.hosts[0].token_source, TokenSource::Own);
         assert_eq!(b.hosts[0].token_source, TokenSource::Own);
@@ -882,7 +920,10 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.hosts[0].token_source, TokenSource::Own);
         assert_eq!(cfg.hosts[1].token_source, TokenSource::Shared);
-        assert_eq!(Config::from_vars(&vars(&[("RESTACT_MCP_HOSTS", TWO_HOSTS)])).unwrap().hosts[0].token_source, TokenSource::None);
+        assert_eq!(
+            Config::from_vars(&vars(&[("RESTACT_MCP_HOSTS", TWO_HOSTS)])).unwrap().hosts[0].token_source,
+            TokenSource::None
+        );
 
         for on in ["1", "true", "on", "yes", "TRUE"] {
             let pairs = vec![
@@ -905,7 +946,12 @@ mod tests {
         ]))
         .expect_err("global token must not silently reach a tokenless host")
         .to_string();
-        assert!(msg.contains("beta") && msg.contains("RESTACT_MCP_BEARER_BETA") && msg.contains("RESTACT_MCP_SHARED_BEARER"), "{msg}");
+        assert!(
+            msg.contains("beta")
+                && msg.contains("RESTACT_MCP_BEARER_BETA")
+                && msg.contains("RESTACT_MCP_SHARED_BEARER"),
+            "{msg}"
+        );
         assert!(!msg.contains("RESTACT_MCP_BEARER_ALPHA"), "{msg}");
         assert!(!msg.contains("global-token") && !msg.contains("alpha-token"), "{msg}");
 
@@ -1000,9 +1046,8 @@ mod tests {
             assert!(listen_with_ack("0.0.0.0:9310", value).is_ok(), "{value:?} must open it");
         }
         for value in ["", "  ", "0", "false", "no", "yes", "on", "off", "garbage", "2"] {
-            let msg = listen_with_ack("0.0.0.0:9310", value)
-                .expect_err(&format!("{value:?} must be refused"))
-                .to_string();
+            let msg =
+                listen_with_ack("0.0.0.0:9310", value).expect_err(&format!("{value:?} must be refused")).to_string();
             assert!(msg.contains(ACK) && msg.contains("1") && msg.contains("true"), "{value:?}: {msg}");
             assert!(!msg.contains("garbage"), "never echo the value: {msg}");
         }
@@ -1018,7 +1063,10 @@ mod tests {
         let wanted = ["RESTACT_MCP_FILE_ROOT", "RESTACT_MCP_BEARER", "RESTACT_MCP_BEARER_ALPHA", "context"];
         for ((name, extra, default), want_var) in shared_parts().into_iter().zip(wanted) {
             let msg = shared_cfg(&extra, default).expect_err(name).to_string();
-            assert!(msg.contains("RESTACT_MCP_LISTEN") && msg.contains(SHARED) && msg.contains("local"), "{name}: {msg}");
+            assert!(
+                msg.contains("RESTACT_MCP_LISTEN") && msg.contains(SHARED) && msg.contains("local"),
+                "{name}: {msg}"
+            );
             assert!(msg.contains(want_var), "{name}: wanted {want_var:?} in {msg}");
         }
 
@@ -1037,16 +1085,28 @@ mod tests {
             }
         }
 
-        assert_eq!(shared_cfg(&[("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080")], None).unwrap().listen, Some("127.0.0.1:9310".parse().unwrap()));
+        assert_eq!(
+            shared_cfg(&[("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080")], None).unwrap().listen,
+            Some("127.0.0.1:9310".parse().unwrap())
+        );
         assert!(shared_cfg(&[], ctx("http://127.0.0.1:8080", None)).is_ok());
-        assert!(shared_cfg(&[("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"), ("RESTACT_MCP_FILE_ROOT", "  ")], None).is_ok());
-        let acked = shared_cfg(&[("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"), ("RESTACT_MCP_FILE_ROOT", "/srv/f"), (SHARED, "1")], None).unwrap();
+        assert!(shared_cfg(
+            &[("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"), ("RESTACT_MCP_FILE_ROOT", "  ")],
+            None
+        )
+        .is_ok());
+        let acked = shared_cfg(
+            &[("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"), ("RESTACT_MCP_FILE_ROOT", "/srv/f"), (SHARED, "1")],
+            None,
+        )
+        .unwrap();
         assert_eq!(acked.shared_listener, vec!["RESTACT_MCP_FILE_ROOT".to_string()]);
         let stdio = Config::from_vars(&vars(&[
             ("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"),
             ("RESTACT_MCP_FILE_ROOT", "/srv/files"),
             ("RESTACT_MCP_BEARER", "tok"),
-        ])).unwrap();
+        ]))
+        .unwrap();
         assert_eq!(stdio.listen, None);
         assert!(stdio.file_root.is_some());
     }
@@ -1069,40 +1129,63 @@ mod tests {
         }
 
         let err1 = Config::from_vars(&vars(&[
-            ("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"), ("RESTACT_MCP_LISTEN", "0.0.0.0:9310"),
-            ("RESTACT_MCP_FILE_ROOT", "/srv/files"), (SHARED, "1"),
-        ])).expect_err("needs nonloopback ack").to_string();
+            ("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"),
+            ("RESTACT_MCP_LISTEN", "0.0.0.0:9310"),
+            ("RESTACT_MCP_FILE_ROOT", "/srv/files"),
+            (SHARED, "1"),
+        ]))
+        .expect_err("needs nonloopback ack")
+        .to_string();
         assert!(err1.contains(ACK), "{err1}");
         let err2 = Config::from_vars(&vars(&[
-            ("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"), ("RESTACT_MCP_LISTEN", "0.0.0.0:9310"),
-            ("RESTACT_MCP_FILE_ROOT", "/srv/files"), (ACK, "1"),
-        ])).expect_err("needs shared ack").to_string();
+            ("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"),
+            ("RESTACT_MCP_LISTEN", "0.0.0.0:9310"),
+            ("RESTACT_MCP_FILE_ROOT", "/srv/files"),
+            (ACK, "1"),
+        ]))
+        .expect_err("needs shared ack")
+        .to_string();
         assert!(err2.contains(SHARED), "{err2}");
         assert!(Config::from_vars(&vars(&[
-            ("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"), ("RESTACT_MCP_LISTEN", "0.0.0.0:9310"),
-            ("RESTACT_MCP_FILE_ROOT", "/srv/files"), (ACK, "1"), (SHARED, "1"),
-        ])).is_ok());
+            ("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"),
+            ("RESTACT_MCP_LISTEN", "0.0.0.0:9310"),
+            ("RESTACT_MCP_FILE_ROOT", "/srv/files"),
+            (ACK, "1"),
+            (SHARED, "1"),
+        ]))
+        .is_ok());
 
-        let msg = shared_cfg(&[("RESTACT_MCP_HOSTS", "alpha=http://127.0.0.1:8080"), ("RESTACT_MCP_BEARER", "tok")], None)
-            .expect_err("hosts+global").to_string();
+        let msg =
+            shared_cfg(&[("RESTACT_MCP_HOSTS", "alpha=http://127.0.0.1:8080"), ("RESTACT_MCP_BEARER", "tok")], None)
+                .expect_err("hosts+global")
+                .to_string();
         assert!(msg.contains("RESTACT_MCP_BEARER"), "{msg}");
         for hosts in ["alpha=http://127.0.0.1:8080", "alpha=http://127.0.0.1:8080,beta=http://127.0.0.1:8081"] {
             let msg = shared_cfg_owned(vec![
                 ("RESTACT_MCP_HOSTS".into(), hosts.into()),
                 ("RESTACT_MCP_BEARER".into(), "tok".into()),
                 ("RESTACT_MCP_SHARED_BEARER".into(), "1".into()),
-            ]).expect_err("still refuses").to_string();
+            ])
+            .expect_err("still refuses")
+            .to_string();
             assert!(msg.contains("RESTACT_MCP_BEARER") && msg.contains(SHARED), "{msg}");
         }
         let msg = shared_cfg(&[("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"), ("RESTACT_MCP_BEARER", "")], None)
-            .expect_err("empty bearer").to_string();
+            .expect_err("empty bearer")
+            .to_string();
         assert!(msg.contains("RESTACT_MCP_BEARER"), "{msg}");
 
-        let msg = shared_cfg(&[("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"), ("RESTACT_MCP_BEARER", "s3cret-value")], None)
-            .expect_err("refuses").to_string();
+        let msg = shared_cfg(
+            &[("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"), ("RESTACT_MCP_BEARER", "s3cret-value")],
+            None,
+        )
+        .expect_err("refuses")
+        .to_string();
         assert!(!msg.contains("s3cret-value") && !msg.contains("FILE_ROOT") && !msg.contains("file root"), "{msg}");
-        let msg = shared_cfg(&[("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"), ("RESTACT_MCP_FILE_ROOT", "/srv/f")], None)
-            .expect_err("refuses").to_string();
+        let msg =
+            shared_cfg(&[("RESTACT_MCP_HOST_URL", "http://127.0.0.1:8080"), ("RESTACT_MCP_FILE_ROOT", "/srv/f")], None)
+                .expect_err("refuses")
+                .to_string();
         assert!(!msg.contains("fallback bearer"), "{msg}");
     }
 
@@ -1116,7 +1199,8 @@ mod tests {
         let one = Config::from_vars(&vars(&[
             ("RESTACT_MCP_HOSTS", TWO_HOSTS),
             ("RESTACT_MCP_OPENAPI_ALPHA", "./alpha.openapi.yaml"),
-        ])).unwrap();
+        ]))
+        .unwrap();
         assert_eq!(one.hosts[0].openapi.as_deref(), Some("./alpha.openapi.yaml"));
         assert_eq!(one.hosts[1].openapi, None);
 
@@ -1124,14 +1208,16 @@ mod tests {
             ("RESTACT_MCP_HOSTS", TWO_HOSTS),
             ("RESTACT_MCP_OPENAPI_ALPHA", "./alpha.openapi.yaml"),
             ("RESTACT_MCP_OPENAPI_BETA", "./beta.openapi.json"),
-        ])).unwrap();
+        ]))
+        .unwrap();
         assert_eq!(both.hosts[0].openapi.as_deref(), Some("./alpha.openapi.yaml"));
         assert_eq!(both.hosts[1].openapi.as_deref(), Some("./beta.openapi.json"));
 
         let no_fb = Config::from_vars(&vars(&[
             ("RESTACT_MCP_HOSTS", "alpha=http://a:8080"),
             ("RESTACT_MCP_OPENAPI", "./global.openapi.yaml"),
-        ])).unwrap();
+        ]))
+        .unwrap();
         assert_eq!(no_fb.hosts[0].openapi, None);
     }
 

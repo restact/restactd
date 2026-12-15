@@ -25,12 +25,20 @@ fn spec() -> NativeVerbSpec {
 
 /// A native that returns `code` with no host machinery behind it.
 fn register_returning(e: &WasmtimeExecutor, route: &str, code: &'static str) {
-    let handler: NativeHandler = Arc::new(move |_ctx: &mut NativeCtx| Err(InvocationError { code: code.to_string(), message: format!("handler says {code}") }));
+    let handler: NativeHandler = Arc::new(move |_ctx: &mut NativeCtx| {
+        Err(InvocationError { code: code.to_string(), message: format!("handler says {code}") })
+    });
     e.register_native_verb(route, spec(), handler);
 }
 
 /// A native granted composition of `target` that returns whatever the composed call returns.
-fn register_relaying(e: &WasmtimeExecutor, route: &str, target: &'static str, wall_ms: Option<u64>, sleep_first_ms: u64) {
+fn register_relaying(
+    e: &WasmtimeExecutor,
+    route: &str,
+    target: &'static str,
+    wall_ms: Option<u64>,
+    sleep_first_ms: u64,
+) {
     let handler: NativeHandler = Arc::new(move |ctx: &mut NativeCtx| {
         std::thread::sleep(std::time::Duration::from_millis(sleep_first_ms));
         ctx.compose(target, Vec::new())
@@ -59,7 +67,12 @@ async fn answer(route: &str, err: InvokeError) -> (u16, Option<String>, String, 
     let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.expect("body");
     let v: serde_json::Value = serde_json::from_slice(&bytes).expect("a problem body");
     let field = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_string();
-    (status, retry, if v.get("restact_code").is_some() { field("restact_code") } else { field("code") }, field("detail"))
+    (
+        status,
+        retry,
+        if v.get("restact_code").is_some() { field("restact_code") } else { field("code") },
+        field("detail"),
+    )
 }
 
 fn answer_now(route: &str, err: InvokeError) -> (u16, Option<String>, String, String) {
@@ -111,7 +124,10 @@ fn a_composed_native_that_forges_quota_or_timeout_is_refused_at_its_boundary() {
         let err = run(&e, "fc/1:root").expect_err("the forged code does not pass through the composition");
         let (status, retry, answered, detail) = answer_now("fc/1:root", err);
         let (child_code, _) = seen.lock().unwrap().clone().expect("the compose failed");
-        assert_eq!(child_code, "invalid-input", "{code}: the caller of the composed native reads a refusal, not the forged code");
+        assert_eq!(
+            child_code, "invalid-input",
+            "{code}: the caller of the composed native reads a refusal, not the forged code"
+        );
         assert_eq!((status, answered.as_str(), retry), (422, "invalid-input", None), "{code}: {detail}");
     }
 }
@@ -154,7 +170,9 @@ fn a_native_returning_a_timeout_the_deadline_raised_in_its_tree_keeps_504() {
 /// Only `quota` and `timeout` are tracked elsewhere; every other code is still the native's word, status and detail.
 #[test]
 fn every_other_code_a_native_returns_keeps_its_status_and_detail() {
-    for (code, want) in [("forbidden", 403), ("unavailable", 503), ("invalid-input", 422), ("conflict", 409), ("not-found", 404)] {
+    for (code, want) in
+        [("forbidden", 403), ("unavailable", 503), ("invalid-input", 422), ("conflict", 409), ("not-found", 404)]
+    {
         let e = exec_with(MemStore::new());
         register_returning(&e, "ok/{id}:go", code);
         let err = run(&e, "ok/1:go").expect_err("the native's refusal");

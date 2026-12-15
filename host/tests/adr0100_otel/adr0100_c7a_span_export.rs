@@ -151,10 +151,8 @@ fn c7a_pin5_env_sampler_is_honoured_always_off_records_nothing_always_on_does() 
     );
 
     let on_stub = OtlpStub::start();
-    let on_host = HostProc::start(&[
-        ("OTEL_EXPORTER_OTLP_ENDPOINT", &on_stub.base_url()),
-        ("OTEL_TRACES_SAMPLER", "always_on"),
-    ]);
+    let on_host =
+        HostProc::start(&[("OTEL_EXPORTER_OTLP_ENDPOINT", &on_stub.base_url()), ("OTEL_TRACES_SAMPLER", "always_on")]);
     on_host.drive_traffic("pin5on");
     let got = on_stub.wait_for(EXPORT_WAIT, |r| has_span_named(r, "http.server"));
     assert!(
@@ -164,10 +162,7 @@ fn c7a_pin5_env_sampler_is_honoured_always_off_records_nothing_always_on_does() 
         on_stub.summary(),
         on_host.stderr_text()
     );
-    let root = spans(&on_stub.requests())
-        .into_iter()
-        .find(|s| span_name(s) == "http.server")
-        .unwrap();
+    let root = spans(&on_stub.requests()).into_iter().find(|s| span_name(s) == "http.server").unwrap();
     let parent = root.get("parentSpanId").and_then(|v| v.as_str()).unwrap_or("");
     assert!(
         parent.is_empty() || parent.chars().all(|c| c == '0'),
@@ -212,11 +207,7 @@ fn c7a_pin6_spans_only_d4_keys_and_event_sentinel_absent() {
     host.drive_traffic("pin6");
 
     // Presence half 1: the event carrying the sentinel DID fire (on stderr).
-    let stderr_has = || {
-        host.stderr_text()
-            .lines()
-            .any(|l| l.starts_with("access ") && l.contains(SENTINEL))
-    };
+    let stderr_has = || host.stderr_text().lines().any(|l| l.starts_with("access ") && l.contains(SENTINEL));
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while !stderr_has() && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
@@ -275,12 +266,7 @@ fn c7a_pin6_spans_only_d4_keys_and_event_sentinel_absent() {
             }
         }
     }
-    assert!(
-        failures.is_empty(),
-        "pin 6 failures ({} spans exported):\n{}",
-        all.len(),
-        failures.join("\n")
-    );
+    assert!(failures.is_empty(), "pin 6 failures ({} spans exported):\n{}", all.len(), failures.join("\n"));
 }
 
 /// Pin 8: under `RESTACT_LOG_FORMAT=json`, the `trace_id` of a request's
@@ -296,15 +282,10 @@ fn c7a_pin8_json_trace_id_equals_exported_trace_id() {
     assert!((200..300).contains(&host.put(path, r#"{"k":"v"}"#)), "PUT {path}");
 
     let find_line = || -> Option<serde_json::Value> {
-        host.stderr_text()
-            .lines()
-            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-            .find(|j| {
-                j.get("target").and_then(|t| t.as_str()) == Some("restact.access")
-                    && j.get("message")
-                        .and_then(|m| m.as_str())
-                        .is_some_and(|m| m.contains("c7apineight"))
-            })
+        host.stderr_text().lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).find(|j| {
+            j.get("target").and_then(|t| t.as_str()) == Some("restact.access")
+                && j.get("message").and_then(|m| m.as_str()).is_some_and(|m| m.contains("c7apineight"))
+        })
     };
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     let mut line = find_line();
@@ -322,16 +303,10 @@ fn c7a_pin8_json_trace_id_equals_exported_trace_id() {
          is built (it is \"\" in stage B); got {tid:?} in {line}"
     );
 
-    let got = stub.wait_for(EXPORT_WAIT, |r| {
-        spans(r)
-            .iter()
-            .any(|s| span_name(s) == "http.server" && trace_id(s) == tid)
-    });
-    let exported: Vec<String> = spans(&stub.requests())
-        .iter()
-        .filter(|s| span_name(s) == "http.server")
-        .map(trace_id)
-        .collect();
+    let got =
+        stub.wait_for(EXPORT_WAIT, |r| spans(r).iter().any(|s| span_name(s) == "http.server" && trace_id(s) == tid));
+    let exported: Vec<String> =
+        spans(&stub.requests()).iter().filter(|s| span_name(s) == "http.server").map(trace_id).collect();
     assert!(
         got,
         "pin 8: an exported `http.server` span must carry the JSON line's trace_id {tid}; \

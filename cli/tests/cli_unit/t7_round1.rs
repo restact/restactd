@@ -60,10 +60,7 @@ fn a_reader_over_the_cap_is_none() {
 
 #[test]
 fn a_cap_of_u64_max_does_not_overflow() {
-    assert_eq!(
-        read_capped(Cursor::new(b"abc".to_vec()), u64::MAX).unwrap(),
-        Some(b"abc".to_vec())
-    );
+    assert_eq!(read_capped(Cursor::new(b"abc".to_vec()), u64::MAX).unwrap(), Some(b"abc".to_vec()));
 }
 
 #[test]

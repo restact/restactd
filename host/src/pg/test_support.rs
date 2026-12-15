@@ -60,7 +60,11 @@ impl GateState {
 
 impl Gate {
     const fn new(total: u32) -> Self {
-        Self { state: Mutex::new(GateState { free: total, next_ticket: 0, serving: 0, abandoned: Vec::new() }), cv: Condvar::new(), total }
+        Self {
+            state: Mutex::new(GateState { free: total, next_ticket: 0, serving: 0, abandoned: Vec::new() }),
+            cv: Condvar::new(),
+            total,
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, GateState> {
@@ -143,10 +147,7 @@ impl Budget {
 
     /// Count one raw connection against the units still unspent.
     fn spend_one(&mut self) {
-        assert!(
-            self.spent < self.held,
-            "this PG test opened more raw connections than it reserved units for"
-        );
+        assert!(self.spent < self.held, "this PG test opened more raw connections than it reserved units for");
         self.spent += 1;
     }
 }
@@ -276,7 +277,11 @@ pub(crate) fn connect_patient_with_bounds(url: &str, bounds: EventLogBounds) -> 
     connect_with_env_and_bounds(url, PATIENT_LIMITS, Some(bounds))
 }
 
-fn connect_with_env_and_bounds(url: &str, vars: &[(&str, &str)], bounds: Option<EventLogBounds>) -> io::Result<PgBackends> {
+fn connect_with_env_and_bounds(
+    url: &str,
+    vars: &[(&str, &str)],
+    bounds: Option<EventLogBounds>,
+) -> io::Result<PgBackends> {
     let budget = backend_budget();
     let env = allow_plaintext();
     let saved: Vec<_> = vars.iter().map(|(k, _)| (*k, std::env::var_os(k))).collect();
@@ -484,7 +489,10 @@ mod tests {
     #[test]
     fn a_backend_holds_its_units() {
         let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) else {
-            assert!(std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(), "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not");
+            assert!(
+                std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+                "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+            );
             eprintln!("SKIP a_backend_holds_its_units: RESTACT_DATABASE_URL unset");
             return;
         };

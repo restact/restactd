@@ -97,7 +97,10 @@ fn assert_unavailable(r: &Resp, what: &str) {
     assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{what}: {}", r.text());
     assert!(r.text().contains("\"restact_code\":\"unavailable\""), "{what}: {}", r.text());
     assert_eq!(
-        r.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(|s| s.starts_with("application/problem+json")),
+        r.headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.starts_with("application/problem+json")),
         Some(true),
         "{what}: content type"
     );
@@ -133,7 +136,11 @@ async fn a_response_with_room_is_charged_until_its_body_is_read_and_dropped() {
     let b = budget(&st);
     let resp = call(&st, get("/v1/rb-blob")).await;
     assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(resp.headers().get(header::CONTENT_LENGTH).map(|v| v.as_bytes()), Some(&b"204800"[..]), "the exact length survives the wrapper");
+    assert_eq!(
+        resp.headers().get(header::CONTENT_LENGTH).map(|v| v.as_bytes()),
+        Some(&b"204800"[..]),
+        "the exact length survives the wrapper"
+    );
     assert!(b.used_bytes() >= 200 * KIB, "charged while the body is unpolled (used {})", b.used_bytes());
     let r = collect(resp).await;
     assert_eq!(r.body.len(), 200 * KIB);
@@ -152,7 +159,12 @@ async fn small_responses_and_problems_flow_at_a_full_budget() {
     let health = collect(call(&st, get("/healthz")).await).await;
     assert_eq!(health.status, StatusCode::OK, "/healthz is exempt");
     let absent = collect(call(&st, get("/v1/rb-absent")).await).await;
-    assert_eq!(absent.status, StatusCode::NOT_FOUND, "an absent object is a small problem, not a 503: {}", absent.text());
+    assert_eq!(
+        absent.status,
+        StatusCode::NOT_FOUND,
+        "an absent object is a small problem, not a 503: {}",
+        absent.text()
+    );
     assert_eq!(b.used_bytes(), CAP, "none of them was charged");
 }
 
@@ -178,7 +190,12 @@ async fn a_not_modified_is_never_charged() {
     drop(collect(first).await);
     assert_eq!(settled(&b, 0).await, 0);
     let _held = fill(&b);
-    let rq = Request::builder().method("GET").uri("/v1/rb-blob").header(header::IF_NONE_MATCH, etag).body(Body::empty()).expect("request");
+    let rq = Request::builder()
+        .method("GET")
+        .uri("/v1/rb-blob")
+        .header(header::IF_NONE_MATCH, etag)
+        .body(Body::empty())
+        .expect("request");
     let r = collect(call(&st, rq).await).await;
     assert_eq!(r.status, StatusCode::NOT_MODIFIED);
     assert_eq!(b.used_bytes(), CAP, "nothing was charged");
@@ -205,7 +222,10 @@ async fn an_unsafe_request_whose_response_does_not_fit_waits_for_room() {
     let early = tokio::time::timeout(Duration::from_millis(300), &mut post).await;
     assert!(early.is_err(), "a POST must wait, not be answered or refused, while the budget is full");
     drop(held);
-    let r = tokio::time::timeout(Duration::from_secs(5), post).await.expect("it completes once there is room").expect("join");
+    let r = tokio::time::timeout(Duration::from_secs(5), post)
+        .await
+        .expect("it completes once there is room")
+        .expect("join");
     assert_eq!(r.status, StatusCode::OK, "{}", r.text().len());
     assert_eq!(r.body.len(), 200 * KIB, "the full body");
 }
@@ -239,7 +259,11 @@ fn event_data(kib: usize) -> String {
 }
 
 async fn next_frame(body: &mut Body) -> String {
-    let f = tokio::time::timeout(Duration::from_secs(5), body.frame()).await.expect("a frame within 5 s").expect("a frame").expect("ok");
+    let f = tokio::time::timeout(Duration::from_secs(5), body.frame())
+        .await
+        .expect("a frame within 5 s")
+        .expect("a frame")
+        .expect("ok");
     String::from_utf8_lossy(f.into_data().expect("data frame").as_ref()).into_owned()
 }
 
@@ -345,7 +369,8 @@ async fn without_a_budget_nothing_is_refused() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_large_blob_on_the_fs_store_is_charged_like_any_other() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let store: Arc<dyn Store> = Arc::new(crate::store::FsStore::open_with_object_cap(dir.path(), None).expect("open FsStore"));
+    let store: Arc<dyn Store> =
+        Arc::new(crate::store::FsStore::open_with_object_cap(dir.path(), None).expect("open FsStore"));
     let st = state_on(store, Some(CAP));
     let payload: Vec<u8> = (0..200 * KIB).map(|i| (i % 251) as u8).collect();
     put_ok(&st, "/v1/rb-blob", "application/octet-stream", payload.clone()).await;
@@ -363,7 +388,10 @@ async fn a_large_blob_on_the_fs_store_is_charged_like_any_other() {
 #[tokio::test(flavor = "multi_thread")]
 async fn pg_a_large_blob_is_charged_like_any_other() {
     let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) else {
-        assert!(std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(), "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not");
+        assert!(
+            std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+            "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+        );
         eprintln!("SKIP postgres leg of response_budget_http_tests: RESTACT_DATABASE_URL unset");
         return;
     };

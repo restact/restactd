@@ -409,7 +409,11 @@ fn u3_configuring_auth_after_entries_exist_re_files_the_keys_over_their_new_shar
     assert!(c.get("a0").is_some());
     c.set_auth(true);
     let r = ins(&mut c, "v2", 100, &vv);
-    assert_eq!(r.evicted, vec!["a1".to_string()], "the anonymous key's least recently used, not the globally oldest v0");
+    assert_eq!(
+        r.evicted,
+        vec!["a1".to_string()],
+        "the anonymous key's least recently used, not the globally oldest v0"
+    );
 }
 
 // ---------- share sizes ----------

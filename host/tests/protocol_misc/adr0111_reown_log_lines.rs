@@ -17,7 +17,6 @@
 //! Run with `cd host && RESTACT_REQUIRE_JS=1 cargo test --test
 //! adr0111_reown_log_lines`.
 
-
 use crate::private_tempdir;
 
 use std::io::Read;
@@ -197,7 +196,8 @@ impl HostProc {
     /// `POST /v1/modules` of a JS action as `tok`; returns the status.
     fn deploy_js(&self, tok: &str, route: &str, src: &str) -> u16 {
         status_of(
-            http().post(&format!("{}/v1/modules", self.base))
+            http()
+                .post(&format!("{}/v1/modules", self.base))
                 .header("Authorization", &format!("Bearer {tok}"))
                 .header("Content-Type", "text/javascript")
                 .query("verb", route)
@@ -213,7 +213,8 @@ impl HostProc {
     /// percent-encoded).
     fn put_json(&self, tok: &str, raw_path: &str, body: &str) -> u16 {
         status_of(
-            http().put(&format!("{}/v1/{raw_path}", self.base))
+            http()
+                .put(&format!("{}/v1/{raw_path}", self.base))
                 .header("Authorization", &format!("Bearer {tok}"))
                 .header("Content-Type", "application/json")
                 .send(body),
@@ -223,7 +224,8 @@ impl HostProc {
     /// `POST /admin/reown` as `tok`; returns `(status, body)`.
     fn reown(&self, tok: &str, body: &serde_json::Value) -> (u16, String) {
         body_of(
-            http().post(&format!("{}/admin/reown", self.base))
+            http()
+                .post(&format!("{}/admin/reown", self.base))
                 .header("Authorization", &format!("Bearer {tok}"))
                 .header("Content-Type", "application/json")
                 .send(&body.to_string()),
@@ -258,11 +260,8 @@ fn body_of(r: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> (u16, St
 fn js_runner() -> Option<PathBuf> {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let default = manifest.join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
-    let runner = std::env::var("RESTACT_JS_RUNNER_WASM")
-        .ok()
-        .map(PathBuf::from)
-        .filter(|p| p.exists())
-        .unwrap_or(default);
+    let runner =
+        std::env::var("RESTACT_JS_RUNNER_WASM").ok().map(PathBuf::from).filter(|p| p.exists()).unwrap_or(default);
     if runner.exists() {
         return Some(runner);
     }
@@ -296,7 +295,8 @@ fn assert_one_escaped_record(stderr: &str, head: &str) {
 }
 
 fn auth_env<'a>(runner: Option<&'a Path>, reown: &'a str) -> Vec<(&'static str, &'a str)> {
-    let mut v = vec![("RESTACT_OBJECT_BINDING", "implicit"), ("RESTACT_JWT_SECRET", SECRET), ("RESTACT_ADMIN_REOWN", reown)];
+    let mut v =
+        vec![("RESTACT_OBJECT_BINDING", "implicit"), ("RESTACT_JWT_SECRET", SECRET), ("RESTACT_ADMIN_REOWN", reown)];
     if let Some(r) = runner {
         v.push(("RESTACT_JS_RUNNER_WASM", r.to_str().expect("utf8")));
     }
@@ -325,7 +325,8 @@ fn reown_boot_line_off_for_public() {
     );
     assert!(!stdout.contains("admin reown: on"), "a refused value never turns the route on; stdout:\n{stdout}");
     // Exactly one boot `warning:` naming the refused value.
-    let stderr = host.stderr_when(|s| s.lines().any(|l| l.starts_with("warning:") && l.contains("RESTACT_ADMIN_REOWN")));
+    let stderr =
+        host.stderr_when(|s| s.lines().any(|l| l.starts_with("warning:") && l.contains("RESTACT_ADMIN_REOWN")));
     let warnings: Vec<&str> =
         stderr.lines().filter(|l| l.starts_with("warning:") && l.contains("RESTACT_ADMIN_REOWN")).collect();
     assert_eq!(warnings.len(), 1, "exactly one boot warning about RESTACT_ADMIN_REOWN; stderr:\n{stderr}");
@@ -378,16 +379,10 @@ fn paused_skip_line_is_one_escaped_record() {
 
 #[test]
 fn adr0111_reown_log_lines_batch_01() {
-    batch!(
-        reown_boot_line_on,
-        reown_boot_line_off_for_public,
-        reown_audit_line_is_one_escaped_record,
-    );
+    batch!(reown_boot_line_on, reown_boot_line_off_for_public, reown_audit_line_is_one_escaped_record,);
 }
 
 #[test]
 fn adr0111_reown_log_lines_batch_02() {
-    batch!(
-        paused_skip_line_is_one_escaped_record,
-    );
+    batch!(paused_skip_line_is_one_escaped_record,);
 }

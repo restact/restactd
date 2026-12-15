@@ -18,8 +18,8 @@
 //! `RESTACT_REQUIRE_JS=1`. The process-isolation run of the same sequence lives in
 //! `scripts/object-binding-test.sh`.
 
-use std::sync::Arc;
 use crate::store::AttrsExt;
+use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
@@ -27,10 +27,10 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 use crate::app_state::AppState;
-use crate::tests::grants_tests::{backends, token, uniq};
-use crate::tests::http_tests::with_reown_policy;
 use crate::policy::ObjectBinding;
 use crate::store::Store;
+use crate::tests::grants_tests::{backends, token, uniq};
+use crate::tests::http_tests::with_reown_policy;
 
 const RUNNER_REL: &str = "../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm";
 
@@ -62,7 +62,14 @@ pub(crate) struct R {
     pub(crate) json: Value,
 }
 
-pub(crate) async fn raw(st: &Arc<AppState>, method: &str, uri: &str, tok: Option<&str>, ctype: Option<&str>, body: &str) -> R {
+pub(crate) async fn raw(
+    st: &Arc<AppState>,
+    method: &str,
+    uri: &str,
+    tok: Option<&str>,
+    ctype: Option<&str>,
+    body: &str,
+) -> R {
     let mut b = Request::builder().method(method).uri(uri);
     if let Some(t) = tok {
         b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
@@ -85,7 +92,8 @@ pub(crate) async fn raw(st: &Arc<AppState>, method: &str, uri: &str, tok: Option
 /// running host wires them (so a deploy and a data-plane DELETE contend on the same object lock),
 /// with an optional native default `(route, owner)` registered first.
 fn shared_coordinator_state(store: Arc<dyn Store>, native: Option<(&str, &str)>) -> Arc<AppState> {
-    let coord: Arc<dyn crate::coordinator::Coordinator> = Arc::new(crate::coordinator::InProcessCoordinator::new(store.clone()).expect("coordinator"));
+    let coord: Arc<dyn crate::coordinator::Coordinator> =
+        Arc::new(crate::coordinator::InProcessCoordinator::new(store.clone()).expect("coordinator"));
     shared_coordinator_state_on(store, coord, native, ObjectBinding::Implicit)
 }
 
@@ -119,7 +127,12 @@ pub(crate) fn shared_coordinator_state_on(
             Arc::new(|_ctx| Ok(Vec::new())),
         );
     }
-    let st = crate::tests::http_tests::mk_state_bound(Arc::new(exec), Some(crate::tests::grants_tests::SECRET.to_vec()), Default::default(), binding);
+    let st = crate::tests::http_tests::mk_state_bound(
+        Arc::new(exec),
+        Some(crate::tests::grants_tests::SECRET.to_vec()),
+        Default::default(),
+        binding,
+    );
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.store = store;
     st.coordinator = coord;
@@ -146,9 +159,9 @@ impl Node {
         st.object_binding = binding;
         let st = with_reown_policy(Arc::new(st), &["sub:op"]);
         crate::bootstrap::bootstrap_js_runner(&st, runner);
-        let tag = tag
-            .map(str::to_string)
-            .unwrap_or_else(|| uniq("a").chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase());
+        let tag = tag.map(str::to_string).unwrap_or_else(|| {
+            uniq("a").chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase()
+        });
         Node {
             st,
             runner: runner.to_string(),
@@ -163,7 +176,13 @@ impl Node {
 
     /// As [`Node::on`], with a native default registered at `route`, owned by `owner` (only the
     /// owner may write it), before the executor is shared.
-    pub(crate) fn on_native(store: Arc<dyn Store>, runner: &str, binding: ObjectBinding, route: &str, owner: &str) -> Node {
+    pub(crate) fn on_native(
+        store: Arc<dyn Store>,
+        runner: &str,
+        binding: ObjectBinding,
+        route: &str,
+        owner: &str,
+    ) -> Node {
         let st = shared_coordinator_state(store, Some((route, owner)));
         let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
         st.object_binding = binding;
@@ -326,7 +345,12 @@ async fn coupled_delete_removes_every_definition_anchored_at_the_object() {
             assert!(n.defined(&n.p(r)).await, "control: {} is defined", n.p(r));
         }
         let inv = n.invoke("carol", &format!("{}/1:x", zz)).await;
-        assert!(inv.text.contains("ran:bob"), "control: the pattern verb dispatches on zz/1: {} {}", inv.status, inv.text);
+        assert!(
+            inv.text.contains("ran:bob"),
+            "control: the pattern verb dispatches on zz/1: {} {}",
+            inv.status,
+            inv.text
+        );
 
         let d = n.delete_obj("bob", &zz).await;
         assert_eq!(d.status, StatusCode::NO_CONTENT, "bob deletes his object: {}", d.text);
@@ -347,7 +371,12 @@ async fn coupled_delete_removes_every_definition_anchored_at_the_object() {
             assert!(n.defined(&n.p(r)).await, "{} must still be registered", n.p(r));
         }
         let inv = n.invoke("carol", &format!("{}/1:x", n.p("zzy"))).await;
-        assert!(inv.text.contains("ran:bob"), "the sibling's pattern verb still dispatches: {} {}", inv.status, inv.text);
+        assert!(
+            inv.text.contains("ran:bob"),
+            "the sibling's pattern verb still dispatches: {} {}",
+            inv.status,
+            inv.text
+        );
 
         // A node built over the same store (a restart, or a peer) agrees.
         let peer = n.rebuilt();
@@ -404,7 +433,8 @@ async fn coupled_delete_refuses_everything_when_one_anchored_definition_is_not_t
 
         // Once the operator hands the definition back, the delete goes through and takes the rest.
         let back = json!({"from": "carol", "to": "bob", "path": n.p("zz/{id}"), "subtree": true, "dryRun": false});
-        let r = raw(&n.st, "POST", "/admin/reown", Some(n.tok("op")), Some("application/json"), &back.to_string()).await;
+        let r =
+            raw(&n.st, "POST", "/admin/reown", Some(n.tok("op")), Some("application/json"), &back.to_string()).await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text);
         let d = n.delete_obj("bob", &n.p("zz")).await;
         assert_eq!(d.status, StatusCode::NO_CONTENT, "{}", d.text);
@@ -463,7 +493,8 @@ async fn recreating_a_deleted_anchor_inherits_no_definitions() {
         let deep = n.invoke("alice", &format!("{zz}/1/sub/2:y")).await;
         assert_eq!(deep.status, StatusCode::NOT_FOUND, "{}", deep.text);
         // 8. carol, the new owner, has nothing of bob's to clean up: it is not there to delete.
-        let rm = raw(&n.st, "DELETE", &format!("/v1/{}/code", enc(&n.p("zz/{id}:x"))), Some(n.tok("carol")), None, "").await;
+        let rm =
+            raw(&n.st, "DELETE", &format!("/v1/{}/code", enc(&n.p("zz/{id}:x"))), Some(n.tok("carol")), None, "").await;
         assert_eq!(rm.status, StatusCode::NOT_FOUND, "{}", rm.text);
         // 9. the same holds on a node rebuilt from the store, and the store holds no trace.
         let peer = n.rebuilt();
@@ -508,9 +539,18 @@ async fn plain_reown_moves_the_definitions_anchored_at_the_path() {
         }
         // Not anchored at zz, or not bob's: left alone.
         for r in ELSEWHERE {
-            assert_eq!(n.st.store.deployment(&n.p(r)).unwrap().unwrap().owner, "bob", "{} is anchored elsewhere", n.p(r));
+            assert_eq!(
+                n.st.store.deployment(&n.p(r)).unwrap().unwrap().owner,
+                "bob",
+                "{} is anchored elsewhere",
+                n.p(r)
+            );
         }
-        assert_eq!(n.st.store.deployment(&cv).unwrap().unwrap().owner, "carol", "carol's definition is not bob's to move");
+        assert_eq!(
+            n.st.store.deployment(&cv).unwrap().unwrap().owner,
+            "carol",
+            "carol's definition is not bob's to move"
+        );
         // The child objects are not part of a plain reown.
         let child = n.st.store.get_attrs(&n.p("zz/1")).unwrap();
         assert_eq!(child.str_of("$owner"), Some("bob"), "plain reown moves the object itself only");
@@ -565,7 +605,8 @@ async fn recreating_the_anchor_finds_no_shared_state_of_the_removed_definitions(
         let zz = n.p("zz");
         let mut attrs = std::collections::BTreeMap::new();
         attrs.insert("k".to_string(), serde_json::Value::from("old".to_string()));
-        for key in [format!("@shared/{zz}"), format!("@shared/{zz}/{{id}}"), format!("@shared/{zz}/{{id}}/sub/{{id}}")] {
+        for key in [format!("@shared/{zz}"), format!("@shared/{zz}/{{id}}"), format!("@shared/{zz}/{{id}}/sub/{{id}}")]
+        {
             n.st.store.put_attrs(&key, &attrs).unwrap();
             assert!(!n.st.store.get_attrs(&key).unwrap().is_empty(), "control: {key} is seeded");
         }
@@ -577,7 +618,8 @@ async fn recreating_the_anchor_finds_no_shared_state_of_the_removed_definitions(
         let d = n.delete_obj("bob", &zz).await;
         assert_eq!(d.status, StatusCode::NO_CONTENT, "{}", d.text);
         assert_eq!(n.put_obj("carol", &zz).await, StatusCode::CREATED, "carol takes the name");
-        for key in [format!("@shared/{zz}"), format!("@shared/{zz}/{{id}}"), format!("@shared/{zz}/{{id}}/sub/{{id}}")] {
+        for key in [format!("@shared/{zz}"), format!("@shared/{zz}/{{id}}"), format!("@shared/{zz}/{{id}}/sub/{{id}}")]
+        {
             assert!(n.st.store.get_attrs(&key).unwrap().is_empty(), "{key} must not outlive the anchor");
         }
     });
@@ -603,7 +645,8 @@ async fn a_deploy_racing_the_coupled_delete_never_leaves_an_orphan_definition() 
             tokio::time::sleep(std::time::Duration::from_micros(150 * (round % 12))).await;
             let del = n.delete_obj("alice", &obj).await.status;
             let dep = dep.await.expect("deploy task");
-            let object = raw(&n.st, "GET", &format!("/v1/{obj}"), Some(n.tok("alice")), None, "").await.status == StatusCode::OK;
+            let object =
+                raw(&n.st, "GET", &format!("/v1/{obj}"), Some(n.tok("alice")), None, "").await.status == StatusCode::OK;
             let stored = n.stored().contains(&n.p(&format!("race{round}/{{id}}:x")));
             let registered = n.defined(&n.p(&format!("race{round}/{{id}}:x"))).await;
             assert_eq!(

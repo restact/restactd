@@ -57,10 +57,7 @@ impl EntityTags {
     }
 
     /// Parse the (possibly repeated) header `name`. `Ok(None)` when absent.
-    pub fn from_headers(
-        headers: &HeaderMap,
-        name: &HeaderName,
-    ) -> Result<Option<EntityTags>, InvalidPrecondition> {
+    pub fn from_headers(headers: &HeaderMap, name: &HeaderName) -> Result<Option<EntityTags>, InvalidPrecondition> {
         let mut joined: Vec<u8> = Vec::new();
         let mut seen = false;
         for v in headers.get_all(name) {
@@ -188,10 +185,7 @@ impl Preconditions {
         let tags = if t == "*" {
             EntityTags::Star
         } else {
-            EntityTags::Tags(vec![EntityTag {
-                weak: t.starts_with("W/"),
-                opaque: opaque_of(t).to_string(),
-            }])
+            EntityTags::Tags(vec![EntityTag { weak: t.starts_with("W/"), opaque: opaque_of(t).to_string() }])
         };
         Preconditions { if_match: Some(tags), if_none_match: None, invalid: None }
     }

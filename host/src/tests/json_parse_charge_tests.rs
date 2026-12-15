@@ -51,7 +51,10 @@ async fn post_mcp(st: &Arc<AppState>, bearer: Option<&str>, body: String) -> Res
     if let Some(t) = bearer {
         b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
     }
-    let resp = crate::build_router(st.clone(), Vec::new()).oneshot(b.body(Body::from(body)).expect("request")).await.expect("router");
+    let resp = crate::build_router(st.clone(), Vec::new())
+        .oneshot(b.body(Body::from(body)).expect("request"))
+        .await
+        .expect("router");
     let (status, headers) = (resp.status(), resp.headers().clone());
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
     Resp { status, headers, body: String::from_utf8_lossy(&bytes).to_string() }
@@ -115,7 +118,12 @@ fn assert_admitted(r: &Resp, what: &str) {
         assert_ne!(r.status, refused, "{what}: refused by the budget: {}", r.body);
     }
     // The intercept: the request reached the facet (a mis-built request would be a 400 or 404 from an outer layer).
-    assert!(r.status != StatusCode::NOT_FOUND && r.status != StatusCode::BAD_REQUEST, "{what}: /mcp did not take the request: {} {}", r.status, r.body);
+    assert!(
+        r.status != StatusCode::NOT_FOUND && r.status != StatusCode::BAD_REQUEST,
+        "{what}: /mcp did not take the request: {} {}",
+        r.status,
+        r.body
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -139,7 +147,12 @@ async fn json_parse_charge_a_charge_that_fits_later_is_refused_by_the_share_with
     assert_eq!(settled(&b).await, (0, 0));
     let holder = b.charge_for(None);
     holder.try_take(10 * KIB).expect("the holder fits");
-    assert_refused(&post_mcp(&st, None, body.clone()).await, StatusCode::TOO_MANY_REQUESTS, "quota", "beside a holder of the share");
+    assert_refused(
+        &post_mcp(&st, None, body.clone()).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "quota",
+        "beside a holder of the share",
+    );
     drop(holder);
     assert_eq!(settled(&b).await, (0, 0), "the refused request returns what it charged");
     assert_admitted(&post_mcp(&st, None, body).await, "once the holder is gone");
@@ -154,7 +167,12 @@ async fn json_parse_charge_a_charge_that_fits_later_is_refused_by_the_node_with_
     assert_admitted(&post_mcp(&st, Some(&alice), body.clone()).await, "alone on an idle node");
     let holder = b.charge();
     holder.try_take(50 * KIB).expect("the holder fits");
-    assert_refused(&post_mcp(&st, Some(&alice), body.clone()).await, StatusCode::SERVICE_UNAVAILABLE, "unavailable", "beside a holder of the node");
+    assert_refused(
+        &post_mcp(&st, Some(&alice), body.clone()).await,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
+        "beside a holder of the node",
+    );
     drop(holder);
     assert_eq!(settled(&b).await, (0, 0), "the refused request returns what it charged");
     assert_admitted(&post_mcp(&st, Some(&alice), body).await, "once the holder is gone");

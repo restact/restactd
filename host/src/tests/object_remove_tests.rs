@@ -34,11 +34,11 @@ use tracing_subscriber::layer::SubscriberExt as _;
 
 use crate::app_state::AppState;
 use crate::auth::Principal;
-use crate::tests::fault_store_tests::FaultStore;
-use crate::tests::grants_tests::{backends, token, uniq, SECRET};
 use crate::policy::{PropAcl, PropScope, PropertyDef, Subject};
 use crate::store::{FsStore, Store};
 use crate::telemetry::test_capture::CaptureLayer;
+use crate::tests::fault_store_tests::FaultStore;
+use crate::tests::grants_tests::{backends, token, uniq, SECRET};
 use crate::wasm_exec::{InvokeError, NativeCtx, NativeHandler, NativeVerbSpec, VerbKind, WasmtimeExecutor};
 use crate::InvocationError;
 
@@ -97,7 +97,14 @@ fn principal(sub: &str) -> Principal {
     }
 }
 
-fn pdef(name: &str, scope: PropScope, final_: bool, inherit: bool, default: Option<&str>, write: Subject) -> PropertyDef {
+fn pdef(
+    name: &str,
+    scope: PropScope,
+    final_: bool,
+    inherit: bool,
+    default: Option<&str>,
+    write: Subject,
+) -> PropertyDef {
     PropertyDef {
         name: name.to_string(),
         scope,
@@ -158,7 +165,18 @@ fn interpreter() -> NativeHandler {
                 "query" => match ctx.query(a(1), None, false, None, 100, None) {
                     Ok((rows, _)) => rows
                         .iter()
-                        .map(|r| format!("{}={}", r.path, r.readable.keys().filter(|k| !k.starts_with('$')).cloned().collect::<Vec<_>>().join(",")))
+                        .map(|r| {
+                            format!(
+                                "{}={}",
+                                r.path,
+                                r.readable
+                                    .keys()
+                                    .filter(|k| !k.starts_with('$'))
+                                    .cloned()
+                                    .collect::<Vec<_>>()
+                                    .join(",")
+                            )
+                        })
                         .collect::<Vec<_>>()
                         .join(";"),
                     Err(e) => format!("ERR:{}:{}", e.code, e.message),
@@ -220,7 +238,14 @@ impl Fx {
     async fn governed(store: Arc<dyn Store>, atomic: bool) -> Fx {
         Fx::build(store, atomic, None, None, true, true).await
     }
-    async fn build(store: Arc<dyn Store>, atomic: bool, runner: Option<&str>, root: Option<String>, native_props: bool, governed: bool) -> Fx {
+    async fn build(
+        store: Arc<dyn Store>,
+        atomic: bool,
+        runner: Option<&str>,
+        root: Option<String>,
+        native_props: bool,
+        governed: bool,
+    ) -> Fx {
         let fault = FaultStore::new(store);
         let dynstore: Arc<dyn Store> = fault.clone();
         let mut exec = WasmtimeExecutor::new(dynstore.clone()).expect("executor");
@@ -239,8 +264,16 @@ impl Fx {
         // `{id}` objects, and `{p}/{c}` children (the inherit cells need a parent).
         for (pattern, child) in [(format!("{root}/{{id}}"), false), (format!("{root}/{{p}}/{{c}}"), true)] {
             exec.register_native_verb(&format!("{pattern}:run"), granted(VerbKind::Action, true, child), interpreter());
-            exec.register_native_verb(&format!("{pattern}:frun"), granted(VerbKind::Function, true, child), interpreter());
-            exec.register_native_verb(&format!("{pattern}:nogrant"), granted(VerbKind::Action, false, child), interpreter());
+            exec.register_native_verb(
+                &format!("{pattern}:frun"),
+                granted(VerbKind::Function, true, child),
+                interpreter(),
+            );
+            exec.register_native_verb(
+                &format!("{pattern}:nogrant"),
+                granted(VerbKind::Action, false, child),
+                interpreter(),
+            );
         }
         let exec = Arc::new(exec);
         let st = crate::tests::http_tests::mk_state(exec.clone(), Some(SECRET.to_vec()), Default::default());
@@ -284,7 +317,12 @@ impl Fx {
     }
     async fn must_put(&self, who: &str, path: &str, body: &str) {
         let r = self.put(who, path, body).await;
-        assert!(matches!(r.status, StatusCode::CREATED | StatusCode::NO_CONTENT), "setup PUT {path}: {} {}", r.status, r.body);
+        assert!(
+            matches!(r.status, StatusCode::CREATED | StatusCode::NO_CONTENT),
+            "setup PUT {path}: {} {}",
+            r.status,
+            r.body
+        );
     }
     /// An object alice owns that bob may also write, with these members.
     async fn seed(&self, path: &str, members: Value) {
@@ -303,12 +341,8 @@ impl Fx {
         self.seed_raw_policy(path, members, OPEN)
     }
     fn seed_raw_policy(&self, path: &str, members: Value, policy: &str) {
-        let mut m: crate::store::Attrs = members
-            .as_object()
-            .expect("object")
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
+        let mut m: crate::store::Attrs =
+            members.as_object().expect("object").iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         m.insert("$owner".into(), "alice".into());
         m.insert("$policy".into(), policy.into());
         self.st.store.put_attrs(path, &m).expect("raw seed");
@@ -338,12 +372,20 @@ impl Fx {
     /// Deploy bob's `onChange` and `onCreate` hooks, each counting its runs per object on `<root>/hits`.
     async fn hooks(&self) {
         let hits = self.p("hits");
-        self.must_put(&self.alice, &hits, r#"{"x":"1","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}"#).await;
+        self.must_put(
+            &self.alice,
+            &hits,
+            r#"{"x":"1","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}"#,
+        )
+        .await;
         for (hook, prefix) in [("onChange", "h_"), ("onCreate", "c_")] {
             let src = format!(
                 r#"function invoke(i){{ var e={{}}; try{{e=JSON.parse(i);}}catch(x){{}} var k="{prefix}"+String(e.object||"direct").replace(/[^A-Za-z0-9]/g,"_"); var n=Number(obj.getAt("{hits}",k)||"0")+1; obj.setAt("{hits}",k,String(n)); return "ran"; }}"#
             );
-            let q = format!("verb={}/{{id}}:{hook}&kind=action&exec=public&object=allow&lang=text/javascript&wall_ms=30000", self.root);
+            let q = format!(
+                "verb={}/{{id}}:{hook}&kind=action&exec=public&object=allow&lang=text/javascript&wall_ms=30000",
+                self.root
+            );
             let r = self.call("POST", &format!("modules?{q}"), Some(&self.bob), Some("text/javascript"), &src).await;
             assert_eq!(r.status, StatusCode::CREATED, "deploy {hook}: {}", r.body);
         }
@@ -353,9 +395,14 @@ impl Fx {
     async fn trace(&self, path: &str) -> Trace {
         let (replay, _rx) = self.exec.event_bus().subscribe(path, 0);
         let count = |name: &str| {
-            replay.iter().filter_map(|e| serde_json::from_str::<Value>(&e.data).ok()).filter(|p| p["event"].as_str() == Some(name)).count()
+            replay
+                .iter()
+                .filter_map(|e| serde_json::from_str::<Value>(&e.data).ok())
+                .filter(|p| p["event"].as_str() == Some(name))
+                .count()
         };
-        let hits: Value = serde_json::from_str(&self.get(Some(&self.alice), &self.p("hits")).await.body).unwrap_or(Value::Null);
+        let hits: Value =
+            serde_json::from_str(&self.get(Some(&self.alice), &self.p("hits")).await.body).unwrap_or(Value::Null);
         let key = path.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
         let n = |p: &str| hits[format!("{p}{key}")].as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
         let exists = self.get(Some(&self.alice), path).await.status == StatusCode::OK;
@@ -382,14 +429,25 @@ impl Fx {
         self.try_run(who, verb, path, ops).unwrap_or_else(|e| panic!("invoke {path}:{verb} failed: {e:?}\nops:\n{ops}"))
     }
     fn try_run(&self, who: &str, verb: &str, path: &str, ops: &str) -> Result<Vec<String>, InvokeError> {
-        let out = self.exec.invoke(&format!("{path}:{verb}"), Some(Self::kind_of(verb)), &principal(who), ops.as_bytes().to_vec())?;
+        let out = self.exec.invoke(
+            &format!("{path}:{verb}"),
+            Some(Self::kind_of(verb)),
+            &principal(who),
+            ops.as_bytes().to_vec(),
+        )?;
         Ok(String::from_utf8_lossy(&out).lines().map(String::from).collect())
     }
 
     /// Invoke `ops` as `who` on `path`, parked inside the invocation at its `gate` line while `during`
     /// runs. The caller's script must contain `getat <gate> x`. Returns the invocation's result and the
     /// WARN events its commit logged.
-    async fn held<F, Fut>(&self, who: &str, path: &str, ops: &str, during: F) -> (Result<Vec<String>, InvokeError>, Vec<String>)
+    async fn held<F, Fut>(
+        &self,
+        who: &str,
+        path: &str,
+        ops: &str,
+        during: F,
+    ) -> (Result<Vec<String>, InvokeError>, Vec<String>)
     where
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = ()>,
@@ -435,7 +493,8 @@ async fn vr_discovery_advertises_object_remove() {
         let resp = crate::grants::test_router(&fx.st).oneshot(req).await.unwrap();
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         let doc: Value = serde_json::from_slice(&bytes).expect("discovery json");
-        let features: Vec<&str> = doc["service"]["features"].as_array().expect("features").iter().filter_map(|v| v.as_str()).collect();
+        let features: Vec<&str> =
+            doc["service"]["features"].as_array().expect("features").iter().filter_map(|v| v.as_str()).collect();
         assert!(features.contains(&"object-remove"), "[{}] features: {features:?}", b.name);
         // The token sits beside its sibling object tokens, not instead of them.
         assert!(features.contains(&"verb-object-query"), "[{}] fixture sanity: {features:?}", b.name);
@@ -444,7 +503,8 @@ async fn vr_discovery_advertises_object_remove() {
 
 #[test]
 fn vr_schema_declares_object_remove() {
-    let schema: Value = serde_json::from_str(include_str!("../../../openapi/x-restact-extension.schema.json")).expect("schema");
+    let schema: Value =
+        serde_json::from_str(include_str!("../../../openapi/x-restact-extension.schema.json")).expect("schema");
     let tokens = schema["$defs"]["featureToken"]["enum"].as_array().expect("featureToken enum");
     assert!(tokens.iter().any(|t| t == "object-remove"), "featureToken lacks object-remove");
 }
@@ -593,8 +653,16 @@ async fn vr_set_then_remove_on_a_fresh_object_creates_nothing() {
             assert_eq!(out, ["ok"], "[{n}] control");
             assert_eq!(fx.members(&control).await, json!({"a":"1"}), "[{n}] control: a lone set creates the object");
             let out = fx.run("bob", "run", &fresh, "set a 1\nrm a\nget a");
-            assert_eq!(out, ["ok", "ok", "<none>"], "[{n}] the removal sees the buffered set and the read sees it gone");
-            assert_eq!(fx.get(Some(&fx.alice), &fresh).await.status, StatusCode::NOT_FOUND, "[{n}] nothing was created");
+            assert_eq!(
+                out,
+                ["ok", "ok", "<none>"],
+                "[{n}] the removal sees the buffered set and the read sees it gone"
+            );
+            assert_eq!(
+                fx.get(Some(&fx.alice), &fresh).await.status,
+                StatusCode::NOT_FOUND,
+                "[{n}] nothing was created"
+            );
             assert!(fx.stored(&fresh).is_none(), "[{n}]");
             let t = fx.trace(&fresh).await;
             assert_eq!((t.change_events, t.create_events), (0, 0), "[{n}] no event: {t:?}");
@@ -617,9 +685,17 @@ async fn vr1487_a_bound_set_then_remove_leaves_no_object_in_view() {
             let (tomb, untouched) = (fx.p("t1-tomb"), fx.p("t1-untouched"));
             let out = fx.run("bob", "run", &tomb, "set n 1\nrm n\nrm m");
             assert_eq!(&out[..2], ["ok", "ok"], "[{n}] {out:?}");
-            assert_eq!(code(&out[2]), "not-found", "[{n}] a path whose only buffered writes cancel holds no object: {out:?}");
+            assert_eq!(
+                code(&out[2]),
+                "not-found",
+                "[{n}] a path whose only buffered writes cancel holds no object: {out:?}"
+            );
             let control = fx.run("bob", "run", &untouched, "rm m");
-            assert_eq!(code(&control[0]), "not-found", "[{n}] control: an untouched free path answers not-found: {control:?}");
+            assert_eq!(
+                code(&control[0]),
+                "not-found",
+                "[{n}] control: an untouched free path answers not-found: {control:?}"
+            );
             for p in [&tomb, &untouched] {
                 assert_eq!(fx.get(Some(&fx.alice), p).await.status, StatusCode::NOT_FOUND, "[{n}] {p} was not created");
                 assert!(fx.stored(p).is_none(), "[{n}] {p} has no stored record");
@@ -666,7 +742,11 @@ async fn vr1487_a_bound_object_with_a_property_left_set_stays_in_view_and_is_cre
             let fx = Fx::new(b.store.clone(), atomic, None).await;
             let o = fx.p("t3");
             let out = fx.run("bob", "run", &o, "set a 1\nset n 2\nrm n\nrm m\nget n\nget a");
-            assert_eq!(out, ["ok", "ok", "ok", "ok", "<none>", "1"], "[{n}] a removal of an unset name succeeds while a is set: {out:?}");
+            assert_eq!(
+                out,
+                ["ok", "ok", "ok", "ok", "<none>", "1"],
+                "[{n}] a removal of an unset name succeeds while a is set: {out:?}"
+            );
             assert_eq!(fx.members(&o).await, json!({"a":"1"}), "[{n}] the commit creates the object holding a");
         }
     }
@@ -698,10 +778,20 @@ async fn vr1487_atomic_a_foreign_path_follows_its_remaining_properties() {
         let fx = Fx::new(b.store.clone(), true, None).await;
         let (home, kept, gone) = (fx.p("t5-home"), fx.p("t5-kept"), fx.p("t5-gone"));
         fx.seed(&home, json!({"k":"0"})).await;
-        let out = fx.run("bob", "run", &home, &format!("setat {kept} a 1\nsetat {kept} n 2\nrmat {kept} n\nrmat {kept} m"));
-        assert_eq!(out, ["ok", "ok", "ok", "ok"], "[{n}] a is still set, so a removal of an unset name succeeds: {out:?}");
+        let out =
+            fx.run("bob", "run", &home, &format!("setat {kept} a 1\nsetat {kept} n 2\nrmat {kept} n\nrmat {kept} m"));
+        assert_eq!(
+            out,
+            ["ok", "ok", "ok", "ok"],
+            "[{n}] a is still set, so a removal of an unset name succeeds: {out:?}"
+        );
         assert_eq!(fx.members(&kept).await, json!({"a":"1"}), "[{n}] the commit creates the object holding a");
-        let out = fx.run("bob", "run", &home, &format!("setat {gone} a 1\nsetat {gone} n 2\nrmat {gone} n\nrmat {gone} a\nrmat {gone} m"));
+        let out = fx.run(
+            "bob",
+            "run",
+            &home,
+            &format!("setat {gone} a 1\nsetat {gone} n 2\nrmat {gone} n\nrmat {gone} a\nrmat {gone} m"),
+        );
         assert_eq!(&out[..4], ["ok", "ok", "ok", "ok"], "[{n}] {out:?}");
         assert_eq!(code(&out[4]), "not-found", "[{n}] every buffered property was removed: {out:?}");
         assert_eq!(fx.get(Some(&fx.alice), &gone).await.status, StatusCode::NOT_FOUND, "[{n}] the commit creates none");
@@ -747,9 +837,16 @@ async fn vr1487_cap_a_cancelled_bound_path_is_not_a_pending_create() {
         let (bound, foreign) = (fx.p("c1-bound"), fx.p("c1-foreign"));
         let out = fx.run("bob", "run", &bound, &format!("set n 1\nrm n\nsetat {foreign} a 1"));
         assert_eq!(&out[..2], ["ok", "ok"], "[{n}] {out:?}");
-        assert_eq!(out[2], "ok", "[{n}] the cancelled bound path creates nothing, so one creation fits the cap: {out:?}");
+        assert_eq!(
+            out[2], "ok",
+            "[{n}] the cancelled bound path creates nothing, so one creation fits the cap: {out:?}"
+        );
         assert_eq!(fx.members(&foreign).await, json!({"a":"1"}), "[{n}]");
-        assert_eq!(fx.get(Some(&fx.alice), &bound).await.status, StatusCode::NOT_FOUND, "[{n}] the bound path was not created");
+        assert_eq!(
+            fx.get(Some(&fx.alice), &bound).await.status,
+            StatusCode::NOT_FOUND,
+            "[{n}] the bound path was not created"
+        );
     }
 }
 
@@ -821,7 +918,11 @@ async fn vr1487_cap_a_recreated_bound_path_is_counted_again() {
         assert_eq!(&out[..3], ["ok", "ok", "ok"], "[{n}] {out:?}");
         assert_eq!(code(&out[3]), "quota", "[{n}] the re-creation is the second creation: {out:?}");
         assert_eq!(fx.members(&foreign).await, json!({"a":"1"}), "[{n}] the foreign creation commits");
-        assert_eq!(fx.get(Some(&fx.alice), &bound).await.status, StatusCode::NOT_FOUND, "[{n}] the bound path was not created");
+        assert_eq!(
+            fx.get(Some(&fx.alice), &bound).await.status,
+            StatusCode::NOT_FOUND,
+            "[{n}] the bound path was not created"
+        );
     }
 }
 
@@ -869,9 +970,17 @@ async fn vr_bound_remove_of_a_shared_name_clears_the_shared_state() {
         assert_eq!(fx.run("bob", "run", &o2, "get cnt"), ["5"], "[{n}] control: the state is shared across instances");
         let out = fx.run("bob", "run", &free, "rm cnt");
         assert_eq!(out, ["ok"], "[{n}] no object is needed for a shared name: {out:?}");
-        assert_eq!(fx.run("bob", "run", &o1, "get cnt"), ["<none>"], "[{n}] the shared value is gone for every instance");
+        assert_eq!(
+            fx.run("bob", "run", &o1, "get cnt"),
+            ["<none>"],
+            "[{n}] the shared value is gone for every instance"
+        );
         assert_eq!(fx.run("bob", "run", &o2, "get cnt"), ["<none>"], "[{n}]");
-        assert_eq!(fx.get(Some(&fx.alice), &free).await.status, StatusCode::NOT_FOUND, "[{n}] and no object was created");
+        assert_eq!(
+            fx.get(Some(&fx.alice), &free).await.status,
+            StatusCode::NOT_FOUND,
+            "[{n}] and no object was created"
+        );
         // Removing a shared name that holds nothing is a no-op success.
         assert_eq!(fx.run("bob", "run", &free, "rm cnt"), ["ok"], "[{n}]");
     }
@@ -902,11 +1011,17 @@ async fn vr_a_non_reader_gets_the_free_path_answer_and_a_reader_gets_forbidden()
     for b in backends() {
         let n = b.name;
         let fx = Fx::new(b.store.clone(), false, None).await;
-        let (home, hidden, readable, free) = (fx.p("auth-home"), fx.p("auth-hidden"), fx.p("auth-readable"), fx.p("auth-free"));
+        let (home, hidden, readable, free) =
+            (fx.p("auth-home"), fx.p("auth-hidden"), fx.p("auth-readable"), fx.p("auth-free"));
         fx.seed(&home, json!({"a":"1"})).await;
         fx.seed_with_policy(&hidden, json!({"a":"1"}), OWNER_ONLY).await;
         fx.seed_with_policy(&readable, json!({"a":"1"}), PUBLIC_READ).await;
-        let out = fx.run("bob", "run", &home, &format!("rmat {hidden} a\nrmat {free} a\nrmat {readable} a\nsetat {readable} a 9"));
+        let out = fx.run(
+            "bob",
+            "run",
+            &home,
+            &format!("rmat {hidden} a\nrmat {free} a\nrmat {readable} a\nsetat {readable} a 9"),
+        );
         let blank = |s: &str, p: &str| s.replace(p, "<P>");
         assert_eq!(code(&out[0]), "not-found", "[{n}] a non-reader: {out:?}");
         assert_eq!(
@@ -939,11 +1054,19 @@ async fn vr_a_bound_removal_by_a_non_reader_is_the_free_path_answer_for_every_re
             let at_hidden = fx.run("bob", "run", &hidden, "rm locked\nrm a\nrm cnt\nrm lockcnt");
             let at_free = fx.run("bob", "run", &free, "rm locked\nrm a\nrm cnt\nrm lockcnt");
             let blank = |s: &str, p: &str| s.replace(p, "<P>");
-            assert_eq!(code(&at_hidden[0]), "not-found", "[{n}] a declared write ACL refusing a non-reader: {at_hidden:?}");
+            assert_eq!(
+                code(&at_hidden[0]),
+                "not-found",
+                "[{n}] a declared write ACL refusing a non-reader: {at_hidden:?}"
+            );
             assert_eq!(code(&at_hidden[1]), "not-found", "[{n}] an undeclared name: {at_hidden:?}");
             // Lines 2-3 are the verb's own shared names: the shared ACL decides, the same at both paths.
             for i in 0..4 {
-                assert_eq!(blank(&at_hidden[i], &hidden), blank(&at_free[i], &free), "[{n}] line {i}: status, code and message equal a free path's");
+                assert_eq!(
+                    blank(&at_hidden[i], &hidden),
+                    blank(&at_free[i], &free),
+                    "[{n}] line {i}: status, code and message equal a free path's"
+                );
             }
             assert_eq!(fx.members(&hidden).await, json!({"locked":"x","a":"1"}), "[{n}] nothing removed");
         }
@@ -990,8 +1113,16 @@ async fn vr_authority_is_decided_before_final_and_presence() {
         fx.seed(&home, json!({"a":"1"})).await;
         fx.seed_with_policy(&set_once, json!({"once":"v","a":"1"}), PUBLIC_READ).await;
         fx.seed_with_policy(&unset_once, json!({"a":"1"}), PUBLIC_READ).await;
-        let out = fx.run("bob", "run", &home, &format!("rmat {set_once} once\nrmat {unset_once} once\nrmat {set_once} nosuch\nrmat {unset_once} nosuch"));
-        assert!(out.iter().all(|l| code(l) == "forbidden"), "[{n}] the same authority answer whatever is stored: {out:?}");
+        let out = fx.run(
+            "bob",
+            "run",
+            &home,
+            &format!("rmat {set_once} once\nrmat {unset_once} once\nrmat {set_once} nosuch\nrmat {unset_once} nosuch"),
+        );
+        assert!(
+            out.iter().all(|l| code(l) == "forbidden"),
+            "[{n}] the same authority answer whatever is stored: {out:?}"
+        );
         let bound = fx.run("bob", "run", &set_once, "rm once");
         assert_eq!(code(&bound[0]), "forbidden", "[{n}] bound: authority before property-final: {bound:?}");
         assert_eq!(fx.members(&set_once).await["once"], "v", "[{n}]");
@@ -1069,7 +1200,11 @@ async fn vr_default_level_a_buffered_remove_is_discarded_on_a_trap_and_a_foreign
         // remove-at of the verb's own object is the bound remove: buffered, so discarded on a trap.
         let err = fx.try_run("bob", "run", &own_alias, &format!("rmat {own_alias} c\nfail"));
         assert!(err.is_err(), "[{n}]");
-        assert_eq!(fx.members(&own_alias).await, json!({"c":"3"}), "[{n}] remove-at of its own object behaves as remove");
+        assert_eq!(
+            fx.members(&own_alias).await,
+            json!({"c":"3"}),
+            "[{n}] remove-at of its own object behaves as remove"
+        );
         // Without the trap the same call commits.
         assert_eq!(fx.run("bob", "run", &own_alias, &format!("rmat {own_alias} c")), ["ok"], "[{n}]");
         assert_eq!(fx.members(&own_alias).await, json!({}), "[{n}]");
@@ -1085,9 +1220,20 @@ async fn vr_last_call_wins_and_reads_see_the_removal() {
         fx.seed(&other, json!({"x":"1"})).await;
         let out = fx.run("bob", "run", &home, "rm a\nget a\nset a 5\nget a\nrm a\nget a\nrm b\nset b 7\nset c 9\nrm c");
         assert_eq!(&out[..6], ["ok", "<none>", "ok", "5", "ok", "<none>"], "[{n}] {out:?}");
-        assert_eq!(fx.members(&home).await, json!({"b":"7"}), "[{n}] remove-then-set keeps the set; set-then-remove removes");
+        assert_eq!(
+            fx.members(&home).await,
+            json!({"b":"7"}),
+            "[{n}] remove-then-set keeps the set; set-then-remove removes"
+        );
         // Foreign: each call lands at once at the default level.
-        let out = fx.run("bob", "run", &home, &format!("rmat {other} x\ngetat {other} x\nsetat {other} x 3\ngetat {other} x\nrmat {other} x\ngetat {other} x"));
+        let out = fx.run(
+            "bob",
+            "run",
+            &home,
+            &format!(
+                "rmat {other} x\ngetat {other} x\nsetat {other} x 3\ngetat {other} x\nrmat {other} x\ngetat {other} x"
+            ),
+        );
         assert_eq!(out, ["ok", "<none>", "ok", "3", "ok", "<none>"], "[{n}] {out:?}");
         assert_eq!(fx.members(&other).await, json!({}), "[{n}]");
     }
@@ -1184,7 +1330,11 @@ async fn vr_a_commit_whose_every_removal_was_refused_leaves_no_trace() {
             .await;
         res.expect("the invocation itself succeeds");
         assert_eq!(fx.members(&gone).await, json!({"a":"1","k":"v0"}), "[{n}] the removal was dropped");
-        assert_eq!(Some(fx.trace(&gone).await), before.into_inner().unwrap(), "[{n}] a dropped removal records no stamp, event, hook or ETag change");
+        assert_eq!(
+            Some(fx.trace(&gone).await),
+            before.into_inner().unwrap(),
+            "[{n}] a dropped removal records no stamp, event, hook or ETag change"
+        );
     }
 }
 
@@ -1244,7 +1394,14 @@ async fn vr_atomic_get_at_sees_a_buffered_foreign_removal_before_it_commits() {
         let (home, other) = (fx.p("atr-home"), fx.p("atr-other"));
         fx.seed(&home, json!({"a":"1"})).await;
         fx.seed(&other, json!({"b":"2","c":"3"})).await;
-        let out = fx.run("bob", "run", &home, &format!("rmat {other} b\ngetat {other} b\ngetat {other} c\nrmat {other} c\nsetat {other} c 4\ngetat {other} c"));
+        let out = fx.run(
+            "bob",
+            "run",
+            &home,
+            &format!(
+                "rmat {other} b\ngetat {other} b\ngetat {other} c\nrmat {other} c\nsetat {other} c 4\ngetat {other} c"
+            ),
+        );
         assert_eq!(out, ["ok", "<none>", "3", "ok", "ok", "4"], "[{n}] {out:?}");
         assert_eq!(fx.members(&other).await, json!({"c":"4"}), "[{n}] remove-then-set keeps the set");
     }
@@ -1285,7 +1442,12 @@ async fn vr_atomic_removals_count_toward_the_32_path_cap() {
         assert!(out[..32].iter().all(|l| l == "ok"), "[{n}] the first 32 distinct paths are accepted: {out:?}");
         assert_eq!(out[32], "ok", "[{n}] a path already buffered does not count again");
         assert_eq!(code(&out[33]), "object-too-large", "[{n}] the 33rd distinct path is refused: {}", out[33]);
-        assert_eq!(code(&out[34]), "object-too-large", "[{n}] control: a set-at is refused by the same cap: {}", out[34]);
+        assert_eq!(
+            code(&out[34]),
+            "object-too-large",
+            "[{n}] control: a set-at is refused by the same cap: {}",
+            out[34]
+        );
     }
 }
 
@@ -1354,7 +1516,11 @@ async fn vr_atomic_an_object_deleted_meanwhile_is_not_a_refusal() {
             .await;
         res.expect("the invocation succeeds: a deleted target is not a refusal");
         assert_eq!(fx.members(&home).await, json!({"k":"v0"}), "[{n}] the rest of the write set committed");
-        assert_eq!(fx.get(Some(&fx.alice), &other).await.status, StatusCode::NOT_FOUND, "[{n}] and the removal did not resurrect the object");
+        assert_eq!(
+            fx.get(Some(&fx.alice), &other).await.status,
+            StatusCode::NOT_FOUND,
+            "[{n}] and the removal did not resurrect the object"
+        );
     }
 }
 
@@ -1383,10 +1549,18 @@ async fn vr_query_reads_committed_state_so_a_buffered_removal_and_a_buffered_set
             fx.seed(&o, json!({"a":"1","b":"2"})).await;
             let out = fx.run("bob", "run", &o, &format!("query {dir}\nset c 3\nrm a\nquery {dir}"));
             assert_eq!(out[0], format!("{o}=a,b"), "[{n}] control: the row before the writes: {out:?}");
-            assert_eq!(out[3], format!("{o}=a,b"), "[{n}] a buffered set and a buffered removal are both invisible to query: {out:?}");
+            assert_eq!(
+                out[3],
+                format!("{o}=a,b"),
+                "[{n}] a buffered set and a buffered removal are both invisible to query: {out:?}"
+            );
             assert_eq!(fx.members(&o).await, json!({"b":"2","c":"3"}), "[{n}] and both commit with the invocation");
             let out = fx.run("bob", "run", &o, &format!("query {dir}"));
-            assert_eq!(out[0], format!("{o}=b,c"), "[{n}] a later invocation's query sees the committed state: {out:?}");
+            assert_eq!(
+                out[0],
+                format!("{o}=b,c"),
+                "[{n}] a later invocation's query sees the committed state: {out:?}"
+            );
         }
     }
 }
@@ -1417,7 +1591,11 @@ async fn vr_an_effective_removal_fires_on_change_only_stamps_and_moves_the_etag(
         }
         // The event carries no property name.
         let (replay, _rx) = fx.exec.event_bus().subscribe(&o, 0);
-        let last = replay.iter().filter_map(|e| serde_json::from_str::<Value>(&e.data).ok()).rfind(|p| p["event"] == "onChange").expect("a change event");
+        let last = replay
+            .iter()
+            .filter_map(|e| serde_json::from_str::<Value>(&e.data).ok())
+            .rfind(|p| p["event"] == "onChange")
+            .expect("a change event");
         assert!(!last.to_string().contains("\"a\""), "[{n}] a change event names no property: {last}");
     }
 }
@@ -1482,7 +1660,11 @@ async fn vr_removing_the_last_member_keeps_the_object_and_lists_it_only_to_its_o
         assert_eq!(fx.stored(&o).expect("stored")["$owner"], "alice", "[{n}] with its owner");
         assert_eq!(fx.prov(&o).await["updated"]["subject"], "bob", "[{n}] and its provenance");
         let as_bob = fx.run("bob", "run", &probe, &format!("query {dir}"));
-        assert_eq!(as_bob, [format!("{probe}=p")], "[{n}] with no readable member, another caller does not list it (only the probe row): {as_bob:?}");
+        assert_eq!(
+            as_bob,
+            [format!("{probe}=p")],
+            "[{n}] with no readable member, another caller does not list it (only the probe row): {as_bob:?}"
+        );
         let as_alice = fx.run("alice", "run", &probe, &format!("query {dir}"));
         assert_eq!(as_alice, [format!("{o}=;{probe}=p")], "[{n}] its owner still does: {as_alice:?}");
         fx.must_put(&fx.alice, &o, r#"{"only":"2"}"#).await;
@@ -1502,7 +1684,11 @@ async fn vr_a_removal_is_seen_by_a_second_state_on_the_same_store() {
         fx.seed(&o, json!({"a":"1","b":"2"})).await;
         let second = Fx::sharing_root(b.store.clone(), &fx).await;
         assert_eq!(fx.run("bob", "run", &o, "rm a"), ["ok"], "[{n}]");
-        assert_eq!(second.members(&o).await, json!({"b":"2"}), "[{n}] another state (another node, on PostgreSQL) reads the removal");
+        assert_eq!(
+            second.members(&o).await,
+            json!({"b":"2"}),
+            "[{n}] another state (another node, on PostgreSQL) reads the removal"
+        );
         let out = second.run("bob", "run", &o, "get a\nget b");
         assert_eq!(out, ["<none>", "2"], "[{n}] and a verb there reads it too");
     }
@@ -1579,7 +1765,13 @@ async fn vrw_a_wasm_verb_removes_through_the_wit_imports() {
         fx.seed_raw(&o, json!({"a":"1","b":"2","once":"v","locked":"x"}));
         fx.seed(&other, json!({"a":"1"})).await;
         let out = fx
-            .probe("bob", "wrun", VerbKind::Action, &o, &format!("rm a\nget a\nrmat {other} a\nrmat {free} a\nrm $policy\nrm once\nrm locked\nrm nosuch"))
+            .probe(
+                "bob",
+                "wrun",
+                VerbKind::Action,
+                &o,
+                &format!("rm a\nget a\nrmat {other} a\nrmat {free} a\nrm $policy\nrm once\nrm locked\nrm nosuch"),
+            )
             .expect("invoke");
         assert_eq!(&out[..2], ["ok", "<none>"], "[{n}] {out:?}");
         assert_eq!(out[2], "ok", "[{n}] {out:?}");
@@ -1614,12 +1806,15 @@ async fn vrw_a_wasm_function_verb_is_refused_and_a_non_reader_gets_the_free_path
         let (o, hidden, free) = (fx.p("w2"), fx.p("w2-hidden"), fx.p("w2-free"));
         fx.seed(&o, json!({"a":"1"})).await;
         fx.seed_with_policy(&hidden, json!({"a":"1"}), OWNER_ONLY).await;
-        let out = fx.probe("bob", "wfn", VerbKind::Function, &o, &format!("set a 2\nrm a\nrmat {o} a\nget a")).expect("invoke");
+        let out = fx
+            .probe("bob", "wfn", VerbKind::Function, &o, &format!("set a 2\nrm a\nrmat {o} a\nget a"))
+            .expect("invoke");
         assert_eq!(code(&out[0]), "forbidden-side-effect", "[{n}] control: {out:?}");
         assert_eq!(code(&out[1]), "forbidden-side-effect", "[{n}] {out:?}");
         assert_eq!(code(&out[2]), "forbidden-side-effect", "[{n}] {out:?}");
         assert_eq!(out[3], "1", "[{n}] nothing was buffered");
-        let out = fx.probe("bob", "wrun", VerbKind::Action, &o, &format!("rmat {hidden} a\nrmat {free} a")).expect("invoke");
+        let out =
+            fx.probe("bob", "wrun", VerbKind::Action, &o, &format!("rmat {hidden} a\nrmat {free} a")).expect("invoke");
         assert_eq!(code(&out[0]), "not-found", "[{n}] {out:?}");
         assert_eq!(out[0].replace(&hidden, "<P>"), out[1].replace(&free, "<P>"), "[{n}] the free-path answer");
         assert_eq!(fx.members(&hidden).await, json!({"a":"1"}), "[{n}]");
@@ -1640,7 +1835,11 @@ async fn vrw_a_wasm_verb_commits_and_discards_removals_per_level() {
             assert!(err.is_err(), "[{n}] the component ends in an error");
             assert_eq!(fx.members(&home).await, json!({"a":"1"}), "[{n}] the bound removal is discarded");
             let expect_other = if atomic { json!({"b":"2"}) } else { json!({}) };
-            assert_eq!(fx.members(&other).await, expect_other, "[{n}] the foreign removal survives at the default level and is discarded under atomic-invocation");
+            assert_eq!(
+                fx.members(&other).await,
+                expect_other,
+                "[{n}] the foreign removal survives at the default level and is discarded under atomic-invocation"
+            );
         }
     }
 }
@@ -1657,7 +1856,13 @@ async fn vrw_set_at_if_compares_against_the_state_after_a_removal() {
         fx.seed(&home, json!({"x":"1"})).await;
         fx.seed(&o, json!({"a":"old"})).await;
         let out = fx
-            .probe("bob", "wrun", VerbKind::Action, &home, &format!("rmat {o} a\nsetatif {o} a stale old\nsetatif {o} a fresh -\nsetatif {o} a again -"))
+            .probe(
+                "bob",
+                "wrun",
+                VerbKind::Action,
+                &home,
+                &format!("rmat {o} a\nsetatif {o} a stale old\nsetatif {o} a fresh -\nsetatif {o} a again -"),
+            )
             .expect("invoke");
         assert_eq!(out[0], "ok", "[{n}] {out:?}");
         assert_eq!(code(&out[1]), "precondition-failed", "[{n}] the removed value no longer matches: {out:?}");
@@ -1671,7 +1876,15 @@ async fn vrw_set_at_if_compares_against_the_state_after_a_removal() {
         let out = fx.probe("bob", "wkid", VerbKind::Action, &child, "rm inh").expect("invoke");
         assert_eq!(out[0], "ok", "[{n}] {out:?}");
         // A later invocation sees the committed removal.
-        let out = fx.probe("bob", "wkid", VerbKind::Action, &child, &format!("getat {child} inh\nsetatif {child} inh n -\nsetatif {child} inh n pv")).expect("invoke");
+        let out = fx
+            .probe(
+                "bob",
+                "wkid",
+                VerbKind::Action,
+                &child,
+                &format!("getat {child} inh\nsetatif {child} inh n -\nsetatif {child} inh n pv"),
+            )
+            .expect("invoke");
         assert_eq!(out[0], "pv", "[{n}] control: get-at reads the inherited value after the removal: {out:?}");
         assert_eq!(code(&out[1]), "precondition-failed", "[{n}] none does not match an inherited value: {out:?}");
         assert_eq!(out[2], "ok", "[{n}] the inherited value does: {out:?}");
@@ -1751,8 +1964,16 @@ async fn vr784_core_refuses_a_verb_removal_of_policy_and_owner() {
         assert!(before.contains_key("$policy"), "[{n}] control: a policy is stored");
         for name in ["$policy", "$owner"] {
             // alice owns the object, so she could remove its `$policy` through the data plane; `$owner` is refused the same.
-            assert_reserved_namespace_refusal(core_verb_remove(&fx, "alice", &o, name), name, &format!("[{n}] existing, {name}"));
-            assert_reserved_namespace_refusal(core_verb_remove(&fx, "alice", &absent, name), name, &format!("[{n}] absent, {name}"));
+            assert_reserved_namespace_refusal(
+                core_verb_remove(&fx, "alice", &o, name),
+                name,
+                &format!("[{n}] existing, {name}"),
+            );
+            assert_reserved_namespace_refusal(
+                core_verb_remove(&fx, "alice", &absent, name),
+                name,
+                &format!("[{n}] absent, {name}"),
+            );
         }
         assert_eq!(fx.stored(&o).expect("stored"), before, "[{n}] the object is untouched");
         assert!(fx.stored(&absent).is_none(), "[{n}] nothing was created");
@@ -1838,8 +2059,8 @@ mod snapshot_stripes_955 {
     use super::*;
     use crate::coordinator::{Coordinator, FileLockCoordinator, InProcessCoordinator};
     use crate::quota::Quotas;
-    use crate::wasm_exec::StoreRole;
     use crate::store::{MemStore, RegistrationRecord, Store as VerbStore};
+    use crate::wasm_exec::StoreRole;
     use std::sync::Mutex;
     use std::time::Duration;
 
@@ -1876,7 +2097,11 @@ mod snapshot_stripes_955 {
         fn stripe_of(&self, key: &str) -> usize {
             self.inner.stripe_of(key)
         }
-        fn with_locks(&self, keys: &[&str], body: &mut dyn FnMut() -> Result<(), InvokeError>) -> Result<(), InvokeError> {
+        fn with_locks(
+            &self,
+            keys: &[&str],
+            body: &mut dyn FnMut() -> Result<(), InvokeError>,
+        ) -> Result<(), InvokeError> {
             self.inner.with_locks(keys, body)
         }
         fn claim_schedule(&self, rec: &RegistrationRecord, prev: u64) -> std::io::Result<Option<u64>> {
@@ -1897,7 +2122,8 @@ mod snapshot_stripes_955 {
     /// declares a `shared` property, so its invocation loads the two-key snapshot.
     fn exec_over(coordinator: Arc<dyn Coordinator>, root: &str) -> Arc<WasmtimeExecutor> {
         let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
-        let exec = WasmtimeExecutor::with_backends(store, coordinator, Arc::new(Quotas::from_env()), StoreRole::Worker).expect("executor");
+        let exec = WasmtimeExecutor::with_backends(store, coordinator, Arc::new(Quotas::from_env()), StoreRole::Worker)
+            .expect("executor");
         let mut spec = NativeVerbSpec::new(VerbKind::Action, crate::policy::Policy::default_for("alice"));
         spec.granted_data = true;
         spec.data_properties = declared(false);
@@ -1925,7 +2151,11 @@ mod snapshot_stripes_955 {
         let stripe = |k: &str| tap.stripe_of(k);
         let coordinator: Arc<dyn Coordinator> = tap.clone();
         let object = format!("{root}/obj");
-        assert_eq!(stripe(&object), stripe(&format!("@shared/{root}/{{id}}")), "fixture: the two snapshot keys share a stripe");
+        assert_eq!(
+            stripe(&object),
+            stripe(&format!("@shared/{root}/{{id}}")),
+            "fixture: the two snapshot keys share a stripe"
+        );
         let exec = exec_over(coordinator, &root);
         invoke_bounded(&exec, &object).expect("first invoke");
         invoke_bounded(&exec, &object).expect("second invoke: no stripe was left held");

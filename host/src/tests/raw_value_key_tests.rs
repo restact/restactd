@@ -78,7 +78,10 @@ fn raw_value_key_strict_json_refuses_the_name_at_any_depth_and_position() {
         let e = crate::strict_json::from_slice(body.as_bytes()).expect_err(&format!("{what}: must be refused"));
         assert!(e.to_string().contains(KEY), "{what}: the error names the member name: {e}");
     }
-    assert!(crate::strict_json::typed_from_slice::<std::collections::BTreeMap<String, Value>>(format!(r#"{{"p":{{"{KEY}":"x"}}}}"#).as_bytes()).is_err());
+    assert!(crate::strict_json::typed_from_slice::<std::collections::BTreeMap<String, Value>>(
+        format!(r#"{{"p":{{"{KEY}":"x"}}}}"#).as_bytes()
+    )
+    .is_err());
 }
 
 #[test]
@@ -91,13 +94,21 @@ fn raw_value_key_strict_json_refuses_an_escaped_spelling_of_the_name() {
 
 #[test]
 fn raw_value_key_strict_json_still_accepts_lookalikes() {
-    for name in ["$serde_json::private::RawValue2", "$serde_json::private", "serde_json::private::RawValue", "$serde_json::private::rawvalue", " $serde_json::private::RawValue"] {
+    for name in [
+        "$serde_json::private::RawValue2",
+        "$serde_json::private",
+        "serde_json::private::RawValue",
+        "$serde_json::private::rawvalue",
+        " $serde_json::private::RawValue",
+    ] {
         let body = json!({"p": {name: "x"}}).to_string();
-        let v = crate::strict_json::from_slice(body.as_bytes()).unwrap_or_else(|e| panic!("{name:?} is an ordinary name: {e}"));
+        let v = crate::strict_json::from_slice(body.as_bytes())
+            .unwrap_or_else(|e| panic!("{name:?} is an ordinary name: {e}"));
         assert_eq!(v["p"][name], "x", "{name:?}");
     }
     // The text as a VALUE, or as a lone string, is data.
-    let v = crate::strict_json::from_slice(json!({"p": KEY, "q": [KEY]}).to_string().as_bytes()).expect("a value is not a name");
+    let v = crate::strict_json::from_slice(json!({"p": KEY, "q": [KEY]}).to_string().as_bytes())
+        .expect("a value is not a name");
     assert_eq!(v["p"], KEY);
 }
 
@@ -171,11 +182,17 @@ async fn raw_value_key_a_refused_write_leaves_reads_and_listings_healthy() {
         }
         let l = rq(&st, "GET", &format!("/v1?prefix={t}/"), &alice, "").await;
         assert_eq!(l.status, StatusCode::OK, "[{n}] the listing must stay readable: {}", l.text);
-        let paths: Vec<&str> = l.json["objects"].as_array().map(|a| a.iter().filter_map(|o| o["path"].as_str()).collect()).unwrap_or_default();
+        let paths: Vec<&str> = l.json["objects"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|o| o["path"].as_str()).collect())
+            .unwrap_or_default();
         assert_eq!(paths, vec![format!("{t}/good").as_str()], "[{n}] only the clean object is listed: {}", l.text);
         let g = rq(&st, "GET", &format!("/v1/{t}/good"), &alice, "").await;
         assert_eq!(g.json, json!({"k": "v"}), "[{n}] {}", g.text);
-        assert!(st.store.get_attrs(&format!("{t}/bad0")).map(|m| m.is_empty()).unwrap_or(true), "[{n}] the store holds the refused write");
+        assert!(
+            st.store.get_attrs(&format!("{t}/bad0")).map(|m| m.is_empty()).unwrap_or(true),
+            "[{n}] the store holds the refused write"
+        );
     }
 }
 
@@ -198,11 +215,7 @@ async fn raw_value_key_lookalikes_and_values_are_stored_and_read_back_unchanged(
 
 #[test]
 fn raw_value_key_normalize_value_refuses_the_name_in_a_member_at_any_depth() {
-    for v in [
-        json!({KEY: "x"}),
-        json!({"p": {KEY: "x"}}),
-        json!({"p": [1, {"q": {KEY: "x"}}]}),
-    ] {
+    for v in [json!({KEY: "x"}), json!({"p": {KEY: "x"}}), json!({"p": [1, {"q": {KEY: "x"}}]})] {
         let e = crate::canonical_json::normalize_value(v.clone()).expect_err(&format!("{v}: must be refused"));
         assert!(e.to_string().contains(KEY), "the refusal names the member name: {e}");
     }
@@ -233,7 +246,10 @@ async fn raw_value_key_the_write_core_refuses_the_name_and_stores_nothing() {
                 other => panic!("[{n}] {what}: expected invalid-input, got {other:?}"),
             }
         }
-        assert!(f.store.get_attrs(&path).map(|m| m.is_empty()).unwrap_or(true), "[{n}] a refused object_put stored something");
+        assert!(
+            f.store.get_attrs(&path).map(|m| m.is_empty()).unwrap_or(true),
+            "[{n}] a refused object_put stored something"
+        );
     }
 }
 
@@ -258,7 +274,9 @@ async fn raw_value_key_native_verb_writes_refuse_the_name_and_store_nothing() {
             for (what, script) in &cases {
                 let out = f.run("o1", script);
                 assert_eq!(out.len(), 1, "[{n}] {what}: {out:?}");
-                let rest = out[0].strip_prefix("ERR:invalid-input:").unwrap_or_else(|| panic!("[{n}] {what}: expected invalid-input, got {:?}", out[0]));
+                let rest = out[0]
+                    .strip_prefix("ERR:invalid-input:")
+                    .unwrap_or_else(|| panic!("[{n}] {what}: expected invalid-input, got {:?}", out[0]));
                 assert!(rest.contains(KEY), "[{n}] {what}: the refusal names the member name: {rest:?}");
             }
             for p in [&this, &other] {

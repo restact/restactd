@@ -36,7 +36,12 @@ async fn create_object(st: &Arc<AppState>, path: &str) {
 /// Subscribes through the router; the handler takes its receiver before the response returns, so the stream
 /// holds its place without being polled.
 async fn open(st: &Arc<AppState>, uri: &str) -> axum::body::BodyDataStream {
-    let req = Request::builder().method("GET").uri(uri).header(header::ACCEPT, "text/event-stream").body(Body::empty()).unwrap();
+    let req = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .header(header::ACCEPT, "text/event-stream")
+        .body(Body::empty())
+        .unwrap();
     let resp = crate::build_router(st.clone(), Vec::new()).oneshot(req).await.expect("router");
     assert_eq!(resp.status(), StatusCode::OK, "subscribe to {uri}");
     resp.into_body().into_data_stream()
@@ -70,7 +75,11 @@ fn frames(text: &str) -> Vec<Frame> {
         .filter_map(|block| {
             let field = |k: &str| block.lines().find_map(|l| l.strip_prefix(k).map(|v| v.trim().to_string()));
             let name = field("event:")?;
-            Some(Frame { id: field("id:").and_then(|v| v.parse().ok()), name, data: field("data:").unwrap_or_default() })
+            Some(Frame {
+                id: field("id:").and_then(|v| v.parse().ok()),
+                name,
+                data: field("data:").unwrap_or_default(),
+            })
         })
         .collect()
 }

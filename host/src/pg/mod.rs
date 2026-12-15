@@ -32,13 +32,13 @@ macro_rules! log_head_sql {
 }
 
 #[cfg(test)]
-mod blob_gc_tests;
-#[cfg(test)]
-mod rt_claim_tests;
-#[cfg(test)]
 mod blob_bounded_tests;
+#[cfg(test)]
+mod blob_gc_tests;
 mod coordinator;
 mod events;
+#[cfg(test)]
+mod rt_claim_tests;
 mod shared;
 mod store;
 #[cfg(test)]
@@ -186,18 +186,13 @@ impl PgBackend {
         // runtime is even built), never retried.
         let opts = connect_options(url)?;
         let acquire = Duration::from_millis(env_u64("RESTACT_PG_ACQUIRE_TIMEOUT_MS", 10_000).max(1));
-        let op_timeout = Duration::from_millis(
-            crate::pg_op_timeout_ms_from_env().max(1),
-        );
+        let op_timeout = Duration::from_millis(crate::pg_op_timeout_ms_from_env().max(1));
         // The eager connect retries a TRANSIENT failure (review 4B-H4: a slow/restarting/
         // failing-over DB would otherwise crash-loop the pod), so give run_blocking a
         // generous setup budget covering the retry schedule. The lazy worker pool opens
         // nothing here, so it keeps the normal op timeout.
-        let setup_timeout = if lazy {
-            op_timeout
-        } else {
-            Duration::from_secs(env_u64("RESTACT_PG_CONNECT_TIMEOUT_SECS", 180).max(1))
-        };
+        let setup_timeout =
+            if lazy { op_timeout } else { Duration::from_secs(env_u64("RESTACT_PG_CONNECT_TIMEOUT_SECS", 180).max(1)) };
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(worker_threads)
             .enable_all()
@@ -208,9 +203,7 @@ impl PgBackend {
             // The lock pool is separate (see the field doc) so advisory-lock holders
             // never starve query connections. `acquire_timeout` bounds pool exhaustion
             // (review SEC-H2): the 17th concurrent writer fails fast instead of parking.
-            let mk = |conns: u32| {
-                PgPoolOptions::new().max_connections(conns).acquire_timeout(acquire)
-            };
+            let mk = |conns: u32| PgPoolOptions::new().max_connections(conns).acquire_timeout(acquire);
             let pool = if lazy {
                 mk(sizes.query).connect_lazy_with(opts.clone())
             } else {
@@ -231,18 +224,16 @@ impl PgBackend {
             Ok((pool, lock_pool, listener_pool))
         });
         match result {
-            Ok((pool, lock_pool, listener_pool)) => {
-                Ok(Arc::new(Self {
-                    rt: Some(rt),
-                    handle,
-                    pool,
-                    lock_pool,
-                    listener_pool,
-                    op_timeout,
-                    #[cfg(test)]
-                    budget: std::sync::OnceLock::new(),
-                }))
-            }
+            Ok((pool, lock_pool, listener_pool)) => Ok(Arc::new(Self {
+                rt: Some(rt),
+                handle,
+                pool,
+                lock_pool,
+                listener_pool,
+                op_timeout,
+                #[cfg(test)]
+                budget: std::sync::OnceLock::new(),
+            })),
             Err(e) => {
                 // Don't block-drop `rt` in this async context (it would panic).
                 rt.shutdown_background();
@@ -346,19 +337,14 @@ fn connect_inner(
     let head = {
         let pool = backend.pool();
         backend.block(async move {
-            sqlx::query_scalar::<_, i64>(concat!("SELECT ", log_head_sql!()))
-                .fetch_one(&pool)
-                .await
-                .map_err(to_io)
+            sqlx::query_scalar::<_, i64>(concat!("SELECT ", log_head_sql!())).fetch_one(&pool).await.map_err(to_io)
         })?
     };
     Ok(PgBackends {
         store: Arc::new(PgStore::from_backend_with_caps(backend.clone(), object_cap, storage_cap)),
         coordinator: Arc::new(PgCoordinator::new(backend.clone())?),
         shared: Arc::new(PgSharedState::with_replay(backend.clone(), replay)),
-        quotas: Arc::new(crate::quota::Quotas::with_backend(Arc::new(PgQuotaStore::new(
-            backend.clone(),
-        )))),
+        quotas: Arc::new(crate::quota::Quotas::with_backend(Arc::new(PgQuotaStore::new(backend.clone())))),
         event_transport: Arc::new(PgEventTransport::new(backend, resync, bounds, head)),
     })
 }
@@ -394,7 +380,9 @@ pub(crate) fn parse_event_log_bounds(
     max_rows: Option<&str>,
     max_data: usize,
 ) -> Result<EventLogBounds, String> {
-    let min_bytes = (crate::events::event_charge("", "", "") + max_data + crate::events::MAX_TOPIC_BYTES + MAX_EVENT_NAME_BYTES) as u64;
+    let min_bytes =
+        (crate::events::event_charge("", "", "") + max_data + crate::events::MAX_TOPIC_BYTES + MAX_EVENT_NAME_BYTES)
+            as u64;
     let max_bytes = match max_bytes {
         None => crate::events::DEFAULT_EVENT_TOTAL_MAX_BYTES as u64,
         Some(raw) => parse_positive(EVENT_LOG_MAX_BYTES_VAR, raw)?,
@@ -417,7 +405,10 @@ pub(crate) fn event_log_bounds_from_env() -> io::Result<EventLogBounds> {
         match std::env::var(var) {
             Ok(v) => Ok(Some(v)),
             Err(std::env::VarError::NotPresent) => Ok(None),
-            Err(_) => Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{var} must be a positive whole number; the value is not UTF-8"))),
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{var} must be a positive whole number; the value is not UTF-8"),
+            )),
         }
     };
     let (bytes, rows) = (read(EVENT_LOG_MAX_BYTES_VAR)?, read(EVENT_LOG_CAP_VAR)?);
@@ -496,15 +487,19 @@ pub fn connect_audit(url: &str) -> io::Result<PgWorkerBackends> {
     connect_options(url).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, clean(&e)))?;
     let backend = PgBackend::connect_worker(url).map_err(|e| io::Error::new(e.kind(), clean(&e)))?;
     let pool = backend.pool();
-    let migrated: bool = backend.block(async move {
-        sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NOT NULL")
-            .fetch_one(&pool)
-            .await
-            .map_err(|e| io::Error::other(e.to_string()))
-    })
-    .map_err(|e| io::Error::new(e.kind(), clean(&e)))?;
+    let migrated: bool = backend
+        .block(async move {
+            sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NOT NULL")
+                .fetch_one(&pool)
+                .await
+                .map_err(|e| io::Error::other(e.to_string()))
+        })
+        .map_err(|e| io::Error::new(e.kind(), clean(&e)))?;
     if !migrated {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "the database holds no restact schema (it was never migrated by a restactd node)"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the database holds no restact schema (it was never migrated by a restactd node)",
+        ));
     }
     Ok(PgWorkerBackends {
         store: Arc::new(PgStore::from_backend_with_object_cap(backend.clone(), None)),
@@ -602,10 +597,7 @@ fn spawn_prune_loop(backend: &PgBackend) {
                 }
             }
             prune_tick(&mut conn, crate::store::now_unix() as i64 - retention).await;
-            let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
-                .bind(PRUNE_LEADER_KEY)
-                .execute(&mut *conn)
-                .await;
+            let _ = sqlx::query("SELECT pg_advisory_unlock($1)").bind(PRUNE_LEADER_KEY).execute(&mut *conn).await;
         }
     });
 }
@@ -710,7 +702,11 @@ async fn prune_kill_point(conn: &mut sqlx::PgConnection) -> bool {
     };
     let armed = {
         let mut g = PRUNE_KILL.lock().unwrap_or_else(|e| e.into_inner());
-        if g.as_ref().is_some_and(|(p, _)| *p == pid) { g.take() } else { None }
+        if g.as_ref().is_some_and(|(p, _)| *p == pid) {
+            g.take()
+        } else {
+            None
+        }
     };
     match armed {
         Some((_, kill)) => {
@@ -775,10 +771,9 @@ where
         // timeout fires. The caller's `recv_timeout` below is a slightly-later backstop.
         let r = match tokio::time::timeout(timeout, fut).await {
             Ok(r) => r,
-            Err(_) => Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "postgres operation exceeded RESTACT_PG_OP_TIMEOUT_MS",
-            )),
+            Err(_) => {
+                Err(io::Error::new(io::ErrorKind::TimedOut, "postgres operation exceeded RESTACT_PG_OP_TIMEOUT_MS"))
+            }
         };
         let _ = tx.send(r);
     });
@@ -786,10 +781,9 @@ where
     // error) and this only trips if the dedicated runtime itself is wedged.
     match rx.recv_timeout(timeout + Duration::from_secs(1)) {
         Ok(r) => r,
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "postgres operation timed out (runtime or database wedged)",
-        )),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            Err(io::Error::new(io::ErrorKind::TimedOut, "postgres operation timed out (runtime or database wedged)"))
+        }
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
             Err(io::Error::other("postgres task did not complete (worker panicked)"))
         }
@@ -999,7 +993,11 @@ pub(crate) mod tests {
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _restore = PlaintextEnvRestore::capture();
         std::env::remove_var("RESTACT_PG_ALLOW_PLAINTEXT");
-        for url in ["postgres://u:SENTINEL@h/db?sslmode=disable", "postgres://u:SENTINEL@h:notaport/db", "postgres://u:SENTINEL@h/db?sslmode=bogus"] {
+        for url in [
+            "postgres://u:SENTINEL@h/db?sslmode=disable",
+            "postgres://u:SENTINEL@h:notaport/db",
+            "postgres://u:SENTINEL@h/db?sslmode=bogus",
+        ] {
             let Err(e) = connect_audit(url) else { panic!("{url} was accepted") };
             assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{url}: {e}");
             assert!(!e.to_string().contains("SENTINEL"), "{e}");
@@ -1134,7 +1132,10 @@ pub(crate) mod tests {
         assert_eq!((d.max_bytes, d.max_rows), (64 * 1024 * 1024, 10_000));
         let b = super::parse_event_log_bounds(Some("1048576"), Some("50"), 64 * 1024).expect("explicit");
         assert_eq!((b.max_bytes, b.max_rows), (1_048_576, 50));
-        assert!(super::parse_event_log_bounds(Some(&E_MIN.to_string()), None, 64 * 1024).is_ok(), "exactly the largest event is allowed");
+        assert!(
+            super::parse_event_log_bounds(Some(&E_MIN.to_string()), None, 64 * 1024).is_ok(),
+            "exactly the largest event is allowed"
+        );
     }
 
     /// restact#669: a zero, empty, signed, fractional or junk value is refused naming its variable, and so is a
@@ -1148,7 +1149,8 @@ pub(crate) mod tests {
             let e = super::parse_event_log_bounds(None, Some(bad), 64 * 1024).expect_err(&format!("cap {bad:?}"));
             assert!(e.contains("RESTACT_PG_EVENT_LOG_CAP"), "{bad:?}: {e}");
         }
-        let e = super::parse_event_log_bounds(Some(&(E_MIN - 1).to_string()), None, 64 * 1024).expect_err("below the largest event");
+        let e = super::parse_event_log_bounds(Some(&(E_MIN - 1).to_string()), None, 64 * 1024)
+            .expect_err("below the largest event");
         assert!(e.contains("RESTACT_PG_EVENT_LOG_MAX_BYTES"), "{e}");
         // The minimum follows the configured data cap.
         assert!(super::parse_event_log_bounds(Some(&E_MIN.to_string()), None, 128 * 1024).is_err());
@@ -1173,7 +1175,11 @@ pub(crate) mod tests {
     #[test]
     fn event_log_bounds_from_env_refuses_a_bad_value() {
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        for (var, val) in [("RESTACT_PG_EVENT_LOG_CAP", "0"), ("RESTACT_PG_EVENT_LOG_CAP", "junk"), ("RESTACT_PG_EVENT_LOG_MAX_BYTES", "1000")] {
+        for (var, val) in [
+            ("RESTACT_PG_EVENT_LOG_CAP", "0"),
+            ("RESTACT_PG_EVENT_LOG_CAP", "junk"),
+            ("RESTACT_PG_EVENT_LOG_MAX_BYTES", "1000"),
+        ] {
             let saved = std::env::var_os(var);
             std::env::set_var(var, val);
             let r = super::event_log_bounds_from_env();
@@ -1190,11 +1196,7 @@ pub(crate) mod tests {
     /// forever — `run_blocking` returns `TimedOut`. DB-free.
     #[test]
     fn run_blocking_times_out_on_a_wedged_future() {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .expect("runtime");
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().expect("runtime");
         let handle = rt.handle().clone();
         let r: io::Result<()> = run_blocking(&handle, Duration::from_millis(50), async {
             std::future::pending::<()>().await;

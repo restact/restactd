@@ -8,8 +8,8 @@
 //! Worker to parent carries `query`, `commit` and `reply`; parent to worker carries `request` and `answer`.
 
 use std::io::{self, Read, Write};
-use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -99,7 +99,11 @@ pub(crate) struct Frame {
 pub(crate) enum FrameError {
     Io(io::Error),
     UnknownType(u8),
-    TooLarge { ty: FrameType, len: usize, cap: usize },
+    TooLarge {
+        ty: FrameType,
+        len: usize,
+        cap: usize,
+    },
     Malformed(&'static str),
     /// The kind's query count is spent.
     Budget(QueryKind),
@@ -110,7 +114,9 @@ impl std::fmt::Display for FrameError {
         match self {
             FrameError::Io(e) => write!(f, "frame i/o: {e}"),
             FrameError::UnknownType(b) => write!(f, "unknown frame type {b}"),
-            FrameError::TooLarge { ty, len, cap } => write!(f, "{ty:?} frame of {len} bytes exceeds its {cap}-byte cap"),
+            FrameError::TooLarge { ty, len, cap } => {
+                write!(f, "{ty:?} frame of {len} bytes exceeds its {cap}-byte cap")
+            }
             FrameError::Malformed(why) => write!(f, "malformed frame: {why}"),
             FrameError::Budget(kind) => write!(f, "{} query count exhausted", kind.as_str()),
         }
@@ -172,10 +178,11 @@ pub(crate) fn write_frame<W: Write>(w: &mut W, ty: FrameType, payload: &[u8]) ->
 /// part is never joined with another into a second buffer.
 pub(crate) fn write_frame_parts<W: Write>(w: &mut W, ty: FrameType, parts: &[&[u8]]) -> Result<(), FrameError> {
     let payload_len = parts.iter().fold(0usize, |n, p| n.saturating_add(p.len()));
-    let len = payload_len
-        .checked_add(1)
-        .and_then(|n| u32::try_from(n).ok())
-        .ok_or(FrameError::TooLarge { ty, len: payload_len, cap: u32::MAX as usize - 1 })?;
+    let len = payload_len.checked_add(1).and_then(|n| u32::try_from(n).ok()).ok_or(FrameError::TooLarge {
+        ty,
+        len: payload_len,
+        cap: u32::MAX as usize - 1,
+    })?;
     let mut head = [0u8; 5];
     head[..4].copy_from_slice(&len.to_be_bytes());
     head[4] = ty.byte();
@@ -254,10 +261,7 @@ pub(crate) fn decode_query(raw: &[u8]) -> Result<Query, FrameError> {
     }
     let mut v: Value = serde_json::from_slice(raw).map_err(|_| FrameError::Malformed("query is not JSON"))?;
     let obj = v.as_object_mut().ok_or(FrameError::Malformed("query is not an object"))?;
-    let id = obj
-        .remove("id")
-        .and_then(|i| i.as_u64())
-        .ok_or(FrameError::Malformed("query has no integer id"))?;
+    let id = obj.remove("id").and_then(|i| i.as_u64()).ok_or(FrameError::Malformed("query has no integer id"))?;
     let kind = obj
         .remove("kind")
         .and_then(|k| k.as_str().and_then(QueryKind::parse))
@@ -330,13 +334,17 @@ pub(crate) fn encode_answer(a: Answer, cap: usize) -> Result<EncodedAnswer, Fram
         }
     };
     let mut prefix = vec![0u8; 4];
-    serde_json::to_writer(&mut prefix, &Value::Object(json)).map_err(|_| FrameError::Malformed("answer is not JSON"))?;
+    serde_json::to_writer(&mut prefix, &Value::Object(json))
+        .map_err(|_| FrameError::Malformed("answer is not JSON"))?;
     let size = prefix.len().saturating_add(tail.len());
     if size > cap {
         return Err(FrameError::TooLarge { ty: FrameType::Answer, len: size, cap });
     }
-    let json_len = u32::try_from(prefix.len() - 4)
-        .map_err(|_| FrameError::TooLarge { ty: FrameType::Answer, len: prefix.len() - 4, cap: u32::MAX as usize })?;
+    let json_len = u32::try_from(prefix.len() - 4).map_err(|_| FrameError::TooLarge {
+        ty: FrameType::Answer,
+        len: prefix.len() - 4,
+        cap: u32::MAX as usize,
+    })?;
     prefix[..4].copy_from_slice(&json_len.to_be_bytes());
     Ok(EncodedAnswer { prefix, tail })
 }
@@ -352,18 +360,16 @@ pub(crate) fn decode_answer(mut raw: Vec<u8>) -> Result<DecodedAnswer, FrameErro
         .checked_add(json_len)
         .filter(|&end| end <= raw.len())
         .ok_or(FrameError::Malformed("answer json length past the payload"))?;
-    let v: Value = serde_json::from_slice(&raw[4..json_end]).map_err(|_| FrameError::Malformed("answer is not JSON"))?;
+    let v: Value =
+        serde_json::from_slice(&raw[4..json_end]).map_err(|_| FrameError::Malformed("answer is not JSON"))?;
     let id = v.get("id").and_then(Value::as_u64).ok_or(FrameError::Malformed("answer has no integer id"))?;
     let ok = v.get("ok").and_then(Value::as_bool).ok_or(FrameError::Malformed("answer has no ok flag"))?;
     if ok {
         raw.drain(..json_end);
         return Ok(DecodedAnswer::Ok { id, fields: v, tail: raw });
     }
-    let code = v
-        .get("code")
-        .and_then(Value::as_str)
-        .ok_or(FrameError::Malformed("ok:false answer has no code"))?
-        .to_string();
+    let code =
+        v.get("code").and_then(Value::as_str).ok_or(FrameError::Malformed("ok:false answer has no code"))?.to_string();
     Ok(DecodedAnswer::Err { id, code })
 }
 
@@ -447,7 +453,17 @@ impl DeadlineState {
 impl ExchangeDeadline {
     /// A deadline a granted `commit` request moves to now plus `grace`, never past `at` plus `max_extra`.
     pub(crate) fn with_commit_grace(at: Instant, grace: Duration, max_extra: Duration) -> Self {
-        ExchangeDeadline { state: Arc::new(Mutex::new(DeadlineState { at, cap: at + max_extra, grace, last_grant: None, moved: false, forfeited: 0, ended: None })) }
+        ExchangeDeadline {
+            state: Arc::new(Mutex::new(DeadlineState {
+                at,
+                cap: at + max_extra,
+                grace,
+                last_grant: None,
+                moved: false,
+                forfeited: 0,
+                ended: None,
+            })),
+        }
     }
 
     /// Adds one worker-reported forfeit. The figure is untrusted, so it saturates and can only raise the bill.
@@ -801,7 +817,11 @@ impl<R: Read, W: Write> AskChannel<R, W> {
     /// Asks the parent's leave to write a batch (ADR-0185) and waits for its one-byte answer. `ready(wait)` says
     /// whether an answer arrived within `wait`, so a parent that never answers cannot hold the worker. Anything but
     /// a grant (too late, a wrong frame, EOF, no answer in time) is an error and the caller writes nothing.
-    pub(crate) fn commit_request(&self, wait: Duration, ready: &dyn Fn(Duration) -> io::Result<bool>) -> Result<(), FrameError> {
+    pub(crate) fn commit_request(
+        &self,
+        wait: Duration,
+        ready: &dyn Fn(Duration) -> io::Result<bool>,
+    ) -> Result<(), FrameError> {
         let mut io = self.io.lock_safe();
         if io.broken {
             return Err(FrameError::Malformed("the exchange is broken"));
