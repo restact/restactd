@@ -230,6 +230,10 @@ pub struct DeploymentRecord {
     /// one (ADR-0196 D3). Absent reads false, so a record without it is refused under lent authority.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub code_full_authority: bool,
+    /// The latest code write was made by the verb's owner through a delegated credential (ADR-0196 D3). Only
+    /// this mark answers `403 delegation-bound`; a record with neither member is `503 unavailable`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub code_written_delegated: bool,
     /// The latest deployment, which sets the description and schemas with the call graph.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declarations_written_by: Option<String>,
@@ -480,9 +484,13 @@ impl DeploymentRecord {
     /// code or policy write with no prior record leaves them unset.
     pub fn apply_writers(&mut self, prior: Option<&DeploymentRecord>, authored: Authored, writer: Option<&str>, delegated: bool) {
         let writer = writer.map(str::to_string);
-        let full = !delegated && writer.as_deref() == Some(self.owner.as_str());
+        // Both marks need the writer to be the owner now, so a verb reowned to its writer carries neither.
+        let by_owner = writer.as_deref() == Some(self.owner.as_str());
+        let (full, by_delegate) = (by_owner && !delegated, by_owner && delegated);
         let Some(prior) = prior else {
-            self.code_full_authority = authored == Authored::Deployment && full;
+            let deployment = authored == Authored::Deployment;
+            self.code_full_authority = deployment && full;
+            self.code_written_delegated = deployment && by_delegate;
             if authored == Authored::Deployment {
                 self.code_written_by = writer.clone();
                 self.declarations_written_by = writer.clone();
@@ -495,9 +503,9 @@ impl DeploymentRecord {
             return;
         };
         self.props_written_by = prior.props_written_by.clone();
-        self.code_full_authority = match authored {
-            Authored::Deployment | Authored::Code => full,
-            Authored::Nothing => prior.code_full_authority,
+        (self.code_full_authority, self.code_written_delegated) = match authored {
+            Authored::Deployment | Authored::Code => (full, by_delegate),
+            Authored::Nothing => (prior.code_full_authority, prior.code_written_delegated),
         };
         match authored {
             Authored::Deployment => {
@@ -516,12 +524,14 @@ impl DeploymentRecord {
     }
 
     /// Who wrote the current code, as the lent-authority check reads it (ADR-0196 D2): the owner with a
-    /// full-authority credential, the owner under a delegation, or another principal (or none recorded).
+    /// full-authority credential, the owner under a delegation (only when the record says so), or anyone else.
+    /// A missing member, a different writer or a reown reads as the last, which fails closed.
     pub fn code_writer(&self) -> crate::registry::CodeWriter {
-        match (self.code_written_by.as_deref() == Some(self.owner.as_str()), self.code_full_authority) {
-            (true, true) => crate::registry::CodeWriter::OwnerFull,
-            (true, false) => crate::registry::CodeWriter::OwnerDelegated,
-            (false, _) => crate::registry::CodeWriter::NotOwner,
+        let by_owner = self.code_written_by.as_deref() == Some(self.owner.as_str());
+        match (by_owner, self.code_full_authority, self.code_written_delegated) {
+            (true, true, _) => crate::registry::CodeWriter::OwnerFull,
+            (true, false, true) => crate::registry::CodeWriter::OwnerDelegated,
+            _ => crate::registry::CodeWriter::NotOwner,
         }
     }
 
@@ -7250,10 +7260,45 @@ mod tests {
         }
     }
 
+    /// ADR-0196 D3: only the owner's own write sets either mark, a policy write carries them, and a verb whose
+    /// owner moved to its writer (or a record with neither mark) reads as another principal's.
+    #[test]
+    fn code_writer_reads_the_marks_only_for_the_owners_own_write() {
+        use crate::registry::CodeWriter::{NotOwner, OwnerDelegated, OwnerFull};
+        let mut r = rec("w:act", "h");
+        r.owner = "alice".to_string();
+        let first = r.clone();
+        for (authored, writer, delegated, want) in [
+            (Authored::Deployment, "alice", false, OwnerFull),
+            (Authored::Deployment, "alice", true, OwnerDelegated),
+            (Authored::Code, "alice", false, OwnerFull),
+            (Authored::Code, "alice", true, OwnerDelegated),
+            (Authored::Code, "bob", false, NotOwner),
+            (Authored::Code, "bob", true, NotOwner),
+        ] {
+            let mut next = r.clone();
+            next.apply_writers(Some(&first), authored, Some(writer), delegated);
+            assert_eq!(next.code_writer(), want, "{authored:?} by {writer} delegated={delegated}");
+            let mut policy = next.clone();
+            policy.apply_writers(Some(&next), Authored::Nothing, Some("alice"), false);
+            assert_eq!(policy.code_writer(), want, "a policy write carries {want:?}");
+            // The verb moves to the principal who wrote its code: that is not the owner having written it.
+            let mut moved = next.clone();
+            moved.owner = writer.to_string();
+            if writer != "alice" {
+                assert_eq!(moved.code_writer(), NotOwner, "reowned to its writer");
+            }
+        }
+        let mut legacy = r.clone();
+        legacy.code_written_by = Some("alice".to_string());
+        assert_eq!(legacy.code_writer(), NotOwner, "the owner as writer with neither mark fails closed");
+    }
+
     fn rec(route: &str, sha: &str) -> DeploymentRecord {
         DeploymentRecord {
             code_written_by: None,
             code_full_authority: false,
+            code_written_delegated: false,
             declarations_written_by: None,
             props_written_by: None,
             route: route.to_string(),

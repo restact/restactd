@@ -1223,8 +1223,8 @@ enum Ran {
 
 /// `skipped` is the server refusing the firing BEFORE the target ran: the parent-side quota gate
 /// (`QuotaHit::pre_run`, identical in-process and under isolation) or a `delegation-bound` the
-/// executor honours only when the host really refused (`gate_guest_delegation_bound`, applied in
-/// the worker too). A quota met while running (object caps) and a `quota` the target returns are
+/// host itself minted (`InvokeError::Refused`, or a guest's code the tree's refusal record confirms via
+/// `gate_guest_codes`, in the worker too). A quota met while running (object caps) and a `quota` the target returns are
 /// errors with that registered code, so a verb cannot keep its failures out of the count.
 fn outcome_of_error(err: crate::wasm_exec::InvokeError) -> (&'static str, &'static str) {
     use crate::wasm_exec::InvokeError as E;

@@ -689,6 +689,7 @@ impl SeedVerb {
             delegation,
             code_written_by,
             code_full_authority,
+            code_written_delegated,
             declarations_written_by,
             props_written_by,
         } = rec;
@@ -723,6 +724,7 @@ impl SeedVerb {
             && *deployed_by == o.deployed_by
             && [code_written_by, declarations_written_by, props_written_by].into_iter().all(|w| *w == o.deployed_by)
             && !*code_full_authority
+            && !*code_written_delegated
             && data_properties.is_empty()
             && delegation.is_empty()
     }
@@ -1112,6 +1114,7 @@ mod tests {
             ("an elevated-code stamp", "delegation", json!({"stamp": {"grant": "g", "actor": "a", "subject": "s"}})),
             ("a principal's code write", "code_written_by", json!("alice")),
             ("a full-authority code write", "code_full_authority", json!(true)),
+            ("a delegated code write", "code_written_delegated", json!(true)),
             ("a principal's declarations write", "declarations_written_by", json!("alice")),
             ("a principal's props write", "props_written_by", json!("alice")),
         ] {

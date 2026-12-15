@@ -787,6 +787,7 @@ impl WasmtimeExecutor {
             delegation: Default::default(),
             code_written_by: None,
             code_full_authority: false,
+            code_written_delegated: false,
             declarations_written_by: None,
             props_written_by: None,
         };
@@ -1160,6 +1161,7 @@ impl WasmtimeExecutor {
             delegation: Default::default(),
             code_written_by: None,
             code_full_authority: false,
+            code_written_delegated: false,
             declarations_written_by: None,
             props_written_by: None,
         };

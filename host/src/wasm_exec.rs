@@ -5919,11 +5919,8 @@ fn invoke_core_resolved(
         return Err(InvokeError::Forbidden(crate::http_verb::webhook::verify::OWN_ROUTE_ONLY.to_string()));
     }
 
-    // Lent authority (ADR-0196 D2): below a switch, and in a firing, a verb that does not switch itself runs only
-    // code its owner wrote with a full-authority credential, so a write grantee's or an agent's replacement never
-    // runs with authority the owner lent to someone else's trigger. After the checks above, so a caller who may not
-    // run the verb learns nothing, and before the switch, the stamp read, the snapshot and any fuel reservation, so
-    // nothing of the verb runs or is charged. Natives are host code no write replaces.
+    // Lent authority (ADR-0196 D2): a verb that does not switch itself runs only code its owner wrote with full
+    // authority; after the execute check so a caller who may not run it learns nothing, before anything of it runs.
     let switches = dv.runs_as_owner || caller.hook_root;
     if caller.lent && !switches && dv.native.is_none() {
         let refusal = match dv.code_writer {
