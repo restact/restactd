@@ -10,7 +10,10 @@ Python runners expose it. This gate checks, in both directions:
   3. the type files and the runners declare nothing the table does not list (no invented API);
   4. every null side carries an exemption: {"issue": <int>} or {"by_design": "<reason>"}, and a
      non-null side carries none (a landed feature turns its exemption stale and the gate red);
-  5. the .pyi files parse.
+  5. the .pyi files parse;
+  6. every position the table marks as a property value (value_params, value_return, value_fields) is
+     typed with the tier's value alias (value_types), never a plain string, and neither stub still says
+     property values are strings.
 
 JS names are `fn` or `ns.member` (globals `log`, `obj.getAt`); Python the same with snake_case.
 Type files: sdk/js/restact.d.ts, sdk/python/restact.pyi, sdk/python/__builtins__.pyi.
@@ -345,6 +348,249 @@ def py_installed(src):
     return ext, arms, spaces
 
 
+# ---- value types -----------------------------------------------------------------------------
+
+STALE_VALUES_CLAIM = re.compile(r"Property values\b[^.]*\bare\s+strings?\b(?!\s+or\b)", re.I | re.S)
+
+
+def split_top(s):
+    """Split on commas outside any bracket pair."""
+    out, d, cur = [], 0, []
+    for ch in s:
+        if ch in "([{<":
+            d += 1
+        elif ch in ")]}>":
+            d -= 1
+        if ch == "," and d == 0:
+            out.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    if "".join(cur).strip():
+        out.append("".join(cur))
+    return out
+
+
+def read_type(t, i):
+    """The type expression that starts at t[i]: up to a ;, , or newline outside brackets."""
+    d, j = 0, i
+    while j < len(t):
+        ch = t[j]
+        if ch in "([{<":
+            d += 1
+        elif ch in ")]}>":
+            if d == 0:
+                break
+            d -= 1
+        elif d == 0 and ch in ";,\n":
+            break
+        j += 1
+    return t[i:j].strip()
+
+
+def value_type_problem(text, alias, strip_key):
+    """None when text names the alias and no plain string; else why not."""
+    toks = set(re.findall(r"[A-Za-z_]\w*", strip_key(text)))
+    if alias not in toks:
+        return f"is typed `{text or 'nothing'}`, not the {alias} type"
+    if toks & {"string", "str"}:
+        return f"is typed `{text}`, which still allows a plain string"
+    return None
+
+
+def js_strip_key(t):
+    return re.sub(r"\[\s*\w+\s*:\s*string\s*\]", "", t)
+
+
+def py_strip_key(t):
+    return re.sub(r"^(?:dict|Dict|Mapping)\[\s*str\s*,", "", t.strip())
+
+
+def js_ifaces(t):
+    out = {}
+    for m in re.finditer(r"\binterface\s+(\w+)(?:\s+extends\s+([\w.,\s<>]+?))?\s*\{", t):
+        bases = re.findall(r"\w+", re.sub(r"<[^>]*>", "", m.group(2) or ""))
+        out[m.group(1)] = (t[m.end():match_brace(t, m.end() - 1)], bases)
+    for m in re.finditer(r"\btype\s+(\w+)\s*=\s*\{", t):
+        out[m.group(1)] = (t[m.end():match_brace(t, m.end() - 1)], [])
+    return out
+
+
+def js_bodies(t, ns, ifaces):
+    """Member-list bodies a global ns is declared with (namespace, inline literal, or named interface)."""
+    out = []
+
+    def of(name, seen=()):
+        if name in ifaces and name not in seen:
+            body, bases = ifaces[name]
+            out.append(body)
+            for b in bases:
+                of(b, seen + (name,))
+
+    for m in re.finditer(r"\bdeclare\s+namespace\s+%s\s*\{" % re.escape(ns), t):
+        out.append(t[m.end():match_brace(t, m.end() - 1)])
+    for m in re.finditer(r"\bdeclare\s+(?:const|let|var)\s+%s\s*:\s*(\{|\w+)" % re.escape(ns), t):
+        if m.group(1) == "{":
+            out.append(t[m.start(1) + 1:match_brace(t, m.start(1))])
+        else:
+            of(m.group(1))
+    return out
+
+
+def js_signatures(text, dotted):
+    """[(params {name: type}, return type)] for each declaration of a dotted global member."""
+    t = strip_c_comments(text)
+    ns, _, member = dotted.partition(".")
+    out = []
+    for body in js_bodies(t, ns, js_ifaces(t)):
+        for m in re.finditer(r"(?<![\w.])(?:function\s+)?%s\s*\??\s*\(" % re.escape(member), body):
+            if sum(body[:m.start()].count(c) - body[:m.start()].count(x) for c, x in ("{}", "()", "[]")) != 0:
+                continue
+            close = match_brace(body, m.end() - 1, "(", ")")
+            params = {}
+            for p in split_top(body[m.end():close]):
+                pm = re.match(r"\s*(?:\.\.\.)?(\w+)\s*\??\s*:\s*(.*)$", p, flags=re.S)
+                if pm:
+                    params[pm.group(1)] = pm.group(2).strip()
+            rm = re.match(r"\s*:\s*", body[close + 1:])
+            ret = read_type(body, close + 1 + rm.end()) if rm else ""
+            out.append((params, ret))
+    return out
+
+
+def js_field_type(text, dotted):
+    t = strip_c_comments(text)
+    iface, _, field = dotted.partition(".")
+    if iface not in js_ifaces(t):
+        return None
+    body = js_ifaces(t)[iface][0]
+    m = re.search(r"(?:^|[;,{\n])\s*(?:readonly\s+)?%s\s*\??\s*:\s*" % re.escape(field), body)
+    return read_type(body, m.end()) if m else None
+
+
+def js_alias_problem(text, alias):
+    t = strip_c_comments(text)
+    m = re.search(r"\btype\s+%s\b\s*=\s*" % re.escape(alias), t)
+    if not m:
+        return f"does not declare the {alias} type (sdk/bindings.json value_types)"
+    d, j = 0, m.end()
+    while j < len(t) and not (t[j] == ";" and d == 0):
+        d += (t[j] in "([{<") - (t[j] in ")]}>")
+        j += 1
+    if "number" not in re.findall(r"\w+", t[m.end():j]):
+        return f"declares {alias} without a number member, so it is not a JSON value type"
+    return None
+
+
+def ann_text(a):
+    if a is None:
+        return ""
+    if isinstance(a, ast.Constant) and isinstance(a.value, str):
+        return a.value
+    return ast.unparse(a)
+
+
+def py_class_of(tree, ns):
+    """The class a global ns is bound to (annotated, assigned from a call, or named ns itself)."""
+    body = list(flat(tree.body))
+    classes = {s.name: s for s in body if isinstance(s, ast.ClassDef)}
+    for s in body:
+        if isinstance(s, ast.AnnAssign) and isinstance(s.target, ast.Name) and s.target.id == ns:
+            return classes.get(ann_name(s.annotation)), classes
+        if isinstance(s, ast.Assign) and any(isinstance(x, ast.Name) and x.id == ns for x in s.targets):
+            f = s.value.func if isinstance(s.value, ast.Call) else None
+            return classes.get(f.id if isinstance(f, ast.Name) else None), classes
+    return classes.get(ns), classes
+
+
+def py_signatures(tree, dotted):
+    ns, _, member = dotted.partition(".")
+    cls, classes = py_class_of(tree, ns)
+    out, todo, seen = [], [cls] if cls else [], set()
+    while todo:
+        c = todo.pop()
+        if c.name in seen:
+            continue
+        seen.add(c.name)
+        for s in flat(c.body):
+            if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)) and s.name == member:
+                a = s.args
+                names = [x for x in a.posonlyargs + a.args + a.kwonlyargs][1:]
+                out.append(({x.arg: ann_text(x.annotation) for x in names}, ann_text(s.returns)))
+        for b in c.bases:
+            if isinstance(b, ast.Name) and b.id in classes:
+                todo.append(classes[b.id])
+    return out
+
+
+def py_field_type(tree, dotted):
+    cname, _, field = dotted.partition(".")
+    for s in flat(tree.body):
+        if isinstance(s, ast.ClassDef) and s.name == cname:
+            for x in flat(s.body):
+                if isinstance(x, ast.AnnAssign) and isinstance(x.target, ast.Name) and x.target.id == field:
+                    return ann_text(x.annotation)
+    return None
+
+
+def py_alias_problem(tree, alias):
+    for s in flat(tree.body):
+        val = None
+        if isinstance(s, ast.Assign) and any(isinstance(x, ast.Name) and x.id == alias for x in s.targets):
+            val = s.value
+        elif isinstance(s, ast.AnnAssign) and isinstance(s.target, ast.Name) and s.target.id == alias:
+            val = s.value
+        elif type(s).__name__ == "TypeAlias" and getattr(s.name, "id", None) == alias:
+            val = s.value
+        if val is not None:
+            if "int" not in re.findall(r"\w+", ast.unparse(val)):
+                return f"declares {alias} without an int member, so it is not a JSON value type"
+            return None
+    return f"does not declare the {alias} type (sdk/bindings.json value_types)"
+
+
+def check_value_types(funcs, fields, vtypes, dts, pyi_tree, pyi_text, fail):
+    """Every position the table marks as a property value is typed with the tier's value alias."""
+    for side, label, strip_key in (("js", "restact.d.ts", js_strip_key), ("py", "restact.pyi", py_strip_key)):
+        if side == "js" and dts is None or side == "py" and pyi_tree is None:
+            continue
+        alias = vtypes[side]
+        prob = js_alias_problem(dts, alias) if side == "js" else py_alias_problem(pyi_tree, alias)
+        if prob:
+            fail(f"{label} {prob}")
+        for k, row in sorted(funcs.items()):
+            name = row.get(side)
+            if name is None or not (row.get("value_params") or row.get("value_return")):
+                continue
+            sigs = js_signatures(dts, name) if side == "js" else py_signatures(pyi_tree, name)
+            if not sigs:
+                fail(f"{label}: cannot find the signature of {name} to check its value types")
+            for params, ret in sigs:
+                for p in row.get("value_params", []):
+                    if p not in params:
+                        fail(f"{label}: {name} has no parameter `{p}` (sdk/bindings.json value_params of {k})")
+                        continue
+                    why = value_type_problem(params[p], alias, strip_key)
+                    if why:
+                        fail(f"{label}: {name} parameter `{p}` {why}")
+                if row.get("value_return"):
+                    why = value_type_problem(ret, alias, strip_key)
+                    if why:
+                        fail(f"{label}: {name} return {why}")
+        for fld in fields:
+            name = fld[side]
+            ty = js_field_type(dts, name) if side == "js" else py_field_type(pyi_tree, name)
+            if ty is None:
+                fail(f"{label}: cannot find the field {name} to check its value type")
+                continue
+            why = value_type_problem(ty, alias, strip_key)
+            if why:
+                fail(f"{label}: {name} {why}")
+    for text, label in ((dts, "restact.d.ts"), (pyi_text, "restact.pyi")):
+        if text is not None and STALE_VALUES_CLAIM.search(text):
+            fail(f"{label} still says property values are strings")
+
+
 # ---- the gate --------------------------------------------------------------------------------
 
 def run(root):
@@ -356,6 +602,10 @@ def run(root):
             raise ValueError(f"sdk/bindings.json version is {table.get('version')!r}, this gate reads version 1")
         funcs = table["functions"]
         extras = table.get("extras", {})
+        vtypes = table["value_types"]
+        fields = table.get("value_fields", [])
+        if not all(isinstance(vtypes.get(s), str) for s in ("js", "py")):
+            raise ValueError("sdk/bindings.json value_types needs a js and a py type name")
         wit = wit_functions(root)
     except (OSError, ValueError, KeyError, AttributeError) as e:
         print(f"check-verb-types: cannot run: {e}", file=sys.stderr)
@@ -430,7 +680,7 @@ def run(root):
             fail(f"{path} does not parse: {e}")
     pyi = trees.get("sdk/python/restact.pyi")
     if pyi is not None:
-        got = py_declared(pyi)
+        got = py_declared(pyi) - {vtypes["py"]}
         for n in sorted(want["py"] - got):
             fail(f"restact.pyi does not declare {n}")
         for n in sorted(got - want["py"]):
@@ -476,6 +726,8 @@ def run(root):
             fail(f"py-runner does not bind the {n} global")
         for n in sorted(spaces - spaces_py):
             fail(f"py-runner binds the {n} global, which sdk/bindings.json does not list")
+    pyi_text = None if "sdk/python/restact.pyi" not in trees else read(os.path.join(root, "sdk", "python", "restact.pyi"))
+    check_value_types(funcs, fields, vtypes, dts, pyi, pyi_text, fail)
     for f in fails:
         print(f"FAIL: {f}")
     if fails:
