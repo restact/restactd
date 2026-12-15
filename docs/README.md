@@ -13,6 +13,7 @@ written as Internet-Drafts and not yet submitted to the IETF.
 | [Introduction](start/introduction.md) | See what restactd is and how the pieces fit. |
 | [Install](start/install.md) | Build the host from source or as a Docker image. |
 | [Quickstart](start/quickstart.md) | Deploy and call your first verb. |
+| [Coming from Express, FastAPI or Workers](start/coming-from-frameworks.md) | Learn where a verb differs from the request handler you know. |
 | [Tutorial](start/tutorial.md) | Build a small application end to end. |
 
 ## Concepts

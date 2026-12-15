@@ -1,0 +1,62 @@
+# Coming from Express, FastAPI or Workers
+
+A verb is close to a request handler: you upload code, call it over HTTP and get a response. The differences below are the ones a developer arriving from a REST framework, a serverless platform or a backend-as-a-service meets in the first hours. Each section says what the host does, why, and what to do instead, and points to the page that specifies it. Start with the [Quickstart](quickstart.md) if you have not deployed a verb yet.
+
+## One input, not a parameter map
+
+Express handlers read `req.query`, `req.params` and `req.body`, and a FastAPI signature declares its parameters. A verb receives one value, `input`, as a single string: the request body, or `?input=` on a `GET`. A request that carries both is refused `400`, so a response built from a body never sits under a URL keyed by `?input=`. Any other query parameter on a call is ignored, not passed to the verb. To send several values, send JSON as the input and parse it in the verb.
+
+A `{id}` in the route is not passed in either. The verb calls `obj.path()`, which returns the concrete path of the object it is bound to (`notes/n1` for a call to `notes/n1:save`), or `null` for a verb with no object; take the last segment for the id. See [Find the object's own path](../guides/object-data.md#find-the-objects-own-path).
+
+Headers, the status code and redirects are not reachable by default. The `request` and `response` globals exist in every script verb, but a verb deployed without `http=true` that calls one ends the call `500` `trap`. Deploy with `http=true` and declare the request headers you read; see [HTTP verbs](../authoring-verbs.md#http-verbs-status-header-fields-and-redirects).
+
+## Schemas describe a verb and do not check it
+
+`input_schema` and `output_schema` are documentation for clients and models. The host never validates a call against them, so a body that breaks the schema still reaches the verb, and the verb checks its own input. Each schema must be self-contained JSON Schema 2020-12: `$schema` only at the root and only the 2020-12 URI, no `$id` or `$anchor`, and every `$ref` pointing inside the document. Draft-07 spellings such as `definitions` are refused at deploy with `400`, and so is a `$schema` naming another draft.
+
+Zod 4's `z.toJSONSchema` and Pydantic v2's `model_json_schema` write 2020-12 by default. The older `zod-to-json-schema` package defaults to Draft-07, and the host refuses that `$schema`. The full rules are in [Deploy a verb](../http-api.md#deploy-a-verb).
+
+## Output is octet-stream unless you declare a type
+
+A framework infers `application/json` from the object you return. A verb answers `application/octet-stream` until its deployment declares `produces`, even when it returns JSON, so a client that looks at `Content-Type` sees opaque bytes. Deploy a JSON verb with `produces=application/json` (`--produces` on `restact deploy`).
+
+A verb that declares `produces=text/html` is a different case: its output is attacker-controlled HTML and the host wraps it in a restrictive policy, described under [HTML from a verb](#html-from-a-verb) below.
+
+## Querying a collection with obj.query
+
+`obj.query` reads one page of objects under a path prefix. It is not a general query language:
+
+- The prefix is empty or ends in `/`. `notes` returns an empty page, `notes/` returns the objects under it.
+- `predicate` is one `{key, value}` equality test, and `value` is a string. The string `"5"` matches both the stored string `"5"` and the stored number `5`. Passing a number as `value` throws.
+- Values order by type first (strings, then numbers, booleans, arrays and objects), and a string orders as a string, so zero-pad numbers you store as text.
+- A property cannot hold `null`: a verb that sets one gets `invalid-input`. Use `obj.remove` to clear a property.
+- An integer must lie within ±(2^53−1); a larger one is refused with `invalid-input`.
+
+The options, paging and cost are in [Query a subtree](../guides/object-data.md#query-a-subtree); removal is in [Remove a property](../guides/object-data.md#remove-a-property).
+
+## Accessor names take over the data plane
+
+In a framework a route called `get` is an ordinary route. Here the names `get`, `list`, `create`, `update`, `set` and `delete` are accessors: a verb with one of them, deployed on an object, runs in place of the matching plain request for that object's data (a `GET`, a `PUT` and so on). Pick another name for a verb that should stay a verb.
+
+An accessor is also not an access boundary. Its `execute` policy covers the one method it serves, while a verb's `query` and `get-at`, the `GET /v1` listing, event subscriptions and `?meta=` keep reading under the object's own `$policy`. To keep data private, set `$policy` on the object or on an anchor above it; the host answers a deploy whose `execute` is narrower than the read it fronts with a `Restact-Warning` header. See [Accessor verbs and privacy](../guides/object-data.md#accessor-verbs-and-privacy) and [Accessor verbs](../concepts/verbs-and-objects.md#accessor-verbs).
+
+## A redeploy replaces the whole declaration
+
+Deploying a route that already exists with `POST /v1/modules` re-declares the verb from the options you send, not from the old deployment. An option you leave out goes back to its default: `produces` returns to `application/octet-stream`, `mem_mb` and `wall_ms` to the host defaults, and `description`, `requires`, `calls` and `http=true` with its header lists are cleared. Send every option each time. The verb's `execute` policy is separate and is kept.
+
+To replace only the code, use `PUT /v1/<route>/code`, which keeps the declaration. See [Deploy a verb](../http-api.md#deploy-a-verb).
+
+## What the script runners do not have
+
+The JavaScript and Python tiers are small interpreters inside the sandbox, not Node, Deno or CPython. A verb has no network and no ambient authority, so what a framework gives you for free is missing:
+
+- JavaScript has no `fetch`, `XMLHttpRequest`, `setTimeout`, `setInterval`, `TextEncoder`, `TextDecoder`, `URL`, `URLSearchParams`, `structuredClone`, `AbortController`, `crypto`, `Headers`, `Request`, `Response` or `Blob`, and no `require` or ES `import`. `Date` and `Math.random` work, and so do `atob`, `btoa`, `console` and `queueMicrotask`.
+- Python has no clock and no entropy of its own. `time.time()`, `time.sleep()`, `datetime.datetime.now()` and `random` without an explicit `random.seed(...)` end the call with `unsupported operation (os/filesystem)`, and so do `open()` and environment reads.
+
+Pass the time in as input, or call from a [schedule](../guides/schedules.md) that does. A verb reaches the outside world only through the host-mediated paths in [Outbound calls and secrets](../guides/egress.md). The lists and the rest of the limits are in [what the runner provides](../guides/javascript.md#what-the-runner-provides-and-what-it-does-not) and [what the Python subset supports](../guides/python.md#what-the-python-subset-supports).
+
+## HTML from a verb
+
+A verb that produces HTML does not render as a page you can frame from anywhere. The host sends every verb response with `X-Content-Type-Options: nosniff` and a `Content-Security-Policy` of `default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox`. The bare `sandbox` gives the response an opaque origin and blocks its scripts, forms and popups, and `frame-ancestors 'self'` lets only a page on the host's own origin put it in a frame. The verb must still escape what it renders, because the HTML is derived from data someone else uploaded: see the warning under [Deploy a verb](../http-api.md#deploy-a-verb).
+
+An app on another origin fetches the HTML and shows it in a sandboxed `srcdoc` frame. The snippet is in [Show a verb's HTML in your app](../building-applications.md#show-a-verbs-html-in-your-app).
