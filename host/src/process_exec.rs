@@ -2430,164 +2430,110 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
-    fn wire_request_round_trips_full_principal_incl_groups() {
-        // The worker reconstructs the principal from WireRequest; every matcher
-        // input (scopes/roles/groups/claims) must survive the JSON hop so policy
-        // matchers behave identically under process isolation (ADR-0032).
-        let mut claims = BTreeMap::new();
-        claims.insert("dept".to_string(), "eng".to_string());
-        let req = WireRequest {
-            root: "obj:verb".to_string(),
-            input_b64: b64(b"hi"),
-            principal: Some("alice".to_string()),
-            required: Some("action".to_string()),
-            scopes: vec!["read".to_string(), "write".to_string()],
-            roles: vec!["editor".to_string()],
-            groups: vec!["platform".to_string(), "oncall".to_string()],
-            claims,
-            actor: None,
-            write_scope: None,
-            artifact_key_b64: None,
-            artifact_answer_cap: 0,
-            identity_key_b64: None,
-            identity_disclose_real: false,
-            identity_claims: Vec::new(),
-            loaded_components_max_bytes: default_loaded_bound(),
-            hook_allowance: None,
-            deadline_unix_ms: None,
-            advertised_features: None,
-            blob_scope: String::new(),
-            replay_epoch: None,
-            egress_connector_prefix: Some("connectors/".to_string()),
-            secrets_mount_pattern: Some("secrets/{id}".to_string()),
-            http_entry: None,
-            parent_pid: 0,
-            confinement: Default::default(),
-        };
-        let json = serde_json::to_string(&req).unwrap();
-        let back: WireRequest = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.egress_connector_prefix.as_deref(), Some("connectors/"));
-        assert_eq!(back.secrets_mount_pattern.as_deref(), Some("secrets/{id}"));
-        assert_eq!(back.groups, vec!["platform".to_string(), "oncall".to_string()]);
-        assert_eq!(back.roles, vec!["editor".to_string()]);
-        assert_eq!(back.scopes, vec!["read".to_string(), "write".to_string()]);
-        assert_eq!(back.claims.get("dept").map(String::as_str), Some("eng"));
-        // An older wire payload without `groups` defaults to empty (serde default).
-        let legacy = r#"{"root":"o:v","input_b64":"","principal":null,"required":null,
-            "scopes":[],"roles":[],"claims":{}}"#;
-        let back: WireRequest = serde_json::from_str(legacy).unwrap();
-        assert!(back.groups.is_empty());
-        assert!(back.egress_connector_prefix.is_none() && back.secrets_mount_pattern.is_none());
+    fn wire_request_round_trips_cases() {
+        fn wire_request_round_trips_full_principal_incl_groups() {
+            // The worker reconstructs the principal from WireRequest; every matcher
+            // input (scopes/roles/groups/claims) must survive the JSON hop so policy
+            // matchers behave identically under process isolation (ADR-0032).
+            let mut claims = BTreeMap::new();
+            claims.insert("dept".to_string(), "eng".to_string());
+            let req = WireRequest {
+                root: "obj:verb".to_string(),
+                input_b64: b64(b"hi"),
+                principal: Some("alice".to_string()),
+                required: Some("action".to_string()),
+                scopes: vec!["read".to_string(), "write".to_string()],
+                roles: vec!["editor".to_string()],
+                groups: vec!["platform".to_string(), "oncall".to_string()],
+                claims,
+                actor: None,
+                write_scope: None,
+                artifact_key_b64: None,
+                artifact_answer_cap: 0,
+                identity_key_b64: None,
+                identity_disclose_real: false,
+                identity_claims: Vec::new(),
+                loaded_components_max_bytes: default_loaded_bound(),
+                hook_allowance: None,
+                deadline_unix_ms: None,
+                advertised_features: None,
+                blob_scope: String::new(),
+                replay_epoch: None,
+                egress_connector_prefix: Some("connectors/".to_string()),
+                secrets_mount_pattern: Some("secrets/{id}".to_string()),
+                http_entry: None,
+                parent_pid: 0,
+                confinement: Default::default(),
+            };
+            let json = serde_json::to_string(&req).unwrap();
+            let back: WireRequest = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.egress_connector_prefix.as_deref(), Some("connectors/"));
+            assert_eq!(back.secrets_mount_pattern.as_deref(), Some("secrets/{id}"));
+            assert_eq!(back.groups, vec!["platform".to_string(), "oncall".to_string()]);
+            assert_eq!(back.roles, vec!["editor".to_string()]);
+            assert_eq!(back.scopes, vec!["read".to_string(), "write".to_string()]);
+            assert_eq!(back.claims.get("dept").map(String::as_str), Some("eng"));
+            // An older wire payload without `groups` defaults to empty (serde default).
+            let legacy = r#"{"root":"o:v","input_b64":"","principal":null,"required":null,
+                "scopes":[],"roles":[],"claims":{}}"#;
+            let back: WireRequest = serde_json::from_str(legacy).unwrap();
+            assert!(back.groups.is_empty());
+            assert!(back.egress_connector_prefix.is_none() && back.secrets_mount_pattern.is_none());
     }
+        /// ADR-0187: the call tree's write scope rides the request as its canonical text, and a request without one
+        /// stays byte-identical to what the parent sent before the feature.
+        fn the_worker_request_carries_the_write_scope_when_there_is_one() {
+            let bare = r#"{"root":"o:v","input_b64":"","principal":null,"required":null,"scopes":[],"roles":[],"claims":{}}"#;
+            let req: WireRequest = serde_json::from_str(bare).unwrap();
+            assert_eq!(req.write_scope, None, "an older or unscoped payload has no scope");
+            assert!(serde_json::to_value(&req).unwrap().get("write_scope").is_none(), "an unscoped request names no member");
 
-    /// ADR-0187: the call tree's write scope rides the request as its canonical text, and a request without one
-    /// stays byte-identical to what the parent sent before the feature.
-    #[test]
-    fn the_worker_request_carries_the_write_scope_when_there_is_one() {
-        let bare = r#"{"root":"o:v","input_b64":"","principal":null,"required":null,"scopes":[],"roles":[],"claims":{}}"#;
-        let req: WireRequest = serde_json::from_str(bare).unwrap();
-        assert_eq!(req.write_scope, None, "an older or unscoped payload has no scope");
-        assert!(serde_json::to_value(&req).unwrap().get("write_scope").is_none(), "an unscoped request names no member");
-
-        let scoped = r#"{"root":"o:v","input_b64":"","principal":null,"required":null,"scopes":[],"roles":[],"claims":{},"write_scope":"\"ws/1\", \"ws/2\""}"#;
-        let req: WireRequest = serde_json::from_str(scoped).unwrap();
-        assert_eq!(req.write_scope.as_deref(), Some(r#""ws/1", "ws/2""#));
-        let again: WireRequest = serde_json::from_value(serde_json::to_value(&req).unwrap()).unwrap();
-        assert_eq!(again.write_scope, req.write_scope, "the text survives a round trip");
+            let scoped = r#"{"root":"o:v","input_b64":"","principal":null,"required":null,"scopes":[],"roles":[],"claims":{},"write_scope":"\"ws/1\", \"ws/2\""}"#;
+            let req: WireRequest = serde_json::from_str(scoped).unwrap();
+            assert_eq!(req.write_scope.as_deref(), Some(r#""ws/1", "ws/2""#));
+            let again: WireRequest = serde_json::from_value(serde_json::to_value(&req).unwrap()).unwrap();
+            assert_eq!(again.write_scope, req.write_scope, "the text survives a round trip");
     }
-
-    /// The parent fills the member from the scope the invoke on this thread carries, beside the actor.
-    #[test]
-    fn the_parent_fills_the_wire_scope_from_the_invoke_it_is_running() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
-        let inner = WasmtimeExecutor::new(store).unwrap();
-        let pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
-        let wire = |pe: &ProcessExecutor| pe.wire_request("o:v", None, &Principal::anonymous(), b"", None, "").write_scope;
-        assert_eq!(wire(&pe), None, "no scope on the thread, none on the wire");
-        let ws = Arc::new(crate::write_scope::WriteScope::parse_value(r#""ws/1", "ws/2""#).unwrap());
-        assert_eq!(crate::write_scope::with_invoke_write_scope(Some(ws), || wire(&pe)).as_deref(), Some(r#""ws/1", "ws/2""#));
-        let none = Arc::new(crate::write_scope::WriteScope::parse_value("none").unwrap());
-        assert_eq!(crate::write_scope::with_invoke_write_scope(Some(none), || wire(&pe)).as_deref(), Some("none"));
-        assert_eq!(wire(&pe), None, "the scope does not outlive the invoke");
+        /// The parent fills the member from the scope the invoke on this thread carries, beside the actor.
+        fn the_parent_fills_the_wire_scope_from_the_invoke_it_is_running() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+            let inner = WasmtimeExecutor::new(store).unwrap();
+            let pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+            let wire = |pe: &ProcessExecutor| pe.wire_request("o:v", None, &Principal::anonymous(), b"", None, "").write_scope;
+            assert_eq!(wire(&pe), None, "no scope on the thread, none on the wire");
+            let ws = Arc::new(crate::write_scope::WriteScope::parse_value(r#""ws/1", "ws/2""#).unwrap());
+            assert_eq!(crate::write_scope::with_invoke_write_scope(Some(ws), || wire(&pe)).as_deref(), Some(r#""ws/1", "ws/2""#));
+            let none = Arc::new(crate::write_scope::WriteScope::parse_value("none").unwrap());
+            assert_eq!(crate::write_scope::with_invoke_write_scope(Some(none), || wire(&pe)).as_deref(), Some("none"));
+            assert_eq!(wire(&pe), None, "the scope does not outlive the invoke");
     }
+        /// The parent's resolved connector prefix and secrets mount pattern are what a worker adopts: its own
+        /// environment holds neither setting, so what it derived there must be replaced, not merged.
+        fn a_worker_adopts_the_parents_resolved_prefix_and_mount_pattern() {
+            let tmp = tempfile::tempdir().unwrap();
+            let store = Arc::new(FsStore::open(tmp.path()).unwrap());
+            let mut parent = WasmtimeExecutor::new(store.clone()).unwrap();
+            assert_eq!(parent.worker_hand_over(), (None, None), "an unconfigured host hands over nothing");
+            parent.set_egress_connector_prefix(Some("connectors/".to_string()));
+            parent.set_secrets_mount_pattern(Some("secrets/{id}".to_string()));
+            let handed = parent.worker_hand_over();
+            assert_eq!(handed, (Some("connectors/".to_string()), Some("secrets/{id}".to_string())));
 
-    /// The parent's resolved connector prefix and secrets mount pattern are what a worker adopts: its own
-    /// environment holds neither setting, so what it derived there must be replaced, not merged.
-    #[test]
-    fn a_worker_adopts_the_parents_resolved_prefix_and_mount_pattern() {
-        let tmp = tempfile::tempdir().unwrap();
-        let store = Arc::new(FsStore::open(tmp.path()).unwrap());
-        let mut parent = WasmtimeExecutor::new(store.clone()).unwrap();
-        assert_eq!(parent.worker_hand_over(), (None, None), "an unconfigured host hands over nothing");
-        parent.set_egress_connector_prefix(Some("connectors/".to_string()));
-        parent.set_secrets_mount_pattern(Some("secrets/{id}".to_string()));
-        let handed = parent.worker_hand_over();
-        assert_eq!(handed, (Some("connectors/".to_string()), Some("secrets/{id}".to_string())));
-
-        let mut worker = WasmtimeExecutor::new(store).unwrap();
-        worker.set_egress_connector_prefix(Some("from-env/".to_string()));
-        worker.set_secrets_mount_pattern(Some("env-secrets/{id}".to_string()));
-        worker.adopt_worker_hand_over(handed.0, handed.1);
-        assert_eq!(worker.worker_hand_over(), (Some("connectors/".to_string()), Some("secrets/{id}".to_string())));
-        worker.adopt_worker_hand_over(None, None);
-        assert_eq!(worker.worker_hand_over(), (None, None), "an absent hand-over clears what the worker derived");
+            let mut worker = WasmtimeExecutor::new(store).unwrap();
+            worker.set_egress_connector_prefix(Some("from-env/".to_string()));
+            worker.set_secrets_mount_pattern(Some("env-secrets/{id}".to_string()));
+            worker.adopt_worker_hand_over(handed.0, handed.1);
+            assert_eq!(worker.worker_hand_over(), (Some("connectors/".to_string()), Some("secrets/{id}".to_string())));
+            worker.adopt_worker_hand_over(None, None);
+            assert_eq!(worker.worker_hand_over(), (None, None), "an absent hand-over clears what the worker derived");
     }
-
-    /// `WireOutcomeTag` is `WireResponse.outcome`'s serde enum — a tag this
-    /// binary never sends (an old/foreign binary's, or plain corruption)
-    /// must decode successfully to `Unknown` rather than fail the whole
-    /// `WireResponse` decode, and `Unknown` must map onto the SAME
-    /// `WorkerFailed` fallback an absent tag gets.
-    #[test]
-    fn wire_outcome_tag_unknown_string_decodes_to_the_fallback() {
-        let json = r#"{"ok":false,"output_b64":null,"status":500,"code":"internal",
-            "detail":"d","outcome":"a-tag-this-binary-never-sends"}"#;
-        let resp: WireResponse = serde_json::from_str(json).expect(
-            "an unrecognized outcome tag must decode via #[serde(other)], never fail the whole \
-             WireResponse",
+        crate::tests::test_support::run_cases!(
+            wire_request_round_trips_full_principal_incl_groups,
+            the_worker_request_carries_the_write_scope_when_there_is_one,
+            the_parent_fills_the_wire_scope_from_the_invoke_it_is_running,
+            a_worker_adopts_the_parents_resolved_prefix_and_mount_pattern,
         );
-        assert_eq!(resp.outcome, Some(WireOutcomeTag::Unknown));
-        assert_eq!(
-            resp.outcome.and_then(WireOutcomeTag::to_invoke_outcome),
-            None,
-            "Unknown must fall through exactly like an absent tag"
-        );
-
-        // Every KNOWN tag still round-trips through real JSON, not just the
-        // direct enum conversion — this is the actual wire mechanism `run_worker`
-        // and its parent-side reader depend on.
-        for (tag_str, expected) in [
-            ("ok", crate::telemetry::facade::InvokeOutcome::Ok),
-            ("verb-error", crate::telemetry::facade::InvokeOutcome::VerbError),
-            ("policy-denied", crate::telemetry::facade::InvokeOutcome::PolicyDenied),
-            ("fuel-exhausted", crate::telemetry::facade::InvokeOutcome::FuelExhausted),
-            ("timeout", crate::telemetry::facade::InvokeOutcome::Timeout),
-            ("memory", crate::telemetry::facade::InvokeOutcome::Memory),
-            ("worker-failed", crate::telemetry::facade::InvokeOutcome::WorkerFailed),
-            (
-                "precondition-failed",
-                crate::telemetry::facade::InvokeOutcome::PreconditionFailed,
-            ),
-        ] {
-            let json = format!(
-                r#"{{"ok":false,"output_b64":null,"status":500,"code":null,"detail":null,
-                "outcome":"{tag_str}"}}"#
-            );
-            let resp: WireResponse = serde_json::from_str(&json).unwrap();
-            assert_eq!(
-                resp.outcome.and_then(WireOutcomeTag::to_invoke_outcome),
-                Some(expected),
-                "wire tag {tag_str:?} must round-trip to {expected:?}"
-            );
-        }
-
-        // An absent `outcome` field (the success case) defaults to `None`,
-        // not an error and not `Unknown`.
-        let success_json = r#"{"ok":true,"output_b64":"aGk=","status":null,"code":null,
-            "detail":null}"#;
-        let resp: WireResponse = serde_json::from_str(success_json).unwrap();
-        assert_eq!(resp.outcome, None);
     }
 
     fn demo_bytes() -> Option<Vec<u8>> {
@@ -2670,218 +2616,224 @@ mod tests {
         fp[0].join(format!("{hex}.cwasm"))
     }
 
-    #[test]
-    fn the_wire_request_has_no_compile_cache_member() {
-        // A worker holds no compile-cache key, root or compile hand-off (the parent answers its component
-        // queries), so none of those members may exist on the wire, whatever a payload carries.
-        let json = r#"{"root":"o:v","input_b64":"","principal":null,"required":null,
-            "scopes":[],"roles":[],"claims":{},
-            "compile_cache_root":"/some/cache/root","compile_cache_key_b64":"a2V5LWJ5dGVz",
-            "compile_cache_max_bytes":123456,"compile_cache_pins":["ab"],"compile_cache_read_only":true,
-            "compile":{"exe":"/usr/bin/restactd","memory_mb":256,"cpu_seconds":60,"artifact_cap":1048576,"slots":2}}"#;
-        let req: WireRequest = serde_json::from_str(json).unwrap();
-        let again = serde_json::to_value(&req).unwrap();
-        for member in [
-            "compile_cache_root",
-            "compile_cache_key_b64",
-            "compile_cache_max_bytes",
-            "compile_cache_pins",
-            "compile_cache_read_only",
-            "compile",
-        ] {
-            assert!(again.get(member).is_none(), "the worker request must not carry `{member}`: {again}");
-        }
-    }
-
-    /// ADR-0180 D5: a booted isolating host whose executor cannot serve artifacts refuses, and one that can does not.
-    #[test]
-    fn a_booted_host_without_an_artifact_server_refuses() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
-        let bare = WasmtimeExecutor::new(store).unwrap();
-        let err = ProcessExecutor::for_boot(bare, Some(dir.path().to_str().unwrap().to_string())).err().expect("a bare executor has no artifact server");
-        assert!(err.to_string().contains("compile cache and compile child"), "{err}");
-        let Some(host) = host_binary() else {
-            eprintln!("  (skip) restactd binary not built");
-            return;
-        };
-        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
-        let mut inner = WasmtimeExecutor::new_with_compile_cache(store, Some(cc_tiny_cfg(dir.path()))).unwrap();
-        inner.set_compile_mode(crate::compile_child::CompileMode::Child(crate::compile_child::ChildConfig::new(host).memory_mb(512).cpu_seconds(60)));
-        inner.set_compile_scheduler(crate::compile_cache::sched::Scheduler::new(1, 60));
-        ProcessExecutor::for_boot(inner, Some(dir.path().to_str().unwrap().to_string())).expect("control: a compile cache and child serve artifacts");
-    }
-
     const LOADED_BOUND_WIRE: &str = "loaded_components_max_bytes";
     const LOADED_BOUND_DEFAULT: u64 = 512 * 1024 * 1024;
 
-    /// ADR-0168 D7: the worker's loaded-component bound rides the request, and a payload without the field
-    /// means the default, never 0 (a 0 would make a worker keep nothing).
     #[test]
-    fn the_worker_request_carries_the_loaded_component_bound() {
-        let json = r#"{"root":"o:v","input_b64":"","principal":null,"required":null,"scopes":[],"roles":[],"claims":{},
-            "loaded_components_max_bytes":123456789}"#;
-        let v = serde_json::to_value(serde_json::from_str::<WireRequest>(json).unwrap()).unwrap();
-        assert_eq!(v[LOADED_BOUND_WIRE], 123456789, "the bound survives a decode and re-encode: {v}");
-        let back = serde_json::to_value(serde_json::from_value::<WireRequest>(v).unwrap()).unwrap();
-        assert_eq!(back[LOADED_BOUND_WIRE], 123456789, "and a second trip");
+    fn wire_outcome_tag_unknown_cases() {
+        /// `WireOutcomeTag` is `WireResponse.outcome`'s serde enum — a tag this
+        /// binary never sends (an old/foreign binary's, or plain corruption)
+        /// must decode successfully to `Unknown` rather than fail the whole
+        /// `WireResponse` decode, and `Unknown` must map onto the SAME
+        /// `WorkerFailed` fallback an absent tag gets.
+        fn wire_outcome_tag_unknown_string_decodes_to_the_fallback() {
+            let json = r#"{"ok":false,"output_b64":null,"status":500,"code":"internal",
+                "detail":"d","outcome":"a-tag-this-binary-never-sends"}"#;
+            let resp: WireResponse = serde_json::from_str(json).expect(
+                "an unrecognized outcome tag must decode via #[serde(other)], never fail the whole \
+                 WireResponse",
+            );
+            assert_eq!(resp.outcome, Some(WireOutcomeTag::Unknown));
+            assert_eq!(
+                resp.outcome.and_then(WireOutcomeTag::to_invoke_outcome),
+                None,
+                "Unknown must fall through exactly like an absent tag"
+            );
 
-        let bare = r#"{"root":"o:v","input_b64":"","principal":null,"required":null,"scopes":[],"roles":[],"claims":{}}"#;
-        let v = serde_json::to_value(serde_json::from_str::<WireRequest>(bare).unwrap()).unwrap();
-        assert_eq!(v[LOADED_BOUND_WIRE], LOADED_BOUND_DEFAULT, "no field means 512 MiB, not 0: {v}");
-    }
-
-    /// The parent fills the wire field from its own resolved bound, not the default.
-    #[test]
-    fn the_parent_fills_the_wire_bound_from_its_resolved_bound() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
-        let inner = WasmtimeExecutor::new_with_loaded_bound(store, None, 123_456_789).unwrap();
-        let pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
-        let req = pe.wire_request("o:v", None, &Principal::anonymous(), b"", None, "");
-        let v = serde_json::to_value(&req).unwrap();
-        assert_eq!(v[LOADED_BOUND_WIRE], 123_456_789, "the request a worker is handed carries the parent's bound: {v}");
-    }
-
-    /// The worker reads its bound from the request only: a parent that holds the variable does not hand it over.
-    #[test]
-    fn the_spawned_worker_environment_does_not_contain_the_loaded_component_variable() {
-        // Both parents (`data_dir: None` is the PostgreSQL one), each with an allowlisted control that must pass.
-        for postgres_parent in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
-            let inner = WasmtimeExecutor::new(store).unwrap();
-            let pe = ProcessExecutor::new(inner, (!postgres_parent).then(|| dir.path().to_str().unwrap().to_string())).unwrap();
-            let held = [("RESTACT_LOADED_COMPONENTS_MAX_BYTES", "1"), ("RESTACT_LOG", "debug")]
-                .map(|(k, v)| (std::ffi::OsString::from(k), std::ffi::OsString::from(v)));
-            let cmd = pe.worker_command_from(held.into_iter());
-            let env_of = |name: &str| cmd.get_envs().find(|(k, _)| *k == name).and_then(|(_, v)| v.map(std::ffi::OsStr::to_os_string));
-            assert_eq!(env_of("RESTACT_LOG").as_deref(), Some(std::ffi::OsStr::new("debug")), "postgres_parent={postgres_parent}: the allowlisted control is handed over");
-            let var = env_of("RESTACT_LOADED_COMPONENTS_MAX_BYTES");
-            assert!(var.is_none(), "postgres_parent={postgres_parent}: the worker command hands the variable over: {var:?}");
-        }
-    }
-
-    /// ADR-0168 D7: the isolation parent runs data-plane hook trees and loads them through its bounded cache under
-    /// the writer's key, but never warms its cache with a deploy (it runs an upload only when a write fires it).
-    /// Runs on every store `backends()` offers, PostgreSQL included when `RESTACT_DATABASE_URL` is set.
-    #[test]
-    fn x2_the_parents_cache_holds_a_hook_only_after_a_write_fires_it_under_the_writers_key() {
-        use crate::tests::compile_deploy_tests::wat_unique;
-        use crate::wasm_exec::loaded_cache_tests::{charge_of, probe};
-        let who = |s: &str| Principal { subject: Some(s.to_string()), scopes: vec![], roles: vec![], groups: vec![], claims: Default::default(), sub_scope: None };
-        let hook_opts = || crate::wasm_exec::DeployOptions { deployed_by: Some("bob".to_string()), grant_data: true, ..crate::tests::wasi_wall_tests::wait_opts() };
-        for (leg, hooks_on) in [("hooks on", true), ("RESTACT_LIFECYCLE_HOOKS=off", false)] {
-            for b in crate::tests::grants_tests::backends() {
-                let what = format!("[{} / {leg}]", b.name);
-                let dir = tempfile::tempdir().unwrap();
-                let cfg = cc_tiny_cfg(dir.path());
-                let mut inner = WasmtimeExecutor::new_with_compile_cache(b.store.clone(), Some(cfg)).unwrap();
-                inner.set_hooks_enabled(hooks_on);
-                let pinned = probe::pinned_bytes(&inner);
-                let pe = ProcessExecutor::new(inner, None).unwrap();
-
-                let root = format!("x2{}", crate::tests::grants_tests::uniq("o").replace('-', ""));
-                let mut hooks = Vec::new();
-                for (i, kind) in ["onCreate", "onChange"].iter().enumerate() {
-                    let bytes = wat_unique(900 + i);
-                    pe.deploy(&format!("{root}:{kind}"), &bytes, hook_opts()).unwrap_or_else(|e| panic!("{what} deploy {kind}: {e:?}"));
-                    hooks.push(bytes);
-                }
-                assert_eq!(probe::retained_bytes(&pe.inner), 0, "{what}: deploys alone leave nothing retained in the parent");
-                assert_eq!(probe::pinned_bytes(&pe.inner), pinned, "{what}: and pin only what the runners pinned");
-
-                let before = pe.inner.compile_cache_stats();
-                for n in 0..2 {
-                    let attrs = std::collections::BTreeMap::from([("n".to_string(), serde_json::json!(n))]);
-                    pe.object_put(&format!("{root}/o1"), &who("carol"), attrs, None).unwrap_or_else(|e| panic!("{what} carol's put {n}: {e:?}"));
-                }
-                let after = pe.inner.compile_cache_stats();
-                if !hooks_on {
-                    assert_eq!(probe::retained_bytes(&pe.inner), 0, "{what}: with hooks off no write loads a hook");
-                    assert_eq!((after.hits, after.misses), (before.hits, before.misses), "{what}: nor opens one from disk");
-                    continue;
-                }
-                let fired: Vec<&Vec<u8>> = hooks.iter().filter(|h| probe::contains(&pe.inner, &crate::store::sha256_hex(h))).collect();
-                assert!(!fired.is_empty(), "{what}: no hook ran, so the write did not reach the load under test");
-                let mut charge = 0;
-                for h in &fired {
-                    assert_eq!(probe::key_of(&pe.inner, &crate::store::sha256_hex(h)).as_deref(), Some("principal:carol"), "{what}: the writer pays, not the registrant");
-                    charge += charge_of(&pe.inner, h);
-                }
-                assert_eq!(probe::retained_bytes(&pe.inner), charge, "{what}: the parent retains exactly the fired hooks' charge");
-                assert_eq!(after.misses, before.misses, "{what}: the load was an open, not a compile");
-                assert_eq!(after.hits - before.hits, fired.len() as u64, "{what}: one disk open per hook that fired");
-            }
-        }
-    }
-
-    /// restact#386: the base64 key the parent builds for each worker request is a secret, so it is held in
-    /// `Zeroizing` and wiped when the request drops. Pinned on the type: this stops compiling if the field goes
-    /// back to a plain `String`.
-    #[test]
-    fn the_worker_wire_key_is_held_in_a_zeroizing_string() {
-        fn takes_zeroizing(_: &Option<zeroize::Zeroizing<String>>) {}
-        let json = r#"{"root":"o:v","input_b64":"","principal":null,"required":null,
-            "scopes":[],"roles":[],"claims":{},
-            "artifact_key_b64":"a2V5LWJ5dGVz","artifact_answer_cap":1024}"#;
-        let req: WireRequest = serde_json::from_str(json).unwrap();
-        takes_zeroizing(&req.artifact_key_b64);
-        assert_eq!(req.artifact_key_b64.as_ref().map(|k| k.as_str()), Some("a2V5LWJ5dGVz"));
-    }
-
-    #[test]
-    fn the_spawned_worker_environment_carries_no_key_material() {
-        use base64::Engine as _;
-        let dir = tempfile::tempdir().unwrap();
-        let cfg = cc_tiny_cfg(dir.path());
-        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
-        let inner = WasmtimeExecutor::new_with_compile_cache(store, Some(cfg.clone())).unwrap();
-        let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
-        pe.set_confinement(None);
-        // The default key is the 32 bytes in <root>/key.
-        let key = std::fs::read(cfg.root().join("key")).unwrap();
-        assert_eq!(key.len(), 32);
-        let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
-        let needles: Vec<Vec<u8>> = vec![
-            key.clone(),
-            hex.into_bytes(),
-            base64::engine::general_purpose::STANDARD.encode(&key).into_bytes(),
-            base64::engine::general_purpose::STANDARD_NO_PAD.encode(&key).into_bytes(),
-            base64::engine::general_purpose::URL_SAFE.encode(&key).into_bytes(),
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&key).into_bytes(),
-        ];
-        let cmd = pe.worker_command();
-        let mut saw_worker_flag = false;
-        for (k, v) in cmd.get_envs() {
-            if k == "RESTACT_WORKER" {
-                saw_worker_flag = true;
-            }
-            let Some(v) = v else { continue };
-            let vb = v.as_encoded_bytes();
-            for n in &needles {
-                assert!(
-                    !vb.windows(n.len()).any(|w| w == n.as_slice()),
-                    "env {k:?} carries the cache key"
+            // Every KNOWN tag still round-trips through real JSON, not just the
+            // direct enum conversion — this is the actual wire mechanism `run_worker`
+            // and its parent-side reader depend on.
+            for (tag_str, expected) in [
+                ("ok", crate::telemetry::facade::InvokeOutcome::Ok),
+                ("verb-error", crate::telemetry::facade::InvokeOutcome::VerbError),
+                ("policy-denied", crate::telemetry::facade::InvokeOutcome::PolicyDenied),
+                ("fuel-exhausted", crate::telemetry::facade::InvokeOutcome::FuelExhausted),
+                ("timeout", crate::telemetry::facade::InvokeOutcome::Timeout),
+                ("memory", crate::telemetry::facade::InvokeOutcome::Memory),
+                ("worker-failed", crate::telemetry::facade::InvokeOutcome::WorkerFailed),
+                (
+                    "precondition-failed",
+                    crate::telemetry::facade::InvokeOutcome::PreconditionFailed,
+                ),
+            ] {
+                let json = format!(
+                    r#"{{"ok":false,"output_b64":null,"status":500,"code":null,"detail":null,
+                    "outcome":"{tag_str}"}}"#
+                );
+                let resp: WireResponse = serde_json::from_str(&json).unwrap();
+                assert_eq!(
+                    resp.outcome.and_then(WireOutcomeTag::to_invoke_outcome),
+                    Some(expected),
+                    "wire tag {tag_str:?} must round-trip to {expected:?}"
                 );
             }
-        }
-        assert!(saw_worker_flag, "the hook returned the real worker command (RESTACT_WORKER=1)");
-        // The worker never reads the key FILE either: no pointer to one in its environment.
-        let kf = cmd.get_envs().find(|(k, _)| *k == "RESTACT_COMPILE_CACHE_KEY_FILE");
-        assert!(kf.is_none_or(|(_, v)| v.is_none()), "RESTACT_COMPILE_CACHE_KEY_FILE must not be set for the worker");
+
+            // An absent `outcome` field (the success case) defaults to `None`,
+            // not an error and not `Unknown`.
+            let success_json = r#"{"ok":true,"output_b64":"aGk=","status":null,"code":null,
+                "detail":null}"#;
+            let resp: WireResponse = serde_json::from_str(success_json).unwrap();
+            assert_eq!(resp.outcome, None);
+    }
+        fn the_wire_request_has_no_compile_cache_member() {
+            // A worker holds no compile-cache key, root or compile hand-off (the parent answers its component
+            // queries), so none of those members may exist on the wire, whatever a payload carries.
+            let json = r#"{"root":"o:v","input_b64":"","principal":null,"required":null,
+                "scopes":[],"roles":[],"claims":{},
+                "compile_cache_root":"/some/cache/root","compile_cache_key_b64":"a2V5LWJ5dGVz",
+                "compile_cache_max_bytes":123456,"compile_cache_pins":["ab"],"compile_cache_read_only":true,
+                "compile":{"exe":"/usr/bin/restactd","memory_mb":256,"cpu_seconds":60,"artifact_cap":1048576,"slots":2}}"#;
+            let req: WireRequest = serde_json::from_str(json).unwrap();
+            let again = serde_json::to_value(&req).unwrap();
+            for member in [
+                "compile_cache_root",
+                "compile_cache_key_b64",
+                "compile_cache_max_bytes",
+                "compile_cache_pins",
+                "compile_cache_read_only",
+                "compile",
+            ] {
+                assert!(again.get(member).is_none(), "the worker request must not carry `{member}`: {again}");
+            }
+    }
+        /// ADR-0180 D5: a booted isolating host whose executor cannot serve artifacts refuses, and one that can does not.
+        fn a_booted_host_without_an_artifact_server_refuses() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+            let bare = WasmtimeExecutor::new(store).unwrap();
+            let err = ProcessExecutor::for_boot(bare, Some(dir.path().to_str().unwrap().to_string())).err().expect("a bare executor has no artifact server");
+            assert!(err.to_string().contains("compile cache and compile child"), "{err}");
+            let Some(host) = host_binary() else {
+                eprintln!("  (skip) restactd binary not built");
+                return;
+            };
+            let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+            let mut inner = WasmtimeExecutor::new_with_compile_cache(store, Some(cc_tiny_cfg(dir.path()))).unwrap();
+            inner.set_compile_mode(crate::compile_child::CompileMode::Child(crate::compile_child::ChildConfig::new(host).memory_mb(512).cpu_seconds(60)));
+            inner.set_compile_scheduler(crate::compile_cache::sched::Scheduler::new(1, 60));
+            ProcessExecutor::for_boot(inner, Some(dir.path().to_str().unwrap().to_string())).expect("control: a compile cache and child serve artifacts");
+    }
+        /// ADR-0168 D7: the worker's loaded-component bound rides the request, and a payload without the field
+        /// means the default, never 0 (a 0 would make a worker keep nothing).
+        fn the_worker_request_carries_the_loaded_component_bound() {
+            let json = r#"{"root":"o:v","input_b64":"","principal":null,"required":null,"scopes":[],"roles":[],"claims":{},
+                "loaded_components_max_bytes":123456789}"#;
+            let v = serde_json::to_value(serde_json::from_str::<WireRequest>(json).unwrap()).unwrap();
+            assert_eq!(v[LOADED_BOUND_WIRE], 123456789, "the bound survives a decode and re-encode: {v}");
+            let back = serde_json::to_value(serde_json::from_value::<WireRequest>(v).unwrap()).unwrap();
+            assert_eq!(back[LOADED_BOUND_WIRE], 123456789, "and a second trip");
+
+            let bare = r#"{"root":"o:v","input_b64":"","principal":null,"required":null,"scopes":[],"roles":[],"claims":{}}"#;
+            let v = serde_json::to_value(serde_json::from_str::<WireRequest>(bare).unwrap()).unwrap();
+            assert_eq!(v[LOADED_BOUND_WIRE], LOADED_BOUND_DEFAULT, "no field means 512 MiB, not 0: {v}");
+    }
+        crate::tests::test_support::run_cases!(
+            wire_outcome_tag_unknown_string_decodes_to_the_fallback,
+            the_wire_request_has_no_compile_cache_member,
+            a_booted_host_without_an_artifact_server_refuses,
+            the_worker_request_carries_the_loaded_component_bound,
+        );
     }
 
-    /// restact#478: the worker is re-exec'd with NO argv (the CLI parse must stay a no-op for
-    /// it; any argument would be a usage error exit 2 in the worker). Pins that contract.
     #[test]
-    fn the_worker_is_spawned_with_no_arguments() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
-        let inner = WasmtimeExecutor::new_with_compile_cache(store, None).unwrap();
-        let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
-        pe.set_confinement(None);
-        assert_eq!(pe.worker_command().get_args().count(), 0, "worker takes no argv (restact#478)");
+    fn the_parent_fills_cases() {
+        /// The parent fills the wire field from its own resolved bound, not the default.
+        fn the_parent_fills_the_wire_bound_from_its_resolved_bound() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+            let inner = WasmtimeExecutor::new_with_loaded_bound(store, None, 123_456_789).unwrap();
+            let pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+            let req = pe.wire_request("o:v", None, &Principal::anonymous(), b"", None, "");
+            let v = serde_json::to_value(&req).unwrap();
+            assert_eq!(v[LOADED_BOUND_WIRE], 123_456_789, "the request a worker is handed carries the parent's bound: {v}");
+    }
+        /// The worker reads its bound from the request only: a parent that holds the variable does not hand it over.
+        fn the_spawned_worker_environment_does_not_contain_the_loaded_component_variable() {
+            // Both parents (`data_dir: None` is the PostgreSQL one), each with an allowlisted control that must pass.
+            for postgres_parent in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+                let inner = WasmtimeExecutor::new(store).unwrap();
+                let pe = ProcessExecutor::new(inner, (!postgres_parent).then(|| dir.path().to_str().unwrap().to_string())).unwrap();
+                let held = [("RESTACT_LOADED_COMPONENTS_MAX_BYTES", "1"), ("RESTACT_LOG", "debug")]
+                    .map(|(k, v)| (std::ffi::OsString::from(k), std::ffi::OsString::from(v)));
+                let cmd = pe.worker_command_from(held.into_iter());
+                let env_of = |name: &str| cmd.get_envs().find(|(k, _)| *k == name).and_then(|(_, v)| v.map(std::ffi::OsStr::to_os_string));
+                assert_eq!(env_of("RESTACT_LOG").as_deref(), Some(std::ffi::OsStr::new("debug")), "postgres_parent={postgres_parent}: the allowlisted control is handed over");
+                let var = env_of("RESTACT_LOADED_COMPONENTS_MAX_BYTES");
+                assert!(var.is_none(), "postgres_parent={postgres_parent}: the worker command hands the variable over: {var:?}");
+            }
+    }
+        /// ADR-0168 D7: the isolation parent runs data-plane hook trees and loads them through its bounded cache under
+        /// the writer's key, but never warms its cache with a deploy (it runs an upload only when a write fires it).
+        /// Runs on every store `backends()` offers, PostgreSQL included when `RESTACT_DATABASE_URL` is set.
+        fn x2_the_parents_cache_holds_a_hook_only_after_a_write_fires_it_under_the_writers_key() {
+            use crate::tests::compile_deploy_tests::wat_unique;
+            use crate::wasm_exec::loaded_cache_tests::{charge_of, probe};
+            let who = |s: &str| Principal { subject: Some(s.to_string()), scopes: vec![], roles: vec![], groups: vec![], claims: Default::default(), sub_scope: None };
+            let hook_opts = || crate::wasm_exec::DeployOptions { deployed_by: Some("bob".to_string()), grant_data: true, ..crate::tests::wasi_wall_tests::wait_opts() };
+            for (leg, hooks_on) in [("hooks on", true), ("RESTACT_LIFECYCLE_HOOKS=off", false)] {
+                for b in crate::tests::grants_tests::backends() {
+                    let what = format!("[{} / {leg}]", b.name);
+                    let dir = tempfile::tempdir().unwrap();
+                    let cfg = cc_tiny_cfg(dir.path());
+                    let mut inner = WasmtimeExecutor::new_with_compile_cache(b.store.clone(), Some(cfg)).unwrap();
+                    inner.set_hooks_enabled(hooks_on);
+                    let pinned = probe::pinned_bytes(&inner);
+                    let pe = ProcessExecutor::new(inner, None).unwrap();
+
+                    let root = format!("x2{}", crate::tests::grants_tests::uniq("o").replace('-', ""));
+                    let mut hooks = Vec::new();
+                    for (i, kind) in ["onCreate", "onChange"].iter().enumerate() {
+                        let bytes = wat_unique(900 + i);
+                        pe.deploy(&format!("{root}:{kind}"), &bytes, hook_opts()).unwrap_or_else(|e| panic!("{what} deploy {kind}: {e:?}"));
+                        hooks.push(bytes);
+                    }
+                    assert_eq!(probe::retained_bytes(&pe.inner), 0, "{what}: deploys alone leave nothing retained in the parent");
+                    assert_eq!(probe::pinned_bytes(&pe.inner), pinned, "{what}: and pin only what the runners pinned");
+
+                    let before = pe.inner.compile_cache_stats();
+                    for n in 0..2 {
+                        let attrs = std::collections::BTreeMap::from([("n".to_string(), serde_json::json!(n))]);
+                        pe.object_put(&format!("{root}/o1"), &who("carol"), attrs, None).unwrap_or_else(|e| panic!("{what} carol's put {n}: {e:?}"));
+                    }
+                    let after = pe.inner.compile_cache_stats();
+                    if !hooks_on {
+                        assert_eq!(probe::retained_bytes(&pe.inner), 0, "{what}: with hooks off no write loads a hook");
+                        assert_eq!((after.hits, after.misses), (before.hits, before.misses), "{what}: nor opens one from disk");
+                        continue;
+                    }
+                    let fired: Vec<&Vec<u8>> = hooks.iter().filter(|h| probe::contains(&pe.inner, &crate::store::sha256_hex(h))).collect();
+                    assert!(!fired.is_empty(), "{what}: no hook ran, so the write did not reach the load under test");
+                    let mut charge = 0;
+                    for h in &fired {
+                        assert_eq!(probe::key_of(&pe.inner, &crate::store::sha256_hex(h)).as_deref(), Some("principal:carol"), "{what}: the writer pays, not the registrant");
+                        charge += charge_of(&pe.inner, h);
+                    }
+                    assert_eq!(probe::retained_bytes(&pe.inner), charge, "{what}: the parent retains exactly the fired hooks' charge");
+                    assert_eq!(after.misses, before.misses, "{what}: the load was an open, not a compile");
+                    assert_eq!(after.hits - before.hits, fired.len() as u64, "{what}: one disk open per hook that fired");
+                }
+            }
+    }
+        /// restact#386: the base64 key the parent builds for each worker request is a secret, so it is held in
+        /// `Zeroizing` and wiped when the request drops. Pinned on the type: this stops compiling if the field goes
+        /// back to a plain `String`.
+        fn the_worker_wire_key_is_held_in_a_zeroizing_string() {
+            fn takes_zeroizing(_: &Option<zeroize::Zeroizing<String>>) {}
+            let json = r#"{"root":"o:v","input_b64":"","principal":null,"required":null,
+                "scopes":[],"roles":[],"claims":{},
+                "artifact_key_b64":"a2V5LWJ5dGVz","artifact_answer_cap":1024}"#;
+            let req: WireRequest = serde_json::from_str(json).unwrap();
+            takes_zeroizing(&req.artifact_key_b64);
+            assert_eq!(req.artifact_key_b64.as_ref().map(|k| k.as_str()), Some("a2V5LWJ5dGVz"));
+    }
+        crate::tests::test_support::run_cases!(
+            the_parent_fills_the_wire_bound_from_its_resolved_bound,
+            the_spawned_worker_environment_does_not_contain_the_loaded_component_variable,
+            x2_the_parents_cache_holds_a_hook_only_after_a_write_fires_it_under_the_writers_key,
+            the_worker_wire_key_is_held_in_a_zeroizing_string,
+        );
     }
 
     // ---- the worker's store is the PARENT's decision -----------------------------------
@@ -2897,133 +2849,191 @@ mod tests {
     }
 
     #[test]
-    fn a_postgres_parents_worker_is_handed_no_data_dir() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
-        let inner = WasmtimeExecutor::new(store).unwrap();
-        // `data_dir: None` is how the parent says "I run the PostgreSQL backend"; its worker takes the URL
-        // from the allowlist (`the_allowlist_selects_by_name_and_by_backend`) and so must not be told a directory.
-        let mut pe = ProcessExecutor::new(inner, None).unwrap();
-        pe.set_confinement(None);
-        let cmd = pe.worker_command();
-        assert!(
-            !cmd.get_envs().any(|(k, _)| k == "RESTACT_DATA_DIR"),
-            "a PostgreSQL parent's worker reaches the verbs through the shared database, not a directory"
+    fn the_spawned_worker_environment_cases() {
+        fn the_spawned_worker_environment_carries_no_key_material() {
+            use base64::Engine as _;
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = cc_tiny_cfg(dir.path());
+            let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+            let inner = WasmtimeExecutor::new_with_compile_cache(store, Some(cfg.clone())).unwrap();
+            let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+            pe.set_confinement(None);
+            // The default key is the 32 bytes in <root>/key.
+            let key = std::fs::read(cfg.root().join("key")).unwrap();
+            assert_eq!(key.len(), 32);
+            let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+            let needles: Vec<Vec<u8>> = vec![
+                key.clone(),
+                hex.into_bytes(),
+                base64::engine::general_purpose::STANDARD.encode(&key).into_bytes(),
+                base64::engine::general_purpose::STANDARD_NO_PAD.encode(&key).into_bytes(),
+                base64::engine::general_purpose::URL_SAFE.encode(&key).into_bytes(),
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&key).into_bytes(),
+            ];
+            let cmd = pe.worker_command();
+            let mut saw_worker_flag = false;
+            for (k, v) in cmd.get_envs() {
+                if k == "RESTACT_WORKER" {
+                    saw_worker_flag = true;
+                }
+                let Some(v) = v else { continue };
+                let vb = v.as_encoded_bytes();
+                for n in &needles {
+                    assert!(
+                        !vb.windows(n.len()).any(|w| w == n.as_slice()),
+                        "env {k:?} carries the cache key"
+                    );
+                }
+            }
+            assert!(saw_worker_flag, "the hook returned the real worker command (RESTACT_WORKER=1)");
+            // The worker never reads the key FILE either: no pointer to one in its environment.
+            let kf = cmd.get_envs().find(|(k, _)| *k == "RESTACT_COMPILE_CACHE_KEY_FILE");
+            assert!(kf.is_none_or(|(_, v)| v.is_none()), "RESTACT_COMPILE_CACHE_KEY_FILE must not be set for the worker");
+    }
+        /// restact#478: the worker is re-exec'd with NO argv (the CLI parse must stay a no-op for
+        /// it; any argument would be a usage error exit 2 in the worker). Pins that contract.
+        fn the_worker_is_spawned_with_no_arguments() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+            let inner = WasmtimeExecutor::new_with_compile_cache(store, None).unwrap();
+            let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+            pe.set_confinement(None);
+            assert_eq!(pe.worker_command().get_args().count(), 0, "worker takes no argv (restact#478)");
+    }
+        fn a_postgres_parents_worker_is_handed_no_data_dir() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+            let inner = WasmtimeExecutor::new(store).unwrap();
+            // `data_dir: None` is how the parent says "I run the PostgreSQL backend"; its worker takes the URL
+            // from the allowlist (`the_allowlist_selects_by_name_and_by_backend`) and so must not be told a directory.
+            let mut pe = ProcessExecutor::new(inner, None).unwrap();
+            pe.set_confinement(None);
+            let cmd = pe.worker_command();
+            assert!(
+                !cmd.get_envs().any(|(k, _)| k == "RESTACT_DATA_DIR"),
+                "a PostgreSQL parent's worker reaches the verbs through the shared database, not a directory"
+            );
+    }
+        fn a_workers_invoke_leaves_a_good_entry_alone_and_the_parent_replaces_a_tampered_one() {
+            let Some(demo) = demo_bytes() else {
+                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
+                return;
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = cc_tiny_cfg(dir.path());
+            let Some(pe) = cc_process_executor(dir.path(), &cfg) else {
+                require_llm_test_artifacts_or_skip("restactd binary not built");
+                return;
+            };
+            let anon = Principal::anonymous();
+            // Parent warms the cache at deploy time.
+            pe.deploy("ccw:echo", &demo, opts()).expect("deploy");
+            let path = cc_entry(cfg.root(), &demo);
+            let warm = std::fs::read(&path).expect("the parent wrote the entry");
+            let warm_mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(30));
+
+            // A worker invocation is correct and leaves the verified entry untouched (the parent's hit).
+            let out = pe.invoke("ccw:echo", Some(VerbKind::Action), &anon, b"echo hi".to_vec()).expect("worker invoke");
+            assert!(String::from_utf8_lossy(&out).contains("hi"));
+            assert_eq!(std::fs::read(&path).unwrap(), warm, "a good entry was not rewritten");
+            assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), warm_mtime);
+
+            // Tamper. The invocation must still answer correctly (D5) and the parent rewrites the entry.
+            let mut bad = warm.clone();
+            let i = bad.len() - 1;
+            bad[i] ^= 0xFF;
+            std::fs::write(&path, &bad).unwrap();
+            let out = pe.invoke("ccw:echo", Some(VerbKind::Action), &anon, b"echo hi".to_vec()).expect("worker invoke after tamper");
+            assert!(String::from_utf8_lossy(&out).contains("hi"), "still correct after tamper");
+            let healed = std::fs::read(&path).unwrap();
+            assert_ne!(healed, bad, "the parent overwrote the tampered entry");
+
+            // The rewritten entry verifies for a fresh process-side load.
+            let probe_dir = tempfile::tempdir().unwrap();
+            let probe = WasmtimeExecutor::new_with_compile_cache(
+                Arc::new(FsStore::open(probe_dir.path()).unwrap()),
+                Some(cfg.clone()),
+            )
+            .unwrap();
+            probe.compile(&demo).unwrap();
+            let s = probe.compile_cache_stats();
+            assert_eq!((s.hits, s.rejected), (1, 0), "the rewrite is sealed under the cache key");
+    }
+        crate::tests::test_support::run_cases!(
+            the_spawned_worker_environment_carries_no_key_material,
+            the_worker_is_spawned_with_no_arguments,
+            a_postgres_parents_worker_is_handed_no_data_dir,
+            a_workers_invoke_leaves_a_good_entry_alone_and_the_parent_replaces_a_tampered_one,
         );
     }
 
     #[test]
-    fn a_workers_invoke_leaves_a_good_entry_alone_and_the_parent_replaces_a_tampered_one() {
-        let Some(demo) = demo_bytes() else {
-            crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
-            return;
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let cfg = cc_tiny_cfg(dir.path());
-        let Some(pe) = cc_process_executor(dir.path(), &cfg) else {
-            require_llm_test_artifacts_or_skip("restactd binary not built");
-            return;
-        };
-        let anon = Principal::anonymous();
-        // Parent warms the cache at deploy time.
-        pe.deploy("ccw:echo", &demo, opts()).expect("deploy");
-        let path = cc_entry(cfg.root(), &demo);
-        let warm = std::fs::read(&path).expect("the parent wrote the entry");
-        let warm_mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(30));
-
-        // A worker invocation is correct and leaves the verified entry untouched (the parent's hit).
-        let out = pe.invoke("ccw:echo", Some(VerbKind::Action), &anon, b"echo hi".to_vec()).expect("worker invoke");
-        assert!(String::from_utf8_lossy(&out).contains("hi"));
-        assert_eq!(std::fs::read(&path).unwrap(), warm, "a good entry was not rewritten");
-        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), warm_mtime);
-
-        // Tamper. The invocation must still answer correctly (D5) and the parent rewrites the entry.
-        let mut bad = warm.clone();
-        let i = bad.len() - 1;
-        bad[i] ^= 0xFF;
-        std::fs::write(&path, &bad).unwrap();
-        let out = pe.invoke("ccw:echo", Some(VerbKind::Action), &anon, b"echo hi".to_vec()).expect("worker invoke after tamper");
-        assert!(String::from_utf8_lossy(&out).contains("hi"), "still correct after tamper");
-        let healed = std::fs::read(&path).unwrap();
-        assert_ne!(healed, bad, "the parent overwrote the tampered entry");
-
-        // The rewritten entry verifies for a fresh process-side load.
-        let probe_dir = tempfile::tempdir().unwrap();
-        let probe = WasmtimeExecutor::new_with_compile_cache(
-            Arc::new(FsStore::open(probe_dir.path()).unwrap()),
-            Some(cfg.clone()),
-        )
-        .unwrap();
-        probe.compile(&demo).unwrap();
-        let s = probe.compile_cache_stats();
-        assert_eq!((s.hits, s.rejected), (1, 0), "the rewrite is sealed under the cache key");
+    fn an_entry_planted_cases() {
+        fn an_entry_planted_without_the_key_is_replaced_by_the_parent_for_a_worker() {
+            // A filesystem attacker plants a valid-looking entry for the right component, sealed under
+            // a key of their own. The parent must not load it, so the worker gets a fresh one.
+            let Some(demo) = demo_bytes() else {
+                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
+                return;
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = cc_tiny_cfg(dir.path());
+            let Some(pe) = cc_process_executor(dir.path(), &cfg) else {
+                require_llm_test_artifacts_or_skip("restactd binary not built");
+                return;
+            };
+            pe.deploy("ccw:echo", &demo, opts()).expect("deploy");
+            let path = cc_entry(cfg.root(), &demo);
+            let engine_probe = WasmtimeExecutor::new_with_compile_cache(
+                Arc::new(FsStore::open(tempfile::tempdir().unwrap().path()).unwrap()),
+                None,
+            )
+            .unwrap();
+            let comp = engine_probe.compile(&demo).unwrap();
+            let fpr = restact_cwasm::Fingerprint::of(comp.engine());
+            let attacker: Vec<u8> = (0..32u8).map(|i| i.wrapping_mul(17).wrapping_add(5)).collect();
+            let attacker = restact_cwasm::CacheKey::from_bytes(&attacker).unwrap();
+            let digest: [u8; 32] = {
+                use sha2::{Digest, Sha256};
+                Sha256::digest(&demo).into()
+            };
+            let planted = restact_cwasm::seal(&attacker, &fpr, &digest, &comp, |a| crate::wasm_exec::component_charge::census_of(a).map(|c| c.encode())).unwrap();
+            std::fs::write(&path, &planted).unwrap();
+            let out = pe
+                .invoke("ccw:echo", Some(VerbKind::Action), &Principal::anonymous(), b"echo hi".to_vec())
+                .expect("worker invoke");
+            assert!(String::from_utf8_lossy(&out).contains("hi"));
+            assert_ne!(std::fs::read(&path).unwrap(), planted, "the planted entry was rejected and replaced");
     }
-
-    #[test]
-    fn an_entry_planted_without_the_key_is_replaced_by_the_parent_for_a_worker() {
-        // A filesystem attacker plants a valid-looking entry for the right component, sealed under
-        // a key of their own. The parent must not load it, so the worker gets a fresh one.
-        let Some(demo) = demo_bytes() else {
-            crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
-            return;
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let cfg = cc_tiny_cfg(dir.path());
-        let Some(pe) = cc_process_executor(dir.path(), &cfg) else {
-            require_llm_test_artifacts_or_skip("restactd binary not built");
-            return;
-        };
-        pe.deploy("ccw:echo", &demo, opts()).expect("deploy");
-        let path = cc_entry(cfg.root(), &demo);
-        let engine_probe = WasmtimeExecutor::new_with_compile_cache(
-            Arc::new(FsStore::open(tempfile::tempdir().unwrap().path()).unwrap()),
-            None,
-        )
-        .unwrap();
-        let comp = engine_probe.compile(&demo).unwrap();
-        let fpr = restact_cwasm::Fingerprint::of(comp.engine());
-        let attacker: Vec<u8> = (0..32u8).map(|i| i.wrapping_mul(17).wrapping_add(5)).collect();
-        let attacker = restact_cwasm::CacheKey::from_bytes(&attacker).unwrap();
-        let digest: [u8; 32] = {
-            use sha2::{Digest, Sha256};
-            Sha256::digest(&demo).into()
-        };
-        let planted = restact_cwasm::seal(&attacker, &fpr, &digest, &comp, |a| crate::wasm_exec::component_charge::census_of(a).map(|c| c.encode())).unwrap();
-        std::fs::write(&path, &planted).unwrap();
-        let out = pe
-            .invoke("ccw:echo", Some(VerbKind::Action), &Principal::anonymous(), b"echo hi".to_vec())
-            .expect("worker invoke");
-        assert!(String::from_utf8_lossy(&out).contains("hi"));
-        assert_ne!(std::fs::read(&path).unwrap(), planted, "the planted entry was rejected and replaced");
+        fn identity_key_travels_only_while_pairwise() {
+            let key = Some(zeroize::Zeroizing::new([7u8; 32]));
+            let mk = |disclose_real| crate::identity::IdentityConfig { key: key.clone(), disclose_real, claims: Vec::new() };
+            assert!(identity_key_wire(&mk(true)).is_none(), "a disclosing host holding a key must not send it");
+            assert_eq!(identity_key_wire(&mk(false)).as_deref().map(|k| unb64(k)), Some(vec![7u8; 32]));
     }
-
-    #[test]
-    fn identity_key_travels_only_while_pairwise() {
-        let key = Some(zeroize::Zeroizing::new([7u8; 32]));
-        let mk = |disclose_real| crate::identity::IdentityConfig { key: key.clone(), disclose_real, claims: Vec::new() };
-        assert!(identity_key_wire(&mk(true)).is_none(), "a disclosing host holding a key must not send it");
-        assert_eq!(identity_key_wire(&mk(false)).as_deref().map(|k| unb64(k)), Some(vec![7u8; 32]));
+        fn b64_round_trips_and_unb64_tolerates_garbage() {
+            assert_eq!(unb64(&b64(b"hello\x00\xff")), b"hello\x00\xff");
+            assert_eq!(unb64(""), Vec::<u8>::new());
+            // Invalid base64 decodes to empty rather than erroring (worker IPC).
+            assert_eq!(unb64("!!!not base64!!!"), Vec::<u8>::new());
     }
-
-    #[test]
-    fn b64_round_trips_and_unb64_tolerates_garbage() {
-        assert_eq!(unb64(&b64(b"hello\x00\xff")), b"hello\x00\xff");
-        assert_eq!(unb64(""), Vec::<u8>::new());
-        // Invalid base64 decodes to empty rather than erroring (worker IPC).
-        assert_eq!(unb64("!!!not base64!!!"), Vec::<u8>::new());
-    }
-
-    #[test]
-    fn host_err_is_a_500_remote() {
-        match host_err("boom".to_string()) {
-            InvokeError::Remote { status, code, detail, .. } => {
-                assert_eq!(status, 500);
-                assert_eq!(code, "internal");
-                assert_eq!(detail, "boom");
+        fn host_err_is_a_500_remote() {
+            match host_err("boom".to_string()) {
+                InvokeError::Remote { status, code, detail, .. } => {
+                    assert_eq!(status, 500);
+                    assert_eq!(code, "internal");
+                    assert_eq!(detail, "boom");
+                }
+                other => unreachable!("expected Remote, got {other:?}"),
             }
-            other => unreachable!("expected Remote, got {other:?}"),
-        }
+    }
+        crate::tests::test_support::run_cases!(
+            an_entry_planted_without_the_key_is_replaced_by_the_parent_for_a_worker,
+            identity_key_travels_only_while_pairwise,
+            b64_round_trips_and_unb64_tolerates_garbage,
+            host_err_is_a_500_remote,
+        );
     }
 
     /// Build a process executor over a durable temp store. Returns `None` (skip)
@@ -3036,88 +3046,6 @@ mod tests {
             .unwrap();
         pe.set_confinement(None);
         Some((pe, dir))
-    }
-
-    #[test]
-    fn management_and_data_planes_delegate_to_inner() {
-        let demo = match demo_bytes() {
-            Some(b) => b,
-            None => {
-                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
-                return;
-            }
-        };
-        let (pe, _dir) = process_executor().unwrap();
-
-        // Deploy delegates and indexes the verb.
-        let info = pe.deploy("pe:op", &demo, opts()).expect("deploy");
-        assert!(!info.sha256.is_empty());
-
-        // Read-side delegations.
-        assert_eq!(pe.resolve_kind("pe:op"), Some(VerbKind::Action));
-        assert!(pe.verb_policy("pe:op").is_some());
-        assert!(pe.verb_code("pe:op").is_some());
-        assert!(pe.verb_source("pe:op").is_none()); // wasm verb has no source repr
-        assert!(pe.verb_info("pe:op").is_some());
-        assert!(pe.verb_props("pe:op").is_some());
-        assert!(pe.descriptors().iter().any(|d| d.route == "pe:op"));
-        assert!(pe.script_languages().is_empty());
-
-        // Property + policy mutation delegations.
-        assert!(matches!(pe.set_properties("pe:op", vec![], None, None), Some(Ok(()))));
-        assert!(matches!(
-            pe.set_policy("pe:op", Policy::default_for("anonymous"), None, None),
-            Some(Ok(()))
-        ));
-        // replace_code on the existing verb succeeds; replace on a missing verb is None.
-        assert!(matches!(pe.replace_code("pe:op", &demo, None, None, None), Some(Ok(_))));
-        assert!(pe.replace_code("nope:nope", &demo, None, None, None).is_none());
-        assert!(pe.replace_source("nope:nope", b"x", "text/javascript", None, None, None).is_none());
-
-        // ADR-0089: verb_history/rollback delegate too. The prior `replace_code`
-        // re-persisted the SAME `demo` bytes (no hash change), so push a REAL
-        // code change first to get a ring entry to roll back to.
-        let wc = wc_bytes();
-        if let Some(wc) = wc {
-            let demo_sha = crate::store::sha256_hex(&demo);
-            assert!(matches!(pe.replace_code("pe:op", &wc, Some("alice".to_string()), None, None), Some(Ok(_))));
-            let hist = pe.verb_history("pe:op").expect("history delegates");
-            assert_eq!(hist.history.len(), 1);
-            assert_eq!(hist.history[0].sha256, demo_sha);
-            assert!(matches!(
-                pe.rollback("pe:op", &demo_sha, None, None, Some("alice".to_string()), None, None),
-                Some(Ok(_))
-            ));
-            assert!(pe.verb_history("nope:nope").is_none());
-            assert!(pe.rollback("nope:nope", &demo_sha, None, None, None, None, None).is_none());
-        } else {
-            crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "word_count.wasm");
-        }
-
-        // Data plane delegations.
-        let mut attrs = BTreeMap::new();
-        attrs.insert("greeting".to_string(), serde_json::Value::from("hi".to_string()));
-        let anon = Principal::anonymous();
-        pe.object_put("peobj/1", &anon, attrs, None).expect("object_put");
-        let got = pe.object_get("peobj/1", &anon).expect("object_get");
-        assert_eq!(got.get("greeting").and_then(|v| v.as_str()), Some("hi"));
-
-        // Quota delegations (no caps configured → never exceeded).
-        assert!(pe.quota_exceeded("anonymous").is_none());
-        pe.quota_debit("anonymous", 10);
-
-        // register_script_runtime delegates (a non-component is rejected).
-        assert!(pe.register_script_runtime("text/javascript", b"not wasm").is_err());
-
-        // deploy_source with no registered runtime → UnsupportedLanguage.
-        assert!(matches!(
-            pe.deploy_source("pe:js", b"x", opts()),
-            Err(DeployError::UnsupportedLanguage(_))
-        ));
-
-        // remove succeeds once, then reports not-found (I-1: Option<Result<...>>).
-        assert!(matches!(pe.remove("pe:op"), Some(Ok(()))));
-        assert!(pe.remove("pe:op").is_none());
     }
 
     /// Locate the standalone `restactd` binary to act as the worker,
@@ -3275,242 +3203,191 @@ mod tests {
         Some((pe, dir))
     }
 
-    /// The worker refuses a verb whose required feature the parent does not advertise, exactly as
-    /// the parent would: the set rides the wire request.
     #[test]
-    fn worker_refuses_a_verb_requiring_an_unadvertised_feature() {
-        let Some((pe, _dir)) = process_executor_with_host() else {
-            crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "restactd binary");
-            return;
-        };
-        let mut o = crate::tests::link_at_deploy_tests::opts(VerbKind::Action, false, false);
-        o.requires = vec!["event-subscriptions".to_string()];
-        pe.deploy("pe:req", &crate::tests::link_at_deploy_tests::verb_component(""), o).expect("deploy");
-        let who = Principal { subject: Some("alice".to_string()), ..Default::default() };
+    fn management_and_data_planes_cases() {
+        fn management_and_data_planes_delegate_to_inner() {
+            let demo = match demo_bytes() {
+                Some(b) => b,
+                None => {
+                    crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
+                    return;
+                }
+            };
+            let (pe, _dir) = process_executor().unwrap();
 
-        pe.set_advertised_features(Arc::new(std::collections::BTreeSet::new()));
-        let err = pe.invoke("pe:req", Some(VerbKind::Action), &who, Vec::new()).expect_err("refused");
-        assert!(format!("{err:?}").contains("unsupported-feature"), "{err:?}");
+            // Deploy delegates and indexes the verb.
+            let info = pe.deploy("pe:op", &demo, opts()).expect("deploy");
+            assert!(!info.sha256.is_empty());
 
-        // Control: advertised, the worker does not refuse it for the feature.
-        pe.set_advertised_features(Arc::new(std::collections::BTreeSet::from(["event-subscriptions".to_string()])));
-        let r = pe.invoke("pe:req", Some(VerbKind::Action), &who, Vec::new());
-        assert!(!format!("{r:?}").contains("unsupported-feature"), "{r:?}");
-    }
+            // Read-side delegations.
+            assert_eq!(pe.resolve_kind("pe:op"), Some(VerbKind::Action));
+            assert!(pe.verb_policy("pe:op").is_some());
+            assert!(pe.verb_code("pe:op").is_some());
+            assert!(pe.verb_source("pe:op").is_none()); // wasm verb has no source repr
+            assert!(pe.verb_info("pe:op").is_some());
+            assert!(pe.verb_props("pe:op").is_some());
+            assert!(pe.descriptors().iter().any(|d| d.route == "pe:op"));
+            assert!(pe.script_languages().is_empty());
 
-    /// An executor nobody told about confinement hands its workers no decision, and a worker refuses that rather
-    /// than run unconfined.
-    #[test]
-    fn a_worker_of_an_executor_without_a_confinement_decision_refuses() {
-        let Some(demo) = demo_bytes() else {
-            crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
-            return;
-        };
-        let Some(host) = host_binary() else {
-            require_llm_test_artifacts_or_skip("restactd binary not built");
-            return;
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
-        let inner = WasmtimeExecutor::new(store).unwrap();
-        let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
-        pe.with_test_compile_child();
-        pe.set_exe(host);
-        pe.deploy("pw:undecided", &demo, opts()).expect("deploy");
-        let anon = Principal::anonymous();
-        let refused = pe.invoke("pw:undecided", Some(VerbKind::Action), &anon, b"echo hi".to_vec());
-        assert!(refused.is_err(), "a worker with no confinement decision must not run the verb: {refused:?}");
-        // Control: the same executor, told to skip, runs it.
-        pe.set_confinement(None);
-        let out = pe.invoke("pw:undecided", Some(VerbKind::Action), &anon, b"echo hi".to_vec()).expect("worker invoke");
-        assert!(String::from_utf8_lossy(&out).contains("hi"));
-    }
+            // Property + policy mutation delegations.
+            assert!(matches!(pe.set_properties("pe:op", vec![], None, None), Some(Ok(()))));
+            assert!(matches!(
+                pe.set_policy("pe:op", Policy::default_for("anonymous"), None, None),
+                Some(Ok(()))
+            ));
+            // replace_code on the existing verb succeeds; replace on a missing verb is None.
+            assert!(matches!(pe.replace_code("pe:op", &demo, None, None, None), Some(Ok(_))));
+            assert!(pe.replace_code("nope:nope", &demo, None, None, None).is_none());
+            assert!(pe.replace_source("nope:nope", b"x", "text/javascript", None, None, None).is_none());
 
-    #[test]
-    fn worker_invocation_round_trips_through_real_host_binary() {
-        // Exercise the actual process-isolation path: deploy in-parent (shared
-        // durable store), then `invoke` spawns the real host in `RESTACT_WORKER`
-        // mode to run the verb tree and report back. Skips unless both the demo
-        // component and the built host binary are present.
-        let demo = match demo_bytes() {
-            Some(b) => b,
-            None => {
-                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
-                return;
+            // ADR-0089: verb_history/rollback delegate too. The prior `replace_code`
+            // re-persisted the SAME `demo` bytes (no hash change), so push a REAL
+            // code change first to get a ring entry to roll back to.
+            let wc = wc_bytes();
+            if let Some(wc) = wc {
+                let demo_sha = crate::store::sha256_hex(&demo);
+                assert!(matches!(pe.replace_code("pe:op", &wc, Some("alice".to_string()), None, None), Some(Ok(_))));
+                let hist = pe.verb_history("pe:op").expect("history delegates");
+                assert_eq!(hist.history.len(), 1);
+                assert_eq!(hist.history[0].sha256, demo_sha);
+                assert!(matches!(
+                    pe.rollback("pe:op", &demo_sha, None, None, Some("alice".to_string()), None, None),
+                    Some(Ok(_))
+                ));
+                assert!(pe.verb_history("nope:nope").is_none());
+                assert!(pe.rollback("nope:nope", &demo_sha, None, None, None, None, None).is_none());
+            } else {
+                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "word_count.wasm");
             }
-        };
-        let (pe, _dir) = match process_executor_with_host() {
-            Some(x) => x,
-            None => {
-                require_llm_test_artifacts_or_skip("restactd binary not built");
-                return;
-            }
-        };
-        pe.deploy("pw:echo", &demo, opts()).expect("deploy");
-        let anon = Principal::anonymous();
 
-        // Happy path: the worker runs the verb and returns its output.
-        let out = pe
-            .invoke("pw:echo", Some(VerbKind::Action), &anon, b"echo hi".to_vec())
-            .expect("worker invoke");
-        assert!(String::from_utf8_lossy(&out).contains("hi"));
-
-        // A verb error is mapped by the worker and surfaced as a Remote error
-        // (the parent honors the worker's pre-mapped status verbatim).
-        let err = pe
-            .invoke("pw:echo", Some(VerbKind::Action), &anon, b"grow 100".to_vec())
-            .expect_err("memory bomb");
-        assert!(matches!(err, InvokeError::Remote { status: 507, .. }), "got {err:?}");
-
-        // A method mismatch (function required on an action) → Remote 405.
-        let err = pe
-            .invoke("pw:echo", Some(VerbKind::Function), &anon, b"echo hi".to_vec())
-            .expect_err("method mismatch");
-        assert!(matches!(err, InvokeError::Remote { status: 405, .. }), "got {err:?}");
-
-        // An unknown route → Remote 404.
-        let err = pe
-            .invoke("no:such", None, &anon, Vec::new())
-            .expect_err("unknown route");
-        assert!(
-            matches!(&err, InvokeError::Remote { status: 404, code, .. } if code == "verb-not-deployed"),
-            "got {err:?}"
-        );
-    }
-
-    /// restactd#737 D7: under process isolation the worker's `Remote { 404, "verb-not-deployed" }` is
-    /// taken only when the parent's own registry also resolves nothing for the route. A route the
-    /// parent still holds but the worker could not find (a call racing a deploy or a delete) gets the
-    /// fail-closed `not-found`: the parent never takes a worker's word over its own registry.
-    #[test]
-    fn a_workers_verb_not_deployed_is_accepted_only_when_the_parents_registry_agrees() {
-        let Some(demo) = demo_bytes() else {
-            crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
-            return;
-        };
-        let Some(host) = host_binary() else {
-            require_llm_test_artifacts_or_skip("restactd binary not built");
-            return;
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let store: Arc<dyn Store> = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
-        let inner = WasmtimeExecutor::new(store.clone()).unwrap();
-        let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
-        pe.set_confinement(None);
-        pe.with_test_compile_child();
-        pe.set_exe(host);
-        let anon = Principal::anonymous();
-
-        // The intercept fired: the worker speaks the code when neither side resolves the route.
-        let err = pe.invoke("no:such", None, &anon, Vec::new()).expect_err("absent in both");
-        assert!(
-            matches!(&err, InvokeError::Remote { status: 404, code, .. } if code == "verb-not-deployed"),
-            "both agree the route is absent: {err:?}"
-        );
-
-        // Deployed through the parent, then removed from the store behind its back: the worker finds
-        // nothing, the parent's registry still resolves the route.
-        pe.deploy("pw:gone", &demo, opts()).expect("deploy");
-        let out = pe.invoke("pw:gone", Some(VerbKind::Action), &anon, b"echo hi".to_vec()).expect("control: it runs");
-        assert!(String::from_utf8_lossy(&out).contains("hi"));
-        store.delete_deployment("pw:gone").expect("delete behind the parent");
-        let err = pe.invoke("pw:gone", Some(VerbKind::Action), &anon, b"echo hi".to_vec()).expect_err("the worker cannot find it");
-        assert!(
-            matches!(&err, InvokeError::Remote { status: 404, code, .. } if code == "not-found"),
-            "the parent still resolves the route, so the worker's verb-not-deployed becomes not-found: {err:?}"
-        );
-    }
-
-    /// A worker whose wasm deadline has already passed starts no frame: the response is a
-    /// timeout (504) that consumed no fuel. Drives the real worker binary behind a proxy that overrides the
-    /// request's deadline, so it pins the call site in `invoke_core`, not only the deadline helper.
-    #[test]
-    fn a_worker_past_its_wasm_deadline_runs_nothing_and_answers_504_with_no_fuel() {
-        let Some(demo) = demo_bytes() else {
-            crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
-            return;
-        };
-        let Some((mut pe, dir)) = process_executor_with_host() else {
-            require_llm_test_artifacts_or_skip("restactd binary not built");
-            return;
-        };
-        let (proxy, out) = crate::tests::worker_no_cache_key_tests::patching_worker(dir.path(), &host_binary().expect("restactd binary"));
-        pe.set_exe(proxy);
-        pe.deploy("pw:echo", &demo, opts()).expect("deploy");
-        let run = |patch: &serde_json::Value| -> (Result<Vec<u8>, InvokeError>, WireResponse) {
-            std::fs::write(out.join("patch.json"), patch.to_string()).unwrap();
-            let got = pe.invoke("pw:echo", Some(VerbKind::Action), &Principal::anonymous(), b"echo hi".to_vec());
-            let reply = std::fs::read(out.join("reply.json")).expect("the worker's reply frame");
-            (got, serde_json::from_slice(&reply).expect("a WireResponse in the reply frame"))
-        };
-        let (_, ok) = run(&serde_json::json!({}));
-        assert!(ok.ok, "control: with no deadline the verb runs: {:?}", ok.detail);
-        let (_, late) = run(&serde_json::json!({"deadline_unix_ms": 1}));
-        assert!(!late.ok);
-        assert_eq!(late.status, Some(504), "{:?}", late.detail);
-        assert_eq!(late.consumed_fuel, 0, "no frame started, so no fuel was spent");
-    }
-
-    /// ADR-0108 D7, process backend: the `readers:<path>` execute gate
-    /// is enforced INSIDE the worker subprocess, against the shared durable store,
-    /// and is live across invocations (each invoke is a fresh worker that reads
-    /// the CURRENT object state). Mirrors the wasmtime-backend http tests; the
-    /// black-box twin is the conformance suite's `AUTHZ/READERS-*` cases.
-    #[test]
-    fn readers_execute_gate_is_enforced_in_the_worker_live_and_fails_closed() {
-        let demo = match demo_bytes() {
-            Some(b) => b,
-            None => {
-                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
-                return;
-            }
-        };
-        let (pe, _dir) = match process_executor_with_host() {
-            Some(x) => x,
-            None => {
-                require_llm_test_artifacts_or_skip("restactd binary not built");
-                return;
-            }
-        };
-        let who = |s: &str| Principal { subject: Some(s.to_string()), ..Principal::default() };
-        let (alice, bob, carol) = (who("alice"), who("bob"), who("carol"));
-        let put_ws = |read: &str| {
+            // Data plane delegations.
             let mut attrs = BTreeMap::new();
-            attrs.insert("n".to_string(), serde_json::Value::from("1".to_string()));
-            attrs.insert(
-                "$policy".to_string(),
-                serde_json::Value::from(format!(r#"{{"read":{read},"write":["owner"],"delete":["owner"]}}"#)),);
-            pe.object_put("prw/ws", &alice, attrs, None).expect("object_put prw/ws");
-        };
-        put_ws(r#"["owner","sub:bob"]"#);
-        let mut o = opts();
-        o.policy = Policy {
-            owner: "alice".to_string(),
-            read: vec![crate::policy::Subject::Owner],
-            execute: vec![
-                crate::policy::Subject::Owner,
-                crate::policy::Subject::Readers("prw/ws".to_string()),
-            ],
-            write: vec![crate::policy::Subject::Owner],
-        };
-        pe.deploy("pr:op", &demo, o).expect("deploy");
-        let run = |p: &Principal| pe.invoke("pr:op", Some(VerbKind::Action), p, b"echo hi".to_vec());
-        let is_403 = |e: &InvokeError| {
-            matches!(e, InvokeError::Forbidden(_) | InvokeError::Remote { status: 403, .. })
-        };
+            attrs.insert("greeting".to_string(), serde_json::Value::from("hi".to_string()));
+            let anon = Principal::anonymous();
+            pe.object_put("peobj/1", &anon, attrs, None).expect("object_put");
+            let got = pe.object_get("peobj/1", &anon).expect("object_get");
+            assert_eq!(got.get("greeting").and_then(|v| v.as_str()), Some("hi"));
 
-        assert!(run(&bob).is_ok(), "member admitted in the worker");
-        let err = run(&carol).expect_err("non-member");
-        assert!(is_403(&err), "non-member must be 403, got {err:?}");
-        put_ws(r#"["owner"]"#);
-        let err = run(&bob).expect_err("revoked");
-        assert!(is_403(&err), "revoked member must be 403 on the next invoke, got {err:?}");
-        put_ws(r#"["owner","sub:bob"]"#);
-        assert!(run(&bob).is_ok(), "re-granted member admitted again");
-        pe.object_delete("prw/ws", &alice, false, None).expect("delete prw/ws");
-        let err = run(&bob).expect_err("object absent");
-        assert!(is_403(&err), "absent object fails closed in the worker, got {err:?}");
-        assert!(run(&alice).is_ok(), "the `owner` matcher still admits the verb owner");
+            // Quota delegations (no caps configured → never exceeded).
+            assert!(pe.quota_exceeded("anonymous").is_none());
+            pe.quota_debit("anonymous", 10);
+
+            // register_script_runtime delegates (a non-component is rejected).
+            assert!(pe.register_script_runtime("text/javascript", b"not wasm").is_err());
+
+            // deploy_source with no registered runtime → UnsupportedLanguage.
+            assert!(matches!(
+                pe.deploy_source("pe:js", b"x", opts()),
+                Err(DeployError::UnsupportedLanguage(_))
+            ));
+
+            // remove succeeds once, then reports not-found (I-1: Option<Result<...>>).
+            assert!(matches!(pe.remove("pe:op"), Some(Ok(()))));
+            assert!(pe.remove("pe:op").is_none());
+    }
+        /// The worker refuses a verb whose required feature the parent does not advertise, exactly as
+        /// the parent would: the set rides the wire request.
+        fn worker_refuses_a_verb_requiring_an_unadvertised_feature() {
+            let Some((pe, _dir)) = process_executor_with_host() else {
+                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "restactd binary");
+                return;
+            };
+            let mut o = crate::tests::link_at_deploy_tests::opts(VerbKind::Action, false, false);
+            o.requires = vec!["event-subscriptions".to_string()];
+            pe.deploy("pe:req", &crate::tests::link_at_deploy_tests::verb_component(""), o).expect("deploy");
+            let who = Principal { subject: Some("alice".to_string()), ..Default::default() };
+
+            pe.set_advertised_features(Arc::new(std::collections::BTreeSet::new()));
+            let err = pe.invoke("pe:req", Some(VerbKind::Action), &who, Vec::new()).expect_err("refused");
+            assert!(format!("{err:?}").contains("unsupported-feature"), "{err:?}");
+
+            // Control: advertised, the worker does not refuse it for the feature.
+            pe.set_advertised_features(Arc::new(std::collections::BTreeSet::from(["event-subscriptions".to_string()])));
+            let r = pe.invoke("pe:req", Some(VerbKind::Action), &who, Vec::new());
+            assert!(!format!("{r:?}").contains("unsupported-feature"), "{r:?}");
+    }
+        /// An executor nobody told about confinement hands its workers no decision, and a worker refuses that rather
+        /// than run unconfined.
+        fn a_worker_of_an_executor_without_a_confinement_decision_refuses() {
+            let Some(demo) = demo_bytes() else {
+                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
+                return;
+            };
+            let Some(host) = host_binary() else {
+                require_llm_test_artifacts_or_skip("restactd binary not built");
+                return;
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+            let inner = WasmtimeExecutor::new(store).unwrap();
+            let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+            pe.with_test_compile_child();
+            pe.set_exe(host);
+            pe.deploy("pw:undecided", &demo, opts()).expect("deploy");
+            let anon = Principal::anonymous();
+            let refused = pe.invoke("pw:undecided", Some(VerbKind::Action), &anon, b"echo hi".to_vec());
+            assert!(refused.is_err(), "a worker with no confinement decision must not run the verb: {refused:?}");
+            // Control: the same executor, told to skip, runs it.
+            pe.set_confinement(None);
+            let out = pe.invoke("pw:undecided", Some(VerbKind::Action), &anon, b"echo hi".to_vec()).expect("worker invoke");
+            assert!(String::from_utf8_lossy(&out).contains("hi"));
+    }
+        fn worker_invocation_round_trips_through_real_host_binary() {
+            // Exercise the actual process-isolation path: deploy in-parent (shared
+            // durable store), then `invoke` spawns the real host in `RESTACT_WORKER`
+            // mode to run the verb tree and report back. Skips unless both the demo
+            // component and the built host binary are present.
+            let demo = match demo_bytes() {
+                Some(b) => b,
+                None => {
+                    crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
+                    return;
+                }
+            };
+            let (pe, _dir) = match process_executor_with_host() {
+                Some(x) => x,
+                None => {
+                    require_llm_test_artifacts_or_skip("restactd binary not built");
+                    return;
+                }
+            };
+            pe.deploy("pw:echo", &demo, opts()).expect("deploy");
+            let anon = Principal::anonymous();
+
+            // Happy path: the worker runs the verb and returns its output.
+            let out = pe
+                .invoke("pw:echo", Some(VerbKind::Action), &anon, b"echo hi".to_vec())
+                .expect("worker invoke");
+            assert!(String::from_utf8_lossy(&out).contains("hi"));
+
+            // A verb error is mapped by the worker and surfaced as a Remote error
+            // (the parent honors the worker's pre-mapped status verbatim).
+            let err = pe
+                .invoke("pw:echo", Some(VerbKind::Action), &anon, b"grow 100".to_vec())
+                .expect_err("memory bomb");
+            assert!(matches!(err, InvokeError::Remote { status: 507, .. }), "got {err:?}");
+
+            // A method mismatch (function required on an action) → Remote 405.
+            let err = pe
+                .invoke("pw:echo", Some(VerbKind::Function), &anon, b"echo hi".to_vec())
+                .expect_err("method mismatch");
+            assert!(matches!(err, InvokeError::Remote { status: 405, .. }), "got {err:?}");
+
+            // An unknown route → Remote 404.
+            let err = pe
+                .invoke("no:such", None, &anon, Vec::new())
+                .expect_err("unknown route");
+            assert!(
+                matches!(&err, InvokeError::Remote { status: 404, code, .. } if code == "verb-not-deployed"),
+                "got {err:?}"
+            );
+    }
+        crate::tests::test_support::run_cases!(
+            management_and_data_planes_delegate_to_inner,
+            worker_refuses_a_verb_requiring_an_unadvertised_feature,
+            a_worker_of_an_executor_without_a_confinement_decision_refuses,
+            worker_invocation_round_trips_through_real_host_binary,
+        );
     }
 
     /// [`http_tests.rs`'s `require_js_or_skip`], duplicated here rather than
@@ -3604,299 +3481,437 @@ mod tests {
         }
     }
 
-    /// ADR-0095 D7, from a REAL guest under process isolation: the
-    /// gap `llm.rs`'s own module doc named — "nothing yet proves
-    /// `effective.llm`/`granted_llm` reaches `llm::Host::complete` from a real
-    /// wasm guest invocation" — closed here for the js-runner path AND the D7
-    /// isolation refusal specifically, through the REAL subprocess re-exec
-    /// (`RESTACT_WORKER=1`), not the pure `llm_refusal` predicate test
-    /// (`wasm_exec.rs`'s `llm_seam_tests`). The connector is real and points
-    /// at a live loopback listener — a canary.
-    ///
-    /// What actually proves the regression can be caught is the error-code
-    /// assertion below (`typed-call-unavailable-under-isolation`), now that
-    /// [`host_binary`] rebuilds the worker binary before every run (fix
-    /// round 1/I-3) — that is what the review's M3 mutation (disabling the
-    /// D7 arm in `wasm_exec.rs`) actually kills. The `canary.hit_count() ==
-    /// 0` assertion is honest DECORATION, not a second independent proof
-    /// (fix round 1/m-4): a `build_worker_executor`'d worker never has an
-    /// egress config or secrets backend wired AT ALL (that wiring happens
-    /// only in the parent's `serve()`), so nothing could reach this canary
-    /// even if the D7 check were bypassed entirely — confirmed by the same
-    /// M3 mutation, which left `hit_count()` at 0 while the primary
-    /// assertion above failed. Making this negative load-bearing would need
-    /// the worker to have a REAL egress config for the test's duration — a
-    /// structural capability the worker deliberately does not have in
-    /// production, not something to fake in for one test.
     #[test]
-    fn llm_complete_refuses_under_process_isolation_from_a_real_js_guest() {
-        let js_runner = match js_runner_bytes() {
-            Some(b) => b,
-            None => {
-                require_llm_test_artifacts_or_skip("js-runner.wasm unavailable");
-                return;
-            }
-        };
-        let host = match host_binary() {
-            Some(h) => h,
-            None => {
-                require_llm_test_artifacts_or_skip("restactd binary not built");
-                return;
-            }
-        };
-        let canary = Canary::start();
-        let dir = tempfile::tempdir().unwrap();
-        let concrete = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
-        let store: Arc<dyn crate::store::Store> = concrete.clone();
-
-        // A real, otherwise-usable `llm` connector (ADR-0095 D2) + the secret
-        // it names — seeded directly into the shared store, mirroring
-        // `llm.rs`'s own `llm_connector`/`secret_obj` test fixtures.
-        let mut connector = BTreeMap::new();
-        connector.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
-        connector.insert(
-            "$policy".to_string(),
-            serde_json::Value::from(r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string()),);
-        connector.insert("kind".to_string(), serde_json::Value::from("llm".to_string()));
-        connector.insert("provider".to_string(), serde_json::Value::from("anthropic-messages/v1".to_string()));
-        connector.insert(
-            "destination".to_string(),
-            serde_json::Value::from(format!(r#"{{"host":"localhost","port":"{}","tls":"required"}}"#, canary.port())),);
-        connector.insert("secretRefs".to_string(), serde_json::Value::from(r#"["ws/1/secrets/key"]"#.to_string()));
-        connector.insert(
-            "models".to_string(),
-            serde_json::Value::from(r#"{"default":"claude-3-5-sonnet","allowed":["claude-3-5-sonnet"]}"#.to_string()),);
-        // Fix round 1 (I-2): `adr-0095-typed-connectors-impl` @ 943490c
-        // (rebased onto here) refuses a budget-less connector before it ever
-        // reaches D7's worker check — a `budget` member (and its paired
-        // `<budget>/state`, seeded below) is required so this test still
-        // exercises D7, not `budget-unconfigured`. Same shape as
-        // `http_tests.rs`'s `llm_connector_attrs`/`llm_budget_state_attrs`.
-        connector.insert("budget".to_string(), serde_json::Value::from("ws/1/budget".to_string()));
-        crate::store::Store::put_attrs(store.as_ref(), "ws/1/connectors/anthropic", &connector)
-            .expect("seed connector");
-        let mut secret = BTreeMap::new();
-        secret.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
-        secret.insert(
-            "$policy".to_string(),
-            serde_json::Value::from(r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string()),);
-        secret.insert("connectors".to_string(), serde_json::Value::from(r#"["ws/1/connectors/anthropic"]"#.to_string()));
-        crate::store::Store::put_attrs(store.as_ref(), "ws/1/secrets/key", &secret).expect("seed secret");
-        let mut budget = BTreeMap::new();
-        budget.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
-        budget.insert(
-            "$policy".to_string(),
-            serde_json::Value::from(r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string()),);
-        budget.insert(
-            "totals".to_string(),
-            serde_json::Value::from(r#"{"periodStart":"0","nextLedgerSeq":"1"}"#.to_string()),);
-        crate::store::Store::put_attrs(store.as_ref(), "ws/1/budget/state", &budget)
-            .expect("seed budget state");
-
-        let mut inner = WasmtimeExecutor::new(store).unwrap();
-        // The verb is only granted `llm` when the host offers the connector.
-        match crate::egress::decide_egress_boot(Some("api.example.com:443"), Some("ws/{ws}/connectors"), false, true, Default::default()) {
-            crate::egress::EgressBoot::On { config, .. } => inner.set_egress_config(config),
-            other => panic!("expected the feature to configure, got {other:?}"),
-        }
-        let mut pe =
-            ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
-        pe.set_confinement(None);
-        pe.with_test_compile_child();
-        pe.set_exe(host);
-        pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
-        let src = r#"function invoke(i) {
-            return llm.complete({
-                connector: "ws/1/connectors/anthropic",
-                messages: [{role: "user", content: "hi"}]
-            });
-        }"#;
-        pe.deploy_source("wrk:llm", src.as_bytes(), js_llm_opts()).expect("deploy js verb");
-        assert!(Executor::verb_info(&pe, "wrk:llm").expect("deployed").granted_llm, "the verb must be granted llm");
-
-        // The caller's subject is a marker the budget's state must never come to hold.
-        let alice = Principal { subject: Some("zzmark1549".to_string()), ..Default::default() };
-        let err = pe
-            .invoke("wrk:llm", Some(VerbKind::Action), &alice, Vec::new())
-            .expect_err("a worker must refuse llm.complete");
-        assert!(
-            matches!(&err, InvokeError::Remote { code, .. } if code == "typed-call-unavailable-under-isolation"),
-            "got {err:?}"
-        );
-
-        // Give the canary a moment to have observed anything that WOULD have
-        // arrived (loopback + a subprocess round trip is well under this).
-        // Decoration, not the proof — see this test's own doc comment (I-3/m-4).
-        std::thread::sleep(Duration::from_millis(200));
-        assert_eq!(canary.hit_count(), 0, "the stub must see ZERO connections under process isolation");
-
-        // The refusal comes before any budget step: the state is as seeded and no ledger row exists.
-        let state = crate::store::Store::get_attrs(concrete.as_ref(), "ws/1/budget/state").expect("state readable");
-        assert_eq!(
-            state.get("totals").and_then(|v| v.as_str()),
-            Some(r#"{"periodStart":"0","nextLedgerSeq":"1"}"#),
-            "a worker's refused llm call must leave the budget's totals untouched"
-        );
-        assert!(!format!("{state:?}").contains("zzmark1549"), "the caller's subject is nowhere in the state");
-        assert!(
-            crate::store::Store::get_attrs(concrete.as_ref(), "ws/1/budget/ledger/1").map_or(true, |a| a.is_empty()),
-            "no ledger row"
-        );
-    }
-
-    /// ADR-0077 amendment 2, through the REAL subprocess path: reaping a worker
-    /// must retire the parent's cached parse of the shared object index, because a
-    /// worker opens its own `FsStore` over the same data dir and may have written
-    /// it (review OPS-1 — the freshness requirement the companion cache was
-    /// declined on the first time).
-    ///
-    /// Observed by the parse COUNT rather than by a worker that writes: it isolates
-    /// exactly the link this test owns — that `run_in_worker` reaches
-    /// `Store::note_foreign_write` when a real spawned process exits. That the
-    /// invalidation then restores freshness is pinned at the store layer
-    /// (`fsstore_index_cache_yields_to_a_reaped_workers_write`), and end to end over
-    /// HTTP by `scripts/native-test.sh`'s process-isolation matrix.
-    #[test]
-    fn reaping_a_worker_retires_the_parents_cached_object_index() {
-        let demo = match demo_bytes() {
-            Some(b) => b,
-            None => {
+    fn a_workers_verb_cases() {
+        /// restactd#737 D7: under process isolation the worker's `Remote { 404, "verb-not-deployed" }` is
+        /// taken only when the parent's own registry also resolves nothing for the route. A route the
+        /// parent still holds but the worker could not find (a call racing a deploy or a delete) gets the
+        /// fail-closed `not-found`: the parent never takes a worker's word over its own registry.
+        fn a_workers_verb_not_deployed_is_accepted_only_when_the_parents_registry_agrees() {
+            let Some(demo) = demo_bytes() else {
                 crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
                 return;
-            }
-        };
-        let host = match host_binary() {
-            Some(h) => h,
-            None => {
+            };
+            let Some(host) = host_binary() else {
                 require_llm_test_artifacts_or_skip("restactd binary not built");
                 return;
-            }
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let concrete = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
-        let store: Arc<dyn crate::store::Store> = concrete.clone();
-        let inner = WasmtimeExecutor::new(store).unwrap();
-        let mut pe =
-            ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
-        pe.set_confinement(None);
-        pe.with_test_compile_child();
-        pe.set_exe(host);
-        pe.deploy("pw:reap", &demo, opts()).expect("deploy");
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let store: Arc<dyn Store> = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+            let inner = WasmtimeExecutor::new(store.clone()).unwrap();
+            let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+            pe.set_confinement(None);
+            pe.with_test_compile_child();
+            pe.set_exe(host);
+            let anon = Principal::anonymous();
 
-        // Warm the parent's cache, then confirm it really is warm — otherwise the
-        // assertion after the worker run could pass for the wrong reason.
-        let _ = concrete.list_objects().unwrap();
-        let warm = concrete.index_parses();
-        let _ = concrete.list_objects().unwrap();
-        assert_eq!(concrete.index_parses(), warm, "the parent's index cache is not engaged");
+            // The intercept fired: the worker speaks the code when neither side resolves the route.
+            let err = pe.invoke("no:such", None, &anon, Vec::new()).expect_err("absent in both");
+            assert!(
+                matches!(&err, InvokeError::Remote { status: 404, code, .. } if code == "verb-not-deployed"),
+                "both agree the route is absent: {err:?}"
+            );
 
-        pe.invoke("pw:reap", Some(VerbKind::Action), &Principal::anonymous(), b"echo hi".to_vec())
-            .expect("worker invoke");
-
-        let _ = concrete.list_objects().unwrap();
-        assert_eq!(
-            concrete.index_parses(),
-            warm + 1,
-            "the parent served a cached object index across a worker's whole \
-             lifetime — a worker write would have been invisible (review OPS-1)"
-        );
+            // Deployed through the parent, then removed from the store behind its back: the worker finds
+            // nothing, the parent's registry still resolves the route.
+            pe.deploy("pw:gone", &demo, opts()).expect("deploy");
+            let out = pe.invoke("pw:gone", Some(VerbKind::Action), &anon, b"echo hi".to_vec()).expect("control: it runs");
+            assert!(String::from_utf8_lossy(&out).contains("hi"));
+            store.delete_deployment("pw:gone").expect("delete behind the parent");
+            let err = pe.invoke("pw:gone", Some(VerbKind::Action), &anon, b"echo hi".to_vec()).expect_err("the worker cannot find it");
+            assert!(
+                matches!(&err, InvokeError::Remote { status: 404, code, .. } if code == "not-found"),
+                "the parent still resolves the route, so the worker's verb-not-deployed becomes not-found: {err:?}"
+            );
     }
-
-    #[test]
-    fn worker_that_outlives_the_deadline_is_killed_as_timeout() {
-        // A near-zero worker deadline makes the parent kill the subprocess before
-        // it can answer → InvokeError::Timeout (the outer kill path, PERF-C1).
-        let demo = match demo_bytes() {
-            Some(b) => b,
-            None => {
+        /// A worker whose wasm deadline has already passed starts no frame: the response is a
+        /// timeout (504) that consumed no fuel. Drives the real worker binary behind a proxy that overrides the
+        /// request's deadline, so it pins the call site in `invoke_core`, not only the deadline helper.
+        fn a_worker_past_its_wasm_deadline_runs_nothing_and_answers_504_with_no_fuel() {
+            let Some(demo) = demo_bytes() else {
                 crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
                 return;
-            }
-        };
-        let (mut pe, _dir) = match process_executor_with_host() {
-            Some(x) => x,
-            None => {
+            };
+            let Some((mut pe, dir)) = process_executor_with_host() else {
                 require_llm_test_artifacts_or_skip("restactd binary not built");
                 return;
-            }
-        };
-        pe.deploy("pw:slow", &demo, opts()).expect("deploy");
-        pe.set_worker_timeout_ms(1); // 1 ms: the worker cannot finish in time
-        let err = pe
-            .invoke("pw:slow", Some(VerbKind::Action), &Principal::anonymous(), b"echo hi".to_vec())
-            .expect_err("deadline");
-        assert!(matches!(err, InvokeError::Timeout), "got {err:?}");
+            };
+            let (proxy, out) = crate::tests::worker_no_cache_key_tests::patching_worker(dir.path(), &host_binary().expect("restactd binary"));
+            pe.set_exe(proxy);
+            pe.deploy("pw:echo", &demo, opts()).expect("deploy");
+            let run = |patch: &serde_json::Value| -> (Result<Vec<u8>, InvokeError>, WireResponse) {
+                std::fs::write(out.join("patch.json"), patch.to_string()).unwrap();
+                let got = pe.invoke("pw:echo", Some(VerbKind::Action), &Principal::anonymous(), b"echo hi".to_vec());
+                let reply = std::fs::read(out.join("reply.json")).expect("the worker's reply frame");
+                (got, serde_json::from_slice(&reply).expect("a WireResponse in the reply frame"))
+            };
+            let (_, ok) = run(&serde_json::json!({}));
+            assert!(ok.ok, "control: with no deadline the verb runs: {:?}", ok.detail);
+            let (_, late) = run(&serde_json::json!({"deadline_unix_ms": 1}));
+            assert!(!late.ok);
+            assert_eq!(late.status, Some(504), "{:?}", late.detail);
+            assert_eq!(late.consumed_fuel, 0, "no frame started, so no fuel was spent");
     }
-
-    /// #722 E5: a worker killed at the deadline after a set-bytes reports nothing, yet the bytes it
-    /// wrote through are reclaimed, because the parent releases the worker's pins after reaping it.
-    /// A watcher confirms the worker really wrote before it was killed, so the absence afterwards
-    /// is a reclaim and not a kill that came too early.
-    #[test]
-    fn a_killed_workers_unreferenced_blob_is_reclaimed() {
-        let probe = {
-            let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .parent()
-                .unwrap()
-                .join("examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm");
-            match std::fs::read(p) {
-                Ok(b) => b,
-                Err(_) => {
-                    crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "obj_probe.wasm");
+        /// ADR-0108 D7, process backend: the `readers:<path>` execute gate
+        /// is enforced INSIDE the worker subprocess, against the shared durable store,
+        /// and is live across invocations (each invoke is a fresh worker that reads
+        /// the CURRENT object state). Mirrors the wasmtime-backend http tests; the
+        /// black-box twin is the conformance suite's `AUTHZ/READERS-*` cases.
+        fn readers_execute_gate_is_enforced_in_the_worker_live_and_fails_closed() {
+            let demo = match demo_bytes() {
+                Some(b) => b,
+                None => {
+                    crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
                     return;
                 }
-            }
-        };
-        let host = match host_binary() {
-            Some(h) => h,
-            None => {
-                require_llm_test_artifacts_or_skip("restactd binary not built");
-                return;
-            }
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
-        let inner = WasmtimeExecutor::new(store.clone()).unwrap();
-        let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
-        pe.set_confinement(None);
-        pe.with_test_compile_child();
-        pe.set_exe(host);
-        let mut o = opts();
-        o.limits = Limits { wall_clock_ms: 120_000, fuel: 100_000_000_000_000, ..Limits::default() };
-        pe.deploy("pw/e5:spin", &probe, o).expect("deploy");
-        let mut attrs = crate::store::Attrs::new();
-        attrs.insert("$policy".into(), serde_json::json!(r#"{"read":["public"],"write":["public"],"delete":["public"]}"#));
-        store.put_attrs("pw/e5", &attrs).expect("seed the bound object");
-
-        let text = format!("spin-{}", crate::store::sha256_hex(dir.path().to_string_lossy().as_bytes()));
-        let sha = crate::store::sha256_hex(text.as_bytes());
-        let file = crate::store::fs_store_root(dir.path()).join("blobs").join(format!("{sha}.wasm"));
-        let seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let watcher = {
-            let (file, seen, stop) = (file.clone(), seen.clone(), stop.clone());
-            std::thread::spawn(move || {
-                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-                    if file.exists() {
-                        seen.store(true, std::sync::atomic::Ordering::SeqCst);
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
+            };
+            let (pe, _dir) = match process_executor_with_host() {
+                Some(x) => x,
+                None => {
+                    require_llm_test_artifacts_or_skip("restactd binary not built");
+                    return;
                 }
-            })
-        };
-        // Long enough for the worker to start and write, short enough to keep the test quick; the
-        // probe then spins until the parent's deadline kills it.
-        pe.set_worker_timeout_ms(6_000);
-        let err = pe
-            .invoke("pw/e5:spin", Some(VerbKind::Action), &Principal::anonymous(), format!("setbytes-spin text/plain {text}").into_bytes())
-            .expect_err("the spinning worker is killed at the deadline");
-        stop.store(true, std::sync::atomic::Ordering::SeqCst);
-        watcher.join().unwrap();
-        assert!(matches!(err, InvokeError::Timeout), "got {err:?}");
-        assert!(seen.load(std::sync::atomic::Ordering::SeqCst), "the worker never wrote its blob before the kill, so the case is vacuous");
-        assert!(!store.get_attrs("pw/e5").unwrap().contains_key("$blob"), "the killed worker committed no reference");
-        assert!(!file.exists(), "the parent's release after the reap reclaimed the killed worker's blob");
-        assert!(store.blob_unbounded(&sha).unwrap().is_none(), "and the store agrees");
+            };
+            let who = |s: &str| Principal { subject: Some(s.to_string()), ..Principal::default() };
+            let (alice, bob, carol) = (who("alice"), who("bob"), who("carol"));
+            let put_ws = |read: &str| {
+                let mut attrs = BTreeMap::new();
+                attrs.insert("n".to_string(), serde_json::Value::from("1".to_string()));
+                attrs.insert(
+                    "$policy".to_string(),
+                    serde_json::Value::from(format!(r#"{{"read":{read},"write":["owner"],"delete":["owner"]}}"#)),);
+                pe.object_put("prw/ws", &alice, attrs, None).expect("object_put prw/ws");
+            };
+            put_ws(r#"["owner","sub:bob"]"#);
+            let mut o = opts();
+            o.policy = Policy {
+                owner: "alice".to_string(),
+                read: vec![crate::policy::Subject::Owner],
+                execute: vec![
+                    crate::policy::Subject::Owner,
+                    crate::policy::Subject::Readers("prw/ws".to_string()),
+                ],
+                write: vec![crate::policy::Subject::Owner],
+            };
+            pe.deploy("pr:op", &demo, o).expect("deploy");
+            let run = |p: &Principal| pe.invoke("pr:op", Some(VerbKind::Action), p, b"echo hi".to_vec());
+            let is_403 = |e: &InvokeError| {
+                matches!(e, InvokeError::Forbidden(_) | InvokeError::Remote { status: 403, .. })
+            };
+
+            assert!(run(&bob).is_ok(), "member admitted in the worker");
+            let err = run(&carol).expect_err("non-member");
+            assert!(is_403(&err), "non-member must be 403, got {err:?}");
+            put_ws(r#"["owner"]"#);
+            let err = run(&bob).expect_err("revoked");
+            assert!(is_403(&err), "revoked member must be 403 on the next invoke, got {err:?}");
+            put_ws(r#"["owner","sub:bob"]"#);
+            assert!(run(&bob).is_ok(), "re-granted member admitted again");
+            pe.object_delete("prw/ws", &alice, false, None).expect("delete prw/ws");
+            let err = run(&bob).expect_err("object absent");
+            assert!(is_403(&err), "absent object fails closed in the worker, got {err:?}");
+            assert!(run(&alice).is_ok(), "the `owner` matcher still admits the verb owner");
+    }
+        /// ADR-0095 D7, from a REAL guest under process isolation: the
+        /// gap `llm.rs`'s own module doc named — "nothing yet proves
+        /// `effective.llm`/`granted_llm` reaches `llm::Host::complete` from a real
+        /// wasm guest invocation" — closed here for the js-runner path AND the D7
+        /// isolation refusal specifically, through the REAL subprocess re-exec
+        /// (`RESTACT_WORKER=1`), not the pure `llm_refusal` predicate test
+        /// (`wasm_exec.rs`'s `llm_seam_tests`). The connector is real and points
+        /// at a live loopback listener — a canary.
+        ///
+        /// What actually proves the regression can be caught is the error-code
+        /// assertion below (`typed-call-unavailable-under-isolation`), now that
+        /// [`host_binary`] rebuilds the worker binary before every run — that is what disabling the D7 arm in
+        /// `wasm_exec.rs` actually kills. The `canary.hit_count() == 0` assertion is honest DECORATION, not a second
+        /// independent proof: a `build_worker_executor`'d worker never has an
+        /// egress config or secrets backend wired AT ALL (that wiring happens
+        /// only in the parent's `serve()`), so nothing could reach this canary
+        /// even if the D7 check were bypassed entirely — confirmed by the same
+        /// mutation, which left `hit_count()` at 0 while the primary
+        /// assertion above failed. Making this negative load-bearing would need
+        /// the worker to have a REAL egress config for the test's duration — a
+        /// structural capability the worker deliberately does not have in
+        /// production, not something to fake in for one test.
+        fn llm_complete_refuses_under_process_isolation_from_a_real_js_guest() {
+            let js_runner = match js_runner_bytes() {
+                Some(b) => b,
+                None => {
+                    require_llm_test_artifacts_or_skip("js-runner.wasm unavailable");
+                    return;
+                }
+            };
+            let host = match host_binary() {
+                Some(h) => h,
+                None => {
+                    require_llm_test_artifacts_or_skip("restactd binary not built");
+                    return;
+                }
+            };
+            let canary = Canary::start();
+            let dir = tempfile::tempdir().unwrap();
+            let concrete = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+            let store: Arc<dyn crate::store::Store> = concrete.clone();
+
+            // A real, otherwise-usable `llm` connector (ADR-0095 D2) + the secret
+            // it names — seeded directly into the shared store, mirroring
+            // `llm.rs`'s own `llm_connector`/`secret_obj` test fixtures.
+            let mut connector = BTreeMap::new();
+            connector.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+            connector.insert(
+                "$policy".to_string(),
+                serde_json::Value::from(r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string()),);
+            connector.insert("kind".to_string(), serde_json::Value::from("llm".to_string()));
+            connector.insert("provider".to_string(), serde_json::Value::from("anthropic-messages/v1".to_string()));
+            connector.insert(
+                "destination".to_string(),
+                serde_json::Value::from(format!(r#"{{"host":"localhost","port":"{}","tls":"required"}}"#, canary.port())),);
+            connector.insert("secretRefs".to_string(), serde_json::Value::from(r#"["ws/1/secrets/key"]"#.to_string()));
+            connector.insert(
+                "models".to_string(),
+                serde_json::Value::from(r#"{"default":"claude-3-5-sonnet","allowed":["claude-3-5-sonnet"]}"#.to_string()),);
+            // Fix round 1 (I-2): `adr-0095-typed-connectors-impl` @ 943490c
+            // (rebased onto here) refuses a budget-less connector before it ever
+            // reaches D7's worker check — a `budget` member (and its paired
+            // `<budget>/state`, seeded below) is required so this test still
+            // exercises D7, not `budget-unconfigured`. Same shape as
+            // `http_tests.rs`'s `llm_connector_attrs`/`llm_budget_state_attrs`.
+            connector.insert("budget".to_string(), serde_json::Value::from("ws/1/budget".to_string()));
+            crate::store::Store::put_attrs(store.as_ref(), "ws/1/connectors/anthropic", &connector)
+                .expect("seed connector");
+            let mut secret = BTreeMap::new();
+            secret.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+            secret.insert(
+                "$policy".to_string(),
+                serde_json::Value::from(r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string()),);
+            secret.insert("connectors".to_string(), serde_json::Value::from(r#"["ws/1/connectors/anthropic"]"#.to_string()));
+            crate::store::Store::put_attrs(store.as_ref(), "ws/1/secrets/key", &secret).expect("seed secret");
+            let mut budget = BTreeMap::new();
+            budget.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
+            budget.insert(
+                "$policy".to_string(),
+                serde_json::Value::from(r#"{"read":["owner"],"write":["owner"],"delete":["owner"]}"#.to_string()),);
+            budget.insert(
+                "totals".to_string(),
+                serde_json::Value::from(r#"{"periodStart":"0","nextLedgerSeq":"1"}"#.to_string()),);
+            crate::store::Store::put_attrs(store.as_ref(), "ws/1/budget/state", &budget)
+                .expect("seed budget state");
+
+            let mut inner = WasmtimeExecutor::new(store).unwrap();
+            // The verb is only granted `llm` when the host offers the connector.
+            match crate::egress::decide_egress_boot(Some("api.example.com:443"), Some("ws/{ws}/connectors"), false, true, Default::default()) {
+                crate::egress::EgressBoot::On { config, .. } => inner.set_egress_config(config),
+                other => panic!("expected the feature to configure, got {other:?}"),
+            }
+            let mut pe =
+                ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+            pe.set_confinement(None);
+            pe.with_test_compile_child();
+            pe.set_exe(host);
+            pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
+            let src = r#"function invoke(i) {
+                return llm.complete({
+                    connector: "ws/1/connectors/anthropic",
+                    messages: [{role: "user", content: "hi"}]
+                });
+            }"#;
+            pe.deploy_source("wrk:llm", src.as_bytes(), js_llm_opts()).expect("deploy js verb");
+            assert!(Executor::verb_info(&pe, "wrk:llm").expect("deployed").granted_llm, "the verb must be granted llm");
+
+            // The caller's subject is a marker the budget's state must never come to hold.
+            let alice = Principal { subject: Some("zzmark1549".to_string()), ..Default::default() };
+            let err = pe
+                .invoke("wrk:llm", Some(VerbKind::Action), &alice, Vec::new())
+                .expect_err("a worker must refuse llm.complete");
+            assert!(
+                matches!(&err, InvokeError::Remote { code, .. } if code == "typed-call-unavailable-under-isolation"),
+                "got {err:?}"
+            );
+
+            // Give the canary a moment to have observed anything that WOULD have
+            // arrived (loopback + a subprocess round trip is well under this).
+            // Decoration, not the proof — see this test's own doc comment (I-3/m-4).
+            std::thread::sleep(Duration::from_millis(200));
+            assert_eq!(canary.hit_count(), 0, "the stub must see ZERO connections under process isolation");
+
+            // The refusal comes before any budget step: the state is as seeded and no ledger row exists.
+            let state = crate::store::Store::get_attrs(concrete.as_ref(), "ws/1/budget/state").expect("state readable");
+            assert_eq!(
+                state.get("totals").and_then(|v| v.as_str()),
+                Some(r#"{"periodStart":"0","nextLedgerSeq":"1"}"#),
+                "a worker's refused llm call must leave the budget's totals untouched"
+            );
+            assert!(!format!("{state:?}").contains("zzmark1549"), "the caller's subject is nowhere in the state");
+            assert!(
+                crate::store::Store::get_attrs(concrete.as_ref(), "ws/1/budget/ledger/1").map_or(true, |a| a.is_empty()),
+                "no ledger row"
+            );
+    }
+        crate::tests::test_support::run_cases!(
+            a_workers_verb_not_deployed_is_accepted_only_when_the_parents_registry_agrees,
+            a_worker_past_its_wasm_deadline_runs_nothing_and_answers_504_with_no_fuel,
+            readers_execute_gate_is_enforced_in_the_worker_live_and_fails_closed,
+            llm_complete_refuses_under_process_isolation_from_a_real_js_guest,
+        );
+    }
+
+    #[test]
+    fn reaping_a_worker_retires_cases() {
+        /// ADR-0077 amendment 2, through the REAL subprocess path: reaping a worker
+        /// must retire the parent's cached parse of the shared object index, because a
+        /// worker opens its own `FsStore` over the same data dir and may have written
+        /// it (review OPS-1 — the freshness requirement the companion cache was
+        /// declined on the first time).
+        ///
+        /// Observed by the parse COUNT rather than by a worker that writes: it isolates
+        /// exactly the link this test owns — that `run_in_worker` reaches
+        /// `Store::note_foreign_write` when a real spawned process exits. That the
+        /// invalidation then restores freshness is pinned at the store layer
+        /// (`fsstore_index_cache_yields_to_a_reaped_workers_write`), and end to end over
+        /// HTTP by `scripts/native-test.sh`'s process-isolation matrix.
+        fn reaping_a_worker_retires_the_parents_cached_object_index() {
+            let demo = match demo_bytes() {
+                Some(b) => b,
+                None => {
+                    crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
+                    return;
+                }
+            };
+            let host = match host_binary() {
+                Some(h) => h,
+                None => {
+                    require_llm_test_artifacts_or_skip("restactd binary not built");
+                    return;
+                }
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let concrete = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+            let store: Arc<dyn crate::store::Store> = concrete.clone();
+            let inner = WasmtimeExecutor::new(store).unwrap();
+            let mut pe =
+                ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+            pe.set_confinement(None);
+            pe.with_test_compile_child();
+            pe.set_exe(host);
+            pe.deploy("pw:reap", &demo, opts()).expect("deploy");
+
+            // Warm the parent's cache, then confirm it really is warm — otherwise the
+            // assertion after the worker run could pass for the wrong reason.
+            let _ = concrete.list_objects().unwrap();
+            let warm = concrete.index_parses();
+            let _ = concrete.list_objects().unwrap();
+            assert_eq!(concrete.index_parses(), warm, "the parent's index cache is not engaged");
+
+            pe.invoke("pw:reap", Some(VerbKind::Action), &Principal::anonymous(), b"echo hi".to_vec())
+                .expect("worker invoke");
+
+            let _ = concrete.list_objects().unwrap();
+            assert_eq!(
+                concrete.index_parses(),
+                warm + 1,
+                "the parent served a cached object index across a worker's whole \
+                 lifetime — a worker write would have been invisible (review OPS-1)"
+            );
+    }
+        fn worker_that_outlives_the_deadline_is_killed_as_timeout() {
+            // A near-zero worker deadline makes the parent kill the subprocess before
+            // it can answer → InvokeError::Timeout (the outer kill path, PERF-C1).
+            let demo = match demo_bytes() {
+                Some(b) => b,
+                None => {
+                    crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
+                    return;
+                }
+            };
+            let (mut pe, _dir) = match process_executor_with_host() {
+                Some(x) => x,
+                None => {
+                    require_llm_test_artifacts_or_skip("restactd binary not built");
+                    return;
+                }
+            };
+            pe.deploy("pw:slow", &demo, opts()).expect("deploy");
+            pe.set_worker_timeout_ms(1); // 1 ms: the worker cannot finish in time
+            let err = pe
+                .invoke("pw:slow", Some(VerbKind::Action), &Principal::anonymous(), b"echo hi".to_vec())
+                .expect_err("deadline");
+            assert!(matches!(err, InvokeError::Timeout), "got {err:?}");
+    }
+        /// #722 E5: a worker killed at the deadline after a set-bytes reports nothing, yet the bytes it
+        /// wrote through are reclaimed, because the parent releases the worker's pins after reaping it.
+        /// A watcher confirms the worker really wrote before it was killed, so the absence afterwards
+        /// is a reclaim and not a kill that came too early.
+        fn a_killed_workers_unreferenced_blob_is_reclaimed() {
+            let probe = {
+                let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .parent()
+                    .unwrap()
+                    .join("examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm");
+                match std::fs::read(p) {
+                    Ok(b) => b,
+                    Err(_) => {
+                        crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "obj_probe.wasm");
+                        return;
+                    }
+                }
+            };
+            let host = match host_binary() {
+                Some(h) => h,
+                None => {
+                    require_llm_test_artifacts_or_skip("restactd binary not built");
+                    return;
+                }
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+            let inner = WasmtimeExecutor::new(store.clone()).unwrap();
+            let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+            pe.set_confinement(None);
+            pe.with_test_compile_child();
+            pe.set_exe(host);
+            let mut o = opts();
+            o.limits = Limits { wall_clock_ms: 120_000, fuel: 100_000_000_000_000, ..Limits::default() };
+            pe.deploy("pw/e5:spin", &probe, o).expect("deploy");
+            let mut attrs = crate::store::Attrs::new();
+            attrs.insert("$policy".into(), serde_json::json!(r#"{"read":["public"],"write":["public"],"delete":["public"]}"#));
+            store.put_attrs("pw/e5", &attrs).expect("seed the bound object");
+
+            let text = format!("spin-{}", crate::store::sha256_hex(dir.path().to_string_lossy().as_bytes()));
+            let sha = crate::store::sha256_hex(text.as_bytes());
+            let file = crate::store::fs_store_root(dir.path()).join("blobs").join(format!("{sha}.wasm"));
+            let seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let watcher = {
+                let (file, seen, stop) = (file.clone(), seen.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                        if file.exists() {
+                            seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                })
+            };
+            // Long enough for the worker to start and write, short enough to keep the test quick; the
+            // probe then spins until the parent's deadline kills it.
+            pe.set_worker_timeout_ms(6_000);
+            let err = pe
+                .invoke("pw/e5:spin", Some(VerbKind::Action), &Principal::anonymous(), format!("setbytes-spin text/plain {text}").into_bytes())
+                .expect_err("the spinning worker is killed at the deadline");
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            watcher.join().unwrap();
+            assert!(matches!(err, InvokeError::Timeout), "got {err:?}");
+            assert!(seen.load(std::sync::atomic::Ordering::SeqCst), "the worker never wrote its blob before the kill, so the case is vacuous");
+            assert!(!store.get_attrs("pw/e5").unwrap().contains_key("$blob"), "the killed worker committed no reference");
+            assert!(!file.exists(), "the parent's release after the reap reclaimed the killed worker's blob");
+            assert!(store.blob_unbounded(&sha).unwrap().is_none(), "and the store agrees");
+    }
+        crate::tests::test_support::run_cases!(
+            reaping_a_worker_retires_the_parents_cached_object_index,
+            worker_that_outlives_the_deadline_is_killed_as_timeout,
+            a_killed_workers_unreferenced_blob_is_reclaimed,
+        );
     }
 
     /// A worker killed mid-write leaves a blob temp file named for its pid. The parent's reap removes it.
@@ -3981,48 +3996,6 @@ mod tests {
         assert!(stranger_tmp.exists(), "a temp file named for another pid must stay");
     }
 
-    #[test]
-    fn worker_wasi_sleep_forever_ends_at_the_verb_wall_limit_not_the_worker_timeout() {
-        // restact#976: a verb parked in a WASI host call (`sleep(Duration::MAX)`) is bounded
-        // today only by the worker kill. The verb's own wall limit must end it first, with the
-        // usual wall-limit error. The worker timeout is set far above the wall limit so the
-        // kill path cannot satisfy this.
-        let probe = {
-            let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .parent()
-                .unwrap()
-                .join("examples/clock-probe-sdk/target/wasm32-wasip2/release/clock_probe_sdk.wasm");
-            match std::fs::read(p) {
-                Ok(b) => b,
-                Err(_) => {
-                    crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "clock_probe_sdk.wasm");
-                    return;
-                }
-            }
-        };
-        let (mut pe, _dir) = match process_executor_with_host() {
-            Some(x) => x,
-            None => {
-                require_llm_test_artifacts_or_skip("restactd binary not built");
-                return;
-            }
-        };
-        let mut o = opts();
-        o.limits = Limits { wall_clock_ms: 1_500, ..Limits::default() };
-        pe.deploy("pw:sleep", &probe, o).expect("deploy");
-        pe.set_worker_timeout_ms(10_000);
-        let t = std::time::Instant::now();
-        let err = pe
-            .invoke("pw:sleep", Some(VerbKind::Action), &Principal::anonymous(), b"sleep:max".to_vec())
-            .expect_err("a forever sleep must not succeed");
-        let took = t.elapsed();
-        assert!(matches!(err, InvokeError::Timeout), "got {err:?}");
-        assert!(
-            took < std::time::Duration::from_secs(5),
-            "ended after {took:?}: bounded by the 10 s worker kill, not the 1500 ms verb wall limit"
-        );
-    }
-
     // ═════════════════════════════════════════════════════════════════════
     // ADR-0100 B.5 — `restact.worker.exit` under `RESTACT_ISOLATION=process`
     // (`ok`|`timeout`|`killed`|`decode-failed`, D4's closed enum). Every
@@ -4045,252 +4018,159 @@ mod tests {
     }
 
     #[test]
-    fn worker_span_records_ok_exit_class() {
-        // This was a bare `eprintln!`/`return`, so a lane
-        // missing the js-runner artifact or built host binary passed
-        // vacuously with no `RESTACT_REQUIRE_JS=1` escape hatch, unlike
-        // every sibling "required artifact" convention in this repo.
-        let js_runner = match js_runner_bytes() {
-            Some(b) => b,
-            None => {
-                require_llm_test_artifacts_or_skip("js-runner.wasm unavailable");
-                return;
-            }
-        };
-        let (pe, _dir) = match process_executor_with_host() {
-            Some(x) => x,
-            None => {
-                require_llm_test_artifacts_or_skip("restactd binary not built");
-                return;
-            }
-        };
-        pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
-        pe.deploy_source("wrk:ok", b"function invoke(i){ return i; }", js_llm_opts())
-            .expect("deploy js verb");
-
-        let workers = capture_worker_span(|| {
-            let out = pe
-                .invoke("wrk:ok", Some(VerbKind::Action), &Principal::anonymous(), b"hi".to_vec())
-                .expect("worker invoke");
-            assert_eq!(out, b"hi");
-        });
-        assert_eq!(workers.len(), 1, "expected one restact.worker span");
-        assert_eq!(
-            workers[0].fields.get("restact.worker.exit").map(String::as_str),
-            Some("ok"),
-            "got {:?}",
-            workers[0].fields
-        );
-    }
-
-    #[test]
-    fn worker_span_records_timeout_exit_class() {
-        // Same fix as `worker_span_records_ok_exit_class`
-        // above.
-        let js_runner = match js_runner_bytes() {
-            Some(b) => b,
-            None => {
-                require_llm_test_artifacts_or_skip("js-runner.wasm unavailable");
-                return;
-            }
-        };
-        let (mut pe, _dir) = match process_executor_with_host() {
-            Some(x) => x,
-            None => {
-                require_llm_test_artifacts_or_skip("restactd binary not built");
-                return;
-            }
-        };
-        pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
-        pe.deploy_source("wrk:slow", b"function invoke(i){ return i; }", js_llm_opts())
-            .expect("deploy js verb");
-        pe.set_worker_timeout_ms(1); // the worker cannot finish in 1ms
-
-        let workers = capture_worker_span(|| {
+    fn worker_wasi_sleep_forever_cases() {
+        fn worker_wasi_sleep_forever_ends_at_the_verb_wall_limit_not_the_worker_timeout() {
+            // restact#976: a verb parked in a WASI host call (`sleep(Duration::MAX)`) is bounded
+            // today only by the worker kill. The verb's own wall limit must end it first, with the
+            // usual wall-limit error. The worker timeout is set far above the wall limit so the
+            // kill path cannot satisfy this.
+            let probe = {
+                let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .parent()
+                    .unwrap()
+                    .join("examples/clock-probe-sdk/target/wasm32-wasip2/release/clock_probe_sdk.wasm");
+                match std::fs::read(p) {
+                    Ok(b) => b,
+                    Err(_) => {
+                        crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "clock_probe_sdk.wasm");
+                        return;
+                    }
+                }
+            };
+            let (mut pe, _dir) = match process_executor_with_host() {
+                Some(x) => x,
+                None => {
+                    require_llm_test_artifacts_or_skip("restactd binary not built");
+                    return;
+                }
+            };
+            let mut o = opts();
+            o.limits = Limits { wall_clock_ms: 1_500, ..Limits::default() };
+            pe.deploy("pw:sleep", &probe, o).expect("deploy");
+            pe.set_worker_timeout_ms(10_000);
+            let t = std::time::Instant::now();
             let err = pe
-                .invoke("wrk:slow", Some(VerbKind::Action), &Principal::anonymous(), b"hi".to_vec())
-                .expect_err("deadline");
+                .invoke("pw:sleep", Some(VerbKind::Action), &Principal::anonymous(), b"sleep:max".to_vec())
+                .expect_err("a forever sleep must not succeed");
+            let took = t.elapsed();
             assert!(matches!(err, InvokeError::Timeout), "got {err:?}");
-        });
-        assert_eq!(workers.len(), 1, "expected one restact.worker span");
-        assert_eq!(
-            workers[0].fields.get("restact.worker.exit").map(String::as_str),
-            Some("timeout"),
-            "got {:?}",
-            workers[0].fields
-        );
-    }
-
-    #[test]
-    fn worker_span_records_decode_failed_exit_class() {
-        // No real host binary or deploy is needed: `set_exe` redirects the
-        // spawn at `/bin/echo`, which ignores stdin, prints one bare
-        // newline to stdout, and exits 0 near-instantly — valid process
-        // exit, invalid `WireResponse` JSON.
-        if !std::path::Path::new("/bin/echo").exists() {
-            eprintln!("  (skip) /bin/echo unavailable on this machine");
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
-        let inner = WasmtimeExecutor::new(store).unwrap();
-        let mut pe =
-            ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
-        pe.set_confinement(None);
-        pe.set_exe(std::path::PathBuf::from("/bin/echo"));
-
-        let workers = capture_worker_span(|| {
-            let err = pe
-                .invoke("any:thing", None, &Principal::anonymous(), Vec::new())
-                .expect_err("garbage stdout must not decode as a WireResponse");
             assert!(
-                matches!(&err, InvokeError::Remote { code, .. } if code == "internal"),
-                "got {err:?}"
+                took < std::time::Duration::from_secs(5),
+                "ended after {took:?}: bounded by the 10 s worker kill, not the 1500 ms verb wall limit"
             );
-        });
-        assert_eq!(workers.len(), 1, "expected one restact.worker span");
-        assert_eq!(
-            workers[0].fields.get("restact.worker.exit").map(String::as_str),
-            Some("decode-failed"),
-            "got {:?}",
-            workers[0].fields
-        );
     }
+        fn worker_span_records_ok_exit_class() {
+            // This was a bare `eprintln!`/`return`, so a lane
+            // missing the js-runner artifact or built host binary passed
+            // vacuously with no `RESTACT_REQUIRE_JS=1` escape hatch, unlike
+            // every sibling "required artifact" convention in this repo.
+            let js_runner = match js_runner_bytes() {
+                Some(b) => b,
+                None => {
+                    require_llm_test_artifacts_or_skip("js-runner.wasm unavailable");
+                    return;
+                }
+            };
+            let (pe, _dir) = match process_executor_with_host() {
+                Some(x) => x,
+                None => {
+                    require_llm_test_artifacts_or_skip("restactd binary not built");
+                    return;
+                }
+            };
+            pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
+            pe.deploy_source("wrk:ok", b"function invoke(i){ return i; }", js_llm_opts())
+                .expect("deploy js verb");
 
-    /// `/bin/echo` ignores stdin and exits near-instantly, so a request
-    /// large enough to overflow the pipe's 64 KiB buffer makes the parent's
-    /// `stdin.write_all` fail with EPIPE DETERMINISTICALLY — no timing race,
-    /// unlike the small requests the sibling tests above/below send (whose
-    /// EPIPE depends on whether the child has already exited by the time
-    /// the parent writes, which is why those were found flaky under load).
-    /// A child that spawned successfully and then exited/closed its pipe
-    /// before or during the write is NOT a spawn failure; it must still be
-    /// classified from what it actually did — here, `decode-failed` (echo's
-    /// stdout is not a `WireResponse`).
-    #[test]
-    fn worker_span_records_decode_failed_exit_class_when_stdin_write_epipes_after_a_large_input() {
-        if !std::path::Path::new("/bin/echo").exists() {
-            eprintln!("  (skip) /bin/echo unavailable on this machine");
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
-        let inner = WasmtimeExecutor::new(store).unwrap();
-        let mut pe =
-            ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
-        pe.set_confinement(None);
-        pe.set_exe(std::path::PathBuf::from("/bin/echo"));
-
-        // > the pipe's 64 KiB capacity — guarantees the write blocks (or is
-        // refused) rather than completing before echo has any chance to exit.
-        let big_input = vec![b'x'; 1024 * 1024];
-        let workers = capture_worker_span(|| {
-            let err = pe
-                .invoke("any:thing", None, &Principal::anonymous(), big_input)
-                .expect_err("garbage stdout must not decode as a WireResponse");
-            assert!(
-                matches!(&err, InvokeError::Remote { code, .. } if code == "internal"),
-                "got {err:?}"
+            let workers = capture_worker_span(|| {
+                let out = pe
+                    .invoke("wrk:ok", Some(VerbKind::Action), &Principal::anonymous(), b"hi".to_vec())
+                    .expect("worker invoke");
+                assert_eq!(out, b"hi");
+            });
+            assert_eq!(workers.len(), 1, "expected one restact.worker span");
+            assert_eq!(
+                workers[0].fields.get("restact.worker.exit").map(String::as_str),
+                Some("ok"),
+                "got {:?}",
+                workers[0].fields
             );
-        });
-        assert_eq!(workers.len(), 1, "expected one restact.worker span");
-        assert_eq!(
-            workers[0].fields.get("restact.worker.exit").map(String::as_str),
-            Some("decode-failed"),
-            "an EPIPE on stdin after a successful spawn must classify from what the child \
-             actually did (decode-failed here, since the child ran and exited with garbage \
-             stdout), never spawn-failed (that means the worker never started, or the parent \
-             lost its own handle to it); got {:?}",
-            workers[0].fields
-        );
     }
+        fn worker_span_records_timeout_exit_class() {
+            // Same fix as `worker_span_records_ok_exit_class`
+            // above.
+            let js_runner = match js_runner_bytes() {
+                Some(b) => b,
+                None => {
+                    require_llm_test_artifacts_or_skip("js-runner.wasm unavailable");
+                    return;
+                }
+            };
+            let (mut pe, _dir) = match process_executor_with_host() {
+                Some(x) => x,
+                None => {
+                    require_llm_test_artifacts_or_skip("restactd binary not built");
+                    return;
+                }
+            };
+            pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
+            pe.deploy_source("wrk:slow", b"function invoke(i){ return i; }", js_llm_opts())
+                .expect("deploy js verb");
+            pe.set_worker_timeout_ms(1); // the worker cannot finish in 1ms
 
-    /// D4's `restact.worker.exit` closed enum gains `spawn-failed`, reserved
-    /// for `Command::spawn`/stdout-take/`wait`/reader-panic failures — a
-    /// process that never ran, or one whose plumbing broke before it could
-    /// produce ANY output — distinct from `decode-failed`, which means a
-    /// process exited cleanly but its stdout was not valid `WireResponse`
-    /// JSON (`worker_span_records_decode_failed_exit_class` above, via
-    /// `/bin/echo`). A stdin-write failure is NOT in `spawn-failed`'s list:
-    /// by the time a write to the child can fail, it has already spawned,
-    /// so it falls through to the wait/drain/decode path and is classified
-    /// from what it actually did instead. `set_exe` at a nonexistent path
-    /// makes `cmd.spawn()` itself fail (ENOENT) — today that arm (this file,
-    /// the `Err(e) => return (…, WorkerExit::DecodeFailed)` right after
-    /// `cmd.spawn()`) is misclassified as `decode-failed` too. RED until the
-    /// enum and that arm are split.
-    #[test]
-    fn worker_span_records_spawn_failed_exit_class_when_the_worker_binary_does_not_exist() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
-        let inner = WasmtimeExecutor::new(store).unwrap();
-        let mut pe =
-            ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
-        pe.set_confinement(None);
-        let nonexistent = dir.path().join("no-such-restactd-binary");
-        assert!(!nonexistent.exists(), "fixture bug: path must not exist");
-        pe.set_exe(nonexistent);
-
-        let workers = capture_worker_span(|| {
-            let err = pe
-                .invoke("any:thing", None, &Principal::anonymous(), Vec::new())
-                .expect_err("a nonexistent worker binary must not report success");
-            assert!(
-                matches!(&err, InvokeError::Remote { code, .. } if code == "internal"),
-                "got {err:?}"
+            let workers = capture_worker_span(|| {
+                let err = pe
+                    .invoke("wrk:slow", Some(VerbKind::Action), &Principal::anonymous(), b"hi".to_vec())
+                    .expect_err("deadline");
+                assert!(matches!(err, InvokeError::Timeout), "got {err:?}");
+            });
+            assert_eq!(workers.len(), 1, "expected one restact.worker span");
+            assert_eq!(
+                workers[0].fields.get("restact.worker.exit").map(String::as_str),
+                Some("timeout"),
+                "got {:?}",
+                workers[0].fields
             );
-        });
-        assert_eq!(workers.len(), 1, "expected one restact.worker span");
-        assert_eq!(
-            workers[0].fields.get("restact.worker.exit").map(String::as_str),
-            Some("spawn-failed"),
-            "a worker that never spawned must be classified `spawn-failed`, distinct from \
-             `decode-failed` (a clean exit with unparseable stdout); got {:?}",
-            workers[0].fields
-        );
     }
+        fn worker_span_records_decode_failed_exit_class() {
+            // No real host binary or deploy is needed: `set_exe` redirects the
+            // spawn at `/bin/echo`, which ignores stdin, prints one bare
+            // newline to stdout, and exits 0 near-instantly — valid process
+            // exit, invalid `WireResponse` JSON.
+            if !std::path::Path::new("/bin/echo").exists() {
+                eprintln!("  (skip) /bin/echo unavailable on this machine");
+                return;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+            let inner = WasmtimeExecutor::new(store).unwrap();
+            let mut pe =
+                ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+            pe.set_confinement(None);
+            pe.set_exe(std::path::PathBuf::from("/bin/echo"));
 
-    #[test]
-    fn worker_span_records_killed_exit_class_when_the_child_dies_by_signal() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
-        let inner = WasmtimeExecutor::new(store).unwrap();
-        let mut pe =
-            ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
-        pe.set_confinement(None);
-
-        // A minimal self-terminating "worker": the kernel execs it directly
-        // off its shebang line (`Command::new` passes no args), and it dies
-        // by SIGKILL of its OWN making before producing any stdout — a
-        // process death distinct from BOTH the parent's timeout-kill path
-        // AND a clean exit with unparseable stdout.
-        let killer = dir.path().join("self_kill.sh");
-        std::fs::write(&killer, "#!/bin/sh\nkill -9 $$\n").expect("write self-kill script");
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&killer).expect("stat script").permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&killer, perms).expect("chmod +x");
-        }
-        pe.set_exe(killer);
-
-        let workers = capture_worker_span(|| {
-            let err = pe
-                .invoke("any:thing", None, &Principal::anonymous(), Vec::new())
-                .expect_err("a signal-killed worker must not report success");
-            assert!(
-                matches!(&err, InvokeError::Remote { code, .. } if code == "internal"),
-                "got {err:?}"
+            let workers = capture_worker_span(|| {
+                let err = pe
+                    .invoke("any:thing", None, &Principal::anonymous(), Vec::new())
+                    .expect_err("garbage stdout must not decode as a WireResponse");
+                assert!(
+                    matches!(&err, InvokeError::Remote { code, .. } if code == "internal"),
+                    "got {err:?}"
+                );
+            });
+            assert_eq!(workers.len(), 1, "expected one restact.worker span");
+            assert_eq!(
+                workers[0].fields.get("restact.worker.exit").map(String::as_str),
+                Some("decode-failed"),
+                "got {:?}",
+                workers[0].fields
             );
-        });
-        assert_eq!(workers.len(), 1, "expected one restact.worker span");
-        assert_eq!(
-            workers[0].fields.get("restact.worker.exit").map(String::as_str),
-            Some("killed"),
-            "a child that dies by signal (not the parent's own timeout kill, not a clean exit \
-             with bad JSON) must be classified `killed`, distinct from `timeout`/`decode-failed`; \
-             got {:?}",
-            workers[0].fields
+    }
+        crate::tests::test_support::run_cases!(
+            worker_wasi_sleep_forever_ends_at_the_verb_wall_limit_not_the_worker_timeout,
+            worker_span_records_ok_exit_class,
+            worker_span_records_timeout_exit_class,
+            worker_span_records_decode_failed_exit_class,
         );
     }
 
@@ -4324,37 +4204,175 @@ mod tests {
         layer.spans_named("restact.invoke")
     }
 
-    /// Fix round 2 (Minor 2, G10): the isolated site labels a delegated request's
-    /// invoke span `delegated` (and an ordinary one by its principal's shape).
     #[test]
-    fn the_isolated_invoke_span_of_a_delegated_request_is_labelled_delegated() {
-        let Some(js_runner) = js_runner_bytes() else {
-            crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js-runner.wasm");
-            return;
-        };
-        let Some((pe, _dir)) = process_executor_with_host() else {
-            require_llm_test_artifacts_or_skip("restactd binary not built");
-            return;
-        };
-        pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
-        pe.deploy_source(
-            "wrk:kind",
-            b"function invoke(i){ return 'ok'; }",
-            js_opts_with_policy(Policy::default_for("anonymous")),
-        )
-        .expect("deploy js verb");
-        let kind = |delegated: bool| {
-            let spans = capture_invoke_span(|| {
-                crate::delegation::with_invoke_delegated(delegated, || {
-                    pe.invoke("wrk:kind", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
-                        .expect("invoke");
-                });
+    fn worker_span_records_decode_cases() {
+        /// `/bin/echo` ignores stdin and exits near-instantly, so a request
+        /// large enough to overflow the pipe's 64 KiB buffer makes the parent's
+        /// `stdin.write_all` fail with EPIPE DETERMINISTICALLY — no timing race,
+        /// unlike the small requests the sibling tests above/below send (whose
+        /// EPIPE depends on whether the child has already exited by the time
+        /// the parent writes, which is why those were found flaky under load).
+        /// A child that spawned successfully and then exited/closed its pipe
+        /// before or during the write is NOT a spawn failure; it must still be
+        /// classified from what it actually did — here, `decode-failed` (echo's
+        /// stdout is not a `WireResponse`).
+        fn worker_span_records_decode_failed_exit_class_when_stdin_write_epipes_after_a_large_input() {
+            if !std::path::Path::new("/bin/echo").exists() {
+                eprintln!("  (skip) /bin/echo unavailable on this machine");
+                return;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+            let inner = WasmtimeExecutor::new(store).unwrap();
+            let mut pe =
+                ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+            pe.set_confinement(None);
+            pe.set_exe(std::path::PathBuf::from("/bin/echo"));
+
+            // > the pipe's 64 KiB capacity — guarantees the write blocks (or is
+            // refused) rather than completing before echo has any chance to exit.
+            let big_input = vec![b'x'; 1024 * 1024];
+            let workers = capture_worker_span(|| {
+                let err = pe
+                    .invoke("any:thing", None, &Principal::anonymous(), big_input)
+                    .expect_err("garbage stdout must not decode as a WireResponse");
+                assert!(
+                    matches!(&err, InvokeError::Remote { code, .. } if code == "internal"),
+                    "got {err:?}"
+                );
             });
-            assert_eq!(spans.len(), 1);
-            spans[0].fields.get(crate::telemetry::facade::CALLER_KIND).cloned()
-        };
-        assert_eq!(kind(false).as_deref(), Some("anonymous"), "control");
-        assert_eq!(kind(true).as_deref(), Some("delegated"));
+            assert_eq!(workers.len(), 1, "expected one restact.worker span");
+            assert_eq!(
+                workers[0].fields.get("restact.worker.exit").map(String::as_str),
+                Some("decode-failed"),
+                "an EPIPE on stdin after a successful spawn must classify from what the child \
+                 actually did (decode-failed here, since the child ran and exited with garbage \
+                 stdout), never spawn-failed (that means the worker never started, or the parent \
+                 lost its own handle to it); got {:?}",
+                workers[0].fields
+            );
+    }
+        /// D4's `restact.worker.exit` closed enum gains `spawn-failed`, reserved
+        /// for `Command::spawn`/stdout-take/`wait`/reader-panic failures — a
+        /// process that never ran, or one whose plumbing broke before it could
+        /// produce ANY output — distinct from `decode-failed`, which means a
+        /// process exited cleanly but its stdout was not valid `WireResponse`
+        /// JSON (`worker_span_records_decode_failed_exit_class` above, via
+        /// `/bin/echo`). A stdin-write failure is NOT in `spawn-failed`'s list:
+        /// by the time a write to the child can fail, it has already spawned,
+        /// so it falls through to the wait/drain/decode path and is classified
+        /// from what it actually did instead. `set_exe` at a nonexistent path
+        /// makes `cmd.spawn()` itself fail (ENOENT); that arm (this file,
+        /// the `Err(e)` right after `cmd.spawn()`) must classify as
+        /// `spawn-failed`, never `decode-failed`.
+        fn worker_span_records_spawn_failed_exit_class_when_the_worker_binary_does_not_exist() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+            let inner = WasmtimeExecutor::new(store).unwrap();
+            let mut pe =
+                ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+            pe.set_confinement(None);
+            let nonexistent = dir.path().join("no-such-restactd-binary");
+            assert!(!nonexistent.exists(), "fixture bug: path must not exist");
+            pe.set_exe(nonexistent);
+
+            let workers = capture_worker_span(|| {
+                let err = pe
+                    .invoke("any:thing", None, &Principal::anonymous(), Vec::new())
+                    .expect_err("a nonexistent worker binary must not report success");
+                assert!(
+                    matches!(&err, InvokeError::Remote { code, .. } if code == "internal"),
+                    "got {err:?}"
+                );
+            });
+            assert_eq!(workers.len(), 1, "expected one restact.worker span");
+            assert_eq!(
+                workers[0].fields.get("restact.worker.exit").map(String::as_str),
+                Some("spawn-failed"),
+                "a worker that never spawned must be classified `spawn-failed`, distinct from \
+                 `decode-failed` (a clean exit with unparseable stdout); got {:?}",
+                workers[0].fields
+            );
+    }
+        fn worker_span_records_killed_exit_class_when_the_child_dies_by_signal() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+            let inner = WasmtimeExecutor::new(store).unwrap();
+            let mut pe =
+                ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+            pe.set_confinement(None);
+
+            // A minimal self-terminating "worker": the kernel execs it directly
+            // off its shebang line (`Command::new` passes no args), and it dies
+            // by SIGKILL of its OWN making before producing any stdout — a
+            // process death distinct from BOTH the parent's timeout-kill path
+            // AND a clean exit with unparseable stdout.
+            let killer = dir.path().join("self_kill.sh");
+            std::fs::write(&killer, "#!/bin/sh\nkill -9 $$\n").expect("write self-kill script");
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = std::fs::metadata(&killer).expect("stat script").permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&killer, perms).expect("chmod +x");
+            }
+            pe.set_exe(killer);
+
+            let workers = capture_worker_span(|| {
+                let err = pe
+                    .invoke("any:thing", None, &Principal::anonymous(), Vec::new())
+                    .expect_err("a signal-killed worker must not report success");
+                assert!(
+                    matches!(&err, InvokeError::Remote { code, .. } if code == "internal"),
+                    "got {err:?}"
+                );
+            });
+            assert_eq!(workers.len(), 1, "expected one restact.worker span");
+            assert_eq!(
+                workers[0].fields.get("restact.worker.exit").map(String::as_str),
+                Some("killed"),
+                "a child that dies by signal (not the parent's own timeout kill, not a clean exit \
+                 with bad JSON) must be classified `killed`, distinct from `timeout`/`decode-failed`; \
+                 got {:?}",
+                workers[0].fields
+            );
+    }
+        /// The isolated site labels a delegated request's
+        /// invoke span `delegated` (and an ordinary one by its principal's shape).
+        fn the_isolated_invoke_span_of_a_delegated_request_is_labelled_delegated() {
+            let Some(js_runner) = js_runner_bytes() else {
+                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js-runner.wasm");
+                return;
+            };
+            let Some((pe, _dir)) = process_executor_with_host() else {
+                require_llm_test_artifacts_or_skip("restactd binary not built");
+                return;
+            };
+            pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
+            pe.deploy_source(
+                "wrk:kind",
+                b"function invoke(i){ return 'ok'; }",
+                js_opts_with_policy(Policy::default_for("anonymous")),
+            )
+            .expect("deploy js verb");
+            let kind = |delegated: bool| {
+                let spans = capture_invoke_span(|| {
+                    crate::delegation::with_invoke_delegated(delegated, || {
+                        pe.invoke("wrk:kind", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
+                            .expect("invoke");
+                    });
+                });
+                assert_eq!(spans.len(), 1);
+                spans[0].fields.get(crate::telemetry::facade::CALLER_KIND).cloned()
+            };
+            assert_eq!(kind(false).as_deref(), Some("anonymous"), "control");
+            assert_eq!(kind(true).as_deref(), Some("delegated"));
+    }
+        crate::tests::test_support::run_cases!(
+            worker_span_records_decode_failed_exit_class_when_stdin_write_epipes_after_a_large_input,
+            worker_span_records_spawn_failed_exit_class_when_the_worker_binary_does_not_exist,
+            worker_span_records_killed_exit_class_when_the_child_dies_by_signal,
+            the_isolated_invoke_span_of_a_delegated_request_is_labelled_delegated,
+        );
     }
 
     /// There was no `RESTACT_ISOLATION=process` test at the HTTP seam (i.e.
@@ -4374,174 +4392,6 @@ mod tests {
         let _guard = tracing::subscriber::set_default(subscriber);
         f();
         layer.spans()
-    }
-
-    /// I4: `restact.worker` (created inside `run_in_worker`, called from
-    /// `ProcessExecutor::invoke` while the `restact.invoke` span built above
-    /// it is entered) must be a CHILD of that `restact.invoke` span — a span
-    /// id comparison, not just a name match.
-    #[test]
-    fn i4_worker_span_is_a_child_of_the_invoke_span_under_process_isolation() {
-        let js_runner = match js_runner_bytes() {
-            Some(b) => b,
-            None => {
-                require_llm_test_artifacts_or_skip("js-runner.wasm unavailable");
-                return;
-            }
-        };
-        let (pe, _dir) = match process_executor_with_host() {
-            Some(x) => x,
-            None => {
-                require_llm_test_artifacts_or_skip("restactd binary not built");
-                return;
-            }
-        };
-        pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
-        pe.deploy_source(
-            "wrk:treecheck",
-            b"function invoke(i){ return i; }",
-            js_opts_with_policy(Policy::default_for("anonymous")),
-        )
-        .expect("deploy js verb");
-
-        let spans = capture_invoke_and_worker_spans(|| {
-            let out = pe
-                .invoke("wrk:treecheck", Some(VerbKind::Action), &Principal::anonymous(), b"hi".to_vec())
-                .expect("worker invoke");
-            assert_eq!(out, b"hi");
-        });
-        let invokes: Vec<_> = spans.iter().filter(|s| s.name == "restact.invoke").collect();
-        let workers: Vec<_> = spans.iter().filter(|s| s.name == "restact.worker").collect();
-        assert_eq!(invokes.len(), 1, "captured: {spans:?}");
-        assert_eq!(workers.len(), 1, "captured: {spans:?}");
-        assert_eq!(
-            workers[0].parent,
-            Some(invokes[0].id),
-            "restact.worker must be a child of restact.invoke under process isolation; \
-             invoke.id={}, worker.parent={:?}",
-            invokes[0].id,
-            workers[0].parent
-        );
-    }
-
-    /// The verb-arm `restact.policy` pre-check (D4's documented parent of
-    /// the root `restact.invoke` — see `WasmtimeExecutor::invoke`,
-    /// `wasm_exec.rs:2742-2759`, the execute-policy re-evaluation entered
-    /// just long enough for `invoke_span` to pick it up as parent) must
-    /// exist under process isolation too, not only in the in-process
-    /// backend — `ProcessExecutor::invoke` (this file, just above) mints its
-    /// OWN `restact.policy` span for the same reason, so under
-    /// `RESTACT_ISOLATION=process` (the ADR's own tree diagram is explicitly
-    /// captioned "under process isolation") the documented parent is
-    /// present too.
-    #[test]
-    fn i4_policy_span_wraps_the_invoke_span_under_process_isolation_too() {
-        let js_runner = match js_runner_bytes() {
-            Some(b) => b,
-            None => {
-                require_llm_test_artifacts_or_skip("js-runner.wasm unavailable");
-                return;
-            }
-        };
-        let (pe, _dir) = match process_executor_with_host() {
-            Some(x) => x,
-            None => {
-                require_llm_test_artifacts_or_skip("restactd binary not built");
-                return;
-            }
-        };
-        pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
-        pe.deploy_source(
-            "wrk:policytree",
-            b"function invoke(i){ return i; }",
-            js_opts_with_policy(Policy::default_for("anonymous")),
-        )
-        .expect("deploy js verb");
-
-        let spans = capture_invoke_and_worker_spans(|| {
-            let out = pe
-                .invoke("wrk:policytree", Some(VerbKind::Action), &Principal::anonymous(), b"hi".to_vec())
-                .expect("worker invoke");
-            assert_eq!(out, b"hi");
-        });
-        let policies: Vec<_> = spans.iter().filter(|s| s.name == "restact.policy").collect();
-        let invokes: Vec<_> = spans.iter().filter(|s| s.name == "restact.invoke").collect();
-        assert_eq!(invokes.len(), 1, "captured: {spans:?}");
-        assert_eq!(
-            policies.len(),
-            1,
-            "ProcessExecutor::invoke must mint a restact.policy span (the verb-arm execute- \
-             policy pre-check) exactly like WasmtimeExecutor::invoke does, under process \
-             isolation too; captured: {spans:?}"
-        );
-        assert_eq!(
-            invokes[0].parent,
-            Some(policies[0].id),
-            "restact.invoke must be a CHILD of restact.policy (the tree diagram's documented \
-             parent), under process isolation too; policy.id={:?}, invoke.parent={:?}",
-            policies.first().map(|p| p.id),
-            invokes[0].parent
-        );
-    }
-
-    /// The pin above covers ALLOW only for the process-isolation verb-arm
-    /// `restact.policy` span — cheap to also pin DENY. An owner-only verb,
-    /// invoked by a non-owner, must still mint
-    /// exactly one `restact.policy{decision=deny}` span under process
-    /// isolation, mirroring the in-process backend's verb-arm gate.
-    #[test]
-    fn i4_policy_span_records_deny_for_an_execute_refusal_under_process_isolation() {
-        let js_runner = match js_runner_bytes() {
-            Some(b) => b,
-            None => {
-                require_llm_test_artifacts_or_skip("js-runner.wasm unavailable");
-                return;
-            }
-        };
-        let (pe, _dir) = match process_executor_with_host() {
-            Some(x) => x,
-            None => {
-                require_llm_test_artifacts_or_skip("restactd binary not built");
-                return;
-            }
-        };
-        pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
-        let owner_only = Policy {
-            owner: "alice".to_string(),
-            read: vec![crate::policy::Subject::Public],
-            execute: vec![crate::policy::Subject::Owner],
-            write: vec![crate::policy::Subject::Owner],
-        };
-        pe.deploy_source(
-            "wrk:policytreedeny",
-            b"function invoke(i){ return i; }",
-            js_opts_with_policy(owner_only),
-        )
-        .expect("deploy js verb");
-
-        let mallory = Principal { subject: Some("mallory".to_string()), ..Default::default() };
-        let spans = capture_invoke_and_worker_spans(|| {
-            let err = pe
-                .invoke("wrk:policytreedeny", Some(VerbKind::Action), &mallory, Vec::new())
-                .expect_err("a non-owner must be refused execute");
-            assert!(
-                matches!(&err, InvokeError::Remote { code, .. } if code == "forbidden"),
-                "got {err:?}"
-            );
-        });
-        let policies: Vec<_> = spans.iter().filter(|s| s.name == "restact.policy").collect();
-        assert_eq!(
-            policies.len(),
-            1,
-            "Minor 12: a DENIED verb-arm execute check must mint exactly one restact.policy \
-             span under process isolation too; captured: {spans:?}"
-        );
-        assert_eq!(
-            policies[0].fields.get("restact.policy.decision").map(String::as_str),
-            Some("deny"),
-            "got {:?}",
-            policies[0].fields
-        );
     }
 
     /// A JS-source `DeployOptions` with a caller-supplied policy and every
@@ -4571,364 +4421,540 @@ mod tests {
         }
     }
 
-    /// B1: an uncaught script-level `throw` (no host-capability tag) reaches
-    /// the parent as `Remote{code:"script-error",..}` (the js-runner's own
-    /// `run()` — `examples/js-runner/src/lib.rs` — maps a bare guest throw to
-    /// `"script-error"`, distinct from a propagated host-capability code).
-    /// Expected: `restact.invoke.outcome == "verb-error"`, matching the
-    /// in-process path's `InvokeError::Guest{..} => "verb-error"` arm. RED
-    /// today: `invoke_outcome` reports `"worker-failed"` for every `Remote`.
     #[test]
-    fn b1_invoke_outcome_is_verb_error_for_a_guest_exception_under_process_isolation() {
-        let js_runner = match js_runner_bytes() {
-            Some(b) => b,
-            None => {
-                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js-runner.wasm");
-                return;
-            }
-        };
-        let (pe, _dir) = match process_executor_with_host() {
-            Some(x) => x,
-            None => {
-                require_llm_test_artifacts_or_skip("restactd binary not built");
-                return;
-            }
-        };
-        pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
-        pe.deploy_source(
-            "wrk:throws",
-            b"function invoke(i){ throw new Error('boom'); }",
-            js_opts_with_policy(Policy::default_for("anonymous")),
-        )
-        .expect("deploy js verb");
+    fn i4_worker_span_cases() {
+        /// I4: `restact.worker` (created inside `run_in_worker`, called from
+        /// `ProcessExecutor::invoke` while the `restact.invoke` span built above
+        /// it is entered) must be a CHILD of that `restact.invoke` span — a span
+        /// id comparison, not just a name match.
+        fn i4_worker_span_is_a_child_of_the_invoke_span_under_process_isolation() {
+            let js_runner = match js_runner_bytes() {
+                Some(b) => b,
+                None => {
+                    require_llm_test_artifacts_or_skip("js-runner.wasm unavailable");
+                    return;
+                }
+            };
+            let (pe, _dir) = match process_executor_with_host() {
+                Some(x) => x,
+                None => {
+                    require_llm_test_artifacts_or_skip("restactd binary not built");
+                    return;
+                }
+            };
+            pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
+            pe.deploy_source(
+                "wrk:treecheck",
+                b"function invoke(i){ return i; }",
+                js_opts_with_policy(Policy::default_for("anonymous")),
+            )
+            .expect("deploy js verb");
 
-        let invokes = capture_invoke_span(|| {
-            let err = pe
-                .invoke("wrk:throws", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
-                .expect_err("an uncaught script throw must not report success");
-            assert!(
-                matches!(&err, InvokeError::Remote { code, .. } if code == "script-error"),
-                "got {err:?}"
+            let spans = capture_invoke_and_worker_spans(|| {
+                let out = pe
+                    .invoke("wrk:treecheck", Some(VerbKind::Action), &Principal::anonymous(), b"hi".to_vec())
+                    .expect("worker invoke");
+                assert_eq!(out, b"hi");
+            });
+            let invokes: Vec<_> = spans.iter().filter(|s| s.name == "restact.invoke").collect();
+            let workers: Vec<_> = spans.iter().filter(|s| s.name == "restact.worker").collect();
+            assert_eq!(invokes.len(), 1, "captured: {spans:?}");
+            assert_eq!(workers.len(), 1, "captured: {spans:?}");
+            assert_eq!(
+                workers[0].parent,
+                Some(invokes[0].id),
+                "restact.worker must be a child of restact.invoke under process isolation; \
+                 invoke.id={}, worker.parent={:?}",
+                invokes[0].id,
+                workers[0].parent
             );
-        });
-        assert_eq!(invokes.len(), 1, "expected one restact.invoke span");
-        assert_eq!(
-            invokes[0].fields.get("restact.invoke.outcome").map(String::as_str),
-            Some("verb-error"),
-            "got {:?}",
-            invokes[0].fields
-        );
     }
+        /// The verb-arm `restact.policy` pre-check (D4's documented parent of
+        /// the root `restact.invoke` — see `WasmtimeExecutor::invoke`,
+        /// `wasm_exec.rs:2742-2759`, the execute-policy re-evaluation entered
+        /// just long enough for `invoke_span` to pick it up as parent) must
+        /// exist under process isolation too, not only in the in-process
+        /// backend — `ProcessExecutor::invoke` (this file, just above) mints its
+        /// OWN `restact.policy` span for the same reason, so under
+        /// `RESTACT_ISOLATION=process` (the ADR's own tree diagram is explicitly
+        /// captioned "under process isolation") the documented parent is
+        /// present too.
+        fn i4_policy_span_wraps_the_invoke_span_under_process_isolation_too() {
+            let js_runner = match js_runner_bytes() {
+                Some(b) => b,
+                None => {
+                    require_llm_test_artifacts_or_skip("js-runner.wasm unavailable");
+                    return;
+                }
+            };
+            let (pe, _dir) = match process_executor_with_host() {
+                Some(x) => x,
+                None => {
+                    require_llm_test_artifacts_or_skip("restactd binary not built");
+                    return;
+                }
+            };
+            pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
+            pe.deploy_source(
+                "wrk:policytree",
+                b"function invoke(i){ return i; }",
+                js_opts_with_policy(Policy::default_for("anonymous")),
+            )
+            .expect("deploy js verb");
 
-    /// B1: a verb whose `execute` policy admits only its owner, invoked by a
-    /// different named principal, produces `InvokeError::Forbidden` inside
-    /// the worker (`wasm_exec.rs`'s execute-policy gate runs in-process
-    /// inside the child under process isolation, same as any other
-    /// invocation), which `invoke_error_parts` maps to `code:"forbidden"`.
-    /// Expected: `restact.invoke.outcome == "policy-denied"`, matching the
-    /// in-process path's `InvokeError::Forbidden(_) => "policy-denied"` arm.
-    /// RED today for the same reason as the guest-exception pin above.
-    #[test]
-    fn b1_invoke_outcome_is_policy_denied_for_an_execute_refusal_under_process_isolation() {
-        let js_runner = match js_runner_bytes() {
-            Some(b) => b,
-            None => {
-                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js-runner.wasm");
-                return;
-            }
-        };
-        let (pe, _dir) = match process_executor_with_host() {
-            Some(x) => x,
-            None => {
-                require_llm_test_artifacts_or_skip("restactd binary not built");
-                return;
-            }
-        };
-        pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
-        let owner_only = Policy {
-            owner: "alice".to_string(),
-            read: vec![crate::policy::Subject::Public],
-            execute: vec![crate::policy::Subject::Owner],
-            write: vec![crate::policy::Subject::Owner],
-        };
-        pe.deploy_source(
-            "wrk:ownersonly",
-            b"function invoke(i){ return i; }",
-            js_opts_with_policy(owner_only),
-        )
-        .expect("deploy js verb");
-
-        let mallory = Principal { subject: Some("mallory".to_string()), ..Default::default() };
-        let invokes = capture_invoke_span(|| {
-            let err = pe
-                .invoke("wrk:ownersonly", Some(VerbKind::Action), &mallory, Vec::new())
-                .expect_err("a non-owner must be refused execute");
-            assert!(
-                matches!(&err, InvokeError::Remote { code, .. } if code == "forbidden"),
-                "got {err:?}"
+            let spans = capture_invoke_and_worker_spans(|| {
+                let out = pe
+                    .invoke("wrk:policytree", Some(VerbKind::Action), &Principal::anonymous(), b"hi".to_vec())
+                    .expect("worker invoke");
+                assert_eq!(out, b"hi");
+            });
+            let policies: Vec<_> = spans.iter().filter(|s| s.name == "restact.policy").collect();
+            let invokes: Vec<_> = spans.iter().filter(|s| s.name == "restact.invoke").collect();
+            assert_eq!(invokes.len(), 1, "captured: {spans:?}");
+            assert_eq!(
+                policies.len(),
+                1,
+                "ProcessExecutor::invoke must mint a restact.policy span (the verb-arm execute- \
+                 policy pre-check) exactly like WasmtimeExecutor::invoke does, under process \
+                 isolation too; captured: {spans:?}"
             );
-        });
-        assert_eq!(invokes.len(), 1, "expected one restact.invoke span");
-        assert_eq!(
-            invokes[0].fields.get("restact.invoke.outcome").map(String::as_str),
-            Some("policy-denied"),
-            "got {:?}",
-            invokes[0].fields
-        );
+            assert_eq!(
+                invokes[0].parent,
+                Some(policies[0].id),
+                "restact.invoke must be a CHILD of restact.policy (the tree diagram's documented \
+                 parent), under process isolation too; policy.id={:?}, invoke.parent={:?}",
+                policies.first().map(|p| p.id),
+                invokes[0].parent
+            );
     }
+        /// The pin above covers ALLOW only for the process-isolation verb-arm
+        /// `restact.policy` span — cheap to also pin DENY. An owner-only verb,
+        /// invoked by a non-owner, must still mint
+        /// exactly one `restact.policy{decision=deny}` span under process
+        /// isolation, mirroring the in-process backend's verb-arm gate.
+        fn i4_policy_span_records_deny_for_an_execute_refusal_under_process_isolation() {
+            let js_runner = match js_runner_bytes() {
+                Some(b) => b,
+                None => {
+                    require_llm_test_artifacts_or_skip("js-runner.wasm unavailable");
+                    return;
+                }
+            };
+            let (pe, _dir) = match process_executor_with_host() {
+                Some(x) => x,
+                None => {
+                    require_llm_test_artifacts_or_skip("restactd binary not built");
+                    return;
+                }
+            };
+            pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
+            let owner_only = Policy {
+                owner: "alice".to_string(),
+                read: vec![crate::policy::Subject::Public],
+                execute: vec![crate::policy::Subject::Owner],
+                write: vec![crate::policy::Subject::Owner],
+            };
+            pe.deploy_source(
+                "wrk:policytreedeny",
+                b"function invoke(i){ return i; }",
+                js_opts_with_policy(owner_only),
+            )
+            .expect("deploy js verb");
 
-    /// B1: a busy loop (`while(true){}`) exhausts the worker's wasmtime fuel
-    /// (`wasmtime::Trap::OutOfFuel` → `InvokeError::OutOfFuel` →
-    /// `code:"cpu-budget"`, the same mapping `spans_tests.rs`'s in-process
-    /// `invoke_outcome_is_fuel_exhausted_on_a_busy_loop` pins). Expected:
-    /// `restact.invoke.outcome == "fuel-exhausted"`, matching the in-process
-    /// path's `OutOfFuel | BudgetExhausted | Quota(_) => "fuel-exhausted"`
-    /// arm. RED today for the same reason as the two pins above.
-    #[test]
-    fn b1_invoke_outcome_is_fuel_exhausted_on_a_busy_loop_under_process_isolation() {
-        let js_runner = match js_runner_bytes() {
-            Some(b) => b,
-            None => {
-                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js-runner.wasm");
-                return;
-            }
-        };
-        let (pe, _dir) = match process_executor_with_host() {
-            Some(x) => x,
-            None => {
-                require_llm_test_artifacts_or_skip("restactd binary not built");
-                return;
-            }
-        };
-        pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
-        pe.deploy_source(
-            "wrk:loop",
-            b"function invoke(i){ while(true){} }",
-            js_opts_with_policy(Policy::default_for("anonymous")),
-        )
-        .expect("deploy js verb");
-
-        let invokes = capture_invoke_span(|| {
-            let err = pe
-                .invoke("wrk:loop", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
-                .expect_err("a busy loop must not report success");
-            assert!(
-                matches!(&err, InvokeError::Remote { code, .. } if code == "cpu-budget"),
-                "got {err:?}"
-            );
-        });
-        assert_eq!(invokes.len(), 1, "expected one restact.invoke span");
-        assert_eq!(
-            invokes[0].fields.get("restact.invoke.outcome").map(String::as_str),
-            Some("fuel-exhausted"),
-            "got {:?}",
-            invokes[0].fields
-        );
-    }
-
-    /// B1 (confirming pin, not a defect): a genuine HOST-ERROR class remote
-    /// failure (`code:"internal"`, produced here by swapping the worker
-    /// exe to `/bin/echo` AFTER a real deploy — `verb_info` still resolves
-    /// locally so the invoke stays spanned, but the spawned "worker" emits
-    /// unparseable stdout) is the one class `"worker-failed"` legitimately
-    /// covers, both before and after B1's fix. This stays green throughout —
-    /// it exists so a future change that widens `worker-failed` to swallow
-    /// another class again is caught here, not just by the three red pins
-    /// above going green.
-    #[test]
-    fn b1_invoke_outcome_stays_worker_failed_for_a_genuine_host_error() {
-        let js_runner = match js_runner_bytes() {
-            Some(b) => b,
-            None => {
-                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js-runner.wasm");
-                return;
-            }
-        };
-        let (mut pe, _dir) = match process_executor_with_host() {
-            Some(x) => x,
-            None => {
-                require_llm_test_artifacts_or_skip("restactd binary not built");
-                return;
-            }
-        };
-        pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
-        pe.deploy_source(
-            "wrk:hosterr",
-            b"function invoke(i){ return i; }",
-            js_opts_with_policy(Policy::default_for("anonymous")),
-        )
-        .expect("deploy js verb");
-        if !std::path::Path::new("/bin/echo").exists() {
-            eprintln!("  (skip) /bin/echo unavailable on this machine");
-            return;
-        }
-        // Swap the worker exe AFTER deploy: deploy metadata lives in the
-        // parent's own store, so `verb_info` still resolves and the invoke
-        // stays spanned, but the spawned process is now /bin/echo, which
-        // ignores stdin and prints an unparseable line — a genuine
-        // decode/internal, not a verb-level failure.
-        pe.set_exe(std::path::PathBuf::from("/bin/echo"));
-
-        let invokes = capture_invoke_span(|| {
-            let err = pe
-                .invoke("wrk:hosterr", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
-                .expect_err("garbage stdout must not decode as a WireResponse");
-            assert!(
-                matches!(&err, InvokeError::Remote { code, .. } if code == "internal"),
-                "got {err:?}"
-            );
-        });
-        assert_eq!(invokes.len(), 1, "expected one restact.invoke span");
-        assert_eq!(
-            invokes[0].fields.get("restact.invoke.outcome").map(String::as_str),
-            Some("worker-failed"),
-            "got {:?}",
-            invokes[0].fields
-        );
-    }
-
-    /// The four `b1_invoke_outcome_*` pins above only
-    /// exercise a NATIVE class or a plain script-error; none of them can
-    /// distinguish "classify natively, on the fully-typed error, before it
-    /// is flattened to `code`" (B-1's real fix) from "re-derive from the
-    /// FLATTENED `code` string" (B-1's original hole) for a code REUSED by
-    /// both a real refusal and a guest forgery — `b1_invoke_outcome_is_
-    /// policy_denied_for_an_execute_refusal_under_process_isolation` above
-    /// cannot: a GENUINE forbidden also flattens to `code:"forbidden"`, so
-    /// re-deriving from `code` gives the SAME (correct) answer for it too.
-    /// This drives a GUEST that throws the exact tagged shape a real
-    /// host-capability error carries (`\u{1}restact-host-error\u{1}<code>
-    /// \u{1}<message>`, see `examples/js-runner/src/lib.rs`'s `HOST_ERR_TAG`/
-    /// `host_error_from`) WITHOUT calling anything that could produce a real
-    /// one — a guest forgery of a RESERVED code — and asserts the recorded
-    /// outcome is `verb-error`, never `policy-denied`.
-    #[test]
-    fn b1_guest_forged_forbidden_code_still_classifies_verb_error_under_process_isolation() {
-        let js_runner = match js_runner_bytes() {
-            Some(b) => b,
-            None => {
-                require_llm_test_artifacts_or_skip("js-runner.wasm unavailable");
-                return;
-            }
-        };
-        let (pe, _dir) = match process_executor_with_host() {
-            Some(x) => x,
-            None => {
-                require_llm_test_artifacts_or_skip("restactd binary not built");
-                return;
-            }
-        };
-        pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
-        pe.deploy_source(
-            "wrk:forgedforbidden",
-            b"function invoke(i){ throw new Error('\\u0001restact-host-error\\u0001forbidden\\u0001x'); }",
-            js_opts_with_policy(Policy::default_for("anonymous")),
-        )
-        .expect("deploy js verb");
-
-        let invokes = capture_invoke_span(|| {
-            let err = pe
-                .invoke(
-                    "wrk:forgedforbidden",
-                    Some(VerbKind::Action),
-                    &Principal::anonymous(),
-                    Vec::new(),
-                )
-                .expect_err("a guest-forged host error must still surface as an error");
-            assert!(
-                matches!(&err, InvokeError::Remote { code, .. } if code == "forbidden"),
-                "got {err:?}"
-            );
-        });
-        assert_eq!(invokes.len(), 1, "expected one restact.invoke span");
-        assert_eq!(
-            invokes[0].fields.get("restact.invoke.outcome").map(String::as_str),
-            Some("verb-error"),
-            "I-A: a GUEST-forged \"forbidden\" code must classify as verb-error — the worker \
-             tags its OWN Guest{{..}} natively, before flattening to `code` — never policy-denied, \
-             which is what re-deriving from the flattened `code` string would give; got {:?}",
-            invokes[0].fields
-        );
-    }
-
-    /// A worker that produced a DECODABLE `WireResponse` — it spoke the wire
-    /// protocol, unlike the decode-failure/spawn-failure/timeout paths
-    /// above, all of which never reach a worker able to classify anything —
-    /// but sent no recognized `outcome` tag is NOT given a second chance to
-    /// steer the outcome via `code`. Ruling: such a response is itself a
-    /// worker failure, classified `worker-failed` REGARDLESS of `code` —
-    /// covering both a value the old per-code fallback would have mapped to
-    /// `policy-denied` (`"forbidden"`) and one it would have mapped to
-    /// `fuel-exhausted` (`"quota"`), the two codes found exploitable under
-    /// that design (a guest could choose either string for its OWN failure
-    /// and land on a more favorable classification). Mutation: revert
-    /// `run_in_worker_inner`'s no-tag arm to fall back to `code`/`detail`
-    /// (i.e. `None` instead of `Some(WorkerFailed)`) → RED (both codes land
-    /// back on the retired per-code bucket).
-    #[test]
-    fn b1_no_wire_tag_classifies_worker_failed_regardless_of_code() {
-        let demo = match demo_bytes() {
-            Some(b) => b,
-            None => {
-                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
-                return;
-            }
-        };
-        for code in ["forbidden", "quota"] {
-            let dir = tempfile::tempdir().unwrap();
-            let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
-            let inner = WasmtimeExecutor::new(store).unwrap();
-            let mut pe =
-                ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string()))
-                    .unwrap();
-            pe.set_confinement(None);
-            pe.deploy("wrk:notag", &demo, opts()).expect("deploy");
-
-            // A minimal "worker" that speaks the wire protocol (valid,
-            // decodable `WireResponse` JSON, `ok:false`) but never sets
-            // `outcome` (the field is `#[serde(default)]`, so an absent key
-            // decodes to `None` — exactly "the wire carries no outcome
-            // tag"). The kernel execs it directly off its shebang line
-            // (`Command::new` passes no args); it ignores stdin.
-            let responder = dir.path().join("no_tag_responder.sh");
-            let reply_file = dir.path().join("no_tag_reply.bin");
-            write_framed(
-                &reply_file,
-                format!(
-                    "{{\"ok\":false,\"output_b64\":null,\"status\":500,\"code\":\"{code}\",\"detail\":\"d\",\"consumed_fuel\":0,\"events\":[]}}"
-                )
-                .as_bytes(),
-            );
-            let body = format!("#!/bin/sh\ncat '{}'\n", reply_file.display());
-            std::fs::write(&responder, body).expect("write no-tag responder script");
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mut perms =
-                    std::fs::metadata(&responder).expect("stat script").permissions();
-                perms.set_mode(0o755);
-                std::fs::set_permissions(&responder, perms).expect("chmod +x");
-            }
-            pe.set_exe(responder);
-
-            let invokes = capture_invoke_span(|| {
+            let mallory = Principal { subject: Some("mallory".to_string()), ..Default::default() };
+            let spans = capture_invoke_and_worker_spans(|| {
                 let err = pe
-                    .invoke("wrk:notag", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
-                    .expect_err("an untagged failure response must not report success");
+                    .invoke("wrk:policytreedeny", Some(VerbKind::Action), &mallory, Vec::new())
+                    .expect_err("a non-owner must be refused execute");
                 assert!(
-                    matches!(&err, InvokeError::Remote { code: c, .. } if c == code),
+                    matches!(&err, InvokeError::Remote { code, .. } if code == "forbidden"),
                     "got {err:?}"
                 );
             });
-            assert_eq!(invokes.len(), 1, "expected one restact.invoke span for code {code:?}");
+            let policies: Vec<_> = spans.iter().filter(|s| s.name == "restact.policy").collect();
+            assert_eq!(
+                policies.len(),
+                1,
+                "Minor 12: a DENIED verb-arm execute check must mint exactly one restact.policy \
+                 span under process isolation too; captured: {spans:?}"
+            );
+            assert_eq!(
+                policies[0].fields.get("restact.policy.decision").map(String::as_str),
+                Some("deny"),
+                "got {:?}",
+                policies[0].fields
+            );
+    }
+        /// B1: an uncaught script-level `throw` (no host-capability tag) reaches
+        /// the parent as `Remote{code:"script-error",..}` (the js-runner's own
+        /// `run()` — `examples/js-runner/src/lib.rs` — maps a bare guest throw to
+        /// `"script-error"`, distinct from a propagated host-capability code).
+        /// Expected: `restact.invoke.outcome == "verb-error"`, matching the
+        /// in-process path's `InvokeError::Guest{..} => "verb-error"` arm;
+        /// `invoke_outcome` must not report `"worker-failed"` for every `Remote`.
+        fn b1_invoke_outcome_is_verb_error_for_a_guest_exception_under_process_isolation() {
+            let js_runner = match js_runner_bytes() {
+                Some(b) => b,
+                None => {
+                    crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js-runner.wasm");
+                    return;
+                }
+            };
+            let (pe, _dir) = match process_executor_with_host() {
+                Some(x) => x,
+                None => {
+                    require_llm_test_artifacts_or_skip("restactd binary not built");
+                    return;
+                }
+            };
+            pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
+            pe.deploy_source(
+                "wrk:throws",
+                b"function invoke(i){ throw new Error('boom'); }",
+                js_opts_with_policy(Policy::default_for("anonymous")),
+            )
+            .expect("deploy js verb");
+
+            let invokes = capture_invoke_span(|| {
+                let err = pe
+                    .invoke("wrk:throws", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
+                    .expect_err("an uncaught script throw must not report success");
+                assert!(
+                    matches!(&err, InvokeError::Remote { code, .. } if code == "script-error"),
+                    "got {err:?}"
+                );
+            });
+            assert_eq!(invokes.len(), 1, "expected one restact.invoke span");
+            assert_eq!(
+                invokes[0].fields.get("restact.invoke.outcome").map(String::as_str),
+                Some("verb-error"),
+                "got {:?}",
+                invokes[0].fields
+            );
+    }
+        crate::tests::test_support::run_cases!(
+            i4_worker_span_is_a_child_of_the_invoke_span_under_process_isolation,
+            i4_policy_span_wraps_the_invoke_span_under_process_isolation_too,
+            i4_policy_span_records_deny_for_an_execute_refusal_under_process_isolation,
+            b1_invoke_outcome_is_verb_error_for_a_guest_exception_under_process_isolation,
+        );
+    }
+
+    #[test]
+    fn b1_invoke_outcome_cases() {
+        /// B1: a verb whose `execute` policy admits only its owner, invoked by a
+        /// different named principal, produces `InvokeError::Forbidden` inside
+        /// the worker (`wasm_exec.rs`'s execute-policy gate runs in-process
+        /// inside the child under process isolation, same as any other
+        /// invocation), which `invoke_error_parts` maps to `code:"forbidden"`.
+        /// Expected: `restact.invoke.outcome == "policy-denied"`, matching the
+        /// in-process path's `InvokeError::Forbidden(_) => "policy-denied"` arm.
+        /// Same classification rule as the guest-exception pin above.
+        fn b1_invoke_outcome_is_policy_denied_for_an_execute_refusal_under_process_isolation() {
+            let js_runner = match js_runner_bytes() {
+                Some(b) => b,
+                None => {
+                    crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js-runner.wasm");
+                    return;
+                }
+            };
+            let (pe, _dir) = match process_executor_with_host() {
+                Some(x) => x,
+                None => {
+                    require_llm_test_artifacts_or_skip("restactd binary not built");
+                    return;
+                }
+            };
+            pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
+            let owner_only = Policy {
+                owner: "alice".to_string(),
+                read: vec![crate::policy::Subject::Public],
+                execute: vec![crate::policy::Subject::Owner],
+                write: vec![crate::policy::Subject::Owner],
+            };
+            pe.deploy_source(
+                "wrk:ownersonly",
+                b"function invoke(i){ return i; }",
+                js_opts_with_policy(owner_only),
+            )
+            .expect("deploy js verb");
+
+            let mallory = Principal { subject: Some("mallory".to_string()), ..Default::default() };
+            let invokes = capture_invoke_span(|| {
+                let err = pe
+                    .invoke("wrk:ownersonly", Some(VerbKind::Action), &mallory, Vec::new())
+                    .expect_err("a non-owner must be refused execute");
+                assert!(
+                    matches!(&err, InvokeError::Remote { code, .. } if code == "forbidden"),
+                    "got {err:?}"
+                );
+            });
+            assert_eq!(invokes.len(), 1, "expected one restact.invoke span");
+            assert_eq!(
+                invokes[0].fields.get("restact.invoke.outcome").map(String::as_str),
+                Some("policy-denied"),
+                "got {:?}",
+                invokes[0].fields
+            );
+    }
+        /// B1: a busy loop (`while(true){}`) exhausts the worker's wasmtime fuel
+        /// (`wasmtime::Trap::OutOfFuel` → `InvokeError::OutOfFuel` →
+        /// `code:"cpu-budget"`, the same mapping `spans_tests.rs`'s in-process
+        /// `invoke_outcome_is_fuel_exhausted_on_a_busy_loop` pins). Expected:
+        /// `restact.invoke.outcome == "fuel-exhausted"`, matching the in-process
+        /// path's `OutOfFuel | BudgetExhausted | Quota(_) => "fuel-exhausted"`
+        /// arm, by the same rule as the two pins above.
+        fn b1_invoke_outcome_is_fuel_exhausted_on_a_busy_loop_under_process_isolation() {
+            let js_runner = match js_runner_bytes() {
+                Some(b) => b,
+                None => {
+                    crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js-runner.wasm");
+                    return;
+                }
+            };
+            let (pe, _dir) = match process_executor_with_host() {
+                Some(x) => x,
+                None => {
+                    require_llm_test_artifacts_or_skip("restactd binary not built");
+                    return;
+                }
+            };
+            pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
+            pe.deploy_source(
+                "wrk:loop",
+                b"function invoke(i){ while(true){} }",
+                js_opts_with_policy(Policy::default_for("anonymous")),
+            )
+            .expect("deploy js verb");
+
+            let invokes = capture_invoke_span(|| {
+                let err = pe
+                    .invoke("wrk:loop", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
+                    .expect_err("a busy loop must not report success");
+                assert!(
+                    matches!(&err, InvokeError::Remote { code, .. } if code == "cpu-budget"),
+                    "got {err:?}"
+                );
+            });
+            assert_eq!(invokes.len(), 1, "expected one restact.invoke span");
+            assert_eq!(
+                invokes[0].fields.get("restact.invoke.outcome").map(String::as_str),
+                Some("fuel-exhausted"),
+                "got {:?}",
+                invokes[0].fields
+            );
+    }
+        /// B1 (confirming pin, not a defect): a genuine HOST-ERROR class remote
+        /// failure (`code:"internal"`, produced here by swapping the worker
+        /// exe to `/bin/echo` AFTER a real deploy — `verb_info` still resolves
+        /// locally so the invoke stays spanned, but the spawned "worker" emits
+        /// unparseable stdout) is the one class `"worker-failed"` legitimately
+        /// covers. It exists so a future change that widens
+        /// `worker-failed` to swallow another class again is caught here, not just
+        /// by the three pins above.
+        fn b1_invoke_outcome_stays_worker_failed_for_a_genuine_host_error() {
+            let js_runner = match js_runner_bytes() {
+                Some(b) => b,
+                None => {
+                    crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Js, "js-runner.wasm");
+                    return;
+                }
+            };
+            let (mut pe, _dir) = match process_executor_with_host() {
+                Some(x) => x,
+                None => {
+                    require_llm_test_artifacts_or_skip("restactd binary not built");
+                    return;
+                }
+            };
+            pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
+            pe.deploy_source(
+                "wrk:hosterr",
+                b"function invoke(i){ return i; }",
+                js_opts_with_policy(Policy::default_for("anonymous")),
+            )
+            .expect("deploy js verb");
+            if !std::path::Path::new("/bin/echo").exists() {
+                eprintln!("  (skip) /bin/echo unavailable on this machine");
+                return;
+            }
+            // Swap the worker exe AFTER deploy: deploy metadata lives in the
+            // parent's own store, so `verb_info` still resolves and the invoke
+            // stays spanned, but the spawned process is now /bin/echo, which
+            // ignores stdin and prints an unparseable line — a genuine
+            // decode/internal, not a verb-level failure.
+            pe.set_exe(std::path::PathBuf::from("/bin/echo"));
+
+            let invokes = capture_invoke_span(|| {
+                let err = pe
+                    .invoke("wrk:hosterr", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
+                    .expect_err("garbage stdout must not decode as a WireResponse");
+                assert!(
+                    matches!(&err, InvokeError::Remote { code, .. } if code == "internal"),
+                    "got {err:?}"
+                );
+            });
+            assert_eq!(invokes.len(), 1, "expected one restact.invoke span");
             assert_eq!(
                 invokes[0].fields.get("restact.invoke.outcome").map(String::as_str),
                 Some("worker-failed"),
-                "B-1 Part A 1(b): a decodable WireResponse with code {code:?} and NO outcome tag \
-                 must classify worker-failed, never re-derived from `code` (which would leak \
-                 policy-denied/fuel-exhausted here); got {:?}",
+                "got {:?}",
                 invokes[0].fields
             );
-        }
+    }
+        crate::tests::test_support::run_cases!(
+            b1_invoke_outcome_is_policy_denied_for_an_execute_refusal_under_process_isolation,
+            b1_invoke_outcome_is_fuel_exhausted_on_a_busy_loop_under_process_isolation,
+            b1_invoke_outcome_stays_worker_failed_for_a_genuine_host_error,
+        );
+    }
+
+    #[test]
+    fn b1_guest_forged_forbidden_cases() {
+        /// The four `b1_invoke_outcome_*` pins above only
+        /// exercise a NATIVE class or a plain script-error; none of them can
+        /// distinguish "classify natively, on the fully-typed error, before it
+        /// is flattened to `code`" (the correct design) from "re-derive from the
+        /// FLATTENED `code` string" (the hole that design closes) for a code REUSED by
+        /// both a real refusal and a guest forgery — `b1_invoke_outcome_is_
+        /// policy_denied_for_an_execute_refusal_under_process_isolation` above
+        /// cannot: a GENUINE forbidden also flattens to `code:"forbidden"`, so
+        /// re-deriving from `code` gives the SAME (correct) answer for it too.
+        /// This drives a GUEST that throws the exact tagged shape a real
+        /// host-capability error carries (`\u{1}restact-host-error\u{1}<code>
+        /// \u{1}<message>`, see `examples/js-runner/src/lib.rs`'s `HOST_ERR_TAG`/
+        /// `host_error_from`) WITHOUT calling anything that could produce a real
+        /// one — a guest forgery of a RESERVED code — and asserts the recorded
+        /// outcome is `verb-error`, never `policy-denied`.
+        fn b1_guest_forged_forbidden_code_still_classifies_verb_error_under_process_isolation() {
+            let js_runner = match js_runner_bytes() {
+                Some(b) => b,
+                None => {
+                    require_llm_test_artifacts_or_skip("js-runner.wasm unavailable");
+                    return;
+                }
+            };
+            let (pe, _dir) = match process_executor_with_host() {
+                Some(x) => x,
+                None => {
+                    require_llm_test_artifacts_or_skip("restactd binary not built");
+                    return;
+                }
+            };
+            pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
+            pe.deploy_source(
+                "wrk:forgedforbidden",
+                b"function invoke(i){ throw new Error('\\u0001restact-host-error\\u0001forbidden\\u0001x'); }",
+                js_opts_with_policy(Policy::default_for("anonymous")),
+            )
+            .expect("deploy js verb");
+
+            let invokes = capture_invoke_span(|| {
+                let err = pe
+                    .invoke(
+                        "wrk:forgedforbidden",
+                        Some(VerbKind::Action),
+                        &Principal::anonymous(),
+                        Vec::new(),
+                    )
+                    .expect_err("a guest-forged host error must still surface as an error");
+                assert!(
+                    matches!(&err, InvokeError::Remote { code, .. } if code == "forbidden"),
+                    "got {err:?}"
+                );
+            });
+            assert_eq!(invokes.len(), 1, "expected one restact.invoke span");
+            assert_eq!(
+                invokes[0].fields.get("restact.invoke.outcome").map(String::as_str),
+                Some("verb-error"),
+                "I-A: a GUEST-forged \"forbidden\" code must classify as verb-error — the worker \
+                 tags its OWN Guest{{..}} natively, before flattening to `code` — never policy-denied, \
+                 which is what re-deriving from the flattened `code` string would give; got {:?}",
+                invokes[0].fields
+            );
+    }
+        /// A worker that produced a DECODABLE `WireResponse` — it spoke the wire
+        /// protocol, unlike the decode-failure/spawn-failure/timeout paths
+        /// above, all of which never reach a worker able to classify anything —
+        /// but sent no recognized `outcome` tag is NOT given a second chance to
+        /// steer the outcome via `code`. Ruling: such a response is itself a
+        /// worker failure, classified `worker-failed` REGARDLESS of `code` —
+        /// covering both a value a per-code fallback would have mapped to
+        /// `policy-denied` (`"forbidden"`) and one it would have mapped to
+        /// `fuel-exhausted` (`"quota"`), the two codes found exploitable under
+        /// that design (a guest could choose either string for its OWN failure
+        /// and land on a more favorable classification). Mutation: revert
+        /// `run_in_worker_inner`'s no-tag arm to fall back to `code`/`detail`
+        /// (i.e. `None` instead of `Some(WorkerFailed)`) → the test fails (both codes land
+        /// back on the retired per-code bucket).
+        fn b1_no_wire_tag_classifies_worker_failed_regardless_of_code() {
+            let demo = match demo_bytes() {
+                Some(b) => b,
+                None => {
+                    crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
+                    return;
+                }
+            };
+            for code in ["forbidden", "quota"] {
+                let dir = tempfile::tempdir().unwrap();
+                let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+                let inner = WasmtimeExecutor::new(store).unwrap();
+                let mut pe =
+                    ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string()))
+                        .unwrap();
+                pe.set_confinement(None);
+                pe.deploy("wrk:notag", &demo, opts()).expect("deploy");
+
+                // A minimal "worker" that speaks the wire protocol (valid,
+                // decodable `WireResponse` JSON, `ok:false`) but never sets
+                // `outcome` (the field is `#[serde(default)]`, so an absent key
+                // decodes to `None` — exactly "the wire carries no outcome
+                // tag"). The kernel execs it directly off its shebang line
+                // (`Command::new` passes no args); it ignores stdin.
+                let responder = dir.path().join("no_tag_responder.sh");
+                let reply_file = dir.path().join("no_tag_reply.bin");
+                write_framed(
+                    &reply_file,
+                    format!(
+                        "{{\"ok\":false,\"output_b64\":null,\"status\":500,\"code\":\"{code}\",\"detail\":\"d\",\"consumed_fuel\":0,\"events\":[]}}"
+                    )
+                    .as_bytes(),
+                );
+                let body = format!("#!/bin/sh\ncat '{}'\n", reply_file.display());
+                std::fs::write(&responder, body).expect("write no-tag responder script");
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mut perms =
+                        std::fs::metadata(&responder).expect("stat script").permissions();
+                    perms.set_mode(0o755);
+                    std::fs::set_permissions(&responder, perms).expect("chmod +x");
+                }
+                pe.set_exe(responder);
+
+                let invokes = capture_invoke_span(|| {
+                    let err = pe
+                        .invoke("wrk:notag", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
+                        .expect_err("an untagged failure response must not report success");
+                    assert!(
+                        matches!(&err, InvokeError::Remote { code: c, .. } if c == code),
+                        "got {err:?}"
+                    );
+                });
+                assert_eq!(invokes.len(), 1, "expected one restact.invoke span for code {code:?}");
+                assert_eq!(
+                    invokes[0].fields.get("restact.invoke.outcome").map(String::as_str),
+                    Some("worker-failed"),
+                    "B-1 Part A 1(b): a decodable WireResponse with code {code:?} and NO outcome tag \
+                     must classify worker-failed, never re-derived from `code` (which would leak \
+                     policy-denied/fuel-exhausted here); got {:?}",
+                    invokes[0].fields
+                );
+            }
+    }
+        crate::tests::test_support::run_cases!(
+            b1_guest_forged_forbidden_code_still_classifies_verb_error_under_process_isolation,
+            b1_no_wire_tag_classifies_worker_failed_regardless_of_code,
+        );
     }
     /// The parent decodes a NON-EMPTY `hook_usage` from the worker's reply and debits each entry
     /// to its registrant's ledger; an entry naming anyone who is not a deployed hook's registrant
@@ -5059,45 +5085,6 @@ mod tests {
         pe.inner.event_bus().subscribe(topic, 0).0.into_iter().map(|e| e.name).collect()
     }
 
-    /// The parent does not rely on the worker having checked the per-event cap: an over-cap event in a
-    /// reply is dropped with a warn line and never forwarded; a within-cap event in the same reply is.
-    #[test]
-    #[cfg(unix)]
-    fn the_parent_drops_a_worker_event_over_the_data_cap_and_logs_it() {
-        use tracing_subscriber::layer::SubscriberExt as _;
-        let big = format!(r#"{{"p":"{}"}}"#, "o".repeat(70 * 1024));
-        let reply = serde_json::json!({
-            "ok": true, "output_b64": "", "consumed_fuel": 0,
-            "events": [["wk/t", "over", big, true], ["wk/t", "fine", "{}", true]]
-        })
-        .to_string();
-        let (pe, _dir) = stub_worker(&reply);
-        let layer = crate::telemetry::test_capture::CaptureLayer::new();
-        let _g = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
-        let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
-        assert_eq!(replay_names(&pe, "wk/t"), vec!["fine"]);
-        let warned = layer
-            .events()
-            .into_iter()
-            .any(|e| e.level == "WARN" && e.fields.get("message").map(|m| m.contains("over the event data cap")).unwrap_or(false));
-        assert!(warned, "a warn line records the dropped event");
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn the_parent_drops_a_worker_event_on_a_topic_over_the_length_cap() {
-        let long = format!("wk/{}", "t".repeat(crate::events::MAX_TOPIC_BYTES));
-        let reply = serde_json::json!({
-            "ok": true, "output_b64": "", "consumed_fuel": 0,
-            "events": [[long, "over", "{}", true], ["wk/short", "fine", "{}", true]]
-        })
-        .to_string();
-        let (pe, _dir) = stub_worker(&reply);
-        let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
-        assert!(replay_names(&pe, &long).is_empty());
-        assert_eq!(replay_names(&pe, "wk/short"), vec!["fine"]);
-    }
-
     // ---- ADR-0156 D8: the republish drops topics deleted while the worker ran ----
 
     /// A stub worker that prints a canned reply only after the test releases it, so the test can act on the
@@ -5152,54 +5139,92 @@ mod tests {
         helper.join().expect("helper thread");
     }
 
-    /// A topic deleted while the worker ran loses the worker's events on it, lifecycle and verb alike; a topic
-    /// that was not deleted keeps its events, and one warn line gives the count.
-    #[test]
     #[cfg(unix)]
-    fn the_republish_drops_a_workers_events_on_a_topic_deleted_during_the_run() {
-        use tracing_subscriber::layer::SubscriberExt as _;
-        let reply = events_reply(serde_json::json!([
-            ["wk/del", "note", "{\"m\":\"EARLIER-INCARNATION\"}", true],
-            ["wk/del", "onChange", "{\"m\":\"EARLIER-INCARNATION\"}", false],
-            ["wk/keep", "note", "{}", true],
-            ["wk/keep", "onChange", "{}", false]
-        ]));
-        let (pe, _dir, started, go) = gated_stub_worker(&reply);
-        let (_, mut rx_del) = pe.inner.event_bus().subscribe("wk/del", 0);
-        let layer = crate::telemetry::test_capture::CaptureLayer::new();
-        let _g = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
-        tracing::callsite::rebuild_interest_cache();
-        invoke_with(&pe, started, go, |bus| delete_on(bus, "wk/del"));
-        let del = replay_names(&pe, "wk/del");
-        assert_eq!(del, vec!["onDelete"], "control: the boundary is there, and nothing of the worker's survived it: {del:?}");
-        let live: Vec<String> = drain_rx(&mut rx_del).into_iter().map(|e| e.1).collect();
-        assert_eq!(live, vec!["onDelete"], "a deleted topic's subscriber gets no gap and none of the run's events: {live:?}");
-        assert_eq!(replay_names(&pe, "wk/keep"), vec!["note", "onChange"], "control: the topic nobody deleted keeps both events");
-        let warned: Vec<String> = layer
-            .events()
-            .into_iter()
-            .filter(|e| e.level == "WARN")
-            .filter_map(|e| e.fields.get("message").cloned())
-            .filter(|m| m.contains('2') && m.to_ascii_lowercase().contains("delet"))
-            .collect();
-        assert_eq!(warned.len(), 1, "one warn line gives the number of events dropped (2) for the deleted topic: {warned:?}");
-        assert!(!warned[0].contains("EARLIER-INCARNATION"), "the line carries no event data: {warned:?}");
+    #[test]
+    fn the_parent_drops_cases() {
+        /// The parent does not rely on the worker having checked the per-event cap: an over-cap event in a
+        /// reply is dropped with a warn line and never forwarded; a within-cap event in the same reply is.
+        fn the_parent_drops_a_worker_event_over_the_data_cap_and_logs_it() {
+            use tracing_subscriber::layer::SubscriberExt as _;
+            let big = format!(r#"{{"p":"{}"}}"#, "o".repeat(70 * 1024));
+            let reply = serde_json::json!({
+                "ok": true, "output_b64": "", "consumed_fuel": 0,
+                "events": [["wk/t", "over", big, true], ["wk/t", "fine", "{}", true]]
+            })
+            .to_string();
+            let (pe, _dir) = stub_worker(&reply);
+            let layer = crate::telemetry::test_capture::CaptureLayer::new();
+            let _g = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
+            let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+            assert_eq!(replay_names(&pe, "wk/t"), vec!["fine"]);
+            let warned = layer
+                .events()
+                .into_iter()
+                .any(|e| e.level == "WARN" && e.fields.get("message").map(|m| m.contains("over the event data cap")).unwrap_or(false));
+            assert!(warned, "a warn line records the dropped event");
     }
-
-    /// The mark is taken when the worker spawns: a topic deleted before then is an earlier incarnation the
-    /// worker already saw, so its events are kept. The same events on a topic deleted during the run are not.
-    #[test]
-    #[cfg(unix)]
-    fn the_republish_keeps_events_on_a_topic_deleted_before_the_worker_spawned() {
-        let reply = events_reply(serde_json::json!([
-            ["wk/old", "note", "{}", true],
-            ["wk/mid", "note", "{}", true]
-        ]));
-        let (pe, _dir, started, go) = gated_stub_worker(&reply);
-        delete_on(&pe.inner.event_bus(), "wk/old");
-        invoke_with(&pe, started, go, |bus| delete_on(bus, "wk/mid"));
-        assert_eq!(replay_names(&pe, "wk/old"), vec!["onDelete", "note"], "a delete before the spawn does not drop the worker's events");
-        assert_eq!(replay_names(&pe, "wk/mid"), vec!["onDelete"], "control: a delete during the run does");
+        fn the_parent_drops_a_worker_event_on_a_topic_over_the_length_cap() {
+            let long = format!("wk/{}", "t".repeat(crate::events::MAX_TOPIC_BYTES));
+            let reply = serde_json::json!({
+                "ok": true, "output_b64": "", "consumed_fuel": 0,
+                "events": [[long, "over", "{}", true], ["wk/short", "fine", "{}", true]]
+            })
+            .to_string();
+            let (pe, _dir) = stub_worker(&reply);
+            let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+            assert!(replay_names(&pe, &long).is_empty());
+            assert_eq!(replay_names(&pe, "wk/short"), vec!["fine"]);
+    }
+        /// A topic deleted while the worker ran loses the worker's events on it, lifecycle and verb alike; a topic
+        /// that was not deleted keeps its events, and one warn line gives the count.
+        fn the_republish_drops_a_workers_events_on_a_topic_deleted_during_the_run() {
+            use tracing_subscriber::layer::SubscriberExt as _;
+            let reply = events_reply(serde_json::json!([
+                ["wk/del", "note", "{\"m\":\"EARLIER-INCARNATION\"}", true],
+                ["wk/del", "onChange", "{\"m\":\"EARLIER-INCARNATION\"}", false],
+                ["wk/keep", "note", "{}", true],
+                ["wk/keep", "onChange", "{}", false]
+            ]));
+            let (pe, _dir, started, go) = gated_stub_worker(&reply);
+            let (_, mut rx_del) = pe.inner.event_bus().subscribe("wk/del", 0);
+            let layer = crate::telemetry::test_capture::CaptureLayer::new();
+            let _g = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
+            tracing::callsite::rebuild_interest_cache();
+            invoke_with(&pe, started, go, |bus| delete_on(bus, "wk/del"));
+            let del = replay_names(&pe, "wk/del");
+            assert_eq!(del, vec!["onDelete"], "control: the boundary is there, and nothing of the worker's survived it: {del:?}");
+            let live: Vec<String> = drain_rx(&mut rx_del).into_iter().map(|e| e.1).collect();
+            assert_eq!(live, vec!["onDelete"], "a deleted topic's subscriber gets no gap and none of the run's events: {live:?}");
+            assert_eq!(replay_names(&pe, "wk/keep"), vec!["note", "onChange"], "control: the topic nobody deleted keeps both events");
+            let warned: Vec<String> = layer
+                .events()
+                .into_iter()
+                .filter(|e| e.level == "WARN")
+                .filter_map(|e| e.fields.get("message").cloned())
+                .filter(|m| m.contains('2') && m.to_ascii_lowercase().contains("delet"))
+                .collect();
+            assert_eq!(warned.len(), 1, "one warn line gives the number of events dropped (2) for the deleted topic: {warned:?}");
+            assert!(!warned[0].contains("EARLIER-INCARNATION"), "the line carries no event data: {warned:?}");
+    }
+        /// The mark is taken when the worker spawns: a topic deleted before then is an earlier incarnation the
+        /// worker already saw, so its events are kept. The same events on a topic deleted during the run are not.
+        fn the_republish_keeps_events_on_a_topic_deleted_before_the_worker_spawned() {
+            let reply = events_reply(serde_json::json!([
+                ["wk/old", "note", "{}", true],
+                ["wk/mid", "note", "{}", true]
+            ]));
+            let (pe, _dir, started, go) = gated_stub_worker(&reply);
+            delete_on(&pe.inner.event_bus(), "wk/old");
+            invoke_with(&pe, started, go, |bus| delete_on(bus, "wk/mid"));
+            assert_eq!(replay_names(&pe, "wk/old"), vec!["onDelete", "note"], "a delete before the spawn does not drop the worker's events");
+            assert_eq!(replay_names(&pe, "wk/mid"), vec!["onDelete"], "control: a delete during the run does");
+    }
+        crate::tests::test_support::run_cases!(
+            the_parent_drops_a_worker_event_over_the_data_cap_and_logs_it,
+            the_parent_drops_a_worker_event_on_a_topic_over_the_length_cap,
+            the_republish_drops_a_workers_events_on_a_topic_deleted_during_the_run,
+            the_republish_keeps_events_on_a_topic_deleted_before_the_worker_spawned,
+        );
     }
 
     // ---- ADR-0158 D8: the republish drops events on a topic whose authorization floor moved during the run ----
@@ -5254,57 +5279,6 @@ mod tests {
         out
     }
 
-    /// A topic whose authorization floor reaches the dispatch high-water while the worker runs loses the
-    /// worker's events on it, lifecycle and verb alike, because the parent cannot tell which were published
-    /// under the old authority. Its live subscribers get one seq-0 `gap` for the lot, nothing is retained, and
-    /// a topic whose floor did not move keeps its events and gets no gap.
-    /// Kills: a republish that ignores the floor (both events reach the subscriber); one gap per dropped
-    /// event; a gap for the untouched topic; a retained gap.
-    #[test]
-    #[cfg(unix)]
-    fn the_republish_drops_a_workers_events_on_a_topic_whose_floor_moved_during_the_run() {
-        let reply = events_reply(serde_json::json!([
-            ["wk/pol", "note", "{\"m\":\"PRE-CHANGE\"}", true],
-            ["wk/pol", "onChange", "{\"m\":\"PRE-CHANGE\"}", false],
-            ["wk/ok", "note", "{}", true]
-        ]));
-        let (pe, _dir, started, go, store) = gated_stub_worker_with_store(&reply);
-        let bus = pe.inner.event_bus();
-        let (_, mut rx_pol) = bus.subscribe("wk/pol", 0);
-        let (_, mut rx_ok) = bus.subscribe("wk/ok", 0);
-        let floor_written = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let seen = floor_written.clone();
-        invoke_with(&pe, started, go, move |bus| {
-            mark_floor(&store, bus, "wk/pol");
-            seen.store(true, std::sync::atomic::Ordering::SeqCst);
-        });
-        assert!(floor_written.load(std::sync::atomic::Ordering::SeqCst), "the intercept did not fire: the mark was never committed during the run");
-        assert_eq!(replay_names(&pe, "wk/pol"), Vec::<String>::new(), "the worker's events on the moved topic were republished or the gap was retained");
-        let pol = drain_rx(&mut rx_pol);
-        assert_eq!(pol.len(), 1, "the live subscriber gets exactly one frame for the dropped run: {pol:?}");
-        assert_eq!(pol[0], (0, "gap".to_string()), "and it is the bus's seq-0 gap: {pol:?}");
-        assert_eq!(replay_names(&pe, "wk/ok"), vec!["note"], "control: the topic whose floor did not move keeps its event");
-        assert_eq!(drain_rx(&mut rx_ok).iter().map(|e| e.1.as_str()).collect::<Vec<_>>(), vec!["note"], "control: and its subscriber gets no gap");
-    }
-
-    /// A floor below the dispatch high-water belongs to a change the worker had already seen when it was
-    /// dispatched, so what it publishes afterwards is republished as before and no gap is sent.
-    /// Kills: a drop on any non-zero floor.
-    #[test]
-    #[cfg(unix)]
-    fn the_republish_keeps_a_workers_events_when_the_floor_is_below_the_dispatch_mark() {
-        let reply = events_reply(serde_json::json!([["wk/pol", "note", "{}", true], ["wk/pol", "onChange", "{}", false]]));
-        let (pe, _dir, started, go, store) = gated_stub_worker_with_store(&reply);
-        let bus = pe.inner.event_bus();
-        mark_floor(&store, &bus, "wk/pol");
-        bus.publish("wk/elsewhere", "advance", "{}");
-        let (_, mut rx) = bus.subscribe("wk/pol", 0);
-        invoke_with(&pe, started, go, |_| {});
-        assert_eq!(replay_names(&pe, "wk/pol"), vec!["note", "onChange"], "a change before the dispatch must not drop the worker's events");
-        let live: Vec<String> = drain_rx(&mut rx).into_iter().map(|e| e.1).collect();
-        assert_eq!(live, vec!["note", "onChange"], "and the subscriber gets them with no gap: {live:?}");
-    }
-
     // ---- ADR-0158 D7/D11: a run's events on a topic its own commit or a concurrent change marked are dropped ----
 
     /// Store a worker's `pending` mark on `topic` as its commit would, qualified by the parent's epoch.
@@ -5341,269 +5315,198 @@ mod tests {
         (crate::replay_floor::is_pending(&v), seq)
     }
 
-    /// A real authorization change lands on the topic a run reports a `pending` mark for, while the run is
-    /// under way. Whatever the run published there may predate that change, and the parent cannot say which,
-    /// so all of it is dropped and the subscribers get one gap. The reported topic is no exception.
-    /// Kills: a republish that exempts the topics a run reports `pending` marks for (the run's events are
-    /// delivered above a mark that postdates its dispatch).
-    #[test]
     #[cfg(unix)]
-    fn the_republish_drops_events_on_its_own_pending_topic_when_a_real_mark_overwrote_it() {
-        let (pe, _dir, started, go, store) = gated_stub_worker_with_store(&pending_reply());
-        let bus = pe.inner.event_bus();
-        bus.publish("wk/elsewhere", "advance", "{}");
-        let before = bus.replay_mark().unwrap().1;
-        store_pending(&store, &bus, "wk/pp");
-        let (_, mut rx_pp) = bus.subscribe("wk/pp", 0);
-        let (_, mut rx_ok) = bus.subscribe("wk/ok", 0);
-        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let seen = fired.clone();
-        let st = store.clone();
-        invoke_with(&pe, started, go, move |bus| {
-            mark_floor(&st, bus, "wk/pp");
-            seen.store(true, std::sync::atomic::Ordering::SeqCst);
-        });
-        assert!(fired.load(std::sync::atomic::Ordering::SeqCst), "the intercept did not fire: no real mark landed during the run");
-        let (pending, seq) = stored_mark(&store, "wk/pp");
-        assert!(!pending && seq > before, "setup: the real mark replaced the pending one (pending={pending}, seq={seq}, before={before})");
-        assert_eq!(replay_names(&pe, "wk/pp"), Vec::<String>::new(), "the run's events above a concurrent real mark were republished");
-        let pp = drain_rx(&mut rx_pp);
-        assert_eq!(pp, vec![(0, "gap".to_string())], "the subscriber gets one gap for the dropped run: {pp:?}");
-        assert_eq!(replay_names(&pe, "wk/ok"), vec!["note"], "control: a topic nobody marked keeps its event");
-        assert_eq!(drain_rx(&mut rx_ok).len(), 1, "control: and gets no gap");
-    }
-
-    /// The run's own commit stored `pending`. Everything the run published on that topic is dropped, its
-    /// `onChange` included, the parent dates the commit with a real mark, and the next run on the topic, which
-    /// is dispatched after that mark, keeps its events.
-    /// Kills: the exemption for a reported `pending` topic; a dating mark the next run's dispatch can equal.
     #[test]
-    #[cfg(unix)]
-    fn the_republish_drops_events_on_a_topic_the_run_itself_marked() {
-        let (pe, _dir, started, go, store) = gated_stub_worker_with_store(&pending_reply());
-        let bus = pe.inner.event_bus();
-        bus.publish("wk/elsewhere", "advance", "{}");
-        let before = bus.replay_mark().unwrap().1;
-        store_pending(&store, &bus, "wk/pp");
-        let (_, mut rx_pp) = bus.subscribe("wk/pp", 0);
-        let (_, mut rx_ok) = bus.subscribe("wk/ok", 0);
-        invoke_with(&pe, started, go, |_| {});
-        assert_eq!(replay_names(&pe, "wk/ok"), vec!["note"], "setup: the run's reply was republished (control topic)");
-        assert_eq!(drain_rx(&mut rx_ok).len(), 1, "control: the untouched topic gets no gap");
-        assert_eq!(replay_names(&pe, "wk/pp"), Vec::<String>::new(), "the run's own events on the topic its commit marked were republished");
-        let pp = drain_rx(&mut rx_pp);
-        assert_eq!(pp, vec![(0, "gap".to_string())], "one gap, and neither the note nor the onChange: {pp:?}");
-        let (pending, seq) = stored_mark(&store, "wk/pp");
-        assert!(!pending, "the parent dated the commit with a real mark");
-        assert!(seq > before, "and it is above everything published before the run ({seq} <= {before})");
-        // The same reply again: no new change, no pending, so this run is dispatched after the mark.
-        let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
-        assert_eq!(replay_names(&pe, "wk/pp"), vec!["note", "onChange"], "a later run on the topic is dispatched after the dating mark and keeps its events");
-        let again: Vec<String> = drain_rx(&mut rx_pp).into_iter().map(|e| e.1).collect();
-        assert_eq!(again, vec!["note", "onChange"], "and its subscriber gets them, with no gap: {again:?}");
+    fn the_republish_cases() {
+        /// A topic whose authorization floor reaches the dispatch high-water while the worker runs loses the
+        /// worker's events on it, lifecycle and verb alike, because the parent cannot tell which were published
+        /// under the old authority. Its live subscribers get one seq-0 `gap` for the lot, nothing is retained, and
+        /// a topic whose floor did not move keeps its events and gets no gap.
+        /// Kills: a republish that ignores the floor (both events reach the subscriber); one gap per dropped
+        /// event; a gap for the untouched topic; a retained gap.
+        fn the_republish_drops_a_workers_events_on_a_topic_whose_floor_moved_during_the_run() {
+            let reply = events_reply(serde_json::json!([
+                ["wk/pol", "note", "{\"m\":\"PRE-CHANGE\"}", true],
+                ["wk/pol", "onChange", "{\"m\":\"PRE-CHANGE\"}", false],
+                ["wk/ok", "note", "{}", true]
+            ]));
+            let (pe, _dir, started, go, store) = gated_stub_worker_with_store(&reply);
+            let bus = pe.inner.event_bus();
+            let (_, mut rx_pol) = bus.subscribe("wk/pol", 0);
+            let (_, mut rx_ok) = bus.subscribe("wk/ok", 0);
+            let floor_written = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let seen = floor_written.clone();
+            invoke_with(&pe, started, go, move |bus| {
+                mark_floor(&store, bus, "wk/pol");
+                seen.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            assert!(floor_written.load(std::sync::atomic::Ordering::SeqCst), "the intercept did not fire: the mark was never committed during the run");
+            assert_eq!(replay_names(&pe, "wk/pol"), Vec::<String>::new(), "the worker's events on the moved topic were republished or the gap was retained");
+            let pol = drain_rx(&mut rx_pol);
+            assert_eq!(pol.len(), 1, "the live subscriber gets exactly one frame for the dropped run: {pol:?}");
+            assert_eq!(pol[0], (0, "gap".to_string()), "and it is the bus's seq-0 gap: {pol:?}");
+            assert_eq!(replay_names(&pe, "wk/ok"), vec!["note"], "control: the topic whose floor did not move keeps its event");
+            assert_eq!(drain_rx(&mut rx_ok).iter().map(|e| e.1.as_str()).collect::<Vec<_>>(), vec!["note"], "control: and its subscriber gets no gap");
     }
-
-    /// Another run's parent dates the same `pending` mark while this run is under way. The mark it stamps is
-    /// a real one above this run's dispatch, so this run's events there are dropped too.
-    /// Kills: the exemption, on the second interleaving that overwrites the reported `pending`.
-    #[test]
-    #[cfg(unix)]
-    fn the_republish_drops_events_when_another_runs_parent_dated_the_pending_during_the_run() {
-        let (pe, _dir, started, go, store) = gated_stub_worker_with_store(&pending_reply());
-        let bus = pe.inner.event_bus();
-        bus.publish("wk/elsewhere", "advance", "{}");
-        store_pending(&store, &bus, "wk/pp");
-        let (_, mut rx_pp) = bus.subscribe("wk/pp", 0);
-        let pe = Arc::new(pe);
-        let other = pe.clone();
-        let dated = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let seen = dated.clone();
-        let helper = std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-            while !started.exists() {
-                assert!(std::time::Instant::now() < deadline, "the stub worker never started (the intercept did not fire)");
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            other.inner.replace_pending_replay_floor("wk/pp");
-            seen.store(true, std::sync::atomic::Ordering::SeqCst);
-            std::fs::write(go, "").unwrap();
-        });
-        let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
-        helper.join().expect("helper thread");
-        assert!(dated.load(std::sync::atomic::Ordering::SeqCst), "the intercept did not fire: no other parent dated the mark");
-        assert!(!stored_mark(&store, "wk/pp").0, "setup: the mark is a real one now");
-        assert_eq!(replay_names(&pe, "wk/pp"), Vec::<String>::new(), "the run's events above the other parent's mark were republished");
-        let pp = drain_rx(&mut rx_pp);
-        assert_eq!(pp, vec![(0, "gap".to_string())], "one gap for the dropped run: {pp:?}");
-        assert_eq!(replay_names(&pe, "wk/ok"), vec!["note"], "control: the untouched topic keeps its event");
+        /// A floor below the dispatch high-water belongs to a change the worker had already seen when it was
+        /// dispatched, so what it publishes afterwards is republished as before and no gap is sent.
+        /// Kills: a drop on any non-zero floor.
+        fn the_republish_keeps_a_workers_events_when_the_floor_is_below_the_dispatch_mark() {
+            let reply = events_reply(serde_json::json!([["wk/pol", "note", "{}", true], ["wk/pol", "onChange", "{}", false]]));
+            let (pe, _dir, started, go, store) = gated_stub_worker_with_store(&reply);
+            let bus = pe.inner.event_bus();
+            mark_floor(&store, &bus, "wk/pol");
+            bus.publish("wk/elsewhere", "advance", "{}");
+            let (_, mut rx) = bus.subscribe("wk/pol", 0);
+            invoke_with(&pe, started, go, |_| {});
+            assert_eq!(replay_names(&pe, "wk/pol"), vec!["note", "onChange"], "a change before the dispatch must not drop the worker's events");
+            let live: Vec<String> = drain_rx(&mut rx).into_iter().map(|e| e.1).collect();
+            assert_eq!(live, vec!["note", "onChange"], "and the subscriber gets them with no gap: {live:?}");
     }
-
-    /// A run publishes for the reader the topic had, then its commit hands the topic to another. Nothing it
-    /// published reaches the bus, so no tap, ring or receiver can show it to a reader who was not one then; the
-    /// subscriber who can read the topic now gets one gap.
-    /// Kills: a republish that hands the pre-commit event to `fan_out` once the commit is stored.
-    #[test]
-    #[cfg(unix)]
-    fn an_isolated_runs_pre_commit_event_never_reaches_the_bus_after_its_own_commit() {
-        let reply = serde_json::json!({
-            "ok": true, "output_b64": "", "consumed_fuel": 0,
-            "events": [["room/x", "note", "{\"m\":\"PLAN-FOR-BOB\"}", true], ["room/x", "onChange", "{}", false], ["room/ok", "note", "{}", true]],
-            "pending_marks": ["room/x"]
-        })
-        .to_string();
-        let (pe, _dir, started, go, store) = gated_stub_worker_with_store(&reply);
-        let bus = pe.inner.event_bus();
-        let mut attrs = store.get_attrs("room/x").unwrap();
-        let rec = serde_json::json!({"read": ["owner", "prop:team"], "write": ["owner"], "delete": ["owner"]});
-        attrs.insert("$policy".to_string(), rec.to_string().into());
-        attrs.insert("team".to_string(), "bob".into());
-        store.put_attrs("room/x", &attrs).unwrap();
-        let mut tap = bus.tap_subscribe();
-        let (_, mut rx) = bus.subscribe("room/x", 0);
-        let st = store.clone();
-        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let seen = fired.clone();
-        invoke_with(&pe, started, go, move |bus| {
-            // The worker's commit: the new team, and `pending` because it cannot read the parent's counter.
-            let mut a = st.get_attrs("room/x").unwrap();
-            a.insert("team".to_string(), "carol".into());
-            st.put_attrs("room/x", &a).unwrap();
-            store_pending(&st, bus, "room/x");
-            seen.store(true, std::sync::atomic::Ordering::SeqCst);
-        });
-        assert!(fired.load(std::sync::atomic::Ordering::SeqCst), "the intercept did not fire: the worker's commit never landed");
-        let mut tapped = Vec::new();
-        while let Ok(ev) = tap.try_recv() {
-            tapped.push((ev.topic, ev.name));
-        }
-        assert!(tapped.contains(&("room/ok".to_string(), "note".to_string())), "control: the run's event on an unmarked topic reached the tap: {tapped:?}");
-        assert!(!tapped.iter().any(|(t, _)| t == "room/x"), "an event of the run on the handed-over topic reached the tap: {tapped:?}");
-        assert_eq!(replay_names(&pe, "room/x"), Vec::<String>::new(), "the topic's ring holds an event of the run");
-        assert_eq!(drain_rx(&mut rx), vec![(0, "gap".to_string())], "the subscriber holds only the gap");
+        /// A real authorization change lands on the topic a run reports a `pending` mark for, while the run is
+        /// under way. Whatever the run published there may predate that change, and the parent cannot say which,
+        /// so all of it is dropped and the subscribers get one gap. The reported topic is no exception.
+        /// Kills: a republish that exempts the topics a run reports `pending` marks for (the run's events are
+        /// delivered above a mark that postdates its dispatch).
+        fn the_republish_drops_events_on_its_own_pending_topic_when_a_real_mark_overwrote_it() {
+            let (pe, _dir, started, go, store) = gated_stub_worker_with_store(&pending_reply());
+            let bus = pe.inner.event_bus();
+            bus.publish("wk/elsewhere", "advance", "{}");
+            let before = bus.replay_mark().unwrap().1;
+            store_pending(&store, &bus, "wk/pp");
+            let (_, mut rx_pp) = bus.subscribe("wk/pp", 0);
+            let (_, mut rx_ok) = bus.subscribe("wk/ok", 0);
+            let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let seen = fired.clone();
+            let st = store.clone();
+            invoke_with(&pe, started, go, move |bus| {
+                mark_floor(&st, bus, "wk/pp");
+                seen.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            assert!(fired.load(std::sync::atomic::Ordering::SeqCst), "the intercept did not fire: no real mark landed during the run");
+            let (pending, seq) = stored_mark(&store, "wk/pp");
+            assert!(!pending && seq > before, "setup: the real mark replaced the pending one (pending={pending}, seq={seq}, before={before})");
+            assert_eq!(replay_names(&pe, "wk/pp"), Vec::<String>::new(), "the run's events above a concurrent real mark were republished");
+            let pp = drain_rx(&mut rx_pp);
+            assert_eq!(pp, vec![(0, "gap".to_string())], "the subscriber gets one gap for the dropped run: {pp:?}");
+            assert_eq!(replay_names(&pe, "wk/ok"), vec!["note"], "control: a topic nobody marked keeps its event");
+            assert_eq!(drain_rx(&mut rx_ok).len(), 1, "control: and gets no gap");
     }
-
-    /// On PostgreSQL a delete a PEER committed while the worker ran is not on this node's bus yet, so the
-    /// republish asks the database: the worker's events on that topic are dropped, a topic nobody deleted keeps
-    /// its events.
-    /// Kills: a republish that trusts only the local bus (the peer's delete is invisible to it).
-    #[test]
-    #[cfg(all(unix, feature = "postgres"))]
-    fn pg_the_republish_drops_events_on_a_topic_a_peer_deleted_during_the_run() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) else {
-            assert!(
-                std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
-                "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
-            );
-            eprintln!("SKIP the PostgreSQL republish test: RESTACT_DATABASE_URL unset");
-            return;
-        };
-        let _shared = crate::tests::grants_tests::PG_SHARED.read().unwrap_or_else(|e| e.into_inner());
-        let _scope = crate::pg::test_support::scope_for(2, 0);
-        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        let (del, keep) = (format!("wkpg{n}/del"), format!("wkpg{n}/keep"));
-        let pg = crate::pg::test_support::connect(&url).expect("connect the parent's backend");
-        let peer = crate::pg::test_support::connect(&url).expect("connect the peer's backend");
-        let dir = tempfile::tempdir().unwrap();
-        let reply = events_reply(serde_json::json!([
-            [del, "note", "{\"m\":\"EARLIER-INCARNATION\"}", true],
-            [del, "onChange", "{}", false],
-            [keep, "note", "{}", true]
-        ]));
-        let body = dir.path().join("reply.json");
-        write_framed(&body, reply.as_bytes());
-        let (started, go) = (dir.path().join("started"), dir.path().join("go"));
-        let script = dir.path().join("stub-worker.sh");
-        std::fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\ntouch '{}'; i=0; while [ ! -f '{}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done; cat '{}'\n",
-                started.display(),
-                go.display(),
-                body.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let inner = WasmtimeExecutor::new(pg.store.clone()).unwrap();
-        inner.event_bus().set_transport(pg.event_transport.clone());
-        let mut pe = ProcessExecutor::new(inner, None).unwrap();
-        pe.set_confinement(None);
-        pe.set_exe(script);
-
-        let peer_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let slot = peer_seq.clone();
-        let peer_del = del.clone();
-        invoke_with(&pe, started, go, move |_bus| {
-            let set = crate::policy::PreDeleteRead::from_atoms(vec![]);
-            slot.store(crate::events::EventTransport::publish(&*peer.event_transport, &peer_del, "onDelete", "{}", Some(&set)), std::sync::atomic::Ordering::SeqCst);
-        });
-        assert!(peer_seq.load(std::sync::atomic::Ordering::SeqCst) > 0, "setup: the peer committed its delete during the run (the intercept fired)");
-        let del_names = replay_names(&pe, &del);
-        assert!(
-            del_names.iter().all(|n| n == "onDelete"),
-            "the worker's events on a topic a peer deleted during the run were republished: {del_names:?}"
+        /// The run's own commit stored `pending`. Everything the run published on that topic is dropped, its
+        /// `onChange` included, the parent dates the commit with a real mark, and the next run on the topic, which
+        /// is dispatched after that mark, keeps its events.
+        /// Kills: the exemption for a reported `pending` topic; a dating mark the next run's dispatch can equal.
+        fn the_republish_drops_events_on_a_topic_the_run_itself_marked() {
+            let (pe, _dir, started, go, store) = gated_stub_worker_with_store(&pending_reply());
+            let bus = pe.inner.event_bus();
+            bus.publish("wk/elsewhere", "advance", "{}");
+            let before = bus.replay_mark().unwrap().1;
+            store_pending(&store, &bus, "wk/pp");
+            let (_, mut rx_pp) = bus.subscribe("wk/pp", 0);
+            let (_, mut rx_ok) = bus.subscribe("wk/ok", 0);
+            invoke_with(&pe, started, go, |_| {});
+            assert_eq!(replay_names(&pe, "wk/ok"), vec!["note"], "setup: the run's reply was republished (control topic)");
+            assert_eq!(drain_rx(&mut rx_ok).len(), 1, "control: the untouched topic gets no gap");
+            assert_eq!(replay_names(&pe, "wk/pp"), Vec::<String>::new(), "the run's own events on the topic its commit marked were republished");
+            let pp = drain_rx(&mut rx_pp);
+            assert_eq!(pp, vec![(0, "gap".to_string())], "one gap, and neither the note nor the onChange: {pp:?}");
+            let (pending, seq) = stored_mark(&store, "wk/pp");
+            assert!(!pending, "the parent dated the commit with a real mark");
+            assert!(seq > before, "and it is above everything published before the run ({seq} <= {before})");
+            // The same reply again: no new change, no pending, so this run is dispatched after the mark.
+            let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+            assert_eq!(replay_names(&pe, "wk/pp"), vec!["note", "onChange"], "a later run on the topic is dispatched after the dating mark and keeps its events");
+            let again: Vec<String> = drain_rx(&mut rx_pp).into_iter().map(|e| e.1).collect();
+            assert_eq!(again, vec!["note", "onChange"], "and its subscriber gets them, with no gap: {again:?}");
+    }
+        crate::tests::test_support::run_cases!(
+            the_republish_drops_a_workers_events_on_a_topic_whose_floor_moved_during_the_run,
+            the_republish_keeps_a_workers_events_when_the_floor_is_below_the_dispatch_mark,
+            the_republish_drops_events_on_its_own_pending_topic_when_a_real_mark_overwrote_it,
+            the_republish_drops_events_on_a_topic_the_run_itself_marked,
         );
-        assert_eq!(replay_names(&pe, &keep), vec!["note"], "control: a topic nobody deleted keeps its event");
     }
 
-    /// A delete a peer committed BEFORE the worker spawned is an earlier incarnation: the mark is the node's
-    /// head, so the database check does not count it and the worker's events are kept.
-    /// Kills: a mark that is 0 on a node whose listener has not drained (every old delete reads as new).
+    #[cfg(unix)]
     #[test]
-    #[cfg(all(unix, feature = "postgres"))]
-    fn pg_the_republish_keeps_events_on_a_topic_a_peer_deleted_before_the_worker_spawned() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) else {
-            assert!(
-                std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
-                "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
-            );
-            eprintln!("SKIP the PostgreSQL republish test: RESTACT_DATABASE_URL unset");
-            return;
-        };
-        let _shared = crate::tests::grants_tests::PG_SHARED.read().unwrap_or_else(|e| e.into_inner());
-        let _scope = crate::pg::test_support::scope_for(2, 0);
-        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        let (del, keep) = (format!("wkpgb{n}/del"), format!("wkpgb{n}/keep"));
-        let pg = crate::pg::test_support::connect(&url).expect("connect the parent's backend");
-        let peer = crate::pg::test_support::connect(&url).expect("connect the peer's backend");
-        let dir = tempfile::tempdir().unwrap();
-        let reply = events_reply(serde_json::json!([
-            [del, "note", "{\"m\":\"EARLIER-INCARNATION\"}", true],
-            [del, "onChange", "{}", false],
-            [keep, "note", "{}", true]
-        ]));
-        let body = dir.path().join("reply.json");
-        write_framed(&body, reply.as_bytes());
-        let (started, go) = (dir.path().join("started"), dir.path().join("go"));
-        let script = dir.path().join("stub-worker.sh");
-        std::fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\ntouch '{}'; i=0; while [ ! -f '{}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done; cat '{}'\n",
-                started.display(),
-                go.display(),
-                body.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let inner = WasmtimeExecutor::new(pg.store.clone()).unwrap();
-        inner.event_bus().set_transport(pg.event_transport.clone());
-        let mut pe = ProcessExecutor::new(inner, None).unwrap();
-        pe.set_confinement(None);
-        pe.set_exe(script);
-
-        let set = crate::policy::PreDeleteRead::from_atoms(vec![]);
-        let peer_seq = crate::events::EventTransport::publish(&*peer.event_transport, &del, "onDelete", "{}", Some(&set));
-        assert!(peer_seq > 0, "setup: the peer committed its delete before the spawn");
-        use crate::events::EventTransport as _;
-        pe.inner.event_bus().note_head(pg.event_transport.try_head().unwrap_or(0));
-        invoke_with(&pe, started, go, |_bus| {});
-        let del_names = replay_names(&pe, &del);
-        assert!(del_names.iter().any(|n| n == "note"), "a delete before the spawn dropped the worker's events: {del_names:?}");
-        assert_eq!(replay_names(&pe, &keep), vec!["note"], "control: a topic nobody deleted keeps its event");
+    fn the_republish_drops_events_cases() {
+        /// Another run's parent dates the same `pending` mark while this run is under way. The mark it stamps is
+        /// a real one above this run's dispatch, so this run's events there are dropped too.
+        /// Kills: the exemption, on the second interleaving that overwrites the reported `pending`.
+        fn the_republish_drops_events_when_another_runs_parent_dated_the_pending_during_the_run() {
+            let (pe, _dir, started, go, store) = gated_stub_worker_with_store(&pending_reply());
+            let bus = pe.inner.event_bus();
+            bus.publish("wk/elsewhere", "advance", "{}");
+            store_pending(&store, &bus, "wk/pp");
+            let (_, mut rx_pp) = bus.subscribe("wk/pp", 0);
+            let pe = Arc::new(pe);
+            let other = pe.clone();
+            let dated = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let seen = dated.clone();
+            let helper = std::thread::spawn(move || {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                while !started.exists() {
+                    assert!(std::time::Instant::now() < deadline, "the stub worker never started (the intercept did not fire)");
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                other.inner.replace_pending_replay_floor("wk/pp");
+                seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                std::fs::write(go, "").unwrap();
+            });
+            let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+            helper.join().expect("helper thread");
+            assert!(dated.load(std::sync::atomic::Ordering::SeqCst), "the intercept did not fire: no other parent dated the mark");
+            assert!(!stored_mark(&store, "wk/pp").0, "setup: the mark is a real one now");
+            assert_eq!(replay_names(&pe, "wk/pp"), Vec::<String>::new(), "the run's events above the other parent's mark were republished");
+            let pp = drain_rx(&mut rx_pp);
+            assert_eq!(pp, vec![(0, "gap".to_string())], "one gap for the dropped run: {pp:?}");
+            assert_eq!(replay_names(&pe, "wk/ok"), vec!["note"], "control: the untouched topic keeps its event");
+    }
+        /// A run publishes for the reader the topic had, then its commit hands the topic to another. Nothing it
+        /// published reaches the bus, so no tap, ring or receiver can show it to a reader who was not one then; the
+        /// subscriber who can read the topic now gets one gap.
+        /// Kills: a republish that hands the pre-commit event to `fan_out` once the commit is stored.
+        fn an_isolated_runs_pre_commit_event_never_reaches_the_bus_after_its_own_commit() {
+            let reply = serde_json::json!({
+                "ok": true, "output_b64": "", "consumed_fuel": 0,
+                "events": [["room/x", "note", "{\"m\":\"PLAN-FOR-BOB\"}", true], ["room/x", "onChange", "{}", false], ["room/ok", "note", "{}", true]],
+                "pending_marks": ["room/x"]
+            })
+            .to_string();
+            let (pe, _dir, started, go, store) = gated_stub_worker_with_store(&reply);
+            let bus = pe.inner.event_bus();
+            let mut attrs = store.get_attrs("room/x").unwrap();
+            let rec = serde_json::json!({"read": ["owner", "prop:team"], "write": ["owner"], "delete": ["owner"]});
+            attrs.insert("$policy".to_string(), rec.to_string().into());
+            attrs.insert("team".to_string(), "bob".into());
+            store.put_attrs("room/x", &attrs).unwrap();
+            let mut tap = bus.tap_subscribe();
+            let (_, mut rx) = bus.subscribe("room/x", 0);
+            let st = store.clone();
+            let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let seen = fired.clone();
+            invoke_with(&pe, started, go, move |bus| {
+                // The worker's commit: the new team, and `pending` because it cannot read the parent's counter.
+                let mut a = st.get_attrs("room/x").unwrap();
+                a.insert("team".to_string(), "carol".into());
+                st.put_attrs("room/x", &a).unwrap();
+                store_pending(&st, bus, "room/x");
+                seen.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            assert!(fired.load(std::sync::atomic::Ordering::SeqCst), "the intercept did not fire: the worker's commit never landed");
+            let mut tapped = Vec::new();
+            while let Ok(ev) = tap.try_recv() {
+                tapped.push((ev.topic, ev.name));
+            }
+            assert!(tapped.contains(&("room/ok".to_string(), "note".to_string())), "control: the run's event on an unmarked topic reached the tap: {tapped:?}");
+            assert!(!tapped.iter().any(|(t, _)| t == "room/x"), "an event of the run on the handed-over topic reached the tap: {tapped:?}");
+            assert_eq!(replay_names(&pe, "room/x"), Vec::<String>::new(), "the topic's ring holds an event of the run");
+            assert_eq!(drain_rx(&mut rx), vec![(0, "gap".to_string())], "the subscriber holds only the gap");
+    }
+        crate::tests::test_support::run_cases!(
+            the_republish_drops_events_when_another_runs_parent_dated_the_pending_during_the_run,
+            an_isolated_runs_pre_commit_event_never_reaches_the_bus_after_its_own_commit,
+        );
     }
 
     /// What a PostgreSQL republish left in the log.
@@ -5723,164 +5626,287 @@ mod tests {
         Some(out)
     }
 
-    /// A delete that commits after the parent's deletion check and before its republish append is not seen by the
-    /// check, so one pre-delete event lands after the boundary and a subscriber of the re-created object replays it.
-    /// The test holds the log's ledger lock so the append waits behind the delete; a fix that checks and appends
-    /// under one statement or lock decides after the delete commits.
-    #[test]
     #[cfg(all(unix, feature = "postgres"))]
-    fn pg_a_delete_between_the_republish_check_and_its_append_drops_the_event() {
-        let Some(out) = republish_with_the_log_locked(true) else { return };
-        assert!(
-            !out.raced_rows.iter().skip_while(|r| *r != "onDelete").any(|r| r == "note"),
-            "a pre-delete event was appended after the deletion boundary: {:?}",
-            out.raced_rows
+    #[test]
+    fn pg_the_republish_drops_cases() {
+        /// On PostgreSQL a delete a PEER committed while the worker ran is not on this node's bus yet, so the
+        /// republish asks the database: the worker's events on that topic are dropped, a topic nobody deleted keeps
+        /// its events.
+        /// Kills: a republish that trusts only the local bus (the peer's delete is invisible to it).
+        fn pg_the_republish_drops_events_on_a_topic_a_peer_deleted_during_the_run() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) else {
+                assert!(
+                    std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+                    "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+                );
+                eprintln!("SKIP the PostgreSQL republish test: RESTACT_DATABASE_URL unset");
+                return;
+            };
+            let _shared = crate::tests::grants_tests::PG_SHARED.read().unwrap_or_else(|e| e.into_inner());
+            let _scope = crate::pg::test_support::scope_for(2, 0);
+            let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+            let (del, keep) = (format!("wkpg{n}/del"), format!("wkpg{n}/keep"));
+            let pg = crate::pg::test_support::connect(&url).expect("connect the parent's backend");
+            let peer = crate::pg::test_support::connect(&url).expect("connect the peer's backend");
+            let dir = tempfile::tempdir().unwrap();
+            let reply = events_reply(serde_json::json!([
+                [del, "note", "{\"m\":\"EARLIER-INCARNATION\"}", true],
+                [del, "onChange", "{}", false],
+                [keep, "note", "{}", true]
+            ]));
+            let body = dir.path().join("reply.json");
+            write_framed(&body, reply.as_bytes());
+            let (started, go) = (dir.path().join("started"), dir.path().join("go"));
+            let script = dir.path().join("stub-worker.sh");
+            std::fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\ntouch '{}'; i=0; while [ ! -f '{}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done; cat '{}'\n",
+                    started.display(),
+                    go.display(),
+                    body.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let inner = WasmtimeExecutor::new(pg.store.clone()).unwrap();
+            inner.event_bus().set_transport(pg.event_transport.clone());
+            let mut pe = ProcessExecutor::new(inner, None).unwrap();
+            pe.set_confinement(None);
+            pe.set_exe(script);
+
+            let peer_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let slot = peer_seq.clone();
+            let peer_del = del.clone();
+            invoke_with(&pe, started, go, move |_bus| {
+                let set = crate::policy::PreDeleteRead::from_atoms(vec![]);
+                slot.store(crate::events::EventTransport::publish(&*peer.event_transport, &peer_del, "onDelete", "{}", Some(&set)), std::sync::atomic::Ordering::SeqCst);
+            });
+            assert!(peer_seq.load(std::sync::atomic::Ordering::SeqCst) > 0, "setup: the peer committed its delete during the run (the intercept fired)");
+            let del_names = replay_names(&pe, &del);
+            assert!(
+                del_names.iter().all(|n| n == "onDelete"),
+                "the worker's events on a topic a peer deleted during the run were republished: {del_names:?}"
+            );
+            assert_eq!(replay_names(&pe, &keep), vec!["note"], "control: a topic nobody deleted keeps its event");
+    }
+        /// A delete a peer committed BEFORE the worker spawned is an earlier incarnation: the mark is the node's
+        /// head, so the database check does not count it and the worker's events are kept.
+        /// Kills: a mark that is 0 on a node whose listener has not drained (every old delete reads as new).
+        fn pg_the_republish_keeps_events_on_a_topic_a_peer_deleted_before_the_worker_spawned() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) else {
+                assert!(
+                    std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+                    "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+                );
+                eprintln!("SKIP the PostgreSQL republish test: RESTACT_DATABASE_URL unset");
+                return;
+            };
+            let _shared = crate::tests::grants_tests::PG_SHARED.read().unwrap_or_else(|e| e.into_inner());
+            let _scope = crate::pg::test_support::scope_for(2, 0);
+            let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+            let (del, keep) = (format!("wkpgb{n}/del"), format!("wkpgb{n}/keep"));
+            let pg = crate::pg::test_support::connect(&url).expect("connect the parent's backend");
+            let peer = crate::pg::test_support::connect(&url).expect("connect the peer's backend");
+            let dir = tempfile::tempdir().unwrap();
+            let reply = events_reply(serde_json::json!([
+                [del, "note", "{\"m\":\"EARLIER-INCARNATION\"}", true],
+                [del, "onChange", "{}", false],
+                [keep, "note", "{}", true]
+            ]));
+            let body = dir.path().join("reply.json");
+            write_framed(&body, reply.as_bytes());
+            let (started, go) = (dir.path().join("started"), dir.path().join("go"));
+            let script = dir.path().join("stub-worker.sh");
+            std::fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\ntouch '{}'; i=0; while [ ! -f '{}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done; cat '{}'\n",
+                    started.display(),
+                    go.display(),
+                    body.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let inner = WasmtimeExecutor::new(pg.store.clone()).unwrap();
+            inner.event_bus().set_transport(pg.event_transport.clone());
+            let mut pe = ProcessExecutor::new(inner, None).unwrap();
+            pe.set_confinement(None);
+            pe.set_exe(script);
+
+            let set = crate::policy::PreDeleteRead::from_atoms(vec![]);
+            let peer_seq = crate::events::EventTransport::publish(&*peer.event_transport, &del, "onDelete", "{}", Some(&set));
+            assert!(peer_seq > 0, "setup: the peer committed its delete before the spawn");
+            use crate::events::EventTransport as _;
+            pe.inner.event_bus().note_head(pg.event_transport.try_head().unwrap_or(0));
+            invoke_with(&pe, started, go, |_bus| {});
+            let del_names = replay_names(&pe, &del);
+            assert!(del_names.iter().any(|n| n == "note"), "a delete before the spawn dropped the worker's events: {del_names:?}");
+            assert_eq!(replay_names(&pe, &keep), vec!["note"], "control: a topic nobody deleted keeps its event");
+    }
+        /// A delete that commits after the parent's deletion check and before its republish append is not seen by the
+        /// check, so one pre-delete event lands after the boundary and a subscriber of the re-created object replays it.
+        /// The test holds the log's ledger lock so the append waits behind the delete; a fix that checks and appends
+        /// under one statement or lock decides after the delete commits.
+        fn pg_a_delete_between_the_republish_check_and_its_append_drops_the_event() {
+            let Some(out) = republish_with_the_log_locked(true) else { return };
+            assert!(
+                !out.raced_rows.iter().skip_while(|r| *r != "onDelete").any(|r| r == "note"),
+                "a pre-delete event was appended after the deletion boundary: {:?}",
+                out.raced_rows
+            );
+            assert!(
+                !out.replay_after_recreate.iter().any(|r| r == "note"),
+                "a subscriber of the re-created object replays the earlier incarnation's event: {:?}",
+                out.replay_after_recreate
+            );
+            assert_eq!(out.kept_rows, vec!["note"], "control: a topic nobody deleted keeps its event");
+    }
+        /// Control: the same held append with no delete behind it is only delayed, never lost or doubled.
+        fn pg_a_delayed_republish_append_with_no_delete_lands_once() {
+            let Some(out) = republish_with_the_log_locked(false) else { return };
+            assert_eq!(out.raced_rows, vec!["note"]);
+            assert_eq!(out.kept_rows, vec!["note"]);
+    }
+        crate::tests::test_support::run_cases!(
+            pg_the_republish_drops_events_on_a_topic_a_peer_deleted_during_the_run,
+            pg_the_republish_keeps_events_on_a_topic_a_peer_deleted_before_the_worker_spawned,
+            pg_a_delete_between_the_republish_check_and_its_append_drops_the_event,
+            pg_a_delayed_republish_append_with_no_delete_lands_once,
         );
-        assert!(
-            !out.replay_after_recreate.iter().any(|r| r == "note"),
-            "a subscriber of the re-created object replays the earlier incarnation's event: {:?}",
-            out.replay_after_recreate
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_parent_forwards_lifecycle_cases() {
+        /// The host's own lifecycle events in a reply are not held to the verb's caps: past a full total and
+        /// on a topic over the length cap they still reach the bus. The same events marked as a verb's are not.
+        fn the_parent_forwards_lifecycle_events_past_the_verb_caps() {
+            let data = format!(r#"{{"p":"{}"}}"#, "t".repeat(60 * 1024));
+            let long = format!("wk/{}", "t".repeat(crate::events::MAX_TOPIC_BYTES));
+            let mut events: Vec<_> = (0..80).map(|i| serde_json::json!([format!("wk/lc/{i}"), "e", data, true])).collect();
+            events.push(serde_json::json!(["wk/lc/obj", "onChange", "{}", false]));
+            events.push(serde_json::json!([long, "onChange", "{}", false]));
+            events.push(serde_json::json!(["wk/lc/forged", "onChange", "{}", true]));
+            let reply = serde_json::json!({ "ok": true, "output_b64": "", "consumed_fuel": 0, "events": events }).to_string();
+            let (pe, _dir) = stub_worker(&reply);
+            let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+            assert_eq!(replay_names(&pe, "wk/lc/obj"), vec!["onChange"]);
+            assert_eq!(replay_names(&pe, &long), vec!["onChange"]);
+            assert!(replay_names(&pe, "wk/lc/forged").is_empty(), "an event marked as the verb's is held to the total");
+    }
+        fn unmarked_worker_events_must_be_bounded_lifecycle_events() {
+            let big = format!(r#"{{"p":"{}"}}"#, "o".repeat(70 * 1024));
+            let events = serde_json::json!([
+                ["wk/u/other", "say", "{}", false],
+                ["wk/u/gap", "gap", "{}", false],
+                ["wk/u/big", "onChange", big, false],
+                ["wk/u/ok", "onChange", "{}", false],
+                ["wk/u/reserved", "onDelete", "{}", true],
+                ["wk/u/reserved2", "gap", "{}", true],
+                ["wk/u/verb", "say", "{}", true]
+            ]);
+            let reply = serde_json::json!({ "ok": true, "output_b64": "", "consumed_fuel": 0, "events": events }).to_string();
+            let (pe, _dir) = stub_worker(&reply);
+            let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+            for t in ["wk/u/other", "wk/u/gap", "wk/u/big", "wk/u/reserved", "wk/u/reserved2"] {
+                assert!(replay_names(&pe, t).is_empty(), "{t} was forwarded");
+            }
+            assert_eq!(replay_names(&pe, "wk/u/ok"), vec!["onChange"]);
+            assert_eq!(replay_names(&pe, "wk/u/verb"), vec!["say"]);
+    }
+        /// The host-built lifecycle payload carries the object path, so a long path makes the payload longer than
+        /// the data cap without being oversized: it is forwarded.
+        fn an_unmarked_lifecycle_event_may_exceed_the_data_cap_by_its_topic() {
+            let topic = format!("wk/{}", "t".repeat(70 * 1024));
+            let data = format!(r#"{{"object":"{}"}}"#, "t".repeat(66_000));
+            assert!(data.len() > crate::events::max_event_data_bytes() && data.len() <= crate::events::max_event_data_bytes() + topic.len());
+            let events = serde_json::json!([[topic, "onChange", data, false]]);
+            let reply = serde_json::json!({ "ok": true, "output_b64": "", "consumed_fuel": 0, "events": events }).to_string();
+            let (pe, _dir) = stub_worker(&reply);
+            let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+            assert_eq!(replay_names(&pe, &topic), vec!["onChange"]);
+    }
+        fn unmarked_worker_events_past_the_lifecycle_total_are_dropped() {
+            // 30 lifecycle events of ~60 KiB against a 256 KiB reply budget: only the first few fit.
+            let data = format!(r#"{{"p":"{}"}}"#, "l".repeat(60 * 1024));
+            let events: Vec<_> = (0..30).map(|i| serde_json::json!([format!("wk/lt/{i}"), "onChange", data, false])).collect();
+            let reply = serde_json::json!({ "ok": true, "output_b64": "", "consumed_fuel": 0, "events": events }).to_string();
+            let (mut pe, _dir) = stub_worker(&reply);
+            pe.set_lifecycle_limit(262144);
+            let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+            let n: usize = (0..30).map(|i| replay_names(&pe, &format!("wk/lt/{i}")).len()).sum();
+            assert!(n > 0 && n < 30, "{n} lifecycle events forwarded");
+    }
+        crate::tests::test_support::run_cases!(
+            the_parent_forwards_lifecycle_events_past_the_verb_caps,
+            unmarked_worker_events_must_be_bounded_lifecycle_events,
+            an_unmarked_lifecycle_event_may_exceed_the_data_cap_by_its_topic,
+            unmarked_worker_events_past_the_lifecycle_total_are_dropped,
         );
-        assert_eq!(out.kept_rows, vec!["note"], "control: a topic nobody deleted keeps its event");
     }
 
-    /// Control: the same held append with no delete behind it is only delayed, never lost or doubled.
-    #[test]
-    #[cfg(all(unix, feature = "postgres"))]
-    fn pg_a_delayed_republish_append_with_no_delete_lands_once() {
-        let Some(out) = republish_with_the_log_locked(false) else { return };
-        assert_eq!(out.raced_rows, vec!["note"]);
-        assert_eq!(out.kept_rows, vec!["note"]);
-    }
-
-    /// The host's own lifecycle events in a reply are not held to the verb's caps: past a full total and
-    /// on a topic over the length cap they still reach the bus. The same events marked as a verb's are not.
-    #[test]
     #[cfg(unix)]
-    fn the_parent_forwards_lifecycle_events_past_the_verb_caps() {
-        let data = format!(r#"{{"p":"{}"}}"#, "t".repeat(60 * 1024));
-        let long = format!("wk/{}", "t".repeat(crate::events::MAX_TOPIC_BYTES));
-        let mut events: Vec<_> = (0..80).map(|i| serde_json::json!([format!("wk/lc/{i}"), "e", data, true])).collect();
-        events.push(serde_json::json!(["wk/lc/obj", "onChange", "{}", false]));
-        events.push(serde_json::json!([long, "onChange", "{}", false]));
-        events.push(serde_json::json!(["wk/lc/forged", "onChange", "{}", true]));
-        let reply = serde_json::json!({ "ok": true, "output_b64": "", "consumed_fuel": 0, "events": events }).to_string();
-        let (pe, _dir) = stub_worker(&reply);
-        let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
-        assert_eq!(replay_names(&pe, "wk/lc/obj"), vec!["onChange"]);
-        assert_eq!(replay_names(&pe, &long), vec!["onChange"]);
-        assert!(replay_names(&pe, "wk/lc/forged").is_empty(), "an event marked as the verb's is held to the total");
-    }
-
     #[test]
-    #[cfg(unix)]
-    fn unmarked_worker_events_must_be_bounded_lifecycle_events() {
-        let big = format!(r#"{{"p":"{}"}}"#, "o".repeat(70 * 1024));
-        let events = serde_json::json!([
-            ["wk/u/other", "say", "{}", false],
-            ["wk/u/gap", "gap", "{}", false],
-            ["wk/u/big", "onChange", big, false],
-            ["wk/u/ok", "onChange", "{}", false],
-            ["wk/u/reserved", "onDelete", "{}", true],
-            ["wk/u/reserved2", "gap", "{}", true],
-            ["wk/u/verb", "say", "{}", true]
-        ]);
-        let reply = serde_json::json!({ "ok": true, "output_b64": "", "consumed_fuel": 0, "events": events }).to_string();
-        let (pe, _dir) = stub_worker(&reply);
-        let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
-        for t in ["wk/u/other", "wk/u/gap", "wk/u/big", "wk/u/reserved", "wk/u/reserved2"] {
-            assert!(replay_names(&pe, t).is_empty(), "{t} was forwarded");
-        }
-        assert_eq!(replay_names(&pe, "wk/u/ok"), vec!["onChange"]);
-        assert_eq!(replay_names(&pe, "wk/u/verb"), vec!["say"]);
+    fn the_parent_drops_worker_cases() {
+        /// One reply may carry at most the invocation total: past it the rest is dropped, whichever topics
+        /// the events name (so the per-topic ring cannot be what holds the line).
+        fn the_parent_drops_worker_events_past_the_invocation_total() {
+            let data = format!(r#"{{"p":"{}"}}"#, "t".repeat(60 * 1024));
+            let events: Vec<_> = (0..80).map(|i| serde_json::json!([format!("wk/inv/{i}"), "e", data, true])).collect();
+            let reply = serde_json::json!({ "ok": true, "output_b64": "", "consumed_fuel": 0, "events": events }).to_string();
+            let (pe, _dir) = stub_worker(&reply);
+            let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
+            let forwarded: usize = (0..80).map(|i| replay_names(&pe, &format!("wk/inv/{i}")).len()).sum();
+            assert!(forwarded > 0 && forwarded < 80, "{forwarded} events forwarded");
+            assert!(forwarded * 60 * 1024 <= 4 * 1024 * 1024, "{forwarded} events forwarded");
     }
-
-    /// The host-built lifecycle payload carries the object path, so a long path makes the payload longer than
-    /// the data cap without being oversized: it is forwarded.
-    #[test]
-    #[cfg(unix)]
-    fn an_unmarked_lifecycle_event_may_exceed_the_data_cap_by_its_topic() {
-        let topic = format!("wk/{}", "t".repeat(70 * 1024));
-        let data = format!(r#"{{"object":"{}"}}"#, "t".repeat(66_000));
-        assert!(data.len() > crate::events::max_event_data_bytes() && data.len() <= crate::events::max_event_data_bytes() + topic.len());
-        let events = serde_json::json!([[topic, "onChange", data, false]]);
-        let reply = serde_json::json!({ "ok": true, "output_b64": "", "consumed_fuel": 0, "events": events }).to_string();
-        let (pe, _dir) = stub_worker(&reply);
-        let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
-        assert_eq!(replay_names(&pe, &topic), vec!["onChange"]);
+        /// A reply longer than the parent will read is a failed worker, and nothing in it is recorded.
+        fn a_worker_reply_past_the_stdout_limit_is_a_failed_worker_and_records_nothing() {
+            let reply = serde_json::json!({
+                "ok": true, "output_b64": "", "consumed_fuel": 0,
+                "events": [["wk/lim", "e", format!(r#"{{"p":"{}"}}"#, "l".repeat(8 * 1024)), true]]
+            })
+            .to_string();
+            let (mut pe, _dir) = stub_worker(&reply);
+            pe.set_stdout_limit(4 * 1024);
+            let err = pe
+                .invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
+                .expect_err("an over-long reply is a worker failure");
+            assert!(matches!(&err, InvokeError::Remote { code, .. } if code == "internal"), "got {err:?}");
+            assert!(replay_names(&pe, "wk/lim").is_empty(), "nothing from the over-long reply is recorded");
     }
-
-    #[test]
-    #[cfg(unix)]
-    fn unmarked_worker_events_past_the_lifecycle_total_are_dropped() {
-        // 30 lifecycle events of ~60 KiB against a 256 KiB reply budget: only the first few fit.
-        let data = format!(r#"{{"p":"{}"}}"#, "l".repeat(60 * 1024));
-        let events: Vec<_> = (0..30).map(|i| serde_json::json!([format!("wk/lt/{i}"), "onChange", data, false])).collect();
-        let reply = serde_json::json!({ "ok": true, "output_b64": "", "consumed_fuel": 0, "events": events }).to_string();
-        let (mut pe, _dir) = stub_worker(&reply);
-        pe.set_lifecycle_limit(262144);
-        let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
-        let n: usize = (0..30).map(|i| replay_names(&pe, &format!("wk/lt/{i}")).len()).sum();
-        assert!(n > 0 && n < 30, "{n} lifecycle events forwarded");
+        /// A worker that never stops writing is cut at the limit: the parent stops reading and fails the
+        /// worker, instead of waiting out the deadline holding everything the worker wrote.
+        fn the_parent_stops_reading_a_worker_that_never_stops_writing() {
+            let pad = "x".repeat(1024);
+            // A reply frame header that claims a megabyte, then padding for as long as the pipe stays open.
+            let dir = tempfile::tempdir().unwrap();
+            let header = dir.path().join("header.bin");
+            let mut head = (1u32 + 1024 * 1024).to_be_bytes().to_vec();
+            head.push(crate::frames::FrameType::Reply.byte());
+            std::fs::write(&header, head).unwrap();
+            let (mut pe, _dir) = stub_worker_sh(
+                dir,
+                &format!("cat '{}'; while :; do printf '%s' '{pad}' || exit 1; sleep 0.01; done", header.display()),
+            );
+            pe.set_stdout_limit(4 * 1024);
+            pe.set_worker_timeout_ms(4000);
+            let start = Instant::now();
+            let err = pe
+                .invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
+                .expect_err("an endless reply is a worker failure");
+            assert!(matches!(&err, InvokeError::Remote { code, .. } if code == "internal"), "got {err:?}");
+            assert!(start.elapsed() < Duration::from_millis(3500), "the parent waited out the deadline: {:?}", start.elapsed());
     }
-
-    /// One reply may carry at most the invocation total: past it the rest is dropped, whichever topics
-    /// the events name (so the per-topic ring cannot be what holds the line).
-    #[test]
-    #[cfg(unix)]
-    fn the_parent_drops_worker_events_past_the_invocation_total() {
-        let data = format!(r#"{{"p":"{}"}}"#, "t".repeat(60 * 1024));
-        let events: Vec<_> = (0..80).map(|i| serde_json::json!([format!("wk/inv/{i}"), "e", data, true])).collect();
-        let reply = serde_json::json!({ "ok": true, "output_b64": "", "consumed_fuel": 0, "events": events }).to_string();
-        let (pe, _dir) = stub_worker(&reply);
-        let _ = pe.invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
-        let forwarded: usize = (0..80).map(|i| replay_names(&pe, &format!("wk/inv/{i}")).len()).sum();
-        assert!(forwarded > 0 && forwarded < 80, "{forwarded} events forwarded");
-        assert!(forwarded * 60 * 1024 <= 4 * 1024 * 1024, "{forwarded} events forwarded");
-    }
-
-    /// A reply longer than the parent will read is a failed worker, and nothing in it is recorded.
-    #[test]
-    #[cfg(unix)]
-    fn a_worker_reply_past_the_stdout_limit_is_a_failed_worker_and_records_nothing() {
-        let reply = serde_json::json!({
-            "ok": true, "output_b64": "", "consumed_fuel": 0,
-            "events": [["wk/lim", "e", format!(r#"{{"p":"{}"}}"#, "l".repeat(8 * 1024)), true]]
-        })
-        .to_string();
-        let (mut pe, _dir) = stub_worker(&reply);
-        pe.set_stdout_limit(4 * 1024);
-        let err = pe
-            .invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
-            .expect_err("an over-long reply is a worker failure");
-        assert!(matches!(&err, InvokeError::Remote { code, .. } if code == "internal"), "got {err:?}");
-        assert!(replay_names(&pe, "wk/lim").is_empty(), "nothing from the over-long reply is recorded");
-    }
-
-    /// A worker that never stops writing is cut at the limit: the parent stops reading and fails the
-    /// worker, instead of waiting out the deadline holding everything the worker wrote.
-    #[test]
-    #[cfg(unix)]
-    fn the_parent_stops_reading_a_worker_that_never_stops_writing() {
-        let pad = "x".repeat(1024);
-        // A reply frame header that claims a megabyte, then padding for as long as the pipe stays open.
-        let dir = tempfile::tempdir().unwrap();
-        let header = dir.path().join("header.bin");
-        let mut head = (1u32 + 1024 * 1024).to_be_bytes().to_vec();
-        head.push(crate::frames::FrameType::Reply.byte());
-        std::fs::write(&header, head).unwrap();
-        let (mut pe, _dir) = stub_worker_sh(
-            dir,
-            &format!("cat '{}'; while :; do printf '%s' '{pad}' || exit 1; sleep 0.01; done", header.display()),
+        crate::tests::test_support::run_cases!(
+            the_parent_drops_worker_events_past_the_invocation_total,
+            a_worker_reply_past_the_stdout_limit_is_a_failed_worker_and_records_nothing,
+            the_parent_stops_reading_a_worker_that_never_stops_writing,
         );
-        pe.set_stdout_limit(4 * 1024);
-        pe.set_worker_timeout_ms(4000);
-        let start = Instant::now();
-        let err = pe
-            .invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
-            .expect_err("an endless reply is a worker failure");
-        assert!(matches!(&err, InvokeError::Remote { code, .. } if code == "internal"), "got {err:?}");
-        assert!(start.elapsed() < Duration::from_millis(3500), "the parent waited out the deadline: {:?}", start.elapsed());
     }
 
     #[test]
@@ -5895,60 +5921,6 @@ mod tests {
         assert_eq!(charged_fuel(&over, 5, Some(777)), 777, "an over-limit reply is charged the limit alone");
         assert_eq!(charged_fuel(&Err(host_err("worker wait: x".into())), 5, Some(777)), 5, "other failures keep what was measured");
         assert_eq!(charged_fuel(&over, 0, None), 0, "no deployed verb, no limit to charge");
-    }
-
-    /// The metering guard for the error-code table: a worker whose reply is over the
-    /// stdout limit is charged the root verb's whole fuel limit, whatever code the refusal carries.
-    /// This goes through `invoke` and the tenant's ledger, so it pins the charge and not the name
-    /// of the code the over-limit refusal happens to use.
-    #[test]
-    #[cfg(unix)]
-    fn an_over_limit_worker_reply_debits_the_verbs_whole_fuel_limit_on_the_ledger() {
-        let pad = "x".repeat(8 * 1024);
-        let dir = tempfile::tempdir().unwrap();
-        let script = dir.path().join("stub-worker.sh");
-        let (flood_file, quiet_file) = (dir.path().join("flood.bin"), dir.path().join("quiet.bin"));
-        write_framed(&flood_file, pad.as_bytes());
-        write_framed(&quiet_file, br#"{"ok":true,"output_b64":"","consumed_fuel":0}"#);
-        let flood = format!("#!/bin/sh\ncat '{}'\n", flood_file.display());
-        let quiet = format!("#!/bin/sh\ncat '{}'\n", quiet_file.display());
-        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
-        let mut inner = WasmtimeExecutor::new(store).unwrap();
-        inner.set_quotas(Some(500), None); // far below the verb's fuel limit
-        let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
-        pe.set_confinement(None);
-        pe.set_exe(script.clone());
-        pe.set_stdout_limit(4 * 1024);
-        let write_script = |body: &str| {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::write(&script, body).unwrap();
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        };
-
-        let mut o = opts();
-        o.grant_compose = false;
-        o.grant_data = false;
-        o.grant_event = false;
-        o.grant_llm = false;
-        o.limits = Limits { fuel: 10_000_000, ..Limits::default() };
-        pe.deploy("charge:flood", &const_globals_component(0), o).expect("deploy");
-        let who = tenant("flooder");
-
-        // Control: a worker that answers within the limit and reports no fuel is charged nothing.
-        write_script(&quiet);
-        let _ = pe.invoke("charge:flood", Some(VerbKind::Action), &who, Vec::new());
-        assert!(pe.quota_exceeded("flooder").is_none(), "control: a reply within the limit is charged what it measured");
-
-        // A reply the parent refuses to read in full is a failure, and it is charged the whole limit.
-        write_script(&flood);
-        let err = pe
-            .invoke("charge:flood", Some(VerbKind::Action), &who, Vec::new())
-            .expect_err("an over-long reply is a worker failure");
-        assert!(matches!(err, InvokeError::Remote { status: 500, .. }), "got {err:?}");
-        assert!(
-            pe.quota_exceeded("flooder").is_some(),
-            "an over-limit worker reply must debit the verb's whole fuel limit, or flooding is free"
-        );
     }
 
     /// A forfeit frame as a worker writes it: type 5, one big-endian u64 (the fuel a trapped frame left unmeasured).
@@ -5996,95 +5968,156 @@ mod tests {
     #[cfg(unix)]
     const KILL_LIMIT: u64 = 10_000_000;
 
-    /// A killed worker is charged the root limit plus the forfeits it sent before the kill.
-    #[test]
     #[cfg(unix)]
-    fn a_killed_workers_call_is_charged_its_limit_plus_the_forfeits_it_reported() {
-        let mut wire = forfeit_wire(1_000_000);
-        wire.extend(forfeit_wire(2_500_000));
-        let (r, charged) = stub_call_charge(&wire, "exec sleep 30");
-        assert!(matches!(r, Err(InvokeError::Timeout)), "the worker is killed at its timeout: {r:?}");
-        assert_eq!(charged, KILL_LIMIT + 3_500_000, "limit plus the two forfeits the worker reported");
-    }
+    #[test]
+    fn an_over_limit_worker_cases() {
+        /// The metering guard for the error-code table: a worker whose reply is over the
+        /// stdout limit is charged the root verb's whole fuel limit, whatever code the refusal carries.
+        /// This goes through `invoke` and the tenant's ledger, so it pins the charge and not the name
+        /// of the code the over-limit refusal happens to use.
+        fn an_over_limit_worker_reply_debits_the_verbs_whole_fuel_limit_on_the_ledger() {
+            let pad = "x".repeat(8 * 1024);
+            let dir = tempfile::tempdir().unwrap();
+            let script = dir.path().join("stub-worker.sh");
+            let (flood_file, quiet_file) = (dir.path().join("flood.bin"), dir.path().join("quiet.bin"));
+            write_framed(&flood_file, pad.as_bytes());
+            write_framed(&quiet_file, br#"{"ok":true,"output_b64":"","consumed_fuel":0}"#);
+            let flood = format!("#!/bin/sh\ncat '{}'\n", flood_file.display());
+            let quiet = format!("#!/bin/sh\ncat '{}'\n", quiet_file.display());
+            let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+            let mut inner = WasmtimeExecutor::new(store).unwrap();
+            inner.set_quotas(Some(500), None); // far below the verb's fuel limit
+            let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+            pe.set_confinement(None);
+            pe.set_exe(script.clone());
+            pe.set_stdout_limit(4 * 1024);
+            let write_script = |body: &str| {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::write(&script, body).unwrap();
+                std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            };
 
-    /// The control and the floor: a kill with no forfeit, or one that reports zero, is charged the limit exactly,
-    /// so a worker cannot lower its bill and a kill is not charged a flat extra.
-    #[test]
-    #[cfg(unix)]
-    fn a_killed_worker_that_reported_no_forfeit_is_charged_exactly_its_limit() {
-        for (what, wire) in [("no frame", Vec::new()), ("a zero forfeit", forfeit_wire(0))] {
+            let mut o = opts();
+            o.grant_compose = false;
+            o.grant_data = false;
+            o.grant_event = false;
+            o.grant_llm = false;
+            o.limits = Limits { fuel: 10_000_000, ..Limits::default() };
+            pe.deploy("charge:flood", &const_globals_component(0), o).expect("deploy");
+            let who = tenant("flooder");
+
+            // Control: a worker that answers within the limit and reports no fuel is charged nothing.
+            write_script(&quiet);
+            let _ = pe.invoke("charge:flood", Some(VerbKind::Action), &who, Vec::new());
+            assert!(pe.quota_exceeded("flooder").is_none(), "control: a reply within the limit is charged what it measured");
+
+            // A reply the parent refuses to read in full is a failure, and it is charged the whole limit.
+            write_script(&flood);
+            let err = pe
+                .invoke("charge:flood", Some(VerbKind::Action), &who, Vec::new())
+                .expect_err("an over-long reply is a worker failure");
+            assert!(matches!(err, InvokeError::Remote { status: 500, .. }), "got {err:?}");
+            assert!(
+                pe.quota_exceeded("flooder").is_some(),
+                "an over-limit worker reply must debit the verb's whole fuel limit, or flooding is free"
+            );
+    }
+        /// A killed worker is charged the root limit plus the forfeits it sent before the kill.
+        fn a_killed_workers_call_is_charged_its_limit_plus_the_forfeits_it_reported() {
+            let mut wire = forfeit_wire(1_000_000);
+            wire.extend(forfeit_wire(2_500_000));
             let (r, charged) = stub_call_charge(&wire, "exec sleep 30");
-            assert!(matches!(r, Err(InvokeError::Timeout)), "{what}: killed at the timeout: {r:?}");
-            assert_eq!(charged, KILL_LIMIT, "{what}");
-        }
+            assert!(matches!(r, Err(InvokeError::Timeout)), "the worker is killed at its timeout: {r:?}");
+            assert_eq!(charged, KILL_LIMIT + 3_500_000, "limit plus the two forfeits the worker reported");
+    }
+        /// The control and the floor: a kill with no forfeit, or one that reports zero, is charged the limit exactly,
+        /// so a worker cannot lower its bill and a kill is not charged a flat extra.
+        fn a_killed_worker_that_reported_no_forfeit_is_charged_exactly_its_limit() {
+            for (what, wire) in [("no frame", Vec::new()), ("a zero forfeit", forfeit_wire(0))] {
+                let (r, charged) = stub_call_charge(&wire, "exec sleep 30");
+                assert!(matches!(r, Err(InvokeError::Timeout)), "{what}: killed at the timeout: {r:?}");
+                assert_eq!(charged, KILL_LIMIT, "{what}");
+            }
+    }
+        crate::tests::test_support::run_cases!(
+            an_over_limit_worker_reply_debits_the_verbs_whole_fuel_limit_on_the_ledger,
+            a_killed_workers_call_is_charged_its_limit_plus_the_forfeits_it_reported,
+            a_killed_worker_that_reported_no_forfeit_is_charged_exactly_its_limit,
+        );
     }
 
-    /// The worker's figures are untrusted: forfeits add with saturation, so no pair of them wraps the charge
-    /// back down to a small number.
-    #[test]
     #[cfg(unix)]
-    fn forfeits_a_killed_worker_reported_saturate_instead_of_wrapping() {
-        let mut wire = forfeit_wire(u64::MAX);
-        wire.extend(forfeit_wire(u64::MAX - 3));
-        wire.extend(forfeit_wire(7));
-        let (r, charged) = stub_call_charge(&wire, "exec sleep 30");
-        assert!(matches!(r, Err(InvokeError::Timeout)), "killed at the timeout: {r:?}");
-        assert_eq!(charged, u64::MAX, "the sum saturates at the top");
-    }
-
-    /// A worker that reports a forfeit and then answers is charged the figure its reply measured. That figure
-    /// already carries the frame's forfeit (run_tree folds it in), so adding the frame again would charge it twice.
     #[test]
-    #[cfg(unix)]
-    fn a_forfeit_before_a_normal_reply_is_not_charged_twice() {
-        let reply = |fuel: u64| crate::frames::reply_frame(format!(r#"{{"ok":true,"output_b64":"","consumed_fuel":{fuel}}}"#).as_bytes());
-        let mut with = forfeit_wire(4_000_000);
-        with.extend(reply(9_000_000));
-        let (r, charged) = stub_call_charge(&with, "");
-        assert!(r.is_ok(), "the reply is the answer: {r:?}");
-        assert_eq!(charged, 9_000_000, "the reply's measure, not the measure plus the forfeit");
-        let (r, control) = stub_call_charge(&reply(9_000_000), "");
-        assert!(r.is_ok(), "{r:?}");
-        assert_eq!(control, 9_000_000, "control: the same reply with no forfeit frame");
+    fn forfeits_a_killed_worker_cases() {
+        /// The worker's figures are untrusted: forfeits add with saturation, so no pair of them wraps the charge
+        /// back down to a small number.
+        fn forfeits_a_killed_worker_reported_saturate_instead_of_wrapping() {
+            let mut wire = forfeit_wire(u64::MAX);
+            wire.extend(forfeit_wire(u64::MAX - 3));
+            wire.extend(forfeit_wire(7));
+            let (r, charged) = stub_call_charge(&wire, "exec sleep 30");
+            assert!(matches!(r, Err(InvokeError::Timeout)), "killed at the timeout: {r:?}");
+            assert_eq!(charged, u64::MAX, "the sum saturates at the top");
     }
-
-    #[test]
-    fn an_error_detail_is_cut_to_a_fixed_size_on_a_character_boundary() {
-        let cut = truncate_to("é".repeat(5000), WORKER_DETAIL_MAX_BYTES);
-        assert!(cut.len() <= WORKER_DETAIL_MAX_BYTES && cut.len() > WORKER_DETAIL_MAX_BYTES - 2);
-        assert_eq!(truncate_to("short".into(), 4096), "short");
+        /// A worker that reports a forfeit and then answers is charged the figure its reply measured. That figure
+        /// already carries the frame's forfeit (run_tree folds it in), so adding the frame again would charge it twice.
+        fn a_forfeit_before_a_normal_reply_is_not_charged_twice() {
+            let reply = |fuel: u64| crate::frames::reply_frame(format!(r#"{{"ok":true,"output_b64":"","consumed_fuel":{fuel}}}"#).as_bytes());
+            let mut with = forfeit_wire(4_000_000);
+            with.extend(reply(9_000_000));
+            let (r, charged) = stub_call_charge(&with, "");
+            assert!(r.is_ok(), "the reply is the answer: {r:?}");
+            assert_eq!(charged, 9_000_000, "the reply's measure, not the measure plus the forfeit");
+            let (r, control) = stub_call_charge(&reply(9_000_000), "");
+            assert!(r.is_ok(), "{r:?}");
+            assert_eq!(control, 9_000_000, "control: the same reply with no forfeit frame");
     }
-
-    /// The code and detail are inside the stdout limit: a worker's largest legitimate error reply fits.
-    #[test]
-    fn the_stdout_limit_covers_a_maximal_error_reply() {
-        let resp = WireResponse {
-            ok: false,
-            output_b64: None,
-            status: Some(500),
-            code: Some("\u{1}".repeat(WORKER_CODE_MAX_BYTES)),
-            detail: Some("\u{1}".repeat(WORKER_DETAIL_MAX_BYTES)),
-            consumed_fuel: u64::MAX,
-            events: Vec::new(),
-            pending_marks: Vec::new(),
-            outcome: None,
-            hook_usage: Vec::new(),
-            unlinkable: Vec::new(),
-            ran_produces: None,
-            http: None,
-            superseded: false,
-            unknown_outcome: false,
-            store_fault: None,
-        };
-        let wire = serde_json::to_vec(&resp).unwrap().len();
-        assert!(wire < worker_stdout_limit(0, 0), "{wire} bytes of reply against the limit");
+        crate::tests::test_support::run_cases!(
+            forfeits_a_killed_worker_reported_saturate_instead_of_wrapping,
+            a_forfeit_before_a_normal_reply_is_not_charged_twice,
+        );
     }
 
     #[test]
-    fn the_stdout_limit_covers_the_output_the_events_and_an_envelope() {
-        let l = worker_stdout_limit(1024 * 1024, 4 * 1024 * 1024);
-        assert!(l > 1024 * 1024 * 4 / 3 + 4 * 1024 * 1024, "{l}");
-        assert!(l < 1024 * 1024 * 1024, "{l}");
+    fn an_error_detail_cases() {
+        fn an_error_detail_is_cut_to_a_fixed_size_on_a_character_boundary() {
+            let cut = truncate_to("é".repeat(5000), WORKER_DETAIL_MAX_BYTES);
+            assert!(cut.len() <= WORKER_DETAIL_MAX_BYTES && cut.len() > WORKER_DETAIL_MAX_BYTES - 2);
+            assert_eq!(truncate_to("short".into(), 4096), "short");
+    }
+        /// The code and detail are inside the stdout limit: a worker's largest legitimate error reply fits.
+        fn the_stdout_limit_covers_a_maximal_error_reply() {
+            let resp = WireResponse {
+                ok: false,
+                output_b64: None,
+                status: Some(500),
+                code: Some("\u{1}".repeat(WORKER_CODE_MAX_BYTES)),
+                detail: Some("\u{1}".repeat(WORKER_DETAIL_MAX_BYTES)),
+                consumed_fuel: u64::MAX,
+                events: Vec::new(),
+                pending_marks: Vec::new(),
+                outcome: None,
+                hook_usage: Vec::new(),
+                unlinkable: Vec::new(),
+                ran_produces: None,
+                http: None,
+                superseded: false,
+                unknown_outcome: false,
+                store_fault: None,
+            };
+            let wire = serde_json::to_vec(&resp).unwrap().len();
+            assert!(wire < worker_stdout_limit(0, 0), "{wire} bytes of reply against the limit");
+    }
+        fn the_stdout_limit_covers_the_output_the_events_and_an_envelope() {
+            let l = worker_stdout_limit(1024 * 1024, 4 * 1024 * 1024);
+            assert!(l > 1024 * 1024 * 4 / 3 + 4 * 1024 * 1024, "{l}");
+            assert!(l < 1024 * 1024 * 1024, "{l}");
+    }
+        crate::tests::test_support::run_cases!(
+            an_error_detail_is_cut_to_a_fixed_size_on_a_character_boundary,
+            the_stdout_limit_covers_a_maximal_error_reply,
+            the_stdout_limit_covers_the_output_the_events_and_an_envelope,
+        );
     }
 
     /// The registrants a worker may charge come from the STORE: a hook a peer node stored, absent
@@ -6199,24 +6232,6 @@ mod tests {
   (core instance $i (instantiate $m (with "libc" (instance $libc)) (with "host" (instance $host))))
   LIFT)"#;
 
-    #[test]
-    fn n2_a_verb_sees_no_preopened_directories_in_process_and_in_a_worker() {
-        let bytes = wat::parse_str(PREOPENS_PROBE.replace("LIFT", &lift_invoke("$libc")))
-            .expect("preopens probe is valid WAT");
-        let (inproc, _d1, pe, _d2) = pin_backends("pin:preopens", &bytes);
-        let who = tenant("n2-tenant");
-
-        let out = inproc
-            .invoke("pin:preopens", Some(VerbKind::Action), &who, Vec::new())
-            .expect("in-process invoke must link and run the preopens call");
-        assert_eq!(out, b"0", "in-process: get-directories must return an empty list");
-
-        let out = pe
-            .invoke("pin:preopens", Some(VerbKind::Action), &who, Vec::new())
-            .expect("worker invoke must link and run the preopens call");
-        assert_eq!(out, b"0", "under process isolation: get-directories must return an empty list");
-    }
-
     /// N3 (wasmtime 50 fixes a pooling-allocator reset bug that could leak a previous
     /// instance's bytes through a swapped-out dirty page): linear memory handed to a new
     /// invocation is all zero, whatever the previous tenant wrote into the slot.
@@ -6302,27 +6317,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn n3_a_pooled_slot_is_zeroed_between_tenants_in_process_and_in_a_worker() {
-        // In-process leg: the engine's pooling allocator holds exactly ONE component instance
-        // and ONE linear memory (`new_single_slot_pool`), so every instantiation, tenant B's
-        // included, runs on the slot tenant A just released; after the run that memory sits
-        // warm in the pool, which is asserted. Process leg: each invocation is its own worker
-        // process with a fresh pool, so it proves cross-process zeroing (B reads zero), not
-        // slot reuse.
-        let bytes = wat::parse_str(POKE_PEEK.replace("LIFT", &lift_invoke("$i")))
-            .expect("poke/peek is valid WAT");
-        let (inproc, _d1, pe, _d2) = pin_backends("pin:pokepeek", &bytes);
-
-        assert_no_slot_residue("in-process", 12, &|who, input| {
-            inproc.invoke("pin:pokepeek", Some(VerbKind::Action), who, input)
-        });
-        assert_eq!(inproc.unused_warm_memories(), 1, "the one pooled memory slot was used and released warm");
-        assert_no_slot_residue("process", 2, &|who, input| {
-            pe.invoke("pin:pokepeek", Some(VerbKind::Action), who, input)
-        });
-    }
-
     /// N4: instantiating a module charges fuel for each operator of its extended-const global
     /// initializers, even with no start function. The probe is the fuel DIFFERENCE between two
     /// otherwise identical verbs, one with `N4_GLOBALS` such globals and one with none, so the
@@ -6348,63 +6342,102 @@ mod tests {
     }
 
     #[test]
-    fn n4_instantiation_of_extended_const_globals_is_metered() {
-        let mut o = opts();
-        o.grant_compose = false;
-        o.grant_data = false;
-        o.grant_event = false;
-        o.grant_llm = false;
-        let dir = tempfile::tempdir().unwrap();
-        let exec = WasmtimeExecutor::new(Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap())).unwrap();
-        exec.deploy("pin:noglobals", &const_globals_component(0), o.clone()).expect("deploy light");
-        exec.deploy("pin:manyglobals", &const_globals_component(N4_GLOBALS), o).expect("deploy heavy");
-        let who = tenant("n4");
-        let fuel = |route: &str| {
-            let (r, f, _) = exec.invoke_metered(route, Some(VerbKind::Action), &who, Vec::new());
-            r.expect("invoke");
-            f
-        };
-        let (light, heavy) = (fuel("pin:noglobals"), fuel("pin:manyglobals"));
-        eprintln!("N4 fuel light={light} heavy={heavy}");
-        assert!(light > 0, "control: an invocation always costs something");
-        // Each global's initializer costs one fuel per operator: the globals' share is 1501
-        // (heavy - light) and the heavy total is 1505, which clears N4_GLOBALS * N4_OPS = 1500.
-        let globals = u64::try_from(N4_GLOBALS).unwrap();
-        assert!(
-            heavy.saturating_sub(light) >= globals * N4_OPS,
-            "{N4_GLOBALS} multi-op const-expr globals must cost instantiation fuel: light={light} heavy={heavy}"
-        );
+    fn n2_a_verb_sees_cases() {
+        fn n2_a_verb_sees_no_preopened_directories_in_process_and_in_a_worker() {
+            let bytes = wat::parse_str(PREOPENS_PROBE.replace("LIFT", &lift_invoke("$libc")))
+                .expect("preopens probe is valid WAT");
+            let (inproc, _d1, pe, _d2) = pin_backends("pin:preopens", &bytes);
+            let who = tenant("n2-tenant");
+
+            let out = inproc
+                .invoke("pin:preopens", Some(VerbKind::Action), &who, Vec::new())
+                .expect("in-process invoke must link and run the preopens call");
+            assert_eq!(out, b"0", "in-process: get-directories must return an empty list");
+
+            let out = pe
+                .invoke("pin:preopens", Some(VerbKind::Action), &who, Vec::new())
+                .expect("worker invoke must link and run the preopens call");
+            assert_eq!(out, b"0", "under process isolation: get-directories must return an empty list");
     }
+        fn n3_a_pooled_slot_is_zeroed_between_tenants_in_process_and_in_a_worker() {
+            // In-process leg: the engine's pooling allocator holds exactly ONE component instance
+            // and ONE linear memory (`new_single_slot_pool`), so every instantiation, tenant B's
+            // included, runs on the slot tenant A just released; after the run that memory sits
+            // warm in the pool, which is asserted. Process leg: each invocation is its own worker
+            // process with a fresh pool, so it proves cross-process zeroing (B reads zero), not
+            // slot reuse.
+            let bytes = wat::parse_str(POKE_PEEK.replace("LIFT", &lift_invoke("$i")))
+                .expect("poke/peek is valid WAT");
+            let (inproc, _d1, pe, _d2) = pin_backends("pin:pokepeek", &bytes);
 
-    // ---- ADR-0180 D5: the worker's environment carries no compile setting ------------
-
-    #[test]
-    fn the_worker_command_removes_every_compile_variable() {
-        // A worker compiles nothing and holds no cache (ADR-0180), so the environment carries none. It starts from
-        // a cleared environment, so none of them is set on the command, whatever the test's own environment holds.
-        let tmp = tempfile::tempdir().unwrap();
-        let store = Arc::new(FsStore::open(crate::store::fs_store_root(tmp.path())).unwrap());
-        let inner = WasmtimeExecutor::new_with_compile_cache(store, None).unwrap();
-        let mut pe = ProcessExecutor::new(inner, Some(tmp.path().to_string_lossy().into_owned())).unwrap();
-        pe.set_confinement(None);
-        let cmd = pe.worker_command();
-        let envs: Vec<_> = cmd.get_envs().collect();
-        for name in [
-            "RESTACT_COMPILE_MAX_MEMORY_MB",
-            "RESTACT_COMPILE_CPU_SECONDS",
-            "RESTACT_COMPILE_CONCURRENCY",
-            "RESTACT_COMPILE_ALLOW_UNENFORCED",
-            "RESTACT_COMPILE_CACHE_DIR",
-            "RESTACT_COMPILE_CACHE_KEY_FILE",
-            "RESTACT_COMPILE_CACHE_MAX_BYTES",
-        ] {
-            assert!(!envs.iter().any(|(k, v)| *k == name && v.is_some()), "{name} reaches the worker's environment");
-        }
-        for (k, v) in &envs {
-            if k.to_string_lossy().starts_with("RESTACT_COMPILE_") {
-                assert!(v.is_none(), "{k:?} reaches the worker with a value");
+            assert_no_slot_residue("in-process", 12, &|who, input| {
+                inproc.invoke("pin:pokepeek", Some(VerbKind::Action), who, input)
+            });
+            assert_eq!(inproc.unused_warm_memories(), 1, "the one pooled memory slot was used and released warm");
+            assert_no_slot_residue("process", 2, &|who, input| {
+                pe.invoke("pin:pokepeek", Some(VerbKind::Action), who, input)
+            });
+    }
+        fn n4_instantiation_of_extended_const_globals_is_metered() {
+            let mut o = opts();
+            o.grant_compose = false;
+            o.grant_data = false;
+            o.grant_event = false;
+            o.grant_llm = false;
+            let dir = tempfile::tempdir().unwrap();
+            let exec = WasmtimeExecutor::new(Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap())).unwrap();
+            exec.deploy("pin:noglobals", &const_globals_component(0), o.clone()).expect("deploy light");
+            exec.deploy("pin:manyglobals", &const_globals_component(N4_GLOBALS), o).expect("deploy heavy");
+            let who = tenant("n4");
+            let fuel = |route: &str| {
+                let (r, f, _) = exec.invoke_metered(route, Some(VerbKind::Action), &who, Vec::new());
+                r.expect("invoke");
+                f
+            };
+            let (light, heavy) = (fuel("pin:noglobals"), fuel("pin:manyglobals"));
+            eprintln!("N4 fuel light={light} heavy={heavy}");
+            assert!(light > 0, "control: an invocation always costs something");
+            // Each global's initializer costs one fuel per operator: the globals' share is 1501
+            // (heavy - light) and the heavy total is 1505, which clears N4_GLOBALS * N4_OPS = 1500.
+            let globals = u64::try_from(N4_GLOBALS).unwrap();
+            assert!(
+                heavy.saturating_sub(light) >= globals * N4_OPS,
+                "{N4_GLOBALS} multi-op const-expr globals must cost instantiation fuel: light={light} heavy={heavy}"
+            );
+    }
+        fn the_worker_command_removes_every_compile_variable() {
+            // A worker compiles nothing and holds no cache (ADR-0180), so the environment carries none. It starts from
+            // a cleared environment, so none of them is set on the command, whatever the test's own environment holds.
+            let tmp = tempfile::tempdir().unwrap();
+            let store = Arc::new(FsStore::open(crate::store::fs_store_root(tmp.path())).unwrap());
+            let inner = WasmtimeExecutor::new_with_compile_cache(store, None).unwrap();
+            let mut pe = ProcessExecutor::new(inner, Some(tmp.path().to_string_lossy().into_owned())).unwrap();
+            pe.set_confinement(None);
+            let cmd = pe.worker_command();
+            let envs: Vec<_> = cmd.get_envs().collect();
+            for name in [
+                "RESTACT_COMPILE_MAX_MEMORY_MB",
+                "RESTACT_COMPILE_CPU_SECONDS",
+                "RESTACT_COMPILE_CONCURRENCY",
+                "RESTACT_COMPILE_ALLOW_UNENFORCED",
+                "RESTACT_COMPILE_CACHE_DIR",
+                "RESTACT_COMPILE_CACHE_KEY_FILE",
+                "RESTACT_COMPILE_CACHE_MAX_BYTES",
+            ] {
+                assert!(!envs.iter().any(|(k, v)| *k == name && v.is_some()), "{name} reaches the worker's environment");
             }
-        }
+            for (k, v) in &envs {
+                if k.to_string_lossy().starts_with("RESTACT_COMPILE_") {
+                    assert!(v.is_none(), "{k:?} reaches the worker with a value");
+                }
+            }
+    }
+        crate::tests::test_support::run_cases!(
+            n2_a_verb_sees_no_preopened_directories_in_process_and_in_a_worker,
+            n3_a_pooled_slot_is_zeroed_between_tenants_in_process_and_in_a_worker,
+            n4_instantiation_of_extended_const_globals_is_metered,
+            the_worker_command_removes_every_compile_variable,
+        );
     }
 
     // ---- the worker's environment is an allowlist ------------------------------------
@@ -6478,89 +6511,92 @@ mod tests {
 
     #[test]
     fn no_otel_spelling_the_parent_holds_reaches_a_worker() {
-        // Spelled out here, apart from WORKER_NEVER, so a misspelt or dropped entry there fails the test.
-        const NINE: [&str; 9] = [
-            "OTEL_EXPORTER_OTLP_ENDPOINT",
-            "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
-            "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
-            "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
-            "OTEL_EXPORTER_OTLP_HEADERS",
-            "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
-            "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
-            "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
-            "OTEL_SDK_DISABLED",
-        ];
-        for name in NINE {
-            assert!(WORKER_NEVER.contains(&name), "{name} is missing from WORKER_NEVER");
-        }
-        for name in WORKER_INHERITED.iter().chain(WORKER_INHERITED_PG) {
-            assert!(!name.starts_with("OTEL"), "{name} is on an allowlist: a worker must hold no OTEL name");
-        }
-        let spellings: Vec<(&str, &str)> = NINE.iter().map(|n| (*n, "canary-otel")).collect();
-        let Some((seen, _)) = env_seen_by_worker(false, &spellings) else { return };
-        assert_eq!(seen.get("RESTACT_WORKER").map(String::as_str), Some("1"), "control: this is the worker command");
-        for (k, _) in &spellings {
-            assert!(!seen.contains_key(*k), "{k} reached the worker: {:?}", seen.keys().collect::<Vec<_>>());
-        }
-        // The test process cannot hold an OTEL name safely (no env mutation in parallel tests), so the
-        // inheritance path is observed through a variable it does hold: a command that inherits shows it.
-        assert!(std::env::var_os("PATH").is_some(), "control: the test process holds no PATH");
-        assert!(!seen.contains_key("PATH"), "the worker inherited the parent's environment, so any OTEL name the parent holds would reach it");
+        fn check_no_otel_spelling() {
+            // Spelled out here, apart from WORKER_NEVER, so a misspelt or dropped entry there fails the test.
+            const NINE: [&str; 9] = [
+                "OTEL_EXPORTER_OTLP_ENDPOINT",
+                "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+                "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+                "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+                "OTEL_EXPORTER_OTLP_HEADERS",
+                "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+                "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
+                "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
+                "OTEL_SDK_DISABLED",
+            ];
+            for name in NINE {
+                assert!(WORKER_NEVER.contains(&name), "{name} is missing from WORKER_NEVER");
+            }
+            for name in WORKER_INHERITED.iter().chain(WORKER_INHERITED_PG) {
+                assert!(!name.starts_with("OTEL"), "{name} is on an allowlist: a worker must hold no OTEL name");
+            }
+            let spellings: Vec<(&str, &str)> = NINE.iter().map(|n| (*n, "canary-otel")).collect();
+            let Some((seen, _)) = env_seen_by_worker(false, &spellings) else { return };
+            assert_eq!(seen.get("RESTACT_WORKER").map(String::as_str), Some("1"), "control: this is the worker command");
+            for (k, _) in &spellings {
+                assert!(!seen.contains_key(*k), "{k} reached the worker: {:?}", seen.keys().collect::<Vec<_>>());
+            }
+            // The test process cannot hold an OTEL name safely (no env mutation in parallel tests), so the
+            // inheritance path is observed through a variable it does hold: a command that inherits shows it.
+            assert!(std::env::var_os("PATH").is_some(), "control: the test process holds no PATH");
+            assert!(!seen.contains_key("PATH"), "the worker inherited the parent's environment, so any OTEL name the parent holds would reach it");
     }
-
-    #[test]
-    fn a_postgres_parents_worker_is_cleared_too_but_keeps_the_connection_settings() {
-        let mut vars: Vec<(&str, &str)> = SECRET_CANARIES.to_vec();
-        vars.push(("RESTACT_DATABASE_URL", "postgres://canary-user@canary-host/db"));
-        vars.push(("PGSSLROOTCERT", "/canary/root.crt"));
-        vars.push(("PGPASSWORD", "canary-pg"));
-        let Some((seen, _)) = env_seen_by_worker(true, &vars) else { return };
-        for (k, _) in SECRET_CANARIES {
-            assert!(!seen.contains_key(*k), "{k} reached a PostgreSQL parent's worker: {:?}", seen.keys().collect::<Vec<_>>());
-        }
-        // The worker opens its own connection and the URL may leave these out.
-        for (k, v) in [
-            ("RESTACT_DATABASE_URL", "postgres://canary-user@canary-host/db"),
-            ("PGSSLROOTCERT", "/canary/root.crt"),
-            ("PGPASSWORD", "canary-pg"),
-        ] {
-            assert_eq!(seen.get(k).map(String::as_str), Some(v), "{k}: {:?}", seen.keys().collect::<Vec<_>>());
-        }
+        fn a_postgres_parents_worker_is_cleared_too_but_keeps_the_connection_settings() {
+            let mut vars: Vec<(&str, &str)> = SECRET_CANARIES.to_vec();
+            vars.push(("RESTACT_DATABASE_URL", "postgres://canary-user@canary-host/db"));
+            vars.push(("PGSSLROOTCERT", "/canary/root.crt"));
+            vars.push(("PGPASSWORD", "canary-pg"));
+            let Some((seen, _)) = env_seen_by_worker(true, &vars) else { return };
+            for (k, _) in SECRET_CANARIES {
+                assert!(!seen.contains_key(*k), "{k} reached a PostgreSQL parent's worker: {:?}", seen.keys().collect::<Vec<_>>());
+            }
+            // The worker opens its own connection and the URL may leave these out.
+            for (k, v) in [
+                ("RESTACT_DATABASE_URL", "postgres://canary-user@canary-host/db"),
+                ("PGSSLROOTCERT", "/canary/root.crt"),
+                ("PGPASSWORD", "canary-pg"),
+            ] {
+                assert_eq!(seen.get(k).map(String::as_str), Some(v), "{k}: {:?}", seen.keys().collect::<Vec<_>>());
+            }
     }
-
-    #[test]
-    fn the_worker_keeps_what_it_needs_and_nothing_else_is_added() {
-        let Some((seen, data_dir)) = env_seen_by_worker(
-            false,
-            &[
+        fn the_worker_keeps_what_it_needs_and_nothing_else_is_added() {
+            let Some((seen, data_dir)) = env_seen_by_worker(
+                false,
+                &[
+                    ("RUST_LOG", "warn"),
+                    ("RUST_BACKTRACE", "0"),
+                    ("TZ", "UTC"),
+                    ("RESTACT_DEMO_NATIVE", "1"),
+                ],
+            ) else {
+                return;
+            };
+            for (k, v) in [
                 ("RUST_LOG", "warn"),
                 ("RUST_BACKTRACE", "0"),
                 ("TZ", "UTC"),
                 ("RESTACT_DEMO_NATIVE", "1"),
-            ],
-        ) else {
-            return;
-        };
-        for (k, v) in [
-            ("RUST_LOG", "warn"),
-            ("RUST_BACKTRACE", "0"),
-            ("TZ", "UTC"),
-            ("RESTACT_DEMO_NATIVE", "1"),
-            ("RESTACT_WORKER", "1"),
-            ("RESTACT_DATA_DIR", data_dir.as_str()),
-        ] {
-            assert_eq!(seen.get(k).map(String::as_str), Some(v), "{k} must reach the worker: {:?}", seen.keys().collect::<Vec<_>>());
-        }
-        // Every hand-over `worker_command` makes explicitly.
-        for k in ["RESTACT_DELEGATION", "RESTACT_ANCESTRY_GUARD", "RESTACT_QUOTA_OBJECTS", "RESTACT_QUOTA_STORAGE_BYTES"] {
-            assert!(seen.contains_key(k), "{k} is handed to the worker explicitly: {:?}", seen.keys().collect::<Vec<_>>());
-        }
-        // The whole environment is the allowlist and the hand-overs: nothing else, whatever the host holds.
-        let stray: Vec<_> = seen
-            .keys()
-            .filter(|k| !(WORKER_INHERITED.contains(&k.as_str()) || HANDED_OVER.contains(&k.as_str()) || k.as_str() == "TRACEPARENT"))
-            .collect();
-        assert!(stray.is_empty(), "variables outside the allowlist reached the worker: {stray:?}");
+                ("RESTACT_WORKER", "1"),
+                ("RESTACT_DATA_DIR", data_dir.as_str()),
+            ] {
+                assert_eq!(seen.get(k).map(String::as_str), Some(v), "{k} must reach the worker: {:?}", seen.keys().collect::<Vec<_>>());
+            }
+            // Every hand-over `worker_command` makes explicitly.
+            for k in ["RESTACT_DELEGATION", "RESTACT_ANCESTRY_GUARD", "RESTACT_QUOTA_OBJECTS", "RESTACT_QUOTA_STORAGE_BYTES"] {
+                assert!(seen.contains_key(k), "{k} is handed to the worker explicitly: {:?}", seen.keys().collect::<Vec<_>>());
+            }
+            // The whole environment is the allowlist and the hand-overs: nothing else, whatever the host holds.
+            let stray: Vec<_> = seen
+                .keys()
+                .filter(|k| !(WORKER_INHERITED.contains(&k.as_str()) || HANDED_OVER.contains(&k.as_str()) || k.as_str() == "TRACEPARENT"))
+                .collect();
+            assert!(stray.is_empty(), "variables outside the allowlist reached the worker: {stray:?}");
+    }
+        crate::tests::test_support::run_cases!(
+            check_no_otel_spelling,
+            a_postgres_parents_worker_is_cleared_too_but_keeps_the_connection_settings,
+            the_worker_keeps_what_it_needs_and_nothing_else_is_added,
+        );
     }
 
     // ---- the allowlist's selection, and the classification guard --------------------
@@ -6618,21 +6654,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_filesystem_parents_worker_does_not_inherit_the_database_url() {
-        // The store is the parent's decision: a worker holding the URL would open PostgreSQL instead of the
-        // parent's directory and see a different store.
-        let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(FsStore::open(dir.path()).unwrap());
-        let inner = WasmtimeExecutor::new(store).unwrap();
-        let pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
-        let vars = || os(&[("RESTACT_DATABASE_URL", "postgres://x/db"), ("PGHOST", "db")]).into_iter();
-        assert_eq!(database_url_in(&pe.worker_command_from(vars())), None, "a filesystem parent's worker must hold no RESTACT_DATABASE_URL");
-        let inner = WasmtimeExecutor::new(Arc::new(FsStore::open(dir.path()).unwrap())).unwrap();
-        let pg = ProcessExecutor::new(inner, None).unwrap();
-        assert_eq!(database_url_in(&pg.worker_command_from(vars())).as_deref(), Some("postgres://x/db"), "a PostgreSQL parent's worker takes the URL");
-    }
-
     /// What `worker_command_with` hands a PostgreSQL parent's worker for `PGPASSFILE` and `HOME`, given the
     /// parent's variables and the home directory sqlx would find (`home`, `None` when it finds none).
     fn pg_worker_passfile(vars: &[(&str, &str)], home: Option<&str>) -> (Option<String>, bool) {
@@ -6644,44 +6665,62 @@ mod tests {
         (env("PGPASSFILE"), env("HOME").is_some())
     }
 
-    /// sqlx finds the default password file through the home directory, which a worker does not hold, so the
-    /// parent hands over the path it resolved: the file the confinement plan grants.
     #[test]
-    fn a_postgres_workers_default_passfile_is_handed_over_resolved_and_home_is_not() {
-        let url = "postgres://u@db/d";
-        let (file, home) = pg_worker_passfile(&[("HOME", "/x"), ("RESTACT_DATABASE_URL", url)], Some("/x"));
-        assert_eq!(file.as_deref(), Some("/x/.pgpass"));
-        assert!(!home, "HOME stays off the worker");
-        let held = pg_worker_passfile(&[("HOME", "/x"), ("RESTACT_DATABASE_URL", url), ("PGPASSFILE", "/run/secrets/pgpass")], Some("/x")).0;
-        assert_eq!(held.as_deref(), Some("/run/secrets/pgpass"), "a PGPASSFILE the parent holds is left as it is");
-        // sqlx asks the platform for the home directory: an unset or empty HOME falls back to the passwd entry.
-        for (why, vars) in [
-            ("an empty HOME", vec![("HOME", ""), ("RESTACT_DATABASE_URL", url)]),
-            ("no HOME", vec![("RESTACT_DATABASE_URL", url)]),
-            ("an empty PGPASSFILE, which sqlx skips before the default file", vec![("RESTACT_DATABASE_URL", url), ("PGPASSFILE", "")]),
-        ] {
-            assert_eq!(pg_worker_passfile(&vars, Some("/pw")).0.as_deref(), Some("/pw/.pgpass"), "{why}: the home sqlx finds");
-        }
-        for (why, vars, home) in [
-            ("a password in the URL", vec![("HOME", "/x"), ("RESTACT_DATABASE_URL", "postgres://u:pw@db/d")], Some("/x")),
-            ("a password query parameter", vec![("HOME", "/x"), ("RESTACT_DATABASE_URL", "postgres://u@db/d?password=pw")], Some("/x")),
-            ("an empty password query parameter, which sqlx also counts as set", vec![("HOME", "/x"), ("RESTACT_DATABASE_URL", "postgres://u@db/d?password=")], Some("/x")),
-            ("PGPASSWORD", vec![("HOME", "/x"), ("RESTACT_DATABASE_URL", url), ("PGPASSWORD", "pw")], Some("/x")),
-            ("an empty PGPASSWORD, which sqlx counts as set", vec![("HOME", "/x"), ("RESTACT_DATABASE_URL", url), ("PGPASSWORD", "")], Some("/x")),
-            ("no home directory at all", vec![("RESTACT_DATABASE_URL", url)], None),
-            ("no URL", vec![("HOME", "/x")], Some("/x")),
-        ] {
-            assert_eq!(pg_worker_passfile(&vars, home).0, None, "{why}: no passfile is looked up, so none is handed over");
-        }
+    fn a_filesystem_parents_worker_cases() {
+        fn a_filesystem_parents_worker_does_not_inherit_the_database_url() {
+            // The store is the parent's decision: a worker holding the URL would open PostgreSQL instead of the
+            // parent's directory and see a different store.
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(FsStore::open(dir.path()).unwrap());
+            let inner = WasmtimeExecutor::new(store).unwrap();
+            let pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+            let vars = || os(&[("RESTACT_DATABASE_URL", "postgres://x/db"), ("PGHOST", "db")]).into_iter();
+            assert_eq!(database_url_in(&pe.worker_command_from(vars())), None, "a filesystem parent's worker must hold no RESTACT_DATABASE_URL");
+            let inner = WasmtimeExecutor::new(Arc::new(FsStore::open(dir.path()).unwrap())).unwrap();
+            let pg = ProcessExecutor::new(inner, None).unwrap();
+            assert_eq!(database_url_in(&pg.worker_command_from(vars())).as_deref(), Some("postgres://x/db"), "a PostgreSQL parent's worker takes the URL");
     }
-
-    #[test]
-    fn a_filesystem_workers_environment_never_carries_a_passfile() {
-        let dir = tempfile::tempdir().unwrap();
-        let inner = WasmtimeExecutor::new(Arc::new(FsStore::open(dir.path()).unwrap())).unwrap();
-        let fs = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
-        let cmd = fs.worker_command_from(os(&[("HOME", "/x"), ("RESTACT_DATABASE_URL", "postgres://u@db/d")]).into_iter());
-        assert!(cmd.get_envs().all(|(k, _)| k != std::ffi::OsStr::new("PGPASSFILE") && k != std::ffi::OsStr::new("HOME")));
+        /// sqlx finds the default password file through the home directory, which a worker does not hold, so the
+        /// parent hands over the path it resolved: the file the confinement plan grants.
+        fn a_postgres_workers_default_passfile_is_handed_over_resolved_and_home_is_not() {
+            let url = "postgres://u@db/d";
+            let (file, home) = pg_worker_passfile(&[("HOME", "/x"), ("RESTACT_DATABASE_URL", url)], Some("/x"));
+            assert_eq!(file.as_deref(), Some("/x/.pgpass"));
+            assert!(!home, "HOME stays off the worker");
+            let held = pg_worker_passfile(&[("HOME", "/x"), ("RESTACT_DATABASE_URL", url), ("PGPASSFILE", "/run/secrets/pgpass")], Some("/x")).0;
+            assert_eq!(held.as_deref(), Some("/run/secrets/pgpass"), "a PGPASSFILE the parent holds is left as it is");
+            // sqlx asks the platform for the home directory: an unset or empty HOME falls back to the passwd entry.
+            for (why, vars) in [
+                ("an empty HOME", vec![("HOME", ""), ("RESTACT_DATABASE_URL", url)]),
+                ("no HOME", vec![("RESTACT_DATABASE_URL", url)]),
+                ("an empty PGPASSFILE, which sqlx skips before the default file", vec![("RESTACT_DATABASE_URL", url), ("PGPASSFILE", "")]),
+            ] {
+                assert_eq!(pg_worker_passfile(&vars, Some("/pw")).0.as_deref(), Some("/pw/.pgpass"), "{why}: the home sqlx finds");
+            }
+            for (why, vars, home) in [
+                ("a password in the URL", vec![("HOME", "/x"), ("RESTACT_DATABASE_URL", "postgres://u:pw@db/d")], Some("/x")),
+                ("a password query parameter", vec![("HOME", "/x"), ("RESTACT_DATABASE_URL", "postgres://u@db/d?password=pw")], Some("/x")),
+                ("an empty password query parameter, which sqlx also counts as set", vec![("HOME", "/x"), ("RESTACT_DATABASE_URL", "postgres://u@db/d?password=")], Some("/x")),
+                ("PGPASSWORD", vec![("HOME", "/x"), ("RESTACT_DATABASE_URL", url), ("PGPASSWORD", "pw")], Some("/x")),
+                ("an empty PGPASSWORD, which sqlx counts as set", vec![("HOME", "/x"), ("RESTACT_DATABASE_URL", url), ("PGPASSWORD", "")], Some("/x")),
+                ("no home directory at all", vec![("RESTACT_DATABASE_URL", url)], None),
+                ("no URL", vec![("HOME", "/x")], Some("/x")),
+            ] {
+                assert_eq!(pg_worker_passfile(&vars, home).0, None, "{why}: no passfile is looked up, so none is handed over");
+            }
+    }
+        fn a_filesystem_workers_environment_never_carries_a_passfile() {
+            let dir = tempfile::tempdir().unwrap();
+            let inner = WasmtimeExecutor::new(Arc::new(FsStore::open(dir.path()).unwrap())).unwrap();
+            let fs = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+            let cmd = fs.worker_command_from(os(&[("HOME", "/x"), ("RESTACT_DATABASE_URL", "postgres://u@db/d")]).into_iter());
+            assert!(cmd.get_envs().all(|(k, _)| k != std::ffi::OsStr::new("PGPASSFILE") && k != std::ffi::OsStr::new("HOME")));
+    }
+        crate::tests::test_support::run_cases!(
+            a_filesystem_parents_worker_does_not_inherit_the_database_url,
+            a_postgres_workers_default_passfile_is_handed_over_resolved_and_home_is_not,
+            a_filesystem_workers_environment_never_carries_a_passfile,
+        );
     }
 
     #[test]
@@ -6852,70 +6891,73 @@ mod tests {
         classes
     }
 
-    /// A variable added to the configuration page has to be decided: inherited, handed over by
-    /// `worker_command`, or parent-only. Otherwise a worker silently loses a setting it reads, or a secret
-    /// is one edit from reaching it.
     #[test]
-    fn every_documented_variable_is_classified_for_the_worker_exactly_once() {
-        let documented = documented_variables();
-        assert!(documented.len() > 100, "the configuration page's tables were not parsed: {} names", documented.len());
-        let unclassified: Vec<_> = documented.iter().filter(|n| classes_of(n).is_empty()).collect();
-        assert!(
-            unclassified.is_empty(),
-            "classify these for the worker: add each to WORKER_INHERITED (the worker reads it), \
-             the hand-overs in `worker_command` and HANDED_OVER, or PARENT_ONLY: {unclassified:?}"
+    fn every_documented_variable_cases() {
+        /// A variable added to the configuration page has to be decided: inherited, handed over by
+        /// `worker_command`, or parent-only. Otherwise a worker silently loses a setting it reads, or a secret
+        /// is one edit from reaching it.
+        fn every_documented_variable_is_classified_for_the_worker_exactly_once() {
+            let documented = documented_variables();
+            assert!(documented.len() > 100, "the configuration page's tables were not parsed: {} names", documented.len());
+            let unclassified: Vec<_> = documented.iter().filter(|n| classes_of(n).is_empty()).collect();
+            assert!(
+                unclassified.is_empty(),
+                "classify these for the worker: add each to WORKER_INHERITED (the worker reads it), \
+                 the hand-overs in `worker_command` and HANDED_OVER, or PARENT_ONLY: {unclassified:?}"
+            );
+            let twice: Vec<_> = documented.iter().filter(|n| classes_of(n).len() > 1).map(|n| (n, classes_of(n))).collect();
+            assert!(twice.is_empty(), "a variable has two classes: {twice:?}");
+            // A name classified but no longer documented is stale, so the lists cannot grow past the page.
+            let stale: Vec<_> = PARENT_ONLY
+                .iter()
+                .chain(HANDED_OVER)
+                .chain(WORKER_INHERITED)
+                .chain(WORKER_NEVER)
+                .filter(|n| n.starts_with("RESTACT_") && !documented.iter().any(|d| d == *n))
+                .collect();
+            // `RESTACT_WORKER*` and the debug-only test hooks are not operator settings.
+            let stale: Vec<_> = stale.into_iter().filter(|n| !n.starts_with("RESTACT_WORKER") && !n.starts_with("RESTACT_TEST_")).collect();
+            assert!(stale.is_empty(), "classified but not on the configuration page: {stale:?}");
+    }
+        fn worker_command_sets_each_hand_over_it_lists() {
+            let tmp = tempfile::tempdir().unwrap();
+            let store = Arc::new(FsStore::open(tmp.path()).unwrap());
+            let inner = WasmtimeExecutor::new(store).unwrap();
+            let pe = ProcessExecutor::new(inner, Some(tmp.path().to_string_lossy().into_owned())).unwrap();
+            let opt_out = [(std::ffi::OsString::from(crate::boot::PARENT_DUMPABLE), std::ffi::OsString::from("1"))];
+            let cmd = pe.worker_command_from(opt_out.into_iter());
+            let set: Vec<String> =
+                cmd.get_envs().filter(|(_, v)| v.is_some()).map(|(k, _)| k.to_string_lossy().into_owned()).collect();
+            for name in HANDED_OVER {
+                assert!(set.iter().any(|k| k == name), "{name} is listed as handed over but worker_command does not set it: {set:?}");
+            }
+    }
+        /// A worker is non-dumpable unless the parent opted out, and a `RESTACT_WORKER_DUMPABLE` the parent merely
+        /// holds never reaches it.
+        fn a_worker_is_dumpable_only_when_the_parent_opted_out() {
+            let tmp = tempfile::tempdir().unwrap();
+            let store = Arc::new(FsStore::open(tmp.path()).unwrap());
+            let pe = ProcessExecutor::new(WasmtimeExecutor::new(store).unwrap(), Some(tmp.path().to_string_lossy().into_owned())).unwrap();
+            let held = |parent: &str| {
+                let vars = vec![
+                    (std::ffi::OsString::from(crate::boot::PARENT_DUMPABLE), std::ffi::OsString::from(parent)),
+                    (std::ffi::OsString::from(crate::boot::WORKER_DUMPABLE), std::ffi::OsString::from("1")),
+                ];
+                let cmd = pe.worker_command_from(vars.into_iter());
+                cmd.get_envs()
+                    .find(|(k, _)| *k == std::ffi::OsStr::new(crate::boot::WORKER_DUMPABLE))
+                    .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+            };
+            assert_eq!(held("1"), Some("1".to_string()));
+            assert_eq!(held("true"), Some("1".to_string()));
+            assert_eq!(held("0"), None, "a false opt-out leaves the worker non-dumpable");
+            assert_eq!(held("junk"), None, "an unparsable opt-out is not an opt-out");
+    }
+        crate::tests::test_support::run_cases!(
+            every_documented_variable_is_classified_for_the_worker_exactly_once,
+            worker_command_sets_each_hand_over_it_lists,
+            a_worker_is_dumpable_only_when_the_parent_opted_out,
         );
-        let twice: Vec<_> = documented.iter().filter(|n| classes_of(n).len() > 1).map(|n| (n, classes_of(n))).collect();
-        assert!(twice.is_empty(), "a variable has two classes: {twice:?}");
-        // A name classified but no longer documented is stale, so the lists cannot grow past the page.
-        let stale: Vec<_> = PARENT_ONLY
-            .iter()
-            .chain(HANDED_OVER)
-            .chain(WORKER_INHERITED)
-            .chain(WORKER_NEVER)
-            .filter(|n| n.starts_with("RESTACT_") && !documented.iter().any(|d| d == *n))
-            .collect();
-        // `RESTACT_WORKER*` and the debug-only test hooks are not operator settings.
-        let stale: Vec<_> = stale.into_iter().filter(|n| !n.starts_with("RESTACT_WORKER") && !n.starts_with("RESTACT_TEST_")).collect();
-        assert!(stale.is_empty(), "classified but not on the configuration page: {stale:?}");
-    }
-
-    #[test]
-    fn worker_command_sets_each_hand_over_it_lists() {
-        let tmp = tempfile::tempdir().unwrap();
-        let store = Arc::new(FsStore::open(tmp.path()).unwrap());
-        let inner = WasmtimeExecutor::new(store).unwrap();
-        let pe = ProcessExecutor::new(inner, Some(tmp.path().to_string_lossy().into_owned())).unwrap();
-        let opt_out = [(std::ffi::OsString::from(crate::boot::PARENT_DUMPABLE), std::ffi::OsString::from("1"))];
-        let cmd = pe.worker_command_from(opt_out.into_iter());
-        let set: Vec<String> =
-            cmd.get_envs().filter(|(_, v)| v.is_some()).map(|(k, _)| k.to_string_lossy().into_owned()).collect();
-        for name in HANDED_OVER {
-            assert!(set.iter().any(|k| k == name), "{name} is listed as handed over but worker_command does not set it: {set:?}");
-        }
-    }
-
-    /// A worker is non-dumpable unless the parent opted out, and a `RESTACT_WORKER_DUMPABLE` the parent merely
-    /// holds never reaches it.
-    #[test]
-    fn a_worker_is_dumpable_only_when_the_parent_opted_out() {
-        let tmp = tempfile::tempdir().unwrap();
-        let store = Arc::new(FsStore::open(tmp.path()).unwrap());
-        let pe = ProcessExecutor::new(WasmtimeExecutor::new(store).unwrap(), Some(tmp.path().to_string_lossy().into_owned())).unwrap();
-        let held = |parent: &str| {
-            let vars = vec![
-                (std::ffi::OsString::from(crate::boot::PARENT_DUMPABLE), std::ffi::OsString::from(parent)),
-                (std::ffi::OsString::from(crate::boot::WORKER_DUMPABLE), std::ffi::OsString::from("1")),
-            ];
-            let cmd = pe.worker_command_from(vars.into_iter());
-            cmd.get_envs()
-                .find(|(k, _)| *k == std::ffi::OsStr::new(crate::boot::WORKER_DUMPABLE))
-                .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
-        };
-        assert_eq!(held("1"), Some("1".to_string()));
-        assert_eq!(held("true"), Some("1".to_string()));
-        assert_eq!(held("0"), None, "a false opt-out leaves the worker non-dumpable");
-        assert_eq!(held("junk"), None, "an unparsable opt-out is not an opt-out");
     }
 
     // ---- every environment read on the worker path is classified ---------------------
@@ -7281,83 +7323,86 @@ mod tests {
     }
 
     #[test]
-    fn the_worker_request_on_stdin_carries_no_cache_key() {
-        use base64::Engine as _;
-        let Some(demo) = demo_bytes() else {
-            crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
-            return;
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let cfg = cc_tiny_cfg(dir.path());
-        let Some(pe) = cc_process_executor(dir.path(), &cfg) else {
-            require_llm_test_artifacts_or_skip("restactd binary not built");
-            return;
-        };
-        let key = std::fs::read(cfg.root().join("key")).unwrap();
-        assert_eq!(key.len(), 32);
-        let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
-        let needles: Vec<Vec<u8>> = vec![
-            key.clone(),
-            hex.into_bytes(),
-            base64::engine::general_purpose::STANDARD.encode(&key).into_bytes(),
-            base64::engine::general_purpose::STANDARD_NO_PAD.encode(&key).into_bytes(),
-            base64::engine::general_purpose::URL_SAFE.encode(&key).into_bytes(),
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&key).into_bytes(),
-        ];
-        let Some(bytes) = capture_worker_stdin(pe, dir.path(), &demo) else { return };
-        assert!(!bytes.is_empty(), "the capture saw the request (so the check below is not vacuous)");
-        assert!(contains(&bytes, b"\"root\""), "the capture holds the request's members");
-        for n in &needles {
-            assert!(!contains(&bytes, n), "the request carries the compile-cache key");
-        }
-        for member in ["compile_cache_root", "compile_cache_key_b64", "compile_cache_max_bytes", "compile_cache_pins", "compile_cache_read_only"] {
-            assert!(!contains(&bytes, member.as_bytes()), "the request carries `{member}`");
-        }
+    fn the_worker_request_cases() {
+        fn the_worker_request_on_stdin_carries_no_cache_key() {
+            use base64::Engine as _;
+            let Some(demo) = demo_bytes() else {
+                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
+                return;
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = cc_tiny_cfg(dir.path());
+            let Some(pe) = cc_process_executor(dir.path(), &cfg) else {
+                require_llm_test_artifacts_or_skip("restactd binary not built");
+                return;
+            };
+            let key = std::fs::read(cfg.root().join("key")).unwrap();
+            assert_eq!(key.len(), 32);
+            let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+            let needles: Vec<Vec<u8>> = vec![
+                key.clone(),
+                hex.into_bytes(),
+                base64::engine::general_purpose::STANDARD.encode(&key).into_bytes(),
+                base64::engine::general_purpose::STANDARD_NO_PAD.encode(&key).into_bytes(),
+                base64::engine::general_purpose::URL_SAFE.encode(&key).into_bytes(),
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&key).into_bytes(),
+            ];
+            let Some(bytes) = capture_worker_stdin(pe, dir.path(), &demo) else { return };
+            assert!(!bytes.is_empty(), "the capture saw the request (so the check below is not vacuous)");
+            assert!(contains(&bytes, b"\"root\""), "the capture holds the request's members");
+            for n in &needles {
+                assert!(!contains(&bytes, n), "the request carries the compile-cache key");
+            }
+            for member in ["compile_cache_root", "compile_cache_key_b64", "compile_cache_max_bytes", "compile_cache_pins", "compile_cache_read_only"] {
+                assert!(!contains(&bytes, member.as_bytes()), "the request carries `{member}`");
+            }
     }
-
-    #[test]
-    fn the_worker_request_carries_no_compile_hand_off() {
-        let Some(demo) = demo_bytes() else {
-            crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
-            return;
-        };
-        let Some(host) = host_binary() else {
-            require_llm_test_artifacts_or_skip("restactd binary not built");
-            return;
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let cfg = cc_tiny_cfg(dir.path());
-        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
-        let mut inner = WasmtimeExecutor::new_with_compile_cache(store, Some(cfg)).unwrap();
-        inner.set_compile_mode(crate::compile_child::CompileMode::Child(crate::compile_child::ChildConfig::new(host.clone())));
-        inner.set_compile_scheduler(crate::compile_cache::sched::Scheduler::new(1, 60));
-        let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
-        pe.set_confinement(None);
-        let Some(bytes) = capture_worker_stdin(pe, dir.path(), &demo) else { return };
-        assert!(contains(&bytes, b"\"root\""), "the capture holds the request's members");
-        assert!(!contains(&bytes, b"\"compile\""), "the request carries a compile hand-off");
-        assert!(!contains(&bytes, host.to_string_lossy().as_bytes()), "the request names the compile child's binary");
+        fn the_worker_request_carries_no_compile_hand_off() {
+            let Some(demo) = demo_bytes() else {
+                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
+                return;
+            };
+            let Some(host) = host_binary() else {
+                require_llm_test_artifacts_or_skip("restactd binary not built");
+                return;
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = cc_tiny_cfg(dir.path());
+            let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+            let mut inner = WasmtimeExecutor::new_with_compile_cache(store, Some(cfg)).unwrap();
+            inner.set_compile_mode(crate::compile_child::CompileMode::Child(crate::compile_child::ChildConfig::new(host.clone())));
+            inner.set_compile_scheduler(crate::compile_cache::sched::Scheduler::new(1, 60));
+            let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+            pe.set_confinement(None);
+            let Some(bytes) = capture_worker_stdin(pe, dir.path(), &demo) else { return };
+            assert!(contains(&bytes, b"\"root\""), "the capture holds the request's members");
+            assert!(!contains(&bytes, b"\"compile\""), "the request carries a compile hand-off");
+            assert!(!contains(&bytes, host.to_string_lossy().as_bytes()), "the request names the compile child's binary");
     }
-
-    #[test]
-    fn the_worker_request_is_one_request_frame() {
-        let Some(demo) = demo_bytes() else {
-            crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
-            return;
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let cfg = cc_tiny_cfg(dir.path());
-        let Some(pe) = cc_process_executor(dir.path(), &cfg) else {
-            require_llm_test_artifacts_or_skip("restactd binary not built");
-            return;
-        };
-        let Some(b) = capture_worker_stdin(pe, dir.path(), &demo) else { return };
-        assert!(b.len() > 5, "the capture holds a frame header and a payload: {} bytes", b.len());
-        let len = u32::from_be_bytes(b[..4].try_into().unwrap()) as usize;
-        assert_eq!(len, b.len() - 4, "the length prefix counts the type byte and the payload, and nothing follows");
-        assert_eq!(b[4], crate::frames::FrameType::Request.byte(), "the first frame is a request");
-        let v: serde_json::Value = serde_json::from_slice(&b[5..]).expect("the payload is the request JSON");
-        assert!(v.is_object(), "{v}");
+        fn the_worker_request_is_one_request_frame() {
+            let Some(demo) = demo_bytes() else {
+                crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
+                return;
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = cc_tiny_cfg(dir.path());
+            let Some(pe) = cc_process_executor(dir.path(), &cfg) else {
+                require_llm_test_artifacts_or_skip("restactd binary not built");
+                return;
+            };
+            let Some(b) = capture_worker_stdin(pe, dir.path(), &demo) else { return };
+            assert!(b.len() > 5, "the capture holds a frame header and a payload: {} bytes", b.len());
+            let len = u32::from_be_bytes(b[..4].try_into().unwrap()) as usize;
+            assert_eq!(len, b.len() - 4, "the length prefix counts the type byte and the payload, and nothing follows");
+            assert_eq!(b[4], crate::frames::FrameType::Request.byte(), "the first frame is a request");
+            let v: serde_json::Value = serde_json::from_slice(&b[5..]).expect("the payload is the request JSON");
+            assert!(v.is_object(), "{v}");
+    }
+        crate::tests::test_support::run_cases!(
+            the_worker_request_on_stdin_carries_no_cache_key,
+            the_worker_request_carries_no_compile_hand_off,
+            the_worker_request_is_one_request_frame,
+        );
     }
 
     /// Runs the demo against a worker that prints `reply` (a file the test wrote) and exits.
@@ -7388,95 +7433,98 @@ mod tests {
     }
 
     #[test]
-    fn an_unframed_worker_reply_fails_internal() {
-        // Only a typed reply frame is a reply: a worker that writes bare JSON is a
-        // protocol fault, never a success.
-        let Some(r) = invoke_against_canned_reply(&canned_response()) else { return };
-        match r {
-            Err(InvokeError::Remote { status: 500, code, .. }) => assert_eq!(code, "internal"),
-            other => panic!("an unframed reply must fail 500 internal, got {other:?}"),
-        }
+    fn an_unframed_worker_reply_cases() {
+        fn an_unframed_worker_reply_fails_internal() {
+            // Only a typed reply frame is a reply: a worker that writes bare JSON is a
+            // protocol fault, never a success.
+            let Some(r) = invoke_against_canned_reply(&canned_response()) else { return };
+            match r {
+                Err(InvokeError::Remote { status: 500, code, .. }) => assert_eq!(code, "internal"),
+                other => panic!("an unframed reply must fail 500 internal, got {other:?}"),
+            }
     }
-
-    #[test]
-    fn a_reply_frame_from_the_worker_is_accepted() {
-        let Some(r) = invoke_against_canned_reply(&crate::frames::reply_frame(&canned_response())) else { return };
-        let out = r.expect("a reply frame around a valid response is the worker's answer");
-        assert_eq!(out, b"framed ok");
+        fn a_reply_frame_from_the_worker_is_accepted() {
+            let Some(r) = invoke_against_canned_reply(&crate::frames::reply_frame(&canned_response())) else { return };
+            let out = r.expect("a reply frame around a valid response is the worker's answer");
+            assert_eq!(out, b"framed ok");
+    }
+        crate::tests::test_support::run_cases!(
+            an_unframed_worker_reply_fails_internal,
+            a_reply_frame_from_the_worker_is_accepted,
+        );
     }
 
     // ---- the frames on the pipes, with no query kind enabled ----
 
-    #[test]
     #[cfg(unix)]
-    fn a_worker_that_stalls_before_replying_is_cut_at_the_worker_timeout() {
-        let (mut pe, _dir) = stub_worker_sh(tempfile::tempdir().unwrap(), "exec sleep 30");
-        pe.set_worker_timeout_ms(500);
-        let t0 = Instant::now();
-        let err = pe
-            .invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
-            .expect_err("a worker that never replies is a failure");
-        assert!(matches!(err, InvokeError::Timeout), "{err:?}");
-        assert!(t0.elapsed() < Duration::from_secs(10), "cut at the deadline: {:?}", t0.elapsed());
-    }
-
     #[test]
-    #[cfg(unix)]
-    fn a_worker_that_dies_mid_reply_fails_internal() {
-        // A complete, valid reply under a header that claims 100 more bytes than it carries: the worker is
-        // gone before the rest arrives, so only a short read can make this fail.
-        let dir = tempfile::tempdir().unwrap();
-        let reply = br#"{"ok":true,"output_b64":"","consumed_fuel":0}"#;
-        let mut bytes = (u32::try_from(reply.len() + 100 + 1).unwrap()).to_be_bytes().to_vec();
-        bytes.push(crate::frames::FrameType::Reply.byte());
-        bytes.extend_from_slice(reply);
-        let partial = dir.path().join("partial.bin");
-        std::fs::write(&partial, bytes).unwrap();
-        let (pe, _dir) = stub_worker_sh(dir, &format!("cat '{}'; kill -9 $$", partial.display()));
-        let err = pe
-            .invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
-            .expect_err("half a reply is a failure");
-        assert!(matches!(&err, InvokeError::Remote { status: 500, code, .. } if code == "internal"), "{err:?}");
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn a_reply_after_a_refused_query_is_never_accepted() {
-        // The query ends the exchange: the valid reply right behind it is not read.
-        let dir = tempfile::tempdir().unwrap();
-        let mut bytes = Vec::new();
-        let json = crate::frames::encode_query(1, crate::frames::QueryKind::Pairwise, &serde_json::json!({})).unwrap();
-        crate::frames::write_frame(&mut bytes, crate::frames::FrameType::Query, &json).unwrap();
-        bytes.extend(crate::frames::reply_frame(br#"{"ok":true,"output_b64":"","consumed_fuel":0}"#));
-        let both = dir.path().join("both.bin");
-        std::fs::write(&both, bytes).unwrap();
-        let (pe, _dir) = stub_worker_sh(dir, &format!("cat '{}'", both.display()));
-        let err = pe
-            .invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
-            .expect_err("a reply behind a refused query is not an answer");
-        assert!(matches!(&err, InvokeError::Remote { status: 500, code, .. } if code == "internal"), "{err:?}");
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn a_query_from_a_worker_is_refused_and_ends_the_invocation_at_once() {
-        for kind in [crate::frames::QueryKind::Pairwise, crate::frames::QueryKind::Artifact] {
-            let dir = tempfile::tempdir().unwrap();
-            let query = dir.path().join("query.bin");
-            let mut bytes = Vec::new();
-            let json = crate::frames::encode_query(1, kind, &serde_json::json!({})).unwrap();
-            crate::frames::write_frame(&mut bytes, crate::frames::FrameType::Query, &json).unwrap();
-            std::fs::write(&query, bytes).unwrap();
-            // The worker asks and then waits for its answer, as a real one does.
-            let (mut pe, dir) = stub_worker_sh(dir, &format!("cat '{}'; exec sleep 30", query.display()));
-            pe.set_worker_timeout_ms(20_000);
+    fn a_worker_that_stalls_cases() {
+        fn a_worker_that_stalls_before_replying_is_cut_at_the_worker_timeout() {
+            let (mut pe, _dir) = stub_worker_sh(tempfile::tempdir().unwrap(), "exec sleep 30");
+            pe.set_worker_timeout_ms(500);
             let t0 = Instant::now();
             let err = pe
                 .invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
-                .expect_err("no query kind is enabled, so none is answered");
-            assert!(matches!(&err, InvokeError::Remote { status: 500, code, .. } if code == "internal"), "{kind:?}: {err:?}");
-            assert!(t0.elapsed() < Duration::from_secs(10), "{kind:?}: the refusal ended the worker, not the deadline: {:?}", t0.elapsed());
-            drop(dir);
-        }
+                .expect_err("a worker that never replies is a failure");
+            assert!(matches!(err, InvokeError::Timeout), "{err:?}");
+            assert!(t0.elapsed() < Duration::from_secs(10), "cut at the deadline: {:?}", t0.elapsed());
+    }
+        fn a_worker_that_dies_mid_reply_fails_internal() {
+            // A complete, valid reply under a header that claims 100 more bytes than it carries: the worker is
+            // gone before the rest arrives, so only a short read can make this fail.
+            let dir = tempfile::tempdir().unwrap();
+            let reply = br#"{"ok":true,"output_b64":"","consumed_fuel":0}"#;
+            let mut bytes = (u32::try_from(reply.len() + 100 + 1).unwrap()).to_be_bytes().to_vec();
+            bytes.push(crate::frames::FrameType::Reply.byte());
+            bytes.extend_from_slice(reply);
+            let partial = dir.path().join("partial.bin");
+            std::fs::write(&partial, bytes).unwrap();
+            let (pe, _dir) = stub_worker_sh(dir, &format!("cat '{}'; kill -9 $$", partial.display()));
+            let err = pe
+                .invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
+                .expect_err("half a reply is a failure");
+            assert!(matches!(&err, InvokeError::Remote { status: 500, code, .. } if code == "internal"), "{err:?}");
+    }
+        fn a_reply_after_a_refused_query_is_never_accepted() {
+            // The query ends the exchange: the valid reply right behind it is not read.
+            let dir = tempfile::tempdir().unwrap();
+            let mut bytes = Vec::new();
+            let json = crate::frames::encode_query(1, crate::frames::QueryKind::Pairwise, &serde_json::json!({})).unwrap();
+            crate::frames::write_frame(&mut bytes, crate::frames::FrameType::Query, &json).unwrap();
+            bytes.extend(crate::frames::reply_frame(br#"{"ok":true,"output_b64":"","consumed_fuel":0}"#));
+            let both = dir.path().join("both.bin");
+            std::fs::write(&both, bytes).unwrap();
+            let (pe, _dir) = stub_worker_sh(dir, &format!("cat '{}'", both.display()));
+            let err = pe
+                .invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
+                .expect_err("a reply behind a refused query is not an answer");
+            assert!(matches!(&err, InvokeError::Remote { status: 500, code, .. } if code == "internal"), "{err:?}");
+    }
+        fn a_query_from_a_worker_is_refused_and_ends_the_invocation_at_once() {
+            for kind in [crate::frames::QueryKind::Pairwise, crate::frames::QueryKind::Artifact] {
+                let dir = tempfile::tempdir().unwrap();
+                let query = dir.path().join("query.bin");
+                let mut bytes = Vec::new();
+                let json = crate::frames::encode_query(1, kind, &serde_json::json!({})).unwrap();
+                crate::frames::write_frame(&mut bytes, crate::frames::FrameType::Query, &json).unwrap();
+                std::fs::write(&query, bytes).unwrap();
+                // The worker asks and then waits for its answer, as a real one does.
+                let (mut pe, dir) = stub_worker_sh(dir, &format!("cat '{}'; exec sleep 30", query.display()));
+                pe.set_worker_timeout_ms(20_000);
+                let t0 = Instant::now();
+                let err = pe
+                    .invoke("any:thing", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
+                    .expect_err("no query kind is enabled, so none is answered");
+                assert!(matches!(&err, InvokeError::Remote { status: 500, code, .. } if code == "internal"), "{kind:?}: {err:?}");
+                assert!(t0.elapsed() < Duration::from_secs(10), "{kind:?}: the refusal ended the worker, not the deadline: {:?}", t0.elapsed());
+                drop(dir);
+            }
+    }
+        crate::tests::test_support::run_cases!(
+            a_worker_that_stalls_before_replying_is_cut_at_the_worker_timeout,
+            a_worker_that_dies_mid_reply_fails_internal,
+            a_reply_after_a_refused_query_is_never_accepted,
+            a_query_from_a_worker_is_refused_and_ends_the_invocation_at_once,
+        );
     }
 }

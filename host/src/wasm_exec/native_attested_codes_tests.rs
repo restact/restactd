@@ -3,7 +3,7 @@
 //! naming it, no host status, no `Retry-After` -- unless the host's own quota or deadline machinery raised that code in
 //! the tree. Every other code a native returns stays the host's word.
 //!
-//! These run the same `invoke` path a Wasm frame does; `scripts/attested-codes-test.sh` covers the uploaded verbs.
+//! These run the same `invoke` path a Wasm frame does; `scripts/verb-contract-test.sh` covers the uploaded verbs.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use super::*;

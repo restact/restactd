@@ -25,6 +25,7 @@ LOGB="$RUN_DIR/B.log"
 PASS=0
 FAIL=0
 . ./scripts/lib/test-host.sh   # cwd is the repo root here (cd above)
+test_host_seed_default
 PORT_A="$RESTACT_TEST_PORT"; PORT_B="${RESTACT_TEST_PORT_B:-$((RESTACT_TEST_PORT + 1))}"
 test_host_preflight "$PORT_A"; test_host_preflight "$PORT_B"
 A=127.0.0.1:$PORT_A

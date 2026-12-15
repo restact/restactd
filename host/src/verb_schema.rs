@@ -306,160 +306,245 @@ mod tests {
     // ---- accepted ----
 
     #[test]
-    fn accepts_bool_and_empty() {
-        ok(json!(true));
-        ok(json!(false));
-        ok(json!({}));
-    }
-
-    #[test]
-    fn accepts_realistic_object_schema() {
-        ok(json!({
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "type": "object",
-            "properties": {"name": {"type": "string", "minLength": 1}, "tags": {"type": "array", "items": {"type": "string"}}},
-            "required": ["name"],
-            "additionalProperties": false
-        }));
-    }
-
-    #[test]
-    fn accepts_defs_ref_and_recursive_root_ref() {
-        ok(json!({"$defs": {"Item": {"type": "string"}}, "items": {"$ref": "#/$defs/Item"}}));
-        ok(json!({"properties": {"child": {"$ref": "#"}}}));
-    }
-
-    #[test]
-    fn accepts_escaped_and_percent_encoded_ref_targets() {
-        ok(json!({"$defs": {"a/b": {}, "a b": {}},
-                  "properties": {"x": {"$ref": "#/$defs/a~1b"}, "y": {"$ref": "#/$defs/a%20b"}}}));
-    }
-
-    #[test]
-    fn accepts_integral_float_type_array_and_unknown_keywords() {
-        ok(json!({"minLength": 1.0}));
-        ok(json!({"type": ["string", "null"]}));
-        ok(json!({"example": {"$ref": "https://x"}, "x-foo": [1, {"$ref": "z"}], "discriminator": {"propertyName": "k"}}));
-    }
-
-    #[test]
-    fn accepts_data_keywords_holding_ref_shaped_values() {
-        ok(json!({"enum": [{"$ref": "https://x"}], "const": {"$ref": "https://x"}, "default": {"$id": "q"}}));
-    }
-
-    #[test]
-    fn accepts_depth_exactly_64() {
-        ok(nest(64));
+    fn accepts_valid_schemas_and_boundary_depths() {
+        for (label, schema) in [
+            ("bool true", json!(true)),
+            ("bool false", json!(false)),
+            ("empty object", json!({})),
+            (
+                "realistic object schema",
+                json!({
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "properties": {"name": {"type": "string", "minLength": 1}, "tags": {"type": "array", "items": {"type": "string"}}},
+                    "required": ["name"],
+                    "additionalProperties": false
+                }),
+            ),
+            ("defs ref", json!({"$defs": {"Item": {"type": "string"}}, "items": {"$ref": "#/$defs/Item"}})),
+            ("recursive root ref", json!({"properties": {"child": {"$ref": "#"}}})),
+            (
+                "escaped and percent-encoded ref targets",
+                json!({"$defs": {"a/b": {}, "a b": {}},
+                       "properties": {"x": {"$ref": "#/$defs/a~1b"}, "y": {"$ref": "#/$defs/a%20b"}}}),
+            ),
+            ("integral float", json!({"minLength": 1.0})),
+            ("type array", json!({"type": ["string", "null"]})),
+            (
+                "unknown keywords",
+                json!({"example": {"$ref": "https://x"}, "x-foo": [1, {"$ref": "z"}], "discriminator": {"propertyName": "k"}}),
+            ),
+            (
+                "data keywords holding ref-shaped values",
+                json!({"enum": [{"$ref": "https://x"}], "const": {"$ref": "https://x"}, "default": {"$id": "q"}}),
+            ),
+            ("depth exactly 64", nest(64)),
+            (
+                "data keywords keep identifier spellings",
+                json!({"default": {"$id": "urn:x"}, "const": {"$anchor": "a"}, "enum": [{"$dynamicAnchor": "d"}], "examples": [{"$id": "urn:y"}]}),
+            ),
+            (
+                "member names keep identifier spellings",
+                json!({"properties": {"$id": {"type": "string"}, "$anchor": {"type": "string"}}}),
+            ),
+            (
+                "data keyword + extension with $ref/$schema",
+                json!({"default": {"$id": "urn:x"}, "x-k": {"$ref": "https://example.com/y", "$schema": "q"}}),
+            ),
+            (
+                "contentSchema ref",
+                json!({"contentSchema": {"type": "string"}, "properties": {"a": {"$ref": "#/contentSchema"}}}),
+            ),
+            (
+                "percent decode before pointer unescape (%7E1 -> ~1 -> /)",
+                json!({"$defs": {"a/b": {}}, "items": {"$ref": "#/$defs/a%7E1b"}}),
+            ),
+            (
+                "fragment grammar allowed chars",
+                {
+                    let name = "a-._~!$&'()*+,;=:@?";
+                    // The member name keeps ~ as itself, so the pointer escapes it.
+                    let escaped = "a-._~0!$&'()*+,;=:@?";
+                    json!({"$defs": {(name): {}}, "items": {"$ref": format!("#/$defs/{escaped}")}})
+                },
+            ),
+            (
+                "percent-encoded space and utf-8 in fragment",
+                json!({"$defs": {"a b": {}, "\u{e9}": {}}, "properties": {"x": {"$ref": "#/$defs/a%20b"}, "y": {"$ref": "#/$defs/%C3%A9"}}}),
+            ),
+            (
+                "older keywords as member names",
+                json!({"properties": {"definitions": {"type": "object"}, "id": {"type": "string"}, "dependencies": {}}, "required": ["id"]}),
+            ),
+            (
+                "older keywords in data keywords",
+                json!({"default": {"id": "x", "definitions": 1, "$recursiveRef": "#"}, "enum": [{"additionalItems": 1}]}),
+            ),
+            (
+                "older keyword id inside extension value",
+                json!({"x-codegen": {"id": "User"}}),
+            ),
+        ] {
+            if let Err(e) = validate_schema(&schema) {
+                panic!("case {label:?}: expected accept, got Err({e}) for {schema}");
+            }
+        }
     }
 
     // ---- refused ----
 
     #[test]
-    fn refuses_non_object_non_bool_root() {
-        refused_any(json!(5));
-        refused_any(json!("s"));
-        refused_any(json!(null));
-        refused_any(json!([]));
-    }
-
-    #[test]
-    fn refuses_non_schema_in_schema_position() {
-        refused(json!({"properties": {"a": 5}}), "/properties/a");
-    }
-
-    #[test]
-    fn refuses_wrong_root_dollar_schema() {
-        refused(json!({"$schema": "http://json-schema.org/draft-07/schema#"}), "/$schema");
-    }
-
-    #[test]
-    fn refuses_dollar_schema_below_root() {
-        refused(json!({"properties": {"a": {"$schema": "https://json-schema.org/draft/2020-12/schema"}}}), "/properties/a/$schema");
-    }
-
-    #[test]
-    fn refuses_each_banned_keyword() {
-        for k in ["$id", "$anchor", "$dynamicAnchor", "$dynamicRef", "$vocabulary"] {
-            refused(json!({"properties": {"a": {k: "x"}}}), &format!("/properties/a/{k}"));
+    fn refuses_invalid_roots_and_schema_shapes() {
+        for root in [json!(5), json!("s"), json!(null), json!([])] {
+            refused_any(root);
+        }
+        for (label, v, ptr) in [
+            ("non-schema in schema position", json!({"properties": {"a": 5}}), "/properties/a"),
+            ("bad type typo", json!({"properties": {"a": {"type": "strnig"}}}), "/properties/a/type"),
+            ("empty type array", json!({"type": []}), "/type"),
+            ("duplicate type array", json!({"type": ["string", "string"]}), "/type"),
+            ("non-string type element", json!({"type": ["string", 5]}), "/type"),
+            ("required string", json!({"required": "a"}), "/required"),
+            ("required duplicate", json!({"required": ["a", "a"]}), "/required"),
+            ("dependentRequired string", json!({"dependentRequired": {"a": "b"}}), "/dependentRequired"),
+            ("dependentRequired duplicate", json!({"dependentRequired": {"a": ["b", "b"]}}), "/dependentRequired"),
+            ("empty allOf", json!({"allOf": []}), "/allOf"),
+            ("properties array", json!({"properties": []}), "/properties"),
+            ("properties scalar", json!({"properties": 5}), "/properties"),
+            ("items scalar", json!({"items": 5}), "/items"),
+            ("negative minLength", json!({"minLength": -1}), "/minLength"),
+            ("fractional minLength", json!({"minLength": 1.5}), "/minLength"),
+            ("zero multipleOf", json!({"multipleOf": 0}), "/multipleOf"),
+            ("string maximum", json!({"maximum": "1"}), "/maximum"),
+            ("string uniqueItems", json!({"uniqueItems": "yes"}), "/uniqueItems"),
+            ("deep nested bad shape", json!({"$defs": {"X": {"properties": {"y": {"items": 5}}}}}), "/$defs/X/properties/y/items"),
+        ] {
+            match validate_schema(&v) {
+                Ok(()) => panic!("case {label:?}: expected refusal at {ptr:?}, got Ok"),
+                Err(e) => assert!(e.contains(ptr), "case {label:?}: message {e:?} must name {ptr:?}"),
+            }
+        }
+        refused_any(json!({"items": 5, "not": {"$ref": "#/items"}}));
+        match validate_schema(&json!({"type": "strnig"})) {
+            Err(e) => assert!(e.contains("type name"), "{e}"),
+            Ok(()) => panic!("accepted"),
         }
     }
 
+    /// `older_keyword_spellings_are_data_as_member_names_and_in_data_keywords`: A draft-04 reader that records ids inside an extension value is the residual the draft names.
     #[test]
-    fn refuses_remote_relative_and_anchor_refs() {
-        refused(json!({"items": {"$ref": "https://example.com/s.json"}}), "/items/$ref");
-        refused(json!({"items": {"$ref": "other.json#/x"}}), "/items/$ref");
-        refused(json!({"items": {"$ref": "#foo"}}), "/items/$ref");
+    fn refuses_banned_dollar_and_older_draft_keywords() {
+        refused(json!({"$schema": "http://json-schema.org/draft-07/schema#"}), "/$schema");
+        refused(json!({"properties": {"a": {"$schema": "https://json-schema.org/draft/2020-12/schema"}}}), "/properties/a/$schema");
+        refused(json!({"contentSchema": {"$id": "urn:x"}}), "/contentSchema/$id");
+        for k in ["$id", "$anchor", "$dynamicAnchor", "$dynamicRef", "$vocabulary"] {
+            refused(json!({"properties": {"a": {k: "x"}}}), &format!("/properties/a/{k}"));
+        }
+        for (v, at) in [
+            (json!({"x-k": {"$id": "urn:x"}}), "/x-k"),
+            (json!({"x-k": [{"a": {"$anchor": "a"}}]}), "/x-k"),
+            (json!({"title": "t", "x-k": {"b": {"$dynamicAnchor": "d"}}}), "/x-k"),
+            (json!({"properties": {"p": {"x-k": {"$id": "urn:x"}}}}), "/properties/p/x-k"),
+            (json!({"discriminator": {"mapping": [[{"$anchor": "a"}]]}}), "/discriminator"),
+        ] {
+            refused(v, at);
+        }
+        // Inside an extension value names and keywords are not told apart, so a property named
+        // like an identifier is refused too.
+        refused_any(json!({"x-foo": {"properties": {"$id": {}}}}));
+
+        for (k, v) in [
+            ("definitions", json!({"X": {}})),
+            ("dependencies", json!({"a": ["b"]})),
+            ("additionalItems", json!({})),
+            ("id", json!("urn:x")),
+            ("$recursiveAnchor", json!(true)),
+            ("$recursiveRef", json!("#")),
+        ] {
+            refused(json!({ k: v.clone() }), &format!("/{k}"));
+            refused(json!({"properties": {"a": { k: v }}}), &format!("/properties/a/{k}"));
+        }
+        let e = validate_schema(&json!({"definitions": {"X": {}}})).unwrap_err();
+        assert!(e.contains("$defs"), "{e}");
+        let e = validate_schema(&json!({"dependencies": {"a": ["b"]}})).unwrap_err();
+        assert!(e.contains("dependentSchemas") && e.contains("dependentRequired"), "{e}");
+        refused_any(json!({"definitions": {"X": {}}, "items": {"$ref": "#/definitions/X"}}));
     }
 
     #[test]
-    fn refuses_dangling_ref() {
-        refused(json!({"items": {"$ref": "#/$defs/missing"}}), "/items/$ref");
+    fn refuses_invalid_refs_and_fragment_grammar() {
+        for (label, v, ptr) in [
+            ("remote ref", json!({"items": {"$ref": "https://example.com/s.json"}}), "/items/$ref"),
+            ("relative ref", json!({"items": {"$ref": "other.json#/x"}}), "/items/$ref"),
+            ("anchor ref", json!({"items": {"$ref": "#foo"}}), "/items/$ref"),
+            ("dangling ref", json!({"items": {"$ref": "#/$defs/missing"}}), "/items/$ref"),
+            ("ref to non-schema", json!({"properties": {"a": {"description": "d"}, "b": {"$ref": "#/properties/a/description"}}}), "/properties/b/$ref"),
+            ("invalid percent utf8", json!({"items": {"$ref": "#/%FF"}}), "/items/$ref"),
+            ("non-string ref", json!({"items": {"$ref": 5}}), "/items/$ref"),
+        ] {
+            match validate_schema(&v) {
+                Ok(()) => panic!("case {label:?}: expected refusal at {ptr:?}, got Ok"),
+                Err(e) => assert!(e.contains(ptr), "case {label:?}: message {e:?} must name {ptr:?}"),
+            }
+        }
+        for r in ["#/x-foo", "#/enum/0", "#/default", "#/properties", "#/examples/0", "#/allOf/00", "#/allOf/+0", "#/allOf/0/x"] {
+            refused(json!({"x-foo": {}, "enum": [{}], "default": {}, "examples": [{}],
+                           "allOf": [{}], "properties": {}, "items": {"$ref": r}}), "/items/$ref");
+        }
+        for r in ["#/allOf/0", "#/prefixItems/0", "#/dependentSchemas/a", "#/$defs/T", "#/properties/a/items", "#/not"] {
+            ok(json!({"allOf": [{}], "prefixItems": [{}], "dependentSchemas": {"a": {}}, "$defs": {"T": true},
+                      "properties": {"a": {"items": {}}}, "not": {}, "contains": {"$ref": r}}));
+        }
+        for r in ["#/$defs/a~2", "#/$defs/a%", "#/$defs/a%zz", "#/$defs/a%2z"] {
+            let k = &r[8..];
+            refused(json!({"$defs": {(k): {}}, "items": {"$ref": r}}), "/items/$ref");
+        }
+        for (name, r) in [
+            ("a b", "#/$defs/a b"),
+            ("a\"b", "#/$defs/a\"b"),
+            ("a#b", "#/$defs/a#b"),
+            ("a{b", "#/$defs/a{b"),
+            ("a}b", "#/$defs/a}b"),
+            ("a^b", "#/$defs/a^b"),
+            ("a|b", "#/$defs/a|b"),
+            ("a<b", "#/$defs/a<b"),
+            ("a\\b", "#/$defs/a\\b"),
+            ("a\u{e9}b", "#/$defs/a\u{e9}b"),
+            ("a\tb", "#/$defs/a\tb"),
+        ] {
+            refused(json!({"$defs": {(name): {}}, "items": {"$ref": r}}), "/items/$ref");
+        }
+        for r in ["#%2F%24defs%2Fa", "#/$defs/a%2Fnot", "#/$defs/a%2fnot", "#%2f%24defs%2fa", "#/%2F"] {
+            refused(json!({"$defs": {"a": {"not": {}}, "a/not": {}}, "items": {"$ref": r}}), "/items/$ref");
+        }
+        // The same member is named with ~1.
+        ok(json!({"$defs": {"a/not": {}}, "items": {"$ref": "#/$defs/a~1not"}}));
+    }
+
+    fn arr_nest(k: usize) -> Value {
+        (1..k).fold(json!([]), |v, _| json!([v]))
     }
 
     #[test]
-    fn refuses_ref_resolving_to_a_non_schema() {
-        refused(json!({"properties": {"a": {"description": "d"}, "b": {"$ref": "#/properties/a/description"}}}), "/properties/b/$ref");
-    }
-
-    #[test]
-    fn refuses_ref_with_invalid_percent_utf8() {
-        refused(json!({"items": {"$ref": "#/%FF"}}), "/items/$ref");
-    }
-
-    #[test]
-    fn refuses_non_string_ref() {
-        refused(json!({"items": {"$ref": 5}}), "/items/$ref");
-    }
-
-    #[test]
-    fn refuses_depth_65() {
+    fn refuses_excessive_depth_and_nul_characters() {
         refused(nest(65), &"/not".repeat(64));
-    }
-
-    #[test]
-    fn refuses_nul_in_key_and_in_values() {
+        for kw in ["default", "x-foo"] {
+            ok(json!({ kw: arr_nest(63) }));
+            refused(json!({ kw: arr_nest(64) }), &format!("/{kw}{}", "/0".repeat(63)));
+        }
         refused(json!({"properties": {"a\u{0}b": {}}}), "/properties");
         refused(json!({"properties": {"a": {"description": "x\u{0}y"}}}), "/properties/a/description");
         refused(json!({"enum": ["ok", {"k": "v\u{0}"}]}), "/enum/1/k");
+        let e = validate_schema(&json!({"properties": {"a\u{0}b": {}}})).unwrap_err();
+        assert!(!e.contains('\0') && !e.contains("a\u{0}b"), "{e:?}");
+        assert!(validate_schema(&json!({"x-foo": "a\u{0}"})).unwrap_err().contains("/x-foo"));
+        assert!(validate_schema(&json!(5)).unwrap_err().contains("(root)"));
+        assert!(validate_schema(&json!({"a\u{0}": 1})).unwrap_err().contains("(root)"));
     }
 
-    #[test]
-    fn refuses_bad_type() {
-        refused(json!({"properties": {"a": {"type": "strnig"}}}), "/properties/a/type");
-        refused(json!({"type": []}), "/type");
-        refused(json!({"type": ["string", "string"]}), "/type");
-    }
-
-    #[test]
-    fn refuses_bad_required_shapes() {
-        refused(json!({"required": "a"}), "/required");
-        refused(json!({"required": ["a", "a"]}), "/required");
-        refused(json!({"dependentRequired": {"a": "b"}}), "/dependentRequired");
-    }
-
-    #[test]
-    fn refuses_bad_applicator_shapes() {
-        refused(json!({"allOf": []}), "/allOf");
-        refused(json!({"properties": []}), "/properties");
-        refused(json!({"items": 5}), "/items");
-    }
-
-    #[test]
-    fn refuses_bad_numeric_and_scalar_shapes() {
-        refused(json!({"minLength": -1}), "/minLength");
-        refused(json!({"minLength": 1.5}), "/minLength");
-        refused(json!({"multipleOf": 0}), "/multipleOf");
-        refused(json!({"maximum": "1"}), "/maximum");
-        refused(json!({"uniqueItems": "yes"}), "/uniqueItems");
-    }
-
-    #[test]
-    fn names_the_deep_pointer_of_a_nested_bad_shape() {
-        refused(json!({"$defs": {"X": {"properties": {"y": {"items": 5}}}}}), "/$defs/X/properties/y/items");
-    }
+    // ---- cycles & relocation ----
 
     // ---- relocation ----
-
     #[test]
     fn ref_cycles_that_never_reach_a_schema_are_refused() {
         refused_any(json!({"$ref": "#"}));
@@ -480,80 +565,38 @@ mod tests {
     }
 
     #[test]
-    fn relocates_refs_under_prefix() {
-        let s = json!({"$ref": "#/$defs/A", "$defs": {"A": {"$ref": "#"}}});
-        assert_eq!(
-            relocate_refs(&s, "/properties/input"),
-            json!({"$ref": "#/properties/input/$defs/A", "$defs": {"A": {"$ref": "#/properties/input"}}})
-        );
-    }
-
-    #[test]
-    fn relocates_nested_schema_positions() {
-        let s = json!({"properties": {"a": {"$ref": "#/$defs/A"}}, "items": {"$ref": "#"}, "allOf": [{"$ref": "#/$defs/A"}], "$defs": {"A": {}}});
-        assert_eq!(
-            relocate_refs(&s, "/p"),
-            json!({"properties": {"a": {"$ref": "#/p/$defs/A"}}, "items": {"$ref": "#/p"}, "allOf": [{"$ref": "#/p/$defs/A"}], "$defs": {"A": {}}})
-        );
-    }
-
-    #[test]
-    fn relocation_leaves_data_and_unknown_keywords_alone() {
-        let s = json!({"enum": [{"$ref": "#/x"}], "const": {"$ref": "#/x"}, "default": {"$ref": "#/x"},
-                       "examples": [{"$ref": "#/x"}], "x-foo": {"$ref": "#/x"}});
-        assert_eq!(relocate_refs(&s, "/p"), s);
-    }
-
-    #[test]
-    fn relocation_leaves_bool_schemas_unchanged() {
-        assert_eq!(relocate_refs(&json!(true), "/p"), json!(true));
-        assert_eq!(relocate_refs(&json!(false), "/p"), json!(false));
-    }
-
-    #[test]
-    fn relocation_inserts_encoded_prefix_verbatim() {
-        let s = json!({"$ref": "#/$defs/A", "$defs": {"A": {}}});
+    fn relocates_refs_across_schema_positions_and_preserves_non_schema() {
         let p = "/paths/~1v1~1a~1%7Bid%7D:v/post/requestBody";
-        assert_eq!(
-            relocate_refs(&s, p),
-            json!({"$ref": format!("#{p}/$defs/A"), "$defs": {"A": {}}})
-        );
-    }
-
-    // ---- review fixes ----
-
-    #[test]
-    fn ref_must_resolve_to_a_subschema() {
-        for r in ["#/x-foo", "#/enum/0", "#/default", "#/properties", "#/examples/0", "#/allOf/00", "#/allOf/+0", "#/allOf/0/x"] {
-            refused(json!({"x-foo": {}, "enum": [{}], "default": {}, "examples": [{}],
-                           "allOf": [{}], "properties": {}, "items": {"$ref": r}}), "/items/$ref");
-        }
-        for r in ["#/allOf/0", "#/prefixItems/0", "#/dependentSchemas/a", "#/$defs/T", "#/properties/a/items", "#/not"] {
-            ok(json!({"allOf": [{}], "prefixItems": [{}], "dependentSchemas": {"a": {}}, "$defs": {"T": true},
-                      "properties": {"a": {"items": {}}}, "not": {}, "contains": {"$ref": r}}));
-        }
-    }
-
-    #[test]
-    fn refuses_malformed_pointer_escapes() {
-        for r in ["#/$defs/a~2", "#/$defs/a%", "#/$defs/a%zz", "#/$defs/a%2z"] {
-            let k = &r[8..];
-            refused(json!({"$defs": {(k): {}}, "items": {"$ref": r}}), "/items/$ref");
-        }
-    }
-
-    fn arr_nest(k: usize) -> Value {
-        (1..k).fold(json!([]), |v, _| json!([v]))
-    }
-
-    #[test]
-    fn pins_depth_over_data_positions() {
-        for kw in ["default", "x-foo"] {
-            ok(json!({ kw: arr_nest(63) }));
-            refused(json!({ kw: arr_nest(64) }), &format!("/{kw}{}", "/0".repeat(63)));
+        let data_and_ext = json!({"enum": [{"$ref": "#/x"}], "const": {"$ref": "#/x"}, "default": {"$ref": "#/x"},
+                                  "examples": [{"$ref": "#/x"}], "x-foo": {"$ref": "#/x"}});
+        for (label, input, prefix, expected) in [
+            (
+                "under prefix",
+                json!({"$ref": "#/$defs/A", "$defs": {"A": {"$ref": "#"}}}),
+                "/properties/input",
+                json!({"$ref": "#/properties/input/$defs/A", "$defs": {"A": {"$ref": "#/properties/input"}}}),
+            ),
+            (
+                "nested schema positions",
+                json!({"properties": {"a": {"$ref": "#/$defs/A"}}, "items": {"$ref": "#"}, "allOf": [{"$ref": "#/$defs/A"}], "$defs": {"A": {}}}),
+                "/p",
+                json!({"properties": {"a": {"$ref": "#/p/$defs/A"}}, "items": {"$ref": "#/p"}, "allOf": [{"$ref": "#/p/$defs/A"}], "$defs": {"A": {}}}),
+            ),
+            ("data and unknown keywords unchanged", data_and_ext.clone(), "/p", data_and_ext),
+            ("bool true unchanged", json!(true), "/p", json!(true)),
+            ("bool false unchanged", json!(false), "/p", json!(false)),
+            (
+                "encoded prefix verbatim",
+                json!({"$ref": "#/$defs/A", "$defs": {"A": {}}}),
+                p,
+                json!({"$ref": format!("#{p}/$defs/A"), "$defs": {"A": {}}}),
+            ),
+        ] {
+            assert_eq!(relocate_refs(&input, prefix), expected, "case: {label}");
         }
     }
 
+    /// `decodes_percent_escapes_before_unescaping_the_pointer`: %7E1 is the escape ~1, which names the member "a/b"; unescaping first would look for "a~1b".
     #[test]
     fn every_walked_keyword_checks_shape_and_relocates() {
         let schema_kws = ["items", "contains", "additionalProperties", "propertyNames", "if", "then", "else", "not",
@@ -574,52 +617,6 @@ mod tests {
             refused(json!({ k: 5 }), &format!("/{k}"));
             assert_eq!(relocate_refs(&json!({ k: [{"$ref": "#"}] }), "/p"), json!({ k: [{"$ref": "#/p"}] }));
         }
-    }
-
-    #[test]
-    fn refuses_more_bad_shapes_and_names_the_expected_one() {
-        refused(json!({"dependentRequired": {"a": ["b", "b"]}}), "/dependentRequired");
-        refused(json!({"type": ["string", 5]}), "/type");
-        match validate_schema(&json!({"type": "strnig"})) {
-            Err(e) => assert!(e.contains("type name"), "{e}"),
-            Ok(()) => panic!("accepted"),
-        }
-    }
-
-    #[test]
-    fn nul_in_key_does_not_echo_the_key_and_root_errors_are_labelled() {
-        let e = validate_schema(&json!({"properties": {"a\u{0}b": {}}})).unwrap_err();
-        assert!(!e.contains('\0') && !e.contains("a\u{0}b"), "{e:?}");
-        assert!(validate_schema(&json!({"x-foo": "a\u{0}"})).unwrap_err().contains("/x-foo"));
-        assert!(validate_schema(&json!(5)).unwrap_err().contains("(root)"));
-        assert!(validate_schema(&json!({"a\u{0}": 1})).unwrap_err().contains("(root)"));
-    }
-
-    // ---- identifiers inside the values of other keywords (restact#265) ----
-
-    #[test]
-    fn refuses_an_identifier_inside_an_unknown_keyword_at_any_depth() {
-        for (v, at) in [
-            (json!({"x-k": {"$id": "urn:x"}}), "/x-k"),
-            (json!({"x-k": [{"a": {"$anchor": "a"}}]}), "/x-k"),
-            (json!({"title": "t", "x-k": {"b": {"$dynamicAnchor": "d"}}}), "/x-k"),
-            (json!({"properties": {"p": {"x-k": {"$id": "urn:x"}}}}), "/properties/p/x-k"),
-            (json!({"discriminator": {"mapping": [[{"$anchor": "a"}]]}}), "/discriminator"),
-        ] {
-            refused(v, at);
-        }
-        // Inside an extension value names and keywords are not told apart, so a property named
-        // like an identifier is refused too.
-        refused_any(json!({"x-foo": {"properties": {"$id": {}}}}));
-    }
-
-    #[test]
-    fn data_keywords_and_member_names_keep_identifier_spellings_as_data() {
-        ok(json!({"default": {"$id": "urn:x"}, "const": {"$anchor": "a"}, "enum": [{"$dynamicAnchor": "d"}], "examples": [{"$id": "urn:y"}]}));
-        ok(json!({"properties": {"$id": {"type": "string"}, "$anchor": {"type": "string"}}}));
-        ok(json!({"default": {"$id": "urn:x"}, "x-k": {"$ref": "https://example.com/y", "$schema": "q"}}));
-        ok(json!({"contentSchema": {"type": "string"}, "properties": {"a": {"$ref": "#/contentSchema"}}}));
-        refused(json!({"contentSchema": {"$id": "urn:x"}}), "/contentSchema/$id");
     }
 
     // ---- dependentRequired member names are property names (restact#284) ----
@@ -654,97 +651,5 @@ mod tests {
         refused(json!({"properties": {"dependentRequired": {"$id": "x"}}}), "/properties/dependentRequired/$id");
         ok(json!({"properties": {"dependentRequired": {"properties": {"$id": {}}}}}));
         ok(json!({"const": {"dependentRequired": {"$id": 1}}}));
-    }
-
-    // ---- non-schema values at every schema position (restact#265) ----
-
-    #[test]
-    fn refuses_a_non_schema_value_a_ref_could_otherwise_reach() {
-        refused_any(json!({"items": 5, "not": {"$ref": "#/items"}}));
-        refused(json!({"properties": 5}), "/properties");
-        refused(json!({"allOf": []}), "/allOf");
-    }
-
-    // ---- $ref fragments (restact#265) ----
-
-    #[test]
-    fn decodes_percent_escapes_before_unescaping_the_pointer() {
-        // %7E1 is the escape ~1, which names the member "a/b"; unescaping first would look for "a~1b".
-        ok(json!({"$defs": {"a/b": {}}, "items": {"$ref": "#/$defs/a%7E1b"}}));
-    }
-
-    #[test]
-    fn refuses_a_raw_character_the_fragment_grammar_does_not_allow() {
-        for (name, r) in [
-            ("a b", "#/$defs/a b"),
-            ("a\"b", "#/$defs/a\"b"),
-            ("a#b", "#/$defs/a#b"),
-            ("a{b", "#/$defs/a{b"),
-            ("a}b", "#/$defs/a}b"),
-            ("a^b", "#/$defs/a^b"),
-            ("a|b", "#/$defs/a|b"),
-            ("a<b", "#/$defs/a<b"),
-            ("a\\b", "#/$defs/a\\b"),
-            ("a\u{e9}b", "#/$defs/a\u{e9}b"),
-            ("a\tb", "#/$defs/a\tb"),
-        ] {
-            refused(json!({"$defs": {(name): {}}, "items": {"$ref": r}}), "/items/$ref");
-        }
-    }
-
-    #[test]
-    fn accepts_every_character_the_fragment_grammar_allows() {
-        let name = "a-._~!$&'()*+,;=:@?";
-        // The member name keeps ~ as itself, so the pointer escapes it.
-        let escaped = "a-._~0!$&'()*+,;=:@?";
-        ok(json!({"$defs": {(name): {}}, "items": {"$ref": format!("#/$defs/{escaped}")}}));
-        ok(json!({"$defs": {"a b": {}, "\u{e9}": {}}, "properties": {"x": {"$ref": "#/$defs/a%20b"}, "y": {"$ref": "#/$defs/%C3%A9"}}}));
-    }
-
-    #[test]
-    fn refuses_an_encoded_slash_anywhere_in_a_ref() {
-        for r in ["#%2F%24defs%2Fa", "#/$defs/a%2Fnot", "#/$defs/a%2fnot", "#%2f%24defs%2fa", "#/%2F"] {
-            refused(json!({"$defs": {"a": {"not": {}}, "a/not": {}}, "items": {"$ref": r}}), "/items/$ref");
-        }
-        // The same member is named with ~1.
-        ok(json!({"$defs": {"a/not": {}}, "items": {"$ref": "#/$defs/a~1not"}}));
-    }
-
-    // ---- keywords of older drafts (restact#265) ----
-
-    #[test]
-    fn refuses_each_keyword_older_drafts_read_as_a_schema_or_an_identifier() {
-        for (k, v) in [
-            ("definitions", json!({"X": {}})),
-            ("dependencies", json!({"a": ["b"]})),
-            ("additionalItems", json!({})),
-            ("id", json!("urn:x")),
-            ("$recursiveAnchor", json!(true)),
-            ("$recursiveRef", json!("#")),
-        ] {
-            refused(json!({ k: v.clone() }), &format!("/{k}"));
-            refused(json!({"properties": {"a": { k: v }}}), &format!("/properties/a/{k}"));
-        }
-    }
-
-    #[test]
-    fn the_refusal_of_an_older_keyword_names_its_replacement() {
-        let e = validate_schema(&json!({"definitions": {"X": {}}})).unwrap_err();
-        assert!(e.contains("$defs"), "{e}");
-        let e = validate_schema(&json!({"dependencies": {"a": ["b"]}})).unwrap_err();
-        assert!(e.contains("dependentSchemas") && e.contains("dependentRequired"), "{e}");
-    }
-
-    #[test]
-    fn a_ref_into_definitions_stays_refused() {
-        refused_any(json!({"definitions": {"X": {}}, "items": {"$ref": "#/definitions/X"}}));
-    }
-
-    #[test]
-    fn older_keyword_spellings_are_data_as_member_names_and_in_data_keywords() {
-        ok(json!({"properties": {"definitions": {"type": "object"}, "id": {"type": "string"}, "dependencies": {}}, "required": ["id"]}));
-        ok(json!({"default": {"id": "x", "definitions": 1, "$recursiveRef": "#"}, "enum": [{"additionalItems": 1}]}));
-        // A draft-04 reader that records ids inside an extension value is the residual the draft names.
-        ok(json!({"x-codegen": {"id": "User"}}));
     }
 }

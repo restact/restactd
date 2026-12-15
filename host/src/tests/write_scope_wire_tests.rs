@@ -3,7 +3,7 @@
 //! bob as a public action that alice invokes, so every write it makes is a stranger's write with alice's authority.
 //!
 //! Each cell runs in process and under `RESTACT_ISOLATION=process` (the real host binary as the worker), at both
-//! consistency levels where the cell is about a write. `scripts/write-scope-test.sh` drives the same behaviour over a
+//! consistency levels where the cell is about a write. `scripts/verb-contract-test.sh` drives the same behaviour over a
 //! live host. One filter selects the file: `cargo test -p restactd --lib write_scope_wire`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
