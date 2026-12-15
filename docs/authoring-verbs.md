@@ -337,12 +337,16 @@ function invoke(input) {
 }
 ```
 
+`obj.get` returns a property as the type it was written with, so a string `"5"` stays a string: narrow it
+before arithmetic. The editor stubs (`sdk/js/restact.d.ts`, `sdk/python/restact.pyi`) type a value as
+`RestactValue` and `PropertyValue`, so `tsc --checkJs` and Pyright ask for that narrowing.
+
 The host capabilities are available as globals (each bridges to the matching WIT import; per-verb
 authority is still gated by `allowed_calls` + the property ACLs + grants + policy):
 
 | Global | Maps to | Notes |
 |---|---|---|
-| `log(msg)`, `console.log(msg)` | `host.log` | structured logging |
+| `log(...)`, `console.log(...)`, `console.info`/`debug`/`warn`/`error` | `host.log` | structured logging at the method's level; any number of values of any type, joined with a space (an object as its JSON, an `Error` with its stack; a value that cannot be formatted, such as a cycle or a BigInt inside an object, throws and writes nothing); a line is cut at 64 KiB, and the host drops one over `RESTACT_GUEST_LOG_MAX_BYTES` (4096 bytes, prefix included) |
 | `compose(verb, input?)` | `compose.invoke` | returns the callee's output string; throws on a compose error |
 | `obj.get(name)` | `object.get` | reads `this`'s property (or `undefined` if absent / read-denied) |
 | `obj.set(name, value)` | `object.set` | writes it; throws at the call for a write-ACL denial or a `final` property, and for a refused creation (the anchor's write policy, the governed-creation gate, a secrets-mount or connector path); on an existing object the caller may not read, it throws what the same `set` throws on an absent object: the creation refusal, else `not-found` |
@@ -508,9 +512,10 @@ Write a single file defining `def invoke(input)`:
 
 ```python
 def invoke(input):
-    n = int(obj.get("count") or 0) + 1   # read this.count
-    obj.set("count", str(n))             # write it back
-    return {"count": n}                  # dict body; JSON-serialized
+    v = obj.get("count")                     # read this.count
+    n = (v if isinstance(v, int) else 0) + 1
+    obj.set("count", n)                      # write it back
+    return {"count": n}                      # dict body; JSON-serialized
 ```
 
 The host capabilities are available (each bridges to the matching WIT import; per-verb authority is
@@ -677,7 +682,7 @@ the same as `{}`, so a `handle` that only calls the setters works. A verb deploy
 `handle` called, and the `request` and `response` globals exist in both modes, but only an `http=true` verb may call any of them; in a verb deployed without `http=true`, a call of `request.method()`, `request.header` or a setter ends the call `500` `trap`. The globals are `request.method()`,
 `request.header(name)`, and `response.setStatus(n)`, `setHeader(name, value)`, `setContentType(type)` (Python:
 `set_status`, `set_header`, `set_content_type`). The editor stubs are `sdk/js/restact.d.ts` and
-`sdk/python/restact.pyi`. In JavaScript `handle` and `invoke` may be `async`: queued promise jobs run to completion inside the call, and the resolved value of an `async` `handle` is checked and applied like a synchronous return. Queued work that fails the call (an unhandled rejection, a job that throws, an entry promise that never settles) ends it `422` `script-error`, and writes made before the failure are kept or discarded exactly as for a thrown error. Python entry points are synchronous.
+`sdk/python/restact.pyi`. In JavaScript `handle` and `invoke` may be `async`: queued promise jobs run to completion inside the call, and the resolved value of an `async` `handle` is checked and applied like a synchronous return. Queued work that fails the call (an unhandled rejection, a job that throws, an entry promise that never settles) ends it `422` `script-error`, and writes made before the failure are kept or discarded exactly as for a thrown error. Python entry points are synchronous. An `async def invoke` that is the script's last top-level binding of `invoke` is refused at upload (`422` `invalid-source`) when the script has no usable `handle`, and an `async def handle` likewise when it binds no `invoke`; a decorated one is left to the call. An entry point that returns a coroutine anyway (one bound another way, or the `async def handle` of an HTTP verb) fails the call with `422` `script-error`, and so does one that returns `asyncio.gather(...)`. Drive coroutines with `asyncio.run(...)` inside a plain `def`.
 
 ### JavaScript example: create a note and answer `201`
 
@@ -687,7 +692,7 @@ function handle(input) {
   if (input === "") {
     return { status: 422, headers: { "content-type": "text/plain" }, body: "send the note text" };
   }
-  const n = (obj.get("count") || 0) + 1;                  // numbers each note
+  const n = Number(obj.get("count") || 0) + 1;            // numbers each note
   obj.set("count", n);
   obj.setAt("demo/notes/" + n, "text", input);            // the new resource is a child object
   const lang = request.header("accept-language");        // null when the request has none

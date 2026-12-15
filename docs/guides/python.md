@@ -86,7 +86,7 @@ These do not work, and fail at upload (`422`), fail when the line runs, or retur
 - Generators (`yield`) and other unsupported statements (`del`, class inheritance, `async for`/`async with`): refused at upload.
 - The clock and sleep (`time.time()`, `time.sleep()`, `datetime.datetime.now()`, `datetime.date.today()`), `random` without an explicit `random.seed(...)`, `open()`, directory listing (`os.listdir`, `os.scandir`, `os.walk`, `Path.glob`, `Path.rglob`, `Path.iterdir`), `os.path` existence and stat checks, path resolution (`os.path.realpath`), and environment reads fail with `unsupported operation (os/filesystem)`. A verb has no clock or entropy of its own.
 - `socket`, `subprocess` and other modules not listed above raise `ModuleNotFoundError`, which a script can catch with `except ImportError`.
-- `async def invoke`: the host calls `invoke` directly, so it must be a plain `def`. A coroutine comes back as `{"$repr":"<coroutine object invoke>"}` instead of a result.
+- `async def invoke` and `async def handle`: the host calls the entry point directly, so it must be a plain `def`. An `async def invoke` that is the script's last top-level binding of `invoke` is refused at upload (`422` `invalid-source`) when the script has no usable `handle`, and an `async def handle` likewise when it binds no `invoke`; a decorated one is left to the call. An entry point that returns a coroutine anyway (one bound another way, or the `async def handle` of an HTTP verb) fails the call with `422` `script-error`, and so does one that returns `asyncio.gather(...)`. Drive coroutines from a plain `invoke` with `asyncio.run(...)`.
 
 `print()` does not reach the response; use `log()`.
 
@@ -99,7 +99,8 @@ An entity verb is bound to an object. Inside the script, `obj` reads and writes 
 ```python
 # visit.py
 def invoke(input):
-    n = (obj.get("visits") or 0) + 1
+    v = obj.get("visits")
+    n = (v if isinstance(v, int) else 0) + 1
     obj.set("visits", n)
     log("visit " + str(n))
     return {"visits": n, "properties": obj.shape().properties}
@@ -154,7 +155,7 @@ def invoke(input):
     paths = []
     cursor = None
     while True:
-        page = obj.query(prefix=obj.path() + "/", order_by="title", limit=200, cursor=cursor)
+        page = obj.query(prefix=(obj.path() or "") + "/", order_by="title", limit=200, cursor=cursor)
         for row in page.objects:
             paths.append(row.path)
         cursor = page.cursor

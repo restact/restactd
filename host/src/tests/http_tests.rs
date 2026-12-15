@@ -11078,6 +11078,17 @@ async fn py_tier_discovery_invoke_cases() {
             upload_src(&st, "verb=pyt:broken&kind=function&lang=text/x-python", "text/x-python", "def invoke(i:").await;
         assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
         assert!(b.contains("invalid-source"), "{b}");
+
+        // An `async def` entry point is refused at upload too, saying what to write instead (restactd#2196).
+        let (s, b) = upload_src(
+            &st,
+            "verb=pyt:coro&kind=function&lang=text/x-python",
+            "text/x-python",
+            "async def invoke(i):\n    return 1\n",
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+        assert!(b.contains("invalid-source") && b.contains("plain def"), "{b}");
     }
     async fn auth_invalid_token_is_401() {
         let st = auth_state();
