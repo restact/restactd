@@ -154,9 +154,22 @@ export const devMiddleware = (base, address, opts = {}) => {
     fetchImpl(page, { signal })
       .then(async (r) => {
         if (!r.ok) return '';
-        if (Number(r.headers.get('content-length') ?? 0) > maxBytes) return '';
-        const html = await r.text();
-        return html.length > maxBytes ? '' : html;
+        // Read as a stream and stop at the cap, so a chunked body is bounded too.
+        const reader = r.body?.getReader();
+        if (!reader) return '';
+        const chunks = [];
+        let size = 0;
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          size += value.length;
+          if (size > maxBytes) {
+            await reader.cancel();
+            return '';
+          }
+          chunks.push(value);
+        }
+        return Buffer.concat(chunks).toString('utf8');
       })
       .then((html) => {
         const hit = html ? diagramFilesFromHtml(html).find(([n]) => n === name) : undefined;

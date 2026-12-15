@@ -23,7 +23,7 @@
 // ------------------------------------------------------------------------------------------
 // EXPECTED_CASES is asserted in BOTH directions at the end of the run — a case that stops running
 // is as loud as one that appears.
-export const EXPECTED_CASES = 19;
+export const EXPECTED_CASES = 22;
 
 import { fromHtml } from "hast-util-from-html";
 import { toHtml } from "hast-util-to-html";
@@ -231,10 +231,11 @@ check("12. a drawing with no usable id stops the build", () => {
 // The dev middleware, against a fake dev server (an injected fetch) and fake request/response objects.
 const NAME = "0123456789abcdef.svg";
 const PAGE_HTML = `<figure data-diagram-file="${NAME}"><svg viewBox="0 0 10 10" aria-roledescription="x"><g></g></svg></figure>`;
-async function dev({ referer, fetchImpl, timeoutMs = 2000, url = `/base/diagrams/${NAME}`, address = () => "http://127.0.0.1:4321" }) {
+async function dev({ referer, fetchImpl, timeoutMs = 2000, maxBytes, closeAfterMs, url = `/base/diagrams/${NAME}`, address = () => "http://127.0.0.1:4321" }) {
   const seen = { fetched: [] };
   const mw = devMiddleware("/base", address, {
     timeoutMs,
+    maxBytes,
     fetchImpl: (u, o) => {
       seen.fetched.push(String(u));
       return fetchImpl(u, o);
@@ -245,7 +246,9 @@ async function dev({ referer, fetchImpl, timeoutMs = 2000, url = `/base/diagrams
     headers: {},
     body: "",
     setHeader(k, v) { this.headers[k] = v; },
-    on() {},
+    on(ev, fn) {
+      if (ev === "close" && closeAfterMs !== undefined) setTimeout(fn, closeAfterMs);
+    },
     writableEnded: false,
     end(b) { this.body = b; this.writableEnded = true; this.done(); },
   };
@@ -293,6 +296,41 @@ check("19. a fetch that never answers times out into a 404", async () => {
 });
 
 // ------------------------------------------------------------------------------------------
+check("20. a protocol-relative path in the Referer cannot move the fetch off the dev server", async () => {
+  const { res, seen } = await dev({ referer: "http://h//127.0.0.1:9/p", fetchImpl: page(PAGE_HTML) });
+  assert(res.statusCode === 404 && seen.fetched.length === 0, `fetched ${seen.fetched}`);
+});
+
+check("21. a client that disconnects aborts the internal fetch", async () => {
+  let aborted = false;
+  const hang = (_u, { signal }) =>
+    new Promise((_, rej) =>
+      signal.addEventListener("abort", () => {
+        aborted = true;
+        rej(signal.reason);
+      }),
+    );
+  const mw = devMiddleware("/base", () => "http://127.0.0.1:4321", { fetchImpl: hang, timeoutMs: 5000 });
+  let onClose;
+  const res = { setHeader() {}, end() {}, writableEnded: false, on: (ev, fn) => ev === "close" && (onClose = fn) };
+  mw({ url: `/base/diagrams/${NAME}`, headers: { referer: "http://h/base/a/" } }, res, () => {});
+  onClose();
+  await new Promise((r) => setTimeout(r, 20));
+  assert(aborted, "the fetch was not aborted");
+});
+
+check("22. a body past the cap is refused even without a content-length", async () => {
+  const stream = new ReadableStream({
+    start(c) {
+      c.enqueue(new TextEncoder().encode(PAGE_HTML));
+      c.enqueue(new TextEncoder().encode(PAGE_HTML));
+      c.close();
+    },
+  });
+  const { res } = await dev({ referer: "http://h/base/a/", fetchImpl: async () => new Response(stream), maxBytes: PAGE_HTML.length + 1 });
+  assert(res.statusCode === 404, "oversized chunked body served");
+});
+
 // AbortSignal.timeout's timer is unref'd, so hold the loop open until the timeout case has fired.
 const keepAlive = setInterval(() => {}, 20);
 await Promise.all(pending);
