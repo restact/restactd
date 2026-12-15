@@ -13,6 +13,9 @@ summary: >-
 restactd#2156; restact-js ADR 0038 section 6 has the shadow half of the hazard and no rule yet ·
 **Relates to:** ADR-0052, ADR-0060, ADR-0062, ADR-0118, ADR-0147. No `wit/`, x-restact schema, registry or draft change.
 
+**Amended** on 2026-12-15 (restactd#2193): the fixed detail now says how long the refusal lasts and what the calling
+verb's owner does about it. It still names no route or principal.
+
 ## Context
 
 ADR-0196 makes a lent frame (below a `runs_as=owner` switch or a hook's root, or in a schedule or subscription
@@ -59,7 +62,8 @@ A `*:<verb>` edge, an edge that reached nothing at that write, and every edge of
 only the lender qualifies. Otherwise nothing of the callee runs and nothing is charged: `503` `unavailable`, no
 `Retry-After`, one fixed detail that names no route or principal ("a verb in this request would run with lent
 authority, but the verb it reaches belongs to another principal that neither lends this authority nor was chosen by
-the calling verb's owner"), recorded for the tree (ADR-0147). A composed child's refusal is its caller's compose error,
+the calling verb's owner; this lasts until the calling verb's owner saves that verb again with the callee named exactly
+in its declared calls"), recorded for the tree (ADR-0147). A composed child's refusal is its caller's compose error,
 which the caller may catch; a firing root's is the firing's outcome, `error` with `lastError.code` `unavailable`.
 
 ### D2 — The pin record

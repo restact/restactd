@@ -10,6 +10,9 @@ summary: >-
 
 Amended by [ADR-0197](0197-lent-authority-reaches-only-owners-its-lender-chose.md): which owners a lent frame may reach at all.
 
+**Amended** on 2026-12-15 (restactd#2193): the two fixed details in D2 now say how long the refusal lasts and where the
+owner finds the verb (discovery's `ownedByCaller`, the verb's history). They still name no route or principal.
+
 **Status.** Accepted 2026-12-14; choices 1 to 4 below approved by Chris Byrd, 2026-12-14 · **Date:** 2026-12-14 · **Amends:** ADR-0039,
 ADR-0044, ADR-0045, ADR-0052, ADR-0060, ADR-0109, ADR-0191 · **Feature token:** none · **Driven by:** restactd#2137;
 restact-js ADR 0038 section 6 (amended 2026-12-12 and 2026-12-13, restact/restact-js#503) takes the same rule ·
@@ -57,10 +60,12 @@ its current code with a full-authority credential. Otherwise nothing of it runs:
 - the record does not say that the owner wrote the code with full authority, and does not say that the owner wrote it
   through a delegated credential (another principal, no writer recorded, a record from before the marks, a verb
   reowned to its writer): `503` `unavailable`, detail "a verb in this request would run with lent authority, but its
-  code was not written by its owner; its owner saving the code again ends this";
+  code was not written by its owner; this lasts until its owner saves the code again; the owner can look for it in
+  discovery among the verbs that show ownedByCaller false";
 - the record says explicitly that the owner wrote it through a delegated credential: `403` `delegation-bound`,
-  detail "a verb in this request would run with lent authority, but its code was written under a delegation; its owner
-  saving the code again with their own credential ends this". Only this explicit mark answers `403`; every other case
+  detail "a verb in this request would run with lent authority, but its code was written under a delegation; this lasts
+  until its owner saves the code again with their own credential; the verb's history shows deployedVia for the save
+  made through the delegation". Only this explicit mark answers `403`; every other case
   fails closed to `503`.
 
 The check sits in `invoke_core_resolved`, after the `execute` check against the frame's incoming principal, the
