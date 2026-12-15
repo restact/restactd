@@ -7,6 +7,7 @@
 # full-authority credential. Another principal's write refuses it 503 unavailable, a delegated write 403 delegation-bound,
 # both with fixed details, no Retry-After, and the host's own status when a parent passes the refusal up. The owner's own
 # code write (a re-save, a re-deploy, a rollback) ends it; a policy or props write does not. Native verbs are exempt.
+# A Python switching parent is checked like a JS one when the Python runner is built (scripts/build-py-runner.sh).
 #
 # Runs without a discovery gate on a filesystem data dir, in-process and under RESTACT_ISOLATION=process, with HS256
 # auth, delegation on and the JS runner. RESTACT_LENT_PG_ONLY=1 (scripts/postgres-test.sh, with RESTACT_DATABASE_URL)
@@ -23,6 +24,7 @@ WALL=wall_ms=30000
 command -v openssl >/dev/null 2>&1 || { echo "skip: needs openssl to mint JWTs"; exit 0; }
 command -v jq >/dev/null 2>&1 || { echo "skip: needs jq"; exit 0; }
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
+PY_RUNNER="${RESTACT_PY_RUNNER_WASM:-examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm}"
 if [ ! -f "$JS_RUNNER" ]; then
   [ "${RESTACT_REQUIRE_JS:-}" = 1 ] && { echo "JS runner not built but RESTACT_REQUIRE_JS=1" >&2; exit 1; }
   echo "skip: JS runner not built (scripts/build-js-runner.sh)"; exit 0
@@ -30,6 +32,7 @@ fi
 PG_URL="${RESTACT_DATABASE_URL:-}"; unset RESTACT_DATABASE_URL
 PG_ONLY="${RESTACT_LENT_PG_ONLY:-}"
 [ -n "$PG_ONLY" ] && [ -z "$PG_URL" ] && { echo "RESTACT_LENT_PG_ONLY needs RESTACT_DATABASE_URL" >&2; exit 2; }
+PYENV=(); [ -f "$PY_RUNNER" ] && PYENV=(RESTACT_PY_RUNNER_WASM="$PY_RUNNER")
 PASS=0; FAIL=0; HOST=; DATA=; run_dir_init lent-authority; LOG="$RUN_DIR/host.log"
 HDR="$RUN_DIR/resp.hdr"; BODYF="$RUN_DIR/resp.body"
 SECRET="lent-authority-test-secret-$$-padding-to-32-bytes"
@@ -48,7 +51,7 @@ mint() { local sub="$1" exp h p sig; exp=$(( $(date +%s) + 3600 ))
   sig=$(printf '%s' "$h.$p" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64url)
   printf '%s.%s.%s' "$h" "$p" "$sig"; }
 A="$(mint alice)"; BT="$(mint bob)"; CT="$(mint carol)"
-JA='Content-Type: application/json'; JS='Content-Type: text/javascript'
+JA='Content-Type: application/json'; JS='Content-Type: text/javascript'; PYC='Content-Type: text/x-python'
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
 cleanup()   { local rc=$?; stop_host; test_host_kill_port; [ -n "$DATA" ] && rm -rf "$DATA"; run_dir_finish "$rc"; }
@@ -60,7 +63,7 @@ start_host() { # [KEY=VAL...]
   DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-lent.XXXXXX")"
   env RESTACT_OBJECT_BINDING=implicit RESTACT_DATA_DIR="$DATA" RESTACT_JWT_SECRET="$SECRET" RESTACT_DEMO_NATIVE=1 \
     RESTACT_JS_RUNNER_WASM="$JS_RUNNER" RESTACT_SEED_DIRS= RESTACT_SCHEDULE_MIN_INTERVAL_SECS=1 RESTACT_SUB_MIN_GAP_MS=1 \
-    RESTACT_MAX_INFLIGHT_ANONYMOUS=off RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL=off "$@" ./target/debug/restactd >"$LOG" 2>&1 &
+    RESTACT_MAX_INFLIGHT_ANONYMOUS=off RESTACT_MAX_WASM_INFLIGHT_PER_PRINCIPAL=off ${PYENV[@]+"${PYENV[@]}"} "$@" ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!; test_host_adopt "$HOST"
   for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && break; kill -0 "$HOST" 2>/dev/null || break; sleep 0.1; done
   curl -sf "$B/healthz" >/dev/null 2>&1 || { bad "host failed to start (see $LOG)"; return 1; }
@@ -312,6 +315,20 @@ c17_firings() {
   curl -gs -o /dev/null -X DELETE -H "$(auth "$A")" "$B/v1/schedules/$sid"
 }
 
+# P6: the check reads the stored record, not the child's language, and the parent's language is no exemption.
+p6_python_parent() {
+  local p="$1"
+  [ -f "$PY_RUNNER" ] || { say "[$p] P6 skipped: Python runner not built (scripts/build-py-runner.sh)"; return 0; }
+  say "[$p] P6 a Python runs_as=owner parent composing a grantee-written child"
+  world "$p"
+  req -H "$(auth "$A")" -X POST -H "$PYC" --data-binary "$(printf 'def invoke(i):\n    return compose("%s", "")' "$p-c:run")" \
+    "$B/v1/modules?verb=$p-py:run&lang=text/x-python&$WALL&exec=public&kind=action&runs_as=owner&calls=$p-c:run"
+  [ "$ST" = 201 ] || { bad "[$p] deploy the Python parent -> $ST ${BODY:0:200}"; return; }
+  callv "" "$p-py:run"; want "[$p] control: the Python parent runs the owner-written child" 200 alice-v1
+  putcode "$BT" "$p-c:run" "$(child_src bob-v2)"
+  callv "" "$p-py:run"; r503 "[$p] the Python parent over bob's code"
+}
+
 c13_seeded() {
   local p="$1" sd="$RUN_DIR/seed-$p"; shift
   say "[$p] C13 a seeded (anonymous-owned) child is refused under a real owner's switch"
@@ -335,7 +352,7 @@ legs() { # LABEL [KEY=VAL...]
     return 0
   fi
   c1_control "$p"; c2_grantee "$p"; c4_c5_resave "$p"; c6_c7_delegated "$p"; c8_propagation "$p"
-  c14_natives "$p"; c15_accessor "$p"; c16_hooks "$p"; c17_firings "$p"; c13_seeded "$p" "$@"
+  c14_natives "$p"; c15_accessor "$p"; c16_hooks "$p"; c17_firings "$p"; p6_python_parent "$p"; c13_seeded "$p" "$@"
 }
 
 if [ -n "$PG_ONLY" ]; then

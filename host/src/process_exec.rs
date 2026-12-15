@@ -2518,6 +2518,35 @@ mod tests {
         assert_eq!(wire(&pe), None, "the scope does not outlive the invoke");
     }
 
+    /// ADR-0196 D1: a schedule or subscription firing rides the request as a mark, and any other request stays
+    /// byte-identical to what the parent sent before the rule.
+    #[test]
+    fn the_worker_request_carries_the_firing_mark_only_for_a_firing() {
+        let bare = r#"{"root":"o:v","input_b64":"","principal":null,"required":null,"scopes":[],"roles":[],"claims":{}}"#;
+        let req: WireRequest = serde_json::from_str(bare).unwrap();
+        assert!(!req.firing, "an older or ordinary payload is not a firing");
+        assert!(serde_json::to_value(&req).unwrap().get("firing").is_none(), "an ordinary request names no member");
+
+        let fired = r#"{"root":"o:v","input_b64":"","principal":null,"required":null,"scopes":[],"roles":[],"claims":{},"firing":true}"#;
+        let req: WireRequest = serde_json::from_str(fired).unwrap();
+        assert!(req.firing);
+        let again: WireRequest = serde_json::from_value(serde_json::to_value(&req).unwrap()).unwrap();
+        assert!(again.firing, "the mark survives a round trip");
+    }
+
+    /// The parent fills the member from the firing the invoke on this thread belongs to.
+    #[test]
+    fn the_parent_marks_the_wire_request_inside_a_firing_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+        let inner = WasmtimeExecutor::new(store).unwrap();
+        let pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        let wire = |pe: &ProcessExecutor| pe.wire_request("o:v", None, &Principal::anonymous(), b"", None, "").firing;
+        assert!(!wire(&pe), "no firing on the thread, none on the wire");
+        assert!(crate::delegation::with_firing(true, || wire(&pe)), "inside a firing the request says so");
+        assert!(!wire(&pe), "the mark does not outlive the invoke");
+    }
+
     /// The parent's resolved connector prefix and secrets mount pattern are what a worker adopts: its own
     /// environment holds neither setting, so what it derived there must be replaced, not merged.
     #[test]
