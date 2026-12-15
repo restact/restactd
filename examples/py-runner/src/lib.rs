@@ -1163,6 +1163,9 @@ fn finish_entry(v: MontyObject) -> Result<Vec<u8>, InvocationError> {
     }
 }
 
+#[cfg(test)]
+static RUN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Interpret `script` and call its `invoke(input)` with the request input.
 /// monty's module implicitly returns the value of its final expression, so a
 /// trailing `invoke(__restact_input)` makes `RunProgress::Complete` carry the
@@ -1175,6 +1178,11 @@ fn run(script: &[u8], input: &[u8]) -> Result<Vec<u8>, InvocationError> {
 /// `run`, or for an HTTP verb (`http`, ADR-0161 D16) the script's `handle` when it defines one,
 /// else `invoke`, with the return applied through `finish_http`.
 fn run_in(script: &[u8], input: &[u8], http: bool) -> Result<Vec<u8>, InvocationError> {
+    // monty's live-byte count and baseline are process-wide statics, so a run that starts on another test
+    // thread moves this run's baseline and hides what it already holds (restact#2172). A guest is
+    // single-threaded with one run per instance, so only the unit tests need the lock.
+    #[cfg(test)]
+    let _one_run_at_a_time = RUN_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let user = String::from_utf8_lossy(script);
     let source = if http {
         format!(
@@ -2134,6 +2142,33 @@ mod tests {
             .expect_err("a 10**9-digit sqrt is over the heap cap");
         assert_eq!(e.code, "script-error", "{e:?}");
         assert!(e.message.contains("MemoryError"), "{e:?}");
+    }
+
+    /// restact#2172: a run that starts on another thread must not hide what this one already holds, so the
+    /// over-cap script is refused every time while a second thread keeps starting runs.
+    #[test]
+    fn heap_cap_holds_while_another_thread_starts_runs() {
+        use std::sync::atomic::{AtomicBool, Ordering as O};
+        use std::sync::Arc;
+        let stop = Arc::new(AtomicBool::new(false));
+        let other = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(O::Relaxed) {
+                    let _ = run(b"def invoke(i):\n    return 'x'\n", b"");
+                }
+            })
+        };
+        let mut completed = 0;
+        for _ in 0..8 {
+            let script = b"def invoke(i):\n    xs = []\n    for n in range(40000):\n        xs.append('x' * 1024 + str(n))\n    return str(len(xs))\n";
+            if run(script, b"").is_ok() {
+                completed += 1;
+            }
+        }
+        stop.store(true, O::Relaxed);
+        other.join().expect("the second thread must not panic");
+        assert_eq!(completed, 0, "{completed} of 8 over-cap runs completed");
     }
 
     /// Natural-form JSON return rendering, pure Python stdlib surface, validate rules, and dataclasses.
