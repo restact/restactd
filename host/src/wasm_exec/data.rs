@@ -5645,6 +5645,62 @@ mod tests {
         exec.ctx.store.put_attrs(path, &attrs).expect("seed");
     }
 
+    /// A refused bound `set` on an existing object answers a caller who may not read it as the free
+    /// path does (`not-found`), so it cannot learn the object exists; a reader keeps `forbidden`.
+    #[test]
+    fn buffered_write_refusal_hides_an_unreadable_object_from_a_non_reader() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        let shared = BTreeMap::new();
+        for (path, policy, reader_sees_forbidden) in [
+            ("hidden/1", r#"{"read":["owner"],"write":["owner"]}"#, false),
+            ("visible/1", r#"{"read":["public"],"write":["owner"]}"#, true),
+        ] {
+            put_protected(&exec, path, "alice", policy, &[("body", "v")]);
+            let instance = exec.ctx.store.get_attrs(path).expect("attrs");
+            let got = exec.ctx.buffered_prop_write_check(path, &instance, &shared, path, &bob(), "x", false);
+            if reader_sees_forbidden {
+                assert!(matches!(got, Err(Deny::Forbidden(_))), "{path}: a reader keeps forbidden");
+            } else {
+                assert!(
+                    matches!(&got, Err(Deny::Refused { code, .. }) if code == "not-found"),
+                    "{path}: a non-reader is answered as if nothing were stored"
+                );
+            }
+            assert!(
+                matches!(
+                    exec.ctx.buffered_prop_write_check(path, &instance, &shared, path, &alice(), "x", false),
+                    Ok(false)
+                ),
+                "{path}: the owner still writes"
+            );
+        }
+    }
+
+    /// A declared instance property whose own ACL admits the caller is still gated by the object's
+    /// `$policy.read`: the property ACL only narrows, so it cannot read around a denied object.
+    #[test]
+    fn object_get_at_declared_instance_property_obeys_object_read_policy() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        exec.ctx.registry.insert(
+            "doc/1",
+            "edit",
+            verb_owned_by("alice", acl_pdef("title", PropScope::Instance, Subject::Public, Subject::Owner)),
+        );
+        put_protected(&exec, "doc/1", "alice", r#"{"read":["owner"]}"#, &[("title", "classified")]);
+        assert_eq!(
+            exec.ctx.object_get_at("doc/1", "title", &alice()).as_ref().and_then(|v| v.as_str()),
+            Some("classified"),
+            "the owner reads the declared property"
+        );
+        assert_eq!(
+            exec.ctx.object_get_at("doc/1", "title", &bob()),
+            None,
+            "a caller the object's read policy denies gets nothing, despite a public property ACL"
+        );
+    }
+
     #[test]
     fn object_put_refuses_non_cases() {
         /// Review fix (#816): the `$` members stay strings on the embedding seam, and nothing is stored.
