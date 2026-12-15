@@ -932,6 +932,7 @@ mod tests {
         let store: Arc<dyn Store> = Arc::new(MemStore::new());
         let c = InProcessCoordinator::new(store.clone()).expect("coordinator");
         let rec = RegistrationRecord {
+            target_owner: None,
             id: "sch-1".into(),
             kind: "schedule".into(),
             owner: "alice".into(),

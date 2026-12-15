@@ -1737,6 +1737,8 @@ struct HostState {
     allowed_calls: HashSet<String>,
     /// The declared edges recorded as action calls; the rest of `allowed_calls` are function calls (ADR-0043).
     action_calls: HashSet<String>,
+    /// The owner each exact declared edge reached when this verb was written (ADR-0197).
+    call_owners: std::collections::BTreeMap<String, String>,
     /// This verb's own id — the CONCRETE route this frame was invoked on
     /// (e.g. `ws/x:noisy` for a caller-invented `{id}` segment `x`). Used for
     /// cycle detection and error messages; NEVER for the guest-log line or
@@ -3290,6 +3292,8 @@ impl HostState {
                 owner_chain: self.owner_chain,
                 lent: self.lent,
                 hook_root: false,
+                // Only an exact edge was resolved at the caller's write; a `*:` pattern pins no owner.
+                pinned_owner: if self.allowed_calls.contains(&verb) { self.call_owners.get(&verb).cloned() } else { None },
             },
         );
         let outcome = crate::telemetry::facade::invoke_outcome(&core_result);
@@ -5661,6 +5665,10 @@ struct CallerCtx {
     lent: bool,
     /// The root of a lifecycle hook tree, which switches to its registrant like a `runs_as=owner` verb (ADR-0196 D1).
     hook_root: bool,
+    /// The one owner besides the lender whose code this call may run on lent authority: the owner the calling verb's
+    /// record pinned for the exact edge that admitted the call, or the owner a firing's registration pinned for its
+    /// root target (ADR-0197).
+    pinned_owner: Option<String>,
 }
 
 /// The origin of the tree an `Executor::invoke` is starting: a firing sets the thread's scope, anything else is a request.
@@ -5686,6 +5694,9 @@ enum TreeOrigin {
 /// Fixed sentences, with no route and no principal: on a composition hop the route is the guest's own string.
 const LENT_NOT_OWNER_DETAIL: &str = "a verb in this request would run with lent authority, but its code was not written by its owner; its owner saving the code again ends this";
 const LENT_DELEGATED_DETAIL: &str = "a verb in this request would run with lent authority, but its code was written under a delegation; its owner saving the code again with their own credential ends this";
+
+/// Fixed sentence, with no route and no principal: on a composition hop the route is the guest's own string.
+const LENT_REACH_DETAIL: &str = "a verb in this request would run with lent authority, but the verb it reaches belongs to another principal that neither lends this authority nor was chosen by the calling verb's owner";
 
 /// The declared edge a composed call travels, with the route of the verb that declared it.
 #[derive(Clone)]
@@ -5919,9 +5930,22 @@ fn invoke_core_resolved(
         return Err(InvokeError::Forbidden(crate::http_verb::webhook::verify::OWN_ROUTE_ONLY.to_string()));
     }
 
+    // Lent authority reaches only owners its lender chose (ADR-0197): a verb that does not switch itself and is not
+    // native runs only when its owner is the lender or the one the calling verb's owner pinned for this edge, so a
+    // shadow or a pattern-resolved verb of a stranger never runs on authority lent for something else. After the execute
+    // check so a caller who may not run it learns nothing, and before the writer check below, which a re-save of the
+    // stranger's code would otherwise satisfy.
+    let switches = dv.runs_as_owner || caller.hook_root;
+    if caller.lent && !switches && dv.native.is_none() {
+        let owner = dv.policy.owner.as_str();
+        if principal.subject.as_deref() != Some(owner) && caller.pinned_owner.as_deref() != Some(owner) {
+            delegation_refusal.lock_safe().record("unavailable", LENT_REACH_DETAIL);
+            return Err(InvokeError::Refused { code: "unavailable".to_string(), detail: LENT_REACH_DETAIL.to_string() });
+        }
+    }
+
     // Lent authority (ADR-0196 D2): a verb that does not switch itself runs only code its owner wrote with full
     // authority; after the execute check so a caller who may not run it learns nothing, before anything of it runs.
-    let switches = dv.runs_as_owner || caller.hook_root;
     if caller.lent && !switches && dv.native.is_none() {
         let refusal = match dv.code_writer {
             crate::registry::CodeWriter::OwnerFull => None,
@@ -6135,6 +6159,7 @@ fn invoke_core_resolved(
                 call_stack: call_stack.clone(),
                 allowed_calls: dv.allowed_calls.clone(),
                 action_calls: dv.action_calls.clone(),
+                call_owners: dv.call_owners.clone(),
                 verb: route.to_string(),
                 // ADR-0100 D6 fix round (B1/B2): the host-minted deployed
                 // pattern, never the caller's concrete route — from
@@ -6575,6 +6600,7 @@ fn invoke_native(
         call_stack: call_stack.clone(),
         allowed_calls: dv.allowed_calls.clone(),
         action_calls: dv.action_calls.clone(),
+        call_owners: dv.call_owners.clone(),
         verb: route.to_string(),
         // ADR-0100 D6 fix round (B1/B2): the host-minted deployed pattern,
         // never the caller's concrete route. Native verbs never call
@@ -7483,6 +7509,7 @@ fn run_tree(
         // A firing lends its registrant's authority to its target and everything below (ADR-0196 D1).
         lent: origin == TreeOrigin::Firing && !principal.is_anonymous(),
         hook_root: origin == TreeOrigin::Hook,
+        pinned_owner: if origin == TreeOrigin::Firing { crate::delegation::firing_target_owner() } else { None },
     };
     let write_scope = write_scope.map(|s| Arc::new(crate::write_scope::TreeWriteScope::new(s, principal)));
     let result = invoke_core_resolved(
@@ -8020,6 +8047,7 @@ mod llm_call_site_tests {
     /// `llm_calls` counter at zero, the caller-supplied kind/grant.
     fn frame(exec: &Arc<WasmtimeExecutor>, kind: VerbKind, effective_llm: bool) -> HostState {
         HostState {
+            call_owners: Default::default(),
             wall: WallGuard::default(),
             wasi: WasiCtxBuilder::new().build(),
             table: ResourceTable::new(),
@@ -8322,6 +8350,7 @@ mod script_blob_read_tests {
         bound: Option<&str>,
     ) -> HostState {
         HostState {
+            call_owners: Default::default(),
             wall: WallGuard::default(),
             wasi: WasiCtxBuilder::new().build(),
             table: ResourceTable::new(),

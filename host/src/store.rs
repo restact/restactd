@@ -85,6 +85,11 @@ pub struct DeploymentRecord {
     /// is a function call, so a record without the field reads as all function calls (ADR-0043).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub action_calls: Vec<String>,
+    /// For each exact declared edge that resolved when the record's code or declarations were written, the owner of
+    /// the definition it reached. Lent authority reaches only these owners and the lender (ADR-0197). An absent
+    /// member reads empty, which refuses every foreign callee until the owner saves again. Server-side only.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub call_owners: std::collections::BTreeMap<String, String>,
     /// Interface ids the verb imports (its capability manifest), captured at
     /// deploy time so the verb can be indexed WITHOUT recompiling on load
     /// (PERF-C2). Authoritative: an empty list means the verb imports nothing.
@@ -2536,6 +2541,11 @@ pub struct RegistrationRecord {
     /// action). Absent for an ordinary registration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant: Option<String>,
+    /// The owner of the target's definition when the registration was created: the one owner besides the registrant
+    /// whose code a firing may run with the registrant's lent authority (ADR-0197). Server-side only (never in
+    /// the representation); absent for a registration stored before it, which then reaches only the registrant's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_owner: Option<String>,
     /// The last firing outcome (restact#1002). Host-written only; a caller can never set it.
     #[serde(default, skip_serializing_if = "RegOutcome::is_empty")]
     pub outcome: RegOutcome,
@@ -7296,6 +7306,7 @@ mod tests {
 
     fn rec(route: &str, sha: &str) -> DeploymentRecord {
         DeploymentRecord {
+            call_owners: Default::default(),
             code_written_by: None,
             code_full_authority: false,
             code_written_delegated: false,
@@ -8327,6 +8338,7 @@ mod tests {
 
     fn sample_registration(id: &str) -> RegistrationRecord {
         RegistrationRecord {
+            target_owner: None,
             id: id.into(),
             kind: "schedule".into(),
             owner: "anonymous".into(),

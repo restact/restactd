@@ -14,7 +14,7 @@
 
 use super::*;
 
-const REACH: &str = "a verb in this request would run with lent authority, but the verb it reaches belongs to another principal that neither lends this authority nor was chosen by the calling verb's owner";
+pub(super) const REACH: &str = "a verb in this request would run with lent authority, but the verb it reaches belongs to another principal that neither lends this authority nor was chosen by the calling verb's owner";
 
 fn reach_refused(r: &Resp, what: &str) {
     refused(r, StatusCode::SERVICE_UNAVAILABLE, "unavailable", REACH, what);
@@ -326,6 +326,9 @@ async fn pin_record(w: &W) {
     drop_verb(w, &ct, &edge).await;
     deploy_caller(w, &at, &route, &edge).await;
     assert_eq!(pins(w, &route), one(&edge, &alice), "a deploy records them again");
+    // A different version, so the history holds the one to roll back to (a same-bytes save adds no entry).
+    put_code(w, &at, &route, &format!("{} // v2", pass_src(&edge)), "v2").await;
+    assert_eq!(pins(w, &route), one(&edge, &alice), "a code replacement with no shadow pins the owner of the definition");
     w.must_deploy(&ct, &edge, "kind=action&exec=public", &fn_src("carol-render")).await;
     assert_eq!(pins(w, &route), one(&edge, &alice), "kept while the shadow stands");
     let (first, _) = head_entry(w, &at, &route, 0).await;

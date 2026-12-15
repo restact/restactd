@@ -57,6 +57,9 @@ pub struct WireRequest {
     /// target and everything below it. The worker puts it on its root frame as the in-process executor does.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub firing: bool,
+    /// ADR-0197: the owner the firing's registration pinned for its target at create. Absent for any other request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firing_target_owner: Option<String>,
     /// ADR-0180 D3: K_b, the per-boot key a worker opens artifact entries under, base64. Absent with no compile
     /// cache, so the worker asks for nothing. Never the cache key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1057,6 +1060,7 @@ impl ProcessExecutor {
             actor: crate::delegation::invoke_actor(),
             write_scope: crate::write_scope::invoke_write_scope().map(|s| s.wire_text()),
             firing: crate::delegation::in_firing(),
+            firing_target_owner: crate::delegation::firing_target_owner(),
             artifact_key_b64: self.artifact.as_ref().map(|a| {
                 use base64::Engine as _;
                 zeroize::Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(a.boot_key().as_bytes()))
@@ -2453,6 +2457,7 @@ mod tests {
             actor: None,
             write_scope: None,
             firing: false,
+            firing_target_owner: None,
             artifact_key_b64: None,
             artifact_answer_cap: 0,
             identity_key_b64: None,
@@ -2545,6 +2550,35 @@ mod tests {
         assert!(!wire(&pe), "no firing on the thread, none on the wire");
         assert!(crate::delegation::with_firing(true, || wire(&pe)), "inside a firing the request says so");
         assert!(!wire(&pe), "the mark does not outlive the invoke");
+    }
+
+    /// ADR-0197: the owner a firing's registration pinned for its target rides the request, and an ordinary request
+    /// stays byte-identical to what the parent sent before the rule.
+    #[test]
+    fn the_worker_request_carries_the_firing_pin_only_when_one_is_set() {
+        let bare = r#"{"root":"o:v","input_b64":"","principal":null,"required":null,"scopes":[],"roles":[],"claims":{}}"#;
+        let req: WireRequest = serde_json::from_str(bare).unwrap();
+        assert_eq!(req.firing_target_owner, None, "an older or ordinary payload carries no pin");
+        assert!(serde_json::to_value(&req).unwrap().get("firing_target_owner").is_none(), "an ordinary request names no member");
+
+        let pinned = r#"{"root":"o:v","input_b64":"","principal":null,"required":null,"scopes":[],"roles":[],"claims":{},"firing":true,"firing_target_owner":"zed"}"#;
+        let req: WireRequest = serde_json::from_str(pinned).unwrap();
+        let again: WireRequest = serde_json::from_value(serde_json::to_value(&req).unwrap()).unwrap();
+        assert_eq!(again.firing_target_owner.as_deref(), Some("zed"), "the pin survives a round trip");
+    }
+
+    /// The parent fills the member from the pin the firing on this thread carries, and from nothing else.
+    #[test]
+    fn the_parent_fills_the_wire_firing_pin_from_the_invoke_it_is_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+        let inner = WasmtimeExecutor::new(store).unwrap();
+        let pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        let wire = |pe: &ProcessExecutor| pe.wire_request("o:v", None, &Principal::anonymous(), b"", None, "").firing_target_owner;
+        assert_eq!(wire(&pe), None, "no pin on the thread, none on the wire");
+        let got = crate::delegation::with_firing(true, || crate::delegation::with_firing_target_owner(Some("zed".into()), || wire(&pe)));
+        assert_eq!(got.as_deref(), Some("zed"));
+        assert_eq!(wire(&pe), None, "the pin does not outlive the invoke");
     }
 
     /// The parent's resolved connector prefix and secrets mount pattern are what a worker adopts: its own

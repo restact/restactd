@@ -1673,6 +1673,7 @@ mod tests {
 
     fn sub_rec(id: &str, topic: &str) -> crate::store::RegistrationRecord {
         crate::store::RegistrationRecord {
+            target_owner: None,
             id: id.into(),
             kind: "subscription".into(),
             owner: "alice".into(),
@@ -1886,6 +1887,7 @@ mod tests {
             }
 
             let sched = crate::store::RegistrationRecord {
+                target_owner: None,
                 id: "sch683".into(),
                 kind: "schedule".into(),
                 owner: "alice".into(),
@@ -1916,6 +1918,7 @@ mod tests {
 
     fn sched_rec(id: &str, interval: Option<u64>, last_fired: u64) -> crate::store::RegistrationRecord {
         crate::store::RegistrationRecord {
+            target_owner: None,
             id: id.into(),
             kind: "schedule".into(),
             owner: "alice".into(),

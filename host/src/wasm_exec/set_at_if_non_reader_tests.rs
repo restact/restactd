@@ -40,6 +40,7 @@ fn declare(exec: &WasmtimeExecutor, route: &str, name: &str, final_: bool, read:
 
 fn declare_with(exec: &WasmtimeExecutor, route: &str, name: &str, final_: bool, inherit: bool, read: Subject, write: Subject) {
     let dv = DeployedVerb {
+        call_owners: Default::default(),
         declared: Default::default(),
         owner_authored: false,
         code_writer: crate::registry::CodeWriter::NotOwner,

@@ -585,6 +585,7 @@ impl WasmtimeExecutor {
             imports: spec.imports,
             allowed_calls: spec.allowed_calls,
             action_calls,
+            call_owners: Default::default(),
             policy: spec.policy,
             granted_compose: spec.granted_compose,
             granted_data: spec.granted_data,

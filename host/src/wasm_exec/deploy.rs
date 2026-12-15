@@ -507,7 +507,7 @@ impl WasmtimeExecutor {
             return HashSet::new();
         }
         match edges {
-            EdgeKinds::Keep(kept) => kept.into_iter().filter(|c| allowed_calls.contains(c)).collect(),
+            EdgeKinds::Keep(kept, _) => kept.into_iter().filter(|c| allowed_calls.contains(c)).collect(),
             EdgeKinds::Record => allowed_calls
                 .iter()
                 .filter(|edge| {
@@ -521,6 +521,24 @@ impl WasmtimeExecutor {
                     )
                 })
                 .cloned()
+                .collect(),
+        }
+    }
+
+    /// The owner each exact declared edge reaches now, recorded so lent authority later reaches only owners the
+    /// writer saw (ADR-0197). A `*:` pattern and an edge that resolves to nothing record none. `Keep` carries the
+    /// stored map forward, as it does the kinds.
+    fn call_owner_pins(&self, allowed_calls: &HashSet<String>, edges: &EdgeKinds) -> std::collections::BTreeMap<String, String> {
+        match edges {
+            EdgeKinds::Keep(_, kept) => kept.iter().filter(|(c, _)| allowed_calls.contains(*c)).map(|(c, o)| (c.clone(), o.clone())).collect(),
+            EdgeKinds::Record => allowed_calls
+                .iter()
+                .filter(|edge| !edge.contains('*'))
+                .filter_map(|edge| {
+                    let (op, v) = split_route(edge);
+                    let (dv, _, _) = crate::wasm_exec::resolve_route_def(&self.ctx.registry, op, v).ok()?;
+                    Some((edge.clone(), dv.policy.owner.clone()))
+                })
                 .collect(),
         }
     }
@@ -745,6 +763,7 @@ impl WasmtimeExecutor {
         // Persist: content-addressed blob + deployment record.
         let mut calls: Vec<String> = allowed_calls.iter().cloned().collect();
         calls.sort();
+        let call_owners = self.call_owner_pins(&allowed_calls, &edges);
         let action_calls = self.action_edges(kind, &allowed_calls, edges);
         let mut recorded_actions: Vec<String> = action_calls.iter().cloned().collect();
         recorded_actions.sort();
@@ -757,6 +776,7 @@ impl WasmtimeExecutor {
             wall_clock_ms: limits.wall_clock_ms,
             allowed_calls: calls,
             action_calls: recorded_actions,
+            call_owners: call_owners.clone(),
             source_media_type: source_media_type.to_string(),
             created_at_unix: now_unix(),
             owner: policy.owner.clone(),
@@ -828,6 +848,7 @@ impl WasmtimeExecutor {
                 imports: imports.clone(),
                 allowed_calls,
                 action_calls,
+                call_owners,
                 policy,
                 granted_compose,
                 granted_data,
@@ -877,6 +898,7 @@ impl WasmtimeExecutor {
         };
         let deadline = (limits.wall_clock_ms / self.ctx.tick_ms).max(1);
         let state = HostState {
+            call_owners: Default::default(),
             wall: WallGuard::default(),
             wasi: super::clocks::verb_wasi_ctx(&self.ctx.wasi_limits),
             table: ResourceTable::new(),
@@ -1119,6 +1141,7 @@ impl WasmtimeExecutor {
 
         let mut calls: Vec<String> = allowed_calls.iter().cloned().collect();
         calls.sort();
+        let call_owners = self.call_owner_pins(&allowed_calls, &edges);
         let action_calls = self.action_edges(kind, &allowed_calls, edges);
         let mut recorded_actions: Vec<String> = action_calls.iter().cloned().collect();
         recorded_actions.sort();
@@ -1133,6 +1156,7 @@ impl WasmtimeExecutor {
             wall_clock_ms: limits.wall_clock_ms,
             allowed_calls: calls,
             action_calls: recorded_actions,
+            call_owners: call_owners.clone(),
             source_media_type: source_media_type.clone(),
             created_at_unix: now_unix(),
             owner: policy.owner.clone(),
@@ -1191,6 +1215,7 @@ impl WasmtimeExecutor {
                 imports: runtime.imports.clone(),
                 allowed_calls,
                 action_calls,
+                call_owners,
                 policy,
                 granted_compose,
                 granted_data,

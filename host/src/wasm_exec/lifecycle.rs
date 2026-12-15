@@ -919,6 +919,8 @@ impl WasmtimeExecutor {
         } else {
             HashSet::new()
         };
+        let call_owners: std::collections::BTreeMap<String, String> =
+            rec.call_owners.iter().filter(|(c, _)| allowed_calls.contains(*c)).map(|(c, o)| (c.clone(), o.clone())).collect();
         let policy = rec.policy();
         let granted_compose = rec.granted_compose && declares_compose(&imports);
         let granted_data = rec.granted_data && declares_data(&imports);
@@ -956,6 +958,7 @@ impl WasmtimeExecutor {
                 imports,
                 allowed_calls,
                 action_calls,
+                call_owners,
                 policy,
                 granted_compose,
                 granted_data,
