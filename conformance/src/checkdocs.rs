@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 
 /// A document of the specification. No check yet is defined by Connectors. `HttpVerbs` is the HTTP Verbs extension
-/// (`draft-byrd-restact-http-verbs-00`).
+/// (`draft-byrd-restact-http-verbs-00`) and `Mcp` the Model Context Protocol facet draft (`draft-byrd-restact-mcp-00`).
 #[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Doc {
@@ -18,6 +18,7 @@ pub enum Doc {
     Connectors,
     Presentation,
     HttpVerbs,
+    Mcp,
     /// Behavior of the reference host that no draft defines yet; the section is the feature token.
     Restactd,
 }
@@ -32,6 +33,7 @@ impl Doc {
             Doc::Connectors => "connectors",
             Doc::Presentation => "presentation",
             Doc::HttpVerbs => "http-verbs",
+            Doc::Mcp => "mcp",
             Doc::Restactd => "restactd",
         }
     }
@@ -165,9 +167,9 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "AUTHZ/DELEG-CLIENT" Delegation "Client actors";
     "AUTHZ/DELEG-CLIENT-SUBJECT" Delegation "Client actors";
     "AUTHZ/DELEG-ELEVATED-DOOR" Delegation "Delegated tokens";
-    "AUTHZ/DELEG-MCP-READONLY" Delegation "Delegated tokens";
-    "AUTHZ/DELEG-MCP-REVOKE" Delegation "Delegated tokens";
-    "AUTHZ/DELEG-MCP-WRITE" Delegation "Delegated tokens";
+    "AUTHZ/DELEG-MCP-READONLY" Mcp "Delegated tokens";
+    "AUTHZ/DELEG-MCP-REVOKE" Mcp "Delegated tokens";
+    "AUTHZ/DELEG-MCP-WRITE" Mcp "Delegated tokens";
     "AUTHZ/DELEG-ELEVATED-DOOR-POLICY" Delegation "Delegated tokens";
     "AUTHZ/DELEG-ELEVATED-DOOR-SCHEDULE" Delegation "Delegated tokens";
     "AUTHZ/DELEG-EVENT-ACTOR-FRAMES" Delegation "Delegated tokens";
@@ -198,7 +200,7 @@ pub static CHECK_DOCS: &[CheckDoc] = rows! {
     "AUTHZ/JS-COMPOSE-CALLER" Core "Execution identity";
     "AUTHZ/JS-OTHER-403" Core "Execution identity";
     "AUTHZ/KEEP-ON-REPLACE" Core "Verb declaration (deployment profile)";
-    "AUTHZ/MCP-SUBTOKEN-REFUSED" Delegation "Path-scoped sub-tokens";
+    "AUTHZ/MCP-SUBTOKEN-REFUSED" Mcp "Model Context Protocol Facet";
     "AUTHZ/OBJLIST-FILTER" Objects "Object collection listing";
     "AUTHZ/OBJLIST-PREFIX" Objects "Object collection listing";
     "AUTHZ/NONREADER-PRECONDITION" Core "Refusing a caller who may not read";

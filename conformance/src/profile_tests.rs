@@ -4,9 +4,9 @@
 //!
 //! The API they pin, all at the crate root (`main.rs`):
 //!
-//! * `enum Doc { Core, Objects, Events, Delegation, Connectors, Presentation }` (`Copy`,
+//! * `enum Doc { Core, Objects, Events, Delegation, Connectors, Presentation, Mcp, .. }` (`Copy`,
 //!   `PartialEq`, `Debug`) with `Doc::slug(self) -> &'static str`: `"core"`, `"objects"`,
-//!   `"events"`, `"delegation"`, `"connectors"`, `"presentation"`.
+//!   `"events"`, `"delegation"`, `"connectors"`, `"presentation"`, `"mcp"`.
 //! * `struct CheckDoc { id: &'static str, doc: Doc, section: &'static str }` and
 //!   `static CHECK_DOCS: &[CheckDoc]`, one row per check id; `section` is a heading of that
 //!   document with the anchor and any `(OPTIONAL, feature ...)` marker removed.
@@ -25,7 +25,7 @@
 //!   `Err` that names the offending text.
 //!
 //! The headings below were generated once from the split drafts at restact/restact commit
-//! 255a0e9: every `#`..`####` heading of each
+//! 330e3dcd7: every `#`..`####` heading of each
 //! `draft-byrd-restact-<doc>-00.md`, outside code fences, minus the `{#anchor}` and the trailing
 //! `(OPTIONAL, feature ...)` marker, de-duplicated within a document. A heading added to a draft
 //! later is added here with the check that maps to it.
@@ -42,8 +42,8 @@ const SPEC_HEADINGS: &[(&str, &[&str])] = &[
         "Protocol Overview",
         "Conformance and Feature Discovery",
         "Extension specifications",
-        "Base URL",
         "Addressing",
+        "Base URL",
         "Grammar",
         "The three addressing forms",
         "HTTP Method Semantics",
@@ -56,7 +56,6 @@ const SPEC_HEADINGS: &[(&str, &[&str])] = &[
         "Refusing a caller who may not read",
         "Verb code: source and executable",
         "Verb declaration (deployment profile)",
-        "Verbs at Root Scope",
         "Capability Model",
         "The guest contract (WIT)",
         "Caller Identity",
@@ -69,15 +68,20 @@ const SPEC_HEADINGS: &[(&str, &[&str])] = &[
         "Ownership is fixed",
         "Execution identity",
         "Invocation write scope",
+        "Operator Subjects",
+        "Verbs at Root Scope",
         "Consistency",
         "Collections: Listing, Pagination, Filtering, Field Masks",
         "Asynchronous Operations",
+        "Listing operations",
         "Errors",
+        "Operator Reset",
         "Discovery",
         "Ownership marker",
         "Security Considerations",
         "IANA Considerations",
         "Guest Contract (WIT package `rest-act:plugin`)",
+        "Pairwise Subject Test Values",
         "Implementation Status and Experience",
         "Acknowledgments",
     ]),
@@ -91,11 +95,12 @@ const SPEC_HEADINGS: &[(&str, &[&str])] = &[
         "Deployment history and rollback",
         "Conditional verb management",
         "Object Data Access",
+        "The read tier",
+        "Sealed subject values",
         "Refusing a caller who may not read",
         "Active Properties (Accessor Verbs)",
         "Declared Data Properties",
         "Binary values",
-        "The read tier",
         "Security Considerations",
         "IANA Considerations",
     ]),
@@ -107,6 +112,8 @@ const SPEC_HEADINGS: &[(&str, &[&str])] = &[
         "The read set of an invocation",
         "Delivering events to clients (SSE)",
         "Verb subscriptions",
+        "The subscription resource",
+        "Schedules",
         "Registration resources",
         "Firing outcomes",
         "Security Considerations",
@@ -128,9 +135,11 @@ const SPEC_HEADINGS: &[(&str, &[&str])] = &[
         "Relationship to REST:ACT",
         "The mediated secrets mount",
         "The mediated outbound call",
+        "Codes of the mediated call",
         "Model Completion",
         "The budget",
         "Codes and discovery",
+        "Webhook Delivery",
         "Security Considerations",
         "IANA Considerations",
     ]),
@@ -167,11 +176,27 @@ const SPEC_HEADINGS: &[(&str, &[&str])] = &[
         "Which rules are fixed",
         "Discovery",
         "Codes",
+        "Webhook verification",
+        "Declaring verification",
+        "The verifiers member",
         "Verifying a delivery",
         "Scheme rules",
+        "Replay",
+        "The entry gate",
+        "Cost of a delivery",
+        "Failures and audit",
+        "Handshakes",
         "Security Considerations",
         "IANA Considerations",
         "Reference-host defaults (informative)",
+    ]),
+    ("mcp", &[
+        "Introduction",
+        "Relationship to REST:ACT",
+        "Model Context Protocol Facet",
+        "Delegated tokens",
+        "Security Considerations",
+        "IANA Considerations",
     ]),
 ];
 
@@ -648,7 +673,7 @@ fn check_docs_table_completeness_headings_and_labels() {
     assert_eq!(check_label("CORE/DISC-01"), "core §Discovery");
 
     // Table spans all covered documents.
-    for doc in [Doc::Core, Doc::Objects, Doc::Events, Doc::Delegation, Doc::HttpVerbs] {
+    for doc in [Doc::Core, Doc::Objects, Doc::Events, Doc::Delegation, Doc::HttpVerbs, Doc::Mcp] {
         assert!(CHECK_DOCS.iter().any(|r| r.doc == doc), "no check is defined by {}", doc.slug());
     }
 }
@@ -703,13 +728,15 @@ fn document_and_section_mappings() {
         assert!(Profile::Core.includes(id), "--profile core must run {id}");
     }
 
-    // Delegation rows (34 AUTHZ/DELEG-* + 4 recovery/subtoken rows), all excluded from core.
+    // Delegation rows (34 AUTHZ/DELEG-* ids, three of them Mcp, + 3 recovery/subtoken rows), all excluded from core.
     let deleg: Vec<&str> = LEGACY_IDS.iter().copied().filter(|id| id.starts_with("AUTHZ/DELEG-")).collect();
     assert_eq!(deleg.len(), 34, "the base has 34 AUTHZ/DELEG-* checks");
     for id in deleg {
         let want = match id {
             "AUTHZ/DELEG-CLIENT" | "AUTHZ/DELEG-CLIENT-SUBJECT" => "Client actors",
             "AUTHZ/DELEG-PROVENANCE" => "The provenance facet",
+            // The MCP draft defines these three (pinned in the mcp test below).
+            "AUTHZ/DELEG-MCP-READONLY" | "AUTHZ/DELEG-MCP-WRITE" | "AUTHZ/DELEG-MCP-REVOKE" => continue,
             _ => "Delegated tokens",
         };
         let r = row(id);
@@ -720,7 +747,6 @@ fn document_and_section_mappings() {
         ("OPT/ADMIN-REOWN-01", "Operator ownership recovery"),
         ("OPT/ADMIN-REOWN-02", "Operator ownership recovery"),
         ("DISCOVERY/SUBTOKEN-EMPTY", "Path-scoped sub-tokens"),
-        ("AUTHZ/MCP-SUBTOKEN-REFUSED", "Path-scoped sub-tokens"),
     ] {
         let r = row(id);
         assert_eq!((r.doc, r.section), (Doc::Delegation, want), "{id}");
@@ -744,6 +770,34 @@ fn document_and_section_mappings() {
     ] {
         let r = row(id);
         assert_eq!((r.doc, r.section), (doc, section), "{id}");
+    }
+}
+
+/// The checks whose rule the MCP draft states are labelled with it: the delegated-token cells under
+/// its own "Delegated tokens" section, the sub-token refusal under the "Requests" paragraph of the
+/// facet section. The HTTP-verb MCP cells test http-verbs' own paragraph and stay there.
+const MCP_ROWS: [(&str, &str); 4] = [
+    ("AUTHZ/DELEG-MCP-READONLY", "Delegated tokens"),
+    ("AUTHZ/DELEG-MCP-REVOKE", "Delegated tokens"),
+    ("AUTHZ/DELEG-MCP-WRITE", "Delegated tokens"),
+    ("AUTHZ/MCP-SUBTOKEN-REFUSED", "Model Context Protocol Facet"),
+];
+
+#[test]
+fn mcp_draft_rows_are_labelled_with_the_mcp_document() {
+    assert_eq!(Doc::Mcp.slug(), "mcp");
+    for (id, section) in MCP_ROWS {
+        let r = row(id);
+        assert_eq!((r.doc, r.section), (Doc::Mcp, section), "{id}");
+        assert_eq!(check_label(id), format!("mcp §{section}"), "{id}");
+        assert!(!Profile::Core.includes(id), "--profile core must not run {id}");
+    }
+    let mut got: Vec<&str> = CHECK_DOCS.iter().filter(|r| r.doc == Doc::Mcp).map(|r| r.id).collect();
+    got.sort_unstable();
+    let want: Vec<&str> = MCP_ROWS.iter().map(|(id, _)| *id).collect();
+    assert_eq!(got, want, "the Doc::Mcp rows are exactly these; a new one is pinned here with its reasoning");
+    for id in ["OPT/HTTPV-MCP-BINARY", "OPT/HTTPV-MCP-RESPONSE"] {
+        assert_eq!(row(id).doc, Doc::HttpVerbs, "{id} tests the http-verbs draft's MCP paragraph");
     }
 }
 
@@ -805,7 +859,7 @@ fn cli_args_parsing_and_colour_policy() {
 // ---- core tokens (#811: the tokens the core requires) -----------------------------------------
 
 /// The `Token` column of the "Core tokens" table in `registries/feature-tokens.md` at
-/// restact/restact commit 255a0e9.
+/// restact/restact commit 330e3dcd7.
 const SPEC_CORE_TOKENS: &[&str] = &["query-input"];
 
 fn feats(v: &[&str]) -> HashSet<String> {
