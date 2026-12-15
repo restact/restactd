@@ -433,8 +433,9 @@ The draft paragraph merged in restact/restact#282 tightens what a host refuses. 
   a data keyword (`const`, `default`, `enum`, `examples`) may not hold, at any depth within objects and
   arrays, an object with a member named `$id`, `$anchor` or `$dynamicAnchor`. Inside such a value names
   and keywords are not told apart, so `{"x-k":{"properties":{"$id":{}}}}` is refused too. A property
-  named `$id` under `properties` stays a name, and data keywords are never read. The refusal names the
-  pointer of the member.
+  named `$id` under `properties` stays a name, and so does a member name of `dependentRequired`
+  (amended 2026-12-14, restact/restact#284; its values are still scanned and must be arrays of unique
+  strings); data keywords are never read. The refusal names the pointer of the member.
 - **Earlier-draft keywords.** `definitions`, `dependencies`, `additionalItems`, `id`,
   `$recursiveAnchor` and `$recursiveRef` in a schema position are refused, each message naming the
   2020-12 spelling (`$defs`; `dependentSchemas` or `dependentRequired`; `items` after `prefixItems`).
