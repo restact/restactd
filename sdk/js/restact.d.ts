@@ -46,8 +46,14 @@
 // FinalizationRegistry cleanup callback runs as an ordinary job, at a time the engine chooses. request and response are declared as globals below, so a
 // script that redeclares one at the top level shadows the runner's and TypeScript reports the clash.
 
-/** Write one line to the host log at info level. */
-declare function log(message: string): void;
+/**
+ * Write one line to the host log at info level. Takes any number of values of any type, joined with a space:
+ * a string as itself, an Error as its name, message and stack, a function as [Function: name], a symbol as
+ * Symbol(description), any other object as its JSON, anything else as String(value). A value that cannot be
+ * formatted (an object with a cycle, a toJSON that throws) throws, and nothing is written. A line is cut at 64 KiB,
+ * and the host drops a line over its own cap (4096 bytes by default) whole.
+ */
+declare function log(...data: unknown[]): void;
 
 /** Call another verb by path and name, such as "docs/a:summarize", and return its output text. */
 declare function compose(verb: string): string;
@@ -225,10 +231,18 @@ interface RestactCaller {
 /** The identity of the caller the verb runs as. It needs no grant. */
 declare const caller: RestactCaller;
 
-/** The same line writer as log, under the usual name. */
+/** The line writer of log under the usual names, one per host log level. */
 interface Console {
-  /** Write one line to the host log at info level. */
-  log(message: string): void;
+  /** Write one line at info level, formatted as log formats it. */
+  log(...data: unknown[]): void;
+  /** Write one line at info level, formatted as log formats it. */
+  info(...data: unknown[]): void;
+  /** Write one line at debug level, formatted as log formats it. */
+  debug(...data: unknown[]): void;
+  /** Write one line at warn level, formatted as log formats it. */
+  warn(...data: unknown[]): void;
+  /** Write one line at error level, formatted as log formats it. */
+  error(...data: unknown[]): void;
 }
 declare var console: Console;
 
