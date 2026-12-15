@@ -4,7 +4,7 @@
 
 use std::process::{Command, Stdio};
 
-/// A dropped ephemeral port can be re-bound by a parallel test; port 1 needs root to bind.
+/// No test binds port 1, while a dropped ephemeral port can be held again by a parallel test or a forked child.
 const CLOSED_PORT: u16 = 1;
 
 fn restact(args: &[&str], env: &[(&str, &str)]) -> (i32, String, String) {

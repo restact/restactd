@@ -5,11 +5,10 @@
 //! otherwise runs anonymously.
 //!
 //! The fallback address is fixed, so the red rows share one recording sink on 127.0.0.1:8080,
-//! bound once per test binary and never re-bound: a child forked by a concurrent test holds a
-//! copy of every open fd until it execs, so a dropped listener can stay in LISTEN and fail the
-//! next bind with EADDRINUSE. Each row resets the sink's served body and recorded heads. When something else holds the port they print a skip line and pass without
-//! asserting; run on a machine where 8080 is free (the same test also covers the control rows,
-//! which use a free port and always run). With `CI` set a held port is a failure, never a skip.
+//! bound once per test binary and reset by each row. It is never re-bound: a child forked by a
+//! concurrent test keeps a dropped listener open until it execs, which fails the next bind.
+//! When something else holds the port the rows print a skip line and pass without asserting;
+//! the control rows use a free port and always run. With `CI` set a held port is a failure.
 //!
 //! The `restact mcp` bridge shares the rule, and a bridge that would forward each HTTP client's
 //! own bearer (`RESTACT_MCP_LISTEN`) refuses to start with no host chosen.
