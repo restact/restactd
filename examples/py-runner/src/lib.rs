@@ -1163,6 +1163,9 @@ fn finish_entry(v: MontyObject) -> Result<Vec<u8>, InvocationError> {
     }
 }
 
+#[cfg(test)]
+static RUN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Interpret `script` and call its `invoke(input)` with the request input.
 /// monty's module implicitly returns the value of its final expression, so a
 /// trailing `invoke(__restact_input)` makes `RunProgress::Complete` carry the
@@ -1175,6 +1178,9 @@ fn run(script: &[u8], input: &[u8]) -> Result<Vec<u8>, InvocationError> {
 /// `run`, or for an HTTP verb (`http`, ADR-0161 D16) the script's `handle` when it defines one,
 /// else `invoke`, with the return applied through `finish_http`.
 fn run_in(script: &[u8], input: &[u8], http: bool) -> Result<Vec<u8>, InvocationError> {
+    // monty's heap baseline is a process-wide static; a run starting on another test thread would reset it (restactd#2172).
+    #[cfg(test)]
+    let _one_run_at_a_time = RUN_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let user = String::from_utf8_lossy(script);
     let source = if http {
         format!(
@@ -2134,6 +2140,36 @@ mod tests {
             .expect_err("a 10**9-digit sqrt is over the heap cap");
         assert_eq!(e.code, "script-error", "{e:?}");
         assert!(e.message.contains("MemoryError"), "{e:?}");
+    }
+
+    /// restactd#2172: a run that starts on another thread must not hide what this one already holds, so the
+    /// over-cap script is refused every time while a second thread keeps starting runs.
+    #[test]
+    fn heap_cap_holds_while_another_thread_starts_runs() {
+        use std::sync::atomic::{AtomicBool, Ordering as O};
+        use std::sync::Arc;
+        /// Stops the background loop when dropped, so a panic below cannot leave it running.
+        struct Stop(Arc<AtomicBool>);
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                self.0.store(true, O::Relaxed);
+            }
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let guard = Stop(stop.clone());
+        let other = std::thread::spawn(move || {
+            while !stop.load(O::Relaxed) {
+                let _ = run(b"def invoke(i):\n    return 'x'\n", b"");
+                std::thread::yield_now();
+            }
+        });
+        let script = b"def invoke(i):\n    xs = []\n    for n in range(40000):\n        xs.append('x' * 1024 + str(n))\n    return str(len(xs))\n";
+        for _ in 0..8 {
+            let e = run(script, b"").expect_err("40,000 1 KB strings are over the 24 MiB heap cap");
+            assert!(e.message.contains("MemoryError"), "{e:?}");
+        }
+        drop(guard);
+        other.join().expect("the second thread must not panic");
     }
 
     /// Natural-form JSON return rendering, pure Python stdlib surface, validate rules, and dataclasses.
