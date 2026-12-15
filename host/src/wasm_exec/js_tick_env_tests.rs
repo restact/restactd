@@ -93,6 +93,28 @@ fn a_js_verb_runs_at_the_smallest_accepted_random_cap() {
     assert_eq!(r.expect("a JS call must run at a random cap of 256"), b"true");
 }
 
+/// `crypto.getRandomValues` fills 64 KiB and `crypto.randomUUID` answers under the smallest random cap boot accepts: the
+/// host grants at most 256 bytes a call, so the runner must draw in chunks of that size (restactd#2198).
+#[test]
+fn a_js_verb_draws_64_kib_and_a_uuid_at_the_smallest_accepted_random_cap() {
+    let at_floor = crate::wasi_limits::WasiLimits { random_bytes: 256, ..limits() };
+    let src = r#"function invoke(i) {
+        var a = new Uint8Array(65536);
+        if (crypto.getRandomValues(a) !== a) return 'not the same object';
+        var empty = 0;
+        for (var c = 0; c < 256; c++) { var any = false; for (var k = 0; k < 256; k++) { if (a[c * 256 + k] !== 0) { any = true; break; } } if (!any) empty++; }
+        var u = crypto.randomUUID();
+        var shaped = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(u);
+        return 'empty-chunks=' + empty + ' uuid=' + shaped;
+    }"#;
+    let Some(r) = run_runner(clocks::verb_wasi_ctx(&at_floor), src) else { return };
+    assert_eq!(
+        r.expect("crypto must run at a random cap of 256"),
+        b"empty-chunks=0 uuid=true",
+        "every 256-byte chunk of the 64 KiB view must hold random bytes"
+    );
+}
+
 /// Two instances under the production context draw different first Math.random values: the seed is fresh per call.
 #[test]
 fn production_instances_draw_different_math_random_values() {

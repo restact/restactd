@@ -75,6 +75,12 @@ mod rope_compare_tests;
 mod stack_interrupt_tests;
 #[cfg(test)]
 mod stack_overflow_tests;
+#[cfg(test)]
+mod web_crypto_tests;
+#[cfg(test)]
+mod web_hostile_tests;
+#[cfg(test)]
+mod web_text_tests;
 
 #[cfg(not(test))]
 use bindings::rest_act::plugin::host::log;
@@ -2159,6 +2165,8 @@ mod tests {
         "SuppressedError",
         "Symbol",
         "SyntaxError",
+        "TextDecoder",
+        "TextEncoder",
         "TypeError",
         "URIError",
         "Uint16Array",
@@ -2173,6 +2181,7 @@ mod tests {
         "caller",
         "compose",
         "console",
+        "crypto",
         "decodeURI",
         "decodeURIComponent",
         "encodeURI",
