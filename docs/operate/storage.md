@@ -56,7 +56,7 @@ Deleting an object whose policy governs its descendants (`inherit: true`) stores
 
 ### PostgreSQL
 
-PostgreSQL cannot hold U+0000, so the host refuses it in every write on every store (`400 invalid-input`), and the file store behaves the same. Data a file store already holds keeps loading.
+PostgreSQL cannot hold U+0000, so the host refuses it in every write on every store (`400 invalid-input`), and the file store behaves the same.
 
 The PostgreSQL backend is optional and compiled in with a Cargo feature. Build the binary or image with it:
 
@@ -359,7 +359,7 @@ To fix a finding, see [Recovering from `ancestor-claim`](troubleshooting.md#reco
 
 ## The identity key
 
-Verbs see a pairwise caller identifier derived from a per-store key ([Identity key](../configuration.md#identity-key)). A host over an empty store creates the key at first boot. For a store that already holds data from a build before the feature, create it with the server stopped:
+Verbs see a pairwise caller identifier derived from a per-store key ([Identity key](../configuration.md#identity-key)). A host over an empty store creates the key at first boot. A store that holds data but has no key refuses to start unless `RESTACT_IDENTITY_DISCLOSE_REAL=1` is set; create the key with the server stopped:
 
 ```sh
 restactd identity-key create             # filesystem: RESTACT_DATA_DIR; PostgreSQL: RESTACT_DATABASE_URL
