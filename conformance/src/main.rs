@@ -2283,7 +2283,10 @@ fn checks(r: &mut Runner, disc: &Resp) {
                     let input = serde_json::json!({"prefix": bad, "limit": limit}).to_string();
                     let got = c.send("GET", &qin("/v1/confqpfxtool:q", &input), &[], None)?;
                     if got.status == 200 {
-                        return Err(format!("prefix '{bad}' (limit {limit}) must fail the invocation, got 200: {}", truncate(&got.body)));
+                        return Err(format!(
+                            "prefix '{bad}' (limit {limit}) must fail the invocation, got 200: {}",
+                            truncate(&got.body)
+                        ));
                     }
                     contains(&got.body, "invalid-input")?;
                 }

@@ -156,8 +156,8 @@ request for token purposes (both bind `""`).
   a client reads with `GET /v1/ws/7`.
 - It is still a plain string prefix. On a P that ends in `/`, a string match and a whole-segment
   match select the same rows, so `Store::query`, the token's `lp(prefix)` AAD field (ADR-0071 A3) and
-  `obj.query` keep one meaning, and no store needs segment logic. The `/` rule is a check in
-  `list_objects_op` only.
+  `obj.query` keep one meaning, and no store needs segment logic. The `/` rule is the one check
+  `object_list::prefix_refusal`, which the listing and `obj.query` share.
 - Why `/` is required: a timing channel. Each unreadable row in range costs the host a store read
   and an ACL evaluation (`read_object_from_attrs`) before it is dropped, so the time an empty page
   takes grows with the number of unreadable rows the prefix covers. With any string allowed, an
@@ -189,11 +189,10 @@ The second refusal also keeps the scan cap honest, and must never be relaxed. Th
 `ExecCtx::query_objects_capped` skips a non-addressable row before it counts toward
 `MAX_QUERY_SCAN` (the `is_addressable_object_path` check comes before `scanned += 1`). Every row a
 prefix like `@shared/` reaches is non-addressable, so such a request would read the whole range
-without the cap ever firing. `obj.query` has that gap today for a verb-chosen prefix
-(restact#458).
+without the cap ever firing. `obj.query` refuses such a prefix with the same check.
 
 Nothing else is checked:
-- No length cap. The host caps path length nowhere, `obj.query` takes any prefix, matching is linear
+- No length cap. The host caps path length nowhere, matching is linear
   in the prefix, the token's size does not depend on it (the prefix is AAD, not plaintext), and the
   URI limit bounds it. A cap would be a number with no store rule behind it.
 - Other control characters, `:` and spaces are accepted. `is_addressable_object_path` accepts them
@@ -393,15 +392,15 @@ diagnostics (L6). JS and Python runners: unchanged.
 - A token from an unprefixed walk is refused if the client adds `prefix` part-way through; the client
   restarts the walk. restact-mcp can hit this once, when a host gains the token between two calls.
 
-## Amendment (2026-12-15, restactd#2202): `obj.query` refuses the prefixes the listing refuses
-
-A verb's `object.query` and the native `query` capability fail the invocation with `invalid-input` on a
-prefix `GET /v1` refuses, before any read, instead of answering an empty page. The two passages above
-that described `obj.query` accepting any prefix are revised to this state. A verb without the `object`
-grant still gets an empty page. Details: [ADR-0071](0071-verb-object-query.md), amendment of 2026-12-15.
-
 ### References
 
 ADR-0023, ADR-0037, ADR-0038, ADR-0052, ADR-0053, ADR-0055, ADR-0071 (restact#291 amendment),
 ADR-0092; Objects draft §Object collection listing; draft §Collections, Security Considerations; restact#291,
 restact#378, restact#380, restact#456, restact#458; restact-mcp `mcp/SPEC-GAPS.md` (j).
+
+## Amendment (2026-12-15, restactd#2202): `obj.query` refuses the prefixes the listing refuses
+
+A verb's `object.query` and the native `query` capability fail the invocation with `invalid-input` on a
+prefix `GET /v1` refuses, before any read, instead of answering an empty page. The passages above
+that described `obj.query` accepting any prefix are revised to this state. A verb without the `object`
+grant still gets an empty page. Details: [ADR-0071](0071-verb-object-query.md), amendment of 2026-12-15.

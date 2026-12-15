@@ -45,15 +45,14 @@ fn seed(store: &Arc<dyn Store>, root: &str) {
 /// Non-empty prefixes without the trailing `/`. They match seeded rows as a raw string prefix, so a host
 /// that does not refuse them returns rows.
 fn no_slash(root: &str) -> Vec<(&'static str, String)> {
-    vec![
-        ("no trailing slash", root.to_string()),
-        ("object path without a trailing slash", format!("{root}/a")),
-    ]
+    vec![("no trailing slash", root.to_string()), ("object path without a trailing slash", format!("{root}/a"))]
 }
 
 /// A refusal's text is the listing's rule text and never echoes the (attacker-chosen) prefix.
 fn is_rule_text(msg: &str, prefix: &str) -> bool {
-    msg.contains("prefix") && (msg.contains("'/'") || msg.contains("cannot begin any object path")) && !msg.contains(prefix)
+    msg.contains("prefix")
+        && (msg.contains("'/'") || msg.contains("cannot begin any object path"))
+        && !msg.contains(prefix)
 }
 
 /// Every prefix the listing refuses.
@@ -108,7 +107,11 @@ fn query_prefix_grammar_verb_entry_refuses_every_prefix_the_listing_refuses() {
         }
         // The listing refuses the same set with the same text.
         for (what, prefix) in outside(&root) {
-            assert!(crate::object_list::prefix_refusal(&prefix).is_some(), "[{}] {what}: the listing refuses it too", b.name);
+            assert!(
+                crate::object_list::prefix_refusal(&prefix).is_some(),
+                "[{}] {what}: the listing refuses it too",
+                b.name
+            );
         }
     }
 }
@@ -242,9 +245,9 @@ fn query_prefix_grammar_native_entry_refuses_every_prefix_the_listing_refuses_an
         let (q1, g1) = (fault.query_calls(), fault.get_attrs_log().len());
         for (what, prefix) in outside(&root) {
             let got = run(&prefix);
-            let msg = got.strip_prefix("ERR:invalid-input:").unwrap_or_else(|| {
-                panic!("[{}] native {what}: wanted invalid-input, got {got}", b.name)
-            });
+            let msg = got
+                .strip_prefix("ERR:invalid-input:")
+                .unwrap_or_else(|| panic!("[{}] native {what}: wanted invalid-input, got {got}", b.name));
             assert!(is_rule_text(msg, &prefix), "[{}] native {what}: rule text without the value, got {got}", b.name);
             assert_eq!(fault.query_calls(), q1, "[{}] native {what}: a store query ran", b.name);
             // The invocation itself reads its bound object; any other record read is the query's.

@@ -1107,7 +1107,14 @@ async fn a_scheme_qualified_object_path_is_refused_by_the_object_capability() {
             assert_eq!(got[form], got["a//b"], "[{}] {form} differs from the out-of-grammar control: {got}", be.name);
             let q = serde_json::to_vec(&json!({ "q": format!("{form}/") })).expect("body");
             let r = send(&st, "POST", &format!("/v1/{probe}"), &tok, "application/json", q).await;
-            assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "[{}] query prefix {form}/: {} {}", be.name, r.status, r.text);
+            assert_eq!(
+                r.status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "[{}] query prefix {form}/: {} {}",
+                be.name,
+                r.status,
+                r.text
+            );
             assert_eq!(r.json["restact_code"], "invalid-input", "[{}] query prefix {form}/: {}", be.name, r.text);
         }
     }
