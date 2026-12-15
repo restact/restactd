@@ -220,7 +220,7 @@ parse-only validation is the contract, consistent with ADR-0024.
   `time.time()`, `datetime.datetime.now()` and the other clock reads go to `wasi:clocks/wall-clock` (served
   coarse, to 1 ms; `time.monotonic` follows it), and `random` without an explicit seed (the first draw,
   `random.seed()` and each unseeded `random.Random()`) takes its state from `wasi:random` `get-random-u64`, the
-  imports QuickJS reads for `Date.now` and `Math.random`. The zone is UTC and `time.process_time()` is zero, both
+  interfaces QuickJS reads for `Date.now` and `Math.random`. The zone is UTC and `time.process_time()` is zero, both
   set explicitly. A sleep suspends as an `OsCall` and is refused, because the host's epoch deadline owns wall
   time, and so is `os.urandom`.
 

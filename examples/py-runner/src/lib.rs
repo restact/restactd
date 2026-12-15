@@ -112,10 +112,8 @@ fn limits() -> ResourceTracker {
     ResourceTracker::new(ResourceLimits::default().max_memory(SCRIPT_HEAP_BYTES).max_recursion_depth(MAX_RECURSION))
 }
 
-/// The clock and an unseeded `random` read the guest's WASI wall clock and entropy, the
-/// sources QuickJS reads for `Date.now` and `Math.random` (restactd#2199); the zone is UTC
-/// and the process clock is zero. A sleep suspends as an `OsCall`, which `run` refuses:
-/// the host's epoch deadline owns wall time (restact#198).
+/// The clock and unseeded `random` read WASI, as QuickJS does (restactd#2199, ADR-0025); a sleep
+/// suspends as an `OsCall` that `run` refuses, since the host's deadline owns wall time.
 fn os_policy() -> OsPolicy {
     OsPolicy {
         datetime: DateTimeSource::System,
@@ -1305,10 +1303,8 @@ fn run_in(script: &[u8], input: &[u8], http: bool) -> Result<Vec<u8>, Invocation
                     .resume_with(PrintWriter::Stdout, |f| ExtFunctionResult::Error(f.on_no_handler()))
                     .map_err(|e| exc_to_err(&e))?;
             }
-            // Every other OS call (filesystem, env, sleep, `os.urandom`, and any variant
-            // a later monty adds) is refused as an uncatchable abort. The clock and the
-            // random seed never arrive here: monty reads them through WASI (`os_policy`).
-            // Async work is likewise a script fault.
+            // Every other OS call (filesystem, env, sleep, `os.urandom`, any later variant) is an
+            // uncatchable abort; the clock and seed never arrive here (`os_policy`). Async is a fault too.
             RunProgress::OsCall(_) => return Err(err("script-error", "unsupported operation (os/filesystem)")),
             RunProgress::ResolveFutures(_) => return Err(err("script-error", "unsupported operation (async)")),
         }
@@ -2735,7 +2731,7 @@ mod tests {
         }
     }
 
-    /// restactd#2199: the clock and an unseeded `random` work, in UTC; sleep and `os.urandom` are refused. This runs
+    /// restactd#2199: the clock and an unseeded `random` work, in UTC (sleep and `os.urandom` stay in the refusal test). This runs
     /// natively, so it reads the OS clock and entropy; `py_clock_entropy_tests` in the host runs it over WASI.
     #[test]
     fn the_clock_and_unseeded_random_work_in_utc() {
@@ -2760,11 +2756,6 @@ mod tests {
         assert_eq!(text("import random\nx = random.random()\nreturn str(0 <= x < 1)"), "True");
         // An explicit seed gives CPython's sequence.
         assert_eq!(text("import random\nrandom.seed(1)\nreturn str(random.random())"), "0.13436424411240122");
-        // Sleep and raw OS entropy are refused.
-        assert_refused_as_uncatchable_abort(&[
-            "import time\ntime.sleep(0)\nreturn 'x'",
-            "import os\nreturn str(os.urandom(8))",
-        ]);
     }
 
     /// Run `body` as the whole of `invoke(i)`, indented.

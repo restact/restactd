@@ -48,11 +48,12 @@ env knob. Trusted native verbs keep the default clocks (the deploy-time validati
 The chain is verified per tier. JS: `Date.now` reads `gettimeofday` and `performance.now` reads
 `clock_gettime(CLOCK_MONOTONIC)`, both of which wasi-libc maps to the WASI clocks (the rquickjs-sys
 time shim applies only to `wasm32-unknown-unknown`, not this target), so they inherit the coarse
-clocks. Python: monty reads the clock through chrono's `Utc::now`, which is std's `SystemTime` and so
-`wasi:clocks/wall-clock`; `time.monotonic` and `time.perf_counter` read the same 1 ms wall clock, and
-`time.process_time` is always zero (ADR-0025, amendment of 2026-12-15). Accepted residual: with no jitter, a verb that spins to a
-tick edge and counts iterations can still recover sub-millisecond timing; the 1 ms floor raises the
-cost of that attack, it does not remove it. Randomness is still not withheld.
+clocks. Python: monty reads the clock through chrono's `Utc::now`, which is std's `SystemTime` and
+so `wasi:clocks/wall-clock`; `time.monotonic` and `time.perf_counter` read the same 1 ms wall clock,
+and `time.process_time` is always zero (ADR-0025, amendment of 2026-12-15). Accepted residual: with
+no jitter, a verb that spins to a tick edge and counts iterations can still recover sub-millisecond
+timing; the 1 ms floor raises the cost of that attack, it does not remove it. Randomness is still
+not withheld.
 
 ## Rationale
 
