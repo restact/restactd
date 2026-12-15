@@ -347,6 +347,19 @@ fn sleeper_exe(dir: &Path) -> PathBuf {
     exe
 }
 
+/// `sleeper_exe` that is slow to reach its first write, as a child on a busy runner is.
+fn slow_start_sleeper_exe(dir: &Path) -> PathBuf {
+    let exe = dir.join("slow-sleeper.sh");
+    let d = dir.display();
+    script(
+        &exe,
+        &format!(
+            "#!/bin/sh\nsleep 0.5\nfor p in $(cat {d}/PIDS 2>/dev/null); do kill -0 $p 2>/dev/null && echo alive >> {d}/ALIVE; done\necho $$ >> {d}/PIDS\necho s >> {d}/COUNT\nexec sleep 30\n"
+        ),
+    );
+    exe
+}
+
 /// The real child behind a spawn counter.
 fn counting_exe(dir: &Path) -> PathBuf {
     let real = crate::tests::delegation_stamp_tests::host_binary().expect("the restactd binary builds");
@@ -922,18 +935,28 @@ async fn t1b_u18_a_drop_during_the_hand_off_finishes_it_holds_the_slot_and_charg
 }
 
 async fn t1b_u18_a_driver_panic_after_the_spawn_reaps_before_the_next_grant_and_charges_once() {
+    driver_panic_after_the_spawn(sleeper_exe, 74).await;
+}
+
+/// A child slow to start is still counted before the injected panic kills it.
+async fn t1b_u18_a_driver_panic_after_a_slow_starting_child_still_counts_the_spawn() {
+    driver_panic_after_the_spawn(slow_start_sleeper_exe, 76).await;
+}
+
+async fn driver_panic_after_the_spawn(exe: fn(&Path) -> PathBuf, seed: usize) {
     let (gate, flag) = (StageGate::new(), Arc::new(AtomicBool::new(true)));
     gate.hold();
     let r = rig(RigOpts {
+        exe,
         fuel_cap: Some(100_000_000),
         gates: vec![(GateStage::AfterGrant, gate.clone())],
         panic_after_spawn: Some(flag),
         ..RigOpts::default()
     });
     let (s1, s2) = (r.st.clone(), r.st.clone());
-    let first = tokio::spawn(async move { deploy(&s1, "alice", &wat_unique(74), Some(Duration::from_secs(30))).await });
+    let first = tokio::spawn(async move { deploy(&s1, "alice", &wat_unique(seed), Some(Duration::from_secs(30))).await });
     until("the first deploy holds the slot", Duration::from_secs(5), || gate.entered() == 1).await;
-    let second = tokio::spawn(async move { deploy(&s2, "bob", &wat_unique(75), Some(Duration::from_secs(30))).await });
+    let second = tokio::spawn(async move { deploy(&s2, "bob", &wat_unique(seed + 1), Some(Duration::from_secs(30))).await });
     tokio::time::sleep(Duration::from_millis(200)).await;
     gate.release();
     let first = first.await.unwrap();
@@ -986,6 +1009,7 @@ async fn t1b_u18_drop_driver_spawn_writers_cases() {
     crate::tests::test_support::run_async_cases!(
         t1b_u18_a_drop_during_the_hand_off_finishes_it_holds_the_slot_and_charges_once,
         t1b_u18_a_driver_panic_after_the_spawn_reaps_before_the_next_grant_and_charges_once,
+        t1b_u18_a_driver_panic_after_a_slow_starting_child_still_counts_the_spawn,
         t1b_u16_a_spawn_that_fails_with_eagain_is_503_free_and_returns_the_slot,
         t1b_u16_a_non_writers_refused_compile_answers_403_not_400_and_is_charged,
     );
