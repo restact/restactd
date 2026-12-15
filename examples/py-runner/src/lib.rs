@@ -1223,6 +1223,7 @@ fn finish_entry(v: MontyObject) -> Result<Vec<u8>, InvocationError> {
     match items.as_slice() {
         [flag, value] => {
             let value = value.to_owned();
+            coroutine_refusal(&value)?;
             if flag.as_bool() == Some(true) {
                 finish_http(value)
             } else {
@@ -1268,7 +1269,14 @@ fn run_in(script: &[u8], input: &[u8], http: bool) -> Result<Vec<u8>, Invocation
         runner.start(vec![MontyObject::string(input)], limits(), PrintWriter::Stdout).map_err(|e| exc_to_err(&e))?;
     loop {
         match progress {
-            RunProgress::Complete(v) => return if http { finish_entry(v) } else { value_to_bytes(v) },
+            RunProgress::Complete(v) => {
+                return if http {
+                    finish_entry(v)
+                } else {
+                    coroutine_refusal(&v)?;
+                    value_to_bytes(v)
+                };
+            }
             RunProgress::NameLookup(lookup) => {
                 // The globals answer only a bare name; `caller.obj` or `obj.caller` is an attribute
                 // lookup on a host object and is undefined (an `AttributeError`).
@@ -1317,9 +1325,163 @@ fn run_in(script: &[u8], input: &[u8], http: bool) -> Result<Vec<u8>, Invocation
 /// on success, or a `syntax-error` the host maps to 422.
 fn validate(script: &[u8]) -> Result<Vec<u8>, InvocationError> {
     let user = String::from_utf8_lossy(script).into_owned();
-    match MontyRun::new(user, "verb", Vec::new(), CompileOptions::default()) {
-        Ok(_) => Ok(Vec::new()), // parsed; deliberately not executed
-        Err(e) => Err(err("syntax-error", e.to_string())),
+    if let Err(e) = MontyRun::new(user.clone(), "verb", Vec::new(), CompileOptions::default()) {
+        return Err(err("syntax-error", e.to_string()));
+    }
+    // Parsed; deliberately not executed.
+    match async_entry(&user) {
+        Some(name) => Err(err(
+            "syntax-error",
+            format!("`async def {name}` is not an entry point: the host calls `{name}` directly, so it must be a plain def (drive coroutines with asyncio.run)"),
+        )),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// What the top-level statements of a script define, as far as the upload check needs.
+#[derive(Default)]
+struct TopLevel {
+    /// The last top-level binding of `invoke` is an undecorated `async def`.
+    async_invoke: bool,
+    /// The last top-level binding of `handle` is an undecorated `async def`.
+    async_handle: bool,
+    /// Any top-level `def`, `async def` or assignment of `invoke`.
+    binds_invoke: bool,
+    /// Any top-level `def`, `async def` or assignment of `handle`.
+    binds_handle: bool,
+}
+
+/// The entry point a final, undecorated top-level `async def` leaves unusable in every mode (restactd#2196). The check
+/// cannot see the mode, so what it lets through is caught when the entry point returns ([`coroutine_refusal`]).
+fn async_entry(src: &str) -> Option<&'static str> {
+    let t = top_level(src);
+    if t.async_invoke && (t.async_handle || !t.binds_handle) {
+        Some("invoke")
+    } else if t.async_handle && !t.binds_invoke {
+        Some("handle")
+    } else {
+        None
+    }
+}
+
+/// Scans source that parsed: a statement that starts at column 0 outside a string, a comment and any bracket is
+/// top-level.
+fn top_level(src: &str) -> TopLevel {
+    let b = src.as_bytes();
+    let mut t = TopLevel::default();
+    let (mut i, mut line_start, mut depth, mut decorated) = (0, true, 0usize, false);
+    while i < b.len() {
+        if line_start && depth == 0 && !matches!(b[i], b'\n' | b'\r' | b' ' | b'\t' | b'#') {
+            let s = &b[i..];
+            if s[0] == b'@' {
+                decorated = true;
+            } else {
+                if let Some(name) = def_name(s) {
+                    let is_async = s.starts_with(b"async");
+                    // The last top-level binding is the one the call sees.
+                    if name == "invoke" {
+                        t.binds_invoke = true;
+                        t.async_invoke = is_async && !decorated;
+                    } else {
+                        t.binds_handle = true;
+                        t.async_handle = is_async && !decorated;
+                    }
+                } else if assigns(s, b"invoke") {
+                    t.binds_invoke = true;
+                    t.async_invoke = false;
+                } else if assigns(s, b"handle") {
+                    t.binds_handle = true;
+                    t.async_handle = false;
+                }
+                decorated = false;
+            }
+        }
+        line_start = false;
+        match b[i] {
+            b'\n' => {
+                line_start = true;
+                i += 1;
+            }
+            b'#' => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            // A line continuation, or an escape outside a string: the next line does not start a statement.
+            b'\\' => i += 2,
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            q @ (b'\'' | b'"') => i = string_end(b, i, q),
+            _ => i += 1,
+        }
+    }
+    t
+}
+
+/// The index just past the string literal whose opening quote `q` is at `start`; a backslash always takes the next byte
+/// with it, in raw strings too, so an escaped quote never ends one.
+fn string_end(b: &[u8], start: usize, q: u8) -> usize {
+    let triple = b[start..].starts_with(&[q, q, q]);
+    let mut i = start + if triple { 3 } else { 1 };
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 2,
+            c if c == q && (!triple || b[i..].starts_with(&[q, q, q])) => return i + if triple { 3 } else { 1 },
+            b'\n' if !triple => return i,
+            _ => i += 1,
+        }
+    }
+    b.len()
+}
+
+/// The count of spaces and tabs `s` starts with.
+fn blanks(s: &[u8]) -> usize {
+    s.iter().take_while(|c| matches!(c, b' ' | b'\t')).count()
+}
+
+/// `invoke` or `handle` when `s` starts `def NAME(` or `async def NAME(`, with any spaces or tabs between the words.
+fn def_name(s: &[u8]) -> Option<&'static str> {
+    let s = match s.strip_prefix(b"async") {
+        Some(rest) if blanks(rest) > 0 => &rest[blanks(rest)..],
+        _ => s,
+    };
+    let rest = s.strip_prefix(b"def")?;
+    let n = blanks(rest);
+    if n == 0 {
+        return None;
+    }
+    let rest = &rest[n..];
+    ["invoke", "handle"]
+        .into_iter()
+        .find(|name| rest.strip_prefix(name.as_bytes()).is_some_and(|after| after.get(blanks(after)) == Some(&b'(')))
+}
+
+/// Whether `s` starts an assignment to `name` (`name =` or `name: T =`), not a comparison.
+fn assigns(s: &[u8], name: &[u8]) -> bool {
+    let Some(rest) = s.strip_prefix(name) else { return false };
+    let rest = &rest[blanks(rest)..];
+    match rest.first() {
+        Some(b'=') => rest.get(1) != Some(&b'='),
+        Some(b':') => true,
+        _ => false,
+    }
+}
+
+/// A call whose entry point returned a coroutine (or an `asyncio.gather` of them) is a script fault, not a `$repr`
+/// result (restactd#2196).
+fn coroutine_refusal(v: &MontyObject) -> Result<(), InvocationError> {
+    match unstable::root_node(v) {
+        MontyNode::Repr(t) if t.starts_with("<coroutine object ") || t.starts_with("<gather(") => Err(err(
+            "script-error",
+            "the entry point returned a coroutine: invoke and handle must be plain def functions (drive coroutines with asyncio.run)",
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -2569,9 +2731,6 @@ mod tests {
             let got = if pre.is_empty() { p(body) } else { j(pre, body) };
             assert_eq!(got, *want, "{body}");
         }
-        // `$repr` is the plain repr text, not a wrapped one (docs/guides/python.md).
-        let out = run(b"async def invoke(i):\n    return 1\n", b"").unwrap();
-        assert_eq!(String::from_utf8(out).unwrap(), r#"{"$repr":"<coroutine object invoke>"}"#);
 
         // validate accepts class and match, refuses yield.
         // `match` compiles (monty 1.4); generators (`yield`) are still refused at upload; classes compile.
@@ -3065,5 +3224,73 @@ mod tests {
         let e = run(b"def invoke(i):\n    return request.header('x-b')\n", b"").unwrap_err();
         assert_eq!(e.code, "invalid-input");
         assert_eq!(e.message, "request.header('x-b') needs request_headers");
+    }
+
+    /// restactd#2196: an `async def` entry point is refused at upload, and a coroutine that reaches the entry
+    /// point another way fails the call; neither answers a coroutine's repr.
+    #[test]
+    fn an_async_entry_point_is_refused() {
+        for src in [
+            "async def invoke(i):\n    return 1\n",
+            "async def handle(req):\n    return {}\n",
+            "import asyncio\n\nasync  def   invoke (i):\n    return 1\n",
+            "x = 1  # a comment\nasync def invoke(i): return 1\n",
+            // Both entries async: whichever mode runs, it answers a coroutine.
+            "async def invoke(i):\n    return 1\nasync def handle(r):\n    return {}\n",
+            // `handle ==` is a comparison, not a binding.
+            "handle == 1\nasync def invoke(i):\n    return 1\n",
+            // A later async def replaces a plain one.
+            "def invoke(i):\n    return 1\nasync def invoke(i):\n    return 2\n",
+            "def handle(r):\n    return {}\nasync def handle(r):\n    return {}\n",
+        ] {
+            let e = validate(src.as_bytes()).expect_err(src);
+            assert_eq!(e.code, "syntax-error", "{src}");
+            assert!(e.message.contains("async def"), "{src}: {}", e.message);
+            assert!(e.message.contains("plain def"), "{src}: {}", e.message);
+            assert!(e.message.contains("asyncio.run"), "{src}: {}", e.message);
+        }
+        for src in [
+            "import asyncio\nasync def work(i):\n    return i\ndef invoke(i):\n    return asyncio.run(work(i))\n",
+            "class C:\n    async def invoke(self, i):\n        return 1\ndef invoke(i):\n    return 1\n",
+            "DOC = '''\nasync def invoke(i):\n'''\ndef invoke(i):\n    return DOC\n",
+            "DOC = \"\"\"\nasync def handle(r):\n\"\"\"\ndef invoke(i):\n    return DOC\n",
+            "def invoke(i):\n    return 'async def invoke(i):'\n",
+            "async def invoker(i):\n    return 1\ndef invoke(i):\n    return 1\n",
+            // A decorator may wrap it into a plain function; the call decides.
+            "@sync\nasync def invoke(i):\n    return 1\n",
+            "@sync\n# a comment\n\nasync def invoke(i):\n    return 1\n",
+            // An HTTP verb's handle wins over an async invoke helper, and a plain verb's invoke over an async handle helper.
+            "async def invoke(i):\n    return 1\ndef handle(r):\n    return {}\n",
+            "async def handle(x):\n    return x\ndef invoke(i):\n    return 1\n",
+            "async def invoke(i):\n    return 1\nhandle = make_handler()\n",
+            "async def handle(r):\n    return {}\ninvoke: object = make_invoke()\n",
+            // A later binding is the one the call sees.
+            "async def invoke(i):\n    return 1\ninvoke = to_sync(invoke)\n",
+            "async def invoke(i):\n    return 1\ndef invoke(i):\n    return 2\n",
+            "async def handle(r):\n    return {}\nhandle = to_sync(handle)\n",
+            "async def handle(r):\n    return {}\ndef handle(r):\n    return {}\n",
+        ] {
+            assert!(validate(src.as_bytes()).is_ok(), "{src}: {:?}", validate(src.as_bytes()));
+        }
+        // An entry point bound to a coroutine function at run time fails the call, in both modes.
+        let late = b"async def work(i):\n    return 1\ninvoke = work\n";
+        assert!(validate(late).is_ok());
+        for http in [false, true] {
+            let e = super::run_in(late, b"", http).expect_err("a coroutine is not a result");
+            assert_eq!(e.code, "script-error", "http={http}");
+            assert!(e.message.contains("coroutine") && e.message.contains("asyncio.run"), "http={http}: {}", e.message);
+        }
+        let e = super::run_in(b"async def work(r):\n    return {}\nhandle = work\n", b"", true).expect_err("handle");
+        assert_eq!(e.code, "script-error");
+        assert!(e.message.contains("coroutine"), "{}", e.message);
+        // An asyncio.gather future is refused the same way.
+        let gather = b"import asyncio\nasync def one():\n    return 1\ndef invoke(i):\n    return asyncio.gather(one(), one())\n";
+        for http in [false, true] {
+            let e = super::run_in(gather, b"", http).expect_err("a gather is not a result");
+            assert_eq!(e.code, "script-error", "http={http}");
+        }
+        // A coroutine inside a returned value is still only a repr.
+        let out = run(b"async def work():\n    return 1\ndef invoke(i):\n    return [work()]\n", b"").unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), r#"[{"$repr":"<coroutine object work>"}]"#);
     }
 }

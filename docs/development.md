@@ -245,6 +245,10 @@ cancels or waits behind a push to `main`. A red nightly is a real break on merge
 Its verdict is reported on its own: the last-green lookup behind the docs-only skip counts push runs only, so a
 nightly never becomes the base.
 
+To see the docs site as deployed, with its full-size diagram files, run `make docs-site-preview`. It needs Docker
+for the C4 export and the Chromium that `make docs-site-install` downloads, and it serves on loopback at
+`DOCS_SITE_PORT` (default 9191).
+
 Every CI job runs on GitHub-hosted runners: pushes, scheduled and manual runs, and pull requests, forks
 included. Each `runs-on` is a pinned image label (`ubuntu-26.04`, or a pinned macOS or Arm label in the release
 matrix), never `*-latest`, so an image move arrives as a deliberate pull request. `make check-runner-routing`

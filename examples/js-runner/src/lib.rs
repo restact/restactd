@@ -20,7 +20,7 @@
 //!
 //! The user writes `function invoke(input) { ... }`; in an HTTP verb (mode 0x03) a script may define
 //! `function handle(input)` instead and return `{status, headers, body}`. The runner exposes the host
-//! capabilities as JS globals — `log`/`console.log`, `compose(verb, input)`,
+//! capabilities as JS globals — `log` and `console.{log,info,debug,warn,error}`, `compose(verb, input)`,
 //! `publish(topic, name, data)` (event.publish, ADR-0030; gated by the event grant),
 //! `obj.get(k)`/`obj.set(k, v)`/`obj.getAt(path, k)`,
 //! `obj.remove(k)`/`obj.removeAt(path, k)`, and the ambient caller
@@ -42,6 +42,8 @@
 #[rustfmt::skip]
 #[allow(warnings)]
 mod bindings;
+#[cfg(test)]
+mod console_tests;
 #[cfg(test)]
 mod finalization_registry_tests;
 mod heap;
@@ -74,9 +76,13 @@ mod stack_interrupt_tests;
 #[cfg(test)]
 mod stack_overflow_tests;
 
-use bindings::rest_act::plugin::host::{log, LogLevel};
+#[cfg(not(test))]
+use bindings::rest_act::plugin::host::log;
+use bindings::rest_act::plugin::host::LogLevel;
 use bindings::rest_act::plugin::{compose, event, identity, llm, object, request, response};
 use bindings::{Guest, InvocationError, Payload};
+#[cfg(test)]
+use console_tests::log;
 
 use std::cell::{Cell, RefCell};
 use std::collections::hash_map::DefaultHasher;
@@ -84,8 +90,10 @@ use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
 use std::rc::Rc;
 
-use rquickjs::function::Opt;
+use rquickjs::convert::Coerced;
+use rquickjs::function::{Opt, Rest};
 use rquickjs::object::Filter;
+use rquickjs::FromJs;
 use rquickjs::{
     Array, ArrayBuffer, CatchResultExt, CaughtError, Context, Ctx, Exception, Function, IntoJs, Module, Object,
     Persistent, Promise, Runtime, TypedArray, Value,
@@ -729,21 +737,84 @@ fn host_error_from(caught: &CaughtError) -> Option<(String, String)> {
     Some((code.to_string(), message.to_string()))
 }
 
+/// The most of a log line the runner hands the host: built from many arguments, a line lives outside the script heap.
+const LOG_LINE_MAX_BYTES: usize = 64 * 1024;
+
+/// A logging global: any number of arguments of any type, each formatted by [`log_text`] and joined with a space,
+/// written at `level`. Every argument is formatted, past the line bound too, so one that cannot be still throws.
+fn log_fn<'js>(ctx: &Ctx<'js>, level: LogLevel) -> rquickjs::Result<Function<'js>> {
+    Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> rquickjs::Result<()> {
+        let mut line = String::new();
+        for (i, v) in args.0.into_iter().enumerate() {
+            let text = log_text(&ctx, v)?;
+            if line.len() < LOG_LINE_MAX_BYTES {
+                if i > 0 {
+                    line.push(' ');
+                }
+                let mut fits = text.len().min(LOG_LINE_MAX_BYTES.saturating_sub(line.len()));
+                while !text.is_char_boundary(fits) {
+                    fits -= 1;
+                }
+                line.push_str(&text[..fits]);
+            }
+        }
+        live(&ctx)?;
+        log(level, &line);
+        Ok(())
+    })
+}
+
+/// One logged value as text (the formats are in docs/guides/javascript.md). Formatting runs script, so its failure stays
+/// raised and nothing is logged, the rule `js_to_pv` follows.
+fn log_text<'js>(ctx: &Ctx<'js>, v: Value<'js>) -> rquickjs::Result<String> {
+    if let Some(s) = v.as_string() {
+        return s.to_string();
+    }
+    if let Some(sym) = v.as_symbol() {
+        let d = sym.description()?;
+        return Ok(if d.is_undefined() {
+            "Symbol()".to_string()
+        } else {
+            format!("Symbol({})", Coerced::<String>::from_js(ctx, d)?.0)
+        });
+    }
+    if let Some(f) = v.as_function() {
+        let name: Value = f.get("name")?;
+        return Ok(match name.as_string().map(|s| s.to_string()).transpose()? {
+            Some(n) if !n.is_empty() => format!("[Function: {n}]"),
+            _ => "[Function (anonymous)]".to_string(),
+        });
+    }
+    if v.is_error() {
+        let text = Coerced::<String>::from_js(ctx, v.clone())?.0;
+        let stack: Value = v.as_object().map_or_else(|| Ok(Value::new_undefined(ctx.clone())), |o| o.get("stack"))?;
+        return Ok(match stack.as_string().map(|s| s.to_string()).transpose()? {
+            Some(st) if !st.trim().is_empty() => format!("{text}\n{}", st.trim_end()),
+            _ => text,
+        });
+    }
+    if v.is_object() {
+        if let Some(j) = ctx.json_stringify(v.clone())? {
+            return j.to_string();
+        }
+    }
+    Ok(Coerced::<String>::from_js(ctx, v)?.0)
+}
+
 /// Install the host-capability globals a script may call. The lifetime `'js` is
 /// named (not elided) so the `caller.*` closures can return `'js`-branded JS
 /// values (arrays) tied to the runtime, the same shape rquickjs uses internally.
 fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     let g = ctx.globals();
 
-    // log(msg) and console.log(msg) → host.log.
-    let log_fn = Function::new(ctx.clone(), |ctx: Ctx, msg: String| -> rquickjs::Result<()> {
-        live(&ctx)?;
-        log(LogLevel::Info, &msg);
-        Ok(())
-    })?;
-    g.set("log", log_fn.clone())?;
+    // log(...) and console.{log,info,debug,warn,error}(...) → host.log at the method's level.
+    g.set("log", log_fn(ctx, LogLevel::Info)?)?;
     let console = Object::new(ctx.clone())?;
-    console.set("log", log_fn)?;
+    console.set("log", log_fn(ctx, LogLevel::Info)?)?;
+    console.set("info", log_fn(ctx, LogLevel::Info)?)?;
+    console.set("debug", log_fn(ctx, LogLevel::Debug)?)?;
+    console.set("warn", log_fn(ctx, LogLevel::Warn)?)?;
+    console.set("error", log_fn(ctx, LogLevel::Error)?)?;
     g.set("console", console)?;
 
     // compose(verb, input?) → callee output string; throws on a compose error.

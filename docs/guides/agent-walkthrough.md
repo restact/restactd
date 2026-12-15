@@ -11,7 +11,7 @@ A verb deployed at `counters/{id}:bump` is bound to every object under `counters
 ```sh
 cat > bump.js <<'EOF'
 function invoke(input) {
-  const n = (obj.get("n") ?? 0) + 1;
+  const n = Number(obj.get("n") ?? 0) + 1;
   obj.set("n", n);
   return { n };
 }

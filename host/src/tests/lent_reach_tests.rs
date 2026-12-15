@@ -14,7 +14,7 @@
 
 use super::*;
 
-pub(super) const REACH: &str = "a verb in this request would run with lent authority, but the verb it reaches belongs to another principal that neither lends this authority nor was chosen by the calling verb's owner";
+pub(super) const REACH: &str = "a verb in this request would run with lent authority, but the verb it reaches belongs to another principal that neither lends this authority nor was chosen by the calling verb's owner; this lasts until that owner chooses it or the route stops reaching it";
 
 fn reach_refused(r: &Resp, what: &str) {
     refused(r, StatusCode::SERVICE_UNAVAILABLE, "unavailable", REACH, what);

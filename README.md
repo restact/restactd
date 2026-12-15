@@ -172,7 +172,7 @@ An action bound to every object under `pages/` can write that object's data:
 ```sh
 cat > visit.js <<'EOF'
 function invoke(input) {
-  const n = (obj.get("visits") ?? 0) + 1;
+  const n = Number(obj.get("visits") ?? 0) + 1;
   obj.set("visits", n);
   return { visits: n };
 }
@@ -337,9 +337,11 @@ The documentation is published at [restact.org/docs](https://restact.org/docs/).
 | [Get started](docs/start/introduction.md) | [introduction](docs/start/introduction.md), [install](docs/start/install.md), [quickstart](docs/start/quickstart.md) and [tutorial](docs/start/tutorial.md) |
 | [Concepts](docs/concepts/overview.md) | verbs and objects, capabilities and budgets, identity and authority, discovery, language tiers |
 | [Guides](docs/guides/javascript.md) | JavaScript, Python, Rust, object data, composition, authentication, lifecycle hooks, schedules, external calls, AI agents, [embedding](docs/building-applications.md) and [authoring verbs](docs/authoring-verbs.md) |
-| [Operate](docs/operate/production.md) | production checklist, Docker, storage, observability, [performance](docs/operate/performance.md), troubleshooting |
+| [Operate](docs/operate/production.md) | production checklist, [Docker](docs/operate/docker.md), [storage](docs/operate/storage.md), observability, [performance](docs/operate/performance.md), troubleshooting |
+| [Security](docs/architecture/security-model.md) | the threat model and known limitations, [limits](docs/project/limits.md) of the sandbox, [reporting a vulnerability](SECURITY.md) |
 | [Reference](docs/reference/errors.md) | errors, features, WIT, conformance, plus the top-level references below |
 | [HTTP API](docs/http-api.md) | every route, header and status |
+| [The restact command line](docs/cli.md) | every `restact` command and flag |
 | [Configuration](docs/configuration.md) | environment variables, security, the production checklist |
 | [Authoring verbs](docs/authoring-verbs.md) | writing verbs in Rust, JavaScript and Python |
 | [Building applications](docs/building-applications.md) | embedding restactd |
