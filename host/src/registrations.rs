@@ -452,21 +452,18 @@ fn validate_target_shape(state: &AppState, target: &str, noun: &str) -> Result<(
 /// The SYNTHESIZED registrant principal must pass the target's execute policy, checked against the
 /// attenuated subject-only authority each firing will actually run with, so registration accurately
 /// predicts firing (a role-gated target is refused here rather than silently never firing). A
-/// `readers:` matcher reads the store: call this on the blocking pool under a read permit.
-fn execute_refusal(state: &AppState, target: &str, registrant: &Principal, noun: &str) -> Option<Response> {
+/// `readers:` matcher reads the store: call this on the blocking pool under a read permit. Answers the owner of the
+/// definition it checked, so the caller pins what the execute check read (ADR-0197).
+fn execute_refusal(state: &AppState, target: &str, registrant: &Principal, noun: &str) -> Result<String, Response> {
     // `readers:` is evaluated for the registrant's subject-only
     // attenuated principal (ADR-0110): a read only a role/group/scope/
     // claim grants does not carry, and the registration is refused.
     let readers_resolver = crate::executors::ExecutorReaders(state.exec.as_ref());
-    let allowed = state
-        .exec
-        .verb_policy(target)
-        .map(|p| p.allows(crate::policy::Action::Execute, registrant, &readers_resolver))
-        .unwrap_or(false);
-    if allowed {
-        None
-    } else {
-        Some(problem(
+    let policy = state.exec.verb_policy(target);
+    let allowed = policy.as_ref().map(|p| p.allows(crate::policy::Action::Execute, registrant, &readers_resolver)).unwrap_or(false);
+    match policy.filter(|_| allowed) {
+        Some(p) => Ok(p.owner),
+        None => Err(problem(
             StatusCode::FORBIDDEN,
             "forbidden",
             format!(
@@ -735,11 +732,8 @@ async fn create_registration(
         topic.clone().filter(|t| !is_host_topic(t)),
     );
     let refusal = crate::invoke::run_blocking_read(permit, move || -> Result<Option<String>, Response> {
-        if let Some(resp) = execute_refusal(&st, &tgt, &reg, noun) {
-            return Err(resp);
-        }
-        // The owner whose definition the registration chose, read where the execute check read it (ADR-0197).
-        let chosen = st.exec.verb_policy(&tgt).map(|p| p.owner);
+        // The owner whose definition the registration chose, read once by the execute check (ADR-0197).
+        let chosen = Some(execute_refusal(&st, &tgt, &reg, noun)?);
         let Some(t) = topic_to_check else { return Ok(chosen) };
         // Stage 1, against the REQUESTER: the answer SSE subscribe and `GET`
         // already give, identical for absent and unreadable (no new oracle). A store

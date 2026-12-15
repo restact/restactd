@@ -498,48 +498,43 @@ impl WasmtimeExecutor {
         }
     }
 
-    /// The declared edges to record as action calls (ADR-0043). A function's edges are all function calls.
-    /// An action's edge is a function call only when its route resolves to a function now; one that
-    /// resolves to an action or to nothing, and a `*:` pattern, is an action call. `Keep` carries the
-    /// stored set forward.
-    fn action_edges(&self, kind: VerbKind, allowed_calls: &HashSet<String>, edges: EdgeKinds) -> HashSet<String> {
-        if kind != VerbKind::Action {
-            return HashSet::new();
-        }
+    /// What a record write stores for its declared edges, from one resolve of each. The edges recorded as action calls
+    /// (ADR-0043): a function's are all function calls, and an action's is a function call only when its route resolves
+    /// to a function now (an action, nothing or a `*:` pattern is an action call). The owner each exact edge reaches,
+    /// which lent authority later reaches (ADR-0197): a pattern or an unresolved edge pins none. `Keep` carries both
+    /// stored values forward.
+    fn edge_records(&self, kind: VerbKind, allowed_calls: &HashSet<String>, edges: EdgeKinds) -> (HashSet<String>, std::collections::BTreeMap<String, String>) {
         match edges {
-            EdgeKinds::Keep(kept, _) => kept.into_iter().filter(|c| allowed_calls.contains(c)).collect(),
-            EdgeKinds::Record => allowed_calls
-                .iter()
-                .filter(|edge| {
+            EdgeKinds::Keep(kept, owners) => (
+                if kind == VerbKind::Action { kept.into_iter().filter(|c| allowed_calls.contains(c)).collect() } else { HashSet::new() },
+                owners.into_iter().filter(|(c, _)| allowed_calls.contains(c)).collect(),
+            ),
+            EdgeKinds::Record => {
+                let mut actions = HashSet::new();
+                let mut owners = std::collections::BTreeMap::new();
+                for edge in allowed_calls {
                     if edge.contains('*') {
-                        return true;
+                        if kind == VerbKind::Action {
+                            actions.insert(edge.clone());
+                        }
+                        continue;
                     }
                     let (op, v) = split_route(edge);
-                    !matches!(
-                        crate::wasm_exec::resolve_route_def(&self.ctx.registry, op, v),
-                        Ok((dv, _, _)) if dv.kind == VerbKind::Function
-                    )
-                })
-                .cloned()
-                .collect(),
-        }
-    }
-
-    /// The owner each exact declared edge reaches now, recorded so lent authority later reaches only owners the
-    /// writer saw (ADR-0197). A `*:` pattern and an edge that resolves to nothing record none. `Keep` carries the
-    /// stored map forward, as it does the kinds.
-    fn call_owner_pins(&self, allowed_calls: &HashSet<String>, edges: &EdgeKinds) -> std::collections::BTreeMap<String, String> {
-        match edges {
-            EdgeKinds::Keep(_, kept) => kept.iter().filter(|(c, _)| allowed_calls.contains(*c)).map(|(c, o)| (c.clone(), o.clone())).collect(),
-            EdgeKinds::Record => allowed_calls
-                .iter()
-                .filter(|edge| !edge.contains('*'))
-                .filter_map(|edge| {
-                    let (op, v) = split_route(edge);
-                    let (dv, _, _) = crate::wasm_exec::resolve_route_def(&self.ctx.registry, op, v).ok()?;
-                    Some((edge.clone(), dv.policy.owner.clone()))
-                })
-                .collect(),
+                    match crate::wasm_exec::resolve_route_def(&self.ctx.registry, op, v) {
+                        Ok((dv, _, _)) => {
+                            owners.insert(edge.clone(), dv.policy.owner.clone());
+                            if kind == VerbKind::Action && dv.kind != VerbKind::Function {
+                                actions.insert(edge.clone());
+                            }
+                        }
+                        Err(_) if kind == VerbKind::Action => {
+                            actions.insert(edge.clone());
+                        }
+                        Err(_) => {}
+                    }
+                }
+                (actions, owners)
+            }
         }
     }
 
@@ -763,8 +758,7 @@ impl WasmtimeExecutor {
         // Persist: content-addressed blob + deployment record.
         let mut calls: Vec<String> = allowed_calls.iter().cloned().collect();
         calls.sort();
-        let call_owners = self.call_owner_pins(&allowed_calls, &edges);
-        let action_calls = self.action_edges(kind, &allowed_calls, edges);
+        let (action_calls, call_owners) = self.edge_records(kind, &allowed_calls, edges);
         let mut recorded_actions: Vec<String> = action_calls.iter().cloned().collect();
         recorded_actions.sort();
         let mut rec = DeploymentRecord {
@@ -1141,8 +1135,7 @@ impl WasmtimeExecutor {
 
         let mut calls: Vec<String> = allowed_calls.iter().cloned().collect();
         calls.sort();
-        let call_owners = self.call_owner_pins(&allowed_calls, &edges);
-        let action_calls = self.action_edges(kind, &allowed_calls, edges);
+        let (action_calls, call_owners) = self.edge_records(kind, &allowed_calls, edges);
         let mut recorded_actions: Vec<String> = action_calls.iter().cloned().collect();
         recorded_actions.sort();
         let mut rec = DeploymentRecord {

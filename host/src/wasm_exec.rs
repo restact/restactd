@@ -5694,8 +5694,6 @@ enum TreeOrigin {
 /// Fixed sentences, with no route and no principal: on a composition hop the route is the guest's own string.
 const LENT_NOT_OWNER_DETAIL: &str = "a verb in this request would run with lent authority, but its code was not written by its owner; its owner saving the code again ends this";
 const LENT_DELEGATED_DETAIL: &str = "a verb in this request would run with lent authority, but its code was written under a delegation; its owner saving the code again with their own credential ends this";
-
-/// Fixed sentence, with no route and no principal: on a composition hop the route is the guest's own string.
 const LENT_REACH_DETAIL: &str = "a verb in this request would run with lent authority, but the verb it reaches belongs to another principal that neither lends this authority nor was chosen by the calling verb's owner";
 
 /// The declared edge a composed call travels, with the route of the verb that declared it.
@@ -5930,11 +5928,8 @@ fn invoke_core_resolved(
         return Err(InvokeError::Forbidden(crate::http_verb::webhook::verify::OWN_ROUTE_ONLY.to_string()));
     }
 
-    // Lent authority reaches only owners its lender chose (ADR-0197): a verb that does not switch itself and is not
-    // native runs only when its owner is the lender or the one the calling verb's owner pinned for this edge, so a
-    // shadow or a pattern-resolved verb of a stranger never runs on authority lent for something else. After the execute
-    // check so a caller who may not run it learns nothing, and before the writer check below, which a re-save of the
-    // stranger's code would otherwise satisfy.
+    // Lent authority reaches only owners its lender chose (ADR-0197). After the execute check, so a caller who may not
+    // run it learns nothing, and before the writer check, which a re-save of the stranger's code would satisfy.
     let switches = dv.runs_as_owner || caller.hook_root;
     if caller.lent && !switches && dv.native.is_none() {
         let owner = dv.policy.owner.as_str();
