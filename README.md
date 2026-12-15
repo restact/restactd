@@ -10,7 +10,7 @@ protocol that lets HTTP clients upload small WebAssembly programs, called verbs,
 a URL, so an API's clients can add behavior next to the server's data without a server release. It
 is written in Rust and runs each call in Wasmtime under fuel, memory and time limits.
 
-[Quick start](#quick-start) · [Documentation](docs/README.md) · [Specification](https://github.com/restact/restact) · [Agent plugins](plugins/README.md)
+[Quick start](#quick-start) · [Documentation](https://restact.org/docs/) · [Specification](https://github.com/restact/restact) · [Agent plugins](plugins/README.md)
 
 ```http
 GET  /v1/greeter:hello?input=Ada    # a function: called with GET, cannot change state
@@ -329,6 +329,8 @@ server advertises. `make conformance` runs it against restactd on both executor 
 [`conformance/README.md`](conformance/README.md) covers pointing it at another server.
 
 ## Documentation
+
+The documentation is published at [restact.org/docs](https://restact.org/docs/). The same pages are in [`docs/`](docs/README.md):
 
 | Section | Covers |
 |---|---|
