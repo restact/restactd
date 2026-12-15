@@ -192,11 +192,12 @@ The updater itself is covered by a network-free fixture test
 
 ## Nightly prereleases
 
-The release workflow builds a nightly prerelease of the conformance runner and its fixtures only in a private repository,
-weekly (Monday, 06:23 UTC) or on demand (channel `nightly`), always from `main`. This repository is public, so it builds
-none. The nightlies built before it went public, up to `nightly-20261207`, stay published; restact-js's CI pins one of
-them for its conformance runner until the first release.
-A nightly is not a release: it has no attestations and no images.
+The release workflow builds a nightly prerelease of the conformance runner and its fixtures, weekly (Monday, 06:23 UTC) or
+on demand (channel `nightly`), always from `main`. It does so while the repository is private or the repository variable
+`NIGHTLY_PRERELEASE` is `true` in any letter case (`True` and `TRUE` count, as in the workflow's expressions); with the variable unset or any other value, a public repository builds none, and a
+`nightly` dispatch fails in `preflight`. Setting the variable to anything else stops the nightlies; the published ones stay.
+restact-js's CI pins one of them for its conformance runner until the first release.
+A nightly is not a release: it has no attestations, no images, no docs site and no non-x86_64 builds, whatever the visibility.
 
 Each nightly gets a tag, `nightly-YYYYMMDD`, and a second build on the same day gets `nightly-YYYYMMDD.2`, then `.3`.
 The version in the file names is the workspace version plus the same suffix, for example

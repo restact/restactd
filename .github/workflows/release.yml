@@ -4,22 +4,26 @@
 #   workflow_dispatch   channel dry-run (the default): a dry run with a `version` input, everything up to `verify`,
 #                       never `publish`. Channel nightly: a nightly prerelease, see below.
 #   schedule            Monday 06:23 UTC: a nightly prerelease of main, skipped when main has not moved since the
-#                       newest published nightly. It does anything only while the repository is private.
+#                       newest published nightly. It does anything only while the repository is private or the
+#                       NIGHTLY_PRERELEASE repository variable is 'true'.
 #
-# A nightly is a private prerelease of the conformance runner and fixtures (the x86_64 Linux assets): no
-# attestation, no images, no CHANGELOG checks. Its tag is nightly-YYYYMMDD[.N] and its version is
-# <workspace version>-nightly.YYYYMMDD[.N]. Only a run on refs/heads/main publishes it; any other ref builds and stops.
+# A nightly is a prerelease of the conformance runner and fixtures (the x86_64 Linux assets): no attestation, no
+# images, no docs site, no CHANGELOG checks. Nightlies publish while the repository is private or the
+# NIGHTLY_PRERELEASE repository variable is 'true' (any case); any other value, or none, leaves them off in a public
+# repository. The nightly shape follows the preflight channel, not the visibility, so a public nightly is x86_64
+# only too. Its tag is nightly-YYYYMMDD[.N] and its version is <workspace version>-nightly.YYYYMMDD[.N]. Only a run
+# on refs/heads/main publishes it; any other ref builds and stops.
 #
 # Thin workflow, fat scripts: every step calls scripts/release/*.sh (or scripts/ci/*.sh), so a local
 # run (make release-local) executes the same code.
 #
 # Where jobs run: every job is on a GitHub-hosted runner with a pinned label (ubuntu-26.04; build-hosted's
 # matrix adds ubuntu-24.04-arm and macos-15).
-#   build-hosted (aarch64 linux, macOS arm64)  skipped while the repository is private
+#   build-hosted (aarch64 linux, macOS arm64)  skipped while the repository is private and for a nightly
 #   docs                                       Docker for Structurizr and the Playwright image, and public
-#                                              registries; skipped while the repository is private
-#   publish-nightly                            only while the repository is private, contents: write and
-#                                              nothing else, no environment
+#                                              registries; skipped while the repository is private and for a nightly
+#   publish-nightly                            only while the repository is private or NIGHTLY_PRERELEASE is
+#                                              'true', contents: write and nothing else, no environment
 #   publish                                    runs only for a v* tag push in restact/restactd, never while it is private
 # publish holds every privileged permission and runs on a hosted runner, so the provenance names one
 # (`gh attestation verify --deny-self-hosted-runners` accepts it).
@@ -45,7 +49,7 @@ on:
   workflow_dispatch:
     inputs:
       channel:
-        description: dry-run rehearses a release without publishing; nightly builds and publishes a prerelease of main (private repository only)
+        description: dry-run rehearses a release without publishing; nightly builds and publishes a prerelease of main (while the repository is private or the NIGHTLY_PRERELEASE repository variable is 'true')
         type: choice
         options:
           - dry-run
@@ -70,8 +74,8 @@ env:
 jobs:
   preflight:
     name: version guard
-    # A public repository's schedule does nothing: this job and every job behind it skip.
-    if: ${{ github.event_name != 'schedule' || github.event.repository.private == true }}
+    # A schedule does nothing in a public repository unless NIGHTLY_PRERELEASE is 'true': this job and every job behind it skip.
+    if: ${{ github.event_name != 'schedule' || github.event.repository.private == true || vars.NIGHTLY_PRERELEASE == 'true' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     outputs:
@@ -92,6 +96,7 @@ jobs:
           DISPATCH_VERSION: ${{ inputs.version }}
           CHANNEL: ${{ inputs.channel }}
           PRIVATE: ${{ github.event.repository.private }}
+          NIGHTLY_PRERELEASE: ${{ vars.NIGHTLY_PRERELEASE }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
@@ -100,8 +105,8 @@ jobs:
             scripts/release/preflight.sh --tag "$TAG" >> "$GITHUB_OUTPUT"
             echo "channel=release" >> "$GITHUB_OUTPUT"
           elif [ "$EVENT" = schedule ] || [ "$CHANNEL" = nightly ]; then
-            if [ "$PRIVATE" != true ]; then
-              echo "::error::nightly prereleases are built only in the private repository" >&2
+            if [ "$PRIVATE" != true ] && [ "${NIGHTLY_PRERELEASE,,}" != true ]; then
+              echo "::error::nightly prereleases are built only in the private repository or when the NIGHTLY_PRERELEASE repository variable is true" >&2
               exit 1
             fi
             flags=()
@@ -177,12 +182,12 @@ jobs:
           if-no-files-found: error
           retention-days: ${{ github.event.repository.private == true && 1 || 7 }}
 
-  # The aarch64 Linux and macOS legs run only once the repository is public (hosted minutes are free there). In the
-  # private repository they are skipped and the dry run covers the x86_64 legs only.
+  # The aarch64 Linux and macOS legs run only once the repository is public (hosted minutes are free there) and never
+  # for a nightly. In the private repository they are skipped and the dry run covers the x86_64 legs only.
   build-hosted:
     name: build (${{ matrix.target }})
     needs: [preflight, runners]
-    if: ${{ github.event.repository.private != true }}
+    if: ${{ github.event.repository.private != true && needs.preflight.outputs.channel != 'nightly' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
@@ -222,11 +227,11 @@ jobs:
 
   # The built docs site as a release asset, for restact.org/docs (restact#901). Hosted for the reasons
   # docs-site.yml's build job is: Docker (Structurizr, the Playwright image) and public registries. The
-  # private dry run skips it and checksums.sh --x86-only does not expect its files. No cache.
+  # private dry run and a nightly skip it, and checksums.sh --x86-only does not expect its files. No cache.
   docs:
     name: docs site
     needs: preflight
-    if: ${{ github.event.repository.private != true }}
+    if: ${{ github.event.repository.private != true && needs.preflight.outputs.channel != 'nightly' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     # The Makefile runs the Astro build in its pinned Playwright image, so no step fetches from the distro mirrors.
@@ -331,7 +336,7 @@ jobs:
           merge-multiple: true
       - run: make check-version
       - name: the docs tarball matches its .sha256
-        if: ${{ github.event.repository.private != true }}
+        if: ${{ github.event.repository.private != true && needs.preflight.outputs.channel != 'nightly' }}
         env:
           VERSION: ${{ needs.preflight.outputs.version }}
         run: |
@@ -341,12 +346,13 @@ jobs:
         env:
           VERSION: ${{ needs.preflight.outputs.version }}
           PRIVATE: ${{ github.event.repository.private == true }}
+          CHANNEL: ${{ needs.preflight.outputs.channel }}
         run: |
           set -eu
           SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"; export SOURCE_DATE_EPOCH
           scripts/release/package.sh --product restactd-runners --version "v$VERSION" --out assets --runners runners --docs . --notices release/notices
           flag=()
-          if [ "$PRIVATE" = true ]; then flag=(--x86-only); fi
+          if [ "$PRIVATE" = true ] || [ "$CHANNEL" = nightly ]; then flag=(--x86-only); fi
           scripts/release/checksums.sh "${flag[@]}" assets "$VERSION"
           cat assets/checksums.txt
       # A dry check that the notes render for these inputs; publish writes the real ones.
@@ -369,9 +375,9 @@ jobs:
           flag=()
           if [ "$CHANNEL" = nightly ]; then flag=(--warn); fi
           scripts/release/check-calibrated-pair.sh --sums runners/wasm-runner/SHA256SUMS --results examples/wasm-runner/calibration/results.json "${flag[@]}"
-      # The plugin bootstrap pins these checksums. All three targets exist only in a public run.
+      # The plugin bootstrap pins these checksums. All three targets exist only in a public run that is not a nightly.
       - name: the pins updater parses checksums.txt, and its hashes are the tarballs'
-        if: ${{ github.event.repository.private != true }}
+        if: ${{ github.event.repository.private != true && needs.preflight.outputs.channel != 'nightly' }}
         env:
           VERSION: ${{ needs.preflight.outputs.version }}
         run: |
@@ -396,7 +402,7 @@ jobs:
   publish-nightly:
     name: publish nightly prerelease
     needs: [preflight, verify]
-    if: ${{ !cancelled() && github.event.repository.private == true && github.ref == 'refs/heads/main' && needs.preflight.result == 'success' && needs.verify.result == 'success' && needs.preflight.outputs.channel == 'nightly' && needs.preflight.outputs.skip != 'true' }}
+    if: ${{ !cancelled() && (github.event.repository.private == true || vars.NIGHTLY_PRERELEASE == 'true') && github.ref == 'refs/heads/main' && needs.preflight.result == 'success' && needs.verify.result == 'success' && needs.preflight.outputs.channel == 'nightly' && needs.preflight.outputs.skip != 'true' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:

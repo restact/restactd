@@ -24,7 +24,7 @@ permissions:
 
 jobs:
   preflight:
-    if: ${{ github.event_name != 'schedule' || github.event.repository.private == true }}
+    if: ${{ github.event_name != 'schedule' || github.event.repository.private == true || vars.NIGHTLY_PRERELEASE == 'true' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     outputs:
@@ -45,6 +45,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           CHANNEL: ${{ inputs.channel }}
           PRIVATE: ${{ github.event.repository.private }}
+          NIGHTLY_PRERELEASE: ${{ vars.NIGHTLY_PRERELEASE }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
@@ -53,8 +54,8 @@ jobs:
             scripts/release/preflight.sh --tag "$TAG" >> "$GITHUB_OUTPUT"
             echo "channel=release" >> "$GITHUB_OUTPUT"
           elif [ "$EVENT" = schedule ] || [ "$CHANNEL" = nightly ]; then
-            if [ "$PRIVATE" != true ]; then
-              echo "::error::nightly prereleases are built only in the private repository" >&2
+            if [ "$PRIVATE" != true ] && [ "$NIGHTLY_PRERELEASE" != true ]; then
+              echo "::error::nightly prereleases are built only in the private repository or when the NIGHTLY_PRERELEASE repository variable is true" >&2
               exit 1
             fi
             flags=()
@@ -118,7 +119,7 @@ jobs:
 
   build-hosted:
     needs: [preflight, runners]
-    if: ${{ github.event.repository.private != true }}
+    if: ${{ github.event.repository.private != true && needs.preflight.outputs.channel != 'nightly' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
@@ -172,7 +173,7 @@ jobs:
 
   publish-nightly:
     needs: [preflight, verify]
-    if: ${{ !cancelled() && github.event.repository.private == true && github.ref == 'refs/heads/main' && needs.preflight.result == 'success' && needs.verify.result == 'success' && needs.preflight.outputs.channel == 'nightly' && needs.preflight.outputs.skip != 'true' }}
+    if: ${{ !cancelled() && (github.event.repository.private == true || vars.NIGHTLY_PRERELEASE == 'true') && github.ref == 'refs/heads/main' && needs.preflight.result == 'success' && needs.verify.result == 'success' && needs.preflight.outputs.channel == 'nightly' && needs.preflight.outputs.skip != 'true' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:

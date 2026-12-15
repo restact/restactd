@@ -752,7 +752,9 @@ jobs:
         run: make plugins-lint
       # The range comes from the checkout's merge parents, never the event's base sha, which goes
       # stale; ci-sources-range.sh exits 2 when it cannot decide, so the gate never runs on a guess.
+      # A scheduled run reviews no change, so it has no range to check.
       - name: distilled-sources review gate
+        if: ${{ github.event_name != 'schedule' }}
         env:
           EVENT: ${{ github.event_name }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
