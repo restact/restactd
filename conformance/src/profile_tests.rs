@@ -728,7 +728,7 @@ fn document_and_section_mappings() {
         assert!(Profile::Core.includes(id), "--profile core must run {id}");
     }
 
-    // Delegation rows (34 AUTHZ/DELEG-* + 4 recovery/subtoken rows), all excluded from core.
+    // Delegation rows (34 AUTHZ/DELEG-* ids, three of them Mcp, + 3 recovery/subtoken rows), all excluded from core.
     let deleg: Vec<&str> = LEGACY_IDS.iter().copied().filter(|id| id.starts_with("AUTHZ/DELEG-")).collect();
     assert_eq!(deleg.len(), 34, "the base has 34 AUTHZ/DELEG-* checks");
     for id in deleg {
