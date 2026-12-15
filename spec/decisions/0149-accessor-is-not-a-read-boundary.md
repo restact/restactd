@@ -53,8 +53,9 @@ public. Finding F5 of the #975 review.
   reaches the header. A client that does not know the member ignores it; the CLI keeps only members it
   knows and prints the body entry.
   The body entry is allowed here despite the first alternative below: the deploy answer is the author's own
-  response, and `restact deploy` and the `restact mcp` deploy tool show only the body, so a header alone
-  would reach neither (the issue asked for both). `PUT …/policy` stays header-only.
+  response. `restact deploy` and the `restact mcp` deploy tool print the header members they know and drop
+  the rest, and they know only `accessor-read-boundary`, so a header-only `accessor-name` would reach neither;
+  the body entry reaches both (the issue asked for both). `PUT …/policy` stays header-only.
 
 ## Alternatives considered
 
@@ -77,8 +78,9 @@ public. Finding F5 of the #975 review.
 
 ## Channel reach
 
-The HTTP API gains the header on two responses; the `restact` CLI prints it
-and the `restact mcp` bridge returns it in `deploy_verb` and `set_verb_policy` results; the
+The HTTP API gains the header on two responses; the `restact` CLI prints the `accessor-read-boundary` member
+and the `restact mcp` bridge returns it in `deploy_verb` and `set_verb_policy` results. Neither knows
+`accessor-name`, so a deploy's name notice reaches them through the body `warnings` entry that both print; the
 `plugins/` cheat-sheets state the boundary. The host `/mcp` facet cannot deploy and is unchanged.
 
 ## Residual risk

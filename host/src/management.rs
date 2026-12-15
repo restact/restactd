@@ -966,10 +966,14 @@ fn large_source_warning(media: Option<&str>, len: usize, fuel: Option<u64>, defa
         Some("text/x-python") => ("Python", LARGE_PY_SOURCE_BYTES),
         _ => return None,
     };
-    // The parse cost is linear in the size, so a lower ceiling lowers the line in proportion.
-    let scaled = u128::from(base as u64) * u128::from(default_fuel) / u128::from(crate::wasm_exec::DEFAULT_VERB_FUEL);
-    let limit = usize::try_from(scaled.min(u128::from(base as u64))).unwrap_or(base);
-    if fuel.is_some() || len <= limit {
+    if fuel.is_some() {
+        return None;
+    }
+    // The parse cost is linear in the size, so a lower ceiling lowers the line in proportion. Without `fuel=`
+    // `default_fuel` is at most the default, so the line is at most `base` and fits a usize.
+    let limit =
+        (u128::from(base as u64) * u128::from(default_fuel) / u128::from(crate::wasm_exec::DEFAULT_VERB_FUEL)) as usize;
+    if len <= limit {
         return None;
     }
     Some(format!(

@@ -225,7 +225,7 @@ d = sys.argv[1]
 def pad(head, n, mark):
     return head + mark + "x" * (n - len(head) - len(mark))
 for name, head, mark, limit in (("js", "function invoke(i){return 'w';}\n", "//", 163840), ("py", "def invoke(i): return 'w'\n", "#", 65536)):
-    for tag, n in (("at", limit), ("over", limit + 1), ("small", 200)):
+    for tag, n in (("at", limit), ("over", limit + 1), ("small", 200), ("half-at", limit // 2), ("half-over", limit // 2 + 1)):
         open("%s/warn-%s-%s" % (d, name, tag), "w").write(pad(head, n, mark))
 PY
 
@@ -270,6 +270,27 @@ warn_suite() {
   done
 }
 
+# warn_scaled_suite <label>: on a host whose RESTACT_MAX_VERB_FUEL (100000000) halves the default run fuel, the
+# size line halves too: a source over half the default threshold warns, naming the effective fuel and the line.
+warn_scaled_suite() {
+  local m="$1" t lang ct limit half
+  M0="$B/v1/modules"
+  for t in js py; do
+    if [ "$t" = js ]; then lang=text/javascript; ct="$JS"; limit=163840; else lang=text/x-python; ct="$PY"; limit=65536; fi
+    half=$((limit / 2))
+    say "[$m] $t: with the fuel ceiling halved, a source over $half bytes warns and names the effective fuel"
+    req -X POST -H "$ct" --data-binary @"$SCRATCH/warn-$t-half-over" "$M0?verb=wn:${t}hover&kind=function&lang=$lang&wall_ms=30000"
+    one_fuel_warning "[$m] $t over half the threshold under a halved ceiling" "$((half + 1))"
+    for want in 100000000 "over $half bytes"; do
+      case "$R_BODY" in *"$want"*) ok "[$m] $t the warning names '$want'";; *) bad "[$m] $t the warning must name '$want': ${R_BODY:0:300}";; esac
+    done
+    req -X POST -H "$ct" --data-binary @"$SCRATCH/warn-$t-half-at" "$M0?verb=wn:${t}hat&kind=function&lang=$lang&wall_ms=30000"
+    no_fuel_warning "[$m] $t exactly at half the threshold ($half bytes)"
+    req -X POST -H "$ct" --data-binary @"$SCRATCH/warn-$t-half-over" "$M0?verb=wn:${t}hfuel&kind=function&lang=$lang&wall_ms=30000&fuel=3000000000"
+    no_fuel_warning "[$m] $t over half the threshold with fuel= is quiet"
+  done
+}
+
 say "Build host"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 
@@ -287,6 +308,11 @@ say "Large-source deploy warning, in-process"
 start_host && warn_suite "in-process"
 say "Large-source deploy warning, process isolation"
 start_host RESTACT_ISOLATION=process && warn_suite "process"
+
+say "Large-source deploy warning under a halved fuel ceiling, in-process"
+start_host RESTACT_MAX_VERB_FUEL=100000000 && warn_scaled_suite "in-process"
+say "Large-source deploy warning under a halved fuel ceiling, process isolation"
+start_host RESTACT_ISOLATION=process RESTACT_MAX_VERB_FUEL=100000000 && warn_scaled_suite "process"
 
 say "Backend: in-process (RESTACT_SOURCE_VALIDATE_WALL_MS=100)"
 start_host RESTACT_SOURCE_VALIDATE_WALL_MS=100 && tiny_window_suite "in-process"
