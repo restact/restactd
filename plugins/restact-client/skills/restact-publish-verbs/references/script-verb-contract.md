@@ -74,7 +74,8 @@ declared in `request_headers`. An HTTP verb composes functions only and cannot c
   A property written as a string (`"3"`) reads back as a string, so check the
   type when a client may have written it (the editor stubs type a value as
   `RestactValue` in `restact.d.ts` and `PropertyValue` in `restact.pyi`, so `tsc --checkJs` and
-  Pyright ask for that narrowing before arithmetic). `setAtIf`/`set_at_if` `expected`
+  Pyright ask for that narrowing before arithmetic; a `restact` release archive carries the stubs
+  under `share/restact/types/`). `setAtIf`/`set_at_if` `expected`
   matches the stored form (text vs JSON never match across kinds); `null`/`None`
   expected means absent. A Python tuple, set, bytes, date, class instance or
   non-str-key dict passed to `obj.set`/`set_at`/`set_at_if` is refused with
