@@ -57,7 +57,7 @@ The JavaScript and Python tiers are small interpreters inside the sandbox, not N
 - JavaScript has no `fetch`, `XMLHttpRequest`, `setTimeout`, `setInterval`, `TextEncoder`, `TextDecoder`, `URL`, `URLSearchParams`, `structuredClone`, `AbortController`, `crypto`, `Headers`, `Request`, `Response` or `Blob`, and no `require` or ES `import`. `Date` and `Math.random` work, and so do `atob`, `btoa`, `console` and `queueMicrotask`.
 - Python reads the host's clock and entropy as JavaScript does: `time.time()`, `datetime.datetime.now()` and an unseeded `random` work. `time.sleep()`, `os.urandom()`, `open()` and environment reads end the call with `unsupported operation (os/filesystem)`.
 
-Pass the time in as input, or call from a [schedule](../guides/schedules.md) that does. A verb reaches the outside world only through the host-mediated paths in [Outbound calls and secrets](../guides/egress.md). The lists and the rest of the limits are in [what the runner provides](../guides/javascript.md#what-the-runner-provides-and-what-it-does-not) and [what the Python subset supports](../guides/python.md#what-the-python-subset-supports).
+A function that reads the clock or random answers differently on each call, so pass the time in as input when the answer should depend only on it, or call from a [schedule](../guides/schedules.md) that does. A verb reaches the outside world only through the host-mediated paths in [Outbound calls and secrets](../guides/egress.md). The lists and the rest of the limits are in [what the runner provides](../guides/javascript.md#what-the-runner-provides-and-what-it-does-not) and [what the Python subset supports](../guides/python.md#what-the-python-subset-supports).
 
 ## HTML from a verb
 

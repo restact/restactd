@@ -98,7 +98,7 @@ accepted, with the mitigations in that sub-decision.
    frozen `rest-act:plugin@0.1.0` package is untouched — *how the host assembles the guest's bytes* is
    a host-layer concern ([ADR-0021](0021-query-string-function-input.md)). The runner targets the
    superset world (`plugin-object-compose-event-llm`) like the JS runner. Its only host-interface footprint beyond
-   that world is `wasi:cli/*`, `wasi:io/*`, and `wasi:random/*` (entropy for the VM's hashing) — which
+   that world is `wasi:cli/*`, `wasi:io/*`, and `wasi:random/*` (entropy for the VM's hashing and an unseeded `random`) — which
    the host **already** satisfies via `wasmtime_wasi::p2::add_to_linker_sync` with an authority-free
    empty `WasiCtx` and **already** allow-lists (`wasm_exec.rs`'s `ALLOWED_IMPORT_PREFIXES` includes
    `wasi:random/`). So the Python runner instantiates through the exact path the JS runner does, with
@@ -215,6 +215,14 @@ parse-only validation is the contract, consistent with ADR-0024.
   - The py-runner `cargo deny` step is scoped to `wasm32-wasip2` and `x86_64-unknown-linux-gnu`, and
     the `atomic-polyfill` advisory ignore is removed, since it is gated out of both.
   Operators who pin `RESTACT_PY_RUNNER_SHA` must re-pin; the build script prints the new hash.
+- 2026-12-15 (restactd#2199, approved by Chris Byrd): a Python verb reads the wall clock and entropy a
+  JavaScript verb does. The runner's `OsPolicy` sets `DateTimeSource::System` and `RandomStart::System`, so
+  `time.time()`, `datetime.datetime.now()` and the other clock reads go to `wasi:clocks/wall-clock` (served
+  coarse, to 1 ms; `time.monotonic` follows it), and `random` without an explicit seed (the first draw,
+  `random.seed()` and each unseeded `random.Random()`) takes its state from `wasi:random` `get-random-u64`, the
+  imports QuickJS reads for `Date.now` and `Math.random`. The zone is UTC and `time.process_time()` is zero, both
+  set explicitly. A sleep suspends as an `OsCall` and is refused, because the host's epoch deadline owns wall
+  time, and so is `os.urandom`.
 
 [ADR-0003]: 0003-untrusted-upload-trust-model.md
 [ADR-0009]: 0009-layered-capability-interfaces.md
@@ -224,12 +232,3 @@ parse-only validation is the contract, consistent with ADR-0024.
 [ADR-0021]: 0021-query-string-function-input.md
 [ADR-0023]: 0023-object-data-capability.md
 [ADR-0024]: 0024-js-scripting-embed-interpret.md
-
-## Amendment (2026-12-15, restactd#2199): the clock and entropy
-
-A Python verb reads the same wall clock and entropy a JavaScript verb does. The runner's `OsPolicy` sets
-`DateTimeSource::System` and `RandomStart::System`, so `time.time()`, `datetime.datetime.now()` and an
-unseeded `random` read `wasi:clocks/wall-clock` (served coarse, to 1 ms) and `wasi:random` (`get-random-u64`,
-on the first unseeded draw), the imports QuickJS reads for `Date.now` and `Math.random`. The zone is UTC and
-`time.process_time()` stays zero. A sleep still suspends as an `OsCall` and is refused, because the host's
-epoch deadline owns wall time, and so is `os.urandom`. Approved by Chris Byrd on 2026-12-15.

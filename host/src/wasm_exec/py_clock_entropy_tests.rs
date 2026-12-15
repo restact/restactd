@@ -36,13 +36,16 @@ fn text(r: std::result::Result<Vec<u8>, InvokeError>) -> String {
     String::from_utf8(r.expect("the call must succeed")).unwrap()
 }
 
-/// `time.time()` and `datetime.datetime.now()` read the host's wall clock.
+/// `time.time()` and `datetime.datetime.now()` read the host's coarse wall clock.
 #[test]
 fn a_python_verb_reads_the_wall_clock() {
-    let src = "import time, datetime\ndef invoke(i):\n    return str(time.time()) + ' ' + str(datetime.datetime.now().year)\n";
+    let src = "import time, datetime\ndef invoke(i):\n    floored = all(time.time_ns() % 1000000 == 0 for _ in range(5))\n    return str(time.time()) + ' ' + str(datetime.datetime.now().year) + ' ' + str(floored)\n";
     let Some(r) = run_runner(clocks::verb_wasi_ctx(&limits()), src) else { return };
     let out = text(r);
-    let (secs, year) = out.split_once(' ').expect("two fields");
+    let mut fields = out.split(' ');
+    let (secs, year, floored) = (fields.next().unwrap(), fields.next().unwrap(), fields.next().unwrap());
+    // The coarse WASI clock is the mitigation that lets a verb read the time at all (ADR-0018).
+    assert_eq!(floored, "True", "the clock must read the 1 ms WASI floor");
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
     let secs: f64 = secs.parse().unwrap();
     assert!((secs - now).abs() < 120.0, "time.time() {secs} is not the host clock's {now}");

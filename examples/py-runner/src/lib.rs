@@ -68,8 +68,8 @@ use monty::{MontyRun, RunProgress};
 use monty_types::{
     unstable::{self, MontyNode},
     CallArgs, CompileOptions, DateTimeSource, ExcType, ExtFunctionResult, MontyException, MontyObject, MontyUuid,
-    NameLookupResult, ObjectRef, OsFunctionCall, OsPolicy, PrintWriter, RandomStart, ResourceLimits, ResourceTracker,
-    SleepMode, BASELINE_MEMORY, LIVE_MEMORY,
+    NameLookupResult, ObjectRef, OsFunctionCall, OsPolicy, PrintWriter, ProcessTime, RandomStart, ResourceLimits,
+    ResourceTracker, SandboxTimeZone, SleepMode, BASELINE_MEMORY, LIVE_MEMORY,
 };
 use serde::ser::{Error as _, SerializeMap, SerializeSeq};
 use serde::{Serialize, Serializer};
@@ -114,14 +114,15 @@ fn limits() -> ResourceTracker {
 
 /// The clock and an unseeded `random` read the guest's WASI wall clock and entropy, the
 /// sources QuickJS reads for `Date.now` and `Math.random` (restactd#2199); the zone is UTC
-/// and the process clock stays zero. A sleep still suspends as an `OsCall`, which `run`
-/// refuses: the host's epoch deadline owns wall time (restact#198).
+/// and the process clock is zero. A sleep suspends as an `OsCall`, which `run` refuses:
+/// the host's epoch deadline owns wall time (restact#198).
 fn os_policy() -> OsPolicy {
     OsPolicy {
         datetime: DateTimeSource::System,
         sleep: SleepMode::CallHost,
         random_start: RandomStart::System,
-        ..OsPolicy::default()
+        timezone: SandboxTimeZone::utc(),
+        process_time: ProcessTime::Zero,
     }
 }
 
@@ -1304,9 +1305,10 @@ fn run_in(script: &[u8], input: &[u8], http: bool) -> Result<Vec<u8>, Invocation
                     .resume_with(PrintWriter::Stdout, |f| ExtFunctionResult::Error(f.on_no_handler()))
                     .map_err(|e| exc_to_err(&e))?;
             }
-            // Every other OS call (filesystem, env, clocks, entropy, sleep, and any
-            // variant a later monty adds) is refused as an uncatchable abort; no
-            // fs/net/clocks are bridged. Async work is likewise a script fault.
+            // Every other OS call (filesystem, env, sleep, `os.urandom`, and any variant
+            // a later monty adds) is refused as an uncatchable abort. The clock and the
+            // random seed never arrive here: monty reads them through WASI (`os_policy`).
+            // Async work is likewise a script fault.
             RunProgress::OsCall(_) => return Err(err("script-error", "unsupported operation (os/filesystem)")),
             RunProgress::ResolveFutures(_) => return Err(err("script-error", "unsupported operation (async)")),
         }
@@ -2346,7 +2348,7 @@ mod tests {
         }
     }
 
-    /// restact#198: ambient-authority builtins, exec clock/random, OS/fs calls (including monty 1.4
+    /// restact#198: ambient-authority builtins, sleep, OS/fs calls (including monty 1.4
     /// additions) are refused as uncatchable aborts; unknown module imports raise a catchable
     /// `ModuleNotFoundError`.
     #[test]
@@ -2733,10 +2735,10 @@ mod tests {
         }
     }
 
-    /// restactd#2199: a Python verb reads the same wall clock and entropy a JavaScript verb does (the guest's WASI
-    /// clock and random source); sleep and `os.urandom` stay refused.
+    /// restactd#2199: the clock and an unseeded `random` work, in UTC; sleep and `os.urandom` are refused. This runs
+    /// natively, so it reads the OS clock and entropy; `py_clock_entropy_tests` in the host runs it over WASI.
     #[test]
-    fn the_clock_and_unseeded_random_read_the_guest_sources() {
+    fn the_clock_and_unseeded_random_work_in_utc() {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
         let text = |body: &str| String::from_utf8(run_body(body).unwrap_or_else(|e| panic!("{body}: {e:?}"))).unwrap();
         let t: f64 = text("import time\nreturn str(time.time())").parse().unwrap();
@@ -2747,6 +2749,8 @@ mod tests {
         let year = text("import datetime\nreturn str(datetime.datetime.now().year)");
         let utc_year = text("import datetime\nreturn str(datetime.datetime.now(datetime.timezone.utc).year)");
         assert_eq!(year, utc_year, "naive now() is UTC");
+        let zone = "import time, datetime\nreturn str((time.timezone, time.tzname[0], datetime.datetime.now().astimezone().tzname(), time.process_time()))";
+        assert_eq!(text(zone), "(0, 'UTC', 'UTC', 0.0)");
         assert!(year.parse::<i32>().unwrap() >= 2026, "{year}");
         assert_eq!(text("import datetime\nreturn str(datetime.date.today().year)"), year);
         // Unseeded random, the module generator and a fresh instance, draws a fresh state per run.
@@ -2754,9 +2758,9 @@ mod tests {
         let (a, b) = (text(draw), text(draw));
         assert_ne!(a, b, "two runs must not share an unseeded state");
         assert_eq!(text("import random\nx = random.random()\nreturn str(0 <= x < 1)"), "True");
-        // An explicit seed still gives CPython's sequence.
+        // An explicit seed gives CPython's sequence.
         assert_eq!(text("import random\nrandom.seed(1)\nreturn str(random.random())"), "0.13436424411240122");
-        // Sleep and raw OS entropy are still refused.
+        // Sleep and raw OS entropy are refused.
         assert_refused_as_uncatchable_abort(&[
             "import time\ntime.sleep(0)\nreturn 'x'",
             "import os\nreturn str(os.urandom(8))",

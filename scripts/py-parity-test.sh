@@ -578,6 +578,16 @@ sandbox_matrix() {
     case "$i" in 1|2) case "$out" in *"unsupported operation"*) ok "[$p] sbx:r$i body carries the runner's refusal text";; *) bad "[$p] sbx:r$i wanted 'unsupported operation' in the body, got '$out'";; esac;; esac
     case "$i" in 3) case "$out" in *ModuleNotFoundError*) ok "[$p] an unknown import is a ModuleNotFoundError";; *) bad "[$p] import socket wanted ModuleNotFoundError, got '$out'";; esac;; esac
   done
+  # The clock and an unseeded random read the host's WASI clock and entropy (restactd#2199).
+  dep "[$p] deploy sbx:clock" 'sbx:clock' action 'import time, random, datetime
+def invoke(i):
+    good = abs(time.time() - int(i)) < 120 and datetime.datetime.now().astimezone().tzname() == "UTC"
+    return ("clock-ok " if good else "clock-bad ") + str(random.random())' '&exec=public'
+  local r1 r2
+  r1="$(curl -gs -X POST --data "$(date +%s)" "$B/v1/sbx:clock")"
+  r2="$(curl -gs -X POST --data "$(date +%s)" "$B/v1/sbx:clock")"
+  case "$r1" in "clock-ok "*) ok "[$p] time.time() is the host's clock and now() is UTC";; *) bad "[$p] sbx:clock wanted 'clock-ok', got '$r1'";; esac
+  [ "$r1" != "$r2" ] && ok "[$p] an unseeded random is fresh per call" || bad "[$p] two calls drew the same random: '$r1'"
   # A deploy with the default wall (no lifted WALL) so the budget ends the run quickly.
   code "[$p] deploy sbx:burn" 201 ${AUTH[@]+"${AUTH[@]}"} -X POST -H "$PY" --data-binary 'import hashlib
 def invoke(i):
