@@ -9,8 +9,9 @@
 // `declare function atob(data: string): string;`.
 // queueMicrotask exists too; its callbacks run inside the call.
 //
-// Property values and verb input are strings. Pass numbers and objects through String() or
-// JSON.stringify() and read them back with Number() or JSON.parse().
+// Property values are typed: a string, number, boolean, array or object (RestactValue). A string
+// reads back as the same string, so the string "5" is not the number 5; narrow what obj.get returns
+// before you use it. Verb input, compose and publish text, and a query predicate's value are strings.
 //
 // A call the host refuses throws an Error. The refusal's code (for example "forbidden" or
 // "precondition-failed") is in the error message: split the message on "\u0001" and the code is
@@ -45,8 +46,14 @@
 // FinalizationRegistry cleanup callback runs as an ordinary job, at a time the engine chooses. request and response are declared as globals below, so a
 // script that redeclares one at the top level shadows the runner's and TypeScript reports the clash.
 
-/** Write one line to the host log at info level. */
-declare function log(message: string): void;
+/**
+ * Write one line to the host log at info level. Takes any number of values of any type, joined with a space:
+ * a string as itself, an Error as its name, message and stack, a function as [Function: name], a symbol as
+ * Symbol(description), any other object as its JSON, anything else as String(value). A value that cannot be
+ * formatted (an object with a cycle, a toJSON that throws) throws, and nothing is written. A line is cut at 64 KiB,
+ * and the host drops a line over its own cap (4096 bytes by default) whole.
+ */
+declare function log(...data: unknown[]): void;
 
 /** Call another verb by path and name, such as "docs/a:summarize", and return its output text. */
 declare function compose(verb: string): string;
@@ -55,6 +62,9 @@ declare function compose(verb: string, input: string): string;
 /** Publish an event on a topic. The verb needs the event grant. `data` is sent as text. */
 declare function publish(topic: string, name: string): void;
 declare function publish(topic: string, name: string, data: string): void;
+
+/** A property value: a string, or a JSON value. null is allowed inside an array or object, never as the value itself. */
+type RestactValue = string | number | boolean | (RestactValue | null)[] | { [key: string]: RestactValue | null };
 
 /** The names of the properties, children and verbs of one object. */
 interface RestactShape {
@@ -93,9 +103,9 @@ interface RestactQueryRow {
   /** The object's path. */
   path: string;
   /** The properties the caller can read, by name. */
-  properties: { [name: string]: string };
+  properties: { [name: string]: RestactValue };
   /** The value of the orderBy property for this row. */
-  orderValue: string;
+  orderValue: RestactValue;
 }
 
 /** One page of query results. */
@@ -116,23 +126,23 @@ interface RestactObj {
   /** The concrete path of the object the verb is bound to, or null when it is not bound to one. */
   path(): string | null;
   /** Read a property of the bound object. Returns undefined if it is absent or not readable. */
-  get(name: string): string | undefined;
+  get(name: string): RestactValue | undefined;
   /** Read a property of another object. Returns undefined if it is absent or not readable. */
-  getAt(path: string, name: string): string | undefined;
+  getAt(path: string, name: string): RestactValue | undefined;
   /** Read the bound object's binary value, or undefined when it has none. Throws memory-limit when it is over the script read limit; read it from a compiled verb. */
   getBytes(): RestactBinaryValue | undefined;
   /** Read another object's binary value, or undefined when it has none or is not readable. Throws memory-limit when it is over the script read limit. */
   getBytesAt(path: string): RestactBinaryValue | undefined;
-  /** Write a property of the bound object. Throws if the caller may not write it. */
-  set(name: string, value: string): void;
+  /** Write a property of the bound object. A string is stored as text and anything else as JSON. Throws invalid-input for undefined or null, which are not values; use remove. Throws if the caller may not write it. */
+  set(name: string, value: RestactValue): void;
   /** Remove a property of the bound object. Removing an unset property succeeds. Throws if the caller may not remove it, and throws not-found when the bound object holds no data. */
   remove(name: string): void;
   /** Remove a property of another object. Throws not-found when no object is stored at `path`. Otherwise throws if the caller may not remove it; that error is not-found too when the caller may not read the object. */
   removeAt(path: string, name: string): void;
   /** Write a property of another object. Throws if the caller may not write it. */
-  setAt(path: string, name: string, value: string): void;
+  setAt(path: string, name: string, value: RestactValue): void;
   /** Write a property only if its current value is `expected`. Pass null for "not set yet". Throws precondition-failed otherwise. */
-  setAtIf(path: string, name: string, value: string, expected: string | null | undefined): void;
+  setAtIf(path: string, name: string, value: RestactValue, expected: RestactValue | null | undefined): void;
   /** Write the caller's real subject (not the value `subject()` returns) to a property of the bound object, without returning it. */
   setSubject(name: string): void;
   /** Write the caller's real subject (not the value `subject()` returns) to a property of another object, without returning it. */
@@ -221,10 +231,18 @@ interface RestactCaller {
 /** The identity of the caller the verb runs as. It needs no grant. */
 declare const caller: RestactCaller;
 
-/** The same line writer as log, under the usual name. */
+/** The line writer of log under the usual names, one per host log level. */
 interface Console {
-  /** Write one line to the host log at info level. */
-  log(message: string): void;
+  /** Write one line at info level, formatted as log formats it. */
+  log(...data: unknown[]): void;
+  /** Write one line at info level, formatted as log formats it. */
+  info(...data: unknown[]): void;
+  /** Write one line at debug level, formatted as log formats it. */
+  debug(...data: unknown[]): void;
+  /** Write one line at warn level, formatted as log formats it. */
+  warn(...data: unknown[]): void;
+  /** Write one line at error level, formatted as log formats it. */
+  error(...data: unknown[]): void;
 }
 declare var console: Console;
 

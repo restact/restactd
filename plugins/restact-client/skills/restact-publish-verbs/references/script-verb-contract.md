@@ -8,7 +8,7 @@ wasm verb. No build step, no imports.
 ```js
 // JavaScript: function invoke(input)
 function invoke(input) {
-  const n = (obj.get("views") ?? 0) + 1;
+  const n = Number(obj.get("views") ?? 0) + 1;
   obj.set("views", n);
   return { views: n };            // objects/arrays are JSON-stringified
 }
@@ -17,7 +17,8 @@ function invoke(input) {
 ```python
 # Python: def invoke(input)
 def invoke(input):
-    n = (obj.get("count") or 0) + 1
+    v = obj.get("count")
+    n = (v if isinstance(v, int) else 0) + 1
     obj.set("count", n)
     return {"count": n}           # dict/list/number are JSON-serialized
 ```
@@ -25,12 +26,12 @@ def invoke(input):
 ## HTTP verbs: `handle(input)` (feature `verb-http-handler`)
 
 Deployed with `http=true`, a script defines `handle(input)` instead of
-`invoke` and returns the response; without `http=true` `handle` is never called. In JavaScript both may be `async`: queued promise work (`.then`, `await`, `queueMicrotask`) runs to completion inside the call, and an `async` entry answers its resolved value. An unhandled rejection, a job that throws, or an entry promise that never settles ends the call `422` `script-error`; an entry that throws runs no job. Jobs the top level queued run before the entry is called (a rejection from them must be handled by then, or the call fails), and jobs queued while the answer is read (`toJSON`, a getter) run before the call answers. A `FinalizationRegistry` callback runs as an ordinary job, at a time the engine chooses. Python entry points are synchronous.
+`invoke` and returns the response; without `http=true` `handle` is never called. In JavaScript both may be `async`: queued promise work (`.then`, `await`, `queueMicrotask`) runs to completion inside the call, and an `async` entry answers its resolved value. An unhandled rejection, a job that throws, or an entry promise that never settles ends the call `422` `script-error`; an entry that throws runs no job. Jobs the top level queued run before the entry is called (a rejection from them must be handled by then, or the call fails), and jobs queued while the answer is read (`toJSON`, a getter) run before the call answers. A `FinalizationRegistry` callback runs as an ordinary job, at a time the engine chooses. Python entry points are synchronous: a top-level `async def invoke` with no `handle` (or `async def handle` with no `invoke`) is refused at upload (`422` `invalid-source`), and an entry that returns a coroutine or `asyncio.gather(...)` fails the call `422` `script-error`; use `asyncio.run(...)` inside a plain `def`.
 
 ```js
 function handle(input) {
   if (input === "") return { status: 422, headers: { "content-type": "text/plain" }, body: "send the text" };
-  const n = (obj.get("count") || 0) + 1;
+  const n = Number(obj.get("count") || 0) + 1;
   obj.set("count", n);
   obj.setAt("demo/notes/" + n, "text", input);          // the new resource is a child object
   const lang = request.header("accept-language");        // null when the request has none
@@ -71,7 +72,9 @@ declared in `request_headers`. An HTTP verb composes functions only and cannot c
   as a value are refused (`invalid-input`; use `obj.remove`). A path, property name or string holding U+0000, or a path over 1024 bytes, is `invalid-input` too. Numbers are I-JSON
   (finite, whole numbers within ±(2^53−1)); put bigger values in strings.
   A property written as a string (`"3"`) reads back as a string, so check the
-  type when a client may have written it. `setAtIf`/`set_at_if` `expected`
+  type when a client may have written it (the editor stubs type a value as
+  `RestactValue` in `restact.d.ts` and `PropertyValue` in `restact.pyi`, so `tsc --checkJs` and
+  Pyright ask for that narrowing before arithmetic). `setAtIf`/`set_at_if` `expected`
   matches the stored form (text vs JSON never match across kinds); `null`/`None`
   expected means absent. A Python tuple, set, bytes, date, class instance or
   non-str-key dict passed to `obj.set`/`set_at`/`set_at_if` is refused with
@@ -94,7 +97,7 @@ invoker's rights.
 
 | JavaScript | Python | Bridges to | Notes |
 |---|---|---|---|
-| `log(msg)` / `console.log` | `log(msg)` | `host.log` | structured log |
+| `log(...)` / `console.log`/`info`/`debug`/`warn`/`error` | `log(msg)` | `host.log` | JS: any values, joined with a space (objects as JSON), at the method's level; the host drops a line over 4096 bytes |
 | `compose(verb, input?)` | `compose(verb, input)` | `compose.invoke` | returns the callee's output string; throws/raises on error; edge must be in `?calls=`. An undeployed target throws code `verb-not-deployed` (read it with `hostCode(e)`/`host_code(e)`); only that code means absent, every other failure is a refusal |
 | `obj.get(name)` | `obj.get(name)` | `object.get` | `undefined`/`None` = absent OR read-denied |
 | `obj.set(name, value)` | `obj.set(name, value)` | `object.set` | throws/raises at the call on ACL denial (`forbidden`), a set `final` property, or a refused creation (anchor write policy, governed-creation gate, secrets-mount or connector path); an existing object the caller may not read gives what an absent one would: the creation refusal, else `not-found` |
