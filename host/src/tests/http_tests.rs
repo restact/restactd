@@ -11078,6 +11078,17 @@ async fn py_tier_discovery_invoke_cases() {
             upload_src(&st, "verb=pyt:broken&kind=function&lang=text/x-python", "text/x-python", "def invoke(i:").await;
         assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
         assert!(b.contains("invalid-source"), "{b}");
+
+        // An `async def` entry point is refused at upload too, saying what to write instead (restactd#2196).
+        let (s, b) = upload_src(
+            &st,
+            "verb=pyt:coro&kind=function&lang=text/x-python",
+            "text/x-python",
+            "async def invoke(i):\n    return 1\n",
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b}");
+        assert!(b.contains("invalid-source") && b.contains("plain def"), "{b}");
     }
     async fn auth_invalid_token_is_401() {
         let st = auth_state();
@@ -30348,7 +30359,15 @@ const ADV_OBJECT_GET: &str = "accessor-read-boundary;verb=get;target=object";
 /// Every value of the advisory header, joined: `None` when absent, so a duplicated
 /// member shows up as a different string rather than passing as one.
 fn adv_warn(h: &HeaderMap) -> Option<String> {
-    let all: Vec<&str> = h.get_all(ADV_HEADER).iter().filter_map(|v| v.to_str().ok()).collect();
+    // Only the read-boundary members: another advisory (an accessor name) may share the header.
+    let all: Vec<&str> = h
+        .get_all(ADV_HEADER)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .filter(|m| m.starts_with("accessor-read-boundary"))
+        .collect();
     if all.is_empty() {
         None
     } else {

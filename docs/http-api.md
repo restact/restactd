@@ -508,7 +508,8 @@ clients check `service.features` first.
 `fuel` is the verb's per-invocation compute, clamped to the operator ceiling. A JavaScript or Python
 verb is parsed on every call out of that fuel, so a large source (roughly 73 KB of Python or 185 KB
 of JavaScript, depending on the source) can exhaust the default and answer `429` unless it is
-deployed with a higher `fuel`.
+deployed with a higher `fuel`. A `POST /v1/modules` of a JavaScript source over 163,840 bytes or a
+Python source over 65,536 bytes with no `fuel` says so in its `warnings`; those lines hold at the default 200 million fuel, and an operator ceiling below it lowers them in proportion.
 
 `produces` declares the verb's **output media type** (e.g. `text/html`), which the invocation
 response carries. Absent, a script verb (`lang=text/javascript` or `text/x-python`) declares `application/json`, the type its runner returns for an object or array, and a wasm component answers `application/octet-stream`. A verb that returns text sets `produces=text/plain`. A redeploy that leaves it out declares the default again; a code replacement keeps the declared type. It must be exactly one ASCII media type of at most 256 bytes, parameters included
@@ -549,9 +550,12 @@ restores it end granted, and a declared `deny` stays denied.
 
 The host validates the upload, checks the import allow-list (rejecting disallowed imports with
 `403 disallowed-import`), content-addresses and persists it, and registers the route. Returns
-`201 Created` with a `Location` of `/v1/<verb>` and a body of `verb`, `kind`, `sha256`, `imports` and `warnings` (an array of strings, empty when the deploy drew none).
+`201 Created` with a `Location` of `/v1/<verb>` and a body of `verb`, `kind`, `sha256`, `imports` and `warnings` (an array of strings, empty when the deploy drew none). A create and a replacement both draw these warnings; `PUT …/code` answers `204` with no body and carries none of them, nor any `Restact-Warning` member for them, so they are `POST /v1/modules` only:
 
-**`Restact-Warning`.** Deploying a verb named `get` or `list` with accessor dispatch on, and a `PUT …/policy` that changes such a verb's policy, can answer with a `Restact-Warning` header (a list of tokens with parameters) when the verb's `execute` policy is narrower than the read it fronts:
+- A JavaScript source over 163,840 bytes or a Python source over 65,536 bytes, deployed without `fuel`, gets one entry naming the size, the tier, the default run fuel and the `?fuel=` remedy. The source is parsed again on each call out of the run fuel, so a source this large may use up the default and answer `429` `cpu-budget`. The two limits sit a little under the measured ones, about 185 KB and 73 KB.
+- A verb named `get`, `list`, `create`, `update`, `set` or `delete`, with accessor dispatch on, gets one entry saying the name is an accessor, which method and path it now serves on its object, and that it is not a read or write boundary: the object's `$policy` is. It also carries the `Restact-Warning` member `accessor-name;verb=<name>`.
+
+**`Restact-Warning`.** A `POST /v1/modules` of a verb under an accessor name, with accessor dispatch on, carries the member `accessor-name;verb=<name>` (see the warnings above), beside the member below when that applies. Deploying a verb named `get` or `list` with accessor dispatch on, and a `PUT …/policy` that changes such a verb's policy, can answer with a `Restact-Warning` header (a list of tokens with parameters) when the verb's `execute` policy is narrower than the read it fronts:
 
 ```
 Restact-Warning: accessor-read-boundary;verb=get;target=object

@@ -109,7 +109,7 @@ anything). Without it a verb answers `200` with its output.
 ```js
 function handle(input) {
   if (input === "") return { status: 422, headers: { "content-type": "text/plain" }, body: "send the text" };
-  const n = (obj.get("count") || 0) + 1;            // numbers each note
+  const n = Number(obj.get("count") || 0) + 1;      // numbers each note
   obj.set("count", n);
   obj.setAt("demo/notes/" + n, "text", input);       // the new resource is a child object
   return { status: 201, headers: { location: "/v1/demo/notes/" + n, "content-type": "text/plain" }, body: "created" };

@@ -258,7 +258,9 @@ pub(crate) mod ancestry_guard_tests;
 pub(crate) mod ijson_tests;
 #[cfg(test)]
 pub(crate) mod secret_slot_path_tests;
-// restact#1017: a data-plane PUT that creates answers 201, a replace 204.
+// ADR-0149: a deploy under an accessor name carries the accessor-name notice.
+#[cfg(test)]
+pub(crate) mod accessor_name_warning_tests;
 /// restactd#722: reclaiming data blobs that no object references any more (store level).
 #[cfg(test)]
 pub(crate) mod blob_gc_tests;
@@ -272,6 +274,8 @@ pub(crate) mod json_ceiling_tests;
 /// The parsed size of an /mcp body is charged to the request's body budget.
 #[cfg(test)]
 pub(crate) mod json_parse_charge_tests;
+#[cfg(test)]
+pub(crate) mod large_source_warning_tests;
 /// restactd#937: a U+0000 in a read-side parameter answers like Mem and Fs on every store.
 #[cfg(test)]
 pub(crate) mod nul_937_tests;
@@ -284,6 +288,7 @@ pub(crate) mod object_count_tests;
 /// The object path cap (1024 bytes) on every route and store.
 #[cfg(test)]
 pub(crate) mod path_cap_tests;
+// restact#1017: a data-plane PUT that creates answers 201, a replace 204.
 #[cfg(test)]
 pub(crate) mod put_create_tests;
 /// The serde_json raw-value member name is refused on every write surface and in every strict parse.

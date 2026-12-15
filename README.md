@@ -174,7 +174,7 @@ An action bound to every object under `pages/` can write that object's data:
 ```sh
 cat > visit.js <<'EOF'
 function invoke(input) {
-  const n = (obj.get("visits") ?? 0) + 1;
+  const n = Number(obj.get("visits") ?? 0) + 1;
   obj.set("visits", n);
   return { visits: n };
 }
