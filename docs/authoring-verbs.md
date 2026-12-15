@@ -511,7 +511,7 @@ Write a single file defining `def invoke(input)`:
 def invoke(input):
     v = obj.get("count")                     # read this.count
     n = (v if isinstance(v, int) else 0) + 1
-    obj.set("count", str(n))                 # write it back
+    obj.set("count", n)                      # write it back
     return {"count": n}                      # dict body; JSON-serialized
 ```
 
