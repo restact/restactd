@@ -64,13 +64,20 @@ An operation that ends in an error carries the same problem document in its `err
 
 ## A refusal under lent authority
 
-A `503` `unavailable` or `403` `delegation-bound` whose detail begins "a verb in this request would run with lent authority" does not name the verb, because the same answer goes to every caller. The detail ends with how long the refusal lasts. To find the verb and end the refusal:
+A `503` `unavailable` or `403` `delegation-bound` whose detail begins "a verb in this request would run with lent authority" does not name the verb, because the same answer goes to every caller. The detail says which condition applies and ends with how long the refusal lasts; finding the verb is left to you.
 
 | The detail says | Do this |
 |---|---|
-| its code was not written by its owner | List your verbs in discovery and look for `ownedByCaller` `false`. Save that verb again with your own credential. |
-| its code was written under a delegation | `GET <route>/history` shows `deployedVia` on the save made through the delegation. Save the verb again with your own credential. |
-| the verb it reaches belongs to another principal | Save the calling verb again with the callee named exactly in its `calls`; a `*:` pattern never pins an owner. |
+| its code was not written by its owner | Each verb you own that the request reaches: save it again with your own credential. |
+| its code was written under a delegation | The same: save each verb you own that the request reaches again with your own credential. |
+| the verb it reaches belongs to another principal | First find who owns the verb the route reaches. If another principal deployed it at a more specific route than the one you declared (a shadow), naming it in `calls` would lend it your authority, so change the route instead. Name a verb exactly in the calling verb's `calls`, and save the calling verb again, only when you chose that owner. A `*:` pattern never pins an owner. |
+
+To tell which verbs to save, look only at the verbs the request reaches: the one it called and everything that verb composes. Two signs help, and neither is complete:
+
+- Discovery shows `ownedByCaller` `false` on a verb you own when its latest write was not yours. Discovery has no owner filter, and `false` also shows on every other principal's verb.
+- `GET <route>/history` shows `deployedBy` and `deployedVia` for each save. A verb reowned to its writer, and an agent that saves unchanged bytes again, show neither.
+
+So when in doubt, save again, with your own credential, each verb you own that the request reaches.
 
 ## An invalid component
 

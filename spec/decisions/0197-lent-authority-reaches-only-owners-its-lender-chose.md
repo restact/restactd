@@ -13,8 +13,9 @@ summary: >-
 restactd#2156; restact-js ADR 0038 section 6 has the shadow half of the hazard and no rule yet ·
 **Relates to:** ADR-0052, ADR-0060, ADR-0062, ADR-0118, ADR-0147. No `wit/`, x-restact schema, registry or draft change.
 
-**Amended** on 2026-12-15 (restactd#2193): the fixed detail now says how long the refusal lasts and what the calling
-verb's owner does about it. It still names no route or principal.
+**Amended** on 2026-12-15 (restactd#2193): the fixed detail says which condition applies and how long the refusal
+lasts, tells the calling verb's owner to check who owns the verb the route reaches first, and names no route or
+principal.
 
 ## Context
 
@@ -62,8 +63,8 @@ A `*:<verb>` edge, an edge that reached nothing at that write, and every edge of
 only the lender qualifies. Otherwise nothing of the callee runs and nothing is charged: `503` `unavailable`, no
 `Retry-After`, one fixed detail that names no route or principal ("a verb in this request would run with lent
 authority, but the verb it reaches belongs to another principal that neither lends this authority nor was chosen by
-the calling verb's owner; this lasts until the calling verb's owner saves that verb again with the callee named exactly
-in its declared calls"), recorded for the tree (ADR-0147). A composed child's refusal is its caller's compose error,
+the calling verb's owner; this lasts until that owner names it in the calling verb's declared calls, so check who owns
+the verb the route reaches first"), recorded for the tree (ADR-0147). A composed child's refusal is its caller's compose error,
 which the caller may catch; a firing root's is the firing's outcome, `error` with `lastError.code` `unavailable`.
 
 ### D2 — The pin record
@@ -158,7 +159,8 @@ Approved by Chris Byrd, 2026-12-14.
   verb keep working. A verb that dispatches by `*:<verb>` to another principal's verb stops, and the other principal's
   verb switches (`runs_as=owner`) or the dispatch moves to an exact edge the lender's owner writes.
 - A calling verb's owner ends a refusal at an exact edge by saving the calling verb again (code or deploy; a policy or
-  props write keeps the old pins), which re-records every edge and vouches for whatever the routes reach then. A
+  props write keeps the old pins), which re-records every edge and vouches for whatever the routes reach then, so the
+  owner first finds who owns the verb the route reaches: for a shadow another principal deployed, the fix is the route. A
   registration is deleted and created again. The callee's owner ends it by making the verb switch, or its shadow is
   removed.
 - A verb saved before this rule has no pins and refuses foreign callees until it is saved again.
