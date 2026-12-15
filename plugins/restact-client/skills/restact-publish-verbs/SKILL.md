@@ -85,7 +85,7 @@ description: Publish, update, and manage verbs on a REST:ACT (restact) server. U
    restact deploy ./look.js --verb 'rooms/{id}:look' --kind function \
        --lib ./_lib.js
    restact deploy ./sum.js --verb docs:summarize \
-       --calls docs:wordCount --produces application/json
+       --calls docs:wordCount
    restact deploy ./wc2.js --verb docs:wordCount --update   # replace code
    ```
 
