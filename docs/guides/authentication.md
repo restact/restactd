@@ -289,7 +289,7 @@ curl -s -H "Authorization: Bearer $SUB" http://localhost:8080/v1/notes/shared/to
 curl -s -H "Authorization: Bearer $SUB" http://localhost:8080/v1/notes/private/diary # 403
 ```
 
-A page running in a sandboxed frame sends `Origin: null`. When `RESTACT_CORS_ALLOW_ORIGIN` is set, the host accepts that origin for a valid sub-token on a plain `GET` or `HEAD`, so such a page can read the object; with CORS off, browsers block the read. The route is listed in the [HTTP API reference](../http-api.md#schedules-subscriptions-and-tokens).
+A page running in a sandboxed frame sends `Origin: null`. When `RESTACT_CORS_ALLOW_ORIGIN` is set, the host accepts that origin for a valid sub-token on a plain `GET` or `HEAD`, so such a page can read the object; with CORS off, browsers block the read. The route is listed in the [HTTP API reference](../http-api.md#schedules-subscriptions-and-tokens). To show a verb's HTML in such a frame, see [Show a verb's HTML in your app](browser-apps.md#show-a-verbs-html-in-your-app).
 
 ## Run behind an authenticating proxy
 

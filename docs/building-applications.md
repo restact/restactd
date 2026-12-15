@@ -399,37 +399,6 @@ primitives: their code inherits their authority and can never exceed it. (A plat
 act with its owner's authority instead (for example a moderation hook) opts in with `runs_as_owner`,
 setuid-style.)
 
-## Show a verb's HTML in your app
-
-A verb deployed with `produces=text/html` answers with HTML that you may want inside your own page. An `<iframe src>` pointing at the verb works only when the page is on the host's own origin. Every verb response carries `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox`, and `frame-ancestors 'self'` refuses a frame on any other origin. The trailing `sandbox` also gives the response an opaque origin and stops its scripts. The reasoning is in the warning under [Deploy a verb](http-api.md#deploy-a-verb).
-
-An app on another origin fetches the HTML and hands it to a frame itself. The host's policy does not travel with a `srcdoc` or `blob:` frame, so the frame's own `sandbox` attribute is the only barrier between the verb's output and your page:
-
-```html
-<iframe id="verb-view" sandbox title="Verb output" width="100%" height="320"></iframe>
-
-<script type="module">
-  const res = await fetch("http://127.0.0.1:8080/v1/demo:page", {
-    headers: { Authorization: "Bearer " + token }, // leave out on a host with no authentication
-  });
-  if (!res.ok) throw new Error("the verb answered " + res.status);
-  document.getElementById("verb-view").srcdoc = await res.text();
-</script>
-```
-
-A bare `sandbox` attribute applies every restriction: no scripts, no forms, no popups, no navigation of your page, and an opaque origin, so the frame cannot read your page's DOM, cookies or storage and your page cannot read the frame's. That suits verb output that is plain HTML and CSS. Add a keyword only for something the page needs, such as `allow-scripts` for HTML whose script you have reviewed, and never add `allow-same-origin`: the verb's HTML comes from whoever uploaded the verb, and a frame that shares your origin can read and change your page. A frame with `allow-scripts` and no `allow-same-origin` still cannot touch your page, but it can make requests of its own.
-
-To load it from a `blob:` URL instead, which keeps a large document out of an attribute, build the URL from the same text and release it once the frame has loaded:
-
-```js
-const frame = document.getElementById("verb-view");
-const url = URL.createObjectURL(new Blob([await res.text()], { type: "text/html" }));
-frame.addEventListener("load", () => URL.revokeObjectURL(url), { once: true });
-frame.src = url;
-```
-
-The fetch is cross-origin, so the app's origin has to be in `RESTACT_CORS_ALLOW_ORIGIN` ([Configuration](configuration.md)). Under authentication the call runs as the token's subject like any other, so the frame shows what that caller may see.
-
 ## Worked example: a social platform users can reshape
 
 Here is a motivating case: an ActivityPub server that interoperates with Mastodon, whose
@@ -509,4 +478,5 @@ see a live native verb (`sys:objects`), a native query verb (`sys:query`), and a
 
 - [Authoring Verbs](authoring-verbs.md): the other side, writing the uploaded verbs your users deploy.
 - [HTTP API](http-api.md): the wire surface your native verbs and routes sit beside.
+- [Call a host from a browser app](guides/browser-apps.md): CORS, tokens and showing a verb's HTML in a sandboxed frame.
 - [Architecture](architecture.md): where native verbs, the embedding seam, the query primitive, and blobs live in the code.

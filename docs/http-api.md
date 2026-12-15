@@ -545,7 +545,7 @@ restores it end granted, and a declared `deny` stays denied.
 > different origin than the host fetches the HTML and shows it in a `srcdoc` or `blob:` frame. The
 > host's CSP does not reach that frame, so give it a `sandbox` attribute **without**
 > `allow-same-origin`; the frame then has an opaque origin and cannot touch the app's page. A worked snippet
-> is in [Show a verb's HTML in your app](building-applications.md#show-a-verbs-html-in-your-app).
+> is in [Show a verb's HTML in your app](guides/browser-apps.md#show-a-verbs-html-in-your-app).
 
 The host validates the upload, checks the import allow-list (rejecting disallowed imports with
 `403 disallowed-import`), content-addresses and persists it, and registers the route. Returns

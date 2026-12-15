@@ -154,6 +154,13 @@
     "label": "Add authentication"
   },
   {
+    "src": "docs/guides/browser-apps.md",
+    "slug": "guides/browser-apps",
+    "group": "Guides",
+    "order": 105,
+    "label": "Call a host from a browser app"
+  },
+  {
     "src": "docs/guides/ai-agents.md",
     "slug": "guides/ai-agents",
     "group": "Guides",

@@ -1,6 +1,6 @@
 # Coming from Express, FastAPI or Workers
 
-A verb is close to a request handler: you upload code, call it over HTTP and get a response. The differences below are the ones a developer arriving from a REST framework, a serverless platform or a backend-as-a-service meets in the first hours. Each section says what the host does, why, and what to do instead, and points to the page that specifies it. Start with the [Quickstart](quickstart.md) if you have not deployed a verb yet.
+A verb is close to a request handler: you upload code, call it over HTTP and get a response. The differences below are the ones a developer arriving from a REST framework, a serverless platform such as Cloudflare Workers or a backend-as-a-service meets in the first hours. Each section says what the host does, why, and what to do instead, and points to the page that specifies it. Start with the [Quickstart](quickstart.md) if you have not deployed a verb yet.
 
 ## One input, not a parameter map
 
@@ -12,19 +12,19 @@ Headers, the status code and redirects are not reachable by default. The `reques
 
 ## Schemas describe a verb and do not check it
 
-`input_schema` and `output_schema` are documentation for clients and models. The host never validates a call against them, so a body that breaks the schema still reaches the verb, and the verb checks its own input. Each schema must be self-contained JSON Schema 2020-12: `$schema` only at the root and only the 2020-12 URI, no `$id` or `$anchor`, and every `$ref` pointing inside the document. Draft-07 spellings such as `definitions` are refused at deploy with `400`, and so is a `$schema` naming another draft.
+`input_schema` and `output_schema` are documentation for clients and models. The host never validates a call against them, since they exist to describe the verb and not to guard it, so a body that breaks the schema still reaches the verb, and the verb checks its own input. Each schema must be self-contained JSON Schema 2020-12: `$schema` only at the root and only the 2020-12 URI, no `$id` or `$anchor`, and every `$ref` pointing inside the document. Draft-07 spellings such as `definitions` are refused at deploy with `400`, and so is a `$schema` naming another draft.
 
-Zod 4's `z.toJSONSchema` and Pydantic v2's `model_json_schema` write 2020-12 by default. The older `zod-to-json-schema` package defaults to Draft-07, and the host refuses that `$schema`. The full rules are in [Deploy a verb](../http-api.md#deploy-a-verb).
+Zod 4's `z.toJSONSchema` and Pydantic v2's `model_json_schema` write 2020-12 by default. The older `zod-to-json-schema` package writes Draft-07, which the host refuses: use `z.toJSONSchema`, or remove the `$schema` member and rewrite `definitions` as `$defs`. The full rules are in [Deploy a verb](../http-api.md#deploy-a-verb).
 
 ## Output is octet-stream unless you declare a type
 
-A framework infers `application/json` from the object you return. A verb answers `application/octet-stream` until its deployment declares `produces`, even when it returns JSON, so a client that looks at `Content-Type` sees opaque bytes. Deploy a JSON verb with `produces=application/json` (`--produces` on `restact deploy`).
+A framework infers `application/json` from the object you return. A verb answers `application/octet-stream` until its deployment declares `produces`, even when it returns JSON, because the host never guesses a type from the bytes, so a client that looks at `Content-Type` sees opaque bytes. Deploy a JSON verb with `produces=application/json` (`--produces` on `restact deploy`).
 
 A verb that declares `produces=text/html` is a different case: its output is attacker-controlled HTML and the host wraps it in a restrictive policy, described under [HTML from a verb](#html-from-a-verb) below.
 
 ## Querying a collection with obj.query
 
-`obj.query` reads one page of objects under a path prefix. It is not a general query language:
+`obj.query` reads one page of objects under a path prefix. It pushes one filter and the order down to the store and returns one page per call, so it is not a general query language:
 
 - The prefix is empty or ends in `/`. `notes` returns an empty page, `notes/` returns the objects under it.
 - `predicate` is one `{key, value}` equality test, and `value` is a string. The string `"5"` matches both the stored string `"5"` and the stored number `5`. Passing a number as `value` throws.
@@ -36,13 +36,17 @@ The options, paging and cost are in [Query a subtree](../guides/object-data.md#q
 
 ## Accessor names take over the data plane
 
-In a framework a route called `get` is an ordinary route. Here the names `get`, `list`, `create`, `update`, `set` and `delete` are accessors: a verb with one of them, deployed on an object, runs in place of the matching plain request for that object's data (a `GET`, a `PUT` and so on). Pick another name for a verb that should stay a verb.
+In a framework a route called `get` is an ordinary route. Here the names `get`, `list`, `create`, `update`, `set` and `delete` are accessors: a verb with one of them, deployed on an object, runs in place of the matching plain request for that object's data (a `GET`, a `PUT` and so on). This lets an object present a computed representation while clients keep using plain `GET` and `PUT`. Pick another name for a verb that should stay a verb.
 
-An accessor is also not an access boundary. Its `execute` policy covers the one method it serves, while a verb's `query` and `get-at`, the `GET /v1` listing, event subscriptions and `?meta=` keep reading under the object's own `$policy`. To keep data private, set `$policy` on the object or on an anchor above it; the host answers a deploy whose `execute` is narrower than the read it fronts with a `Restact-Warning` header. See [Accessor verbs and privacy](../guides/object-data.md#accessor-verbs-and-privacy) and [Accessor verbs](../concepts/verbs-and-objects.md#accessor-verbs).
+An accessor is also not an access boundary. Its `execute` policy covers the one method it serves, while a verb's `query` and `get-at`, the `GET /v1` listing, event subscriptions and `?meta=` keep reading under the object's own `$policy`. To keep data private, set `$policy` on the object or on an anchor above it; a deploy of a `get` or `list` accessor, or a `PUT …/policy` on one, can warn with a `Restact-Warning` header when its `execute` is narrower than the read it fronts, but only when the caller manages what the check reads, so silence is not a guarantee. See [Accessor verbs and privacy](../guides/object-data.md#accessor-verbs-and-privacy) and [Accessor verbs](../concepts/verbs-and-objects.md#accessor-verbs).
 
 ## A redeploy replaces the whole declaration
 
-Deploying a route that already exists with `POST /v1/modules` re-declares the verb from the options you send, not from the old deployment. An option you leave out goes back to its default: `produces` returns to `application/octet-stream`, `mem_mb` and `wall_ms` to the host defaults, and `description`, `requires`, `calls` and `http=true` with its header lists are cleared. Send every option each time. The verb's `execute` policy is separate and is kept.
+Deploying a route that already exists with `POST /v1/modules` re-declares the verb from the options you send, because a deploy is a full declaration and not a patch. An option you leave out goes back to its default. That covers `produces`, both schemas, `description`, `requires`, `calls`, `fuel`, `mem_mb` and `wall_ms`, `runs_as`, `invoker`, the `object`, `compose`, `event` and `llm` grants (a `deny` you do not repeat is lifted) and the `http=true` declaration with its header lists. Send every option each time.
+
+The exception is `verify` and `verify_secret`: a redeploy that omits them keeps the webhook signature gate, and keeps the verb's declared `http` settings when the redeploy states none. Send `verify=none` to remove the gate.
+
+Some state is not part of the declaration and survives a redeploy by its owner: the whole policy (`read`, `write`, `execute` and the owner) and the verb's data-property declarations. An `exec=` you send replaces `execute` and nothing else.
 
 To replace only the code, use `PUT /v1/<route>/code`, which keeps the declaration. See [Deploy a verb](../http-api.md#deploy-a-verb).
 
@@ -59,4 +63,4 @@ Pass the time in as input, or call from a [schedule](../guides/schedules.md) tha
 
 A verb that produces HTML does not render as a page you can frame from anywhere. The host sends every verb response with `X-Content-Type-Options: nosniff` and a `Content-Security-Policy` of `default-src 'none'; style-src 'unsafe-inline'; img-src http: https:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox`. The bare `sandbox` gives the response an opaque origin and blocks its scripts, forms and popups, and `frame-ancestors 'self'` lets only a page on the host's own origin put it in a frame. The verb must still escape what it renders, because the HTML is derived from data someone else uploaded: see the warning under [Deploy a verb](../http-api.md#deploy-a-verb).
 
-An app on another origin fetches the HTML and shows it in a sandboxed `srcdoc` frame. The snippet is in [Show a verb's HTML in your app](../building-applications.md#show-a-verbs-html-in-your-app).
+An app on another origin fetches the HTML and shows it in a sandboxed `srcdoc` frame. The snippet is in [Show a verb's HTML in your app](../guides/browser-apps.md#show-a-verbs-html-in-your-app).
