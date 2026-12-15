@@ -216,7 +216,7 @@ them) covering the common fold-over-children shapes, so an agent's very first ag
 
 **Interim:** restact-mcp has no bridge-side way to fabricate this either (same "pure HTTP client, no
 authority beyond the caller's own" posture as (g)) — an agent forges a custom verb per aggregation
-today, exactly the `library:totalPages` shape `scripts/m3-demo.sh`'s forge-loop demo and the
+today, exactly the `library:totalPages` shape `cli/scripts/mcp/m0-core.sh`'s forge-loop demo and the
 authoring guide's own worked example (`src/guide/authoring-js.md`) both use. Evidence: the same
 second clean-room field run.
 
@@ -232,7 +232,7 @@ when the host actually returns full paths — confirmed by reading `host/src/
 wasm_exec/data.rs`'s `object_shape` (~line 830): `children` is built by filtering
 `self.object_paths()` (every FULL path already in the store) by `strip_prefix(&prefix)`, then
 collecting the surviving `p` — the untruncated original path — not the stripped suffix. The
-working demo verb (`scripts/m3-demo.sh`'s `TOTAL_PAGES_JS`) already used children directly,
+working demo verb (`cli/scripts/mcp/m0-core.sh`'s `TOTAL_PAGES_JS`) already used children directly,
 correctly; the guide's OWN worked example disagreed with the guide's OWN working demo, and cost
 the field agent a deploy-call-redeploy round trip.
 

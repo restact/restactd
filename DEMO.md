@@ -1,6 +1,6 @@
 # The forge loop, live
 
-This is the human-runnable version of what `cli/scripts/mcp/m3-demo.sh` asserts over MCP: an agent
+This is the human-runnable version of what the forge-loop demo section (`run_forge_loop_demo`) of `cli/scripts/mcp/m0-core.sh` asserts over MCP: an agent
 is asked an aggregate question no tool answers, forges a small verb that reads the data it
 needs, and answers — all inside one Claude Code session, talking to this repo's own host over
 its own generated OpenAPI document. Every non-interactive command below is one that was actually
@@ -147,12 +147,12 @@ fallback, not a bridge gap — the bridge emitted the notification either way.
 
 ## Scripted equivalent
 
-Everything above, asserted end to end with no human in the loop, is `cli/scripts/mcp/m3-demo.sh` — a
-self-contained black-box suite with its own small inlined seed, deliberately independent of the
-book corpus above:
+Everything above, asserted end to end with no human in the loop, is the `run_forge_loop_demo` section of `cli/scripts/mcp/m0-core.sh` — a
+black-box section with its own small inlined seed, deliberately independent of the
+book corpus above. The suite has no single-section switch, so this runs all of `m0-core.sh`:
 
 ```sh
-bash cli/scripts/mcp/m3-demo.sh
+bash cli/scripts/mcp/m0-core.sh
 ```
 
 ## Cleanup

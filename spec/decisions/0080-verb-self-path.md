@@ -185,7 +185,7 @@ switch off that the `object` grant does not already gate per verb.
 ## Testing
 
 Tests are the source of truth: six HTTP tests in `host/src/tests/http_tests.rs` (`self_path_*`, each with
-a positive control where the result is `none`) and `scripts/self-path-test.sh` (`make
-self-path-test`, part of `make suites`) on both executor backends. There is no conformance case:
+a positive control where the result is `none`) and `scripts/cas-test.sh` (`make
+cas-test`, part of `make suites`) on both executor backends. There is no conformance case:
 exercising the binding requires deploying a verb, and the conformance suite cannot assume a
 scripting tier.

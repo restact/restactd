@@ -11,7 +11,7 @@
 //!   compiles and opens under, default `CEILING`), `set_census_decode_fault(&mut self, bool)` (the census decode
 //!   fails, in the child too under `Child` mode) and `compiles_started(&self) -> u64` (loads that began a compile,
 //!   in this process or a child).
-//! - `restact_cwasm::{seal, open}` as in `host/cwasm/tests/census_seal.rs`.
+//! - `restact_cwasm::{seal, open}` as in `host/cwasm/tests/cwasm_suite/census_seal.rs`.
 //!
 //! Run with `cargo test -p restactd --lib compile_charge_census`.
 #![allow(clippy::disallowed_methods)] // test code compiles fixtures directly (ADR-0119 D1 pins production code)

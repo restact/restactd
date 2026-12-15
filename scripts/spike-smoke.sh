@@ -104,6 +104,7 @@ say "Building host + guests"
 # rebuild here would replace the instrumented binary. The example/runner builds below are
 # left intact so the JS/Python checks still run.
 . ./scripts/lib/test-host.sh   # cwd is the repo root here (cd above)
+test_host_seed_default
 . ./scripts/lib/run-dir.sh
 if [ -z "${RESTACT_SKIP_BUILD:-}" ]; then
   cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
@@ -555,7 +556,7 @@ check_code "attenuated -> 403"      403    -X POST --data-binary 'call demo:othe
 # and every anonymous caller shares one label, so honoring an anonymous key would let
 # one caller replay/skip another's action — so an ANONYMOUS key is IGNORED (the
 # request always re-executes). Authenticated replay is covered by the host unit tests
-# (`idempotency_key_replays_per_route`) and the conformance suite (REC/IDEM-01).
+# (the `idempotency_key_replays_per_route` case of `composition_errors_surface_frozen_cases`) and the conformance suite (REC/IDEM-01).
 say "Idempotency-Key (M3: ignored for an anonymous caller — re-executes)"
 check_body "first key -> alpha"          "alpha" -X POST -H 'Idempotency-Key: K1' --data-binary 'echo alpha' "$B/v1/demo:run"
 check_body "anon key re-executes -> beta" "beta" -X POST -H 'Idempotency-Key: K1' --data-binary 'echo beta' "$B/v1/demo:run"

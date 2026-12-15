@@ -206,7 +206,7 @@ Two data-plane enablers sit on this store:
 
 The active-active **PostgreSQL backend** (feature `postgres`, `RESTACT_DATABASE_URL`) is a third `Store` letting N stateless nodes share one
 database. Durability survives restart: an uploaded verb and its compiled module are re-loaded from the
-store (verified by `scripts/persistence-test.sh`).
+store (verified by `scripts/checkpoint-test.sh`).
 
 ## Executor abstraction & portability
 

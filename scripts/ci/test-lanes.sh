@@ -81,6 +81,12 @@ check_lanes() {
       *) [ "$n" -eq 1 ] || err "$s appears $n times in the manifest (want exactly 1, or add it to EXCLUDE with a reason)" ;;
     esac
   done
+  # 2. the reverse: every script a command names exists, so a consolidated-away suite cannot linger as an exit-127 entry.
+  local ref
+  while IFS= read -r ref; do
+    [ -n "$ref" ] || continue
+    [ -f "$ref" ] || err "the manifest runs $ref, which does not exist"
+  done < <(grep -oE '(^|[^A-Za-z0-9_./-])\.?/?scripts/[A-Za-z0-9_./-]+\.sh' <<<"$allcmds" | sed -E 's/^[^s.]*//; s#^\./##' | sort -u)
   grep -qE 'mcp-black-box|cli/scripts/mcp/' <<<"$allcmds" || err "no mcp black-box entry"
   for s in cas-test.sh checkpoint-test.sh; do grep -q "scripts/$s" <<<"$allcmds" || err "$s (restact#881) not in the manifest"; done
   # 3. lane constraints
@@ -183,6 +189,8 @@ expect pass "synthetic good manifest" "$good" "$T/lanes.sh"
 
 grep -v 'cas-test' "$good" >"$T/neg-missing.txt"
 expect fail "negative: a suite missing (cas-test)" "$T/neg-missing.txt" "$T/lanes.sh"
+{ cat "$good"; echo "A|gone|./scripts/no-such-suite-test.sh"; } >"$T/neg-gone.txt"
+expect fail "negative: an entry runs a script that does not exist" "$T/neg-gone.txt" "$T/lanes.sh"
 { cat "$good"; echo "A|dup|./scripts/auth-test.sh"; } >"$T/neg-dup.txt"
 expect fail "negative: a duplicate (auth-test twice)" "$T/neg-dup.txt" "$T/lanes.sh"
 # compile-ceiling may split by backend, but the split must cover both backends.

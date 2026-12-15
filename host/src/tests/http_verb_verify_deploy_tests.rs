@@ -233,7 +233,6 @@ async fn grant_write(st: &Arc<AppState>, owner: &str, route: &str, to: &str) {
 
 // ---- a valid deployment ----------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_verify_deploy_records_the_gate_the_stamps_and_the_acceptor() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -250,7 +249,6 @@ async fn a_verify_deploy_records_the_gate_the_stamps_and_the_acceptor() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn the_response_carries_warnings_always_and_the_effective_http() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -276,7 +274,6 @@ async fn the_response_carries_warnings_always_and_the_effective_http() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_profile_deploy_that_removes_http_warns() {
     let st = host(Arc::new(crate::store::MemStore::new()), true);
     let r = route("rm");
@@ -294,7 +291,6 @@ async fn a_profile_deploy_that_removes_http_warns() {
 
 // ---- the record's invariants ------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn each_invariant_refuses_a_verify_deploy_and_deploys_nothing() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -325,6 +321,15 @@ async fn each_invariant_refuses_a_verify_deploy_and_deploys_nothing() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_verify_deploy_carries_removes_refuses_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_verify_deploy_records_the_gate_the_stamps_and_the_acceptor,
+        the_response_carries_warnings_always_and_the_effective_http,
+        a_profile_deploy_that_removes_http_warns,
+        each_invariant_refuses_a_verify_deploy_and_deploys_nothing,
+    );
+}
+
 async fn a_verify_deploy_whose_execute_does_not_admit_anonymous_says_so() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -343,7 +348,6 @@ async fn a_verify_deploy_whose_execute_does_not_admit_anonymous_says_so() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn an_anonymous_owner_may_not_verify() {
     let st = host_with(Arc::new(crate::store::MemStore::new()), Some(HttpVerbsConfig::for_test(&CEILING, &[], true)), false);
     let r = route("anon");
@@ -358,7 +362,6 @@ async fn an_anonymous_owner_may_not_verify() {
     assert!(record_json(&st, &r).is_none());
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_policy_write_that_drops_public_execute_is_refused() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -385,7 +388,6 @@ async fn a_policy_write_that_drops_public_execute_is_refused() {
 
 // ---- the secret checks, in order ----------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_reference_outside_the_mount_is_secret_not_mount_before_anything_else() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -400,6 +402,15 @@ async fn a_reference_outside_the_mount_is_secret_not_mount_before_anything_else(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_verify_deploy_owner_write_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_verify_deploy_whose_execute_does_not_admit_anonymous_says_so,
+        an_anonymous_owner_may_not_verify,
+        a_policy_write_that_drops_public_execute_is_refused,
+        a_reference_outside_the_mount_is_secret_not_mount_before_anything_else,
+    );
+}
+
 async fn an_absent_or_unreadable_reference_is_secret_denied_alike_and_before_the_binding() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -428,7 +439,6 @@ async fn an_absent_or_unreadable_reference_is_secret_denied_alike_and_before_the
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn an_unbound_route_is_secret_not_bound_and_says_which_case_with_the_entry_expected() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -461,7 +471,6 @@ async fn an_unbound_route_is_secret_not_bound_and_says_which_case_with_the_entry
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_short_key_is_secret_too_short_with_the_remedy_and_never_the_length() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -481,7 +490,6 @@ async fn a_short_key_is_secret_too_short_with_the_remedy_and_never_the_length() 
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn the_secret_checks_answer_the_first_that_applies() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -496,9 +504,18 @@ async fn the_secret_checks_answer_the_first_that_applies() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn an_absent_unreadable_route_secret_checks_cases() {
+    crate::tests::test_support::run_async_cases!(
+        an_absent_or_unreadable_reference_is_secret_denied_alike_and_before_the_binding,
+        an_unbound_route_is_secret_not_bound_and_says_which_case_with_the_entry_expected,
+        a_short_key_is_secret_too_short_with_the_remedy_and_never_the_length,
+        the_secret_checks_answer_the_first_that_applies,
+    );
+}
+
 // ---- warnings ---------------------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_secret_that_verifies_two_routes_warns_and_one_that_verifies_one_does_not() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -518,7 +535,6 @@ async fn a_secret_that_verifies_two_routes_warns_and_one_that_verifies_one_does_
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn verify_on_a_caller_run_verb_that_imports_object_warns_of_anonymous_storage() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -543,7 +559,6 @@ async fn verify_on_a_caller_run_verb_that_imports_object_warns_of_anonymous_stor
 
 // ---- owner only -------------------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn only_the_owner_sets_keeps_or_clears_verify() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -584,7 +599,6 @@ async fn only_the_owner_sets_keeps_or_clears_verify() {
 
 // ---- replacement keeps the gate -----------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_code_replacement_keeps_verify_and_who_accepted_it() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -600,6 +614,15 @@ async fn a_code_replacement_keeps_verify_and_who_accepted_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_secret_verifies_caller_owner_replacement_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_secret_that_verifies_two_routes_warns_and_one_that_verifies_one_does_not,
+        verify_on_a_caller_run_verb_that_imports_object_warns_of_anonymous_storage,
+        only_the_owner_sets_keeps_or_clears_verify,
+        a_code_replacement_keeps_verify_and_who_accepted_it,
+    );
+}
+
 async fn a_profile_deploy_that_omits_verify_keeps_the_gate_and_the_declared_headers() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -622,7 +645,6 @@ async fn a_profile_deploy_that_omits_verify_keeps_the_gate_and_the_declared_head
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_kept_gate_is_checked_against_the_reference_again() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -644,7 +666,6 @@ async fn a_kept_gate_is_checked_against_the_reference_again() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_rollback_keeps_verify() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -671,7 +692,6 @@ fn clear_q(r: &str, extra: &str) -> String {
     format!("verb={r}&kind=action&exec=public&verify=none{extra}")
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn clearing_the_gate_of_an_owner_run_verb_needs_runs_as() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -690,6 +710,15 @@ async fn clearing_the_gate_of_an_owner_run_verb_needs_runs_as() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_profile_deploy_gate_keeps_owner_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_profile_deploy_that_omits_verify_keeps_the_gate_and_the_declared_headers,
+        a_kept_gate_is_checked_against_the_reference_again,
+        a_rollback_keeps_verify,
+        clearing_the_gate_of_an_owner_run_verb_needs_runs_as,
+    );
+}
+
 async fn clearing_with_runs_as_caller_deploys_and_the_verb_runs_as_the_caller() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -705,7 +734,6 @@ async fn clearing_with_runs_as_caller_deploys_and_the_verb_runs_as_the_caller() 
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn clearing_with_runs_as_owner_and_public_execute_deploys_with_a_warning() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -726,7 +754,6 @@ async fn clearing_with_runs_as_owner_and_public_execute_deploys_with_a_warning()
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn clearing_the_gate_of_a_caller_run_verb_needs_no_runs_as() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -745,7 +772,6 @@ fn llm_code() -> Vec<u8> {
     importing("rest-act:plugin/llm@0.1.0")
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn llm_and_verify_refuse_each_other_whatever_the_order() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -784,6 +810,15 @@ async fn llm_and_verify_refuse_each_other_whatever_the_order() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn clearing_with_runs_owner_gate_verify_cases() {
+    crate::tests::test_support::run_async_cases!(
+        clearing_with_runs_as_caller_deploys_and_the_verb_runs_as_the_caller,
+        clearing_with_runs_as_owner_and_public_execute_deploys_with_a_warning,
+        clearing_the_gate_of_a_caller_run_verb_needs_no_runs_as,
+        llm_and_verify_refuse_each_other_whatever_the_order,
+    );
+}
+
 async fn a_code_replacement_that_adds_an_llm_import_to_a_verify_gated_verb_is_refused() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -803,7 +838,6 @@ async fn a_code_replacement_that_adds_an_llm_import_to_a_verify_gated_verb_is_re
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_verify_gated_verb_that_does_not_import_llm_deploys_without_llm_deny() {
     let st = host(Arc::new(crate::store::MemStore::new()), true);
     let r = route("nollm");
@@ -814,7 +848,6 @@ async fn a_verify_gated_verb_that_does_not_import_llm_deploys_without_llm_deny()
     assert_eq!(ok.status, StatusCode::CREATED, "{}", ok.text);
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn the_llm_parameter_stays_strict_under_verify() {
     let st = host(Arc::new(crate::store::MemStore::new()), true);
     let r = route("llmbad");
@@ -826,7 +859,6 @@ async fn the_llm_parameter_stays_strict_under_verify() {
 
 // ---- object-cas (C-1) ------------------------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn http_with_object_cas_is_refused_naming_both() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -843,9 +875,18 @@ async fn http_with_object_cas_is_refused_naming_both() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_code_replacement_gated_parameter_object_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_code_replacement_that_adds_an_llm_import_to_a_verify_gated_verb_is_refused,
+        a_verify_gated_verb_that_does_not_import_llm_deploys_without_llm_deny,
+        the_llm_parameter_stays_strict_under_verify,
+        http_with_object_cas_is_refused_naming_both,
+    );
+}
+
 // ---- the parameter-list detail ------------------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn an_unadvertised_token_names_the_feature_in_the_unknown_parameter_detail() {
     let store = || -> Arc<dyn Store> { Arc::new(crate::store::MemStore::new()) };
     // Only verb-http-handler is on.
@@ -878,7 +919,6 @@ async fn an_unadvertised_token_names_the_feature_in_the_unknown_parameter_detail
     assert!(resp.detail().contains("frobnicate") && !resp.detail().contains("needs the feature"), "{}", resp.text);
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn no_deploy_detail_says_not_supported_by_this_server() {
     for webhooks in [false, true] {
         let st = host(Arc::new(crate::store::MemStore::new()), webhooks);
@@ -901,7 +941,6 @@ async fn no_deploy_detail_says_not_supported_by_this_server() {
 
 // ---- a verify-gated verb with only the webhook switch off --------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_verify_gated_verb_answers_501_naming_webhook_verification_when_only_that_switch_is_off() {
     for be in backends() {
         let on = host(be.store.clone(), true);
@@ -919,9 +958,17 @@ async fn a_verify_gated_verb_answers_501_naming_webhook_verification_when_only_t
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unadvertised_token_detail_gated_cases() {
+    crate::tests::test_support::run_async_cases!(
+        an_unadvertised_token_names_the_feature_in_the_unknown_parameter_detail,
+        no_deploy_detail_says_not_supported_by_this_server,
+        a_verify_gated_verb_answers_501_naming_webhook_verification_when_only_that_switch_is_off,
+    );
+}
+
 // ---- verify=none clears the http declaration with the gate (D22) ----------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn verify_none_without_http_drops_the_declaration_and_warns() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -938,7 +985,6 @@ async fn verify_none_without_http_drops_the_declaration_and_warns() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn verify_none_with_http_true_declares_http_again_without_the_gate() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -956,7 +1002,6 @@ async fn verify_none_with_http_true_declares_http_again_without_the_gate() {
 
 // ---- parameter hygiene ----------------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_code_replacement_with_a_verify_parameter_does_not_blame_the_switch() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -970,6 +1015,14 @@ async fn a_code_replacement_with_a_verify_parameter_does_not_blame_the_switch() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn verify_none_without_http_replacement_cases() {
+    crate::tests::test_support::run_async_cases!(
+        verify_none_without_http_drops_the_declaration_and_warns,
+        verify_none_with_http_true_declares_http_again_without_the_gate,
+        a_code_replacement_with_a_verify_parameter_does_not_blame_the_switch,
+    );
+}
+
 async fn a_repeated_verify_parameter_is_refused() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -983,7 +1036,6 @@ async fn a_repeated_verify_parameter_is_refused() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_non_canonical_secret_reference_is_refused() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -998,7 +1050,6 @@ async fn a_non_canonical_secret_reference_is_refused() {
 
 // ---- warnings and details that name the right cause -------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread")]
 async fn a_standard_webhooks_secret_that_is_not_base64_says_so_under_secret_too_short() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -1013,6 +1064,14 @@ async fn a_standard_webhooks_secret_that_is_not_base64_says_so_under_secret_too_
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_repeated_verify_canonical_webhooks_cases() {
+    crate::tests::test_support::run_async_cases!(
+        a_repeated_verify_parameter_is_refused,
+        a_non_canonical_secret_reference_is_refused,
+        a_standard_webhooks_secret_that_is_not_base64_says_so_under_secret_too_short,
+    );
+}
+
 async fn clearing_a_verb_that_never_had_a_gate_draws_no_owner_run_warning() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -1025,7 +1084,6 @@ async fn clearing_a_verb_that_never_had_a_gate_draws_no_owner_run_warning() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn the_anonymous_storage_warning_needs_the_object_grant() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -1042,7 +1100,6 @@ async fn the_anonymous_storage_warning_needs_the_object_grant() {
 /// A deployed verify-gated verb is listed with `httpVerb.verify == {scheme}` by discovery and by
 /// `/openapi.json`, to an authenticated caller and to an anonymous one, and neither rendering carries
 /// the secret reference, its path or the acceptor (ADR-0161 D24).
-#[tokio::test(flavor = "multi_thread")]
 async fn discovery_and_openapi_render_verify_as_the_scheme_only() {
     for be in backends() {
         let st = host(be.store.clone(), true);
@@ -1078,4 +1135,13 @@ async fn discovery_and_openapi_render_verify_as_the_scheme_only() {
             }
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn clearing_a_verb_storage_openapi_cases() {
+    crate::tests::test_support::run_async_cases!(
+        clearing_a_verb_that_never_had_a_gate_draws_no_owner_run_warning,
+        the_anonymous_storage_warning_needs_the_object_grant,
+        discovery_and_openapi_render_verify_as_the_scheme_only,
+    );
 }

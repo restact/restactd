@@ -220,6 +220,7 @@ impl BoundHost {
     /// until the boot line appears on stdout.
     pub fn start(bind_literal: &str, extra_env: &[(&str, &str)]) -> Self {
         let data = crate::private_tempdir::private_tempdir();
+        // no-first-compile-lock: BoundHost only tests port binding (never loads a script runner)
         let bin = env!("CARGO_BIN_EXE_restactd");
         let mut cmd = Command::new(bin);
         cmd.env("RESTACT_BIND", bind_literal)

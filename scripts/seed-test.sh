@@ -312,6 +312,7 @@ repo_bundles() {
   out="$(python3 -I "$CHECK" "http://$B" "$ROOT" "$ROOT/scripts/fixtures/docs" 2>&1)" && ok "[$p] the fixture docs bundle matches its record" || bad "[$p] fixture bundle mismatch: ${out:0:600}"
 }
 
+# The isolation pass matters: a worker reads the seeded records and runs the tenant's verb after a refused seed.
 say "In-process"
 cells inproc
 repo_bundles inproc

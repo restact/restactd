@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
-. "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
+. "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_seed_default; test_host_preflight
 . "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
 # Object-binding modes (ADR-0030) — server-configurable verb↔object coupling.
 #
@@ -774,7 +774,7 @@ fi
 say "Object-delete cascade needs manage on each bound verb"
 cascade_manage_gate "cascade-manage"
 
-say "Parity: the same matrix under process isolation (ADR-0019)"
+say "Parity: verb-execution legs under process isolation (ADR-0019)"
 for mode in implicit strict; do
   say "Mode: $mode (process isolation)"
   start_host "$mode" RESTACT_ISOLATION=process || continue
@@ -782,28 +782,19 @@ for mode in implicit strict; do
   gate_checks "$mode"
   core_smoke "$mode"   # the invoke here runs in a worker subprocess
 done
-# The gate itself runs parent-side on both backends; the parity run also proves
-# the engine verb it authorizes still resolves + executes in a worker.
+
+# The gate itself runs parent-side, but these two legs dispatch a verb (fresh_key_gate invokes
+# ws/bobws:pageView, anchored_definitions dispatches through the worker's registry), so they run
+# here too. The other gate, data-plane and offline-audit legs never reach a worker and run once.
 say "Fresh-key gate parity under process isolation"
 fresh_key_gate "strict/auth/iso" RESTACT_ISOLATION=process
-cascade_manage_gate "cascade-manage/iso" RESTACT_ISOLATION=process
-say "Store-fault gate under process isolation"
-store_fault_gate strict "strict/store-fault/iso" RESTACT_ISOLATION=process
-say "Write authority for verb definitions under process isolation"
-write_authority_gate strict "strict/write-authority/iso" RESTACT_ISOLATION=process
 say "Anchored definitions under process isolation"
 anchored_definitions "strict/auth/iso" RESTACT_ISOLATION=process
-say "Empty-body write authority under process isolation"
-empty_write_authority "strict/auth/iso" RESTACT_ISOLATION=process
 
-say "The ancestor-creation guard under process isolation (restact#292)"
-ancestry_guard "guard/strict/iso" RESTACT_ISOLATION=process
+say "The ancestor-creation guard (verb tier) under process isolation (restact#292)"
 ancestry_guard_verbs "guard/verbs/default/iso" - RESTACT_ISOLATION=process
 ancestry_guard_verbs "guard/verbs/default/atomic/iso" - RESTACT_ISOLATION=process RESTACT_CONSISTENCY=atomic-invocation
 ancestry_guard_verbs "guard/verbs/inherit/iso" implicit RESTACT_ISOLATION=process RESTACT_POLICY_INHERITANCE=1
-ancestry_guard_defs "guard/defs/iso" RESTACT_ISOLATION=process
-ancestry_guard_switch "guard/switch/iso" RESTACT_ISOLATION=process
-ancestry_audit "audit/iso" RESTACT_ISOLATION=process
 
 echo
 say "Results: $PASS passed, $FAIL failed"

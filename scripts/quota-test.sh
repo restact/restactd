@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
-. "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
+. "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_seed_default; test_host_preflight
 . "$(dirname "${BASH_SOURCE[0]}")/lib/run-dir.sh"
 # Phase 4 Milestone C-3 — per-tenant quota test (ADR-0016 / draft §Security).
 #
@@ -289,7 +289,8 @@ refused() { # refused <desc> <curl-args...>: 429, code quota, objects in the det
 }
 
 objects_matrix() { # objects_matrix <label> [KEY=VAL env...]
-  local p="$1"; shift
+  local p="$1" iso=0; shift
+  [ "${1:-}" = "RESTACT_ISOLATION=process" ] && iso=1
   local A="Authorization: Bearer $(mint alice)" Bo="Authorization: Bearer $(mint bob)" J='Content-Type: application/json'
   OBJ_DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-quota-objects.XXXXXX")"
   obj_start "$p" 3 "$@" || { rm -rf "$OBJ_DATA"; return 1; }
@@ -315,6 +316,13 @@ objects_matrix() { # objects_matrix <label> [KEY=VAL env...]
 
   code "[$p] alice deletes objs/a1" 204 -X DELETE -H "$A" "$B/v1/objs/a1"
   code "[$p] a creation after the delete -> 201" 201 -X PUT -H "$A" -H "$J" -d '{"k":"v"}' "$B/v1/objs/a4"
+
+  # Restart/counts-file/unset/bad-value boots are parent-side store checks; run them once in-process.
+  if [ "$iso" = 1 ]; then
+    kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; HOST=
+    rm -rf "$OBJ_DATA"
+    return 0
+  fi
 
   # Restart on the same data directory: still at the cap.
   obj_start "$p" 3 "$@" || { rm -rf "$OBJ_DATA"; return 1; }
@@ -387,7 +395,8 @@ sq_junk() { # sq_junk <value>: the host refuses to start and names the variable
 }
 
 storage_matrix() { # storage_matrix <label> [KEY=VAL env...]
-  local p="$1"; shift
+  local p="$1" iso=0; shift
+  [ "${1:-}" = "RESTACT_ISOLATION=process" ] && iso=1
   local A="Authorization: Bearer $(mint alice)" Bo="Authorization: Bearer $(mint bob)"
   local Ca="Authorization: Bearer $(mint carol)" D="Authorization: Bearer $(mint dave)"
   local J='Content-Type: application/json' O='Content-Type: application/octet-stream'
@@ -406,13 +415,16 @@ storage_matrix() { # storage_matrix <label> [KEY=VAL env...]
   code "[$p] alice deletes st/a" 204 -X DELETE -H "$A" "$B/v1/st/a"
   code "[$p] the delete freed the bytes: st/b -> 201" 201 -X PUT -H "$A" -H "$O" --data-binary @"$SIXTY_FILE" "$B/v1/st/b"
 
-  # Restart on the same data directory: the holdings are still counted, even over a wrong counts file.
-  obj_start "$p" "" RESTACT_QUOTA_STORAGE_BYTES=100 "$@" || { rm -rf "$OBJ_DATA"; return 1; }
-  sq_refused "[$p] after a restart alice still holds 60 bytes" -X PUT -H "$A" -H "$O" --data-binary @"$SIXTY_FILE" "$B/v1/st/d"
-  kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
-  printf '{"alice":{"n":0,"bytes":0},"bob":{"n":0,"bytes":0}}' > "$OBJ_DATA/store/object-counts.json"
-  obj_start "$p" "" RESTACT_QUOTA_STORAGE_BYTES=100 "$@" || { rm -rf "$OBJ_DATA"; return 1; }
-  sq_refused "[$p] with wrong counts on disk, still held" -X PUT -H "$A" -H "$O" --data-binary @"$SIXTY_FILE" "$B/v1/st/d"
+  # Restart/counts-file checks are parent-side store logic; run them once in-process.
+  if [ "$iso" = 0 ]; then
+    # Restart on the same data directory: the holdings are still counted, even over a wrong counts file.
+    obj_start "$p" "" RESTACT_QUOTA_STORAGE_BYTES=100 "$@" || { rm -rf "$OBJ_DATA"; return 1; }
+    sq_refused "[$p] after a restart alice still holds 60 bytes" -X PUT -H "$A" -H "$O" --data-binary @"$SIXTY_FILE" "$B/v1/st/d"
+    kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
+    printf '{"alice":{"n":0,"bytes":0},"bob":{"n":0,"bytes":0}}' > "$OBJ_DATA/store/object-counts.json"
+    obj_start "$p" "" RESTACT_QUOTA_STORAGE_BYTES=100 "$@" || { rm -rf "$OBJ_DATA"; return 1; }
+    sq_refused "[$p] with wrong counts on disk, still held" -X PUT -H "$A" -H "$O" --data-binary @"$SIXTY_FILE" "$B/v1/st/d"
+  fi
 
   # Verb tier. The write runs in the worker under isolation, which has only the cap the parent handed it:
   # no cap would admit the second object, a wrong one would refuse the first.
@@ -430,13 +442,18 @@ storage_matrix() { # storage_matrix <label> [KEY=VAL env...]
   local mr; mr="$(curl -gs -X POST -H "$D" --data-binary $'multi\nsetbytes text/plain '"$sixty"$'\nsetbytes text/plain '"$sixty" "$B/v1/st/t:probe")"
   case "$mr" in *ok*ERR:quota*) ok "[$p] one invocation: the first 60 passes, the second is refused quota";; *) bad "[$p] in-invocation refusal: got '${mr:0:200}'";; esac
 
-  # 0 is a real cap, `off` is unset, a bad value stops the host.
-  obj_start "$p" "" RESTACT_QUOTA_STORAGE_BYTES=0 "$@" || { rm -rf "$OBJ_DATA"; return 1; }
-  sq_refused "[$p] a cap of 0 refuses a 60-byte blob" -X PUT -H "$Bo" -H "$O" --data-binary @"$SIXTY_FILE" "$B/v1/st/z"
-  obj_start "$p" "" RESTACT_QUOTA_STORAGE_BYTES=off "$@" || { rm -rf "$OBJ_DATA"; return 1; }
-  code "[$p] RESTACT_QUOTA_STORAGE_BYTES=off is unset: no cap" 201 -X PUT -H "$A" -H "$O" --data-binary @"$SIXTY_FILE" "$B/v1/st/z"
-  sq_junk 10GB
-  sq_junk -5
+  # 0/off/junk config checks run at parent boot; run them once in-process.
+  if [ "$iso" = 0 ]; then
+    # 0 is a real cap, `off` is unset, a bad value stops the host.
+    obj_start "$p" "" RESTACT_QUOTA_STORAGE_BYTES=0 "$@" || { rm -rf "$OBJ_DATA"; return 1; }
+    sq_refused "[$p] a cap of 0 refuses a 60-byte blob" -X PUT -H "$Bo" -H "$O" --data-binary @"$SIXTY_FILE" "$B/v1/st/z"
+    obj_start "$p" "" RESTACT_QUOTA_STORAGE_BYTES=off "$@" || { rm -rf "$OBJ_DATA"; return 1; }
+    code "[$p] RESTACT_QUOTA_STORAGE_BYTES=off is unset: no cap" 201 -X PUT -H "$A" -H "$O" --data-binary @"$SIXTY_FILE" "$B/v1/st/z"
+    sq_junk 10GB
+    sq_junk -5
+  else
+    kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; HOST=
+  fi
   rm -rf "$OBJ_DATA"
 }
 

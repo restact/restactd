@@ -503,13 +503,10 @@ mod tests {
     use crate::tests::http_tests::fresh_state;
 
     #[test]
-    fn method_maps_function_to_get_and_action_to_post() {
+    fn method_mapping_document_shape_and_etag() {
         assert_eq!(method_for_kind(VerbKind::Function), "get");
         assert_eq!(method_for_kind(VerbKind::Action), "post");
-    }
 
-    #[test]
-    fn document_has_openapi_shape_and_shared_service_config() {
         let state = fresh_state();
         let doc = openapi_document(&state, &Principal::anonymous());
         assert_eq!(doc["openapi"], "3.1.0");
@@ -519,10 +516,16 @@ mod tests {
         // OpenAPI location + feature token exactly as discovery does.
         assert_eq!(doc["info"]["x-restact"]["openapi"], "/openapi.json");
         assert!(doc["paths"].is_object());
+
+        let a = body_etag(b"{\"openapi\":\"3.1.0\"}");
+        let b = body_etag(b"{\"openapi\":\"3.1.0\"}");
+        assert_eq!(a, b, "same body must yield the same ETag");
+        assert!(a.starts_with('"') && a.ends_with('"'), "strong ETag is quoted");
+        assert_ne!(a, body_etag(b"different"));
     }
 
     #[test]
-    fn operation_carries_operation_id_and_x_restact_verb() {
+    fn verb_operation_metadata_and_path_params() {
         // A synthetic redacted descriptor stands in for `verb_descriptor_redacted`
         // (which is exercised end-to-end in http_tests with a real component).
         let descriptor = serde_json::json!({ "name": "summarize", "kind": "function" });
@@ -536,18 +539,15 @@ mod tests {
 
         let action = verb_operation("post", ":bulkImport", VerbKind::Action, serde_json::json!({}), &[]);
         assert_eq!(action["operationId"], "post__bulkImport");
-    }
 
-    #[test]
-    fn operation_declares_a_parameters_entry_per_path_param_name() {
-        let op = verb_operation(
+        let parameterized = verb_operation(
             "get",
             "docs/{id}:summarize",
             VerbKind::Function,
             serde_json::json!({}),
             &["id".to_string()],
         );
-        let params = op["parameters"].as_array().expect("parameters array");
+        let params = parameterized["parameters"].as_array().expect("parameters array");
         assert_eq!(params.len(), 1);
         assert_eq!(params[0]["name"], "id");
         assert_eq!(params[0]["in"], "path");
@@ -556,53 +556,26 @@ mod tests {
     }
 
     #[test]
-    fn disambiguate_single_wildcard_path_is_unchanged() {
-        let (path, names) = disambiguate_path_params("docs/{id}");
-        assert_eq!(path, "docs/{id}");
-        assert_eq!(names, vec!["id".to_string()]);
-    }
-
-    #[test]
-    fn disambiguate_multi_wildcard_path_renames_duplicates_uniquely() {
-        let (path, names) = disambiguate_path_params("a/{id}/b/{id}");
-        assert_eq!(path, "a/{id}/b/{id2}");
-        assert_eq!(names, vec!["id".to_string(), "id2".to_string()]);
-    }
-
-    #[test]
-    fn disambiguate_three_wildcards_numbers_sequentially() {
-        let (path, names) = disambiguate_path_params("a/{id}/b/{id}/c/{id}");
-        assert_eq!(path, "a/{id}/b/{id2}/c/{id3}");
-        assert_eq!(names, vec!["id".to_string(), "id2".to_string(), "id3".to_string()]);
-    }
-
-    #[test]
-    fn disambiguate_no_wildcards_yields_no_params() {
-        let (path, names) = disambiguate_path_params("docs");
-        assert_eq!(path, "docs");
-        assert!(names.is_empty());
-    }
-
-    #[test]
-    fn disambiguate_unbound_root_verb_empty_path() {
-        let (path, names) = disambiguate_path_params("");
-        assert_eq!(path, "");
-        assert!(names.is_empty());
-    }
-
-    #[test]
-    fn etag_is_deterministic_and_quoted() {
-        let a = body_etag(b"{\"openapi\":\"3.1.0\"}");
-        let b = body_etag(b"{\"openapi\":\"3.1.0\"}");
-        assert_eq!(a, b, "same body must yield the same ETag");
-        assert!(a.starts_with('"') && a.ends_with('"'), "strong ETag is quoted");
-        assert_ne!(a, body_etag(b"different"));
+    fn disambiguate_path_params_cases() {
+        for (label, input, want_path, want_names) in [
+            ("single wildcard", "docs/{id}", "docs/{id}", &["id"][..]),
+            ("two wildcards", "a/{id}/b/{id}", "a/{id}/b/{id2}", &["id", "id2"][..]),
+            ("three wildcards", "a/{id}/b/{id}/c/{id}", "a/{id}/b/{id2}/c/{id3}", &["id", "id2", "id3"][..]),
+            ("no wildcards", "docs", "docs", &[][..]),
+            ("unbound root empty", "", "", &[][..]),
+        ] {
+            let (path, names) = disambiguate_path_params(input);
+            assert_eq!(path, want_path, "case {label}: path");
+            let want: Vec<String> = want_names.iter().map(|s| (*s).to_string()).collect();
+            assert_eq!(names, want, "case {label}: names");
+        }
     }
 
     // ---- merge_openapi_base (ADR-0055) --------------------------------------
 
     #[test]
-    fn merge_always_overwrites_x_restact_even_when_base_has_one() {
+    fn merge_openapi_base_header_and_info_rules() {
+        // Always overwrites x-restact even when base has one.
         let base = serde_json::json!({
             "openapi": "3.1.0",
             "info": { "title": "T", "version": "1.0.0", "x-restact": { "stale": true } },
@@ -610,11 +583,9 @@ mod tests {
         });
         let live = serde_json::json!({ "version": "0.1.0", "openapi": "/openapi.json" });
         let merged = merge_openapi_base(&base, live.clone(), &serde_json::Map::new());
-        assert_eq!(merged["info"]["x-restact"], live);
-    }
+        assert_eq!(merged["info"]["x-restact"], live, "overwrites stale x-restact");
 
-    #[test]
-    fn merge_preserves_base_info_and_openapi_version_when_present() {
+        // Preserves base info and openapi version when present.
         let base = serde_json::json!({
             "openapi": "3.0.3",
             "info": { "title": "Operator Title", "version": "9.9.9", "summary": "keep me" },
@@ -625,10 +596,8 @@ mod tests {
         assert_eq!(merged["info"]["title"], "Operator Title");
         assert_eq!(merged["info"]["version"], "9.9.9");
         assert_eq!(merged["info"]["summary"], "keep me", "other info keys pass through");
-    }
 
-    #[test]
-    fn merge_fills_defaults_when_base_omits_info_and_openapi() {
+        // Fills defaults when base omits info and openapi.
         let base = serde_json::json!({ "paths": {} });
         let merged = merge_openapi_base(&base, serde_json::json!({}), &serde_json::Map::new());
         assert_eq!(merged["openapi"], "3.1.0");
@@ -637,166 +606,146 @@ mod tests {
     }
 
     #[test]
-    fn merge_collision_keeps_operator_operation_but_refreshes_verb_descriptor() {
-        let base = serde_json::json!({
-            "openapi": "3.1.0",
-            "info": {},
-            "paths": {
-                "/v1/api:wc": {
-                    "get": {
-                        "operationId": "operatorsWordCount",
-                        "x-restact-verb": { "stale": true },
-                        "responses": { "200": { "description": "operator's own" } }
+    fn merge_openapi_base_path_and_method_rules() {
+        // Collision keeps operator operation but refreshes x-restact-verb.
+        {
+            let base = serde_json::json!({
+                "openapi": "3.1.0",
+                "info": {},
+                "paths": {
+                    "/v1/api:wc": {
+                        "get": {
+                            "operationId": "operatorsWordCount",
+                            "x-restact-verb": { "stale": true },
+                            "responses": { "200": { "description": "operator's own" } }
+                        }
                     }
                 }
-            }
-        });
-        let mut generated = serde_json::Map::new();
-        generated.insert(
-            "/v1/api:wc".to_string(),
-            serde_json::json!({
-                "get": { "x-restact-verb": { "kind": "function" }, "operationId": "generated" }
-            }),
-        );
-        let merged = merge_openapi_base(&base, serde_json::json!({}), &generated);
-        let op = &merged["paths"]["/v1/api:wc"]["get"];
-        // The operator's own fields survive…
-        assert_eq!(op["operationId"], "operatorsWordCount");
-        assert_eq!(op["responses"]["200"]["description"], "operator's own");
-        // …but the descriptor is refreshed to the live one.
-        assert_eq!(op["x-restact-verb"]["kind"], "function");
-    }
+            });
+            let mut generated = serde_json::Map::new();
+            generated.insert(
+                "/v1/api:wc".to_string(),
+                serde_json::json!({
+                    "get": { "x-restact-verb": { "kind": "function" }, "operationId": "generated" }
+                }),
+            );
+            let merged = merge_openapi_base(&base, serde_json::json!({}), &generated);
+            let op = &merged["paths"]["/v1/api:wc"]["get"];
+            // The operator's own fields survive…
+            assert_eq!(op["operationId"], "operatorsWordCount");
+            assert_eq!(op["responses"]["200"]["description"], "operator's own");
+            // …but the descriptor is refreshed to the live one.
+            assert_eq!(op["x-restact-verb"]["kind"], "function");
+        }
 
-    #[test]
-    fn merge_inserts_generated_method_beside_operator_method_on_same_path() {
-        let base = serde_json::json!({
-            "openapi": "3.1.0",
-            "info": {},
-            "paths": {
-                "/v1/library/book/{id}": {
-                    "get": { "operationId": "readBook" }
-                }
-            }
-        });
-        let mut generated = serde_json::Map::new();
-        generated.insert(
-            "/v1/library/book/{id}".to_string(),
-            serde_json::json!({ "post": { "x-restact-verb": { "kind": "action" } } }),
-        );
-        let merged = merge_openapi_base(&base, serde_json::json!({}), &generated);
-        assert_eq!(
-            merged["paths"]["/v1/library/book/{id}"]["get"]["operationId"],
-            "readBook",
-            "the operator's existing method is untouched"
-        );
-        assert_eq!(
-            merged["paths"]["/v1/library/book/{id}"]["post"]["x-restact-verb"]["kind"],
-            "action",
-            "the generated method is inserted beside it"
-        );
-    }
-
-    #[test]
-    fn merge_inserts_whole_path_item_when_base_lacks_the_path() {
-        let base = serde_json::json!({ "openapi": "3.1.0", "info": {}, "paths": {} });
-        let mut generated = serde_json::Map::new();
-        generated.insert(
-            "/v1/api:run".to_string(),
-            serde_json::json!({ "post": { "x-restact-verb": { "kind": "action" } } }),
-        );
-        let merged = merge_openapi_base(&base, serde_json::json!({}), &generated);
-        assert_eq!(merged["paths"]["/v1/api:run"]["post"]["x-restact-verb"]["kind"], "action");
-    }
-
-    #[test]
-    fn merge_leaves_undeployed_documented_routes_untouched() {
-        // The base documents a route for a verb that isn't (or isn't currently)
-        // deployed: no matching entry in `generated_paths` at all. It must survive
-        // the merge byte-for-byte, hand-written x-restact-verb included.
-        let base = serde_json::json!({
-            "openapi": "3.1.0",
-            "info": {},
-            "paths": {
-                "/v1/library/author/{id}": {
-                    "get": { "operationId": "readAuthor" },
-                    "delete": {
-                        "operationId": "deleteAuthor",
-                        "x-restact-verb": { "name": "delete", "kind": "action" }
+        // Inserts generated method beside operator method on same path.
+        {
+            let base = serde_json::json!({
+                "openapi": "3.1.0",
+                "info": {},
+                "paths": {
+                    "/v1/library/book/{id}": {
+                        "get": { "operationId": "readBook" }
                     }
                 }
-            }
-        });
-        let merged = merge_openapi_base(&base, serde_json::json!({}), &serde_json::Map::new());
-        assert_eq!(merged["paths"]["/v1/library/author/{id}"]["get"]["operationId"], "readAuthor");
-        assert_eq!(
-            merged["paths"]["/v1/library/author/{id}"]["delete"]["x-restact-verb"]["name"],
-            "delete"
-        );
-    }
+            });
+            let mut generated = serde_json::Map::new();
+            generated.insert(
+                "/v1/library/book/{id}".to_string(),
+                serde_json::json!({ "post": { "x-restact-verb": { "kind": "action" } } }),
+            );
+            let merged = merge_openapi_base(&base, serde_json::json!({}), &generated);
+            assert_eq!(
+                merged["paths"]["/v1/library/book/{id}"]["get"]["operationId"],
+                "readBook",
+                "the operator's existing method is untouched"
+            );
+            assert_eq!(
+                merged["paths"]["/v1/library/book/{id}"]["post"]["x-restact-verb"]["kind"],
+                "action",
+                "the generated method is inserted beside it"
+            );
+        }
 
-    #[test]
-    fn merge_is_panic_free_over_a_non_object_base() {
-        // A malformed base that somehow made it past load_openapi_base (defensive
-        // only — the merge itself must never panic).
-        let base = serde_json::json!("not an object");
-        let mut generated = serde_json::Map::new();
-        generated.insert("/v1/api:run".to_string(), serde_json::json!({ "post": {} }));
-        let merged = merge_openapi_base(&base, serde_json::json!({}), &generated);
-        assert!(merged["paths"]["/v1/api:run"]["post"].is_object());
+        // Inserts whole path item when base lacks the path.
+        {
+            let base = serde_json::json!({ "openapi": "3.1.0", "info": {}, "paths": {} });
+            let mut generated = serde_json::Map::new();
+            generated.insert(
+                "/v1/api:run".to_string(),
+                serde_json::json!({ "post": { "x-restact-verb": { "kind": "action" } } }),
+            );
+            let merged = merge_openapi_base(&base, serde_json::json!({}), &generated);
+            assert_eq!(merged["paths"]["/v1/api:run"]["post"]["x-restact-verb"]["kind"], "action");
+        }
+
+        // Leaves undeployed documented routes untouched.
+        {
+            // The base documents a route for a verb that isn't (or isn't currently)
+            // deployed: no matching entry in `generated_paths` at all. It must survive
+            // the merge byte-for-byte, hand-written x-restact-verb included.
+            let base = serde_json::json!({
+                "openapi": "3.1.0",
+                "info": {},
+                "paths": {
+                    "/v1/library/author/{id}": {
+                        "get": { "operationId": "readAuthor" },
+                        "delete": {
+                            "operationId": "deleteAuthor",
+                            "x-restact-verb": { "name": "delete", "kind": "action" }
+                        }
+                    }
+                }
+            });
+            let merged = merge_openapi_base(&base, serde_json::json!({}), &serde_json::Map::new());
+            assert_eq!(merged["paths"]["/v1/library/author/{id}"]["get"]["operationId"], "readAuthor");
+            assert_eq!(
+                merged["paths"]["/v1/library/author/{id}"]["delete"]["x-restact-verb"]["name"],
+                "delete"
+            );
+        }
+
+        // Panic-free over a non-object base.
+        {
+            // A malformed base that somehow made it past load_openapi_base (defensive
+            // only — the merge itself must never panic).
+            let base = serde_json::json!("not an object");
+            let mut generated = serde_json::Map::new();
+            generated.insert("/v1/api:run".to_string(), serde_json::json!({ "post": {} }));
+            let merged = merge_openapi_base(&base, serde_json::json!({}), &generated);
+            assert!(merged["paths"]["/v1/api:run"]["post"].is_object());
+        }
     }
 
     // ---- load_openapi_base (ADR-0055) ---------------------------------------
 
     #[test]
-    fn load_openapi_base_parses_json_by_default_extension() {
+    fn load_openapi_base_formats_and_errors() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("base.json");
-        std::fs::write(&path, r#"{"openapi":"3.1.0","info":{"title":"J"},"paths":{}}"#).unwrap();
-        let doc = load_openapi_base(path.to_str().unwrap()).unwrap();
-        assert_eq!(doc["info"]["title"], "J");
-    }
+        for (filename, content, want_title) in [
+            ("base.json", r#"{"openapi":"3.1.0","info":{"title":"J"},"paths":{}}"#, "J"),
+            ("base.yaml", "openapi: 3.1.0\ninfo:\n  title: Y\npaths: {}\n", "Y"),
+            ("base.yml", "openapi: 3.1.0\ninfo:\n  title: Y2\npaths: {}\n", "Y2"),
+        ] {
+            let path = dir.path().join(filename);
+            std::fs::write(&path, content).unwrap();
+            let doc = load_openapi_base(path.to_str().unwrap()).unwrap();
+            assert_eq!(doc["info"]["title"], want_title, "file {filename}");
+        }
 
-    #[test]
-    fn load_openapi_base_parses_yaml_extension() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("base.yaml");
-        std::fs::write(&path, "openapi: 3.1.0\ninfo:\n  title: Y\npaths: {}\n").unwrap();
-        let doc = load_openapi_base(path.to_str().unwrap()).unwrap();
-        assert_eq!(doc["info"]["title"], "Y");
-    }
-
-    #[test]
-    fn load_openapi_base_parses_yml_extension() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("base.yml");
-        std::fs::write(&path, "openapi: 3.1.0\ninfo:\n  title: Y2\npaths: {}\n").unwrap();
-        let doc = load_openapi_base(path.to_str().unwrap()).unwrap();
-        assert_eq!(doc["info"]["title"], "Y2");
-    }
-
-    #[test]
-    fn load_openapi_base_errs_on_missing_file() {
         let err = load_openapi_base("/no/such/openapi-base-file.json").unwrap_err();
-        assert!(err.to_string().contains("/no/such/openapi-base-file.json"));
-    }
+        assert!(err.to_string().contains("/no/such/openapi-base-file.json"), "missing file error");
 
-    #[test]
-    fn load_openapi_base_errs_on_bad_syntax() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("bad.json");
-        std::fs::write(&path, "{ this is not valid json").unwrap();
-        let err = load_openapi_base(path.to_str().unwrap()).unwrap_err();
-        assert!(err.to_string().contains(path.to_str().unwrap()));
-    }
-
-    #[test]
-    fn load_openapi_base_errs_on_bad_yaml_syntax() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("bad.yaml");
-        // Mismatched indentation / an unterminated flow mapping — invalid YAML.
-        std::fs::write(&path, "openapi: 3.1.0\ninfo: [unterminated\n").unwrap();
-        let err = load_openapi_base(path.to_str().unwrap()).unwrap_err();
-        assert!(err.to_string().contains(path.to_str().unwrap()));
+        for (filename, bad_content) in [
+            ("bad.json", "{ this is not valid json"),
+            ("bad.yaml", "openapi: 3.1.0\ninfo: [unterminated\n"),
+        ] {
+            let path = dir.path().join(filename);
+            // Mismatched indentation / an unterminated flow mapping — invalid YAML.
+            std::fs::write(&path, bad_content).unwrap();
+            let err = load_openapi_base(path.to_str().unwrap()).unwrap_err();
+            assert!(err.to_string().contains(path.to_str().unwrap()), "bad syntax {filename}");
+        }
     }
 
     // --- restact#273: the YAML parser swap is pinned end to end ---------------------------
@@ -832,27 +781,25 @@ mod tests {
         load_openapi_base(path.to_str().unwrap()).unwrap()
     }
 
-    /// `<<` merge keys expand, and a duplicate key is a startup error rather than last-wins.
+    /// YAML 1.2 semantics: merge keys, duplicate key refusal, plain string yes/no/on/off, octal/leading-zero ints.
+    ///
+    /// `yaml_merge_keys_merge_and_duplicate_keys_error`: `<<` merge keys expand, and a duplicate key is a startup error rather than last-wins.
+    ///
+    /// `yaml_12_yes_no_on_off_stay_strings`: yes/no/on/off are plain strings, not booleans.
+    ///
+    /// `yaml_12_octal_and_leading_zero_integers`: YAML 1.2: `0o17` is octal 15; a leading-zero `017` is decimal 17 (not octal 15).
     #[test]
-    fn yaml_merge_keys_merge_and_duplicate_keys_error() {
+    fn yaml_12_semantics_merge_keys_scalars_and_numbers() {
         let v = yaml_value("base: &b {x: 1, y: 2}\nderived:\n  <<: *b\n  y: 3\n");
         assert_eq!(v["derived"], serde_json::json!({"x": 1, "y": 3}));
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("dup.yaml");
         std::fs::write(&path, "a: 1\na: 2\n").unwrap();
-        assert!(load_openapi_base(path.to_str().unwrap()).is_err());
-    }
+        assert!(load_openapi_base(path.to_str().unwrap()).is_err(), "duplicate key must error");
 
-    /// yes/no/on/off are plain strings, not booleans.
-    #[test]
-    fn yaml_12_yes_no_on_off_stay_strings() {
         let v = yaml_value("e: [yes, no, on, off, y, n]\n");
         assert_eq!(v["e"], serde_json::json!(["yes", "no", "on", "off", "y", "n"]));
-    }
 
-    /// YAML 1.2: `0o17` is octal 15; a leading-zero `017` is decimal 17 (not octal 15).
-    #[test]
-    fn yaml_12_octal_and_leading_zero_integers() {
         let v = yaml_value("a: 0o17\nb: 017\n");
         assert_eq!(v["a"], serde_json::json!(15));
         // the parser reads a leading-zero decimal through the YAML 1.2 float rule, so it
@@ -895,35 +842,14 @@ mod tests {
         }
 
         // yaml_load(text) is the production entry this module pins; see each crate's wrapper.
-
         #[test]
-        fn nesting_up_to_the_default_depth_is_accepted() {
+        fn depth_and_alias_limits() {
             yaml_load(&nested_block(32)).expect("32 levels of block nesting must parse");
-        }
-
-        #[test]
-        fn nesting_beyond_the_default_depth_of_64_is_refused() {
             assert!(yaml_load(&nested_block(65)).is_err(), "65 block levels must be refused (limit 64)");
             assert!(yaml_load(&nested_block(500)).is_err(), "500 block levels must be refused");
             assert!(yaml_load(&nested_flow(500)).is_err(), "500 flow levels must be refused");
-        }
 
-        #[test]
-        fn a_document_with_more_than_250k_nodes_is_refused() {
-            let big = format!("[{}]\n", vec!["1"; 300_000].join(","));
-            assert!(yaml_load(&big).is_err(), "300k scalars exceed the 250k node budget");
-            let ok = format!("[{}]\n", vec!["1"; 1_000].join(","));
-            yaml_load(&ok).expect("1k scalars must parse");
-        }
-
-        #[test]
-        fn a_document_with_more_than_64_mib_of_scalar_text_is_refused() {
-            let huge = format!("k: \"{}\"\n", "x".repeat(70 * 1024 * 1024));
-            assert!(yaml_load(&huge).is_err(), "a 70 MiB scalar exceeds the 64 MiB scalar budget");
-        }
-
-        #[test]
-        fn alias_expansion_bombs_are_refused() {
+            yaml_load("base: &b {x: 1}\nuse: *b\nother: *b\n").expect("a few aliases are fine");
             // One anchor, thousands of aliases of it: the alias/anchor ratio guard (10x past 100 aliases).
             let aliases = vec!["*a"; 2_000].join(",");
             let ratio = format!("x: &a 1\ny: [{aliases}]\n");
@@ -938,8 +864,14 @@ mod tests {
         }
 
         #[test]
-        fn ordinary_anchors_and_aliases_still_parse() {
-            yaml_load("base: &b {x: 1}\nuse: *b\nother: *b\n").expect("a few aliases are fine");
+        fn node_and_scalar_byte_budgets() {
+            let big = format!("[{}]\n", vec!["1"; 300_000].join(","));
+            assert!(yaml_load(&big).is_err(), "300k scalars exceed the 250k node budget");
+            let ok = format!("[{}]\n", vec!["1"; 1_000].join(","));
+            yaml_load(&ok).expect("1k scalars must parse");
+
+            let huge = format!("k: \"{}\"\n", "x".repeat(70 * 1024 * 1024));
+            assert!(yaml_load(&huge).is_err(), "a 70 MiB scalar exceeds the 64 MiB scalar budget");
         }
     }
 }

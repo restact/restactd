@@ -47,12 +47,7 @@ pub fn http() -> ureq::Agent {
     ureq::Agent::config_builder().http_status_as_error(false).proxy(None).build().into()
 }
 
-#[path = "bound_port.rs"]
-mod bound_port;
-#[path = "../common/drained.rs"]
-mod drained;
-#[path = "../common/shared_compile_cache.rs"]
-mod shared_compile_cache;
+use crate::{bound_port, drained, shared_compile_cache};
 #[path = "worker_parent.rs"]
 pub mod worker_parent;
 #[allow(unused_imports)]

@@ -126,7 +126,6 @@ fn refused(r: &Resp, what: &str) {
 /// spelling, and nothing is registered by a refused attempt.
 /// Red today: `is_operator` sees only a principal, and a delegated principal carries
 /// the grant subject's identity with no `sub_scope`, so it passes as the operator.
-#[tokio::test(flavor = "multi_thread")]
 async fn sp285_a_delegated_operator_cannot_deploy_at_root_scope() {
     if !have_runner() {
         return;
@@ -163,7 +162,6 @@ async fn sp285_a_delegated_operator_cannot_deploy_at_root_scope() {
 /// `PUT :verb/code`, `POST :verb/rollback` and `PUT :verb/props` on a root verb the
 /// operator owns: the delegated token (the owner's subject, write grant) is refused
 /// and nothing changes; afterwards the operator's own bearer can still do each.
-#[tokio::test(flavor = "multi_thread")]
 async fn sp285_a_delegated_operator_cannot_replace_roll_back_or_declare_props_at_root_scope() {
     if !have_runner() {
         return;
@@ -210,7 +208,6 @@ async fn sp285_a_delegated_operator_cannot_replace_roll_back_or_declare_props_at
 /// gate, so it is the operator privilege alone. The verb is owned by carol, so the
 /// delegated token (subject ops) has no ordinary right to it; the operator's own bearer
 /// removes it (control), the delegated one does not.
-#[tokio::test(flavor = "multi_thread")]
 async fn sp285_a_delegated_operator_cannot_delete_a_root_verb() {
     if !have_runner() {
         return;
@@ -408,7 +405,6 @@ pub(crate) async fn assert_probe_served(st: &Arc<AppState>, tok: Option<&str>, h
 /// HS256: a bearer with `sub: "anonymous"` is `401` and has no effect; alice is the
 /// control. The refusal body is byte-identical to the forged-signature `401` and does
 /// not say why (no oracle for the reservation).
-#[tokio::test(flavor = "multi_thread")]
 async fn sp276_hs256_anonymous_subject_is_refused_and_is_no_oracle() {
     for b in backends() {
         let n = b.name;
@@ -433,7 +429,6 @@ async fn sp276_hs256_anonymous_subject_is_refused_and_is_no_oracle() {
 
 /// The reservation is the exact, case-sensitive string `anonymous`, compared as the
 /// credential carries it: other subjects (including near-misses) stay ordinary.
-#[tokio::test(flavor = "multi_thread")]
 async fn sp276_only_the_exact_subject_is_reserved() {
     for b in backends() {
         let n = b.name;
@@ -446,7 +441,6 @@ async fn sp276_only_the_exact_subject_is_reserved() {
 
 /// Unlike `client:`, the reservation does not depend on delegation being live: with
 /// `RESTACT_DELEGATION=off` and with no JWT secret (trusted header only) it still holds.
-#[tokio::test(flavor = "multi_thread")]
 async fn sp276_the_reservation_holds_without_delegation() {
     for b in backends() {
         let n = b.name;
@@ -463,7 +457,6 @@ async fn sp276_the_reservation_holds_without_delegation() {
 
 /// The path-scoped sub-token (an HS256 bearer whose `aud` is the sub-token audience) is
 /// an ordinary credential too.
-#[tokio::test(flavor = "multi_thread")]
 async fn sp276_sub_token_with_anonymous_subject_is_refused() {
     for b in backends() {
         let n = b.name;
@@ -480,7 +473,6 @@ async fn sp276_sub_token_with_anonymous_subject_is_refused() {
 }
 
 /// The trusted forwarded-identity header (value trimmed, as for `client:`).
-#[tokio::test(flavor = "multi_thread")]
 async fn sp276_trusted_header_anonymous_subject_is_refused() {
     for b in backends() {
         let n = b.name;
@@ -499,7 +491,6 @@ async fn sp276_trusted_header_anonymous_subject_is_refused() {
 /// An OIDC-verified token whose subject claim is `anonymous`; the control is a token
 /// from the same (runtime-minted) key for another subject. The refusal body equals the
 /// invalid-token 401.
-#[tokio::test(flavor = "multi_thread")]
 async fn sp276_oidc_anonymous_subject_is_refused() {
     let key = OidcKey::generate();
     let (alice, anon) = (key.token("alice@example.com"), key.token("anonymous"));
@@ -519,7 +510,6 @@ async fn sp276_oidc_anonymous_subject_is_refused() {
 }
 
 /// The remote MCP facet runs the same identity chain per tool call.
-#[tokio::test(flavor = "multi_thread")]
 async fn sp276_mcp_facet_anonymous_subject_is_refused() {
     for b in backends() {
         let n = b.name;
@@ -555,7 +545,6 @@ async fn sp276_mcp_facet_anonymous_subject_is_refused() {
 /// The exchange's `actor_token` is verified through the same chain, so an `anonymous`
 /// bearer cannot prove a principal actor. (If a grant naming `anonymous` as actor is
 /// itself refused at creation, that is a refusal too and the exchange is never reached.)
-#[tokio::test(flavor = "multi_thread")]
 async fn sp276_exchange_actor_token_with_anonymous_subject_is_refused() {
     for b in backends() {
         let n = b.name;
@@ -578,7 +567,6 @@ async fn sp276_exchange_actor_token_with_anonymous_subject_is_refused() {
 /// A grant whose SUBJECT is `anonymous`, stored directly (the API would not mint one),
 /// exchanged by its actor: the delegated request is `401`, byte-identical to a delegated
 /// token whose grant is gone, and an ownerless object is unchanged.
-#[tokio::test(flavor = "multi_thread")]
 async fn sp276_delegated_token_with_anonymous_grant_subject_is_refused() {
     for b in backends() {
         let n = b.name;
@@ -610,7 +598,6 @@ async fn sp276_delegated_token_with_anonymous_grant_subject_is_refused() {
 /// Fails closed outside the router task-local too: `authenticate_request_inner` refuses
 /// an `anonymous` bearer whether the router recognises delegation or not (the `client:`
 /// reservation is conditional on that; this one is not).
-#[tokio::test(flavor = "multi_thread")]
 async fn sp276_reservation_is_unconditional_inside_and_outside_the_task_local() {
     use axum::http::HeaderMap;
     for b in backends() {
@@ -633,7 +620,6 @@ async fn sp276_reservation_is_unconditional_inside_and_outside_the_task_local() 
 
 /// The reservation is a list/predicate, so #325 can add to it: nothing in these tests
 /// requires it to be a single constant, but `client:` must keep behaving as before.
-#[tokio::test(flavor = "multi_thread")]
 async fn sp276_the_client_prefix_reservation_is_unchanged() {
     for b in backends() {
         let n = b.name;
@@ -708,7 +694,6 @@ const PUBLIC_WRITE: &str = r#"{"read":["public"],"write":["public"],"delete":["o
 /// writer must not record the writer as owner (it is a rotation of an existing object,
 /// not a birth). Control: the same write on an OWNED slot leaves the owner alone (so a
 /// red run is the claim and not a broken harness).
-#[tokio::test(flavor = "multi_thread")]
 async fn sp275_a_mediated_value_write_does_not_claim_an_ownerless_slot() {
     for b in backends() {
         let n = b.name;
@@ -734,7 +719,6 @@ async fn sp275_a_mediated_value_write_does_not_claim_an_ownerless_slot() {
 /// `$policy`. The write may be admitted or refused, but it must never record the
 /// writer as the owner. (Expected fail-closed result: refused, because the owner-only
 /// restamp of a policy-less slot belongs to the slot's own owner and it has none.)
-#[tokio::test(flavor = "multi_thread")]
 async fn sp275_a_policy_less_ownerless_slot_is_not_claimed_either() {
     for b in backends() {
         let n = b.name;
@@ -753,7 +737,6 @@ async fn sp275_a_policy_less_ownerless_slot_is_not_claimed_either() {
 }
 
 /// A true birth still records its creator as the owner (the fix must not break creation).
-#[tokio::test(flavor = "multi_thread")]
 async fn sp275_a_fresh_slot_is_still_born_owned() {
     for b in backends() {
         let n = b.name;
@@ -763,4 +746,39 @@ async fn sp275_a_fresh_slot_is_still_born_owned() {
         assert_eq!(r.status, StatusCode::CREATED, "[{n}] {}", r.text);
         assert_eq!(owner_of(&st, &fresh).as_deref(), Some("carol"), "[{n}] a fresh slot records its creator");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sp285_delegated_operator_root_scope_refusals() {
+    crate::tests::test_support::run_async_cases!(
+        sp285_a_delegated_operator_cannot_deploy_at_root_scope,
+        sp285_a_delegated_operator_cannot_replace_roll_back_or_declare_props_at_root_scope,
+        sp285_a_delegated_operator_cannot_delete_a_root_verb,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sp276_anonymous_subject_reservation_across_all_carriers() {
+    crate::tests::test_support::run_async_cases!(
+        sp276_hs256_anonymous_subject_is_refused_and_is_no_oracle,
+        sp276_only_the_exact_subject_is_reserved,
+        sp276_the_reservation_holds_without_delegation,
+        sp276_sub_token_with_anonymous_subject_is_refused,
+        sp276_trusted_header_anonymous_subject_is_refused,
+        sp276_oidc_anonymous_subject_is_refused,
+        sp276_mcp_facet_anonymous_subject_is_refused,
+        sp276_exchange_actor_token_with_anonymous_subject_is_refused,
+        sp276_delegated_token_with_anonymous_grant_subject_is_refused,
+        sp276_reservation_is_unconditional_inside_and_outside_the_task_local,
+        sp276_the_client_prefix_reservation_is_unchanged,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sp275_mediated_value_write_ownerless_and_fresh_slot_cases() {
+    crate::tests::test_support::run_async_cases!(
+        sp275_a_mediated_value_write_does_not_claim_an_ownerless_slot,
+        sp275_a_policy_less_ownerless_slot_is_not_claimed_either,
+        sp275_a_fresh_slot_is_still_born_owned,
+    );
 }

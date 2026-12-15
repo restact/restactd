@@ -206,7 +206,6 @@ macro_rules! each_backend {
 }
 
 // 1
-#[tokio::test]
 async fn paused_hook_is_not_fired() {
     each_backend!(fx, {
         let route = format!("{}/{{id}}:onCreate", fx.root("pw"));
@@ -222,7 +221,6 @@ async fn paused_hook_is_not_fired() {
 }
 
 // 2
-#[tokio::test]
 async fn paused_hook_does_not_fall_through_to_an_ancestor_hook() {
     each_backend!(fx, {
         let far = format!("{}:onCreate", fx.root("pa"));
@@ -241,7 +239,6 @@ async fn paused_hook_does_not_fall_through_to_an_ancestor_hook() {
 }
 
 // 3
-#[tokio::test]
 async fn paused_hook_direct_invocation_runs_as_caller() {
     each_backend!(fx, {
         let route = format!("{}/{{id}}:onCreate", fx.root("pw"));
@@ -259,7 +256,6 @@ async fn paused_hook_direct_invocation_runs_as_caller() {
 }
 
 // 4
-#[tokio::test]
 async fn paused_hook_scheduled_invocation_unaffected() {
     each_backend!(fx, {
         let route = format!("{}/{{id}}:onCreate", fx.root("pw"));
@@ -279,7 +275,6 @@ async fn paused_hook_scheduled_invocation_unaffected() {
 }
 
 // 5
-#[tokio::test]
 async fn paused_hook_composed_invocation_unaffected() {
     each_backend!(fx, {
         let route = format!("{}/{{id}}:onCreate", fx.root("pw"));
@@ -297,7 +292,6 @@ async fn paused_hook_composed_invocation_unaffected() {
 }
 
 // 6
-#[tokio::test]
 async fn paused_hook_meta_shows_paused_and_discovery_does_not() {
     each_backend!(fx, {
         let route = format!("{}/{{id}}:onCreate", fx.root("pw"));
@@ -357,19 +351,16 @@ async fn resume_by(act: &str) {
 }
 
 // 7
-#[tokio::test]
 async fn paused_cleared_by_code_put() {
     resume_by("code").await;
 }
 
 // 8
-#[tokio::test]
 async fn paused_cleared_by_rollback() {
     resume_by("rollback").await;
 }
 
 // 9
-#[tokio::test]
 async fn paused_cleared_by_reregistration() {
     resume_by("reregister").await;
 }
@@ -409,26 +400,22 @@ async fn carried_by(act: &str) {
 }
 
 // 10
-#[tokio::test]
 async fn paused_carried_by_policy_write() {
     carried_by("policy").await;
 }
 
 // 11
-#[tokio::test]
 async fn paused_carried_by_unchanged_policy_resave() {
     carried_by("resave").await;
 }
 
 // 12
-#[tokio::test]
 async fn paused_carried_by_props_write() {
     carried_by("props").await;
 }
 
 // 10b (restact#254 C2 review m3): a policy PUT at an INSTANCE path of a paused hook creates a
 // shadow registration; it inherits the definition's pause (fail-closed), it is not a new verb.
-#[tokio::test]
 async fn paused_inherited_by_an_instance_path_policy_shadow() {
     each_backend!(fx, {
         let route = format!("{}/{{id}}:onCreate", fx.root("pw"));
@@ -448,7 +435,6 @@ async fn paused_inherited_by_an_instance_path_policy_shadow() {
 }
 
 // 13
-#[tokio::test]
 async fn paused_survives_a_store_reload() {
     each_backend!(fx, {
         let route = format!("{}/{{id}}:onCreate", fx.root("pw"));
@@ -463,7 +449,6 @@ async fn paused_survives_a_store_reload() {
 
 // 14
 /// REGRESSION PIN: intentionally green without the feature. A fresh deploy is never paused.
-#[tokio::test]
 async fn paused_new_verb_is_never_paused() {
     each_backend!(fx, {
         let route = format!("{}/{{id}}:onCreate", fx.root("pw"));
@@ -474,4 +459,40 @@ async fn paused_new_verb_is_never_paused() {
         assert_eq!(fx.create(&p1).await, StatusCode::CREATED);
         assert!(fx.fired("h", &p1).await, "and it fires: {}", fx.hits().await);
     });
+}
+
+#[test]
+fn paused_hook_firing_invocation_and_visibility_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        paused_hook_is_not_fired,
+        paused_hook_does_not_fall_through_to_an_ancestor_hook,
+        paused_hook_direct_invocation_runs_as_caller,
+        paused_hook_scheduled_invocation_unaffected,
+        paused_hook_composed_invocation_unaffected,
+        paused_hook_meta_shows_paused_and_discovery_does_not,
+    );
+}
+
+#[test]
+fn paused_hook_clear_and_carry_write_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        paused_cleared_by_code_put,
+        paused_cleared_by_rollback,
+        paused_cleared_by_reregistration,
+        paused_carried_by_policy_write,
+        paused_carried_by_unchanged_policy_resave,
+        paused_carried_by_props_write,
+    );
+}
+
+#[test]
+fn paused_hook_inheritance_reload_and_new_verb_cases() {
+    crate::tests::test_support::run_isolated_async_cases!(
+        unpaused;
+        paused_inherited_by_an_instance_path_policy_shadow,
+        paused_survives_a_store_reload,
+        paused_new_verb_is_never_paused,
+    );
 }
