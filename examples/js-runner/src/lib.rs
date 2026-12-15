@@ -79,10 +79,10 @@ mod stack_overflow_tests;
 #[cfg(not(test))]
 use bindings::rest_act::plugin::host::log;
 use bindings::rest_act::plugin::host::LogLevel;
-#[cfg(test)]
-use console_tests::log;
 use bindings::rest_act::plugin::{compose, event, identity, llm, object, request, response};
 use bindings::{Guest, InvocationError, Payload};
+#[cfg(test)]
+use console_tests::log;
 
 use std::cell::{Cell, RefCell};
 use std::collections::hash_map::DefaultHasher;
@@ -92,8 +92,8 @@ use std::rc::Rc;
 
 use rquickjs::convert::Coerced;
 use rquickjs::function::{Opt, Rest};
-use rquickjs::FromJs;
 use rquickjs::object::Filter;
+use rquickjs::FromJs;
 use rquickjs::{
     Array, ArrayBuffer, CatchResultExt, CaughtError, Context, Ctx, Exception, Function, IntoJs, Module, Object,
     Persistent, Promise, Runtime, TypedArray, Value,

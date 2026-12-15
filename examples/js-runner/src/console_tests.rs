@@ -53,7 +53,8 @@ fn each_console_method_logs_at_its_level() {
 
 #[test]
 fn several_arguments_are_joined_with_a_space() {
-    let (_, got) = logged("console.log('count:', 3, true, null, undefined); log('x', 1.5); console.warn(); return 'ok';");
+    let (_, got) =
+        logged("console.log('count:', 3, true, null, undefined); log('x', 1.5); console.warn(); return 'ok';");
     assert_eq!(got, lines(&[("info", "count: 3 true null undefined"), ("info", "x 1.5"), ("warn", "")]));
 }
 
@@ -80,7 +81,9 @@ fn objects_arrays_and_other_values_are_formatted() {
 
 #[test]
 fn an_error_is_logged_with_its_name_message_and_stack() {
-    let (_, got) = logged("function thrower() { return new TypeError('bad input'); } console.error('failed:', thrower()); return 'ok';");
+    let (_, got) = logged(
+        "function thrower() { return new TypeError('bad input'); } console.error('failed:', thrower()); return 'ok';",
+    );
     assert_eq!(got.len(), 1, "{got:?}");
     let (level, line) = &got[0];
     assert_eq!(*level, "error");
@@ -132,11 +135,13 @@ fn stopped(script: &'static str) -> (Result<Vec<u8>, super::InvocationError>, Li
 #[test]
 fn a_stopped_call_writes_no_line() {
     // A trip the script absorbed: the log after it reaches no host call.
-    let (r, got) = stopped("function invoke(i) { __absorb(() => { while (true) {} }); console.log('after'); return 'ok'; }");
+    let (r, got) =
+        stopped("function invoke(i) { __absorb(() => { while (true) {} }); console.log('after'); return 'ok'; }");
     assert_eq!(r.expect_err("stopped").code, "cpu-budget");
     assert!(got.is_empty(), "{got:?}");
     // A trip inside formatting (a toJSON that spins).
-    let (r, got) = stopped("function invoke(i) { console.log('before', {toJSON() { while (true) {} }}); return 'ok'; }");
+    let (r, got) =
+        stopped("function invoke(i) { console.log('before', {toJSON() { while (true) {} }}); return 'ok'; }");
     assert_eq!(r.expect_err("stopped").code, "cpu-budget");
     assert!(got.is_empty(), "{got:?}");
     // A toJSON that runs the heap out.
