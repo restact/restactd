@@ -1343,9 +1343,9 @@ fn validate(script: &[u8]) -> Result<Vec<u8>, InvocationError> {
 /// What the top-level statements of a script define, as far as the upload check needs.
 #[derive(Default)]
 struct TopLevel {
-    /// An undecorated `async def invoke`.
+    /// The last top-level binding of `invoke` is an undecorated `async def`.
     async_invoke: bool,
-    /// An undecorated `async def handle`.
+    /// The last top-level binding of `handle` is an undecorated `async def`.
     async_handle: bool,
     /// Any top-level `def`, `async def` or assignment of `invoke`.
     binds_invoke: bool,
@@ -3221,6 +3221,9 @@ mod tests {
             "async def invoke(i):\n    return 1\nasync def handle(r):\n    return {}\n",
             // `handle ==` is a comparison, not a binding.
             "handle == 1\nasync def invoke(i):\n    return 1\n",
+            // A later async def replaces a plain one.
+            "def invoke(i):\n    return 1\nasync def invoke(i):\n    return 2\n",
+            "def handle(r):\n    return {}\nasync def handle(r):\n    return {}\n",
         ] {
             let e = validate(src.as_bytes()).expect_err(src);
             assert_eq!(e.code, "syntax-error", "{src}");
@@ -3246,6 +3249,8 @@ mod tests {
             // A later binding is the one the call sees.
             "async def invoke(i):\n    return 1\ninvoke = to_sync(invoke)\n",
             "async def invoke(i):\n    return 1\ndef invoke(i):\n    return 2\n",
+            "async def handle(r):\n    return {}\nhandle = to_sync(handle)\n",
+            "async def handle(r):\n    return {}\ndef handle(r):\n    return {}\n",
         ] {
             assert!(validate(src.as_bytes()).is_ok(), "{src}: {:?}", validate(src.as_bytes()));
         }

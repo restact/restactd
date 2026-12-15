@@ -106,13 +106,14 @@ fn a_value_that_cannot_be_formatted_throws_and_logs_nothing() {
 
 #[test]
 fn a_long_line_is_cut_at_the_bound_and_later_arguments_are_still_formatted() {
-    let (_, got) = logged("var s = 'x'.repeat(40000); log(s, s, s, 'tail'); log('\u{e9}'.repeat(40000)); return 'ok';");
+    let (_, got) =
+        logged("var s = 'x'.repeat(40000); log(s, s, s, 'tail'); log('\u{20ac}'.repeat(30000)); return 'ok';");
     assert_eq!(got.len(), 2, "{got:?}");
     assert_eq!(got[0].1.len(), LOG_LINE_MAX_BYTES);
     assert!(got[0].1.starts_with(&format!("{} x", "x".repeat(40000))), "the second argument follows a space");
-    // A two-byte character is never split: the cut lands on the boundary below the bound.
-    assert_eq!(got[1].1.len(), LOG_LINE_MAX_BYTES);
-    assert!(got[1].1.chars().all(|c| c == '\u{e9}'));
+    // A three-byte character is never split: 65536 is not a multiple of 3, so the cut moves down to the boundary below.
+    assert_eq!(got[1].1.len(), LOG_LINE_MAX_BYTES - LOG_LINE_MAX_BYTES % 3);
+    assert!(got[1].1.chars().all(|c| c == '\u{20ac}'));
     // An argument past the bound that cannot be formatted still throws, and nothing is written.
     let (out, got) = logged(
         "var o = {}; o.self = o; try { log('x'.repeat(70000), o); return 'no-error'; } catch (e) { return String(e instanceof TypeError); }",
