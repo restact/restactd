@@ -15104,6 +15104,7 @@ async fn admin_reset_cases() {
         // wipe covered them.
         let st = with_reset_policy(fresh_state(), &["public"]);
         let rec = crate::store::RegistrationRecord {
+            target_owner: None,
             id: "sch-1".into(),
             kind: "schedule".into(),
             owner: "anonymous".into(),
@@ -15913,6 +15914,7 @@ async fn authenticated_async_flow_cases() {
         // DELETE is the M3 401. A no-auth host keeps serving them.
         fn seed(st: &Arc<AppState>, id: &str, kind: &str) {
             let rec = crate::store::RegistrationRecord {
+                target_owner: None,
                 id: id.into(),
                 kind: kind.into(),
                 owner: "anonymous".into(),
@@ -19745,6 +19747,7 @@ fn rg_insert_pre_gate(
     event: Option<&str>,
 ) {
     let rec = crate::store::RegistrationRecord {
+        target_owner: None,
         id: id.into(),
         kind: "subscription".into(),
         owner: owner.into(),

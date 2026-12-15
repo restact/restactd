@@ -123,6 +123,8 @@ pub struct DeployedVerb {
     pub allowed_calls: HashSet<String>,
     /// The subset of `allowed_calls` recorded as action calls when the verb was written (ADR-0043).
     pub action_calls: HashSet<String>,
+    /// The owner each exact declared edge resolved to when the verb was written (ADR-0197).
+    pub call_owners: std::collections::BTreeMap<String, String>,
     /// Authorization policy (MOO subset; ADR-0017).
     pub policy: Policy,
     /// Whether the host GRANTS the compose capability: declared AND imported (E-3).
@@ -1544,6 +1546,7 @@ mod tests {
 
     fn dv(kind: VerbKind) -> DeployedVerb {
         DeployedVerb {
+            call_owners: Default::default(),
             declared: Default::default(),
             owner_authored: false,
             code_writer: crate::registry::CodeWriter::NotOwner,

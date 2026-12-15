@@ -409,8 +409,9 @@ impl ScriptGrants {
 pub(crate) enum EdgeKinds {
     /// A write that carries code or declarations: resolve each edge now.
     Record,
-    /// A write that restates the stored verb (a policy write): carry the stored action edges forward.
-    Keep(std::collections::HashSet<String>),
+    /// A write that restates the stored verb (a policy write): carry the stored action edges and the owners
+    /// each exact edge reached forward (ADR-0197).
+    Keep(std::collections::HashSet<String>, std::collections::BTreeMap<String, String>),
 }
 
 /// Inputs to [`deploy`](crate::wasm_exec::WasmtimeExecutor::deploy), bundled into

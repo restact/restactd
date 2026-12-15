@@ -9,6 +9,8 @@ summary: >-
 ---
 # ADR-0043 — `*:<verbName>` compose-call patterns (dynamic dispatch targets)
 
+Amended by [ADR-0197](0197-lent-authority-reaches-only-owners-its-lender-chose.md): under lent authority a pattern edge reaches only the lender's own verbs, and an exact edge's owner is recorded when the caller is written.
+
 
 ## Context
 

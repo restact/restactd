@@ -250,6 +250,29 @@ pub(crate) fn with_firing<R>(firing: bool, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+thread_local! {
+    /// The owner the registration pinned for its target at create, for the firing now starting (ADR-0197).
+    static FIRING_TARGET_OWNER: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` (a synchronous `Executor::invoke`) with the owner a firing's registration pinned for its target. Read once
+/// at the root, like the firing mark; a firing with none reaches only its registrant's own verbs.
+pub(crate) fn with_firing_target_owner<R>(owner: Option<String>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<String>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FIRING_TARGET_OWNER.with(|c| *c.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(FIRING_TARGET_OWNER.with(|c| c.replace(owner)));
+    f()
+}
+
+/// The owner the firing now starting on this thread pinned for its target.
+pub(crate) fn firing_target_owner() -> Option<String> {
+    FIRING_TARGET_OWNER.with(|c| c.borrow().clone())
+}
+
 /// Whether the invoke now starting on this thread is a registration firing.
 pub(crate) fn in_firing() -> bool {
     IN_FIRING.with(std::cell::Cell::get)

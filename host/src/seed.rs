@@ -649,7 +649,7 @@ impl SeedVerb {
         use crate::policy::render_subjects;
         // Exhaustive on purpose: a new record field must be classed compared or excluded here.
         // Excluded: `imports` and `component` (derived from the component or runner), the runner `sha256` of a source
-        // verb (shared by every script verb, derived by the host), `action_calls`, the three times and the history ring.
+        // verb (shared by every script verb, derived by the host), `action_calls`, `call_owners`, the three times and the history ring.
         let store::DeploymentRecord {
             route: _,
             kind,
@@ -659,6 +659,7 @@ impl SeedVerb {
             wall_clock_ms,
             allowed_calls,
             action_calls: _,
+            call_owners: _,
             imports: _,
             source_media_type,
             created_at_unix: _,
