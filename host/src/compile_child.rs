@@ -412,9 +412,10 @@ impl Drop for ChildGuard {
 #[cfg(test)]
 pub(crate) type StartCheck = Arc<dyn Fn(u32) -> bool + Send + Sync>;
 
-/// The longest the driver waits for a `StartCheck` before it fails the test instead of spinning.
+/// The longest the driver waits for a `StartCheck` before it fails the test instead of spinning; under the deploy
+/// rig's 5 s wall backstop, so a start that never comes is reported as this bound and not as the wall stop.
 #[cfg(test)]
-const PANIC_START_BOUND: Duration = Duration::from_secs(5);
+const PANIC_START_BOUND: Duration = Duration::from_secs(3);
 
 #[cfg(test)]
 fn inject_panic() {

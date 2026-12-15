@@ -18,8 +18,9 @@
 //!   null itself and leaves the environment and arguments alone. `DriveOptions::new(deadline: Duration,
 //!   cpu_seconds: u32, artifact_cap: u64)` with public fields `cancel: Arc<AtomicBool>`, `lease: Option<Box<dyn
 //!   Any + Send>>` (dropped after the reap), `pid_sink: Option<Arc<AtomicU32>>` (set right after the spawn) and,
-//!   under `cfg(test)`, `panic_after_spawn: Option<StartCheck>` (`Arc<dyn Fn(u32) -> bool + Send + Sync>`, given the child's pid). `Driven { status: Option<ExitStatus>, kill:
-//!   Option<KillReason>, frame: FrameState, pid: Option<u32> }` with `class() -> Class`.
+//!   under `cfg(test)`, `panic_after_spawn: Option<StartCheck>` (`Arc<dyn Fn(u32) -> bool + Send + Sync>`, given the
+//!   child's pid). `Driven { status: Option<ExitStatus>, kill: Option<KillReason>, frame: FrameState, pid:
+//!   Option<u32> }` with `class() -> Class`.
 //!   `write_ok_header(&mut impl Write, declared_len: u64)` writes an ok frame's header and nothing after it.
 //! - the real child: `CompileMode { InProcess, Child(ChildConfig) }`; `ChildConfig::new(exe: PathBuf)` with consuming
 //!   setters `memory_mb`, `cpu_seconds`, `artifact_cap`, `parallel`, `count_limit(Option<usize>)`, `deadline`;
@@ -534,11 +535,15 @@ async fn compile_child_a_panic_after_the_spawn_reaps_the_child_before_the_lease_
     let mut o = opts(60_000);
     o.pid_sink = Some(pid.clone());
     o.lease = Some(lease);
-    o.panic_after_spawn = Some(Arc::new(|pid| !proc_gone(pid)));
+    // This test observes only the spawn (the pid sink) and the reap, so the child counts as started at once.
+    o.panic_after_spawn = Some(Arc::new(|_| true));
 
     let joined = tokio::task::spawn_blocking(move || drive(sleeper(), b"", o)).await;
     let err = joined.expect_err("the injected panic reaches the join");
     assert!(err.is_panic());
+    let payload = err.into_panic();
+    let msg = payload.downcast_ref::<&str>().copied().or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+    assert_eq!(msg, Some("injected panic after the spawn"), "the injected panic, not the start bound's");
 
     let p = pid.load(Ordering::SeqCst);
     assert_ne!(p, 0, "the child was spawned before the panic");

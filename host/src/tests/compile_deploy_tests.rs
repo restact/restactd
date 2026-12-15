@@ -353,14 +353,15 @@ fn spawn_counted(dir: &Path, pid: u32) -> bool {
     pids(dir).iter().position(|p| *p == pid).is_some_and(|i| read_lines(&dir.join("COUNT")) > i)
 }
 
-/// `sleeper_exe` that is slow to reach its first write, as a child on a busy runner is.
+/// `sleeper_exe` that is slow to reach its first write, as a child on a busy runner is; the earlier-child probe still
+/// runs first, so a slot released before the reap is still seen.
 fn slow_start_sleeper_exe(dir: &Path) -> PathBuf {
     let exe = dir.join("slow-sleeper.sh");
     let d = dir.display();
     script(
         &exe,
         &format!(
-            "#!/bin/sh\nsleep 0.5\nfor p in $(cat {d}/PIDS 2>/dev/null); do kill -0 $p 2>/dev/null && echo alive >> {d}/ALIVE; done\necho $$ >> {d}/PIDS\necho s >> {d}/COUNT\nexec sleep 30\n"
+            "#!/bin/sh\nfor p in $(cat {d}/PIDS 2>/dev/null); do kill -0 $p 2>/dev/null && echo alive >> {d}/ALIVE; done\nsleep 0.5\necho $$ >> {d}/PIDS\necho s >> {d}/COUNT\nexec sleep 30\n"
         ),
     );
     exe
@@ -611,10 +612,10 @@ async fn t1b_u18_the_slot_is_not_reused_before_the_reap() {
     let (s1, s2) = (r.st.clone(), r.st.clone());
     let first =
         tokio::spawn(async move { deploy(&s1, "alice", &wat_unique(3), Some(Duration::from_secs(30))).await.status });
-    until("the first child spawned", CHILD_WAIT, || !pids(r.dir.path()).is_empty()).await;
+    until("the first child counted", CHILD_WAIT, || read_lines(&r.dir.path().join("COUNT")) == 1).await;
     let second =
         tokio::spawn(async move { deploy(&s2, "bob", &wat_unique(4), Some(Duration::from_secs(30))).await.status });
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    until("the second deploy is queued", CHILD_WAIT, || r.sched.waiting() == 1).await;
     assert_eq!(
         read_lines(&r.dir.path().join("COUNT")),
         1,
@@ -853,7 +854,7 @@ async fn t1b_u18_a_drop_between_the_grant_and_the_spawn_spawns_nothing_and_the_s
     let s2 = r.st.clone();
     let second =
         tokio::spawn(async move { deploy(&s2, "bob", &wat_unique(71), Some(Duration::from_secs(30))).await.status });
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    until("the second deploy is queued", CHILD_WAIT, || r.sched.waiting() == 1).await;
     assert_eq!(
         (r.sched.running(), r.sched.waiting()),
         (1, 1),
@@ -947,7 +948,7 @@ async fn t1b_u18_a_driver_panic_after_the_spawn_reaps_before_the_next_grant_and_
 
 /// A child slow to start is still counted before the injected panic kills it.
 async fn t1b_u18_a_driver_panic_after_a_slow_starting_child_still_counts_the_spawn() {
-    driver_panic_after_the_spawn(slow_start_sleeper_exe, 76).await;
+    driver_panic_after_the_spawn(slow_start_sleeper_exe, 86).await;
 }
 
 async fn driver_panic_after_the_spawn(exe: fn(&Path) -> PathBuf, seed: usize) {
@@ -963,10 +964,10 @@ async fn driver_panic_after_the_spawn(exe: fn(&Path) -> PathBuf, seed: usize) {
     let (s1, s2) = (r.st.clone(), r.st.clone());
     let first =
         tokio::spawn(async move { deploy(&s1, "alice", &wat_unique(seed), Some(Duration::from_secs(30))).await });
-    until("the first deploy holds the slot", Duration::from_secs(5), || gate.entered() == 1).await;
+    until("the first deploy holds the slot", CHILD_WAIT, || gate.entered() == 1).await;
     let second =
         tokio::spawn(async move { deploy(&s2, "bob", &wat_unique(seed + 1), Some(Duration::from_secs(30))).await });
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    until("the second deploy is queued", CHILD_WAIT, || r.sched.waiting() == 1).await;
     gate.release();
     let first = first.await.unwrap();
     assert!(
@@ -975,7 +976,12 @@ async fn driver_panic_after_the_spawn(exe: fn(&Path) -> PathBuf, seed: usize) {
         first.status,
         first.text
     );
-    until("the second child spawned", Duration::from_secs(5), || read_lines(&r.dir.path().join("COUNT")) == 2).await;
+    let first_pid = pids(r.dir.path()).first().copied();
+    assert!(
+        first_pid.is_some_and(|p| spawn_counted(r.dir.path(), p)),
+        "the first child was killed before it was counted"
+    );
+    until("the second child spawned", CHILD_WAIT, || read_lines(&r.dir.path().join("COUNT")) == 2).await;
     assert_eq!(
         read_lines(&r.dir.path().join("ALIVE")),
         0,
