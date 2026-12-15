@@ -16,7 +16,7 @@ connection-limit-test.sh 83 1
 egress-test.sh 74 1
 http-verbs-test.sh 224 6
 isolation-test.sh 131 5
-lent-authority-test.sh 162 2
+lent-authority-test.sh 264 2
 lifecycle-test.sh 190 6
 native-test.sh 96 2
 object-binding-test.sh 384 6
