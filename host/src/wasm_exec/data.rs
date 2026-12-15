@@ -5462,6 +5462,7 @@ mod tests {
         DeployedVerb {
             declared: Default::default(),
             owner_authored: false,
+            code_writer: crate::registry::CodeWriter::NotOwner,
             http: None,
             sha256: "deadbeef".into(),
             kind: VerbKind::Function,

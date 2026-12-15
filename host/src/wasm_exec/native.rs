@@ -577,6 +577,7 @@ impl WasmtimeExecutor {
         let action_calls = if spec.kind == VerbKind::Action { spec.allowed_calls.clone() } else { Default::default() };
         let dv = DeployedVerb {
             owner_authored: false,
+            code_writer: crate::registry::CodeWriter::NotOwner,
             http: None,
             sha256: format!("native:{route}"),
             kind: spec.kind,

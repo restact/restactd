@@ -1142,6 +1142,51 @@ async fn a_composed_call_to_a_verify_gated_verb_is_refused() {
     }
 }
 
+/// restactd#2137 (ADR-0196): a verified delivery to a `runs_as=owner` receiver runs its composed function with the
+/// owner's lent authority, so a function a write grantee replaced is refused until its owner writes it again. The
+/// root answers the host's own status and sentence, whoever sent the delivery.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_runs_as_owner_receiver_refuses_a_composed_function_its_owner_did_not_write() {
+    for be in BOTH {
+        let Some(rig) = Rig::open(Opts::new(be)) else { return };
+        let child = format!("{}:run", uniq("t2137c"));
+        plain(&rig.st, "alice", &child, "function", r#"function invoke(i){ return "alice-v1"; }"#, "").await;
+        let g = gated(
+            &rig.st,
+            "alice",
+            "github",
+            &format!(r#"function handle(i){{ return {{status: 200, body: "ran:" + compose("{child}", "{{}}")}}; }}"#),
+            &format!("&runs_as=owner&compose=allow&calls={child}"),
+        )
+        .await;
+        let pol = send(&rig.st, "GET", &format!("/v1/{child}/policy"), Some(&token("alice")), "application/json", Vec::new(), &[]).await;
+        let mut policy = pol.json.clone();
+        policy["write"] = json!(["owner", "sub:bob"]);
+        let r = send(&rig.st, "PUT", &format!("/v1/{child}/policy"), Some(&token("alice")), "application/json", json_bytes(&policy), &[]).await;
+        assert!(r.status.is_success(), "[{be:?}] bob's write share: {} {}", r.status, r.text);
+
+        let body = br#"{"d":1}"#;
+        let r = deliver(&rig.st, &g.route, body, &github(KEY, body)).await;
+        assert!(r.status == StatusCode::OK && r.text.contains("alice-v1"), "[{be:?}] control: the owner-written function runs: {} {}", r.status, r.text);
+
+        let r = send(&rig.st, "PUT", &format!("/v1/{child}/code"), Some(&token("bob")), "text/javascript", br#"function invoke(i){ return "bob-v2"; }"#.to_vec(), &[]).await;
+        assert!(r.status.is_success(), "[{be:?}] bob's replacement (his share allows it): {} {}", r.status, r.text);
+        let body = br#"{"d":2}"#;
+        let r = deliver(&rig.st, &g.route, body, &github(KEY, body)).await;
+        assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "[{be:?}] the replaced function is refused: {}", r.text);
+        assert_eq!(r.code(), "unavailable", "[{be:?}] {}", r.text);
+        assert!(r.detail().contains("code was not written by its owner"), "[{be:?}] the host's own sentence: {}", r.detail());
+        assert!(r.header("retry-after").is_none(), "[{be:?}] only the owner ends it, so no Retry-After");
+
+        let code = send(&rig.st, "GET", &format!("/v1/{child}/code"), Some(&token("alice")), "text/javascript", Vec::new(), &[]).await;
+        let r = send(&rig.st, "PUT", &format!("/v1/{child}/code"), Some(&token("alice")), "text/javascript", code.text.into_bytes(), &[]).await;
+        assert!(r.status.is_success(), "[{be:?}] the owner's re-save: {} {}", r.status, r.text);
+        let body = br#"{"d":3}"#;
+        let r = deliver(&rig.st, &g.route, body, &github(KEY, body)).await;
+        assert!(r.status == StatusCode::OK && r.text.contains("bob-v2"), "[{be:?}] re-saved: {} {}", r.status, r.text);
+    }
+}
+
 /// The same refusal when the composing verb is native: it reaches the entry gate through `invoke_core` too,
 /// the callee does not run and no claim is taken. In-process only: the isolation worker is the restactd binary, which
 /// does not carry this test's native verb.

@@ -369,7 +369,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
             Ok(s) => (s, None),
             Err(_) => (None, Some(InvokeError::Internal("the request's write scope could not be read".to_string()))),
         };
-        let ((result, consumed_fuel, ran_produces, http, superseded, restore_fault), marks) = run_with_request_marks(|| delegation::with_invoke_actor(req.actor, || write_scope::with_invoke_write_scope(scope, || match (scope_refusal, exec.restore_refusal(), &req.http_entry) {
+        let ((result, consumed_fuel, ran_produces, http, superseded, restore_fault), marks) = run_with_request_marks(|| delegation::with_invoke_actor(req.actor, || delegation::with_firing(req.firing, || write_scope::with_invoke_write_scope(scope, || match (scope_refusal, exec.restore_refusal(), &req.http_entry) {
             (Some(e), _, _) => (Err(e), 0, None, None, false, false),
             // A restore that could not list the deployments holds an empty registry, so every request is refused
             // before the pin or any resolution (ADR-0016).
@@ -399,7 +399,7 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                     },
                 }
             }
-        })));
+        }))));
         drop(invoke_phase);
         WasmtimeExecutor::emit_code_check_reads();
         let unknown_outcome = marks.unknown_outcome;

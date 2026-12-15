@@ -117,6 +117,7 @@ async fn deploy(e: &Edge, route: &str, kind: &str, extra: &str) {
         DeployedVerb {
             declared: Default::default(),
             owner_authored: false,
+            code_writer: crate::registry::CodeWriter::NotOwner,
             sha256: SHA.to_string(),
             kind: if kind == "action" { VerbKind::Action } else { VerbKind::Function },
             limits: Limits { wall_clock_ms: WALL_MS, ..Limits::default() },

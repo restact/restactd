@@ -117,6 +117,7 @@ pub(crate) fn install_as(exec: &WasmtimeExecutor, object: &str, verb: &str, kind
         DeployedVerb {
             declared: Default::default(),
             owner_authored: false,
+            code_writer: crate::registry::CodeWriter::NotOwner,
             sha256: sha,
             kind,
             limits: Limits::default(),

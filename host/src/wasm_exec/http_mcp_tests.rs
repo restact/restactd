@@ -50,6 +50,7 @@ fn host_with_probes_as(routes: &[(&str, &str)], http: bool) -> Arc<AppState> {
         DeployedVerb {
             declared: Default::default(),
             owner_authored: false,
+            code_writer: crate::registry::CodeWriter::NotOwner,
             sha256: SHA.to_string(),
             kind: if *kind == "action" { VerbKind::Action } else { VerbKind::Function },
             limits: Limits::default(),

@@ -1510,7 +1510,7 @@ pub(crate) fn fire_hook(
     // registrant, so the frame's own run time leaves it out.
     let (result, consumed) = {
         let _other = OtherTree::enter();
-        run_tree(ctx, &route, dv.limits.fuel, input, &registrant, actor, None, resolved, None, false)
+        run_tree(ctx, &route, dv.limits.fuel, input, &registrant, actor, None, resolved, None, false, TreeOrigin::Hook)
     };
     // MOD-C2: charge the hook's compute to the REGISTRANT. In the host process that is a debit
     // on the real ledger; in a process-isolation worker it is recorded and returned in the
@@ -1776,6 +1776,10 @@ struct HostState {
     /// `runs_as=owner` verb switched to them, with every frame since owned by the same principal.
     /// Computed by the host per frame from its parent's bit (ADR-0181), never from anything a verb controls.
     owner_chain: bool,
+    /// This frame runs with lent authority: a `runs_as=owner` switch or a hook root above it lent it a principal the
+    /// request did not bring, or it belongs to a registration firing. Its composed children are checked against it
+    /// (ADR-0196 D1), so it is computed by the host per frame, never from anything a verb controls.
+    lent: bool,
     /// The delegation record on this frame (ADR-0109 D6 a): the actor whose grant
     /// bounds the work, or `None`. Beside `invoker`; see `invoke_core`.
     actor: Option<String>,
@@ -3284,6 +3288,8 @@ impl HostState {
                 edge: Some(CallEdge { kind: edge_kind, caller: self.route_pattern.clone() }),
                 under_http: http_frame,
                 owner_chain: self.owner_chain,
+                lent: self.lent,
+                hook_root: false,
             },
         );
         let outcome = crate::telemetry::facade::invoke_outcome(&core_result);
@@ -5646,7 +5652,35 @@ struct CallerCtx {
     under_http: bool,
     /// The calling frame's `owner_chain` bit; ignored at a root (ADR-0181).
     owner_chain: bool,
+    /// The calling frame's `lent` bit, or at a root whether its tree is a firing of a real registrant (ADR-0196 D1).
+    lent: bool,
+    /// The root of a lifecycle hook tree, which switches to its registrant like a `runs_as=owner` verb (ADR-0196 D1).
+    hook_root: bool,
 }
+
+/// The origin of the tree an `Executor::invoke` is starting: a firing sets the thread's scope, anything else is a request.
+fn tree_origin() -> TreeOrigin {
+    if crate::delegation::in_firing() {
+        TreeOrigin::Firing
+    } else {
+        TreeOrigin::Request
+    }
+}
+
+/// What started an invocation tree (ADR-0196 D1): decided where the tree starts, never inside `run_tree`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TreeOrigin {
+    /// A request, an async continuation or `/mcp`: the principal is the one the request brought.
+    Request,
+    /// A lifecycle hook, which runs as its registrant.
+    Hook,
+    /// A schedule or subscription firing, which runs as its registrant.
+    Firing,
+}
+
+/// Fixed sentences, with no route and no principal: on a composition hop the route is the guest's own string.
+const LENT_NOT_OWNER_DETAIL: &str = "a verb in this request would run with lent authority, but its code was not written by its owner; its owner saving the code again ends this";
+const LENT_DELEGATED_DETAIL: &str = "a verb in this request would run with lent authority, but its code was written under a delegation; its owner saving the code again with their own credential ends this";
 
 /// The declared edge a composed call travels, with the route of the verb that declared it.
 #[derive(Clone)]
@@ -5880,6 +5914,22 @@ fn invoke_core_resolved(
         return Err(InvokeError::Forbidden(crate::http_verb::webhook::verify::OWN_ROUTE_ONLY.to_string()));
     }
 
+    // Lent authority (ADR-0196 D2): a verb that does not switch itself runs only code its owner wrote with full
+    // authority; after the execute check so a caller who may not run it learns nothing, before anything of it runs.
+    let switches = dv.runs_as_owner || caller.hook_root;
+    if caller.lent && !switches && dv.native.is_none() {
+        let refusal = match dv.code_writer {
+            crate::registry::CodeWriter::OwnerFull => None,
+            crate::registry::CodeWriter::OwnerDelegated => Some(("delegation-bound", LENT_DELEGATED_DETAIL)),
+            crate::registry::CodeWriter::NotOwner => Some(("unavailable", LENT_NOT_OWNER_DETAIL)),
+        };
+        if let Some((code, detail)) = refusal {
+            // Kept for the tree so a parent that passes the refusal up keeps the host's status (ADR-0147).
+            delegation_refusal.lock_safe().record(code, detail);
+            return Err(InvokeError::Refused { code: code.to_string(), detail: detail.to_string() });
+        }
+    }
+
     // Runs-as-owner (ADR-0044): a verb deployed with `?runs_as=owner` executes
     // with its OWNER's authority — setuid-style; the owner opted in at deploy.
     // The execute check ABOVE ran against the REAL caller (policy still gates
@@ -5942,6 +5992,9 @@ fn invoke_core_resolved(
     // always, and a child only while its parent was and its principal still owns the verb.
     let owns = principal.subject.as_deref() == Some(dv.policy.owner.as_str());
     let owner_chain = dv.runs_as_owner || (owns && (is_root || caller.owner_chain));
+    // A switch to a real principal starts lending for the frames below it; a switch to the anonymous principal lends
+    // nothing. Any other frame passes its caller's bit down (ADR-0196 D1).
+    let lent = if switches { !principal.is_anonymous() } else { caller.lent };
 
     // Native (host-implemented) verb (ADR-0052): dispatch to the registered host fn
     // instead of compiling/instantiating wasm. It shares the resolved `dv`, the
@@ -5966,6 +6019,7 @@ fn invoke_core_resolved(
             &frame_actor,
             write_scope,
             owner_chain,
+            lent,
             effective,
             native_fn,
             request,
@@ -6087,6 +6141,7 @@ fn invoke_core_resolved(
                 invoker: invoker.clone(),
                 owner: dv.policy.owner.clone(),
                 owner_chain,
+                lent,
                 actor: frame_actor.clone(),
                 write_scope: write_scope.clone(),
                 invoker_granted: dv.invoker_grant,
@@ -6449,6 +6504,7 @@ fn invoke_native(
     actor: &Option<String>,
     write_scope: &Option<Arc<crate::write_scope::TreeWriteScope>>,
     owner_chain: bool,
+    lent: bool,
     effective: CapSet,
     native_fn: NativeHandler,
     request: Option<Arc<crate::request::RequestContext>>,
@@ -6522,6 +6578,7 @@ fn invoke_native(
         invoker: invoker.clone(),
         owner: dv.policy.owner.clone(),
         owner_chain,
+        lent,
         actor: actor.clone(),
         write_scope: write_scope.clone(),
         invoker_granted: dv.invoker_grant,
@@ -7247,6 +7304,7 @@ impl WasmtimeExecutor {
             resolved,
             entry,
             true,
+            tree_origin(),
         );
         // Debit the whole tree's compute against the caller's tenant.
         self.ctx.quotas.debit_account(&tenant, consumed);
@@ -7348,6 +7406,7 @@ impl WasmtimeExecutor {
             resolved,
             entry,
             true,
+            tree_origin(),
         );
         // ADR-0100 D6: mirrors `invoke` above — this executor's OWN limiter
         // state (fresh in a process-isolation worker's own `ExecCtx`, per the
@@ -7377,6 +7436,7 @@ fn run_tree(
     // Whether a trapped frame's forfeit is also sent to the isolation parent: only the request's own tree, since a
     // hook tree is billed to its registrant and its forfeit is not the caller's.
     report_forfeits: bool,
+    origin: TreeOrigin,
 ) -> (std::result::Result<Vec<u8>, InvokeError>, u64) {
     let pool = Arc::new(AtomicU64::new(budget));
     // Every load of this tree, composed callees and the hooks its writes fire included, is the root caller's.
@@ -7412,6 +7472,9 @@ fn run_tree(
         edge: None,
         under_http: false,
         owner_chain: false,
+        // A firing lends its registrant's authority to its target and everything below (ADR-0196 D1).
+        lent: origin == TreeOrigin::Firing && !principal.is_anonymous(),
+        hook_root: origin == TreeOrigin::Hook,
     };
     let write_scope = write_scope.map(|s| Arc::new(crate::write_scope::TreeWriteScope::new(s, principal)));
     let result = invoke_core_resolved(
@@ -7932,6 +7995,7 @@ mod llm_call_site_tests {
             invoker: alice(),
             owner: "alice".to_string(),
             owner_chain: true,
+            lent: false,
             actor: None,
             write_scope: None,
             invoker_granted: false,
@@ -8195,6 +8259,7 @@ mod script_blob_read_tests {
             invoker: principal(who),
             owner: who.to_string(),
             owner_chain: true,
+            lent: false,
             actor: None,
             write_scope: None,
             invoker_granted: false,

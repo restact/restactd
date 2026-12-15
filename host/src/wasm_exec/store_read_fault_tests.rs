@@ -117,6 +117,7 @@ pub(super) fn frame(exec: &Arc<WasmtimeExecutor>, who: &str) -> HostState {
         invoker: principal(who),
         owner: who.to_string(),
         owner_chain: true,
+        lent: false,
         actor: None,
         write_scope: None,
         invoker_granted: false,

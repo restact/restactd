@@ -1034,6 +1034,7 @@ impl WasmtimeExecutor {
                 elevated: rec.delegation.stamp.clone(),
                 paused: rec.paused,
                 owner_authored: rec.owner_authored(),
+                code_writer: rec.code_writer(),
                 code_fault,
                 native: None,
             },

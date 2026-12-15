@@ -659,6 +659,10 @@ replay-floor-test: build ## Event replay stops at an authorization change: polic
 seed-test: build ## Startup seeding (RESTACT_SEED_DIRS): records, restart, tenant protection, plan errors, optional skips, reset, the repository bundles, both backends (ADR-0193)
 	./scripts/seed-test.sh
 
+.PHONY: lent-authority-test
+lent-authority-test: build ## Lent authority (ADR-0196): below a runs_as=owner switch, a hook root or in a schedule or subscription firing, a verb runs only code its owner wrote with a full-authority credential; 503 unavailable or 403 delegation-bound otherwise, both backends
+	./scripts/lent-authority-test.sh
+
 .PHONY: py-parity-test
 py-parity-test: build ## Python-tier parity with JS: obj.path/query/set_at_if + caller.invoker/actor, both backends
 	./scripts/py-parity-test.sh

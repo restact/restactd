@@ -3447,7 +3447,7 @@ async fn b1_an_off_node_skips_a_peers_live_registration() {
         let sw = uniq("sw");
         w.obj(&at, &sw).await;
         let (_g, dt) = w.grant(&at, &bob, false).await;
-        w.must_deploy(&dt, &format!("{sw}:act"), "kind=action&exec=public", COUNT)
+        w.must_deploy(&at, &format!("{sw}:act"), "kind=action&exec=public", COUNT)
             .await;
         let _sid = w.schedule(&dt, &format!("{sw}:act")).await;
         let a = off_node(&w.store);
@@ -3620,7 +3620,7 @@ async fn n1_a_node_without_a_signing_secret_skips_a_peers_live_registration() {
         let sw = uniq("sw");
         w.obj(&at, &sw).await;
         let (_g, dt) = w.grant(&at, &bob, false).await;
-        w.must_deploy(&dt, &format!("{sw}:act"), "kind=action&exec=public", COUNT)
+        w.must_deploy(&at, &format!("{sw}:act"), "kind=action&exec=public", COUNT)
             .await;
         let _sid = w.schedule(&dt, &format!("{sw}:act")).await;
         let exec = WasmtimeExecutor::new(w.store.clone()).expect("executor");
@@ -3771,6 +3771,10 @@ mod d266;
 // ADR-0188: the MCP facet admits a delegated token (child module).
 #[path = "delegation_mcp_tests.rs"]
 mod mcpd;
+
+// restactd#2137: lent authority runs only code its owner wrote (child module).
+#[path = "lent_authority_tests.rs"]
+mod lent;
 
 // restactd#737: a route that resolves to no verb answers `verb-not-deployed`; a verb that ran never passes it up.
 #[path = "verb_not_deployed_tests.rs"]

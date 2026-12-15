@@ -129,7 +129,7 @@ curl -g 'localhost:8080/v1/fan:many?input=17'
 
 ## The caller's identity follows the chain
 
-Each verb in the tree runs as the original caller, not as the verb above it and not as the verb's owner (unless the verb is deployed with `runs_as=owner`; see [Identity and authority](../concepts/identity-and-authority.md)). A callee cannot see or change anything the caller could not.
+Each verb in the tree runs as the original caller, not as the verb above it and not as the verb's owner (unless the verb is deployed with `runs_as=owner`; see [Identity and authority](../concepts/identity-and-authority.md)). A callee cannot see or change anything the caller could not. Below a `runs_as=owner` verb, below a lifecycle hook's root, and in a schedule or subscription firing, the authority is lent, and a verb there that does not run as its owner starts only when its own owner wrote its current code with their own credential (see [Identity and authority](../concepts/identity-and-authority.md#running-as-the-owner)).
 
 An authenticated host uses strict binding, so create the parents first:
 

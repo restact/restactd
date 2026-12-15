@@ -232,6 +232,29 @@ pub(crate) fn with_invoke_actor<R>(actor: Option<String>, f: impl FnOnce() -> R)
     f()
 }
 
+thread_local! {
+    /// The next `Executor::invoke` on this thread starts a registration firing (ADR-0196 D1).
+    static IN_FIRING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` (a synchronous `Executor::invoke`) as a registration firing, whose registrant lends its authority to the
+/// target and everything below it (ADR-0196 D1). Like the actor, read once at the root and never by a later frame.
+pub(crate) fn with_firing<R>(firing: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            IN_FIRING.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(IN_FIRING.with(|c| c.replace(firing)));
+    f()
+}
+
+/// Whether the invoke now starting on this thread is a registration firing.
+pub(crate) fn in_firing() -> bool {
+    IN_FIRING.with(std::cell::Cell::get)
+}
+
 /// The actor the root frame of the invoke now starting on this thread carries.
 pub(crate) fn invoke_actor() -> Option<String> {
     INVOKE_ACTOR.with(|c| c.borrow().clone())

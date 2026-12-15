@@ -53,6 +53,10 @@ pub struct WireRequest {
     /// frame; text it cannot read runs nothing. An older payload without it is an unscoped request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_scope: Option<String>,
+    /// ADR-0196 D1: the request is a schedule or subscription firing, whose registrant lends its authority to the
+    /// target and everything below it. The worker puts it on its root frame as the in-process executor does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub firing: bool,
     /// ADR-0180 D3: K_b, the per-boot key a worker opens artifact entries under, base64. Absent with no compile
     /// cache, so the worker asks for nothing. Never the cache key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1052,6 +1056,7 @@ impl ProcessExecutor {
             claims: principal.claims.clone(),
             actor: crate::delegation::invoke_actor(),
             write_scope: crate::write_scope::invoke_write_scope().map(|s| s.wire_text()),
+            firing: crate::delegation::in_firing(),
             artifact_key_b64: self.artifact.as_ref().map(|a| {
                 use base64::Engine as _;
                 zeroize::Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(a.boot_key().as_bytes()))
@@ -2448,6 +2453,7 @@ mod tests {
                 claims,
                 actor: None,
                 write_scope: None,
+                firing: false,
                 artifact_key_b64: None,
                 artifact_answer_cap: 0,
                 identity_key_b64: None,
@@ -2508,6 +2514,31 @@ mod tests {
             assert_eq!(crate::write_scope::with_invoke_write_scope(Some(none), || wire(&pe)).as_deref(), Some("none"));
             assert_eq!(wire(&pe), None, "the scope does not outlive the invoke");
     }
+        /// ADR-0196 D1: a schedule or subscription firing rides the request as a mark, and any other request stays
+        /// byte-identical to what the parent sent before the rule.
+        fn the_worker_request_carries_the_firing_mark_only_for_a_firing() {
+            let bare = r#"{"root":"o:v","input_b64":"","principal":null,"required":null,"scopes":[],"roles":[],"claims":{}}"#;
+            let req: WireRequest = serde_json::from_str(bare).unwrap();
+            assert!(!req.firing, "an older or ordinary payload is not a firing");
+            assert!(serde_json::to_value(&req).unwrap().get("firing").is_none(), "an ordinary request names no member");
+
+            let fired = r#"{"root":"o:v","input_b64":"","principal":null,"required":null,"scopes":[],"roles":[],"claims":{},"firing":true}"#;
+            let req: WireRequest = serde_json::from_str(fired).unwrap();
+            assert!(req.firing);
+            let again: WireRequest = serde_json::from_value(serde_json::to_value(&req).unwrap()).unwrap();
+            assert!(again.firing, "the mark survives a round trip");
+        }
+        /// The parent fills the member from the firing the invoke on this thread belongs to.
+        fn the_parent_marks_the_wire_request_inside_a_firing_only() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap());
+            let inner = WasmtimeExecutor::new(store).unwrap();
+            let pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+            let wire = |pe: &ProcessExecutor| pe.wire_request("o:v", None, &Principal::anonymous(), b"", None, "").firing;
+            assert!(!wire(&pe), "no firing on the thread, none on the wire");
+            assert!(crate::delegation::with_firing(true, || wire(&pe)), "inside a firing the request says so");
+            assert!(!wire(&pe), "the mark does not outlive the invoke");
+        }
         /// The parent's resolved connector prefix and secrets mount pattern are what a worker adopts: its own
         /// environment holds neither setting, so what it derived there must be replaced, not merged.
         fn a_worker_adopts_the_parents_resolved_prefix_and_mount_pattern() {
@@ -2532,6 +2563,8 @@ mod tests {
             wire_request_round_trips_full_principal_incl_groups,
             the_worker_request_carries_the_write_scope_when_there_is_one,
             the_parent_fills_the_wire_scope_from_the_invoke_it_is_running,
+            the_worker_request_carries_the_firing_mark_only_for_a_firing,
+            the_parent_marks_the_wire_request_inside_a_firing_only,
             a_worker_adopts_the_parents_resolved_prefix_and_mount_pattern,
         );
     }

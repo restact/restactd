@@ -246,6 +246,7 @@ fn the_switch_is_refused_before_the_stamp_is_read() {
         granted_llm: false,
         source_media_type: "application/x-native".into(),
         owner_authored: false,
+        code_writer: crate::registry::CodeWriter::NotOwner,
         source_sha256: None,
         produces: None,
         description: None,

@@ -97,6 +97,18 @@ pub struct DeclaredGrants {
     pub llm: bool,
 }
 
+/// Who wrote a verb's current code, relative to its owner (ADR-0196 D2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CodeWriter {
+    /// The owner, with a full-authority credential.
+    OwnerFull,
+    /// The owner, under a delegation.
+    OwnerDelegated,
+    /// Another principal, or none recorded.
+    #[default]
+    NotOwner,
+}
+
 /// A deployed verb.
 pub struct DeployedVerb {
     /// Content hash: the lazy-compile cache key (and the content-addressed store
@@ -171,6 +183,9 @@ pub struct DeployedVerb {
     /// The owner wrote the verb's code, declarations and data-property declarations (ADR-0191 D7),
     /// derived from the record's writer fields. False for a native verb.
     pub owner_authored: bool,
+    /// Who wrote the current code (ADR-0196 D3), from the record's writer fields. `NotOwner` for a native verb, which the
+    /// lent-authority check never reads.
+    pub code_writer: CodeWriter,
     /// Set on a fenced entry: the record is indexed for its declarations, policy and place in resolution,
     /// but its code could not be read, so it never runs (ADR-0016).
     pub code_fault: Option<CodeFault>,
@@ -1531,6 +1546,7 @@ mod tests {
         DeployedVerb {
             declared: Default::default(),
             owner_authored: false,
+            code_writer: crate::registry::CodeWriter::NotOwner,
             http: None,
             sha256: "deadbeef".into(),
             kind,

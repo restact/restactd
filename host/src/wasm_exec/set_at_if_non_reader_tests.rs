@@ -42,6 +42,7 @@ fn declare_with(exec: &WasmtimeExecutor, route: &str, name: &str, final_: bool, 
     let dv = DeployedVerb {
         declared: Default::default(),
         owner_authored: false,
+        code_writer: crate::registry::CodeWriter::NotOwner,
         sha256: "deadbeef".into(),
         kind: VerbKind::Function,
         limits: Limits::default(),
