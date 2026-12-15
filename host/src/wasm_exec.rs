@@ -5717,9 +5717,9 @@ enum TreeOrigin {
 }
 
 /// Fixed sentences, with no route and no principal: on a composition hop the route is the guest's own string.
-const LENT_NOT_OWNER_DETAIL: &str = "a verb in this request would run with lent authority, but its code was not written by its owner; its owner saving the code again ends this";
-const LENT_DELEGATED_DETAIL: &str = "a verb in this request would run with lent authority, but its code was written under a delegation; its owner saving the code again with their own credential ends this";
-const LENT_REACH_DETAIL: &str = "a verb in this request would run with lent authority, but the verb it reaches belongs to another principal that neither lends this authority nor was chosen by the calling verb's owner";
+const LENT_NOT_OWNER_DETAIL: &str = "a verb in this request would run with lent authority, but its code was not written by its owner; this lasts until its owner saves the code again";
+const LENT_DELEGATED_DETAIL: &str = "a verb in this request would run with lent authority, but its code was written under a delegation; this lasts until its owner saves the code again with their own credential";
+const LENT_REACH_DETAIL: &str = "a verb in this request would run with lent authority, but the verb it reaches belongs to another principal that neither lends this authority nor was chosen by the calling verb's owner; this lasts until that owner chooses it or the route stops reaching it";
 
 /// The declared edge a composed call travels, with the route of the verb that declared it.
 #[derive(Clone)]

@@ -25,7 +25,7 @@ use crate::tests::set_subject_tests::{
 const CONSENT: &str = "set-subject needs the caller's consent to store their identity: the caller's credential must carry the identity:disclose scope (a delegated credential cannot give it); a verb deployed with runs_as=owner stores its owner's subject instead";
 
 /// The refusal a lent frame gets for a verb of an owner its lender did not choose (restactd#2156): fixed, naming no principal.
-const REACH: &str = "a verb in this request would run with lent authority, but the verb it reaches belongs to another principal that neither lends this authority nor was chosen by the calling verb's owner";
+const REACH: &str = "a verb in this request would run with lent authority, but the verb it reaches belongs to another principal that neither lends this authority nor was chosen by the calling verb's owner; this lasts until that owner chooses it or the route stops reaching it";
 
 fn assert_reach_refusal(line: &str, fx: &Fx, label: &str) {
     let (code, msg) = split(line);

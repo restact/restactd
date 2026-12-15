@@ -255,7 +255,7 @@ Each invocation runs under per-request limits that discovery reports under `defa
 
 - A loop that never ends, or a very large comprehension, stops with `429` and `restact_code: cpu-budget`.
 - Unbounded recursion stops with a Python `RecursionError` traceback in a `script-error`.
-- Source is parsed on every invocation, out of the run fuel, so keep hot scripts small and give a large source a higher `?fuel=` (see [Capabilities and budgets](../concepts/capabilities-and-budgets.md#metering)).
+- Source is parsed on every invocation, out of the run fuel, so keep hot scripts small and give a large source a higher `?fuel=` (a deploy over 65,536 bytes without one warns; see [Capabilities and budgets](../concepts/capabilities-and-budgets.md#metering)).
 
 ## Editor completion and type checks
 
