@@ -10,10 +10,7 @@ use restact::output::sanitize_line;
 #[test]
 fn newline_and_tab_become_replacement_chars() {
     let s = sanitize_line("a\nfeatures:  FAKE\tb\r\nc");
-    assert!(
-        !s.contains('\n') && !s.contains('\t') && !s.contains('\r'),
-        "{s:?}"
-    );
+    assert!(!s.contains('\n') && !s.contains('\t') && !s.contains('\r'), "{s:?}");
     assert!(s.starts_with("a\u{fffd}features:"), "{s:?}");
 }
 
@@ -42,12 +39,7 @@ fn it_still_does_everything_sanitize_does() {
 
 #[test]
 fn ordinary_text_is_unchanged() {
-    for t in [
-        "docs:summarize",
-        "ws/{id}:rowCreate",
-        "caf\u{e9} \u{65e5}\u{672c}\u{8a9e} \u{1f600}",
-        "",
-    ] {
+    for t in ["docs:summarize", "ws/{id}:rowCreate", "caf\u{e9} \u{65e5}\u{672c}\u{8a9e} \u{1f600}", ""] {
         assert_eq!(sanitize_line(t), t);
     }
 }

@@ -132,8 +132,5 @@ fn wasi_limits_boot_1235_batch_01() {
 
 #[test]
 fn wasi_limits_boot_1235_batch_02() {
-    batch!(
-        a_write_cap_above_its_ceiling_refuses_boot,
-        usable_values_boot,
-    );
+    batch!(a_write_cap_above_its_ceiling_refuses_boot, usable_values_boot,);
 }

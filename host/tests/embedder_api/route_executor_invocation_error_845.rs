@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use restactd::{HostBuilder, InvocationError, Principal, RouteContext, RouteExecutor, RouteHandler, RouteResponse};
 
-use crate::shared_compile_cache;
 use crate::bound_port;
+use crate::shared_compile_cache;
 use bound_port::wait_for_bound_port;
 
 /// Compile-time pin: each fallible method's error type is exactly `InvocationError`.
@@ -47,7 +47,10 @@ fn handler() -> RouteHandler {
             Err(e) => e.code,
             Ok(_) => "ok".to_string(),
         };
-        Ok(RouteResponse::ok("text/plain", format!("refused={refused};failing={failing};slash={slash};slash_blob={slash_blob}").into_bytes()))
+        Ok(RouteResponse::ok(
+            "text/plain",
+            format!("refused={refused};failing={failing};slash={slash};slash_blob={slash_blob}").into_bytes(),
+        ))
     })
 }
 
@@ -56,7 +59,12 @@ fn host_child_845() {
     if std::env::var("ROUTE_EMBED_845_CHILD").as_deref() != Ok("1") {
         return;
     }
-    restactd::run(HostBuilder::new().compile_child_exe(env!("CARGO_BIN_EXE_restactd")).register_route("GET", "/embed845/probe", handler())).expect("host run");
+    restactd::run(HostBuilder::new().compile_child_exe(env!("CARGO_BIN_EXE_restactd")).register_route(
+        "GET",
+        "/embed845/probe",
+        handler(),
+    ))
+    .expect("host run");
 }
 
 type Log = Arc<Mutex<Vec<u8>>>;
@@ -119,7 +127,5 @@ fn route_executor_errors_are_matchable_invocation_errors() {
 
 #[test]
 fn route_executor_invocation_error_845_batch_01() {
-    batch!(
-        route_executor_errors_are_matchable_invocation_errors,
-    );
+    batch!(route_executor_errors_are_matchable_invocation_errors,);
 }

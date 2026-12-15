@@ -54,14 +54,18 @@ fn js_runner_path() -> Option<PathBuf> {
             return Some(pb);
         }
     }
-    let default = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+    let default = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
     default.exists().then_some(default)
 }
 
 fn landlock_here() -> bool {
     // Asks the kernel, as the host's own probe does, rather than reading securityfs, which a container rarely mounts.
     use landlock::{Access, AccessFs, CompatLevel, Compatible, Ruleset, RulesetAttr, ABI};
-    Ruleset::default().set_compatibility(CompatLevel::HardRequirement).handle_access(AccessFs::from_all(ABI::V1)).is_ok()
+    Ruleset::default()
+        .set_compatibility(CompatLevel::HardRequirement)
+        .handle_access(AccessFs::from_all(ABI::V1))
+        .is_ok()
 }
 
 /// The runner path, or `None` after printing why the test skips.
@@ -117,14 +121,37 @@ impl Host {
         text(&self.stderr)
     }
     fn get(&self, path: &str) -> (u16, String) {
-        status_body(http().get(&format!("{}{path}", self.base)).config().timeout_global(Some(Duration::from_secs(30))).build().call())
+        status_body(
+            http()
+                .get(&format!("{}{path}", self.base))
+                .config()
+                .timeout_global(Some(Duration::from_secs(30)))
+                .build()
+                .call(),
+        )
     }
     fn post(&self, path: &str, body: &str) -> (u16, String) {
-        status_body(http().post(&format!("{}{path}", self.base)).config().timeout_global(Some(Duration::from_secs(60))).build().send(body))
+        status_body(
+            http()
+                .post(&format!("{}{path}", self.base))
+                .config()
+                .timeout_global(Some(Duration::from_secs(60)))
+                .build()
+                .send(body),
+        )
     }
     fn deploy_wasm(&self, verb: &str, kind: &str, wasm: &[u8]) -> u16 {
         let url = format!("{}/v1/modules?verb={verb}&kind={kind}&wall_ms=30000", self.base);
-        status_body(http().post(&url).header("Content-Type", "application/wasm").config().timeout_global(Some(Duration::from_secs(120))).build().send(wasm)).0
+        status_body(
+            http()
+                .post(&url)
+                .header("Content-Type", "application/wasm")
+                .config()
+                .timeout_global(Some(Duration::from_secs(120)))
+                .build()
+                .send(wasm),
+        )
+        .0
     }
     /// Waits (bounded at 30 s) for the server to log `marker`. The server's stderr and a child's inherited stderr are
     /// one pipe, so every line logged before `marker` is in the log once it is.
@@ -142,7 +169,8 @@ impl Host {
         loop {
             let log = self.stderr();
             let after = log.lines().skip_while(|l| !l.contains(marker)).skip(1);
-            let l: Vec<String> = after.filter_map(|l| l.split_once(prefix).map(|(_, r)| r.trim().to_string())).collect();
+            let l: Vec<String> =
+                after.filter_map(|l| l.split_once(prefix).map(|(_, r)| r.trim().to_string())).collect();
             if l.len() >= n || Instant::now() > end {
                 return l;
             }
@@ -159,7 +187,8 @@ impl Host {
     fn fds_lines(&self, prefix: &str, n: usize) -> Vec<String> {
         let end = Instant::now() + Duration::from_secs(15);
         loop {
-            let l: Vec<String> = self.stderr().lines().filter_map(|l| l.split_once(prefix).map(|(_, r)| r.trim().to_string())).collect();
+            let l: Vec<String> =
+                self.stderr().lines().filter_map(|l| l.split_once(prefix).map(|(_, r)| r.trim().to_string())).collect();
             if l.len() >= n || Instant::now() > end {
                 return l;
             }
@@ -168,7 +197,16 @@ impl Host {
     }
     fn deploy_js(&self, verb: &str, src: &str) -> u16 {
         let url = format!("{}/v1/modules?verb={verb}&kind=action&lang=text/javascript&wall_ms=30000", self.base);
-        status_body(http().post(&url).header("Content-Type", "text/javascript").config().timeout_global(Some(Duration::from_secs(60))).build().send(src)).0
+        status_body(
+            http()
+                .post(&url)
+                .header("Content-Type", "text/javascript")
+                .config()
+                .timeout_global(Some(Duration::from_secs(60)))
+                .build()
+                .send(src),
+        )
+        .0
     }
     /// Probe lines the workers printed so far, without the prefix.
     fn probe_lines(&self) -> Vec<String> {
@@ -260,7 +298,14 @@ fn boot_holding(dir: &Path, runner: &Path, env: &[(&str, &str)], clean_fds: bool
             let port: u16 = line.rsplit(':').next().unwrap().parse().unwrap();
             let base = format!("http://127.0.0.1:{port}");
             let h = Instant::now() + Duration::from_secs(30);
-            while !http().get(&format!("{base}/healthz")).config().timeout_global(Some(Duration::from_secs(5))).build().call().is_ok_and(|r| r.status().is_success()) {
+            while !http()
+                .get(&format!("{base}/healthz"))
+                .config()
+                .timeout_global(Some(Duration::from_secs(5)))
+                .build()
+                .call()
+                .is_ok_and(|r| r.status().is_success())
+            {
                 assert!(Instant::now() < h, "booted host never became healthy");
                 std::thread::sleep(Duration::from_millis(30));
             }
@@ -278,7 +323,8 @@ fn boot_holding(dir: &Path, runner: &Path, env: &[(&str, &str)], clean_fds: bool
     }
 }
 
-const BUMP: &str = r#"function invoke(i){ var n = parseInt(obj.get("n")||"0",10)+1; obj.set("n", String(n)); return String(n); }"#;
+const BUMP: &str =
+    r#"function invoke(i){ var n = parseInt(obj.get("n")||"0",10)+1; obj.set("n", String(n)); return String(n); }"#;
 
 fn canary_in_its_own_dir() -> (tempfile::TempDir, PathBuf) {
     let d = private_tempdir::private_tempdir();
@@ -289,7 +335,12 @@ fn canary_in_its_own_dir() -> (tempfile::TempDir, PathBuf) {
 }
 
 fn fact(lines: &[String], key: &str) -> String {
-    lines.iter().find_map(|l| l.strip_prefix(key)).unwrap_or_else(|| panic!("no probe line starting {key:?}; got {lines:?}")).trim().to_string()
+    lines
+        .iter()
+        .find_map(|l| l.strip_prefix(key))
+        .unwrap_or_else(|| panic!("no probe line starting {key:?}; got {lines:?}"))
+        .trim()
+        .to_string()
 }
 
 /// A verb reads and writes its object through a confined worker; the second bump reads what the first wrote.
@@ -321,10 +372,16 @@ fn a_confined_worker_cannot_read_a_canary_or_the_parents_environ_that_an_unconfi
     };
     let off = run("off");
     assert_eq!(off.len(), 2, "an off worker still prints the probe (so the seam is live): {off:?}");
-    assert!(off.iter().all(|l| l.ends_with(": allowed")), "baseline: an unconfined worker reads the canary and the parent's environ: {off:?}");
+    assert!(
+        off.iter().all(|l| l.ends_with(": allowed")),
+        "baseline: an unconfined worker reads the canary and the parent's environ: {off:?}"
+    );
     let req = run("required");
     assert_eq!(req.len(), 2, "{req:?}");
-    assert!(req.iter().all(|l| l.ends_with(": denied")), "a confined worker reads neither the canary nor the parent's environ: {req:?}");
+    assert!(
+        req.iter().all(|l| l.ends_with(": denied")),
+        "a confined worker reads neither the canary nor the parent's environ: {req:?}"
+    );
 }
 
 /// The plan is applied before any thread exists: the worker's thread count at that point is 1.
@@ -335,7 +392,11 @@ fn the_worker_applies_its_plan_while_single_threaded() {
     assert_eq!(h.deploy_js("ctr/1:bump", BUMP), 201);
     assert_eq!(h.post("/v1/ctr/1:bump", "x").0, 200, "{}", h.stderr());
     let lines = h.probe_lines_at_least(3);
-    assert_eq!(fact(&lines, "threads="), "1", "a thread started before the domain would keep no restriction: {lines:?}");
+    assert_eq!(
+        fact(&lines, "threads="),
+        "1",
+        "a thread started before the domain would keep no restriction: {lines:?}"
+    );
 }
 
 /// A worker that cannot apply its plan under `required` refuses to serve. The caller gets an error, the verb
@@ -398,7 +459,10 @@ fn best_effort_without_the_filter_still_confines_the_filesystem() {
     assert_eq!(h.post("/v1/ctr/1:bump", "x").0, 200, "{}", h.stderr());
     let lines = h.probe_lines_at_least(5);
     assert_eq!(fact(&lines, "seccomp="), "0", "{lines:?}");
-    assert!(lines.iter().any(|l| l.starts_with("read ") && l.ends_with(": denied")), "Landlock still applies: {lines:?}");
+    assert!(
+        lines.iter().any(|l| l.starts_with("read ") && l.ends_with(": denied")),
+        "Landlock still applies: {lines:?}"
+    );
 }
 
 /// A confined worker holds only stdin, stdout and stderr. Close-on-exec on every other descriptor the server holds
@@ -426,7 +490,10 @@ fn probe_read(runner: &Path, mode: &str, cache: Option<&Path>, path: &str) -> St
     assert_eq!(h.deploy_js("ctr/1:bump", BUMP), 201, "{}", h.stderr());
     assert_eq!(h.post("/v1/ctr/1:bump", "x").0, 200, "{}", h.stderr());
     let want = format!("read {path}: ");
-    h.probe_lines_at_least(4).into_iter().find(|l| l.starts_with(&want)).unwrap_or_else(|| panic!("no probe line for {path}: {}", h.stderr()))
+    h.probe_lines_at_least(4)
+        .into_iter()
+        .find(|l| l.starts_with(&want))
+        .unwrap_or_else(|| panic!("no probe line for {path}: {}", h.stderr()))
 }
 
 /// The parent alone holds the compile-cache key: a confined worker cannot read the file, while an unconfined one
@@ -475,15 +542,24 @@ fn a_demo_verb_runs_under_isolation_over_the_artifact_query() {
     let cc_s = cc.display().to_string();
     let entry = an_entry_under(&runner, &cc).display().to_string();
     let key = cc.join("key").display().to_string();
-    for (mode, path, want) in [("off", &entry, "allowed"), ("required", &key, "denied"), ("required", &entry, "denied")] {
+    for (mode, path, want) in [("off", &entry, "allowed"), ("required", &key, "denied"), ("required", &entry, "denied")]
+    {
         let d = private_tempdir::private_tempdir();
         let h = boot(d.path(), &runner, &[(VAR, mode), (PROBE, path), ("RESTACT_COMPILE_CACHE_DIR", &cc_s)]);
         assert_eq!(h.deploy_js("ctr/1:bump", BUMP), 201, "{}", h.stderr());
         assert_eq!(h.post("/v1/ctr/1:bump", "x"), (200, "1".into()), "{}", h.stderr());
         assert_eq!(h.post("/v1/ctr/1:bump", "x"), (200, "2".into()), "{}", h.stderr());
         let prefix = format!("read {path}: ");
-        let line = h.probe_lines_at_least(4).into_iter().find(|l| l.starts_with(&prefix)).unwrap_or_else(|| panic!("no probe line for {path}: {}", h.stderr()));
-        assert_eq!(line, format!("{prefix}{want}"), "[{mode}] a worker that gets its components from the parent needs no right to the cache");
+        let line = h
+            .probe_lines_at_least(4)
+            .into_iter()
+            .find(|l| l.starts_with(&prefix))
+            .unwrap_or_else(|| panic!("no probe line for {path}: {}", h.stderr()));
+        assert_eq!(
+            line,
+            format!("{prefix}{want}"),
+            "[{mode}] a worker that gets its components from the parent needs no right to the cache"
+        );
     }
 }
 
@@ -511,7 +587,10 @@ fn word_count() -> Option<Vec<u8>> {
     let rel = "examples/word-count/target/wasm32-wasip1/release/word_count.wasm";
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     // A linked worktree builds nothing under examples/, so fall back to the main checkout's.
-    [manifest.join("..").join(rel), manifest.join("../../../..").join(rel)].into_iter().find(|p| p.exists()).map(|p| std::fs::read(p).unwrap())
+    [manifest.join("..").join(rel), manifest.join("../../../..").join(rel)]
+        .into_iter()
+        .find(|p| p.exists())
+        .map(|p| std::fs::read(p).unwrap())
 }
 
 /// A FIFO the host will hold as descriptor 3 (opened read-write), in a directory of its own. A FIFO, because the
@@ -562,11 +641,23 @@ fn compile_child_gets_only_stdio(env: &[(&str, &str)], confined: bool) {
     h.wait_for_marker(BOOT_COMPILES_DONE);
     // The marker sits after the boot's compile children (the ceiling probes and the runner compiles), so their lines
     // are already logged and a line after it can only be the deploy's.
-    assert!(!h.fds_lines_before(BOOT_COMPILES_DONE, COMPILE_FDS).is_empty(), "no boot compile child printed `{COMPILE_FDS}` before the marker: {}", h.stderr());
-    assert!(h.fds_lines_after(BOOT_COMPILES_DONE, COMPILE_FDS, 0).is_empty(), "a compile child printed after the marker before any deploy: {}", h.stderr());
+    assert!(
+        !h.fds_lines_before(BOOT_COMPILES_DONE, COMPILE_FDS).is_empty(),
+        "no boot compile child printed `{COMPILE_FDS}` before the marker: {}",
+        h.stderr()
+    );
+    assert!(
+        h.fds_lines_after(BOOT_COMPILES_DONE, COMPILE_FDS, 0).is_empty(),
+        "a compile child printed after the marker before any deploy: {}",
+        h.stderr()
+    );
     assert_eq!(h.deploy_wasm("tally:wordCount", "function", &wasm), 201, "{}", h.stderr());
     let deploy = h.fds_lines_after(BOOT_COMPILES_DONE, COMPILE_FDS, 1);
-    assert!(!deploy.is_empty(), "the deploy's compile child printed no `{COMPILE_FDS}` line after boot (is the probe line wired?): {}", h.stderr());
+    assert!(
+        !deploy.is_empty(),
+        "the deploy's compile child printed no `{COMPILE_FDS}` line after boot (is the probe line wired?): {}",
+        h.stderr()
+    );
     // The boot's own children and the deploy's alike.
     let lines = h.fds_lines(COMPILE_FDS, 0);
     assert!(lines.iter().all(|l| l == "0,1,2"), "a compile child inherited the server's descriptor 3: {lines:?}");
@@ -590,7 +681,12 @@ fn the_boot_probe_child_does_not_inherit_a_descriptor_the_server_was_started_wit
     let d = private_tempdir::private_tempdir();
     let h = boot_holding(d.path(), &runner, &[(VAR, "required"), (PROBE, "/dev/null")], true, Some(&held));
     let lines = h.fds_lines(BOOT_PROBE_FDS, 1);
-    assert_eq!(lines, ["0,1,2"], "the boot probe child inherited the server's descriptor 3 (or printed no line): {}", h.stderr());
+    assert_eq!(
+        lines,
+        ["0,1,2"],
+        "the boot probe child inherited the server's descriptor 3 (or printed no line): {}",
+        h.stderr()
+    );
     assert_server_holds_fd3(&h, &held);
 }
 

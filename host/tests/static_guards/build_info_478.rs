@@ -21,10 +21,7 @@ fn override_accepts_7_12_and_40_hex_truncated_to_12() {
 }
 
 fn override_keeps_dirty_and_treats_empty_as_unset() {
-    assert_eq!(
-        buildinfo::parse_override(&format!("{SHA}-dirty")).unwrap(),
-        Some(format!("{}-dirty", &SHA[..12]))
-    );
+    assert_eq!(buildinfo::parse_override(&format!("{SHA}-dirty")).unwrap(), Some(format!("{}-dirty", &SHA[..12])));
     assert_eq!(buildinfo::parse_override("").unwrap(), None);
 }
 
@@ -62,8 +59,7 @@ fn vcs_info_malformed_or_missing_sha_gives_none() {
 }
 
 fn features_are_sorted_lowercase_and_exclude_default() {
-    let v = ["CARGO_FEATURE_POSTGRES", "CARGO_FEATURE_DEFAULT", "CARGO_FEATURE_OTEL"]
-        .map(String::from);
+    let v = ["CARGO_FEATURE_POSTGRES", "CARGO_FEATURE_DEFAULT", "CARGO_FEATURE_OTEL"].map(String::from);
     assert_eq!(buildinfo::format_features(v), "otel,postgres");
     assert_eq!(buildinfo::format_features(["CARGO_FEATURE_FOO_BAR".to_string()]), "foo-bar");
     assert_eq!(buildinfo::format_features(Vec::<String>::new()), "none");
@@ -82,9 +78,10 @@ fn toplevel_guard_requires_the_manifest_parent_to_be_the_toplevel() {
 
 // ---- the dev/release version token (restact#478 follow-up, restact#523) ----
 //
-//   pub fn version_token(release: Option<&str>, pkg: &str) -> Result<String, String>
-//       release is the value of RESTACT_RELEASE_VERSION (None when the variable is absent).
-//       None or "" -> Ok("dev"); equal to pkg -> Ok(pkg); a MAJOR.MINOR.PATCH[-pre] value that
+//   pub fn version_token(release: Option<&str>, pkg: &str, packaged: bool) -> Result<String, String>
+//       release is the value of RESTACT_RELEASE_VERSION (None when the variable is absent);
+//       packaged is true when .cargo_vcs_info.json sits beside the manifest (a `cargo package` crate).
+//       Unpackaged: None or "" -> Ok("dev"); equal to pkg -> Ok(pkg); a MAJOR.MINOR.PATCH[-pre] value that
 //       differs from pkg -> Err naming both values; a malformed value -> Err naming
 //       RESTACT_RELEASE_VERSION.
 //   pub fn resolve_git_path(dir: &std::path::Path, git_output: &str) -> std::path::PathBuf
@@ -92,32 +89,66 @@ fn toplevel_guard_requires_the_manifest_parent_to_be_the_toplevel() {
 //       is joined to `dir`.
 
 fn version_token_is_dev_when_release_unset_or_empty() {
-    assert_eq!(buildinfo::version_token(None, "0.1.0").unwrap(), "dev");
-    assert_eq!(buildinfo::version_token(Some(""), "0.1.0").unwrap(), "dev");
+    assert_eq!(buildinfo::version_token(None, "0.1.0", false).unwrap(), "dev");
+    assert_eq!(buildinfo::version_token(Some(""), "0.1.0", false).unwrap(), "dev");
 }
 
 fn version_token_is_the_release_value_when_it_matches_the_package() {
-    assert_eq!(buildinfo::version_token(Some("0.1.0"), "0.1.0").unwrap(), "0.1.0");
-    assert_eq!(buildinfo::version_token(Some("12.34.567"), "12.34.567").unwrap(), "12.34.567");
+    assert_eq!(buildinfo::version_token(Some("0.1.0"), "0.1.0", false).unwrap(), "0.1.0");
+    assert_eq!(buildinfo::version_token(Some("12.34.567"), "12.34.567", false).unwrap(), "12.34.567");
 }
 
 fn version_token_accepts_a_matching_prerelease() {
-    assert_eq!(buildinfo::version_token(Some("0.1.0-rc.1"), "0.1.0-rc.1").unwrap(), "0.1.0-rc.1");
+    assert_eq!(buildinfo::version_token(Some("0.1.0-rc.1"), "0.1.0-rc.1", false).unwrap(), "0.1.0-rc.1");
 }
 
 fn version_token_mismatch_fails_naming_both_values() {
     for (rel, pkg) in [("0.2.0", "0.1.0"), ("0.1.0-rc.1", "0.1.0"), ("0.1.0", "0.1.0-rc.1"), ("0.1.1", "0.1.0")] {
-        let e = buildinfo::version_token(Some(rel), pkg).expect_err(&format!("{rel} vs {pkg} must fail"));
+        let e = buildinfo::version_token(Some(rel), pkg, false).expect_err(&format!("{rel} vs {pkg} must fail"));
         assert!(e.contains(rel) && e.contains(pkg), "{rel} vs {pkg}: error names both values: {e}");
         assert!(e.contains("RESTACT_RELEASE_VERSION"), "error names the variable: {e}");
     }
 }
 
 fn version_token_rejects_malformed_values() {
-    for bad in ["v0.1.0", "0.1", "1", "0.1.0.0", "0.1.x", "01.2.3", " 0.1.0", "0.1.0\n", "0.1.0-", "latest", "dev", "0.1.0+build"] {
+    for bad in [
+        "v0.1.0",
+        "0.1",
+        "1",
+        "0.1.0.0",
+        "0.1.x",
+        "01.2.3",
+        " 0.1.0",
+        "0.1.0\n",
+        "0.1.0-",
+        "latest",
+        "dev",
+        "0.1.0+build",
+    ] {
         // pkg equal to the value, so only the shape check can reject it.
-        let e = buildinfo::version_token(Some(bad), bad).expect_err(&format!("{bad:?} must be rejected"));
+        let e = buildinfo::version_token(Some(bad), bad, false).expect_err(&format!("{bad:?} must be rejected"));
         assert!(e.contains("RESTACT_RELEASE_VERSION"), "{bad:?}: error names the variable: {e}");
+    }
+}
+
+fn version_token_of_a_packaged_crate_is_the_package_version() {
+    assert_eq!(buildinfo::version_token(None, "0.1.0", true).unwrap(), "0.1.0");
+    assert_eq!(buildinfo::version_token(Some(""), "0.1.0", true).unwrap(), "0.1.0");
+    assert_eq!(buildinfo::version_token(Some("0.1.0"), "0.1.0", true).unwrap(), "0.1.0");
+    assert_eq!(buildinfo::version_token(None, "0.1.0-rc.1", true).unwrap(), "0.1.0-rc.1");
+}
+
+fn version_token_of_a_packaged_crate_still_checks_the_release_variable() {
+    let e = buildinfo::version_token(Some("0.2.0"), "0.1.0", true).expect_err("a differing value must fail");
+    assert!(e.contains("0.2.0") && e.contains("0.1.0") && e.contains("RESTACT_RELEASE_VERSION"), "{e}");
+    let e = buildinfo::version_token(Some("v0.1.0"), "0.1.0", true).expect_err("a malformed value must fail");
+    assert!(e.contains("RESTACT_RELEASE_VERSION"), "{e}");
+}
+
+fn version_token_of_a_packaged_crate_rejects_a_package_version_that_is_not_release_shaped() {
+    for bad in ["0.1", "01.2.3", "0.1.0+build", "0.1.0-"] {
+        let e = buildinfo::version_token(None, bad, true).expect_err(&format!("{bad:?} must be rejected"));
+        assert!(e.contains(bad), "{bad:?}: error names the version: {e}");
     }
 }
 
@@ -191,6 +222,9 @@ fn build_info_478_batch_02() {
         version_token_accepts_a_matching_prerelease,
         version_token_mismatch_fails_naming_both_values,
         version_token_rejects_malformed_values,
+        version_token_of_a_packaged_crate_is_the_package_version,
+        version_token_of_a_packaged_crate_still_checks_the_release_variable,
+        version_token_of_a_packaged_crate_rejects_a_package_version_that_is_not_release_shaped,
     );
 }
 

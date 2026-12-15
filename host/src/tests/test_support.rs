@@ -30,7 +30,10 @@ type IsolatedCase = (&'static str, fn() -> std::pin::Pin<Box<dyn std::future::Fu
 
 /// A case's panic payload as text.
 fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
-    p.downcast_ref::<&str>().map(|s| (*s).to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "(non-string panic)".to_string())
+    p.downcast_ref::<&str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| p.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "(non-string panic)".to_string())
 }
 
 fn report_failures(total: usize, failed: Vec<(&'static str, String)>) {
@@ -52,7 +55,8 @@ pub(crate) fn run_each(cases: &[(&'static str, fn())]) {
     let mut failed = Vec::new();
     for (name, case) in cases {
         let case = *case;
-        let joined = std::thread::Builder::new().name((*name).to_string()).spawn(case).expect("a thread for the case").join();
+        let joined =
+            std::thread::Builder::new().name((*name).to_string()).spawn(case).expect("a thread for the case").join();
         if let Err(p) = joined {
             failed.push((*name, panic_text(&*p)));
         }
@@ -114,7 +118,11 @@ pub(crate) fn run_each_isolated(start_paused: bool, cases: &[IsolatedCase]) {
         let joined = std::thread::Builder::new()
             .name((*name).to_string())
             .spawn(move || {
-                let rt = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(start_paused).build().expect("a test runtime");
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .start_paused(start_paused)
+                    .build()
+                    .expect("a test runtime");
                 rt.block_on(case());
             })
             .expect("a thread for the case")
@@ -145,7 +153,8 @@ pub(crate) use run_isolated_async_cases;
 pub(crate) fn seed_bundles(st: &crate::AppState, rels: &[&str]) {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let dirs: Vec<std::path::PathBuf> = rels.iter().map(|r| root.join(r)).collect();
-    let plan = crate::seed::plan(&crate::write_rules::WriteRules::from_state(st), &dirs).expect("the seed plan is accepted");
+    let plan =
+        crate::seed::plan(&crate::write_rules::WriteRules::from_state(st), &dirs).expect("the seed plan is accepted");
     crate::seed::apply(st, &plan).expect("the seed applies");
 }
 
@@ -155,8 +164,16 @@ pub(crate) fn seed_bundles(st: &crate::AppState, rels: &[&str]) {
 pub(crate) fn seed_playground_scripts(st: &crate::AppState) {
     const PREFIX: &str = "playground/examples/";
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples");
-    let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join("restact-seed.json")).expect("the examples manifest reads")).expect("the examples manifest parses");
-    let entries: Vec<serde_json::Value> = manifest["entries"].as_array().expect("entries").iter().filter(|e| e["module"].as_str().is_some_and(|m| m.starts_with(PREFIX))).cloned().collect();
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("restact-seed.json")).expect("the examples manifest reads"))
+            .expect("the examples manifest parses");
+    let entries: Vec<serde_json::Value> = manifest["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .filter(|e| e["module"].as_str().is_some_and(|m| m.starts_with(PREFIX)))
+        .cloned()
+        .collect();
     assert!(!entries.is_empty(), "the examples manifest names no playground script");
     let dir = tempfile::tempdir().expect("scratch bundle");
     for e in &entries {
@@ -165,8 +182,10 @@ pub(crate) fn seed_playground_scripts(st: &crate::AppState) {
         std::fs::copy(root.join(module), dir.path().join(module)).expect("copy the script");
     }
     let scratch = serde_json::json!({ "restact_seed": 1, "entries": entries });
-    std::fs::write(dir.path().join("restact-seed.json"), serde_json::to_vec(&scratch).expect("serialize")).expect("write the manifest");
-    let plan = crate::seed::plan(&crate::write_rules::WriteRules::from_state(st), &[dir.path().to_path_buf()]).expect("the seed plan is accepted");
+    std::fs::write(dir.path().join("restact-seed.json"), serde_json::to_vec(&scratch).expect("serialize"))
+        .expect("write the manifest");
+    let plan = crate::seed::plan(&crate::write_rules::WriteRules::from_state(st), &[dir.path().to_path_buf()])
+        .expect("the seed plan is accepted");
     crate::seed::apply(st, &plan).expect("the seed applies");
 }
 
@@ -236,7 +255,10 @@ pub(crate) fn port_released(addr: SocketAddr, within: std::time::Duration) -> bo
 
 /// Panic unless the port at `addr` is released within 5 s ([`port_released`]).
 pub(crate) fn assert_port_released(addr: SocketAddr) {
-    assert!(port_released(addr, std::time::Duration::from_secs(5)), "the port is free after Drop: {addr} is still listened on");
+    assert!(
+        port_released(addr, std::time::Duration::from_secs(5)),
+        "the port is free after Drop: {addr} is still listened on"
+    );
 }
 
 /// The core of every one-shot loopback test server (restact#1054): the egress, LLM, wasm_exec and
@@ -283,18 +305,18 @@ impl LoopbackServer {
     /// Bind `bind_spec` (e.g. `localhost:0`, `127.0.0.2:0`) and run `serve` on its own thread.
     pub(crate) fn start(bind_spec: &str, serve: impl FnOnce(Incoming) + Send + 'static) -> Self {
         use std::net::ToSocketAddrs as _;
-        let bind_to = bind_spec
-            .to_socket_addrs()
-            .expect("resolve the bind address")
-            .next()
-            .expect("at least one address");
+        let bind_to =
+            bind_spec.to_socket_addrs().expect("resolve the bind address").next().expect("at least one address");
         let listener = std::net::TcpListener::bind(bind_to).expect("bind a loopback listener");
         Self::from_listener(listener, serve)
     }
 
     /// Run `serve` on an already-bound listener, so a caller that must pick the port itself (see
     /// [`bind_same_port_pair`]) holds it from the moment it is chosen.
-    pub(crate) fn from_listener(listener: std::net::TcpListener, serve: impl FnOnce(Incoming) + Send + 'static) -> Self {
+    pub(crate) fn from_listener(
+        listener: std::net::TcpListener,
+        serve: impl FnOnce(Incoming) + Send + 'static,
+    ) -> Self {
         let addr = listener.local_addr().expect("addr");
         let keep_bound = listener.try_clone().expect("clone the listening socket");
         let stop = Arc::new(AtomicBool::new(false));
@@ -307,7 +329,9 @@ impl LoopbackServer {
 /// Two bound listeners on one port: `127.0.0.2` and `127.0.0.1`. The kernel proves a port free
 /// on one address only, so the second bind can lose to another process; that retries with a fresh
 /// port. `first` is the first `127.0.0.2` candidate (a test injects one whose port is taken).
-pub(crate) fn bind_same_port_pair(first: Option<std::net::TcpListener>) -> (std::net::TcpListener, std::net::TcpListener) {
+pub(crate) fn bind_same_port_pair(
+    first: Option<std::net::TcpListener>,
+) -> (std::net::TcpListener, std::net::TcpListener) {
     let mut first = first;
     loop {
         let a = first.take().unwrap_or_else(|| std::net::TcpListener::bind("127.0.0.2:0").expect("bind 127.0.0.2"));
@@ -374,7 +398,10 @@ const PROXY: &[&str] = &["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "
 /// is not forwarded. Pure, so the selection is testable on synthetic names.
 fn keys_to_scrub<'a>(inherited: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
     inherited
-        .filter(|k| ((k.starts_with("RESTACT_") || k.starts_with(OPENTELEMETRY_ENV_PREFIX)) && !FORWARD.contains(k)) || PROXY.contains(k))
+        .filter(|k| {
+            ((k.starts_with("RESTACT_") || k.starts_with(OPENTELEMETRY_ENV_PREFIX)) && !FORWARD.contains(k))
+                || PROXY.contains(k)
+        })
         .collect()
 }
 
@@ -452,7 +479,10 @@ pub(crate) fn pw(store: &dyn crate::store::Store, owner: &str, subject: &str) ->
 /// What a verb that reads its caller must see: 43 characters of unpadded base64url, never the real name.
 pub(crate) fn assert_pairwise_shape(seen: &str, real: &str, what: &str) {
     assert_eq!(seen.len(), 43, "{what}: a pairwise subject is 43 characters, got {seen:?}");
-    assert!(seen.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'), "{what}: base64url alphabet: {seen:?}");
+    assert!(
+        seen.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        "{what}: base64url alphabet: {seen:?}"
+    );
     assert_ne!(seen, real, "{what}: the real subject must not reach the verb");
 }
 
@@ -482,7 +512,15 @@ mod tests {
         let got = keys_to_scrub(names.iter().copied());
         assert_eq!(
             got,
-            ["RESTACT_X_1030", "RESTACT_SECRETS_URL", otel_x.as_str(), otel_endpoint.as_str(), "HTTP_PROXY", "https_proxy", "ALL_PROXY"]
+            [
+                "RESTACT_X_1030",
+                "RESTACT_SECRETS_URL",
+                otel_x.as_str(),
+                otel_endpoint.as_str(),
+                "HTTP_PROXY",
+                "https_proxy",
+                "ALL_PROXY"
+            ]
         );
     }
 
@@ -515,7 +553,8 @@ mod tests {
     /// no other test's `:0` bind or outgoing connect can be handed it, so a post-Drop check on it
     /// can't be fooled by a parallel test (restact#1093).
     fn non_ephemeral_spec() -> String {
-        let seed = std::process::id() ^ std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("clock").subsec_nanos();
+        let seed = std::process::id()
+            ^ std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("clock").subsec_nanos();
         (0..200)
             .map(|i| 20_000 + (seed % 10_000 + i) % 10_000)
             .find(|&p| std::net::TcpListener::bind(("127.0.0.1", p as u16)).is_ok())

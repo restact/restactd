@@ -48,19 +48,13 @@ fn spawn(data: Option<&std::path::Path>, url: &str) -> Child {
         Some(d) => c.env("RESTACT_DATA_DIR", d),
         None => c.env_remove("RESTACT_DATA_DIR"),
     };
-    c.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn restactd")
+    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn restactd")
 }
 
 fn assert_refuses(with_data_dir: bool) {
     let dir = private_tempdir::private_tempdir();
-    let mut child = spawn(
-        with_data_dir.then(|| dir.path()),
-        "postgres://restact:pw@127.0.0.1:1/restact?sslmode=require",
-    );
+    let mut child =
+        spawn(with_data_dir.then(|| dir.path()), "postgres://restact:pw@127.0.0.1:1/restact?sslmode=require");
     let (stdout, r1) = drain(child.stdout.take().expect("piped stdout"));
     let (stderr, r2) = drain(child.stderr.take().expect("piped stderr"));
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -104,8 +98,5 @@ fn database_url_wins_over_data_dir_so_it_still_refuses() {
 
 #[test]
 fn database_url_without_postgres_boot_batch_01() {
-    batch!(
-        database_url_on_a_build_without_postgres_refuses_boot,
-        database_url_wins_over_data_dir_so_it_still_refuses,
-    );
+    batch!(database_url_on_a_build_without_postgres_refuses_boot, database_url_wins_over_data_dir_so_it_still_refuses,);
 }

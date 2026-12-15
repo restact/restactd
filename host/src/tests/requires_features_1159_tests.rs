@@ -12,9 +12,9 @@ use serde_json::Value;
 use tower::ServiceExt;
 
 use crate::app_state::AppState;
+use crate::store::Store;
 use crate::tests::grants_tests::{backends, token, uniq};
 use crate::tests::sec_principal_tests::{build, Cfg};
-use crate::store::Store;
 
 struct R {
     status: StatusCode,
@@ -72,7 +72,13 @@ async fn get_json(st: &Arc<AppState>, tok: &str, uri: &str) -> Value {
 /// the `/openapi.json` operation. `None` = the member is absent on that surface.
 async fn surfaces(st: &Arc<AppState>, tok: &str, route: &str) -> [Option<BTreeSet<String>>; 3] {
     let disc = get_json(st, tok, "/.well-known/restact").await;
-    let entry = disc["verbs"].as_array().expect("verbs").iter().find(|e| e["route"] == route).cloned().expect("verb in discovery");
+    let entry = disc["verbs"]
+        .as_array()
+        .expect("verbs")
+        .iter()
+        .find(|e| e["route"] == route)
+        .cloned()
+        .expect("verb in discovery");
     let meta = get_json(st, tok, &format!("/v1/{route}/meta")).await;
     let oa = get_json(st, tok, "/openapi.json").await;
     let op = oa["paths"][format!("/v1/{route}")]
@@ -100,7 +106,13 @@ async fn r1159_requires_is_accepted_and_reflected_on_every_surface() {
         let alice = token("alice");
         let route = format!("{}:probe", uniq("r1159"));
         let r = deploy(&st, &alice, &format!("verb={route}&kind=function&requires={T1},{T2}")).await;
-        assert_eq!(r.status, StatusCode::CREATED, "[{}] `requires` is a recognised deploy parameter: {}", be.name, r.text);
+        assert_eq!(
+            r.status,
+            StatusCode::CREATED,
+            "[{}] `requires` is a recognised deploy parameter: {}",
+            be.name,
+            r.text
+        );
         let want = set(&[T1, T2]);
         assert_eq!(surfaces(&st, &alice, &route).await, [want.clone(), want.clone(), want], "[{}]", be.name);
     }
@@ -225,7 +237,11 @@ async fn r1159_list_survives_put_code_and_rollback_and_a_profile_deploy_redeclar
         // PUT :verb/code carries no parameters.
         let put = send(&st, "PUT", &format!("/v1/{route}/code"), Some(&alice), "application/wasm", comp_b()).await;
         assert_eq!(put.status, StatusCode::NO_CONTENT, "[{n}] {}", put.text);
-        assert_eq!(surfaces(&st, &alice, &route).await, [set(&[T1]), set(&[T1]), set(&[T1])], "[{n}] PUT :code preserves");
+        assert_eq!(
+            surfaces(&st, &alice, &route).await,
+            [set(&[T1]), set(&[T1]), set(&[T1])],
+            "[{n}] PUT :code preserves"
+        );
 
         // Redeclare a different list, redeploy comp A (pushing comp B's triple to history), then
         // roll back to comp B: the CURRENT list stays.
@@ -243,7 +259,11 @@ async fn r1159_list_survives_put_code_and_rollback_and_a_profile_deploy_redeclar
         )
         .await;
         assert_eq!(rb.status, StatusCode::NO_CONTENT, "[{n}] {}", rb.text);
-        assert_eq!(surfaces(&st, &alice, &route).await, [set(&[T2]), set(&[T2]), set(&[T2])], "[{n}] rollback preserves");
+        assert_eq!(
+            surfaces(&st, &alice, &route).await,
+            [set(&[T2]), set(&[T2]), set(&[T2])],
+            "[{n}] rollback preserves"
+        );
 
         // A profile deployment without `requires` declares none.
         let r = deploy(&st, &alice, &format!("verb={route}&kind=function")).await;
@@ -258,16 +278,30 @@ async fn r1159_list_survives_put_code_and_rollback_and_a_profile_deploy_redeclar
 #[tokio::test(flavor = "multi_thread")]
 async fn r1159_a_verb_whose_required_token_is_not_advertised_is_refused_at_invocation() {
     const TOK: &str = "event-subscriptions";
-    let exec = Arc::new(crate::wasm_exec::WasmtimeExecutor::new(Arc::new(crate::store::MemStore::new())).expect("executor"));
+    let exec =
+        Arc::new(crate::wasm_exec::WasmtimeExecutor::new(Arc::new(crate::store::MemStore::new())).expect("executor"));
     let on = crate::tests::http_tests::mk_state(exec.clone(), None, Default::default());
     let mut off = crate::tests::http_tests::mk_state(exec, None, Default::default());
     Arc::get_mut(&mut off).expect("sole owner").events_enabled = false;
 
     let route = format!("{}:probe", uniq("r1159"));
-    let r = send(&on, "POST", &format!("/v1/modules?verb={route}&kind=function&requires={TOK}"), None, "application/wasm", comp_a()).await;
+    let r = send(
+        &on,
+        "POST",
+        &format!("/v1/modules?verb={route}&kind=function&requires={TOK}"),
+        None,
+        "application/wasm",
+        comp_a(),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
     let disc = send(&off, "GET", "/.well-known/restact", None, "application/json", Vec::new()).await;
-    let feats = disc.json["service"]["features"].as_array().expect("features").iter().filter_map(|f| f.as_str()).collect::<Vec<_>>();
+    let feats = disc.json["service"]["features"]
+        .as_array()
+        .expect("features")
+        .iter()
+        .filter_map(|f| f.as_str())
+        .collect::<Vec<_>>();
     assert!(!feats.contains(&TOK), "control: {TOK} is withdrawn on the second state");
 
     // Control: while advertised, the verb is not refused for a missing feature.

@@ -35,7 +35,8 @@ fn secret() -> String {
 }
 
 fn runner_path() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm")
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm")
 }
 
 /// False (after saying why) when the JS runner is not built; `RESTACT_REQUIRE_JS=1` makes that a failure.
@@ -50,7 +51,12 @@ fn have_runner() -> bool {
     false
 }
 
-fn spawn(data: &std::path::Path, auth: bool, binding: Option<&str>, isolation: Option<&str>) -> (Child, shared_compile_cache::FirstCompile) {
+fn spawn(
+    data: &std::path::Path,
+    auth: bool,
+    binding: Option<&str>,
+    isolation: Option<&str>,
+) -> (Child, shared_compile_cache::FirstCompile) {
     let mut c = Command::new(env!("CARGO_BIN_EXE_restactd"));
     if runner_path().exists() {
         c.env("RESTACT_JS_RUNNER_WASM", runner_path());
@@ -153,7 +159,14 @@ fn backends() -> [(&'static str, Option<&'static str>); 2] {
 const MODES: [&str; 2] = ["implicit", "strict"];
 
 fn deploy(port: u16, tok: Option<&str>, verb: &str, src: &str) -> (u16, String) {
-    http(port, "POST", &format!("/v1/modules?verb={verb}&kind=action&lang=text/javascript&wall_ms=30000"), tok, "text/javascript", src)
+    http(
+        port,
+        "POST",
+        &format!("/v1/modules?verb={verb}&kind=action&lang=text/javascript&wall_ms=30000"),
+        tok,
+        "text/javascript",
+        src,
+    )
 }
 
 fn put_code(port: u16, tok: Option<&str>, route: &str, src: &str) -> (u16, String) {
@@ -186,7 +199,8 @@ fn ok(s: u16) -> bool {
 }
 
 fn detail_of(b: &str, what: &str, body: &str) -> String {
-    let v: serde_json::Value = serde_json::from_str(body).unwrap_or_else(|e| panic!("[{b}] {what}: problem JSON ({e}): {body}"));
+    let v: serde_json::Value =
+        serde_json::from_str(body).unwrap_or_else(|e| panic!("[{b}] {what}: problem JSON ({e}): {body}"));
     assert_eq!(v["restact_code"], "forbidden", "[{b}] {what}: {body}");
     v["detail"].as_str().unwrap_or_default().to_string()
 }

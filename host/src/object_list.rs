@@ -115,13 +115,8 @@ pub(crate) fn list_objects_op(
         return problem(StatusCode::BAD_REQUEST, "invalid-input", why.into(), "");
     }
     // The projection mask: a comma-separated set of property names (AIP-161).
-    let mask: Option<Vec<String>> = read_mask.map(|m| {
-        m.split(',')
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .collect()
-    });
+    let mask: Option<Vec<String>> =
+        read_mask.map(|m| m.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).map(String::from).collect());
 
     // `GET /v1` orders by PATH (`order_by = None`). The ordered/prefix/filtered work is the
     // shared `query_objects` primitive (ADR-0028 listing ⊆ readable preserved there). An empty

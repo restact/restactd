@@ -115,25 +115,38 @@ fn strings(js: &str, n: usize) -> String {
 }
 
 fn colliding_string_keys_in_a_map_cost_linear_fuel() {
-    let Some(r) = ratio(&strings(COLLIDING_STRINGS_JS, N), &strings(COLLIDING_STRINGS_JS, 4 * N), Sink::Map, "map, string keys") else { return };
+    let Some(r) =
+        ratio(&strings(COLLIDING_STRINGS_JS, N), &strings(COLLIDING_STRINGS_JS, 4 * N), Sink::Map, "map, string keys")
+    else {
+        return;
+    };
     assert!(r < RATIO_LIMIT, "4x the colliding string keys cost {r:.2}x the fuel in a Map: the hash is not keyed");
 }
 
 fn colliding_string_keys_as_property_names_cost_linear_fuel() {
-    let Some(r) = ratio(&strings(COLLIDING_STRINGS_JS, N), &strings(COLLIDING_STRINGS_JS, 4 * N), Sink::Props, "property names") else { return };
+    let Some(r) =
+        ratio(&strings(COLLIDING_STRINGS_JS, N), &strings(COLLIDING_STRINGS_JS, 4 * N), Sink::Props, "property names")
+    else {
+        return;
+    };
     assert!(r < RATIO_LIMIT, "4x the colliding property names cost {r:.2}x the fuel: the atom hash is not keyed");
 }
 
 fn colliding_number_keys_in_a_map_cost_linear_fuel() {
     let Some(r) = ratio(&numbers_js(N), &numbers_js(4 * N), Sink::Map, "map, number keys") else { return };
-    assert!(r < RATIO_LIMIT, "4x the colliding number keys cost {r:.2}x the fuel in a Map: the number hash is not keyed");
+    assert!(
+        r < RATIO_LIMIT,
+        "4x the colliding number keys cost {r:.2}x the fuel in a Map: the number hash is not keyed"
+    );
 }
 
 /// Guard (green now, must stay green): keys that do not collide cost linear fuel, so a red ratio above is the
 /// collision and not the harness.
 fn spread_keys_cost_linear_fuel_in_a_map_and_as_property_names() {
     for (sink, what) in [(Sink::Map, "map, spread keys"), (Sink::Props, "property names, spread keys")] {
-        let Some(r) = ratio(&strings(SPREAD_STRINGS_JS, N), &strings(SPREAD_STRINGS_JS, 4 * N), sink, what) else { return };
+        let Some(r) = ratio(&strings(SPREAD_STRINGS_JS, N), &strings(SPREAD_STRINGS_JS, 4 * N), sink, what) else {
+            return;
+        };
         assert!(r < RATIO_LIMIT, "{what}: ratio {r:.2}");
     }
 }
@@ -169,7 +182,10 @@ fn wide_keys_built_at_run_time_equal_the_literal_ones() {
     for n in [12usize, 13, 47, 48, 2047, 2048, 2049, 6000] {
         for (ch, built) in [
             ('\u{100}', format!("'a'.repeat({}) + String.fromCharCode(256)", n - 1)),
-            ('\u{e9}', format!("(String.fromCharCode(256) + 'a'.repeat({}) + String.fromCharCode(233)).slice(1)", n - 1)),
+            (
+                '\u{e9}',
+                format!("(String.fromCharCode(256) + 'a'.repeat({}) + String.fromCharCode(233)).slice(1)", n - 1),
+            ),
         ] {
             let lit = format!("{}{ch}", "a".repeat(n - 1));
             body.push_str(&format!(
@@ -188,7 +204,11 @@ fn wide_keys_built_at_run_time_equal_the_literal_ones() {
 /// First Math.random of one fresh instance.
 fn first_random(fresh: bool) -> Option<String> {
     let sh = shared()?;
-    let r = run(sh, "function invoke(i){ return String(Math.random()); }", &Opts { fresh_random: fresh, ..Opts::default() });
+    let r = run(
+        sh,
+        "function invoke(i){ return String(Math.random()); }",
+        &Opts { fresh_random: fresh, ..Opts::default() },
+    );
     match r.returned {
         Some(b) => Some(String::from_utf8(b).expect("Math.random text")),
         None => panic!("Math.random script: {:?}", r.outcome),
@@ -281,7 +301,8 @@ fn secure_random_draws() -> Option<Vec<u64>> {
     linker.allow_shadowing(false);
     linker.define_unknown_imports_as_traps(&sh.component).unwrap();
     let draws = Arc::new(Mutex::new(Vec::new()));
-    let mut store = Store::new(&sh.engine, St { wasi: pinned_wasi().build(), table: ResourceTable::new(), draws: draws.clone() });
+    let mut store =
+        Store::new(&sh.engine, St { wasi: pinned_wasi().build(), table: ResourceTable::new(), draws: draws.clone() });
     store.set_fuel(FUEL).unwrap();
     let instance = linker.instantiate(&mut store, &sh.component).expect("instantiate runner");
     let invoke = instance.get_func(&mut store, "invoke").expect("runner exports invoke");
@@ -344,8 +365,12 @@ const OLD_IMPORTS: &[&str] = &[
 /// The host's verb context never installs a secure-random source, so a verb's randomness is the host's own.
 fn verb_wasi_ctx_does_not_install_a_secure_random_source() {
     let src = include_str!("../../src/wasm_exec/clocks.rs");
-    let ctx = src.split("pub(crate) fn verb_wasi_ctx").nth(1).and_then(|s| s.split("\n}\n").next()).expect("verb_wasi_ctx");
-    assert!(!ctx.contains("secure_random(") && !ctx.contains("insecure_random"), "verb_wasi_ctx must leave the random sources at their defaults");
+    let ctx =
+        src.split("pub(crate) fn verb_wasi_ctx").nth(1).and_then(|s| s.split("\n}\n").next()).expect("verb_wasi_ctx");
+    assert!(
+        !ctx.contains("secure_random(") && !ctx.contains("insecure_random"),
+        "verb_wasi_ctx must leave the random sources at their defaults"
+    );
 }
 
 #[test]

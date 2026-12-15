@@ -3,16 +3,14 @@
 use crate::*;
 
 pub(crate) fn body_too_large_problem() -> Response {
-    problem(
-        StatusCode::PAYLOAD_TOO_LARGE,
-        "payload-too-large",
-        "request body is over the size limit".into(),
-        "",
-    )
+    problem(StatusCode::PAYLOAD_TOO_LARGE, "payload-too-large", "request body is over the size limit".into(), "")
 }
 
 /// Rewrites a 413 that is not already a problem document (axum's `DefaultBodyLimit` rejection).
-pub(crate) async fn body_limit_problem_middleware(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+pub(crate) async fn body_limit_problem_middleware(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
     let resp = next.run(req).await;
     let is_problem = resp
         .headers()
@@ -39,10 +37,7 @@ pub(crate) fn delegation_recognised() -> bool {
 
 /// Run `fut` as a request served by a router whose recognition is `recognised`
 /// (for a facet whose handler runs on a task of its own, such as `/mcp`).
-pub(crate) async fn with_delegation_recognised<F: std::future::Future>(
-    recognised: bool,
-    fut: F,
-) -> F::Output {
+pub(crate) async fn with_delegation_recognised<F: std::future::Future>(recognised: bool, fut: F) -> F::Output {
     DELEGATION_RECOGNISED.scope(recognised, fut).await
 }
 
@@ -69,10 +64,7 @@ fn http_method_label(m: &Method) -> &'static str {
     }
 }
 
-pub(crate) async fn http_server_span_middleware(
-    req: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> Response {
+pub(crate) async fn http_server_span_middleware(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     use tracing::Instrument as _;
     let metric_start = std::time::Instant::now();
     let method = req.method().as_str().to_string();
@@ -84,17 +76,9 @@ pub(crate) async fn http_server_span_middleware(
     // BEFORE it ever reaches a span field — an unparsed/oversized/userinfo-
     // carrying Host header leaves `server.address` absent, never truncated
     // or recorded verbatim.
-    let raw_host = req
-        .headers()
-        .get(axum::http::header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
+    let raw_host = req.headers().get(axum::http::header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let validated_address = telemetry::facade::server_address(&raw_host).map(str::to_string);
-    let matched_route = req
-        .extensions()
-        .get::<axum::extract::MatchedPath>()
-        .map(|m| m.as_str().to_string());
+    let matched_route = req.extensions().get::<axum::extract::MatchedPath>().map(|m| m.as_str().to_string());
     let span = telemetry::facade::http_server_span(&method, &scheme);
     if let Some(route) = &matched_route {
         telemetry::facade::record_http_route(&span, route);
@@ -183,9 +167,7 @@ pub(crate) fn cors_layer(
     trusted_headers: auth::TrustedHeaders,
     jwt_max_ttl: Option<u64>,
 ) -> Option<tower_http::cors::CorsLayer> {
-    use axum::http::header::{
-        AUTHORIZATION, CONTENT_TYPE, ETAG, IF_MATCH, IF_NONE_MATCH, LOCATION,
-    };
+    use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, ETAG, IF_MATCH, IF_NONE_MATCH, LOCATION};
     use axum::http::HeaderName;
     use tower_http::cors::{AllowOrigin, CorsLayer};
 
@@ -222,14 +204,7 @@ pub(crate) fn cors_layer(
 
     let layer = CorsLayer::new()
         .allow_origin(origin)
-        .allow_methods([
-            Method::GET,
-            Method::POST,
-            Method::PUT,
-            Method::PATCH,
-            Method::DELETE,
-            Method::OPTIONS,
-        ])
+        .allow_methods([Method::GET, Method::POST, Method::PUT, Method::PATCH, Method::DELETE, Method::OPTIONS])
         // Request headers a browser client may send on a REST:ACT call: bearer
         // auth, the body type, the idempotency key, and the conditional/prefer
         // headers the data + invocation planes honor.
@@ -320,7 +295,10 @@ mod cors_tests {
 
         // 1. Unset → no layer.
         val = None;
-        assert!(cors_layer(&origin_guard::CorsOrigins::parse(val.as_deref()), None, no_trusted(), None).is_none(), "unset env var → CORS off");
+        assert!(
+            cors_layer(&origin_guard::CorsOrigins::parse(val.as_deref()), None, no_trusted(), None).is_none(),
+            "unset env var → CORS off"
+        );
 
         // 2. Empty → still no layer.
         val = Some("  ".to_string());
@@ -332,14 +310,10 @@ mod cors_tests {
         // 3. A specific origin → a layer that emits the allow-origin header on a
         //    preflight. Drive it through a tiny router via `oneshot`.
         val = Some("http://localhost:8090".to_string());
-        let layer = cors_layer(&origin_guard::CorsOrigins::parse(val.as_deref()), None, no_trusted(), None).expect("set env var → CORS on");
-        let app = axum::Router::new()
-            .route("/v1", get(|| async { "ok" }))
-            .layer(layer);
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let layer = cors_layer(&origin_guard::CorsOrigins::parse(val.as_deref()), None, no_trusted(), None)
+            .expect("set env var → CORS on");
+        let app = axum::Router::new().route("/v1", get(|| async { "ok" })).layer(layer);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let resp = rt.block_on(async {
             app.oneshot(
                 Request::builder()
@@ -359,11 +333,8 @@ mod cors_tests {
             "preflight handled, got {}",
             resp.status()
         );
-        let allow_origin = resp
-            .headers()
-            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
+        let allow_origin =
+            resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).and_then(|v| v.to_str().ok()).map(str::to_string);
         assert_eq!(
             allow_origin.as_deref(),
             Some("http://localhost:8090"),
@@ -372,10 +343,9 @@ mod cors_tests {
 
         // 4. `*` → wildcard allow-origin.
         val = Some("*".to_string());
-        let layer = cors_layer(&origin_guard::CorsOrigins::parse(val.as_deref()), None, no_trusted(), None).expect("`*` → CORS on");
-        let app = axum::Router::new()
-            .route("/v1", get(|| async { "ok" }))
-            .layer(layer);
+        let layer = cors_layer(&origin_guard::CorsOrigins::parse(val.as_deref()), None, no_trusted(), None)
+            .expect("`*` → CORS on");
+        let app = axum::Router::new().route("/v1", get(|| async { "ok" })).layer(layer);
         let resp = rt.block_on(async {
             app.oneshot(
                 Request::builder()
@@ -390,9 +360,7 @@ mod cors_tests {
             .unwrap()
         });
         assert_eq!(
-            resp.headers()
-                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-                .and_then(|v| v.to_str().ok()),
+            resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).and_then(|v| v.to_str().ok()),
             Some("*"),
             "`*` → wildcard allow-origin"
         );
@@ -407,10 +375,14 @@ mod cors_tests {
         // all get NO allowance, and credentials are never reflected either
         // way (this layer never calls `.allow_credentials(true)`).
         val = Some("http://localhost:8090".to_string());
-        let layer = cors_layer(&origin_guard::CorsOrigins::parse(val.as_deref()), Some(cors_secret.clone()), no_trusted(), None).expect("set env var → CORS on");
-        let app = axum::Router::new()
-            .route("/v1", get(|| async { "ok" }))
-            .layer(layer);
+        let layer = cors_layer(
+            &origin_guard::CorsOrigins::parse(val.as_deref()),
+            Some(cors_secret.clone()),
+            no_trusted(),
+            None,
+        )
+        .expect("set env var → CORS on");
+        let app = axum::Router::new().route("/v1", get(|| async { "ok" })).layer(layer);
 
         // 5a. Preflight declaring an Authorization header + a GET follow-up,
         // from Origin: null.
@@ -430,16 +402,11 @@ mod cors_tests {
                 .unwrap()
         });
         assert_eq!(
-            resp.headers()
-                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-                .and_then(|v| v.to_str().ok()),
+            resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).and_then(|v| v.to_str().ok()),
             Some("null"),
             "preflight declaring Authorization + GET from Origin: null is allowed"
         );
-        assert!(
-            resp.headers().get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS).is_none(),
-            "never reflects credentials"
-        );
+        assert!(resp.headers().get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS).is_none(), "never reflects credentials");
 
         // 5a-neg. H2: a preflight declaring a MUTATING follow-up method gets
         // NO allowance — a v1 sub-token is read-only.
@@ -484,9 +451,7 @@ mod cors_tests {
                 .unwrap()
         });
         assert_eq!(
-            resp.headers()
-                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-                .and_then(|v| v.to_str().ok()),
+            resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).and_then(|v| v.to_str().ok()),
             Some("null"),
             "an actual, genuinely-signed sub-token request from Origin: null is allowed"
         );
@@ -522,10 +487,8 @@ mod cors_tests {
         // 5c. An ORDINARY bearer (no sub-token aud), genuinely signed, from
         // Origin: null gets NO allowance — the allowance is sub-token-specific,
         // not a blanket null opening.
-        let ordinary = crate::auth::mint_hs256(
-            &serde_json::json!({"sub": "alice", "exp": 9999999999u64}),
-            &cors_secret,
-        );
+        let ordinary =
+            crate::auth::mint_hs256(&serde_json::json!({"sub": "alice", "exp": 9999999999u64}), &cors_secret);
         let resp = rt.block_on(async {
             app.clone()
                 .oneshot(
@@ -588,14 +551,11 @@ mod cors_tests {
         // header — the real `authenticate_request` chain would serve it as
         // the ambient full-authority principal, ignoring the sub-token
         // bearer entirely, so CORS must not open the door for it either.
-        let trusted = auth::TrustedHeaders {
-            subject_header: Some("x-forwarded-user".into()),
-            ..Default::default()
-        };
-        let layer2 = cors_layer(&origin_guard::CorsOrigins::parse(val.as_deref()), Some(cors_secret.clone()), trusted, None).expect("set env var → CORS on");
-        let app2 = axum::Router::new()
-            .route("/v1", get(|| async { "ok" }))
-            .layer(layer2);
+        let trusted = auth::TrustedHeaders { subject_header: Some("x-forwarded-user".into()), ..Default::default() };
+        let layer2 =
+            cors_layer(&origin_guard::CorsOrigins::parse(val.as_deref()), Some(cors_secret.clone()), trusted, None)
+                .expect("set env var → CORS on");
+        let app2 = axum::Router::new().route("/v1", get(|| async { "ok" })).layer(layer2);
         let resp = rt.block_on(async {
             app2.clone()
                 .oneshot(
@@ -630,12 +590,7 @@ mod cors_tests {
             .await
             .unwrap()
         });
-        assert_eq!(
-            resp.headers()
-                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-                .and_then(|v| v.to_str().ok()),
-            Some("null")
-        );
+        assert_eq!(resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).and_then(|v| v.to_str().ok()), Some("null"));
     }
 
     /// A browser client reads the accessor advisory off a deploy or policy write, so it
@@ -649,9 +604,7 @@ mod cors_tests {
             None,
         )
         .expect("CORS on");
-        let app = axum::Router::new()
-            .route("/v1", get(|| async { "ok" }))
-            .layer(layer);
+        let app = axum::Router::new().route("/v1", get(|| async { "ok" })).layer(layer);
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let resp = rt.block_on(async {
             app.oneshot(

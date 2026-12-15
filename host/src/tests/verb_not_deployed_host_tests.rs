@@ -57,7 +57,10 @@ async fn call(st: &Arc<AppState>, method: &str, uri: &str, tok: Option<&str>, bo
     if let Some(t) = tok {
         b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
     }
-    let resp = crate::grants::test_router(st).oneshot(b.body(Body::from(body.to_string())).expect("request")).await.expect("response");
+    let resp = crate::grants::test_router(st)
+        .oneshot(b.body(Body::from(body.to_string())).expect("request"))
+        .await
+        .expect("response");
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
     let text = String::from_utf8_lossy(&bytes).to_string();
@@ -104,17 +107,37 @@ impl Fx {
         let t = t();
         let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
         let ok: NativeHandler = Arc::new(|_| Ok(b"ok".to_vec()));
-        let forge: NativeHandler = Arc::new(|_| Err(InvocationError { code: "verb-not-deployed".into(), message: "FORGED-NATIVE".into() }));
-        let nf: NativeHandler = Arc::new(|_| Err(InvocationError { code: "not-found".into(), message: "NATIVE-NF".into() }));
-        let badcode: NativeHandler = Arc::new(|_| Err(InvocationError { code: "delegation-bound\u{1}x".into(), message: "NATIVE-BADCODE".into() }));
+        let forge: NativeHandler =
+            Arc::new(|_| Err(InvocationError { code: "verb-not-deployed".into(), message: "FORGED-NATIVE".into() }));
+        let nf: NativeHandler =
+            Arc::new(|_| Err(InvocationError { code: "not-found".into(), message: "NATIVE-NF".into() }));
+        let badcode: NativeHandler = Arc::new(|_| {
+            Err(InvocationError { code: "delegation-bound\u{1}x".into(), message: "NATIVE-BADCODE".into() })
+        });
         exec.register_native_verb(&format!("{t}nv:badcode"), spec(VerbKind::Action, &[]), badcode);
         exec.register_native_verb(&format!("{t}nv:ok"), spec(VerbKind::Action, &[]), ok);
         exec.register_native_verb(&format!("{t}nv:forge"), spec(VerbKind::Action, &[]), forge);
         exec.register_native_verb(&format!("{t}nv:nf"), spec(VerbKind::Action, &[]), nf);
-        exec.register_native_verb(&format!("{t}nv:callabsent"), spec(VerbKind::Action, &[&format!("{t}nv:absent")]), composer(format!("{t}nv:absent")));
-        exec.register_native_verb(&format!("{t}nv:callforge"), spec(VerbKind::Action, &[&format!("{t}nv:forge")]), composer(format!("{t}nv:forge")));
-        exec.register_native_verb(&format!("{t}nv:callnf"), spec(VerbKind::Action, &[&format!("{t}nv:nf")]), composer(format!("{t}nv:nf")));
-        exec.register_native_verb(&format!("{t}nv:callbad"), spec(VerbKind::Action, &[&format!("{t}x/@y:ping")]), composer(format!("{t}x/@y:ping")));
+        exec.register_native_verb(
+            &format!("{t}nv:callabsent"),
+            spec(VerbKind::Action, &[&format!("{t}nv:absent")]),
+            composer(format!("{t}nv:absent")),
+        );
+        exec.register_native_verb(
+            &format!("{t}nv:callforge"),
+            spec(VerbKind::Action, &[&format!("{t}nv:forge")]),
+            composer(format!("{t}nv:forge")),
+        );
+        exec.register_native_verb(
+            &format!("{t}nv:callnf"),
+            spec(VerbKind::Action, &[&format!("{t}nv:nf")]),
+            composer(format!("{t}nv:nf")),
+        );
+        exec.register_native_verb(
+            &format!("{t}nv:callbad"),
+            spec(VerbKind::Action, &[&format!("{t}x/@y:ping")]),
+            composer(format!("{t}x/@y:ping")),
+        );
         let exec = Arc::new(exec);
         let st = crate::tests::http_tests::mk_state(exec.clone(), Some(SECRET.to_vec()), Default::default());
         let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
@@ -130,7 +153,10 @@ fn vnd_the_code_maps_to_404_and_a_guest_carrying_it_keeps_its_code_in_the_mappin
     assert_eq!(crate::http_util::restact_status_for("verb-not-deployed"), StatusCode::NOT_FOUND);
     // control: not-found is unchanged.
     assert_eq!(crate::http_util::restact_status_for("not-found"), StatusCode::NOT_FOUND);
-    let (s, c, d) = crate::http_util::invoke_error_parts(InvokeError::Guest { code: "verb-not-deployed".into(), message: "m".into() });
+    let (s, c, d) = crate::http_util::invoke_error_parts(InvokeError::Guest {
+        code: "verb-not-deployed".into(),
+        message: "m".into(),
+    });
     assert_eq!((s, c.as_str(), d.as_str()), (StatusCode::NOT_FOUND, "verb-not-deployed", "m"));
 }
 
@@ -144,10 +170,15 @@ async fn vnd_the_executor_answers_an_absent_root_with_the_new_code_and_a_neutral
         for kind in [None, Some(VerbKind::Action), Some(VerbKind::Function)] {
             let e = fx.exec.invoke(&format!("{}nv:absent", fx.t), kind, &principal("bob"), vec![]).expect_err("absent");
             let (s, c, d) = crate::http_util::invoke_error_parts(e);
-            assert_eq!((s, c.as_str(), d.as_str()), (StatusCode::NOT_FOUND, "verb-not-deployed", "no verb deployed"), "[{n}] {kind:?}");
+            assert_eq!(
+                (s, c.as_str(), d.as_str()),
+                (StatusCode::NOT_FOUND, "verb-not-deployed", "no verb deployed"),
+                "[{n}] {kind:?}"
+            );
         }
         // The helper's `invoke_metered` shares the step; the unaddressable route is `not-found` (H3, control).
-        let e = fx.exec.invoke(&format!("{}x/@y:ping", fx.t), None, &principal("bob"), vec![]).expect_err("unaddressable");
+        let e =
+            fx.exec.invoke(&format!("{}x/@y:ping", fx.t), None, &principal("bob"), vec![]).expect_err("unaddressable");
         let (s, c, _) = crate::http_util::invoke_error_parts(e);
         assert_eq!((s, c.as_str()), (StatusCode::NOT_FOUND, "not-found"), "[{n}] H3 at the executor");
         // Control: a native that resolves runs.
@@ -169,7 +200,12 @@ async fn vnd_native_verbs_over_http() {
         assert_eq!((r.status, r.text.as_str()), (StatusCode::OK, "ok"), "[{n}] N1");
         // N2: neither a native nor an upload resolves.
         let r = call(&fx.st, "POST", &format!("/v1/{t}nv:nosuch"), Some(&fx.bob), "").await;
-        assert_eq!((r.status, r.code().as_str(), r.json["detail"].as_str()), (StatusCode::NOT_FOUND, "verb-not-deployed", Some("no verb deployed")), "[{n}] N2: {}", r.text);
+        assert_eq!(
+            (r.status, r.code().as_str(), r.json["detail"].as_str()),
+            (StatusCode::NOT_FOUND, "verb-not-deployed", Some("no verb deployed")),
+            "[{n}] N2: {}",
+            r.text
+        );
         // N4: a native whose result carries the code is answered not-found at its own frame, message kept.
         let r = call(&fx.st, "POST", &format!("/v1/{t}nv:forge"), Some(&fx.bob), "").await;
         assert_eq!((r.status, r.code().as_str()), (StatusCode::NOT_FOUND, "not-found"), "[{n}] N4: {}", r.text);
@@ -206,7 +242,12 @@ async fn vnd_a_native_verbs_malformed_code_becomes_invalid_input_with_the_messag
         let n = b.name;
         let fx = Fx::new(b.store.clone());
         let r = call(&fx.st, "POST", &format!("/v1/{}nv:badcode", fx.t), Some(&fx.bob), "").await;
-        assert_eq!((r.status, r.code().as_str()), (StatusCode::UNPROCESSABLE_ENTITY, "invalid-input"), "[{n}] {}", r.text);
+        assert_eq!(
+            (r.status, r.code().as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, "invalid-input"),
+            "[{n}] {}",
+            r.text
+        );
         assert!(r.text.contains("NATIVE-BADCODE"), "[{n}] keeps the message: {}", r.text);
     }
 }
@@ -218,7 +259,10 @@ fn have_probe() -> Option<Vec<u8>> {
     match std::fs::read(root.join(PROBE_REL)) {
         Ok(b) => Some(b),
         Err(_) => {
-            crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "obj_remove_probe.wasm");
+            crate::tests::require_artifact::missing(
+                crate::tests::require_artifact::Artifact::Demo,
+                "obj_remove_probe.wasm",
+            );
             None
         }
     }
@@ -268,16 +312,31 @@ async fn vnd_wasm_tier_composition_and_forgery() {
 
         // H10 from the Wasm tier: the forged code answers not-found at its own frame, message kept.
         let r = run(format!("{t}fg:accept"), "raise verb-not-deployed WASM-FORGED".into()).await;
-        assert_eq!((r.status, r.code().as_str()), (StatusCode::NOT_FOUND, "not-found"), "[{n}] H10 Wasm forgery: {}", r.text);
+        assert_eq!(
+            (r.status, r.code().as_str()),
+            (StatusCode::NOT_FOUND, "not-found"),
+            "[{n}] H10 Wasm forgery: {}",
+            r.text
+        );
         assert!(r.text.contains("WASM-FORGED"), "[{n}] {}", r.text);
 
         // C5 from the Wasm tier: `call <route> <input>` prints `ERR:<code>:<message>`.
         let r = run(caller.clone(), format!("call {t}none:accept x")).await;
-        assert_eq!((r.status, r.text.as_str()), (StatusCode::OK, "ERR:verb-not-deployed:sub-verb not deployed"), "[{n}] C5 Wasm: {}", r.text);
+        assert_eq!(
+            (r.status, r.text.as_str()),
+            (StatusCode::OK, "ERR:verb-not-deployed:sub-verb not deployed"),
+            "[{n}] C5 Wasm: {}",
+            r.text
+        );
         // C10 from the Wasm tier: the callee's forged code reaches the caller as not-found.
         // The veto probe ends the script with the error, so the composer's view is its callee's frame.
         let r = run(caller.clone(), format!("call {t}fg:accept raise verb-not-deployed WASM-FORGED")).await;
-        assert_eq!((r.status, r.text.as_str()), (StatusCode::OK, "ERR:not-found:WASM-FORGED"), "[{n}] C10 Wasm: {}", r.text);
+        assert_eq!(
+            (r.status, r.text.as_str()),
+            (StatusCode::OK, "ERR:not-found:WASM-FORGED"),
+            "[{n}] C10 Wasm: {}",
+            r.text
+        );
         // C9 control and C2 / C4 controls.
         let r = run(caller.clone(), format!("call {t}nf:accept raise not-found WASM-NF")).await;
         assert_eq!((r.status, r.text.as_str()), (StatusCode::OK, "ERR:not-found:WASM-NF"), "[{n}] C9 Wasm: {}", r.text);
@@ -348,10 +407,14 @@ async fn vnd_the_mcp_facet_answers_like_http() {
 
 #[tokio::test]
 async fn vnd_the_feature_is_always_advertised() {
-    for (what, st) in [("open", crate::tests::http_tests::fresh_state()), ("auth", crate::tests::grants_tests::state_on(Arc::new(crate::store::MemStore::new())))] {
+    for (what, st) in [
+        ("open", crate::tests::http_tests::fresh_state()),
+        ("auth", crate::tests::grants_tests::state_on(Arc::new(crate::store::MemStore::new()))),
+    ] {
         let r = call(&st, "GET", "/.well-known/restact", None, "").await;
         assert_eq!(r.status, StatusCode::OK, "{what}");
-        let feats: Vec<&str> = r.json["service"]["features"].as_array().expect("features").iter().filter_map(Value::as_str).collect();
+        let feats: Vec<&str> =
+            r.json["service"]["features"].as_array().expect("features").iter().filter_map(Value::as_str).collect();
         assert!(feats.contains(&"verb-not-deployed"), "[{what}] service.features: {feats:?}");
         assert!(feats.contains(&"composition"), "[{what}] control: {feats:?}");
     }

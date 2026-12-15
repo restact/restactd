@@ -144,7 +144,9 @@ macro_rules! matrix {
     ($name:ident, $body:ident) => {
         #[test]
         fn $name() {
-            crate::batch::each(&[(false, false), (false, true), (true, false), (true, true)], |(isolation, atomic)| $body(isolation, atomic));
+            crate::batch::each(&[(false, false), (false, true), (true, false), (true, true)], |(isolation, atomic)| {
+                $body(isolation, atomic)
+            });
         }
     };
 }
@@ -180,7 +182,11 @@ fn late_remove_at(isolation: bool, atomic: bool) {
     let h = start(isolation, atomic);
     // The late call goes first: the control removes the member for good.
     assert_timeout(act(&h, late("remove_at")), &t);
-    assert_eq!(prop(&h, "latef/1", "gone").as_deref(), Some("here"), "{t}: a removal started after the wall took effect");
+    assert_eq!(
+        prop(&h, "latef/1", "gone").as_deref(),
+        Some("here"),
+        "{t}: a removal started after the wall took effect"
+    );
     assert_eq!(act(&h, in_time("remove_at")).0, 200, "{t}: control");
     assert_eq!(prop(&h, "latef/1", "gone"), None, "{t}: the in-time removal must land");
 }
@@ -242,7 +248,11 @@ fn in_time_foreign_write_then_late_return(isolation: bool, atomic: bool) {
     let h = start(isolation, atomic);
     assert_timeout(act(&h, json!({"op": "set_at", "when": "before", "sleep_ms": LATE_MS})), &t);
     let want = if atomic { "old" } else { "v" };
-    assert_eq!(prop(&h, "latef/1", "title").as_deref(), Some(want), "{t}: the foreign write's fate is the consistency level's");
+    assert_eq!(
+        prop(&h, "latef/1", "title").as_deref(),
+        Some(want),
+        "{t}: the foreign write's fate is the consistency level's"
+    );
 }
 matrix!(in_time_foreign_write_before_a_late_return, in_time_foreign_write_then_late_return);
 

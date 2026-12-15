@@ -10,7 +10,6 @@ readme = "README.md"
 keywords = ["wasmtime", "webassembly", "wasm", "cache", "restactd"]
 categories = ["wasm", "caching"]
 include = ["src/**", "Cargo.toml", "/README.md"]
-publish = false
 
 # ADR-0119 D7: a copy of the workspace lint tables, except `unsafe_code`, which is
 # `deny` here (not `forbid`) so the TWO `allow`s (src/lib.rs, src/inherited_fds.rs) can exist. The host crate

@@ -132,7 +132,7 @@ path = "LICENSE"
 # licence files, so the texts come from the source commits of its submodules (wasi-sdk-24: wasi-libc b9ef79d7dbd4,
 # llvm-project 26a1d6601d72). check-notices fails when either version moves until the texts are renewed.
 [toolchain]
-rust = "1.99.1"
+rust = "1.100.1"
 wasi-sdk = "24.0"
 
 [[toolchain.component]]
@@ -140,8 +140,8 @@ name = "Rust standard library (std, core, alloc)"
 license = "MIT OR Apache-2.0"
 tie = "rust"
 file = "texts/rust-std.txt"
-sha256 = "f0b4419aad1fe19c69686178214fe44da42206a52d18153e68b4ae3df860126c"
-source = "https://github.com/rust-lang/rust/tree/1.99.1: COPYRIGHT, LICENSE-MIT, LICENSE-APACHE"
+sha256 = "1e879a87f7dba678f980f38d2d0792689939613c079e34fa17666db978058a46"
+source = "https://github.com/rust-lang/rust/tree/1.100.1: COPYRIGHT, LICENSE-MIT, LICENSE-APACHE"
 
 [[toolchain.component]]
 name = "wasi-libc (WASI SDK)"

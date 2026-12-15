@@ -80,7 +80,11 @@ impl BodyBudget {
     /// A charge for a request whose verified subject is `subject`; `None` is anonymous and also
     /// counts against the share when one is set.
     pub(crate) fn charge_for(self: &Arc<Self>, subject: Option<&str>) -> Arc<Charge> {
-        Arc::new(Charge { budget: self.clone(), held: AtomicUsize::new(0), anonymous: subject.is_none() && self.has_share() })
+        Arc::new(Charge {
+            budget: self.clone(),
+            held: AtomicUsize::new(0),
+            anonymous: subject.is_none() && self.has_share(),
+        })
     }
 
     /// Checked and all-or-nothing; a plain `fetch_add` would let the counter pass the cap or wrap.
@@ -262,7 +266,13 @@ impl Drop for CountingBody {
     // handler never read is not a held body, so only one that was polled and not finished counts.
     fn drop(&mut self) {
         if let (Some(h), true, false) = (&self.holder, self.polled, self.ended) {
-            crate::server::access_log::body_incomplete(&h.method, &h.path, &h.who.subject, h.who.actor.as_deref(), self.charge.held());
+            crate::server::access_log::body_incomplete(
+                &h.method,
+                &h.path,
+                &h.who.subject,
+                h.who.actor.as_deref(),
+                self.charge.held(),
+            );
         }
     }
 }
@@ -271,7 +281,10 @@ impl http_body::Body for CountingBody {
     type Data = axum::body::Bytes;
     type Error = Box<dyn std::error::Error + Send + Sync>;
 
-    fn poll_frame(self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
         let this = self.get_mut();
         this.polled = true;
         if this.refused.load(Ordering::SeqCst) != NOT_REFUSED {
@@ -281,7 +294,8 @@ impl http_body::Body for CountingBody {
             Poll::Ready(Some(Ok(frame))) => {
                 if let Some(data) = frame.data_ref() {
                     if let Err(r) = this.charge.try_take(data.len()) {
-                        this.refused.store(if r == Refusal::Share { REFUSED_SHARE } else { REFUSED_NODE }, Ordering::SeqCst);
+                        this.refused
+                            .store(if r == Refusal::Share { REFUSED_SHARE } else { REFUSED_NODE }, Ordering::SeqCst);
                         return Poll::Ready(Some(Err(Box::new(BudgetFull))));
                     }
                 }
@@ -343,7 +357,11 @@ pub(crate) async fn layer(
         None
     };
     let anonymous = matches!(verified, Some(None));
-    let holder = |who: crate::edge_auth::Verified| Holder { who, method: parts.method.to_string(), path: parts.uri.path().to_string() };
+    let holder = |who: crate::edge_auth::Verified| Holder {
+        who,
+        method: parts.method.to_string(),
+        path: parts.uri.path().to_string(),
+    };
     let holder = verified.flatten().map(holder).map(Arc::new);
     if let Some(h) = &holder {
         parts.extensions.insert(h.clone());
@@ -361,7 +379,13 @@ pub(crate) async fn layer(
             }
             if len > budget.free() as u64 {
                 if let Some(h) = &holder {
-                    crate::server::access_log::body_incomplete(&h.method, &h.path, &h.who.subject, h.who.actor.as_deref(), 0);
+                    crate::server::access_log::body_incomplete(
+                        &h.method,
+                        &h.path,
+                        &h.who.subject,
+                        h.who.actor.as_deref(),
+                        0,
+                    );
                 }
                 return crate::http_util::body_budget_full_problem();
             }
@@ -369,7 +393,14 @@ pub(crate) async fn layer(
     }
     let charge = if anonymous { budget.charge_for(None) } else { budget.charge() };
     let refused = Arc::new(AtomicU8::new(NOT_REFUSED));
-    let body = axum::body::Body::new(CountingBody { inner: body, charge: charge.clone(), refused: refused.clone(), holder, polled: false, ended: false });
+    let body = axum::body::Body::new(CountingBody {
+        inner: body,
+        charge: charge.clone(),
+        refused: refused.clone(),
+        holder,
+        polled: false,
+        ended: false,
+    });
     let req = axum::extract::Request::from_parts(parts, body);
     let resp = CHARGE.scope(charge, next.run(req)).await;
     // Every body reader refuses on a read error before it acts, with a 4xx; a reader that

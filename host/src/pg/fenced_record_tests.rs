@@ -62,7 +62,9 @@ fn sql(b: &Arc<PgBackend>, stmt: &'static str, bind: Option<String>) {
 }
 
 fn deliver(rig: &Rig) -> InvokeError {
-    rig.deliver(&Principal::default(), CostAccount::webhook("alice")).err().unwrap_or_else(|| panic!("failed: the verb ran although its deployments could not be restored"))
+    rig.deliver(&Principal::default(), CostAccount::webhook("alice"))
+        .err()
+        .unwrap_or_else(|| panic!("failed: the verb ran although its deployments could not be restored"))
 }
 
 /// An undecodable row fails the worker's whole `deployments()` read. The worker replies (it does not exit),
@@ -75,7 +77,10 @@ fn pg_fr_a_worker_with_an_undecodable_deployments_row_answers_busy_not_supersede
         sql(&backend, "INSERT INTO deployments (route, record) VALUES ('zz/unreadable:x', '{\"route\":\"zz/unreadable:x\"}'::jsonb)", None);
         for n in 1..=2 {
             let e = deliver(&rig);
-            assert!(!matches!(e, InvokeError::Superseded(_)), "failed: delivery {n}: a store fault answered as a redeploy: {e:?}");
+            assert!(
+                !matches!(e, InvokeError::Superseded(_)),
+                "failed: delivery {n}: a store fault answered as a redeploy: {e:?}"
+            );
             let (status, _detail, retry) = served(e);
             assert_eq!(status, 503, "failed: delivery {n}: expected 503");
             assert_eq!(retry.as_deref(), Some("1"), "failed: delivery {n}: the fault is retryable");
@@ -95,7 +100,10 @@ fn pg_fr_a_worker_with_an_overwritten_blob_answers_busy_and_other_routes_run() {
         let sha = store.deployment(&rig.route).unwrap().expect("record").sha256;
         sql(&backend, "UPDATE blobs SET bytes = '\\x00'::bytea WHERE sha256 = $1", Some(sha));
         let e = deliver(&rig);
-        assert!(!matches!(e, InvokeError::Superseded(_)), "failed: a blob that cannot be read answered as a redeploy: {e:?}");
+        assert!(
+            !matches!(e, InvokeError::Superseded(_)),
+            "failed: a blob that cannot be read answered as a redeploy: {e:?}"
+        );
         let (status, _d, retry) = served(e);
         assert_eq!(status, 503, "failed: an unreadable blob answers 503");
         assert_eq!(retry, None, "failed: damaged bytes are not retryable");
@@ -123,10 +131,15 @@ fn pg_fr_a_worker_with_a_missing_blob_answers_unavailable_without_a_retry_hint()
 #[test]
 fn pg_fr_a_declared_owner_only_property_stays_hidden_when_the_declaring_blob_is_gone() {
     use crate::tests::grants_tests::uniq;
-    let probe_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm");
-    let wc_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/word-count/target/wasm32-wasip1/release/word_count.wasm");
+    let probe_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm");
+    let wc_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../examples/word-count/target/wasm32-wasip1/release/word_count.wasm");
     let (Ok(probe), Ok(wc)) = (std::fs::read(probe_path), std::fs::read(wc_path)) else {
-        crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "obj_probe.wasm / word_count.wasm");
+        crate::tests::require_artifact::missing(
+            crate::tests::require_artifact::Artifact::Demo,
+            "obj_probe.wasm / word_count.wasm",
+        );
         return;
     };
     on_scratch("pg_fr_acl", move |scratch| {
@@ -149,18 +162,35 @@ fn pg_fr_a_declared_owner_only_property_stays_hidden_when_the_declaring_blob_is_
             inherit: false,
             acl: AclRecord { read: vec!["owner".into()], write: vec!["owner".into()] },
         };
-        rig.exec.set_properties(&open, vec![prop], Some("alice".into()), None).expect("the verb exists").expect("declare");
+        rig.exec
+            .set_properties(&open, vec![prop], Some("alice".into()), None)
+            .expect("the verb exists")
+            .expect("declare");
         let mut attrs = std::collections::BTreeMap::new();
         attrs.insert("secret".to_string(), serde_json::Value::from("S3CRET-1769"));
         attrs.insert("note".to_string(), serde_json::Value::from("open"));
         attrs.insert("$owner".to_string(), serde_json::Value::from("alice"));
         store.put_attrs(&format!("{root}/1"), &attrs).expect("seed the object");
-        let ask = |who_: &str| rig.exec.invoke(&format!("{root}p/1:probe"), None, &who(who_), format!("getat {root}/1 secret").into_bytes());
-        assert_eq!(ask("bob").map(|b| String::from_utf8_lossy(&b).to_string()).ok().as_deref(), Some("<none>"), "control: the worker hides it while every blob reads");
+        let ask = |who_: &str| {
+            rig.exec.invoke(
+                &format!("{root}p/1:probe"),
+                None,
+                &who(who_),
+                format!("getat {root}/1 secret").into_bytes(),
+            )
+        };
+        assert_eq!(
+            ask("bob").map(|b| String::from_utf8_lossy(&b).to_string()).ok().as_deref(),
+            Some("<none>"),
+            "control: the worker hides it while every blob reads"
+        );
         let sha = store.deployment(&open).unwrap().expect("record").sha256;
         sql(&backend, "DELETE FROM blobs WHERE sha256 = $1", Some(sha));
         let got = ask("bob").map(|b| String::from_utf8_lossy(&b).to_string());
-        assert!(!matches!(&got, Ok(v) if v.contains("S3CRET-1769")), "failed: a worker that could not read the declaring blob served an owner-only property: {got:?}");
+        assert!(
+            !matches!(&got, Ok(v) if v.contains("S3CRET-1769")),
+            "failed: a worker that could not read the declaring blob served an owner-only property: {got:?}"
+        );
         let ok = ask("bob");
         assert!(ok.is_ok(), "failed: the probe's own blob reads fine, so the verb runs: {ok:?}");
     });
@@ -179,6 +209,10 @@ fn pg_fr_an_isolation_worker_restore_reads_no_component_bodies() {
         let exec = build(counting.clone(), crate::wasm_exec::StoreRole::IsolationWorker);
         assert_eq!(exec.descriptors().len(), N, "control: every record restored");
         let bound = HEADER_BOUND * N as u64;
-        assert!(counting.bytes_read() <= bound, "a worker restore of {N} distinct components read {} blob bytes (bound {bound})", counting.bytes_read());
+        assert!(
+            counting.bytes_read() <= bound,
+            "a worker restore of {N} distinct components read {} blob bytes (bound {bound})",
+            counting.bytes_read()
+        );
     });
 }

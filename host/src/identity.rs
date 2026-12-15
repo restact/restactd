@@ -103,7 +103,8 @@ pub(crate) fn settings_from_env() -> Result<(bool, Vec<String>), String> {
 
 /// `RESTACT_IDENTITY_DISCLOSE_REAL`: the house boolean switch; unset is off; anything else is refused.
 pub(crate) fn disclose_real_from(get: &dyn Fn(&str) -> Option<String>) -> Result<bool, String> {
-    get("RESTACT_IDENTITY_DISCLOSE_REAL").map_or(Ok(false), |v| crate::boot::parse_switch("RESTACT_IDENTITY_DISCLOSE_REAL", &v))
+    get("RESTACT_IDENTITY_DISCLOSE_REAL")
+        .map_or(Ok(false), |v| crate::boot::parse_switch("RESTACT_IDENTITY_DISCLOSE_REAL", &v))
 }
 
 /// `RESTACT_IDENTITY_CLAIMS`: comma-separated claim names a verb may read while identities are pairwise.
@@ -139,7 +140,11 @@ pub(crate) enum IdentityMode {
 impl IdentityMode {
     /// The mode a host configured to disclose (or not) runs under.
     pub(crate) fn of(disclose_real: bool) -> Self {
-        if disclose_real { Self::Real } else { Self::Pairwise }
+        if disclose_real {
+            Self::Real
+        } else {
+            Self::Pairwise
+        }
     }
 
     /// The name the record, the command and the refusals use.
@@ -170,7 +175,11 @@ pub(crate) struct BootKey {
 /// Decide the key a boot runs with from the store's data, recorded mode, key and key id. A store holding data
 /// refuses a boot whose mode differs from the recorded one, before any key row is read; the configured mode is
 /// recorded once the boot is accepted.
-pub(crate) fn resolve_boot_key(store: &dyn crate::store::Store, disclose_real: bool, fresh: &[u8; 32]) -> Result<BootKey, String> {
+pub(crate) fn resolve_boot_key(
+    store: &dyn crate::store::Store,
+    disclose_real: bool,
+    fresh: &[u8; 32],
+) -> Result<BootKey, String> {
     let want = IdentityMode::of(disclose_real);
     // `holds_data` is read first: a node of this build stores the key before it writes data, so data seen
     // before the key read implies a key.
@@ -224,7 +233,12 @@ fn mode_claim_lost(won: IdentityMode, want: IdentityMode) -> String {
     )
 }
 
-fn resolve_key_rows(store: &dyn crate::store::Store, data: bool, disclose_real: bool, fresh: &[u8; 32]) -> Result<BootKey, String> {
+fn resolve_key_rows(
+    store: &dyn crate::store::Store,
+    data: bool,
+    disclose_real: bool,
+    fresh: &[u8; 32],
+) -> Result<BootKey, String> {
     let io = |e: std::io::Error| format!("identity key: {e}");
     // A key file that fails its checks refuses in every row, disclosing or not.
     let loaded = store.load_identity_key().map_err(io)?;

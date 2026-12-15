@@ -132,8 +132,5 @@ fn c7a_pin7b_hung_collector_exit_is_bounded() {
 
 #[test]
 fn adr0100_c7a_shutdown_batch_01() {
-    batch!(
-        c7a_pin7a_sigterm_flushes_pending_spans_before_exit,
-        c7a_pin7b_hung_collector_exit_is_bounded,
-    );
+    batch!(c7a_pin7a_sigterm_flushes_pending_spans_before_exit, c7a_pin7b_hung_collector_exit_is_bounded,);
 }

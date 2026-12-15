@@ -21,9 +21,7 @@ async fn an_embedder_provider_installed_first_is_neither_replaced_nor_broken() {
             tokio::spawn(async move {
                 let mut b = [0u8; 2048];
                 let _ = s.read(&mut b).await;
-                let _ = s
-                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
-                    .await;
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").await;
             });
         }
     });

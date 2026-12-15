@@ -396,11 +396,7 @@ impl Shared {
             .as_reader()
             .take(MAX_JWKS_BYTES)
             .read_to_string(&mut body)
-            .map_err(|e| {
-                JwksError(
-                    crate::telemetry::redact_url_in(&format!("read: {e}"), &self.url).into_owned(),
-                )
-            })?;
+            .map_err(|e| JwksError(crate::telemetry::redact_url_in(&format!("read: {e}"), &self.url).into_owned()))?;
         serde_json::from_str(&body).map_err(|e| {
             // ADR-0100 D10: a `Category::Data` error
             // (e.g. `{"keys":"…"}`) Displays the offending JWKS body content
@@ -408,11 +404,7 @@ impl Shared {
             // F-2/`secrets.rs`'s `read_map`. `Category::Syntax`/`Category::Eof`
             // never quote input, so those keep serde's own text.
             if e.classify() == serde_json::error::Category::Data {
-                JwksError(format!(
-                    "parse: invalid JWKS shape at line {} column {}",
-                    e.line(),
-                    e.column()
-                ))
+                JwksError(format!("parse: invalid JWKS shape at line {} column {}", e.line(), e.column()))
             } else {
                 JwksError(format!("parse: {e}"))
             }
@@ -845,30 +837,25 @@ fn pin_algorithm(jwk: &Jwk) -> Result<Algorithm, OidcError> {
         // variants (`OctetKey`/`OctetKeyPair`/`Other`) carry raw key material
         // (`k`, oct or numeric) in their own `Debug` — never Debug-dump `other`
         // itself. Name only the variant KIND; no key bytes ever reach the log.
-        AlgorithmParameters::OctetKey(_) => Err(OidcError::UnsupportedKey(
-            "unsupported key type: oct (symmetric), no key material logged".to_string(),
-        )),
-        AlgorithmParameters::OctetKeyPair(_) => Err(OidcError::UnsupportedKey(
-            "unsupported key type: OKP, no key material logged".to_string(),
-        )),
-        AlgorithmParameters::Other(_) => Err(OidcError::UnsupportedKey(
-            "unsupported key type: unrecognized, no key material logged".to_string(),
-        )),
+        AlgorithmParameters::OctetKey(_) => {
+            Err(OidcError::UnsupportedKey("unsupported key type: oct (symmetric), no key material logged".to_string()))
+        }
+        AlgorithmParameters::OctetKeyPair(_) => {
+            Err(OidcError::UnsupportedKey("unsupported key type: OKP, no key material logged".to_string()))
+        }
+        AlgorithmParameters::Other(_) => {
+            Err(OidcError::UnsupportedKey("unsupported key type: unrecognized, no key material logged".to_string()))
+        }
         // `AlgorithmParameters` is `#[non_exhaustive]` upstream; a future
         // added variant falls here. Same rule: name the kind, never `{:?}`.
-        _ => Err(OidcError::UnsupportedKey(
-            "unsupported key type: unrecognized, no key material logged".to_string(),
-        )),
+        _ => Err(OidcError::UnsupportedKey("unsupported key type: unrecognized, no key material logged".to_string())),
     }
 }
 
 /// Validate `exp`/`nbf`/`iat` against `now`. `exp` is required (enforced by
 /// `required_spec_claims`), so a zero clock always fails closed (SEC-M3).
 fn verify_time(claims: &serde_json::Value, now: u64) -> Result<(), OidcError> {
-    let exp = claims
-        .get("exp")
-        .and_then(|v| v.as_u64())
-        .ok_or_else(|| OidcError::Time("token missing exp".into()))?;
+    let exp = claims.get("exp").and_then(|v| v.as_u64()).ok_or_else(|| OidcError::Time("token missing exp".into()))?;
     if now == 0 {
         return Err(OidcError::Time("clock unavailable; cannot verify token freshness".into()));
     }
@@ -1010,7 +997,11 @@ mod tests {
             let mut c = cfg();
             c.subject_claim = claim.into();
             let v_custom = OidcVerifier::new(&c, Arc::new(StaticJwksProvider::from_jwks_json(JWKS)));
-            assert_eq!(v_custom.verify(RS256_TOKEN, NOW).unwrap().subject.as_deref(), Some(want), "subject_claim={claim}");
+            assert_eq!(
+                v_custom.verify(RS256_TOKEN, NOW).unwrap().subject.as_deref(),
+                Some(want),
+                "subject_claim={claim}"
+            );
         }
     }
 
@@ -1050,7 +1041,8 @@ mod tests {
         assert!(matches!(verifier().verify(&tampered, NOW), Err(OidcError::Verify(_))), "tampered sig, cold key cache");
 
         // Alg-confusion token without kid -> MissingKid.
-        let h = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, r#"{"alg":"HS256","typ":"JWT"}"#);
+        let h =
+            base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, r#"{"alg":"HS256","typ":"JWT"}"#);
         // A token whose header omits kid can't select a JWK → MissingKid (this
         // is also the shape an HS256 service token takes, so it falls through to
         // the HS256 path at the call site).
@@ -1247,7 +1239,8 @@ mod tests {
             std::thread::spawn(move || {
                 let _ = tx.send(q.jwk_for_kid("other", 1_001).map(|k| k.is_some()));
             });
-            let got = rx.recv_timeout(Duration::from_secs(2)).expect("the blocking lookup waited on another caller's fetch");
+            let got =
+                rx.recv_timeout(Duration::from_secs(2)).expect("the blocking lookup waited on another caller's fetch");
             assert!(matches!(got, Ok(false)), "nothing is held, so the answer is a miss");
             drop(claim);
         }
@@ -1339,9 +1332,15 @@ mod tests {
         // The endpoint accepts at the TCP level and never answers, so the fetch holds its one thread.
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/jwks", l.local_addr().unwrap());
-        let provider = Arc::new(HttpJwksProvider::with_fetch_timeout(url, DEFAULT_JWKS_TTL_SECS, Duration::from_secs(1)));
+        let provider =
+            Arc::new(HttpJwksProvider::with_fetch_timeout(url, DEFAULT_JWKS_TTL_SECS, Duration::from_secs(1)));
         let v = OidcVerifier::new(&cfg(), provider);
-        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).max_blocking_threads(1).enable_all().build().unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
         rt.block_on(async { v.refresh_detached(RS256_TOKEN, NOW) });
         assert!(!v.refreshing.load(Ordering::Acquire), "the refresh queued a second task behind the fetch it owns");
         rt.shutdown_background();
@@ -1378,13 +1377,7 @@ mod tests {
                     continue;
                 }
                 let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .split_whitespace()
-                    .nth(1)
-                    .unwrap_or("");
+                let path = req.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("");
                 if path.starts_with("/jwks-redirected") {
                     hit_w.store(true, std::sync::atomic::Ordering::SeqCst);
                     let body = TEST_JWKS;
@@ -1534,7 +1527,10 @@ mod tests {
             v.verify(RS256_TOKEN, NOW).expect("and again, from cache");
             let before = key_builds();
             *provider.0.lock().unwrap() = other;
-            assert!(matches!(v.verify(RS256_TOKEN, NOW), Err(OidcError::Verify(_))), "replaced key must refuse old token");
+            assert!(
+                matches!(v.verify(RS256_TOKEN, NOW), Err(OidcError::Verify(_))),
+                "replaced key must refuse old token"
+            );
             assert_eq!(key_builds() - before, 1, "the replacement JWK is parsed once");
         }
 

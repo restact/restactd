@@ -35,7 +35,7 @@ use crate::private_tempdir;
 
 use std::collections::BTreeSet;
 
-use c8_support::{hex32_runs, is_trace_id, jstr, json_lines, run_worker, seed_js_verb, Tp, WorkerRun};
+use c8_support::{hex32_runs, is_trace_id, json_lines, jstr, run_worker, seed_js_verb, Tp, WorkerRun};
 
 const LOG_JS: &str = r#"function invoke(i){ log("c8wenv-" + i); return "ok"; }"#;
 
@@ -103,12 +103,8 @@ fn c8_pin9b_malformed_or_zero_worker_traceparent_is_ignored() {
     let mut seen_ids = BTreeSet::new();
     for (n, (label, value)) in cases.iter().enumerate() {
         let tag = format!("bad{n}");
-        let run = run_worker(
-            data.path(),
-            &[json, ("TRACEPARENT", value.as_str())],
-            &format!("c8wenv/w{}:log", n + 1),
-            &tag,
-        );
+        let run =
+            run_worker(data.path(), &[json, ("TRACEPARENT", value.as_str())], &format!("c8wenv/w{}:log", n + 1), &tag);
         if !run.status.success() {
             failures.push(format!("[{label}] TRACEPARENT={value:?}: the worker must exit 0; got {:?}", run.status));
         }
@@ -131,9 +127,8 @@ fn c8_pin9b_malformed_or_zero_worker_traceparent_is_ignored() {
             }
         }
         for l in raw_lines(&run.stderr).difference(&base_raw) {
-            failures.push(format!(
-                "[{label}] the worker printed a non-JSON line the well-formed baseline did not: {l}"
-            ));
+            failures
+                .push(format!("[{label}] the worker printed a non-JSON line the well-formed baseline did not: {l}"));
         }
         match marker_tid(&run, &tag) {
             None => failures.push(format!(

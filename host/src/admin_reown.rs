@@ -27,9 +27,9 @@ use serde_json::Value;
 
 use crate::app_state::AppState;
 use crate::executors::{Executor, ReownVerbOutcome};
+use crate::http_util::{json_response, problem, problem_value};
 use crate::reown::{self, Env, MoveVerb, Progress, ReownRequest};
 use crate::wasm_exec::DeployError;
-use crate::http_util::{json_response, problem, problem_value};
 use crate::{authenticate_in_span, deny_anonymous_mutation};
 
 const ROUTE: &str = "/admin/reown";
@@ -129,11 +129,7 @@ fn reown_blocking(state: &AppState, req: &ReownRequest, operator: &str, prog: &m
     reown::run(&env, req, prog, &mut |_| Ok(()))
 }
 
-pub(crate) async fn admin_reown(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
+pub(crate) async fn admin_reown(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
     let Some(policy) = state.reown_policy.clone() else {
         return not_configured();
     };
@@ -231,10 +227,8 @@ pub(crate) async fn admin_reown(
                 }
             }
             let mut resp = json_response(StatusCode::INTERNAL_SERVER_ERROR, body);
-            resp.headers_mut().insert(
-                header::CONTENT_TYPE,
-                header::HeaderValue::from_static("application/problem+json"),
-            );
+            resp.headers_mut()
+                .insert(header::CONTENT_TYPE, header::HeaderValue::from_static("application/problem+json"));
             resp
         }
     }

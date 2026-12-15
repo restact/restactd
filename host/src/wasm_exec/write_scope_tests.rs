@@ -35,7 +35,15 @@ fn note(seen: &Seen, label: &str, ctx: &NativeCtx) {
 
 /// A native action owned by `owner` that notes what it sees and, when `calls` is set, composes that target and notes the
 /// outcome (`code` of a refusal, `ok`) under `<label>-compose`.
-fn register(e: &WasmtimeExecutor, route: &str, label: &'static str, owner: &str, runs_as_owner: bool, calls: Option<&'static str>, seen: &Seen) {
+fn register(
+    e: &WasmtimeExecutor,
+    route: &str,
+    label: &'static str,
+    owner: &str,
+    runs_as_owner: bool,
+    calls: Option<&'static str>,
+    seen: &Seen,
+) {
     let seen = seen.clone();
     let handler: NativeHandler = Arc::new(move |ctx: &mut NativeCtx| {
         note(&seen, label, ctx);
@@ -66,7 +74,12 @@ fn labels(seen: &Seen) -> Vec<String> {
 }
 
 fn outcome(seen: &Seen, label: &str) -> String {
-    seen.lock().unwrap().iter().find(|s| s.0 == label).and_then(|s| s.2.clone()).unwrap_or_else(|| panic!("no frame noted {label}"))
+    seen.lock()
+        .unwrap()
+        .iter()
+        .find(|s| s.0 == label)
+        .and_then(|s| s.2.clone())
+        .unwrap_or_else(|| panic!("no frame noted {label}"))
 }
 
 #[test]
@@ -79,14 +92,18 @@ fn every_frame_of_a_scoped_tree_sees_the_one_scope() {
 
     run(&e, "wr/1:root", &who("alice"), Some(scope("\"a/b\", \"c\""))).expect("the scoped tree runs");
     assert_eq!(labels(&seen), ["root", "leaf", "own", "leaf-compose", "root-compose"]);
-    let frames: Vec<_> = seen.lock().unwrap().iter().filter(|s| s.1.is_some() || !s.0.ends_with("-compose")).cloned().collect();
+    let frames: Vec<_> =
+        seen.lock().unwrap().iter().filter(|s| s.1.is_some() || !s.0.ends_with("-compose")).cloned().collect();
     assert_eq!(frames.len(), 3, "the root, the composed frame and the same-owner runs_as=owner frame");
     for (label, sc, subject) in &frames {
         let (_, echo) = sc.as_ref().unwrap_or_else(|| panic!("frame {label} saw no scope"));
         assert_eq!(echo, "\"a/b\", \"c\"", "frame {label}");
         assert_eq!(subject.as_deref(), Some("alice"), "frame {label} runs as the scoping caller");
     }
-    assert!(frames.iter().all(|f| f.1.as_ref().unwrap().0 == frames[0].1.as_ref().unwrap().0), "one value per tree, not a copy per frame");
+    assert!(
+        frames.iter().all(|f| f.1.as_ref().unwrap().0 == frames[0].1.as_ref().unwrap().0),
+        "one value per tree, not a copy per frame"
+    );
     assert_eq!(outcome(&seen, "root-compose"), "ok");
 }
 
@@ -108,7 +125,17 @@ fn a_tree_with_no_scope_carries_none_and_a_second_tree_does_not_share_the_first(
         .collect();
     let none = |l: &str| (l.to_string(), None);
     let some = |l: &str, e: &str| (l.to_string(), Some(e.to_string()));
-    assert_eq!(got, [none("root"), none("leaf"), some("root", "\"x\""), some("leaf", "\"x\""), some("root", "none"), some("leaf", "none")]);
+    assert_eq!(
+        got,
+        [
+            none("root"),
+            none("leaf"),
+            some("root", "\"x\""),
+            some("leaf", "\"x\""),
+            some("root", "none"),
+            some("leaf", "none")
+        ]
+    );
 }
 
 #[test]
@@ -155,7 +182,10 @@ fn a_hook_fired_inside_a_scoped_tree_sees_no_scope() {
     assert_eq!(labels(&seen), ["writer", "hook"], "the write fired the hook");
     let s = seen.lock().unwrap();
     assert!(s[0].1.is_some(), "the writer's frame is scoped");
-    assert!(s[1].1.is_none(), "the hook runs under its registrant's authority, bound by no request's scope (ADR-0187 D11)");
+    assert!(
+        s[1].1.is_none(),
+        "the hook runs under its registrant's authority, bound by no request's scope (ADR-0187 D11)"
+    );
 }
 
 #[test]
@@ -183,7 +213,9 @@ fn a_function_is_refused_the_switch_too() {
     let mut spec = NativeVerbSpec::new(VerbKind::Function, Policy::default_for("bob"));
     spec.runs_as_owner = true;
     e.register_native_verb("wf/{id}:fn", spec, handler);
-    let call = |sc: Option<Arc<WriteScope>>| with_invoke_write_scope(sc, || e.invoke("wf/1:fn", Some(VerbKind::Function), &who("alice"), Vec::new()));
+    let call = |sc: Option<Arc<WriteScope>>| {
+        with_invoke_write_scope(sc, || e.invoke("wf/1:fn", Some(VerbKind::Function), &who("alice"), Vec::new()))
+    };
     assert!(matches!(call(Some(scope("\"wf/1\""))), Err(InvokeError::Forbidden(m)) if m == SWITCH_REFUSAL));
     assert_eq!(call(None).expect("unscoped"), b"ran");
 }
@@ -203,7 +235,8 @@ fn the_same_owner_switch_is_admitted_and_bound() {
     let e = exec();
     let seen: Seen = Default::default();
     register(&e, "wo/{id}:own", "own", "alice", true, None, &seen);
-    run(&e, "wo/1:own", &who("alice"), Some(scope("\"wo/1\""))).expect("alice's own runs_as=owner verb runs under her scope");
+    run(&e, "wo/1:own", &who("alice"), Some(scope("\"wo/1\"")))
+        .expect("alice's own runs_as=owner verb runs under her scope");
     let s = seen.lock().unwrap();
     assert_eq!(s[0].1.as_ref().map(|x| x.1.as_str()), Some("\"wo/1\""), "and is bound by it");
     assert_eq!(s[0].2.as_deref(), Some("alice"));
@@ -215,7 +248,8 @@ fn a_composed_runs_as_owner_frame_of_another_owner_is_refused() {
     let seen: Seen = Default::default();
     register(&e, "wr/{id}:root", "root", "alice", false, Some("wb/1:act"), &seen);
     register(&e, "wb/{id}:act", "theirs", "bob", true, None, &seen);
-    run(&e, "wr/1:root", &who("alice"), Some(scope("\"wb/1\""))).expect("the root runs; the composed call is what is refused");
+    run(&e, "wr/1:root", &who("alice"), Some(scope("\"wb/1\"")))
+        .expect("the root runs; the composed call is what is refused");
     assert_eq!(labels(&seen), ["root", "root-compose"], "the callee never ran");
     let o = outcome(&seen, "root-compose");
     assert!(o.starts_with("forbidden: ") && o.ends_with(SWITCH_REFUSAL), "the guest sees the existing forbidden: {o}");
@@ -231,6 +265,7 @@ fn the_switch_is_refused_before_the_stamp_is_read() {
     let e = exec();
     // A stamped runs_as=owner verb whose grant is gone: unscoped, the stamp check refuses it `delegation-bound`.
     let dv = DeployedVerb {
+        call_owners: Default::default(),
         declared: Default::default(),
         http: None,
         sha256: "native:ws".into(),
@@ -246,6 +281,7 @@ fn the_switch_is_refused_before_the_stamp_is_read() {
         granted_llm: false,
         source_media_type: "application/x-native".into(),
         owner_authored: false,
+        code_writer: crate::registry::CodeWriter::NotOwner,
         source_sha256: None,
         produces: None,
         description: None,
@@ -254,16 +290,26 @@ fn the_switch_is_refused_before_the_stamp_is_read() {
         data_properties: Vec::new(),
         runs_as_owner: true,
         invoker_grant: false,
-        elevated: Some(crate::store::DelegatedWrite { grant: "no-such-grant".into(), actor: "agent".into(), subject: "bob".into() }),
+        elevated: Some(crate::store::DelegatedWrite {
+            grant: "no-such-grant".into(),
+            actor: "agent".into(),
+            subject: "bob".into(),
+        }),
         paused: false,
         code_fault: None,
         native: Some(Arc::new(|_| Ok(b"ran".to_vec()))),
     };
     e.ctx.registry.insert("ws/{id}", "act", dv);
     let unscoped = run(&e, "ws/1:act", &who("alice"), None);
-    assert!(matches!(&unscoped, Err(InvokeError::Refused { code, .. }) if code == "delegation-bound"), "control: {unscoped:?}");
+    assert!(
+        matches!(&unscoped, Err(InvokeError::Refused { code, .. }) if code == "delegation-bound"),
+        "control: {unscoped:?}"
+    );
     let scoped = run(&e, "ws/1:act", &who("alice"), Some(scope("\"ws/1\"")));
-    assert!(matches!(&scoped, Err(InvokeError::Forbidden(m)) if m == SWITCH_REFUSAL), "decided before the stamp is read: {scoped:?}");
+    assert!(
+        matches!(&scoped, Err(InvokeError::Forbidden(m)) if m == SWITCH_REFUSAL),
+        "decided before the stamp is read: {scoped:?}"
+    );
 }
 
 #[test]
@@ -292,7 +338,9 @@ fn a_delegated_root_is_scoped_as_the_grants_subject() {
     register(&e, "wo/{id}:own", "own", "alice", true, None, &seen);
     register(&e, "wb/{id}:act", "theirs", "bob", true, None, &seen);
     let delegated = |route: &str| {
-        crate::delegation::with_invoke_actor(Some("agent".to_string()), || run(&e, route, &who("alice"), Some(scope("\"x\""))))
+        crate::delegation::with_invoke_actor(Some("agent".to_string()), || {
+            run(&e, route, &who("alice"), Some(scope("\"x\"")))
+        })
     };
     // The delegated principal's subject is the grant's (alice), so alice's own switch is admitted and bound.
     delegated("wo/1:own").expect("the grant's own runs_as=owner verb runs under the scope");

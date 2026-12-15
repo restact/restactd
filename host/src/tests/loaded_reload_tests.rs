@@ -92,7 +92,10 @@ struct Cold {
 fn cold(store: Arc<dyn Store>, cache: Option<CompileCacheConfig>, bound: u64, fuel_cap: Option<u64>) -> Cold {
     let dir = tempfile::tempdir().unwrap();
     let mut exec = WasmtimeExecutor::new_with_loaded_bound(store, cache, bound).expect("executor");
-    let child = ChildConfig::new(stub_exe(dir.path())).memory_mb(128).cpu_seconds(CHILD_CPU_SECONDS).deadline(Duration::from_secs(120));
+    let child = ChildConfig::new(stub_exe(dir.path()))
+        .memory_mb(128)
+        .cpu_seconds(CHILD_CPU_SECONDS)
+        .deadline(Duration::from_secs(120));
     exec.set_compile_mode(CompileMode::Child(child));
     let sched = Scheduler::new(1, CPU_SECONDS);
     exec.set_compile_scheduler(sched.clone());
@@ -136,7 +139,9 @@ impl Cold {
 
     fn start_call(&self, who: &str, r: &str, deadline: Duration) -> tokio::task::JoinHandle<Reply> {
         let (st, who, r) = (self.st.clone(), who.to_string(), r.to_string());
-        tokio::spawn(async move { call(&st, &who, "POST", &format!("/v1/{r}"), "application/octet-stream", Vec::new(), Some(deadline)).await })
+        tokio::spawn(async move {
+            call(&st, &who, "POST", &format!("/v1/{r}"), "application/octet-stream", Vec::new(), Some(deadline)).await
+        })
     }
 
     fn start_deploy(&self, who: &str, r: &str, bytes: Vec<u8>, deadline: Duration) -> tokio::task::JoinHandle<Reply> {
@@ -176,7 +181,12 @@ async fn w3_a_reload_from_disk_compiles_nothing_and_takes_no_slot() {
     let (before, loads_before) = (h.exec.compile_cache_stats(), probe::load_stats(&h.exec));
     let slot = h.sched.acquire("sub:holder", None).await.expect("the one slot");
     let reply = h.call_as("alice", &ra1, Duration::from_secs(5)).await;
-    assert!(ok(&reply), "a reload from disk needs no slot, so a held slot cannot stop it: {} {}", reply.status, reply.text);
+    assert!(
+        ok(&reply),
+        "a reload from disk needs no slot, so a held slot cannot stop it: {} {}",
+        reply.status,
+        reply.text
+    );
     drop(slot);
 
     let (after, loads_after) = (h.exec.compile_cache_stats(), probe::load_stats(&h.exec));
@@ -228,7 +238,8 @@ struct Reload {
 }
 
 async fn reload_fixture(seed_base: usize) -> Reload {
-    let (a1, a2, c, b) = (wat_unique(seed_base), wat_unique(seed_base + 1), wat_unique(seed_base + 2), wat_unique(seed_base + 3));
+    let (a1, a2, c, b) =
+        (wat_unique(seed_base), wat_unique(seed_base + 1), wat_unique(seed_base + 2), wat_unique(seed_base + 3));
     let (ra1, ra2, rc) = (route("a1"), route("a2"), route("c"));
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     seed(&store, None, &[(&ra1, &a1, None), (&ra2, &a2, None), (&rc, &c, None)]);
@@ -261,7 +272,11 @@ async fn w4_a_reload_compile_takes_a_ring_turn_behind_a_queued_deploy_and_a_firs
     assert_eq!(h.spawned(), n0, "nothing compiles while the slot is held");
     drop(slot);
 
-    for (what, r) in [("B's deploy", deploy_b.await.unwrap()), ("A's reload", reload_a.await.unwrap()), ("C's first use", first_use_c.await.unwrap())] {
+    for (what, r) in [
+        ("B's deploy", deploy_b.await.unwrap()),
+        ("A's reload", reload_a.await.unwrap()),
+        ("C's first use", first_use_c.await.unwrap()),
+    ] {
         assert!(r.status.is_success(), "{what}: {} {}", r.status, r.text);
     }
     assert_eq!(h.spawned(), n0 + 3, "three compiles ran after the slot freed");
@@ -330,10 +345,12 @@ struct Storm {
 }
 
 async fn storm(seed_base: usize) -> Storm {
-    let verbs: Vec<(String, Vec<u8>)> = (0..STORM_VERBS).map(|i| (route(&format!("a{i}")), wat_unique(seed_base + i))).collect();
+    let verbs: Vec<(String, Vec<u8>)> =
+        (0..STORM_VERBS).map(|i| (route(&format!("a{i}")), wat_unique(seed_base + i))).collect();
     let (rv, v, b) = (route("v"), wat_unique(seed_base + STORM_VERBS), wat_unique(seed_base + STORM_VERBS + 1));
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
-    let mut all: Vec<(&str, &[u8], Option<&str>)> = verbs.iter().map(|(r, bytes)| (r.as_str(), bytes.as_slice(), None)).collect();
+    let mut all: Vec<(&str, &[u8], Option<&str>)> =
+        verbs.iter().map(|(r, bytes)| (r.as_str(), bytes.as_slice(), None)).collect();
     all.push((&rv, &v, None));
     seed(&store, None, &all);
     let h = cold(store, None, bound_for_one(&verbs[0].1), None);
@@ -342,17 +359,30 @@ async fn storm(seed_base: usize) -> Storm {
         assert!(ok(&reply), "setup: first use of {r}: {} {}", reply.status, reply.text);
     }
     assert_eq!(h.spawned(), STORM_VERBS, "setup: A's first uses compiled");
-    assert!(probe::is_ghost(&h.exec, &sha256_hex(&verbs[0].1)), "setup: the bound keeps one of A's verbs, so the others reload");
+    assert!(
+        probe::is_ghost(&h.exec, &sha256_hex(&verbs[0].1)),
+        "setup: the bound keeps one of A's verbs, so the others reload"
+    );
     let stop = Arc::new(AtomicBool::new(false));
     // Each task starts at its own verb, so the reloads in flight are of distinct shas (one flight per sha).
     let loops = (0..STORM_VERBS)
         .map(|i| {
-            let (st, stop, mut routes) = (h.st.clone(), stop.clone(), verbs.iter().map(|(r, _)| r.clone()).collect::<Vec<_>>());
+            let (st, stop, mut routes) =
+                (h.st.clone(), stop.clone(), verbs.iter().map(|(r, _)| r.clone()).collect::<Vec<_>>());
             routes.rotate_left(i);
             tokio::spawn(async move {
                 while !stop.load(Ordering::Relaxed) {
                     for r in &routes {
-                        call(&st, "alice", "POST", &format!("/v1/{r}"), "application/octet-stream", Vec::new(), Some(Duration::from_secs(60))).await;
+                        call(
+                            &st,
+                            "alice",
+                            "POST",
+                            &format!("/v1/{r}"),
+                            "application/octet-stream",
+                            Vec::new(),
+                            Some(Duration::from_secs(60)),
+                        )
+                        .await;
                     }
                 }
             })
@@ -402,7 +432,11 @@ async fn w5_a_first_call_of_its_own_verb_is_served_ahead_of_another_keys_reloads
     let h = s.end().await;
     assert!(ok(&first), "{} {}", first.status, first.text);
     let j = h.child_with(&v, n + 1, h.spawned()).expect("V's first use compiled in a child");
-    assert!(j <= n + 2, "V's first use went ahead of A's queued reloads: {} compiles of A's ran ahead of it", j - n - 1);
+    assert!(
+        j <= n + 2,
+        "V's first use went ahead of A's queued reloads: {} compiles of A's ran ahead of it",
+        j - n - 1
+    );
     assert_eq!(after.first_loads, loads.first_loads + 1, "V's load is one first load");
     assert_eq!(after.priority_compiles, loads.priority_compiles + 1, "compiled in the priority class");
 }
@@ -419,15 +453,30 @@ fn world(store: Arc<dyn Store>, auth: bool) -> (Arc<AppState>, Arc<WasmtimeExecu
 }
 
 fn principal(sub: &str) -> Principal {
-    Principal { subject: Some(sub.to_string()), scopes: vec![], roles: vec![], groups: vec![], claims: Default::default(), sub_scope: None }
+    Principal {
+        subject: Some(sub.to_string()),
+        scopes: vec![],
+        roles: vec![],
+        groups: vec![],
+        claims: Default::default(),
+        sub_scope: None,
+    }
 }
 
-async fn req(st: &Arc<AppState>, method: &str, uri: &str, who: Option<&str>, ct: &str, body: Vec<u8>) -> (StatusCode, String) {
+async fn req(
+    st: &Arc<AppState>,
+    method: &str,
+    uri: &str,
+    who: Option<&str>,
+    ct: &str,
+    body: Vec<u8>,
+) -> (StatusCode, String) {
     let mut b = Request::builder().method(method).uri(uri).header(header::CONTENT_TYPE, ct);
     if let Some(w) = who {
         b = b.header(header::AUTHORIZATION, format!("Bearer {}", token(w)));
     }
-    let resp = crate::build_router(st.clone(), Vec::new()).oneshot(b.body(Body::from(body)).unwrap()).await.expect("response");
+    let resp =
+        crate::build_router(st.clone(), Vec::new()).oneshot(b.body(Body::from(body)).unwrap()).await.expect("response");
     let status = resp.status();
     let text = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     (status, String::from_utf8_lossy(&text).into_owned())
@@ -435,7 +484,10 @@ async fn req(st: &Arc<AppState>, method: &str, uri: &str, who: Option<&str>, ct:
 
 /// `sha`'s entry is charged to `want`.
 fn charged_to(e: &WasmtimeExecutor, sha: &str, want: &str, what: &str) {
-    assert!(probe::contains(e, sha), "{what}: the sha was never loaded, so the setup did not reach the load under test");
+    assert!(
+        probe::contains(e, sha),
+        "{what}: the sha was never loaded, so the setup did not reach the load under test"
+    );
     assert_eq!(probe::key_of(e, sha).as_deref(), Some(want), "{what}");
 }
 
@@ -451,7 +503,15 @@ fn w8_a_deploy_charges_the_deployers_key() {
 async fn w8_an_anonymous_deploy_on_an_open_host_charges_the_anonymous_key() {
     let (st, exec) = world(Arc::new(MemStore::new()), false);
     let bytes = wat_unique(802);
-    let (status, text) = req(&st, "POST", &format!("/v1/modules?verb={}&wall_ms=30000", route("anon")), None, "application/wasm", bytes.clone()).await;
+    let (status, text) = req(
+        &st,
+        "POST",
+        &format!("/v1/modules?verb={}&wall_ms=30000", route("anon")),
+        None,
+        "application/wasm",
+        bytes.clone(),
+    )
+    .await;
     assert_eq!(status, StatusCode::CREATED, "{text}");
     charged_to(&exec, &sha256_hex(&bytes), "anonymous", "an anonymous deploy on an open host");
 }
@@ -470,7 +530,9 @@ async fn w8_an_anonymous_rollback_and_policy_write_charge_the_anonymous_key() {
     let (status, text) = req(&st, "POST", &format!("/v1/{rb}/rollback"), None, "application/json", body).await;
     assert!(status.is_success(), "{status} {text}");
     charged_to(&exec, &sha256_hex(&old), "anonymous", "an anonymous rollback on an open host");
-    let (status, text) = req(&st, "PUT", &format!("/v1/{pr}/policy"), None, "application/json", br#"{"execute":["public"]}"#.to_vec()).await;
+    let (status, text) =
+        req(&st, "PUT", &format!("/v1/{pr}/policy"), None, "application/json", br#"{"execute":["public"]}"#.to_vec())
+            .await;
     assert!(status.is_success(), "{status} {text}");
     charged_to(&exec, &sha256_hex(&pol), "anonymous", "an anonymous policy write on an open host");
 }
@@ -479,7 +541,15 @@ async fn w8_an_anonymous_rollback_and_policy_write_charge_the_anonymous_key() {
 async fn w8_a_deploy_by_a_named_caller_over_http_charges_that_caller() {
     let (st, exec) = world(Arc::new(MemStore::new()), true);
     let bytes = wat_unique(803);
-    let (status, text) = req(&st, "POST", &format!("/v1/modules?verb={}&wall_ms=30000", route("named")), Some("alice"), "application/wasm", bytes.clone()).await;
+    let (status, text) = req(
+        &st,
+        "POST",
+        &format!("/v1/modules?verb={}&wall_ms=30000", route("named")),
+        Some("alice"),
+        "application/wasm",
+        bytes.clone(),
+    )
+    .await;
     assert_eq!(status, StatusCode::CREATED, "{text}");
     charged_to(&exec, &sha256_hex(&bytes), "principal:alice", "a deploy by alice over HTTP");
 }
@@ -500,10 +570,19 @@ fn w8_a_first_call_charges_the_root_caller_also_for_a_composed_callee() {
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     let seeder = WasmtimeExecutor::new_with_compile_cache(store.clone(), None).unwrap();
     seeder.deploy(&callee_route, &callee, opts(Some("bob"))).expect("deploy callee");
-    seeder.deploy(&root_route, &root, DeployOptions { grant_compose: true, allowed_calls: [callee_route.clone()].into(), ..opts(Some("alice")) }).expect("deploy root");
+    seeder
+        .deploy(
+            &root_route,
+            &root,
+            DeployOptions { grant_compose: true, allowed_calls: [callee_route.clone()].into(), ..opts(Some("alice")) },
+        )
+        .expect("deploy root");
 
     let e = WasmtimeExecutor::new_with_compile_cache(store, None).unwrap();
-    assert!(!probe::contains(&e, &sha256_hex(&root)) && !probe::contains(&e, &sha256_hex(&callee)), "setup: both shas are cold here");
+    assert!(
+        !probe::contains(&e, &sha256_hex(&root)) && !probe::contains(&e, &sha256_hex(&callee)),
+        "setup: both shas are cold here"
+    );
     e.invoke(&root_route, None, &principal("carol"), Vec::new()).expect("carol calls the root");
     charged_to(&e, &sha256_hex(&root), "principal:carol", "the root verb");
     charged_to(&e, &sha256_hex(&callee), "principal:carol", "the callee bob deployed");
@@ -562,7 +641,15 @@ async fn w8_a_put_firing_a_hook_registered_by_someone_else_charges_the_writer() 
     let shas = hook_shas(&seeder, &root, &["onCreate", "onChange"], 810);
     let (st, exec) = world(store, true);
     for n in 0..2 {
-        let (status, text) = req(&st, "PUT", &format!("/v1/{root}/o1"), Some("carol"), "application/json", format!(r#"{{"n":{n}}}"#).into_bytes()).await;
+        let (status, text) = req(
+            &st,
+            "PUT",
+            &format!("/v1/{root}/o1"),
+            Some("carol"),
+            "application/json",
+            format!(r#"{{"n":{n}}}"#).into_bytes(),
+        )
+        .await;
         assert!(status.is_success(), "carol's PUT {n}: {status} {text}");
     }
     hooks_charged_to(&exec, &shas, "principal:carol", "the hook bob registered, fired by carol's PUT");
@@ -575,10 +662,12 @@ async fn w8_a_delete_firing_a_hook_registered_by_someone_else_charges_the_delete
     let seeder = WasmtimeExecutor::new_with_compile_cache(store.clone(), None).unwrap();
     let shas = hook_shas(&seeder, &root, &["onDelete"], 820);
     let (st, exec) = world(store, true);
-    let (status, text) = req(&st, "PUT", &format!("/v1/{root}/o1"), Some("carol"), "application/json", br#"{"n":1}"#.to_vec()).await;
+    let (status, text) =
+        req(&st, "PUT", &format!("/v1/{root}/o1"), Some("carol"), "application/json", br#"{"n":1}"#.to_vec()).await;
     assert!(status.is_success(), "carol's PUT: {status} {text}");
     assert!(!probe::contains(&exec, &shas[0]), "setup: the onDelete hook has not run before the DELETE");
-    let (status, text) = req(&st, "DELETE", &format!("/v1/{root}/o1"), Some("carol"), "application/json", Vec::new()).await;
+    let (status, text) =
+        req(&st, "DELETE", &format!("/v1/{root}/o1"), Some("carol"), "application/json", Vec::new()).await;
     assert!(status.is_success(), "carol's DELETE: {status} {text}");
     hooks_charged_to(&exec, &shas, "principal:carol", "the onDelete hook bob registered, fired by carol's DELETE");
 }
@@ -601,7 +690,8 @@ async fn w8_a_capability_write_firing_a_hook_charges_the_root_caller() {
     seeder.deploy(&format!("{root}:run"), &verb, opts(Some("alice"))).expect("deploy the writing verb as alice");
     let shas = hook_shas(&seeder, &root, &["onCreate", "onChange"], 830);
     let (st, exec) = world(store, true);
-    let (status, text) = req(&st, "POST", &format!("/v1/{root}:run"), Some("carol"), "application/octet-stream", Vec::new()).await;
+    let (status, text) =
+        req(&st, "POST", &format!("/v1/{root}:run"), Some("carol"), "application/octet-stream", Vec::new()).await;
     assert!(status.is_success(), "carol's call: {status} {text}");
     charged_to(&exec, &sha256_hex(&verb), "principal:carol", "the writing verb");
     hooks_charged_to(&exec, &shas, "principal:carol", "the hook bob registered, fired by the verb's write under carol");
@@ -613,7 +703,10 @@ async fn w8_a_schedules_call_charges_its_registrant() {
     let bytes = wat_unique(840);
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     let seeder = WasmtimeExecutor::new_with_compile_cache(store.clone(), None).unwrap();
-    seeder.deploy(&target, &bytes, opts(Some("alice"))).expect("deploy the target as alice");
+    // Owned and written by alice: a firing runs only code its owner wrote (ADR-0196).
+    let mut owned = opts(Some("alice"));
+    owned.policy = crate::policy::Policy::default_for("alice");
+    seeder.deploy(&target, &bytes, owned).expect("deploy the target as alice");
     let (st, exec) = world(store, true);
     let body = format!(r#"{{"target":"{target}","intervalSeconds":10}}"#).into_bytes();
     let (status, text) = req(&st, "POST", "/v1/schedules", Some("carol"), "application/json", body).await;
@@ -636,7 +729,10 @@ async fn w8_a_capability_schedules_cases() {
 
 /// Seeded content is host-initiated work: the host key, which is not a subject.
 fn w8_seeded_examples_charge_the_host_key() {
-    let demo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("examples/demo/target/wasm32-wasip1/release/demo.wasm");
+    let demo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("examples/demo/target/wasm32-wasip1/release/demo.wasm");
     let Ok(bytes) = std::fs::read(&demo) else {
         crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, "demo.wasm");
         return;
@@ -661,7 +757,8 @@ async fn shared_fixture(seed_base: usize, count: usize) -> Shared {
     let b: Vec<Vec<u8>> = (0..=count).map(|i| wat_unique(seed_base + i)).collect();
     let r: Vec<String> = (0..=count).map(|i| route(&format!("w{i}"))).collect();
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
-    let all: Vec<(&str, &[u8], Option<&str>)> = r.iter().zip(&b).map(|(r, b)| (r.as_str(), b.as_slice(), None)).collect();
+    let all: Vec<(&str, &[u8], Option<&str>)> =
+        r.iter().zip(&b).map(|(r, b)| (r.as_str(), b.as_slice(), None)).collect();
     seed(&store, None, &all);
     let h = cold(store, None, bound_for_one(&b[0]), None);
     for route in &r {
@@ -669,7 +766,10 @@ async fn shared_fixture(seed_base: usize, count: usize) -> Shared {
         assert!(ok(&reply), "setup: first use of {route}: {} {}", reply.status, reply.text);
     }
     for (i, bytes) in b.iter().enumerate().take(count) {
-        assert!(probe::is_ghost(&h.exec, &sha256_hex(bytes)), "setup: verb {i} was evicted, so its next load is a reload");
+        assert!(
+            probe::is_ghost(&h.exec, &sha256_hex(bytes)),
+            "setup: verb {i} was evicted, so its next load is a reload"
+        );
     }
     let n0 = h.spawned();
     assert_eq!(n0, count + 1, "setup: every first use compiled in the child");
@@ -706,7 +806,11 @@ async fn w9_two_keys_missing_the_same_evicted_sha_share_one_compile() {
     assert!(ok(&a) && ok(&v), "{} {} / {} {}", a.status, a.text, v.status, v.text);
     assert_eq!(h.spawned(), n0 + 1, "one compile for the two waiters");
     assert!(has(&h.request(n0 + 1), &b[0]));
-    assert_eq!(probe::load_stats(&h.exec).reload_compiles, loads.reload_compiles + 1, "the stats count one reload compile");
+    assert_eq!(
+        probe::load_stats(&h.exec).reload_compiles,
+        loads.reload_compiles + 1,
+        "the stats count one reload compile"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -816,7 +920,13 @@ async fn w9_a_key_whose_every_waiter_gave_up_no_longer_queues_the_item() {
     nap(200).await;
     let v_s = h.start_call("vera", &r[s], LONG);
     let a_s = reply_of(a_s, "alice's call of S").await;
-    assert_eq!(a_s.status, StatusCode::SERVICE_UNAVAILABLE, "alice's only waiter on S ran out of wait: {} {}", a_s.status, a_s.text);
+    assert_eq!(
+        a_s.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "alice's only waiter on S ran out of wait: {} {}",
+        a_s.status,
+        a_s.text
+    );
     drop(slot);
     let (a_y, v_s) = (reply_of(a_y, "alice's Y").await, reply_of(v_s, "vera's S").await);
     assert!(ok(&a_y) && ok(&v_s), "{} {} / {} {}", a_y.status, a_y.text, v_s.status, v_s.text);
@@ -844,7 +954,11 @@ async fn w9_a_picked_waiter_outlives_its_wait_time_and_the_others_get_the_outcom
     assert!(ok(&v), "the other waiter got the outcome: {} {}", v.status, v.text);
     assert_eq!(h.spawned(), n0 + 1);
     assert!(has(&h.request(n0 + 1), &b[0]));
-    assert_eq!(probe::key_of(&h.exec, &sha256_hex(&b[0])).as_deref(), Some("principal:alice"), "charged to the turn's key");
+    assert_eq!(
+        probe::key_of(&h.exec, &sha256_hex(&b[0])).as_deref(),
+        Some("principal:alice"),
+        "charged to the turn's key"
+    );
 }
 
 /// Rule 1 at the race: a hook holds the pick while the waiter's wait time passes. Exactly one wins, and nothing
@@ -867,7 +981,13 @@ async fn w9_a_pick_and_a_leave_at_the_same_moment_have_exactly_one_winner() {
     let spawned = h.spawned();
     let won_by_pick = a.status.is_success() && spawned == n0 + 1;
     let won_by_leave = a.status == StatusCode::SERVICE_UNAVAILABLE && spawned == n0;
-    assert!(won_by_pick || won_by_leave, "exactly one wins: {} {} with {} compiles after {n0}", a.status, a.text, spawned - n0);
+    assert!(
+        won_by_pick || won_by_leave,
+        "exactly one wins: {} {} with {} compiles after {n0}",
+        a.status,
+        a.text,
+        spawned - n0
+    );
     until("the scheduler is idle", Duration::from_secs(10), || h.sched.running() == 0 && h.sched.waiting() == 0).await;
 }
 
@@ -913,7 +1033,11 @@ async fn failed_turn(seed_base: usize, mode: &str) {
     }
     let slot = h.sched.acquire("sub:holder", None).await.expect("the one slot");
     // Two waiters of A on S (the runner is the one with more time left), then A's own A2.
-    let (d1, d2) = if gate { (Duration::from_secs(CPU_SECONDS as u64 + 2), Duration::from_secs(CPU_SECONDS as u64 + 3)) } else { (Duration::from_secs(30), LONG) };
+    let (d1, d2) = if gate {
+        (Duration::from_secs(CPU_SECONDS as u64 + 2), Duration::from_secs(CPU_SECONDS as u64 + 3))
+    } else {
+        (Duration::from_secs(30), LONG)
+    };
     let a1 = h.start_call("alice", &r[s], d1);
     nap(150).await;
     let a2w = h.start_call("alice", &r[s], d2);
@@ -930,9 +1054,17 @@ async fn failed_turn(seed_base: usize, mode: &str) {
     let (a1, a2w) = (reply_of(a1, "A's first waiter").await, reply_of(a2w, "A's second waiter").await);
     assert!(ok(&v_s), "V's call completes: {} {}", v_s.status, v_s.text);
     let both = (has(&h.request(n0 + 1), &b[s]), has(&h.request(n0 + 2), &b[s]));
-    assert_eq!(both, (true, true), "S compiled in A's turn, which failed, then again in the very next turn, which is V's");
+    assert_eq!(
+        both,
+        (true, true),
+        "S compiled in A's turn, which failed, then again in the very next turn, which is V's"
+    );
     if probe::contains(&h.exec, &sha256_hex(&b[s])) {
-        assert_eq!(probe::key_of(&h.exec, &sha256_hex(&b[s])).as_deref(), Some("principal:vera"), "S is charged to V, not to A whose turn failed");
+        assert_eq!(
+            probe::key_of(&h.exec, &sha256_hex(&b[s])).as_deref(),
+            Some("principal:vera"),
+            "S is charged to V, not to A whose turn failed"
+        );
     }
     if !gate {
         // The runner answers its own failure; the other waiter keeps waiting and gets V's compile.
@@ -974,12 +1106,23 @@ fn x3_a_worker_bound_below_the_floor_evicts_and_reopens_but_answers_right() {
     let cfg = cache_cfg(tmp.path());
     let deploy_all = |e: &WasmtimeExecutor| {
         e.deploy(&leaf_r, &leaf, opts(None)).expect("deploy leaf");
-        e.deploy(&mid_r, &mid, DeployOptions { grant_compose: true, allowed_calls: [leaf_r.clone()].into(), ..opts(None) }).expect("deploy mid");
-        e.deploy(&root_r, &root, DeployOptions { grant_compose: true, allowed_calls: [mid_r.clone()].into(), ..opts(None) }).expect("deploy root");
+        e.deploy(
+            &mid_r,
+            &mid,
+            DeployOptions { grant_compose: true, allowed_calls: [leaf_r.clone()].into(), ..opts(None) },
+        )
+        .expect("deploy mid");
+        e.deploy(
+            &root_r,
+            &root,
+            DeployOptions { grant_compose: true, allowed_calls: [mid_r.clone()].into(), ..opts(None) },
+        )
+        .expect("deploy root");
     };
 
     // The answer the same tree gives with room for all three.
-    let roomy = WasmtimeExecutor::new_with_compile_cache(Arc::new(MemStore::new()), Some(cfg.clone())).expect("roomy executor");
+    let roomy =
+        WasmtimeExecutor::new_with_compile_cache(Arc::new(MemStore::new()), Some(cfg.clone())).expect("roomy executor");
     deploy_all(&roomy);
     let want = roomy.invoke(&root_r, None, &Principal::anonymous(), Vec::new()).expect("the tree runs unbounded");
 
@@ -988,14 +1131,21 @@ fn x3_a_worker_bound_below_the_floor_evicts_and_reopens_but_answers_right() {
     let wire = format!(
         r#"{{"root":"o:v","input_b64":"","principal":null,"required":null,"scopes":[],"roles":[],"claims":{{}},"loaded_components_max_bytes":{one}}}"#
     );
-    let decoded = serde_json::to_value(serde_json::from_str::<crate::process_exec::WireRequest>(&wire).expect("decodes")).unwrap();
-    let bound = decoded["loaded_components_max_bytes"].as_u64().unwrap_or_else(|| panic!("the wire request has no loaded-component bound: {decoded}"));
+    let decoded =
+        serde_json::to_value(serde_json::from_str::<crate::process_exec::WireRequest>(&wire).expect("decodes"))
+            .unwrap();
+    let bound = decoded["loaded_components_max_bytes"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("the wire request has no loaded-component bound: {decoded}"));
     assert_eq!(bound, one, "the worker's bound is the wired one");
 
-    let worker = WasmtimeExecutor::new_with_loaded_bound(Arc::new(MemStore::new()), Some(cfg), bound).expect("worker-role executor");
+    let worker = WasmtimeExecutor::new_with_loaded_bound(Arc::new(MemStore::new()), Some(cfg), bound)
+        .expect("worker-role executor");
     deploy_all(&worker);
     for round in 0..2 {
-        let got = worker.invoke(&root_r, None, &Principal::anonymous(), Vec::new()).unwrap_or_else(|e| panic!("round {round}: {e:?}"));
+        let got = worker
+            .invoke(&root_r, None, &Principal::anonymous(), Vec::new())
+            .unwrap_or_else(|e| panic!("round {round}: {e:?}"));
         assert_eq!(got, want, "round {round}: the bounded tree answers as the unbounded one");
     }
     let s = probe::load_stats(&worker);

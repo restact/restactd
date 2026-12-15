@@ -34,9 +34,11 @@ fn switch_only() -> HttpVerbsConfig {
 
 fn fix_with(store: Arc<dyn crate::store::Store>, cfg: HttpVerbsConfig) -> Fix {
     let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
-    let (component, _census) = crate::compile_cache::load_component(None, &exec.ctx.engine, &probe_bytes()).expect("the probe is a component");
+    let (component, _census) =
+        crate::compile_cache::load_component(None, &exec.ctx.engine, &probe_bytes()).expect("the probe is a component");
     let ip = exec.ctx.linker.instantiate_pre(&component).expect("the host defines every import the probe uses");
-    let pre: VerbPre = Arc::new(PluginObjectComposeEventLlmHttpHandlerPre::new(ip).expect("the probe implements the verb world"));
+    let pre: VerbPre =
+        Arc::new(PluginObjectComposeEventLlmHttpHandlerPre::new(ip).expect("the probe implements the verb world"));
     exec.ctx.pre_cache.lock_safe().insert(SHA, pre, 0, &super::pre_cache::Key::Host);
     let exec = Arc::new(exec);
     let st = crate::tests::http_tests::mk_state(exec.clone(), Some(SECRET.to_vec()), Default::default());
@@ -57,8 +59,10 @@ impl Fix {
             object,
             verb,
             DeployedVerb {
+                call_owners: Default::default(),
                 declared: Default::default(),
                 owner_authored: false,
+                code_writer: crate::registry::CodeWriter::NotOwner,
                 sha256: SHA.to_string(),
                 kind: if kind == "action" { VerbKind::Action } else { VerbKind::Function },
                 limits: Limits::default(),
@@ -130,9 +134,17 @@ async fn call(f: &Fix, route: &str, method: &str, headers: &[(&str, &[u8])], ops
     for (k, v) in headers {
         b = b.header(*k, HeaderValue::from_bytes(v).expect("a header value the http crate carries"));
     }
-    let resp = crate::build_router(f.st.clone(), Vec::new()).oneshot(b.body(body).expect("request")).await.expect("response");
+    let resp =
+        crate::build_router(f.st.clone(), Vec::new()).oneshot(b.body(body).expect("request")).await.expect("response");
     let status = resp.status();
-    let vary = resp.headers().get_all(header::VARY).iter().filter_map(|v| v.to_str().ok()).collect::<Vec<_>>().join(", ").to_ascii_lowercase();
+    let vary = resp
+        .headers()
+        .get_all(header::VARY)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect::<Vec<_>>()
+        .join(", ")
+        .to_ascii_lowercase();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
     R { status, vary, text: String::from_utf8_lossy(&bytes).into_owned() }
 }
@@ -165,7 +177,13 @@ async fn a_declared_header_is_read_trimmed_and_an_absent_one_is_none() {
         assert_eq!(r.status, StatusCode::OK, "[{}] {}", be.name, r.text);
         assert_eq!(r.text, "x-github-event=[push]", "[{}] the value is trimmed", be.name);
         let r = call(&f, &route, "POST", &[], &peek("x-github-delivery")).await;
-        assert_eq!(r.status, StatusCode::OK, "[{}] a declared name the request lacks is not an error: {}", be.name, r.text);
+        assert_eq!(
+            r.status,
+            StatusCode::OK,
+            "[{}] a declared name the request lacks is not an error: {}",
+            be.name,
+            r.text
+        );
         assert_eq!(r.text, "x-github-delivery=[]", "[{}] absent reads none", be.name);
     }
 }
@@ -191,8 +209,18 @@ async fn an_undeclared_name_is_invalid_input_naming_request_headers_and_never_it
         f.plant(&route, "action", &["x-github-event"], &[]);
         let r = call(&f, &route, "POST", &[("accept", b"text/x-secret-accept")], &peek("accept")).await;
         assert_eq!(r.status, StatusCode::OK, "[{}] the probe reports the refusal in its body: {}", be.name, r.text);
-        assert!(r.text.contains("ERR:invalid-input:") && r.text.contains("request_headers"), "[{}] {}", be.name, r.text);
-        assert!(!r.text.contains("x-secret-accept"), "[{}] the request's value for an undeclared name never appears: {}", be.name, r.text);
+        assert!(
+            r.text.contains("ERR:invalid-input:") && r.text.contains("request_headers"),
+            "[{}] {}",
+            be.name,
+            r.text
+        );
+        assert!(
+            !r.text.contains("x-secret-accept"),
+            "[{}] the request's value for an undeclared name never appears: {}",
+            be.name,
+            r.text
+        );
     }
 }
 
@@ -202,13 +230,38 @@ async fn accept_and_accept_language_combine_across_lines_and_any_other_repeat_is
         let f = fix_with(be.store.clone(), cfg_default());
         let route = format!("{}/m:combine", uniq("t15"));
         f.plant(&route, "action", &["accept", "accept-language", "x-github-event"], &[]);
-        let r = call(&f, &route, "POST", &[("accept", b"text/plain"), ("accept", b" text/x-t15 ")], &peek("accept")).await;
+        let r =
+            call(&f, &route, "POST", &[("accept", b"text/plain"), ("accept", b" text/x-t15 ")], &peek("accept")).await;
         assert_eq!(r.status, StatusCode::OK, "[{}] {}", be.name, r.text);
-        assert_eq!(r.text, "accept=[text/plain, text/x-t15]", "[{}] the lines join with a comma and a space, each trimmed", be.name);
-        let r = call(&f, &route, "POST", &[("accept-language", b"en"), ("accept-language", b"fr;q=0.5")], &peek("accept-language")).await;
+        assert_eq!(
+            r.text, "accept=[text/plain, text/x-t15]",
+            "[{}] the lines join with a comma and a space, each trimmed",
+            be.name
+        );
+        let r = call(
+            &f,
+            &route,
+            "POST",
+            &[("accept-language", b"en"), ("accept-language", b"fr;q=0.5")],
+            &peek("accept-language"),
+        )
+        .await;
         assert_eq!(r.text, "accept-language=[en, fr;q=0.5]", "[{}]", be.name);
-        let r = call(&f, &route, "POST", &[("x-github-event", b"push"), ("x-github-event", b"ping")], &peek("x-github-event")).await;
-        assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{}] a field on two lines is refused before the verb runs: {}", be.name, r.text);
+        let r = call(
+            &f,
+            &route,
+            "POST",
+            &[("x-github-event", b"push"), ("x-github-event", b"ping")],
+            &peek("x-github-event"),
+        )
+        .await;
+        assert_eq!(
+            r.status,
+            StatusCode::BAD_REQUEST,
+            "[{}] a field on two lines is refused before the verb runs: {}",
+            be.name,
+            r.text
+        );
         assert!(!r.text.contains("x-github-event=["), "[{}] the verb did not run: {}", be.name, r.text);
     }
 }
@@ -223,7 +276,9 @@ async fn a_byte_outside_visible_ascii_in_a_declared_field_is_400_and_in_an_undec
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{}] byte 0x80 in a declared field: {}", be.name, r.text);
         assert!(!r.text.contains("x-github-event=["), "[{}] the verb did not run: {}", be.name, r.text);
         // Control: the same byte in a field nobody declared is not read, so the request is served.
-        let r = call(&f, &route, "POST", &[("x-other", b"a\x80b"), ("x-github-event", b"push")], &peek("x-github-event")).await;
+        let r =
+            call(&f, &route, "POST", &[("x-other", b"a\x80b"), ("x-github-event", b"push")], &peek("x-github-event"))
+                .await;
         assert_eq!(r.status, StatusCode::OK, "[{}] an undeclared field's bytes are ignored: {}", be.name, r.text);
         assert_eq!(r.text, "x-github-event=[push]", "[{}]", be.name);
     }
@@ -238,8 +293,18 @@ async fn a_stored_name_outside_the_ceiling_is_501_naming_the_field_and_the_varia
         f.plant(&route, "action", &["x-custom"], &[]);
         let r = call(&f, &route, "POST", &[("x-custom", b"v-secret")], &peek("x-custom")).await;
         assert_eq!(r.status, StatusCode::NOT_IMPLEMENTED, "[{}] {}", be.name, r.text);
-        assert!(r.text.contains("x-custom") && r.text.contains("RESTACT_VERB_HTTP_REQUEST_HEADERS"), "[{}] {}", be.name, r.text);
-        assert!(!r.text.contains("v-secret") && !r.text.contains("x-custom=["), "[{}] the verb did not run: {}", be.name, r.text);
+        assert!(
+            r.text.contains("x-custom") && r.text.contains("RESTACT_VERB_HTTP_REQUEST_HEADERS"),
+            "[{}] {}",
+            be.name,
+            r.text
+        );
+        assert!(
+            !r.text.contains("v-secret") && !r.text.contains("x-custom=["),
+            "[{}] the verb did not run: {}",
+            be.name,
+            r.text
+        );
         // Control: the same name on the ceiling is read.
         let mut cfg = switch_only();
         std::sync::Arc::make_mut(&mut cfg.ceiling).push("x-custom".to_string());
@@ -260,8 +325,18 @@ async fn a_stored_cookie_is_501_and_the_detail_does_not_say_cookie() {
         f.plant(&route, "action", &["cookie"], &[]);
         let r = call(&f, &route, "POST", &[("cookie", b"session=s3cr3t")], &peek("cookie")).await;
         assert_eq!(r.status, StatusCode::NOT_IMPLEMENTED, "[{}] {}", be.name, r.text);
-        assert!(!plain(&r.text).contains("cookie"), "[{}] the detail does not name the denied field: {}", be.name, r.text);
-        assert!(!r.text.contains("s3cr3t") && !r.text.contains("cookie=["), "[{}] the verb did not run: {}", be.name, r.text);
+        assert!(
+            !plain(&r.text).contains("cookie"),
+            "[{}] the detail does not name the denied field: {}",
+            be.name,
+            r.text
+        );
+        assert!(
+            !r.text.contains("s3cr3t") && !r.text.contains("cookie=["),
+            "[{}] the verb did not run: {}",
+            be.name,
+            r.text
+        );
     }
 }
 
@@ -271,7 +346,10 @@ async fn a_stored_cookie_is_501_and_the_detail_does_not_say_cookie() {
 async fn a_stored_oidc_token_header_is_501_and_the_verb_never_sees_the_token() {
     for be in backends() {
         let mut cfg = switch_only();
-        cfg.deny = std::sync::Arc::new(crate::http_verb::fixed_deny(&[IdentityHeader { name: "X-Id-Token".into(), source: "RESTACT_OIDC_JWT_HEADER" }]));
+        cfg.deny = std::sync::Arc::new(crate::http_verb::fixed_deny(&[IdentityHeader {
+            name: "X-Id-Token".into(),
+            source: "RESTACT_OIDC_JWT_HEADER",
+        }]));
         std::sync::Arc::make_mut(&mut cfg.ceiling).push("x-id-token".to_string());
         let f = fix_with(be.store.clone(), cfg);
         let route = format!("{}/m:idtoken", uniq("t15"));
@@ -292,7 +370,12 @@ async fn a_composed_child_declaring_the_same_name_reads_none() {
         let (parent, child) = (format!("{u}/m:parent"), format!("{u}-c/m:child"));
         f.plant(&child, "function", &["x-github-event"], &[]);
         f.plant(&parent, "action", &["x-github-event"], &[&child]);
-        let child_ops = serde_json::to_string(&[json!({"op": "body", "value": "child=["}), json!({"op": "header", "name": "x-github-event"}), json!({"op": "body", "value": "]"})]).unwrap();
+        let child_ops = serde_json::to_string(&[
+            json!({"op": "body", "value": "child=["}),
+            json!({"op": "header", "name": "x-github-event"}),
+            json!({"op": "body", "value": "]"}),
+        ])
+        .unwrap();
         let ops = vec![
             json!({"op": "set-content-type", "value": "text/plain"}),
             json!({"op": "body", "value": "parent=["}),
@@ -317,7 +400,12 @@ async fn a_functions_response_varies_on_its_declared_names() {
         f.plant(&route, "function", &["x-github-event", "accept"], &[]);
         let r = call(&f, &route, "GET", &[("x-github-event", b"push")], &peek("x-github-event")).await;
         assert_eq!(r.status, StatusCode::OK, "[{}] {}", be.name, r.text);
-        assert!(r.vary.contains("x-github-event") && r.vary.contains("accept"), "[{}] Vary names the declared fields: {:?}", be.name, r.vary);
+        assert!(
+            r.vary.contains("x-github-event") && r.vary.contains("accept"),
+            "[{}] Vary names the declared fields: {:?}",
+            be.name,
+            r.vary
+        );
         assert!(r.vary.contains("authorization"), "[{}] and still the identity: {:?}", be.name, r.vary);
         assert_eq!(r.text, "x-github-event=[push]", "[{}] the function read it", be.name);
     }

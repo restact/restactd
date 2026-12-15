@@ -14,7 +14,7 @@ integration tests.
    document and section that define the behavior, and exits non-zero on any failure.
 
 Each check has an id and a label of the form `<document> §<section>`. The document is one of `core`,
-`objects`, `events`, `delegation`, `connectors` or `presentation` (the split drafts,
+`objects`, `events`, `delegation`, `connectors`, `presentation`, `http-verbs` or `mcp` (the split drafts,
 `draft-byrd-restact-<document>-00`), and the section is a heading of it. For example `CORE/METH-03`
 is `core §HTTP Method Semantics` (a GET on an action is `405`), `OPT/COMP-03` is `core §Composition`
 (a cycle is `508 composition-cycle`), `OPT/OBJLIST-01` is `objects §Object collection listing` and

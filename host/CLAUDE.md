@@ -20,7 +20,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   framing), **`worker.rs`** (the `RESTACT_WORKER` subprocess side: `run_worker`, `build_worker_executor`), **`frames.rs`** (the length-prefixed request/query/answer/reply/commit/forfeit frames between an isolation parent and its worker; ADR-0180), **`confine.rs`** and **`confine/socket_filter.rs`** (the worker's Landlock plan, the boot probe and the seccomp `socket()` filter; ADR-0177),
   **`custom_routes.rs`** (`RouteContext`/`RouteResponse`/`RouteHandler` and the `custom_route_handler` adapter),
   and **`demo.rs`** (`configure_host`, the example and demo wiring). The unit-test modules are declared in
-  **`tests.rs`** and live under **`tests/`** (`host/tests/src_layout_842.rs` fails on any `.rs` file no `mod` reaches). **`main.rs`** is a thin binary that
+  **`tests.rs`** and live under **`tests/`** (`host/tests/static_guards/src_layout_842.rs` fails on any `.rs` file no `mod` reaches). **`main.rs`** is a thin binary that
   just calls `restactd::cli::main()` (argument parser, then `run_default()`, the stock extension set). The HTTP handlers are split into per-concern sibling modules over
   the shared **`app_state.rs`** (`AppState` / `BoundedMap` / `Operation`): **`discovery.rs`**
   (`/.well-known/restact` + verb descriptors), **`management.rs`** (`POST /v1/modules` upload + the
@@ -97,7 +97,7 @@ A commit makes cargo rebuild the restactd package, because `build.rs` embeds the
   resolves nothing. A verb deployed `?runs_as=owner` (ADR-0044, feature `runs-as-owner`, descriptor
   `runsAs`) executes with its OWNER's subject-only authority (setuid-style; the switch is in
   `invoke_core` AFTER the execute check against the real caller, and billing stays the caller's —
-  the synthesis is the shared `registrant_principal`, also used by lifecycle hooks). Then the
+  the synthesis is the shared `registrant_principal`, also used by lifecycle hooks). Below that switch, below a hook's root and in a registration firing a frame runs on lent authority: `invoke_core_resolved` refuses a non-native verb that does not switch itself unless `DeployedVerb.code_writer` (from the record's `code_full_authority` and `code_written_delegated`) says its owner wrote the code with full authority (ADR-0196: `503 unavailable`, or `403 delegation-bound` only when the record says the owner wrote it under a delegation), before the switch, with `CallerCtx.lent`/`hook_root` carrying the origin and `WireRequest.firing` the firing across to a worker. Before that check, a lent frame also refuses (`503 unavailable`) a non-switching, non-native callee whose owner is neither the lender nor the owner pinned for the exact edge that admitted the call (`DeploymentRecord.call_owners`, written beside `action_calls` and kept the same way; a firing's root is pinned by `RegistrationRecord.target_owner`, carried to a worker as `WireRequest.firing_target_owner`), so a shadow or a `*:` pattern never runs a stranger's code on lent authority (ADR-0197). Then the
   ambient `identity` capability
   (ADR-0027, amended by ADR-0173: `subject`/`subject-kind`/`is-anonymous`/`roles`/`scopes`/`groups`/`claim` —
   `identity::Host` answers pairwise values over the frame's `HostState.owner` via `identity.rs`, real only when the

@@ -43,19 +43,39 @@ fn state() -> Arc<AppState> {
     crate::tests::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default())
 }
 
-fn call(st: &Arc<AppState>, method: &str, uri: &str, key: Option<&str>, ct: Option<&str>, body: &str) -> impl std::future::Future<Output = (StatusCode, String)> {
+fn call(
+    st: &Arc<AppState>,
+    method: &str,
+    uri: &str,
+    key: Option<&str>,
+    ct: Option<&str>,
+    body: &str,
+) -> impl std::future::Future<Output = (StatusCode, String)> {
     call_with(st, "alice", method, uri, key, ct, body)
 }
 
-fn call_as(st: &Arc<AppState>, who: &str, method: &str, uri: &str, key: Option<&str>, body: &str) -> impl std::future::Future<Output = (StatusCode, String)> {
+fn call_as(
+    st: &Arc<AppState>,
+    who: &str,
+    method: &str,
+    uri: &str,
+    key: Option<&str>,
+    body: &str,
+) -> impl std::future::Future<Output = (StatusCode, String)> {
     call_with(st, who, method, uri, key, None, body)
 }
 
-fn call_with(st: &Arc<AppState>, who: &str, method: &str, uri: &str, key: Option<&str>, ct: Option<&str>, body: &str) -> impl std::future::Future<Output = (StatusCode, String)> {
-    let mut b = Request::builder()
-        .method(method)
-        .uri(uri)
-        .header(header::AUTHORIZATION, format!("Bearer {}", mint(who)));
+fn call_with(
+    st: &Arc<AppState>,
+    who: &str,
+    method: &str,
+    uri: &str,
+    key: Option<&str>,
+    ct: Option<&str>,
+    body: &str,
+) -> impl std::future::Future<Output = (StatusCode, String)> {
+    let mut b =
+        Request::builder().method(method).uri(uri).header(header::AUTHORIZATION, format!("Bearer {}", mint(who)));
     if let Some(k) = key {
         b = b.header("idempotency-key", k);
     }
@@ -80,7 +100,8 @@ async fn deploy(st: &Arc<AppState>, verb: &str, extra: &str, wasm: &[u8]) {
         .header(header::AUTHORIZATION, format!("Bearer {}", mint("alice")))
         .header(header::CONTENT_TYPE, "application/wasm");
     b = b.header(header::CONTENT_LENGTH, wasm.len());
-    let resp = crate::build_router(st.clone(), Vec::new()).oneshot(b.body(Body::from(wasm.to_vec())).unwrap()).await.unwrap();
+    let resp =
+        crate::build_router(st.clone(), Vec::new()).oneshot(b.body(Body::from(wasm.to_vec())).unwrap()).await.unwrap();
     let s = resp.status();
     let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     assert_eq!(s, StatusCode::CREATED, "deploy {verb}: {}", String::from_utf8_lossy(&body));
@@ -128,7 +149,11 @@ async fn a_dropped_keyed_request_keeps_its_claim_while_the_verb_still_runs() {
         "a retry while the dropped request's verb still runs must be refused 409, not start a second execution: {body}"
     );
     assert!(body.contains("conflict"), "problem type conflict: {body}");
-    assert!(started.elapsed() < Duration::from_millis(RUN_MS), "the refusal came after the first run ended, so it proves nothing: {:?}", started.elapsed());
+    assert!(
+        started.elapsed() < Duration::from_millis(RUN_MS),
+        "the refusal came after the first run ended, so it proves nothing: {:?}",
+        started.elapsed()
+    );
 
     // Let the orphaned run finish so the blocking pool is idle when the test ends.
     retry_until_settled(&st, "/v1/idem:drop", "k-drop").await;
@@ -274,18 +299,30 @@ mod per_principal {
     fn a_principal_at_its_pending_sub_cap_is_refused_a_new_claim() {
         let s = InProcessSharedState::new();
         fill(&s, "alice");
-        assert!(principal_saturated(&s.idem_claim(&ck("alice", "one-more"))), "alice's claim past her sub-cap must be PrincipalSaturated");
+        assert!(
+            principal_saturated(&s.idem_claim(&ck("alice", "one-more"))),
+            "alice's claim past her sub-cap must be PrincipalSaturated"
+        );
         assert!(matches!(s.idem_claim(&ck("alice", 0)), IdemOutcome::InProgress), "a held claim was evicted");
         s.idem_release(&ck("alice", 0));
-        assert!(matches!(s.idem_claim(&ck("alice", "one-more")), IdemOutcome::Claimed), "a released claim frees alice's slot");
+        assert!(
+            matches!(s.idem_claim(&ck("alice", "one-more")), IdemOutcome::Claimed),
+            "a released claim frees alice's slot"
+        );
     }
 
     /// The point of the sub-cap: one principal's held claims leave room for everyone else.
     fn another_principal_still_claims_while_one_is_at_its_sub_cap() {
         let s = InProcessSharedState::new();
         fill(&s, "alice");
-        assert!(principal_saturated(&s.idem_claim(&ck("alice", "x"))), "alice must be at her cap for this to mean anything");
-        assert!(matches!(s.idem_claim(&ck("bob", 0)), IdemOutcome::Claimed), "bob was refused because of alice's claims");
+        assert!(
+            principal_saturated(&s.idem_claim(&ck("alice", "x"))),
+            "alice must be at her cap for this to mean anything"
+        );
+        assert!(
+            matches!(s.idem_claim(&ck("bob", 0)), IdemOutcome::Claimed),
+            "bob was refused because of alice's claims"
+        );
         // Each further principal is capped on its own too.
         fill(&s, "carol");
         fill(&s, "dave");
@@ -310,7 +347,10 @@ mod per_principal {
             assert!(matches!(s.idem_claim(&ck(&format!("p{}", i % 64), i)), IdemOutcome::Claimed), "claim {i}");
         }
         let o = s.idem_claim(&ck("alice", 0));
-        assert!(matches!(o, IdemOutcome::Saturated), "a full table must answer Saturated (503), not the per-principal outcome");
+        assert!(
+            matches!(o, IdemOutcome::Saturated),
+            "a full table must answer Saturated (503), not the per-principal outcome"
+        );
         assert!(!principal_saturated(&o));
     }
 
@@ -324,7 +364,10 @@ mod per_principal {
         }
         // Her full sub-cap of held claims still fits beside her settled entries.
         fill(&s, "alice");
-        assert!(matches!(s.idem_claim(&ck("alice", "done-0")), IdemOutcome::Replay(_)), "a settled entry was evicted by held claims below the cap");
+        assert!(
+            matches!(s.idem_claim(&ck("alice", "done-0")), IdemOutcome::Replay(_)),
+            "a settled entry was evicted by held claims below the cap"
+        );
     }
 
     #[test]
@@ -355,13 +398,24 @@ async fn one_principal_at_its_held_claim_cap_does_not_block_another_principals_k
     let resp = crate::build_router(st.clone(), Vec::new()).oneshot(req).await.unwrap();
     let (status, retry_after) = (resp.status(), resp.headers().get(header::RETRY_AFTER).map(|v| v.as_bytes().to_vec()));
     let body = String::from_utf8_lossy(&axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap()).to_string();
-    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "alice is past her own held-claim share, not the whole table: {body}");
+    assert_eq!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "alice is past her own held-claim share, not the whole table: {body}"
+    );
     assert!(body.contains("quota"), "problem type quota: {body}");
     assert_eq!(retry_after.as_deref(), Some(&b"1"[..]), "Retry-After: 1");
-    assert!(matches!(st.shared.idem_claim("alice\u{0}idem:subcap\u{0}held-0"), IdemOutcome::InProgress), "a held claim was evicted");
+    assert!(
+        matches!(st.shared.idem_claim("alice\u{0}idem:subcap\u{0}held-0"), IdemOutcome::InProgress),
+        "a held claim was evicted"
+    );
 
     let (status, body) = call_as(&st, "bob", "POST", "/v1/idem:subcap", Some("k-bob"), "sleep:10").await;
-    assert_eq!((status, body.as_str()), (StatusCode::OK, "slept:10"), "bob must not be refused because of alice's claims: {body}");
+    assert_eq!(
+        (status, body.as_str()),
+        (StatusCode::OK, "slept:10"),
+        "bob must not be refused because of alice's claims: {body}"
+    );
 }
 
 /// End to end: with the cache full of held claims a keyed call is refused 503, not run.
@@ -426,7 +480,12 @@ mod cross_principal {
             settle(&s, "alice", i);
         }
         let lost: Vec<usize> = (0..VICTIM_DONE).filter(|i| !replays(&s, "bob", i)).collect();
-        assert!(lost.is_empty(), "alice evicted {} of bob's settled results (first lost: {:?})", lost.len(), lost.first());
+        assert!(
+            lost.is_empty(),
+            "alice evicted {} of bob's settled results (first lost: {:?})",
+            lost.len(),
+            lost.first()
+        );
         match s.idem_claim(&ck("bob", 0)) {
             IdemOutcome::Replay(b) => assert_eq!(b, b"bob-0", "the replay must be bob's own bytes"),
             _ => panic!("bob's oldest result is gone"),
@@ -448,7 +507,10 @@ mod cross_principal {
         let kept: Vec<usize> = (0..n).filter(|&i| replays(&s, "alice", i)).collect();
         assert!(!kept.is_empty() && kept.len() < n, "alice keeps some but not all of {n} results: kept {}", kept.len());
         let first_kept = *kept.first().unwrap();
-        assert!(kept.iter().all(|&i| i >= first_kept) && kept.len() == n - first_kept, "alice's retained results must be her newest contiguous run (oldest evicted first)");
+        assert!(
+            kept.iter().all(|&i| i >= first_kept) && kept.len() == n - first_kept,
+            "alice's retained results must be her newest contiguous run (oldest evicted first)"
+        );
         assert!(!replays(&s, "alice", 0), "alice's oldest result must be evicted");
     }
 
@@ -514,7 +576,10 @@ mod cross_principal {
         assert!(matches!(s.idem_claim(&k), IdemOutcome::Replay(_)), "the newcomer's result must be stored");
         let misses: usize = ps.iter().map(|p| (0..share).filter(|&i| !replays(&s, p, i)).count()).sum();
         assert!(misses >= 1, "the table was full, so the newcomer must have displaced an entry");
-        assert!(misses <= 2, "one newcomer must cost one entry (two misses allow for the probe's own eviction), got {misses}");
+        assert!(
+            misses <= 2,
+            "one newcomer must cost one entry (two misses allow for the probe's own eviction), got {misses}"
+        );
     }
 
     /// Boundary: a principal holding a quarter of the table (the per-principal in-flight ceiling)
@@ -560,7 +625,10 @@ mod cross_principal {
         for i in 0..MAX_IDEMPOTENCY_ENTRIES * 2 {
             settle(&s, "alice", i);
         }
-        assert!(matches!(s.idem_claim(&ck("alice", "held")), IdemOutcome::InProgress), "alice's held claim was evicted");
+        assert!(
+            matches!(s.idem_claim(&ck("alice", "held")), IdemOutcome::InProgress),
+            "alice's held claim was evicted"
+        );
     }
 
     /// A principal's held (Pending) claims on a full table must not evict another principal's
@@ -611,7 +679,11 @@ async fn a_victims_retry_replays_after_another_principal_floods_the_cache() {
     // A re-run would sleep 1500 ms and answer slept:1500.
     let t = Instant::now();
     let (status, body) = call_as(&st, "bob", "POST", "/v1/idem:churn", Some("k-bob"), "sleep:1500").await;
-    assert_eq!((status, body.as_str()), (StatusCode::OK, "slept:10"), "bob's retry must replay his stored result: {body}");
+    assert_eq!(
+        (status, body.as_str()),
+        (StatusCode::OK, "slept:10"),
+        "bob's retry must replay his stored result: {body}"
+    );
     assert!(t.elapsed() < Duration::from_millis(1000), "a replay runs no guest code: {:?}", t.elapsed());
 }
 
@@ -638,10 +710,16 @@ async fn anonymous_keyed_calls_under_auth_store_nothing_and_evict_nothing() {
     }
     for i in 0..8 {
         let k = format!("anonymous\u{0}idem:anon\u{0}anon-{i}");
-        assert!(matches!(st.shared.idem_claim(&k), IdemOutcome::Claimed), "an anonymous keyed call must store no entry (key {i})");
+        assert!(
+            matches!(st.shared.idem_claim(&k), IdemOutcome::Claimed),
+            "an anonymous keyed call must store no entry (key {i})"
+        );
         st.shared.idem_release(&k);
     }
-    assert!(matches!(st.shared.idem_claim("bob\u{0}idem:anon\u{0}k-bob"), IdemOutcome::Replay(_)), "bob's result is intact");
+    assert!(
+        matches!(st.shared.idem_claim("bob\u{0}idem:anon\u{0}k-bob"), IdemOutcome::Replay(_)),
+        "bob's result is intact"
+    );
 }
 
 // ---- the async operations table: one principal's churn cannot evict another's ----
@@ -663,7 +741,8 @@ async fn a_victims_settled_operation_still_polls_after_another_principal_floods_
         .unwrap();
     let resp = crate::build_router(st.clone(), Vec::new()).oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::ACCEPTED, "respond-async start");
-    let v: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+    let v: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
     let id = v["name"].as_str().expect("name").strip_prefix("operations/").expect("operations/ prefix").to_string();
 
     let deadline = Instant::now() + DEADLINE;
@@ -722,9 +801,13 @@ mod key_cap {
     fn counting_state() -> (Arc<AppState>, Arc<AtomicUsize>) {
         let exec = crate::wasm_exec::WasmtimeExecutor::new(Arc::new(crate::store::MemStore::new())).expect("exec");
         let runs = Arc::new(AtomicUsize::new(0));
-        let spec = crate::wasm_exec::NativeVerbSpec::new(crate::wasm_exec::VerbKind::Action, crate::policy::Policy::default_for("anonymous"));
+        let spec = crate::wasm_exec::NativeVerbSpec::new(
+            crate::wasm_exec::VerbKind::Action,
+            crate::policy::Policy::default_for("anonymous"),
+        );
         let c = runs.clone();
-        let h: crate::wasm_exec::NativeHandler = Arc::new(move |_| Ok(format!("run-{}", c.fetch_add(1, Ordering::SeqCst)).into_bytes()));
+        let h: crate::wasm_exec::NativeHandler =
+            Arc::new(move |_| Ok(format!("run-{}", c.fetch_add(1, Ordering::SeqCst)).into_bytes()));
         exec.register_native_verb("idem:cap", spec, h);
         (crate::tests::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default()), runs)
     }
@@ -734,7 +817,12 @@ mod key_cap {
     }
 
     /// `who: None` sends no credential (an anonymous caller under configured auth).
-    async fn post_with(st: &Arc<AppState>, who: Option<&str>, key: &[u8], extra: &[(&str, &str)]) -> (StatusCode, String) {
+    async fn post_with(
+        st: &Arc<AppState>,
+        who: Option<&str>,
+        key: &[u8],
+        extra: &[(&str, &str)],
+    ) -> (StatusCode, String) {
         let mut b = Request::builder()
             .method("POST")
             .uri("/v1/idem:cap")
@@ -785,10 +873,14 @@ mod key_cap {
         let (st, runs) = counting_state();
         let (s, b) = post_with(&st, Some("alice"), b"k-1", &[("idempotency-key", "k-2")]).await;
         assert_refused(s, &b);
-        let (s, b) = post_with(&st, Some("alice"), b"k-1", &[("idempotency-key", "k-1"), ("prefer", "respond-async")]).await;
+        let (s, b) =
+            post_with(&st, Some("alice"), b"k-1", &[("idempotency-key", "k-1"), ("prefer", "respond-async")]).await;
         assert_refused(s, &b);
         assert_eq!(runs.load(Ordering::SeqCst), 0);
-        assert!(matches!(st.shared.idem_claim(&ck("alice", "k-1")), IdemOutcome::Claimed), "a refused request left a claim");
+        assert!(
+            matches!(st.shared.idem_claim(&ck("alice", "k-1")), IdemOutcome::Claimed),
+            "a refused request left a claim"
+        );
     }
 
     async fn the_cap_counts_bytes_not_characters() {
@@ -829,8 +921,14 @@ mod key_cap {
         let long = "k".repeat(LIMIT + 1);
         let (s, b) = post(&st, "alice", long.as_bytes()).await;
         assert_refused(s, &b);
-        assert!(matches!(st.shared.idem_claim(&ck("bob", "done-0")), IdemOutcome::Replay(_)), "the refused request evicted bob's oldest stored result");
-        assert!(matches!(st.shared.idem_claim(&ck("alice", &long)), IdemOutcome::Claimed), "the refused request left a claim behind");
+        assert!(
+            matches!(st.shared.idem_claim(&ck("bob", "done-0")), IdemOutcome::Replay(_)),
+            "the refused request evicted bob's oldest stored result"
+        );
+        assert!(
+            matches!(st.shared.idem_claim(&ck("alice", &long)), IdemOutcome::Claimed),
+            "the refused request left a claim behind"
+        );
         st.shared.idem_release(&ck("alice", &long));
         assert_eq!(runs.load(Ordering::SeqCst), 0);
     }
@@ -846,7 +944,10 @@ mod key_cap {
         let (s, b) = post(&st, "alice", "k".repeat(LIMIT).as_bytes()).await;
         assert_eq!((s, b.as_str()), (StatusCode::OK, "run-0"), "{b}");
         assert_eq!(runs.load(Ordering::SeqCst), 1);
-        assert!(matches!(st.shared.idem_claim(&ck("bob", "done-0")), IdemOutcome::Claimed), "a real claim on a full table evicts the oldest settled entry");
+        assert!(
+            matches!(st.shared.idem_claim(&ck("bob", "done-0")), IdemOutcome::Claimed),
+            "a real claim on a full table evicts the oldest settled entry"
+        );
     }
 
     async fn an_over_long_key_is_refused_in_async_mode_and_starts_no_operation() {
@@ -891,11 +992,8 @@ mod key_cap {
     /// than dropped (a dropped key lets the client's retry run the action twice).
     async fn a_key_that_is_not_ascii_is_refused_and_the_verb_does_not_run() {
         let (st, runs) = counting_state();
-        let cases: [(&str, &[u8]); 3] = [
-            ("utf-8", "caf\u{e9}-1".as_bytes()),
-            ("obs-text byte", b"k\xe9y-1"),
-            ("tab", b"k\ty-1"),
-        ];
+        let cases: [(&str, &[u8]); 3] =
+            [("utf-8", "caf\u{e9}-1".as_bytes()), ("obs-text byte", b"k\xe9y-1"), ("tab", b"k\ty-1")];
         for (what, key) in cases {
             let (s, b) = post(&st, "alice", key).await;
             assert_eq!(s, StatusCode::BAD_REQUEST, "a {what} key must be refused 400, not ignored: {b}");
@@ -915,7 +1013,10 @@ mod key_cap {
             let (s, b) = post(&st, "alice", key.as_bytes()).await;
             assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
         }
-        assert!(matches!(st.shared.idem_claim(&ck("alice", key)), IdemOutcome::Claimed), "the refused request left a claim behind");
+        assert!(
+            matches!(st.shared.idem_claim(&ck("alice", key)), IdemOutcome::Claimed),
+            "the refused request left a claim behind"
+        );
         st.shared.idem_release(&ck("alice", key));
         assert_eq!(runs.load(Ordering::SeqCst), 0);
     }
@@ -962,7 +1063,10 @@ mod async_key {
         let exec = crate::wasm_exec::WasmtimeExecutor::new(Arc::new(crate::store::MemStore::new())).expect("exec");
         let runs = Arc::new(AtomicUsize::new(0));
         for route in ["idem:a", "idem:b"] {
-            let spec = crate::wasm_exec::NativeVerbSpec::new(crate::wasm_exec::VerbKind::Action, crate::policy::Policy::default_for("anonymous"));
+            let spec = crate::wasm_exec::NativeVerbSpec::new(
+                crate::wasm_exec::VerbKind::Action,
+                crate::policy::Policy::default_for("anonymous"),
+            );
             let c = runs.clone();
             let h: crate::wasm_exec::NativeHandler = Arc::new(move |_| {
                 std::thread::sleep(Duration::from_millis(300));
@@ -974,7 +1078,12 @@ mod async_key {
     }
 
     /// (status, Location, body) of an async POST.
-    async fn post_async(st: &Arc<AppState>, who: &str, route: &str, key: Option<&str>) -> (StatusCode, Option<String>, String) {
+    async fn post_async(
+        st: &Arc<AppState>,
+        who: &str,
+        route: &str,
+        key: Option<&str>,
+    ) -> (StatusCode, Option<String>, String) {
         let mut b = Request::builder()
             .method("POST")
             .uri(format!("/v1/{route}"))
@@ -1016,10 +1125,18 @@ mod async_key {
         let l1 = l1.expect("Location on the 202");
         // Repeat while the first is still running, then once it has settled: both replay the original.
         let (s2, l2, b2) = post_async(&st, "alice", "idem:a", Some("ak-1")).await;
-        assert_eq!((s2, l2.as_deref(), b2.as_str()), (StatusCode::ACCEPTED, Some(l1.as_str()), b1.as_str()), "in-flight repeat must replay the original 202");
+        assert_eq!(
+            (s2, l2.as_deref(), b2.as_str()),
+            (StatusCode::ACCEPTED, Some(l1.as_str()), b1.as_str()),
+            "in-flight repeat must replay the original 202"
+        );
         settled(&st, "alice", &l1).await;
         let (s3, l3, b3) = post_async(&st, "alice", "idem:a", Some("ak-1")).await;
-        assert_eq!((s3, l3.as_deref(), b3.as_str()), (StatusCode::ACCEPTED, Some(l1.as_str()), b1.as_str()), "a settled repeat must replay the original 202");
+        assert_eq!(
+            (s3, l3.as_deref(), b3.as_str()),
+            (StatusCode::ACCEPTED, Some(l1.as_str()), b1.as_str()),
+            "a settled repeat must replay the original 202"
+        );
         assert_eq!(runs.load(Ordering::SeqCst), 1, "the repeat started a second run");
         assert_eq!(op_count(&st, "alice").await, 1, "the repeat created a second operation");
     }
@@ -1054,7 +1171,10 @@ mod async_key {
         assert_eq!(s, StatusCode::ACCEPTED);
         let (s, lbob, _) = post_async(&st, "bob", "idem:a", Some("ak-2")).await;
         assert_eq!(s, StatusCode::ACCEPTED);
-        assert!(la != lb && la != lbob && lb != lbob, "each (caller, route) pair gets its own operation: {la:?} {lb:?} {lbob:?}");
+        assert!(
+            la != lb && la != lbob && lb != lbob,
+            "each (caller, route) pair gets its own operation: {la:?} {lb:?} {lbob:?}"
+        );
         settled(&st, "alice", la.as_deref().unwrap()).await;
         settled(&st, "alice", lb.as_deref().unwrap()).await;
         settled(&st, "bob", lbob.as_deref().unwrap()).await;

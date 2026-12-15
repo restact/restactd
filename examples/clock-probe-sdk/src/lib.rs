@@ -58,10 +58,7 @@ impl Verb for ClockProbe {
             if mono.last() != Some(&m) {
                 mono.push(m);
             }
-            let w = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
+            let w = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
             if wall.last() != Some(&w) {
                 wall.push(w);
             }

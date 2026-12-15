@@ -37,7 +37,9 @@ const CALLEE_IN_RESOLUTION: &str = "function callee(f) { Object.defineProperty(O
 fn no_engine_helper_lets_the_script_run_on_after_an_uncatchable_error() {
     let Some(sh) = shared() else { return };
     for (what, body) in [("an ordinary error", "throw new Error('x');"), ("a primitive", "throw 1;")] {
-        let src = format!("{CALLEE_IN_RESOLUTION} function invoke(i){{ callee(function(){{ {body} }}); {PROBE} return 'survived'; }}");
+        let src = format!(
+            "{CALLEE_IN_RESOLUTION} function invoke(i){{ callee(function(){{ {body} }}); {PROBE} return 'survived'; }}"
+        );
         let r = run(sh, &src, &Opts::default());
         assert!(r.logged("after"), "the path did not let the script run on after {what} ({:?}), so the cells below would pass for the wrong reason", r.outcome);
     }
@@ -47,7 +49,9 @@ fn no_engine_helper_lets_the_script_run_on_after_an_uncatchable_error() {
         ("a stack overflow", "(function f() { return 1 + f(); })();", "memory-limit", None),
         ("the tick cap's trip", "for (;;) {}", "cpu-budget", Some(3)),
     ] {
-        let src = format!("{CALLEE_IN_RESOLUTION} function invoke(i){{ callee(function(){{ {body} }}); {PROBE} return 'survived'; }}");
+        let src = format!(
+            "{CALLEE_IN_RESOLUTION} function invoke(i){{ callee(function(){{ {body} }}); {PROBE} return 'survived'; }}"
+        );
         let r = run(sh, &src, &Opts { ticks, ..Opts::default() });
         assert!(!r.logged("after"), "the script ran on after {what} ({:?})", r.outcome);
         assert!(returned(&r.outcome).contains(code), "want {code} for {what}, got {:?}", r.outcome);
@@ -57,9 +61,15 @@ fn no_engine_helper_lets_the_script_run_on_after_an_uncatchable_error() {
 /// A refusal inside a callee of the resolution path ends memory-limit and the statements after it never run.
 fn a_refusal_in_the_resolution_path_ends_memory_limit_and_the_script_stops() {
     let Some(sh) = shared() else { return };
-    let src = |refuse: &str| format!("{CALLEE_IN_RESOLUTION} function invoke(i){{ log('start'); callee(function(){{ {refuse} }}); {PROBE} return 'survived'; }}");
+    let src = |refuse: &str| {
+        format!("{CALLEE_IN_RESOLUTION} function invoke(i){{ log('start'); callee(function(){{ {refuse} }}); {PROBE} return 'survived'; }}")
+    };
     let c = run(sh, &src("0;"), &Opts::default());
-    assert!(c.logged("after") && returned(&c.outcome).contains("Ok"), "control: the script must run to its return ({:?})", c.outcome);
+    assert!(
+        c.logged("after") && returned(&c.outcome).contains("Ok"),
+        "control: the script must run to its return ({:?})",
+        c.outcome
+    );
     let r = run(sh, &src(REFUSE), &Opts::default());
     assert!(r.logged("start"), "the script never started ({:?})", r.outcome);
     assert!(is_memory_limit(&r.outcome), "want the memory limit, got {:?}", r.outcome);
@@ -93,7 +103,8 @@ fn no_script_runs_after_a_refusal_in_an_engine_loop() {
         .into_iter()
         .filter_map(|(name, body)| {
             let r = run(sh, &engine_driven(body, true), &Opts::default());
-            (!r.logged("start") || r.logged("after") || !is_memory_limit(&r.outcome)).then(|| format!("  {name}: {:?}, probe made: {}", r.outcome, r.logged("after")))
+            (!r.logged("start") || r.logged("after") || !is_memory_limit(&r.outcome))
+                .then(|| format!("  {name}: {:?}, probe made: {}", r.outcome, r.logged("after")))
         })
         .collect();
     assert!(bad.is_empty(), "want the memory limit with no callback after the refusal:\n{}", bad.join("\n"));
@@ -129,7 +140,11 @@ fn a_refusal_requested_after_a_trip_is_never_made() {
     let Some(sh) = shared() else { return };
     let src = format!("{CALLEE_IN_RESOLUTION} function invoke(i){{ callee(function(){{ for (;;) {{}} }}); {PROBE} {REFUSE} return 'survived'; }}");
     let r = run(sh, &src, &Opts { ticks: Some(3), ..Opts::default() });
-    assert!(matches!(&r.outcome, Outcome::Returned(s) if s.contains("cpu-budget")), "want cpu-budget, got {:?}", r.outcome);
+    assert!(
+        matches!(&r.outcome, Outcome::Returned(s) if s.contains("cpu-budget")),
+        "want cpu-budget, got {:?}",
+        r.outcome
+    );
     assert!(!r.logged("after"), "the script ran on after the trip");
 }
 
@@ -138,7 +153,11 @@ fn a_refusal_requested_after_an_overflow_is_never_made() {
     let Some(sh) = shared() else { return };
     let src = format!("{CALLEE_IN_RESOLUTION} function invoke(i){{ callee(function(){{ (function f() {{ return 1 + f(); }})(); }}); {PROBE} {REFUSE} return 'survived'; }}");
     let r = run(sh, &src, &Opts::default());
-    assert!(matches!(&r.outcome, Outcome::Returned(s) if s.contains("memory-limit") && s.contains("script stack limit exceeded")), "got {:?}", r.outcome);
+    assert!(
+        matches!(&r.outcome, Outcome::Returned(s) if s.contains("memory-limit") && s.contains("script stack limit exceeded")),
+        "got {:?}",
+        r.outcome
+    );
     assert!(!r.logged("after"), "the script ran on after the overflow");
 }
 
@@ -160,7 +179,11 @@ fn thousands_of_disposers_before_a_refusal_end_memory_limit_not_the_backstop() {
     for (name, src) in [("DisposableStack", stack as fn(&str) -> String), ("using", using as fn(&str) -> String)] {
         let opts = Opts { fuel: 40_000_000_000, ..Opts::default() };
         let c = run(sh, &src("0;"), &opts);
-        assert!(returned(&c.outcome).contains("U8(101), U8(115), U8(99)") && !is_memory_limit(&c.outcome), "{name} control: the walk must finish ({:?})", c.outcome);
+        assert!(
+            returned(&c.outcome).contains("U8(101), U8(115), U8(99)") && !is_memory_limit(&c.outcome),
+            "{name} control: the walk must finish ({:?})",
+            c.outcome
+        );
         let r = run(sh, &src(REFUSE), &opts);
         assert!(is_memory_limit(&r.outcome), "{name}: want the memory limit, got {:?}", r.outcome);
     }

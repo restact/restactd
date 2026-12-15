@@ -44,7 +44,8 @@ const AUDIT_TARGET: &str = concat!("restact", ".webhook.audit");
 const SIGNED_ONLY: &str = "this route accepts only signed deliveries";
 const OWN_ROUTE: &str = "this verb accepts only signed deliveries at its own route";
 const OWNER_FULL: &str = "the replay guard for this route's owner is full; the server operator can raise RESTACT_WEBHOOK_MAX_REPLAY_IDS_PER_OWNER";
-const HOST_FULL: &str = "this server's replay guard is full; the server operator can raise RESTACT_WEBHOOK_MAX_REPLAY_IDS";
+const HOST_FULL: &str =
+    "this server's replay guard is full; the server operator can raise RESTACT_WEBHOOK_MAX_REPLAY_IDS";
 
 /// A host's whole-process wait for something that must happen; never a verb's duration.
 const DEADLINE: Duration = Duration::from_secs(60);
@@ -74,14 +75,20 @@ fn now_secs() -> u64 {
 
 /// The header fields of a signed `github` delivery of `body`.
 pub(crate) fn github(key: &str, body: &[u8]) -> Vec<(String, String)> {
-    vec![("x-hub-signature-256".into(), format!("sha256={}", mac(key.as_bytes(), body))), ("x-github-event".into(), "push".into())]
+    vec![
+        ("x-hub-signature-256".into(), format!("sha256={}", mac(key.as_bytes(), body))),
+        ("x-github-event".into(), "push".into()),
+    ]
 }
 
 /// The header fields of a signed `slack` delivery stamped `ts`.
 fn slack(key: &str, ts: u64, body: &[u8]) -> Vec<(String, String)> {
     let mut signed = format!("v0:{ts}:").into_bytes();
     signed.extend_from_slice(body);
-    vec![("x-slack-request-timestamp".into(), ts.to_string()), ("x-slack-signature".into(), format!("v0={}", mac(key.as_bytes(), &signed)))]
+    vec![
+        ("x-slack-request-timestamp".into(), ts.to_string()),
+        ("x-slack-signature".into(), format!("v0={}", mac(key.as_bytes(), &signed))),
+    ]
 }
 
 // ---- a counting secrets backend -------------------------------------------------------------------
@@ -142,7 +149,17 @@ pub(crate) struct Opts {
 
 impl Opts {
     pub(crate) fn new(be: Be) -> Self {
-        Opts { be, caps: ReplayCaps { host: 10_000, per_owner: None }, quotas: (None, None), worker: None, mcp: false, fault: false, atomic: false, native_caller: false, read_limit: None }
+        Opts {
+            be,
+            caps: ReplayCaps { host: 10_000, per_owner: None },
+            quotas: (None, None),
+            worker: None,
+            mcp: false,
+            fault: false,
+            atomic: false,
+            native_caller: false,
+            read_limit: None,
+        }
     }
 }
 
@@ -182,11 +199,24 @@ impl Rig {
         Some(rig)
     }
 
-    pub(crate) fn assemble(o: Opts, js: String, dir: tempfile::TempDir, store: Arc<dyn Store>, shared: Arc<dyn crate::shared_state::SharedState>, keep: Vec<Box<dyn std::any::Any>>) -> Rig {
+    pub(crate) fn assemble(
+        o: Opts,
+        js: String,
+        dir: tempfile::TempDir,
+        store: Arc<dyn Store>,
+        shared: Arc<dyn crate::shared_state::SharedState>,
+        keep: Vec<Box<dyn std::any::Any>>,
+    ) -> Rig {
         store.page_token_key(&[7u8; 32]).expect("page-token key");
         let backend = Arc::new(Counting::default());
         let (wrapped, cache) = crate::http_verb::webhook::keys::wrap_for_boot(backend.clone());
-        let egress = match crate::egress::decide_egress_boot(Some("api.example.com:443"), Some("ws/{ws}/connectors"), false, true, Default::default()) {
+        let egress = match crate::egress::decide_egress_boot(
+            Some("api.example.com:443"),
+            Some("ws/{ws}/connectors"),
+            false,
+            true,
+            Default::default(),
+        ) {
             crate::egress::EgressBoot::On { config, .. } => config,
             other => panic!("expected the feature to configure, got {other:?}"),
         };
@@ -196,7 +226,12 @@ impl Rig {
         if o.native_caller {
             let mut spec = crate::wasm_exec::NativeVerbSpec::new(
                 crate::wasm_exec::VerbKind::Action,
-                crate::policy::Policy { owner: "alice".into(), read: vec![crate::policy::Subject::Public], execute: vec![crate::policy::Subject::Public], write: vec![crate::policy::Subject::Owner] },
+                crate::policy::Policy {
+                    owner: "alice".into(),
+                    read: vec![crate::policy::Subject::Public],
+                    execute: vec![crate::policy::Subject::Public],
+                    write: vec![crate::policy::Subject::Owner],
+                },
             );
             spec.granted_compose = true;
             spec.allowed_calls = ["*:recv".to_string()].into_iter().collect();
@@ -216,7 +251,9 @@ impl Rig {
         let exec: Arc<dyn crate::executors::Executor> = match o.be {
             Be::InProc => Arc::new(inner),
             Be::Proc => {
-                let mut pe = crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).expect("process executor");
+                let mut pe =
+                    crate::process_exec::ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string()))
+                        .expect("process executor");
                 pe.set_confinement(None);
                 pe.with_test_compile_child();
                 match o.worker {
@@ -242,7 +279,13 @@ impl Rig {
         if let Some((n, share, wait)) = o.read_limit {
             st.read_limiter = Arc::new(crate::read_limiter::ReadLimiter::new(Some(n), share, wait));
         }
-        st.http_verbs = config_from_values(&EnvValues { handlers: Some("1"), webhook: Some("1"), secrets_mount: true, ..Default::default() }).expect("the switches parse");
+        st.http_verbs = config_from_values(&EnvValues {
+            handlers: Some("1"),
+            webhook: Some("1"),
+            secrets_mount: true,
+            ..Default::default()
+        })
+        .expect("the switches parse");
         assert!(st.http_verbs.as_ref().is_some_and(|c| c.webhooks.is_some()), "setup: webhook verification is offered");
         let st = Arc::new(st);
         crate::discovery::refresh_advertised_features(&st);
@@ -254,7 +297,10 @@ impl Rig {
         use crate::pg::test_support as ts;
         let js = runner()?;
         let Ok(url) = std::env::var("RESTACT_DATABASE_URL") else {
-            assert!(std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(), "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not");
+            assert!(
+                std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+                "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+            );
             eprintln!("SKIP postgres leg of the webhook verifier tests: RESTACT_DATABASE_URL unset");
             return None;
         };
@@ -293,11 +339,16 @@ fn owner_tag(owner: &str) -> [u8; 16] {
 
 /// The JS runner's path; a missing build fails under `RESTACT_REQUIRE_JS=1` and skips otherwise.
 pub(crate) fn runner() -> Option<String> {
-    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+    let p =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
     if p.exists() {
         return Some(p.to_string_lossy().into_owned());
     }
-    assert!(std::env::var("RESTACT_REQUIRE_JS").as_deref() != Ok("1"), "RESTACT_REQUIRE_JS=1 but the runner is unavailable at {}", p.display());
+    assert!(
+        std::env::var("RESTACT_REQUIRE_JS").as_deref() != Ok("1"),
+        "RESTACT_REQUIRE_JS=1 but the runner is unavailable at {}",
+        p.display()
+    );
     eprintln!("  (skip) runner unavailable: {}", p.display());
     None
 }
@@ -324,17 +375,33 @@ impl R {
     }
 }
 
-async fn send(st: &Arc<AppState>, method: &str, uri: &str, tok: Option<&str>, ct: &str, body: Vec<u8>, extra: &[(String, String)]) -> R {
-    let mut b = Request::builder().method(method).uri(uri).header(header::HOST, "localhost").header(header::CONTENT_TYPE, ct);
+async fn send(
+    st: &Arc<AppState>,
+    method: &str,
+    uri: &str,
+    tok: Option<&str>,
+    ct: &str,
+    body: Vec<u8>,
+    extra: &[(String, String)],
+) -> R {
+    let mut b =
+        Request::builder().method(method).uri(uri).header(header::HOST, "localhost").header(header::CONTENT_TYPE, ct);
     if let Some(t) = tok {
         b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
     }
     for (k, v) in extra {
         b = b.header(k.as_str(), v.as_str());
     }
-    let resp = crate::build_router(st.clone(), Vec::new()).oneshot(b.body(Body::from(body)).expect("request")).await.expect("response");
+    let resp = crate::build_router(st.clone(), Vec::new())
+        .oneshot(b.body(Body::from(body)).expect("request"))
+        .await
+        .expect("response");
     let status = resp.status();
-    let headers = resp.headers().iter().map(|(n, v)| (n.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned())).collect();
+    let headers = resp
+        .headers()
+        .iter()
+        .map(|(n, v)| (n.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned()))
+        .collect();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
     let text = String::from_utf8_lossy(&bytes).to_string();
     let json = serde_json::from_str(&text).unwrap_or(Value::Null);
@@ -344,7 +411,8 @@ async fn send(st: &Arc<AppState>, method: &str, uri: &str, tok: Option<&str>, ct
 /// What a verb run leaves: `n` counts its commits on the bound object.
 pub(crate) const RUN: &str = r#"function handle(i){ var n = Number(obj.get("n") || "0") + 1; obj.set("n", String(n)); return {status: 200, body: "ran:" + n}; }"#;
 /// `RUN` for a plain (non-HTTP) verb, whose entry point is `invoke`.
-const RUN_PLAIN: &str = r#"function invoke(i){ var n = Number(obj.get("n") || "0") + 1; obj.set("n", String(n)); return "ran:" + n; }"#;
+const RUN_PLAIN: &str =
+    r#"function invoke(i){ var n = Number(obj.get("n") || "0") + 1; obj.set("n", String(n)); return "ran:" + n; }"#;
 const RUN_422: &str = r#"function handle(i){ return {status: 422, body: "no"}; }"#;
 const WHO: &str = r#"function handle(i){ var a = null; try { a = typeof caller.actor === "function" ? (caller.actor() || null) : null; } catch (e) {} return {status: 200, body: JSON.stringify({anon: caller.isAnonymous(), sub: caller.subject() || null, actor: a, scopes: caller.scopes()})}; }"#;
 
@@ -377,7 +445,8 @@ async fn write_ref(st: &Arc<AppState>, who: &str, path: &str, value: &str, verif
     if let Some(v) = verifiers {
         body["verifiers"] = Value::String(v.to_string());
     }
-    let r = send(st, "PUT", &format!("/v1/{path}"), Some(&token(who)), "application/json", json_bytes(&body), &[]).await;
+    let r =
+        send(st, "PUT", &format!("/v1/{path}"), Some(&token(who)), "application/json", json_bytes(&body), &[]).await;
     assert!(r.status.is_success(), "setup: the reference is written: {} {}", r.status, r.text);
 }
 
@@ -389,16 +458,42 @@ pub(crate) async fn gated(st: &Arc<AppState>, who: &str, scheme: &str, src: &str
     Gated { object: route.split(':').next().unwrap().to_string(), route, reference }
 }
 
-async fn deploy_gated(st: &Arc<AppState>, who: &str, route: &str, reference: &str, scheme: &str, src: &str, extra: &str) {
+async fn deploy_gated(
+    st: &Arc<AppState>,
+    who: &str,
+    route: &str,
+    reference: &str,
+    scheme: &str,
+    src: &str,
+    extra: &str,
+) {
     let q = format!("verb={route}&kind=action&exec=public&http=true&request_headers=x-github-event&verify={scheme}&verify_secret={reference}&llm=deny&lang=text/javascript&wall_ms=30000{extra}");
-    let r = send(st, "POST", &format!("/v1/modules?{q}"), Some(&token(who)), "text/javascript", src.as_bytes().to_vec(), &[]).await;
+    let r = send(
+        st,
+        "POST",
+        &format!("/v1/modules?{q}"),
+        Some(&token(who)),
+        "text/javascript",
+        src.as_bytes().to_vec(),
+        &[],
+    )
+    .await;
     assert_eq!(r.status, StatusCode::CREATED, "setup: a verify-gated deploy: {}", r.text);
 }
 
 /// A plain (not verify-gated) JS verb at `route`.
 async fn plain(st: &Arc<AppState>, who: &str, route: &str, kind: &str, src: &str, extra: &str) {
     let q = format!("verb={route}&kind={kind}&exec=public&lang=text/javascript&wall_ms=30000{extra}");
-    let r = send(st, "POST", &format!("/v1/modules?{q}"), Some(&token(who)), "text/javascript", src.as_bytes().to_vec(), &[]).await;
+    let r = send(
+        st,
+        "POST",
+        &format!("/v1/modules?{q}"),
+        Some(&token(who)),
+        "text/javascript",
+        src.as_bytes().to_vec(),
+        &[],
+    )
+    .await;
     assert_eq!(r.status, StatusCode::CREATED, "setup: a plain deploy: {}", r.text);
 }
 
@@ -437,7 +532,11 @@ where
 fn assert_signature_invalid(r: &R, reason: &str, ctx: &str) {
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{ctx}: {}", r.text);
     assert_eq!(r.code(), "signature-invalid", "{ctx}: {}", r.text);
-    assert!(r.detail().contains(SIGNED_ONLY) && r.detail().contains(reason), "{ctx}: the draft's detail and reason {reason}: {}", r.detail());
+    assert!(
+        r.detail().contains(SIGNED_ONLY) && r.detail().contains(reason),
+        "{ctx}: the draft's detail and reason {reason}: {}",
+        r.detail()
+    );
     assert!(r.header("www-authenticate").is_none(), "{ctx}: no WWW-Authenticate: {:?}", r.headers);
 }
 
@@ -485,7 +584,12 @@ async fn a_percent_encoded_spelling_of_the_route_is_the_same_identity() {
         assert_signature_invalid(&bad, "does not match", &format!("[{be:?}] the encoded spelling reaches the verb"));
         let good = deliver(&rig.st, &encoded, body, &github(KEY, body)).await;
         assert_eq!(good.status, StatusCode::OK, "[{be:?}] {}", good.text);
-        assert_eq!(good.header("restact-webhook-replay"), Some("1"), "[{be:?}] answered as a replay: {:?}", good.headers);
+        assert_eq!(
+            good.header("restact-webhook-replay"),
+            Some("1"),
+            "[{be:?}] answered as a replay: {:?}",
+            good.headers
+        );
         assert_eq!(count(&rig.st, "alice", &g.object).await, 1, "[{be:?}] one run");
     }
 }
@@ -504,12 +608,22 @@ async fn a_verifiers_entry_written_as_the_alias_lists_the_canonical_route() {
         let first = deliver(&rig.st, &route, body, &github(KEY, body)).await;
         assert!(first.text.contains("ran:1"), "[{be:?}] the canonical path runs: {}", first.text);
         let again = deliver(&rig.st, &alias, body, &github(KEY, body)).await;
-        assert_eq!(again.header("restact-webhook-replay"), Some("1"), "[{be:?}] the alias path is the same identity: {:?}", again.headers);
+        assert_eq!(
+            again.header("restact-webhook-replay"),
+            Some("1"),
+            "[{be:?}] the alias path is the same identity: {:?}",
+            again.headers
+        );
         assert_eq!(count(&rig.st, "alice", &object).await, 1, "[{be:?}] one run");
         // The alias entry lists `ns:recv` only: it does not bind a different verb on the same object.
         let other = format!("{object}:other");
         let r = send(&rig.st, "POST", &format!("/v1/modules?verb={other}&kind=action&exec=public&http=true&request_headers=x-github-event&verify=github&verify_secret={reference}&llm=deny&lang=text/javascript&wall_ms=30000&runs_as=owner"), Some(&token("alice")), "text/javascript", RUN.as_bytes().to_vec(), &[]).await;
-        assert_eq!(r.status, StatusCode::FORBIDDEN, "[{be:?}] an alias entry for another route does not bind {other}: {}", r.text);
+        assert_eq!(
+            r.status,
+            StatusCode::FORBIDDEN,
+            "[{be:?}] an alias entry for another route does not bind {other}: {}",
+            r.text
+        );
         assert!(r.text.contains("secret-not-bound"), "[{be:?}] {}", r.text);
     }
 }
@@ -559,10 +673,25 @@ async fn each_step_4_reason_is_a_403_and_never_reaches_the_backend() {
         };
         let cases: Vec<Case> = vec![
             ("github with no signature field", &gh, vec![], "missing-header"),
-            ("slack with no timestamp", &sl, slack(KEY, now, body).into_iter().filter(|(n, _)| n != "x-slack-request-timestamp").collect(), "missing-header"),
+            (
+                "slack with no timestamp",
+                &sl,
+                slack(KEY, now, body).into_iter().filter(|(n, _)| n != "x-slack-request-timestamp").collect(),
+                "missing-header",
+            ),
             ("github with a repeated signature field", &gh, two_sigs, "malformed-header"),
-            ("github without the sha256= prefix", &gh, vec![("x-hub-signature-256".into(), mac(KEY.as_bytes(), body))], "malformed-header"),
-            ("slack with a non-numeric timestamp", &sl, vec![("x-slack-request-timestamp".into(), "soon".into()), ("x-slack-signature".into(), "v0=00".into())], "malformed-header"),
+            (
+                "github without the sha256= prefix",
+                &gh,
+                vec![("x-hub-signature-256".into(), mac(KEY.as_bytes(), body))],
+                "malformed-header",
+            ),
+            (
+                "slack with a non-numeric timestamp",
+                &sl,
+                vec![("x-slack-request-timestamp".into(), "soon".into()), ("x-slack-signature".into(), "v0=00".into())],
+                "malformed-header",
+            ),
             ("slack signed 360 s ago", &sl, slack(KEY, now - 360, body), "stale-timestamp"),
             ("slack signed 360 s ahead", &sl, slack(KEY, now + 360, body), "future-timestamp"),
         ];
@@ -572,7 +701,11 @@ async fn each_step_4_reason_is_a_403_and_never_reaches_the_backend() {
         }
         assert_eq!(rig.resolves(), before, "[{be:?}] steps 1 to 4 never touch the secrets backend");
         assert_eq!(rig.held("alice"), 0, "[{be:?}] none took a claim");
-        assert_eq!(count(&rig.st, "alice", &gh.object).await + count(&rig.st, "alice", &sl.object).await, 0, "[{be:?}] none ran");
+        assert_eq!(
+            count(&rig.st, "alice", &gh.object).await + count(&rig.st, "alice", &sl.object).await,
+            0,
+            "[{be:?}] none ran"
+        );
 
         // The control: a timestamp inside the window verifies.
         let ok = deliver(&rig.st, &sl.route, body, &slack(KEY, now - 200, body)).await;
@@ -620,7 +753,8 @@ async fn every_step_5_failure_is_the_same_503_and_the_listing_is_checked_before_
 
         // The listing names another route.
         let g = gated(&rig.st, "alice", "github", RUN, "&runs_as=owner").await;
-        write_ref(&rig.st, "alice", &g.reference, KEY, Some(&format!("[{}]", entry("some/other:route", "alice")))).await;
+        write_ref(&rig.st, "alice", &g.reference, KEY, Some(&format!("[{}]", entry("some/other:route", "alice"))))
+            .await;
         answers.push(("listing for another route", deliver(&rig.st, &g.route, body, &github(KEY, body)).await));
 
         // The listing names another owner.
@@ -630,7 +764,16 @@ async fn every_step_5_failure_is_the_same_503_and_the_listing_is_checked_before_
 
         // The reference deleted: the key does not resolve.
         let g = gated(&rig.st, "alice", "github", RUN, "&runs_as=owner").await;
-        let d = send(&rig.st, "DELETE", &format!("/v1/{}", g.reference), Some(&token("alice")), "application/json", Vec::new(), &[]).await;
+        let d = send(
+            &rig.st,
+            "DELETE",
+            &format!("/v1/{}", g.reference),
+            Some(&token("alice")),
+            "application/json",
+            Vec::new(),
+            &[],
+        )
+        .await;
         assert!(d.status.is_success(), "[{be:?}] setup: {} {}", d.status, d.text);
         answers.push(("reference deleted", deliver(&rig.st, &g.route, body, &github(KEY, body)).await));
 
@@ -645,7 +788,10 @@ async fn every_step_5_failure_is_the_same_503_and_the_listing_is_checked_before_
         for (label, r) in &answers {
             assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "[{be:?}] {label}: {}", r.text);
             assert_eq!(r.header("retry-after"), Some("1"), "[{be:?}] {label}: {:?}", r.headers);
-            assert_eq!(r.text, first.text, "[{be:?}] {label}: the same bytes, so a sender cannot tell the conditions apart");
+            assert_eq!(
+                r.text, first.text,
+                "[{be:?}] {label}: the same bytes, so a sender cannot tell the conditions apart"
+            );
         }
         assert_eq!(rig.held("alice"), 0, "[{be:?}] no step-5 refusal took a claim");
     }
@@ -667,12 +813,26 @@ async fn a_422_from_the_verb_releases_the_claim_and_the_redelivery_runs() {
         assert_signature_invalid(&bad, "does not match", &format!("[{be:?}] setup: the signature is checked"));
         for attempt in 1..=2 {
             let r = deliver(&rig.st, &g.route, body, &github(KEY, body)).await;
-            assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "[{be:?}] attempt {attempt}: the verb ran and answered 422, not a replay: {}", r.text);
+            assert_eq!(
+                r.status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "[{be:?}] attempt {attempt}: the verb ran and answered 422, not a replay: {}",
+                r.text
+            );
             assert!(r.header("restact-webhook-replay").is_none(), "[{be:?}] attempt {attempt}");
             assert_eq!(rig.held("alice"), 0, "[{be:?}] attempt {attempt}: the claim was released");
             let want = format!("webhook-audit: outcome=released scheme=github route={}", g.route);
-            let lines: Vec<String> = layer.events().iter().filter(|e| e.target == AUDIT_TARGET).filter_map(|e| e.fields.get("message").cloned()).collect();
-            assert_eq!(lines.iter().filter(|l| **l == want).count(), attempt, "[{be:?}] attempt {attempt}: one released line per run: {lines:?}");
+            let lines: Vec<String> = layer
+                .events()
+                .iter()
+                .filter(|e| e.target == AUDIT_TARGET)
+                .filter_map(|e| e.fields.get("message").cloned())
+                .collect();
+            assert_eq!(
+                lines.iter().filter(|l| **l == want).count(),
+                attempt,
+                "[{be:?}] attempt {attempt}: one released line per run: {lines:?}"
+            );
         }
     }
 }
@@ -696,7 +856,16 @@ async fn a_delivery_in_flight_is_409_and_a_disconnect_changes_nothing() {
         let Some(rig) = Rig::open(Opts::new(be)) else { return };
         let g = gated(&rig.st, "alice", "github", SLOW, "&runs_as=owner&fuel=100000000000").await;
         let latch = g.object.clone();
-        let r = send(&rig.st, "PUT", &format!("/v1/{latch}"), Some(&token("alice")), "application/json", json_bytes(&json!({"release": "0"})), &[]).await;
+        let r = send(
+            &rig.st,
+            "PUT",
+            &format!("/v1/{latch}"),
+            Some(&token("alice")),
+            "application/json",
+            json_bytes(&json!({"release": "0"})),
+            &[],
+        )
+        .await;
         assert!(r.status.is_success(), "[{be:?}] setup: {}", r.text);
         let body = br#"{"d":1}"#.to_vec();
         let total = rig.st.wasm_limiter.available_permits();
@@ -705,10 +874,18 @@ async fn a_delivery_in_flight_is_409_and_a_disconnect_changes_nothing() {
         let (route, headers, b2) = (g.route.clone(), github(KEY, &body), body.clone());
         let first = tokio::spawn(async move { deliver(&st, &route, &b2, &headers).await });
         // Claimed and running: the claim is held and a wasm permit is taken.
-        until("the first delivery to be running", || async { rig.held("alice") == 1 && rig.st.wasm_limiter.available_permits() < total }).await;
+        until("the first delivery to be running", || async {
+            rig.held("alice") == 1 && rig.st.wasm_limiter.available_permits() < total
+        })
+        .await;
 
         let second = deliver(&rig.st, &g.route, &body, &github(KEY, &body)).await;
-        assert_eq!(second.status, StatusCode::CONFLICT, "[{be:?}] a delivery with the same identity while it runs: {}", second.text);
+        assert_eq!(
+            second.status,
+            StatusCode::CONFLICT,
+            "[{be:?}] a delivery with the same identity while it runs: {}",
+            second.text
+        );
         assert_eq!(second.code(), "conflict", "[{be:?}] {}", second.text);
         assert_eq!(rig.held("alice"), 1, "[{be:?}] the 409 changed no claim");
 
@@ -718,7 +895,16 @@ async fn a_delivery_in_flight_is_409_and_a_disconnect_changes_nothing() {
         let third = deliver(&rig.st, &g.route, &body, &github(KEY, &body)).await;
         assert_eq!(third.status, StatusCode::CONFLICT, "[{be:?}] a resend after a disconnect, mid-run: {}", third.text);
 
-        let r = send(&rig.st, "PUT", &format!("/v1/{latch}"), Some(&token("alice")), "application/json", json_bytes(&json!({"release": "1"})), &[]).await;
+        let r = send(
+            &rig.st,
+            "PUT",
+            &format!("/v1/{latch}"),
+            Some(&token("alice")),
+            "application/json",
+            json_bytes(&json!({"release": "1"})),
+            &[],
+        )
+        .await;
         assert!(r.status.is_success(), "[{be:?}] {}", r.text);
         // The first answer that is not the in-flight 409 must already be the replay: had the disconnected run
         // not been accepted on its own commit, a resend would run the verb instead.
@@ -734,7 +920,12 @@ async fn a_delivery_in_flight_is_409_and_a_disconnect_changes_nothing() {
         .await;
         let settled = settled.into_inner().unwrap().expect("an answer");
         assert_eq!(settled.status, StatusCode::OK, "[{be:?}] {}", settled.text);
-        assert_eq!(settled.header("restact-webhook-replay"), Some("1"), "[{be:?}] the run's own commit was accepted: {}", settled.text);
+        assert_eq!(
+            settled.header("restact-webhook-replay"),
+            Some("1"),
+            "[{be:?}] the run's own commit was accepted: {}",
+            settled.text
+        );
         assert!(settled.text.is_empty(), "[{be:?}] a replay has no body: {}", settled.text);
         assert_eq!(count(&rig.st, "alice", &g.object).await, 1, "[{be:?}] exactly one write persists");
         assert_eq!(rig.held("alice"), 1, "[{be:?}] the identity is accepted");
@@ -751,7 +942,8 @@ async fn a_worker_that_commits_and_returns_no_reply_leaves_the_delivery_accepted
         // The proxy still answers the worker's component queries; only the final reply never reaches the parent.
         let (proxy, out) = crate::tests::worker_no_cache_key_tests::patching_worker(dir, &real);
         std::fs::write(out.join("mode"), "dropreply").unwrap();
-        let text = format!("#!/bin/sh\necho x >> '{}'\nexec '{}' \"$@\"\n", dir.join("spawns.log").display(), proxy.display());
+        let text =
+            format!("#!/bin/sh\necho x >> '{}'\nexec '{}' \"$@\"\n", dir.join("spawns.log").display(), proxy.display());
         std::fs::write(&p, text).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         p
@@ -767,7 +959,12 @@ async fn a_worker_that_commits_and_returns_no_reply_leaves_the_delivery_accepted
     let body = br#"{"d":1}"#;
     let first = deliver(&rig.st, &g.route, body, &github(KEY, body)).await;
     assert!(!first.status.is_success(), "the lost run answers an error: {} {}", first.status, first.text);
-    let lines: Vec<String> = layer.events().iter().filter(|e| e.target == AUDIT_TARGET).filter_map(|e| e.fields.get("message").cloned()).collect();
+    let lines: Vec<String> = layer
+        .events()
+        .iter()
+        .filter(|e| e.target == AUDIT_TARGET)
+        .filter_map(|e| e.fields.get("message").cloned())
+        .collect();
     let want = format!("webhook-audit: outcome=unknown scheme=github route={}", g.route);
     assert!(lines.contains(&want), "the unknown outcome is audited as {want:?}: {lines:?}");
     assert!(lines.iter().all(|l| !l.contains("reason=none")), "no reason outside the draft's set: {lines:?}");
@@ -781,7 +978,12 @@ async fn a_worker_that_commits_and_returns_no_reply_leaves_the_delivery_accepted
 
 /// The audit lines the capture layer has seen on the webhook audit target.
 fn audit_lines(layer: &crate::telemetry::test_capture::CaptureLayer) -> Vec<String> {
-    layer.events().iter().filter(|e| e.target == AUDIT_TARGET).filter_map(|e| e.fields.get("message").cloned()).collect()
+    layer
+        .events()
+        .iter()
+        .filter(|e| e.target == AUDIT_TARGET)
+        .filter_map(|e| e.fields.get("message").cloned())
+        .collect()
 }
 
 /// D21 and the draft's "MUST NOT release a claim ... when it cannot tell whether the verb committed": a store
@@ -825,12 +1027,41 @@ async fn an_atomic_action_faulted_at_its_commit_keeps_its_idempotency_key_and_a_
     let tok = token("alice");
     let key = ("idempotency-key".to_string(), uniq("idem"));
     fault.fail_put_attrs(&object);
-    let first = send(&rig.st, "POST", &path_of(&route), Some(&tok), "application/json", b"{}".to_vec(), std::slice::from_ref(&key)).await;
-    assert!(fault.injected() > 0, "the fault fired at the commit, so the cell is not vacuous: {} {}", first.status, first.text);
+    let first = send(
+        &rig.st,
+        "POST",
+        &path_of(&route),
+        Some(&tok),
+        "application/json",
+        b"{}".to_vec(),
+        std::slice::from_ref(&key),
+    )
+    .await;
+    assert!(
+        fault.injected() > 0,
+        "the fault fired at the commit, so the cell is not vacuous: {} {}",
+        first.status,
+        first.text
+    );
     assert!(!first.status.is_success(), "a faulted commit answers an error: {} {}", first.status, first.text);
     fault.heal();
-    let retry = send(&rig.st, "POST", &path_of(&route), Some(&tok), "application/json", b"{}".to_vec(), std::slice::from_ref(&key)).await;
-    assert_eq!(retry.status, StatusCode::CONFLICT, "the stored unknown answer, not a second run: {} {}", retry.status, retry.text);
+    let retry = send(
+        &rig.st,
+        "POST",
+        &path_of(&route),
+        Some(&tok),
+        "application/json",
+        b"{}".to_vec(),
+        std::slice::from_ref(&key),
+    )
+    .await;
+    assert_eq!(
+        retry.status,
+        StatusCode::CONFLICT,
+        "the stored unknown answer, not a second run: {} {}",
+        retry.status,
+        retry.text
+    );
     assert_eq!(count(&rig.st, "alice", &object).await, 0, "the action did not run again: nothing was written");
 }
 
@@ -846,10 +1077,16 @@ async fn a_worker_reply_marked_unknown_outcome_leaves_the_delivery_accepted() {
     for unknown in [false, true] {
         let make = Box::new(move |dir: &Path| {
             let p = dir.join("faulted-commit.sh");
-            let reply = format!(r#"{{"ok":false,"status":503,"code":"unavailable","detail":"store unavailable","outcome":"worker-failed","unknown_outcome":{unknown}}}"#);
+            let reply = format!(
+                r#"{{"ok":false,"status":503,"code":"unavailable","detail":"store unavailable","outcome":"worker-failed","unknown_outcome":{unknown}}}"#
+            );
             let reply_file = dir.join("faulted-reply.bin");
             std::fs::write(&reply_file, crate::frames::reply_frame(reply.as_bytes())).unwrap();
-            let text = format!("#!/bin/sh\necho x >> '{}'\ncat '{}'\n", dir.join("spawns.log").display(), reply_file.display());
+            let text = format!(
+                "#!/bin/sh\necho x >> '{}'\ncat '{}'\n",
+                dir.join("spawns.log").display(),
+                reply_file.display()
+            );
             std::fs::write(&p, text).unwrap();
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
             p
@@ -858,7 +1095,12 @@ async fn a_worker_reply_marked_unknown_outcome_leaves_the_delivery_accepted() {
         let g = gated(&rig.st, "alice", "github", RUN, "&runs_as=owner").await;
         let body = br#"{"d":1}"#;
         let first = deliver(&rig.st, &g.route, body, &github(KEY, body)).await;
-        assert!(!first.status.is_success(), "[unknown={unknown}] the worker's refusal is an error: {} {}", first.status, first.text);
+        assert!(
+            !first.status.is_success(),
+            "[unknown={unknown}] the worker's refusal is an error: {} {}",
+            first.status,
+            first.text
+        );
         assert_eq!(rig.spawns(), 1, "[unknown={unknown}] the stand-in ran: the intercept fired");
         let lines = audit_lines(&layer);
         let released = format!("webhook-audit: outcome=released scheme=github route={}", g.route);
@@ -898,7 +1140,10 @@ async fn step_5s_reference_read_does_not_hold_the_reactor() {
     let fault = rig.fault.clone().expect("the rig wraps its store");
     let g = gated(&rig.st, "alice", "github", RUN, "&runs_as=owner").await;
     let park = fault.park_next_get_attrs(&g.reference);
-    let forged = vec![("x-hub-signature-256".to_string(), format!("sha256={}", "0".repeat(64))), ("x-github-event".to_string(), "push".to_string())];
+    let forged = vec![
+        ("x-hub-signature-256".to_string(), format!("sha256={}", "0".repeat(64))),
+        ("x-github-event".to_string(), "push".to_string()),
+    ];
     let (st, route) = (rig.st.clone(), g.route.clone());
     let delivery = tokio::spawn(async move { deliver(&st, &route, br#"{"d":1}"#, &forged).await });
     // This thread is the test's own, not the runtime's worker, so blocking it is fine.
@@ -934,7 +1179,12 @@ async fn a_full_owner_guard_refuses_that_owner_only_and_names_its_scope() {
         assert_eq!(full.detail(), OWNER_FULL, "[{be:?}]");
         assert_eq!(count(&rig.st, "alice", &a.object).await, 1, "[{be:?}] the refused delivery did not run");
         let replay = deliver(&rig.st, &a.route, &d1, &github(KEY, &d1)).await;
-        assert_eq!(replay.header("restact-webhook-replay"), Some("1"), "[{be:?}] an accepted identity answers before the cap: {:?}", replay.headers);
+        assert_eq!(
+            replay.header("restact-webhook-replay"),
+            Some("1"),
+            "[{be:?}] an accepted identity answers before the cap: {:?}",
+            replay.headers
+        );
         let other = deliver(&rig.st, &b.route, &d1, &github(KEY, &d1)).await;
         assert_eq!(other.status, StatusCode::OK, "[{be:?}] owner B's route still accepts: {}", other.text);
     }
@@ -961,7 +1211,11 @@ async fn a_full_host_guard_names_the_host_variable() {
 /// (calls, then fuel): a delivery is refused `429` naming that account, while the owner's own call to a plain verb
 /// is admitted, so the cost is not the owner's and not the anonymous caller's.
 async fn a_delivery_is_refused_when_the_owners_webhook_account_is_spent() {
-    for (be, quotas, seed, label) in [(Be::InProc, (None, Some(1000)), (0, 1000), "calls"), (Be::Proc, (None, Some(1000)), (0, 1000), "calls"), (Be::InProc, (Some(1_000_000_000), None), (1_000_000_000, 0), "fuel")] {
+    for (be, quotas, seed, label) in [
+        (Be::InProc, (None, Some(1000)), (0, 1000), "calls"),
+        (Be::Proc, (None, Some(1000)), (0, 1000), "calls"),
+        (Be::InProc, (Some(1_000_000_000), None), (1_000_000_000, 0), "fuel"),
+    ] {
         let Some(rig) = Rig::open(Opts { quotas, ..Opts::new(be) }) else { return };
         let g = gated(&rig.st, "alice", "github", RUN, "&runs_as=owner").await;
         let ping = format!("{}:ping", uniq("t21p"));
@@ -974,8 +1228,15 @@ async fn a_delivery_is_refused_when_the_owners_webhook_account_is_spent() {
         assert!(r.detail().contains("the owner's webhook account"), "[{be:?}/{label}] {}", r.detail());
         assert_eq!(rig.held("alice"), 0, "[{be:?}/{label}] the refused delivery's claim was released");
         assert_eq!(count(&rig.st, "alice", &g.object).await, 0, "[{be:?}/{label}] nothing ran");
-        let own = send(&rig.st, "POST", &path_of(&ping), Some(&token("alice")), "application/json", b"{}".to_vec(), &[]).await;
-        assert_eq!(own.status, StatusCode::OK, "[{be:?}/{label}] the owner's own call is not billed to the account: {}", own.text);
+        let own =
+            send(&rig.st, "POST", &path_of(&ping), Some(&token("alice")), "application/json", b"{}".to_vec(), &[])
+                .await;
+        assert_eq!(
+            own.status,
+            StatusCode::OK,
+            "[{be:?}/{label}] the owner's own call is not billed to the account: {}",
+            own.text
+        );
     }
 }
 
@@ -987,15 +1248,26 @@ async fn a_delivery_that_runs_spends_the_webhook_account_only() {
         let g = gated(&rig.st, "alice", "github", RUN, "&runs_as=owner").await;
         let body = br#"{"d":1}"#;
         let a = CostAccount::webhook("alice");
-        let (own0, anon0) = (rig.quotas.account_usage(&CostAccount::principal("alice")), rig.quotas.account_usage(&CostAccount::principal("anonymous")));
+        let (own0, anon0) = (
+            rig.quotas.account_usage(&CostAccount::principal("alice")),
+            rig.quotas.account_usage(&CostAccount::principal("anonymous")),
+        );
         assert_eq!(deliver(&rig.st, &g.route, body, &github(KEY, body)).await.status, StatusCode::OK, "[{be:?}]");
         let (fuel, calls) = rig.quotas.account_usage(&a);
         assert_eq!(calls, 1, "[{be:?}] one call on the webhook account");
         if be == Be::InProc {
             assert!(fuel > 0, "[{be:?}] the run's fuel is on the webhook account");
         }
-        assert_eq!(rig.quotas.account_usage(&CostAccount::principal("alice")), own0, "[{be:?}] the owner's own account is unchanged");
-        assert_eq!(rig.quotas.account_usage(&CostAccount::principal("anonymous")), anon0, "[{be:?}] the anonymous caller's is unchanged");
+        assert_eq!(
+            rig.quotas.account_usage(&CostAccount::principal("alice")),
+            own0,
+            "[{be:?}] the owner's own account is unchanged"
+        );
+        assert_eq!(
+            rig.quotas.account_usage(&CostAccount::principal("anonymous")),
+            anon0,
+            "[{be:?}] the anonymous caller's is unchanged"
+        );
     }
 }
 
@@ -1017,26 +1289,57 @@ async fn a_verified_delivery_runs_anonymous_and_sees_no_actor_or_scope() {
         let g = gated(&rig.st, "alice", "github", WHO, "").await;
         let body = br#"{"d":1}"#;
         let tok = token_with("bob", json!({"scope": "read write", "scopes": ["read", "write"]}));
-        let r = send(&rig.st, "POST", &path_of(&g.route), Some(&tok), "application/json", body.to_vec(), &github(KEY, body)).await;
+        let r = send(
+            &rig.st,
+            "POST",
+            &path_of(&g.route),
+            Some(&tok),
+            "application/json",
+            body.to_vec(),
+            &github(KEY, body),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::OK, "[{be:?}] {}", r.text);
-        let seen: Value = serde_json::from_str(&r.text).unwrap_or_else(|e| panic!("[{be:?}] the verb's own answer ({e}): {}", r.text));
+        let seen: Value = serde_json::from_str(&r.text)
+            .unwrap_or_else(|e| panic!("[{be:?}] the verb's own answer ({e}): {}", r.text));
         assert_eq!(seen["anon"], true, "[{be:?}] {seen}");
         assert_eq!(seen["actor"], Value::Null, "[{be:?}] {seen}");
         assert_eq!(seen["scopes"], json!([]), "[{be:?}] the credential's scope is dropped: {seen}");
         assert_ne!(seen["sub"], "bob", "[{be:?}] the credential's subject does not run the verb: {seen}");
 
         // A delegated credential (alice acting through bob) carries an actor and a grant; the verified run sees neither.
-        let (_grant, dtok) = crate::tests::delegation_advert_tests::deleg(&rig.st, &token("alice"), "bob", json!({"read_only": false})).await;
+        let (_grant, dtok) =
+            crate::tests::delegation_advert_tests::deleg(&rig.st, &token("alice"), "bob", json!({"read_only": false}))
+                .await;
         let body2 = br#"{"d":2}"#;
-        let r = send(&rig.st, "POST", &path_of(&g.route), Some(&dtok), "application/json", body2.to_vec(), &github(KEY, body2)).await;
+        let r = send(
+            &rig.st,
+            "POST",
+            &path_of(&g.route),
+            Some(&dtok),
+            "application/json",
+            body2.to_vec(),
+            &github(KEY, body2),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::OK, "[{be:?}] a delegated credential: {}", r.text);
-        let seen: Value = serde_json::from_str(&r.text).unwrap_or_else(|e| panic!("[{be:?}] the verb's own answer ({e}): {}", r.text));
+        let seen: Value = serde_json::from_str(&r.text)
+            .unwrap_or_else(|e| panic!("[{be:?}] the verb's own answer ({e}): {}", r.text));
         assert_eq!(seen["anon"], true, "[{be:?}] {seen}");
         assert_eq!(seen["actor"], Value::Null, "[{be:?}] the delegation actor is dropped: {seen}");
         assert_ne!(seen["sub"], "alice", "[{be:?}] the delegating subject does not run the verb: {seen}");
 
         // The credential is still authenticated: a bad one is 401 before any step.
-        let bad = send(&rig.st, "POST", &path_of(&g.route), Some("not.a.token"), "application/json", body.to_vec(), &github(KEY, body)).await;
+        let bad = send(
+            &rig.st,
+            "POST",
+            &path_of(&g.route),
+            Some("not.a.token"),
+            "application/json",
+            body.to_vec(),
+            &github(KEY, body),
+        )
+        .await;
         assert_eq!(bad.status, StatusCode::UNAUTHORIZED, "[{be:?}] {}", bad.text);
     }
 }
@@ -1060,15 +1363,28 @@ async fn idempotency_cell(rig: &Rig, label: &str) {
         h
     };
     let (d1, d2) = (br#"{"d":1}"#.to_vec(), br#"{"d":2}"#.to_vec());
-    let first = send(&rig.st, "POST", &path_of(&g.route), Some(&tok), "application/json", d1.clone(), &hdrs(github(KEY, &d1))).await;
+    let first =
+        send(&rig.st, "POST", &path_of(&g.route), Some(&tok), "application/json", d1.clone(), &hdrs(github(KEY, &d1)))
+            .await;
     assert_eq!(first.status, StatusCode::OK, "[{label}] {}", first.text);
     assert!(first.text.contains("ran:1"), "[{label}] {}", first.text);
     // A different signed body under the same key runs: no entry from the first was kept to answer it.
-    let second = send(&rig.st, "POST", &path_of(&g.route), Some(&tok), "application/json", d2.clone(), &hdrs(github(KEY, &d2))).await;
+    let second =
+        send(&rig.st, "POST", &path_of(&g.route), Some(&tok), "application/json", d2.clone(), &hdrs(github(KEY, &d2)))
+            .await;
     assert!(second.text.contains("ran:2"), "[{label}] the key served no stored response: {}", second.text);
     assert!(second.header("idempotency-replayed").is_none(), "[{label}] {:?}", second.headers);
     // An unsigned request with the key is refused at step 4, never answered from a store.
-    let unsigned = send(&rig.st, "POST", &path_of(&g.route), Some(&tok), "application/json", d1.clone(), std::slice::from_ref(&key)).await;
+    let unsigned = send(
+        &rig.st,
+        "POST",
+        &path_of(&g.route),
+        Some(&tok),
+        "application/json",
+        d1.clone(),
+        std::slice::from_ref(&key),
+    )
+    .await;
     assert_signature_invalid(&unsigned, "missing-header", &format!("[{label}] unsigned with the same key"));
     assert_eq!(count(&rig.st, "alice", &g.object).await, 2, "[{label}] two signed runs only");
 }
@@ -1103,7 +1419,12 @@ async fn a_refusal_writes_an_audit_line_with_the_reason_and_never_the_signature(
         .filter_map(|e| e.fields.get("message").cloned())
         .collect();
     assert!(lines.iter().all(|l| l.starts_with("webhook-audit:")), "{lines:?}");
-    let find = |reason: &str| lines.iter().find(|l| l.contains(&format!("reason={reason}"))).unwrap_or_else(|| panic!("a line with reason={reason} in {lines:?}"));
+    let find = |reason: &str| {
+        lines
+            .iter()
+            .find(|l| l.contains(&format!("reason={reason}")))
+            .unwrap_or_else(|| panic!("a line with reason={reason} in {lines:?}"))
+    };
     for reason in ["mismatch", "missing-header", "guard-full"] {
         let l = find(reason);
         assert!(l.contains(&g.route) && l.contains("scheme=github"), "{l}");
@@ -1125,20 +1446,138 @@ async fn a_composed_call_to_a_verify_gated_verb_is_refused() {
         let g = gated(&rig.st, "alice", "github", RUN, "&runs_as=owner").await;
         let control = format!("{}:recv", uniq("t21c"));
         plain(&rig.st, "alice", &control, "action", r#"function invoke(i){ return "plain-ran"; }"#, "").await;
-        for (label, calls, target) in [("named", g.route.clone(), g.route.clone()), ("a pattern", "*:recv".to_string(), g.route.clone()), ("control", control.clone(), control.clone())] {
+        for (label, calls, target) in [
+            ("named", g.route.clone(), g.route.clone()),
+            ("a pattern", "*:recv".to_string(), g.route.clone()),
+            ("control", control.clone(), control.clone()),
+        ] {
             let caller = format!("{}:call", uniq("t21k"));
-            let src = format!(r#"function invoke(i){{ try {{ var r = compose("{target}", "{{}}"); return "ran:" + r; }} catch (e) {{ return "refused:" + String(e && e.message || e); }} }}"#);
+            let src = format!(
+                r#"function invoke(i){{ try {{ var r = compose("{target}", "{{}}"); return "ran:" + r; }} catch (e) {{ return "refused:" + String(e && e.message || e); }} }}"#
+            );
             plain(&rig.st, "alice", &caller, "action", &src, &format!("&compose=allow&calls={calls}")).await;
-            let r = send(&rig.st, "POST", &path_of(&caller), Some(&token("alice")), "application/json", b"{}".to_vec(), &[]).await;
+            let r = send(
+                &rig.st,
+                "POST",
+                &path_of(&caller),
+                Some(&token("alice")),
+                "application/json",
+                b"{}".to_vec(),
+                &[],
+            )
+            .await;
             assert_eq!(r.status, StatusCode::OK, "[{be:?}/{label}] {}", r.text);
             if label == "control" {
                 assert!(r.text.contains("ran:"), "[{be:?}] control: a plain verb composes: {}", r.text);
             } else {
-                assert!(r.text.contains("refused:") && r.text.contains(OWN_ROUTE), "[{be:?}/{label}] the compose was refused with the entry gate's detail: {}", r.text);
+                assert!(
+                    r.text.contains("refused:") && r.text.contains(OWN_ROUTE),
+                    "[{be:?}/{label}] the compose was refused with the entry gate's detail: {}",
+                    r.text
+                );
             }
         }
         assert_eq!(count(&rig.st, "alice", &g.object).await, 0, "[{be:?}] the verify-gated verb never ran");
         assert_eq!(rig.held("alice"), 0, "[{be:?}] no claim was taken");
+    }
+}
+
+/// restactd#2137 (ADR-0196): a verified delivery to a `runs_as=owner` receiver runs its composed function with the
+/// owner's lent authority, so a function a write grantee replaced is refused until its owner writes it again. The
+/// root answers the host's own status and sentence, whoever sent the delivery.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_runs_as_owner_receiver_refuses_a_composed_function_its_owner_did_not_write() {
+    for be in BOTH {
+        let Some(rig) = Rig::open(Opts::new(be)) else { return };
+        let child = format!("{}:run", uniq("t2137c"));
+        plain(&rig.st, "alice", &child, "function", r#"function invoke(i){ return "alice-v1"; }"#, "").await;
+        let g = gated(
+            &rig.st,
+            "alice",
+            "github",
+            &format!(r#"function handle(i){{ return {{status: 200, body: "ran:" + compose("{child}", "{{}}")}}; }}"#),
+            &format!("&runs_as=owner&compose=allow&calls={child}"),
+        )
+        .await;
+        let pol = send(
+            &rig.st,
+            "GET",
+            &format!("/v1/{child}/policy"),
+            Some(&token("alice")),
+            "application/json",
+            Vec::new(),
+            &[],
+        )
+        .await;
+        let mut policy = pol.json.clone();
+        policy["write"] = json!(["owner", "sub:bob"]);
+        let r = send(
+            &rig.st,
+            "PUT",
+            &format!("/v1/{child}/policy"),
+            Some(&token("alice")),
+            "application/json",
+            json_bytes(&policy),
+            &[],
+        )
+        .await;
+        assert!(r.status.is_success(), "[{be:?}] bob's write share: {} {}", r.status, r.text);
+
+        let body = br#"{"d":1}"#;
+        let r = deliver(&rig.st, &g.route, body, &github(KEY, body)).await;
+        assert!(
+            r.status == StatusCode::OK && r.text.contains("alice-v1"),
+            "[{be:?}] control: the owner-written function runs: {} {}",
+            r.status,
+            r.text
+        );
+
+        let r = send(
+            &rig.st,
+            "PUT",
+            &format!("/v1/{child}/code"),
+            Some(&token("bob")),
+            "text/javascript",
+            br#"function invoke(i){ return "bob-v2"; }"#.to_vec(),
+            &[],
+        )
+        .await;
+        assert!(r.status.is_success(), "[{be:?}] bob's replacement (his share allows it): {} {}", r.status, r.text);
+        let body = br#"{"d":2}"#;
+        let r = deliver(&rig.st, &g.route, body, &github(KEY, body)).await;
+        assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "[{be:?}] the replaced function is refused: {}", r.text);
+        assert_eq!(r.code(), "unavailable", "[{be:?}] {}", r.text);
+        assert!(
+            r.detail().contains("code was not written by its owner"),
+            "[{be:?}] the host's own sentence: {}",
+            r.detail()
+        );
+        assert!(r.header("retry-after").is_none(), "[{be:?}] only the owner ends it, so no Retry-After");
+
+        let code = send(
+            &rig.st,
+            "GET",
+            &format!("/v1/{child}/code"),
+            Some(&token("alice")),
+            "text/javascript",
+            Vec::new(),
+            &[],
+        )
+        .await;
+        let r = send(
+            &rig.st,
+            "PUT",
+            &format!("/v1/{child}/code"),
+            Some(&token("alice")),
+            "text/javascript",
+            code.text.into_bytes(),
+            &[],
+        )
+        .await;
+        assert!(r.status.is_success(), "[{be:?}] the owner's re-save: {} {}", r.status, r.text);
+        let body = br#"{"d":3}"#;
+        let r = deliver(&rig.st, &g.route, body, &github(KEY, body)).await;
+        assert!(r.status == StatusCode::OK && r.text.contains("bob-v2"), "[{be:?}] re-saved: {} {}", r.status, r.text);
     }
 }
 
@@ -1148,9 +1587,22 @@ async fn a_composed_call_to_a_verify_gated_verb_is_refused() {
 async fn a_native_compose_to_a_verify_gated_verb_is_refused() {
     let Some(rig) = Rig::open(Opts { native_caller: true, ..Opts::new(Be::InProc) }) else { return };
     let g = gated(&rig.st, "alice", "github", RUN, "&runs_as=owner").await;
-    let r = send(&rig.st, "POST", "/v1/t22nv:caller", Some(&token("alice")), "application/json", g.route.clone().into_bytes(), &[]).await;
+    let r = send(
+        &rig.st,
+        "POST",
+        "/v1/t22nv:caller",
+        Some(&token("alice")),
+        "application/json",
+        g.route.clone().into_bytes(),
+        &[],
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-    assert!(r.text.contains("refused:") && r.text.contains(OWN_ROUTE), "the native compose was refused with the entry gate's detail: {}", r.text);
+    assert!(
+        r.text.contains("refused:") && r.text.contains(OWN_ROUTE),
+        "the native compose was refused with the entry gate's detail: {}",
+        r.text
+    );
     assert_eq!(count(&rig.st, "alice", &g.object).await, 0, "the verify-gated verb never ran");
     assert_eq!(rig.held("alice"), 0, "no claim was taken");
 }
@@ -1173,12 +1625,19 @@ async fn the_mcp_facet_gets_signature_invalid_missing_header_and_takes_no_claim(
         let g = gated(&rig.st, "alice", "github", RUN, "&runs_as=owner").await;
         let before = rig.resolves();
         let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "invoke_verb", "arguments": {"route": g.route, "input": {"d": 1}}}});
-        let extra = vec![("accept".to_string(), "application/json, text/event-stream".to_string()), ("mcp-protocol-version".to_string(), "2025-11-25".to_string())];
-        let r = send(&rig.st, "POST", "/mcp", Some(&token("alice")), "application/json", json_bytes(&call), &extra).await;
+        let extra = vec![
+            ("accept".to_string(), "application/json, text/event-stream".to_string()),
+            ("mcp-protocol-version".to_string(), "2025-11-25".to_string()),
+        ];
+        let r =
+            send(&rig.st, "POST", "/mcp", Some(&token("alice")), "application/json", json_bytes(&call), &extra).await;
         assert_eq!(r.status, StatusCode::OK, "[{be:?}] {}", r.text);
         let result = r.json["result"].to_string();
         assert_eq!(r.json["result"]["isError"], true, "[{be:?}] a tool error: {result}");
-        assert!(result.contains("signature-invalid") && result.contains("missing-header") && result.contains("403"), "[{be:?}] {result}");
+        assert!(
+            result.contains("signature-invalid") && result.contains("missing-header") && result.contains("403"),
+            "[{be:?}] {result}"
+        );
         assert_eq!(rig.resolves(), before, "[{be:?}] the facet touched no key");
         assert_eq!(rig.held("alice"), 0, "[{be:?}] no claim");
         assert_eq!(count(&rig.st, "alice", &g.object).await, 0, "[{be:?}] nothing ran");
@@ -1198,7 +1657,16 @@ async fn schedule_and_subscription_entries_are_refused_and_take_no_claim() {
         let sched_route = format!("{}:recv", uniq("t21s"));
         let sched_obj = sched_route.split(':').next().unwrap().to_string();
         plain(st, "alice", &sched_route, "action", RUN.replace("handle", "invoke").as_str(), "").await;
-        let created = send(st, "POST", "/v1/schedules", Some(&alice), "application/json", json_bytes(&json!({"target": sched_route, "intervalSeconds": 10})), &[]).await;
+        let created = send(
+            st,
+            "POST",
+            "/v1/schedules",
+            Some(&alice),
+            "application/json",
+            json_bytes(&json!({"target": sched_route, "intervalSeconds": 10})),
+            &[],
+        )
+        .await;
         assert_eq!(created.status, StatusCode::CREATED, "[{be:?}] {}", created.text);
         let sid = created.json["id"].as_str().expect("id").to_string();
         let t0 = crate::store::now_unix();
@@ -1209,8 +1677,13 @@ async fn schedule_and_subscription_entries_are_refused_and_take_no_claim() {
         deploy_gated(st, "alice", &sched_route, &reference, "github", RUN, "").await;
         assert_eq!(crate::registrations::fire_due_schedules(st, t0 + 30).await, 1, "[{be:?}] the schedule fired again");
         st.regs.firings_idle().await;
-        assert_eq!(count(st, "alice", &sched_obj).await, 1, "[{be:?}] the verify-gated verb did not run from the schedule");
-        let s = send(st, "GET", &format!("/v1/schedules/{sid}"), Some(&alice), "application/json", Vec::new(), &[]).await;
+        assert_eq!(
+            count(st, "alice", &sched_obj).await,
+            1,
+            "[{be:?}] the verify-gated verb did not run from the schedule"
+        );
+        let s =
+            send(st, "GET", &format!("/v1/schedules/{sid}"), Some(&alice), "application/json", Vec::new(), &[]).await;
         // A registration records only the code of its last error, so the gate's detail is pinned by the compose cell.
         assert!(s.text.contains("forbidden"), "[{be:?}] the firing recorded the 403: {}", s.text);
 
@@ -1219,25 +1692,72 @@ async fn schedule_and_subscription_entries_are_refused_and_take_no_claim() {
         plain(st, "alice", &sub_route, "action", RUN.replace("handle", "invoke").as_str(), "").await;
         let topic = uniq("t21topic");
         // A subscription's topic must exist and be readable (ADR-0110 D2).
-        let t = send(st, "PUT", &format!("/v1/{topic}"), Some(&alice), "application/json", json_bytes(&json!({"k": "v"})), &[]).await;
+        let t = send(
+            st,
+            "PUT",
+            &format!("/v1/{topic}"),
+            Some(&alice),
+            "application/json",
+            json_bytes(&json!({"k": "v"})),
+            &[],
+        )
+        .await;
         assert!(t.status.is_success(), "setup: the topic object: {} {}", t.status, t.text);
-        let c = send(st, "POST", "/v1/subscriptions", Some(&alice), "application/json", json_bytes(&json!({"topic": topic, "target": sub_route})), &[]).await;
+        let c = send(
+            st,
+            "POST",
+            "/v1/subscriptions",
+            Some(&alice),
+            "application/json",
+            json_bytes(&json!({"topic": topic, "target": sub_route})),
+            &[],
+        )
+        .await;
         assert_eq!(c.status, StatusCode::CREATED, "[{be:?}] {}", c.text);
-        let ev = |seq: u64| crate::events::Event { seq, topic: topic.clone(), name: "say".into(), data: "hi".into(), ..Default::default() };
+        let ev = |seq: u64| crate::events::Event {
+            seq,
+            topic: topic.clone(),
+            name: "say".into(),
+            data: "hi".into(),
+            ..Default::default()
+        };
         assert_eq!(crate::registrations::deliver_event(st, &ev(1)).await, 1, "[{be:?}] the control delivery");
         st.regs.firings_idle().await;
         assert_eq!(count(st, "alice", &sub_obj).await, 1, "[{be:?}] control: the plain verb ran from its subscription");
         let reference = put_ref(st, "alice", KEY, Some(&format!("[{}]", entry(&sub_route, "alice")))).await;
         deploy_gated(st, "alice", &sub_route, &reference, "github", RUN, "").await;
         let topic2 = uniq("t21topic2");
-        let t = send(st, "PUT", &format!("/v1/{topic2}"), Some(&alice), "application/json", json_bytes(&json!({"k": "v"})), &[]).await;
+        let t = send(
+            st,
+            "PUT",
+            &format!("/v1/{topic2}"),
+            Some(&alice),
+            "application/json",
+            json_bytes(&json!({"k": "v"})),
+            &[],
+        )
+        .await;
         assert!(t.status.is_success(), "setup: the second topic object: {} {}", t.status, t.text);
-        let c = send(st, "POST", "/v1/subscriptions", Some(&alice), "application/json", json_bytes(&json!({"topic": topic2, "target": sub_route})), &[]).await;
+        let c = send(
+            st,
+            "POST",
+            "/v1/subscriptions",
+            Some(&alice),
+            "application/json",
+            json_bytes(&json!({"topic": topic2, "target": sub_route})),
+            &[],
+        )
+        .await;
         assert_eq!(c.status, StatusCode::CREATED, "[{be:?}] {}", c.text);
-        let ev2 = crate::events::Event { seq: 2, topic: topic2, name: "say".into(), data: "hi".into(), ..Default::default() };
+        let ev2 =
+            crate::events::Event { seq: 2, topic: topic2, name: "say".into(), data: "hi".into(), ..Default::default() };
         crate::registrations::deliver_event(st, &ev2).await;
         st.regs.firings_idle().await;
-        assert_eq!(count(st, "alice", &sub_obj).await, 1, "[{be:?}] the verify-gated verb did not run from the subscription");
+        assert_eq!(
+            count(st, "alice", &sub_obj).await,
+            1,
+            "[{be:?}] the verify-gated verb did not run from the subscription"
+        );
 
         assert_eq!(rig.held("alice"), 0, "[{be:?}] no entry took a claim");
     }
@@ -1255,7 +1775,12 @@ async fn the_audit_line_escapes_the_route_and_names_an_outcome_when_no_reason_fi
     record(&limiter, "a b\nc\\d", "github", "refused", "mismatch", None);
     record(&limiter, "r", "github", "unknown", "none", None);
     record(&limiter, "r", "github", "released", "none", None);
-    let lines: Vec<String> = layer.events().iter().filter(|e| e.target == AUDIT_TARGET).filter_map(|e| e.fields.get("message").cloned()).collect();
+    let lines: Vec<String> = layer
+        .events()
+        .iter()
+        .filter(|e| e.target == AUDIT_TARGET)
+        .filter_map(|e| e.fields.get("message").cloned())
+        .collect();
     assert_eq!(lines.len(), 3, "{lines:?}");
     assert_eq!(lines[0], "webhook-audit: reason=mismatch scheme=github route=a\\x20b\\x0ac\\x5cd", "{}", lines[0]);
     assert_eq!(lines[0].matches(' ').count(), 3, "the escaped route adds no field: {}", lines[0]);
@@ -1288,7 +1813,16 @@ async fn a_signed_delivery_with_a_repeated_idempotency_key_runs() {
         // Control: the skip is only for a verify-gated route, so a plain action refuses the same repeated key.
         let ctl = format!("{}:ctl", uniq("t21i"));
         plain(&rig.st, "alice", &ctl, "action", r#"function invoke(i){ return "plain-ran"; }"#, "").await;
-        let r = send(&rig.st, "POST", &path_of(&ctl), Some(&token("alice")), "application/json", b"{}".to_vec(), &[("idempotency-key".into(), "k1".into()), ("idempotency-key".into(), "k2".into())]).await;
+        let r = send(
+            &rig.st,
+            "POST",
+            &path_of(&ctl),
+            Some(&token("alice")),
+            "application/json",
+            b"{}".to_vec(),
+            &[("idempotency-key".into(), "k1".into()), ("idempotency-key".into(), "k2".into())],
+        )
+        .await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{be:?}] {}", r.text);
         assert_eq!(r.code(), "invalid-input", "[{be:?}] {}", r.text);
     }
@@ -1322,7 +1856,6 @@ async fn on_postgres_a_valid_delivery_runs_once_and_a_key_stores_nothing() {
     idempotency_cell(&rig, "postgres").await;
 }
 
-
 // ---- the blocking-read limiter covers the pre-signature store reads ------------------------------------------
 //
 // The execute check and the secret-reference read run before the signature is verified, so any anonymous sender
@@ -1335,17 +1868,41 @@ const BUSY: &str = "too many reads in progress; retry later";
 /// A gated verb whose execute policy is `readers:<acl>` then `public`, so its execute check reads the store.
 async fn gated_with_readers_gate(rig: &Rig, src: &str) -> (Gated, String) {
     let acl = uniq("wh-acl");
-    let r = send(&rig.st, "PUT", &format!("/v1/{acl}"), Some(&token("alice")), "application/json", json_bytes(&json!({"k": "v"})), &[]).await;
+    let r = send(
+        &rig.st,
+        "PUT",
+        &format!("/v1/{acl}"),
+        Some(&token("alice")),
+        "application/json",
+        json_bytes(&json!({"k": "v"})),
+        &[],
+    )
+    .await;
     assert!(r.status.is_success(), "setup: the readers object: {}", r.text);
     let g = gated(&rig.st, "alice", "github", src, "&runs_as=owner&fuel=100000000000").await;
     let policy = json!({"execute": [format!("readers:{acl}"), "public"]});
-    let r = send(&rig.st, "PUT", &format!("/v1/{}/policy", g.route), Some(&token("alice")), "application/json", json_bytes(&policy), &[]).await;
+    let r = send(
+        &rig.st,
+        "PUT",
+        &format!("/v1/{}/policy", g.route),
+        Some(&token("alice")),
+        "application/json",
+        json_bytes(&policy),
+        &[],
+    )
+    .await;
     assert!(r.status.is_success(), "setup: the execute policy: {} {}", r.status, r.text);
     (g, acl)
 }
 
 fn reads_of(rig: &Rig, path: &str) -> usize {
-    rig.fault.as_ref().expect("a fault store").recorded_reads().iter().filter(|(op, p, _)| *op == "get_attrs" && p == path).count()
+    rig.fault
+        .as_ref()
+        .expect("a fault store")
+        .recorded_reads()
+        .iter()
+        .filter(|(op, p, _)| *op == "get_attrs" && p == path)
+        .count()
 }
 
 /// A policy that names one `readers:` object in several entries costs one read of it per delivery, before the
@@ -1355,11 +1912,29 @@ async fn repeated_readers_entries_cost_one_pre_signature_read_per_delivery() {
         let Some(rig) = Rig::open(Opts { fault: true, ..Opts::new(be) }) else { return };
         let (g, acl) = gated_with_readers_gate(&rig, RUN).await;
         // The object is readable by its owner alone, so no entry admits the anonymous sender and every one is evaluated.
-        let r = send(&rig.st, "PUT", &format!("/v1/{acl}"), Some(&token("alice")), "application/json", json_bytes(&json!({"k": "v", "$policy": {"read": ["owner"], "write": ["owner"], "delete": ["owner"]}})), &[]).await;
+        let r = send(
+            &rig.st,
+            "PUT",
+            &format!("/v1/{acl}"),
+            Some(&token("alice")),
+            "application/json",
+            json_bytes(&json!({"k": "v", "$policy": {"read": ["owner"], "write": ["owner"], "delete": ["owner"]}})),
+            &[],
+        )
+        .await;
         assert!(r.status.is_success(), "setup: the readers object's policy: {} {}", r.status, r.text);
         let mut execute: Vec<String> = (0..4).map(|_| format!("readers:{acl}")).collect();
         execute.push("public".to_string());
-        let r = send(&rig.st, "PUT", &format!("/v1/{}/policy", g.route), Some(&token("alice")), "application/json", json_bytes(&json!({"execute": execute})), &[]).await;
+        let r = send(
+            &rig.st,
+            "PUT",
+            &format!("/v1/{}/policy", g.route),
+            Some(&token("alice")),
+            "application/json",
+            json_bytes(&json!({"execute": execute})),
+            &[],
+        )
+        .await;
         assert!(r.status.is_success(), "setup: the execute policy: {} {}", r.status, r.text);
         let body = br#"{"d":1}"#;
         let junk = github("another-key-another-key-0000", body);
@@ -1368,7 +1943,11 @@ async fn repeated_readers_entries_cost_one_pre_signature_read_per_delivery() {
         for n in 1..=2 {
             let r = deliver(&rig.st, &g.route, body, &junk).await;
             assert_signature_invalid(&r, "does not match", &format!("[{be:?}] delivery {n}"));
-            assert_eq!(reads_of(&rig, &acl), n, "[{be:?}] delivery {n}: one read of the readers object per delivery, four entries");
+            assert_eq!(
+                reads_of(&rig, &acl),
+                n,
+                "[{be:?}] delivery {n}: one read of the readers object per delivery, four entries"
+            );
         }
     }
 }
@@ -1392,7 +1971,11 @@ async fn a_full_read_limiter_refuses_a_delivery_before_its_pre_signature_reads()
         assert_eq!(r.header("retry-after"), Some("1"), "[{be:?}] {:?}", r.headers);
         assert_eq!(r.code(), "unavailable", "[{be:?}] {}", r.text);
         assert_eq!(r.detail(), BUSY, "[{be:?}] the limiter's refusal, not a secret-unavailable one");
-        assert!(t.elapsed() >= WAIT - Duration::from_millis(10), "[{be:?}] refused after {:?}, before the wait", t.elapsed());
+        assert!(
+            t.elapsed() >= WAIT - Duration::from_millis(10),
+            "[{be:?}] refused after {:?}, before the wait",
+            t.elapsed()
+        );
         assert_eq!(reads_of(&rig, &acl), 0, "[{be:?}] the execute check's `readers:` read ran under a full limiter");
         assert_eq!(reads_of(&rig, &g.reference), 0, "[{be:?}] the secret-reference read ran under a full limiter");
 
@@ -1413,7 +1996,16 @@ async fn a_delivery_holds_its_read_permit_across_the_pre_signature_reads_and_not
         let Some(rig) = Rig::open(o) else { return };
         let (g, _acl) = gated_with_readers_gate(&rig, SLOW).await;
         let latch = g.object.clone();
-        let r = send(&rig.st, "PUT", &format!("/v1/{latch}"), Some(&token("alice")), "application/json", json_bytes(&json!({"release": "0"})), &[]).await;
+        let r = send(
+            &rig.st,
+            "PUT",
+            &format!("/v1/{latch}"),
+            Some(&token("alice")),
+            "application/json",
+            json_bytes(&json!({"release": "0"})),
+            &[],
+        )
+        .await;
         assert!(r.status.is_success(), "[{be:?}] setup: {}", r.text);
         let store = rig.fault.clone().expect("a fault store");
         let park = store.park_next_get_attrs(&g.reference);
@@ -1424,14 +2016,30 @@ async fn a_delivery_holds_its_read_permit_across_the_pre_signature_reads_and_not
         let (route, headers, b2) = (g.route.clone(), github(KEY, &body), body.clone());
         let first = tokio::spawn(async move { deliver(&st, &route, &b2, &headers).await });
         let p = park.clone();
-        assert!(tokio::task::spawn_blocking(move || p.wait_reached(Duration::from_secs(20))).await.unwrap(), "[{be:?}] the reference read never parked");
-        assert_eq!(rig.st.read_limiter.available().0, 0, "[{be:?}] the delivery held no read permit inside its reference read");
+        assert!(
+            tokio::task::spawn_blocking(move || p.wait_reached(Duration::from_secs(20))).await.unwrap(),
+            "[{be:?}] the reference read never parked"
+        );
+        assert_eq!(
+            rig.st.read_limiter.available().0,
+            0,
+            "[{be:?}] the delivery held no read permit inside its reference read"
+        );
         park.release();
 
         until("the verb to be running", || async { rig.st.wasm_limiter.available_permits() < total }).await;
         assert_eq!(rig.st.read_limiter.available().0, 1, "[{be:?}] the read permit was still held while the verb ran");
 
-        let r = send(&rig.st, "PUT", &format!("/v1/{latch}"), Some(&token("alice")), "application/json", json_bytes(&json!({"release": "1"})), &[]).await;
+        let r = send(
+            &rig.st,
+            "PUT",
+            &format!("/v1/{latch}"),
+            Some(&token("alice")),
+            "application/json",
+            json_bytes(&json!({"release": "1"})),
+            &[],
+        )
+        .await;
         assert!(r.status.is_success(), "[{be:?}] {}", r.text);
         let done = first.await.unwrap();
         assert_eq!(done.status, StatusCode::OK, "[{be:?}] {}", done.text);

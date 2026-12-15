@@ -62,7 +62,9 @@ fn assert_refuses_boot(var: &str, value: &str) {
 
 fn an_unusable_function_cap_refuses_boot_and_names_the_variable() {
     // Empty, zero, non-integer, signed or padded, and above wasmparser's 1,000,000 per-module bound.
-    for bad in ["", "0", "abc", "-1", "+5", " 5", "5 ", "1.5", "1e4", "10k", "0x10", "1000001", "99999999999999999999999999"] {
+    for bad in
+        ["", "0", "abc", "-1", "+5", " 5", "5 ", "1.5", "1e4", "10k", "0x10", "1000001", "99999999999999999999999999"]
+    {
         assert_refuses_boot(VAR, bad);
     }
 }

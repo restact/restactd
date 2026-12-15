@@ -38,12 +38,9 @@ pub(crate) fn ensure_backing_object(state: &AppState, route: &str) {
             // The ancestor-creation guard may refuse this create (a stored object another
             // principal owns sits below it). That degrades like any other bootstrap miss: a
             // boot warning, and the verb deploys without its backing object.
-            if let Err(e) = state.exec.object_put(
-                &obj,
-                &Principal::anonymous(),
-                std::collections::BTreeMap::new(),
-                None,
-            ) {
+            if let Err(e) =
+                state.exec.object_put(&obj, &Principal::anonymous(), std::collections::BTreeMap::new(), None)
+            {
                 let obj = crate::egress::escape_field(&obj);
                 let e = crate::egress::escape_for_audit(&e.to_string()).into_owned();
                 tracing::warn!(
@@ -216,7 +213,11 @@ pub(crate) fn bootstrap_all(state: &AppState, turn: CompileTurn) -> Result<(), c
 
 /// [`bootstrap_all`] with the plan already made. The runners always register first, so a seed entry that fails leaves
 /// the host with its tiers, as a restart that refused boot would not have but a reset must.
-pub(crate) fn bootstrap_with(state: &AppState, turn: CompileTurn, plan: Option<crate::seed::SeedPlan>) -> Result<(), crate::seed::SeedError> {
+pub(crate) fn bootstrap_with(
+    state: &AppState,
+    turn: CompileTurn,
+    plan: Option<crate::seed::SeedPlan>,
+) -> Result<(), crate::seed::SeedError> {
     // A reseed compiles under the lease the reset already holds, at the parallel thread count, and every
     // compile site in the sequence rides on it: none asks the scheduler (ADR-0164 D3, D4).
     let _reseed = match turn {

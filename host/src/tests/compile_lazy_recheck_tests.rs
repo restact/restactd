@@ -34,10 +34,16 @@ struct Rig {
 fn rig() -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let cfg = cache_in(dir.path());
-    let writer = WasmtimeExecutor::new_with_compile_cache(Arc::new(MemStore::new()), Some(cfg.clone())).expect("executor");
+    let writer =
+        WasmtimeExecutor::new_with_compile_cache(Arc::new(MemStore::new()), Some(cfg.clone())).expect("executor");
     let wasm = padded_verb(0);
     // From a cache-less executor: compiling through `writer` would store the entry the cells need absent.
-    let engine = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("executor").compile(&wasm).expect("compiles").engine().clone();
+    let engine = WasmtimeExecutor::new(Arc::new(MemStore::new()))
+        .expect("executor")
+        .compile(&wasm)
+        .expect("compiles")
+        .engine()
+        .clone();
     let sched = Scheduler::new(1, 30);
     let policy = CensusPolicy::default();
     let lazy = LazyCompiler {
@@ -130,8 +136,15 @@ fn a_cold_lazy_compile_on_a_multi_thread_runtime_worker_does_not_panic() {
     let r = rig();
     let (lazy, wasm) = (r.lazy.clone(), r.wasm.clone());
     let got = on_runtime(true, move || lazy.compile(&wasm, None).is_ok());
-    assert!(matches!(got, OnRuntime::Built | OnRuntime::Refused), "a cold lazy compile on a worker thread gave {got:?}");
-    assert_eq!(r.policy.compiles.load(Ordering::SeqCst), 1, "the cold miss reached the compile, so the cell exercised the blocking wait");
+    assert!(
+        matches!(got, OnRuntime::Built | OnRuntime::Refused),
+        "a cold lazy compile on a worker thread gave {got:?}"
+    );
+    assert_eq!(
+        r.policy.compiles.load(Ordering::SeqCst),
+        1,
+        "the cold miss reached the compile, so the cell exercised the blocking wait"
+    );
 }
 
 /// Boot runs the bootstrap deploys on the thread inside `Runtime::block_on`, not on a worker.
@@ -142,7 +155,9 @@ fn a_cold_lazy_compile_inside_runtime_block_on_does_not_panic() {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-        let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rt.block_on(async { lazy.compile(&wasm, None).is_ok() })));
+        let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rt.block_on(async { lazy.compile(&wasm, None).is_ok() })
+        }));
         let _ = tx.send(match got {
             Ok(true) => OnRuntime::Built,
             Ok(false) => OnRuntime::Refused,
@@ -150,8 +165,15 @@ fn a_cold_lazy_compile_inside_runtime_block_on_does_not_panic() {
         });
     });
     let got = rx.recv_timeout(Duration::from_secs(30)).unwrap_or(OnRuntime::Hung);
-    assert!(matches!(got, OnRuntime::Built | OnRuntime::Refused), "a cold lazy compile inside Runtime::block_on gave {got:?}");
-    assert_eq!(r.policy.compiles.load(Ordering::SeqCst), 1, "the cold miss reached the compile, so the cell exercised the blocking wait");
+    assert!(
+        matches!(got, OnRuntime::Built | OnRuntime::Refused),
+        "a cold lazy compile inside Runtime::block_on gave {got:?}"
+    );
+    assert_eq!(
+        r.policy.compiles.load(Ordering::SeqCst),
+        1,
+        "the cold miss reached the compile, so the cell exercised the blocking wait"
+    );
 }
 
 /// A current-thread runtime cannot park its only thread on itself: an `Err` is fine, a panic or hang is not.
@@ -160,7 +182,10 @@ fn a_cold_lazy_compile_on_a_current_thread_runtime_neither_panics_nor_hangs() {
     let r = rig();
     let (lazy, wasm) = (r.lazy.clone(), r.wasm.clone());
     let got = on_runtime(false, move || lazy.compile(&wasm, None).is_ok());
-    assert!(matches!(got, OnRuntime::Built | OnRuntime::Refused), "a cold lazy compile on a current-thread runtime gave {got:?}");
+    assert!(
+        matches!(got, OnRuntime::Built | OnRuntime::Refused),
+        "a cold lazy compile on a current-thread runtime gave {got:?}"
+    );
 }
 
 /// The reload path waits on the scheduler the same way.
@@ -192,7 +217,10 @@ fn a_cold_lazy_reload_on_a_current_thread_runtime_neither_panics_nor_hangs() {
         }
         built
     });
-    assert!(matches!(got, OnRuntime::Built | OnRuntime::Refused), "a cold lazy reload on a current-thread runtime gave {got:?}");
+    assert!(
+        matches!(got, OnRuntime::Built | OnRuntime::Refused),
+        "a cold lazy reload on a current-thread runtime gave {got:?}"
+    );
 }
 
 /// Off any runtime the same compile still refuses cleanly, so the cells above fail only for the runtime.

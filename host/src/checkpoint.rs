@@ -77,10 +77,8 @@ pub(crate) struct SnapshotInfo {
 /// HTTP endpoint is unconfigured: the interval is operator config, not a
 /// caller-reachable mutation.
 pub(crate) fn spawn_checkpoint_loop(state: Arc<AppState>, stop: tokio::sync::watch::Receiver<bool>) {
-    let secs: u64 = std::env::var("RESTACT_CHECKPOINT_INTERVAL_SECS")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(0);
+    let secs: u64 =
+        std::env::var("RESTACT_CHECKPOINT_INTERVAL_SECS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
     if secs == 0 {
         return;
     }
@@ -104,8 +102,11 @@ pub(crate) fn spawn_checkpoint_loop(state: Arc<AppState>, stop: tokio::sync::wat
 /// The loop body: run `run` every `period` until `stop` is set (or its sender is gone). The signal
 /// is checked again after each tick fires, so no tick starts a checkpoint once shutdown began; a
 /// checkpoint already running is not interrupted (ADR-0125 D5).
-pub(crate) async fn interval_loop<F, Fut>(period: std::time::Duration, mut stop: tokio::sync::watch::Receiver<bool>, mut run: F)
-where
+pub(crate) async fn interval_loop<F, Fut>(
+    period: std::time::Duration,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+    mut run: F,
+) where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
@@ -144,10 +145,7 @@ pub(crate) enum CheckpointError {
 /// It takes the admin-operation lock (ADR-0125 D5) or returns [`CheckpointError::Busy`], and the
 /// copy runs in a detached task that owns the lock, so a caller that goes away leaves a complete,
 /// announced snapshot behind.
-pub(crate) async fn run_checkpoint(
-    state: &Arc<AppState>,
-    reason: &str,
-) -> Result<SnapshotInfo, CheckpointError> {
+pub(crate) async fn run_checkpoint(state: &Arc<AppState>, reason: &str) -> Result<SnapshotInfo, CheckpointError> {
     let guard = state.admin_lock.try_acquire("checkpoint").map_err(CheckpointError::Busy)?;
     let (st, why) = (state.clone(), reason.to_string());
     tokio::spawn(async move {
@@ -155,7 +153,11 @@ pub(crate) async fn run_checkpoint(
         checkpoint_locked(&st, &why).await
     })
     .await
-    .map_err(|e| CheckpointError::Failed(crate::http_util::task_failed!(crate::telemetry::facade::TARGET_MGMT, "checkpoint", e).to_string()))?
+    .map_err(|e| {
+        CheckpointError::Failed(
+            crate::http_util::task_failed!(crate::telemetry::facade::TARGET_MGMT, "checkpoint", e).to_string(),
+        )
+    })?
 }
 
 async fn checkpoint_locked(state: &Arc<AppState>, reason: &str) -> Result<SnapshotInfo, CheckpointError> {
@@ -188,7 +190,9 @@ async fn checkpoint_locked(state: &Arc<AppState>, reason: &str) -> Result<Snapsh
         done
     })
     .await
-    .map_err(|e| crate::http_util::task_failed!(crate::telemetry::facade::TARGET_MGMT, "checkpoint copy", e).to_string())
+    .map_err(|e| {
+        crate::http_util::task_failed!(crate::telemetry::facade::TARGET_MGMT, "checkpoint copy", e).to_string()
+    })
     // The store's error can name a path; it goes to the log, and the event and the answer keep a fixed text.
     .and_then(|r| {
         r.map_err(|e| {
@@ -215,7 +219,8 @@ async fn checkpoint_locked(state: &Arc<AppState>, reason: &str) -> Result<Snapsh
             state.event_bus.publish(
                 HOST_CHECKPOINT_TOPIC,
                 "checkpoint-finished",
-                &crate::events::with_host_publisher(serde_json::json!({ "at": now_unix(), "ok": false, "error": e })).to_string(),
+                &crate::events::with_host_publisher(serde_json::json!({ "at": now_unix(), "ok": false, "error": e }))
+                    .to_string(),
             );
             Err(CheckpointError::Failed(e))
         }
@@ -283,10 +288,7 @@ pub(crate) fn prune_old(dir: &std::path::Path) {
     }
 }
 
-pub(crate) async fn admin_checkpoint(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-) -> Response {
+pub(crate) async fn admin_checkpoint(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     // Gate first (404 when off — deny-by-default, nothing to probe), then
     // authenticate, then the M3 anonymous-mutation rule, then the matcher —
     // the admin_reset flow exactly (ADR-0047).
@@ -329,18 +331,12 @@ pub(crate) async fn admin_checkpoint(
         ),
         // checkpoint-finished{ok:false} was already published — the world hears
         // failures too.
-        Err(CheckpointError::Busy(op)) => problem(
-            StatusCode::CONFLICT,
-            "conflict",
-            format!("a {op} is in progress; retry when it finishes"),
-            ROUTE,
-        ),
-        Err(CheckpointError::Failed(e)) => problem(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
-            format!("checkpoint failed: {e}"),
-            ROUTE,
-        ),
+        Err(CheckpointError::Busy(op)) => {
+            problem(StatusCode::CONFLICT, "conflict", format!("a {op} is in progress; retry when it finishes"), ROUTE)
+        }
+        Err(CheckpointError::Failed(e)) => {
+            problem(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("checkpoint failed: {e}"), ROUTE)
+        }
     }
 }
 

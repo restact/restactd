@@ -79,7 +79,6 @@
 //! Run with `cd host && RESTACT_REQUIRE_JS=1 cargo test --test
 //! adr0100_b6_c34_mgmt_invoke_egress_llm -- --test-threads=4`.
 
-
 use crate::site_pin;
 
 use crate::private_tempdir;
@@ -98,8 +97,7 @@ fn js_runner_path() -> Option<PathBuf> {
         }
     }
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let default =
-        manifest.join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+    let default = manifest.join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
     if default.exists() {
         Some(default)
     } else {
@@ -226,12 +224,7 @@ impl HostProc {
             std::thread::sleep(Duration::from_millis(50));
         }
         warm.warmed(&String::from_utf8_lossy(&stdout_log.lock().expect("log mutex")));
-        Self {
-            child,
-            base,
-            log,
-            _data: data,
-        }
+        Self { child, base, log, _data: data }
     }
 
     /// M-4: `GET /.well-known/restact` and assert `"mediated-egress"` is
@@ -242,7 +235,8 @@ impl HostProc {
         let disc = ureq::get(&format!("{}/.well-known/restact", self.base))
             .call()
             .unwrap_or_else(|e| panic!("GET /.well-known/restact: {e}"))
-            .into_body().read_to_string()
+            .into_body()
+            .read_to_string()
             .expect("discovery body as utf8");
         assert!(
             disc.contains("mediated-egress"),
@@ -336,8 +330,7 @@ fn make_secrets_mount() -> (tempfile::TempDir, String) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-            .expect("chmod secrets.json");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod secrets.json");
     }
     let url = format!("file:{}", path.display());
     (dir, url)
@@ -355,15 +348,8 @@ fn make_secrets_mount() -> (tempfile::TempDir, String) {
 /// var. The message is a fixed `.to_string()` (no interpolation), so the
 /// byte pin has no runtime-dependent suffix to account for.
 fn b6c34_egress_fatal_no_secrets_mount_stderr_byte_identical_and_exits_1() {
-    let (code, stderr) = run_to_exit(
-        &[("RESTACT_EGRESS_ALLOW", "api.example.com:443")],
-        Duration::from_secs(15),
-    );
-    assert_eq!(
-        code,
-        Some(1),
-        "a fatal egress boot config must exit(1); stderr so far:\n{stderr}"
-    );
+    let (code, stderr) = run_to_exit(&[("RESTACT_EGRESS_ALLOW", "api.example.com:443")], Duration::from_secs(15));
+    assert_eq!(code, Some(1), "a fatal egress boot config must exit(1); stderr so far:\n{stderr}");
     let expected = "error: RESTACT_EGRESS_ALLOW is set but no secrets mount is in service — a \
                      destination allowlist with nothing to splice is a misconfiguration. \
                          Configure RESTACT_SECRETS_URL + RESTACT_SECRETS_MOUNT, \
@@ -413,12 +399,7 @@ fn b6c34_egress_loopback_warning_stderr_byte_identical() {
 /// Shared assertion, copied from cluster 1's own harness: under
 /// `RESTACT_LOG_FORMAT=json`, find the FIRST line whose parsed `message`
 /// equals `expected_message` and assert its `target`/`level`.
-fn assert_json_line(
-    stderr: &str,
-    expected_message: &str,
-    expected_target: &str,
-    expected_level: &str,
-) {
+fn assert_json_line(stderr: &str, expected_message: &str, expected_target: &str, expected_level: &str) {
     let mut found = None;
     for line in stderr.lines() {
         if line.starts_with("telemetry:") {
@@ -438,14 +419,8 @@ fn assert_json_line(
              stderr:\n{stderr}"
         )
     });
-    assert_eq!(
-        v["target"], expected_target,
-        "wrong target for {expected_message:?}: {v}"
-    );
-    assert_eq!(
-        v["level"], expected_level,
-        "wrong level for {expected_message:?}: {v}"
-    );
+    assert_eq!(v["target"], expected_target, "wrong target for {expected_message:?}: {v}");
+    assert_eq!(v["level"], expected_level, "wrong level for {expected_message:?}: {v}");
 }
 
 const FATAL_MSG: &str = "error: RESTACT_EGRESS_ALLOW is set but no secrets mount is in service — \
@@ -459,10 +434,7 @@ const WARN_MSG: &str = "warning: RESTACT_EGRESS_ALLOW_LOOPBACK is set — the ho
 
 fn b6c34_json_format_egress_fatal_is_an_error_event_on_restact_egress() {
     let (code, stderr) = run_to_exit(
-        &[
-            ("RESTACT_EGRESS_ALLOW", "api.example.com:443"),
-            ("RESTACT_LOG_FORMAT", "json"),
-        ],
+        &[("RESTACT_EGRESS_ALLOW", "api.example.com:443"), ("RESTACT_LOG_FORMAT", "json")],
         Duration::from_secs(15),
     );
     assert_eq!(code, Some(1), "stderr so far:\n{stderr}");
@@ -527,10 +499,7 @@ fn b6c34_restact_log_error_hides_the_warn_level_loopback_warning() {
 /// reached the code path).
 fn b6c34_restact_log_error_does_not_hide_the_error_level_egress_fatal_line() {
     let (code, stderr) = run_to_exit(
-        &[
-            ("RESTACT_EGRESS_ALLOW", "api.example.com:443"),
-            ("RESTACT_LOG", "error"),
-        ],
+        &[("RESTACT_EGRESS_ALLOW", "api.example.com:443"), ("RESTACT_LOG", "error")],
         Duration::from_secs(15),
     );
     assert_eq!(code, Some(1), "stderr so far:\n{stderr}");
@@ -562,9 +531,8 @@ fn count_production_eprintln(rel: &str) -> Vec<String> {
             }
             continue;
         }
-        let next_is_inline_mod = lines
-            .get(lineno + 1)
-            .is_some_and(|n| n.starts_with("mod ") && n.trim_end().ends_with('{'));
+        let next_is_inline_mod =
+            lines.get(lineno + 1).is_some_and(|n| n.starts_with("mod ") && n.trim_end().ends_with('{'));
         if *line == "#[cfg(test)]" && next_is_inline_mod {
             in_test_mod = true;
             continue;
@@ -578,12 +546,7 @@ fn count_production_eprintln(rel: &str) -> Vec<String> {
 
 fn b6c34_zero_eprintln_remains_in_mgmt_invoke_egress_llm_production_code() {
     let mut offenders = Vec::new();
-    for f in [
-        "src/management.rs",
-        "src/invoke.rs",
-        "src/egress.rs",
-        "src/llm.rs",
-    ] {
+    for f in ["src/management.rs", "src/invoke.rs", "src/egress.rs", "src/llm.rs"] {
         offenders.extend(count_production_eprintln(f));
     }
     assert!(
@@ -602,9 +565,8 @@ fn b6c34_zero_eprintln_remains_in_mgmt_invoke_egress_llm_production_code() {
 // ═════════════════════════════════════════════════════════════════════════
 
 fn b6c34_not_independently_driven_sites_keep_their_message_text() {
-    let invoke =
-        std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/invoke.rs"))
-            .expect("read invoke.rs");
+    let invoke = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/invoke.rs"))
+        .expect("read invoke.rs");
     assert!(
         invoke.contains("{} capped route_reads={} (MAX_TRACKED_READS exceeded; header omitted)"),
         "invoke.rs:590's message text must survive the conversion verbatim (needs 4096+ \
@@ -648,28 +610,12 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
         target: "TARGET_INVOKE",
         args: "crate::telemetry::facade::LOG_READ_SET, filtered.len()",
     },
-    site_pin::SitePin {
-        file: "src/egress.rs",
-        fragment: "{msg}",
-        level: "error",
-        target: "TARGET_EGRESS",
-        args: "",
-    },
-    site_pin::SitePin {
-        file: "src/egress.rs",
-        fragment: "{w}",
-        level: "warn",
-        target: "TARGET_EGRESS",
-        args: "",
-    },
+    site_pin::SitePin { file: "src/egress.rs", fragment: "{msg}", level: "error", target: "TARGET_EGRESS", args: "" },
+    site_pin::SitePin { file: "src/egress.rs", fragment: "{w}", level: "warn", target: "TARGET_EGRESS", args: "" },
 ];
 
 fn b6c34_every_non_audit_site_has_pinned_level_target_and_args() {
-    assert_eq!(
-        SITE_TABLE.len(),
-        4,
-        "the brief names 4 non-audit sites for clusters 3-4"
-    );
+    assert_eq!(SITE_TABLE.len(), 4, "the brief names 4 non-audit sites for clusters 3-4");
     let failures = site_pin::check_sites(SITE_TABLE);
     assert!(
         failures.is_empty(),
@@ -712,11 +658,7 @@ const AUDIT_SITE_TABLE: &[site_pin::AuditSitePin] = &[
 ];
 
 fn b6c34_audit_sites_are_info_level_on_their_guest_audit_targets() {
-    assert_eq!(
-        AUDIT_SITE_TABLE.len(),
-        2,
-        "the brief names 2 audit sites for cluster 4"
-    );
+    assert_eq!(AUDIT_SITE_TABLE.len(), 2, "the brief names 2 audit sites for cluster 4");
     let failures = site_pin::check_audit_sites(AUDIT_SITE_TABLE);
     assert!(
         failures.is_empty(),
@@ -733,10 +675,8 @@ fn b6c34_audit_sites_are_info_level_on_their_guest_audit_targets() {
 // ═════════════════════════════════════════════════════════════════════════
 
 fn b6c34_facade_mints_the_five_new_target_constants() {
-    let facade = std::fs::read_to_string(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/telemetry/facade.rs"),
-    )
-    .expect("read src/telemetry/facade.rs");
+    let facade = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/telemetry/facade.rs"))
+        .expect("read src/telemetry/facade.rs");
     let expected = [
         ("TARGET_MGMT", "restact.mgmt"),
         ("TARGET_INVOKE", "restact.invoke"),

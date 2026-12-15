@@ -164,7 +164,6 @@
 //! through the SAME js-runner artifact every sibling cluster's own harness
 //! uses).
 
-
 /// The test client: 4xx/5xx come back as ordinary responses (ureq 3 would otherwise turn them
 /// into an `Err` that drops the body), and no proxy variable is honoured.
 fn http() -> ureq::Agent {
@@ -533,12 +532,10 @@ fn b6c6_data_dir_unwritable_fatal_byte_pinned_os_error_masked_exits_nonzero() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))
-            .expect("chmod 0 the locked dir");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("chmod 0 the locked dir");
     }
     let locked_str = locked.display().to_string();
-    let (code, stderr) =
-        run_to_exit(&[("RESTACT_DATA_DIR", locked_str.as_str())], Duration::from_secs(15));
+    let (code, stderr) = run_to_exit(&[("RESTACT_DATA_DIR", locked_str.as_str())], Duration::from_secs(15));
 
     #[cfg(unix)]
     {
@@ -554,22 +551,19 @@ fn b6c6_data_dir_unwritable_fatal_byte_pinned_os_error_masked_exits_nonzero() {
          stderr:\n{stderr}"
     );
     let masked: Vec<String> = stderr.lines().map(mask_os_error_code).collect();
-    let expected_first =
-        data_dir_open_fatal_first_line(&locked_str, "Permission denied (os error #)");
+    let expected_first = data_dir_open_fatal_first_line(&locked_str, "Permission denied (os error #)");
     let expected_second = data_dir_open_fatal_second_line();
-    let first_idx = masked.iter().position(|l| *l == expected_first).unwrap_or_else(|| {
-        panic!("expected line {expected_first:?}; masked stderr:\n{masked:#?}\nraw:\n{stderr}")
-    });
+    let first_idx = masked
+        .iter()
+        .position(|l| *l == expected_first)
+        .unwrap_or_else(|| panic!("expected line {expected_first:?}; masked stderr:\n{masked:#?}\nraw:\n{stderr}"));
     let second_idx = masked.iter().position(|l| l == expected_second).unwrap_or_else(|| {
         panic!(
             "expected the byte-identical second line {expected_second:?}; masked \
              stderr:\n{masked:#?}\nraw:\n{stderr}"
         )
     });
-    assert!(
-        first_idx < second_idx,
-        "the two fatal lines must appear in EMISSION order; masked stderr:\n{masked:#?}"
-    );
+    assert!(first_idx < second_idx, "the two fatal lines must appear in EMISSION order; masked stderr:\n{masked:#?}");
 }
 
 /// The F-2 amendment, case 1: a PRESENT-but-corrupt `deployments.json` is also a
@@ -589,23 +583,20 @@ fn b6c6_data_dir_corrupt_deployments_manifest_fatal_exits_nonzero_no_echo_no_ove
     std::fs::write(&manifest_path, &corrupt).expect("seed a corrupt deployments.json");
     let data_dir = data.path().display().to_string();
 
-    let (code, stderr) =
-        run_to_exit(&[("RESTACT_DATA_DIR", data_dir.as_str())], Duration::from_secs(15));
+    let (code, stderr) = run_to_exit(&[("RESTACT_DATA_DIR", data_dir.as_str())], Duration::from_secs(15));
 
-    assert_eq!(
-        code,
-        Some(1),
-        "a corrupt-but-present deployments.json must be a fatal boot refusal; stderr:\n{stderr}"
-    );
+    assert_eq!(code, Some(1), "a corrupt-but-present deployments.json must be a fatal boot refusal; stderr:\n{stderr}");
     let manifest_path_str = manifest_path.display().to_string();
     let expected_prefix = format!("fatal: cannot open RESTACT_DATA_DIR={data_dir}: ");
-    let line = stderr.lines().find(|l| l.starts_with(&expected_prefix)).unwrap_or_else(|| {
-        panic!("expected a line starting with {expected_prefix:?}; full stderr:\n{stderr}")
-    });
+    let line = stderr
+        .lines()
+        .find(|l| l.starts_with(&expected_prefix))
+        .unwrap_or_else(|| panic!("expected a line starting with {expected_prefix:?}; full stderr:\n{stderr}"));
     assert!(
-        line.contains(&manifest_path_str) && line.contains("is corrupt (") && line.contains(
-            "error at line"
-        ) && line.contains("column"),
+        line.contains(&manifest_path_str)
+            && line.contains("is corrupt (")
+            && line.contains("error at line")
+            && line.contains("column"),
         "the fatal line must name the manifest's path, the serde error's category, and its \
          line/column; got: {line:?}"
     );
@@ -614,10 +605,7 @@ fn b6c6_data_dir_corrupt_deployments_manifest_fatal_exits_nonzero_no_echo_no_ove
         "the fatal line must never echo the manifest's own stored bytes; full stderr:\n{stderr}"
     );
     let after = std::fs::read(&manifest_path).expect("read manifest after refused boot");
-    assert_eq!(
-        after, corrupt,
-        "a refused boot must leave the corrupt manifest byte-for-byte untouched"
-    );
+    assert_eq!(after, corrupt, "a refused boot must leave the corrupt manifest byte-for-byte untouched");
 }
 
 /// M-3: the corrupt-deployments-manifest fatal pair's JSON
@@ -627,8 +615,7 @@ fn b6c6_data_dir_corrupt_deployments_manifest_fatal_exits_nonzero_no_echo_no_ove
 /// test's own tempdir path), so it is matched by PREFIX against the parsed
 /// JSON `message` field rather than `assert_json_line`'s exact-equality
 /// helper; the second (fully static) line uses that helper directly.
-fn b6c6_json_format_data_dir_corrupt_deployments_manifest_fatal_is_an_error_event_on_restact_boot(
-) {
+fn b6c6_json_format_data_dir_corrupt_deployments_manifest_fatal_is_an_error_event_on_restact_boot() {
     let data = private_tempdir::private_tempdir();
     std::fs::create_dir_all(data.path().join("store")).expect("mkdir store");
     let manifest_path = data.path().join("store").join("deployments.json");
@@ -645,12 +632,8 @@ fn b6c6_json_format_data_dir_corrupt_deployments_manifest_fatal_is_an_error_even
     let first = stderr
         .lines()
         .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .find(|v| {
-            v.get("message").and_then(|m| m.as_str()).is_some_and(|m| m.starts_with(&expected_prefix))
-        })
-        .unwrap_or_else(|| {
-            panic!("no JSON line's message started with {expected_prefix:?}; full stderr:\n{stderr}")
-        });
+        .find(|v| v.get("message").and_then(|m| m.as_str()).is_some_and(|m| m.starts_with(&expected_prefix)))
+        .unwrap_or_else(|| panic!("no JSON line's message started with {expected_prefix:?}; full stderr:\n{stderr}"));
     assert_eq!(first["target"], "restact.boot", "wrong target for the data-dir-open line: {first}");
     assert_eq!(first["level"], "ERROR", "wrong level for the data-dir-open line: {first}");
     assert_json_line(&stderr, data_dir_open_fatal_second_line(), "restact.boot", "ERROR");
@@ -673,8 +656,7 @@ fn b6c6_data_dir_corrupt_registrations_manifest_fatal_exits_nonzero_no_echo_no_o
     std::fs::write(&regs_path, &corrupt).expect("seed a corrupt registrations.json");
     let data_dir = data.path().display().to_string();
 
-    let (code, stderr) =
-        run_to_exit(&[("RESTACT_DATA_DIR", data_dir.as_str())], Duration::from_secs(15));
+    let (code, stderr) = run_to_exit(&[("RESTACT_DATA_DIR", data_dir.as_str())], Duration::from_secs(15));
 
     assert_eq!(
         code,
@@ -683,13 +665,15 @@ fn b6c6_data_dir_corrupt_registrations_manifest_fatal_exits_nonzero_no_echo_no_o
     );
     let regs_path_str = regs_path.display().to_string();
     let expected_prefix = format!("fatal: cannot open RESTACT_DATA_DIR={data_dir}: ");
-    let line = stderr.lines().find(|l| l.starts_with(&expected_prefix)).unwrap_or_else(|| {
-        panic!("expected a line starting with {expected_prefix:?}; full stderr:\n{stderr}")
-    });
+    let line = stderr
+        .lines()
+        .find(|l| l.starts_with(&expected_prefix))
+        .unwrap_or_else(|| panic!("expected a line starting with {expected_prefix:?}; full stderr:\n{stderr}"));
     assert!(
-        line.contains(&regs_path_str) && line.contains("is corrupt (") && line.contains(
-            "error at line"
-        ) && line.contains("column"),
+        line.contains(&regs_path_str)
+            && line.contains("is corrupt (")
+            && line.contains("error at line")
+            && line.contains("column"),
         "the fatal line must name the manifest's path, the serde error's category, and its \
          line/column; got: {line:?}"
     );
@@ -698,10 +682,7 @@ fn b6c6_data_dir_corrupt_registrations_manifest_fatal_exits_nonzero_no_echo_no_o
         "the fatal line must never echo the manifest's own stored bytes; full stderr:\n{stderr}"
     );
     let after = std::fs::read(&regs_path).expect("read manifest after refused boot");
-    assert_eq!(
-        after, corrupt,
-        "a refused boot must leave the corrupt manifest byte-for-byte untouched"
-    );
+    assert_eq!(after, corrupt, "a refused boot must leave the corrupt manifest byte-for-byte untouched");
 }
 
 /// M-3: a corrupt (unparseable) `format.json` is ALSO an
@@ -716,18 +697,14 @@ fn b6c6_data_dir_corrupt_format_json_fatal_exits_nonzero() {
         .expect("seed an unparseable format.json");
     let data_dir = data.path().display().to_string();
 
-    let (code, stderr) =
-        run_to_exit(&[("RESTACT_DATA_DIR", data_dir.as_str())], Duration::from_secs(15));
+    let (code, stderr) = run_to_exit(&[("RESTACT_DATA_DIR", data_dir.as_str())], Duration::from_secs(15));
 
-    assert_eq!(
-        code,
-        Some(1),
-        "an unparseable format.json must be a fatal boot refusal; stderr:\n{stderr}"
-    );
+    assert_eq!(code, Some(1), "an unparseable format.json must be a fatal boot refusal; stderr:\n{stderr}");
     let expected_prefix = format!("fatal: cannot open RESTACT_DATA_DIR={data_dir}: ");
-    let line = stderr.lines().find(|l| l.starts_with(&expected_prefix)).unwrap_or_else(|| {
-        panic!("expected a line starting with {expected_prefix:?}; full stderr:\n{stderr}")
-    });
+    let line = stderr
+        .lines()
+        .find(|l| l.starts_with(&expected_prefix))
+        .unwrap_or_else(|| panic!("expected a line starting with {expected_prefix:?}; full stderr:\n{stderr}"));
     assert!(
         line.contains("unparseable format.json"),
         "the fatal line must name the format.json parse failure; got: {line:?}"
@@ -887,11 +864,7 @@ fn b6c6_database_url_set_without_postgres_feature_fatal_byte_identical() {
 fn b6c6_shutdown_signal_notice_byte_identical_on_real_sigterm() {
     let host = HostProc::start(&[]);
     let pid = host.pid();
-    let status = Command::new("kill")
-        .arg("-TERM")
-        .arg(pid.to_string())
-        .status()
-        .expect("run `kill -TERM <pid>`");
+    let status = Command::new("kill").arg("-TERM").arg(pid.to_string()).status().expect("run `kill -TERM <pid>`");
     assert!(status.success(), "`kill -TERM {pid}` itself must succeed");
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -980,11 +953,7 @@ fn b6c6_lock_establishment_fatal_pair_byte_pinned_and_exits_nonzero() {
         &[("RESTACT_ISOLATION", "process"), ("RESTACT_DATA_DIR", data_dir.as_str())],
         Duration::from_secs(30),
     );
-    assert_eq!(
-        code,
-        Some(1),
-        "the lock-establishment failure must be a fatal boot refusal; stderr:\n{stderr}"
-    );
+    assert_eq!(code, Some(1), "the lock-establishment failure must be a fatal boot refusal; stderr:\n{stderr}");
     let masked: Vec<String> = stderr.lines().map(mask_os_error_code).collect();
     let expected_first = lock_establishment_fatal_first_line(&data_dir);
     let expected_second = lock_establishment_fatal_second_line();
@@ -1024,7 +993,8 @@ fn b6c6_stripe_seed_fatal_pair_gives_the_seed_remedy_and_exits_nonzero() {
     );
     let second = "       The lock-stripe seed must be a 32-byte regular file owned by the server's user with an owner-only mode; a worker never creates it. Fix its mode or owner, or delete it while no restactd process on the data directory is running, and the next boot creates a new one.";
     let lines: Vec<&str> = stderr.lines().collect();
-    let a = lines.iter().position(|l| l.starts_with(&first)).unwrap_or_else(|| panic!("no first line; stderr:\n{stderr}"));
+    let a =
+        lines.iter().position(|l| l.starts_with(&first)).unwrap_or_else(|| panic!("no first line; stderr:\n{stderr}"));
     let b = lines.iter().position(|l| *l == second).unwrap_or_else(|| panic!("no second line; stderr:\n{stderr}"));
     assert!(a < b, "emission order; stderr:\n{stderr}");
     assert!(!stderr.contains("unset RESTACT_ISOLATION"), "wrong remedy; stderr:\n{stderr}");
@@ -1036,11 +1006,7 @@ fn b6c6_json_format_lock_establishment_fatal_pair_are_error_events_on_restact_bo
     std::fs::write(data.path().join("locks"), b"not a directory").expect("seed a regular `locks` file");
     let data_dir = data.path().display().to_string();
     let (code, stderr) = run_to_exit(
-        &[
-            ("RESTACT_ISOLATION", "process"),
-            ("RESTACT_DATA_DIR", data_dir.as_str()),
-            ("RESTACT_LOG_FORMAT", "json"),
-        ],
+        &[("RESTACT_ISOLATION", "process"), ("RESTACT_DATA_DIR", data_dir.as_str()), ("RESTACT_LOG_FORMAT", "json")],
         Duration::from_secs(30),
     );
     assert_eq!(code, Some(1), "stderr:\n{stderr}");
@@ -1054,12 +1020,8 @@ fn b6c6_json_format_lock_establishment_fatal_pair_are_error_events_on_restact_bo
     let first = stderr
         .lines()
         .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .find(|v| {
-            v.get("message").and_then(|m| m.as_str()).is_some_and(|m| m.starts_with(&expected_prefix))
-        })
-        .unwrap_or_else(|| {
-            panic!("no JSON line's message started with {expected_prefix:?}; full stderr:\n{stderr}")
-        });
+        .find(|v| v.get("message").and_then(|m| m.as_str()).is_some_and(|m| m.starts_with(&expected_prefix)))
+        .unwrap_or_else(|| panic!("no JSON line's message started with {expected_prefix:?}; full stderr:\n{stderr}"));
     assert_eq!(first["target"], "restact.boot", "wrong target for the lock-establishment line: {first}");
     assert_eq!(first["level"], "ERROR", "wrong level for the lock-establishment line: {first}");
     assert_json_line(&stderr, lock_establishment_fatal_second_line(), "restact.boot", "ERROR");
@@ -1152,8 +1114,7 @@ fn b6c6_oidc_partially_configured_warning_byte_identical() {
 /// thing this path reaches before the JWKS-unreachable rejection) never
 /// looks at it, matching this crate's own `oidc.rs` test convention.
 fn send_sentinel_oidc_bearer(host: &HostProc) -> u16 {
-    let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .encode(r#"{"alg":"RS256","kid":"c6-SENTINEL-KID"}"#);
+    let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256","kid":"c6-SENTINEL-KID"}"#);
     let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .encode(r#"{"iss":"c6-SENTINEL-ISS","aud":"c6-SENTINEL-AUD","sub":"c6-SENTINEL-SUB"}"#);
     let token = format!("{header}.{payload}.");
@@ -1212,12 +1173,12 @@ fn b6c6_json_format_oidc_rejected_token_sentinel_never_echoed_is_a_warn_event_on
     let expected_prefix = "auth: OIDC rejected token: jwks unavailable: fetch: \
                             http://localhost:1/jwks: Connection Failed: Connect error: \
                             Connection refused (os error ";
-    let found = stderr.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).find(|v| {
-        v.get("message").and_then(|m| m.as_str()).is_some_and(|m| m.starts_with(expected_prefix))
-    });
-    let v = found.unwrap_or_else(|| {
-        panic!("no JSON line's message started with {expected_prefix:?}; full stderr:\n{stderr}")
-    });
+    let found = stderr
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|v| v.get("message").and_then(|m| m.as_str()).is_some_and(|m| m.starts_with(expected_prefix)));
+    let v = found
+        .unwrap_or_else(|| panic!("no JSON line's message started with {expected_prefix:?}; full stderr:\n{stderr}"));
     assert_eq!(v["target"], "restact.auth", "wrong target: {v}");
     assert_eq!(v["level"], "WARN", "wrong level: {v}");
 }
@@ -1320,7 +1281,8 @@ impl PipedHostProc {
 
     fn deploy_js(&self, route: &str, kind: &str, src: &str) -> u16 {
         let url = format!("{}/v1/modules", self.base);
-        let req = http().post(&url)
+        let req = http()
+            .post(&url)
             .header("Content-Type", "text/javascript")
             .query("verb", route)
             .query("kind", kind)
@@ -1370,8 +1332,7 @@ impl Drop for PipedHostProc {
 fn b6c6_coordinator_locks_worker_reachable_never_leaks_to_parent_stdout() {
     let runner_path = {
         let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let default =
-            manifest.join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+        let default = manifest.join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
         if let Ok(p) = std::env::var("RESTACT_JS_RUNNER_WASM") {
             let pb = PathBuf::from(p);
             if pb.exists() {
@@ -1491,10 +1452,8 @@ fn b6c6_json_format_trusted_header_oidc_warning_is_a_warn_event_on_restact_boot(
 }
 
 fn b6c6_json_format_governed_creation_fatal_is_an_error_event_on_restact_boot() {
-    let (code, stderr) = run_to_exit(
-        &[("RESTACT_GOVERNED_CREATION", "1"), ("RESTACT_LOG_FORMAT", "json")],
-        Duration::from_secs(30),
-    );
+    let (code, stderr) =
+        run_to_exit(&[("RESTACT_GOVERNED_CREATION", "1"), ("RESTACT_LOG_FORMAT", "json")], Duration::from_secs(30));
     assert_eq!(code, Some(1), "stderr:\n{stderr}");
     assert_json_line(&stderr, governed_creation_fatal_line(), "restact.boot", "ERROR");
 }
@@ -1772,14 +1731,10 @@ fn b6c6_every_site_has_pinned_level_target_and_args() {
 // ═════════════════════════════════════════════════════════════════════════
 
 fn b6c6_facade_mints_the_new_target_constants() {
-    let facade =
-        std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/telemetry/facade.rs"))
-            .expect("read src/telemetry/facade.rs");
-    let expected = [
-        ("TARGET_BOOT", "restact.boot"),
-        ("TARGET_LIFECYCLE", "restact.lifecycle"),
-        ("TARGET_AUTH", "restact.auth"),
-    ];
+    let facade = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/telemetry/facade.rs"))
+        .expect("read src/telemetry/facade.rs");
+    let expected =
+        [("TARGET_BOOT", "restact.boot"), ("TARGET_LIFECYCLE", "restact.lifecycle"), ("TARGET_AUTH", "restact.auth")];
     let mut missing = Vec::new();
     for (name, value) in expected {
         let needle = format!("pub(crate) const {name}: &str = \"{value}\";");
@@ -1818,9 +1773,8 @@ fn count_production_eprintln(rel: &str) -> Vec<String> {
             }
             continue;
         }
-        let next_is_inline_mod = lines
-            .get(lineno + 1)
-            .is_some_and(|n| n.starts_with("mod ") && n.trim_end().ends_with('{'));
+        let next_is_inline_mod =
+            lines.get(lineno + 1).is_some_and(|n| n.starts_with("mod ") && n.trim_end().ends_with('{'));
         if *line == "#[cfg(test)]" && next_is_inline_mod {
             in_test_mod = true;
             continue;
@@ -1842,10 +1796,8 @@ fn b6c6_eprintln_allowlist_is_exactly_p_and_register_route() {
         "restact: register_route ignored — invalid HTTP method {method:?}",
         "restact: register_route ignored — unsupported method {parsed}",
     ];
-    let unexpected: Vec<&String> = offenders
-        .iter()
-        .filter(|line| !allowlisted_substrings.iter().any(|a| line.contains(a)))
-        .collect();
+    let unexpected: Vec<&String> =
+        offenders.iter().filter(|line| !allowlisted_substrings.iter().any(|a| line.contains(a))).collect();
     assert!(
         unexpected.is_empty(),
         "ADR-0100 B.6 cluster 6: every `eprintln!` in src/lib.rs production code EXCEPT the P \
@@ -1962,9 +1914,7 @@ fn adr0100_b6_c6_lib_boot_batch_07() {
 
 #[test]
 fn adr0100_b6_c6_lib_boot_batch_08() {
-    batch!(
-        b6c6_eprintln_allowlist_is_exactly_p_and_register_route,
-    );
+    batch!(b6c6_eprintln_allowlist_is_exactly_p_and_register_route,);
 }
 
 #[cfg(feature = "postgres")]

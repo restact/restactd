@@ -29,7 +29,11 @@ pub fn run_in_fresh_process(test_path: &str, body: impl FnOnce()) {
     }
     // no-first-compile-lock: the child only runs the in-process body, it never compiles a component
     let exe = std::env::current_exe().expect("current_exe");
-    let out = Command::new(exe).args(["--exact", test_path, "--nocapture", "--test-threads=1"]).env(CHILD_MARKER, "1").output().expect("re-exec test binary");
+    let out = Command::new(exe)
+        .args(["--exact", test_path, "--nocapture", "--test-threads=1"])
+        .env(CHILD_MARKER, "1")
+        .output()
+        .expect("re-exec test binary");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         out.status.success(),
@@ -38,5 +42,8 @@ pub fn run_in_fresh_process(test_path: &str, body: impl FnOnce()) {
         String::from_utf8_lossy(&out.stderr),
     );
     assert_ran_one(test_path, &stdout);
-    assert!(stdout.contains("1 passed; 0 failed"), "fresh-process child {test_path} did not report 1 passed:\n{stdout}");
+    assert!(
+        stdout.contains("1 passed; 0 failed"),
+        "fresh-process child {test_path} did not report 1 passed:\n{stdout}"
+    );
 }

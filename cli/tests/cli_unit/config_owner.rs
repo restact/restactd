@@ -32,22 +32,14 @@ fn another_user_is_not_trusted() {
 #[test]
 fn a_writable_config_is_refused_even_when_the_owner_is_trusted() {
     for mode in [0o664, 0o662, 0o646, 0o620] {
-        let meta = FileMeta {
-            mode,
-            owner_is_self: owner_is_trusted(0, 1000),
-        };
-        let e = check_config_file(Path::new("/etc/restact/config.toml"), meta)
-            .unwrap_err()
-            .to_string();
+        let meta = FileMeta { mode, owner_is_self: owner_is_trusted(0, 1000) };
+        let e = check_config_file(Path::new("/etc/restact/config.toml"), meta).unwrap_err().to_string();
         assert!(e.contains("chmod"), "{mode:o}: {e}");
     }
 }
 
 #[test]
 fn a_root_owned_private_config_passes() {
-    let meta = FileMeta {
-        mode: 0o100644,
-        owner_is_self: owner_is_trusted(0, 1000),
-    };
+    let meta = FileMeta { mode: 0o100644, owner_is_self: owner_is_trusted(0, 1000) };
     check_config_file(Path::new("/etc/restact/config.toml"), meta).unwrap();
 }

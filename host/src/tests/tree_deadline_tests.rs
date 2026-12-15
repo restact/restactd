@@ -12,7 +12,7 @@ use crate::auth::Principal;
 use crate::executors::Executor;
 use crate::process_exec::ProcessExecutor;
 use crate::store::{FsStore, MemStore, Store as _};
-use crate::tests::wasi_wall_tests::{bounded, wait_opts, MARGIN};
+use crate::tests::wasi_wall_tests::{bounded, setup, wait_opts, MARGIN};
 use crate::wasm_exec::{DeployOptions, InvokeError, Limits, VerbKind, WasmtimeExecutor};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -36,7 +36,13 @@ pub(crate) enum Late {
 }
 
 /// [`chain_component`] that, after its waits and before it composes, makes the `late` call.
-pub(crate) fn chain_component_late(pre_ms: u64, repeat: usize, child: Option<&str>, write: bool, late: Late) -> Vec<u8> {
+pub(crate) fn chain_component_late(
+    pre_ms: u64,
+    repeat: usize,
+    child: Option<&str>,
+    write: bool,
+    late: Late,
+) -> Vec<u8> {
     let compose_import = if child.is_some() {
         r#"(import "rest-act:plugin/compose@0.1.0" (instance $comp
     (type $e (record (field "code" string) (field "message" string)))
@@ -45,7 +51,11 @@ pub(crate) fn chain_component_late(pre_ms: u64, repeat: usize, child: Option<&st
     } else {
         ""
     };
-    let set_export = if write { r#"(export "set" (func (param "name" string) (param "value" $pv2) (result (result (error $e2)))))"# } else { "" };
+    let set_export = if write {
+        r#"(export "set" (func (param "name" string) (param "value" $pv2) (result (result (error $e2)))))"#
+    } else {
+        ""
+    };
     let set_at_export = if late == Late::SetAt {
         r#"(export "set-at" (func (param "path" string) (param "name" string) (param "value" $pv2) (result (result (error $e2)))))"#
     } else {
@@ -65,9 +75,12 @@ pub(crate) fn chain_component_late(pre_ms: u64, repeat: usize, child: Option<&st
         String::new()
     };
     let lower_of = |core: &str, inst: &str, func: &str| {
-        format!(r#"(core func ${core} (canon lower (func ${inst} "{func}") (memory (core memory $libc "memory")) (realloc (core func $libc "realloc"))))"#)
+        format!(
+            r#"(core func ${core} (canon lower (func ${inst} "{func}") (memory (core memory $libc "memory")) (realloc (core func $libc "realloc"))))"#
+        )
     };
-    let (mut obj_lower, mut obj_core_import, mut obj_core_with, mut obj_call) = (String::new(), String::new(), String::new(), String::new());
+    let (mut obj_lower, mut obj_core_import, mut obj_core_with, mut obj_call) =
+        (String::new(), String::new(), String::new(), String::new());
     if write {
         obj_lower += &lower_of("oset", "obj", "set");
         obj_core_import += r#"(import "h" "set" (func $set (param i32 i32 i32 i32 i32 i32)))"#;
@@ -110,7 +123,11 @@ pub(crate) fn chain_component_late(pre_ms: u64, repeat: usize, child: Option<&st
         None => Default::default(),
     };
     let data = format!(r#"{data} (data (i32.const 3000) "titlev") (data (i32.const 3100) "wfping")"#);
-    let sleep = if pre_ms > 0 { format!("i64.const {} call $sub call $block ", pre_ms * 1_000_000).repeat(repeat) } else { String::new() };
+    let sleep = if pre_ms > 0 {
+        format!("i64.const {} call $sub call $block ", pre_ms * 1_000_000).repeat(repeat)
+    } else {
+        String::new()
+    };
     let src = format!(
         r#"(component
   (import "wasi:io/poll@0.2.0" (instance $poll
@@ -198,7 +215,8 @@ fn run_tree_n(what: &'static str, frames: Vec<Frame>, repeat: usize) -> Vec<Outc
     bounded(what, move |_rt| {
         let dir = tempfile::tempdir().unwrap();
         let inproc: Arc<dyn Executor> = Arc::new(WasmtimeExecutor::new(Arc::new(MemStore::new())).unwrap());
-        let inner = WasmtimeExecutor::new(Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap())).unwrap();
+        let inner =
+            WasmtimeExecutor::new(Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap())).unwrap();
         let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         pe.set_confinement(None);
         FsStore::open(crate::store::fs_store_root(dir.path())).unwrap().page_token_key(&[7u8; 32]).unwrap();
@@ -208,9 +226,12 @@ fn run_tree_n(what: &'static str, frames: Vec<Frame>, repeat: usize) -> Vec<Outc
         let process: Arc<dyn Executor> = Arc::new(pe);
         let mut res = Vec::new();
         for (name, exec) in [("in-process", inproc), ("process-isolation", process)] {
-            for (route, wall, pre, child) in frames.iter().rev() {
-                exec.deploy(route, &chain_component(*pre, repeat, *child, false), opts(*wall, *child, false)).unwrap_or_else(|e| panic!("{what} / {name}: deploy {route}: {e:?}"));
-            }
+            setup(|| {
+                for (route, wall, pre, child) in frames.iter().rev() {
+                    exec.deploy(route, &chain_component(*pre, repeat, *child, false), opts(*wall, *child, false))
+                        .unwrap_or_else(|e| panic!("{what} / {name}: deploy {route}: {e:?}"));
+                }
+            });
             let t = Instant::now();
             let r = exec.invoke(frames[0].0, Some(VerbKind::Action), &Principal::anonymous(), Vec::new());
             res.push((name, r, t.elapsed()));
@@ -222,7 +243,10 @@ fn run_tree_n(what: &'static str, frames: Vec<Frame>, repeat: usize) -> Vec<Outc
 /// Sanity: the fixtures link, compose and finish when nothing is near a wall. Without this a
 /// broken fixture would turn every timeout cell below into a vacuous pass.
 fn fixture_chain_completes_when_within_every_wall() {
-    let out = run_tree("fixture sanity", vec![("wl:r", 5_000, 50, Some("wl:m")), ("wl:m", 5_000, 50, Some("wl:l")), ("wl:l", 5_000, 50, None)]);
+    let out = run_tree(
+        "fixture sanity",
+        vec![("wl:r", 5_000, 50, Some("wl:m")), ("wl:m", 5_000, 50, Some("wl:l")), ("wl:l", 5_000, 50, None)],
+    );
     for (name, r, took) in &out {
         assert!(r.is_ok(), "{name}: the fixture chain must succeed, got {r:?}");
         assert!(*took >= Duration::from_millis(140), "{name}: all three sleeps must have run, took {took:?}");
@@ -255,7 +279,8 @@ fn a_child_with_a_larger_wall_is_cut_at_the_root_deadline() {
 /// (c) A child whose own wall (400 ms) is below the time left in the tree (20 s) times out at its
 /// own wall; it would sleep 8 s.
 fn a_child_with_a_smaller_wall_still_times_out_at_its_own_wall() {
-    let out = run_tree("smaller child wall", vec![("wl:r", 20_000, 0, Some("wl:short")), ("wl:short", 400, 8_000, None)]);
+    let out =
+        run_tree("smaller child wall", vec![("wl:r", 20_000, 0, Some("wl:short")), ("wl:short", 400, 8_000, None)]);
     for (name, r, took) in out {
         assert!(is_timeout(&r), "{name}: want the child's timeout, got {r:?} after {took:?}");
         assert!(took >= Duration::from_millis(250), "{name}: timed out before the child's own wall ({took:?})");
@@ -284,8 +309,14 @@ fn a_frame_starting_after_the_tree_deadline_does_not_run() {
 /// Ok 200 ms past the wall must end a timeout.
 fn a_frame_returning_ok_after_its_wall_following_uncut_host_calls_is_a_timeout() {
     for (name, r, took) in run_tree_n("drip root", vec![("wl:d", 200, 5, None)], 80) {
-        assert!(took >= Duration::from_millis(350), "{name}: the drip did not run its 400 ms ({took:?}); the cell proves nothing");
-        assert!(is_timeout(&r), "{name}: a frame that returned Ok past its wall must end a timeout, got {r:?} after {took:?}");
+        assert!(
+            took >= Duration::from_millis(350),
+            "{name}: the drip did not run its 400 ms ({took:?}); the cell proves nothing"
+        );
+        assert!(
+            is_timeout(&r),
+            "{name}: a frame that returned Ok past its wall must end a timeout, got {r:?} after {took:?}"
+        );
     }
 }
 
@@ -330,7 +361,8 @@ fn run_write_drip(what: &'static str, wall_ms: u64, atomic: bool) -> Vec<WriteOu
         let mut mem = WasmtimeExecutor::new(Arc::new(MemStore::new())).unwrap();
         mem.set_atomic_invocation(atomic);
         let inproc: Arc<dyn Executor> = Arc::new(mem);
-        let mut inner = WasmtimeExecutor::new(Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap())).unwrap();
+        let mut inner =
+            WasmtimeExecutor::new(Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap())).unwrap();
         inner.set_atomic_invocation(atomic);
         let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         pe.set_confinement(None);
@@ -342,11 +374,15 @@ fn run_write_drip(what: &'static str, wall_ms: u64, atomic: bool) -> Vec<WriteOu
         let mut res = Vec::new();
         for (name, exec) in [("in-process", inproc), ("process-isolation", process)] {
             let alice = Principal { subject: Some("alice".into()), ..Default::default() };
-            let seed: crate::store::Attrs = [("title".to_string(), serde_json::Value::from("old"))].into_iter().collect();
-            exec.object_put("wl", &alice, seed, None).unwrap_or_else(|e| panic!("{what} / {name}: seed: {e:?}"));
-            let mut o = opts(wall_ms, None, true);
-            o.policy = crate::policy::Policy::default_for("alice");
-            exec.deploy("wl:w", &chain_component(5, 80, None, true), o).unwrap_or_else(|e| panic!("{what} / {name}: deploy: {e:?}"));
+            let seed: crate::store::Attrs =
+                [("title".to_string(), serde_json::Value::from("old"))].into_iter().collect();
+            setup(|| {
+                exec.object_put("wl", &alice, seed, None).unwrap_or_else(|e| panic!("{what} / {name}: seed: {e:?}"));
+                let mut o = opts(wall_ms, None, true);
+                o.policy = crate::policy::Policy::default_for("alice");
+                exec.deploy("wl:w", &chain_component(5, 80, None, true), o)
+                    .unwrap_or_else(|e| panic!("{what} / {name}: deploy: {e:?}"));
+            });
             let r = exec.invoke("wl:w", Some(VerbKind::Action), &alice, Vec::new());
             let stored = exec.object_get("wl", &alice);
             res.push((name, r, stored));
@@ -373,7 +409,11 @@ fn an_in_time_success_commits_the_write() {
         for (name, r, stored) in run_write_drip("in-time write", 5_000, atomic) {
             assert!(r.is_ok(), "{name} (atomic={atomic}): want Ok, got {r:?}");
             let title = stored.as_ref().and_then(|a| a.get("title")).and_then(|v| v.as_str());
-            assert_eq!(title, Some("v"), "{name} (atomic={atomic}): the in-time frame's write did not land: {stored:?}");
+            assert_eq!(
+                title,
+                Some("v"),
+                "{name} (atomic={atomic}): the in-time frame's write did not land: {stored:?}"
+            );
         }
     }
 }
@@ -401,7 +441,8 @@ fn run_late_effect(what: &'static str, late: Late, wall_ms: u64) -> Vec<LateOutc
         let mem = WasmtimeExecutor::new(Arc::new(MemStore::new())).unwrap();
         let mem_bus = mem.event_bus();
         let inproc: Arc<dyn Executor> = Arc::new(mem);
-        let inner = WasmtimeExecutor::new(Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap())).unwrap();
+        let inner =
+            WasmtimeExecutor::new(Arc::new(FsStore::open(crate::store::fs_store_root(dir.path())).unwrap())).unwrap();
         let inner_bus = inner.event_bus();
         let mut pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
         pe.set_confinement(None);
@@ -413,17 +454,23 @@ fn run_late_effect(what: &'static str, late: Late, wall_ms: u64) -> Vec<LateOutc
         let mut res = Vec::new();
         for (backend, exec, bus) in [("in-process", inproc, mem_bus), ("process-isolation", process, inner_bus)] {
             let alice = Principal { subject: Some("alice".into()), ..Default::default() };
-            let seed: crate::store::Attrs = [("title".to_string(), serde_json::Value::from("old"))].into_iter().collect();
-            for path in ["wl", "wf"] {
-                exec.object_put(path, &alice, seed.clone(), None).unwrap_or_else(|e| panic!("{what} / {backend}: seed {path}: {e:?}"));
-            }
-            let mut o = opts(wall_ms, None, true);
-            o.grant_event = late == Late::Publish;
-            o.policy = crate::policy::Policy::default_for("alice");
-            exec.deploy("wl:w", &chain_component_late(5, 80, None, false, late), o).unwrap_or_else(|e| panic!("{what} / {backend}: deploy: {e:?}"));
+            let seed: crate::store::Attrs =
+                [("title".to_string(), serde_json::Value::from("old"))].into_iter().collect();
+            setup(|| {
+                for path in ["wl", "wf"] {
+                    exec.object_put(path, &alice, seed.clone(), None)
+                        .unwrap_or_else(|e| panic!("{what} / {backend}: seed {path}: {e:?}"));
+                }
+                let mut o = opts(wall_ms, None, true);
+                o.grant_event = late == Late::Publish;
+                o.policy = crate::policy::Policy::default_for("alice");
+                exec.deploy("wl:w", &chain_component_late(5, 80, None, false, late), o)
+                    .unwrap_or_else(|e| panic!("{what} / {backend}: deploy: {e:?}"));
+            });
             let mut tap = bus.tap_subscribe();
             let result = exec.invoke("wl:w", Some(VerbKind::Action), &alice, Vec::new());
-            let foreign_title = exec.object_get("wf", &alice).and_then(|a| a.get("title").and_then(|v| v.as_str().map(str::to_string)));
+            let foreign_title =
+                exec.object_get("wf", &alice).and_then(|a| a.get("title").and_then(|v| v.as_str().map(str::to_string)));
             let mut pinged = false;
             while let Ok(ev) = tap.try_recv() {
                 pinged |= ev.name == "ping";

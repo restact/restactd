@@ -17,8 +17,8 @@ use axum::http::{header, Request, StatusCode};
 use tower::ServiceExt;
 
 use crate::app_state::AppState;
-use crate::tests::grants_tests::{backends, token, uniq, SECRET};
 use crate::policy::Policy;
+use crate::tests::grants_tests::{backends, token, uniq, SECRET};
 use crate::wasm_exec::{DeployOptions, Limits, VerbKind, WasmtimeExecutor};
 
 thread_local! {
@@ -64,7 +64,14 @@ fn have_runner() -> Option<String> {
     None
 }
 
-async fn raw(st: &Arc<AppState>, method: &str, uri: &str, tok: &str, ctype: Option<&str>, body: &str) -> (StatusCode, String) {
+async fn raw(
+    st: &Arc<AppState>,
+    method: &str,
+    uri: &str,
+    tok: &str,
+    ctype: Option<&str>,
+    body: &str,
+) -> (StatusCode, String) {
     let mut b = Request::builder().method(method).uri(uri).header(header::AUTHORIZATION, format!("Bearer {tok}"));
     if let Some(c) = ctype {
         b = b.header(header::CONTENT_TYPE, c);
@@ -141,12 +148,14 @@ async fn a_hook_runs_the_definition_its_authority_was_resolved_from() {
         // bob's ancestor hook.
         let far = format!("{root}:onChange");
         let q = format!("verb={far}&kind=action&object=allow&lang=text/javascript&wall_ms=30000");
-        let (code, text) = raw(&st, "POST", &format!("/v1/modules?{q}"), &bob, Some("text/javascript"), &marker(&tag, "orig")).await;
+        let (code, text) =
+            raw(&st, "POST", &format!("/v1/modules?{q}"), &bob, Some("text/javascript"), &marker(&tag, "orig")).await;
         assert_eq!(code, StatusCode::CREATED, "deploy {far}: {text}");
 
         let (o1, o2) = (format!("{root}/b/1"), format!("{root}/b/2"));
         for o in [&o1, &o2] {
-            let (code, text) = raw(&st, "PUT", &format!("/v1/{o}"), &alice, Some("application/json"), r#"{"k":"v"}"#).await;
+            let (code, text) =
+                raw(&st, "PUT", &format!("/v1/{o}"), &alice, Some("application/json"), r#"{"k":"v"}"#).await;
             assert_eq!(code, StatusCode::CREATED, "{text}");
         }
         // Each definition records on an object of its own, so the writer's ownership of it cannot matter.
@@ -162,7 +171,10 @@ async fn a_hook_runs_the_definition_its_authority_was_resolved_from() {
         crate::wasm_exec::fire_hook(exec.ctx(), &o1, "onChange", serde_json::json!({"object": o1}), None, None);
         let h = hits().await;
         let pw = |o: &str, c: &str| crate::tests::test_support::pw(b.store.as_ref(), o, c);
-        assert!(h.contains(&format!("\"{}\":\"{}\"", key("orig", &o1), pw("bob", "bob"))), "control: bob's hook fires as bob: {h}");
+        assert!(
+            h.contains(&format!("\"{}\":\"{}\"", key("orig", &o1), pw("bob", "bob"))),
+            "control: bob's hook fires as bob: {h}"
+        );
 
         // Arm the seam: carol deploys a more specific hook after the lookup.
         let near = format!("{root}/b/{{id}}:onChange");
@@ -173,16 +185,28 @@ async fn a_hook_runs_the_definition_its_authority_was_resolved_from() {
             }));
         });
         crate::wasm_exec::fire_hook(exec.ctx(), &o2, "onChange", serde_json::json!({"object": o2}), None, None);
-        assert!(SEAM.with(|s| s.borrow().is_none()), "the seam fired: fire_hook must call after_lookup between its lookup and its run");
+        assert!(
+            SEAM.with(|s| s.borrow().is_none()),
+            "the seam fired: fire_hook must call after_lookup between its lookup and its run"
+        );
 
         let h = hits().await;
-        assert!(h.contains(&key("orig", &o2)), "the definition that was resolved and checked must be the one that runs: {h}");
-        assert!(!h.contains(&key("swap", &o2)), "a definition deployed after the lookup must not run under the earlier owner's authority: {h}");
+        assert!(
+            h.contains(&key("orig", &o2)),
+            "the definition that was resolved and checked must be the one that runs: {h}"
+        );
+        assert!(
+            !h.contains(&key("swap", &o2)),
+            "a definition deployed after the lookup must not run under the earlier owner's authority: {h}"
+        );
 
         // The swapped-in definition is live: it fires on the next write, under its own owner.
         crate::wasm_exec::fire_hook(exec.ctx(), &o2, "onChange", serde_json::json!({"object": o2}), None, None);
         let h = hits().await;
-        assert!(h.contains(&format!("\"{}\":\"{}\"", key("swap", &o2), pw("carol", "carol"))), "the new hook fires on the next write, as carol: {h}");
+        assert!(
+            h.contains(&format!("\"{}\":\"{}\"", key("swap", &o2), pw("carol", "carol"))),
+            "the new hook fires on the next write, as carol: {h}"
+        );
     }
 }
 
@@ -223,7 +247,9 @@ async fn an_invocation_runs_the_definition_its_kind_was_checked_against() {
             let hits = || async {
                 let mut all = String::new();
                 for label in ["orig", "swap"] {
-                    all.push_str(&raw(&st, "GET", &format!("/v1/mk{tag}{label}/hits"), &token("alice"), None, "").await.1);
+                    all.push_str(
+                        &raw(&st, "GET", &format!("/v1/mk{tag}{label}/hits"), &token("alice"), None, "").await.1,
+                    );
                 }
                 all
             };
@@ -244,14 +270,21 @@ async fn an_invocation_runs_the_definition_its_kind_was_checked_against() {
             let h = hits().await;
             assert!(!h.contains("swap_"), "an action deployed after the kind check must not run as the root: {h}");
             let out = out.expect("the checked function's call succeeds");
-            assert_eq!(String::from_utf8_lossy(&out), "orig-ran", "the answer comes from the definition that was checked");
+            assert_eq!(
+                String::from_utf8_lossy(&out),
+                "orig-ran",
+                "the answer comes from the definition that was checked"
+            );
 
             // The action is live: invoked as an action it runs and writes its marker.
             let out = run(Some(VerbKind::Action), &route).expect("action invoke");
             assert_eq!(String::from_utf8_lossy(&out), "ran", "control: the swapped-in action is deployed");
             let h = hits().await;
             let swap_as_alice = crate::tests::test_support::pw(b.store.as_ref(), "carol", "alice");
-            assert!(h.contains(&format!("\"{}\":\"{swap_as_alice}\"", key("swap", "direct"))), "the action writes its marker when invoked as an action: {h}");
+            assert!(
+                h.contains(&format!("\"{}\":\"{swap_as_alice}\"", key("swap", "direct"))),
+                "the action writes its marker when invoked as an action: {h}"
+            );
         }
     }
 }

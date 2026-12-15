@@ -9,8 +9,8 @@
 //! call through the pure rules of `response.rs` (D11) and the whole response again when the root
 //! returns; the first refusal is sticky (D9).
 
-use super::webhook::account::CostAccount;
 use super::response::{self, AssembledResponse, RedirectGrant, ResponseRules};
+use super::webhook::account::CostAccount;
 use crate::request::RequestContext;
 use crate::wasm_exec::{InvokeError, VerbKind};
 
@@ -58,13 +58,21 @@ pub(crate) struct HttpEntry {
 
 impl HttpEntry {
     pub(crate) fn new(method: &str) -> Self {
-        Self { method: method.to_string(), cost_account: None, kind: EntryKind::Route, request: None, fields: Vec::new(), verified: false }
+        Self {
+            method: method.to_string(),
+            cost_account: None,
+            kind: EntryKind::Route,
+            request: None,
+            fields: Vec::new(),
+            verified: false,
+        }
     }
 
     /// A route entry carrying the request's raw header map for `extracted`.
     pub(crate) fn with_request(mut self, raw: &axum::http::HeaderMap, cfg: &super::HttpVerbsConfig) -> Self {
         if self.kind == EntryKind::Route {
-            self.request = Some(RouteRequest { raw: raw.clone(), ceiling: cfg.ceiling.clone(), deny: cfg.deny.clone() });
+            self.request =
+                Some(RouteRequest { raw: raw.clone(), ceiling: cfg.ceiling.clone(), deny: cfg.deny.clone() });
         }
         self
     }
@@ -119,7 +127,14 @@ impl HttpEntry {
             (EntryKind::Route, Some(r)) => super::request::extract(decl, &r.ceiling, &r.deny, &r.raw)?,
             _ => self.fields.clone(),
         };
-        Ok(Self { method: self.method.clone(), cost_account: self.cost_account.clone(), kind: self.kind, request: None, fields, verified: self.verified })
+        Ok(Self {
+            method: self.method.clone(),
+            cost_account: self.cost_account.clone(),
+            kind: self.kind,
+            request: None,
+            fields,
+            verified: self.verified,
+        })
     }
 
     /// The request context the run's tree-wide collector holds: a route entry keeps the request's
@@ -191,7 +206,13 @@ pub(crate) struct FrameRules {
 
 impl FrameRules {
     fn as_rules<'a>(&'a self, listed: &'a [&'a str], declared: &'a [&'a str]) -> ResponseRules<'a> {
-        ResponseRules { kind: self.kind, accessor: self.verb_name.as_deref(), grant: self.grant, listed_origins: listed, declared_types: declared }
+        ResponseRules {
+            kind: self.kind,
+            accessor: self.verb_name.as_deref(),
+            grant: self.grant,
+            listed_origins: listed,
+            declared_types: declared,
+        }
     }
 }
 
@@ -432,9 +453,7 @@ impl HttpFrame {
                 }
                 Ok(())
             }
-            Err(e) => {
-                Err(self.reject(&format!("{call}('{}'): {}", response::printable(name), e.detail)))
-            }
+            Err(e) => Err(self.reject(&format!("{call}('{}'): {}", response::printable(name), e.detail))),
         }
     }
 

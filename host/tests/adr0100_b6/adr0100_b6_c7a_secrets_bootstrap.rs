@@ -170,7 +170,6 @@
 //! the `openbao`-gated tests additionally need `cargo test --features
 //! openbao --test adr0100_b6 -- adr0100_b6_c7a_secrets_bootstrap::`.
 
-
 /// The test client: 4xx/5xx come back as ordinary responses (ureq 3 would otherwise turn them
 /// into an `Err` that drops the body), and no proxy variable is honoured.
 fn http() -> ureq::Agent {
@@ -196,9 +195,9 @@ fn free_port() -> u16 {
 
 use crate::bound_port;
 use crate::shared_compile_cache;
-use bound_port::wait_for_bound_port;
 #[cfg(feature = "openbao")]
 use bound_port::closed_port;
+use bound_port::wait_for_bound_port;
 
 /// Every ADR-0100 knob this file exercises, explicitly unset on the
 /// baseline `Command` so one test's env never leaks into another's
@@ -248,9 +247,10 @@ fn has_json_message(stderr: &str, expected: &str) -> bool {
 /// comparing, so [`HostProc::stderr_when`]'s wait condition matches exactly
 /// what the assertion reads.
 fn has_json_message_masked(stderr: &str, expected: &str) -> bool {
-    stderr.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).any(|v| {
-        v.get("message").and_then(|m| m.as_str()).map(mask_verb_line_col) == Some(expected.to_string())
-    })
+    stderr
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .any(|v| v.get("message").and_then(|m| m.as_str()).map(mask_verb_line_col) == Some(expected.to_string()))
 }
 
 struct HostProc {
@@ -378,10 +378,7 @@ impl HostProc {
     }
 
     fn put(&self, path: &str, body: &str) -> u16 {
-        match http().put(&format!("{}/v1/{path}", self.base))
-            .header("Content-Type", "application/json")
-            .send(body)
-        {
+        match http().put(&format!("{}/v1/{path}", self.base)).header("Content-Type", "application/json").send(body) {
             Ok(resp) => resp.status().as_u16(),
             Err(e) => panic!("PUT request failed to even get a status: {e}"),
         }
@@ -397,10 +394,7 @@ impl HostProc {
     /// Like `put`, but also returns the response BODY -- needed for S-1's HTTP
     /// twin, which reads a `problem+json` `detail` off a 503.
     fn put_full(&self, path: &str, body: &str) -> (u16, String) {
-        match http().put(&format!("{}/v1/{path}", self.base))
-            .header("Content-Type", "application/json")
-            .send(body)
-        {
+        match http().put(&format!("{}/v1/{path}", self.base)).header("Content-Type", "application/json").send(body) {
             Ok(resp) => {
                 let status = resp.status().as_u16();
                 (status, resp.into_body().read_to_string().unwrap_or_default())
@@ -413,7 +407,8 @@ impl HostProc {
     /// trusted-identity-header principal, so `Principal::label()` returns a
     /// caller-chosen, non-`anonymous` subject.
     fn put_with_header(&self, path: &str, body: &str, header: &str, value: &str) -> u16 {
-        match http().put(&format!("{}/v1/{path}", self.base))
+        match http()
+            .put(&format!("{}/v1/{path}", self.base))
             .header("Content-Type", "application/json")
             .header(header, value)
             .send(body)
@@ -630,17 +625,11 @@ fn bad_path_fatal_prefix(path: &str) -> String {
 fn b6c7a_secrets_url_nonexistent_parent_dir_fatal_byte_pinned() {
     let bogus_path = "/nonexistent-dir-xyz-c7a-pin/secrets.json";
     let (code, stderr) = run_to_exit(
-        &[
-            ("RESTACT_SECRETS_URL", &format!("file:{bogus_path}")),
-            ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
-        ],
+        &[("RESTACT_SECRETS_URL", &format!("file:{bogus_path}")), ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}")],
         Duration::from_secs(30),
     );
     assert_eq!(code, Some(1), "a bad RESTACT_SECRETS_URL must be a fatal boot refusal; stderr:\n{stderr}");
-    let expected = format!(
-        "{}No such file or directory (os error #)",
-        bad_path_fatal_prefix(bogus_path)
-    );
+    let expected = format!("{}No such file or directory (os error #)", bad_path_fatal_prefix(bogus_path));
     let masked: Vec<String> = stderr.lines().map(mask_os_error_code).collect();
     assert!(
         masked.iter().any(|l| l == &expected),
@@ -661,9 +650,10 @@ fn b6c7a_json_format_secrets_url_nonexistent_parent_dir_is_an_error_event_on_res
     );
     assert_eq!(code, Some(1), "stderr:\n{stderr}");
     let prefix = bad_path_fatal_prefix(bogus_path);
-    let found = stderr.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).find(|v| {
-        v.get("message").and_then(|m| m.as_str()).is_some_and(|m| m.starts_with(&prefix))
-    });
+    let found = stderr
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|v| v.get("message").and_then(|m| m.as_str()).is_some_and(|m| m.starts_with(&prefix)));
     let v = found.unwrap_or_else(|| panic!("no JSON line's message started with {prefix:?}; full stderr:\n{stderr}"));
     assert_eq!(v["target"], "restact.secrets", "wrong target: {v}");
     assert_eq!(v["level"], "ERROR", "wrong level: {v}");
@@ -926,10 +916,7 @@ fn b6c7a_secrets_backend_type_error_over_http_does_not_echo_another_principals_s
     );
     host.settle();
     let stderr = host.stderr_text();
-    assert!(
-        !stderr.contains(C7A_S1_SENTINEL),
-        "the sentinel must never reach stderr either; full stderr:\n{stderr}"
-    );
+    assert!(!stderr.contains(C7A_S1_SENTINEL), "the sentinel must never reach stderr either; full stderr:\n{stderr}");
 }
 
 fn secrets_partial_config_fatal_line() -> &'static str {
@@ -938,8 +925,7 @@ fn secrets_partial_config_fatal_line() -> &'static str {
 }
 
 fn b6c7a_secrets_url_without_mount_fatal_byte_identical() {
-    let (code, stderr) =
-        run_to_exit(&[("RESTACT_SECRETS_URL", "file:/tmp/c7a-unused.json")], Duration::from_secs(30));
+    let (code, stderr) = run_to_exit(&[("RESTACT_SECRETS_URL", "file:/tmp/c7a-unused.json")], Duration::from_secs(30));
     assert_eq!(code, Some(1), "stderr:\n{stderr}");
     assert!(
         stderr.lines().any(|l| l == secrets_partial_config_fatal_line()),
@@ -1167,9 +1153,10 @@ fn b6c7a_json_format_openbao_url_missing_mount_path_is_an_error_event_on_restact
     );
     assert_eq!(code, Some(1), "stderr:\n{stderr}");
     let prefix = openbao_cannot_open_fatal_prefix(url, &token_file);
-    let found = stderr.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).find(|v| {
-        v.get("message").and_then(|m| m.as_str()).is_some_and(|m| m.starts_with(&prefix))
-    });
+    let found = stderr
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|v| v.get("message").and_then(|m| m.as_str()).is_some_and(|m| m.starts_with(&prefix)));
     let v = found.unwrap_or_else(|| panic!("no JSON line's message started with {prefix:?}; full stderr:\n{stderr}"));
     assert_eq!(v["target"], "restact.secrets", "wrong target: {v}");
     assert_eq!(v["level"], "ERROR", "wrong level: {v}");
@@ -1222,9 +1209,10 @@ fn b6c7a_json_format_openbao_ping_unreachable_is_an_error_event_on_restact_secre
     );
     assert_eq!(code, Some(1), "stderr:\n{stderr}");
     let prefix = openbao_ping_failed_prefix();
-    let found = stderr.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).find(|v| {
-        v.get("message").and_then(|m| m.as_str()).is_some_and(|m| m.starts_with(prefix))
-    });
+    let found = stderr
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|v| v.get("message").and_then(|m| m.as_str()).is_some_and(|m| m.starts_with(prefix)));
     let v = found.unwrap_or_else(|| panic!("no JSON line's message started with {prefix:?}; full stderr:\n{stderr}"));
     assert_eq!(v["target"], "restact.secrets", "wrong target: {v}");
     assert_eq!(v["level"], "ERROR", "wrong level: {v}");
@@ -1432,10 +1420,11 @@ fn openbao_kv_respond(meta_body: Arc<Mutex<String>>) -> impl Fn(&str, &str) -> (
 /// refuses) -- the stub stays live and reachable throughout, proving the
 /// refusal is unconditional, not a side effect of an unreachable backend.
 #[cfg(feature = "openbao")]
-fn sec_b1_openbao_runtime_transport_error_never_leaks_a_percent_normalized_password_in_the_503_detail(
-) {
+fn sec_b1_openbao_runtime_transport_error_never_leaks_a_percent_normalized_password_in_the_503_detail() {
     let (_dir, token_file) = make_token_file();
-    let meta_body = Arc::new(Mutex::new(r#"{"data":{"current_version":"1","versions":{"1":{"created_time":"2020-01-01T00:00:00Z"}}}}"#.to_string()));
+    let meta_body = Arc::new(Mutex::new(
+        r#"{"data":{"current_version":"1","versions":{"1":{"created_time":"2020-01-01T00:00:00Z"}}}}"#.to_string(),
+    ));
     let stub = OpenBaoStub::start(openbao_kv_respond(meta_body));
     let port = stub.port;
     let (code, stderr) = run_to_exit(
@@ -1560,9 +1549,10 @@ fn b6c7a_json_format_secrets_audit_create_is_an_info_event_on_restact_guest_audi
     host.settle();
     let stderr = host.stderr_text();
     let prefix = "secrets-audit: op=create path=ws/w1/secrets/c7a-json-key principal=anonymous outcome=ok ts=";
-    let found = stderr.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).find(|v| {
-        v.get("message").and_then(|m| m.as_str()).is_some_and(|m| m.starts_with(prefix))
-    });
+    let found = stderr
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|v| v.get("message").and_then(|m| m.as_str()).is_some_and(|m| m.starts_with(prefix)));
     let v = found.unwrap_or_else(|| panic!("no JSON line's message started with {prefix:?}; full stderr:\n{stderr}"));
     assert_eq!(v["target"], "restact.guest.audit.secrets", "wrong target: {v}");
     assert_eq!(v["level"], "INFO", "wrong level: {v}");
@@ -1577,8 +1567,7 @@ fn b6c7a_json_format_secrets_audit_create_is_an_info_event_on_restact_guest_audi
 // closed exactly this class for `access_log` with `crate::egress::
 // escape_field` (`lib.rs:2517-2528`) -- `audit()` now applies the same
 // treatment to `object_path`/`principal`.
-fn b6c7a_secrets_audit_cannot_be_split_or_forged_by_a_percent_encoded_newline_or_space_in_the_path()
-{
+fn b6c7a_secrets_audit_cannot_be_split_or_forged_by_a_percent_encoded_newline_or_space_in_the_path() {
     let dir = private_tempdir::private_tempdir();
     let secrets_path = dir.path().join("secrets.json");
     let host = HostProc::start(&[
@@ -1912,14 +1901,20 @@ const BROKEN_JS: &[u8] = b"function invoke(i) { this is not valid javascript syn
 fn b6c7a_js_seed_failure_carries_the_js_interpreters_own_error_text_on_one_line() {
     let Some(runner) = js_runner_or_skip() else { return };
     let (_d, dir) = seed_dir(serde_json::json!([js_entry("hello:greet", "hello.js")]), &[("hello.js", BROKEN_JS)]);
-    let host = HostProc::start(&[("RESTACT_SEED_DIRS", &dir), ("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8 path"))]);
+    let host = HostProc::start(&[
+        ("RESTACT_SEED_DIRS", &dir),
+        ("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8 path")),
+    ]);
     let expected = format!(
         "{}invalid source: Error: expecting ';'\\x0a    at verb:#:#\\x0a",
         seed_warning_prefix(&dir, 0, "hello:greet")
     );
     let stderr = host.stderr_when(|s| s.lines().any(|l| mask_verb_line_col(l) == expected));
     let masked: Vec<String> = stderr.lines().map(mask_verb_line_col).collect();
-    assert!(masked.contains(&expected), "expected the line {expected:?}; masked stderr:\n{masked:#?}\nraw stderr:\n{stderr}");
+    assert!(
+        masked.contains(&expected),
+        "expected the line {expected:?}; masked stderr:\n{masked:#?}\nraw stderr:\n{stderr}"
+    );
 }
 
 /// JSON twin of the JS pin above: `WARN` on `restact.guest.boot`.
@@ -1954,11 +1949,14 @@ fn b6c7a_json_format_js_seed_failure_sentinel_always_rides_a_guest_prefixed_targ
         ("RESTACT_LOG_FORMAT", "json"),
     ]);
     let stderr = host.stderr_when(|s| {
-        s.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).any(|v| {
-            v.get("message").and_then(|m| m.as_str()).is_some_and(|m| m.contains("C7A_SENTINEL"))
-        })
+        s.lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .any(|v| v.get("message").and_then(|m| m.as_str()).is_some_and(|m| m.contains("C7A_SENTINEL")))
     });
-    assert!(stderr.contains("C7A_SENTINEL"), "presence control: the guest-chosen identifier must appear on stderr; full stderr:\n{stderr}");
+    assert!(
+        stderr.contains("C7A_SENTINEL"),
+        "presence control: the guest-chosen identifier must appear on stderr; full stderr:\n{stderr}"
+    );
     let mut saw_sentinel_line = false;
     for line in stderr.lines() {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
@@ -1968,7 +1966,10 @@ fn b6c7a_json_format_js_seed_failure_sentinel_always_rides_a_guest_prefixed_targ
         }
         saw_sentinel_line = true;
         let target = v.get("target").and_then(|t| t.as_str()).unwrap_or_default();
-        assert!(target.starts_with("restact.guest."), "a line carrying the guest-chosen sentinel must ride a restact.guest.* target; got {target:?}: {v}");
+        assert!(
+            target.starts_with("restact.guest."),
+            "a line carrying the guest-chosen sentinel must ride a restact.guest.* target; got {target:?}: {v}"
+        );
     }
     assert!(saw_sentinel_line, "no JSON line's message carried the sentinel; full stderr:\n{stderr}");
 }
@@ -1977,7 +1978,8 @@ fn b6c7a_json_format_js_seed_failure_sentinel_always_rides_a_guest_prefixed_targ
 /// JS parser's error text reaches the Python entry's failure line.
 fn b6c7a_py_seed_failure_carries_the_interpreters_own_error_text_via_the_js_runner() {
     let Some(runner) = js_runner_or_skip() else { return };
-    let entry = serde_json::json!({"verb": "hello-py:greet", "kind": "function", "module": "hello.py", "optional": true});
+    let entry =
+        serde_json::json!({"verb": "hello-py:greet", "kind": "function", "module": "hello.py", "optional": true});
     let (_d, dir) = seed_dir(serde_json::json!([entry]), &[("hello.py", b"def invoke(i):\n    return {\"x\": 1}\n")]);
     let host = HostProc::start(&[
         ("RESTACT_SEED_DIRS", &dir),
@@ -2002,7 +2004,8 @@ fn b6c7a_json_format_wasm_seed_validation_failure_is_a_warn_event_on_restact_gue
     let host = HostProc::start(&[("RESTACT_SEED_DIRS", &dir), ("RESTACT_LOG_FORMAT", "json")]);
     let prefix = seed_warning_prefix(&dir, 0, "docs:renderHTML");
     let stderr = host.stderr_when(|s| json_event_starting_with(s, &prefix).is_some());
-    let v = json_event_starting_with(&stderr, &prefix).unwrap_or_else(|| panic!("no JSON line started with {prefix:?}; full stderr:\n{stderr}"));
+    let v = json_event_starting_with(&stderr, &prefix)
+        .unwrap_or_else(|| panic!("no JSON line started with {prefix:?}; full stderr:\n{stderr}"));
     let msg = v["message"].as_str().unwrap_or_default();
     assert!(msg.contains("invalid component: failed to parse WebAssembly module"), "{msg}");
     assert_eq!(v["target"], "restact.guest.boot", "wrong target: {v}");
@@ -2046,13 +2049,18 @@ fn b6c7a_json_format_object_seed_cap_refusal_is_a_warn_event_on_restact_boot() {
         {"object": "docs/architecture", "members": {"title": "Two"}, "optional": true},
     ]);
     let (_d, dir) = seed_dir(entries, &[]);
-    let host = HostProc::start(&[("RESTACT_SEED_DIRS", &dir), ("RESTACT_QUOTA_OBJECTS", "1"), ("RESTACT_LOG_FORMAT", "json")]);
+    let host =
+        HostProc::start(&[("RESTACT_SEED_DIRS", &dir), ("RESTACT_QUOTA_OBJECTS", "1"), ("RESTACT_LOG_FORMAT", "json")]);
     let prefix = seed_warning_prefix(&dir, 1, "docs/architecture");
     let stderr = host.stderr_when(|s| json_event_starting_with(s, &prefix).is_some());
-    let v = json_event_starting_with(&stderr, &prefix).unwrap_or_else(|| panic!("no JSON line started with {prefix:?}; full stderr:\n{stderr}"));
+    let v = json_event_starting_with(&stderr, &prefix)
+        .unwrap_or_else(|| panic!("no JSON line started with {prefix:?}; full stderr:\n{stderr}"));
     assert_eq!(v["target"], "restact.boot", "wrong target: {v}");
     assert_eq!(v["level"], "WARN", "wrong level: {v}");
-    assert!(json_event_starting_with(&stderr, &seed_warning_prefix(&dir, 0, "docs/README")).is_none(), "control: the first object seeds without a warning:\n{stderr}");
+    assert!(
+        json_event_starting_with(&stderr, &seed_warning_prefix(&dir, 0, "docs/README")).is_none(),
+        "control: the first object seeds without a warning:\n{stderr}"
+    );
 }
 
 /// A valid component that the host accepts must not warn at all (a control for the two component pins above, so a
@@ -2082,7 +2090,10 @@ fn b6c7a_an_absent_optional_file_is_a_warning_naming_the_entry() {
     let host = HostProc::start(&[("RESTACT_SEED_DIRS", &dir)]);
     let prefix = seed_warning_prefix(&dir, 0, "demo:run");
     let stderr = host.stderr_when(|s| s.lines().any(|l| l.starts_with(&prefix)));
-    assert!(stderr.lines().any(|l| l.starts_with(&prefix)), "expected a line starting {prefix:?}; full stderr:\n{stderr}");
+    assert!(
+        stderr.lines().any(|l| l.starts_with(&prefix)),
+        "expected a line starting {prefix:?}; full stderr:\n{stderr}"
+    );
 }
 
 fn b6c7a_json_format_an_absent_optional_file_is_a_warn_event_on_restact_boot() {
@@ -2090,7 +2101,8 @@ fn b6c7a_json_format_an_absent_optional_file_is_a_warn_event_on_restact_boot() {
     let host = HostProc::start(&[("RESTACT_SEED_DIRS", &dir), ("RESTACT_LOG_FORMAT", "json")]);
     let prefix = seed_warning_prefix(&dir, 0, "demo:run");
     let stderr = host.stderr_when(|s| json_event_starting_with(s, &prefix).is_some());
-    let v = json_event_starting_with(&stderr, &prefix).unwrap_or_else(|| panic!("no JSON line started with {prefix:?}; full stderr:\n{stderr}"));
+    let v = json_event_starting_with(&stderr, &prefix)
+        .unwrap_or_else(|| panic!("no JSON line started with {prefix:?}; full stderr:\n{stderr}"));
     assert_eq!(v["target"], "restact.boot", "wrong target: {v}");
     assert_eq!(v["level"], "WARN", "wrong level: {v}");
 }
@@ -2156,10 +2168,7 @@ fn b6c7a_restact_secrets_off_silences_the_secrets_fatal_line() {
     // (e.g. `restact.secretz`) no longer matches the `off` directive, and
     // the base `info` level lets the ERROR-level fatal line through anyway.
     let (code, stderr) = run_to_exit(
-        &[
-            ("RESTACT_SECRETS_URL", "file:/tmp/c7a-unused-3.json"),
-            ("RESTACT_LOG", "info,restact.secrets=off"),
-        ],
+        &[("RESTACT_SECRETS_URL", "file:/tmp/c7a-unused-3.json"), ("RESTACT_LOG", "info,restact.secrets=off")],
         Duration::from_secs(30),
     );
     assert_eq!(code, Some(1), "the boot refusal itself must still occur; stderr:\n{stderr}");
@@ -2181,10 +2190,7 @@ fn b6c7a_restact_secrets_off_silences_the_secrets_fatal_line() {
     // must never silence THIS line -- proving the absence above is really
     // keyed on `restact.secrets`, not on some broader/wrong match.
     let (code3, stderr3) = run_to_exit(
-        &[
-            ("RESTACT_SECRETS_URL", "file:/tmp/c7a-unused-3.json"),
-            ("RESTACT_LOG", "info,restact.boot=off"),
-        ],
+        &[("RESTACT_SECRETS_URL", "file:/tmp/c7a-unused-3.json"), ("RESTACT_LOG", "info,restact.boot=off")],
         Duration::from_secs(30),
     );
     assert_eq!(code3, Some(1), "stderr:\n{stderr3}");
@@ -2333,9 +2339,8 @@ fn b6c7a_every_site_has_pinned_level_target_and_args() {
 // ═════════════════════════════════════════════════════════════════════════
 
 fn b6c7a_facade_mints_the_new_target_constants() {
-    let facade =
-        std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/telemetry/facade.rs"))
-            .expect("read src/telemetry/facade.rs");
+    let facade = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/telemetry/facade.rs"))
+        .expect("read src/telemetry/facade.rs");
     let expected = [
         ("TARGET_SECRETS", "restact.secrets"),
         ("TARGET_GUEST_AUDIT_SECRETS", "restact.guest.audit.secrets"),
@@ -2381,9 +2386,8 @@ fn count_production_eprintln(rel: &str) -> Vec<String> {
             }
             continue;
         }
-        let next_is_inline_mod = lines
-            .get(lineno + 1)
-            .is_some_and(|n| n.starts_with("mod ") && n.trim_end().ends_with('{'));
+        let next_is_inline_mod =
+            lines.get(lineno + 1).is_some_and(|n| n.starts_with("mod ") && n.trim_end().ends_with('{'));
         if *line == "#[cfg(test)]" && next_is_inline_mod {
             in_test_mod = true;
             continue;
@@ -2560,7 +2564,5 @@ fn adr0100_b6_c7a_secrets_bootstrap_batch_14() {
 #[cfg(feature = "openbao")]
 #[test]
 fn adr0100_b6_c7a_secrets_bootstrap_batch_15() {
-    batch!(
-        sec_m1_openbao_metadata_parse_arm_never_echoes_the_response_body_into_the_503_detail,
-    );
+    batch!(sec_m1_openbao_metadata_parse_arm_never_echoes_the_response_body_into_the_503_detail,);
 }

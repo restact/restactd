@@ -26,37 +26,25 @@ fn chain(urls: &[&str]) -> Vec<Url> {
 #[test]
 fn http_to_https_to_http_stops_on_the_hop_down() {
     let seen = chain(&["http://a.example/1", "https://a.example/2"]);
-    assert!(matches!(
-        redirect_decision(&seen, &u("http://a.example/3")),
-        RedirectDecision::Stop
-    ));
+    assert!(matches!(redirect_decision(&seen, &u("http://a.example/3")), RedirectDecision::Stop));
 }
 
 #[test]
 fn https_to_http_stops_at_the_first_hop() {
     let seen = chain(&["https://a.example/1"]);
-    assert!(matches!(
-        redirect_decision(&seen, &u("http://a.example/2")),
-        RedirectDecision::Stop
-    ));
+    assert!(matches!(redirect_decision(&seen, &u("http://a.example/2")), RedirectDecision::Stop));
 }
 
 #[test]
 fn http_to_http_follows() {
     let seen = chain(&["http://a.example/1"]);
-    assert!(matches!(
-        redirect_decision(&seen, &u("http://b.example/2")),
-        RedirectDecision::Follow
-    ));
+    assert!(matches!(redirect_decision(&seen, &u("http://b.example/2")), RedirectDecision::Follow));
 }
 
 #[test]
 fn https_to_https_follows() {
     let seen = chain(&["https://a.example/1"]);
-    assert!(matches!(
-        redirect_decision(&seen, &u("https://b.example/2")),
-        RedirectDecision::Follow
-    ));
+    assert!(matches!(redirect_decision(&seen, &u("https://b.example/2")), RedirectDecision::Follow));
 }
 
 #[test]
@@ -64,26 +52,17 @@ fn more_than_five_hops_is_an_error() {
     // Five redirects already followed: six URLs visited. The sixth redirect is one too many.
     let urls: Vec<String> = (0..6).map(|i| format!("http://a.example/{i}")).collect();
     let seen: Vec<Url> = urls.iter().map(|s| u(s)).collect();
-    assert!(matches!(
-        redirect_decision(&seen, &u("http://a.example/6")),
-        RedirectDecision::Error(_)
-    ));
+    assert!(matches!(redirect_decision(&seen, &u("http://a.example/6")), RedirectDecision::Error(_)));
     // Five visited URLs (four redirects followed) still follow.
     let seen = &seen[..5];
-    assert!(matches!(
-        redirect_decision(seen, &u("http://a.example/5")),
-        RedirectDecision::Follow
-    ));
+    assert!(matches!(redirect_decision(seen, &u("http://a.example/5")), RedirectDecision::Follow));
 }
 
 #[test]
 fn the_hop_limit_wins_over_a_downgrade() {
     let urls: Vec<String> = (0..6).map(|i| format!("https://a.example/{i}")).collect();
     let seen: Vec<Url> = urls.iter().map(|s| u(s)).collect();
-    assert!(matches!(
-        redirect_decision(&seen, &u("http://a.example/6")),
-        RedirectDecision::Error(_)
-    ));
+    assert!(matches!(redirect_decision(&seen, &u("http://a.example/6")), RedirectDecision::Error(_)));
 }
 
 #[test]

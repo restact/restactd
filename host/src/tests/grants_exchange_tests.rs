@@ -38,8 +38,11 @@ use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 
 use crate::app_state::AppState;
-use crate::tests::grants_tests::{backends, backends_exclusive, call, code, create, mark_exchanged, rec, state_on, stored, token, token_with, uniq, Resp, SECRET};
 use crate::store::{now_unix, GrantActor, GrantPatch, GrantRecord, GrantSnapshot, Store};
+use crate::tests::grants_tests::{
+    backends, backends_exclusive, call, code, create, mark_exchanged, rec, state_on, stored, token, token_with, uniq,
+    Resp, SECRET,
+};
 
 const GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
 const SUBJECT_TYPE: &str = "urn:restact:params:oauth:token-type:grant";
@@ -56,16 +59,10 @@ static SRC: AtomicU32 = AtomicU32::new(0);
 /// limiter never couples two tests (or two requests of one test).
 pub(crate) fn fresh_source() -> SocketAddr {
     let n = SRC.fetch_add(1, Ordering::Relaxed)
-        ^ (std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.subsec_nanos())
-            .unwrap_or(0)
+        ^ (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0)
             << 8);
     let n = n.wrapping_add(SRC.fetch_add(1, Ordering::Relaxed));
-    SocketAddr::from((
-        [10, (n >> 16) as u8, (n >> 8) as u8, n as u8],
-        40_000 + (n % 20_000) as u16,
-    ))
+    SocketAddr::from(([10, (n >> 16) as u8, (n >> 8) as u8, n as u8], 40_000 + (n % 20_000) as u16))
 }
 
 type Form = Vec<(String, String)>;
@@ -235,48 +232,144 @@ impl HookStore {
 }
 
 impl Store for HookStore {
-    fn put_blob(&self, a: &str, b: &[u8]) -> std::io::Result<()> { self.inner.put_blob(a, b) }
-    fn put_data_blob(&self, a: &str, b: &[u8], pin: &crate::store::BlobPin) -> std::io::Result<()> { self.inner.put_data_blob(a, b, pin) }
-    fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> std::io::Result<crate::store::Reclaimed> { self.inner.release_blob_pins(scope, tree) }
-    fn discard_writer_temp(&self, pid: u32) -> std::io::Result<()> { self.inner.discard_writer_temp(pid) }
-    fn recount_blob_refs(&self) -> std::io::Result<()> { self.inner.recount_blob_refs() }
-    fn reclaim_unreferenced_blobs(&self) -> std::io::Result<crate::store::Reclaimed> { self.inner.reclaim_unreferenced_blobs() }
-    fn get_blob_bounded(&self, a: &str, max: u64) -> std::io::Result<crate::store::BlobRead> { self.inner.get_blob_bounded(a, max) }
-    fn put_deployment(&self, r: &crate::store::DeploymentRecord) -> std::io::Result<()> { self.inner.put_deployment(r) }
-    fn deployments(&self) -> std::io::Result<Vec<crate::store::DeploymentRecord>> { self.inner.deployments() }
-    fn delete_deployment(&self, r: &str) -> std::io::Result<()> { self.inner.delete_deployment(r) }
-    fn label(&self) -> &'static str { self.inner.label() }
-    fn backend_tag(&self) -> &'static str { self.inner.backend_tag() }
-    fn get_attrs(&self, p: &str) -> std::io::Result<crate::store::Attrs> { self.inner.get_attrs(p) }
-    fn put_attrs(&self, p: &str, a: &crate::store::Attrs) -> std::io::Result<()> { self.inner.put_attrs(p, a) }
-    fn delete_attrs(&self, p: &str) -> std::io::Result<()> { self.inner.delete_attrs(p) }
-    fn object_cap(&self) -> Option<u64> { self.inner.object_cap() }
-    fn owner_object_count(&self, o: &str) -> std::io::Result<u64> { self.inner.owner_object_count(o) }
-    fn storage_cap(&self) -> Option<u64> { self.inner.storage_cap() }
-    fn owner_stored_bytes(&self, o: &str) -> std::io::Result<u64> { self.inner.owner_stored_bytes(o) }
-    fn put_attrs_owner_move(&self, p: &str, a: &crate::store::Attrs) -> std::io::Result<()> { self.inner.put_attrs_owner_move(p, a) }
-    fn put_attrs_batch(&self, w: &[(String, crate::store::Attrs)]) -> std::io::Result<()> { self.inner.put_attrs_batch(w) }
-    fn recount_owner_objects(&self) -> std::io::Result<()> { self.inner.recount_owner_objects() }
-    fn list_objects(&self) -> std::io::Result<Vec<String>> { self.inner.list_objects() }
-    fn object_children(&self, parent: &str, after: Option<&str>, limit: usize) -> std::io::Result<(Vec<String>, Option<String>)> { self.inner.object_children(parent, after, limit) }
-    fn probe_foreign_descendant(&self, prefix: &str, owner: Option<&str>, bound: usize) -> std::io::Result<crate::store::Probe> { self.inner.probe_foreign_descendant(prefix, owner, bound) }
-    fn put_registration(&self, r: &crate::store::RegistrationRecord) -> std::io::Result<()> { self.inner.put_registration(r) }
-    fn create_registration(&self, r: &crate::store::RegistrationRecord, cap: usize) -> std::io::Result<bool> { self.inner.create_registration(r, cap) }
-    fn registrations(&self) -> std::io::Result<Vec<crate::store::RegistrationRecord>> { self.inner.registrations() }
-    fn registration_present_shared(&self, id: &str) -> std::io::Result<Option<bool>> { self.inner.registration_present_shared(id) }
-    fn delete_registration(&self, id: &str) -> std::io::Result<()> { self.inner.delete_registration(id) }
-    fn put_grant(&self, r: &GrantRecord) -> std::io::Result<()> { self.chk()?; self.inner.put_grant(r) }
-    fn create_grant_record(&self, r: &GrantRecord, now: u64, prune: usize, cap: usize) -> std::io::Result<Option<usize>> {
+    fn put_blob(&self, a: &str, b: &[u8]) -> std::io::Result<()> {
+        self.inner.put_blob(a, b)
+    }
+    fn put_data_blob(&self, a: &str, b: &[u8], pin: &crate::store::BlobPin) -> std::io::Result<()> {
+        self.inner.put_data_blob(a, b, pin)
+    }
+    fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> std::io::Result<crate::store::Reclaimed> {
+        self.inner.release_blob_pins(scope, tree)
+    }
+    fn discard_writer_temp(&self, pid: u32) -> std::io::Result<()> {
+        self.inner.discard_writer_temp(pid)
+    }
+    fn recount_blob_refs(&self) -> std::io::Result<()> {
+        self.inner.recount_blob_refs()
+    }
+    fn reclaim_unreferenced_blobs(&self) -> std::io::Result<crate::store::Reclaimed> {
+        self.inner.reclaim_unreferenced_blobs()
+    }
+    fn get_blob_bounded(&self, a: &str, max: u64) -> std::io::Result<crate::store::BlobRead> {
+        self.inner.get_blob_bounded(a, max)
+    }
+    fn put_deployment(&self, r: &crate::store::DeploymentRecord) -> std::io::Result<()> {
+        self.inner.put_deployment(r)
+    }
+    fn deployments(&self) -> std::io::Result<Vec<crate::store::DeploymentRecord>> {
+        self.inner.deployments()
+    }
+    fn delete_deployment(&self, r: &str) -> std::io::Result<()> {
+        self.inner.delete_deployment(r)
+    }
+    fn label(&self) -> &'static str {
+        self.inner.label()
+    }
+    fn backend_tag(&self) -> &'static str {
+        self.inner.backend_tag()
+    }
+    fn get_attrs(&self, p: &str) -> std::io::Result<crate::store::Attrs> {
+        self.inner.get_attrs(p)
+    }
+    fn put_attrs(&self, p: &str, a: &crate::store::Attrs) -> std::io::Result<()> {
+        self.inner.put_attrs(p, a)
+    }
+    fn delete_attrs(&self, p: &str) -> std::io::Result<()> {
+        self.inner.delete_attrs(p)
+    }
+    fn object_cap(&self) -> Option<u64> {
+        self.inner.object_cap()
+    }
+    fn owner_object_count(&self, o: &str) -> std::io::Result<u64> {
+        self.inner.owner_object_count(o)
+    }
+    fn storage_cap(&self) -> Option<u64> {
+        self.inner.storage_cap()
+    }
+    fn owner_stored_bytes(&self, o: &str) -> std::io::Result<u64> {
+        self.inner.owner_stored_bytes(o)
+    }
+    fn put_attrs_owner_move(&self, p: &str, a: &crate::store::Attrs) -> std::io::Result<()> {
+        self.inner.put_attrs_owner_move(p, a)
+    }
+    fn put_attrs_batch(&self, w: &[(String, crate::store::Attrs)]) -> std::io::Result<()> {
+        self.inner.put_attrs_batch(w)
+    }
+    fn recount_owner_objects(&self) -> std::io::Result<()> {
+        self.inner.recount_owner_objects()
+    }
+    fn list_objects(&self) -> std::io::Result<Vec<String>> {
+        self.inner.list_objects()
+    }
+    fn object_children(
+        &self,
+        parent: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> std::io::Result<(Vec<String>, Option<String>)> {
+        self.inner.object_children(parent, after, limit)
+    }
+    fn probe_foreign_descendant(
+        &self,
+        prefix: &str,
+        owner: Option<&str>,
+        bound: usize,
+    ) -> std::io::Result<crate::store::Probe> {
+        self.inner.probe_foreign_descendant(prefix, owner, bound)
+    }
+    fn put_registration(&self, r: &crate::store::RegistrationRecord) -> std::io::Result<()> {
+        self.inner.put_registration(r)
+    }
+    fn create_registration(&self, r: &crate::store::RegistrationRecord, cap: usize) -> std::io::Result<bool> {
+        self.inner.create_registration(r, cap)
+    }
+    fn registrations(&self) -> std::io::Result<Vec<crate::store::RegistrationRecord>> {
+        self.inner.registrations()
+    }
+    fn registration_present_shared(&self, id: &str) -> std::io::Result<Option<bool>> {
+        self.inner.registration_present_shared(id)
+    }
+    fn delete_registration(&self, id: &str) -> std::io::Result<()> {
+        self.inner.delete_registration(id)
+    }
+    fn put_grant(&self, r: &GrantRecord) -> std::io::Result<()> {
+        self.chk()?;
+        self.inner.put_grant(r)
+    }
+    fn create_grant_record(
+        &self,
+        r: &GrantRecord,
+        now: u64,
+        prune: usize,
+        cap: usize,
+    ) -> std::io::Result<Option<usize>> {
         self.chk()?;
         self.inner.create_grant_record(r, now, prune, cap)
     }
-    fn record_exchange(&self, id: &str, now: u64, r: Option<&crate::store::SecretRotation>) -> std::io::Result<Option<GrantRecord>> {
+    fn record_exchange(
+        &self,
+        id: &str,
+        now: u64,
+        r: Option<&crate::store::SecretRotation>,
+    ) -> std::io::Result<Option<GrantRecord>> {
         self.chk()?;
         self.inner.record_exchange(id, now, r)
     }
-    fn consume_client_code(&self, h: &str) -> std::io::Result<Option<GrantRecord>> { self.chk()?; self.inner.consume_client_code(h) }
-    fn set_initial_secret(&self, id: &str, now: u64, h: &str) -> std::io::Result<bool> { self.chk()?; self.inner.set_initial_secret(id, now, h) }
-    fn patch_grant_fields(&self, id: &str, subject: &str, now: u64, p: &GrantPatch) -> std::io::Result<Option<GrantRecord>> {
+    fn consume_client_code(&self, h: &str) -> std::io::Result<Option<GrantRecord>> {
+        self.chk()?;
+        self.inner.consume_client_code(h)
+    }
+    fn set_initial_secret(&self, id: &str, now: u64, h: &str) -> std::io::Result<bool> {
+        self.chk()?;
+        self.inner.set_initial_secret(id, now, h)
+    }
+    fn patch_grant_fields(
+        &self,
+        id: &str,
+        subject: &str,
+        now: u64,
+        p: &GrantPatch,
+    ) -> std::io::Result<Option<GrantRecord>> {
         self.chk()?;
         self.inner.patch_grant_fields(id, subject, now, p)
     }
@@ -286,7 +379,10 @@ impl Store for HookStore {
         self.fire();
         r
     }
-    fn delete_grant(&self, id: &str) -> std::io::Result<()> { self.chk()?; self.inner.delete_grant(id) }
+    fn delete_grant(&self, id: &str) -> std::io::Result<()> {
+        self.chk()?;
+        self.inner.delete_grant(id)
+    }
     fn grants_of_subject(&self, s: &str) -> std::io::Result<Vec<GrantRecord>> {
         self.chk()?;
         let r = self.inner.grants_of_subject(s);
@@ -305,16 +401,36 @@ impl Store for HookStore {
         self.fire();
         r
     }
-    fn wipe_all(&self) -> std::io::Result<()> { self.inner.wipe_all() }
-    fn page_token_key(&self, fresh: &[u8; 32]) -> std::io::Result<zeroize::Zeroizing<[u8; 32]>> { self.inner.page_token_key(fresh) }
-    fn load_page_token_key(&self) -> std::io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> { self.inner.load_page_token_key() }
-    fn load_identity_key(&self) -> std::io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> { self.inner.load_identity_key() }
-    fn put_identity_key(&self, key: &[u8; 32], replace: bool) -> std::io::Result<zeroize::Zeroizing<[u8; 32]>> { self.inner.put_identity_key(key, replace) }
-    fn identity_key_id(&self) -> std::io::Result<Option<[u8; 32]>> { self.inner.identity_key_id() }
-    fn put_identity_key_id(&self, id: &[u8; 32]) -> std::io::Result<()> { self.inner.put_identity_key_id(id) }
-    fn identity_mode(&self) -> std::io::Result<Option<crate::identity::IdentityMode>> { self.inner.identity_mode() }
-    fn put_identity_mode(&self, mode: crate::identity::IdentityMode) -> std::io::Result<()> { self.inner.put_identity_mode(mode) }
-    fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()> { self.inner.checkpoint(dest) }
+    fn wipe_all(&self) -> std::io::Result<()> {
+        self.inner.wipe_all()
+    }
+    fn page_token_key(&self, fresh: &[u8; 32]) -> std::io::Result<zeroize::Zeroizing<[u8; 32]>> {
+        self.inner.page_token_key(fresh)
+    }
+    fn load_page_token_key(&self) -> std::io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
+        self.inner.load_page_token_key()
+    }
+    fn load_identity_key(&self) -> std::io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
+        self.inner.load_identity_key()
+    }
+    fn put_identity_key(&self, key: &[u8; 32], replace: bool) -> std::io::Result<zeroize::Zeroizing<[u8; 32]>> {
+        self.inner.put_identity_key(key, replace)
+    }
+    fn identity_key_id(&self) -> std::io::Result<Option<[u8; 32]>> {
+        self.inner.identity_key_id()
+    }
+    fn put_identity_key_id(&self, id: &[u8; 32]) -> std::io::Result<()> {
+        self.inner.put_identity_key_id(id)
+    }
+    fn identity_mode(&self) -> std::io::Result<Option<crate::identity::IdentityMode>> {
+        self.inner.identity_mode()
+    }
+    fn put_identity_mode(&self, mode: crate::identity::IdentityMode) -> std::io::Result<()> {
+        self.inner.put_identity_mode(mode)
+    }
+    fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()> {
+        self.inner.checkpoint(dest)
+    }
 }
 
 // =========================================================================
@@ -451,7 +567,13 @@ async fn deleg_exchange_mismatch_step2_and_malformed() {
             }
         }
         // The one allowed requested_token_type.
-        ok(xchg_raw(&st, &with(base(&id, &bt, ACCESS_TYPE), "requested_token_type", ACCESS_TYPE), None, fresh_source()).await);
+        ok(xchg_raw(
+            &st,
+            &with(base(&id, &bt, ACCESS_TYPE), "requested_token_type", ACCESS_TYPE),
+            None,
+            fresh_source(),
+        )
+        .await);
 
         let good = base(&id, &bt, ACCESS_TYPE);
         for (label, f) in [
@@ -500,9 +622,13 @@ async fn deleg_exchange_mismatch_step3_verify_then_classify() {
         let other = b"another-secret";
         let forged_plain = crate::auth::mint_hs256(&json!({"sub": bob, "exp": 9_999_999_999u64}), other);
         let forged_delegated = crate::auth::mint_hs256(
-            &json!({"sub": bob, "aud": crate::auth::DELEGATED_AUD, "exp": 9_999_999_999u64}), other);
+            &json!({"sub": bob, "aud": crate::auth::DELEGATED_AUD, "exp": 9_999_999_999u64}),
+            other,
+        );
         let forged_sub = crate::auth::mint_hs256(
-            &json!({"sub": bob, "aud": crate::auth::SUBTOKEN_AUD, "prefix": "x", "exp": 9_999_999_999u64}), other);
+            &json!({"sub": bob, "aud": crate::auth::SUBTOKEN_AUD, "prefix": "x", "exp": 9_999_999_999u64}),
+            other,
+        );
         let expired = crate::auth::mint_hs256(&json!({"sub": bob, "exp": 100u64}), SECRET);
         for (label, t) in [
             ("forged", forged_plain),
@@ -633,7 +759,9 @@ async fn e1_a_grant_revoked_between_check_and_write_issues_no_token() {
         let r = xchg(&st, &id, &token(&bob), ACCESS_TYPE).await;
         assert!(
             r.status == StatusCode::UNAUTHORIZED || r.status == StatusCode::INTERNAL_SERVER_ERROR,
-            "[{n}] {}: {}", r.status, r.text
+            "[{n}] {}: {}",
+            r.status,
+            r.text
         );
         assert!(!r.text.contains("access_token"), "[{n}] no token for a revoked grant: {}", r.text);
         assert!(stored(&b.store, &id).is_none(), "[{n}] the exchange must not resurrect a revoked grant");
@@ -661,7 +789,8 @@ async fn n3_an_exchange_does_not_undo_a_concurrent_patch() {
         let hs = HookStore::new(b.store.clone());
         let st = state_on(hs.clone());
         let (alice, bob) = (uniq("alice"), uniq("bob"));
-        let id = create(&st, &token(&alice), &bob, json!({"read_only": false})).await["id"].as_str().unwrap().to_string();
+        let id =
+            create(&st, &token(&alice), &bob, json!({"read_only": false})).await["id"].as_str().unwrap().to_string();
         hs.arm(Hook::Narrow, &id, &alice);
         let r = xchg(&st, &id, &token(&bob), ACCESS_TYPE).await;
         assert_eq!(r.status, StatusCode::OK, "[{n}] {}", r.text);
@@ -732,7 +861,10 @@ fn x1_record_exchange_is_conditional_on_liveness_and_the_presented_secret() {
         client.secret_hash = Some("h0".into());
         b.store.put_grant(&client).unwrap();
         let wrong = SecretRotation { expected_hash: "not-h0".into(), new_hash: "h1".into() };
-        assert!(b.store.record_exchange(&client.id, now, Some(&wrong)).unwrap().is_none(), "[{n}] stale secret: refused");
+        assert!(
+            b.store.record_exchange(&client.id, now, Some(&wrong)).unwrap().is_none(),
+            "[{n}] stale secret: refused"
+        );
         let g = stored(&b.store, &client.id).unwrap();
         assert!(g.secret_hash.as_deref() == Some("h0") && g.exchanged_at.is_none(), "[{n}] and nothing written");
         let good = SecretRotation { expected_hash: "h0".into(), new_hash: "h1".into() };
@@ -743,7 +875,10 @@ fn x1_record_exchange_is_conditional_on_liveness_and_the_presented_secret() {
         assert_eq!(g.superseded_secrets, vec!["h0".to_string()], "[{n}] the old hash is remembered");
         assert!(g.exchanged_at.is_some() && g.last_used_at.is_some(), "[{n}]");
         // The same secret again (two racing exchanges) loses.
-        assert!(b.store.record_exchange(&client.id, now, Some(&good)).unwrap().is_none(), "[{n}] a replayed rotation loses");
+        assert!(
+            b.store.record_exchange(&client.id, now, Some(&good)).unwrap().is_none(),
+            "[{n}] a replayed rotation loses"
+        );
     }
 }
 
@@ -815,7 +950,11 @@ async fn deleg_exchange_rate_limit_per_actor_never_the_grant() {
         }
         let r = limited.unwrap_or_else(|| panic!("[{n}] 400 failures by one actor never hit 429"));
         assert_eq!(code(&r), "quota", "[{n}] {}", r.text);
-        assert_eq!(xchg(&st, &id, &mt, ACCESS_TYPE).await.status, StatusCode::TOO_MANY_REQUESTS, "[{n}] still limited from a fresh source");
+        assert_eq!(
+            xchg(&st, &id, &mt, ACCESS_TYPE).await.status,
+            StatusCode::TOO_MANY_REQUESTS,
+            "[{n}] still limited from a fresh source"
+        );
         ok(xchg(&st, &id, &token(&bob), ACCESS_TYPE).await);
         // I5: the LIMITED actor's own valid exchange (it is the
         // actor of another user's grant) still succeeds; only its failures are 429.
@@ -856,7 +995,10 @@ async fn deleg_actor_no_mint_and_named_not_bound_through_the_exchange() {
         let (alice, bob, carol, stranger) = (uniq("alice"), uniq("bob"), uniq("carol"), uniq("stranger"));
         let bt = token(&bob);
         let obj = uniq("ws");
-        assert_eq!(call(&st, "PUT", &format!("/v1/{obj}"), Some(&bt), Some(json!({"name": "x"}))).await.status, StatusCode::CREATED);
+        assert_eq!(
+            call(&st, "PUT", &format!("/v1/{obj}"), Some(&bt), Some(json!({"name": "x"}))).await.status,
+            StatusCode::CREATED
+        );
         let mint = |tok: String| {
             let (st, obj) = (st.clone(), obj.clone());
             async move { call(&st, "POST", "/v1/tokens/sub", Some(&tok), Some(json!({"prefix": obj}))).await }
@@ -866,7 +1008,10 @@ async fn deleg_actor_no_mint_and_named_not_bound_through_the_exchange() {
 
         // Named, not exchanged: bob is free.
         create(&st, &bt, &carol, json!({})).await;
-        status(call(&st, "PATCH", &format!("/v1/tokens/grants/{mine}"), Some(&bt), Some(json!({"label": "a"}))).await, StatusCode::OK);
+        status(
+            call(&st, "PATCH", &format!("/v1/tokens/grants/{mine}"), Some(&bt), Some(json!({"label": "a"}))).await,
+            StatusCode::OK,
+        );
         let m = mint(bt.clone()).await;
         assert_eq!(m.status, StatusCode::OK, "[{n}] named-only is not bound: {}", m.text);
 
@@ -874,23 +1019,43 @@ async fn deleg_actor_no_mint_and_named_not_bound_through_the_exchange() {
         ok(xchg(&st, &ag, &bt, ACCESS_TYPE).await);
         let r = status(mint(bt.clone()).await, StatusCode::FORBIDDEN);
         assert_eq!(code(&r), "delegation-bound", "[{n}] sub-token mint: {}", r.text);
-        let r = status(call(&st, "POST", "/v1/tokens/grants", Some(&bt), Some(json!({"actor": carol}))).await, StatusCode::FORBIDDEN);
+        let r = status(
+            call(&st, "POST", "/v1/tokens/grants", Some(&bt), Some(json!({"actor": carol}))).await,
+            StatusCode::FORBIDDEN,
+        );
         assert_eq!(code(&r), "delegation-bound", "[{n}] {}", r.text);
-        let r = status(call(&st, "PATCH", &format!("/v1/tokens/grants/{mine}"), Some(&bt), Some(json!({"label": "b"}))).await, StatusCode::FORBIDDEN);
+        let r = status(
+            call(&st, "PATCH", &format!("/v1/tokens/grants/{mine}"), Some(&bt), Some(json!({"label": "b"}))).await,
+            StatusCode::FORBIDDEN,
+        );
         assert_eq!(code(&r), "delegation-bound", "[{n}] {}", r.text);
         status(call(&st, "GET", "/v1/tokens/grants", Some(&bt), None).await, StatusCode::OK);
         // The stranger mints normally (on its own object).
         let sobj = uniq("ws");
         let st_tok = token(&stranger);
         call(&st, "PUT", &format!("/v1/{sobj}"), Some(&st_tok), Some(json!({"name": "x"}))).await;
-        assert_eq!(call(&st, "POST", "/v1/tokens/sub", Some(&st_tok), Some(json!({"prefix": sobj}))).await.status, StatusCode::OK, "[{n}]");
+        assert_eq!(
+            call(&st, "POST", "/v1/tokens/sub", Some(&st_tok), Some(json!({"prefix": sobj}))).await.status,
+            StatusCode::OK,
+            "[{n}]"
+        );
         // Revoking his own is still allowed ...
-        assert_eq!(call(&st, "DELETE", &format!("/v1/tokens/grants/{mine}"), Some(&bt), None).await.status, StatusCode::NO_CONTENT, "[{n}]");
+        assert_eq!(
+            call(&st, "DELETE", &format!("/v1/tokens/grants/{mine}"), Some(&bt), None).await.status,
+            StatusCode::NO_CONTENT,
+            "[{n}]"
+        );
 
         // ... and once alice revokes, bob is free again.
-        assert_eq!(call(&st, "DELETE", &format!("/v1/tokens/grants/{ag}"), Some(&token(&alice)), None).await.status, StatusCode::NO_CONTENT);
+        assert_eq!(
+            call(&st, "DELETE", &format!("/v1/tokens/grants/{ag}"), Some(&token(&alice)), None).await.status,
+            StatusCode::NO_CONTENT
+        );
         assert_eq!(mint(bt.clone()).await.status, StatusCode::OK, "[{n}] after the grant ends");
-        status(call(&st, "POST", "/v1/tokens/grants", Some(&bt), Some(json!({"actor": carol}))).await, StatusCode::CREATED);
+        status(
+            call(&st, "POST", "/v1/tokens/grants", Some(&bt), Some(json!({"actor": carol}))).await,
+            StatusCode::CREATED,
+        );
     }
 }
 
@@ -906,7 +1071,10 @@ async fn d7_sub_token_mint_applies_the_one_predicate() {
         let bob = uniq("bob");
         let bt = token(&bob);
         let obj = uniq("ws");
-        assert_eq!(call(&st, "PUT", &format!("/v1/{obj}"), Some(&bt), Some(json!({"name": "x"}))).await.status, StatusCode::CREATED);
+        assert_eq!(
+            call(&st, "PUT", &format!("/v1/{obj}"), Some(&bt), Some(json!({"name": "x"}))).await.status,
+            StatusCode::CREATED
+        );
         let mint = || call(&st, "POST", "/v1/tokens/sub", Some(&bt), Some(json!({"prefix": obj})));
 
         let mut used_only = rec(&uniq("alice"), &bob);
@@ -1060,8 +1228,12 @@ async fn deleg_client_create_returns_a_client_id_and_a_code() {
         assert_eq!(g1["actor"]["kind"], "client", "[{n}] {g1}");
         assert_eq!(g1["actor"]["label"], "Claude Code (official)", "[{n}] {g1}");
         let aid = g1["actor"]["id"].as_str().expect("actor id");
-        let rest = aid.strip_prefix("client:").unwrap_or_else(|| panic!("[{n}] actor id must be client:<random>: {aid}"));
-        assert!(rest.len() >= 22 && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'), "[{n}] {aid}");
+        let rest =
+            aid.strip_prefix("client:").unwrap_or_else(|| panic!("[{n}] actor id must be client:<random>: {aid}"));
+        assert!(
+            rest.len() >= 22 && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+            "[{n}] {aid}"
+        );
         assert_ne!(g1["actor"]["id"], g2["actor"]["id"], "[{n}] ids are random");
         let (c1, c2) = (g1["code"].as_str().expect("code"), g2["code"].as_str().expect("code"));
         assert!(c1.len() >= 22 && c1 != c2, "[{n}] a one-time code of >= 128 random bits");
@@ -1100,7 +1272,10 @@ async fn deleg_client_create_refusals() {
         ("plain method", json!({"client": {"label": "L", "code_challenge": ch, "code_challenge_method": "plain"}})),
         ("no method", json!({"client": {"label": "L", "code_challenge": ch}})),
         ("no challenge", json!({"client": {"label": "L", "code_challenge_method": "S256"}})),
-        ("short challenge", json!({"client": {"label": "L", "code_challenge": "abc", "code_challenge_method": "S256"}})),
+        (
+            "short challenge",
+            json!({"client": {"label": "L", "code_challenge": "abc", "code_challenge_method": "S256"}}),
+        ),
         ("no label", json!({"client": {"code_challenge": ch, "code_challenge_method": "S256"}})),
         ("client not an object", json!({"client": "x"})),
     ];
@@ -1134,7 +1309,10 @@ async fn deleg_client_redeem_gives_the_secret_once() {
         let stored_g = stored(&b.store, g["id"].as_str().unwrap()).expect("stored");
         let h = stored_g.secret_hash.clone().expect("a secret_hash is stored");
         assert_ne!(h, secret, "[{n}] stored hashed");
-        assert!(!serde_json::to_string(&stored_g).unwrap().contains(secret), "[{n}] the secret is nowhere in the stored record");
+        assert!(
+            !serde_json::to_string(&stored_g).unwrap().contains(secret),
+            "[{n}] the secret is nowhere in the stored record"
+        );
         assert!(stored_g.is_live(now_unix()) && stored_g.exchanged_at.is_none(), "[{n}] redeem is not an exchange");
         // Once.
         let r2 = status(redeem(&st, &c, &v).await, StatusCode::UNAUTHORIZED);
@@ -1160,13 +1338,21 @@ async fn deleg_client_redeem_failure_consumes_the_code() {
         let unknown = status(redeem(&st, "no-such-code-xxxxxxxxxxxxxxxxxxxx", &v).await, StatusCode::UNAUTHORIZED);
         // A revoked grant.
         let (g2, v2) = client_grant(&st, &at, json!({})).await;
-        assert_eq!(call(&st, "DELETE", &format!("/v1/tokens/grants/{}", g2["id"].as_str().unwrap()), Some(&at), None).await.status, StatusCode::NO_CONTENT);
+        assert_eq!(
+            call(&st, "DELETE", &format!("/v1/tokens/grants/{}", g2["id"].as_str().unwrap()), Some(&at), None)
+                .await
+                .status,
+            StatusCode::NO_CONTENT
+        );
         let revoked = status(redeem(&st, g2["code"].as_str().unwrap(), &v2).await, StatusCode::UNAUTHORIZED);
         for (label, r) in [("right after wrong", &right_after), ("unknown", &unknown), ("revoked", &revoked)] {
             assert_eq!(r.text, wrong.text, "[{n}] {label}: every redeem failure answers identically");
         }
         assert_eq!(oauth_error(&wrong), "invalid_grant", "[{n}] {}", wrong.text);
-        assert!(stored(&b.store, g["id"].as_str().unwrap()).is_some_and(|g| g.secret_hash.is_none()), "[{n}] no secret was ever issued");
+        assert!(
+            stored(&b.store, g["id"].as_str().unwrap()).is_some_and(|g| g.secret_hash.is_none()),
+            "[{n}] no secret was ever issued"
+        );
     }
 }
 
@@ -1264,7 +1450,8 @@ async fn deleg_client_reuse_of_a_superseded_secret_revokes_the_grant() {
         // Never-valid: ordinary 401, same body as the mismatch cases, no revoke.
         let (gid, s0, _) = signed_in(&st, &at).await;
         let never = status(xchg(&st, &gid, &B64.encode([9u8; 32]), SECRET_TYPE).await, StatusCode::UNAUTHORIZED);
-        let unknown = status(xchg(&st, "no-such-grant", &B64.encode([9u8; 32]), SECRET_TYPE).await, StatusCode::UNAUTHORIZED);
+        let unknown =
+            status(xchg(&st, "no-such-grant", &B64.encode([9u8; 32]), SECRET_TYPE).await, StatusCode::UNAUTHORIZED);
         assert_eq!(never.text, unknown.text, "[{n}] a never-valid secret is steps 4/5's identical 401");
         assert!(stored(&b.store, &gid).unwrap().is_live(now_unix()), "[{n}] and does not revoke");
         let s1 = ok(xchg(&st, &gid, &s0, SECRET_TYPE).await).json["grant_secret"].as_str().unwrap().to_string();
@@ -1280,7 +1467,10 @@ async fn deleg_client_reuse_of_a_superseded_secret_revokes_the_grant() {
         let s1 = ok(xchg(&st, &gid, &s0, SECRET_TYPE).await).json["grant_secret"].as_str().unwrap().to_string();
         let s2 = ok(xchg(&st, &gid, &s1, SECRET_TYPE).await).json["grant_secret"].as_str().unwrap().to_string();
         status(xchg(&st, &gid, &s0, SECRET_TYPE).await, StatusCode::UNAUTHORIZED);
-        assert!(stored(&b.store, &gid).is_none_or(|g| !g.is_live(now_unix())), "[{n}] a secret two rotations old revokes too");
+        assert!(
+            stored(&b.store, &gid).is_none_or(|g| !g.is_live(now_unix())),
+            "[{n}] a secret two rotations old revokes too"
+        );
         status(xchg(&st, &gid, &s2, SECRET_TYPE).await, StatusCode::UNAUTHORIZED);
     }
 }
@@ -1502,7 +1692,9 @@ async fn restact_delegation_off_boot_revokes_everything_and_on_revives_nothing()
         let n = b.name;
         let (alice, bob) = (uniq("alice"), uniq("bob"));
         let ids = seed_every_kind_of_grant(&b.store, &alice, &bob);
-        let mine = |s: &Arc<dyn Store>| -> Vec<GrantRecord> { s.grants().unwrap().into_iter().filter(|g| ids.contains(&g.id)).collect() };
+        let mine = |s: &Arc<dyn Store>| -> Vec<GrantRecord> {
+            s.grants().unwrap().into_iter().filter(|g| ids.contains(&g.id)).collect()
+        };
 
         // A bad value: refuses, touches nothing.
         let e = crate::grants::boot_delegation_switch(b.store.as_ref(), Some("maybe")).expect_err("bad value");
@@ -1541,7 +1733,11 @@ async fn restact_delegation_off_boot_revokes_everything_and_on_revives_nothing()
         hs.fail.store(true, Ordering::SeqCst);
         let e = crate::grants::boot_delegation_switch(hs.as_ref(), Some("off")).expect_err("must refuse boot");
         assert!(!e.is_empty(), "[{n}]");
-        assert_eq!(crate::grants::boot_delegation_switch(hs.as_ref(), Some("on")), Ok(true), "[{n}] on never touches the store");
+        assert_eq!(
+            crate::grants::boot_delegation_switch(hs.as_ref(), Some("on")),
+            Ok(true),
+            "[{n}] on never touches the store"
+        );
     }
 }
 

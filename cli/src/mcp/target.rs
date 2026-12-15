@@ -15,9 +15,8 @@ use crate::context::check_token;
 use crate::grantcmd::is_grant_context;
 use crate::Env;
 use restact::config::{
-    check_config_file, check_plaintext, credentials_path, load_config_with_mode, load_credentials,
-    parse_server_url, resolve_target, resolve_token, ConfigFile, Credentials, FileMeta, Target,
-    TokenSource,
+    check_config_file, check_plaintext, credentials_path, load_config_with_mode, load_credentials, parse_server_url,
+    resolve_target, resolve_token, ConfigFile, Credentials, FileMeta, Target, TokenSource,
 };
 use restact::grant::{refuse_env_token, FileStore};
 use restact::output::sanitize;
@@ -28,9 +27,7 @@ pub fn resolve_default(env: &Env, verbose: bool) -> Result<Option<ContextDefault
     let explicit = super::config::explicit_target_var(&|key| std::env::var(key).ok());
     if let Some(var) = explicit {
         if env.url_flag.is_some() || env.context_flag.is_some() {
-            return Err(CliError::usage(format!(
-                "--url and --context cannot be used with {var}; unset one of them"
-            )));
+            return Err(CliError::usage(format!("--url and --context cannot be used with {var}; unset one of them")));
         }
         return Ok(None);
     }
@@ -38,13 +35,7 @@ pub fn resolve_default(env: &Env, verbose: bool) -> Result<Option<ContextDefault
     let cfg_path = env.config_path();
     let (cfg, cfg_meta) = match &cfg_path {
         Some(p) => load_config_with_mode(p)?,
-        None => (
-            ConfigFile::default(),
-            FileMeta {
-                mode: 0o600,
-                owner_is_self: true,
-            },
-        ),
+        None => (ConfigFile::default(), FileMeta { mode: 0o600, owner_is_self: true }),
     };
     let target = resolve_target(&env.inputs(), &cfg)?;
     let listening = std::env::var("RESTACT_MCP_LISTEN").is_ok_and(|v| !v.trim().is_empty());
@@ -71,10 +62,7 @@ pub fn resolve_default(env: &Env, verbose: bool) -> Result<Option<ContextDefault
         }
     }
     let url = parse_server_url(&target.url)?;
-    let target = Target {
-        url: url.to_string(),
-        ..target
-    };
+    let target = Target { url: url.to_string(), ..target };
     if let (Some(context), Some(p), false) = (&grant_context, &cfg_path, listening) {
         // The grant's token goes to this URL, so the config file is held to the same rules as for a token.
         check_config_file(p, cfg_meta)?;
@@ -140,19 +128,14 @@ pub fn resolve_default(env: &Env, verbose: bool) -> Result<Option<ContextDefault
     }
     // Under LISTEN each HTTP client's own bearer is forwarded to this URL, so
     // the link carries tokens even when we hold none.
-    check_plaintext(
-        &target.url,
-        bearer.is_some() || listening,
-        target.allow_plaintext,
-        target.context.is_some(),
-    )
-    .map_err(|e| {
-        if listening && bearer.is_none() {
-            anyhow::anyhow!("{e} (listening: HTTP clients' tokens would be forwarded in plain http)")
-        } else {
-            e
-        }
-    })?;
+    check_plaintext(&target.url, bearer.is_some() || listening, target.allow_plaintext, target.context.is_some())
+        .map_err(|e| {
+            if listening && bearer.is_none() {
+                anyhow::anyhow!("{e} (listening: HTTP clients' tokens would be forwarded in plain http)")
+            } else {
+                e
+            }
+        })?;
     // Listening on the default target is refused by the caller, so "the built-in was used" would be
     // false: the refusal replaces the hint.
     if let (Some(var), false) = (held_back, listening && target.is_default) {
@@ -169,10 +152,5 @@ pub fn resolve_default(env: &Env, verbose: bool) -> Result<Option<ContextDefault
         };
         eprintln!("* target {} ({how})", sanitize(&target.url));
     }
-    Ok(Some(ContextDefault {
-        url: target.url,
-        bearer,
-        is_default: target.is_default,
-        grant: None,
-    }))
+    Ok(Some(ContextDefault { url: target.url, bearer, is_default: target.is_default, grant: None }))
 }

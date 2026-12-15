@@ -91,7 +91,8 @@ fn opts(policy: Policy, calls: &[&str], paused: bool) -> DeployOptions {
 }
 
 /// The core fixtures, all alice's. Routes are `vis:<name>` (object `vis`, verb `<name>`).
-const CORE: [&str; 7] = ["vis:public", "vis:private", "vis:emptied", "vis:execonly", "vis:readonly", "vis:readers", "vis:edge"];
+const CORE: [&str; 7] =
+    ["vis:public", "vis:private", "vis:emptied", "vis:execonly", "vis:readonly", "vis:readers", "vis:edge"];
 
 fn deploy_fixtures(exec: &dyn Executor, owner: &str, open: bool) {
     let comp = crate::tests::link_at_deploy_tests::verb_component("");
@@ -114,7 +115,12 @@ fn deploy_fixtures(exec: &dyn Executor, owner: &str, open: bool) {
     };
     exec.deploy("vis:private", &comp, private).unwrap_or_else(|e| panic!("deploy vis:private: {e:?}"));
     // The owner emptied read and execute: the owner still lists it.
-    put("vis:emptied", Policy { owner: owner.into(), read: vec![], execute: vec![], write: subjects(&["owner"]) }, &[], false);
+    put(
+        "vis:emptied",
+        Policy { owner: owner.into(), read: vec![], execute: vec![], write: subjects(&["owner"]) },
+        &[],
+        false,
+    );
     put("vis:execonly", pol(owner, &["owner"], &["sub:dave"]), &[], false);
     put("vis:readonly", pol(owner, &["sub:erin"], &["owner"]), &[], false);
     put("vis:readers", pol(owner, &["owner"], &["readers:vis-acl"]), &[], false);
@@ -159,7 +165,8 @@ fn make_exec(process: bool, native: bool) -> (Arc<dyn Executor>, Keep) {
         );
     }
     if let Some(d) = &dir {
-        let mut pe = ProcessExecutor::new(inner, Some(d.path().to_str().unwrap().to_string())).expect("process executor");
+        let mut pe =
+            ProcessExecutor::new(inner, Some(d.path().to_str().unwrap().to_string())).expect("process executor");
         pe.set_confinement(None);
         pe.with_test_compile_child();
         pe.set_exe(crate::tests::delegation_stamp_tests::host_binary().expect("restactd binary"));
@@ -199,7 +206,8 @@ fn world(process: bool, cfg: Cfg) -> World {
     let owner = if cfg.open { "anonymous" } else { "alice" };
     deploy_fixtures(exec.as_ref(), owner, cfg.open);
     let jwt = if cfg.jwt && !cfg.open { Some(SECRET.to_vec()) } else { None };
-    let mut st = Arc::try_unwrap(crate::tests::http_tests::mk_state(exec, jwt, cfg.trusted)).unwrap_or_else(|_| panic!("state already shared"));
+    let mut st = Arc::try_unwrap(crate::tests::http_tests::mk_state(exec, jwt, cfg.trusted))
+        .unwrap_or_else(|_| panic!("state already shared"));
     st.mcp_enabled = cfg.mcp;
     st.openapi_base = cfg.base;
     if let Some((jwks, header)) = &cfg.oidc {
@@ -227,7 +235,14 @@ fn backends() -> [bool; 2] {
 // ---- requests ------------------------------------------------------------------------------
 
 impl World {
-    async fn call(&self, method: &str, uri: &str, bearer: Option<&str>, hdrs: &[(&str, &str)], body: &[u8]) -> (StatusCode, HeaderMap, Vec<u8>) {
+    async fn call(
+        &self,
+        method: &str,
+        uri: &str,
+        bearer: Option<&str>,
+        hdrs: &[(&str, &str)],
+        body: &[u8],
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
         let mut b = Request::builder().method(method).uri(uri).header(header::HOST, "localhost");
         if let Some(t) = bearer {
             b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
@@ -238,7 +253,10 @@ impl World {
         for (k, v) in hdrs {
             b = b.header(*k, *v);
         }
-        let resp = crate::build_router(self.st.clone(), Vec::new()).oneshot(b.body(Body::from(body.to_vec())).unwrap()).await.unwrap();
+        let resp = crate::build_router(self.st.clone(), Vec::new())
+            .oneshot(b.body(Body::from(body.to_vec())).unwrap())
+            .await
+            .unwrap();
         let (status, headers) = (resp.status(), resp.headers().clone());
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap().to_vec();
         (status, headers, bytes)
@@ -271,8 +289,14 @@ impl World {
         let mut r = vec!["owner"];
         r.extend(read);
         let body = json!({"k": "v", "$policy": {"read": r, "write": ["owner"], "delete": ["owner"]}});
-        let (s, _, b) = self.call("PUT", &format!("/v1/{path}"), Some(&tok(who)), &[], body.to_string().as_bytes()).await;
-        assert!(matches!(s, StatusCode::CREATED | StatusCode::NO_CONTENT), "{}: PUT {path}: {s} {}", self.backend, String::from_utf8_lossy(&b));
+        let (s, _, b) =
+            self.call("PUT", &format!("/v1/{path}"), Some(&tok(who)), &[], body.to_string().as_bytes()).await;
+        assert!(
+            matches!(s, StatusCode::CREATED | StatusCode::NO_CONTENT),
+            "{}: PUT {path}: {s} {}",
+            self.backend,
+            String::from_utf8_lossy(&b)
+        );
     }
 }
 
@@ -298,7 +322,11 @@ async fn discovery_lists_each_principal_only_what_it_may_read_or_invoke() {
         let public = set(&["vis:public", "vis:edge"]);
         assert_eq!(w.core(None).await, public, "{b}: anonymous");
         assert_eq!(w.core(Some(&tok("bob"))).await, public, "{b}: bob, another user");
-        assert_eq!(w.core(Some(&tok("alice"))).await, set(&CORE), "{b}: alice owns every verb, even the one she emptied");
+        assert_eq!(
+            w.core(Some(&tok("alice"))).await,
+            set(&CORE),
+            "{b}: alice owns every verb, even the one she emptied"
+        );
         let mut dave = public.clone();
         dave.insert("vis:execonly".into());
         assert_eq!(w.core(Some(&tok("dave"))).await, dave, "{b}: dave, execute-only, lists the verb he may invoke");
@@ -381,7 +409,13 @@ async fn a_trusted_header_principal_lists_its_own_verbs() {
         let (s, _, b) = w.call("GET", "/.well-known/restact", None, &[("x-vis-user", who)], b"").await;
         assert_eq!(s, StatusCode::OK);
         let v: Value = serde_json::from_slice(&b).unwrap();
-        v["verbs"].as_array().unwrap().iter().map(|e| e["route"].as_str().unwrap().to_string()).filter(|r| r.starts_with("vis:")).collect()
+        v["verbs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["route"].as_str().unwrap().to_string())
+            .filter(|r| r.starts_with("vis:"))
+            .collect()
     }
     assert_eq!(ids(&w, "alice").await, set(&CORE), "the owner by trusted header");
     assert_eq!(ids(&w, "bob").await, set(&["vis:public", "vis:edge"]), "another user by trusted header");
@@ -415,7 +449,12 @@ async fn openapi_paths_match_the_callers_discovery_routes() {
             assert_eq!(documented, listed, "{}: openapi paths vs discovery for {:?}", w.backend, t.map(|_| "a token"));
             // Discovery itself must be filtered, so the equality above is not vacuous.
             let private = documented.contains("/v1/vis:private");
-            assert_eq!(private, who.is_some() && t == Some(tok("alice").as_str()), "{}: only the owner's document carries the private verb", w.backend);
+            assert_eq!(
+                private,
+                who.is_some() && t == Some(tok("alice").as_str()),
+                "{}: only the owner's document carries the private verb",
+                w.backend
+            );
         }
     }
 }
@@ -470,7 +509,10 @@ async fn responses_vary_on_the_identity_headers_and_are_private_for_a_caller() {
     assert!(cc.contains("private"), "discovery for a caller is private, got {cc:?}");
     let (_, h, _) = w.disc(None).await;
     let cc = h.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()).unwrap_or("");
-    assert!(!cc.contains("private") && cc.contains("no-cache"), "the anonymous discovery response is shared-cacheable but revalidated, got {cc:?}");
+    assert!(
+        !cc.contains("private") && cc.contains("no-cache"),
+        "the anonymous discovery response is shared-cacheable but revalidated, got {cc:?}"
+    );
     let (s, h, _) = w.disc(Some(&bad_signature())).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
     has_all("discovery 401", &h);
@@ -560,7 +602,10 @@ async fn base_merge_treats_a_hidden_verb_as_not_deployed() {
         let authored = base_doc()["paths"]["/v1/vis:private"].clone();
         let (_, _, anon) = w.openapi(None, None).await;
         assert_eq!(anon["paths"]["/v1/vis:private"], authored, "{b}: anonymous sees the path as the operator wrote it");
-        assert!(!anon.to_string().contains("hiddenSchemaField"), "{b}: a hidden verb's schema is not in components for anonymous: {anon}");
+        assert!(
+            !anon.to_string().contains("hiddenSchemaField"),
+            "{b}: a hidden verb's schema is not in components for anonymous: {anon}"
+        );
         let (_, _, bob) = w.openapi(Some(&tok("bob")), None).await;
         assert_eq!(bob["paths"]["/v1/vis:private"], authored, "{b}: bob too");
         assert!(!bob.to_string().contains("hiddenSchemaField"), "{b}: nor for bob");
@@ -568,7 +613,10 @@ async fn base_merge_treats_a_hidden_verb_as_not_deployed() {
         let op = &alice["paths"]["/v1/vis:private"]["post"];
         assert_eq!(op["operationId"], "operatorPrivate", "{b}: the operator's operation object is kept");
         assert!(op.get("x-restact-verb").is_some(), "{b}: alice gets the live x-restact-verb: {op}");
-        assert!(alice.to_string().contains("hiddenSchemaField"), "{b}: the owner's document carries the verb's components: {alice}");
+        assert!(
+            alice.to_string().contains("hiddenSchemaField"),
+            "{b}: the owner's document carries the verb's components: {alice}"
+        );
     }
 }
 
@@ -593,7 +641,13 @@ async fn facet_list_verbs_is_the_callers_inventory() {
         let w = world(process, Cfg { mcp: true, ..Default::default() });
         let b = w.backend;
         let routes = |v: &Value| -> BTreeSet<String> {
-            v["result"]["structuredContent"]["verbs"].as_array().expect("verbs").iter().map(|e| e["route"].as_str().unwrap().to_string()).filter(|r| r.starts_with("vis:")).collect()
+            v["result"]["structuredContent"]["verbs"]
+                .as_array()
+                .expect("verbs")
+                .iter()
+                .map(|e| e["route"].as_str().unwrap().to_string())
+                .filter(|r| r.starts_with("vis:"))
+                .collect()
         };
         let (alice, bob) = (tok("alice"), tok("bob"));
         let bob_list = mcp(&w, Some(&bob), call_body(1, "list_verbs", json!({}))).await;
@@ -622,8 +676,14 @@ async fn a_listed_verbs_edge_to_a_hidden_verb_stays_visible() {
     for process in backends() {
         let w = world(process, Cfg::default());
         let (_, _, v) = w.disc(Some(&tok("bob"))).await;
-        let edge = v["verbs"].as_array().unwrap().iter().find(|e| e["route"] == "vis:edge").expect("bob lists vis:edge");
-        assert_eq!(edge["verb"]["callGraph"], json!([{"verb": "vis:private", "kind": "action"}]), "{}: {edge}", w.backend);
+        let edge =
+            v["verbs"].as_array().unwrap().iter().find(|e| e["route"] == "vis:edge").expect("bob lists vis:edge");
+        assert_eq!(
+            edge["verb"]["callGraph"],
+            json!([{"verb": "vis:private", "kind": "action"}]),
+            "{}: {edge}",
+            w.backend
+        );
         // The edge does not leak the callee itself.
         assert!(!w.core(Some(&tok("bob"))).await.contains("vis:private"), "{}: the callee stays hidden", w.backend);
     }
@@ -656,7 +716,10 @@ async fn invoking_a_hidden_verb_is_refused_never_answered_as_absent() {
         // Control: a route nothing is deployed at is still the absent-verb answer.
         let (s, _, body) = w.call("POST", "/v1/vis:nothing", Some(&tok("alice")), &[], b"{}").await;
         assert_eq!(s, StatusCode::NOT_FOUND, "{b}: {}", String::from_utf8_lossy(&body));
-        assert!(String::from_utf8_lossy(&body).contains("verb-not-deployed"), "{b}: the absent route keeps its meaning");
+        assert!(
+            String::from_utf8_lossy(&body).contains("verb-not-deployed"),
+            "{b}: the absent route keeps its meaning"
+        );
     }
 }
 
@@ -668,11 +731,18 @@ async fn a_composed_call_to_a_hidden_verb_is_a_refusal_not_an_absence() {
     let (s, _, body) = w.call("POST", "/v1/vis-c:run", Some(&tok("bob")), &[], b"").await;
     let text = String::from_utf8_lossy(&body).to_string();
     assert_eq!(s, StatusCode::OK, "the composer itself is public: {text}");
-    assert!(text.starts_with("ERR:forbidden:"), "bob's composed call to alice's private verb is refused as forbidden: {text}");
+    assert!(
+        text.starts_with("ERR:forbidden:"),
+        "bob's composed call to alice's private verb is refused as forbidden: {text}"
+    );
     assert!(!text.contains("verb-not-deployed"), "never reported as absent: {text}");
     let (s, _, body) = w.call("POST", "/v1/vis-c:run", Some(&tok("alice")), &[], b"").await;
     assert_eq!(s, StatusCode::OK);
-    assert!(!String::from_utf8_lossy(&body).starts_with("ERR:"), "control: the owner's composed call is admitted: {}", String::from_utf8_lossy(&body));
+    assert!(
+        !String::from_utf8_lossy(&body).starts_with("ERR:"),
+        "control: the owner's composed call is admitted: {}",
+        String::from_utf8_lossy(&body)
+    );
 }
 
 // ---- check 9: shadowing and pausing ------------------------------------------------------
@@ -684,11 +754,23 @@ async fn a_shadowed_native_and_its_upload_list_as_one_entry() {
     for process in backends() {
         let w = world(process, Cfg { mcp: true, ..Default::default() });
         let b = w.backend;
-        let entries = |v: &Value| -> Vec<bool> { v["verbs"].as_array().unwrap().iter().filter(|e| e["route"] == "vis-s:run").map(|e| e["ownedByCaller"].as_bool().unwrap()).collect() };
+        let entries = |v: &Value| -> Vec<bool> {
+            v["verbs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|e| e["route"] == "vis-s:run")
+                .map(|e| e["ownedByCaller"].as_bool().unwrap())
+                .collect()
+        };
         let (_, _, bob) = w.disc(Some(&tok("bob"))).await;
         assert_eq!(entries(&bob), vec![false], "{b}: one entry for the route, the native");
         let facet = mcp(&w, Some(&tok("bob")), call_body(1, "list_verbs", json!({}))).await;
-        assert_eq!(entries(&facet["result"]["structuredContent"]), vec![false], "{b}: list_verbs agrees with discovery: {facet}");
+        assert_eq!(
+            entries(&facet["result"]["structuredContent"]),
+            vec![false],
+            "{b}: list_verbs agrees with discovery: {facet}"
+        );
         // The isolation worker here registers no native, so only the in-process cell can see the native answer.
         if !process {
             let (s, _, body) = w.call("POST", "/v1/vis-s:run", Some(&tok("bob")), &[], b"{}").await;
@@ -696,7 +778,11 @@ async fn a_shadowed_native_and_its_upload_list_as_one_entry() {
             assert_eq!(&body[..], b"native", "{b}: the dormant upload does not answer");
         }
         let (_, _, alice) = w.disc(Some(&tok("alice"))).await;
-        assert_eq!(entries(&alice), vec![false], "{b}: the native is not alice's even though she stored the dormant record");
+        assert_eq!(
+            entries(&alice),
+            vec![false],
+            "{b}: the native is not alice's even though she stored the dormant record"
+        );
     }
 }
 
@@ -704,9 +790,20 @@ async fn a_shadowed_native_and_its_upload_list_as_one_entry() {
 async fn a_paused_hook_lists_like_an_unpaused_one() {
     for process in backends() {
         let w = world(process, Cfg::default());
-        let hooks = |r: BTreeSet<String>| -> BTreeSet<String> { r.into_iter().filter(|x| x.starts_with("vis-h:")).collect() };
-        assert_eq!(hooks(w.all_routes(Some(&tok("bob"))).await), set(&["vis-h:onChange", "vis-h:onCreate"]), "{}: bob: public hooks, paused or not; the private paused one hidden", w.backend);
-        assert_eq!(hooks(w.all_routes(Some(&tok("alice"))).await), set(&["vis-h:onChange", "vis-h:onCreate", "vis-h:onDelete"]), "{}: alice", w.backend);
+        let hooks =
+            |r: BTreeSet<String>| -> BTreeSet<String> { r.into_iter().filter(|x| x.starts_with("vis-h:")).collect() };
+        assert_eq!(
+            hooks(w.all_routes(Some(&tok("bob"))).await),
+            set(&["vis-h:onChange", "vis-h:onCreate"]),
+            "{}: bob: public hooks, paused or not; the private paused one hidden",
+            w.backend
+        );
+        assert_eq!(
+            hooks(w.all_routes(Some(&tok("alice"))).await),
+            set(&["vis-h:onChange", "vis-h:onCreate", "vis-h:onDelete"]),
+            "{}: alice",
+            w.backend
+        );
     }
 }
 
@@ -720,7 +817,10 @@ async fn the_process_executor_descriptors_carry_the_parents_policy() {
         let t = who.as_deref();
         assert_eq!(a.all_routes(t).await, b.all_routes(t).await, "the two backends list the same verbs");
     }
-    assert!(!b.core(Some(&tok("bob"))).await.contains("vis:private"), "process-isolation hides alice's private verb from bob");
+    assert!(
+        !b.core(Some(&tok("bob"))).await.contains("vis:private"),
+        "process-isolation hides alice's private verb from bob"
+    );
 }
 
 // ---- delegated tokens and operators ------------------------------------------------------
@@ -763,8 +863,17 @@ async fn a_delegated_token_lists_what_its_subject_lists() {
                 assert_eq!(resp.status(), StatusCode::OK, "{b}: delegated discovery for {subject}");
                 let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
                 let v: Value = serde_json::from_slice(&bytes).unwrap();
-                let got: BTreeSet<String> = v["verbs"].as_array().unwrap().iter().map(|e| e["route"].as_str().unwrap().to_string()).filter(|r| r.starts_with("vis:")).collect();
-                assert_eq!(got, expected, "{b}: a read_only={read_only} delegated token on {subject}'s grant lists {subject}'s set");
+                let got: BTreeSet<String> = v["verbs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|e| e["route"].as_str().unwrap().to_string())
+                    .filter(|r| r.starts_with("vis:"))
+                    .collect();
+                assert_eq!(
+                    got, expected,
+                    "{b}: a read_only={read_only} delegated token on {subject}'s grant lists {subject}'s set"
+                );
             }
         }
     }
@@ -779,7 +888,10 @@ async fn an_operator_who_is_not_the_owner_does_not_list_an_owner_only_verb() {
         let (s, _, _) = w.call("GET", "/v1/vis:private/meta", Some(&op), &[], b"").await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{b}: precondition: the operator cannot read the verb's meta");
         let listed = w.core(Some(&op)).await;
-        assert!(!listed.contains("vis:private"), "{b}: the operator must not list alice's owner-only verb; got {listed:?}");
+        assert!(
+            !listed.contains("vis:private"),
+            "{b}: the operator must not list alice's owner-only verb; got {listed:?}"
+        );
         assert_eq!(listed, set(&["vis:public", "vis:edge"]), "{b}: the operator lists what policy admits");
     }
 }
@@ -808,7 +920,10 @@ fn assert_every_entry_has_a_boolean(verbs: &Value, ctx: &str) {
     assert!(!arr.is_empty(), "{ctx}: precondition: the listing is not empty");
     for e in arr {
         assert!(e["ownedByCaller"].is_boolean(), "{ctx}: {} carries no boolean ownedByCaller: {e}", e["route"]);
-        assert!(e["verb"].get("ownedByCaller").is_none(), "{ctx}: the marker is on the entry, never inside the verb descriptor: {e}");
+        assert!(
+            e["verb"].get("ownedByCaller").is_none(),
+            "{ctx}: the marker is on the entry, never inside the verb descriptor: {e}"
+        );
     }
 }
 
@@ -817,7 +932,9 @@ fn assert_every_entry_has_a_boolean(verbs: &Value, ctx: &str) {
 fn deploy_shadow_fixtures(w: &World) {
     let comp = crate::tests::link_at_deploy_tests::verb_component("");
     let put = |route: &str, owner: &str| {
-        w.st.exec.deploy(route, &comp, opts(pol(owner, &["public"], &["public"]), &[], false)).unwrap_or_else(|e| panic!("deploy {route}: {e:?}"));
+        w.st.exec
+            .deploy(route, &comp, opts(pol(owner, &["public"], &["public"]), &[], false))
+            .unwrap_or_else(|e| panic!("deploy {route}: {e:?}"));
     };
     put("docs/{id}:render", "alice");
     put("docs/b1:render", "bob");
@@ -830,7 +947,8 @@ async fn the_owned_by_caller_token_is_advertised_to_every_caller() {
         for who in [None, Some(tok("alice")), Some(tok("bob"))] {
             let (s, _, v) = w.disc(who.as_deref()).await;
             assert_eq!(s, StatusCode::OK, "{}", w.backend);
-            let feats: Vec<&str> = v["service"]["features"].as_array().expect("features").iter().filter_map(|f| f.as_str()).collect();
+            let feats: Vec<&str> =
+                v["service"]["features"].as_array().expect("features").iter().filter_map(|f| f.as_str()).collect();
             assert!(feats.contains(&OWNED_TOKEN), "{}: {OWNED_TOKEN} missing from {feats:?}", w.backend);
         }
     }
@@ -843,7 +961,8 @@ async fn the_idempotency_key_token_is_advertised_to_every_caller() {
         for who in [None, Some(tok("alice"))] {
             let (s, _, v) = w.disc(who.as_deref()).await;
             assert_eq!(s, StatusCode::OK, "{}", w.backend);
-            let feats: Vec<&str> = v["service"]["features"].as_array().expect("features").iter().filter_map(|f| f.as_str()).collect();
+            let feats: Vec<&str> =
+                v["service"]["features"].as_array().expect("features").iter().filter_map(|f| f.as_str()).collect();
             assert!(feats.contains(&"idempotency-key"), "{}: idempotency-key missing from {feats:?}", w.backend);
         }
     }
@@ -867,9 +986,17 @@ async fn owner_is_true_and_every_other_principal_is_false() {
         }
         // Execute- and read-only access is not ownership.
         let (_, _, dave) = w.disc(Some(&tok("dave"))).await;
-        assert_eq!(owned(&dave["verbs"], "vis:execonly"), Some(false), "{b}: dave may execute vis:execonly, it is still alice's");
+        assert_eq!(
+            owned(&dave["verbs"], "vis:execonly"),
+            Some(false),
+            "{b}: dave may execute vis:execonly, it is still alice's"
+        );
         let (_, _, erin) = w.disc(Some(&tok("erin"))).await;
-        assert_eq!(owned(&erin["verbs"], "vis:readonly"), Some(false), "{b}: erin may read vis:readonly, it is still alice's");
+        assert_eq!(
+            owned(&erin["verbs"], "vis:readonly"),
+            Some(false),
+            "{b}: erin may read vis:readonly, it is still alice's"
+        );
     }
 }
 
@@ -890,15 +1017,27 @@ async fn anonymous_is_never_an_owner_even_on_an_open_host() {
         let w = world(process, Cfg::default());
         let (_, _, anon) = w.disc(None).await;
         assert_every_entry_has_a_boolean(&anon["verbs"], w.backend);
-        assert!(anon["verbs"].as_array().unwrap().iter().all(|e| e["ownedByCaller"] == false), "{}: anonymous under auth: {anon}", w.backend);
+        assert!(
+            anon["verbs"].as_array().unwrap().iter().all(|e| e["ownedByCaller"] == false),
+            "{}: anonymous under auth: {anon}",
+            w.backend
+        );
 
         let open = world(process, Cfg { open: true, ..Default::default() });
         let (_, _, doc) = open.disc(None).await;
         let verbs = doc["verbs"].as_array().expect("verbs");
-        assert!(verbs.iter().any(|e| e["route"] == "vis:private"), "{}: precondition: the open host lists the anonymous-owned verb", open.backend);
+        assert!(
+            verbs.iter().any(|e| e["route"] == "vis:private"),
+            "{}: precondition: the open host lists the anonymous-owned verb",
+            open.backend
+        );
         assert_every_entry_has_a_boolean(&doc["verbs"], open.backend);
         for e in verbs {
-            assert_eq!(e["ownedByCaller"], false, "{}: the anonymous principal owns {} on an open host, and still reads false", open.backend, e["route"]);
+            assert_eq!(
+                e["ownedByCaller"], false,
+                "{}: the anonymous principal owns {} on an open host, and still reads false",
+                open.backend, e["route"]
+            );
         }
     }
 }
@@ -914,7 +1053,11 @@ async fn a_delegated_token_reports_the_grants_subject() {
         let b = w.backend;
         // The actor is the owner of a verb of her own, so a presenter-based answer would show it.
         w.st.exec
-            .deploy("vis-g:own", &crate::tests::link_at_deploy_tests::verb_component(""), opts(pol("gina", &["public"], &["public"]), &[], false))
+            .deploy(
+                "vis-g:own",
+                &crate::tests::link_at_deploy_tests::verb_component(""),
+                opts(pol("gina", &["public"], &["public"]), &[], false),
+            )
             .expect("deploy gina's verb");
         let router = crate::grants::test_router(&w.st);
         for (subject, vis_public) in [("alice", true), ("bob", false)] {
@@ -932,10 +1075,19 @@ async fn a_delegated_token_reports_the_grants_subject() {
                     .unwrap();
                 let resp = router.clone().oneshot(req).await.unwrap();
                 assert_eq!(resp.status(), StatusCode::OK, "{b}: delegated discovery for {subject}");
-                let v: Value = serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+                let v: Value =
+                    serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
                 assert_every_entry_has_a_boolean(&v["verbs"], b);
-                assert_eq!(owned(&v["verbs"], "vis:public"), Some(vis_public), "{b}: read_only={read_only} grant on {subject}: vis:public");
-                assert_eq!(owned(&v["verbs"], "vis-g:own"), Some(false), "{b}: the actor's own verb is not the subject's (read_only={read_only}, subject {subject})");
+                assert_eq!(
+                    owned(&v["verbs"], "vis:public"),
+                    Some(vis_public),
+                    "{b}: read_only={read_only} grant on {subject}: vis:public"
+                );
+                assert_eq!(
+                    owned(&v["verbs"], "vis-g:own"),
+                    Some(false),
+                    "{b}: the actor's own verb is not the subject's (read_only={read_only}, subject {subject})"
+                );
             }
         }
     }
@@ -979,15 +1131,27 @@ async fn a_route_holding_a_native_and_a_stored_upload_lists_once_as_the_native()
         let b = w.backend;
         let (_, _, disc) = w.disc(Some(&tok("alice"))).await;
         let facet = mcp(&w, Some(&tok("alice")), call_body(1, "list_verbs", json!({}))).await;
-        for (what, verbs) in [("discovery", &disc["verbs"]), ("list_verbs", &facet["result"]["structuredContent"]["verbs"])] {
+        for (what, verbs) in
+            [("discovery", &disc["verbs"]), ("list_verbs", &facet["result"]["structuredContent"]["verbs"])]
+        {
             let mut seen = BTreeSet::new();
             for e in verbs.as_array().expect("verbs") {
-                assert!(seen.insert(e["route"].as_str().unwrap().to_string()), "{b}: {what} lists {} more than once", e["route"]);
+                assert!(
+                    seen.insert(e["route"].as_str().unwrap().to_string()),
+                    "{b}: {what} lists {} more than once",
+                    e["route"]
+                );
             }
             let hits: Vec<&Value> = verbs.as_array().unwrap().iter().filter(|e| e["route"] == "vis-s:run").collect();
             assert_eq!(hits.len(), 1, "{b}: {what}: one entry for vis-s:run: {hits:?}");
-            assert_ne!(hits[0]["verb"]["sourceMediaType"], "application/wasm", "{b}: {what}: the native is the entry that runs");
-            assert_eq!(hits[0]["ownedByCaller"], false, "{b}: {what}: the dormant upload's owner does not own the native");
+            assert_ne!(
+                hits[0]["verb"]["sourceMediaType"], "application/wasm",
+                "{b}: {what}: the native is the entry that runs"
+            );
+            assert_eq!(
+                hits[0]["ownedByCaller"], false,
+                "{b}: {what}: the dormant upload's owner does not own the native"
+            );
         }
     }
 }
@@ -1026,13 +1190,22 @@ async fn meta_openapi_and_object_representations_never_carry_the_marker() {
 
             let (s, _, body) = w.call("GET", "/v1/vis-ws/1", t, &[], b"").await;
             assert_eq!(s, StatusCode::OK, "{b}: object GET: {}", String::from_utf8_lossy(&body));
-            assert!(!String::from_utf8_lossy(&body).contains("ownedByCaller"), "{b}: an object representation carries the marker");
+            assert!(
+                !String::from_utf8_lossy(&body).contains("ownedByCaller"),
+                "{b}: an object representation carries the marker"
+            );
         }
         // The descriptors discovery nests under each entry stay byte-identical for two callers.
         let (_, _, a) = w.disc(Some(&tok("alice"))).await;
         let (_, _, bo) = w.disc(Some(&tok("bob"))).await;
-        let verb_of = |d: &Value, r: &str| d["verbs"].as_array().unwrap().iter().find(|e| e["route"] == r).map(|e| e["verb"].to_string());
-        assert_eq!(verb_of(&a, "vis:public"), verb_of(&bo, "vis:public"), "{b}: the descriptor is the same for every caller");
+        let verb_of = |d: &Value, r: &str| {
+            d["verbs"].as_array().unwrap().iter().find(|e| e["route"] == r).map(|e| e["verb"].to_string())
+        };
+        assert_eq!(
+            verb_of(&a, "vis:public"),
+            verb_of(&bo, "vis:public"),
+            "{b}: the descriptor is the same for every caller"
+        );
     }
 }
 
@@ -1063,7 +1236,11 @@ async fn an_operators_own_verb_is_true_only_for_that_operator() {
         let w = world(process, Cfg { operator: true, ..Default::default() });
         let b = w.backend;
         w.st.exec
-            .deploy(":visOp", &crate::tests::link_at_deploy_tests::verb_component(""), opts(pol("op", &["public"], &["public"]), &[], false))
+            .deploy(
+                ":visOp",
+                &crate::tests::link_at_deploy_tests::verb_component(""),
+                opts(pol("op", &["public"], &["public"]), &[], false),
+            )
             .expect("deploy the operator's verb");
         for (who, want) in [("op", true), ("alice", false), ("bob", false)] {
             let (_, _, v) = w.disc(Some(&tok(who))).await;
@@ -1084,7 +1261,11 @@ async fn the_bit_follows_a_reown() {
         assert!(moved.is_some_and(|r| r.is_ok()), "{b}: reown applied");
         for who in ["alice", "carol", "bob"] {
             let (_, _, v) = w.disc(Some(&tok(who))).await;
-            assert_eq!(owned(&v["verbs"], "vis:public"), Some(false), "{b}: {who} right after the reown, before carol wrote anything");
+            assert_eq!(
+                owned(&v["verbs"], "vis:public"),
+                Some(false),
+                "{b}: {who} right after the reown, before carol wrote anything"
+            );
         }
         let comp = crate::tests::link_at_deploy_tests::verb_component("");
         let mut redeploy = opts(pol("carol", &["public"], &["public"]), &[], false);
@@ -1110,7 +1291,8 @@ async fn a_restart_keeps_the_bit() {
     drop(first);
     drop(store);
     let second: Arc<dyn Executor> = Arc::new(WasmtimeExecutor::new(fs_store(dir.path())).expect("restarted executor"));
-    let st = Arc::try_unwrap(crate::tests::http_tests::mk_state(second, Some(SECRET.to_vec()), Default::default())).unwrap_or_else(|_| panic!("state already shared"));
+    let st = Arc::try_unwrap(crate::tests::http_tests::mk_state(second, Some(SECRET.to_vec()), Default::default()))
+        .unwrap_or_else(|_| panic!("state already shared"));
     let w = World { backend: "fs-restart", st: Arc::new(st), _keep: Some(dir) };
     for (who, want) in [("alice", true), ("bob", false)] {
         let (_, _, v) = w.disc(Some(&tok(who))).await;
@@ -1125,7 +1307,12 @@ async fn the_marker_names_no_principal() {
         let (_, _, v) = w.disc(Some(&tok("bob"))).await;
         for e in v["verbs"].as_array().unwrap() {
             let keys: BTreeSet<&str> = e.as_object().unwrap().keys().map(String::as_str).collect();
-            assert_eq!(keys, ["ownedByCaller", "route", "verb"].into_iter().collect(), "{}: an entry is exactly route, verb and the marker: {e}", w.backend);
+            assert_eq!(
+                keys,
+                ["ownedByCaller", "route", "verb"].into_iter().collect(),
+                "{}: an entry is exactly route, verb and the marker: {e}",
+                w.backend
+            );
         }
     }
 }
@@ -1133,18 +1320,26 @@ async fn the_marker_names_no_principal() {
 /// The x-restact schema models the entry and the document, and enumerates the token.
 #[test]
 fn the_schema_declares_the_entry_the_document_and_the_token() {
-    let schema: Value = serde_json::from_str(include_str!("../../../openapi/x-restact-extension.schema.json")).expect("schema");
+    let schema: Value =
+        serde_json::from_str(include_str!("../../../openapi/x-restact-extension.schema.json")).expect("schema");
     let defs = &schema["$defs"];
-    assert!(defs["featureToken"]["enum"].as_array().expect("featureToken enum").iter().any(|t| t == OWNED_TOKEN), "featureToken lacks {OWNED_TOKEN}");
+    assert!(
+        defs["featureToken"]["enum"].as_array().expect("featureToken enum").iter().any(|t| t == OWNED_TOKEN),
+        "featureToken lacks {OWNED_TOKEN}"
+    );
     let entry = &defs["discoveryVerbEntry"];
     assert_eq!(entry["properties"]["ownedByCaller"]["type"], "boolean", "discoveryVerbEntry: {entry}");
     assert_eq!(entry["additionalProperties"], false, "discoveryVerbEntry is strict");
-    let required: BTreeSet<&str> = entry["required"].as_array().expect("required").iter().filter_map(|r| r.as_str()).collect();
-    assert_eq!(required, ["route", "verb"].into_iter().collect(), "an entry from a server without the token still validates");
+    let required: BTreeSet<&str> =
+        entry["required"].as_array().expect("required").iter().filter_map(|r| r.as_str()).collect();
+    assert_eq!(
+        required,
+        ["route", "verb"].into_iter().collect(),
+        "an entry from a server without the token still validates"
+    );
     assert!(defs["discoveryDocument"]["properties"]["verbs"].is_object(), "discoveryDocument models the verbs array");
     assert!(defs["verb"]["properties"].get("ownedByCaller").is_none(), "the descriptor never declares the marker");
 }
-
 
 // ---- who put the code and declarations in place (restact#222) ------------------------------
 
@@ -1196,7 +1391,14 @@ impl World {
         self.send_bearer(method, uri, &tok(who), ct, body).await
     }
 
-    async fn send_bearer(&self, method: &str, uri: &str, bearer: &str, ct: &str, body: Vec<u8>) -> (StatusCode, String) {
+    async fn send_bearer(
+        &self,
+        method: &str,
+        uri: &str,
+        bearer: &str,
+        ct: &str,
+        body: Vec<u8>,
+    ) -> (StatusCode, String) {
         let req = Request::builder()
             .method(method)
             .uri(uri)
@@ -1245,9 +1447,19 @@ impl World {
 
     /// The sha of the first history entry written by `by`.
     async fn history_sha_by(&self, route: &str, by: &str) -> String {
-        let h = self.must("history", self.send("GET", &format!("/v1/{route}/history"), "alice", "application/json", Vec::new()).await).await;
+        let h = self
+            .must(
+                "history",
+                self.send("GET", &format!("/v1/{route}/history"), "alice", "application/json", Vec::new()).await,
+            )
+            .await;
         let v: Value = serde_json::from_str(&h).expect("history json");
-        v["history"].as_array().expect("history array").iter().find(|e| e["deployedBy"] == by).unwrap_or_else(|| panic!("{}: no history entry by {by}: {h}", self.backend))["sha256"]
+        v["history"]
+            .as_array()
+            .expect("history array")
+            .iter()
+            .find(|e| e["deployedBy"] == by)
+            .unwrap_or_else(|| panic!("{}: no history entry by {by}: {h}", self.backend))["sha256"]
             .as_str()
             .expect("sha256")
             .to_string()
@@ -1274,7 +1486,13 @@ impl World {
         let route = format!("{tag}{name}:act");
         self.deploy_as("alice", &route, "", wasm_n(0)).await;
         self.grant_bob_write(&route).await;
-        self.expect_bit("alice", &route, true, "after she deploys it and opens write to bob (policy is not a code or declaration write)").await;
+        self.expect_bit(
+            "alice",
+            &route,
+            true,
+            "after she deploys it and opens write to bob (policy is not a code or declaration write)",
+        )
+        .await;
         route
     }
 }
@@ -1371,12 +1589,20 @@ async fn rollbacks(w: &World, tag: &str) {
 async fn policy_writes_do_not_count(w: &World, tag: &str) {
     let r = w.alices_verb(tag, "pol").await;
     let body = json!({"execute": ["public"], "write": ["owner", "sub:bob", "sub:dave"]}).to_string().into_bytes();
-    w.must("alice rewrites the policy", w.send("PUT", &format!("/v1/{r}/policy"), "alice", "application/json", body).await).await;
+    w.must(
+        "alice rewrites the policy",
+        w.send("PUT", &format!("/v1/{r}/policy"), "alice", "application/json", body).await,
+    )
+    .await;
     w.expect_bit("alice", &r, true, "after she rewrote the policy").await;
     w.put_code_as("bob", &r, wasm_n(1)).await;
     w.expect_bit("alice", &r, false, "precondition: bob's write flips it").await;
     let body = json!({"execute": ["public"], "write": ["owner", "sub:bob"]}).to_string().into_bytes();
-    w.must("alice narrows the policy", w.send("PUT", &format!("/v1/{r}/policy"), "alice", "application/json", body).await).await;
+    w.must(
+        "alice narrows the policy",
+        w.send("PUT", &format!("/v1/{r}/policy"), "alice", "application/json", body).await,
+    )
+    .await;
     w.expect_bit("alice", &r, false, "a policy write by the owner does not undo bob's code").await;
 }
 
@@ -1406,7 +1632,8 @@ async fn all_scenarios(w: &World, tag: &str) {
 /// A world over a store, with no fixtures: the verbs are the test's own.
 fn world_on(store: Arc<dyn Store>, backend: &'static str, keep: Keep) -> World {
     let exec: Arc<dyn Executor> = Arc::new(WasmtimeExecutor::new(store).expect("executor"));
-    let st = Arc::try_unwrap(crate::tests::http_tests::mk_state(exec, Some(SECRET.to_vec()), Default::default())).unwrap_or_else(|_| panic!("state already shared"));
+    let st = Arc::try_unwrap(crate::tests::http_tests::mk_state(exec, Some(SECRET.to_vec()), Default::default()))
+        .unwrap_or_else(|_| panic!("state already shared"));
     World { backend, st: Arc::new(st), _keep: keep }
 }
 
@@ -1473,10 +1700,42 @@ async fn a_restart_keeps_the_writer_records() {
 async fn a_record_with_no_declarations_or_props_writer_reads_false() {
     // Every field a record had before the writer records existed; anything else is stripped.
     const LEGACY: &[&str] = &[
-        "route", "kind", "sha256", "fuel", "memory_bytes", "wall_clock_ms", "allowed_calls", "action_calls", "imports", "source_media_type",
-        "created_at_unix", "owner", "read", "execute", "write", "granted_compose", "granted_data", "granted_event", "granted_llm", "http",
-        "produces", "description", "requires", "input_schema", "output_schema", "source_sha256", "component", "data_properties",
-        "runs_as_owner", "invoker_grant", "paused", "deployed_by", "first_deployed_at_unix", "code_deployed_at_unix", "history", "delegation",
+        "route",
+        "kind",
+        "sha256",
+        "fuel",
+        "memory_bytes",
+        "wall_clock_ms",
+        "allowed_calls",
+        "action_calls",
+        "imports",
+        "source_media_type",
+        "created_at_unix",
+        "owner",
+        "read",
+        "execute",
+        "write",
+        "granted_compose",
+        "granted_data",
+        "granted_event",
+        "granted_llm",
+        "http",
+        "produces",
+        "description",
+        "requires",
+        "input_schema",
+        "output_schema",
+        "source_sha256",
+        "component",
+        "data_properties",
+        "runs_as_owner",
+        "invoker_grant",
+        "paused",
+        "deployed_by",
+        "first_deployed_at_unix",
+        "code_deployed_at_unix",
+        "history",
+        "delegation",
     ];
     let dir = tempfile::tempdir().expect("tempdir");
     let route = "vooldrecord:act";
@@ -1486,7 +1745,8 @@ async fn a_record_with_no_declarations_or_props_writer_reads_false() {
         w.expect_bit("alice", route, true, "precondition: alice deployed it").await;
     }
     let manifest = crate::store::fs_store_root(dir.path()).join("deployments.json");
-    let mut records: Vec<Value> = serde_json::from_slice(&std::fs::read(&manifest).expect("manifest")).expect("manifest json");
+    let mut records: Vec<Value> =
+        serde_json::from_slice(&std::fs::read(&manifest).expect("manifest")).expect("manifest json");
     let mut stripped = Vec::new();
     for rec in records.iter_mut().filter(|r| r["route"] == route) {
         let obj = rec.as_object_mut().expect("record object");
@@ -1524,7 +1784,11 @@ async fn a_failed_record_read_is_never_a_creating_write() {
             }
             _ => w.send("PUT", &format!("/v1/{route}/code"), "alice", "application/wasm", wasm_n(2)).await,
         };
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{kind}: a failed read of the record refuses the write: {body}");
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{kind}: a failed read of the record refuses the write: {body}"
+        );
         assert!(body.contains("unavailable"), "{kind}: {body}");
         faulty.heal();
         w.expect_bit("alice", &route, false, "after the refused write: nothing was recorded as hers").await;
@@ -1565,7 +1829,8 @@ async fn a_delegated_write_is_the_grants_subjects() {
 }
 
 fn js_runner() -> Option<String> {
-    let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+    let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
     if p.exists() {
         return p.to_str().map(str::to_string);
     }
@@ -1594,17 +1859,33 @@ async fn a_script_verbs_writers_follow_the_same_rule() {
     w.must("alice deploys the script", w.send("POST", &deploy, "alice", "text/javascript", JS_A.into()).await).await;
     w.grant_bob_write(&route).await;
     w.expect_bit("alice", &route, true, "after she deployed the script and opened write to bob").await;
-    w.must("bob replaces the script", w.send("PUT", &format!("/v1/{route}/code"), "bob", "text/javascript", JS_B.into()).await).await;
+    w.must(
+        "bob replaces the script",
+        w.send("PUT", &format!("/v1/{route}/code"), "bob", "text/javascript", JS_B.into()).await,
+    )
+    .await;
     w.expect_bit("alice", &route, false, "after bob replaced the script").await;
     let policy = json!({"execute": ["public"], "write": ["owner", "sub:bob"]}).to_string().into_bytes();
-    w.must("alice rewrites the policy", w.send("PUT", &format!("/v1/{route}/policy"), "alice", "application/json", policy.clone()).await).await;
+    w.must(
+        "alice rewrites the policy",
+        w.send("PUT", &format!("/v1/{route}/policy"), "alice", "application/json", policy.clone()).await,
+    )
+    .await;
     w.expect_bit("alice", &route, false, "after alice's policy write: it is not a code write").await;
     faulty.fail_deployment_read(&crate::registry::canonical_route(&route));
     let (status, body) = w.send("PUT", &format!("/v1/{route}/policy"), "alice", "application/json", policy).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "a failed read of the record refuses the script's policy write: {body}");
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "a failed read of the record refuses the script's policy write: {body}"
+    );
     faulty.heal();
     w.expect_bit("alice", &route, false, "after the refused write").await;
-    w.must("alice puts the script back", w.send("PUT", &format!("/v1/{route}/code"), "alice", "text/javascript", JS_A.into()).await).await;
+    w.must(
+        "alice puts the script back",
+        w.send("PUT", &format!("/v1/{route}/code"), "alice", "text/javascript", JS_A.into()).await,
+    )
+    .await;
     w.expect_bit("alice", &route, true, "after her own code write").await;
 }
 
@@ -1620,7 +1901,5 @@ async fn writer_attribution_stores_restart_legacy_and_faults() {
 
 #[tokio::test]
 async fn writer_attribution_delegated_and_script_verbs() {
-    crate::tests::test_support::run_async_cases!(
-        a_script_verbs_writers_follow_the_same_rule,
-    );
+    crate::tests::test_support::run_async_cases!(a_script_verbs_writers_follow_the_same_rule,);
 }

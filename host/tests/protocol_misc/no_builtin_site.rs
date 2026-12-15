@@ -4,8 +4,8 @@
 //!
 //! Run with `cargo test -p restactd --test protocol_misc -- no_builtin_site::`.
 
-use crate::private_tempdir;
 use crate::bound_port;
+use crate::private_tempdir;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -101,7 +101,10 @@ impl HostProc {
                 let ctype = resp.headers().get("content-type").map(|v| v.to_str().unwrap().to_string());
                 (status, ctype, resp.into_body().read_to_string().unwrap_or_default())
             }
-            Err(e) => panic!("{method} {path} failed: {e}; host stderr:\n{}", String::from_utf8_lossy(&self.log.lock().unwrap())),
+            Err(e) => panic!(
+                "{method} {path} failed: {e}; host stderr:\n{}",
+                String::from_utf8_lossy(&self.log.lock().unwrap())
+            ),
         }
     }
 }
@@ -194,10 +197,7 @@ fn the_worker_env_guard_lists_neither_removed_variable() {
     for var in [&names[1], &names[2]] {
         assert!(!text.contains(var.as_str()), "process_exec.rs still lists {var}");
     }
-    assert!(
-        !text.contains("\"site.rs\""),
-        "process_exec.rs still lists the deleted site.rs as a server-only source"
-    );
+    assert!(!text.contains("\"site.rs\""), "process_exec.rs still lists the deleted site.rs as a server-only source");
 }
 
 /// The configuration reference documents no variable the host no longer reads.
@@ -226,8 +226,5 @@ fn no_builtin_site_batch_01() {
 
 #[test]
 fn no_builtin_site_batch_02() {
-    batch!(
-        the_configuration_reference_has_no_row_for_a_removed_variable,
-        the_site_module_file_is_deleted,
-    );
+    batch!(the_configuration_reference_has_no_row_for_a_removed_variable, the_site_module_file_is_deleted,);
 }

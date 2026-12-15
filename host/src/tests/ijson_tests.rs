@@ -193,7 +193,12 @@ async fn ijson_repeated_member_is_400_after_authentication_and_before_authority(
                     let r = raw(&st, site.method, &site.uri, tok, site.ctype, &body).await;
                     let what = format!("[{}] {} as {who}, {depth} repeat", b.name, site.name);
                     if tok.is_none() && site.name != "grant redeem" {
-                        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{what}: anonymous is refused before the body is read: {}", r.text);
+                        assert_eq!(
+                            r.status,
+                            StatusCode::UNAUTHORIZED,
+                            "{what}: anonymous is refused before the body is read: {}",
+                            r.text
+                        );
                     } else {
                         assert_refused_as_repeat(&r, &what);
                     }
@@ -210,7 +215,15 @@ async fn ijson_open_host_refuses_a_repeat_for_an_anonymous_caller() {
         let tag = uniq("o").replace('-', "");
         let st = open_state_on(b.store.clone());
         for site in sites(&tag).into_iter().filter(|s| {
-            matches!(s.name, "data-plane PUT" | "verb policy PUT" | "verb props PUT" | "verb rollback POST" | "schedule registration" | "subscription registration")
+            matches!(
+                s.name,
+                "data-plane PUT"
+                    | "verb policy PUT"
+                    | "verb props PUT"
+                    | "verb rollback POST"
+                    | "schedule registration"
+                    | "subscription registration"
+            )
         }) {
             let r = raw(&st, site.method, &site.uri, None, site.ctype, &site.top).await;
             assert_refused_as_repeat(&r, &format!("[{}] open host, {}", b.name, site.name));
@@ -235,7 +248,15 @@ async fn ijson_disabled_registration_surface_answers_501_before_the_repeat_check
         st.events_enabled = false;
         let st = Arc::new(st);
         let alice = token("alice");
-        let r = raw(&st, "POST", "/v1/subscriptions", Some(&alice), "application/json", r#"{"target":"x:a","target":"x:b","topic":"t"}"#).await;
+        let r = raw(
+            &st,
+            "POST",
+            "/v1/subscriptions",
+            Some(&alice),
+            "application/json",
+            r#"{"target":"x:a","target":"x:b","topic":"t"}"#,
+        )
+        .await;
         assert_eq!(r.status, StatusCode::NOT_IMPLEMENTED, "[{}] {}", b.name, r.text);
     }
 }

@@ -30,8 +30,8 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 use crate::app_state::AppState;
-use crate::tests::grants_tests::{backends, token, uniq, Resp, SECRET};
 use crate::store::Store;
+use crate::tests::grants_tests::{backends, token, uniq, Resp, SECRET};
 use crate::wasm_exec::WasmtimeExecutor;
 
 /// A fixed ES256 key's JWKS and two tokens signed by it (issuer `https://issuer.test/`,
@@ -88,7 +88,14 @@ fn trusted_x_user() -> crate::auth::TrustedHeaders {
 
 // ---- requests ---------------------------------------------------------------
 
-async fn req(st: &Arc<AppState>, method: &str, uri: &str, tok: Option<&str>, hs: &[(&str, &str)], body: Option<Value>) -> Resp {
+async fn req(
+    st: &Arc<AppState>,
+    method: &str,
+    uri: &str,
+    tok: Option<&str>,
+    hs: &[(&str, &str)],
+    body: Option<Value>,
+) -> Resp {
     let mut b = Request::builder().method(method).uri(uri);
     if let Some(t) = tok {
         b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
@@ -103,7 +110,8 @@ async fn req(st: &Arc<AppState>, method: &str, uri: &str, tok: Option<&str>, hs:
         }
         None => Body::empty(),
     };
-    let resp = crate::build_router(st.clone(), Vec::new()).oneshot(b.body(body).expect("request")).await.expect("response");
+    let resp =
+        crate::build_router(st.clone(), Vec::new()).oneshot(b.body(body).expect("request")).await.expect("response");
     let (status, headers) = (resp.status(), resp.headers().clone());
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
     let text = String::from_utf8_lossy(&bytes).to_string();
@@ -174,7 +182,15 @@ async fn d8cs_refused_write_creates_nothing() {
         let st = build(b.store.clone(), Cfg::default());
         let alice = token(&uniq("alice"));
         let obj = uniq("probe");
-        let p = req(&st, "PUT", &format!("/v1/{obj}"), Some(&client_sub_token("client:abc123")), &[], Some(json!({"k": "v"}))).await;
+        let p = req(
+            &st,
+            "PUT",
+            &format!("/v1/{obj}"),
+            Some(&client_sub_token("client:abc123")),
+            &[],
+            Some(json!({"k": "v"})),
+        )
+        .await;
         assert_eq!(p.status, StatusCode::UNAUTHORIZED, "[{n}] {}", p.text);
         let g = req(&st, "GET", &format!("/v1/{obj}"), Some(&alice), &[], None).await;
         assert_eq!(g.status, StatusCode::NOT_FOUND, "[{n}] the refused write left an object: {}", g.text);
@@ -199,7 +215,12 @@ async fn d8cs_refusal_is_the_ordinary_unauthorized_problem() {
         assert!(ct.starts_with("application/problem+json"), "[{n}] content-type {ct}");
         assert_eq!(r.json["restact_code"], json!("unauthorized"), "[{n}] {}", r.text);
         let keys = |v: &Value| v.as_object().map(|m| m.keys().cloned().collect::<std::collections::BTreeSet<_>>());
-        assert_eq!(keys(&r.json), keys(&ordinary.json), "[{n}] the refusal has the ordinary problem's members: {}", r.text);
+        assert_eq!(
+            keys(&r.json),
+            keys(&ordinary.json),
+            "[{n}] the refusal has the ordinary problem's members: {}",
+            r.text
+        );
         let low = r.text.to_lowercase();
         for leak in ["reserved", "client:", "abc123", "prefix"] {
             assert!(!low.contains(leak), "[{n}] the refusal reveals {leak:?}: {}", r.text);
@@ -230,10 +251,18 @@ async fn d8cs_sub_token_with_client_subject_is_refused() {
         let st = build(b.store.clone(), Cfg::default());
         let now = crate::store::now_unix();
         let mk = |sub: &str| {
-            crate::auth::mint_hs256(&json!({"sub": sub, "aud": crate::auth::SUBTOKEN_AUD, "prefix": "d8cs/", "exp": now + 600}), SECRET)
+            crate::auth::mint_hs256(
+                &json!({"sub": sub, "aud": crate::auth::SUBTOKEN_AUD, "prefix": "d8cs/", "exp": now + 600}),
+                SECRET,
+            )
         };
         let ok = req(&st, "GET", "/v1/d8cs/x", Some(&mk("alice")), &[], None).await;
-        assert_ne!(ok.status, StatusCode::UNAUTHORIZED, "[{n}] control: a sub-token for alice authenticates: {}", ok.text);
+        assert_ne!(
+            ok.status,
+            StatusCode::UNAUTHORIZED,
+            "[{n}] control: a sub-token for alice authenticates: {}",
+            ok.text
+        );
         let r = req(&st, "GET", "/v1/d8cs/x", Some(&mk("client:abc123")), &[], None).await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED, "[{n}] {}", r.text);
     }
@@ -316,11 +345,18 @@ async fn d8cs_exchange_actor_token_with_client_subject_is_refused() {
         let st = build(b.store.clone(), Cfg::default());
         let alice = token(&uniq("alice"));
         let actor = "client:abc123";
-        let g = req(&st, "POST", "/v1/tokens/grants", Some(&alice), &[], Some(json!({"actor": actor, "read_only": true}))).await;
+        let g =
+            req(&st, "POST", "/v1/tokens/grants", Some(&alice), &[], Some(json!({"actor": actor, "read_only": true})))
+                .await;
         // naming a `client:` principal actor stays accepted (it is
         // unusable, since its bearer is refused). Assert that, so the loop body can
         // never pass vacuously by skipping every iteration.
-        assert_eq!(g.status, StatusCode::CREATED, "[{n}] a grant naming a client: principal actor is still created: {}", g.text);
+        assert_eq!(
+            g.status,
+            StatusCode::CREATED,
+            "[{n}] a grant naming a client: principal actor is still created: {}",
+            g.text
+        );
         let gid = g.json["id"].as_str().unwrap_or_else(|| panic!("[{n}] the created grant has an id: {}", g.text));
         let form = url::form_urlencoded::Serializer::new(String::new())
             .extend_pairs([
@@ -359,10 +395,17 @@ async fn d8cs_refusal_body_is_byte_identical_to_the_forged_credential_401() {
         // HS256: a forged signature (alice's claims signed with another secret).
         let st = build(b.store.clone(), Cfg::default());
         let now = crate::store::now_unix();
-        let forged = crate::auth::mint_hs256(&json!({"sub": "alice", "exp": now + 600}), b"not-the-host-secret-0123456789abcdef");
+        let forged = crate::auth::mint_hs256(
+            &json!({"sub": "alice", "exp": now + 600}),
+            b"not-the-host-secret-0123456789abcdef",
+        );
         let ordinary = req(&st, "GET", "/v1/tokens/grants", Some(&forged), &[], None).await;
         assert_eq!(ordinary.status, StatusCode::UNAUTHORIZED, "[{n}] control: {}", ordinary.text);
-        assert!(ordinary.text.contains("signature mismatch"), "[{n}] control is a forged-signature 401: {}", ordinary.text);
+        assert!(
+            ordinary.text.contains("signature mismatch"),
+            "[{n}] control is a forged-signature 401: {}",
+            ordinary.text
+        );
         let r = req(&st, "GET", "/v1/tokens/grants", Some(&client_sub_token("client:abc123")), &[], None).await;
         assert_eq!(r.text, ordinary.text, "[{n}] hs256 refusal body differs from the forged-signature 401");
 
@@ -380,7 +423,11 @@ async fn d8cs_refusal_body_is_byte_identical_to_the_forged_credential_401() {
         let st = build(b.store.clone(), Cfg { trusted: trusted_x_user(), external_allow: "colon", ..Cfg::default() });
         let r = req(&st, "GET", "/v1/tokens/grants", None, &[("X-Forwarded-User", "client:abc123")], None).await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED, "[{n}] {}", r.text);
-        assert!(!r.text.to_lowercase().contains("bearer"), "[{n}] the trusted-header refusal mentions a bearer: {}", r.text);
+        assert!(
+            !r.text.to_lowercase().contains("bearer"),
+            "[{n}] the trusted-header refusal mentions a bearer: {}",
+            r.text
+        );
     }
 }
 
@@ -400,12 +447,22 @@ async fn d8cs_reservation_fails_closed_outside_the_router_task_local() {
             h.insert(header::AUTHORIZATION, format!("Bearer {}", token(sub)).parse().unwrap());
             h
         };
-        assert!(crate::authenticate_request_inner(&st, &hdr("alice")).await.is_ok(), "[{n}] control: alice outside the scope");
+        assert!(
+            crate::authenticate_request_inner(&st, &hdr("alice")).await.is_ok(),
+            "[{n}] control: alice outside the scope"
+        );
         let outside = crate::authenticate_request_inner(&st, &hdr("client:abc123")).await;
-        assert_eq!(outside.err().map(|r| r.status()), Some(StatusCode::UNAUTHORIZED), "[{n}] a client: bearer authenticated outside the task-local");
-        let off = crate::with_delegation_recognised(false, crate::authenticate_request_inner(&st, &hdr("client:abc123"))).await;
+        assert_eq!(
+            outside.err().map(|r| r.status()),
+            Some(StatusCode::UNAUTHORIZED),
+            "[{n}] a client: bearer authenticated outside the task-local"
+        );
+        let off =
+            crate::with_delegation_recognised(false, crate::authenticate_request_inner(&st, &hdr("client:abc123")))
+                .await;
         assert!(off.is_ok(), "[{n}] inside a non-recognising router the prefix is an ordinary subject");
-        let on = crate::with_delegation_recognised(true, crate::authenticate_request_inner(&st, &hdr("client:abc123"))).await;
+        let on = crate::with_delegation_recognised(true, crate::authenticate_request_inner(&st, &hdr("client:abc123")))
+            .await;
         assert!(on.is_err(), "[{n}] inside a recognising router it is refused");
     }
 }
@@ -420,14 +477,35 @@ async fn d8cs_reservation_fails_closed_outside_the_router_task_local() {
 async fn d8cs_delegation_off_does_not_reserve_the_prefix() {
     for b in backends() {
         let n = b.name;
-        let st = build(b.store.clone(), Cfg { off: true, trusted: trusted_x_user(), external_allow: "colon", ..Cfg::default() });
+        let st = build(
+            b.store.clone(),
+            Cfg { off: true, trusted: trusted_x_user(), external_allow: "colon", ..Cfg::default() },
+        );
         assert!(!advertises(&st).await, "[{n}] off hosts do not advertise delegated-client-actors");
         let obj = uniq("probe");
-        let p = req(&st, "PUT", &format!("/v1/{obj}"), Some(&client_sub_token("client:abc123")), &[], Some(json!({"k": "v"}))).await;
+        let p = req(
+            &st,
+            "PUT",
+            &format!("/v1/{obj}"),
+            Some(&client_sub_token("client:abc123")),
+            &[],
+            Some(json!({"k": "v"})),
+        )
+        .await;
         assert_eq!(p.status, StatusCode::CREATED, "[{n}] {}", p.text);
-        let f = req(&st, "GET", &format!("/v1/{obj}?meta=provenance"), Some(&client_sub_token("client:abc123")), &[], None).await;
+        let f =
+            req(&st, "GET", &format!("/v1/{obj}?meta=provenance"), Some(&client_sub_token("client:abc123")), &[], None)
+                .await;
         assert_eq!(f.json["created"]["subject"], json!("client:abc123"), "[{n}] {}", f.text);
-        let h = req(&st, "PUT", &format!("/v1/{}", uniq("probe")), None, &[("X-Forwarded-User", "client:abc123")], Some(json!({"k": "v"}))).await;
+        let h = req(
+            &st,
+            "PUT",
+            &format!("/v1/{}", uniq("probe")),
+            None,
+            &[("X-Forwarded-User", "client:abc123")],
+            Some(json!({"k": "v"})),
+        )
+        .await;
         assert_eq!(h.status, StatusCode::CREATED, "[{n}] trusted header: {}", h.text);
     }
 }
@@ -438,9 +516,20 @@ async fn d8cs_delegation_off_does_not_reserve_the_prefix() {
 async fn d8cs_without_a_signing_secret_does_not_reserve_the_prefix() {
     for b in backends() {
         let n = b.name;
-        let st = build(b.store.clone(), Cfg { no_secret: true, trusted: trusted_x_user(), external_allow: "colon", ..Cfg::default() });
+        let st = build(
+            b.store.clone(),
+            Cfg { no_secret: true, trusted: trusted_x_user(), external_allow: "colon", ..Cfg::default() },
+        );
         assert!(!advertises(&st).await, "[{n}] a host with no secret does not advertise delegated-client-actors");
-        let h = req(&st, "PUT", &format!("/v1/{}", uniq("probe")), None, &[("X-Forwarded-User", "client:abc123")], Some(json!({"k": "v"}))).await;
+        let h = req(
+            &st,
+            "PUT",
+            &format!("/v1/{}", uniq("probe")),
+            None,
+            &[("X-Forwarded-User", "client:abc123")],
+            Some(json!({"k": "v"})),
+        )
+        .await;
         assert_eq!(h.status, StatusCode::CREATED, "[{n}] {}", h.text);
     }
 }

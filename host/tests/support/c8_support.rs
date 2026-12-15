@@ -250,8 +250,17 @@ pub fn as_refs(v: &[(String, String)]) -> Vec<(&str, &str)> {
 /// POST a JS verb to `/v1/modules` as `bearer` with `extra` query pairs after the fixed
 /// `verb`/`kind`/`lang` ones, and assert the deploy succeeded. `what` names the deploy in
 /// the failure message. Returns the status.
-fn deploy_js_query(base: &str, bearer: &str, route: &str, kind: &str, what: &str, extra: &[(&str, &str)], src: &str) -> u16 {
-    let mut req = http().post(&format!("{base}/v1/modules"))
+fn deploy_js_query(
+    base: &str,
+    bearer: &str,
+    route: &str,
+    kind: &str,
+    what: &str,
+    extra: &[(&str, &str)],
+    src: &str,
+) -> u16 {
+    let mut req = http()
+        .post(&format!("{base}/v1/modules"))
         .header("Authorization", &format!("Bearer {bearer}"))
         .header("Content-Type", "text/javascript")
         .query("verb", route)
@@ -300,7 +309,15 @@ pub fn deploy_js_with_wall_ms(base: &str, bearer: &str, route: &str, kind: &str,
 pub fn deploy_js_with_fuel(base: &str, bearer: &str, route: &str, kind: &str, fuel: u64, src: &str) -> u16 {
     let f = fuel.to_string();
     // restact#342: the 1.5 s spin must not race the 2 s default wall budget under load.
-    deploy_js_query(base, bearer, route, kind, &format!("{kind}, fuel={fuel}"), &[("fuel", &f), ("wall_ms", "30000")], src)
+    deploy_js_query(
+        base,
+        bearer,
+        route,
+        kind,
+        &format!("{kind}, fuel={fuel}"),
+        &[("fuel", &f), ("wall_ms", "30000")],
+        src,
+    )
 }
 
 // ── OTLP/JSON span readers ───────────────────────────────────────────────
@@ -325,16 +342,12 @@ pub fn parent_span_id(span: &serde_json::Value) -> String {
 
 /// OTLP JSON encodes `fixed32` `flags` as a number.
 pub fn flags(v: &serde_json::Value) -> u64 {
-    v.get("flags")
-        .and_then(|f| f.as_u64().or_else(|| f.as_str().and_then(|s| s.parse().ok())))
-        .unwrap_or(0)
+    v.get("flags").and_then(|f| f.as_u64().or_else(|| f.as_str().and_then(|s| s.parse().ok()))).unwrap_or(0)
 }
 
 /// OTLP JSON encodes `fixed64` times as decimal strings.
 fn nanos(span: &serde_json::Value, key: &str) -> u64 {
-    span.get(key)
-        .and_then(|v| v.as_str().and_then(|s| s.parse().ok()).or_else(|| v.as_u64()))
-        .unwrap_or(0)
+    span.get(key).and_then(|v| v.as_str().and_then(|s| s.parse().ok()).or_else(|| v.as_u64())).unwrap_or(0)
 }
 
 pub fn start_ns(span: &serde_json::Value) -> u64 {
@@ -355,10 +368,7 @@ fn attr_value<'a>(span: &'a serde_json::Value, key: &str) -> Option<&'a serde_js
 }
 
 pub fn attr_str(span: &serde_json::Value, key: &str) -> Option<String> {
-    attr_value(span, key)
-        .and_then(|v| v.get("stringValue"))
-        .and_then(|v| v.as_str())
-        .map(str::to_string)
+    attr_value(span, key).and_then(|v| v.get("stringValue")).and_then(|v| v.as_str()).map(str::to_string)
 }
 
 /// `intValue` is an int64, which OTLP JSON encodes as a decimal STRING.
@@ -385,11 +395,7 @@ pub fn links(span: &serde_json::Value) -> Vec<Link> {
         .and_then(|v| v.as_array())
         .into_iter()
         .flatten()
-        .map(|l| Link {
-            trace: hex_field(l, "traceId"),
-            span: hex_field(l, "spanId"),
-            flags: flags(l),
-        })
+        .map(|l| Link { trace: hex_field(l, "traceId"), span: hex_field(l, "spanId"), flags: flags(l) })
         .collect()
 }
 
@@ -400,10 +406,7 @@ pub fn spans_in(reqs: &[Recorded], tid: &str) -> Vec<serde_json::Value> {
 
 /// Every exported span carrying a link into trace `tid`.
 pub fn spans_linking_to(reqs: &[Recorded], tid: &str) -> Vec<serde_json::Value> {
-    spans(reqs)
-        .into_iter()
-        .filter(|s| links(s).iter().any(|l| l.trace == tid))
-        .collect()
+    spans(reqs).into_iter().filter(|s| links(s).iter().any(|l| l.trace == tid)).collect()
 }
 
 pub fn named<'a>(all: &'a [serde_json::Value], name: &str) -> Vec<&'a serde_json::Value> {
@@ -413,11 +416,7 @@ pub fn named<'a>(all: &'a [serde_json::Value], name: &str) -> Vec<&'a serde_json
 /// The `traceId` of every exported log record whose scope (= the event's
 /// `tracing` target, C.7b) is `scope`.
 pub fn log_trace_ids(reqs: &[Recorded], scope: &str) -> Vec<String> {
-    super::otlp_stub::log_records(reqs)
-        .into_iter()
-        .filter(|r| r.scope == scope)
-        .map(|r| r.trace_id())
-        .collect()
+    super::otlp_stub::log_records(reqs).into_iter().filter(|r| r.scope == scope).map(|r| r.trace_id()).collect()
 }
 
 /// A compact one-line-per-span dump for failure messages: name, trace,
@@ -457,11 +456,7 @@ pub fn is_trace_id(tid: &str) -> bool {
 pub fn collect(stub: &OtlpStub, host: &mut HostProc) -> Vec<Recorded> {
     host.sigterm();
     let exited = host.wait_exit(Duration::from_secs(30));
-    assert!(
-        exited.is_some(),
-        "harness: the host did not exit within 30 s of SIGTERM; stderr:\n{}",
-        host.stderr_text()
-    );
+    assert!(exited.is_some(), "harness: the host did not exit within 30 s of SIGTERM; stderr:\n{}", host.stderr_text());
     // Let the stub's per-connection threads record the final export bodies.
     std::thread::sleep(Duration::from_millis(500));
     stub.requests()
@@ -575,5 +570,10 @@ pub fn run_worker(data: &std::path::Path, extra_env: &[(&str, &str)], root: &str
     });
     // The worker holds no compile key: this stands in for the parent that serves it the runner (ADR-0180).
     let run = super::c7a_host::worker_parent::drive(cmd, wire, &[runner.as_path()]);
-    WorkerRun { status: run.status, stdout: String::from_utf8_lossy(&run.reply_frame).into_owned(), stdout_raw: run.reply_frame, stderr: run.stderr }
+    WorkerRun {
+        status: run.status,
+        stdout: String::from_utf8_lossy(&run.reply_frame).into_owned(),
+        stdout_raw: run.reply_frame,
+        stderr: run.stderr,
+    }
 }

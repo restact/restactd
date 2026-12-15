@@ -11,10 +11,13 @@
 
 use crate::app_state::AppState;
 use crate::server::inflight::{self, CallerClass, InflightLimits};
-use crate::store::{Attrs, Cursor, DeploymentRecord, GrantPatch, GrantRecord, Query, QueryRow, RegistrationRecord, SecretRotation, Store};
 use crate::store::MemStore;
-use crate::tests::grants_tests::{create, state_on, token};
+use crate::store::{
+    Attrs, Cursor, DeploymentRecord, GrantPatch, GrantRecord, Query, QueryRow, RegistrationRecord, SecretRotation,
+    Store,
+};
 use crate::tests::grants_exchange_tests::{xchg, ACCESS_TYPE};
+use crate::tests::grants_tests::{create, state_on, token};
 use crate::tests::sec_principal_tests::{build, Cfg};
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -65,7 +68,10 @@ fn u9_the_slot_share_is_off_for_zeros_and_every_malformed_value_refuses() {
     let over = (tokio::sync::Semaphore::MAX_PERMITS as u64 + 1).to_string();
     assert_eq!(over, "2305843009213693952", "the ceiling the text below names");
     let e = slots(Some(&over), 256).expect_err("above the ceiling");
-    assert!(e.contains(SLOT_VAR) && e.contains("the most permits a limit can hold") && e.ends_with("refusing to start"), "{e}");
+    assert!(
+        e.contains(SLOT_VAR) && e.contains("the most permits a limit can hold") && e.ends_with("refusing to start"),
+        "{e}"
+    );
 }
 
 // ---- the harness --------------------------------------------------------------------------
@@ -82,7 +88,12 @@ struct Gate {
 
 impl Gate {
     fn new() -> Arc<Self> {
-        Arc::new(Self { reached: AtomicUsize::new(0), anon: Semaphore::new(0), auth: Semaphore::new(0), seen: Mutex::new(Vec::new()) })
+        Arc::new(Self {
+            reached: AtomicUsize::new(0),
+            anon: Semaphore::new(0),
+            auth: Semaphore::new(0),
+            seen: Mutex::new(Vec::new()),
+        })
     }
     fn release_all(&self) {
         self.anon.add_permits(10_000);
@@ -110,7 +121,10 @@ fn small_app(gate: &Arc<Gate>) -> Router {
 
 /// The real router, plus a `/hold` route that waits on the gate, so the share can be filled.
 fn real_app(st: &Arc<AppState>, gate: &Arc<Gate>) -> Router {
-    Router::new().route("/hold", any(hold)).with_state(gate.clone()).merge(crate::build_router_with(st.clone(), Vec::new()))
+    Router::new()
+        .route("/hold", any(hold))
+        .with_state(gate.clone())
+        .merge(crate::build_router_with(st.clone(), Vec::new()))
 }
 
 fn limits(permits: usize, anonymous: Option<usize>, cors: bool) -> InflightLimits {
@@ -118,7 +132,12 @@ fn limits(permits: usize, anonymous: Option<usize>, cors: bool) -> InflightLimit
 }
 
 /// `app` behind the slot step, and a probe for its free `(permits, slots)`.
-fn guard(app: Router, st: &Arc<AppState>, l: InflightLimits, grants_live: bool) -> (Router, impl Fn() -> (usize, usize) + Clone) {
+fn guard(
+    app: Router,
+    st: &Arc<AppState>,
+    l: InflightLimits,
+    grants_live: bool,
+) -> (Router, impl Fn() -> (usize, usize) + Clone) {
     let layer = inflight::layer(st.clone(), l, grants_live);
     let probe = layer.clone();
     (app.layer(layer), move || probe.available())
@@ -180,7 +199,10 @@ fn assert_slot_quota(r: &Resp, what: &str) {
 
 async fn finish(hs: Vec<JoinHandle<Resp>>, what: &str) {
     for h in hs {
-        let r = tokio::time::timeout(Duration::from_secs(5), h).await.unwrap_or_else(|_| panic!("{what}: a released request never answered")).expect("task");
+        let r = tokio::time::timeout(Duration::from_secs(5), h)
+            .await
+            .unwrap_or_else(|_| panic!("{what}: a released request never answered"))
+            .expect("task");
         assert_eq!(r.status, StatusCode::OK, "{what}: {}", r.body);
     }
 }
@@ -347,7 +369,9 @@ async fn n9_a_dropped_or_panicking_request_returns_its_slot_and_its_permit() {
     let (app, available) = guard(small_app(&gate), &st, limits(4, Some(2), false), false);
 
     // Every permit is held by authenticated callers, so an anonymous request waits for one.
-    let mut blockers: Vec<_> = (0..4).map(|i| spawn(&app, get_req(&format!("/blocker{i}"), Some(&token(if i % 2 == 0 { "alice" } else { "bob" }))))).collect();
+    let mut blockers: Vec<_> = (0..4)
+        .map(|i| spawn(&app, get_req(&format!("/blocker{i}"), Some(&token(if i % 2 == 0 { "alice" } else { "bob" })))))
+        .collect();
     wait_reached(&gate, 4).await;
     for i in 0..25 {
         let h = spawn(&app, get_req(&format!("/waiting{i}"), None));
@@ -434,74 +458,184 @@ impl PingStore {
 }
 
 impl Store for PingStore {
-    fn put_blob(&self, a: &str, b: &[u8]) -> io::Result<()> { self.inner.put_blob(a, b) }
-    fn put_data_blob(&self, a: &str, b: &[u8], pin: &crate::store::BlobPin) -> io::Result<()> { self.inner.put_data_blob(a, b, pin) }
-    fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> io::Result<crate::store::Reclaimed> { self.inner.release_blob_pins(scope, tree) }
-    fn discard_writer_temp(&self, pid: u32) -> io::Result<()> { self.inner.discard_writer_temp(pid) }
-    fn recount_blob_refs(&self) -> io::Result<()> { self.inner.recount_blob_refs() }
-    fn reclaim_unreferenced_blobs(&self) -> io::Result<crate::store::Reclaimed> { self.inner.reclaim_unreferenced_blobs() }
-    fn get_blob_bounded(&self, a: &str, max: u64) -> io::Result<crate::store::BlobRead> { self.inner.get_blob_bounded(a, max) }
-    fn put_deployment(&self, r: &DeploymentRecord) -> io::Result<()> { self.inner.put_deployment(r) }
-    fn deployments(&self) -> io::Result<Vec<DeploymentRecord>> { self.inner.deployments() }
-    fn deployment(&self, route: &str) -> io::Result<Option<DeploymentRecord>> { self.inner.deployment(route) }
-    fn delete_deployment(&self, r: &str) -> io::Result<()> { self.inner.delete_deployment(r) }
-    fn label(&self) -> &'static str { self.inner.label() }
-    fn backend_tag(&self) -> &'static str { self.inner.backend_tag() }
-    fn ping(&self) -> io::Result<()> { self.block_in_ping() }
-    fn get_attrs(&self, p: &str) -> io::Result<Attrs> { self.inner.get_attrs(p) }
+    fn put_blob(&self, a: &str, b: &[u8]) -> io::Result<()> {
+        self.inner.put_blob(a, b)
+    }
+    fn put_data_blob(&self, a: &str, b: &[u8], pin: &crate::store::BlobPin) -> io::Result<()> {
+        self.inner.put_data_blob(a, b, pin)
+    }
+    fn release_blob_pins(&self, scope: &str, tree: Option<&str>) -> io::Result<crate::store::Reclaimed> {
+        self.inner.release_blob_pins(scope, tree)
+    }
+    fn discard_writer_temp(&self, pid: u32) -> io::Result<()> {
+        self.inner.discard_writer_temp(pid)
+    }
+    fn recount_blob_refs(&self) -> io::Result<()> {
+        self.inner.recount_blob_refs()
+    }
+    fn reclaim_unreferenced_blobs(&self) -> io::Result<crate::store::Reclaimed> {
+        self.inner.reclaim_unreferenced_blobs()
+    }
+    fn get_blob_bounded(&self, a: &str, max: u64) -> io::Result<crate::store::BlobRead> {
+        self.inner.get_blob_bounded(a, max)
+    }
+    fn put_deployment(&self, r: &DeploymentRecord) -> io::Result<()> {
+        self.inner.put_deployment(r)
+    }
+    fn deployments(&self) -> io::Result<Vec<DeploymentRecord>> {
+        self.inner.deployments()
+    }
+    fn deployment(&self, route: &str) -> io::Result<Option<DeploymentRecord>> {
+        self.inner.deployment(route)
+    }
+    fn delete_deployment(&self, r: &str) -> io::Result<()> {
+        self.inner.delete_deployment(r)
+    }
+    fn label(&self) -> &'static str {
+        self.inner.label()
+    }
+    fn backend_tag(&self) -> &'static str {
+        self.inner.backend_tag()
+    }
+    fn ping(&self) -> io::Result<()> {
+        self.block_in_ping()
+    }
+    fn get_attrs(&self, p: &str) -> io::Result<Attrs> {
+        self.inner.get_attrs(p)
+    }
     fn put_attrs(&self, p: &str, a: &Attrs) -> io::Result<()> {
         self.inner.put_attrs(p, a)
     }
     fn put_attrs_batch(&self, w: &[(String, Attrs)]) -> io::Result<()> {
         self.inner.put_attrs_batch(w)
     }
-    fn delete_attrs(&self, p: &str) -> io::Result<()> { self.inner.delete_attrs(p) }
-    fn object_cap(&self) -> Option<u64> { self.inner.object_cap() }
-    fn owner_object_count(&self, o: &str) -> io::Result<u64> { self.inner.owner_object_count(o) }
-    fn storage_cap(&self) -> Option<u64> { self.inner.storage_cap() }
-    fn owner_stored_bytes(&self, o: &str) -> std::io::Result<u64> { self.inner.owner_stored_bytes(o) }
-    fn put_attrs_owner_move(&self, p: &str, a: &Attrs) -> io::Result<()> { self.inner.put_attrs_owner_move(p, a) }
-    fn recount_owner_objects(&self) -> io::Result<()> { self.inner.recount_owner_objects() }
-    fn list_objects(&self) -> io::Result<Vec<String>> { self.inner.list_objects() }
-    fn object_children(&self, parent: &str, after: Option<&str>, limit: usize) -> std::io::Result<(Vec<String>, Option<String>)> { self.inner.object_children(parent, after, limit) }
-    fn probe_foreign_descendant(&self, prefix: &str, owner: Option<&str>, bound: usize) -> io::Result<crate::store::Probe> {
+    fn delete_attrs(&self, p: &str) -> io::Result<()> {
+        self.inner.delete_attrs(p)
+    }
+    fn object_cap(&self) -> Option<u64> {
+        self.inner.object_cap()
+    }
+    fn owner_object_count(&self, o: &str) -> io::Result<u64> {
+        self.inner.owner_object_count(o)
+    }
+    fn storage_cap(&self) -> Option<u64> {
+        self.inner.storage_cap()
+    }
+    fn owner_stored_bytes(&self, o: &str) -> std::io::Result<u64> {
+        self.inner.owner_stored_bytes(o)
+    }
+    fn put_attrs_owner_move(&self, p: &str, a: &Attrs) -> io::Result<()> {
+        self.inner.put_attrs_owner_move(p, a)
+    }
+    fn recount_owner_objects(&self) -> io::Result<()> {
+        self.inner.recount_owner_objects()
+    }
+    fn list_objects(&self) -> io::Result<Vec<String>> {
+        self.inner.list_objects()
+    }
+    fn object_children(
+        &self,
+        parent: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> std::io::Result<(Vec<String>, Option<String>)> {
+        self.inner.object_children(parent, after, limit)
+    }
+    fn probe_foreign_descendant(
+        &self,
+        prefix: &str,
+        owner: Option<&str>,
+        bound: usize,
+    ) -> io::Result<crate::store::Probe> {
         self.inner.probe_foreign_descendant(prefix, owner, bound)
     }
-    fn note_foreign_write(&self) { self.inner.note_foreign_write() }
-    fn ordered_query_scans_prefix(&self) -> bool { self.inner.ordered_query_scans_prefix() }
-    fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> { self.inner.query(q) }
-    fn put_registration(&self, r: &RegistrationRecord) -> io::Result<()> { self.inner.put_registration(r) }
-    fn create_registration(&self, r: &RegistrationRecord, cap: usize) -> io::Result<bool> { self.inner.create_registration(r, cap) }
-    fn registrations(&self) -> io::Result<Vec<RegistrationRecord>> { self.inner.registrations() }
-    fn delete_registration(&self, id: &str) -> io::Result<()> { self.inner.delete_registration(id) }
-    fn registration_present_shared(&self, id: &str) -> io::Result<Option<bool>> { self.inner.registration_present_shared(id) }
-    fn put_grant(&self, r: &GrantRecord) -> io::Result<()> { self.inner.put_grant(r) }
+    fn note_foreign_write(&self) {
+        self.inner.note_foreign_write()
+    }
+    fn ordered_query_scans_prefix(&self) -> bool {
+        self.inner.ordered_query_scans_prefix()
+    }
+    fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
+        self.inner.query(q)
+    }
+    fn put_registration(&self, r: &RegistrationRecord) -> io::Result<()> {
+        self.inner.put_registration(r)
+    }
+    fn create_registration(&self, r: &RegistrationRecord, cap: usize) -> io::Result<bool> {
+        self.inner.create_registration(r, cap)
+    }
+    fn registrations(&self) -> io::Result<Vec<RegistrationRecord>> {
+        self.inner.registrations()
+    }
+    fn delete_registration(&self, id: &str) -> io::Result<()> {
+        self.inner.delete_registration(id)
+    }
+    fn registration_present_shared(&self, id: &str) -> io::Result<Option<bool>> {
+        self.inner.registration_present_shared(id)
+    }
+    fn put_grant(&self, r: &GrantRecord) -> io::Result<()> {
+        self.inner.put_grant(r)
+    }
     fn create_grant_record(&self, r: &GrantRecord, now: u64, prune: usize, cap: usize) -> io::Result<Option<usize>> {
         self.inner.create_grant_record(r, now, prune, cap)
     }
     fn record_exchange(&self, id: &str, now: u64, r: Option<&SecretRotation>) -> io::Result<Option<GrantRecord>> {
         self.inner.record_exchange(id, now, r)
     }
-    fn consume_client_code(&self, h: &str) -> io::Result<Option<GrantRecord>> { self.inner.consume_client_code(h) }
-    fn set_initial_secret(&self, id: &str, now: u64, h: &str) -> io::Result<bool> { self.inner.set_initial_secret(id, now, h) }
+    fn consume_client_code(&self, h: &str) -> io::Result<Option<GrantRecord>> {
+        self.inner.consume_client_code(h)
+    }
+    fn set_initial_secret(&self, id: &str, now: u64, h: &str) -> io::Result<bool> {
+        self.inner.set_initial_secret(id, now, h)
+    }
     fn patch_grant_fields(&self, id: &str, subject: &str, now: u64, p: &GrantPatch) -> io::Result<Option<GrantRecord>> {
         self.inner.patch_grant_fields(id, subject, now, p)
     }
-    fn grants(&self) -> io::Result<Vec<GrantRecord>> { self.inner.grants() }
-    fn delete_grant(&self, id: &str) -> io::Result<()> { self.inner.delete_grant(id) }
-    fn grants_of_subject(&self, s: &str) -> io::Result<Vec<GrantRecord>> { self.inner.grants_of_subject(s) }
-    fn exchanged_grants_for_actor(&self, a: &str) -> io::Result<Vec<GrantRecord>> { self.inner.exchanged_grants_for_actor(a) }
-    fn grants_for_actor(&self, a: &str) -> io::Result<Vec<GrantRecord>> { self.inner.grants_for_actor(a) }
-    fn wipe_all(&self) -> io::Result<()> { self.inner.wipe_all() }
-    fn page_token_key(&self, fresh: &[u8; 32]) -> io::Result<zeroize::Zeroizing<[u8; 32]>> { self.inner.page_token_key(fresh) }
-    fn load_page_token_key(&self) -> io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> { self.inner.load_page_token_key() }
-    fn load_identity_key(&self) -> std::io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> { self.inner.load_identity_key() }
-    fn put_identity_key(&self, key: &[u8; 32], replace: bool) -> std::io::Result<zeroize::Zeroizing<[u8; 32]>> { self.inner.put_identity_key(key, replace) }
-    fn identity_key_id(&self) -> std::io::Result<Option<[u8; 32]>> { self.inner.identity_key_id() }
-    fn put_identity_key_id(&self, id: &[u8; 32]) -> std::io::Result<()> { self.inner.put_identity_key_id(id) }
-    fn identity_mode(&self) -> std::io::Result<Option<crate::identity::IdentityMode>> { self.inner.identity_mode() }
-    fn put_identity_mode(&self, mode: crate::identity::IdentityMode) -> std::io::Result<()> { self.inner.put_identity_mode(mode) }
-    fn checkpoint(&self, dest: &std::path::Path) -> io::Result<()> { self.inner.checkpoint(dest) }
+    fn grants(&self) -> io::Result<Vec<GrantRecord>> {
+        self.inner.grants()
+    }
+    fn delete_grant(&self, id: &str) -> io::Result<()> {
+        self.inner.delete_grant(id)
+    }
+    fn grants_of_subject(&self, s: &str) -> io::Result<Vec<GrantRecord>> {
+        self.inner.grants_of_subject(s)
+    }
+    fn exchanged_grants_for_actor(&self, a: &str) -> io::Result<Vec<GrantRecord>> {
+        self.inner.exchanged_grants_for_actor(a)
+    }
+    fn grants_for_actor(&self, a: &str) -> io::Result<Vec<GrantRecord>> {
+        self.inner.grants_for_actor(a)
+    }
+    fn wipe_all(&self) -> io::Result<()> {
+        self.inner.wipe_all()
+    }
+    fn page_token_key(&self, fresh: &[u8; 32]) -> io::Result<zeroize::Zeroizing<[u8; 32]>> {
+        self.inner.page_token_key(fresh)
+    }
+    fn load_page_token_key(&self) -> io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
+        self.inner.load_page_token_key()
+    }
+    fn load_identity_key(&self) -> std::io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
+        self.inner.load_identity_key()
+    }
+    fn put_identity_key(&self, key: &[u8; 32], replace: bool) -> std::io::Result<zeroize::Zeroizing<[u8; 32]>> {
+        self.inner.put_identity_key(key, replace)
+    }
+    fn identity_key_id(&self) -> std::io::Result<Option<[u8; 32]>> {
+        self.inner.identity_key_id()
+    }
+    fn put_identity_key_id(&self, id: &[u8; 32]) -> std::io::Result<()> {
+        self.inner.put_identity_key_id(id)
+    }
+    fn identity_mode(&self) -> std::io::Result<Option<crate::identity::IdentityMode>> {
+        self.inner.identity_mode()
+    }
+    fn put_identity_mode(&self, mode: crate::identity::IdentityMode) -> std::io::Result<()> {
+        self.inner.put_identity_mode(mode)
+    }
+    fn checkpoint(&self, dest: &std::path::Path) -> io::Result<()> {
+        self.inner.checkpoint(dest)
+    }
 }
 
 async fn wait_calls(s: &PingStore, n: usize) {
@@ -594,7 +728,8 @@ async fn n11_with_cors_a_preflight_skips_the_share_and_without_it_the_options_re
     // CORS configured: the CORS layer answers every OPTIONS itself, so the slot step lets it through.
     let (st, gate) = (authed(), Gate::new());
     let origins = crate::origin_guard::CorsOrigins::parse(Some("https://app.example"));
-    let cors = crate::cors_layer(&origins, Some(crate::tests::grants_tests::SECRET.to_vec()), Default::default(), None).expect("a CORS layer");
+    let cors = crate::cors_layer(&origins, Some(crate::tests::grants_tests::SECRET.to_vec()), Default::default(), None)
+        .expect("a CORS layer");
     let (app, _) = guard(real_app(&st, &gate).layer(cors), &st, limits(4, Some(2), true), false);
     let held = vec![spawn(&app, get_req("/hold", None)), spawn(&app, get_req("/hold", None))];
     wait_reached(&gate, 2).await;

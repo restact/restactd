@@ -93,10 +93,7 @@ impl Host {
         )
     }
     fn deploy_js(&self, verb: &str, wall_ms: u32, src: &str) -> u16 {
-        let url = format!(
-            "{}/v1/modules?verb={verb}&kind=action&lang=text/javascript&wall_ms={wall_ms}",
-            self.base
-        );
+        let url = format!("{}/v1/modules?verb={verb}&kind=action&lang=text/javascript&wall_ms={wall_ms}", self.base);
         status_body(
             http()
                 .post(&url)
@@ -127,10 +124,7 @@ impl Host {
     }
     /// SIGTERM without waiting.
     fn sigterm(&self) {
-        let _ = Command::new("kill")
-            .arg("-TERM")
-            .arg(self.pid().to_string())
-            .status();
+        let _ = Command::new("kill").arg("-TERM").arg(self.pid().to_string()).status();
     }
     /// Wait for the process to be gone, up to `secs`.
     fn wait_gone(&mut self, secs: u64) {
@@ -143,20 +137,13 @@ impl Host {
     /// SIGTERM, then wait for the process to be gone (the restart rule this PR adds to every
     /// helper: wait for the pid, not only for the port).
     fn stop_and_wait(&mut self) {
-        let _ = Command::new("kill")
-            .arg("-TERM")
-            .arg(self.pid().to_string())
-            .status();
+        let _ = Command::new("kill").arg("-TERM").arg(self.pid().to_string()).status();
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             if self.child.try_wait().unwrap().is_some() {
                 return;
             }
-            assert!(
-                Instant::now() < deadline,
-                "host did not exit after SIGTERM; stderr:\n{}",
-                self.stderr()
-            );
+            assert!(Instant::now() < deadline, "host did not exit after SIGTERM; stderr:\n{}", self.stderr());
             std::thread::sleep(Duration::from_millis(50));
         }
     }
@@ -220,10 +207,7 @@ fn spawn(dir: Option<&Path>, cwd: Option<&Path>, env: &[(&str, &str)]) -> Outcom
     let (stderr, mut stderr_reader) = drained::spawn_reader(child.stderr.take().unwrap());
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        if let Some(line) = text(&stdout)
-            .lines()
-            .find(|l| l.starts_with("REST:ACT host on http://"))
-        {
+        if let Some(line) = text(&stdout).lines().find(|l| l.starts_with("REST:ACT host on http://")) {
             let port: u16 = line.rsplit(':').next().unwrap().parse().unwrap();
             let base = format!("http://127.0.0.1:{port}");
             let h = Instant::now() + Duration::from_secs(30);
@@ -232,24 +216,13 @@ fn spawn(dir: Option<&Path>, cwd: Option<&Path>, env: &[(&str, &str)]) -> Outcom
                 std::thread::sleep(Duration::from_millis(30));
             }
             warm.warmed(&text(&stdout));
-            return Outcome::Booted(Host {
-                child,
-                base,
-                stdout,
-                stderr,
-            });
+            return Outcome::Booted(Host { child, base, stdout, stderr });
         }
         if let Some(status) = child.try_wait().unwrap() {
             drained::finish(&mut stderr_reader, &stderr, "stderr");
-            return Outcome::Exited {
-                status,
-                stderr: text(&stderr),
-            };
+            return Outcome::Exited { status, stderr: text(&stderr) };
         }
-        assert!(
-            Instant::now() < deadline,
-            "restactd neither booted nor exited in 60s"
-        );
+        assert!(Instant::now() < deadline, "restactd neither booted nor exited in 60s");
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -285,39 +258,21 @@ fn lock_path(dir: &Path) -> PathBuf {
 }
 
 fn holder_text(dir: &Path) -> String {
-    std::fs::read_to_string(lock_path(dir)).unwrap_or_else(|e| {
-        panic!(
-            "{} should exist while a host serves: {e}",
-            lock_path(dir).display()
-        )
-    })
+    std::fs::read_to_string(lock_path(dir))
+        .unwrap_or_else(|e| panic!("{} should exist while a host serves: {e}", lock_path(dir).display()))
 }
 
 fn holder_json(dir: &Path) -> serde_json::Value {
     let t = holder_text(dir);
-    serde_json::from_str(t.trim())
-        .unwrap_or_else(|e| panic!("holder text is not one JSON line ({e}): {t:?}"))
+    serde_json::from_str(t.trim()).unwrap_or_else(|e| panic!("holder text is not one JSON line ({e}): {t:?}"))
 }
 
 fn assert_server_holder(dir: &Path, pid: u32) {
     let j = holder_json(dir);
-    assert_eq!(
-        j["holder"], "server",
-        "a fully booted host's holder text must read `server`: {j}"
-    );
-    assert_eq!(
-        j["pid"].as_u64(),
-        Some(u64::from(pid)),
-        "holder pid is the serving process: {j}"
-    );
-    assert!(
-        j["since"].as_u64().is_some_and(|s| s > 1_700_000_000),
-        "since is a unix time: {j}"
-    );
-    assert!(
-        j["build"].as_str().is_some_and(|b| !b.is_empty()),
-        "build is the version line: {j}"
-    );
+    assert_eq!(j["holder"], "server", "a fully booted host's holder text must read `server`: {j}");
+    assert_eq!(j["pid"].as_u64(), Some(u64::from(pid)), "holder pid is the serving process: {j}");
+    assert!(j["since"].as_u64().is_some_and(|s| s > 1_700_000_000), "since is a unix time: {j}");
+    assert!(j["build"].as_str().is_some_and(|b| !b.is_empty()), "build is the version line: {j}");
 }
 
 // ---- case 1 ---------------------------------------------------------------------------------
@@ -330,32 +285,15 @@ fn second_host_is_refused(env: &[(&str, &str)]) {
     assert_server_holder(d.path(), a.pid());
     let before = holder_text(d.path());
     let dir_s = d.path().display().to_string();
-    assert!(
-        err.contains("fatal"),
-        "stderr should carry a fatal line: {err}"
-    );
-    assert!(
-        err.contains(&dir_s),
-        "fatal line must name the directory {dir_s}: {err}"
-    );
-    assert!(
-        err.contains("server"),
-        "fatal line must name the holder (`server`): {err}"
-    );
-    assert!(
-        err.contains(&a.pid().to_string()),
-        "fatal line must name the holder pid {}: {err}",
-        a.pid()
-    );
+    assert!(err.contains("fatal"), "stderr should carry a fatal line: {err}");
+    assert!(err.contains(&dir_s), "fatal line must name the directory {dir_s}: {err}");
+    assert!(err.contains("server"), "fatal line must name the holder (`server`): {err}");
+    assert!(err.contains(&a.pid().to_string()), "fatal line must name the holder pid {}: {err}", a.pid());
 
     // The refused host did not disturb the holder: still serving, text untouched (a refused
     // process must not truncate the file before it knows it holds the lock).
     assert_eq!(a.get("/healthz").0, 200, "first host keeps serving");
-    assert_eq!(
-        holder_text(d.path()),
-        before,
-        "a refused host must not rewrite the holder text"
-    );
+    assert_eq!(holder_text(d.path()), before, "a refused host must not rewrite the holder text");
 }
 
 fn case1_second_host_refused_in_process() {
@@ -371,17 +309,10 @@ fn case1_empty_or_garbage_holder_text_still_refuses() {
     let d = private_tempdir::private_tempdir();
     let a = boot(d.path(), INPROC);
     std::fs::create_dir_all(d.path().join("locks")).unwrap();
-    for (label, content) in [
-        ("empty", ""),
-        ("torn", "{\"holder\":\"serv"),
-        ("garbage", "not json at all\n"),
-    ] {
+    for (label, content) in [("empty", ""), ("torn", "{\"holder\":\"serv"), ("garbage", "not json at all\n")] {
         std::fs::write(lock_path(d.path()), content).unwrap(); // truncates in place; the flock stays with `a`
         let err = expect_refused(d.path(), INPROC, &format!("{label} holder text"));
-        assert!(
-            err.contains(&d.path().display().to_string()),
-            "{label}: fatal line names the directory: {err}"
-        );
+        assert!(err.contains(&d.path().display().to_string()), "{label}: fatal line names the directory: {err}");
     }
     assert_eq!(a.get("/healthz").0, 200);
 }
@@ -413,10 +344,7 @@ fn case2_stale_text_after_a_crash_does_not_block_and_is_rewritten() {
     let mut a = boot(d.path(), INPROC);
     assert_server_holder(d.path(), a.pid());
     a.crash_and_wait();
-    assert!(
-        lock_path(d.path()).exists(),
-        "the lock file stays after a crash"
-    );
+    assert!(lock_path(d.path()).exists(), "the lock file stays after a crash");
     let b = boot(d.path(), INPROC);
     assert_server_holder(d.path(), b.pid());
 }
@@ -427,21 +355,12 @@ fn case2_stale_text_after_a_crash_does_not_block_and_is_rewritten() {
 fn case3_process_isolation_verb_writes_object_and_workers_leave_holder_alone() {
     let runner = require_js_runner!();
     let d = private_tempdir::private_tempdir();
-    let a = boot(
-        d.path(),
-        &[
-            ("RESTACT_ISOLATION", "process"),
-            ("RESTACT_JS_RUNNER_WASM", runner.to_str().unwrap()),
-        ],
-    );
+    let a = boot(d.path(), &[("RESTACT_ISOLATION", "process"), ("RESTACT_JS_RUNNER_WASM", runner.to_str().unwrap())]);
     assert_server_holder(d.path(), a.pid());
-    let src = r#"function invoke(i){ var n = parseInt(obj.get("n")||"0",10)+1; obj.set("n", String(n)); return String(n); }"#;
+    let src =
+        r#"function invoke(i){ var n = parseInt(obj.get("n")||"0",10)+1; obj.set("n", String(n)); return String(n); }"#;
     assert_eq!(a.deploy_js("ctr/1:bump", 30000, src), 201);
-    assert_eq!(
-        a.post("/v1/ctr/1:bump", "x"),
-        (200, "1".into()),
-        "the verb ran in a worker and wrote"
-    );
+    assert_eq!(a.post("/v1/ctr/1:bump", "x"), (200, "1".into()), "the verb ran in a worker and wrote");
     assert_eq!(a.post("/v1/ctr/1:bump", "x"), (200, "2".into()));
     let (code, body) = a.get("/v1/ctr/1");
     assert_eq!(code, 200);
@@ -490,11 +409,8 @@ fn has_running_extra_thread(pid: u32) -> bool {
         return false;
     };
     tasks.flatten().filter(|t| t.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) != Some(pid)).any(|t| {
-        std::fs::read_to_string(t.path().join("stat")).is_ok_and(|s| {
-            s.rsplit_once(')')
-                .and_then(|(_, rest)| rest.trim_start().chars().next())
-                == Some('R')
-        })
+        std::fs::read_to_string(t.path().join("stat"))
+            .is_ok_and(|s| s.rsplit_once(')').and_then(|(_, rest)| rest.trim_start().chars().next()) == Some('R'))
     })
 }
 
@@ -518,12 +434,19 @@ fn children_of(parent: u32) -> Vec<u32> {
 /// the server and its workers out of non-dumpability, which a test needs to read their `/proc/<pid>/fd`; the
 /// `stat` files this helper waits on stay readable either way.
 fn host_with_a_spinning_worker(d: &Path, runner: &Path, dumpable: bool) -> (Host, Vec<u32>) {
-    let mut env = vec![("RESTACT_ISOLATION", "process"), ("RESTACT_JS_RUNNER_WASM", runner.to_str().unwrap()), CONFINE_BEST_EFFORT];
+    let mut env = vec![
+        ("RESTACT_ISOLATION", "process"),
+        ("RESTACT_JS_RUNNER_WASM", runner.to_str().unwrap()),
+        CONFINE_BEST_EFFORT,
+    ];
     if dumpable {
         env.push(("RESTACT_PARENT_DUMPABLE", "1"));
     }
     let a = boot(d, &env);
-    assert_eq!(a.deploy_js_with_fuel("spin/1:burn", 15000, 100_000_000_000, "function invoke(i){ while(true){} }"), 201);
+    assert_eq!(
+        a.deploy_js_with_fuel("spin/1:burn", 15000, 100_000_000_000, "function invoke(i){ while(true){} }"),
+        201
+    );
     let url = format!("{}/v1/spin/1:burn", a.base);
     std::thread::spawn(move || {
         let _ = http().post(&url).config().timeout_global(Some(Duration::from_secs(60))).build().send("x");
@@ -547,13 +470,19 @@ fn case4_a_worker_holds_no_descriptor_for_the_data_dir_lock() {
     let (a, workers) = host_with_a_spinning_worker(d.path(), &runner, true);
     let lock = std::fs::canonicalize(lock_path(d.path())).unwrap();
     let holders_of = |pid: u32| -> Vec<std::path::PathBuf> {
-        let fds = std::fs::read_dir(format!("/proc/{pid}/fd")).unwrap_or_else(|e| panic!("cannot inspect the descriptors of {pid}: {e}"));
+        let fds = std::fs::read_dir(format!("/proc/{pid}/fd"))
+            .unwrap_or_else(|e| panic!("cannot inspect the descriptors of {pid}: {e}"));
         fds.flatten().filter_map(|fd| std::fs::read_link(fd.path()).ok()).filter(|t| *t == lock).collect()
     };
     assert!(!holders_of(a.pid()).is_empty(), "control: the server holds the lock descriptor");
     for w in workers {
         assert!(is_alive(w), "worker {w} vanished before it could be inspected");
-        assert!(holders_of(w).is_empty(), "worker {w} holds a descriptor for {}: {:?}", lock.display(), fd_holders(&lock));
+        assert!(
+            holders_of(w).is_empty(),
+            "worker {w} holds a descriptor for {}: {:?}",
+            lock.display(),
+            fd_holders(&lock)
+        );
     }
 }
 
@@ -562,11 +491,8 @@ fn case4_a_worker_holds_no_descriptor_for_the_data_dir_lock() {
 fn case4_workers_die_with_a_killed_parent_and_a_new_host_takes_the_directory() {
     let runner = require_js_runner!();
     let d = private_tempdir::private_tempdir();
-    let env = [
-        ("RESTACT_ISOLATION", "process"),
-        ("RESTACT_JS_RUNNER_WASM", runner.to_str().unwrap()),
-        CONFINE_BEST_EFFORT,
-    ];
+    let env =
+        [("RESTACT_ISOLATION", "process"), ("RESTACT_JS_RUNNER_WASM", runner.to_str().unwrap()), CONFINE_BEST_EFFORT];
     let (mut a, workers) = host_with_a_spinning_worker(d.path(), &runner, false);
     a.crash_and_wait();
     let killed = Instant::now();
@@ -613,15 +539,8 @@ fn case5_postgres_host_takes_no_lock() {
         return;
     };
     let d = private_tempdir::private_tempdir();
-    match spawn(
-        Some(d.path()),
-        None,
-        &[("RESTACT_DATABASE_URL", url.as_str())],
-    ) {
-        Outcome::Booted(_h) => assert!(
-            !lock_path(d.path()).exists(),
-            "a PostgreSQL host takes no data-directory lock"
-        ),
+    match spawn(Some(d.path()), None, &[("RESTACT_DATABASE_URL", url.as_str())]) {
+        Outcome::Booted(_h) => assert!(!lock_path(d.path()).exists(), "a PostgreSQL host takes no data-directory lock"),
         Outcome::Exited { stderr, .. } if stderr.contains("without the `postgres` feature") => {
             eprintln!("SKIP: binary built without the postgres feature");
         }
@@ -638,15 +557,8 @@ fn reset_keeps_the_lock(env: &[(&str, &str)]) {
     env.push(("RESTACT_ADMIN_RESET", "public"));
     let a = boot(d.path(), &env);
     assert_server_holder(d.path(), a.pid());
-    assert_eq!(
-        a.post("/admin/reset", "").0,
-        200,
-        "reset is enabled for this host"
-    );
-    assert!(
-        lock_path(d.path()).exists(),
-        "reset must not remove locks/data-dir.lock"
-    );
+    assert_eq!(a.post("/admin/reset", "").0, 200, "reset is enabled for this host");
+    assert!(lock_path(d.path()).exists(), "reset must not remove locks/data-dir.lock");
     assert_server_holder(d.path(), a.pid());
     expect_refused(d.path(), &env, "second host after a reset");
 }
@@ -666,24 +578,14 @@ fn case6_checkpoint_snapshot_does_not_contain_locks() {
     let a = boot(d.path(), &[("RESTACT_ADMIN_CHECKPOINT", "public")]);
     assert_server_holder(d.path(), a.pid());
     let put = status_body(
-        http()
-            .put(&format!("{}/v1/lk/1", a.base))
-            .header("Content-Type", "application/json")
-            .send("{\"a\":\"1\"}"),
+        http().put(&format!("{}/v1/lk/1", a.base)).header("Content-Type", "application/json").send("{\"a\":\"1\"}"),
     );
     assert_eq!(put.0, 201);
     let (code, body) = a.post("/admin/checkpoint", "");
     assert_eq!(code, 200, "{body}");
-    let snap = serde_json::from_str::<serde_json::Value>(&body).unwrap()["snapshot"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let snap = serde_json::from_str::<serde_json::Value>(&body).unwrap()["snapshot"].as_str().unwrap().to_string();
     let root = d.path().join("snapshots").join(&snap);
-    assert!(
-        root.is_dir(),
-        "snapshot directory {} exists",
-        root.display()
-    );
+    assert!(root.is_dir(), "snapshot directory {} exists", root.display());
     fn walk(p: &Path, out: &mut Vec<String>) {
         for e in std::fs::read_dir(p).unwrap().flatten() {
             out.push(e.file_name().to_string_lossy().into_owned());
@@ -698,10 +600,7 @@ fn case6_checkpoint_snapshot_does_not_contain_locks() {
         !names.iter().any(|n| n == "locks" || n == "data-dir.lock"),
         "a snapshot must not contain the lock: {names:?}"
     );
-    assert!(
-        lock_path(d.path()).exists(),
-        "the live directory still has its lock file"
-    );
+    assert!(lock_path(d.path()).exists(), "the live directory still has its lock file");
 }
 
 // ---- case 7 ---------------------------------------------------------------------------------
@@ -711,27 +610,14 @@ fn case6_checkpoint_snapshot_does_not_contain_locks() {
 fn case7_restore_in_progress_marker_refuses_boot() {
     let marker = |d: &Path| d.join("RESTORE-IN-PROGRESS.json");
     for (label, make) in [
-        (
-            "valid json",
-            Box::new(|p: &Path| std::fs::write(p, "{\"staging\":\"x\"}").unwrap())
-                as Box<dyn Fn(&Path)>,
-        ),
-        (
-            "garbage",
-            Box::new(|p: &Path| std::fs::write(p, "\0\0 not json").unwrap()),
-        ),
-        (
-            "unreadable (a directory)",
-            Box::new(|p: &Path| std::fs::create_dir(p).unwrap()),
-        ),
+        ("valid json", Box::new(|p: &Path| std::fs::write(p, "{\"staging\":\"x\"}").unwrap()) as Box<dyn Fn(&Path)>),
+        ("garbage", Box::new(|p: &Path| std::fs::write(p, "\0\0 not json").unwrap())),
+        ("unreadable (a directory)", Box::new(|p: &Path| std::fs::create_dir(p).unwrap())),
     ] {
         let d = private_tempdir::private_tempdir();
         make(&marker(d.path()));
         let err = expect_refused(d.path(), INPROC, &format!("marker: {label}"));
-        assert!(
-            err.contains("restactd restore"),
-            "{label}: stderr must name `restactd restore`: {err}"
-        );
+        assert!(err.contains("restactd restore"), "{label}: stderr must name `restactd restore`: {err}");
         assert!(
             err.contains(&d.path().display().to_string()) || err.contains("RESTORE-IN-PROGRESS"),
             "{label}: stderr should say what it found: {err}"
@@ -745,11 +631,7 @@ fn case7_restore_in_progress_marker_refuses_boot() {
 // ---- review fixes (T3a r1) --------------------------------------------------------------------
 
 fn is_root() -> bool {
-    Command::new("id")
-        .arg("-u")
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
-        .unwrap_or(false)
+    Command::new("id").arg("-u").output().map(|o| String::from_utf8_lossy(&o.stdout).trim() == "0").unwrap_or(false)
 }
 
 /// The start of the host's warning for a filesystem that cannot lock. A copy of
@@ -781,33 +663,20 @@ fn fatal_open_prefix(dir: &Path) -> String {
 fn c1_lock_is_held_until_the_process_exits_while_a_timed_out_verb_still_runs() {
     let runner = require_js_runner!();
     let d = private_tempdir::private_tempdir();
-    let env = [
-        ("RESTACT_REQUEST_TIMEOUT_MS", "1500"),
-        ("RESTACT_JS_RUNNER_WASM", runner.to_str().unwrap()),
-    ];
+    let env = [("RESTACT_REQUEST_TIMEOUT_MS", "1500"), ("RESTACT_JS_RUNNER_WASM", runner.to_str().unwrap())];
     let mut a = boot(d.path(), &env);
     // Ends on its 8 s wall budget, not on fuel.
-    assert_eq!(
-        deploy_js_retry(&a, "spin/1:burn", 8000, 100_000_000_000, "function invoke(i){ while(true){} }"),
-        201
-    );
+    assert_eq!(deploy_js_retry(&a, "spin/1:burn", 8000, 100_000_000_000, "function invoke(i){ while(true){} }"), 201);
     let (code, _) = a.post("/v1/spin/1:burn", "x");
     assert_eq!(code, 504, "precondition: the request must time out while the verb keeps running");
 
     a.sigterm();
     let deadline = Instant::now() + Duration::from_secs(10);
     while !a.stdout().contains("shutdown complete") {
-        assert!(
-            Instant::now() < deadline,
-            "host never reached `shutdown complete`; stdout:\n{}",
-            a.stdout()
-        );
+        assert!(Instant::now() < deadline, "host never reached `shutdown complete`; stdout:\n{}", a.stdout());
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(
-        is_alive(a.pid()),
-        "precondition: the process must still be alive (the verb is still running)"
-    );
+    assert!(is_alive(a.pid()), "precondition: the process must still be alive (the verb is still running)");
     let err = expect_refused(d.path(), &env, "second host while the first process is still alive");
     assert!(err.contains("in use"), "busy line expected: {err}");
     assert!(err.contains(&a.pid().to_string()), "busy line names pid {}: {err}", a.pid());
@@ -852,10 +721,7 @@ fn c1_lock_is_held_through_a_panic_unwind_while_a_timed_out_verb_still_runs() {
     }
     // This host's stdout is a line reader, not the boot text the marker needs; later boots record it.
     drop(first_compile);
-    assert_eq!(
-        deploy_js_retry(&a, "spin/1:burn", 8000, 100_000_000_000, "function invoke(i){ while(true){} }"),
-        201
-    );
+    assert_eq!(deploy_js_retry(&a, "spin/1:burn", 8000, 100_000_000_000, "function invoke(i){ while(true){} }"), 201);
     let (code, _) = a.post("/v1/spin/1:burn", "x");
     assert_eq!(code, 504, "precondition: the request must time out while the verb keeps running");
 
@@ -863,17 +729,10 @@ fn c1_lock_is_held_through_a_panic_unwind_while_a_timed_out_verb_still_runs() {
     a.sigterm();
     let deadline = Instant::now() + Duration::from_secs(10);
     while !a.stderr().contains("panicked") {
-        assert!(
-            Instant::now() < deadline,
-            "host never panicked on the closed stdout; stderr:\n{}",
-            a.stderr()
-        );
+        assert!(Instant::now() < deadline, "host never panicked on the closed stdout; stderr:\n{}", a.stderr());
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(
-        is_alive(a.pid()),
-        "precondition: the process must still be alive (the verb is still running)"
-    );
+    assert!(is_alive(a.pid()), "precondition: the process must still be alive (the verb is still running)");
     let err = expect_refused(d.path(), INPROC, "second host while the first is unwinding");
     assert!(err.contains("in use"), "busy line expected: {err}");
     assert!(err.contains(&a.pid().to_string()), "busy line names pid {}: {err}", a.pid());
@@ -924,10 +783,7 @@ fn i1_unwritable_data_dir_prints_no_cannot_lock_warning() {
     let _r = Restore(d.path().to_path_buf());
     let err = expect_refused(d.path(), INPROC, "mode 000 data dir");
     assert!(err.contains(&fatal_open_prefix(d.path())), "fatal line expected: {err}");
-    assert!(
-        !err.contains(CANNOT_LOCK_PREFIX),
-        "no contradictory warning before the fatal pair: {err}"
-    );
+    assert!(!err.contains(CANNOT_LOCK_PREFIX), "no contradictory warning before the fatal pair: {err}");
 }
 
 /// m-A: a regular file where `locks` should be, without isolation. FsStore never touches `locks`,

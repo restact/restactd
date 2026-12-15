@@ -71,7 +71,10 @@ fn serve(body: &str) -> JwksServer {
             }
             let body = b.lock().unwrap().clone();
             let line = if st.load(Ordering::SeqCst) == 200 { "200 OK" } else { "500 Internal Server Error" };
-            let head = format!("HTTP/1.1 {line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let head = format!(
+                "HTTP/1.1 {line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
             let _ = c.write_all(head.as_bytes());
             let _ = c.write_all(body.as_bytes());
         }
@@ -227,19 +230,26 @@ async fn status(app: &Router, tok: Option<&str>) -> StatusCode {
     if let Some(t) = tok {
         b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
     }
-    tokio::time::timeout(Duration::from_secs(1), app.clone().oneshot(b.body(Body::empty()).unwrap())).await.expect("answered at once").unwrap().status()
+    tokio::time::timeout(Duration::from_secs(1), app.clone().oneshot(b.body(Body::empty()).unwrap()))
+        .await
+        .expect("answered at once")
+        .unwrap()
+        .status()
 }
 
 async fn r5_an_oidc_caller_is_refused_only_until_the_refresh_lands_while_the_share_is_full() {
     let key = OidcKey::generate();
     let server = serve(&key.jwks);
     let (st, _) = host(&server, 3600);
-    let gate = Arc::new(Gate { reached: AtomicUsize::new(0), anon: Semaphore::new(0), classes: Mutex::new(Vec::new()) });
+    let gate =
+        Arc::new(Gate { reached: AtomicUsize::new(0), anon: Semaphore::new(0), classes: Mutex::new(Vec::new()) });
     let layer = inflight::layer(st.clone(), InflightLimits { permits: 4, anonymous: Some(1), cors: false }, false);
     let app = Router::new().fallback(any(hold)).with_state(gate.clone()).layer(layer);
     let held = {
         let app = app.clone();
-        tokio::spawn(async move { app.oneshot(axum::http::Request::builder().uri("/held").body(Body::empty()).unwrap()).await })
+        tokio::spawn(async move {
+            app.oneshot(axum::http::Request::builder().uri("/held").body(Body::empty()).unwrap()).await
+        })
     };
     for _ in 0..300 {
         if gate.reached.load(Ordering::SeqCst) == 1 {
@@ -249,7 +259,11 @@ async fn r5_an_oidc_caller_is_refused_only_until_the_refresh_lands_while_the_sha
     }
     assert_eq!(gate.reached.load(Ordering::SeqCst), 1, "the anonymous request holds the whole share");
     let tok = key.token("alice");
-    assert_eq!(status(&app, Some(&tok)).await, StatusCode::TOO_MANY_REQUESTS, "cold cache: classed anonymous, share full");
+    assert_eq!(
+        status(&app, Some(&tok)).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "cold cache: classed anonymous, share full"
+    );
     let mut admitted = false;
     for _ in 0..250 {
         if status(&app, Some(&tok)).await == StatusCode::OK {
@@ -275,7 +289,9 @@ async fn r6_the_chain_waits_for_a_refresh_the_classifier_started() {
     let h = bearer(&key.token("alice"));
     assert_eq!(classify(&st, &key.token("alice")).await, None);
     wait_hits(&server, 1).await;
-    let (p, _, _) = crate::authenticate_request_inner(&st, &h).await.unwrap_or_else(|_| panic!("the chain authenticates the first request"));
+    let (p, _, _) = crate::authenticate_request_inner(&st, &h)
+        .await
+        .unwrap_or_else(|_| panic!("the chain authenticates the first request"));
     assert_eq!(p.subject.as_deref(), Some("alice"));
     assert_eq!(server.hits.load(Ordering::SeqCst), 1, "the chain shared the refresh's fetch");
 }
@@ -327,9 +343,15 @@ async fn r8_the_chain_serves_a_held_key_while_a_refresh_stalls() {
     wait_hits(&server, 2).await;
     let h = bearer(&key.token("alice"));
     let started = std::time::Instant::now();
-    let (p, _, _) = crate::authenticate_request_inner(&st, &h).await.unwrap_or_else(|_| panic!("the chain authenticates with the held key"));
+    let (p, _, _) = crate::authenticate_request_inner(&st, &h)
+        .await
+        .unwrap_or_else(|_| panic!("the chain authenticates with the held key"));
     assert_eq!(p.subject.as_deref(), Some("alice"));
-    assert!(started.elapsed() < Duration::from_millis(500), "the chain waited {:?} for a key it already held", started.elapsed());
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "the chain waited {:?} for a key it already held",
+        started.elapsed()
+    );
 }
 
 /// The classifier never joins a fetch: every call returns at once while one stalls.
@@ -344,7 +366,11 @@ async fn r9_the_classifier_stays_prompt_while_a_fetch_stalls() {
     for i in 0..5 {
         let started = std::time::Instant::now();
         assert_eq!(classify(&st, &tok).await, None, "call {i}: the key has not landed");
-        assert!(started.elapsed() < Duration::from_millis(500), "call {i} took {:?} while a fetch stalled", started.elapsed());
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "call {i} took {:?} while a fetch stalled",
+            started.elapsed()
+        );
     }
 }
 
@@ -400,7 +426,12 @@ async fn chain(st: Arc<AppState>, tok: String) -> Answer {
             let retry_after = resp.headers().get(header::RETRY_AFTER).and_then(|v| v.to_str().ok()).map(String::from);
             let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
             let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
-            Answer { status, retry_after, code: v["restact_code"].as_str().unwrap_or_default().to_string(), subject: None }
+            Answer {
+                status,
+                retry_after,
+                code: v["restact_code"].as_str().unwrap_or_default().to_string(),
+                subject: None,
+            }
         }
     }
 }
@@ -419,7 +450,12 @@ impl Drop for Releases<'_> {
 fn constrained<F: std::future::Future<Output = ()> + Send + 'static>(what: &str, f: F) {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).max_blocking_threads(2).enable_all().build().unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
         let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rt.block_on(f)));
         let _ = tx.send(out);
         // Never wait on a parked blocking task.
@@ -492,13 +528,21 @@ fn t2_a_dropped_request_stops_waiting_and_the_fetch_stays_held() {
         let claimer = claim_with_chain(&st, &server, &key.token("alice")).await;
         let tok = unknown_kid_token();
         let waiters: Vec<_> = (0..32).map(|_| tokio::spawn(chain(st.clone(), tok.clone()))).collect();
-        assert!(waiters_reach(&provider, 33).await, "33 requests were never all waiting; saw {}", provider.fetch_waiters());
+        assert!(
+            waiters_reach(&provider, 33).await,
+            "33 requests were never all waiting; saw {}",
+            provider.fetch_waiters()
+        );
         for w in waiters {
             w.abort();
             let _ = w.await;
         }
         let p = provider.clone();
-        assert!(until(200, move || p.fetch_waiters() == 1).await, "dropped requests still hold a place: {}", provider.fetch_waiters());
+        assert!(
+            until(200, move || p.fetch_waiters() == 1).await,
+            "dropped requests still hold a place: {}",
+            provider.fetch_waiters()
+        );
         assert!(!claimer.is_finished(), "the fetch is still held, so its claimer still waits");
         assert_eq!(server.hits.load(Ordering::SeqCst), 1);
         claimer.abort();
@@ -516,7 +560,9 @@ fn t3_a_fetch_outlives_the_request_that_started_it() {
         claimer.abort();
         let _ = claimer.await;
         server.release();
-        let a = tokio::time::timeout(Duration::from_secs(5), chain(st.clone(), key.token("alice"))).await.expect("answered");
+        let a = tokio::time::timeout(Duration::from_secs(5), chain(st.clone(), key.token("alice")))
+            .await
+            .expect("answered");
         assert_eq!(a.subject.as_deref(), Some("alice"), "the keys the orphaned fetch fetched serve the next request");
         assert_eq!(server.hits.load(Ordering::SeqCst), 1, "the orphaned fetch was not repeated");
     });
@@ -534,7 +580,8 @@ fn t4_past_the_waiter_cap_the_chain_answers_503_and_never_falls_through() {
         assert_eq!(classify(&st, &key.token("alice")).await, None);
         wait_hits(&server, 1).await;
         let tok = unknown_kid_token();
-        let mut waiters: Vec<_> = (0..crate::oidc::MAX_FETCH_WAITERS).map(|_| tokio::spawn(chain(st.clone(), tok.clone()))).collect();
+        let mut waiters: Vec<_> =
+            (0..crate::oidc::MAX_FETCH_WAITERS).map(|_| tokio::spawn(chain(st.clone(), tok.clone()))).collect();
         assert!(
             waiters_reach(&provider, crate::oidc::MAX_FETCH_WAITERS).await,
             "the cap was never reached; saw {}",
@@ -558,7 +605,8 @@ fn t4_past_the_waiter_cap_the_chain_answers_503_and_never_falls_through() {
         waiters.push(again);
         server.release();
         for w in waiters {
-            let a = tokio::time::timeout(Duration::from_secs(5), w).await.expect("a waiter outlived the fetch").unwrap();
+            let a =
+                tokio::time::timeout(Duration::from_secs(5), w).await.expect("a waiter outlived the fetch").unwrap();
             assert_eq!(a.status, StatusCode::UNAUTHORIZED, "a key the fetch did not return is refused once it settles");
         }
     });
@@ -569,7 +617,8 @@ fn t5_every_waiter_ends_at_the_fetch_deadline() {
         let key = OidcKey::generate();
         let server = serve(&key.jwks);
         let _release = Releases(&server);
-        let provider = Arc::new(HttpJwksProvider::with_fetch_timeout(server.url.clone(), 3600, Duration::from_millis(300)));
+        let provider =
+            Arc::new(HttpJwksProvider::with_fetch_timeout(server.url.clone(), 3600, Duration::from_millis(300)));
         let (st, provider) = host_with(&server, 3600, provider);
         server.hold();
         assert_eq!(classify(&st, &key.token("alice")).await, None);
@@ -577,7 +626,10 @@ fn t5_every_waiter_ends_at_the_fetch_deadline() {
         let tok = unknown_kid_token();
         let waiters: Vec<_> = (0..5).map(|_| tokio::spawn(chain(st.clone(), tok.clone()))).collect();
         for w in waiters {
-            let a = tokio::time::timeout(Duration::from_secs(1), w).await.expect("a waiter outlived the fetch deadline").unwrap();
+            let a = tokio::time::timeout(Duration::from_secs(1), w)
+                .await
+                .expect("a waiter outlived the fetch deadline")
+                .unwrap();
             assert_eq!(a.status, StatusCode::UNAUTHORIZED);
         }
         assert_eq!(provider.fetch_waiters(), 0, "answered waiters still hold their places");
@@ -652,7 +704,8 @@ fn t8_a_waiter_ends_at_its_own_deadline_when_the_fetch_never_settles() {
     constrained("t8", async {
         let key = OidcKey::generate();
         let server = serve(&key.jwks);
-        let provider = Arc::new(HttpJwksProvider::with_fetch_timeout(server.url.clone(), 3600, Duration::from_millis(300)));
+        let provider =
+            Arc::new(HttpJwksProvider::with_fetch_timeout(server.url.clone(), 3600, Duration::from_millis(300)));
         let (st, provider) = host_with(&server, 3600, provider);
         let claim = match provider.begin("unknown-kid-1", now_unix()) {
             crate::oidc::KeyStep::Fetch(c) => c,

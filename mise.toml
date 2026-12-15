@@ -23,7 +23,7 @@
 node = "24"
 # pnpm for docs-site/ (matches packageManager in docs-site/package.json); `make docs-site-install` needs it.
 pnpm = "12.15.0"
-rust = { version = "1.99.1", components = "rustfmt,clippy", targets = "wasm32-wasip2" }
+rust = { version = "1.100.1", components = "rustfmt,clippy", targets = "wasm32-wasip2" }
 
 # gitleaks (2026-10-14): pinned exactly — the pre-commit hook (.githooks/pre-commit) and
 # `make secrets-scan` both run this version. Rules live in .gitleaks.toml.

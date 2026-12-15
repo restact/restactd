@@ -97,14 +97,21 @@ pub fn first_compile_lock(cmd: &Command, runners: &[(&'static str, PathBuf)]) ->
 }
 
 /// [`first_compile_lock`] with the cache dir and the wait bound given.
-pub fn first_compile_lock_in(dir: Option<PathBuf>, runners: &[(&'static str, PathBuf)], bound: Duration) -> FirstCompile {
+pub fn first_compile_lock_in(
+    dir: Option<PathBuf>,
+    runners: &[(&'static str, PathBuf)],
+    bound: Duration,
+) -> FirstCompile {
     let mut fc = FirstCompile { lock: None, marks: Vec::new() };
     let Some(dir) = dir else { return fc };
     if let Err(e) = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir) {
         eprintln!("first-compile lock: no cache dir {} ({e}); booting unlocked", dir.display());
         return fc;
     }
-    fc.marks = runners.iter().map(|(tier, p)| Mark { tier, path: dir.join(format!("{MARKER}.{tier}")), stamp: stamp(tier, p) }).collect();
+    fc.marks = runners
+        .iter()
+        .map(|(tier, p)| Mark { tier, path: dir.join(format!("{MARKER}.{tier}")), stamp: stamp(tier, p) })
+        .collect();
     if fc.is_warm() {
         return fc;
     }

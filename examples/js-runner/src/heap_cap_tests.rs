@@ -27,7 +27,8 @@ fn answer(script: &str, heap: Option<usize>) -> Result<String, String> {
 fn default_heap_stops_the_bomb_below_the_cap() {
     let cap_chunks = SCRIPT_HEAP_BYTES / MIB;
     assert_eq!(answer(&retain(16), None).as_deref(), Ok("kept 16"), "16 chunks fit under the {cap_chunks} MiB cap");
-    let over = answer(&retain(cap_chunks), None).expect_err("the cap's worth of chunks plus the engine's own heap cannot fit");
+    let over =
+        answer(&retain(cap_chunks), None).expect_err("the cap's worth of chunks plus the engine's own heap cannot fit");
     assert!(over.starts_with("memory-limit:"), "{over}");
 }
 

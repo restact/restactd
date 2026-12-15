@@ -25,7 +25,10 @@ fn root() -> PathBuf {
 fn wasm(name: &str, file: &str) -> Option<Vec<u8>> {
     let b = std::fs::read(root().join(format!("examples/{name}/target/wasm32-wasip1/release/{file}.wasm"))).ok();
     if b.is_none() {
-        crate::tests::require_artifact::missing(crate::tests::require_artifact::Artifact::Demo, &format!("{file}.wasm"));
+        crate::tests::require_artifact::missing(
+            crate::tests::require_artifact::Artifact::Demo,
+            &format!("{file}.wasm"),
+        );
     }
     b
 }
@@ -154,13 +157,27 @@ async fn put_open(w: &W, tok: &str, name: &str, body: Value) {
 
 async fn deploy_script(w: &W, tok: &str, route: &str, lang: &str, exec: &str, extra: &str, src: &str) {
     let r = w
-        .raw("POST", &format!("/v1/modules?verb={route}&kind=action&exec={exec}&lang={lang}&wall_ms=30000&{extra}"), tok, lang, src.as_bytes().to_vec())
+        .raw(
+            "POST",
+            &format!("/v1/modules?verb={route}&kind=action&exec={exec}&lang={lang}&wall_ms=30000&{extra}"),
+            tok,
+            lang,
+            src.as_bytes().to_vec(),
+        )
         .await;
     assert_eq!(r.status, StatusCode::CREATED, "deploy {route} ({lang}, {extra}): {}", r.text);
 }
 
 async fn deploy_wasm(w: &W, tok: &str, route: &str, extra: &str, bytes: &[u8]) {
-    let r = w.raw("POST", &format!("/v1/modules?verb={route}&kind=action&exec=public&wall_ms=30000&{extra}"), tok, "application/wasm", bytes.to_vec()).await;
+    let r = w
+        .raw(
+            "POST",
+            &format!("/v1/modules?verb={route}&kind=action&exec=public&wall_ms=30000&{extra}"),
+            tok,
+            "application/wasm",
+            bytes.to_vec(),
+        )
+        .await;
     assert_eq!(r.status, StatusCode::CREATED, "deploy wasm {route} ({extra}): {}", r.text);
 }
 
@@ -193,7 +210,13 @@ async fn setup(w: &W, c: &Cause, m: &Mods) -> Fx {
             fx.path = "tokens/grants/rdzz".to_string();
         }
         "property-acl" => {
-            put_open(w, &fx.at, &bound, json!({"seed": "1", "$policy": {"read": ["public"], "write": ["public"], "delete": ["owner"]}})).await;
+            put_open(
+                w,
+                &fx.at,
+                &bound,
+                json!({"seed": "1", "$policy": {"read": ["public"], "write": ["public"], "delete": ["owner"]}}),
+            )
+            .await;
             fx.path = bound.clone();
         }
         "governed-prefix" => {
@@ -209,10 +232,28 @@ async fn setup(w: &W, c: &Cause, m: &Mods) -> Fx {
             w.obj(&fx.at, &co).await;
             fx.child = format!("{co}:c");
             if c.name == "execute" {
-                deploy_script(w, &fx.at, &fx.child, "text/javascript", "owner", "", "function invoke(i){ return \"OK\"; }").await;
+                deploy_script(
+                    w,
+                    &fx.at,
+                    &fx.child,
+                    "text/javascript",
+                    "owner",
+                    "",
+                    "function invoke(i){ return \"OK\"; }",
+                )
+                .await;
             } else {
                 // Not the catching verb: the child's refusal must surface as the parent's compose error.
-                deploy_script(w, &fx.at, &fx.child, "text/javascript", "public", obj_extra, "function invoke(i){ obj.set(\"k_child\",\"v\"); return \"OK\"; }").await;
+                deploy_script(
+                    w,
+                    &fx.at,
+                    &fx.child,
+                    "text/javascript",
+                    "public",
+                    obj_extra,
+                    "function invoke(i){ obj.set(\"k_child\",\"v\"); return \"OK\"; }",
+                )
+                .await;
             }
         }
         other => panic!("unknown cause {other}"),
@@ -220,7 +261,8 @@ async fn setup(w: &W, c: &Cause, m: &Mods) -> Fx {
 
     let calls = if fx.child.is_empty() { String::new() } else { format!("calls={}", fx.child) };
     // A compose-only script parent holds no `object` grant; every other verb does.
-    let parent_extra = if c.name == "child-write" || c.name == "execute" { calls.clone() } else { obj_extra.to_string() };
+    let parent_extra =
+        if c.name == "child-write" || c.name == "execute" { calls.clone() } else { obj_extra.to_string() };
     deploy_script(w, &fx.at, &format!("{bound}:js"), "text/javascript", "public", &parent_extra, JS).await;
     if m.py {
         deploy_script(w, &fx.at, &format!("{bound}:py"), "text/x-python", "public", &parent_extra, PY).await;
@@ -235,7 +277,14 @@ async fn setup(w: &W, c: &Cause, m: &Mods) -> Fx {
     }
     if c.name == "property-acl" {
         // One declaration per object: every verb on it resolves the same property.
-        let r = w.req("PUT", &format!("/v1/{bound}:js/props"), Some(&fx.at), Some(json!({"dataProperties": [{"name": "locked", "acl": {"read": ["public"], "write": ["owner"]}}]}))).await;
+        let r = w
+            .req(
+                "PUT",
+                &format!("/v1/{bound}:js/props"),
+                Some(&fx.at),
+                Some(json!({"dataProperties": [{"name": "locked", "acl": {"read": ["public"], "write": ["owner"]}}]})),
+            )
+            .await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "declare props: {}", r.text);
     }
     fx
@@ -297,11 +346,21 @@ async fn run_table(w: &W, n: &str, m: &Mods, governed: bool) {
                 // Control: the call was refused, with the cause's code.
                 assert!(r.text.contains("ERR:"), "{at} the stranger's call must be refused, got {:?}", r.text);
                 // The exact code token: `ERR:forbidden:` from a Wasm verb, the tagged `\u{1}forbidden\u{1}` from a script.
-                assert!(r.text.contains("ERR:forbidden:") || r.text.contains("\u{1}forbidden\u{1}"), "{at} refused with the wrong code: {:?}", r.text);
+                assert!(
+                    r.text.contains("ERR:forbidden:") || r.text.contains("\u{1}forbidden\u{1}"),
+                    "{at} refused with the wrong code: {:?}",
+                    r.text
+                );
                 if c.owner_ok {
-                    let ok = w.raw("POST", &format!("/v1/{route}"), &fx.at, "text/plain", body.clone().into_bytes()).await;
+                    let ok =
+                        w.raw("POST", &format!("/v1/{route}"), &fx.at, "text/plain", body.clone().into_bytes()).await;
                     // Not forbidden: a compare-and-set against a key an earlier owner call wrote may still mismatch.
-                    assert!(ok.status == StatusCode::OK && !ok.text.contains("forbidden"), "{at} control: the owner's same call is not refused: {} {:?}", ok.status, ok.text);
+                    assert!(
+                        ok.status == StatusCode::OK && !ok.text.contains("forbidden"),
+                        "{at} control: the owner's same call is not refused: {} {:?}",
+                        ok.status,
+                        ok.text
+                    );
                 }
                 // Rule: nothing the guest reads names the caller.
                 if r.text.contains(&fx.zed) {
@@ -311,11 +370,20 @@ async fn run_table(w: &W, n: &str, m: &Mods, governed: bool) {
         }
     }
     assert!(cells > 0, "[{n}] the table ran no cells");
-    assert!(leaks.is_empty(), "[{n}] {} of {cells} cells let the caller's real subject reach the guest:\n  {}", leaks.len(), leaks.join("\n  "));
+    assert!(
+        leaks.is_empty(),
+        "[{n}] {} of {cells} cells let the caller's real subject reach the guest:\n  {}",
+        leaks.len(),
+        leaks.join("\n  ")
+    );
 }
 
 fn mods(w: &W) -> Option<Mods> {
-    let m = Mods { rm: wasm("obj-remove-probe", "obj_remove_probe"), bytes: wasm("obj-probe", "obj_probe"), py: with_py(w) };
+    let m = Mods {
+        rm: wasm("obj-remove-probe", "obj_remove_probe"),
+        bytes: wasm("obj-probe", "obj_probe"),
+        py: with_py(w),
+    };
     (m.rm.is_some() && m.bytes.is_some()).then_some(m)
 }
 

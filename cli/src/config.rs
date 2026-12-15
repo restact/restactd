@@ -20,11 +20,7 @@ pub const DEFAULT_URL: &str = "http://127.0.0.1:8080";
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigFile {
-    #[serde(
-        rename = "current-context",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "current-context", default, skip_serializing_if = "Option::is_none")]
     pub current_context: Option<String>,
     #[serde(default)]
     pub contexts: BTreeMap<String, ContextEntry>,
@@ -35,11 +31,7 @@ pub struct ConfigFile {
 #[serde(deny_unknown_fields)]
 pub struct ContextEntry {
     pub url: String,
-    #[serde(
-        rename = "allow-plaintext",
-        default,
-        skip_serializing_if = "std::ops::Not::not"
-    )]
+    #[serde(rename = "allow-plaintext", default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_plaintext: bool,
 }
 
@@ -69,9 +61,7 @@ pub struct Credentials {
 
 impl fmt::Debug for Credentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Credentials")
-            .field("contexts", &self.contexts.keys().collect::<Vec<_>>())
-            .finish()
+        f.debug_struct("Credentials").field("contexts", &self.contexts.keys().collect::<Vec<_>>()).finish()
     }
 }
 
@@ -89,12 +79,7 @@ impl Credentials {
     }
 
     pub fn set(&mut self, context: &str, token: &str) {
-        self.contexts.insert(
-            context.to_string(),
-            CredEntry {
-                token: token.to_string(),
-            },
-        );
+        self.contexts.insert(context.to_string(), CredEntry { token: token.to_string() });
     }
 
     pub fn remove(&mut self, context: &str) {
@@ -113,31 +98,19 @@ fn non_empty(v: Option<&str>) -> Option<&str> {
 /// Where `config.toml` lives: `RESTACT_CONFIG` (a file path), else
 /// `$XDG_CONFIG_HOME/restact/config.toml`, else `~/.config/restact/config.toml`. An empty value
 /// counts as unset; `None` means no location can be derived.
-pub fn config_path(
-    restact_config: Option<&str>,
-    xdg_config_home: Option<&str>,
-    home: Option<&str>,
-) -> Option<PathBuf> {
+pub fn config_path(restact_config: Option<&str>, xdg_config_home: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
     if let Some(p) = non_empty(restact_config) {
         return Some(PathBuf::from(p));
     }
     if let Some(x) = non_empty(xdg_config_home) {
         return Some(Path::new(x).join("restact").join("config.toml"));
     }
-    non_empty(home).map(|h| {
-        Path::new(h)
-            .join(".config")
-            .join("restact")
-            .join("config.toml")
-    })
+    non_empty(home).map(|h| Path::new(h).join(".config").join("restact").join("config.toml"))
 }
 
 /// `credentials.toml` sits beside `config.toml`.
 pub fn credentials_path(config: &Path) -> PathBuf {
-    config
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join("credentials.toml")
+    config.parent().unwrap_or_else(|| Path::new(".")).join("credentials.toml")
 }
 
 /// The most a config or credentials file may hold.
@@ -186,21 +159,13 @@ pub(crate) fn open_checked(path: &Path, what: &str, strict: bool) -> Result<Opti
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         #[cfg(unix)]
         Err(e) if strict && e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) => {
-            bail!(
-                "{}: the {what} is a symlink; replace it with a regular file",
-                path.display()
-            )
+            bail!("{}: the {what} is a symlink; replace it with a regular file", path.display())
         }
         Err(e) => return Err(anyhow!("{}: {e}", path.display())),
     };
-    let meta = file
-        .metadata()
-        .with_context(|| path.display().to_string())?;
+    let meta = file.metadata().with_context(|| path.display().to_string())?;
     if !meta.is_file() {
-        bail!(
-            "{}: the {what} is not a regular file; replace it with a regular file",
-            path.display()
-        );
+        bail!("{}: the {what} is not a regular file; replace it with a regular file", path.display());
     }
     #[cfg(unix)]
     let (mode, owner_is_self) = {
@@ -208,36 +173,19 @@ pub(crate) fn open_checked(path: &Path, what: &str, strict: bool) -> Result<Opti
         let euid = rustix::process::geteuid().as_raw();
         let own = meta.uid() == euid;
         if strict && !own {
-            bail!(
-                "{}: the {what} is owned by another user; `chown` it to you or remove it",
-                path.display()
-            );
+            bail!("{}: the {what} is owned by another user; `chown` it to you or remove it", path.display());
         }
-        (
-            meta.mode(),
-            if strict {
-                own
-            } else {
-                owner_is_trusted(meta.uid(), euid)
-            },
-        )
+        (meta.mode(), if strict { own } else { owner_is_trusted(meta.uid(), euid) })
     };
     #[cfg(not(unix))]
     let (mode, owner_is_self) = (0o600, true);
     let mut bytes = Vec::new();
-    file.take(MAX_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| anyhow!("{}: {e}", path.display()))?;
+    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes).map_err(|e| anyhow!("{}: {e}", path.display()))?;
     if bytes.len() as u64 > MAX_FILE_BYTES {
         bail!("{}: the {what} is larger than 1 MiB", path.display());
     }
-    let text = String::from_utf8(bytes)
-        .map_err(|_| anyhow!("{}: the {what} is not valid UTF-8", path.display()))?;
-    Ok(Some(Opened {
-        text,
-        mode,
-        owner_is_self,
-    }))
+    let text = String::from_utf8(bytes).map_err(|_| anyhow!("{}: the {what} is not valid UTF-8", path.display()))?;
+    Ok(Some(Opened { text, mode, owner_is_self }))
 }
 
 /// Read `config.toml` (a symlink is followed, as dotfile managers make them); a missing file is
@@ -246,18 +194,9 @@ pub fn load_config_with_mode(path: &Path) -> Result<(ConfigFile, FileMeta)> {
     match open_checked(path, "config file", false)? {
         Some(o) => Ok((
             ConfigFile::parse(&o.text).with_context(|| path.display().to_string())?,
-            FileMeta {
-                mode: o.mode,
-                owner_is_self: o.owner_is_self,
-            },
+            FileMeta { mode: o.mode, owner_is_self: o.owner_is_self },
         )),
-        None => Ok((
-            ConfigFile::default(),
-            FileMeta {
-                mode: 0o600,
-                owner_is_self: true,
-            },
-        )),
+        None => Ok((ConfigFile::default(), FileMeta { mode: 0o600, owner_is_self: true })),
     }
 }
 
@@ -323,20 +262,53 @@ pub(crate) fn ensure_dir(dir: &Path) -> Result<()> {
         use std::os::unix::fs::DirBuilderExt;
         b.mode(0o700);
     }
-    b.create(dir)
-        .with_context(|| format!("cannot create {}", dir.display()))
+    b.create(dir).with_context(|| format!("cannot create {}", dir.display()))
 }
 
 /// Write `bytes` to `path` through a temp file in the same directory, so a reader never sees a
 /// half-written file and the final mode is set before any content lands.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let (tmp, f) = write_temp(path, bytes)?;
+    let result = (|| -> std::io::Result<()> {
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)?;
+        sync_dir(path)
+    })();
+    finish_temp(path, &tmp, result)
+}
+
+/// A file renamed into place whose data and directory entry may not be on disk yet.
+pub(crate) struct Unsynced {
+    file: std::fs::File,
+    path: PathBuf,
+}
+
+impl Unsynced {
+    /// Make the file and its directory entry durable.
+    pub(crate) fn sync(self) -> Result<()> {
+        self.file
+            .sync_all()
+            .and_then(|()| sync_dir(&self.path))
+            .map_err(|e| anyhow!("cannot write {}: {e}", self.path.display()))
+    }
+}
+
+/// [`write_atomic`] with the syncs left to the caller: other processes see the new file at once,
+/// and it is durable only after [`Unsynced::sync`]. For a writer that must not hold a lock across
+/// the syncs (the grant refresh, ADR-0192).
+pub(crate) fn write_visible(path: &Path, bytes: &[u8]) -> Result<Unsynced> {
+    let (tmp, file) = write_temp(path, bytes)?;
+    let result = std::fs::rename(&tmp, path);
+    finish_temp(path, &tmp, result)?;
+    Ok(Unsynced { file, path: path.to_path_buf() })
+}
+
+/// `.NAME.PID.tmp` beside `path`, mode 0600, holding `bytes`.
+fn write_temp(path: &Path, bytes: &[u8]) -> Result<(PathBuf, std::fs::File)> {
     use std::io::Write as _;
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     ensure_dir(dir)?;
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -345,20 +317,25 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let result = (|| -> std::io::Result<()> {
-        let mut f = opts.open(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, path)?;
-        // The rename is durable only once the directory entry is.
-        #[cfg(unix)]
-        std::fs::File::open(dir)?.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = result {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(anyhow!("cannot write {}: {e}", path.display()));
-    }
+    let result = opts.open(&tmp).and_then(|mut f| f.write_all(bytes).map(|()| f));
+    let f = finish_temp(path, &tmp, result)?;
+    Ok((tmp, f))
+}
+
+/// On an error, remove the temp file and name `path` in the message.
+fn finish_temp<T>(path: &Path, tmp: &Path, result: std::io::Result<T>) -> Result<T> {
+    result.map_err(|e| {
+        let _ = std::fs::remove_file(tmp);
+        anyhow!("cannot write {}: {e}", path.display())
+    })
+}
+
+/// The rename is durable only once the directory entry is.
+fn sync_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    std::fs::File::open(path.parent().unwrap_or_else(|| Path::new(".")))?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }
 
@@ -394,12 +371,7 @@ pub struct Target {
 }
 
 fn adhoc(url: &str) -> Target {
-    Target {
-        url: url.to_string(),
-        context: None,
-        allow_plaintext: false,
-        is_default: false,
-    }
+    Target { url: url.to_string(), context: None, allow_plaintext: false, is_default: false }
 }
 
 fn from_context(name: &str, cfg: &ConfigFile) -> Result<Target> {
@@ -410,9 +382,7 @@ fn from_context(name: &str, cfg: &ConfigFile) -> Result<Target> {
             allow_plaintext: c.allow_plaintext,
             is_default: false,
         }),
-        None => Err(anyhow!(
-            "no context named {name:?}; see `restact context ls`"
-        )),
+        None => Err(anyhow!("no context named {name:?}; see `restact context ls`")),
     }
 }
 
@@ -434,10 +404,7 @@ pub fn resolve_target(inputs: &TargetInputs<'_>, cfg: &ConfigFile) -> Result<Tar
     if let Some(c) = cfg.current_context.as_deref() {
         return from_context(c, cfg);
     }
-    Ok(Target {
-        is_default: true,
-        ..adhoc(DEFAULT_URL)
-    })
+    Ok(Target { is_default: true, ..adhoc(DEFAULT_URL) })
 }
 
 /// Where a bearer token came from.
@@ -451,11 +418,7 @@ pub enum TokenSource {
 /// has no stored token: `restact --url https://evil.example get x` must not leak the current
 /// context's credential. The built-in default target gets no token at all: an environment token
 /// goes only to a host someone chose, and another local process may hold the default address.
-pub fn resolve_token(
-    target: &Target,
-    env_token: Option<&str>,
-    creds: &Credentials,
-) -> Option<(String, TokenSource)> {
+pub fn resolve_token(target: &Target, env_token: Option<&str>, creds: &Credentials) -> Option<(String, TokenSource)> {
     if target.is_default {
         return None;
     }
@@ -463,9 +426,7 @@ pub fn resolve_token(
         return Some((t.to_string(), TokenSource::Env));
     }
     let ctx = target.context.as_deref()?;
-    creds
-        .token(ctx)
-        .map(|t| (t.to_string(), TokenSource::Stored))
+    creds.token(ctx).map(|t| (t.to_string(), TokenSource::Stored))
 }
 
 /// The stderr text (without the caller's `restact: ` or `restact mcp: ` prefix) printed when `var`
@@ -486,19 +447,15 @@ fn is_loopback(url: &reqwest::Url) -> bool {
         return true;
     }
     if let Some(v6) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
-        return v6
-            .parse::<std::net::Ipv6Addr>()
-            .is_ok_and(|a| a.is_loopback());
+        return v6.parse::<std::net::Ipv6Addr>().is_ok_and(|a| a.is_loopback());
     }
-    host.parse::<std::net::Ipv4Addr>()
-        .is_ok_and(|a| a.is_loopback())
+    host.parse::<std::net::Ipv4Addr>().is_ok_and(|a| a.is_loopback())
 }
 
 /// Parse a server URL: `http` or `https`, a host, and no embedded credentials.
 pub fn parse_server_url(url: &str) -> Result<reqwest::Url> {
     // Errors never repeat the URL, which may carry a password.
-    let u =
-        reqwest::Url::parse(url).map_err(|_| anyhow!("invalid server URL: it does not parse"))?;
+    let u = reqwest::Url::parse(url).map_err(|_| anyhow!("invalid server URL: it does not parse"))?;
     if !u.username().is_empty() || u.password().is_some() {
         bail!("invalid server URL: credentials in a URL are not supported; use RESTACT_TOKEN or `restact context add --token-stdin`");
     }
@@ -509,7 +466,9 @@ pub fn parse_server_url(url: &str) -> Result<reqwest::Url> {
         bail!("invalid server URL: no host");
     }
     if u.query().is_some() || u.fragment().is_some() {
-        bail!("invalid server URL: a query or fragment is not allowed; give only scheme, host, port and an optional path");
+        bail!(
+            "invalid server URL: a query or fragment is not allowed; give only scheme, host, port and an optional path"
+        );
     }
     Ok(u)
 }
@@ -518,23 +477,14 @@ pub fn parse_server_url(url: &str) -> Result<reqwest::Url> {
 /// the URL does not parse.
 pub fn origin_of(url: &str) -> Option<(String, String, Option<u16>)> {
     let u = reqwest::Url::parse(url).ok()?;
-    Some((
-        u.scheme().to_string(),
-        u.host_str()?.to_ascii_lowercase(),
-        u.port_or_known_default(),
-    ))
+    Some((u.scheme().to_string(), u.host_str()?.to_ascii_lowercase(), u.port_or_known_default()))
 }
 
 /// Refuse to send a token over plain `http://` to a host that is not the local machine, unless
 /// the context sets `allow-plaintext`. Nothing is refused when there is no token to protect.
 /// `has_context` says whether the target is a stored context; an ad hoc `--url` has none to
 /// set the flag on, so its hint names the way to add one.
-pub fn check_plaintext(
-    url: &str,
-    has_token: bool,
-    allow_plaintext: bool,
-    has_context: bool,
-) -> Result<()> {
+pub fn check_plaintext(url: &str, has_token: bool, allow_plaintext: bool, has_context: bool) -> Result<()> {
     if !has_token || allow_plaintext {
         return Ok(());
     }

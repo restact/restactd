@@ -5,7 +5,6 @@
 //! in-process implementation without touching the HTTP layer. Each method
 //! forwards to the inherent implementation in the sibling modules.
 
-
 use super::*;
 use crate::executors::Executor;
 
@@ -14,12 +13,7 @@ impl Executor for WasmtimeExecutor {
         self.ctx.identity.disclose_real
     }
     #[cfg(test)]
-    fn deploy(
-        &self,
-        route: &str,
-        wasm: &[u8],
-        opts: DeployOptions,
-    ) -> std::result::Result<DeployInfo, DeployError> {
+    fn deploy(&self, route: &str, wasm: &[u8], opts: DeployOptions) -> std::result::Result<DeployInfo, DeployError> {
         WasmtimeExecutor::deploy(self, route, wasm, opts)
     }
     #[cfg(test)]
@@ -31,7 +25,12 @@ impl Executor for WasmtimeExecutor {
     ) -> std::result::Result<DeployInfo, DeployError> {
         WasmtimeExecutor::deploy_source(self, route, source, opts)
     }
-    fn prepare_source_trusted(&self, route: &str, source: &[u8], opts: &DeployOptions) -> std::result::Result<PreparedDeploy, DeployError> {
+    fn prepare_source_trusted(
+        &self,
+        route: &str,
+        source: &[u8],
+        opts: &DeployOptions,
+    ) -> std::result::Result<PreparedDeploy, DeployError> {
         WasmtimeExecutor::prepare_source_trusted(self, route, source, opts)
     }
     fn withdraw_script_runtime(&self, media_type: &str) {
@@ -121,7 +120,11 @@ impl Executor for WasmtimeExecutor {
     fn verb_registration_at(&self, route: &str) -> Option<crate::executors::ExactRegistration> {
         WasmtimeExecutor::verb_registration_at(self, route)
     }
-    fn native_write_conflict(&self, route: &str, write: crate::registry::NativeWrite) -> Option<crate::registry::NativeConflict> {
+    fn native_write_conflict(
+        &self,
+        route: &str,
+        write: crate::registry::NativeWrite,
+    ) -> Option<crate::registry::NativeConflict> {
         WasmtimeExecutor::native_write_conflict(self, route, write)
     }
     fn verb_code(&self, route: &str) -> Option<(Vec<u8>, String)> {
@@ -207,7 +210,13 @@ impl Executor for WasmtimeExecutor {
         target_source_sha256: Option<&str>,
         target_source_media_type: Option<&str>,
     ) -> Result<Option<crate::compile_cache::StoredDigest>, DeployError> {
-        WasmtimeExecutor::plan_rollback_digest(self, route, target_sha256, target_source_sha256, target_source_media_type)
+        WasmtimeExecutor::plan_rollback_digest(
+            self,
+            route,
+            target_sha256,
+            target_source_sha256,
+            target_source_media_type,
+        )
     }
     fn read_stored_blob(&self, digest: &crate::compile_cache::StoredDigest) -> Option<Vec<u8>> {
         WasmtimeExecutor::read_stored_blob(self, digest)
@@ -277,18 +286,10 @@ impl Executor for WasmtimeExecutor {
     fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()> {
         WasmtimeExecutor::checkpoint(self, dest)
     }
-    fn object_get(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-    ) -> Option<crate::store::Attrs> {
+    fn object_get(&self, object_path: &str, principal: &Principal) -> Option<crate::store::Attrs> {
         WasmtimeExecutor::object_get(self, object_path, principal)
     }
-    fn object_get_repr(
-        &self,
-        object_path: &str,
-        principal: &Principal,
-    ) -> crate::executors::ObjectRepr {
+    fn object_get_repr(&self, object_path: &str, principal: &Principal) -> crate::executors::ObjectRepr {
         if self.restore_refusal().is_some() {
             return crate::executors::ObjectRepr::Fault;
         }
@@ -327,9 +328,7 @@ impl Executor for WasmtimeExecutor {
         token: Option<&str>,
         principal: &Principal,
     ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), crate::PageTokenError> {
-        WasmtimeExecutor::query_objects(
-            self, prefix, order_by, descending, predicate, limit, token, principal,
-        )
+        WasmtimeExecutor::query_objects(self, prefix, order_by, descending, predicate, limit, token, principal)
     }
     fn object_put_blob_origin(
         &self,
@@ -354,10 +353,18 @@ impl Executor for WasmtimeExecutor {
     fn object_directly_readable(&self, object_path: &str, principal: &Principal) -> bool {
         WasmtimeExecutor::object_directly_readable(self, object_path, principal)
     }
-    fn object_directly_readable_checked(&self, object_path: &str, principal: &Principal) -> std::result::Result<bool, InvokeError> {
+    fn object_directly_readable_checked(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<bool, InvokeError> {
         WasmtimeExecutor::object_directly_readable_checked(self, object_path, principal)
     }
-    fn object_write_allowed_checked(&self, object_path: &str, principal: &Principal) -> std::result::Result<bool, InvokeError> {
+    fn object_write_allowed_checked(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> std::result::Result<bool, InvokeError> {
         WasmtimeExecutor::object_write_allowed_checked(self, object_path, principal)
     }
     fn object_governance_fault(&self, object_path: &str) -> bool {

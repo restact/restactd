@@ -43,21 +43,31 @@ fn open_worker_executor(
     tracing::debug!(target: crate::telemetry::facade::TARGET_BOOT, "loaded components: up to {loaded_bound} bytes per process");
     let store_open = phase_timing::worker("store_open");
     #[cfg(feature = "postgres")]
-    if let Some(url) = std::env::var("RESTACT_DATABASE_URL")
-        .ok()
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty()) {
         let pg::PgWorkerBackends { store, coordinator } = pg::connect_worker(&url, object_cap, storage_cap)?;
         let quotas = Arc::new(Quotas::for_worker(hook_allowance));
         // ADR-0071 A4: a worker only LOADS the server's page-token key; it never creates one.
         let key = page_token::worker_key(store.as_ref())?;
         drop(store_open);
-        return WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::IsolationWorker, None, key, identity, wasi_limits, loaded_bound);
+        return WasmtimeExecutor::with_backends_and_cache(
+            store,
+            coordinator,
+            quotas,
+            wasm_exec::StoreRole::IsolationWorker,
+            None,
+            key,
+            identity,
+            wasi_limits,
+            loaded_bound,
+        );
     }
-    let dir = std::env::var("RESTACT_DATA_DIR").map_err(|_| {
-        anyhow::anyhow!("worker requires RESTACT_DATA_DIR or RESTACT_DATABASE_URL")
-    })?;
-    let store: Arc<dyn Store> = Arc::new(FsStore::open_for_worker(crate::store::fs_store_root(std::path::Path::new(&dir)), object_cap, storage_cap)?);
+    let dir = std::env::var("RESTACT_DATA_DIR")
+        .map_err(|_| anyhow::anyhow!("worker requires RESTACT_DATA_DIR or RESTACT_DATABASE_URL"))?;
+    let store: Arc<dyn Store> = Arc::new(FsStore::open_for_worker(
+        crate::store::fs_store_root(std::path::Path::new(&dir)),
+        object_cap,
+        storage_cap,
+    )?);
     let coordinator = select_fs_coordinator(
         Some(dir.as_str()),
         env_wants_cross_process_locks(Some(dir.as_str())),
@@ -67,7 +77,17 @@ fn open_worker_executor(
     let quotas = Arc::new(Quotas::for_worker(hook_allowance));
     let key = page_token::worker_key(store.as_ref())?;
     drop(store_open);
-    WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::IsolationWorker, None, key, identity, wasi_limits, loaded_bound)
+    WasmtimeExecutor::with_backends_and_cache(
+        store,
+        coordinator,
+        quotas,
+        wasm_exec::StoreRole::IsolationWorker,
+        None,
+        key,
+        identity,
+        wasi_limits,
+        loaded_bound,
+    )
 }
 
 /// Runs the invocation inside a request context and reports whether it marked its outcome unknown, so the
@@ -129,16 +149,25 @@ fn confine_worker(req: &process_exec::WireRequest) -> anyhow::Result<()> {
     }
     match &req.confinement {
         WireConfinement::Undecided => {
-            return Err(refuse_worker(format!("worker: the request carries no confinement decision; {} must be handed over by the server", crate::confine::VARIABLE)));
+            return Err(refuse_worker(format!(
+                "worker: the request carries no confinement decision; {} must be handed over by the server",
+                crate::confine::VARIABLE
+            )));
         }
         WireConfinement::Skip => {}
         WireConfinement::Apply(plan) => {
-            let fail = |why: String| refuse_worker(format!("worker: refusing to serve unconfined ({}): {why}", crate::confine::VARIABLE));
+            let fail = |why: String| {
+                refuse_worker(format!("worker: refusing to serve unconfined ({}): {why}", crate::confine::VARIABLE))
+            };
             // A sibling thread keeps no domain, so the plan is applied only while this is the one thread.
             #[cfg(target_os = "linux")]
             match thread_count() {
                 Ok(1) => {}
-                Ok(n) => return Err(fail(format!("{n} threads are running; the confinement applies only to a single-threaded process"))),
+                Ok(n) => {
+                    return Err(fail(format!(
+                        "{n} threads are running; the confinement applies only to a single-threaded process"
+                    )))
+                }
                 Err(e) => return Err(fail(format!("cannot count the threads: {e}"))),
             }
             if crate::confine::test_seam() == Some(crate::confine::TestSeam::WorkerApply) {
@@ -180,9 +209,16 @@ fn print_test_probe() {
     let Some(paths) = std::env::var_os(TEST_PROBE_VAR) else { return };
     const P: &str = "worker confinement probe:";
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-    let field = |name: &str| status.lines().find_map(|l| l.strip_prefix(name)).map(|v| v.trim().to_string()).unwrap_or_else(|| "?".into());
+    let field = |name: &str| {
+        status.lines().find_map(|l| l.strip_prefix(name)).map(|v| v.trim().to_string()).unwrap_or_else(|| "?".into())
+    };
     eprintln!("{P} threads={}", field("Threads:"));
-    eprintln!("{P} oom_score_adj={}", std::fs::read_to_string("/proc/self/oom_score_adj").map(|s| s.trim().to_string()).unwrap_or_else(|_| "?".into()));
+    eprintln!(
+        "{P} oom_score_adj={}",
+        std::fs::read_to_string("/proc/self/oom_score_adj")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|_| "?".into())
+    );
     eprintln!("{P} seccomp={}", field("Seccomp:"));
     eprintln!("{P} fds={}", open_fds());
     for path in paths.to_string_lossy().split(':').filter(|p| !p.is_empty()) {
@@ -212,26 +248,36 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
 
     // The ancestor-creation guard's switch comes from the parent only; a worker without it is a
     // broken spawn and refuses to start (stderr only: stdout carries the response).
-    let ancestry_guard = ancestry_guard::AncestryGuard::for_worker(std::env::var("RESTACT_ANCESTRY_GUARD").ok().as_deref())
-        .map_err(|m| {
-            tracing::error!(target: telemetry::facade::TARGET_BOOT, "{m}");
-            anyhow::Error::from(crate::BootError::refused(m))
-        })?;
+    let ancestry_guard = ancestry_guard::AncestryGuard::for_worker(
+        std::env::var("RESTACT_ANCESTRY_GUARD").ok().as_deref(),
+    )
+    .map_err(|m| {
+        tracing::error!(target: telemetry::facade::TARGET_BOOT, "{m}");
+        anyhow::Error::from(crate::BootError::refused(m))
+    })?;
 
     // The object cap comes from the parent only, like the guard's switch: it is always handed over
     // (`off` or a number), so a worker without a usable value is a broken spawn.
-    let object_cap = quota::cap_for_worker("RESTACT_QUOTA_OBJECTS", "objects", std::env::var("RESTACT_QUOTA_OBJECTS").ok().as_deref())
-        .map_err(|m| {
-            tracing::error!(target: telemetry::facade::TARGET_BOOT, "{m}");
-            anyhow::Error::from(crate::BootError::refused(m))
-        })?;
+    let object_cap = quota::cap_for_worker(
+        "RESTACT_QUOTA_OBJECTS",
+        "objects",
+        std::env::var("RESTACT_QUOTA_OBJECTS").ok().as_deref(),
+    )
+    .map_err(|m| {
+        tracing::error!(target: telemetry::facade::TARGET_BOOT, "{m}");
+        anyhow::Error::from(crate::BootError::refused(m))
+    })?;
 
     // The storage cap likewise (ADR-0152 D6): handed over always, a worker without it refuses to start.
-    let storage_cap = quota::cap_for_worker("RESTACT_QUOTA_STORAGE_BYTES", "bytes", std::env::var("RESTACT_QUOTA_STORAGE_BYTES").ok().as_deref())
-        .map_err(|m| {
-            tracing::error!(target: telemetry::facade::TARGET_BOOT, "{m}");
-            anyhow::Error::from(crate::BootError::refused(m))
-        })?;
+    let storage_cap = quota::cap_for_worker(
+        "RESTACT_QUOTA_STORAGE_BYTES",
+        "bytes",
+        std::env::var("RESTACT_QUOTA_STORAGE_BYTES").ok().as_deref(),
+    )
+    .map_err(|m| {
+        tracing::error!(target: telemetry::facade::TARGET_BOOT, "{m}");
+        anyhow::Error::from(crate::BootError::refused(m))
+    })?;
 
     // The WASI and table caps come from the parent only, like the object cap: it always hands over all
     // six, so a worker without a usable value is a broken spawn.
@@ -284,7 +330,8 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                 // A key that does not decode to 32 bytes is a broken request, not a keyless one: refuse it.
                 Some(k) => {
                     let raw = zeroize::Zeroizing::new(process_exec::unb64(k.as_str()));
-                    let key = <[u8; 32]>::try_from(&raw[..]).map_err(|_| anyhow::anyhow!("the request's identity key is not 32 bytes of base64"))?;
+                    let key = <[u8; 32]>::try_from(&raw[..])
+                        .map_err(|_| anyhow::anyhow!("the request's identity key is not 32 bytes of base64"))?;
                     Some(zeroize::Zeroizing::new(key))
                 }
             },
@@ -292,7 +339,14 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
             claims: req.identity_claims.clone(),
         };
         let executor_build = phase_timing::worker("executor_build");
-        let mut exec = build_worker_executor(req.hook_allowance.clone(), object_cap, storage_cap, wasi_limits, identity, req.loaded_components_max_bytes)?;
+        let mut exec = build_worker_executor(
+            req.hook_allowance.clone(),
+            object_cap,
+            storage_cap,
+            wasi_limits,
+            identity,
+            req.loaded_components_max_bytes,
+        )?;
         drop(executor_build);
         // ADR-0180 D2, D5: components come from the parent, opened under the per-boot key. The channel opens here,
         // after the request is read and the confinement applied. A key without a cap, or a cap without a key, is a
@@ -308,18 +362,20 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
                 if raw.len() != 32 {
                     anyhow::bail!("the request's artifact key is not 32 bytes of base64");
                 }
-                let boot_key = restact_cwasm::CacheKey::from_bytes(&raw).map_err(|e| anyhow::anyhow!("the request's artifact key: {e}"))?;
+                let boot_key = restact_cwasm::CacheKey::from_bytes(&raw)
+                    .map_err(|e| anyhow::anyhow!("the request's artifact key: {e}"))?;
                 frames::open_stdio_channel(cap);
                 exec.set_artifact_channel(
                     boot_key,
                     Arc::new(move |sha: &str, fp: &restact_cwasm::Fingerprint| {
                         let hex: String = fp.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
-                        frames::ask(frames::QueryKind::Artifact, &serde_json::json!({"sha": sha, "fp": hex})).inspect_err(|_| {
-                            // A broken exchange has no usable position (ADR-0180 D4): end before the guest can see an
-                            // error and write; the parent sees the frame error and answers `internal`.
-                            eprintln!("restactd worker: the artifact channel failed; exiting");
-                            std::process::exit(1);
-                        })
+                        frames::ask(frames::QueryKind::Artifact, &serde_json::json!({"sha": sha, "fp": hex}))
+                            .inspect_err(|_| {
+                                // A broken exchange has no usable position (ADR-0180 D4): end before the guest can see an
+                                // error and write; the parent sees the frame error and answers `internal`.
+                                eprintln!("restactd worker: the artifact channel failed; exiting");
+                                std::process::exit(1);
+                            })
                     }),
                 );
             }
@@ -369,37 +425,64 @@ pub(crate) fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
             Ok(s) => (s, None),
             Err(_) => (None, Some(InvokeError::Internal("the request's write scope could not be read".to_string()))),
         };
-        let ((result, consumed_fuel, ran_produces, http, superseded, restore_fault), marks) = run_with_request_marks(|| delegation::with_invoke_actor(req.actor, || write_scope::with_invoke_write_scope(scope, || match (scope_refusal, exec.restore_refusal(), &req.http_entry) {
-            (Some(e), _, _) => (Err(e), 0, None, None, false, false),
-            // A restore that could not list the deployments holds an empty registry, so every request is refused
-            // before the pin or any resolution (ADR-0016).
-            (None, Some(e), _) => (Err(e), 0, None, None, false, true),
-            (None, None, None) => {
-                let (r, f, p) = exec.invoke_metered(&req.root, required, &principal, input);
-                (r, f, p, None, false, false)
-            }
-            (None, None, Some(h)) => {
-                // The pin is checked before any guest code: a record that changed since the parent resolved
-                // it runs nothing and commits nothing (ADR-0161 D13).
-                match process_exec::deployment_pin(&exec, &req.root) {
-                    Ok(p) if p.as_ref().map(|p| &p.digest) != h.pin.as_ref() => (Err(InvokeError::Superseded(String::new())), 0, None, None, true, false),
-                    Err(e) => (Err(e), 0, None, None, false, false),
-                    Ok(_) => match http_verb::frame::HttpEntry::from_wire(&h.method, &h.kind, &h.fields) {
-                        Err(m) => (Err(InvokeError::Internal(m)), 0, None, None, false, false),
-                        Ok(mut entry) => {
-                            if let Some(a) = &h.cost_account {
-                                entry = entry.with_account(a.clone());
-                            }
-                            if h.mark.as_deref() == Some(process_exec::VERIFIED_MARK) {
-                                entry = entry.with_verified();
-                            }
-                            let (r, f, p, http) = exec.invoke_metered_http(&req.root, required, &principal, input, &entry, h.redirect_origins.clone());
-                            (r, f, p, http, false, false)
-                        }
-                    },
-                }
-            }
-        })));
+        let ((result, consumed_fuel, ran_produces, http, superseded, restore_fault), marks) =
+            run_with_request_marks(|| {
+                delegation::with_invoke_actor(req.actor, || {
+                    delegation::with_firing(req.firing, || {
+                        delegation::with_firing_target_owner(req.firing_target_owner, || {
+                            write_scope::with_invoke_write_scope(scope, || {
+                                match (scope_refusal, exec.restore_refusal(), &req.http_entry) {
+                                    (Some(e), _, _) => (Err(e), 0, None, None, false, false),
+                                    // A restore that could not list the deployments holds an empty registry, so every request is refused
+                                    // before the pin or any resolution (ADR-0016).
+                                    (None, Some(e), _) => (Err(e), 0, None, None, false, true),
+                                    (None, None, None) => {
+                                        let (r, f, p) = exec.invoke_metered(&req.root, required, &principal, input);
+                                        (r, f, p, None, false, false)
+                                    }
+                                    (None, None, Some(h)) => {
+                                        // The pin is checked before any guest code: a record that changed since the parent resolved
+                                        // it runs nothing and commits nothing (ADR-0161 D13).
+                                        match process_exec::deployment_pin(&exec, &req.root) {
+                                            Ok(p) if p.as_ref().map(|p| &p.digest) != h.pin.as_ref() => (
+                                                Err(InvokeError::Superseded(String::new())),
+                                                0,
+                                                None,
+                                                None,
+                                                true,
+                                                false,
+                                            ),
+                                            Err(e) => (Err(e), 0, None, None, false, false),
+                                            Ok(_) => match http_verb::frame::HttpEntry::from_wire(
+                                                &h.method, &h.kind, &h.fields,
+                                            ) {
+                                                Err(m) => (Err(InvokeError::Internal(m)), 0, None, None, false, false),
+                                                Ok(mut entry) => {
+                                                    if let Some(a) = &h.cost_account {
+                                                        entry = entry.with_account(a.clone());
+                                                    }
+                                                    if h.mark.as_deref() == Some(process_exec::VERIFIED_MARK) {
+                                                        entry = entry.with_verified();
+                                                    }
+                                                    let (r, f, p, http) = exec.invoke_metered_http(
+                                                        &req.root,
+                                                        required,
+                                                        &principal,
+                                                        input,
+                                                        &entry,
+                                                        h.redirect_origins.clone(),
+                                                    );
+                                                    (r, f, p, http, false, false)
+                                                }
+                                            },
+                                        }
+                                    }
+                                }
+                            })
+                        })
+                    })
+                })
+            });
         drop(invoke_phase);
         WasmtimeExecutor::emit_code_check_reads();
         let unknown_outcome = marks.unknown_outcome;

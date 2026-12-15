@@ -30,6 +30,7 @@ A|connection-limit|./scripts/connection-limit-test.sh
 A|source-validate|./scripts/source-validate-test.sh
 A|replay-floor|RESTACT_REQUIRE_JS=1 ./scripts/replay-floor-test.sh
 A|seed|RESTACT_REQUIRE_JS=1 ./scripts/seed-test.sh
+A|lent-authority|RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/lent-authority-test.sh
 A|checkpoint|./scripts/checkpoint-test.sh
 A|pairwise-identity|RESTACT_REQUIRE_JS=1 ./scripts/pairwise-identity-test.sh
 A|transport|./scripts/transport-test.sh

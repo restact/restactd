@@ -51,7 +51,10 @@ impl NativeCtx {
     /// Run one write-shaped host call the way a guest import does: the ancestor-creation probe is bounded by the
     /// frame's wall, and a timeout the probe raises counts as a refusal so the frame ends as a timeout. The
     /// thread's probe flag never outlives the call, so it cannot trap an unrelated import later.
-    fn probed<T>(&mut self, f: impl FnOnce(&mut HostState) -> Result<T, InvocationError>) -> Result<T, InvocationError> {
+    fn probed<T>(
+        &mut self,
+        f: impl FnOnce(&mut HostState) -> Result<T, InvocationError>,
+    ) -> Result<T, InvocationError> {
         let _probe = write_probe_scope(self.inner.wall.deadline);
         let r = f(&mut self.inner);
         if PROBE_TIMED_OUT.with(|c| c.replace(false)) && matches!(&r, Err(e) if e.code == "timeout") {
@@ -150,19 +153,19 @@ impl NativeCtx {
     /// [`Self::set`] of any JSON value but `null`; the number rule applies (`invalid-input`).
     pub fn set_value(&mut self, name: &str, value: &serde_json::Value) -> Result<(), InvocationError> {
         self.effects_open()?;
-        let v = crate::canonical_json::normalize_value(value.clone()).map_err(|e| ie("invalid-input", e.to_string()))?;
+        let v =
+            crate::canonical_json::normalize_value(value.clone()).map_err(|e| ie("invalid-input", e.to_string()))?;
         self.probed(|s| s.set_value(name.to_string(), v, false))
     }
     /// [`Self::get_at`] with the stored JSON type.
     pub fn get_value_at(&mut self, path: &str, name: &str) -> Result<Option<serde_json::Value>, InvocationError> {
-        self.inner
-            .get_at_value(path.to_string(), name.to_string())
-            .map_err(crate::wasm_exec::invoke_error_to_ie)
+        self.inner.get_at_value(path.to_string(), name.to_string()).map_err(crate::wasm_exec::invoke_error_to_ie)
     }
     /// [`Self::set_at`] of any JSON value but `null`; the number rule applies (`invalid-input`).
     pub fn set_value_at(&mut self, path: &str, name: &str, value: &serde_json::Value) -> Result<(), InvocationError> {
         self.effects_open()?;
-        let v = crate::canonical_json::normalize_value(value.clone()).map_err(|e| ie("invalid-input", e.to_string()))?;
+        let v =
+            crate::canonical_json::normalize_value(value.clone()).map_err(|e| ie("invalid-input", e.to_string()))?;
         self.probed(|s| s.set_at_value(path.to_string(), name.to_string(), v, false))
     }
 
@@ -195,7 +198,8 @@ impl NativeCtx {
     pub fn publish(&mut self, topic: &str, name: &str, data: &str) -> Result<(), InvocationError> {
         self.effects_open()?;
         // ADR-0120 D2 (also enforced inside `_EventHost::publish`).
-        _EventHost::publish(&mut self.inner, topic.to_string(), name.to_string(), data.to_string()).map_err(|e| self.trap_ie(e))?
+        _EventHost::publish(&mut self.inner, topic.to_string(), name.to_string(), data.to_string())
+            .map_err(|e| self.trap_ie(e))?
     }
 
     // ---- identity (ADR-0027, ADR-0173 D9), ambient ------------------------------
@@ -415,7 +419,9 @@ impl NativeCtx {
         }
         let Some(deadline) = wall.deadline else { return run_off_reactor(fut) };
         // The timer needs the runtime `run_off_reactor` drives the future on, so the bound goes inside the future.
-        let out = run_off_reactor(async move { tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), fut).await.ok() })?;
+        let out = run_off_reactor(async move {
+            tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), fut).await.ok()
+        })?;
         if out.is_none() {
             wall.refused.store(true, Ordering::Release);
         }
@@ -577,6 +583,7 @@ impl WasmtimeExecutor {
         let action_calls = if spec.kind == VerbKind::Action { spec.allowed_calls.clone() } else { Default::default() };
         let dv = DeployedVerb {
             owner_authored: false,
+            code_writer: crate::registry::CodeWriter::NotOwner,
             http: None,
             sha256: format!("native:{route}"),
             kind: spec.kind,
@@ -584,12 +591,18 @@ impl WasmtimeExecutor {
             imports: spec.imports,
             allowed_calls: spec.allowed_calls,
             action_calls,
+            call_owners: Default::default(),
             policy: spec.policy,
             granted_compose: spec.granted_compose,
             granted_data: spec.granted_data,
             granted_event: spec.granted_event,
             granted_llm: spec.granted_llm,
-            declared: DeclaredGrants { compose: spec.granted_compose, data: spec.granted_data, event: spec.granted_event, llm: spec.granted_llm },
+            declared: DeclaredGrants {
+                compose: spec.granted_compose,
+                data: spec.granted_data,
+                event: spec.granted_event,
+                llm: spec.granted_llm,
+            },
             source_media_type: super::NATIVE_SOURCE_MEDIA_TYPE.to_string(),
             source_sha256: None,
             produces: spec.produces,
@@ -616,7 +629,9 @@ fn page_token_ie(e: crate::PageTokenError) -> InvocationError {
     match e {
         crate::PageTokenError::Refused => ie("invalid-input", e.to_string()),
         // Native queries carry no deadline, so this is unreachable; treated as unavailable.
-        crate::PageTokenError::StoreUnavailable | crate::PageTokenError::DeadlinePassed => ie("unavailable", e.to_string()),
+        crate::PageTokenError::StoreUnavailable | crate::PageTokenError::DeadlinePassed => {
+            ie("unavailable", e.to_string())
+        }
         crate::PageTokenError::ScanBound => ie("unsupported-feature", e.to_string()),
         crate::PageTokenError::SealFailed => ie("internal", e.to_string()),
     }
@@ -650,7 +665,10 @@ mod tests {
         let got = rt.block_on(async {
             let limiter = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
             crate::invoke::run_wasm_blocking(&limiter, || {
-                assert!(tokio::runtime::Handle::try_current().is_ok(), "fixture premise: a blocking-pool thread carries the handle");
+                assert!(
+                    tokio::runtime::Handle::try_current().is_ok(),
+                    "fixture premise: a blocking-pool thread carries the handle"
+                );
                 run_off_reactor(async {
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                     42
@@ -669,7 +687,9 @@ mod tests {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         let got = rt.block_on(async {
             tokio::task::spawn_blocking(|| {
-                super::on_blocking_pool(|| tokio::runtime::Handle::current().block_on(async { run_off_reactor(async { 1 }) }))
+                super::on_blocking_pool(|| {
+                    tokio::runtime::Handle::current().block_on(async { run_off_reactor(async { 1 }) })
+                })
             })
             .await
             .unwrap()
@@ -682,9 +702,11 @@ mod tests {
     fn run_off_reactor_refuses_a_nested_call_on_a_blocking_pool_thread() {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         let got = rt.block_on(async {
-            tokio::task::spawn_blocking(|| super::on_blocking_pool(|| run_off_reactor(async { run_off_reactor(async { 1 }) })))
-                .await
-                .unwrap()
+            tokio::task::spawn_blocking(|| {
+                super::on_blocking_pool(|| run_off_reactor(async { run_off_reactor(async { 1 }) }))
+            })
+            .await
+            .unwrap()
         });
         assert_eq!(got, Some(None));
     }
@@ -695,9 +717,12 @@ mod tests {
     fn run_off_reactor_refuses_on_a_runtime_worker_thread() {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         let joined = rt.block_on(async {
-            tokio::time::timeout(std::time::Duration::from_secs(10), tokio::spawn(async { run_off_reactor(async { 42 }) }))
-                .await
-                .expect("no deadlock on a worker thread")
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                tokio::spawn(async { run_off_reactor(async { 42 }) }),
+            )
+            .await
+            .expect("no deadlock on a worker thread")
         });
         assert_eq!(joined.expect("no panic on a worker thread"), None);
     }

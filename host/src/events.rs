@@ -17,8 +17,8 @@
 //!   (events are ephemeral push notifications, and per-publish persistence is
 //!   write-heavy).
 
-use std::collections::{HashMap, VecDeque};
 use crate::store::{Attrs, AttrsExt};
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
@@ -270,7 +270,9 @@ pub fn check_event_bounds_env() -> Result<(), String> {
 /// the fallback here only covers a process that skipped it.
 pub fn max_event_data_bytes() -> usize {
     static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CAP.get_or_init(|| event_bound_from_env(MAX_DATA_VAR, DEFAULT_EVENT_MAX_DATA_BYTES).unwrap_or(DEFAULT_EVENT_MAX_DATA_BYTES))
+    *CAP.get_or_init(|| {
+        event_bound_from_env(MAX_DATA_VAR, DEFAULT_EVENT_MAX_DATA_BYTES).unwrap_or(DEFAULT_EVENT_MAX_DATA_BYTES)
+    })
 }
 
 /// Refuse a payload of `payload_len` bytes whose stamped form must pass the per-event cap: the stamp
@@ -350,7 +352,9 @@ pub fn total_max_bytes() -> usize {
 /// total one invocation may publish.
 pub fn ring_max_bytes() -> usize {
     static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CAP.get_or_init(|| event_bound_from_env(RING_MAX_VAR, DEFAULT_EVENT_RING_MAX_BYTES).unwrap_or(DEFAULT_EVENT_RING_MAX_BYTES))
+    *CAP.get_or_init(|| {
+        event_bound_from_env(RING_MAX_VAR, DEFAULT_EVENT_RING_MAX_BYTES).unwrap_or(DEFAULT_EVENT_RING_MAX_BYTES)
+    })
 }
 
 thread_local! {
@@ -597,7 +601,13 @@ impl Rings {
 pub trait EventTransport: Send + Sync {
     /// Persist + broadcast `topic`/`name`/`data` cluster-wide; return the cluster seq. 0 means the event was
     /// NOT recorded (a failed append); [`EventBus::publish_delete_checked`] relies on that to fail closed.
-    fn publish(&self, topic: &str, name: &str, data: &str, pre_delete_read: Option<&crate::policy::PreDeleteRead>) -> u64;
+    fn publish(
+        &self,
+        topic: &str,
+        name: &str,
+        data: &str,
+        pre_delete_read: Option<&crate::policy::PreDeleteRead>,
+    ) -> u64;
     /// Persisted events on `topic` with `seq > after` (cross-node replay history): the newest at most
     /// `max_events` of them within `max_bytes`, oldest first, and whether any event after the cursor was lost
     /// to those bounds or to a trim (never without a cursor). A yes/no: a gap carries no count (ADR-0169).
@@ -940,13 +950,7 @@ impl EventBus {
                 rings.push(ev, lim);
             }
         }
-        bus.durable = Some(DurableLog {
-            store,
-            epoch: bus.epoch.clone(),
-            recent: Mutex::new(recent),
-            cap,
-            max_bytes,
-        });
+        bus.durable = Some(DurableLog { store, epoch: bus.epoch.clone(), recent: Mutex::new(recent), cap, max_bytes });
         bus
     }
 
@@ -1133,15 +1137,18 @@ impl EventBus {
         // from inside capture mode.
         if let Some(cap) = self.capture.lock_safe().as_mut() {
             cap.push((topic.to_string(), name.to_string(), data.to_string(), by_verb));
-            return (Event {
-                seq: 0,
-                topic: topic.to_string(),
-                name: name.to_string(),
-                data: data.to_string(),
-                pre_delete_read,
-                floor_gap: false,
-                trimmed_to: 0,
-            }, true);
+            return (
+                Event {
+                    seq: 0,
+                    topic: topic.to_string(),
+                    name: name.to_string(),
+                    data: data.to_string(),
+                    pre_delete_read,
+                    floor_gap: false,
+                    trimmed_to: 0,
+                },
+                true,
+            );
         }
         // Cross-node (ADR-0050): the cluster seq comes from the transport (the DB
         // bigserial), which also NOTIFYs. Fan-out then happens on EVERY node — incl.
@@ -1149,19 +1156,30 @@ impl EventBus {
         // (uniform delivery, no self-vs-peer double-send).
         if let Some(t) = self.transport.get() {
             let seq = t.publish(topic, name, data, pre_delete_read.as_deref());
-            return (Event {
-                seq,
-                topic: topic.to_string(),
-                name: name.to_string(),
-                data: data.to_string(),
-                pre_delete_read,
-                floor_gap: false,
-                trimmed_to: 0,
-            }, true);
+            return (
+                Event {
+                    seq,
+                    topic: topic.to_string(),
+                    name: name.to_string(),
+                    data: data.to_string(),
+                    pre_delete_read,
+                    floor_gap: false,
+                    trimmed_to: 0,
+                },
+                true,
+            );
         }
         // In-process: a local monotonic seq + immediate fan-out. The seq is allocated inside the rings' lock,
         // so a sweep never sees one that is allocated but not yet in a ring.
-        let ev = Event { seq: 0, topic: topic.to_string(), name: name.to_string(), data: data.to_string(), pre_delete_read, floor_gap: false, trimmed_to: 0 };
+        let ev = Event {
+            seq: 0,
+            topic: topic.to_string(),
+            name: name.to_string(),
+            data: data.to_string(),
+            pre_delete_read,
+            floor_gap: false,
+            trimmed_to: 0,
+        };
         self.fan_out_with(ev, true, checked)
     }
 
@@ -1198,7 +1216,13 @@ impl EventBus {
         self.fan_out_inner(ev, true, false, mark)
     }
 
-    fn fan_out_inner(&self, mut ev: Event, allocate: bool, checked: bool, unless_deleted_since: Option<u64>) -> (Event, bool) {
+    fn fan_out_inner(
+        &self,
+        mut ev: Event,
+        allocate: bool,
+        checked: bool,
+        unless_deleted_since: Option<u64>,
+    ) -> (Event, bool) {
         let held;
         {
             let mut rings = self.topics.lock_safe();
@@ -1282,7 +1306,14 @@ impl EventBus {
     #[cfg(feature = "postgres")]
     pub fn signal_gap(&self, trimmed_to: u64) {
         let data = with_host_publisher(serde_json::json!({})).to_string();
-        let gap = |topic: &str| Event { seq: 0, topic: topic.to_string(), name: "gap".to_string(), data: data.clone(), trimmed_to, ..Default::default() };
+        let gap = |topic: &str| Event {
+            seq: 0,
+            topic: topic.to_string(),
+            name: "gap".to_string(),
+            data: data.clone(),
+            trimmed_to,
+            ..Default::default()
+        };
         {
             let max = self.live_window_max();
             let mut rings = self.topics.lock_safe();
@@ -1309,7 +1340,17 @@ impl EventBus {
         let max = self.live_window_max();
         let mut rings = self.topics.lock_safe();
         if rings.map.get(topic).and_then(|t| t.tx.as_ref()).is_some_and(|tx| tx.receiver_count() > 0) {
-            let held = rings.hold(Event { seq: 0, topic: topic.to_string(), name: "gap".to_string(), data, floor_gap: true, ..Default::default() }, max);
+            let held = rings.hold(
+                Event {
+                    seq: 0,
+                    topic: topic.to_string(),
+                    name: "gap".to_string(),
+                    data,
+                    floor_gap: true,
+                    ..Default::default()
+                },
+                max,
+            );
             if let Some(tx) = rings.map.get(topic).and_then(|t| t.tx.as_ref()) {
                 let _ = tx.send(std::sync::Arc::downgrade(&held));
             }
@@ -1324,7 +1365,9 @@ impl EventBus {
     /// [`Self::subscribe`].
     pub fn subscribe_subtree(&self, topic: &str) -> LiveReceiver {
         let chan_cap = self.chan_cap;
-        self.with_topic(topic, |t| LiveReceiver::new(t.subtree_tx.get_or_insert_with(|| broadcast::channel(chan_cap).0).subscribe()))
+        self.with_topic(topic, |t| {
+            LiveReceiver::new(t.subtree_tx.get_or_insert_with(|| broadcast::channel(chan_cap).0).subscribe())
+        })
     }
 
     /// Subscribe to `topic`: returns the retained events with `seq > after` (for
@@ -1367,7 +1410,13 @@ impl EventBus {
         }
     }
 
-    fn subscribe_snapshot(&self, topic: &str, after: u64, floored: bool, pre_head: u64) -> (Vec<Event>, LiveReceiver, bool, u64, u64) {
+    fn subscribe_snapshot(
+        &self,
+        topic: &str,
+        after: u64,
+        floored: bool,
+        pre_head: u64,
+    ) -> (Vec<Event>, LiveReceiver, bool, u64, u64) {
         // Take the receiver + the local ring replay under the lock; do the (DB-backed)
         // transport replay OUTSIDE it so a query never blocks other publishes.
         let chan_cap = self.chan_cap;
@@ -1377,7 +1426,12 @@ impl EventBus {
         let (ring_replay, rx, ring_gap, floor) = self.with_topic(topic, |t| {
             let floor = if floored { t.deleted_at } else { 0 };
             let replay: Vec<Event> = t.ring.iter().filter(|e| e.seq > after && e.seq >= floor).cloned().collect();
-            (replay, LiveReceiver::new(t.tx.get_or_insert_with(|| broadcast::channel(chan_cap).0).subscribe()), t.lost_after(after), floor)
+            (
+                replay,
+                LiveReceiver::new(t.tx.get_or_insert_with(|| broadcast::channel(chan_cap).0).subscribe()),
+                t.lost_after(after),
+                floor,
+            )
         });
         match self.transport.get() {
             Some(t) => {
@@ -1475,13 +1529,22 @@ impl EventBus {
                 }
             };
         }
-        let ev = Event { seq: 0, topic: topic.to_string(), name: name.to_string(), data: data.to_string(), pre_delete_read: None, floor_gap: false, trimmed_to: 0 };
+        let ev = Event {
+            seq: 0,
+            topic: topic.to_string(),
+            name: name.to_string(),
+            data: data.to_string(),
+            pre_delete_read: None,
+            floor_gap: false,
+            trimmed_to: 0,
+        };
         self.fan_out_guarded(ev, Some(mark)).0.seq != 0
     }
 
     /// Of `topics`, those deleted after `mark` by this bus's own account or by the transport's log.
     pub fn topics_deleted_since(&self, topics: &[String], mark: u64) -> std::collections::HashSet<String> {
-        let mut gone: std::collections::HashSet<String> = topics.iter().filter(|t| self.deleted_since(t, mark)).cloned().collect();
+        let mut gone: std::collections::HashSet<String> =
+            topics.iter().filter(|t| self.deleted_since(t, mark)).cloned().collect();
         if let Some(t) = self.transport.get() {
             let rest: Vec<String> = topics.iter().filter(|t| !gone.contains(*t)).cloned().collect();
             if !rest.is_empty() {
@@ -1647,7 +1710,8 @@ fn persist_epoch(store: &dyn Store, epoch: &str, mut attrs: Attrs) {
 pub(crate) fn stored_log(store: &dyn Store) -> std::io::Result<Option<RetainedSource>> {
     let attrs = store.get_attrs(DURABLE_KEY)?;
     let Some(log) = attrs.str_of("log") else { return Ok(None) };
-    let events: Vec<Event> = serde_json::from_str(log).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let events: Vec<Event> =
+        serde_json::from_str(log).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     let mut src = RetainedSource::new(attrs.str_of("epoch").filter(|e| !e.is_empty()).map(str::to_string));
     for e in &events {
         src.add(&e.topic, e.seq);
@@ -1781,18 +1845,38 @@ mod tests {
             ("create only", vec![ev(1, "onCreate"), ev(2, "onChange"), ev(3, "note")], vec![1, 2, 3]),
             (
                 "delete then create",
-                vec![ev(1, "onCreate"), ev(2, "onChange"), ev(3, "note"), ev(4, "onDelete"), ev(5, "onCreate"), ev(6, "onChange")],
+                vec![
+                    ev(1, "onCreate"),
+                    ev(2, "onChange"),
+                    ev(3, "note"),
+                    ev(4, "onDelete"),
+                    ev(5, "onCreate"),
+                    ev(6, "onChange"),
+                ],
                 vec![5, 6],
             ),
-            ("create before old delete", vec![ev(1, "onCreate"), ev(2, "onChange"), ev(3, "onCreate"), ev(4, "onDelete")], vec![]),
+            (
+                "create before old delete",
+                vec![ev(1, "onCreate"), ev(2, "onChange"), ev(3, "onCreate"), ev(4, "onDelete")],
+                vec![],
+            ),
             ("delete at end", vec![ev(1, "onCreate"), ev(2, "note"), ev(3, "onDelete")], vec![]),
-            ("events after delete without create yet", vec![ev(1, "onCreate"), ev(2, "onDelete"), ev(3, "note")], vec![3]),
+            (
+                "events after delete without create yet",
+                vec![ev(1, "onCreate"), ev(2, "onDelete"), ev(3, "note")],
+                vec![3],
+            ),
             (
                 "two cycles keep last",
                 vec![
-                    ev(1, "onCreate"), ev(2, "note"), ev(3, "onDelete"),
-                    ev(4, "onCreate"), ev(5, "note"), ev(6, "onDelete"),
-                    ev(7, "onCreate"), ev(8, "onChange"),
+                    ev(1, "onCreate"),
+                    ev(2, "note"),
+                    ev(3, "onDelete"),
+                    ev(4, "onCreate"),
+                    ev(5, "note"),
+                    ev(6, "onDelete"),
+                    ev(7, "onCreate"),
+                    ev(8, "onChange"),
                 ],
                 vec![7, 8],
             ),
@@ -1869,7 +1953,8 @@ mod tests {
         // Persist + reopen + monotonic seq resume.
         {
             let dir = tempfile::tempdir().unwrap();
-            let store: std::sync::Arc<dyn Store> = std::sync::Arc::new(crate::store::FsStore::open(dir.path()).unwrap());
+            let store: std::sync::Arc<dyn Store> =
+                std::sync::Arc::new(crate::store::FsStore::open(dir.path()).unwrap());
             let last_seq = {
                 let bus = EventBus::with_store(store.clone());
                 bus.publish("room/1", "enter", "{}");
@@ -1887,7 +1972,8 @@ mod tests {
         // Reset clears durable log both in memory and on disk.
         {
             let dir = tempfile::tempdir().unwrap();
-            let store: std::sync::Arc<dyn Store> = std::sync::Arc::new(crate::store::FsStore::open(dir.path()).unwrap());
+            let store: std::sync::Arc<dyn Store> =
+                std::sync::Arc::new(crate::store::FsStore::open(dir.path()).unwrap());
             let bus = EventBus::with_store(store.clone());
             bus.publish("room/1", "say", "old");
             bus.reset();
@@ -1902,7 +1988,8 @@ mod tests {
         // Durable log is bounded in bytes on disk and after reopen.
         {
             let dir = tempfile::tempdir().unwrap();
-            let store: std::sync::Arc<dyn Store> = std::sync::Arc::new(crate::store::FsStore::open(dir.path()).unwrap());
+            let store: std::sync::Arc<dyn Store> =
+                std::sync::Arc::new(crate::store::FsStore::open(dir.path()).unwrap());
             let bus = EventBus::with_store(store.clone());
             let mut last = 0;
             for _ in 0..100 {
@@ -1949,8 +2036,14 @@ mod tests {
         let dev = bus.publish("ws/w1/pages/p1", "onChange", r#"{"event":"onChange","object":"ws/w1/pages/p1"}"#);
         let got = sub_anc.recv().await.unwrap();
         assert_eq!((got.seq, got.topic.as_str(), got.name.as_str()), (dev.seq, "ws/w1/pages/p1", "onChange"));
-        assert!(tokio::time::timeout(std::time::Duration::from_millis(50), sub_sib.recv()).await.is_err(), "sibling must not receive");
-        assert!(tokio::time::timeout(std::time::Duration::from_millis(50), exact_anc.recv()).await.is_err(), "exact ancestor must not receive");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), sub_sib.recv()).await.is_err(),
+            "sibling must not receive"
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), exact_anc.recv()).await.is_err(),
+            "exact ancestor must not receive"
+        );
 
         // Zero cost while nothing has opted in (ADR-0083): publishing under a path
         // whose ancestors nobody has ever touched must not panic, allocate an entry
@@ -1981,9 +2074,13 @@ mod tests {
             let mut subtree_rx = bus.subscribe_subtree("ws");
             let mut tap = bus.tap_subscribe();
             let ev = bus.publish_delete("ws/w1/secret", "onDelete", r#"{"event":"onDelete"}"#, set.clone());
-            let same = |e: &Event| e.pre_delete_read.as_ref().map(std::sync::Arc::as_ptr) == Some(std::sync::Arc::as_ptr(&set));
+            let same = |e: &Event| {
+                e.pre_delete_read.as_ref().map(std::sync::Arc::as_ptr) == Some(std::sync::Arc::as_ptr(&set))
+            };
             assert!(same(&ev));
-            for (what, got) in [("topic", topic_rx.try_recv()), ("subtree", subtree_rx.try_recv()), ("tap", tap.try_recv())] {
+            for (what, got) in
+                [("topic", topic_rx.try_recv()), ("subtree", subtree_rx.try_recv()), ("tap", tap.try_recv())]
+            {
                 let got = got.unwrap_or_else(|e| panic!("the {what} receiver got no event: {e:?}"));
                 assert!(same(&got), "{what} receiver must carry the read set");
             }
@@ -2003,11 +2100,19 @@ mod tests {
             let store: std::sync::Arc<dyn Store> = std::sync::Arc::new(crate::store::MemStore::new());
             let bus = EventBus::with_store(store.clone());
             let mut tap = bus.tap_subscribe();
-            bus.publish_delete("ws/w1/d", "onDelete", r#"{"event":"onDelete"}"#, read_set(vec![Sub("zed-the-subject".into())]));
+            bus.publish_delete(
+                "ws/w1/d",
+                "onDelete",
+                r#"{"event":"onDelete"}"#,
+                read_set(vec![Sub("zed-the-subject".into())]),
+            );
             assert!(tap.try_recv().expect("tap").pre_delete_read.is_some());
             let raw = store.get_attrs(DURABLE_KEY).expect("durable attrs");
             let log = raw.str_of("log").expect("log written");
-            assert!(log.contains("onDelete") && !log.contains("zed-the-subject") && !log.contains("pre_delete_read"), "{log}");
+            assert!(
+                log.contains("onDelete") && !log.contains("zed-the-subject") && !log.contains("pre_delete_read"),
+                "{log}"
+            );
             let (replay, _rx) = EventBus::with_store(store).subscribe("ws/w1/d", 0);
             assert!(replay.iter().all(|e| e.pre_delete_read.is_none()));
         }
@@ -2124,7 +2229,8 @@ mod tests {
     fn checked_delete_persist_faults_and_floored_snapshots() {
         // Checked delete fails when durable persist fails, leaving no trace; ordinary publish stays best-effort.
         {
-            let fault = crate::tests::fault_store_tests::FaultStore::new(std::sync::Arc::new(crate::store::MemStore::new()));
+            let fault =
+                crate::tests::fault_store_tests::FaultStore::new(std::sync::Arc::new(crate::store::MemStore::new()));
             let bus = EventBus::with_store(fault.clone());
             let kept = bus.publish("rooms/r2", "note", "{}").seq;
             fault.fail_put_attrs(DURABLE_KEY);
@@ -2150,7 +2256,13 @@ mod tests {
             let bus = EventBus::new();
             bus.publish("rooms/f", "n", "{}");
             let d = bus.publish_delete("rooms/f", "onDelete", "{}", read_set(vec![])).seq;
-            bus.publish_local(Event { seq: d - 1, topic: "rooms/f".into(), name: "late".into(), data: "{}".into(), ..Default::default() });
+            bus.publish_local(Event {
+                seq: d - 1,
+                topic: "rooms/f".into(),
+                name: "late".into(),
+                data: "{}".into(),
+                ..Default::default()
+            });
             bus.publish("rooms/f", "mine", "{}");
             let (replay, _rx, _gap) = bus.subscribe_with_gap("rooms/f", 0);
             let names: Vec<&str> = replay.iter().map(|e| e.name.as_str()).collect();
@@ -2330,7 +2442,16 @@ mod tests {
             let bus = EventBus::new();
             // Descending seqs on one hot topic: arrival order and seq order disagree.
             for i in 0..5_000u64 {
-                bus.fan_out(Event { seq: 10_000 - i, topic: "evb/ooo".into(), name: "n".into(), data: "{}".into(), ..Default::default() }, false);
+                bus.fan_out(
+                    Event {
+                        seq: 10_000 - i,
+                        topic: "evb/ooo".into(),
+                        name: "n".into(),
+                        data: "{}".into(),
+                        ..Default::default()
+                    },
+                    false,
+                );
             }
             assert!(bus.fifo_covers_every_live_event());
         }
@@ -2382,7 +2503,8 @@ mod tests {
         let _again = InvocationEventScope::enter();
         charge_invocation_event("t", "n", &"x".repeat(ring_max_bytes() / 2)).expect("fresh scope");
 
-        for (t, n, d) in [("", "", ""), ("a/b", "onChange", "{}"), ("h\u{e9}llo/\u{65e5}\u{672c}", "n", "x\u{1f600}yz")] {
+        for (t, n, d) in [("", "", ""), ("a/b", "onChange", "{}"), ("h\u{e9}llo/\u{65e5}\u{672c}", "n", "x\u{1f600}yz")]
+        {
             let ev = Event { topic: t.into(), name: n.into(), data: d.into(), ..Default::default() };
             assert_eq!(event_charge(t, n, d), event_bytes(&ev), "{t:?} {n:?} {d:?}");
         }
@@ -2485,11 +2607,21 @@ mod tests {
         {
             struct T;
             impl EventTransport for T {
-                fn publish(&self, _t: &str, _n: &str, _d: &str, _p: Option<&crate::policy::PreDeleteRead>) -> u64 { 0 }
-                fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<Event>, bool) { (Vec::new(), false) }
-                fn replay_mark(&self) -> Option<(String, u64)> { Some(("const".to_string(), 7)) }
-                fn deleted_since(&self, _t: &[String], _m: u64) -> Option<Vec<String>> { Some(Vec::new()) }
-                fn deleted_after(&self, _t: &str, _s: u64) -> bool { false }
+                fn publish(&self, _t: &str, _n: &str, _d: &str, _p: Option<&crate::policy::PreDeleteRead>) -> u64 {
+                    0
+                }
+                fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<Event>, bool) {
+                    (Vec::new(), false)
+                }
+                fn replay_mark(&self) -> Option<(String, u64)> {
+                    Some(("const".to_string(), 7))
+                }
+                fn deleted_since(&self, _t: &[String], _m: u64) -> Option<Vec<String>> {
+                    Some(Vec::new())
+                }
+                fn deleted_after(&self, _t: &str, _s: u64) -> bool {
+                    false
+                }
             }
             let bus = EventBus::new();
             bus.set_transport(std::sync::Arc::new(T));
@@ -2610,11 +2742,21 @@ mod tests {
             assert!(bus.live_floor_refusal(&first, 0).is_none());
             struct T;
             impl EventTransport for T {
-                fn publish(&self, _t: &str, _n: &str, _d: &str, _p: Option<&crate::policy::PreDeleteRead>) -> u64 { 0 }
-                fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<Event>, bool) { (Vec::new(), false) }
-                fn replay_mark(&self) -> Option<(String, u64)> { None }
-                fn deleted_since(&self, _t: &[String], _m: u64) -> Option<Vec<String>> { Some(Vec::new()) }
-                fn deleted_after(&self, _t: &str, _s: u64) -> bool { false }
+                fn publish(&self, _t: &str, _n: &str, _d: &str, _p: Option<&crate::policy::PreDeleteRead>) -> u64 {
+                    0
+                }
+                fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<Event>, bool) {
+                    (Vec::new(), false)
+                }
+                fn replay_mark(&self) -> Option<(String, u64)> {
+                    None
+                }
+                fn deleted_since(&self, _t: &[String], _m: u64) -> Option<Vec<String>> {
+                    Some(Vec::new())
+                }
+                fn deleted_after(&self, _t: &str, _s: u64) -> bool {
+                    false
+                }
             }
             bus.set_transport(std::sync::Arc::new(T));
             assert!(!bus.deleted_after_in_log("rv/a", first.seq));
@@ -2636,7 +2778,13 @@ mod tests {
         // Catch-up gap refused only when trimmed_to <= measured head.
         {
             let bus = EventBus::new();
-            let gap = |t: u64| Event { seq: 0, topic: "gp/t".into(), name: "gap".into(), trimmed_to: t, ..Default::default() };
+            let gap = |t: u64| Event {
+                seq: 0,
+                topic: "gp/t".into(),
+                name: "gap".into(),
+                trimmed_to: t,
+                ..Default::default()
+            };
             let refuse = |t: u64, head: u64, pre: u64| {
                 let g = gap(t);
                 bus.live_floor_refusal(&g, live_head_for(&g, head, pre))
@@ -2683,11 +2831,21 @@ mod tests {
         {
             struct T;
             impl EventTransport for T {
-                fn publish(&self, _t: &str, _n: &str, _d: &str, _p: Option<&crate::policy::PreDeleteRead>) -> u64 { 0 }
-                fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<Event>, bool) { (Vec::new(), false) }
-                fn replay_mark(&self) -> Option<(String, u64)> { Some(("const".to_string(), 9)) }
-                fn deleted_since(&self, _t: &[String], _m: u64) -> Option<Vec<String>> { Some(Vec::new()) }
-                fn deleted_after(&self, _t: &str, _s: u64) -> bool { false }
+                fn publish(&self, _t: &str, _n: &str, _d: &str, _p: Option<&crate::policy::PreDeleteRead>) -> u64 {
+                    0
+                }
+                fn replay(&self, _t: &str, _a: u64, _e: usize, _b: usize) -> (Vec<Event>, bool) {
+                    (Vec::new(), false)
+                }
+                fn replay_mark(&self) -> Option<(String, u64)> {
+                    Some(("const".to_string(), 9))
+                }
+                fn deleted_since(&self, _t: &[String], _m: u64) -> Option<Vec<String>> {
+                    Some(Vec::new())
+                }
+                fn deleted_after(&self, _t: &str, _s: u64) -> bool {
+                    false
+                }
             }
             let bus = EventBus::new();
             bus.publish("rz/t", "n", "{}");

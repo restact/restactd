@@ -41,9 +41,7 @@ fn manifest() -> PathBuf {
 /// An example artifact: the checkout's `examples/` first, then
 /// the main checkout's when this is a linked worktree (`<main>/.claude/worktrees/<name>/host`).
 fn example(rel: &str) -> Option<PathBuf> {
-    [manifest().join("..").join(rel), manifest().join("../../../..").join(rel)]
-        .into_iter()
-        .find(|p| p.exists())
+    [manifest().join("..").join(rel), manifest().join("../../../..").join(rel)].into_iter().find(|p| p.exists())
 }
 
 fn js_runner_path() -> Option<PathBuf> {
@@ -158,12 +156,7 @@ fn run(args: &[&str], dir: Option<&Path>, env: &[(&str, &str)], stdin: Option<&s
 }
 
 fn mint(sub: &str) -> String {
-    let o = run(
-        &["token", "mint", "--sub", sub, "--ttl", "5m"],
-        None,
-        &[("RESTACT_JWT_SECRET", SECRET)],
-        None,
-    );
+    let o = run(&["token", "mint", "--sub", sub, "--ttl", "5m"], None, &[("RESTACT_JWT_SECRET", SECRET)], None);
     assert_eq!(o.code, 0, "token mint: {}", o.dump());
     o.stdout.trim().to_string()
 }
@@ -185,11 +178,7 @@ struct Host {
 }
 
 fn agent(timeout: Duration) -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .timeout_global(Some(timeout))
-        .http_status_as_error(false)
-        .build()
-        .into()
+    ureq::Agent::config_builder().timeout_global(Some(timeout)).http_status_as_error(false).build().into()
 }
 
 fn status_body(r: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> (u16, String) {
@@ -224,10 +213,7 @@ impl Host {
         status_body(agent(Duration::from_secs(60)).run(r))
     }
     fn get(&self, path: &str) -> (u16, String) {
-        let r = self
-            .auth(ureq::http::Request::builder().uri(format!("{}{path}", self.base)))
-            .body(())
-            .unwrap();
+        let r = self.auth(ureq::http::Request::builder().uri(format!("{}{path}", self.base))).body(()).unwrap();
         status_body(agent(Duration::from_secs(30)).run(r))
     }
     fn put_json(&self, path: &str, body: &str) -> u16 {
@@ -374,10 +360,8 @@ fn read_json(p: &Path) -> serde_json::Value {
 }
 
 fn names(dir: &Path) -> Vec<String> {
-    let mut v: Vec<String> = std::fs::read_dir(dir)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
+    let mut v: Vec<String> =
+        std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
     v.sort();
     v
 }
@@ -422,7 +406,10 @@ fn seed(f: &Fixtures, dir: &Path, value: &str, rich: bool, env: &[(&str, &str)])
             br#"{"target":"heartbeat:tick","intervalSeconds":3600}"#,
         );
         assert_eq!(c, 201, "register a schedule: {b}");
-        ids.insert("schedule", serde_json::from_str::<serde_json::Value>(&b).unwrap()["id"].as_str().unwrap().to_string());
+        ids.insert(
+            "schedule",
+            serde_json::from_str::<serde_json::Value>(&b).unwrap()["id"].as_str().unwrap().to_string(),
+        );
         let (c, b) = h.call("POST", "/v1/tokens/grants", "application/json", br#"{"actor":"bob"}"#);
         assert_eq!(c, 201, "create a grant: {b}");
         ids.insert("grant", serde_json::from_str::<serde_json::Value>(&b).unwrap()["id"].as_str().unwrap().to_string());
@@ -527,7 +514,11 @@ fn offline_round_trip(env: &[(&str, &str)]) {
         assert_eq!((c, b.as_str()), (200, "1"), "the JS verb invokes after restore");
         let (c, b) = h.get("/v1/things/a");
         assert!(c == 200 && b.contains("old") && !b.contains("new"), "the object has its old value: {c} {b}");
-        assert_eq!(h.call("POST", "/v1/extra/1:hello", "text/plain", b"x").0, 404, "the verb deployed after the snapshot is gone");
+        assert_eq!(
+            h.call("POST", "/v1/extra/1:hello", "text/plain", b"x").0,
+            404,
+            "the verb deployed after the snapshot is gone"
+        );
         let (c, b) = h.get("/v1/blobs/b");
         assert!(c == 200 && b == "binary-old", "the binary object is back: {c} {b}");
         let (c, b) = h.get("/v1/schedules");
@@ -625,11 +616,16 @@ fn live_checkpoint(env: &[(&str, &str)]) {
     assert_eq!(ok.code, 0, "live checkpoint: {}", ok.dump());
     let snap = ok.path();
     assert!(
-        snap.starts_with(d.path().join("snapshots")) || snap.starts_with(std::fs::canonicalize(d.path()).unwrap().join("snapshots")),
+        snap.starts_with(d.path().join("snapshots"))
+            || snap.starts_with(std::fs::canonicalize(d.path()).unwrap().join("snapshots")),
         "the snapshot lands under D/snapshots: {}",
         ok.dump()
     );
-    assert!(snap.join("store/deployments.json").is_file() || snap.join("store/format.json").is_file(), "it is a store root: {}", snap.display());
+    assert!(
+        snap.join("store/deployments.json").is_file() || snap.join("store/format.json").is_file(),
+        "it is a store root: {}",
+        snap.display()
+    );
     let seen = events.recv_timeout(Duration::from_secs(20));
     assert!(seen.is_ok(), "the SSE subscriber on @host/checkpoint saw checkpoint-finished (the live path ran)");
     assert_eq!(read_json(&snap.join("CHECKPOINT.json"))["reason"], "live", "a live snapshot is stamped live");
@@ -638,13 +634,22 @@ fn live_checkpoint(env: &[(&str, &str)]) {
     let s2 = out.path().join("S2");
     let j = go(&["checkpoint", "--token-stdin", "--json", "--out", s2.to_str().unwrap()], Some(&tok), &cli_env(&[]));
     assert_eq!(j.code, 0, "live checkpoint --out --json: {}", j.dump());
-    let v: serde_json::Value = serde_json::from_str(j.stdout.trim()).unwrap_or_else(|e| panic!("json {e}: {}", j.dump()));
+    let v: serde_json::Value =
+        serde_json::from_str(j.stdout.trim()).unwrap_or_else(|e| panic!("json {e}: {}", j.dump()));
     assert_eq!(v["mode"], "live", "{v}");
     assert!(v["durationMs"].is_u64(), "{v}");
     assert!(same_dir(Path::new(v["snapshot"].as_str().unwrap()), &s2), "snapshot is the --out path: {v}");
     let copied = tree(&s2, false);
-    assert!(copied.keys().any(|k| k == "store/format.json"), "the copy is a store root: {:?}", copied.keys().collect::<Vec<_>>());
-    assert_eq!(read_json(&s2.join("CHECKPOINT.json"))["reason"], "live", "the --out copy of a live snapshot is stamped live");
+    assert!(
+        copied.keys().any(|k| k == "store/format.json"),
+        "the copy is a store root: {:?}",
+        copied.keys().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        read_json(&s2.join("CHECKPOINT.json"))["reason"],
+        "live",
+        "the --out copy of a live snapshot is stamped live"
+    );
 
     // Refusals. A control (the pass above) ran with the same arguments, so these are the server's answer.
     let anon = go(&["checkpoint"], None, &cli_env(&[]));
@@ -711,7 +716,11 @@ fn case11_restore_refuses_while_a_host_runs() {
         let rs = run(&["restore", "--from", s.to_str().unwrap()], Some(d.path()), &[], None);
         assert_eq!(rs.code, 6, "restore against a running host: {}", rs.dump());
         assert_eq!(rs.stdout, "", "{}", rs.dump());
-        assert!(rs.stderr.contains(&h.pid().to_string()) || rs.stderr.contains("server"), "names the holder: {}", rs.dump());
+        assert!(
+            rs.stderr.contains(&h.pid().to_string()) || rs.stderr.contains("server"),
+            "names the holder: {}",
+            rs.dump()
+        );
         assert_eq!(tree(d.path(), false), before, "every file under D is unchanged, the lock holder text included");
         assert_eq!(h.get("/healthz").0, 200, "the host keeps serving");
     }
@@ -738,7 +747,11 @@ fn corrupt_fixture(f: &Fixtures) -> (tempfile::TempDir, PathBuf, tempfile::TempD
 
 fn blob_of_deployment(s: &Path) -> PathBuf {
     let recs = read_json(&s.join("store/deployments.json"));
-    let sha = recs.as_array().and_then(|a| a.first()).and_then(|r| r["sha256"].as_str()).expect("a deployment record with a sha256");
+    let sha = recs
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(|r| r["sha256"].as_str())
+        .expect("a deployment record with a sha256");
     let p = s.join("store/blobs").join(format!("{sha}.wasm"));
     assert!(p.is_file(), "setup: the deployment's blob {} exists", p.display());
     p
@@ -779,10 +792,16 @@ fn case12_corrupt_snapshots_are_refused_before_anything_is_replaced() {
                 std::fs::write(b, bytes).unwrap();
             }),
         ),
-        ("deployments.json that is not JSON", Box::new(|s| std::fs::write(s.join("store/deployments.json"), "this is not json").unwrap())),
+        (
+            "deployments.json that is not JSON",
+            Box::new(|s| std::fs::write(s.join("store/deployments.json"), "this is not json").unwrap()),
+        ),
         (
             "a foreign format.json",
-            Box::new(|s| std::fs::write(s.join("store/format.json"), r#"{"format":"restact-fsstore/999","createdAt":1}"#).unwrap()),
+            Box::new(|s| {
+                std::fs::write(s.join("store/format.json"), r#"{"format":"restact-fsstore/999","createdAt":1}"#)
+                    .unwrap()
+            }),
         ),
         ("a deployment naming a missing blob", Box::new(|s| std::fs::remove_file(blob_of_deployment(s)).unwrap())),
         ("a $blob reference to a missing blob", Box::new(|s| std::fs::remove_file(blob_ref_of_object(s)).unwrap())),
@@ -791,7 +810,11 @@ fn case12_corrupt_snapshots_are_refused_before_anything_is_replaced() {
             Box::new(|s| {
                 for e in std::fs::read_dir(s).unwrap() {
                     let p = e.unwrap().path();
-                    if p.is_dir() { std::fs::remove_dir_all(p).unwrap() } else { std::fs::remove_file(p).unwrap() }
+                    if p.is_dir() {
+                        std::fs::remove_dir_all(p).unwrap()
+                    } else {
+                        std::fs::remove_file(p).unwrap()
+                    }
                 }
                 std::fs::write(
                     s.join("memstore.json"),
@@ -851,9 +874,21 @@ fn case13_usage_refusals_exit_2() {
     refuse("--out inside state/", &["checkpoint", "--out", inside_state.to_str().unwrap()], Some(d.path()));
     assert!(!inside_blobs.exists() && !inside_state.exists(), "a refused --out is not created");
     refuse("--from equal to D", &["restore", "--from", d.path().to_str().unwrap()], Some(d.path()));
-    refuse("--from inside blobs/", &["restore", "--from", d.path().join("store/blobs").to_str().unwrap()], Some(d.path()));
-    refuse("--from inside state/", &["restore", "--from", d.path().join("store/state").to_str().unwrap()], Some(d.path()));
-    let nodir = refuse("checkpoint with no RESTACT_DATA_DIR", &["checkpoint", "--out", work.path().join("x").to_str().unwrap()], None);
+    refuse(
+        "--from inside blobs/",
+        &["restore", "--from", d.path().join("store/blobs").to_str().unwrap()],
+        Some(d.path()),
+    );
+    refuse(
+        "--from inside state/",
+        &["restore", "--from", d.path().join("store/state").to_str().unwrap()],
+        Some(d.path()),
+    );
+    let nodir = refuse(
+        "checkpoint with no RESTACT_DATA_DIR",
+        &["checkpoint", "--out", work.path().join("x").to_str().unwrap()],
+        None,
+    );
     assert!(nodir.stderr.contains("RESTACT_DATA_DIR") || nodir.stderr.contains("in-memory"), "{}", nodir.dump());
     refuse("restore with no RESTACT_DATA_DIR", &["restore", "--from", ok_s], None);
     assert!(!work.path().join("x").exists());
@@ -881,7 +916,9 @@ fn case14_interrupted_restore_rolls_back_and_finishes() {
     copy_tree(&s, &staging);
     let _ = std::fs::remove_file(staging.join("CHECKPOINT.json"));
     std::fs::create_dir(previous.join("store")).unwrap();
-    for n in ["deployments.json", "objects.json", "registrations.json", "grants.json", "format.json", "page-token.key"].map(|n| format!("store/{n}")) {
+    for n in ["deployments.json", "objects.json", "registrations.json", "grants.json", "format.json", "page-token.key"]
+        .map(|n| format!("store/{n}"))
+    {
         if dp.join(&n).exists() {
             std::fs::rename(dp.join(&n), previous.join(&n)).unwrap();
         }
@@ -914,7 +951,9 @@ fn case14_interrupted_restore_rolls_back_and_finishes() {
     for (k, v) in &a_state {
         let moved = pre.join(k.trim_end_matches('/'));
         match v {
-            Some(bytes) => assert_eq!(&std::fs::read(&moved).unwrap_or_default(), bytes, "{k} is whole in {}", pre.display()),
+            Some(bytes) => {
+                assert_eq!(&std::fs::read(&moved).unwrap_or_default(), bytes, "{k} is whole in {}", pre.display())
+            }
             None => assert!(moved.is_dir(), "{k} is whole in {}", pre.display()),
         }
     }
@@ -951,7 +990,10 @@ fn case15_postgres_build_points_at_pg_dump_and_pg_restore() {
         let (rs, t2) = pg_env_run(&["restore", "--from", snaps.path().to_str().unwrap()], dir);
         assert_eq!(rs.code, 3, "restore: {}", rs.dump());
         assert!(rs.stderr.contains("pg_dump") && rs.stderr.contains("pg_restore"), "{}", rs.dump());
-        assert!(t1 < Duration::from_secs(5) && t2 < Duration::from_secs(5), "at once, not after a connect timeout: {t1:?} {t2:?}");
+        assert!(
+            t1 < Duration::from_secs(5) && t2 < Duration::from_secs(5),
+            "at once, not after a connect timeout: {t1:?} {t2:?}"
+        );
     }
     assert!(!s.exists(), "nothing was written");
 }
@@ -963,7 +1005,10 @@ fn case15_build_without_postgres_refuses_with_the_477_message() {
     let snaps = private_tempdir::private_tempdir();
     let s = snaps.path().join("S");
     for dir in [Some(d.path()), None] {
-        for args in [vec!["checkpoint", "--out", s.to_str().unwrap()], vec!["restore", "--from", snaps.path().to_str().unwrap()]] {
+        for args in [
+            vec!["checkpoint", "--out", s.to_str().unwrap()],
+            vec!["restore", "--from", snaps.path().to_str().unwrap()],
+        ] {
             let (o, t) = pg_env_run(&args, dir);
             assert_eq!(o.code, 2, "{args:?}: {}", o.dump());
             assert!(
@@ -1052,12 +1097,7 @@ fn base_store() -> &'static Path {
 /// A private copy of the base data directory with no `locks/` directory.
 fn fresh_store() -> tempfile::TempDir {
     let d = private_tempdir::private_tempdir();
-    let st = Command::new("cp")
-        .arg("-a")
-        .arg(format!("{}/.", base_store().display()))
-        .arg(d.path())
-        .status()
-        .unwrap();
+    let st = Command::new("cp").arg("-a").arg(format!("{}/.", base_store().display())).arg(d.path()).status().unwrap();
     assert!(st.success());
     d
 }
@@ -1129,7 +1169,8 @@ fn tree_nf(dir: &Path) -> Tree {
 fn mv(from: &Path, to: &Path) {
     if exists(from) {
         std::fs::create_dir_all(to.parent().unwrap()).unwrap();
-        std::fs::rename(from, to).unwrap_or_else(|e| panic!("setup rename {} -> {}: {e}", from.display(), to.display()));
+        std::fs::rename(from, to)
+            .unwrap_or_else(|e| panic!("setup rename {} -> {}: {e}", from.display(), to.display()));
     }
 }
 
@@ -1209,7 +1250,9 @@ impl Listener {
                             }
                         });
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(5)),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5))
+                    }
                     Err(_) => break,
                 }
             }
@@ -1275,13 +1318,23 @@ enum St {
     MarkerNoPre,
     MarkerPre,
     /// Phase A cut off after `k` artifacts moved aside, in A_ORDER or reversed.
-    A { k: usize, rev: bool },
+    A {
+        k: usize,
+        rev: bool,
+    },
     /// Phase A done, phase B cut off after `j` artifacts installed.
-    B { j: usize },
+    B {
+        j: usize,
+    },
     /// A rollback from phase B(`j`) cut off after `m` artifacts went back to staging.
-    Rb { j: usize, m: usize },
+    Rb {
+        j: usize,
+        m: usize,
+    },
     /// The live artifacts are back in staging; `i` originals are back in place.
-    Orig { i: usize },
+    Orig {
+        i: usize,
+    },
     /// Everything undone, marker removed; staging and pre-restore-<ts> left behind.
     RbDone,
     /// Phase B finished and the marker removed (the commit point); an empty staging left behind.
@@ -1452,7 +1505,9 @@ fn c1_a_restore_cut_off_during_phase_b_or_after_the_commit_point_recovers() {
 }
 
 fn c1_a_rollback_cut_off_at_any_step_runs_again_from_the_same_marker() {
-    crash_matrix(all_states().into_iter().filter(|s| matches!(s, St::Rb { .. } | St::Orig { .. } | St::RbDone)).collect());
+    crash_matrix(
+        all_states().into_iter().filter(|s| matches!(s, St::Rb { .. } | St::Orig { .. } | St::RbDone)).collect(),
+    );
 }
 
 /// The review's scenario: a rollback cut off after moving every original back (the marker still
@@ -1505,14 +1560,30 @@ fn i2_paths_in_the_marker_are_ignored() {
     let before = tree(outside.path(), false);
     let o = restore(dp, &s);
     assert_eq!(o.code, 0, "a marker's extra path fields are ignored: {}", o.dump());
-    assert_eq!(tree(outside.path(), false), before, "nothing outside the data directory was read into, moved or removed");
+    assert_eq!(
+        tree(outside.path(), false),
+        before,
+        "nothing outside the data directory was read into, moved or removed"
+    );
     assert!(pre_with_a(dp, &a_before), "the original store is whole: {:?}", names(dp));
 }
 
 fn i2_a_ts_outside_the_commands_own_format_makes_the_marker_unreadable() {
     let work = private_tempdir::private_tempdir();
     let s = make_snapshot(work.path(), "S", None);
-    for bad in ["../victim", "", "abc", "12/34", "1e9", "-1", " 1000000000", "1000000000\n", "0x10", "1000000000-", "1000000000/../.."] {
+    for bad in [
+        "../victim",
+        "",
+        "abc",
+        "12/34",
+        "1e9",
+        "-1",
+        " 1000000000",
+        "1000000000\n",
+        "0x10",
+        "1000000000-",
+        "1000000000/../..",
+    ] {
         let d = dir_a();
         let dp = d.path();
         build_state(dp, &s, &St::A { k: 2, rev: false });
@@ -1560,7 +1631,8 @@ fn i2_a_symlinked_pre_restore_or_staging_directory_is_refused() {
         });
         std::fs::write(dp.join(MARKER), body.to_string()).unwrap();
         // `locks/` is not a store artifact: D3 step 3 takes the lock before step 4 reads the marker.
-        let no_locks = |t: Tree| -> Tree { t.into_iter().filter(|(k, _)| k != "locks/" && !k.starts_with("locks/")).collect() };
+        let no_locks =
+            |t: Tree| -> Tree { t.into_iter().filter(|(k, _)| k != "locks/" && !k.starts_with("locks/")).collect() };
         let (before_d, before_out) = (no_locks(tree_nf(dp)), tree(outside.path(), false));
         let o = restore(dp, &s);
         assert_eq!(o.code, 1, "{which} as a symlink: {}", o.dump());
@@ -1600,16 +1672,22 @@ fn i2_the_marker_the_command_writes_holds_ts_and_from_only() {
     stop.store(true, Ordering::SeqCst);
     poller.join().unwrap();
     let bytes = caught.lock().unwrap().clone().expect("the marker was never observed in 80 restores");
-    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_else(|e| panic!("marker is not JSON ({e}): {bytes:?}"));
+    let v: serde_json::Value =
+        serde_json::from_slice(&bytes).unwrap_or_else(|e| panic!("marker is not JSON ({e}): {bytes:?}"));
     let mut keys: Vec<&str> = v.as_object().expect("a JSON object").keys().map(String::as_str).collect();
     keys.sort();
     assert_eq!(keys, ["from", "ts"], "the marker holds ts and from only: {v}");
     let ts = v["ts"].as_str().expect("ts is a string");
     assert!(
-        !ts.is_empty() && ts.split('-').count() <= 2 && ts.split('-').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())),
+        !ts.is_empty()
+            && ts.split('-').count() <= 2
+            && ts.split('-').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())),
         "ts is digits with an optional -counter: {ts:?}"
     );
-    assert_eq!(v["from"].as_str().map(PathBuf::from).map(|p| std::fs::canonicalize(p).unwrap()), Some(std::fs::canonicalize(&s).unwrap()));
+    assert_eq!(
+        v["from"].as_str().map(PathBuf::from).map(|p| std::fs::canonicalize(p).unwrap()),
+        Some(std::fs::canonicalize(&s).unwrap())
+    );
 }
 
 /// `from` is escaped wherever it is printed, the server's boot refusal included.
@@ -1623,7 +1701,10 @@ fn i2_the_boot_refusal_escapes_from() {
             assert_eq!(code, Some(1), "{stderr}");
             assert!(stderr.contains("restactd restore --from"), "names the command: {stderr}");
             assert!(!stderr.contains('\u{1b}'), "no raw escape byte: {stderr:?}");
-            assert!(!stderr.lines().any(|l| l.starts_with("FORGED-LINE")), "the value cannot start a line of its own: {stderr:?}");
+            assert!(
+                !stderr.lines().any(|l| l.starts_with("FORGED-LINE")),
+                "the value cannot start a line of its own: {stderr:?}"
+            );
         }
     }
 }
@@ -1755,7 +1836,11 @@ fn c2_the_live_path_takes_an_ip_literal_bind_only() {
         let o = live(d.path(), &format!("{name}:{}", l.port), &["checkpoint"]);
         assert_eq!(o.code, 2, "{name}: {}", o.dump());
         assert_eq!(o.stdout, "", "{name}");
-        assert!(o.stderr.contains("127.0.0.1") && o.stderr.contains("[::1]"), "{name}: says to write an IP literal: {}", o.dump());
+        assert!(
+            o.stderr.contains("127.0.0.1") && o.stderr.contains("[::1]"),
+            "{name}: says to write an IP literal: {}",
+            o.dump()
+        );
         assert!(l.heads().is_empty(), "{name}: the 127.0.0.1 listener received a connection");
         if let Some(v6) = v6 {
             assert!(v6.heads().is_empty(), "{name}: the [::1] listener received a connection");
@@ -1899,7 +1984,10 @@ fn m8_the_help_text_names_the_timeout_and_the_conflict_exit_codes() {
     assert_eq!(o.code, 0, "{}", o.dump());
     let h = o.stdout.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(h.matches("timeout").count() >= 2, "the exit codes mention the timeout (exit 5), not only the flag: {h}");
-    assert!(h.contains("409") || h.contains("reset"), "the exit codes mention the 409 from a running reset or checkpoint (exit 6): {h}");
+    assert!(
+        h.contains("409") || h.contains("reset"),
+        "the exit codes mention the 409 from a running reset or checkpoint (exit 6): {h}"
+    );
 }
 
 /// M9: the build-without-postgres refusal is one text, the server's.
@@ -1927,7 +2015,12 @@ fn m10_the_checkpoint_directory_is_checked_before_it_is_created() {
         let o = run(&["checkpoint"], Some(d.path()), &[("RESTACT_CHECKPOINT_DIR", bad.to_str().unwrap())], None);
         assert_eq!(o.code, 2, "{sub}: {}", o.dump());
         assert!(!bad.exists(), "{sub}: the directory was created inside the store artifacts");
-        assert!(!d.path().join("store").join(sub.split('/').next().unwrap()).join(sub.split('/').nth(1).unwrap()).exists());
+        assert!(!d
+            .path()
+            .join("store")
+            .join(sub.split('/').next().unwrap())
+            .join(sub.split('/').nth(1).unwrap())
+            .exists());
     }
 }
 
@@ -1960,7 +2053,12 @@ fn m11_checkpoint_escapes_the_paths_it_prints() {
     let o = run(&["checkpoint", "--out", evil.to_str().unwrap()], Some(d.path()), &[], None);
     assert_eq!(o.code, 2, "{}", o.dump());
     one_clean_line("checkpoint --out existing", &o);
-    let o = run(&["checkpoint"], Some(d.path()), &[("RESTACT_CHECKPOINT_DIR", d.path().join("store/blobs").join("evil\nX\u{1b}[0m").to_str().unwrap())], None);
+    let o = run(
+        &["checkpoint"],
+        Some(d.path()),
+        &[("RESTACT_CHECKPOINT_DIR", d.path().join("store/blobs").join("evil\nX\u{1b}[0m").to_str().unwrap())],
+        None,
+    );
     assert_eq!(o.code, 2, "{}", o.dump());
     one_clean_line("checkpoint dir inside the artifacts", &o);
 }
@@ -2126,7 +2224,8 @@ fn m2_boot_treats_a_fifo_or_symlink_marker_as_unreadable_without_hanging() {
         }
         let mut c = restactd(d.path());
         c.env("RESTACT_BIND", "127.0.0.1:0");
-        let (code, _out, stderr) = bounded(c, 20).unwrap_or_else(|| panic!("{kind}: the host hung (or served) over the marker"));
+        let (code, _out, stderr) =
+            bounded(c, 20).unwrap_or_else(|| panic!("{kind}: the host hung (or served) over the marker"));
         assert_eq!(code, 1, "{kind}: {stderr}");
         assert!(stderr.contains("restactd restore"), "{kind}: names the restore command: {stderr}");
     }
@@ -2138,7 +2237,8 @@ fn m5_checkpoint_out_refuses_an_existing_partial_sibling() {
     let d = fresh_store();
     let work = private_tempdir::private_tempdir();
     let out = work.path().join("S");
-    let script = r#"mkdir "$1/.S.partial-$$" && echo precious > "$1/.S.partial-$$/keep" && exec "$2" checkpoint --out "$1/S""#;
+    let script =
+        r#"mkdir "$1/.S.partial-$$" && echo precious > "$1/.S.partial-$$/keep" && exec "$2" checkpoint --out "$1/S""#;
     let mut c = Command::new("sh");
     // no-first-compile-lock: an offline checkpoint, it boots no runner
     c.args(["-c", script, "sh", work.path().to_str().unwrap(), env!("CARGO_BIN_EXE_restactd")])
@@ -2256,7 +2356,10 @@ fn endpoint_names_a_snapshot_only_when_whole(env: &[(&str, &str)]) {
     assert_eq!(code, 200, "{body}");
     let bad = bad.lock().unwrap();
     assert!(bad.is_empty(), "{:?}", &bad[..bad.len().min(3)]);
-    assert!(seen_partial.load(Ordering::SeqCst), "the copy was never seen under a .partial name (the intercept did not fire)");
+    assert!(
+        seen_partial.load(Ordering::SeqCst),
+        "the copy was never seen under a .partial name (the intercept did not fire)"
+    );
     let whole = std::fs::read_dir(&snaps)
         .unwrap()
         .flatten()
@@ -2386,16 +2489,11 @@ fn checkpoint_restore_522_batch_11() {
 
 #[test]
 fn checkpoint_restore_522_batch_12() {
-    batch!(
-        i2_the_endpoint_names_a_snapshot_only_when_whole_process_isolation,
-    );
+    batch!(i2_the_endpoint_names_a_snapshot_only_when_whole_process_isolation,);
 }
 
 #[cfg(not(feature = "postgres"))]
 #[test]
 fn checkpoint_restore_522_batch_13() {
-    batch!(
-        case15_build_without_postgres_refuses_with_the_477_message,
-        m9_the_commands_use_the_servers_477_message,
-    );
+    batch!(case15_build_without_postgres_refuses_with_the_477_message, m9_the_commands_use_the_servers_477_message,);
 }

@@ -8,7 +8,8 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 
 const DISCOVERY: &str = include_str!("../fixtures/discovery-real.json");
-const PRETTY_IN: &str = "{\n  \"type\": \"object\",\n  \"properties\": {\n    \"n\": { \"type\": \"integer\" }\n  }\n}\n";
+const PRETTY_IN: &str =
+    "{\n  \"type\": \"object\",\n  \"properties\": {\n    \"n\": { \"type\": \"integer\" }\n  }\n}\n";
 const PRETTY_OUT: &str = "{\n  \"type\": \"string\"\n}\n";
 
 struct Work(PathBuf);
@@ -61,10 +62,7 @@ fn run(work: &Work, url: &str, args: &[&str]) -> Output {
 }
 
 fn uploads(h: &MockHost) -> Vec<CapturedRequest> {
-    h.requests()
-        .into_iter()
-        .filter(|r| r.method == "POST" || r.method == "PUT")
-        .collect()
+    h.requests().into_iter().filter(|r| r.method == "POST" || r.method == "PUT").collect()
 }
 
 /// Decoded query pairs of a captured request path.
@@ -110,11 +108,7 @@ async fn output_schema_alone_and_both_together() {
     let h = host(true).await;
     let out = run(&w, &h.url, &["deploy", "--verb", "e2e:v", "--output-schema", &o, &src]);
     assert!(out.status.success(), "{}", exit_and_err(&out).1);
-    let out = run(
-        &w,
-        &h.url,
-        &["deploy", "--verb", "e2e:w", "--input-schema", &i, "--output-schema", &o, &src],
-    );
+    let out = run(&w, &h.url, &["deploy", "--verb", "e2e:w", "--input-schema", &i, "--output-schema", &o, &src]);
     assert!(out.status.success(), "{}", exit_and_err(&out).1);
     let up = uploads(&h);
     assert_eq!(up.len(), 2, "{up:?}");
@@ -172,11 +166,7 @@ async fn a_schema_file_over_max_bytes_is_refused_like_the_source() {
     let s = w.file("big.json", &format!("{{\"description\": \"{}\"}}", "x".repeat(40)));
     let src = w.file("v.js", "function f() {}");
     let h = host(true).await;
-    let out = run(
-        &w,
-        &h.url,
-        &["--max-bytes", "20", "deploy", "--verb", "e2e:v", "--input-schema", &s, &src],
-    );
+    let out = run(&w, &h.url, &["--max-bytes", "20", "deploy", "--verb", "e2e:v", "--input-schema", &s, &src]);
     let (code, err) = exit_and_err(&out);
     assert_eq!(code, Some(2), "{err}");
     assert!(err.contains("--max-bytes"), "{err}");
@@ -209,11 +199,7 @@ async fn description_and_input_schema_travel_together() {
     let s = w.file("in.json", PRETTY_IN);
     let src = w.file("v.js", "function invoke() {}");
     let h = host(true).await;
-    let out = run(
-        &w,
-        &h.url,
-        &["deploy", "--verb", "e2e:v", "--description", "hello", "--input-schema", &s, &src],
-    );
+    let out = run(&w, &h.url, &["deploy", "--verb", "e2e:v", "--description", "hello", "--input-schema", &s, &src]);
     assert!(out.status.success(), "{}", exit_and_err(&out).1);
     let up = uploads(&h);
     assert_eq!(up.len(), 1, "{up:?}");

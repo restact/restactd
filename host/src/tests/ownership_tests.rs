@@ -11,8 +11,8 @@
 
 #![allow(clippy::doc_lazy_continuation)]
 
-use std::path::PathBuf;
 use crate::store::AttrsExt;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -20,8 +20,8 @@ use axum::http::{header, Request, StatusCode};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
-use crate::tests::grants_tests::{backends, send, state_on, token};
 use crate::store::Store;
+use crate::tests::grants_tests::{backends, send, state_on, token};
 use crate::AppState;
 
 // ---- fixtures -------------------------------------------------------------
@@ -78,12 +78,7 @@ async fn deploy_js(st: &Arc<AppState>, query: &str, tok: &str, src: &str) {
     let resp = router(st).oneshot(req).await.expect("response");
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-    assert_eq!(
-        status,
-        StatusCode::CREATED,
-        "deploy {query} failed: {}",
-        String::from_utf8_lossy(&bytes)
-    );
+    assert_eq!(status, StatusCode::CREATED, "deploy {query} failed: {}", String::from_utf8_lossy(&bytes));
 }
 
 /// A request with an exact raw body (for malformed or non-JSON-typed bodies).
@@ -302,14 +297,8 @@ async fn own_verb_policy_owner_differs_is_403_and_nothing_applies() {
         let alice = token("alice");
         deploy_js(&st, "verb=x/1:v&kind=action&exec=owner", &alice, NOOP_JS).await;
         let before = verb_policy(&st, "x/1:v", &alice).await;
-        let r = call(
-            &st,
-            "PUT",
-            "/v1/x/1:v/policy",
-            Some(&alice),
-            Some(json!({"owner": "bob", "execute": "public"})),
-        )
-        .await;
+        let r = call(&st, "PUT", "/v1/x/1:v/policy", Some(&alice), Some(json!({"owner": "bob", "execute": "public"})))
+            .await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "[{}] {}", be.name, r.text);
         assert_eq!(restact_code(&r), "forbidden", "[{}] {}", be.name, r.text);
         let after = verb_policy(&st, "x/1:v", &alice).await;
@@ -329,14 +318,9 @@ async fn own_verb_policy_owner_equal_is_noop() {
         let st = js_state_on(be.store.clone());
         let alice = token("alice");
         deploy_js(&st, "verb=x/10:v&kind=action&exec=owner", &alice, NOOP_JS).await;
-        let r = call(
-            &st,
-            "PUT",
-            "/v1/x/10:v/policy",
-            Some(&alice),
-            Some(json!({"owner": "alice", "execute": "public"})),
-        )
-        .await;
+        let r =
+            call(&st, "PUT", "/v1/x/10:v/policy", Some(&alice), Some(json!({"owner": "alice", "execute": "public"})))
+                .await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{}] {}", be.name, r.text);
         let got = verb_policy(&st, "x/10:v", &alice).await;
         assert_eq!(owner_of(&got), "alice", "[{}]", be.name);
@@ -447,7 +431,11 @@ async fn own_254_variant_a_runs_as_owner_give_away_refused() {
         let (s, body) = raw(&st, "POST", "/v1/bobw:act", &alice, "").await;
         assert_eq!(s, StatusCode::OK, "[{}] {body}", be.name);
         let pw = |o: &str, c: &str| crate::tests::test_support::pw(be.store.as_ref(), o, c);
-        assert!(body.contains(&pw("bob", "bob")) && !body.contains(&pw("bob", "alice")), "[{}] runs as bob (as bob's verb names him), never alice: {body}", be.name);
+        assert!(
+            body.contains(&pw("bob", "bob")) && !body.contains(&pw("bob", "alice")),
+            "[{}] runs as bob (as bob's verb names him), never alice: {body}",
+            be.name
+        );
     }
 }
 
@@ -514,7 +502,11 @@ async fn own_p2_core_owned_runs_as_verb_cannot_change_hands() {
         let (s, b) = raw(&st, "POST", "/v1/aw/1:act", &bob, "").await;
         assert_eq!(s, StatusCode::OK, "[{}] {b}", be.name);
         let pw = |o: &str, c: &str| crate::tests::test_support::pw(be.store.as_ref(), o, c);
-        assert!(b.contains(&pw("alice", "alice")) && !b.contains(&pw("alice", "bob")), "[{}] aw runs as alice: {b}", be.name);
+        assert!(
+            b.contains(&pw("alice", "alice")) && !b.contains(&pw("alice", "bob")),
+            "[{}] aw runs as alice: {b}",
+            be.name
+        );
         let (s, b) = raw(&st, "POST", "/v1/bw/1:act", &alice, "").await;
         assert_eq!(s, StatusCode::OK, "[{}] {b}", be.name);
         assert!(b.contains(&pw("bob", "bob")) && !b.contains(&pw("bob", "alice")), "[{}] bw runs as bob: {b}", be.name);
@@ -538,7 +530,11 @@ async fn own_p2_core_owned_runs_as_verb_cannot_change_hands() {
 fn js_state_atomic(store: Arc<dyn Store>, atomic: bool) -> Arc<AppState> {
     let mut exec = crate::wasm_exec::WasmtimeExecutor::new(store.clone()).expect("executor");
     exec.set_atomic_invocation(atomic);
-    let st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(crate::tests::grants_tests::SECRET.to_vec()), Default::default());
+    let st = crate::tests::http_tests::mk_state(
+        Arc::new(exec),
+        Some(crate::tests::grants_tests::SECRET.to_vec()),
+        Default::default(),
+    );
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.store = store;
     let st = Arc::new(st);
@@ -592,7 +588,11 @@ async fn f1_bound_set_create_records_the_caller_as_owner() {
             assert!(!st.store.get_attrs("nn/1").unwrap().is_empty(), "[{tag}] bound create stored nothing");
             assert!(!st.store.get_attrs("nn/2").unwrap().is_empty(), "[{tag}] set-at create stored nothing");
             assert_eq!(stored_owner(&st, "nn/2").as_deref(), Some("bob"), "[{tag}] set-at parity baseline");
-            assert_eq!(stored_owner(&st, "nn/1").as_deref(), Some("bob"), "[{tag}] bound create must record the caller");
+            assert_eq!(
+                stored_owner(&st, "nn/1").as_deref(),
+                Some("bob"),
+                "[{tag}] bound create must record the caller"
+            );
         }
     }
 }
@@ -622,7 +622,11 @@ async fn f1_bound_set_create_under_runs_as_owner_records_the_deployer() {
             assert_eq!(invoke_as(&st, "sa/1:touch", &bob).await.0, StatusCode::OK, "[{tag}] set-at");
             assert!(!st.store.get_attrs("nn/1").unwrap().is_empty(), "[{tag}] bound create stored nothing");
             assert_eq!(stored_owner(&st, "nn/2").as_deref(), Some("alice"), "[{tag}] set-at parity baseline");
-            assert_eq!(stored_owner(&st, "nn/1").as_deref(), Some("alice"), "[{tag}] bound create must record the deployer");
+            assert_eq!(
+                stored_owner(&st, "nn/1").as_deref(),
+                Some("alice"),
+                "[{tag}] bound create must record the deployer"
+            );
         }
     }
 }
@@ -778,7 +782,8 @@ async fn f1_policy_write_on_ownerless_object_is_refused_for_a_named_caller() {
         assert!(r.status.is_success(), "[{}] data write: {} {}", be.name, r.status, r.text);
         assert_eq!(stored_owner(&st, "nn/6"), None, "[{}]", be.name);
         // Creation with a `$policy` (self-anchoring) is NOT an ownerless-object write.
-        let r = call(&st, "PUT", "/v1/nn/7", Some(&carol), Some(json!({"k": "v", "$policy": {"write": ["owner"]}}))).await;
+        let r =
+            call(&st, "PUT", "/v1/nn/7", Some(&carol), Some(json!({"k": "v", "$policy": {"write": ["owner"]}}))).await;
         assert_eq!(r.status, StatusCode::CREATED, "[{}] creating write with $policy: {}", be.name, r.text);
         assert_eq!(stored_owner(&st, "nn/7").as_deref(), Some("carol"), "[{}]", be.name);
     }
@@ -842,11 +847,19 @@ async fn f1_m6_bearer_with_sub_anonymous_is_refused() {
         let st = state_on(be.store.clone());
         seed_ownerless(&st, "nn/10");
         let before = st.store.get_attrs("nn/10").unwrap();
-        let c = call(&st, "PUT", "/v1/nn/10", Some(&token("mallory")), Some(json!({"$policy": {"write": ["owner"]}}))).await;
+        let c = call(&st, "PUT", "/v1/nn/10", Some(&token("mallory")), Some(json!({"$policy": {"write": ["owner"]}})))
+            .await;
         assert_eq!(c.status, StatusCode::FORBIDDEN, "[{}] control: a non-owner's policy rewrite: {}", be.name, c.text);
-        let r = call(&st, "PUT", "/v1/nn/10", Some(&token("anonymous")), Some(json!({"$policy": {"write": ["owner"]}}))).await;
+        let r =
+            call(&st, "PUT", "/v1/nn/10", Some(&token("anonymous")), Some(json!({"$policy": {"write": ["owner"]}})))
+                .await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED, "[{}] {}", be.name, r.text);
-        assert_eq!(st.store.get_attrs("nn/10").unwrap(), before, "[{}] the refused request changed the object", be.name);
+        assert_eq!(
+            st.store.get_attrs("nn/10").unwrap(),
+            before,
+            "[{}] the refused request changed the object",
+            be.name
+        );
     }
 }
 
@@ -911,7 +924,14 @@ async fn i1_legacy_dollar_name_declarations_never_govern_data_writes() {
         create_obj(&st, "/v1/lp/1", &alice, json!({"$policy": {"read": ["public"], "write": ["owner"]}})).await;
         deploy_js(&st, "verb=lp/{id}:v&kind=action&exec=public", &mallory, NOOP_JS).await;
         // Control: the F5 API path stays closed, and mallory cannot rewrite alice's policy.
-        let r = call(&st, "PUT", "/v1/lp/{id}:v/props", Some(&mallory), Some(json!({"dataProperties": [{"name": "$policy"}]}))).await;
+        let r = call(
+            &st,
+            "PUT",
+            "/v1/lp/{id}:v/props",
+            Some(&mallory),
+            Some(json!({"dataProperties": [{"name": "$policy"}]})),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{}] F5 control: {}", be.name, r.text);
         let r = call(&st, "PUT", "/v1/lp/1", Some(&mallory), Some(json!({"$policy": {"write": ["public"]}}))).await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "[{}] control: {}", be.name, r.text);
@@ -929,12 +949,24 @@ async fn i1_legacy_dollar_name_declarations_never_govern_data_writes() {
         // Source path: mallory redeploys `lp/{id}:v`. Code path: a wasm verb `lp/{id}:w`
         // carrying the same legacy declarations is redeployed with different bytes.
         create_obj(&st, "/v1/lp/2", &alice, json!({})).await;
-        deploy_wasm(&st, "verb=lp/{id}:w&kind=action&exec=public", &mallory, &crate::tests::link_at_deploy_tests::verb_component("")).await;
+        deploy_wasm(
+            &st,
+            "verb=lp/{id}:w&kind=action&exec=public",
+            &mallory,
+            &crate::tests::link_at_deploy_tests::verb_component(""),
+        )
+        .await;
         seed_dollar_declarations(&st, "lp/{id}:w");
         st.exec.reload_route("lp/{id}:w");
         deploy_js(&st, "verb=lp/{id}:v&kind=action&exec=public", &mallory, NOOP_JS).await;
         assert_redeploy_inert(&st, &format!("{} source redeploy", be.name), "lp/{id}:v").await;
-        deploy_wasm(&st, "verb=lp/{id}:w&kind=action&exec=public", &mallory, &crate::tests::link_at_deploy_tests::verb_component("(core module)")).await;
+        deploy_wasm(
+            &st,
+            "verb=lp/{id}:w&kind=action&exec=public",
+            &mallory,
+            &crate::tests::link_at_deploy_tests::verb_component("(core module)"),
+        )
+        .await;
         assert_redeploy_inert(&st, &format!("{} code redeploy", be.name), "lp/{id}:w").await;
     }
 }
@@ -1002,7 +1034,11 @@ async fn assert_redeploy_inert(st: &Arc<AppState>, tag: &str, verb_route: &str) 
 fn governed_state_on(store: Arc<dyn Store>) -> Arc<AppState> {
     let mut exec = crate::wasm_exec::WasmtimeExecutor::new(store.clone()).expect("executor");
     exec.set_policy_inheritance(true);
-    let st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(crate::tests::grants_tests::SECRET.to_vec()), Default::default());
+    let st = crate::tests::http_tests::mk_state(
+        Arc::new(exec),
+        Some(crate::tests::grants_tests::SECRET.to_vec()),
+        Default::default(),
+    );
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.store = store;
     st.policy_inheritance = true;
@@ -1020,7 +1056,10 @@ fn seed_governed_ownerless(st: &Arc<AppState>) {
     a.insert("$owner".to_string(), serde_json::Value::from("alice".to_string()));
     a.insert(
         "$policy".to_string(),
-        serde_json::Value::from(r#"{"read":["public"],"write":["sub:alice"],"delete":["owner"],"inherit":true}"#.to_string()),);
+        serde_json::Value::from(
+            r#"{"read":["public"],"write":["sub:alice"],"delete":["owner"],"inherit":true}"#.to_string(),
+        ),
+    );
     st.store.put_attrs("ws", &a).expect("seed anchor");
     seed_ownerless(st, "ws/x");
 }
@@ -1070,7 +1109,11 @@ async fn s375_verb_write_to_ownerless_object_honours_the_anchors_write_policy() 
             let mut exec = crate::wasm_exec::WasmtimeExecutor::new(be.store.clone()).expect("executor");
             exec.set_atomic_invocation(atomic);
             exec.set_policy_inheritance(true);
-            let st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(crate::tests::grants_tests::SECRET.to_vec()), Default::default());
+            let st = crate::tests::http_tests::mk_state(
+                Arc::new(exec),
+                Some(crate::tests::grants_tests::SECRET.to_vec()),
+                Default::default(),
+            );
             let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
             st.store = be.store.clone();
             st.policy_inheritance = true;
@@ -1086,8 +1129,13 @@ async fn s375_verb_write_to_ownerless_object_honours_the_anchors_write_policy() 
                 r#"function invoke(i){ obj.setAt("ws/x", "k", "bob"); return "ok"; }"#,
             )
             .await;
-            deploy_js(&st, "verb=ws/x:touch&kind=action&exec=public", &bob, r#"function invoke(i){ obj.set("k", "bob"); return "ok"; }"#)
-                .await;
+            deploy_js(
+                &st,
+                "verb=ws/x:touch&kind=action&exec=public",
+                &bob,
+                r#"function invoke(i){ obj.set("k", "bob"); return "ok"; }"#,
+            )
+            .await;
             deploy_js(
                 &st,
                 "verb=ax/1:setat&kind=action&exec=public",
@@ -1120,7 +1168,11 @@ fn gov_verb_state(store: Arc<dyn Store>, atomic: bool, governed_creation: bool) 
     exec.set_atomic_invocation(atomic);
     exec.set_policy_inheritance(true);
     exec.set_governed_creation(governed_creation);
-    let st = crate::tests::http_tests::mk_state(Arc::new(exec), Some(crate::tests::grants_tests::SECRET.to_vec()), Default::default());
+    let st = crate::tests::http_tests::mk_state(
+        Arc::new(exec),
+        Some(crate::tests::grants_tests::SECRET.to_vec()),
+        Default::default(),
+    );
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
     st.store = store;
     st.policy_inheritance = true;
@@ -1238,7 +1290,10 @@ async fn s375_unreadable_anchor_refuses_the_bound_set_and_leaves_the_object_alon
             let r = call(&st, "PUT", "/v1/ws/x", Some(&bob), Some(json!({"k": "bob"}))).await;
             assert_eq!(r.status, StatusCode::NOT_FOUND, "[{tag}] data plane: {}", r.text);
             let (s, b) = invoke_as(&st, "ws/x:touch", &bob).await;
-            assert!(s == StatusCode::NOT_FOUND && b.contains("\"restact_code\":\"not-found\""), "[{tag}] verb plane: {s} {b}");
+            assert!(
+                s == StatusCode::NOT_FOUND && b.contains("\"restact_code\":\"not-found\""),
+                "[{tag}] verb plane: {s} {b}"
+            );
             assert_eq!(st.store.get_attrs("ws/x").unwrap(), before, "[{tag}] changed ws/x");
         }
     }

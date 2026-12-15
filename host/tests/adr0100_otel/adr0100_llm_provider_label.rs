@@ -112,23 +112,38 @@ fn llm_metrics_carry_the_registered_provider_and_never_the_model() {
     let tok = bearer();
     let base = host.base.clone();
 
-    put_json(&base, &tok, "ws/1/budget/state", &serde_json::json!({
-        "$policy": owner_only(),
-        "totals": r#"{"periodStart":"0","nextLedgerSeq":"1"}"#,
-    }));
-    put_json(&base, &tok, "ws/1/connectors/llm", &serde_json::json!({
-        "$policy": owner_only(),
-        "kind": "llm",
-        "provider": PROVIDER,
-        "destination": serde_json::json!({"host": "localhost", "port": port.to_string(), "tls": "required"}).to_string(),
-        "secretRefs": serde_json::json!(["ws/1/secrets/llmkey"]).to_string(),
-        "models": format!(r#"{{"default":"{MODEL}","allowed":["{MODEL}"]}}"#),
-        "budget": "ws/1/budget",
-    }));
-    put_json(&base, &tok, "ws/1/secrets/llmkey", &serde_json::json!({
-        "$policy": owner_only(),
-        "connectors": serde_json::json!(["ws/1/connectors/llm"]).to_string(),
-    }));
+    put_json(
+        &base,
+        &tok,
+        "ws/1/budget/state",
+        &serde_json::json!({
+            "$policy": owner_only(),
+            "totals": r#"{"periodStart":"0","nextLedgerSeq":"1"}"#,
+        }),
+    );
+    put_json(
+        &base,
+        &tok,
+        "ws/1/connectors/llm",
+        &serde_json::json!({
+            "$policy": owner_only(),
+            "kind": "llm",
+            "provider": PROVIDER,
+            "destination": serde_json::json!({"host": "localhost", "port": port.to_string(), "tls": "required"}).to_string(),
+            "secretRefs": serde_json::json!(["ws/1/secrets/llmkey"]).to_string(),
+            "models": format!(r#"{{"default":"{MODEL}","allowed":["{MODEL}"]}}"#),
+            "budget": "ws/1/budget",
+        }),
+    );
+    put_json(
+        &base,
+        &tok,
+        "ws/1/secrets/llmkey",
+        &serde_json::json!({
+            "$policy": owner_only(),
+            "connectors": serde_json::json!(["ws/1/connectors/llm"]).to_string(),
+        }),
+    );
     put_json(&base, &tok, "ws/1/secrets/llmkey", &serde_json::json!({"value": "sk-ant-llm222-credential-0123456789"}));
     assert_eq!(
         deploy_js(
@@ -166,17 +181,25 @@ fn llm_metrics_carry_the_registered_provider_and_never_the_model() {
     // Presence: the successful call is metered on both instruments with the provider.
     let calls = named(&points, "restact.llm.calls");
     let tokens = named(&points, "restact.llm.tokens");
-    let ok_calls: Vec<_> = calls.iter().filter(|p| p.attrs.get("restact.llm.outcome").map(String::as_str) == Some("ok")).collect();
+    let ok_calls: Vec<_> =
+        calls.iter().filter(|p| p.attrs.get("restact.llm.outcome").map(String::as_str) == Some("ok")).collect();
     if ok_calls.is_empty() {
-        failures.push("harness: no `restact.llm.calls` point with outcome ok; the successful call was not metered".to_string());
+        failures.push(
+            "harness: no `restact.llm.calls` point with outcome ok; the successful call was not metered".to_string(),
+        );
     }
     for p in &ok_calls {
         if p.attrs.get(PROVIDER_KEY).map(String::as_str) != Some(PROVIDER) {
-            failures.push(format!("`restact.llm.calls` outcome=ok must carry {PROVIDER_KEY}={PROVIDER:?}; attrs: {:?}", p.attrs));
+            failures.push(format!(
+                "`restact.llm.calls` outcome=ok must carry {PROVIDER_KEY}={PROVIDER:?}; attrs: {:?}",
+                p.attrs
+            ));
         }
     }
     if tokens.is_empty() {
-        failures.push("harness: no `restact.llm.tokens` point; the usage of the successful call was not metered".to_string());
+        failures.push(
+            "harness: no `restact.llm.tokens` point; the usage of the successful call was not metered".to_string(),
+        );
     }
     for p in &tokens {
         if p.attrs.get(PROVIDER_KEY).map(String::as_str) != Some(PROVIDER) {
@@ -185,13 +208,19 @@ fn llm_metrics_carry_the_registered_provider_and_never_the_model() {
     }
 
     // Negative: a call refused before any provider was resolved has no provider to report.
-    let refused_calls: Vec<_> = calls.iter().filter(|p| p.attrs.get("restact.llm.outcome").map(String::as_str) != Some("ok")).collect();
+    let refused_calls: Vec<_> =
+        calls.iter().filter(|p| p.attrs.get("restact.llm.outcome").map(String::as_str) != Some("ok")).collect();
     if refused_calls.is_empty() {
-        failures.push("harness: no refused `restact.llm.calls` point; the absent-connector call was not metered".to_string());
+        failures.push(
+            "harness: no refused `restact.llm.calls` point; the absent-connector call was not metered".to_string(),
+        );
     }
     for p in &refused_calls {
         if p.attrs.contains_key(PROVIDER_KEY) {
-            failures.push(format!("a call refused before any provider was resolved must not carry {PROVIDER_KEY}; attrs: {:?}", p.attrs));
+            failures.push(format!(
+                "a call refused before any provider was resolved must not carry {PROVIDER_KEY}; attrs: {:?}",
+                p.attrs
+            ));
         }
     }
     // Any provider value on either instrument is a registered one, whatever else happens.
@@ -213,5 +242,10 @@ fn llm_metrics_carry_the_registered_provider_and_never_the_model() {
         }
     }
 
-    assert!(failures.is_empty(), "restact#222 failures:\n{}\n\nexported points:\n{}", failures.join("\n"), describe_points(&points));
+    assert!(
+        failures.is_empty(),
+        "restact#222 failures:\n{}\n\nexported points:\n{}",
+        failures.join("\n"),
+        describe_points(&points)
+    );
 }

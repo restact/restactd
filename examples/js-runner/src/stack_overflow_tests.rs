@@ -3,9 +3,9 @@
 //! brings back an engine-dependent trap. The detail is a fixed runner string, never guest text.
 
 use super::{
-    heap_refused, host_error_from, install_globals, new_runtime, run, run_mode, run_with_heap, run_with_tick_cap, validate,
-    EngineGuard, InvocationError, MAX_INTERRUPT_TICKS, SCRIPT_HEAP_BYTES, STACK_LIMIT_DETAIL,
-    stack_overflowed,
+    heap_refused, host_error_from, install_globals, new_runtime, run, run_mode, run_with_heap, run_with_tick_cap,
+    stack_overflowed, validate, EngineGuard, InvocationError, MAX_INTERRUPT_TICKS, SCRIPT_HEAP_BYTES,
+    STACK_LIMIT_DETAIL,
 };
 use rquickjs::{CatchResultExt, Context, Function, Value};
 
@@ -23,7 +23,8 @@ fn assert_memory_limit(script: &str, what: &str) -> InvocationError {
 }
 
 const PLAIN: &str = "function invoke(i){ function r(n){ return r(n+1) + 1; } return r(0); }";
-const CAUGHT: &str = "function invoke(i){ function r(n){ return r(n+1) + 1; } try { return r(0); } catch (e) { return 'caught'; } }";
+const CAUGHT: &str =
+    "function invoke(i){ function r(n){ return r(n+1) + 1; } try { return r(0); } catch (e) { return 'caught'; } }";
 const FINALLY: &str = "function invoke(i){ function r(n){ return r(n+1) + 1; } try { return r(0); } catch (e) { return 'caught'; } finally { globalThis.fin = 1; } }";
 const RETHROW: &str = "function invoke(i){ function r(n){ return r(n+1) + 1; } try { return r(0); } catch (e) { throw 'something else'; } }";
 const THEN_DEEP: &str = "function invoke(i){ function r(n){ return r(n+1) + 1; } try { r(0) } catch (e) {} \
@@ -62,12 +63,18 @@ fn direct_caught_builtin_overflows_fixed_detail_and_controls() {
     assert!(!a.message.is_empty());
     assert_eq!(a.message, b.message);
     for guest_text in ["SECRET_NAME_ALPHA", "other_beta", "RangeError", "Maximum call stack"] {
-        assert!(!a.message.contains(guest_text) && !b.message.contains(guest_text), "guest or engine text in {:?}", a.message);
+        assert!(
+            !a.message.contains(guest_text) && !b.message.contains(guest_text),
+            "guest or engine text in {:?}",
+            a.message
+        );
     }
 
     // Controls: ordinary recursion depth 100 succeeds; guest-thrown RangeError stays ordinary.
     // Controls: ordinary depth is unaffected, and a guest cannot forge the outcome by throwing the engine's words.
-    let out = run(b"function invoke(i){ function r(n){ return n == 0 ? 0 : 1 + r(n-1); } return String(r(100)); }", b"").expect("depth 100 is fine");
+    let out =
+        run(b"function invoke(i){ function r(n){ return n == 0 ? 0 : 1 + r(n-1); } return String(r(100)); }", b"")
+            .expect("depth 100 is fine");
     assert_eq!(out, b"100");
     let out = run(
         b"function invoke(i){ try { throw new RangeError('Maximum call stack size exceeded'); } catch (e) { return 'caught ' + e.message; } }",
@@ -75,14 +82,18 @@ fn direct_caught_builtin_overflows_fixed_detail_and_controls() {
     )
     .expect("a thrown RangeError is catchable");
     assert_eq!(out, b"caught Maximum call stack size exceeded");
-    let e = fail(run(b"function invoke(i){ throw new RangeError('Maximum call stack size exceeded'); }", b""), "uncaught forged error");
+    let e = fail(
+        run(b"function invoke(i){ throw new RangeError('Maximum call stack size exceeded'); }", b""),
+        "uncaught forged error",
+    );
     assert_eq!(e.code, "script-error", "{}", e.message);
 }
 
 mod unwind {
     use super::*;
 
-    const PREPARE: &str = "Error.prepareStackTrace = function(){ globalThis.cb = (globalThis.cb | 0) + 1; return ''; };";
+    const PREPARE: &str =
+        "Error.prepareStackTrace = function(){ globalThis.cb = (globalThis.cb | 0) + 1; return ''; };";
     const LIMIT: &str = "Error.stackTraceLimit = { valueOf(){ globalThis.cb = (globalThis.cb | 0) + 1; return 5; } };";
 
     /// Run `invoke`, which must not return (the overflow is uncatchable), and count the hook calls it
@@ -106,7 +117,8 @@ mod unwind {
     }
 
     const BARE: &str = "function invoke(i){ function r(n){ return r(n+1) + 1; } return r(0); }";
-    const CAUGHT: &str = "function invoke(i){ function r(n){ return r(n+1) + 1; } try { return r(0); } catch (e) { return 'caught'; } }";
+    const CAUGHT: &str =
+        "function invoke(i){ function r(n){ return r(n+1) + 1; } try { return r(0); } catch (e) { return 'caught'; } }";
 
     #[test]
     fn stack_trace_hooks_never_run_for_the_overflow() {
@@ -308,7 +320,8 @@ mod no_guest_code {
         let mut both = Vec::new();
         for kib in (1024..=3072).step_by(8) {
             let heap = kib * 1024;
-            let e = fail(run_with_limits(script.as_bytes(), MAX_INTERRUPT_TICKS, heap), "frames that each hold an array");
+            let e =
+                fail(run_with_limits(script.as_bytes(), MAX_INTERRUPT_TICKS, heap), "frames that each hold an array");
             assert_eq!(e.code, "memory-limit", "heap {kib}K: {}", e.message);
             let (marked, overflowed, refused) = flags_after(&script, MAX_INTERRUPT_TICKS, heap);
             assert!(!marked, "heap {kib}K: the guest ran after the stop");
@@ -318,7 +331,8 @@ mod no_guest_code {
             details.insert(e.message);
         }
         assert!(!both.is_empty(), "no cap of the sweep refused the overflow's own error object");
-        let want: std::collections::BTreeSet<String> = [STACK_LIMIT_DETAIL, "script heap limit exceeded"].map(String::from).into();
+        let want: std::collections::BTreeSet<String> =
+            [STACK_LIMIT_DETAIL, "script heap limit exceeded"].map(String::from).into();
         assert_eq!(details, want, "the sweep did not cross from one stop to the other");
     }
 
@@ -327,17 +341,25 @@ mod no_guest_code {
         // The answer rests on one check after the closure, so every path the runner takes after the script returned
         // (the return's own conversion, the `handle` members, the lookup of the entry point) answers the same.
         let to_json = format!("{PRE}function invoke(i){{ return {{ toJSON(){{ return r(0); }} }}; }}");
-        let deep = format!("{PRE}function invoke(i){{ var a = []; for (var k = 0; k < 100000; k++) a = [a]; return a; }}");
+        let deep =
+            format!("{PRE}function invoke(i){{ var a = []; for (var k = 0; k < 100000; k++) a = [a]; return a; }}");
         let invoke_getter = format!("{PRE}Object.defineProperty(globalThis, 'invoke', {{ get(){{ return r(0); }} }});");
         let top_level = format!("{PRE}r(0);");
-        for (what, script) in [("toJSON", to_json), ("deep return", deep), ("invoke getter", invoke_getter), ("top level", top_level)] {
+        for (what, script) in
+            [("toJSON", to_json), ("deep return", deep), ("invoke getter", invoke_getter), ("top level", top_level)]
+        {
             let e = fail(run(script.as_bytes(), b""), what);
             assert_eq!((e.code.as_str(), e.message.as_str()), ("memory-limit", STACK_LIMIT_DETAIL), "{what}");
         }
         let handle_member = format!("{PRE}function handle(i){{ return {{ get status(){{ return r(0); }} }}; }}");
         let handle_getter = format!("{PRE}Object.defineProperty(globalThis, 'handle', {{ get(){{ return r(0); }} }});");
-        let header_getter = format!("{PRE}function handle(i){{ return {{ headers: {{ get 'x-a'(){{ return r(0); }} }} }}; }}");
-        for (what, script) in [("handle member getter", handle_member), ("handle global getter", handle_getter), ("handle header getter", header_getter)] {
+        let header_getter =
+            format!("{PRE}function handle(i){{ return {{ headers: {{ get 'x-a'(){{ return r(0); }} }} }}; }}");
+        for (what, script) in [
+            ("handle member getter", handle_member),
+            ("handle global getter", handle_getter),
+            ("handle header getter", header_getter),
+        ] {
             let e = fail(run_mode(script.as_bytes(), b"", MAX_INTERRUPT_TICKS, SCRIPT_HEAP_BYTES, true), what);
             assert_eq!((e.code.as_str(), e.message.as_str()), ("memory-limit", STACK_LIMIT_DETAIL), "{what}");
         }

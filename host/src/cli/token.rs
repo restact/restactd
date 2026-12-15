@@ -41,9 +41,7 @@ fn check_subject(sub: &str) -> Result<(), String> {
 }
 
 fn parse_claim(raw: &str) -> Result<(String, String), String> {
-    let (k, v) = raw
-        .split_once('=')
-        .ok_or_else(|| format!("--claim {raw:?} must be K=V"))?;
+    let (k, v) = raw.split_once('=').ok_or_else(|| format!("--claim {raw:?} must be K=V"))?;
     if k.is_empty() {
         return Err(format!("--claim {raw:?} has an empty name"));
     }
@@ -76,17 +74,14 @@ pub(super) fn mint(args: MintArgs) -> Result<Minted, String> {
         _ if ttl > MAX_TTL => return Err("--ttl must not exceed 30d".into()),
         _ => {}
     }
-    let claims = args
-        .claims
-        .iter()
-        .map(|c| parse_claim(c))
-        .collect::<Result<Vec<_>, _>>()?;
+    let claims = args.claims.iter().map(|c| parse_claim(c)).collect::<Result<Vec<_>, _>>()?;
     // The same check the server runs at boot, so a blank, short or non-Unicode secret refuses the
     // same way, and a token minted here verifies on a server with this environment.
     let secret = crate::check_auth_env()?
         .ok_or_else(|| "RESTACT_JWT_SECRET is not set; the token is signed with it".to_string())?;
     let now = crate::store::now_unix();
-    let payload = crate::auth::mint_cli_claims(&sub, &args.roles, &args.groups, &args.scopes, &claims, now, ttl.as_secs());
+    let payload =
+        crate::auth::mint_cli_claims(&sub, &args.roles, &args.groups, &args.scopes, &claims, now, ttl.as_secs());
     let expires_at = now.saturating_add(ttl.as_secs());
     Ok(Minted { token: crate::auth::mint_hs256(&payload, &secret), expires_at })
 }

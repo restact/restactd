@@ -14,17 +14,25 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 use crate::auth::{self, SubjectRefusal, SubjectRules};
+use crate::telemetry::test_capture::CaptureLayer;
 use crate::tests::grants_exchange_tests::{xchg, ACCESS_TYPE};
 use crate::tests::grants_tests::{backends, call, token, uniq};
-use crate::tests::sec_principal_tests::{assert_probe_refused, assert_probe_served, build, stock, trusted_x_user, Cfg, OidcKey};
-use crate::telemetry::test_capture::CaptureLayer;
+use crate::tests::sec_principal_tests::{
+    assert_probe_refused, assert_probe_served, build, stock, trusted_x_user, Cfg, OidcKey,
+};
 use tracing_subscriber::layer::SubscriberExt;
 
 const HDR: &str = "X-Forwarded-User";
 const OIDC_BODY: &str = "OIDC token verification failed";
 
 fn cfg(oidc: Option<&OidcKey>, prefixes: &'static str, allow: &'static str) -> Cfg {
-    Cfg { oidc: oidc.map(|k| k.jwks.clone()), trusted: trusted_x_user(), reserved_prefixes: prefixes, external_allow: allow, ..Cfg::default() }
+    Cfg {
+        oidc: oidc.map(|k| k.jwks.clone()),
+        trusted: trusted_x_user(),
+        reserved_prefixes: prefixes,
+        external_allow: allow,
+        ..Cfg::default()
+    }
 }
 
 async fn oidc_refused(st: &std::sync::Arc<crate::app_state::AppState>, key: &OidcKey, sub: &str, what: &str) {
@@ -38,7 +46,10 @@ async fn oidc_served(st: &std::sync::Arc<crate::app_state::AppState>, key: &Oidc
 // ---- classifier ---------------------------------------------------------------------
 
 fn rules(prefixes: &str, allow: &str) -> SubjectRules {
-    SubjectRules { prefixes: auth::parse_reserved_prefixes(Some(prefixes)).unwrap(), allow: auth::parse_external_allow(Some(allow)).unwrap() }
+    SubjectRules {
+        prefixes: auth::parse_reserved_prefixes(Some(prefixes)).unwrap(),
+        allow: auth::parse_external_allow(Some(allow)).unwrap(),
+    }
 }
 
 fn rxs_classifier_orders_and_scopes_the_rules() {
@@ -91,7 +102,13 @@ fn rxs_parse_prefixes() {
 }
 
 fn rxs_parse_allow() {
-    for (raw, colon, ws) in [("colon", true, false), ("whitespace", false, true), ("colon,whitespace", true, true), (" colon , whitespace ", true, true), ("", false, false)] {
+    for (raw, colon, ws) in [
+        ("colon", true, false),
+        ("whitespace", false, true),
+        ("colon,whitespace", true, true),
+        (" colon , whitespace ", true, true),
+        ("", false, false),
+    ] {
         let a = auth::parse_external_allow(Some(raw)).unwrap();
         assert_eq!((a.colon, a.whitespace), (colon, ws), "{raw:?}");
     }
@@ -125,7 +142,10 @@ fn rxs_boot_line_states_the_rules() {
 
 fn rxs_log_text_names_mechanism_and_class_only() {
     let l = SubjectRules::refusal_log("oidc", SubjectRefusal::ReservedPrefix);
-    assert!(l.contains("oidc") && l.contains("reserved-prefix") && !l.contains("RESTACT_EXTERNAL_SUBJECT_ALLOW"), "{l}");
+    assert!(
+        l.contains("oidc") && l.contains("reserved-prefix") && !l.contains("RESTACT_EXTERNAL_SUBJECT_ALLOW"),
+        "{l}"
+    );
     let l = SubjectRules::refusal_log("trusted-header", SubjectRefusal::Colon);
     assert!(l.contains("colon") && l.contains("RESTACT_EXTERNAL_SUBJECT_ALLOW"), "{l}");
     let l = SubjectRules::refusal_log("oidc", SubjectRefusal::FormatCharacter);
@@ -182,7 +202,8 @@ async fn rxs_hs256_served_beside_oidc_and_as_sub_token() {
     for b in backends() {
         let n = b.name;
         let st = build(b.store.clone(), cfg(Some(&key), "agent:", ""));
-        assert_probe_served(&st, Some(&token("agent:ws:slug")), &[], "agent:ws:slug", &format!("[{n}] beside oidc")).await;
+        assert_probe_served(&st, Some(&token("agent:ws:slug")), &[], "agent:ws:slug", &format!("[{n}] beside oidc"))
+            .await;
         let now = crate::store::now_unix();
         let sub = crate::auth::mint_hs256(
             &json!({"sub": "agent:ws:slug", "aud": crate::auth::SUBTOKEN_AUD, "prefix": "rxs/", "exp": now + 600}),
@@ -209,10 +230,23 @@ async fn rxs_character_rules_and_their_opt_outs() {
         oidc_refused(&strict, &key, "alice smith", n).await;
         oidc_served(&wl, &key, "alice smith", n).await;
         assert_probe_refused(&strict, None, &[(HDR, "alice smith")], &format!("[{n}] header ws")).await;
-        assert_probe_served(&wl, None, &[(HDR, "alice smith")], "alice smith", &format!("[{n}] header ws allowed")).await;
+        assert_probe_served(&wl, None, &[(HDR, "alice smith")], "alice smith", &format!("[{n}] header ws allowed"))
+            .await;
         // Never relaxed.
         let all = build(b.store.clone(), cfg(Some(&key), "", "colon,whitespace"));
-        for s in ["al\u{0}ice", "al\nice", "al\tice", "al\u{7F}ice", "al\u{85}ice", "al\u{200B}ice", "al\u{200D}ice", "al\u{202E}ice", "\u{FEFF}alice", "al\u{AD}ice", "al\u{E0041}ice"] {
+        for s in [
+            "al\u{0}ice",
+            "al\nice",
+            "al\tice",
+            "al\u{7F}ice",
+            "al\u{85}ice",
+            "al\u{200B}ice",
+            "al\u{200D}ice",
+            "al\u{202E}ice",
+            "\u{FEFF}alice",
+            "al\u{AD}ice",
+            "al\u{E0041}ice",
+        ] {
             oidc_refused(&all, &key, s, n).await;
         }
         // Prefix matching is exact and case-sensitive.
@@ -255,7 +289,9 @@ async fn rxs_refused_write_creates_nothing() {
         let n = b.name;
         let st = build(b.store.clone(), cfg(Some(&key), "agent:", "colon"));
         let obj = uniq("rxs");
-        let put = stock(&st, "PUT", &format!("/v1/{obj}"), Some(&key.token("agent:ws:slug")), &[], Some(json!({"k": "v"}))).await;
+        let put =
+            stock(&st, "PUT", &format!("/v1/{obj}"), Some(&key.token("agent:ws:slug")), &[], Some(json!({"k": "v"})))
+                .await;
         assert_eq!(put.status, StatusCode::UNAUTHORIZED, "[{n}] {}", put.text);
         let get = stock(&st, "GET", &format!("/v1/{obj}"), Some(&token("alice")), &[], None).await;
         assert_eq!(get.status, StatusCode::NOT_FOUND, "[{n}] {}", get.text);
@@ -270,7 +306,10 @@ async fn rxs_external_rules_hold_outside_the_router_task_local() {
         let st = build(b.store.clone(), cfg(Some(&key), "agent:", "colon"));
         let mut h = HeaderMap::new();
         h.insert(header::AUTHORIZATION, format!("Bearer {}", key.token("agent:ws:slug")).parse().unwrap());
-        assert!(crate::authenticate_request_inner(&st, &h).await.is_err(), "[{n}] authenticated outside the task-local");
+        assert!(
+            crate::authenticate_request_inner(&st, &h).await.is_err(),
+            "[{n}] authenticated outside the task-local"
+        );
     }
 }
 
@@ -353,7 +392,8 @@ async fn rxs_exchange_actor_token_reserved_prefix() {
         }
         let alice = token(&uniq("alice"));
         let actor = "agent:ws:slug";
-        let g = call(&st, "POST", "/v1/tokens/grants", Some(&alice), Some(json!({"actor": actor, "read_only": true}))).await;
+        let g = call(&st, "POST", "/v1/tokens/grants", Some(&alice), Some(json!({"actor": actor, "read_only": true})))
+            .await;
         assert_eq!(g.status, StatusCode::CREATED, "[{n}] {}", g.text);
         let gid = g.json["id"].as_str().expect("id").to_string();
         let bad = xchg(&st, &gid, &key.token(actor), ACCESS_TYPE).await;
@@ -398,7 +438,10 @@ async fn rxs_refusal_log_names_class_not_subject() {
     let _ = stock(&st, "GET", "/v1/tokens/grants", Some(&key.token("repo:o/r:x")), &[], None).await;
     let w = auth_warns(&layer);
     let last = w.last().unwrap();
-    assert!(last.contains("colon") && last.contains("RESTACT_EXTERNAL_SUBJECT_ALLOW") && !last.contains("repo:"), "{w:?}");
+    assert!(
+        last.contains("colon") && last.contains("RESTACT_EXTERNAL_SUBJECT_ALLOW") && !last.contains("repo:"),
+        "{w:?}"
+    );
 
     let _ = stock(&st, "GET", "/v1/tokens/grants", Some(&key.token("al\u{200B}ice")), &[], None).await;
     let w = auth_warns(&layer);
@@ -411,9 +454,18 @@ async fn rxs_refusal_log_names_class_not_subject() {
 fn rxs_format_character_table_is_pinned() {
     let n = (0..=0x10FFFFu32).filter_map(char::from_u32).filter(|c| auth::is_format_char(*c)).count();
     assert_eq!(n, 170);
-    for (lo, hi) in [(0x200B, 0x200F), (0x202A, 0x202E), (0x2060, 0x2064), (0x2066, 0x206F), (0xE0020, 0xE007F), (0x13430, 0x1343F)] {
-        assert!(auth::is_format_char(char::from_u32(lo).unwrap()) && auth::is_format_char(char::from_u32(hi).unwrap()), "{lo:#x}..{hi:#x}");
-        assert!(!auth::is_format_char(char::from_u32(lo - 1).unwrap()) && !auth::is_format_char(char::from_u32(hi + 1).unwrap()), "{lo:#x}..{hi:#x} neighbours");
+    for (lo, hi) in
+        [(0x200B, 0x200F), (0x202A, 0x202E), (0x2060, 0x2064), (0x2066, 0x206F), (0xE0020, 0xE007F), (0x13430, 0x1343F)]
+    {
+        assert!(
+            auth::is_format_char(char::from_u32(lo).unwrap()) && auth::is_format_char(char::from_u32(hi).unwrap()),
+            "{lo:#x}..{hi:#x}"
+        );
+        assert!(
+            !auth::is_format_char(char::from_u32(lo - 1).unwrap())
+                && !auth::is_format_char(char::from_u32(hi + 1).unwrap()),
+            "{lo:#x}..{hi:#x} neighbours"
+        );
     }
     for s in ["a", "\u{3a}", "\u{ff1a}", "\u{a0}", "\u{2065}"] {
         assert!(!s.chars().any(auth::is_format_char), "{s:?}");
@@ -440,8 +492,16 @@ async fn no_identity_path_admits_a_subject_equal_to_a_webhook_account_key() {
     assert!(key.starts_with('\u{1}'), "the key starts with a control character: {key:?}");
     let r = rules("", "");
     for mechanism in ["hs256", "oidc", "trusted-header"] {
-        assert_eq!(r.classify(&key, mechanism, true), Some(SubjectRefusal::ControlCharacter), "{mechanism}: refused as a control character");
-        assert_eq!(r.classify("\u{1}", mechanism, true), Some(SubjectRefusal::ControlCharacter), "{mechanism}: the prefix byte alone");
+        assert_eq!(
+            r.classify(&key, mechanism, true),
+            Some(SubjectRefusal::ControlCharacter),
+            "{mechanism}: refused as a control character"
+        );
+        assert_eq!(
+            r.classify("\u{1}", mechanism, true),
+            Some(SubjectRefusal::ControlCharacter),
+            "{mechanism}: the prefix byte alone"
+        );
     }
     let oidc = OidcKey::generate();
     for b in backends() {

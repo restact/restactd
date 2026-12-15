@@ -79,8 +79,8 @@ The delegated-schedule checks (`AUTHZ/DELEG-REGISTRATION`, `AUTHZ/DELEG-ELEVATED
 ## Check-id scheme
 
 Every check has an id and a label `<document> §<section>` naming the specification document and
-section that define it. The document is `core`, `objects`, `events`, `delegation`, `connectors` or
-`presentation`; the section is a heading of that draft (`CORE/METH-03` = `core §HTTP Method
+section that define it. The document is `core`, `objects`, `events`, `delegation`, `connectors`,
+`presentation`, `http-verbs` or `mcp`; the section is a heading of that draft (`CORE/METH-03` = `core §HTTP Method
 Semantics`: a GET on an action is `405`; `OPT/OBJLIST-01` = `objects §Object collection listing`;
 `AUTHZ/DELEG-EXCHANGE` = `delegation §Delegated tokens`). The id prefix is `CORE/<AREA>-NN` for a
 mandatory-core behavior and `OPT/<AREA>-NN` for a token-gated feature (e.g. `OPT/COMP-03` = a

@@ -46,8 +46,12 @@ fn test_gated_mods(text: &str) -> Vec<&str> {
     for (i, line) in lines.iter().enumerate() {
         let Some(name) = mod_name(line) else { continue };
         // The test cfg is on this line or on an attribute, doc or plain comment line directly above it.
-        let same_line = line.split_inclusive(']').take_while(|p| p.trim_start().starts_with("#[")).any(|p| is_test_cfg(p.trim_start()));
-        let above = lines[..i].iter().rev().take_while(|p| p.starts_with("#[") || p.starts_with("//")).any(|p| is_test_cfg(p));
+        let same_line = line
+            .split_inclusive(']')
+            .take_while(|p| p.trim_start().starts_with("#["))
+            .any(|p| is_test_cfg(p.trim_start()));
+        let above =
+            lines[..i].iter().rev().take_while(|p| p.starts_with("#[") || p.starts_with("//")).any(|p| is_test_cfg(p));
         if same_line || above {
             out.push(name);
         }
@@ -79,7 +83,11 @@ fn every_src_file_is_declared_by_a_mod() {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let roots = mod_tree::integration_roots(&manifest.join("tests"));
     let problems = mod_tree::orphans(&src(), &roots);
-    assert!(problems.is_empty(), "declare each file in its parent module (a `mod` line, or `src/tests.rs` for a test module), or delete it:\n{}", problems.join("\n"));
+    assert!(
+        problems.is_empty(),
+        "declare each file in its parent module (a `mod` line, or `src/tests.rs` for a test module), or delete it:\n{}",
+        problems.join("\n")
+    );
 }
 
 fn every_file_of_the_support_crates_is_declared_by_a_mod() {
@@ -87,9 +95,18 @@ fn every_file_of_the_support_crates_is_declared_by_a_mod() {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let mut dirs = vec![manifest.join("cwasm/src"), manifest.join("../sdk/rust/src")];
     let examples = manifest.join("../examples");
-    dirs.extend(std::fs::read_dir(&examples).expect("read examples/").filter_map(Result::ok).map(|e| e.path().join("src")).filter(|p| p.is_dir()));
+    dirs.extend(
+        std::fs::read_dir(&examples)
+            .expect("read examples/")
+            .filter_map(Result::ok)
+            .map(|e| e.path().join("src"))
+            .filter(|p| p.is_dir()),
+    );
     assert!(dirs.len() > 10, "expected cwasm, the sdk and the examples: {dirs:?}");
-    let problems: Vec<String> = dirs.iter().flat_map(|d| mod_tree::orphans(d, &[]).into_iter().map(move |p| format!("{}: {p}", d.display()))).collect();
+    let problems: Vec<String> = dirs
+        .iter()
+        .flat_map(|d| mod_tree::orphans(d, &[]).into_iter().map(move |p| format!("{}: {p}", d.display())))
+        .collect();
     assert!(problems.is_empty(), "declare each file in its parent module, or delete it:\n{}", problems.join("\n"));
 }
 
@@ -98,15 +115,33 @@ fn every_file_of_the_support_crates_is_declared_by_a_mod() {
 /// host, conformance, sdk and example-harness crates is scanned from its test roots.
 fn every_test_file_is_declared_by_a_mod() {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let mut dirs = vec![manifest.join("tests"), manifest.join("../conformance/tests"), manifest.join("../sdk/rust/tests")];
+    let mut dirs =
+        vec![manifest.join("tests"), manifest.join("../conformance/tests"), manifest.join("../sdk/rust/tests")];
     let examples = manifest.join("../examples");
-    dirs.extend(std::fs::read_dir(&examples).expect("read examples/").filter_map(Result::ok).map(|e| e.path().join("harness/tests")).filter(|p| p.is_dir()));
-    assert!(dirs.iter().all(|d| d.is_dir()) && dirs.len() >= 4, "expected the host, conformance and sdk test dirs and a harness: {dirs:?}");
+    dirs.extend(
+        std::fs::read_dir(&examples)
+            .expect("read examples/")
+            .filter_map(Result::ok)
+            .map(|e| e.path().join("harness/tests"))
+            .filter(|p| p.is_dir()),
+    );
+    assert!(
+        dirs.iter().all(|d| d.is_dir()) && dirs.len() >= 4,
+        "expected the host, conformance and sdk test dirs and a harness: {dirs:?}"
+    );
     let problems: Vec<String> = dirs
         .iter()
-        .flat_map(|d| mod_tree::orphans(d, &mod_tree::integration_roots(d)).into_iter().map(move |p| format!("{}: {p}", d.display())))
+        .flat_map(|d| {
+            mod_tree::orphans(d, &mod_tree::integration_roots(d))
+                .into_iter()
+                .map(move |p| format!("{}: {p}", d.display()))
+        })
         .collect();
-    assert!(problems.is_empty(), "declare each file in its test crate's main.rs, or delete it:\n{}", problems.join("\n"));
+    assert!(
+        problems.is_empty(),
+        "declare each file in its test crate's main.rs, or delete it:\n{}",
+        problems.join("\n")
+    );
 }
 
 fn the_orphan_scan_flags_what_it_should() {

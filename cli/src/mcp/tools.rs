@@ -13,8 +13,8 @@ use serde_json::{json, Value};
 use crate::mcp::bridge::SPEC_URI_BASE;
 use crate::mcp::forge::{deserialize_args, require_non_empty};
 use crate::mcp::guide;
-use crate::mcp::problem::ProblemExt;
 use crate::mcp::openapi::SchemaIndex;
+use crate::mcp::problem::ProblemExt;
 
 use restact::discovery::{DiscoveryDoc, VerbKind};
 use restact::host::{HostCall, Invocation};
@@ -59,9 +59,7 @@ pub fn build_tool_name(route: &str, host_name: Option<&str>) -> String {
         return format!("{prefix}{encoded}");
     }
     let suffix = format!("_{}", route_hash(route, host_name));
-    let body_budget = MAX_NAME_LEN
-        .saturating_sub(prefix.chars().count())
-        .saturating_sub(suffix.chars().count());
+    let body_budget = MAX_NAME_LEN.saturating_sub(prefix.chars().count()).saturating_sub(suffix.chars().count());
     let body: String = encoded.chars().take(body_budget).collect();
     format!("{prefix}{body}{suffix}")
 }
@@ -97,9 +95,8 @@ fn contested_name(base: &str, hash: &str) -> String {
 /// A route whose plain encoding looks like that is always suffixed itself, so it can never
 /// hold another route's contested name.
 fn ends_in_hash_suffix(name: &str) -> bool {
-    name.rsplit_once('_').is_some_and(|(_, tail)| {
-        tail.len() == 16 && tail.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    })
+    name.rsplit_once('_')
+        .is_some_and(|(_, tail)| tail.len() == 16 && tail.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
 }
 
 /// One route to name: its host, route, and whether it gets a tool at all (a verify-gated
@@ -112,11 +109,7 @@ struct NameEntry<'a> {
 
 /// The reserved built-in names a discovered route may never take bare.
 fn reserved_names() -> std::collections::HashSet<String> {
-    RESERVED_NAMES
-        .iter()
-        .chain(crate::mcp::admin_tools::ALL.iter())
-        .map(|s| s.to_string())
-        .collect()
+    RESERVED_NAMES.iter().chain(crate::mcp::admin_tools::ALL.iter()).map(|s| s.to_string()).collect()
 }
 
 /// The one naming rule, shared by `tools/list` and the deploy/delete announcements: each entry's
@@ -173,8 +166,7 @@ fn assign_names(
         }
     }
     for (name, idx) in holders.into_iter().filter(|(_, idx)| idx.len() > 1) {
-        let routes: Vec<String> =
-            idx.iter().map(|&i| restact::output::sanitize_line(entries[i].route)).collect();
+        let routes: Vec<String> = idx.iter().map(|&i| restact::output::sanitize_line(entries[i].route)).collect();
         eprintln!(
             "restact mcp: tool name '{}' is claimed by routes {}; none of them is listed",
             restact::output::sanitize_line(&name),
@@ -190,12 +182,7 @@ fn assign_names(
 /// The name `tools/list` gives `route` on `host_name`, given that host's other routes: the
 /// deployed or deleted route is counted even when `doc` does not list it. `None` when the
 /// route would get no tool.
-pub fn listed_tool_name(
-    doc: &DiscoveryDoc,
-    host_name: &str,
-    route: &str,
-    multi_host: bool,
-) -> Option<String> {
+pub fn listed_tool_name(doc: &DiscoveryDoc, host_name: &str, route: &str, multi_host: bool) -> Option<String> {
     let mut entries: Vec<NameEntry<'_>> = doc
         .verbs
         .iter()
@@ -301,17 +288,12 @@ pub struct Catalog {
 impl Catalog {
     /// Whether `name` is the plain encoding of a route this catalog lists under a hashed name:
     /// a name a caller may have learned while the route held it alone, which no longer works.
-    pub fn is_plain_name_of_a_contested_route(
-        &self,
-        name: &str,
-        host_names: &[String],
-        multi_host: bool,
-    ) -> bool {
+    pub fn is_plain_name_of_a_contested_route(&self, name: &str, host_names: &[String], multi_host: bool) -> bool {
         self.by_name.iter().any(|(listed, entry)| {
             listed != name
-                && host_names.get(entry.host).is_some_and(|host| {
-                    build_tool_name(&entry.route, multi_host.then_some(host.as_str())) == name
-                })
+                && host_names
+                    .get(entry.host)
+                    .is_some_and(|host| build_tool_name(&entry.route, multi_host.then_some(host.as_str())) == name)
         })
     }
 
@@ -405,9 +387,7 @@ pub(crate) fn resolve_templated_route(
     template_route: &str,
     mut arguments: Option<JsonObject>,
 ) -> Result<(String, Option<JsonObject>), McpError> {
-    let path_value = arguments
-        .as_mut()
-        .and_then(|args| args.remove(PATH_PARAM_ARG_NAME));
+    let path_value = arguments.as_mut().and_then(|args| args.remove(PATH_PARAM_ARG_NAME));
 
     let path = match path_value {
         Some(Value::String(s)) if !s.is_empty() => s,
@@ -435,11 +415,7 @@ pub(crate) fn resolve_templated_route(
     };
 
     let (_, verb) = route_segments(template_route);
-    let concrete_route = if verb.is_empty() {
-        path.clone()
-    } else {
-        format!("{path}:{verb}")
-    };
+    let concrete_route = if verb.is_empty() { path.clone() } else { format!("{path}:{verb}") };
 
     if !route_matches_template(&concrete_route, template_route) {
         return Err(McpError::invalid_params(
@@ -468,9 +444,7 @@ pub(crate) fn resolve_templated_route(
 fn merge_path_param_into_schema(schema: &Arc<JsonObject>, template_route: &str) -> Arc<JsonObject> {
     let mut merged = (**schema).clone();
 
-    let properties = merged
-        .entry("properties".to_string())
-        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    let properties = merged.entry("properties".to_string()).or_insert_with(|| Value::Object(serde_json::Map::new()));
     if let Value::Object(props) = properties {
         props.insert(
             PATH_PARAM_ARG_NAME.to_string(),
@@ -487,9 +461,7 @@ fn merge_path_param_into_schema(schema: &Arc<JsonObject>, template_route: &str) 
         );
     }
 
-    let required = merged
-        .entry("required".to_string())
-        .or_insert_with(|| Value::Array(Vec::new()));
+    let required = merged.entry("required".to_string()).or_insert_with(|| Value::Array(Vec::new()));
     if let Value::Array(req) = required {
         if !req.iter().any(|v| v.as_str() == Some(PATH_PARAM_ARG_NAME)) {
             req.push(Value::String(PATH_PARAM_ARG_NAME.to_string()));
@@ -558,31 +530,14 @@ pub struct HostDiscovery<'a> {
 /// gate for `put_object`/`delete_object` — `list_objects`/`get_object` are unconditional,
 /// since they're reads (see the data-plane built-ins section below).
 #[cfg(test)]
-pub fn build_catalog(
-    docs: &[HostDiscovery],
-    multi_host: bool,
-    allow_deploy: bool,
-    allow_data_writes: bool,
-) -> Catalog {
-    build_catalog_with_gates(
-        docs,
-        multi_host,
-        &Gates {
-            allow_deploy,
-            allow_data_writes,
-            ..Gates::default()
-        },
-    )
+pub fn build_catalog(docs: &[HostDiscovery], multi_host: bool, allow_deploy: bool, allow_data_writes: bool) -> Catalog {
+    build_catalog_with_gates(docs, multi_host, &Gates { allow_deploy, allow_data_writes, ..Gates::default() })
 }
 
 /// `build_catalog` under the full M9 flag matrix (DESIGN.md D22): layer one of every
 /// gate. `gates.allow_deploy`/`allow_data_writes` keep their M2/M7 meaning; the rest
 /// are the opt-in flags.
-pub fn build_catalog_with_gates(
-    docs: &[HostDiscovery],
-    multi_host: bool,
-    gates: &Gates,
-) -> Catalog {
+pub fn build_catalog_with_gates(docs: &[HostDiscovery], multi_host: bool, gates: &Gates) -> Catalog {
     let (allow_deploy, allow_data_writes) = (gates.allow_deploy, gates.allow_data_writes);
     // One flattened, sortable entry per discovered route across every host — a named
     // struct rather than a positional tuple (clippy::type_complexity's floor for "too
@@ -626,14 +581,7 @@ pub fn build_catalog_with_gates(
     let verbs: Vec<_> = entries.iter().map(|e| (e.host, e.route.to_string(), e.verb.clone())).collect();
 
     for (entry, final_name) in entries.into_iter().zip(final_names) {
-        let Entry {
-            host,
-            host_name,
-            route,
-            kind,
-            verb,
-            schemas,
-        } = entry;
+        let Entry { host, host_name, route, kind, verb, schemas } = entry;
         // A verify-gated verb takes no unsigned call, and a tied name is listed for no route
         // (ADR-0161 D22).
         let Some(name) = final_name else { continue };
@@ -644,16 +592,12 @@ pub fn build_catalog_with_gates(
         // declared half is never backed by the chain even when it yields no MCP schema.
         let mut wrapped_input = false;
         let mut input_schema = match &verb.input_schema {
-            Some(Value::Object(o)) if o.get("type").and_then(Value::as_str) == Some("object") => {
-                Arc::new(o.clone())
-            }
+            Some(Value::Object(o)) if o.get("type").and_then(Value::as_str) == Some("object") => Arc::new(o.clone()),
             Some(declared) => {
                 wrapped_input = true;
                 Arc::new(wrap_input_schema(declared))
             }
-            None => route_schemas
-                .and_then(|s| s.input.clone())
-                .unwrap_or_else(permissive_schema),
+            None => route_schemas.and_then(|s| s.input.clone()).unwrap_or_else(permissive_schema),
         };
         // restact#78: a wildcard-templated route's own dynamic tool has no other way to
         // receive the concrete object path a call binds to — merge in a required
@@ -699,16 +643,8 @@ pub fn build_catalog_with_gates(
         }
         let declared_output_schema = declared_output;
         tools.push(tool);
-        by_name.insert(
-            name,
-            CatalogEntry {
-                host,
-                route: route.to_string(),
-                kind,
-                wrapped_input,
-                declared_output_schema,
-            },
-        );
+        by_name
+            .insert(name, CatalogEntry { host, route: route.to_string(), kind, wrapped_input, declared_output_schema });
     }
 
     // `host_names` is every configured host, in declaration order (`docs` always has one
@@ -727,17 +663,9 @@ pub fn build_catalog_with_gates(
     if allow_deploy {
         // ADR-0108 D12: the conditional-management parameters are listed when any host
         // advertises the token; the per-call check against the CHOSEN host is the bridge's.
-        let verb_conditional = docs.iter().any(|hd| {
-            hd.doc
-                .service
-                .has_feature(restact::host::VERB_CONDITIONAL_REQUESTS)
-        });
-        tools.push(deploy_verb_tool(
-            multi_host,
-            &host_names,
-            gates.allow_verb_admin,
-            verb_conditional,
-        ));
+        let verb_conditional =
+            docs.iter().any(|hd| hd.doc.service.has_feature(restact::host::VERB_CONDITIONAL_REQUESTS));
+        tools.push(deploy_verb_tool(multi_host, &host_names, gates.allow_verb_admin, verb_conditional));
         tools.push(delete_verb_tool(multi_host, &host_names, verb_conditional));
     }
 
@@ -764,12 +692,7 @@ pub fn build_catalog_with_gates(
 
     // M9: the read tools and whichever opt-in tools their flags open.
     let doc_refs: Vec<&DiscoveryDoc> = docs.iter().map(|hd| hd.doc).collect();
-    tools.extend(crate::mcp::admin_tools::tools_for(
-        gates,
-        &doc_refs,
-        multi_host,
-        &host_names,
-    ));
+    tools.extend(crate::mcp::admin_tools::tools_for(gates, &doc_refs, multi_host, &host_names));
 
     let foreign = crate::mcp::foreign::ForeignIndex::from_docs(docs);
     Catalog { tools, by_name, verbs, foreign }
@@ -788,17 +711,11 @@ pub struct Gates {
 
 /// `Err(message naming the feature)` when `filter`/`read_mask` is given but the host
 /// does not advertise `object-query` — refused, never silently dropped.
-pub fn check_list_options(
-    filter: Option<&str>,
-    read_mask: Option<&str>,
-    features: &[String],
-) -> Result<(), String> {
+pub fn check_list_options(filter: Option<&str>, read_mask: Option<&str>, features: &[String]) -> Result<(), String> {
     if (filter.is_some() || read_mask.is_some()) && !features.iter().any(|f| f == "object-query") {
-        return Err(
-            "'filter' and 'read_mask' need the host's `object-query` feature, which this \
+        return Err("'filter' and 'read_mask' need the host's `object-query` feature, which this \
              host does not advertise; the listing was not sent"
-                .to_string(),
-        );
+            .to_string());
     }
     Ok(())
 }
@@ -822,10 +739,7 @@ pub(crate) fn option_refusal_titled(title: &str, message: &str) -> CallToolResul
 /// inline data paths word it with `inline_err_text`); anything else is the error's own message.
 pub(crate) fn host_err_text(err: &anyhow::Error) -> String {
     if let Some(over) = err.downcast_ref::<restact::host::BodyTooLarge>() {
-        return format!(
-            "the host's response body is larger than {} bytes; it was not returned",
-            over.cap
-        );
+        return format!("the host's response body is larger than {} bytes; it was not returned", over.cap);
     }
     match err.downcast_ref::<restact::host::RequestTimedOut>() {
         Some(timeout) => format!(
@@ -921,10 +835,7 @@ pub(crate) fn host_failure(err: anyhow::Error) -> Result<CallToolResult, McpErro
         result.content = vec![ContentBlock::text(detail)];
         return Ok(result);
     }
-    Err(McpError::internal_error(
-        format!("host call failed: {}", host_err_text(&err)),
-        None,
-    ))
+    Err(McpError::internal_error(format!("host call failed: {}", host_err_text(&err)), None))
 }
 
 /// The protocol-error text for a discovery failure that stays a protocol error (`tools/list`,
@@ -977,10 +888,7 @@ pub(crate) fn discovery_for_tool(
 /// `required`, with `additionalProperties: false` — shared by `deploy_verb_tool`/
 /// `delete_verb_tool` below, unlike a discovered verb's maximally permissive
 /// `permissive_schema`, since we know these two tools' shapes precisely.
-pub(crate) fn exact_schema(
-    properties: serde_json::Map<String, Value>,
-    required: &[&str],
-) -> Arc<JsonObject> {
+pub(crate) fn exact_schema(properties: serde_json::Map<String, Value>, required: &[&str]) -> Arc<JsonObject> {
     let mut schema = serde_json::Map::new();
     schema.insert("type".to_string(), Value::String("object".to_string()));
     schema.insert("properties".to_string(), Value::Object(properties));
@@ -994,10 +902,7 @@ pub(crate) fn exact_schema(
 /// names, defaulting to the first one in `RESTACT_MCP_HOSTS` declaration order. Never
 /// added in single-host mode — that keeps the M2 schema shape byte-identical there
 /// (no client that only ever ran against one host should see a new property appear).
-pub(crate) fn insert_host_property(
-    properties: &mut serde_json::Map<String, Value>,
-    host_names: &[&str],
-) {
+pub(crate) fn insert_host_property(properties: &mut serde_json::Map<String, Value>, host_names: &[&str]) {
     let default_host = host_names.first().copied().unwrap_or_default();
     properties.insert(
         "host".to_string(),
@@ -1017,22 +922,14 @@ pub(crate) fn insert_host_property(
 /// not open-world (they act on this bridge's configured host(s) only) — shared by
 /// `deploy_verb_tool` and `delete_verb_tool` since both carry it verbatim.
 fn forge_tool_annotations() -> ToolAnnotations {
-    ToolAnnotations::new()
-        .destructive(true)
-        .idempotent(true)
-        .open_world(false)
+    ToolAnnotations::new().destructive(true).idempotent(true).open_world(false)
 }
 
 /// `deploy_verb`'s input schema (required fields, per-property descriptions) — see
 /// `exact_schema`'s doc comment for why this isn't the permissive schema every
 /// discovered verb gets. `multi_host`/`host_names` control the optional `host`
 /// property (see `insert_host_property`); `host_names` is otherwise unused.
-fn deploy_verb_tool(
-    multi_host: bool,
-    host_names: &[&str],
-    allow_verb_admin: bool,
-    verb_conditional: bool,
-) -> Tool {
+fn deploy_verb_tool(multi_host: bool, host_names: &[&str], allow_verb_admin: bool, verb_conditional: bool) -> Tool {
     let mut properties = serde_json::Map::new();
     properties.insert(
         "object".to_string(),
@@ -1109,10 +1006,7 @@ fn deploy_verb_tool(
         ("mem_mb", "Memory limit for one run, in MiB."),
         ("wall_ms", "Wall-clock limit for one run, in milliseconds."),
     ] {
-        properties.insert(
-            key.to_string(),
-            serde_json::json!({"type": "integer", "minimum": 0, "description": what}),
-        );
+        properties.insert(key.to_string(), serde_json::json!({"type": "integer", "minimum": 0, "description": what}));
     }
     for (key, what) in [
         ("compose", "compose (calling other verbs)"),
@@ -1138,8 +1032,16 @@ fn deploy_verb_tool(
         );
     }
     for (key, what, note) in [
-        ("input_schema", "input", "A non-object-rooted input schema is exposed to agents as a single `input` argument. "),
-        ("output_schema", "output", "A tool with an object-rooted output schema returns a tool error for a non-object body. "),
+        (
+            "input_schema",
+            "input",
+            "A non-object-rooted input schema is exposed to agents as a single `input` argument. ",
+        ),
+        (
+            "output_schema",
+            "output",
+            "A tool with an object-rooted output schema returns a tool error for a non-object body. ",
+        ),
     ] {
         properties.insert(
             key.to_string(),
@@ -1559,12 +1461,7 @@ fn delete_object_tool(multi_host: bool, host_names: &[&str]) -> Tool {
         ),
         exact_schema(properties, &["path"]),
     )
-    .annotate(
-        ToolAnnotations::new()
-            .destructive(true)
-            .idempotent(true)
-            .open_world(false),
-    )
+    .annotate(ToolAnnotations::new().destructive(true).idempotent(true).open_world(false))
 }
 
 /// `list_objects`'s arguments — every field optional (see `list_objects_tool`). `host`
@@ -1621,10 +1518,7 @@ pub fn parse_list_objects_args(arguments: Option<JsonObject>) -> Result<ListObje
 
 /// Parse a `get_object`/`delete_object` `tools/call` argument object — both share the
 /// `{path}` shape (`ObjectPathArgs`); `tool_name` names which one in a parse error.
-pub fn parse_object_path_args(
-    arguments: Option<JsonObject>,
-    tool_name: &str,
-) -> Result<ObjectPathArgs, McpError> {
+pub fn parse_object_path_args(arguments: Option<JsonObject>, tool_name: &str) -> Result<ObjectPathArgs, McpError> {
     let args: ObjectPathArgs = deserialize_args(arguments, tool_name)?;
     require_non_empty("path", &args.path)?;
     crate::mcp::route::data_path("path", &args.path)?;
@@ -1733,19 +1627,13 @@ pub(crate) fn body_result(bytes: &[u8], content_type: Option<&str>, uri: &str) -
 /// A verb's 302 or 303 is its answer, not a failure: a success carrying the status and `Location`
 /// (`structuredContent` is their one placement), with a `get_object` hint for a same-origin
 /// `/v1/` target. Any other problem, including the other 3xx, is `None`.
-pub(crate) fn redirect_success(
-    problem: &restact::problem::Problem,
-    base_url: &str,
-) -> Option<CallToolResult> {
+pub(crate) fn redirect_success(problem: &restact::problem::Problem, base_url: &str) -> Option<CallToolResult> {
     let status = problem.status.filter(|s| matches!(s, 302 | 303))?;
     let location = problem.location.as_deref()?;
     let mut structured = serde_json::Map::new();
     structured.insert("status".into(), Value::from(status));
     structured.insert("location".into(), Value::from(location));
-    structured.insert(
-        "contentType".into(),
-        problem.content_type.as_deref().map_or(Value::Null, Value::from),
-    );
+    structured.insert("contentType".into(), problem.content_type.as_deref().map_or(Value::Null, Value::from));
     let mut blocks = vec![ContentBlock::text(format!("HTTP {status}"))];
     if let Some(path) = same_origin_object_path(location, base_url) {
         let path = restact::output::sanitize_line(&path);
@@ -1795,7 +1683,13 @@ pub(crate) fn http_verb_result(
             route,
             base_url,
             &uri,
-            &HttpAnswer { status, location: location.as_deref(), content_type: content_type.as_deref(), body: &bytes, truncated: false },
+            &HttpAnswer {
+                status,
+                location: location.as_deref(),
+                content_type: content_type.as_deref(),
+                body: &bytes,
+                truncated: false,
+            },
             false,
         ),
         Invocation::Problem(problem) => {
@@ -1803,7 +1697,13 @@ pub(crate) fn http_verb_result(
             if let (true, Some(location)) =
                 (restact::http_verb::redirect_admitted(verb, status), problem.location.as_deref())
             {
-                let answer = HttpAnswer { status, location: Some(location), content_type: problem.content_type.as_deref(), body: &[], truncated: false };
+                let answer = HttpAnswer {
+                    status,
+                    location: Some(location),
+                    content_type: problem.content_type.as_deref(),
+                    body: &[],
+                    truncated: false,
+                };
                 return http_envelope_result(verb, route, base_url, &uri, &answer, false);
             }
             if restact::http_verb::is_verbs_own_error(Some(verb), status, problem.content_type.as_deref()) {
@@ -1943,10 +1843,7 @@ pub(crate) fn object_output_result(bytes: &[u8], content_type: Option<&str>, rou
             restact::output::sanitize_line(content_type.unwrap_or("application/octet-stream"))
         ),
     };
-    CallToolResult::error(vec![
-        ContentBlock::text(non_object_sentence(route)),
-        ContentBlock::text(debug),
-    ])
+    CallToolResult::error(vec![ContentBlock::text(non_object_sentence(route)), ContentBlock::text(debug)])
 }
 
 /// Split a `list_objects` prefix at its last `/` into the head (through the slash, what a
@@ -2010,20 +1907,12 @@ fn filter_objects_by_prefix(body: &mut Value, prefix: &str) {
     let Some(objects) = body.get_mut("objects").and_then(Value::as_array_mut) else {
         return;
     };
-    objects.retain(|entry| {
-        entry
-            .get("path")
-            .and_then(Value::as_str)
-            .is_some_and(|path| path.starts_with(prefix))
-    });
+    objects.retain(|entry| entry.get("path").and_then(Value::as_str).is_some_and(|path| path.starts_with(prefix)));
 }
 
 /// `get_object`'s host-call logic: one `GET /v1/<path>` call, shaped the same way as
 /// `list_objects_impl` — see its doc comment for the error posture.
-pub async fn get_object_impl(
-    host: &HostCall<'_>,
-    args: ObjectPathArgs,
-) -> Result<CallToolResult, McpError> {
+pub async fn get_object_impl(host: &HostCall<'_>, args: ObjectPathArgs) -> Result<CallToolResult, McpError> {
     let invocation = match host.read_object(&args.path).await {
         Ok(invocation) => invocation,
         Err(err) => return inline_failure(err, true),
@@ -2048,10 +1937,7 @@ pub async fn get_object_impl(
 /// `put_object`'s host-call logic: one `PUT /v1/<path>` call with `value` as the JSON
 /// body. The host's success response is always an empty 2xx (201 on create, 204 on replace; no representation to shape
 /// back — see `HostClient::put_object`'s doc comment), so success names the path instead.
-pub async fn put_object_impl(
-    host: &HostCall<'_>,
-    args: PutObjectArgs,
-) -> Result<CallToolResult, McpError> {
+pub async fn put_object_impl(host: &HostCall<'_>, args: PutObjectArgs) -> Result<CallToolResult, McpError> {
     let invocation = match host.put_object(&args.path, &args.value).await {
         Ok(invocation) => invocation,
         Err(err) => return host_failure(err),
@@ -2063,8 +1949,7 @@ pub async fn put_object_impl(
 }
 
 fn put_object_success_result(path: &str) -> CallToolResult {
-    let text =
-        format!("Wrote object data to '{path}' (merged into any existing stored properties).");
+    let text = format!("Wrote object data to '{path}' (merged into any existing stored properties).");
     let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
     result.structured_content = Some(json!({"path": path}));
     result
@@ -2072,10 +1957,7 @@ fn put_object_success_result(path: &str) -> CallToolResult {
 
 /// `delete_object`'s host-call logic: one `DELETE /v1/<path>` call — see
 /// `put_object_impl`'s doc comment for why success just names the path.
-pub async fn delete_object_impl(
-    host: &HostCall<'_>,
-    args: ObjectPathArgs,
-) -> Result<CallToolResult, McpError> {
+pub async fn delete_object_impl(host: &HostCall<'_>, args: ObjectPathArgs) -> Result<CallToolResult, McpError> {
     let invocation = match host.delete_object(&args.path).await {
         Ok(invocation) => invocation,
         Err(err) => return host_failure(err),
@@ -2101,11 +1983,8 @@ status the verb answered, and a redirect it answered (302 or 303) is reported, n
 /// The declared names the ceiling does not list (case-insensitively), joined, or `None` when
 /// every one is inside it.
 fn names_outside_ceiling(declared: &[String], ceiling: &[String]) -> Option<String> {
-    let out: Vec<&str> = declared
-        .iter()
-        .filter(|d| !ceiling.iter().any(|c| c.eq_ignore_ascii_case(d)))
-        .map(String::as_str)
-        .collect();
+    let out: Vec<&str> =
+        declared.iter().filter(|d| !ceiling.iter().any(|c| c.eq_ignore_ascii_case(d))).map(String::as_str).collect();
     (!out.is_empty()).then(|| out.iter().map(|n| restact::output::sanitize_line(n)).collect::<Vec<_>>().join(", "))
 }
 
@@ -2125,7 +2004,10 @@ pub(crate) fn http_envelope_schema(declared: Option<&Value>) -> JsonObject {
     };
     let mut props = serde_json::Map::new();
     props.insert("status".into(), json!({"type": "integer", "description": "the HTTP status the verb answered"}));
-    props.insert("location".into(), json!({"type": "string", "description": "the Location header of the answer, when it had one"}));
+    props.insert(
+        "location".into(),
+        json!({"type": "string", "description": "the Location header of the answer, when it had one"}),
+    );
     props.insert("body".into(), body);
     let mut w = serde_json::Map::new();
     w.insert("type".into(), json!("object"));
@@ -2154,9 +2036,7 @@ fn describe(
         VerbKind::Action => "action",
     };
     if multi_host {
-        parts.push(format!(
-            "REST:ACT {kind_str} verb at {route} on host {host_name}"
-        ));
+        parts.push(format!("REST:ACT {kind_str} verb at {route} on host {host_name}"));
     } else {
         parts.push(format!("REST:ACT {kind_str} verb at {route}"));
     }
@@ -2201,14 +2081,21 @@ fn relocate_refs(v: &Value, prefix: &str) -> Value {
             .map(|(k, x)| {
                 let nx = match (k.as_str(), x) {
                     ("$ref", Value::String(r)) => match r.strip_prefix('#') {
-                        Some(f) if f.is_empty() || f.starts_with('/') => {
-                            Value::String(format!("#{prefix}{f}"))
-                        }
+                        Some(f) if f.is_empty() || f.starts_with('/') => Value::String(format!("#{prefix}{f}")),
                         _ => x.clone(),
                     },
                     (
-                        "items" | "contains" | "additionalProperties" | "propertyNames" | "if" | "then"
-                        | "else" | "not" | "unevaluatedItems" | "unevaluatedProperties" | "contentSchema",
+                        "items"
+                        | "contains"
+                        | "additionalProperties"
+                        | "propertyNames"
+                        | "if"
+                        | "then"
+                        | "else"
+                        | "not"
+                        | "unevaluatedItems"
+                        | "unevaluatedProperties"
+                        | "contentSchema",
                         _,
                     ) => each(x),
                     ("$defs" | "properties" | "patternProperties" | "dependentSchemas", Value::Object(m)) => {
@@ -2307,8 +2194,7 @@ mod tests {
     }
 
     fn find_tool<'a>(catalog: &'a Catalog, name: &str) -> &'a Tool {
-        catalog.tools.iter().find(|t| t.name == name)
-            .unwrap_or_else(|| panic!("tool '{name}' missing from catalog"))
+        catalog.tools.iter().find(|t| t.name == name).unwrap_or_else(|| panic!("tool '{name}' missing from catalog"))
     }
 
     fn args_map(json: Value) -> Option<JsonObject> {
@@ -2324,9 +2210,16 @@ mod tests {
 
     fn rich_doc() -> DiscoveryDoc {
         doc_with_features(&[
-            "data-plane", "code-management", "conditional-requests", "object-query",
-            "schedules", "event-subscriptions", "verb-subscriptions", "binary-values",
-            "async-operations", "operations-listing",
+            "data-plane",
+            "code-management",
+            "conditional-requests",
+            "object-query",
+            "schedules",
+            "event-subscriptions",
+            "verb-subscriptions",
+            "binary-values",
+            "async-operations",
+            "operations-listing",
         ])
     }
 
@@ -2346,11 +2239,23 @@ mod tests {
     }
 
     fn all_closed() -> Gates {
-        Gates { allow_deploy: false, allow_data_writes: false, allow_verb_admin: false, allow_registrations: false, file_root: false }
+        Gates {
+            allow_deploy: false,
+            allow_data_writes: false,
+            allow_verb_admin: false,
+            allow_registrations: false,
+            file_root: false,
+        }
     }
 
     fn all_open() -> Gates {
-        Gates { allow_deploy: true, allow_data_writes: true, allow_verb_admin: true, allow_registrations: false, file_root: false }
+        Gates {
+            allow_deploy: true,
+            allow_data_writes: true,
+            allow_verb_admin: true,
+            allow_registrations: false,
+            file_root: false,
+        }
     }
 
     fn registrations_open() -> Gates {
@@ -2358,7 +2263,12 @@ mod tests {
     }
 
     fn deploy_properties(catalog: &Catalog) -> serde_json::Map<String, Value> {
-        find_tool(catalog, DEPLOY_VERB_TOOL_NAME).input_schema.get("properties").and_then(Value::as_object).cloned().unwrap()
+        find_tool(catalog, DEPLOY_VERB_TOOL_NAME)
+            .input_schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap()
     }
 
     fn props_of(doc: &DiscoveryDoc, tool: &str) -> serde_json::Map<String, Value> {
@@ -2374,8 +2284,12 @@ mod tests {
         let props = t.input_schema.get("properties").and_then(Value::as_object).cloned().unwrap_or_default();
         let mut keys: Vec<String> = props.keys().cloned().collect();
         keys.sort();
-        let mut required: Vec<String> = t.input_schema.get("required").and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        let mut required: Vec<String> = t
+            .input_schema
+            .get("required")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
         required.sort();
         (keys, required, props)
     }
@@ -2386,8 +2300,12 @@ mod tests {
 
     fn doc_with_declared(route: &str, input: Option<Value>, output: Option<Value>) -> DiscoveryDoc {
         let mut verb = json!({"name": "x", "kind": "function"});
-        if let Some(i) = input { verb["inputSchema"] = i; }
-        if let Some(o) = output { verb["outputSchema"] = o; }
+        if let Some(i) = input {
+            verb["inputSchema"] = i;
+        }
+        if let Some(o) = output {
+            verb["outputSchema"] = o;
+        }
         serde_json::from_value(json!({"service": {}, "verbs": [{"route": route, "verb": verb}]})).unwrap()
     }
 
@@ -2405,7 +2323,9 @@ mod tests {
         assert!(text.contains("RESTACT_MCP_REQUEST_TIMEOUT_SECS") && text.contains("7s"), "{text}");
         assert_eq!(host_err_text(&anyhow::anyhow!("connection refused")), "connection refused");
 
-        for (raw, want) in [("", ("", "")), ("/", ("/", "")), ("a/b", ("a/", "b")), ("a/b/", ("a/b/", "")), ("ab", ("", "ab"))] {
+        for (raw, want) in
+            [("", ("", "")), ("/", ("/", "")), ("a/b", ("a/", "b")), ("a/b/", ("a/b/", "")), ("ab", ("", "ab"))]
+        {
             assert_eq!(split_prefix(raw), want, "{raw}");
         }
 
@@ -2415,13 +2335,20 @@ mod tests {
         assert!(check_list_options(None, None, &[]).is_ok());
 
         for (base, location, want) in [
-            ("http://h", "/v1/a/b", Some("a/b")), ("http://h/api", "/api/v1/x", Some("x")),
-            ("http://h/api", "/v1/x", None), ("http://h/api/", "/api/v1/x", Some("x")),
-            ("http://h/api", "/api/operations/1", None), ("http://h/api", "http://h/api/v1/x", Some("x")),
-            ("http://h", "/v1/../admin", None), ("http://h", "/v1/reports:latest", None),
-            ("http://h", "/v1/a%2Fb?x=1", None), ("http://h", "https://h/v1/x", None),
-            ("http://h", "http://other/v1/x", None), ("http://h", "http://u:p@h/v1/x", None),
-            ("http://h", "http://h:81/v1/x", None), ("http://h", "http://h/v1/", None),
+            ("http://h", "/v1/a/b", Some("a/b")),
+            ("http://h/api", "/api/v1/x", Some("x")),
+            ("http://h/api", "/v1/x", None),
+            ("http://h/api/", "/api/v1/x", Some("x")),
+            ("http://h/api", "/api/operations/1", None),
+            ("http://h/api", "http://h/api/v1/x", Some("x")),
+            ("http://h", "/v1/../admin", None),
+            ("http://h", "/v1/reports:latest", None),
+            ("http://h", "/v1/a%2Fb?x=1", None),
+            ("http://h", "https://h/v1/x", None),
+            ("http://h", "http://other/v1/x", None),
+            ("http://h", "http://u:p@h/v1/x", None),
+            ("http://h", "http://h:81/v1/x", None),
+            ("http://h", "http://h/v1/", None),
             ("http://h", "http://h/v1/x", Some("x")),
         ] {
             assert_eq!(same_origin_object_path(location, base).as_deref(), want, "{base} {location}");
@@ -2465,9 +2392,11 @@ mod tests {
         let catalog = build_catalog(&[hd(0, "default", &doc)], false, true, true);
         for tool in &catalog.tools {
             assert!(
-                !tool.name.is_empty() && tool.name.len() <= 128
+                !tool.name.is_empty()
+                    && tool.name.len() <= 128
                     && tool.name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
-                "name '{}' fails alphabet check", tool.name
+                "name '{}' fails alphabet check",
+                tool.name
             );
         }
     }
@@ -2483,16 +2412,40 @@ mod tests {
         assert_eq!(cat.resolve_route_kind(0, ":rowCreate"), RouteKind::NoMatch);
 
         // Exact entry beats template; agreeing templates resolve; leftmost literal wins in either order.
-        let tie_doc = doc_with_routes(&[("ws/{id}:rowCreate", VerbKind::Action), ("ws/m11fixture:rowCreate", VerbKind::Function)]);
-        assert_eq!(build_catalog(&[hd(0, "default", &tie_doc)], false, true, true).resolve_route_kind(0, "ws/m11fixture:rowCreate"), RouteKind::Kind(VerbKind::Function));
+        let tie_doc = doc_with_routes(&[
+            ("ws/{id}:rowCreate", VerbKind::Action),
+            ("ws/m11fixture:rowCreate", VerbKind::Function),
+        ]);
+        assert_eq!(
+            build_catalog(&[hd(0, "default", &tie_doc)], false, true, true)
+                .resolve_route_kind(0, "ws/m11fixture:rowCreate"),
+            RouteKind::Kind(VerbKind::Function)
+        );
 
         for (label, mut routes, query, want) in [
-            ("agreeing templates", vec![("{a}/y:go", VerbKind::Action), ("x/{b}:go", VerbKind::Action)], "x/y:go", VerbKind::Action),
-            ("leftmost literal", vec![("{a}/y:go", VerbKind::Function), ("x/{b}:go", VerbKind::Action)], "x/y:go", VerbKind::Action),
-            ("earlier literal beats more literals right", vec![("a/b/{p}/{q}:go", VerbKind::Function), ("a/{p}/c/d:go", VerbKind::Action)], "a/b/c/d:go", VerbKind::Function),
+            (
+                "agreeing templates",
+                vec![("{a}/y:go", VerbKind::Action), ("x/{b}:go", VerbKind::Action)],
+                "x/y:go",
+                VerbKind::Action,
+            ),
+            (
+                "leftmost literal",
+                vec![("{a}/y:go", VerbKind::Function), ("x/{b}:go", VerbKind::Action)],
+                "x/y:go",
+                VerbKind::Action,
+            ),
+            (
+                "earlier literal beats more literals right",
+                vec![("a/b/{p}/{q}:go", VerbKind::Function), ("a/{p}/c/d:go", VerbKind::Action)],
+                "a/b/c/d:go",
+                VerbKind::Function,
+            ),
         ] {
             for flip in [false, true] {
-                if flip { routes.reverse(); }
+                if flip {
+                    routes.reverse();
+                }
                 let d = doc_with_routes(&routes);
                 let c = build_catalog(&[hd(0, "default", &d)], false, true, true);
                 assert_eq!(c.resolve_route_kind(0, query), RouteKind::Kind(want), "{label} flip={flip}");
@@ -2527,7 +2480,10 @@ mod tests {
         assert_no_name_moves(&before, &after);
         assert_eq!(after.get(VICTIM_CONTESTED).map(String::as_str), Some(VICTIM));
         assert_eq!(after.get("team-x_y__run_9a6b6cc39d78b367").map(String::as_str), Some(SQUATTER));
-        assert_eq!(name_to_route(&catalog_of(&["docs:q", SQUATTER, VICTIM])).get(VICTIM_CONTESTED).map(String::as_str), Some(VICTIM));
+        assert_eq!(
+            name_to_route(&catalog_of(&["docs:q", SQUATTER, VICTIM])).get(VICTIM_CONTESTED).map(String::as_str),
+            Some(VICTIM)
+        );
 
         // Route whose plain name equals a contested name cannot take it over (any order).
         let third = "team-x/y:run_99d9192ccf366d42";
@@ -2539,7 +2495,8 @@ mod tests {
 
         // Long path trim cannot reach a contested name either.
         let path = "p".repeat(103);
-        let (lv, ls, lt) = (format!("team.x/{path}:run"), format!("team-x/{path}:run"), format!("team-x/{path}:f3d35c2490179f04"));
+        let (lv, ls, lt) =
+            (format!("team.x/{path}:run"), format!("team-x/{path}:run"), format!("team-x/{path}:f3d35c2490179f04"));
         let lv_name = format!("team-x_{path}__f3d35c2490179f04");
         assert_eq!(tool_name_for_route(&lt), lv_name);
         let lb = name_to_route(&catalog_of(&[&lv, &ls]));
@@ -2566,7 +2523,11 @@ mod tests {
         ];
         let constant = |_: &str, _: Option<&str>| "0123456789abcdef".to_string();
         assert_eq!(assign_names(&entries, false, &constant), vec![None, None, Some("docs__a".into())]);
-        let rev = [&entries[2], &entries[1], &entries[0]].map(|e| NameEntry { host_name: e.host_name, route: e.route, listed: e.listed });
+        let rev = [&entries[2], &entries[1], &entries[0]].map(|e| NameEntry {
+            host_name: e.host_name,
+            route: e.route,
+            listed: e.listed,
+        });
         assert_eq!(assign_names(&rev, false, &constant), vec![Some("docs__a".into()), None, None]);
 
         // Multi-host hash & contested multi-host names.
@@ -2612,7 +2573,10 @@ mod tests {
         assert!(desc.contains("function") && desc.contains("docs:summarize") && desc.contains("Pure function"));
         assert!(!desc.contains("on host"));
         let ann = fn_tool.annotations.as_ref().expect("function annotations");
-        assert_eq!((ann.read_only_hint, ann.idempotent_hint, ann.destructive_hint, ann.open_world_hint), (Some(true), Some(true), None, None));
+        assert_eq!(
+            (ann.read_only_hint, ann.idempotent_hint, ann.destructive_hint, ann.open_world_hint),
+            (Some(true), Some(true), None, None)
+        );
 
         let act_doc = doc_with_routes(&[(":bulkImport", VerbKind::Action)]);
         let act_cat = build_catalog(&[hd(0, "default", &act_doc)], false, true, true);
@@ -2634,8 +2598,13 @@ mod tests {
         assert!(mnames.contains(&"alpha--docs__summarize") && mnames.contains(&"beta--docs__summarize"));
 
         let builtins = [
-            DEPLOY_VERB_TOOL_NAME, DELETE_VERB_TOOL_NAME, LIST_OBJECTS_TOOL_NAME,
-            GET_OBJECT_TOOL_NAME, PUT_OBJECT_TOOL_NAME, DELETE_OBJECT_TOOL_NAME, INVOKE_VERB_TOOL_NAME,
+            DEPLOY_VERB_TOOL_NAME,
+            DELETE_VERB_TOOL_NAME,
+            LIST_OBJECTS_TOOL_NAME,
+            GET_OBJECT_TOOL_NAME,
+            PUT_OBJECT_TOOL_NAME,
+            DELETE_OBJECT_TOOL_NAME,
+            INVOKE_VERB_TOOL_NAME,
         ];
         for name in builtins {
             assert_eq!(multi.tools.iter().filter(|t| t.name == name).count(), 1, "{name} once in multi");
@@ -2664,7 +2633,11 @@ mod tests {
             let t = find_tool(&on, name);
             assert_eq!(t.input_schema.get("additionalProperties"), Some(&Value::Bool(false)), "{name}");
             let ann = t.annotations.as_ref().expect("annotations");
-            assert_eq!((ann.destructive_hint, ann.idempotent_hint, ann.open_world_hint), (Some(true), Some(true), Some(false)), "{name}");
+            assert_eq!(
+                (ann.destructive_hint, ann.idempotent_hint, ann.open_world_hint),
+                (Some(true), Some(true), Some(false)),
+                "{name}"
+            );
         }
 
         let dep = find_tool(&on, DEPLOY_VERB_TOOL_NAME);
@@ -2679,7 +2652,11 @@ mod tests {
             assert!(props[key]["description"].is_string(), "{key}");
         }
         let dep_desc = dep.description.as_deref().unwrap();
-        assert!(dep_desc.contains(guide::GUIDE_URI) && dep_desc.contains("UTF-8 string") && dep_desc.contains("JSON-stringified"));
+        assert!(
+            dep_desc.contains(guide::GUIDE_URI)
+                && dep_desc.contains("UTF-8 string")
+                && dep_desc.contains("JSON-stringified")
+        );
         let verb_desc = props["verb"]["description"].as_str().unwrap();
         assert!(verb_desc.contains("camelCase") && verb_desc.contains("lowercase") && verb_desc.contains("get"));
         assert!(verb_desc.contains("on*") || verb_desc.to_lowercase().contains("on\""));
@@ -2692,13 +2669,29 @@ mod tests {
     fn openapi_schema_enrichment_hit_and_miss() {
         let index = schema_index_with_docs_summarize();
         let hit_doc = doc_with_routes(&[("docs:summarize", VerbKind::Function)]);
-        let hit_cat = build_catalog(&[HostDiscovery { host: 0, name: "default", doc: &hit_doc, schemas: Some(&index) }], false, true, true);
+        let hit_cat = build_catalog(
+            &[HostDiscovery { host: 0, name: "default", doc: &hit_doc, schemas: Some(&index) }],
+            false,
+            true,
+            true,
+        );
         let t = &hit_cat.tools[0];
-        assert_eq!(t.input_schema.get("properties").and_then(|p| p.get("maxSentences")), Some(&json!({"type": "integer"})));
-        assert_eq!(t.output_schema.as_ref().unwrap().get("properties").and_then(|p| p.get("summary")), Some(&json!({"type": "string"})));
+        assert_eq!(
+            t.input_schema.get("properties").and_then(|p| p.get("maxSentences")),
+            Some(&json!({"type": "integer"}))
+        );
+        assert_eq!(
+            t.output_schema.as_ref().unwrap().get("properties").and_then(|p| p.get("summary")),
+            Some(&json!({"type": "string"}))
+        );
 
         let miss_doc = doc_with_routes(&[("docs:other", VerbKind::Function)]);
-        let miss_cat = build_catalog(&[HostDiscovery { host: 0, name: "default", doc: &miss_doc, schemas: Some(&index) }], false, true, true);
+        let miss_cat = build_catalog(
+            &[HostDiscovery { host: 0, name: "default", doc: &miss_doc, schemas: Some(&index) }],
+            false,
+            true,
+            true,
+        );
         assert_eq!(miss_cat.tools[0].input_schema.get("additionalProperties"), Some(&Value::Bool(true)));
         assert!(miss_cat.tools[0].output_schema.is_none());
     }
@@ -2748,18 +2741,39 @@ mod tests {
     fn data_plane_and_invoke_verb_argument_parsing() {
         let empty = parse_list_objects_args(None).unwrap();
         assert_eq!((empty.prefix, empty.page_size, empty.page_token), (None, None, None));
-        let full = parse_list_objects_args(args_map(json!({"prefix": "library/book", "pageSize": 5, "pageToken": "tok"}))).unwrap();
-        assert_eq!((full.prefix.as_deref(), full.page_size, full.page_token.as_deref()), (Some("library/book"), Some(5), Some("tok")));
+        let full =
+            parse_list_objects_args(args_map(json!({"prefix": "library/book", "pageSize": 5, "pageToken": "tok"})))
+                .unwrap();
+        assert_eq!(
+            (full.prefix.as_deref(), full.page_size, full.page_token.as_deref()),
+            (Some("library/book"), Some(5), Some("tok"))
+        );
 
-        assert_eq!(parse_object_path_args(args_map(json!({})), GET_OBJECT_TOOL_NAME).unwrap_err().code, rmcp::model::ErrorCode::INVALID_PARAMS);
-        assert_eq!(parse_object_path_args(args_map(json!({"path": "  "})), GET_OBJECT_TOOL_NAME).unwrap_err().code, rmcp::model::ErrorCode::INVALID_PARAMS);
-        assert_eq!(parse_object_path_args(args_map(json!({"path": "library/book/1"})), GET_OBJECT_TOOL_NAME).unwrap().path, "library/book/1");
+        assert_eq!(
+            parse_object_path_args(args_map(json!({})), GET_OBJECT_TOOL_NAME).unwrap_err().code,
+            rmcp::model::ErrorCode::INVALID_PARAMS
+        );
+        assert_eq!(
+            parse_object_path_args(args_map(json!({"path": "  "})), GET_OBJECT_TOOL_NAME).unwrap_err().code,
+            rmcp::model::ErrorCode::INVALID_PARAMS
+        );
+        assert_eq!(
+            parse_object_path_args(args_map(json!({"path": "library/book/1"})), GET_OBJECT_TOOL_NAME).unwrap().path,
+            "library/book/1"
+        );
 
-        assert_eq!(parse_put_object_args(args_map(json!({"path": "library/book/1"}))).unwrap_err().code, rmcp::model::ErrorCode::INVALID_PARAMS);
-        let put = parse_put_object_args(args_map(json!({"path": "library/book/1", "value": {"title": "Dune"}}))).unwrap();
+        assert_eq!(
+            parse_put_object_args(args_map(json!({"path": "library/book/1"}))).unwrap_err().code,
+            rmcp::model::ErrorCode::INVALID_PARAMS
+        );
+        let put =
+            parse_put_object_args(args_map(json!({"path": "library/book/1", "value": {"title": "Dune"}}))).unwrap();
         assert_eq!((put.path.as_str(), &put.value), ("library/book/1", &json!({"title": "Dune"})));
 
-        assert_eq!(parse_invoke_verb_args(Some(serde_json::Map::new())).unwrap_err().code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert_eq!(
+            parse_invoke_verb_args(Some(serde_json::Map::new())).unwrap_err().code,
+            rmcp::model::ErrorCode::INVALID_PARAMS
+        );
         let blank_route = parse_invoke_verb_args(args_map(json!({"route": "  "}))).unwrap_err();
         assert_eq!(blank_route.code, rmcp::model::ErrorCode::INVALID_PARAMS);
         assert!(blank_route.message.contains("route"));
@@ -2770,59 +2784,151 @@ mod tests {
     #[tokio::test]
     async fn data_plane_host_call_impls() {
         // list_objects: page/token, bridge-side prefix filter, head/tail split, 403 problem.
-        let (url, h) = mock_once(200, "content-type: application/json\r\n", br#"{"objects":[{"path":"library/book/1","properties":1}]}"#).await;
-        let res = list_objects_impl(&HostClient::new(&url, None).unwrap().with_bearer(None), ListObjectsArgs { page_size: Some(5), page_token: Some("tok".into()), ..Default::default() }, false).await.unwrap();
+        let (url, h) = mock_once(
+            200,
+            "content-type: application/json\r\n",
+            br#"{"objects":[{"path":"library/book/1","properties":1}]}"#,
+        )
+        .await;
+        let res = list_objects_impl(
+            &HostClient::new(&url, None).unwrap().with_bearer(None),
+            ListObjectsArgs { page_size: Some(5), page_token: Some("tok".into()), ..Default::default() },
+            false,
+        )
+        .await
+        .unwrap();
         let cap = h.await.unwrap();
         assert!(cap.method == "GET" && cap.path.contains("pageSize=5") && cap.path.contains("pageToken=tok"));
         assert_ne!(res.is_error, Some(true));
         assert_eq!(res.structured_content, Some(json!({"objects":[{"path":"library/book/1","properties":1}]})));
 
-        let two_objs: &'static [u8] = br#"{"objects":[{"path":"library/book/1","properties":1},{"path":"library/author/1","properties":1}]}"#;
+        let two_objs: &'static [u8] =
+            br#"{"objects":[{"path":"library/book/1","properties":1},{"path":"library/author/1","properties":1}]}"#;
         let (url, _h) = mock_once(200, "content-type: application/json\r\n", two_objs).await;
-        let res = list_objects_impl(&HostClient::new(&url, None).unwrap().with_bearer(None), ListObjectsArgs { prefix: Some("library/book".into()), ..Default::default() }, false).await.unwrap();
+        let res = list_objects_impl(
+            &HostClient::new(&url, None).unwrap().with_bearer(None),
+            ListObjectsArgs { prefix: Some("library/book".into()), ..Default::default() },
+            false,
+        )
+        .await
+        .unwrap();
         assert_eq!(res.structured_content.unwrap()["objects"], json!([{"path":"library/book/1","properties":1}]));
 
         let (url, h) = mock_once(200, "content-type: application/json\r\n", two_objs).await;
-        let res = list_objects_impl(&HostClient::new(&url, None).unwrap().with_bearer(None), ListObjectsArgs { prefix: Some("library/b".into()), ..Default::default() }, true).await.unwrap();
+        let res = list_objects_impl(
+            &HostClient::new(&url, None).unwrap().with_bearer(None),
+            ListObjectsArgs { prefix: Some("library/b".into()), ..Default::default() },
+            true,
+        )
+        .await
+        .unwrap();
         assert!(h.await.unwrap().path.contains("prefix=library%2F"));
         assert_eq!(res.structured_content.unwrap()["objects"], json!([{"path":"library/book/1","properties":1}]));
 
-        let (url, _h) = mock_once(403, "content-type: application/problem+json\r\n", br#"{"status": 403, "detail": "nope"}"#).await;
-        assert_eq!(list_objects_impl(&HostClient::new(&url, None).unwrap().with_bearer(None), ListObjectsArgs::default(), false).await.unwrap().is_error, Some(true));
+        let (url, _h) =
+            mock_once(403, "content-type: application/problem+json\r\n", br#"{"status": 403, "detail": "nope"}"#).await;
+        assert_eq!(
+            list_objects_impl(
+                &HostClient::new(&url, None).unwrap().with_bearer(None),
+                ListObjectsArgs::default(),
+                false
+            )
+            .await
+            .unwrap()
+            .is_error,
+            Some(true)
+        );
 
         // get_object 200 & 404.
         let (url, h) = mock_once(200, "content-type: application/json\r\n", br#"{"title": "Dune"}"#).await;
-        let res = get_object_impl(&HostClient::new(&url, None).unwrap().with_bearer(None), ObjectPathArgs { path: "library/book/1".into() }).await.unwrap();
+        let res = get_object_impl(
+            &HostClient::new(&url, None).unwrap().with_bearer(None),
+            ObjectPathArgs { path: "library/book/1".into() },
+        )
+        .await
+        .unwrap();
         let cap = h.await.unwrap();
         assert_eq!((cap.method.as_str(), cap.path.as_str()), ("GET", "/v1/library/book/1"));
         assert_eq!(res.structured_content, Some(json!({"title": "Dune"})));
 
-        let (url, _h) = mock_once(404, "content-type: application/problem+json\r\n", br#"{"status": 404, "detail": "no object data"}"#).await;
-        assert_eq!(get_object_impl(&HostClient::new(&url, None).unwrap().with_bearer(None), ObjectPathArgs { path: "library/book/missing".into() }).await.unwrap().is_error, Some(true));
+        let (url, _h) = mock_once(
+            404,
+            "content-type: application/problem+json\r\n",
+            br#"{"status": 404, "detail": "no object data"}"#,
+        )
+        .await;
+        assert_eq!(
+            get_object_impl(
+                &HostClient::new(&url, None).unwrap().with_bearer(None),
+                ObjectPathArgs { path: "library/book/missing".into() }
+            )
+            .await
+            .unwrap()
+            .is_error,
+            Some(true)
+        );
 
         // put_object 204, 201 create, 403 problem.
         for (status, path, title) in [(204u16, "library/book/1", "Dune"), (201, "library/book/2", "Emma")] {
             let (url, h) = mock_once(status, "", b"").await;
-            let res = put_object_impl(&HostClient::new(&url, None).unwrap().with_bearer(None), PutObjectArgs { path: path.into(), value: json!({"title": title}) }).await.unwrap();
+            let res = put_object_impl(
+                &HostClient::new(&url, None).unwrap().with_bearer(None),
+                PutObjectArgs { path: path.into(), value: json!({"title": title}) },
+            )
+            .await
+            .unwrap();
             let cap = h.await.unwrap();
             assert_eq!((cap.method.as_str(), cap.path.as_str()), ("PUT", format!("/v1/{path}").as_str()));
             assert_eq!(serde_json::from_slice::<Value>(&cap.body).unwrap(), json!({"title": title}));
             assert_ne!(res.is_error, Some(true));
             assert_eq!(res.structured_content, Some(json!({"path": path})));
         }
-        let (url, _h) = mock_once(403, "content-type: application/problem+json\r\n", br#"{"status": 403, "detail": "not the owner"}"#).await;
-        assert_eq!(put_object_impl(&HostClient::new(&url, None).unwrap().with_bearer(None), PutObjectArgs { path: "library/book/1".into(), value: json!({"title": "Dune"}) }).await.unwrap().is_error, Some(true));
+        let (url, _h) = mock_once(
+            403,
+            "content-type: application/problem+json\r\n",
+            br#"{"status": 403, "detail": "not the owner"}"#,
+        )
+        .await;
+        assert_eq!(
+            put_object_impl(
+                &HostClient::new(&url, None).unwrap().with_bearer(None),
+                PutObjectArgs { path: "library/book/1".into(), value: json!({"title": "Dune"}) }
+            )
+            .await
+            .unwrap()
+            .is_error,
+            Some(true)
+        );
 
         // delete_object 204 & 404.
         let (url, h) = mock_once(204, "", b"").await;
-        let res = delete_object_impl(&HostClient::new(&url, None).unwrap().with_bearer(None), ObjectPathArgs { path: "library/book/1".into() }).await.unwrap();
+        let res = delete_object_impl(
+            &HostClient::new(&url, None).unwrap().with_bearer(None),
+            ObjectPathArgs { path: "library/book/1".into() },
+        )
+        .await
+        .unwrap();
         let cap = h.await.unwrap();
         assert_eq!((cap.method.as_str(), cap.path.as_str()), ("DELETE", "/v1/library/book/1"));
         assert_ne!(res.is_error, Some(true));
         assert_eq!(res.structured_content, Some(json!({"path": "library/book/1"})));
 
-        let (url, _h) = mock_once(404, "content-type: application/problem+json\r\n", br#"{"status": 404, "detail": "no object data"}"#).await;
-        assert_eq!(delete_object_impl(&HostClient::new(&url, None).unwrap().with_bearer(None), ObjectPathArgs { path: "library/book/missing".into() }).await.unwrap().is_error, Some(true));
+        let (url, _h) = mock_once(
+            404,
+            "content-type: application/problem+json\r\n",
+            br#"{"status": 404, "detail": "no object data"}"#,
+        )
+        .await;
+        assert_eq!(
+            delete_object_impl(
+                &HostClient::new(&url, None).unwrap().with_bearer(None),
+                ObjectPathArgs { path: "library/book/missing".into() }
+            )
+            .await
+            .unwrap()
+            .is_error,
+            Some(true)
+        );
     }
 
     #[test]
@@ -2840,14 +2946,20 @@ mod tests {
         assert_eq!(tool_input(t)["properties"]["input"]["type"], "object");
         assert!(t.annotations.is_none());
         let d = t.description.as_deref().unwrap();
-        assert!(d.contains(DEPLOY_VERB_TOOL_NAME) && d.contains("GET") && d.contains("POST") && d.contains("tool list"));
+        assert!(
+            d.contains(DEPLOY_VERB_TOOL_NAME) && d.contains("GET") && d.contains("POST") && d.contains("tool list")
+        );
     }
 
     #[test]
     fn templated_route_detection_and_schema_merging() {
         for (route, want) in [
-            ("ws/{id}:rowCreate", true), ("ws/{id}/tables/{id}:cellSet", true),
-            ("ws/m11fixture:rowCreate", false), ("demo:shout", false), (":bulkImport", false), ("demo/{}:go", false),
+            ("ws/{id}:rowCreate", true),
+            ("ws/{id}/tables/{id}:cellSet", true),
+            ("ws/m11fixture:rowCreate", false),
+            ("demo:shout", false),
+            (":bulkImport", false),
+            ("demo/{}:go", false),
         ] {
             assert_eq!(route_is_templated(route), want, "{route}");
         }
@@ -2861,7 +2973,11 @@ mod tests {
 
         let exact = doc_with_routes(&[("demo:shout", VerbKind::Function)]);
         let e_tool = &build_catalog(&[hd(0, "default", &exact)], false, true, true).tools[0];
-        assert!(e_tool.input_schema.get("properties").and_then(Value::as_object).is_none_or(|p| !p.contains_key(PATH_PARAM_ARG_NAME)));
+        assert!(e_tool
+            .input_schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .is_none_or(|p| !p.contains_key(PATH_PARAM_ARG_NAME)));
         assert!(e_tool.input_schema.get("required").is_none());
 
         // OpenAPI enrichment merges required __path alongside verb's own fields.
@@ -2873,10 +2989,17 @@ mod tests {
                 }}}}
             }}}
         }));
-        let enriched = &build_catalog(&[HostDiscovery { host: 0, name: "default", doc: &tmpl, schemas: Some(&oa) }], false, true, true).tools[0];
+        let enriched = &build_catalog(
+            &[HostDiscovery { host: 0, name: "default", doc: &tmpl, schemas: Some(&oa) }],
+            false,
+            true,
+            true,
+        )
+        .tools[0];
         assert_eq!(enriched.input_schema["properties"]["table"]["type"], json!("string"));
         assert_eq!(enriched.input_schema["properties"][PATH_PARAM_ARG_NAME]["type"], json!("string"));
-        let req: Vec<&str> = enriched.input_schema["required"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        let req: Vec<&str> =
+            enriched.input_schema["required"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
         assert!(req.contains(&"table") && req.contains(&PATH_PARAM_ARG_NAME));
 
         let mut props = serde_json::Map::new();
@@ -2898,14 +3021,21 @@ mod tests {
 
         let mut rep = serde_json::Map::new();
         rep.insert(PATH_PARAM_ARG_NAME.into(), json!("ws/acme/tables/t2"));
-        assert_eq!(resolve_templated_route("ws/{id}/tables/{id}:cellSet", Some(rep)).unwrap().0, "ws/acme/tables/t2:cellSet");
+        assert_eq!(
+            resolve_templated_route("ws/{id}/tables/{id}:cellSet", Some(rep)).unwrap().0,
+            "ws/acme/tables/t2:cellSet"
+        );
 
         let cases: &[(&str, Option<JsonObject>, &[&str])] = &[
             ("no args", None, &["ws/{id}:rowCreate", PATH_PARAM_ARG_NAME]),
             ("missing key", args_map(json!({"table": "t1"})), &["ws/{id}:rowCreate"]),
             ("non-string", args_map(json!({"__path": 42})), &[]),
             ("empty string", args_map(json!({"__path": ""})), &[]),
-            ("mismatched segments", args_map(json!({"__path": "ws/acme/extra"})), &["ws/acme/extra", "ws/{id}:rowCreate"]),
+            (
+                "mismatched segments",
+                args_map(json!({"__path": "ws/acme/extra"})),
+                &["ws/acme/extra", "ws/{id}:rowCreate"],
+            ),
         ];
         for (label, input, needles) in cases {
             let err = resolve_templated_route("ws/{id}:rowCreate", input.clone()).expect_err(label);
@@ -2916,7 +3046,8 @@ mod tests {
         }
     }
 
-    const READ_TOOLS: [&str; 6] = ["get_verb", "verb_history", "get_policy", "host_features", "list_registrations", "get_operation"];
+    const READ_TOOLS: [&str; 6] =
+        ["get_verb", "verb_history", "get_policy", "host_features", "list_registrations", "get_operation"];
     const ADMIN_TOOLS: [&str; 2] = ["set_verb_policy", "set_verb_props"];
     const REGISTRATION_TOOLS: [&str; 3] = ["create_schedule", "create_subscription", "delete_registration"];
     const GATED_ARGS: [&str; 3] = ["runs_as", "invoker", "exec"];
@@ -2925,21 +3056,41 @@ mod tests {
     fn m9_flag_matrix_read_admin_rollback_and_blob_gating() {
         let rich = rich_doc();
         let closed = names(&build_catalog_with_gates(&[hd(0, "default", &rich)], false, &all_closed()));
-        for t in READ_TOOLS { assert!(closed.iter().any(|n| n == t), "{t} always listed"); }
-        for t in ADMIN_TOOLS.iter().chain(REGISTRATION_TOOLS.iter()).chain(["put_blob", "get_blob", "rollback_verb"].iter()) {
+        for t in READ_TOOLS {
+            assert!(closed.iter().any(|n| n == t), "{t} always listed");
+        }
+        for t in
+            ADMIN_TOOLS.iter().chain(REGISTRATION_TOOLS.iter()).chain(["put_blob", "get_blob", "rollback_verb"].iter())
+        {
             assert!(!closed.iter().any(|n| n == t), "{t} closed");
         }
 
-        let admin = names(&build_catalog_with_gates(&[hd(0, "default", &rich)], false, &Gates { allow_verb_admin: true, ..all_closed() }));
-        for t in ADMIN_TOOLS { assert!(admin.iter().any(|n| n == t), "{t}"); }
-        for t in REGISTRATION_TOOLS.iter().chain(["put_blob", "get_blob"].iter()) { assert!(!admin.iter().any(|n| n == t), "{t}"); }
+        let admin = names(&build_catalog_with_gates(
+            &[hd(0, "default", &rich)],
+            false,
+            &Gates { allow_verb_admin: true, ..all_closed() },
+        ));
+        for t in ADMIN_TOOLS {
+            assert!(admin.iter().any(|n| n == t), "{t}");
+        }
+        for t in REGISTRATION_TOOLS.iter().chain(["put_blob", "get_blob"].iter()) {
+            assert!(!admin.iter().any(|n| n == t), "{t}");
+        }
 
-        let deploy_only = names(&build_catalog_with_gates(&[hd(0, "default", &rich)], false, &Gates { allow_deploy: true, ..all_closed() }));
+        let deploy_only = names(&build_catalog_with_gates(
+            &[hd(0, "default", &rich)],
+            false,
+            &Gates { allow_deploy: true, ..all_closed() },
+        ));
         assert!(deploy_only.iter().any(|n| n == "rollback_verb"));
 
         // get_blob overwrite follows allow_data_writes.
         for allow_data_writes in [false, true] {
-            let cat = build_catalog_with_gates(&[hd(0, "default", &rich)], false, &Gates { allow_data_writes, file_root: true, ..all_closed() });
+            let cat = build_catalog_with_gates(
+                &[hd(0, "default", &rich)],
+                false,
+                &Gates { allow_data_writes, file_root: true, ..all_closed() },
+            );
             let t = find_tool(&cat, "get_blob");
             let listed = t.input_schema["properties"].as_object().is_some_and(|p| p.contains_key("overwrite"));
             let desc = t.description.as_deref().unwrap_or_default();
@@ -2948,9 +3099,17 @@ mod tests {
         }
 
         // Blob tools follow file_root + allow_data_writes + binary-values (single and multi-host).
-        let root_only = names(&build_catalog_with_gates(&[hd(0, "default", &rich)], false, &Gates { file_root: true, ..all_closed() }));
+        let root_only = names(&build_catalog_with_gates(
+            &[hd(0, "default", &rich)],
+            false,
+            &Gates { file_root: true, ..all_closed() },
+        ));
         assert!(root_only.iter().any(|n| n == "get_blob") && !root_only.iter().any(|n| n == "put_blob"));
-        let writes_only = names(&build_catalog_with_gates(&[hd(0, "default", &rich)], false, &Gates { allow_data_writes: true, ..all_closed() }));
+        let writes_only = names(&build_catalog_with_gates(
+            &[hd(0, "default", &rich)],
+            false,
+            &Gates { allow_data_writes: true, ..all_closed() },
+        ));
         assert!(!writes_only.iter().any(|n| n == "put_blob" || n == "get_blob"));
 
         let both = Gates { file_root: true, allow_data_writes: true, ..all_closed() };
@@ -2969,24 +3128,40 @@ mod tests {
         let put_b = find_tool(&with_bin, "put_blob");
         let get_b = find_tool(&with_bin, "get_blob");
         for k in ["path", "file", "content_type"] {
-            assert!(put_b.input_schema["properties"].get(k).is_some() && put_b.input_schema["required"].as_array().unwrap().iter().any(|v| v == k), "put_blob {k}");
+            assert!(
+                put_b.input_schema["properties"].get(k).is_some()
+                    && put_b.input_schema["required"].as_array().unwrap().iter().any(|v| v == k),
+                "put_blob {k}"
+            );
         }
         for k in ["path", "file", "overwrite", "inline"] {
             assert!(get_b.input_schema["properties"].get(k).is_some(), "get_blob {k}");
         }
-        let get_req: Vec<&str> = get_b.input_schema["required"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
-        assert!(get_req.contains(&"path") && get_req.contains(&"file") && !get_req.contains(&"inline") && !get_req.contains(&"overwrite"));
+        let get_req: Vec<&str> =
+            get_b.input_schema["required"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(
+            get_req.contains(&"path")
+                && get_req.contains(&"file")
+                && !get_req.contains(&"inline")
+                && !get_req.contains(&"overwrite")
+        );
     }
 
     #[test]
     fn m9_registration_and_operation_tools_gating_and_schemas() {
         let rich = rich_doc();
         let reg = names(&build_catalog_with_gates(&[hd(0, "default", &rich)], false, &registrations_open()));
-        for t in REGISTRATION_TOOLS { assert!(reg.iter().any(|n| n == t), "{t}"); }
-        for t in ADMIN_TOOLS.iter().chain(["put_blob", "get_blob"].iter()) { assert!(!reg.iter().any(|n| n == t), "{t}"); }
+        for t in REGISTRATION_TOOLS {
+            assert!(reg.iter().any(|n| n == t), "{t}");
+        }
+        for t in ADMIN_TOOLS.iter().chain(["put_blob", "get_blob"].iter()) {
+            assert!(!reg.iter().any(|n| n == t), "{t}");
+        }
 
         let no_feat = names_for(&["data-plane"], &registrations_open());
-        for t in ["create_schedule", "create_subscription", "list_registrations", "get_operation", "delete_registration"] {
+        for t in
+            ["create_schedule", "create_subscription", "list_registrations", "get_operation", "delete_registration"]
+        {
             assert!(!no_feat.iter().any(|n| n == t), "{t} without feature");
         }
         let bare_closed = names_for(&["data-plane"], &all_closed());
@@ -2996,11 +3171,18 @@ mod tests {
 
         // Per-feature registration listing (and SSE event-subscriptions is NOT verb-subscriptions).
         let all5 = names_for(&["schedules", "verb-subscriptions", "async-operations"], &registrations_open());
-        for t in ["create_schedule", "create_subscription", "delete_registration", "list_registrations", "get_operation"] {
+        for t in
+            ["create_schedule", "create_subscription", "delete_registration", "list_registrations", "get_operation"]
+        {
             assert!(all5.iter().any(|n| n == t), "{t}");
         }
         let sched = names_for(&["schedules"], &registrations_open());
-        assert!(sched.iter().any(|n| n == "create_schedule") && !sched.iter().any(|n| n == "create_subscription") && sched.iter().any(|n| n == "delete_registration") && sched.iter().any(|n| n == "list_registrations"));
+        assert!(
+            sched.iter().any(|n| n == "create_schedule")
+                && !sched.iter().any(|n| n == "create_subscription")
+                && sched.iter().any(|n| n == "delete_registration")
+                && sched.iter().any(|n| n == "list_registrations")
+        );
         let subs = names_for(&["verb-subscriptions"], &registrations_open());
         assert!(subs.iter().any(|n| n == "create_subscription") && !subs.iter().any(|n| n == "create_schedule"));
         assert!(!names_for(&["event-subscriptions"], &registrations_open()).iter().any(|n| n == "create_subscription"));
@@ -3012,14 +3194,23 @@ mod tests {
         // Registration & operation schemas + get_operation description.
         let cat = build_catalog_with_gates(&[hd(0, "default", &rich)], false, &registrations_open());
         let sched_t = find_tool(&cat, "create_schedule");
-        assert!(sched_t.input_schema["properties"].get("target").is_some() && sched_t.input_schema["properties"].get("intervalSeconds").is_some());
+        assert!(
+            sched_t.input_schema["properties"].get("target").is_some()
+                && sched_t.input_schema["properties"].get("intervalSeconds").is_some()
+        );
         assert_eq!(sched_t.input_schema["required"], json!(["target", "intervalSeconds"]));
         let sub_t = find_tool(&cat, "create_subscription");
-        for k in ["topic", "target", "event"] { assert!(sub_t.input_schema["properties"].get(k).is_some(), "{k}"); }
-        let sub_req: Vec<&str> = sub_t.input_schema["required"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        for k in ["topic", "target", "event"] {
+            assert!(sub_t.input_schema["properties"].get(k).is_some(), "{k}");
+        }
+        let sub_req: Vec<&str> =
+            sub_t.input_schema["required"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
         assert!(sub_req.contains(&"topic") && sub_req.contains(&"target") && !sub_req.contains(&"event"));
         let del_t = find_tool(&cat, "delete_registration");
-        assert!(del_t.input_schema["properties"].get("id").is_some() && del_t.input_schema["properties"].get("kind").is_some());
+        assert!(
+            del_t.input_schema["properties"].get("id").is_some()
+                && del_t.input_schema["properties"].get("kind").is_some()
+        );
         assert_eq!(del_t.input_schema["required"], json!(["id", "kind"]));
         let op_t = find_tool(&cat, "get_operation");
         assert_eq!(op_t.input_schema["required"], json!(["id"]));
@@ -3030,26 +3221,46 @@ mod tests {
     #[test]
     fn m9_deploy_verb_options_and_verb_admin_schemas() {
         let rich = rich_doc();
-        let dep_only = build_catalog_with_gates(&[hd(0, "default", &rich)], false, &Gates { allow_deploy: true, ..all_closed() });
+        let dep_only =
+            build_catalog_with_gates(&[hd(0, "default", &rich)], false, &Gates { allow_deploy: true, ..all_closed() });
         let props = deploy_properties(&dep_only);
-        for key in GATED_ARGS { assert!(!props.contains_key(key), "'{key}' leaked"); }
-        for key in ["object", "verb", "kind", "source", "description", "if_match"] { assert!(props.contains_key(key), "{key}"); }
+        for key in GATED_ARGS {
+            assert!(!props.contains_key(key), "'{key}' leaked");
+        }
+        for key in ["object", "verb", "kind", "source", "description", "if_match"] {
+            assert!(props.contains_key(key), "{key}");
+        }
         for key in ["fuel", "mem_mb", "wall_ms"] {
             assert_eq!(props[key]["type"], "integer", "{key}");
             assert!(props[key].get("minimum").is_some(), "{key}");
         }
-        for key in ["compose", "object_data", "event", "llm"] { assert_eq!(props[key]["enum"], json!(["deny"]), "{key}"); }
+        for key in ["compose", "object_data", "event", "llm"] {
+            assert_eq!(props[key]["enum"], json!(["deny"]), "{key}");
+        }
         assert_eq!(props["requires"]["type"], "array");
         assert_eq!(props["requires"]["items"]["type"], "string");
         let im_desc = props["if_match"]["description"].as_str().unwrap();
         let im_low = im_desc.to_lowercase();
-        assert!(im_low.contains("redeploy") && im_low.contains("only") && (im_low.contains("new route") || im_low.contains("new verb")));
-        assert!(!im_desc.contains("If-Match: the redeploy") && !im_low.contains("if-match: the ") && im_desc.trim_start().starts_with(|c: char| c.is_uppercase()));
+        assert!(
+            im_low.contains("redeploy")
+                && im_low.contains("only")
+                && (im_low.contains("new route") || im_low.contains("new verb"))
+        );
+        assert!(
+            !im_desc.contains("If-Match: the redeploy")
+                && !im_low.contains("if-match: the ")
+                && im_desc.trim_start().starts_with(|c: char| c.is_uppercase())
+        );
 
         let open = build_catalog_with_gates(&[hd(0, "default", &rich)], false, &all_open());
         let oprops = deploy_properties(&open);
-        for key in GATED_ARGS { assert!(oprops.contains_key(key), "{key}"); }
-        assert_eq!(find_tool(&open, DEPLOY_VERB_TOOL_NAME).input_schema.get("additionalProperties"), Some(&Value::Bool(false)));
+        for key in GATED_ARGS {
+            assert!(oprops.contains_key(key), "{key}");
+        }
+        assert_eq!(
+            find_tool(&open, DEPLOY_VERB_TOOL_NAME).input_schema.get("additionalProperties"),
+            Some(&Value::Bool(false))
+        );
         assert_eq!(oprops["runs_as"]["enum"], json!(["owner", "caller"]));
         assert_eq!(oprops["invoker"]["type"], "boolean");
         assert_eq!(oprops["exec"]["enum"], json!(["public", "owner"]));
@@ -3058,21 +3269,49 @@ mod tests {
 
         // Verb admin & policy schemas.
         let (k, r, p) = schema_of("get_verb");
-        assert_eq!((k, r, p["source"]["type"].clone()), (strings(&["object", "source", "verb"]), strings(&["object", "verb"]), json!("boolean")));
+        assert_eq!(
+            (k, r, p["source"]["type"].clone()),
+            (strings(&["object", "source", "verb"]), strings(&["object", "verb"]), json!("boolean"))
+        );
         let (k, r, _) = schema_of("verb_history");
         assert_eq!((k, r), (strings(&["object", "verb"]), strings(&["object", "verb"])));
         let (k, r, p) = schema_of("rollback_verb");
-        assert_eq!((k, r), (strings(&["object", "sha256", "sourceMediaType", "sourceSha256", "verb"]), strings(&["object", "sha256", "verb"])));
-        for f in ["sha256", "sourceSha256", "sourceMediaType"] { assert_eq!(p[f]["type"], "string", "{f}"); }
+        assert_eq!(
+            (k, r),
+            (
+                strings(&["object", "sha256", "sourceMediaType", "sourceSha256", "verb"]),
+                strings(&["object", "sha256", "verb"])
+            )
+        );
+        for f in ["sha256", "sourceSha256", "sourceMediaType"] {
+            assert_eq!(p[f]["type"], "string", "{f}");
+        }
 
         let (k, r, p) = schema_of("set_verb_policy");
-        assert_eq!((k, r, p["policy"]["type"].clone()), (strings(&["object", "policy", "verb"]), strings(&["object", "policy", "verb"]), json!("object")));
-        assert!(find_tool(&open, "set_verb_policy").description.as_deref().unwrap().to_lowercase().contains("keeps its current value"));
+        assert_eq!(
+            (k, r, p["policy"]["type"].clone()),
+            (strings(&["object", "policy", "verb"]), strings(&["object", "policy", "verb"]), json!("object"))
+        );
+        assert!(find_tool(&open, "set_verb_policy")
+            .description
+            .as_deref()
+            .unwrap()
+            .to_lowercase()
+            .contains("keeps its current value"));
         let pp = p["policy"]["properties"].as_object().unwrap();
-        for a in ["read", "execute", "write"] { assert!(pp.contains_key(a), "{a}"); }
+        for a in ["read", "execute", "write"] {
+            assert!(pp.contains_key(a), "{a}");
+        }
 
         let (k, r, p) = schema_of("set_verb_props");
-        assert_eq!((k, r, p["dataProperties"]["type"].clone()), (strings(&["dataProperties", "object", "verb"]), strings(&["dataProperties", "object", "verb"]), json!("array")));
+        assert_eq!(
+            (k, r, p["dataProperties"]["type"].clone()),
+            (
+                strings(&["dataProperties", "object", "verb"]),
+                strings(&["dataProperties", "object", "verb"]),
+                json!("array")
+            )
+        );
         let item = &p["dataProperties"]["items"];
         assert_eq!(item["additionalProperties"], false);
         let mut members: Vec<&str> = item["properties"].as_object().unwrap().keys().map(String::as_str).collect();
@@ -3085,9 +3324,24 @@ mod tests {
         assert_eq!((k, r, p["raw"]["type"].clone()), (strings(&["path", "raw"]), strings(&["path"]), json!("boolean")));
 
         // if_match offered only where host enforces it.
-        let has_im = |name: &str| find_tool(&open, name).input_schema["properties"].as_object().is_some_and(|m| m.contains_key("if_match"));
-        for name in ["put_object", "delete_object", "deploy_verb"] { assert!(has_im(name), "{name}"); }
-        for name in ["delete_verb", "rollback_verb", "set_verb_policy", "set_verb_props", "get_object", "list_objects", "invoke_verb", "get_verb", "verb_history", "get_policy"] {
+        let has_im = |name: &str| {
+            find_tool(&open, name).input_schema["properties"].as_object().is_some_and(|m| m.contains_key("if_match"))
+        };
+        for name in ["put_object", "delete_object", "deploy_verb"] {
+            assert!(has_im(name), "{name}");
+        }
+        for name in [
+            "delete_verb",
+            "rollback_verb",
+            "set_verb_policy",
+            "set_verb_props",
+            "get_object",
+            "list_objects",
+            "invoke_verb",
+            "get_verb",
+            "verb_history",
+            "get_policy",
+        ] {
             assert!(!has_im(name), "{name}");
         }
     }
@@ -3098,11 +3352,16 @@ mod tests {
         let without = rich_doc();
 
         for (tool, facet) in [
-            ("delete_verb", "code"), ("rollback_verb", "code"),
-            ("set_verb_policy", "policy"), ("set_verb_props", "props"),
+            ("delete_verb", "code"),
+            ("rollback_verb", "code"),
+            ("set_verb_policy", "policy"),
+            ("set_verb_props", "props"),
         ] {
             let d = props_of(&with, tool)["if_match"]["description"].as_str().unwrap().to_string();
-            assert!(d.contains(VERB_COND) && d.contains("get_verb") && d.contains(&format!("etags.{facet}")), "{tool}: {d}");
+            assert!(
+                d.contains(VERB_COND) && d.contains("get_verb") && d.contains(&format!("etags.{facet}")),
+                "{tool}: {d}"
+            );
             assert!(!props_of(&without, tool).contains_key("if_match"), "{tool} absent without token");
         }
         let rb_d = props_of(&with, "rollback_verb")["if_match"]["description"].as_str().unwrap().to_lowercase();
@@ -3116,7 +3375,15 @@ mod tests {
         assert!(!props_of(&without, "deploy_verb").contains_key("if_none_match"));
 
         let dim = dep_p["if_match"]["description"].as_str().unwrap();
-        assert!(dim.contains("PUT") && dim.contains(VERB_COND) && dim.contains("refuses If-Match") && !dim.contains("ignores") && dim.contains("get_verb") && dim.contains("etags.code"), "{dim}");
+        assert!(
+            dim.contains("PUT")
+                && dim.contains(VERB_COND)
+                && dim.contains("refuses If-Match")
+                && !dim.contains("ignores")
+                && dim.contains("get_verb")
+                && dim.contains("etags.code"),
+            "{dim}"
+        );
 
         let cat = build_catalog_with_gates(&[hd(0, "default", &with)], false, &all_open());
         let gv_d = find_tool(&cat, "get_verb").description.as_deref().unwrap();
@@ -3124,7 +3391,12 @@ mod tests {
 
         let multi = build_catalog_with_gates(&[hd(0, "a", &without), hd(1, "b", &with)], true, &all_open());
         for tool in ["delete_verb", "rollback_verb", "set_verb_policy", "set_verb_props"] {
-            assert!(find_tool(&multi, tool).input_schema["properties"].as_object().is_some_and(|p| p.contains_key("if_match")), "{tool}");
+            assert!(
+                find_tool(&multi, tool).input_schema["properties"]
+                    .as_object()
+                    .is_some_and(|p| p.contains_key("if_match")),
+                "{tool}"
+            );
         }
     }
 
@@ -3146,10 +3418,20 @@ mod tests {
         let ann = t.annotations.as_ref().unwrap();
         assert_eq!((ann.read_only_hint, ann.idempotent_hint), (Some(true), Some(true)));
         let d = t.description.as_deref().unwrap();
-        assert!(d.contains("meta=provenance") && d.contains("created") && d.contains("updated") && d.contains("actor") && d.contains("either may carry `actor`"), "{d}");
+        assert!(
+            d.contains("meta=provenance")
+                && d.contains("created")
+                && d.contains("updated")
+                && d.contains("actor")
+                && d.contains("either may carry `actor`"),
+            "{d}"
+        );
 
         let multi = build_catalog_with_gates(&[hd(0, "alpha", &doc), hd(1, "beta", &doc)], true, &all_closed());
-        assert!(find_tool(&multi, "get_provenance").input_schema["properties"].as_object().unwrap().contains_key("host"));
+        assert!(find_tool(&multi, "get_provenance").input_schema["properties"]
+            .as_object()
+            .unwrap()
+            .contains_key("host"));
 
         let open = build_catalog_with_gates(&[hd(0, "default", &rich_doc())], false, &all_open());
         for (tool, field) in [("get_verb", "boundVia"), ("verb_history", "deployedVia")] {
@@ -3163,7 +3445,9 @@ mod tests {
     const URI: &str = "http://127.0.0.1:8080/v1/art/x";
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\xff\xfe";
 
-    fn b64(bytes: &[u8]) -> String { restact::cmdargs::base64_encode(bytes) }
+    fn b64(bytes: &[u8]) -> String {
+        restact::cmdargs::base64_encode(bytes)
+    }
 
     fn only_text(r: &CallToolResult) -> &str {
         assert_eq!(r.content.len(), 1, "{r:?}");
@@ -3197,19 +3481,30 @@ mod tests {
         for ct in ["image/png", "Image/PNG; x=1"] {
             let r = body_result(PNG, Some(ct), URI);
             let img = r.content[0].as_image().expect("image");
-            assert_eq!((img.mime_type.as_str(), img.data.as_str(), &r.structured_content, r.is_error), ("image/png", b64(PNG).as_str(), &None, Some(false)));
+            assert_eq!(
+                (img.mime_type.as_str(), img.data.as_str(), &r.structured_content, r.is_error),
+                ("image/png", b64(PNG).as_str(), &None, Some(false))
+            );
         }
         let ar = body_result(b"RIFF\xff\xfe", Some("audio/wav"), URI);
         let a = ar.content[0].as_audio().expect("audio");
         assert_eq!((a.mime_type.as_str(), a.data.as_str()), ("audio/wav", b64(b"RIFF\xff\xfe").as_str()));
-        assert_blob(&body_result(b"%PDF-1.7\xff\xfe", Some("application/pdf; v=1"), URI), b"%PDF-1.7\xff\xfe", "application/pdf; v=1");
+        assert_blob(
+            &body_result(b"%PDF-1.7\xff\xfe", Some("application/pdf; v=1"), URI),
+            b"%PDF-1.7\xff\xfe",
+            "application/pdf; v=1",
+        );
 
         // Text verbatim & invalid UTF-8 declared text -> blob.
         let t1 = body_result(b"42", Some("text/plain"), URI);
         assert_eq!((only_text(&t1), &t1.structured_content), ("42", &None));
         let t2 = body_result(b"  {\"a\": 1}\n", Some("text/plain; charset=utf-8"), URI);
         assert_eq!((only_text(&t2), &t2.structured_content), ("  {\"a\": 1}\n", &None));
-        assert_blob(&body_result(b"caf\xe9", Some("text/plain; charset=utf-8"), URI), b"caf\xe9", "text/plain; charset=utf-8");
+        assert_blob(
+            &body_result(b"caf\xe9", Some("text/plain; charset=utf-8"), URI),
+            b"caf\xe9",
+            "text/plain; charset=utf-8",
+        );
 
         // JSON object, non-object JSON, duplicate keys, unparseable JSON.
         for ct in ["application/json", "application/problem+json; charset=utf-8"] {
@@ -3255,7 +3550,10 @@ mod tests {
         assert_ne!(rraw.is_error, Some(true));
         assert_eq!(rraw.structured_content, Some(json!({"$raw": "x"})));
         let rok = object_output_result(b"{ \"a\": 1 }", Some("application/json"), "demo:x");
-        assert_eq!((rok.is_error, &rok.structured_content, only_text(&rok)), (Some(false), &Some(json!({"a": 1})), "{ \"a\": 1 }"));
+        assert_eq!(
+            (rok.is_error, &rok.structured_content, only_text(&rok)),
+            (Some(false), &Some(json!({"a": 1})), "{ \"a\": 1 }")
+        );
 
         let dec = doc_with_declared("demo:d", None, Some(json!({"type": "object"})));
         assert!(build_catalog(&[hd(0, "default", &dec)], false, true, true).by_name["demo__d"].declared_output_schema);
@@ -3263,21 +3561,39 @@ mod tests {
         assert!(!build_catalog(&[hd(0, "default", &pln)], false, true, true).by_name["demo__p"].declared_output_schema);
         let idx = schema_index_with_docs_summarize();
         let oa = doc_with_declared("docs:summarize", None, None);
-        let ocat = build_catalog(&[HostDiscovery { host: 0, name: "default", doc: &oa, schemas: Some(&idx) }], false, true, true);
+        let ocat = build_catalog(
+            &[HostDiscovery { host: 0, name: "default", doc: &oa, schemas: Some(&idx) }],
+            false,
+            true,
+            true,
+        );
         assert!(ocat.tools[0].output_schema.is_some() && !ocat.by_name["docs__summarize"].declared_output_schema);
         let non_obj = doc_with_declared("demo:s", None, Some(json!({"type": "string"})));
-        assert!(!build_catalog(&[hd(0, "default", &non_obj)], false, true, true).by_name["demo__s"].declared_output_schema);
+        assert!(
+            !build_catalog(&[hd(0, "default", &non_obj)], false, true, true).by_name["demo__s"].declared_output_schema
+        );
     }
 
     #[test]
     fn declared_schemas_wrapping_relocation_and_precedence() {
         // Object-rooted verbatim & keeps refs; undeclared stays permissive.
         let obj_s = json!({"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]});
-        let c = build_catalog(&[hd(0, "default", &doc_with_declared("demo:find", Some(obj_s.clone()), None))], false, true, true);
+        let c = build_catalog(
+            &[hd(0, "default", &doc_with_declared("demo:find", Some(obj_s.clone()), None))],
+            false,
+            true,
+            true,
+        );
         assert_eq!((tool_input(find_tool(&c, "demo__find")), c.by_name["demo__find"].wrapped_input), (obj_s, false));
 
-        let ref_obj = json!({"type": "object", "properties": {"a": {"$ref": "#/$defs/A"}}, "$defs": {"A": {"type": "string"}}});
-        let c = build_catalog(&[hd(0, "default", &doc_with_declared("demo:keep", Some(ref_obj.clone()), None))], false, true, true);
+        let ref_obj =
+            json!({"type": "object", "properties": {"a": {"$ref": "#/$defs/A"}}, "$defs": {"A": {"type": "string"}}});
+        let c = build_catalog(
+            &[hd(0, "default", &doc_with_declared("demo:keep", Some(ref_obj.clone()), None))],
+            false,
+            true,
+            true,
+        );
         assert_eq!(tool_input(find_tool(&c, "demo__keep")), ref_obj);
 
         let c = build_catalog(&[hd(0, "default", &doc_with_declared("demo:plain", None, None))], false, true, true);
@@ -3285,34 +3601,80 @@ mod tests {
         assert!(c.tools[0].output_schema.is_none() && !c.by_name["demo__plain"].wrapped_input);
 
         // Non-object roots wrapped under {input}; $schema dropped; pointer & root # refs relocated.
-        let str_c = build_catalog(&[hd(0, "default", &doc_with_declared("demo:echo", Some(json!({"type": "string"})), None))], false, true, true);
-        assert_eq!(tool_input(find_tool(&str_c, "demo__echo")), json!({"type": "object", "properties": {"input": {"type": "string"}}, "required": ["input"], "additionalProperties": false}));
+        let str_c = build_catalog(
+            &[hd(0, "default", &doc_with_declared("demo:echo", Some(json!({"type": "string"})), None))],
+            false,
+            true,
+            true,
+        );
+        assert_eq!(
+            tool_input(find_tool(&str_c, "demo__echo")),
+            json!({"type": "object", "properties": {"input": {"type": "string"}}, "required": ["input"], "additionalProperties": false})
+        );
         assert!(str_c.by_name["demo__echo"].wrapped_input);
 
-        for (i, schema) in [json!(true), json!({"type": ["object", "null"]}), json!({"properties": {"a": {"type": "string"}}})].into_iter().enumerate() {
+        for (i, schema) in
+            [json!(true), json!({"type": ["object", "null"]}), json!({"properties": {"a": {"type": "string"}}})]
+                .into_iter()
+                .enumerate()
+        {
             let route = format!("demo:w{i}");
             let name = format!("demo__w{i}");
-            let cat = build_catalog(&[hd(0, "default", &doc_with_declared(&route, Some(schema.clone()), None))], false, true, true);
+            let cat = build_catalog(
+                &[hd(0, "default", &doc_with_declared(&route, Some(schema.clone()), None))],
+                false,
+                true,
+                true,
+            );
             assert_eq!(tool_input(find_tool(&cat, &name))["properties"]["input"], schema, "{schema}");
             assert_eq!(tool_input(find_tool(&cat, &name))["required"], json!(["input"]));
             assert!(cat.by_name[&name].wrapped_input);
         }
-        assert_eq!(wrap_input_schema(&json!({"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "string"}))["properties"]["input"], json!({"type": "string"}));
+        assert_eq!(
+            wrap_input_schema(&json!({"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "string"}))
+                ["properties"]["input"],
+            json!({"type": "string"})
+        );
 
         let arr_ref = json!({"type": "array", "items": {"$ref": "#/$defs/I"}, "$defs": {"I": {"type": "object", "properties": {"n": {"$ref": "#/$defs/N"}}}, "N": {"type": "integer"}}});
-        let mc = build_catalog(&[hd(0, "default", &doc_with_declared("demo:many", Some(arr_ref), None))], false, true, true);
+        let mc =
+            build_catalog(&[hd(0, "default", &doc_with_declared("demo:many", Some(arr_ref), None))], false, true, true);
         let mi = &tool_input(find_tool(&mc, "demo__many"))["properties"]["input"];
         assert_eq!(mi["items"]["$ref"], "#/properties/input/$defs/I");
         assert_eq!(mi["$defs"]["I"]["properties"]["n"]["$ref"], "#/properties/input/$defs/N");
         assert_eq!(mi["$defs"]["N"], json!({"type": "integer"}));
 
-        let rec_c = build_catalog(&[hd(0, "default", &doc_with_declared("demo:rec", Some(json!({"type": ["array", "null"], "items": {"$ref": "#"}})), None))], false, true, true);
-        assert_eq!(tool_input(find_tool(&rec_c, "demo__rec"))["properties"]["input"]["items"]["$ref"], "#/properties/input");
+        let rec_c = build_catalog(
+            &[hd(
+                0,
+                "default",
+                &doc_with_declared("demo:rec", Some(json!({"type": ["array", "null"], "items": {"$ref": "#"}})), None),
+            )],
+            false,
+            true,
+            true,
+        );
+        assert_eq!(
+            tool_input(find_tool(&rec_c, "demo__rec"))["properties"]["input"]["items"]["$ref"],
+            "#/properties/input"
+        );
 
         // relocate_refs keyword coverage.
         let r = || json!({"$ref": "#/x"});
         let want = || json!({"$ref": "#/p/x"});
-        for k in ["items", "contains", "additionalProperties", "propertyNames", "if", "then", "else", "not", "unevaluatedItems", "unevaluatedProperties", "contentSchema"] {
+        for k in [
+            "items",
+            "contains",
+            "additionalProperties",
+            "propertyNames",
+            "if",
+            "then",
+            "else",
+            "not",
+            "unevaluatedItems",
+            "unevaluatedProperties",
+            "contentSchema",
+        ] {
             assert_eq!(relocate_refs(&json!({ k: r() }), "/p"), json!({ k: want() }), "{k}");
         }
         for k in ["$defs", "properties", "patternProperties", "dependentSchemas"] {
@@ -3326,37 +3688,81 @@ mod tests {
         assert_eq!(relocate_refs(&data, "/p"), data);
 
         // Templated route with wrapped schema carries both input and __path.
-        let tc = build_catalog(&[hd(0, "default", &doc_with_declared("ws/{id}:echo", Some(json!({"type": "string"})), None))], false, true, true);
+        let tc = build_catalog(
+            &[hd(0, "default", &doc_with_declared("ws/{id}:echo", Some(json!({"type": "string"})), None))],
+            false,
+            true,
+            true,
+        );
         let ts = tool_input(tc.tools.iter().find(|t| t.name.ends_with("echo")).unwrap());
         let treq: Vec<&str> = ts["required"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
-        assert!(ts["properties"].get("input").is_some() && ts["properties"].get("__path").is_some() && treq.contains(&"input") && treq.contains(&"__path"));
+        assert!(
+            ts["properties"].get("input").is_some()
+                && ts["properties"].get("__path").is_some()
+                && treq.contains(&"input")
+                && treq.contains(&"__path")
+        );
 
         // Precedence over OpenAPI (both halves, per half, object output, non-object output blocks OpenAPI fallback).
         let idx = schema_index_with_docs_summarize();
         let dec_in = json!({"type": "object", "properties": {"topic": {"type": "string"}}});
         let dec_out = json!({"type": "object", "properties": {"words": {"type": "integer"}}});
         let d_both = doc_with_declared("docs:summarize", Some(dec_in.clone()), Some(dec_out.clone()));
-        let t_both = &build_catalog(&[HostDiscovery { host: 0, name: "default", doc: &d_both, schemas: Some(&idx) }], false, true, true).tools[0];
+        let t_both = &build_catalog(
+            &[HostDiscovery { host: 0, name: "default", doc: &d_both, schemas: Some(&idx) }],
+            false,
+            true,
+            true,
+        )
+        .tools[0];
         assert_eq!(tool_input(t_both), dec_in);
         assert_eq!(Value::Object((**t_both.output_schema.as_ref().unwrap()).clone()), dec_out);
 
         let d_half = doc_with_declared("docs:summarize", Some(dec_in.clone()), None);
-        let t_half = &build_catalog(&[HostDiscovery { host: 0, name: "default", doc: &d_half, schemas: Some(&idx) }], false, true, true).tools[0];
+        let t_half = &build_catalog(
+            &[HostDiscovery { host: 0, name: "default", doc: &d_half, schemas: Some(&idx) }],
+            false,
+            true,
+            true,
+        )
+        .tools[0];
         assert_eq!(tool_input(t_half), dec_in);
         assert!(t_half.output_schema.as_ref().unwrap()["properties"].get("summary").is_some());
 
         let d_out = doc_with_declared("demo:count", None, Some(dec_out.clone()));
-        assert_eq!(Value::Object((**build_catalog(&[hd(0, "default", &d_out)], false, true, true).tools[0].output_schema.as_ref().unwrap()).clone()), dec_out);
+        assert_eq!(
+            Value::Object(
+                (**build_catalog(&[hd(0, "default", &d_out)], false, true, true).tools[0]
+                    .output_schema
+                    .as_ref()
+                    .unwrap())
+                .clone()
+            ),
+            dec_out
+        );
 
-        let d_arr = doc_with_declared("docs:summarize", None, Some(json!({"type": "array", "items": {"type": "string"}})));
-        assert!(build_catalog(&[HostDiscovery { host: 0, name: "default", doc: &d_arr, schemas: Some(&idx) }], false, true, true).tools[0].output_schema.is_none());
+        let d_arr =
+            doc_with_declared("docs:summarize", None, Some(json!({"type": "array", "items": {"type": "string"}})));
+        assert!(build_catalog(
+            &[HostDiscovery { host: 0, name: "default", doc: &d_arr, schemas: Some(&idx) }],
+            false,
+            true,
+            true
+        )
+        .tools[0]
+            .output_schema
+            .is_none());
     }
 
     fn http_doc(headers: &[&str], ceiling: Option<&[&str]>, output: Option<Value>) -> DiscoveryDoc {
         let mut go = json!({"name": "go", "kind": "action", "httpVerb": {"requestHeaders": headers, "produces": ["application/json"], "redirects": "none"}});
-        if let Some(o) = output { go["outputSchema"] = o; }
+        if let Some(o) = output {
+            go["outputSchema"] = o;
+        }
         let mut service = json!({"features": ["verb-http-handler", "verb-schemas"]});
-        if let Some(c) = ceiling { service["httpVerbs"] = json!({"requestHeaders": c}); }
+        if let Some(c) = ceiling {
+            service["httpVerbs"] = json!({"requestHeaders": c});
+        }
         serde_json::from_value(json!({"service": service, "verbs": [{"route": "demo:go", "verb": go}, {"route": "demo:plain", "verb": {"name": "plain", "kind": "action"}}]})).unwrap()
     }
 
@@ -3370,17 +3776,26 @@ mod tests {
         let doc = http_doc(&[], None, None);
         let cat = build_catalog(&[hd(0, "default", &doc)], false, true, true);
         let s = out_schema(find_tool(&cat, "demo__go"));
-        assert_eq!((&s["type"], &s["required"], &s["properties"]["status"]["type"], &s["properties"]["location"]["type"]), (&json!("object"), &json!(["status"]), &json!("integer"), &json!("string")));
+        assert_eq!(
+            (&s["type"], &s["required"], &s["properties"]["status"]["type"], &s["properties"]["location"]["type"]),
+            (&json!("object"), &json!(["status"]), &json!("integer"), &json!("string"))
+        );
         let body = &s["properties"]["body"];
         assert!(body == &json!(true) || body.as_object().is_some_and(|o| !o.contains_key("type")));
         assert!(find_tool(&cat, "demo__plain").output_schema.is_none());
         assert!(find_tool(&cat, "demo__go").description.as_deref().unwrap().contains("structuredContent.body"));
 
         // Declared output becomes body schema; refs relocated & $schema dropped.
-        for declared in [json!({"type": "object", "properties": {"n": {"type": "integer"}}}), json!({"type": "array", "items": {"type": "string"}})] {
+        for declared in [
+            json!({"type": "object", "properties": {"n": {"type": "integer"}}}),
+            json!({"type": "array", "items": {"type": "string"}}),
+        ] {
             let c = build_catalog(&[hd(0, "default", &http_doc(&[], None, Some(declared.clone())))], false, true, true);
             let s = out_schema(find_tool(&c, "demo__go"));
-            assert_eq!((&s["type"], &s["required"], &s["properties"]["body"]), (&json!("object"), &json!(["status"]), &declared));
+            assert_eq!(
+                (&s["type"], &s["required"], &s["properties"]["body"]),
+                (&json!("object"), &json!(["status"]), &declared)
+            );
         }
         let ref_dec = json!({"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object", "properties": {"x": {"$ref": "#/$defs/x"}}, "$defs": {"x": {"type": "string"}}});
         let rc = build_catalog(&[hd(0, "default", &http_doc(&[], None, Some(ref_dec)))], false, true, true);
@@ -3390,9 +3805,19 @@ mod tests {
 
         // Header ceiling annotation.
         let note = "always 501 on this host";
-        let out_c = build_catalog(&[hd(0, "default", &http_doc(&["accept", "x-tenant"], Some(&["accept"]), None))], false, true, true);
+        let out_c = build_catalog(
+            &[hd(0, "default", &http_doc(&["accept", "x-tenant"], Some(&["accept"]), None))],
+            false,
+            true,
+            true,
+        );
         assert!(find_tool(&out_c, "demo__go").description.as_deref().unwrap().contains(note));
-        for (headers, ceiling) in [(&["accept"][..], Some(&["accept"][..])), (&["Accept"][..], Some(&["accept"][..])), (&["x-tenant"][..], None), (&[][..], Some(&[][..]))] {
+        for (headers, ceiling) in [
+            (&["accept"][..], Some(&["accept"][..])),
+            (&["Accept"][..], Some(&["accept"][..])),
+            (&["x-tenant"][..], None),
+            (&[][..], Some(&[][..])),
+        ] {
             let c = build_catalog(&[hd(0, "default", &http_doc(headers, ceiling, None))], false, true, true);
             assert!(!find_tool(&c, "demo__go").description.as_deref().unwrap().contains(note), "{headers:?}");
         }
@@ -3401,13 +3826,24 @@ mod tests {
         let admin_cat = build_catalog_with_gates(&[hd(0, "default", &doc)], false, &all_open());
         let dt = find_tool(&admin_cat, "deploy_verb");
         let dp = &tool_input(dt)["properties"];
-        assert_eq!((&dp["http"]["type"], &dp["redirects"]["enum"], &dp["runs_as"]["enum"]), (&json!("boolean"), &json!(["none", "same-origin", "listed-origins"]), &json!(["owner", "caller"])));
-        for k in ["request_headers", "http_produces"] { assert_eq!((&dp[k]["type"], &dp[k]["items"]["type"]), (&json!("array"), &json!("string"))); }
+        assert_eq!(
+            (&dp["http"]["type"], &dp["redirects"]["enum"], &dp["runs_as"]["enum"]),
+            (&json!("boolean"), &json!(["none", "same-origin", "listed-origins"]), &json!(["owner", "caller"]))
+        );
+        for k in ["request_headers", "http_produces"] {
+            assert_eq!((&dp[k]["type"], &dp[k]["items"]["type"]), (&json!("array"), &json!("string")));
+        }
         let dd = dt.description.as_deref().unwrap();
-        for want in ["HTTP", "http", "redirects", "structuredContent.body"] { assert!(dd.contains(want), "{want}"); }
+        for want in ["HTTP", "http", "redirects", "structuredContent.body"] {
+            assert!(dd.contains(want), "{want}");
+        }
         assert!(dd.contains("llm") && dd.contains("deny"));
 
-        let no_admin = build_catalog_with_gates(&[hd(0, "default", &doc)], false, &Gates { allow_deploy: true, allow_data_writes: true, allow_verb_admin: false, ..Gates::default() });
+        let no_admin = build_catalog_with_gates(
+            &[hd(0, "default", &doc)],
+            false,
+            &Gates { allow_deploy: true, allow_data_writes: true, allow_verb_admin: false, ..Gates::default() },
+        );
         let np = &tool_input(find_tool(&no_admin, "deploy_verb"))["properties"];
         assert!(np.get("runs_as").is_none() && np.get("http").is_some());
 
@@ -3427,8 +3863,14 @@ mod tests {
 
         let wdep = find_tool(&wcat, "deploy_verb");
         let wp = &tool_input(wdep)["properties"];
-        for k in ["verify", "verify_secret"] { assert_eq!(wp[k]["type"], "string"); assert!(wp[k]["description"].is_string()); }
+        for k in ["verify", "verify_secret"] {
+            assert_eq!(wp[k]["type"], "string");
+            assert!(wp[k]["description"].is_string());
+        }
         let wd = wdep.description.as_deref().unwrap();
-        assert!(wd.contains("clearing verify on a verb that runs as its owner also needs runs_as") && wd.contains("verify_secret"));
+        assert!(
+            wd.contains("clearing verify on a verb that runs as its owner also needs runs_as")
+                && wd.contains("verify_secret")
+        );
     }
 }

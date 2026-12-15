@@ -16,8 +16,7 @@ impl Verb for Summarize {
         // The callee must be declared in this verb's allowed call graph at deploy;
         // the host enforces that, the shared budget, and capability attenuation.
         let counted = compose(COUNT, &input)?;
-        let n = String::from_utf8(counted)
-            .map_err(|_| Error::new("compose-bad-output", "callee output not UTF-8"))?;
+        let n = String::from_utf8(counted).map_err(|_| Error::new("compose-bad-output", "callee output not UTF-8"))?;
         Ok(format!("words={n}").into_bytes())
     }
 }

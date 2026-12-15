@@ -62,9 +62,7 @@ impl Drop for DataDirLock {
 
 impl DataDirLock {
     fn write_holder(&self, holder: &str) {
-        let since = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
+        let since = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let line = format!(
             "{}\n",
             serde_json::json!({
@@ -80,8 +78,8 @@ impl DataDirLock {
         // If either step fails, cut the file to nothing so a refusal reads "unknown holder"
         // rather than quoting a stale name. Untested: a failing write on an open, locked
         // descriptor needs a full disk or a fault-injecting filesystem.
-        let written = self.file.write_all_at(line.as_bytes(), 0).is_ok()
-            && self.file.set_len(line.len() as u64).is_ok();
+        let written =
+            self.file.write_all_at(line.as_bytes(), 0).is_ok() && self.file.set_len(line.len() as u64).is_ok();
         if !written {
             let _ = self.file.set_len(0);
         }
@@ -107,7 +105,9 @@ pub(crate) const CANNOT_LOCK_PREFIX: &str = "cannot lock data directory";
 pub(crate) enum ServerLock {
     Held(DataDirLock),
     /// The filesystem cannot lock; serve without it.
-    Unlocked { warning: String },
+    Unlocked {
+        warning: String,
+    },
 }
 
 /// Why a server could not take the directory.
@@ -134,15 +134,7 @@ impl std::fmt::Display for ServerRefusal {
 
 /// Text from the lock file or a path, with control characters escaped so a refusal stays one line.
 pub(crate) fn one_line(s: &str) -> String {
-    s.chars()
-        .flat_map(|c| {
-            if c.is_control() {
-                c.escape_default().collect::<Vec<_>>()
-            } else {
-                vec![c]
-            }
-        })
-        .collect()
+    s.chars().flat_map(|c| if c.is_control() { c.escape_default().collect::<Vec<_>>() } else { vec![c] }).collect()
 }
 
 /// The directory is held by another process.
@@ -163,11 +155,9 @@ impl std::fmt::Display for DirInUse {
                     one_line(h)
                 )
             }
-            None => write!(
-                f,
-                "data directory {} is in use (unknown holder)",
-                one_line(&self.dir.display().to_string())
-            ),
+            None => {
+                write!(f, "data directory {} is in use (unknown holder)", one_line(&self.dir.display().to_string()))
+            }
         }
     }
 }
@@ -178,7 +168,10 @@ pub(crate) enum OfflineRefusal {
     /// Another process holds the directory. `holder` is what its lock text recorded, if anything
     /// (`server`, `checkpoint`, `restore`, ...); it words the message and picks a path, but the
     /// refusal itself came from the `flock`.
-    Busy { message: String, holder: Option<String> },
+    Busy {
+        message: String,
+        holder: Option<String>,
+    },
     Unsupported(String),
 }
 
@@ -256,16 +249,9 @@ fn read_holder_text(file: &File) -> Option<String> {
 fn in_use(dir: &Path, file: &File) -> DirInUse {
     let holder = read_holder_text(file).and_then(|t| {
         let v: serde_json::Value = serde_json::from_str(t.trim()).ok()?;
-        Some((
-            v.get("holder")?.as_str()?.to_string(),
-            v.get("pid")?.as_u64()?,
-            v.get("since")?.as_u64()?,
-        ))
+        Some((v.get("holder")?.as_str()?.to_string(), v.get("pid")?.as_u64()?, v.get("since")?.as_u64()?))
     });
-    DirInUse {
-        dir: dir.to_path_buf(),
-        holder,
-    }
+    DirInUse { dir: dir.to_path_buf(), holder }
 }
 
 /// A server's attempt at `<dir>/locks/data-dir.lock`. A busy directory or an unopenable lock file
@@ -275,10 +261,7 @@ pub(crate) fn acquire_server(dir: &Path, probe: &dyn LockProbe) -> Result<Server
     let file = open_lock_file(dir).map_err(ServerRefusal::Open)?;
     match probe.try_lock_exclusive(&file) {
         Ok(true) => {
-            let lock = DataDirLock {
-                file,
-                pid: std::process::id(),
-            };
+            let lock = DataDirLock { file, pid: std::process::id() };
             lock.write_holder("starting");
             Ok(ServerLock::Held(lock))
         }
@@ -294,11 +277,7 @@ pub(crate) fn acquire_server(dir: &Path, probe: &dyn LockProbe) -> Result<Server
 
 /// An offline command's attempt (`checkpoint`, `restore`, `reown`). It cannot prove the
 /// directory is free on a filesystem that cannot lock, so that is a refusal.
-pub(crate) fn acquire_offline(
-    dir: &Path,
-    command: &str,
-    probe: &dyn LockProbe,
-) -> Result<DataDirLock, OfflineRefusal> {
+pub(crate) fn acquire_offline(dir: &Path, command: &str, probe: &dyn LockProbe) -> Result<DataDirLock, OfflineRefusal> {
     let cannot = |e: io::Error| {
         OfflineRefusal::Unsupported(format!(
             "cannot lock data directory {} ({e}); the directory cannot be proven free",
@@ -309,10 +288,7 @@ pub(crate) fn acquire_offline(
     let file = open_lock_file(dir).map_err(cannot)?;
     match probe.try_lock_exclusive(&file) {
         Ok(true) => {
-            let lock = DataDirLock {
-                file,
-                pid: std::process::id(),
-            };
+            let lock = DataDirLock { file, pid: std::process::id() };
             lock.write_holder(command);
             Ok(lock)
         }

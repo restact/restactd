@@ -11,12 +11,11 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use restactd::HostBuilder;
 use crate::drained;
+use restactd::HostBuilder;
 
-
-use crate::shared_compile_cache;
 use crate::bound_port;
+use crate::shared_compile_cache;
 use bound_port::wait_for_bound_port;
 
 const SECRET: &str = "adr0121-builder-seam-secret-padding-32bytes";
@@ -28,7 +27,8 @@ fn host_child() {
         return;
     }
     let prefix = std::env::var("SEAM_PREFIX").unwrap_or_default();
-    restactd::run(HostBuilder::new().compile_child_exe(env!("CARGO_BIN_EXE_restactd")).reserve_subject_prefix(prefix)).expect("host run");
+    restactd::run(HostBuilder::new().compile_child_exe(env!("CARGO_BIN_EXE_restactd")).reserve_subject_prefix(prefix))
+        .expect("host run");
 }
 
 type Log = Arc<Mutex<Vec<u8>>>;
@@ -166,21 +166,19 @@ fn a_non_unicode_reservation_variable_is_a_boot_error() {
         let e = text(&err);
         let st = status.unwrap_or_else(|| panic!("{var}: the host booted instead of refusing; stderr:\n{e}"));
         assert!(!st.success(), "{var}: exit status {st}");
-        assert!(e.lines().any(|l| l.contains("fatal:") && l.contains(var)), "{var}: want a fatal line naming it; stderr:\n{e}");
+        assert!(
+            e.lines().any(|l| l.contains("fatal:") && l.contains(var)),
+            "{var}: want a fatal line naming it; stderr:\n{e}"
+        );
     }
 }
 
 #[test]
 fn adr0121_builder_seam_batch_01() {
-    batch!(
-        a_builder_reserved_prefix_is_enforced_by_the_booted_host,
-        an_empty_builder_prefix_is_a_boot_error,
-    );
+    batch!(a_builder_reserved_prefix_is_enforced_by_the_booted_host, an_empty_builder_prefix_is_a_boot_error,);
 }
 
 #[test]
 fn adr0121_builder_seam_batch_02() {
-    batch!(
-        a_non_unicode_reservation_variable_is_a_boot_error,
-    );
+    batch!(a_non_unicode_reservation_variable_is_a_boot_error,);
 }

@@ -10,7 +10,9 @@ use serde_json::json;
 #[tokio::test]
 async fn discovery_and_object_reads_go_under_the_prefix() {
     let host = mock_router(|req| match req.path.as_str() {
-        "/restact/.well-known/restact" => json_reply(200, &json!({"service": {"version": "1", "features": []}, "verbs": []})),
+        "/restact/.well-known/restact" => {
+            json_reply(200, &json!({"service": {"version": "1", "features": []}, "verbs": []}))
+        }
         "/restact/v1/docs/a" => json_reply(200, &json!({"a": 1})),
         _ => problem_reply(404, "no such route"),
     })

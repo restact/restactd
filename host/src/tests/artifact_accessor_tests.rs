@@ -42,12 +42,15 @@ fn rig(slots: usize) -> Rig {
     let home = tempfile::tempdir().unwrap();
     let root = home.path().join("cc");
     let lookup = move |k: &str| (k == "RESTACT_COMPILE_CACHE_DIR").then(|| root.to_string_lossy().into_owned());
-    let cfg = crate::compile_cache::CompileCacheConfig::resolve(lookup).expect("not fatal").expect("a fresh root enables the cache");
+    let cfg = crate::compile_cache::CompileCacheConfig::resolve(lookup)
+        .expect("not fatal")
+        .expect("a fresh root enables the cache");
     // The child's own engine settings, so its fingerprint is the cache's.
     let engine = crate::compile_child::child_engine(false).expect("engine");
     let cache = Arc::new(CompileCache::for_engine(cfg, &engine));
     let child_dir = tempfile::tempdir().unwrap();
-    let child = ChildConfig::new(stub_exe(child_dir.path())).memory_mb(128).cpu_seconds(2).deadline(Duration::from_secs(120));
+    let child =
+        ChildConfig::new(stub_exe(child_dir.path())).memory_mb(128).cpu_seconds(2).deadline(Duration::from_secs(120));
     let sched = Scheduler::new(slots, 2);
     let lazy = LazyCompiler {
         cfg: child,
@@ -97,7 +100,8 @@ impl Rig {
 
     /// Put the entry for `bytes` on disk under K the way a first use does, outside any server.
     fn seed(&self, bytes: &[u8]) {
-        let (_, _, pending, _, lease) = self.lazy.compile(bytes, None).unwrap_or_else(|f| panic!("seed compile: {f:?}"));
+        let (_, _, pending, _, lease) =
+            self.lazy.compile(bytes, None).unwrap_or_else(|f| panic!("seed compile: {f:?}"));
         pending.expect("a compile yields an entry to store").store(&self.cache);
         drop(lease);
         assert!(self.entry_path(bytes).exists(), "the seed wrote the entry");
@@ -147,7 +151,11 @@ fn a_hit_is_served_as_boot_key_bytes_without_a_compile() {
     let st = s.stats();
     assert_eq!((st.hits, st.compiles), (1, 0), "{st:?}");
     assert_eq!(r.opens(s.boot_key(), &bytes, &e), Ok(()), "the bytes open under K_b");
-    assert_eq!(r.opens(r.k(), &bytes, &e), Err(Error::Tag), "and never under K: the worker's copy carries no cache-key tag");
+    assert_eq!(
+        r.opens(r.k(), &bytes, &e),
+        Err(Error::Tag),
+        "and never under K: the worker's copy carries no cache-key tag"
+    );
     assert_ne!(s.boot_key().as_bytes(), r.k().as_bytes());
 }
 
@@ -322,10 +330,17 @@ fn a_reload_ask_takes_the_principals_ring_turn() {
     };
     let end = Instant::now() + Duration::from_secs(10);
     while r.sched.queued_keys().is_empty() {
-        assert!(Instant::now() < end, "the reload ask never queued in the scheduler's ring (the intercept did not fire)");
+        assert!(
+            Instant::now() < end,
+            "the reload ask never queued in the scheduler's ring (the intercept did not fire)"
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(r.sched.queued_keys(), vec![ring.clone()], "queued in the caller's FIFO and no other: not a key from the sha");
+    assert_eq!(
+        r.sched.queued_keys(),
+        vec![ring.clone()],
+        "queued in the caller's FIFO and no other: not a key from the sha"
+    );
     assert_ne!(ring, sha);
     drop(lease);
     let e = entry(asker.join().unwrap());
@@ -350,7 +365,11 @@ fn the_pinned_runner_is_served_from_the_memo() {
     std::fs::remove_file(r.entry_path(&bytes)).unwrap();
     let second = entry(s.answer(&sha, AskClass::Reload, "bob", soon(), &blob));
     let b = s.stats();
-    assert_eq!((b.file_reads, b.verifies), (a.file_reads, a.verifies), "no file read and no K verify on the second ask: {b:?}");
+    assert_eq!(
+        (b.file_reads, b.verifies),
+        (a.file_reads, a.verifies),
+        "no file read and no K verify on the second ask: {b:?}"
+    );
     assert_eq!(b.memo_hits, 1, "{b:?}");
     assert_eq!(first, second, "the memo holds the same K_b bytes");
     assert_eq!(r.opens(s.boot_key(), &bytes, &second), Ok(()));
@@ -367,7 +386,11 @@ fn an_unpinned_sha_is_never_memoized() {
     let _ = entry(s.answer(&sha, AskClass::First, "alice", soon(), &blob));
     let _ = entry(s.answer(&sha, AskClass::Reload, "alice", soon(), &blob));
     let st = s.stats();
-    assert_eq!((st.file_reads, st.verifies, st.memo_hits), (2, 2, 0), "each ask of an ordinary sha reads and verifies: {st:?}");
+    assert_eq!(
+        (st.file_reads, st.verifies, st.memo_hits),
+        (2, 2, 0),
+        "each ask of an ordinary sha reads and verifies: {st:?}"
+    );
 }
 
 fn a_memo_is_per_boot_key_so_a_new_server_serves_its_own_key() {
@@ -384,7 +407,6 @@ fn a_memo_is_per_boot_key_so_a_new_server_serves_its_own_key() {
     assert_eq!(r.opens(b.boot_key(), &bytes, &eb), Ok(()));
     assert_eq!(r.opens(a.boot_key(), &bytes, &eb), Err(Error::Tag), "one boot's memo is no other boot's entry");
 }
-
 
 // ------------------------------------------------------------------------------ reload, flights, memo bound
 
@@ -468,7 +490,10 @@ fn the_memo_holds_a_bounded_number_of_runners() {
     }
     let end = s.stats();
     assert!(end.memo_hits >= 1 && end.memo_hits <= MEMO_MAX_ENTRIES as u64, "memo answers: {end:?}");
-    assert!(end.file_reads - mid.file_reads >= (n - MEMO_MAX_ENTRIES) as u64, "runners past the cap are read again: {mid:?} -> {end:?}");
+    assert!(
+        end.file_reads - mid.file_reads >= (n - MEMO_MAX_ENTRIES) as u64,
+        "runners past the cap are read again: {mid:?} -> {end:?}"
+    );
     assert!(end.verifies - mid.verifies >= (n - MEMO_MAX_ENTRIES) as u64, "and verified again: {mid:?} -> {end:?}");
 }
 

@@ -36,7 +36,8 @@ struct Shared {
 fn shared() -> Option<&'static Shared> {
     static S: OnceLock<Option<Shared>> = OnceLock::new();
     S.get_or_init(|| {
-        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
         let wasm = match std::fs::read(&p) {
             Ok(b) => b,
             Err(_) if std::env::var("RESTACT_REQUIRE_JS").as_deref() != Ok("1") => {
@@ -178,7 +179,6 @@ fn run_with_heap(sh: &Shared, script: &str, ticks: Option<u32>, mode: u8, heap: 
     Ran { answer, calls: store.into_data().calls }
 }
 
-
 fn bytes_of(r: &Ran) -> Option<String> {
     let rest = r.answer.strip_prefix("returned Result(Ok(Some(List([")?;
     let list = rest.split("])").next()?;
@@ -218,8 +218,15 @@ fn a_queue_microtasks_host_calls_land_in_queue_order() {
     let Some(sh) = shared() else { return };
     let r = run(sh, "function invoke(i){ obj.set('k', 'first'); queueMicrotask(function(){ obj.set('k', 'second'); }); Promise.resolve().then(function(){ obj.set('k', 'third'); }); obj.set('k', 'entry-end'); return 'done'; }", None, INVOKE);
     assert!(answered(&r, "done"), "{:?}", r.answer);
-    let order: Vec<usize> = ["first", "entry-end", "second", "third"].iter().map(|m| r.calls.iter().position(|c| c.contains(m)).unwrap_or(usize::MAX)).collect();
-    assert!(order.iter().all(|p| *p != usize::MAX) && order.windows(2).all(|w| w[0] < w[1]), "the entry's writes, then the jobs in queue order: {:?}", r.calls);
+    let order: Vec<usize> = ["first", "entry-end", "second", "third"]
+        .iter()
+        .map(|m| r.calls.iter().position(|c| c.contains(m)).unwrap_or(usize::MAX))
+        .collect();
+    assert!(
+        order.iter().all(|p| *p != usize::MAX) && order.windows(2).all(|w| w[0] < w[1]),
+        "the entry's writes, then the jobs in queue order: {:?}",
+        r.calls
+    );
 }
 
 fn an_async_invokes_writes_after_an_await_land_and_its_value_is_the_answer() {
@@ -231,7 +238,8 @@ fn an_async_invokes_writes_after_an_await_land_and_its_value_is_the_answer() {
 
 fn an_async_handle_sets_its_response_after_an_await() {
     let Some(sh) = shared() else { return };
-    let r = run(sh, "async function handle(i){ await null; response.setStatus(201); return { body: 'hb' }; }", None, HTTP);
+    let r =
+        run(sh, "async function handle(i){ await null; response.setStatus(201); return { body: 'hb' }; }", None, HTTP);
     assert!(answered(&r, "hb"), "{:?}", r.answer);
     assert!(called(&r, "U16(201)"), "the status set after the await must reach the host: {:?}", r.calls);
     let r = run(sh, "function handle(i){ Promise.resolve().then(function(){ obj.set('k', 'handle-job'); }); return { body: 'x' }; }", None, HTTP);
@@ -240,9 +248,18 @@ fn an_async_handle_sets_its_response_after_an_await() {
 
 fn an_async_handle_with_a_bad_status_sets_no_response() {
     let Some(sh) = shared() else { return };
-    let r = run(sh, "async function handle(i){ await null; return { status: 99999, headers: { 'x-a': 'after-await' } }; }", None, HTTP);
+    let r = run(
+        sh,
+        "async function handle(i){ await null; return { status: 99999, headers: { 'x-a': 'after-await' } }; }",
+        None,
+        HTTP,
+    );
     assert!(r.answer.contains("invalid-verb-response"), "{:?}", r.answer);
-    assert!(!called(&r, "after-await") && !called(&r, "U16(99999)"), "a bad return is checked before it is set: {:?}", r.calls);
+    assert!(
+        !called(&r, "after-await") && !called(&r, "U16(99999)"),
+        "a bad return is checked before it is set: {:?}",
+        r.calls
+    );
 }
 
 fn a_finalization_registry_cleanup_reaches_the_host() {
@@ -255,17 +272,29 @@ fn a_finalization_registry_cleanup_reaches_the_host() {
 
 fn a_throw_from_the_entry_runs_no_queued_job() {
     let Some(sh) = shared() else { return };
-    let script = |end: &str| format!("function invoke(i){{ obj.set('k', 'pre'); Promise.resolve().then(function(){{ obj.set('k', 'late-then'); }}); queueMicrotask(function(){{ obj.set('k', 'late-micro'); }}); {end} }}");
+    let script = |end: &str| {
+        format!("function invoke(i){{ obj.set('k', 'pre'); Promise.resolve().then(function(){{ obj.set('k', 'late-then'); }}); queueMicrotask(function(){{ obj.set('k', 'late-micro'); }}); {end} }}")
+    };
     let control = run(sh, &script("return 'done';"), None, INVOKE);
-    assert!(called(&control, "late-then") && called(&control, "late-micro"), "control: the jobs must run when the entry returns: {:?}", control.calls);
+    assert!(
+        called(&control, "late-then") && called(&control, "late-micro"),
+        "control: the jobs must run when the entry returns: {:?}",
+        control.calls
+    );
     let r = run(sh, &script("throw new Error('boom-marker');"), None, INVOKE);
     assert!(code(&r, "script-error"), "{:?}", r.answer);
-    assert!(called(&r, "pre") && !called(&r, "late-then") && !called(&r, "late-micro"), "the throw runs no job: {:?}", r.calls);
+    assert!(
+        called(&r, "pre") && !called(&r, "late-then") && !called(&r, "late-micro"),
+        "the throw runs no job: {:?}",
+        r.calls
+    );
 }
 
 fn a_microtask_that_throws_ends_the_drain() {
     let Some(sh) = shared() else { return };
-    let script = |first: &str| format!("function invoke(i){{ queueMicrotask(function(){{ {first} }}); queueMicrotask(function(){{ obj.set('k', 'second-job'); }}); return 'done'; }}");
+    let script = |first: &str| {
+        format!("function invoke(i){{ queueMicrotask(function(){{ {first} }}); queueMicrotask(function(){{ obj.set('k', 'second-job'); }}); return 'done'; }}")
+    };
     let control = run(sh, &script("log('first');"), None, INVOKE);
     assert!(called(&control, "second-job"), "control: {:?}", control.calls);
     let r = run(sh, &script("throw new Error('job-marker');"), None, INVOKE);
@@ -278,10 +307,22 @@ fn a_host_error_keeps_its_code_when_it_surfaces_through_a_job() {
     let Some(sh) = shared() else { return };
     let cases = [
         ("async entry rejects", "async function invoke(i){ await null; obj.set('k', 'DENY'); }"),
-        ("queueMicrotask throws it", "function invoke(i){ queueMicrotask(function(){ obj.set('k', 'DENY'); }); return 'x'; }"),
-        ("a caught error rejected again unhandled", "function invoke(i){ try { obj.set('k', 'DENY'); } catch (e) { Promise.reject(e); } return 'x'; }"),
-        ("a then handler throws it", "function invoke(i){ Promise.resolve().then(function(){ obj.set('k', 'DENY'); }); return 'x'; }"),
-        ("a returned rejected promise", "function invoke(i){ return Promise.resolve().then(function(){ obj.set('k', 'DENY'); }); }"),
+        (
+            "queueMicrotask throws it",
+            "function invoke(i){ queueMicrotask(function(){ obj.set('k', 'DENY'); }); return 'x'; }",
+        ),
+        (
+            "a caught error rejected again unhandled",
+            "function invoke(i){ try { obj.set('k', 'DENY'); } catch (e) { Promise.reject(e); } return 'x'; }",
+        ),
+        (
+            "a then handler throws it",
+            "function invoke(i){ Promise.resolve().then(function(){ obj.set('k', 'DENY'); }); return 'x'; }",
+        ),
+        (
+            "a returned rejected promise",
+            "function invoke(i){ return Promise.resolve().then(function(){ obj.set('k', 'DENY'); }); }",
+        ),
     ];
     for (what, s) in cases {
         let r = run(sh, s, None, INVOKE);
@@ -299,13 +340,24 @@ fn an_unhandled_rejection_fails_the_call_but_its_jobs_effects_stay() {
     let r = run(sh, "function invoke(i){ Promise.resolve().then(function(){ obj.set('k', 'ran'); Promise.reject(new Error('unh')); }); return 'done'; }", None, INVOKE);
     assert!(code(&r, "script-error") && called(&r, "ran"), "{:?} {:?}", r.answer, r.calls);
     let r = run(sh, "function invoke(i){ var p = Promise.reject(new Error('x')); queueMicrotask(function(){ p.catch(function(){}); obj.set('k', 'handled'); }); return 'done'; }", None, INVOKE);
-    assert!(answered(&r, "done") && called(&r, "handled"), "a rejection handled before the queue empties is no failure: {:?} {:?}", r.answer, r.calls);
+    assert!(
+        answered(&r, "done") && called(&r, "handled"),
+        "a rejection handled before the queue empties is no failure: {:?} {:?}",
+        r.answer,
+        r.calls
+    );
 }
 
 fn an_entry_promise_that_never_settles_fails_with_one_message_and_keeps_its_earlier_effects() {
     let Some(sh) = shared() else { return };
-    let a = run(sh, "async function invoke(i){ obj.set('k', 'before-wait'); await new Promise(function(){}); log('unreachable'); }", None, INVOKE);
-    let b = run(sh, "function invoke(i){ obj.set('k', 'before-wait'); return new Promise(function(){}); }", None, INVOKE);
+    let a = run(
+        sh,
+        "async function invoke(i){ obj.set('k', 'before-wait'); await new Promise(function(){}); log('unreachable'); }",
+        None,
+        INVOKE,
+    );
+    let b =
+        run(sh, "function invoke(i){ obj.set('k', 'before-wait'); return new Promise(function(){}); }", None, INVOKE);
     assert!(code(&a, "script-error") && code(&b, "script-error"), "{:?} {:?}", a.answer, b.answer);
     assert!(called(&a, "before-wait") && !called(&a, "unreachable"), "{:?}", a.calls);
     assert_eq!(a.answer, b.answer, "the never-settled message is fixed");
@@ -348,7 +400,11 @@ fn after_stop(name: &str, mode: u8, template: &str, ctl: &str) {
     for stop in STOPS {
         let r = run(sh, &template.replace("{S}", stop.stmt()), stop.ticks(), mode);
         if !stop.ended(&r) || called(&r, "after-stop") {
-            bad.push(format!("{stop:?}: {} / {:?}", r.answer.chars().take(100).collect::<String>(), r.calls.iter().find(|c| c.contains("after-stop"))));
+            bad.push(format!(
+                "{stop:?}: {} / {:?}",
+                r.answer.chars().take(100).collect::<String>(),
+                r.calls.iter().find(|c| c.contains("after-stop"))
+            ));
         }
     }
     assert!(bad.is_empty(), "{name}: want the stop's code and no call after it:\n{}", bad.join("\n"));
@@ -509,4 +565,3 @@ fn js_runner_promise_jobs_batch_04() {
         a_synchronous_verb_is_unchanged,
     );
 }
-

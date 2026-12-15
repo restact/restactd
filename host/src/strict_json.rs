@@ -313,14 +313,24 @@ fn duplicate<E: de::Error>(k: &str) -> E {
 /// authority or lookup decision.
 pub(crate) fn repeat_refusal(body: &[u8], instance: &str) -> Option<axum::response::Response> {
     let detail = repeat_detail(body)?;
-    Some(crate::http_util::problem(axum::http::StatusCode::BAD_REQUEST, "invalid-input", format!("invalid JSON: {detail}"), instance))
+    Some(crate::http_util::problem(
+        axum::http::StatusCode::BAD_REQUEST,
+        "invalid-input",
+        format!("invalid JSON: {detail}"),
+        instance,
+    ))
 }
 
 /// The U+0000 refusal (400) when `body` holds U+0000 in a string or member name; any other parse
 /// error is left to the site's own parse. Lets a handler refuse before an existence check.
 pub(crate) fn nul_refusal(body: &[u8], instance: &str) -> Option<axum::response::Response> {
     let e = from_slice(body).err().filter(|e| e.to_string().starts_with(NUL))?;
-    Some(crate::http_util::problem(axum::http::StatusCode::BAD_REQUEST, "invalid-input", format!("invalid JSON: {e}"), instance))
+    Some(crate::http_util::problem(
+        axum::http::StatusCode::BAD_REQUEST,
+        "invalid-input",
+        format!("invalid JSON: {e}"),
+        instance,
+    ))
 }
 
 /// The refusal message when `body` holds the reserved member name [`RAW_VALUE_KEY`], whatever else is in it,
@@ -341,7 +351,10 @@ pub(crate) fn repeat_detail(body: &[u8]) -> Option<String> {
 /// either ceiling is refused too, with the refusal naming the limit.
 pub(crate) fn scan(body: &[u8]) -> (Option<String>, (usize, usize)) {
     let (verdict, counts) = check::<false>(body);
-    let detail = verdict.err().map(|e| e.to_string()).filter(|m| m.contains(DUPLICATE) || m.starts_with(RESERVED) || m.starts_with(CEILING));
+    let detail = verdict
+        .err()
+        .map(|e| e.to_string())
+        .filter(|m| m.contains(DUPLICATE) || m.starts_with(RESERVED) || m.starts_with(CEILING));
     (detail, counts)
 }
 
@@ -387,7 +400,8 @@ mod tests {
 
     #[test]
     fn the_validator_flags_the_raw_value_key_and_the_name_scan_ignores_repeats() {
-        let e = repeat_detail(br#"{"p":{"$serde_json::private::RawValue":"{\"a\":1,\"a\":2}"}}"#).expect("the name is flagged by the validator");
+        let e = repeat_detail(br#"{"p":{"$serde_json::private::RawValue":"{\"a\":1,\"a\":2}"}}"#)
+            .expect("the name is flagged by the validator");
         assert!(e.contains("$serde_json::private::RawValue"), "{e}");
         assert!(repeat_detail(br#"{"p":{"$serde_json::private::RawValue2":"x"}}"#).is_none());
         // A repeated member before the name must not hide it from a reader of stored JSON.
@@ -397,10 +411,16 @@ mod tests {
         // Neither ceiling may end the scan before it reaches the name.
         let objects = vec![r#"{"a":0}"#; MAX_JSON_OBJECTS + 1].join(",");
         let many_objects = format!(r#"{{"x":[{objects}],"p":{{"$serde_json::private::RawValue":"{{}}"}}}}"#);
-        assert!(reserved_name_detail(many_objects.as_bytes()).is_some(), "objects past the ceiling must not mask the name");
+        assert!(
+            reserved_name_detail(many_objects.as_bytes()).is_some(),
+            "objects past the ceiling must not mask the name"
+        );
         let values = vec!["0"; MAX_JSON_VALUES + 1].join(",");
         let many_values = format!(r#"{{"x":[{values}],"p":{{"$serde_json::private::RawValue":"{{}}"}}}}"#);
-        assert!(reserved_name_detail(many_values.as_bytes()).is_some(), "values past the ceiling must not mask the name");
+        assert!(
+            reserved_name_detail(many_values.as_bytes()).is_some(),
+            "values past the ceiling must not mask the name"
+        );
         assert!(reserved_name_detail(many_objects.replace("$serde_json::private::RawValue", "q").as_bytes()).is_none());
     }
 

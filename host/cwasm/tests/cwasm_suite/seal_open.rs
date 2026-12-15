@@ -75,14 +75,21 @@ fn fixture() -> Fixture {
 #[test]
 fn seal_open_roundtrip_determinism_and_signature() {
     let f = fixture();
-    let (c, _) = open(&f.engine, &f.key, &f.fp, &DIGEST_A, &f.entry, |_, _| Ok::<_, String>(())).expect("sealed entry opens");
+    let (c, _) =
+        open(&f.engine, &f.key, &f.fp, &DIGEST_A, &f.entry, |_, _| Ok::<_, String>(())).expect("sealed entry opens");
     assert_eq!(export_names(&c, &f.engine), vec!["alpha".to_string()]);
     assert_eq!(f.entry, seal(&f.key, &f.fp, &DIGEST_A, &f.comp, |_| Ok::<_, String>(Vec::new())).expect("seal"));
     // header + 32-byte tag + artifact (D4)
     assert!(f.entry.len() >= f.artifact.len() + 32, "entry carries a 32-byte tag plus a header");
 
     // restact#385: pin seal signature so it takes &Component, not raw bytes.
-    type SealFn = fn(&CacheKey, &Fingerprint, &[u8; 32], &Component, fn(&[u8]) -> Result<Vec<u8>, String>) -> Result<Vec<u8>, restact_cwasm::Error>;
+    type SealFn = fn(
+        &CacheKey,
+        &Fingerprint,
+        &[u8; 32],
+        &Component,
+        fn(&[u8]) -> Result<Vec<u8>, String>,
+    ) -> Result<Vec<u8>, restact_cwasm::Error>;
     let _seal: SealFn = seal::<String>;
 }
 
@@ -107,8 +114,14 @@ fn seal_open_single_byte_flips_and_length_tamper() {
     }
     let mut longer = f.entry.clone();
     longer.push(0);
-    assert!(open(&f.engine, &f.key, &f.fp, &DIGEST_A, &longer, |_, _| Ok::<_, String>(())).is_err(), "a trailing byte is refused");
-    assert!(open(&f.engine, &f.key, &f.fp, &DIGEST_A, &[], |_, _| Ok::<_, String>(())).is_err(), "an empty entry is refused");
+    assert!(
+        open(&f.engine, &f.key, &f.fp, &DIGEST_A, &longer, |_, _| Ok::<_, String>(())).is_err(),
+        "a trailing byte is refused"
+    );
+    assert!(
+        open(&f.engine, &f.key, &f.fp, &DIGEST_A, &[], |_, _| Ok::<_, String>(())).is_err(),
+        "an empty entry is refused"
+    );
 }
 
 #[test]

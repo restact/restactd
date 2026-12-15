@@ -37,9 +37,9 @@ use crate::otlp_stub;
 
 use c7a_host::require_js_runner;
 use c8_support::{
-    as_refs, attr_str, base_env, bearer, collect, deploy_js, dump, flags, forged_bearer, hdrs,
-    links, log_trace_ids, parent_span_id, send, span_id, spans_in, spans_linking_to, start_host,
-    Resp, Tp, FLAG_HAS_IS_REMOTE, FLAG_IS_REMOTE,
+    as_refs, attr_str, base_env, bearer, collect, deploy_js, dump, flags, forged_bearer, hdrs, links, log_trace_ids,
+    parent_span_id, send, span_id, spans_in, spans_linking_to, start_host, Resp, Tp, FLAG_HAS_IS_REMOTE,
+    FLAG_IS_REMOTE,
 };
 use otlp_stub::{log_records, needle_hits, span_name, spans, trace_id, OtlpStub, Recorded};
 
@@ -52,8 +52,7 @@ type Case<'a> = (&'a str, &'a str, &'a str, Option<&'a str>, Option<&'a str>);
 /// asserts every graft property and returns the root. `label` names the arm.
 fn assert_grafted(reqs: &[Recorded], tp: &Tp, label: &str, failures: &mut Vec<String>) {
     let in_trace = spans_in(reqs, &tp.trace);
-    let roots: Vec<&serde_json::Value> =
-        in_trace.iter().filter(|s| span_name(s) == "http.server").collect();
+    let roots: Vec<&serde_json::Value> = in_trace.iter().filter(|s| span_name(s) == "http.server").collect();
     if roots.len() != 1 {
         failures.push(format!(
             "[{label}] a bearer request carrying traceparent {} must export exactly ONE \
@@ -133,10 +132,8 @@ fn assert_linked(reqs: &[Recorded], tp: &Tp, label: &str, failures: &mut Vec<Str
             dump(&parented)
         ));
     }
-    let linking: Vec<serde_json::Value> = spans_linking_to(reqs, &tp.trace)
-        .into_iter()
-        .filter(|s| span_name(s) == "http.server")
-        .collect();
+    let linking: Vec<serde_json::Value> =
+        spans_linking_to(reqs, &tp.trace).into_iter().filter(|s| span_name(s) == "http.server").collect();
     if linking.len() != 1 {
         failures.push(format!(
             "[{label}] the request's `http.server` root must carry exactly one LINK to the inbound \
@@ -273,17 +270,11 @@ fn c8_pin3_bearer_inbound_context_becomes_the_remote_parent() {
     // (else local): every `http.server` root that is not grafted carries
     // parent_source="local" — at least the no-traceparent bearer GET and the
     // anonymous GET (plus the harness's own /healthz polls).
-    let grafted: std::collections::HashSet<String> =
-        [&data, &list, &verb].iter().map(|t| t.trace.clone()).collect();
-    let local_roots: Vec<serde_json::Value> = spans(&reqs)
-        .into_iter()
-        .filter(|s| span_name(s) == "http.server" && !grafted.contains(&trace_id(s)))
-        .collect();
-    let non_local: Vec<serde_json::Value> = local_roots
-        .iter()
-        .filter(|s| attr_str(s, PARENT_SOURCE).as_deref() != Some("local"))
-        .cloned()
-        .collect();
+    let grafted: std::collections::HashSet<String> = [&data, &list, &verb].iter().map(|t| t.trace.clone()).collect();
+    let local_roots: Vec<serde_json::Value> =
+        spans(&reqs).into_iter().filter(|s| span_name(s) == "http.server" && !grafted.contains(&trace_id(s))).collect();
+    let non_local: Vec<serde_json::Value> =
+        local_roots.iter().filter(|s| attr_str(s, PARENT_SOURCE).as_deref() != Some("local")).cloned().collect();
     if local_roots.len() < 2 || !non_local.is_empty() {
         failures.push(format!(
             "[else local] every non-adopted `http.server` root carries {PARENT_SOURCE}=\"local\" \
@@ -328,7 +319,10 @@ fn c8_pin4_custom_route_valid_bearer_parents_forged_bearer_refused() {
     let mut failures = Vec::new();
     assert_grafted(&reqs, &valid, "custom route, valid bearer", &mut failures);
     if !spans_in(&reqs, &forged.trace).is_empty() || !spans_linking_to(&reqs, &forged.trace).is_empty() {
-        failures.push("custom route, forged bearer: the refused credential's traceparent must neither parent nor link".to_string());
+        failures.push(
+            "custom route, forged bearer: the refused credential's traceparent must neither parent nor link"
+                .to_string(),
+        );
     }
     assert_linked(&reqs, &anon, "custom route, anonymous", &mut failures);
     assert!(failures.is_empty(), "pin 4 failures:\n{}", failures.join("\n"));
@@ -336,13 +330,7 @@ fn c8_pin4_custom_route_valid_bearer_parents_forged_bearer_refused() {
 
 /// Every form of an inbound id a response could echo it in.
 fn id_forms(tp: &Tp) -> Vec<String> {
-    vec![
-        tp.trace.clone(),
-        tp.trace.to_ascii_uppercase(),
-        tp.span.clone(),
-        tp.span.to_ascii_uppercase(),
-        tp.header(),
-    ]
+    vec![tp.trace.clone(), tp.trace.to_ascii_uppercase(), tp.span.clone(), tp.span.to_ascii_uppercase(), tp.header()]
 }
 
 /// Pin 5 — D8 (v) / D7: no response on any arm carries adopted (or linked)
@@ -365,7 +353,8 @@ fn c8_pin5_no_response_echoes_inbound_context() {
     // Scanner control: a 32-hex value planted in an object IS found in the
     // GET response that returns it.
     let planted = "c8c8feedc8c8feedc8c8feedc8c8feed";
-    let put = req(&host.base, "PUT", "/v1/c8pinfive/planted", Some(&tok), None, Some(&format!(r#"{{"v":"{planted}"}}"#)));
+    let put =
+        req(&host.base, "PUT", "/v1/c8pinfive/planted", Some(&tok), None, Some(&format!(r#"{{"v":"{planted}"}}"#)));
     assert!((200..300).contains(&put.status), "seed PUT: {} {}", put.status, put.body);
     let got = req(&host.base, "GET", "/v1/c8pinfive/planted", Some(&tok), None, None);
     assert!(
@@ -391,7 +380,13 @@ fn c8_pin5_no_response_echoes_inbound_context() {
         ("anonymous PUT 401", "PUT", "/v1/c8pinfive/obj2", None, Some(r#"{"k":"v"}"#)),
         ("bearer GET /v1", "GET", "/v1", Some(tok.as_str()), None),
         ("anonymous GET /v1", "GET", "/v1", None, None),
-        ("custom route, bearer", "GET", "/.well-known/demo-webfinger?resource=acct:c8@example.test", Some(tok.as_str()), None),
+        (
+            "custom route, bearer",
+            "GET",
+            "/.well-known/demo-webfinger?resource=acct:c8@example.test",
+            Some(tok.as_str()),
+            None,
+        ),
         ("custom route, anonymous", "GET", "/.well-known/demo-webfinger?resource=acct:c8@example.test", None, None),
         ("custom route 400", "GET", "/.well-known/demo-webfinger", Some(tok.as_str()), None),
     ];
@@ -427,7 +422,8 @@ fn c8_pin5_no_response_echoes_inbound_context() {
         let text = r.text();
         for form in id_forms(tp) {
             if text.contains(&form) {
-                failures.push(format!("[{label}] response ({}) echoes the inbound context as {form:?}:\n{text}", r.status));
+                failures
+                    .push(format!("[{label}] response ({}) echoes the inbound context as {form:?}:\n{text}", r.status));
             }
         }
     }
@@ -471,7 +467,11 @@ fn c8_pin6_malformed_traceparent_is_neither_parent_nor_link_nor_error() {
             &[("Authorization", &format!("Bearer {tok}")), ("traceparent", value)],
             None,
         );
-        assert_eq!(r.status, 200, "[{label}] a malformed traceparent must never fail the request; got {} {}", r.status, r.body);
+        assert_eq!(
+            r.status, 200,
+            "[{label}] a malformed traceparent must never fail the request; got {} {}",
+            r.status, r.body
+        );
     }
     let r = req(&host.base, "GET", "/v1/c8pinsix/obj", Some(&tok), Some(&good), None);
     assert_eq!(r.status, 200, "well-formed control GET: {}", r.body);
@@ -493,10 +493,8 @@ fn c8_pin6_malformed_traceparent_is_neither_parent_nor_link_nor_error() {
     assert_grafted(&reqs, &good, "presence control: well-formed bearer GET", &mut failures);
     // Every OTHER `http.server` root (the seed PUT, the malformed GETs, the
     // harness's /healthz) is a plain local root: no parent, no link.
-    let others: Vec<serde_json::Value> = spans(&reqs)
-        .into_iter()
-        .filter(|s| span_name(s) == "http.server" && trace_id(s) != good.trace)
-        .collect();
+    let others: Vec<serde_json::Value> =
+        spans(&reqs).into_iter().filter(|s| span_name(s) == "http.server" && trace_id(s) != good.trace).collect();
     if others.len() < malformed.len() {
         failures.push(format!(
             "non-vacuity: the {} malformed-header requests' roots must be exported; only {} \
@@ -507,7 +505,8 @@ fn c8_pin6_malformed_traceparent_is_neither_parent_nor_link_nor_error() {
     }
     for s in &others {
         if !parent_span_id(s).is_empty() || !links(s).is_empty() {
-            failures.push(format!("a malformed header produced a parent or a link:\n{}", dump(std::slice::from_ref(s))));
+            failures
+                .push(format!("a malformed header produced a parent or a link:\n{}", dump(std::slice::from_ref(s))));
         }
     }
     let t_hits: Vec<serde_json::Value> = spans(&reqs)

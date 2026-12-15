@@ -33,12 +33,8 @@ use otlp_stub::OtlpStub;
 fn boot_lines(host: &HostProc) -> Vec<String> {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let lines: Vec<String> = host
-            .stderr_text()
-            .lines()
-            .filter(|l| l.starts_with("telemetry:"))
-            .map(str::to_string)
-            .collect();
+        let lines: Vec<String> =
+            host.stderr_text().lines().filter(|l| l.starts_with("telemetry:")).map(str::to_string).collect();
         if !lines.is_empty() || std::time::Instant::now() > deadline {
             return lines;
         }
@@ -118,7 +114,5 @@ fn adr0100_c7b_boot_line_batch_01() {
 
 #[test]
 fn adr0100_c7b_boot_line_batch_02() {
-    batch!(
-        c7b_logs_only_endpoint_is_used_verbatim_and_exports,
-    );
+    batch!(c7b_logs_only_endpoint_is_used_verbatim_and_exports,);
 }
