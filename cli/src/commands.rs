@@ -187,13 +187,13 @@ fn warn_missing_echo(reply: &Reply, sent: &Option<String>) {
 pub struct CallArgs {
     /// The verb, ROUTE:VERB (a {id} segment is sent as written)
     pub route: String,
-    /// Read the input from stdin
+    /// Read the input from stdin (a function takes it as the GET body)
     #[arg(value_name = "-", value_parser = ["-"], conflicts_with_all = ["input", "input_file"])]
     pub dash: Option<String>,
-    /// The input, as text
+    /// The input, as text (a function takes it as the `input` query parameter, an action as the body)
     #[arg(long, value_name = "TEXT", conflicts_with = "input_file")]
     pub input: Option<String>,
-    /// Read the input from a file
+    /// Read the input from a file (a function takes it as the GET body)
     #[arg(long, value_name = "FILE")]
     pub input_file: Option<String>,
     /// A query parameter, K=V (repeatable)
@@ -470,6 +470,7 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
     // application/wasm is REQUIRED of every server (restact/restact registries/source-languages.md),
     // so a .wasm upload is never checked against acceptedSourceLanguages; only source is.
     let source = lang != "application/wasm";
+    let mut deploy_doc: Option<DiscoveryDoc> = None;
     if source || a.create_only || has_schema || has_http_flags {
         let doc = read_discovery(cx.client).await?;
         if source && !doc.service.accepted_source_languages.iter().any(|l| l == lang) {
@@ -501,11 +502,18 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
                 "this server does not advertise verb-conditional-requests, so --create-only is not available",
             ));
         }
+        deploy_doc = Some(doc);
     }
     if !a.http && (!a.request_header.is_empty() || !a.http_produces.is_empty() || a.redirects.is_some()) {
         return Err(CliError::usage(
             "--request-header, --http-produces and --redirects declare an HTTP verb; add --http",
         ));
+    }
+    // A redeploy re-declares the descriptor, so say what it would clear. The read never gates the deploy.
+    let cleared =
+        if a.update || a.create_only { None } else { redeploy_cleared(cx, a, &route_path, &mut deploy_doc).await };
+    if let (Some(text), false) = (&cleared, cx.json) {
+        eprintln!("warning: {text}");
     }
     let mut headers = vec![("Content-Type", lang.to_string())];
     let (method, path) = if a.update {
@@ -599,6 +607,12 @@ pub async fn deploy(cx: &Ctx<'_>, a: &DeployArgs) -> Result<(), CliError> {
             "result": serde_json::from_slice::<Value>(&reply.body).unwrap_or(Value::Null),
         });
         add_warnings(&mut doc, &reply);
+        if let Some(text) = &cleared {
+            match doc.get_mut("warnings").and_then(Value::as_array_mut) {
+                Some(list) => list.insert(0, json!(text)),
+                None => doc["warnings"] = json!([text]),
+            }
+        }
         print_json(&doc);
     } else {
         out(&format!("{} {}\n", if a.update { "updated" } else { "deployed" }, sanitize_line(&a.verb)));
@@ -829,8 +843,27 @@ pub async fn call(cx: &Ctx<'_>, a: &CallArgs) -> Result<(), CliError> {
         }
     }
     let have_input = a.input.is_some() || a.input_file.is_some() || a.dash.is_some();
+    // A function takes its input as `?input=` or as a GET body, never both (the host answers 400).
+    let query_input = method == "GET" && q.iter().any(|(k, _)| k == "input");
+    if have_input && query_input {
+        let flag = if a.input.is_some() {
+            "--input"
+        } else if a.input_file.is_some() {
+            "--input-file"
+        } else {
+            "- (stdin)"
+        };
+        return Err(CliError::usage(format!(
+            "--query input=... and {flag} both give the function's input; use one of them; nothing was sent"
+        )));
+    }
     let body = if let Some(t) = &a.input {
-        Some((t.clone().into_bytes(), None))
+        if method == "GET" {
+            q.push(("input".into(), t.clone()));
+            None
+        } else {
+            Some((t.clone().into_bytes(), None))
+        }
     } else if let Some(f) = &a.input_file {
         Some((read_file(f, cx.max_bytes)?, Some(f.as_str())))
     } else if a.dash.is_some() {
@@ -838,9 +871,6 @@ pub async fn call(cx: &Ctx<'_>, a: &CallArgs) -> Result<(), CliError> {
     } else {
         None
     };
-    if have_input && method == "GET" {
-        return Err(CliError::usage("a GET carries no input; use --post, or --query for parameters"));
-    }
     let body = body.map(|(b, file)| {
         let ct = match file {
             Some(f) => default_content_type(Some(f), None),
@@ -1115,6 +1145,84 @@ pub async fn put(cx: &Ctx<'_>, a: &PutArgs) -> Result<(), CliError> {
         print_json(&doc);
     }
     Ok(())
+}
+
+/// The flags of the options a redeploy of `route_path` would clear: those the verb's stored descriptor
+/// shows and this deploy leaves out. Any failed read, or a route nobody holds, answers `None` and the
+/// deploy goes on unwarned. The text names flags only, never anything the host stored.
+async fn redeploy_cleared(
+    cx: &Ctx<'_>,
+    a: &DeployArgs,
+    route_path: &str,
+    doc: &mut Option<DiscoveryDoc>,
+) -> Option<String> {
+    let reply = cx.client.request("GET", &format!("{route_path}/meta"), Opts::default()).await.ok()?;
+    let body: Value = serde_json::from_slice(&reply.body).ok()?;
+    let verb = body.get("verb")?;
+    let caps =
+        verb.get("capabilities").filter(|c| c.get("maxComputeUnits").is_some() || c.get("maxMemoryBytes").is_some());
+    // Limits count only when they differ from the server's defaults, which discovery advertises; a
+    // server that does not advertise them leaves the limits out of the warning.
+    let defaults = match caps {
+        Some(_) if a.fuel.is_none() || a.mem_mb.is_none() || a.wall_ms.is_none() => {
+            if doc.is_none() {
+                *doc = read_discovery(cx.client).await.ok();
+            }
+            doc.as_ref().and_then(|d| d.service.default_capabilities.clone())
+        }
+        _ => None,
+    };
+    let flags = cleared_flags(verb, defaults.as_ref(), a);
+    if flags.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{} already holds a verb, and a redeploy resets every option it leaves out: {} would be cleared; repeat them, or use --update to replace only the code",
+        sanitize_line(&a.verb),
+        flags.join(", ")
+    ))
+}
+
+/// The deploy flags a stored descriptor sets and `a` leaves out (`defaults` is `service.defaultCapabilities`).
+fn cleared_flags(verb: &Value, defaults: Option<&Value>, a: &DeployArgs) -> Vec<&'static str> {
+    let non_empty = |k: &str| match verb.get(k) {
+        Some(Value::Array(l)) => !l.is_empty(),
+        Some(Value::Null) | None => false,
+        Some(_) => true,
+    };
+    let http = verb.get("httpVerb").filter(|h| h.is_object());
+    let listed = |k: &str| http.and_then(|h| h.get(k)).and_then(Value::as_array).filter(|l| !l.is_empty());
+    let own_produces = verb.get("produces").and_then(Value::as_str);
+    let extra_produces =
+        listed("produces").is_some_and(|l| l.iter().filter_map(Value::as_str).any(|m| Some(m) != own_produces));
+    let differs = |stored: Option<f64>, default: Option<f64>| matches!((stored, default), (Some(s), Some(d)) if s != d);
+    let limit = |caps_key: &str, to_ms: bool| -> (Option<f64>, Option<f64>) {
+        let num = |v: Option<&Value>| v.and_then(Value::as_f64).map(|n| if to_ms { (n * 1000.0).round() } else { n });
+        (num(verb.get("capabilities").and_then(|c| c.get(caps_key))), num(defaults.and_then(|d| d.get(caps_key))))
+    };
+    let (fuel, mem, wall) =
+        (limit("maxComputeUnits", false), limit("maxMemoryBytes", false), limit("maxDurationSeconds", true));
+    let checks: [(bool, bool, &'static str); 14] = [
+        (non_empty("callGraph"), !a.calls.is_empty(), "--calls"),
+        (non_empty("requiresFeatures"), a.requires.is_some(), "--requires"),
+        (non_empty("produces"), a.produces.is_some(), "--produces"),
+        (non_empty("description"), a.description.is_some(), "--description"),
+        (non_empty("inputSchema"), a.input_schema.is_some(), "--input-schema"),
+        (non_empty("outputSchema"), a.output_schema.is_some(), "--output-schema"),
+        (verb.get("runsAs").and_then(Value::as_str) == Some("owner"), a.runs_as.is_some(), "--runs-as"),
+        (differs(fuel.0, fuel.1), a.fuel.is_some(), "--fuel"),
+        (differs(mem.0, mem.1), a.mem_mb.is_some(), "--mem-mb"),
+        (differs(wall.0, wall.1), a.wall_ms.is_some(), "--wall-ms"),
+        (http.is_some(), a.http, "--http"),
+        (listed("requestHeaders").is_some(), !a.request_header.is_empty(), "--request-header"),
+        (extra_produces, !a.http_produces.is_empty(), "--http-produces"),
+        (
+            http.and_then(|h| h.get("redirects")).and_then(Value::as_str).is_some_and(|r| r != "none"),
+            a.redirects.is_some(),
+            "--redirects",
+        ),
+    ];
+    checks.iter().filter(|(set, given, _)| *set && !*given).map(|(_, _, flag)| *flag).collect()
 }
 
 /// The host's own deploy `warnings` (a JSON array of strings in the reply body), one line each.

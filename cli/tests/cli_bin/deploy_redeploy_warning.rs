@@ -141,11 +141,8 @@ async fn a_warning_names_only_the_options_the_deploy_leaves_out() {
 async fn a_deploy_that_passes_every_stored_option_prints_no_warning() {
     let w = Work::new("all");
     let h = host(Some(Reply::Json(descriptor()))).await;
-    let out = run(
-        &w,
-        &h.url,
-        &["--calls", "e2e:w", "--requires", "verb-schemas", "--description", "d", "--fuel", "7000000"],
-    );
+    let out =
+        run(&w, &h.url, &["--calls", "e2e:w", "--requires", "verb-schemas", "--description", "d", "--fuel", "7000000"]);
     assert_eq!(meta_reads(&h), 1, "the read is what makes the silence meaningful");
     deployed(&out);
     assert!(warning_lines(&out).is_empty(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
@@ -204,4 +201,60 @@ async fn json_carries_the_warning_in_the_result() {
     let clean = run(&w, &host(None).await.url, &["--json"]);
     let doc: Value = serde_json::from_slice(&clean.stdout).unwrap();
     assert!(doc.get("warnings").is_none(), "no stored options, no member: {doc}");
+}
+
+fn warned_flags(stored: Value, extra: &[&str]) -> String {
+    let w = Work::new("flags");
+    let mut desc = json!({"route": "e2e:v", "verb": {"name": "v", "kind": "function", "binding": "none",
+        "sourceMediaType": "text/javascript", "callGraph": []}});
+    for (k, v) in stored.as_object().unwrap() {
+        desc["verb"][k] = v.clone();
+    }
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let h = rt.block_on(host(Some(Reply::Json(desc))));
+    let out = run(&w, &h.url, extra);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let lines = warning_lines(&out);
+    assert!(lines.len() <= 1, "{lines:?}");
+    lines.into_iter().next().unwrap_or_default()
+}
+
+#[test]
+fn runs_as_produces_and_a_schema_are_named_when_left_out() {
+    let stored = json!({"runsAs": "owner", "produces": "text/html", "inputSchema": {"type": "object"}});
+    let line = warned_flags(stored.clone(), &[]);
+    for flag in ["--runs-as", "--produces", "--input-schema"] {
+        assert!(line.contains(flag), "{flag}: {line}");
+    }
+    assert!(!line.contains("--output-schema"), "{line}");
+    let line = warned_flags(stored, &["--runs-as", "caller", "--produces", "text/plain"]);
+    assert!(!line.contains("--runs-as") && !line.contains("--produces") && line.contains("--input-schema"), "{line}");
+}
+
+#[test]
+fn an_http_verb_names_its_http_flags() {
+    let stored = json!({"produces": "text/html", "httpVerb": {"requestHeaders": ["X-A"],
+        "produces": ["text/html", "text/csv"], "redirects": "same-origin"}});
+    let line = warned_flags(stored.clone(), &[]);
+    for flag in ["--http", "--request-header", "--http-produces", "--redirects"] {
+        assert!(line.contains(flag), "{flag}: {line}");
+    }
+    let only_own = json!({"produces": "text/html", "httpVerb": {"requestHeaders": [],
+        "produces": ["text/html"], "redirects": "none"}});
+    let line = warned_flags(only_own, &[]);
+    assert!(line.contains("--http") && !line.contains("--http-produces") && !line.contains("--redirects"), "{line}");
+}
+
+#[test]
+fn limits_at_the_servers_defaults_are_not_named_and_changed_ones_are() {
+    let line = warned_flags(
+        json!({"capabilities": {"maxComputeUnits": 200000000, "maxMemoryBytes": 33554432, "maxDurationSeconds": 2.0}}),
+        &[],
+    );
+    assert_eq!(line, "", "defaults are the redeploy's own result: {line}");
+    let line = warned_flags(
+        json!({"capabilities": {"maxComputeUnits": 1, "maxMemoryBytes": 1048576, "maxDurationSeconds": 0.5}}),
+        &["--fuel", "1"],
+    );
+    assert!(line.contains("--mem-mb") && line.contains("--wall-ms") && !line.contains("--fuel"), "{line}");
 }
