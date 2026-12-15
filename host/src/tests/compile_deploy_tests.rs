@@ -353,8 +353,8 @@ fn spawn_counted(dir: &Path, pid: u32) -> bool {
     pids(dir).iter().position(|p| *p == pid).is_some_and(|i| read_lines(&dir.join("COUNT")) > i)
 }
 
-/// `sleeper_exe` that is slow to reach its first write, as a child on a busy runner is; the earlier-child probe still
-/// runs first, so a slot released before the reap is still seen.
+/// `sleeper_exe` that is slow to reach its first write, as a child on a busy runner is; the earlier-child probe runs
+/// before the delay, so a slot released before the reap is seen.
 fn slow_start_sleeper_exe(dir: &Path) -> PathBuf {
     let exe = dir.join("slow-sleeper.sh");
     let d = dir.display();
