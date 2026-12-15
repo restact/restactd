@@ -23,12 +23,12 @@
 // ------------------------------------------------------------------------------------------
 // EXPECTED_CASES is asserted in BOTH directions at the end of the run — a case that stops running
 // is as loud as one that appears.
-export const EXPECTED_CASES = 13;
+export const EXPECTED_CASES = 19;
 
 import { fromHtml } from "hast-util-from-html";
 import { toHtml } from "hast-util-to-html";
 import rehypeDiagramFigure, { DIAGRAM_DIR } from "../src/plugins/rehype-diagram-figure.mjs";
-import { diagramFilesFromHtml } from "../src/plugins/diagram-files.mjs";
+import { devMiddleware, diagramFilesFromHtml } from "../src/plugins/diagram-files.mjs";
 
 const PLATE = "#0b1114"; // --c4-plate in theme.css
 
@@ -75,13 +75,14 @@ function assert(cond, message) {
 const failures = [];
 let total = 0;
 
+const pending = [];
 function check(name, fn) {
   total += 1;
-  try {
-    fn();
-  } catch (err) {
-    failures.push(`${name}: ${err.message}`);
-  }
+  pending.push(
+    Promise.resolve()
+      .then(fn)
+      .catch((err) => failures.push(`${name}: ${err.message}`)),
+  );
 }
 
 check("1. the figure opts out of Starlight's prose spacing (not-content)", () => {
@@ -227,7 +228,75 @@ check("12. a drawing with no usable id stops the build", () => {
   }
 });
 
+// The dev middleware, against a fake dev server (an injected fetch) and fake request/response objects.
+const NAME = "0123456789abcdef.svg";
+const PAGE_HTML = `<figure data-diagram-file="${NAME}"><svg viewBox="0 0 10 10" aria-roledescription="x"><g></g></svg></figure>`;
+async function dev({ referer, fetchImpl, timeoutMs = 2000, url = `/base/diagrams/${NAME}`, address = () => "http://127.0.0.1:4321" }) {
+  const seen = { fetched: [] };
+  const mw = devMiddleware("/base", address, {
+    timeoutMs,
+    fetchImpl: (u, o) => {
+      seen.fetched.push(String(u));
+      return fetchImpl(u, o);
+    },
+  });
+  const res = {
+    statusCode: 0,
+    headers: {},
+    body: "",
+    setHeader(k, v) { this.headers[k] = v; },
+    on() {},
+    writableEnded: false,
+    end(b) { this.body = b; this.writableEnded = true; this.done(); },
+  };
+  const finished = new Promise((r) => (res.done = r));
+  mw({ url, headers: referer === undefined ? {} : { referer } }, res, () => res.done());
+  await finished;
+  return { res, seen };
+}
+const page = (html, init) => async () => new Response(html, init);
+
+check("14. the dev middleware serves the SVG of the page named by the Referer", async () => {
+  const { res, seen } = await dev({ referer: "http://evil.example:9/base/arch/?x=1#f", fetchImpl: page(PAGE_HTML) });
+  assert(res.statusCode === 200 && res.headers["content-type"] === "image/svg+xml", "not served");
+  assert(res.body.startsWith("<?xml"), "not standalone");
+  assert(seen.fetched[0] === "http://127.0.0.1:4321/base/arch/?x=1", `fetched ${seen.fetched[0]}`);
+});
+
+check("15. a non-http Referer and a missing Referer are refused without a fetch", async () => {
+  for (const referer of ["data:1/p", "file:///etc/passwd", undefined, "not a url"]) {
+    const { res, seen } = await dev({ referer, fetchImpl: page(PAGE_HTML) });
+    assert(res.statusCode === 404 && seen.fetched.length === 0, `Referer ${referer} was not refused`);
+  }
+});
+
+check("16. a page that does not carry the named diagram is a 404", async () => {
+  const other = PAGE_HTML.replace(NAME, "fedcba9876543210.svg");
+  const { res } = await dev({ referer: "http://h/base/a/", fetchImpl: page(other) });
+  assert(res.statusCode === 404, "name mismatch served");
+});
+
+check("17. an error page from the dev server is a 404", async () => {
+  const { res } = await dev({ referer: "http://h/base/a/", fetchImpl: page(PAGE_HTML, { status: 500 }) });
+  assert(res.statusCode === 404, "error page served");
+});
+
+check("18. a page with a figure but no svg answers 404, not a crash", async () => {
+  const { res } = await dev({ referer: "http://h/base/a/", fetchImpl: page(`<figure data-diagram-file="${NAME}"></figure>`) });
+  assert(res.statusCode === 404, "missing svg served");
+});
+
+check("19. a fetch that never answers times out into a 404", async () => {
+  const hang = (_u, { signal }) => new Promise((_, rej) => signal.addEventListener("abort", () => rej(signal.reason)));
+  const { res } = await dev({ referer: "http://h/base/a/", fetchImpl: hang, timeoutMs: 30 });
+  assert(res.statusCode === 404, "timeout served");
+});
+
 // ------------------------------------------------------------------------------------------
+// AbortSignal.timeout's timer is unref'd, so hold the loop open until the timeout case has fired.
+const keepAlive = setInterval(() => {}, 20);
+await Promise.all(pending);
+clearInterval(keepAlive);
 if (total !== EXPECTED_CASES) {
   failures.push(
     `CASE COUNT: ran ${total} case(s), EXPECTED_CASES declares ${EXPECTED_CASES}. Move the ` +

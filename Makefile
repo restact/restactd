@@ -954,7 +954,7 @@ docs-site: docs-site-sync docs-site-browser ## Build the docs site into docs-sit
 	set -o pipefail; $(if $(strip $(DOCS_SITE_IN_IMAGE)),docker run --rm -u "$$(id -u):$$(id -g)" -e HOME=/tmp -e npm_config_update_notifier=false -e DOCS_SITE -e DOCS_BASE -v "$$PWD:$$PWD" -w "$$PWD/docs-site" $(PLAYWRIGHT_IMAGE) npm run build,(cd docs-site && pnpm run build)) 2>&1 | tee docs-site/build.log
 
 .PHONY: docs-site-dev
-docs-site-dev: docs-site-sync docs-site-browser ## Serve the docs site with live reload on DOCS_SITE_PORT (default 9191)
+docs-site-dev: docs-site-sync docs-site-browser ## Serve the docs site with live reload on DOCS_SITE_PORT (default 9191; full-size diagram links answered from the page)
 	cd docs-site && pnpm run dev --host 127.0.0.1 --port $(strip $(DOCS_SITE_PORT))
 
 # The full-size diagram files are written by a build step, so only a build serves them; `astro dev`

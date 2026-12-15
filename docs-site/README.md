@@ -14,7 +14,7 @@ Pages are copied from `docs/` by `scripts/sync-content.mjs` using `content.manif
 
 ## Diagrams
 
-The diagrams are Mermaid fences drawn to SVG at build time by `rehype-mermaid`. `src/plugins/rehype-diagram-figure.mjs` wraps each one in a figure, and `src/plugins/diagram-files.mjs` writes it again as a standalone file under `dist/diagrams/`. `make docs-site-dev` answers the full-size links from the page that linked to them; `make docs-site-preview` builds the site (Docker for the C4 export, Chromium for the Mermaid drawing) and serves `dist` with `astro preview` on loopback, port `DOCS_SITE_PORT` (default 9191), which is the closest check to the deployed site. These steps parse only this build's own output at build time, never anything a visitor's browser runs.
+The diagrams are Mermaid fences drawn to SVG at build time by `rehype-mermaid`. `src/plugins/rehype-diagram-figure.mjs` wraps each one in a figure, and `src/plugins/diagram-files.mjs` writes it again as a standalone file under `dist/diagrams/`. `make docs-site-dev` answers the full-size links from the page that linked to them; `make docs-site-preview` builds the site (Docker for the C4 export, Chromium for the Mermaid drawing) and serves `dist` with `astro preview` on loopback, port `DOCS_SITE_PORT` (default 9191), which is the closest check to the deployed site. The step that writes the files parses only pages this site's own build or dev server produced, never anything a visitor's browser runs.
 
 ## Checks
 

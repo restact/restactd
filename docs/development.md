@@ -226,9 +226,7 @@ Before you open a pull request, run `make ci` and the suites that cover your cha
 request runs only the light CI jobs: the static guards, the plugin lint, the supply-chain scans and the
 final `suites` check (which passes at once when the classifier skipped the heavy jobs).
 The docs-site build ([`docs-site.yml`](../.github/workflows/docs-site.yml)) also runs when the
-change touches its inputs. To see the site as deployed, with the full-size diagram files, run `make docs-site-preview`
-(it needs Docker for the C4 export and the Chromium `make docs-site-install` downloads; it serves on
-`DOCS_SITE_PORT`, default 9191, on loopback). A pull request that is ready for review also runs the heavy jobs. A compile
+change touches its inputs. A pull request that is ready for review also runs the heavy jobs. A compile
 gate (`make check-unsafe` and the workspace clippy) runs first, and `lint-test` (the full clippy and the
 unit tests) runs beside it. When the gate passes, restactd's own tests (`suites-host`), the black-box
 suites (`suites-lanes`) and the gated otel, PostgreSQL and wasm-runner jobs start together; nothing waits
@@ -246,6 +244,10 @@ cache, builds cargo non-incrementally like every other hosted run, and has its o
 cancels or waits behind a push to `main`. A red nightly is a real break on merged code, because no cache masks it.
 Its verdict is reported on its own: the last-green lookup behind the docs-only skip counts push runs only, so a
 nightly never becomes the base.
+
+To see the docs site as deployed, with its full-size diagram files, run `make docs-site-preview`. It needs Docker
+for the C4 export and the Chromium that `make docs-site-install` downloads, and it serves on loopback at
+`DOCS_SITE_PORT` (default 9191).
 
 Every CI job runs on GitHub-hosted runners: pushes, scheduled and manual runs, and pull requests, forks
 included. Each `runs-on` is a pinned image label (`ubuntu-26.04`, or a pinned macOS or Arm label in the release
