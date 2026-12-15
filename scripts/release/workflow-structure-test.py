@@ -530,6 +530,9 @@ def check_release_docs(t, d):
         e = _docs_env(j, ss[i_chk])
         if e.get('DOCS_SITE') != 'https://restact.org' or e.get('DOCS_BASE') != '/docs':
             out.append(f'R50-DOCS-ENV docs: make docs-site-check must run with DOCS_SITE=https://restact.org and DOCS_BASE=/docs, got {e.get("DOCS_SITE")!r} / {e.get("DOCS_BASE")!r}')
+        # Source links in the published docs point at the release tag, not at a moving main.
+        if e.get('DOCS_REF') != 'v${{ needs.preflight.outputs.version }}':
+            out.append(f'R50-DOCS-ENV docs: make docs-site-check must run with DOCS_REF=v${{{{ needs.preflight.outputs.version }}}}, got {e.get("DOCS_REF")!r}')
     if i_tar is None:
         out.append('R50-DOCS-PACK docs: must run scripts/release/docs-tarball.sh')
     else:
@@ -1214,6 +1217,8 @@ DOCS_MUTANTS = [
     ('docs without DOCS_SITE_IN_IMAGE', lambda d: d['jobs']['docs'].get('env', {}).pop('DOCS_SITE_IN_IMAGE', None), 'R50-DOCS-SETUP'),
     ('docs gate without DOCS_SITE', lambda d: _docs_env_del(d, 'DOCS_SITE'), 'R50-DOCS-ENV'),
     ('docs gate without DOCS_BASE', lambda d: _docs_env_del(d, 'DOCS_BASE'), 'R50-DOCS-ENV'),
+    ('docs gate without DOCS_REF', lambda d: _docs_env_del(d, 'DOCS_REF'), 'R50-DOCS-ENV'),
+    ('docs gate with DOCS_REF on main', lambda d: _docs_step(d, _is_docs_chk).setdefault('env', {}).__setitem__('DOCS_REF', 'main'), 'R50-DOCS-ENV'),
     ('docs gate with the wrong base', lambda d: _docs_step(d, _is_docs_chk).setdefault('env', {}).__setitem__('DOCS_BASE', '/'), 'R50-DOCS-ENV'),
     ('docs gate replaced by a bare build', lambda d: _docs_step(d, _is_docs_chk).__setitem__('run', 'cd docs-site && pnpm build'), 'R50-DOCS-GATE'),
     ('docs artifact renamed so verify would miss it', _docs_upload_name, 'R50-DOCS-UPLOAD'),

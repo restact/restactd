@@ -64,6 +64,8 @@ for k in source version revision licenses description; do
 done
 has 'org\.opencontainers\.image\.source[= ]+"?https://github\.com/restact/restactd' "$TMP/final" && ok "label source is the public repository" || bad "label source is the public repository"
 has 'org\.opencontainers\.image\.licenses="Apache-2\.0"' "$TMP/final" && ok "label licenses is Apache-2.0" || bad "label licenses is Apache-2.0"
+has '^COPY dist/\$\{?FLAVOUR\}?/linux-\$\{?TARGETARCH\}?/share/restactd/types/? /usr/local/share/restactd/types/?$' "$TMP/final" \
+  && ok "the image carries the editor stubs at /usr/local/share/restactd/types/ from the staged flavour dir" || bad "the image carries the editor stubs at /usr/local/share/restactd/types/ from the staged flavour dir" "want COPY dist/\${FLAVOUR}/linux-\${TARGETARCH}/share/restactd/types/ /usr/local/share/restactd/types/"
 has '^COPY LICENSE /usr/local/share/doc/restactd/LICENSE$' "$TMP/final" && ok "the image carries the licence text" || bad "the image carries the licence text"
 has '^COPY dist/\$\{?FLAVOUR\}?/linux-\$\{?TARGETARCH\}?/THIRD-PARTY-LICENSES\.txt /usr/local/share/doc/restactd/(THIRD-PARTY-LICENSES\.txt)?$' "$TMP/final" \
   && ok "the image carries THIRD-PARTY-LICENSES.txt from the staged flavour dir, beside the licence" || bad "the image carries THIRD-PARTY-LICENSES.txt from the staged flavour dir, beside the licence" "want COPY dist/\${FLAVOUR}/linux-\${TARGETARCH}/THIRD-PARTY-LICENSES.txt /usr/local/share/doc/restactd/"
