@@ -102,10 +102,12 @@ pub(crate) mod sc {
         }
     }
 
-    /// Delete the rows and drop every pin of the scenario, ignoring failures.
+    /// Delete the rows and drop every pin of the scenario. A failed delete fails the cell with its error: callers
+    /// check the owners' tallies after this, and a delete lost to a pool or connection timeout would otherwise
+    /// show up only as a wrong tally. Deleting an absent row is `Ok` on every store.
     pub(crate) fn finish(s: &dyn Store, tag: &str, paths: &[String]) {
         for path in paths {
-            let _ = s.delete_attrs(path);
+            s.delete_attrs(path).unwrap_or_else(|e| panic!("finish: delete {path}: {e}"));
         }
         let _ = s.release_blob_pins(&scope(tag), None);
     }
